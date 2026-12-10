@@ -1059,7 +1059,7 @@ eval_const_int :: proc(p: ^Program, file_index: File_Id, node: u32) -> (value: i
 		}
 		if efi, enode, _, ezero, eok := resolve_const_aggregate_node(p, file_index, node); eok {
 			if ezero do return 0, true
-			return eval_const_int(p, efi, enode)
+			return eval_const_projection_int(p, file_index, node, efi, enode)
 		}
 		// Qualified enum `mod.EnumType.Member`.
 		if base_node.kind == .Expr_Selector && base_node.a != parser.NO_NODE {
@@ -1083,7 +1083,7 @@ eval_const_int :: proc(p: ^Program, file_index: File_Id, node: u32) -> (value: i
 	if n.kind == .Expr_Index {
 		if efi, enode, _, ezero, eok := resolve_const_aggregate_node(p, file_index, node); eok {
 			if ezero do return 0, true
-			return eval_const_int(p, efi, enode)
+			return eval_const_projection_int(p, file_index, node, efi, enode)
 		}
 		return 0, false
 	}
@@ -1778,6 +1778,82 @@ resolve_const_aggregate_node :: proc(p: ^Program, file_index: File_Id, node: u32
 	return 0, parser.NO_NODE, TYPE_INVALID, false, false
 }
 
+CONSTANT_DEPENDS_ON_ITSELF :: "this declaration depends on itself"
+
+// The error of a declaration that depends on itself, at its name, once: the checks of the program meet a cycle again
+// each time they read a declaration of it, and a cycle of two constants gave 48 copies of the error.
+declaration_cycle_error :: proc(p: ^Program, sym_id: u32) {
+	sym := &p.symbols[sym_id]
+	if sym.cycle_reported do return
+	sym.cycle_reported = true
+	program_error(p, sym.file_index, p.files[sym.file_index].ast.nodes[sym.decl_node].token, CONSTANT_DEPENDS_ON_ITSELF)
+}
+
+// The constant whose fields or elements `node` reads: `TABLE` of `TABLE[1].x`, of `module.TABLE[1]` too. 0 for another
+// base, such as a typed literal.
+const_projection_root :: proc(p: ^Program, file_index: File_Id, node: u32) -> u32 {
+	f := &p.files[file_index]
+	current := node
+	for current != parser.NO_NODE {
+		n := f.ast.nodes[current]
+		if n.kind == .Expr_Ident {
+			if int(current) < len(f.node_symbols) {
+				named := f.node_symbols[current]
+				if named >= LOCAL_SYMBOL_BASE || node_sym_is_using_field(named) do return 0
+			}
+			named := lookup_module_symbol_in_file(p, f.module_index, file_index, node_tok_text(p, file_index, n.token))
+			if named == 0 || p.symbols[named].kind != .Const do return 0
+			return resolve_symbol_alias(p, named)
+		}
+		if n.kind != .Expr_Selector && n.kind != .Expr_Index do return 0
+		if n.a == parser.NO_NODE do return 0
+		base := f.ast.nodes[n.a]
+		if n.kind == .Expr_Selector && base.kind == .Expr_Ident {
+			if module, is_import := lookup_import(p, file_index, node_tok_text(p, file_index, base.token)); is_import {
+				named := lookup_module_symbol(p, module, node_tok_text(p, file_index, n.token))
+				if named == 0 || p.symbols[named].kind != .Const do return 0
+				return resolve_symbol_alias(p, named)
+			}
+		}
+		current = n.a
+	}
+	return 0
+}
+
+// Marks the constant `root` busy while an element or a field of it is evaluated, so an element that reads `root` again
+// is a cycle: an error at the declaration of `root`, as a cycle of declarations gives (`tests/error_cycle.fm`). Before
+// 2026-12-09 it recursed until the stack ran out. A worker of pass 4 shares the symbols, so it marks nothing: the check
+// of the constants on the main thread (pass 2e) evaluates each element of each record constant first and reports each
+// cycle before any body.
+const_projection_enter :: proc(p: ^Program, root: u32) -> bool {
+	sym := &p.symbols[root]
+	if sym.const_busy {
+		declaration_cycle_error(p, root)
+		return false
+	}
+	sym.const_busy = true
+	return true
+}
+
+// `eval_const_int` of `element_node`, which `node` reads in a constant (`const_projection_enter`).
+eval_const_projection_int :: proc(p: ^Program, file_index: File_Id, node: u32, element_file: File_Id, element_node: u32) -> (value: i64, ok: bool) {
+	root := const_projection_root(p, file_index, node)
+	if root == 0 || p.parallel_mode do return eval_const_int(p, element_file, element_node)
+	if !const_projection_enter(p, root) do return 0, false
+	value, ok = eval_const_int(p, element_file, element_node)
+	p.symbols[root].const_busy = false
+	return value, ok
+}
+
+// `eval_const_float` of `element_node`, which `node` reads in a constant (`const_projection_enter`).
+eval_const_projection_float :: proc(p: ^Program, file_index: File_Id, node: u32, element_file: File_Id, element_node: u32) -> (value: f64, ok: bool) {
+	root := const_projection_root(p, file_index, node)
+	if root == 0 || p.parallel_mode do return eval_const_float(p, element_file, element_node)
+	if !const_projection_enter(p, root) do return 0, false
+	value, ok = eval_const_float(p, element_file, element_node)
+	p.symbols[root].const_busy = false
+	return value, ok
+}
 // The initializer of the aggregate constant `sym`: its compound literal, or, for a constant whose value is the name, a
 // field or an element of another constant (`DIRECT :: THEME.accent.foreground`), the node that its value names. A
 // value of `#run` or `#insert` has no initializer node.
@@ -2001,8 +2077,14 @@ const_aggregate_settle :: proc(p: ^Program, sym_id: u32) {
 	f := &p.files[sym.file_index]
 	decl := f.ast.nodes[sym.decl_node]
 	if decl.kind != .Decl_Const || decl.b == parser.NO_NODE do return
+	errors_before := p.error_count
 	if const_initializer_is_written(p, sym.file_index, sym.type_id, decl.b) do return
+	// An error of an element (a cycle) is the error of the constant: the interpreter would give it again.
+	if p.error_count > errors_before do return
+	// The constant is busy while the interpreter evaluates it, so a value that reads it again is a cycle.
+	sym.const_busy = true
 	cid, _, ok := eval_comptime_run(p, sym.file_index, decl.b, sym.type_id, nil, true)
+	p.symbols[sym_id].const_busy = false
 	if ok do p.symbols[sym_id].const_ct_id = cid
 }
 // Reports whether `node` is an untyped numeric constant expression whose value can be folded in full
@@ -2195,14 +2277,14 @@ eval_const_float :: proc(p: ^Program, file_index: File_Id, node: u32) -> (value:
 		}
 		if efi, enode, _, ezero, eok := resolve_const_aggregate_node(p, file_index, node); eok {
 			if ezero do return f64(0), true
-			return eval_const_float(p, efi, enode)
+			return eval_const_projection_float(p, file_index, node, efi, enode)
 		}
 		return f64(0), false
 	}
 	if n.kind == .Expr_Index {
 		if efi, enode, _, ezero, eok := resolve_const_aggregate_node(p, file_index, node); eok {
 			if ezero do return f64(0), true
-			return eval_const_float(p, efi, enode)
+			return eval_const_projection_float(p, file_index, node, efi, enode)
 		}
 		return f64(0), false
 	}
@@ -2462,7 +2544,7 @@ eval_const_symbol :: proc(p: ^Program, sym_id: u32) -> (value: i64, ok: bool) {
 		return eval_const_symbol_isolated(p, resolved_id)
 	}
 	if sym.const_busy {
-		program_error(p, sym.file_index, p.files[sym.file_index].ast.nodes[sym.decl_node].token, "this declaration depends on itself")
+		declaration_cycle_error(p, resolved_id)
 		return 0, false
 	}
 	sym.const_busy = true
