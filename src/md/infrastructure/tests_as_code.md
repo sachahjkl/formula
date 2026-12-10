@@ -74,6 +74,7 @@ M :: map[int]int // expected-error: formula has no map type, missing: why // exp
 - **Refused forms fail the file before its check**: an annotation on a line of its own (it can match no error), a comment that starts with `expected-` and is not `expected-error:` or `expected-note:`, a caret line or a note that follows no annotated line, a caret line after a note, a comment that starts like a directive of the old form (`run:`, `trap:`, `error:`, `code:`, `host:`, `fault:`), which would check nothing in silence, a caret line and `, column:` on one annotation, `fault` and `missing` on one annotation, a line offset with no sign, an unknown label, an annotation, a note or a reason with no text.
 - **An error in another file needs its annotation in that file**: the runner reads the annotations of each file that an error names (`tests/imports/mixed/b.fm` for `tests/error_import_name.fm`). A check that fails with no annotation anywhere prints its whole output.
 - **An error with no place** matches an annotation of any line that states no column; an annotation with a column states a place (`tests/error_import_missing.fm`).
+- **An error at a file with no line**, `path: error: message`, as a fault of the name of a file that the loader does not read, matches an annotation of any line of that file that states no column (`tests/error_file_name_tags.fm`). The expectation stands in the file that the error is about, as for an error in another file.
 - **Each annotation describes the output of today exactly**, so a regression in a file with a known fault shows:
   - a plain annotation: an error that must exist, and exists today;
   - `, fault: why`: an error that exists today and must go (a second error, a wrong message, a wrong place);
@@ -100,6 +101,8 @@ procedure :: proc(...) {
 ### `#+build`
 
 - **The runner reads the tags of the file of the test against the system that runs it.** A file whose tags exclude the system tests nothing there and counts as passed, as a file of a module that its tags exclude.
+- **The tags of a test file are its `#+build` lines, not its name.** A file named on the command line builds whatever its name says (`tests/explicit_file_windows.fm`), so a test that only amd64 runs takes `#+build amd64` ([backends.md](backends.md), "x86 intrinsics need a scope that only amd64 builds").
+- **A `#+build` line with an unknown term goes on to the check**, whose loader reports the term at its place (`tests/error_build_term.fm`).
 
 ## Rules of a test file
 
