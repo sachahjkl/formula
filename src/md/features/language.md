@@ -141,7 +141,7 @@ TABLE_OF_SQUARES :: #run squares_make(256) // computed by the compiler
 
 ## Polymorphism
 
-- **`$T` in a parameter** makes a polymorphic procedure. `$N: int` takes a constant. `where` clauses run at compile time on the types and constants.
+- **`$T` in a parameter** makes a polymorphic procedure. `$N: int` takes a constant, and `$text: string` a constant string, a constant in the body: `len(text)` is a constant and a `#run` of the signature reads it ([string_value_parameters.md](string_value_parameters.md)). `where` clauses run at compile time on the types and constants.
 - **Polymorphic records**: `Pool :: struct($T: typeid, $N: int) { items: [N]T }`.
 - **Unnamed records have structural identity.** Two unnamed `struct { ... }` types with the same field names, field types, order, and record flags (`#packed`, `#align(N)`, `#raw_union`, `using`) share one canonical type identity. Named declarations (`A :: struct { ... }`, `B :: struct { ... }`) remain nominal and distinct.
 - **Structural interfaces (`$T/interface S` and `$T: typeid/interface S`)** check that `T` is a `struct` providing every field declared in `S` with a matching type, in any order, at any offset, directly or through `using`, alongside any extra fields. `interface` is a contextual keyword after `/` on `$T` or `typeid`, so `interface` remains a normal identifier everywhere else.

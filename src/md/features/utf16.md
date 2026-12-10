@@ -63,14 +63,12 @@ WTF-8 forbids a high surrogate followed by a low one: the two must be the four b
 
 ### The constant form
 
-- **`literal` gives a fixed text and its NUL as a constant `[N]u16`, computed at compile time:**
+- **`literal` gives a fixed text and its NUL as a constant `[N]u16`, computed at compile time, with the form of Zig (`utf8ToUtf16LeStringLiteral`):**
   ```formula
-  KERNEL32 :: "kernel32.dll"
-  KERNEL32_UTF16 :: #run utf16.literal(#run utf16.encode_count(KERNEL32) + 1, KERNEL32)
+  KERNEL32 :: #run utf16.literal("kernel32.dll") // [13]u16
   ```
-  A literal costs nothing at run time. A count that is not the units of the text and the NUL stops the `#run` with an error at compile time.
-- **Checked first: `#run` gives a constant fixed array** (`tests/stdlib_utf16.fm`). The length comes from a polymorphic value parameter `$count: int`, which a nested `#run` computes.
-- **The form of Zig, `literal("kernel32.dll")` with one argument, needs a language change**: a polymorphic value parameter of type `string`. Today the checker binds only integer constants and enumeration members (`poly.fm`: "polymorphic value parameter requires a compile-time constant"). The change binds a constant string, keys the instance by the content of the string (not by an interned number, which can depend on the schedule), makes the name a constant string in the body, and lets a `#run` in the return type read it (`[#run encode_count(text) + 1]u16`). Not made: the form of two arguments works with the language of today, and a wrong count is an error.
+  A literal costs nothing at run time. `literal :: proc($text: string) -> [#run encode_count(text) + 1]u16`: a string value parameter ([string_value_parameters.md](string_value_parameters.md)), whose return type a `#run` sizes from the text. One text is one instance, whatever its spelling (`"Hello " + "Box"` and `"Hello Box"`).
+- **Before the string value parameters** (2026-12-10, round 1 of this work), the form had two arguments, `#run utf16.literal(#run utf16.encode_count(TEXT) + 1, TEXT)`, through `$count: int`: `#run` gave a constant fixed array, but a text could not size it.
 
 ### Speed
 
@@ -80,6 +78,7 @@ WTF-8 forbids a high surrogate followed by a low one: the two must be the four b
 
 ## Refused forms
 
+- **An intrinsic of the compiler for a constant UTF-16 text** (`intrinsics.constant_utf16_cstring` of Odin). The library computes it with `#run`.
 - **`MultiByteToWideChar` and `WideCharToMultiByte`.** They need Windows: they cannot run in `#run`, on Linux or in modus, and the tests of the rule cannot run on the Linux CI.
 - **Replacement for the names of `std:os`.** U+FFFD loses a name that Windows allows: the listing gives a name that no call opens, and two names can decode to the same text.
 - **A strict error for the names of `std:os`.** It refuses a name that Windows allows: one such file stops a listing or a `remove_all` of its folder.
