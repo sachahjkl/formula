@@ -99,6 +99,24 @@ echo "[Stage 5] Building linux/fm2 Formula-2 compiler using fm1 + hex2..."
 "$OUT_DIR/hex2" "$OUT_DIR/fm2.hex2" "$OUT_DIR/fm2"
 echo "  OK: fm2 built ($(wc -c < "$OUT_DIR/fm2") bytes)"
 
+echo "[Verify] fm2 reads #load, and refuses a constant that it cannot evaluate, an order of strings and a procedure of another DLL..."
+"$OUT_DIR/fm2" build "$SEED_DIR/tests/fm2_load" -o "$OUT_DIR/fm2_load"
+"$OUT_DIR/fm2_load"
+echo "  (fm2 must refuse the next three programs; their errors follow)"
+if "$OUT_DIR/fm2" build "$SEED_DIR/tests/fm2_refuses" -o "$OUT_DIR/fm2_refuses"; then
+	echo "  FAIL: fm2 built a program with a constant that it cannot evaluate" >&2
+	exit 1
+fi
+if "$OUT_DIR/fm2" build "$SEED_DIR/tests/fm2_string_order" -o "$OUT_DIR/fm2_string_order"; then
+	echo "  FAIL: fm2 built a program that orders strings" >&2
+	exit 1
+fi
+if "$OUT_DIR/fm2" --target windows build "$SEED_DIR/tests/fm2_foreign_library" -o "$OUT_DIR/fm2_foreign_library.exe"; then
+	echo "  FAIL: fm2 imported from kernel32.dll a procedure of another library" >&2
+	exit 1
+fi
+echo "  OK: fm2 reads #load and refuses what it cannot evaluate or import"
+
 echo "[Stage 6] Building Stage 1 compiler (src/stage1 -> stage1) using fm2..."
 (cd "$REPO_ROOT" && "$OUT_DIR/fm2" build src/stage1 -o "$OUT_DIR/stage1")
 echo "  OK: stage1 built ($(wc -c < "$OUT_DIR/stage1") bytes)"

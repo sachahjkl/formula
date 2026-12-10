@@ -6,7 +6,7 @@ Status: **Implemented on 2026-12-10.** Each file of `tests/` is a test as code. 
 
 - **A test is code that the compiler checks.** A misspelled test does not compile; it never passes in silence.
 - **One test system.** `@(test)` procedures with `std:testing` replace the comment directives; a file no longer mixes two systems.
-- **Only what code cannot state stays as data, next to what it describes**: the errors that a file must give sit on their lines, and the patterns over the IR of a procedure sit above it.
+- **Only what code cannot state stays as data, next to what it describes**: the errors that a file must give sit on their lines, and the patterns over the IR or the machine code of a procedure sit above it.
 - **Each test runs on each system that can run its code.** No check depends on a Linux system call in a generated harness.
 
 ## The directives that this replaced
@@ -42,6 +42,7 @@ Measured on 2026-12-09 over `tests/` and `tests/language/`: 1,292 `// run:` line
 - **An error annotation sits on the line of the error.** `// expected-error: text` matches an error of that line whose message contains the text. A line `// ^` just below gives the column when the column matters: the `^` stands under it. Each error of the check needs an annotation, and each annotation needs its error: an extra error fails the file, as a missing one does. Form of `clang -verify` and of the UI tests of `rustc`.
 - **`fault` names a known fault of the compiler.** On a test procedure, `@(test, fault = "why")`: the test must fail; the runner prints the reason and counts it as passed; when the test passes, the runner fails until the attribute goes. On an annotation, `fault` and `missing` describe the output of today exactly ("Error annotations" below). The reason names its entry in `ROADMAP.md`.
 - **A property of the code is checked on the IR, with patterns.** Where a property matters (no XMM register under `--no-simd`, a bounds check that release removes), the file states patterns over the IR of one procedure, in the order of the output, with a negative form, as FileCheck does. `formula test --write-ir` writes the current output into the expectations, for a change that the author reviews. Machine bytes are no stable fact: no test compares them.
+- **A property of the selection is checked on the machine code, with assembly patterns** (decided by the owner on 2026-12-10, in the form of the `asmcheck` tests of Go). The IR after the allocator does not show what the selection makes of it: a compare that reads its memory operand, a loop whose test moved to its end, an extension that the selection drops. The patterns read the text of the decoder of `std:arch/amd64`, not bytes: `cmp r11d, [r10 + r8 * 4]` names the property and holds whatever the offsets of the procedure.
 - **The migration was one mechanical step.** `formulatool migrate_tests` rewrote 430 files (2026-12-09 and 2026-12-10): 1,434 `run` lines into `expect_value`, 44 `trap` lines into `expect_trap`, 154 `error` lines into annotations at the place that the check gave, 43 `host` lines into `#+build linux`, 9 `fault` lines into marks; it deleted 64 `code` lines. A person placed what it named, and a script compared each old file with its new form: the same values, messages, places and columns. The command went with the directive parser.
 
 ## The form of a test file
@@ -104,6 +105,23 @@ procedure :: proc(...) {
 - **`formula test --write-ir <file>` replaces each block whose patterns are positive and on consecutive lines with one `// ir debug:` or `// ir release:` line for each line of the current IR**, in the modes that the block names. A block with a negative pattern states a property that a person writes: the command keeps it and says so.
 - **A file may hold only patterns**: it then runs no executable.
 
+### Patterns over the machine code
+
+```
+// asm release: cmp r11d, [r10 + r8 * 4]
+// asm release not: jmp
+// asm release: ret
+// asm: call helper
+procedure :: proc(...) {
+```
+
+- **Each pattern is `// asm[ debug| release][ not]: text`**, in the block of the declaration below, with the rules of the IR patterns: the order, the negative form, `{{.*}}`. The IR patterns and the assembly patterns of one procedure are two blocks, and each reads its own text.
+- **The text is the disassembly of the procedure in an image of the program**, which `codegen.compile_workspace_image` writes once for each mode that a pattern names, after the IR patterns. One line is one instruction, `0012: mov rax, rcx`: its offset from the start of the procedure, then its text in the syntax of `#asm` without the `%` of the registers ([backends.md](backends.md), "The modules"). A jump inside the procedure names the offset of its target, a call or a jump to another procedure its name.
+- **A failed pattern prints the disassembly of the procedure**, as an IR pattern prints the IR.
+- **A pattern names the instructions that matter, not the registers that the allocator picked**, unless the register is the property: `cmp {{.*}}, [{{.*}}]` states that the compare reads memory. A pattern that names registers changes with the allocator.
+- **`--write-ir` keeps the assembly patterns**: their text is the property that an author states, not a copy of the output.
+- **`formula code` still prints bytes.** Its disassembly cost 11.8 % more instructions for each run (`tests/release_loops.fm`, `--release`, 1,252 M to 1,400 M), most of it in the writes of `strings.Builder`, and the check of `--threads 1 == 16` runs it twice for each file of `tests/` (measured on 2026-12-10).
+
 ### `#+build`
 
 - **The runner reads the tags of the file of the test against the system that runs it.** A file whose tags exclude the system tests nothing there and counts as passed, as a file of a module that its tags exclude.
@@ -112,12 +130,13 @@ procedure :: proc(...) {
 
 ## Rules of a test file
 
-- **A file that states no test fails.** With no `@(test)` procedure, no annotation and no IR pattern, a file checks nothing; until 2026-12-09 the runner passed such a file, and eight files of `tests/` had a `main` that nothing ran.
+- **A file that states no test fails.** With no `@(test)` procedure, no annotation and no pattern, a file checks nothing; until 2026-12-09 the runner passed such a file, and eight files of `tests/` had a `main` that nothing ran.
 - **`FORMULA_TEST_BIN`** names, in the environment of a test program, the compiler that runs the tests. A test of the compiler itself (`fmt_test`, `avx512_test`, `lpf_provider_test`, `debug_info_test`, `test_runner_forms`, `context_without_allocator`) runs that compiler, not a build of another tree.
 - **A test writes in folders of its own** (`os.make_directory_temp`), never at a fixed path: the two modes of a file run at the same time, and so do the runs of other worktrees on one machine.
 - **A test that runs builds or measures the machine shares it** with the other jobs: it must pass with 16 other jobs beside it. A bound of time in a test only ends a hang.
+- **A test whose result depends on the scheduler of the machine is opt-in**, in `tests/stress/`, which the suite does not run: a litmus test of memory order needs two threads that run at the same time, and a loaded machine with more threads than processors gives it no such time (`tests/stress/store_buffer_litmus.fm` passed the bound of 120 s on a CI runner on 2026-12-10). The property that such a test shows has a test of its own in `tests/` that reads the code: `tests/atomic_store_fence.fm` checks the `mfence` after a sequentially consistent store. Run them with `formula test tests/stress`.
 - **The place of an error is a fact that the test checks.** A test that points at the wrong token checks a wrong behaviour: before its annotation changes, the place must be the construct that the test is about.
-- **Machine bytes are no stable fact** (decision of the owner, 2026-12-09). The old files held byte lists in `// code: name:` and `// release code:` lines, which the runner never compared: each of the 14 files named bytes that the compiler no longer gave. A property of the code is a pattern over the IR.
+- **Machine bytes are no stable fact** (decision of the owner, 2026-12-09). The old files held byte lists in `// code: name:` and `// release code:` lines, which the runner never compared: each of the 14 files named bytes that the compiler no longer gave. A property of the code is a pattern over the IR, or a pattern over the disassembly that names the instructions of the property.
 - **A negative test checks each error.** Until 2026-12-09 the old `// error:` passed on the first error of any kind, and 50 of the 80 negative tests no longer produced their error. A test that the compiler fails for a reason of the compiler is a fault, which its marks keep visible, not a stale text to accept.
 - **A known fault stays in `tests/`.** A test that does not run is forgotten; a file with `fault` and `missing` marks runs each time and says when its fault is gone.
 

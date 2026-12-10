@@ -4,10 +4,12 @@
 // Formula compiler. Provides both the minimal standalone PE32+ writer
 // (`write_pe32plus_file`, importing `ExitProcess` from `kernel32.dll`)
 // and the full ASLR-relocatable writer (`emit_windows_pe_with_imports`,
-// importing arbitrary `kernel32.dll` foreign symbols with `.bound` Win64
+// importing each foreign procedure from the DLL that its `#foreign` block names, with `.bound` Win64
 // startup stub and `.reloc` DIR64 base relocations).
 
 #import "std:memory"
+#import "std:strings"
+#import "std:sys/windows"
 encoder :: #import "std:arch/amd64"
 #import "../checker"
 
@@ -303,8 +305,65 @@ Pe_Out_Section :: struct {
 	flags:     u32,
 }
 
+// The DLL of a foreign procedure, in lower case with no extension: `kernel32` for a block `#foreign _`, else the library
+// that its block names with no `system:`, folder or extension (`ws2_32 :: #foreign "system:Ws2_32.lib"` gives
+// `ws2_32`), as `windows.dll_exports` names a DLL.
+@(private = "file")
+pe_import_dll :: proc(arena: ^memory.Arena, library: string) -> string {
+	if len(library) == 0 do return "kernel32"
+	name := library
+	if strings.has_prefix(name, "system:") do name = name[len("system:"):]
+	for index := len(name) - 1; index >= 0; index -= 1 {
+		if name[index] == '/' || name[index] == '\\' {
+			name = name[index + 1:]
+			break
+		}
+	}
+	lower, ok := memory.arena_allocate_bytes_uninitialized(arena, len(name), 1)
+	if !ok do return name
+	for index in 0 ..< len(name) {
+		character := name[index]
+		lower[index] = character + ('a' - 'A') if character >= 'A' && character <= 'Z' else character
+	}
+	result := transmute(string)lower
+	if strings.has_suffix(result, ".lib") || strings.has_suffix(result, ".dll") do result = result[:len(result) - 4]
+	return result
+}
+
+// The error of a foreign procedure that its DLL does not export, at its declaration; it names a listed DLL that exports
+// the procedure.
+@(private = "file")
+pe_import_refused :: proc(program: ^checker.Program, symbol: u32, dll: string, name: string) {
+	s := program.symbols[symbol]
+	token := u32(0)
+	if u32(s.file_index) < program.file_count && s.decl_node != 0 && int(s.decl_node) < len(program.files[s.file_index].ast.nodes) {
+		token = program.files[s.file_index].ast.nodes[s.decl_node].token
+	}
+	b := strings.builder_make(0, memory.arena_allocator(program.arena))
+	_, _ = strings.builder_write_string(&b, dll)
+	_, _ = strings.builder_write_string(&b, ".dll exports no procedure `")
+	_, _ = strings.builder_write_string(&b, name)
+	_, _ = strings.builder_write_string(&b, "`, so Windows would refuse to start the program")
+	for other in windows.EXPORT_LIST_DLLS {
+		if other == dll do continue
+		if exported, _ := windows.dll_exports(other, name); exported {
+			_, _ = strings.builder_write_string(&b, "; ")
+			_, _ = strings.builder_write_string(&b, other)
+			_, _ = strings.builder_write_string(&b, ".dll exports it: declare it in a block that names that library, `")
+			_, _ = strings.builder_write_string(&b, other)
+			_, _ = strings.builder_write_string(&b, " :: #foreign \"system:")
+			_, _ = strings.builder_write_string(&b, other)
+			_, _ = strings.builder_write_string(&b, ".lib\"` and `#foreign ")
+			_, _ = strings.builder_write_string(&b, other)
+			_, _ = strings.builder_write_string(&b, " { ... }`")
+			break
+		}
+	}
+	checker.program_error(program, s.file_index, token, strings.to_string(&b))
+}
+
 // Emits a full ASLR-relocatable Windows x86-64 PE32+ executable with `.idata`
-// `kernel32.dll` imports, `.bound` Win64 startup stub, and `.reloc` DIR64 base relocations.
+// imports from each DLL, `.bound` Win64 startup stub, and `.reloc` DIR64 base relocations.
 emit_windows_pe_with_imports :: proc(arena: ^memory.Arena, program: ^checker.Program, output_path: string, release_mode: bool, no_simd: bool) -> bool {
 	if program.entry_symbol == 0 {
 		checker.program_error(program, checker.NO_FILE, 0, "root module has no 'main' procedure")
@@ -330,36 +389,90 @@ emit_windows_pe_with_imports :: proc(arena: ^memory.Arena, program: ^checker.Pro
 		return false
 	}
 
-	// Collect unique imported kernel32 procedure names (always including ExitProcess).
-	imp_cap := len(img.foreign_syms) + 2
-	imp_raw, imp_ok := memory.arena_allocate_bytes(arena, imp_cap * size_of(string), align_of(string))
-	iat_raw, iat_ok := memory.arena_allocate_bytes(arena, imp_cap * size_of(int), align_of(int))
-	if !imp_ok || !iat_ok do return false
-	imp_names := ([^]string)(raw_data(imp_raw))[:imp_cap]
-	imp_iat_rvas := ([^]int)(raw_data(iat_raw))[:imp_cap]
+	// The imports: each foreign procedure from the DLL of its block, each name checked against the exports of its DLL
+	// when the repository lists them (src/md/infrastructure/outputs.md, the section of Windows), and ExitProcess of
+	// kernel32.dll, which the entry stub calls.
+	foreign_count := len(img.foreign_syms)
+	imp_cap := foreign_count + 1
+	imp_names, names_ok := memory.arena_allocate_slice(arena, string, imp_cap)
+	imp_dlls, dlls_ok := memory.arena_allocate_slice(arena, string, imp_cap)
+	imp_slots, slots_ok := memory.arena_allocate_slice(arena, int, imp_cap)
+	symbol_imports, symbols_ok := memory.arena_allocate_slice(arena, int, foreign_count)
+	if !names_ok || !dlls_ok || !slots_ok || !symbols_ok do return false
 	imp_count := 0
-	exit_idx := -1
-
-	for sid in img.foreign_syms {
+	refused := false
+	for sid, index in img.foreign_syms {
+		symbol_imports[index] = -1
 		s := program.symbols[sid]
 		name := s.link_name if len(s.link_name) > 0 else s.name
 		if len(name) == 0 do continue
-		dup := false
+		dll := pe_import_dll(arena, s.foreign_module)
+		// Windows refuses at its start a program that imports a name that its DLL does not export, where Wine gives
+		// the name a stub.
+		if exported, listed := windows.dll_exports(dll, name); listed && !exported {
+			pe_import_refused(program, sid, dll, name)
+			refused = true
+			continue
+		}
+		found := -1
 		for k in 0 ..< imp_count {
-			if imp_names[k] == name {
-				dup = true
+			if imp_names[k] == name && imp_dlls[k] == dll {
+				found = k
 				break
 			}
 		}
-		if dup do continue
-		if name == "ExitProcess" do exit_idx = imp_count
-		imp_names[imp_count] = name
-		imp_count += 1
+		if found < 0 {
+			found = imp_count
+			imp_names[imp_count] = name
+			imp_dlls[imp_count] = dll
+			imp_count += 1
+		}
+		symbol_imports[index] = found
+	}
+	if refused do return false
+	exit_idx := -1
+	for k in 0 ..< imp_count {
+		if imp_names[k] == "ExitProcess" && imp_dlls[k] == "kernel32" {
+			exit_idx = k
+			break
+		}
 	}
 	if exit_idx < 0 {
 		exit_idx = imp_count
 		imp_names[imp_count] = "ExitProcess"
+		imp_dlls[imp_count] = "kernel32"
 		imp_count += 1
+	}
+
+	// One table for each DLL, in the order of the names of the DLLs, with its imports in the order of the program, so
+	// the bytes do not depend on the order of the files. A table ends with a zero entry.
+	dll_names, dll_names_ok := memory.arena_allocate_slice(arena, string, imp_count)
+	dll_first_slots, first_ok := memory.arena_allocate_slice(arena, int, imp_count)
+	if !dll_names_ok || !first_ok do return false
+	dll_count := 0
+	for k in 0 ..< imp_count {
+		at := 0
+		// strings.compare, not `<`: the seed compiler fm2 does not order strings (src/md/infrastructure/bootstrap_seed.md).
+		for at < dll_count && strings.compare(dll_names[at], imp_dlls[k]) < 0 do at += 1
+		if at < dll_count && dll_names[at] == imp_dlls[k] do continue
+		for move := dll_count; move > at; move -= 1 do dll_names[move] = dll_names[move - 1]
+		dll_names[at] = imp_dlls[k]
+		dll_count += 1
+	}
+	slot_count := imp_count + dll_count
+	slot_imports, slot_imports_ok := memory.arena_allocate_slice(arena, int, slot_count)
+	if !slot_imports_ok do return false
+	slot := 0
+	for g in 0 ..< dll_count {
+		dll_first_slots[g] = slot
+		for k in 0 ..< imp_count {
+			if imp_dlls[k] != dll_names[g] do continue
+			imp_slots[k] = slot
+			slot_imports[slot] = k
+			slot += 1
+		}
+		slot_imports[slot] = -1
+		slot += 1
 	}
 
 	// Sort and deduplicate 64-bit internal pointer rebases for `.reloc`.
@@ -409,15 +522,17 @@ emit_windows_pe_with_imports :: proc(arena: ^memory.Arena, program: ^checker.Pro
 		}
 	}
 
-	// Compute `.idata` layout: IAT, IDT (2 descriptors), ILT, "kernel32.dll", Hint/Names.
-	dll_name := "kernel32.dll"
-	iat_size := (imp_count + 1) * 8
+	// Compute `.idata` layout: IAT, IDT (a descriptor for each DLL and a zero one), ILT, the names of the DLLs,
+	// Hint/Names.
+	iat_size := slot_count * 8
 	idt_offset := iat_size
-	idt_size := 2 * PE_IMPORT_DESC_SIZE
+	idt_size := (dll_count + 1) * PE_IMPORT_DESC_SIZE
 	ilt_offset := memory.align_forward(idt_offset + idt_size, 8)
 	ilt_size := iat_size
 	dll_offset := ilt_offset + ilt_size
-	hints_offset := memory.align_forward(dll_offset + len(dll_name) + 1, 2)
+	dll_cursor := dll_offset
+	for g in 0 ..< dll_count do dll_cursor += len(dll_names[g]) + len(".dll") + 1
+	hints_offset := memory.align_forward(dll_cursor, 2)
 	id_cursor := hints_offset
 	for k in 0 ..< imp_count {
 		id_cursor = memory.align_forward(id_cursor + 2 + len(imp_names[k]) + 1, 2)
@@ -519,40 +634,41 @@ emit_windows_pe_with_imports :: proc(arena: ^memory.Arena, program: ^checker.Pro
 		pe_put_u64(out, at, pe_get_u64(out, at) + IMAGE_BASE + u64(IMAGE_PLACE))
 	}
 
-	// Write `.idata`: IAT, IDT, ILT, DLL name, Hint/Names.
-	_ = pe_write_cstr_aligned(out, idata_file_at + dll_offset, dll_name)
-	pe_put_u32(out, idata_file_at + idt_offset + 0, u64(idata_place + ilt_offset))
-	pe_put_u32(out, idata_file_at + idt_offset + 12, u64(idata_place + dll_offset))
-	pe_put_u32(out, idata_file_at + idt_offset + 16, u64(idata_place))
+	// Write `.idata`: IAT, IDT, ILT, the names of the DLLs, Hint/Names.
+	dll_cursor = dll_offset
+	for g in 0 ..< dll_count {
+		descriptor := idata_file_at + idt_offset + g * PE_IMPORT_DESC_SIZE
+		pe_put_u32(out, descriptor + 0, u64(idata_place + ilt_offset + dll_first_slots[g] * 8))
+		pe_put_u32(out, descriptor + 12, u64(idata_place + dll_cursor))
+		pe_put_u32(out, descriptor + 16, u64(idata_place + dll_first_slots[g] * 8))
+		for index in 0 ..< len(dll_names[g]) do out[idata_file_at + dll_cursor + index] = dll_names[g][index]
+		dll_cursor += len(dll_names[g])
+		_ = pe_write_cstr_aligned(out, idata_file_at + dll_cursor, ".dll")
+		dll_cursor += len(".dll") + 1
+	}
 
 	hcur := hints_offset
-	for k in 0 ..< imp_count {
+	for s in 0 ..< slot_count {
+		k := slot_imports[s]
+		if k < 0 do continue
 		hint_rva := u64(idata_place + hcur)
 		pe_put_u16(out, idata_file_at + hcur, 0)
 		hcur = pe_write_cstr_aligned(out, idata_file_at + hcur + 2, imp_names[k]) - idata_file_at
-		pe_put_u64(out, idata_file_at + k * 8, hint_rva)
-		pe_put_u64(out, idata_file_at + ilt_offset + k * 8, hint_rva)
-		imp_iat_rvas[k] = idata_place + k * 8
+		pe_put_u64(out, idata_file_at + s * 8, hint_rva)
+		pe_put_u64(out, idata_file_at + ilt_offset + s * 8, hint_rva)
 	}
 
 	// Patch every referenced foreign stub in `.text` with `jmp qword ptr [rip + iat_rva]`.
-	for sid in img.foreign_syms {
+	for sid, index in img.foreign_syms {
 		s := program.symbols[sid]
-		name := s.link_name if len(s.link_name) > 0 else s.name
-		matched := -1
-		for k in 0 ..< imp_count {
-			if imp_names[k] == name {
-				matched = k
-				break
-			}
-		}
+		matched := symbol_imports[index]
 		if matched < 0 do return false
 		decl := int(s.code_offset)
 		if decl < 0 || decl + 6 > rodata do return false
 		jat := text_file_at + decl
 		out[jat + 0] = encoder.OPCODE_GROUP5
 		out[jat + 1] = encoder.MODRM_JMP_RIP
-		pe_put_u32(out, jat + 2, u64(u32(i32(imp_iat_rvas[matched] - (IMAGE_PLACE + decl + 6)))))
+		pe_put_u32(out, jat + 2, u64(u32(i32((idata_place + imp_slots[matched] * 8) - (IMAGE_PLACE + decl + 6)))))
 	}
 
 	// Emit 32-byte Win64 entry stub in `.bound` (sets r15 = default context, calls main, calls ExitProcess).
@@ -569,7 +685,7 @@ emit_windows_pe_with_imports :: proc(arena: ^memory.Arena, program: ^checker.Pro
 	for i in 0 ..< 32 do out[bound_file_at + i] = stub[i]
 	pe_put_u32(out, bound_file_at + 0x0D, u64(u32(i32((IMAGE_PLACE + ctx_place) - (bound_place + 0x11)))))
 	pe_put_u32(out, bound_file_at + 0x12, u64(u32(i32((IMAGE_PLACE + main_off) - (bound_place + 0x16)))))
-	pe_put_u32(out, bound_file_at + 0x1A, u64(u32(i32(imp_iat_rvas[exit_idx] - (bound_place + 0x1E)))))
+	pe_put_u32(out, bound_file_at + 0x1A, u64(u32(i32((idata_place + imp_slots[exit_idx] * 8) - (bound_place + 0x1E)))))
 
 	// Emit `.reloc` DIR64 base relocation blocks.
 	if reloc_size > 0 {
