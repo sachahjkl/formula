@@ -5,7 +5,7 @@
 #import "std:strings"
 #import "std:sys/windows"
 #import "std:temporal"
-#import "std:text/utf8"
+#import "std:text/utf16"
 
 @(private)
 append_windows_argument :: proc(builder: ^strings.Builder, argument: string) -> bool {
@@ -45,7 +45,7 @@ append_windows_argument :: proc(builder: ^strings.Builder, argument: string) -> 
 }
 
 @(private)
-build_windows_command_line :: proc(command: []string, allocator: Allocator) -> (wide_command: []u16, err: Error) {
+build_windows_command_line :: proc(command: []string, allocator: Allocator) -> (command_utf16: []u16, err: Error) {
 	builder := strings.builder_make(64, allocator)
 	defer strings.destroy(&builder)
 
@@ -62,29 +62,12 @@ build_windows_command_line :: proc(command: []string, allocator: Allocator) -> (
 		if strings.builder_write_byte(&builder, ' ') != .None do return nil, .Out_Of_Memory
 		if !append_windows_argument(&builder, command[index]) do return nil, .Out_Of_Memory
 	}
-	return windows_utf8_to_utf16_alloc(strings.to_string(&builder), false, allocator)
+	units, encode_err := utf16.encode_alloc(strings.to_string(&builder), allocator)
+	return units, allocator_error_to_os_error(encode_err)
 }
 
 @(private)
-append_utf8_to_utf16_units :: proc(units: ^collections.Array(u16), text: string) -> bool {
-	cursor := 0
-	for cursor < len(text) {
-		code_point, width := utf8.decode_rune(text[cursor:])
-		if width <= 0 do break
-		cursor += width
-		if code_point <= 0xFFFF {
-			if collections.append(units, u16(code_point)) != .None do return false
-		} else {
-			adjusted := code_point - 0x10000
-			if collections.append(units, u16(0xD800 | (adjusted >> 10))) != .None do return false
-			if collections.append(units, u16(0xDC00 | (adjusted & 0x3FF))) != .None do return false
-		}
-	}
-	return collections.append(units, u16(0)) == .None
-}
-
-@(private)
-build_windows_environment_block :: proc(extra_environment: []string, allocator: Allocator) -> (wide_block: []u16, err: Error) {
+build_windows_environment_block :: proc(extra_environment: []string, allocator: Allocator) -> (block_utf16: []u16, err: Error) {
 	if len(extra_environment) == 0 do return nil, .None
 	base_entries, env_err := platform_environ_list(allocator)
 	if env_err != .None do return nil, env_err
@@ -117,33 +100,28 @@ build_windows_environment_block :: proc(extra_environment: []string, allocator: 
 		}
 	}
 
-	units := collections.array_make(u16, 256, allocator)
-	defer collections.destroy(&units)
+	// Each entry and its NUL, then the NUL of the block, which encode_alloc writes.
+	builder := strings.builder_make(256, allocator)
+	defer strings.destroy(&builder)
 	entry_slice := collections.to_slice(&entries)
 	for entry in entry_slice {
-		if !append_utf8_to_utf16_units(&units, entry) do return nil, .Out_Of_Memory
+		if _, write_err := strings.builder_write_string(&builder, entry); write_err != .None do return nil, .Out_Of_Memory
+		if strings.builder_write_byte(&builder, 0) != .None do return nil, .Out_Of_Memory
 	}
 	if len(entry_slice) == 0 {
-		if collections.append(&units, u16(0)) != .None do return nil, .Out_Of_Memory
+		if strings.builder_write_byte(&builder, 0) != .None do return nil, .Out_Of_Memory
 	}
-	if collections.append(&units, u16(0)) != .None do return nil, .Out_Of_Memory
-
-	slice := collections.to_slice(&units)
-	out, slice_err := memory.make_slice_non_zeroed(u16, len(slice), allocator)
-	if slice_err != .None do return nil, allocator_error_to_os_error(slice_err)
-	for index in 0 ..< len(slice) {
-		out[index] = slice[index]
-	}
-	return out, .None
+	units, encode_err := utf16.encode_alloc(strings.to_string(&builder), allocator)
+	return units, allocator_error_to_os_error(encode_err)
 }
 
 @(private)
 windows_prepare_stdio_handle :: proc(spec: File, default_device: u32, is_input: bool) -> (handle: windows.Handle, owned: bool, err: Error) {
 	if spec.kind == .Null {
-		nul_wide := [4]u16{'N', 'U', 'L', 0}
+		nul_utf16 := [4]u16{'N', 'U', 'L', 0}
 		access := windows.GENERIC_READ if is_input else windows.GENERIC_WRITE
 		share := windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE
-		nul_handle, opened := windows.file_open(windows.wstring(&nul_wide[0]), access, share, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL)
+		nul_handle, opened := windows.file_open(windows.wstring(&nul_utf16[0]), access, share, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL)
 		if !opened do return nil, false, windows_error_to_error(windows.last_error())
 		_ = windows.handle_set_inheritable(nul_handle, true)
 		return nul_handle, true, .None
@@ -174,22 +152,24 @@ platform_process_start :: proc(desc: Process_Desc) -> (proc_handle: Process, err
 	defer memory.growing_arena_destroy(&prep_arena)
 	prep_alloc := memory.growing_arena_allocator(&prep_arena)
 
-	wide_command, cmd_err := build_windows_command_line(desc.command, prep_alloc)
-	if cmd_err != .None || len(wide_command) == 0 do return Process{}, cmd_err
+	command_utf16, cmd_err := build_windows_command_line(desc.command, prep_alloc)
+	if cmd_err != .None || len(command_utf16) == 0 do return Process{}, cmd_err
 
-	cwd_ptr: [^]u16 = nil
+	working_directory_scratch: utf16.Scratch
+	defer utf16.scratch_release(&working_directory_scratch)
+	working_directory_utf16: windows.wstring = nil
 	if len(desc.working_dir) > 0 {
-		wide_cwd, cwd_err := windows_utf8_to_utf16_alloc(desc.working_dir, true, prep_alloc)
-		if cwd_err != .None || len(wide_cwd) == 0 do return Process{}, cwd_err
-		cwd_ptr = raw_data(wide_cwd)
+		encoded, cwd_err := windows_utf16_encode(&working_directory_scratch, desc.working_dir, true)
+		if cwd_err != .None do return Process{}, cwd_err
+		working_directory_utf16 = encoded
 	}
 
 	env_ptr: rawptr = nil
 	creation_flags: u32 = 0
 	if len(desc.env) > 0 {
-		wide_env, env_err := build_windows_environment_block(desc.env, prep_alloc)
-		if env_err != .None || len(wide_env) == 0 do return Process{}, env_err
-		env_ptr = raw_data(wide_env)
+		environment_utf16, env_err := build_windows_environment_block(desc.env, prep_alloc)
+		if env_err != .None || len(environment_utf16) == 0 do return Process{}, env_err
+		env_ptr = raw_data(environment_utf16)
 		creation_flags = windows.CREATE_UNICODE_ENVIRONMENT
 	}
 
@@ -226,7 +206,7 @@ platform_process_start :: proc(desc: Process_Desc) -> (proc_handle: Process, err
 	}
 
 	info: windows.Process_Information
-	created := windows.process_create(nil, windows.wstring(raw_data(wide_command)), inherit_handles, creation_flags, &startup, &info, env_ptr, windows.wstring(cwd_ptr))
+	created := windows.process_create(nil, windows.wstring(raw_data(command_utf16)), inherit_handles, creation_flags, &startup, &info, env_ptr, working_directory_utf16)
 	last := windows.last_error()
 
 	if in_owned do _ = windows.file_close(startup.std_input)
