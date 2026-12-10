@@ -4,7 +4,7 @@
 
 - **The compiler** reads Formula source and writes x86-64 machine code for Linux, Windows and Modus, and WebAssembly modules.
 - **The targets of speed**: debug at 1,000,000 lines per second (floor 300,000), release at 300,000 lines per second with code at most 1.5 times the time of LLVM on the measure runs of modus ([speed_budget.md](speed_budget.md)).
-- **This file describes the self-hosted compiler** in `src/`: `src/checker`, `src/ir`, `src/codegen`, `src/commands` (the commands as procedures), `src/events` and `src/reporter` (what the commands report, and its forms for a terminal, a pipe and JSON) and `src/driver` (the command line), with the lexer and the parser in `library/lang` ([selfhost.md](selfhost.md)). The seed chain has its own design ([bootstrap_seed.md](bootstrap_seed.md)).
+- **This file describes the self-hosted compiler** in `src/`: `src/checker`, `src/ir`, `src/codegen`, `src/commands` (the commands as procedures), `src/trace` (the trace of the compiler: its spans and its events) and `src/sinks` (what reads the trace: the display for a terminal, a pipe and JSON, `formula measure`, the timeline of `--trace`) and `src/driver` (the command line), with the lexer and the parser in `library/lang` ([selfhost.md](selfhost.md)). The seed chain has its own design ([bootstrap_seed.md](bootstrap_seed.md)).
 
 ## Constraints
 
