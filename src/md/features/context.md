@@ -46,7 +46,7 @@ entry :: proc "c" (record: ^operation.Context) -> ! {
 }
 ```
 
-The size of `Context` is a measure: the base fields take 80 bytes. A copy at each `push_context` costs its size; the compiler gives a warning above 256 bytes.
+The size of `Context` is a measure: the base fields take 80 bytes. A copy at each `push_context` costs its size. A large context is a choice of the program, not a fault, so it gives no warning (decided on 2026-12-10; [diagnostics.md](diagnostics.md), "Warnings").
 
 ## How the context travels
 
