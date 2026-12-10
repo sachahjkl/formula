@@ -7,6 +7,7 @@
 #import "std:lang/lexer"
 #import "std:lang/parser"
 encoder :: #import "std:arch/amd64"
+#import "../backend/amd64"
 #import "../checker"
 
 WS_INIT_REBASE_CAP :: 256
@@ -218,6 +219,20 @@ image_record :: proc(arena: ^memory.Arena, program: ^checker.Program, output: ch
 			slot    = slot,
 		}
 	}
+	exports, exports_ok := memory.arena_allocate_slice(arena, image.Export, len(output.export_syms))
+	if !codegen_allocated(program, exports_ok, len(output.export_syms) * size_of(image.Export), " bytes to the exports of the image") do return {}, false
+	for sid, index in output.export_syms {
+		proc_type := program.types[program.symbols[sid].type_id]
+		parameters, parameters_ok := memory.arena_allocate_slice(arena, string, int(proc_type.field_count))
+		if !codegen_allocated(program, parameters_ok, int(proc_type.field_count) * size_of(string), " bytes to the parameters of an export") do return {}, false
+		for parameter in u32(0) ..< proc_type.field_count do parameters[parameter] = program.fields[proc_type.first_field + parameter].name
+		exports[index] = image.Export{
+			name       = module_export_name(program, sid),
+			place      = int(output.export_places[index]),
+			parameters = parameters,
+			has_result = proc_type.return_type != checker.TYPE_VOID,
+		}
+	}
 	record = image.Image{
 		bytes           = output.image,
 		rebases         = output.rebases,
@@ -242,6 +257,7 @@ image_record :: proc(arena: ^memory.Arena, program: ^checker.Program, output: ch
 		thread_locals        = thread_locals,
 		files                = files,
 		lines                = lines,
+		exports              = exports,
 	}
 	return record, true
 }
@@ -267,10 +283,12 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 	r_bytes, rok := memory.arena_allocate_bytes(arena, int(program.symbol_count + 1) * size_of(bool), 1)
 	if !codegen_allocated(program, ok1, WS_CODE_CAP, " bytes to the code") || !codegen_allocated(program, ok2, WS_RODATA_CAP, " bytes to the read-only data") || !codegen_allocated(program, ok3, CODEGEN_DEFAULT_PATCH_CAP * size_of(Patch), " bytes to the patches of the code") || !codegen_allocated(program, ok_rs, RODATA_STR_BUCKETS * size_of(Rodata_Str_Entry), " bytes to the table of the strings") || !codegen_allocated(program, rok, int(program.symbol_count + 1), " bytes to the marks of the reachable symbols") do return fail
 
+	// A module of modus is always for modus, which probes each page of a large frame: a build of the kernel names
+	// another `TARGET_OS` (`--define TARGET_OS=Freestanding`) for its library.
 	ws_target: Target_OS = .Linux
 	if program.target_os == "Windows" {
 		ws_target = .Windows
-	} else if program.target_os == "Modus" {
+	} else if program.target_os == "Modus" || purpose == .Module {
 		ws_target = .Modus
 	}
 
@@ -318,15 +336,18 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 		}
 	}
 
-	// Reserve default Context bytes at the start of `.rodata` (always non-empty so `rodata_sym != 0`).
+	// Reserve default Context bytes at the start of `.rodata` (always non-empty so `rodata_sym != 0`). A module of
+	// modus has no start, and the entry of each export passes no context, so nothing would read the block.
 	ctx_ro_off := cg.rodata.length
-	ctx_ro_size := u32(64)
-	if program.context_type != checker.TYPE_INVALID {
-		csz := program.types[program.context_type].size
-		if csz > ctx_ro_size do ctx_ro_size = csz
-	}
-	for _ in u32(0) ..< ctx_ro_size {
-		encoder.emit_u8(&cg.rodata, 0)
+	if purpose != .Module {
+		ctx_ro_size := u32(64)
+		if program.context_type != checker.TYPE_INVALID {
+			csz := program.types[program.context_type].size
+			if csz > ctx_ro_size do ctx_ro_size = csz
+		}
+		for _ in u32(0) ..< ctx_ro_size {
+			encoder.emit_u8(&cg.rodata, 0)
+		}
 	}
 
 	// Two-pass writable global layout: initialized globals first, zero-initialized globals at `.data` tail (`.bss`).
@@ -420,11 +441,30 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 	proc_count := 0
 	foreign_count := 0
 
-	if !emit_all_procedures(&cg, reachable_slice, .Jmp_Rel32_Int3, proc_syms, &proc_count, foreign_syms, &foreign_count, true) {
+	// A module of modus imports no foreign procedure: the stub of one stops the process.
+	stub_kind: Foreign_Stub_Kind = .Ud2 if purpose == .Module else .Jmp_Rel32_Int3
+	if !emit_all_procedures(&cg, reachable_slice, stub_kind, proc_syms, &proc_count, foreign_syms, &foreign_count, true) {
 		return fail
 	}
+	// The entry of each export of a module of modus, after the procedures: the convention of a caller of modus
+	// (`amd64.emit_module_export_thunk`).
+	export_syms: []u32
+	export_places: []u32
+	if purpose == .Module {
+		exports_bytes, ok_exports := memory.arena_allocate_bytes(arena, int(program.symbol_count + 1) * size_of(u32), align_of(u32))
+		places_bytes, ok_places := memory.arena_allocate_bytes(arena, int(program.symbol_count + 1) * size_of(u32), align_of(u32))
+		if !codegen_allocated(program, ok_exports && ok_places, 2 * int(program.symbol_count + 1) * size_of(u32), " bytes to the exports of the module") do return fail
+		export_syms = ([^]u32)(raw_data(exports_bytes))[:program.symbol_count + 1]
+		export_count := module_exports(program, export_syms)
+		if export_count == 0 {
+			checker.program_error(program, checker.NO_FILE, 0, "a module of modus has no `@(export)`, `entry` or `main` procedure")
+			return fail
+		}
+		export_syms = export_syms[:export_count]
+		export_places = ([^]u32)(raw_data(places_bytes))[:export_count]
+		for sid, index in export_syms do export_places[index] = amd64.emit_module_export_thunk(&cg, sid)
+	}
 	if !codegen_buffers_kept(&cg) do return fail
-
 	// Serialize all static `.data` global initializers BEFORE finalizing section offsets so any
 	// `.rodata` blobs emitted (strings, `#load` payloads, slice backing arrays) are included in `cg.rodata`.
 	static_data, data_relocs, _, sd_ok := serialize_static_data_globals(&cg, reachable_slice, object)
@@ -455,8 +495,8 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 	// Compute flat `[text | rodata | data]` section offsets (page-aligned for ELF/PE segments).
 	rodata_start := u32(memory.align_forward(int(cg.code.length), IMAGE_PAGE_SIZE))
 	if rodata_start == 0 do rodata_start = IMAGE_PAGE_SIZE
+	// Empty only in a module of modus, which then has no page of constant data.
 	rodata_aligned := u32(memory.align_forward(int(cg.rodata.length), IMAGE_PAGE_SIZE))
-	if rodata_aligned == 0 do rodata_aligned = IMAGE_PAGE_SIZE
 	data_start := rodata_start + rodata_aligned
 	data_bytes := u32(memory.align_forward(int(cg.data_size), IMAGE_PAGE_SIZE))
 	if data_bytes == 0 do data_bytes = IMAGE_PAGE_SIZE
@@ -560,7 +600,7 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 		data_start      = data_start,
 		code_size       = cg.code.length,
 		rodata_size     = cg.rodata.length,
-		context_place   = i64(rodata_start + ctx_ro_off),
+		context_place   = i64(rodata_start + ctx_ro_off) if purpose != .Module else -1,
 		startup_place   = i64(program.symbols[startup].code_offset) if startup != 0 && reachable_slice[startup] else -1,
 		proc_syms       = proc_syms[:proc_count],
 		foreign_syms    = foreign_syms[:foreign_count],
@@ -574,6 +614,8 @@ compile_image :: proc(arena: ^memory.Arena, program: ^checker.Program, release: 
 		thread_local_syms          = thread_local_syms,
 		line_rows       = line_rows,
 		procedure_lines = procedure_lines,
+		export_syms     = export_syms,
+		export_places   = export_places,
 		ok              = true,
 	}
 }
