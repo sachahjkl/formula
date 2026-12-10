@@ -1,0 +1,3 @@
+type: Added
+
+**std:sys/linux names the first kernel of each syscall and newer flag, and `close_range` works from Linux 4.18**: `linux.KERNEL_FLOOR` and the releases `linux.KERNEL_4_18` to `linux.KERNEL_6_17`, with `linux.version_parse` and `linux.version_text`. `library/sys/linux/syscalls.txt` gives the first release of Linux of each x86-64 syscall, and the comment of each flag newer than 4.18 names its release and the commit of Linux that added it, as `PIDFD_THREAD` from 6.9. `linux.close_range`, from 5.9, closes or marks the descriptors that `/proc/self/fd` lists on an older kernel (`linux.close_range_listed`), and a program built for 5.9 or later holds no such code.

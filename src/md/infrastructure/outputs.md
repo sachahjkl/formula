@@ -12,7 +12,7 @@ Since step 5 of [../features/windows_availability.md](../features/windows_availa
 
 | Output | Who writes it | User |
 |---|---|---|
-| A module | The writer of modus, `modus:contract/module_file_writer`, translated to formula, run by the build program | modus, and a Linux host through the ELF wrapper |
+| A module | `std:binary/modus`, the one writer of the format, which modus imports (step 5 of [backends.md](backends.md), landing 7); before it lands, `src/codegen/modus.fm` for `formula build --target modus` and the writer of modus, `modus:contract/module_file_writer`, for build programs | modus, and a Linux host through the ELF wrapper |
 | The debug object of a module | The writer of modus, `modus:contract/debug_object`, translated, run by the build program | The stop reports and the debugger of modus |
 | The ELF wrapper of a module | A source module of formula, run by the build program | A Linux host: the tests of the compiler, the host tools |
 | An EFI application (PE32+) | `library/binary/pe` (`std:binary/pe`), run by the build program | The firmware: the boot program of modus |
@@ -21,7 +21,10 @@ Since step 5 of [../features/windows_availability.md](../features/windows_availa
 
 ## One writer of the module format
 
-The design of modus refuses a second writer of the module format: "Two writers drift apart" (`src/md/features/first_compiler.md` of modus). The owner decided this form on 2026-12-01: the build program calls the writer of modus, the same source that the tool of modus and the module `assemble` use, translated to formula and run by the interpreter of the compiler.
+The design of modus refuses a second writer of the module format: "Two writers drift apart" (`src/md/features/first_compiler.md` of modus).
+
+- **Formula's writer is the one implementation, and modus uses it** (decided by the owner on 2026-12-10). `std:binary/modus` is the one tested writer of the format, the union of what `src/codegen/modus.fm` and the writer of modus (`modus:contract/module_file_writer`) did: version 9, RELR rebases, exports, the debug data. `formula build --target modus` writes through it, and modus replaces its own writer by an import of `std:binary/modus` when its pin of formula moves. **A change of the format lands in formula first**, with its tests, then in modus through the pin. Step 5 of [backends.md](backends.md), landing 7, builds it.
+- Before, from 2026-12-01: the build program called the writer of modus, the same source that the tool of modus and the module `assemble` use, translated to formula and run by the interpreter of the compiler; and `formula build --target modus` wrote with `src/codegen/modus.fm`, a second writer. The points below describe that form until landing 7.
 
 - **The cost.** The main cost of the writer is the copy of the bytes of the segments, which the interpreter runs as a native copy. The rest is the tables of a module: thousands of records, not millions. Plan value: under 2% of the build of modus. The measure decides ([../features/metaprogramming.md](../features/metaprogramming.md), "Refused forms", native execution).
 - **The description of the exports.** The tool of modus reads the Odin sources to describe the exports today. With formula, the build program reads the typed declarations of the message `Typechecked` and gives the writer each description. The code that maps a type to a `module.Type` is a source module of modus, in formula.

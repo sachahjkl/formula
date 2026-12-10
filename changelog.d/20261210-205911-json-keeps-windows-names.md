@@ -1,0 +1,3 @@
+type: Changed
+
+**A Windows name written to JSON comes back as the same name**: the writer of `std:encoding/json` writes an unpaired surrogate of WTF-8, which `std:os` gives for such a name, as its `\u` escape (`\ud800`), where it wrote three U+FFFD, and the new `Parse_Options.keep_unpaired_surrogates` reads it back to the same bytes; without it, the reader refuses the escape with `Invalid_Surrogate`, as before. The trace of `std:trace/chrome`, `formula --format json` and `formula docs` write their strings through the same escaper: they wrote such a name as bytes that are not UTF-8, and now also write any other byte that is not UTF-8 as U+FFFD; `formula --format json` writes the controls 08 and 0C as `\b` and `\f`, where it wrote `\u0008` and `\u000c`.
