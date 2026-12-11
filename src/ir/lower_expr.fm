@@ -571,14 +571,46 @@ TRAP_UNION_VARIANT_PREFIX      :: "the union does not hold "
 // context is in force, the check reports through the default context (`FLAG_CHECK_DEFAULT_CONTEXT`); in a program that
 // sets no default handler it is a bare trap, as a call of nil would be. `flags` is `FLAG_TRAP_DEBUG` for a check that
 // only debug keeps.
-// Emits a nil-pointer trap for `#run` on the IR (`Program.lowering_for_run`), naming the pointer type as the AST
-// interpreter did (`a pointer of the type \`^Node\` is nil`). Native builds emit nothing here.
-lower_run_nil_check :: proc(lower: ^Lowerer, pointer: Value_Id, pointer_type: checker.Type_Id, token: u32) #no_bounds_check {
+// True when `node` is a bare name (`head`) or a field chain starting from a name (`node.next`), with no call, index,
+// dereference, or conversion in between.
+@(private = "file")
+run_nil_expr_is_name_or_field :: proc(f: ^checker.Source_File, node: u32) -> bool {
+	cur := node
+	for _ in 0 ..< 64 {
+		if cur == parser.NO_NODE do return false
+		cn := &f.ast.nodes[cur]
+		if cn.kind == .Expr_Ident do return true
+		if cn.kind == .Expr_Selector && cn.a != parser.NO_NODE {
+			cur = cn.a
+			continue
+		}
+		return false
+	}
+	return false
+}
+
+// Emits a nil-pointer trap for `#run` on the IR (`Program.lowering_for_run`). Names the pointer expression when it is a
+// name or field chain (`` `head` is nil ``, `` `node.next` is nil ``), and keeps the type form otherwise
+// (``a pointer of the type `^Node` is nil``). Native builds emit nothing here.
+lower_run_nil_check :: proc(lower: ^Lowerer, pointer: Value_Id, ptr_node: u32, pointer_type: checker.Type_Id, token: u32) #no_bounds_check {
 	if !lower.program.lowering_for_run || lower.failed do return
+	f := &lower.program.files[lower.file_index]
 	builder := strings.builder_make(0, memory.arena_allocator(lower.arena))
-	_, _ = strings.builder_write_string(&builder, "a pointer of the type `")
-	checker.append_program_type_name(lower.program, &builder, pointer_type)
-	_, _ = strings.builder_write_string(&builder, "` is nil")
+	named := false
+	if run_nil_expr_is_name_or_field(f, ptr_node) {
+		start, end := checker.node_span(lower.program, lower.file_index, ptr_node)
+		if start >= 0 && end > start && end <= len(f.ast.source) {
+			_ = strings.builder_write_byte(&builder, '`')
+			_, _ = strings.builder_write_string(&builder, f.ast.source[start:end])
+			_, _ = strings.builder_write_string(&builder, "` is nil")
+			named = true
+		}
+	}
+	if !named {
+		_, _ = strings.builder_write_string(&builder, "a pointer of the type `")
+		checker.append_program_type_name(lower.program, &builder, pointer_type)
+		_, _ = strings.builder_write_string(&builder, "` is nil")
+	}
 	not_nil := lower_binary(lower, .Not_Equal, .Unsigned_8, pointer, ir_constant_new(lower.function, .Integer_64, 0))
 	lower_trap_unless(lower, not_nil, strings.to_string(&builder), token)
 }
@@ -937,7 +969,7 @@ lower_address :: proc(lower: ^Lowerer, node: u32) -> Value_Id #no_bounds_check {
 
 	case .Expr_Deref:
 		ptr := lower_expr_scalar(lower, n.a)
-		if p.lowering_for_run do lower_run_nil_check(lower, ptr, f.node_types[n.a], n.token)
+		if p.lowering_for_run do lower_run_nil_check(lower, ptr, n.a, f.node_types[n.a], n.token)
 		return ptr
 
 	case .Expr_Context:
@@ -1051,7 +1083,7 @@ lower_address :: proc(lower: ^Lowerer, node: u32) -> Value_Id #no_bounds_check {
 		struct_tid := base_tid
 		if base_info.kind == .Pointer || base_info.kind == .Rel_Pointer {
 			base_addr = lower_expr_scalar(lower, n.a)
-			if p.lowering_for_run do lower_run_nil_check(lower, base_addr, f.node_types[n.a], n.token)
+			if p.lowering_for_run do lower_run_nil_check(lower, base_addr, n.a, f.node_types[n.a], n.token)
 			struct_tid = checker.type_unwrap_distinct(p, base_info.element_type)
 			base_info = &p.types[struct_tid]
 		} else if base_info.kind == .Struct || base_info.kind == .Any || base_info.is_soa || base_info.kind == .Array || base_info.kind == .Simd {
@@ -4680,16 +4712,17 @@ lower_indirect_call_into :: proc(lower: ^Lowerer, node: u32, dst_addr: Value_Id)
 	} else if dst_addr != NO_VALUE {
 		return lower_fail(lower, node)
 	}
-	// Collect positional arguments (reject named/default/variadic arguments cleanly).
-	arg_nodes := lower_node_list(lower, n.b)
-	if lower.failed do return NO_VALUE
-	arg_count := u32(len(arg_nodes))
-	for argument in arg_nodes {
-		if f.ast.nodes[argument].kind == .Field_Init do return lower_fail(lower, argument)
+	arg_offset := u32(1) if is_closure_call else u32(0)
+	if cpt.field_count < arg_offset do return lower_fail(lower, node)
+	user_param_count := cpt.field_count - arg_offset
+	forwards_memory := cpt.calling_convention == .Formula || cpt.calling_convention == .Contextless
+	variadic_index := user_param_count
+	for i in u32(0) ..< user_param_count {
+		pf := &p.fields[cpt.first_field + arg_offset + i]
+		if pf.is_c_vararg do return lower_fail(lower, node)
+		if pf.is_variadic do variadic_index = i
+		if !type_is_supported(p, pf.type_id) do return lower_fail(lower, node)
 	}
-	expected_user_args := cpt.field_count
-	if is_closure_call do expected_user_args = cpt.field_count - 1
-	if arg_count != expected_user_args do return lower_fail(lower, node)
 
 	// The callee runs before the arguments, as the source puts it first.
 	fn_ptr: Value_Id
@@ -4707,20 +4740,85 @@ lower_indirect_call_into :: proc(lower: ^Lowerer, node: u32, dst_addr: Value_Id)
 		if lower.failed do return NO_VALUE
 	}
 
-	arg_vals := lower_value_list(lower, arg_count + 1)
+	total_call_args := cpt.field_count
+	arg_vals := lower_value_list(lower, total_call_args)
+	given := lower_flag_list(lower, user_param_count)
 	if lower.failed do return NO_VALUE
-	total_call_args := arg_count
-	arg_offset := u32(0)
-	if is_closure_call {
-		arg_vals[0] = env_ptr
-		total_call_args = arg_count + 1
-		arg_offset = 1
+	if is_closure_call do arg_vals[0] = env_ptr
+
+	variadic_field_idx := arg_offset + variadic_index if variadic_index < user_param_count else cpt.field_count
+	variadic := lower_variadic_begin(lower, node, 0, variadic_field_idx, cpt)
+	position := u32(0)
+	for cur := n.b; cur != parser.NO_NODE; cur = f.ast.nodes[cur].next {
+		an := f.ast.nodes[cur]
+		if an.kind != .Field_Init && position >= variadic_index {
+			lower_variadic_element(lower, &variadic, cur)
+			if lower.failed do return NO_VALUE
+			position += 1
+			continue
+		}
+		argument_type := f.node_types[cur]
+		if an.kind != .Field_Init && argument_type != checker.TYPE_INVALID && p.types[checker.type_unwrap_distinct(p, argument_type)].kind == .Tuple {
+			tuple := &p.types[checker.type_unwrap_distinct(p, argument_type)]
+			results := lower_slot_of(lower, argument_type)
+			lower_expr_into(lower, cur, results, argument_type)
+			for k in u32(0) ..< tuple.field_count {
+				if position >= variadic_index || given[position] do return lower_fail(lower, node)
+				result_field := &p.fields[tuple.first_field + k]
+				parameter_type := p.fields[cpt.first_field + arg_offset + position].type_id
+				address := lower_add_offset(lower, results, i64(result_field.offset))
+				if type_is_register_value(p, parameter_type) {
+					result_kind, result_ok := ir_type_from_checker(p, result_field.type_id)
+					if !result_ok do return lower_fail(lower, node)
+					arg_vals[arg_offset + position] = lower_convert(lower, lower_load(lower, address, result_kind), result_field.type_id, parameter_type)
+				} else {
+					if checker.type_unwrap_distinct(p, result_field.type_id) != checker.type_unwrap_distinct(p, parameter_type) do return lower_fail(lower, node)
+					arg_vals[arg_offset + position] = address
+				}
+				given[position] = true
+				position += 1
+			}
+			if lower.failed do return NO_VALUE
+			continue
+		}
+		target := position
+		value_node := cur
+		if an.kind == .Field_Init {
+			name := checker.node_tok_text(p, lower.file_index, an.token)
+			target = user_param_count
+			for k in u32(0) ..< user_param_count {
+				if p.fields[cpt.first_field + arg_offset + k].name == name {
+					target = k
+					break
+				}
+			}
+			value_node = an.a
+		} else {
+			position += 1
+		}
+		if target >= user_param_count || given[target] do return lower_fail(lower, node)
+		given[target] = true
+		arg_vals[arg_offset + target] = lower_call_argument(lower, value_node, p.fields[cpt.first_field + arg_offset + target].type_id, forwards_memory)
+		if lower.failed do return NO_VALUE
 	}
-	for i in u32(0) ..< arg_count {
-		pf := &p.fields[cpt.first_field + i + arg_offset]
-		if pf.is_variadic || pf.is_c_vararg || pf.is_caller_location do return lower_fail(lower, node)
-		if !type_is_supported(p, pf.type_id) do return lower_fail(lower, node)
-		arg_vals[i + arg_offset] = lower_call_argument(lower, arg_nodes[i], pf.type_id, cpt.calling_convention == .Formula || cpt.calling_convention == .Contextless)
+	if variadic_index < user_param_count && !given[variadic_index] {
+		given[variadic_index] = true
+		arg_vals[arg_offset + variadic_index] = lower_variadic_end(lower, &variadic)
+		if lower.failed do return NO_VALUE
+	}
+	for i in u32(0) ..< user_param_count {
+		if given[i] do continue
+		pf := &p.fields[cpt.first_field + arg_offset + i]
+		if pf.is_caller_location {
+			arg_vals[arg_offset + i] = lower_caller_location(lower, node, pf.type_id)
+			if lower.failed do return NO_VALUE
+			continue
+		}
+		if !pf.has_default || pf.default_node == parser.NO_NODE do return lower_fail(lower, node)
+		saved_file := lower.file_index
+		lower.file_index = pf.default_file
+		arg_vals[arg_offset + i] = lower_call_argument(lower, pf.default_node, pf.type_id)
+		lower.file_index = saved_file
 		if lower.failed do return NO_VALUE
 	}
 
@@ -5146,7 +5244,13 @@ lower_expand_call :: proc(lower: ^Lowerer, call_node: u32, dst_slot: Value_Id) -
 			return lower_fail(lower)
 		}
 		rel := ab.local_id - lower.first_local
-		if ab.is_caller_loc do return lower_fail(lower)
+		if ab.is_caller_loc {
+			loc_addr := lower_caller_location(lower, call_node, ab.param_type)
+			if lower.failed do return NO_VALUE
+			if !lower.local_is_slot[rel] do return lower_fail(lower)
+			lower_copy_aggregate(lower, lower.local_slots[rel], loc_addr, ab.param_type)
+			continue
+		}
 		if ab.is_var_elem {
 			if !lower.local_is_slot[rel] do return lower_fail(lower)
 			elem_sz := p.types[checker.type_unwrap_distinct(p, ab.param_type)].size
@@ -5226,16 +5330,19 @@ lower_expand_call :: proc(lower: ^Lowerer, call_node: u32, dst_slot: Value_Id) -
 		}
 	}
 
-	is_scalar_ret := dst_slot == NO_VALUE && mpt.return_count > 0
+	is_scalar_ret := false
 	ret_slot := dst_slot
 	ret_ir := Ir_Type.Void
-	if is_scalar_ret {
+	if dst_slot == NO_VALUE && mpt.return_count > 0 {
 		rk, rkok := ir_type_from_checker(p, inst.ret_type)
-		if !rkok do return lower_fail(lower)
-		ret_ir = rk
-		ret_slot = ir_value_new(lower.function, .Slot, .Integer_64, NO_BLOCK)
-		lower.function.operand_a[ret_slot] = 8
-		lower.function.operand_b[ret_slot] = 8
+		if rkok {
+			is_scalar_ret = true
+			ret_ir = rk
+			ret_slot = lower_slot_of(lower, inst.ret_type)
+		} else {
+			// Discarded aggregate / multi-return / 128-bit result of an `#expand` call: sink into a temp slot.
+			ret_slot = lower_slot_of(lower, inst.ret_type)
+		}
 	}
 
 	exit_block := lower_block_new(lower)
@@ -5545,11 +5652,20 @@ lower_arithmetic_enter :: proc(lower: ^Lowerer, node: u32) -> (value: Value_Id, 
 	if type_is_big_endian(p, tid) do return lower_fail(lower, node), false
 	// Constant-evaluate untyped numeric expressions in full precision before narrowing/rounding to `tid`!
 	if ir_type_is_float(kind) {
-		if checker.is_untyped_const_numeric_expr(p, lower.file_index, node) || tk == .Shift_Left || tk == .Shift_Right || tk == .Ampersand || tk == .Pipe || tk == .Tilde || tk == .Ampersand_Tilde || tk == .Percent || tk == .Percent_Percent {
+		int_only_op := tk == .Shift_Left || tk == .Shift_Right || tk == .Ampersand || tk == .Pipe || tk == .Tilde || tk == .Ampersand_Tilde || tk == .Percent || tk == .Percent_Percent
+		known_non_const := !int_only_op && lower.float_non_const_file == lower.file_index && lower.float_non_const_node == node
+		if known_non_const {
+			if checker.is_untyped_const_numeric_expr(p, lower.file_index, n.b) {
+				lower.float_non_const_node = n.a
+			}
+		} else if int_only_op || checker.is_untyped_const_numeric_expr(p, lower.file_index, node) {
 			if fv, fok := checker.eval_const_float(p, lower.file_index, node); fok {
 				if kind == .Float_32 do return ir_constant_new(lower.function, .Float_32, i64(u64(transmute(u32)f32(fv)))), false
 				return ir_constant_new(lower.function, .Float_64, i64(transmute(u64)fv)), false
 			}
+		} else if checker.is_untyped_const_numeric_expr(p, lower.file_index, n.b) {
+			lower.float_non_const_file = lower.file_index
+			lower.float_non_const_node = n.a
 		}
 	} else {
 		if cv, cok := lower_chain_constant(lower, node); cok {
