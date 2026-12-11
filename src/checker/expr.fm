@@ -1025,9 +1025,15 @@ maybe_instantiate_poly_proc_value :: proc(bc: ^Body_Checker, node: u32, sym: u32
 	p := bc.program
 	if sym == 0 || sym >= p.symbol_count do return TYPE_INVALID, false
 	if p.symbols[sym].kind != .Proc || !p.symbols[sym].is_polymorphic do return TYPE_INVALID, false
-	if expected == TYPE_INVALID do return TYPE_INVALID, false
-	exp_u := type_unwrap_distinct(p, expected)
-	if p.types[exp_u].kind != .Proc do return TYPE_INVALID, false
+	exp_u := type_unwrap_distinct(p, expected) if expected != TYPE_INVALID else TYPE_INVALID
+	if expected == TYPE_INVALID || p.types[exp_u].kind != .Proc {
+		// A polymorphic procedure has an instance only for its arguments or for a type of a procedure: another place
+		// gives it no value. Until 2026-12-11 `return same_pair` passed the check with no type, and the lowering
+		// stopped with an internal error (`formulatool fuzz`, seed 479000255).
+		if node == bc.callee do return TYPE_INVALID, false
+		program_error_named(p, bc.file_index, tok, "", p.symbols[sym].name, " is polymorphic and has no value: call it, or put it where a procedure type is expected")
+		return TYPE_INVALID, true
+	}
 	inst_sym, inst_ok := instantiate_poly_proc_from_type(bc, sym, exp_u, tok)
 	if !inst_ok do return TYPE_INVALID, true
 	p.files[bc.file_index].node_symbols[node] = inst_sym
@@ -1551,6 +1557,11 @@ check_compound_next :: proc(bc: ^Body_Checker, node: u32, state: ^Compound_State
 		} else if t.kind == .Bit_Field {
 			program_error(p, bc.file_index, en.token, "too many initializers in bit_field literal")
 			return .Fail, parser.NO_NODE, TYPE_INVALID
+		} else if t.kind == .Struct {
+			// A value past the last field has no place: `Point{1, 2, 3}` passed the check, and the lowering stopped with
+			// an internal error (found by the audit of the lowering).
+			program_error_typed(p, bc.file_index, error_place_node(cur), "a literal of ", tid, " takes one value for each field, and this value has no field")
+			return .Fail, parser.NO_NODE, TYPE_INVALID
 		}
 		state.value_kind = .Position
 		state.value = cur
@@ -1607,12 +1618,21 @@ check_compound_next :: proc(bc: ^Body_Checker, node: u32, state: ^Compound_State
 					idx := u32(kv)
 					if idx + 1 > state.max_len do state.max_len = idx + 1
 					state.pos_idx = idx + 1
-				} else if t.kind == .Array && t.index_enum == 0 {
-					if kv < 0 || u32(kv) >= t.array_length {
+				} else if t.kind == .Slice {
+					// A slice literal counts its elements from 0: `[]int{-1 = 5}` passed the check, and the lowering
+					// stopped with an internal error (found by the audit of the lowering).
+					program_error_message(p, bc.file_index, en.token, message_two("the key ", subject_value(kv), " is no index of ", subject_type(tid), ": an index is 0 or more"))
+					return .Fail, parser.NO_NODE, TYPE_INVALID
+				} else if t.kind == .Array {
+					// The key of an enumerated array counts from its least member, and the next positional element
+					// follows it, as the lowering reads it: the check did not follow the key, so `{.Blue = 1, 2}` passed
+					// and the lowering stopped past the end (found by the audit of the lowering).
+					index := kv - t.array_low if t.index_enum != 0 else kv
+					if index < 0 || index >= i64(t.array_length) {
 						program_error(p, bc.file_index, en.token, "array literal index out of bounds")
 						return .Fail, parser.NO_NODE, TYPE_INVALID
 					}
-					state.pos_idx = u32(kv) + 1
+					state.pos_idx = u32(index) + 1
 				}
 			}
 			val_node = en.a
@@ -1687,6 +1707,10 @@ check_compound_resume :: proc(bc: ^Body_Checker, level: Check_Level, value_type:
 			program_error(p, bc.file_index, en.token, "incompatible range bound type in bit_set literal")
 			return parser.NO_NODE, TYPE_INVALID, false, TYPE_INVALID
 		}
+		// The members of a range are known when the set is built, as the lowering sets each bit: \`{a..=b}\` of two
+		// variables passed the check, and the lowering stopped with an internal error (found by the audit of the
+		// lowering).
+		if !set_range_bound_constant(bc, en.a, t.element_type) || !set_range_bound_constant(bc, en.b, t.element_type) do return parser.NO_NODE, TYPE_INVALID, false, TYPE_INVALID
 	case .Member:
 		if !types_assignable(p, t.element_type, value_type) {
 			program_error(p, bc.file_index, en.token, "incompatible element type in bit_set literal")
@@ -1719,12 +1743,30 @@ check_index_type :: proc(bc: ^Body_Checker, node: u32, index_type: Type_Id, afte
 // The count of arguments of a builtin that takes a fixed count, and the words of the error of another count; `counted` is
 // false for a builtin that checks its arguments itself. `size_of()` and `raw_data()` passed the check and stopped the
 // lowering, and `clamp()` gave no value with no error (src/md/features/language.md, "The check refuses each form").
+//
+// The table holds each builtin and intrinsic whose lowering reads a fixed count of arguments: the lowering reads each
+// one that it needs and no other, so a call with another count stopped it with an internal error or dropped arguments
+// in silence (`intrinsics.simd_extract(v, )`, `intrinsics.overflow_mul()`, `assert()`, a `syscall` of 9 values; found
+// by `formulatool fuzz`, seeds 474000053, 479501000 and 487500481, and by the audit of the lowering). The atomic
+// intrinsics (`check_atomic_form`), the x86 kernel intrinsics (`x86_kernel_argument_count`), `len` and `simd_shuffle`
+// check their own count.
 builtin_argument_count :: proc "contextless" (builtin: u32) -> (least: int, most: int, takes: string, counted: bool) {
 	switch builtin {
-	case BUILTIN_SIZE_OF, BUILTIN_ALIGN_OF, BUILTIN_TYPEID_OF, BUILTIN_RAW_DATA, BUILTIN_ABS, BUILTIN_ENUM_VALID:
+	case BUILTIN_CONTEXT_DEFAULT, BUILTIN_CPU_RELAX, BUILTIN_READ_CYCLE_COUNTER, BUILTIN_X86_RDRAND, BUILTIN_X86_RDSEED:
+		return 0, 0, " takes no argument", true
+	case BUILTIN_TRAP, BUILTIN_PANIC, BUILTIN_REFUSE_LOWERING, BUILTIN_REFUSE_LEGALIZATION, BUILTIN_TRAP_LOWERING:
+		return 0, 1, " takes no argument or one", true
+	case BUILTIN_SIZE_OF, BUILTIN_ALIGN_OF, BUILTIN_TYPEID_OF, BUILTIN_RAW_DATA, BUILTIN_ABS, BUILTIN_ENUM_VALID, BUILTIN_CARD, BUILTIN_BITS, BUILTIN_CTZ, BUILTIN_CLZ, BUILTIN_COUNT_ONES, BUILTIN_BYTE_SWAP, BUILTIN_SQRT, BUILTIN_UNALIGNED_LOAD, BUILTIN_VOLATILE_LOAD, BUILTIN_HAS_TARGET_FEATURE, BUILTIN_SIMD_ABS, BUILTIN_SIMD_EXTRACT_MSBS, BUILTIN_SIMD_REDUCE_ADD, BUILTIN_SIMD_REDUCE_MUL, BUILTIN_SIMD_REDUCE_MIN, BUILTIN_SIMD_REDUCE_MAX, BUILTIN_SIMD_REDUCE_OR, BUILTIN_SIMD_REDUCE_AND, BUILTIN_SIMD_REDUCE_XOR, BUILTIN_X86_XGETBV, BUILTIN_TYPE_IS, BUILTIN_TYPE_PROC_PARAM_COUNT, BUILTIN_TYPE_PROC_RETURN_COUNT, BUILTIN_TYPE_ELEM_TYPE:
 		return 1, 1, " takes one argument", true
-	case BUILTIN_CLAMP:
+	case BUILTIN_ASSERT:
+		return 1, 2, " takes one argument or two", true
+	case BUILTIN_COPY, BUILTIN_MEM_ZERO, BUILTIN_UNALIGNED_STORE, BUILTIN_VOLATILE_STORE, BUILTIN_OFFSET_OF, BUILTIN_REDUCE, BUILTIN_OVERFLOW_ADD, BUILTIN_OVERFLOW_SUB, BUILTIN_OVERFLOW_MUL, BUILTIN_PTR_OFFSET, BUILTIN_PTR_SUB, BUILTIN_SIMD_LANES_EQ, BUILTIN_SIMD_LANES_CMP, BUILTIN_SIMD_SHIFT, BUILTIN_SIMD_BIT_AND, BUILTIN_SIMD_BIT_OR, BUILTIN_SIMD_BIT_XOR, BUILTIN_SIMD_AND_NOT, BUILTIN_SIMD_MIN, BUILTIN_SIMD_MAX, BUILTIN_SIMD_SAT_ADD, BUILTIN_SIMD_SAT_SUB, BUILTIN_SIMD_ADD, BUILTIN_SIMD_EXTRACT, BUILTIN_X86_CPUID, BUILTIN_TYPE_PROC_PARAM_TYPE:
+		return 2, 2, " takes two arguments", true
+	case BUILTIN_CLAMP, BUILTIN_MEM_COPY, BUILTIN_SIMD_REPLACE, BUILTIN_SIMD_SELECT, BUILTIN_SIMD_CLAMP, BUILTIN_X86_REP_MOVSB, BUILTIN_X86_DIV:
 		return 3, 3, " takes three arguments", true
+	case BUILTIN_SYSCALL:
+		// The number of the call and at most six arguments, the registers of the convention of the kernel.
+		return 1, 7, " takes the number of the call and at most six arguments", true
 	case BUILTIN_MIN, BUILTIN_MAX:
 		return 1, max(int), " takes one argument or more", true
 	}
@@ -1751,6 +1793,22 @@ check_address_of :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Typ
 	if node_sym_is_type(f.node_symbols[n.a]) && (f.ast.nodes[n.a].kind == .Expr_Ident || f.ast.nodes[n.a].kind == .Expr_Selector) {
 		program_error_named(p, bc.file_index, error_place_node(n.a), "", node_tok_text(p, bc.file_index, f.ast.nodes[n.a].token), " is a type: `&` takes a value")
 		return TYPE_INVALID
+	}
+	// The name of a procedure is its address, and it has no place to point to; an element of a `#soa` array is spread
+	// over its columns, so it has no address either. Both passed the check, and the lowering stopped with an internal
+	// error (found by the audit of the lowering).
+	// The symbol of a selector is a symbol only for a member of an imported module, whose base has no type; else it is a
+	// field.
+	operand := f.ast.nodes[n.a]
+	if operand_symbol := f.node_symbols[n.a]; operand.kind == .Expr_Ident || (operand.kind == .Expr_Selector && operand.a != parser.NO_NODE && f.node_types[operand.a] == TYPE_INVALID) {
+		if operand_symbol > 0 && operand_symbol < p.symbol_count && !node_sym_is_using_field(operand_symbol) && (p.symbols[operand_symbol].kind == .Proc || p.symbols[operand_symbol].kind == .Proc_Group) {
+			program_error_named(p, bc.file_index, error_place_node(n.a), "", node_tok_text(p, bc.file_index, f.ast.nodes[n.a].token), " is a procedure, and its name is its address: `&` takes a value with a place")
+			return TYPE_INVALID
+		}
+		if operand_symbol >= LOCAL_SYMBOL_BASE && operand_symbol - LOCAL_SYMBOL_BASE < p.local_count && p.locals[operand_symbol - LOCAL_SYMBOL_BASE].is_soa_ref {
+			program_error_named(p, bc.file_index, error_place_node(n.a), "", node_tok_text(p, bc.file_index, f.ast.nodes[n.a].token), " is an element of a `#soa` array, which has no address: take the address of a field")
+			return TYPE_INVALID
+		}
 	}
 	if (f.ast.nodes[n.a].kind == .Expr_Selector || (f.ast.nodes[n.a].kind == .Expr_Type_Assert && (f.ast.nodes[n.a].flags & parser.NODE_FLAG_CT_FIELD_ACCESS) != 0)) && f.ast.nodes[n.a].a != parser.NO_NODE {
 		bt := f.node_types[f.ast.nodes[n.a].a]
@@ -1797,7 +1855,7 @@ check_binary_untyped_constant :: proc(bc: ^Body_Checker, node: u32, expected: Ty
 }
 
 // An arithmetic or bitwise binary operator after its left operand, whose type is `left_type`.
-// The kinds that an arithmetic, bitwise or shift operator takes: numbers for each, bit sets for `+ - & | ~ &~`,
+// The kinds that an arithmetic, bitwise or shift operator takes: numbers for each but `%% +| -| *|`, integers only for these, bit sets for `+ - & | ~ &~`,
 // booleans for `& | ~ &~`, and strings for `+`, which joins constants. A shift takes an integer on its left.
 // Before 2026-12-10 the check took any operand: `left + right` of two pointers or two records passed, and computed
 // something (src/md/features/language.md, "An operator takes operands of one type").
@@ -1810,7 +1868,9 @@ binary_operator_takes :: proc(p: ^Program, tk: lexer.Token_Kind, type_id: Type_I
 	case .Int, .Untyped_Int:
 		return true
 	case .Float, .Untyped_Float:
-		return tk != .Shift_Left && tk != .Shift_Right && !bitwise
+		// A floored remainder and a saturating operator are rules of integers: on a float they passed the check, and the
+		// lowering stopped with an internal error (found by the audit of the lowering).
+		return tk != .Shift_Left && tk != .Shift_Right && !bitwise && tk != .Percent_Percent && tk != .Plus_Pipe && tk != .Minus_Pipe && tk != .Star_Pipe
 	case .Bit_Set:
 		return bitwise || tk == .Plus || tk == .Minus
 	case .Bool, .Untyped_Bool:
@@ -1846,6 +1906,35 @@ check_ordered_arguments :: proc(bc: ^Body_Checker, name: string, first: u32, ord
 	return true
 }
 
+// True when the bound `node` of a range in a set literal is a constant, an integer or a member of the enumeration
+// `element`; else an error at the bound.
+set_range_bound_constant :: proc(bc: ^Body_Checker, node: u32, element: Type_Id) -> bool {
+	p := bc.program
+	f := &p.files[bc.file_index]
+	if _, constant := eval_const_int(p, bc.file_index, node); constant do return true
+	n := f.ast.nodes[node]
+	if n.kind == .Expr_Selector && n.a == parser.NO_NODE {
+		if _, member := lookup_enum_member(p, type_unwrap_distinct(p, element), node_tok_text(p, bc.file_index, n.token)); member do return true
+	}
+	program_error(p, bc.file_index, error_place_node(node), "a bound of a range in a set literal is a constant")
+	return false
+}
+// True when `raw_data` reads the data of a value of the type `operand`: a slice, a string, an array or a `#relative`
+// slice, or a slice, a string or an array through a pointer, and not a `#soa` one, which has a column for each field.
+raw_data_operand :: proc(p: ^Program, operand: Type_Id) -> bool {
+	info := &p.types[type_unwrap_distinct(p, operand)]
+	#partial switch info.kind {
+	case .Slice, .String, .Array, .Untyped_String:
+		return !info.is_soa
+	case .Rel_Slice:
+		return true
+	case .Pointer:
+		if info.is_multi do return false
+		target := &p.types[type_unwrap_distinct(p, info.element_type)]
+		return (target.kind == .Slice || target.kind == .String || target.kind == .Array) && !target.is_soa
+	}
+	return false
+}
 // `binary_operator_takes` of an operand that may be an array: an array takes the operators of its element, one element
 // after the other, when the element is no array, no string and no `#soa` record. A join of strings is a constant, and no
 // element-wise operator gives one. Before 2026-12-11 the check took any element: `[2]Point + x`, `[2]string + "c"`
@@ -3759,6 +3848,13 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 					}
 				} else if bi == BUILTIN_RAW_DATA {
 					at := check_expr(bc, n.b, TYPE_INVALID)
+					// The data of a slice, a string, an array, a `#relative` slice, or of one of these through a pointer: the
+					// lowering reads these. Any other value passed the check as a `rawptr`, and the lowering stopped with an
+					// internal error (found by the audit of the lowering).
+					if at != TYPE_INVALID && !raw_data_operand(p, at) {
+						program_error_typed(p, bc.file_index, error_place_node(n.b), "`raw_data` takes a slice, a string or an array, or a pointer to one, not ", at, "")
+						return TYPE_INVALID
+					}
 					if at != TYPE_INVALID {
 						if p.types[at].kind == .String {
 							result = type_pointer(p, TYPE_U8, true)
@@ -3943,6 +4039,12 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 						du := p.types[type_unwrap_distinct(p, dt)]
 						su := p.types[type_unwrap_distinct(p, st)]
 						ok_copy := false
+						// A `#soa` slice has a column for each field, which one move of bytes does not copy: it passed the check,
+						// and the lowering stopped with an internal error (found by the audit of the lowering).
+						if du.is_soa || su.is_soa {
+							program_error_typed(p, bc.file_index, error_place_node(a1 if du.is_soa else a2), "`copy` takes slices of plain elements, not ", dt if du.is_soa else st, ", which has a column for each field")
+							return TYPE_INVALID
+						}
 						if du.kind == .Slice && su.kind == .Slice && du.element_type == su.element_type {
 							ok_copy = true
 						} else if du.kind == .Slice && type_unwrap_distinct(p, du.element_type) == TYPE_U8 && type_is_string(p, st) {
@@ -4187,6 +4289,12 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 					val_t := t1
 					if (val_t == TYPE_UNTYPED_INT || val_t == TYPE_INVALID) && t2 != TYPE_INVALID do val_t = t2
 					val_t = type_default_concrete(p, val_t)
+					// An overflow is the carry or the sign of one integer register: a float or an integer of 128 bits passed
+					// the check, and the lowering stopped with an internal error (found by the audit of the lowering).
+					if val_t != TYPE_INVALID && (p.types[type_unwrap_distinct(p, val_t)].kind != .Int || p.types[type_unwrap_distinct(p, val_t)].size > 8) {
+						program_error_message(p, bc.file_index, error_place_node(node), message_two("", subject_name(node_tok_text(p, bc.file_index, f.ast.nodes[n.a].token)), " takes integers of at most 8 bytes, not ", subject_type(val_t), ""))
+						return TYPE_INVALID
+					}
 					if val_t != TYPE_INVALID {
 						_ = check_expr(bc, a1, val_t)
 						_ = check_expr(bc, a2, val_t)
