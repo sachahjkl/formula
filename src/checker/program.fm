@@ -131,6 +131,9 @@ PROGRAM_TABLE_COUNT :: 21
 TABLE_COMMIT_STEP :: 64 * 1024
 // The unit of a commit of a range that starts past the committed part (the ranges of the workers of pass 4).
 TABLE_PAGE_BYTES :: 4096
+// Uncommitted overflow slack reserved after each table's capacity so a full table reports one user error at
+// `(p.place_file, p.place_token)` and unwinds without invalidating pointers or panicking.
+TABLE_OVERFLOW_SLACK :: 4096
 
 // The memory of one table: its reserved address space, of which the first `committed_bytes` are committed.
 Table_Memory :: struct {
@@ -203,15 +206,41 @@ program_table :: proc "contextless" (p: ^Program, table: Program_Table) -> ^Tabl
 	return &p.tables[int(table)]
 }
 
+// Records the current source place on the main thread so a table overflow names the exact entry that filled it.
+program_set_place :: proc "contextless" (p: ^Program, file_index: File_Id, token: u32) {
+	if !p.parallel_mode {
+		p.place_file = file_index
+		p.place_token = token
+	}
+}
+
 // Adds `count` entries at the end of a table and returns the index of the first. Their pages are committed before the
 // return. `length` is the count of the table in `Program`.
 program_table_add :: proc(p: ^Program, table: Program_Table, length: ^u32, count: u32 = 1) -> u32 {
 	first := length^
 	end := int(first) + int(count)
 	held := program_table(p, table)
-	if end > held.committed do program_table_grow(held, table, end * held.entry_size)
+	if #unlikely(end > held.committed) {
+		return program_table_add_slow(p, held, table, length, count)
+	}
 	length^ = first + count
 	return first
+}
+
+@(cold)
+program_table_add_slow :: proc(p: ^Program, held: ^Table_Memory, table: Program_Table, length: ^u32, count: u32) -> u32 {
+	first := length^
+	end := int(first) + int(count)
+	if end <= held.capacity {
+		program_table_commit_bytes(held, table, end * held.entry_size)
+		length^ = first + count
+		return first
+	}
+	program_table_report_full(p, table, held.capacity)
+	slack_end := held.capacity + TABLE_OVERFLOW_SLACK
+	program_table_commit_bytes(held, table, slack_end * held.entry_size)
+	length^ = u32(held.capacity)
+	return u32(held.capacity)
 }
 
 // Adds `count` types and returns the id of the first.
@@ -236,12 +265,13 @@ local_add :: proc(p: ^Program) -> u32 {
 
 // Adds an argument of a polymorphic instance to the three tables of the arguments and returns its index.
 poly_arg_add :: proc(p: ^Program) -> u32 {
-	end := int(p.poly_type_arg_count) + 1
+	idx := program_table_add(p, .Poly_Type_Args, &p.poly_type_arg_count)
+	end := int(idx) + 1
 	values := program_table(p, .Poly_Arg_Values)
-	if end > values.committed do program_table_grow(values, .Poly_Arg_Values, end * size_of(i64))
+	if #unlikely(end > values.committed) do program_table_commit_bytes(values, .Poly_Arg_Values, end * size_of(i64))
 	is_values := program_table(p, .Poly_Arg_Is_Values)
-	if end > is_values.committed do program_table_grow(is_values, .Poly_Arg_Is_Values, end * size_of(bool))
-	return program_table_add(p, .Poly_Type_Args, &p.poly_type_arg_count)
+	if #unlikely(end > is_values.committed) do program_table_commit_bytes(is_values, .Poly_Arg_Is_Values, end * size_of(bool))
+	return idx
 }
 
 // Adds `count` compile-time values and returns the id of the first.
@@ -254,41 +284,45 @@ comptime_value_add :: proc(p: ^Program, count: u32 = 1) -> u32 {
 program_table_commit_range :: proc(p: ^Program, table: Program_Table, first: int, end: int) {
 	held := program_table(p, table)
 	if end <= held.committed do return
-	if first <= held.committed {
-		program_table_grow(held, table, end * held.entry_size)
+	if end > held.capacity {
+		program_table_report_full(p, table, held.capacity)
 		return
 	}
-	if end > held.capacity do program_table_full(table, held.capacity)
+	if first <= held.committed {
+		program_table_commit_bytes(held, table, end * held.entry_size)
+		return
+	}
 	start := (first * held.entry_size) &~ (TABLE_PAGE_BYTES - 1)
 	stop := memory.align_forward(end * held.entry_size, TABLE_PAGE_BYTES)
 	if os.vmem_commit(rawptr(uintptr(held.base) + uintptr(start)), uint(stop - start)) != .None do program_table_refused(table)
 }
 
-// Commits the first `end_bytes` of a table, up to the next multiple of `TABLE_COMMIT_STEP`. It stops the compiler
-// with a message when they pass the capacity of the table or when the system refuses the pages: the callers keep
-// pointers into the tables across their adds and have no path for a failed add (ROADMAP.md).
+// Commits the first `end_bytes` of a table, up to the next multiple of `TABLE_COMMIT_STEP`.
 @(cold)
-program_table_grow :: proc(held: ^Table_Memory, table: Program_Table, end_bytes: int) {
-	if end_bytes > held.capacity * held.entry_size do program_table_full(table, held.capacity)
+program_table_commit_bytes :: proc(held: ^Table_Memory, table: Program_Table, end_bytes: int) {
 	if end_bytes <= held.committed_bytes do return
 	end := memory.align_forward(end_bytes, TABLE_COMMIT_STEP)
 	if end > held.reserved_bytes do end = held.reserved_bytes
 	start := held.committed_bytes
 	if os.vmem_commit(rawptr(uintptr(held.base) + uintptr(start)), uint(end - start)) != .None do program_table_refused(table)
 	held.committed_bytes = end
-	held.committed = end / held.entry_size
+	held.committed = min(end / held.entry_size, held.capacity)
 }
 
 @(cold)
-program_table_full :: proc(table: Program_Table, capacity: int) {
-	text: [160]u8
-	message := strings.builder_from_bytes(text[:])
+program_table_report_full :: proc(p: ^Program, table: Program_Table, capacity: int) {
+	if p.table_full do return
+	p.table_full = true
+	file := p.place_file
+	tok := p.place_token
+	if file == NO_FILE && p.active_bc != nil do file = p.active_bc.file_index
+	message := strings.builder_make(0, memory.arena_allocator(p.arena))
 	_, _ = strings.builder_write_string(&message, "the program has more than ")
 	_, _ = strings.builder_write_i64(&message, i64(capacity))
 	_, _ = strings.builder_write_string(&message, " ")
 	_, _ = strings.builder_write_string(&message, program_table_name(table))
 	_, _ = strings.builder_write_string(&message, ", the most that the compiler holds")
-	panic(strings.to_string(&message))
+	program_error(p, file, tok, strings.to_string(&message))
 }
 
 @(cold)
@@ -1496,6 +1530,9 @@ Program :: struct {
 	// The address space of the tables, reserved by `program_create` and released by `program_destroy`.
 	table_reservation:   []u8,
 	tables:              [PROGRAM_TABLE_COUNT]Table_Memory, // `program_table`
+	place_file:          File_Id,
+	place_token:         u32,
+	table_full:          bool,
 	// The arena of each worker of the load and of passes 2 and 4 (`program_worker_arena`).
 	worker_arenas:       [MAX_COMPILER_THREADS]memory.Arena,
 	group_members:       []u32,
@@ -1984,21 +2021,28 @@ program_create :: proc(arena: ^memory.Arena) -> (program: Program, ok: bool) {
 	p := Program{
 		arena        = arena,
 		target_arch  = "amd64",
+		place_file   = NO_FILE,
 	}
 
-	// One reservation holds every table; each starts on a multiple of the commit step.
-	reservation_bytes := 0
+	// One reservation holds every table (plus uncommitted overflow slack) and the demand-zero type intern hash table;
+	// each starts on a multiple of the commit step.
+	intern_bytes := memory.align_forward(int(TYPE_INTERN_BUCKETS) * size_of(Type_Id), TABLE_COMMIT_STEP)
+	reservation_bytes := intern_bytes
 	for index in 0 ..< PROGRAM_TABLE_COUNT {
 		entry_size, capacity := program_table_shape(Program_Table(index))
-		reservation_bytes += memory.align_forward(entry_size * capacity, TABLE_COMMIT_STEP)
+		reservation_bytes += memory.align_forward(entry_size * (capacity + TABLE_OVERFLOW_SLACK), TABLE_COMMIT_STEP)
 	}
 	reservation, reserve_error := os.vmem_reserve(uint(reservation_bytes))
 	if reserve_error != .None do return Program{}, false
 	p.table_reservation = reservation
-	table_offset := 0
+	if os.vmem_commit(rawptr(raw_data(reservation)), uint(intern_bytes)) != .None {
+		program_destroy(&p)
+		return Program{}, false
+	}
+	table_offset := intern_bytes
 	for index in 0 ..< PROGRAM_TABLE_COUNT {
 		entry_size, capacity := program_table_shape(Program_Table(index))
-		table_bytes := memory.align_forward(entry_size * capacity, TABLE_COMMIT_STEP)
+		table_bytes := memory.align_forward(entry_size * (capacity + TABLE_OVERFLOW_SLACK), TABLE_COMMIT_STEP)
 		p.tables[index] = Table_Memory{
 			base           = ([^]u8)(uintptr(raw_data(reservation)) + uintptr(table_offset)),
 			entry_size     = entry_size,
@@ -2009,9 +2053,8 @@ program_create :: proc(arena: ^memory.Arena) -> (program: Program, ok: bool) {
 	}
 
 	b_cc, ok13 := memory.arena_allocate_bytes(arena, CONTEXT_CALLS_INITIAL * size_of(Context_Call_Edge), align_of(Context_Call_Edge))
-	b_ti, ok17 := memory.arena_allocate_bytes(arena, int(TYPE_INTERN_BUCKETS) * size_of(u32), align_of(u32))
 	b_ph, ok18 := memory.arena_allocate_bytes(arena, int(POLY_HASH_BUCKETS) * size_of(u32), align_of(u32))
-	if !ok13 || !ok17 || !ok18 {
+	if !ok13 || !ok18 {
 		program_destroy(&p)
 		return Program{}, false
 	}
@@ -2019,13 +2062,13 @@ program_create :: proc(arena: ^memory.Arena) -> (program: Program, ok: bool) {
 	p.modules = ([^]Module_Info)(program_table(&p, .Modules).base)[:CAP_MODULES]
 	p.files = ([^]Source_File)(program_table(&p, .Files).base)[:CAP_FILES]
 	p.imports = ([^]Import_Binding)(program_table(&p, .Imports).base)[:CAP_IMPORTS]
-	p.types = ([^]Type_Info)(program_table(&p, .Types).base)[:CAP_TYPES]
-	p.type_intern_table = ([^]Type_Id)(raw_data(b_ti))[:TYPE_INTERN_BUCKETS]
-	p.fields = ([^]Field_Info)(program_table(&p, .Fields).base)[:CAP_FIELDS]
-	p.using_deref_offsets = ([^]u32)(program_table(&p, .Using_Derefs).base)[:CAP_USING_DEREFS]
+	p.types = ([^]Type_Info)(program_table(&p, .Types).base)[:CAP_TYPES + TABLE_OVERFLOW_SLACK]
+	p.type_intern_table = ([^]Type_Id)(raw_data(reservation))[:TYPE_INTERN_BUCKETS]
+	p.fields = ([^]Field_Info)(program_table(&p, .Fields).base)[:CAP_FIELDS + TABLE_OVERFLOW_SLACK]
+	p.using_deref_offsets = ([^]u32)(program_table(&p, .Using_Derefs).base)[:CAP_USING_DEREFS + TABLE_OVERFLOW_SLACK]
 	p.enum_values = ([^]Enum_Value)(program_table(&p, .Enum_Values).base)[:CAP_ENUM_VALUES]
-	p.symbols = ([^]Symbol_Info)(program_table(&p, .Symbols).base)[:CAP_SYMBOLS]
-	p.locals = ([^]Local_Info)(program_table(&p, .Locals).base)[:CAP_LOCALS]
+	p.symbols = ([^]Symbol_Info)(program_table(&p, .Symbols).base)[:CAP_SYMBOLS + TABLE_OVERFLOW_SLACK]
+	p.locals = ([^]Local_Info)(program_table(&p, .Locals).base)[:CAP_LOCALS + TABLE_OVERFLOW_SLACK]
 	p.poly_type_args = ([^]Type_Id)(program_table(&p, .Poly_Type_Args).base)[:CAP_POLY_TYPE_ARGS]
 	p.poly_arg_vals = ([^]i64)(program_table(&p, .Poly_Arg_Values).base)[:CAP_POLY_TYPE_ARGS]
 	p.poly_arg_is_val = ([^]bool)(program_table(&p, .Poly_Arg_Is_Values).base)[:CAP_POLY_TYPE_ARGS]
