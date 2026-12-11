@@ -215,6 +215,176 @@ stdlib_api_check :: proc(checker: ^Checker, repo_root: string) {
 	stdlib_api_check_dir(checker, library_dir, "")
 }
 
+// Windows system DLL stems that must only be bound via `#foreign` inside `library/sys/windows/`.
+@(private = "file")
+OS_ABI_WINDOWS_DLLS :: [?]string{
+	"kernel32", "ws2_32", "advapi32", "user32", "ntdll", "bcrypt", "crypt32",
+	"ole32", "shell32", "gdi32", "dbghelp", "psapi", "winmm", "comctl32",
+	"comdlg32", "shlwapi", "dwmapi", "shcore", "version",
+}
+
+// Permanent allowlist for Windows `#foreign` outside `library/sys/windows/`.
+@(private = "file")
+OS_ABI_WINDOWS_FOREIGN_ALLOW :: [?]string{
+	// Private Win32 CPU-set bindings stay outside `std:sys/windows` so `src/codegen/pe.fm`
+	// does not shift compiler type IDs.
+	"os/processor/processor_windows.fm",
+}
+
+// Permanent allowlist for raw `intrinsics.syscall` outside `library/sys/`.
+@(private = "file")
+OS_ABI_SYSCALL_ALLOW :: [?]string{
+	// Inline `vfork` cannot return from a callee frame while sharing the parent stack.
+	"os/process_linux.fm",
+	// Naked `rt_sigreturn` trampoline required by Linux x86-64 `SA_RESTORER`.
+	"threads/fiber/fiber_linux.fm",
+	// Naked `rt_sigreturn` trampoline required by Linux x86-64 `SA_RESTORER`.
+	"term/input_linux.fm",
+}
+
+// Permanent allowlist for `LoadLibraryA` / `LoadLibraryW` references inside `library/`.
+@(private = "file")
+OS_ABI_LOAD_LIBRARY_ALLOW :: [?]string{
+	// Binding declaration itself.
+	"sys/windows/windows.fm",
+	// Dynamic loader opening caller-supplied DLL paths.
+	"sys/dynlib/dynlib_windows.fm",
+}
+
+@(private = "file")
+os_abi_in_list :: proc "contextless" (rel_path: string, list: []string) -> bool {
+	for item in list {
+		if rel_path == item do return true
+	}
+	return false
+}
+
+@(private = "file")
+os_abi_string_names_windows_dll :: proc(allocator: Allocator, literal: string) -> bool {
+	lower, err := strings.to_lower(literal, allocator)
+	if err != .None do return false
+	for dll in OS_ABI_WINDOWS_DLLS {
+		if strings.contains(lower, dll) do return true
+	}
+	return false
+}
+
+// Enforces OS ABI centralization across `library/`:
+// - No raw `SYS_*` definitions outside `library/sys/linux/`.
+// - No Windows system DLL `#foreign` bindings (or `#foreign _` in `*_windows.fm`) outside `library/sys/windows/`.
+// - No raw `intrinsics.syscall` calls outside `library/sys/`.
+// - No raw `LoadLibraryA` / `LoadLibraryW` calls outside `library/sys/windows/windows.fm` and `dynlib_windows.fm`.
+@(private = "file")
+os_abi_boundary_check_file :: proc(checker: ^Checker, file_path: string, rel_path: string, raw_text: string) {
+	mark := memory.growing_arena_mark(checker.arena)
+	defer memory.growing_arena_reset(checker.arena, mark)
+
+	allocator := memory.growing_arena_allocator(checker.arena)
+	token_list, lex_ok := lexer.tokenize(raw_text, allocator)
+	if !lex_ok {
+		fault(checker, file_path, 1, "out of arena memory while tokenizing file")
+		return
+	}
+	tokens := token_list.tokens[:token_list.count]
+	outside_sys := !strings.has_prefix(rel_path, "sys/")
+	is_windows_file := strings.has_suffix(rel_path, "_windows.fm")
+	allow_load_library := os_abi_in_list(rel_path, OS_ABI_LOAD_LIBRARY_ALLOW[:])
+	allow_win_foreign := os_abi_in_list(rel_path, OS_ABI_WINDOWS_FOREIGN_ALLOW[:])
+	allow_syscall := os_abi_in_list(rel_path, OS_ABI_SYSCALL_ALLOW[:])
+	allow_sys_const := false
+
+	for index := 0; index < len(tokens); index += 1 {
+		tok := tokens[index]
+		if !allow_load_library && tok.kind == .Identifier {
+			ident := lexer.token_text(raw_text, tok)
+			if ident == "LoadLibraryA" || ident == "LoadLibraryW" {
+				line := lexer.location_of(raw_text, int(tok.start)).line
+				fault(checker, file_path, line, "raw LoadLibraryA/LoadLibraryW call; use windows.LoadLibraryExW with LOAD_LIBRARY_SEARCH_SYSTEM32")
+			}
+		}
+		if !outside_sys do continue
+
+		if !allow_sys_const && tok.kind == .Identifier && index + 1 < len(tokens) && tokens[index + 1].kind == .Colon_Colon {
+			ident := lexer.token_text(raw_text, tok)
+			if strings.has_prefix(ident, "SYS_") {
+				line := lexer.location_of(raw_text, int(tok.start)).line
+				fault(checker, file_path, line, "raw syscall number `SYS_*` defined outside `library/sys/linux/`; use `std:sys/linux`")
+			}
+		}
+
+		if !allow_win_foreign && tok.kind == .Directive && lexer.token_text(raw_text, tok) == "#foreign" && index + 1 < len(tokens) {
+			next := tokens[index + 1]
+			if next.kind == .String_Literal && os_abi_string_names_windows_dll(allocator, lexer.token_text(raw_text, next)) {
+				line := lexer.location_of(raw_text, int(tok.start)).line
+				fault(checker, file_path, line, "Windows system DLL `#foreign` binding outside `library/sys/windows/`; centralize it in `std:sys/windows`")
+			} else if is_windows_file && next.kind == .Identifier && lexer.token_text(raw_text, next) == "_" {
+				line := lexer.location_of(raw_text, int(tok.start)).line
+				fault(checker, file_path, line, "raw `#foreign _` Win32 binding outside `library/sys/windows/`; centralize it in `std:sys/windows`")
+			}
+		}
+
+		if !allow_syscall && tok.kind == .Identifier && index + 2 < len(tokens) &&
+		   tokens[index + 1].kind == .Dot && tokens[index + 2].kind == .Identifier &&
+		   lexer.token_text(raw_text, tok) == "intrinsics" &&
+		   lexer.token_text(raw_text, tokens[index + 2]) == "syscall" {
+			line := lexer.location_of(raw_text, int(tok.start)).line
+			fault(checker, file_path, line, "raw `intrinsics.syscall` call outside `library/sys/`; use `std:sys/linux`")
+		}
+	}
+}
+
+@(private = "file")
+os_abi_boundary_check_dir :: proc(checker: ^Checker, dir_path: string, rel_prefix: string) {
+	mark := memory.growing_arena_mark(checker.arena)
+	defer memory.growing_arena_reset(checker.arena, mark)
+
+	entries, list_ok := list_dir_entries(checker.arena, dir_path)
+	if !list_ok {
+		fault(checker, dir_path, 1, "cannot read the folder")
+		return
+	}
+	for entry in entries {
+		if strings.has_prefix(entry.name, ".") do continue
+		entry_mark := memory.growing_arena_mark(checker.arena)
+		entry_path, path_ok := join_path(checker.arena, dir_path, entry.name)
+		if !path_ok {
+			fault(checker, dir_path, 1, "failed to build library path")
+			memory.growing_arena_reset(checker.arena, entry_mark)
+			continue
+		}
+		rel_path := entry.name
+		if len(rel_prefix) > 0 {
+			rel_path = format.to_string("{}/{}", rel_prefix, entry.name, allocator = memory.growing_arena_allocator(checker.arena))
+			if len(rel_path) == 0 {
+				fault(checker, entry_path, 1, "failed to build relative library path")
+				memory.growing_arena_reset(checker.arena, entry_mark)
+				continue
+			}
+		}
+		if entry.is_dir {
+			os_abi_boundary_check_dir(checker, entry_path, rel_path)
+		} else if strings.has_suffix(entry.name, ".fm") {
+			if text, read_ok := read_text_file(checker, entry_path); read_ok {
+				os_abi_boundary_check_file(checker, entry_path, rel_path, text)
+			}
+		}
+		memory.growing_arena_reset(checker.arena, entry_mark)
+	}
+}
+
+os_abi_boundary_check :: proc(checker: ^Checker, repo_root: string) {
+	mark := memory.growing_arena_mark(checker.arena)
+	defer memory.growing_arena_reset(checker.arena, mark)
+
+	library_dir, path_ok := join_repo_path(checker.arena, repo_root, "library")
+	if !path_ok {
+		fault(checker, repo_root, 1, "failed to build library path")
+		return
+	}
+	if !os.is_dir(library_dir) do return
+	os_abi_boundary_check_dir(checker, library_dir, "")
+}
+
 repo_hygiene_scan_file :: proc(
 	checker:           ^Checker,
 	file_path:         string,
@@ -400,6 +570,7 @@ validate_repository :: proc(arena: ^memory.Growing_Arena, repo_root: string) -> 
 	}
 
 	stdlib_api_check(&checker, repo_root)
+	os_abi_boundary_check(&checker, repo_root)
 	repo_hygiene_check(&checker, repo_root)
 	backend_boundary_check(&checker, repo_root)
 	message_subject_check(&checker, repo_root)
