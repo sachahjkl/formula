@@ -1,0 +1,491 @@
+#module commands
+
+// `fuzz-stdlib [--count N] [--seed S] [--only <target>] [--list] [--release]`:
+// deterministic fuzz testing of untrusted-input boundaries across `library/`.
+// Runs each target inside an isolated child binary (`build/fuzz_stdlib/runner[.exe]`)
+// with a bounded 512 KiB per-case arena so traps, bounds faults, or memory bombs
+// cannot bring down `formulatool`. On failure, bisects the exact crashing seed,
+// writes the raw input bytes to `build/fuzz_stdlib/findings/<target>-<seed>.bin`,
+// and continues testing the remaining targets.
+
+#import "base:target"
+#import "std:collections"
+#import "std:encoding/base"
+#import "std:format"
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+#import "std:temporal"
+#import "std:term/widgets"
+
+FUZZ_STDLIB_DEFAULT_COUNT           :: 200
+FUZZ_STDLIB_DEFAULT_SEED            :: u64(1)
+FUZZ_STDLIB_SINGLE_TIMEOUT_SECONDS  :: 5
+FUZZ_STDLIB_MIN_BATCH_SECONDS       :: 15
+FUZZ_STDLIB_MAX_FINDINGS_PER_TARGET :: 3
+
+Fuzz_Stdlib_Options :: struct {
+	count:   int,
+	seed:    u64,
+	only:    string,
+	list:    bool,
+	release: bool,
+}
+
+@(private = "file")
+Stdlib_Target_Info :: struct {
+	name:     string,
+	category: string,
+	summary:  string,
+}
+
+@(private = "file")
+Stdlib_Run_Result :: struct {
+	started:   bool,
+	timed_out: bool,
+	exit_code: int,
+	output:    string,
+	errors:    string,
+}
+
+@(private = "file")
+Stdlib_Target_Summary :: struct {
+	mode:        string,
+	name:        string,
+	category:    string,
+	cases:       int,
+	findings:    int,
+	elapsed_ms:  i64,
+}
+
+@(private = "file")
+fuzz_stdlib_runner_name :: proc "contextless" (release_mode: bool) -> string {
+	#if target.OS == .Windows {
+		return "runner-release.exe" if release_mode else "runner.exe"
+	} else {
+		return "runner-release" if release_mode else "runner"
+	}
+}
+
+// Builds `tools/formulatool/src/fuzz_stdlib_runner` into `build/fuzz_stdlib/runner[.exe]`
+// (or `runner-release[.exe]` when `release_mode` is true).
+@(private = "file")
+fuzz_stdlib_build_runner :: proc(
+	arena:        ^memory.Growing_Arena,
+	repo_root:    string,
+	compiler:     string,
+	work_folder:  string,
+	release_mode: bool,
+) -> (binary_path: string, ok: bool) {
+	source_folder := join_repo_path(arena, repo_root, "tools/formulatool/src/fuzz_stdlib_runner") or { return "", false }
+	output_path := join_path(arena, work_folder, fuzz_stdlib_runner_name(release_mode)) or { return "", false }
+
+	command_buffer: [7]string
+	command_count := 0
+	command_buffer[command_count] = "build"; command_count += 1
+	command_buffer[command_count] = source_folder; command_count += 1
+	command_buffer[command_count] = "-o"; command_count += 1
+	command_buffer[command_count] = output_path; command_count += 1
+	command_buffer[command_count] = "--color"; command_count += 1
+	command_buffer[command_count] = "never"; command_count += 1
+	if release_mode {
+		command_buffer[command_count] = "--release"; command_count += 1
+	}
+
+	result, ran := run_capture(arena, compiler, command_buffer[:command_count])
+	if !ran || result.exit_code != 0 {
+		format.eprintln("formulatool: fuzz-stdlib failed to build runner ({})", "release" if release_mode else "debug")
+		if len(result.stdout_bytes) > 0 do write_stderr(transmute(string)result.stdout_bytes)
+		if len(result.stderr_bytes) > 0 do write_stderr(transmute(string)result.stderr_bytes)
+		return "", false
+	}
+	return output_path, true
+}
+
+// Queries `runner --list` and parses `<name>\t<category>\t<summary>` lines.
+@(private = "file")
+fuzz_stdlib_query_targets :: proc(arena: ^memory.Growing_Arena, runner_path: string) -> (targets: []Stdlib_Target_Info, ok: bool) {
+	arguments := [1]string{"--list"}
+	result, ran := run_capture(arena, runner_path, arguments[:])
+	if !ran || result.exit_code != 0 {
+		format.eprintln("formulatool: fuzz-stdlib failed to list targets from {}", runner_path)
+		if len(result.stderr_bytes) > 0 do write_stderr(transmute(string)result.stderr_bytes)
+		return nil, false
+	}
+
+	allocator := memory.growing_arena_allocator(arena)
+	list := collections.array_make(Stdlib_Target_Info, 0, allocator)
+	rest := transmute(string)result.stdout_bytes
+	for {
+		line := strings.lines_iterator(&rest) or { break }
+		trimmed := strings.trim_space(line)
+		if len(trimmed) == 0 do continue
+		first_tab := strings.index_byte(trimmed, '\t')
+		if first_tab < 0 do continue
+		name := trimmed[:first_tab]
+		after_first := trimmed[first_tab + 1:]
+		second_tab := strings.index_byte(after_first, '\t')
+		category := after_first
+		summary := ""
+		if second_tab >= 0 {
+			category = after_first[:second_tab]
+			summary = after_first[second_tab + 1:]
+		}
+		if collections.append(&list, Stdlib_Target_Info{name = name, category = category, summary = summary}) != .None {
+			return nil, out_of_memory()
+		}
+	}
+	return collections.to_slice(&list), true
+}
+
+// Runs the child runner with a strict monotonic timeout and captures stdout and stderr.
+@(private = "file")
+fuzz_stdlib_run_child :: proc(
+	arena:           ^memory.Growing_Arena,
+	work_folder:     string,
+	runner_path:     string,
+	target_name:     string,
+	seed:            u64,
+	count:           int,
+	dump_path:       string,
+	timeout_seconds: int,
+) -> Stdlib_Run_Result {
+	allocator := memory.growing_arena_allocator(arena)
+	output_path, output_ok := join_path(arena, work_folder, "child_stdout.txt")
+	errors_path, errors_ok := join_path(arena, work_folder, "child_stderr.txt")
+	if !output_ok || !errors_ok do return {}
+
+	output_file, output_err := os.create(output_path)
+	if output_err != .None do return {}
+	errors_file, errors_err := os.create(errors_path)
+	if errors_err != .None {
+		_ = os.close(output_file)
+		return {}
+	}
+
+	seed_text := format.to_string("{}", seed, allocator = allocator)
+	count_text := format.to_string("{}", count, allocator = allocator)
+
+	command_buffer: [9]string
+	command_count := 0
+	command_buffer[command_count] = runner_path; command_count += 1
+	command_buffer[command_count] = "--target"; command_count += 1
+	command_buffer[command_count] = target_name; command_count += 1
+	command_buffer[command_count] = "--seed"; command_count += 1
+	command_buffer[command_count] = seed_text; command_count += 1
+	command_buffer[command_count] = "--count"; command_count += 1
+	command_buffer[command_count] = count_text; command_count += 1
+	if len(dump_path) > 0 {
+		command_buffer[command_count] = "--dump"; command_count += 1
+		command_buffer[command_count] = dump_path; command_count += 1
+	}
+
+	handle, start_err := os.process_start(os.Process_Desc{
+		command = command_buffer[:command_count],
+		stdout  = output_file,
+		stderr  = errors_file,
+	})
+	if start_err != .None {
+		format.eprintln("formulatool: fuzz-stdlib cannot start {}: {}", runner_path, start_err)
+		_ = os.close(output_file)
+		_ = os.close(errors_file)
+		return {}
+	}
+
+	timeout := temporal.Duration(timeout_seconds) * temporal.Second
+	state, wait_err := os.process_wait(&handle, timeout)
+	result := Stdlib_Run_Result{started = true}
+	if wait_err == .Timeout || !state.exited {
+		result.timed_out = true
+		_ = os.process_kill(&handle)
+		_, _ = os.process_wait(&handle)
+	} else {
+		result.exit_code = state.exit_code
+	}
+	_ = os.process_close(&handle)
+	_ = os.close(output_file)
+	_ = os.close(errors_file)
+
+	if bytes, read_ok := read_file_bytes(arena, output_path, true); read_ok do result.output = transmute(string)bytes
+	if bytes, read_ok := read_file_bytes(arena, errors_path, true); read_ok do result.errors = transmute(string)bytes
+	return result
+}
+
+@(private = "file")
+fuzz_stdlib_failed :: proc "contextless" (result: Stdlib_Run_Result) -> bool {
+	return !result.started || result.timed_out || result.exit_code != 0
+}
+
+// Binary searches `[low, high)` to find the smallest failing offset within a crashing batch.
+@(private = "file")
+fuzz_stdlib_bisect :: proc(
+	arena:       ^memory.Growing_Arena,
+	work_folder: string,
+	runner_path: string,
+	target_name: string,
+	start_seed:  u64,
+	low:         int,
+	high:        int,
+) -> int {
+	left := low
+	right := high
+	for right - left > 1 {
+		middle := left + (right - left) / 2
+		step_mark := memory.growing_arena_mark(arena)
+		batch_timeout := max(FUZZ_STDLIB_SINGLE_TIMEOUT_SECONDS, (middle - left) / 20)
+		probe := fuzz_stdlib_run_child(arena, work_folder, runner_path, target_name, start_seed + u64(left), middle - left, "", batch_timeout)
+		failed := fuzz_stdlib_failed(probe)
+		memory.growing_arena_reset(arena, step_mark)
+		if failed {
+			right = middle
+		} else {
+			left = middle
+		}
+	}
+	return left
+}
+
+// Reproduces one failing seed with `--dump`, writes `.bin` and `.txt` artifacts, and prints the finding.
+@(private = "file")
+fuzz_stdlib_record_finding :: proc(
+	arena:           ^memory.Growing_Arena,
+	work_folder:     string,
+	findings_folder: string,
+	runner_path:     string,
+	mode_label:      string,
+	target_name:     string,
+	failing_seed:    u64,
+) {
+	mark := memory.growing_arena_mark(arena)
+	defer memory.growing_arena_reset(arena, mark)
+
+	allocator := memory.growing_arena_allocator(arena)
+	stem := format.to_string("{}-{}", target_name, failing_seed, allocator = allocator)
+	if mode_label != "debug" {
+		stem = format.to_string("{}-{}-{}", target_name, mode_label, failing_seed, allocator = allocator)
+	}
+	binary_path, bin_ok := join_path(arena, findings_folder, format.to_string("{}.bin", stem, allocator = allocator))
+	report_path, report_ok := join_path(arena, findings_folder, format.to_string("{}.txt", stem, allocator = allocator))
+	if !bin_ok || !report_ok do return
+
+	repro := fuzz_stdlib_run_child(arena, work_folder, runner_path, target_name, failing_seed, 1, binary_path, FUZZ_STDLIB_SINGLE_TIMEOUT_SECONDS)
+
+	raw_input, _ := read_file_bytes(arena, binary_path, true)
+	hex_preview := ""
+	preview_limit := len(raw_input)
+	if preview_limit > 128 do preview_limit = 128
+	if preview_limit > 0 {
+		if encoded, encode_err := base.hex_encode(raw_input[:preview_limit], false, allocator); encode_err == .None {
+			hex_preview = encoded
+		}
+	}
+
+	status_text := "timeout" if repro.timed_out else format.to_string("exit {}", repro.exit_code, allocator = allocator)
+	format.eprintln("formulatool: fuzz-stdlib FINDING [{}] target={} seed={} ({}, {} bytes) -> {}", mode_label, target_name, failing_seed, status_text, len(raw_input), binary_path)
+	if len(repro.errors) > 0 {
+		trimmed := strings.trim_space(repro.errors)
+		if len(trimmed) > 300 do trimmed = trimmed[:300]
+		format.eprintln("  stderr: {}", trimmed)
+	}
+
+	report := strings.builder_make(0, allocator)
+	_, _ = format.write(&report, "target: {}\nmode: {}\nseed: {}\nstatus: {}\ninput_bytes: {}\n", target_name, mode_label, failing_seed, status_text, len(raw_input))
+	_, _ = format.write(&report, "replay: ./build/formulatool fuzz-stdlib --only {} --seed {} --count 1{}\n", target_name, failing_seed, " --release" if mode_label != "debug" else "")
+	if len(hex_preview) > 0 {
+		_, _ = format.write(&report, "input_hex_prefix: {}{}\n", hex_preview, "..." if len(raw_input) > preview_limit else "")
+	}
+	if len(repro.errors) > 0 {
+		_, _ = format.write(&report, "\nstderr:\n{}\n", repro.errors)
+	}
+	if len(repro.output) > 0 {
+		_, _ = format.write(&report, "\nstdout:\n{}\n", repro.output)
+	}
+	_ = write_file_bytes(report_path, builder_bytes(&report))
+}
+
+// Runs one target across `[start_seed, start_seed + count)`, bisecting and recording up to
+// `FUZZ_STDLIB_MAX_FINDINGS_PER_TARGET` crashes without stopping the rest of the suite.
+@(private = "file")
+fuzz_stdlib_run_target :: proc(
+	arena:           ^memory.Growing_Arena,
+	work_folder:     string,
+	findings_folder: string,
+	runner_path:     string,
+	mode_label:      string,
+	target:          Stdlib_Target_Info,
+	start_seed:      u64,
+	count:           int,
+) -> (summary: Stdlib_Target_Summary, ok: bool) {
+	started := temporal.monotonic_now()
+	findings := 0
+	cursor := 0
+
+	for cursor < count && findings < FUZZ_STDLIB_MAX_FINDINGS_PER_TARGET {
+		remaining := count - cursor
+		batch_timeout := max(FUZZ_STDLIB_MIN_BATCH_SECONDS, remaining / 10)
+		batch_mark := memory.growing_arena_mark(arena)
+		result := fuzz_stdlib_run_child(arena, work_folder, runner_path, target.name, start_seed + u64(cursor), remaining, "", batch_timeout)
+		if !result.started {
+			memory.growing_arena_reset(arena, batch_mark)
+			return {}, false
+		}
+		if !fuzz_stdlib_failed(result) {
+			memory.growing_arena_reset(arena, batch_mark)
+			break
+		}
+		memory.growing_arena_reset(arena, batch_mark)
+
+		failing_offset := fuzz_stdlib_bisect(arena, work_folder, runner_path, target.name, start_seed, cursor, count)
+		findings += 1
+		fuzz_stdlib_record_finding(arena, work_folder, findings_folder, runner_path, mode_label, target.name, start_seed + u64(failing_offset))
+		cursor = failing_offset + 1
+	}
+
+	elapsed_ms := i64(temporal.monotonic_since(started) / temporal.Millisecond)
+	return Stdlib_Target_Summary{
+		mode       = mode_label,
+		name       = target.name,
+		category   = target.category,
+		cases      = count,
+		findings   = findings,
+		elapsed_ms = elapsed_ms,
+	}, true
+}
+
+@(private = "file")
+fuzz_stdlib_print_list :: proc(arena: ^memory.Growing_Arena, targets: []Stdlib_Target_Info, color: Color_Mode) {
+	allocator := memory.growing_arena_allocator(arena)
+	rows, rows_err := memory.make_slice([]string, len(targets), allocator)
+	if rows_err != .None do return
+	for target, index in targets {
+		cells, cell_err := memory.make_slice(string, 3, allocator)
+		if cell_err != .None do return
+		cells[0] = target.name
+		cells[1] = target.category
+		cells[2] = target.summary
+		rows[index] = cells
+	}
+	columns := [3]widgets.Column{
+		{title = "Target",   alignment = .Left},
+		{title = "Category", alignment = .Left},
+		{title = "Coverage", alignment = .Left},
+	}
+	builder := strings.builder_make(0, allocator)
+	capabilities := stream_capabilities(.Output, color)
+	_ = widgets.table(widgets.Table{columns = columns[:], rows = rows}, widgets.THEME, capabilities, strings.builder_to_writer(&builder))
+	_ = strings.builder_write_byte(&builder, '\n')
+	write_stdout(strings.to_string(&builder))
+}
+
+@(private = "file")
+fuzz_stdlib_print_summary :: proc(
+	arena:     ^memory.Growing_Arena,
+	summaries: []Stdlib_Target_Summary,
+	color:     Color_Mode,
+) {
+	allocator := memory.growing_arena_allocator(arena)
+	rows, rows_err := memory.make_slice([]string, len(summaries), allocator)
+	if rows_err != .None do return
+	for entry, index in summaries {
+		cells, cell_err := memory.make_slice(string, 5, allocator)
+		if cell_err != .None do return
+		cells[0] = entry.name
+		cells[1] = entry.mode
+		cells[2] = format.to_string("{}", entry.cases, allocator = allocator)
+		cells[3] = format.to_string("{} ms", entry.elapsed_ms, allocator = allocator)
+		cells[4] = "ok" if entry.findings == 0 else format.to_string("FAIL ({})", entry.findings, allocator = allocator)
+		rows[index] = cells
+	}
+	columns := [5]widgets.Column{
+		{title = "Target", alignment = .Left},
+		{title = "Mode",   alignment = .Left},
+		{title = "Cases",  alignment = .Right},
+		{title = "Time",   alignment = .Right},
+		{title = "Status", alignment = .Left},
+	}
+	builder := strings.builder_make(0, allocator)
+	capabilities := stream_capabilities(.Output, color)
+	_ = widgets.table(widgets.Table{columns = columns[:], rows = rows}, widgets.THEME, capabilities, strings.builder_to_writer(&builder))
+	_ = strings.builder_write_byte(&builder, '\n')
+	write_stdout(strings.to_string(&builder))
+}
+
+command_fuzz_stdlib :: proc(arena: ^memory.Growing_Arena, repo_root: string, options: Fuzz_Stdlib_Options, color: Color_Mode) -> int {
+	compiler := ensure_selfhost_release(arena, repo_root, false) or { return 1 }
+	work_folder := join_repo_path(arena, repo_root, "build/fuzz_stdlib") or { return 1 }
+	findings_folder := join_repo_path(arena, repo_root, "build/fuzz_stdlib/findings") or { return 1 }
+	if !make_directory_all(work_folder) do return 1
+
+	debug_runner := fuzz_stdlib_build_runner(arena, repo_root, compiler, work_folder, false) or { return 1 }
+	targets := fuzz_stdlib_query_targets(arena, debug_runner) or { return 1 }
+
+	if options.list {
+		fuzz_stdlib_print_list(arena, targets, color)
+		return 0
+	}
+
+	allocator := memory.growing_arena_allocator(arena)
+	selected := collections.array_make(Stdlib_Target_Info, 0, allocator)
+	if len(options.only) > 0 {
+		for target in targets {
+			if target.name == options.only {
+				_ = collections.append(&selected, target)
+				break
+			}
+		}
+		if collections.array_len(&selected) == 0 {
+			format.eprintln("formulatool: fuzz-stdlib unknown target `{}`; run `formulatool fuzz-stdlib --list` to see targets", options.only)
+			return 2
+		}
+	} else {
+		for target in targets {
+			_ = collections.append(&selected, target)
+		}
+	}
+
+	release_runner := ""
+	if options.release {
+		release_runner = fuzz_stdlib_build_runner(arena, repo_root, compiler, work_folder, true) or { return 1 }
+	}
+
+	if os.exists(findings_folder) && !remove_tree(findings_folder) do return 1
+	if !make_directory_all(findings_folder) do return 1
+
+	modes_label := "debug + release" if options.release else "debug"
+	format.println("fuzz-stdlib: {} targets, {} cases/target, seed {}, mode {}", collections.array_len(&selected), options.count, options.seed, modes_label)
+
+	started := temporal.monotonic_now()
+	summaries := collections.array_make(Stdlib_Target_Summary, 0, allocator)
+	total_cases := 0
+	total_findings := 0
+
+	selected_slice := collections.to_slice(&selected)
+	for target in selected_slice {
+		entry, ok := fuzz_stdlib_run_target(arena, work_folder, findings_folder, debug_runner, "debug", target, options.seed, options.count)
+		if !ok do return 1
+		_ = collections.append(&summaries, entry)
+		total_cases += entry.cases
+		total_findings += entry.findings
+	}
+
+	if options.release {
+		for target in selected_slice {
+			entry, ok := fuzz_stdlib_run_target(arena, work_folder, findings_folder, release_runner, "release", target, options.seed, options.count)
+			if !ok do return 1
+			_ = collections.append(&summaries, entry)
+			total_cases += entry.cases
+			total_findings += entry.findings
+		}
+	}
+
+	fuzz_stdlib_print_summary(arena, collections.to_slice(&summaries), color)
+
+	elapsed_ms := i64(temporal.monotonic_since(started) / temporal.Millisecond)
+	seconds := f64(max(elapsed_ms, i64(1))) / 1000.0
+	rate := i64(f64(total_cases) / seconds)
+	format.println("fuzz-stdlib: {} cases across {} target runs in {} ms ({} cases/s), {} findings", total_cases, collections.array_len(&summaries), elapsed_ms, rate, total_findings)
+
+	if total_findings == 0 do return 0
+	format.eprintln("formulatool: fuzz-stdlib found {} faults; crashing inputs are in {}", total_findings, findings_folder)
+	return 1
+}

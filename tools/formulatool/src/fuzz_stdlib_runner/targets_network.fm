@@ -1,0 +1,340 @@
+#module main
+
+// Fuzz targets for network parsers and wire protocols (`std:net/*`, `std:devenv/lpf/wire`).
+
+#import "std:crypto/ed25519"
+#import "std:devenv/lpf/wire"
+#import "std:memory"
+#import "std:net/address"
+#import "std:net/git"
+#import "std:net/http"
+#import "std:net/ssh"
+#import "std:net/tls"
+#import "std:net/websocket"
+
+target_address :: proc(fuzz: ^Fuzz_Case) {
+	if fuzz.strategy == 3 {
+		// Round-trip IPv4, IPv6, and Socket_Address format -> parse.
+		format_buffer: [128]u8
+		ipv4 := address.Ip4{
+			fuzz_random_byte(&fuzz.generator),
+			fuzz_random_byte(&fuzz.generator),
+			fuzz_random_byte(&fuzz.generator),
+			fuzz_random_byte(&fuzz.generator),
+		}
+		if formatted, format_error := address.format_ip4(format_buffer[:], ipv4); format_error == .None {
+			parsed, parse_error := address.parse_ip4(formatted)
+			if parse_error != .None || parsed != ipv4 {
+				fuzz_fail(fuzz, "address ipv4 round-trip mismatch")
+			}
+		}
+
+		ipv6: address.Ip6
+		for index in 0 ..< 16 {
+			ipv6[index] = fuzz_random_byte(&fuzz.generator)
+		}
+		if formatted6, format_error6 := address.format_ip6(format_buffer[:], ipv6); format_error6 == .None {
+			parsed6, parse_error6 := address.parse_ip6(formatted6)
+			if parse_error6 != .None || parsed6 != ipv6 {
+				fuzz_fail(fuzz, "address ipv6 round-trip mismatch")
+			}
+		}
+		return
+	}
+
+	fuzz_record_input(fuzz, fuzz.input)
+	text := transmute(string)fuzz.input
+	_, _ = address.parse_ip4(text)
+	_, _ = address.parse_ip6(text)
+	_, _ = address.parse_ip(text)
+	_, _ = address.parse_socket_address(text)
+	_, _ = address.parse_cidr4(text)
+	_, _ = address.parse_cidr6(text)
+	_, _ = address.parse_url(text)
+}
+
+target_http :: proc(fuzz: ^Fuzz_Case) {
+	if fuzz.strategy == 3 {
+		// Round-trip chunked transfer encoding and mutate the encoded stream.
+		payload_buffer: [128]u8
+		payload := fuzz_fill_binary_payload(&fuzz.generator, payload_buffer[:], 96)
+		encoded_buffer: [512]u8
+		decoded_buffer: [512]u8
+		chunk_size := 1 + fuzz_random_below(&fuzz.generator, 32)
+		encoded, encode_error := http.encode_chunked(encoded_buffer[:], payload, chunk_size)
+		if encode_error == .None {
+			fuzz_record_input(fuzz, encoded)
+			decoded, _, decode_error := http.decode_chunked(decoded_buffer[:], encoded)
+			if decode_error != .None || !memory.bytes_equal(decoded, payload) {
+				fuzz_fail(fuzz, "http chunked round-trip mismatch")
+			}
+			scratch: [512]u8
+			mutated := fuzz_mutate_clone(&fuzz.generator, scratch[:], encoded)
+			fuzz_record_input(fuzz, mutated)
+			_, _, _ = http.decode_chunked(decoded_buffer[:], mutated)
+		}
+		return
+	}
+
+	fuzz_record_input(fuzz, fuzz.input)
+	headers: [32]http.Header
+	_, _ = http.parse_request_head(fuzz.input, headers[:])
+	_, _ = http.parse_request(fuzz.input, headers[:])
+	_, _ = http.parse_response(fuzz.input, headers[:])
+
+	chunk_out: [1024]u8
+	_, _, _ = http.decode_chunked(chunk_out[:], fuzz.input)
+	_, _, _ = http.parse_byte_range(transmute(string)fuzz.input, 4096)
+	_, _ = http.parse_url(transmute(string)fuzz.input)
+
+	// Exercise SSE incremental stream parser.
+	sse_parser: http.Sse_Parser
+	http.sse_parser_init(&sse_parser, fuzz.allocator)
+	_ = http.sse_parser_feed(&sse_parser, fuzz.input)
+	for _ in 0 ..< 16 {
+		_, has_event := http.sse_parser_next_event(&sse_parser)
+		if !has_event do break
+	}
+}
+
+target_websocket :: proc(fuzz: ^Fuzz_Case) {
+	payload_out: [1024]u8
+	if fuzz.strategy == 3 {
+		payload_buffer: [96]u8
+		payload := fuzz_fill_binary_payload(&fuzz.generator, payload_buffer[:], 64)
+		masked := fuzz_random_bool(&fuzz.generator)
+		mask_key := [4]u8{
+			fuzz_random_byte(&fuzz.generator),
+			fuzz_random_byte(&fuzz.generator),
+			fuzz_random_byte(&fuzz.generator),
+			fuzz_random_byte(&fuzz.generator),
+		}
+		frame := websocket.Frame{
+			fin      = true,
+			opcode   = .Binary,
+			masked   = masked,
+			mask_key = mask_key,
+			payload  = payload,
+		}
+		encoded_buffer: [256]u8
+		encoded, encode_error := websocket.websocket_encode_frame(encoded_buffer[:], frame)
+		if encode_error == .None {
+			fuzz_record_input(fuzz, encoded)
+			decoded, consumed, decode_error := websocket.websocket_decode_frame(encoded, payload_out[:])
+			if decode_error != .None || consumed != len(encoded) || !memory.bytes_equal(decoded.payload, payload) {
+				fuzz_fail(fuzz, "websocket frame round-trip mismatch")
+			}
+			scratch: [256]u8
+			mutated := fuzz_mutate_clone(&fuzz.generator, scratch[:], encoded)
+			fuzz_record_input(fuzz, mutated)
+			_, _, _ = websocket.websocket_decode_frame(mutated, payload_out[:])
+		}
+		return
+	}
+
+	fuzz_record_input(fuzz, fuzz.input)
+	_, _, _ = websocket.websocket_decode_frame(fuzz.input, payload_out[:])
+}
+
+@(private = "file")
+tls_cached_server_seed: ed25519.Seed
+@(private = "file")
+tls_cached_cert_storage: [1024]u8
+@(private = "file")
+tls_cached_cert_length: int
+
+@(private = "file")
+tls_server_cert :: proc() -> ([]u8, ed25519.Seed, bool) {
+	if tls_cached_cert_length == 0 {
+		for index in 0 ..< len(tls_cached_server_seed) {
+			tls_cached_server_seed[index] = u8(index + 3)
+		}
+		if der, err := tls.x509_make_self_signed_ed25519(tls_cached_cert_storage[:], tls_cached_server_seed, "fuzz.local"); err == .None {
+			tls_cached_cert_length = len(der)
+		}
+	}
+	if tls_cached_cert_length == 0 do return nil, {}, false
+	return tls_cached_cert_storage[:tls_cached_cert_length], tls_cached_server_seed, true
+}
+
+target_tls :: proc(fuzz: ^Fuzz_Case) {
+	if fuzz.strategy == 3 {
+		// Round-trip self-signed Ed25519 X.509 cert AND mutated real ClientHello -> server_process_record.
+		seed: ed25519.Seed
+		for index in 0 ..< len(seed) {
+			seed[index] = fuzz_random_byte(&fuzz.generator)
+		}
+		der_buffer: [2048]u8
+		der, make_error := tls.x509_make_self_signed_ed25519(der_buffer[:], seed, "fuzz.local", "fuzz.local")
+		if make_error == .None {
+			fuzz_record_input(fuzz, der)
+			cert, parse_error := tls.x509_parse(der)
+			if parse_error != .None || !tls.x509_verify_self_signed(&cert) {
+				fuzz_fail(fuzz, "tls self-signed x509 round-trip failed")
+			}
+			scratch: [2048]u8
+			mutated := fuzz_mutate_clone(&fuzz.generator, scratch[:], der)
+			fuzz_record_input(fuzz, mutated)
+			_, _ = tls.x509_parse(mutated)
+		}
+
+		// Also build a real TLS 1.3 ClientHello, mutate it, and feed it to server_process_record.
+		handshake_out, hs_err := memory.make_slice(u8, 4096, fuzz.allocator)
+		app_out, app_err := memory.make_slice(u8, 4096, fuzz.allocator)
+		client, client_err := memory.new(tls.Client_State, fuzz.allocator)
+		server, server_err := memory.new(tls.Server_State, fuzz.allocator)
+		if hs_err == .None && app_err == .None && client_err == .None && server_err == .None {
+			entropy: [64]u8
+			for index in 0 ..< 64 do entropy[index] = fuzz_random_byte(&fuzz.generator)
+			tls.client_init(client, entropy, "fuzz.local")
+			hello_buf: [1024]u8
+			if hello_wire, hello_err := tls.client_write_client_hello(client, hello_buf[:]); hello_err == .None {
+				if cert_der, server_seed, cert_ok := tls_server_cert(); cert_ok {
+					if tls.server_init(server, entropy, server_seed, cert_der) == .None {
+						scratch_wire: [1024]u8
+						mutated_hello := fuzz_mutate_clone(&fuzz.generator, scratch_wire[:], hello_wire)
+						fuzz_record_input(fuzz, mutated_hello)
+						_, _ = tls.server_process_record(server, mutated_hello, handshake_out, app_out)
+					}
+				}
+			}
+		}
+		return
+	}
+
+	fuzz_record_input(fuzz, fuzz.input)
+	_, _ = tls.x509_parse(fuzz.input)
+	_, _ = tls.record_peek_length(fuzz.input)
+
+	// Exercise PEM trust-store loader.
+	store := tls.trust_store_init(fuzz.allocator)
+	_, _ = tls.trust_store_add_pem(&store, fuzz.input)
+
+	// Exercise TLS 1.3 client and server record parsers on untrusted wire bytes.
+	handshake_out, hs_err := memory.make_slice(u8, 4096, fuzz.allocator)
+	app_out, app_err := memory.make_slice(u8, 4096, fuzz.allocator)
+	if hs_err != .None || app_err != .None do return
+
+	client, client_err := memory.new(tls.Client_State, fuzz.allocator)
+	if client_err == .None {
+		entropy: [64]u8
+		for index in 0 ..< 64 do entropy[index] = u8(index + 1)
+		tls.client_init(client, entropy, "example.com")
+		_, _ = tls.client_process_record(client, fuzz.input, handshake_out, app_out)
+	}
+
+	server, server_err := memory.new(tls.Server_State, fuzz.allocator)
+	if server_err == .None {
+		entropy: [64]u8
+		for index in 0 ..< 64 do entropy[index] = u8(index + 65)
+		if cert_der, server_seed, cert_ok := tls_server_cert(); cert_ok {
+			if tls.server_init(server, entropy, server_seed, cert_der) == .None {
+				_, _ = tls.server_process_record(server, fuzz.input, handshake_out, app_out)
+			}
+		}
+	}
+}
+
+target_ssh :: proc(fuzz: ^Fuzz_Case) {
+	payload_out: [1024]u8
+	if fuzz.strategy == 3 {
+		// Round-trip SSH binary packets across plaintext, ChaCha20-Poly1305, and AES-128-GCM.
+		payload_buffer: [96]u8
+		payload := fuzz_fill_binary_payload(&fuzz.generator, payload_buffer[:], 64)
+		if len(payload) == 0 {
+			payload_buffer[0] = 0x14
+			payload = payload_buffer[:1]
+		}
+
+		suites := [3]ssh.Cipher_Suite{.None, .ChaCha20_Poly1305, .Aes128_Gcm}
+		suite := suites[fuzz_random_below(&fuzz.generator, len(suites))]
+		shared_secret: [32]u8
+		exchange_hash: [32]u8
+		session_id: [32]u8
+		for index in 0 ..< 32 {
+			shared_secret[index] = fuzz_random_byte(&fuzz.generator)
+			exchange_hash[index] = fuzz_random_byte(&fuzz.generator)
+			session_id[index] = fuzz_random_byte(&fuzz.generator)
+		}
+		encode_cipher: ssh.Cipher_State
+		decode_cipher: ssh.Cipher_State
+		if suite != .None {
+			ssh.cipher_state_init(&encode_cipher, suite, shared_secret, exchange_hash, session_id, true, 0)
+			ssh.cipher_state_init(&decode_cipher, suite, shared_secret, exchange_hash, session_id, true, 0)
+		}
+		wire_buffer: [512]u8
+		encoded, encode_error := ssh.packet_encode(wire_buffer[:], &encode_cipher, payload)
+		if encode_error == .None {
+			fuzz_record_input(fuzz, encoded)
+			decoded, consumed, decode_error := ssh.packet_decode(payload_out[:], &decode_cipher, encoded)
+			if decode_error != .None || consumed != len(encoded) || !memory.bytes_equal(decoded, payload) {
+				fuzz_fail(fuzz, "ssh packet round-trip mismatch")
+			}
+			scratch: [512]u8
+			mutated := fuzz_mutate_clone(&fuzz.generator, scratch[:], encoded)
+			fuzz_record_input(fuzz, mutated)
+			if suite != .None {
+				ssh.cipher_state_init(&decode_cipher, suite, shared_secret, exchange_hash, session_id, true, 0)
+			}
+			_, _, _ = ssh.packet_decode(payload_out[:], &decode_cipher, mutated)
+		}
+		return
+	}
+
+	fuzz_record_input(fuzz, fuzz.input)
+	plain_cipher: ssh.Cipher_State
+	_, _, _ = ssh.packet_decode(payload_out[:], &plain_cipher, fuzz.input)
+	_, _ = ssh.parse_ed25519_public_blob(fuzz.input)
+	_, _ = ssh.parse_ed25519_signature_blob(fuzz.input)
+	text := transmute(string)fuzz.input
+	_, _ = ssh.parse_openssh_ed25519_private_key(text)
+	_ = ssh.parse_ssh_config(text, "fuzz-host")
+	_, _ = ssh.negotiate_algorithm(text, "curve25519-sha256,ssh-ed25519")
+}
+
+target_git :: proc(fuzz: ^Fuzz_Case) {
+	fuzz_record_input(fuzz, fuzz.input)
+	if advertisement, _, ok := git.parse_advertisement(fuzz.input, fuzz.allocator); ok {
+		_, _, _ = git.resolve_default(&advertisement)
+		_, _, _ = git.resolve_newest_tag(&advertisement)
+	}
+}
+
+target_lpf_wire :: proc(fuzz: ^Fuzz_Case) {
+	if fuzz.strategy == 3 {
+		// Round-trip LPF wire hello + error + symbols codecs, then mutate their wire bytes.
+		text_buf: [64]u8
+		name := transmute(string)fuzz_fill_ascii_payload(&fuzz.generator, text_buf[:], 32)
+		wire_buf: [256]u8
+		if encoded, ok := wire.encode_hello(wire_buf[:], 0x1F, name, "/tmp/root"); ok {
+			fuzz_record_input(fuzz, encoded)
+			decoded, decode_ok := wire.decode_hello(encoded)
+			if !decode_ok || decoded.client_name != name {
+				fuzz_fail(fuzz, "lpf_wire hello round-trip mismatch")
+			}
+			scratch: [256]u8
+			mutated := fuzz_mutate_clone(&fuzz.generator, scratch[:], encoded)
+			fuzz_record_input(fuzz, mutated)
+			_, _ = wire.decode_hello(mutated)
+			_, _ = wire.decode_hello_ack(mutated)
+			_, _ = wire.decode_diagnostics(mutated)
+		}
+		return
+	}
+
+	fuzz_record_input(fuzz, fuzz.input)
+	_, _ = wire.decode_hello(fuzz.input)
+	_, _ = wire.decode_hello_ack(fuzz.input)
+	_, _ = wire.decode_doc_transfer(fuzz.input)
+	_, _ = wire.decode_doc_edits(fuzz.input)
+	_, _ = wire.decode_cancel(fuzz.input)
+	_, _ = wire.decode_query_range(fuzz.input)
+	_, _ = wire.decode_query_pos(fuzz.input)
+	_, _ = wire.decode_query_completion(fuzz.input)
+	_, _ = wire.decode_query_symbols(fuzz.input)
+	_, _ = wire.decode_error(fuzz.input)
+	_, _ = wire.decode_diagnostics(fuzz.input)
+	_, _ = wire.decode_tokens(fuzz.input)
+	_, _ = wire.decode_hover(fuzz.input)
+	_, _ = wire.decode_locations(fuzz.input)
+}

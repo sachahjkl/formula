@@ -1,0 +1,291 @@
+#module main
+
+// Deterministic input generation and mutation helpers for the stdlib fuzz runner.
+// Every case seed mixes `(target_index, seed)` through SplitMix64 so any single case
+// replays identically regardless of batch size or target filtering.
+
+#import "std:format"
+#import "std:os"
+#import "std:random"
+
+FUZZ_MAX_INPUT_BYTES    :: 512
+FUZZ_CASE_ARENA_BYTES   :: 512 * 1024
+FUZZ_ENCODE_ARENA_BYTES :: 2 * 1024 * 1024
+FUZZ_MAX_OUTPUT_BYTES   :: 64 * 1024
+
+Fuzz_Case :: struct {
+	target_name:      string,
+	target_index:     int,
+	seed:             u64,
+	strategy:         u8,
+	generator:        random.Splitmix64,
+	input:            []u8,
+	allocator:        Allocator,
+	encode_allocator: Allocator,
+	dump_path:        string,
+}
+
+fuzz_seed_for_case :: proc "contextless" (target_index: int, seed: u64) -> random.Splitmix64 {
+	mixed := seed ~ (u64(target_index + 1) * 0x9E3779B97F4A7C15)
+	return random.splitmix64_from_seed(mixed)
+}
+
+fuzz_random_below :: proc "contextless" (generator: ^random.Splitmix64, limit: int) -> int {
+	if limit <= 1 do return 0
+	return int(random.splitmix64_next(generator) % u64(limit))
+}
+
+fuzz_random_byte :: proc "contextless" (generator: ^random.Splitmix64) -> u8 {
+	return u8(random.splitmix64_next(generator) & 0xFF)
+}
+
+fuzz_random_bool :: proc "contextless" (generator: ^random.Splitmix64) -> bool {
+	return (random.splitmix64_next(generator) & 1) != 0
+}
+
+fuzz_record_input :: proc(fuzz: ^Fuzz_Case, bytes: []u8) {
+	if len(fuzz.dump_path) == 0 do return
+	_ = os.write_entire_file(fuzz.dump_path, bytes)
+}
+
+fuzz_fail :: proc(fuzz: ^Fuzz_Case, reason: string) {
+	format.eprintln("fuzz-stdlib-runner: {} seed {}: {}", fuzz.target_name, fuzz.seed, reason)
+	os.exit(3)
+}
+
+BOUNDARY_LENGTHS :: [10]int{0, 1, 2, 4, 8, 16, 32, 64, 128, 256}
+
+fuzz_choose_length :: proc "contextless" (generator: ^random.Splitmix64, maximum: int) -> int {
+	roll := fuzz_random_below(generator, 100)
+	length := 0
+	if roll < 30 {
+		boundary := BOUNDARY_LENGTHS
+		length = boundary[fuzz_random_below(generator, len(boundary))]
+	} else if roll < 75 {
+		length = fuzz_random_below(generator, 65)
+	} else {
+		length = fuzz_random_below(generator, maximum + 1)
+	}
+	if length > maximum do length = maximum
+	return length
+}
+
+// Strategy 0: uniform random bytes with boundary-length bias.
+fuzz_fill_uniform :: proc "contextless" (generator: ^random.Splitmix64, buffer: []u8) -> []u8 {
+	length := fuzz_choose_length(generator, len(buffer))
+	for index in 0 ..< length {
+		buffer[index] = fuzz_random_byte(generator)
+	}
+	return buffer[:length]
+}
+
+STRUCTURE_DELIMITERS :: "{}[]():=,;\"'\\/\n\r\t+-.*?!@#$%^&|~`<>"
+INTERESTING_BYTES :: [12]u8{0x00, 0x01, 0x09, 0x0A, 0x0D, 0x20, 0x7E, 0x7F, 0x80, 0xC0, 0xFE, 0xFF}
+
+// Strategy 1: structure-biased ASCII/UTF-8 tokens, deep nesting, escapes, numbers, long keys.
+fuzz_fill_structured :: proc "contextless" (generator: ^random.Splitmix64, buffer: []u8) -> []u8 {
+	length := fuzz_choose_length(generator, len(buffer))
+	if length == 0 do return buffer[:0]
+
+	variant := fuzz_random_below(generator, 5)
+	switch variant {
+	case 0:
+		// Deep bracket/brace/paren nesting followed by random tail.
+		open_chars := [4]u8{'[', '{', '(', '<'}
+		close_chars := [4]u8{']', '}', ')', '>'}
+		pair_index := fuzz_random_below(generator, 4)
+		nest_count := length / 2
+		if nest_count > 192 do nest_count = 192
+		cursor := 0
+		for _ in 0 ..< nest_count {
+			if cursor < length {
+				buffer[cursor] = open_chars[pair_index]
+				cursor += 1
+			}
+		}
+		for cursor < length {
+			if fuzz_random_below(generator, 3) == 0 {
+				buffer[cursor] = close_chars[pair_index]
+			} else {
+				buffer[cursor] = fuzz_random_byte(generator)
+			}
+			cursor += 1
+		}
+	case 1:
+		// Delimiter-heavy token soup (JSON/CSV/Lex/HTTP/Regex/Formula syntax).
+		delimiters := transmute([]u8)STRUCTURE_DELIMITERS
+		for index in 0 ..< length {
+			pick := fuzz_random_below(generator, 10)
+			if pick < 5 {
+				buffer[index] = delimiters[fuzz_random_below(generator, len(delimiters))]
+			} else if pick < 7 {
+				buffer[index] = u8('0') + u8(fuzz_random_below(generator, 10))
+			} else if pick < 9 {
+				buffer[index] = u8('a') + u8(fuzz_random_below(generator, 26))
+			} else {
+				interesting := INTERESTING_BYTES
+				buffer[index] = interesting[fuzz_random_below(generator, len(interesting))]
+			}
+		}
+	case 2:
+		// Escape-heavy quoted strings and UTF-8 / surrogate sequences.
+		tokens := [10]string{"\\uD800", "\\uDC00", "\\xFF", "\\n", "\\\"", "\\\\", "1e309", "-0.0", "true", "null"}
+		cursor := 0
+		if cursor < length {
+			buffer[cursor] = '"'
+			cursor += 1
+		}
+		for cursor < length {
+			token := transmute([]u8)tokens[fuzz_random_below(generator, len(tokens))]
+			for byte_value in token {
+				if cursor >= length do break
+				buffer[cursor] = byte_value
+				cursor += 1
+			}
+			if cursor < length && fuzz_random_below(generator, 4) == 0 {
+				buffer[cursor] = ','
+				cursor += 1
+			}
+		}
+	case 3:
+		// Long repeated identifier / key with punctuation.
+		repeat_byte := u8('a') + u8(fuzz_random_below(generator, 26))
+		if fuzz_random_below(generator, 3) == 0 do repeat_byte = u8('9')
+		for index in 0 ..< length {
+			buffer[index] = repeat_byte
+		}
+		mutations := 1 + fuzz_random_below(generator, 6)
+		delimiters := transmute([]u8)STRUCTURE_DELIMITERS
+		for _ in 0 ..< mutations {
+			position := fuzz_random_below(generator, length)
+			buffer[position] = delimiters[fuzz_random_below(generator, len(delimiters))]
+		}
+	case:
+		// Multi-line key/value or header-like lines with CR/LF and colons.
+		cursor := 0
+		for cursor < length {
+			choice := fuzz_random_below(generator, 12)
+			if choice == 0 && cursor + 1 < length {
+				buffer[cursor] = '\r'
+				buffer[cursor + 1] = '\n'
+				cursor += 2
+			} else if choice == 1 {
+				buffer[cursor] = ':'
+				cursor += 1
+			} else if choice == 2 {
+				buffer[cursor] = ' '
+				cursor += 1
+			} else if choice == 3 {
+				buffer[cursor] = '='
+				cursor += 1
+			} else if choice == 4 {
+				buffer[cursor] = 0x80 | (fuzz_random_byte(generator) & 0x7F)
+				cursor += 1
+			} else {
+				buffer[cursor] = u8(32 + fuzz_random_below(generator, 95))
+				cursor += 1
+			}
+		}
+	}
+	return buffer[:length]
+}
+
+// Strategy 2: format-header-prefixed bytes followed by mutated payload.
+fuzz_fill_magic_prefixed :: proc "contextless" (generator: ^random.Splitmix64, buffer: []u8, headers: []string) -> []u8 {
+	if len(headers) == 0 {
+		return fuzz_fill_uniform(generator, buffer)
+	}
+	chosen := transmute([]u8)headers[fuzz_random_below(generator, len(headers))]
+	prefix_length := len(chosen)
+	if prefix_length > len(buffer) do prefix_length = len(buffer)
+	for index in 0 ..< prefix_length {
+		buffer[index] = chosen[index]
+	}
+
+	tail_budget := len(buffer) - prefix_length
+	tail_length := fuzz_choose_length(generator, tail_budget)
+	total := prefix_length + tail_length
+
+	if fuzz_random_bool(generator) {
+		for index in prefix_length ..< total {
+			buffer[index] = fuzz_random_byte(generator)
+		}
+	} else {
+		_ = fuzz_fill_structured(generator, buffer[prefix_length:total])
+	}
+
+	// Occasionally mutate 1..2 bytes inside the header itself to test partial-magic boundaries.
+	if prefix_length > 0 && fuzz_random_below(generator, 5) == 0 {
+		position := fuzz_random_below(generator, prefix_length)
+		buffer[position] ~= u8(1 << u32(fuzz_random_below(generator, 8)))
+	}
+	return buffer[:total]
+}
+
+// Clones `source` into `scratch`, applies 1..8 random byte/bit mutations, and returns the mutated slice.
+fuzz_mutate_clone :: proc "contextless" (generator: ^random.Splitmix64, scratch: []u8, source: []u8) -> []u8 {
+	length := len(source)
+	if length > len(scratch) do length = len(scratch)
+	for index in 0 ..< length {
+		scratch[index] = source[index]
+	}
+	if length == 0 do return scratch[:0]
+
+	// Sometimes truncate to test truncation handling on valid headers.
+	if length > 1 && fuzz_random_below(generator, 4) == 0 {
+		length = fuzz_random_below(generator, length)
+		if length == 0 do return scratch[:0]
+	}
+
+	edit_count := 1 + fuzz_random_below(generator, 8)
+	interesting := INTERESTING_BYTES
+	for _ in 0 ..< edit_count {
+		position := fuzz_random_below(generator, length)
+		action := fuzz_random_below(generator, 3)
+		switch action {
+		case 0:
+			scratch[position] ~= u8(1 << u32(fuzz_random_below(generator, 8)))
+		case 1:
+			scratch[position] = interesting[fuzz_random_below(generator, len(interesting))]
+		case:
+			scratch[position] = fuzz_random_byte(generator)
+		}
+	}
+	return scratch[:length]
+}
+
+// Generates a small valid ASCII/UTF-8 payload for round-trip tests.
+fuzz_fill_ascii_payload :: proc "contextless" (generator: ^random.Splitmix64, buffer: []u8, maximum: int) -> []u8 {
+	limit := maximum
+	if limit > len(buffer) do limit = len(buffer)
+	length := fuzz_random_below(generator, limit + 1)
+	for index in 0 ..< length {
+		buffer[index] = u8(32 + fuzz_random_below(generator, 95))
+	}
+	return buffer[:length]
+}
+
+// Generates a small arbitrary byte payload for binary round-trip tests.
+fuzz_fill_binary_payload :: proc "contextless" (generator: ^random.Splitmix64, buffer: []u8, maximum: int) -> []u8 {
+	limit := maximum
+	if limit > len(buffer) do limit = len(buffer)
+	length := fuzz_random_below(generator, limit + 1)
+	// Mix compressible repeated runs with random bytes.
+	if fuzz_random_bool(generator) {
+		index := 0
+		for index < length {
+			byte_value := fuzz_random_byte(generator)
+			run := 1 + fuzz_random_below(generator, 12)
+			for _ in 0 ..< run {
+				if index >= length do break
+				buffer[index] = byte_value
+				index += 1
+			}
+		}
+	} else {
+		for index in 0 ..< length {
+			buffer[index] = fuzz_random_byte(generator)
+		}
+	}
+	return buffer[:length]
+}
