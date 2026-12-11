@@ -4281,64 +4281,121 @@ cg_push_bounds_stub :: proc(cg: ^backend.Codegen, stub: Cold_Bounds_Stub) {
 	cg.bounds_stub_count += 1
 }
 
-emit_bounds_failure_body :: proc(cg: ^backend.Codegen, stub: Cold_Bounds_Stub, callee_abi: ^Abi_Descriptor) {
-	// Align rsp to 16 bytes (the trap path never returns), and save the index and the limit before
-	// emit_source_place_of clobbers the scratch registers.
-	encoder.emit_u8(&cg.code, encoder.REX_W)
-	encoder.emit_u8(&cg.code, encoder.OPCODE_ALU_IMM8)
-	encoder.emit_u8(&cg.code, encoder.MODRM_REGISTER | (encoder.ALU_EXTENSION_AND << 3) | encoder.RSP)
-	encoder.emit_u8(&cg.code, u8(0x100 - STACK_ALIGNMENT)) // and rsp, -16
-	encoder.emit_sub_immediate(&cg.code, encoder.RSP, 96)
-	encoder.emit_store(&cg.code, encoder.RSP, 0, stub.index_register, 8)
-	encoder.emit_store(&cg.code, encoder.RSP, 8, stub.length_register, 8)
-	encoder.emit_lea(&cg.code, encoder.RDI, encoder.RSP, 48)
-	emit_source_place_of(cg, stub.file_index, stub.token, encoder.RDI, stub.procedure_symbol)
-	if callee_abi.integer_argument_count >= 4 {
-		arg0 := abi_integer_argument_register(callee_abi, 0)
-		arg1 := abi_integer_argument_register(callee_abi, 1)
-		arg2 := abi_integer_argument_register(callee_abi, 2)
-		arg3 := abi_integer_argument_register(callee_abi, 3)
-		encoder.emit_load(&cg.code, arg0, encoder.RSP, 0, 8, false)
-		encoder.emit_load(&cg.code, arg1, encoder.RSP, 8, 8, false)
-		encoder.emit_mov_immediate(&cg.code, arg2, 1 if stub.is_slice else 0)
-		encoder.emit_lea(&cg.code, arg3, encoder.RSP, 48)
+// Moves the index and the limit of a failed bounds check from the registers of the check to the first two arguments of
+// `bounds_failed`, in an order that keeps both, through rax when each holds the register of the other.
+emit_bounds_arguments :: proc(cg: ^backend.Codegen, stub: Cold_Bounds_Stub, callee_abi: ^Abi_Descriptor) {
+	arg0 := abi_integer_argument_register(callee_abi, 0)
+	arg1 := abi_integer_argument_register(callee_abi, 1)
+	if stub.index_register == arg1 && stub.length_register == arg0 {
+		encoder.emit_mov(&cg.code, encoder.RAX, arg0)
+		encoder.emit_mov(&cg.code, arg0, arg1)
+		encoder.emit_mov(&cg.code, arg1, encoder.RAX)
+	} else if stub.length_register == arg0 {
+		encoder.emit_mov(&cg.code, arg1, stub.length_register)
+		encoder.emit_mov(&cg.code, arg0, stub.index_register)
 	} else {
-		encoder.emit_mov_immediate(&cg.code, encoder.RAX, 1 if stub.is_slice else 0)
-		encoder.emit_store(&cg.code, encoder.RSP, 16, encoder.RAX, 8)
-		encoder.emit_lea(&cg.code, encoder.RAX, encoder.RSP, 48)
-		encoder.emit_store(&cg.code, encoder.RSP, 24, encoder.RAX, 8)
+		encoder.emit_mov(&cg.code, arg0, stub.index_register)
+		encoder.emit_mov(&cg.code, arg1, stub.length_register)
 	}
+}
+
+// The part of the body of a failed bounds check that follows its moves: `bounds_failed(index, limit, slice, place)`,
+// with the place in the read-only data. Each check of the place in the procedure jumps here after its own moves.
+emit_bounds_failure_call :: proc(cg: ^backend.Codegen, stub: Cold_Bounds_Stub, callee_abi: ^Abi_Descriptor) {
+	place := backend.rodata_add_check_place(cg, stub.file_index, stub.token, stub.procedure_symbol)
+	emit_failure_frame(cg, callee_abi)
+	encoder.emit_mov_immediate(&cg.code, abi_integer_argument_register(callee_abi, 2), 1 if stub.is_slice else 0)
+	emit_addr_patchable(cg, abi_integer_argument_register(callee_abi, 3), .Rodata, place)
 	if stub.default_context do emit_default_context(cg)
 	at := encoder.emit_call_rel32(&cg.code)
 	backend.add_patch(cg, .Relative_32, .Procedure, at, cg.program.bounds_failed_symbol)
 	encoder.emit_ud2(&cg.code)
 }
 
+// Aligns the stack of a failure for the call of the prelude, and leaves under it the room that the callee may write
+// above its return address (the shadow space of Windows). The failure never returns, so the frame of the procedure is
+// not restored.
+emit_failure_frame :: proc(cg: ^backend.Codegen, callee_abi: ^Abi_Descriptor) {
+	encoder.emit_u8(&cg.code, encoder.REX_W)
+	encoder.emit_u8(&cg.code, encoder.OPCODE_ALU_IMM8)
+	encoder.emit_u8(&cg.code, encoder.MODRM_REGISTER | (encoder.ALU_EXTENSION_AND << 3) | encoder.RSP)
+	encoder.emit_u8(&cg.code, u8(0x100 - STACK_ALIGNMENT)) // and rsp, -16
+	if callee_abi.shadow_space > 0 do encoder.emit_sub_immediate(&cg.code, encoder.RSP, i32(memory.align_forward(int(callee_abi.shadow_space), STACK_ALIGNMENT)))
+}
+
 // Writes the stubs of the failed bounds checks after the epilogue of the procedure. A check calls the handler of the
 // context in force at its source, or of the defaults where none is, wherever inlining moved it, so release reports what
 // debug reports; the checks that call no handler share one `ud2` (src/md/infrastructure/one_ir.md, "The trap messages
 // come from the IR").
-flush_bounds_stubs :: proc(cg: ^backend.Codegen) {
+//
+// The checks of one place share one body in the procedure, as the inliner copies a check into a procedure for each call
+// of its callee: a copy with the registers of the first jumps to its body, and a copy with others moves its index and
+// its limit, then jumps into the body after the moves. A body is not shared between procedures
+// (src/md/features/context.md, "The state of the compiler").
+flush_bounds_stubs :: proc(cg: ^backend.Codegen) #no_bounds_check {
 	count := cg.bounds_stub_count
 	if count == 0 do return
+	cg.bounds_stub_count = 0
 	callee_abi := abi_descriptor_for(.Formula, cg.target)
-	has_trap := false
-	trap_offset := cg.code.length
+	capacity := u32(16)
+	for capacity < count * 2 do capacity *= 2
+	raw_firsts, firsts_ok := memory.arena_allocate_bytes_uninitialized(&cg.ssa_arena, int(capacity) * 4, 4)
+	raw_starts, starts_ok := memory.arena_allocate_bytes_uninitialized(&cg.ssa_arena, int(count) * 8, 4)
+	if !firsts_ok || !starts_ok {
+		cg.failed = true
+		return
+	}
+	// The first stub of each place, found by the hash of the place, and the start and the entry of the body of each first.
+	firsts := ([^]u32)(raw_data(raw_firsts))[:capacity]
+	for slot in u32(0) ..< capacity do firsts[slot] = BOUNDS_STUB_NONE
+	starts := ([^]u32)(raw_data(raw_starts))[:count * 2]
+	mask := capacity - 1
+	trap_offset := BOUNDS_STUB_NONE
 	for i in u32(0) ..< count {
 		stub := cg.bounds_stubs[i]
-		if check_reports(cg, stub.default_context) && cg.program.bounds_failed_symbol != 0 {
-			encoder.patch_rel32(&cg.code, stub.jump_patch_offset, cg.code.length)
-			emit_bounds_failure_body(cg, stub, &callee_abi)
+		if !check_reports(cg, stub.default_context) || cg.program.bounds_failed_symbol == 0 {
+			if trap_offset == BOUNDS_STUB_NONE {
+				trap_offset = cg.code.length
+				encoder.emit_ud2(&cg.code)
+			}
+			encoder.patch_rel32(&cg.code, stub.jump_patch_offset, trap_offset)
 			continue
 		}
-		if !has_trap {
-			has_trap = true
-			trap_offset = cg.code.length
-			encoder.emit_ud2(&cg.code)
+		slot := bounds_stub_place_hash(stub) & mask
+		for firsts[slot] != BOUNDS_STUB_NONE && !bounds_stub_same_place(cg.bounds_stubs[firsts[slot]], stub) do slot = (slot + 1) & mask
+		first := firsts[slot]
+		if first == BOUNDS_STUB_NONE {
+			firsts[slot] = i
+			starts[i * 2] = cg.code.length
+			encoder.patch_rel32(&cg.code, stub.jump_patch_offset, cg.code.length)
+			emit_bounds_arguments(cg, stub, &callee_abi)
+			starts[i * 2 + 1] = cg.code.length
+			emit_bounds_failure_call(cg, stub, &callee_abi)
+			continue
 		}
-		encoder.patch_rel32(&cg.code, stub.jump_patch_offset, trap_offset)
+		shared := cg.bounds_stubs[first]
+		if shared.index_register == stub.index_register && shared.length_register == stub.length_register {
+			encoder.patch_rel32(&cg.code, stub.jump_patch_offset, starts[first * 2])
+			continue
+		}
+		encoder.patch_rel32(&cg.code, stub.jump_patch_offset, cg.code.length)
+		emit_bounds_arguments(cg, stub, &callee_abi)
+		encoder.emit_jmp_back(&cg.code, starts[first * 2 + 1])
 	}
-	cg.bounds_stub_count = 0
+}
+
+BOUNDS_STUB_NONE :: u32(0xFFFF_FFFF)
+
+bounds_stub_place_hash :: proc(stub: Cold_Bounds_Stub) -> u32 {
+	h := u64(stub.file_index)
+	h = h * checker.HASH_GOLDEN_RATIO_64 + u64(stub.token)
+	h = h * checker.HASH_GOLDEN_RATIO_64 + u64(stub.procedure_symbol)
+	return u32((h * checker.HASH_GOLDEN_RATIO_64) >> 32)
+}
+
+// Two failed checks that give the same report, whatever registers hold their index and their limit.
+bounds_stub_same_place :: proc(a: Cold_Bounds_Stub, b: Cold_Bounds_Stub) -> bool {
+	return a.file_index == b.file_index && a.token == b.token && a.procedure_symbol == b.procedure_symbol && a.is_slice == b.is_slice && a.default_context == b.default_context
 }
 
 // Whether a failed check calls a handler: a context is in force at it, or it reports through the record of the
@@ -4372,9 +4429,9 @@ emit_bounds_check_at :: proc(cg: ^backend.Codegen, file_index: checker.File_Id, 
 }
 
 // A reported trap: `trap_failed` of the prelude gives the handler of the context `message` and the place of `token`,
-// then `ud2` stops the program. The trap block is cold and never returns, so the body aligns the stack and writes the
-// place under it with no care for the registers. A check with no context in force (`default_context`) reports through
-// the record of the defaults, as its failed bounds checks do (`check_reports`).
+// then `ud2` stops the program. The trap block is cold and never returns, so the body aligns the stack with no care for
+// the registers, and points at the place in the read-only data. A check with no context in force (`default_context`)
+// reports through the record of the defaults, as its failed bounds checks do (`check_reports`).
 emit_trap_report :: proc(cg: ^backend.Codegen, message: string, file_index: checker.File_Id, procedure_symbol: u32, token: u32, default_context: bool) {
 	p := cg.program
 	handler := p.trap_failed_symbol
@@ -4383,29 +4440,12 @@ emit_trap_report :: proc(cg: ^backend.Codegen, message: string, file_index: chec
 		return
 	}
 	callee_abi := abi_descriptor_for(.Formula, cg.target)
-	encoder.emit_u8(&cg.code, encoder.REX_W)
-	encoder.emit_u8(&cg.code, encoder.OPCODE_ALU_IMM8)
-	encoder.emit_u8(&cg.code, encoder.MODRM_REGISTER | (encoder.ALU_EXTENSION_AND << 3) | encoder.RSP)
-	encoder.emit_u8(&cg.code, u8(0x100 - STACK_ALIGNMENT)) // and rsp, -16
-	encoder.emit_sub_immediate(&cg.code, encoder.RSP, 96)
-	encoder.emit_lea(&cg.code, encoder.RDI, encoder.RSP, 48)
-	emit_source_place_of(cg, file_index, token, encoder.RDI, procedure_symbol)
+	place := backend.rodata_add_check_place(cg, file_index, token, procedure_symbol)
 	text := backend.rodata_add_string(cg, message)
-	if callee_abi.integer_argument_count >= 3 {
-		arg0 := abi_integer_argument_register(&callee_abi, 0)
-		arg1 := abi_integer_argument_register(&callee_abi, 1)
-		arg2 := abi_integer_argument_register(&callee_abi, 2)
-		emit_addr_patchable(cg, arg0, .Rodata, text)
-		encoder.emit_mov_immediate(&cg.code, arg1, u64(len(message)))
-		encoder.emit_lea(&cg.code, arg2, encoder.RSP, 48)
-	} else {
-		emit_addr_patchable(cg, encoder.RAX, .Rodata, text)
-		encoder.emit_store(&cg.code, encoder.RSP, 0, encoder.RAX, 8)
-		encoder.emit_mov_immediate(&cg.code, encoder.RAX, u64(len(message)))
-		encoder.emit_store(&cg.code, encoder.RSP, 8, encoder.RAX, 8)
-		encoder.emit_lea(&cg.code, encoder.RAX, encoder.RSP, 48)
-		encoder.emit_store(&cg.code, encoder.RSP, 16, encoder.RAX, 8)
-	}
+	emit_failure_frame(cg, &callee_abi)
+	emit_addr_patchable(cg, abi_integer_argument_register(&callee_abi, 0), .Rodata, text)
+	encoder.emit_mov_immediate(&cg.code, abi_integer_argument_register(&callee_abi, 1), u64(len(message)))
+	emit_addr_patchable(cg, abi_integer_argument_register(&callee_abi, 2), .Rodata, place)
 	if default_context do emit_default_context(cg)
 	at := encoder.emit_call_rel32(&cg.code)
 	backend.add_patch(cg, .Relative_32, .Procedure, at, handler)

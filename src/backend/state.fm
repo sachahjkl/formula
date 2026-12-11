@@ -75,6 +75,7 @@ Rodata_Op_Kind :: enum u8 {
 	Enum_Table = 2,
 	File_Path  = 3,
 	Jump_Tables = 4,
+	Check_Place = 5,
 }
 
 Debug_Line_Entry :: struct {
@@ -90,7 +91,19 @@ Rodata_Op :: struct {
 	tid:        checker.Type_Id,
 	file_index: checker.File_Id,
 	cv:         checker.Ct_Value,
-	symbol:     u32, // the procedure of `.Jump_Tables`
+	symbol:     u32, // the procedure of `.Jump_Tables` and of `.Check_Place`
+	line:       u32, // the place of `.Check_Place`
+	column:     u32,
+}
+
+// A place of the read-only data (`rodata_add_check_place`), found by its file, line, column and procedure.
+Rodata_Check_Place :: struct {
+	file_index: checker.File_Id,
+	line:       u32,
+	column:     u32,
+	symbol:     u32,
+	offset:     u32,
+	used:       bool,
 }
 
 Codegen :: struct {
@@ -140,9 +153,10 @@ Codegen :: struct {
 	file_lines_ready:  bool,
 	// Cached `.rodata` string offsets for file paths (indexed by file_index; 0xFFFFFFFF = uncached).
 	file_path_ro_off:  []u32,
-	// Per-procedure cached `.rodata` offsets (reset on every `emit_procedure`).
-	proc_file_ro_off:  u32,
-	proc_name_ro_off:  u32,
+	// The places of the failed checks in the read-only data, one for each place (`rodata_add_check_place`): a table
+	// with open addressing, half full at most.
+	rodata_check_places:      []Rodata_Check_Place,
+	rodata_check_place_count: u32,
 	// Per-procedure out-of-line cold bounds-check stubs (flushed right after epilogue `ret`).
 	bounds_stubs:      []amd64.Cold_Bounds_Stub,
 	bounds_stub_count: u32,
@@ -909,6 +923,80 @@ cg_rodata_file_path :: proc(cg: ^Codegen, loc_file: checker.File_Id) -> u32 {
 		return off
 	}
 	return rodata_add_string(cg, cg.program.files[loc_file].output_path)
+}
+
+// The place of the token `token` of `file_index` in the procedure `symbol` as a `Check_Place` of the prelude in the
+// read-only data, which the failure of a check gives to the prelude with one `lea`. An inlined check names the procedure
+// of its source, not the one that the code generator emits (src/md/features/context.md, "The state of the compiler").
+rodata_add_check_place :: proc(cg: ^Codegen, file_index: checker.File_Id, token: u32, symbol: u32) -> u32 {
+	file := &cg.program.files[file_index]
+	at := token if token < u32(len(file.ast.tokens)) else u32(0)
+	offset := int(file.ast.tokens[at].start) if len(file.ast.tokens) > 0 else 0
+	place := cg_location_of(cg, file_index, offset)
+	if cg.defer_rodata {
+		return add_rodata_op(cg, Rodata_Op{kind = .Check_Place, file_index = file_index, line = u32(place.line), column = u32(place.column), symbol = symbol})
+	}
+	return rodata_check_place(cg, file_index, u32(place.line), u32(place.column), symbol)
+}
+
+// The record of one place: each check of the place, and each copy of it that the inliner makes, points at the same 24
+// bytes. The record names the strings that the read-only data holds once, the path of the file (`cg_rodata_file_path`)
+// and the name of the procedure (`rodata_add_string`), by their distance from it: the read-only data is one block in each
+// output, so the distance holds wherever it is loaded, and the record needs no rebase (`tests/dce_stack_rodata.fm`).
+rodata_check_place :: proc(cg: ^Codegen, file_index: checker.File_Id, line: u32, column: u32, symbol: u32) -> u32 #no_bounds_check {
+	if cg.rodata_check_place_count * 2 >= u32(len(cg.rodata_check_places)) {
+		if !grow_rodata_check_places(cg) do return 0
+	}
+	mask := u32(len(cg.rodata_check_places) - 1)
+	slot := rodata_check_place_hash(file_index, line, column, symbol) & mask
+	for cg.rodata_check_places[slot].used {
+		entry := cg.rodata_check_places[slot]
+		if entry.file_index == file_index && entry.line == line && entry.column == column && entry.symbol == symbol do return entry.offset
+		slot = (slot + 1) & mask
+	}
+	p := cg.program
+	file_ro := cg_rodata_file_path(cg, file_index)
+	name := p.symbols[symbol].name if symbol > 0 else ""
+	name_ro := rodata_add_string(cg, name)
+	for cg.rodata.length % 4 != 0 do encoder.emit_u8(&cg.rodata, 0)
+	offset := cg.rodata.length
+	encoder.emit_u32(&cg.rodata, u32(i64(file_ro) - i64(offset)))
+	encoder.emit_u32(&cg.rodata, u32(len(p.files[file_index].output_path)))
+	encoder.emit_u32(&cg.rodata, line)
+	encoder.emit_u32(&cg.rodata, column)
+	encoder.emit_u32(&cg.rodata, u32(i64(name_ro) - i64(offset)))
+	encoder.emit_u32(&cg.rodata, u32(len(name)))
+	cg.rodata_check_places[slot] = Rodata_Check_Place{file_index = file_index, line = line, column = column, symbol = symbol, offset = offset, used = true}
+	cg.rodata_check_place_count += 1
+	return offset
+}
+
+rodata_check_place_hash :: proc(file_index: checker.File_Id, line: u32, column: u32, symbol: u32) -> u32 {
+	h := u64(file_index)
+	h = h * checker.HASH_GOLDEN_RATIO_64 + u64(line)
+	h = h * checker.HASH_GOLDEN_RATIO_64 + u64(column)
+	h = h * checker.HASH_GOLDEN_RATIO_64 + u64(symbol)
+	return u32((h * checker.HASH_GOLDEN_RATIO_64) >> 32)
+}
+
+@(cold)
+grow_rodata_check_places :: proc(cg: ^Codegen) -> bool #no_bounds_check {
+	capacity := 1024 if len(cg.rodata_check_places) == 0 else len(cg.rodata_check_places) * 2
+	raw, ok := memory.arena_allocate_bytes(cg.arena, capacity * size_of(Rodata_Check_Place), align_of(Rodata_Check_Place))
+	if !ok {
+		cg.failed = true
+		return false
+	}
+	next := ([^]Rodata_Check_Place)(raw_data(raw))[:capacity]
+	mask := u32(capacity - 1)
+	for entry in cg.rodata_check_places {
+		if !entry.used do continue
+		slot := rodata_check_place_hash(entry.file_index, entry.line, entry.column, entry.symbol) & mask
+		for next[slot].used do slot = (slot + 1) & mask
+		next[slot] = entry
+	}
+	cg.rodata_check_places = next
+	return true
 }
 
 // Writes an integer/enum/bit_set scalar `v` of `size` bytes into `cg.rodata` at `base_off`.
