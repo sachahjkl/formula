@@ -18,6 +18,8 @@ INTERPRET_MEMORY_BASE :: u64(0x10000)
 INTERPRET_DATA_BASE   :: u64(0x1_0000_0000)
 // The address of the procedure of symbol `s` is `INTERPRET_PROCEDURE_BASE + 16 * s`, past each address of the memory.
 INTERPRET_PROCEDURE_BASE :: u64(0x7F00_0000_0000)
+// The address of the allocator of a run (`interpret_run_allocator`), a procedure of the host below those of the program.
+INTERPRET_RUN_ALLOCATOR :: INTERPRET_PROCEDURE_BASE - 16
 // The address space of the memory of a run, and of the lowered procedures of a compile; the pages come as a run uses
 // them.
 INTERPRET_MEMORY_SIZE :: 4 * 1024 * 1024 * 1024
@@ -74,7 +76,31 @@ Interpreter :: struct {
 	symbol_addresses: [^]u64,
 	symbol_runs:      [^]u32,
 	symbol_capacity:  u32,
+	// The address of the context of the run, as the register of the code holds it, and of its default record; 0 until
+	// the first use in the run (`interpret_context_ready`).
+	context_address: u64,
+	default_context: u64,
+	// The values of `Allocator_Mode` and `Allocator_Error` of `std:memory`, in the order of `Run_Allocator_Mode` and
+	// `Run_Allocator_Error`, read by name at the first call of the allocator of a run.
+	allocator_modes:  [len(RUN_ALLOCATOR_MODE_NAMES)]i64,
+	allocator_errors: [len(RUN_ALLOCATOR_ERROR_NAMES)]i64,
+	allocator_names:  bool,
 }
+
+// The modes and the errors of `Allocator_Proc` that the allocator of a run answers, by their names in `std:memory`.
+RUN_ALLOCATOR_MODE_NAMES :: [8]string{"Allocate", "Allocate_Non_Zeroed", "Resize", "Resize_Non_Zeroed", "Free", "Free_All", "Query_Features", "Query_Info"}
+RUN_ALLOCATOR_ERROR_NAMES :: [4]string{"None", "Out_Of_Memory", "Invalid_Argument", "Mode_Not_Implemented"}
+RUN_ALLOCATOR_ALLOCATE            :: 0
+RUN_ALLOCATOR_ALLOCATE_NON_ZEROED :: 1
+RUN_ALLOCATOR_RESIZE              :: 2
+RUN_ALLOCATOR_RESIZE_NON_ZEROED   :: 3
+RUN_ALLOCATOR_FREE                :: 4
+RUN_ALLOCATOR_FREE_ALL            :: 5
+RUN_ALLOCATOR_QUERY_FEATURES      :: 6
+RUN_ALLOCATOR_NONE                 :: 0
+RUN_ALLOCATOR_OUT_OF_MEMORY        :: 1
+RUN_ALLOCATOR_INVALID_ARGUMENT     :: 2
+RUN_ALLOCATOR_MODE_NOT_IMPLEMENTED :: 3
 
 // Gives the interpreter of `program`, made at its first run; nil without the address space for it.
 interpreter_of :: proc(program: ^checker.Program) -> ^Interpreter {
@@ -117,6 +143,8 @@ interpret_run :: proc(ev: ^checker.Ct_Eval, file_index: checker.File_Id, node: u
 	interpreter.run += 1
 	interpreter.evaluation = ev
 	interpreter.owns_globals = ev.ir_whole_run
+	interpreter.context_address = 0
+	interpreter.default_context = 0
 	defer interpreter.evaluation = nil
 	interpreter.steps = 0
 	interpreter.register_count = 0
@@ -269,6 +297,7 @@ interpret_prepare :: proc(interpreter: ^Interpreter, procedure: ^Interpret_Funct
 			if (function.flags[v] & FLAG_PARAM_SRET) != 0 do procedure.returns_in_memory = true
 		case .Nop, .Constant, .Phi, .Add, .Subtract, .Multiply, .Divide, .Remainder, .Bit_And, .Bit_Or, .Bit_Xor, .Shift_Left, .Shift_Right, .Negate, .Bit_Not, .Equal, .Not_Equal, .Less, .Less_Equal, .Greater, .Greater_Equal, .Convert, .Select, .Load, .Store, .Call, .Jump, .Branch, .Return, .Trap, .Copy, .Zero, .Bounds, .Rodata_Address, .Procedure_Address, .Bitcast, .Slot_End, .Move_Memory, .Fill_Zero, .Switch, .And_Not:
 		case .Sqrt, .Float_Min, .Float_Max, .Byte_Swap, .Count_Leading_Zeros, .Count_Trailing_Zeros, .Count_Ones, .Mul_High, .Add_Carry, .Rotate:
+		case .Context_Address, .Context_Set, .Context_Default_Address:
 		case .Intrinsic:
 			// The instructions that a run of one thread answers as the code does; the others (a system call, the cycle
 			// counter, the identity of the processor, a random number, the instructions of a kernel) are the interpreter of
@@ -337,6 +366,139 @@ interpret_statics :: proc(interpreter: ^Interpreter, procedure: ^Interpret_Funct
 	return true
 }
 
+// Makes the default record of the context of the run at its first use, in the data of the run: the allocator of the run in
+// `allocator` and `temp_allocator`, and each other `#context_default` as the interpreter of the AST evaluates it
+// (`checker.ct_default_context`). The context of the run starts there, as the entry of a program sets its register.
+interpret_context_ready :: proc(interpreter: ^Interpreter) -> bool {
+	if interpreter.default_context != 0 do return true
+	program := interpreter.program
+	ev := interpreter.evaluation
+	if ev == nil || program.context_type == checker.TYPE_INVALID do return false
+	record := &program.types[program.context_type]
+	address, allocated := interpret_allocate(interpreter, max(record.size, 1), 16, true)
+	if !allocated do return false
+	scratch := ev^
+	for index in 0 ..< int(program.context_default_count) {
+		default := program.context_defaults[index]
+		// The fields 0 and 1 are `allocator` and `temp_allocator` (`checker.check_add_context_decls`).
+		if default.field_index < 2 || default.field_index >= record.field_count do continue
+		field := &program.fields[record.first_field + default.field_index]
+		value := checker.ct_eval_expr(&scratch, default.file_index, default.value_node, field.type_id)
+		if scratch.had_error do return false
+		value = checker.ct_coerce(&scratch, value, field.type_id, default.file_index, program.files[default.file_index].ast.nodes[default.value_node].token)
+		if scratch.had_error do return false
+		if !interpret_write_value(interpreter, address + u64(field.offset), field.type_id, value, scratch.pool) do return false
+	}
+	ev.pool_count = scratch.pool_count
+	ev.steps = scratch.steps
+	if !interpret_store(interpreter, address, .Integer_64, INTERPRET_RUN_ALLOCATOR) do return false
+	if !interpret_store(interpreter, address + u64(checker.CONTEXT_OFFSET_TEMP_ALLOCATOR), .Integer_64, INTERPRET_RUN_ALLOCATOR) do return false
+	interpreter.default_context = address
+	interpreter.context_address = address
+	return true
+}
+
+// Reads the values of `Allocator_Mode` and `Allocator_Error` of `std:memory` by their names.
+interpret_allocator_names :: proc(interpreter: ^Interpreter) -> bool {
+	if interpreter.allocator_names do return true
+	program := interpreter.program
+	module := checker.Module_Id(0)
+	found := false
+	for index in 0 ..< int(program.module_count) {
+		if program.modules[index].output_path == "std:memory" {
+			module = checker.Module_Id(index)
+			found = true
+			break
+		}
+	}
+	if !found do return false
+	mode_type := checker.type_unwrap_distinct(program, program.symbols[checker.lookup_module_symbol(program, module, "Allocator_Mode")].type_id)
+	error_type := checker.type_unwrap_distinct(program, program.symbols[checker.lookup_module_symbol(program, module, "Allocator_Error")].type_id)
+	if program.types[mode_type].kind != .Enum || program.types[error_type].kind != .Enum do return false
+	mode_names := RUN_ALLOCATOR_MODE_NAMES
+	for name, index in mode_names {
+		value, ok := interpret_enum_value(program, mode_type, name)
+		if !ok do return false
+		interpreter.allocator_modes[index] = value
+	}
+	error_names := RUN_ALLOCATOR_ERROR_NAMES
+	for name, index in error_names {
+		value, ok := interpret_enum_value(program, error_type, name)
+		if !ok do return false
+		interpreter.allocator_errors[index] = value
+	}
+	interpreter.allocator_names = true
+	return true
+}
+
+// The value of the member `name` of the enum `type_id`.
+interpret_enum_value :: proc(program: ^checker.Program, type_id: checker.Type_Id, name: string) -> (value: i64, ok: bool) {
+	t := &program.types[type_id]
+	for index in u32(0) ..< t.field_count {
+		member := &program.enum_values[t.first_field + index]
+		if member.name == name do return member.value, true
+	}
+	return 0, false
+}
+
+// The allocator of the context in a run (src/md/features/context.md): an arena of the data of the run, which goes at its
+// end. `arguments` are those of `Allocator_Proc`: the data of the allocator, the mode, the size, the alignment, the old
+// bytes and their count, the place of the call. Its two results, the bytes and the error, go to `return_buffer`.
+interpret_run_allocator :: proc(interpreter: ^Interpreter, arguments: []u64, return_buffer: u64) -> bool {
+	if len(arguments) < 7 || !interpret_allocator_names(interpreter) do return false
+	mode_value := i64(arguments[1])
+	mode := -1
+	for value, index in interpreter.allocator_modes {
+		if value == mode_value do mode = index
+	}
+	size := i64(arguments[2])
+	alignment := i64(arguments[3])
+	old_memory := arguments[4]
+	old_size := i64(arguments[5])
+	data := u64(0)
+	length := i64(0)
+	error := RUN_ALLOCATOR_NONE
+	switch mode {
+	case RUN_ALLOCATOR_ALLOCATE, RUN_ALLOCATOR_ALLOCATE_NON_ZEROED, RUN_ALLOCATOR_RESIZE, RUN_ALLOCATOR_RESIZE_NON_ZEROED:
+		if size < 0 || alignment <= 0 || (alignment & (alignment - 1)) != 0 || old_size < 0 {
+			error = RUN_ALLOCATOR_INVALID_ARGUMENT
+		} else if size > 1 << 32 {
+			error = RUN_ALLOCATOR_OUT_OF_MEMORY
+		} else if size > 0 {
+			allocated := false
+			data, allocated = interpret_allocate(interpreter, u32(size), u32(alignment), true)
+			if !allocated {
+				error = RUN_ALLOCATOR_OUT_OF_MEMORY
+				data = 0
+			} else {
+				length = size
+				resizing := mode == RUN_ALLOCATOR_RESIZE || mode == RUN_ALLOCATOR_RESIZE_NON_ZEROED
+				kept := min(old_size, size)
+				if resizing && old_memory != 0 && kept > 0 {
+					target, target_ok := interpret_host(interpreter, data, u32(kept))
+					source, source_ok := interpret_host(interpreter, old_memory, u32(kept))
+					if !target_ok || !source_ok do return false
+					_ = memory.bytes_copy(([^]u8)(target)[:kept], ([^]u8)(source)[:kept])
+				}
+			}
+		}
+	case RUN_ALLOCATOR_FREE, RUN_ALLOCATOR_FREE_ALL:
+	case RUN_ALLOCATOR_QUERY_FEATURES:
+		// `Allocator_Mode_Set`: a bit for each mode but `Query_Info`, at the place that `old_memory` gives.
+		if old_memory != 0 {
+			set := u64(0)
+			for value, index in interpreter.allocator_modes {
+				if index != len(RUN_ALLOCATOR_MODE_NAMES) - 1 do set |= u64(1) << u64(value)
+			}
+			if !interpret_store(interpreter, old_memory, .Unsigned_8, set) do return false
+		}
+	case:
+		error = RUN_ALLOCATOR_MODE_NOT_IMPLEMENTED
+	}
+	if !interpret_store(interpreter, return_buffer, .Integer_64, data) do return false
+	if !interpret_store(interpreter, return_buffer + 8, .Integer_64, u64(length)) do return false
+	return interpret_store(interpreter, return_buffer + 16, .Unsigned_8, u64(interpreter.allocator_errors[error]))
+}
 // The address of the constant or the global `symbol` in the data of the run, made at its first use in the run: with the
 // value of the constant, or the initial value of the global as the interpreter of the AST evaluates it at its first use in
 // an evaluation (`checker.ct_get_or_init_global`). Each procedure of the run reads and writes the same bytes.
@@ -546,6 +708,12 @@ interpret_loop :: proc(interpreter: ^Interpreter) -> (result: u64, finished: boo
 			registers[v] = interpret_normalize(kind, value)
 		case .Intrinsic:
 			if !interpret_intrinsic(interpreter, function, registers, v) do return 0, false
+		case .Context_Address, .Context_Default_Address:
+			if !interpret_context_ready(interpreter) do return 0, false
+			registers[v] = interpreter.context_address if function.ops[v] == .Context_Address else interpreter.default_context
+		case .Context_Set:
+			if !interpret_context_ready(interpreter) do return 0, false
+			interpreter.context_address = read_a
 		case .Select:
 			c := Value_Id(function.operand_c[v])
 			registers[v] = read_b if read_a != 0 else registers[ir_operand(function, c)]
@@ -728,6 +896,13 @@ interpret_call :: proc(interpreter: ^Interpreter, frame: ^Interpret_Frame, v: Va
 	if (function.flags[v] & FLAG_CALL_INDIRECT) != 0 {
 		if count == 0 do return false
 		address := registers[ir_operand(function, Value_Id(function.extra.items[list + 1]))]
+		if address == INTERPRET_RUN_ALLOCATOR {
+			if count - 1 > 16 do return false
+			arguments: [16]u64
+			for index in 1 ..< count do arguments[index - 1] = registers[ir_operand(function, Value_Id(function.extra.items[list + 1 + index]))]
+			buffer := Value_Id(function.operand_b[v])
+			return buffer != NO_VALUE && interpret_run_allocator(interpreter, arguments[:count - 1], registers[ir_operand(function, buffer)])
+		}
 		if address < INTERPRET_PROCEDURE_BASE || (address - INTERPRET_PROCEDURE_BASE) % 16 != 0 do return false
 		symbol = u32((address - INTERPRET_PROCEDURE_BASE) / 16)
 		first = 1
@@ -985,6 +1160,17 @@ interpret_write_value :: proc(interpreter: ^Interpreter, address: u64, type_id: 
 		bits, ok := interpret_scalar_of(program, type_id, value)
 		if !ok do return false
 		return interpret_store(interpreter, address, interpret_ir_kind(program, type_id), bits)
+	case .Proc:
+		// The interpreter of the AST holds a procedure as its symbol.
+		if value.kind != .Int do return false
+		symbol := u64(value.int_val)
+		if symbol == 0 do return interpret_store(interpreter, address, .Integer_64, 0)
+		if symbol >= u64(program.symbol_count) || program.symbols[symbol].kind != .Proc do return false
+		return interpret_store(interpreter, address, .Integer_64, INTERPRET_PROCEDURE_BASE + 16 * symbol)
+	case .Rawptr, .Pointer:
+		// Nil only: an address of the interpreter of the AST is a cell of its pool.
+		if value.kind != .Int || value.int_val != 0 do return false
+		return interpret_store(interpreter, address, .Integer_64, 0)
 	case .Array:
 		if value.kind != .Aggregate do return false
 		element_size := u64(program.types[checker.type_unwrap_distinct(program, t.element_type)].size)
