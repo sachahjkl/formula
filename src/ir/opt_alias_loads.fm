@@ -686,6 +686,176 @@ opt_loads_forward_block :: proc(
 	return changed
 }
 
+// Returns true if instruction `v` may write to memory overlapping `acc`.
+@(private = "file")
+opt_inst_may_clobber :: proc(function: ^Ir_Function, program: ^checker.Program, alias: ^Opt_Alias_Info, v: Value_Id, acc: Opt_Access) -> bool #no_bounds_check {
+	op := function.ops[v]
+	if op == .Store {
+		if (function.flags[v] & FLAG_VOLATILE) != 0 do return !opt_access_is_readonly(function, program, acc)
+		wacc := opt_access_of(function, v)
+		return ir_may_alias(function, alias, acc, wacc)
+	}
+	if op == .Copy || op == .Zero {
+		if opt_access_is_readonly(function, program, acc) do return false
+		dst_base := ir_operand(function, Value_Id(function.operand_a[v]))
+		dst_acc := opt_peel_addr(function, dst_base, NO_VALUE, 0, 0, i64(function.operand_c[v]), .Void)
+		return ir_may_alias(function, alias, acc, dst_acc)
+	}
+	if ir_op_is_call(op) {
+		if op == .Call && (function.flags[v] & FLAG_CALL_PURE) != 0 do return false
+		if opt_access_is_readonly(function, program, acc) do return false
+		if opt_access_is_nonescaped_slot(function, alias, acc) do return false
+		return true
+	}
+	if op == .Move_Memory || op == .Fill_Zero {
+		return !opt_access_is_readonly(function, program, acc)
+	}
+	return false
+}
+
+// Returns true if `blk` contains any instruction that may clobber `acc` in `[start_idx, end_idx)`.
+@(private = "file")
+opt_block_range_clobbers :: proc(function: ^Ir_Function, program: ^checker.Program, alias: ^Opt_Alias_Info, blk: Block_Id, start_idx: u32, end_idx: u32, acc: Opt_Access) -> bool #no_bounds_check {
+	list := &function.block_instructions[blk]
+	limit := min(end_idx, list.count)
+	for k := start_idx; k < limit; k += 1 {
+		v := list.items[k]
+		if function.ops[v] == .Nop do continue
+		if opt_inst_may_clobber(function, program, alias, v, acc) do return true
+	}
+	return false
+}
+
+// Forwards non-volatile loads from dominating blocks into multi-predecessor merge blocks when every
+// path from the dominating load to the merge block is proven alias-free (e.g. `knucleotide` `e.count`).
+@(private = "file")
+opt_loads_forward_dominators :: proc(function: ^Ir_Function, program: ^checker.Program, cfg: ^Ir_Cfg, alias: ^Opt_Alias_Info) -> bool #no_bounds_check {
+	if function.block_count < 3 do return false
+	raw_flags, ok := memory.arena_allocate_bytes(function.arena, int(function.block_count) * 2, 1)
+	if !ok do return false
+	has_load := raw_data(raw_flags)
+	has_write := ([^]u8)(uintptr(raw_data(raw_flags)) + uintptr(function.block_count))
+	any_merge_load := false
+	for r in u32(0) ..< cfg.reachable_count {
+		blk := cfg.order[r]
+		list := &function.block_instructions[blk]
+		ld := u8(0)
+		wr := u8(0)
+		for k in u32(0) ..< list.count {
+			v := list.items[k]
+			op := function.ops[v]
+			if op == .Load && (function.flags[v] & FLAG_VOLATILE) == 0 {
+				ld = 1
+			} else if op == .Store || op == .Copy || op == .Zero || op == .Move_Memory || op == .Fill_Zero || (ir_op_is_call(op) && !(op == .Call && (function.flags[v] & FLAG_CALL_PURE) != 0)) {
+				wr = 1
+			}
+		}
+		has_load[blk] = ld
+		has_write[blk] = wr
+		if ld != 0 && function.block_predecessors[blk].count >= 2 do any_merge_load = true
+	}
+	if !any_merge_load do return false
+
+	changed := false
+	bfs_queue: [16]Block_Id = ---
+	bfs_seen: [16]Block_Id = ---
+	for r in u32(0) ..< cfg.reachable_count {
+		blk := cfg.order[r]
+		if has_load[blk] == 0 || function.block_predecessors[blk].count < 2 do continue
+		list := &function.block_instructions[blk]
+		for k in u32(0) ..< list.count {
+			v := list.items[k]
+			if function.ops[v] != .Load || (function.flags[v] & FLAG_VOLATILE) != 0 do continue
+			acc := opt_access_of(function, v)
+			if acc.root == NO_VALUE do continue
+			// Check if an earlier instruction in `blk` clobbers `acc`.
+			if has_write[blk] != 0 && opt_block_range_clobbers(function, program, alias, blk, 0, k, acc) do continue
+
+			// Search up to 4 immediate dominators for a matching load whose paths to `blk` are alias-free.
+			dom := cfg.idom[blk]
+			replaced := false
+			for _ in 0 ..< 4 {
+				if dom == NO_BLOCK || dom == blk do break
+				if has_load[dom] != 0 {
+					dlist := &function.block_instructions[dom]
+					match_val := NO_VALUE
+					match_idx := u32(0)
+					for dk := int(dlist.count) - 1; dk >= 0; dk -= 1 {
+						dv := dlist.items[dk]
+						if function.ops[dv] == .Load && (function.flags[dv] & FLAG_VOLATILE) == 0 && function.types[dv] == function.types[v] {
+							dacc := opt_access_of(function, dv)
+							if opt_access_same(acc, dacc) {
+								match_val = dv
+								match_idx = u32(dk)
+								break
+							}
+						}
+					}
+					if match_val != NO_VALUE {
+						// Verify no clobber in `dom` after `match_val`, nor in any block strictly between `dom` and `blk`.
+						clean := true
+						if has_write[dom] != 0 && opt_block_range_clobbers(function, program, alias, dom, match_idx + 1, dlist.count, acc) {
+							clean = false
+						}
+						if clean {
+							q_head := 0
+							q_tail := 0
+							seen_count := 0
+							preds := &function.block_predecessors[blk]
+							for pi in u32(0) ..< preds.count {
+								pb := preds.items[pi]
+								if pb == dom do continue
+								already := false
+								for si in 0 ..< seen_count {
+									if bfs_seen[si] == pb { already = true; break }
+								}
+								if already do continue
+								if seen_count >= len(bfs_seen) { clean = false; break }
+								bfs_seen[seen_count] = pb
+								seen_count += 1
+								bfs_queue[q_tail] = pb
+								q_tail += 1
+							}
+							for clean && q_head < q_tail {
+								mid := bfs_queue[q_head]
+								q_head += 1
+								if has_write[mid] != 0 && opt_block_range_clobbers(function, program, alias, mid, 0, function.block_instructions[mid].count, acc) {
+									clean = false
+									break
+								}
+								mpreds := &function.block_predecessors[mid]
+								if mpreds.count == 0 { clean = false; break }
+								for pi in u32(0) ..< mpreds.count {
+									pb := mpreds.items[pi]
+									if pb == dom do continue
+									already := false
+									for si in 0 ..< seen_count {
+										if bfs_seen[si] == pb { already = true; break }
+									}
+									if already do continue
+									if seen_count >= len(bfs_seen) { clean = false; break }
+									bfs_seen[seen_count] = pb
+									seen_count += 1
+									bfs_queue[q_tail] = pb
+									q_tail += 1
+								}
+							}
+						}
+						if clean {
+							ir_replace_with(function, v, match_val)
+							changed = true
+							replaced = true
+							break
+						}
+					}
+				}
+				dom = cfg.idom[dom]
+			}
+			_ = replaced
+		}
+	}
+	return changed
+}
 // Dominator read-only load forwarding + alias-disambiguated intra-block & single-pred load/store forwarding.
 opt_loads_forward :: proc(function: ^Ir_Function, program: ^checker.Program, cfg: ^Ir_Cfg, alias_in: ^Opt_Alias_Info = nil) -> bool #no_bounds_check {
 	changed := false
@@ -741,6 +911,9 @@ opt_loads_forward :: proc(function: ^Ir_Function, program: ^checker.Program, cfg
 			if opt_loads_forward_block(function, program, alias, blk, visited, &work_entries, 0, 0) {
 				changed = true
 			}
+		}
+		if opt_loads_forward_dominators(function, program, cfg, alias) {
+			changed = true
 		}
 	}
 
