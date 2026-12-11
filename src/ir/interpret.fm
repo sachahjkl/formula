@@ -21,6 +21,8 @@ INTERPRET_PROCEDURE_BASE :: u64(0x7F00_0000_0000)
 // them.
 INTERPRET_MEMORY_SIZE :: 4 * 1024 * 1024 * 1024
 INTERPRET_ARENA_SIZE  :: 4 * 1024 * 1024 * 1024
+// The address space of the expression of a run, lowered for that run only.
+INTERPRET_EXPRESSION_SIZE :: 256 * 1024 * 1024
 // The operations of a run, as the budget of the interpreter of the AST counts its steps (`checker.CT_MAX_STEPS`).
 INTERPRET_STEP_BUDGET :: u64(1) << 32
 
@@ -53,6 +55,7 @@ Interpreter :: struct {
 	arena:     memory.Arena,  // the procedures that the interpreter lowered, for the whole compile
 	memory:    memory.Arena,  // the frames of the run that runs
 	data:      memory.Arena,  // the data of the run that runs, which lives to its end
+	expression: memory.Arena, // the expression of the run that runs, lowered for it only
 	procedures: [^]^Interpret_Function,
 	procedure_count: u32,
 	registers: [^]u64,
@@ -70,10 +73,12 @@ interpreter_of :: proc(program: ^checker.Program) -> ^Interpreter {
 	if !arena_ok do return nil
 	run_memory, memory_ok := os.arena_reserve(INTERPRET_MEMORY_SIZE)
 	run_data, data_ok := os.arena_reserve(INTERPRET_MEMORY_SIZE)
-	if !memory_ok || !data_ok {
+	expression, expression_ok := os.arena_reserve(INTERPRET_EXPRESSION_SIZE)
+	if !memory_ok || !data_ok || !expression_ok {
 		os.arena_release(arena)
 		os.arena_release(run_memory)
 		os.arena_release(run_data)
+		os.arena_release(expression)
 		return nil
 	}
 	raw, ok := memory.arena_allocate_bytes(&arena, size_of(Interpreter), align_of(Interpreter))
@@ -83,14 +88,16 @@ interpreter_of :: proc(program: ^checker.Program) -> ^Interpreter {
 	interpreter.arena = arena
 	interpreter.memory = run_memory
 	interpreter.data = run_data
+	interpreter.expression = expression
 	interpreter.frames = collections.stack_make([]Interpret_Frame{}, memory.arena_allocator(&interpreter.arena))
 	program.run_interpreter = rawptr(interpreter)
-	program.run_reservations = {arena, run_memory, run_data}
+	program.run_reservations = {arena, run_memory, run_data, expression}
 	return interpreter
 }
 
-// `checker.run_on_ir`: calls `callee` with `arguments` and gives its result as a value of the interpreter of the AST.
-interpret_run :: proc(ev: ^checker.Ct_Eval, callee: u32, arguments: []checker.Ct_Value, result_type: checker.Type_Id) -> (value: checker.Ct_Value, outcome: checker.Run_On_Ir_Outcome) {
+// `checker.run_on_ir`: calls `callee` with `arguments`, or runs the expression `node` with `callee` 0, and gives the
+// result as a value of the interpreter of the AST.
+interpret_run :: proc(ev: ^checker.Ct_Eval, file_index: checker.File_Id, node: u32, callee: u32, arguments: []checker.Ct_Value, result_type: checker.Type_Id) -> (value: checker.Ct_Value, outcome: checker.Run_On_Ir_Outcome) {
 	program := ev.program
 	interpreter := interpreter_of(program)
 	if interpreter == nil do return {}, .Gave_Up
@@ -102,13 +109,22 @@ interpret_run :: proc(ev: ^checker.Ct_Eval, callee: u32, arguments: []checker.Ct
 	interpreter.memory = os.arena_discard(interpreter.memory)
 	memory.arena_reset(&interpreter.data, memory.Arena_Mark{used = 0})
 	interpreter.data = os.arena_discard(interpreter.data)
-	procedure, loaded := interpret_procedure(interpreter, callee)
-	if loaded == .Failed do return {}, .Failed
-	if loaded != .Done do return {}, .Gave_Up
+	memory.arena_reset(&interpreter.expression, memory.Arena_Mark{used = 0})
+	procedure: ^Interpret_Function
+	if callee == 0 {
+		loaded := false
+		procedure, loaded = interpret_expression(interpreter, file_index, node, result_type)
+		if !loaded do return {}, .Gave_Up
+	} else {
+		loaded: checker.Run_On_Ir_Outcome
+		procedure, loaded = interpret_procedure(interpreter, callee)
+		if loaded == .Failed do return {}, .Failed
+		if loaded != .Done do return {}, .Gave_Up
+	}
 	// The arguments in the memory of the run: a scalar is a value, another value is its address.
 	argument_values: [16]u64
-	procedure_type := &program.types[program.symbols[callee].type_id]
 	for argument, index in arguments {
+		procedure_type := &program.types[program.symbols[callee].type_id]
 		parameter_type := program.fields[procedure_type.first_field + u32(index)].type_id
 		if checker.type_is_register_kind(program, parameter_type) {
 			bits, scalar_ok := interpret_scalar_of(program, parameter_type, argument)
@@ -185,19 +201,38 @@ interpret_procedure :: proc(interpreter: ^Interpreter, symbol: u32) -> (procedur
 		return nil, .Gave_Up
 	}
 	procedure.function = function
-	if !interpret_prepare(interpreter, procedure) {
+	if !interpret_prepare(interpreter, procedure, &interpreter.arena) {
 		procedure.refused = true
 		return nil, .Gave_Up
 	}
 	return procedure, .Done
 }
 
-// Lays out the slots of `procedure` in a frame and checks that each operation is one that the interpreter runs.
-interpret_prepare :: proc(interpreter: ^Interpreter, procedure: ^Interpret_Function) -> bool {
+// The expression `node` of a `#run` as a procedure of the run (`lower_run_expression`), lowered for this run only.
+interpret_expression :: proc(interpreter: ^Interpreter, file_index: checker.File_Id, node: u32, result_type: checker.Type_Id) -> (procedure: ^Interpret_Function, ok: bool) {
+	program := interpreter.program
+	raw, allocated := memory.arena_allocate_bytes(&interpreter.expression, size_of(Interpret_Function), align_of(Interpret_Function))
+	if !allocated do return nil, false
+	procedure = (^Interpret_Function)(raw_data(raw))
+	saved_in_codegen := program.in_codegen
+	program.in_codegen = true
+	program.lowering_for_run = true
+	function, failure := lower_run_expression(&interpreter.expression, program, file_index, node, result_type)
+	program.in_codegen = saved_in_codegen
+	program.lowering_for_run = false
+	if failure.refused do return nil, false
+	procedure.function = function
+	if !interpret_prepare(interpreter, procedure, &interpreter.expression) do return nil, false
+	return procedure, true
+}
+
+// Lays out the slots of `procedure` in a frame and checks that each operation is one that the interpreter runs. Its
+// tables go to `arena`, the arena of its lowering.
+interpret_prepare :: proc(interpreter: ^Interpreter, procedure: ^Interpret_Function, arena: ^memory.Arena) -> bool {
 	function := &procedure.function
 	count := int(function.value_count)
-	offsets, offsets_ok := memory.arena_allocate_bytes(&interpreter.arena, max(count, 1) * 4, 4)
-	statics, statics_ok := memory.arena_allocate_bytes(&interpreter.arena, max(count, 1) * 8, 8)
+	offsets, offsets_ok := memory.arena_allocate_bytes(arena, max(count, 1) * 4, 4)
+	statics, statics_ok := memory.arena_allocate_bytes(arena, max(count, 1) * 8, 8)
 	if !offsets_ok || !statics_ok do return false
 	procedure.slot_offsets = ([^]u32)(raw_data(offsets))
 	procedure.statics = ([^]u64)(raw_data(statics))
