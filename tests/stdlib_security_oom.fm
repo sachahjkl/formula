@@ -1,0 +1,330 @@
+#+build linux
+#module stdlib_security_oom
+
+// Verifies fail-closed security checks, secret wiping, and out-of-memory
+// safety across `std:vendor`, `std:binary/pe`, `std:net/ssh`, `std:net/tls`,
+// and `std:net/tls/openssl`.
+
+#import "std:binary/image"
+#import "std:binary/pe"
+#import "std:crypto"
+#import "std:crypto/ed25519"
+#import "std:memory"
+#import "std:net/socket"
+#import "std:net/ssh"
+#import "std:net/tls"
+#import "std:net/tls/openssl"
+#import "std:os"
+#import "std:strings"
+#import "std:testing"
+#import "std:vendor"
+
+@(private = "file")
+bytes_all_zero :: proc "contextless" (bytes: []u8) -> bool {
+	accumulated := u8(0)
+	for value in bytes do accumulated |= value
+	return accumulated == 0
+}
+
+@(private = "file")
+test_client: tls.Client_State
+@(private = "file")
+test_server: tls.Server_State
+@(private = "file")
+test_stream: tls.Tls_Stream
+@(private = "file")
+test_cert_der: [1024]u8
+@(private = "file")
+test_wire_a: [4096]u8
+@(private = "file")
+test_wire_b: [4096]u8
+@(private = "file")
+test_plain: [4096]u8
+
+@(test)
+test_pins_format_canonical_oom :: proc(t: ^testing.T) {
+	source := "{\n  demo = {\n    address = \"https://github.com/sachahjkl/formula\",\n    branch = \"main\",\n    commit = \"0123456789abcdef0123456789abcdef01234567\",\n    path = \"library\",\n    tree = blake3:1111111111111111111111111111111111111111111111111111111111111111,\n    version = \"v0.1.0\",\n  },\n}\n"
+	table, parse_error, parse_ok := vendor.pins_parse("pins.lex", source)
+	if !testing.expect(t, parse_ok, parse_error) do return
+
+	empty_arena := memory.arena_make(nil)
+	zero_text, zero_ok := vendor.pins_format_canonical(&table, memory.arena_allocator(&empty_arena))
+	testing.expect(t, !zero_ok && len(zero_text) == 0, "pins_format_canonical fails closed with zero capacity")
+
+	backing: [2048]u8
+	capacities := [6]int{16, 32, 64, 96, 128, 192}
+	for capacity in capacities {
+		arena := memory.arena_make(backing[:capacity])
+		partial, partial_ok := vendor.pins_format_canonical(&table, memory.arena_allocator(&arena))
+		testing.expect(t, !partial_ok && len(partial) == 0, "pins_format_canonical never returns truncated output on OOM")
+	}
+
+	full_arena := memory.arena_make(backing[:])
+	formatted, format_ok := vendor.pins_format_canonical(&table, memory.arena_allocator(&full_arena))
+	testing.expect(t, format_ok, "pins_format_canonical succeeds with sufficient arena")
+	testing.expect_value(t, formatted, source)
+}
+
+@(test)
+test_lexicon_format_canonical_oom :: proc(t: ^testing.T) {
+	source := "lexicon {\n  inputs = {\n    noise = archive(\"https://example.org/noise-1.2.tar.gz\"),\n    raylib = github(\"someone/raylib-fm\", branch = \"main\"),\n    std = github(\"sachahjkl/formula\", path = \"library\", tag = \"v0.17.0\"),\n  },\n}\n"
+	manifest, parse_error, parse_ok := vendor.lexicon_parse("lexicon.lex", source)
+	if !testing.expect(t, parse_ok, parse_error) do return
+
+	empty_arena := memory.arena_make(nil)
+	zero_text, zero_ok := vendor.lexicon_format_canonical(&manifest, memory.arena_allocator(&empty_arena))
+	testing.expect(t, !zero_ok && len(zero_text) == 0, "lexicon_format_canonical fails closed with zero capacity")
+
+	backing: [2048]u8
+	capacities := [6]int{16, 32, 64, 96, 128, 160}
+	for capacity in capacities {
+		arena := memory.arena_make(backing[:capacity])
+		partial, partial_ok := vendor.lexicon_format_canonical(&manifest, memory.arena_allocator(&arena))
+		testing.expect(t, !partial_ok && len(partial) == 0, "lexicon_format_canonical never returns truncated output on OOM")
+	}
+
+	full_arena := memory.arena_make(backing[:])
+	formatted, format_ok := vendor.lexicon_format_canonical(&manifest, memory.arena_allocator(&full_arena))
+	testing.expect(t, format_ok, "lexicon_format_canonical succeeds with sufficient arena")
+	testing.expect_value(t, formatted, source)
+}
+
+@(test)
+test_vendor_check_and_remove_oom :: proc(t: ^testing.T) {
+	root, temp_error := os.make_directory_temp("", "formula_vendor_oom_*")
+	if !testing.expect_value(t, temp_error, os.Error.None) do return
+	defer _ = os.remove_all(root)
+
+	lexicon_path, lex_cat_err := strings.concatenate([]string{root, "/lexicon.lex"}, context.allocator)
+	pins_path, pins_cat_err := strings.concatenate([]string{root, "/pins.lex"}, context.allocator)
+	main_path, main_cat_err := strings.concatenate([]string{root, "/main.fm"}, context.allocator)
+	if !testing.expect(t, lex_cat_err == .None && pins_cat_err == .None && main_cat_err == .None, "build temp paths") do return
+
+	lexicon_body := "lexicon {\n  inputs = {\n    alpha = github(\"owner/alpha\", branch = \"main\"),\n    beta = github(\"owner/beta\", branch = \"main\"),\n  },\n}\n"
+	pins_body := "{\n  alpha = {\n    address = \"https://github.com/owner/alpha\",\n    branch = \"main\",\n    commit = \"0123456789abcdef0123456789abcdef01234567\",\n    tree = blake3:1111111111111111111111111111111111111111111111111111111111111111,\n  },\n}\n"
+	main_body := "#module demo\n#import \"missing_dep:core\"\nmain :: proc() -> int { return 0 }\n"
+	if !testing.expect_value(t, os.write_entire_file(lexicon_path, transmute([]u8)lexicon_body), os.Error.None) do return
+	if !testing.expect_value(t, os.write_entire_file(pins_path, transmute([]u8)pins_body), os.Error.None) do return
+	if !testing.expect_value(t, os.write_entire_file(main_path, transmute([]u8)main_body), os.Error.None) do return
+
+	// OOM must never allow vendor_check to report ok == true.
+	empty_arena := memory.arena_make(nil)
+	zero_report := vendor.vendor_check(root, memory.arena_allocator(&empty_arena))
+	testing.expect(t, !zero_report.ok, "vendor_check fails closed with zero-capacity allocator")
+
+	backing: [8192]u8
+	for capacity := 64; capacity <= 2048; capacity += 128 {
+		arena := memory.arena_make(backing[:capacity])
+		report := vendor.vendor_check(root, memory.arena_allocator(&arena))
+		testing.expect(t, !report.ok, "vendor_check never returns ok == true on an invalid project under OOM")
+	}
+
+	// OOM during vendor_remove must fail closed and leave lexicon.lex and pins.lex intact.
+	_, zero_remove_ok := vendor.vendor_remove(root, "alpha", memory.arena_allocator(&empty_arena))
+	testing.expect(t, !zero_remove_ok, "vendor_remove fails closed with zero-capacity allocator")
+	lex_after, lex_read_err := os.read_entire_file(lexicon_path, context.allocator)
+	pins_after, pins_read_err := os.read_entire_file(pins_path, context.allocator)
+	testing.expect(t, lex_read_err == .None && transmute(string)lex_after == lexicon_body, "lexicon.lex stays intact on OOM")
+	testing.expect(t, pins_read_err == .None && transmute(string)pins_after == pins_body, "pins.lex stays intact on OOM")
+}
+
+@(test)
+test_pe_object_file_codeview_oom :: proc(t: ^testing.T) {
+	// Minimal valid image with one entry procedure and debug metadata to exercise both coff_start and coff_codeview.
+	image_bytes: [256]u8
+	image_bytes[0] = 0xC3 // ret
+	files := [2]string{"src/alpha.fm", "src/beta_long_source_filename_for_codeview.fm"}
+	procedures := [2]image.Procedure{
+		{name = "main", place = 0, size = 1, file = 0, line = 10},
+		{name = "helper_procedure_name", place = 0, size = 1, link_name = "helper_procedure_name", exported = true, file = 1, line = 42},
+	}
+	program := image.Image{
+		bytes                = image_bytes[:],
+		code_size            = 16,
+		rodata_start         = 16,
+		rodata_size          = 80,
+		data_start           = 96,
+		data_size            = 0,
+		context_place        = 16,
+		startup              = -1,
+		entry                = 0,
+		entry_result         = true,
+		context_default      = -1,
+		initialize_arguments = -1,
+		environment          = -1,
+		thread_local_size_place = -1,
+		procedures           = procedures[:],
+		files                = files[:],
+	}
+
+	empty_arena := memory.arena_make(nil)
+	zero_obj := pe.object_file(program, {}, memory.arena_allocator(&empty_arena))
+	testing.expect(t, zero_obj == nil, "pe.object_file returns nil with zero-capacity allocator")
+
+	backing: [65536]u8
+	succeeded := false
+	for capacity := 256; capacity <= 16384; capacity += 256 {
+		arena := memory.arena_make(backing[:capacity])
+		obj := pe.object_file(program, {}, memory.arena_allocator(&arena))
+		if obj != nil {
+			testing.expect(t, len(obj) >= pe.COFF_HEADER_SIZE, "emitted COFF object has full header")
+			testing.expect(t, obj[0] == 0x64 && obj[1] == 0x86, "emitted COFF object has AMD64 machine header")
+			succeeded = true
+		}
+	}
+	testing.expect(t, succeeded, "pe.object_file succeeds once arena capacity is sufficient")
+}
+
+@(test)
+test_ssh_verify_host_key_fail_closed_and_oom :: proc(t: ^testing.T) {
+	seed_one := ed25519.Seed{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32}
+	seed_two := ed25519.Seed{32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1}
+	pub_one := ed25519.public_key(seed_one)
+	pub_two := ed25519.public_key(seed_two)
+
+	temp_dir, temp_error := os.make_directory_temp("", "formula_ssh_kh_*")
+	if !testing.expect_value(t, temp_error, os.Error.None) do return
+	defer _ = os.remove_all(temp_dir)
+
+	// Non-.Not_Found read errors (reading a directory) must fail closed.
+	dir_error := ssh.verify_host_key("dir.example", 22, pub_one, .Trust_On_First_Use, temp_dir)
+	testing.expect_value(t, dir_error, ssh.Error.Io_Error)
+
+	// Empty known_hosts_path with empty HOME must fail closed under Trust_On_First_Use.
+	saved_home, had_home := os.lookup_env("HOME", context.allocator)
+	defer {
+		if had_home {
+			_ = os.set_env("HOME", saved_home)
+		}
+	}
+	if os.set_env("HOME", "") == .None {
+		no_home_error := ssh.verify_host_key("nohome.example", 22, pub_one, .Trust_On_First_Use, "")
+		testing.expect_value(t, no_home_error, ssh.Error.Host_Key_Unknown)
+	}
+	if had_home do _ = os.set_env("HOME", saved_home)
+
+	// Create an existing known_hosts file and force OOM on strings.concatenate during TOFU append.
+	kh_path, kh_cat_error := strings.concatenate([]string{temp_dir, "/known_hosts"}, context.allocator)
+	if !testing.expect_value(t, kh_cat_error, memory.Allocator_Error.None) do return
+	line_buf: [512]u8
+	initial_line, line_ok := ssh.format_known_host_line(line_buf[:], "existing.example", 22, pub_one)
+	if !testing.expect(t, line_ok, "format initial known_hosts line") do return
+	if !testing.expect_value(t, os.write_entire_file(kh_path, transmute([]u8)initial_line), os.Error.None) do return
+
+	// Size the arena so os.read_entire_file succeeds, then strings.concatenate runs out of memory.
+	bounded_storage: [1024]u8
+	bounded_capacity := len(initial_line) + 32
+	bounded_arena := memory.arena_make(bounded_storage[:bounded_capacity])
+	oom_error := ssh.verify_host_key("new.example", 22, pub_two, .Trust_On_First_Use, kh_path, memory.arena_allocator(&bounded_arena))
+	testing.expect_value(t, oom_error, ssh.Error.Out_Of_Memory)
+
+	// Verify existing known_hosts was never truncated.
+	preserved, read_error := os.read_entire_file(kh_path, context.allocator)
+	testing.expect_value(t, read_error, os.Error.None)
+	testing.expect_value(t, transmute(string)preserved, initial_line)
+
+	// Normal TOFU append succeeds, subsequent match passes, and mismatched key fails.
+	testing.expect_value(t, ssh.verify_host_key("new.example", 22, pub_two, .Trust_On_First_Use, kh_path), ssh.Error.None)
+	testing.expect_value(t, ssh.verify_host_key("new.example", 22, pub_two, .Strict, kh_path), ssh.Error.None)
+	testing.expect_value(t, ssh.verify_host_key("new.example", 22, pub_one, .Trust_On_First_Use, kh_path), ssh.Error.Host_Key_Mismatch)
+}
+
+@(test)
+test_openssl_and_tls_verification_and_wiping :: proc(t: ^testing.T) {
+	// OpenSSL argument and verify_hostname guards must fail before touching OpenSSL function pointers.
+	fake_ctx := openssl.Context{
+		ssl_ctx     = rawptr(uintptr(1)),
+		verify_peer = false,
+	}
+	fake_tcp: socket.Tcp_Stream
+	fake_tcp.handle.open = true
+
+	// Hostname verification on a context with verify_peer == false is rejected.
+	testing.expect_value(t, openssl.connect_with_context(&fake_ctx, &test_stream, fake_tcp, "example.com", true), tls.Tls_Error.Invalid_Argument)
+
+	// Embedded NUL byte and length >= 256 are rejected even when verify_hostname is false.
+	testing.expect_value(t, openssl.connect_with_context(&fake_ctx, &test_stream, fake_tcp, "good.example\x00evil.example", false), tls.Tls_Error.Invalid_Argument)
+	long_host_bytes: [256]u8
+	for index in 0 ..< 256 do long_host_bytes[index] = 'a'
+	testing.expect_value(t, openssl.connect_with_context(&fake_ctx, &test_stream, fake_tcp, transmute(string)long_host_bytes[:], false), tls.Tls_Error.Invalid_Argument)
+
+	// Empty server_name with verify_hostname == true is rejected even when verify_peer == true.
+	verified_ctx := openssl.Context{
+		ssl_ctx     = rawptr(uintptr(1)),
+		verify_peer = true,
+	}
+	testing.expect_value(t, openssl.connect_with_context(&verified_ctx, &test_stream, fake_tcp, "", true), tls.Tls_Error.Invalid_Argument)
+
+	// TLS 1.3 handshake wipes ephemeral private keys after ECDH and handshake secrets once connected.
+	server_seed: ed25519.Seed
+	client_entropy: [64]u8
+	server_entropy: [64]u8
+	for index in 0 ..< 32 do server_seed[index] = u8(0x50 + index)
+	for index in 0 ..< 64 {
+		client_entropy[index] = u8(0x90 + index)
+		server_entropy[index] = u8(0x30 + index)
+	}
+	der, der_error := tls.x509_make_self_signed_ed25519(test_cert_der[:], server_seed, "localhost", "localhost")
+	if !testing.expect_value(t, der_error, tls.Tls_Error.None) do return
+
+	tls.client_init(&test_client, client_entropy, "localhost", .Tls_Aes_128_Gcm_Sha256, "http/1.1", true)
+	if !testing.expect_value(t, tls.server_init(&test_server, server_entropy, server_seed, der, "http/1.1"), tls.Tls_Error.None) do return
+
+	ch_record, ch_error := tls.client_write_client_hello(&test_client, test_wire_a[:])
+	if !testing.expect_value(t, ch_error, tls.Tls_Error.None) do return
+
+	server_res, server_err := tls.server_process_record(&test_server, ch_record, test_wire_b[:], test_plain[:])
+	if !testing.expect_value(t, server_err, tls.Tls_Error.None) do return
+	testing.expect(t, bytes_all_zero(test_server.ephemeral_private[:]), "server ephemeral private key is wiped after ECDH")
+	testing.expect(t, bytes_all_zero(test_server.handshake_secret[:]), "server handshake_secret is wiped after switching write keys")
+	testing.expect(t, bytes_all_zero(test_server.server_handshake_secret[:]), "server_handshake_secret is wiped after switching write keys")
+
+	flight := server_res.response
+	offset := 0
+	client_fin: []u8
+	for offset < len(flight) {
+		client_res, client_err := tls.client_process_record(&test_client, flight[offset:], test_wire_a[:], test_plain[:])
+		if !testing.expect_value(t, client_err, tls.Tls_Error.None) do return
+		offset += client_res.consumed
+		if len(client_res.response) > 0 do client_fin = client_res.response
+	}
+	testing.expect_value(t, test_client.phase, tls.Handshake_Phase.Connected)
+	testing.expect(t, bytes_all_zero(test_client.ephemeral_private[:]), "client X25519 ephemeral key is wiped after ECDH")
+	testing.expect(t, bytes_all_zero(test_client.ephemeral_p256_private[:]), "client P-256 ephemeral key is wiped after ECDH")
+	testing.expect(t, bytes_all_zero(test_client.handshake_secret[:]), "client handshake_secret is wiped once connected")
+	testing.expect(t, bytes_all_zero(test_client.client_handshake_secret[:]), "client_handshake_secret is wiped once connected")
+	testing.expect(t, bytes_all_zero(test_client.server_handshake_secret[:]), "server_handshake_secret is wiped once connected")
+
+	_, sf_err := tls.server_process_record(&test_server, client_fin, test_wire_b[:], test_plain[:])
+	if !testing.expect_value(t, sf_err, tls.Tls_Error.None) do return
+	testing.expect_value(t, test_server.phase, tls.Handshake_Phase.Connected)
+	testing.expect(t, bytes_all_zero(test_server.client_handshake_secret[:]), "server client_handshake_secret is wiped once connected")
+
+	// Verify Key_Update rotates keys cleanly and preserves encrypted transport.
+	key_update_msg := [5]u8{u8(tls.Handshake_Type.Key_Update), 0, 0, 1, 1}
+	ku_record, ku_enc_err := tls.record_encrypt(test_wire_a[:], &test_client.write_keys, .Handshake, key_update_msg[:])
+	if !testing.expect_value(t, ku_enc_err, tls.Tls_Error.None) do return
+	// Advance client write keys manually to match the peer's Key_Update expectation.
+	current_c_secret: [32]u8
+	for index in 0 ..< 32 do current_c_secret[index] = test_client.client_application_secret[index]
+	next_c_secret := tls.derive_next_traffic_secret(current_c_secret)
+	for index in 0 ..< 32 do test_client.client_application_secret[index] = next_c_secret[index]
+	test_client.write_keys = tls.derive_traffic_keys(next_c_secret, .Tls_Aes_128_Gcm_Sha256)
+
+	s_ku_res, s_ku_err := tls.server_process_record(&test_server, ku_record, test_wire_b[:], test_plain[:])
+	if !testing.expect_value(t, s_ku_err, tls.Tls_Error.None) do return
+	testing.expect(t, len(s_ku_res.response) > 0, "server replies to Key_Update with update_requested=1")
+
+	_, c_ku_err := tls.client_process_record(&test_client, s_ku_res.response, test_wire_a[:], test_plain[:])
+	if !testing.expect_value(t, c_ku_err, tls.Tls_Error.None) do return
+
+	payload := transmute([]u8)string("post-key-update payload")
+	app_rec, app_enc_err := tls.client_write_application_data(&test_client, test_wire_a[:], payload)
+	if !testing.expect_value(t, app_enc_err, tls.Tls_Error.None) do return
+	app_res, app_dec_err := tls.server_process_record(&test_server, app_rec, test_wire_b[:], test_plain[:])
+	if !testing.expect_value(t, app_dec_err, tls.Tls_Error.None) do return
+	testing.expect(t, crypto.constant_time_equal(app_res.application_data, payload), "application data decrypts after Key_Update")
+
+	tls.client_wipe(&test_client)
+	tls.server_wipe(&test_server)
+}
