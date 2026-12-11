@@ -6,7 +6,7 @@ This file says what the compiler gives, what the build program writes, and how a
 
 ## The rule: the compiler writes no format
 
-The compiler gives facts: the image of the program (its bytes, rebases, references, procedures, globals, exports and line rows, `image.Image` of `std:binary/image`). It writes no file format: each output calls the writer of its format in `std:binary`, the writer that build programs call too. Since step 5 of [backends.md](backends.md) this holds with no exception: `formula build` writes the Linux executable with `elf.executable_file`, the Windows executable with `pe.windows_file`, the objects with `elf.object_file` and `pe.object_file`, and the module of modus with `std:binary/modus`. The WebAssembly module of `--target wasm64p32` is the AST backend of WASM, which step 6 of [one_ir.md](one_ir.md) replaces.
+The compiler gives facts: the image of the program (its bytes, rebases, references, procedures, globals, exports and line rows, `image.Image` of `std:binary/image`). It writes no file format: each output calls the writer of its format in `std:binary`, the writer that build programs call too. Since step 5 of [backends.md](backends.md) this holds with no exception: `formula build` writes the Linux executable with `elf.executable_file`, the Windows executable with `pe.windows_file`, the objects with `elf.object_file` and `pe.object_file`, and the module of modus with `std:binary/modus`. The WebAssembly module of `--target freestanding-wasm64p32` is the AST backend of WASM, which step 6 of [one_ir.md](one_ir.md) replaces.
 
 | Output | Who writes it | User |
 |---|---|---|
