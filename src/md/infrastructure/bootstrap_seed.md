@@ -1,16 +1,16 @@
-# Trusting-Trust Bootstrap Seed (`bootstrap/seed/`)
+# Trusting-Trust Bootstrap Seed (`bootstrap/`)
 
 ## Purpose
 
-The primary Formula compiler in `src/` is self-hosted in pure Formula ([selfhost.md](selfhost.md)). `bootstrap/seed/` is the sole cold-start bootstrap chain for both x86-64 Linux (ELF64) and x86-64 Windows (PE32+), replacing the deleted C11 bootstrap compiler ([bootstrap.md](bootstrap.md)). An auditor inspects plain-text hexadecimal, assembly, and Formula-0/Formula-1 sources and builds the full self-hosted compiler without any pre-existing C compiler, assembler, linker, or external library.
+The primary Formula compiler in `src/` is self-hosted in pure Formula ([selfhost.md](selfhost.md)). `bootstrap/` is the sole cold-start bootstrap chain for both x86-64 Linux (ELF64) and x86-64 Windows (PE32+), replacing the deleted C11 bootstrap compiler ([bootstrap.md](bootstrap.md)). An auditor inspects plain-text hexadecimal, assembly, and minimal Formula sources and builds the full self-hosted compiler without any pre-existing C compiler, assembler, linker, or external library.
 
 ## Architecture of the Seed Chain
 
 ```text
-Plain text    Stage 0      Stage 1      Stage 2      Stage 3       Stage 4      Stage 5      Stage 6        Self-hosted
-hex0.hex  ──► hex0     ──► hex2     ──► m0       ──► fm0       ──► fm1      ──► fm2      ──► stage1     ──► stage2 == stage3
-(POSIX sh /   (397 B Lin / (1176 B Lin/ (4096 B Lin/ (16384 B Lin/ (262 KiB /   (1 MiB /     (src/driver)   stage3_release ==
- certutil)     1536 B Win)  2560 B Win)  2560 B Win)  9216 B Win)   in fm0)      in fm1)                    stage4_release
+Plain text    hex0         hex2         m0           proto         bridge       seed         bootstrap      Self-hosted
+hex0.hex  ──► hex0     ──► hex2     ──► m0       ──► proto     ──► bridge   ──► seed     ──► bootstrap  ──► build/formula-debug
+(POSIX sh /   (397 B Lin / (1176 B Lin/ (4096 B Lin/ (16384 B Lin/ (262 KiB /   (1 MiB /     (src/bootstrap) build/formula
+ certutil)     1536 B Win)  2560 B Win)  2560 B Win)  9216 B Win)   in proto)    in bridge)
 ```
 
 ### Stage 0: `hex0`
@@ -80,12 +80,12 @@ hex0.hex  ──► hex0     ──► hex2     ──► m0       ──► fm0
 - **No context defaults**: `fm2` builds the base `Context` with its fields and reads `#add_context` and `#context_default`, but gives no field a default; `base:target` has `DEBUG :: true`. The compiler sets its own allocators, so `stage1` does not need them, and `stage2` is built by `stage1`, which applies them.
 - **Role**: Formula-2 compiler written in Formula-1 and compiled by `fm1` + `hex2`. Implements `#import` / `std:*` / `base:*` loading, `struct`, `enum`, `union`, `bit_set`, `distinct`, `switch`, `defer`, `#if`, `using`, `or_return`/`or_else`/`or_break`, multi-return, `proc{...}` overloading, and direct ELF64 / PE32+ emission without requiring any external linker.
 
-### Stage 6 & Self-Hosted Fixed Points: `stage1 -> stage2 == stage3 -> stage3_release == stage4_release`
+### Bootstrap Compiler & Self-Hosted Fixed Points: `bootstrap -> build/formula-debug -> build/formula`
 
-- `fm2` compiles `src/stage1` into `stage1[.exe]`: the commands of `formula:commands` (`src/commands`) with the smallest command line, `[--threads N] build <root> -o <path> [-O] [--cache <mode>] [--collection name=dir]`. The command line of `src/driver` reads its records with `#for` (`std:command_line`) and draws with tables that `#run` builds (`std:term`), which `fm2` does not compile; `stage1` only builds `stage2`. *Refused:* a test on a fact of `fm2` inside `src/driver` (`#if compiler.HOST_OS == .Unknown`): a second path in the program that ships.
-- `stage1 --threads 1 build src/driver -o stage2` compiles the full self-hosted debug compiler `stage2`.
-- `stage2 build src/driver -o stage3` verifies the debug fixed point (`stage2 == stage3` byte for byte).
-- `stage2 build src/driver -o stage3_release --release` and `stage3_release build src/driver -o stage4_release --release` verify the release fixed point (`stage3_release == stage4_release` byte for byte).
+- `seed` compiles `src/bootstrap` into `build/bootstrap/stages/bootstrap[.exe]`: the commands of `formula:commands` (`src/commands`) with the smallest command line, `[--threads N] build <root> -o <path> [-O] [--cache <mode>] [--collection name=dir]`. The command line of `src/driver` reads its records with `#for` (`std:command_line`) and draws with tables that `#run` builds (`std:term`), which `seed` does not compile; `bootstrap` only builds `src/driver`. *Refused:* a test on a fact of `seed` inside `src/driver` (`#if compiler.HOST_OS == .Unknown`): a second path in the program that ships.
+- `bootstrap --threads 1 build src/driver -o debug-1` and `debug-1 build src/driver -o debug-2` verify the debug fixed point (`debug-1 == debug-2` -> `build/formula-debug`).
+- `debug-1 build src/driver -o release-1 --release` and `release-1 build src/driver -o release-2 --release` verify the release fixed point (`release-1 == release-2` -> `build/formula`).
+- **Output layout and quiet negative tests (2026-12-11)**: `build/` holds only the three binaries developers invoke (`build/formula`, `build/formula-debug`, `build/formulatool`), while all seed and fixed-point intermediates live under `build/bootstrap/{seed,stages,verify}`. Seed unit and negative tests run under `--test` / `-Test` with captured output so a passing bootstrap never prints intentional error diagnostics.
 
 ## Security & W^X Binary Invariants
 

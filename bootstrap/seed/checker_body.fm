@@ -1,0 +1,2128 @@
+#module seed
+
+// Demand-driven procedure body checker, scope resolution, builtin/intrinsic typing, and call normalization.
+
+Scope_Bind :: struct {
+	name:      string,
+	depth:     u32,
+	is_local:  bool,
+	local_idx: u32, // relative to proc's first_local
+	sym_id:    u32, // for local type/proc/const symbols
+}
+
+Body_Ctx :: struct {
+	c:             ^Compiler,
+	proc_sym:      u32,
+	file_id:       u32,
+	mod_id:        u32,
+	ret_type:      u32,
+	ret_first_loc: u32, // local index of first named return, if any
+	has_named_ret: bool,
+	first_local:   u32,
+	local_count:   u32,
+	scope_depth:   u32,
+	scopes:        [^]Scope_Bind,
+	scope_count:   u32,
+	scope_cap:     u32,
+	switch_types:  [16]u32,
+	switch_depth:  u32,
+}
+
+queue_proc :: proc(c: ^Compiler, sym_id: u32) {
+	if sym_id == 0 do return
+	resolve_sym(c, sym_id)
+	s := &c.syms[sym_id]
+	if s.kind != .Proc || s.is_poly || s.queued do return
+	s.queued = true
+	if s.is_foreign do return
+	if c.work_tail >= c.work_cap {
+		os_write_stderr("fm2: proc worklist overflow\n")
+		os_exit(1)
+	}
+	c.work_procs[c.work_tail] = sym_id
+	c.work_tail += 1
+}
+
+queue_global :: proc(c: ^Compiler, sym_id: u32) {
+	if sym_id == 0 do return
+	resolve_sym(c, sym_id)
+	s := &c.syms[sym_id]
+	if s.kind != .Global || s.queued do return
+	s.queued = true
+	ensure_type_layout(c, s.type_id)
+	dn := c.nodes[s.decl_node]
+	init_node := dn.b
+	if s.is_static_loc do init_node = dn.c
+	if init_node != NO_NODE {
+		bc: Body_Ctx
+		bc.c = c
+		bc.file_id = s.file_id
+		bc.mod_id = s.module_id
+		bc.first_local = c.local_count
+		_ = check_expr(&bc, init_node, s.type_id)
+	}
+}
+
+queue_const_agg :: proc(c: ^Compiler, sym_id: u32) {
+	if sym_id == 0 do return
+	resolve_sym(c, sym_id)
+	s := &c.syms[sym_id]
+	if !s.is_const_agg || s.queued do return
+	s.queued = true
+	ensure_type_layout(c, s.type_id)
+	dn := c.nodes[s.decl_node]
+	if dn.b != NO_NODE {
+		bc: Body_Ctx
+		bc.c = c
+		bc.file_id = s.file_id
+		bc.mod_id = s.module_id
+		bc.first_local = c.local_count
+		_ = check_expr(&bc, dn.b, s.type_id)
+	}
+}
+
+bc_add_local :: proc(bc: ^Body_Ctx, name: string, tid: u32, is_param: bool, param_idx: u32) -> u32 {
+	c := bc.c
+	if c.local_count >= c.local_cap {
+		os_write_stderr("fm2: local table overflow\n")
+		os_exit(1)
+	}
+	rel := bc.local_count
+	bc.local_count += 1
+	idx := c.local_count
+	c.local_count += 1
+	ensure_type_layout(c, tid)
+	c.locals[idx] = Local_Info{
+		name      = name,
+		type_id   = tid,
+		is_param  = is_param,
+		param_idx = param_idx,
+		reg_slot  = -1,
+	}
+	if len(name) > 0 && name != "_" && bc.scope_count < bc.scope_cap {
+		bc.scopes[bc.scope_count] = Scope_Bind{
+			name      = name,
+			depth     = bc.scope_depth,
+			is_local  = true,
+			local_idx = rel,
+		}
+		bc.scope_count += 1
+	}
+	return rel
+}
+
+bc_bind_sym :: proc(bc: ^Body_Ctx, name: string, sym_id: u32) {
+	if len(name) == 0 || name == "_" || bc.scope_count >= bc.scope_cap do return
+	bc.scopes[bc.scope_count] = Scope_Bind{
+		name     = name,
+		depth    = bc.scope_depth,
+		is_local = false,
+		sym_id   = sym_id,
+	}
+	bc.scope_count += 1
+}
+
+bc_lookup_scope :: proc(bc: ^Body_Ctx, name: string, out_is_local: ^bool, out_id: ^u32) -> bool {
+	i := int(bc.scope_count) - 1
+	for i >= 0 {
+		if bc.scopes[i].name == name {
+			out_is_local^ = bc.scopes[i].is_local
+			if bc.scopes[i].is_local do out_id^ = bc.scopes[i].local_idx
+			else do out_id^ = bc.scopes[i].sym_id
+			return true
+		}
+		i -= 1
+	}
+	return false
+}
+
+bc_pop_scope :: proc(bc: ^Body_Ctx, target_depth: u32) {
+	for bc.scope_count > 0 && bc.scopes[bc.scope_count - 1].depth > target_depth {
+		bc.scope_count -= 1
+	}
+}
+
+lookup_builtin :: proc(name: string) -> u32 {
+	if name == "len" do return BI_LEN
+	if name == "raw_data" do return BI_RAW_DATA
+	if name == "size_of" do return BI_SIZE_OF
+	if name == "align_of" do return BI_ALIGN_OF
+	if name == "offset_of" do return BI_OFFSET_OF
+	if name == "assert" do return BI_ASSERT
+	if name == "panic" do return BI_PANIC
+	if name == "copy" do return BI_COPY
+	if name == "card" do return BI_CARD
+	if name == "min" do return BI_MIN
+	if name == "max" do return BI_MAX
+	if name == "clamp" do return BI_CLAMP
+	if name == "abs" do return BI_ABS
+	if name == "typeid_of" do return BI_TYPEID_OF
+	if name == "context_default" do return BI_CONTEXT_DEFAULT
+	return 0
+}
+
+lookup_intrinsic :: proc(name: string) -> u32 {
+	if name == "syscall" do return BI_SYSCALL
+	if name == "mem_zero" do return BI_MEM_ZERO
+	if name == "mem_copy" do return BI_MEM_COPY
+	if name == "trap" do return BI_TRAP
+	if name == "unaligned_load" do return BI_UNALIGNED_LOAD
+	if name == "unaligned_store" do return BI_UNALIGNED_STORE
+	if name == "count_trailing_zeros" do return BI_CTZ
+	if name == "count_leading_zeros" do return BI_CLZ
+	if name == "count_ones" do return BI_COUNT_ONES
+	if name == "byte_swap" do return BI_BYTE_SWAP
+	if name == "sqrt" do return BI_SQRT
+	if name == "cpu_relax" do return BI_CPU_RELAX
+	if name == "atomic_thread_fence" do return BI_ATOMIC_FENCE
+	if name == "atomic_load" do return BI_ATOMIC_LOAD
+	if name == "atomic_store" do return BI_ATOMIC_STORE
+	if name == "atomic_add" do return BI_ATOMIC_ADD
+	if name == "atomic_sub" do return BI_ATOMIC_SUB
+	if name == "atomic_and" do return BI_ATOMIC_AND
+	if name == "atomic_or" do return BI_ATOMIC_OR
+	if name == "atomic_xor" do return BI_ATOMIC_XOR
+	if name == "atomic_exchange" do return BI_ATOMIC_XCHG
+	if name == "atomic_compare_exchange_strong" do return BI_ATOMIC_CAS
+	if name == "volatile_load" do return BI_VOLATILE_LOAD
+	if name == "volatile_store" do return BI_VOLATILE_STORE
+	if name == "ptr_offset" do return BI_PTR_OFFSET
+	if name == "ptr_sub" do return BI_PTR_SUB
+	if name == "has_target_feature" do return BI_HAS_TARGET_FEATURE
+	if name == "overflow_add" do return BI_OVERFLOW_ADD
+	if name == "overflow_sub" do return BI_OVERFLOW_SUB
+	if name == "overflow_mul" do return BI_OVERFLOW_MUL
+	if name == "x86_rep_movsb" do return BI_X86_REP_MOVSB
+	if str_starts_with(name, "simd_") do return BI_SIMD_STUB
+	return 0
+}
+
+bc_resolve_type :: proc(bc: ^Body_Ctx, node_id: u32) -> u32 {
+	if node_id == NO_NODE do return T_INVALID
+	c := bc.c
+	n := c.nodes[node_id]
+	if n.kind == .Type_Named && n.a == 0 {
+		name := tok_text(c, bc.file_id, n.tok)
+		is_loc := false
+		id := u32(0)
+		if bc_lookup_scope(bc, name, &is_loc, &id) && !is_loc {
+			resolve_sym(c, id)
+			if c.syms[id].kind == .Type do return c.syms[id].type_id
+		}
+	}
+	if n.kind == .Expr_Ident {
+		name := tok_text(c, bc.file_id, n.tok)
+		is_loc := false
+		id := u32(0)
+		if bc_lookup_scope(bc, name, &is_loc, &id) && !is_loc {
+			resolve_sym(c, id)
+			if c.syms[id].kind == .Type do return c.syms[id].type_id
+		}
+	}
+	if n.kind == .Type_Pointer {
+		et := bc_resolve_type(bc, n.a)
+		return type_ptr(c, et, (n.flags & NF_MULTI_PTR) != 0)
+	}
+	if n.kind == .Type_Slice {
+		et := bc_resolve_type(bc, n.a)
+		return type_slice(c, et)
+	}
+	if n.kind == .Type_Array {
+		et := bc_resolve_type(bc, n.b)
+		cnt := u32(0)
+		if n.a != NO_NODE {
+			cv: Const_Val
+			if bc_eval_const(bc, n.a, T_INT, &cv) do cnt = u32(cv.u)
+		}
+		return type_array(c, et, cnt)
+	}
+	if n.kind == .Type_Of {
+		return check_expr(bc, n.a, T_INVALID)
+	}
+	return resolve_type_from_expr(c, bc.file_id, node_id)
+}
+
+bc_eval_const :: proc(bc: ^Body_Ctx, node_id: u32, expected: u32, out: ^Const_Val) -> bool {
+	c := bc.c
+	n := c.nodes[node_id]
+	if n.kind == .Expr_Ident {
+		name := tok_text(c, bc.file_id, n.tok)
+		is_loc := false
+		id := u32(0)
+		if bc_lookup_scope(bc, name, &is_loc, &id) && is_loc {
+			loc := c.locals[bc.first_local + id]
+			if loc.is_const {
+				out^ = Const_Val{
+					type_id  = loc.type_id,
+					i        = loc.const_i64,
+					u        = loc.const_u64,
+					is_str   = loc.const_is_str,
+					str      = loc.const_str,
+					is_f64   = loc.const_is_f64,
+					f64_bits = loc.const_f64_bits,
+				}
+				return true
+			}
+		}
+	}
+	return eval_const(c, bc.file_id, node_id, expected, out)
+}
+
+check_program :: proc(c: ^Compiler, root_mod: u32) -> bool {
+	init_builtin_types(c)
+	ensure_module_ready(c, root_mod)
+
+	c.entry_sym = lookup_mod_sym(c, root_mod, "main")
+	if c.entry_sym == 0 {
+		os_write_stderr("fm2: root module has no 'main' procedure\n")
+		c.error_count += 1
+		return false
+	}
+	queue_proc(c, c.entry_sym)
+
+	for c.work_head < c.work_tail {
+		sid := c.work_procs[c.work_head]
+		c.work_head += 1
+		check_proc_body(c, sid)
+	}
+
+	return c.error_count == 0
+}
+
+check_proc_body :: proc(c: ^Compiler, sym_id: u32) {
+	s := &c.syms[sym_id]
+	if s.body_checked || s.is_foreign || s.is_poly do return
+	s.body_checked = true
+	dn := c.nodes[s.decl_node]
+	if dn.c == NO_NODE do return
+
+	pt := c.types[s.type_id]
+	bc: Body_Ctx
+	bc.c = c
+	bc.proc_sym = sym_id
+	bc.file_id = s.file_id
+	bc.mod_id = s.module_id
+	bc.ret_type = pt.ret_type
+	bc.first_local = c.local_count
+	bc.scope_cap = 4096
+	bc.scopes = ([^]Scope_Bind)(arena_alloc(&c.arena, int(bc.scope_cap) * size_of(Scope_Bind), 8))
+
+	// Register parameters as locals 0 ..< field_count
+	if s.mono_type != T_INVALID && len(s.mono_name) > 0 {
+		tsym := c.sym_count
+		c.sym_count += 1
+		c.syms[tsym] = Symbol{kind = .Type, state = .Resolved, type_id = s.mono_type, name = s.mono_name}
+		bc_bind_sym(&bc, s.mono_name, tsym)
+	}
+	for i := u32(0); i < pt.field_count; i += 1 {
+		f := c.fields[pt.first_field + i]
+		_ = bc_add_local(&bc, f.name, f.type_id, true, i)
+	}
+
+	// Bind captured variables for scoped closures as synthetic env-backed locals.
+	if dn.kind == .Expr_Proc_Lit && (dn.flags & NF_CLOSURE) != 0 {
+		cur_cap := dn.d
+		for cur_cap != NO_NODE {
+			cn := c.nodes[cur_cap]
+			cname := tok_text(c, s.file_id, cn.tok)
+			rel := bc_add_local(&bc, cname, cn.type_id, false, 0)
+			loc := &c.locals[bc.first_local + rel]
+			loc.is_cap = true
+			loc.cap_by_ref = (cn.flags & NF_BY_REF) != 0
+			loc.cap_env_off = i32(cn.val_i64)
+			cur_cap = cn.next
+		}
+	}
+
+	// Register named returns (if any) as locals initialized to zero!
+	bc.ret_first_loc = bc.local_count
+	cur_r := dn.b
+	ridx := u32(0)
+	for cur_r != NO_NODE {
+		rn := c.nodes[cur_r]
+		if (rn.flags & NF_KEYED) != 0 {
+			bc.has_named_ret = true
+			rname := tok_text(c, s.file_id, rn.tok)
+			rtid := pt.ret_type
+			if c.types[pt.ret_type].kind == .Tuple {
+				rtid = c.fields[c.types[pt.ret_type].first_field + ridx].type_id
+			}
+			_ = bc_add_local(&bc, rname, rtid, false, 0)
+		}
+		ridx += 1
+		cur_r = rn.next
+	}
+
+	prev_mname := c.cur_mono_name
+	prev_mtype := c.cur_mono_type
+	if s.mono_type != T_INVALID && len(s.mono_name) > 0 {
+		c.cur_mono_name = s.mono_name
+		c.cur_mono_type = s.mono_type
+	}
+	check_stmt(&bc, dn.c)
+	c.cur_mono_name = prev_mname
+	c.cur_mono_type = prev_mtype
+
+	s.first_local = bc.first_local
+	s.local_count = bc.local_count
+}
+
+check_stmt :: proc(bc: ^Body_Ctx, node_id: u32) {
+	if node_id == NO_NODE do return
+	c := bc.c
+	n := c.nodes[node_id]
+
+	if n.kind == .Stmt_Empty || n.kind == .Stmt_Break || n.kind == .Stmt_Fallthrough {
+		return
+	}
+
+	if n.kind == .Stmt_Comptime_For {
+		err_at(c, bc.file_id, n.tok, "fm2 does not compile #for")
+		return
+	}
+
+	if n.kind == .Stmt_Continue {
+		if n.a != NO_NODE {
+			exp := T_INVALID
+			if bc.switch_depth > 0 do exp = bc.switch_types[bc.switch_depth - 1]
+			_ = check_expr(bc, n.a, exp)
+		}
+		return
+	}
+
+	if n.kind == .Stmt_Block {
+		bc.scope_depth += 1
+		cur := n.a
+		for cur != NO_NODE {
+			check_stmt(bc, cur)
+			cur = c.nodes[cur].next
+		}
+		bc.scope_depth -= 1
+		bc_pop_scope(bc, bc.scope_depth)
+		return
+	}
+
+	if n.kind == .Stmt_Assert {
+		// #assert(...) — skip or check const
+		return
+	}
+
+	if n.kind == .Stmt_When {
+		cv: Const_Val
+		ok := bc_eval_const(bc, n.a, T_BOOL, &cv)
+		if ok && cv.i != 0 {
+			c.nodes[node_id].extra = 1
+			check_stmt(bc, n.b)
+		} else {
+			c.nodes[node_id].extra = 2
+			if n.c != NO_NODE do check_stmt(bc, n.c)
+		}
+		return
+	}
+
+	if n.kind == .Stmt_Expr {
+		_ = check_expr(bc, n.a, T_INVALID)
+		return
+	}
+
+	if n.kind == .Stmt_Defer {
+		check_stmt(bc, n.a)
+		return
+	}
+
+	if n.kind == .Stmt_Const {
+		name := tok_text(c, bc.file_id, n.tok)
+		// Check if RHS is a type alias
+		cv: Const_Val
+		if bc_eval_const(bc, n.a, T_INVALID, &cv) {
+			rel := bc_add_local(bc, name, cv.type_id, false, 0)
+			loc := &c.locals[bc.first_local + rel]
+			loc.is_const = true
+			loc.const_i64 = cv.i
+			loc.const_u64 = cv.u
+			loc.const_is_str = cv.is_str
+			loc.const_str = cv.str
+			loc.const_is_f64 = cv.is_f64
+			loc.const_f64_bits = cv.f64_bits
+			c.nodes[node_id].sym_id = SYM_LOCAL_BASE + rel
+		} else {
+			// Local const aggregate or runtime value
+			et := check_expr(bc, n.a, T_INVALID)
+			et = type_default_concrete(c, et)
+			rel := bc_add_local(bc, name, et, false, 0)
+			c.nodes[node_id].sym_id = SYM_LOCAL_BASE + rel
+			c.nodes[node_id].type_id = et
+		}
+		return
+	}
+
+	if n.kind == .Decl_Struct || n.kind == .Decl_Enum || n.kind == .Decl_Distinct || n.kind == .Decl_Union || n.kind == .Decl_Proc {
+		name := tok_text(c, bc.file_id, n.tok)
+		sk := Sym_Kind.Type
+		if n.kind == .Decl_Proc do sk = .Proc
+		// Create a non-module-indexed local symbol
+		sid := c.sym_count
+		c.sym_count += 1
+		c.syms[sid] = Symbol{
+			kind      = sk,
+			module_id = bc.mod_id,
+			file_id   = bc.file_id,
+			decl_node = node_id,
+			name      = name,
+		}
+		resolve_sym(c, sid)
+		bc_bind_sym(bc, name, sid)
+		c.nodes[node_id].sym_id = sid
+		if sk == .Proc do queue_proc(c, sid)
+		return
+	}
+
+	if n.kind == .Stmt_Var {
+		explicit_t := T_INVALID
+		if n.b != NO_NODE {
+			explicit_t = bc_resolve_type(bc, n.b)
+			ensure_type_layout(c, explicit_t)
+		}
+		// Count LHS names and RHS exprs
+		lcount := u32(0)
+		cur := n.a
+		for cur != NO_NODE {
+			lcount += 1
+			cur = c.nodes[cur].next
+		}
+		rcount := u32(0)
+		cur = n.c
+		for cur != NO_NODE {
+			rcount += 1
+			cur = c.nodes[cur].next
+		}
+
+		// Handle @(static) local variable: back it with a global symbol!
+		if (n.flags & NF_STATIC_LOCAL) != 0 && lcount == 1 {
+			vname := tok_text(c, bc.file_id, c.nodes[n.a].tok)
+			vt := explicit_t
+			if n.c != NO_NODE {
+				rt := check_expr(bc, n.c, vt)
+				if vt == T_INVALID do vt = type_default_concrete(c, rt)
+			}
+			if vt == T_INVALID do vt = T_INT
+			ensure_type_layout(c, vt)
+			sid := c.sym_count
+			c.sym_count += 1
+			c.syms[sid] = Symbol{
+				kind          = .Global,
+				state         = .Resolved,
+				queued        = true,
+				is_static_loc = true,
+				module_id     = bc.mod_id,
+				file_id       = bc.file_id,
+				decl_node     = node_id,
+				type_id       = vt,
+				name          = vname,
+			}
+			rel := bc_add_local(bc, vname, vt, false, 0)
+			c.locals[bc.first_local + rel].static_sym = sid
+			c.nodes[n.a].sym_id = SYM_LOCAL_BASE + rel
+			c.nodes[n.a].type_id = vt
+			c.nodes[node_id].type_id = vt
+			return
+		}
+
+		// Multi-return unpacking: `a, b := call()`
+		if lcount > 1 && rcount == 1 {
+			rt := check_expr(bc, n.c, T_INVALID)
+			cur_l := n.a
+			idx := u32(0)
+			for cur_l != NO_NODE {
+				vname := tok_text(c, bc.file_id, c.nodes[cur_l].tok)
+				vt := explicit_t
+				if vt == T_INVALID {
+					if c.types[rt].kind == .Tuple && idx < c.types[rt].field_count {
+						vt = c.fields[c.types[rt].first_field + idx].type_id
+					} else {
+						vt = rt
+					}
+				}
+				vt = type_default_concrete(c, vt)
+				rel := bc_add_local(bc, vname, vt, false, 0)
+				c.nodes[cur_l].sym_id = SYM_LOCAL_BASE + rel
+				c.nodes[cur_l].type_id = vt
+				idx += 1
+				cur_l = c.nodes[cur_l].next
+			}
+			c.nodes[node_id].type_id = rt
+			return
+		}
+
+		// Standard 1-to-1 or zero-initialized var decls
+		cur_l := n.a
+		cur_r := n.c
+		for cur_l != NO_NODE {
+			vname := tok_text(c, bc.file_id, c.nodes[cur_l].tok)
+			vt := explicit_t
+			if cur_r != NO_NODE {
+				rt := check_expr(bc, cur_r, vt)
+				if vt == T_INVALID do vt = type_default_concrete(c, rt)
+			}
+			if vt == T_INVALID do vt = T_INT
+			rel := bc_add_local(bc, vname, vt, false, 0)
+			c.nodes[cur_l].sym_id = SYM_LOCAL_BASE + rel
+			c.nodes[cur_l].type_id = vt
+			cur_l = c.nodes[cur_l].next
+			if cur_r != NO_NODE do cur_r = c.nodes[cur_r].next
+		}
+		return
+	}
+
+	if n.kind == .Stmt_Assign {
+		lcount := u32(0)
+		cur := n.a
+		for cur != NO_NODE {
+			lcount += 1
+			cur = c.nodes[cur].next
+		}
+		rcount := u32(0)
+		cur = n.b
+		for cur != NO_NODE {
+			rcount += 1
+			cur = c.nodes[cur].next
+		}
+		if lcount > 1 && rcount == 1 {
+			rt := check_expr(bc, n.b, T_INVALID)
+			cur_l := n.a
+			idx := u32(0)
+			for cur_l != NO_NODE {
+				if !(c.nodes[cur_l].kind == .Expr_Ident && tok_text(c, bc.file_id, c.nodes[cur_l].tok) == "_") {
+					_ = check_expr(bc, cur_l, T_INVALID)
+				}
+				idx += 1
+				cur_l = c.nodes[cur_l].next
+			}
+			c.nodes[node_id].type_id = rt
+			return
+		}
+		cur_l := n.a
+		cur_r := n.b
+		for cur_l != NO_NODE && cur_r != NO_NODE {
+			lt := T_INVALID
+			if !(c.nodes[cur_l].kind == .Expr_Ident && tok_text(c, bc.file_id, c.nodes[cur_l].tok) == "_") {
+				lt = check_expr(bc, cur_l, T_INVALID)
+			}
+			_ = check_expr(bc, cur_r, lt)
+			cur_l = c.nodes[cur_l].next
+			cur_r = c.nodes[cur_r].next
+		}
+		return
+	}
+
+	if n.kind == .Stmt_Return {
+		if n.a == NO_NODE {
+			// Bare return (void or named returns)
+			c.nodes[node_id].type_id = bc.ret_type
+			if bc.has_named_ret {
+				c.nodes[node_id].extra = 1
+				c.nodes[node_id].sym_id = SYM_LOCAL_BASE + bc.ret_first_loc
+			}
+			return
+		}
+		// Count return exprs
+		ec := u32(0)
+		cur := n.a
+		for cur != NO_NODE {
+			ec += 1
+			cur = c.nodes[cur].next
+		}
+		if ec == 1 {
+			_ = check_expr(bc, n.a, bc.ret_type)
+		} else if c.types[bc.ret_type].kind == .Tuple {
+			ff := c.types[bc.ret_type].first_field
+			fc := c.types[bc.ret_type].field_count
+			idx := u32(0)
+			cur = n.a
+			for cur != NO_NODE {
+				exp := T_INVALID
+				if idx < fc do exp = c.fields[ff + idx].type_id
+				_ = check_expr(bc, cur, exp)
+				idx += 1
+				cur = c.nodes[cur].next
+			}
+		}
+		c.nodes[node_id].type_id = bc.ret_type
+		return
+	}
+
+	if n.kind == .Stmt_If {
+		bc.scope_depth += 1
+		if n.d != NO_NODE do check_stmt(bc, n.d)
+		_ = check_expr(bc, n.a, T_BOOL)
+		check_stmt(bc, n.b)
+		if n.c != NO_NODE do check_stmt(bc, n.c)
+		bc.scope_depth -= 1
+		bc_pop_scope(bc, bc.scope_depth)
+		return
+	}
+
+	if n.kind == .Stmt_For {
+		bc.scope_depth += 1
+		if n.a != NO_NODE do check_stmt(bc, n.a)
+		if n.b != NO_NODE do _ = check_expr(bc, n.b, T_BOOL)
+		if n.c != NO_NODE do check_stmt(bc, n.c)
+		check_stmt(bc, n.d)
+		bc.scope_depth -= 1
+		bc_pop_scope(bc, bc.scope_depth)
+		return
+	}
+
+	if n.kind == .Stmt_For_Range {
+		bc.scope_depth += 1
+		t1 := check_expr(bc, n.a, T_INVALID)
+		t2 := check_expr(bc, n.b, t1)
+		it := t1
+		if it == T_UNTYPED_INT || it == T_INVALID do it = t2
+		it = type_default_concrete(c, it)
+		if it == T_INVALID do it = T_INT
+		// Re-type bounds with concrete loop var type
+		_ = check_expr(bc, n.a, it)
+		_ = check_expr(bc, n.b, it)
+		vname := tok_text(c, bc.file_id, n.tok)
+		rel := bc_add_local(bc, vname, it, false, 0)
+		c.nodes[node_id].sym_id = SYM_LOCAL_BASE + rel
+		c.nodes[node_id].type_id = it
+		check_stmt(bc, n.c)
+		bc.scope_depth -= 1
+		bc_pop_scope(bc, bc.scope_depth)
+		return
+	}
+
+	if n.kind == .Stmt_For_In {
+		bc.scope_depth += 1
+		it := check_expr(bc, n.b, T_INVALID)
+		iu := type_unwrap(c, it)
+		elem_t := T_U8
+		if c.types[iu].kind == .Slice || c.types[iu].kind == .Array {
+			elem_t = c.types[iu].elem
+		} else if c.types[iu].kind == .Pointer {
+			pe := type_unwrap(c, c.types[iu].elem)
+			if c.types[pe].kind == .Array do elem_t = c.types[pe].elem
+		} else if c.types[iu].kind == .String {
+			elem_t = T_U8
+		}
+		vtype := elem_t
+		if (n.flags & NF_BY_REF) != 0 do vtype = type_ptr(c, elem_t, false)
+		vname := tok_text(c, bc.file_id, n.tok)
+		vrel := bc_add_local(bc, vname, vtype, false, 0)
+		c.nodes[node_id].sym_id = SYM_LOCAL_BASE + vrel
+		c.nodes[node_id].type_id = elem_t
+		if n.a != 0 {
+			iname := tok_text(c, bc.file_id, n.a)
+			irel := bc_add_local(bc, iname, T_INT, false, 0)
+			c.nodes[node_id].extra = SYM_LOCAL_BASE + irel
+		}
+		check_stmt(bc, n.c)
+		bc.scope_depth -= 1
+		bc_pop_scope(bc, bc.scope_depth)
+		return
+	}
+
+	if n.kind == .Stmt_Switch {
+		bc.scope_depth += 1
+		if n.c != NO_NODE do check_stmt(bc, n.c)
+		st := T_BOOL
+		if n.a != NO_NODE {
+			st = check_expr(bc, n.a, T_INVALID)
+			st = type_default_concrete(c, st)
+		}
+		c.nodes[node_id].type_id = st
+		if bc.switch_depth < 16 {
+			bc.switch_types[bc.switch_depth] = st
+			bc.switch_depth += 1
+		}
+		cc := n.b
+		for cc != NO_NODE {
+			cn := c.nodes[cc]
+			if n.extra != 0 {
+				// Type switch `switch v in expr`: resolve case type and bind `v`.
+				vt := st
+				if cn.a != NO_NODE && c.nodes[cn.a].kind != .Expr_Nil {
+					rt := bc_resolve_type(bc, cn.a)
+					if rt != T_INVALID do vt = rt
+				}
+				bc.scope_depth += 1
+				bname := tok_text(c, bc.file_id, n.extra)
+				_ = bc_add_local(bc, bname, vt, false, 0)
+				sb := cn.b
+				for sb != NO_NODE {
+					check_stmt(bc, sb)
+					sb = c.nodes[sb].next
+				}
+				bc.scope_depth -= 1
+				bc_pop_scope(bc, bc.scope_depth)
+				cc = cn.next
+				continue
+			}
+			m := cn.a
+			for m != NO_NODE {
+				if c.nodes[m].kind == .Switch_Range {
+					_ = check_expr(bc, c.nodes[m].a, st)
+					_ = check_expr(bc, c.nodes[m].b, st)
+					c.nodes[m].type_id = st
+				} else {
+					_ = check_expr(bc, m, st)
+				}
+				m = c.nodes[m].next
+			}
+			bc.scope_depth += 1
+			sb := cn.b
+			for sb != NO_NODE {
+				check_stmt(bc, sb)
+				sb = c.nodes[sb].next
+			}
+			bc.scope_depth -= 1
+			bc_pop_scope(bc, bc.scope_depth)
+			cc = cn.next
+		}
+		if bc.switch_depth > 0 do bc.switch_depth -= 1
+		bc.scope_depth -= 1
+		bc_pop_scope(bc, bc.scope_depth)
+		return
+	}
+
+	if n.kind == .Stmt_Push_Context {
+		if n.a != NO_NODE {
+			if (n.flags & NF_KEYED) != 0 {
+				cur := n.a
+				for cur != NO_NODE {
+					fi := c.nodes[cur]
+					fname := tok_text(c, bc.file_id, c.nodes[fi.a].tok)
+					fidx := u32(0)
+					if lookup_struct_field(c, c.t_context, fname, &fidx) {
+						c.nodes[cur].extra = fidx
+						_ = check_expr(bc, fi.b, c.fields[fidx].type_id)
+					}
+					cur = fi.next
+				}
+			} else {
+				_ = check_expr(bc, n.a, c.t_context)
+			}
+		}
+		check_stmt(bc, n.b)
+		return
+	}
+}
+
+// ---- Expression Checking ----
+
+check_expr :: proc(bc: ^Body_Ctx, node_id: u32, expected: u32) -> u32 {
+	if node_id == NO_NODE do return T_VOID
+	c := bc.c
+	n := c.nodes[node_id]
+
+	if n.kind == .Expr_Paren {
+		t := check_expr(bc, n.a, expected)
+		c.nodes[node_id].type_id = t
+		return t
+	}
+
+	if n.kind == .Expr_Int {
+		v := parse_int_lit(tok_text(c, bc.file_id, n.tok))
+		c.nodes[node_id].val_i64 = i64(v)
+		t := T_UNTYPED_INT
+		if expected != T_INVALID && expected != T_UNTYPED_INT {
+			eu := type_unwrap(c, expected)
+			ek := c.types[eu].kind
+			if ek == .Int || ek == .Enum || ek == .Bit_Set || ek == .Float || ek == .Pointer || ek == .Multi_Pointer || ek == .Rawptr {
+				t = expected
+			}
+		}
+		c.nodes[node_id].type_id = t
+		return t
+	}
+
+	if n.kind == .Expr_Float {
+		bits := parse_float_f64_bits(tok_text(c, bc.file_id, n.tok))
+		c.nodes[node_id].val_i64 = i64(bits)
+		t := T_UNTYPED_FLOAT
+		if expected != T_INVALID && type_is_float(c, expected) do t = expected
+		c.nodes[node_id].type_id = t
+		return t
+	}
+
+	if n.kind == .Expr_Char {
+		v := parse_char_lit(tok_text(c, bc.file_id, n.tok))
+		c.nodes[node_id].val_i64 = i64(v)
+		t := T_UNTYPED_INT
+		if expected != T_INVALID && expected != T_UNTYPED_INT && type_is_int(c, expected) do t = expected
+		c.nodes[node_id].type_id = t
+		return t
+	}
+
+	if n.kind == .Expr_String {
+		t := T_STRING
+		if expected != T_INVALID && type_is_string(c, expected) do t = expected
+		c.nodes[node_id].type_id = t
+		return t
+	}
+
+	if n.kind == .Expr_Bool {
+		v := i64(0)
+		if c.tokens[n.tok].kind == .Kw_True do v = 1
+		c.nodes[node_id].val_i64 = v
+		t := T_BOOL
+		if expected != T_INVALID && type_is_bool(c, expected) do t = expected
+		c.nodes[node_id].type_id = t
+		return t
+	}
+
+	if n.kind == .Expr_Nil {
+		t := T_NIL
+		if expected != T_INVALID do t = expected
+		c.nodes[node_id].type_id = t
+		return t
+	}
+
+	if n.kind == .Expr_Context {
+		c.nodes[node_id].type_id = c.t_context
+		return c.t_context
+	}
+
+	if n.kind == .Expr_Directive {
+		d := tok_text(c, bc.file_id, n.tok)
+		if d == "#caller_location" || d == "#location" {
+			c.nodes[node_id].type_id = c.t_source_place
+			return c.t_source_place
+		}
+		if d == "#file" || d == "#procedure" {
+			c.nodes[node_id].type_id = T_STRING
+			return T_STRING
+		}
+		if d == "#line" {
+			c.nodes[node_id].val_i64 = i64(c.tokens[n.tok].line)
+			c.nodes[node_id].type_id = T_INT
+			return T_INT
+		}
+		if d == "#config" {
+			if n.a != NO_NODE && c.nodes[n.a].next != NO_NODE {
+				t := check_expr(bc, c.nodes[n.a].next, expected)
+				c.nodes[node_id].type_id = t
+				return t
+			}
+			c.nodes[node_id].type_id = T_BOOL
+			return T_BOOL
+		}
+		if d == "#defined" {
+			c.nodes[node_id].val_i64 = 0
+			c.nodes[node_id].type_id = T_BOOL
+			return T_BOOL
+		}
+		// Another directive has no value that fm2 computes: refuse it rather than compile a 0 in its place.
+		err_at(c, bc.file_id, n.tok, "fm2 does not compile this directive here")
+		return T_INVALID
+	}
+
+	if n.kind == .Expr_Enum_Short {
+		mname := tok_text(c, bc.file_id, n.tok)
+		et := expected
+		eu := type_unwrap(c, et)
+		if eu != T_INVALID && c.types[eu].kind == .Bit_Set {
+			et = c.types[eu].elem
+			eu = type_unwrap(c, et)
+		} else if eu != T_INVALID && c.types[eu].kind == .Maybe {
+			et = c.types[eu].elem
+			eu = type_unwrap(c, et)
+		}
+		if eu != T_INVALID && c.types[eu].kind == .Enum {
+			ff := c.types[eu].first_field
+			fc := c.types[eu].field_count
+			for i := u32(0); i < fc; i += 1 {
+				if c.fields[ff + i].name == mname {
+					c.nodes[node_id].val_i64 = c.fields[ff + i].val_i64
+					c.nodes[node_id].type_id = et
+					return et
+				}
+			}
+		}
+		err_at(c, bc.file_id, n.tok, "unresolved enum shorthand")
+		return T_INVALID
+	}
+
+	if n.kind == .Expr_Ident {
+		name := tok_text(c, bc.file_id, n.tok)
+		if name == "_" {
+			c.nodes[node_id].type_id = T_VOID
+			return T_VOID
+		}
+		// 1. Local scope
+		is_loc := false
+		id := u32(0)
+		if bc_lookup_scope(bc, name, &is_loc, &id) {
+			if is_loc {
+				loc := c.locals[bc.first_local + id]
+				c.nodes[node_id].sym_id = SYM_LOCAL_BASE + id
+				t := loc.type_id
+				if loc.is_const && t == T_UNTYPED_INT && expected != T_INVALID && type_is_int(c, expected) {
+					t = expected
+				}
+				c.nodes[node_id].type_id = t
+				return t
+			}
+			// Local symbol (type or proc)
+			resolve_sym(c, id)
+			c.nodes[node_id].sym_id = id
+			c.nodes[node_id].type_id = c.syms[id].type_id
+			if c.syms[id].kind == .Proc do queue_proc(c, id)
+			return c.syms[id].type_id
+		}
+		// 2. Module symbol
+		sid := lookup_mod_sym(c, bc.mod_id, name)
+		if sid != 0 {
+			resolve_sym(c, sid)
+			s := c.syms[sid]
+			c.nodes[node_id].sym_id = sid
+			if s.kind == .Proc do queue_proc(c, sid)
+			else if s.kind == .Global do queue_global(c, sid)
+			else if s.kind == .Const && s.is_const_agg do queue_const_agg(c, sid)
+			t := s.type_id
+			if s.kind == .Const && !s.is_const_agg && t == T_UNTYPED_INT && expected != T_INVALID && type_is_int(c, expected) {
+				t = expected
+			}
+			c.nodes[node_id].type_id = t
+			return t
+		}
+		// 3. Builtin
+		bi := lookup_builtin(name)
+		if bi != 0 {
+			c.nodes[node_id].sym_id = SYM_BUILTIN_BASE + bi
+			c.nodes[node_id].type_id = T_VOID
+			return T_VOID
+		}
+		// 4. Primitive type (used in conversions / size_of)
+		pt := lookup_primitive_type(c, name)
+		if pt != T_INVALID {
+			c.nodes[node_id].type_id = pt
+			return pt
+		}
+		err_at(c, bc.file_id, n.tok, "undeclared identifier")
+		return T_INVALID
+	}
+
+	if n.kind == .Expr_Selector {
+		member := tok_text(c, bc.file_id, n.tok)
+		// Check module import prefix `mod.member`
+		if c.nodes[n.a].kind == .Expr_Ident {
+			alias := tok_text(c, bc.file_id, c.nodes[n.a].tok)
+			// Only treat as import if not shadowed by a local variable!
+			is_loc := false
+			lid := u32(0)
+			if !bc_lookup_scope(bc, alias, &is_loc, &lid) {
+				tmod := u32(0)
+				if lookup_file_import(c, bc.file_id, alias, &tmod) {
+					ensure_module_ready(c, tmod)
+					if c.modules[tmod].is_intrinsics {
+						bi := lookup_intrinsic(member)
+						if bi == 0 {
+							err_at(c, bc.file_id, n.tok, "unknown intrinsic")
+							return T_INVALID
+						}
+						c.nodes[node_id].sym_id = SYM_BUILTIN_BASE + bi
+						c.nodes[node_id].type_id = T_VOID
+						return T_VOID
+					}
+					sid := lookup_mod_sym(c, tmod, member)
+					if sid == 0 {
+						err_at(c, bc.file_id, n.tok, "unknown symbol in imported module")
+						return T_INVALID
+					}
+					resolve_sym(c, sid)
+					s := c.syms[sid]
+					c.nodes[node_id].sym_id = sid
+					if s.kind == .Proc do queue_proc(c, sid)
+					else if s.kind == .Global do queue_global(c, sid)
+					else if s.kind == .Const && s.is_const_agg do queue_const_agg(c, sid)
+					t := s.type_id
+					if s.kind == .Const && !s.is_const_agg && t == T_UNTYPED_INT && expected != T_INVALID && type_is_int(c, expected) {
+						t = expected
+					}
+					c.nodes[node_id].type_id = t
+					return t
+				}
+			}
+		}
+
+		// Check `Enum.Member` or `mod.Enum.Member`
+		bt := check_expr(bc, n.a, T_INVALID)
+		if bt == T_INVALID do return T_INVALID
+		bu := type_unwrap(c, bt)
+
+		// Enum member access
+		if c.types[bu].kind == .Enum {
+			ff := c.types[bu].first_field
+			fc := c.types[bu].field_count
+			for i := u32(0); i < fc; i += 1 {
+				if c.fields[ff + i].name == member {
+					c.nodes[node_id].val_i64 = c.fields[ff + i].val_i64
+					c.nodes[node_id].extra = 1 // mark as enum constant value
+					c.nodes[node_id].type_id = bt
+					return bt
+				}
+			}
+		}
+
+		// Auto-deref pointer to struct or Atomic
+		target_t := bu
+		if c.types[target_t].kind == .Pointer {
+			target_t = type_unwrap(c, c.types[target_t].elem)
+		}
+
+		// Atomic(T) methods: .load, .store, .add, .sub, .and, .or, .xor, .exchange, .compare_exchange
+		if c.types[target_t].kind == .Atomic {
+			bi := u32(0)
+			if member == "load" do bi = BI_ATOMIC_LOAD
+			else if member == "store" do bi = BI_ATOMIC_STORE
+			else if member == "add" do bi = BI_ATOMIC_ADD
+			else if member == "sub" do bi = BI_ATOMIC_SUB
+			else if member == "and" do bi = BI_ATOMIC_AND
+			else if member == "or" do bi = BI_ATOMIC_OR
+			else if member == "xor" do bi = BI_ATOMIC_XOR
+			else if member == "exchange" do bi = BI_ATOMIC_XCHG
+			else if member == "compare_exchange" do bi = BI_ATOMIC_CAS
+			if bi != 0 {
+				c.nodes[node_id].sym_id = SYM_BUILTIN_BASE + bi
+				c.nodes[node_id].type_id = target_t
+				return target_t
+			}
+		}
+
+		// Struct field selection
+		fidx := u32(0)
+		if lookup_struct_field(c, target_t, member, &fidx) {
+			c.nodes[node_id].extra = fidx
+			ft := c.fields[fidx].type_id
+			c.nodes[node_id].type_id = ft
+			return ft
+		}
+
+		err_at(c, bc.file_id, n.tok, "unknown field in selector")
+		return T_INVALID
+	}
+
+	if n.kind == .Expr_Deref {
+		bt := check_expr(bc, n.a, T_INVALID)
+		bu := type_unwrap(c, bt)
+		if c.types[bu].kind == .Pointer || c.types[bu].kind == .Multi_Pointer {
+			et := c.types[bu].elem
+			ensure_type_layout(c, et)
+			c.nodes[node_id].type_id = et
+			return et
+		}
+		err_at(c, bc.file_id, n.tok, "cannot dereference non-pointer")
+		return T_INVALID
+	}
+
+	if n.kind == .Expr_Unary {
+		op := c.tokens[n.tok].kind
+		if op == .Amp {
+			sub_t := check_expr(bc, n.a, T_INVALID)
+			rt := type_ptr(c, sub_t, false)
+			c.nodes[node_id].type_id = rt
+			return rt
+		}
+		if op == .Bang {
+			_ = check_expr(bc, n.a, T_BOOL)
+			t := T_BOOL
+			if expected != T_INVALID && type_is_bool(c, expected) do t = expected
+			c.nodes[node_id].type_id = t
+			return t
+		}
+		st := check_expr(bc, n.a, expected)
+		c.nodes[node_id].type_id = st
+		return st
+	}
+
+	if n.kind == .Expr_Binary {
+		op := c.tokens[n.tok].kind
+		if op == .And_And || op == .Or_Or {
+			_ = check_expr(bc, n.a, T_BOOL)
+			_ = check_expr(bc, n.b, T_BOOL)
+			c.nodes[node_id].type_id = T_BOOL
+			return T_BOOL
+		}
+		if op == .Kw_In || op == .Kw_Not_In {
+			rt := check_expr(bc, n.b, T_INVALID)
+			ru := type_unwrap(c, rt)
+			elem_t := T_INVALID
+			if c.types[ru].kind == .Bit_Set do elem_t = c.types[ru].elem
+			_ = check_expr(bc, n.a, elem_t)
+			c.nodes[node_id].type_id = T_BOOL
+			return T_BOOL
+		}
+		if op == .Eq || op == .Neq || op == .Lt || op == .Le || op == .Gt || op == .Ge {
+			lt := check_expr(bc, n.a, T_INVALID)
+			rt := check_expr(bc, n.b, lt)
+			if (lt == T_UNTYPED_INT || lt == T_UNTYPED_FLOAT || lt == T_NIL) && rt != T_INVALID && rt != T_UNTYPED_INT && rt != T_NIL {
+				_ = check_expr(bc, n.a, rt)
+			}
+			// fm2 compares two strings for equality only: an order between them compiled to a compare of their first
+			// words, and the writer of Windows in stage1.exe grouped its DLLs wrong (2026-12-10).
+			if op != .Eq && op != .Neq && (type_is_string(c, lt) || type_is_string(c, rt)) {
+				err_at(c, bc.file_id, n.tok, "fm2 does not order strings: compare their bytes (strings.compare)")
+				return T_INVALID
+			}
+			c.nodes[node_id].type_id = T_BOOL
+			return T_BOOL
+		}
+		// Arithmetic / bitwise / shifts
+		if op == .Shl || op == .Shr {
+			lt := check_expr(bc, n.a, expected)
+			_ = check_expr(bc, n.b, T_U64)
+			c.nodes[node_id].type_id = lt
+			return lt
+		}
+		lt := check_expr(bc, n.a, expected)
+		rexp := expected
+		if lt != T_INVALID && lt != T_UNTYPED_INT && lt != T_UNTYPED_FLOAT do rexp = lt
+		rt := check_expr(bc, n.b, rexp)
+		res := lt
+		if (res == T_UNTYPED_INT || res == T_UNTYPED_FLOAT) && rt != T_INVALID && rt != T_UNTYPED_INT && rt != T_UNTYPED_FLOAT {
+			res = rt
+			_ = check_expr(bc, n.a, res)
+		}
+		c.nodes[node_id].type_id = res
+		return res
+	}
+
+	if n.kind == .Expr_Ternary {
+		_ = check_expr(bc, n.a, T_BOOL)
+		t1 := check_expr(bc, n.b, expected)
+		rexp := expected
+		if t1 != T_INVALID && t1 != T_UNTYPED_INT && t1 != T_UNTYPED_FLOAT && t1 != T_NIL do rexp = t1
+		t2 := check_expr(bc, n.c, rexp)
+		res := t1
+		if (res == T_UNTYPED_INT || res == T_UNTYPED_FLOAT || res == T_NIL) && t2 != T_INVALID && t2 != T_UNTYPED_INT && t2 != T_NIL {
+			res = t2
+			_ = check_expr(bc, n.b, res)
+		}
+		c.nodes[node_id].type_id = res
+		return res
+	}
+
+	if n.kind == .Expr_Cast || n.kind == .Expr_Transmute {
+		ty := bc_resolve_type(bc, n.a)
+		ensure_type_layout(c, ty)
+		_ = check_expr(bc, n.b, T_INVALID)
+		c.nodes[node_id].type_id = ty
+		return ty
+	}
+
+	if n.kind == .Expr_Index {
+		bt := check_expr(bc, n.a, T_INVALID)
+		_ = check_expr(bc, n.b, T_INT)
+		bu := type_unwrap(c, bt)
+		et := T_INVALID
+		if c.types[bu].kind == .Slice || c.types[bu].kind == .Array || c.types[bu].kind == .Multi_Pointer {
+			et = c.types[bu].elem
+		} else if c.types[bu].kind == .String {
+			et = T_U8
+		} else if c.types[bu].kind == .Pointer {
+			pe := type_unwrap(c, c.types[bu].elem)
+			if c.types[pe].kind == .Array do et = c.types[pe].elem
+		}
+		ensure_type_layout(c, et)
+		c.nodes[node_id].type_id = et
+		return et
+	}
+
+	if n.kind == .Expr_Slice {
+		bt := check_expr(bc, n.a, T_INVALID)
+		if n.b != NO_NODE do _ = check_expr(bc, n.b, T_INT)
+		if n.c != NO_NODE do _ = check_expr(bc, n.c, T_INT)
+		bu := type_unwrap(c, bt)
+		rt := T_INVALID
+		if c.types[bu].kind == .String {
+			rt = T_STRING
+		} else if c.types[bu].kind == .Multi_Pointer && n.c == NO_NODE {
+			// `mp[lo:]` has no length: it is the multi-pointer moved by `lo` elements, as in the language.
+			rt = bt
+		} else if c.types[bu].kind == .Slice || c.types[bu].kind == .Array || c.types[bu].kind == .Multi_Pointer {
+			rt = type_slice(c, c.types[bu].elem)
+		} else if c.types[bu].kind == .Pointer {
+			pe := type_unwrap(c, c.types[bu].elem)
+			if c.types[pe].kind == .Array do rt = type_slice(c, c.types[pe].elem)
+		}
+		c.nodes[node_id].type_id = rt
+		return rt
+	}
+
+	if n.kind == .Expr_Compound {
+		ct := expected
+		if n.a != NO_NODE {
+			tn := n.a
+			if c.nodes[tn].kind == .Type_Array && c.nodes[tn].a == NO_NODE {
+				// Inferred-length `[?]T{...}`
+				et := bc_resolve_type(bc, c.nodes[tn].b)
+				ecnt := u32(0)
+				cur := n.b
+				for cur != NO_NODE {
+					if c.nodes[cur].kind == .Expr_Field_Init {
+						kv: Const_Val
+						if bc_eval_const(bc, c.nodes[cur].a, T_INT, &kv) {
+							if u32(kv.i) + 1 > ecnt do ecnt = u32(kv.i) + 1
+						}
+					} else {
+						ecnt += 1
+					}
+					cur = c.nodes[cur].next
+				}
+				ct = type_array(c, et, ecnt)
+			} else {
+				ct = bc_resolve_type(bc, tn)
+			}
+		}
+		ensure_type_layout(c, ct)
+		cu := type_unwrap(c, ct)
+		if c.types[cu].kind == .Struct {
+			ff := c.types[cu].first_field
+			fc := c.types[cu].field_count
+			idx := u32(0)
+			cur := n.b
+			for cur != NO_NODE {
+				if c.nodes[cur].kind == .Expr_Field_Init {
+					fname := tok_text(c, bc.file_id, c.nodes[c.nodes[cur].a].tok)
+					fidx := u32(0)
+					if lookup_struct_field(c, cu, fname, &fidx) {
+						c.nodes[cur].extra = fidx
+						_ = check_expr(bc, c.nodes[cur].b, c.fields[fidx].type_id)
+					}
+				} else if idx < fc {
+					_ = check_expr(bc, cur, c.fields[ff + idx].type_id)
+					idx += 1
+				}
+				cur = c.nodes[cur].next
+			}
+		} else if c.types[cu].kind == .Array || c.types[cu].kind == .Slice {
+			et := c.types[cu].elem
+			cur := n.b
+			for cur != NO_NODE {
+				if c.nodes[cur].kind == .Expr_Field_Init {
+					_ = check_expr(bc, c.nodes[cur].a, T_INT)
+					_ = check_expr(bc, c.nodes[cur].b, et)
+				} else {
+					_ = check_expr(bc, cur, et)
+				}
+				cur = c.nodes[cur].next
+			}
+		} else if c.types[cu].kind == .Bit_Set {
+			et := c.types[cu].elem
+			cur := n.b
+			for cur != NO_NODE {
+				_ = check_expr(bc, cur, et)
+				cur = c.nodes[cur].next
+			}
+		}
+		c.nodes[node_id].type_id = ct
+		return ct
+	}
+
+	if n.kind == .Expr_Call {
+		return check_call(bc, node_id, expected)
+	}
+
+	if n.kind == .Expr_Proc_Lit {
+		pt := resolve_proc_type(c, bc.file_id, n.a, n.b, n.flags)
+		fn_pt := pt
+		proc_name := "__anon_proc"
+		if (n.flags & NF_CLOSURE) != 0 {
+			proc_name = "__closure_proc"
+			// Resolve captures in enclosing scope and lay out stack env struct.
+			env_off := 0
+			cur_cap := n.d
+			for cur_cap != NO_NODE {
+				cn := c.nodes[cur_cap]
+				cname := tok_text(c, bc.file_id, cn.tok)
+				is_loc := false
+				cid := u32(0)
+				vt := T_INVALID
+				if bc_lookup_scope(bc, cname, &is_loc, &cid) {
+					if is_loc {
+						c.nodes[cur_cap].sym_id = SYM_LOCAL_BASE + cid
+						vt = c.locals[bc.first_local + cid].type_id
+					} else {
+						c.nodes[cur_cap].sym_id = cid
+						resolve_sym(c, cid)
+						vt = c.syms[cid].type_id
+					}
+				} else {
+					gsid := lookup_mod_sym(c, bc.mod_id, cname)
+					if gsid != 0 {
+						resolve_sym(c, gsid)
+						c.nodes[cur_cap].sym_id = gsid
+						vt = c.syms[gsid].type_id
+					} else {
+						err_at(c, bc.file_id, cn.tok, "unknown captured identifier")
+					}
+				}
+				if vt == T_INVALID do vt = T_INT
+				ensure_type_layout(c, vt)
+				c.nodes[cur_cap].type_id = vt
+				if (cn.flags & NF_BY_REF) != 0 {
+					env_off = align_up(env_off, 8)
+					c.nodes[cur_cap].val_i64 = i64(env_off)
+					env_off += 8
+				} else {
+					al := int(c.types[vt].align)
+					if al <= 0 do al = 1
+					sz := int(c.types[vt].size)
+					env_off = align_up(env_off, al)
+					c.nodes[cur_cap].val_i64 = i64(env_off)
+					env_off += sz
+				}
+				cur_cap = cn.next
+			}
+			c.nodes[node_id].extra = u32(align_up(env_off, 8))
+
+			// Synthesize hidden proc type with `__env: rawptr` as parameter 0.
+			ct_info := c.types[pt]
+			nff := c.field_count
+			c.field_count += ct_info.field_count + 1
+			c.fields[nff] = Field_Info{name = "__env", type_id = T_RAWPTR}
+			for i := u32(0); i < ct_info.field_count; i += 1 {
+				c.fields[nff + 1 + i] = c.fields[ct_info.first_field + i]
+			}
+			fn_pt = type_new(c, Type_Info{
+				kind        = .Proc,
+				conv        = ct_info.conv,
+				size        = 8,
+				align       = 8,
+				first_field = nff,
+				field_count = ct_info.field_count + 1,
+				ret_type    = ct_info.ret_type,
+				layout_done = true,
+			})
+		}
+		// Create an anonymous proc symbol so codegen emits it!
+		sid := c.sym_count
+		c.sym_count += 1
+		c.syms[sid] = Symbol{
+			kind      = .Proc,
+			state     = .Resolved,
+			module_id = bc.mod_id,
+			file_id   = bc.file_id,
+			decl_node = node_id,
+			type_id   = fn_pt,
+			name      = proc_name,
+		}
+		c.nodes[node_id].sym_id = sid
+		c.nodes[node_id].type_id = pt
+		queue_proc(c, sid)
+		return pt
+	}
+
+	if n.kind == .Expr_Maybe_Unwrap {
+		bt := check_expr(bc, n.a, T_INVALID)
+		bu := type_unwrap(c, bt)
+		if c.types[bu].kind == .Maybe {
+			et := c.types[bu].elem
+			c.nodes[node_id].type_id = et
+			return et
+		}
+		c.nodes[node_id].type_id = bt
+		return bt
+	}
+
+	if n.kind == .Expr_Type_Assert {
+		_ = check_expr(bc, n.a, T_INVALID)
+		ty := bc_resolve_type(bc, n.b)
+		if ty == T_INVALID do ty = T_INT
+		ensure_type_layout(c, ty)
+		rt := type_tuple2(c, ty, T_BOOL)
+		c.nodes[node_id].type_id = rt
+		return rt
+	}
+
+	if n.kind == .Expr_Or_Return {
+		lt := check_expr(bc, n.a, T_INVALID)
+		lu := type_unwrap(c, lt)
+		rt := T_VOID
+		if c.types[lu].kind == .Tuple && c.types[lu].field_count >= 2 {
+			if c.types[lu].field_count == 2 {
+				rt = c.fields[c.types[lu].first_field].type_id
+			} else {
+				fc := c.types[lu].field_count - 1
+				ff := c.field_count
+				c.field_count += fc
+				off := u32(0)
+				ma := u32(1)
+				for i := u32(0); i < fc; i += 1 {
+					ft := c.fields[c.types[lu].first_field + i].type_id
+					ensure_type_layout(c, ft)
+					al := c.types[ft].align
+					if al == 0 do al = 1
+					if al > ma do ma = al
+					off = u32(align_up(int(off), int(al)))
+					c.fields[ff + i] = Field_Info{type_id = ft, offset = off}
+					off += c.types[ft].size
+				}
+				rt = type_new(c, Type_Info{kind = .Tuple, size = u32(align_up(int(off), int(ma))), align = ma, first_field = ff, field_count = fc, layout_done = true})
+			}
+		} else if c.types[lu].kind == .Maybe {
+			rt = c.types[lu].elem
+		}
+		c.nodes[node_id].type_id = rt
+		return rt
+	}
+
+	if n.kind == .Expr_Or_Else {
+		lt := check_expr(bc, n.a, T_INVALID)
+		lu := type_unwrap(c, lt)
+		rt := lt
+		if c.types[lu].kind == .Tuple && c.types[lu].field_count == 2 {
+			rt = c.fields[c.types[lu].first_field].type_id
+		} else if c.types[lu].kind == .Maybe {
+			rt = c.types[lu].elem
+		}
+		_ = check_expr(bc, n.b, rt)
+		c.nodes[node_id].type_id = rt
+		return rt
+	}
+
+	return T_INVALID
+}
+
+clone_node_list :: proc(c: ^Compiler, head: u32) -> u32 {
+	if head == NO_NODE do return NO_NODE
+	nh := NO_NODE
+	nt := NO_NODE
+	cur := head
+	for cur != NO_NODE {
+		cl := clone_node_single(c, cur)
+		p_list_append(c, &nh, &nt, cl)
+		cur = c.nodes[cur].next
+	}
+	return nh
+}
+
+clone_node_single :: proc(c: ^Compiler, nid: u32) -> u32 {
+	if nid == NO_NODE do return NO_NODE
+	src := c.nodes[nid]
+	id := c.node_count
+	c.node_count += 1
+	c.nodes[id] = src
+	c.nodes[id].next = NO_NODE
+	c.nodes[id].type_id = T_INVALID
+	c.nodes[id].sym_id = 0
+	// Nodes whose a/b/c/d fields hold token IDs rather than child node IDs:
+	k := src.kind
+	if k == .Type_Named || k == .Stmt_For_In {
+		// a is a token id!
+		c.nodes[id].b = clone_node_list(c, src.b)
+		c.nodes[id].c = clone_node_list(c, src.c)
+		return id
+	}
+	if k == .Decl_Proc {
+		c.nodes[id].a = clone_node_list(c, src.a)
+		c.nodes[id].b = clone_node_list(c, src.b)
+		c.nodes[id].c = clone_node_single(c, src.c)
+		return id
+	}
+	c.nodes[id].a = clone_node_list(c, src.a)
+	c.nodes[id].b = clone_node_list(c, src.b)
+	c.nodes[id].c = clone_node_list(c, src.c)
+	c.nodes[id].d = clone_node_list(c, src.d)
+	return id
+}
+
+instantiate_poly_proc :: proc(bc: ^Body_Ctx, call_node: u32, poly_sym: u32) -> u32 {
+	c := bc.c
+	ps := c.syms[poly_sym]
+	dn := c.nodes[ps.decl_node]
+	if dn.kind != .Decl_Proc do return 0
+
+	// Inspect params of poly_sym to find `$T` and match against call args.
+	t_name := ""
+	t_concrete := T_INVALID
+	drop_first_type_arg := false
+
+	pcur := dn.a
+	acur := c.nodes[call_node].b
+	pidx := 0
+	for pcur != NO_NODE && acur != NO_NODE {
+		pn := c.nodes[pcur]
+		// Case 1: `$T: typeid`
+		if (pn.flags & NF_POLY) != 0 && pn.a != NO_NODE && c.nodes[pn.a].kind == .Type_Named && tok_text(c, ps.file_id, c.nodes[pn.a].tok) == "typeid" {
+			t_name = tok_text(c, ps.file_id, pn.tok)
+			t_concrete = bc_resolve_type(bc, acur)
+			if pidx == 0 do drop_first_type_arg = true
+			break
+		}
+		// Case 2: `x: ^$T`, `x: ^Array($T)`, `x: Array($T)`, or `x: []$T`
+		if pn.a != NO_NODE && c.nodes[pn.a].kind == .Type_Pointer {
+			inner := c.nodes[pn.a].a
+			if inner != NO_NODE && (c.nodes[inner].flags & NF_POLY) != 0 && c.nodes[inner].kind == .Type_Named {
+				t_name = tok_text(c, ps.file_id, c.nodes[inner].tok)
+				at := check_expr(bc, acur, T_INVALID)
+				au := type_unwrap(c, at)
+				if c.types[au].kind == .Pointer || c.types[au].kind == .Multi_Pointer {
+					t_concrete = c.types[au].elem
+				}
+				break
+			}
+			if inner != NO_NODE && c.nodes[inner].kind == .Type_Call && c.nodes[inner].b != NO_NODE {
+				targ := c.nodes[inner].b
+				if (c.nodes[targ].flags & NF_POLY) != 0 && c.nodes[targ].kind == .Type_Named {
+					t_name = tok_text(c, ps.file_id, c.nodes[targ].tok)
+					at := check_expr(bc, acur, T_INVALID)
+					au := type_unwrap(c, at)
+					if c.types[au].kind == .Pointer {
+						pu := type_unwrap(c, c.types[au].elem)
+						if c.types[pu].kind == .Struct && c.types[pu].elem != T_INVALID {
+							t_concrete = c.types[pu].elem
+						}
+					}
+					break
+				}
+			}
+		}
+		if pn.a != NO_NODE && c.nodes[pn.a].kind == .Type_Call && c.nodes[pn.a].b != NO_NODE {
+			targ := c.nodes[pn.a].b
+			if (c.nodes[targ].flags & NF_POLY) != 0 && c.nodes[targ].kind == .Type_Named {
+				t_name = tok_text(c, ps.file_id, c.nodes[targ].tok)
+				at := check_expr(bc, acur, T_INVALID)
+				au := type_unwrap(c, at)
+				if c.types[au].kind == .Struct && c.types[au].elem != T_INVALID {
+					t_concrete = c.types[au].elem
+				}
+				break
+			}
+		}
+		if pn.a != NO_NODE && c.nodes[pn.a].kind == .Type_Slice {
+			inner := c.nodes[pn.a].a
+			if inner != NO_NODE && (c.nodes[inner].flags & NF_POLY) != 0 && c.nodes[inner].kind == .Type_Named {
+				t_name = tok_text(c, ps.file_id, c.nodes[inner].tok)
+				at := check_expr(bc, acur, T_INVALID)
+				au := type_unwrap(c, at)
+				if c.types[au].kind == .Slice {
+					t_concrete = c.types[au].elem
+				}
+				break
+			}
+		}
+		pidx += 1
+		pcur = pn.next
+		acur = c.nodes[acur].next
+	}
+
+	if len(t_name) == 0 || t_concrete == T_INVALID do return 0
+
+	// If `$T: typeid` was arg 0, replace arg 0 with integer literal `0` so arg counts still align cleanly!
+	if drop_first_type_arg {
+		a0 := c.nodes[call_node].b
+		z := c.node_count
+		c.node_count += 1
+		c.nodes[z] = Node{
+			kind    = .Expr_Int,
+			file_id = bc.file_id,
+			tok     = c.nodes[a0].tok,
+			next    = c.nodes[a0].next,
+			type_id = T_TYPEID,
+			val_i64 = i64(t_concrete),
+		}
+		c.nodes[call_node].b = z
+	}
+
+	// Check mono cache
+	for i := u32(0); i < c.mono_count; i += 1 {
+		if c.monos[i].poly_sym == poly_sym && c.monos[i].arg_type == t_concrete {
+			return c.monos[i].inst_sym
+		}
+	}
+
+	// Clone proc AST and resolve concrete proc type with cur_mono_name/cur_mono_type!
+	cloned := clone_node_single(c, ps.decl_node)
+	c.nodes[cloned].flags = c.nodes[cloned].flags &~ NF_POLY
+
+	prev_name := c.cur_mono_name
+	prev_type := c.cur_mono_type
+	c.cur_mono_name = t_name
+	c.cur_mono_type = t_concrete
+	pt := resolve_proc_type(c, ps.file_id, c.nodes[cloned].a, c.nodes[cloned].b, c.nodes[cloned].flags)
+	c.cur_mono_name = prev_name
+	c.cur_mono_type = prev_type
+
+	inst_sym := c.sym_count
+	c.sym_count += 1
+	c.syms[inst_sym] = Symbol{
+		kind      = .Proc,
+		state     = .Resolved,
+		module_id = ps.module_id,
+		file_id   = ps.file_id,
+		decl_node = cloned,
+		type_id   = pt,
+		name      = ps.name,
+		mono_name = t_name,
+		mono_type = t_concrete,
+	}
+	if c.mono_count < 256 {
+		c.monos[c.mono_count] = Mono_Entry{poly_sym = poly_sym, arg_type = t_concrete, inst_sym = inst_sym}
+		c.mono_count += 1
+	}
+	queue_proc(c, inst_sym)
+	return inst_sym
+}
+
+resolve_proc_group :: proc(bc: ^Body_Ctx, call_node: u32, group_sym: u32) -> u32 {
+	c := bc.c
+	gs := c.syms[group_sym]
+	dn := c.nodes[gs.decl_node]
+	if dn.kind != .Decl_Proc_Group do return 0
+
+	// Check first argument type to pick overload
+	a0 := c.nodes[call_node].b
+	if a0 == NO_NODE do return 0
+	a0_t := check_expr(bc, a0, T_INVALID)
+	a0_u := type_unwrap(c, a0_t)
+	a0_k := c.types[a0_u].kind
+
+	cur := dn.a
+	for cur != NO_NODE {
+		mname := tok_text(c, gs.file_id, c.nodes[cur].tok)
+		msym := lookup_mod_sym(c, gs.module_id, mname)
+		if msym != 0 {
+			resolve_sym(c, msym)
+			ms := c.syms[msym]
+			if !ms.is_poly && ms.type_id != T_INVALID {
+				mt := c.types[type_unwrap(c, ms.type_id)]
+				if mt.kind == .Proc && mt.field_count > 0 {
+					p0_t := type_unwrap(c, c.fields[mt.first_field].type_id)
+					if p0_t == a0_u do return msym
+				}
+			}
+			mdn := c.nodes[ms.decl_node]
+			if mdn.kind == .Decl_Proc && mdn.a != NO_NODE {
+				p0 := c.nodes[mdn.a]
+				if p0.a != NO_NODE {
+					pk := c.nodes[p0.a].kind
+					if pk == .Type_Pointer && (a0_k == .Pointer || a0_k == .Multi_Pointer) do return msym
+					if pk == .Type_Slice && a0_k == .Slice do return msym
+					if pk == .Type_Named {
+						ptname := tok_text(c, ms.file_id, c.nodes[p0.a].tok)
+						if ptname == "string" && (a0_k == .String || a0_k == .Untyped_String) do return msym
+					}
+				}
+			}
+		}
+		cur = c.nodes[cur].next
+	}
+	return 0
+}
+
+check_call :: proc(bc: ^Body_Ctx, node_id: u32, expected: u32) -> u32 {
+	c := bc.c
+	n := c.nodes[node_id]
+
+	// 1. Check if callee is a Type conversion `T(x)` (e.g. `u64(x)`, `string(b)`, `My_Type(x)`)
+	is_type_conv := false
+	conv_tid := T_INVALID
+	ck := c.nodes[n.a].kind
+	if ck == .Type_Pointer || ck == .Type_Slice || ck == .Type_Array || ck == .Type_Bit_Set || ck == .Type_Proc {
+		is_type_conv = true
+		conv_tid = bc_resolve_type(bc, n.a)
+	} else if ck == .Expr_Ident {
+		cname := tok_text(c, bc.file_id, c.nodes[n.a].tok)
+		is_loc := false
+		lid := u32(0)
+		if bc_lookup_scope(bc, cname, &is_loc, &lid) {
+			if !is_loc && c.syms[lid].kind == .Type {
+				is_type_conv = true
+				conv_tid = c.syms[lid].type_id
+			}
+		} else {
+			pt := lookup_primitive_type(c, cname)
+			if pt != T_INVALID {
+				is_type_conv = true
+				conv_tid = pt
+			} else {
+				sid := lookup_mod_sym(c, bc.mod_id, cname)
+				if sid != 0 {
+					resolve_sym(c, sid)
+					if c.syms[sid].kind == .Type {
+						is_type_conv = true
+						conv_tid = c.syms[sid].type_id
+					}
+				}
+			}
+		}
+	} else if ck == .Expr_Selector {
+		tt := resolve_type_from_expr(c, bc.file_id, n.a)
+		if tt != T_INVALID {
+			is_type_conv = true
+			conv_tid = tt
+		}
+	}
+
+	if is_type_conv {
+		ensure_type_layout(c, conv_tid)
+		if n.b != NO_NODE do _ = check_expr(bc, n.b, T_INVALID)
+		c.nodes[node_id].extra = 1 // mark as type conversion call
+		c.nodes[node_id].type_id = conv_tid
+		return conv_tid
+	}
+
+	// 2. Check callee expression
+	ct := check_expr(bc, n.a, T_INVALID)
+	csym := c.nodes[n.a].sym_id
+
+	// 3. Builtin / Intrinsic / Atomic method call
+	if csym >= SYM_BUILTIN_BASE && csym < SYM_LOCAL_BASE {
+		bi := csym - SYM_BUILTIN_BASE
+		c.nodes[node_id].sym_id = csym
+		return check_builtin_call(bc, node_id, bi, ct, expected)
+	}
+
+	// 3b. Proc group or polymorphic proc instantiation
+	if csym > 0 && csym < SYM_BUILTIN_BASE {
+		if c.nodes[c.syms[csym].decl_node].kind == .Decl_Proc_Group {
+			chosen := resolve_proc_group(bc, node_id, csym)
+			if chosen != 0 {
+				csym = chosen
+				c.nodes[n.a].sym_id = csym
+				if !c.syms[csym].is_poly {
+					queue_proc(c, csym)
+					ct = c.syms[csym].type_id
+					c.nodes[n.a].type_id = ct
+				}
+			}
+		}
+		if c.syms[csym].is_poly {
+			inst := instantiate_poly_proc(bc, node_id, csym)
+			if inst != 0 {
+				csym = inst
+				c.nodes[n.a].sym_id = csym
+				ct = c.syms[csym].type_id
+				c.nodes[n.a].type_id = ct
+			}
+		}
+	}
+
+	// 4. Normal or indirect proc call
+	cu := type_unwrap(c, ct)
+	if c.types[cu].kind != .Proc && c.types[cu].kind != .Closure {
+		err_at(c, bc.file_id, n.tok, "expression is not callable")
+		return T_INVALID
+	}
+
+	pt := c.types[cu]
+	pcount := pt.field_count
+
+	// Normalize arguments into parameter order (handling named args and default param values!)
+	if pcount > 0 {
+		ordered := ([^]u32)(arena_alloc(&c.arena, int(pcount) * size_of(u32), 8))
+		for i := u32(0); i < pcount; i += 1 {
+			ordered[i] = NO_NODE
+		}
+		pos := u32(0)
+		cur := n.b
+		for cur != NO_NODE {
+			nxt := c.nodes[cur].next
+			if c.nodes[cur].kind == .Expr_Field_Init {
+				aname := tok_text(c, bc.file_id, c.nodes[c.nodes[cur].a].tok)
+				for i := u32(0); i < pcount; i += 1 {
+					if c.fields[pt.first_field + i].name == aname {
+						ordered[i] = c.nodes[cur].b
+						break
+					}
+				}
+			} else if pos < pcount {
+				ordered[pos] = cur
+				pos += 1
+			}
+			cur = nxt
+		}
+
+		// Fill omitted params with defaults & check each arg against its param type
+		new_head := NO_NODE
+		new_tail := NO_NODE
+		for i := u32(0); i < pcount; i += 1 {
+			pf := c.fields[pt.first_field + i]
+			arg := ordered[i]
+			if arg == NO_NODE && pf.def_node != NO_NODE {
+				// Wrap default expr in an Expr_Paren node so we don't clobber callee AST's `next`!
+				w := c.node_count
+				c.node_count += 1
+				c.nodes[w] = Node{
+					kind    = .Expr_Paren,
+					file_id = pf.def_file,
+					tok     = c.nodes[pf.def_node].tok,
+					a       = pf.def_node,
+				}
+				// Check default expr in callee's file context (except #caller_location uses caller's tok/file!)
+				if c.nodes[pf.def_node].kind == .Expr_Directive && tok_text(c, pf.def_file, c.nodes[pf.def_node].tok) == "#caller_location" {
+					c.nodes[w].kind = .Expr_Directive
+					c.nodes[w].file_id = bc.file_id
+					c.nodes[w].tok = n.tok
+					c.nodes[w].type_id = c.t_source_place
+				} else {
+					dbc: Body_Ctx
+					dbc.c = c
+					dbc.file_id = pf.def_file
+					dbc.mod_id = c.files[pf.def_file].module_id
+					dbc.first_local = bc.first_local
+					_ = check_expr(&dbc, pf.def_node, pf.type_id)
+					c.nodes[w].type_id = pf.type_id
+				}
+				arg = w
+			} else if arg != NO_NODE {
+				_ = check_expr(bc, arg, pf.type_id)
+				// Wrap in Expr_Paren? No, just relink `next = NO_NODE` since each arg belongs to this call!
+				c.nodes[arg].next = NO_NODE
+			}
+			if arg != NO_NODE {
+				p_list_append(c, &new_head, &new_tail, arg)
+			}
+		}
+		c.nodes[node_id].b = new_head
+	}
+
+	c.nodes[node_id].type_id = pt.ret_type
+	return pt.ret_type
+}
+
+check_builtin_call :: proc(bc: ^Body_Ctx, node_id: u32, bi: u32, recv_type: u32, expected: u32) -> u32 {
+	c := bc.c
+	n := c.nodes[node_id]
+	a1 := n.b
+	a2 := NO_NODE
+	if a1 != NO_NODE do a2 = c.nodes[a1].next
+	a3 := NO_NODE
+	if a2 != NO_NODE do a3 = c.nodes[a2].next
+
+	if bi == BI_LEN {
+		_ = check_expr(bc, a1, T_INVALID)
+		c.nodes[node_id].type_id = T_INT
+		return T_INT
+	}
+	if bi == BI_RAW_DATA {
+		bt := check_expr(bc, a1, T_INVALID)
+		bu := type_unwrap(c, bt)
+		rt := T_RAWPTR
+		if c.types[bu].kind == .String do rt = type_ptr(c, T_U8, true)
+		else if c.types[bu].kind == .Slice || c.types[bu].kind == .Array do rt = type_ptr(c, c.types[bu].elem, true)
+		c.nodes[node_id].type_id = rt
+		return rt
+	}
+	if bi == BI_SIZE_OF {
+		ty := bc_resolve_type(bc, a1)
+		if ty == T_INVALID do ty = check_expr(bc, a1, T_INVALID)
+		ensure_type_layout(c, ty)
+		c.nodes[node_id].val_i64 = i64(c.types[ty].size)
+		t := T_INT
+		if expected != T_INVALID && type_is_int(c, expected) do t = expected
+		c.nodes[node_id].type_id = t
+		return t
+	}
+	if bi == BI_ALIGN_OF {
+		ty := bc_resolve_type(bc, a1)
+		if ty == T_INVALID do ty = check_expr(bc, a1, T_INVALID)
+		ensure_type_layout(c, ty)
+		c.nodes[node_id].val_i64 = i64(c.types[ty].align)
+		t := T_INT
+		if expected != T_INVALID && type_is_int(c, expected) do t = expected
+		c.nodes[node_id].type_id = t
+		return t
+	}
+	if bi == BI_OFFSET_OF {
+		ty := bc_resolve_type(bc, a1)
+		ensure_type_layout(c, ty)
+		off := i64(0)
+		if a2 != NO_NODE {
+			fname := tok_text(c, bc.file_id, c.nodes[a2].tok)
+			fidx := u32(0)
+			if lookup_struct_field(c, ty, fname, &fidx) {
+				off = i64(c.fields[fidx].offset)
+			}
+		}
+		c.nodes[node_id].val_i64 = off
+		t := T_UINTPTR
+		if expected != T_INVALID && type_is_int(c, expected) do t = expected
+		c.nodes[node_id].type_id = t
+		return t
+	}
+	if bi == BI_ASSERT || bi == BI_PANIC {
+		cur := a1
+		for cur != NO_NODE {
+			_ = check_expr(bc, cur, T_INVALID)
+			cur = c.nodes[cur].next
+		}
+		c.nodes[node_id].type_id = T_VOID
+		return T_VOID
+	}
+	if bi == BI_COPY {
+		_ = check_expr(bc, a1, T_INVALID)
+		_ = check_expr(bc, a2, T_INVALID)
+		c.nodes[node_id].type_id = T_INT
+		return T_INT
+	}
+	if bi == BI_CARD {
+		_ = check_expr(bc, a1, T_INVALID)
+		c.nodes[node_id].type_id = T_INT
+		return T_INT
+	}
+	if bi == BI_SYSCALL {
+		cur := a1
+		for cur != NO_NODE {
+			_ = check_expr(bc, cur, T_UINTPTR)
+			cur = c.nodes[cur].next
+		}
+		c.nodes[node_id].type_id = T_UINTPTR
+		return T_UINTPTR
+	}
+	if bi == BI_MEM_ZERO || bi == BI_MEM_COPY || bi == BI_X86_REP_MOVSB {
+		cur := a1
+		for cur != NO_NODE {
+			_ = check_expr(bc, cur, T_INVALID)
+			cur = c.nodes[cur].next
+		}
+		c.nodes[node_id].type_id = T_VOID
+		return T_VOID
+	}
+	if bi == BI_TRAP || bi == BI_CPU_RELAX || bi == BI_ATOMIC_FENCE {
+		if a1 != NO_NODE do _ = check_expr(bc, a1, T_ATOMIC_ORDER)
+		c.nodes[node_id].type_id = T_VOID
+		return T_VOID
+	}
+	if bi == BI_UNALIGNED_LOAD || bi == BI_VOLATILE_LOAD {
+		pt := check_expr(bc, a1, T_INVALID)
+		pu := type_unwrap(c, pt)
+		et := T_U64
+		if c.types[pu].kind == .Pointer || c.types[pu].kind == .Multi_Pointer do et = c.types[pu].elem
+		ensure_type_layout(c, et)
+		c.nodes[node_id].type_id = et
+		return et
+	}
+	if bi == BI_UNALIGNED_STORE || bi == BI_VOLATILE_STORE {
+		pt := check_expr(bc, a1, T_INVALID)
+		pu := type_unwrap(c, pt)
+		et := T_INVALID
+		if c.types[pu].kind == .Pointer || c.types[pu].kind == .Multi_Pointer do et = c.types[pu].elem
+		if a2 != NO_NODE do _ = check_expr(bc, a2, et)
+		c.nodes[node_id].type_id = T_VOID
+		return T_VOID
+	}
+	if bi == BI_CTZ || bi == BI_CLZ || bi == BI_COUNT_ONES || bi == BI_BYTE_SWAP || bi == BI_ABS || bi == BI_SQRT {
+		t1 := check_expr(bc, a1, expected)
+		t1 = type_default_concrete(c, t1)
+		c.nodes[node_id].type_id = t1
+		return t1
+	}
+	if bi == BI_MIN || bi == BI_MAX || bi == BI_CLAMP {
+		t1 := check_expr(bc, a1, expected)
+		t2 := check_expr(bc, a2, t1)
+		if t1 == T_UNTYPED_INT && t2 != T_UNTYPED_INT do t1 = t2
+		t1 = type_default_concrete(c, t1)
+		if a3 != NO_NODE do _ = check_expr(bc, a3, t1)
+		c.nodes[node_id].type_id = t1
+		return t1
+	}
+	if bi == BI_PTR_OFFSET {
+		pt := check_expr(bc, a1, T_INVALID)
+		if a2 != NO_NODE do _ = check_expr(bc, a2, T_INT)
+		c.nodes[node_id].type_id = pt
+		return pt
+	}
+	if bi == BI_PTR_SUB {
+		_ = check_expr(bc, a1, T_INVALID)
+		_ = check_expr(bc, a2, T_INVALID)
+		c.nodes[node_id].type_id = T_INT
+		return T_INT
+	}
+	if bi == BI_TYPEID_OF {
+		c.nodes[node_id].val_i64 = 1
+		c.nodes[node_id].type_id = T_TYPEID
+		return T_TYPEID
+	}
+	if bi == BI_CONTEXT_DEFAULT {
+		c.nodes[node_id].type_id = c.t_context
+		return c.t_context
+	}
+	if bi == BI_HAS_TARGET_FEATURE {
+		c.nodes[node_id].val_i64 = 0
+		c.nodes[node_id].type_id = T_BOOL
+		return T_BOOL
+	}
+	if bi == BI_SIMD_STUB {
+		cur := a1
+		for cur != NO_NODE {
+			_ = check_expr(bc, cur, T_INVALID)
+			cur = c.nodes[cur].next
+		}
+		rt := T_U16
+		if expected != T_INVALID && expected != T_VOID do rt = expected
+		c.nodes[node_id].type_id = rt
+		return rt
+	}
+	if bi == BI_ATOMIC_LOAD {
+		if recv_type != T_VOID && c.types[recv_type].kind == .Atomic {
+			if a1 != NO_NODE do _ = check_expr(bc, a1, T_ATOMIC_ORDER)
+			et := c.types[recv_type].elem
+			c.nodes[node_id].type_id = et
+			return et
+		}
+		pt := check_expr(bc, a1, T_INVALID)
+		pu := type_unwrap(c, pt)
+		et := T_INT
+		if c.types[pu].kind == .Pointer do et = c.types[pu].elem
+		if a2 != NO_NODE do _ = check_expr(bc, a2, T_ATOMIC_ORDER)
+		c.nodes[node_id].type_id = et
+		return et
+	}
+	if bi == BI_ATOMIC_STORE || bi == BI_ATOMIC_ADD || bi == BI_ATOMIC_SUB || bi == BI_ATOMIC_AND || bi == BI_ATOMIC_OR || bi == BI_ATOMIC_XOR || bi == BI_ATOMIC_XCHG {
+		if recv_type != T_VOID && c.types[recv_type].kind == .Atomic {
+			et := c.types[recv_type].elem
+			if a1 != NO_NODE do _ = check_expr(bc, a1, et)
+			if a2 != NO_NODE do _ = check_expr(bc, a2, T_ATOMIC_ORDER)
+			rt := et
+			if bi == BI_ATOMIC_STORE do rt = T_VOID
+			c.nodes[node_id].type_id = rt
+			return rt
+		}
+		pt := check_expr(bc, a1, T_INVALID)
+		pu := type_unwrap(c, pt)
+		et := T_INT
+		if c.types[pu].kind == .Pointer do et = c.types[pu].elem
+		if a2 != NO_NODE do _ = check_expr(bc, a2, et)
+		if a3 != NO_NODE do _ = check_expr(bc, a3, T_ATOMIC_ORDER)
+		rt := et
+		if bi == BI_ATOMIC_STORE do rt = T_VOID
+		c.nodes[node_id].type_id = rt
+		return rt
+	}
+	if bi == BI_ATOMIC_CAS {
+		if recv_type != T_VOID && c.types[recv_type].kind == .Atomic {
+			et := c.types[recv_type].elem
+			if a1 != NO_NODE do _ = check_expr(bc, a1, et)
+			if a2 != NO_NODE do _ = check_expr(bc, a2, et)
+			if a3 != NO_NODE do _ = check_expr(bc, a3, T_ATOMIC_ORDER)
+			rt := type_tuple2(c, et, T_BOOL)
+			c.nodes[node_id].type_id = rt
+			return rt
+		}
+		pt := check_expr(bc, a1, T_INVALID)
+		pu := type_unwrap(c, pt)
+		et := T_INT
+		if c.types[pu].kind == .Pointer do et = c.types[pu].elem
+		if a2 != NO_NODE do _ = check_expr(bc, a2, et)
+		if a3 != NO_NODE do _ = check_expr(bc, a3, et)
+		rt := type_tuple2(c, et, T_BOOL)
+		c.nodes[node_id].type_id = rt
+		return rt
+	}
+	if bi == BI_OVERFLOW_ADD || bi == BI_OVERFLOW_SUB || bi == BI_OVERFLOW_MUL {
+		t1 := check_expr(bc, a1, T_INVALID)
+		t1 = type_default_concrete(c, t1)
+		if a2 != NO_NODE do _ = check_expr(bc, a2, t1)
+		rt := type_tuple2(c, t1, T_BOOL)
+		c.nodes[node_id].type_id = rt
+		return rt
+	}
+
+	c.nodes[node_id].type_id = T_VOID
+	return T_VOID
+}

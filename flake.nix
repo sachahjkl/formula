@@ -23,8 +23,8 @@
     # the compiler (`share/formula/src`, the collection `formula:`) so
     # `nix run github:sachahjkl/formula` discovers `std:*` and `formula:*`
     # automatically with no environment variables. Bootstraps with ZERO C compilers from
-    # `bootstrap/seed/` (`hex0 -> hex2 -> m0 -> fm0 -> fm1 -> fm2 -> stage1`)
-    # through `stage2 == stage3` and `stage3_release == stage4_release`.
+    # `bootstrap/` (`hex0 -> hex2 -> m0 -> proto -> bridge -> seed -> bootstrap`)
+    # through `debug-1 == debug-2` and `release-1 == release-2`.
     # The commit of the sources: `formula --version` shows it after `+`
     # (src/version/version.fm). A tree with changes gives `<hash>-dirty`.
     commit = inputs.self.shortRev or inputs.self.dirtyShortRev or "unknown";
@@ -36,15 +36,14 @@
       nativeBuildInputs = [];
       buildPhase = ''
         runHook preBuild
-        mkdir -p build/selfhost
-        sh bootstrap/seed/linux/bootstrap.sh build/selfhost
-        ./build/selfhost/stage1 --threads 1 build src/driver -o build/selfhost/stage2
-        ./build/selfhost/stage2 build src/driver -o build/selfhost/stage3
-        cmp -s build/selfhost/stage2 build/selfhost/stage3
-        ./build/selfhost/stage2 build src/driver -o build/selfhost/stage3_release --release --define FORMULA_COMMIT=${commit}
-        ./build/selfhost/stage3_release build src/driver -o build/selfhost/stage4_release --release --define FORMULA_COMMIT=${commit}
-        cmp -s build/selfhost/stage3_release build/selfhost/stage4_release
-        cp build/selfhost/stage3_release formula
+        sh bootstrap/linux/bootstrap.sh --test --quiet build/bootstrap
+        ./build/bootstrap/stages/bootstrap --threads 1 build src/driver -o build/bootstrap/stages/debug-1
+        ./build/bootstrap/stages/debug-1 build src/driver -o build/bootstrap/stages/debug-2
+        cmp -s build/bootstrap/stages/debug-1 build/bootstrap/stages/debug-2
+        ./build/bootstrap/stages/debug-1 build src/driver -o build/bootstrap/stages/release-1 --release --define FORMULA_COMMIT=${commit}
+        ./build/bootstrap/stages/release-1 build src/driver -o build/bootstrap/stages/release-2 --release --define FORMULA_COMMIT=${commit}
+        cmp -s build/bootstrap/stages/release-1 build/bootstrap/stages/release-2
+        cp build/bootstrap/stages/release-1 formula
         runHook postBuild
       '';
       installPhase = ''
@@ -142,7 +141,7 @@
       '';
       # The pure-Formula project tool (zero C bootstrap) checks the
       # changelog fragments and the roadmap, bootstraps the compiler from
-      # `bootstrap/seed/`, and runs the full test, example, self-hosting,
+      # `bootstrap/`, and runs the full test, example, self-hosting,
       # Raylib, and docs/site suite. `pkgs.raylib` and `pkgs.stdenv.cc` are
       # included only for the Raylib and `--emit obj` C-linking integration tests;
       # `pkgs.util-linux` gives setarch to the bench of matmul in self_tool.
@@ -151,11 +150,10 @@
         cp -r ${./.} $TMPDIR/source
         chmod -R u+w $TMPDIR/source
         cd $TMPDIR/source
-        mkdir -p build/selfhost
-        sh bootstrap/seed/linux/bootstrap.sh build/selfhost
-        ./build/selfhost/stage1 --threads 1 build src/driver -o build/selfhost/stage2
-        ./build/selfhost/stage2 build src/driver -o build/selfhost/stage3_release --release
-        ./build/selfhost/stage3_release build tools/formulatool/build.fm --release --out build
+        sh bootstrap/linux/bootstrap.sh --quiet build/bootstrap
+        ./build/bootstrap/stages/bootstrap --threads 1 build src/driver -o build/formula-debug
+        ./build/formula-debug build src/driver -o build/formula --release
+        ./build/formula build tools/formulatool/build.fm --release --out build
         export RAYLIB_LIB=${pkgs.raylib}/lib
         ./build/formulatool check
         ./build/formulatool test
