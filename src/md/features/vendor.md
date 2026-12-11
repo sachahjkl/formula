@@ -1,6 +1,6 @@
 # Vendored inputs of a project
 
-Status: **Decided on 2026-12-10 (the owner approved the design in a session). Not implemented.** It replaces "The sources that a project does not own" of [modules.md](modules.md), `--pins` and `formula pins`.
+Status: **Decided on 2026-12-10 (the owner approved the design in a session). `std:hash/tree` landed on 2026-12-11 (half of step 1); the rest is not implemented.** It replaces "The sources that a project does not own" of [modules.md](modules.md), `--pins` and `formula pins`.
 
 ## Purpose
 
@@ -149,7 +149,7 @@ They use `std:net/http` (with TLS), `std:archive/tar`, `std:compress/gzip` and `
 
 Each step is one landing, with its tests and the full suite.
 
-1. `std:encoding/lex` and `std:hash/tree`; the compiler reads `pins.lex` through them, and `src/checker/pins.fm` goes.
+1. `std:encoding/lex` and `std:hash/tree`; the compiler reads `pins.lex` through them, and `src/checker/pins.fm` goes. `std:hash/tree` landed on 2026-12-11, and the compiler hashes a pinned folder with it; `std:encoding/lex` and the parser of `pins.fm` remain.
 2. The root of a project, the resolution of collections through `vendor/`; `--pins`, `workspace_set_pins` and `discover_build_fm_collections` go.
 3. `formula vendor check`, `list`, `hash` and `remove`; `formula pins` goes; the hook runs `check`.
 4. `std:net/git`, `formula vendor add`, `update` and `sync`.
