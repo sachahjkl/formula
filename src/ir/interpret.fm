@@ -7,6 +7,7 @@
 
 #import "base:intrinsics"
 #import "std:collections"
+#import "std:format"
 #import "std:memory"
 #import "std:os"
 #import "std:lang/parser"
@@ -887,8 +888,12 @@ interpret_loop :: proc(interpreter: ^Interpreter) -> (result: u64, finished: boo
 			if !target_ok do return 0, false
 			memory.bytes_zero(([^]u8)(target)[:count])
 		case .Bounds:
-			if read_a >= read_b do return 0, false
+			if read_a >= read_b {
+				interpret_bounds_fault(interpreter, function, v, read_a, read_b)
+				return 0, false
+			}
 		case .Trap:
+			interpret_trap_fault(interpreter, function, v)
 			return 0, false
 		case .Jump:
 			if !interpret_go(interpreter, frame, Block_Id(function.operand_a[v])) do return 0, false
@@ -946,6 +951,155 @@ interpret_multiply_high :: proc "contextless" (a: u64, b: u64) -> u64 {
 	high_low := a_high * b_low
 	middle := (low_low >> 32) + (low_high & 0xFFFF_FFFF) + (high_low & 0xFFFF_FFFF)
 	return a_high * b_high + (low_high >> 32) + (high_low >> 32) + (middle >> 32)
+}
+
+// Invokes `context.assertion_failed(message, place)` on the IR interpreter when a handler is set. Returns true when
+// the handler itself faulted (and already reported its diagnostic), false when no handler was set or it returned.
+interpret_invoke_assertion_handler :: proc(interpreter: ^Interpreter, file_index: checker.File_Id, proc_sym: u32, token: u32, message: string, use_default_context: bool) -> bool {
+	program := interpreter.program
+	if program.context_type == checker.TYPE_INVALID || program.place_type == checker.TYPE_INVALID do return false
+	ctx_info := &program.types[program.context_type]
+	handler_offset := u32(0)
+	found_field := false
+	for i in u32(0) ..< ctx_info.field_count {
+		if program.fields[ctx_info.first_field + i].name == "assertion_failed" {
+			handler_offset = program.fields[ctx_info.first_field + i].offset
+			found_field = true
+			break
+		}
+	}
+	if !found_field do return false
+	ctx_addr := u64(0)
+	if use_default_context {
+		if !program.context_default_handler do return false
+		if !interpret_context_ready(interpreter) do return false
+		ctx_addr = interpreter.default_context
+	} else {
+		if interpreter.context_address == 0 {
+			if !interpret_context_ready(interpreter) do return false
+			interpreter.context_address = interpreter.default_context
+		}
+		ctx_addr = interpreter.context_address
+	}
+	if ctx_addr == 0 do return false
+	handler_addr, loaded := interpret_load(interpreter, ctx_addr + u64(handler_offset), .Integer_64)
+	if !loaded || handler_addr < INTERPRET_PROCEDURE_BASE || (handler_addr - INTERPRET_PROCEDURE_BASE) % 16 != 0 do return false
+	handler_sym := u32((handler_addr - INTERPRET_PROCEDURE_BASE) / 16)
+	procedure, outcome := interpret_procedure(interpreter, handler_sym)
+	if outcome != .Done do return false
+	// Allocate `message: string` and `place: Source_Place` in run data.
+	msg_addr, msg_ok := interpret_allocate(interpreter, 16, 8, true)
+	place_size := program.types[checker.type_unwrap_distinct(program, program.place_type)].size
+	place_addr, place_ok := interpret_allocate(interpreter, max(place_size, 1), 8, true)
+	if !msg_ok || !place_ok do return false
+	if !interpret_write_value(interpreter, msg_addr, checker.TYPE_STRING, checker.Ct_Value{kind = .String, type_id = checker.TYPE_STRING, str_val = message}, nil) do return false
+	// Fill `Source_Place{file, line, column, procedure}` by field offset.
+	path := ""
+	line := i64(1)
+	col := i64(1)
+	if u32(file_index) < program.file_count {
+		f := &program.files[file_index]
+		path = f.output_path
+		if int(token) < len(f.ast.tokens) {
+			loc := checker.file_location_of(program, file_index, f.ast.tokens[token].start)
+			line = i64(loc.line)
+			col = i64(loc.column)
+		}
+	}
+	proc_name := program.symbols[proc_sym].name if proc_sym > 0 && proc_sym < program.symbol_count else ""
+	place_info := &program.types[checker.type_unwrap_distinct(program, program.place_type)]
+	for fi in u32(0) ..< place_info.field_count {
+		fld := &program.fields[place_info.first_field + fi]
+		if fld.name == "file" {
+			_ = interpret_write_value(interpreter, place_addr + u64(fld.offset), checker.TYPE_STRING, checker.Ct_Value{kind = .String, type_id = checker.TYPE_STRING, str_val = path}, nil)
+		} else if fld.name == "line" {
+			_ = interpret_store(interpreter, place_addr + u64(fld.offset), interpret_ir_kind(program, fld.type_id), u64(line))
+		} else if fld.name == "column" {
+			_ = interpret_store(interpreter, place_addr + u64(fld.offset), interpret_ir_kind(program, fld.type_id), u64(col))
+		} else if fld.name == "procedure" {
+			_ = interpret_write_value(interpreter, place_addr + u64(fld.offset), checker.TYPE_STRING, checker.Ct_Value{kind = .String, type_id = checker.TYPE_STRING, str_val = proc_name}, nil)
+		}
+	}
+	// Run the handler on a fresh frame stack so `interpret_loop` returns cleanly when the handler finishes.
+	saved_frames := interpreter.frames
+	saved_reg_count := interpreter.register_count
+	handler_frame_storage: [16]Interpret_Frame = ---
+	interpreter.frames = collections.stack_make(handler_frame_storage[:], memory.arena_allocator(&interpreter.expression))
+	defer {
+		interpreter.frames = saved_frames
+		interpreter.register_count = saved_reg_count
+	}
+	args := [2]u64{msg_addr, place_addr}
+	if !interpret_enter(interpreter, procedure, args[:], 0, NO_VALUE) do return false
+	_, _ = interpret_loop(interpreter)
+	return interpreter.failed
+}
+
+// Reports a `#run` fault at its exact source place with Option A's subject-named message and a note naming the `#run`.
+interpret_report_fault :: proc(interpreter: ^Interpreter, file_index: checker.File_Id, token: u32, message: string) {
+	program := interpreter.program
+	ev := interpreter.evaluation
+	if ev == nil || ev.error_reported do return
+	target_file := file_index if u32(file_index) < program.file_count else ev.run_file
+	target_token := token if u32(file_index) < program.file_count && int(token) < len(program.files[target_file].ast.tokens) else ev.run_token
+	checker.program_error(program, target_file, target_token, message)
+	if u32(ev.run_file) < program.file_count && (target_file != ev.run_file || target_token != ev.run_token) {
+		rf := &program.files[ev.run_file]
+		if int(ev.run_token) < len(rf.ast.tokens) {
+			rloc := checker.file_location_of(program, ev.run_file, rf.ast.tokens[ev.run_token].start)
+			note := format.to_string("reached from #run at {}:{}", rf.output_path, rloc.line, allocator = memory.arena_allocator(program.arena))
+			checker.program_note(program, .Note, note)
+		}
+	}
+	ev.had_error = true
+	ev.error_reported = true
+	interpreter.failed = true
+}
+
+interpret_bounds_fault :: proc(interpreter: ^Interpreter, function: ^Ir_Function, v: Value_Id, index: u64, limit: u64) {
+	program := interpreter.program
+	alloc := memory.arena_allocator(program.arena)
+	file_index := trap_place_file(function.constants[v])
+	proc_sym := trap_place_procedure(function.constants[v])
+	token := function.operand_c[v]
+	is_slice := (function.flags[v] & FLAG_BOUNDS_SLICE) != 0
+	use_default := (function.flags[v] & FLAG_CHECK_DEFAULT_CONTEXT) != 0
+	handler_msg := format.to_string("slice bound {} is out of the bounds 0..={}", i64(index), i64(limit) - 1, allocator = alloc) if is_slice else format.to_string("index {} is out of the bounds 0..<{}", i64(index), i64(limit), allocator = alloc)
+	if interpret_invoke_assertion_handler(interpreter, file_index, proc_sym, token, handler_msg, use_default) do return
+	err_msg := format.to_string("the slice bound `{}` is outside a length of `{}`", i64(index), i64(limit) - 1, allocator = alloc) if is_slice else format.to_string("the index `{}` is outside a length of `{}`", i64(index), i64(limit), allocator = alloc)
+	interpret_report_fault(interpreter, file_index, token, err_msg)
+}
+
+interpret_trap_fault :: proc(interpreter: ^Interpreter, function: ^Ir_Function, v: Value_Id) {
+	program := interpreter.program
+	ev := interpreter.evaluation
+	file_index := ev.run_file if ev != nil else checker.File_Id(0)
+	proc_sym := u32(0)
+	token := ev.run_token if ev != nil else u32(0)
+	message := "trap during #run"
+	if function.operand_a[v] != u32(NO_VALUE) {
+		file_index = trap_place_file(function.constants[v])
+		proc_sym = trap_place_procedure(function.constants[v])
+		token = function.operand_c[v]
+		text_val := Value_Id(function.operand_a[v])
+		if u32(text_val) < function.value_count && function.ops[text_val] == .Rodata_Address {
+			str_idx := function.operand_a[text_val]
+			if str_idx < function.string_count {
+				src := function.strings[str_idx].text
+				// Copy into `program.arena` so the diagnostic string outlives the interpreter expression arena.
+				copy, ok := memory.arena_allocate_bytes_uninitialized(program.arena, len(src), 1)
+				if ok {
+					_ = memory.bytes_copy(copy, transmute([]u8)src)
+					message = string(copy)
+				}
+			}
+		}
+	}
+	if (function.flags[v] & FLAG_TRAP_HANDLER_CALLED) == 0 {
+		use_default := (function.flags[v] & FLAG_CHECK_DEFAULT_CONTEXT) != 0
+		if interpret_invoke_assertion_handler(interpreter, file_index, proc_sym, token, message, use_default) do return
+	}
+	interpret_report_fault(interpreter, file_index, token, message)
 }
 
 // Runs a `base:compiler` host builtin on the IR interpreter via `checker.eval_host_builtin_values`.
