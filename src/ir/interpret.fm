@@ -9,6 +9,7 @@
 #import "std:collections"
 #import "std:memory"
 #import "std:os"
+#import "std:lang/parser"
 #import "../checker"
 
 // The first address of the frames of a run: nil and the small integers are no address. The frames go back at each
@@ -64,6 +65,15 @@ Interpreter :: struct {
 	frames:    collections.Stack(Interpret_Frame),
 	run:       u32,
 	steps:     u64,
+	// The evaluation that the run serves, which gives the initial value of a global, and whether the run owns the
+	// globals (`checker.Ct_Eval.ir_whole_run`).
+	evaluation:   ^checker.Ct_Eval,
+	owns_globals: bool,
+	// For each symbol of a constant or a global that a run reads: its address in the data of the run whose number
+	// `symbol_runs` holds.
+	symbol_addresses: [^]u64,
+	symbol_runs:      [^]u32,
+	symbol_capacity:  u32,
 }
 
 // Gives the interpreter of `program`, made at its first run; nil without the address space for it.
@@ -101,7 +111,13 @@ interpret_run :: proc(ev: ^checker.Ct_Eval, file_index: checker.File_Id, node: u
 	program := ev.program
 	interpreter := interpreter_of(program)
 	if interpreter == nil do return {}, .Gave_Up
+	// A run does not start within a run: the initial value of a global, which the interpreter of the AST evaluates for
+	// the run, can call a procedure, and a new run would take back the memory of the one in progress.
+	if interpreter.evaluation != nil do return {}, .Gave_Up
 	interpreter.run += 1
+	interpreter.evaluation = ev
+	interpreter.owns_globals = ev.ir_whole_run
+	defer interpreter.evaluation = nil
 	interpreter.steps = 0
 	interpreter.register_count = 0
 	interpreter.frames.count = 0
@@ -133,7 +149,7 @@ interpret_run :: proc(ev: ^checker.Ct_Eval, file_index: checker.File_Id, node: u
 		} else {
 			size := program.types[checker.type_unwrap_distinct(program, parameter_type)].size
 			address, allocated := interpret_allocate(interpreter, size, 8, true)
-			if !allocated || !interpret_write_value(interpreter, address, parameter_type, argument) do return {}, .Gave_Up
+			if !allocated || !interpret_write_value(interpreter, address, parameter_type, argument, ev.pool) do return {}, .Gave_Up
 			argument_values[index] = address
 		}
 	}
@@ -252,12 +268,32 @@ interpret_prepare :: proc(interpreter: ^Interpreter, procedure: ^Interpret_Funct
 		case .Parameter:
 			if (function.flags[v] & FLAG_PARAM_SRET) != 0 do procedure.returns_in_memory = true
 		case .Nop, .Constant, .Phi, .Add, .Subtract, .Multiply, .Divide, .Remainder, .Bit_And, .Bit_Or, .Bit_Xor, .Shift_Left, .Shift_Right, .Negate, .Bit_Not, .Equal, .Not_Equal, .Less, .Less_Equal, .Greater, .Greater_Equal, .Convert, .Select, .Load, .Store, .Call, .Jump, .Branch, .Return, .Trap, .Copy, .Zero, .Bounds, .Rodata_Address, .Procedure_Address, .Bitcast, .Slot_End, .Move_Memory, .Fill_Zero, .Switch, .And_Not:
+		case .Sqrt, .Float_Min, .Float_Max, .Byte_Swap, .Count_Leading_Zeros, .Count_Trailing_Zeros, .Count_Ones, .Mul_High, .Add_Carry, .Rotate:
+		case .Intrinsic:
+			// The instructions that a run of one thread answers as the code does; the others (a system call, the cycle
+			// counter, the identity of the processor, a random number, the instructions of a kernel) are the interpreter of
+			// the AST's.
+			#partial switch Intrinsic_Kind(function.operand_a[v]) {
+			case .Fence, .Pause, .Repeat_Move_Bytes:
+			case .Atomic_Exchange, .Atomic_Add, .Atomic_Subtract, .Atomic_And, .Atomic_Or, .Atomic_Xor, .Atomic_Nand, .Atomic_Compare_Exchange:
+				if ir_type_is_float(function.types[v]) do return false
+				if function.constants[v] != 1 && function.constants[v] != 2 && function.constants[v] != 4 && function.constants[v] != 8 do return false
+			case:
+				return false
+			}
 		case .Global_Address:
-			// The data of a constant that holds no address; a global and another constant are for a later sub-step.
+			// The data of a constant that holds no address, and a global whose initial value is such data or none; another
+			// constant is for sub-step 2.
 			symbol := function.operand_a[v]
 			if symbol == 0 || symbol >= interpreter.program.symbol_count do return false
 			s := &interpreter.program.symbols[symbol]
-			if s.kind != .Const || !s.const_is_array || s.const_ct_id == 0 || !interpret_type_is_data(interpreter.program, s.type_id) do return false
+			if s.kind == .Global {
+				if s.is_foreign do return false
+				initial := interpreter.program.files[s.file_index].ast.nodes[s.decl_node].b
+				if initial != parser.NO_NODE && !interpret_type_is_data(interpreter.program, s.type_id) do return false
+			} else if s.kind != .Const || !s.const_is_array || s.const_ct_id == 0 || !interpret_type_is_data(interpreter.program, s.type_id) {
+				return false
+			}
 		case:
 			return false
 		}
@@ -292,11 +328,8 @@ interpret_statics :: proc(interpreter: ^Interpreter, procedure: ^Interpret_Funct
 		case .Procedure_Address:
 			procedure.statics[index] = INTERPRET_PROCEDURE_BASE + 16 * u64(function.operand_a[v])
 		case .Global_Address:
-			symbol := function.operand_a[v]
-			s := &interpreter.program.symbols[symbol]
-			size := interpreter.program.types[checker.type_unwrap_distinct(interpreter.program, s.type_id)].size
-			address, allocated := interpret_allocate(interpreter, max(size, 1), 16, true)
-			if !allocated || !interpret_write_value(interpreter, address, s.type_id, interpreter.program.ct_values[s.const_ct_id]) do return false
+			address, ok := interpret_symbol_address(interpreter, function.operand_a[v])
+			if !ok do return false
 			procedure.statics[index] = address
 		}
 	}
@@ -304,6 +337,55 @@ interpret_statics :: proc(interpreter: ^Interpreter, procedure: ^Interpret_Funct
 	return true
 }
 
+// The address of the constant or the global `symbol` in the data of the run, made at its first use in the run: with the
+// value of the constant, or the initial value of the global as the interpreter of the AST evaluates it at its first use in
+// an evaluation (`checker.ct_get_or_init_global`). Each procedure of the run reads and writes the same bytes.
+interpret_symbol_address :: proc(interpreter: ^Interpreter, symbol: u32) -> (address: u64, ok: bool) #no_bounds_check {
+	program := interpreter.program
+	if symbol == 0 || symbol >= program.symbol_count do return 0, false
+	if symbol >= interpreter.symbol_capacity {
+		capacity := max(program.symbol_count, interpreter.symbol_capacity * 2, 1024)
+		addresses, addresses_ok := memory.arena_allocate_bytes(&interpreter.arena, int(capacity) * 8, 8)
+		runs, runs_ok := memory.arena_allocate_bytes(&interpreter.arena, int(capacity) * 4, 4)
+		if !addresses_ok || !runs_ok do return 0, false
+		new_addresses := ([^]u64)(raw_data(addresses))
+		new_runs := ([^]u32)(raw_data(runs))
+		for index in 0 ..< interpreter.symbol_capacity {
+			new_addresses[index] = interpreter.symbol_addresses[index]
+			new_runs[index] = interpreter.symbol_runs[index]
+		}
+		interpreter.symbol_addresses = new_addresses
+		interpreter.symbol_runs = new_runs
+		interpreter.symbol_capacity = capacity
+	}
+	if interpreter.symbol_runs[symbol] == interpreter.run do return interpreter.symbol_addresses[symbol], true
+	s := &program.symbols[symbol]
+	size := program.types[checker.type_unwrap_distinct(program, s.type_id)].size
+	allocated := false
+	address, allocated = interpret_allocate(interpreter, max(size, 1), 16, true)
+	if !allocated do return 0, false
+	if s.kind == .Const {
+		if !interpret_write_value(interpreter, address, s.type_id, program.ct_values[s.const_ct_id], program.ct_values) do return 0, false
+	} else {
+		ev := interpreter.evaluation
+		if !interpreter.owns_globals || ev == nil do return 0, false
+		declaration := program.files[s.file_index].ast.nodes[s.decl_node]
+		// A global with no initial value is zero, as the bytes of the data are.
+		if declaration.b != parser.NO_NODE {
+			scratch := ev^
+			value := checker.ct_eval_expr(&scratch, s.file_index, declaration.b, s.type_id)
+			if scratch.had_error do return 0, false
+			if s.type_id != checker.TYPE_INVALID do value = checker.ct_coerce(&scratch, value, s.type_id, s.file_index, program.files[s.file_index].ast.nodes[declaration.b].token)
+			if scratch.had_error do return 0, false
+			ev.pool_count = scratch.pool_count
+			ev.steps = scratch.steps
+			if !interpret_write_value(interpreter, address, s.type_id, value, ev.pool) do return 0, false
+		}
+	}
+	interpreter.symbol_addresses[symbol] = address
+	interpreter.symbol_runs[symbol] = interpreter.run
+	return address, true
+}
 // Allocates `size` bytes in the frames of the run, or in its data with `data`.
 interpret_allocate :: proc(interpreter: ^Interpreter, size: u32, alignment: u32, data := false) -> (address: u64, ok: bool) {
 	region := &interpreter.data if data else &interpreter.memory
@@ -419,6 +501,51 @@ interpret_loop :: proc(interpreter: ^Interpreter) -> (result: u64, finished: boo
 			registers[v] = value
 		case .Bitcast:
 			registers[v] = interpret_normalize(kind, read_a)
+		case .Sqrt:
+			registers[v] = interpret_f64_bits(intrinsics.sqrt(interpret_f64(read_a))) if kind == .Float_64 else interpret_f32_bits(intrinsics.sqrt(interpret_f32(read_a)))
+		case .Float_Min, .Float_Max:
+			// As the IR defines them, `a < b ? a : b`: the second operand when the two are equal or one is NaN.
+			first: bool
+			if kind == .Float_64 {
+				first = interpret_f64(read_a) < interpret_f64(read_b) if function.ops[v] == .Float_Min else interpret_f64(read_a) > interpret_f64(read_b)
+			} else {
+				first = interpret_f32(read_a) < interpret_f32(read_b) if function.ops[v] == .Float_Min else interpret_f32(read_a) > interpret_f32(read_b)
+			}
+			registers[v] = read_a if first else read_b
+		case .Byte_Swap:
+			bits := function.operand_c[v]
+			swapped := intrinsics.byte_swap(read_a)
+			if bits == 16 do swapped = u64(intrinsics.byte_swap(u16(read_a)))
+			if bits == 32 do swapped = u64(intrinsics.byte_swap(u32(read_a)))
+			registers[v] = interpret_normalize(kind, swapped)
+		case .Count_Leading_Zeros, .Count_Trailing_Zeros, .Count_Ones:
+			// Of the bits of the type only: the canonical form of a negative value repeats its sign above them.
+			bits := u64(function.operand_c[v])
+			value := read_a & (~u64(0) >> (64 - bits)) if bits > 0 && bits < 64 else read_a
+			count := u64(0)
+			if function.ops[v] == .Count_Ones {
+				count = u64(intrinsics.count_ones(value))
+			} else if value == 0 {
+				count = bits
+			} else if function.ops[v] == .Count_Leading_Zeros {
+				count = u64(intrinsics.count_leading_zeros(value)) - (64 - bits)
+			} else {
+				count = u64(intrinsics.count_trailing_zeros(value))
+			}
+			registers[v] = interpret_normalize(kind, count)
+		case .Mul_High:
+			registers[v] = interpret_multiply_high(read_a, read_b)
+		case .Add_Carry:
+			c := Value_Id(function.operand_c[v])
+			registers[v] = interpret_normalize(kind, read_a + (1 if read_b < registers[ir_operand(function, c)] else 0))
+		case .Rotate:
+			width := u64(function.operand_c[v])
+			amount := u64(function.constants[ir_operand(function, b)]) & (width - 1)
+			value := read_a & 0xFFFF_FFFF if width == 32 else read_a
+			if amount != 0 do value = ((value >> amount) | (value << (width - amount))) & (0xFFFF_FFFF if width == 32 else ~u64(0))
+			registers[v] = interpret_normalize(kind, value)
+		case .Intrinsic:
+			if !interpret_intrinsic(interpreter, function, registers, v) do return 0, false
 		case .Select:
 			c := Value_Id(function.operand_c[v])
 			registers[v] = read_b if read_a != 0 else registers[ir_operand(function, c)]
@@ -480,6 +607,74 @@ interpret_loop :: proc(interpreter: ^Interpreter) -> (result: u64, finished: boo
 	return 0, false
 }
 
+// The high 64 bits of the product of two unsigned 64-bit values, from four products of 32 bits.
+interpret_multiply_high :: proc "contextless" (a: u64, b: u64) -> u64 {
+	a_low := a & 0xFFFF_FFFF
+	a_high := a >> 32
+	b_low := b & 0xFFFF_FFFF
+	b_high := b >> 32
+	low_low := a_low * b_low
+	low_high := a_low * b_high
+	high_low := a_high * b_low
+	middle := (low_low >> 32) + (low_high & 0xFFFF_FFFF) + (high_low & 0xFFFF_FFFF)
+	return a_high * b_high + (low_high >> 32) + (high_low >> 32) + (middle >> 32)
+}
+
+// Runs the instruction `v` of the kinds that `interpret_prepare` accepts. A run has one thread, so an atomic operation
+// is its load and its store; a fence and `pause` order nothing.
+interpret_intrinsic :: proc(interpreter: ^Interpreter, function: ^Ir_Function, registers: [^]u64, v: Value_Id) -> bool #no_bounds_check {
+	list := function.operand_c[v]
+	if list == IR_NO_INDEX || list >= function.extra.count do return false
+	count := function.extra.items[list]
+	if list + count >= function.extra.count do return false
+	arguments: [4]u64
+	for index in 0 ..< min(count, 4) do arguments[index] = registers[ir_operand(function, Value_Id(function.extra.items[list + 1 + index]))]
+	kind := Intrinsic_Kind(function.operand_a[v])
+	#partial switch kind {
+	case .Fence, .Pause:
+		return true
+	case .Repeat_Move_Bytes:
+		// The move goes one byte after the other upward, so a source below its destination repeats its bytes.
+		if count < 3 || arguments[2] > 1 << 32 do return false
+		if arguments[2] == 0 do return true
+		target, target_ok := interpret_host(interpreter, arguments[0], u32(arguments[2]))
+		source, source_ok := interpret_host(interpreter, arguments[1], u32(arguments[2]))
+		if !target_ok || !source_ok do return false
+		for index in 0 ..< arguments[2] do ([^]u8)(target)[index] = ([^]u8)(source)[index]
+		return true
+	}
+	// The atomic operations, on the bytes that `constants` gives.
+	if count < 2 do return false
+	memory_kind: Ir_Type
+	switch function.constants[v] {
+	case 1: memory_kind = .Unsigned_8
+	case 2: memory_kind = .Unsigned_16
+	case 4: memory_kind = .Unsigned_32
+	case 8: memory_kind = .Integer_64
+	case: return false
+	}
+	old, loaded := interpret_load(interpreter, arguments[0], memory_kind)
+	if !loaded do return false
+	operand := interpret_normalize(memory_kind, arguments[1])
+	stored := old
+	#partial switch kind {
+	case .Atomic_Exchange: stored = operand
+	case .Atomic_Add:      stored = old + operand
+	case .Atomic_Subtract: stored = old - operand
+	case .Atomic_And:      stored = old & operand
+	case .Atomic_Or:       stored = old | operand
+	case .Atomic_Xor:      stored = old ~ operand
+	case .Atomic_Nand:     stored = ~(old & operand)
+	case .Atomic_Compare_Exchange:
+		if count < 3 do return false
+		if old == operand do stored = interpret_normalize(memory_kind, arguments[2])
+	case:
+		return false
+	}
+	if !interpret_store(interpreter, arguments[0], memory_kind, interpret_normalize(memory_kind, stored)) do return false
+	if function.types[v] != .Void do registers[v] = interpret_normalize(function.types[v], old)
+	return true
+}
 // The address of the load or store `v`: its base, its index scaled, and its displacement.
 interpret_address :: proc(function: ^Ir_Function, registers: [^]u64, v: Value_Id) -> (address: u64, ok: bool) #no_bounds_check {
 	address = registers[ir_operand(function, Value_Id(function.operand_a[v]))] + u64(function.constants[v])
@@ -768,8 +963,9 @@ interpret_ir_kind :: proc(program: ^checker.Program, type_id: checker.Type_Id) -
 }
 
 // Writes `value` of `type_id` at `address`: a string is its bytes in the memory of the run and their address and
-// length; data is its bytes.
-interpret_write_value :: proc(interpreter: ^Interpreter, address: u64, type_id: checker.Type_Id, value: checker.Ct_Value) -> bool {
+// length; data is its bytes. The elements of an aggregate are in `values`: the pool of the evaluation for a value that
+// it made, `Program.ct_values` for a committed one.
+interpret_write_value :: proc(interpreter: ^Interpreter, address: u64, type_id: checker.Type_Id, value: checker.Ct_Value, values: []checker.Ct_Value) -> bool {
 	program := interpreter.program
 	t := &program.types[checker.type_unwrap_distinct(program, type_id)]
 	#partial switch t.kind {
@@ -793,14 +989,14 @@ interpret_write_value :: proc(interpreter: ^Interpreter, address: u64, type_id: 
 		if value.kind != .Aggregate do return false
 		element_size := u64(program.types[checker.type_unwrap_distinct(program, t.element_type)].size)
 		for index in u32(0) ..< min(value.elem_count, t.array_length) {
-			if !interpret_write_value(interpreter, address + u64(index) * element_size, t.element_type, program.ct_values[value.first_elem + index]) do return false
+			if !interpret_write_value(interpreter, address + u64(index) * element_size, t.element_type, values[value.first_elem + index], values) do return false
 		}
 		return true
 	case .Struct:
 		if value.kind != .Aggregate do return false
 		for index in u32(0) ..< min(value.elem_count, t.field_count) {
 			field := &program.fields[t.first_field + index]
-			if !interpret_write_value(interpreter, address + u64(field.offset), field.type_id, program.ct_values[value.first_elem + index]) do return false
+			if !interpret_write_value(interpreter, address + u64(field.offset), field.type_id, values[value.first_elem + index], values) do return false
 		}
 		return true
 	}
