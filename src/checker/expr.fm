@@ -319,6 +319,7 @@ intrinsic_lookup :: proc(name: string) -> u32 {
 	if name == "has_target_feature" do return BUILTIN_HAS_TARGET_FEATURE
 	if name == "refuse_lowering" do return BUILTIN_REFUSE_LOWERING
 	if name == "refuse_legalization" do return BUILTIN_REFUSE_LEGALIZATION
+	if name == "trap_lowering" do return BUILTIN_TRAP_LOWERING
 	if name == "import_available" do return BUILTIN_IMPORT_AVAILABLE
 	if name == "overflow_add" do return BUILTIN_OVERFLOW_ADD
 	if name == "overflow_sub" do return BUILTIN_OVERFLOW_SUB
@@ -806,22 +807,28 @@ write_source_place :: proc(p: ^Program, builder: ^strings.Builder, file_index: F
 		f := &p.files[place_file]
 		places[place_count] = f.ast.tokens[place_token].start if int(place_token) < len(f.ast.tokens) else 0
 		place_count += 1
-		// A link always names a file made before this one, so the walk ends.
-		if f.place_file != 0 {
-			place_file = File_Id(f.place_file - 1)
-			place_token = f.place_token
-		} else if f.insert_file != NO_FILE && u32(f.insert_file) < p.file_count && raw_data(f.ast.source) != raw_data(p.files[f.origin_file].ast.source) {
-			// The text of an `#insert`: a clone of a source file copies a link that it does not use.
-			place_file = f.insert_file
-			place_token = f.insert_token
-		} else {
-			break
-		}
+		next_file, next_token, linked := source_place_next(p, place_file)
+		if !linked do break
+		place_file = next_file
+		place_token = next_token
 	}
 	for index := place_count - 1; index >= 0; index -= 1 {
 		_, _ = strings.builder_write_i64(builder, i64(places[index]))
 		if index > 0 do _ = strings.builder_write_byte(builder, '.')
 	}
+}
+
+// The place where the text of the file `file_index` stands, in the file that holds it: the directive of the text of an
+// `#insert`, the call of the copy of an `#expand` body, the declaration that a build program replaced. False for a file
+// whose text stands in itself. A link always names a file made before this one, so a walk of the links ends.
+source_place_next :: proc(p: ^Program, file_index: File_Id) -> (file: File_Id, token: u32, linked: bool) {
+	f := &p.files[file_index]
+	if f.place_file != 0 do return File_Id(f.place_file - 1), f.place_token, true
+	// The text of an `#insert`: a clone of a source file copies a link that it does not use.
+	if f.insert_file != NO_FILE && u32(f.insert_file) < p.file_count && raw_data(f.ast.source) != raw_data(p.files[f.origin_file].ast.source) {
+		return f.insert_file, f.insert_token, true
+	}
+	return file_index, 0, false
 }
 
 // Writes `$<member>` for each `#for` of `members`, outer first: the member that the copy of the body serves. A field or
@@ -853,15 +860,21 @@ body_for_members :: proc(bc: ^Body_Checker) -> []Ct_For_Binding {
 }
 
 // The name that a mangled name writes for the type `name` that the body that `bc` checks declares at `token`:
-// `<module>.<owner>.<name>.<place>`, then its `#for` members, as a procedure literal. Two bodies, or two scopes of one
+// `<scope>.<owner>.<name>.<place>`, then its `#for` members, as a procedure literal. Two bodies, or two scopes of one
 // body, can each declare a type of one name, and an instance of a body has one copy of it for each instance: the owner
 // and the place tell them apart (src/md/infrastructure/compiler_architecture.md, "Determinism", rule 8). Returns 1 +
 // its index in `Program.type_mangled_names` (`Type_Info.mangled_name_index`), or 0 when the arena has no room.
 local_type_mangled_name :: proc(bc: ^Body_Checker, token: u32, name: string) -> u32 {
 	p := bc.program
 	builder := strings.builder_make(0, memory.arena_allocator(p.arena))
-	// Two modules can each hold an owner of one name: the module comes first, as for a type of a module.
-	append_module_qualifier(p, &builder, bc.module_index)
+	// Two modules, or two files of a module for a file-private owner, can each hold an owner of one name: its scope
+	// comes first, as for a type of a module.
+	if bc.owner_symbol != 0 && bc.owner_symbol < p.symbol_count {
+		owner := &p.symbols[bc.owner_symbol]
+		append_declaration_scope(p, &builder, bc.module_index, owner.file_index, owner.is_private_file)
+	} else {
+		append_module_qualifier(p, &builder, bc.module_index)
+	}
 	_ = strings.builder_write_byte(&builder, '.')
 	_, _ = strings.builder_write_string(&builder, p.symbols[bc.owner_symbol].name if bc.owner_symbol != 0 && bc.owner_symbol < p.symbol_count else p.modules[bc.module_index].name)
 	_ = strings.builder_write_byte(&builder, '.')
@@ -923,6 +936,8 @@ procedure_literal_lift :: proc(p: ^Program, owner: u32, members: []Ct_For_Bindin
 		is_polymorphic     = is_polymorphic,
 		is_expand          = is_expand,
 		is_pure            = is_pure,
+		// The literal of a file-private owner is named by its file, as its owner (`append_declaration_scope`).
+		is_private_file    = owner != 0 && owner < p.symbol_count && p.symbols[owner].is_private_file,
 		calling_convention = convention,
 		abi_id             = abi_id,
 		nested_scope       = nested_scope,
@@ -1583,6 +1598,11 @@ check_address_of :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Typ
 	result := TYPE_INVALID
 	ot := check_operand(bc, n.a, TYPE_INVALID)
 	if ot == TYPE_INVALID do return TYPE_INVALID
+	// A name of a type has no place: `&` takes a value.
+	if node_sym_is_type(f.node_symbols[n.a]) && (f.ast.nodes[n.a].kind == .Expr_Ident || f.ast.nodes[n.a].kind == .Expr_Selector) {
+		program_error_named(p, bc.file_index, error_place_node(n.a), "", node_tok_text(p, bc.file_index, f.ast.nodes[n.a].token), " is a type: `&` takes a value")
+		return TYPE_INVALID
+	}
 	if (f.ast.nodes[n.a].kind == .Expr_Selector || (f.ast.nodes[n.a].kind == .Expr_Type_Assert && (f.ast.nodes[n.a].flags & parser.NODE_FLAG_CT_FIELD_ACCESS) != 0)) && f.ast.nodes[n.a].a != parser.NO_NODE {
 		bt := f.node_types[f.ast.nodes[n.a].a]
 		if bt != TYPE_INVALID {
@@ -1902,6 +1922,8 @@ closure_literal_lift :: proc(bc: ^Body_Checker, node: u32, convention: Calling_C
 		decl_node          = node,
 		type_id            = fn_proc_tid,
 		is_pure            = is_pure,
+		// The closure of a file-private owner is named by its file, as its owner (`append_declaration_scope`).
+		is_private_file    = bc.owner_symbol != 0 && bc.owner_symbol < p.symbol_count && p.symbols[bc.owner_symbol].is_private_file,
 		calling_convention = convention,
 		abi_id             = abi_id,
 		nested_scope       = capture_nested_scope(p, bc),
@@ -3080,7 +3102,18 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 		result = target_type
 	} else if n.kind == .Expr_Transmute {
 		target_type := resolve_type_node(p, bc.file_index, n.a)
-		_ = check_expr(bc, n.b, TYPE_INVALID)
+		source_type := check_expr(bc, n.b, TYPE_INVALID)
+		// `transmute` keeps the bits of a value of the size of its type; an untyped constant has its default type
+		// (src/md/features/language.md, "The check refuses four forms").
+		if target_type != TYPE_INVALID && source_type != TYPE_INVALID {
+			concrete := type_default_concrete(p, source_type)
+			ensure_type_layout(p, target_type)
+			ensure_type_layout(p, concrete)
+			if p.types[type_unwrap_distinct(p, concrete)].size != p.types[type_unwrap_distinct(p, target_type)].size {
+				program_error_typed_two(p, bc.file_index, error_place_node(node), "`transmute` to ", target_type, " takes a value of its size, not ", concrete, "")
+				return TYPE_INVALID
+			}
+		}
 		result = target_type
 	} else if n.kind == .Expr_Compound {
 		// The same parts as a level of `check_expr_chain`, with each value checked by recursion.
@@ -3097,6 +3130,7 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 		}
 		// The call of a `#run` statement is a statement too.
 		if node == bc.statement_call do bc.statement_call = n.a
+		if !check_run_operand(p, bc.file_index, n.a, expected, bc) do return TYPE_INVALID
 		cid, rtid, rok := eval_comptime_run(p, bc.file_index, n.a, expected, bc)
 		if !rok do return TYPE_INVALID
 		f.node_symbols[node] = CT_SYMBOL_BASE + cid
@@ -3661,9 +3695,10 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 						return TYPE_INVALID
 					}
 					result = TYPE_INT
-				} else if bi == BUILTIN_REFUSE_LOWERING || bi == BUILTIN_REFUSE_LEGALIZATION {
+				} else if bi == BUILTIN_REFUSE_LOWERING || bi == BUILTIN_REFUSE_LEGALIZATION || bi == BUILTIN_TRAP_LOWERING {
 					if n.b != parser.NO_NODE {
-						program_error(p, bc.file_index, error_place_node(node), "intrinsics.refuse_lowering takes no argument" if bi == BUILTIN_REFUSE_LOWERING else "intrinsics.refuse_legalization takes no argument")
+						refusal := "intrinsics.refuse_legalization takes no argument" if bi == BUILTIN_REFUSE_LEGALIZATION else "intrinsics.trap_lowering takes no argument"
+						program_error(p, bc.file_index, error_place_node(node), "intrinsics.refuse_lowering takes no argument" if bi == BUILTIN_REFUSE_LOWERING else refusal)
 						return TYPE_INVALID
 					}
 					result = TYPE_INT
@@ -3839,6 +3874,11 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 					a2 := f.ast.nodes[a1].next if a1 != parser.NO_NODE else parser.NO_NODE
 					t1 := check_expr(bc, a1, TYPE_INVALID)
 					t2 := check_expr(bc, a2, t1)
+					// The operands have one type, as those of an operator.
+					if t1 != TYPE_INVALID && t2 != TYPE_INVALID && t1 != t2 && !type_is_untyped(p, t1) && !type_is_untyped(p, t2) {
+						program_error_typed_two(p, bc.file_index, error_place_node(node), "mismatched types ", t1, " and ", t2, ": convert one of them")
+						return TYPE_INVALID
+					}
 					val_t := t1
 					if (val_t == TYPE_UNTYPED_INT || val_t == TYPE_INVALID) && t2 != TYPE_INVALID do val_t = t2
 					val_t = type_default_concrete(p, val_t)
@@ -4206,6 +4246,15 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 				// call of the check.
 				callee_info: ^Symbol_Info = nil
 				if callee_sym > 0 && callee_sym < p.symbol_count do callee_info = &p.symbols[callee_sym]
+				// A `#run` that runs while the declarations are resolved (a constant in the type of a field) calls a
+				// procedure whose signature waits for its pass: the check resolves it here, as the interpreter of the AST
+				// does (`ct_call_proc`).
+				if callee_info != nil && callee_info.kind == .Proc && callee_info.type_id == TYPE_INVALID && !callee_info.is_polymorphic && !callee_info.is_expand {
+					declaration := p.files[callee_info.file_index].ast.nodes[callee_info.decl_node]
+					callee_info.type_id = resolve_proc_signature(p, callee_info.file_index, declaration.a, declaration.b, callee_info.calling_convention)
+					callee_type = callee_info.type_id
+					f.node_types[n.a] = callee_type
+				}
 				if callee_info != nil && callee_info.kind == .Proc_Group {
 					winner, wok := resolve_proc_group_call(bc, callee_sym, node)
 					if !wok do return TYPE_INVALID
