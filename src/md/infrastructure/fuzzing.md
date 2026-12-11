@@ -31,7 +31,7 @@ Each case builds the program in each way that the host allows, all at the same t
 | `--release --threads 1` | the same bytes as `--release` |
 | `--release --list-walks` | the same bytes as `--release` |
 | `-D FUZZ_COMPILE_TIME=true` (`#run entry()`) | the same checksum |
-| `--release --cpu x86-64-v3`, `x86-64-v4` | the same checksum, when `/proc/cpuinfo` names the features of the level |
+| `--release --cpu x86-64-v3`, `x86-64-v4` | the same checksum, when the processor runs the level and the system saves its registers: `cpuid` and `xgetbv` (`fuzz.host_levels`), on Linux and on Windows. Until 2026-12-11 the tool read `/proc/cpuinfo`, which Windows has not: the job `fuzz-windows` printed `cannot read /proc/cpuinfo` and built for no level (`tests/fuzz_host_levels.fm`) |
 | `--release --target windows` under Wine | the same checksum, when `wine` is on the path of a Linux host |
 
 A build that exits with 1 and says "Your code is not the cause" is an internal error; another exit code is a crash; a build past `FUZZ_BUILD_SECONDS` is a hang. A generated program that the compiler refuses is a finding too (class `refusal`): the generator or the checker is wrong.
