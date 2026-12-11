@@ -1,0 +1,3 @@
+type: Added
+
+**TLS 1.2 client support in `std:net/tls` and opt-in OpenSSL backend in `std:net/tls/openssl`.** Added RFC 5246 TLS 1.2 client handshakes with AEAD ECDHE cipher suites (`AES-128-GCM`, `AES-256-GCM`, `ChaCha20-Poly1305`), Extended Master Secret (RFC 7627), Renegotiation Info (RFC 5746), and RFC 8446 Section 4.1.3 downgrade detection. Added `tls.External_Backend` (`http.Client_Options.tls_backend`) and the opt-in `std:net/tls/openssl` submodule (`openssl.backend()`, `openssl.connect`, `openssl.available`) dynamically loading system `libssl` on Linux and Windows without adding C link dependencies to native builds.
