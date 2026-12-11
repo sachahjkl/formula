@@ -1,6 +1,6 @@
 # Vendored inputs of a project
 
-Status: **Decided on 2026-12-10 (the owner approved the design in a session). Steps 1 to 3 (`std:encoding/lex`, `std:hash/tree`, `std:vendor`, project root `lexicon.lex`, `vendor/` resolution, and `formula vendor check|list|hash|remove`) landed on 2026-12-11; steps 4 to 6 remain.** It replaces "The sources that a project does not own" of [modules.md](modules.md), `--pins` and `formula pins`.
+Status: **Decided on 2026-12-10 (the owner approved the design in a session). Steps 1 to 5 (`std:encoding/lex`, `std:hash/tree`, `std:vendor`, `std:net/git`, `std:vendor/fetch`, `formula vendor add|update|sync|check|list|hash|remove`, and `BASE_CONTRACT` / `library/base_contract.fm`) landed on 2026-12-11; step 6 (Modus migration) remains in modus.** It replaces "The sources that a project does not own" of [modules.md](modules.md), `--pins` and `formula pins`.
 
 ## Purpose
 
@@ -152,8 +152,8 @@ Each step is one landing, with its tests and the full suite.
 1. `std:encoding/lex` and `std:hash/tree`; the compiler reads `pins.lex` through them, and `src/checker/pins.fm` goes. Done on 2026-12-11 (`library/encoding/lex/lex.fm`, `library/hash/tree/tree.fm`, `library/vendor/pins.fm`).
 2. The root of a project, the resolution of collections through `vendor/`; `--pins`, `workspace_set_pins` and `discover_build_fm_collections` go. Done on 2026-12-11 (`library/vendor/project.fm`, `src/checker/loader.fm`, `src/checker/warnings.fm`).
 3. `formula vendor check`, `list`, `hash` and `remove`; `formula pins` goes; the hook runs `check`. Done on 2026-12-11 (`library/vendor/commands.fm`, `src/commands/vendor.fm`).
-4. `std:net/git`, `formula vendor add`, `update` and `sync`.
-5. `std` as an input, with `BASE_CONTRACT` and `base_contract.fm`.
+4. `std:net/git`, `formula vendor add`, `update` and `sync`. Done on 2026-12-11 (`library/net/git/git.fm`, `library/vendor/fetch/fetch.fm`, `src/commands/vendor.fm`).
+5. `std` as an input, with `BASE_CONTRACT` and `base_contract.fm`. Done on 2026-12-11 (`library/base_contract.fm`, `base:runtime.BASE_CONTRACT`, `src/checker/loader.fm`).
 6. Modus vendors `std` and builds its modules with `std:binary/modus` (step 5 of [../infrastructure/backends.md](../infrastructure/backends.md), landing 7), in place of its own writer.
 
 ## The test that breaks this design
