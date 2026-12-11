@@ -1,0 +1,3 @@
+type: Added
+
+**Direct Modus kernel-ring bindings in the standard library.** Implemented direct `%gs:0` `Thread_Record`, read-only `Time_Record`, `Context` handle and seed lookup (`CONTEXT_LOG = 14`, `CONTEXT_BUDGET = 15`, `CONTEXT_VALUE_SEED = 9`), and per-thread kernel-ring `kernel_call` in `std:sys/modus` (fixing `kernel_enter` to pass the wait deadline in `rdi`), and wired `std:os`, `std:format` (`print`, `println`, `eprint`, `eprintln`, `temp`), `std:log` (`console_logger`), `std:crypto` (ChaCha20 CSPRNG seeded from `Context.values[9..12]`), `std:temporal`, `std:sync` (futex-backed `Mutex`, `Cond`, `Sema`), `std:threads` (`thread_spawn`, `thread_join`, `sleep`, `yield`), and `std:sys/failure` directly to Modus with zero runtime hooks.

@@ -60,6 +60,7 @@ Ssh_Channel :: struct {
 	eof_sent:           bool,
 	close_received:     bool,
 	close_sent:         bool,
+	out_of_memory:      bool,
 	request_pending:    bool,
 	request_ok:         bool,
 	rx_buf:             collections.Array(u8),
@@ -243,36 +244,45 @@ user_default_name :: proc(allocator: Allocator) -> string {
 }
 
 @(private)
-expand_tilde_path :: proc(path: string, allocator: Allocator) -> string {
+expand_tilde_path :: proc(path: string, allocator: Allocator) -> (expanded: string, ok: bool) {
 	if len(path) >= 2 && path[0] == '~' && (path[1] == '/' || path[1] == '\\') {
 		home := user_home_dir(allocator)
 		if len(home) > 0 {
-			joined, _ := strings.concatenate([]string{home, path[1:]}, allocator)
-			return joined
+			joined, concat_error := strings.concatenate([]string{home, path[1:]}, allocator)
+			if concat_error != .None do return "", false
+			return joined, true
 		}
 	}
-	return path
+	return path, true
 }
 
-@(private)
+// Verifies `server_pub` against `known_hosts_path` (or `~/.ssh/known_hosts` when empty) according to `policy`.
+// Appends new host keys under `.Trust_On_First_Use` and fails closed on missing home directory, I/O errors, or OOM.
 verify_host_key :: proc(
 	host:             string,
 	port:             u16,
 	server_pub:       ed25519.Public_Key,
 	policy:           Host_Key_Policy,
 	known_hosts_path: string,
+	allocator:        Allocator = context.temp_allocator,
 ) -> Error {
 	if policy == .Insecure_Accept do return .None
 
 	kh_path := known_hosts_path
 	if len(kh_path) == 0 {
-		home := user_home_dir(context.temp_allocator)
-		if len(home) == 0 do return policy == .Strict ? .Host_Key_Unknown : .None
+		home := user_home_dir(allocator)
+		if len(home) == 0 do return .Host_Key_Unknown
 		sep := target.OS == .Windows ? "\\" : "/"
-		kh_path, _ = strings.concatenate([]string{home, sep, ".ssh", sep, "known_hosts"}, context.temp_allocator)
+		joined, concat_error := strings.concatenate([]string{home, sep, ".ssh", sep, "known_hosts"}, allocator)
+		if concat_error != .None do return .Out_Of_Memory
+		kh_path = joined
 	}
 
-	kh_bytes, read_err := os.read_entire_file(kh_path, context.temp_allocator)
+	kh_bytes, read_err := os.read_entire_file(kh_path, allocator)
+	if read_err != .None && read_err != .Not_Found {
+		if read_err == .Out_Of_Memory do return .Out_Of_Memory
+		return .Io_Error
+	}
 	if read_err == .None && len(kh_bytes) > 0 {
 		res := known_hosts_check(transmute(string)kh_bytes, host, port, server_pub)
 		if res == .Match do return .None
@@ -284,19 +294,20 @@ verify_host_key :: proc(
 	// Trust_On_First_Use: append new host key entry to known_hosts.
 	line_buf: [512]u8
 	line, lok := format_known_host_line(line_buf[:], host, port, server_pub)
-	if lok {
-		// Ensure ~/.ssh directory exists and append entry.
-		if slash := strings.last_index_any(kh_path, "/\\"); slash > 0 {
-			_ = os.make_directory_all(kh_path[:slash])
-		}
-		if read_err == .None && len(kh_bytes) > 0 {
-			need_nl := kh_bytes[len(kh_bytes) - 1] != '\n'
-			parts := need_nl ? []string{transmute(string)kh_bytes, "\n", line} : []string{transmute(string)kh_bytes, line}
-			merged, _ := strings.concatenate(parts, context.temp_allocator)
-			_ = os.write_entire_file(kh_path, transmute([]u8)merged)
-		} else {
-			_ = os.write_entire_file(kh_path, transmute([]u8)line)
-		}
+	if !lok do return .Buffer_Too_Small
+	// Ensure ~/.ssh directory exists and append entry.
+	if slash := strings.last_index_any(kh_path, "/\\"); slash > 0 {
+		_ = os.make_directory_all(kh_path[:slash])
+	}
+	if read_err == .None && len(kh_bytes) > 0 {
+		need_nl := kh_bytes[len(kh_bytes) - 1] != '\n'
+		parts := need_nl ? []string{transmute(string)kh_bytes, "\n", line} : []string{transmute(string)kh_bytes, line}
+		// Reject OOM before writing so an existing known_hosts file is never truncated.
+		merged, merge_error := strings.concatenate(parts, allocator)
+		if merge_error != .None do return .Out_Of_Memory
+		if os.write_entire_file(kh_path, transmute([]u8)merged) != .None do return .Io_Error
+	} else {
+		if os.write_entire_file(kh_path, transmute([]u8)line) != .None do return .Io_Error
 	}
 	return .None
 }
@@ -437,8 +448,11 @@ ssh_connect :: proc(opts: Client_Options, allocator: Allocator = context.allocat
 		home := user_home_dir(context.temp_allocator)
 		if len(home) > 0 {
 			sep := target.OS == .Windows ? "\\" : "/"
-			cfg_path, _ := strings.concatenate([]string{home, sep, ".ssh", sep, "config"}, context.temp_allocator)
-			if cfg_bytes, rerr := os.read_entire_file(cfg_path, context.temp_allocator); rerr == .None && len(cfg_bytes) > 0 {
+			cfg_path, concat_error := strings.concatenate([]string{home, sep, ".ssh", sep, "config"}, context.temp_allocator)
+			if concat_error != .None do return nil, .Out_Of_Memory
+			cfg_bytes, rerr := os.read_entire_file(cfg_path, context.temp_allocator)
+			if rerr == .Out_Of_Memory do return nil, .Out_Of_Memory
+			if rerr == .None && len(cfg_bytes) > 0 {
 				cfg := parse_ssh_config(transmute(string)cfg_bytes, host)
 				if len(cfg.hostname) > 0 do host = cfg.hostname
 				if port == 0 && cfg.port != 0 do port = cfg.port
@@ -650,16 +664,22 @@ ssh_connect :: proc(opts: Client_Options, allocator: Allocator = context.allocat
 		}
 	}
 	if !authed {
-		key_path := expand_tilde_path(identity_file, context.temp_allocator)
+		key_path, expand_ok := expand_tilde_path(identity_file, context.temp_allocator)
+		if !expand_ok do return nil, .Out_Of_Memory
 		if len(key_path) == 0 {
 			home := user_home_dir(context.temp_allocator)
 			if len(home) > 0 {
 				sep := target.OS == .Windows ? "\\" : "/"
-				key_path, _ = strings.concatenate([]string{home, sep, ".ssh", sep, "id_ed25519"}, context.temp_allocator)
+				joined_key_path, concat_error := strings.concatenate([]string{home, sep, ".ssh", sep, "id_ed25519"}, context.temp_allocator)
+				if concat_error != .None do return nil, .Out_Of_Memory
+				key_path = joined_key_path
 			}
 		}
 		if len(key_path) > 0 {
-			if kbytes, kerr := os.read_entire_file(key_path, context.temp_allocator); kerr == .None && len(kbytes) > 0 {
+			kbytes, kerr := os.read_entire_file(key_path, context.temp_allocator)
+			if kerr == .Out_Of_Memory do return nil, .Out_Of_Memory
+			if kerr == .None && len(kbytes) > 0 {
+				defer crypto.wipe(kbytes)
 				kp, perr := parse_openssh_ed25519_private_key(transmute(string)kbytes)
 				defer ed25519_keypair_wipe(&kp)
 				if perr == .None {
@@ -787,8 +807,12 @@ ssh_reader_loop :: proc(c: ^Ssh_Client, rx_pay: []u8, rx_wire: []u8) {
 			if !ok1 || !ok2 do continue
 			if ch := ssh_find_channel(c, rec_id); ch != nil {
 				sync.mutex_lock(&ch.mu)
-				if len(data) > 0 {
-					_ = collections.append_slice(&ch.rx_buf, data, c.location)
+				if len(data) > 0 && !ch.out_of_memory {
+					if append_error := collections.append_slice(&ch.rx_buf, data, c.location); append_error != .None {
+						ch.out_of_memory = true
+						ch.close_received = true
+						ch.open_state = .Failed
+					}
 				}
 				sync.cond_broadcast(&ch.cv)
 				sync.mutex_unlock(&ch.mu)
@@ -1013,8 +1037,12 @@ ssh_channel_exec :: proc(ch: ^Ssh_Channel, command: string) -> Error {
 ssh_channel_read :: proc(ch: ^Ssh_Channel, buf: []u8) -> (count: int, err: Error) {
 	if ch == nil || len(buf) == 0 do return 0, .Invalid_Argument
 	sync.mutex_lock(&ch.mu)
-	for ch.rx_head >= ch.rx_buf.count && !ch.eof_received && !ch.close_received && !ch.client.closed.load(.Acquire) {
+	for ch.rx_head >= ch.rx_buf.count && !ch.out_of_memory && !ch.eof_received && !ch.close_received && !ch.client.closed.load(.Acquire) {
 		sync.cond_wait(&ch.cv, &ch.mu)
+	}
+	if ch.out_of_memory {
+		sync.mutex_unlock(&ch.mu)
+		return 0, .Out_Of_Memory
 	}
 	avail := ch.rx_buf.count - ch.rx_head
 	if avail <= 0 {
