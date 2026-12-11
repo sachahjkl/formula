@@ -462,6 +462,15 @@ infer_const_leaf_type :: proc(p: ^Program, file_index: File_Id, node: u32) -> Ty
 				et := resolve_type_symbol(p, sym)
 				ensure_type_layout(p, et)
 				if p.types[et].kind == .Enum do return et
+			} else if sym != 0 && p.symbols[sym].kind == .Const {
+				if !p.symbols[sym].const_evaluated && !p.symbols[sym].const_busy do _, _ = eval_const_symbol(p, sym)
+				s := &p.symbols[sym]
+				if s.const_ct_id != 0 && s.type_id != TYPE_INVALID {
+					st := type_unwrap_distinct(p, s.type_id)
+					if p.types[st].kind == .Struct {
+						if fid, found := lookup_struct_field(p, st, member); found do return p.fields[fid].type_id
+					}
+				}
 			}
 			// A primitive enumeration: `Atomic_Memory_Order.Release`.
 			if sym == 0 {
@@ -713,6 +722,10 @@ eval_const_string :: proc(p: ^Program, file_index: File_Id, node: u32) -> (value
 const_expr_enum_type :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_Id {
 	if node == parser.NO_NODE do return TYPE_INVALID
 	f := &p.files[file_index]
+	if int(node) < len(f.node_types) && f.node_types[node] != TYPE_INVALID {
+		ut := type_unwrap_distinct(p, f.node_types[node])
+		if p.types[ut].kind == .Enum do return ut
+	}
 	n := f.ast.nodes[node]
 	if n.kind == .Expr_Ident {
 		iname := node_tok_text(p, file_index, n.token)
@@ -1219,7 +1232,10 @@ eval_const_int_known :: proc(p: ^Program, file_index: File_Id, node: u32) -> (kn
 	nsym := f.node_symbols[node]
 	if node_sym_is_ct(nsym) {
 		cv := p.ct_values[nsym - CT_SYMBOL_BASE]
-		if cv.kind == .Int do return Constant_Int{value = cv.int_val, ok = true, type_id = cv.type_id}, true
+		if cv.kind == .Int {
+			wide := cv.type_id == TYPE_UNTYPED_INT || (cv.type_id != TYPE_INVALID && p.types[type_unwrap_distinct(p, cv.type_id)].size == 16)
+			return Constant_Int{value = cv.int_val, high = cv.int_hi if wide else 0, wide = wide, ok = true, type_id = cv.type_id}, true
+		}
 	} else if node_sym_is_type(nsym) && f.ast.nodes[node].kind != .Expr_Call {
 		return Constant_Int{value = i64(u32(node_sym_type_id(nsym))), ok = true, type_id = TYPE_TYPEID}, true
 	}
@@ -1314,6 +1330,30 @@ eval_const_typed :: proc(p: ^Program, file_index: File_Id, node: u32, want_type:
 				break
 			}
 		}
+		// A conversion to a 128-bit integer (`u128(x)`, `i128(x)`, `cast(u128)x`) keeps both 64-bit halves.
+		if n.a != parser.NO_NODE && (n.kind == .Expr_Cast || (n.kind == .Expr_Call && n.b != parser.NO_NODE && f.ast.nodes[n.b].next == parser.NO_NODE)) {
+			conv_type := TYPE_INVALID
+			if n.kind == .Expr_Cast {
+				conv_type = resolve_type_node(p, file_index, n.a)
+			} else if callee := f.ast.nodes[n.a]; callee.kind == .Expr_Ident {
+				tok := f.ast.tokens[callee.token]
+				if tok.length == 4 {
+					cname := f.ast.source[tok.start:tok.start + 4]
+					if cname == "u128" || cname == "i128" {
+						if !(p.declares_builtin_type_name && call_names_declaration(p, f.module_index, file_index, cname)) {
+							conv_type = TYPE_U128 if cname[0] == 'u' else TYPE_I128
+						}
+					}
+				}
+			}
+			if constant_is_wide_int(p, conv_type) {
+				arg := eval_const_typed(p, file_index, n.b, true)
+				if arg.ok {
+					result = Constant_Int{value = arg.value, high = constant_wide_high(p, arg), wide = true, ok = true, type_id = conv_type}
+					break
+				}
+			}
+		}
 		value, ok := eval_const_int(p, file_index, node)
 		result = Constant_Int{value = value, ok = ok}
 		if !want_type do break
@@ -1360,8 +1400,10 @@ eval_const_name :: proc(p: ^Program, file_index: File_Id, node: u32) -> Constant
 	for index := int(p.local_const_count) - 1; index >= 0; index -= 1 {
 		if p.local_const_names[index] == name {
 			local := p.ct_values[p.local_const_ct_ids[index]]
-			// The value of `#run` keeps the high half of an untyped integer (metaprogramming.md).
-			if local.type_id == TYPE_UNTYPED_INT && local.kind == .Int do return constant_untyped(u64(local.int_val), local.int_hi)
+			// Keep the high half of untyped integers and 16-byte integer/set local constants.
+			if local.kind == .Int && (local.type_id == TYPE_UNTYPED_INT || (local.type_id != TYPE_INVALID && p.types[type_unwrap_distinct(p, local.type_id)].size == 16)) {
+				return Constant_Int{value = local.int_val, high = local.int_hi, wide = true, ok = true, type_id = local.type_id}
+			}
 			return Constant_Int{value = p.local_const_vals[index], ok = true, type_id = local.type_id}
 		}
 	}
@@ -1373,7 +1415,12 @@ eval_const_name :: proc(p: ^Program, file_index: File_Id, node: u32) -> Constant
 	sym := lookup_module_symbol_in_file(p, f.module_index, file_index, name)
 	if sym != 0 && p.symbols[sym].kind == .Const {
 		value, ok := eval_const_symbol(p, sym)
-		return Constant_Int{value = value, ok = ok, wide = p.symbols[sym].const_wide, high = p.symbols[sym].const_high, type_id = p.symbols[sym].type_id}
+		s := &p.symbols[sym]
+		if ok && !s.const_wide && s.const_ct_id != 0 && p.ct_values[s.const_ct_id].kind == .Int {
+			cv := p.ct_values[s.const_ct_id]
+			return Constant_Int{value = cv.int_val, high = cv.int_hi, wide = true, ok = true, type_id = s.type_id}
+		}
+		return Constant_Int{value = value, ok = ok, wide = s.const_wide, high = s.const_high, type_id = s.type_id}
 	}
 	if sym != 0 && p.symbols[sym].kind == .Type && !p.symbols[sym].is_polymorphic {
 		return Constant_Int{value = i64(resolve_type_symbol(p, sym)), ok = true, type_id = TYPE_TYPEID}
@@ -1606,6 +1653,24 @@ eval_const_int :: proc(p: ^Program, file_index: File_Id, node: u32) -> (value: i
 				ensure_type_layout(p, tid)
 				if p.types[tid].kind == .Enum {
 					return lookup_enum_member(p, tid, member)
+				}
+			}
+			// Field of a committed struct constant (`WIDTH_TABLE.overflow`, `LOC.line`).
+			if sym != 0 && p.symbols[sym].kind == .Const {
+				if !p.symbols[sym].const_evaluated && !p.symbols[sym].const_busy do _, _ = eval_const_symbol(p, sym)
+				s := &p.symbols[sym]
+				if s.const_ct_id != 0 && s.const_ct_id < p.ct_value_count && s.type_id != TYPE_INVALID {
+					st := type_unwrap_distinct(p, s.type_id)
+					cv := p.ct_values[s.const_ct_id]
+					if p.types[st].kind == .Struct && cv.kind == .Aggregate {
+						for fi in u32(0) ..< min(p.types[st].field_count, cv.elem_count) {
+							if p.fields[p.types[st].first_field + fi].name == member {
+								fv := p.ct_values[cv.first_elem + fi]
+								if fv.kind == .Int do return fv.int_val, true
+								break
+							}
+						}
+					}
 				}
 			}
 			// A member of a primitive enumeration: `Atomic_Memory_Order.Release`.
@@ -1988,12 +2053,12 @@ eval_const_int_unary :: proc(p: ^Program, file_index: File_Id, node: u32, operan
 	if tk == .Bang && (type_id == TYPE_INVALID || !type_is_boolean(p, type_id)) do type_id = TYPE_UNTYPED_BOOL
 	if !operand.ok do return Constant_Int{type_id = type_id}
 	v := operand.value
-	// An untyped integer is exact: `-0x8000000000000000` and `~0xFFFFFFFFFFFFFFFF` need the high half.
-	if type_id == TYPE_UNTYPED_INT && (tk == .Minus || tk == .Tilde) {
-		high := constant_high(operand)
-		if tk == .Tilde do return constant_untyped(~u64(v), ~high)
+	// Untyped integers and 128-bit integers need both 64-bit halves for unary `-` and `~`.
+	if (type_id == TYPE_UNTYPED_INT || constant_is_wide_int(p, type_id)) && (tk == .Minus || tk == .Tilde) {
+		high := constant_wide_high(p, operand)
+		if tk == .Tilde do return Constant_Int{value = i64(~u64(v)), high = ~high, wide = true, ok = true, type_id = type_id}
 		lo, hi := ct_u128_neg(u64(v), high)
-		return constant_untyped(lo, hi)
+		return Constant_Int{value = i64(lo), high = hi, wide = true, ok = true, type_id = type_id}
 	}
 	if tk == .Tilde && constant_is_wide_set(p, type_id) {
 		mask_low, mask_high := bit_set_valid_mask(p, type_id)
@@ -2023,24 +2088,53 @@ eval_const_int_unary :: proc(p: ^Program, file_index: File_Id, node: u32, operan
 // constant is exact"). `exact` is false for another pair or operator, which the 64-bit path reads, and for a division
 // by zero, whose error that path reports. The types of the operands are known even where the caller asks for none: a
 // literal and a name carry theirs, and this result carries its own.
+@(private = "file")
+constant_is_wide_int :: proc(p: ^Program, type_id: Type_Id) -> bool #no_bounds_check {
+	if type_id == TYPE_I128 || type_id == TYPE_U128 do return true
+	if type_id < TYPE_FIRST_USER do return false
+	info := &p.types[type_unwrap_distinct(p, type_id)]
+	return info.kind == .Int && info.size == 16
+}
+
+@(private = "file")
+constant_wide_high :: proc(p: ^Program, c: Constant_Int) -> u64 #no_bounds_check {
+	if c.wide do return c.high
+	if c.type_id != TYPE_UNTYPED_INT && c.type_id != TYPE_INVALID {
+		info := &p.types[type_unwrap_distinct(p, c.type_id)]
+		if info.kind == .Int && !info.is_signed do return 0
+	}
+	return ~u64(0) if c.value < 0 else 0
+}
+
 eval_const_untyped_binary :: proc(p: ^Program, file_index: File_Id, node: u32, tk: lexer.Token_Kind, left: Constant_Int, right: Constant_Int) -> (result: Constant_Int, exact: bool) {
-	if !left.ok || !right.ok || left.type_id != TYPE_UNTYPED_INT || right.type_id != TYPE_UNTYPED_INT do return {}, false
-	alo, ahi := u64(left.value), constant_high(left)
-	blo, bhi := u64(right.value), constant_high(right)
+	if !left.ok || !right.ok do return {}, false
+	untyped_pair := left.type_id == TYPE_UNTYPED_INT && right.type_id == TYPE_UNTYPED_INT
+	res_type := TYPE_UNTYPED_INT
+	signed := true
+	if !untyped_pair {
+		left_wide := constant_is_wide_int(p, left.type_id)
+		right_wide := constant_is_wide_int(p, right.type_id)
+		if !left_wide && !right_wide do return {}, false
+		wide_type := left.type_id if left_wide else right.type_id
+		res_type = const_binary_type(p, tk, left.type_id, right.type_id)
+		signed = p.types[type_unwrap_distinct(p, wide_type)].is_signed
+	}
+	alo, ahi := u64(left.value), constant_wide_high(p, left)
+	blo, bhi := u64(right.value), constant_wide_high(p, right)
 	#partial switch tk {
 	case .Plus:
 		lo, hi := ct_u128_add(alo, ahi, blo, bhi)
-		return constant_untyped(lo, hi), true
+		return Constant_Int{value = i64(lo), high = hi, wide = true, ok = true, type_id = res_type}, true
 	case .Minus:
 		lo, hi := ct_u128_sub(alo, ahi, blo, bhi)
-		return constant_untyped(lo, hi), true
+		return Constant_Int{value = i64(lo), high = hi, wide = true, ok = true, type_id = res_type}, true
 	case .Star:
 		lo, hi := ct_u128_mul(alo, ahi, blo, bhi)
-		return constant_untyped(lo, hi), true
+		return Constant_Int{value = i64(lo), high = hi, wide = true, ok = true, type_id = res_type}, true
 	case .Slash, .Percent, .Percent_Percent:
 		if blo == 0 && bhi == 0 do return {}, false
-		negative_left := (ahi >> 63) != 0
-		negative_right := (bhi >> 63) != 0
+		negative_left := signed && (ahi >> 63) != 0
+		negative_right := signed && (bhi >> 63) != 0
 		ulo, uhi := alo, ahi
 		if negative_left do ulo, uhi = ct_u128_neg(alo, ahi)
 		vlo, vhi := blo, bhi
@@ -2048,36 +2142,36 @@ eval_const_untyped_binary :: proc(p: ^Program, file_index: File_Id, node: u32, t
 		qlo, qhi, rlo, rhi := ct_u128_divmod(ulo, uhi, vlo, vhi)
 		if tk == .Slash {
 			if negative_left != negative_right do qlo, qhi = ct_u128_neg(qlo, qhi)
-			return constant_untyped(qlo, qhi), true
+			return Constant_Int{value = i64(qlo), high = qhi, wide = true, ok = true, type_id = res_type}, true
 		}
 		if negative_left do rlo, rhi = ct_u128_neg(rlo, rhi)
 		if tk == .Percent_Percent && (rlo != 0 || rhi != 0) && negative_left != negative_right do rlo, rhi = ct_u128_add(rlo, rhi, blo, bhi)
-		return constant_untyped(rlo, rhi), true
+		return Constant_Int{value = i64(rlo), high = rhi, wide = true, ok = true, type_id = res_type}, true
 	case .Ampersand:
-		return constant_untyped(alo & blo, ahi & bhi), true
+		return Constant_Int{value = i64(alo & blo), high = ahi & bhi, wide = true, ok = true, type_id = res_type}, true
 	case .Pipe:
-		return constant_untyped(alo | blo, ahi | bhi), true
+		return Constant_Int{value = i64(alo | blo), high = ahi | bhi, wide = true, ok = true, type_id = res_type}, true
 	case .Tilde:
-		return constant_untyped(alo ~ blo, ahi ~ bhi), true
+		return Constant_Int{value = i64(alo ~ blo), high = ahi ~ bhi, wide = true, ok = true, type_id = res_type}, true
 	case .Ampersand_Tilde:
-		return constant_untyped(alo &~ blo, ahi &~ bhi), true
+		return Constant_Int{value = i64(alo &~ blo), high = ahi &~ bhi, wide = true, ok = true, type_id = res_type}, true
 	case .Shift_Left, .Shift_Right:
-		// A negative count is no shift the check passes; a count past 127 leaves the sign.
+		// A negative count is no shift the check passes; a count past 127 leaves the sign (or 0 for unsigned).
 		if (bhi >> 63) != 0 do return {}, false
 		count := blo if bhi == 0 && blo < 128 else 128
 		if tk == .Shift_Left {
-			if count >= 128 do return constant_untyped(0, 0), true
+			if count >= 128 do return Constant_Int{value = 0, high = 0, wide = true, ok = true, type_id = res_type}, true
 			lo, hi := ct_u128_shl(alo, ahi, count)
-			return constant_untyped(lo, hi), true
+			return Constant_Int{value = i64(lo), high = hi, wide = true, ok = true, type_id = res_type}, true
 		}
 		if count >= 128 {
-			sign := ~u64(0) if (ahi >> 63) != 0 else 0
-			return constant_untyped(sign, sign), true
+			sign := ~u64(0) if (signed && (ahi >> 63) != 0) else 0
+			return Constant_Int{value = i64(sign), high = sign, wide = true, ok = true, type_id = res_type}, true
 		}
-		lo, hi := ct_u128_shr(alo, ahi, count, true)
-		return constant_untyped(lo, hi), true
+		lo, hi := ct_u128_shr(alo, ahi, count, signed)
+		return Constant_Int{value = i64(lo), high = hi, wide = true, ok = true, type_id = res_type}, true
 	case .Equal_Equal, .Bang_Equal, .Less, .Less_Equal, .Greater, .Greater_Equal:
-		order := ct_u128_cmp(alo, ahi, blo, bhi, true)
+		order := ct_u128_cmp(alo, ahi, blo, bhi, signed)
 		holds := false
 		#partial switch tk {
 		case .Equal_Equal: holds = order == 0
@@ -2944,6 +3038,14 @@ check_const_initializer :: proc(p: ^Program, owner: u32, fi: File_Id, node: u32)
 					const_value_call_error(p, owner, fi, n.token, callee)
 					break
 				}
+				if n.a != parser.NO_NODE {
+					ck := f.ast.nodes[n.a].kind
+					if ck != .Expr_Ident && ck != .Expr_Selector && ck != .Expr_Call && !(ck >= .Type_Named && ck <= .Type_Of) {
+						program_error_named(p, fi, error_place_node(current), "the value of the constant ", p.symbols[owner].name, " is not a constant")
+						if owner != 0 && owner < p.symbol_count do p.symbols[owner].type_id = TYPE_INVALID
+						break
+					}
+				}
 			}
 			// A name that a builtin takes can be a field or a type, which no lookup of a value finds
 			// (`offset_of(op.Log_Record, text)` of modus): the walk skips each argument of a builtin that is a name.
@@ -3398,24 +3500,46 @@ eval_const_bit_field_compound :: proc(p: ^Program, file_index: File_Id, node: u3
 // bytes), which the interpreter of the AST evaluates. A local constant took the interpreter of the AST for each value until 2026-12-11
 // (6,079 of the 7,876 evaluations of `tests/`, src/md/infrastructure/one_ir.md, sub-step 5), which gave `len("abc")`
 // the type `int` in a body and an untyped integer at the level of the module.
-constant_value_fold :: proc(p: ^Program, file_index: File_Id, node: u32, expected: Type_Id) -> (value: Ct_Value, ok: bool) {
+constant_value_fold :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expected: Type_Id, depth: u32 = 0) -> (value: Ct_Value, ok: bool) {
+	p := ev.program
+	if node == parser.NO_NODE || depth >= parser.EXPRESSION_NEST_LIMIT do return {}, false
+	f := &p.files[file_index]
+	n := f.ast.nodes[node]
+	// Fast path for non-scalar shapes (compound literals, nil, unions, aggregate selects/indexes) so `eval_const_typed`
+	// does not do wasted work on `[?]u8{...}` or `Struct{...}`.
+	if n.kind == .Expr_Compound || n.kind == .Expr_Nil || (expected != TYPE_INVALID && p.types[type_unwrap_distinct(p, expected)].kind == .Union) {
+		if agg, agg_ok := constant_aggregate_fold(ev, file_index, node, expected, depth); agg_ok do return agg, true
+		if ev.had_error do return {}, false
+	}
+	saved_enum := p.current_enum_type
+	if expected != TYPE_INVALID {
+		expected_unwrapped := type_unwrap_distinct(p, expected)
+		if p.types[expected_unwrapped].kind == .Enum do p.current_enum_type = expected_unwrapped
+	}
+	defer p.current_enum_type = saved_enum
 	folded := eval_const_typed(p, file_index, node, true)
 	target := expected
 	if target == TYPE_INVALID {
 		target = infer_const_explicit_type(p, file_index, node)
 		if target == TYPE_INVALID && !folded.ok {
-			float_value, is_float := eval_const_float(p, file_index, node)
-			if !is_float do return {}, false
-			return Ct_Value{kind = .Float, type_id = TYPE_UNTYPED_FLOAT, float_val = float_value}, true
+			if float_value, is_float := eval_const_float(p, file_index, node); is_float {
+				return Ct_Value{kind = .Float, type_id = TYPE_UNTYPED_FLOAT, float_val = float_value}, true
+			}
+			return constant_aggregate_fold(ev, file_index, node, expected, depth)
 		}
 		if target == TYPE_INVALID do target = TYPE_UNTYPED_INT
 		// `!` and `~` of an untyped boolean give `bool` where no place gives a type (`check_unary_enter`).
-		if target == TYPE_UNTYPED_BOOL && p.files[file_index].ast.nodes[node].kind == .Expr_Unary do target = TYPE_BOOL
+		if target == TYPE_UNTYPED_BOOL && n.kind == .Expr_Unary do target = TYPE_BOOL
 	}
 	info := p.types[type_unwrap_distinct(p, target)]
 	#partial switch info.kind {
 	case .Int, .Untyped_Int, .Enum, .Bool, .Untyped_Bool:
-		if !folded.ok || info.size > 8 do return {}, false
+		if !folded.ok do return constant_aggregate_fold(ev, file_index, node, expected, depth)
+		if info.size == 16 {
+			high := folded.high if folded.wide else (~u64(0) if folded.value < 0 else u64(0))
+			return Ct_Value{kind = .Int, type_id = target, int_val = folded.value, int_hi = high}, true
+		}
+		if info.size > 8 do return {}, false
 		value = Ct_Value{kind = .Int, type_id = target, int_val = folded.value}
 		if info.kind == .Int || info.kind == .Enum do value.int_val = truncate_const(p, target, folded.value)
 		// The high half of an untyped integer is its sign when it fits in 64 bits, as the interpreter keeps it.
@@ -3424,19 +3548,307 @@ constant_value_fold :: proc(p: ^Program, file_index: File_Id, node: u32, expecte
 		return value, true
 	case .Float, .Untyped_Float:
 		float_value, is_float := eval_const_float(p, file_index, node)
-		if !is_float do return {}, false
+		if !is_float do return constant_aggregate_fold(ev, file_index, node, expected, depth)
 		if info.size == 4 do float_value = f64(f32(float_value))
 		return Ct_Value{kind = .Float, type_id = target, float_val = float_value}, true
 	case .Bit_Set:
-		// A set of 16 bytes holds two words, which a value of the interpreter keeps as an aggregate.
+		if info.size == 16 {
+			if !folded.ok do return {}, false
+			return Ct_Value{kind = .Int, type_id = target, int_val = folded.value, int_hi = folded.high if folded.wide else 0}, true
+		}
 		if info.size > 8 do return {}, false
 		set_value, is_set := eval_const_int(p, file_index, node)
 		if !is_set do return {}, false
 		return Ct_Value{kind = .Int, type_id = target, int_val = set_value}, true
-	case .String, .Untyped_String:
+	case .String, .Untyped_String, .Cstring:
 		text, is_text := eval_const_string(p, file_index, node)
-		if !is_text do return {}, false
+		if !is_text do return constant_aggregate_fold(ev, file_index, node, expected, depth)
 		return Ct_Value{kind = .String, type_id = target, str_val = text}, true
+	}
+	return constant_aggregate_fold(ev, file_index, node, expected, depth)
+}
+
+// Wraps a folded variant value into `union_type` when `union_type` is a union, or returns `val` unchanged.
+@(private = "file")
+constant_wrap_union :: proc(ev: ^Ct_Eval, file_index: File_Id, token: u32, val: Ct_Value, union_type: Type_Id) -> (result: Ct_Value, ok: bool) {
+	p := ev.program
+	if union_type == TYPE_INVALID do return val, true
+	ut := type_unwrap_distinct(p, union_type)
+	if p.types[ut].kind != .Union do return val, true
+	if val.type_id != TYPE_INVALID && type_unwrap_distinct(p, val.type_id) == ut do return val, true
+	if val.kind == .Int && val.type_id == TYPE_NIL && !p.types[ut].is_no_nil {
+		return Ct_Value{kind = .Int, type_id = union_type, int_val = 0}, true
+	}
+	variant, variant_type, found := union_find_variant(p, ut, val.type_id)
+	if !found do return {}, false
+	payload := val
+	if payload.type_id != variant_type {
+		payload = ct_coerce(ev, payload, variant_type, file_index, token)
+		if ev.had_error do return {}, false
+	}
+	slot := ct_pool_alloc(ev, 1, file_index, token)
+	if ev.had_error do return {}, false
+	ev.pool[slot] = payload
+	return Ct_Value{kind = .Aggregate, type_id = union_type, first_elem = slot, elem_count = 1, int_val = i64(variant + 1)}, true
+}
+
+// Folds constant aggregates (arrays, structs, slices, `#simd`), unions, `nil`, procedure names, and field/index reads
+// of constant aggregates without entering the AST expression interpreter (`src/md/infrastructure/one_ir.md`, step 5).
+@(private = "file")
+constant_aggregate_fold :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expected: Type_Id, depth: u32 = 0) -> (value: Ct_Value, ok: bool) {
+	p := ev.program
+	if node == parser.NO_NODE || depth >= parser.EXPRESSION_NEST_LIMIT do return {}, false
+	next_depth := depth + 1
+	f := &p.files[file_index]
+	n := f.ast.nodes[node]
+	expected_is_union := expected != TYPE_INVALID && p.types[type_unwrap_distinct(p, expected)].kind == .Union
+
+	if n.kind == .Expr_Nil {
+		if expected == TYPE_INVALID do return Ct_Value{kind = .Int, type_id = TYPE_NIL, int_val = 0}, true
+		info := p.types[type_unwrap_distinct(p, expected)]
+		#partial switch info.kind {
+		case .Pointer, .Rawptr, .Cstring, .Proc, .Slice, .Rel_Pointer, .Rel_Slice, .Closure:
+			return Ct_Value{kind = .Int, type_id = expected, int_val = 0}, true
+		case .Union:
+			if !info.is_no_nil do return Ct_Value{kind = .Int, type_id = expected, int_val = 0}, true
+		}
+		return {}, false
+	}
+
+	if n.kind == .Expr_Ternary {
+		cond, cok := eval_const_int(p, file_index, n.a)
+		if !cok do return {}, false
+		return constant_value_fold(ev, file_index, n.b if cond != 0 else n.c, expected, next_depth)
+	}
+
+	if n.kind == .Expr_Ident {
+		name := node_tok_text(p, file_index, n.token)
+		// Local constant in scope.
+		for index := int(p.local_const_count) - 1; index >= 0; index -= 1 {
+			if p.local_const_names[index] == name {
+				cid := p.local_const_ct_ids[index]
+				if cid != 0 && cid < p.ct_value_count {
+					loaded := ct_load_committed(ev, cid, file_index, n.token)
+					if ev.had_error do return {}, false
+					return constant_wrap_union(ev, file_index, n.token, loaded, expected)
+				}
+				return {}, false
+			}
+		}
+		sym := lookup_module_symbol_in_file(p, f.module_index, file_index, name)
+		if sym != 0 {
+			s := &p.symbols[sym]
+			if s.kind == .Const {
+				if !s.const_evaluated do _, _ = eval_const_symbol(p, sym)
+				s = &p.symbols[sym]
+				if s.const_ct_id != 0 && s.const_ct_id < p.ct_value_count {
+					loaded := ct_load_committed(ev, s.const_ct_id, file_index, n.token)
+					if ev.had_error do return {}, false
+					return constant_wrap_union(ev, file_index, n.token, loaded, expected)
+				}
+				if s.const_evaluated && s.const_is_string {
+					return constant_wrap_union(ev, file_index, n.token, Ct_Value{kind = .String, type_id = s.type_id, str_val = s.const_string}, expected)
+				}
+			} else if s.kind == .Proc && !s.is_polymorphic && !s.is_expand && s.alias_target == 0 {
+				return constant_wrap_union(ev, file_index, n.token, Ct_Value{kind = .Int, type_id = s.type_id, int_val = i64(sym)}, expected)
+			}
+		}
+		return {}, false
+	}
+
+	if n.kind == .Expr_Selector && n.a != parser.NO_NODE {
+		base, base_ok := constant_value_fold(ev, file_index, n.a, TYPE_INVALID, next_depth)
+		if base_ok && base.kind == .Aggregate && base.type_id != TYPE_INVALID {
+			bt := type_unwrap_distinct(p, base.type_id)
+			binfo := &p.types[bt]
+			if binfo.kind == .Struct {
+				fname := node_tok_text(p, file_index, n.token)
+				for fi in u32(0) ..< min(binfo.field_count, base.elem_count) {
+					if p.fields[binfo.first_field + fi].name == fname {
+						return constant_wrap_union(ev, file_index, n.token, ev.pool[base.first_elem + fi], expected)
+					}
+				}
+			}
+		}
+		return {}, false
+	}
+
+	if n.kind == .Expr_Index && n.a != parser.NO_NODE && n.b != parser.NO_NODE {
+		base, base_ok := constant_value_fold(ev, file_index, n.a, TYPE_INVALID, next_depth)
+		idx, idx_ok := eval_const_int(p, file_index, n.b)
+		if base_ok && idx_ok && base.kind == .Aggregate && idx >= 0 && u32(idx) < base.elem_count {
+			return constant_wrap_union(ev, file_index, n.token, ev.pool[base.first_elem + u32(idx)], expected)
+		}
+		return {}, false
+	}
+
+	if n.kind == .Expr_Run && n.a != parser.NO_NODE && run_on_ir != nil {
+		if check_run_operand(p, file_index, n.a, expected, nil) {
+			rval, outcome := ct_run_on_ir(ev, file_index, n.a)
+			if outcome == .Done do return constant_wrap_union(ev, file_index, n.token, rval, expected)
+		}
+		return {}, false
+	}
+
+	if n.kind == .Expr_Call && n.a != parser.NO_NODE && n.b != parser.NO_NODE && f.ast.nodes[n.b].next == parser.NO_NODE {
+		// Explicit conversion `Mixed(2.5)`, `Color(BLUE)`, `Maybe(int)(5)` to a union or record type.
+		callee := f.ast.nodes[n.a]
+		conv_type := TYPE_INVALID
+		if callee.kind == .Expr_Ident {
+			cname := node_tok_text(p, file_index, callee.token)
+			tsym := lookup_module_symbol_in_file(p, f.module_index, file_index, cname)
+			if tsym != 0 && p.symbols[tsym].kind == .Type && !p.symbols[tsym].is_polymorphic {
+				conv_type = resolve_type_symbol(p, tsym)
+			}
+		} else if callee.kind == .Expr_Call && callee.a != parser.NO_NODE && f.ast.nodes[callee.a].kind == .Expr_Ident {
+			cname := node_tok_text(p, file_index, f.ast.nodes[callee.a].token)
+			tsym := lookup_module_symbol_in_file(p, f.module_index, file_index, cname)
+			if tsym != 0 && p.symbols[tsym].kind == .Type && p.symbols[tsym].is_polymorphic {
+				conv_type = resolve_type_node(p, file_index, n.a)
+			}
+		}
+		if conv_type != TYPE_INVALID {
+			ct_kind := p.types[type_unwrap_distinct(p, conv_type)].kind
+			if ct_kind == .Union || ct_kind == .Struct || ct_kind == .Array || ct_kind == .Slice {
+				folded, fok := constant_value_fold(ev, file_index, n.b, conv_type, next_depth)
+				if fok do return constant_wrap_union(ev, file_index, n.token, folded, expected)
+			}
+		}
+		return {}, false
+	}
+
+	if expected_is_union && n.kind != .Expr_Compound {
+		// Scalar/string/float literal or expression assigned to a union constant (`MIXED_INT : Mixed : 5`, `SHAPE : Shape : 2.5`).
+		inner, iok := constant_value_fold(ev, file_index, node, TYPE_INVALID, next_depth)
+		if iok do return constant_wrap_union(ev, file_index, n.token, inner, expected)
+		return {}, false
+	}
+
+	if n.kind == .Expr_Compound {
+		target := expected
+		if n.a != parser.NO_NODE {
+			target = resolve_compound_const_type(p, file_index, node)
+		}
+		if target == TYPE_INVALID do return {}, false
+		ensure_type_layout(p, target)
+		ut := type_unwrap_distinct(p, target)
+		t := &p.types[ut]
+		if t.kind == .Union {
+			if n.b == parser.NO_NODE && !t.is_no_nil {
+				return Ct_Value{kind = .Int, type_id = target, int_val = 0}, true
+			}
+			return {}, false
+		}
+		if t.kind == .Array || t.kind == .Simd {
+			if t.is_soa || t.array_length > 65536 do return {}, false
+			first := ct_pool_alloc(ev, t.array_length, file_index, n.token)
+			if ev.had_error do return {}, false
+			for i in u32(0) ..< t.array_length {
+				ev.pool[first + i] = ct_zero_value(ev, t.element_type, file_index, n.token)
+				if ev.had_error do return {}, false
+			}
+			next_idx := u32(0)
+			for cur := n.b; cur != parser.NO_NODE; cur = f.ast.nodes[cur].next {
+				en := f.ast.nodes[cur]
+				elem_idx := next_idx
+				val_node := cur
+				if en.kind == .Field_Init {
+					if en.a == parser.NO_NODE || en.b == parser.NO_NODE do return {}, false
+					saved_e := p.current_enum_type
+					if t.index_enum != TYPE_INVALID do p.current_enum_type = type_unwrap_distinct(p, t.index_enum)
+					kv, kok := eval_const_int(p, file_index, en.a)
+					p.current_enum_type = saved_e
+					if !kok || kv < 0 do return {}, false
+					elem_idx = u32(kv)
+					val_node = en.b
+				}
+				if elem_idx >= t.array_length do return {}, false
+				ev_elem, eok := constant_value_fold(ev, file_index, val_node, t.element_type, next_depth)
+				if !eok do return {}, false
+				ev.pool[first + elem_idx] = ev_elem
+				next_idx = elem_idx + 1
+			}
+			res := Ct_Value{kind = .Aggregate, type_id = target, first_elem = first, elem_count = t.array_length}
+			return constant_wrap_union(ev, file_index, n.token, res, expected)
+		}
+		if t.kind == .Struct {
+			if t.is_soa do return {}, false
+			first := ct_pool_alloc(ev, t.field_count, file_index, n.token)
+			if ev.had_error do return {}, false
+			for fi in u32(0) ..< t.field_count {
+				fld := &p.fields[t.first_field + fi]
+				if fld.has_default && fld.default_node != parser.NO_NODE {
+					dv, dok := constant_value_fold(ev, fld.default_file, fld.default_node, fld.type_id, next_depth)
+					if !dok do return {}, false
+					ev.pool[first + fi] = dv
+				} else {
+					ev.pool[first + fi] = ct_zero_value(ev, fld.type_id, file_index, n.token)
+					if ev.had_error do return {}, false
+				}
+			}
+			pos_idx := u32(0)
+			for cur := n.b; cur != parser.NO_NODE; cur = f.ast.nodes[cur].next {
+				en := f.ast.nodes[cur]
+				fi := pos_idx
+				val_node := cur
+				if en.kind == .Field_Init {
+					fname := node_tok_text(p, file_index, en.token)
+					found_f := false
+					for k in u32(0) ..< t.field_count {
+						if p.fields[t.first_field + k].name == fname {
+							fi = k
+							found_f = true
+							break
+						}
+					}
+					if !found_f do return {}, false
+					val_node = en.a
+				} else {
+					pos_idx += 1
+				}
+				if fi >= t.field_count do return {}, false
+				fv, fok := constant_value_fold(ev, file_index, val_node, p.fields[t.first_field + fi].type_id, next_depth)
+				if !fok do return {}, false
+				ev.pool[first + fi] = fv
+			}
+			res := Ct_Value{kind = .Aggregate, type_id = target, first_elem = first, elem_count = t.field_count}
+			return constant_wrap_union(ev, file_index, n.token, res, expected)
+		}
+		if t.kind == .Slice && !t.is_soa {
+			count := u32(0)
+			for cur := n.b; cur != parser.NO_NODE; cur = f.ast.nodes[cur].next {
+				if f.ast.nodes[cur].kind == .Field_Init do return {}, false
+				count += 1
+			}
+			if count == 0 {
+				if type_unwrap_distinct(p, t.element_type) == TYPE_U8 {
+					return constant_wrap_union(ev, file_index, n.token, Ct_Value{kind = .Bytes, type_id = target}, expected)
+				}
+				return constant_wrap_union(ev, file_index, n.token, Ct_Value{kind = .Aggregate, type_id = target}, expected)
+			}
+			if type_unwrap_distinct(p, t.element_type) == TYPE_U8 {
+				buf, bok := memory.arena_allocate_bytes_uninitialized(p.arena, int(count), 1)
+				if !bok do return {}, false
+				idx := 0
+				for cur := n.b; cur != parser.NO_NODE; cur = f.ast.nodes[cur].next {
+					ev_elem, eok := constant_value_fold(ev, file_index, cur, TYPE_U8, next_depth)
+					if !eok || ev_elem.kind != .Int do return {}, false
+					buf[idx] = u8(ev_elem.int_val)
+					idx += 1
+				}
+				return constant_wrap_union(ev, file_index, n.token, Ct_Value{kind = .Bytes, type_id = target, str_val = string(buf)}, expected)
+			}
+			first := ct_pool_alloc(ev, count, file_index, n.token)
+			if ev.had_error do return {}, false
+			idx := u32(0)
+			for cur := n.b; cur != parser.NO_NODE; cur = f.ast.nodes[cur].next {
+				ev_elem, eok := constant_value_fold(ev, file_index, cur, t.element_type, next_depth)
+				if !eok do return {}, false
+				ev.pool[first + idx] = ev_elem
+				idx += 1
+			}
+			return constant_wrap_union(ev, file_index, n.token, Ct_Value{kind = .Aggregate, type_id = target, first_elem = first, elem_count = count}, expected)
+		}
 	}
 	return {}, false
 }
