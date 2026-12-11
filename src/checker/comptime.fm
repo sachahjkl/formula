@@ -40,6 +40,7 @@ CT_FRAME_GROUP     :: u32(4)  // `ct_eval_proc_group_call`, on the path of a cal
 CT_FRAME_INTRINSIC :: u32(2)  // `ct_eval_intrinsic`
 CT_FRAME_HOST      :: u32(17) // `ct_eval_host_builtin`
 CT_FRAME_EXPAND    :: u32(10) // `ct_eval_expand_call`
+CT_FRAME_VALUE     :: u32(1)  // `ct_commit_value` | `dce_mark_value_procedures` | `write_ct_value_into` | `lower_ct_value_into`
 
 // The native frames that the evaluations of `#run` on a thread may hold: a quarter of the 8 MiB stack of a worker (or
 // of the main thread), so the frames that the walk does not count fit four times over.
@@ -52,6 +53,12 @@ CT_LEVEL_KIBIBYTES :: CT_FRAME_CALL + 2 * CT_FRAME_STMT + 2 * CT_FRAME_EXPR
 // that nests more meets the budget first. A count, the same in each build and on each thread, with an error that
 // names the procedure. With the frames of 2026-12-10 it is 151 (48 before the arrays of the calls left the frames).
 CT_MAX_DEPTH :: (CT_NATIVE_BUDGET - CT_FRAME_CALL_BODY) / CT_LEVEL_KIBIBYTES - 1
+// The levels of records, arrays, slices and unions in a value of `#run` or of a note. Each walk of a value recurses once
+// for each level (`CT_FRAME_VALUE`): the commit of the value, the marks of its procedures, its bytes in the data and its
+// lowering. A deeper value is an error where it is committed (`ct_commit_value`), so no walk meets it. With the frames
+// of 2026-12-11 it is 2048; a chain of 30,000 records crashed the commit. The interpreter of the IR, step 5 of
+// src/md/infrastructure/one_ir.md, makes a value data that no walk follows, and removes the limit.
+CT_VALUE_NEST_LIMIT :: CT_NATIVE_BUDGET / CT_FRAME_VALUE
 U64_MODULUS_F64      :: 18446744073709551616.0
 
 Ct_Flow :: enum u8 {
@@ -136,6 +143,8 @@ Ct_Eval :: struct {
 	// puts a value through bytes checks it (`ct_address_check`). The interpreter of the IR, step 5 of
 	// src/md/infrastructure/one_ir.md, keeps addresses in bytes and removes it.
 	address_in_bytes: Type_Id,
+	// The value that `ct_commit_value` refused nests deeper than `CT_VALUE_NEST_LIMIT`.
+	value_too_deep:   bool,
 }
 
 // A read of a variable where the value must be a constant: a note, or the value of a module constant. `tok` is the name
@@ -1393,13 +1402,18 @@ ct_load_committed :: proc(ev: ^Ct_Eval, ct_id: u32, file_index: File_Id, tok: u3
 	return out
 }
 
-// Commits a `Ct_Value` tree from `ev.pool` into `p.ct_values`, returning its 1-based `ct_id`.
-ct_commit_value :: proc(p: ^Program, ev: ^Ct_Eval, v: Ct_Value) -> u32 {
+// Commits a `Ct_Value` tree from `ev.pool` into `p.ct_values`, returning its 1-based `ct_id`; 0 for a full table, or
+// for a value that nests deeper than `CT_VALUE_NEST_LIMIT` (`ev.value_too_deep`), whose error `ct_commit_error` gives.
+ct_commit_value :: proc(p: ^Program, ev: ^Ct_Eval, v: Ct_Value, depth: u32 = 0) -> u32 {
 	if int(p.ct_value_count) >= len(p.ct_values) do return 0
 	if v.kind != .Aggregate || v.elem_count == 0 {
 		id := ct_value_add(p)
 		p.ct_values[id] = v
 		return id
+	}
+	if depth >= CT_VALUE_NEST_LIMIT {
+		ev.value_too_deep = true
+		return 0
 	}
 	// Reserve contiguous slot block for children, then populate recursively.
 	if int(p.ct_value_count + 1 + v.elem_count) >= len(p.ct_values) do return 0
@@ -1416,13 +1430,24 @@ ct_commit_value :: proc(p: ^Program, ev: ^Ct_Eval, v: Ct_Value) -> u32 {
 	for i in 0 ..< v.elem_count {
 		child := ev.pool[v.first_elem + i]
 		if child.kind == .Aggregate && child.elem_count > 0 {
-			cid := ct_commit_value(p, ev, child)
-			if cid != 0 do p.ct_values[first + i] = p.ct_values[cid]
+			cid := ct_commit_value(p, ev, child, depth + 1)
+			if cid == 0 do return 0
+			p.ct_values[first + i] = p.ct_values[cid]
 		} else {
 			p.ct_values[first + i] = child
 		}
 	}
 	return id
+}
+
+// The error of a value that `ct_commit_value` did not commit, at `token`.
+@(cold)
+ct_commit_error :: proc(p: ^Program, ev: ^Ct_Eval, file_index: File_Id, token: u32) {
+	if ev.value_too_deep {
+		program_error_message(p, file_index, token, message_one("the value nests deeper than ", subject_value(i64(CT_VALUE_NEST_LIMIT)), " levels of records, arrays, slices and unions"))
+		return
+	}
+	program_error(p, file_index, token, "compile-time value table exhausted")
 }
 
 ct_add_local_id :: proc(ev: ^Ct_Eval, name: string, val: Ct_Value, lid_plus_one: u32, file_index: File_Id, tok: u32) {
@@ -6264,8 +6289,10 @@ ct_read_const_symbol :: proc(ev: ^Ct_Eval, sym_id: u32, expected: Type_Id, file_
 		return ct_coerce(ev, ct_untyped_constant(s), expected, file_index, tok)
 	}
 	if tid == TYPE_UNTYPED_INT do return ct_untyped_constant(s)
-	// A set of 16 bytes keeps its high word in `int_hi`, as the checker keeps it in `const_high`.
-	return Ct_Value{kind = .Int, type_id = tid, int_val = s.const_value, int_hi = s.const_high if s.const_wide else 0}
+	// A value of 16 bytes keeps its high word in `int_hi`: the one that the checker keeps in `const_high` when the
+	// value does not fit 64 signed bits, else the sign of the low word, as `constant_high` reads it.
+	high := s.const_high if s.const_wide else (~u64(0) if s.const_value < 0 else 0)
+	return Ct_Value{kind = .Int, type_id = tid, int_val = s.const_value, int_hi = high if ct_is_wide_int(p, tid) else 0}
 }
 
 // Recursively matches a compile-time `Ct_Value` against pattern `pat_node`, optionally binding locals in `ev`.
@@ -9283,6 +9310,67 @@ ct_eval_expr_or_else :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expec
 	return Ct_Value{kind = .Aggregate, type_id = opv.type_id, first_elem = opv.first_elem, elem_count = opv.elem_count - 1}
 }
 
+// The interpreter of the IR, which the driver installs (`ir.interpret_run`): step 5 of src/md/infrastructure/one_ir.md
+// moves `#run` to it. A `#run` of a call of a procedure runs on it first. It gives up on a construct that it does not
+// run yet, on a fault and at the end of its budget, and the interpreter of the AST runs the same call again, which
+// gives its own diagnostics: compile-time code is pure, so a run that gave up changed nothing. A run that it finished
+// is the value; a run that it failed was reported (an error in a body that it checked).
+Run_On_Ir_Outcome :: enum u8 {
+	Done,
+	Gave_Up,
+	Failed,
+}
+
+Run_On_Ir :: proc(ev: ^Ct_Eval, callee: u32, arguments: []Ct_Value, result_type: Type_Id) -> (value: Ct_Value, outcome: Run_On_Ir_Outcome)
+
+run_on_ir: Run_On_Ir
+
+// Runs the `#run` expression `node` on the interpreter of the IR when it is a call of a procedure that takes its
+// arguments as values: the callee is no polymorphic procedure, no `#expand`, no foreign or `#asm` procedure and none of
+// `base:compiler`, and each argument is positional. The arguments are evaluated by the interpreter of the AST, on a copy
+// of the evaluation, so a run that gives up leaves `ev` as it was.
+ct_run_on_ir :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32) -> (value: Ct_Value, outcome: Run_On_Ir_Outcome) {
+	p := ev.program
+	f := &p.files[file_index]
+	n := f.ast.nodes[node]
+	if n.kind != .Expr_Call || n.a == parser.NO_NODE do return {}, .Gave_Up
+	callee_node := f.ast.nodes[n.a]
+	callee := u32(0)
+	if callee_node.kind == .Expr_Ident {
+		callee = lookup_module_symbol_in_file(p, f.module_index, file_index, node_tok_text(p, file_index, callee_node.token))
+	} else if callee_node.kind == .Expr_Selector && callee_node.a != parser.NO_NODE && f.ast.nodes[callee_node.a].kind == .Expr_Ident {
+		module, is_import := lookup_import(p, file_index, node_tok_text(p, file_index, f.ast.nodes[callee_node.a].token))
+		if !is_import || p.modules[module].path == "base:compiler" || p.modules[module].is_intrinsics do return {}, .Gave_Up
+		callee = lookup_module_symbol(p, module, node_tok_text(p, file_index, callee_node.token))
+	}
+	if callee == 0 || callee >= p.symbol_count do return {}, .Gave_Up
+	symbol := &p.symbols[callee]
+	if symbol.kind != .Proc || symbol.is_polymorphic || symbol.is_expand || symbol.is_foreign || symbol.is_asm || symbol.alias_target != 0 do return {}, .Gave_Up
+	if p.modules[symbol.module_index].path == "base:compiler" do return {}, .Gave_Up
+	procedure_type := &p.types[symbol.type_id]
+	if procedure_type.kind != .Proc do return {}, .Gave_Up
+	count := u32(0)
+	for argument := n.b; argument != parser.NO_NODE; argument = f.ast.nodes[argument].next {
+		if f.ast.nodes[argument].kind == .Field_Init do return {}, .Gave_Up
+		count += 1
+	}
+	if count != procedure_type.field_count || count > 16 do return {}, .Gave_Up
+	arguments: [16]Ct_Value
+	scratch := ev^
+	index := u32(0)
+	for argument := n.b; argument != parser.NO_NODE; argument = f.ast.nodes[argument].next {
+		parameter_type := p.fields[procedure_type.first_field + index].type_id
+		value := ct_eval_expr(&scratch, file_index, argument, parameter_type)
+		if scratch.had_error do return {}, .Gave_Up
+		arguments[index] = ct_coerce(&scratch, value, parameter_type, file_index, f.ast.nodes[argument].token)
+		if scratch.had_error do return {}, .Gave_Up
+		index += 1
+	}
+	// The values of the arguments stay in the pool of the run.
+	ev.pool_count = scratch.pool_count
+	ev.steps = scratch.steps
+	return run_on_ir(ev, callee, arguments[:count], procedure_type.return_type)
+}
 // Public entry point: evaluates a `#run` expression at compile time and commits its
 // result into `p.ct_values`, returning `(ct_id, result_type, ok)`.
 // `body` is the checker of the body that holds the expression, or nil at the level of the file. `constant_value` evaluates
@@ -9305,7 +9393,12 @@ eval_comptime_run :: proc(p: ^Program, file_index: File_Id, expr_node: u32, expe
 		run_file       = file_index,
 		run_token      = p.files[file_index].ast.nodes[expr_node].token,
 	}
-	val := ct_eval_expr(&ev, file_index, expr_node, expected)
+	val: Ct_Value
+	outcome := Run_On_Ir_Outcome.Gave_Up
+	// The value of a constant with no `#run` calls no procedure: the interpreter of the AST gives its error.
+	if run_on_ir != nil && !p.waiting_mode && !constant_value do val, outcome = ct_run_on_ir(&ev, file_index, expr_node)
+	if outcome == .Failed do return 0, TYPE_INVALID, false
+	if outcome == .Gave_Up do val = ct_eval_expr(&ev, file_index, expr_node, expected)
 	if ev.had_error {
 		if !(p.waiting_mode && p.waiting_hit) && !ev.error_reported do ct_error_report(p, &ev)
 		return 0, TYPE_INVALID, false
@@ -9326,7 +9419,7 @@ eval_comptime_run :: proc(p: ^Program, file_index: File_Id, expr_node: u32, expe
 	val.type_id = tid
 	cid := ct_commit_value(p, &ev, val)
 	if cid == 0 {
-		program_error(p, file_index, error_place_node(expr_node), "compile-time value table exhausted")
+		ct_commit_error(p, &ev, file_index, error_place_node(expr_node))
 		return 0, TYPE_INVALID, false
 	}
 	return cid, tid, true
