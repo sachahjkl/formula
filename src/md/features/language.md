@@ -75,7 +75,7 @@ TABLE_OF_SQUARES :: #run squares_make(256) // computed by the compiler
 | Floats | `f32`, `f64` | No `f16` and no 80-bit float until a user needs it |
 | Control | `if`, `for` (three forms and `for x in`), `switch` (with `fallthrough` and `#partial`), `defer`, `break`, `continue` with labels, `#if` (a compile-time `if`) | `#if` replaces Odin's `when`, freeing `when` as an identifier |
 | Patterns | patterns in the cases of `switch` (`case Key{code = .Escape, pressed}:`, `case int(0..<10):`, `&name`, `_`), a guard `case P if cond:`, the test `x is P` | [match.md](match.md). `is` is a keyword |
-| Errors | several results, `or_return`, `or_else`, `or_break`, `or_continue` | Section "Errors" |
+| Errors | several results, `or_return`, `or_else`, `or_break`, `or_continue`, `defer on_error` | Section "Errors" |
 | Source modules | one folder is one source module (`#module name`), `#import "collection:path"`, `alias :: #import "collection:path"`; it builds to a module | [modules.md](modules.md) |
 | Foreign & inline asm | `lib :: #foreign "system:c"`, `#foreign lib { ... }`, `#asm(...)` | Compile-time compiler directives start with `#`, freeing `module`, `import`, `foreign`, `when`, and `asm` as identifiers |
 | Compile time | `#run`, `#insert`, `#code`, `#assert`, `#load` of a declared input, `#config`, `#if` | [metaprogramming.md](metaprogramming.md) |
@@ -304,6 +304,7 @@ These rules are fixed, so a program has no undefined behaviour from arithmetic:
 ## Errors
 
 - **An error is a value.** A procedure that can fail returns an error value as its last result: an enumeration with `None = 0`, or a union. `or_return` returns the error to the caller; `or_else` gives a default.
+- **`defer on_error <stmt>` runs cleanup only on an error return.** `on_error` is contextual right after `defer`, so `defer on_error()` and `defer on_error = value` keep their meaning as calls or assignments. A `defer on_error` shares the lexical defer stack with `defer` and runs in strict LIFO order interleaved with `defer` when the enclosing procedure (or `#expand` expansion) exits with an error: `false` for a boolean, a non-zero value for an enumeration or pointer, or a non-`nil` value for a nullable union. Normal block exit, `break`, `continue`, `or_break`, `or_continue`, and a non-error `return` skip it; an `or_return` failure always runs it. The checker requires a fallible last return type (`bool`, an enumeration, a nullable union, or a pointer; `defer_on_error_type_allowed`) and rejects `void`, plain integers, and `#no_nil` unions. `return` and `or_return` are refused inside `defer` and `defer on_error` (`tests/defer_on_error.fm`, `tests/error_defer_on_error.fm`).
 - **No exception, no unwinding.** A program that cannot go on calls the assertion handler of its context, or traps. On Linux and Windows a program with no handler of its own writes the failure to the standard error, then traps ([context.md](context.md), "The handler of the system"; [diagnostics.md](diagnostics.md), "A failed check of a program").
 - **The type `!`** is the result of a procedure that never returns.
 
