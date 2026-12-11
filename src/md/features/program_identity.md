@@ -1,6 +1,6 @@
 # What an executable says about its program
 
-Status: **Decided on 2026-12-10; steps 1 to 3 implemented on 2026-12-10; step 4 not implemented.** The owner asked what a build exposes of a program: its icon, its names, its version, the optional desktop entry. `std:binary/pe` writes the resources of a standalone executable and of an object, and `formula build` writes the identity of its program through it (step 3); Trame does not use it yet (step 4).
+Status: **Implemented on 2026-12-10 and 2026-12-11 (steps 1 to 4).** The owner asked what a build exposes of a program: its icon, its names, its version, the optional desktop entry. `std:binary/pe` writes the resources of a standalone executable and of an object, `formula build` writes the identity of its program through it (step 3), and Trame (`trame:toolbox` and `tools/trame`) uses it with no `.rc`, `.res`, or `rc.exe` / `llvm-rc` (step 4).
 
 ## Purpose
 
@@ -63,4 +63,4 @@ Done on 2026-12-10 (landing 8 of step 5 of [../infrastructure/backends.md](../in
 1. `pe.Program_Identity`, the resource tree, the icons, the version and the manifest in `pe.write_windows`; tests that read the section back and compare each resource; a Windows check under Wine or on the CI that Explorer's properties read the version (`GetFileVersionInfo`) and `LoadImage` loads the icon. Done on 2026-12-10: `tests/pe_resources.fm`; `examples/windows_system` loads its own icon (`LoadImageW`) and reads its own product name and version (`GetFileVersionInfoW`), and fails with exit code 6 when one is missing; Wine 11 runs it, and so does the Windows job of the CI, through `formulatool test`.
 2. The same resources as a COFF section in `pe.write_object`. Done on 2026-12-10.
 3. The compiler's writer, with step 5 of backends.md. Done on 2026-12-10 for Windows executables, by step 5 of [windows_availability.md](windows_availability.md): `formula build --target windows` writes through `pe.windows_file`, with no identity. The identity of `formula build` with no build program, decided by the owner on 2026-12-10, lands with landing 8 of step 5 of [../infrastructure/backends.md](../infrastructure/backends.md): a constant of the root module marked `@(identity)`, of the type `Program_Identity`, whose icon comes from `#load`; and flags of `formula build`, one for each field of the record, read through `std:command_line`, which override it field by field from outside the code. A flag wins over the constant; both are inputs, so the key of the cache holds them. Done on 2026-12-10 ("The identity of `formula build` as built").
-4. Trame moves to it (its roadmap).
+4. Trame moves to it. Done on 2026-12-11 (`trame:toolbox` `Windows_Identity`, `project_program_identity`, `examples/designer` `@(identity)`).
