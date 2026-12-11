@@ -1219,7 +1219,10 @@ eval_const_int_known :: proc(p: ^Program, file_index: File_Id, node: u32) -> (kn
 	nsym := f.node_symbols[node]
 	if node_sym_is_ct(nsym) {
 		cv := p.ct_values[nsym - CT_SYMBOL_BASE]
-		if cv.kind == .Int do return Constant_Int{value = cv.int_val, ok = true, type_id = cv.type_id}, true
+		if cv.kind == .Int {
+			wide := cv.type_id == TYPE_UNTYPED_INT || (cv.type_id != TYPE_INVALID && p.types[type_unwrap_distinct(p, cv.type_id)].size == 16)
+			return Constant_Int{value = cv.int_val, high = cv.int_hi if wide else 0, wide = wide, ok = true, type_id = cv.type_id}, true
+		}
 	} else if node_sym_is_type(nsym) && f.ast.nodes[node].kind != .Expr_Call {
 		return Constant_Int{value = i64(u32(node_sym_type_id(nsym))), ok = true, type_id = TYPE_TYPEID}, true
 	}
@@ -1314,6 +1317,30 @@ eval_const_typed :: proc(p: ^Program, file_index: File_Id, node: u32, want_type:
 				break
 			}
 		}
+		// A conversion to a 128-bit integer (`u128(x)`, `i128(x)`, `cast(u128)x`) keeps both 64-bit halves.
+		if n.a != parser.NO_NODE && (n.kind == .Expr_Cast || (n.kind == .Expr_Call && n.b != parser.NO_NODE && f.ast.nodes[n.b].next == parser.NO_NODE)) {
+			conv_type := TYPE_INVALID
+			if n.kind == .Expr_Cast {
+				conv_type = resolve_type_node(p, file_index, n.a)
+			} else if callee := f.ast.nodes[n.a]; callee.kind == .Expr_Ident {
+				tok := f.ast.tokens[callee.token]
+				if tok.length == 4 {
+					cname := f.ast.source[tok.start:tok.start + 4]
+					if cname == "u128" || cname == "i128" {
+						if !(p.declares_builtin_type_name && call_names_declaration(p, f.module_index, file_index, cname)) {
+							conv_type = TYPE_U128 if cname[0] == 'u' else TYPE_I128
+						}
+					}
+				}
+			}
+			if constant_is_wide_int(p, conv_type) {
+				arg := eval_const_typed(p, file_index, n.b, true)
+				if arg.ok {
+					result = Constant_Int{value = arg.value, high = constant_wide_high(p, arg), wide = true, ok = true, type_id = conv_type}
+					break
+				}
+			}
+		}
 		value, ok := eval_const_int(p, file_index, node)
 		result = Constant_Int{value = value, ok = ok}
 		if !want_type do break
@@ -1360,8 +1387,10 @@ eval_const_name :: proc(p: ^Program, file_index: File_Id, node: u32) -> Constant
 	for index := int(p.local_const_count) - 1; index >= 0; index -= 1 {
 		if p.local_const_names[index] == name {
 			local := p.ct_values[p.local_const_ct_ids[index]]
-			// The value of `#run` keeps the high half of an untyped integer (metaprogramming.md).
-			if local.type_id == TYPE_UNTYPED_INT && local.kind == .Int do return constant_untyped(u64(local.int_val), local.int_hi)
+			// Keep the high half of untyped integers and 16-byte integer/set local constants.
+			if local.kind == .Int && (local.type_id == TYPE_UNTYPED_INT || (local.type_id != TYPE_INVALID && p.types[type_unwrap_distinct(p, local.type_id)].size == 16)) {
+				return Constant_Int{value = local.int_val, high = local.int_hi, wide = true, ok = true, type_id = local.type_id}
+			}
 			return Constant_Int{value = p.local_const_vals[index], ok = true, type_id = local.type_id}
 		}
 	}
@@ -1373,7 +1402,12 @@ eval_const_name :: proc(p: ^Program, file_index: File_Id, node: u32) -> Constant
 	sym := lookup_module_symbol_in_file(p, f.module_index, file_index, name)
 	if sym != 0 && p.symbols[sym].kind == .Const {
 		value, ok := eval_const_symbol(p, sym)
-		return Constant_Int{value = value, ok = ok, wide = p.symbols[sym].const_wide, high = p.symbols[sym].const_high, type_id = p.symbols[sym].type_id}
+		s := &p.symbols[sym]
+		if ok && !s.const_wide && s.const_ct_id != 0 && p.ct_values[s.const_ct_id].kind == .Int {
+			cv := p.ct_values[s.const_ct_id]
+			return Constant_Int{value = cv.int_val, high = cv.int_hi, wide = true, ok = true, type_id = s.type_id}
+		}
+		return Constant_Int{value = value, ok = ok, wide = s.const_wide, high = s.const_high, type_id = s.type_id}
 	}
 	if sym != 0 && p.symbols[sym].kind == .Type && !p.symbols[sym].is_polymorphic {
 		return Constant_Int{value = i64(resolve_type_symbol(p, sym)), ok = true, type_id = TYPE_TYPEID}
@@ -1988,12 +2022,12 @@ eval_const_int_unary :: proc(p: ^Program, file_index: File_Id, node: u32, operan
 	if tk == .Bang && (type_id == TYPE_INVALID || !type_is_boolean(p, type_id)) do type_id = TYPE_UNTYPED_BOOL
 	if !operand.ok do return Constant_Int{type_id = type_id}
 	v := operand.value
-	// An untyped integer is exact: `-0x8000000000000000` and `~0xFFFFFFFFFFFFFFFF` need the high half.
-	if type_id == TYPE_UNTYPED_INT && (tk == .Minus || tk == .Tilde) {
-		high := constant_high(operand)
-		if tk == .Tilde do return constant_untyped(~u64(v), ~high)
+	// Untyped integers and 128-bit integers need both 64-bit halves for unary `-` and `~`.
+	if (type_id == TYPE_UNTYPED_INT || constant_is_wide_int(p, type_id)) && (tk == .Minus || tk == .Tilde) {
+		high := constant_wide_high(p, operand)
+		if tk == .Tilde do return Constant_Int{value = i64(~u64(v)), high = ~high, wide = true, ok = true, type_id = type_id}
 		lo, hi := ct_u128_neg(u64(v), high)
-		return constant_untyped(lo, hi)
+		return Constant_Int{value = i64(lo), high = hi, wide = true, ok = true, type_id = type_id}
 	}
 	if tk == .Tilde && constant_is_wide_set(p, type_id) {
 		mask_low, mask_high := bit_set_valid_mask(p, type_id)
@@ -2023,24 +2057,53 @@ eval_const_int_unary :: proc(p: ^Program, file_index: File_Id, node: u32, operan
 // constant is exact"). `exact` is false for another pair or operator, which the 64-bit path reads, and for a division
 // by zero, whose error that path reports. The types of the operands are known even where the caller asks for none: a
 // literal and a name carry theirs, and this result carries its own.
+@(private = "file")
+constant_is_wide_int :: proc(p: ^Program, type_id: Type_Id) -> bool #no_bounds_check {
+	if type_id == TYPE_I128 || type_id == TYPE_U128 do return true
+	if type_id < TYPE_FIRST_USER do return false
+	info := &p.types[type_unwrap_distinct(p, type_id)]
+	return info.kind == .Int && info.size == 16
+}
+
+@(private = "file")
+constant_wide_high :: proc(p: ^Program, c: Constant_Int) -> u64 #no_bounds_check {
+	if c.wide do return c.high
+	if c.type_id != TYPE_UNTYPED_INT && c.type_id != TYPE_INVALID {
+		info := &p.types[type_unwrap_distinct(p, c.type_id)]
+		if info.kind == .Int && !info.is_signed do return 0
+	}
+	return ~u64(0) if c.value < 0 else 0
+}
+
 eval_const_untyped_binary :: proc(p: ^Program, file_index: File_Id, node: u32, tk: lexer.Token_Kind, left: Constant_Int, right: Constant_Int) -> (result: Constant_Int, exact: bool) {
-	if !left.ok || !right.ok || left.type_id != TYPE_UNTYPED_INT || right.type_id != TYPE_UNTYPED_INT do return {}, false
-	alo, ahi := u64(left.value), constant_high(left)
-	blo, bhi := u64(right.value), constant_high(right)
+	if !left.ok || !right.ok do return {}, false
+	untyped_pair := left.type_id == TYPE_UNTYPED_INT && right.type_id == TYPE_UNTYPED_INT
+	res_type := TYPE_UNTYPED_INT
+	signed := true
+	if !untyped_pair {
+		left_wide := constant_is_wide_int(p, left.type_id)
+		right_wide := constant_is_wide_int(p, right.type_id)
+		if !left_wide && !right_wide do return {}, false
+		wide_type := left.type_id if left_wide else right.type_id
+		res_type = const_binary_type(p, tk, left.type_id, right.type_id)
+		signed = p.types[type_unwrap_distinct(p, wide_type)].is_signed
+	}
+	alo, ahi := u64(left.value), constant_wide_high(p, left)
+	blo, bhi := u64(right.value), constant_wide_high(p, right)
 	#partial switch tk {
 	case .Plus:
 		lo, hi := ct_u128_add(alo, ahi, blo, bhi)
-		return constant_untyped(lo, hi), true
+		return Constant_Int{value = i64(lo), high = hi, wide = true, ok = true, type_id = res_type}, true
 	case .Minus:
 		lo, hi := ct_u128_sub(alo, ahi, blo, bhi)
-		return constant_untyped(lo, hi), true
+		return Constant_Int{value = i64(lo), high = hi, wide = true, ok = true, type_id = res_type}, true
 	case .Star:
 		lo, hi := ct_u128_mul(alo, ahi, blo, bhi)
-		return constant_untyped(lo, hi), true
+		return Constant_Int{value = i64(lo), high = hi, wide = true, ok = true, type_id = res_type}, true
 	case .Slash, .Percent, .Percent_Percent:
 		if blo == 0 && bhi == 0 do return {}, false
-		negative_left := (ahi >> 63) != 0
-		negative_right := (bhi >> 63) != 0
+		negative_left := signed && (ahi >> 63) != 0
+		negative_right := signed && (bhi >> 63) != 0
 		ulo, uhi := alo, ahi
 		if negative_left do ulo, uhi = ct_u128_neg(alo, ahi)
 		vlo, vhi := blo, bhi
@@ -2048,36 +2111,36 @@ eval_const_untyped_binary :: proc(p: ^Program, file_index: File_Id, node: u32, t
 		qlo, qhi, rlo, rhi := ct_u128_divmod(ulo, uhi, vlo, vhi)
 		if tk == .Slash {
 			if negative_left != negative_right do qlo, qhi = ct_u128_neg(qlo, qhi)
-			return constant_untyped(qlo, qhi), true
+			return Constant_Int{value = i64(qlo), high = qhi, wide = true, ok = true, type_id = res_type}, true
 		}
 		if negative_left do rlo, rhi = ct_u128_neg(rlo, rhi)
 		if tk == .Percent_Percent && (rlo != 0 || rhi != 0) && negative_left != negative_right do rlo, rhi = ct_u128_add(rlo, rhi, blo, bhi)
-		return constant_untyped(rlo, rhi), true
+		return Constant_Int{value = i64(rlo), high = rhi, wide = true, ok = true, type_id = res_type}, true
 	case .Ampersand:
-		return constant_untyped(alo & blo, ahi & bhi), true
+		return Constant_Int{value = i64(alo & blo), high = ahi & bhi, wide = true, ok = true, type_id = res_type}, true
 	case .Pipe:
-		return constant_untyped(alo | blo, ahi | bhi), true
+		return Constant_Int{value = i64(alo | blo), high = ahi | bhi, wide = true, ok = true, type_id = res_type}, true
 	case .Tilde:
-		return constant_untyped(alo ~ blo, ahi ~ bhi), true
+		return Constant_Int{value = i64(alo ~ blo), high = ahi ~ bhi, wide = true, ok = true, type_id = res_type}, true
 	case .Ampersand_Tilde:
-		return constant_untyped(alo &~ blo, ahi &~ bhi), true
+		return Constant_Int{value = i64(alo &~ blo), high = ahi &~ bhi, wide = true, ok = true, type_id = res_type}, true
 	case .Shift_Left, .Shift_Right:
-		// A negative count is no shift the check passes; a count past 127 leaves the sign.
+		// A negative count is no shift the check passes; a count past 127 leaves the sign (or 0 for unsigned).
 		if (bhi >> 63) != 0 do return {}, false
 		count := blo if bhi == 0 && blo < 128 else 128
 		if tk == .Shift_Left {
-			if count >= 128 do return constant_untyped(0, 0), true
+			if count >= 128 do return Constant_Int{value = 0, high = 0, wide = true, ok = true, type_id = res_type}, true
 			lo, hi := ct_u128_shl(alo, ahi, count)
-			return constant_untyped(lo, hi), true
+			return Constant_Int{value = i64(lo), high = hi, wide = true, ok = true, type_id = res_type}, true
 		}
 		if count >= 128 {
-			sign := ~u64(0) if (ahi >> 63) != 0 else 0
-			return constant_untyped(sign, sign), true
+			sign := ~u64(0) if (signed && (ahi >> 63) != 0) else 0
+			return Constant_Int{value = i64(sign), high = sign, wide = true, ok = true, type_id = res_type}, true
 		}
-		lo, hi := ct_u128_shr(alo, ahi, count, true)
-		return constant_untyped(lo, hi), true
+		lo, hi := ct_u128_shr(alo, ahi, count, signed)
+		return Constant_Int{value = i64(lo), high = hi, wide = true, ok = true, type_id = res_type}, true
 	case .Equal_Equal, .Bang_Equal, .Less, .Less_Equal, .Greater, .Greater_Equal:
-		order := ct_u128_cmp(alo, ahi, blo, bhi, true)
+		order := ct_u128_cmp(alo, ahi, blo, bhi, signed)
 		holds := false
 		#partial switch tk {
 		case .Equal_Equal: holds = order == 0
@@ -3399,6 +3462,12 @@ eval_const_bit_field_compound :: proc(p: ^Program, file_index: File_Id, node: u3
 // (6,079 of the 7,876 evaluations of `tests/`, src/md/infrastructure/one_ir.md, sub-step 5), which gave `len("abc")`
 // the type `int` in a body and an untyped integer at the level of the module.
 constant_value_fold :: proc(p: ^Program, file_index: File_Id, node: u32, expected: Type_Id) -> (value: Ct_Value, ok: bool) {
+	saved_enum := p.current_enum_type
+	if expected != TYPE_INVALID {
+		expected_unwrapped := type_unwrap_distinct(p, expected)
+		if p.types[expected_unwrapped].kind == .Enum do p.current_enum_type = expected_unwrapped
+	}
+	defer p.current_enum_type = saved_enum
 	folded := eval_const_typed(p, file_index, node, true)
 	target := expected
 	if target == TYPE_INVALID {
@@ -3415,7 +3484,12 @@ constant_value_fold :: proc(p: ^Program, file_index: File_Id, node: u32, expecte
 	info := p.types[type_unwrap_distinct(p, target)]
 	#partial switch info.kind {
 	case .Int, .Untyped_Int, .Enum, .Bool, .Untyped_Bool:
-		if !folded.ok || info.size > 8 do return {}, false
+		if !folded.ok do return {}, false
+		if info.size == 16 {
+			high := folded.high if folded.wide else (~u64(0) if folded.value < 0 else u64(0))
+			return Ct_Value{kind = .Int, type_id = target, int_val = folded.value, int_hi = high}, true
+		}
+		if info.size > 8 do return {}, false
 		value = Ct_Value{kind = .Int, type_id = target, int_val = folded.value}
 		if info.kind == .Int || info.kind == .Enum do value.int_val = truncate_const(p, target, folded.value)
 		// The high half of an untyped integer is its sign when it fits in 64 bits, as the interpreter keeps it.
@@ -3428,7 +3502,10 @@ constant_value_fold :: proc(p: ^Program, file_index: File_Id, node: u32, expecte
 		if info.size == 4 do float_value = f64(f32(float_value))
 		return Ct_Value{kind = .Float, type_id = target, float_val = float_value}, true
 	case .Bit_Set:
-		// A set of 16 bytes holds two words, which a value of the interpreter keeps as an aggregate.
+		if info.size == 16 {
+			if !folded.ok do return {}, false
+			return Ct_Value{kind = .Int, type_id = target, int_val = folded.value, int_hi = folded.high if folded.wide else 0}, true
+		}
 		if info.size > 8 do return {}, false
 		set_value, is_set := eval_const_int(p, file_index, node)
 		if !is_set do return {}, false
