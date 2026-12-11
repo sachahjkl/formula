@@ -177,13 +177,13 @@ ir_sign_bits :: proc(function: ^Ir_Function, value_in: Value_Id, depth: u32) -> 
 	if depth == 0 do return least
 	#partial switch function.ops[value] {
 	case .Constant:
-		constant := function.constants[value]
+		constant := ir_canonical(kind, function.constants[value])
 		pattern := u64(constant) if constant >= 0 else ~u64(constant)
 		zeros := u32(intrinsics.count_leading_zeros(pattern)) if pattern != 0 else 64
 		if zeros > least do least = zeros
 	case .Shift_Right:
 		count := ir_operand(function, Value_Id(function.operand_b[value]))
-		if function.operand_c[value] != 64 || !ir_is_constant(function, count) do break
+		if width != 64 || function.operand_c[value] != 64 || !ir_is_constant(function, count) do break
 		shift := u64(function.constants[count])
 		if shift == 0 || shift >= 64 do break
 		// A logical shift brings zeros in, and an arithmetic one copies the sign into each bit that it frees.
@@ -192,11 +192,21 @@ ir_sign_bits :: proc(function: ^Ir_Function, value_in: Value_Id, depth: u32) -> 
 		if bits > 64 do bits = 64
 		if bits > least do least = bits
 	case .Bit_And, .Bit_Or, .Bit_Xor:
+		if width < 64 && !ir_type_is_signed_integer(kind) {
+			possible := ir_possible_bits(function, value, depth - 1)
+			zeros := u32(intrinsics.count_leading_zeros(possible)) if possible != 0 else 64
+			if zeros > least do least = zeros
+			break
+		}
 		left := ir_sign_bits(function, Value_Id(function.operand_a[value]), depth - 1)
 		right := ir_sign_bits(function, Value_Id(function.operand_b[value]), depth - 1)
 		bits := left if left < right else right
 		if bits > least do least = bits
 	case .Add, .Subtract:
+		// A narrow unsigned difference wraps below 0 to a large positive value (e.g. u32(0) - 1 = 0xFFFF_FFFF, 32
+		// leading zeros), and a narrow unsigned sum truncates carries into bit `width`, so the signed rule applies only
+		// to signed integers and 64-bit two's-complement operations.
+		if width < 64 && !ir_type_is_signed_integer(kind) do break
 		// A sum or a difference has at most one significant bit more than its widest operand.
 		left := ir_sign_bits(function, Value_Id(function.operand_a[value]), depth - 1)
 		right := ir_sign_bits(function, Value_Id(function.operand_b[value]), depth - 1)
@@ -919,7 +929,7 @@ opt_cfg_cleanup :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
 				phi_uses, local_uses, phi_uses_ok = opt_cfg_phi_uses(function, arena)
 				if !phi_uses_ok do return changed
 			}
-			if opt_cfg_phis_read_outside(function, phi_uses, local_uses, b, c) do continue
+			if opt_cfg_phis_read_outside(function, phi_uses, local_uses, b, c, b_in_c) do continue
 		}
 		// Splice `b`'s predecessors into `c` in place of `b`, and expand `c`'s Phis!
 		new_cpred_count := cpreds.count - 1 + bpreds.count
@@ -1026,43 +1036,31 @@ opt_cfg_phi_operands_unuse :: proc(function: ^Ir_Function, uses: []u32, phi: Val
 	}
 }
 
-// True when an instruction outside `b` and the phis of `c` reads a phi of `b`: the uses of a phi of `b` in `b` and in the
-// phis of `c` are fewer than all its uses. `local` holds zeros, and holds zeros again at the return.
-opt_cfg_phis_read_outside :: proc(function: ^Ir_Function, uses: []u32, local: []u32, b: Block_Id, c: Block_Id) -> bool #no_bounds_check {
-	operand_storage: [IR_MAX_OPERANDS]Value_Id = ---
-	operands := ir_operand_buffer(function, &operand_storage)
-	defer ir_operand_buffer_end(function)
-	blocks := [2]Block_Id{b, c}
+// True when any instruction reads a phi of `b` anywhere other than the `b_in_c` column of a phi of `c`: splicing `b`
+// into `c` expands only that column, so a use in another column of a phi of `c` (such as a loop back-edge whose loop
+// `b` dominates), in `b` itself, or in any other instruction would dangle once `b` is removed. `local` holds zeros, and
+// holds zeros again at the return.
+opt_cfg_phis_read_outside :: proc(function: ^Ir_Function, uses: []u32, local: []u32, b: Block_Id, c: Block_Id, b_in_c: u32) -> bool #no_bounds_check {
+	clist := &function.block_instructions[c]
+	for k in u32(0) ..< clist.count {
+		pv := clist.items[k]
+		if function.ops[pv] != .Phi do continue
+		old_list := function.operand_c[pv]
+		if old_list == u32(NO_VALUE) || b_in_c >= function.extra.items[old_list] do continue
+		raw := function.extra.items[old_list + 1 + b_in_c]
+		if raw == u32(NO_VALUE) || raw >= function.value_count do continue
+		used := ir_operand(function, Value_Id(raw))
+		if u32(used) < function.value_count && function.ops[used] == .Phi && function.blocks[used] == b {
+			local[used] += 1
+		}
+	}
 	outside := false
-	// Pass 0 counts the uses in `b` and in the phis of `c`; pass 1 compares each counted phi with all its uses and gives
-	// the zeros back.
-	for pass in 0 ..< 2 {
-		if pass == 1 {
-			// A phi of `b` that neither block reads, but that has uses.
-			list := &function.block_instructions[b]
-			for k in u32(0) ..< list.count {
-				value := list.items[k]
-				if function.ops[value] == .Phi && local[value] != uses[value] do outside = true
-			}
-		}
-		for block in blocks {
-			list := &function.block_instructions[block]
-			for k in u32(0) ..< list.count {
-				value := list.items[k]
-				if function.ops[value] == .Nop || (block == c && function.ops[value] != .Phi) do continue
-				operand_count := ir_value_operands(function, value, operands)
-				for index in u32(0) ..< operand_count {
-					used := operands[index]
-					if u32(used) >= function.value_count || function.ops[used] != .Phi || function.blocks[used] != b do continue
-					if pass == 0 {
-						local[used] += 1
-					} else if local[used] != 0 {
-						if local[used] != uses[used] do outside = true
-						local[used] = 0
-					}
-				}
-			}
-		}
+	blist := &function.block_instructions[b]
+	for k in u32(0) ..< blist.count {
+		value := blist.items[k]
+		if function.ops[value] != .Phi do continue
+		if local[value] != uses[value] do outside = true
+		local[value] = 0
 	}
 	return outside
 }
