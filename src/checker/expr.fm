@@ -859,6 +859,18 @@ body_for_members :: proc(bc: ^Body_Checker) -> []Ct_For_Binding {
 	return bc.ct_for_binds[:bc.ct_for_count]
 }
 
+// Checks the index of `intrinsics.trap_lowering(index)`, which the lowering reads in an empty slice of a procedure of the
+// compiler with no context (`trap_lowering_with_no_context`): an integer constant, as the lowering runs it. A procedure
+// of its own keeps `check_expr` as it was for each other call.
+check_trap_lowering_index :: proc(bc: ^Body_Checker, node: u32) -> bool {
+	p := bc.program
+	argument_type := check_expr(bc, node, TYPE_INT)
+	if argument_type == TYPE_INVALID do return false
+	if _, constant := eval_const_int(p, bc.file_index, node); constant && type_is_integer(p, argument_type) do return true
+	program_error(p, bc.file_index, error_place_node(node), "`intrinsics.trap_lowering` takes no argument or an integer constant")
+	return false
+}
+
 // The name that a mangled name writes for the type `name` that the body that `bc` checks declares at `token`:
 // `<scope>.<owner>.<name>.<place>`, then its `#for` members, as a procedure literal. Two bodies, or two scopes of one
 // body, can each declare a type of one name, and an instance of a body has one copy of it for each instance: the owner
@@ -1366,6 +1378,93 @@ Compound_Step :: enum u8 {
 }
 
 // The start of a compound literal: its type, then its first value. A literal with no value to check ends here.
+// The place that an atomic intrinsic takes first, a pointer, and the element that it reads and writes in one access: an
+// integer, an enumeration, a boolean, a set or a pointer of 1, 2, 4 or 8 bytes. Until 2026-12-11 a value that was no
+// pointer passed the check as a place of `int`, and the lowering stopped with an internal error (found by
+// `formulatool fuzz` in a mutant: `atomic_compare_exchange_strong(counter, ...)`).
+atomic_place_check :: proc(bc: ^Body_Checker, call: u32, pointer_node: u32) -> (inner: Type_Id, ok: bool) {
+	p := bc.program
+	f := &p.files[bc.file_index]
+	name := node_tok_text(p, bc.file_index, f.ast.nodes[f.ast.nodes[call].a].token)
+	if pointer_node == parser.NO_NODE {
+		program_error_named(p, bc.file_index, error_place_node(call), "", name, " takes a pointer to its place")
+		return TYPE_INVALID, false
+	}
+	pointer_type := check_expr(bc, pointer_node, TYPE_INVALID)
+	if pointer_type == TYPE_INVALID do return TYPE_INVALID, false
+	if p.types[pointer_type].kind != .Pointer {
+		program_error_message(p, bc.file_index, error_place_node(pointer_node), message_two("", subject_name(name), " takes a pointer to its place, not a value of the type ", subject_type(pointer_type), ""))
+		return TYPE_INVALID, false
+	}
+	inner = p.types[pointer_type].element_type
+	element := &p.types[type_unwrap_distinct(p, inner)]
+	#partial switch element.kind {
+	case .Int, .Enum, .Bool, .Bit_Set, .Pointer, .Rawptr, .Cstring:
+		if element.size == 1 || element.size == 2 || element.size == 4 || element.size == 8 do return inner, true
+	}
+	program_error_message(p, bc.file_index, error_place_node(pointer_node), message_two("", subject_name(name), " reads and writes an integer, a boolean, a set or a pointer of at most 8 bytes, not ", subject_type(inner), ""))
+	return TYPE_INVALID, false
+}
+
+// The type whose fields a selector reads on a value of the distinct type `type_id`: a distinct record keeps the fields
+// of its base. Until 2026-12-11 `meters.y` of `Meters :: distinct Point` was "field selector requires a struct or
+// pointer to struct". Out of `check_expr`, whose size costs each expression of a check.
+selector_record_base :: proc(p: ^Program, type_id: Type_Id) -> Type_Id {
+	base := type_unwrap_distinct(p, type_id)
+	if p.types[base].kind == .Struct || p.types[base].kind == .Any do return base
+	return type_id
+}
+// A conversion to a string, a slice, an array, a record or a union is one that the lowering makes (`lower_expr_into`):
+// the same type below `distinct`, `nil`, a variant to its union, a slice to a slice of the same element, a string and a
+// slice of bytes, a `cstring` or an untyped string to a string, an array from one scalar, and a vector by its lanes.
+// Each other one passed the check, and the lowering stopped with an internal error (found by `formulatool fuzz` in a
+// mutant: `([]u8)(text)` of a `cstring`). A conversion to another kind of type keeps its rules.
+conversion_to_aggregate_allowed :: proc(p: ^Program, source_type: Type_Id, target_type: Type_Id) -> bool {
+	if source_type == TYPE_INVALID || target_type == TYPE_INVALID do return true
+	target := type_unwrap_distinct(p, target_type)
+	t := &p.types[target]
+	#partial switch t.kind {
+	case .String, .Array, .Struct, .Union:
+		if t.is_soa do return true
+	case .Slice:
+		if t.is_soa do return true
+	case:
+		return true
+	}
+	source := type_unwrap_distinct(p, source_type)
+	if source == target || source == TYPE_NIL do return true
+	s := &p.types[source]
+	if s.kind == .Nil || s.kind == .Simd || type_is_untyped(p, source) do return true
+	#partial switch t.kind {
+	case .Union:
+		_, _, is_variant := union_find_variant(p, target, source_type)
+		return is_variant
+	case .String:
+		if s.kind == .Cstring do return true
+		return s.kind == .Slice && !s.is_soa && p.types[type_unwrap_distinct(p, s.element_type)].size == 1
+	case .Slice:
+		if s.kind == .Slice && !s.is_soa && s.element_type == t.element_type do return true
+		return s.kind == .String && p.types[type_unwrap_distinct(p, t.element_type)].size == 1
+	case .Array:
+		// An array from one scalar fills each element.
+		#partial switch s.kind {
+		case .Int, .Float, .Bool, .Enum, .Rawptr, .Pointer, .Cstring:
+			return true
+		}
+	}
+	return false
+}
+
+// The kinds of a target that `conversion_to_aggregate_allowed` reads, a distinct type for its base: the test of the kind
+// at the conversion keeps the call off the conversions to scalars, most of them (0.1% of a check of `src/driver`).
+CONVERSION_AGGREGATE_KINDS :: u64(1) << u64(Type_Kind.String) | u64(1) << u64(Type_Kind.Slice) | u64(1) << u64(Type_Kind.Array) | u64(1) << u64(Type_Kind.Struct) | u64(1) << u64(Type_Kind.Union) | u64(1) << u64(Type_Kind.Distinct)
+
+// Reports a conversion that `conversion_to_aggregate_allowed` refuses, at `node`.
+conversion_to_aggregate_check :: proc(p: ^Program, file_index: File_Id, node: u32, source_type: Type_Id, target_type: Type_Id) -> bool {
+	if conversion_to_aggregate_allowed(p, source_type, target_type) do return true
+	program_error_message(p, file_index, error_place_node(node), message_two("a value of the type ", subject_type(source_type), " does not convert to ", subject_type(target_type), ""))
+	return false
+}
 check_compound_enter :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> (result: Type_Id, operand: u32, operand_expected: Type_Id, descend: bool, compound: u32) {
 	p := bc.program
 	f := &p.files[bc.file_index]
@@ -1427,10 +1526,11 @@ check_compound_next :: proc(bc: ^Body_Checker, node: u32, state: ^Compound_State
 			fname := node_tok_text(p, bc.file_index, en.token)
 			fid := u32(0)
 			found := false
+			// The fields of a distinct record or bit_field are those of its base.
 			if t.kind == .Bit_Field {
-				fid, found = lookup_bit_field_member(p, tid, fname)
+				fid, found = lookup_bit_field_member(p, type_unwrap_distinct(p, tid), fname)
 			} else {
-				fid, found = lookup_struct_field(p, tid, fname)
+				fid, found = lookup_struct_field(p, type_unwrap_distinct(p, tid), fname)
 			}
 			if !found {
 				program_error(p, bc.file_index, en.token, "bit_field literal has unknown field" if t.kind == .Bit_Field else "struct literal has unknown field")
@@ -1474,11 +1574,25 @@ check_compound_next :: proc(bc: ^Body_Checker, node: u32, state: ^Compound_State
 		state.next_element = en.next
 		val_node := cur
 		if en.kind == .Field_Init {
+			errors_before_key := p.error_count
 			if (en.flags & parser.NODE_FLAG_KEYED_INIT) != 0 {
 				key_exp := t.index_enum if t.index_enum != 0 else TYPE_INT
 				_ = check_operand(bc, en.b, key_exp)
 			}
 			kv, kok := eval_field_init_key_int(p, bc.file_index, cur, t.index_enum)
+			// The key of an element is a constant index: a key that is a variable (`{pairs[1].first = 30}`) passed the
+			// check, and the lowering stopped (found by `formulatool fuzz` in a mutant).
+			if !kok && t.kind != .Simd && p.error_count == errors_before_key {
+				if p.waiting_mode {
+					p.waiting_hit = true
+					return .Fail, parser.NO_NODE, TYPE_INVALID
+				}
+				key := en.b if (en.flags & parser.NODE_FLAG_KEYED_INIT) != 0 else cur
+				subject := subject_construct(f.ast.nodes[key].kind)
+				if f.ast.nodes[key].kind == .Expr_Ident || f.ast.nodes[key].kind == .Field_Init do subject = subject_name(node_tok_text(p, bc.file_index, f.ast.nodes[key].token))
+				program_error_message(p, bc.file_index, error_place_node(key), message_one("the key of an element of an array literal is ", subject, ", not a constant"))
+				return .Fail, parser.NO_NODE, TYPE_INVALID
+			}
 			if kok {
 				if p.parallel_mode {
 					p.parallel_abort = true
@@ -2629,6 +2743,7 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 					bt = p.types[bt].element_type
 				}
 				ensure_type_layout(p, bt)
+				if p.types[bt].kind == .Distinct do bt = selector_record_base(p, bt)
 				if p.types[bt].kind == .Atomic {
 					abi := u32(0)
 					if member == "load" do abi = BUILTIN_ATOMIC_LOAD
@@ -3096,6 +3211,7 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 	} else if n.kind == .Expr_Cast {
 		target_type := resolve_type_node(p, bc.file_index, n.a)
 		src_t := check_expr(bc, n.b, TYPE_INVALID)
+		if (CONVERSION_AGGREGATE_KINDS >> u64(p.types[target_type].kind)) & 1 != 0 && !conversion_to_aggregate_check(p, bc.file_index, node, src_t, target_type) do return TYPE_INVALID
 		check_vector_conversion(p, bc.file_index, f.ast.nodes[n.b].token, src_t, target_type)
 		checker_record_any_coercion(bc, n.b, target_type, src_t)
 		maybe_register_closure_coercion(p, target_type, src_t, bc.file_index, n.b, bc.module_index)
@@ -3310,6 +3426,7 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 			}
 			if n.b != parser.NO_NODE {
 				src_t := check_expr(bc, n.b, arg_exp)
+				if !bc.hit_polymorphic_call && (CONVERSION_AGGREGATE_KINDS >> u64(p.types[conv_tid].kind)) & 1 != 0 && !conversion_to_aggregate_check(p, bc.file_index, node, src_t, conv_tid) do return TYPE_INVALID
 				if !bc.hit_polymorphic_call && src_t != TYPE_INVALID && p.types[type_unwrap_distinct(p, conv_tid)].kind == .Bool && !type_is_boolean(p, src_t) {
 					program_error(p, bc.file_index, error_place_node(node), "cannot convert non-boolean value to bool")
 				}
@@ -3696,8 +3813,10 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 					}
 					result = TYPE_INT
 				} else if bi == BUILTIN_REFUSE_LOWERING || bi == BUILTIN_REFUSE_LEGALIZATION || bi == BUILTIN_TRAP_LOWERING {
-					if n.b != parser.NO_NODE {
-						refusal := "intrinsics.refuse_legalization takes no argument" if bi == BUILTIN_REFUSE_LEGALIZATION else "intrinsics.trap_lowering takes no argument"
+					if bi == BUILTIN_TRAP_LOWERING && n.b != parser.NO_NODE && f.ast.nodes[n.b].next == parser.NO_NODE {
+						if !check_trap_lowering_index(bc, n.b) do return TYPE_INVALID
+					} else if n.b != parser.NO_NODE {
+						refusal := "intrinsics.refuse_legalization takes no argument" if bi == BUILTIN_REFUSE_LEGALIZATION else "intrinsics.trap_lowering takes no argument or an integer constant"
 						program_error(p, bc.file_index, error_place_node(node), "intrinsics.refuse_lowering takes no argument" if bi == BUILTIN_REFUSE_LOWERING else refusal)
 						return TYPE_INVALID
 					}
@@ -4167,9 +4286,9 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 						if n.b != parser.NO_NODE do _ = check_atomic_order(bc, n.b, .Load)
 						result = inner
 					} else {
-						pt := check_expr(bc, n.b, TYPE_INVALID)
-						if pt != TYPE_INVALID && p.types[pt].kind == .Pointer do result = p.types[pt].element_type
-						else do result = TYPE_INT
+						inner, place_ok := atomic_place_check(bc, node, n.b)
+						if !place_ok do return TYPE_INVALID
+						result = inner
 						order := f.ast.nodes[n.b].next if n.b != parser.NO_NODE else parser.NO_NODE
 						if order != parser.NO_NODE do _ = check_atomic_order(bc, order, .Load)
 					}
@@ -4191,8 +4310,8 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 					} else {
 						a1 := n.b
 						a2 := f.ast.nodes[a1].next if a1 != parser.NO_NODE else parser.NO_NODE
-						pt := check_expr(bc, a1, TYPE_INVALID)
-						inner := p.types[pt].element_type if (pt != TYPE_INVALID && p.types[pt].kind == .Pointer) else TYPE_INT
+						inner, place_ok := atomic_place_check(bc, node, a1)
+						if !place_ok do return TYPE_INVALID
 						if a2 != parser.NO_NODE {
 							_ = check_expr(bc, a2, inner)
 							order := f.ast.nodes[a2].next
@@ -4226,8 +4345,8 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 						a1 := n.b
 						a2 := f.ast.nodes[a1].next if a1 != parser.NO_NODE else parser.NO_NODE
 						a3 := f.ast.nodes[a2].next if a2 != parser.NO_NODE else parser.NO_NODE
-						pt := check_expr(bc, a1, TYPE_INVALID)
-						inner := p.types[pt].element_type if (pt != TYPE_INVALID && p.types[pt].kind == .Pointer) else TYPE_INT
+						inner, place_ok := atomic_place_check(bc, node, a1)
+						if !place_ok do return TYPE_INVALID
 						if a2 != parser.NO_NODE do _ = check_expr(bc, a2, inner)
 						if a3 != parser.NO_NODE do _ = check_expr(bc, a3, inner)
 						o1 := f.ast.nodes[a3].next if a3 != parser.NO_NODE else parser.NO_NODE
