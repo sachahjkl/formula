@@ -7,14 +7,11 @@ Each step adds one capability to a compiler that works, and has the measures tha
 
 ## Next
 
-- **Icons, names, versions and manifests of every Windows program**: a build program writes them from a `pe.Program_Identity`, and `formula build` writes through the same writer with none (steps 1 to 3); Trame still calls `rc.exe` until it fills the record (step 4 of [src/md/features/program_identity.md](src/md/features/program_identity.md)).
-- **The reporters of the commands**: the commands report events, which a live region, plain lines or JSON show, `formula report` writes a reduced case of an internal error, and the checker gives warnings (steps 1 to 6 of [src/md/features/command_line.md](src/md/features/command_line.md)). The recording of the command line is its acceptance spec: the work is done when the real command line, recorded, shows each scene of [src/md/features/recordings.md](src/md/features/recordings.md), warnings and `formula report` included. When it lands, `formulatool record-demo` records the recording of the home page (`site/demo.cast`) again, as it shows `formula check`, `test`, `build` and `measure`.
-- **Backends behind one machine table**: the lowering emits generic operations, a legalization and a selection for each backend read a `Machine` table instead of x86 facts, and an arm64 stub builds each test up to the selection, so no shared stage depends on x86 again. Since step 4 the register allocator reads the registers of its machine from the table, and since step 5 each output goes through the writer of its format in `std:binary`; since step 6 each procedure of a build for arm64 reaches its register allocation and a verifier of it, and since 2026-12-11 no shared stage names an x86 register; the names of the release archives are left, until a release ([src/md/infrastructure/backends.md](src/md/infrastructure/backends.md)).
+- **The native chain on Modus**: run the Formula compiler directly as a native Modus module built by the pure-Formula compiler; the Modus image it builds equals the image built on Linux ([src/md/infrastructure/bootstrap.md](src/md/infrastructure/bootstrap.md)).
+
 ## Later
 
-- **Vendored inputs of a project**: a project names the sources that it takes in `lexicon.lex`, keeps an exact copy of each in `vendor/` with its pin in `pins.lex`, and moves them with `formula vendor update`; a build reads no network, and `std` can be an input checked against the compiler. After the entries of Next, as the owner decided ([src/md/features/vendor.md](src/md/features/vendor.md)).
 - **Every nest at any depth**: a walk for each nest that keeps its pending work in a list, so blocks, statements, types and calls of `#run` code have no limit. It waits for a program that reaches a limit ([src/md/infrastructure/compiler_architecture.md](src/md/infrastructure/compiler_architecture.md), "The job system").
-- **The native chain on Modus**: run the Formula compiler directly as a native Modus module built by the `chibicc` bootstrap chain; the Modus image it builds equals the image built on Linux ([src/md/infrastructure/bootstrap.md](src/md/infrastructure/bootstrap.md)).
 
 ## Maybe
 
