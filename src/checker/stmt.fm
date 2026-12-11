@@ -329,7 +329,10 @@ Body_Checker :: struct {
 	ct_for_binds:         [BODY_MAX_CT_FOR]Ct_For_Binding,
 	ct_for_count:         u32,
 	scope_depth:          u32,
+	// The loops and the switches around the statement, as `break` leaves either; `switch_depth` counts the switches
+	// alone, so a `continue` needs `loop_depth > switch_depth`.
 	loop_depth:           u32,
+	switch_depth:         u32,
 	threaded_switch_depth: u32,
 	threaded_switch_types: [THREADED_SWITCH_MAX_DEPTH]Type_Id,
 	expand_depth:         u32,
@@ -381,6 +384,9 @@ Body_Checker :: struct {
 	check_levels:         collections.Stack(Check_Level),
 	// The compound literals of those chains, with the element of each one in check.
 	compound_states:         collections.Stack(Compound_State),
+	// The labels around the statement, innermost last: a `break` or a `continue` with a label names one of them
+	// (`jump_target_check`).
+	labels:                  collections.Stack(Jump_Label),
 	// The left spine that the last walk of `expr_is_untyped_const_int` proved: the nodes below `untyped_chain_last`,
 	// `untyped_chain_remaining` of them, have the answer `untyped_chain_value`.
 	untyped_chain_last:      u32,
@@ -418,6 +424,7 @@ body_checker_init :: proc(bc: ^Body_Checker, program: ^Program, file_index: File
 	bc.ct_for_count = 0
 	bc.scope_depth = 0
 	bc.loop_depth = 0
+	bc.switch_depth = 0
 	bc.threaded_switch_depth = 0
 	bc.expand_depth = 0
 	bc.push_context_depth = 0
@@ -434,6 +441,10 @@ body_checker_init :: proc(bc: ^Body_Checker, program: ^Program, file_index: File
 	bc.compound_states.capacity = 0
 	bc.compound_states.grown = false
 	bc.compound_states.allocator = stacks
+	bc.labels.count = 0
+	bc.labels.capacity = 0
+	bc.labels.grown = false
+	bc.labels.allocator = stacks
 	bc.untyped_chain_remaining = 0
 	bc.untyped_answer_node = parser.NO_NODE
 	bc.assignment_target = false
@@ -759,6 +770,44 @@ body_declare_failed_constant :: proc(bc: ^Body_Checker, name: string, token: u32
 	bc.local_const_count += 1
 }
 
+Jump_Label_Kind :: enum u8 {
+	Other,
+	Loop,
+	Switch,
+}
+
+// A label of a statement in a body: `break` names a loop or a switch, `continue` a loop.
+Jump_Label :: struct {
+	name: string,
+	kind: Jump_Label_Kind,
+}
+
+// The target of `break` or `continue` at `node`, which a loop or a switch around it holds: its label names a loop or a
+// switch of its procedure, and `continue` goes to a loop. Before 2026-12-11 the check read no label and took a switch
+// for a loop: `continue` in a switch with no loop, `continue sw` of a switch and `break outer` of a loop of another
+// procedure passed the check, and the lowering stopped with an internal error (found by the audit of the lowering).
+jump_target_check :: proc(bc: ^Body_Checker, node: u32) {
+	p := bc.program
+	f := &p.files[bc.file_index]
+	n := f.ast.nodes[node]
+	is_continue := n.kind == .Stmt_Continue
+	if n.a == 0 {
+		if is_continue && bc.loop_depth <= bc.switch_depth do program_error(p, bc.file_index, n.token, "`continue` needs a loop around it, and a switch is no loop")
+		return
+	}
+	label := node_tok_text(p, bc.file_index, n.a - 1)
+	for index := bc.labels.count; index > 0; index -= 1 {
+		item := bc.labels.items[index - 1]
+		if item.name != label do continue
+		if item.kind == .Other {
+			program_error_named(p, bc.file_index, n.a - 1, "", label, " labels no loop and no switch: `break` and `continue` leave a loop or a switch")
+		} else if is_continue && item.kind != .Loop {
+			program_error_named(p, bc.file_index, n.a - 1, "", label, " labels a switch: `continue` takes the label of a loop")
+		}
+		return
+	}
+	program_error_named(p, bc.file_index, n.a - 1, "", label, " labels no loop and no switch around the statement in its procedure")
+}
 // Reports the case value `node` of the type `value_type` unless it has the type of the subject of its switch, as a value
 // of a pattern does (`check_pattern_switch`); a switch with no subject takes conditions (`condition_check`). Before
 // 2026-12-11 the check read no type of a case of values: `case "x"` of a switch on an `int` stopped the lowering with an
@@ -2522,6 +2571,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 		body_pop_scope(bc)
 	} else if n.kind == .Stmt_Switch {
 		bc.loop_depth += 1
+		bc.switch_depth += 1
 		if n.c != parser.NO_NODE {
 			body_push_scope(bc)
 			check_stmt(bc, n.c)
@@ -2543,6 +2593,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 				check_pattern_switch(bc, node, subj_type)
 				if n.c != parser.NO_NODE do body_pop_scope(bc)
 				bc.loop_depth -= 1
+				bc.switch_depth -= 1
 				return
 			}
 			union_type := subj_type
@@ -2637,6 +2688,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 				check_pattern_switch(bc, node, subj_type)
 				if n.c != parser.NO_NODE do body_pop_scope(bc)
 				bc.loop_depth -= 1
+				bc.switch_depth -= 1
 				return
 			}
 			subj_lid := body_add_local(bc, "_", type_default_concrete(p, subj_type), false, 0)
@@ -2766,6 +2818,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 		flow_switch_end(bc)
 		if n.c != parser.NO_NODE do body_pop_scope(bc)
 		bc.loop_depth -= 1
+		bc.switch_depth -= 1
 	} else if n.kind == .Stmt_Push_Context {
 		if bc.in_pure_proc {
 			program_error(p, bc.file_index, n.token, "#pure procedure cannot access context")
@@ -2812,14 +2865,24 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			if sym >= LOCAL_SYMBOL_BASE do body_using_push(bc, n.token, sym - LOCAL_SYMBOL_BASE)
 		}
 	} else if n.kind == .Stmt_Labeled {
-		bc.flow.label = node_tok_text(p, bc.file_index, n.token)
+		label := node_tok_text(p, bc.file_index, n.token)
+		bc.flow.label = label
+		target := f.ast.nodes[n.a].kind
+		kind := Jump_Label_Kind.Other
+		if target == .Stmt_For || target == .Stmt_For_Range || target == .Stmt_For_In || target == .Stmt_For_Zip do kind = .Loop
+		else if target == .Stmt_Switch do kind = .Switch
+		pushed := collections.stack_push(&bc.labels, Jump_Label{name = label, kind = kind})
+		if !pushed do program_error(p, bc.file_index, n.token, "the arena of the checker is exhausted")
 		check_stmt(bc, n.a)
+		if pushed do bc.labels.count -= 1
 		bc.flow.label = ""
 	} else if n.kind == .Stmt_Break || n.kind == .Stmt_Continue {
 		if n.next != parser.NO_NODE do body_mark_statement_after_end(bc)
 		if bc.flow.on do flow_jump(bc, n.kind == .Stmt_Continue, n.a, true)
 		if bc.loop_depth == 0 {
 			program_error(p, bc.file_index, n.token, "break / continue must appear inside a loop")
+		} else {
+			jump_target_check(bc, node)
 		}
 	} else if n.kind == .Stmt_Fallthrough {
 		// The walk of the writes does not follow a case that runs into the next.
