@@ -502,6 +502,16 @@ opt_fold_instructions :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
 					} else if a == b {
 						ir_replace_with(function, v, ir_constant_new(function, kind, 0))
 						changed = true
+					} else if !ir_type_is_float(kind) && function.ops[a] == .Add && function.types[a] == kind {
+						aa := ir_operand(function, Value_Id(function.operand_a[a]))
+						ab := ir_operand(function, Value_Id(function.operand_b[a]))
+						if aa == b {
+							ir_replace_with(function, v, ab)
+							changed = true
+						} else if ab == b {
+							ir_replace_with(function, v, aa)
+							changed = true
+						}
 					} else if b_const {
 						// Turn `x - C` into `x + (-C)` for uniform address folding & reassociation!
 						neg_c := ir_constant_new(function, kind, ir_canonical(kind, -b_val))
@@ -1288,6 +1298,196 @@ opt_dead_remove :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
 }
 
 // `merge_chains` runs `opt_compare_chains` in the first round, after the first folding of a lowered body.
+@(private = "file")
+opt_vals_equal :: proc(f: ^Ir_Function, x: Value_Id, y: Value_Id) -> bool #no_bounds_check {
+	if x == y do return true
+	return ir_is_constant(f, x) && ir_is_constant(f, y) && f.types[x] == f.types[y] && f.constants[x] == f.constants[y]
+}
+
+// Returns +1 if `a` and `b` always produce the same boolean result, -1 if opposite, 0 otherwise.
+@(private = "file")
+opt_cond_relation :: proc(function: ^Ir_Function, a: Value_Id, b: Value_Id) -> i32 #no_bounds_check {
+	if a == b do return 1
+	if u32(a) >= function.value_count || u32(b) >= function.value_count do return 0
+	oa := function.ops[a]
+	ob := function.ops[b]
+	if function.types[a] != function.types[b] || function.flags[a] != function.flags[b] do return 0
+	is_cmp_a := oa == .Equal || oa == .Not_Equal || oa == .Less || oa == .Less_Equal || oa == .Greater || oa == .Greater_Equal
+	if !is_cmp_a do return 0
+	aa := ir_operand(function, Value_Id(function.operand_a[a]))
+	ab := ir_operand(function, Value_Id(function.operand_b[a]))
+	ba := ir_operand(function, Value_Id(function.operand_a[b]))
+	bb := ir_operand(function, Value_Id(function.operand_b[b]))
+	same_ops := (opt_vals_equal(function, aa, ba) && opt_vals_equal(function, ab, bb)) || ((oa == .Equal || oa == .Not_Equal) && opt_vals_equal(function, aa, bb) && opt_vals_equal(function, ab, ba))
+	if !same_ops do return 0
+	if oa == ob do return 1
+	if (oa == .Equal && ob == .Not_Equal) || (oa == .Not_Equal && ob == .Equal) do return -1
+	return 0
+}
+
+// Returns +1 if `cond` is proven true on edge `pred -> blk`, -1 if proven false, or 0 if unknown.
+@(private = "file")
+opt_edge_condition_known :: proc(function: ^Ir_Function, cfg: ^Ir_Cfg, pred: Block_Id, blk: Block_Id, cond: Value_Id) -> i32 #no_bounds_check {
+	pterm := ir_terminator(function, pred)
+	if pterm != NO_VALUE && function.ops[pterm] == .Branch {
+		pc := ir_operand(function, Value_Id(function.operand_a[pterm]))
+		rel := opt_cond_relation(function, pc, cond)
+		if rel != 0 {
+			pt := Block_Id(function.operand_b[pterm])
+			pf := Block_Id(function.operand_c[pterm])
+			if pt == blk && pf != blk do return rel
+			if pf == blk && pt != blk do return -rel
+		}
+	}
+	cur := pred
+	for _ in 0 ..< 8 {
+		if cur == NO_BLOCK || u32(cur) >= function.block_count do break
+		d := cfg.idom[cur]
+		if d == NO_BLOCK || d == cur do break
+		if function.block_predecessors[cur].count == 1 {
+			dterm := ir_terminator(function, d)
+			if dterm != NO_VALUE && function.ops[dterm] == .Branch {
+				dc := ir_operand(function, Value_Id(function.operand_a[dterm]))
+				rel := opt_cond_relation(function, dc, cond)
+				if rel != 0 {
+					dt := Block_Id(function.operand_b[dterm])
+					df := Block_Id(function.operand_c[dterm])
+					if dt != df {
+						if dt == cur do return rel
+						if df == cur do return -rel
+					}
+				}
+			}
+		}
+		cur = d
+	}
+	return 0
+}
+
+// Returns true if `val` is referenced by any live instruction outside block `own_blk`.
+@(private = "file")
+opt_value_used_outside_block :: proc(function: ^Ir_Function, val: Value_Id, own_blk: Block_Id) -> bool #no_bounds_check {
+	ops_buf: [IR_MAX_OPERANDS]Value_Id = ---
+	operands := ir_operand_buffer(function, &ops_buf)
+	defer ir_operand_buffer_end(function)
+	for bi in u32(0) ..< function.block_count {
+		if Block_Id(bi) == own_blk do continue
+		list := &function.block_instructions[bi]
+		for k in u32(0) ..< list.count {
+			v := list.items[k]
+			if function.ops[v] == .Nop do continue
+			oc := ir_value_operands(function, v, operands)
+			for oi in u32(0) ..< oc {
+				if operands[oi] == val do return true
+			}
+		}
+	}
+	return false
+}
+
+// Threads incoming edges across branch-only blocks (`Nop* ; [local_cmp] ; Branch(cond, T, F)` with 0 phis and
+// 0 side effects) whenever `cond` is already decided by a dominating branch on that incoming edge (e.g. `knucleotide`
+// `e.count == 0`). When `local_cmp` is only used by `Branch`, no SSA repair is required.
+opt_thread_known_branches :: proc(function: ^Ir_Function, cfg: ^Ir_Cfg) -> bool #no_bounds_check {
+	if function.block_count < 3 do return false
+	arena := function.arena
+	changed := false
+	for r in u32(0) ..< cfg.reachable_count {
+		b := cfg.order[r]
+		if b == 0 do continue
+		bpreds := &function.block_predecessors[b]
+		if bpreds.count < 2 do continue
+		blist := &function.block_instructions[b]
+		if blist.count == 0 do continue
+		term := blist.items[blist.count - 1]
+		if function.ops[term] != .Branch do continue
+		cond := ir_operand(function, Value_Id(function.operand_a[term]))
+		t_blk := Block_Id(function.operand_b[term])
+		f_blk := Block_Id(function.operand_c[term])
+		if u32(cond) >= function.value_count || t_blk == b || f_blk == b || t_blk == f_blk do continue
+		if u32(t_blk) >= function.block_count || u32(f_blk) >= function.block_count do continue
+
+		// Verify `b` contains only Nops + at most `cond` itself (as a pure comparison) before `Branch`.
+		local_cond := false
+		branch_only := true
+		for k in u32(0) ..< blist.count - 1 {
+			iv := blist.items[k]
+			op := function.ops[iv]
+			if op == .Nop do continue
+			if iv == cond && (op == .Equal || op == .Not_Equal || op == .Less || op == .Less_Equal || op == .Greater || op == .Greater_Equal) {
+				local_cond = true
+				continue
+			}
+			branch_only = false
+			break
+		}
+		if !branch_only do continue
+		// Only check external uses of `local_cond` if at least one incoming edge can actually thread!
+		any_threadable := false
+		for pi in u32(0) ..< bpreds.count {
+			pred := bpreds.items[pi]
+			if pred != b && u32(pred) < function.block_count && opt_edge_condition_known(function, cfg, pred, b, cond) != 0 {
+				any_threadable = true
+				break
+			}
+		}
+		if !any_threadable do continue
+		if local_cond && opt_value_used_outside_block(function, cond, b) do continue
+
+		// Thread each predecessor edge whose outcome for `cond` is known.
+		for pi := int(bpreds.count) - 1; pi >= 0; pi -= 1 {
+			pred := bpreds.items[pi]
+			if pred == b || u32(pred) >= function.block_count do continue
+			// Skip if `pred` appears more than once in `bpreds` or is a `Switch` terminator.
+			pterm := ir_terminator(function, pred)
+			if pterm == NO_VALUE || (function.ops[pterm] != .Jump && function.ops[pterm] != .Branch) do continue
+			pred_occ := 0
+			for pj in u32(0) ..< bpreds.count {
+				if bpreds.items[pj] == pred do pred_occ += 1
+			}
+			if pred_occ != 1 do continue
+
+			known := opt_edge_condition_known(function, cfg, pred, b, cond)
+			if known == 0 do continue
+			target := t_blk if known > 0 else f_blk
+
+			// Ensure `b` appears exactly once in `target`'s predecessors and `pred` is not already a predecessor of `target`.
+			tpreds := &function.block_predecessors[target]
+			b_in_t := IR_NO_INDEX
+			b_in_t_count := u32(0)
+			pred_in_t := false
+			for ti in u32(0) ..< tpreds.count {
+				if tpreds.items[ti] == b {
+					b_in_t = ti
+					b_in_t_count += 1
+				}
+				if tpreds.items[ti] == pred do pred_in_t = true
+			}
+			if b_in_t_count != 1 || pred_in_t do continue
+
+			// Append `pred` to `target`'s predecessors and duplicate `b`'s column in every `Phi` of `target`.
+			old_tcount := tpreds.count
+			tlist := &function.block_instructions[target]
+			for k in u32(0) ..< tlist.count {
+				pv := tlist.items[k]
+				if function.ops[pv] != .Phi do continue
+				old_list := function.operand_c[pv]
+				if old_list == u32(NO_VALUE) do continue
+				new_list := ir_list_add(function, old_tcount + 1)
+				for ti in u32(0) ..< old_tcount {
+					function.extra.items[new_list + 1 + ti] = function.extra.items[old_list + 1 + ti]
+				}
+				function.extra.items[new_list + 1 + old_tcount] = function.extra.items[old_list + 1 + b_in_t]
+				function.operand_c[pv] = new_list
+			}
+			block_list_push(arena, tpreds, pred)
+			opt_replace_block_target(function, pred, b, target)
+			opt_remove_pred_at(function, b, u32(pi))
+			changed = true
+		}
+	}
+	return changed
+}
 opt_fold_and_cfg :: proc(function: ^Ir_Function, allow_if_convert: bool, merge_chains := false) -> bool {
 	any_changed := false
 	for round in 0 ..< FOLD_CFG_MAX_ROUNDS {
