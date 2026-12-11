@@ -7,7 +7,7 @@
 
 #import "base:intrinsics"
 #import "std:collections"
-#import "std:format"
+#import "std:strings"
 #import "std:memory"
 #import "std:os"
 #import "std:lang/parser"
@@ -101,8 +101,8 @@ Interpreter :: struct {
 	default_context: u64,
 	// The values of `Allocator_Mode` and `Allocator_Error` of `std:memory`, in the order of `Run_Allocator_Mode` and
 	// `Run_Allocator_Error`, read by name at the first call of the allocator of a run.
-	allocator_modes:  [len(RUN_ALLOCATOR_MODE_NAMES)]i64,
-	allocator_errors: [len(RUN_ALLOCATOR_ERROR_NAMES)]i64,
+	allocator_modes:  [8]i64,
+	allocator_errors: [4]i64,
 	allocator_names:  bool,
 }
 
@@ -254,7 +254,7 @@ interpret_run :: proc(ev: ^checker.Ct_Eval, file_index: checker.File_Id, node: u
 		if !allocated do return {}, .Gave_Up
 		return_buffer = address
 	}
-	if !interpret_enter(interpreter, procedure, argument_values[:len(arguments)], return_buffer, NO_VALUE) do return {}, .Gave_Up
+	if !interpret_enter(interpreter, procedure, argument_values[:len(arguments)], return_buffer, NO_VALUE, file_index, program.files[file_index].ast.nodes[node].token, callee) do return {}, .Failed if interpreter.failed else .Gave_Up
 	result, finished := interpret_loop(interpreter)
 	if !finished do return {}, .Failed if interpreter.failed else .Gave_Up
 	if result_type == checker.TYPE_INVALID || result_type == checker.TYPE_VOID || program.types[result_type].kind == .Void {
@@ -274,6 +274,145 @@ interpret_run :: proc(ev: ^checker.Ct_Eval, file_index: checker.File_Id, node: u
 	converted, converted_ok := interpret_value_of(program, result_type, result)
 	if !converted_ok do return {}, .Gave_Up
 	return converted, .Done
+}
+
+// `checker.run_modify_on_ir`: lowers and executes a `#modify` block on the IR interpreter, updating `values` in place
+// and returning `(ok_bool, err_msg, ran_ok)`.
+interpret_run_modify :: proc(program: ^checker.Program, file_index: checker.File_Id, block_node: u32, first_local: u32, local_count: u32, param_count: u32, values: []checker.Ct_Value, call_file: checker.File_Id, call_tok: u32) -> (ok_bool: bool, err_msg: string, ran_ok: bool) {
+	interpreter := interpreter_of(program)
+	if interpreter == nil do return false, "", false
+	nested := interpreter.evaluation != nil
+	if nested && interpreter.nested_depth >= INTERPRET_MAX_NESTED do return false, "", false
+	ev := checker.Ct_Eval{
+		program        = program,
+		pool           = program.ct_eval_pool,
+		forbid_globals = true,
+		run_placed     = true,
+		run_file       = call_file,
+		run_token      = call_tok,
+	}
+	saved_run := interpreter.run
+	saved_eval := interpreter.evaluation
+	saved_owns := interpreter.owns_globals
+	saved_failed := interpreter.failed
+	saved_context := interpreter.context_address
+	saved_default_context := interpreter.default_context
+	saved_steps := interpreter.steps
+	saved_reg_count := interpreter.register_count
+	saved_frames := interpreter.frames
+	saved_journal_count := interpreter.symbol_journal_count
+	saved_mem_mark := memory.arena_mark(&interpreter.memory)
+	saved_data_mark := memory.arena_mark(&interpreter.data)
+	saved_expr_mark := memory.arena_mark(&interpreter.expression)
+	nested_frame_storage: [16]Interpret_Frame = ---
+	interpreter.next_run += 1
+	interpreter.run = interpreter.next_run
+	interpreter.evaluation = &ev
+	interpreter.owns_globals = false
+	interpreter.failed = false
+	interpreter.context_address = 0
+	interpreter.default_context = 0
+	interpreter.steps = 0
+	if nested {
+		interpreter.nested_depth += 1
+		interpreter.frames = collections.stack_make(nested_frame_storage[:], memory.arena_allocator(&interpreter.expression))
+	} else {
+		interpreter.register_count = 0
+		interpreter.frames.count = 0
+		interpreter.symbol_journal_count = 0
+		memory.arena_reset(&interpreter.memory, memory.Arena_Mark{used = 0})
+		interpreter.memory = os.arena_discard(interpreter.memory)
+		memory.arena_reset(&interpreter.data, memory.Arena_Mark{used = 0})
+		interpreter.data = os.arena_discard(interpreter.data)
+		memory.arena_reset(&interpreter.expression, memory.Arena_Mark{used = 0})
+	}
+	defer {
+		if nested {
+			for interpreter.symbol_journal_count > saved_journal_count {
+				interpreter.symbol_journal_count -= 1
+				saved := interpreter.symbol_journal[interpreter.symbol_journal_count]
+				interpreter.symbol_addresses[saved.symbol] = saved.address
+				interpreter.symbol_runs[saved.symbol] = saved.run
+			}
+			memory.arena_reset(&interpreter.memory, saved_mem_mark)
+			memory.arena_reset(&interpreter.data, saved_data_mark)
+			memory.arena_reset(&interpreter.expression, saved_expr_mark)
+			interpreter.frames = saved_frames
+			interpreter.register_count = saved_reg_count
+			interpreter.steps = saved_steps
+			interpreter.context_address = saved_context
+			interpreter.default_context = saved_default_context
+			interpreter.failed = saved_failed
+			interpreter.owns_globals = saved_owns
+			interpreter.run = saved_run
+			interpreter.evaluation = saved_eval
+			interpreter.nested_depth -= 1
+		} else {
+			interpreter.evaluation = nil
+		}
+	}
+	raw, allocated := memory.arena_allocate_bytes(&interpreter.expression, size_of(Interpret_Function), align_of(Interpret_Function))
+	if !allocated do return false, "", false
+	procedure := (^Interpret_Function)(raw_data(raw))
+	saved_in_codegen := program.in_codegen
+	program.in_codegen = true
+	program.lowering_for_run = true
+	function, failure := lower_modify_block(&interpreter.expression, program, file_index, block_node, first_local, local_count, param_count)
+	program.in_codegen = saved_in_codegen
+	program.lowering_for_run = false
+	if failure.refused do return false, "", false
+	procedure.function = function
+	if !interpret_prepare(interpreter, procedure, &interpreter.expression) do return false, "", false
+
+	param_ptrs: [checker.MAX_POLY_PARAMS]u64
+	for i in u32(0) ..< param_count {
+		lt := program.locals[first_local + i].type_id
+		lsize := program.types[checker.type_unwrap_distinct(program, lt)].size
+		addr, aok := interpret_allocate(interpreter, max(lsize, 1), 16, true)
+		if !aok || !interpret_write_value(interpreter, addr, lt, values[i], ev.pool) do return false, "", false
+		param_ptrs[i] = addr
+	}
+	return_buffer, rb_ok := interpret_allocate(interpreter, 24, 8, true)
+	if !rb_ok do return false, "", false
+	if !interpret_enter(interpreter, procedure, param_ptrs[:param_count], return_buffer, NO_VALUE, call_file, call_tok, 0) do return false, "", false
+	_, finished := interpret_loop(interpreter)
+	if !finished do return false, "", false
+
+	ok_bits, ok_loaded := interpret_load(interpreter, return_buffer, .Unsigned_8)
+	if !ok_loaded do return false, "", false
+	msg_val, msg_loaded := interpret_read_value(interpreter, &ev, return_buffer + 8, checker.TYPE_STRING)
+	if !msg_loaded do return false, "", false
+	for i in u32(0) ..< param_count {
+		lt := program.locals[first_local + i].type_id
+		updated, uok := interpret_read_value(interpreter, &ev, param_ptrs[i], lt)
+		if !uok do return false, "", false
+		values[i] = updated
+	}
+	return ok_bits != 0, msg_val.str_val, true
+}
+
+// Evaluates a `#context_default`, constant, or global initializer into `dst_addr` without using `ct_eval_expr`:
+// folds constants directly via `constant_value_fold`, and runs non-constant expressions on the IR interpreter.
+interpret_eval_init :: proc(interpreter: ^Interpreter, file_index: checker.File_Id, node: u32, target_type: checker.Type_Id, dst_addr: u64, allow_run: bool) -> bool {
+	program := interpreter.program
+	ev := interpreter.evaluation
+	if ev == nil do return false
+	scratch := ev^
+	scratch.constant_value = !allow_run
+	val, folded := checker.constant_value_fold(&scratch, file_index, node, target_type)
+	if folded && !scratch.had_error {
+		val = checker.ct_coerce(&scratch, val, target_type, file_index, program.files[file_index].ast.nodes[node].token)
+		if !scratch.had_error {
+			ev.pool_count = scratch.pool_count
+			ev.steps = scratch.steps
+			return interpret_write_value(interpreter, dst_addr, target_type, val, scratch.pool)
+		}
+	}
+	if !allow_run do return false
+	if !checker.check_run_operand(program, file_index, node, target_type, nil) do return false
+	res, outcome := interpret_run(ev, file_index, node, 0, nil, target_type)
+	if outcome != .Done do return false
+	return interpret_write_value(interpreter, dst_addr, target_type, res, ev.pool)
 }
 
 // Gives the procedure of `symbol`, lowered at its first call: its body is checked first, as the interpreter of the AST
@@ -504,14 +643,9 @@ interpret_context_ready :: proc(interpreter: ^Interpreter) -> bool {
 		// has no handler of the system: its failed check is an error of the compiler (src/md/features/context.md).
 		if default.field_index < 2 || default.field_index >= record.field_count || default.system do continue
 		field := &program.fields[record.first_field + default.field_index]
-		value := checker.ct_eval_expr(&scratch, default.file_index, default.value_node, field.type_id)
-		if scratch.had_error do return false
-		value = checker.ct_coerce(&scratch, value, field.type_id, default.file_index, program.files[default.file_index].ast.nodes[default.value_node].token)
-		if scratch.had_error do return false
-		if !interpret_write_value(interpreter, address + u64(field.offset), field.type_id, value, scratch.pool) do return false
+		if !interpret_eval_init(interpreter, default.file_index, default.value_node, field.type_id, address + u64(field.offset), true) do return false
 	}
-	ev.pool_count = scratch.pool_count
-	ev.steps = scratch.steps
+	_ = scratch
 	if !interpret_store(interpreter, address, .Integer_64, INTERPRET_RUN_ALLOCATOR) do return false
 	if !interpret_store(interpreter, address + u64(checker.CONTEXT_OFFSET_TEMP_ALLOCATOR), .Integer_64, INTERPRET_RUN_ALLOCATOR) do return false
 	interpreter.default_context = address
@@ -657,33 +791,15 @@ interpret_symbol_address :: proc(interpreter: ^Interpreter, symbol: u32) -> (add
 	if s.kind == .Const && s.const_ct_id != 0 {
 		if !interpret_write_value(interpreter, address, s.type_id, program.ct_values[s.const_ct_id], program.ct_values) do return 0, false
 	} else if s.kind == .Const {
-		// A literal with no `#run` has no value of the interpreter of the AST, as the writer writes it from its nodes: the
-		// interpreter of the AST evaluates it here.
-		ev := interpreter.evaluation
-		if ev == nil do return 0, false
 		initial := program.files[s.file_index].ast.nodes[s.decl_node].b
-		scratch := ev^
-		value := checker.ct_eval_expr(&scratch, s.file_index, initial, s.type_id)
-		if scratch.had_error do return 0, false
-		value = checker.ct_coerce(&scratch, value, s.type_id, s.file_index, program.files[s.file_index].ast.nodes[initial].token)
-		if scratch.had_error do return 0, false
-		ev.pool_count = scratch.pool_count
-		ev.steps = scratch.steps
-		if !interpret_write_value(interpreter, address, s.type_id, value, ev.pool) do return 0, false
+		if !interpret_eval_init(interpreter, s.file_index, initial, s.type_id, address, false) do return 0, false
 	} else {
 		ev := interpreter.evaluation
 		if !interpreter.owns_globals || ev == nil do return 0, false
 		initial := interpret_initial_value(program, s)
 		// A global with no initial value is zero, as the bytes of the data are.
 		if initial != parser.NO_NODE {
-			scratch := ev^
-			value := checker.ct_eval_expr(&scratch, s.file_index, initial, s.type_id)
-			if scratch.had_error do return 0, false
-			if s.type_id != checker.TYPE_INVALID do value = checker.ct_coerce(&scratch, value, s.type_id, s.file_index, program.files[s.file_index].ast.nodes[initial].token)
-			if scratch.had_error do return 0, false
-			ev.pool_count = scratch.pool_count
-			ev.steps = scratch.steps
-			if !interpret_write_value(interpreter, address, s.type_id, value, ev.pool) do return 0, false
+			if !interpret_eval_init(interpreter, s.file_index, initial, s.type_id, address, true) do return 0, false
 		}
 	}
 	if interpreter.nested_depth > 0 {
@@ -718,7 +834,7 @@ interpret_host :: proc(interpreter: ^Interpreter, address: u64, size: u32) -> (p
 }
 
 // Starts a call of `procedure`: its frame, its slots, its constants and its parameters.
-interpret_enter :: proc(interpreter: ^Interpreter, procedure: ^Interpret_Function, arguments: []u64, return_buffer: u64, result: Value_Id) -> bool #no_bounds_check {
+interpret_enter :: proc(interpreter: ^Interpreter, procedure: ^Interpret_Function, arguments: []u64, return_buffer: u64, result: Value_Id, call_file: checker.File_Id, call_token: u32, symbol: u32) -> bool #no_bounds_check {
 	if !interpret_statics(interpreter, procedure) do return false
 	function := &procedure.function
 	base := interpreter.register_count
@@ -765,9 +881,15 @@ interpret_enter :: proc(interpreter: ^Interpreter, procedure: ^Interpret_Functio
 		registers[index] = arguments[position] if int(position) < len(arguments) else 0
 	}
 	interpreter.register_count = needed
-	// The interpreter of the AST stops a recursion at `CT_MAX_DEPTH` calls with an error; until it goes (sub-step 5),
-	// a run that nests as deep gives up, so the two give the same diagnostic.
-	if interpreter.frames.count >= u32(checker.CT_MAX_DEPTH) do return false
+	if interpreter.frames.count >= u32(checker.CT_MAX_DEPTH) {
+		if ev := interpreter.evaluation; ev != nil && symbol > 0 {
+			checker.ct_fail_recursion(ev, call_file, call_token, symbol)
+			checker.ct_error_report(interpreter.program, ev)
+			ev.error_reported = true
+		}
+		interpreter.failed = true
+		return false
+	}
 	return collections.stack_push(&interpreter.frames, Interpret_Frame{procedure = procedure, values = base, block = Block_Id(0), memory_mark = mark, result = result})
 }
 
@@ -783,7 +905,15 @@ interpret_loop :: proc(interpreter: ^Interpreter) -> (result: u64, finished: boo
 		v := list.items[frame.index]
 		frame.index += 1
 		interpreter.steps += 1
-		if interpreter.steps > INTERPRET_STEP_BUDGET do return 0, false
+		if interpreter.steps > INTERPRET_STEP_BUDGET {
+			if ev := interpreter.evaluation; ev != nil {
+				checker.ct_fail(ev, ev.run_file, ev.run_token, "#run exceeded compile-time step budget")
+				checker.ct_error_report(program, ev)
+				ev.error_reported = true
+			}
+			interpreter.failed = true
+			return 0, false
+		}
 		kind := function.types[v]
 		a := Value_Id(function.operand_a[v])
 		b := Value_Id(function.operand_b[v])
@@ -1058,7 +1188,7 @@ interpret_invoke_assertion_handler :: proc(interpreter: ^Interpreter, file_index
 		interpreter.register_count = saved_reg_count
 	}
 	args := [2]u64{msg_addr, place_addr}
-	if !interpret_enter(interpreter, procedure, args[:], 0, NO_VALUE) do return false
+	if !interpret_enter(interpreter, procedure, args[:], 0, NO_VALUE, file_index, token, handler_sym) do return false
 	_, _ = interpret_loop(interpreter)
 	return interpreter.failed
 }
@@ -1075,8 +1205,12 @@ interpret_report_fault :: proc(interpreter: ^Interpreter, file_index: checker.Fi
 		rf := &program.files[ev.run_file]
 		if int(ev.run_token) < len(rf.ast.tokens) {
 			rloc := checker.file_location_of(program, ev.run_file, rf.ast.tokens[ev.run_token].start)
-			note := format.to_string("reached from #run at {}:{}", rf.output_path, rloc.line, allocator = memory.arena_allocator(program.arena))
-			checker.program_note(program, .Note, note)
+			nb := strings.builder_make(0, memory.arena_allocator(program.arena))
+			_, _ = strings.builder_write_string(&nb, "reached from #run at ")
+			_, _ = strings.builder_write_string(&nb, rf.output_path)
+			_ = strings.builder_write_byte(&nb, ':')
+			_, _ = strings.builder_write_i64(&nb, i64(rloc.line))
+			checker.program_note(program, .Note, strings.to_string(&nb))
 		}
 	}
 	ev.had_error = true
@@ -1092,10 +1226,33 @@ interpret_bounds_fault :: proc(interpreter: ^Interpreter, function: ^Ir_Function
 	token := function.operand_c[v]
 	is_slice := (function.flags[v] & FLAG_BOUNDS_SLICE) != 0
 	use_default := (function.flags[v] & FLAG_CHECK_DEFAULT_CONTEXT) != 0
-	handler_msg := format.to_string("slice bound {} is out of the bounds 0..={}", i64(index), i64(limit) - 1, allocator = alloc) if is_slice else format.to_string("index {} is out of the bounds 0..<{}", i64(index), i64(limit), allocator = alloc)
-	if interpret_invoke_assertion_handler(interpreter, file_index, proc_sym, token, handler_msg, use_default) do return
-	err_msg := format.to_string("the slice bound `{}` is outside a length of `{}`", i64(index), i64(limit) - 1, allocator = alloc) if is_slice else format.to_string("the index `{}` is outside a length of `{}`", i64(index), i64(limit), allocator = alloc)
-	interpret_report_fault(interpreter, file_index, token, err_msg)
+	hb := strings.builder_make(0, alloc)
+	if is_slice {
+		_, _ = strings.builder_write_string(&hb, "slice bound ")
+		_, _ = strings.builder_write_i64(&hb, i64(index))
+		_, _ = strings.builder_write_string(&hb, " is out of the bounds 0..=")
+		_, _ = strings.builder_write_i64(&hb, i64(limit) - 1)
+	} else {
+		_, _ = strings.builder_write_string(&hb, "index ")
+		_, _ = strings.builder_write_i64(&hb, i64(index))
+		_, _ = strings.builder_write_string(&hb, " is out of the bounds 0..<")
+		_, _ = strings.builder_write_i64(&hb, i64(limit))
+	}
+	if interpret_invoke_assertion_handler(interpreter, file_index, proc_sym, token, strings.to_string(&hb), use_default) do return
+	eb := strings.builder_make(0, alloc)
+	if is_slice {
+		_, _ = strings.builder_write_string(&eb, "the slice bound `")
+		_, _ = strings.builder_write_i64(&eb, i64(index))
+		_, _ = strings.builder_write_string(&eb, "` is outside a length of `")
+		_, _ = strings.builder_write_i64(&eb, i64(limit) - 1)
+	} else {
+		_, _ = strings.builder_write_string(&eb, "the index `")
+		_, _ = strings.builder_write_i64(&eb, i64(index))
+		_, _ = strings.builder_write_string(&eb, "` is outside a length of `")
+		_, _ = strings.builder_write_i64(&eb, i64(limit))
+	}
+	_ = strings.builder_write_byte(&eb, '`')
+	interpret_report_fault(interpreter, file_index, token, strings.to_string(&eb))
 }
 
 interpret_trap_fault :: proc(interpreter: ^Interpreter, function: ^Ir_Function, v: Value_Id) {
@@ -1141,6 +1298,19 @@ interpret_host_builtin :: proc(interpreter: ^Interpreter, function: ^Ir_Function
 	file_index := checker.File_Id(registers[ir_operand(function, Value_Id(function.extra.items[list + 1]))])
 	tok := u32(registers[ir_operand(function, Value_Id(function.extra.items[list + 2]))])
 	dst_addr := registers[ir_operand(function, Value_Id(function.extra.items[list + 3]))]
+	if builtin_id == checker.BUILTIN_IMPORT_AVAILABLE {
+		res := checker.ct_import_available(ev, file_index, tok)
+		if ev.had_error {
+			if !ev.error_reported {
+				checker.ct_error_report(program, ev)
+				ev.error_reported = true
+			}
+			interpreter.failed = true
+			return false
+		}
+		registers[v] = u64(res.int_val)
+		return true
+	}
 	argc := int(count) - 3
 	if argc > checker.WS_MAX_BUILTIN_ARGS do return false
 	ct_args: [checker.WS_MAX_BUILTIN_ARGS]checker.Ct_Value
@@ -1558,7 +1728,7 @@ interpret_call :: proc(interpreter: ^Interpreter, frame: ^Interpret_Frame, v: Va
 	if outcome == .Failed do interpreter.failed = true
 	if outcome != .Done do return false
 	result := v if function.types[v] != .Void else NO_VALUE
-	return interpret_enter(interpreter, procedure, arguments, return_buffer, result)
+	return interpret_enter(interpreter, procedure, arguments, return_buffer, result, call_file, call_token, symbol)
 }
 
 // Keeps a value of `kind` in 64 bits as the IR keeps it: sign-extended for a signed kind, zero-extended else.
@@ -1705,7 +1875,8 @@ interpret_convert :: proc(source: Ir_Type, target: Ir_Type, flags: u8, value: u6
 		if target == .Float_32 do return interpret_f32_bits(f32(number)), true
 		return interpret_f64_bits(number), true
 	}
-	if number != number || number >= 9223372036854775807.0 || number < -9223372036854775808.0 do return 0, false
+	// 2^63 and -2^63 as IEEE-754 f64 bit patterns (avoids 19-digit float literal parsing in fm2).
+	if number != number || number >= transmute(f64)u64(0x43E0_0000_0000_0000) || number < transmute(f64)u64(0xC3E0_0000_0000_0000) do return 0, false
 	truncated := i64(number)
 	return interpret_normalize(target, u64(truncated)), true
 }
@@ -1819,8 +1990,10 @@ interpret_write_value :: proc(interpreter: ^Interpreter, address: u64, type_id: 
 		if !ok do return false
 		return interpret_store(interpreter, address, interpret_ir_kind(program, type_id), bits)
 	case .Slice:
-		// An aggregate of the elements; the other forms of a slice of the interpreter of the AST (a pointer into its pool,
-		// its bytes) give up.
+		if value.kind == .Int && value.int_val == 0 {
+			return interpret_store(interpreter, address, .Integer_64, 0) && interpret_store(interpreter, address + 8, .Integer_64, 0)
+		}
+		// An aggregate of the elements.
 		if (value.kind == .Bytes || value.kind == .String) && checker.type_unwrap_distinct(program, t.element_type) == checker.TYPE_U8 {
 			bytes := u64(0)
 			if len(value.str_val) > 0 {
@@ -1880,6 +2053,7 @@ interpret_write_value :: proc(interpreter: ^Interpreter, address: u64, type_id: 
 		if value.kind != .Aggregate do return false
 		for index in u32(0) ..< min(value.elem_count, t.field_count) {
 			field := &program.fields[t.first_field + index]
+			if t.kind == .Struct && field.is_placed do continue
 			if !interpret_write_value(interpreter, address + u64(field.offset), field.type_id, values[value.first_elem + index], values) do return false
 		}
 		return true
