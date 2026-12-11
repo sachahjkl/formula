@@ -9,6 +9,7 @@
 #import "std:collections"
 #import "std:crypto"
 #import "std:crypto/ed25519"
+#import "std:crypto/rsa"
 #import "std:crypto/x25519"
 #import "std:memory"
 net :: #import "std:net/address"
@@ -31,12 +32,14 @@ Client_Options :: struct {
 	port:             u16,               // 0 defaults to ~/.ssh/config Port or 22
 	user:             string,            // empty defaults to ~/.ssh/config User or OS user
 	password:         string,            // optional password auth fallback
-	identity_file:    string,            // optional path to OpenSSH Ed25519 private key
+	identity_file:    string,            // optional path to OpenSSH Ed25519 or RSA private key
 	private_key:      ^Ed25519_Keypair,  // optional in-memory Ed25519 keypair
+	rsa_private_key:  ^Rsa_Keypair,      // optional in-memory RSA keypair
+	identities_only:  bool,              // only use explicitly configured keys, never unrelated agent keys
 	agent_path:       string,            // optional SSH_AUTH_SOCK / named pipe override
 	host_key_policy:  Host_Key_Policy,   // defaults to .Trust_On_First_Use
 	known_hosts_path: string,            // empty defaults to ~/.ssh/known_hosts
-	use_ssh_config:   bool,              // resolve HostName/User/Port/IdentityFile from ~/.ssh/config
+	use_ssh_config:   bool,              // resolve HostName/User/Port/IdentityFile/IdentitiesOnly from ~/.ssh/config
 	timeout:          temporal.Duration, // connect & handshake timeout (<= 0 defaults to 10s)
 }
 
@@ -306,7 +309,7 @@ verify_host_key :: proc(
 }
 
 // ============================================================================
-// Authentication (Agent + OpenSSH Ed25519 Key File + Password)
+// Authentication (Agent + OpenSSH Ed25519 / RSA Key File + Password)
 // ============================================================================
 
 @(private)
@@ -354,7 +357,7 @@ try_auth_publickey :: proc(
 	payload_out: []u8,
 	raw_wire:    []u8,
 ) -> (authed: bool, err: Error) {
-	req_buf: [2048]u8
+	req_buf: [4096]u8
 	w := wire_writer_make(req_buf[:])
 	_ = wire_write_u8(&w, MSG_USERAUTH_REQUEST)
 	_ = wire_write_string(&w, user)
@@ -382,7 +385,7 @@ try_auth_keypair :: proc(
 	pub_buf: [64]u8
 	pub_blob := encode_ed25519_public_blob(pub_buf[:], kp.public_key) or { return false, .Protocol_Error }
 
-	sign_buf: [512]u8
+	sign_buf: [2048]u8
 	sign_data := build_publickey_sign_data(sign_buf[:], c.session_id, user, "ssh-ed25519", pub_blob) or { return false, .Buffer_Too_Small }
 
 	sig := ed25519.sign(kp.seed, sign_data)
@@ -390,6 +393,156 @@ try_auth_keypair :: proc(
 	sig_blob := encode_ed25519_signature_blob(sig_buf[:], sig) or { return false, .Protocol_Error }
 
 	return try_auth_publickey(c, user, "ssh-ed25519", pub_blob, sig_blob, payload_out, raw_wire)
+}
+
+@(private)
+try_auth_rsa_keypair :: proc(
+	c:           ^Ssh_Client,
+	user:        string,
+	kp:          ^Rsa_Keypair,
+	payload_out: []u8,
+	raw_wire:    []u8,
+) -> (authed: bool, err: Error) {
+	pub_buf: [1024]u8
+	pub_blob := encode_rsa_public_blob(pub_buf[:], kp.modulus[:kp.modulus_len], kp.exponent) or {
+		return false, .Protocol_Error
+	}
+	private_key := rsa_keypair_as_private_key(kp)
+
+	// RFC 8332: try rsa-sha2-512 first, then fall back to rsa-sha2-256.
+	algorithms := [2]string{"rsa-sha2-512", "rsa-sha2-256"}
+	hashes := [2]rsa.Hash_Algorithm{.Sha512, .Sha256}
+	for index in 0 ..< 2 {
+		alg_name := algorithms[index]
+		sign_buf: [2048]u8
+		sign_data := build_publickey_sign_data(sign_buf[:], c.session_id, user, alg_name, pub_blob) or {
+			return false, .Buffer_Too_Small
+		}
+		raw_sig_buf: [rsa.MAX_MODULUS_BYTES]u8
+		raw_sig := rsa.sign_pkcs1_v15(private_key, hashes[index], sign_data, raw_sig_buf[:]) or {
+			return false, .Protocol_Error
+		}
+		sig_buf: [1024]u8
+		sig_blob := encode_rsa_signature_blob(sig_buf[:], alg_name, raw_sig) or {
+			return false, .Protocol_Error
+		}
+		ok := try_auth_publickey(c, user, alg_name, pub_blob, sig_blob, payload_out, raw_wire) or a_err {
+			return false, a_err
+		}
+		if ok do return true, .None
+	}
+	return false, .None
+}
+
+@(private)
+try_auth_agent_identity :: proc(
+	c:           ^Ssh_Client,
+	user:        string,
+	identity:    ^Agent_Identity,
+	agent_path:  string,
+	payload_out: []u8,
+	raw_wire:    []u8,
+) -> (authed: bool, err: Error) {
+	pblob := identity.blob[:identity.blob_len]
+	if !identity.is_rsa {
+		sbuf: [2048]u8
+		sdata := build_publickey_sign_data(sbuf[:], c.session_id, user, "ssh-ed25519", pblob) or {
+			return false, .None
+		}
+		sig_out: [1024]u8
+		sig_blob := agent_sign(pblob, sdata, sig_out[:], agent_path, 0) or { return false, .None }
+		return try_auth_publickey(c, user, "ssh-ed25519", pblob, sig_blob, payload_out, raw_wire)
+	}
+
+	algorithms := [2]string{"rsa-sha2-512", "rsa-sha2-256"}
+	flags_list := [2]u32{SSH_AGENT_RSA_SHA2_512, SSH_AGENT_RSA_SHA2_256}
+	for index in 0 ..< 2 {
+		alg := algorithms[index]
+		sbuf: [2048]u8
+		sdata := build_publickey_sign_data(sbuf[:], c.session_id, user, alg, pblob) or { continue }
+		sig_out: [1024]u8
+		sig_blob := agent_sign(pblob, sdata, sig_out[:], agent_path, flags_list[index]) or { continue }
+		ok := try_auth_publickey(c, user, alg, pblob, sig_blob, payload_out, raw_wire) or a_err {
+			return false, a_err
+		}
+		if ok do return true, .None
+	}
+	return false, .None
+}
+
+@(private)
+try_auth_loaded_key :: proc(
+	c:           ^Ssh_Client,
+	user:        string,
+	loaded_key:  ^Private_Key,
+	check_agent: bool,
+	agent_path:  string,
+	payload_out: []u8,
+	raw_wire:    []u8,
+) -> (authed: bool, err: Error) {
+	if check_agent {
+		pub_buf: [1024]u8
+		pub_blob: []u8
+		pub_ok := false
+		switch loaded_key.kind {
+		case .None:
+			return false, .None
+		case .Ed25519:
+			pub_blob, pub_ok = encode_ed25519_public_blob(pub_buf[:], loaded_key.ed25519.public_key)
+		case .Rsa:
+			pub_blob, pub_ok = encode_rsa_public_blob(
+				pub_buf[:],
+				loaded_key.rsa.modulus[:loaded_key.rsa.modulus_len],
+				loaded_key.rsa.exponent,
+			)
+		}
+		if pub_ok {
+			ids: [16]Agent_Identity
+			if id_count, lerr := agent_list_identities(ids[:], agent_path); lerr == .None && id_count > 0 {
+				for index in 0 ..< id_count {
+					if memory.bytes_equal(ids[index].blob[:ids[index].blob_len], pub_blob) {
+						ok := try_auth_agent_identity(c, user, &ids[index], agent_path, payload_out, raw_wire) or a_err {
+							return false, a_err
+						}
+						if ok do return true, .None
+					}
+				}
+			}
+		}
+	}
+
+	switch loaded_key.kind {
+	case .None:
+		return false, .None
+	case .Ed25519:
+		return try_auth_keypair(c, user, &loaded_key.ed25519, payload_out, raw_wire)
+	case .Rsa:
+		return try_auth_rsa_keypair(c, user, &loaded_key.rsa, payload_out, raw_wire)
+	}
+	return false, .None
+}
+
+@(private)
+try_auth_identity_file :: proc(
+	c:           ^Ssh_Client,
+	user:        string,
+	key_path:    string,
+	check_agent: bool,
+	agent_path:  string,
+	payload_out: []u8,
+	raw_wire:    []u8,
+) -> (authed: bool, err: Error) {
+	if len(key_path) == 0 do return false, .None
+	kbytes, kerr := os.read_entire_file(key_path, context.temp_allocator)
+	if kerr == .Out_Of_Memory do return false, .Out_Of_Memory
+	if kerr != .None || len(kbytes) == 0 do return false, .None
+	defer crypto.wipe(kbytes)
+
+	loaded_key, perr := parse_openssh_private_key(transmute(string)kbytes)
+	defer private_key_wipe(&loaded_key)
+	if perr != .None do return false, .None
+
+	return try_auth_loaded_key(c, user, &loaded_key, check_agent, agent_path, payload_out, raw_wire)
 }
 
 @(private)
@@ -428,6 +581,7 @@ ssh_connect :: proc(opts: Client_Options, allocator: Allocator = context.allocat
 	port := opts.port
 	user := opts.user
 	identity_file := opts.identity_file
+	identities_only := opts.identities_only
 	agent_path := opts.agent_path
 
 	// Resolve ~/.ssh/config if enabled.
@@ -444,6 +598,7 @@ ssh_connect :: proc(opts: Client_Options, allocator: Allocator = context.allocat
 				if port == 0 && cfg.port != 0 do port = cfg.port
 				if len(user) == 0 && len(cfg.user) > 0 do user = cfg.user
 				if len(identity_file) == 0 && len(cfg.identity_file) > 0 do identity_file = cfg.identity_file
+				if !identities_only && cfg.identities_only do identities_only = true
 				if len(agent_path) == 0 && len(cfg.identity_agent) > 0 do agent_path = cfg.identity_agent
 			}
 		}
@@ -612,48 +767,57 @@ ssh_connect :: proc(opts: Client_Options, allocator: Allocator = context.allocat
 		return nil, .Protocol_Error
 	}
 
-	// 6. Authenticate: in-memory key -> SSH agent -> key file -> password.
+	// 6. Authenticate: in-memory key -> (agent if !identities_only) -> key file -> password.
 	authed := false
 	if !authed && opts.private_key != nil {
 		ok := try_auth_keypair(c, user, opts.private_key, rx_pay, rx_wire) or a_err { return nil, a_err }
 		authed = ok
 	}
-	if !authed {
-		ids: [16]Agent_Identity
-		if id_count, lerr := agent_list_identities(ids[:], agent_path); lerr == .None && id_count > 0 {
-			for i in 0 ..< id_count {
-				pblob := ids[i].blob[:ids[i].blob_len]
-				alg := ids[i].is_rsa ? "rsa-sha2-512" : "ssh-ed25519"
-				flags := ids[i].is_rsa ? SSH_AGENT_RSA_SHA2_512 : u32(0)
-				sbuf: [1536]u8
-				sdata := build_publickey_sign_data(sbuf[:], c.session_id, user, alg, pblob) or { continue }
-				sig_out: [1024]u8
-				sig_blob := agent_sign(pblob, sdata, sig_out[:], agent_path, flags) or { continue }
-				ok := try_auth_publickey(c, user, alg, pblob, sig_blob, rx_pay, rx_wire) or a_err { return nil, a_err }
-				if ok { authed = true; break }
-			}
-		}
+	if !authed && opts.rsa_private_key != nil {
+		ok := try_auth_rsa_keypair(c, user, opts.rsa_private_key, rx_pay, rx_wire) or a_err { return nil, a_err }
+		authed = ok
 	}
-	if !authed {
-		key_path := expand_tilde_path(identity_file, context.temp_allocator) or { return nil, .Out_Of_Memory }
-		if len(key_path) == 0 {
-			home := user_home_dir(context.temp_allocator)
-			if len(home) > 0 {
-				sep := target.OS == .Windows ? "\\" : "/"
-				joined_key_path := strings.concatenate([]string{home, sep, ".ssh", sep, "id_ed25519"}, context.temp_allocator) or { return nil, .Out_Of_Memory }
-				key_path = joined_key_path
+	if !authed && identities_only {
+		if len(identity_file) > 0 {
+			key_path := expand_tilde_path(identity_file, context.temp_allocator) or { return nil, .Out_Of_Memory }
+			ok := try_auth_identity_file(c, user, key_path, true, agent_path, rx_pay, rx_wire) or a_err {
+				return nil, a_err
+			}
+			authed = ok
+		}
+	} else {
+		if !authed {
+			ids: [16]Agent_Identity
+			if id_count, lerr := agent_list_identities(ids[:], agent_path); lerr == .None && id_count > 0 {
+				for i in 0 ..< id_count {
+					ok := try_auth_agent_identity(c, user, &ids[i], agent_path, rx_pay, rx_wire) or a_err {
+						return nil, a_err
+					}
+					if ok { authed = true; break }
+				}
 			}
 		}
-		if len(key_path) > 0 {
-			kbytes, kerr := os.read_entire_file(key_path, context.temp_allocator)
-			if kerr == .Out_Of_Memory do return nil, .Out_Of_Memory
-			if kerr == .None && len(kbytes) > 0 {
-				defer crypto.wipe(kbytes)
-				kp, perr := parse_openssh_ed25519_private_key(transmute(string)kbytes)
-				defer ed25519_keypair_wipe(&kp)
-				if perr == .None {
-					ok := try_auth_keypair(c, user, &kp, rx_pay, rx_wire) or a_err { return nil, a_err }
-					authed = ok
+		if !authed {
+			if len(identity_file) > 0 {
+				key_path := expand_tilde_path(identity_file, context.temp_allocator) or { return nil, .Out_Of_Memory }
+				ok := try_auth_identity_file(c, user, key_path, false, agent_path, rx_pay, rx_wire) or a_err {
+					return nil, a_err
+				}
+				authed = ok
+			} else {
+				home := user_home_dir(context.temp_allocator)
+				if len(home) > 0 {
+					sep := target.OS == .Windows ? "\\" : "/"
+					default_names := [2]string{"id_ed25519", "id_rsa"}
+					for name in default_names {
+						key_path := strings.concatenate([]string{home, sep, ".ssh", sep, name}, context.temp_allocator) or {
+							return nil, .Out_Of_Memory
+						}
+						ok := try_auth_identity_file(c, user, key_path, false, agent_path, rx_pay, rx_wire) or a_err {
+							return nil, a_err
+						}
+						if ok { authed = true; break }
+					}
 				}
 			}
 		}

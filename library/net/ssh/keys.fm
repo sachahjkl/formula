@@ -1,12 +1,13 @@
 #module ssh
 
-// Freestanding OpenSSH Ed25519 key parsing, public-key/signature wire blobs
-// (RFC 8709), and `~/.ssh/known_hosts` matching (plain and `|1|` HMAC-SHA1
-// hashed hostnames). Imports zero OS modules.
+// Freestanding OpenSSH Ed25519 and RSA key parsing (OpenSSH v1 and PKCS#1 PEM),
+// public-key/signature wire blobs (RFC 8709 / RFC 8332), and `~/.ssh/known_hosts`
+// matching (plain and `|1|` HMAC-SHA1 hashed hostnames). Imports zero OS modules.
 
 #import "std:crypto"
 #import "std:crypto/ed25519"
 #import "std:crypto/legacy/sha1"
+#import "std:crypto/rsa"
 #import "std:encoding/base"
 #import "std:memory"
 #import "std:strings"
@@ -21,6 +22,70 @@ ed25519_keypair_wipe :: proc "contextless" (kp: ^Ed25519_Keypair) {
 	if kp == nil do return
 	crypto.wipe_value(&kp.seed)
 	crypto.wipe_value(&kp.public_key)
+}
+
+// Parsed RSA keypair from an OpenSSH or PKCS#1 private key file (up to 4096 bits).
+Rsa_Keypair :: struct {
+	modulus:              [rsa.MAX_MODULUS_BYTES]u8,
+	modulus_len:          int,
+	exponent:             u64,
+	private_exponent:     [rsa.MAX_MODULUS_BYTES]u8,
+	private_exponent_len: int,
+	prime_p:              [rsa.MAX_MODULUS_BYTES]u8,
+	prime_p_len:          int,
+	prime_q:              [rsa.MAX_MODULUS_BYTES]u8,
+	prime_q_len:          int,
+	qinv:                 [rsa.MAX_MODULUS_BYTES]u8,
+	qinv_len:             int,
+}
+
+rsa_keypair_wipe :: proc "contextless" (kp: ^Rsa_Keypair) {
+	if kp == nil do return
+	crypto.wipe_value(&kp.modulus)
+	crypto.wipe_value(&kp.private_exponent)
+	crypto.wipe_value(&kp.prime_p)
+	crypto.wipe_value(&kp.prime_q)
+	crypto.wipe_value(&kp.qinv)
+	kp.modulus_len = 0
+	kp.exponent = 0
+	kp.private_exponent_len = 0
+	kp.prime_p_len = 0
+	kp.prime_q_len = 0
+	kp.qinv_len = 0
+}
+
+// Borrows an `rsa.Private_Key` view backed by `kp`.
+rsa_keypair_as_private_key :: proc "contextless" (kp: ^Rsa_Keypair) -> rsa.Private_Key {
+	if kp == nil do return {}
+	return rsa.Private_Key{
+		modulus          = kp.modulus[:kp.modulus_len],
+		exponent         = kp.exponent,
+		private_exponent = kp.private_exponent[:kp.private_exponent_len],
+		prime_p          = kp.prime_p[:kp.prime_p_len],
+		prime_q          = kp.prime_q[:kp.prime_q_len],
+		qinv             = kp.qinv[:kp.qinv_len],
+	}
+}
+
+// Discriminant for a parsed SSH private key.
+Private_Key_Kind :: enum u8 {
+	None    = 0,
+	Ed25519 = 1,
+	Rsa     = 2,
+}
+
+// Parsed SSH private key holding either an Ed25519 or an RSA keypair.
+Private_Key :: struct {
+	kind:    Private_Key_Kind,
+	ed25519: Ed25519_Keypair,
+	rsa:     Rsa_Keypair,
+}
+
+private_key_wipe :: proc "contextless" (key: ^Private_Key) {
+	if key == nil do return
+	ed25519_keypair_wipe(&key.ed25519)
+	rsa_keypair_wipe(&key.rsa)
+	key.kind = .None
 }
 
 // Encodes an RFC 8709 `ssh-ed25519` public key wire blob (51 bytes:
@@ -63,8 +128,78 @@ parse_ed25519_signature_blob :: proc "contextless" (blob: []u8) -> (sig: ed25519
 	return sig, true
 }
 
+// Encodes an RFC 4253 `ssh-rsa` public key wire blob (`string "ssh-rsa" || mpint e || mpint n`).
+encode_rsa_public_blob :: proc "contextless" (out: []u8, modulus: []u8, exponent: u64) -> (blob: []u8, ok: bool) {
+	if len(modulus) < rsa.MIN_MODULUS_BYTES || len(modulus) > rsa.MAX_MODULUS_BYTES do return nil, false
+	if modulus[0] == 0 || (modulus[len(modulus) - 1] & 1) == 0 do return nil, false
+	if exponent < 3 || (exponent & 1) == 0 do return nil, false
+
+	exp_bytes := [8]u8{
+		u8((exponent >> 56) & 0xFF),
+		u8((exponent >> 48) & 0xFF),
+		u8((exponent >> 40) & 0xFF),
+		u8((exponent >> 32) & 0xFF),
+		u8((exponent >> 24) & 0xFF),
+		u8((exponent >> 16) & 0xFF),
+		u8((exponent >> 8) & 0xFF),
+		u8(exponent & 0xFF),
+	}
+
+	w := wire_writer_make(out)
+	if !wire_write_string(&w, "ssh-rsa") do return nil, false
+	if !wire_write_mpint(&w, exp_bytes[:]) do return nil, false
+	if !wire_write_mpint(&w, modulus) do return nil, false
+	return wire_written(&w), true
+}
+
+// Parses an RFC 4253 `ssh-rsa` public key wire blob, returning a borrowed `modulus` slice into `blob`.
+parse_rsa_public_blob :: proc "contextless" (blob: []u8) -> (modulus: []u8, exponent: u64, ok: bool) {
+	r := wire_reader_make(blob)
+	key_type, tok := wire_read_string(&r)
+	if !tok || key_type != "ssh-rsa" do return nil, 0, false
+	exp_raw, eok := wire_read_mpint(&r)
+	if !eok || len(exp_raw) == 0 || len(exp_raw) > 8 do return nil, 0, false
+	exp: u64 = 0
+	for byte_value in exp_raw {
+		exp = (exp << 8) | u64(byte_value)
+	}
+	if exp < 3 || (exp & 1) == 0 do return nil, 0, false
+
+	mod_raw, mok := wire_read_mpint(&r)
+	if !mok || wire_remaining(&r) != 0 do return nil, 0, false
+	if len(mod_raw) < rsa.MIN_MODULUS_BYTES || len(mod_raw) > rsa.MAX_MODULUS_BYTES do return nil, 0, false
+	if (mod_raw[len(mod_raw) - 1] & 1) == 0 do return nil, 0, false
+	return mod_raw, exp, true
+}
+
+// Encodes an RFC 8332 RSA signature wire blob (`string algorithm_name || string raw_signature`).
+encode_rsa_signature_blob :: proc "contextless" (
+	out:            []u8,
+	algorithm_name: string,
+	raw_signature:  []u8,
+) -> (blob: []u8, ok: bool) {
+	if len(algorithm_name) == 0 do return nil, false
+	if len(raw_signature) < rsa.MIN_MODULUS_BYTES || len(raw_signature) > rsa.MAX_MODULUS_BYTES do return nil, false
+	w := wire_writer_make(out)
+	if !wire_write_string(&w, algorithm_name) do return nil, false
+	if !wire_write_bytes(&w, raw_signature) do return nil, false
+	return wire_written(&w), true
+}
+
+// Parses an RFC 8332 RSA signature wire blob, returning borrowed slices into `blob`.
+parse_rsa_signature_blob :: proc "contextless" (blob: []u8) -> (algorithm_name: string, raw_signature: []u8, ok: bool) {
+	r := wire_reader_make(blob)
+	alg, aok := wire_read_string(&r)
+	if !aok do return "", nil, false
+	if alg != "rsa-sha2-512" && alg != "rsa-sha2-256" && alg != "ssh-rsa" do return "", nil, false
+	sig, sok := wire_read_bytes(&r)
+	if !sok || wire_remaining(&r) != 0 do return "", nil, false
+	if len(sig) < rsa.MIN_MODULUS_BYTES || len(sig) > rsa.MAX_MODULUS_BYTES do return "", nil, false
+	return alg, sig, true
+}
+
 // ============================================================================
-// OpenSSH Private Key Parser (`-----BEGIN OPENSSH PRIVATE KEY-----`)
+// OpenSSH & PKCS#1 Private Key Parsers
 // ============================================================================
 
 @(private)
@@ -73,69 +208,203 @@ OPENSSH_KEY_BEGIN :: "-----BEGIN OPENSSH PRIVATE KEY-----"
 OPENSSH_KEY_END :: "-----END OPENSSH PRIVATE KEY-----"
 @(private)
 OPENSSH_AUTH_MAGIC :: "openssh-key-v1\x00"
+@(private)
+PKCS1_RSA_KEY_BEGIN :: "-----BEGIN RSA PRIVATE KEY-----"
+@(private)
+PKCS1_RSA_KEY_END :: "-----END RSA PRIVATE KEY-----"
 
-// Parses an unencrypted OpenSSH `ssh-ed25519` private key (`openssh-key-v1`).
-// Returns `.Key_Encrypted` if the key is encrypted with a passphrase.
-parse_openssh_ed25519_private_key :: proc(pem: string) -> (kp: Ed25519_Keypair, err: Error) {
-	begin_idx := strings.index_string(pem, OPENSSH_KEY_BEGIN)
-	if begin_idx < 0 do return {}, .Key_Parse_Failed
-	after_begin := pem[begin_idx + len(OPENSSH_KEY_BEGIN):]
-	end_idx := strings.index_string(after_begin, OPENSSH_KEY_END)
-	if end_idx < 0 do return {}, .Key_Parse_Failed
+@(private = "file")
+decode_pem_block :: proc(
+	pem:          string,
+	begin_marker: string,
+	end_marker:   string,
+	decoded_out:  []u8,
+) -> (decoded: []u8, err: Error) {
+	begin_idx := strings.index_string(pem, begin_marker)
+	if begin_idx < 0 do return nil, .Key_Parse_Failed
+	after_begin := pem[begin_idx + len(begin_marker):]
+	end_idx := strings.index_string(after_begin, end_marker)
+	if end_idx < 0 do return nil, .Key_Parse_Failed
 	b64_raw := after_begin[:end_idx]
 
-	// Strip ASCII whitespace into a stack buffer before base64 decoding.
-	b64_clean: [4096]u8
+	if strings.index_string(b64_raw, "Proc-Type:") >= 0 || strings.index_string(b64_raw, "DEK-Info:") >= 0 {
+		return nil, .Key_Encrypted
+	}
+
+	b64_clean: [8192]u8
 	defer crypto.wipe_value(&b64_clean)
 	clean_len := 0
 	for ch in transmute([]u8)b64_raw {
 		if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' do continue
-		if clean_len >= len(b64_clean) do return {}, .Key_Parse_Failed
+		if clean_len >= len(b64_clean) do return nil, .Key_Parse_Failed
 		b64_clean[clean_len] = ch
 		clean_len += 1
 	}
 
-	decoded_buf: [3072]u8
+	out := base.base64_decode_into(decoded_out, transmute(string)b64_clean[:clean_len]) or {
+		return nil, .Key_Parse_Failed
+	}
+	return out, .None
+}
+
+@(private = "file")
+rsa_keypair_copy_fields :: proc "contextless" (
+	kp:               ^Rsa_Keypair,
+	modulus:          []u8,
+	exponent:         u64,
+	private_exponent: []u8,
+	prime_p:          []u8,
+	prime_q:          []u8,
+	qinv:             []u8,
+) -> bool {
+	if len(modulus) < rsa.MIN_MODULUS_BYTES || len(modulus) > rsa.MAX_MODULUS_BYTES do return false
+	if len(private_exponent) == 0 || len(private_exponent) > len(modulus) do return false
+	if len(prime_p) < 64 || len(prime_p) > len(modulus) || (prime_p[len(prime_p) - 1] & 1) == 0 do return false
+	if len(prime_q) < 64 || len(prime_q) > len(modulus) || (prime_q[len(prime_q) - 1] & 1) == 0 do return false
+	if len(qinv) == 0 || len(qinv) > len(prime_p) do return false
+
+	_ = memory.bytes_copy(kp.modulus[:len(modulus)], modulus)
+	kp.modulus_len = len(modulus)
+	kp.exponent = exponent
+	_ = memory.bytes_copy(kp.private_exponent[:len(private_exponent)], private_exponent)
+	kp.private_exponent_len = len(private_exponent)
+	_ = memory.bytes_copy(kp.prime_p[:len(prime_p)], prime_p)
+	kp.prime_p_len = len(prime_p)
+	_ = memory.bytes_copy(kp.prime_q[:len(prime_q)], prime_q)
+	kp.prime_q_len = len(prime_q)
+	_ = memory.bytes_copy(kp.qinv[:len(qinv)], qinv)
+	kp.qinv_len = len(qinv)
+	return true
+}
+
+// Parses an unencrypted OpenSSH (`openssh-key-v1` `ssh-ed25519` or `ssh-rsa`) or
+// legacy PKCS#1 (`-----BEGIN RSA PRIVATE KEY-----`) private key.
+// Returns `.Key_Encrypted` if the key is encrypted with a passphrase.
+parse_openssh_private_key :: proc(pem: string) -> (key: Private_Key, err: Error) {
+	decoded_buf: [6144]u8
 	defer crypto.wipe_value(&decoded_buf)
-	decoded := base.base64_decode_into(decoded_buf[:], transmute(string)b64_clean[:clean_len]) or { return {}, .Key_Parse_Failed }
 
-	if len(decoded) < len(OPENSSH_AUTH_MAGIC) do return {}, .Key_Parse_Failed
-	if transmute(string)decoded[:len(OPENSSH_AUTH_MAGIC)] != OPENSSH_AUTH_MAGIC do return {}, .Key_Parse_Failed
+	if strings.index_string(pem, OPENSSH_KEY_BEGIN) >= 0 {
+		decoded := decode_pem_block(pem, OPENSSH_KEY_BEGIN, OPENSSH_KEY_END, decoded_buf[:]) or derr {
+			return {}, derr
+		}
+		if len(decoded) < len(OPENSSH_AUTH_MAGIC) do return {}, .Key_Parse_Failed
+		if transmute(string)decoded[:len(OPENSSH_AUTH_MAGIC)] != OPENSSH_AUTH_MAGIC do return {}, .Key_Parse_Failed
 
-	r := wire_reader_make(decoded[len(OPENSSH_AUTH_MAGIC):])
-	ciphername, ok1 := wire_read_string(&r)
-	kdfname, ok2 := wire_read_string(&r)
-	_, ok3 := wire_read_bytes(&r) // kdfoptions
-	num_keys, ok4 := wire_read_u32(&r)
-	if !ok1 || !ok2 || !ok3 || !ok4 || num_keys < 1 do return {}, .Key_Parse_Failed
+		r := wire_reader_make(decoded[len(OPENSSH_AUTH_MAGIC):])
+		ciphername, ok1 := wire_read_string(&r)
+		kdfname, ok2 := wire_read_string(&r)
+		_, ok3 := wire_read_bytes(&r) // kdfoptions
+		num_keys, ok4 := wire_read_u32(&r)
+		if !ok1 || !ok2 || !ok3 || !ok4 || num_keys < 1 do return {}, .Key_Parse_Failed
 
-	if ciphername != "none" || kdfname != "none" {
-		return {}, .Key_Encrypted
+		if ciphername != "none" || kdfname != "none" {
+			return {}, .Key_Encrypted
+		}
+
+		pub_blob, ok5 := wire_read_bytes(&r)
+		priv_section, ok6 := wire_read_bytes(&r)
+		if !ok5 || !ok6 do return {}, .Key_Parse_Failed
+
+		pr := wire_reader_make(priv_section)
+		check1, c1ok := wire_read_u32(&pr)
+		check2, c2ok := wire_read_u32(&pr)
+		if !c1ok || !c2ok || check1 != check2 do return {}, .Key_Parse_Failed
+
+		key_type, ktok := wire_read_string(&pr)
+		if !ktok do return {}, .Key_Parse_Failed
+
+		if key_type == "ssh-ed25519" {
+			pub_from_header := parse_ed25519_public_blob(pub_blob) or { return {}, .Key_Parse_Failed }
+			pub_inner, piok := wire_read_bytes(&pr)
+			priv_inner, priok := wire_read_bytes(&pr)
+			if !piok || !priok || len(pub_inner) != 32 || len(priv_inner) != 64 do return {}, .Key_Parse_Failed
+			if !crypto.constant_time_equal(pub_inner, pub_from_header[:]) do return {}, .Key_Parse_Failed
+			if !crypto.constant_time_equal(priv_inner[32:64], pub_from_header[:]) do return {}, .Key_Parse_Failed
+
+			key.kind = .Ed25519
+			_ = memory.bytes_copy(key.ed25519.seed[:], priv_inner[0:32])
+			key.ed25519.public_key = pub_from_header
+			return key, .None
+		}
+
+		if key_type == "ssh-rsa" {
+			header_mod, header_exp, pub_ok := parse_rsa_public_blob(pub_blob)
+			if !pub_ok do return {}, .Key_Parse_Failed
+
+			// OpenSSH rsa private order: mpint n, mpint e, mpint d, mpint iqmp, mpint p, mpint q, string comment.
+			mod_bytes, nok := wire_read_mpint(&pr)
+			exp_bytes, eok := wire_read_mpint(&pr)
+			priv_exp, dok := wire_read_mpint(&pr)
+			iqmp, qinv_ok := wire_read_mpint(&pr)
+			prime_p, pok := wire_read_mpint(&pr)
+			prime_q, qok := wire_read_mpint(&pr)
+			_, comment_ok := wire_read_string(&pr)
+			if !nok || !eok || !dok || !qinv_ok || !pok || !qok || !comment_ok do return {}, .Key_Parse_Failed
+			if len(exp_bytes) == 0 || len(exp_bytes) > 8 do return {}, .Key_Parse_Failed
+
+			exp: u64 = 0
+			for byte_value in exp_bytes {
+				exp = (exp << 8) | u64(byte_value)
+			}
+			if exp != header_exp || !crypto.constant_time_equal(mod_bytes, header_mod) {
+				return {}, .Key_Parse_Failed
+			}
+			if !rsa_keypair_copy_fields(&key.rsa, mod_bytes, exp, priv_exp, prime_p, prime_q, iqmp) {
+				rsa_keypair_wipe(&key.rsa)
+				return {}, .Key_Parse_Failed
+			}
+			key.kind = .Rsa
+			return key, .None
+		}
+
+		return {}, .Key_Parse_Failed
 	}
 
-	pub_blob, ok5 := wire_read_bytes(&r)
-	priv_section, ok6 := wire_read_bytes(&r)
-	if !ok5 || !ok6 do return {}, .Key_Parse_Failed
+	if strings.index_string(pem, PKCS1_RSA_KEY_BEGIN) >= 0 {
+		decoded := decode_pem_block(pem, PKCS1_RSA_KEY_BEGIN, PKCS1_RSA_KEY_END, decoded_buf[:]) or derr {
+			return {}, derr
+		}
+		parsed, ok := rsa.parse_private_key_der(decoded)
+		if !ok do return {}, .Key_Parse_Failed
+		if !rsa_keypair_copy_fields(
+			&key.rsa,
+			parsed.modulus,
+			parsed.exponent,
+			parsed.private_exponent,
+			parsed.prime_p,
+			parsed.prime_q,
+			parsed.qinv,
+		) {
+			rsa_keypair_wipe(&key.rsa)
+			return {}, .Key_Parse_Failed
+		}
+		key.kind = .Rsa
+		return key, .None
+	}
 
-	pub_from_header := parse_ed25519_public_blob(pub_blob) or { return {}, .Key_Parse_Failed }
+	return {}, .Key_Parse_Failed
+}
 
-	pr := wire_reader_make(priv_section)
-	check1, c1ok := wire_read_u32(&pr)
-	check2, c2ok := wire_read_u32(&pr)
-	if !c1ok || !c2ok || check1 != check2 do return {}, .Key_Parse_Failed
+// Parses an unencrypted OpenSSH `ssh-ed25519` private key (`openssh-key-v1`).
+// Returns `.Key_Encrypted` if the key is encrypted with a passphrase.
+parse_openssh_ed25519_private_key :: proc(pem: string) -> (kp: Ed25519_Keypair, err: Error) {
+	if strings.index_string(pem, OPENSSH_KEY_BEGIN) < 0 do return {}, .Key_Parse_Failed
+	parsed, perr := parse_openssh_private_key(pem)
+	defer private_key_wipe(&parsed)
+	if perr != .None do return {}, perr
+	if parsed.kind != .Ed25519 do return {}, .Key_Parse_Failed
+	return parsed.ed25519, .None
+}
 
-	key_type, ktok := wire_read_string(&pr)
-	if !ktok || key_type != "ssh-ed25519" do return {}, .Key_Parse_Failed
-	pub_inner, piok := wire_read_bytes(&pr)
-	priv_inner, priok := wire_read_bytes(&pr)
-	if !piok || !priok || len(pub_inner) != 32 || len(priv_inner) != 64 do return {}, .Key_Parse_Failed
-
-	if !crypto.constant_time_equal(pub_inner, pub_from_header[:]) do return {}, .Key_Parse_Failed
-	if !crypto.constant_time_equal(priv_inner[32:64], pub_from_header[:]) do return {}, .Key_Parse_Failed
-
-	_ = memory.bytes_copy(kp.seed[:], priv_inner[0:32])
-	kp.public_key = pub_from_header
-	return kp, .None
+// Parses an unencrypted OpenSSH (`openssh-key-v1` `ssh-rsa`) or PKCS#1 (`BEGIN RSA PRIVATE KEY`)
+// RSA private key (up to 4096 bits). Returns `.Key_Encrypted` if the key is encrypted.
+parse_openssh_rsa_private_key :: proc(pem: string) -> (kp: Rsa_Keypair, err: Error) {
+	parsed, perr := parse_openssh_private_key(pem)
+	defer private_key_wipe(&parsed)
+	if perr != .None do return {}, perr
+	if parsed.kind != .Rsa do return {}, .Key_Parse_Failed
+	return parsed.rsa, .None
 }
 
 // ============================================================================
