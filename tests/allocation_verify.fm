@@ -1,0 +1,113 @@
+#module allocation_verify
+
+// The verifier of an allocation (src/md/infrastructure/backends.md, "Landing 3 as planned: the reach"): it accepts the
+// allocation of a function for arm64, and names the fault of each allocation that breaks one of its rules.
+
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+#import "std:testing"
+ir :: #import "formula:ir"
+backend :: #import "formula:backend"
+arm64 :: #import "formula:backend/arm64"
+checker :: #import "formula:checker"
+
+// The sum of two parameters lives across a call, then the procedure returns its product with the result:
+//   b0: v0 = Parameter 0; v1 = Parameter 1; v2 = Add v0 v1; v3 = Call; v4 = Multiply v2 v3; v5 = Return v4
+Case :: struct {
+	function:   ir.Ir_Function,
+	convention: backend.Register_Convention,
+	machine:    backend.Machine,
+	allocation: backend.Register_Allocation,
+}
+
+case_make :: proc(t: ^testing.T, arena: ^memory.Arena) -> (result: Case, ok: bool) {
+	result.function = ir.ir_function_init(arena, 0, 0, false)
+	function := &result.function
+	block := ir.ir_block_add(function)
+	values: [6]ir.Value_Id
+	values[0] = ir.ir_value_new(function, .Parameter, .Integer_64, block)
+	function.operand_a[values[0]] = 0
+	values[1] = ir.ir_value_new(function, .Parameter, .Integer_64, block)
+	function.operand_a[values[1]] = 1
+	values[2] = ir.ir_value_new(function, .Add, .Integer_64, block)
+	function.operand_a[values[2]] = u32(values[0])
+	function.operand_b[values[2]] = u32(values[1])
+	values[3] = ir.ir_value_new(function, .Call, .Integer_64, block)
+	function.operand_a[values[3]] = 0
+	values[4] = ir.ir_value_new(function, .Multiply, .Integer_64, block)
+	function.operand_a[values[4]] = u32(values[2])
+	function.operand_b[values[4]] = u32(values[3])
+	values[5] = ir.ir_value_new(function, .Return, .Void, block)
+	function.operand_a[values[5]] = u32(values[4])
+	for value in values do ir.ir_block_append(function, block, value)
+
+	result.machine = arm64.machine_make()
+	descriptor := checker.abi_descriptor_aapcs64(.None)
+	result.convention.preserved_general, result.convention.preserved_float = arm64.register_masks(descriptor.preserved_registers)
+	result.convention.return_general = u32(1) << arm64.X0
+	raw_general, general_ok := memory.arena_allocate_bytes(arena, 8 * 4, 4)
+	raw_float, float_ok := memory.arena_allocate_bytes(arena, 8 * 4, 4)
+	raw_results, results_ok := memory.arena_allocate_bytes(arena, 8 * 4, 4)
+	if !testing.expect(t, general_ok && float_ok && results_ok, "the arena holds the convention") do return {}, false
+	result.convention.call_general = ([^]u32)(raw_data(raw_general))[:6]
+	result.convention.call_float = ([^]u32)(raw_data(raw_float))[:6]
+	result.convention.call_result_bytes = ([^]u32)(raw_data(raw_results))[:6]
+	result.convention.call_general[values[3]], result.convention.call_float[values[3]] = arm64.call_clobbers(&descriptor, &result.machine.registers)
+	allocated: bool
+	result.allocation, allocated = backend.register_allocate(function, arena, &result.convention, false, &result.machine, false)
+	return result, testing.expect(t, allocated, "the function is allocated")
+}
+
+// Verifies the case with `change` applied to a copy of its registers, and gives the fault and its text.
+verify_changed :: proc(t: ^testing.T, arena: ^memory.Arena, item: ^Case, value: ir.Value_Id, register: u8, saved_general_count: int = -1) -> (fault: backend.Allocation_Fault, text: string) {
+	allocation := item.allocation
+	raw_registers, ok := memory.arena_allocate_bytes(arena, len(item.allocation.value_reg), 1)
+	if !testing.expect(t, ok, "the arena holds the registers") do return {}, ""
+	registers := ([^]u8)(raw_data(raw_registers))[:len(item.allocation.value_reg)]
+	for index in 0 ..< len(registers) do registers[index] = item.allocation.value_reg[index]
+	if value != ir.NO_VALUE do registers[value] = register
+	allocation.value_reg = registers
+	if saved_general_count >= 0 do allocation.saved_general_count = u32(saved_general_count)
+	verified: bool
+	fault, verified = backend.allocation_verify(&item.function, &allocation, &item.convention, &item.machine, arena)
+	testing.expect(t, verified, "the arena holds the work of the verifier")
+	builder := strings.builder_make(0, memory.arena_allocator(arena))
+	backend.allocation_fault_text(&builder, &fault)
+	return fault, strings.to_string(&builder)
+}
+
+@(test)
+test_the_verifier_names_each_fault :: proc(t: ^testing.T) {
+	arena, reserved := os.arena_reserve(64 * 1024 * 1024)
+	if !testing.expect(t, reserved, "the arena is reserved") do return
+	defer os.arena_release(arena)
+	item, ok := case_make(t, &arena)
+	if !ok do return
+	fault, _ := verify_changed(t, &arena, &item, ir.NO_VALUE, 0)
+	testing.expect_value(t, fault.rule, backend.Allocation_Rule.None)
+
+	// Both parameters live until the add: they need two registers.
+	text: string
+	fault, text = verify_changed(t, &arena, &item, ir.Value_Id(1), item.allocation.value_reg[0])
+	testing.expect_value(t, fault.rule, backend.Allocation_Rule.Shared)
+	testing.expect(t, strings.has_suffix(text, " at one point") && strings.contains(text, "v0") && strings.contains(text, "v1"), text)
+
+	// x9 to x15 are temporaries of AAPCS64: the call destroys them, and the sum lives across the call. One of them holds
+	// no other value.
+	temporary := u8(9)
+	for temporary == item.allocation.value_reg[3] || temporary == item.allocation.value_reg[4] do temporary += 1
+	fault, text = verify_changed(t, &arena, &item, ir.Value_Id(2), temporary)
+	testing.expect_value(t, fault.rule, backend.Allocation_Rule.Destroyed)
+	testing.expect(t, strings.has_prefix(text, "v2 holds the general register ") && strings.has_suffix(text, " across v3, which destroys it"), text)
+
+	// x18 is the register of the platform, which the machine never gives.
+	fault, text = verify_changed(t, &arena, &item, ir.Value_Id(0), 18)
+	testing.expect_value(t, fault.rule, backend.Allocation_Rule.Class)
+	testing.expect_value(t, text, "v0 holds the general register 18, which the machine does not give it")
+
+	// x19 is a register that the procedure keeps: with no register saved, the caller loses its value.
+	fault, text = verify_changed(t, &arena, &item, ir.Value_Id(2), 19, 0)
+	testing.expect_value(t, fault.rule, backend.Allocation_Rule.Unsaved)
+	testing.expect_value(t, text, "v2 holds the general register 19, which the procedure keeps, and the allocation does not save it")
+}

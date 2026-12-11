@@ -19,9 +19,10 @@
     inherit (import ./nix/pins_reader.nix {} ./pins.lex) modus;
 
     # The portable pure-Formula self-hosted release compiler binary bundled with
-    # the complete standard library (`share/formula/library`) so
-    # `nix run github:sachahjkl/formula` discovers `std:*` automatically with
-    # no environment variables. Bootstraps with ZERO C compilers from
+    # the complete standard library (`share/formula/library`) and the source of
+    # the compiler (`share/formula/src`, the collection `formula:`) so
+    # `nix run github:sachahjkl/formula` discovers `std:*` and `formula:*`
+    # automatically with no environment variables. Bootstraps with ZERO C compilers from
     # `bootstrap/seed/` (`hex0 -> hex2 -> m0 -> fm0 -> fm1 -> fm2 -> stage1`)
     # through `stage2 == stage3` and `stage3_release == stage4_release`.
     # The commit of the sources: `formula --version` shows it after `+`
@@ -48,10 +49,11 @@
       '';
       installPhase = ''
         runHook preInstall
-        mkdir -p $out/bin $out/share/formula/library $out/share/formula/examples $out/share/doc/formula
+        mkdir -p $out/bin $out/share/formula/library $out/share/formula/src $out/share/formula/examples $out/share/doc/formula
         cp formula $out/bin/formula
         chmod 0755 $out/bin/formula
         cp -r library/. $out/share/formula/library/
+        cp -r src/. $out/share/formula/src/
         for ex in assert bounds commands efi_hello hello linux_system stdlib_os visualiser windows_system; do
           cp -r "examples/$ex" "$out/share/formula/examples/$ex"
           rm -rf "$out/share/formula/examples/$ex/build"
@@ -96,7 +98,8 @@
       # The tools of the suite only: the toolchains of the opt-in commands
       # have shells of their own (below). util-linux gives taskset and setarch,
       # which the bench of matmul in self_tool runs.
-      packages = preCommitCheck.enabledPackages ++ [pkgs.raylib pkgs.util-linux];
+      # wabt validates and runs the modules of the WASM target (tests/wasm_*.fm).
+      packages = preCommitCheck.enabledPackages ++ [pkgs.raylib pkgs.util-linux pkgs.wabt];
       # The native Formula source of modus for integration tests and examples.
       MODUS_SOURCE = modus;
       # Library directory of the raylib of nixpkgs for examples/raylib, whose

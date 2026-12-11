@@ -6,9 +6,7 @@ This file says what the compiler gives, what the build program writes, and how a
 
 ## The rule: the compiler writes no format
 
-The compiler in C gives facts: the bytes of the segments, the exports, the symbols, the relocations, the line rows, the types and the variables. It writes no file format. The build program writes each format, in formula.
-
-Since step 5 of [../features/windows_availability.md](../features/windows_availability.md) the compiler writes Windows executables with the code of the library: `formula build --target windows` calls `pe.windows_file` of `std:binary/pe`, the writer of build programs. The compiler still writes ELF, COFF and `.module` with its own code (ROADMAP, "One writer for each output format").
+The compiler gives facts: the image of the program (its bytes, rebases, references, procedures, globals, exports and line rows, `image.Image` of `std:binary/image`). It writes no file format: each output calls the writer of its format in `std:binary`, the writer that build programs call too. Since step 5 of [backends.md](backends.md) this holds with no exception: `formula build` writes the Linux executable with `elf.executable_file`, the Windows executable with `pe.windows_file`, the objects with `elf.object_file` and `pe.object_file`, and the module of modus with `std:binary/modus`. The WebAssembly module of `--target freestanding-wasm64p32` is the AST backend of WASM, which step 6 of [one_ir.md](one_ir.md) replaces.
 
 | Output | Who writes it | User |
 |---|---|---|
@@ -80,6 +78,14 @@ The boot program of modus is an EFI application: a PE32+ file that the firmware 
 
 - **The layout.** The headers fill the first 0x400 bytes: the DOS header (`MZ`, the place 0x40 of the PE signature), the COFF header (x86-64, no time stamp, so the same inputs give the same bytes, an executable image with addresses past 2 GiB), the optional header of PE32+ (the base 0x140000000, sections on 0x1000 in memory and on 0x200 in the file, the subsystem EFI_APPLICATION, 10, a dynamic base, NX compatible) and the table of the sections. Then one section for each part of the image, in its order: `.text` (code: run, read), `.rdata` (constant data: read), `.data` (data: read, write); `.bound` (run, read) for the bound code; `.reloc`. The image starts at 0x1000 from the base, and each part of it starts on a page, so the sections follow each other with no gap, as PE asks. A part with no byte has no section.
 - **The rebases are base relocations.** Each rebase of the image is an entry DIR64 (type 10) of `.reloc`, in one block for each page of 4 KiB; a block of an odd count ends with an entry ABSOLUTE (type 0). The words of the file hold the addresses at the preferred base; the firmware adds the difference when it loads the file elsewhere. The data directory 5 names `.reloc`. The compiler gives the rebases in increasing order, so the blocks follow the pages.
+- **The workspace is compiled for `.Freestanding`.** `pe.file` and `pe.write` refuse a workspace of another system at the call ([../features/metaprogramming.md](../features/metaprogramming.md), "The system of a workspace"):
+
+  ```
+  build.fm:15:9: error: an EFI application needs a workspace compiled for `Freestanding`, and this one is compiled for `Linux`
+      help: call `compiler.workspace_set_system(workspace, .Freestanding)` before `compiler.workspace_compile`
+  ```
+
+  Reason: the firmware has no system calls. A workspace of Linux holds the handler of the system of Linux, which calls `write` of Linux where a check fails ([../features/context.md](../features/context.md), "The handler of the system"), and its other procedures may call the system too.
 - **The entry is a procedure of `"win64"`**, `efi_main` of the boot program: the firmware calls it with the image handle and the system table in `rcx` and `rdx`. No stub: the procedure is the entry.
 - **The bound code.** A declaration with no body (`boot_jump` of the boot program) is bound by its name to machine bytes that the build program gives (`pe.Binding`): the bytes go to `.bound`, on 16 bytes, and the place of the declaration in `.text` gets a `jmp rel32` to them. The code must hold no rebase.
 - **Tests.** `examples/efi_hello` prints a line on the console of the firmware through the table of the system, calls a declaration with no body bound to `mov eax, 42; ret`, then turns the machine off with the runtime services. `formula test` builds it, and `examples/modus_boot` (the boot program of modus, [translator.md](translator.md), "The boot program"), with the compilers of clang and chibicc, compares the files byte for byte and reads their headers back: the signatures, x86-64, PE32+, EFI_APPLICATION, the sections in their places, the entry in a section that runs, and each base relocation on a word that holds an address of the image. No firmware runs in `test`. The opt-in command `efi-run`, in the dev shell `nix develop .#efi` (QEMU and the OVMF firmware of Nixpkgs), runs each file in QEMU with no window, the console on the serial port: `hello.efi` prints "hello from formula" and turns the machine off; `boot.efi` starts and stops at the check of its placeholder key.

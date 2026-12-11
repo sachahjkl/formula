@@ -1,0 +1,3 @@
+type: Changed
+
+**A failed check in a `"contextless"` procedure calls the handler of the default context**: a bound, a slice, a division, `u.(T)`, `m.?`, `assert`, `panic` and `unreachable()` in a `"contextless"`, `"c"` or `"win64"` procedure call the handler that `#context_default assertion_failed` sets, in debug and in release, where they trapped with no report; with no default handler they still trap. A check in a `push_context` of such a procedure calls the handler of the context that it pushed. A fault of the compiler in a procedure with no context of the library now gives its internal error.

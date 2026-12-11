@@ -10,7 +10,6 @@
 encoder :: #import "std:arch/amd64"
 #import "../../backend"
 #import "../../checker"
-#import "../../codegen"
 #import "../../ir"
 
 // Address space only (os.arena_reserve): the largest procedure decides how much of it gets pages. The reservation is
@@ -73,7 +72,7 @@ Ssa_Jtab :: struct {
 }
 
 Ssa_Emitter :: struct {
-	cg:               ^codegen.Codegen,
+	cg:               ^backend.Codegen,
 	function:         ^ir.Ir_Function,
 	alloc:            ^backend.Register_Allocation,
 	proc_abi:         Abi_Descriptor,
@@ -118,6 +117,9 @@ Ssa_Emitter :: struct {
 	// comparison, a bitwise and in the `test` of its comparison with zero, a comparison in the `cmp` before the
 	// `cmov` of its select.
 	folded:           []bool,
+	// The scale, as its log 2, that the add which reads a product by `m * 2^s` takes: the product holds `x * m`
+	// (`ssa_scaled_add`); 0 for another value.
+	scaled:           []u8,
 	// Parameter spill home base offset from RBP (for Win64 register params)
 	param_home_base:  i32,
 	// The home of the float register of slot 0 of a `.Shared` procedure: the home of its integer register when the
@@ -132,6 +134,19 @@ Ssa_Emitter :: struct {
 // True when `v` is a slot of the startup: its place is in static data, at `static_slot_base` plus its offset.
 ssa_slot_is_static :: proc(fn: ^ir.Ir_Function, v: ir.Value_Id) -> bool {
 	return fn.ops[v] == .Slot && (fn.flags[v] & ir.FLAG_SLOT_STATIC) != 0
+}
+
+// The frame offset of the home of `v`, a read-only aggregate parameter of the procedure that came in registers, else
+// false. The prologue stores each eightbyte there in 8 bytes, and nothing writes it after, so a call reads an argument
+// that passes the parameter on from that home, as it reads an argument in a slot (src/md/features/calling_conventions.md,
+// "A read-only aggregate parameter passes on").
+ssa_parameter_home :: proc(em: ^Ssa_Emitter, v: ir.Value_Id) -> (offset: i32, found: bool) #no_bounds_check {
+	fn := em.function
+	if fn.ops[v] != .Parameter || (fn.flags[v] & ir.FLAG_PARAM_IN_MEMORY) == 0 do return 0, false
+	if em.is_stack_block || em.is_win64 || int(fn.operand_a[v]) >= len(em.sysv_params) do return 0, false
+	location := em.sysv_params[fn.operand_a[v]]
+	if location.kind != .Agg_Reg do return 0, false
+	return location.agg_home, true
 }
 
 // ============================================================================
@@ -442,7 +457,7 @@ ssa_materialize_gpr :: proc(em: ^Ssa_Emitter, value_in: ir.Value_Id, dst: u8) #n
 	}
 	if op == .Rodata_Address {
 		sidx := fn.operand_a[v]
-		off := codegen.rodata_add_string(em.cg, fn.strings[sidx].text)
+		off := backend.rodata_add_string(em.cg, fn.strings[sidx].text)
 		emit_addr_patchable(em.cg, dst, .Rodata, off)
 		return
 	}
@@ -505,7 +520,7 @@ ssa_store_gpr :: proc(em: ^Ssa_Emitter, v: ir.Value_Id, src: u8) #no_bounds_chec
 	encoder.emit_store(&em.cg.code, encoder.RBP, em.alloc.value_slot[v], src, 8)
 }
 
-ssa_emit_xmm_copy :: proc(cg: ^codegen.Codegen, dst: u8, src: u8, kind: ir.Ir_Type) {
+ssa_emit_xmm_copy :: proc(cg: ^backend.Codegen, dst: u8, src: u8, kind: ir.Ir_Type) {
 	if dst == src do return
 	if kind == .Vector_512 {
 		encoder.emit_evex_vmovdqu64(&cg.code, dst, src)
@@ -519,7 +534,7 @@ ssa_emit_xmm_copy :: proc(cg: ^codegen.Codegen, dst: u8, src: u8, kind: ir.Ir_Ty
 	}
 }
 
-ssa_emit_xmm_load_slot :: proc(cg: ^codegen.Codegen, dst: u8, base: u8, disp: i32, kind: ir.Ir_Type) {
+ssa_emit_xmm_load_slot :: proc(cg: ^backend.Codegen, dst: u8, base: u8, disp: i32, kind: ir.Ir_Type) {
 	if kind == .Vector_512 {
 		encoder.emit_evex_vmovdqu64_load(&cg.code, dst, base, disp)
 	} else if level_v3(cg.machine) {
@@ -532,7 +547,7 @@ ssa_emit_xmm_load_slot :: proc(cg: ^codegen.Codegen, dst: u8, base: u8, disp: i3
 	}
 }
 
-ssa_emit_xmm_store_slot :: proc(cg: ^codegen.Codegen, base: u8, disp: i32, src: u8, kind: ir.Ir_Type) {
+ssa_emit_xmm_store_slot :: proc(cg: ^backend.Codegen, base: u8, disp: i32, src: u8, kind: ir.Ir_Type) {
 	if kind == .Vector_512 {
 		encoder.emit_evex_vmovdqu64_store(&cg.code, base, disp, src)
 	} else if level_v3(cg.machine) {
@@ -672,14 +687,14 @@ ssa_emit_single_phi_move :: proc(em: ^Ssa_Emitter, mv: Phi_Move) #no_bounds_chec
 ssa_emit_phi_copies :: proc(em: ^Ssa_Emitter, from_blk: ir.Block_Id, to_blk: ir.Block_Id) #no_bounds_check {
 	fn := em.function
 	preds := &fn.block_predecessors[to_blk]
-	pred_idx := codegen.CODEGEN_INVALID_U32
+	pred_idx := backend.CODEGEN_INVALID_U32
 	for pi in u32(0) ..< preds.count {
 		if preds.items[pi] == from_blk {
 			pred_idx = pi
 			break
 		}
 	}
-	if pred_idx == codegen.CODEGEN_INVALID_U32 do return
+	if pred_idx == backend.CODEGEN_INVALID_U32 do return
 
 	moves: [SSA_MAX_PHI_MOVES]Phi_Move
 	move_count := u32(0)
@@ -694,7 +709,7 @@ ssa_emit_phi_copies :: proc(em: ^Ssa_Emitter, from_blk: ir.Block_Id, to_blk: ir.
 		if arg == pv || arg == ir.NO_VALUE do continue
 		if move_count >= SSA_MAX_PHI_MOVES do break
 
-		is_x := ir.ir_type_is_xmm(fn.types[pv])
+		is_x := ir.ir_type_in_float_register(fn.types[pv])
 		dloc := Phi_Loc{}
 		if em.alloc.value_reg[pv] != backend.SPILLED {
 			dloc = Phi_Loc{kind = .Reg, reg = em.alloc.value_reg[pv]}
@@ -807,6 +822,57 @@ ssa_prepare_mem_addr :: proc(em: ^Ssa_Emitter, v: ir.Value_Id, scratch_base: u8,
 	return base_r, true, idx_r, scale, i32(disp64)
 }
 
+// The factors of a product by a constant or of a left shift as `lea` writes it, `value = x * m * s`: `m` 1, 3, 5 or 9,
+// the base and the index of a first `lea`, and `s` 1, 2, 4 or 8, the scale of the index of a second one, as its log 2.
+// False for another value, or a product of other than 64 bits.
+ssa_scaled_factors :: proc(fn: ^ir.Ir_Function, value: ir.Value_Id) -> (x: ir.Value_Id, m: i64, s: u8, ok: bool) #no_bounds_check {
+	if fn.types[value] != .Integer_64 do return ir.NO_VALUE, 0, 0, false
+	a := ir.ir_operand(fn, ir.Value_Id(fn.operand_a[value]))
+	b := ir.ir_operand(fn, ir.Value_Id(fn.operand_b[value]))
+	if !ir.ir_is_constant(fn, b) do return ir.NO_VALUE, 0, 0, false
+	constant := fn.constants[b]
+	#partial switch fn.ops[value] {
+	case .Shift_Left:
+		if constant >= 1 && constant <= 3 do return a, 1, u8(constant), true
+	case .Multiply:
+		for shift in u8(0) ..= 3 {
+			factor := constant >> shift
+			if factor << shift != constant do break
+			if factor == 1 && shift > 0 || factor == 3 || factor == 5 || factor == 9 do return a, factor, shift, true
+		}
+	}
+	return ir.NO_VALUE, 0, 0, false
+}
+
+// True when `value`, a product by a constant or a left shift (`ssa_scaled_factors`), gives its scale to the `lea` of
+// `user`, an add of 64 bits that is its only use and does not add it to itself. `x * 10 + y` is `lea t, [x + x * 4]`
+// and `lea r, [y + t * 2]`, 2 cycles, where the product and the add took 4.
+// The values of the `lea` are in registers: a constant, an address or a spilled value as the other operand would take an
+// instruction more than the product and the add.
+ssa_scaled_add :: proc(fn: ^ir.Ir_Function, alloc: ^backend.Register_Allocation, use_counts: []u32, user: ir.Value_Id, value: ir.Value_Id) -> bool #no_bounds_check {
+	if use_counts[value] != 1 do return false
+	a := ir.ir_operand(fn, ir.Value_Id(fn.operand_a[user]))
+	b := ir.ir_operand(fn, ir.Value_Id(fn.operand_b[user]))
+	if a == b || (a != value && b != value) do return false
+	other := b if value == a else a
+	x, _, _, ok := ssa_scaled_factors(fn, value)
+	if !ok do return false
+	#partial switch fn.ops[other] {
+	case .Constant, .Slot, .Global_Address, .Rodata_Address, .Procedure_Address:
+		return false
+	}
+	return alloc.value_reg[other] != backend.SPILLED && alloc.value_reg[value] != backend.SPILLED && alloc.value_reg[x] != backend.SPILLED
+}
+// The log 2 of a scale of `lea`, 1, 2, 4 or 8.
+ssa_lea_scale :: proc "contextless" (scale: i64) -> u8 {
+	switch scale {
+	case 2: return 1
+	case 4: return 2
+	case 8: return 3
+	}
+	return 0
+}
+
 // ============================================================================
 // Comparison Condition Code Helper
 // ============================================================================
@@ -860,6 +926,18 @@ ssa_count_uses :: proc(fn: ^ir.Ir_Function, alloc: ^backend.Register_Allocation,
 			operand_count := ir.ir_value_operands(fn, v, operands)
 			for j in u32(0) ..< operand_count {
 				if u32(operands[j]) < fn.value_count do use_counts[operands[j]] += 1
+			}
+			// An add of 64 bits records each operand that is a product or a left shift, with the bit 31 of the value
+			// when that operand comes just before it (`ssa_scaled_add`).
+			if op == .Add && fn.types[v] == .Integer_64 {
+				for j in u32(0) ..< operand_count {
+					operand := operands[j]
+					if fn.ops[operand] != .Multiply && fn.ops[operand] != .Shift_Left do continue
+					next := k > 0 && list.items[k - 1] == operand
+					pairs[pair_count] = u64(v) << 32 | u64(operand) | (u64(1) << 31 if next else 0)
+					pair_count += 1
+				}
+				continue
 			}
 			if k > 0 && ((op >= .Equal && op <= .Greater_Equal) || op == .Select || op == .Bit_And) {
 				previous_op := fn.ops[list.items[k - 1]]
@@ -941,7 +1019,62 @@ ssa_load_folds :: proc(fn: ^ir.Ir_Function, alloc: ^backend.Register_Allocation,
 	return alloc.value_reg[other] != backend.SPILLED
 }
 
+// The instruction of the integer comparison `compare` as `ssa_emit_compare_flags` writes it: its operands in the order
+// of the instruction, a load that it folds as its memory operand, and the operation whose condition reads its flags.
+// `ok` is false for a comparison of floats, and for the test of a bitwise and that it folds.
+ssa_compare_form :: proc(fn: ^ir.Ir_Function, folded: []bool, compare: ir.Value_Id) -> (first: ir.Value_Id, second: ir.Value_Id, op: ir.Ir_Op, ok: bool) #no_bounds_check {
+	a := ir.ir_operand(fn, ir.Value_Id(fn.operand_a[compare]))
+	b := ir.ir_operand(fn, ir.Value_Id(fn.operand_b[compare]))
+	op = fn.ops[compare]
+	if ir.ir_type_is_float(fn.types[a]) || ir.ir_type_is_float(fn.types[b]) do return a, b, op, false
+	if (folded[a] && fn.ops[a] == .Bit_And) || (folded[b] && fn.ops[b] == .Bit_And) do return a, b, op, false
+	if folded[a] || folded[b] {
+		// A load and a constant: `cmp [load], constant`, whose flags swap the comparison of a load in second place.
+		load := b if folded[b] else a
+		other := a if load == b else b
+		if fn.ops[other] == .Constant do return load, other, op if load == a else ssa_swap_compare(op), true
+		return a, b, op, true
+	}
+	if ir.ir_is_constant(fn, a) && !ir.ir_is_constant(fn, b) do return b, a, ssa_swap_compare(op), true
+	return a, b, op, true
+}
 
+// True when the operands `x` and `y` of two comparisons are one operand of the instruction: one value, two equal
+// constants, or two folded loads of one address of the same size.
+@(private = "file")
+ssa_same_operand :: proc(fn: ^ir.Ir_Function, folded: []bool, x: ir.Value_Id, y: ir.Value_Id) -> bool #no_bounds_check {
+	if fn.types[x] != fn.types[y] do return false
+	if x == y do return true
+	if fn.ops[x] == .Constant && fn.ops[y] == .Constant do return fn.constants[x] == fn.constants[y]
+	if fn.ops[x] != .Load || fn.ops[y] != .Load || !folded[x] || !folded[y] do return false
+	scale_x := (fn.flags[x] >> ir.ADDRESS_SCALE_SHIFT) & ir.ADDRESS_SCALE_MASK
+	scale_y := (fn.flags[y] >> ir.ADDRESS_SCALE_SHIFT) & ir.ADDRESS_SCALE_MASK
+	return ir.ir_operand(fn, ir.Value_Id(fn.operand_a[x])) == ir.ir_operand(fn, ir.Value_Id(fn.operand_a[y])) && fn.operand_c[x] == fn.operand_c[y] && scale_x == scale_y && fn.constants[x] == fn.constants[y]
+}
+
+// True when the fused comparison of `block` is the first instruction that it writes, and writes the instruction of the
+// fused comparison at the end of its one predecessor: a jump keeps the flags, so the flags of the first instruction hold
+// the second, which is not written (`if a == b ... else if a < b`, or `e.count == 0` tested twice). No instruction runs
+// between the two, so a folded load reads the same memory. The block has no phi, and so no move at its entry, and is no
+// loop header, so a copy of a header (`ssa_emit_header_copy`) writes the same flags before it. Release only.
+ssa_flags_kept :: proc(fn: ^ir.Ir_Function, folded: []bool, fused_compares: []ir.Value_Id, block: ir.Block_Id) -> bool #no_bounds_check {
+	second := fused_compares[block]
+	if second == ir.NO_VALUE || fn.block_predecessors[block].count != 1 do return false
+	first := fused_compares[fn.block_predecessors[block].items[0]]
+	if first == ir.NO_VALUE do return false
+	// The forms first: the walk of the block costs more, and few blocks pass them.
+	first_a, first_b, _, first_ok := ssa_compare_form(fn, folded, first)
+	second_a, second_b, _, second_ok := ssa_compare_form(fn, folded, second)
+	if !first_ok || !second_ok || !ssa_same_operand(fn, folded, first_a, second_a) || !ssa_same_operand(fn, folded, first_b, second_b) do return false
+	list := &fn.block_instructions[block]
+	for k in u32(0) ..< list.count {
+		value := list.items[k]
+		if value == second do break
+		// A folded value writes nothing: it is an operand of the comparison.
+		if fn.ops[value] != .Nop && !folded[value] do return false
+	}
+	return true
+}
 // Emits `cmp` or `ucomisd`/`ucomiss` for comparison `cmp_v`, returning `(cc, is_float_eq, is_float_ne)`.
 ssa_emit_compare_flags :: proc(em: ^Ssa_Emitter, cmp_v: ir.Value_Id) -> (cc: u8, is_flt_eq: bool, is_flt_ne: bool) #no_bounds_check {
 	fn := em.function
@@ -1096,7 +1229,7 @@ ssa_plan_sysv_params :: proc(p: ^checker.Program, abi: ^Abi_Descriptor, proc_typ
 			continue
 		}
 		pf := &p.fields[pt.first_field + i]
-		if codegen.is_scalar_type(p, pf.type_id) && checker.type_is_float(p, pf.type_id) {
+		if backend.is_scalar_type(p, pf.type_id) && checker.type_is_float(p, pf.type_id) {
 			if flt_idx < max_flt {
 				locs[i] = Ssa_Sysv_Param_Loc{kind = .Flt_Reg, slot = flt_idx}
 				flt_idx += 1
@@ -1104,7 +1237,7 @@ ssa_plan_sysv_params :: proc(p: ^checker.Program, abi: ^Abi_Descriptor, proc_typ
 				locs[i] = Ssa_Sysv_Param_Loc{kind = .Stack_Val, slot = stack_idx}
 				stack_idx += 1
 			}
-		} else if codegen.is_scalar_type(p, pf.type_id) || abi.aggregate_rule != .SysV_Eightbyte {
+		} else if backend.is_scalar_type(p, pf.type_id) || abi.aggregate_rule != .SysV_Eightbyte {
 			if int_idx < max_int {
 				locs[i] = Ssa_Sysv_Param_Loc{kind = .Int_Reg, slot = int_idx}
 				int_idx += 1
@@ -1140,7 +1273,7 @@ ssa_plan_sysv_params :: proc(p: ^checker.Program, abi: ^Abi_Descriptor, proc_typ
 				type_align := p.types[pf.type_id].align
 				if type_align >= 16 && (stack_idx & 1) != 0 do stack_idx += 1
 				locs[i] = Ssa_Sysv_Param_Loc{kind = .Agg_Stack, slot = stack_idx}
-				slot_count := (codegen.type_size_safe(p, pf.type_id) + 7) / 8
+				slot_count := (backend.type_size_safe(p, pf.type_id) + 7) / 8
 				if slot_count == 0 do slot_count = 1
 				stack_idx += slot_count
 			}
@@ -1155,7 +1288,7 @@ SSA_FRAME_PARAM_PLACES :: 64
 
 // One place for each of `count` parameters or arguments, zeroed, in the arena of the procedure: a count of parameters is
 // no limit. An exhausted arena refuses the procedure.
-ssa_param_locs :: proc(cg: ^codegen.Codegen, count: u32) -> (locs: []Ssa_Sysv_Param_Loc, ok: bool) {
+ssa_param_locs :: proc(cg: ^backend.Codegen, count: u32) -> (locs: []Ssa_Sysv_Param_Loc, ok: bool) {
 	raw, allocated := memory.arena_allocate_bytes(&cg.ssa_arena, int(count) * size_of(Ssa_Sysv_Param_Loc), align_of(Ssa_Sysv_Param_Loc))
 	if !allocated do return nil, ssa_refuse(cg)
 	return ([^]Ssa_Sysv_Param_Loc)(raw_data(raw))[:count], true
@@ -1454,8 +1587,9 @@ ssa_vector_integer_opcode :: proc(vop: ir.Vector_Op, lane: ir.Ir_Type) -> u8 {
 	return result
 }
 
-// The allocator treats an intrinsic as a call, so every caller-saved register is free here. The atomic forms
-// use only rax, rcx, rdx and r11, which are caller-saved under SysV and Win64; rsi and rdi are not on Win64.
+// The allocator treats an intrinsic as a call that destroys the caller-saved registers (`SSA_INTRINSIC_CLOBBER_GPRS`),
+// so they are free here; a fence and `pause` destroy none, and write none. The atomic forms use only rax, rcx, rdx and
+// r11, which are caller-saved under SysV and Win64; rsi and rdi are not on Win64.
 ssa_emit_intrinsic :: proc(em: ^Ssa_Emitter, v: ir.Value_Id) #no_bounds_check {
 	cg := em.cg
 	fn := em.function
@@ -1532,7 +1666,10 @@ ssa_emit_intrinsic :: proc(em: ^Ssa_Emitter, v: ir.Value_Id) #no_bounds_check {
 	case .Syscall:
 		encoder.emit_syscall(&cg.code)
 	case .Fence:
-		encoder.emit_mfence(&cg.code)
+		// x86 keeps the order of its loads and the order of its stores, and only a later load can pass an earlier store:
+		// a sequentially consistent fence alone writes `mfence` (src/md/features/language.md, "Atomics and volatile
+		// access").
+		if fn.constants[v] == checker.ATOMIC_ORDER_SEQ_CST do encoder.emit_mfence(&cg.code)
 	case .Pause:
 		encoder.emit_pause(&cg.code)
 	case .Cycle_Counter:
@@ -1678,7 +1815,7 @@ ssa_store_call_result :: proc(em: ^Ssa_Emitter, v: ir.Value_Id, abi: ^Abi_Descri
 }
 
 // Stores 1..8 low bytes of `source_gpr` into `[base + disp]` without writing past `byte_count`.
-emit_store_eightbyte_from_gpr :: proc(cg: ^codegen.Codegen, base: u8, disp: i32, source_gpr: u8, scratch_gpr: u8, byte_count: u32) {
+emit_store_eightbyte_from_gpr :: proc(cg: ^backend.Codegen, base: u8, disp: i32, source_gpr: u8, scratch_gpr: u8, byte_count: u32) {
 	if byte_count == 0 do return
 	if byte_count == 1 || byte_count == 2 || byte_count == 4 || byte_count == 8 {
 		encoder.emit_store(&cg.code, base, disp, source_gpr, byte_count)
@@ -1819,7 +1956,7 @@ ssa_emit_call :: proc(em: ^Ssa_Emitter, v: ir.Value_Id) #no_bounds_check {
 		// Stack_Block ABI: a result through the dedicated register points into the block, after the arguments.
 		scalar_via_pointer := has_ret && abi_uses_indirect_return(p, &callee_abi, callee_type)
 		return_register := register_hardware_index(callee_abi.indirect_return_register)
-		arg_total := codegen.param_block_total(p, callee_type)
+		arg_total := backend.param_block_total(p, callee_type)
 		ret_off := u32(memory.align_forward(int(arg_total), 8))
 		fn_off := ret_off + (u32(8) if (scalar_via_pointer || has_ret_buf) else u32(0))
 		raw_size := fn_off + (u32(8) if is_indirect else u32(0))
@@ -1838,7 +1975,7 @@ ssa_emit_call :: proc(em: ^Ssa_Emitter, v: ir.Value_Id) #no_bounds_check {
 		for i in u32(0) ..< fixed_count {
 			pf := &p.fields[cpt.first_field + i]
 			if !ir.type_is_scalar(p, pf.type_id) do continue
-			off := i32(codegen.param_block_offset(p, callee_type, i))
+			off := i32(backend.param_block_offset(p, callee_type, i))
 			arg_v := ir.ir_operand(fn, ir.Value_Id(fn.extra.items[arg_base + i]))
 			if ir.ir_type_is_float(fn.types[arg_v]) {
 				xr := ssa_use_xmm(em, arg_v, encoder.XMM0)
@@ -1853,7 +1990,7 @@ ssa_emit_call :: proc(em: ^Ssa_Emitter, v: ir.Value_Id) #no_bounds_check {
 		for i in u32(0) ..< fixed_count {
 			pf := &p.fields[cpt.first_field + i]
 			if ir.type_is_scalar(p, pf.type_id) do continue
-			off := i32(codegen.param_block_offset(p, callee_type, i))
+			off := i32(backend.param_block_offset(p, callee_type, i))
 			arg_v := ir.ir_operand(fn, ir.Value_Id(fn.extra.items[arg_base + i]))
 			sz := p.types[checker.type_unwrap_distinct(p, pf.type_id)].size
 			if sz <= 64 && (sz & 7) == 0 {
@@ -1879,7 +2016,7 @@ ssa_emit_call :: proc(em: ^Ssa_Emitter, v: ir.Value_Id) #no_bounds_check {
 			encoder.emit_call_register(&cg.code, call_reg)
 		} else {
 			at := encoder.emit_call_rel32(&cg.code)
-			codegen.add_patch(cg, .Relative_32, .Procedure, at, callee_sym)
+			backend.add_patch(cg, .Relative_32, .Procedure, at, callee_sym)
 		}
 		if scalar_via_pointer {
 			if ir.ir_type_is_float(ret_ir) {
@@ -2018,7 +2155,7 @@ ssa_emit_call :: proc(em: ^Ssa_Emitter, v: ir.Value_Id) #no_bounds_check {
 			} else if ir.type_is_scalar(p, param_tid) {
 				sz := p.types[checker.type_unwrap_distinct(p, param_tid)].size
 				if sz == 1 || sz == 2 || sz == 4 {
-					encoder.emit_load(&cg.code, gr, encoder.RSP, stage_off, sz, codegen.scalar_load_signed(p, param_tid))
+					encoder.emit_load(&cg.code, gr, encoder.RSP, stage_off, sz, backend.scalar_load_signed(p, param_tid))
 				} else {
 					encoder.emit_load(&cg.code, gr, encoder.RSP, stage_off, 8, false)
 				}
@@ -2031,7 +2168,7 @@ ssa_emit_call :: proc(em: ^Ssa_Emitter, v: ir.Value_Id) #no_bounds_check {
 			encoder.emit_call_register(&cg.code, call_reg)
 		} else {
 			at := encoder.emit_call_rel32(&cg.code)
-			codegen.add_patch(cg, .Relative_32, .Procedure, at, callee_sym)
+			backend.add_patch(cg, .Relative_32, .Procedure, at, callee_sym)
 		}
 		if has_ret {
 			ssa_store_call_result(em, v, &callee_abi, ret_size)
@@ -2062,6 +2199,7 @@ ssa_emit_call :: proc(em: ^Ssa_Emitter, v: ir.Value_Id) #no_bounds_check {
 			loc := param_locs[i]
 			if loc.kind != .Agg_Reg do continue
 			arg_v := ir.ir_operand(fn, ir.Value_Id(fn.extra.items[arg_base + i]))
+			if _, home := ssa_parameter_home(em, arg_v); home do continue
 			if fn.ops[arg_v] != .Slot || ssa_slot_is_static(fn, arg_v) {
 				can_fast_reg = false
 				break
@@ -2110,6 +2248,7 @@ ssa_emit_call :: proc(em: ^Ssa_Emitter, v: ir.Value_Id) #no_bounds_check {
 				mcount += 1
 			} else if loc.kind == .Agg_Reg {
 				base_slot := em.alloc.value_slot[arg_v]
+				if home, found := ssa_parameter_home(em, arg_v); found do base_slot = home
 				for eb in u8(0) ..< loc.eb_count {
 					if loc.eb_is_sse[eb] {
 						moves[mcount] = Phi_Move{
@@ -2147,7 +2286,7 @@ ssa_emit_call :: proc(em: ^Ssa_Emitter, v: ir.Value_Id) #no_bounds_check {
 			encoder.emit_call_register(&cg.code, call_reg)
 		} else {
 			at := encoder.emit_call_rel32(&cg.code)
-			codegen.add_patch(cg, .Relative_32, .Procedure, at, callee_sym)
+			backend.add_patch(cg, .Relative_32, .Procedure, at, callee_sym)
 		}
 		if has_ret do ssa_store_call_result(em, v, &callee_abi, ret_size)
 		return
@@ -2196,10 +2335,10 @@ ssa_emit_call :: proc(em: ^Ssa_Emitter, v: ir.Value_Id) #no_bounds_check {
 			gr := ssa_use_gpr(em, arg_v, encoder.RAX)
 			encoder.emit_store(&cg.code, encoder.RSP, i32(gpr_stage_off + loc.slot * 8), gr, 8)
 			if i < fixed_count && ir.type_is_scalar(p, param_tid) {
-				usz := codegen.type_size_safe(p, param_tid)
+				usz := backend.type_size_safe(p, param_tid)
 				if usz == 1 || usz == 2 || usz == 4 {
 					gpr_sz[loc.slot] = usz
-					gpr_signed[loc.slot] = codegen.scalar_load_signed(p, param_tid)
+					gpr_signed[loc.slot] = backend.scalar_load_signed(p, param_tid)
 				}
 			}
 		case .Flt_Reg:
@@ -2259,7 +2398,7 @@ ssa_emit_call :: proc(em: ^Ssa_Emitter, v: ir.Value_Id) #no_bounds_check {
 		if loc.kind != .Agg_Stack do continue
 		pf := &p.fields[cpt.first_field + i]
 		arg_v := ir.ir_operand(fn, ir.Value_Id(fn.extra.items[arg_base + i]))
-		sz := codegen.type_size_safe(p, pf.type_id)
+		sz := backend.type_size_safe(p, pf.type_id)
 		off := i32(shadow + loc.slot * 8)
 		if sz <= 64 && (sz & 7) == 0 {
 			src_r := ssa_use_gpr(em, arg_v, encoder.RAX)
@@ -2294,7 +2433,7 @@ ssa_emit_call :: proc(em: ^Ssa_Emitter, v: ir.Value_Id) #no_bounds_check {
 		encoder.emit_call_register(&cg.code, call_reg)
 	} else {
 		at := encoder.emit_call_rel32(&cg.code)
-		codegen.add_patch(cg, .Relative_32, .Procedure, at, callee_sym)
+		backend.add_patch(cg, .Relative_32, .Procedure, at, callee_sym)
 	}
 
 	// Unpack return value.
@@ -2506,7 +2645,7 @@ ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: ir.Block_Id, v: ir.Value_Id,
 		param_tid := p.fields[pt.first_field + pi].type_id
 		in_mem := (fl & ir.FLAG_PARAM_IN_MEMORY) != 0
 		if em.is_stack_block {
-			off := i32(16 + codegen.param_block_offset(p, fn.proc_type, pi))
+			off := i32(16 + backend.param_block_offset(p, fn.proc_type, pi))
 			if in_mem {
 				dst := em.alloc.value_reg[v] if em.alloc.value_reg[v] != backend.SPILLED else encoder.RAX
 				encoder.emit_lea(&cg.code, dst, encoder.RBP, off)
@@ -2726,6 +2865,29 @@ ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: ir.Block_Id, v: ir.Value_Id,
 		dst := em.alloc.value_reg[v] if em.alloc.value_reg[v] != backend.SPILLED else encoder.RAX
 		is_u32 := kind == .Unsigned_32
 
+		// An add that takes the scale of its operand (`ssa_scaled_add`): a folded product or shift is
+		// `lea rax, [x + x * (m - 1)]` when `m` is not 1, then `lea dst, [y + rax * 2^s]`; a scaled product holds `x * m`,
+		// and the add is `lea dst, [y + t * 2^s]`. rax is a scratch of the selection, which holds no other value.
+		if op == .Add && cg.release && (em.folded[a] || em.folded[b] || em.scaled[a] > 0 || em.scaled[b] > 0) {
+			scaled := a if em.folded[a] || em.scaled[a] > 0 else b
+			other := b if scaled == a else a
+			ry := ssa_use_gpr(em, other, encoder.RCX)
+			if em.scaled[scaled] > 0 {
+				rt := ssa_use_gpr(em, scaled, encoder.RAX)
+				encoder.emit_lea_indexed(&cg.code, dst, ry, rt, em.scaled[scaled], 0)
+			} else {
+				x, m, s, _ := ssa_scaled_factors(fn, scaled)
+				rx := ssa_use_gpr(em, x, encoder.RAX)
+				if m != 1 {
+					encoder.emit_lea_indexed(&cg.code, encoder.RAX, rx, rx, ssa_lea_scale(m - 1), 0)
+					rx = encoder.RAX
+				}
+				encoder.emit_lea_indexed(&cg.code, dst, ry, rx, s, 0)
+			}
+			ssa_store_gpr(em, v, dst)
+			return
+		}
+
 		// 3-address `lea` fast path for `Add`!
 		if op == .Add && (kind == .Integer_64 || is_u32) {
 			if ir.ir_is_constant(fn, b) {
@@ -2770,6 +2932,16 @@ ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: ir.Block_Id, v: ir.Value_Id,
 			if bv >= -SSA_IMM32_SYM_LIMIT && bv <= SSA_IMM32_SYM_LIMIT {
 				if op == .Multiply {
 					ra := ssa_use_gpr(em, a, encoder.RAX)
+					// A product of 64 bits by 3, 5 or 9, or by twice, 4 or 8 times one of them: a `lea`, then a shift,
+					// 2 cycles where `imul` takes 3.
+					// A product by 3, 5 or 9 is one `lea`, 1 cycle where `imul` takes 3; a scaled product
+					// (`ssa_scaled_add`) holds `x * m`, and its add takes the scale. Another product by `m * 2^s` stays
+					// one `imul`: a `lea` and a shift are two instructions.
+					if _, m, s, scaled := ssa_scaled_factors(fn, v); scaled && m != 1 && (s == 0 || (cg.release && em.scaled[v] > 0)) {
+						encoder.emit_lea_indexed(&cg.code, dst, ra, ra, ssa_lea_scale(m - 1), 0)
+						ssa_store_gpr(em, v, dst)
+						return
+					}
 					encoder.emit_imul_immediate(&cg.code, dst, ra, i32(bv))
 					if is_u32 do ssa_emit_mov32_rr(&cg.code, dst, dst)
 					else if ir.ir_type_size(kind) < 8 do encoder.emit_extend(&cg.code, dst, ir.ir_type_size(kind), ir.ir_type_is_signed_integer(kind))
@@ -3220,7 +3392,10 @@ ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: ir.Block_Id, v: ir.Value_Id,
 		cond := ir.ir_operand(fn, ir.Value_Id(fn.operand_a[v]))
 		tv := ir.ir_operand(fn, ir.Value_Id(fn.operand_b[v]))
 		fv := ir.ir_operand(fn, ir.Value_Id(fn.operand_c[v]))
-		if ir.ir_type_is_float(kind) {
+		// A float or a vector lives in an `xmm`, `ymm` or `zmm` register: the branch form moves it whole. The `cmov`
+		// form below reads general registers, and took the number of a vector register for one (backends.md, "A select of
+		// vectors on amd64").
+		if ir.ir_type_in_float_register(kind) {
 			// Test `cond` before materializing `tv`/`fv` so float constants cannot clobber `RAX`
 			// and `fv` cannot overwrite `dst_x` when `tv` is allocated to `dst_x`.
 			rc := ssa_use_gpr(em, cond, encoder.RAX)
@@ -3931,7 +4106,7 @@ ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: ir.Block_Id, v: ir.Value_Id,
 		} else {
 			message := ir.ir_operand(fn, ir.Value_Id(fn.operand_a[v]))
 			place := fn.constants[v]
-			emit_trap_report(cg, fn.strings[fn.operand_a[message]].text, ir.trap_place_file(place), ir.trap_place_procedure(place), fn.operand_c[v])
+			emit_trap_report(cg, fn.strings[fn.operand_a[message]].text, ir.trap_place_file(place), ir.trap_place_procedure(place), fn.operand_c[v], (fn.flags[v] & ir.FLAG_CHECK_DEFAULT_CONTEXT) != 0)
 		}
 
 	case .Bounds:
@@ -3940,7 +4115,7 @@ ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: ir.Block_Id, v: ir.Value_Id,
 		ri := ssa_use_gpr(em, idx_v, encoder.RAX)
 		rl := ssa_use_gpr(em, len_v, encoder.RCX)
 		place := fn.constants[v]
-		emit_bounds_check_at(cg, ir.trap_place_file(place), ir.trap_place_procedure(place), fn.operand_c[v], ri, rl, (fn.flags[v] & ir.FLAG_BOUNDS_SLICE) != 0)
+		emit_bounds_check_at(cg, ir.trap_place_file(place), ir.trap_place_procedure(place), fn.operand_c[v], ri, rl, (fn.flags[v] & ir.FLAG_BOUNDS_SLICE) != 0, (fn.flags[v] & ir.FLAG_CHECK_DEFAULT_CONTEXT) != 0)
 
 	case .Jump:
 		target := ir.Block_Id(fn.operand_a[v])
@@ -3960,7 +4135,16 @@ ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: ir.Block_Id, v: ir.Value_Id,
 		t_blk := ir.Block_Id(fn.operand_b[v])
 		f_blk := ir.Block_Id(fn.operand_c[v])
 		if skip_cmp_v != ir.NO_VALUE && cond == skip_cmp_v {
-			cc, is_flt_eq, is_flt_ne := ssa_emit_compare_flags(em, skip_cmp_v)
+			cc: u8
+			is_flt_eq, is_flt_ne: bool
+			if cg.release && ssa_flags_kept(fn, em.folded, em.fused_compares, blk) {
+				// The flags of the comparison of the one predecessor hold this one, in release: the test at each fused
+				// branch cost 0.15% of a debug build of `src/driver`, and a walk of each block 0.25%.
+				_, _, compare_op, _ := ssa_compare_form(fn, em.folded, skip_cmp_v)
+				cc = ssa_int_cc(compare_op, (fn.flags[skip_cmp_v] & ir.FLAG_SIGNED) != 0)
+			} else {
+				cc, is_flt_eq, is_flt_ne = ssa_emit_compare_flags(em, skip_cmp_v)
+			}
 			if is_flt_eq {
 				// True iff !PF && ZF
 				ssa_emit_jcc_to(em, encoder.CC_P, f_blk)
@@ -4073,9 +4257,12 @@ Cold_Bounds_Stub :: struct {
 	index_register:    u8,
 	length_register:   u8,
 	is_slice:          bool,
+	// No context is in force at the check (`ir.FLAG_CHECK_DEFAULT_CONTEXT`): the failure reports through the record of
+	// the defaults.
+	default_context:   bool,
 }
 
-cg_push_bounds_stub :: proc(cg: ^codegen.Codegen, stub: Cold_Bounds_Stub) {
+cg_push_bounds_stub :: proc(cg: ^backend.Codegen, stub: Cold_Bounds_Stub) {
 	c := int(cg.bounds_stub_count)
 	if c >= len(cg.bounds_stubs) {
 		new_cap := 64 if len(cg.bounds_stubs) == 0 else len(cg.bounds_stubs) * 2
@@ -4094,66 +4281,139 @@ cg_push_bounds_stub :: proc(cg: ^codegen.Codegen, stub: Cold_Bounds_Stub) {
 	cg.bounds_stub_count += 1
 }
 
-emit_bounds_failure_body :: proc(cg: ^codegen.Codegen, stub: Cold_Bounds_Stub, callee_abi: ^Abi_Descriptor) {
-	// Align rsp to 16 bytes (the trap path never returns), and save the index and the limit before
-	// emit_source_place_of clobbers the scratch registers.
+// Moves the index and the limit of a failed bounds check from the registers of the check to the first two arguments of
+// `bounds_failed`, in an order that keeps both, through rax when each holds the register of the other.
+emit_bounds_arguments :: proc(cg: ^backend.Codegen, stub: Cold_Bounds_Stub, callee_abi: ^Abi_Descriptor) {
+	arg0 := abi_integer_argument_register(callee_abi, 0)
+	arg1 := abi_integer_argument_register(callee_abi, 1)
+	if stub.index_register == arg1 && stub.length_register == arg0 {
+		encoder.emit_mov(&cg.code, encoder.RAX, arg0)
+		encoder.emit_mov(&cg.code, arg0, arg1)
+		encoder.emit_mov(&cg.code, arg1, encoder.RAX)
+	} else if stub.length_register == arg0 {
+		encoder.emit_mov(&cg.code, arg1, stub.length_register)
+		encoder.emit_mov(&cg.code, arg0, stub.index_register)
+	} else {
+		encoder.emit_mov(&cg.code, arg0, stub.index_register)
+		encoder.emit_mov(&cg.code, arg1, stub.length_register)
+	}
+}
+
+// The part of the body of a failed bounds check that follows its moves: `bounds_failed(index, limit, slice, place)`,
+// with the place in the read-only data. Each check of the place in the procedure jumps here after its own moves.
+emit_bounds_failure_call :: proc(cg: ^backend.Codegen, stub: Cold_Bounds_Stub, callee_abi: ^Abi_Descriptor) {
+	place := backend.rodata_add_check_place(cg, stub.file_index, stub.token, stub.procedure_symbol)
+	emit_failure_frame(cg, callee_abi)
+	encoder.emit_mov_immediate(&cg.code, abi_integer_argument_register(callee_abi, 2), 1 if stub.is_slice else 0)
+	emit_addr_patchable(cg, abi_integer_argument_register(callee_abi, 3), .Rodata, place)
+	if stub.default_context do emit_default_context(cg)
+	at := encoder.emit_call_rel32(&cg.code)
+	backend.add_patch(cg, .Relative_32, .Procedure, at, cg.program.bounds_failed_symbol)
+	encoder.emit_ud2(&cg.code)
+}
+
+// Aligns the stack of a failure for the call of the prelude, and leaves under it the room that the callee may write
+// above its return address (the shadow space of Windows). The failure never returns, so the frame of the procedure is
+// not restored.
+emit_failure_frame :: proc(cg: ^backend.Codegen, callee_abi: ^Abi_Descriptor) {
 	encoder.emit_u8(&cg.code, encoder.REX_W)
 	encoder.emit_u8(&cg.code, encoder.OPCODE_ALU_IMM8)
 	encoder.emit_u8(&cg.code, encoder.MODRM_REGISTER | (encoder.ALU_EXTENSION_AND << 3) | encoder.RSP)
 	encoder.emit_u8(&cg.code, u8(0x100 - STACK_ALIGNMENT)) // and rsp, -16
-	encoder.emit_sub_immediate(&cg.code, encoder.RSP, 96)
-	encoder.emit_store(&cg.code, encoder.RSP, 0, stub.index_register, 8)
-	encoder.emit_store(&cg.code, encoder.RSP, 8, stub.length_register, 8)
-	encoder.emit_lea(&cg.code, encoder.RDI, encoder.RSP, 48)
-	emit_source_place_of(cg, stub.file_index, stub.token, encoder.RDI, stub.procedure_symbol)
-	if callee_abi.integer_argument_count >= 4 {
-		arg0 := abi_integer_argument_register(callee_abi, 0)
-		arg1 := abi_integer_argument_register(callee_abi, 1)
-		arg2 := abi_integer_argument_register(callee_abi, 2)
-		arg3 := abi_integer_argument_register(callee_abi, 3)
-		encoder.emit_load(&cg.code, arg0, encoder.RSP, 0, 8, false)
-		encoder.emit_load(&cg.code, arg1, encoder.RSP, 8, 8, false)
-		encoder.emit_mov_immediate(&cg.code, arg2, 1 if stub.is_slice else 0)
-		encoder.emit_lea(&cg.code, arg3, encoder.RSP, 48)
-	} else {
-		encoder.emit_mov_immediate(&cg.code, encoder.RAX, 1 if stub.is_slice else 0)
-		encoder.emit_store(&cg.code, encoder.RSP, 16, encoder.RAX, 8)
-		encoder.emit_lea(&cg.code, encoder.RAX, encoder.RSP, 48)
-		encoder.emit_store(&cg.code, encoder.RSP, 24, encoder.RAX, 8)
-	}
-	at := encoder.emit_call_rel32(&cg.code)
-	codegen.add_patch(cg, .Relative_32, .Procedure, at, cg.program.bounds_failed_symbol)
-	encoder.emit_ud2(&cg.code)
+	if callee_abi.shadow_space > 0 do encoder.emit_sub_immediate(&cg.code, encoder.RSP, i32(memory.align_forward(int(callee_abi.shadow_space), STACK_ALIGNMENT)))
 }
 
-// Writes the stubs of the failed bounds checks after the epilogue of the procedure. A procedure of another convention
-// than Formula cannot call the handler, so all its checks share one `ud2`.
-flush_bounds_stubs :: proc(cg: ^codegen.Codegen) {
+// Writes the stubs of the failed bounds checks after the epilogue of the procedure. A check calls the handler of the
+// context in force at its source, or of the defaults where none is, wherever inlining moved it, so release reports what
+// debug reports; the checks that call no handler share one `ud2` (src/md/infrastructure/one_ir.md, "The trap messages
+// come from the IR").
+//
+// The checks of one place share one body in the procedure, as the inliner copies a check into a procedure for each call
+// of its callee: a copy with the registers of the first jumps to its body, and a copy with others moves its index and
+// its limit, then jumps into the body after the moves. A body is not shared between procedures
+// (src/md/features/context.md, "The state of the compiler").
+flush_bounds_stubs :: proc(cg: ^backend.Codegen) #no_bounds_check {
 	count := cg.bounds_stub_count
 	if count == 0 do return
-	p := cg.program
-	procedure_type := p.types[p.symbols[cg.proc_symbol].type_id]
-	if procedure_type.calling_convention != .Formula || p.bounds_failed_symbol == 0 {
-		trap_offset := cg.code.length
-		encoder.emit_ud2(&cg.code)
-		for i in u32(0) ..< count {
-			encoder.patch_rel32(&cg.code, cg.bounds_stubs[i].jump_patch_offset, trap_offset)
-		}
-		cg.bounds_stub_count = 0
+	cg.bounds_stub_count = 0
+	callee_abi := abi_descriptor_for(.Formula, cg.target)
+	capacity := u32(16)
+	for capacity < count * 2 do capacity *= 2
+	raw_firsts, firsts_ok := memory.arena_allocate_bytes_uninitialized(&cg.ssa_arena, int(capacity) * 4, 4)
+	raw_starts, starts_ok := memory.arena_allocate_bytes_uninitialized(&cg.ssa_arena, int(count) * 8, 4)
+	if !firsts_ok || !starts_ok {
+		cg.failed = true
 		return
 	}
-	callee_abi := abi_descriptor_for(.Formula, cg.target)
+	// The first stub of each place, found by the hash of the place, and the start and the entry of the body of each first.
+	firsts := ([^]u32)(raw_data(raw_firsts))[:capacity]
+	for slot in u32(0) ..< capacity do firsts[slot] = BOUNDS_STUB_NONE
+	starts := ([^]u32)(raw_data(raw_starts))[:count * 2]
+	mask := capacity - 1
+	trap_offset := BOUNDS_STUB_NONE
 	for i in u32(0) ..< count {
 		stub := cg.bounds_stubs[i]
+		if !check_reports(cg, stub.default_context) || cg.program.bounds_failed_symbol == 0 {
+			if trap_offset == BOUNDS_STUB_NONE {
+				trap_offset = cg.code.length
+				encoder.emit_ud2(&cg.code)
+			}
+			encoder.patch_rel32(&cg.code, stub.jump_patch_offset, trap_offset)
+			continue
+		}
+		slot := bounds_stub_place_hash(stub) & mask
+		for firsts[slot] != BOUNDS_STUB_NONE && !bounds_stub_same_place(cg.bounds_stubs[firsts[slot]], stub) do slot = (slot + 1) & mask
+		first := firsts[slot]
+		if first == BOUNDS_STUB_NONE {
+			firsts[slot] = i
+			starts[i * 2] = cg.code.length
+			encoder.patch_rel32(&cg.code, stub.jump_patch_offset, cg.code.length)
+			emit_bounds_arguments(cg, stub, &callee_abi)
+			starts[i * 2 + 1] = cg.code.length
+			emit_bounds_failure_call(cg, stub, &callee_abi)
+			continue
+		}
+		shared := cg.bounds_stubs[first]
+		if shared.index_register == stub.index_register && shared.length_register == stub.length_register {
+			encoder.patch_rel32(&cg.code, stub.jump_patch_offset, starts[first * 2])
+			continue
+		}
 		encoder.patch_rel32(&cg.code, stub.jump_patch_offset, cg.code.length)
-		emit_bounds_failure_body(cg, stub, &callee_abi)
+		emit_bounds_arguments(cg, stub, &callee_abi)
+		encoder.emit_jmp_back(&cg.code, starts[first * 2 + 1])
 	}
-	cg.bounds_stub_count = 0
+}
+
+BOUNDS_STUB_NONE :: u32(0xFFFF_FFFF)
+
+bounds_stub_place_hash :: proc(stub: Cold_Bounds_Stub) -> u32 {
+	h := u64(stub.file_index)
+	h = h * checker.HASH_GOLDEN_RATIO_64 + u64(stub.token)
+	h = h * checker.HASH_GOLDEN_RATIO_64 + u64(stub.procedure_symbol)
+	return u32((h * checker.HASH_GOLDEN_RATIO_64) >> 32)
+}
+
+// Two failed checks that give the same report, whatever registers hold their index and their limit.
+bounds_stub_same_place :: proc(a: Cold_Bounds_Stub, b: Cold_Bounds_Stub) -> bool {
+	return a.file_index == b.file_index && a.token == b.token && a.procedure_symbol == b.procedure_symbol && a.is_slice == b.is_slice && a.default_context == b.default_context
+}
+
+// Whether a failed check calls a handler: a context is in force at it, or it reports through the record of the
+// defaults, which the program fills with its default handler (src/md/features/context.md, "A check with no context").
+// The lowering decided it at the place of the check (`default_context`), and the op kept it through inlining.
+check_reports :: proc(cg: ^backend.Codegen, default_context: bool) -> bool {
+	return !default_context || (cg.program.context_default_handler && cg.has_ctx_runtime)
+}
+
+// Sets r15 to the record of the defaults before the call of the prelude in the failure of a check with no context. The
+// failure never returns, so the value that the procedure kept in r15 is no longer needed.
+emit_default_context :: proc(cg: ^backend.Codegen) {
+	emit_addr_patchable(cg, encoder.R15, .Data, cg.ctx_def_data_off)
 }
 
 // A bounds check whose failure reports `token` of `file_index` in the procedure `procedure_symbol`: an inlined check
 // keeps the place of its source.
-emit_bounds_check_at :: proc(cg: ^codegen.Codegen, file_index: checker.File_Id, procedure_symbol: u32, token: u32, index_register: u8, length_register: u8, is_slice: bool) {
+emit_bounds_check_at :: proc(cg: ^backend.Codegen, file_index: checker.File_Id, procedure_symbol: u32, token: u32, index_register: u8, length_register: u8, is_slice: bool, default_context: bool) {
 	encoder.emit_alu(&cg.code, encoder.ALU_CMP, index_register, length_register)
 	jump := encoder.emit_jcc(&cg.code, encoder.CC_AE)
 	cg_push_bounds_stub(cg, Cold_Bounds_Stub{
@@ -4164,47 +4424,31 @@ emit_bounds_check_at :: proc(cg: ^codegen.Codegen, file_index: checker.File_Id, 
 		index_register    = index_register,
 		length_register   = length_register,
 		is_slice          = is_slice,
+		default_context   = default_context,
 	})
 }
 
 // A reported trap: `trap_failed` of the prelude gives the handler of the context `message` and the place of `token`,
-// then `ud2` stops the program. The trap block is cold and never returns, so the body aligns the stack and writes the
-// place under it with no care for the registers. A procedure of another convention than Formula has no context, so it
-// only traps, as its failed bounds checks do.
-emit_trap_report :: proc(cg: ^codegen.Codegen, message: string, file_index: checker.File_Id, procedure_symbol: u32, token: u32) {
+// then `ud2` stops the program. The trap block is cold and never returns, so the body aligns the stack with no care for
+// the registers, and points at the place in the read-only data. A check with no context in force (`default_context`)
+// reports through the record of the defaults, as its failed bounds checks do (`check_reports`).
+emit_trap_report :: proc(cg: ^backend.Codegen, message: string, file_index: checker.File_Id, procedure_symbol: u32, token: u32, default_context: bool) {
 	p := cg.program
 	handler := p.trap_failed_symbol
-	procedure_type := p.types[p.symbols[cg.proc_symbol].type_id]
-	if procedure_type.calling_convention != .Formula || handler == 0 || (int(handler) < len(cg.reachable) && !cg.reachable[handler]) {
+	if !check_reports(cg, default_context) || handler == 0 || (int(handler) < len(cg.reachable) && !cg.reachable[handler]) {
 		encoder.emit_ud2(&cg.code)
 		return
 	}
 	callee_abi := abi_descriptor_for(.Formula, cg.target)
-	encoder.emit_u8(&cg.code, encoder.REX_W)
-	encoder.emit_u8(&cg.code, encoder.OPCODE_ALU_IMM8)
-	encoder.emit_u8(&cg.code, encoder.MODRM_REGISTER | (encoder.ALU_EXTENSION_AND << 3) | encoder.RSP)
-	encoder.emit_u8(&cg.code, u8(0x100 - STACK_ALIGNMENT)) // and rsp, -16
-	encoder.emit_sub_immediate(&cg.code, encoder.RSP, 96)
-	encoder.emit_lea(&cg.code, encoder.RDI, encoder.RSP, 48)
-	emit_source_place_of(cg, file_index, token, encoder.RDI, procedure_symbol)
-	text := codegen.rodata_add_string(cg, message)
-	if callee_abi.integer_argument_count >= 3 {
-		arg0 := abi_integer_argument_register(&callee_abi, 0)
-		arg1 := abi_integer_argument_register(&callee_abi, 1)
-		arg2 := abi_integer_argument_register(&callee_abi, 2)
-		emit_addr_patchable(cg, arg0, .Rodata, text)
-		encoder.emit_mov_immediate(&cg.code, arg1, u64(len(message)))
-		encoder.emit_lea(&cg.code, arg2, encoder.RSP, 48)
-	} else {
-		emit_addr_patchable(cg, encoder.RAX, .Rodata, text)
-		encoder.emit_store(&cg.code, encoder.RSP, 0, encoder.RAX, 8)
-		encoder.emit_mov_immediate(&cg.code, encoder.RAX, u64(len(message)))
-		encoder.emit_store(&cg.code, encoder.RSP, 8, encoder.RAX, 8)
-		encoder.emit_lea(&cg.code, encoder.RAX, encoder.RSP, 48)
-		encoder.emit_store(&cg.code, encoder.RSP, 16, encoder.RAX, 8)
-	}
+	place := backend.rodata_add_check_place(cg, file_index, token, procedure_symbol)
+	text := backend.rodata_add_string(cg, message)
+	emit_failure_frame(cg, &callee_abi)
+	emit_addr_patchable(cg, abi_integer_argument_register(&callee_abi, 0), .Rodata, text)
+	encoder.emit_mov_immediate(&cg.code, abi_integer_argument_register(&callee_abi, 1), u64(len(message)))
+	emit_addr_patchable(cg, abi_integer_argument_register(&callee_abi, 2), .Rodata, place)
+	if default_context do emit_default_context(cg)
 	at := encoder.emit_call_rel32(&cg.code)
-	codegen.add_patch(cg, .Relative_32, .Procedure, at, handler)
+	backend.add_patch(cg, .Relative_32, .Procedure, at, handler)
 	encoder.emit_ud2(&cg.code)
 }
 
@@ -4218,7 +4462,7 @@ SSA_INTRINSIC_CLOBBER_GPRS :: u32((1 << encoder.RAX) | (1 << encoder.RCX) | (1 <
 // What each call and intrinsic of `fn` does, for the allocator: the registers that it destroys, and the bytes that a
 // call writes to its result buffer. A call takes them from the type and the descriptor of its callee; an intrinsic
 // writes no XMM register and has no buffer.
-ssa_call_effects :: proc(cg: ^codegen.Codegen, fn: ^ir.Ir_Function, convention: ^backend.Register_Convention) -> bool #no_bounds_check {
+ssa_call_effects :: proc(cg: ^backend.Codegen, fn: ^ir.Ir_Function, convention: ^backend.Register_Convention) -> bool #no_bounds_check {
 	p := cg.program
 	raw_gprs, gok := memory.arena_allocate_bytes(&cg.ssa_arena, int(fn.value_count + 1) * 4, 4)
 	raw_xmms, xok := memory.arena_allocate_bytes(&cg.ssa_arena, int(fn.value_count + 1) * 4, 4)
@@ -4239,7 +4483,9 @@ ssa_call_effects :: proc(cg: ^codegen.Codegen, fn: ^ir.Ir_Function, convention: 
 				results[v] = p.types[checker.type_unwrap_distinct(p, return_type)].size
 			}
 		} else if op == .Intrinsic {
-			gprs[v] = SSA_INTRINSIC_CLOBBER_GPRS
+			// A fence and `pause` write no register.
+			kind := ir.Intrinsic_Kind(fn.operand_a[v])
+			if kind != .Fence && kind != .Pause do gprs[v] = SSA_INTRINSIC_CLOBBER_GPRS
 		}
 	}
 	convention.call_general = gprs
@@ -4248,53 +4494,14 @@ ssa_call_effects :: proc(cg: ^codegen.Codegen, fn: ^ir.Ir_Function, convention: 
 	return true
 }
 
-// The startup of the entry procedure: each reachable global with an initializer, then each reachable `@(init)`
-// procedure. The modules go in reverse order, so an imported module comes before its importers.
-ssa_startup_plan :: proc(cg: ^codegen.Codegen) -> (startup: ir.Lower_Startup, ok: bool) #no_bounds_check {
-	p := cg.program
-	global_count := 0
-	init_count := 0
-	for sid := u32(1); sid < p.symbol_count; sid += 1 {
-		if int(sid) < len(cg.reachable) && !cg.reachable[sid] do continue
-		s := &p.symbols[sid]
-		if s.kind == .Global && !s.is_polymorphic do global_count += 1
-		if s.kind == .Proc && s.is_init && !s.is_polymorphic && !s.is_foreign do init_count += 1
-	}
-	raw_globals, gok := memory.arena_allocate_bytes(&cg.ssa_arena, (global_count + 1) * 4, 4)
-	raw_inits, iok := memory.arena_allocate_bytes(&cg.ssa_arena, (init_count + 1) * 4, 4)
-	if !gok || !iok do return startup, false
-	globals := ([^]u32)(raw_data(raw_globals))
-	inits := ([^]u32)(raw_data(raw_inits))
-	global_count = 0
-	init_count = 0
-	for mi := int(p.module_count) - 1; mi >= 0; mi -= 1 {
-		for sid := u32(1); sid < p.symbol_count; sid += 1 {
-			if int(sid) < len(cg.reachable) && !cg.reachable[sid] do continue
-			s := &p.symbols[sid]
-			if s.module_index != checker.Module_Id(mi) || s.is_polymorphic do continue
-			if s.kind == .Global {
-				globals[global_count] = sid
-				global_count += 1
-			} else if s.kind == .Proc && s.is_init && !s.is_foreign {
-				inits[init_count] = sid
-				init_count += 1
-			}
-		}
-	}
-	startup.globals = globals[:global_count]
-	startup.init_procedures = inits[:init_count]
-	startup.context_defaults = cg.has_ctx_runtime
-	return startup, true
-}
-
 // Records why the selection refuses a procedure, for its internal error (`codegen.procedure_refusal_report`).
 @(cold)
-ssa_refuse :: proc(cg: ^codegen.Codegen, place := #caller_location) -> bool {
+ssa_refuse :: proc(cg: ^backend.Codegen, place := #caller_location) -> bool {
 	cg.refusal = ir.Lower_Failure{refused = true, place = place, node = parser.NO_NODE}
 	return false
 }
 
-ssa_emit_procedure :: proc(cg: ^codegen.Codegen, sym_id: u32) -> bool #no_bounds_check {
+ssa_emit_procedure :: proc(cg: ^backend.Codegen, sym_id: u32) -> bool #no_bounds_check {
 	p := cg.program
 	sym := &p.symbols[sym_id]
 	// The entry procedure takes the arguments of the program by the C convention and returns its status in the first
@@ -4304,11 +4511,7 @@ ssa_emit_procedure :: proc(cg: ^codegen.Codegen, sym_id: u32) -> bool #no_bounds
 
 	// One arena holds the work of one procedure and is reset after it, so thousands of procedures never grow
 	// `cg.arena`.
-	if raw_data(cg.ssa_arena.buffer) == nil {
-		reserved, rok := os.arena_reserve(SSA_ARENA_SIZE)
-		if !rok do return ssa_refuse(cg)
-		cg.ssa_arena = reserved
-	}
+	if !backend.procedure_arena_reserve(cg) do return ssa_refuse(cg)
 	ssa_mark := memory.arena_mark(&cg.ssa_arena)
 	defer memory.arena_reset(&cg.ssa_arena, ssa_mark)
 
@@ -4316,7 +4519,7 @@ ssa_emit_procedure :: proc(cg: ^codegen.Codegen, sym_id: u32) -> bool #no_bounds
 	startup_pointer: ^ir.Lower_Startup = nil
 	if cg.is_entry_main {
 		startup_ok: bool
-		startup, startup_ok = ssa_startup_plan(cg)
+		startup, startup_ok = backend.startup_plan(cg)
 		if !startup_ok do return ssa_refuse(cg)
 		startup_pointer = &startup
 	}
@@ -4343,7 +4546,7 @@ ssa_emit_procedure :: proc(cg: ^codegen.Codegen, sym_id: u32) -> bool #no_bounds
 	// Release runs the passes (SROA, inlining, folding, GVN, rotates, SIB, load fwd, LICM, IVSR, vectorize, SLP);
 	// debug selects the IR as legalized.
 	if cg.release {
-		ir.optimize_release(&fn, p, cg.no_simd, codegen.codegen_inline_cache(cg))
+		ir.optimize_release(&fn, p, cg.no_simd, backend.codegen_inline_cache(cg))
 	}
 	if measured {
 		now := os.monotonic_nanoseconds()
@@ -4385,11 +4588,12 @@ ssa_emit_procedure :: proc(cg: ^codegen.Codegen, sym_id: u32) -> bool #no_bounds
 	raw_bemit, bok2 := memory.arena_allocate_bytes(&cg.ssa_arena, int(fn.block_count + 1), 1)
 	raw_fused, fused_ok := memory.arena_allocate_bytes_uninitialized(&cg.ssa_arena, int(fn.block_count + 1) * size_of(ir.Value_Id), align_of(ir.Value_Id))
 	raw_folded, folded_ok := memory.arena_allocate_bytes(&cg.ssa_arena, int(fn.value_count + 1), 1)
-	raw_pairs, pairs_ok := memory.arena_allocate_bytes_uninitialized(&cg.ssa_arena, int(fn.value_count + 1) * 8, 8)
+	// Each instruction gives at most one pair, and an add two (`ssa_count_uses`).
+	raw_pairs, pairs_ok := memory.arena_allocate_bytes_uninitialized(&cg.ssa_arena, 2 * int(fn.value_count + 1) * 8, 8)
 	if !uok || !bok1 || !bok2 || !fused_ok || !folded_ok || !pairs_ok do return ssa_refuse(cg)
 
 	use_counts := ([^]u32)(raw_data(raw_uses))[:fn.value_count + 1]
-	load_compare_pairs := ([^]u64)(raw_data(raw_pairs))[:fn.value_count + 1]
+	load_compare_pairs := ([^]u64)(raw_data(raw_pairs))[:2 * (fn.value_count + 1)]
 	pair_count := ssa_count_uses(&fn, &alloc, cg.release, use_counts, load_compare_pairs)
 	fused_compares := ([^]ir.Value_Id)(raw_data(raw_fused))[:fn.block_count + 1]
 	for b in u32(0) ..< fn.block_count + 1 do fused_compares[b] = ir.NO_VALUE
@@ -4410,7 +4614,7 @@ ssa_emit_procedure :: proc(cg: ^codegen.Codegen, sym_id: u32) -> bool #no_bounds
 	for index in 0 ..< pair_count {
 		user := ir.Value_Id(load_compare_pairs[index] >> 32)
 		value := ir.Value_Id(u32(load_compare_pairs[index]))
-		if fn.ops[user] == .Bit_And do continue
+		if fn.ops[user] == .Bit_And || fn.ops[user] == .Add do continue
 		if fn.ops[user] == .Select {
 			if ssa_compare_folds(&fn, use_counts, user, value) do folded[value] = true
 			continue
@@ -4431,6 +4635,32 @@ ssa_emit_procedure :: proc(cg: ^codegen.Codegen, sym_id: u32) -> bool #no_bounds
 		user := ir.Value_Id(load_compare_pairs[index] >> 32)
 		value := ir.Value_Id(u32(load_compare_pairs[index]))
 		if fn.ops[user] == .Bit_And && folded[user] && ssa_shift_folds(&fn, use_counts, user, value) do folded[value] = true
+	}
+	// A product by a constant or a left shift that only an add reads gives that add its scale (`ssa_scaled_add`): next
+	// to the add it folds into the `lea` of the add; elsewhere a product by `m * 2^s` writes `x * m` and the `lea` of
+	// the add takes the scale `2^s`. Only release reads `scaled`.
+	scaled: []u8
+	if cg.release {
+		raw_scaled, scaled_ok := memory.arena_allocate_bytes(&cg.ssa_arena, int(fn.value_count + 1), 1)
+		if !scaled_ok do return ssa_refuse(cg)
+		scaled = ([^]u8)(raw_data(raw_scaled))[:fn.value_count + 1]
+		for index in 0 ..< pair_count {
+			user := ir.Value_Id(load_compare_pairs[index] >> 32)
+			if fn.ops[user] != .Add do continue
+			value := ir.Value_Id(u32(load_compare_pairs[index]) & 0x7FFF_FFFF)
+			next := (load_compare_pairs[index] & (u64(1) << 31)) != 0
+			if !ssa_scaled_add(&fn, &alloc, use_counts, user, value) || folded[value] || scaled[value] > 0 do continue
+			// One operand of the add gives its scale: the selection computes the other one in a register.
+			other := ir.ir_operand(&fn, ir.Value_Id(fn.operand_b[user]))
+			if other == value do other = ir.ir_operand(&fn, ir.Value_Id(fn.operand_a[user]))
+			if folded[other] || scaled[other] > 0 do continue
+			_, m, s, _ := ssa_scaled_factors(&fn, value)
+			if next {
+				folded[value] = true
+			} else if m != 1 && s > 0 {
+				scaled[value] = s
+			}
+		}
 	}
 
 	// Reserve the homes of the parameter registers (shared slots: the shadow space of the caller, or every register in
@@ -4454,7 +4684,7 @@ ssa_emit_procedure :: proc(cg: ^codegen.Codegen, sym_id: u32) -> bool #no_bounds
 		for pi in u32(0) ..< pt.field_count {
 			slot := pi + (u32(1) if uses_sret else u32(0))
 			param_tid := p.fields[pt.first_field + pi].type_id
-			if slot < u32(proc_abi.float_argument_count) && codegen.is_scalar_type(p, param_tid) && checker.type_is_float(p, param_tid) {
+			if slot < u32(proc_abi.float_argument_count) && backend.is_scalar_type(p, param_tid) && checker.type_is_float(p, param_tid) {
 				float_parameter_registers |= u32(1) << slot
 			} else if slot < u32(proc_abi.integer_argument_count) {
 				integer_parameter_registers |= u32(1) << slot
@@ -4566,6 +4796,7 @@ ssa_emit_procedure :: proc(cg: ^codegen.Codegen, sym_id: u32) -> bool #no_bounds
 		use_counts                    = use_counts,
 		fused_compares                = fused_compares,
 		folded                        = folded,
+		scaled                        = scaled,
 		param_home_base               = param_home_base,
 		float_home_base               = float_home_base,
 		uses_ymm                      = uses_ymm,
@@ -4722,7 +4953,9 @@ ssa_emit_procedure :: proc(cg: ^codegen.Codegen, sym_id: u32) -> bool #no_bounds
 		for k < list.count {
 			v := list.items[k]
 			// Fuse adjacent `Multiply(a, b)` + `Mul_High(a, b)` into one `mulx` (x86-64-v3) or `mul r64` (`RDX:RAX`).
-			if k + 1 < list.count && fn.ops[v] == .Multiply && fn.types[v] == .Integer_64 {
+			// A product whose add takes its scale (`ssa_scaled_add`) holds `x * m`, which `mul` does not give: the add
+			// applied its scale to the whole product (`3 + 72 * 3` of `u128` gave `3 + 72 * 24`, fuzz seed 16409).
+			if k + 1 < list.count && fn.ops[v] == .Multiply && fn.types[v] == .Integer_64 && !(cg.release && em.scaled[v] > 0) {
 				v2 := list.items[k + 1]
 				if fn.ops[v2] == .Mul_High && fn.types[v2] == .Integer_64 {
 					a1 := ir.ir_operand(&fn, ir.Value_Id(fn.operand_a[v]))
@@ -4841,7 +5074,7 @@ ssa_emit_procedure :: proc(cg: ^codegen.Codegen, sym_id: u32) -> bool #no_bounds
 					raw[place + 3] = u8((entry >> 24) & 0xFF)
 				}
 			}
-			area := codegen.rodata_add_jump_tables(cg, transmute(string)raw, sym_id)
+			area := backend.rodata_add_jump_tables(cg, transmute(string)raw, sym_id)
 			for pi in u32(0) ..< em.area_patch_count {
 				if em.area_patches[pi] < cg.patch_count do cg.patches[em.area_patches[pi]].target = area
 			}
@@ -4873,11 +5106,11 @@ ssa_emit_procedure :: proc(cg: ^codegen.Codegen, sym_id: u32) -> bool #no_bounds
 		// Win64 and SysV indirect `sret` ABI require returning the hidden `sret` pointer in `rax`.
 		int_ret_reg := register_hardware_index(proc_abi.integer_returns[0])
 		encoder.emit_load(&cg.code, int_ret_reg, encoder.RBP, -8, 8, false)
-	} else if proc_abi.indirect_return_mode == .Dedicated_Register && pt.field_count == 0 && pt.return_count == 1 && codegen.is_scalar_type(p, pt.return_type) && !checker.type_is_float(p, pt.return_type) {
+	} else if proc_abi.indirect_return_mode == .Dedicated_Register && pt.field_count == 0 && pt.return_count == 1 && backend.is_scalar_type(p, pt.return_type) && !checker.type_is_float(p, pt.return_type) {
 		// Mirror a 0-arg scalar Formula return into RAX as well as `[rdi]`, so the C-ABI entry wrappers of
 		// `elf.file_object` read the exact return value.
 		encoder.emit_load(&cg.code, encoder.RDI, encoder.RBP, -8, 8, false)
-		encoder.emit_load(&cg.code, encoder.RAX, encoder.RDI, 0, p.types[pt.return_type].size, codegen.scalar_load_signed(p, pt.return_type))
+		encoder.emit_load(&cg.code, encoder.RAX, encoder.RDI, 0, p.types[pt.return_type].size, backend.scalar_load_signed(p, pt.return_type))
 	} else if cg.is_entry_main && pt.return_type == checker.TYPE_VOID {
 		// The startup code ends the process with the status in rax: an entry with no result gives 0.
 		encoder.emit_mov_immediate(&cg.code, encoder.RAX, 0)
