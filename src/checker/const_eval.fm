@@ -959,9 +959,12 @@ eval_const_u128 :: proc(p: ^Program, file_index: File_Id, node: u32) -> (lo: u64
 			return (llo >> sh) | (lhi << (64 - sh)), lhi >> sh, true
 		}
 	}
-	v, vok := eval_const_int(p, file_index, node)
-	if !vok do return 0, 0, false
-	return u64(v), (~u64(0) if v < 0 else 0), true
+	whole := eval_const_typed(p, file_index, node, true)
+	if !whole.ok do return 0, 0, false
+	// An untyped integer keeps its high half; a typed one of 64 bits or less extends by its sign only when signed.
+	if whole.type_id == TYPE_UNTYPED_INT || whole.wide do return u64(whole.value), constant_high(whole), true
+	if whole.type_id != TYPE_INVALID && type_is_integer(p, whole.type_id) && !type_is_signed(p, whole.type_id) do return u64(whole.value), 0, true
+	return u64(whole.value), (~u64(0) if whole.value < 0 else 0), true
 }
 
 eval_global_array_len :: proc(p: ^Program, sym: u32) -> (i64, bool) {
@@ -996,7 +999,24 @@ eval_global_array_len :: proc(p: ^Program, sym: u32) -> (i64, bool) {
 Constant_Int :: struct {
 	value:   i64,
 	ok:      bool,
+	// An untyped integer is exact up to 128 bits: `high` holds its high half when `wide`, when it does not fit in 64
+	// signed bits (src/md/features/language.md, "An untyped integer constant is exact"). Else the high half is the
+	// sign of `value`, so each producer that knows only 64 bits stays right.
+	wide:    bool,
+	high:    u64,
 	type_id: Type_Id,
+}
+
+// The untyped integer `lo`, `hi`, wide only when it does not fit in 64 signed bits.
+constant_untyped :: proc "contextless" (lo: u64, hi: u64) -> Constant_Int {
+	sign := ~u64(0) if i64(lo) < 0 else 0
+	return Constant_Int{value = i64(lo), ok = true, wide = hi != sign, high = hi, type_id = TYPE_UNTYPED_INT}
+}
+
+// The high half of the integer `constant`.
+constant_high :: proc "contextless" (constant: Constant_Int) -> u64 {
+	if constant.wide do return constant.high
+	return ~u64(0) if constant.value < 0 else 0
 }
 
 // A level of a chain of operators that `eval_const_typed` holds on its stack, and the operand that it waits for.
@@ -1222,9 +1242,15 @@ eval_const_typed :: proc(p: ^Program, file_index: File_Id, node: u32, want_type:
 				result = Constant_Int{type_id = right.type_id}
 			} else {
 				left := eval_const_typed(p, file_index, n.a, operand_types)
-				value, ok := eval_const_int_binary_value(p, file_index, node, left.value, left.ok, right.value, right.ok)
-				result = Constant_Int{value = value, ok = ok}
-				if want_type do result.type_id = const_binary_type(p, tk, left.type_id, right.type_id)
+				untyped, exact := eval_const_untyped_binary(p, file_index, node, tk, left, right)
+				if !exact do untyped, exact = eval_const_wide_set_binary(p, file_index, node, tk, left, right)
+				if exact {
+					result = untyped
+				} else {
+					value, ok := eval_const_int_binary_value(p, file_index, node, left.value, left.ok, right.value, right.ok)
+					result = Constant_Int{value = value, ok = ok}
+					if want_type do result.type_id = const_binary_type(p, tk, left.type_id, right.type_id)
+				}
 			}
 			p.constant_depth -= 1
 		}
@@ -1243,11 +1269,21 @@ eval_const_typed :: proc(p: ^Program, file_index: File_Id, node: u32, want_type:
 		result = Constant_Int{type_id = TYPE_UNTYPED_STRING}
 	// A literal, the most common operand, is read here, with no call of the evaluator of leaves.
 	case .Expr_Int:
-		value, parsed := lexer.parse_integer_literal(node_tok_text(p, file_index, n.token))
-		result = Constant_Int{value = i64(value), ok = parsed, type_id = TYPE_UNTYPED_INT}
+		lo, hi, _, parsed := lexer.parse_u128_literal(node_tok_text(p, file_index, n.token))
+		result = constant_untyped(lo, hi)
+		result.ok = parsed
 	case .Expr_Bool:
 		result = Constant_Int{value = 1 if f.ast.tokens[n.token].kind == .Keyword_True else 0, ok = true, type_id = TYPE_UNTYPED_BOOL}
 	case:
+		// A literal of a set of 16 bytes holds two words, which `eval_const_int` does not give.
+		if n.kind == .Expr_Compound && n.a != parser.NO_NODE {
+			set_type := resolve_type_node(p, file_index, n.a)
+			if constant_is_wide_set(p, set_type) {
+				low, high, set_ok := eval_const_bitset_words(p, file_index, node, type_unwrap_distinct(p, set_type))
+				result = constant_set(low, high, set_type) if set_ok else Constant_Int{type_id = set_type}
+				break
+			}
+		}
 		value, ok := eval_const_int(p, file_index, node)
 		result = Constant_Int{value = value, ok = ok}
 		if !want_type do break
@@ -1293,7 +1329,10 @@ eval_const_name :: proc(p: ^Program, file_index: File_Id, node: u32) -> Constant
 	if type_bound, type_found := lookup_poly_binding(p, name); type_found do return Constant_Int{value = i64(type_bound), ok = true, type_id = TYPE_TYPEID}
 	for index := int(p.local_const_count) - 1; index >= 0; index -= 1 {
 		if p.local_const_names[index] == name {
-			return Constant_Int{value = p.local_const_vals[index], ok = true, type_id = p.ct_values[p.local_const_ct_ids[index]].type_id}
+			local := p.ct_values[p.local_const_ct_ids[index]]
+			// The value of `#run` keeps the high half of an untyped integer (metaprogramming.md).
+			if local.type_id == TYPE_UNTYPED_INT && local.kind == .Int do return constant_untyped(u64(local.int_val), local.int_hi)
+			return Constant_Int{value = p.local_const_vals[index], ok = true, type_id = local.type_id}
 		}
 	}
 	if p.current_enum_type != TYPE_INVALID {
@@ -1304,7 +1343,7 @@ eval_const_name :: proc(p: ^Program, file_index: File_Id, node: u32) -> Constant
 	sym := lookup_module_symbol_in_file(p, f.module_index, file_index, name)
 	if sym != 0 && p.symbols[sym].kind == .Const {
 		value, ok := eval_const_symbol(p, sym)
-		return Constant_Int{value = value, ok = ok, type_id = p.symbols[sym].type_id}
+		return Constant_Int{value = value, ok = ok, wide = p.symbols[sym].const_wide, high = p.symbols[sym].const_high, type_id = p.symbols[sym].type_id}
 	}
 	if sym != 0 && p.symbols[sym].kind == .Type && !p.symbols[sym].is_polymorphic {
 		return Constant_Int{value = i64(resolve_type_symbol(p, sym)), ok = true, type_id = TYPE_TYPEID}
@@ -1855,9 +1894,17 @@ eval_const_int :: proc(p: ^Program, file_index: File_Id, node: u32) -> (value: i
 		tk := f.ast.tokens[n.token].kind
 		if tk == .Keyword_In || tk == .Keyword_Not_In {
 			set_type := infer_const_explicit_type(p, file_index, n.b)
-			rv, rok := eval_const_int(p, file_index, n.b)
-			if !rok || set_type == TYPE_INVALID || p.types[set_type].kind != .Bit_Set do return 0, false
-			bt := p.types[set_type]
+			rv, rok := i64(0), false
+			rv_high := u64(0)
+			if constant_is_wide_set(p, set_type) {
+				set := eval_const_typed(p, file_index, n.b, true)
+				low, high := constant_set_words(set)
+				rv, rv_high, rok = i64(low), high, set.ok
+			} else {
+				rv, rok = eval_const_int(p, file_index, n.b)
+			}
+			if !rok || set_type == TYPE_INVALID || p.types[type_unwrap_distinct(p, set_type)].kind != .Bit_Set do return 0, false
+			bt := p.types[type_unwrap_distinct(p, set_type)]
 			lhs_node := f.ast.nodes[n.a]
 			lv := i64(0)
 			lok := false
@@ -1869,6 +1916,7 @@ eval_const_int :: proc(p: ^Program, file_index: File_Id, node: u32) -> (value: i
 			if !lok do return 0, false
 			bit := lv - bt.bit_set_low
 			in_set := bit >= 0 && bit < 64 && ((u64(rv) & (u64(1) << u64(bit))) != 0)
+			if bit >= 64 && bit < 128 do in_set = (rv_high & (u64(1) << u64(bit - 64))) != 0
 			if tk == .Keyword_Not_In do in_set = !in_set
 			return 1 if in_set else 0, true
 		}
@@ -1904,6 +1952,18 @@ eval_const_int_unary :: proc(p: ^Program, file_index: File_Id, node: u32, operan
 	if tk == .Bang && (type_id == TYPE_INVALID || !type_is_boolean(p, type_id)) do type_id = TYPE_UNTYPED_BOOL
 	if !operand.ok do return Constant_Int{type_id = type_id}
 	v := operand.value
+	// An untyped integer is exact: `-0x8000000000000000` and `~0xFFFFFFFFFFFFFFFF` need the high half.
+	if type_id == TYPE_UNTYPED_INT && (tk == .Minus || tk == .Tilde) {
+		high := constant_high(operand)
+		if tk == .Tilde do return constant_untyped(~u64(v), ~high)
+		lo, hi := ct_u128_neg(u64(v), high)
+		return constant_untyped(lo, hi)
+	}
+	if tk == .Tilde && constant_is_wide_set(p, type_id) {
+		mask_low, mask_high := bit_set_valid_mask(p, type_id)
+		low, high := constant_set_words(operand)
+		return constant_set(~low & mask_low, ~high & mask_high, type_id)
+	}
 	#partial switch tk {
 	case .Minus:
 		return Constant_Int{value = -v, ok = true, type_id = type_id}
@@ -1923,11 +1983,87 @@ eval_const_int_unary :: proc(p: ^Program, file_index: File_Id, node: u32, operan
 	return {}
 }
 
+// A binary operator on two untyped integers, on 128 signed bits (src/md/features/language.md, "An untyped integer
+// constant is exact"). `exact` is false for another pair or operator, which the 64-bit path reads, and for a division
+// by zero, whose error that path reports. The types of the operands are known even where the caller asks for none: a
+// literal and a name carry theirs, and this result carries its own.
+eval_const_untyped_binary :: proc(p: ^Program, file_index: File_Id, node: u32, tk: lexer.Token_Kind, left: Constant_Int, right: Constant_Int) -> (result: Constant_Int, exact: bool) {
+	if !left.ok || !right.ok || left.type_id != TYPE_UNTYPED_INT || right.type_id != TYPE_UNTYPED_INT do return {}, false
+	alo, ahi := u64(left.value), constant_high(left)
+	blo, bhi := u64(right.value), constant_high(right)
+	#partial switch tk {
+	case .Plus:
+		lo, hi := ct_u128_add(alo, ahi, blo, bhi)
+		return constant_untyped(lo, hi), true
+	case .Minus:
+		lo, hi := ct_u128_sub(alo, ahi, blo, bhi)
+		return constant_untyped(lo, hi), true
+	case .Star:
+		lo, hi := ct_u128_mul(alo, ahi, blo, bhi)
+		return constant_untyped(lo, hi), true
+	case .Slash, .Percent, .Percent_Percent:
+		if blo == 0 && bhi == 0 do return {}, false
+		negative_left := (ahi >> 63) != 0
+		negative_right := (bhi >> 63) != 0
+		ulo, uhi := alo, ahi
+		if negative_left do ulo, uhi = ct_u128_neg(alo, ahi)
+		vlo, vhi := blo, bhi
+		if negative_right do vlo, vhi = ct_u128_neg(blo, bhi)
+		qlo, qhi, rlo, rhi := ct_u128_divmod(ulo, uhi, vlo, vhi)
+		if tk == .Slash {
+			if negative_left != negative_right do qlo, qhi = ct_u128_neg(qlo, qhi)
+			return constant_untyped(qlo, qhi), true
+		}
+		if negative_left do rlo, rhi = ct_u128_neg(rlo, rhi)
+		if tk == .Percent_Percent && (rlo != 0 || rhi != 0) && negative_left != negative_right do rlo, rhi = ct_u128_add(rlo, rhi, blo, bhi)
+		return constant_untyped(rlo, rhi), true
+	case .Ampersand:
+		return constant_untyped(alo & blo, ahi & bhi), true
+	case .Pipe:
+		return constant_untyped(alo | blo, ahi | bhi), true
+	case .Tilde:
+		return constant_untyped(alo ~ blo, ahi ~ bhi), true
+	case .Ampersand_Tilde:
+		return constant_untyped(alo &~ blo, ahi &~ bhi), true
+	case .Shift_Left, .Shift_Right:
+		// A negative count is no shift the check passes; a count past 127 leaves the sign.
+		if (bhi >> 63) != 0 do return {}, false
+		count := blo if bhi == 0 && blo < 128 else 128
+		if tk == .Shift_Left {
+			if count >= 128 do return constant_untyped(0, 0), true
+			lo, hi := ct_u128_shl(alo, ahi, count)
+			return constant_untyped(lo, hi), true
+		}
+		if count >= 128 {
+			sign := ~u64(0) if (ahi >> 63) != 0 else 0
+			return constant_untyped(sign, sign), true
+		}
+		lo, hi := ct_u128_shr(alo, ahi, count, true)
+		return constant_untyped(lo, hi), true
+	case .Equal_Equal, .Bang_Equal, .Less, .Less_Equal, .Greater, .Greater_Equal:
+		order := ct_u128_cmp(alo, ahi, blo, bhi, true)
+		holds := false
+		#partial switch tk {
+		case .Equal_Equal: holds = order == 0
+		case .Bang_Equal: holds = order != 0
+		case .Less: holds = order < 0
+		case .Less_Equal: holds = order <= 0
+		case .Greater: holds = order > 0
+		case .Greater_Equal: holds = order >= 0
+		}
+		return Constant_Int{value = 1 if holds else 0, ok = true, type_id = TYPE_UNTYPED_BOOL}, true
+	}
+	return {}, false
+}
+
 // A binary operator other than `&&`, `||`, `in` and `not_in`, on the values and the types of its operands. A
 // comparison is an untyped boolean; another operator has the type of its typed operand, else of its left one.
 eval_const_int_binary :: proc(p: ^Program, file_index: File_Id, node: u32, left: Constant_Int, right: Constant_Int) -> Constant_Int {
-	value, ok := eval_const_int_binary_value(p, file_index, node, left.value, left.ok, right.value, right.ok)
 	tk := p.files[file_index].ast.tokens[p.files[file_index].ast.nodes[node].token].kind
+	// The list form of the walk (`eval_const_int_chain`) folds two untyped integers exactly too.
+	if untyped, exact := eval_const_untyped_binary(p, file_index, node, tk, left, right); exact do return untyped
+	if set, exact := eval_const_wide_set_binary(p, file_index, node, tk, left, right); exact do return set
+	value, ok := eval_const_int_binary_value(p, file_index, node, left.value, left.ok, right.value, right.ok)
 	return Constant_Int{value = value, ok = ok, type_id = const_binary_type(p, tk, left.type_id, right.type_id)}
 }
 
@@ -2953,12 +3089,23 @@ eval_const_symbol_isolated :: proc(p: ^Program, sym_id: u32) -> (value: i64, ok:
 }
 
 eval_const_bitset_compound :: proc(p: ^Program, file_index: File_Id, node: u32, tid: Type_Id) -> (value: i64, ok: bool) {
+	ensure_type_layout(p, tid)
+	if p.types[tid].kind != .Bit_Set || p.types[tid].size > 8 do return 0, false
+	low, _, words_ok := eval_const_bitset_words(p, file_index, node, tid)
+	return i64(low), words_ok
+}
+
+// The two words of the bit_set literal `node` of the set type `tid`: the members 0 to 63 in `low`, 64 to 127 in `high`,
+// which only a set of 16 bytes holds.
+eval_const_bitset_words :: proc(p: ^Program, file_index: File_Id, node: u32, tid: Type_Id) -> (low: u64, high: u64, ok: bool) {
 	f := &p.files[file_index]
 	n := f.ast.nodes[node]
 	ensure_type_layout(p, tid)
 	bt := p.types[tid]
-	if bt.kind != .Bit_Set || bt.size > 8 do return 0, false
+	if bt.kind != .Bit_Set do return 0, 0, false
+	limit := i64(128) if bt.size == 16 else 64
 	mask := u64(0)
+	mask_high := u64(0)
 	cur := n.b
 	for cur != parser.NO_NODE {
 		en := f.ast.nodes[cur]
@@ -2979,12 +3126,13 @@ eval_const_bitset_compound :: proc(p: ^Program, file_index: File_Id, node: u32, 
 			} else {
 				hi_v, hi_ok = eval_const_int(p, file_index, en.b)
 			}
-			if !lo_ok || !hi_ok do return 0, false
+			if !lo_ok || !hi_ok do return 0, 0, false
 			end_v := hi_v if (en.flags & parser.NODE_FLAG_RANGE_INCLUSIVE) != 0 else hi_v - 1
 			for v := lo_v; v <= end_v; v += 1 {
 				bit := v - bt.bit_set_low
-				if bit < 0 || bit >= 64 do return 0, false
-				mask |= u64(1) << u64(bit)
+				if bit < 0 || bit >= limit do return 0, 0, false
+				if bit < 64 do mask |= u64(1) << u64(bit)
+				else do mask_high |= u64(1) << u64(bit - 64)
 			}
 		} else {
 			ev := i64(0)
@@ -2994,14 +3142,79 @@ eval_const_bitset_compound :: proc(p: ^Program, file_index: File_Id, node: u32, 
 			} else {
 				ev, eok = eval_const_int(p, file_index, cur)
 			}
-			if !eok do return 0, false
+			if !eok do return 0, 0, false
 			bit := ev - bt.bit_set_low
-			if bit < 0 || bit >= 64 do return 0, false
-			mask |= u64(1) << u64(bit)
+			if bit < 0 || bit >= limit do return 0, 0, false
+			if bit < 64 do mask |= u64(1) << u64(bit)
+			else do mask_high |= u64(1) << u64(bit - 64)
 		}
 		cur = en.next
 	}
-	return i64(mask), true
+	return mask, mask_high, true
+}
+
+// True when `tid` is a set of 16 bytes, whose constants hold a high word (`Constant_Int.high`, always `wide`).
+constant_is_wide_set :: proc(p: ^Program, tid: Type_Id) -> bool {
+	if tid == TYPE_INVALID do return false
+	t := &p.types[type_unwrap_distinct(p, tid)]
+	return t.kind == .Bit_Set && t.size == 16
+}
+
+// The constant of a set of 16 bytes: both words, and `wide`, so no reader takes the high word from the sign.
+constant_set :: proc "contextless" (low: u64, high: u64, set_type: Type_Id) -> Constant_Int {
+	return Constant_Int{value = i64(low), ok = true, wide = true, high = high, type_id = set_type}
+}
+
+// The two words of the set constant `constant`: the high one is 0 unless the constant holds one.
+constant_set_words :: proc "contextless" (constant: Constant_Int) -> (low: u64, high: u64) {
+	return u64(constant.value), (constant.high if constant.wide else 0)
+}
+
+// A binary operator on a constant of a set of 16 bytes: the union (`+`, `|`), the difference (`-`, `&~`), the
+// intersection, the symmetric difference, equality and inclusion. `exact` is false when no operand is such a set. An
+// untyped literal `{...}` takes the type of the other operand.
+eval_const_wide_set_binary :: proc(p: ^Program, file_index: File_Id, node: u32, tk: lexer.Token_Kind, left_in: Constant_Int, right_in: Constant_Int) -> (result: Constant_Int, exact: bool) {
+	set_type := left_in.type_id if constant_is_wide_set(p, left_in.type_id) else right_in.type_id
+	if !constant_is_wide_set(p, set_type) do return {}, false
+	f := &p.files[file_index]
+	n := f.ast.nodes[node]
+	left, right := left_in, right_in
+	if !left.ok && f.ast.nodes[n.a].kind == .Expr_Compound && f.ast.nodes[n.a].a == parser.NO_NODE {
+		low, high, ok := eval_const_bitset_words(p, file_index, n.a, type_unwrap_distinct(p, set_type))
+		if ok do left = constant_set(low, high, set_type)
+	}
+	if !right.ok && f.ast.nodes[n.b].kind == .Expr_Compound && f.ast.nodes[n.b].a == parser.NO_NODE {
+		low, high, ok := eval_const_bitset_words(p, file_index, n.b, type_unwrap_distinct(p, set_type))
+		if ok do right = constant_set(low, high, set_type)
+	}
+	if !left.ok || !right.ok do return Constant_Int{type_id = set_type}, true
+	alo, ahi := constant_set_words(left)
+	blo, bhi := constant_set_words(right)
+	#partial switch tk {
+	case .Plus, .Pipe:
+		return constant_set(alo | blo, ahi | bhi, set_type), true
+	case .Minus, .Ampersand_Tilde:
+		return constant_set(alo &~ blo, ahi &~ bhi, set_type), true
+	case .Ampersand:
+		return constant_set(alo & blo, ahi & bhi, set_type), true
+	case .Tilde:
+		return constant_set(alo ~ blo, ahi ~ bhi, set_type), true
+	case .Equal_Equal, .Bang_Equal, .Less, .Less_Equal, .Greater, .Greater_Equal:
+		equal := alo == blo && ahi == bhi
+		left_in_right := (alo &~ blo) == 0 && (ahi &~ bhi) == 0
+		right_in_left := (blo &~ alo) == 0 && (bhi &~ ahi) == 0
+		holds := false
+		#partial switch tk {
+		case .Equal_Equal: holds = equal
+		case .Bang_Equal: holds = !equal
+		case .Less_Equal: holds = left_in_right
+		case .Less: holds = left_in_right && !equal
+		case .Greater_Equal: holds = right_in_left
+		case .Greater: holds = right_in_left && !equal
+		}
+		return Constant_Int{value = 1 if holds else 0, ok = true, type_id = TYPE_UNTYPED_BOOL}, true
+	}
+	return {}, false
 }
 
 eval_const_bit_field_compound :: proc(p: ^Program, file_index: File_Id, node: u32, tid: Type_Id) -> (value: i64, ok: bool) {
@@ -3366,7 +3579,13 @@ eval_const_symbol :: proc(p: ^Program, sym_id: u32) -> (value: i64, ok: bool) {
 		// `BLUE : Color : .Blue`.
 		val, cok = lookup_enum_member(p, type_unwrap_distinct(p, explicit_type), node_tok_text(p, fi, vn.token))
 	} else {
-		val, cok = eval_const_int(p, fi, val_node)
+		// The whole constant, with the high half of an untyped integer that does not fit in 64 signed bits.
+		whole := eval_const_typed(p, fi, val_node, false)
+		val, cok = whole.value, whole.ok
+		if cok && whole.wide {
+			sym.const_wide = true
+			sym.const_high = whole.high
+		}
 	}
 	if !cok {
 		if p.error_count > errors_before && p.cycle_error_count == cycles_before && !p.suppress_errors {
