@@ -329,7 +329,10 @@ Body_Checker :: struct {
 	ct_for_binds:         [BODY_MAX_CT_FOR]Ct_For_Binding,
 	ct_for_count:         u32,
 	scope_depth:          u32,
+	// The loops and the switches around the statement, as `break` leaves either; `switch_depth` counts the switches
+	// alone, so a `continue` needs `loop_depth > switch_depth`.
 	loop_depth:           u32,
+	switch_depth:         u32,
 	threaded_switch_depth: u32,
 	threaded_switch_types: [THREADED_SWITCH_MAX_DEPTH]Type_Id,
 	expand_depth:         u32,
@@ -348,6 +351,9 @@ Body_Checker :: struct {
 	// The expression of the statement that the checker reads: a call there may give no value, as a call anywhere else
 	// may not (`check_expr`).
 	statement_call:       u32,
+	// The callee of the call that the checker reads: the name of a builtin is an operand only there, as a builtin gives
+	// no value of its own (`check_builtin_name`).
+	callee:               u32,
 	saw_context_read:     bool,
 	has_hygienic_scopes:  bool,
 	in_modify_block:      bool,
@@ -378,6 +384,9 @@ Body_Checker :: struct {
 	check_levels:         collections.Stack(Check_Level),
 	// The compound literals of those chains, with the element of each one in check.
 	compound_states:         collections.Stack(Compound_State),
+	// The labels around the statement, innermost last: a `break` or a `continue` with a label names one of them
+	// (`jump_target_check`).
+	labels:                  collections.Stack(Jump_Label),
 	// The left spine that the last walk of `expr_is_untyped_const_int` proved: the nodes below `untyped_chain_last`,
 	// `untyped_chain_remaining` of them, have the answer `untyped_chain_value`.
 	untyped_chain_last:      u32,
@@ -415,6 +424,7 @@ body_checker_init :: proc(bc: ^Body_Checker, program: ^Program, file_index: File
 	bc.ct_for_count = 0
 	bc.scope_depth = 0
 	bc.loop_depth = 0
+	bc.switch_depth = 0
 	bc.threaded_switch_depth = 0
 	bc.expand_depth = 0
 	bc.push_context_depth = 0
@@ -431,6 +441,10 @@ body_checker_init :: proc(bc: ^Body_Checker, program: ^Program, file_index: File
 	bc.compound_states.capacity = 0
 	bc.compound_states.grown = false
 	bc.compound_states.allocator = stacks
+	bc.labels.count = 0
+	bc.labels.capacity = 0
+	bc.labels.grown = false
+	bc.labels.allocator = stacks
 	bc.untyped_chain_remaining = 0
 	bc.untyped_answer_node = parser.NO_NODE
 	bc.assignment_target = false
@@ -754,6 +768,61 @@ body_declare_failed_constant :: proc(bc: ^Body_Checker, name: string, token: u32
 		scope_id = bc.current_scope,
 	}
 	bc.local_const_count += 1
+}
+
+Jump_Label_Kind :: enum u8 {
+	Other,
+	Loop,
+	Switch,
+}
+
+// A label of a statement in a body: `break` names a loop or a switch, `continue` a loop.
+Jump_Label :: struct {
+	name: string,
+	kind: Jump_Label_Kind,
+}
+
+// The target of `break` or `continue` at `node`, which a loop or a switch around it holds: its label names a loop or a
+// switch of its procedure, and `continue` goes to a loop. Before 2026-12-11 the check read no label and took a switch
+// for a loop: `continue` in a switch with no loop, `continue sw` of a switch and `break outer` of a loop of another
+// procedure passed the check, and the lowering stopped with an internal error (found by the audit of the lowering).
+jump_target_check :: proc(bc: ^Body_Checker, node: u32) {
+	p := bc.program
+	f := &p.files[bc.file_index]
+	n := f.ast.nodes[node]
+	is_continue := n.kind == .Stmt_Continue
+	if n.a == 0 {
+		if is_continue && bc.loop_depth <= bc.switch_depth do program_error(p, bc.file_index, n.token, "`continue` needs a loop around it, and a switch is no loop")
+		return
+	}
+	label := node_tok_text(p, bc.file_index, n.a - 1)
+	for index := bc.labels.count; index > 0; index -= 1 {
+		item := bc.labels.items[index - 1]
+		if item.name != label do continue
+		if item.kind == .Other {
+			program_error_named(p, bc.file_index, n.a - 1, "", label, " labels no loop and no switch: `break` and `continue` leave a loop or a switch")
+		} else if is_continue && item.kind != .Loop {
+			program_error_named(p, bc.file_index, n.a - 1, "", label, " labels a switch: `continue` takes the label of a loop")
+		}
+		return
+	}
+	program_error_named(p, bc.file_index, n.a - 1, "", label, " labels no loop and no switch around the statement in its procedure")
+}
+// Reports the case value `node` of the type `value_type` unless it has the type of the subject of its switch, as a value
+// of a pattern does (`check_pattern_switch`); a switch with no subject takes conditions (`condition_check`). Before
+// 2026-12-11 the check read no type of a case of values: `case "x"` of a switch on an `int` stopped the lowering with an
+// internal error, and `case LIMIT` of an integer in a switch with no subject was true when not zero (`formulatool fuzz`,
+// seed 485000120).
+case_value_check :: proc(bc: ^Body_Checker, has_subject: bool, node: u32, subject_type: Type_Id, value_type: Type_Id) {
+	p := bc.program
+	if value_type == TYPE_INVALID || subject_type == TYPE_INVALID || bc.hit_polymorphic_call do return
+	if !has_subject {
+		condition_check(bc, "case", node, value_type)
+		return
+	}
+	if !types_assignable(p, subject_type, value_type) {
+		program_error_typed_two(p, bc.file_index, error_place_node(node), "the switch on ", subject_type, " has no case of the type ", value_type, "")
+	}
 }
 
 // Declares the local constant `name : declared : value_node`: the value is checked against `declared` as an initializer
@@ -1164,6 +1233,24 @@ expr_holds_local_closure :: proc(p: ^Program, file_index: File_Id, node: u32) ->
 	return false
 }
 
+// True when the bound `node` of a range, of the type `type_id`, is an integer of at most 64 bits or an enumeration (a
+// rune and a distinct integer too): the loop counts in one register. An invalid type had its error. Until 2026-12-11 the
+// check read no type of a bound, so a slice, a string, a float, a record or an integer of 128 bits passed and the
+// lowering stopped with an internal error, and a boolean or a pointer counted (found by `formulatool fuzz` in a mutant:
+// `for i in 0 ..< n` with `n` a slice).
+range_bound_check :: proc(bc: ^Body_Checker, node: u32, type_id: Type_Id) -> bool {
+	p := bc.program
+	if type_id == TYPE_INVALID do return false
+	bound := &p.types[type_unwrap_distinct(p, type_id)]
+	#partial switch bound.kind {
+	case .Untyped_Int, .Enum:
+		return true
+	case .Int:
+		if bound.size <= 8 do return true
+	}
+	program_error_typed(p, bc.file_index, error_place_node(node), "the bound of a range is an integer of at most 64 bits or an enumeration, not a value of the type ", type_id, "")
+	return false
+}
 check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 	if #unlikely(node == parser.NO_NODE || bc.hit_polymorphic_call) do return
 	p := bc.program
@@ -1481,6 +1568,17 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 				return
 			}
 		}
+		// The value is checked as an expression first, as the value of a typed constant is (`body_typed_constant`): the
+		// interpreter gives a value to forms that the check refuses, `X :: 1 + "a"` and `min(9.75, "text")`, and a use
+		// stopped the lowering (`formulatool fuzz`, seed 479000082).
+		if expr_node != parser.NO_NODE && !constant_value_unchecked(p, bc.file_index, expr_node) {
+			check_errors_before := p.error_count
+			_ = check_expr(bc, expr_node, TYPE_INVALID)
+			if p.error_count > check_errors_before {
+				body_declare_failed_constant(bc, vname, n.token)
+				return
+			}
+		}
 		// A value whose evaluation as a string gives an error is not evaluated again by the interpreter, which would
 		// give the same error (src/md/features/diagnostics.md, "One fault gives one error").
 		string_errors_before := p.error_count
@@ -1774,6 +1872,13 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 				program_note(p, .Help, "use `push_context` or `context = value`")
 				return
 			}
+			// A compound assignment reads its target, and `_` gives no value: `_ &~= 0` passed the check and stopped
+			// the lowering (src/md/features/language.md, "`_` gives no value"; `formulatool fuzz`, seed 482000243).
+			if lhs_n.kind == .Expr_Ident && f.ast.tokens[n.token].kind != .Assign && node_tok_text(p, bc.file_index, lhs_n.token) == "_" {
+				program_error(p, bc.file_index, lhs_n.token, "`_` gives no value: it only takes the value that an assignment discards")
+				_ = check_expr(bc, n.b, TYPE_INVALID)
+				return
+			}
 			// The name that the assignment writes is no read of its variable.
 			bc.assignment_target = lhs_n.kind == .Expr_Ident
 			lt := check_expr(bc, n.a, TYPE_INVALID)
@@ -1852,6 +1957,9 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 				}
 			}
 			if !bc.hit_polymorphic_call && lt != TYPE_INVALID && rt != TYPE_INVALID {
+				// An integer takes each operator, so only another target reads the table of the operators.
+				operator, compound_operator := lexer.Token_Kind.Invalid, false
+				if p.types[lt].kind != .Int do operator, compound_operator = assign_binary_operator(op_tk)
 				if p.types[lt].kind == .Simd && op_tk != .Assign {
 					if lt != rt {
 						program_error(p, bc.file_index, n.token, "#simd compound assignment requires matching vector types")
@@ -1873,6 +1981,13 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 					if !type_is_boolean(p, lt) || !type_is_boolean(p, rt) {
 						program_error(p, bc.file_index, n.token, "logical compound assignment requires boolean operands")
 					}
+				} else if compound_operator && !operator_takes(p, operator, lt) {
+					// The operator of a compound assignment takes what the binary operator takes. Before 2026-12-11 the
+					// check took any target: `point += point` of a record passed and stopped the lowering, and `flag += flag`
+					// of a boolean added (src/md/features/language.md, "An operator takes operands of one type").
+					program_error_named_typed(p, bc.file_index, n.token, node_tok_text(p, bc.file_index, n.token), " takes no operand of the type ", lt)
+				} else if compound_operator && type_is_string(p, lt) {
+					program_error(p, bc.file_index, n.token, STRING_JOIN_NOT_CONSTANT)
 				} else if op_tk != .Shift_Left_Assign && op_tk != .Shift_Right_Assign && !types_assignable(p, lt, rt) {
 					program_error_type(p, bc.file_index, f.ast.nodes[n.b].token, "value", rt, lt)
 				} else if op_tk == .Assign {
@@ -2206,6 +2321,15 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 		body_push_scope(bc)
 		st := check_expr(bc, n.a, TYPE_INVALID)
 		et := check_expr(bc, n.b, st)
+		// The variable of a range with a refused bound is an `int`, so its body gives no error of its own. The end takes
+		// the type of the start, so a refused start is the one error (`u128(0) ..< 3`).
+		// Most bounds have a builtin integer type or are untyped, which the test of the id answers with no call.
+		start_plain := (st >= TYPE_I8 && st <= TYPE_UINTPTR) || st == TYPE_UNTYPED_INT
+		end_plain := (et >= TYPE_I8 && et <= TYPE_UINTPTR) || et == TYPE_UNTYPED_INT
+		if !(start_plain || range_bound_check(bc, n.a, st)) || !(end_plain || range_bound_check(bc, n.b, et)) {
+			st = TYPE_INVALID
+			et = TYPE_INVALID
+		}
 		iter_type := TYPE_INT
 		if st != TYPE_INVALID && st != TYPE_UNTYPED_INT do iter_type = st
 		else if et != TYPE_INVALID && et != TYPE_UNTYPED_INT do iter_type = et
@@ -2447,6 +2571,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 		body_pop_scope(bc)
 	} else if n.kind == .Stmt_Switch {
 		bc.loop_depth += 1
+		bc.switch_depth += 1
 		if n.c != parser.NO_NODE {
 			body_push_scope(bc)
 			check_stmt(bc, n.c)
@@ -2468,6 +2593,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 				check_pattern_switch(bc, node, subj_type)
 				if n.c != parser.NO_NODE do body_pop_scope(bc)
 				bc.loop_depth -= 1
+				bc.switch_depth -= 1
 				return
 			}
 			union_type := subj_type
@@ -2562,6 +2688,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 				check_pattern_switch(bc, node, subj_type)
 				if n.c != parser.NO_NODE do body_pop_scope(bc)
 				bc.loop_depth -= 1
+				bc.switch_depth -= 1
 				return
 			}
 			subj_lid := body_add_local(bc, "_", type_default_concrete(p, subj_type), false, 0)
@@ -2607,13 +2734,14 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 				for m != parser.NO_NODE {
 					mn := f.ast.nodes[m]
 					if mn.kind == .Expr_Ident && node_tok_text(p, bc.file_index, mn.token) == "_" {
-						// A switch of values with `_` takes the rules of patterns (`check_pattern_switch`); a type switch
-						// stays here.
+						// A switch of values with `_` takes the rules of patterns (`check_pattern_switch`), so only a
+						// switch with no subject comes here: its cases are conditions, and `case:` is its default.
+						program_error(p, bc.file_index, mn.token, "`_` is no condition: a switch with no subject takes booleans, and `case:` is its default")
 						if !seen_wildcard do wildcard_token = cn.token
 						seen_wildcard = true
 					} else if mn.kind == .Switch_Range {
-						_ = check_expr(bc, mn.a, subj_type)
-						_ = check_expr(bc, mn.b, subj_type)
+						case_value_check(bc, n.a != parser.NO_NODE, mn.a, subj_type, check_expr(bc, mn.a, subj_type))
+						case_value_check(bc, n.a != parser.NO_NODE, mn.b, subj_type, check_expr(bc, mn.b, subj_type))
 						lv, lok := eval_const_int(p, bc.file_index, mn.a)
 						if !lok && is_enum_sw {
 							ln := f.ast.nodes[mn.a]
@@ -2644,7 +2772,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 							}
 						}
 					} else {
-						_ = check_expr(bc, m, subj_type)
+						case_value_check(bc, n.a != parser.NO_NODE, m, subj_type, check_expr(bc, m, subj_type))
 						mv, mok := eval_const_int(p, bc.file_index, m)
 						if !mok && is_enum_sw && mn.kind == .Expr_Selector && mn.a == parser.NO_NODE {
 							mv, mok = lookup_enum_member(p, subj_ut, node_tok_text(p, bc.file_index, mn.token))
@@ -2690,6 +2818,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 		flow_switch_end(bc)
 		if n.c != parser.NO_NODE do body_pop_scope(bc)
 		bc.loop_depth -= 1
+		bc.switch_depth -= 1
 	} else if n.kind == .Stmt_Push_Context {
 		if bc.in_pure_proc {
 			program_error(p, bc.file_index, n.token, "#pure procedure cannot access context")
@@ -2736,14 +2865,24 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			if sym >= LOCAL_SYMBOL_BASE do body_using_push(bc, n.token, sym - LOCAL_SYMBOL_BASE)
 		}
 	} else if n.kind == .Stmt_Labeled {
-		bc.flow.label = node_tok_text(p, bc.file_index, n.token)
+		label := node_tok_text(p, bc.file_index, n.token)
+		bc.flow.label = label
+		target := f.ast.nodes[n.a].kind
+		kind := Jump_Label_Kind.Other
+		if target == .Stmt_For || target == .Stmt_For_Range || target == .Stmt_For_In || target == .Stmt_For_Zip do kind = .Loop
+		else if target == .Stmt_Switch do kind = .Switch
+		pushed := collections.stack_push(&bc.labels, Jump_Label{name = label, kind = kind})
+		if !pushed do program_error(p, bc.file_index, n.token, "the arena of the checker is exhausted")
 		check_stmt(bc, n.a)
+		if pushed do bc.labels.count -= 1
 		bc.flow.label = ""
 	} else if n.kind == .Stmt_Break || n.kind == .Stmt_Continue {
 		if n.next != parser.NO_NODE do body_mark_statement_after_end(bc)
 		if bc.flow.on do flow_jump(bc, n.kind == .Stmt_Continue, n.a, true)
 		if bc.loop_depth == 0 {
 			program_error(p, bc.file_index, n.token, "break / continue must appear inside a loop")
+		} else {
+			jump_target_check(bc, node)
 		}
 	} else if n.kind == .Stmt_Fallthrough {
 		// The walk of the writes does not follow a case that runs into the next.

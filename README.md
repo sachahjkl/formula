@@ -71,7 +71,7 @@ The [benchmarks page](https://formula.modus.systems/benchmarks/) shows the measu
 
 ## Download
 
-Self-contained x86-64 archives bundle the standalone compiler binary, the complete `library/` standard library, and `examples/` with zero external dependencies. The compiler locates `library/` beside its executable automatically.
+Self-contained x86-64 archives bundle the standalone compiler binary, the complete `library/` standard library, the source of the compiler in `src/` (the `formula:` collection), and `examples/` with zero external dependencies. The compiler locates `library/` beside its executable automatically.
 
 - **Linux x86-64**: [formula-linux-x64.tar.gz](https://github.com/sachahjkl/formula/releases/latest/download/formula-linux-x64.tar.gz)
 - **Windows x86-64**: [formula-windows-x64.zip](https://github.com/sachahjkl/formula/releases/latest/download/formula-windows-x64.zip)

@@ -33,7 +33,7 @@ CT_VISITED_MAX       :: 32
 CT_FRAME_EXPR      :: u32(3)  // `ct_eval_expr` and the procedure of its kind
 CT_FRAME_STMT      :: u32(2)  // `ct_eval_stmt` and the procedure of its kind, but an assignment
 CT_FRAME_ASSIGN    :: u32(3)  // `ct_eval_stmt_assign`
-CT_FRAME_CALL_BODY :: u32(68) // `ct_eval_call_expr_body`, not on the stack during the call that it asks for
+CT_FRAME_CALL_BODY :: u32(69) // `ct_eval_call_expr_body`, not on the stack during the call that it asks for
 CT_FRAME_CALL      :: u32(3)  // `ct_eval_call_expr`, `ct_eval_proc_call` or `ct_eval_closure_call`, `ct_call_proc_with_type`
 CT_FRAME_POLY      :: u32(5)  // `ct_eval_poly_proc_call`, on the path of a call to a polymorphic procedure
 CT_FRAME_GROUP     :: u32(4)  // `ct_eval_proc_group_call`, on the path of a call to a group
@@ -138,6 +138,13 @@ Ct_Eval :: struct {
 	run_placed:     bool,
 	run_file:       File_Id,
 	run_token:      u32,
+	// The node of the expression that the interpreter of the IR gave up on, plus 1, so a call that it gave up on is not
+	// tried again when this interpreter runs it (`ct_eval_call_on_ir`); 0 for none.
+	ir_gave_up_node: u32,
+	// The run on the IR that starts is the whole evaluation: it owns the globals of the program, as an evaluation of
+	// this interpreter does (`ct_get_or_init_global`). A run within an evaluation, or after arguments that read a global
+	// here, gives up on a global: neither would see the writes of the other.
+	ir_whole_run: bool,
 	// The type of the first value that holds an address of the run where a write or a read went through bytes, which
 	// this interpreter cannot keep (`ct_value_to_bytes`, `ct_bytes_to_value`); TYPE_INVALID for none. Each place that
 	// puts a value through bytes checks it (`ct_address_check`). The interpreter of the IR, step 5 of
@@ -1550,6 +1557,28 @@ ct_pop_scope :: proc(ev: ^Ct_Eval) {
 	if ev.scope_depth > 0 do ev.scope_depth -= 1
 }
 
+// The value of the parameter `pf` that a call at `call_tok` of `call_file` does not give: its default, and for a
+// `#caller_location` the place of the call, as compiled code gives it (`ir.lower_caller_location`). Before 2026-12-11 a
+// run evaluated `#caller_location` at the default, so a writer that named its caller named its own declaration.
+ct_default_argument :: proc(ev: ^Ct_Eval, pf: Field_Info, call_file: File_Id, call_tok: u32) -> Ct_Value {
+	if pf.is_caller_location do return ct_caller_place(ev, call_file, call_tok)
+	return ct_eval_expr(ev, pf.default_file, pf.default_node, pf.type_id)
+}
+
+// The `Source_Place` of the call at `call_tok` of `call_file`.
+ct_caller_place :: proc(ev: ^Ct_Eval, call_file: File_Id, call_tok: u32) -> Ct_Value {
+	p := ev.program
+	cf := &p.files[call_file]
+	loc := lexer.location_of(cf.ast.source, int(cf.ast.tokens[call_tok].start))
+	out := ct_zero_value(ev, p.place_type, call_file, call_tok)
+	if ev.had_error do return Ct_Value{}
+	ev.pool[out.first_elem]     = Ct_Value{kind = .String, type_id = TYPE_STRING, str_val = cf.output_path}
+	ev.pool[out.first_elem + 1] = Ct_Value{kind = .Int, type_id = TYPE_I32, int_val = i64(loc.line)}
+	ev.pool[out.first_elem + 2] = Ct_Value{kind = .Int, type_id = TYPE_I32, int_val = i64(loc.column)}
+	ev.pool[out.first_elem + 3] = Ct_Value{kind = .String, type_id = TYPE_STRING, str_val = ""}
+	return out
+}
+
 ct_default_context :: proc(ev: ^Ct_Eval, file_index: File_Id, tok: u32) -> Ct_Value {
 	p := ev.program
 	out := ct_zero_value(ev, p.context_type, file_index, tok)
@@ -1557,7 +1586,9 @@ ct_default_context :: proc(ev: ^Ct_Eval, file_index: File_Id, tok: u32) -> Ct_Va
 	ct := p.types[p.context_type]
 	for i in 0 ..< int(p.context_default_count) {
 		cd := p.context_defaults[i]
-		if cd.field_index < ct.field_count {
+		// Compile-time code has no handler of the system: its failed check is an error of the compiler
+		// (src/md/features/context.md, "The handler of the system").
+		if cd.field_index < ct.field_count && !cd.system {
 			ft := p.fields[ct.first_field + cd.field_index].type_id
 			dv := ct_eval_expr(ev, cd.file_index, cd.value_node, ft)
 			if ev.had_error do return Ct_Value{}
@@ -2973,10 +3004,8 @@ ct_apply_scalar_binary :: proc(ev: ^Ct_Eval, file_index: File_Id, tok: u32, tk: 
 			return Ct_Value{kind = .Float, type_id = res_t, float_val = r}
 		}
 		if tk == .Slash || tk == .Slash_Assign {
-			if rf == f64(0) {
-				ct_fail(ev, file_index, tok, "floating-point division by zero in #run")
-				return Ct_Value{}
-			}
+			// IEEE, as the code, the interpreter of the IR and the constants give: a division by zero is an infinity or a
+			// NaN. Until 2026-12-11 it was an error, `floating-point division by zero in #run`.
 			r := f64(f32(lf) / f32(rf)) if is_f32 else (lf / rf)
 			return Ct_Value{kind = .Float, type_id = res_t, float_val = r}
 		}
@@ -3067,7 +3096,7 @@ ct_apply_scalar_binary :: proc(ev: ^Ct_Eval, file_index: File_Id, tok: u32, tk: 
 		}
 		if tk == .Slash || tk == .Slash_Assign || tk == .Percent || tk == .Percent_Assign || tk == .Percent_Percent || tk == .Percent_Percent_Assign {
 			if blo == 0 && bhi == 0 {
-				ct_fail(ev, file_index, tok, "division by zero in #run")
+				ct_fail_division(ev, file_index, tok, "division by zero in #run")
 				return Ct_Value{}
 			}
 			neg_a := signed128 && (ahi & (u64(1) << 63)) != 0
@@ -3123,7 +3152,7 @@ ct_apply_scalar_binary :: proc(ev: ^Ct_Eval, file_index: File_Id, tok: u32, tk: 
 	if tk == .Star || tk == .Star_Assign do return Ct_Value{kind = .Int, type_id = op_t, int_val = ct_normalize_int(p, op_t, i64(lu * ru))}
 	if tk == .Slash || tk == .Slash_Assign {
 		if ru == 0 {
-			ct_fail(ev, file_index, tok, "division by zero in #run")
+			ct_fail_division(ev, file_index, tok, "division by zero in #run")
 			return Ct_Value{}
 		}
 		q := (li / ri) if signed else i64(lu / ru)
@@ -3131,7 +3160,7 @@ ct_apply_scalar_binary :: proc(ev: ^Ct_Eval, file_index: File_Id, tok: u32, tk: 
 	}
 	if tk == .Percent || tk == .Percent_Assign {
 		if ru == 0 {
-			ct_fail(ev, file_index, tok, "modulo by zero in #run")
+			ct_fail_division(ev, file_index, tok, "modulo by zero in #run")
 			return Ct_Value{}
 		}
 		r := (li % ri) if signed else i64(lu % ru)
@@ -3139,7 +3168,7 @@ ct_apply_scalar_binary :: proc(ev: ^Ct_Eval, file_index: File_Id, tok: u32, tk: 
 	}
 	if tk == .Percent_Percent || tk == .Percent_Percent_Assign {
 		if ru == 0 {
-			ct_fail(ev, file_index, tok, "modulo by zero in #run")
+			ct_fail_division(ev, file_index, tok, "modulo by zero in #run")
 			return Ct_Value{}
 		}
 		r := eval_floored_mod(li, ri, signed)
@@ -3253,13 +3282,15 @@ ct_call_proc_with_type :: proc(ev: ^Ct_Eval, sym_id: u32, proc_type_id: Type_Id,
 		return Ct_Value{}
 	}
 	if !sym.checked && !sym.is_polymorphic && !sym.is_expand && !sym.is_foreign && sym.alias_target == 0 && !p.waiting_mode {
+		if sym.body_checking {
+			ct_fail_run_cycle(ev, call_file, call_tok, sym.name)
+			return Ct_Value{}
+		}
 		// Only an error of this body stops the run: an error elsewhere in the program is no fault of the call.
 		errors_before := p.error_count
 		check_single_proc_body(p, sym_id)
 		if p.error_count > errors_before {
-			// The errors of the body are reported: the run stops with no error of its own.
-			ct_fail(ev, call_file, call_tok, "the body that `#run` calls has an error")
-			ev.error_reported = true
+			ct_fail_body_reported(ev, call_file, call_tok)
 			return Ct_Value{}
 		}
 		sym = &p.symbols[sym_id]
@@ -3305,7 +3336,7 @@ ct_call_proc_with_type :: proc(ev: ^Ct_Eval, sym_id: u32, proc_type_id: Type_Id,
 			ct_fail_name_name(ev, call_file, call_tok, "the call of ", sym.name, " gives no value for the parameter ", pf.name, "")
 			return Ct_Value{}
 		}
-		dv := ct_eval_expr(ev, pf.default_file, pf.default_node, pf.type_id)
+		dv := ct_default_argument(ev, pf, call_file, call_tok)
 		if ev.had_error do return Ct_Value{}
 		full_args[i] = ct_coerce(ev, dv, pf.type_id, call_file, call_tok)
 	}
@@ -3458,7 +3489,16 @@ ct_eval_expr :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expected: Typ
 		// A `#run` in the value of a constant runs as each `#run` does.
 		constant_value := ev.constant_value
 		ev.constant_value = false
-		value := ct_eval_expr(ev, file_index, n.a, expected)
+		// A `#run` in an expression that the check did not type, as `#assert(#run f() == 3)`, runs on the interpreter of
+		// the IR as a `#run` of its own does.
+		value: Ct_Value
+		outcome := Run_On_Ir_Outcome.Gave_Up
+		if run_on_ir != nil && !p.waiting_mode do value, outcome = ct_run_on_ir(ev, file_index, n.a)
+		if outcome == .Failed do ct_fail_body_reported(ev, file_index, n.token)
+		if outcome == .Gave_Up {
+			ev.ir_gave_up_node = n.a + 1
+			value = ct_eval_expr(ev, file_index, n.a, expected)
+		}
 		ev.constant_value = constant_value
 		return value
 	}
@@ -3973,6 +4013,8 @@ ct_eval_expr :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expected: Typ
 	if n.kind == .Expr_Compound do return ct_eval_expr_compound(ev, file_index, node, expected)
 	if n.kind == .Expr_Or_Else || n.kind == .Expr_Or_Return || n.kind == .Expr_Or_Break || n.kind == .Expr_Or_Continue do return ct_eval_expr_or_else(ev, file_index, node, expected)
 	if n.kind == .Expr_Call {
+		value, ran := ct_eval_call_on_ir(ev, file_index, node)
+		if ran do return value
 		return ct_eval_call_expr(ev, file_index, node, expected)
 	}
 	ct_fail_unevaluated(ev, file_index, n.token, n.kind)
@@ -4029,15 +4071,8 @@ ct_eval_expand_call :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, expect
 			}
 			arg_vals[ai] = Ct_Value{kind = .Aggregate, type_id = ab.param_type, first_elem = first, elem_count = ab.var_count}
 		} else if ab.is_caller_loc {
-			cf := &p.files[inst.call_file]
-			loc := lexer.location_of(cf.ast.source, int(cf.ast.tokens[inst.call_token].start))
-			out := ct_zero_value(ev, p.place_type, inst.call_file, inst.call_token)
+			arg_vals[ai] = ct_caller_place(ev, inst.call_file, inst.call_token)
 			if ev.had_error do return Ct_Value{}
-			ev.pool[out.first_elem]     = Ct_Value{kind = .String, type_id = TYPE_STRING, str_val = cf.output_path}
-			ev.pool[out.first_elem + 1] = Ct_Value{kind = .Int, type_id = TYPE_I32, int_val = i64(loc.line)}
-			ev.pool[out.first_elem + 2] = Ct_Value{kind = .Int, type_id = TYPE_I32, int_val = i64(loc.column)}
-			ev.pool[out.first_elem + 3] = Ct_Value{kind = .String, type_id = TYPE_STRING, str_val = ""}
-			arg_vals[ai] = out
 		} else if ab.arg_node == parser.NO_NODE {
 			arg_vals[ai] = ct_zero_value(ev, ab.param_type, file_index, n.token)
 		} else {
@@ -5980,7 +6015,7 @@ ct_eval_poly_proc_call :: proc(ev: ^Ct_Eval, file_index: File_Id, sym_id: u32, a
 				ct_fail_name_name(ev, file_index, call_tok, "the call of ", sym.name, " gives no value for the parameter ", pf.name, "")
 				return Ct_Value{}
 			}
-			rt_vals[i] = ct_eval_expr(ev, pf.default_file, pf.default_node, pf.type_id)
+			rt_vals[i] = ct_default_argument(ev, pf, file_index, call_tok)
 			if ev.had_error {
 				p.poly_binding_count = saved_poly
 				p.local_const_count = saved_lc
@@ -6246,7 +6281,7 @@ ct_eval_proc_call :: proc(ev: ^Ct_Eval, file_index: File_Id, sym_id: u32, arg_li
 				ct_fail_name_name(ev, file_index, call_tok, "the call of ", sym.name, " gives no value for the parameter ", pf.name, "")
 				return Ct_Value{}
 			}
-			args[i] = ct_eval_expr(ev, pf.default_file, pf.default_node, pf.type_id)
+			args[i] = ct_default_argument(ev, pf, file_index, call_tok)
 			if ev.had_error do return Ct_Value{}
 		}
 	}
@@ -7074,7 +7109,7 @@ ct_eval_stmt_assign :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, proc_t
 				else if se_op == .Minus do iv -= rb.int_val
 				else if se_op == .Star do iv *= rb.int_val
 				else if se_op == .Slash {
-					if rb.int_val == 0 { ct_fail(ev, file_index, n.token, "division by zero in #run"); return }
+					if rb.int_val == 0 { ct_fail_division(ev, file_index, n.token, "division by zero in #run"); return }
 					if is_uns do iv = i64(u64(iv) / u64(rb.int_val))
 					else do iv = iv / rb.int_val
 				} else if se_op == .Ampersand do iv &= rb.int_val
@@ -9321,55 +9356,176 @@ Run_On_Ir_Outcome :: enum u8 {
 	Failed,
 }
 
-Run_On_Ir :: proc(ev: ^Ct_Eval, callee: u32, arguments: []Ct_Value, result_type: Type_Id) -> (value: Ct_Value, outcome: Run_On_Ir_Outcome)
+// `callee` and `arguments` give a call of a procedure; with `callee` 0, the interpreter lowers the expression `node`.
+Run_On_Ir :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, callee: u32, arguments: []Ct_Value, result_type: Type_Id) -> (value: Ct_Value, outcome: Run_On_Ir_Outcome)
 
 run_on_ir: Run_On_Ir
 
-// Runs the `#run` expression `node` on the interpreter of the IR when it is a call of a procedure that takes its
-// arguments as values: the callee is no polymorphic procedure, no `#expand`, no foreign or `#asm` procedure and none of
-// `base:compiler`, and each argument is positional. The arguments are evaluated by the interpreter of the AST, on a copy
-// of the evaluation, so a run that gives up leaves `ev` as it was.
-ct_run_on_ir :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32) -> (value: Ct_Value, outcome: Run_On_Ir_Outcome) {
+// Runs the `#run` expression `node` on the interpreter of the IR. A call of a procedure that takes its arguments as
+// values runs as a call: the callee is no polymorphic procedure, no `#expand`, no foreign or `#asm` procedure and none
+// of `base:compiler`, and no argument is variadic or a `#caller_location`; the arguments are evaluated by the
+// interpreter of the AST, on a copy of the evaluation, so a run that gives up leaves `ev` as it was. Another expression
+// that calls a procedure is lowered as a procedure with no parameter (`ir.lower_run_expression`), with the type that
+// the check gave it.
+ct_run_on_ir :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, whole := false) -> (value: Ct_Value, outcome: Run_On_Ir_Outcome) {
+	ran: bool
+	value, outcome, ran = ct_run_call_on_ir(ev, file_index, node, whole)
+	if ran do return value, outcome
+	p := ev.program
+	// An expression that the check did not type has no symbols and no types in the tables that the lowering reads: the
+	// constant `#location(name)` comes from `eval_const_symbol` unchecked, and its lowering read symbol 0. The value of a
+	// module constant and the condition of an `#assert` of the module are such: their calls run on the IR through this
+	// interpreter (`ct_eval_call_on_ir`). A check of them here, with its errors suppressed, ran their `#run` and the bodies
+	// that these call as a guess, which gave another value (`tests/string_value_parameters.fm`): their check before the
+	// run is sub-step 3 (src/md/infrastructure/one_ir.md).
+	result_type := p.files[file_index].node_types[node] if int(node) < len(p.files[file_index].node_types) else TYPE_INVALID
+	if result_type == TYPE_INVALID do return {}, .Gave_Up
+	// An expression that calls no procedure has no loop: its lowering costs more than this interpreter takes to evaluate
+	// it (the 322 conditions of `#if` of the `#for` over fields of `std:command_line` cost 0.2% of a check).
+	if !ct_expression_calls(p, file_index, node) do return {}, .Gave_Up
+	ev.ir_whole_run = whole && ev.global_count == 0
+	value, outcome = run_on_ir(ev, file_index, node, 0, nil, result_type)
+	ev.ir_whole_run = false
+	return value, outcome
+}
+
+// A call that this interpreter meets outside each procedure that it runs, in an expression that the check did not type
+// (the condition of `#assert(f() == 3)`, an argument of a call that the interpreter of the IR does not take), runs on
+// the interpreter of the IR as the call of a `#run` does. Within a procedure that this interpreter runs, a call stays
+// here: it can take the address of a local, and a call that the IR gave up on would be tried again at each pass. The
+// value of a module constant with no `#run` calls no procedure: this interpreter gives its error.
+ct_eval_call_on_ir :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32) -> (value: Ct_Value, ran: bool) {
+	if run_on_ir == nil || ev.program.waiting_mode || ev.constant_value || ev.frame_depth != 0 || ev.ir_gave_up_node == node + 1 do return {}, false
+	outcome: Run_On_Ir_Outcome
+	value, outcome, ran = ct_run_call_on_ir(ev, file_index, node)
+	if !ran || outcome == .Gave_Up {
+		ev.ir_gave_up_node = node + 1
+		return {}, false
+	}
+	if outcome == .Failed {
+		ct_fail_body_reported(ev, file_index, ev.program.files[file_index].ast.nodes[node].token)
+		return {}, true
+	}
+	return value, true
+}
+
+// A `#run` in the body of `name` calls `name` while that body is checked: the body cannot run before its check ends
+// (src/md/infrastructure/one_ir.md, "The order of the check").
+ct_fail_run_cycle :: proc(ev: ^Ct_Eval, file_index: File_Id, token: u32, name: string) {
+	ct_fail_subject(ev, file_index, token, "`#run` calls ", name, ", whose check is not done", "")
+}
+// A division by zero that the evaluation meets. In the value of a constant (`X :: 1 / 0` in a body) it is the error of
+// the check of constants, `a division of constants by zero`, with no word of `#run`: until 2026-12-11 it was
+// `division by zero in #run` (`tests/error_division_zero.fm`). In a `#run` it is `run_text`.
+ct_fail_division :: proc(ev: ^Ct_Eval, file_index: File_Id, token: u32, run_text: string) {
+	ct_fail(ev, file_index, token, "a division of constants by zero" if ev.constant_value else run_text)
+}
+// The body that a call of the run reaches has an error, which the check reported: the run stops with no error of its
+// own.
+ct_fail_body_reported :: proc(ev: ^Ct_Eval, file_index: File_Id, token: u32) {
+	ct_fail(ev, file_index, token, "the body that `#run` calls has an error")
+	ev.error_reported = true
+}
+
+// `ran` is false when `node` is no such call, or its arguments are no values: the expression form takes it then.
+ct_run_call_on_ir :: proc(ev: ^Ct_Eval, file_index: File_Id, node: u32, whole := false) -> (value: Ct_Value, outcome: Run_On_Ir_Outcome, ran: bool) {
 	p := ev.program
 	f := &p.files[file_index]
 	n := f.ast.nodes[node]
-	if n.kind != .Expr_Call || n.a == parser.NO_NODE do return {}, .Gave_Up
+	if n.kind != .Expr_Call || n.a == parser.NO_NODE do return {}, .Gave_Up, false
 	callee_node := f.ast.nodes[n.a]
 	callee := u32(0)
 	if callee_node.kind == .Expr_Ident {
 		callee = lookup_module_symbol_in_file(p, f.module_index, file_index, node_tok_text(p, file_index, callee_node.token))
 	} else if callee_node.kind == .Expr_Selector && callee_node.a != parser.NO_NODE && f.ast.nodes[callee_node.a].kind == .Expr_Ident {
 		module, is_import := lookup_import(p, file_index, node_tok_text(p, file_index, f.ast.nodes[callee_node.a].token))
-		if !is_import || p.modules[module].path == "base:compiler" || p.modules[module].is_intrinsics do return {}, .Gave_Up
+		if !is_import || p.modules[module].path == "base:compiler" || p.modules[module].is_intrinsics do return {}, .Gave_Up, false
 		callee = lookup_module_symbol(p, module, node_tok_text(p, file_index, callee_node.token))
 	}
-	if callee == 0 || callee >= p.symbol_count do return {}, .Gave_Up
+	if callee == 0 || callee >= p.symbol_count do return {}, .Gave_Up, false
 	symbol := &p.symbols[callee]
-	if symbol.kind != .Proc || symbol.is_polymorphic || symbol.is_expand || symbol.is_foreign || symbol.is_asm || symbol.alias_target != 0 do return {}, .Gave_Up
-	if p.modules[symbol.module_index].path == "base:compiler" do return {}, .Gave_Up
+	if symbol.kind != .Proc || symbol.is_polymorphic || symbol.is_expand || symbol.is_foreign || symbol.is_asm || symbol.alias_target != 0 do return {}, .Gave_Up, false
+	if p.modules[symbol.module_index].path == "base:compiler" do return {}, .Gave_Up, false
 	procedure_type := &p.types[symbol.type_id]
-	if procedure_type.kind != .Proc do return {}, .Gave_Up
-	count := u32(0)
-	for argument := n.b; argument != parser.NO_NODE; argument = f.ast.nodes[argument].next {
-		if f.ast.nodes[argument].kind == .Field_Init do return {}, .Gave_Up
-		count += 1
-	}
-	if count != procedure_type.field_count || count > 16 do return {}, .Gave_Up
+	if procedure_type.kind != .Proc do return {}, .Gave_Up, false
+	count := procedure_type.field_count
+	if count > 16 do return {}, .Gave_Up, false
+	// The arguments in the order of the source, as this interpreter evaluates them, then the default value of each
+	// parameter that no argument gives. A variadic parameter and a `#caller_location` stay with this interpreter.
 	arguments: [16]Ct_Value
+	given := u32(0)
+	position := u32(0)
+	named := false
 	scratch := ev^
-	index := u32(0)
 	for argument := n.b; argument != parser.NO_NODE; argument = f.ast.nodes[argument].next {
-		parameter_type := p.fields[procedure_type.first_field + index].type_id
-		value := ct_eval_expr(&scratch, file_index, argument, parameter_type)
-		if scratch.had_error do return {}, .Gave_Up
-		arguments[index] = ct_coerce(&scratch, value, parameter_type, file_index, f.ast.nodes[argument].token)
-		if scratch.had_error do return {}, .Gave_Up
-		index += 1
+		argument_node := f.ast.nodes[argument]
+		index := position
+		value_node := argument
+		if argument_node.kind == .Field_Init {
+			named = true
+			name := node_tok_text(p, file_index, argument_node.token)
+			index = count
+			for candidate in 0 ..< count {
+				if p.fields[procedure_type.first_field + candidate].name == name {
+					index = candidate
+					break
+				}
+			}
+			value_node = argument_node.a
+		} else {
+			if named || (argument_node.flags & parser.NODE_FLAG_VARIADIC) != 0 do return {}, .Gave_Up, false
+			position += 1
+		}
+		if index >= count || (given & (u32(1) << index)) != 0 do return {}, .Gave_Up, false
+		given |= u32(1) << index
+		parameter := &p.fields[procedure_type.first_field + index]
+		if parameter.is_variadic || parameter.is_c_vararg || parameter.is_caller_location do return {}, .Gave_Up, false
+		value := ct_eval_expr(&scratch, file_index, value_node, parameter.type_id)
+		if scratch.had_error do return {}, .Gave_Up, false
+		arguments[index] = ct_coerce(&scratch, value, parameter.type_id, file_index, argument_node.token)
+		if scratch.had_error do return {}, .Gave_Up, false
+	}
+	for index in 0 ..< count {
+		if (given & (u32(1) << index)) != 0 do continue
+		parameter := &p.fields[procedure_type.first_field + index]
+		if !parameter.has_default || parameter.is_variadic || parameter.is_c_vararg || parameter.is_caller_location do return {}, .Gave_Up, false
+		value := ct_eval_expr(&scratch, parameter.default_file, parameter.default_node, parameter.type_id)
+		if scratch.had_error do return {}, .Gave_Up, false
+		arguments[index] = ct_coerce(&scratch, value, parameter.type_id, parameter.default_file, p.files[parameter.default_file].ast.nodes[parameter.default_node].token)
+		if scratch.had_error do return {}, .Gave_Up, false
 	}
 	// The values of the arguments stay in the pool of the run.
 	ev.pool_count = scratch.pool_count
 	ev.steps = scratch.steps
-	return run_on_ir(ev, callee, arguments[:count], procedure_type.return_type)
+	ev.ir_whole_run = whole && scratch.global_count == 0
+	value, outcome = run_on_ir(ev, file_index, node, callee, arguments[:count], procedure_type.return_type)
+	ev.ir_whole_run = false
+	return value, outcome, true
+}
+// Checks the operand of a `#run` as code, before it runs: `body` gives the scope of a `#run` in a body, else the scope is
+// the module of `file_index`. An error of the check stops the run with the error of the check.
+check_run_operand :: proc(p: ^Program, file_index: File_Id, node: u32, expected: Type_Id, body: ^Body_Checker) -> bool {
+	if p.waiting_mode || p.parallel_mode do return true
+	f := &p.files[file_index]
+	if int(node) < len(f.node_types) && f.node_types[node] != TYPE_INVALID do return true
+	errors := p.error_count
+	wanted := expected if expected != TYPE_VOID else TYPE_INVALID
+	if body != nil {
+		_ = check_expr(body, node, wanted)
+	} else {
+		checker: Body_Checker = ---
+		body_checker_init(&checker, p, file_index, f.module_index)
+		body_ensure_root_scope(&checker)
+		checker.proc_symbol = 0
+		checker.proc_type = TYPE_INVALID
+		checker.in_pure_proc = false
+		checker.parallel_depth = 0
+		previous := p.active_bc
+		p.active_bc = &checker
+		_ = check_expr(&checker, node, wanted)
+		p.active_bc = previous
+	}
+	return p.error_count == errors
 }
 // Public entry point: evaluates a `#run` expression at compile time and commits its
 // result into `p.ct_values`, returning `(ct_id, result_type, ok)`.
@@ -9395,10 +9551,18 @@ eval_comptime_run :: proc(p: ^Program, file_index: File_Id, expr_node: u32, expe
 	}
 	val: Ct_Value
 	outcome := Run_On_Ir_Outcome.Gave_Up
-	// The value of a constant with no `#run` calls no procedure: the interpreter of the AST gives its error.
-	if run_on_ir != nil && !p.waiting_mode && !constant_value do val, outcome = ct_run_on_ir(&ev, file_index, expr_node)
+	// The value of a constant with no `#run` folds as a constant of the module does (`constant_value_fold`); a value
+	// that it does not fold goes to the interpreter of the AST, and an error of the folding stops the evaluation.
+	folded := false
+	if constant_value {
+		errors_before := p.error_count
+		val, folded = constant_value_fold(p, file_index, expr_node, expected)
+		if !folded && p.error_count > errors_before do return 0, TYPE_INVALID, false
+	}
+	if run_on_ir != nil && !p.waiting_mode && !constant_value do val, outcome = ct_run_on_ir(&ev, file_index, expr_node, true)
+	ev.ir_gave_up_node = expr_node + 1
 	if outcome == .Failed do return 0, TYPE_INVALID, false
-	if outcome == .Gave_Up do val = ct_eval_expr(&ev, file_index, expr_node, expected)
+	if outcome == .Gave_Up && !folded do val = ct_eval_expr(&ev, file_index, expr_node, expected)
 	if ev.had_error {
 		if !(p.waiting_mode && p.waiting_hit) && !ev.error_reported do ct_error_report(p, &ev)
 		return 0, TYPE_INVALID, false
@@ -9425,6 +9589,56 @@ eval_comptime_run :: proc(p: ^Program, file_index: File_Id, expr_node: u32, expe
 	return cid, tid, true
 }
 
+// True when the expression at `node` calls a procedure, through a symbol, a value or `#expand`; a conversion and a
+// builtin are no call. The body of a procedure literal and a `#code` block do not run with the expression. The walk keeps
+// its pending nodes in a fixed stack: an expression too wide for it counts as a call, which runs it on the IR, as any.
+ct_expression_calls :: proc(p: ^Program, file_index: File_Id, node: u32) -> bool #no_bounds_check {
+	CT_CALL_WALK_DEPTH :: 64
+	f := &p.files[file_index]
+	// Each pending node but the first is a child, whose list goes on through `next`.
+	pending: [CT_CALL_WALK_DEPTH]u32 = ---
+	count := 1
+	pending[0] = node
+	for count > 0 {
+		count -= 1
+		current := pending[count]
+		n := &f.ast.nodes[current]
+		if count > 0 || current != node {
+			if n.next != parser.NO_NODE {
+				if count == CT_CALL_WALK_DEPTH do return true
+				pending[count] = n.next
+				count += 1
+			}
+		}
+		if n.kind == .Expr_Call {
+			callee := f.node_symbols[current]
+			conversion := node_sym_is_type(callee) || node_sym_is_ct(callee)
+			builtin := callee >= BUILTIN_SYMBOL_BASE && callee < LOCAL_SYMBOL_BASE
+			if !conversion && !builtin do return true
+		}
+		if n.kind == .Expr_Proc_Lit || n.kind == .Expr_Code do continue
+		mask := parser.node_child_mask(n.kind)
+		if mask == 0 do continue
+		if count + 4 > CT_CALL_WALK_DEPTH do return true
+		if (mask & parser.AST_CHILD_A) != 0 && n.a != parser.NO_NODE {
+			pending[count] = n.a
+			count += 1
+		}
+		if (mask & parser.AST_CHILD_B) != 0 && n.b != parser.NO_NODE {
+			pending[count] = n.b
+			count += 1
+		}
+		if (mask & parser.AST_CHILD_C) != 0 && n.c != parser.NO_NODE {
+			pending[count] = n.c
+			count += 1
+		}
+		if (mask & parser.AST_CHILD_D) != 0 && n.d != parser.NO_NODE {
+			pending[count] = n.d
+			count += 1
+		}
+	}
+	return false
+}
 // True when the expression at `node` holds a call that needs an instance (`ct_call_needs_instance`). The body of a
 // procedure literal and a `#code` block do not run with the expression.
 ct_has_polymorphic_call :: proc(p: ^Program, file_index: File_Id, node: u32, follow_next: bool) -> bool {

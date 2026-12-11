@@ -407,8 +407,34 @@ lower_using_field_address :: proc(lower: ^Lowerer, node: u32) -> Value_Id #no_bo
 	return lower_field_address(lower, base, checker.node_sym_using_field(f.node_symbols[node]))
 }
 
+// The name of the procedure of the call `call`, the place of the failure of `assert`, `panic` and `unreachable()`: a
+// diagnostic points at the start of the call, not at its `(` (src/md/features/diagnostics.md, "A failed check of a
+// program").
+lower_call_name :: proc(lower: ^Lowerer, call: u32) -> u32 #no_bounds_check {
+	callee := lower.program.files[lower.file_index].ast.nodes[call].a
+	return callee if callee != parser.NO_NODE else call
+}
+
+// The message of an `assert` with no text: its condition as the source writes it, "the assertion `count == 0` failed"
+// (src/md/features/context.md, "The handler of the system"). The text lives in the arena of the lowering, as each string
+// of the function does.
+lower_assertion_text :: proc(lower: ^Lowerer, condition: u32) -> string #no_bounds_check {
+	start, end := checker.node_span(lower.program, lower.file_index, condition)
+	if start < 0 || end <= start do return "the assertion failed"
+	source := lower.program.files[lower.file_index].ast.source[start:end]
+	prefix :: "the assertion `"
+	suffix :: "` failed"
+	bytes, ok := memory.arena_allocate_bytes_uninitialized(lower.arena, len(prefix) + len(source) + len(suffix), 1)
+	if !ok do return "the assertion failed"
+	_ = memory.bytes_copy(bytes[:len(prefix)], transmute([]u8)string(prefix))
+	_ = memory.bytes_copy(bytes[len(prefix):len(prefix) + len(source)], transmute([]u8)source)
+	_ = memory.bytes_copy(bytes[len(prefix) + len(source):], transmute([]u8)string(suffix))
+	return transmute(string)bytes
+}
+
 // Calls `context.assertion_failed(message, place)` when the handler is not nil, with the place of `call_node` and the
-// message of `message_node` (an empty string without one). The caller emits the trap after it.
+// message of `message_node` (an empty string without one). Where no context is in force, the handler is the one of
+// the record of the defaults (src/md/features/context.md, "A check with no context"). The caller emits the trap after it.
 lower_assertion_failed_call :: proc(lower: ^Lowerer, call_node: u32, message_node: u32, message_text: string = "") #no_bounds_check {
 	p := lower.program
 	context_info := &p.types[p.context_type]
@@ -424,8 +450,13 @@ lower_assertion_failed_call :: proc(lower: ^Lowerer, call_node: u32, message_nod
 		return
 	}
 	handler_type := p.fields[handler_field].type_id
-	lower.function.uses_context = true
-	context_address := lower_emit(lower, .Context_Address, .Integer_64)
+	context_address: Value_Id
+	if lower_context_in_force(lower) {
+		lower.function.uses_context = true
+		context_address = lower_emit(lower, .Context_Address, .Integer_64)
+	} else {
+		context_address = lower_emit(lower, .Context_Default_Address, .Integer_64)
+	}
 	handler := lower_load(lower, context_address, .Integer_64, i64(p.fields[handler_field].offset))
 	call_blk := lower_block_new(lower)
 	done_blk := lower_block_new(lower)
@@ -464,6 +495,23 @@ lower_assertion_failed_call :: proc(lower: ^Lowerer, call_node: u32, message_nod
 	lower.current_block = done_blk
 }
 
+// The index or the bound of a slice `node` as an `int`, which the checks of the bounds read. A value of 128 bits with a
+// high word is past every bound, so it gives -1, which each check refuses as it compares without a sign.
+lower_index_int :: proc(lower: ^Lowerer, node: u32) -> Value_Id #no_bounds_check {
+	p := lower.program
+	index_type := p.files[lower.file_index].node_types[node]
+	if !type_is_int128(p, index_type) do return lower_convert(lower, lower_expr_scalar(lower, node), index_type, checker.TYPE_INT)
+	low, high := lower_expr_i128(lower, node, index_type)
+	if lower.failed do return NO_VALUE
+	fn := lower.function
+	in_range := lower_binary(lower, .Equal, .Unsigned_8, high, ir_constant_new(fn, .Integer_64, 0))
+	index := lower_emit(lower, .Select, .Integer_64)
+	fn.operand_a[index] = u32(in_range)
+	fn.operand_b[index] = u32(low)
+	fn.operand_c[index] = u32(ir_constant_new(fn, .Integer_64, -1))
+	return index
+}
+
 lower_slice_bound_check :: proc(lower: ^Lowerer, bound: Value_Id, limit: Value_Id, token: u32) {
 	lower_bounds_check(lower, bound, limit, token, FLAG_BOUNDS_SLICE)
 }
@@ -477,7 +525,33 @@ lower_bounds_check :: proc(lower: ^Lowerer, index: Value_Id, length: Value_Id, t
 	lower.function.operand_c[check] = token
 	lower.function.constants[check] = trap_place(lower.file_index, lower.symbol_id)
 	lower.function.flags[check] = flags
-	if lower.program.types[lower.proc_type].calling_convention == .Formula do lower.function.uses_context = true
+	if lower_context_in_force(lower) do lower.function.uses_context = true
+	else do lower.function.flags[check] |= FLAG_CHECK_DEFAULT_CONTEXT
+}
+
+// The trap on purpose of a check with no context: the element `index` of an empty slice, in a procedure with no context,
+// as a fault in a helper of the library (`intrinsics.trap_lowering(index)`, src/md/features/diagnostics.md, "Internal
+// errors"). It reports through the default context of the compiler.
+trap_lowering_with_no_context :: proc "contextless" (index: int) -> int {
+	elements: []int
+	return elements[index]
+}
+
+// Whether a failed check at the point that the lowering reaches calls a handler: a context is in force there, or the
+// program sets a default handler. Else the handler is nil, and the check traps at once.
+lower_check_reports :: proc(lower: ^Lowerer) -> bool #no_bounds_check {
+	return lower.program.context_default_handler || lower_context_in_force(lower)
+}
+
+// Whether a context is in force at the point that the lowering reaches: in a procedure of the Formula convention, or in
+// a `push_context` (or after a `context = value`) of a procedure with no context. A failed check reports through the
+// context in force, else through the record of the defaults (src/md/features/context.md, "A check with no context").
+lower_context_in_force :: proc(lower: ^Lowerer) -> bool #no_bounds_check {
+	if lower.program.types[lower.proc_type].calling_convention == .Formula do return true
+	for index in 0 ..< lower.defers.count {
+		if lower.defers.items[index].restores_context do return true
+	}
+	return false
 }
 
 // The messages of the checks that call the handler of the context, then trap, in each mode. They have the form of the
@@ -489,11 +563,13 @@ TRAP_UNION_EMPTY_MESSAGE       :: "the union holds no value"
 TRAP_UNION_VARIANT_PREFIX      :: "the union does not hold "
 
 // A trap that reports: the handler of the context gets `message` and the place of `token`, then the program stops. The
-// op keeps its message and its place, as `Bounds` does, so a check that release inlines reports its own source. A
-// procedure with no context gets a bare trap, so the inliner cannot give it a report in release only. `flags` is
-// `FLAG_TRAP_DEBUG` for a check that only debug keeps.
+// op keeps its message and its place, as `Bounds` does, so a check that release inlines reports its own source. Where no
+// context is in force, the check reports through the default context (`FLAG_CHECK_DEFAULT_CONTEXT`); in a program that
+// sets no default handler it is a bare trap, as a call of nil would be. `flags` is `FLAG_TRAP_DEBUG` for a check that
+// only debug keeps.
 lower_trap_report :: proc(lower: ^Lowerer, message: string, token: u32, flags: u8 = 0) #no_bounds_check {
-	if lower.program.types[lower.proc_type].calling_convention != .Formula {
+	in_force := lower_context_in_force(lower)
+	if !in_force && !lower_check_reports(lower) {
 		trap := lower_emit(lower, .Trap, .Void)
 		lower.function.flags[trap] = flags
 		return
@@ -505,8 +581,14 @@ lower_trap_report :: proc(lower: ^Lowerer, message: string, token: u32, flags: u
 	lower.function.operand_c[trap] = token
 	lower.function.constants[trap] = trap_place(lower.file_index, lower.symbol_id)
 	lower.function.flags[trap] = flags
+	if !in_force {
+		// Its cold block points the register of the context at the record of the defaults: the procedure keeps that
+		// register for its values.
+		lower.function.flags[trap] |= FLAG_CHECK_DEFAULT_CONTEXT
+		return
+	}
 	// Release removes a debug check before it allocates registers, so only the report of a check that each mode
-	// keeps holds r15 in release; a debug check that set `uses_context` would change the release code.
+	// keeps holds the register of the context in release; a debug check that set `uses_context` would change the release code.
 	if (flags & FLAG_TRAP_DEBUG) != 0 do lower.function.debug_checks_use_context = true
 	else do lower.function.uses_context = true
 }
@@ -553,6 +635,17 @@ lower_names_constant :: proc(lower: ^Lowerer, node: u32) -> bool #no_bounds_chec
 	return s.kind == .Const && !s.const_is_array && !s.const_is_string
 }
 
+// The value of the bound `node` of a range in a set literal: a constant, or a member of the enumeration `element`
+// (`{.A ..= .C}`), as the check reads it (`set_range_bound_constant`). A range of members stopped the lowering (found
+// by the audit of the lowering).
+lower_set_range_bound :: proc(lower: ^Lowerer, node: u32, element: checker.Type_Id) -> (value: i64, ok: bool) {
+	p := lower.program
+	if value, ok = checker.eval_const_int(p, lower.file_index, node); ok do return
+	n := p.files[lower.file_index].ast.nodes[node]
+	if n.kind != .Expr_Selector || n.a != parser.NO_NODE do return 0, false
+	return checker.lookup_enum_member(p, checker.type_unwrap_distinct(p, element), checker.node_tok_text(p, lower.file_index, n.token))
+}
+
 // The two words of the wide `bit_set` expression `node` of type `set_type`.
 lower_wide_set :: proc(lower: ^Lowerer, node: u32, set_type: checker.Type_Id) -> (low: Value_Id, high: Value_Id) #no_bounds_check {
 	p := lower.program
@@ -579,8 +672,8 @@ lower_wide_set :: proc(lower: ^Lowerer, node: u32, set_type: checker.Type_Id) ->
 		for cur := n.b; cur != parser.NO_NODE; cur = f.ast.nodes[cur].next {
 			element := f.ast.nodes[cur]
 			if element.kind == .Switch_Range {
-				first, first_ok := checker.eval_const_int(p, lower.file_index, element.a)
-				last, last_ok := checker.eval_const_int(p, lower.file_index, element.b)
+				first, first_ok := lower_set_range_bound(lower, element.a, info.element_type)
+				last, last_ok := lower_set_range_bound(lower, element.b, info.element_type)
 				if !first_ok || !last_ok do return lower_fail(lower, node), NO_VALUE
 				if (element.flags & parser.NODE_FLAG_RANGE_INCLUSIVE) == 0 do last -= 1
 				for member := first; member <= last; member += 1 {
@@ -617,7 +710,11 @@ lower_wide_set :: proc(lower: ^Lowerer, node: u32, set_type: checker.Type_Id) ->
 		if lower.failed do return NO_VALUE, NO_VALUE
 		return lower_load(lower, address, .Integer_64, 0), lower_load(lower, address, .Integer_64, 8)
 	}
-	return lower_fail(lower, node), NO_VALUE
+	// Another form (a ternary, a transmute, `or_else`) gives its 16 bytes in a slot, as any value of 16 bytes: it stopped
+	// the lowering (found by the audit of the lowering).
+	address := lower_value_address(lower, node, set_type)
+	if lower.failed do return NO_VALUE, NO_VALUE
+	return lower_load(lower, address, .Integer_64, 0), lower_load(lower, address, .Integer_64, 8)
 }
 
 // The two words of a wide set with the one bit `bit` (0 to 127).
@@ -915,8 +1012,7 @@ lower_address :: proc(lower: ^Lowerer, node: u32) -> Value_Id #no_bounds_check {
 						} else {
 							col_ptr = lower_load(lower, base_ptr, .Integer_64, i64(fi * 8))
 						}
-						idx_val := lower_expr_scalar(lower, idx_n.b)
-						idx_64 := lower_convert(lower, idx_val, f.node_types[idx_n.b], checker.TYPE_INT)
+						idx_64 := lower_index_int(lower, idx_n.b)
 						if lower.failed do return NO_VALUE
 						fsz := i64(p.types[checker.type_unwrap_distinct(p, sf.type_id)].size)
 						off := idx_64
@@ -1489,6 +1585,33 @@ lower_shift_count :: proc(lower: ^Lowerer, node: u32) -> Value_Id #no_bounds_che
 	return lower_convert(lower, lower_expr_scalar(lower, node), count_type, checker.TYPE_U64)
 }
 
+// The operator `operator` on two values of 128 bits, two words each, for an expression, a compound assignment and each
+// element of an array. A shift takes its count from the low word of `b`; a count with a high word shifts out each bit.
+lower_i128_arithmetic :: proc(lower: ^Lowerer, operator: lexer.Token_Kind, signed: bool, a_lo: Value_Id, a_hi: Value_Id, b_lo: Value_Id, b_hi: Value_Id, token: u32) -> (lo: Value_Id, hi: Value_Id) #no_bounds_check {
+	#partial switch operator {
+	case .Plus:      return lower_i128_add(lower, a_lo, a_hi, b_lo, b_hi)
+	case .Minus:     return lower_i128_sub(lower, a_lo, a_hi, b_lo, b_hi)
+	case .Star:      return lower_i128_mul(lower, a_lo, a_hi, b_lo, b_hi)
+	case .Slash:     return lower_i128_divmod(lower, a_lo, a_hi, b_lo, b_hi, signed, false, token)
+	case .Percent:   return lower_i128_divmod(lower, a_lo, a_hi, b_lo, b_hi, signed, true, token)
+	case .Percent_Percent: return lower_i128_floored_remainder(lower, a_lo, a_hi, b_lo, b_hi, signed, token)
+	case .Ampersand: return lower_binary(lower, .Bit_And, .Integer_64, a_lo, b_lo), lower_binary(lower, .Bit_And, .Integer_64, a_hi, b_hi)
+	case .Pipe:      return lower_binary(lower, .Bit_Or, .Integer_64, a_lo, b_lo), lower_binary(lower, .Bit_Or, .Integer_64, a_hi, b_hi)
+	case .Tilde:     return lower_binary(lower, .Bit_Xor, .Integer_64, a_lo, b_lo), lower_binary(lower, .Bit_Xor, .Integer_64, a_hi, b_hi)
+	case .Ampersand_Tilde: return lower_i128_and_not(lower, a_lo, a_hi, b_lo, b_hi)
+	case .Shift_Left, .Shift_Right:
+		fn := lower.function
+		high_zero := lower_binary(lower, .Equal, .Unsigned_8, b_hi, ir_constant_new(fn, .Integer_64, 0))
+		count := lower_emit(lower, .Select, .Integer_64)
+		fn.operand_a[count] = u32(high_zero)
+		fn.operand_b[count] = u32(b_lo)
+		fn.operand_c[count] = u32(ir_constant_new(fn, .Integer_64, -1))
+		return lower_i128_shift_var(lower, a_lo, a_hi, count, operator == .Shift_Right, signed)
+	}
+	lower_reject(lower)
+	return NO_VALUE, NO_VALUE
+}
+
 lower_expr_i128 :: proc(lower: ^Lowerer, node: u32, target_tid: checker.Type_Id) -> (lo: Value_Id, hi: Value_Id) #no_bounds_check {
 	if lower.failed || node == parser.NO_NODE {
 		lower_reject(lower, node)
@@ -1581,6 +1704,13 @@ lower_expr_i128 :: proc(lower: ^Lowerer, node: u32, target_tid: checker.Type_Id)
 				return lower_load(lower, addr, .Integer_64, 0), lower_load(lower, addr, .Integer_64, 8)
 			}
 		}
+		// A field that `using` names is in the memory of its record: a field of 128 bits stopped the lowering (found by
+		// the audit of the lowering).
+		if checker.node_sym_is_using_field(sym) {
+			addr := lower_using_field_address(lower, node)
+			if lower.failed do return NO_VALUE, NO_VALUE
+			return lower_load(lower, addr, .Integer_64, 0), lower_load(lower, addr, .Integer_64, 8)
+		}
 		lower_reject(lower, node)
 		return NO_VALUE, NO_VALUE
 
@@ -1630,10 +1760,12 @@ lower_expr_i128 :: proc(lower: ^Lowerer, node: u32, target_tid: checker.Type_Id)
 		slot := ir_value_new(lower.function, .Slot, .Integer_64, NO_BLOCK)
 		lower.function.operand_a[slot] = 16
 		lower.function.operand_b[slot] = 16
-		if call_sym > 0 && call_sym < p.symbol_count {
-			_ = lower_direct_call_into(lower, node, call_sym, slot)
-		} else if call_sym == 0 {
+		// A call through a local or a parameter that holds a procedure is indirect, as `lower_expr_into` reads it: such a
+		// call of a result of 128 bits stopped the lowering (found by the audit of the lowering).
+		if call_is_indirect(p, call_sym) {
 			_ = lower_indirect_call_into(lower, node, slot)
+		} else if call_sym > 0 && call_sym < p.symbol_count {
+			_ = lower_direct_call_into(lower, node, call_sym, slot)
 		} else {
 			lower_reject(lower, node)
 		}
@@ -1740,21 +1872,7 @@ lower_expr_i128 :: proc(lower: ^Lowerer, node: u32, target_tid: checker.Type_Id)
 		a_lo, a_hi := lower_expr_i128(lower, n.a, target_tid)
 		b_lo, b_hi := lower_expr_i128(lower, n.b, target_tid)
 		if lower.failed do return NO_VALUE, NO_VALUE
-		switch tk {
-		case .Plus:      return lower_i128_add(lower, a_lo, a_hi, b_lo, b_hi)
-		case .Minus:     return lower_i128_sub(lower, a_lo, a_hi, b_lo, b_hi)
-		case .Star:      return lower_i128_mul(lower, a_lo, a_hi, b_lo, b_hi)
-		case .Slash:     return lower_i128_divmod(lower, a_lo, a_hi, b_lo, b_hi, checker.type_is_signed(p, target_tid), false, n.token)
-		case .Percent:   return lower_i128_divmod(lower, a_lo, a_hi, b_lo, b_hi, checker.type_is_signed(p, target_tid), true, n.token)
-		case .Percent_Percent: return lower_i128_floored_remainder(lower, a_lo, a_hi, b_lo, b_hi, checker.type_is_signed(p, target_tid), n.token)
-		case .Ampersand: return lower_binary(lower, .Bit_And, .Integer_64, a_lo, b_lo), lower_binary(lower, .Bit_And, .Integer_64, a_hi, b_hi)
-		case .Pipe:      return lower_binary(lower, .Bit_Or, .Integer_64, a_lo, b_lo), lower_binary(lower, .Bit_Or, .Integer_64, a_hi, b_hi)
-		case .Tilde:     return lower_binary(lower, .Bit_Xor, .Integer_64, a_lo, b_lo), lower_binary(lower, .Bit_Xor, .Integer_64, a_hi, b_hi)
-		case .Ampersand_Tilde: return lower_i128_and_not(lower, a_lo, a_hi, b_lo, b_hi)
-		case:
-			lower_reject(lower, node)
-			return NO_VALUE, NO_VALUE
-		}
+		return lower_i128_arithmetic(lower, tk, checker.type_is_signed(p, target_tid), a_lo, a_hi, b_lo, b_hi, n.token)
 
 	case .Expr_Ternary:
 		if (n.flags & parser.NODE_FLAG_WHEN) != 0 {
@@ -2713,15 +2831,9 @@ lower_expr_into :: proc(lower: ^Lowerer, node: u32, dst_addr: Value_Id, target_t
 		}
 		if lower.failed do return
 		low_val := ir_constant_new(lower.function, .Integer_64, 0)
-		if n.b != parser.NO_NODE {
-			raw_low := lower_expr_scalar(lower, n.b)
-			low_val = lower_convert(lower, raw_low, f.node_types[n.b], checker.TYPE_INT)
-		}
+		if n.b != parser.NO_NODE do low_val = lower_index_int(lower, n.b)
 		high_val := orig_len
-		if n.c != parser.NO_NODE {
-			raw_high := lower_expr_scalar(lower, n.c)
-			high_val = lower_convert(lower, raw_high, f.node_types[n.c], checker.TYPE_INT)
-		}
+		if n.c != parser.NO_NODE do high_val = lower_index_int(lower, n.c)
 		if lower.failed do return
 		// A bound of a slice lies in 0..=len, and the low bound at or below the high one: `Bounds` traps unless the
 		// bound is below the limit, so the limit is the length plus one.
@@ -2889,6 +3001,21 @@ lower_expr_into :: proc(lower: ^Lowerer, node: u32, dst_addr: Value_Id, target_t
 				}
 			} else {
 				lower_fill_loop(lower, dst_addr, value, leaf_size, leaf_count)
+			}
+			return
+		}
+		// A leaf of 128 bits takes its two words: `[5]u128` from `127` (`formulatool fuzz`, seed 478500255).
+		if type_is_int128(p, leaf_type) && (type_is_int128(p, f.node_types[node]) || type_is_register_value(p, f.node_types[node])) {
+			low, high := lower_expr_i128(lower, node, leaf_type)
+			if lower.failed do return
+			if leaf_count <= u64(ARRAY_FILL_MOST_ELEMENTS) {
+				for i in u64(0) ..< leaf_count {
+					lower_store(lower, dst_addr, low, i64(i) * 16)
+					lower_store(lower, dst_addr, high, i64(i) * 16 + 8)
+				}
+			} else {
+				lower_fill_loop(lower, dst_addr, low, 16, leaf_count)
+				lower_fill_loop(lower, lower_add_offset(lower, dst_addr, 8), high, 16, leaf_count)
 			}
 			return
 		}
@@ -3603,7 +3730,8 @@ lower_builtin_call :: proc(lower: ^Lowerer, node: u32, builtin_id: u32) -> Value
 		lower.function.operand_b[count] = u32(dst_len)
 		lower.function.operand_c[count] = u32(src_len)
 		elem_sz := i64(p.types[checker.type_unwrap_distinct(p, dst_info.element_type)].size)
-		if elem_sz == 0 do return lower_fail(lower, node)
+		// Elements of no bytes have nothing to move: the count is the result.
+		if elem_sz == 0 do return count
 		byte_cnt := count
 		if elem_sz > 1 {
 			sc := ir_constant_new(lower.function, .Integer_64, elem_sz)
@@ -3684,7 +3812,7 @@ lower_builtin_call :: proc(lower: ^Lowerer, node: u32, builtin_id: u32) -> Value
 	case checker.BUILTIN_TRAP:
 		// `unreachable()` reports its place; `trap()` and `panic_contextless()` stop with no report.
 		if n.a != parser.NO_NODE && checker.node_tok_text(p, lower.file_index, f.ast.nodes[n.a].token) == "unreachable" {
-			lower_trap_report(lower, TRAP_UNREACHABLE_MESSAGE, n.token)
+			lower_trap_report(lower, TRAP_UNREACHABLE_MESSAGE, f.ast.nodes[lower_call_name(lower, node)].token)
 		} else {
 			_ = lower_emit(lower, .Trap, .Void)
 		}
@@ -3698,7 +3826,12 @@ lower_builtin_call :: proc(lower: ^Lowerer, node: u32, builtin_id: u32) -> Value
 
 	case checker.BUILTIN_TRAP_LOWERING:
 		// The trap on purpose of the tests of the report of a trap of the compiler: a failed check, on the thread that
-		// lowers the call (src/md/features/diagnostics.md, "Internal errors").
+		// lowers the call (src/md/features/diagnostics.md, "Internal errors"). With an index, a check with no context,
+		// as in a helper of the library.
+		if n.b != parser.NO_NODE {
+			index, _ := lower_eval_const_int(lower, n.b)
+			_ = trap_lowering_with_no_context(int(index))
+		}
 		panic("the trap on purpose of intrinsics.trap_lowering")
 
 	case checker.BUILTIN_REFUSE_LEGALIZATION:
@@ -3709,8 +3842,8 @@ lower_builtin_call :: proc(lower: ^Lowerer, node: u32, builtin_id: u32) -> Value
 		return ir_constant_new(lower.function, .Integer_64, 0)
 
 	case checker.BUILTIN_PANIC:
-		if p.types[lower.proc_type].calling_convention == .Formula {
-			lower_assertion_failed_call(lower, node, n.b)
+		if lower_check_reports(lower) {
+			lower_assertion_failed_call(lower, lower_call_name(lower, node), n.b)
 			if lower.failed do return NO_VALUE
 		}
 		_ = lower_emit(lower, .Trap, .Void)
@@ -3727,9 +3860,10 @@ lower_builtin_call :: proc(lower: ^Lowerer, node: u32, builtin_id: u32) -> Value
 		lower_seal_block(lower, ok_blk)
 		lower_seal_block(lower, trap_blk)
 		lower.current_block = trap_blk
-		// A procedure with a context first calls `context.assertion_failed(message, place)` when it is not nil.
-		if p.types[lower.proc_type].calling_convention == .Formula {
-			lower_assertion_failed_call(lower, node, f.ast.nodes[arg].next)
+		// The check first calls `assertion_failed(message, place)` of its context, or of the defaults, when it is not nil.
+		if lower_check_reports(lower) {
+			message_node := f.ast.nodes[arg].next
+			lower_assertion_failed_call(lower, lower_call_name(lower, node), message_node, lower_assertion_text(lower, arg) if message_node == parser.NO_NODE else "")
 			if lower.failed do return NO_VALUE
 		}
 		_ = lower_emit(lower, .Trap, .Void)
@@ -3853,7 +3987,7 @@ lower_builtin_call :: proc(lower: ^Lowerer, node: u32, builtin_id: u32) -> Value
 HOST_BUILTIN_TRAP_MESSAGE :: "a procedure of base:compiler runs only in #run"
 
 lower_host_builtin :: proc(lower: ^Lowerer, call_node: u32, result_type: checker.Type_Id) -> Value_Id #no_bounds_check {
-	if lower.program.types[lower.proc_type].calling_convention == .Formula {
+	if lower_check_reports(lower) {
 		lower_assertion_failed_call(lower, call_node, parser.NO_NODE, HOST_BUILTIN_TRAP_MESSAGE)
 		if lower.failed do return NO_VALUE
 	}
@@ -4365,6 +4499,8 @@ lower_direct_call_into :: proc(lower: ^Lowerer, node: u32, callee_sym: u32, dst_
 			continue
 		}
 		if !pf.has_default || pf.default_node == parser.NO_NODE do return lower_fail(lower, node)
+		// A lowering for `#run` during the check can come before the pass that types the default values.
+		if p.lowering_for_run && p.files[pf.default_file].node_types[pf.default_node] == checker.TYPE_INVALID do checker.check_proc_defaults_early(p, callee_sym)
 		saved_file := lower.file_index
 		lower.file_index = pf.default_file
 		arg_vals[i] = lower_call_argument(lower, pf.default_node, pf.type_id)
@@ -5590,8 +5726,8 @@ lower_expr_scalar :: proc(lower: ^Lowerer, node: u32) -> Value_Id #no_bounds_che
 		for cur != parser.NO_NODE {
 			en := f.ast.nodes[cur]
 			if en.kind == .Switch_Range {
-				lo_v, lo_ok := checker.eval_const_int(p, lower.file_index, en.a)
-				hi_v, hi_ok := checker.eval_const_int(p, lower.file_index, en.b)
+				lo_v, lo_ok := lower_set_range_bound(lower, en.a, bt.element_type)
+				hi_v, hi_ok := lower_set_range_bound(lower, en.b, bt.element_type)
 				if !lo_ok || !hi_ok do return lower_fail(lower, node)
 				end_v := hi_v if (en.flags & parser.NODE_FLAG_RANGE_INCLUSIVE) != 0 else hi_v - 1
 				rmask := u64(0)
@@ -5868,7 +6004,7 @@ lower_expr_scalar :: proc(lower: ^Lowerer, node: u32) -> Value_Id #no_bounds_che
 			vector_type := f.node_types[n.a]
 			lanes := lower_slot_of(lower, vector_type)
 			lower_store(lower, lanes, lower_expr_scalar(lower, n.a))
-			index := lower_convert(lower, lower_expr_scalar(lower, n.b), f.node_types[n.b], checker.TYPE_INT)
+			index := lower_index_int(lower, n.b)
 			if lower.failed do return NO_VALUE
 			if !lower.no_bounds_check {
 				length := ir_constant_new(lower.function, .Integer_64, i64(p.types[checker.type_unwrap_distinct(p, vector_type)].array_length))
@@ -5898,7 +6034,7 @@ lower_expr_scalar :: proc(lower: ^Lowerer, node: u32) -> Value_Id #no_bounds_che
 		if src_info.kind != .Pointer || src_info.is_soa do return lower_fail(lower, node)
 		base_ptr := lower_expr_scalar(lower, n.a)
 		if n.b == parser.NO_NODE do return base_ptr
-		low_val := lower_convert(lower, lower_expr_scalar(lower, n.b), f.node_types[n.b], checker.TYPE_INT)
+		low_val := lower_index_int(lower, n.b)
 		if lower.failed do return NO_VALUE
 		elem_sz := i64(p.types[checker.type_unwrap_distinct(p, src_info.element_type)].size)
 		if elem_sz == 0 do return lower_fail(lower, node)

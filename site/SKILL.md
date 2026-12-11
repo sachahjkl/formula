@@ -37,7 +37,7 @@ The global flags (`--color`, `--format`, `--threads`, `-q`, `-v`) come before or
 |---|---|
 | `-O`, `--release` | Enable release optimizations (inlining, SROA, GVN, LICM, SSE2/SLP vectorization, tail-call elimination, register allocation). |
 | `--no-simd` | Disable implicit SIMD and XMM instructions (required for OS kernels). |
-| `--target linux\|windows\|modus\|linux-amd64\|linux-arm64\|windows-amd64\|modus-amd64\|freestanding-wasm64p32` | Select the system, or the system and the architecture (`--target=...` also accepted). A system alone takes the architecture of the host. `linux-arm64` stops after the check: arm64 has no instruction selection yet. |
+| `--target linux\|windows\|modus\|linux-amd64\|linux-arm64\|windows-amd64\|modus-amd64\|freestanding-wasm64p32` | Select the system, or the system and the architecture (`--target=...` also accepted). A system alone takes the architecture of the host. A build for `linux-arm64` runs each stage up to the allocation of the registers and its verifier, then stops with the exit code 3: arm64 has no instruction selection yet. |
 | `--os-minimum <version>` | The oldest system that the program supports, read as `target.OS_MINIMUM`: Windows `10.0.<build>`, 10.0.17763 by default, or Linux `<major>.<minor>`, 4.18 by default. A use of a procedure that only a newer Windows exports needs a guard. |
 | `--cpu baseline\|x86-64-v3\|x86-64-v4\|native` | Select the instructions of the processor. |
 | `-o <path>`, `--out <path>` | Set the output file or the build output directory; the default is the name of the root. |
@@ -75,7 +75,7 @@ Compiled from `tools/formulatool/`. `--help` lists each command, `<command> --he
 - `check`: Validate `CHANGELOG.md`, `changelog.d/` fragments, `ROADMAP.md`, `library/` `Allocator` API rules (`stdlib_api_check`), and repository hygiene (`repo_hygiene_check`).
 - `build [--release]`: Bootstrap the zero-C seed and pure-Formula fixed points (`stage1`, `stage2 == stage3`, `stage3_release == stage4_release`).
 - `test [--release]`: Run all `tests/*.fm` and `tests/language/*.fm` files, examples, self-hosting fixed points, `self_tool`, docs, and static site verification on self-hosted `stage3_release`.
-- `package`: Build the release binary, stage portable `.tar.gz`/`.zip` archives with `library/` and `examples/`, and run an extracted smoke test.
+- `package`: Build the release binary, stage portable `.tar.gz`/`.zip` archives with `library/`, `src/` and `examples/`, and run an extracted smoke test.
 - `selfhost-test`: Verify the 3-stage + release + PE32+ + Modus v9 + `formulatool_stage2` bootstrap chain.
 - `modus-tests`: Run freestanding Modus `@(test)` suites.
 - `measure`: Generate the 1,000,000-line corpus and time each phase.
@@ -290,7 +290,7 @@ Rules:
 
 Calling conventions are compile-time `abi.Descriptor` constants in `std:sys/abi`:
 
-- Predefined descriptors: `abi.Formula`, `abi.Contextless`, `abi.C`, `abi.SysV`, `abi.Win64`, `abi.Preserve_All`, `abi.Naked`, `abi.Interrupt`, `abi.Syscall`.
+- Predefined descriptors: `abi.Formula`, `abi.Contextless`, `abi.C`, `abi.SysV`, `abi.Win64`, `abi.Preserve_All`, `abi.Naked`, `abi.Interrupt`, `abi.Syscall`; for arm64, `abi.Aapcs64` and `abi.Formula_Aapcs64`. A procedure with a body takes a convention of the architecture of its build.
 - Structural procedure type identity: two procedure types with equal canonical `abi.Descriptor` fields have the same `typeid`. `proc "win64" (u64) -> u64` and `proc #abi(abi.Win64) (u64) -> u64` are identical types.
 - Custom conventions define a compile-time `abi.Descriptor` constant specifying `architecture`, `integer_arguments`, `float_arguments`, `slot_pairing` (`.Independent` or `.Shared`), `integer_returns`, `float_returns`, `preserved_registers` (`abi.Register_Set`), `shadow_space`, `stack_alignment`, `aggregate_rule`, `indirect_return_mode`, `indirect_return_register`, `indirect_return_in_return_register`, `context_mode`, `variadic_arguments_rule`, and `return_kind` (`.Return`, `.Interrupt_Return`, `.Syscall_Return`, `.Naked`).
 

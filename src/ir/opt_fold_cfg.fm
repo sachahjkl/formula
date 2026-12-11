@@ -60,6 +60,35 @@ opt_remove_pred_at :: proc(function: ^Ir_Function, block: Block_Id, pred_index: 
 	}
 }
 
+// Drops from the predecessor list of `block`, and from the columns of its phis, each predecessor whose mark in `reach` is
+// 2, an unreachable block that `opt_cfg_cleanup` empties. The lists keep their order. A second call finds none.
+opt_remove_dead_preds :: proc(function: ^Ir_Function, block: Block_Id, reach: [^]u8) #no_bounds_check {
+	preds := &function.block_predecessors[block]
+	list := &function.block_instructions[block]
+	for k in u32(0) ..< list.count {
+		v := list.items[k]
+		if function.ops[v] != .Phi do continue
+		plist := function.operand_c[v]
+		if plist == u32(NO_VALUE) do continue
+		pcount := function.extra.items[plist]
+		kept := u32(0)
+		for i in u32(0) ..< pcount {
+			if i < preds.count && u32(preds.items[i]) < function.block_count && reach[preds.items[i]] == 2 do continue
+			function.extra.items[plist + 1 + kept] = function.extra.items[plist + 1 + i]
+			kept += 1
+		}
+		function.extra.items[plist] = kept
+	}
+	kept := u32(0)
+	for i in u32(0) ..< preds.count {
+		pred := preds.items[i]
+		if u32(pred) < function.block_count && reach[pred] == 2 do continue
+		preds.items[kept] = pred
+		kept += 1
+	}
+	preds.count = kept
+}
+
 is_power_of_two_u64 :: proc(v: u64) -> (shift: u32, ok: bool) {
 	if v == 0 || (v & (v - 1)) != 0 do return 0, false
 	s := u32(0)
@@ -148,13 +177,13 @@ ir_sign_bits :: proc(function: ^Ir_Function, value_in: Value_Id, depth: u32) -> 
 	if depth == 0 do return least
 	#partial switch function.ops[value] {
 	case .Constant:
-		constant := function.constants[value]
+		constant := ir_canonical(kind, function.constants[value])
 		pattern := u64(constant) if constant >= 0 else ~u64(constant)
 		zeros := u32(intrinsics.count_leading_zeros(pattern)) if pattern != 0 else 64
 		if zeros > least do least = zeros
 	case .Shift_Right:
 		count := ir_operand(function, Value_Id(function.operand_b[value]))
-		if function.operand_c[value] != 64 || !ir_is_constant(function, count) do break
+		if width != 64 || function.operand_c[value] != 64 || !ir_is_constant(function, count) do break
 		shift := u64(function.constants[count])
 		if shift == 0 || shift >= 64 do break
 		// A logical shift brings zeros in, and an arithmetic one copies the sign into each bit that it frees.
@@ -163,11 +192,21 @@ ir_sign_bits :: proc(function: ^Ir_Function, value_in: Value_Id, depth: u32) -> 
 		if bits > 64 do bits = 64
 		if bits > least do least = bits
 	case .Bit_And, .Bit_Or, .Bit_Xor:
+		if width < 64 && !ir_type_is_signed_integer(kind) {
+			possible := ir_possible_bits(function, value, depth - 1)
+			zeros := u32(intrinsics.count_leading_zeros(possible)) if possible != 0 else 64
+			if zeros > least do least = zeros
+			break
+		}
 		left := ir_sign_bits(function, Value_Id(function.operand_a[value]), depth - 1)
 		right := ir_sign_bits(function, Value_Id(function.operand_b[value]), depth - 1)
 		bits := left if left < right else right
 		if bits > least do least = bits
 	case .Add, .Subtract:
+		// A narrow unsigned difference wraps below 0 to a large positive value (e.g. u32(0) - 1 = 0xFFFF_FFFF, 32
+		// leading zeros), and a narrow unsigned sum truncates carries into bit `width`, so the signed rule applies only
+		// to signed integers and 64-bit two's-complement operations.
+		if width < 64 && !ir_type_is_signed_integer(kind) do break
 		// A sum or a difference has at most one significant bit more than its widest operand.
 		left := ir_sign_bits(function, Value_Id(function.operand_a[value]), depth - 1)
 		right := ir_sign_bits(function, Value_Id(function.operand_b[value]), depth - 1)
@@ -749,25 +788,33 @@ opt_cfg_cleanup :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
 			}
 		}
 	}
+	// Each unreachable block that holds instructions leaves the predecessor lists of its reachable successors, and its
+	// column leaves their phis. One pass over each such list drops them all in their order, as one removal after the other
+	// does: a walk of the lists of the successors for each unreachable block cost n * n on a join of n of them, the condition
+	// of n `||` (src/md/infrastructure/large_procedures.md, step 3).
+	DEAD :: u8(2)
+	dead_count := 0
 	for b_i in u32(0) ..< blocks {
-		b := Block_Id(b_i)
-		if reach[b] == 0 {
-			if function.block_instructions[b].count > 0 {
-				// Remove `b` from all successors' predecessor lists.
-				sc := ir_block_successors(function, b, &succ_buf)
-				for si in u32(0) ..< sc {
-					s := succ_buf[si]
-					if u32(s) < blocks && reach[s] != 0 {
-						preds := &function.block_predecessors[s]
-						for pi := int(preds.count) - 1; pi >= 0; pi -= 1 {
-							if preds.items[pi] == b do opt_remove_pred_at(function, s, u32(pi))
-						}
-					}
-				}
-				function.block_instructions[b].count = 0
-				function.block_predecessors[b].count = 0
-				changed = true
+		if reach[b_i] == 0 && function.block_instructions[b_i].count > 0 {
+			reach[b_i] = DEAD
+			dead_count += 1
+		}
+	}
+	if dead_count > 0 {
+		for b_i in u32(0) ..< blocks {
+			if reach[b_i] != DEAD do continue
+			sc := ir_block_successors(function, Block_Id(b_i), &succ_buf)
+			for si in u32(0) ..< sc {
+				s := succ_buf[si]
+				if u32(s) < blocks && reach[s] == 1 do opt_remove_dead_preds(function, s, reach)
 			}
+		}
+		for b_i in u32(0) ..< blocks {
+			if reach[b_i] != DEAD do continue
+			function.block_instructions[b_i].count = 0
+			function.block_predecessors[b_i].count = 0
+			reach[b_i] = 0
+			changed = true
 		}
 	}
 
@@ -816,6 +863,10 @@ opt_cfg_cleanup :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
 		reach[b] = 0
 		changed = true
 	}
+
+	// The counts of the uses of each phi, from the first block of step 3 that has phis (`opt_cfg_phi_uses`).
+	phi_uses: []u32
+	local_uses: []u32
 
 	// 3. Thread jump-only trampoline blocks `B` (`Phi* ; Jump(C)` where `B != 0, B != C`),
 	//    eliminating double jumps on switch exits (`case -> exit -> loop_header`).
@@ -869,35 +920,16 @@ opt_cfg_cleanup :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
 			if conflict do break
 		}
 		if conflict do continue
-		// If `b` has Phis, ensure they are ONLY used by Phis in `c` (so forwarding is exact!).
+		// If `b` has Phis, ensure they are ONLY used by Phis in `c` (so forwarding is exact!). The counts of the uses of
+		// each phi come from one walk of the procedure, which the splices below keep exact: a walk for each block cost n * n
+		// on a chain of `else if` (src/md/infrastructure/large_procedures.md, step 1).
 		if has_b_phi {
-			used_outside := false
-			ops_buf: [IR_MAX_OPERANDS]Value_Id = ---
-			operands := ir_operand_buffer(function, &ops_buf)
-			// The scope of the buffer ends before the splice makes the longer lists of `c`.
-			defer ir_operand_buffer_end(function)
-			for blk_i in u32(0) ..< blocks {
-				blk := Block_Id(blk_i)
-				if reach[blk] == 0 || blk == b do continue
-				ilist := &function.block_instructions[blk]
-				for k in u32(0) ..< ilist.count {
-					iv := ilist.items[k]
-					if function.ops[iv] == .Nop do continue
-					is_c_phi := blk == c && function.ops[iv] == .Phi
-					if is_c_phi do continue
-					operand_count := ir_value_operands(function, iv, operands)
-					for oi in u32(0) ..< operand_count {
-						u := operands[oi]
-						if u32(u) < function.value_count && function.ops[u] == .Phi && function.blocks[u] == b {
-							used_outside = true
-							break
-						}
-					}
-					if used_outside do break
-				}
-				if used_outside do break
+			if phi_uses == nil {
+				phi_uses_ok: bool
+				phi_uses, local_uses, phi_uses_ok = opt_cfg_phi_uses(function, arena)
+				if !phi_uses_ok do return changed
 			}
-			if used_outside do continue
+			if opt_cfg_phis_read_outside(function, phi_uses, local_uses, b, c, b_in_c) do continue
 		}
 		// Splice `b`'s predecessors into `c` in place of `b`, and expand `c`'s Phis!
 		new_cpred_count := cpreds.count - 1 + bpreds.count
@@ -912,11 +944,13 @@ opt_cfg_cleanup :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
 			b_plist := function.operand_c[old_in] if is_b_phi else u32(NO_VALUE)
 			new_list := ir_list_add(function, new_cpred_count)
 			out_i := u32(0)
+			opt_cfg_phi_use_add(function, phi_uses, old_in, -1)
 			for ci in u32(0) ..< cpreds.count {
 				if ci == b_in_c {
 					for bi in u32(0) ..< bpreds.count {
 						val := ir_operand(function, Value_Id(function.extra.items[b_plist + 1 + bi])) if (is_b_phi && b_plist != u32(NO_VALUE)) else old_in
 						function.extra.items[new_list + 1 + out_i] = u32(val)
+						opt_cfg_phi_use_add(function, phi_uses, val, 1)
 						out_i += 1
 					}
 				} else {
@@ -943,6 +977,8 @@ opt_cfg_cleanup :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
 		for k in u32(0) ..< blist.count {
 			// A value that a fold already replaced keeps its replacement: its uses elsewhere still resolve through it.
 			if function.ops[blist.items[k]] == .Nop do continue
+			// The uses of a phi of `b` moved to the phis of `c` above.
+			if phi_uses != nil && function.ops[blist.items[k]] == .Phi do opt_cfg_phi_operands_unuse(function, phi_uses, blist.items[k])
 			function.ops[blist.items[k]] = .Nop
 			function.replacements[blist.items[k]] = NO_VALUE
 		}
@@ -953,6 +989,80 @@ opt_cfg_cleanup :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
 	}
 
 	return changed
+}
+
+// The count of the uses of each phi by the instructions of the blocks of `function`, and a second array of zeros of the
+// same length for `opt_cfg_phis_read_outside`. Step 3 of `opt_cfg_cleanup` runs after the other steps empty each block that
+// they remove, so each block that holds instructions counts.
+opt_cfg_phi_uses :: proc(function: ^Ir_Function, arena: ^memory.Arena) -> (uses: []u32, local: []u32, ok: bool) #no_bounds_check {
+	count := int(function.value_count) + 1
+	raw_uses, uses_ok := memory.arena_allocate_bytes(arena, count * 4, 4)
+	raw_local, local_ok := memory.arena_allocate_bytes(arena, count * 4, 4)
+	if !uses_ok || !local_ok do return nil, nil, false
+	uses = ([^]u32)(raw_data(raw_uses))[:count]
+	local = ([^]u32)(raw_data(raw_local))[:count]
+	operand_storage: [IR_MAX_OPERANDS]Value_Id = ---
+	operands := ir_operand_buffer(function, &operand_storage)
+	defer ir_operand_buffer_end(function)
+	for block in u32(0) ..< function.block_count {
+		list := &function.block_instructions[block]
+		for k in u32(0) ..< list.count {
+			value := list.items[k]
+			if function.ops[value] == .Nop do continue
+			operand_count := ir_value_operands(function, value, operands)
+			for index in u32(0) ..< operand_count {
+				used := operands[index]
+				if u32(used) < function.value_count && function.ops[used] == .Phi do uses[used] += 1
+			}
+		}
+	}
+	return uses, local, true
+}
+
+// Adds `delta` to the count of the uses of `value` when it is a phi.
+opt_cfg_phi_use_add :: proc(function: ^Ir_Function, uses: []u32, value: Value_Id, delta: i32) #no_bounds_check {
+	if uses == nil || u32(value) >= function.value_count || function.ops[value] != .Phi do return
+	uses[value] = u32(i32(uses[value]) + delta)
+}
+
+// Takes the operands of `phi`, which becomes a `Nop`, out of the counts of the uses.
+opt_cfg_phi_operands_unuse :: proc(function: ^Ir_Function, uses: []u32, phi: Value_Id) #no_bounds_check {
+	list := function.operand_c[phi]
+	if list == u32(NO_VALUE) do return
+	for index in u32(0) ..< function.extra.items[list] {
+		raw := function.extra.items[list + 1 + index]
+		if raw == u32(NO_VALUE) || raw >= function.value_count do continue
+		opt_cfg_phi_use_add(function, uses, ir_operand(function, Value_Id(raw)), -1)
+	}
+}
+
+// True when any instruction reads a phi of `b` anywhere other than the `b_in_c` column of a phi of `c`: splicing `b`
+// into `c` expands only that column, so a use in another column of a phi of `c` (such as a loop back-edge whose loop
+// `b` dominates), in `b` itself, or in any other instruction would dangle once `b` is removed. `local` holds zeros, and
+// holds zeros again at the return.
+opt_cfg_phis_read_outside :: proc(function: ^Ir_Function, uses: []u32, local: []u32, b: Block_Id, c: Block_Id, b_in_c: u32) -> bool #no_bounds_check {
+	clist := &function.block_instructions[c]
+	for k in u32(0) ..< clist.count {
+		pv := clist.items[k]
+		if function.ops[pv] != .Phi do continue
+		old_list := function.operand_c[pv]
+		if old_list == u32(NO_VALUE) || b_in_c >= function.extra.items[old_list] do continue
+		raw := function.extra.items[old_list + 1 + b_in_c]
+		if raw == u32(NO_VALUE) || raw >= function.value_count do continue
+		used := ir_operand(function, Value_Id(raw))
+		if u32(used) < function.value_count && function.ops[used] == .Phi && function.blocks[used] == b {
+			local[used] += 1
+		}
+	}
+	outside := false
+	blist := &function.block_instructions[b]
+	for k in u32(0) ..< blist.count {
+		value := blist.items[k]
+		if function.ops[value] != .Phi do continue
+		if local[value] != uses[value] do outside = true
+		local[value] = 0
+	}
+	return outside
 }
 
 // If-conversion: turns simple pure diamond `Branch(c, T, F)` -> `Jump(J)` with phi in `J` into `Select` / `Float_Min` / `Float_Max`.

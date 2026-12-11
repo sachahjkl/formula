@@ -1444,11 +1444,13 @@ lower_closure_thunk_procedure :: proc(arena: ^memory.Arena, program: ^checker.Pr
 Lower_Startup :: struct {
 	globals:          []u32,
 	context_defaults: bool,
+	// The handler of the system is reachable: the startup writes the default of the system (`Context_Default.system`).
+	system_default:   bool,
 	init_procedures:  []u32,
 }
 
-// Lowers the startup at the start of the entry procedure. The selector has pointed r15 at the default context
-// record, so a default writes its field through the context address.
+// Lowers the startup at the start of the entry procedure. The selector has pointed the register of the context at
+// the default context record, so a default writes its field through the context address.
 lower_startup :: proc(lower: ^Lowerer, startup: ^Lower_Startup) #no_bounds_check {
 	p := lower.program
 	saved_file := lower.file_index
@@ -1470,7 +1472,7 @@ lower_startup :: proc(lower: ^Lowerer, startup: ^Lower_Startup) #no_bounds_check
 		context_info := &p.types[p.context_type]
 		for index in 0 ..< int(p.context_default_count) {
 			context_default := p.context_defaults[index]
-			if context_default.value_node == parser.NO_NODE do continue
+			if context_default.value_node == parser.NO_NODE || (context_default.system && !startup.system_default) do continue
 			lower.file_index = context_default.file_index
 			field := &p.fields[context_info.first_field + context_default.field_index]
 			lower.function.uses_context = true
@@ -1513,6 +1515,62 @@ lower_sweep :: proc(arena: ^memory.Arena, program: ^checker.Program, symbol_id: 
 	}
 }
 
+// The state of a lowering: its tables of locals, sized for `local_count` locals, and its stacks. `lower_procedure`
+// lowers a procedure with it, and `lower_run_expression` the expression of a `#run`.
+lowerer_make :: proc(arena: ^memory.Arena, program: ^checker.Program, function: ^Ir_Function, file_index: checker.File_Id, symbol_id: u32, proc_type: checker.Type_Id, no_bounds_check: bool, max_values: u32, first_local: u32, local_count: u32) -> (lower: Lowerer, ok: bool) #no_bounds_check {
+	loc_cap := int(local_count)
+	if loc_cap < 1 do loc_cap = 1
+	types_cap := loc_cap * 2
+	raw_ltypes, lok1 := memory.arena_allocate_bytes_uninitialized(arena, types_cap, 1)
+	raw_lhi, lok2 := memory.arena_allocate_bytes_uninitialized(arena, loc_cap * 4, 4)
+	raw_lslots, lok3 := memory.arena_allocate_bytes_uninitialized(arena, loc_cap * 4, 4)
+	raw_lflags, lok4 := memory.arena_allocate_bytes(arena, loc_cap * 4, 1)
+	raw_def_cache, lok5 := memory.arena_allocate_bytes(arena, types_cap * 8, 4)
+	if !lok1 || !lok2 || !lok3 || !lok4 || !lok5 do return {}, false
+	def_cache := ([^]u32)(raw_data(raw_def_cache))
+	lflags := raw_data(raw_lflags)
+	stack_marker: u8 = ---
+	stack_top := uintptr(&stack_marker)
+	if program.list_walks do stack_top = ~uintptr(0) - LOWER_READ_STACK_BYTES
+	stacks := memory.arena_allocator(arena)
+	return Lowerer{
+		read_floor       = stack_top - LOWER_READ_STACK_BYTES if stack_top > LOWER_READ_STACK_BYTES else 1,
+		scalar_depth     = LOWER_RECURSION_DEPTH if program.list_walks else 0,
+		arena            = arena,
+		program          = program,
+		file_index       = file_index,
+		symbol_id        = symbol_id,
+		proc_type        = proc_type,
+		function         = function,
+		no_bounds_check  = no_bounds_check,
+		max_values       = max_values,
+		first_local      = first_local,
+		local_count      = local_count,
+		local_types      = ([^]Ir_Type)(raw_data(raw_ltypes)),
+		local_is_slot    = ([^]bool)(&lflags[0]),
+		local_is_i128    = ([^]bool)(&lflags[loc_cap]),
+		local_hi_idx     = ([^]u32)(raw_data(raw_lhi)),
+		local_slots      = ([^]Value_Id)(raw_data(raw_lslots)),
+		local_addr_taken = ([^]bool)(&lflags[loc_cap * 2]),
+		local_written    = ([^]bool)(&lflags[loc_cap * 3]),
+		next_braun_local = local_count,
+		variable_capacity = u32(types_cap),
+		local_def_block  = def_cache,
+		local_def_index  = def_cache[types_cap:],
+		loops            = {allocator = stacks},
+		threaded_switches = {allocator = stacks},
+		soa_refs         = {allocator = stacks},
+		defers           = {allocator = stacks},
+		expand_frames    = {allocator = stacks},
+		scoped_slots     = {allocator = stacks},
+		scalar_levels    = {allocator = stacks},
+		branch_levels    = {allocator = stacks},
+		read_frames      = {allocator = stacks},
+		if_joins         = {allocator = stacks},
+		prescan_items    = {allocator = stacks},
+		into_frames      = {allocator = stacks},
+	}, true
+}
 // Lowers procedure `symbol_id` to Braun SSA IR. Returns `ok = false` cleanly on any unsupported feature. The entry
 // procedure of an executable takes `startup`, which runs before its body.
 lower_procedure :: proc(arena: ^memory.Arena, program: ^checker.Program, symbol_id: u32, max_values: u32 = 0, startup: ^Lower_Startup = nil) -> (function: Ir_Function, failure: Lower_Failure) #no_bounds_check {
@@ -1552,58 +1610,8 @@ lower_procedure :: proc(arena: ^memory.Arena, program: ^checker.Program, symbol_
 	function = ir_function_init(arena, symbol_id, sym.type_id, sym.uses_context)
 	// One value for about 4 bytes of source is above what a body needs, so the value arrays grow once at most.
 	if sym.span_end > sym.span_start do ir_values_grow(&function, (sym.span_end - sym.span_start) / LOWER_SOURCE_BYTES_PER_VALUE)
-	loc_cap := int(sym.local_count)
-	if loc_cap < 1 do loc_cap = 1
-	types_cap := loc_cap * 2
-	raw_ltypes, lok1 := memory.arena_allocate_bytes_uninitialized(arena, types_cap, 1)
-	raw_lhi, lok2 := memory.arena_allocate_bytes_uninitialized(arena, loc_cap * 4, 4)
-	raw_lslots, lok3 := memory.arena_allocate_bytes_uninitialized(arena, loc_cap * 4, 4)
-	raw_lflags, lok4 := memory.arena_allocate_bytes(arena, loc_cap * 4, 1)
-	raw_def_cache, lok5 := memory.arena_allocate_bytes(arena, types_cap * 8, 4)
-	if !lok1 || !lok2 || !lok3 || !lok4 || !lok5 do return lower_refuse()
-	def_cache := ([^]u32)(raw_data(raw_def_cache))
-	lflags := raw_data(raw_lflags)
-	stack_marker: u8 = ---
-	stack_top := uintptr(&stack_marker)
-	if program.list_walks do stack_top = ~uintptr(0) - LOWER_READ_STACK_BYTES
-	stacks := memory.arena_allocator(arena)
-	lower := Lowerer{
-		read_floor       = stack_top - LOWER_READ_STACK_BYTES if stack_top > LOWER_READ_STACK_BYTES else 1,
-		scalar_depth     = LOWER_RECURSION_DEPTH if program.list_walks else 0,
-		arena            = arena,
-		program          = program,
-		file_index       = sym.file_index,
-		symbol_id        = symbol_id,
-		proc_type        = sym.type_id,
-		function         = &function,
-		no_bounds_check  = (decl.flags & parser.NODE_FLAG_NO_BOUNDS_CHECK) != 0,
-		max_values       = max_values,
-		first_local      = sym.first_local,
-		local_count      = sym.local_count,
-		local_types      = ([^]Ir_Type)(raw_data(raw_ltypes)),
-		local_is_slot    = ([^]bool)(&lflags[0]),
-		local_is_i128    = ([^]bool)(&lflags[loc_cap]),
-		local_hi_idx     = ([^]u32)(raw_data(raw_lhi)),
-		local_slots      = ([^]Value_Id)(raw_data(raw_lslots)),
-		local_addr_taken = ([^]bool)(&lflags[loc_cap * 2]),
-		local_written    = ([^]bool)(&lflags[loc_cap * 3]),
-		next_braun_local = sym.local_count,
-		variable_capacity = u32(types_cap),
-		local_def_block  = def_cache,
-		local_def_index  = def_cache[types_cap:],
-		loops            = {allocator = stacks},
-		threaded_switches = {allocator = stacks},
-		soa_refs         = {allocator = stacks},
-		defers           = {allocator = stacks},
-		expand_frames    = {allocator = stacks},
-		scoped_slots     = {allocator = stacks},
-		scalar_levels    = {allocator = stacks},
-		branch_levels    = {allocator = stacks},
-		read_frames      = {allocator = stacks},
-		if_joins         = {allocator = stacks},
-		prescan_items    = {allocator = stacks},
-		into_frames      = {allocator = stacks},
-	}
+	lower, lower_ok := lowerer_make(arena, program, &function, sym.file_index, symbol_id, sym.type_id, (decl.flags & parser.NODE_FLAG_NO_BOUNDS_CHECK) != 0, max_values, sym.first_local, sym.local_count)
+	if !lower_ok do return lower_refuse()
 
 	// Pre-scan body to detect address-taken and written locals.
 	lower_prescan_node(&lower, decl.c, false, false)

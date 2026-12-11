@@ -1,6 +1,6 @@
 # What an executable says about its program
 
-Status: **Decided on 2026-12-10; steps 1 to 3 implemented on 2026-12-10.** The owner asked what a build exposes of a program: its icon, its names, its version, the optional desktop entry. `std:binary/pe` writes the resources of a standalone executable and of an object; the compiler's own writer and Trame do not use it yet (steps 3 and 4).
+Status: **Decided on 2026-12-10; steps 1 to 3 implemented on 2026-12-10; step 4 not implemented.** The owner asked what a build exposes of a program: its icon, its names, its version, the optional desktop entry. `std:binary/pe` writes the resources of a standalone executable and of an object, and `formula build` writes the identity of its program through it (step 3); Trame does not use it yet (step 4).
 
 ## Purpose
 
