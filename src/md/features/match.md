@@ -7,7 +7,7 @@ Status: **Decided by the owner on 2026-12-02, implemented** (`src/check_pattern.
 3. `x is P` is an operator and a new keyword; the translator renames the Odin names `is`.
 4. In a pattern, a constant name compares, a variable name is an error, and any other name binds a local.
 5. A switch with patterns on a record covers each case, as on a union or an enumeration; `#partial` opts out.
-6. A match expression comes later, after block expressions.
+6. `switch` also works as a value-producing expression without a `match` keyword or block expressions.
 
 This file gives patterns in the cases of `switch`, a guard on a case, and a test operator `is`. Section "Decisions of the implementation" lists what the implementation decided where this design said nothing.
 
@@ -90,7 +90,7 @@ Take (d), the guard of (b) with `if`, and the test of (c) with `is` and no bindi
 - **(d)** keeps one statement, one set of rules for `break`, `fallthrough` and `#partial`, and the form of Odin. Each switch of today keeps its meaning.
 - **`case P if cond:`** adds the one thing that a pattern cannot say: a condition on two bindings, or on a variable.
 - **`x is P`** is a boolean expression. It has no bindings, so it needs no scope rule inside `&&` and `||`. A binding needs a `switch`, or the `v, ok := u.(T)` of today.
-- **No match expression.** formula has no block expressions. The ternary `a if c else b` and a procedure cover the small cases.
+- **Value-producing `switch` expressions.** `switch` produces a value directly in expression position without adding a `match` keyword or block expressions. See "Switch expressions" below.
 
 The examples above, in the recommended form:
 
@@ -189,6 +189,37 @@ if shape is Circle && count > 0 { ... }
 - **`x is P` is `true` when `P` matches `x`.** `P` has no binding: each name in it must be a constant. It lowers as a switch with two cases.
 - **Its precedence is the precedence of `==`.** `a is Circle && b > 0` is `(a is Circle) && (b > 0)`. A range on its right is a pattern: `n is 0..<10`.
 
+## Switch expressions
+
+`switch` produces a value when it appears in expression position. It reuses the header syntax of `switch` statements without introducing a `match` keyword or block expressions.
+
+### Syntax
+
+- **Headers**: a `switch` expression supports the same headers as a `switch` statement: value switch (`switch subject { ... }`), type switch (`switch v in union_expr { ... }` and `switch &v in union_expr { ... }`), tagless condition switch (`switch { case cond: ... }`), and an optional init statement (`switch x := compute(); x { ... }`).
+- **Arms**: each arm has the form `case <patterns/labels> [if guard]: <arm>` or `case: <arm>`. Arms are separated by newlines or `;`.
+- **Arm body**: `<arm>` is either one value expression (including compound literals, `unreachable()`, `panic(...)`, or a nested `switch` expression) or one diverging statement (`return`, `break`, or `continue`). Multiple statements in one arm are a parse error. An empty arm is an error.
+
+### Completeness and control
+
+- **Always exhaustive**: a `switch` expression must handle every possible value of its subject. `#partial` is forbidden on a `switch` expression.
+- **Enumerations and booleans**: every member (`enum`) or both `true` and `false` (`bool`) must be covered unless a `case:` default or irrefutable catchall is present.
+- **Unions**: every variant must be covered. For a nullable union (without `#no_nil`), `nil` must also be covered by `case nil:`, `case:`, or an irrefutable catchall because every path must produce a value.
+- **Records, arrays, and open types**: pattern switches on records or fixed arrays must cover all values; open types (integers, floats, strings, pointers) and tagless condition switches must include a `case:` default (or irrefutable catchall).
+- **Control flow**: `fallthrough` is forbidden in a `switch` expression. `break` and `continue` inside an arm target the enclosing loop or enclosing `switch` statement, not the `switch` expression itself.
+
+### Typing
+
+- **Expected type propagation**: when an expected type exists (such as an annotated variable, a `return`, or a call argument), each arm expression checks against that expected type. This allows untyped literals, enum shorthands (`.Member`), union variants, and untyped compound literals (`{1, 2}`) to infer directly.
+- **Arm unification**: with no expected type, the result type comes from unifying all non-diverging arms using the same untyped promotion and assignability rules as `a if c else b`. Incompatible arm types are an error.
+- **Diverging arms**: arms that diverge (`return`, `break`, `continue`, `trap()`, `unreachable()`, `panic(...)`, `#noreturn` calls, or an all-diverging nested `switch` expression) do not constrain the result type. If all arms diverge and an expected type exists, the expression takes that type; inside an outer `switch` arm it diverges (`void`); otherwise it is an error.
+
+### Lowering
+
+- **Shared switch lowering**: value switches, jump tables, type switches, and pattern switches reuse `lower_switch.fm`.
+- **Values**: aggregates write each non-diverging arm directly into the destination address (`dst_addr`) with no extra copy. Scalars and 128-bit integers write each non-diverging arm into a result slot and load after the merge block; `--release` SROA promotes the slot to SSA registers.
+- **No-match trap**: an exhaustive `switch` expression with no `case:` default traps if a corrupted memory value matches no case, so the result storage is never uninitialized. Diverging arms never jump to the merge block.
+- **Compile-time execution**: `#run` executes the lowered IR directly, matching debug and `--release`.
+
 ## Refused alternatives
 
 - **The algebraic data types of Rust** (`enum` with payloads, a new declaration form). The union of Odin already holds a tag and variants, with the layout of Odin. A second sum type gives two layouts for one idea.
@@ -199,7 +230,7 @@ if shape is Circle && count > 0 { ... }
 - **Regex-like patterns on strings.** A string compares its bytes with a constant. A parser is a procedure.
 - **`|` inside a pattern** (`x = 1 | 2`). `1 | 2` is the constant 3 in an expression. Alternatives stay at the top level of a case, and ranges cover the rest.
 - **Positional record patterns** (`Point{0, y}`). See "The patterns".
-- **A `match` keyword and a match expression.** See "Candidate forms", (a).
+- **A `match` keyword.** See "Candidate forms", (a). `switch` itself serves as both statement and value-producing expression.
 - **`where` for a runtime guard.** `where` stays a compile-time condition.
 
 ## Effects on the compiler
