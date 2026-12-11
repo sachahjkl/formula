@@ -1,0 +1,437 @@
+#module fuzz
+
+// Variable place resolution and expression, condition, record literal, and
+// pure-call generation for the fuzz program generator.
+
+@(private)
+variable_add :: proc(g: ^Generator, variable: Variable) {
+	if g.variable_count >= MAXIMUM_VARIABLES {
+		g.failed = true
+		return
+	}
+	g.variables[g.variable_count] = variable
+	g.variable_count += 1
+}
+
+// The ways to reach an integer in the variable: one for an integer, one for each field of a record, and so on.
+@(private)
+place_options :: proc(g: ^Generator, index: int) -> int {
+	variable := &g.variables[index]
+	switch variable.kind {
+	case .Integer, .Array, .Slice, .Pointer, .Text, .Lanes:
+		return 1
+	case .Record, .Soa:
+		shape := &g.records[variable.shape]
+		if variable.kind == .Record && shape.items_length > 0 do return shape.field_count + 1
+		return shape.field_count
+	case .Bits:
+		return g.bits.field_count
+	case .Boolean, .Choice, .Set:
+		return 0
+	}
+	return 0
+}
+
+@(private)
+place_option :: proc(g: ^Generator, index: int, option: int) -> Place {
+	variable := &g.variables[index]
+	switch variable.kind {
+	case .Integer:
+		return Place{variable = index, access = .Whole, integer = variable.integer}
+	case .Array:
+		return Place{variable = index, access = .Element, integer = variable.integer}
+	case .Slice:
+		return Place{variable = index, access = .Element, integer = variable.integer}
+	case .Pointer:
+		return Place{variable = index, access = .Dereference, integer = variable.integer}
+	case .Text:
+		return Place{variable = index, access = .Byte, integer = .U8}
+	case .Lanes:
+		return Place{variable = index, access = .Lane, integer = g.lanes.element}
+	case .Record:
+		shape := &g.records[variable.shape]
+		if option == shape.field_count do return Place{variable = index, access = .Item, integer = shape.items}
+		return Place{variable = index, access = .Field, field = option, integer = shape.fields[option]}
+	case .Soa:
+		return Place{variable = index, access = .Soa_Field, field = option, integer = g.records[variable.shape].fields[option]}
+	case .Bits:
+		return Place{variable = index, access = .Bits_Field, field = option, integer = g.bits.fields[option]}
+	case .Boolean, .Choice, .Set:
+	}
+	return Place{}
+}
+
+// True when a statement may write the place: the variable is writable, and a pure procedure writes no global.
+@(private)
+place_writable :: proc(g: ^Generator, place: Place) -> bool {
+	variable := &g.variables[place.variable]
+	if place.access == .Lane || place.access == .Byte do return false
+	if !variable.writable do return false
+	if variable.global && g.kind != .Effect do return false
+	return true
+}
+
+// Picks a place of the integer, or of any integer when any is true; found is false when the scope has none.
+@(private)
+place_pick :: proc(g: ^Generator, integer: Integer, any: bool, writing: bool) -> (place: Place, found: bool) {
+	count := 0
+	for index in 0 ..< g.variable_count {
+		for option in 0 ..< place_options(g, index) {
+			candidate := place_option(g, index, option)
+			if !any && candidate.integer != integer do continue
+			if writing && !place_writable(g, candidate) do continue
+			count += 1
+		}
+	}
+	if count == 0 do return Place{}, false
+	chosen := random_below(&g.random, count)
+	for index in 0 ..< g.variable_count {
+		for option in 0 ..< place_options(g, index) {
+			candidate := place_option(g, index, option)
+			if !any && candidate.integer != integer do continue
+			if writing && !place_writable(g, candidate) do continue
+			if chosen == 0 do return candidate, true
+			chosen -= 1
+		}
+	}
+	return Place{}, false
+}
+
+// An index under length: a constant, or `uint(e) % length` of an expression that is not constant.
+@(private)
+put_index :: proc(g: ^Generator, length: int, depth: int) {
+	if random_percent(&g.random, 40) {
+		put_signed(g, i64(random_below(&g.random, length)))
+		return
+	}
+	put(g, "uint(")
+	expression_any(g, depth + 1)
+	put(g, ") % ")
+	put_signed(g, i64(length))
+}
+
+@(private)
+place_put :: proc(g: ^Generator, place: Place, depth: int) {
+	variable := &g.variables[place.variable]
+	put(g, variable.name)
+	switch place.access {
+	case .Whole:
+	case .Field, .Bits_Field:
+		put(g, ".field_")
+		put_signed(g, i64(place.field))
+	case .Item:
+		put(g, ".items[")
+		put_index(g, g.records[variable.shape].items_length, depth)
+		put(g, "]")
+	case .Element, .Byte:
+		put(g, "[")
+		put_index(g, variable.length, depth)
+		put(g, "]")
+	case .Lane:
+		put(g, "[")
+		put_signed(g, i64(random_below(&g.random, g.lanes.count)))
+		put(g, "]")
+	case .Dereference:
+		put(g, "^")
+	case .Soa_Field:
+		put(g, "[")
+		put_index(g, variable.length, depth)
+		put(g, "].field_")
+		put_signed(g, i64(place.field))
+	}
+}
+
+// An integer expression of any type that holds a variable, and its type.
+@(private)
+expression_any :: proc(g: ^Generator, depth: int) -> Integer {
+	if depth >= MAXIMUM_EXPRESSION_DEPTH || random_percent(&g.random, 60) {
+		place, found := place_pick(g, .Int, true, false)
+		if found {
+			place_put(g, place, depth)
+			return place.integer
+		}
+	}
+	integer := integer_pick(g)
+	expression(g, integer, depth, false)
+	return integer
+}
+
+// An expression of the integer. When constant is false, it holds a variable, so the checker folds no operator of it
+// alone: a constant expression out of the range of its type is an error of the check, not a wrap.
+@(private)
+expression :: proc(g: ^Generator, integer: Integer, depth: int, constant: bool) {
+	if depth >= MAXIMUM_EXPRESSION_DEPTH || random_percent(&g.random, 25 + 15 * depth) {
+		expression_leaf(g, integer, depth, constant)
+		return
+	}
+	shape := random_below(&g.random, 12)
+	// A shape of a part that the program does not use becomes an operator.
+	gates := [12]Feature{.Loops, .Loops, .Loops, .Shifts, .Divisions, .Loops, .Ternaries, .Loops, .Bit_Intrinsics, .Min_Max, .Calls, .Calls}
+	if gates[shape] != .Loops && !has(g, gates[shape]) do shape = 0
+	switch shape {
+	case 0, 1, 2:
+		// An arithmetic or bitwise operator; the variable is on either side.
+		operators := [7]string{" + ", " - ", " * ", " & ", " | ", " ~ ", " &~ "}
+		operator_count := 7 if has(g, .And_Not) else 6
+		put(g, "(")
+		if random_percent(&g.random, 50) {
+			expression(g, integer, depth + 1, false)
+			put(g, operators[random_below(&g.random, operator_count)])
+			expression(g, integer, depth + 1, true)
+		} else {
+			expression(g, integer, depth + 1, true)
+			put(g, operators[random_below(&g.random, operator_count)])
+			expression(g, integer, depth + 1, false)
+		}
+		put(g, ")")
+	case 3:
+		// A shift: a constant count under the width, or a count of any value, which can pass the width.
+		put(g, "(")
+		expression(g, integer, depth + 1, false)
+		put(g, " << " if random_percent(&g.random, 50) else " >> ")
+		switch random_below(&g.random, 3) {
+		case 0:
+			put_signed(g, i64(random_below(&g.random, integer_bits(integer))))
+		case 1:
+			put(g, "(u32(")
+			expression_any(g, depth + 1)
+			put(g, ") & 127)")
+		case:
+			put(g, "u8(")
+			expression_any(g, depth + 1)
+			put(g, ")")
+		}
+		put(g, ")")
+	case 4:
+		// A division with a divisor in 1 ..= 64.
+		operators := [3]string{" / ", " % ", " %% "}
+		put(g, "(")
+		expression(g, integer, depth + 1, false)
+		put(g, operators[random_below(&g.random, 3)])
+		put(g, "((")
+		expression(g, integer, depth + 1, true)
+		put(g, " & 0x3F) + 1))")
+	case 5:
+		if integer_signed(integer) && random_percent(&g.random, 50) {
+			put(g, "(-")
+		} else {
+			put(g, "(~")
+		}
+		expression(g, integer, depth + 1, false)
+		put(g, ")")
+	case 6:
+		put(g, "(")
+		if random_percent(&g.random, 50) {
+			expression(g, integer, depth + 1, false)
+			put(g, " if ")
+			condition(g, depth + 1)
+			put(g, " else ")
+			expression(g, integer, depth + 1, true)
+		} else {
+			expression(g, integer, depth + 1, true)
+			put(g, " if ")
+			condition(g, depth + 1)
+			put(g, " else ")
+			expression(g, integer, depth + 1, false)
+		}
+		put(g, ")")
+	case 7:
+		if has(g, .Sets) && random_percent(&g.random, 30) {
+			set_integer(g, integer, depth)
+			return
+		}
+		put(g, integer_name(integer))
+		put(g, "(")
+		expression_any(g, depth + 1)
+		put(g, ")")
+	case 8:
+		switch random_below(&g.random, 5) {
+		case 0: put(g, "intrinsics.count_ones(")
+		case 1: put(g, "intrinsics.count_leading_zeros(")
+		case 2: put(g, "intrinsics.count_trailing_zeros(")
+		case:
+			if integer_bits(integer) >= 16 {
+				put(g, "intrinsics.byte_swap(")
+			} else {
+				put(g, "intrinsics.count_ones(")
+			}
+		}
+		expression(g, integer, depth + 1, false)
+		put(g, ")")
+	case 9:
+		put(g, "min(" if random_percent(&g.random, 50) else "max(")
+		expression(g, integer, depth + 1, false)
+		put(g, ", ")
+		expression(g, integer, depth + 1, true)
+		put(g, ")")
+	case:
+		if !call_pure(g, integer, depth) do expression_leaf(g, integer, depth, constant)
+	}
+}
+
+@(private)
+expression_leaf :: proc(g: ^Generator, integer: Integer, depth: int, constant: bool) {
+	if constant && random_percent(&g.random, 40) {
+		constant_or_literal(g, integer)
+		return
+	}
+	if place, found := place_pick(g, integer, false, false); found && random_percent(&g.random, 80) {
+		place_put(g, place, depth)
+		return
+	}
+	put(g, integer_name(integer))
+	put(g, "(")
+	place, found := place_pick(g, integer, true, false)
+	if found {
+		place_put(g, place, depth)
+	} else {
+		// The scope has no integer: each program has one global, so only a body with no global in reach comes here.
+		put(g, "checksum")
+	}
+	put(g, ")")
+}
+
+// A boolean expression.
+@(private)
+condition :: proc(g: ^Generator, depth: int) {
+	if depth < MAXIMUM_EXPRESSION_DEPTH && random_percent(&g.random, 25) {
+		switch random_below(&g.random, 3) {
+		case 0:
+			put(g, "(")
+			condition(g, depth + 1)
+			put(g, " && ")
+			condition(g, depth + 1)
+			put(g, ")")
+		case 1:
+			put(g, "(")
+			condition(g, depth + 1)
+			put(g, " || ")
+			condition(g, depth + 1)
+			put(g, ")")
+		case:
+			put(g, "!")
+			condition(g, depth + 1)
+		}
+		return
+	}
+	if random_percent(&g.random, 20) {
+		for index := g.variable_count - 1; index >= 0; index -= 1 {
+			if g.variables[index].kind == .Boolean {
+				put(g, g.variables[index].name)
+				return
+			}
+		}
+	}
+	if has(g, .Sets) && random_percent(&g.random, 15) {
+		set_condition(g, depth)
+		return
+	}
+	comparisons := [6]string{" == ", " != ", " < ", " <= ", " > ", " >= "}
+	integer := integer_pick(g)
+	put(g, "(")
+	expression(g, integer, depth + 1, false)
+	put(g, comparisons[random_below(&g.random, 6)])
+	expression(g, integer, depth + 1, true)
+	put(g, ")")
+}
+
+// A record value of the shape: a variable of it, or a literal of its fields.
+@(private)
+record_value :: proc(g: ^Generator, shape: int, depth: int) {
+	if random_percent(&g.random, 60) {
+		count := 0
+		for index in 0 ..< g.variable_count {
+			if g.variables[index].kind == .Record && g.variables[index].shape == shape do count += 1
+		}
+		if count > 0 {
+			chosen := random_below(&g.random, count)
+			for index in 0 ..< g.variable_count {
+				if g.variables[index].kind != .Record || g.variables[index].shape != shape do continue
+				if chosen == 0 {
+					put(g, g.variables[index].name)
+					return
+				}
+				chosen -= 1
+			}
+		}
+	}
+	record := &g.records[shape]
+	put(g, "Record_")
+	put_signed(g, i64(shape))
+	put(g, "{")
+	for field in 0 ..< record.field_count {
+		if field > 0 do put(g, ", ")
+		put(g, "field_")
+		put_signed(g, i64(field))
+		put(g, " = ")
+		expression(g, record.fields[field], depth + 1, true)
+	}
+	if record.items_length > 0 {
+		put(g, ", items = {")
+		for item in 0 ..< record.items_length {
+			if item > 0 do put(g, ", ")
+			put_literal(g, record.items)
+		}
+		put(g, "}")
+	}
+	put(g, "}")
+}
+
+// The arguments of a call of the procedure, between parentheses.
+@(private)
+arguments_put :: proc(g: ^Generator, procedure: ^Procedure_Shape, depth: int) {
+	put(g, "(")
+	for index in 0 ..< procedure.parameter_count {
+		if index > 0 do put(g, ", ")
+		parameter := procedure.parameters[index]
+		if parameter.record >= 0 {
+			record_value(g, parameter.record, depth + 1)
+		} else {
+			expression(g, parameter.integer, depth + 1, true)
+		}
+	}
+	put(g, ")")
+}
+
+// A call of a pure procedure or a recursion that gives the integer, when one exists and the budget allows it.
+@(private)
+call_pure :: proc(g: ^Generator, integer: Integer, depth: int) -> bool {
+	count := 0
+	for index in 0 ..< g.procedure_count {
+		procedure := &g.procedures[index]
+		if procedure.kind == .Effect || procedure.results[0] != integer do continue
+		if g.cost + g.multiplier * procedure.cost > COST_BUDGET do continue
+		count += 1
+	}
+	if count == 0 do return false
+	chosen := random_below(&g.random, count)
+	for index in 0 ..< g.procedure_count {
+		procedure := &g.procedures[index]
+		if procedure.kind == .Effect || procedure.results[0] != integer do continue
+		if g.cost + g.multiplier * procedure.cost > COST_BUDGET do continue
+		if chosen > 0 {
+			chosen -= 1
+			continue
+		}
+		g.cost += g.multiplier * procedure.cost
+		put(g, procedure.name)
+		if procedure.kind == .Recursion {
+			put(g, "(")
+			if random_percent(&g.random, 50) {
+				put_signed(g, i64(random_below(&g.random, MAXIMUM_RECURSION_DEPTH + 1)))
+			} else {
+				put(g, "u32(")
+				expression_any(g, depth + 1)
+				put(g, ") % ")
+				put_signed(g, i64(MAXIMUM_RECURSION_DEPTH + 1))
+			}
+			put(g, ", ")
+			expression(g, integer, depth + 1, true)
+			put(g, ")")
+		} else {
+			arguments_put(g, procedure, depth)
+		}
+		return true
+	}
+	return false
+}

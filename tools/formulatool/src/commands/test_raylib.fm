@@ -1,0 +1,439 @@
+#module commands
+
+// Raylib 6.2 verification tests (ELF64 dynamic executable, ET_REL linked
+// executable, and Windows PE32+ `.idata` import verification).
+
+#import "base:target"
+#import "std:collections"
+#import "std:format"
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+
+elf_interpreter_from_file :: proc(arena: ^memory.Growing_Arena, file_path: string) -> (interpreter: string, ok: bool) {
+	mark := memory.growing_arena_mark(arena)
+	bytes, read_ok := read_file_bytes(arena, file_path)
+	if !read_ok || len(bytes) < 64 {
+		memory.growing_arena_reset(arena, mark)
+		return "", false
+	}
+	if bytes[0] != 0x7F || bytes[1] != 'E' || bytes[2] != 'L' || bytes[3] != 'F' || bytes[4] != 2 {
+		memory.growing_arena_reset(arena, mark)
+		return "", false
+	}
+	phoff := int(read_u64_le(bytes, 32))
+	phentsize := read_u16_le(bytes, 54)
+	phnum := read_u16_le(bytes, 56)
+	if phoff < 0 || phentsize < 56 || phnum <= 0 || phoff + phentsize * phnum > len(bytes) {
+		memory.growing_arena_reset(arena, mark)
+		return "", false
+	}
+	for i in 0 ..< phnum {
+		at := phoff + i * phentsize
+		if read_u32_le(bytes, at) == 3 {
+			offset := int(read_u64_le(bytes, at + 8))
+			interp, i_ok := read_cstring_at(bytes, offset)
+			if !i_ok || len(interp) == 0 {
+				memory.growing_arena_reset(arena, mark)
+				return "", false
+			}
+			buf: [512]u8
+			n := len(interp)
+			if n > len(buf) do n = len(buf)
+			_ = memory.bytes_copy(buf[:n], transmute([]u8)interp[:n])
+			memory.growing_arena_reset(arena, mark)
+			return memory.growing_arena_clone_string(arena, transmute(string)(buf[:n]))
+		}
+	}
+	memory.growing_arena_reset(arena, mark)
+	return "", false
+}
+
+host_elf_interpreter :: proc(arena: ^memory.Growing_Arena) -> (interpreter: string, ok: bool) {
+	#if target.OS != .Linux {
+		return "", false
+	} else {
+		if env_interp, has_env := os.lookup_env("ELF_INTERPRETER", memory.growing_arena_allocator(arena)); has_env && len(env_interp) > 0 {
+			return env_interp, true
+		}
+		if interp, found := elf_interpreter_from_file(arena, "/proc/self/exe"); found {
+			return interp, true
+		}
+		// `formulatool` is statically linked (no PT_INTERP), so probe a standard
+		// dynamically linked host binary on `PATH` (works on NixOS, Nix sandbox, and FHS Linux).
+		path_env, has_path := os.lookup_env("PATH", memory.growing_arena_allocator(arena))
+		if has_path && len(path_env) > 0 {
+			if dirs, sp_ok := split_by_byte(arena, path_env, ':'); sp_ok {
+				probes := [4]string{"sh", "readelf", "clang", "env"}
+				for prog in probes {
+					for dir in dirs {
+						if len(dir) == 0 do continue
+						p_mark := memory.growing_arena_mark(arena)
+						cand, j_ok := join_path(arena, dir, prog)
+						if j_ok && os.exists(cand) && !os.is_dir(cand) {
+							if interp, found := elf_interpreter_from_file(arena, cand); found {
+								return interp, true
+							}
+						}
+						memory.growing_arena_reset(arena, p_mark)
+					}
+				}
+			}
+		}
+		return "", false
+	}
+}
+
+raylib_elf_check :: proc(dyn_bytes: []u8, obj_bytes: []u8, label: string) -> bool {
+	if len(dyn_bytes) < 64 || dyn_bytes[0] != 0x7F || dyn_bytes[1] != 'E' || dyn_bytes[2] != 'L' || dyn_bytes[3] != 'F' || read_u16_le(dyn_bytes, 16) != 2 {
+		return pe_fail(label, "dynamic output is not an ELF64 ET_EXEC")
+	}
+	dyn_shoff := int(read_u64_le(dyn_bytes, 40))
+	dyn_shnum := read_u16_le(dyn_bytes, 60)
+	if dyn_shoff <= 0 || dyn_shnum < 7 || dyn_shoff + dyn_shnum * 64 > len(dyn_bytes) {
+		return pe_fail(label, "dynamic output has malformed section headers")
+	}
+	dynsym_size := int(read_u64_le(dyn_bytes, dyn_shoff + 5 * 64 + 32))
+	dynstr_off := int(read_u64_le(dyn_bytes, dyn_shoff + 6 * 64 + 24))
+	dynstr_size := int(read_u64_le(dyn_bytes, dyn_shoff + 6 * 64 + 32))
+	if dynsym_size != 25 * 24 {
+		return pe_fail(label, "expected 24 auto-discovered dynamic imports (25 .dynsym entries)")
+	}
+	if dynstr_off < 0 || dynstr_off + dynstr_size > len(dyn_bytes) {
+		return pe_fail(label, "dynamic output has out-of-bounds .dynstr")
+	}
+	dynstr := transmute(string)(dyn_bytes[dynstr_off : dynstr_off + dynstr_size])
+	req_dyn := [3]string{"libraylib.so\x00", "GenImageColor\x00", "InitWindow\x00"}
+	for req in req_dyn {
+		if !strings.contains(dynstr, req) {
+			return pe_fail(label, "dynamic output is missing expected symbol")
+		}
+	}
+	forb_dyn := [2]string{"DrawCube\x00", "CreateFileW\x00"}
+	for forb in forb_dyn {
+		if strings.contains(dynstr, forb) {
+			return pe_fail(label, "dynamic output imported unused symbol")
+		}
+	}
+
+	if len(obj_bytes) < 64 || obj_bytes[0] != 0x7F || obj_bytes[1] != 'E' || obj_bytes[2] != 'L' || obj_bytes[3] != 'F' || read_u16_le(obj_bytes, 16) != 1 || read_u16_le(obj_bytes, 56) != 0 {
+		return pe_fail(label, "object output is not an ELF64 ET_REL")
+	}
+	obj_shoff := int(read_u64_le(obj_bytes, 40))
+	obj_shnum := read_u16_le(obj_bytes, 60)
+	obj_shstrndx := read_u16_le(obj_bytes, 62)
+	if obj_shoff <= 0 || obj_shnum < 8 || obj_shstrndx >= obj_shnum || obj_shoff + obj_shnum * 64 > len(obj_bytes) {
+		return pe_fail(label, "object output has malformed section headers")
+	}
+	shstr_off := int(read_u64_le(obj_bytes, obj_shoff + obj_shstrndx * 64 + 24))
+	shstr_size := int(read_u64_le(obj_bytes, obj_shoff + obj_shstrndx * 64 + 32))
+	if shstr_off < 0 || shstr_off + shstr_size > len(obj_bytes) || !strings.contains(transmute(string)(obj_bytes[shstr_off : shstr_off + shstr_size]), ".note.GNU-stack\x00") {
+		return pe_fail(label, "object output is missing .note.GNU-stack")
+	}
+	undef_count := 0
+	seen_main := false
+	for s in 0 ..< obj_shnum {
+		hdr := obj_shoff + s * 64
+		if read_u32_le(obj_bytes, hdr + 4) != 2 do continue
+		sym_off := int(read_u64_le(obj_bytes, hdr + 24))
+		sym_size := int(read_u64_le(obj_bytes, hdr + 32))
+		str_idx := int(read_u32_le(obj_bytes, hdr + 40))
+		first_global := int(read_u32_le(obj_bytes, hdr + 44))
+		str_off := int(read_u64_le(obj_bytes, obj_shoff + str_idx * 64 + 24))
+		str_size := int(read_u64_le(obj_bytes, obj_shoff + str_idx * 64 + 32))
+		if sym_off < 0 || sym_off + sym_size > len(obj_bytes) || str_off < 0 || str_off + str_size > len(obj_bytes) {
+			return pe_fail(label, "object output has out-of-bounds .symtab/.strtab")
+		}
+		strtab := transmute(string)(obj_bytes[str_off : str_off + str_size])
+		for forb in forb_dyn {
+			if strings.contains(strtab, forb) {
+				return pe_fail(label, "object output emitted unused symbol")
+			}
+		}
+		count := sym_size / 24
+		for i := 1; i < count; i += 1 {
+			ent := sym_off + i * 24
+			name_off := int(read_u32_le(obj_bytes, ent + 0))
+			bind := obj_bytes[ent + 4] >> 4
+			shndx := read_u16_le(obj_bytes, ent + 6)
+			if i < first_global && bind != 0 {
+				return pe_fail(label, "non-local symbol before .symtab sh_info")
+			}
+			if i >= first_global && bind == 0 {
+				return pe_fail(label, "local symbol at or after .symtab sh_info")
+			}
+			if shndx == 0 do undef_count += 1
+			if bind == 1 && shndx != 0 && name_off > 0 {
+				sym_name, name_ok := read_cstring_at(obj_bytes, str_off + name_off)
+				if name_ok && sym_name == "main" do seen_main = true
+			}
+		}
+	}
+	if !seen_main || undef_count != 24 {
+		return pe_fail(label, "object output expected global main and 24 SHN_UNDEF symbols")
+	}
+	return true
+}
+
+raylib_windows_pe_check :: proc(arena: ^memory.Growing_Arena, bytes: []u8, label: string) -> bool {
+	mark := memory.growing_arena_mark(arena)
+	defer memory.growing_arena_reset(arena, mark)
+
+	img, ok := pe_parse_and_check(arena, bytes, label, 3, false, 0)
+	if !ok do return false
+	optional := img.optional
+	sections := img.sections
+
+	idt_rva := int(read_u32_le(bytes, optional + 112 + 8 * 1))
+	idt_size := int(read_u32_le(bytes, optional + 112 + 8 * 1 + 4))
+	iat_rva := int(read_u32_le(bytes, optional + 112 + 8 * 12))
+	iat_size := int(read_u32_le(bytes, optional + 112 + 8 * 12 + 4))
+	idt_file := pe_file_at(sections, idt_rva, idt_size)
+	iat_file := pe_file_at(sections, iat_rva, iat_size)
+	if idt_size < 60 || (idt_size % 20) != 0 || idt_file < 0 || iat_size < 16 || iat_file < 0 {
+		return pe_fail(label, "Import Directory Table or IAT is missing or malformed")
+	}
+
+	seen_kernel32 := false
+	seen_raylib := false
+	kernel32_count := 0
+	raylib_count := 0
+	required_rl := [4]string{"InitWindow", "GenImageColor", "GetImageColor", "UnloadImage"}
+	seen_req_rl: [4]bool
+	seen_exit := false
+
+	for offset := 0; offset + 20 <= idt_size; offset += 20 {
+		ilt := int(read_u32_le(bytes, idt_file + offset + 0))
+		dll_rva := int(read_u32_le(bytes, idt_file + offset + 12))
+		first_thunk := int(read_u32_le(bytes, idt_file + offset + 16))
+		if ilt == 0 && dll_rva == 0 && first_thunk == 0 do break
+		dll_file := pe_file_at(sections, dll_rva, 1)
+		dll_name, dll_ok := read_cstring_at(bytes, dll_file)
+		if !dll_ok do return pe_fail(label, "malformed DLL name in .idata")
+		is_k32 := strings.ascii_equal_fold(dll_name, "kernel32.dll")
+		is_rl := strings.ascii_equal_fold(dll_name, "raylib.dll")
+		if is_k32 do seen_kernel32 = true
+		if is_rl do seen_raylib = true
+		for thunk_idx := 0; ; thunk_idx += 1 {
+			ilt_file := pe_file_at(sections, ilt + thunk_idx * 8, 8)
+			thunk_file := pe_file_at(sections, first_thunk + thunk_idx * 8, 8)
+			if ilt_file < 0 || thunk_file < 0 do return pe_fail(label, "ILT or IAT thunk runs outside sections")
+			ilt_val := read_u64_le(bytes, ilt_file)
+			iat_val := read_u64_le(bytes, thunk_file)
+			if ilt_val != iat_val do return pe_fail(label, "on-disk ILT and IAT entries disagree")
+			if ilt_val == 0 do break
+			hint_file := pe_file_at(sections, int(ilt_val), 3)
+			sym_name, sym_ok := read_cstring_at(bytes, hint_file + 2)
+			if hint_file < 0 || !sym_ok do return pe_fail(label, "malformed Hint/Name entry in .idata")
+			if is_k32 {
+				kernel32_count += 1
+				if sym_name == "ExitProcess" do seen_exit = true
+				if sym_name == "CreateThread" do return pe_fail(label, "imported unused kernel32.dll symbol CreateThread")
+			}
+			if is_rl {
+				raylib_count += 1
+				if sym_name == "DrawCube" do return pe_fail(label, "imported unused raylib.dll symbol DrawCube")
+				for idx in 0 ..< 4 {
+					if sym_name == required_rl[idx] do seen_req_rl[idx] = true
+				}
+			}
+		}
+	}
+	// The 8 of the program, with ExitProcess, and LoadLibraryExW, GetProcAddress, GetModuleFileNameW and
+	// WideCharToMultiByte, which the start of each Windows executable calls (start.PROCEDURES).
+	if !seen_kernel32 || !seen_exit || kernel32_count != 12 {
+		return pe_fail(label, "expected kernel32.dll with 12 minimal imports including ExitProcess")
+	}
+	if !seen_raylib || raylib_count != 24 {
+		return pe_fail(label, "expected raylib.dll with 24 minimal imports")
+	}
+	for idx in 0 ..< 4 {
+		if !seen_req_rl[idx] do return pe_fail(label, "missing expected raylib.dll import")
+	}
+	return true
+}
+
+raylib_windows_test :: proc(arena: ^memory.Growing_Arena, repo_root: string) -> bool {
+	mark := memory.growing_arena_mark(arena)
+	defer memory.growing_arena_reset(arena, mark)
+
+	compiler_bin, cb_ok := ensure_selfhost_release(arena, repo_root, false)
+	rl_build, rb_ok := join_repo_path(arena, repo_root, "examples/raylib/build.fm")
+	wc_dir, wcd_ok := join_repo_path(arena, repo_root, "build/examples/raylib/windows-debug")
+	wh_dir, whd_ok := join_repo_path(arena, repo_root, "build/examples/raylib/windows-debug2")
+	wr_dir, wrd_ok := join_repo_path(arena, repo_root, "build/examples/raylib/windows-release")
+	if !cb_ok || !rb_ok || !wcd_ok || !whd_ok || !wrd_ok do return false
+	if !make_directory_all(wc_dir) || !make_directory_all(wh_dir) || !make_directory_all(wr_dir) do return false
+
+	wc_args := [8]string{"--threads", "1", "build", rl_build, "--define", "TARGET_OS=Windows", "--out", wc_dir}
+	wh_args := [8]string{"--threads", "16", "build", rl_build, "--define", "TARGET_OS=Windows", "--out", wh_dir}
+	wc_res, wc_ok := run_capture(arena, compiler_bin, wc_args[:])
+	wh_res, wh_ok := run_capture(arena, compiler_bin, wh_args[:])
+	if !wc_ok || wc_res.exit_code != 0 || !wh_ok || wh_res.exit_code != 0 {
+		write_stderr("formulatool: the Windows build of examples/raylib failed\n")
+		return false
+	}
+	wc_exe, wce_ok := join_path(arena, wc_dir, "raylib_demo.exe")
+	wh_exe, whe_ok := join_path(arena, wh_dir, "raylib_demo.exe")
+	if !wce_ok || !whe_ok do return false
+	wc_bytes, wcr_ok := read_file_bytes(arena, wc_exe)
+	wh_bytes, whr_ok := read_file_bytes(arena, wh_exe)
+	if !wcr_ok || !whr_ok do return false
+	if !memory.bytes_equal(wc_bytes, wh_bytes) {
+		write_stderr("formulatool: the outputs raylib_demo.exe differ across thread counts\n")
+		return false
+	}
+
+	wr_args := [7]string{"build", rl_build, "--release", "--define", "TARGET_OS=Windows", "--out", wr_dir}
+	wr_res, wr_ok := run_capture(arena, compiler_bin, wr_args[:])
+	if !wr_ok || wr_res.exit_code != 0 {
+		write_stderr("formulatool: the Windows release build of examples/raylib failed\n")
+		return false
+	}
+	wr_exe, wre_ok := join_path(arena, wr_dir, "raylib_demo.exe")
+	if !wre_ok do return false
+	wr_bytes, wrr_ok := read_file_bytes(arena, wr_exe)
+	if !wrr_ok do return false
+
+	if !raylib_windows_pe_check(arena, wc_bytes, "examples/raylib/raylib_demo.exe (debug)") do return false
+	return raylib_windows_pe_check(arena, wr_bytes, "examples/raylib/raylib_demo.exe (release)")
+}
+
+raylib_build_args :: proc(arena: ^memory.Growing_Arena, release: bool, threads: string, out_dir: string, def_interp: string, has_rl_lib: bool, def_rl: string, rl_build: string) -> (args: []string, ok: bool) {
+	cmd := collections.array_make(string, 0, memory.growing_arena_allocator(arena))
+	if len(threads) > 0 {
+		if collections.append(&cmd, "--threads") != .None || collections.append(&cmd, threads) != .None do return nil, out_of_memory()
+	}
+	if collections.append(&cmd, "build") != .None || collections.append(&cmd, rl_build) != .None do return nil, out_of_memory()
+	if release {
+		if collections.append(&cmd, "--release") != .None do return nil, out_of_memory()
+	}
+	head := [4]string{"--out", out_dir, "--define", def_interp}
+	if collections.append_slice(&cmd, head[:]) != .None do return nil, out_of_memory()
+	if has_rl_lib {
+		if collections.append(&cmd, "--define") != .None || collections.append(&cmd, def_rl) != .None do return nil, out_of_memory()
+	}
+	return collections.to_slice(&cmd), true
+}
+
+raylib_test :: proc(arena: ^memory.Growing_Arena, repo_root: string) -> bool {
+	#if target.OS == .Windows {
+		return raylib_windows_test(arena, repo_root)
+	} else {
+		mark := memory.growing_arena_mark(arena)
+		defer memory.growing_arena_reset(arena, mark)
+
+		interp, interp_ok := host_elf_interpreter(arena)
+		if !interp_ok || len(interp) == 0 {
+			interp = "/lib64/ld-linux-x86-64.so.2"
+		}
+		def_interp := format.to_string("ELF_INTERPRETER={}", interp, allocator = memory.growing_arena_allocator(arena))
+		if len(def_interp) == 0 do return out_of_memory()
+
+		raylib_lib, has_rl_lib := os.lookup_env("RAYLIB_LIB", memory.growing_arena_allocator(arena))
+		has_rl_lib = has_rl_lib && len(raylib_lib) > 0
+		def_rl := ""
+		if has_rl_lib {
+			formatted := format.to_string("RAYLIB_LIB={}", raylib_lib, allocator = memory.growing_arena_allocator(arena))
+			if len(formatted) == 0 do return out_of_memory()
+			def_rl = formatted
+		}
+
+		compiler_bin, cb_ok := ensure_selfhost_release(arena, repo_root, false)
+		rl_build, rb_ok := join_repo_path(arena, repo_root, "examples/raylib/build.fm")
+		c_dir, cd_ok := join_repo_path(arena, repo_root, "build/examples/raylib/debug")
+		h_dir, hd_ok := join_repo_path(arena, repo_root, "build/examples/raylib/debug2")
+		r_dir, rd_ok := join_repo_path(arena, repo_root, "build/examples/raylib/release")
+		if !cb_ok || !rb_ok || !cd_ok || !hd_ok || !rd_ok do return false
+		if !make_directory_all(c_dir) || !make_directory_all(h_dir) || !make_directory_all(r_dir) do return false
+
+		c_args, ca_ok := raylib_build_args(arena, false, "1", c_dir, def_interp, has_rl_lib, def_rl, rl_build)
+		h_args, ha_ok := raylib_build_args(arena, false, "16", h_dir, def_interp, has_rl_lib, def_rl, rl_build)
+		r_args, ra_ok := raylib_build_args(arena, true, "", r_dir, def_interp, has_rl_lib, def_rl, rl_build)
+		if !ca_ok || !ha_ok || !ra_ok do return false
+
+		c_res, c_ok := run_capture(arena, compiler_bin, c_args)
+		h_res, h_ok := run_capture(arena, compiler_bin, h_args)
+		r_res, r_ok := run_capture(arena, compiler_bin, r_args)
+		if !c_ok || c_res.exit_code != 0 || !h_ok || h_res.exit_code != 0 || !r_ok || r_res.exit_code != 0 {
+			write_stderr("formulatool: the build of examples/raylib failed\n")
+			return false
+		}
+
+		c_dyn_p, p1 := join_path(arena, c_dir, "raylib_demo")
+		c_obj_p, p2 := join_path(arena, c_dir, "raylib_demo.o")
+		c_gen_p, p3 := join_path(arena, c_dir, "raylib.fm")
+		h_dyn_p, p4 := join_path(arena, h_dir, "raylib_demo")
+		h_obj_p, p5 := join_path(arena, h_dir, "raylib_demo.o")
+		h_gen_p, p6 := join_path(arena, h_dir, "raylib.fm")
+		r_dyn_p, p7 := join_path(arena, r_dir, "raylib_demo")
+		r_obj_p, p8 := join_path(arena, r_dir, "raylib_demo.o")
+		if !p1 || !p2 || !p3 || !p4 || !p5 || !p6 || !p7 || !p8 do return false
+
+		c_dyn, r1 := read_file_bytes(arena, c_dyn_p)
+		c_obj, r2 := read_file_bytes(arena, c_obj_p)
+		c_gen, r3 := read_file_bytes(arena, c_gen_p)
+		h_dyn, r4 := read_file_bytes(arena, h_dyn_p)
+		h_obj, r5 := read_file_bytes(arena, h_obj_p)
+		h_gen, r6 := read_file_bytes(arena, h_gen_p)
+		r_dyn, r7 := read_file_bytes(arena, r_dyn_p)
+		r_obj, r8 := read_file_bytes(arena, r_obj_p)
+		if !r1 || !r2 || !r3 || !r4 || !r5 || !r6 || !r7 || !r8 {
+			write_stderr("formulatool: examples/raylib did not write expected outputs\n")
+			return false
+		}
+		if !memory.bytes_equal(c_gen, h_gen) {
+			write_stderr("formulatool: the generated raylib.fm differs across thread counts\n")
+			return false
+		}
+		if !memory.bytes_equal(c_dyn, h_dyn) {
+			write_stderr("formulatool: the outputs raylib_demo differ across thread counts\n")
+			return false
+		}
+		if !memory.bytes_equal(c_obj, h_obj) {
+			write_stderr("formulatool: the outputs raylib_demo.o differ across thread counts\n")
+			return false
+		}
+
+		if !raylib_elf_check(c_dyn, c_obj, "examples/raylib (debug)") do return false
+		if !raylib_elf_check(r_dyn, r_obj, "examples/raylib (release)") do return false
+
+		c_linked_p, lp1 := join_path(arena, c_dir, "raylib_demo_linked")
+		r_linked_p, lp2 := join_path(arena, r_dir, "raylib_demo_linked")
+		if !lp1 || !lp2 do return false
+
+		folders := [2]string{c_dir, r_dir}
+		for folder in folders {
+			obj_p, op_ok := join_path(arena, folder, "raylib_demo.o")
+			out_p, outp_ok := join_path(arena, folder, "raylib_demo_linked")
+			if !op_ok || !outp_ok do return false
+			link_cmd := collections.array_make(string, 0, memory.growing_arena_allocator(arena))
+			if collections.append(&link_cmd, "-no-pie") != .None || collections.append(&link_cmd, obj_p) != .None do return out_of_memory()
+			if has_rl_lib {
+				alloc := memory.growing_arena_allocator(arena)
+				l_flag := format.to_string("-L{}", raylib_lib, allocator = alloc)
+				rpath_flag := format.to_string("-Wl,-rpath,{}", raylib_lib, allocator = alloc)
+				if len(l_flag) == 0 || len(rpath_flag) == 0 do return out_of_memory()
+				if collections.append(&link_cmd, l_flag) != .None || collections.append(&link_cmd, rpath_flag) != .None do return out_of_memory()
+			}
+			tail := [3]string{"-lraylib", "-o", out_p}
+			if collections.append_slice(&link_cmd, tail[:]) != .None do return out_of_memory()
+			if !run_checked_process(arena, "cc", collections.to_slice(&link_cmd)) do return false
+		}
+
+		expected_stdout :: "raylib 6.2 headless ok: image=64x64 red=(230,41,55,255) blue=(0,121,241,255) bg=(80,80,80,255) hsv=(0,255,0,255) alpha=127 overlap=12x8\n"
+		bins := [4]string{c_dyn_p, r_dyn_p, c_linked_p, r_linked_p}
+		hl_args := [1]string{"--headless"}
+		for bin_path in bins {
+			run_res, run_ok := run_capture(arena, bin_path, hl_args[:])
+			if !run_ok || run_res.exit_code != 0 || transmute(string)run_res.stdout_bytes != expected_stdout {
+				format.eprintln("formulatool: raylib --headless failed: {}", bin_path)
+				write_stderr(transmute(string)run_res.stdout_bytes)
+				write_stderr(transmute(string)run_res.stderr_bytes)
+				return false
+			}
+		}
+
+		return raylib_windows_test(arena, repo_root)
+	}
+}

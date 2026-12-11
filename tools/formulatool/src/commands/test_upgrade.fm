@@ -1,0 +1,438 @@
+#module commands
+
+// Signed self-updater and Minisign 2 end-to-end verification tests
+// (`upgrade_self_test`).
+
+#import "base:target"
+#import "std:archive/tar"
+#import "std:archive/zip"
+#import "std:compress/gzip"
+#import "std:format"
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+
+@(private = "file")
+upgrade_test_write_archive :: proc(
+	arena:            ^memory.Growing_Arena,
+	out_path:         string,
+	bundle_dir:       string,
+	bin_bytes:        []u8,
+	sentinel_content: string,
+	extra_bad_entry:  string,
+) -> bool {
+	mark := memory.growing_arena_mark(arena)
+	defer memory.growing_arena_reset(arena, mark)
+
+	alloc := memory.growing_arena_allocator(arena)
+	bin_entry_name := format.to_string("{}/{}", bundle_dir, compiler_binary_name(), allocator = alloc)
+	lib_dir_name := format.to_string("{}/library/", bundle_dir, allocator = alloc)
+	sentinel_entry_name := format.to_string("{}/library/upgrade_sentinel.fm", bundle_dir, allocator = alloc)
+	if len(bin_entry_name) == 0 || len(lib_dir_name) == 0 || len(sentinel_entry_name) == 0 do return fail("cannot write the archive of the upgrade test: ", out_path)
+
+	#if target.OS == .Windows {
+		writer := zip.zip_writer_init(alloc)
+		defer zip.zip_writer_destroy(&writer)
+		if zip.zip_write_entry(&writer, bin_entry_name, bin_bytes, .Deflated) != .None do return fail("cannot write the archive of the upgrade test: ", out_path)
+		if zip.zip_write_entry(&writer, sentinel_entry_name, transmute([]u8)sentinel_content, .Deflated) != .None do return fail("cannot write the archive of the upgrade test: ", out_path)
+		if len(extra_bad_entry) > 0 {
+			if zip.zip_write_entry(&writer, extra_bad_entry, transmute([]u8)string("escaped\n"), .Stored) != .None do return fail("cannot write the archive of the upgrade test: ", out_path)
+		}
+		arc_bytes, fin_err := zip.zip_writer_finish(&writer)
+		if fin_err != .None do return fail("cannot write the archive of the upgrade test: ", out_path)
+		return write_file_bytes(out_path, arc_bytes)
+	} else {
+		writer := tar.tar_writer_init(alloc)
+		defer tar.tar_writer_destroy(&writer)
+		if tar.tar_write_entry(&writer, tar.Tar_Entry{
+			name       = bundle_dir,
+			mode       = 0o755,
+			entry_type = .Directory,
+		}) != .None do return fail("cannot write the archive of the upgrade test: ", out_path)
+		if tar.tar_write_entry(&writer, tar.Tar_Entry{
+			name       = bin_entry_name,
+			mode       = 0o755,
+			entry_type = .Regular,
+			data       = bin_bytes,
+		}) != .None do return fail("cannot write the archive of the upgrade test: ", out_path)
+		if tar.tar_write_entry(&writer, tar.Tar_Entry{
+			name       = lib_dir_name,
+			mode       = 0o755,
+			entry_type = .Directory,
+		}) != .None do return fail("cannot write the archive of the upgrade test: ", out_path)
+		if tar.tar_write_entry(&writer, tar.Tar_Entry{
+			name       = sentinel_entry_name,
+			mode       = 0o644,
+			entry_type = .Regular,
+			data       = transmute([]u8)sentinel_content,
+		}) != .None do return fail("cannot write the archive of the upgrade test: ", out_path)
+		if len(extra_bad_entry) > 0 {
+			if tar.tar_write_entry(&writer, tar.Tar_Entry{
+				name       = extra_bad_entry,
+				mode       = 0o644,
+				entry_type = .Regular,
+				data       = transmute([]u8)string("escaped\n"),
+			}) != .None do return fail("cannot write the archive of the upgrade test: ", out_path)
+		}
+		tar_bytes, fin_err := tar.tar_writer_finish(&writer)
+		if fin_err != .None do return fail("cannot write the archive of the upgrade test: ", out_path)
+		gz_bytes, gz_err := gzip.compress(tar_bytes, allocator = alloc)
+		if gz_err != .None do return fail("cannot write the archive of the upgrade test: ", out_path)
+		return write_file_bytes(out_path, gz_bytes)
+	}
+}
+
+@(private = "file")
+upgrade_test_assert_untouched :: proc(arena: ^memory.Growing_Arena, install_dir: string, orig_sentinel: string, up_sentinel: string, stage_dir: string) -> bool {
+	if !os.exists(orig_sentinel) || os.exists(up_sentinel) || os.exists(stage_dir) {
+		write_stderr("formulatool: upgrade negative test modified install_dir!\n")
+		return false
+	}
+	raw, ok := read_file_bytes(arena, orig_sentinel)
+	if !ok || transmute(string)raw != "// original\n" {
+		write_stderr("formulatool: upgrade negative test altered original_sentinel.fm!\n")
+		return false
+	}
+	return true
+}
+
+@(private = "file")
+upgrade_test_assert_no_ansi :: proc(res: os.Process_Output, label: string) -> bool {
+	if strings.contains(transmute(string)res.stdout_bytes, "\x1b") || strings.contains(transmute(string)res.stderr_bytes, "\x1b") {
+		format.eprintln("formulatool: {} emitted ANSI escape sequences on non-TTY pipe", label)
+		return false
+	}
+	return true
+}
+
+@(private = "file")
+upgrade_test_report_subprocess_failure :: proc(label: string, target: string, res: os.Process_Output, err: os.Error) {
+	format.eprintln("formulatool: upgrade_self_test {} failed (err={}, exit={} / 0x{:X}, arc={})", label, err, res.exit_code, u32(res.exit_code), target)
+	if len(res.stdout_bytes) > 0 do write_stderr(transmute(string)res.stdout_bytes)
+	if len(res.stderr_bytes) > 0 do write_stderr(transmute(string)res.stderr_bytes)
+}
+
+upgrade_self_test :: proc(arena: ^memory.Growing_Arena, repo_root: string, compiler_bin: string, host_bin: string) -> bool {
+	mark := memory.growing_arena_mark(arena)
+	defer memory.growing_arena_reset(arena, mark)
+
+	alloc := memory.growing_arena_allocator(arena)
+	work_dir, wd_ok := join_repo_path(arena, repo_root, "build/self_tool/upgrade_e2e")
+	if !wd_ok {
+		write_stderr("formulatool: upgrade_self_test cannot resolve work_dir\n")
+		return false
+	}
+	if os.exists(work_dir) do _ = remove_tree(work_dir)
+	if !make_directory_all(work_dir) do return false
+	defer _ = remove_tree(work_dir)
+
+	#if target.OS == .Windows {
+		host_plat :: "windows-x64"
+		other_plat :: "linux-x64"
+		arc_ext :: "zip"
+	} else {
+		host_plat :: "linux-x64"
+		other_plat :: "windows-x64"
+		arc_ext :: "tar.gz"
+	}
+
+	// 1. Generate ephemeral Minisign 2 keypair via `formulatool keygen`.
+	pub_path, pp_ok := join_path(arena, work_dir, "test.pub")
+	key_path, kp_ok := join_path(arena, work_dir, "test.key")
+	if !pp_ok || !kp_ok {
+		write_stderr("formulatool: upgrade_self_test cannot join pub/key paths\n")
+		return false
+	}
+	kg_args := [5]string{"keygen", "--out-pub", pub_path, "--out-key", key_path}
+	kg_res, kg_err := run_capture_err(arena, host_bin, kg_args[:])
+	kg_out := transmute(string)kg_res.stdout_bytes
+	if kg_err != .None || kg_res.exit_code != 0 || !os.exists(pub_path) || !os.exists(key_path) || !strings.contains(kg_out, "FORMULA_UPDATE_PUBKEY): U0") {
+		upgrade_test_report_subprocess_failure("keygen", pub_path, kg_res, kg_err)
+		return false
+	}
+	pubkey_prefix :: "FORMULA_UPDATE_PUBKEY): "
+	pk_pos := strings.index(kg_out, pubkey_prefix)
+	if pk_pos < 0 {
+		write_stderr("formulatool: upgrade_self_test keygen output missing pubkey prefix\n")
+		return false
+	}
+	pk_tail := kg_out[pk_pos + len(pubkey_prefix):]
+	pk_nl := strings.index_byte(pk_tail, '\n')
+	pubkey_line := strings.trim_space(pk_tail[:pk_nl] if pk_nl >= 0 else pk_tail)
+	if len(pubkey_line) != 56 || !strings.has_prefix(pubkey_line, "U0") {
+		write_stderr("formulatool: upgrade_self_test keygen did not emit 56-char U0 pubkey\n")
+		return false
+	}
+
+	// 2. Compile a runnable fake `99.0.0` formula binary.
+	fake_src, fs_ok := join_path(arena, work_dir, "fake_99.fm")
+	fake_bin, fb_ok := join_path(arena, work_dir, compiler_binary_name())
+	if !fs_ok || !fb_ok {
+		write_stderr("formulatool: upgrade_self_test cannot join fake_99 paths\n")
+		return false
+	}
+	fake_code := "#module fake_formula\n#import \"std:os\"\nmain :: proc() -> int {\n\t_ = os.write_standard_output(\"formula 99.0.0 by Froment Software\\n\")\n\treturn 0\n}\n"
+	if !write_file_bytes(fake_src, transmute([]u8)string(fake_code)) {
+		write_stderr("formulatool: upgrade_self_test failed to write fake_99.fm\n")
+		return false
+	}
+	b_args := [4]string{"build", fake_src, "-o", fake_bin}
+	b_res, b_ok := run_capture(arena, compiler_bin, b_args[:])
+	if !b_ok || b_res.exit_code != 0 {
+		write_stderr("formulatool: upgrade_self_test failed to compile fake 99.0.0 binary\n")
+		write_stderr(transmute(string)b_res.stderr_bytes)
+		return false
+	}
+	fake_bin_bytes, fbr_ok := read_file_bytes(arena, fake_bin)
+	if !fbr_ok || len(fake_bin_bytes) == 0 {
+		write_stderr("formulatool: upgrade_self_test failed to read compiled fake 99.0.0 binary\n")
+		return false
+	}
+
+	// 3. Create good `99.0.0` release archive, sign with `formulatool sign`, verify with `formulatool verify`.
+	good_dir, gd_ok := join_path(arena, work_dir, "good")
+	if !gd_ok || !make_directory_all(good_dir) do return false
+	good_bundle := format.to_string("formula-99.0.0-{}", host_plat, allocator = alloc)
+	good_arc := format.to_string("{}/{}.{}", good_dir, good_bundle, arc_ext, allocator = alloc)
+	good_sig := format.to_string("{}.minisig2", good_arc, allocator = alloc)
+	if !upgrade_test_write_archive(arena, good_arc, good_bundle, fake_bin_bytes, "// upgraded to 99.0.0\n", "") {
+		write_stderr("formulatool: upgrade_self_test failed to write good archive\n")
+		return false
+	}
+	sign_args := [8]string{"sign", good_arc, "--version", "99.0.0", "--platform", host_plat, "--key-file", key_path}
+	s_res, s_err := run_capture_err(arena, host_bin, sign_args[:])
+	if s_err != .None || s_res.exit_code != 0 || !os.exists(good_sig) {
+		upgrade_test_report_subprocess_failure("sign good archive", good_arc, s_res, s_err)
+		return false
+	}
+	ver1_args := [4]string{"verify", good_arc, "--pubkey", pub_path}
+	ver2_args := [4]string{"verify", good_arc, "--pubkey", pubkey_line}
+	v1_res, v1_err := run_capture_err(arena, host_bin, ver1_args[:])
+	v2_res, v2_err := run_capture_err(arena, host_bin, ver2_args[:])
+	if v1_err != .None || v1_res.exit_code != 0 || v2_err != .None || v2_res.exit_code != 0 ||
+	   !strings.contains(transmute(string)v1_res.stdout_bytes, "version:99.0.0") ||
+	   !strings.contains(transmute(string)v2_res.stdout_bytes, host_plat) {
+		if v1_err != .None || v1_res.exit_code != 0 do upgrade_test_report_subprocess_failure("verify (pub file)", good_arc, v1_res, v1_err)
+		if v2_err != .None || v2_res.exit_code != 0 do upgrade_test_report_subprocess_failure("verify (pubkey line)", good_arc, v2_res, v2_err)
+		return false
+	}
+
+	// 4. Prepare isolated install directory with original binary + sentinel library.
+	install_dir, id_ok := join_path(arena, work_dir, "install")
+	install_lib, il_ok := join_path(arena, install_dir, "library")
+	if !id_ok || !il_ok || !make_directory_all(install_lib) do return false
+	inst_bin, ib_ok := join_path(arena, install_dir, compiler_binary_name())
+	orig_sentinel, os_ok := join_path(arena, install_lib, "original_sentinel.fm")
+	up_sentinel, us_ok := join_path(arena, install_lib, "upgrade_sentinel.fm")
+	stage_dir, sd_ok := join_path(arena, install_dir, ".formula-upgrade-stage")
+	old_lib, ol_ok := join_path(arena, install_dir, "library.old")
+	if !ib_ok || !os_ok || !us_ok || !sd_ok || !ol_ok {
+		write_stderr("formulatool: upgrade_self_test cannot join install sentinel paths\n")
+		return false
+	}
+	if !copy_file_mode(compiler_bin, inst_bin, true) do return false
+	if !write_file_bytes(orig_sentinel, transmute([]u8)string("// original\n")) do return false
+
+	// 5a. Negative: Nix store rejection.
+	{
+		sub_mark := memory.growing_arena_mark(arena)
+		defer memory.growing_arena_reset(arena, sub_mark)
+		nix_args := [7]string{"upgrade", "--from-file", good_arc, "--install-folder", "/nix/store/fake-formula-0.9.4", "--public-key", pub_path}
+		nix_res, nix_ok := run_capture(arena, compiler_bin, nix_args[:])
+		if !nix_ok || nix_res.exit_code == 0 || !strings.contains(transmute(string)nix_res.stderr_bytes, "installed in a read-only Nix store; update with nix instead") {
+			write_stderr("formulatool: upgrade_self_test Nix store rejection failed\n")
+			write_stderr(transmute(string)nix_res.stderr_bytes)
+			return false
+		}
+	}
+
+	// 5b. Negative: Tampered archive bytes.
+	{
+		sub_mark := memory.growing_arena_mark(arena)
+		defer memory.growing_arena_reset(arena, sub_mark)
+		tampered_arc := format.to_string("{}/tampered.{}", work_dir, arc_ext, allocator = alloc)
+		arc_copy_raw, acr_ok := read_file_bytes(arena, good_arc)
+		if !acr_ok || len(arc_copy_raw) < 16 {
+			write_stderr("formulatool: upgrade_self_test failed to read good_arc for tamper check\n")
+			return false
+		}
+		arc_copy_raw[len(arc_copy_raw) / 2] ~= 0x55
+		if !write_file_bytes(tampered_arc, arc_copy_raw) {
+			write_stderr("formulatool: upgrade_self_test failed to write tampered_arc\n")
+			return false
+		}
+		tamp_args := [9]string{"upgrade", "--from-file", tampered_arc, "--signature", good_sig, "--install-folder", install_dir, "--public-key", pub_path}
+		tamp_res, tamp_ok := run_capture(arena, compiler_bin, tamp_args[:])
+		if !tamp_ok || tamp_res.exit_code == 0 || !upgrade_test_assert_no_ansi(tamp_res, "tampered archive") ||
+		   !upgrade_test_assert_untouched(arena, install_dir, orig_sentinel, up_sentinel, stage_dir) {
+			write_stderr("formulatool: upgrade_self_test tampered archive was not rejected\n")
+			return false
+		}
+	}
+
+	// 5c. Negative: Tampered trusted comment.
+	{
+		sub_mark := memory.growing_arena_mark(arena)
+		defer memory.growing_arena_reset(arena, sub_mark)
+		tampered_sig, ts_ok := join_path(arena, work_dir, "tampered.minisig2")
+		if !ts_ok {
+			write_stderr("formulatool: upgrade_self_test cannot join tampered.minisig2 path\n")
+			return false
+		}
+		sig_copy_raw, scr_ok := read_file_bytes(arena, good_sig)
+		if !scr_ok {
+			write_stderr("formulatool: upgrade_self_test failed to read good_sig\n")
+			return false
+		}
+		sig_str := transmute(string)sig_copy_raw
+		tc_pos := strings.index(sig_str, "version:99.0.0")
+		if tc_pos < 0 {
+			write_stderr("formulatool: upgrade_self_test good_sig missing version:99.0.0 trusted comment\n")
+			return false
+		}
+		sig_copy_raw[tc_pos + len("version:99.0.")] = '1'
+		if !write_file_bytes(tampered_sig, sig_copy_raw) {
+			write_stderr("formulatool: upgrade_self_test failed to write tampered_sig\n")
+			return false
+		}
+		ts_args := [9]string{"upgrade", "--from-file", good_arc, "--signature", tampered_sig, "--install-folder", install_dir, "--public-key", pub_path}
+		ts_res, tsr_ok := run_capture(arena, compiler_bin, ts_args[:])
+		if !tsr_ok || ts_res.exit_code == 0 || !upgrade_test_assert_no_ansi(ts_res, "tampered comment") ||
+		   !upgrade_test_assert_untouched(arena, install_dir, orig_sentinel, up_sentinel, stage_dir) {
+			write_stderr("formulatool: upgrade_self_test tampered trusted comment was not rejected\n")
+			return false
+		}
+	}
+
+	// 5d. Negative: Downgrade version (`0.1.0`), even with `--force`.
+	{
+		sub_mark := memory.growing_arena_mark(arena)
+		defer memory.growing_arena_reset(arena, sub_mark)
+		down_dir, dd_ok := join_path(arena, work_dir, "downgrade")
+		if !dd_ok || !make_directory_all(down_dir) do return false
+		down_bundle := format.to_string("formula-0.1.0-{}", host_plat, allocator = alloc)
+		down_arc := format.to_string("{}/{}.{}", down_dir, down_bundle, arc_ext, allocator = alloc)
+		if !upgrade_test_write_archive(arena, down_arc, down_bundle, fake_bin_bytes, "// downgrade\n", "") {
+			write_stderr("formulatool: upgrade_self_test failed to write downgrade archive\n")
+			return false
+		}
+		dsign_args := [8]string{"sign", down_arc, "--version", "0.1.0", "--platform", host_plat, "--key-file", key_path}
+		ds_res, ds_err := run_capture_err(arena, host_bin, dsign_args[:])
+		if ds_err != .None || ds_res.exit_code != 0 {
+			upgrade_test_report_subprocess_failure("sign downgrade archive", down_arc, ds_res, ds_err)
+			return false
+		}
+		down_args := [8]string{"upgrade", "--force", "--from-file", down_arc, "--install-folder", install_dir, "--public-key", pub_path}
+		down_res, dr_ok := run_capture(arena, compiler_bin, down_args[:])
+		if !dr_ok || down_res.exit_code == 0 || !upgrade_test_assert_no_ansi(down_res, "downgrade") ||
+		   !upgrade_test_assert_untouched(arena, install_dir, orig_sentinel, up_sentinel, stage_dir) {
+			write_stderr("formulatool: upgrade_self_test downgrade was not rejected\n")
+			return false
+		}
+	}
+
+	// 5e. Negative: Wrong platform (`windows-x64` on Linux / `linux-x64` on Windows).
+	{
+		sub_mark := memory.growing_arena_mark(arena)
+		defer memory.growing_arena_reset(arena, sub_mark)
+		wrong_plat_sig, wps_ok := join_path(arena, work_dir, "wrong_plat.minisig2")
+		if !wps_ok {
+			write_stderr("formulatool: upgrade_self_test cannot join wrong_plat.minisig2 path\n")
+			return false
+		}
+		wps_sign := [10]string{"sign", good_arc, "--version", "99.0.0", "--platform", other_plat, "--key-file", key_path, "--out", wrong_plat_sig}
+		wps_res, wps_err := run_capture_err(arena, host_bin, wps_sign[:])
+		if wps_err != .None || wps_res.exit_code != 0 {
+			upgrade_test_report_subprocess_failure("sign wrong platform", good_arc, wps_res, wps_err)
+			return false
+		}
+		wp_args := [9]string{"upgrade", "--from-file", good_arc, "--signature", wrong_plat_sig, "--install-folder", install_dir, "--public-key", pub_path}
+		wp_res, wp_ok := run_capture(arena, compiler_bin, wp_args[:])
+		if !wp_ok || wp_res.exit_code == 0 || !upgrade_test_assert_no_ansi(wp_res, "wrong platform") ||
+		   !upgrade_test_assert_untouched(arena, install_dir, orig_sentinel, up_sentinel, stage_dir) {
+			write_stderr("formulatool: upgrade_self_test wrong platform was not rejected\n")
+			return false
+		}
+	}
+
+	// 5f. Negative: Wrong signed `file:` field.
+	{
+		sub_mark := memory.growing_arena_mark(arena)
+		defer memory.growing_arena_reset(arena, sub_mark)
+		wrong_file_arc := format.to_string("{}/wrong-name.{}", work_dir, arc_ext, allocator = alloc)
+		if !copy_file_mode(good_arc, wrong_file_arc, false) do return false
+		wfa_sign := [8]string{"sign", wrong_file_arc, "--version", "99.0.0", "--platform", host_plat, "--key-file", key_path}
+		wfa_sres, wfa_err := run_capture_err(arena, host_bin, wfa_sign[:])
+		if wfa_err != .None || wfa_sres.exit_code != 0 {
+			upgrade_test_report_subprocess_failure("sign wrong-name archive", wrong_file_arc, wfa_sres, wfa_err)
+			return false
+		}
+		wfa_args := [7]string{"upgrade", "--from-file", wrong_file_arc, "--install-folder", install_dir, "--public-key", pub_path}
+		wfa_res, wfa_ok := run_capture(arena, compiler_bin, wfa_args[:])
+		if !wfa_ok || wfa_res.exit_code == 0 || !upgrade_test_assert_no_ansi(wfa_res, "wrong file") ||
+		   !upgrade_test_assert_untouched(arena, install_dir, orig_sentinel, up_sentinel, stage_dir) {
+			write_stderr("formulatool: upgrade_self_test wrong file: field was not rejected\n")
+			return false
+		}
+	}
+
+	// 5g. Negative: Path-traversal archive (`../escape.txt`).
+	{
+		sub_mark := memory.growing_arena_mark(arena)
+		defer memory.growing_arena_reset(arena, sub_mark)
+		trav_dir, td_ok := join_path(arena, work_dir, "traversal")
+		if !td_ok || !make_directory_all(trav_dir) do return false
+		trav_arc := format.to_string("{}/{}.{}", trav_dir, good_bundle, arc_ext, allocator = alloc)
+		if !upgrade_test_write_archive(arena, trav_arc, good_bundle, fake_bin_bytes, "// traversal\n", "../escape.txt") {
+			write_stderr("formulatool: upgrade_self_test failed to write traversal archive\n")
+			return false
+		}
+		tr_sign := [8]string{"sign", trav_arc, "--version", "99.0.0", "--platform", host_plat, "--key-file", key_path}
+		tr_sres, tr_err := run_capture_err(arena, host_bin, tr_sign[:])
+		if tr_err != .None || tr_sres.exit_code != 0 {
+			upgrade_test_report_subprocess_failure("sign traversal archive", trav_arc, tr_sres, tr_err)
+			return false
+		}
+		tr_args := [7]string{"upgrade", "--from-file", trav_arc, "--install-folder", install_dir, "--public-key", pub_path}
+		tr_res, tr_ok := run_capture(arena, compiler_bin, tr_args[:])
+		escaped_p, ep_ok := join_path(arena, work_dir, "escape.txt")
+		if !ep_ok || !tr_ok || tr_res.exit_code == 0 || os.exists(escaped_p) ||
+		   !upgrade_test_assert_no_ansi(tr_res, "path traversal") ||
+		   !upgrade_test_assert_untouched(arena, install_dir, orig_sentinel, up_sentinel, stage_dir) {
+			write_stderr("formulatool: upgrade_self_test path traversal archive was not rejected\n")
+			return false
+		}
+	}
+
+	// 6. Positive: Install verified `99.0.0` release via `formula upgrade --from-file`.
+	ok_args := [7]string{"upgrade", "--from-file", good_arc, "--install-folder", install_dir, "--public-key", pubkey_line}
+	ok_res, ok_ok := run_capture(arena, compiler_bin, ok_args[:])
+	ok_out := transmute(string)ok_res.stdout_bytes
+	// After an empty line, the last line links to the changelog of the installed version (scene 8 of recordings.md).
+	if !ok_ok || ok_res.exit_code != 0 || !upgrade_test_assert_no_ansi(ok_res, "positive upgrade") ||
+	   !strings.contains(ok_out, "Formula Upgrade") || !strings.contains(ok_out, "99.0.0") ||
+	   !strings.has_suffix(ok_out, " → 99.0.0\n\nWhat changed: https://formula.modus.systems/changelog#99.0.0\n") {
+		write_stderr("formulatool: upgrade_self_test positive upgrade failed\n")
+		write_stderr(ok_out)
+		write_stderr(transmute(string)ok_res.stderr_bytes)
+		return false
+	}
+	if os.exists(orig_sentinel) || !os.exists(up_sentinel) || os.exists(stage_dir) || os.exists(old_lib) {
+		write_stderr("formulatool: upgrade_self_test did not atomically swap library/ and clean staging\n")
+		return false
+	}
+	up_sent_raw, usr_ok := read_file_bytes(arena, up_sentinel)
+	if !usr_ok || transmute(string)up_sent_raw != "// upgraded to 99.0.0\n" {
+		write_stderr("formulatool: upgrade_self_test library/upgrade_sentinel.fm contents mismatch\n")
+		return false
+	}
+	ver_probe := [1]string{"--version"}
+	vp_res, vp_ok := run_capture(arena, inst_bin, ver_probe[:])
+	vp_out, vpn_err := strings.replace_all(transmute(string)vp_res.stdout_bytes, "\r\n", "\n", memory.growing_arena_allocator(arena))
+	if !vp_ok || vpn_err != .None || vp_res.exit_code != 0 || vp_out != "formula 99.0.0 by Froment Software\n" {
+		write_stderr("formulatool: upgrade_self_test upgraded binary did not report 99.0.0\n")
+		write_stderr(vp_out)
+		return false
+	}
+	return true
+}
