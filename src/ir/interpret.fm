@@ -311,15 +311,13 @@ interpret_prepare :: proc(interpreter: ^Interpreter, procedure: ^Interpret_Funct
 				return false
 			}
 		case .Global_Address:
-			// The data of a constant that holds no address, and a global whose initial value is such data or none; another
-			// constant is for sub-step 2.
+			// The data of a constant that holds no address, and a global; another constant is for sub-step 2.
 			symbol := function.operand_a[v]
 			if symbol == 0 || symbol >= interpreter.program.symbol_count do return false
 			s := &interpreter.program.symbols[symbol]
 			if s.kind == .Global {
+				// The initial value is written at the first use in a run, which gives up on a value that it cannot write.
 				if s.is_foreign do return false
-				initial := interpreter.program.files[s.file_index].ast.nodes[s.decl_node].b
-				if initial != parser.NO_NODE && !interpret_type_is_data(interpreter.program, s.type_id) do return false
 			} else if s.kind != .Const || !s.const_is_array || s.const_ct_id == 0 || !interpret_type_is_data(interpreter.program, s.type_id) {
 				return false
 			}
@@ -499,6 +497,13 @@ interpret_run_allocator :: proc(interpreter: ^Interpreter, arguments: []u64, ret
 	if !interpret_store(interpreter, return_buffer + 8, .Integer_64, u64(length)) do return false
 	return interpret_store(interpreter, return_buffer + 16, .Unsigned_8, u64(interpreter.allocator_errors[error]))
 }
+// The node of the initial value of the global `s`, as the lowering reads it (`lower_startup`): the third child of the
+// declaration of an `@(static)` local, the second of a global of a module.
+interpret_initial_value :: proc(program: ^checker.Program, s: ^checker.Symbol_Info) -> u32 {
+	declaration := program.files[s.file_index].ast.nodes[s.decl_node]
+	return declaration.c if s.is_static_local else declaration.b
+}
+
 // The address of the constant or the global `symbol` in the data of the run, made at its first use in the run: with the
 // value of the constant, or the initial value of the global as the interpreter of the AST evaluates it at its first use in
 // an evaluation (`checker.ct_get_or_init_global`). Each procedure of the run reads and writes the same bytes.
@@ -531,13 +536,13 @@ interpret_symbol_address :: proc(interpreter: ^Interpreter, symbol: u32) -> (add
 	} else {
 		ev := interpreter.evaluation
 		if !interpreter.owns_globals || ev == nil do return 0, false
-		declaration := program.files[s.file_index].ast.nodes[s.decl_node]
+		initial := interpret_initial_value(program, s)
 		// A global with no initial value is zero, as the bytes of the data are.
-		if declaration.b != parser.NO_NODE {
+		if initial != parser.NO_NODE {
 			scratch := ev^
-			value := checker.ct_eval_expr(&scratch, s.file_index, declaration.b, s.type_id)
+			value := checker.ct_eval_expr(&scratch, s.file_index, initial, s.type_id)
 			if scratch.had_error do return 0, false
-			if s.type_id != checker.TYPE_INVALID do value = checker.ct_coerce(&scratch, value, s.type_id, s.file_index, program.files[s.file_index].ast.nodes[declaration.b].token)
+			if s.type_id != checker.TYPE_INVALID do value = checker.ct_coerce(&scratch, value, s.type_id, s.file_index, program.files[s.file_index].ast.nodes[initial].token)
 			if scratch.had_error do return 0, false
 			ev.pool_count = scratch.pool_count
 			ev.steps = scratch.steps
@@ -1122,7 +1127,7 @@ interpret_type_is_data :: proc(program: ^checker.Program, type_id: checker.Type_
 interpret_scalar_of :: proc(program: ^checker.Program, type_id: checker.Type_Id, value: checker.Ct_Value) -> (bits: u64, ok: bool) {
 	t := &program.types[checker.type_unwrap_distinct(program, type_id)]
 	#partial switch t.kind {
-	case .Int, .Bool, .Enum:
+	case .Int, .Bool, .Enum, .Bit_Set, .Bit_Field:
 		if value.kind != .Int || t.size > 8 do return 0, false
 		return interpret_normalize(interpret_ir_kind(program, type_id), u64(value.int_val)), true
 	case .Float:
@@ -1156,10 +1161,53 @@ interpret_write_value :: proc(interpreter: ^Interpreter, address: u64, type_id: 
 			_ = memory.bytes_copy(([^]u8)(place)[:len(text)], transmute([]u8)text)
 		}
 		return interpret_store(interpreter, address, .Integer_64, data) && interpret_store(interpreter, address + 8, .Integer_64, u64(len(text)))
-	case .Int, .Bool, .Enum, .Float:
+	case .Int, .Bool, .Enum, .Float, .Bit_Set, .Bit_Field:
+		if t.size == 16 && t.kind != .Float {
+			if value.kind != .Int do return false
+			return interpret_store(interpreter, address, .Integer_64, u64(value.int_val)) && interpret_store(interpreter, address + 8, .Integer_64, value.int_hi)
+		}
 		bits, ok := interpret_scalar_of(program, type_id, value)
 		if !ok do return false
 		return interpret_store(interpreter, address, interpret_ir_kind(program, type_id), bits)
+	case .Slice:
+		// An aggregate of the elements; the other forms of a slice of the interpreter of the AST (a pointer into its pool,
+		// its bytes) give up.
+		if (value.kind == .Bytes || value.kind == .String) && checker.type_unwrap_distinct(program, t.element_type) == checker.TYPE_U8 {
+			bytes := u64(0)
+			if len(value.str_val) > 0 {
+				allocated := false
+				bytes, allocated = interpret_allocate(interpreter, u32(len(value.str_val)), 1, true)
+				if !allocated do return false
+				place, _ := interpret_host(interpreter, bytes, u32(len(value.str_val)))
+				_ = memory.bytes_copy(([^]u8)(place)[:len(value.str_val)], transmute([]u8)value.str_val)
+			}
+			return interpret_store(interpreter, address, .Integer_64, bytes) && interpret_store(interpreter, address + 8, .Integer_64, u64(len(value.str_val)))
+		}
+		if value.kind != .Aggregate || value.int_hi == checker.CT_POOL_BYTES_SLICE_TAG do return false
+		data := u64(0)
+		if value.elem_count > 0 {
+			element_size := program.types[checker.type_unwrap_distinct(program, t.element_type)].size
+			if u64(element_size) * u64(value.elem_count) > 1 << 32 do return false
+			allocated := false
+			data, allocated = interpret_allocate(interpreter, max(element_size * value.elem_count, 1), 16, true)
+			if !allocated do return false
+			for index in u32(0) ..< value.elem_count {
+				if !interpret_write_value(interpreter, data + u64(index) * u64(element_size), t.element_type, values[value.first_elem + index], values) do return false
+			}
+		}
+		return interpret_store(interpreter, address, .Integer_64, data) && interpret_store(interpreter, address + 8, .Integer_64, u64(value.elem_count))
+	case .Union:
+		if t.tag_size == 0 || t.tag_size > 8 do return false
+		if value.kind == .Int && value.int_val == 0 && !t.is_no_nil {
+			target, inside := interpret_host(interpreter, address, t.size)
+			if !inside do return false
+			memory.bytes_zero(([^]u8)(target)[:t.size])
+			return true
+		}
+		if value.kind != .Aggregate || value.elem_count != 1 || value.int_val < 1 || u64(value.int_val) > u64(t.field_count) do return false
+		variant := u64(value.int_val - 1)
+		if !interpret_write_value(interpreter, address, program.fields[t.first_field + u32(variant)].type_id, values[value.first_elem], values) do return false
+		return interpret_store(interpreter, address + u64(t.tag_offset), union_tag_ir_type(t.tag_size), variant if t.is_no_nil else variant + 1)
 	case .Proc:
 		// The interpreter of the AST holds a procedure as its symbol.
 		if value.kind != .Int do return false
@@ -1193,12 +1241,23 @@ interpret_write_value :: proc(interpreter: ^Interpreter, address: u64, type_id: 
 interpret_value_of :: proc(program: ^checker.Program, type_id: checker.Type_Id, bits: u64) -> (value: checker.Ct_Value, ok: bool) {
 	t := &program.types[checker.type_unwrap_distinct(program, type_id)]
 	#partial switch t.kind {
-	case .Int, .Bool, .Enum:
+	case .Int, .Bool, .Enum, .Bit_Set, .Bit_Field:
 		if t.size > 8 do return {}, false
 		return checker.Ct_Value{kind = .Int, type_id = type_id, int_val = i64(interpret_normalize(interpret_ir_kind(program, type_id), bits))}, true
 	case .Float:
 		number := f64(interpret_f32(bits)) if t.size == 4 else interpret_f64(bits)
 		return checker.Ct_Value{kind = .Float, type_id = type_id, float_val = number}, true
+	case .Proc:
+		// The interpreter of the AST holds a procedure as its symbol.
+		if bits == 0 do return checker.Ct_Value{kind = .Int, type_id = type_id}, true
+		if bits < INTERPRET_PROCEDURE_BASE || (bits - INTERPRET_PROCEDURE_BASE) % 16 != 0 do return {}, false
+		symbol := (bits - INTERPRET_PROCEDURE_BASE) / 16
+		if symbol >= u64(program.symbol_count) || program.symbols[symbol].kind != .Proc do return {}, false
+		return checker.Ct_Value{kind = .Int, type_id = type_id, int_val = i64(symbol)}, true
+	case .Pointer, .Rawptr, .Cstring:
+		// Nil only: an address of the run is no cell of the pool of the interpreter of the AST.
+		if bits != 0 do return {}, false
+		return checker.Ct_Value{kind = .Int, type_id = type_id}, true
 	}
 	return {}, false
 }
@@ -1208,10 +1267,55 @@ interpret_read_value :: proc(interpreter: ^Interpreter, ev: ^checker.Ct_Eval, ad
 	program := interpreter.program
 	t := &program.types[checker.type_unwrap_distinct(program, type_id)]
 	#partial switch t.kind {
-	case .Int, .Bool, .Enum, .Float:
+	case .Int, .Bool, .Enum, .Float, .Bit_Set, .Bit_Field, .Proc, .Pointer, .Rawptr, .Cstring:
+		if t.size == 16 && t.kind != .Float {
+			low, low_ok := interpret_load(interpreter, address, .Integer_64)
+			high, high_ok := interpret_load(interpreter, address + 8, .Integer_64)
+			if !low_ok || !high_ok do return {}, false
+			return checker.Ct_Value{kind = .Int, type_id = type_id, int_val = i64(low), int_hi = high}, true
+		}
 		bits, loaded := interpret_load(interpreter, address, interpret_ir_kind(program, type_id))
 		if !loaded do return {}, false
 		return interpret_value_of(program, type_id, bits)
+	case .Slice:
+		// The elements, which the interpreter of the AST holds as an aggregate of the slice.
+		data, data_ok := interpret_load(interpreter, address, .Integer_64)
+		length, length_ok := interpret_load(interpreter, address + 8, .Integer_64)
+		if !data_ok || !length_ok || length > 1 << 24 do return {}, false
+		// A slice of bytes is its bytes, as the interpreter of the AST holds it.
+		if checker.type_unwrap_distinct(program, t.element_type) == checker.TYPE_U8 {
+			if length == 0 do return checker.Ct_Value{kind = .Bytes, type_id = type_id}, true
+			place, inside := interpret_host(interpreter, data, u32(length))
+			if !inside do return {}, false
+			copy, copy_ok := memory.arena_allocate_bytes_uninitialized(program.arena, int(length), 1)
+			if !copy_ok do return {}, false
+			_ = memory.bytes_copy(copy, ([^]u8)(place)[:length])
+			return checker.Ct_Value{kind = .Bytes, type_id = type_id, str_val = string(copy)}, true
+		}
+		if length == 0 do return checker.Ct_Value{kind = .Aggregate, type_id = type_id}, true
+		element_size := u64(program.types[checker.type_unwrap_distinct(program, t.element_type)].size)
+		first := checker.ct_pool_alloc(ev, u32(length), ev.run_file, ev.run_token)
+		if ev.had_error do return {}, false
+		for index in u64(0) ..< length {
+			element, element_ok := interpret_read_value(interpreter, ev, data + index * element_size, t.element_type)
+			if !element_ok do return {}, false
+			ev.pool[first + u32(index)] = element
+		}
+		return checker.Ct_Value{kind = .Aggregate, type_id = type_id, first_elem = first, elem_count = u32(length)}, true
+	case .Union:
+		// Nil, or the value of its variant with the number of the variant plus 1 (`checker.ct_bytes_to_value`).
+		if t.tag_size == 0 || t.tag_size > 8 do return {}, false
+		tag, tag_ok := interpret_load(interpreter, address + u64(t.tag_offset), union_tag_ir_type(t.tag_size))
+		if !tag_ok do return {}, false
+		if !t.is_no_nil && tag == 0 do return checker.Ct_Value{kind = .Int, type_id = type_id}, true
+		variant := tag if t.is_no_nil else tag - 1
+		if variant >= u64(t.field_count) do return {}, false
+		slot := checker.ct_pool_alloc(ev, 1, ev.run_file, ev.run_token)
+		if ev.had_error do return {}, false
+		payload, payload_ok := interpret_read_value(interpreter, ev, address, program.fields[t.first_field + u32(variant)].type_id)
+		if !payload_ok do return {}, false
+		ev.pool[slot] = payload
+		return checker.Ct_Value{kind = .Aggregate, type_id = type_id, first_elem = slot, elem_count = 1, int_val = i64(variant + 1)}, true
 	case .String:
 		data, data_ok := interpret_load(interpreter, address, .Integer_64)
 		length, length_ok := interpret_load(interpreter, address + 8, .Integer_64)
