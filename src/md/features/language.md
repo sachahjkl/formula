@@ -284,7 +284,7 @@ These rules are fixed, so a program has no undefined behaviour from arithmetic:
 ## Errors
 
 - **An error is a value.** A procedure that can fail returns an error value as its last result: an enumeration with `None = 0`, or a union. `or_return` returns the error to the caller; `or_else` gives a default.
-- **No exception, no unwinding.** A program that cannot go on calls the assertion handler of its context, or traps.
+- **No exception, no unwinding.** A program that cannot go on calls the assertion handler of its context, or traps. On Linux and Windows a program with no handler of its own writes the failure to the standard error, then traps ([context.md](context.md), "The handler of the system"; [diagnostics.md](diagnostics.md), "A failed check of a program").
 - **The type `!`** is the result of a procedure that never returns.
 
 ## Memory and data orientation
