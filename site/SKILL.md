@@ -5,7 +5,7 @@ description: Write, check, compile, test, and build programs in the Formula prog
 
 # Formula Programming Language
 
-Formula is a low-level, data-oriented systems programming language with explicit memory, a read-only `context`, `#run` compile-time execution, typed `@(...)` notes, hygienic `#expand` macros with `Scope`, data-driven calling conventions (`std:sys/abi`), and programmable build workspaces. The primary compiler lives in `src/` in pure Formula and reaches cryptographic self-hosting fixed points (`stage2 == stage3` in debug and `stage3_release == stage4_release` in `--release`).
+Formula is a low-level, data-oriented systems programming language with explicit memory, a read-only `context`, `#run` compile-time execution, typed `@(...)` notes, hygienic `#expand` macros with `Scope`, data-driven calling conventions (`std:sys/abi`), and programmable build workspaces. The primary compiler lives in `src/` in pure Formula and reaches cryptographic self-hosting fixed points (`debug-1 == debug-2` -> `build/formula-debug` and `release-1 == release-2` -> `build/formula`).
 
 ## Quick Start
 
@@ -73,8 +73,8 @@ The commands `tokens` (token spans as JSON), `code` (machine code in hexadecimal
 Compiled from `tools/formulatool/`. `--help` lists each command, `<command> --help` its flags, and `--root <folder>` names the repository (`.` by default):
 
 - `check`: Validate `CHANGELOG.md`, `changelog.d/` fragments, `ROADMAP.md`, `library/` `Allocator` API rules (`stdlib_api_check`), and repository hygiene (`repo_hygiene_check`).
-- `build [--release]`: Bootstrap the zero-C seed and pure-Formula fixed points (`stage1`, `stage2 == stage3`, `stage3_release == stage4_release`).
-- `test [--release]`: Run all `tests/*.fm` and `tests/language/*.fm` files, examples, self-hosting fixed points, `self_tool`, docs, and static site verification on self-hosted `stage3_release`.
+- `build [--release]`: Bootstrap the zero-C seed and pure-Formula fixed points (`build/formula-debug` and `build/formula`).
+- `test [--release]`: Run all `tests/*.fm` and `tests/language/*.fm` files, examples, self-hosting fixed points, `self_tool`, docs, and static site verification on self-hosted `build/formula`.
 - `package`: Build the release binary, stage portable `.tar.gz`/`.zip` archives with `library/`, `src/` and `examples/`, and run an extracted smoke test.
 - `selfhost-test`: Verify the 3-stage + release + PE32+ + Modus v9 + `formulatool_stage2` bootstrap chain.
 - `modus-tests`: Run freestanding Modus `@(test)` suites.

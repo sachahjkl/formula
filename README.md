@@ -50,7 +50,7 @@ Formula combines Odin-style data-oriented syntax with a Jai-style implicit conte
 - **Polymorphism and overloading**: parametric types and procedures (`$T`, `$T/interface S`, `where`), procedure groups (`proc{a, b}`), default arguments, named arguments, and multi-return values with `or_return`, `or_else`, `or_break`, and `or_continue`.
 - **Systems control and calling conventions**: `^volatile T`, `Atomic(T)`, `i128`/`u128`, saturating (`+|`, `-|`, `*|`) and checked (`+?`, `-?`, `*?`) integer operators, `#secure` secret wiping, `#simd` vectors, `--no-simd`, inline `#asm(...)` procedures, C variadic `#c_vararg` / `...`, and data-driven `proc #abi(Descriptor)` calling conventions (`std:sys/abi`).
 - **Direct native x86-64 compiler (no LLVM, no external linker)**: emits static and dynamic Linux ELF64, relocatable `ET_REL` `.o`, Windows PE32+ (`.exe`), relocatable Windows COFF (`.obj`), UEFI applications (`.efi`), and Modus v9 `.module` binaries directly from Formula code.
-- **Self-hosted and deterministic**: [`src/`](src/) is the complete Formula compiler written in pure Formula. It passes all `tests/*.fm` suites in debug and `--release` and reaches cryptographic byte-for-byte fixed points (`stage2 == stage3` in debug and `stage3_release == stage4_release` in `--release`).
+- **Self-hosted and deterministic**: [`src/`](src/) is the complete Formula compiler written in pure Formula. It passes all `tests/*.fm` suites in debug and `--release` and reaches cryptographic byte-for-byte fixed points (`debug-1 == debug-2` -> `build/formula-debug` and `release-1 == release-2` -> `build/formula`).
 
 ## Compiler Architecture
 
@@ -62,8 +62,8 @@ Formula combines Odin-style data-oriented syntax with a Jai-style implicit conte
   - `src/codegen/` — x86-64 instruction selection of the IR (one code generator for debug and `--release`), inline `#asm(...)` assembler, and ELF64 / PE32+ / COFF / Modus v9 `.module` / WebAssembly emitters
   - `src/driver/` — CLI (`build`, `check`, `code`, `run`, `test`, `docs`, `tokens`, `measure`, `ir`, `version`)
   - `src/md/` — Design intent and architectural decisions ([src/md/README.md](src/md/README.md))
-- **[`bootstrap/seed/`](bootstrap/seed/) — Zero-C Trusting-Trust Bootstrap Seed**:
-  - 7-stage plain-text seed chain (`hex0 -> hex2 -> m0 -> fm0 -> fm1 -> fm2 -> stage1`) for Linux x86-64 (ELF64) and Windows x86-64 (PE32+) with zero C compiler, assembler, or linker dependencies.
+- **[`bootstrap/`](bootstrap/) — Zero-C Trusting-Trust Bootstrap**:
+  - Plain-text seed chain (`hex0 -> hex2 -> m0 -> proto -> bridge -> seed -> bootstrap`) for Linux x86-64 (ELF64) and Windows x86-64 (PE32+) with zero C compiler, assembler, or linker dependencies.
 
 ## Measured Performance
 
@@ -118,38 +118,36 @@ nix build .#default
 ./result/bin/formula test tests
 ```
 
-To cold-start from the zero-C Trusting-Trust seed (`bootstrap/seed/`), bootstrap the pure-Formula compiler (`src/`) to verified debug and release fixed points, and run the full `formulatool` test suite:
+To cold-start from the zero-C Trusting-Trust bootstrap (`bootstrap/`), build `build/formula`, `build/formula-debug`, and `build/formulatool`, and verify the debug and release fixed points:
 
 ### Linux (Zero Installed Compilers Required)
 
 ```sh
-mkdir -p build/selfhost
-# 1. Zero-C seed chain (hex0 -> hex2 -> m0 -> fm0 -> fm1 -> fm2 -> stage1)
-sh bootstrap/seed/linux/bootstrap.sh build/selfhost
+# 1. Zero-C bootstrap chain (hex0 -> hex2 -> m0 -> proto -> bridge -> seed -> bootstrap)
+sh bootstrap/linux/bootstrap.sh
 
-# 2. Bootstrap the pure-Formula compiler (`src/`) to debug and release fixed points
-./build/selfhost/stage1 --threads 1 build src/driver -o build/selfhost/stage2
-./build/selfhost/stage2 build src/driver -o build/selfhost/stage3
-cmp build/selfhost/stage2 build/selfhost/stage3
-./build/selfhost/stage2 build src/driver -o build/selfhost/stage3_release --release
-./build/selfhost/stage3_release build src/driver -o build/selfhost/stage4_release --release
-cmp build/selfhost/stage3_release build/selfhost/stage4_release
+# 2. Build the compiler (debug and release) and project tool
+./build/bootstrap/stages/bootstrap --threads 1 build src/driver -o build/formula-debug
+./build/formula-debug build src/driver -o build/formula --release
+./build/formula build tools/formulatool/build.fm --release --out build
 
-# 3. Build the project tool and run the complete verification suite
-./build/selfhost/stage3_release build tools/formulatool/build.fm --release --out build
+# 3. Verify debug & release fixed points and run the full test suite
+./build/formulatool build
 ./build/formulatool test
 ```
 
 ### Windows (Stock PowerShell — Zero Installed Build Tools)
 
 ```powershell
-New-Item -ItemType Directory -Force -Path build\selfhost | Out-Null
-powershell -ExecutionPolicy Bypass -File bootstrap\seed\windows\bootstrap.ps1 build\selfhost
-.\build\selfhost\stage1.exe --threads 1 build src\driver -o build\selfhost\stage2.exe
-.\build\selfhost\stage2.exe build src\driver -o build\selfhost\stage3_release.exe --release
-.\build\selfhost\stage3_release.exe build tools\formulatool\build.fm --release --out build
+powershell -ExecutionPolicy Bypass -File bootstrap\windows\bootstrap.ps1
+.\build\bootstrap\stages\bootstrap.exe --threads 1 build src\driver -o build\formula-debug.exe
+.\build\formula-debug.exe build src\driver -o build\formula.exe --release
+.\build\formula.exe build tools\formulatool\build.fm --release --out build
+.\build\formulatool.exe build
 .\build\formulatool.exe test
 ```
+
+After `formulatool build`, the verified binaries live at the root of `build/` (`build/formula`, `build/formula-debug`, `build/formulatool`), while seed and fixed-point intermediates stay under `build/bootstrap/`.
 
 ## Ecosystem
 
