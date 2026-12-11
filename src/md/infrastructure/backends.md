@@ -468,6 +468,7 @@ Decided on 2026-12-11 (night mode).
 - **A workspace for arm64 is an error** (`compile_image`): it has no code to run, so a `#run` that compiles one fails with ``the instruction selection of `arm64` is not implemented, so a workspace has no code``. The image of an executable or of an object stops after its procedures, as no code exists to place.
 - **The verifier fits amd64 too.** On 2026-12-11 it ran after each allocation of amd64 over `src/driver` and each file of `tests/` and `tests/language`, in debug and release, and found no fault. It does not run there: the tests run the programs.
 - **The test of the verifier** (`tests/allocation_verify.fm`) builds a function of IR, allocates it for arm64 and checks that the verifier accepts it. Then it gives one value the register of another live value, a value across a call a register that the call destroys, and a value a register of the other class, and checks that the verifier names each fault.
+
 ## Steps
 Each step is one commit, with the tests of both modes and the fixed points. Steps 3 to 5 change no byte of the x86-64 output: the same `stage3`, the same fixed points, the same test binaries. Compile time stays within the noise of [speed_budget.md](speed_budget.md).
 
