@@ -51,6 +51,10 @@ The crash fuzzer stays in each case. It mutates the generated program or a file 
 - **A second finding of one program** starts its reduction from the reduced case of the first, when that case shows it too. The three findings of seed 20 (`#run`, x86-64-v3 and v4 against debug) had one cause, and the second and third reductions took 96 tries instead of 1,160.
 - **The record.** `build/fuzz/findings/<seed>-<class>[-mutant]/` holds `case.fm`, `reduced.fm` and `README.md`, with the seed, the command that replays the case (`fuzz --seed S --count 1`), and the commands that show it. A run starts with an empty folder, and ends with `formulatool: fuzz found N faults of the compiler` and the code 1 when it found one.
 - **Replay.** A seed gives one program, one mutant and one choice of builds on a host, so `--seed S --count N` replays a run. `--seconds` is read between cases, so a run passes it by its last case and that case's reductions.
+## CI
+
+The job `fuzz` of `.github/workflows/ci.yml` runs on Linux for `--seconds 240`, in the dev shell `.#fuzz`, which adds Wine, so the Windows output of each program runs too. Its first seed is `run_number * 1,000,000`: each run of CI explores new programs, and a run never reaches the seeds of the next one. On a finding it fails and uploads `build/fuzz/findings` as the artifact `fuzz-findings`. The job `fuzz-windows` runs the same command for 240 s on the Windows runner, from `run_number * 1,000,000 + 500,000`, with the compiler built for Windows and run there: a fault of the host shows there only, as the start module of 61ea1b4 did. The budget: on 2026-12-10 the job `linux` took 4 min 15 s and the job `windows` 6 min, and the bootstrap 25 s on Linux and 12 s on Windows; a fuzz job of 240 s ends before the job `windows`, so CI takes no longer when it finds nothing. A finding makes it longer by its reductions, about 90 s each on the machine of the owner and at most 300 s.
+
 ## Measures
 
 On the machine of the owner (16 threads, avx512f), with stage3_release:
