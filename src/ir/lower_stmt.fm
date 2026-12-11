@@ -258,30 +258,142 @@ lower_pop_defers_down_to :: proc(lower: ^Lowerer, min_depth: u32) #no_bounds_che
 	}
 }
 
-lower_emit_defers_down_to :: proc(lower: ^Lowerer, min_depth: u32, pop_them: bool) #no_bounds_check {
+Defer_Error_Mode :: enum u8 {
+	No_Error = 0,
+	Always_Error,
+	Dynamic,
+}
+
+Defer_Error_State :: struct {
+	mode:     Defer_Error_Mode,
+	is_error: Value_Id,
+}
+
+lower_has_defer_on_error :: proc(lower: ^Lowerer, min_depth: u32) -> bool #no_bounds_check {
+	index := int(lower.defers.count) - 1
+	for index >= 0 && lower.defers.items[index].scope_depth >= min_depth {
+		if lower.defers.items[index].on_error do return true
+		index -= 1
+	}
+	return false
+}
+
+// Determines whether an evaluated `return` produces an error for `defer on_error`. Constant error/success returns
+// resolve statically with zero runtime branch; dynamic returns compute a single `Unsigned_8` predicate before defers run.
+lower_return_error_state :: proc(lower: ^Lowerer, values: u32, target: Lower_Return_Target, scalar: Value_Id) -> Defer_Error_State #no_bounds_check {
+	p := lower.program
+	f := &p.files[lower.file_index]
+	procedure := &p.types[target.proc_type]
+	if procedure.return_count == 0 do return Defer_Error_State{mode = .No_Error}
+	last_return_type := p.fields[procedure.first_return + procedure.return_count - 1].type_id
+	if !checker.defer_on_error_type_allowed(p, last_return_type) do return Defer_Error_State{mode = .No_Error}
+	unwrapped := checker.type_unwrap_distinct(p, last_return_type)
+	info := &p.types[unwrapped]
+	is_bool := info.kind == .Bool || info.kind == .Untyped_Bool
+
+	if procedure.return_count == 1 && target.destination == NO_VALUE {
+		if scalar == NO_VALUE do return Defer_Error_State{mode = .No_Error}
+		if lower.function.ops[scalar] == .Constant {
+			const_value := lower.function.constants[scalar]
+			is_err := (const_value == 0) if is_bool else (const_value != 0)
+			return Defer_Error_State{mode = .Always_Error if is_err else .No_Error}
+		}
+		zero := ir_constant_new(lower.function, ir_value_type(lower.function, scalar), 0)
+		predicate := lower_binary(lower, .Equal if is_bool else .Not_Equal, .Unsigned_8, scalar, zero)
+		return Defer_Error_State{mode = .Dynamic, is_error = predicate}
+	}
+
+	if values != parser.NO_NODE {
+		expression_count := u32(0)
+		last_expression := parser.NO_NODE
+		for current := values; current != parser.NO_NODE; current = f.ast.nodes[current].next {
+			expression_count += 1
+			last_expression = current
+		}
+		if expression_count == procedure.return_count && last_expression != parser.NO_NODE {
+			last_node := f.ast.nodes[last_expression]
+			if last_node.kind == .Expr_Bool {
+				is_true := f.ast.tokens[last_node.token].kind == .Keyword_True
+				return Defer_Error_State{mode = .No_Error if is_true else .Always_Error}
+			}
+			if last_node.kind == .Expr_Nil {
+				return Defer_Error_State{mode = .No_Error}
+			}
+			if last_node.kind == .Expr_Selector && info.kind == .Enum {
+				is_enum_literal := last_node.a == parser.NO_NODE
+				if !is_enum_literal && f.ast.nodes[last_node.a].kind == .Expr_Ident {
+					base_symbol := f.node_symbols[last_node.a]
+					is_enum_literal = base_symbol > 0 && base_symbol < checker.LOCAL_SYMBOL_BASE && p.symbols[base_symbol].kind == .Type
+				}
+				if is_enum_literal {
+					member_value, found := checker.lookup_enum_member(p, unwrapped, checker.node_tok_text(p, lower.file_index, last_node.token))
+					if found {
+						return Defer_Error_State{mode = .Always_Error if member_value != 0 else .No_Error}
+					}
+				}
+			}
+		}
+	}
+
+	last_address := target.destination
+	if procedure.return_count > 1 {
+		tuple_info := &p.types[procedure.return_type]
+		last_offset := p.fields[tuple_info.first_field + procedure.return_count - 1].offset
+		last_address = lower_add_offset(lower, target.destination, i64(last_offset))
+	}
+	predicate := lower_failure_is_error(lower, last_address, last_return_type)
+	return Defer_Error_State{mode = .Dynamic, is_error = predicate}
+}
+
+lower_emit_single_defer :: proc(lower: ^Lowerer, entry: Lower_Defer, defer_count_before: u32) #no_bounds_check {
+	lower.defers.count = defer_count_before
+	saved_file := lower.file_index
+	lower.file_index = entry.file_index
+	lower.scope_depth += 1
+	lower_stmt(lower, entry.stmt_node)
+	if !lower.failed && !lower_block_terminated(lower, lower.current_block) {
+		lower_emit_defers_down_to(lower, lower.scope_depth, true)
+	} else {
+		lower_pop_defers_down_to(lower, lower.scope_depth)
+	}
+	lower.scope_depth -= 1
+	lower.file_index = saved_file
+}
+
+lower_emit_defers_down_to :: proc(lower: ^Lowerer, min_depth: u32, pop_them: bool, error_state: Defer_Error_State = Defer_Error_State{}) #no_bounds_check {
 	saved_count := lower.defers.count
-	i := int(saved_count) - 1
-	for i >= 0 && lower.defers.items[i].scope_depth >= min_depth {
+	index := int(saved_count) - 1
+	for index >= 0 && lower.defers.items[index].scope_depth >= min_depth {
 		if lower.failed || lower_block_terminated(lower, lower.current_block) do break
-		ent := lower.defers.items[i]
-		if ent.restores_context {
-			lower_context_set(lower, ent.old_context)
-			i -= 1
+		entry := lower.defers.items[index]
+		if entry.restores_context {
+			lower_context_set(lower, entry.old_context)
+			index -= 1
 			continue
 		}
-		lower.defers.count = u32(i)
-		saved_fi := lower.file_index
-		lower.file_index = ent.file_index
-		lower.scope_depth += 1
-		lower_stmt(lower, ent.stmt_node)
-		if !lower.failed && !lower_block_terminated(lower, lower.current_block) {
-			lower_emit_defers_down_to(lower, lower.scope_depth, true)
-		} else {
-			lower_pop_defers_down_to(lower, lower.scope_depth)
+		if entry.on_error {
+			if error_state.mode == .No_Error {
+				index -= 1
+				continue
+			}
+			if error_state.mode == .Dynamic {
+				run_block := lower_block_new(lower)
+				skip_block := lower_block_new(lower)
+				lower_emit_branch(lower, error_state.is_error, run_block, skip_block)
+				lower_seal_block(lower, run_block)
+				lower.current_block = run_block
+				lower_emit_single_defer(lower, entry, u32(index))
+				if !lower.failed && !lower_block_terminated(lower, lower.current_block) {
+					lower_emit_jump(lower, skip_block)
+				}
+				lower_seal_block(lower, skip_block)
+				lower.current_block = skip_block
+				index -= 1
+				continue
+			}
 		}
-		lower.scope_depth -= 1
-		lower.file_index = saved_fi
-		i -= 1
+		lower_emit_single_defer(lower, entry, u32(index))
+		index -= 1
 	}
 	lower.defers.count = saved_count
 	if pop_them {
@@ -473,7 +585,12 @@ lower_stmt :: proc(lower: ^Lowerer, node: u32) #no_bounds_check {
 		lower.scope_depth -= 1
 
 	case .Stmt_Defer:
-		_ = lower_push(lower, &lower.defers, Lower_Defer{file_index = lower.file_index, stmt_node = n.a, scope_depth = lower.scope_depth})
+		_ = lower_push(lower, &lower.defers, Lower_Defer{
+			file_index  = lower.file_index,
+			stmt_node   = n.a,
+			scope_depth = lower.scope_depth,
+			on_error    = (n.flags & parser.NODE_FLAG_DEFER_ON_ERROR) != 0,
+		})
 
 	case .Stmt_Const_Decl, .Decl_Struct, .Decl_Enum, .Decl_Union, .Decl_Bit_Field, .Decl_Distinct, .Decl_Assert, .Stmt_Using:
 		// A constant, a local type, a `#assert` and `using` act in the checker: they emit no code. The checker resolves
@@ -1363,11 +1480,16 @@ lower_stmt :: proc(lower: ^Lowerer, node: u32) #no_bounds_check {
 			// A copy: the expression can push frames, and the stack then moves.
 			frame := lower.expand_frames.items[lower.expand_frames.count - 1]
 			target := Lower_Return_Target{proc_type = frame.proc_type, destination = frame.ret_slot, scalar_in_slot = frame.is_scalar_ret, first_named = frame.first_named_ret - lower.first_local}
-			if _, ok := lower_return_results(lower, n.a, target); !ok {
+			result, ok := lower_return_results(lower, n.a, target)
+			if !ok {
 				if !lower.failed do lower_reject(lower, node)
 				return
 			}
-			lower_emit_defers_down_to(lower, frame.entry_scope_depth + 1, false)
+			error_state := Defer_Error_State{mode = .No_Error}
+			if lower_has_defer_on_error(lower, frame.entry_scope_depth + 1) {
+				error_state = lower_return_error_state(lower, n.a, target, result)
+			}
+			lower_emit_defers_down_to(lower, frame.entry_scope_depth + 1, false, error_state)
 			if !lower.failed && !lower_block_terminated(lower, lower.current_block) {
 				lower_emit_jump(lower, frame.exit_block)
 			}
@@ -1407,7 +1529,11 @@ lower_stmt :: proc(lower: ^Lowerer, node: u32) #no_bounds_check {
 		}
 		// A `defer` reads the named results, so the values of `return values` reach them first.
 		if n.a != parser.NO_NODE do lower_sync_named_returns_before_defer(lower, result)
-		lower_emit_defers_down_to(lower, 0, false)
+		error_state := Defer_Error_State{mode = .No_Error}
+		if lower_has_defer_on_error(lower, 0) {
+			error_state = lower_return_error_state(lower, n.a, target, result)
+		}
+		lower_emit_defers_down_to(lower, 0, false, error_state)
 		if lower.failed || lower_block_terminated(lower, lower.current_block) do return
 		v := lower_emit(lower, .Return, .Void)
 		lower.function.operand_a[v] = u32(result)
