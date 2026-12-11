@@ -1,0 +1,3 @@
+type: Changed
+
+**Reduced `Tls_Stream` memory footprint by 77% and added reusable `openssl.Context`.** Moved the 64 KiB client handshake reassembly buffer to a temporary handshake scratch buffer freed once connected (`Client_State` 68 KiB to 4.6 KiB), overlapped client/server/external state with `#raw_union`, switched application record decryption to in-place inside `rx_wire`, and chunked outgoing writes to 4 KiB (`Tls_Stream` 125 KiB to 28 KiB). Added `openssl.Context` (`context_init`, `context_destroy`, `connect_with_context`, `backend_with_context`) so OpenSSL loads `libssl` and OS CA roots once across connections.

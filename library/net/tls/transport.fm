@@ -1,12 +1,19 @@
 #module tls
 
 // Thin Layer 3 `std:net/socket` TCP transport wrapper over the freestanding
-// TLS 1.3 state machines (`Client_State` and `Server_State`). Owns all record
-// staging buffers inside caller-allocated `Tls_Stream` so individual procedure
-// stack frames remain tiny on both Linux and Windows.
+// TLS 1.3 / TLS 1.2 state machines (`Client_State` and `Server_State`) and
+// optional pluggable external backends (`External_Backend`).
+//
+// Memory-optimized layout (~28 KiB per connection):
+// - `client`, `server`, and `external_storage` overlap via `#raw_union`.
+// - Application records decrypt in-place inside `rx_wire` (no separate `rx_plain`).
+// - Outgoing application writes chunk into 4 KiB records (`TX_CHUNK_SIZE`).
+// - The 64 KiB handshake reassembly buffer is attached only during the handshake
+//   and released immediately once connected.
 
 #import "std:crypto"
 #import "std:crypto/ed25519"
+#import "std:memory"
 #import "std:net/socket"
 #import "std:temporal"
 
@@ -16,8 +23,15 @@ Tls_Role :: enum u8 {
 	Server = 1,
 }
 
+// Maximum plaintext bytes sealed per outgoing TLS record in `tls_write`.
+TX_CHUNK_SIZE :: 4096
+
+// Outgoing staging wire buffer size (holds a 4 KiB record or a full server handshake flight).
+TX_WIRE_BUFFER_SIZE :: TX_CHUNK_SIZE + 512
+
 // Procedure signature for an external TLS backend connect hook (such as `std:net/tls/openssl`).
 External_Connect_Proc :: #type proc(
+	user_data:       rawptr,
 	stream:          ^Tls_Stream,
 	tcp:             socket.Tcp_Stream,
 	server_name:     string,
@@ -36,32 +50,36 @@ External_Write_Proc :: #type proc "contextless" (state: rawptr, data: []u8) -> (
 // Procedure signature for an external TLS backend close hook.
 External_Close_Proc :: #type proc "contextless" (state: rawptr)
 
-// Pluggable external TLS backend vtable (for example `openssl.backend()` from `std:net/tls/openssl`).
+// Pluggable external TLS backend vtable (for example `openssl.backend()` or
+// `openssl.backend_with_context(&ctx)` from `std:net/tls/openssl`).
 // The zero value selects Formula's built-in pure-Formula TLS 1.3 / TLS 1.2 engine.
 External_Backend :: struct {
-	connect: External_Connect_Proc,
-	read:    External_Read_Proc,
-	write:   External_Write_Proc,
-	close:   External_Close_Proc,
+	user_data: rawptr,
+	connect:   External_Connect_Proc,
+	read:      External_Read_Proc,
+	write:     External_Write_Proc,
+	close:     External_Close_Proc,
 }
 
-// Connected TLS 1.3 / TLS 1.2 stream wrapping a `socket.Tcp_Stream` and explicit record buffers.
+// Connected TLS 1.3 / TLS 1.2 stream wrapping a `socket.Tcp_Stream` and compact record buffers.
 // Pass by pointer (`^Tls_Stream`) and close with `tls_close` to scrub secrets.
 Tls_Stream :: struct {
 	tcp:              socket.Tcp_Stream,
 	role:             Tls_Role,
 	open:             bool,
-	client:           Client_State,
-	server:           Server_State,
+	using _endpoint:  struct #raw_union {
+		client:           Client_State,
+		server:           Server_State,
+		external_storage: [32]uintptr,
+	},
 	rx_wire:          [MAX_CIPHERTEXT_SIZE + RECORD_HEADER_SIZE]u8,
 	rx_wire_len:      int,
-	tx_wire:          [MAX_CIPHERTEXT_SIZE + RECORD_HEADER_SIZE]u8,
-	rx_plain:         [MAX_CIPHERTEXT_SIZE]u8,
 	rx_plain_offset:  int,
-	rx_plain_len:     int,
+	rx_plain_end:     int,
+	rx_record_end:    int,
+	tx_wire:          [TX_WIRE_BUFFER_SIZE]u8,
 	external_backend: External_Backend,
 	external_state:   rawptr,
-	external_storage: [32]uintptr,
 }
 
 @(private)
@@ -94,8 +112,10 @@ tls_stream_fill_one_record :: proc "contextless" (stream: ^Tls_Stream) -> (recor
 	}
 }
 
-// Performs a TLS 1.3 client handshake over an already-connected `socket.Tcp_Stream`
+// Performs a TLS 1.3 / TLS 1.2 client handshake over an already-connected `socket.Tcp_Stream`
 // and initializes `stream` for encrypted reads and writes.
+// Pass a 64 KiB `handshake_buffer` (`HANDSHAKE_BUFFER_CAPACITY`) for public certificate chains
+// larger than 2 KiB; it is detached automatically as soon as the handshake finishes.
 @(require_results)
 tls_connect :: proc "contextless" (
 	stream:                 ^Tls_Stream,
@@ -107,6 +127,7 @@ tls_connect :: proc "contextless" (
 	verify_hostname:        bool = false,
 	trust_store:            ^Trust_Store = nil,
 	current_unix_time:      i64 = 0,
+	handshake_buffer:       []u8 = nil,
 ) -> Tls_Error {
 	if stream == nil || !tcp.handle.open do return .Invalid_Argument
 	stream.tcp = tcp
@@ -114,11 +135,17 @@ tls_connect :: proc "contextless" (
 	stream.open = false
 	stream.rx_wire_len = 0
 	stream.rx_plain_offset = 0
-	stream.rx_plain_len = 0
+	stream.rx_plain_end = 0
+	stream.rx_record_end = 0
 	stream.external_state = nil
 	stream.external_backend = {}
 
 	client_init(&stream.client, entropy, server_name, preferred_cipher_suite, alpn, verify_hostname)
+	if len(handshake_buffer) > 0 {
+		client_set_handshake_buffer(&stream.client, handshake_buffer)
+	}
+	defer client_set_handshake_buffer(&stream.client, nil)
+
 	if trust_store != nil {
 		client_set_trust_roots(&stream.client, trust_store_certificates(trust_store), current_unix_time)
 	}
@@ -143,7 +170,7 @@ tls_connect :: proc "contextless" (
 			&stream.client,
 			stream.rx_wire[:rec_len],
 			stream.tx_wire[:],
-			stream.rx_plain[:],
+			stream.rx_wire[RECORD_HEADER_SIZE:rec_len],
 		)
 		tls_stream_consume_rx_wire(stream, rec_len)
 		if p_err != .None {
@@ -162,10 +189,11 @@ tls_connect :: proc "contextless" (
 	return .None
 }
 
-// Performs a verified TLS 1.3 client handshake over an already-connected `socket.Tcp_Stream`
-// using OS cryptographic randomness (`crypto.rand_bytes`), current UTC wall time
-// (`temporal.instant_now`), hostname/SAN verification, and full X.509 chain verification
-// against `trust_store`.
+// Performs a verified TLS 1.3 / TLS 1.2 client handshake over an already-connected
+// `socket.Tcp_Stream` using OS cryptographic randomness (`crypto.rand_bytes`), current
+// UTC wall time (`temporal.instant_now`), a temporary 64 KiB handshake reassembly buffer
+// (freed immediately on return), hostname/SAN verification, and full X.509 chain
+// verification against `trust_store`.
 @(require_results)
 tls_connect_verified :: proc(
 	stream:                 ^Tls_Stream,
@@ -174,8 +202,14 @@ tls_connect_verified :: proc(
 	trust_store:            ^Trust_Store,
 	alpn:                   string = "",
 	preferred_cipher_suite: Cipher_Suite = .Tls_Aes_128_Gcm_Sha256,
+	allocator:              Allocator = context.allocator,
+	location := #caller_location,
 ) -> Tls_Error {
 	if trust_store == nil do return .Invalid_Argument
+	hs_buf, alloc_err := memory.allocate_bytes(HANDSHAKE_BUFFER_CAPACITY, 8, allocator, location)
+	if alloc_err != .None do return .Out_Of_Memory
+	defer memory.free_slice(hs_buf, allocator, location)
+
 	entropy: [64]u8
 	defer {
 		#secure entropy = {}
@@ -192,6 +226,7 @@ tls_connect_verified :: proc(
 		true,
 		trust_store,
 		now_unix,
+		hs_buf,
 	)
 }
 
@@ -212,7 +247,8 @@ tls_accept :: proc "contextless" (
 	stream.open = false
 	stream.rx_wire_len = 0
 	stream.rx_plain_offset = 0
-	stream.rx_plain_len = 0
+	stream.rx_plain_end = 0
+	stream.rx_record_end = 0
 	stream.external_state = nil
 	stream.external_backend = {}
 
@@ -229,7 +265,7 @@ tls_accept :: proc "contextless" (
 			&stream.server,
 			stream.rx_wire[:rec_len],
 			stream.tx_wire[:],
-			stream.rx_plain[:],
+			stream.rx_wire[RECORD_HEADER_SIZE:rec_len],
 		)
 		tls_stream_consume_rx_wire(stream, rec_len)
 		if p_err != .None {
@@ -260,23 +296,25 @@ tls_read :: proc "contextless" (stream: ^Tls_Stream, buffer: []u8) -> (bytes_rea
 		return n, r_err
 	}
 
-	// Serve any already-decrypted plaintext left from a previous record.
-	if stream.rx_plain_offset < stream.rx_plain_len {
-		available := stream.rx_plain_len - stream.rx_plain_offset
+	// Serve any already-decrypted plaintext left in-place inside `rx_wire`.
+	if stream.rx_plain_offset < stream.rx_plain_end {
+		available := stream.rx_plain_end - stream.rx_plain_offset
 		take := len(buffer)
 		if available < take do take = available
 		for index in 0 ..< take {
-			buffer[index] = stream.rx_plain[stream.rx_plain_offset + index]
+			buffer[index] = stream.rx_wire[stream.rx_plain_offset + index]
 		}
 		stream.rx_plain_offset += take
-		if stream.rx_plain_offset >= stream.rx_plain_len {
+		if stream.rx_plain_offset >= stream.rx_plain_end {
+			tls_stream_consume_rx_wire(stream, stream.rx_record_end)
 			stream.rx_plain_offset = 0
-			stream.rx_plain_len = 0
+			stream.rx_plain_end = 0
+			stream.rx_record_end = 0
 		}
 		return take, .None
 	}
 
-	// Read and decrypt records until application data arrives or stream closes.
+	// Read and decrypt records in-place until application data arrives or stream closes.
 	for {
 		rec_len, fill_err := tls_stream_fill_one_record(stream)
 		if fill_err != .None {
@@ -291,47 +329,50 @@ tls_read :: proc "contextless" (stream: ^Tls_Stream, buffer: []u8) -> (bytes_rea
 				&stream.client,
 				stream.rx_wire[:rec_len],
 				stream.tx_wire[:],
-				stream.rx_plain[:],
+				stream.rx_wire[RECORD_HEADER_SIZE:rec_len],
 			)
 		} else {
 			res, p_err = server_process_record(
 				&stream.server,
 				stream.rx_wire[:rec_len],
 				stream.tx_wire[:],
-				stream.rx_plain[:],
+				stream.rx_wire[RECORD_HEADER_SIZE:rec_len],
 			)
 		}
-		tls_stream_consume_rx_wire(stream, rec_len)
 
 		if len(res.response) > 0 {
 			if socket.tcp_write_all(stream.tcp, res.response) != .None {
+				tls_stream_consume_rx_wire(stream, rec_len)
 				return 0, .Transport_Error
 			}
 		}
 		if p_err != .None {
+			tls_stream_consume_rx_wire(stream, rec_len)
 			if p_err == .Closed do stream.open = false
 			return 0, p_err
 		}
 		if res.content_type == .Application_Data && len(res.application_data) > 0 {
-			stream.rx_plain_len = len(res.application_data)
-			stream.rx_plain_offset = 0
+			plain_len := len(res.application_data)
 			take := len(buffer)
-			if stream.rx_plain_len < take do take = stream.rx_plain_len
+			if plain_len < take do take = plain_len
 			for index in 0 ..< take {
-				buffer[index] = stream.rx_plain[index]
+				buffer[index] = stream.rx_wire[RECORD_HEADER_SIZE + index]
 			}
-			stream.rx_plain_offset = take
-			if stream.rx_plain_offset >= stream.rx_plain_len {
-				stream.rx_plain_offset = 0
-				stream.rx_plain_len = 0
+			if take >= plain_len {
+				tls_stream_consume_rx_wire(stream, rec_len)
+			} else {
+				stream.rx_plain_offset = RECORD_HEADER_SIZE + take
+				stream.rx_plain_end = RECORD_HEADER_SIZE + plain_len
+				stream.rx_record_end = rec_len
 			}
 			return take, .None
 		}
+		tls_stream_consume_rx_wire(stream, rec_len)
 	}
 }
 
 // Encrypts and writes all bytes of `data` over `stream`, splitting into
-// `MAX_PLAINTEXT_SIZE` TLS 1.3 records when needed.
+// `TX_CHUNK_SIZE` (4 KiB) TLS records when needed.
 @(require_results)
 tls_write :: proc "contextless" (stream: ^Tls_Stream, data: []u8) -> (bytes_written: int, err: Tls_Error) {
 	if stream == nil || !stream.open do return 0, .Closed
@@ -343,7 +384,7 @@ tls_write :: proc "contextless" (stream: ^Tls_Stream, data: []u8) -> (bytes_writ
 	offset := 0
 	for offset < len(data) {
 		chunk_len := len(data) - offset
-		if chunk_len > MAX_PLAINTEXT_SIZE do chunk_len = MAX_PLAINTEXT_SIZE
+		if chunk_len > TX_CHUNK_SIZE do chunk_len = TX_CHUNK_SIZE
 		chunk := data[offset : offset + chunk_len]
 
 		record: []u8
@@ -389,14 +430,15 @@ tls_close :: proc "contextless" (stream: ^Tls_Stream) {
 	}
 	stream.open = false
 	socket.tcp_close(&stream.tcp)
-	client_wipe(&stream.client)
-	server_wipe(&stream.server)
-	crypto.wipe(stream.rx_plain[:])
+	if stream.role == .Client {
+		client_wipe(&stream.client)
+	} else {
+		server_wipe(&stream.server)
+	}
 	crypto.wipe(stream.tx_wire[:])
 	crypto.wipe(stream.rx_wire[:])
 	stream.rx_wire_len = 0
 	stream.rx_plain_offset = 0
-	stream.rx_plain_len = 0
-	stream.external_state = nil
-	stream.external_backend = {}
+	stream.rx_plain_end = 0
+	stream.rx_record_end = 0
 }
