@@ -24,7 +24,7 @@ RA_MAX_TRACKED_LOOPS      :: u32(64)
 RA_LOOP_WEIGHT_SHIFT      :: u32(4)
 RA_DENSITY_SCALE          :: u64(64)
 RA_MAX_SPILL_SLOTS        :: 256
-// The values of one procedure that the scan by density may split around a loop (`ra_split_evicted`).
+// The values of one procedure that the scan by density may split around a loop (`ra_split_try`).
 RA_MAX_SPLITS             :: 64
 
 // The registers that one procedure must give back, and what each call in it destroys and writes. The selector computes
@@ -446,6 +446,13 @@ ra_block_weight :: proc(cfg: ^ir.Ir_Cfg, cold_blocks: [^]u8, block: ir.Block_Id)
 	return ra_depth_weight(cfg.block_depths[block])
 }
 
+// The depth of the loops of `block` that the scan counts: 0 for a cold block.
+ra_hot_depth :: proc(cfg: ^ir.Ir_Cfg, cold_blocks: [^]u8, block: ir.Block_Id) -> u8 #no_bounds_check {
+	if cold_blocks[block] != 0 do return 0
+	depth := cfg.block_depths[block]
+	return u8(255) if depth > 255 else u8(depth)
+}
+
 // The depth of the outermost loop of `loops`, a mask of the tracked loops.
 ra_outermost_depth :: proc(cfg: ^ir.Ir_Cfg, loops: u64) -> u32 #no_bounds_check {
 	result := u32(0xFFFF_FFFF)
@@ -459,23 +466,74 @@ ra_outermost_depth :: proc(cfg: ^ir.Ir_Cfg, loops: u64) -> u32 #no_bounds_check 
 	return result
 }
 
-// The splits that `ra_split_evicted` made: the value, its store and its load.
-Ra_Splits :: struct {
-	value: [RA_MAX_SPLITS]ir.Value_Id,
-	store: [RA_MAX_SPLITS]ir.Value_Id,
-	load:  [RA_MAX_SPLITS]ir.Value_Id,
-	count: u32,
+// The outermost loop of `loops`.
+ra_outermost_loop :: proc(cfg: ^ir.Ir_Cfg, loops: u64) -> u32 #no_bounds_check {
+	result := u32(0)
+	result_depth := u32(0xFFFF_FFFF)
+	rest := loops
+	for rest != 0 {
+		loop_index := u32(intrinsics.count_trailing_zeros(rest))
+		rest &= rest - 1
+		depth := cfg.block_depths[cfg.loop_headers[loop_index]]
+		if depth < result_depth {
+			result = loop_index
+			result_depth = depth
+		}
+	}
+	return result
 }
 
-// The uses of the values that a split can take: the instruction, its field (0, 1 and 2 for `a`, `b` and `c`, 3 + n for
-// place n of its list), and the block where the value must be live, the predecessor for an argument of a `Phi`.
-// `first` and `next` chain the uses of each candidate.
-Ra_Split_Uses :: struct {
-	user:  ir.U32_List,
-	field: ir.U32_List,
-	block: ir.U32_List,
-	next:  ir.U32_List,
-	first: [RA_MAX_SPLITS]u32,
+// A value of `Ra_Split.first` that is no candidate. `RA_NO_INTERVAL` ends a chain, so a candidate with no use holds it.
+RA_SPLIT_UNTRACKED :: u32(0xFFFF_FFFE)
+
+// The splits of the scan by density (src/md/infrastructure/interval_splitting.md, "The split inside the scan"): what
+// the allocation gives them before the scan, the uses that one walk finds at the first split that needs them, and the
+// slots of the splits, which take their places after the stack slots.
+Ra_Split :: struct {
+	function:        ^ir.Ir_Function,
+	cfg:             ^ir.Ir_Cfg,
+	arena:           ^memory.Arena,
+	cold_blocks:     [^]u8,
+	block_loop_mask: [^]u64,
+	nested_loops:    u64,
+	tracked_loops:   u32,
+	loop_starts:     [^]u32,
+	loop_ends:       [^]u32,
+	positions:       [^]u32,
+	value_blocks:    [^]ir.Block_Id,
+	block_starts:    [^]u32,
+	block_ends:      [^]u32,
+	calls:           ^ir.U32_List,
+	call_general:    ^ir.U32_List,
+	call_float:      ^ir.U32_List,
+	calls_differ:    bool,
+	divides:         ^ir.U32_List,
+	block_copies:    ^ir.U32_List,
+	intervals:       [^]Ra_Interval,
+	interval_count:  ^u32,
+	sorted:          [^]u32,
+	value_registers: [^]u8,
+	// The values before the first split: the walk of the uses knows these.
+	value_count:     u32,
+	attempted:       bool,
+	walked:          bool,
+	// The uses of each candidate value, chained from `first`: the instruction, its field (0, 1 and 2 for `a`, `b` and
+	// `c`, 3 + n for place n of its list), and the block where the value must be live, the predecessor for an argument
+	// of a `Phi`.
+	first:           [^]u32,
+	user:            ir.U32_List,
+	field:           ir.U32_List,
+	block:           ir.U32_List,
+	next:            ir.U32_List,
+	stamp:           [^]u32,
+	stack:           [^]ir.Block_Id,
+	generation:      u32,
+	// The shape of each tracked loop, found once: 0 unknown, 1 fits, 2 refused.
+	shape_state:     [RA_MAX_TRACKED_LOOPS]u8,
+	shape_preheader: [RA_MAX_TRACKED_LOOPS]ir.Block_Id,
+	shape_exit:      [RA_MAX_TRACKED_LOOPS]ir.Block_Id,
+	slots:           [RA_MAX_SPLITS]ir.Value_Id,
+	count:           u32,
 }
 
 // The index of `value` in the list of `block`.
@@ -486,16 +544,72 @@ ra_split_index_of :: proc(function: ^ir.Ir_Function, block: ir.Block_Id, value: 
 	return index
 }
 
-ra_split_note_use :: proc(function: ^ir.Ir_Function, arena: ^memory.Arena, candidate: [^]u8, uses: ^Ra_Split_Uses, raw_operand: u32, user: ir.Value_Id, field: u32, block: ir.Block_Id) #no_bounds_check {
-	if raw_operand == u32(ir.NO_VALUE) || raw_operand >= function.value_count do return
+ra_split_note_use :: proc(split: ^Ra_Split, raw_operand: u32, user: ir.Value_Id, field: u32, block: ir.Block_Id) #no_bounds_check {
+	function := split.function
 	operand := ir.ir_operand(function, ir.Value_Id(raw_operand))
-	if u32(operand) >= function.value_count || candidate[operand] == 0 do return
-	candidate_index := candidate[operand] - 1
-	ir.u32_list_push(arena, &uses.next, uses.first[candidate_index])
-	uses.first[candidate_index] = uses.user.count
-	ir.u32_list_push(arena, &uses.user, u32(user))
-	ir.u32_list_push(arena, &uses.field, field)
-	ir.u32_list_push(arena, &uses.block, u32(block))
+	if u32(operand) >= split.value_count || split.first[operand] == RA_SPLIT_UNTRACKED do return
+	ir.u32_list_push(split.arena, &split.next, split.first[operand])
+	split.first[operand] = split.user.count
+	ir.u32_list_push(split.arena, &split.user, u32(user))
+	ir.u32_list_push(split.arena, &split.field, field)
+	ir.u32_list_push(split.arena, &split.block, u32(block))
+}
+
+// One walk over the instructions gives the uses of each value that a split can take: a value that passes through a
+// nested loop. It runs at the first split that reaches it, so a procedure with no such split walks nothing.
+ra_split_walk :: proc(split: ^Ra_Split) -> bool #no_bounds_check {
+	function := split.function
+	cfg := split.cfg
+	raw_first, first_ok := memory.arena_allocate_bytes_uninitialized(split.arena, int(split.value_count + 1) * 4, 4)
+	raw_stamp, stamp_ok := memory.arena_allocate_bytes(split.arena, int(function.block_count + 1) * 4, 4)
+	raw_stack, stack_ok := memory.arena_allocate_bytes_uninitialized(split.arena, int(function.block_count + 1) * 4, 4)
+	if !first_ok || !stamp_ok || !stack_ok do return false
+	split.first = ([^]u32)(raw_data(raw_first))
+	split.stamp = ([^]u32)(raw_data(raw_stamp))
+	split.stack = ([^]ir.Block_Id)(raw_data(raw_stack))
+	for value in u32(0) ..< split.value_count do split.first[value] = RA_SPLIT_UNTRACKED
+	for interval_index in u32(0) ..< split.interval_count^ {
+		interval := &split.intervals[interval_index]
+		if (interval.pass_through_loops & split.nested_loops) != 0 && u32(interval.value) < split.value_count && ra_split_type(function.types[interval.value]) {
+			split.first[interval.value] = RA_NO_INTERVAL
+		}
+	}
+	// Most operands are no candidate: the walk tests each one in line, and calls `ra_split_note_use`, which resolves a
+	// `Nop`, for a candidate or a `Nop` only.
+	first := split.first
+	value_count := split.value_count
+	ops := function.ops
+	for order_index in u32(0) ..< cfg.reachable_count {
+		block := cfg.order[order_index]
+		list := &function.block_instructions[block]
+		predecessors := &function.block_predecessors[block]
+		for instruction_index in u32(0) ..< list.count {
+			instruction := list.items[instruction_index]
+			op := ops[instruction]
+			if op == .Nop do continue
+			info := ir.ir_op_info(op)
+			raw_a := function.operand_a[instruction]
+			if info.field_a == .Value && raw_a < value_count && (first[raw_a] != RA_SPLIT_UNTRACKED || ops[raw_a] == .Nop) do ra_split_note_use(split, raw_a, instruction, 0, block)
+			raw_b := function.operand_b[instruction]
+			if info.field_b == .Value && raw_b < value_count && (first[raw_b] != RA_SPLIT_UNTRACKED || ops[raw_b] == .Nop) do ra_split_note_use(split, raw_b, instruction, 1, block)
+			raw_c := function.operand_c[instruction]
+			if info.field_c == .Value && raw_c < value_count && (first[raw_c] != RA_SPLIT_UNTRACKED || ops[raw_c] == .Nop) do ra_split_note_use(split, raw_c, instruction, 2, block)
+			if info.field_c == .List && function.operand_c[instruction] != u32(ir.NO_VALUE) {
+				list_at := function.operand_c[instruction]
+				length := function.extra.items[list_at]
+				for argument_index in u32(0) ..< length {
+					raw_operand := function.extra.items[list_at + 1 + argument_index]
+					if raw_operand >= value_count || (first[raw_operand] == RA_SPLIT_UNTRACKED && ops[raw_operand] != .Nop) do continue
+					// An argument of a `Phi` is live at the end of its predecessor; one with no predecessor stops the split.
+					place := block
+					if op == .Phi do place = predecessors.items[argument_index] if argument_index < predecessors.count else ir.NO_BLOCK
+					ra_split_note_use(split, raw_operand, instruction, 3 + argument_index, place)
+				}
+			}
+		}
+	}
+	split.walked = true
+	return true
 }
 
 // The preheader and the exit of loop `loop` when the loop has one predecessor outside it, which ends with a jump, and
@@ -507,16 +621,22 @@ ra_split_loop_shape :: proc(function: ^ir.Ir_Function, cfg: ^ir.Ir_Cfg, loop: u3
 	if u32(preheader) >= function.block_count || cfg.rpo[preheader] == u32(ir.NO_BLOCK) do return ir.NO_BLOCK, ir.NO_BLOCK, false
 	terminator := ir.ir_terminator(function, preheader)
 	if terminator == ir.NO_VALUE || function.ops[terminator] != .Jump do return ir.NO_BLOCK, ir.NO_BLOCK, false
+	// The blocks of the loop from its set of members: a small loop of a large procedure has few.
 	successors: [ir.IR_MAX_SUCCESSORS]ir.Block_Id
-	for order_index in u32(0) ..< cfg.reachable_count {
-		block := cfg.order[order_index]
-		if !ir.ir_cfg_in_loop(cfg, loop, block) do continue
-		count := ir.ir_block_successors(function, block, &successors)
-		for successor_index in u32(0) ..< count {
-			successor := successors[successor_index]
-			if ir.ir_cfg_in_loop(cfg, loop, successor) || successor == exit do continue
-			if exit != ir.NO_BLOCK do return ir.NO_BLOCK, ir.NO_BLOCK, false
-			exit = successor
+	words := cfg.block_words
+	for word in u32(0) ..< words {
+		bits := cfg.loop_members[u64(loop) * u64(words) + u64(word)]
+		for bits != 0 {
+			block := ir.Block_Id(word * 64 + u32(intrinsics.count_trailing_zeros(bits)))
+			bits &= bits - 1
+			if u32(block) >= function.block_count || cfg.rpo[block] == u32(ir.NO_BLOCK) do continue
+			count := ir.ir_block_successors(function, block, &successors)
+			for successor_index in u32(0) ..< count {
+				successor := successors[successor_index]
+				if ir.ir_cfg_in_loop(cfg, loop, successor) || successor == exit do continue
+				if exit != ir.NO_BLOCK do return ir.NO_BLOCK, ir.NO_BLOCK, false
+				exit = successor
+			}
 		}
 	}
 	if exit == ir.NO_BLOCK || u32(exit) >= function.block_count || cfg.rpo[exit] == u32(ir.NO_BLOCK) do return ir.NO_BLOCK, ir.NO_BLOCK, false
@@ -527,212 +647,279 @@ ra_split_loop_shape :: proc(function: ^ir.Ir_Function, cfg: ^ir.Ir_Cfg, loop: u3
 	return preheader, exit, true
 }
 
-// Splits each value that the scan evicted in a loop that it passes through (src/md/infrastructure/interval_splitting.md):
-// a `Store` to a slot of its own at the end of the preheader, and a `Load` that each use that the exit dominates takes.
-// Outside the loop the value keeps a register, where the eviction sent each of its uses to the frame. A value splits
-// around the outermost such loop that has the shape of `ra_split_loop_shape`, when its definition dominates the
-// preheader, no use of it is in the loop, the exit dominates one of its uses, the value is no longer live at the header
-// after the rewrite, and the accesses that the eviction sends to the frame weigh more than twice the store and the load.
-// Gives whether a value split; the caller then allocates again.
+// The constraints of an interval from its range, as the allocation gives them before the scan: the registers that the
+// calls in it destroy, the wide result and the block registers, and the loops that it passes through.
+ra_split_constraints :: proc(split: ^Ra_Split, interval: ^Ra_Interval) #no_bounds_check {
+	interval.no_call = false
+	interval.call_general = 0
+	interval.call_float = 0
+	interval.no_wide_result = false
+	interval.no_block = false
+	next_call := ra_first_pos_after(split.calls, interval.start)
+	if split.calls.count > 0 && next_call < interval.end {
+		interval.no_call = true
+		if split.calls_differ {
+			interval.call_general, interval.call_float = ra_call_masks_in_range(split.calls, split.call_general, split.call_float, interval.start, interval.end)
+		} else {
+			interval.call_general = split.call_general.items[0]
+			interval.call_float = split.call_float.items[0]
+		}
+	}
+	if !interval.is_float {
+		if split.divides.count > 0 && ra_first_pos_after(split.divides, interval.start) < interval.end do interval.no_wide_result = true
+		if split.block_copies.count > 0 && ra_first_pos_after(split.block_copies, interval.start) < interval.end do interval.no_block = true
+		if !interval.no_block && next_call <= interval.end do interval.no_block = true
+	}
+	through := u64(0)
+	for loop_index in u32(0) ..< split.tracked_loops {
+		start := split.loop_starts[loop_index]
+		end := split.loop_ends[loop_index]
+		if start < end && interval.start < start && interval.end > end && (interval.used_in_loops & (u64(1) << loop_index)) == 0 {
+			through |= u64(1) << loop_index
+		}
+	}
+	interval.pass_through_loops = through
+}
+
+// Splits the value of interval `victim_index`, which the scan by density evicts for interval `new_index`, at the place
+// `current` of `sorted`, when the value passes through a nested loop around that place. The value keeps its register
+// up to a `Store` to a slot of its own at the end of the preheader, and a `Load` before the first use after the loop
+// starts a new interval, which waits in `sorted` (src/md/infrastructure/interval_splitting.md). Gives whether it split.
 //
-// The load goes in the nearest block that dominates each use that takes it, before the first of these uses there, and
-// no deeper in loops than the exit: a load at the exit gave a value that crossed the blocks between the exit and its
-// use, and that the second scan sent to the frame (`regpressure`, 2026-12-11). Only the preheader writes the slot, so
-// any place that the exit dominates reads the value. `positions` gives the place of each instruction in the order, and
-// `value_blocks` its block.
-ra_split_evicted :: proc(function: ^ir.Ir_Function, cfg: ^ir.Ir_Cfg, arena: ^memory.Arena, cold_blocks: [^]u8, positions: [^]u32, value_blocks: [^]ir.Block_Id, values: []ir.Value_Id, loops: []u64, weights: []u64, splits: ^Ra_Splits) -> bool #no_bounds_check {
-	count := u32(len(values))
-	value_count := function.value_count
-	block_count := function.block_count
-
-	// The loops of each candidate with the shape of a split, whose preheader its definition dominates, first: most
-	// candidates have none, and the uses take a walk over each instruction.
-	shape_state: [RA_MAX_TRACKED_LOOPS]u8 // 0 unknown, 1 fits, 2 refused
-	shape_preheader: [RA_MAX_TRACKED_LOOPS]ir.Block_Id = ---
-	shape_exit: [RA_MAX_TRACKED_LOOPS]ir.Block_Id = ---
-	feasible: [RA_MAX_SPLITS]u64 = ---
-	defined_in: [RA_MAX_SPLITS]ir.Block_Id = ---
-	any_feasible := false
-	for candidate_index in u32(0) ..< count {
-		defined := value_blocks[values[candidate_index]]
-		defined_in[candidate_index] = defined
-		feasible[candidate_index] = 0
-		rest := loops[candidate_index]
-		for rest != 0 {
-			loop := u32(intrinsics.count_trailing_zeros(rest))
-			rest &= rest - 1
-			if shape_state[loop] == 0 {
-				found_preheader, found_exit, shaped := ra_split_loop_shape(function, cfg, loop)
-				shape_state[loop] = 1 if shaped else 2
-				shape_preheader[loop] = found_preheader
-				shape_exit[loop] = found_exit
-			}
-			if shape_state[loop] != 1 || ir.ir_cfg_in_loop(cfg, loop, defined) || !ir.ir_cfg_dominates(cfg, defined, shape_preheader[loop]) do continue
-			// The load weighs at least 1.
-			if weights[candidate_index] <= 2 * (ra_block_weight(cfg, cold_blocks, shape_preheader[loop]) + 1) do continue
-			feasible[candidate_index] |= u64(1) << loop
+// The loop is the outermost one of the shape of `ra_split_loop_shape` where the definition dominates the preheader and
+// each loop around the preheader holds the definition, no use is in the loop, the exit dominates one use, the value is no longer live at the header nor at the place of the
+// eviction after the rewrite, and the accesses that the eviction sends to the frame weigh more than twice the store and
+// the load. The load goes in the nearest block that dominates each use that takes it, before the first of these uses
+// there, and no deeper in loops than the exit. Only the preheader writes the slot, and each path to such a use passes it
+// after the definition, so the load reads the value of the definition.
+ra_split_try :: proc(split: ^Ra_Split, victim_index: u32, new_index: u32, current: u32) -> bool #no_bounds_check {
+	function := split.function
+	cfg := split.cfg
+	cold_blocks := split.cold_blocks
+	victim := &split.intervals[victim_index]
+	value := victim.value
+	if split.count >= RA_MAX_SPLITS || u32(value) >= split.value_count do return false
+	eviction := split.intervals[new_index].start
+	loops := victim.pass_through_loops & split.block_loop_mask[split.value_blocks[split.intervals[new_index].value]] & split.nested_loops
+	if loops == 0 || !ra_split_type(function.types[value]) do return false
+	// The preheader of the outermost loop is hot, a level above it, and the load weighs at least 1.
+	if victim.weight <= 2 * (ra_depth_weight(ra_outermost_depth(cfg, loops) - 1) + 1) do return false
+	if !split.attempted {
+		for loop_index in 0 ..< RA_MAX_TRACKED_LOOPS do split.shape_state[loop_index] = 0
+		split.attempted = true
+	}
+	defined := split.value_blocks[value]
+	feasible := u64(0)
+	rest := loops
+	for rest != 0 {
+		loop := u32(intrinsics.count_trailing_zeros(rest))
+		rest &= rest - 1
+		if split.shape_state[loop] == 0 {
+			found_preheader, found_exit, shaped := ra_split_loop_shape(function, cfg, loop)
+			split.shape_state[loop] = 1 if shaped else 2
+			split.shape_preheader[loop] = found_preheader
+			split.shape_exit[loop] = found_exit
 		}
-		if feasible[candidate_index] != 0 do any_feasible = true
+		if split.shape_state[loop] != 1 || ir.ir_cfg_in_loop(cfg, loop, defined) || !ir.ir_cfg_dominates(cfg, defined, split.shape_preheader[loop]) do continue
+		// A loop around the preheader that does not hold the definition keeps the value live in it, so at the header:
+		// the store reads the value at each of its rounds.
+		if (split.block_loop_mask[split.shape_preheader[loop]] &~ split.block_loop_mask[defined]) != 0 do continue
+		if victim.weight <= 2 * (ra_block_weight(cfg, cold_blocks, split.shape_preheader[loop]) + 1) do continue
+		feasible |= u64(1) << loop
 	}
-	if !any_feasible do return false
+	if feasible == 0 do return false
+	if !split.walked && !ra_split_walk(split) do return false
+	if split.first[value] == RA_SPLIT_UNTRACKED do return false
 
-	raw_candidate, candidate_ok := memory.arena_allocate_bytes(arena, int(value_count + 1), 1)
-	raw_stamp, stamp_ok := memory.arena_allocate_bytes(arena, int(block_count + 1) * 4, 4)
-	raw_stack, stack_ok := memory.arena_allocate_bytes_uninitialized(arena, int(block_count + 1) * 4, 4)
-	if !candidate_ok || !stamp_ok || !stack_ok do return false
-	candidate := raw_data(raw_candidate)
-	stamp := ([^]u32)(raw_data(raw_stamp))
-	stack := ([^]ir.Block_Id)(raw_data(raw_stack))
-	uses: Ra_Split_Uses
-	for candidate_index in u32(0) ..< count {
-		uses.first[candidate_index] = RA_NO_INTERVAL
-		if feasible[candidate_index] != 0 do candidate[values[candidate_index]] = u8(candidate_index + 1)
-	}
-	for order_index in u32(0) ..< cfg.reachable_count {
-		block := cfg.order[order_index]
-		list := &function.block_instructions[block]
-		predecessors := &function.block_predecessors[block]
-		for instruction_index in u32(0) ..< list.count {
-			instruction := list.items[instruction_index]
-			op := function.ops[instruction]
-			if op == .Nop do continue
-			info := ir.ir_op_info(op)
-			if info.field_a == .Value do ra_split_note_use(function, arena, candidate, &uses, function.operand_a[instruction], instruction, 0, block)
-			if info.field_b == .Value do ra_split_note_use(function, arena, candidate, &uses, function.operand_b[instruction], instruction, 1, block)
-			if info.field_c == .Value do ra_split_note_use(function, arena, candidate, &uses, function.operand_c[instruction], instruction, 2, block)
-			if info.field_c == .List && function.operand_c[instruction] != u32(ir.NO_VALUE) {
-				list_at := function.operand_c[instruction]
-				length := function.extra.items[list_at]
-				for argument_index in u32(0) ..< length {
-					// An argument of a `Phi` is live at the end of its predecessor; one with no predecessor stops the split.
-					place := block
-					if op == .Phi do place = predecessors.items[argument_index] if argument_index < predecessors.count else ir.NO_BLOCK
-					ra_split_note_use(function, arena, candidate, &uses, function.extra.items[list_at + 1 + argument_index], instruction, 3 + argument_index, place)
-				}
-			}
+	for feasible != 0 {
+		loop := ra_outermost_loop(cfg, feasible)
+		feasible &= ~(u64(1) << loop)
+		preheader := split.shape_preheader[loop]
+		exit := split.shape_exit[loop]
+		header := cfg.loop_headers[loop]
+		store_weight := ra_block_weight(cfg, cold_blocks, preheader)
+		store_position := split.positions[ir.ir_terminator(function, preheader)] - 1
+
+		// The value stays live where a use that the exit does not dominate reads it, and at the store: it must not be
+		// live at the header, nor at the eviction. The accesses that the eviction sends to the frame are the definition
+		// and each use at its place.
+		split.generation += 1
+		generation := split.generation
+		top := u32(0)
+		fits := true
+		moved := 0
+		target := ir.NO_BLOCK
+		spilled_weight := ra_block_weight(cfg, cold_blocks, defined)
+		victim_end := store_position if store_position > victim.start + 1 else victim.start + 1
+		if preheader != defined {
+			split.stamp[preheader] = generation
+			split.stack[top] = preheader
+			top += 1
 		}
-	}
-
-	split_any := false
-	generation := u32(0)
-	for candidate_index in u32(0) ..< count {
-		value := values[candidate_index]
-		defined := defined_in[candidate_index]
-		mask := feasible[candidate_index]
-		for mask != 0 {
-			// The outermost loop first: its store and its load run the fewest times.
-			loop := u32(0)
-			loop_depth := u32(0xFFFF_FFFF)
-			rest := mask
-			for rest != 0 {
-				loop_index := u32(intrinsics.count_trailing_zeros(rest))
-				rest &= rest - 1
-				depth := cfg.block_depths[cfg.loop_headers[loop_index]]
-				if depth < loop_depth {
-					loop = loop_index
-					loop_depth = depth
-				}
+		for use_index := split.first[value]; use_index != RA_NO_INTERVAL; use_index = split.next.items[use_index] {
+			place := ir.Block_Id(split.block.items[use_index])
+			if place == ir.NO_BLOCK || u32(place) >= function.block_count || cfg.rpo[place] == u32(ir.NO_BLOCK) || ir.ir_cfg_in_loop(cfg, loop, place) {
+				fits = false
+				break
 			}
-			mask &= ~(u64(1) << loop)
-			preheader := shape_preheader[loop]
-			exit := shape_exit[loop]
-			store_weight := ra_block_weight(cfg, cold_blocks, preheader)
-
-			// The value stays live where a use that the exit does not dominate reads it, and at the store. It must not
-			// be live at the header any more.
-			header := cfg.loop_headers[loop]
-			generation += 1
-			top := u32(0)
-			fits := true
-			moved := 0
-			target := ir.NO_BLOCK
-			// The accesses that the eviction sends to the frame: the definition and each use at its place. The weight of
-			// the interval counts an argument of a `Phi` at the depth of the `Phi`: the argument that the preheader gives
-			// the header of an inner loop counted as a use in that loop (`regpressure`, 2026-12-11).
-			spilled_weight := ra_block_weight(cfg, cold_blocks, defined)
-			if preheader != defined {
-				stamp[preheader] = generation
-				stack[top] = preheader
+			spilled_weight += ra_block_weight(cfg, cold_blocks, place)
+			if ir.ir_cfg_dominates(cfg, exit, place) {
+				moved += 1
+				target = place if target == ir.NO_BLOCK else ir.cfg_intersect(cfg, target, place)
+				continue
+			}
+			user := ir.Value_Id(split.user.items[use_index])
+			use_end := split.block_ends[place] if split.field.items[use_index] >= 3 && function.ops[user] == .Phi else split.positions[user]
+			if use_end > victim_end do victim_end = use_end
+			if place == defined || split.stamp[place] == generation do continue
+			split.stamp[place] = generation
+			split.stack[top] = place
+			top += 1
+		}
+		for fits && top > 0 {
+			top -= 1
+			block := split.stack[top]
+			if block == header {
+				fits = false
+				break
+			}
+			if split.block_starts[block] + 1 > victim_end do victim_end = split.block_starts[block] + 1
+			predecessors := &function.block_predecessors[block]
+			for predecessor_index in u32(0) ..< predecessors.count {
+				predecessor := predecessors.items[predecessor_index]
+				if u32(predecessor) >= function.block_count || cfg.rpo[predecessor] == u32(ir.NO_BLOCK) do continue
+				if split.block_ends[predecessor] > victim_end do victim_end = split.block_ends[predecessor]
+				if predecessor == defined || split.stamp[predecessor] == generation do continue
+				split.stamp[predecessor] = generation
+				split.stack[top] = predecessor
 				top += 1
 			}
-			for use_index := uses.first[candidate_index]; use_index != RA_NO_INTERVAL; use_index = uses.next.items[use_index] {
-				place := ir.Block_Id(uses.block.items[use_index])
-				if place == ir.NO_BLOCK || u32(place) >= block_count || cfg.rpo[place] == u32(ir.NO_BLOCK) || ir.ir_cfg_in_loop(cfg, loop, place) {
-					fits = false
-					break
-				}
-				spilled_weight += ra_block_weight(cfg, cold_blocks, place)
-				if ir.ir_cfg_dominates(cfg, exit, place) {
-					moved += 1
-					target = place if target == ir.NO_BLOCK else ir.cfg_intersect(cfg, target, place)
-					continue
-				}
-				if place == defined || stamp[place] == generation do continue
-				stamp[place] = generation
-				stack[top] = place
+		}
+		if !fits || moved == 0 || victim_end > eviction do continue
+		for cfg.block_depths[target] > cfg.block_depths[exit] do target = cfg.idom[target]
+		load_weight := ra_block_weight(cfg, cold_blocks, target)
+		if spilled_weight <= 2 * (store_weight + load_weight) do continue
+
+		// The first use in the block of the load, else its terminator.
+		first_user := ir.ir_terminator(function, target)
+		first_position := split.positions[first_user]
+		for use_index := split.first[value]; use_index != RA_NO_INTERVAL; use_index = split.next.items[use_index] {
+			user := ir.Value_Id(split.user.items[use_index])
+			if ir.Block_Id(split.block.items[use_index]) != target || function.ops[user] == .Phi || split.positions[user] >= first_position do continue
+			first_user = user
+			first_position = split.positions[user]
+		}
+		load_position := first_position - 1
+
+		// The interval of the load: from its place to each use that it takes, through the blocks between them.
+		load_interval := Ra_Interval{
+			start         = load_position,
+			end           = load_position + 1,
+			weight        = ra_block_weight(cfg, cold_blocks, target),
+			hint          = value,
+			used_in_loops = split.block_loop_mask[target] if split.tracked_loops > 0 else 0,
+			max_use_depth = ra_hot_depth(cfg, cold_blocks, target),
+			is_float      = ir.ir_type_in_float_register(function.types[value]),
+		}
+		moved_weight := u64(0)
+		split.generation += 1
+		generation = split.generation
+		top = 0
+		for use_index := split.first[value]; use_index != RA_NO_INTERVAL; use_index = split.next.items[use_index] {
+			place := ir.Block_Id(split.block.items[use_index])
+			if !ir.ir_cfg_dominates(cfg, exit, place) do continue
+			user := ir.Value_Id(split.user.items[use_index])
+			phi_argument := split.field.items[use_index] >= 3 && function.ops[user] == .Phi
+			use_end := split.block_ends[place] if phi_argument else split.positions[user]
+			if use_end > load_interval.end do load_interval.end = use_end
+			// The weights of the allocation: a use at the depth of its instruction, an argument of a `Phi` at the depth
+			// of the `Phi`.
+			use_weight := ra_block_weight(cfg, cold_blocks, split.value_blocks[user] if phi_argument else place)
+			load_interval.weight += use_weight
+			moved_weight += use_weight
+			if split.tracked_loops > 0 do load_interval.used_in_loops |= split.block_loop_mask[place]
+			depth := ra_hot_depth(cfg, cold_blocks, place)
+			if depth > load_interval.max_use_depth do load_interval.max_use_depth = depth
+			if place == target || split.stamp[place] == generation do continue
+			split.stamp[place] = generation
+			split.stack[top] = place
+			top += 1
+		}
+		for top > 0 {
+			top -= 1
+			block := split.stack[top]
+			if split.block_starts[block] + 1 > load_interval.end do load_interval.end = split.block_starts[block] + 1
+			predecessors := &function.block_predecessors[block]
+			for predecessor_index in u32(0) ..< predecessors.count {
+				predecessor := predecessors.items[predecessor_index]
+				if u32(predecessor) >= function.block_count || cfg.rpo[predecessor] == u32(ir.NO_BLOCK) do continue
+				if split.block_ends[predecessor] > load_interval.end do load_interval.end = split.block_ends[predecessor]
+				if predecessor == target || split.stamp[predecessor] == generation do continue
+				split.stamp[predecessor] = generation
+				split.stack[top] = predecessor
 				top += 1
 			}
-			for fits && top > 0 {
-				top -= 1
-				block := stack[top]
-				if block == header {
-					fits = false
-					break
-				}
-				predecessors := &function.block_predecessors[block]
-				for predecessor_index in u32(0) ..< predecessors.count {
-					pred := predecessors.items[predecessor_index]
-					if u32(pred) >= block_count || pred == defined || stamp[pred] == generation || cfg.rpo[pred] == u32(ir.NO_BLOCK) do continue
-					stamp[pred] = generation
-					stack[top] = pred
-					top += 1
-				}
-			}
-			if !fits || moved == 0 do continue
-			for cfg.block_depths[target] > cfg.block_depths[exit] do target = cfg.idom[target]
-			if spilled_weight <= 2 * (store_weight + ra_block_weight(cfg, cold_blocks, target)) do continue
-
-			kind := function.types[value]
-			size := ir.ir_type_size(kind)
-			slot := ir.ir_value_new(function, .Slot, .Integer_64, ir.NO_BLOCK)
-			function.operand_a[slot] = size
-			function.operand_b[slot] = size
-			store := ir.ir_value_new(function, .Store, .Void, preheader)
-			function.operand_a[store] = u32(slot)
-			function.operand_b[store] = u32(value)
-			ir.ir_insert_before(function, preheader, ra_split_index_of(function, preheader, ir.ir_terminator(function, preheader)), store)
-			// The first use in the block of the load, else its terminator.
-			first_user := ir.ir_terminator(function, target)
-			first_position := RA_NO_POSITION
-			for use_index := uses.first[candidate_index]; use_index != RA_NO_INTERVAL; use_index = uses.next.items[use_index] {
-				user := ir.Value_Id(uses.user.items[use_index])
-				if ir.Block_Id(uses.block.items[use_index]) != target || function.ops[user] == .Phi || positions[user] >= first_position do continue
-				first_user = user
-				first_position = positions[user]
-			}
-			load := ir.ir_value_new(function, .Load, kind, target)
-			function.operand_a[load] = u32(slot)
-			ir.ir_insert_before(function, target, ra_split_index_of(function, target, first_user), load)
-			for use_index := uses.first[candidate_index]; use_index != RA_NO_INTERVAL; use_index = uses.next.items[use_index] {
-				if !ir.ir_cfg_dominates(cfg, exit, ir.Block_Id(uses.block.items[use_index])) do continue
-				user := uses.user.items[use_index]
-				field := uses.field.items[use_index]
-				switch field {
-				case 0: function.operand_a[user] = u32(load)
-				case 1: function.operand_b[user] = u32(load)
-				case 2: function.operand_c[user] = u32(load)
-				case: function.extra.items[function.operand_c[user] + 1 + (field - 3)] = u32(load)
-				}
-			}
-			splits.value[splits.count] = value
-			splits.store[splits.count] = store
-			splits.load[splits.count] = load
-			splits.count += 1
-			split_any = true
-			break
 		}
+
+		// The IR: the slot, the store before the jump of the preheader, the load, and the uses that the exit dominates.
+		kind := function.types[value]
+		size := ir.ir_type_size(kind)
+		slot := ir.ir_value_new(function, .Slot, .Integer_64, ir.NO_BLOCK)
+		function.operand_a[slot] = size
+		function.operand_b[slot] = size
+		store := ir.ir_value_new(function, .Store, .Void, preheader)
+		function.operand_a[store] = u32(slot)
+		function.operand_b[store] = u32(value)
+		ir.ir_insert_before(function, preheader, ra_split_index_of(function, preheader, ir.ir_terminator(function, preheader)), store)
+		load := ir.ir_value_new(function, .Load, kind, target)
+		function.operand_a[load] = u32(slot)
+		ir.ir_insert_before(function, target, ra_split_index_of(function, target, first_user), load)
+		for use_index := split.first[value]; use_index != RA_NO_INTERVAL; use_index = split.next.items[use_index] {
+			if !ir.ir_cfg_dominates(cfg, exit, ir.Block_Id(split.block.items[use_index])) do continue
+			user := split.user.items[use_index]
+			field := split.field.items[use_index]
+			switch field {
+			case 0: function.operand_a[user] = u32(load)
+			case 1: function.operand_b[user] = u32(load)
+			case 2: function.operand_c[user] = u32(load)
+			case: function.extra.items[function.operand_c[user] + 1 + (field - 3)] = u32(load)
+			}
+		}
+		split.positions[store] = store_position
+		split.positions[load] = load_position
+		split.value_blocks[store] = preheader
+		split.value_blocks[load] = target
+		split.value_registers[slot] = SPILLED
+		split.value_registers[store] = SPILLED
+		split.value_registers[load] = SPILLED
+
+		// The intervals: the value ends at the store, the load waits in `sorted` after the place of the scan.
+		victim.end = victim_end
+		victim.weight = victim.weight - moved_weight + store_weight if victim.weight > moved_weight else store_weight
+		ra_split_constraints(split, victim)
+		load_interval.value = load
+		ra_split_constraints(split, &load_interval)
+		count := split.interval_count^
+		split.intervals[count] = load_interval
+		low := current + 1
+		high := count
+		for low < high {
+			middle := low + ((high - low) >> 1)
+			other := &split.intervals[split.sorted[middle]]
+			if other.start < load_interval.start || (other.start == load_interval.start && other.value <= load) {
+				low = middle + 1
+			} else {
+				high = middle
+			}
+		}
+		for index := count; index > low; index -= 1 do split.sorted[index] = split.sorted[index - 1]
+		split.sorted[low] = count
+		split.interval_count^ = count + 1
+		split.slots[split.count] = slot
+		split.count += 1
+		return true
 	}
-	return split_any
+	return false
 }
 
 cold_blocks_compute :: proc(function: #no_alias ^ir.Ir_Function, cfg: #no_alias ^ir.Ir_Cfg, arena: ^memory.Arena) -> (cold: [^]u8, ok: bool) #no_bounds_check {
@@ -907,16 +1094,13 @@ Ra_Interval :: struct {
 	no_block:           bool, // crosses a Copy/Zero/Move_Memory/Fill_Zero that uses the block registers, or a call
 }
 
-register_allocate :: proc(function: ^ir.Ir_Function, arena: ^memory.Arena, convention: ^Register_Convention, reserve_sret_slot: bool, machine: ^Machine, release: bool) -> (alloc: Register_Allocation, ok: bool) {
-	return register_allocate_scan(function, arena, convention, reserve_sret_slot, machine, release, release, false)
-}
-
-// `split`: the scan by density may split the values that it evicts in a loop that they pass through, then allocate again
-// with no split (`ra_split_evicted`). `again`: a first allocation split the critical edges and the exits of the loops.
-// `split_call_free_loop_exits` splits the edge block that it made once more, a second layer of copies on the exit
-// (24 more moves in each outer round of `regpressure`, 2026-12-11).
-register_allocate_scan :: proc(function: ^ir.Ir_Function, arena: ^memory.Arena, convention: ^Register_Convention, reserve_sret_slot: bool, machine: ^Machine, release: bool, split: bool, again: bool) -> (alloc: Register_Allocation, ok: bool) #no_bounds_check {
+register_allocate :: proc(function: ^ir.Ir_Function, arena: ^memory.Arena, convention: ^Register_Convention, reserve_sret_slot: bool, machine: ^Machine, release: bool) -> (alloc: Register_Allocation, ok: bool) #no_bounds_check {
 	registers := &machine.registers
+	// The scan by density of a release build splits a value that it evicts in a nested loop that the value passes
+	// through (`ra_split_try`): each split adds a slot, a store and a load, so the arrays of the values keep room for them.
+	split := release
+	added_values := u32(3 * RA_MAX_SPLITS) if split else 0
+	added_intervals := u32(RA_MAX_SPLITS) if split else 0
 	// Without one instruction for it, the selection counts the ones with a sequence that writes the wide result.
 	count_ones_writes_wide_result := .Count_Ones not_in machine.operations
 	block_inline_bytes := registers.block_inline_bytes
@@ -926,7 +1110,7 @@ register_allocate_scan :: proc(function: ^ir.Ir_Function, arena: ^memory.Arena, 
 
 	// A procedure that keeps float registers across its calls has less need to split its loop exits.
 	floats_survive_calls := convention.preserved_float != 0
-	if !again && split_call_free_loop_exits(function, &cfg, floats_survive_calls) {
+	if split_call_free_loop_exits(function, &cfg, floats_survive_calls) {
 		cfg, cfg_ok = ir.ir_cfg_compute(function, arena)
 		if #unlikely(!cfg_ok) do return Register_Allocation{}, false
 	}
@@ -937,11 +1121,11 @@ register_allocate_scan :: proc(function: ^ir.Ir_Function, arena: ^memory.Arena, 
 	vcount := function.value_count
 	blocks := function.block_count
 
-	raw_vreg, ok1 := memory.arena_allocate_bytes_uninitialized(arena, int(vcount + 1), 1)
-	raw_vslot, ok2 := memory.arena_allocate_bytes(arena, int(vcount + 1) * 4, 4)
+	raw_vreg, ok1 := memory.arena_allocate_bytes_uninitialized(arena, int(vcount + 1 + added_values), 1)
+	raw_vslot, ok2 := memory.arena_allocate_bytes(arena, int(vcount + 1 + added_values) * 4, 4)
 	if #unlikely(!ok1 || !ok2) do return Register_Allocation{}, false
-	vreg := raw_vreg[:vcount + 1]
-	vslot := ([^]i32)(raw_data(raw_vslot))[:vcount + 1]
+	vreg := raw_vreg[:vcount + 1 + added_values]
+	vslot := ([^]i32)(raw_data(raw_vslot))[:vcount + 1 + added_values]
 	for v in u32(0) ..< vcount {
 		vreg[v] = SPILLED
 		vslot[v] = 0
@@ -950,8 +1134,8 @@ register_allocate_scan :: proc(function: ^ir.Ir_Function, arena: ^memory.Arena, 
 	// Assign linear program positions to blocks and instructions (step by 2).
 	raw_bstart, ok3 := memory.arena_allocate_bytes_uninitialized(arena, int(blocks + 1) * 4, 4)
 	raw_bend, ok4 := memory.arena_allocate_bytes_uninitialized(arena, int(blocks + 1) * 4, 4)
-	raw_vpos, ok5 := memory.arena_allocate_bytes_uninitialized(arena, int(vcount + 1) * 4, 4)
-	raw_vblock, ok5b := memory.arena_allocate_bytes_uninitialized(arena, int(vcount + 1) * 4, 4)
+	raw_vpos, ok5 := memory.arena_allocate_bytes_uninitialized(arena, int(vcount + 1 + added_values) * 4, 4)
+	raw_vblock, ok5b := memory.arena_allocate_bytes_uninitialized(arena, int(vcount + 1 + added_values) * 4, 4)
 	if #unlikely(!ok3 || !ok4 || !ok5 || !ok5b) do return Register_Allocation{}, false
 	bstart := ([^]u32)(raw_data(raw_bstart))
 	bend := ([^]u32)(raw_data(raw_bend))
@@ -1055,7 +1239,7 @@ register_allocate_scan :: proc(function: ^ir.Ir_Function, arena: ^memory.Arena, 
 
 	// Pre-assign dense interval indices `0 ..< iv_count` for values needing a home so liveness bitsets
 	// are sized by `iv_count` (~2.5x smaller than `vcount`) and avoid repeated `ra_value_needs_home` checks.
-	raw_ivs, ok10 := memory.arena_allocate_bytes_uninitialized(arena, int(vcount + 1) * size_of(Ra_Interval), align_of(Ra_Interval))
+	raw_ivs, ok10 := memory.arena_allocate_bytes_uninitialized(arena, int(vcount + 1 + added_intervals) * size_of(Ra_Interval), align_of(Ra_Interval))
 	raw_v2i, ok11 := memory.arena_allocate_bytes_uninitialized(arena, int(vcount + 1) * 4, 4)
 	if #unlikely(!ok10 || !ok11) do return Register_Allocation{}, false
 	ivs := ([^]Ra_Interval)(raw_data(raw_ivs))
@@ -1452,7 +1636,7 @@ register_allocate_scan :: proc(function: ^ir.Ir_Function, arena: ^memory.Arena, 
 	}
 
 	// Sort interval indices by `(start, value)` deterministically (Shell sort: O(N) on near-sorted, sub-quadratic worst case).
-	raw_sidx, ok12 := memory.arena_allocate_bytes_uninitialized(arena, int(iv_count + 1) * 4, 4)
+	raw_sidx, ok12 := memory.arena_allocate_bytes_uninitialized(arena, int(iv_count + 1 + added_intervals) * 4, 4)
 	if !ok12 do return Register_Allocation{}, false
 	sorted := ([^]u32)(raw_data(raw_sidx))
 	for i in u32(0) ..< iv_count do sorted[i] = i
@@ -1513,35 +1697,69 @@ register_allocate_scan :: proc(function: ^ir.Ir_Function, arena: ^memory.Arena, 
 	// scan by density, as the second scan costs a quarter of the time of the allocation.
 	vreg_by_weight: []u8
 	if release {
-		raw_vreg_by_weight, by_weight_ok := memory.arena_allocate_bytes_uninitialized(arena, int(vcount + 1), 1)
+		raw_vreg_by_weight, by_weight_ok := memory.arena_allocate_bytes_uninitialized(arena, int(vcount + 1 + added_values), 1)
 		if #unlikely(!by_weight_ok) do return Register_Allocation{}, false
-		vreg_by_weight = raw_vreg_by_weight[:vcount + 1]
+		vreg_by_weight = raw_vreg_by_weight[:vcount + 1 + added_values]
 	}
 	used_gpr_mask := u32(0)
 	used_float_mask := u32(0)
 	spilled_by_density := u64(0)
 	// The scan by density evicted a value heavier than the new one: the scan by whole weight decides otherwise.
 	rules_differ := false
-	// The values that the scan by density evicted in a loop that they pass through, with these loops and their weight.
-	// Each allocation of a debug build passes here, so the arrays are not cleared: `split_count` says what they hold.
-	split_values: [RA_MAX_SPLITS]ir.Value_Id = ---
-	split_loops: [RA_MAX_SPLITS]u64 = ---
-	split_weights: [RA_MAX_SPLITS]u64 = ---
-	split_count := 0
 	// The loops inside another loop: a split there saves the accesses of each outer round, where around an outermost
-	// loop it saves a few for each call, for a second allocation of the procedure.
+	// loop it saves a few for each call. A debug build leaves `split_state` as it is.
+	split_state: Ra_Split = ---
 	nested_loops := u64(0)
 	if split {
 		for li in u32(0) ..< tracked_loops {
 			if cfg.block_depths[cfg.loop_headers[li]] >= 2 do nested_loops |= u64(1) << li
 		}
+		split_state.function = function
+		split_state.cfg = &cfg
+		split_state.arena = arena
+		split_state.cold_blocks = cold_blocks
+		split_state.block_loop_mask = block_loop_mask
+		split_state.nested_loops = nested_loops
+		split_state.tracked_loops = tracked_loops
+		split_state.loop_starts = raw_data(loop_start[:])
+		split_state.loop_ends = raw_data(loop_end[:])
+		split_state.positions = vpos
+		split_state.value_blocks = vblock
+		split_state.block_starts = bstart
+		split_state.block_ends = bend
+		split_state.calls = &call_positions
+		split_state.call_general = &call_gpr_masks
+		split_state.call_float = &call_float_masks
+		split_state.calls_differ = calls_differ
+		split_state.divides = &div_positions
+		split_state.block_copies = &rep_positions
+		split_state.intervals = ivs
+		split_state.interval_count = &iv_count
+		split_state.sorted = sorted
+		split_state.value_registers = raw_data(vreg)
+		split_state.value_count = vcount
+		split_state.attempted = false
+		split_state.walked = false
+		split_state.user = {}
+		split_state.field = {}
+		split_state.block = {}
+		split_state.next = {}
+		split_state.generation = 0
+		split_state.count = 0
 	}
-	for pass in 0 ..< 2 {
-		by_weight := pass == 1
+	// Pass 0 scans by density and splits. When it split, pass 1 scans by density again with the intervals of the splits
+	// from the start: a value that a split freed a register for is then not evicted, as the counters of the outer loop of
+	// `bigint_mul` (−12% of its instructions, against 0% for the splits of pass 0 alone; src/md/infrastructure/
+	// interval_splitting.md, "The split inside the scan"). Pass 2 scans by whole weight.
+	for pass in 0 ..< 3 {
+		if pass == 1 && (!split || split_state.count == 0) do continue
+		by_weight := pass == 2
+		splitting := split && pass == 0
 		scan_vreg := vreg_by_weight if by_weight else vreg
-		if by_weight {
-			for v in u32(0) ..< vcount do scan_vreg[v] = SPILLED
+		if pass > 0 {
+			for v in u32(0) ..< function.value_count do scan_vreg[v] = SPILLED
 		}
+		if pass == 1 do rules_differ = false
 
 		// Linear-scan active sets (indexed by hw reg 0..15; holds active interval index or RA_NO_INTERVAL) with bitmasks.
 		active_gpr: [RA_HW_REG_COUNT]u32
@@ -1555,7 +1773,8 @@ register_allocate_scan :: proc(function: ^ir.Ir_Function, arena: ^memory.Arena, 
 		pass_gpr_mask := u32(0)
 		pass_float_mask := u32(0)
 
-		for si in u32(0) ..< iv_count {
+		// A split adds the interval of its load to `sorted` after `si`, so the bound is read at each step.
+		for si := u32(0); si < iv_count; si += 1 {
 			iv_idx := sorted[si]
 			iv := &ivs[iv_idx]
 
@@ -1678,26 +1897,16 @@ register_allocate_scan :: proc(function: ^ir.Ir_Function, arena: ^memory.Arena, 
 					}
 				}
 				if victim_reg != NO_REGISTER {
-					victim := &ivs[active_float[victim_reg] if iv.is_float else active_gpr[victim_reg]]
+					victim_index := active_float[victim_reg] if iv.is_float else active_gpr[victim_reg]
+					victim := &ivs[victim_index]
 					if !by_weight && !victim_is_cold_pt && victim.weight >= iv.weight do rules_differ = true
-					if split && !by_weight && tracked_loops > 0 && split_count < RA_MAX_SPLITS {
-						// The preheader of the outermost loop is hot, a level above it, and the exit weighs at least 1: a lighter
-						// value cannot pass the test of weight of `ra_split_evicted`.
-						loops := victim.pass_through_loops & block_loop_mask[vblock[iv.value]] & nested_loops
-						if loops != 0 && ra_split_type(function.types[victim.value]) && victim.weight > 2 * (ra_depth_weight(ra_outermost_depth(&cfg, loops) - 1) + 1) {
-							split_values[split_count] = victim.value
-							split_loops[split_count] = loops
-							split_weights[split_count] = victim.weight
-							split_count += 1
-						}
-					}
+					// A value that passes through a nested loop here splits around it: it keeps its register up to the
+					// loop, which frees the register for `iv` as an eviction does.
+					split_done := splitting && (victim.pass_through_loops & nested_loops) != 0 && ra_split_try(&split_state, victim_index, iv_idx, si)
+					if !split_done do scan_vreg[victim.value] = SPILLED
 					if iv.is_float {
-						old_idx := active_float[victim_reg]
-						scan_vreg[ivs[old_idx].value] = SPILLED
 						active_float[victim_reg] = RA_NO_INTERVAL
 					} else {
-						old_idx := active_gpr[victim_reg]
-						scan_vreg[ivs[old_idx].value] = SPILLED
 						active_gpr[victim_reg] = RA_NO_INTERVAL
 					}
 					chosen = victim_reg
@@ -1719,25 +1928,7 @@ register_allocate_scan :: proc(function: ^ir.Ir_Function, arena: ^memory.Arena, 
 		}
 
 		if !by_weight {
-			splits: Ra_Splits = ---
-			splits.count = 0
-			if split_count > 0 && ra_split_evicted(function, &cfg, arena, cold_blocks, vpos, vblock, split_values[:split_count], split_loops[:split_count], split_weights[:split_count], &splits) {
-				split_alloc, split_ok := register_allocate_scan(function, arena, convention, reserve_sret_slot, machine, release, false, true)
-				if !split_ok do return split_alloc, false
-				// A load that the second scan sent to the frame copies the value from one place of the frame to another,
-				// after a store that the eviction did not need: the split is undone (`quick_sort` of `sort`, 2026-12-11).
-				undone := false
-				for s in u32(0) ..< splits.count {
-					if split_alloc.value_reg[splits.load[s]] != SPILLED do continue
-					function.ops[splits.store[s]] = .Nop
-					function.ops[splits.load[s]] = .Nop
-					function.replacements[splits.load[s]] = splits.value[s]
-					undone = true
-				}
-				if !undone do return split_alloc, true
-				ir.ir_resolve_operands(function)
-				return register_allocate_scan(function, arena, convention, reserve_sret_slot, machine, release, false, true)
-			}
+			if splitting && split_state.count > 0 do continue
 			used_gpr_mask = pass_gpr_mask
 			used_float_mask = pass_float_mask
 			if !release || !rules_differ do break
@@ -1765,6 +1956,15 @@ register_allocate_scan :: proc(function: ^ir.Ir_Function, arena: ^memory.Arena, 
 	static_slot_bytes := slots.static_used
 	frame_used, slots_ok = stack_slots_place(&slots, function, arena, block_order, order_count, bstart, bend, vslot, frame_used)
 	if #unlikely(!slots_ok) do return Register_Allocation{}, false
+	// The slot of each split, which the analysis of the slots did not see: a place of its own.
+	if split {
+		for split_index in u32(0) ..< split_state.count {
+			slot := split_state.slots[split_index]
+			size := function.operand_a[slot]
+			frame_used = u32(memory.align_forward(int(frame_used + size), int(size)))
+			vslot[slot] = -i32(frame_used)
+		}
+	}
 
 	// 3. Allocate spill slots with interval reuse (color spilled intervals by non-overlap!).
 	// Process each batch sharing the same `start` in two passes so hint-matching intervals
