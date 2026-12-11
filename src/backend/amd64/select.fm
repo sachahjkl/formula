@@ -1019,7 +1019,62 @@ ssa_load_folds :: proc(fn: ^ir.Ir_Function, alloc: ^backend.Register_Allocation,
 	return alloc.value_reg[other] != backend.SPILLED
 }
 
+// The instruction of the integer comparison `compare` as `ssa_emit_compare_flags` writes it: its operands in the order
+// of the instruction, a load that it folds as its memory operand, and the operation whose condition reads its flags.
+// `ok` is false for a comparison of floats, and for the test of a bitwise and that it folds.
+ssa_compare_form :: proc(fn: ^ir.Ir_Function, folded: []bool, compare: ir.Value_Id) -> (first: ir.Value_Id, second: ir.Value_Id, op: ir.Ir_Op, ok: bool) #no_bounds_check {
+	a := ir.ir_operand(fn, ir.Value_Id(fn.operand_a[compare]))
+	b := ir.ir_operand(fn, ir.Value_Id(fn.operand_b[compare]))
+	op = fn.ops[compare]
+	if ir.ir_type_is_float(fn.types[a]) || ir.ir_type_is_float(fn.types[b]) do return a, b, op, false
+	if (folded[a] && fn.ops[a] == .Bit_And) || (folded[b] && fn.ops[b] == .Bit_And) do return a, b, op, false
+	if folded[a] || folded[b] {
+		// A load and a constant: `cmp [load], constant`, whose flags swap the comparison of a load in second place.
+		load := b if folded[b] else a
+		other := a if load == b else b
+		if fn.ops[other] == .Constant do return load, other, op if load == a else ssa_swap_compare(op), true
+		return a, b, op, true
+	}
+	if ir.ir_is_constant(fn, a) && !ir.ir_is_constant(fn, b) do return b, a, ssa_swap_compare(op), true
+	return a, b, op, true
+}
 
+// True when the operands `x` and `y` of two comparisons are one operand of the instruction: one value, two equal
+// constants, or two folded loads of one address of the same size.
+@(private = "file")
+ssa_same_operand :: proc(fn: ^ir.Ir_Function, folded: []bool, x: ir.Value_Id, y: ir.Value_Id) -> bool #no_bounds_check {
+	if fn.types[x] != fn.types[y] do return false
+	if x == y do return true
+	if fn.ops[x] == .Constant && fn.ops[y] == .Constant do return fn.constants[x] == fn.constants[y]
+	if fn.ops[x] != .Load || fn.ops[y] != .Load || !folded[x] || !folded[y] do return false
+	scale_x := (fn.flags[x] >> ir.ADDRESS_SCALE_SHIFT) & ir.ADDRESS_SCALE_MASK
+	scale_y := (fn.flags[y] >> ir.ADDRESS_SCALE_SHIFT) & ir.ADDRESS_SCALE_MASK
+	return ir.ir_operand(fn, ir.Value_Id(fn.operand_a[x])) == ir.ir_operand(fn, ir.Value_Id(fn.operand_a[y])) && fn.operand_c[x] == fn.operand_c[y] && scale_x == scale_y && fn.constants[x] == fn.constants[y]
+}
+
+// True when the fused comparison of `block` is the first instruction that it writes, and writes the instruction of the
+// fused comparison at the end of its one predecessor: a jump keeps the flags, so the flags of the first instruction hold
+// the second, which is not written (`if a == b ... else if a < b`, or `e.count == 0` tested twice). No instruction runs
+// between the two, so a folded load reads the same memory. The block has no phi, and so no move at its entry, and is no
+// loop header, so a copy of a header (`ssa_emit_header_copy`) writes the same flags before it. Release only.
+ssa_flags_kept :: proc(fn: ^ir.Ir_Function, folded: []bool, fused_compares: []ir.Value_Id, block: ir.Block_Id) -> bool #no_bounds_check {
+	second := fused_compares[block]
+	if second == ir.NO_VALUE || fn.block_predecessors[block].count != 1 do return false
+	first := fused_compares[fn.block_predecessors[block].items[0]]
+	if first == ir.NO_VALUE do return false
+	// The forms first: the walk of the block costs more, and few blocks pass them.
+	first_a, first_b, _, first_ok := ssa_compare_form(fn, folded, first)
+	second_a, second_b, _, second_ok := ssa_compare_form(fn, folded, second)
+	if !first_ok || !second_ok || !ssa_same_operand(fn, folded, first_a, second_a) || !ssa_same_operand(fn, folded, first_b, second_b) do return false
+	list := &fn.block_instructions[block]
+	for k in u32(0) ..< list.count {
+		value := list.items[k]
+		if value == second do break
+		// A folded value writes nothing: it is an operand of the comparison.
+		if fn.ops[value] != .Nop && !folded[value] do return false
+	}
+	return true
+}
 // Emits `cmp` or `ucomisd`/`ucomiss` for comparison `cmp_v`, returning `(cc, is_float_eq, is_float_ne)`.
 ssa_emit_compare_flags :: proc(em: ^Ssa_Emitter, cmp_v: ir.Value_Id) -> (cc: u8, is_flt_eq: bool, is_flt_ne: bool) #no_bounds_check {
 	fn := em.function
@@ -1532,8 +1587,9 @@ ssa_vector_integer_opcode :: proc(vop: ir.Vector_Op, lane: ir.Ir_Type) -> u8 {
 	return result
 }
 
-// The allocator treats an intrinsic as a call, so every caller-saved register is free here. The atomic forms
-// use only rax, rcx, rdx and r11, which are caller-saved under SysV and Win64; rsi and rdi are not on Win64.
+// The allocator treats an intrinsic as a call that destroys the caller-saved registers (`SSA_INTRINSIC_CLOBBER_GPRS`),
+// so they are free here; a fence and `pause` destroy none, and write none. The atomic forms use only rax, rcx, rdx and
+// r11, which are caller-saved under SysV and Win64; rsi and rdi are not on Win64.
 ssa_emit_intrinsic :: proc(em: ^Ssa_Emitter, v: ir.Value_Id) #no_bounds_check {
 	cg := em.cg
 	fn := em.function
@@ -1610,7 +1666,10 @@ ssa_emit_intrinsic :: proc(em: ^Ssa_Emitter, v: ir.Value_Id) #no_bounds_check {
 	case .Syscall:
 		encoder.emit_syscall(&cg.code)
 	case .Fence:
-		encoder.emit_mfence(&cg.code)
+		// x86 keeps the order of its loads and the order of its stores, and only a later load can pass an earlier store:
+		// a sequentially consistent fence alone writes `mfence` (src/md/features/language.md, "Atomics and volatile
+		// access").
+		if fn.constants[v] == checker.ATOMIC_ORDER_SEQ_CST do encoder.emit_mfence(&cg.code)
 	case .Pause:
 		encoder.emit_pause(&cg.code)
 	case .Cycle_Counter:
@@ -4076,7 +4135,16 @@ ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: ir.Block_Id, v: ir.Value_Id,
 		t_blk := ir.Block_Id(fn.operand_b[v])
 		f_blk := ir.Block_Id(fn.operand_c[v])
 		if skip_cmp_v != ir.NO_VALUE && cond == skip_cmp_v {
-			cc, is_flt_eq, is_flt_ne := ssa_emit_compare_flags(em, skip_cmp_v)
+			cc: u8
+			is_flt_eq, is_flt_ne: bool
+			if cg.release && ssa_flags_kept(fn, em.folded, em.fused_compares, blk) {
+				// The flags of the comparison of the one predecessor hold this one, in release: the test at each fused
+				// branch cost 0.15% of a debug build of `src/driver`, and a walk of each block 0.25%.
+				_, _, compare_op, _ := ssa_compare_form(fn, em.folded, skip_cmp_v)
+				cc = ssa_int_cc(compare_op, (fn.flags[skip_cmp_v] & ir.FLAG_SIGNED) != 0)
+			} else {
+				cc, is_flt_eq, is_flt_ne = ssa_emit_compare_flags(em, skip_cmp_v)
+			}
 			if is_flt_eq {
 				// True iff !PF && ZF
 				ssa_emit_jcc_to(em, encoder.CC_P, f_blk)
@@ -4355,7 +4423,9 @@ ssa_call_effects :: proc(cg: ^backend.Codegen, fn: ^ir.Ir_Function, convention: 
 				results[v] = p.types[checker.type_unwrap_distinct(p, return_type)].size
 			}
 		} else if op == .Intrinsic {
-			gprs[v] = SSA_INTRINSIC_CLOBBER_GPRS
+			// A fence and `pause` write no register.
+			kind := ir.Intrinsic_Kind(fn.operand_a[v])
+			if kind != .Fence && kind != .Pause do gprs[v] = SSA_INTRINSIC_CLOBBER_GPRS
 		}
 	}
 	convention.call_general = gprs
