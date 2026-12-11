@@ -144,7 +144,13 @@ if ($Test) {
 
     foreach ($name in @("seed_load", "seed_constants")) {
         $bin = Join-Path $VerifyOut "$name.exe"
-        $out = & $seedPath --target windows build (Join-Path $BootDir "tests\$name") -o $bin 2>&1
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            $out = & $seedPath --target windows build (Join-Path $BootDir "tests\$name") -o $bin 2>&1
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
         if ($LASTEXITCODE -ne 0) { throw ("seed.exe failed building {0}: {1}" -f $name, ($out -join "`n")) }
         & $bin
         if ($LASTEXITCODE -ne 0) { throw ("{0}.exe exited with code {1}" -f $name, $LASTEXITCODE) }
@@ -152,13 +158,25 @@ if ($Test) {
     }
 
     foreach ($refused in Get-ChildItem -Directory (Join-Path $BootDir "tests\seed_constants_refused") | Sort-Object Name) {
-        $null = & $seedPath --target windows build $refused.FullName -o (Join-Path $VerifyOut ("refused_{0}.exe" -f $refused.Name)) 2>&1
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            $null = & $seedPath --target windows build $refused.FullName -o (Join-Path $VerifyOut ("refused_{0}.exe" -f $refused.Name)) 2>&1
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
         if ($LASTEXITCODE -eq 0) { throw ("seed.exe accepted seed_constants_refused\{0}" -f $refused.Name) }
         $negCount += 1
     }
 
     foreach ($name in @("seed_refuses", "seed_string_order", "seed_foreign_library")) {
-        $null = & $seedPath --target windows build (Join-Path $BootDir "tests\$name") -o (Join-Path $VerifyOut "$name.exe") 2>&1
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            $null = & $seedPath --target windows build (Join-Path $BootDir "tests\$name") -o (Join-Path $VerifyOut "$name.exe") 2>&1
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
         if ($LASTEXITCODE -eq 0) { throw "seed.exe accepted $name" }
         $negCount += 1
     }
