@@ -141,6 +141,11 @@ append_argument_mangle :: proc(p: ^Program, builder: ^strings.Builder, key: Type
 	_, _ = strings.builder_write_hex(builder, p.poly_strings[value].hash, 16)
 }
 
+// Writes the part of a mangled name for the type `tid`, never its number, which a type added elsewhere changes
+// (src/md/infrastructure/compiler_architecture.md, "Determinism", rule 8). A type of the language writes its name; a
+// type declared in a body the name that its declaration gave it (`Type_Info.mangled_name_index`); another named type
+// `<module>.<name>`, and an instance of a polymorphic record the name of its template and its arguments; a pointer, a
+// slice, an array or a vector its form; and any other type with no name `h` and the hash of its structure.
 append_type_mangle :: proc(p: ^Program, builder: ^strings.Builder, tid: Type_Id) {
 	if u32(tid) >= POLY_VAL_TAG_BIT {
 		_ = strings.builder_write_byte(builder, 'v')
@@ -152,11 +157,31 @@ append_type_mangle :: proc(p: ^Program, builder: ^strings.Builder, tid: Type_Id)
 		return
 	}
 	t := p.types[tid]
+	if t.mangled_name_index != 0 && t.mangled_name_index <= p.type_mangled_name_count {
+		_, _ = strings.builder_write_string(builder, p.type_mangled_names[t.mangled_name_index - 1])
+		return
+	}
 	if len(t.name) > 0 {
+		if tid >= TYPE_FIRST_USER && t.poly_origin_sym != 0 && t.poly_origin_sym < p.symbol_count {
+			// `Pair$int` of a template `Pair`: the template as a type writes its module, then the arguments.
+			template := p.symbols[t.poly_origin_sym]
+			if template.type_id != TYPE_INVALID && template.type_id != tid && strings.has_prefix(t.name, template.name) {
+				append_type_mangle(p, builder, template.type_id)
+				_, _ = strings.builder_write_string(builder, t.name[len(template.name):])
+				return
+			}
+		}
+		if tid >= TYPE_FIRST_USER && u32(t.module_index) < p.module_count {
+			append_module_qualifier(p, builder, t.module_index)
+			_ = strings.builder_write_byte(builder, '.')
+		}
 		_, _ = strings.builder_write_string(builder, t.name)
 		return
 	}
 	if t.kind == .Pointer {
+		// `^T`, `[^]T` and their `volatile` forms are four types.
+		if t.is_volatile do _ = strings.builder_write_byte(builder, 'v')
+		if t.is_multi do _ = strings.builder_write_byte(builder, 'm')
 		_, _ = strings.builder_write_string(builder, "ptr_")
 		append_type_mangle(p, builder, t.element_type)
 		return
@@ -192,6 +217,11 @@ append_type_mangle :: proc(p: ^Program, builder: ^strings.Builder, tid: Type_Id)
 		else do _, _ = strings.builder_write_string(builder, "arr")
 		_, _ = strings.builder_write_i64(builder, i64(t.array_length))
 		_ = strings.builder_write_byte(builder, '_')
+		if t.index_enum != 0 {
+			// `[Color]int` is another type than `[3]int`.
+			append_type_mangle(p, builder, t.index_enum)
+			_ = strings.builder_write_byte(builder, '_')
+		}
 		append_type_mangle(p, builder, t.element_type)
 		return
 	}
@@ -202,8 +232,148 @@ append_type_mangle :: proc(p: ^Program, builder: ^strings.Builder, tid: Type_Id)
 		append_type_mangle(p, builder, t.element_type)
 		return
 	}
-	_ = strings.builder_write_byte(builder, 't')
-	_, _ = strings.builder_write_i64(builder, i64(tid))
+	structure := strings.builder_make(0, memory.arena_allocator(p.arena))
+	append_type_structure(p, &structure, tid)
+	_ = strings.builder_write_byte(builder, 'h')
+	_, _ = strings.builder_write_hex(builder, poly_string_hash(strings.to_string(&structure)), 16)
+}
+
+// Writes the name of the module `module_index` in a mangled name: the `#module` name of the root module, of which a
+// program has one; the output path of a module of a collection (`std:media/image`), which no folder of the host enters;
+// and for a module of the program, its folder relative to the folder of the root after `./` or `../` (`./image`,
+// `../commands`), which a module name never starts with. Two modules of one `#module` name (`std:media/image` and
+// `std:binary/image` are both `image`) so give two names, and each name is the same for each working folder and each
+// way that a command names the root (src/md/infrastructure/compiler_architecture.md, "Determinism", rule 8). A module
+// that the program imports by an absolute path keeps that path, which its source writes.
+append_module_qualifier :: proc(p: ^Program, builder: ^strings.Builder, module_index: Module_Id) {
+	module := &p.modules[module_index]
+	if module_index == 0 {
+		_, _ = strings.builder_write_string(builder, module.name)
+		return
+	}
+	if len(module.collection) > 0 {
+		_, _ = strings.builder_write_string(builder, module.output_path)
+		return
+	}
+	// The output path of a module of the program joins its import to the output path of the module that imports it,
+	// from the root as the command named it: the way from the root to it does not depend on that name.
+	root := p.modules[0].output_path
+	if strings.has_suffix(root, ".fm") do root = path_folder(root)
+	relative, relative_ok := path_relative(p.arena, root, module.output_path)
+	if !relative_ok {
+		_, _ = strings.builder_write_string(builder, module.output_path)
+		return
+	}
+	if !strings.has_prefix(relative, "..") do _, _ = strings.builder_write_string(builder, "./")
+	_, _ = strings.builder_write_string(builder, relative)
+}
+
+// Writes the structure of the type `tid`, which has no name, for the hash that names it (`append_type_mangle`): its
+// kind, its flags, the alignment and the length that it declares, the names of the fields of a record, the convention
+// of a procedure, and the mangled names of the types that it holds. A named type that it holds ends the walk, so a type
+// that holds itself is written once; a type with no name holds no type that holds it, and the nest of types has a limit
+// (`TYPE_NEST_LIMIT`).
+append_type_structure :: proc(p: ^Program, builder: ^strings.Builder, tid: Type_Id) {
+	t := p.types[tid]
+	flags := u64(0)
+	if t.is_signed do flags |= 1 << 0
+	if t.is_multi do flags |= 1 << 1
+	if t.is_volatile do flags |= 1 << 2
+	if t.is_big_endian do flags |= 1 << 3
+	if t.is_soa do flags |= 1 << 4
+	if t.is_aosoa do flags |= 1 << 5
+	if t.is_pure do flags |= 1 << 6
+	if t.is_packed do flags |= 1 << 7
+	if t.is_raw_union do flags |= 1 << 8
+	if t.has_placed_fields do flags |= 1 << 9
+	if t.is_no_nil do flags |= 1 << 10
+	if t.is_c_vararg do flags |= 1 << 11
+	if t.is_noreturn do flags |= 1 << 12
+	// The sizes and the offsets of the layout are left out: an instance can be named before the layout of its type.
+	numbers := [?]i64{i64(t.kind), i64(flags), i64(t.explicit_align), i64(t.array_length), i64(t.rel_base_size), t.bit_set_low, i64(t.field_count), i64(t.return_count)}
+	for number in numbers {
+		_, _ = strings.builder_write_i64(builder, number)
+		_ = strings.builder_write_byte(builder, ',')
+	}
+	components := [?]Type_Id{t.element_type, t.index_enum, t.bit_set_backing, t.return_type}
+	for component in components {
+		_ = strings.builder_write_byte(builder, '(')
+		if component != TYPE_INVALID do append_type_mangle(p, builder, component)
+		_ = strings.builder_write_byte(builder, ')')
+	}
+	if t.kind == .Proc || t.kind == .Closure {
+		append_abi_structure(p, builder, t.calling_convention, t.abi_id)
+	}
+	if t.kind == .Enum {
+		for index in u32(0) ..< t.field_count {
+			value := p.enum_values[t.first_field + index]
+			_, _ = strings.builder_write_string(builder, value.name)
+			_ = strings.builder_write_byte(builder, '=')
+			_, _ = strings.builder_write_i64(builder, value.value)
+			_ = strings.builder_write_byte(builder, ',')
+			_, _ = strings.builder_write_hex(builder, value.value_hi)
+			_ = strings.builder_write_byte(builder, ';')
+		}
+		return
+	}
+	// A procedure type is one type whatever the names of its parameters (`canonical_proc_type`): they are no part of it.
+	field_names := t.kind != .Proc && t.kind != .Closure && t.kind != .Tuple
+	field_lists := [2][2]u32{{t.first_field, t.field_count}, {t.first_return, t.return_count}}
+	for list in field_lists {
+		for index in u32(0) ..< list[1] {
+			field := p.fields[list[0] + index]
+			if field_names do _, _ = strings.builder_write_string(builder, field.name)
+			_ = strings.builder_write_byte(builder, ':')
+			append_type_mangle(p, builder, field.type_id)
+			field_flags := u64(0)
+			if field.is_variadic do field_flags |= 1 << 0
+			if field.is_c_vararg do field_flags |= 1 << 1
+			if field.is_any_int do field_flags |= 1 << 2
+			if field.is_using do field_flags |= 1 << 3
+			if field.is_placed do field_flags |= 1 << 4
+			_ = strings.builder_write_byte(builder, ',')
+			_, _ = strings.builder_write_i64(builder, i64(field_flags))
+			if t.kind == .Bit_Field {
+				_ = strings.builder_write_byte(builder, ',')
+				_, _ = strings.builder_write_i64(builder, i64(field.bit_width))
+			}
+			_ = strings.builder_write_byte(builder, ';')
+		}
+		_ = strings.builder_write_byte(builder, '|')
+	}
+}
+
+// Writes the calling convention of a procedure type for its structure: the convention, then its descriptor. A
+// descriptor of `#abi(...)` takes the next id in the order of the program, so its fields are written, not its id.
+append_abi_structure :: proc(p: ^Program, builder: ^strings.Builder, convention: Calling_Convention, abi_id: Abi_Id) {
+	_, _ = strings.builder_write_i64(builder, i64(convention))
+	_ = strings.builder_write_byte(builder, '[')
+	if u32(abi_id) >= p.abi_descriptor_count {
+		_, _ = strings.builder_write_i64(builder, i64(u32(abi_id)))
+		_ = strings.builder_write_byte(builder, ']')
+		return
+	}
+	descriptor := p.abi_descriptors[u32(abi_id)]
+	numbers := [?]i64{
+		i64(descriptor.architecture), i64(descriptor.integer_argument_count), i64(descriptor.float_argument_count), i64(descriptor.slot_pairing),
+		i64(descriptor.integer_return_count), i64(descriptor.float_return_count), i64(transmute(u64)descriptor.preserved_registers),
+		i64(descriptor.shadow_space), i64(descriptor.stack_alignment), i64(descriptor.aggregate_rule), i64(descriptor.indirect_return_mode),
+		i64(descriptor.indirect_return_register), 1 if descriptor.indirect_return_in_return_register else 0, i64(descriptor.context_mode),
+		i64(descriptor.variadic_arguments_rule), i64(descriptor.return_kind),
+	}
+	for number in numbers {
+		_, _ = strings.builder_write_i64(builder, number)
+		_ = strings.builder_write_byte(builder, ',')
+	}
+	registers := [4][]Abi_Register{descriptor.integer_arguments[:descriptor.integer_argument_count], descriptor.float_arguments[:descriptor.float_argument_count], descriptor.integer_returns[:descriptor.integer_return_count], descriptor.float_returns[:descriptor.float_return_count]}
+	for list in registers {
+		for register in list {
+			_, _ = strings.builder_write_i64(builder, i64(register))
+			_ = strings.builder_write_byte(builder, ',')
+		}
+		_ = strings.builder_write_byte(builder, '|')
+	}
+	_ = strings.builder_write_byte(builder, ']')
 }
 
 poly_hash_key :: proc(template_sym: u32, is_proc: bool, args: []Type_Id, is_val: []bool, vals: []i64) -> u32 {
@@ -1034,8 +1204,13 @@ types_modify_convertible :: proc(p: ^Program, dst: Type_Id, src: Type_Id) -> boo
 	return false
 }
 
+// Runs the `#modify` block of the polymorphic procedure `template_sym` on a copy of it, before the search for the
+// instance. The block runs only at compile time: the procedures of its literals leave the program after the run, so a
+// second call (or a second check of one call) makes its own, with the same names, and no procedure of a block reaches
+// an output (src/md/infrastructure/compiler_architecture.md, "Determinism", rule 8).
 eval_poly_modify_clause :: proc(
 	p:                 ^Program,
+	template_sym:      u32,
 	tsym_file:         File_Id,
 	tsym_mod:          Module_Id,
 	modify_node:       u32,
@@ -1054,9 +1229,16 @@ eval_poly_modify_clause :: proc(
 	}
 	mod_fi, mod_block, clone_ok := clone_subtree_for_expand(p, tsym_file, modify_node, call_file, call_tok)
 	if !clone_ok do return false
+	symbols_before := p.symbol_count
+	defer {
+		for symbol in symbols_before ..< p.symbol_count {
+			if p.symbols[symbol].kind == .Proc && p.symbols[symbol].file_index == mod_fi do procedure_retire(p, symbol)
+		}
+	}
 
 	mod_bc: Body_Checker = ---
 	body_checker_init(&mod_bc, p, mod_fi, tsym_mod, 0, TYPE_INVALID)
+	mod_bc.owner_symbol = template_sym
 	mod_bc.in_modify_block = true
 	saved_local_count := p.local_count
 	mod_lids: [MAX_POLY_PARAMS]u32
@@ -1383,7 +1565,7 @@ instantiate_poly_proc :: proc(bc: ^Body_Checker, template_sym: u32, call_node: u
 	has_modify := tdecl.modify_block != parser.NO_NODE
 	if has_modify {
 		if !eval_poly_modify_clause(
-			p, tsym.file_index, tsym.module_index, tdecl.modify_block,
+			p, template_sym, tsym.file_index, tsym.module_index, tdecl.modify_block,
 			bc.file_index, cn.token,
 			ordered_names[:], key_types[:], ordered_is_val[:], ordered_vals[:], ordered_val_types[:], ordered_count,
 		) {
@@ -1870,8 +2052,8 @@ clone_subtree_for_expand :: proc(p: ^Program, src_file_idx: File_Id, root_decl_n
 		node_symbols      = ([^]u32)(raw_data(ns_bytes))[:node_count],
 		insert_file       = tf.insert_file,
 		insert_token      = tf.insert_token,
-		expand_call_file  = tf.expand_call_file,
-		expand_call_token = tf.expand_call_token,
+		place_file        = tf.place_file,
+		place_token       = tf.place_token,
 	}
 	return inst_file_id, cloned_decl_node, true
 }
@@ -2030,10 +2212,25 @@ expand_macro_call :: proc(bc: ^Body_Checker, macro_sym: u32, call_node: u32) -> 
 	}
 
 	// Clone only the macro declaration subtree so every expansion has independent AST nodes, node_types, and node_symbols.
-	inst_file_id, cloned_decl_node, clone_ok := clone_subtree_for_expand(p, tsym.file_index, tsym.decl_node, caller_file, cn.token)
-	if !clone_ok do return TYPE_INVALID
-	p.files[inst_file_id].expand_call_file = u32(caller_file) + 1
-	p.files[inst_file_id].expand_call_token = cn.token
+	// A second check of the call (an argument of a polymorphic call, a body that checks again after a wait) takes the
+	// copy of the first check, so the literals of the copy keep their procedures (src/md/infrastructure/
+	// compiler_architecture.md, "Determinism", rule 8).
+	inst_file_id := NO_FILE
+	cloned_decl_node := parser.NO_NODE
+	if previous := cf.node_symbols[call_node]; previous >= EXPAND_SYMBOL_BASE && previous < BUILTIN_SYMBOL_BASE && previous - EXPAND_SYMBOL_BASE < p.expand_instance_count {
+		held := p.expand_instances[previous - EXPAND_SYMBOL_BASE]
+		if held.macro_sym == macro_sym && held.call_file == caller_file && held.call_token == cn.token {
+			inst_file_id = held.body_file
+			cloned_decl_node = p.files[held.body_file].ast.root
+		}
+	}
+	if inst_file_id == NO_FILE {
+		clone_ok: bool
+		inst_file_id, cloned_decl_node, clone_ok = clone_subtree_for_expand(p, tsym.file_index, tsym.decl_node, caller_file, cn.token)
+		if !clone_ok do return TYPE_INVALID
+		p.files[inst_file_id].place_file = u32(caller_file) + 1
+		p.files[inst_file_id].place_token = cn.token
+	}
 	cdecl := p.files[inst_file_id].ast.nodes[cloned_decl_node]
 	cloned_tparams: [MAX_POLY_PROC_PARAMS]u32
 	ct_idx := u32(0)
@@ -2508,6 +2705,67 @@ expand_macro_call :: proc(bc: ^Body_Checker, macro_sym: u32, call_node: u32) -> 
 	return mpt.return_type
 }
 
+// Writes the part of a mangled name for the constant `constant_id`, by its value, as the cache of the instances compares
+// it (`bake_ct_values_equal`): an integer `v<value>`, a `typeid` the mangled name of its type, a string `s<hash>`, and
+// another value `h<hash>` of its type and its contents.
+append_constant_mangle :: proc(p: ^Program, builder: ^strings.Builder, constant_id: u32) {
+	if constant_id == 0 || constant_id >= p.ct_value_count {
+		_, _ = strings.builder_write_string(builder, "invalid")
+		return
+	}
+	value := p.ct_values[constant_id]
+	if value.kind == .Int && type_unwrap_distinct(p, value.type_id) == TYPE_TYPEID {
+		append_type_mangle(p, builder, Type_Id(u32(value.int_val)))
+		return
+	}
+	if value.kind == .Int && value.int_hi == 0 {
+		_ = strings.builder_write_byte(builder, 'v')
+		_, _ = strings.builder_write_i64(builder, value.int_val)
+		return
+	}
+	if value.kind == .String {
+		_ = strings.builder_write_byte(builder, 's')
+		_, _ = strings.builder_write_hex(builder, poly_string_hash(value.str_val), 16)
+		return
+	}
+	contents := strings.builder_make(0, memory.arena_allocator(p.arena))
+	append_constant_contents(p, &contents, constant_id)
+	_ = strings.builder_write_byte(builder, 'h')
+	_, _ = strings.builder_write_hex(builder, poly_string_hash(strings.to_string(&contents)), 16)
+}
+
+// Writes the type and the contents of the constant `constant_id` for the hash that names it (`append_constant_mangle`):
+// the parts that `bake_ct_values_equal` compares. Elements nest as the value does, to the limit of the nest of a
+// constant.
+append_constant_contents :: proc(p: ^Program, builder: ^strings.Builder, constant_id: u32) {
+	if constant_id == 0 || constant_id >= p.ct_value_count do return
+	value := p.ct_values[constant_id]
+	_, _ = strings.builder_write_i64(builder, i64(value.kind))
+	_ = strings.builder_write_byte(builder, ':')
+	append_type_mangle(p, builder, value.type_id)
+	_ = strings.builder_write_byte(builder, ':')
+	switch value.kind {
+	case .Int:
+		_, _ = strings.builder_write_i64(builder, value.int_val)
+		_ = strings.builder_write_byte(builder, ',')
+		_, _ = strings.builder_write_hex(builder, value.int_hi)
+	case .Float:
+		_, _ = strings.builder_write_hex(builder, transmute(u64)value.float_val)
+	case .String, .Code, .Bytes:
+		_, _ = strings.builder_write_i64(builder, i64(len(value.str_val)))
+		_ = strings.builder_write_byte(builder, ',')
+		_, _ = strings.builder_write_string(builder, value.str_val)
+	case .Aggregate:
+		_, _ = strings.builder_write_i64(builder, i64(value.elem_count))
+		for index in u32(0) ..< value.elem_count {
+			_ = strings.builder_write_byte(builder, '[')
+			append_constant_contents(p, builder, value.first_elem + index)
+			_ = strings.builder_write_byte(builder, ']')
+		}
+	case .Invalid, .Pointer:
+	}
+}
+
 bake_ct_values_equal :: proc(p: ^Program, a_id: u32, b_id: u32) -> bool {
 	if a_id == b_id do return true
 	if a_id == 0 || b_id == 0 || a_id >= p.ct_value_count || b_id >= p.ct_value_count do return false
@@ -2868,10 +3126,25 @@ resolve_bake_arguments :: proc(p: ^Program, bc: ^Body_Checker, file_index: File_
 	}
 
 	bake_idx := p.bake_instance_count
+	// `<procedure>$bake`, then `$<parameter>.<value>` for each baked parameter: the key of the instance, never the count
+	// of the instances (src/md/infrastructure/compiler_architecture.md, "Determinism", rule 8).
 	nb := strings.builder_make(0, memory.arena_allocator(p.arena))
 	_, _ = strings.builder_write_string(&nb, tsym.name)
 	_, _ = strings.builder_write_string(&nb, "$bake")
-	_, _ = strings.builder_write_i64(&nb, i64(bake_idx))
+	for i in u32(0) ..< tparam_count {
+		if (baked_mask & (u32(1) << i)) == 0 do continue
+		_ = strings.builder_write_byte(&nb, '$')
+		_, _ = strings.builder_write_string(&nb, tparam_names[i])
+		_ = strings.builder_write_byte(&nb, '.')
+		if baked_is_proc[i] {
+			baked := p.symbols[baked_proc_sym[i]]
+			append_module_qualifier(p, &nb, baked.module_index)
+			_ = strings.builder_write_byte(&nb, '.')
+			_, _ = strings.builder_write_string(&nb, baked.name)
+		} else {
+			append_constant_mangle(p, &nb, baked_ct_id[i])
+		}
+	}
 	mangled_name := strings.to_string(&nb)
 
 	new_sid := symbol_add(p)

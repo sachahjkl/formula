@@ -541,6 +541,18 @@ type_is_wide_bit_set :: proc(p: ^checker.Program, type_id: checker.Type_Id) -> b
 	return info.kind == .Bit_Set && info.size == 16
 }
 
+// True when `node` names a constant of a scalar kind (an enumeration, a set), not an aggregate one in read-only data.
+lower_names_constant :: proc(lower: ^Lowerer, node: u32) -> bool #no_bounds_check {
+	p := lower.program
+	f := &p.files[lower.file_index]
+	kind := f.ast.nodes[node].kind
+	if kind != .Expr_Ident && kind != .Expr_Selector do return false
+	symbol := f.node_symbols[node]
+	if symbol == 0 || symbol >= p.symbol_count do return false
+	s := &p.symbols[symbol]
+	return s.kind == .Const && !s.const_is_array && !s.const_is_string
+}
+
 // The two words of the wide `bit_set` expression `node` of type `set_type`.
 lower_wide_set :: proc(lower: ^Lowerer, node: u32, set_type: checker.Type_Id) -> (low: Value_Id, high: Value_Id) #no_bounds_check {
 	p := lower.program
@@ -552,6 +564,13 @@ lower_wide_set :: proc(lower: ^Lowerer, node: u32, set_type: checker.Type_Id) ->
 		value := p.ct_values[symbol - checker.CT_SYMBOL_BASE]
 		if value.kind != .Int do return lower_fail(lower, node), NO_VALUE
 		return ir_constant_new(lower.function, .Integer_64, value.int_val), ir_constant_new(lower.function, .Integer_64, i64(value.int_hi))
+	}
+	// A named constant: the checker keeps both words of a set of 16 bytes, which has no storage of its own.
+	if lower_names_constant(lower, node) {
+		constant := checker.eval_const_typed(p, lower.file_index, node, true)
+		if !constant.ok do return lower_fail(lower, node), NO_VALUE
+		word_low, word_high := checker.constant_set_words(constant)
+		return ir_constant_new(lower.function, .Integer_64, i64(word_low)), ir_constant_new(lower.function, .Integer_64, i64(word_high))
 	}
 	#partial switch n.kind {
 	case .Expr_Compound:
@@ -2051,6 +2070,18 @@ lower_ct_value_into :: proc(lower: ^Lowerer, dst_addr: Value_Id, tid: checker.Ty
 	lower_reject(lower)
 }
 
+// True when `node` reads a lane of a vector that lives in a register, which has no address
+// (src/md/infrastructure/backends.md, "A lane of a vector in a register has no address").
+lower_lane_of_register :: proc(lower: ^Lowerer, node: u32) -> bool #no_bounds_check {
+	p := lower.program
+	f := &p.files[lower.file_index]
+	n := f.ast.nodes[node]
+	if n.kind != .Expr_Index || n.a == parser.NO_NODE do return false
+	base_type := f.node_types[n.a]
+	if base_type == checker.TYPE_INVALID || p.types[checker.type_unwrap_distinct(p, base_type)].kind != .Simd do return false
+	return !lower_is_place(lower, n.a)
+}
+
 // Boxes a value into the `any` at `dst_addr`: `data` is the address of the value and `id` the typeid of its concrete
 // type, as the checker records each coercion (`Source_File.any_temp_locals`). An lvalue gives its own address; another
 // value goes first into its temporary. A coercion with no record (a default parameter, a global) refuses.
@@ -2067,9 +2098,11 @@ lower_any_box_into :: proc(lower: ^Lowerer, node: u32, dst_addr: Value_Id) #no_b
 	concrete := checker.checker_any_concrete_type(p, source_type)
 	record := f.any_temp_locals[node] if len(f.any_temp_locals) > int(node) else u32(0)
 	data: Value_Id
-	if record == checker.ANY_TEMP_DIRECT_LVALUE {
+	if record == checker.ANY_TEMP_DIRECT_LVALUE && !lower_lane_of_register(lower, node) {
 		data = lower_address(lower, node)
 	} else if record > 0 {
+		// A temporary of the checker, or a fresh slot: a lane of a vector in a register has no address, which the checker
+		// cannot know, since the machine decides which vectors live in a register.
 		temporary := record - 1
 		if temporary >= lower.first_local && temporary < lower.first_local + lower.local_count && lower.local_is_slot[temporary - lower.first_local] {
 			data = lower.local_slots[temporary - lower.first_local]
@@ -2214,7 +2247,7 @@ lower_expr_into :: proc(lower: ^Lowerer, node: u32, dst_addr: Value_Id, target_t
 		}
 	}
 
-	if tinfo.kind == .Bit_Set && tinfo.size == 16 && (checker.node_sym_is_ct(f.node_symbols[node]) || n.kind == .Expr_Compound || n.kind == .Expr_Unary || n.kind == .Expr_Binary) {
+	if tinfo.kind == .Bit_Set && tinfo.size == 16 && (checker.node_sym_is_ct(f.node_symbols[node]) || n.kind == .Expr_Compound || n.kind == .Expr_Unary || n.kind == .Expr_Binary || lower_names_constant(lower, node)) {
 		low, high := lower_wide_set(lower, node, target_type)
 		if lower.failed do return
 		lower_store(lower, dst_addr, low, 0)
@@ -5894,6 +5927,15 @@ lower_expr_scalar :: proc(lower: ^Lowerer, node: u32) -> Value_Id #no_bounds_che
 			right_kind := p.types[checker.type_unwrap_distinct(p, rtid)].kind if rtid != checker.TYPE_INVALID else checker.Type_Kind.Void
 			if tid != checker.TYPE_INVALID && p.types[checker.type_unwrap_distinct(p, tid)].kind == .Simd {
 				return lower_vector_compare(lower, node)
+			}
+			// Two untyped constants compare exactly, on 128 bits, as the checker folds them: as two `int` values,
+			// `0xFFFFFFFFFFFFFFFF > 0` was false (src/md/features/language.md, "An untyped integer constant is exact").
+			if checker.is_untyped_const_numeric_expr(p, lower.file_index, n.a) && checker.is_untyped_const_numeric_expr(p, lower.file_index, n.b) {
+				if holds, known := checker.eval_const_int(p, lower.file_index, node); known {
+					result_kind, _ := ir_type_from_checker(p, tid)
+					if result_kind == .Void do result_kind = .Unsigned_8
+					return ir_constant_new(lower.function, result_kind, 1 if holds != 0 else 0)
+				}
 			}
 			if (tk == .Equal_Equal || tk == .Bang_Equal) && (left_kind == .Cstring || right_kind == .Cstring) && f.ast.nodes[n.a].kind != .Expr_Nil && f.ast.nodes[n.b].kind != .Expr_Nil {
 				left := lower_expr_scalar(lower, n.a)
