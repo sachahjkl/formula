@@ -1109,17 +1109,931 @@ Ra_Interval :: struct {
 	value:              ir.Value_Id,
 	start:              u32,
 	end:                u32,
-	weight:             u64,
 	hint:               ir.Value_Id, // preferred value to share register with (ir.NO_VALUE if none)
-	used_in_loops:      u64,      // bitmask of hot loops (0..63) where this value is defined or used
-	pass_through_loops: u64,      // bitmask of hot loops (0..63) spanned with zero uses inside
-	max_use_depth:      u8,       // maximum non-cold natural loop depth of any def or use
-	is_float:           bool,
-	no_call:            bool, // crosses a Call
 	call_general:       u32,  // the registers that the calls it crosses destroy
 	call_float:         u32,
+	max_use_depth:      u8,   // maximum non-cold natural loop depth of any def or use
+	is_float:           bool,
+	no_call:            bool, // crosses a Call
 	no_wide_result:     bool, // crosses a Divide/Remainder
 	no_block:           bool, // crosses a Copy/Zero/Move_Memory/Fill_Zero that uses the block registers, or a call
+	weight:             u64,
+	used_in_loops:      u64,  // bitmask of hot loops (0..63) where this value is defined or used
+	pass_through_loops: u64,  // bitmask of hot loops (0..63) spanned with zero uses inside
+}
+
+// Pass 2 of register allocation: collect instruction operand uses, weights, local ends, 2-address hints,
+// cross-block use records, and slot-addressing instructions.
+@(private = "file")
+ra_collect_uses :: proc(
+	function: ^ir.Ir_Function,
+	arena: ^memory.Arena,
+	cfg: ^ir.Ir_Cfg,
+	block_order: []ir.Block_Id,
+	order_count: u32,
+	cold_blocks: [^]u8,
+	block_loop_mask: [^]u64,
+	tracked_loops: u32,
+	single_acyclic: bool,
+	ivs: [^]Ra_Interval,
+	val_to_iv: [^]u32,
+	vpos: [^]u32,
+	vblock: [^]ir.Block_Id,
+	bend: [^]u32,
+	iv_global: [^]u32,
+	global_iv: [^]u32,
+	cross_use_blk: ^ir.U32_List,
+	cross_use_gidx: ^ir.U32_List,
+	slots: ^Slot_Analysis,
+	operands: [^]ir.Value_Id,
+) -> (global_count: u32, ok: bool) #no_bounds_check {
+	vcount := function.value_count
+	blocks := function.block_count
+	ops := function.ops
+	types := function.types
+	op_a := function.operand_a
+	op_b := function.operand_b
+	op_c := function.operand_c
+	has_repl := function.has_replacements
+	slots_active := slots.active
+	slot_origin := slots.origin
+	extra_items := function.extra.items
+	for oi in u32(0) ..< order_count {
+		blk := block_order[oi]
+		raw_depth := cfg.block_depths[blk]
+		depth := raw_depth if raw_depth <= RA_MAX_LOOP_DEPTH else RA_MAX_LOOP_DEPTH
+		loop_w := u64(1) if cold_blocks[blk] != 0 else (u64(1) << ((depth + 1) * RA_LOOP_WEIGHT_SHIFT))
+		blk_mask := block_loop_mask[blk] if tracked_loops > 0 else u64(0)
+		blk_hot_depth := u8(0) if cold_blocks[blk] != 0 else (u8(255) if raw_depth > 255 else u8(raw_depth))
+
+		list := &function.block_instructions[blk]
+		items := list.items
+		count := list.count
+		preds := &function.block_predecessors[blk]
+		for k in u32(0) ..< count {
+			v := items[k]
+			op := ops[v]
+			if op == .Nop do continue
+			pos := vpos[v]
+			if op == .Phi {
+				plist := op_c[v]
+				if plist == u32(ir.NO_VALUE) do continue
+				pcount := extra_items[plist]
+				phi_addresses_slot := false
+				for pi in u32(0) ..< pcount {
+					raw_arg := ir.Value_Id(extra_items[plist + 1 + pi])
+					arg := ir.ir_operand(function, raw_arg) if has_repl else raw_arg
+					if u32(arg) < vcount {
+						if slots_active && slot_origin[arg] != ir.NO_VALUE do phi_addresses_slot = true
+						aidx := val_to_iv[arg]
+						if aidx != RA_NO_INTERVAL {
+							iv_arg := &ivs[aidx]
+							iv_arg.weight += loop_w
+							if pi < preds.count {
+								pblk := preds.items[pi]
+								if bend[pblk] > iv_arg.end do iv_arg.end = bend[pblk]
+								if tracked_loops > 0 && u32(pblk) < blocks {
+									iv_arg.used_in_loops |= block_loop_mask[pblk]
+									if cold_blocks[pblk] == 0 {
+										pd := cfg.block_depths[pblk]
+										pd8 := u8(255) if pd > 255 else u8(pd)
+										if pd8 > iv_arg.max_use_depth do iv_arg.max_use_depth = pd8
+									}
+								}
+							}
+							if iv_arg.hint == ir.NO_VALUE do iv_arg.hint = v
+							if val_to_iv[v] != RA_NO_INTERVAL && ivs[val_to_iv[v]].hint == ir.NO_VALUE {
+								ivs[val_to_iv[v]].hint = arg
+							}
+							if !single_acyclic {
+								gidx := iv_global[aidx]
+								if gidx == RA_NO_INTERVAL {
+									gidx = global_count
+									iv_global[aidx] = gidx
+									global_iv[gidx] = aidx
+									global_count += 1
+								}
+								if pi < preds.count {
+									pblk := preds.items[pi]
+									if u32(pblk) < blocks {
+										ir.u32_list_push(arena, cross_use_blk, u32(pblk) | RA_USE_AT_END)
+										ir.u32_list_push(arena, cross_use_gidx, gidx)
+									}
+								}
+							}
+						}
+					}
+				}
+				if phi_addresses_slot && !slot_note_instruction(arena, slots, function, v, blk, pos) do return 0, false
+				continue
+			}
+			operand_count := u32(0)
+			if #likely(!has_repl) {
+				val_mask := ir.IR_OP_INFOS[int(op)] >> 24
+				if val_mask != 0 {
+					if (val_mask & ir.IR_OP_VAL_A) != 0 {
+						a := op_a[v]
+						if a < vcount {
+							operands[operand_count] = ir.Value_Id(a)
+							operand_count += 1
+						}
+					}
+					if (val_mask & ir.IR_OP_VAL_B) != 0 {
+						b := op_b[v]
+						if b < vcount {
+							operands[operand_count] = ir.Value_Id(b)
+							operand_count += 1
+						}
+					}
+					if (val_mask & (ir.IR_OP_VAL_C | ir.IR_OP_VAL_LIST)) != 0 {
+						if (val_mask & ir.IR_OP_VAL_C) != 0 {
+							c := op_c[v]
+							if c < vcount {
+								operands[operand_count] = ir.Value_Id(c)
+								operand_count += 1
+							}
+						} else {
+							list_at := op_c[v]
+							if list_at != u32(ir.NO_VALUE) {
+								list_len := extra_items[list_at]
+								for li in u32(0) ..< list_len {
+									raw := extra_items[list_at + 1 + li]
+									if raw < vcount {
+										operands[operand_count] = ir.Value_Id(raw)
+										operand_count += 1
+									}
+								}
+							}
+						}
+					}
+				}
+			} else {
+				operand_count = ir.ir_value_operands(function, v, operands)
+			}
+			addresses_slot := false
+			for j in u32(0) ..< operand_count {
+				x := operands[j]
+				if slots_active && slot_origin[x] != ir.NO_VALUE do addresses_slot = true
+				xidx := val_to_iv[x]
+				if xidx != RA_NO_INTERVAL {
+					iv_x := &ivs[xidx]
+					iv_x.weight += loop_w
+					if pos > iv_x.end do iv_x.end = pos
+					if tracked_loops > 0 {
+						iv_x.used_in_loops |= blk_mask
+						if blk_hot_depth > iv_x.max_use_depth do iv_x.max_use_depth = blk_hot_depth
+					}
+					if !single_acyclic && vblock[x] != blk {
+						gidx := iv_global[xidx]
+						if gidx == RA_NO_INTERVAL {
+							gidx = global_count
+							iv_global[xidx] = gidx
+							global_iv[gidx] = xidx
+							global_count += 1
+						}
+						ir.u32_list_push(arena, cross_use_blk, u32(blk))
+						ir.u32_list_push(arena, cross_use_gidx, gidx)
+					}
+				}
+			}
+			if addresses_slot && !slot_note_instruction(arena, slots, function, v, blk, pos) do return 0, false
+			// 2-address hint: result prefers `operand_a`'s register (or the accumulator `operand_c` of the 231 form of `Fma`)!
+			vidx := val_to_iv[v]
+			if vidx != RA_NO_INTERVAL && ivs[vidx].hint == ir.NO_VALUE {
+				#partial switch op {
+				case .Fma:
+					raw_c := ir.Value_Id(op_c[v])
+					c := ir.ir_operand(function, raw_c) if has_repl else raw_c
+					if u32(c) < vcount && val_to_iv[c] != RA_NO_INTERVAL {
+						ivs[vidx].hint = c
+					}
+				case .Add, .Subtract, .Multiply, .Bit_And, .Bit_Or, .Bit_Xor, .Shift_Left, .Shift_Right, .Rotate, .Vector_Value:
+					raw_a := ir.Value_Id(op_a[v])
+					a := ir.ir_operand(function, raw_a) if has_repl else raw_a
+					if u32(a) < vcount && val_to_iv[a] != RA_NO_INTERVAL {
+						ivs[vidx].hint = a
+					}
+				case .Convert:
+					// A conversion within one class of registers is an extension in place, or no instruction when it
+					// keeps the bits of its operand (`ir.ir_value_keeps_bits`).
+					raw_a := ir.Value_Id(op_a[v])
+					a := ir.ir_operand(function, raw_a) if has_repl else raw_a
+					if u32(a) < vcount && val_to_iv[a] != RA_NO_INTERVAL && (types[a] >= .Float_32) == (types[v] >= .Float_32) {
+						ivs[vidx].hint = a
+					}
+				}
+			}
+		}
+	}
+	return global_count, true
+}
+
+// Pass 4 of register allocation: mark call/div/rep clobber constraints via monotone cursors over sorted intervals,
+// pass-through loops, and address weights.
+@(private = "file")
+ra_mark_clobbers :: proc(
+	function: ^ir.Ir_Function,
+	ivs: [^]Ra_Interval,
+	sorted: [^]u32,
+	iv_count: u32,
+	iv_global: [^]u32,
+	tracked_loops: u32,
+	loop_start: [^]u32,
+	loop_end: [^]u32,
+	call_positions: ^ir.U32_List,
+	call_gpr_masks: ^ir.U32_List,
+	call_float_masks: ^ir.U32_List,
+	calls_differ: bool,
+	div_positions: ^ir.U32_List,
+	rep_positions: ^ir.U32_List,
+) #no_bounds_check {
+	vcount := function.value_count
+	ops := function.ops
+	op_a := function.operand_a
+	op_b := function.operand_b
+	has_repl := function.has_replacements
+	call_count := call_positions.count
+	call_pos := call_positions.items
+	call_gpr := call_gpr_masks.items
+	call_flt := call_float_masks.items
+	div_count := div_positions.count
+	div_pos := div_positions.items
+	rep_count := rep_positions.count
+	rep_pos := rep_positions.items
+	default_call_gpr := call_gpr[0] if call_count > 0 else u32(0)
+	default_call_float := call_flt[0] if call_count > 0 else u32(0)
+	call_idx := u32(0)
+	div_idx := u32(0)
+	rep_idx := u32(0)
+	for si in u32(0) ..< iv_count {
+		i := sorted[si]
+		iv := &ivs[i]
+		v := iv.value
+		if ops[v] == .Add {
+			raw_a := ir.Value_Id(op_a[v])
+			raw_b := ir.Value_Id(op_b[v])
+			a := ir.ir_operand(function, raw_a) if has_repl else raw_a
+			b := ir.ir_operand(function, raw_b) if has_repl else raw_b
+			if u32(a) < vcount && (ops[a] == .Slot || ops[a] == .Global_Address) && u32(b) < vcount && ops[b] == .Constant {
+				iv.weight = iv.weight >> 2
+				if iv.weight == 0 do iv.weight = 1
+			}
+		}
+		iv_start := iv.start
+		iv_end := iv.end
+		if tracked_loops > 0 && iv_global[i] != RA_NO_INTERVAL {
+			pt_mask := u64(0)
+			for li in u32(0) ..< tracked_loops {
+				ls := loop_start[li]
+				le := loop_end[li]
+				if ls < le && iv_start < ls && iv_end > le && (iv.used_in_loops & (u64(1) << li)) == 0 {
+					pt_mask |= u64(1) << li
+				}
+			}
+			iv.pass_through_loops = pt_mask
+		}
+		if iv_end <= iv_start + 1 do continue
+		next_call := RA_NO_POSITION
+		if call_idx < call_count {
+			for call_idx < call_count && call_pos[call_idx] <= iv_start {
+				call_idx += 1
+			}
+			if call_idx < call_count {
+				next_call = call_pos[call_idx]
+				if next_call < iv_end {
+					iv.no_call = true
+					if calls_differ {
+						gmask := u32(0)
+						fmask := u32(0)
+						for j := call_idx; j < call_count && call_pos[j] < iv_end; j += 1 {
+							gmask |= call_gpr[j]
+							fmask |= call_flt[j]
+						}
+						iv.call_general = gmask
+						iv.call_float = fmask
+					} else {
+						iv.call_general = default_call_gpr
+						iv.call_float = default_call_float
+					}
+				}
+			}
+		}
+		if !iv.is_float {
+			if iv_end > iv_start + 2 {
+				if div_idx < div_count {
+					for div_idx < div_count && div_pos[div_idx] <= iv_start {
+						div_idx += 1
+					}
+					if div_idx < div_count && div_pos[div_idx] < iv_end {
+						iv.no_wide_result = true
+					}
+				}
+				if rep_idx < rep_count {
+					for rep_idx < rep_count && rep_pos[rep_idx] <= iv_start {
+						rep_idx += 1
+					}
+					if rep_idx < rep_count && rep_pos[rep_idx] < iv_end {
+						iv.no_block = true
+					}
+				}
+			}
+			if !iv.no_block && next_call <= iv_end {
+				iv.no_block = true
+			}
+		}
+	}
+}
+
+// Dense bitset liveness dataflow for register allocation (`vwords == 1` fast path and multi-word path).
+@(private = "file")
+ra_dense_liveness :: proc(
+	function: ^ir.Ir_Function,
+	arena: ^memory.Arena,
+	block_order: []ir.Block_Id,
+	order_count: u32,
+	ivs: [^]Ra_Interval,
+	global_iv: [^]u32,
+	global_count: u32,
+	vwords: u32,
+	vblock: [^]ir.Block_Id,
+	bstart: [^]u32,
+	bend: [^]u32,
+	cross_use_blk: ^ir.U32_List,
+	cross_use_gidx: ^ir.U32_List,
+) -> bool #no_bounds_check {
+	blocks := function.block_count
+	ops := function.ops
+	op_a := function.operand_a
+	op_b := function.operand_b
+	op_c := function.operand_c
+	words_total := int(u64(blocks) * u64(vwords))
+	raw_sets, ok_sets := memory.arena_allocate_bytes(arena, words_total * 4 * 8, 8)
+	raw_dirty, ok_d := memory.arena_allocate_bytes_uninitialized(arena, int(blocks + 1), 1)
+	if #unlikely(!ok_sets || !ok_d) do return false
+	sets := ([^]u64)(raw_data(raw_sets))
+	live_in := sets
+	live_out := sets[words_total:]
+	blk_use := sets[words_total * 2:]
+	blk_def := sets[words_total * 3:]
+	dirty := raw_data(raw_dirty)
+
+	for oi in u32(0) ..< order_count {
+		dirty[block_order[oi]] = 1
+	}
+	succs: [ir.IR_MAX_SUCCESSORS]ir.Block_Id = ---
+	if vwords == 1 {
+		for g in u32(0) ..< global_count {
+			def_blk := vblock[ivs[global_iv[g]].value]
+			blk_def[def_blk] |= u64(1) << g
+		}
+		for ui in u32(0) ..< cross_use_blk.count {
+			entry := cross_use_blk.items[ui]
+			bit := u64(1) << cross_use_gidx.items[ui]
+			blk := entry &~ RA_USE_AT_END
+			if (entry & RA_USE_AT_END) != 0 {
+				live_out[blk] |= bit
+			} else if (blk_def[blk] & bit) == 0 {
+				blk_use[blk] |= bit
+			}
+		}
+		changed := true
+		for changed {
+			changed = false
+			for oi := int(order_count) - 1; oi >= 0; oi -= 1 {
+				blk := block_order[oi]
+				if dirty[blk] == 0 do continue
+				dirty[blk] = 0
+				out_w := live_out[blk]
+				blist := &function.block_instructions[blk]
+				if blist.count > 0 {
+					term := blist.items[blist.count - 1]
+					top := ops[term]
+					if top == .Jump {
+						succ := ir.Block_Id(op_a[term])
+						if u32(succ) < blocks do out_w |= live_in[succ]
+					} else if top == .Branch {
+						tb := ir.Block_Id(op_b[term])
+						fb := ir.Block_Id(op_c[term])
+						if u32(tb) < blocks do out_w |= live_in[tb]
+						if u32(fb) < blocks && fb != tb do out_w |= live_in[fb]
+					} else if top == .Switch {
+						sc := ir.ir_block_successors(function, blk, &succs)
+						for si in u32(0) ..< sc {
+							succ := succs[si]
+							if u32(succ) < blocks do out_w |= live_in[succ]
+						}
+					}
+				}
+				live_out[blk] = out_w
+				nw := blk_use[blk] | (out_w & ~blk_def[blk])
+				if nw != live_in[blk] {
+					live_in[blk] = nw
+					changed = true
+					preds := &function.block_predecessors[blk]
+					for pi in u32(0) ..< preds.count {
+						pblk := preds.items[pi]
+						if u32(pblk) < blocks do dirty[pblk] = 1
+					}
+				}
+			}
+		}
+		for oi in u32(0) ..< order_count {
+			blk := block_order[oi]
+			bs := bstart[blk]
+			be := bend[blk]
+			bits_in := live_in[blk]
+			for bits_in != 0 {
+				gidx := u32(intrinsics.count_trailing_zeros(bits_in))
+				bits_in &= bits_in - 1
+				if gidx < global_count {
+					iv := &ivs[global_iv[gidx]]
+					if bs < iv.start do iv.start = bs
+					if bs + 1 > iv.end do iv.end = bs + 1
+				}
+			}
+			bits_out := live_out[blk]
+			for bits_out != 0 {
+				gidx := u32(intrinsics.count_trailing_zeros(bits_out))
+				bits_out &= bits_out - 1
+				if gidx < global_count {
+					iv := &ivs[global_iv[gidx]]
+					if be > iv.end do iv.end = be
+				}
+			}
+		}
+		return true
+	}
+
+	for g in u32(0) ..< global_count {
+		def_blk := vblock[ivs[global_iv[g]].value]
+		blk_def[u64(def_blk) * u64(vwords) + u64(g >> 6)] |= u64(1) << (g & 63)
+	}
+	for ui in u32(0) ..< cross_use_blk.count {
+		entry := cross_use_blk.items[ui]
+		g := cross_use_gidx.items[ui]
+		blk := entry &~ RA_USE_AT_END
+		w := u64(g >> 6)
+		bit := u64(1) << (g & 63)
+		base := u64(blk) * u64(vwords)
+		if (entry & RA_USE_AT_END) != 0 {
+			live_out[base + w] |= bit
+		} else if (blk_def[base + w] & bit) == 0 {
+			blk_use[base + w] |= bit
+		}
+	}
+
+	changed := true
+	for changed {
+		changed = false
+		for oi := int(order_count) - 1; oi >= 0; oi -= 1 {
+			blk := block_order[oi]
+			if dirty[blk] == 0 do continue
+			dirty[blk] = 0
+			base := u64(blk) * u64(vwords)
+			blist := &function.block_instructions[blk]
+			if blist.count > 0 {
+				term := blist.items[blist.count - 1]
+				top := ops[term]
+				if top == .Jump {
+					succ := ir.Block_Id(op_a[term])
+					if u32(succ) < blocks {
+						sbase := u64(succ) * u64(vwords)
+						for w in u32(0) ..< vwords {
+							live_out[base + u64(w)] |= live_in[sbase + u64(w)]
+						}
+					}
+				} else if top == .Branch {
+					tb := ir.Block_Id(op_b[term])
+					fb := ir.Block_Id(op_c[term])
+					if u32(tb) < blocks {
+						sbase := u64(tb) * u64(vwords)
+						for w in u32(0) ..< vwords {
+							live_out[base + u64(w)] |= live_in[sbase + u64(w)]
+						}
+					}
+					if u32(fb) < blocks && fb != tb {
+						sbase := u64(fb) * u64(vwords)
+						for w in u32(0) ..< vwords {
+							live_out[base + u64(w)] |= live_in[sbase + u64(w)]
+						}
+					}
+				} else if top == .Switch {
+					sc := ir.ir_block_successors(function, blk, &succs)
+					for si in u32(0) ..< sc {
+						succ := succs[si]
+						if u32(succ) >= blocks do continue
+						sbase := u64(succ) * u64(vwords)
+						for w in u32(0) ..< vwords {
+							live_out[base + u64(w)] |= live_in[sbase + u64(w)]
+						}
+					}
+				}
+			}
+			in_changed := false
+			for w in u32(0) ..< vwords {
+				nw := blk_use[base + u64(w)] | (live_out[base + u64(w)] & ~blk_def[base + u64(w)])
+				if nw != live_in[base + u64(w)] {
+					live_in[base + u64(w)] = nw
+					in_changed = true
+				}
+			}
+			if in_changed {
+				changed = true
+				preds := &function.block_predecessors[blk]
+				for pi in u32(0) ..< preds.count {
+					pblk := preds.items[pi]
+					if u32(pblk) < blocks do dirty[pblk] = 1
+				}
+			}
+		}
+	}
+
+	for oi in u32(0) ..< order_count {
+		blk := block_order[oi]
+		base := u64(blk) * u64(vwords)
+		bs := bstart[blk]
+		be := bend[blk]
+		for w in u32(0) ..< vwords {
+			bits_in := live_in[base + u64(w)]
+			for bits_in != 0 {
+				b := u32(intrinsics.count_trailing_zeros(bits_in))
+				bits_in &= bits_in - 1
+				gidx := w * 64 + b
+				if gidx < global_count {
+					iv := &ivs[global_iv[gidx]]
+					if bs < iv.start do iv.start = bs
+					if bs + 1 > iv.end do iv.end = bs + 1
+				}
+			}
+			bits_out := live_out[base + u64(w)]
+			for bits_out != 0 {
+				b := u32(intrinsics.count_trailing_zeros(bits_out))
+				bits_out &= bits_out - 1
+				gidx := w * 64 + b
+				if gidx < global_count {
+					iv := &ivs[global_iv[gidx]]
+					if be > iv.end do iv.end = be
+				}
+			}
+		}
+	}
+	return true
+}
+
+@(private = "file")
+Ra_Scan_Config :: struct {
+	ivs:                          [^]Ra_Interval,
+	sorted:                       [^]u32,
+	iv_count:                     ^u32,
+	types:                        [^]ir.Ir_Type,
+	vcount:                       u32,
+	gpr_pool:                     [^]u8,
+	gpr_count:                    u32,
+	gpr_pool_mask:                u32,
+	gpr_pool_all_bits:            u32,
+	gpr_hw_to_pool_bit:           [^]u32,
+	float_pool:                   [^]u8,
+	float_pool_count:             u32,
+	float_pool_mask:              u32,
+	float_pool_all_bits:          u32,
+	float_hw_to_pool_bit:         [^]u32,
+	wide_result_registers:        u32,
+	block_registers:              u32,
+	wide_result_pool_mask:        u32,
+	block_pool_mask:              u32,
+	default_call_gpr_pool_mask:   u32,
+	default_call_float_pool_mask: u32,
+	float_call_preserved_bytes:   u32,
+	nested_loops:                 u64,
+	calls_differ:                 bool,
+}
+
+// Cold eviction/splitting path of `ra_linear_scan_pass`: kept out of the hot scan loop so register pressure stays low.
+@(private = "file", cold)
+ra_select_victim :: proc(
+	cfg: ^Ra_Scan_Config,
+	iv: ^Ra_Interval,
+	iv_idx: u32,
+	si: u32,
+	forbid: u32,
+	active: [^]u32,
+	scan_vreg: []u8,
+	by_weight: bool,
+	splitting: bool,
+	split_state: ^Ra_Split,
+	pass_spilled: ^bool,
+	rules_differ: ^bool,
+) -> u8 #no_bounds_check {
+	ivs := cfg.ivs
+	iv_len := u64(iv.end - iv.start) if iv.end > iv.start + 2 else u64(2)
+	victim_reg := NO_REGISTER
+	victim_is_cold_pt := false
+	victim_density := (iv.weight * RA_DENSITY_SCALE) / iv_len
+	victim_end := iv.end
+	pool := cfg.float_pool if iv.is_float else cfg.gpr_pool
+	pool_count := cfg.float_pool_count if iv.is_float else cfg.gpr_count
+	for pi in u32(0) ..< pool_count {
+		r := pool[pi]
+		if (forbid & (u32(1) << r)) != 0 do continue
+		act_idx := active[r]
+		if act_idx == RA_NO_INTERVAL do continue
+		act := &ivs[act_idx]
+		if (iv.pass_through_loops & act.used_in_loops) != 0 && iv.max_use_depth < act.max_use_depth {
+			continue
+		}
+		act_is_cold_pt := (act.pass_through_loops & iv.used_in_loops) != 0 && act.max_use_depth < iv.max_use_depth
+		if !act_is_cold_pt && victim_is_cold_pt do continue
+		if by_weight && !act_is_cold_pt && act.weight >= iv.weight do continue
+		act_rem := u64(act.end - iv.start) if act.end > iv.start + 2 else u64(2)
+		act_density := (act.weight * RA_DENSITY_SCALE) / act_rem
+		if act.no_call && !iv.no_call && !act_is_cold_pt do act_density *= 2
+		better_victim := false
+		if act_is_cold_pt && !victim_is_cold_pt {
+			better_victim = true
+		} else if act_density < victim_density || (act_density == victim_density && act.end > victim_end) {
+			better_victim = true
+		}
+		if better_victim {
+			victim_reg = r
+			victim_is_cold_pt = act_is_cold_pt
+			victim_density = act_density
+			victim_end = act.end
+		}
+	}
+	if victim_reg == NO_REGISTER do return NO_REGISTER
+	victim_index := active[victim_reg]
+	victim := &ivs[victim_index]
+	if !by_weight && !victim_is_cold_pt && victim.weight >= iv.weight do rules_differ^ = true
+	// A value that passes through a nested loop here splits around it: it keeps its register up to the
+	// loop, which frees the register for `iv` as an eviction does.
+	split_done := splitting && (victim.pass_through_loops & cfg.nested_loops) != 0 && ra_split_try(split_state, victim_index, iv_idx, si)
+	if !split_done {
+		scan_vreg[victim.value] = SPILLED
+		pass_spilled^ = true
+	}
+	active[victim_reg] = RA_NO_INTERVAL
+	return victim_reg
+}
+
+@(private = "file")
+ra_linear_scan_pass :: proc(
+	cfg: ^Ra_Scan_Config,
+	scan_vreg: []u8,
+	by_weight: bool,
+	splitting: bool,
+	split_state: ^Ra_Split,
+) -> (pass_gpr_mask: u32, pass_float_mask: u32, pass_spilled: bool, rules_differ: bool) #no_bounds_check {
+	ivs := cfg.ivs
+	sorted := cfg.sorted
+	iv_count_ptr := cfg.iv_count
+	vcount := cfg.vcount
+	gpr_pool := cfg.gpr_pool
+	gpr_pool_all_bits := cfg.gpr_pool_all_bits
+	gpr_hw_to_pool_bit := cfg.gpr_hw_to_pool_bit
+	float_pool := cfg.float_pool
+	float_pool_all_bits := cfg.float_pool_all_bits
+	float_hw_to_pool_bit := cfg.float_hw_to_pool_bit
+	calls_differ := cfg.calls_differ
+
+	// Linear-scan active sets (indexed by hw reg 0..15; holds active interval index or RA_NO_INTERVAL) with bitmasks
+	// and dense cached end positions so expiration never chases `ivs[]`.
+	active_gpr: [RA_HW_REG_COUNT]u32 = ---
+	active_float: [RA_HW_REG_COUNT]u32 = ---
+	active_gpr_end: [RA_HW_REG_COUNT]u32 = ---
+	active_float_end: [RA_HW_REG_COUNT]u32 = ---
+	for r in 0 ..< RA_HW_REG_COUNT {
+		active_gpr[r] = RA_NO_INTERVAL
+		active_float[r] = RA_NO_INTERVAL
+	}
+	active_gpr_mask := u32(0)
+	active_float_mask := u32(0)
+	active_gpr_pool_mask := u32(0)
+	active_float_pool_mask := u32(0)
+
+	// A split adds the interval of its load to `sorted` after `si`, so the bound is read at each step.
+	for si := u32(0); si < iv_count_ptr^; si += 1 {
+		iv_idx := sorted[si]
+		iv := &ivs[iv_idx]
+
+		if #unlikely(iv.is_float) {
+			m := active_float_mask
+			for m != 0 {
+				r := u32(intrinsics.count_trailing_zeros(u64(m)))
+				m &= m - 1
+				if active_float_end[r] <= iv.start {
+					active_float[r] = RA_NO_INTERVAL
+					active_float_mask &= ~(u32(1) << r)
+					active_float_pool_mask &= ~float_hw_to_pool_bit[r]
+				}
+			}
+			forbid := u32(0)
+			if iv.no_call {
+				vt := cfg.types[iv.value]
+				vbytes := u32(64) if vt == .Vector_512 else (u32(32) if vt == .Vector_256 else u32(16))
+				if vbytes <= cfg.float_call_preserved_bytes {
+					forbid = iv.call_float
+				} else {
+					forbid = RA_FORBID_ALL_REGS
+				}
+			}
+			chosen := NO_REGISTER
+			if iv.hint != ir.NO_VALUE && u32(iv.hint) < vcount {
+				hreg := scan_vreg[iv.hint]
+				if hreg != SPILLED && hreg < RA_HW_REG_COUNT && (forbid & (u32(1) << hreg)) == 0 && active_float[hreg] == RA_NO_INTERVAL {
+					chosen = hreg
+				}
+			}
+			if chosen == NO_REGISTER {
+				if #likely(!calls_differ || !iv.no_call) {
+					forbid_pool := (float_pool_all_bits if forbid == RA_FORBID_ALL_REGS else cfg.default_call_float_pool_mask) if iv.no_call else u32(0)
+					avail_pool := float_pool_all_bits &~ (forbid_pool | active_float_pool_mask)
+					if avail_pool != 0 {
+						chosen = float_pool[u32(intrinsics.count_trailing_zeros(u64(avail_pool)))]
+					}
+				} else {
+					busy := forbid | active_float_mask
+					if (cfg.float_pool_mask &~ busy) != 0 {
+						for pi in u32(0) ..< cfg.float_pool_count {
+							r := float_pool[pi]
+							if (busy & (u32(1) << r)) == 0 {
+								chosen = r
+								break
+							}
+						}
+					}
+				}
+			}
+			if chosen == NO_REGISTER {
+				chosen = ra_select_victim(cfg, iv, iv_idx, si, forbid, ([^]u32)(&active_float[0]), scan_vreg, by_weight, splitting, split_state, &pass_spilled, &rules_differ)
+			}
+			if chosen != NO_REGISTER {
+				scan_vreg[iv.value] = chosen
+				active_float[chosen] = iv_idx
+				active_float_end[chosen] = iv.end
+				active_float_mask |= u32(1) << chosen
+				active_float_pool_mask |= float_hw_to_pool_bit[chosen]
+				pass_float_mask |= u32(1) << chosen
+			} else {
+				pass_spilled = true
+			}
+			continue
+		}
+
+		// GPR interval fast path.
+		m := active_gpr_mask
+		for m != 0 {
+			r := u32(intrinsics.count_trailing_zeros(u64(m)))
+			m &= m - 1
+			if active_gpr_end[r] <= iv.start {
+				active_gpr[r] = RA_NO_INTERVAL
+				active_gpr_mask &= ~(u32(1) << r)
+				active_gpr_pool_mask &= ~gpr_hw_to_pool_bit[r]
+			}
+		}
+
+		forbid := u32(0)
+		if iv.no_call do forbid |= iv.call_general
+		if iv.no_wide_result do forbid |= cfg.wide_result_registers
+		if iv.no_block do forbid |= cfg.block_registers
+
+		chosen := NO_REGISTER
+		if iv.hint != ir.NO_VALUE && u32(iv.hint) < vcount {
+			hreg := scan_vreg[iv.hint]
+			if hreg != SPILLED && hreg < RA_HW_REG_COUNT && (forbid & (u32(1) << hreg)) == 0 && active_gpr[hreg] == RA_NO_INTERVAL {
+				chosen = hreg
+			}
+		}
+
+		if chosen == NO_REGISTER {
+			if #likely(!calls_differ || !iv.no_call) {
+				forbid_pool := (cfg.default_call_gpr_pool_mask if iv.no_call else u32(0)) |
+					(cfg.wide_result_pool_mask if iv.no_wide_result else u32(0)) |
+					(cfg.block_pool_mask if iv.no_block else u32(0))
+				avail_pool := gpr_pool_all_bits &~ (forbid_pool | active_gpr_pool_mask)
+				if avail_pool != 0 {
+					chosen = gpr_pool[u32(intrinsics.count_trailing_zeros(u64(avail_pool)))]
+				}
+			} else {
+				busy := forbid | active_gpr_mask
+				if (cfg.gpr_pool_mask &~ busy) != 0 {
+					for pi in u32(0) ..< cfg.gpr_count {
+						r := gpr_pool[pi]
+						if (busy & (u32(1) << r)) == 0 {
+							chosen = r
+							break
+						}
+					}
+				}
+			}
+		}
+
+		if #unlikely(chosen == NO_REGISTER) {
+			chosen = ra_select_victim(cfg, iv, iv_idx, si, forbid, ([^]u32)(&active_gpr[0]), scan_vreg, by_weight, splitting, split_state, &pass_spilled, &rules_differ)
+		}
+
+		if chosen != NO_REGISTER {
+			scan_vreg[iv.value] = chosen
+			active_gpr[chosen] = iv_idx
+			active_gpr_end[chosen] = iv.end
+			active_gpr_mask |= u32(1) << chosen
+			active_gpr_pool_mask |= gpr_hw_to_pool_bit[chosen]
+			pass_gpr_mask |= u32(1) << chosen
+		} else {
+			pass_spilled = true
+		}
+	}
+	return pass_gpr_mask, pass_float_mask, pass_spilled, rules_differ
+}
+
+@(private = "file")
+ra_assign_spill_slots :: proc(
+	function: ^ir.Ir_Function,
+	ivs: [^]Ra_Interval,
+	sorted: [^]u32,
+	iv_count: u32,
+	vcount: u32,
+	vreg: []u8,
+	vslot: []i32,
+	frame_used_in: u32,
+) -> u32 #no_bounds_check {
+	Spill_Slot :: struct {
+		offset: i32,
+		end:    u32,
+		size:   u32,
+	}
+	frame_used := frame_used_in
+	spill_slots: [RA_MAX_SPILL_SLOTS]Spill_Slot = ---
+	spill_count := u32(0)
+	for si := u32(0); si < iv_count; {
+		batch_start := ivs[sorted[si]].start
+		batch_end := si + 1
+		for batch_end < iv_count && ivs[sorted[batch_end]].start == batch_start {
+			batch_end += 1
+		}
+		// Pass 1: let intervals with a spilled hint or spilled Phi incoming operand claim that slot first (zero stack-to-stack copies!).
+		for bi := si; bi < batch_end; bi += 1 {
+			iv := &ivs[sorted[bi]]
+			if vreg[iv.value] != SPILLED || vslot[iv.value] != 0 do continue
+			sz := u32(64) if function.types[iv.value] == .Vector_512 else (u32(32) if function.types[iv.value] == .Vector_256 else (u32(16) if function.types[iv.value] == .Vector_128 else u32(8)))
+			if iv.hint != ir.NO_VALUE && u32(iv.hint) < vcount && vreg[iv.hint] == SPILLED && vslot[iv.hint] != 0 {
+				hoff := vslot[iv.hint]
+				for spi in u32(0) ..< spill_count {
+					if spill_slots[spi].offset == hoff && spill_slots[spi].size == sz && spill_slots[spi].end <= iv.start {
+						vslot[iv.value] = hoff
+						spill_slots[spi].end = iv.end
+						break
+					}
+				}
+			}
+			if vslot[iv.value] == 0 && function.ops[iv.value] == .Phi {
+				plist := function.operand_c[iv.value]
+				if plist != u32(ir.NO_VALUE) {
+					pcount := function.extra.items[plist]
+					for pi in u32(0) ..< pcount {
+						arg := ir.ir_operand(function, ir.Value_Id(function.extra.items[plist + 1 + pi]))
+						if u32(arg) < vcount && vreg[arg] == SPILLED && vslot[arg] != 0 {
+							hoff := vslot[arg]
+							for spi in u32(0) ..< spill_count {
+								if spill_slots[spi].offset == hoff && spill_slots[spi].size == sz && spill_slots[spi].end <= iv.start {
+									vslot[iv.value] = hoff
+									spill_slots[spi].end = iv.end
+									break
+								}
+							}
+							if vslot[iv.value] != 0 do break
+						}
+					}
+				}
+			}
+		}
+		// Pass 2: assign remaining spilled intervals in the batch to any free slot or a new slot.
+		for bi := si; bi < batch_end; bi += 1 {
+			iv := &ivs[sorted[bi]]
+			if vreg[iv.value] != SPILLED || vslot[iv.value] != 0 do continue
+			sz := u32(64) if function.types[iv.value] == .Vector_512 else (u32(32) if function.types[iv.value] == .Vector_256 else (u32(16) if function.types[iv.value] == .Vector_128 else u32(8)))
+			reused := false
+			for spi in u32(0) ..< spill_count {
+				if spill_slots[spi].size == sz && spill_slots[spi].end <= iv.start {
+					vslot[iv.value] = spill_slots[spi].offset
+					spill_slots[spi].end = iv.end
+					reused = true
+					break
+				}
+			}
+			if !reused {
+				al := 16 if sz >= 16 else int(sz)
+				frame_used = u32(memory.align_forward(int(frame_used + sz), al))
+				off := -i32(frame_used)
+				vslot[iv.value] = off
+				if spill_count < RA_MAX_SPILL_SLOTS {
+					spill_slots[spill_count] = Spill_Slot{offset = off, end = iv.end, size = sz}
+					spill_count += 1
+				}
+			}
+		}
+		si = batch_end
+	}
+	return frame_used
 }
 
 register_allocate :: proc(function: ^ir.Ir_Function, arena: ^memory.Arena, convention: ^Register_Convention, reserve_sret_slot: bool, machine: ^Machine, release: bool) -> (alloc: Register_Allocation, ok: bool) #no_bounds_check {
@@ -1133,13 +2047,13 @@ register_allocate :: proc(function: ^ir.Ir_Function, arena: ^memory.Arena, conve
 	count_ones_writes_wide_result := .Count_Ones not_in machine.operations
 	block_inline_bytes := registers.block_inline_bytes
 	split_critical_edges(function)
-	cfg, cfg_ok := ir.ir_cfg_compute(function, arena)
+	cfg, cfg_ok := ir.ir_cfg_compute(function, arena, false)
 	if #unlikely(!cfg_ok) do return Register_Allocation{}, false
 
 	// A procedure that keeps float registers across its calls has less need to split its loop exits.
 	floats_survive_calls := convention.preserved_float != 0
 	if release && split_call_free_loop_exits(function, &cfg, floats_survive_calls) {
-		cfg, cfg_ok = ir.ir_cfg_compute(function, arena)
+		cfg, cfg_ok = ir.ir_cfg_compute(function, arena, false)
 		if #unlikely(!cfg_ok) do return Register_Allocation{}, false
 	}
 
@@ -1149,25 +2063,24 @@ register_allocate :: proc(function: ^ir.Ir_Function, arena: ^memory.Arena, conve
 	vcount := function.value_count
 	blocks := function.block_count
 
-	raw_vreg, ok1 := memory.arena_allocate_bytes_uninitialized(arena, int(vcount + 1 + added_values), 1)
-	raw_vslot, ok2 := memory.arena_allocate_bytes(arena, int(vcount + 1 + added_values) * 4, 4)
-	// Assign linear program positions to blocks and instructions (step by 2), and pre-assign dense interval indices.
-	raw_bstart, ok3 := memory.arena_allocate_bytes_uninitialized(arena, int(blocks + 1) * 4, 4)
-	raw_bend, ok4 := memory.arena_allocate_bytes_uninitialized(arena, int(blocks + 1) * 4, 4)
-	raw_vpos, ok5 := memory.arena_allocate_bytes_uninitialized(arena, int(vcount + 1 + added_values) * 4, 4)
-	raw_vblock, ok5b := memory.arena_allocate_bytes_uninitialized(arena, int(vcount + 1 + added_values) * 4, 4)
+	vcap := int(vcount + 1 + added_values)
+	bcap := int(blocks + 1)
+	raw_vreg, ok1 := memory.arena_allocate_bytes_uninitialized(arena, vcap, 1)
+	raw_vslot, ok2 := memory.arena_allocate_bytes(arena, vcap * 4, 4)
+	// Single combined uninitialized allocation for (bstart, bend, vpos, vblock, val_to_iv).
+	raw_ra_u32, ok3 := memory.arena_allocate_bytes_uninitialized(arena, (bcap * 2 + vcap * 2 + int(vcount + 1)) * 4, 4)
 	raw_ivs, ok10 := memory.arena_allocate_bytes_uninitialized(arena, int(vcount + 1 + added_intervals) * size_of(Ra_Interval), align_of(Ra_Interval))
-	raw_v2i, ok11 := memory.arena_allocate_bytes_uninitialized(arena, int(vcount + 1) * 4, 4)
-	if #unlikely(!ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok5b || !ok10 || !ok11) do return Register_Allocation{}, false
-	vreg := raw_vreg[:vcount + 1 + added_values]
-	vslot := ([^]i32)(raw_data(raw_vslot))[:vcount + 1 + added_values]
-	bstart := ([^]u32)(raw_data(raw_bstart))
-	bend := ([^]u32)(raw_data(raw_bend))
-	vpos := ([^]u32)(raw_data(raw_vpos))
+	if #unlikely(!ok1 || !ok2 || !ok3 || !ok10) do return Register_Allocation{}, false
+	vreg := raw_vreg[:vcap]
+	vslot := ([^]i32)(raw_data(raw_vslot))[:vcap]
+	ra_u32 := ([^]u32)(raw_data(raw_ra_u32))
+	bstart := ra_u32
+	bend := ra_u32[bcap:]
+	vpos := ra_u32[bcap * 2:]
 	// The block that holds each value in the order: a pass that moves an instruction can leave `function.blocks` behind.
-	vblock := ([^]ir.Block_Id)(raw_data(raw_vblock))
+	vblock := ([^]ir.Block_Id)(ra_u32[bcap * 2 + vcap:])
+	val_to_iv := ra_u32[bcap * 2 + vcap * 2:]
 	ivs := ([^]Ra_Interval)(raw_data(raw_ivs))
-	val_to_iv := ([^]u32)(raw_data(raw_v2i))
 	for v in u32(0) ..< vcount {
 		vreg[v] = SPILLED
 		vpos[v] = RA_NO_POS
@@ -1215,6 +2128,7 @@ register_allocate :: proc(function: ^ir.Ir_Function, arena: ^memory.Arena, conve
 
 	ops := function.ops
 	types := function.types
+	op_c := function.operand_c
 	iv_count := u32(0)
 	cur_pos := u32(2)
 	for oi in u32(0) ..< order_count {
@@ -1242,7 +2156,7 @@ register_allocate :: proc(function: ^ir.Ir_Function, arena: ^memory.Arena, conve
 				pos = bs
 			} else {
 				pos = cur_pos
-				if ir.ir_op_is_call(op) {
+				if (u8(ir.IR_OP_INFOS[int(op)] >> 16) & ir.IR_OP_CALL) != 0 {
 					gpr_mask := convention.call_general[v] if int(v) < len(convention.call_general) else (registers.general_all &~ registers.general_call_preserved)
 					float_mask := convention.call_float[v] if int(v) < len(convention.call_float) else registers.float_all
 					if call_positions.count > 0 && (gpr_mask != call_gpr_masks.items[0] || float_mask != call_float_masks.items[0]) {
@@ -1252,14 +2166,15 @@ register_allocate :: proc(function: ^ir.Ir_Function, arena: ^memory.Arena, conve
 					ir.u32_list_push(arena, &call_gpr_masks, gpr_mask)
 					ir.u32_list_push(arena, &call_float_masks, float_mask)
 				} else if op == .Divide || op == .Remainder || op == .Mul_High || (count_ones_writes_wide_result && op == .Count_Ones) {
-					if !ir.ir_type_is_float(types[v]) {
+					vt := types[v]
+					if vt != .Float_32 && vt != .Float_64 {
 						ir.u32_list_push(arena, &div_positions, cur_pos)
 					}
 				} else if op == .Move_Memory || op == .Fill_Zero {
 					ir.u32_list_push(arena, &rep_positions, cur_pos)
-				} else if op == .Zero && function.operand_c[v] > block_inline_bytes {
+				} else if op == .Zero && op_c[v] > block_inline_bytes {
 					ir.u32_list_push(arena, &rep_positions, cur_pos)
-				} else if op == .Copy && (convention.no_simd || function.operand_c[v] > block_inline_bytes || (function.operand_c[v] & 3) != 0) {
+				} else if op == .Copy && (convention.no_simd || op_c[v] > block_inline_bytes || (op_c[v] & 3) != 0) {
 					ir.u32_list_push(arena, &rep_positions, cur_pos)
 				}
 				cur_pos += 2
@@ -1279,7 +2194,7 @@ register_allocate :: proc(function: ^ir.Ir_Function, arena: ^memory.Arena, conve
 						hint          = ir.NO_VALUE,
 						used_in_loops = blk_mask,
 						max_use_depth = blk_hot_depth,
-						is_float      = ir.ir_type_in_float_register(vt),
+						is_float      = vt >= .Float_32,
 					}
 				}
 			}
@@ -1308,154 +2223,27 @@ register_allocate :: proc(function: ^ir.Ir_Function, arena: ^memory.Arena, conve
 	// origin is a slot (`stack_slots_place`), so the analysis needs no walk of its own over the instructions.
 	slots, slots_begun := slot_analysis_begin(function, arena, vslot, convention.call_result_bytes)
 	if #unlikely(!slots_begun) do return Register_Allocation{}, false
-	slot_origin := slots.origin
 
 	// Only a value that a block other than its own reads, or that a Phi takes, is live across blocks: only those take a
 	// bit in the sets of the dataflow. Discover them and record their cross-block uses during the single instruction use
 	// pass (which also accumulates weights, local ends, hints, and slot-addressing instructions).
 	iv_global: [^]u32
 	global_iv: [^]u32
-	global_count := u32(0)
 	cross_use_blk := ir.U32_List{}
 	cross_use_gidx := ir.U32_List{}
 	if !single_acyclic {
-		raw_iv_global, ok_ig := memory.arena_allocate_bytes_uninitialized(arena, int(iv_count + 1) * 4, 4)
-		raw_global_iv, ok_gi := memory.arena_allocate_bytes_uninitialized(arena, int(iv_count + 1) * 4, 4)
-		if #unlikely(!ok_ig || !ok_gi) do return Register_Allocation{}, false
-		iv_global = ([^]u32)(raw_data(raw_iv_global))
-		global_iv = ([^]u32)(raw_data(raw_global_iv))
+		raw_globals, ok_ig := memory.arena_allocate_bytes_uninitialized(arena, int(iv_count + 1) * 8, 4)
+		if #unlikely(!ok_ig) do return Register_Allocation{}, false
+		iv_global = ([^]u32)(raw_data(raw_globals))
+		global_iv = iv_global[iv_count + 1:]
 		for i in u32(0) ..< iv_count do iv_global[i] = RA_NO_INTERVAL
 	}
 
-	has_repl := function.has_replacements
-	for oi in u32(0) ..< order_count {
-		blk := block_order[oi]
-		raw_depth := cfg.block_depths[blk]
-		depth := raw_depth if raw_depth <= RA_MAX_LOOP_DEPTH else RA_MAX_LOOP_DEPTH
-		loop_w := u64(1) if cold_blocks[blk] != 0 else (u64(1) << ((depth + 1) * RA_LOOP_WEIGHT_SHIFT))
-		blk_mask := block_loop_mask[blk] if tracked_loops > 0 else u64(0)
-		blk_hot_depth := u8(0) if cold_blocks[blk] != 0 else (u8(255) if raw_depth > 255 else u8(raw_depth))
-
-		list := &function.block_instructions[blk]
-		items := list.items
-		count := list.count
-		preds := &function.block_predecessors[blk]
-		for k in u32(0) ..< count {
-			v := items[k]
-			op := ops[v]
-			if op == .Nop do continue
-			pos := vpos[v]
-			if op == .Phi {
-				// Hint phi and its incoming operands to share a register, and record cross-block phi uses.
-				plist := function.operand_c[v]
-				if plist == u32(ir.NO_VALUE) do continue
-				pcount := function.extra.items[plist]
-				phi_addresses_slot := false
-				for pi in u32(0) ..< pcount {
-					raw_arg := ir.Value_Id(function.extra.items[plist + 1 + pi])
-					arg := ir.ir_operand(function, raw_arg) if has_repl else raw_arg
-					if u32(arg) < vcount {
-						if slot_origin[arg] != ir.NO_VALUE do phi_addresses_slot = true
-						aidx := val_to_iv[arg]
-						if aidx != RA_NO_INTERVAL {
-							iv_arg := &ivs[aidx]
-							iv_arg.weight += loop_w
-							if pi < preds.count {
-								pblk := preds.items[pi]
-								if bend[pblk] > iv_arg.end do iv_arg.end = bend[pblk]
-								if tracked_loops > 0 && u32(pblk) < blocks {
-									iv_arg.used_in_loops |= block_loop_mask[pblk]
-									if cold_blocks[pblk] == 0 {
-										pd := cfg.block_depths[pblk]
-										pd8 := u8(255) if pd > 255 else u8(pd)
-										if pd8 > iv_arg.max_use_depth do iv_arg.max_use_depth = pd8
-									}
-								}
-							}
-							if iv_arg.hint == ir.NO_VALUE do iv_arg.hint = v
-							if val_to_iv[v] != RA_NO_INTERVAL && ivs[val_to_iv[v]].hint == ir.NO_VALUE {
-								ivs[val_to_iv[v]].hint = arg
-							}
-							if !single_acyclic {
-								gidx := iv_global[aidx]
-								if gidx == RA_NO_INTERVAL {
-									gidx = global_count
-									iv_global[aidx] = gidx
-									global_iv[gidx] = aidx
-									global_count += 1
-								}
-								if pi < preds.count {
-									pblk := preds.items[pi]
-									if u32(pblk) < blocks {
-										ir.u32_list_push(arena, &cross_use_blk, u32(pblk) | RA_USE_AT_END)
-										ir.u32_list_push(arena, &cross_use_gidx, gidx)
-									}
-								}
-							}
-						}
-					}
-				}
-				if phi_addresses_slot && slots.active && !slot_note_instruction(arena, &slots, function, v, blk, pos) do return Register_Allocation{}, false
-				continue
-			}
-			operand_count := ir.ir_value_operands(function, v, operands)
-			addresses_slot := false
-			for j in u32(0) ..< operand_count {
-				x := operands[j]
-				if u32(x) < vcount {
-					if slot_origin[x] != ir.NO_VALUE do addresses_slot = true
-					xidx := val_to_iv[x]
-					if xidx != RA_NO_INTERVAL {
-						iv_x := &ivs[xidx]
-						iv_x.weight += loop_w
-						if pos > iv_x.end do iv_x.end = pos
-						if tracked_loops > 0 {
-							iv_x.used_in_loops |= blk_mask
-							if blk_hot_depth > iv_x.max_use_depth do iv_x.max_use_depth = blk_hot_depth
-						}
-						if !single_acyclic && vblock[x] != blk {
-							gidx := iv_global[xidx]
-							if gidx == RA_NO_INTERVAL {
-								gidx = global_count
-								iv_global[xidx] = gidx
-								global_iv[gidx] = xidx
-								global_count += 1
-							}
-							ir.u32_list_push(arena, &cross_use_blk, u32(blk))
-							ir.u32_list_push(arena, &cross_use_gidx, gidx)
-						}
-					}
-				}
-			}
-			if addresses_slot && slots.active && !slot_note_instruction(arena, &slots, function, v, blk, pos) do return Register_Allocation{}, false
-			// 2-address hint: result prefers `operand_a`'s register (or the accumulator `operand_c` of the 231 form of `Fma`)!
-			vidx := val_to_iv[v]
-			if vidx != RA_NO_INTERVAL && ivs[vidx].hint == ir.NO_VALUE {
-				#partial switch op {
-				case .Fma:
-					raw_c := ir.Value_Id(function.operand_c[v])
-					c := ir.ir_operand(function, raw_c) if has_repl else raw_c
-					if u32(c) < vcount && val_to_iv[c] != RA_NO_INTERVAL {
-						ivs[vidx].hint = c
-					}
-				case .Add, .Subtract, .Multiply, .Bit_And, .Bit_Or, .Bit_Xor, .Shift_Left, .Shift_Right, .Rotate, .Vector_Value:
-					raw_a := ir.Value_Id(function.operand_a[v])
-					a := ir.ir_operand(function, raw_a) if has_repl else raw_a
-					if u32(a) < vcount && val_to_iv[a] != RA_NO_INTERVAL {
-						ivs[vidx].hint = a
-					}
-				case .Convert:
-					// A conversion within one class of registers is an extension in place, or no instruction when it
-					// keeps the bits of its operand (`ir.ir_value_keeps_bits`).
-					raw_a := ir.Value_Id(function.operand_a[v])
-					a := ir.ir_operand(function, raw_a) if has_repl else raw_a
-					if u32(a) < vcount && val_to_iv[a] != RA_NO_INTERVAL && ir.ir_type_in_float_register(types[a]) == ir.ir_type_in_float_register(types[v]) {
-						ivs[vidx].hint = a
-					}
-				}
-			}
-		}
-	}
+	global_count, uses_ok := ra_collect_uses(
+		function, arena, &cfg, block_order, order_count, cold_blocks, block_loop_mask, tracked_loops,
+		single_acyclic, ivs, val_to_iv, vpos, vblock, bend, iv_global, global_iv, &cross_use_blk, &cross_use_gidx, &slots, operands,
+	)
+	if #unlikely(!uses_ok) do return Register_Allocation{}, false
 
 	if !single_acyclic && global_count > 0 {
 		vwords := (global_count + 63) / 64
@@ -1465,271 +2253,7 @@ register_allocate :: proc(function: ^ir.Ir_Function, arena: ^memory.Arena, conve
 		if !dense {
 			if #unlikely(!ra_sparse_liveness(function, arena, block_order, order_count, ivs, global_iv, global_count, vblock, bstart, bend, &cross_use_blk, &cross_use_gidx)) do return Register_Allocation{}, false
 		} else {
-			raw_lin, ok6 := memory.arena_allocate_bytes(arena, int(u64(blocks) * u64(vwords)) * 8, 8)
-			raw_lout, ok7 := memory.arena_allocate_bytes(arena, int(u64(blocks) * u64(vwords)) * 8, 8)
-			raw_use, ok8 := memory.arena_allocate_bytes(arena, int(u64(blocks) * u64(vwords)) * 8, 8)
-			raw_def, ok9 := memory.arena_allocate_bytes(arena, int(u64(blocks) * u64(vwords)) * 8, 8)
-			raw_dirty, ok_d := memory.arena_allocate_bytes_uninitialized(arena, int(blocks + 1), 1)
-			if #unlikely(!ok6 || !ok7 || !ok8 || !ok9 || !ok_d) do return Register_Allocation{}, false
-			live_in := ([^]u64)(raw_data(raw_lin))
-			live_out := ([^]u64)(raw_data(raw_lout))
-			blk_use := ([^]u64)(raw_data(raw_use))
-			blk_def := ([^]u64)(raw_data(raw_def))
-			dirty := raw_data(raw_dirty)
-
-			for oi in u32(0) ..< order_count {
-				dirty[block_order[oi]] = 1
-			}
-			succs: [ir.IR_MAX_SUCCESSORS]ir.Block_Id = ---
-			if vwords == 1 {
-				for g in u32(0) ..< global_count {
-					def_blk := vblock[ivs[global_iv[g]].value]
-					blk_def[def_blk] |= u64(1) << g
-				}
-				for ui in u32(0) ..< cross_use_blk.count {
-					entry := cross_use_blk.items[ui]
-					bit := u64(1) << cross_use_gidx.items[ui]
-					blk := entry &~ RA_USE_AT_END
-					if (entry & RA_USE_AT_END) != 0 {
-						live_out[blk] |= bit
-					} else if (blk_def[blk] & bit) == 0 {
-						blk_use[blk] |= bit
-					}
-				}
-				changed := true
-				for changed {
-					changed = false
-					for oi := int(order_count) - 1; oi >= 0; oi -= 1 {
-						blk := block_order[oi]
-						if dirty[blk] == 0 do continue
-						dirty[blk] = 0
-						out_w := live_out[blk]
-						term := ir.ir_terminator(function, blk)
-						if term != ir.NO_VALUE {
-							top := ops[term]
-							if top == .Jump {
-								succ := ir.Block_Id(function.operand_a[term])
-								if u32(succ) < blocks do out_w |= live_in[succ]
-							} else if top == .Branch {
-								tb := ir.Block_Id(function.operand_b[term])
-								fb := ir.Block_Id(function.operand_c[term])
-								if u32(tb) < blocks do out_w |= live_in[tb]
-								if u32(fb) < blocks && fb != tb do out_w |= live_in[fb]
-							} else if top == .Switch {
-								sc := ir.ir_block_successors(function, blk, &succs)
-								for si in u32(0) ..< sc {
-									succ := succs[si]
-									if u32(succ) < blocks do out_w |= live_in[succ]
-								}
-							}
-						}
-						live_out[blk] = out_w
-						nw := blk_use[blk] | (out_w & ~blk_def[blk])
-						if nw != live_in[blk] {
-							live_in[blk] = nw
-							changed = true
-							preds := &function.block_predecessors[blk]
-							for pi in u32(0) ..< preds.count {
-								pblk := preds.items[pi]
-								if u32(pblk) < blocks do dirty[pblk] = 1
-							}
-						}
-					}
-				}
-				for oi in u32(0) ..< order_count {
-					blk := block_order[oi]
-					bs := bstart[blk]
-					be := bend[blk]
-					bits_in := live_in[blk]
-					for bits_in != 0 {
-						gidx := u32(intrinsics.count_trailing_zeros(bits_in))
-						bits_in &= bits_in - 1
-						if gidx < global_count {
-							iv := &ivs[global_iv[gidx]]
-							if bs < iv.start do iv.start = bs
-							if bs + 1 > iv.end do iv.end = bs + 1
-						}
-					}
-					bits_out := live_out[blk]
-					for bits_out != 0 {
-						gidx := u32(intrinsics.count_trailing_zeros(bits_out))
-						bits_out &= bits_out - 1
-						if gidx < global_count {
-							iv := &ivs[global_iv[gidx]]
-							if be > iv.end do iv.end = be
-						}
-					}
-				}
-			} else {
-				for g in u32(0) ..< global_count {
-					def_blk := vblock[ivs[global_iv[g]].value]
-					blk_def[u64(def_blk) * u64(vwords) + u64(g >> 6)] |= u64(1) << (g & 63)
-				}
-				for ui in u32(0) ..< cross_use_blk.count {
-					entry := cross_use_blk.items[ui]
-					g := cross_use_gidx.items[ui]
-					blk := entry &~ RA_USE_AT_END
-					w := u64(g >> 6)
-					bit := u64(1) << (g & 63)
-					base := u64(blk) * u64(vwords)
-					if (entry & RA_USE_AT_END) != 0 {
-						live_out[base + w] |= bit
-					} else if (blk_def[base + w] & bit) == 0 {
-						blk_use[base + w] |= bit
-					}
-				}
-
-				// Backward dataflow fixpoint with dirty-block skipping and inline Jump/Branch successor dispatch.
-				changed := true
-				for changed {
-					changed = false
-					for oi := int(order_count) - 1; oi >= 0; oi -= 1 {
-						blk := block_order[oi]
-						if dirty[blk] == 0 do continue
-						dirty[blk] = 0
-						base := u64(blk) * u64(vwords)
-						term := ir.ir_terminator(function, blk)
-						if term != ir.NO_VALUE {
-							top := ops[term]
-							if top == .Jump {
-								succ := ir.Block_Id(function.operand_a[term])
-								if u32(succ) < blocks {
-									sbase := u64(succ) * u64(vwords)
-									for w in u32(0) ..< vwords {
-										live_out[base + u64(w)] |= live_in[sbase + u64(w)]
-									}
-								}
-							} else if top == .Branch {
-								tb := ir.Block_Id(function.operand_b[term])
-								fb := ir.Block_Id(function.operand_c[term])
-								if u32(tb) < blocks {
-									sbase := u64(tb) * u64(vwords)
-									for w in u32(0) ..< vwords {
-										live_out[base + u64(w)] |= live_in[sbase + u64(w)]
-									}
-								}
-								if u32(fb) < blocks && fb != tb {
-									sbase := u64(fb) * u64(vwords)
-									for w in u32(0) ..< vwords {
-										live_out[base + u64(w)] |= live_in[sbase + u64(w)]
-									}
-								}
-							} else if top == .Switch {
-								sc := ir.ir_block_successors(function, blk, &succs)
-								for si in u32(0) ..< sc {
-									succ := succs[si]
-									if u32(succ) >= blocks do continue
-									sbase := u64(succ) * u64(vwords)
-									for w in u32(0) ..< vwords {
-										live_out[base + u64(w)] |= live_in[sbase + u64(w)]
-									}
-								}
-							}
-						}
-						// live_in[blk] = blk_use[blk] | (live_out[blk] & ~blk_def[blk])
-						in_changed := false
-						for w in u32(0) ..< vwords {
-							nw := blk_use[base + u64(w)] | (live_out[base + u64(w)] & ~blk_def[base + u64(w)])
-							if nw != live_in[base + u64(w)] {
-								live_in[base + u64(w)] = nw
-								in_changed = true
-							}
-						}
-						if in_changed {
-							changed = true
-							preds := &function.block_predecessors[blk]
-							for pi in u32(0) ..< preds.count {
-								pblk := preds.items[pi]
-								if u32(pblk) < blocks do dirty[pblk] = 1
-							}
-						}
-					}
-				}
-
-				// Extend intervals from live_in / live_out ranges.
-				for oi in u32(0) ..< order_count {
-					blk := block_order[oi]
-					base := u64(blk) * u64(vwords)
-					bs := bstart[blk]
-					be := bend[blk]
-					for w in u32(0) ..< vwords {
-						bits_in := live_in[base + u64(w)]
-						for bits_in != 0 {
-							b := u32(intrinsics.count_trailing_zeros(bits_in))
-							bits_in &= bits_in - 1
-							gidx := w * 64 + b
-							if gidx < global_count {
-								iv := &ivs[global_iv[gidx]]
-								if bs < iv.start do iv.start = bs
-								if bs + 1 > iv.end do iv.end = bs + 1
-							}
-						}
-						bits_out := live_out[base + u64(w)]
-						for bits_out != 0 {
-							b := u32(intrinsics.count_trailing_zeros(bits_out))
-							bits_out &= bits_out - 1
-							gidx := w * 64 + b
-							if gidx < global_count {
-								iv := &ivs[global_iv[gidx]]
-								if be > iv.end do iv.end = be
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-
-	// Mark clobber constraints via O(log N) binary search, and lower priority of cheap Slot/Global+const addresses.
-	for i in u32(0) ..< iv_count {
-		iv := &ivs[i]
-		v := iv.value
-		if ops[v] == .Add {
-			raw_a := ir.Value_Id(function.operand_a[v])
-			raw_b := ir.Value_Id(function.operand_b[v])
-			a := ir.ir_operand(function, raw_a) if has_repl else raw_a
-			b := ir.ir_operand(function, raw_b) if has_repl else raw_b
-			if u32(a) < vcount && (ops[a] == .Slot || ops[a] == .Global_Address) && ir.ir_is_constant(function, b) {
-				iv.weight = iv.weight >> 2
-				if iv.weight == 0 do iv.weight = 1
-			}
-		}
-		// Only a value that lives across blocks can pass through a whole loop.
-		if tracked_loops > 0 && iv_global[i] != RA_NO_INTERVAL {
-			pt_mask := u64(0)
-			for li in u32(0) ..< tracked_loops {
-				ls := loop_start[li]
-				le := loop_end[li]
-				if ls < le && iv.start < ls && iv.end > le && (iv.used_in_loops & (u64(1) << li)) == 0 {
-					pt_mask |= u64(1) << li
-				}
-			}
-			iv.pass_through_loops = pt_mask
-		}
-		next_call := RA_NO_POSITION
-		if call_positions.count > 0 {
-			next_call = ra_first_pos_after(&call_positions, iv.start)
-			if next_call < iv.end {
-				iv.no_call = true
-				if calls_differ {
-					iv.call_general, iv.call_float = ra_call_masks_in_range(&call_positions, &call_gpr_masks, &call_float_masks, iv.start, iv.end)
-				} else {
-					iv.call_general = call_gpr_masks.items[0]
-					iv.call_float = call_float_masks.items[0]
-				}
-			}
-		}
-		if !iv.is_float {
-			if div_positions.count > 0 && ra_first_pos_after(&div_positions, iv.start) < iv.end {
-				iv.no_wide_result = true
-			}
-			if rep_positions.count > 0 && ra_first_pos_after(&rep_positions, iv.start) < iv.end {
-				iv.no_block = true
-			}
-			// A Call with >1 arguments may use the block registers to copy large aggregate arguments before reading later args.
-			if !iv.no_block && next_call <= iv.end {
-				iv.no_block = true
-			}
+			if #unlikely(!ra_dense_liveness(function, arena, block_order, order_count, ivs, global_iv, global_count, vwords, vblock, bstart, bend, &cross_use_blk, &cross_use_gidx)) do return Register_Allocation{}, false
 		}
 	}
 
@@ -1771,6 +2295,13 @@ register_allocate :: proc(function: ^ir.Ir_Function, arena: ^memory.Arena, conve
 		}
 	}
 
+	// Mark clobber constraints via O(N) monotone cursors over `sorted`, and lower priority of cheap Slot/Global+const addresses.
+	ra_mark_clobbers(
+		function, ivs, sorted, iv_count, iv_global, tracked_loops, raw_data(loop_start[:]), raw_data(loop_end[:]),
+		&call_positions, &call_gpr_masks, &call_float_masks, calls_differ, &div_positions, &rep_positions,
+	)
+	call_count := call_positions.count
+
 	// The order of the general registers: a register that the procedure need not preserve comes first, as it costs no
 	// save. The register of the context comes last, and only when no context and no call needs it (a call passes the
 	// implicit context in it).
@@ -1801,6 +2332,33 @@ register_allocate :: proc(function: ^ir.Ir_Function, arena: ^memory.Arena, conve
 	wide_result_registers := registers.general_wide_result
 	block_registers := registers.general_block
 	float_call_preserved_bytes := registers.float_call_preserved_bytes
+
+	// Pool-order bitmasks let the linear scan pick the first free register in exact pool order with count_trailing_zeros.
+	gpr_hw_to_pool_bit: [RA_HW_REG_COUNT]u32
+	float_hw_to_pool_bit: [RA_HW_REG_COUNT]u32
+	gpr_pool_all_bits := (u32(1) << gpr_count) - 1 if gpr_count < 32 else ~u32(0)
+	float_pool_all_bits := (u32(1) << float_pool_count) - 1 if float_pool_count < 32 else ~u32(0)
+	wide_result_pool_mask := u32(0)
+	block_pool_mask := u32(0)
+	default_call_gpr_pool_mask := u32(0)
+	default_call_float_pool_mask := u32(0)
+	default_call_gpr_hw := call_gpr_masks.items[0] if call_count > 0 && !calls_differ else u32(0)
+	default_call_float_hw := call_float_masks.items[0] if call_count > 0 && !calls_differ else u32(0)
+	for pi in u32(0) ..< gpr_count {
+		r := gpr_pool[pi]
+		pbit := u32(1) << pi
+		gpr_hw_to_pool_bit[r] = pbit
+		hbit := u32(1) << r
+		if (wide_result_registers & hbit) != 0 do wide_result_pool_mask |= pbit
+		if (block_registers & hbit) != 0 do block_pool_mask |= pbit
+		if (default_call_gpr_hw & hbit) != 0 do default_call_gpr_pool_mask |= pbit
+	}
+	for pi in u32(0) ..< float_pool_count {
+		r := float_pool[pi]
+		pbit := u32(1) << pi
+		float_hw_to_pool_bit[r] = pbit
+		if (default_call_float_hw & (u32(1) << r)) != 0 do default_call_float_pool_mask |= pbit
+	}
 
 	// The scan runs with the eviction by density. A value has one location for its whole life, so this rule fails on one
 	// shape: a short value of a loop evicts a value used everywhere, and each use of that value goes to the frame (`bc`
@@ -1863,6 +2421,32 @@ register_allocate :: proc(function: ^ir.Ir_Function, arena: ^memory.Arena, conve
 		split_state.generation = 0
 		split_state.count = 0
 	}
+	scan_cfg := Ra_Scan_Config{
+		ivs                          = ivs,
+		sorted                       = sorted,
+		iv_count                     = &iv_count,
+		types                        = types,
+		vcount                       = vcount,
+		gpr_pool                     = ([^]u8)(&gpr_pool[0]),
+		gpr_count                    = gpr_count,
+		gpr_pool_mask                = gpr_pool_mask,
+		gpr_pool_all_bits            = gpr_pool_all_bits,
+		gpr_hw_to_pool_bit           = ([^]u32)(&gpr_hw_to_pool_bit[0]),
+		float_pool                   = ([^]u8)(&float_pool[0]),
+		float_pool_count             = float_pool_count,
+		float_pool_mask              = float_pool_mask,
+		float_pool_all_bits          = float_pool_all_bits,
+		float_hw_to_pool_bit         = ([^]u32)(&float_hw_to_pool_bit[0]),
+		wide_result_registers        = wide_result_registers,
+		block_registers              = block_registers,
+		wide_result_pool_mask        = wide_result_pool_mask,
+		block_pool_mask              = block_pool_mask,
+		default_call_gpr_pool_mask   = default_call_gpr_pool_mask,
+		default_call_float_pool_mask = default_call_float_pool_mask,
+		float_call_preserved_bytes   = float_call_preserved_bytes,
+		nested_loops                 = nested_loops,
+		calls_differ                 = calls_differ,
+	}
 	// Pass 0 scans by density and splits. When it split, pass 1 scans by density again with the intervals of the splits
 	// from the start: a value that a split freed a register for is then not evicted, as the counters of the outer loop of
 	// `bigint_mul` (−12% of its instructions, against 0% for the splits of pass 0 alone; src/md/infrastructure/
@@ -1877,188 +2461,8 @@ register_allocate :: proc(function: ^ir.Ir_Function, arena: ^memory.Arena, conve
 		}
 		if pass == 1 do rules_differ = false
 
-		// Linear-scan active sets (indexed by hw reg 0..15; holds active interval index or RA_NO_INTERVAL) with bitmasks
-		// and dense cached end positions so expiration never chases `ivs[]`.
-		active_gpr: [RA_HW_REG_COUNT]u32 = ---
-		active_float: [RA_HW_REG_COUNT]u32 = ---
-		active_gpr_end: [RA_HW_REG_COUNT]u32 = ---
-		active_float_end: [RA_HW_REG_COUNT]u32 = ---
-		for r in 0 ..< RA_HW_REG_COUNT {
-			active_gpr[r] = RA_NO_INTERVAL
-			active_float[r] = RA_NO_INTERVAL
-		}
-		active_gpr_mask := u32(0)
-		active_float_mask := u32(0)
-		pass_gpr_mask := u32(0)
-		pass_float_mask := u32(0)
-		pass_spilled := false
-
-		// A split adds the interval of its load to `sorted` after `si`, so the bound is read at each step.
-		for si := u32(0); si < iv_count; si += 1 {
-			iv_idx := sorted[si]
-			iv := &ivs[iv_idx]
-
-			// Expire only currently-occupied registers in this register class that ended at or before `iv.start`.
-			if iv.is_float {
-				m := active_float_mask
-				for m != 0 {
-					r := u32(intrinsics.count_trailing_zeros(u64(m)))
-					m &= m - 1
-					if active_float_end[r] <= iv.start {
-						active_float[r] = RA_NO_INTERVAL
-						active_float_mask &= ~(u32(1) << r)
-					}
-				}
-			} else {
-				m := active_gpr_mask
-				for m != 0 {
-					r := u32(intrinsics.count_trailing_zeros(u64(m)))
-					m &= m - 1
-					if active_gpr_end[r] <= iv.start {
-						active_gpr[r] = RA_NO_INTERVAL
-						active_gpr_mask &= ~(u32(1) << r)
-					}
-				}
-			}
-
-			// Compute forbidden hardware register mask for `iv`.
-			forbid := u32(0)
-			if iv.is_float {
-				if iv.no_call {
-					if value_register_bytes(function.types[iv.value]) <= float_call_preserved_bytes {
-						forbid |= iv.call_float
-					} else {
-						// A callee keeps only the low bytes of a float register.
-						forbid = RA_FORBID_ALL_REGS
-					}
-				}
-			} else {
-				if iv.no_call {
-					forbid |= iv.call_general
-				}
-				if iv.no_wide_result {
-					forbid |= wide_result_registers
-				}
-				if iv.no_block {
-					forbid |= block_registers
-				}
-			}
-
-			// Try preferred hint register first if free and allowed!
-			chosen := NO_REGISTER
-			if iv.hint != ir.NO_VALUE && u32(iv.hint) < vcount {
-				hreg := scan_vreg[iv.hint]
-				if hreg != SPILLED && hreg < RA_HW_REG_COUNT && (forbid & (u32(1) << hreg)) == 0 {
-					if iv.is_float {
-						if active_float[hreg] == RA_NO_INTERVAL do chosen = hreg
-					} else {
-						if active_gpr[hreg] == RA_NO_INTERVAL do chosen = hreg
-					}
-				}
-			}
-
-			// Otherwise pick first free allowed register from pool.
-			if chosen == NO_REGISTER {
-				if iv.is_float {
-					busy := forbid | active_float_mask
-					if (float_pool_mask &~ busy) != 0 {
-						for pi in u32(0) ..< float_pool_count {
-							r := float_pool[pi]
-							if (busy & (u32(1) << r)) == 0 {
-								chosen = r
-								break
-							}
-						}
-					}
-				} else {
-					busy := forbid | active_gpr_mask
-					if (gpr_pool_mask &~ busy) != 0 {
-						for pi in u32(0) ..< gpr_count {
-							r := gpr_pool[pi]
-							if (busy & (u32(1) << r)) == 0 {
-								chosen = r
-								break
-							}
-						}
-					}
-				}
-			}
-
-			// If no free register, consider spilling the lowest remaining-length spill density (`weight / act_rem`)
-			// active allowed register. Cold pass-through values (defined outside a hot loop, spanning across it
-			// with zero uses inside) strictly yield to intervals used inside that loop.
-			if chosen == NO_REGISTER {
-				iv_len := u64(iv.end - iv.start) if iv.end > iv.start + 2 else u64(2)
-				victim_reg := NO_REGISTER
-				victim_is_cold_pt := false
-				victim_density := (iv.weight * RA_DENSITY_SCALE) / iv_len
-				victim_end := iv.end
-				pool_count := float_pool_count if iv.is_float else gpr_count
-				for pi in u32(0) ..< pool_count {
-					r := float_pool[pi] if iv.is_float else gpr_pool[pi]
-					if (forbid & (u32(1) << r)) != 0 do continue
-					act_idx := active_float[r] if iv.is_float else active_gpr[r]
-					if act_idx == RA_NO_INTERVAL do continue
-					act := &ivs[act_idx]
-					if (iv.pass_through_loops & act.used_in_loops) != 0 && iv.max_use_depth < act.max_use_depth {
-						continue
-					}
-					act_is_cold_pt := (act.pass_through_loops & iv.used_in_loops) != 0 && act.max_use_depth < iv.max_use_depth
-					if !act_is_cold_pt && victim_is_cold_pt do continue
-					if by_weight && !act_is_cold_pt && act.weight >= iv.weight do continue
-					act_rem := u64(act.end - iv.start) if act.end > iv.start + 2 else u64(2)
-					act_density := (act.weight * RA_DENSITY_SCALE) / act_rem
-					if act.no_call && !iv.no_call && !act_is_cold_pt do act_density *= 2
-					better_victim := false
-					if act_is_cold_pt && !victim_is_cold_pt {
-						better_victim = true
-					} else if act_density < victim_density || (act_density == victim_density && act.end > victim_end) {
-						better_victim = true
-					}
-					if better_victim {
-						victim_reg = r
-						victim_is_cold_pt = act_is_cold_pt
-						victim_density = act_density
-						victim_end = act.end
-					}
-				}
-				if victim_reg != NO_REGISTER {
-					victim_index := active_float[victim_reg] if iv.is_float else active_gpr[victim_reg]
-					victim := &ivs[victim_index]
-					if !by_weight && !victim_is_cold_pt && victim.weight >= iv.weight do rules_differ = true
-					// A value that passes through a nested loop here splits around it: it keeps its register up to the
-					// loop, which frees the register for `iv` as an eviction does.
-					split_done := splitting && (victim.pass_through_loops & nested_loops) != 0 && ra_split_try(&split_state, victim_index, iv_idx, si)
-					if !split_done {
-						scan_vreg[victim.value] = SPILLED
-						pass_spilled = true
-					}
-					if iv.is_float {
-						active_float[victim_reg] = RA_NO_INTERVAL
-					} else {
-						active_gpr[victim_reg] = RA_NO_INTERVAL
-					}
-					chosen = victim_reg
-				}
-			}
-
-			if chosen != NO_REGISTER {
-				scan_vreg[iv.value] = chosen
-				if iv.is_float {
-					active_float[chosen] = iv_idx
-					active_float_end[chosen] = iv.end
-					active_float_mask |= u32(1) << chosen
-					pass_float_mask |= u32(1) << chosen
-				} else {
-					active_gpr[chosen] = iv_idx
-					active_gpr_end[chosen] = iv.end
-					active_gpr_mask |= u32(1) << chosen
-					pass_gpr_mask |= u32(1) << chosen
-				}
-			} else {
-				pass_spilled = true
-			}
-		}
+		pass_gpr_mask, pass_float_mask, pass_spilled, pass_rules_differ := ra_linear_scan_pass(&scan_cfg, scan_vreg, by_weight, splitting, &split_state)
+		if pass_rules_differ do rules_differ = true
 
 		if !by_weight {
 			if splitting && split_state.count > 0 do continue
@@ -2104,85 +2508,8 @@ register_allocate :: proc(function: ^ir.Ir_Function, arena: ^memory.Arena, conve
 	}
 
 	// 3. Allocate spill slots with interval reuse (color spilled intervals by non-overlap!).
-	// Process each batch sharing the same `start` in two passes so hint-matching intervals
-	// claim their preferred predecessor/Phi slot before non-matching intervals steal it.
-	Spill_Slot :: struct {
-		offset: i32,
-		end:    u32,
-		size:   u32,
-	}
-	spill_slots: [RA_MAX_SPILL_SLOTS]Spill_Slot = ---
-	spill_count := u32(0)
 	if any_spilled {
-		for si := u32(0); si < iv_count; {
-			batch_start := ivs[sorted[si]].start
-			batch_end := si + 1
-			for batch_end < iv_count && ivs[sorted[batch_end]].start == batch_start {
-				batch_end += 1
-			}
-			// Pass 1: let intervals with a spilled hint or spilled Phi incoming operand claim that slot first (zero stack-to-stack copies!).
-			for bi := si; bi < batch_end; bi += 1 {
-				iv := &ivs[sorted[bi]]
-				if vreg[iv.value] != SPILLED || vslot[iv.value] != 0 do continue
-				sz := u32(64) if function.types[iv.value] == .Vector_512 else (u32(32) if function.types[iv.value] == .Vector_256 else (u32(16) if function.types[iv.value] == .Vector_128 else u32(8)))
-				if iv.hint != ir.NO_VALUE && u32(iv.hint) < vcount && vreg[iv.hint] == SPILLED && vslot[iv.hint] != 0 {
-					hoff := vslot[iv.hint]
-					for spi in u32(0) ..< spill_count {
-						if spill_slots[spi].offset == hoff && spill_slots[spi].size == sz && spill_slots[spi].end <= iv.start {
-							vslot[iv.value] = hoff
-							spill_slots[spi].end = iv.end
-							break
-						}
-					}
-				}
-				if vslot[iv.value] == 0 && function.ops[iv.value] == .Phi {
-					plist := function.operand_c[iv.value]
-					if plist != u32(ir.NO_VALUE) {
-						pcount := function.extra.items[plist]
-						for pi in u32(0) ..< pcount {
-							arg := ir.ir_operand(function, ir.Value_Id(function.extra.items[plist + 1 + pi]))
-							if u32(arg) < vcount && vreg[arg] == SPILLED && vslot[arg] != 0 {
-								hoff := vslot[arg]
-								for spi in u32(0) ..< spill_count {
-									if spill_slots[spi].offset == hoff && spill_slots[spi].size == sz && spill_slots[spi].end <= iv.start {
-										vslot[iv.value] = hoff
-										spill_slots[spi].end = iv.end
-										break
-									}
-								}
-								if vslot[iv.value] != 0 do break
-							}
-						}
-					}
-				}
-			}
-			// Pass 2: assign remaining spilled intervals in the batch to any free slot or a new slot.
-			for bi := si; bi < batch_end; bi += 1 {
-				iv := &ivs[sorted[bi]]
-				if vreg[iv.value] != SPILLED || vslot[iv.value] != 0 do continue
-				sz := u32(64) if function.types[iv.value] == .Vector_512 else (u32(32) if function.types[iv.value] == .Vector_256 else (u32(16) if function.types[iv.value] == .Vector_128 else u32(8)))
-				reused := false
-				for spi in u32(0) ..< spill_count {
-					if spill_slots[spi].size == sz && spill_slots[spi].end <= iv.start {
-						vslot[iv.value] = spill_slots[spi].offset
-						spill_slots[spi].end = iv.end
-						reused = true
-						break
-					}
-				}
-				if !reused {
-					al := 16 if sz >= 16 else int(sz)
-					frame_used = u32(memory.align_forward(int(frame_used + sz), al))
-					off := -i32(frame_used)
-					vslot[iv.value] = off
-					if spill_count < RA_MAX_SPILL_SLOTS {
-						spill_slots[spill_count] = Spill_Slot{offset = off, end = iv.end, size = sz}
-						spill_count += 1
-					}
-				}
-			}
-			si = batch_end
-		}
+		frame_used = ra_assign_spill_slots(function, ivs, sorted, iv_count, vcount, vreg, vslot, frame_used)
 	}
 
 	frame_aligned := u32(memory.align_forward(int(frame_used), 16))

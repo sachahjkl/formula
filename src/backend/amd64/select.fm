@@ -2604,14 +2604,30 @@ ssa_header_rotates :: proc(em: ^Ssa_Emitter, header: ir.Block_Id) -> bool #no_bo
 	return others <= HEADER_COPY_LIMIT
 }
 
+// Non-emitting IR ops skipped before entering `ssa_emit_instruction` (all have enum value < 64).
+SSA_NO_EMIT_OP_MASK :: u64(
+	(u64(1) << u64(ir.Ir_Op.Nop)) |
+	(u64(1) << u64(ir.Ir_Op.Constant)) |
+	(u64(1) << u64(ir.Ir_Op.Phi)) |
+	(u64(1) << u64(ir.Ir_Op.Slot)) |
+	(u64(1) << u64(ir.Ir_Op.Global_Address)) |
+	(u64(1) << u64(ir.Ir_Op.Rodata_Address)) |
+	(u64(1) << u64(ir.Ir_Op.Procedure_Address)) |
+	(u64(1) << u64(ir.Ir_Op.Slot_End)),
+)
+
 // Writes the instructions of the loop header `header` after the phi copies of a jump back to it, then its fused
 // compare and branch: the branch goes back into the loop, or out of it, and `next_block` follows.
 ssa_emit_header_copy :: proc(em: ^Ssa_Emitter, header: ir.Block_Id, next_block: ir.Block_Id) #no_bounds_check {
 	fn := em.function
+	ops := fn.ops
 	compare := em.fused_compares[header]
 	list := &fn.block_instructions[header]
 	for k in u32(0) ..< list.count {
-		ssa_emit_instruction(em, header, list.items[k], next_block, compare)
+		v := list.items[k]
+		op := ops[v]
+		if v == compare || (u64(op) < 64 && ((SSA_NO_EMIT_OP_MASK >> u64(op)) & 1) != 0) do continue
+		ssa_emit_instruction(em, header, v, next_block, compare)
 	}
 }
 
@@ -4466,32 +4482,41 @@ SSA_INTRINSIC_CLOBBER_GPRS :: u32((1 << encoder.RAX) | (1 << encoder.RCX) | (1 <
 // writes no XMM register and has no buffer.
 ssa_call_effects :: proc(cg: ^backend.Codegen, fn: ^ir.Ir_Function, convention: ^backend.Register_Convention) -> bool #no_bounds_check {
 	p := cg.program
-	raw_gprs, gok := memory.arena_allocate_bytes(&cg.ssa_arena, int(fn.value_count + 1) * 4, 4)
-	raw_xmms, xok := memory.arena_allocate_bytes(&cg.ssa_arena, int(fn.value_count + 1) * 4, 4)
-	raw_results, rok := memory.arena_allocate_bytes(&cg.ssa_arena, int(fn.value_count + 1) * 4, 4)
-	if !gok || !xok || !rok do return false
-	gprs := ([^]u32)(raw_data(raw_gprs))[:fn.value_count]
-	xmms := ([^]u32)(raw_data(raw_xmms))[:fn.value_count]
-	results := ([^]u32)(raw_data(raw_results))[:fn.value_count]
-	for block_index in u32(0) ..< fn.block_count {
-		instructions := &fn.block_instructions[block_index]
-		for instruction_index in u32(0) ..< instructions.count {
-			v := instructions.items[instruction_index]
-			op := fn.ops[v]
-			if op == .Call {
-				is_indirect := (fn.flags[v] & ir.FLAG_CALL_INDIRECT) != 0
-				callee_type := checker.Type_Id(fn.constants[v]) if is_indirect else p.symbols[fn.operand_a[v]].type_id
-				callee_abi := abi_descriptor_for_proc_type(cg, callee_type)
-				gprs[v], xmms[v] = abi_call_clobbers(&callee_abi, is_indirect)
-				if ir.Value_Id(fn.operand_b[v]) != ir.NO_VALUE {
-					return_type := p.types[checker.type_unwrap_distinct(p, callee_type)].return_type
-					results[v] = p.types[checker.type_unwrap_distinct(p, return_type)].size
-				}
-			} else if op == .Intrinsic {
-				// A fence and `pause` write no register.
-				kind := ir.Intrinsic_Kind(fn.operand_a[v])
-				if kind != .Fence && kind != .Pause do gprs[v] = SSA_INTRINSIC_CLOBBER_GPRS
+	vcount := fn.value_count
+	ops := fn.ops
+	allocated := false
+	gprs: []u32
+	xmms: []u32
+	results: []u32
+	for v in u32(0) ..< vcount {
+		op := ops[v]
+		if op != .Call && op != .Intrinsic do continue
+		if !allocated {
+			n := int(vcount + 1)
+			raw, ok := memory.arena_allocate_bytes(&cg.ssa_arena, n * 12, 4)
+			if #unlikely(!ok) do return false
+			words := ([^]u32)(raw_data(raw))
+			gprs = words[:vcount]
+			xmms = words[n : n + int(vcount)]
+			results = words[n * 2 : n * 2 + int(vcount)]
+			allocated = true
+		}
+		if op == .Call {
+			is_indirect := (fn.flags[v] & ir.FLAG_CALL_INDIRECT) != 0
+			callee_type := checker.Type_Id(fn.constants[v]) if is_indirect else p.symbols[fn.operand_a[v]].type_id
+			callee_abi := abi_descriptor_for_proc_type(cg, callee_type)
+			gprs[v], xmms[v] = abi_call_clobbers(&callee_abi, is_indirect)
+			if ir.Value_Id(fn.operand_b[v]) != ir.NO_VALUE {
+				ct := callee_type
+				if p.types[ct].kind == .Distinct do ct = checker.type_unwrap_distinct(p, ct)
+				return_type := p.types[ct].return_type
+				if p.types[return_type].kind == .Distinct do return_type = checker.type_unwrap_distinct(p, return_type)
+				results[v] = p.types[return_type].size
 			}
+		} else {
+			// A fence and `pause` write no register.
+			kind := ir.Intrinsic_Kind(fn.operand_a[v])
+			if kind != .Fence && kind != .Pause do gprs[v] = SSA_INTRINSIC_CLOBBER_GPRS
 		}
 	}
 	convention.call_general = gprs
@@ -4954,14 +4979,20 @@ ssa_emit_procedure :: proc(cg: ^backend.Codegen, sym_id: u32) -> bool #no_bounds
 
 		list := &fn.block_instructions[blk]
 		skip_cmp_v := fused_compares[blk]
+		ops := fn.ops
 
 		k := u32(0)
 		for k < list.count {
 			v := list.items[k]
+			op := ops[v]
+			if v == skip_cmp_v || (u64(op) < 64 && ((SSA_NO_EMIT_OP_MASK >> u64(op)) & 1) != 0) {
+				k += 1
+				continue
+			}
 			// Fuse adjacent `Multiply(a, b)` + `Mul_High(a, b)` into one `mulx` (x86-64-v3) or `mul r64` (`RDX:RAX`).
 			// A product whose add takes its scale (`ssa_scaled_add`) holds `x * m`, which `mul` does not give: the add
 			// applied its scale to the whole product (`3 + 72 * 3` of `u128` gave `3 + 72 * 24`, fuzz seed 16409).
-			if k + 1 < list.count && fn.ops[v] == .Multiply && fn.types[v] == .Integer_64 && !(cg.release && em.scaled[v] > 0) {
+			if op == .Multiply && k + 1 < list.count && fn.types[v] == .Integer_64 && !(cg.release && em.scaled[v] > 0) {
 				v2 := list.items[k + 1]
 				if fn.ops[v2] == .Mul_High && fn.types[v2] == .Integer_64 {
 					a1 := ir.ir_operand(&fn, ir.Value_Id(fn.operand_a[v]))
@@ -5015,7 +5046,7 @@ ssa_emit_procedure :: proc(cg: ^backend.Codegen, sym_id: u32) -> bool #no_bounds
 				}
 			}
 			// Fuse adjacent `Add(a, b)` + `Add_Carry(hi, sum, a|b)` into `add; adc dst_hi, 0` (zero `cmp`!).
-			if k + 1 < list.count && fn.ops[v] == .Add && fn.types[v] == .Integer_64 {
+			if op == .Add && k + 1 < list.count && fn.types[v] == .Integer_64 {
 				v2 := list.items[k + 1]
 				if fn.ops[v2] == .Add_Carry && fn.types[v2] == .Integer_64 {
 					a1 := ir.ir_operand(&fn, ir.Value_Id(fn.operand_a[v]))

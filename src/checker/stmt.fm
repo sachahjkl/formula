@@ -312,7 +312,7 @@ Body_Checker :: struct {
 	scope_count:          u32,
 	// Lazy 64-bucket hash index over `bindings[0 ..< scope_count]` (1-based indices, 0 = empty).
 	// Activated only once a body reaches `BODY_HASH_ACTIVATE_AT` active bindings so small bodies pay zero setup.
-	local_hash_head:      [64]u16,
+	local_hash_head:      [BODY_HASH_BUCKETS]u16,
 	local_hash_active:    bool,
 	// The lexical scopes, and the stack of the scopes that enclose the current one. The first ones live in the record;
 	// past them, all move to the arena of the program (`body_lex_scope_add`, `body_scope_id_push`), so a long body or a
@@ -954,7 +954,8 @@ body_bindings :: proc(bc: ^Body_Checker) -> [^]Scope_Binding #no_bounds_check {
 	return ([^]Scope_Binding)(&bc.inline_bindings[0])
 }
 
-BODY_HASH_ACTIVATE_AT :: u32(12)
+BODY_HASH_BUCKETS     :: 128
+BODY_HASH_ACTIVATE_AT :: u32(6)
 
 @(private = "file")
 body_name_bucket :: proc "contextless" (name: string) -> u32 #no_bounds_check {
@@ -962,12 +963,12 @@ body_name_bucket :: proc "contextless" (name: string) -> u32 #no_bounds_check {
 	if n == 0 do return 0
 	b := transmute([]u8)name
 	h := u32(n) * 31 ~ (u32(b[0]) * 17) ~ (u32(b[n - 1]) * 7) ~ u32(b[n >> 1])
-	return h & 63
+	return h & (BODY_HASH_BUCKETS - 1)
 }
 
 @(cold)
 body_local_hash_activate :: proc(bc: ^Body_Checker) #no_bounds_check {
-	for i in 0 ..< 64 do bc.local_hash_head[i] = 0
+	for i in 0 ..< BODY_HASH_BUCKETS do bc.local_hash_head[i] = 0
 	bindings := body_bindings(bc)
 	for i in u32(0) ..< bc.scope_count {
 		bucket := body_name_bucket(bindings[i].name)
@@ -1015,9 +1016,8 @@ body_binding_push :: proc(bc: ^Body_Checker, binding: Scope_Binding) #no_bounds_
 
 body_lookup_local_in_scope :: proc(bc: ^Body_Checker, start_scope: Scope_Id, name: string, local_only: bool) -> (binding_idx: int, found: bool) #no_bounds_check {
 	if bc.scope_count == 0 do return -1, false
-	body_ensure_root_scope(bc)
 	bindings := body_bindings(bc)
-	if !bc.has_hygienic_scopes && !local_only && start_scope == bc.current_scope {
+	if #likely(!bc.has_hygienic_scopes && !local_only && start_scope == bc.current_scope) {
 		if bc.local_hash_active {
 			cur := bc.local_hash_head[body_name_bucket(name)]
 			for cur != 0 {
@@ -1032,6 +1032,7 @@ body_lookup_local_in_scope :: proc(bc: ^Body_Checker, start_scope: Scope_Id, nam
 		}
 		return -1, false
 	}
+	body_ensure_root_scope(bc)
 	scopes := body_lex_scopes(bc)
 	s := start_scope
 	for s != NO_SCOPE {
@@ -1057,7 +1058,24 @@ body_lookup_local_in_scope :: proc(bc: ^Body_Checker, start_scope: Scope_Id, nam
 	return -1, false
 }
 
-body_lookup_local_binding :: proc(bc: ^Body_Checker, name: string) -> (binding_idx: int, found: bool) {
+body_lookup_local_binding :: proc(bc: ^Body_Checker, name: string) -> (binding_idx: int, found: bool) #no_bounds_check {
+	if bc.scope_count == 0 do return -1, false
+	if #likely(!bc.has_hygienic_scopes) {
+		bindings := body_bindings(bc)
+		if bc.local_hash_active {
+			cur := bc.local_hash_head[body_name_bucket(name)]
+			for cur != 0 {
+				i := int(cur) - 1
+				if bindings[i].name == name do return i, true
+				cur = bindings[i].prev_in_bucket
+			}
+			return -1, false
+		}
+		for i := int(bc.scope_count) - 1; i >= 0; i -= 1 {
+			if bindings[i].name == name do return i, true
+		}
+		return -1, false
+	}
 	body_ensure_root_scope(bc)
 	return body_lookup_local_in_scope(bc, bc.current_scope, name, false)
 }
@@ -1067,9 +1085,35 @@ body_lookup_local_binding :: proc(bc: ^Body_Checker, name: string) -> (binding_i
 // expression, a type (`type_of(r.field)`), a capture or a constant. A lookup that only asks whether a local exists then
 // counts as a read, which can hide a warning and never gives a wrong one.
 body_lookup_local :: proc(bc: ^Body_Checker, name: string) -> (local_id: u32, found: bool) #no_bounds_check {
-	idx, ok := body_lookup_local_binding(bc, name)
-	if !ok do return 0, false
-	binding := &body_bindings(bc)[idx]
+	if bc.scope_count == 0 do return 0, false
+	bindings := body_bindings(bc)
+	idx := -1
+	if #likely(!bc.has_hygienic_scopes) {
+		if bc.local_hash_active {
+			cur := bc.local_hash_head[body_name_bucket(name)]
+			for cur != 0 {
+				i := int(cur) - 1
+				if bindings[i].name == name {
+					idx = i
+					break
+				}
+				cur = bindings[i].prev_in_bucket
+			}
+		} else {
+			for i := int(bc.scope_count) - 1; i >= 0; i -= 1 {
+				if bindings[i].name == name {
+					idx = i
+					break
+				}
+			}
+		}
+	} else {
+		body_ensure_root_scope(bc)
+		found_idx, ok := body_lookup_local_in_scope(bc, bc.current_scope, name, false)
+		if ok do idx = found_idx
+	}
+	if idx < 0 do return 0, false
+	binding := &bindings[idx]
 	if binding.is_scope_param do return 0, false
 	if binding.marks != 0 do body_binding_use(bc, binding)
 	return binding.local_id, true
@@ -1145,24 +1189,31 @@ call_names_parametric_type :: proc(p: ^Program, file_index: File_Id, module_inde
 	}
 	return false
 }
-body_call_conversion :: proc(bc: ^Body_Checker, name: string) -> (conversion: Type_Id, is_conversion: bool) {
+body_call_conversion :: proc(bc: ^Body_Checker, name: string) -> (conversion: Type_Id, is_conversion: bool, proc_sym: u32) {
 	p := bc.program
-	if _, is_local := body_lookup_local(bc, name); is_local do return TYPE_INVALID, false
-	if bound, is_bound := lookup_poly_binding(p, name); is_bound do return bound, true
+	if _, is_local := body_lookup_local_binding(bc, name); is_local do return TYPE_INVALID, false, 0
+	if p.poly_binding_count > 0 {
+		if bound, is_bound := lookup_poly_binding(p, name); is_bound do return bound, true, 0
+	}
 	primitive := primitive_type_lookup(name)
 	if primitive != TYPE_INVALID {
 		if bc.local_builtin_type_name {
-			if local_const, is_local_const := body_lookup_local_const(bc, name); is_local_const && bc.local_consts[local_const].proc_sym != 0 do return TYPE_INVALID, false
+			if local_const, is_local_const := body_lookup_local_const(bc, name); is_local_const && bc.local_consts[local_const].proc_sym != 0 do return TYPE_INVALID, false, 0
 		}
-		if p.declares_builtin_type_name && call_names_declaration(p, bc.module_index, bc.file_index, name) do return TYPE_INVALID, false
-		return primitive, true
+		if p.declares_builtin_type_name && call_names_declaration(p, bc.module_index, bc.file_index, name) do return TYPE_INVALID, false, 0
+		return primitive, true, 0
 	}
 	sym := lookup_module_symbol_in_file(p, bc.module_index, bc.file_index, name)
-	if sym != 0 && p.symbols[sym].kind == .Type do return resolve_type_symbol(p, sym), true
-	return TYPE_INVALID, false
+	if sym != 0 {
+		sk := p.symbols[sym].kind
+		if sk == .Type do return resolve_type_symbol(p, sym), true, 0
+		if sk == .Proc do return TYPE_INVALID, false, sym
+	}
+	return TYPE_INVALID, false, 0
 }
 
 body_lookup_local_const :: proc(bc: ^Body_Checker, name: string) -> (idx: int, found: bool) {
+	if bc.local_const_count == 0 do return -1, false
 	body_ensure_root_scope(bc)
 	return body_lookup_local_const_in_scope(bc, bc.current_scope, name, false)
 }
@@ -1331,7 +1382,8 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 		}
 	}
 
-	if n.kind == .Stmt_Block {
+	#partial switch n.kind {
+	case .Stmt_Block:
 		body_push_scope(bc)
 		cur := n.a
 		for cur != parser.NO_NODE && !bc.hit_polymorphic_call {
@@ -1339,7 +1391,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			cur = f.ast.nodes[cur].next
 		}
 		body_pop_scope(bc)
-	} else if n.kind == .Decl_Struct || n.kind == .Decl_Enum || n.kind == .Decl_Union || n.kind == .Decl_Bit_Field || n.kind == .Decl_Distinct {
+	case .Decl_Struct, .Decl_Enum, .Decl_Union, .Decl_Bit_Field, .Decl_Distinct:
 		if p.parallel_mode {
 			p.parallel_abort = true
 			return
@@ -1361,7 +1413,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 		}
 		ensure_type_layout(p, tid)
 		body_local_type_push(bc, n.token, tname, tid)
-	} else if n.kind == .Stmt_Const_Decl {
+	case .Stmt_Const_Decl:
 		if p.parallel_mode {
 			p.parallel_abort = true
 			return
@@ -1711,7 +1763,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 				bc.local_consts[bc.local_const_count - 1].in_program = true
 			}
 		}
-	} else if n.kind == .Stmt_Var_Decl {
+	case .Stmt_Var_Decl:
 		program_set_place(p, bc.file_index, n.token)
 		errors_before := p.error_count
 		// Count LHS names.
@@ -1727,8 +1779,9 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 				body_declare_failed_names(bc, n.a)
 				return
 			}
-			fn := f.ast.nodes[n.a]
-			vname := node_tok_text(p, bc.file_index, fn.token)
+			fn := &f.ast.nodes[n.a]
+			ft := f.ast.tokens[fn.token]
+			vname := f.ast.source[ft.start : ft.start + ft.length]
 			var_type := TYPE_INVALID
 			if n.b != parser.NO_NODE {
 				var_type = resolve_type_node(p, bc.file_index, n.b)
@@ -1805,7 +1858,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			lhs_cur := n.a
 			rhs_cur := n.c
 			for lhs_cur != parser.NO_NODE && rhs_cur != parser.NO_NODE {
-				fn := f.ast.nodes[lhs_cur]
+				fn := &f.ast.nodes[lhs_cur]
 				vname := node_tok_text(p, bc.file_index, fn.token)
 				rt := check_expr(bc, rhs_cur, explicit_t)
 				if bc.hit_polymorphic_call do return
@@ -1853,7 +1906,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			}
 			cur = n.a
 			for cur != parser.NO_NODE {
-				fn := f.ast.nodes[cur]
+				fn := &f.ast.nodes[cur]
 				vname := node_tok_text(p, bc.file_index, fn.token)
 				lid := body_add_variable(bc, vname, vt)
 				f.node_symbols[cur] = LOCAL_SYMBOL_BASE + lid
@@ -1882,7 +1935,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 				if p.error_count > errors_before do body_declare_failed_names(bc, n.a)
 				return
 			}
-			rt := p.types[rhs_type]
+			rt := &p.types[rhs_type]
 			if rt.kind != .Tuple || rt.field_count != name_count {
 				program_error(p, bc.file_index, n.token, "multi-variable declaration count does not match return count")
 				body_declare_failed_names(bc, n.a)
@@ -1891,7 +1944,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			idx := u32(0)
 			cur = n.a
 			for cur != parser.NO_NODE {
-				fn := f.ast.nodes[cur]
+				fn := &f.ast.nodes[cur]
 				vname := node_tok_text(p, bc.file_index, fn.token)
 				ft := p.fields[rt.first_field + idx].type_id
 				lid := body_add_variable(bc, vname, ft)
@@ -1903,7 +1956,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			}
 			f.node_types[node] = rhs_type
 		}
-	} else if n.kind == .Stmt_Assign {
+	case .Stmt_Assign:
 		lhs_count := u32(0)
 		cur := n.a
 		for cur != parser.NO_NODE {
@@ -1920,7 +1973,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 				program_error(p, bc.file_index, error_place_node(f.ast.nodes[n.b].next), "the assignment has more values than targets")
 				return
 			}
-			lhs_n := f.ast.nodes[n.a]
+			lhs_n := &f.ast.nodes[n.a]
 			if lhs_n.kind == .Expr_Context {
 				if bc.in_pure_proc {
 					program_error(p, bc.file_index, lhs_n.token, "#pure procedure cannot access context")
@@ -1958,7 +2011,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 				written_count = 1
 			}
 			check_parallel_lhs_write(bc, n.a)
-			lhs_n = f.ast.nodes[n.a]
+			lhs_n = &f.ast.nodes[n.a]
 			op_tk := f.ast.tokens[n.token].kind
 			compound = op_tk != .Assign
 			slice_elem_t, is_num_slice := type_is_numeric_slice(p, lt)
@@ -1967,7 +2020,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 				_, _ = body_lookup_local(bc, node_tok_text(p, bc.file_index, lhs_n.token))
 				written_count = 0
 			}
-			rhs_n := f.ast.nodes[n.b]
+			rhs_n := &f.ast.nodes[n.b]
 			is_slice_elemwise := false
 			if is_num_slice && op_tk != .Assign {
 				if bop, bok := slice_assign_to_binary_op(op_tk); bok && slice_elemwise_op_valid(p, slice_elem_t, bop) {
@@ -1981,8 +2034,8 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			}
 			if !is_slice_elemwise && lhs_n.kind == .Expr_Ident && f.node_symbols[n.a] >= LOCAL_SYMBOL_BASE && bc.proc_symbol != 0 {
 				wlid := f.node_symbols[n.a] - LOCAL_SYMBOL_BASE
-				psym := p.symbols[bc.proc_symbol]
-				pt := p.types[psym.type_id]
+				psym := &p.symbols[bc.proc_symbol]
+				pt := &p.types[psym.type_id]
 				if wlid >= psym.first_local && wlid < psym.first_local + pt.field_count {
 					program_error_named(p, bc.file_index, lhs_n.token, "cannot assign to the parameter ", node_tok_text(p, bc.file_index, lhs_n.token), "")
 				}
@@ -2114,7 +2167,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 				rhs_type = check_expr(bc, n.b, TYPE_INVALID)
 			}
 			if rhs_type == TYPE_INVALID do return
-			rt := p.types[rhs_type]
+			rt := &p.types[rhs_type]
 			if rt.kind != .Tuple || rt.field_count != lhs_count {
 				program_error(p, bc.file_index, n.token, "multi-assignment count does not match return count")
 				return
@@ -2131,13 +2184,13 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 		}
 		// `#secure` writes a value that no read wants: it wipes a secret.
 		if bc.flow.on && written_count > 0 && (n.flags & parser.NODE_FLAG_SECURE) == 0 do flow_assignment(bc, n.a, &written, written_count, compound)
-	} else if n.kind == .Stmt_Expr {
+	case .Stmt_Expr:
 		saved_statement_call := bc.statement_call
 		bc.statement_call = n.a
 		et := check_expr(bc, n.a, TYPE_INVALID)
 		bc.statement_call = saved_statement_call
 		if !bc.hit_polymorphic_call && n.a != parser.NO_NODE {
-			en := f.ast.nodes[n.a]
+			en := &f.ast.nodes[n.a]
 			if en.kind == .Expr_Call {
 				csym := f.node_symbols[n.a]
 				if (csym == BUILTIN_SYMBOL_BASE + BUILTIN_TRAP || csym == BUILTIN_SYMBOL_BASE + BUILTIN_PANIC) && n.next != parser.NO_NODE do body_mark_statement_after_end(bc)
@@ -2150,7 +2203,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 				}
 			}
 		}
-	} else if n.kind == .Stmt_Return {
+	case .Stmt_Return:
 		if n.next != parser.NO_NODE do body_mark_statement_after_end(bc)
 		// The values of `return` are read before the path ends (src/checker/flow.fm).
 		defer bc.flow.reachable = false
@@ -2170,7 +2223,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			}
 			return
 		}
-		pt := p.types[bc.proc_type]
+		pt := &p.types[bc.proc_type]
 		if pt.return_count == 0 {
 			if n.a != parser.NO_NODE do return_count_error(bc, node, return_values_check(bc, n.a))
 		} else if pt.return_count == 1 {
@@ -2227,7 +2280,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 				et := p.fields[pt.first_return + idx].type_id if idx < pt.return_count else TYPE_INVALID
 				rt := f.node_types[cur] if counted else check_expr(bc, cur, et)
 				if !bc.hit_polymorphic_call && rt != TYPE_INVALID && p.types[rt].kind == .Tuple && (et == TYPE_INVALID || p.types[et].kind != .Tuple) {
-					rtup := p.types[rt]
+					rtup := &p.types[rt]
 					for k in 0 ..< rtup.field_count {
 						if idx + k < pt.return_count {
 							rft := p.fields[pt.first_return + idx + k].type_id
@@ -2259,7 +2312,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			// As many values as results, one of them a call of several results.
 			if idx != pt.return_count do return_count_error(bc, node, idx)
 		}
-	} else if n.kind == .Stmt_If {
+	case .Stmt_If:
 		// The clauses of a chain of `else if` in a loop, each one as the `if` in the `else` of the one before it: the
 		// scope of each initializer stays open to the end of the chain.
 		scopes := 0
@@ -2316,7 +2369,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			}
 		}
 		for _ in 0 ..< scopes do body_pop_scope(bc)
-	} else if n.kind == .Stmt_When {
+	case .Stmt_When:
 		if bc.comptime_for_count > 0 {
 			_ = check_expr(bc, n.a, TYPE_BOOL)
 		}
@@ -2368,7 +2421,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			}
 		}
 		if amd64_only do bc.amd64_scope_depth -= 1
-	} else if n.kind == .Stmt_For {
+	case .Stmt_For:
 		body_push_scope(bc)
 		if n.a != parser.NO_NODE do check_stmt(bc, n.a)
 		if bc.flow.on do flow_target_begin(bc, node, .Loop)
@@ -2390,7 +2443,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 		if bc.flow.on do flow_loop_end(bc)
 		bc.loop_depth -= 1
 		body_pop_scope(bc)
-	} else if n.kind == .Stmt_For_Range {
+	case .Stmt_For_Range:
 		body_push_scope(bc)
 		st := check_expr(bc, n.a, TYPE_INVALID)
 		et := check_expr(bc, n.b, st)
@@ -2430,7 +2483,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			bc.parallel_local_floor = prev_par_floor
 		}
 		body_pop_scope(bc)
-	} else if n.kind == .Stmt_For_In {
+	case .Stmt_For_In:
 		body_push_scope(bc)
 		iter_t := check_expr(bc, n.b, TYPE_INVALID)
 		if iter_t == TYPE_INVALID {
@@ -2523,7 +2576,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			bc.parallel_local_floor = prev_par_floor
 		}
 		body_pop_scope(bc)
-	} else if n.kind == .Stmt_For_Zip {
+	case .Stmt_For_Zip:
 		body_push_scope(bc)
 		bind_nodes: [ZIP_MAX_ITERABLES + 1]u32
 		var_count := u32(0)
@@ -2642,7 +2695,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			bc.parallel_local_floor = prev_par_floor
 		}
 		body_pop_scope(bc)
-	} else if n.kind == .Stmt_Switch {
+	case .Stmt_Switch:
 		if n.c != parser.NO_NODE {
 			body_push_scope(bc)
 			check_stmt(bc, n.c)
@@ -2802,15 +2855,21 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 				}
 			}
 			// One mark for each member of an enumeration: the frame holds 256, the arena more.
-			covered_storage: [ENUM_SWITCH_MAX_VARIANTS]bool
-			covered_enum := covered_storage[:]
-			if is_enum_sw && p.types[subj_ut].field_count > ENUM_SWITCH_MAX_VARIANTS {
-				marks := parameter_marks(p, bc.file_index, p.types[subj_ut].field_count)
-				covered_enum = marks[:p.types[subj_ut].field_count] if marks != nil else nil
+			covered_storage: [ENUM_SWITCH_MAX_VARIANTS]bool = ---
+			covered_enum: []bool = nil
+			if is_enum_sw {
+				fc := p.types[subj_ut].field_count
+				if fc > ENUM_SWITCH_MAX_VARIANTS {
+					marks := parameter_marks(p, bc.file_index, fc)
+					covered_enum = marks[:fc] if marks != nil else nil
+				} else {
+					for ei in u32(0) ..< fc do covered_storage[ei] = false
+					covered_enum = covered_storage[:fc]
+				}
 			}
 			c := n.b
 			for c != parser.NO_NODE {
-				cn := f.ast.nodes[c]
+				cn := &f.ast.nodes[c]
 				if cn.a == parser.NO_NODE do case_default = true
 				if bc.flow.on do cases.journal = bc.flow.journal.count
 				if cn.a == parser.NO_NODE {
@@ -2820,7 +2879,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 				}
 				m := cn.a
 				for m != parser.NO_NODE {
-					mn := f.ast.nodes[m]
+					mn := &f.ast.nodes[m]
 					if mn.kind == .Expr_Ident && node_tok_text(p, bc.file_index, mn.token) == "_" {
 						// A switch of values with `_` takes the rules of patterns (`check_pattern_switch`), so only a
 						// switch with no subject comes here: its cases are conditions, and `case:` is its default.
@@ -2851,7 +2910,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 							program_error(p, bc.file_index, mn.token, "#threaded switch requires constant case values")
 						}
 						if is_enum_sw && lok && hok {
-							et := p.types[subj_ut]
+							et := &p.types[subj_ut]
 							inc := (mn.flags & parser.NODE_FLAG_RANGE_INCLUSIVE) != 0
 							for ei in 0 ..< et.field_count {
 								if int(ei) < len(covered_enum) {
@@ -2872,7 +2931,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 							program_error(p, bc.file_index, mn.token, "#threaded switch requires constant case values")
 						}
 						if is_enum_sw && mok {
-							et := p.types[subj_ut]
+							et := &p.types[subj_ut]
 							for ei in 0 ..< et.field_count {
 								if int(ei) < len(covered_enum) && p.enum_values[et.first_field + ei].value == mv {
 									covered_enum[ei] = true
@@ -2898,7 +2957,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			}
 			if threaded_pushed do bc.threaded_switch_depth -= 1
 			if is_enum_sw && !has_default && !seen_wildcard && (n.flags & parser.NODE_FLAG_PARTIAL) == 0 {
-				et := p.types[subj_ut]
+				et := &p.types[subj_ut]
 				if int(et.field_count) <= len(covered_enum) {
 					for ei in 0 ..< et.field_count {
 						if !covered_enum[ei] {
@@ -2921,7 +2980,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 		if n.c != parser.NO_NODE do body_pop_scope(bc)
 		bc.loop_depth -= 1
 		bc.switch_depth -= 1
-	} else if n.kind == .Stmt_Push_Context {
+	case .Stmt_Push_Context:
 		if bc.in_pure_proc {
 			program_error(p, bc.file_index, n.token, "#pure procedure cannot access context")
 		}
@@ -2960,13 +3019,13 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 		bc.push_context_depth += 1
 		check_stmt(bc, n.b)
 		bc.push_context_depth -= 1
-	} else if n.kind == .Stmt_Using {
+	case .Stmt_Using:
 		ut := check_expr(bc, n.a, TYPE_INVALID)
 		if ut != TYPE_INVALID && f.ast.nodes[n.a].kind == .Expr_Ident {
 			sym := f.node_symbols[n.a]
 			if sym >= LOCAL_SYMBOL_BASE do body_using_push(bc, n.token, sym - LOCAL_SYMBOL_BASE)
 		}
-	} else if n.kind == .Stmt_Labeled {
+	case .Stmt_Labeled:
 		label := node_tok_text(p, bc.file_index, n.token)
 		bc.flow.label = label
 		target := f.ast.nodes[n.a].kind
@@ -2978,7 +3037,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 		check_stmt(bc, n.a)
 		if pushed do bc.labels.count -= 1
 		bc.flow.label = ""
-	} else if n.kind == .Stmt_Break || n.kind == .Stmt_Continue {
+	case .Stmt_Break, .Stmt_Continue:
 		if n.next != parser.NO_NODE do body_mark_statement_after_end(bc)
 		if bc.flow.on do flow_jump(bc, n.kind == .Stmt_Continue, n.a, true)
 		if bc.loop_depth == 0 {
@@ -2986,10 +3045,10 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 		} else {
 			jump_target_check(bc, node)
 		}
-	} else if n.kind == .Stmt_Fallthrough {
+	case .Stmt_Fallthrough:
 		// The walk of the writes does not follow a case that runs into the next.
 		flow_stop(bc)
-	} else if n.kind == .Stmt_Continue_Switch {
+	case .Stmt_Continue_Switch:
 		flow_stop(bc)
 		if bc.threaded_switch_depth == 0 {
 			program_error(p, bc.file_index, n.token, "continue switch requires an enclosing #threaded switch")
@@ -3000,7 +3059,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 				program_error(p, bc.file_index, n.token, "continue switch expression type does not match #threaded switch scrutinee type")
 			}
 		}
-	} else if n.kind == .Stmt_Defer {
+	case .Stmt_Defer:
 		saved_ld := bc.loop_depth
 		saved_sd := bc.switch_depth
 		saved_lbl := bc.labels.count
@@ -3013,7 +3072,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 		bc.loop_depth = saved_ld
 		bc.switch_depth = saved_sd
 		bc.labels.count = saved_lbl
-	} else if n.kind == .Stmt_Comptime_For {
+	case .Stmt_Comptime_For:
 		// The walk of the writes does not follow the turns of `#for`.
 		flow_stop(bc)
 		if p.parallel_mode {
@@ -3202,7 +3261,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			if bc.hit_polymorphic_call do break
 		}
 		bc.file_index = saved_fi
-	} else if n.kind == .Stmt_Insert {
+	case .Stmt_Insert:
 		if p.parallel_mode {
 			p.parallel_abort = true
 			return
@@ -3244,7 +3303,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 		}
 		p.insert_depth -= 1
 		bc.file_index = saved_fi
-	} else if n.kind == .Decl_Assert {
+	case .Decl_Assert:
 		prev_errs := p.error_count
 		v, ok := const_condition_eval(p, bc.file_index, .Static_Assert, n.a)
 		if !ok && p.error_count == prev_errs {
