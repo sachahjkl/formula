@@ -819,8 +819,14 @@ register_allocate :: proc(function: ^ir.Ir_Function, arena: ^memory.Arena, conve
 	if vwords == 0 do vwords = 1
 	live_in: [^]u64
 	live_out: [^]u64
+	// The sets of the dataflow when they are small; the walk of `ra_sparse_liveness` past `RA_DENSE_LIVENESS_BYTES`. Both
+	// give the same intervals.
+	dense := !single_acyclic && u64(blocks) * u64(vwords) * 32 <= RA_DENSE_LIVENESS_BYTES
+	if !single_acyclic && !dense {
+		if #unlikely(!ra_sparse_liveness(function, arena, block_order, order_count, ivs, val_to_iv, iv_global, global_iv, global_count, vblock, bstart, bend, operands)) do return Register_Allocation{}, false
+	}
 
-	if !single_acyclic {
+	if dense {
 		raw_lin, ok6 := memory.arena_allocate_bytes(arena, int(u64(blocks) * u64(vwords)) * 8, 8)
 		raw_lout, ok7 := memory.arena_allocate_bytes(arena, int(u64(blocks) * u64(vwords)) * 8, 8)
 		raw_use, ok8 := memory.arena_allocate_bytes(arena, int(u64(blocks) * u64(vwords)) * 8, 8)
@@ -969,7 +975,7 @@ register_allocate :: proc(function: ^ir.Ir_Function, arena: ^memory.Arena, conve
 		blk_mask := block_loop_mask[blk] if tracked_loops > 0 else u64(0)
 		blk_hot_depth := u8(0) if cold_blocks[blk] != 0 else (u8(255) if raw_depth > 255 else u8(raw_depth))
 
-		if !single_acyclic {
+		if dense {
 			base := u64(blk) * u64(vwords)
 			bs := bstart[blk]
 			be := bend[blk]
@@ -1530,4 +1536,129 @@ register_allocate :: proc(function: ^ir.Ir_Function, arena: ^memory.Arena, conve
 	}
 
 	return result, true
+}
+
+// The bytes of the four sets of the dataflow of the liveness (32 for each block and each 64 values that live across
+// blocks) past which `ra_sparse_liveness` extends the intervals instead: 30,000 runs of `if` took 1.7 GB of sets
+// (src/md/infrastructure/large_procedures.md, step 4).
+RA_DENSE_LIVENESS_BYTES :: u64(64 * 1024 * 1024)
+
+// A use of a value that lives across blocks: its block, and the bit of a use by a phi at the end of a predecessor.
+@(private = "file")
+RA_USE_AT_END :: u32(1) << 31
+
+// Extends the interval of each value that lives across blocks, as the sets of the dataflow do, without them: from each
+// use, a walk up the predecessors to the block of the definition marks each block where the value lives in, which
+// starts the interval at its start, and each block where it lives out, which ends it at its end. A block outside the
+// order of the allocation stops the walk, as the dataflow never reads it. The work and the memory are the size of the
+// liveness, where the sets take blocks times values.
+ra_sparse_liveness :: proc(function: ^ir.Ir_Function, arena: ^memory.Arena, block_order: []ir.Block_Id, order_count: u32, ivs: [^]Ra_Interval, val_to_iv: [^]u32, iv_global: [^]u32, global_iv: [^]u32, global_count: u32, vblock: [^]ir.Block_Id, bstart: [^]u32, bend: [^]u32, operands: [^]ir.Value_Id) -> bool #no_bounds_check {
+	blocks := function.block_count
+	vcount := function.value_count
+	raw_order, order_ok := memory.arena_allocate_bytes(arena, int(blocks + 1), 1)
+	raw_starts, starts_ok := memory.arena_allocate_bytes(arena, int(global_count + 2) * 4, 4)
+	raw_in, in_ok := memory.arena_allocate_bytes(arena, int(blocks + 1) * 4, 4)
+	raw_out, out_ok := memory.arena_allocate_bytes(arena, int(blocks + 1) * 4, 4)
+	raw_stack, stack_ok := memory.arena_allocate_bytes_uninitialized(arena, int(blocks + 1) * size_of(ir.Block_Id), align_of(ir.Block_Id))
+	if #unlikely(!order_ok || !starts_ok || !in_ok || !out_ok || !stack_ok) do return false
+	in_order := raw_data(raw_order)
+	use_starts := ([^]u32)(raw_data(raw_starts))
+	marked_in := ([^]u32)(raw_data(raw_in))
+	marked_out := ([^]u32)(raw_data(raw_out))
+	stack := ([^]ir.Block_Id)(raw_data(raw_stack))
+	for oi in u32(0) ..< order_count do in_order[block_order[oi]] = 1
+
+	// The uses of each value that lives across blocks, grouped by value: the first pass counts, the second writes.
+	uses: [^]u32
+	for pass in 0 ..< 2 {
+		if pass == 1 {
+			total := u32(0)
+			for g in u32(0) ..= global_count {
+				count := use_starts[g]
+				use_starts[g] = total
+				total += count
+			}
+			raw_uses, uses_ok := memory.arena_allocate_bytes_uninitialized(arena, int(total + 1) * 4, 4)
+			if #unlikely(!uses_ok) do return false
+			uses = ([^]u32)(raw_data(raw_uses))
+		}
+		for oi in u32(0) ..< order_count {
+			blk := block_order[oi]
+			list := &function.block_instructions[blk]
+			preds := &function.block_predecessors[blk]
+			for k in u32(0) ..< list.count {
+				v := list.items[k]
+				op := function.ops[v]
+				if op == .Nop do continue
+				if op == .Phi {
+					plist := function.operand_c[v]
+					if plist == u32(ir.NO_VALUE) do continue
+					pcount := function.extra.items[plist]
+					n := pcount if pcount < preds.count else preds.count
+					for pi in u32(0) ..< n {
+						pblk := preds.items[pi]
+						if u32(pblk) >= blocks || in_order[pblk] == 0 do continue
+						arg := ir.ir_operand(function, ir.Value_Id(function.extra.items[plist + 1 + pi]))
+						if u32(arg) >= vcount || val_to_iv[arg] == RA_NO_INTERVAL || iv_global[val_to_iv[arg]] == RA_NO_INTERVAL do continue
+						g := iv_global[val_to_iv[arg]]
+						if pass == 1 do uses[use_starts[g]] = u32(pblk) | RA_USE_AT_END
+						use_starts[g] += 1
+					}
+					continue
+				}
+				operand_count := ir.ir_value_operands(function, v, operands)
+				for j in u32(0) ..< operand_count {
+					x := operands[j]
+					// A use in the block of the definition comes after it: the value is not live into the block.
+					if u32(x) >= vcount || val_to_iv[x] == RA_NO_INTERVAL || iv_global[val_to_iv[x]] == RA_NO_INTERVAL || vblock[x] == blk do continue
+					g := iv_global[val_to_iv[x]]
+					if pass == 1 do uses[use_starts[g]] = u32(blk)
+					use_starts[g] += 1
+				}
+			}
+		}
+	}
+	for g := global_count + 1; g > 0; g -= 1 do use_starts[g] = use_starts[g - 1]
+	use_starts[0] = 0
+
+	for g in u32(0) ..< global_count {
+		iv := &ivs[global_iv[g]]
+		definition := vblock[iv.value]
+		mark := g + 1
+		top := u32(0)
+		for index in use_starts[g] ..< use_starts[g + 1] {
+			blk := ir.Block_Id(uses[index] &~ RA_USE_AT_END)
+			if (uses[index] & RA_USE_AT_END) != 0 && marked_out[blk] != mark {
+				marked_out[blk] = mark
+				if bend[blk] > iv.end do iv.end = bend[blk]
+			}
+			if blk != definition && marked_in[blk] != mark {
+				marked_in[blk] = mark
+				if bstart[blk] < iv.start do iv.start = bstart[blk]
+				if bstart[blk] + 1 > iv.end do iv.end = bstart[blk] + 1
+				stack[top] = blk
+				top += 1
+			}
+		}
+		for top > 0 {
+			top -= 1
+			preds := &function.block_predecessors[stack[top]]
+			for pi in u32(0) ..< preds.count {
+				pblk := preds.items[pi]
+				if u32(pblk) >= blocks || in_order[pblk] == 0 do continue
+				if marked_out[pblk] != mark {
+					marked_out[pblk] = mark
+					if bend[pblk] > iv.end do iv.end = bend[pblk]
+				}
+				if pblk != definition && marked_in[pblk] != mark {
+					marked_in[pblk] = mark
+					if bstart[pblk] < iv.start do iv.start = bstart[pblk]
+					if bstart[pblk] + 1 > iv.end do iv.end = bstart[pblk] + 1
+					stack[top] = pblk
+					top += 1
+				}
+			}
+		}
+	}
+	return true
 }
