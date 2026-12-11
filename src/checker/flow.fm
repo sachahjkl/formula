@@ -131,6 +131,7 @@ FLOW_INLINE :: 32
 // counts (`CT_FRAME_CALL_BODY`), and they follow no writes.
 Flow_Storage :: struct {
 	writes:       [FLOW_INLINE]Flow_Write,
+	turns:        [8]Flow_Turn,
 	declarations: [FLOW_INLINE]Flow_Declaration,
 	journal:      [FLOW_INLINE]Flow_Entry,
 	entries:      [FLOW_INLINE]Flow_Entry,
@@ -143,18 +144,14 @@ Flow_Storage :: struct {
 flow_begin :: proc(bc: ^Body_Checker, storage: ^Flow_Storage) {
 	flow := &bc.flow
 	stacks := bc.check_levels.allocator
-	flow.writes = collections.stack_make(storage.writes[:], stacks)
-	flow.turns = collections.stack_make([]Flow_Turn{}, stacks)
-	flow.declarations = collections.stack_make(storage.declarations[:], stacks)
-	flow.journal = collections.stack_make(storage.journal[:], stacks)
-	flow.entries = collections.stack_make(storage.entries[:], stacks)
-	flow.links = collections.stack_make(storage.links[:], stacks)
-	flow.targets = collections.stack_make(storage.targets[:], stacks)
-	// Write 0, entry 0 and link 0 are none: a list ends at 0.
-	flow.writes.count = 1
-	flow.declarations.count = 1
-	flow.entries.count = 1
-	flow.links.count = 1
+	// Write 0, declaration 0, entry 0 and link 0 are none: a list ends at 0.
+	flow.writes = {items = &storage.writes[0], count = 1, capacity = FLOW_INLINE, allocator = stacks}
+	flow.turns = {items = &storage.turns[0], count = 0, capacity = 8, allocator = stacks}
+	flow.declarations = {items = &storage.declarations[0], count = 1, capacity = FLOW_INLINE, allocator = stacks}
+	flow.journal = {items = &storage.journal[0], count = 0, capacity = FLOW_INLINE, allocator = stacks}
+	flow.entries = {items = &storage.entries[0], count = 1, capacity = FLOW_INLINE, allocator = stacks}
+	flow.links = {items = &storage.links[0], count = 1, capacity = FLOW_INLINE, allocator = stacks}
+	flow.targets = {items = &storage.targets[0], count = 0, capacity = 8, allocator = stacks}
 	flow.nesting = 0
 	flow.file = bc.file_index
 	flow.first_local = bc.program.local_count
@@ -179,12 +176,26 @@ flow_value :: proc(binding: ^Scope_Binding) -> u32 {
 // Sets the value of the pending writes of the binding `index`, and records the value that it replaces when an end of a
 // branch can read it.
 @(private = "file")
+@(private = "file", force_no_inline)
+flow_set_grow :: proc(bc: ^Body_Checker, index: u32, binding: ^Scope_Binding, value: u32) #no_bounds_check {
+	flow := &bc.flow
+	if !collections.stack_grow(&flow.journal) {
+		flow.on = false
+		return
+	}
+	flow.journal.items[flow.journal.count] = Flow_Entry{binding = index, local_id = binding.local_id, value = flow_value(binding)}
+	flow.journal.count += 1
+	binding.value = value
+	if value != 0 do binding.marks |= BINDING_PENDING
+	else do binding.marks &= ~BINDING_PENDING
+}
+
 flow_set :: proc(bc: ^Body_Checker, index: u32, value: u32) #no_bounds_check {
 	flow := &bc.flow
 	binding := &body_bindings(bc)[index]
 	if flow.nesting > 0 {
-		if flow.journal.count == flow.journal.capacity && !collections.stack_grow(&flow.journal) {
-			flow.on = false
+		if #unlikely(flow.journal.count == flow.journal.capacity) {
+			flow_set_grow(bc, index, binding, value)
 			return
 		}
 		flow.journal.items[flow.journal.count] = Flow_Entry{binding = index, local_id = binding.local_id, value = flow_value(binding)}
@@ -201,14 +212,9 @@ flow_entry_live :: proc(bc: ^Body_Checker, entry: ^Flow_Entry) -> bool {
 	return entry.binding < bc.scope_count && body_bindings(bc)[entry.binding].local_id == entry.local_id
 }
 
-// A write of the variable of the binding `index`, at its name `node`; `value` is the value of a declaration, and
-// `compound` a write that reads the value that it replaces. It takes the place of the pending writes of the variable.
-flow_write :: proc(bc: ^Body_Checker, index: u32, node: u32, value: u32 = parser.NO_NODE, compound: bool = false) #no_bounds_check {
+@(private = "file", force_no_inline)
+flow_write_slow :: proc(bc: ^Body_Checker, index: u32, binding: ^Scope_Binding, node: u32, value: u32, compound: bool) #no_bounds_check {
 	flow := &bc.flow
-	if !flow.on || !flow.reachable || flow.defer_depth > 0 || flow.skip_writes > 0 || index >= bc.scope_count do return
-	binding := &body_bindings(bc)[index]
-	// A parameter, a named result, a capture; a reference, a `@(static)` local, a variable that a `defer` reads.
-	if binding.local_id < flow.first_local || (binding.marks & BINDING_UNTRACKED) != 0 do return
 	if flow.writes.count == flow.writes.capacity && !collections.stack_grow(&flow.writes) {
 		flow.on = false
 		return
@@ -216,7 +222,6 @@ flow_write :: proc(bc: ^Body_Checker, index: u32, node: u32, value: u32 = parser
 	write := flow.writes.count
 	flow.writes.items[write] = Flow_Write{node = node if bc.file_index == flow.file else parser.NO_NODE, value = value, local_id = binding.local_id, compound = compound}
 	flow.writes.count += 1
-	// A declaration that no read met on this path: its write, which other paths can read.
 	replaced := flow_value(binding)
 	if replaced & FLOW_FRESH != 0 do replaced = flow_materialize(bc, replaced)
 	if flow.nesting > 0 {
@@ -226,6 +231,31 @@ flow_write :: proc(bc: ^Body_Checker, index: u32, node: u32, value: u32 = parser
 		}
 		flow.journal.items[flow.journal.count] = Flow_Entry{binding = index, local_id = binding.local_id, value = replaced}
 		flow.journal.count += 1
+	}
+	binding.value = write
+	binding.marks |= BINDING_PENDING
+}
+
+// A write of the variable of the binding `index`, at its name `node`; `value` is the value of a declaration, and
+// `compound` a write that reads the value that it replaces. It takes the place of the pending writes of the variable.
+flow_write :: proc(bc: ^Body_Checker, index: u32, node: u32, value: u32 = parser.NO_NODE, compound: bool = false) #no_bounds_check {
+	flow := &bc.flow
+	if !flow.on || !flow.reachable || flow.defer_depth > 0 || flow.skip_writes > 0 || index >= bc.scope_count do return
+	binding := &body_bindings(bc)[index]
+	// A parameter, a named result, a capture; a reference, a `@(static)` local, a variable that a `defer` reads.
+	if binding.local_id < flow.first_local || (binding.marks & BINDING_UNTRACKED) != 0 do return
+	replaced := flow_value(binding)
+	if #unlikely(flow.writes.count == flow.writes.capacity || (replaced & FLOW_FRESH) != 0 || (flow.nesting > 0 && flow.journal.count == flow.journal.capacity)) {
+		flow_write_slow(bc, index, binding, node, value, compound)
+		return
+	}
+	write := flow.writes.count
+	flow.writes.items[write] = Flow_Write{node = node if bc.file_index == flow.file else parser.NO_NODE, value = value, local_id = binding.local_id, compound = compound}
+	flow.writes.count = write + 1
+	if flow.nesting > 0 {
+		j := flow.journal.count
+		flow.journal.items[j] = Flow_Entry{binding = index, local_id = binding.local_id, value = replaced}
+		flow.journal.count = j + 1
 	}
 	binding.value = write
 	binding.marks |= BINDING_PENDING
@@ -277,6 +307,20 @@ flow_assignment :: proc(bc: ^Body_Checker, target: u32, written: ^[4]u32, count:
 
 // A write that a declaration gives its variable `local_id` from `value`, at the name `node`; `check_stmt` calls it when the
 // walk is on. A declaration in code that never runs or in a `defer` is never replaced unread, so it needs no test.
+@(private = "file", force_no_inline)
+flow_declare_grow :: proc(bc: ^Body_Checker, binding: ^Scope_Binding, local_id: u32, node: u32, value: u32) #no_bounds_check {
+	flow := &bc.flow
+	if !collections.stack_grow(&flow.declarations) {
+		flow.on = false
+		return
+	}
+	declaration := flow.declarations.count
+	flow.declarations.items[declaration] = Flow_Declaration{node = node if bc.file_index == flow.file else parser.NO_NODE, value = value, local_id = local_id}
+	flow.declarations.count = declaration + 1
+	binding.value = FLOW_FRESH | declaration
+	binding.marks |= BINDING_PENDING
+}
+
 flow_declare :: proc(bc: ^Body_Checker, local_id: u32, node: u32, value: u32) #no_bounds_check {
 	flow := &bc.flow
 	// `_` adds no binding: the top one, if any, is another variable.
@@ -284,13 +328,13 @@ flow_declare :: proc(bc: ^Body_Checker, local_id: u32, node: u32, value: u32) #n
 	binding := &body_bindings(bc)[bc.scope_count - 1]
 	if binding.local_id != local_id do return
 	// The binding is new: no end of a branch reads an entry of it.
-	if flow.declarations.count == flow.declarations.capacity && !collections.stack_grow(&flow.declarations) {
-		flow.on = false
+	if #unlikely(flow.declarations.count == flow.declarations.capacity) {
+		flow_declare_grow(bc, binding, local_id, node, value)
 		return
 	}
 	declaration := flow.declarations.count
 	flow.declarations.items[declaration] = Flow_Declaration{node = node if bc.file_index == flow.file else parser.NO_NODE, value = value, local_id = local_id}
-	flow.declarations.count += 1
+	flow.declarations.count = declaration + 1
 	binding.value = FLOW_FRESH | declaration
 	binding.marks |= BINDING_PENDING
 }
@@ -441,17 +485,6 @@ flow_merge :: proc(bc: ^Body_Checker, ends: u32, written: u32, with_start: bool)
 		if with_start || count < written do value = flow_union(bc, value, flow_value(binding))
 		flow_set(bc, entry.binding, value)
 	}
-}
-
-// The branches of an `if` or the cases of a switch start. `check_stmt` writes the same for an `if`.
-flow_branches_begin :: proc(bc: ^Body_Checker) -> Flow_Branches {
-	if bc.flow.on do bc.flow.nesting += 1
-	return Flow_Branches{journal = bc.flow.journal.count, reachable = bc.flow.reachable}
-}
-
-// A branch starts, from the state before the branches. `check_stmt` writes the same for an `if`.
-flow_branch_begin :: proc(bc: ^Body_Checker, branches: ^Flow_Branches) {
-	branches.journal = bc.flow.journal.count
 }
 
 // A branch ends, and wrote or ended its path (`check_stmt` tests the rest): the values that it wrote go to the end of
