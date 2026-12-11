@@ -1,0 +1,1049 @@
+#module modernize
+
+// AST-based detection and safe rewrite rules for `formulatool modernize`:
+//   - `or-block`       (auto-rewrite): 2-value decl + immediate diverging error/ok `if`, and `if err := call(); err != .None`
+//   - `switch-expr`    (auto-rewrite): var decl + exhaustive default-bearing `switch` assigning it on every arm
+//   - `defer-on-error` (report-only):  same cleanup call repeated across 2+ error-return `if` blocks
+//   - `contextless`    (report-only):  non-contextless procedure using zero context and zero non-intrinsic calls
+
+#import "std:collections"
+#import "std:format"
+#import "std:lang/parser"
+#import "std:strings"
+
+Modernize_Rule :: enum u8 {
+	Or_Block       = 0,
+	Switch_Expr    = 1,
+	Defer_On_Error = 2,
+	Contextless    = 3,
+}
+
+MODERNIZE_RULE_COUNT :: 4
+
+rule_name :: proc "contextless" (rule: Modernize_Rule) -> string {
+	switch rule {
+	case .Or_Block:       return "or-block"
+	case .Switch_Expr:    return "switch-expr"
+	case .Defer_On_Error: return "defer-on-error"
+	case .Contextless:    return "contextless"
+	}
+	return "unknown"
+}
+
+rule_is_rewritable :: proc "contextless" (rule: Modernize_Rule) -> bool {
+	return rule == .Or_Block || rule == .Switch_Expr
+}
+
+// One byte-range replacement in the original UTF-8 source buffer.
+Text_Edit :: struct {
+	start:       int,
+	end:         int,
+	replacement: string,
+}
+
+Modernize_Finding :: struct {
+	file:        string,
+	line:        int,
+	start_byte:  int,
+	rule:        Modernize_Rule,
+	message:     string,
+	rewritable:  bool,
+	edits_start: int,
+	edits_count: int,
+}
+
+Rule_Filter :: struct {
+	has_filter: bool,
+	rule:       Modernize_Rule,
+}
+
+@(private = "file")
+rule_enabled :: proc "contextless" (filter: Rule_Filter, rule: Modernize_Rule) -> bool {
+	return !filter.has_filter || filter.rule == rule
+}
+
+Scan_Context :: struct {
+	allocator:    Allocator,
+	file_path:    string,
+	ast:          ^parser.Ast,
+	line_offsets: []u32,
+	filter:       Rule_Filter,
+	findings:     ^collections.Array(Modernize_Finding),
+	edits:        ^collections.Array(Text_Edit),
+	out_of_mem:   bool,
+}
+
+@(private = "file")
+record_finding :: proc(
+	ctx:         ^Scan_Context,
+	byte_offset: int,
+	rule:        Modernize_Rule,
+	message:     string,
+	edits_start: int,
+	edits_count: int,
+) -> bool {
+	line := line_of_offset(ctx.line_offsets, byte_offset)
+	finding := Modernize_Finding{
+		file        = ctx.file_path,
+		line        = line,
+		start_byte  = byte_offset,
+		rule        = rule,
+		message     = message,
+		rewritable  = edits_count > 0,
+		edits_start = edits_start,
+		edits_count = edits_count,
+	}
+	if collections.append(ctx.findings, finding) != .None {
+		ctx.out_of_mem = true
+		return false
+	}
+	return true
+}
+
+@(private = "file")
+push_edit :: proc(ctx: ^Scan_Context, start: int, end: int, replacement: string) -> bool {
+	if collections.append(ctx.edits, Text_Edit{start = start, end = end, replacement = replacement}) != .None {
+		ctx.out_of_mem = true
+		return false
+	}
+	return true
+}
+
+// ============================================================================
+// Rule 1: `or-block`
+// ============================================================================
+
+@(private = "file")
+is_dot_none_expr :: proc "contextless" (ast: ^parser.Ast, expr_index: u32) -> bool {
+	if expr_index == parser.NO_NODE || expr_index >= ast.node_count do return false
+	node := ast.nodes[expr_index]
+	return node.kind == .Expr_Selector && node.a == parser.NO_NODE && token_text(ast, node.token) == "None"
+}
+
+@(private = "file")
+is_ident_named :: proc "contextless" (ast: ^parser.Ast, expr_index: u32, name: string) -> bool {
+	if expr_index == parser.NO_NODE || expr_index >= ast.node_count do return false
+	node := ast.nodes[expr_index]
+	return node.kind == .Expr_Ident && token_text(ast, node.token) == name
+}
+
+// Matches `ident != .None` or `.None != ident`.
+@(private = "file")
+is_error_not_none_condition :: proc "contextless" (ast: ^parser.Ast, cond_index: u32, ident_name: string) -> bool {
+	if cond_index == parser.NO_NODE || cond_index >= ast.node_count do return false
+	node := ast.nodes[cond_index]
+	if node.kind != .Expr_Binary do return false
+	if int(node.token) >= len(ast.tokens) || ast.tokens[node.token].kind != .Bang_Equal do return false
+	if is_ident_named(ast, node.a, ident_name) && is_dot_none_expr(ast, node.b) do return true
+	if is_dot_none_expr(ast, node.a) && is_ident_named(ast, node.b, ident_name) do return true
+	return false
+}
+
+// Matches `!ident`.
+@(private = "file")
+is_not_ok_condition :: proc "contextless" (ast: ^parser.Ast, cond_index: u32, ident_name: string) -> bool {
+	if cond_index == parser.NO_NODE || cond_index >= ast.node_count do return false
+	node := ast.nodes[cond_index]
+	if node.kind != .Expr_Unary do return false
+	if int(node.token) >= len(ast.tokens) || ast.tokens[node.token].kind != .Bang do return false
+	return is_ident_named(ast, node.a, ident_name)
+}
+
+@(private = "file")
+is_safe_fallible_rhs :: proc "contextless" (ast: ^parser.Ast, expr_index: u32) -> bool {
+	if expr_index == parser.NO_NODE || expr_index >= ast.node_count do return false
+	node := ast.nodes[expr_index]
+	switch node.kind {
+	case .Expr_Call, .Expr_Type_Assert:
+		return true
+	case .Expr_Binary:
+		if int(node.token) >= len(ast.tokens) do return false
+		op := ast.tokens[node.token].kind
+		return op == .Plus_Question || op == .Minus_Question || op == .Star_Question
+	case:
+		return false
+	}
+}
+
+// Pattern A: `val, err := call(...)` followed immediately by `if err != .None { <diverging> }`
+// or `val, ok := call(...)` followed immediately by `if !ok { <diverging> }`.
+@(private = "file")
+try_match_or_block_pair :: proc(ctx: ^Scan_Context, decl_stmt: u32, if_stmt: u32, remaining_stmt: u32) -> bool {
+	if !rule_enabled(ctx.filter, .Or_Block) do return false
+	ast := ctx.ast
+	decl := ast.nodes[decl_stmt]
+	if_node := ast.nodes[if_stmt]
+	if decl.kind != .Stmt_Var_Decl || if_node.kind != .Stmt_If do return false
+	if decl.flags != 0 || decl.notes != parser.NO_NODE || decl.b != parser.NO_NODE do return false
+	if if_node.flags != 0 || if_node.notes != parser.NO_NODE || if_node.c != parser.NO_NODE || if_node.d != parser.NO_NODE do return false
+
+	// Exactly 2 LHS simple identifiers, neither `_`, and distinct.
+	val_field := decl.a
+	if val_field == parser.NO_NODE || val_field >= ast.node_count do return false
+	err_field := ast.nodes[val_field].next
+	if err_field == parser.NO_NODE || err_field >= ast.node_count do return false
+	if ast.nodes[err_field].next != parser.NO_NODE do return false
+	val_name := token_text(ast, ast.nodes[val_field].token)
+	err_name := token_text(ast, ast.nodes[err_field].token)
+	if len(val_name) == 0 || len(err_name) == 0 || val_name == "_" || err_name == "_" || val_name == err_name do return false
+
+	// Exactly 1 RHS fallible expression.
+	rhs := decl.c
+	if rhs == parser.NO_NODE || rhs >= ast.node_count || ast.nodes[rhs].next != parser.NO_NODE do return false
+	if !is_safe_fallible_rhs(ast, rhs) do return false
+
+	// Condition must be `err != .None` or `!ok`.
+	is_err_none := is_error_not_none_condition(ast, if_node.a, err_name)
+	is_not_ok := !is_err_none && is_not_ok_condition(ast, if_node.a, err_name)
+	if !is_err_none && !is_not_ok do return false
+
+	// `if` body must unconditionally diverge.
+	if !statement_diverges(ast, if_node.b, 0, 0) do return false
+
+	// `err`/`ok` must not be referenced anywhere in the remaining statements of the enclosing block.
+	if list_references_identifier(ast, remaining_stmt, err_name) do return false
+
+	// `val` is not in scope inside `or { ... }`, so skip if the `if` body references `val`.
+	if subtree_references_identifier(ast, if_node.b, val_name) do return false
+
+	body_uses_err := subtree_references_identifier(ast, if_node.b, err_name)
+	if body_uses_err {
+		if !is_err_none do return false
+		// `or err { ... }` binds `err` read-only.
+		if subtree_mutates_or_addresses_identifier(ast, if_node.b, err_name) do return false
+	}
+
+	decl_start, decl_end, decl_span_ok := node_span(ast, decl_stmt)
+	if !decl_span_ok do return false
+
+	val_tok := ast.tokens[ast.nodes[val_field].token]
+	val_end := int(val_tok.start + val_tok.length)
+	rhs_start, _, rhs_span_ok := node_span(ast, rhs)
+	if !rhs_span_ok do return false
+	colon_assign_tok, ca_found := find_token_before(ast, ast.nodes[err_field].token + 1, rhs_start, .Colon_Assign)
+	if !ca_found do return false
+	colon_assign_start := int(ast.tokens[colon_assign_tok].start)
+	if val_end >= colon_assign_start do return false
+
+	// Preserve comments in deleted spans.
+	if range_has_comment(ast.source, val_end, colon_assign_start) do return false
+
+	then_node := ast.nodes[if_node.b]
+	is_block := then_node.kind == .Stmt_Block
+	edits_start := ctx.edits.count
+
+	if is_block {
+		if int(then_node.token) >= len(ast.tokens) do return false
+		open_brace_byte := int(ast.tokens[then_node.token].start)
+		if open_brace_byte < decl_end do return false
+		if range_has_comment(ast.source, decl_end, open_brace_byte) do return false
+
+		or_bridge := format.to_string(" or {} ", err_name, allocator = ctx.allocator) if body_uses_err else " or "
+		if !push_edit(ctx, val_end, colon_assign_start, " ") do return false
+		if !push_edit(ctx, decl_end, open_brace_byte, or_bridge) do return false
+	} else {
+		then_start, then_end, then_span_ok := node_span(ast, if_node.b)
+		if !then_span_ok || then_start < decl_end do return false
+		if range_has_comment(ast.source, decl_end, then_start) do return false
+
+		or_bridge := format.to_string(" or {} {{ ", err_name, allocator = ctx.allocator) if body_uses_err else " or { "
+		if !push_edit(ctx, val_end, colon_assign_start, " ") do return false
+		if !push_edit(ctx, decl_end, then_start, or_bridge) do return false
+		if !push_edit(ctx, then_end, then_end, " }") do return false
+	}
+
+	target_form := format.to_string("or {} {{ ... }}", err_name, allocator = ctx.allocator) if body_uses_err else "or { ... }"
+	cond_desc := format.to_string("if {} != .None", err_name, allocator = ctx.allocator) if is_err_none else format.to_string("if !{}", err_name, allocator = ctx.allocator)
+	message := format.to_string("rewrite `{}, {} := ...` + `{}` to `{}`", val_name, err_name, cond_desc, target_form, allocator = ctx.allocator)
+	_ = record_finding(ctx, decl_start, .Or_Block, message, edits_start, ctx.edits.count - edits_start)
+	return true
+}
+
+// Pattern B: `if err := call(...); err != .None { <diverging> }` (single-value fallible call).
+@(private = "file")
+try_match_or_block_if_init :: proc(ctx: ^Scan_Context, if_stmt: u32) -> bool {
+	if !rule_enabled(ctx.filter, .Or_Block) do return false
+	ast := ctx.ast
+	if_node := ast.nodes[if_stmt]
+	if if_node.kind != .Stmt_If do return false
+	if if_node.flags != 0 || if_node.notes != parser.NO_NODE || if_node.c != parser.NO_NODE || if_node.d == parser.NO_NODE do return false
+
+	init_stmt := if_node.d
+	if init_stmt >= ast.node_count do return false
+	init_node := ast.nodes[init_stmt]
+	if init_node.kind != .Stmt_Var_Decl || init_node.flags != 0 || init_node.notes != parser.NO_NODE || init_node.b != parser.NO_NODE do return false
+
+	// Single LHS identifier `err` and single RHS `Expr_Call`.
+	err_field := init_node.a
+	if err_field == parser.NO_NODE || err_field >= ast.node_count || ast.nodes[err_field].next != parser.NO_NODE do return false
+	err_name := token_text(ast, ast.nodes[err_field].token)
+	if len(err_name) == 0 || err_name == "_" do return false
+
+	call_expr := init_node.c
+	if call_expr == parser.NO_NODE || call_expr >= ast.node_count || ast.nodes[call_expr].next != parser.NO_NODE do return false
+	if ast.nodes[call_expr].kind != .Expr_Call do return false
+
+	if !is_error_not_none_condition(ast, if_node.a, err_name) do return false
+	if !statement_diverges(ast, if_node.b, 0, 0) do return false
+
+	body_uses_err := subtree_references_identifier(ast, if_node.b, err_name)
+	if body_uses_err && subtree_mutates_or_addresses_identifier(ast, if_node.b, err_name) do return false
+
+	if_start, _, if_span_ok := node_span(ast, if_stmt)
+	call_start, call_end, call_span_ok := node_span(ast, call_expr)
+	if !if_span_ok || !call_span_ok || if_start >= call_start do return false
+	if range_has_comment(ast.source, if_start, call_start) do return false
+
+	then_node := ast.nodes[if_node.b]
+	is_block := then_node.kind == .Stmt_Block
+	edits_start := ctx.edits.count
+
+	if is_block {
+		if int(then_node.token) >= len(ast.tokens) do return false
+		open_brace_byte := int(ast.tokens[then_node.token].start)
+		if open_brace_byte < call_end do return false
+		if range_has_comment(ast.source, call_end, open_brace_byte) do return false
+
+		or_bridge := format.to_string(" or {} ", err_name, allocator = ctx.allocator) if body_uses_err else " or "
+		if !push_edit(ctx, if_start, call_start, "") do return false
+		if !push_edit(ctx, call_end, open_brace_byte, or_bridge) do return false
+	} else {
+		then_start, then_end, then_span_ok := node_span(ast, if_node.b)
+		if !then_span_ok || then_start < call_end do return false
+		if range_has_comment(ast.source, call_end, then_start) do return false
+
+		or_bridge := format.to_string(" or {} {{ ", err_name, allocator = ctx.allocator) if body_uses_err else " or { "
+		if !push_edit(ctx, if_start, call_start, "") do return false
+		if !push_edit(ctx, call_end, then_start, or_bridge) do return false
+		if !push_edit(ctx, then_end, then_end, " }") do return false
+	}
+
+	target_form := format.to_string("or {} {{ ... }}", err_name, allocator = ctx.allocator) if body_uses_err else "or { ... }"
+	message := format.to_string("rewrite `if {} := ...; {} != .None` to `{}`", err_name, err_name, target_form, allocator = ctx.allocator)
+	_ = record_finding(ctx, if_start, .Or_Block, message, edits_start, ctx.edits.count - edits_start)
+	return true
+}
+
+// ============================================================================
+// Rule 2: `switch-expr`
+// ============================================================================
+
+// Reports whether `expr_index` is a simple side-effect-free literal suitable as a discarded default
+// in `v: T = <default>` or `v := <default>`.
+@(private = "file")
+is_simple_literal_default :: proc "contextless" (ast: ^parser.Ast, expr_index: u32) -> bool {
+	if expr_index == parser.NO_NODE || expr_index >= ast.node_count do return false
+	node := ast.nodes[expr_index]
+	switch node.kind {
+	case .Expr_Int, .Expr_Float, .Expr_String, .Expr_Char, .Expr_Bool:
+		return true
+	case .Expr_Unary:
+		if int(node.token) >= len(ast.tokens) do return false
+		op := ast.tokens[node.token].kind
+		if op != .Minus && op != .Plus do return false
+		if node.a == parser.NO_NODE || node.a >= ast.node_count do return false
+		inner := ast.nodes[node.a].kind
+		return inner == .Expr_Int || inner == .Expr_Float
+	case:
+		return false
+	}
+}
+
+// Reports whether `expr_index` is side-effect-free when an explicit type `v: T = <default>` is present.
+@(private = "file")
+is_pure_typed_default :: proc "contextless" (ast: ^parser.Ast, expr_index: u32) -> bool {
+	if is_simple_literal_default(ast, expr_index) do return true
+	if expr_index == parser.NO_NODE || expr_index >= ast.node_count do return false
+	node := ast.nodes[expr_index]
+	switch node.kind {
+	case .Expr_Nil, .Expr_Undef:
+		return true
+	case .Expr_Selector:
+		if node.a == parser.NO_NODE do return true
+		return is_pure_selector_chain(ast, node.a)
+	case .Expr_Compound:
+		return node.b == parser.NO_NODE
+	case:
+		return false
+	}
+}
+
+@(private = "file")
+is_pure_selector_chain :: proc "contextless" (ast: ^parser.Ast, expr_index: u32) -> bool {
+	current := expr_index
+	for current != parser.NO_NODE && current < ast.node_count {
+		node := ast.nodes[current]
+		if node.kind == .Expr_Ident do return true
+		if node.kind == .Expr_Selector {
+			current = node.a
+			continue
+		}
+		return false
+	}
+	return false
+}
+
+// Extracts an explicit type name from `Type.Member`, `mod.Type.Member`, or empty `Type{}` in `v := <default>`.
+@(private = "file")
+extract_inferred_default_type :: proc "contextless" (ast: ^parser.Ast, decl_token: u32, default_expr: u32) -> (type_text: string, ok: bool) {
+	if default_expr == parser.NO_NODE || default_expr >= ast.node_count do return "", false
+	node := ast.nodes[default_expr]
+	if node.kind == .Expr_Selector && node.a != parser.NO_NODE && node.a < ast.node_count {
+		owner := ast.nodes[node.a]
+		if owner.kind == .Expr_Ident {
+			owner_name := token_text(ast, owner.token)
+			if is_pascal_type_name(owner_name) do return owner_name, true
+		} else if owner.kind == .Expr_Selector && owner.a != parser.NO_NODE && owner.a < ast.node_count {
+			grand_owner := ast.nodes[owner.a]
+			type_name := token_text(ast, owner.token)
+			if grand_owner.kind == .Expr_Ident && is_pascal_type_name(type_name) {
+				if int(grand_owner.token) < len(ast.tokens) && int(owner.token) < len(ast.tokens) {
+					start_byte := int(ast.tokens[grand_owner.token].start)
+					end_tok := ast.tokens[owner.token]
+					end_byte := int(end_tok.start + end_tok.length)
+					if start_byte < end_byte && end_byte <= len(ast.source) {
+						return ast.source[start_byte:end_byte], true
+					}
+				}
+			}
+		}
+	} else if node.kind == .Expr_Compound && node.a != parser.NO_NODE && node.b == parser.NO_NODE {
+		// Empty typed compound literal `Type{}` or `mod.Type{}`: type spans from after `:=` to `{`.
+		type_start_tok := decl_token + 2
+		brace_tok := node.token
+		if int(type_start_tok) < len(ast.tokens) && int(brace_tok) < len(ast.tokens) {
+			start_byte := int(ast.tokens[type_start_tok].start)
+			end_byte := int(ast.tokens[brace_tok].start)
+			if start_byte < end_byte && end_byte <= len(ast.source) {
+				trimmed := strings.trim_space(ast.source[start_byte:end_byte])
+				if len(trimmed) > 0 do return trimmed, true
+			}
+		}
+	}
+	return "", false
+}
+
+// Reports whether an arm expression needs an explicit target type (e.g. `.Member`, `{}`, or `nil`).
+@(private = "file")
+arm_expr_needs_target_type :: proc "contextless" (ast: ^parser.Ast, expr_index: u32) -> bool {
+	if expr_index == parser.NO_NODE || expr_index >= ast.node_count do return true
+	node := ast.nodes[expr_index]
+	if node.kind == .Expr_Selector && node.a == parser.NO_NODE do return true
+	if node.kind == .Expr_Compound && node.a == parser.NO_NODE do return true
+	if node.kind == .Expr_Nil do return true
+	return false
+}
+
+@(private = "file")
+Arm_Edit_Span :: struct {
+	start: int,
+	end:   int,
+}
+
+@(private = "file")
+try_match_switch_expr_pair :: proc(ctx: ^Scan_Context, decl_stmt: u32, switch_stmt: u32) -> bool {
+	if !rule_enabled(ctx.filter, .Switch_Expr) do return false
+	ast := ctx.ast
+	decl := ast.nodes[decl_stmt]
+	sw := ast.nodes[switch_stmt]
+	if decl.kind != .Stmt_Var_Decl || sw.kind != .Stmt_Switch do return false
+	if decl.flags != 0 || decl.notes != parser.NO_NODE do return false
+	if sw.notes != parser.NO_NODE || sw.c != parser.NO_NODE do return false
+
+	forbidden_switch_flags :: parser.NODE_FLAG_PARTIAL | parser.NODE_FLAG_THREADED | parser.NODE_FLAG_TYPE_SWITCH | parser.NODE_FLAG_PATTERN_SWITCH
+	if (sw.flags & forbidden_switch_flags) != 0 do return false
+
+	// Single LHS variable, not `_`.
+	var_field := decl.a
+	if var_field == parser.NO_NODE || var_field >= ast.node_count || ast.nodes[var_field].next != parser.NO_NODE do return false
+	var_name := token_text(ast, ast.nodes[var_field].token)
+	if len(var_name) == 0 || var_name == "_" do return false
+
+	// `switch` subject must not reference `var_name`.
+	if subtree_references_identifier(ast, sw.a, var_name) do return false
+
+	decl_start, decl_end, decl_span_ok := node_span(ast, decl_stmt)
+	sw_start, _, sw_span_ok := node_span(ast, switch_stmt)
+	if !decl_span_ok || !sw_span_ok || decl_end > sw_start do return false
+
+	// Preserve comments between declaration and `switch`.
+	if range_has_comment(ast.source, decl_start, sw_start) do return false
+
+	// Inspect every case arm.
+	case_count := 0
+	assign_count := 0
+	has_default := false
+	has_untyped_arm := false
+	arm_spans := collections.array_make(Arm_Edit_Span, 8, ctx.allocator)
+
+	case_index := sw.b
+	for case_index != parser.NO_NODE && case_index < ast.node_count {
+		case_node := ast.nodes[case_index]
+		if case_node.kind != .Switch_Case do return false
+		case_count += 1
+
+		// Case patterns and guards must not reference `var_name`.
+		if list_references_identifier(ast, case_node.a, var_name) do return false
+		if subtree_references_identifier(ast, case_node.c, var_name) do return false
+
+		if case_node.a == parser.NO_NODE && case_node.c == parser.NO_NODE {
+			has_default = true
+		}
+
+		// Each case arm must have exactly one statement.
+		stmt_index := case_node.b
+		if stmt_index == parser.NO_NODE || stmt_index >= ast.node_count || ast.nodes[stmt_index].next != parser.NO_NODE do return false
+		stmt := ast.nodes[stmt_index]
+
+		if stmt.kind == .Stmt_Assign {
+			if int(stmt.token) >= len(ast.tokens) || ast.tokens[stmt.token].kind != .Assign do return false
+			if stmt.a == parser.NO_NODE || stmt.a >= ast.node_count || ast.nodes[stmt.a].next != parser.NO_NODE do return false
+			if !is_ident_named(ast, stmt.a, var_name) do return false
+			rhs := stmt.b
+			if rhs == parser.NO_NODE || rhs >= ast.node_count || ast.nodes[rhs].next != parser.NO_NODE do return false
+			if subtree_references_identifier(ast, rhs, var_name) do return false
+			if arm_expr_needs_target_type(ast, rhs) do has_untyped_arm = true
+
+			stmt_start, _, stmt_span_ok := node_span(ast, stmt_index)
+			if !stmt_span_ok do return false
+			rhs_first_tok := stmt.token + 1
+			if int(rhs_first_tok) >= len(ast.tokens) do return false
+			rhs_first_byte := int(ast.tokens[rhs_first_tok].start)
+			if rhs_first_byte <= stmt_start || rhs_first_byte > len(ast.source) do return false
+			if range_has_comment(ast.source, stmt_start, rhs_first_byte) do return false
+
+			if collections.append(&arm_spans, Arm_Edit_Span{start = stmt_start, end = rhs_first_byte}) != .None {
+				ctx.out_of_mem = true
+				return false
+			}
+			assign_count += 1
+		} else if is_single_diverging_switch_arm(ast, stmt_index) {
+			if subtree_references_identifier(ast, stmt_index, var_name) do return false
+		} else {
+			return false
+		}
+
+		case_index = case_node.next
+	}
+
+	if case_count < 2 || !has_default || assign_count < 1 do return false
+
+	// Determine the header edit replacing the declaration prefix before `switch`.
+	header_edit_start := 0
+	header_replacement := ""
+
+	if decl.b != parser.NO_NODE {
+		// Explicit type: `v: T` or `v: T = <default>`.
+		if decl.c == parser.NO_NODE {
+			header_edit_start = decl_end
+			header_replacement = " = "
+		} else {
+			if ast.nodes[decl.c].next != parser.NO_NODE do return false
+			if !is_pure_typed_default(ast, decl.c) do return false
+			default_start, _, def_ok := node_span(ast, decl.c)
+			if !def_ok do return false
+			eq_tok, eq_found := find_last_token_before(ast, decl.token, default_start, .Assign)
+			if !eq_found do return false
+			eq_end := int(ast.tokens[eq_tok].start + ast.tokens[eq_tok].length)
+			if eq_end > sw_start do return false
+			header_edit_start = eq_end
+			header_replacement = " "
+		}
+	} else {
+		// Inferred declaration `v := <default>`.
+		if decl.c == parser.NO_NODE || ast.nodes[decl.c].next != parser.NO_NODE do return false
+		if explicit_type, has_explicit := extract_inferred_default_type(ast, decl.token, decl.c); has_explicit {
+			var_tok := ast.tokens[ast.nodes[var_field].token]
+			header_edit_start = int(var_tok.start + var_tok.length)
+			header_replacement = format.to_string(": {} = ", explicit_type, allocator = ctx.allocator)
+		} else if is_simple_literal_default(ast, decl.c) {
+			if has_untyped_arm do return false
+			ca_tok, ca_found := find_token_before(ast, decl.token + 1, sw_start, .Colon_Assign)
+			if !ca_found do return false
+			header_edit_start = int(ast.tokens[ca_tok].start + ast.tokens[ca_tok].length)
+			header_replacement = " "
+		} else {
+			return false
+		}
+	}
+
+	if header_edit_start > sw_start do return false
+
+	edits_start := ctx.edits.count
+	if !push_edit(ctx, header_edit_start, sw_start, header_replacement) do return false
+	for span in collections.to_slice(&arm_spans) {
+		if !push_edit(ctx, span.start, span.end, "") do return false
+	}
+
+	message := format.to_string("rewrite `{}` + `switch` ({} cases) to switch expression", var_name, case_count, allocator = ctx.allocator)
+	_ = record_finding(ctx, decl_start, .Switch_Expr, message, edits_start, ctx.edits.count - edits_start)
+	return true
+}
+
+// ============================================================================
+// Rule 3: `defer-on-error` (report-only)
+// ============================================================================
+
+@(private = "file")
+Cleanup_Tally :: struct {
+	normalized:   string,
+	display_text: string,
+	first_offset: int,
+	count:        int,
+}
+
+@(private = "file")
+is_cleanup_verb :: proc "contextless" (lower_name: string) -> bool {
+	cleanup_fragments := [?]string{
+		"close",
+		"free",
+		"destroy",
+		"release",
+		"delete",
+		"unmap",
+		"munmap",
+		"unlock",
+		"cleanup",
+		"clean_up",
+		"deinit",
+		"dispose",
+		"rollback",
+		"remove",
+		"wipe",
+		"zero_bytes",
+		"secure_zero",
+	}
+	for fragment in cleanup_fragments {
+		if strings.contains(lower_name, fragment) do return true
+	}
+	return false
+}
+
+// Extracts the call expression if `statement_index` is `<call>(...)` or `_ = <call>(...)`
+// and the callee name matches a resource-cleanup operation.
+@(private = "file")
+extract_cleanup_call_text :: proc(ctx: ^Scan_Context, statement_index: u32) -> (display_text: string, byte_offset: int, ok: bool) {
+	ast := ctx.ast
+	if statement_index == parser.NO_NODE || statement_index >= ast.node_count do return "", 0, false
+	stmt := ast.nodes[statement_index]
+	call_expr := parser.NO_NODE
+	if stmt.kind == .Stmt_Expr {
+		call_expr = stmt.a
+	} else if stmt.kind == .Stmt_Assign &&
+	          int(stmt.token) < len(ast.tokens) && ast.tokens[stmt.token].kind == .Assign &&
+	          stmt.a != parser.NO_NODE && ast.nodes[stmt.a].next == parser.NO_NODE &&
+	          is_ident_named(ast, stmt.a, "_") &&
+	          stmt.b != parser.NO_NODE && ast.nodes[stmt.b].next == parser.NO_NODE {
+		call_expr = stmt.b
+	}
+	if call_expr == parser.NO_NODE || call_expr >= ast.node_count do return "", 0, false
+	call_node := ast.nodes[call_expr]
+	if call_node.kind != .Expr_Call || call_node.a == parser.NO_NODE || call_node.a >= ast.node_count do return "", 0, false
+
+	callee := ast.nodes[call_node.a]
+	callee_name := ""
+	if callee.kind == .Expr_Ident || callee.kind == .Expr_Selector {
+		callee_name = token_text(ast, callee.token)
+	}
+	if len(callee_name) == 0 do return "", 0, false
+
+	lower_name, lower_err := strings.to_lower(callee_name, ctx.allocator)
+	if lower_err != .None {
+		ctx.out_of_mem = true
+		return "", 0, false
+	}
+	if !is_cleanup_verb(lower_name) do return "", 0, false
+
+	start_byte, end_byte, span_ok := node_span(ast, statement_index)
+	if !span_ok do return "", 0, false
+	return strings.trim_space(ast.source[start_byte:end_byte]), start_byte, true
+}
+
+// Reports whether `return_stmt` returns a non-success value (last returned expression is not `.None`, `true`, or `nil`).
+@(private = "file")
+is_error_return_statement :: proc "contextless" (ast: ^parser.Ast, return_stmt: u32) -> bool {
+	if return_stmt == parser.NO_NODE || return_stmt >= ast.node_count do return false
+	node := ast.nodes[return_stmt]
+	if node.kind != .Stmt_Return do return false
+	if node.a == parser.NO_NODE do return true // bare `return` with named return values
+
+	// Inspect the last expression in the return list.
+	last := node.a
+	for ast.nodes[last].next != parser.NO_NODE && ast.nodes[last].next < ast.node_count {
+		last = ast.nodes[last].next
+	}
+	last_node := ast.nodes[last]
+	if is_dot_none_expr(ast, last) do return false
+	if last_node.kind == .Expr_Nil do return false
+	if last_node.kind == .Expr_Bool && token_text(ast, last_node.token) == "true" do return false
+	return true
+}
+
+@(private = "file")
+scan_block_defer_on_error :: proc(ctx: ^Scan_Context, block_head: u32) {
+	if !rule_enabled(ctx.filter, .Defer_On_Error) do return
+	ast := ctx.ast
+	tallies := collections.array_make(Cleanup_Tally, 4, ctx.allocator)
+	error_if_count := 0
+
+	current := block_head
+	for current != parser.NO_NODE && current < ast.node_count {
+		stmt := ast.nodes[current]
+		if stmt.kind == .Stmt_If && stmt.c == parser.NO_NODE && stmt.b != parser.NO_NODE && stmt.b < ast.node_count {
+			then_node := ast.nodes[stmt.b]
+			if then_node.kind == .Stmt_Block && then_node.a != parser.NO_NODE {
+				// Find the last statement of the `then` block.
+				last_stmt := then_node.a
+				stmt_count := 1
+				for ast.nodes[last_stmt].next != parser.NO_NODE && ast.nodes[last_stmt].next < ast.node_count {
+					last_stmt = ast.nodes[last_stmt].next
+					stmt_count += 1
+				}
+				if stmt_count >= 2 && is_error_return_statement(ast, last_stmt) {
+					error_if_count += 1
+					seen_in_branch := collections.array_make(string, 4, ctx.allocator)
+					inner := then_node.a
+					for inner != parser.NO_NODE && inner != last_stmt && inner < ast.node_count {
+						if display, offset, is_cleanup := extract_cleanup_call_text(ctx, inner); is_cleanup {
+							norm, norm_ok := collapse_whitespace(display, ctx.allocator)
+							if !norm_ok {
+								ctx.out_of_mem = true
+								return
+							}
+							already_seen := false
+							for seen in collections.to_slice(&seen_in_branch) {
+								if seen == norm {
+									already_seen = true
+									break
+								}
+							}
+							if !already_seen {
+								if collections.append(&seen_in_branch, norm) != .None {
+									ctx.out_of_mem = true
+									return
+								}
+								found := false
+								tally_slice := collections.to_slice(&tallies)
+								for index in 0 ..< len(tally_slice) {
+									if tally_slice[index].normalized == norm {
+										tally_slice[index].count += 1
+										found = true
+										break
+									}
+								}
+								if !found {
+									if collections.append(&tallies, Cleanup_Tally{
+										normalized   = norm,
+										display_text = display,
+										first_offset = offset,
+										count        = 1,
+									}) != .None {
+										ctx.out_of_mem = true
+										return
+									}
+								}
+							}
+						}
+						inner = ast.nodes[inner].next
+					}
+				}
+			}
+		}
+		current = stmt.next
+	}
+
+	if error_if_count < 2 do return
+	for tally in collections.to_slice(&tallies) {
+		if tally.count < 2 do continue
+		message := format.to_string(
+			"cleanup `{}` repeated across {} error returns; consider `defer #on_error {}`",
+			tally.display_text,
+			tally.count,
+			tally.display_text,
+			allocator = ctx.allocator,
+		)
+		if !record_finding(ctx, tally.first_offset, .Defer_On_Error, message, 0, 0) do return
+	}
+}
+
+// ============================================================================
+// Rule 4: `contextless` (report-only)
+// ============================================================================
+
+@(private = "file")
+is_contextless_allowed_call :: proc "contextless" (ast: ^parser.Ast, call_node: parser.Ast_Node) -> bool {
+	if call_node.a == parser.NO_NODE || call_node.a >= ast.node_count do return false
+	callee := ast.nodes[call_node.a]
+	if callee.kind == .Expr_Selector && callee.a != parser.NO_NODE && callee.a < ast.node_count {
+		receiver := ast.nodes[callee.a]
+		return receiver.kind == .Expr_Ident && token_text(ast, receiver.token) == "intrinsics"
+	}
+	if callee.kind == .Expr_Ident {
+		name := token_text(ast, callee.token)
+		// Primitive scalar/string conversions and pure contextless language builtins.
+		// Explicitly excludes `make`, `new`, `delete`, `append`, `assert`, `ensure`, `panic`, and user calls.
+		switch name {
+		case "int", "uint", "i8", "i16", "i32", "i64", "i128",
+		     "u8", "u16", "u32", "u64", "u128", "f32", "f64",
+		     "uintptr", "usize", "isize", "bool", "byte", "rune",
+		     "rawptr", "string", "cstring", "b8", "b16", "b32", "b64",
+		     "len", "cap", "raw_data", "size_of", "align_of", "offset_of",
+		     "card", "bits", "typeid_of", "enum_valid", "min", "max", "clamp", "abs",
+		     "unreachable", "panic_contextless", "assert_contextless", "ensure_contextless":
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file")
+subtree_is_contextless_clean :: proc(ast: ^parser.Ast, node_index: u32) -> bool {
+	if node_index == parser.NO_NODE || node_index >= ast.node_count do return true
+	node := ast.nodes[node_index]
+	switch node.kind {
+	case .Expr_Context, .Stmt_Push_Context, .Stmt_Insert, .Expr_Insert, .Expr_Run:
+		return false
+	case .Expr_Proc_Lit:
+		// Conservatively disqualify procedures containing nested procedure/closure literals.
+		return false
+	case .Expr_Call:
+		if !is_contextless_allowed_call(ast, node) do return false
+	case:
+	}
+
+	mask := parser.node_child_mask(node.kind)
+	if (mask & parser.AST_CHILD_A) != 0 && !list_is_contextless_clean(ast, node.a) do return false
+	if (mask & parser.AST_CHILD_B) != 0 && !list_is_contextless_clean(ast, node.b) do return false
+	if (mask & parser.AST_CHILD_C) != 0 && !list_is_contextless_clean(ast, node.c) do return false
+	if (mask & parser.AST_CHILD_D) != 0 && !list_is_contextless_clean(ast, node.d) do return false
+	if (mask & parser.AST_CHILD_ABI_EXPR) != 0 && !list_is_contextless_clean(ast, node.abi_expr) do return false
+	if (mask & parser.AST_CHILD_NOTES) != 0 && !list_is_contextless_clean(ast, node.notes) do return false
+	if (mask & parser.AST_CHILD_MODIFY) != 0 && !list_is_contextless_clean(ast, node.modify_block) do return false
+	return true
+}
+
+@(private = "file")
+list_is_contextless_clean :: proc(ast: ^parser.Ast, head: u32) -> bool {
+	current := head
+	for current != parser.NO_NODE && current < ast.node_count {
+		if !subtree_is_contextless_clean(ast, current) do return false
+		current = ast.nodes[current].next
+	}
+	return true
+}
+
+@(private = "file")
+scan_proc_contextless :: proc(ctx: ^Scan_Context, proc_decl: u32) {
+	if !rule_enabled(ctx.filter, .Contextless) do return
+	ast := ctx.ast
+	node := ast.nodes[proc_decl]
+	if node.kind != .Decl_Proc || node.c == parser.NO_NODE || node.c >= ast.node_count do return
+
+	// Skip empty stub bodies.
+	body := ast.nodes[node.c]
+	if body.kind != .Stmt_Block || body.a == parser.NO_NODE do return
+
+	excluded_flags :: parser.NODE_FLAG_CONTEXTLESS | parser.NODE_FLAG_C_CONV | parser.NODE_FLAG_WIN64 |
+		parser.NODE_FLAG_SYSV | parser.NODE_FLAG_ASM | parser.NODE_FLAG_EXPAND |
+		parser.NODE_FLAG_TEST | parser.NODE_FLAG_INIT | parser.NODE_FLAG_FOREIGN |
+		parser.NODE_FLAG_CLOSURE | parser.NODE_FLAG_EXPORT
+	if (node.flags & excluded_flags) != 0 || node.abi_expr != parser.NO_NODE do return
+
+	proc_name := token_text(ast, node.token)
+	if len(proc_name) == 0 || proc_name == "main" || proc_name == "_start" || proc_name == "efi_main" do return
+
+	// Check parameter defaults, return defaults, `where` clauses, and body.
+	if !list_is_contextless_clean(ast, node.a) do return
+	if !list_is_contextless_clean(ast, node.b) do return
+	if !list_is_contextless_clean(ast, node.modify_block) do return
+	if !subtree_is_contextless_clean(ast, node.c) do return
+
+	byte_offset := int(ast.tokens[node.token].start) if int(node.token) < len(ast.tokens) else int(node.span_start)
+	message := format.to_string("procedure `{}` uses no context; consider `proc \"contextless\"`", proc_name, allocator = ctx.allocator)
+	_ = record_finding(ctx, byte_offset, .Contextless, message, 0, 0)
+}
+
+// ============================================================================
+// AST Traversal
+// ============================================================================
+
+// Scans a parsed file AST for all enabled modernize rules.
+scan_file_ast :: proc(ctx: ^Scan_Context) {
+	ast := ctx.ast
+	if ast.root == parser.NO_NODE || ast.root >= ast.node_count do return
+	scan_decl_list(ctx, ast.nodes[ast.root].a)
+}
+
+@(private = "file")
+scan_decl_list :: proc(ctx: ^Scan_Context, head: u32) {
+	ast := ctx.ast
+	current := head
+	for current != parser.NO_NODE && current < ast.node_count && !ctx.out_of_mem {
+		node := ast.nodes[current]
+		switch node.kind {
+		case .Decl_Proc:
+			scan_proc_contextless(ctx, current)
+			if node.c != parser.NO_NODE && node.c < ast.node_count {
+				has_return := node.b != parser.NO_NODE
+				scan_statement(ctx, node.c, has_return)
+			}
+		case .Decl_When:
+			scan_decl_list(ctx, node.b)
+			scan_decl_list(ctx, node.c)
+		case .Decl_Const, .Decl_Var:
+			scan_expr_for_proc_lits(ctx, node.b, false)
+		case:
+		}
+		current = node.next
+	}
+}
+
+@(private = "file")
+scan_statement_list :: proc(ctx: ^Scan_Context, head: u32, proc_has_return: bool) {
+	if proc_has_return {
+		scan_block_defer_on_error(ctx, head)
+	}
+
+	ast := ctx.ast
+	current := head
+	for current != parser.NO_NODE && current < ast.node_count && !ctx.out_of_mem {
+		next_stmt := ast.nodes[current].next
+		if next_stmt != parser.NO_NODE && next_stmt < ast.node_count {
+			after_next := ast.nodes[next_stmt].next
+			if try_match_or_block_pair(ctx, current, next_stmt, after_next) {
+				// Still recurse into RHS of decl (for proc literals) and `if` body (for nested patterns).
+				scan_expr_list_for_proc_lits(ctx, ast.nodes[current].c, proc_has_return)
+				scan_statement(ctx, ast.nodes[next_stmt].b, proc_has_return)
+				current = after_next
+				continue
+			}
+			if try_match_switch_expr_pair(ctx, current, next_stmt) {
+				// Still recurse into switch case arm expressions for nested proc literals.
+				case_index := ast.nodes[next_stmt].b
+				for case_index != parser.NO_NODE && case_index < ast.node_count {
+					body_stmt := ast.nodes[case_index].b
+					if body_stmt != parser.NO_NODE && body_stmt < ast.node_count {
+						if ast.nodes[body_stmt].kind == .Stmt_Assign {
+							scan_expr_list_for_proc_lits(ctx, ast.nodes[body_stmt].b, proc_has_return)
+						} else {
+							scan_statement(ctx, body_stmt, proc_has_return)
+						}
+					}
+					case_index = ast.nodes[case_index].next
+				}
+				current = after_next
+				continue
+			}
+		}
+
+		// Pattern B: `if err := call(...); err != .None { ... }`
+		if ast.nodes[current].kind == .Stmt_If {
+			_ = try_match_or_block_if_init(ctx, current)
+		}
+
+		scan_statement(ctx, current, proc_has_return)
+		current = next_stmt
+	}
+}
+
+@(private = "file")
+scan_statement :: proc(ctx: ^Scan_Context, statement_index: u32, proc_has_return: bool) {
+	if statement_index == parser.NO_NODE || statement_index >= ctx.ast.node_count || ctx.out_of_mem do return
+	ast := ctx.ast
+	node := ast.nodes[statement_index]
+	switch node.kind {
+	case .Stmt_Block:
+		scan_statement_list(ctx, node.a, proc_has_return)
+	case .Stmt_If:
+		scan_expr_for_proc_lits(ctx, node.a, proc_has_return)
+		scan_statement(ctx, node.b, proc_has_return)
+		if node.d != parser.NO_NODE do scan_statement(ctx, node.d, proc_has_return)
+		rest := node.c
+		for rest != parser.NO_NODE && rest < ast.node_count {
+			rest_node := ast.nodes[rest]
+			if rest_node.kind == .If_Clause {
+				scan_expr_for_proc_lits(ctx, rest_node.a, proc_has_return)
+				scan_statement(ctx, rest_node.b, proc_has_return)
+				if rest_node.d != parser.NO_NODE do scan_statement(ctx, rest_node.d, proc_has_return)
+				rest = rest_node.next
+			} else {
+				scan_statement(ctx, rest, proc_has_return)
+				break
+			}
+		}
+	case .Stmt_When:
+		scan_statement(ctx, node.b, proc_has_return)
+		scan_statement(ctx, node.c, proc_has_return)
+	case .Stmt_For:
+		scan_statement(ctx, node.a, proc_has_return)
+		scan_expr_for_proc_lits(ctx, node.b, proc_has_return)
+		scan_statement(ctx, node.c, proc_has_return)
+		scan_statement(ctx, node.d, proc_has_return)
+	case .Stmt_For_Range, .Stmt_For_In, .Stmt_For_Zip, .Stmt_Comptime_For:
+		scan_statement(ctx, node.c, proc_has_return)
+	case .Stmt_Switch:
+		scan_statement(ctx, node.c, proc_has_return)
+		scan_expr_for_proc_lits(ctx, node.a, proc_has_return)
+		case_index := node.b
+		for case_index != parser.NO_NODE && case_index < ast.node_count {
+			scan_statement_list(ctx, ast.nodes[case_index].b, proc_has_return)
+			case_index = ast.nodes[case_index].next
+		}
+	case .Stmt_Defer:
+		scan_statement(ctx, node.a, proc_has_return)
+	case .Stmt_Push_Context:
+		scan_statement(ctx, node.b, proc_has_return)
+	case .Stmt_Labeled:
+		scan_statement(ctx, node.a, proc_has_return)
+	case .Stmt_Var_Decl:
+		scan_expr_list_for_proc_lits(ctx, node.c, proc_has_return)
+	case .Stmt_Const_Decl:
+		scan_expr_list_for_proc_lits(ctx, node.b, proc_has_return)
+	case .Stmt_Assign:
+		scan_expr_list_for_proc_lits(ctx, node.a, proc_has_return)
+		scan_expr_list_for_proc_lits(ctx, node.b, proc_has_return)
+	case .Stmt_Expr:
+		scan_expr_for_proc_lits(ctx, node.a, proc_has_return)
+	case .Stmt_Return:
+		scan_expr_list_for_proc_lits(ctx, node.a, proc_has_return)
+	case .Decl_Proc:
+		scan_proc_contextless(ctx, statement_index)
+		if node.c != parser.NO_NODE {
+			scan_statement(ctx, node.c, node.b != parser.NO_NODE)
+		}
+	case:
+	}
+}
+
+@(private = "file")
+scan_expr_for_proc_lits :: proc(ctx: ^Scan_Context, expr_index: u32, proc_has_return: bool) {
+	if expr_index == parser.NO_NODE || expr_index >= ctx.ast.node_count || ctx.out_of_mem do return
+	ast := ctx.ast
+	node := ast.nodes[expr_index]
+	if node.kind == .Expr_Proc_Lit {
+		if node.c != parser.NO_NODE {
+			scan_statement(ctx, node.c, node.b != parser.NO_NODE)
+		}
+		return
+	}
+	if node.kind == .Expr_Or_Block {
+		scan_expr_for_proc_lits(ctx, node.a, proc_has_return)
+		scan_statement(ctx, node.b, proc_has_return)
+		return
+	}
+	mask := parser.node_child_mask(node.kind)
+	if (mask & parser.AST_CHILD_A) != 0 do scan_expr_list_for_proc_lits(ctx, node.a, proc_has_return)
+	if (mask & parser.AST_CHILD_B) != 0 do scan_expr_list_for_proc_lits(ctx, node.b, proc_has_return)
+	if (mask & parser.AST_CHILD_C) != 0 do scan_expr_list_for_proc_lits(ctx, node.c, proc_has_return)
+	if (mask & parser.AST_CHILD_D) != 0 do scan_expr_list_for_proc_lits(ctx, node.d, proc_has_return)
+}
+
+@(private = "file")
+scan_expr_list_for_proc_lits :: proc(ctx: ^Scan_Context, head: u32, proc_has_return: bool) {
+	ast := ctx.ast
+	current := head
+	for current != parser.NO_NODE && current < ast.node_count && !ctx.out_of_mem {
+		scan_expr_for_proc_lits(ctx, current, proc_has_return)
+		current = ast.nodes[current].next
+	}
+}

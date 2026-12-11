@@ -1,0 +1,467 @@
+#module formulatool_modernize_test
+
+// End-to-end tests for `formulatool modernize`:
+// - `or-block` dry-run, `--write`, compilation + execution of rewritten output via FORMULA_TEST_BIN, and idempotence
+// - `switch-expr` detection, safety invariants, and exact rewrite output
+// - `defer-on-error` and `contextless` detection-only rules and non-modification under `--write`
+// - CRLF and UTF-8 preservation outside replaced byte spans
+
+#import "../tools/formulatool/src/modernize"
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+#import "std:term/style"
+#import "std:testing"
+
+@(test)
+test_or_block_rewrite_compile_and_idempotence :: proc(t: ^testing.T) {
+	compiler, found := os.lookup_env("FORMULA_TEST_BIN")
+	if !testing.expect(t, found && len(compiler) > 0, "FORMULA_TEST_BIN set") do return
+
+	root, tmp_err := os.make_directory_temp("", "formula_modernize_*")
+	if !testing.expect_value(t, tmp_err, os.Error.None) do return
+	defer _ = os.remove_all(root)
+
+	alloc := context.allocator
+	fixture_path := strings.concatenate({root, "/fixture.fm"}, alloc) or_else ""
+	fixture_source := `#module fixture
+
+#import "std:testing"
+
+Sample_Error :: enum u8 {
+	None = 0,
+	Empty = 1,
+	Overflow = 2,
+}
+
+read_enum :: proc(x: int) -> (int, Sample_Error) {
+	if x < 0 do return 0, .Empty
+	if x > 100 do return 0, .Overflow
+	return x * 2, .None
+}
+
+read_bool :: proc(x: int) -> (int, bool) {
+	if x == 0 do return 0, false
+	return x + 5, true
+}
+
+check_only :: proc(fail: bool) -> Sample_Error {
+	if fail do return .Empty
+	return .None
+}
+
+// Positive: all 8 rewritable or-block sites (including nested).
+positive_cases :: proc(x: int, fail_a: bool, fail_b: bool) -> (int, Sample_Error) {
+	a, err1 := read_enum(x)
+	if err1 != .None {
+		return -int(err1), err1
+	}
+
+	b, err2 := read_enum(a)
+	if err2 != .None do return -10, err2
+
+	c, err3 := read_enum(b)
+	if err3 != .None {
+		return -20, .Overflow
+	}
+
+	d, ok1 := read_bool(c)
+	if !ok1 do return -30, .Empty
+
+	e, ok2 := read_bool(d)
+	if !ok2 {
+		return -40, .Empty
+	}
+
+	if err4 := check_only(fail_a); err4 != .None {
+		return -50, err4
+	}
+
+	if err5 := check_only(fail_b); err5 != .None do return -60, .Overflow
+
+	nested, outer_err := read_enum(e)
+	if outer_err != .None {
+		inner, inner_ok := read_bool(0)
+		if !inner_ok do return -70, outer_err
+		return inner, .None
+	}
+
+	return nested, .None
+}
+
+// Negative: none of these may be rewritten.
+negative_cases :: proc(x: int) -> (int, Sample_Error) {
+	// 1. err referenced after the if
+	v1, e1 := read_enum(x)
+	if e1 != .None {
+		return -1, .Empty
+	}
+	_ = e1
+
+	// 2. val referenced inside the if body
+	v2, e2 := read_enum(v1)
+	if e2 != .None {
+		return v2, e2
+	}
+
+	// 3. err mutated inside the if body
+	v3, e3 := read_enum(v2)
+	if e3 != .None {
+		e3 = .Overflow
+		return 0, e3
+	}
+
+	// 4. if has an else branch
+	v4, e4 := read_enum(v3)
+	if e4 != .None {
+		return 0, e4
+	} else {
+		v4 += 1
+	}
+
+	// 5. if body does not diverge
+	v5, e5 := read_enum(v4)
+	if e5 != .None {
+		v5 = 0
+	}
+
+	// 6. comment between decl and if must be preserved
+	v6, e6 := read_enum(v5)
+	// preserve this comment
+	if e6 != .None {
+		return 0, e6
+	}
+
+	return v6, .None
+}
+
+@(test)
+test_fixture_runtime :: proc(t: ^testing.T) {
+	v, err := positive_cases(2, false, false)
+	testing.expect_value(t, err, Sample_Error.None)
+	testing.expect_value(t, v, 52)
+
+	v_fail, err_fail := positive_cases(-1, false, false)
+	testing.expect_value(t, err_fail, Sample_Error.Empty)
+	testing.expect_value(t, v_fail, -1)
+
+	v_chk, err_chk := positive_cases(2, true, false)
+	testing.expect_value(t, err_chk, Sample_Error.Empty)
+	testing.expect_value(t, v_chk, -50)
+
+	nv, nerr := negative_cases(1)
+	testing.expect_value(t, nerr, Sample_Error.None)
+	testing.expect_value(t, nv, 68)
+}
+`
+	write_err := os.write_entire_file(fixture_path, transmute([]u8)fixture_source)
+	if !testing.expect_value(t, write_err, os.Error.None) do return
+
+	// 1. Dry-run analysis finds exactly the 9 positive or-block sites (8 top-level + 1 nested) and 0 negative sites.
+	filter := modernize.Rule_Filter{has_filter = true, rule = .Or_Block}
+	dry := modernize.analyze_source(fixture_path, fixture_source, filter, alloc)
+	testing.expect(t, dry.ok, dry.parse_error)
+	testing.expect_value(t, len(dry.findings), 9)
+
+	// 2. Apply `--write` via `command_modernize`.
+	arena := memory.growing_arena_make(os.heap_allocator(), 64 * 1024)
+	defer memory.growing_arena_destroy(&arena)
+	targets := [1]string{root}
+	exit_code := modernize.command_modernize(&arena, ".", targets[:], true, .Or_Block, true, style.Capabilities{})
+	testing.expect_value(t, exit_code, 0)
+
+	// 3. Verify rewritten file content preserves comments and negative cases while rewriting positives.
+	rewritten_bytes, read_err := os.read_entire_file(fixture_path, alloc)
+	if !testing.expect_value(t, read_err, os.Error.None) do return
+	rewritten := string(rewritten_bytes)
+	testing.expect(t, strings.contains(rewritten, "a := read_enum(x) or err1 {"), "multi-line or err rewrite")
+	testing.expect(t, strings.contains(rewritten, "b := read_enum(a) or err2 { return -10, err2 }"), "single-line do or err rewrite")
+	testing.expect(t, strings.contains(rewritten, "c := read_enum(b) or {"), "unused err or block rewrite")
+	testing.expect(t, strings.contains(rewritten, "d := read_bool(c) or { return -30, .Empty }"), "bool ok single-line rewrite")
+	testing.expect(t, strings.contains(rewritten, "e := read_bool(d) or {"), "bool ok block rewrite")
+	testing.expect(t, strings.contains(rewritten, "check_only(fail_a) or err4 {"), "if-init block rewrite")
+	testing.expect(t, strings.contains(rewritten, "check_only(fail_b) or { return -60, .Overflow }"), "if-init do rewrite")
+	testing.expect(t, strings.contains(rewritten, "inner := read_bool(0) or { return -70, outer_err }"), "nested or-block rewrite")
+	testing.expect(t, strings.contains(rewritten, "// preserve this comment"), "comment preserved")
+	testing.expect(t, strings.contains(rewritten, "v6, e6 := read_enum(v5)"), "comment-separated decl untouched")
+
+	// 4. Rewritten file must compile and pass with `formula test`.
+	test_cmd := [3]string{compiler, "test", fixture_path}
+	test_res, test_err := os.process_run(os.Process_Desc{command = test_cmd[:]}, alloc)
+	testing.expect(t, test_err == .None && test_res.exit_code == 0, string(test_res.stdout_bytes))
+
+	// 5. Idempotence: running modernize a second time finds 0 or-block rewrites.
+	second := modernize.analyze_source(fixture_path, rewritten, filter, alloc)
+	testing.expect(t, second.ok, second.parse_error)
+	testing.expect_value(t, len(second.findings), 0)
+}
+
+@(test)
+test_switch_expr_rewrite_and_safety :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	source := `#module sw_fixture
+
+Kind :: enum u8 {
+	Alpha,
+	Beta,
+	Gamma,
+}
+
+Box :: struct {
+	n: int,
+}
+
+side_effect :: proc() -> int { return 1 }
+
+// Positive 1: explicit type, no default
+pos_explicit_uninit :: proc(x: int) -> int {
+	v: int
+	switch x {
+	case 1:
+		v = 10
+	case 2:
+		v = 20
+	case:
+		v = 30
+	}
+	return v
+}
+
+// Positive 2: explicit type with literal default and diverging arm
+pos_explicit_with_diverge :: proc(x: int) -> (i64, bool) {
+	base: i64 = 0
+	switch x {
+	case 0:
+		base = 100
+	case 1:
+		base = 200
+	case:
+		return 0, false
+	}
+	return base, true
+}
+
+// Positive 3: inferred enum type preserved from Type.Member default
+pos_inferred_enum :: proc(x: int) -> Kind {
+	k := Kind.Alpha
+	switch x {
+	case 1: k = .Beta
+	case: k = .Gamma
+	}
+	return k
+}
+
+// Positive 4: inferred literal default with concrete arms
+pos_inferred_literal :: proc(x: int) -> int {
+	n := 0
+	switch x {
+	case 1: n = 11
+	case: n = 22
+	}
+	return n
+}
+
+// Positive 5: inferred struct type preserved from Type{}
+pos_inferred_struct :: proc(x: int) -> Box {
+	b := Box{}
+	switch x {
+	case 1: b = {n = 1}
+	case: b = {n = 2}
+	}
+	return b
+}
+
+// Negative cases: all must be skipped.
+neg_cases :: proc(x: int, k: Kind) -> int {
+	// 1. #partial switch
+	a: int = 0
+	#partial switch k {
+	case .Alpha: a = 1
+	case: a = 2
+	}
+
+	// 2. missing default case
+	b: int = 0
+	switch k {
+	case .Alpha: b = 1
+	case .Beta: b = 2
+	case .Gamma: b = 3
+	}
+
+	// 3. compound assign +=
+	c: int = 0
+	switch x {
+	case 1: c += 1
+	case: c = 2
+	}
+
+	// 4. RHS references v
+	d: int = 5
+	switch x {
+	case 1: d = d + 1
+	case: d = 2
+	}
+
+	// 5. fallthrough
+	e: int = 0
+	switch x {
+	case 1: fallthrough
+	case: e = 2
+	}
+
+	// 6. bare break exits switch (not diverging)
+	f: int = 9
+	switch x {
+	case 1: f = 1
+	case: break
+	}
+
+	// 7. impure default call
+	g: int = side_effect()
+	switch x {
+	case 1: g = 1
+	case: g = 2
+	}
+
+	// 8. comment between decl and switch
+	h: int = 0
+	// keep me
+	switch x {
+	case 1: h = 1
+	case: h = 2
+	}
+
+	return a + b + c + d + e + f + g + h
+}
+`
+	filter := modernize.Rule_Filter{has_filter = true, rule = .Switch_Expr}
+	rewritten, analysis, applied, ok := modernize.rewrite_source("sw_fixture.fm", source, filter, alloc)
+	testing.expect(t, ok && analysis.ok, analysis.parse_error)
+	testing.expect_value(t, len(analysis.findings), 5)
+	testing.expect(t, applied > 0, "edits applied")
+
+	testing.expect(t, strings.contains(rewritten, "v: int = switch x {\n\tcase 1:\n\t\t10\n\tcase 2:\n\t\t20\n\tcase:\n\t\t30\n\t}"), "explicit uninit switch-expr")
+	testing.expect(t, strings.contains(rewritten, "base: i64 = switch x {"), "explicit with diverging arm")
+	testing.expect(t, strings.contains(rewritten, "case:\n\t\treturn 0, false"), "diverging arm preserved")
+	testing.expect(t, strings.contains(rewritten, "k: Kind = switch x {\n\tcase 1: .Beta\n\tcase: .Gamma\n\t}"), "enum type preserved")
+	testing.expect(t, strings.contains(rewritten, "n := switch x {\n\tcase 1: 11\n\tcase: 22\n\t}"), "inferred literal switch-expr")
+	testing.expect(t, strings.contains(rewritten, "b: Box = switch x {\n\tcase 1: {n = 1}\n\tcase: {n = 2}\n\t}"), "struct type preserved")
+	testing.expect(t, strings.contains(rewritten, "// keep me"), "comment preserved in negative case")
+	testing.expect(t, strings.contains(rewritten, "f: int = 9\n\tswitch x"), "bare break negative case untouched")
+}
+
+@(test)
+test_defer_on_error_and_contextless_detection :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	source := `#module detect_fixture
+
+#import "base:intrinsics"
+#import "std:memory"
+#import "std:os"
+
+// defer-on-error positive: repeated os.close and memory.free across error returns.
+open_and_load :: proc(path: string, allocator: Allocator) -> ([]u8, os.Error) {
+	h, err := os.open(path)
+	if err != .None do return nil, err
+	buf, alloc_err := memory.make_slice(u8, 64, allocator)
+	if alloc_err != .None {
+		_ = os.close(h)
+		return nil, .Invalid_Argument
+	}
+	if len(path) == 0 {
+		memory.free_slice(buf, allocator)
+		_ = os.close(h)
+		return nil, .Invalid_Argument
+	}
+	if len(path) > 100 {
+		memory.free_slice(buf, allocator)
+		_ = os.close(h)
+		return nil, .Invalid_Argument
+	}
+	return buf, .None
+}
+
+// defer-on-error negative: early success returns (.None) must not trigger.
+early_success :: proc(h: os.Handle, a: bool, b: bool) -> os.Error {
+	if a {
+		_ = os.close(h)
+		return .None
+	}
+	if b {
+		_ = os.close(h)
+		return .None
+	}
+	return .None
+}
+
+// contextless positive: pure arithmetic + intrinsics + builtin len/u64.
+pure_leaf :: proc(data: []u8) -> u64 {
+	total := u64(len(data))
+	return intrinsics.count_ones(total)
+}
+
+// contextless negatives: already contextless, c, win64, test, main, uses context, default context, assert, user call, empty.
+already_ctxless :: proc "contextless" (x: int) -> int { return x + 1 }
+c_conv :: proc "c" (x: int) -> int { return x + 1 }
+win64_conv :: proc "win64" (x: int) -> int { return x + 1 }
+@(test)
+test_skip :: proc(x: int) -> int { return x }
+main :: proc() -> int { return 0 }
+uses_ctx :: proc() -> Allocator { return context.allocator }
+uses_default_ctx :: proc(a: Allocator = context.allocator) -> Allocator { return a }
+uses_push_ctx :: proc(x: int) -> int {
+	push_context context {
+		return x
+	}
+}
+calls_assert :: proc(x: int) -> int {
+	assert(x > 0)
+	return x
+}
+calls_user :: proc(x: []u8) -> u64 { return pure_leaf(x) }
+empty_stub :: proc() {}
+`
+
+	// Check defer-on-error findings.
+	doe_filter := modernize.Rule_Filter{has_filter = true, rule = .Defer_On_Error}
+	doe := modernize.analyze_source("detect_fixture.fm", source, doe_filter, alloc)
+	testing.expect(t, doe.ok, doe.parse_error)
+	testing.expect_value(t, len(doe.findings), 2)
+	testing.expect_value(t, len(doe.edits), 0)
+	found_close := false
+	found_free := false
+	for finding in doe.findings {
+		if strings.contains(finding.message, "_ = os.close(h)") && strings.contains(finding.message, "repeated across 3 error returns") {
+			found_close = true
+		}
+		if strings.contains(finding.message, "memory.free_slice(buf, allocator)") && strings.contains(finding.message, "repeated across 2 error returns") {
+			found_free = true
+		}
+	}
+	testing.expect(t, found_close, "detected repeated os.close across 3 error returns")
+	testing.expect(t, found_free, "detected repeated memory.free_slice across 2 error returns")
+
+	// Check contextless findings.
+	ctx_filter := modernize.Rule_Filter{has_filter = true, rule = .Contextless}
+	ctx_res := modernize.analyze_source("detect_fixture.fm", source, ctx_filter, alloc)
+	testing.expect(t, ctx_res.ok, ctx_res.parse_error)
+	testing.expect_value(t, len(ctx_res.findings), 1)
+	testing.expect_value(t, len(ctx_res.edits), 0)
+	if len(ctx_res.findings) == 1 {
+		testing.expect(t, strings.contains(ctx_res.findings[0].message, "procedure `pure_leaf` uses no context; consider `proc \"contextless\"`"), ctx_res.findings[0].message)
+	}
+}
+
+@(test)
+test_apply_edits_preserves_crlf_and_utf8 :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	source := "#module crlf_test\r\n\r\n// Héllo UTF-8 — café\r\nfetch :: proc() -> (int, bool) { return 7, true }\r\n\r\nrun :: proc() -> int {\r\n\tv, ok := fetch()\r\n\tif !ok {\r\n\t\t// garder — utf8\r\n\t\treturn 0\r\n\t}\r\n\treturn v\r\n}\r\n"
+	filter := modernize.Rule_Filter{has_filter = true, rule = .Or_Block}
+	rewritten, analysis, applied, ok := modernize.rewrite_source("crlf.fm", source, filter, alloc)
+	testing.expect(t, ok && analysis.ok, analysis.parse_error)
+	testing.expect_value(t, len(analysis.findings), 1)
+	testing.expect(t, applied > 0, "applied edits")
+
+	expected := "#module crlf_test\r\n\r\n// Héllo UTF-8 — café\r\nfetch :: proc() -> (int, bool) { return 7, true }\r\n\r\nrun :: proc() -> int {\r\n\tv := fetch() or {\r\n\t\t// garder — utf8\r\n\t\treturn 0\r\n\t}\r\n\treturn v\r\n}\r\n"
+	testing.expect_value(t, rewritten, expected)
+}

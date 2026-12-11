@@ -1,0 +1,423 @@
+#module modernize
+
+// Pure-Formula AST-based modernization and detection command (`formulatool modernize`).
+
+#import "std:collections"
+#import "std:format"
+#import "std:lang/lexer"
+#import "std:lang/parser"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:slice"
+#import "std:strings"
+#import "std:term/style"
+#import "std:term/widgets"
+
+// CLI selector for `--only <rule>`; `all` enables all four rules.
+Modernize_Rule_Choice :: enum u8 {
+	All,
+	Or_Block,
+	Switch_Expr,
+	Defer_On_Error,
+	Contextless,
+}
+
+File_Analysis :: struct {
+	findings:    []Modernize_Finding,
+	edits:       []Text_Edit,
+	parse_error: string,
+	parse_line:  int,
+	ok:          bool,
+}
+
+@(private = "file")
+finding_less :: proc(first: Modernize_Finding, second: Modernize_Finding) -> bool {
+	if first.file != second.file do return first.file < second.file
+	if first.line != second.line do return first.line < second.line
+	if first.start_byte != second.start_byte do return first.start_byte < second.start_byte
+	return u8(first.rule) < u8(second.rule)
+}
+
+@(private = "file")
+edit_descending :: proc(first: Text_Edit, second: Text_Edit) -> bool {
+	if first.start != second.start do return first.start > second.start
+	return first.end > second.end
+}
+
+// Parses and analyzes a single Formula source buffer using `std:lang/lexer` and `std:lang/parser`.
+analyze_source :: proc(
+	file_path: string,
+	source:    string,
+	filter:    Rule_Filter,
+	allocator: Allocator,
+) -> File_Analysis {
+	token_list, lex_ok := lexer.tokenize(source, allocator)
+	if !lex_ok {
+		return File_Analysis{parse_error = "out of memory while tokenizing", parse_line = 1, ok = false}
+	}
+
+	ast, parse_ok := parser.parse_file_with_spans(source, token_list, allocator)
+	if !parse_ok || ast.had_error {
+		err_line := 1
+		if int(ast.error_token) < len(ast.tokens) {
+			err_line = lexer.location_of(source, int(ast.tokens[ast.error_token].start)).line
+		}
+		err_msg := ast.error_text if len(ast.error_text) > 0 else "parse error"
+		return File_Analysis{parse_error = err_msg, parse_line = err_line, ok = false}
+	}
+
+	line_offsets := lexer.build_line_offsets(source, allocator)
+	findings := collections.array_make(Modernize_Finding, 0, allocator)
+	edits := collections.array_make(Text_Edit, 0, allocator)
+
+	ctx := Scan_Context{
+		allocator    = allocator,
+		file_path    = file_path,
+		ast          = &ast,
+		line_offsets = line_offsets,
+		filter       = filter,
+		findings     = &findings,
+		edits        = &edits,
+	}
+	scan_file_ast(&ctx)
+	if ctx.out_of_mem {
+		return File_Analysis{parse_error = "out of memory while analyzing", parse_line = 1, ok = false}
+	}
+
+	findings_slice := collections.to_slice(&findings)
+	slice.sort_by(findings_slice, finding_less)
+	return File_Analysis{
+		findings = findings_slice,
+		edits    = collections.to_slice(&edits),
+		ok       = true,
+	}
+}
+
+// Applies non-overlapping byte-span edits from highest byte offset to lowest,
+// preserving all UTF-8 bytes and line endings outside replaced spans.
+apply_edits :: proc(source: string, edits: []Text_Edit, allocator: Allocator) -> (rewritten: string, applied_count: int, ok: bool) {
+	if len(edits) == 0 do return source, 0, true
+
+	sorted, copy_err := memory.make_slice(Text_Edit, len(edits), allocator)
+	if copy_err != .None do return "", 0, false
+	for edit, index in edits {
+		sorted[index] = edit
+	}
+	slice.sort_by(sorted, edit_descending)
+
+	// Filter to strictly valid, non-overlapping edits from highest offset downward.
+	accepted := collections.array_make(Text_Edit, len(sorted), allocator)
+	upper_bound := len(source)
+	final_length := len(source)
+	for edit in sorted {
+		if edit.start < 0 || edit.end < edit.start || edit.end > len(source) do continue
+		if edit.end > upper_bound do continue
+		if collections.append(&accepted, edit) != .None do return "", 0, false
+		final_length = final_length - (edit.end - edit.start) + len(edit.replacement)
+		upper_bound = edit.start
+	}
+
+	accepted_slice := collections.to_slice(&accepted)
+	if len(accepted_slice) == 0 do return source, 0, true
+
+	output, alloc_err := memory.make_slice(u8, final_length, allocator)
+	if alloc_err != .None do return "", 0, false
+
+	source_bytes := transmute([]u8)source
+	read_cursor := len(source_bytes)
+	write_cursor := final_length
+
+	for edit in accepted_slice {
+		suffix_length := read_cursor - edit.end
+		if suffix_length > 0 {
+			write_cursor -= suffix_length
+			copy(output[write_cursor:write_cursor + suffix_length], source_bytes[edit.end:read_cursor])
+		}
+		replacement_bytes := transmute([]u8)edit.replacement
+		if len(replacement_bytes) > 0 {
+			write_cursor -= len(replacement_bytes)
+			copy(output[write_cursor:write_cursor + len(replacement_bytes)], replacement_bytes)
+		}
+		read_cursor = edit.start
+	}
+	if read_cursor > 0 {
+		copy(output[0:read_cursor], source_bytes[0:read_cursor])
+	}
+
+	return transmute(string)output, len(accepted_slice), true
+}
+
+// Rewrites `source` in memory using all enabled auto-rewritable rules.
+rewrite_source :: proc(
+	file_path: string,
+	source:    string,
+	filter:    Rule_Filter,
+	allocator: Allocator,
+) -> (rewritten: string, analysis: File_Analysis, applied_edits: int, ok: bool) {
+	analysis = analyze_source(file_path, source, filter, allocator)
+	if !analysis.ok do return source, analysis, 0, false
+	result, applied, apply_ok := apply_edits(source, analysis.edits, allocator)
+	if !apply_ok do return source, analysis, 0, false
+	return result, analysis, applied, true
+}
+
+@(private = "file")
+should_skip_directory :: proc "contextless" (name: string) -> bool {
+	if strings.has_prefix(name, ".") do return true
+	return name == "build" || name == "vendor"
+}
+
+@(private = "file")
+collect_directory_files :: proc(directory_path: string, allocator: Allocator, results: ^collections.Array(string)) -> bool {
+	entries, list_err := os.read_directory(directory_path, allocator)
+	if list_err != .None {
+		format.eprintln("formulatool: modernize: cannot read folder {}: {}", directory_path, list_err)
+		return false
+	}
+	for entry in entries {
+		if entry.is_dir {
+			if should_skip_directory(entry.name) do continue
+			child_path := path.join(directory_path, entry.name, allocator = allocator)
+			if len(child_path) == 0 {
+				_ = os.write_standard_error("formulatool: modernize: out of memory\n")
+				return false
+			}
+			if !collect_directory_files(child_path, allocator, results) do return false
+		} else if !strings.has_prefix(entry.name, ".") && strings.has_suffix(entry.name, ".fm") {
+			child_path := path.join(directory_path, entry.name, allocator = allocator)
+			if len(child_path) == 0 {
+				_ = os.write_standard_error("formulatool: modernize: out of memory\n")
+				return false
+			}
+			if collections.append(results, child_path) != .None {
+				_ = os.write_standard_error("formulatool: modernize: out of memory\n")
+				return false
+			}
+		}
+	}
+	return true
+}
+
+@(private = "file")
+collect_target_files :: proc(repo_root: string, targets: []string, allocator: Allocator) -> (files: []string, ok: bool) {
+	collected := collections.array_make(string, 0, allocator)
+
+	effective_targets := targets
+	default_target: [1]string
+	if len(effective_targets) == 0 {
+		if len(repo_root) == 0 || repo_root == "." {
+			default_target[0] = "library"
+		} else {
+			default_target[0] = path.join(repo_root, "library", allocator = allocator)
+		}
+		effective_targets = default_target[:]
+	}
+
+	for target_path in effective_targets {
+		if !os.exists(target_path) {
+			format.eprintln("formulatool: modernize: path does not exist: {}", target_path)
+			return nil, false
+		}
+		if os.is_dir(target_path) {
+			if !collect_directory_files(target_path, allocator, &collected) do return nil, false
+		} else if strings.has_suffix(target_path, ".fm") {
+			cloned, clone_err := strings.clone(target_path, allocator)
+			if clone_err != .None {
+				_ = os.write_standard_error("formulatool: modernize: out of memory\n")
+				return nil, false
+			}
+			if collections.append(&collected, cloned) != .None {
+				_ = os.write_standard_error("formulatool: modernize: out of memory\n")
+				return nil, false
+			}
+		}
+	}
+
+	files_slice := collections.to_slice(&collected)
+	slice.sort(files_slice)
+	return files_slice, true
+}
+
+@(private = "file")
+rule_filter_from_choice :: proc "contextless" (choice: Modernize_Rule_Choice) -> Rule_Filter {
+	switch choice {
+	case .All:            return Rule_Filter{has_filter = false}
+	case .Or_Block:       return Rule_Filter{has_filter = true, rule = .Or_Block}
+	case .Switch_Expr:    return Rule_Filter{has_filter = true, rule = .Switch_Expr}
+	case .Defer_On_Error: return Rule_Filter{has_filter = true, rule = .Defer_On_Error}
+	case .Contextless:    return Rule_Filter{has_filter = true, rule = .Contextless}
+	}
+	return Rule_Filter{has_filter = false}
+}
+
+@(private = "file")
+render_summary_table :: proc(
+	counts:         [MODERNIZE_RULE_COUNT]int,
+	rewritten:      [MODERNIZE_RULE_COUNT]int,
+	files_scanned:  int,
+	files_modified: int,
+	write_mode:     bool,
+	capabilities:   style.Capabilities,
+	allocator:      Allocator,
+) {
+	columns: [4]widgets.Column
+	column_count := 3
+	columns[0] = widgets.Column{title = "Rule", alignment = .Left}
+	columns[1] = widgets.Column{title = "Mode", alignment = .Left}
+	columns[2] = widgets.Column{title = "Findings", alignment = .Right}
+	if write_mode {
+		columns[3] = widgets.Column{title = "Rewritten", alignment = .Right}
+		column_count = 4
+	}
+
+	rows_storage: [MODERNIZE_RULE_COUNT + 1][4]string
+	rows: [MODERNIZE_RULE_COUNT + 1][]string
+	total_findings := 0
+	total_rewritten := 0
+
+	for index in 0 ..< MODERNIZE_RULE_COUNT {
+		rule := Modernize_Rule(u8(index))
+		total_findings += counts[index]
+		total_rewritten += rewritten[index]
+		rows_storage[index][0] = rule_name(rule)
+		rows_storage[index][1] = "auto-rewrite" if rule_is_rewritable(rule) else "report-only"
+		rows_storage[index][2] = format.to_string("{}", counts[index], allocator = allocator)
+		if write_mode {
+			rows_storage[index][3] = format.to_string("{}", rewritten[index], allocator = allocator) if rule_is_rewritable(rule) else "-"
+		}
+		rows[index] = rows_storage[index][:column_count]
+	}
+
+	rows_storage[MODERNIZE_RULE_COUNT][0] = "total"
+	rows_storage[MODERNIZE_RULE_COUNT][1] = format.to_string("{} files", files_scanned, allocator = allocator)
+	rows_storage[MODERNIZE_RULE_COUNT][2] = format.to_string("{}", total_findings, allocator = allocator)
+	if write_mode {
+		rows_storage[MODERNIZE_RULE_COUNT][3] = format.to_string("{} ({} files)", total_rewritten, files_modified, allocator = allocator)
+	}
+	rows[MODERNIZE_RULE_COUNT] = rows_storage[MODERNIZE_RULE_COUNT][:column_count]
+
+	border_kind := style.Border_Kind.Rounded if capabilities.terminal else style.Border_Kind.None
+	builder := strings.builder_make(256, allocator)
+	_ = widgets.table(
+		widgets.Table{
+			columns = columns[:column_count],
+			rows    = rows[:],
+			border  = border_kind,
+		},
+		widgets.THEME,
+		capabilities,
+		strings.builder_to_writer(&builder),
+	)
+	_ = strings.builder_write_byte(&builder, '\n')
+	_ = os.write_standard_output(strings.to_string(&builder))
+}
+
+// Entry point for `formulatool modernize [--write] [--only <rule>] [--summary] [paths...]`.
+command_modernize :: proc(
+	arena:        ^memory.Growing_Arena,
+	repo_root:    string,
+	paths:        []string,
+	write:        bool,
+	only:         Modernize_Rule_Choice,
+	summary:      bool,
+	capabilities: style.Capabilities,
+) -> int {
+	outer_allocator := memory.growing_arena_allocator(arena)
+	filter := rule_filter_from_choice(only)
+
+	files, collect_ok := collect_target_files(repo_root, paths, outer_allocator)
+	if !collect_ok do return 1
+
+	counts: [MODERNIZE_RULE_COUNT]int
+	rewritten_counts: [MODERNIZE_RULE_COUNT]int
+	files_modified := 0
+	total_findings := 0
+
+	// Use a dedicated per-file scratch arena so scanning large trees keeps memory bounded.
+	file_arena := memory.growing_arena_make(os.heap_allocator(), 256 * 1024)
+	defer memory.growing_arena_destroy(&file_arena)
+
+	for file_path in files {
+		mark := memory.growing_arena_mark(&file_arena)
+		file_allocator := memory.growing_arena_allocator(&file_arena)
+
+		raw_bytes, read_err := os.read_entire_file(file_path, file_allocator)
+		if read_err != .None {
+			format.eprintln("formulatool: modernize: cannot read {}: {}", file_path, read_err)
+			memory.growing_arena_reset(&file_arena, mark)
+			return 1
+		}
+		source := transmute(string)raw_bytes
+		if len(source) == 0 {
+			memory.growing_arena_reset(&file_arena, mark)
+			continue
+		}
+
+		analysis := analyze_source(file_path, source, filter, file_allocator)
+		if !analysis.ok {
+			format.eprintln("formulatool: modernize: skipped {}:{}: {}", file_path, analysis.parse_line, analysis.parse_error)
+			memory.growing_arena_reset(&file_arena, mark)
+			continue
+		}
+
+		file_wrote := false
+		if write && len(analysis.edits) > 0 {
+			rewritten, applied_count, apply_ok := apply_edits(source, analysis.edits, file_allocator)
+			if !apply_ok {
+				_ = os.write_standard_error("formulatool: modernize: out of memory while applying edits\n")
+				memory.growing_arena_reset(&file_arena, mark)
+				return 1
+			}
+			if applied_count > 0 && rewritten != source {
+				write_err := os.write_entire_file(file_path, transmute([]u8)rewritten)
+				if write_err != .None {
+					format.eprintln("formulatool: modernize: cannot write {}: {}", file_path, write_err)
+					memory.growing_arena_reset(&file_arena, mark)
+					return 1
+				}
+				file_wrote = true
+				files_modified += 1
+			}
+		}
+
+		for finding in analysis.findings {
+			rule_index := int(finding.rule)
+			counts[rule_index] += 1
+			total_findings += 1
+			if file_wrote && finding.rewritable {
+				rewritten_counts[rule_index] += 1
+			}
+			if !summary {
+				tag := rule_name(finding.rule)
+				if write && finding.rewritable && file_wrote {
+					format.println("{}:{}: [{}] rewrote: {}", finding.file, finding.line, tag, finding.message)
+				} else {
+					format.println("{}:{}: [{}] {}", finding.file, finding.line, tag, finding.message)
+				}
+			}
+		}
+
+		memory.growing_arena_reset(&file_arena, mark)
+	}
+
+	if summary {
+		render_summary_table(counts, rewritten_counts, len(files), files_modified, write, capabilities, outer_allocator)
+	} else {
+		format.println(
+			"modernize summary: {} files scanned, {} findings (or-block={}, switch-expr={}, defer-on-error={}, contextless={})",
+			len(files),
+			total_findings,
+			counts[int(Modernize_Rule.Or_Block)],
+			counts[int(Modernize_Rule.Switch_Expr)],
+			counts[int(Modernize_Rule.Defer_On_Error)],
+			counts[int(Modernize_Rule.Contextless)],
+		)
+		if write {
+			total_rewritten := rewritten_counts[int(Modernize_Rule.Or_Block)] + rewritten_counts[int(Modernize_Rule.Switch_Expr)]
+			format.println("modernize write: {} rewrites applied across {} files", total_rewritten, files_modified)
+		}
+	}
+
+	return 0
+}
