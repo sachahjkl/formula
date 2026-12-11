@@ -205,15 +205,14 @@ Pure `#run` is the default. What pure compile-time code can read:
 
 What pure compile-time code cannot read: a clock, the environment, a path of the host that is not an input, the network, a foreign procedure, a raw system call, a random source (a seed in the options gives a generator of the base library), the count of threads, the order of the work. Attempting a foreign call or raw `syscall` without `--impure` stops the compile with a diagnostic stating `--impure` is required.
 
-### Opt-in `--impure` native `#run`
+### Opt-in `--impure` build programs
 
-Passing `--impure` (for example `formula build --impure examples/visualiser`) opts out of the pure sandbox for interactive host tooling such as a live compilation visualiser:
+Passing `--impure` (for example `formula build --impure examples/visualiser`) opts out of the pure sandbox for interactive host tooling such as a live compilation visualiser (`src/commands/build.fm`, "Build-script mode"):
 
-- **Native x86-64 execution with strict W^X.** Formula compiles the `#run` call graph with its own x86-64 backend into host memory (`mmap` RW -> relocate/bind -> `mprotect` RX on Linux; `VirtualAlloc` RW -> relocate/bind -> `VirtualProtect` RX on Windows) and unmaps it when the `#run` returns.
-- **Live `base:compiler` bridge.** `IR_HOST` calls (`workspace_create`, `workspace_begin`, `message_next`, `declaration_*`, `procedure_*`, `code_add`, `output_*`) invoke the live compiler in-process through a single native host trampoline that respects the host C ABI (`System V` on Linux, `Win64` on Windows) and preserves Formula's `r15` context register.
-- **Dynamic host bindings.** On Windows, `#foreign _` procedures bind via `LoadLibraryA` + `GetProcAddress` (`kernel32.dll`, `user32.dll`, `gdi32.dll`, etc.) with 14-byte `jmp [rip+0]` stubs, and `proc "win64"` callbacks execute natively. On Linux, raw `syscall` instructions execute natively and `std:sys/linux`'s `linux_slots` table is bound automatically to the host's Linux syscall shims.
+- **A build program becomes a program of the host.** When the root module has top-level `#run` statements and no `main`, the compiler writes an entry that runs those statements in their order, builds an executable for the host with it, runs that executable, deletes it, and exits with its code. The statements do not run in the interpreter then (`run_top_level_runs_in_list`), so they can call foreign procedures and make system calls.
 - **Host OS identification.** `compiler.HOST_OS` is `Host_Os.Unknown` in pure mode (preserving byte-for-byte host independence) and `.Linux` or `.Windows` under `--impure`.
 - **Modus recipes never pass `--impure`.** Pure reproducible builds remain the uncompromised default.
+- **Not built:** a native `#run` in the compiler process (machine code mapped writable, then executable, with the procedures of `base:compiler` bound to the live compiler). Until 2026-12-11 this section described it as built; `src/` has no such code. The interpreter of the IR ([../infrastructure/one_ir.md](../infrastructure/one_ir.md), "Step 5") runs the same IR that such a mode would compile.
 
 What it can write: only the outputs that `output_place` names, in the folder of the outputs, and the messages of the log. A recipe of modus takes the outputs as a tree.
 
