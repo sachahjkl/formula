@@ -472,60 +472,64 @@ dce_visit_stmt :: proc(walk: ^Dce_Walk, fi: checker.File_Id, node: u32) #no_boun
 	}
 }
 
-// Marks each procedure that `value`, a value of `#run` of type `type_id`, holds: the writer of its data and the lowering
-// point to them (`write_comptime_value_into`, src/codegen/state.fm; `lower_comptime_value_into`, src/ir/lower_expr.fm), so this
-// walk follows the same types. A procedure that only such a value named was never emitted, and the writer stopped on an
-// internal error.
-dce_mark_value_procedures :: proc(p: ^checker.Program, reachable: []bool, queue: []u32, qtail: ^u32, holds: []u8, type_id: checker.Type_Id, value: checker.Comptime_Value) {
-	if !dce_type_holds_procedure(p, holds, type_id) do return
-	t := p.types[checker.type_unwrap_distinct(p, checker.type_default_concrete(p, type_id))]
-	#partial switch t.kind {
-	case .Proc:
-		if value.int_val > 0 && u64(value.int_val) < u64(p.symbol_count) do dce_mark_sym(p, reachable, queue, qtail, checker.resolve_symbol_alias(p, u32(value.int_val)))
-	case .Slice, .Array, .Simd:
-		if value.kind != .Aggregate do return
-		count := value.elem_count
-		if t.kind != .Slice && t.array_length < count do count = t.array_length
-		for index in u32(0) ..< count do dce_mark_value_procedures(p, reachable, queue, qtail, holds, t.element_type, p.comptime_values[value.first_elem + index])
-	case .Struct:
-		if value.kind != .Aggregate do return
-		for index in u32(0) ..< min(t.field_count, value.elem_count) {
-			dce_mark_value_procedures(p, reachable, queue, qtail, holds, p.fields[t.first_field + index].type_id, p.comptime_values[value.first_elem + index])
+// Iteratively marks every procedure and global symbol reachable from `value` via `Constant_Object` relocations
+// (zero recursion; terminates on cyclic constant object graphs using `visited_objects`).
+dce_mark_value_procedures :: proc(p: ^checker.Program, reachable: []bool, queue: []u32, qtail: ^u32, visited_objects: []u8, type_id: checker.Type_Id, value: checker.Comptime_Value) {
+	if value.kind == .Int {
+		if type_id != checker.TYPE_INVALID && p.types[checker.type_unwrap_distinct(p, checker.type_default_concrete(p, type_id))].kind == .Proc {
+			if value.int_val > 0 && u64(value.int_val) < u64(p.symbol_count) {
+				dce_mark_sym(p, reachable, queue, qtail, checker.resolve_symbol_alias(p, u32(value.int_val)))
+			}
 		}
-	case .Union:
-		if value.kind != .Aggregate || value.int_val <= 0 || value.elem_count == 0 do return
-		// The interpreter counts the variants of each union from 1 (`write_comptime_value_into`).
-		variant := u32(value.int_val) - 1
-		if variant < t.field_count do dce_mark_value_procedures(p, reachable, queue, qtail, holds, p.fields[t.first_field + variant].type_id, p.comptime_values[value.first_elem])
+		return
 	}
-}
-
-// Whether a value of `type_id` can hold a procedure that `write_comptime_value_into` points to: a procedure, or an array, a
-// slice, a struct or a union of one. `holds` keeps the answer of each type (0 not asked, 1 in progress, 2 no, 3 yes), so
-// a table of numbers costs no walk of its elements, and a type in progress, which holds itself through a slice, adds
-// nothing on that path.
-dce_type_holds_procedure :: proc(p: ^checker.Program, holds: []u8, type_id: checker.Type_Id) -> bool {
-	current := checker.type_unwrap_distinct(p, checker.type_default_concrete(p, type_id))
-	if current == checker.TYPE_INVALID || int(current) >= len(holds) do return false
-	if holds[current] != 0 do return holds[current] == 3
-	holds[current] = 1
-	t := p.types[current]
-	found := false
-	#partial switch t.kind {
-	case .Proc:
-		found = true
-	case .Slice, .Array, .Simd:
-		found = dce_type_holds_procedure(p, holds, t.element_type)
-	case .Struct, .Union:
-		for index in u32(0) ..< t.field_count {
-			if dce_type_holds_procedure(p, holds, p.fields[t.first_field + index].type_id) {
-				found = true
-				break
+	if value.kind != .Object || value.object_id == 0 || value.object_id >= p.constant_object_count do return
+	if int(value.object_id) < len(visited_objects) && visited_objects[value.object_id] != 0 do return
+	if p.constant_objects[value.object_id].reloc_count == 0 {
+		if int(value.object_id) < len(visited_objects) do visited_objects[value.object_id] = 1
+		return
+	}
+	work_inline: [64]u32
+	work := work_inline[:]
+	w_head := 0
+	w_tail := 1
+	work[0] = value.object_id
+	if int(value.object_id) < len(visited_objects) do visited_objects[value.object_id] = 1
+	for w_head < w_tail {
+		oid := work[w_head]
+		w_head += 1
+		obj := &p.constant_objects[oid]
+		for ri in u32(0) ..< obj.reloc_count {
+			rel := obj.relocs[ri]
+			switch rel.kind {
+			case .Procedure:
+				if rel.target > 0 && rel.target < p.symbol_count {
+					dce_mark_sym(p, reachable, queue, qtail, checker.resolve_symbol_alias(p, rel.target))
+				}
+			case .Global:
+				if rel.target > 0 && rel.target < p.symbol_count {
+					dce_mark_sym(p, reachable, queue, qtail, rel.target)
+				}
+			case .Object:
+				if rel.target == 0 || rel.target >= p.constant_object_count do continue
+				if int(rel.target) < len(visited_objects) && visited_objects[rel.target] != 0 do continue
+				if int(rel.target) < len(visited_objects) do visited_objects[rel.target] = 1
+				if p.constant_objects[rel.target].reloc_count == 0 do continue
+				if w_tail >= len(work) {
+					nc := len(work) * 2
+					raw, ok := memory.arena_allocate_bytes_uninitialized(p.arena, nc * size_of(u32), align_of(u32))
+					if !ok do return
+					grown := ([^]u32)(raw_data(raw))[:nc]
+					for wi in w_head ..< w_tail do grown[wi - w_head] = work[wi]
+					w_tail -= w_head
+					w_head = 0
+					work = grown
+				}
+				work[w_tail] = rel.target
+				w_tail += 1
 			}
 		}
 	}
-	holds[current] = 3 if found else 2
-	return found
 }
 
 // Marks the procedures of the values of `#run` whose owner is `owner` (`checker.run_value_record`): `chains` links the
@@ -638,7 +642,7 @@ compute_reachable_procs :: proc(cg: ^backend.Codegen, roots: []u32, reachable: [
 	// The values of `#run` that a body, a note or an initializer holds, and the procedures that they hold
 	// (`checker.run_value_record`). Made only when the program has such a value: the walk of the bodies does not look for
 	// them, as each test in it costs millions of instructions in a debug build of `src/driver`.
-	holds, holds_ok := memory.arena_allocate_bytes(cg.arena, int(p.type_count), 1)
+	holds, holds_ok := memory.arena_allocate_bytes(cg.arena, int(max(p.constant_object_count, 1)), 1)
 	if !holds_ok {
 		for sid := u32(1); sid < p.symbol_count; sid += 1 {
 			reachable[sid] = true

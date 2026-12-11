@@ -157,6 +157,8 @@ Codegen :: struct {
 	// with open addressing, half full at most.
 	rodata_check_places:      []Rodata_Check_Place,
 	rodata_check_place_count: u32,
+	// Cached `.rodata` offsets of emitted `Program.constant_objects` (0xFFFFFFFF = not yet emitted).
+	constant_object_ro_off:   []u32,
 	// Per-procedure out-of-line cold bounds-check stubs (flushed right after epilogue `ret`).
 	bounds_stubs:      []amd64.Cold_Bounds_Stub,
 	bounds_stub_count: u32,
@@ -297,7 +299,7 @@ static_emit_ptr_reloc :: proc(cg: ^Codegen, relocs: ^Data_Reloc_List, base_off: 
 		data_reloc_push(relocs, Data_Reloc{offset = base_off, target = target, target_kind = kind})
 		return
 	}
-	if kind == .Rodata || kind == .Procedure do add_rodata_patch(cg, .Absolute_64, kind, base_off, target)
+	if kind == .Rodata || kind == .Procedure || kind == .Data do add_rodata_patch(cg, .Absolute_64, kind, base_off, target)
 }
 
 static_copy_bytes :: proc(cg: ^Codegen, dst: []u8, relocs: ^Data_Reloc_List, base_off: u32, src: []u8) {
@@ -313,11 +315,125 @@ static_copy_bytes :: proc(cg: ^Codegen, dst: []u8, relocs: ^Data_Reloc_List, bas
 	}
 }
 
+// Ensures `Program.constant_objects[obj_id]` (and every transitively referenced object) is emitted in `cg.rodata`
+// iteratively (zero recursion; deduplicates shared DAG nodes and terminates on cycles).
+rodata_ensure_constant_object :: proc(cg: ^Codegen, obj_id: u32) -> u32 {
+	p := cg.program
+	if obj_id == 0 || obj_id >= p.constant_object_count do return 0
+	if len(cg.constant_object_ro_off) < int(p.constant_object_count) {
+		raw, ok := memory.arena_allocate_bytes_uninitialized(cg.arena, int(p.constant_object_count) * size_of(u32), align_of(u32))
+		if !ok {
+			cg.failed = true
+			return 0
+		}
+		grown := ([^]u32)(raw_data(raw))[:p.constant_object_count]
+		for i in 0 ..< len(cg.constant_object_ro_off) do grown[i] = cg.constant_object_ro_off[i]
+		for i in len(cg.constant_object_ro_off) ..< int(p.constant_object_count) do grown[i] = 0xFFFFFFFF
+		cg.constant_object_ro_off = grown
+	}
+	if cg.constant_object_ro_off[obj_id] != 0xFFFFFFFF do return cg.constant_object_ro_off[obj_id]
+
+	queue_inline: [64]u32
+	queue := queue_inline[:]
+	q_head := 0
+	q_tail := 0
+
+	reserve_one :: proc(cg: ^Codegen, id: u32, queue: ^[]u32, q_tail: ^int) -> u32 {
+		if cg.constant_object_ro_off[id] != 0xFFFFFFFF do return cg.constant_object_ro_off[id]
+		obj := &cg.program.constant_objects[id]
+		al := obj.align if obj.align >= 1 else u32(1)
+		for (cg.rodata.length % al) != 0 do encoder.emit_u8(&cg.rodata, 0)
+		off := cg.rodata.length
+		if len(obj.bytes) > 0 {
+			encoder.buffer_append_zeros(&cg.rodata, u32(len(obj.bytes)))
+			_ = memory.bytes_copy(cg.rodata.data[off : off + u32(len(obj.bytes))], obj.bytes)
+		}
+		cg.constant_object_ro_off[id] = off
+		if obj.reloc_count > 0 {
+			if q_tail^ >= len(queue^) {
+				nc := len(queue^) * 2
+				raw, ok := memory.arena_allocate_bytes_uninitialized(cg.arena, nc * size_of(u32), align_of(u32))
+				if !ok {
+					cg.failed = true
+					return off
+				}
+				grown := ([^]u32)(raw_data(raw))[:nc]
+				for qi in 0 ..< q_tail^ do grown[qi] = (queue^)[qi]
+				queue^ = grown
+			}
+			(queue^)[q_tail^] = id
+			q_tail^ += 1
+		}
+		return off
+	}
+
+	root_off := reserve_one(cg, obj_id, &queue, &q_tail)
+	for q_head < q_tail {
+		cur_id := queue[q_head]
+		q_head += 1
+		cur_off := cg.constant_object_ro_off[cur_id]
+		obj := &p.constant_objects[cur_id]
+		for ri in u32(0) ..< obj.reloc_count {
+			rel := obj.relocs[ri]
+			switch rel.kind {
+			case .Object:
+				if rel.target > 0 && rel.target < p.constant_object_count {
+					t_off := reserve_one(cg, rel.target, &queue, &q_tail)
+					add_rodata_patch(cg, .Absolute_64, .Rodata, cur_off + rel.offset, t_off + rel.addend)
+				}
+			case .Procedure:
+				if rel.target > 0 && rel.target < p.symbol_count {
+					psym := checker.resolve_symbol_alias(p, rel.target)
+					if p.symbols[psym].kind == .Proc {
+						add_rodata_patch(cg, .Absolute_64, .Procedure, cur_off + rel.offset, psym)
+					}
+				}
+			case .Global:
+				if rel.target > 0 && rel.target < p.symbol_count && p.symbols[rel.target].kind == .Global {
+					add_rodata_patch(cg, .Absolute_64, .Data, cur_off + rel.offset, p.symbols[rel.target].global_offset + rel.addend)
+				}
+			}
+		}
+	}
+	return root_off
+}
+
 // Writes a compile-time `Comptime_Value` into pre-allocated `.rodata` (when `relocs == nil`) or `.data` (`dst`) at `base_off`.
 write_comptime_value_into :: proc(cg: ^Codegen, dst: []u8, relocs: ^Data_Reloc_List, tid: checker.Type_Id, cv: checker.Comptime_Value, base_off: u32) {
 	p := cg.program
 	cur := checker.type_unwrap_distinct(p, checker.type_default_concrete(p, tid))
 	t := p.types[cur]
+	if cv.kind == .Object && cv.object_id > 0 && cv.object_id < p.constant_object_count {
+		obj := &p.constant_objects[cv.object_id]
+		src_end := min(cv.byte_offset + t.size, u32(len(obj.bytes)))
+		if src_end > cv.byte_offset {
+			static_copy_bytes(cg, dst, relocs, base_off, obj.bytes[cv.byte_offset:src_end])
+		}
+		for ri in u32(0) ..< obj.reloc_count {
+			rel := obj.relocs[ri]
+			if rel.offset < cv.byte_offset || rel.offset >= src_end do continue
+			place := base_off + (rel.offset - cv.byte_offset)
+			switch rel.kind {
+			case .Object:
+				if rel.target > 0 && rel.target < p.constant_object_count {
+					t_off := rodata_ensure_constant_object(cg, rel.target)
+					static_emit_ptr_reloc(cg, relocs, place, .Rodata, t_off + rel.addend)
+				}
+			case .Procedure:
+				if rel.target > 0 && rel.target < p.symbol_count {
+					psym := checker.resolve_symbol_alias(p, rel.target)
+					if p.symbols[psym].kind == .Proc {
+						static_emit_ptr_reloc(cg, relocs, place, .Procedure, psym)
+					}
+				}
+			case .Global:
+				if rel.target > 0 && rel.target < p.symbol_count && p.symbols[rel.target].kind == .Global {
+					static_emit_ptr_reloc(cg, relocs, place, .Data, p.symbols[rel.target].global_offset + rel.addend)
+				}
+			}
+		}
+		return
+	}
 	if t.kind == .String || t.kind == .Untyped_String {
 		if len(cv.str_val) > 0 {
 			str_off := rodata_add_string(cg, cv.str_val)
@@ -335,8 +451,7 @@ write_comptime_value_into :: proc(cg: ^Codegen, dst: []u8, relocs: ^Data_Reloc_L
 	}
 	if t.kind == .Proc {
 		if cv.int_val > 0 && u64(cv.int_val) < u64(p.symbol_count) {
-			psym := u32(cv.int_val)
-			if p.symbols[psym].alias_target != 0 do psym = p.symbols[psym].alias_target
+			psym := checker.resolve_symbol_alias(p, u32(cv.int_val))
 			if p.symbols[psym].kind == .Proc {
 				static_emit_ptr_reloc(cg, relocs, base_off, .Procedure, psym)
 			}
@@ -353,16 +468,6 @@ write_comptime_value_into :: proc(cg: ^Codegen, dst: []u8, relocs: ^Data_Reloc_L
 			static_emit_ptr_reloc(cg, relocs, base_off, .Rodata, s_off)
 			elem_count := u64(len(cv.str_val)) / u64(elem_size) if elem_size > 1 else u64(len(cv.str_val))
 			static_patch_scalar(cg, dst, relocs, base_off + 8, 8, elem_count)
-		} else if cv.kind == .Aggregate && cv.elem_count > 0 {
-			for (cg.rodata.length % elem_align) != 0 do encoder.emit_u8(&cg.rodata, 0)
-			elems_off := cg.rodata.length
-			encoder.buffer_append_zeros(&cg.rodata, cv.elem_count * elem_size)
-			static_emit_ptr_reloc(cg, relocs, base_off, .Rodata, elems_off)
-			static_patch_scalar(cg, dst, relocs, base_off + 8, 8, u64(cv.elem_count))
-			for i in u32(0) ..< cv.elem_count {
-				el := p.comptime_values[cv.first_elem + i]
-				write_comptime_value_into(cg, nil, nil, t.element_type, el, elems_off + i * elem_size)
-			}
 		}
 		return
 	}
@@ -379,48 +484,10 @@ write_comptime_value_into :: proc(cg: ^Codegen, dst: []u8, relocs: ^Data_Reloc_L
 		static_patch_scalar(cg, dst, relocs, base_off, t.size, u64(cv.int_val), cv.int_hi)
 		return
 	}
-	if t.kind == .Array || t.kind == .Simd {
-		if (cv.kind == .Bytes || cv.kind == .String) && len(cv.str_val) > 0 {
-			n := len(cv.str_val)
-			if u32(n) > t.size do n = int(t.size)
-			static_copy_bytes(cg, dst, relocs, base_off, (transmute([]u8)cv.str_val)[:n])
-			return
-		}
-		elem_size := p.types[t.element_type].size
-		for i in 0 ..< t.array_length {
-			el := checker.Comptime_Value{}
-			if cv.kind == .Aggregate && i < cv.elem_count {
-				el = p.comptime_values[cv.first_elem + i]
-			}
-			write_comptime_value_into(cg, dst, relocs, t.element_type, el, base_off + i * elem_size)
-		}
-		return
-	}
-	if t.kind == .Struct {
-		for i in 0 ..< t.field_count {
-			fld := p.fields[t.first_field + i]
-			el := checker.Comptime_Value{}
-			if cv.kind == .Aggregate && i < cv.elem_count {
-				el = p.comptime_values[cv.first_elem + i]
-			}
-			write_comptime_value_into(cg, dst, relocs, fld.type_id, el, base_off + fld.offset)
-		}
-		return
-	}
-	if t.kind == .Union {
-		// The interpreter counts the variants of each union from 1, with 0 for nil (`checker.comptime_coerce`); the tag of the
-		// layout counts those of a `#no_nil` union from 0 (`union_variant_tag`). Until 2026-12-10 this took the count of
-		// a `#no_nil` union for its variant and its tag, so `G := #run make(0)` held the next variant.
-		if cv.kind == .Aggregate && cv.int_val > 0 {
-			vi := u32(cv.int_val) - 1
-			if vi < t.field_count && cv.elem_count > 0 {
-				vtid := p.fields[t.first_field + vi].type_id
-				write_comptime_value_into(cg, dst, relocs, vtid, p.comptime_values[cv.first_elem], base_off)
-				if t.tag_size > 0 {
-					static_patch_scalar(cg, dst, relocs, base_off + t.tag_offset, t.tag_size, u64(checker.union_variant_tag(p, cur, vi)))
-				}
-			}
-		}
+	if (t.kind == .Array || t.kind == .Simd) && (cv.kind == .Bytes || cv.kind == .String) && len(cv.str_val) > 0 {
+		n := len(cv.str_val)
+		if u32(n) > t.size do n = int(t.size)
+		static_copy_bytes(cg, dst, relocs, base_off, (transmute([]u8)cv.str_val)[:n])
 		return
 	}
 }
