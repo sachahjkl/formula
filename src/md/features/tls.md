@@ -17,6 +17,7 @@ A Formula program must connect to public HTTPS servers (Let's Encrypt, GitHub, C
    - `std:crypto/rsa`: big-integer Montgomery modular exponentiation up to 4096-bit moduli, RSASSA-PSS (SHA-256/384/512), and RSASSA-PKCS1-v1_5 (SHA-256/384/512) verification.
    - `std:crypto/ed25519` and `std:crypto/x25519`: Ed25519 signatures and X25519 key exchange.
 2. **Protocol & X.509 core (`library/net/tls/tls.fm`, `x509.fm`)**: freestanding, zero OS imports, usable in `#run`, Linux, Windows, UEFI, and Modus.
+   - Protocol versions: TLS 1.3 (RFC 8446, preferred) and TLS 1.2 (RFC 5246) with AEAD ECDHE suites (`TLS_ECDHE_{ECDSA,RSA}_WITH_{AES_128_GCM_SHA256,AES_256_GCM_SHA384,CHACHA20_POLY1305_SHA256}`), Extended Master Secret (RFC 7627), Renegotiation Info (RFC 5746), and RFC 8446 Section 4.1.3 downgrade protection.
    - Handshake reassembly buffer is 64 KiB (`HANDSHAKE_BUFFER_CAPACITY :: 65536`) so multi-certificate chains (4-16 KiB+) never overflow.
    - Cipher suites: `Tls_Aes_128_Gcm_Sha256` (0x1301), `Tls_Aes_256_Gcm_Sha384` (0x1302), `Tls_Chacha20_Poly1305_Sha256` (0x1303).
    - Key exchange: `X25519` (0x001D) and `Secp256r1` (0x0017), including RFC 8446 `HelloRetryRequest` with `Message_Hash` transcript replacement and `cookie` echoing.
@@ -29,11 +30,12 @@ A Formula program must connect to public HTTPS servers (Let's Encrypt, GitHub, C
    - Linux (`trust_store_linux.fm`): probes `SSL_CERT_FILE`, `NIX_SSL_CERT_FILE`, standard distro bundles (`/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-bundle.crt`, `/etc/ssl/ca-bundle.pem`, `/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem`, `/etc/ssl/cert.pem`), and falls back to `SSL_CERT_DIR` / `/etc/ssl/certs`.
    - Windows (`trust_store_windows.fm`): dynamically loads `crypt32.dll` via `std:sys/dynlib` and enumerates the `"ROOT"` system store (`CertOpenSystemStoreA`, `CertEnumCertificatesInStore`, `CertFreeCertificateContext`, `CertCloseStore`), reading raw DER certificates directly. Dynamic loading avoids adding a static import requirement on `crypt32.dll`.
    - Other (`trust_store_other.fm`): returns `.Unsupported_Platform`; freestanding callers pass explicit PEM or DER roots.
-4. **Socket transport (`transport.fm`)**:
-   - `tls_connect` accepts an optional `trust_store: ^Trust_Store` and `verify_peer: bool`, automatically supplying the current Unix timestamp from `std:temporal`.
+4. **Socket transport & opt-in OpenSSL backend (`transport.fm`, `openssl_{linux,windows,other}.fm`)**:
+   - `Tls_Backend :: enum u8 { Native, OpenSSL }` lets callers stay on pure-Formula TLS 1.3/1.2 by default (`.Native`) or opt into system OpenSSL (`.OpenSSL`, dynamically loaded via `std:sys/dynlib` with zero C link dependencies, supporting both OS CA stores and custom `Trust_Store` roots).
+   - `tls_connect` and `tls_connect_verified` accept an optional `trust_store: ^Trust_Store` and `backend: Tls_Backend`, automatically supplying the current Unix timestamp from `std:temporal`.
 
 ## Refused Alternatives
 
-- **Linking or `dlopen`ing OpenSSL inside `std:net/tls`**: breaks freestanding / Modus / zero-dependency guarantees and forces a runtime OpenSSL dependency on every Formula binary.
+- **Linking OpenSSL statically or requiring it by default in `std:net/tls`**: breaks freestanding / Modus / zero-dependency guarantees. Keeping `.Native` as the default and isolating `.OpenSSL` behind `std:sys/dynlib` in platform-suffixed files preserves zero C link dependencies while giving callers an audited system option when desired.
 - **Keeping a fixed 8-entry SAN array as the sole match source**: public CDN certificates (Cloudflare, Fastly, GitHub) routinely carry dozens of SANs; scanning `san_ext_der` directly has zero cap and zero allocation.
 - **Adding `crypt32.dll` to static Windows PE imports**: dynamic loading via `std:sys/dynlib` keeps `windows-exports` unchanged and only loads `crypt32.dll` when a program calls `trust_store_load_system`.
