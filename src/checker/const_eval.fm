@@ -3062,44 +3062,65 @@ const_aggregate_settle :: proc(p: ^Program, sym_id: u32) {
 }
 // Reports whether `node` is an untyped numeric constant expression whose value can be folded in full
 // f64 precision before a single rounding to f32/f64 (no explicit concrete float/int casts or typed consts).
+// Uses an explicit stack so arbitrarily deep float chains never overflow the thread stack, checking the
+// right operand first to reject non-constant chains early.
 is_untyped_const_numeric_expr :: proc(p: ^Program, file_index: File_Id, node: u32) -> bool {
 	if node == parser.NO_NODE do return false
 	f := &p.files[file_index]
-	n := f.ast.nodes[node]
-	if n.kind == .Expr_Int || n.kind == .Expr_Float do return true
-	if n.kind == .Expr_Unary {
-		tk := f.ast.tokens[n.token].kind
-		if tk == .Plus || tk == .Minus do return is_untyped_const_numeric_expr(p, file_index, n.a)
-		return false
-	}
-	if n.kind == .Expr_Binary {
-		tk := f.ast.tokens[n.token].kind
-		if tk == .Plus || tk == .Minus || tk == .Star || tk == .Slash {
-			return is_untyped_const_numeric_expr(p, file_index, n.a) && is_untyped_const_numeric_expr(p, file_index, n.b)
-		}
-		return false
-	}
-	if n.kind == .Expr_Ident {
-		sym := f.node_symbols[node]
-		if sym > 0 && sym < COMPTIME_SYMBOL_BASE {
-			s := p.symbols[sym]
-			if s.kind == .Const && s.const_evaluated && !s.const_is_string && !s.const_is_array {
-				return s.type_id == TYPE_UNTYPED_INT || s.type_id == TYPE_UNTYPED_FLOAT
+	inline_buf: [64]u32 = ---
+	stack := collections.stack_make(inline_buf[:], memory.arena_allocator(p.arena))
+	defer collections.stack_release(&stack)
+	cur := node
+	for {
+		if cur == parser.NO_NODE do return false
+		n := &f.ast.nodes[cur]
+		#partial switch n.kind {
+		case .Expr_Int, .Expr_Float:
+			if stack.count == 0 do return true
+			stack.count -= 1
+			cur = stack.items[stack.count]
+			continue
+		case .Expr_Unary:
+			tk := f.ast.tokens[n.token].kind
+			if tk != .Plus && tk != .Minus do return false
+			cur = n.a
+			continue
+		case .Expr_Binary:
+			tk := f.ast.tokens[n.token].kind
+			if tk != .Plus && tk != .Minus && tk != .Star && tk != .Slash do return false
+			if !collections.stack_push(&stack, n.a) do return false
+			cur = n.b
+			continue
+		case .Expr_Ident:
+			sym := f.node_symbols[cur]
+			if sym > 0 && sym < COMPTIME_SYMBOL_BASE {
+				s := p.symbols[sym]
+				if s.kind == .Const && s.const_evaluated && !s.const_is_string && !s.const_is_array && (s.type_id == TYPE_UNTYPED_INT || s.type_id == TYPE_UNTYPED_FLOAT) {
+					if stack.count == 0 do return true
+					stack.count -= 1
+					cur = stack.items[stack.count]
+					continue
+				}
 			}
-		}
-		return false
-	}
-	if n.kind == .Expr_Selector && n.a != parser.NO_NODE && f.ast.nodes[n.a].kind == .Expr_Ident && f.node_types[n.a] == TYPE_INVALID {
-		sym := f.node_symbols[node]
-		if sym > 0 && sym < p.symbol_count {
-			s := p.symbols[sym]
-			if s.kind == .Const && s.const_evaluated && !s.const_is_string && !s.const_is_array {
-				return s.type_id == TYPE_UNTYPED_INT || s.type_id == TYPE_UNTYPED_FLOAT
+			return false
+		case .Expr_Selector:
+			if n.a != parser.NO_NODE && f.ast.nodes[n.a].kind == .Expr_Ident && f.node_types[n.a] == TYPE_INVALID {
+				sym := f.node_symbols[cur]
+				if sym > 0 && sym < p.symbol_count {
+					s := p.symbols[sym]
+					if s.kind == .Const && s.const_evaluated && !s.const_is_string && !s.const_is_array && (s.type_id == TYPE_UNTYPED_INT || s.type_id == TYPE_UNTYPED_FLOAT) {
+						if stack.count == 0 do return true
+						stack.count -= 1
+						cur = stack.items[stack.count]
+						continue
+					}
+				}
 			}
+			return false
+		case:
+			return false
 		}
-		return false
 	}
-	return false
 }
 
 // Checks the names of the value of the module-level constant `owner`, out of its `#run` and `#code` parts: each imported
@@ -3459,7 +3480,10 @@ eval_const_float :: proc(p: ^Program, file_index: File_Id, node: u32) -> (value:
 		return f64(0), false
 	}
 	if n.kind == .Expr_Unary {
+		if p.constant_depth >= CHECK_RECURSION_DEPTH do return eval_const_float_chain(p, file_index, node)
+		p.constant_depth += 1
 		v, fok := eval_const_float(p, file_index, n.a)
+		p.constant_depth -= 1
 		if !fok do return f64(0), false
 		tk := f.ast.tokens[n.token].kind
 		if tk == .Minus do return -v, true
@@ -3487,26 +3511,109 @@ eval_const_float :: proc(p: ^Program, file_index: File_Id, node: u32) -> (value:
 			if iok do return f64(iv), true
 			return f64(0), false
 		}
-		lv, lok := eval_const_float(p, file_index, n.a)
+		if tk != .Plus && tk != .Minus && tk != .Star && tk != .Slash do return f64(0), false
+		if p.constant_depth >= CHECK_RECURSION_DEPTH do return eval_const_float_chain(p, file_index, node)
+		p.constant_depth += 1
 		rv, rok := eval_const_float(p, file_index, n.b)
-		if !lok || !rok do return f64(0), false
-		if tk == .Plus do return lv + rv, true
-		if tk == .Minus do return lv - rv, true
-		if tk == .Star do return lv * rv, true
-		if tk == .Slash {
-			// A float constant follows IEEE, as `INF_F64 :: f64(1e308) * f64(10.0)` of std:math does: `1.0 / 0.0` is the
-			// infinity, `0.0 / 0.0` a NaN, as the code and `#run` give. Until 2026-12-11 it had no value and no error,
-			// and the lowering stopped with an internal error at a use of a module constant of it. A division of two
-			// integer constants by zero is the error of integers, which their evaluation reports.
-			if rv == f64(0) {
-				_, integer_divisor := eval_const_int(p, file_index, n.b)
-				_, integer_dividend := eval_const_int(p, file_index, n.a)
-				if integer_divisor && integer_dividend do return f64(0), false
-			}
-			return lv / rv, true
+		if !rok {
+			p.constant_depth -= 1
+			return f64(0), false
 		}
+		lv, lok := eval_const_float(p, file_index, n.a)
+		p.constant_depth -= 1
+		if !lok do return f64(0), false
+		return eval_const_float_apply(p, file_index, node, tk, lv, rv)
 	}
 	return f64(0), false
+}
+
+@(private = "file")
+eval_const_float_apply :: proc(p: ^Program, file_index: File_Id, node: u32, tk: lexer.Token_Kind, lv: f64, rv: f64) -> (f64, bool) {
+	if tk == .Plus do return lv + rv, true
+	if tk == .Minus do return lv - rv, true
+	if tk == .Star do return lv * rv, true
+	if tk == .Slash {
+		if rv == f64(0) {
+			f := &p.files[file_index]
+			n := &f.ast.nodes[node]
+			_, integer_divisor := eval_const_int(p, file_index, n.b)
+			_, integer_dividend := eval_const_int(p, file_index, n.a)
+			if integer_divisor && integer_dividend do return f64(0), false
+		}
+		return lv / rv, true
+	}
+	return f64(0), false
+}
+
+@(private = "file")
+Float_Chain_Frame :: struct {
+	node:  u32,
+	right: f64,
+	state: u8, // 0 = unary operand, 1 = waiting for right, 2 = waiting for left
+}
+
+// Explicit-stack evaluator for arbitrarily deep constant float unary/binary chains past `CHECK_RECURSION_DEPTH`.
+@(private = "file")
+eval_const_float_chain :: proc(p: ^Program, file_index: File_Id, root: u32) -> (f64, bool) {
+	f := &p.files[file_index]
+	inline_buf: [64]Float_Chain_Frame = ---
+	stack := collections.stack_make(inline_buf[:], memory.arena_allocator(p.arena))
+	defer collections.stack_release(&stack)
+
+	cur := root
+	val := f64(0)
+	ok := false
+	for {
+		for {
+			if cur == parser.NO_NODE {
+				ok = false
+				break
+			}
+			n := &f.ast.nodes[cur]
+			if n.kind == .Expr_Unary {
+				tk := f.ast.tokens[n.token].kind
+				if tk != .Plus && tk != .Minus {
+					ok = false
+					break
+				}
+				if !collections.stack_push(&stack, Float_Chain_Frame{node = cur, state = 0}) do return f64(0), false
+				cur = n.a
+				continue
+			}
+			if n.kind == .Expr_Binary {
+				tk := f.ast.tokens[n.token].kind
+				if tk == .Plus || tk == .Minus || tk == .Star || tk == .Slash {
+					if !collections.stack_push(&stack, Float_Chain_Frame{node = cur, state = 1}) do return f64(0), false
+					cur = n.b
+					continue
+				}
+			}
+			val, ok = eval_const_float(p, file_index, cur)
+			break
+		}
+		if !ok do return f64(0), false
+		resume := false
+		for stack.count > 0 && !resume {
+			top := &stack.items[stack.count - 1]
+			n := &f.ast.nodes[top.node]
+			tk := f.ast.tokens[n.token].kind
+			if top.state == 0 {
+				stack.count -= 1
+				if tk == .Minus do val = -val
+			} else if top.state == 1 {
+				top.right = val
+				top.state = 2
+				cur = n.a
+				resume = true
+			} else {
+				stack.count -= 1
+				val, ok = eval_const_float_apply(p, file_index, top.node, tk, val, top.right)
+				if !ok do return f64(0), false
+			}
+		}
+		if !resume do break
+	}
+	return val, true
 }
 
 eval_const_symbol_isolated :: proc(p: ^Program, sym_id: u32) -> (value: i64, ok: bool) {
