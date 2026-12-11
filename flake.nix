@@ -98,7 +98,8 @@
       # The tools of the suite only: the toolchains of the opt-in commands
       # have shells of their own (below). util-linux gives taskset and setarch,
       # which the bench of matmul in self_tool runs.
-      packages = preCommitCheck.enabledPackages ++ [pkgs.raylib pkgs.util-linux];
+      # wabt validates and runs the modules of the WASM target (tests/wasm_*.fm).
+      packages = preCommitCheck.enabledPackages ++ [pkgs.raylib pkgs.util-linux pkgs.wabt];
       # The native Formula source of modus for integration tests and examples.
       MODUS_SOURCE = modus;
       # Library directory of the raylib of nixpkgs for examples/raylib, whose
