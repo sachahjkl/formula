@@ -7,6 +7,7 @@
 
 #import "std:memory"
 #import "std:os"
+#import "std:sort"
 #import "std:strings"
 #import "std:sync"
 #import "std:temporal"
@@ -63,18 +64,22 @@ reasons_add :: proc(reasons: ^strings.Builder, reason: string) {
 	_ = strings.builder_write_byte(reasons, '\n')
 }
 
-// Runs one test file: reads it, then runs it as a test as code.
-run_single_test_file :: proc(arena: ^memory.Arena, file_path: string, run: ^Test_Run, seq: int) -> trace.Test_Status {
+// Runs one test file: reads it unless `source` is already loaded, then runs it as a test as code.
+run_single_test_file :: proc(arena: ^memory.Arena, file_path: string, run: ^Test_Run, seq: int, preloaded: string = "") -> trace.Test_Status {
 	mark := memory.arena_mark(arena)
 	defer memory.arena_reset(arena, mark)
-	source_bytes, read_ok := checker.sys_read_file(arena, file_path)
-	if !read_ok {
-		test_write(run, file_path)
-		test_write(run, ": cannot read file\n")
-		run.failed = 1
-		return .Failed
+	source := preloaded
+	if len(source) == 0 {
+		source_bytes, read_ok := checker.sys_read_file(arena, file_path)
+		if !read_ok {
+			test_write(run, file_path)
+			test_write(run, ": cannot read file\n")
+			run.failed = 1
+			return .Failed
+		}
+		source = transmute(string)source_bytes
 	}
-	return code_test_file_status(arena, file_path, transmute(string)source_bytes, run, seq)
+	return code_test_file_status(arena, file_path, source, run, seq)
 }
 
 // Checks, builds and runs one harness of `file_path`, whose entry is `entry_name`. `ok` is false when the harness does
@@ -169,18 +174,34 @@ Test_Job :: struct {
 	reasons:  string, // of a known fault, one a line
 }
 
-// The jobs of a run and what the workers post: a worker takes the next job, and posts the index of each job that
-// starts (2 * job) and ends (2 * job + 1), in the order that they happen. Only the main thread records into the trace.
+// One entry of the dispatch order: index into `Test_Pool.jobs` and its estimated cost (heavier first).
+@(private = "file")
+Test_Dispatch :: struct {
+	job:    int,
+	weight: i64,
+}
+
+@(private = "file")
+test_dispatch_less :: proc(left: Test_Dispatch, right: Test_Dispatch) -> bool {
+	if left.weight != right.weight do return left.weight > right.weight
+	return left.job < right.job
+}
+
+// The jobs of a run and what the workers post: a worker takes the next job from `order` (heaviest estimated first),
+// and posts the index of each job that starts (2 * job) and ends (2 * job + 1), in the order that they happen. Only
+// the main thread records into the trace.
 @(private = "file")
 Test_Pool :: struct {
-	run:    ^Test_Run,
-	paths:  []string,
-	jobs:   []Test_Job,
-	next:   Atomic(int),
-	lock:   sync.Mutex,
-	events: []int,
-	posted: int,
-	signal: sync.Sema,
+	run:     ^Test_Run,
+	paths:   []string,
+	sources: []string,
+	jobs:    []Test_Job,
+	order:   []int,
+	next:    Atomic(int),
+	lock:    sync.Mutex,
+	events:  []int,
+	posted:  int,
+	signal:  sync.Sema,
 }
 
 @(private = "file")
@@ -208,12 +229,14 @@ test_worker_run :: proc(pool: ^Test_Pool) {
 	run.reasons = strings.builder_make(0, context.allocator)
 	run.settings.threads = 1
 	for {
-		index := pool.next.add(1, .Relaxed)
-		if index >= len(pool.jobs) do break
+		slot := pool.next.add(1, .Relaxed)
+		if slot >= len(pool.order) do break
+		index := pool.order[slot]
 		job := &pool.jobs[index]
 		test_pool_post(pool, 2 * index)
 		if reserved {
-			test_job_run(&arena, &run, pool.paths[job.file], job, index)
+			source := pool.sources[job.file] if len(pool.sources) > 0 else ""
+			test_job_run(&arena, &run, pool.paths[job.file], source, job, index)
 			arena = os.arena_discard(arena)
 		} else {
 			job.result = trace.Mode_Result{ran = true, status = .Failed, failed = 1, output = "the arena of a test job cannot be reserved\n"}
@@ -241,7 +264,7 @@ test_worker_entry :: proc "contextless" (raw: rawptr) {
 
 // Runs one file in the mode of job, with the record run of the worker; what the record holds after it goes to the job.
 @(private = "file")
-test_job_run :: proc(arena: ^memory.Arena, run: ^Test_Run, path: string, job: ^Test_Job, sequence: int) {
+test_job_run :: proc(arena: ^memory.Arena, run: ^Test_Run, path: string, source: string, job: ^Test_Job, sequence: int) {
 	run.settings.release = job.mode == .Release
 	strings.clear(&run.output)
 	strings.clear(&run.reasons)
@@ -249,7 +272,7 @@ test_job_run :: proc(arena: ^memory.Arena, run: ^Test_Run, path: string, job: ^T
 	run.failed = 0
 	run.patterns_done = !job.patterns
 	started := os.monotonic_nanoseconds()
-	status := run_single_test_file(arena, path, run, sequence)
+	status := run_single_test_file(arena, path, run, sequence, source)
 	job.result = trace.Mode_Result{ran = true, status = status, failed = run.failed, nanoseconds = os.monotonic_nanoseconds() - started}
 	job.result.output, _ = strings.clone(strings.to_string(&run.output), context.allocator)
 	job.checks = run.checks
@@ -343,24 +366,52 @@ command_test :: proc(arena: ^memory.Arena, named_path: string, run: ^Test_Run) -
 		mode_count += 1
 	}
 	paths, paths_error := memory.make_slice(string, len(names), memory.arena_allocator(arena))
+	sources, sources_error := memory.make_slice(string, len(names) if len(names) > 1 && !run.write_ir else 0, memory.arena_allocator(arena))
 	jobs, jobs_error := memory.make_slice(Test_Job, len(names) * mode_count, context.allocator)
+	order, order_error := memory.make_slice(int, len(names) * mode_count, memory.arena_allocator(arena))
+	dispatch, dispatch_error := memory.make_slice(Test_Dispatch, len(names) * mode_count, memory.arena_allocator(arena))
 	events, events_error := memory.make_slice(int, 2 * len(jobs), context.allocator)
 	jobs_left, left_error := memory.make_slice(int, len(names), memory.arena_allocator(arena))
 	file_started, started_error := memory.make_slice(trace.Tick, len(names), memory.arena_allocator(arena))
-	if paths_error != .None || jobs_error != .None || events_error != .None || left_error != .None || started_error != .None {
+	if paths_error != .None || sources_error != .None || jobs_error != .None || order_error != .None || dispatch_error != .None || events_error != .None || left_error != .None || started_error != .None {
 		result.exit_code = arena_failed(streams)
 		return result
 	}
 	defer memory.free_slice(jobs, context.allocator)
 	defer memory.free_slice(events, context.allocator)
+	// Dispatch heavier files first (LPT) so slow tests do not leave workers idle at the tail:
+	// files that run workspaces (`base:compiler`) first, then other non-error files by size,
+	// then `error_` files last as fast filler. `jobs` and `files` keep alphabetical order for reporting.
+	NON_ERROR_PRIORITY :: i64(1) << 40
+	HEAVY_TEST_PRIORITY :: i64(1) << 41
 	for name, index in names {
 		paths[index] = root_path if len(names) == 1 && strings.has_suffix(root_path, ".fm") else checker.path_join(arena, root_path, name)
 		jobs_left[index] = mode_count
-		for mode, order in modes[:mode_count] {
-			jobs[index * mode_count + order] = Test_Job{file = index, mode = mode, patterns = order == 0}
+		file_bytes := i64(0)
+		heavy := false
+		if len(sources) > 0 {
+			if raw, read_ok := checker.sys_read_file(arena, paths[index]); read_ok {
+				text := transmute(string)raw
+				sources[index] = text
+				file_bytes = i64(len(text))
+				heavy = strings.contains(text, "\"base:compiler\"")
+			}
+		}
+		base_weight := file_bytes * 2
+		if !strings.has_prefix(name, "error_") {
+			base_weight += NON_ERROR_PRIORITY
+			if heavy do base_weight += HEAVY_TEST_PRIORITY
+		}
+		for mode, mode_index in modes[:mode_count] {
+			job_index := index * mode_count + mode_index
+			jobs[job_index] = Test_Job{file = index, mode = mode, patterns = mode_index == 0}
+			mode_bonus := i64(1) if mode == .Release else i64(0)
+			dispatch[job_index] = Test_Dispatch{job = job_index, weight = base_weight + mode_bonus}
 		}
 	}
-	pool := Test_Pool{run = run, paths = paths, jobs = jobs, events = events}
+	if len(dispatch) > 1 do sort.sort_slice(dispatch, test_dispatch_less)
+	for entry, slot in dispatch do order[slot] = entry.job
+	pool := Test_Pool{run = run, paths = paths, sources = sources, jobs = jobs, order = order, events = events}
 
 	mode_text := "debug + release" if mode_count == 2 else trace.mode_name(modes[0])
 	worker_count := min(threads_of(&run.settings), len(jobs))
