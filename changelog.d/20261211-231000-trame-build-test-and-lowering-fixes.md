@@ -1,3 +1,0 @@
-type: Fixed
-
-**`formula build --test` defines, wide `bit_set` field lowering, `any{...}` literals, and parallel ABI checks**: `formula build --test` now propagates `TEST=true` and Linux `--emit obj` `THREADS_PTHREAD=true` to the harness compilation pass so `@(init)` blocks under `#if #config(TEST, false)` execute and C-linked test binaries spawn real pthreads; accessing a 16-byte `bit_set` struct field no longer collides with constant symbol IDs during lowering; `any{data, id}` compound literals now lower cleanly; parallel declaration checking now enforces calling-convention target architectures identically to `--threads 1`.

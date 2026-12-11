@@ -1,3 +1,0 @@
-type: Added
-
-**Public HTTPS TLS 1.3 verification and OS CA trust stores in `std:net/tls` and `std:net/http`.** Added `std:crypto/p256` (ECDHE + ECDSA-SHA256), `std:crypto/p384` (ECDSA-SHA384), `std:crypto/rsa` (RSASSA-PSS and RSASSA-PKCS1-v1_5 up to 4096-bit), SHA-384 (`std:crypto/sha512`, `hmac`, `hkdf`), AES-256-GCM (`std:crypto/aes`), 64 KiB handshake reassembly, `HelloRetryRequest`, full X.509 certificate chain verification (`x509_verify_chain`), and per-OS root CA loading (`trust_store_load_system` on Linux and Windows via dynamic `crypt32.dll`). `std:net/http` now verifies HTTPS/WSS peers against the OS CA store by default.

@@ -1,3 +1,0 @@
-type: Added
-
-**A constant string as a polymorphic value parameter**: `proc($text: string)` takes a constant string as `$N: int` takes a constant integer, as in Odin. In the body and in the signature the text is a constant: `len(text)` sizes an array, `#assert` reads it, and a `#run` of the return type computes from it, so `utf16.literal("kernel32.dll")` returns a `[13]u16` and `#run` makes it a constant. One text gives one instance, in each module and whatever its spelling (a literal, a constant, a join), and the name of the instance holds a hash of the text, so a program is the same bytes on any count of threads. An argument that is not a constant string is an error that names the parameter: "the parameter `text` takes a constant string".

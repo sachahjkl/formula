@@ -1,3 +1,0 @@
-type: Fixed
-
-**Linux arm64, C ABI, `base:runtime`, and freestanding fixes**: `std:sys/linux` and `std:sys/posix` now select Linux amd64 and arm64 syscall numbers, `O_*` flags, `Stat`/`File_Status`, and `Epoll_Event` layouts per target and use portable `*at`/`ppoll`/`epoll_pwait`/`dup3`/`clone` syscalls, while `std:crypto` traps instead of falling back to deterministic bytes on OS CSPRNG failure. `base:runtime` guards `heap_alloc` overflow and uses arch-aware `mmap`/`munmap` numbers, `std:sys/c` matches target `char`, `wchar_t`, `FILE`, and pointer-sized signed types, and `std:sys/abi`, `std:sys/failure`, `std:threads/fiber`, `std:net/http`, `std:net/ssh`, and `std:os` build cleanly on freestanding and `wasm64p32` targets.

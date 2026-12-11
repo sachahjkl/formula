@@ -1,3 +1,0 @@
-type: Fixed
-
-**No folder of the machine that builds reaches the output**: a program, an object, its debug information and `formula docs` named each file of the library by the folder where the compiler found it, so the same program built with the library in two places gave two outputs, and `formula.exe` built from Linux differed from the one built on Windows. A file of a collection is now named `std:os/file.fm` (`std/os/file.fm` in debug information, which a debugger maps to the folder of the library with one rule, as `-fdebug-prefix-map` gives), and a file of the program keeps the path that the command named. Diagnostics keep the real path.

@@ -1,3 +1,0 @@
-type: Added
-
-**Warning of a value that nothing reads**: the checker names a write of a variable that no path reads before the next write or the end of the procedure, ``warning: the value written to `flags` is never read``, at the name that the write writes, with `note: the next write is at line 121` when one follows. It follows each `if`, `switch`, loop, `break`, `continue` and `return`. A variable whose address is taken, a `@(static)` local, a variable that a `defer` reads, a parameter, a named result, a declaration with a value that is zero (`0`, `nil`, `TYPE_INVALID`…) and a write under `#secure` give none. To fix one, remove the write, or declare the variable with no value (`x: Value_Id`) when each path writes it before a read.

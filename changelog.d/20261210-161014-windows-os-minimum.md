@@ -1,3 +1,0 @@
-type: Added
-
-**`--os-minimum` states the oldest Windows that a program supports**: `formula build --target windows --os-minimum 10.0.22000`. The default and the lowest value is 10.0.17763 (Windows 10 1809, the oldest Windows 10 that Microsoft supports). The code reads it as `target.OS_MINIMUM` in `#if` and `#run` (`#if target.OS_MINIMUM >= windows.WINDOWS_11_21H2`), `std:sys/windows` names the releases from `WINDOWS_10_1809` to `WINDOWS_11_24H2`, and a workspace of a build program inherits it. The PE header states the major and minor version of the minimum (10.0) instead of 6.0, and `std:threads` imports `SetThreadDescription` instead of finding it at run time.

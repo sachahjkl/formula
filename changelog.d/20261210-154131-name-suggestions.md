@@ -1,3 +1,0 @@
-type: Added
-
-**Help to fix a name, a field, a constant and a switch**: an error on a name that is not declared, a member that an imported module does not declare, or a field that a record does not have proposes the closest name with the line of its declaration, ``help: did you mean `total_count`?  (declared at line 3)``; with no close field and 8 fields at most, a note lists them. A constant that does not fit gives the range of its type, ``note: `u8` holds 0 to 255``. A switch that misses values gives one that no case handles, ``note: no case handles `.Blue` ``, and a case that is never reached gives the line of the case that covers it.
