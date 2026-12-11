@@ -1,0 +1,622 @@
+#module commands
+
+// Host output, example, ABI, and ELF symbol verification tests:
+// `windows_pe_test`, `visualiser_test`, `stdlib_os_test`, `image_gen_test`,
+// `http_server_test`, `examples_test`, and `elf_symbols_test`.
+
+#import "base:target"
+#import "std:format"
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+
+windows_pe_headers_check :: proc(arena: ^memory.Growing_Arena, bytes: []u8, label: string, required_imports: []string) -> bool {
+	mark := memory.growing_arena_mark(arena)
+	defer memory.growing_arena_reset(arena, mark)
+
+	img, ok := pe_parse_and_check(arena, bytes, label, 3, true, 6)
+	if !ok do return false
+	optional := img.optional
+	sections := img.sections
+	entry := img.entry
+
+	have_idata := false
+	for sec in sections {
+		if sec.name == ".idata" {
+			have_idata = true
+			if (sec.flags & 0xC0000000) != 0xC0000000 {
+				return pe_fail(label, ".idata section is not readable and writable")
+			}
+		}
+	}
+	if !have_idata {
+		return pe_fail(label, "missing .idata section")
+	}
+	entry_file := pe_file_at(sections, entry, 32)
+	if entry_file < 0 || bytes[entry_file] != 0x31 || bytes[entry_file + 1] != 0xED || bytes[entry_file + 2] != 0x48 {
+		return pe_fail(label, "entry point does not start with the Windows startup stub")
+	}
+
+	idt_rva := int(read_u32_le(bytes, optional + 112 + 8 * 1))
+	idt_size := int(read_u32_le(bytes, optional + 112 + 8 * 1 + 4))
+	iat_rva := int(read_u32_le(bytes, optional + 112 + 8 * 12))
+	iat_size := int(read_u32_le(bytes, optional + 112 + 8 * 12 + 4))
+	idt_file := pe_file_at(sections, idt_rva, idt_size)
+	iat_file := pe_file_at(sections, iat_rva, iat_size)
+	if idt_size < 40 || (idt_size % 20) != 0 || idt_file < 0 {
+		return pe_fail(label, "Import Directory Table (Data Directory 1) is missing or malformed")
+	}
+	if iat_size < 16 || (iat_size % 8) != 0 || iat_file < 0 {
+		return pe_fail(label, "Import Address Table (Data Directory 12) is missing or malformed")
+	}
+
+	default_req := [4]string{"CreateFileW", "WriteFile", "VirtualAlloc", "ExitProcess"}
+	req_names := required_imports if len(required_imports) > 0 else default_req[:]
+	seen_req, sr_ok := memory.growing_arena_allocate_slice(arena, bool, len(req_names))
+	if !sr_ok do return out_of_memory()
+	seen_kernel32 := false
+
+	for offset := 0; offset + 20 <= idt_size; offset += 20 {
+		ilt := int(read_u32_le(bytes, idt_file + offset + 0))
+		dll_name_rva := int(read_u32_le(bytes, idt_file + offset + 12))
+		first_thunk := int(read_u32_le(bytes, idt_file + offset + 16))
+		if ilt == 0 && dll_name_rva == 0 && first_thunk == 0 do break
+		if first_thunk < iat_rva || first_thunk >= iat_rva + iat_size {
+			return pe_fail(label, "descriptor FirstThunk is outside Data Directory 12 IAT range")
+		}
+		dll_file := pe_file_at(sections, dll_name_rva, 1)
+		dll_name, dll_ok := read_cstring_at(bytes, dll_file)
+		if !dll_ok {
+			return pe_fail(label, "malformed DLL name in .idata")
+		}
+		if strings.ascii_equal_fold(dll_name, "kernel32.dll") {
+			seen_kernel32 = true
+		}
+		for thunk_idx := 0; ; thunk_idx += 1 {
+			ilt_file := pe_file_at(sections, ilt + thunk_idx * 8, 8)
+			thunk_file := pe_file_at(sections, first_thunk + thunk_idx * 8, 8)
+			if ilt_file < 0 || thunk_file < 0 {
+				return pe_fail(label, "ILT or IAT thunk runs outside sections")
+			}
+			ilt_val := read_u64_le(bytes, ilt_file)
+			iat_val := read_u64_le(bytes, thunk_file)
+			if ilt_val != iat_val {
+				return pe_fail(label, "on-disk ILT and IAT entries disagree")
+			}
+			if ilt_val == 0 do break
+			hint_rva := int(ilt_val)
+			if (hint_rva % 2) != 0 {
+				return pe_fail(label, "Hint/Name entry is not 2-byte aligned")
+			}
+			hint_file := pe_file_at(sections, hint_rva, 3)
+			sym_name, sym_ok := read_cstring_at(bytes, hint_file + 2)
+			if hint_file < 0 || !sym_ok {
+				return pe_fail(label, "malformed Hint/Name entry in .idata")
+			}
+			for r_idx in 0 ..< len(req_names) {
+				if sym_name == req_names[r_idx] {
+					seen_req[r_idx] = true
+				}
+			}
+		}
+	}
+	if !seen_kernel32 {
+		return pe_fail(label, "missing kernel32.dll import descriptor")
+	}
+	for r_idx in 0 ..< len(req_names) {
+		if !seen_req[r_idx] {
+			return pe_fail(label, "missing expected import in .idata")
+		}
+	}
+
+	return pe_check_base_relocations(bytes, label, img)
+}
+
+windows_pe_test :: proc(arena: ^memory.Growing_Arena, repo_root: string) -> bool {
+	mark := memory.growing_arena_mark(arena)
+	defer memory.growing_arena_reset(arena, mark)
+
+	compiler_bin, cb_ok := ensure_selfhost_release(arena, repo_root, false)
+	win_build, wb_ok := join_repo_path(arena, repo_root, "examples/windows_system/build.fm")
+	dbg_out, do_ok := join_repo_path(arena, repo_root, "build/test/windows_pe/debug")
+	dbg2_out, d2o_ok := join_repo_path(arena, repo_root, "build/test/windows_pe/debug2")
+	rel_out, ro_ok := join_repo_path(arena, repo_root, "build/test/windows_pe/release")
+	if !cb_ok || !wb_ok || !do_ok || !d2o_ok || !ro_ok do return false
+	if !make_directory_all(dbg_out) || !make_directory_all(dbg2_out) || !make_directory_all(rel_out) do return false
+
+	// A Windows executable needs the image of a program of Windows, with its start: the build is for Windows on any host.
+	c_args := [8]string{"--threads", "1", "build", win_build, "--target", "windows", "--out", dbg_out}
+	h_args := [8]string{"--threads", "16", "build", win_build, "--target", "windows", "--out", dbg2_out}
+	c_res, c_ok := run_capture(arena, compiler_bin, c_args[:])
+	h_res, h_ok := run_capture(arena, compiler_bin, h_args[:])
+	if !c_ok || c_res.exit_code != 0 || !h_ok || h_res.exit_code != 0 {
+		write_stderr("formulatool: the build of examples/windows_system failed\n")
+		write_stderr(transmute(string)c_res.stdout_bytes)
+		write_stderr(transmute(string)c_res.stderr_bytes)
+		return false
+	}
+	c_exe_path, cep_ok := join_path(arena, dbg_out, "windows_system.exe")
+	h_exe_path, hep_ok := join_path(arena, dbg2_out, "windows_system.exe")
+	if !cep_ok || !hep_ok do return false
+	c_bytes, cr_ok := read_file_bytes(arena, c_exe_path)
+	h_bytes, hr_ok := read_file_bytes(arena, h_exe_path)
+	if !cr_ok || !hr_ok do return false
+	if !memory.bytes_equal(c_bytes, h_bytes) {
+		write_stderr("formulatool: the outputs windows_system.exe of examples/windows_system differ across thread counts\n")
+		return false
+	}
+
+	r_args := [7]string{"build", win_build, "--release", "--target", "windows", "--out", rel_out}
+	r_res, r_ok := run_capture(arena, compiler_bin, r_args[:])
+	if !r_ok || r_res.exit_code != 0 {
+		write_stderr("formulatool: the release build of examples/windows_system failed\n")
+		return false
+	}
+	r_exe_path, rep_ok := join_path(arena, rel_out, "windows_system.exe")
+	if !rep_ok do return false
+	r_bytes, rr_ok := read_file_bytes(arena, r_exe_path)
+	if !rr_ok do return false
+
+	win_required := [5]string{"CreateFileW", "WriteFile", "VirtualAlloc", "QueryPerformanceCounter", "ExitProcess"}
+	if !windows_pe_headers_check(arena, c_bytes, "examples/windows_system/windows_system.exe", win_required[:]) do return false
+	if !windows_pe_headers_check(arena, r_bytes, "examples/windows_system/windows_system.exe (release)", win_required[:]) do return false
+
+	#if target.OS == .Windows {
+		exes := [2]string{c_exe_path, r_exe_path}
+		folders := [2]string{dbg_out, rel_out}
+		for exe_path, index in exes {
+			// In the folder of the step: the program writes windows_system_probe.tmp where it runs.
+			run_res, run_ok := run_capture(arena, exe_path, nil, working_dir = folders[index])
+			norm_out, n_err := strings.replace_all(transmute(string)run_res.stdout_bytes, "\r\n", "\n", memory.growing_arena_allocator(arena))
+			if !run_ok || n_err != .None || run_res.exit_code != 0 || norm_out != "windows imports ok\n" {
+				return fail("windows_system.exe failed: ", exe_path)
+			}
+		}
+	}
+	return true
+}
+
+visualiser_test :: proc(arena: ^memory.Growing_Arena, repo_root: string) -> bool {
+	mark := memory.growing_arena_mark(arena)
+	defer memory.growing_arena_reset(arena, mark)
+
+	compiler_bin, sh_ok := ensure_selfhost_release(arena, repo_root, false)
+	vis_dir, vd_ok := join_repo_path(arena, repo_root, "examples/visualiser")
+	hello_fm, hf_ok := join_repo_path(arena, repo_root, "examples/hello/src/hello.fm")
+	if !sh_ok || !vd_ok || !hf_ok do return false
+
+	// 1. Pure build without --impure must fail with 'requires --impure' on self-hosted `build/formula`.
+	pure_args := [2]string{"build", vis_dir}
+	pure_res, pure_ok := run_capture(arena, compiler_bin, pure_args[:])
+	pure_comb, pc_ok := combine_process_output(arena, pure_res)
+	if !pure_ok || !pc_ok || pure_res.exit_code == 0 || !strings.contains(pure_comb, "requires --impure") {
+		write_stderr("formulatool: pure build of examples/visualiser must fail with 'requires --impure'\n")
+		return false
+	}
+
+	// 2. Typecheck `--impure` visualiser (default and external TARGET) on self-hosted `build/formula`.
+	check_args := [7]string{"check", "--impure", "--define", "HEADLESS=1", "--define", "SLOW_MS=0", vis_dir}
+	c_res, c_ok := run_capture(arena, compiler_bin, check_args[:])
+	if !c_ok || c_res.exit_code != 0 {
+		write_stderr("formulatool: check --impure examples/visualiser failed\n")
+		write_stderr(transmute(string)c_res.stdout_bytes)
+		write_stderr(transmute(string)c_res.stderr_bytes)
+		return false
+	}
+
+	target_def := format.to_string("TARGET={}", hello_fm, allocator = memory.growing_arena_allocator(arena))
+	if len(target_def) == 0 do return out_of_memory()
+	ext_args := [9]string{"check", "--impure", "--define", "HEADLESS=1", "--define", "SLOW_MS=0", "--define", target_def, vis_dir}
+	e_res, e_ok := run_capture(arena, compiler_bin, ext_args[:])
+	if !e_ok || e_res.exit_code != 0 {
+		write_stderr("formulatool: check --impure examples/visualiser with external TARGET failed\n")
+		write_stderr(transmute(string)e_res.stdout_bytes)
+		write_stderr(transmute(string)e_res.stderr_bytes)
+		return false
+	}
+	return true
+}
+
+stdlib_os_test :: proc(arena: ^memory.Growing_Arena, repo_root: string) -> bool {
+	mark := memory.growing_arena_mark(arena)
+	defer memory.growing_arena_reset(arena, mark)
+
+	compiler_bin, cb_ok := ensure_selfhost_release(arena, repo_root, false)
+	os_build, ob_ok := join_repo_path(arena, repo_root, "examples/stdlib_os/build.fm")
+	if !cb_ok || !ob_ok do return false
+
+	#if target.OS == .Windows {
+		dbg_args := [5]string{"build", "--define", "TARGET_OS=Windows", "--impure", os_build}
+		rel_args := [6]string{"build", "--release", "--define", "TARGET_OS=Windows", "--impure", os_build}
+		c_res, c_ok := run_capture(arena, compiler_bin, dbg_args[:])
+		c_out, cn_err := strings.replace_all(transmute(string)c_res.stdout_bytes, "\r\n", "\n", memory.growing_arena_allocator(arena))
+		if !c_ok || cn_err != .None || c_res.exit_code != 0 || c_out != "stdlib os smoke ok\n" {
+			write_stderr("formulatool: stdlib_os smoke failed\n")
+			write_stderr(transmute(string)c_res.stdout_bytes)
+			write_stderr(transmute(string)c_res.stderr_bytes)
+			return false
+		}
+		r_res, r_ok := run_capture(arena, compiler_bin, rel_args[:])
+		r_out, rn_err := strings.replace_all(transmute(string)r_res.stdout_bytes, "\r\n", "\n", memory.growing_arena_allocator(arena))
+		if !r_ok || rn_err != .None || r_res.exit_code != 0 || r_out != "stdlib os smoke ok\n" {
+			write_stderr("formulatool: stdlib_os release smoke failed\n")
+			return false
+		}
+		return true
+	} else {
+		dbg_args := [3]string{"build", "--impure", os_build}
+		rel_args := [4]string{"build", "--release", "--impure", os_build}
+		c_res, c_ok := run_capture(arena, compiler_bin, dbg_args[:])
+		c_out, cn_err := strings.replace_all(transmute(string)c_res.stdout_bytes, "\r\n", "\n", memory.growing_arena_allocator(arena))
+		if !c_ok || cn_err != .None || c_res.exit_code != 0 || c_out != "stdlib os smoke ok\n" {
+			write_stderr("formulatool: stdlib_os smoke failed\n")
+			write_stderr(transmute(string)c_res.stdout_bytes)
+			write_stderr(transmute(string)c_res.stderr_bytes)
+			return false
+		}
+		r_res, r_ok := run_capture(arena, compiler_bin, rel_args[:])
+		if !r_ok || r_res.exit_code != 0 || transmute(string)r_res.stdout_bytes != "stdlib os smoke ok\n" {
+			write_stderr("formulatool: stdlib_os release smoke failed\n")
+			return false
+		}
+		return true
+	}
+}
+
+image_gen_test :: proc(arena: ^memory.Growing_Arena, repo_root: string) -> bool {
+	#if target.OS == .Windows {
+		return true
+	} else {
+		mark := memory.growing_arena_mark(arena)
+		defer memory.growing_arena_reset(arena, mark)
+
+		compiler_bin, cb_ok := ensure_selfhost_release(arena, repo_root, false)
+		img_build, ib_ok := join_repo_path(arena, repo_root, "examples/image_gen/build.fm")
+		dbg_out, do_ok := join_repo_path(arena, repo_root, "build/examples/image_gen/debug")
+		dbg2_out, d2o_ok := join_repo_path(arena, repo_root, "build/examples/image_gen/debug2")
+		rel_out, ro_ok := join_repo_path(arena, repo_root, "build/examples/image_gen/release")
+		if !cb_ok || !ib_ok || !do_ok || !d2o_ok || !ro_ok do return false
+		if !make_directory_all(dbg_out) || !make_directory_all(dbg2_out) || !make_directory_all(rel_out) do return false
+
+		c_args := [6]string{"--threads", "1", "build", img_build, "--out", dbg_out}
+		h_args := [6]string{"--threads", "16", "build", img_build, "--out", dbg2_out}
+		r_args := [5]string{"build", img_build, "--release", "--out", rel_out}
+		c_res, c_ok := run_capture(arena, compiler_bin, c_args[:])
+		h_res, h_ok := run_capture(arena, compiler_bin, h_args[:])
+		r_res, r_ok := run_capture(arena, compiler_bin, r_args[:])
+		if !c_ok || c_res.exit_code != 0 || !h_ok || h_res.exit_code != 0 || !r_ok || r_res.exit_code != 0 {
+			write_stderr("formulatool: the build of examples/image_gen failed\n")
+			return false
+		}
+
+		c_bin, cbp_ok := join_path(arena, dbg_out, "image_gen")
+		h_bin, hbp_ok := join_path(arena, dbg2_out, "image_gen")
+		r_bin, rbp_ok := join_path(arena, rel_out, "image_gen")
+		if !cbp_ok || !hbp_ok || !rbp_ok do return false
+		c_bytes, cr_ok := read_file_bytes(arena, c_bin)
+		h_bytes, hr_ok := read_file_bytes(arena, h_bin)
+		if !cr_ok || !hr_ok || !memory.bytes_equal(c_bytes, h_bytes) {
+			write_stderr("formulatool: the outputs image_gen of examples/image_gen differ across thread counts\n")
+			return false
+		}
+
+		bins := [2]string{c_bin, r_bin}
+		for bin_path in bins {
+			run_res, run_ok := run_capture(arena, bin_path, nil)
+			comb, cm_ok := combine_process_output(arena, run_res)
+			if !run_ok || !cm_ok || run_res.exit_code != 0 ||
+			   !strings.contains(comb, "level=INFO msg=\"image_gen complete\"") ||
+			   !strings.contains(comb, "image_gen ok: 128x128 png=") ||
+			   !strings.contains(comb, " qoi=") {
+				format.eprintln("formulatool: examples/image_gen execution failed: {}", bin_path)
+				write_stderr(comb)
+				return false
+			}
+		}
+
+		png_path, pp_ok := join_repo_path(arena, repo_root, "build/examples/image_gen/pattern.png")
+		qoi_path, qp_ok := join_repo_path(arena, repo_root, "build/examples/image_gen/pattern.qoi")
+		if !pp_ok || !qp_ok do return false
+		png_bytes, pr_ok := read_file_bytes(arena, png_path)
+		if !pr_ok || len(png_bytes) < 33 ||
+		   png_bytes[0] != 0x89 || png_bytes[1] != 'P' || png_bytes[2] != 'N' || png_bytes[3] != 'G' ||
+		   png_bytes[4] != '\r' || png_bytes[5] != '\n' || png_bytes[6] != 0x1A || png_bytes[7] != '\n' {
+			write_stderr("formulatool: examples/image_gen did not emit a valid pattern.png\n")
+			return false
+		}
+		qoi_bytes, qr_ok := read_file_bytes(arena, qoi_path)
+		if !qr_ok || len(qoi_bytes) < 22 ||
+		   qoi_bytes[0] != 'q' || qoi_bytes[1] != 'o' || qoi_bytes[2] != 'i' || qoi_bytes[3] != 'f' {
+			write_stderr("formulatool: examples/image_gen did not emit a valid pattern.qoi\n")
+			return false
+		}
+		return true
+	}
+}
+
+http_server_test :: proc(arena: ^memory.Growing_Arena, repo_root: string) -> bool {
+	mark := memory.growing_arena_mark(arena)
+	defer memory.growing_arena_reset(arena, mark)
+
+	compiler_bin, cb_ok := ensure_selfhost_release(arena, repo_root, false)
+	http_build, hb_ok := join_repo_path(arena, repo_root, "examples/http_server/build.fm")
+	if !cb_ok || !hb_ok do return false
+
+	expected_stdout :: "http_server loopback ok\n"
+
+	// 1. Linux standalone ELF64 build + loopback test.
+	#if target.OS != .Windows {
+		c_dir, cd_ok := join_repo_path(arena, repo_root, "build/examples/http_server/debug")
+		h_dir, hd_ok := join_repo_path(arena, repo_root, "build/examples/http_server/debug2")
+		r_dir, rd_ok := join_repo_path(arena, repo_root, "build/examples/http_server/release")
+		if !cd_ok || !hd_ok || !rd_ok do return false
+		if !make_directory_all(c_dir) || !make_directory_all(h_dir) || !make_directory_all(r_dir) do return false
+
+		c_args := [6]string{"--threads", "1", "build", http_build, "--out", c_dir}
+		h_args := [6]string{"--threads", "16", "build", http_build, "--out", h_dir}
+		r_args := [5]string{"build", http_build, "--release", "--out", r_dir}
+		c_res, c_ok := run_capture(arena, compiler_bin, c_args[:])
+		h_res, h_ok := run_capture(arena, compiler_bin, h_args[:])
+		r_res, r_ok := run_capture(arena, compiler_bin, r_args[:])
+		if !c_ok || c_res.exit_code != 0 || !h_ok || h_res.exit_code != 0 || !r_ok || r_res.exit_code != 0 {
+			write_stderr("formulatool: the build of examples/http_server failed\n")
+			return false
+		}
+		c_bin, cbp_ok := join_path(arena, c_dir, "http_server")
+		h_bin, hbp_ok := join_path(arena, h_dir, "http_server")
+		r_bin, rbp_ok := join_path(arena, r_dir, "http_server")
+		if !cbp_ok || !hbp_ok || !rbp_ok do return false
+		c_bytes, cr_ok := read_file_bytes(arena, c_bin)
+		h_bytes, hr_ok := read_file_bytes(arena, h_bin)
+		if !cr_ok || !hr_ok || !memory.bytes_equal(c_bytes, h_bytes) {
+			write_stderr("formulatool: the outputs http_server differ across thread counts\n")
+			return false
+		}
+		bins := [2]string{c_bin, r_bin}
+		st_args := [1]string{"--self-test"}
+		for bin_path in bins {
+			run_res, run_ok := run_capture(arena, bin_path, st_args[:])
+			if !run_ok || run_res.exit_code != 0 || transmute(string)run_res.stdout_bytes != expected_stdout {
+				format.eprintln("formulatool: http_server --self-test failed: {}", bin_path)
+				write_stderr(transmute(string)run_res.stdout_bytes)
+				write_stderr(transmute(string)run_res.stderr_bytes)
+				return false
+			}
+		}
+	}
+
+	// 2. Windows PE32+ cross-compile build + `.idata` check (`kernel32.dll` + `ws2_32.dll`).
+	wc_dir, wcd_ok := join_repo_path(arena, repo_root, "build/examples/http_server/windows-debug")
+	wh_dir, whd_ok := join_repo_path(arena, repo_root, "build/examples/http_server/windows-debug2")
+	wr_dir, wrd_ok := join_repo_path(arena, repo_root, "build/examples/http_server/windows-release")
+	if !wcd_ok || !whd_ok || !wrd_ok do return false
+	if !make_directory_all(wc_dir) || !make_directory_all(wh_dir) || !make_directory_all(wr_dir) do return false
+
+	wc_args := [8]string{"--threads", "1", "build", http_build, "--define", "TARGET_OS=Windows", "--out", wc_dir}
+	wh_args := [8]string{"--threads", "16", "build", http_build, "--define", "TARGET_OS=Windows", "--out", wh_dir}
+	wc_res, wc_ok := run_capture(arena, compiler_bin, wc_args[:])
+	wh_res, wh_ok := run_capture(arena, compiler_bin, wh_args[:])
+	if !wc_ok || wc_res.exit_code != 0 || !wh_ok || wh_res.exit_code != 0 {
+		write_stderr("formulatool: the Windows build of examples/http_server failed\n")
+		write_stderr(transmute(string)wc_res.stderr_bytes)
+		write_stderr(transmute(string)wh_res.stderr_bytes)
+		return false
+	}
+	wc_exe, wce_ok := join_path(arena, wc_dir, "http_server.exe")
+	wh_exe, whe_ok := join_path(arena, wh_dir, "http_server.exe")
+	if !wce_ok || !whe_ok do return false
+	wc_bytes, wcr_ok := read_file_bytes(arena, wc_exe)
+	wh_bytes, whr_ok := read_file_bytes(arena, wh_exe)
+	if !wcr_ok || !whr_ok do return false
+	if !memory.bytes_equal(wc_bytes, wh_bytes) {
+		write_stderr("formulatool: the outputs http_server.exe differ across thread counts\n")
+		return false
+	}
+
+	wr_args := [7]string{"build", http_build, "--release", "--define", "TARGET_OS=Windows", "--out", wr_dir}
+	wr_res, wr_ok := run_capture(arena, compiler_bin, wr_args[:])
+	if !wr_ok || wr_res.exit_code != 0 {
+		write_stderr("formulatool: the Windows release build of examples/http_server failed\n")
+		write_stderr(transmute(string)wr_res.stderr_bytes)
+		return false
+	}
+	wr_exe, wre_ok := join_path(arena, wr_dir, "http_server.exe")
+	if !wre_ok do return false
+	wr_bytes, wrr_ok := read_file_bytes(arena, wr_exe)
+	if !wrr_ok do return false
+
+	req_win := [10]string{
+		"ExitProcess", "CreateThread", "WSAStartup", "socket", "bind",
+		"listen", "accept", "connect", "send", "WSAPoll",
+	}
+	if !windows_pe_headers_check(arena, wc_bytes, "examples/http_server/http_server.exe (debug)", req_win[:]) do return false
+	if !windows_pe_headers_check(arena, wr_bytes, "examples/http_server/http_server.exe (release)", req_win[:]) do return false
+
+	#if target.OS == .Windows {
+		exes := [2]string{wc_exe, wr_exe}
+		st_args := [1]string{"--self-test"}
+		for exe_path in exes {
+			run_res, run_ok := run_capture(arena, exe_path, st_args[:])
+			norm_out, n_err := strings.replace_all(transmute(string)run_res.stdout_bytes, "\r\n", "\n", memory.growing_arena_allocator(arena))
+			if !run_ok || n_err != .None || run_res.exit_code != 0 || norm_out != expected_stdout {
+				return fail("http_server.exe --self-test failed: ", exe_path)
+			}
+		}
+	}
+	return true
+}
+
+Example_Spec :: struct {
+	folder:       string,
+	program:      string,
+	exit_code:    int,
+	output:       string,
+	extra_output: string,
+	needs_modus:  bool,
+}
+
+examples_test :: proc(arena: ^memory.Growing_Arena, repo_root: string) -> bool {
+	#if target.OS == .Windows {
+		return true
+	} else {
+		mark := memory.growing_arena_mark(arena)
+		defer memory.growing_arena_reset(arena, mark)
+
+		compiler_bin, cb_ok := ensure_selfhost_release(arena, repo_root, false)
+		c_dir, cd_ok := join_repo_path(arena, repo_root, "build/test/examples/debug")
+		h_dir, hd_ok := join_repo_path(arena, repo_root, "build/test/examples/debug2")
+		r_dir, rd_ok := join_repo_path(arena, repo_root, "build/test/examples/release")
+		modus_dir, md_ok := join_repo_path(arena, repo_root, "build/modus")
+		if !cb_ok || !cd_ok || !hd_ok || !rd_ok || !md_ok do return false
+		if !make_directory_all(c_dir) || !make_directory_all(h_dir) || !make_directory_all(r_dir) do return false
+		has_modus := os.is_dir(modus_dir)
+
+		specs := [6]Example_Spec{
+			{"examples/hello", "hello", 7, "hello from formula\n", "", false},
+			{"examples/commands", "commands", 2, "hello: hello\ngoodbye: goodbye\n", "", false},
+			{"examples/assert", "assert", 3, "check:34: the value is 10 or more\n", "", false},
+			{"examples/bounds", "bounds", 4, "sum:35: index 8 is out of the bounds 0..<8\n", "", false},
+			{"examples/first_module", "answer", 42, "", "answer.module", true},
+			{"examples/linux_system", "linux_system", 0, "linux imports ok\n", "linux_system.module", true},
+		}
+
+		release_differs := false
+		for spec in specs {
+			if spec.needs_modus && !has_modus do continue
+			ex_mark := memory.growing_arena_mark(arena)
+
+			ex_dir, ed_ok := join_repo_path(arena, repo_root, spec.folder)
+			ex_build, eb_ok := join_path(arena, ex_dir, "build.fm")
+			if !ed_ok || !eb_ok {
+				memory.growing_arena_reset(arena, ex_mark)
+				return false
+			}
+
+			c_args := [6]string{"--threads", "1", "build", ex_build, "--out", c_dir}
+			h_args := [6]string{"--threads", "16", "build", ex_build, "--out", h_dir}
+			r_args := [5]string{"build", ex_build, "--release", "--out", r_dir}
+			c_res, c_ok := run_capture(arena, compiler_bin, c_args[:])
+			h_res, h_ok := run_capture(arena, compiler_bin, h_args[:])
+			if !c_ok || c_res.exit_code != 0 || !h_ok || h_res.exit_code != 0 {
+				format.eprintln("formulatool: the build of example failed: {}", spec.folder)
+				memory.growing_arena_reset(arena, ex_mark)
+				return false
+			}
+
+			c_prog, cp_ok := join_path(arena, c_dir, spec.program)
+			h_prog, hp_ok := join_path(arena, h_dir, spec.program)
+			if !cp_ok || !hp_ok {
+				memory.growing_arena_reset(arena, ex_mark)
+				return false
+			}
+			c_bytes, cr_ok := read_file_bytes(arena, c_prog)
+			h_bytes, hr_ok := read_file_bytes(arena, h_prog)
+			if !cr_ok || !hr_ok || !memory.bytes_equal(c_bytes, h_bytes) {
+				format.eprintln("formulatool: example output differs across thread counts: {}", spec.folder)
+				memory.growing_arena_reset(arena, ex_mark)
+				return false
+			}
+			if len(spec.extra_output) > 0 {
+				c_ex, cex_ok := join_path(arena, c_dir, spec.extra_output)
+				h_ex, hex_ok := join_path(arena, h_dir, spec.extra_output)
+				if !cex_ok || !hex_ok {
+					memory.growing_arena_reset(arena, ex_mark)
+					return false
+				}
+				cex_b, cer_ok := read_file_bytes(arena, c_ex)
+				hex_b, her_ok := read_file_bytes(arena, h_ex)
+				if !cer_ok || !her_ok || !memory.bytes_equal(cex_b, hex_b) {
+					format.eprintln("formulatool: extra example output differs across thread counts: {}", spec.extra_output)
+					memory.growing_arena_reset(arena, ex_mark)
+					return false
+				}
+			}
+
+			// In its own folder: an example may write a file where it runs (examples/linux_system).
+			run_res, run_ok := run_capture(arena, c_prog, nil, working_dir = c_dir)
+			run_comb, rc_ok := combine_process_output(arena, run_res)
+			if !run_ok || !rc_ok || run_res.exit_code != spec.exit_code || run_comb != spec.output {
+				format.eprintln("formulatool: example gave wrong exit code or output: {}", spec.folder)
+				write_stderr(run_comb)
+				memory.growing_arena_reset(arena, ex_mark)
+				return false
+			}
+
+			r_res, r_ok := run_capture(arena, compiler_bin, r_args[:])
+			if !r_ok || r_res.exit_code != 0 {
+				format.eprintln("formulatool: the release build of example failed: {}", spec.folder)
+				memory.growing_arena_reset(arena, ex_mark)
+				return false
+			}
+			r_prog, rp_ok := join_path(arena, r_dir, spec.program)
+			if !rp_ok {
+				memory.growing_arena_reset(arena, ex_mark)
+				return false
+			}
+			rr_res, rr_ok := run_capture(arena, r_prog, nil, working_dir = r_dir)
+			rr_comb, rrc_ok := combine_process_output(arena, rr_res)
+			if !rr_ok || !rrc_ok || rr_res.exit_code != spec.exit_code || rr_comb != spec.output {
+				format.eprintln("formulatool: release example gave wrong exit code or output: {}", spec.folder)
+				memory.growing_arena_reset(arena, ex_mark)
+				return false
+			}
+			if r_bytes, rb_ok := read_file_bytes(arena, r_prog); rb_ok {
+				if !memory.bytes_equal(c_bytes, r_bytes) {
+					release_differs = true
+				}
+			}
+			memory.growing_arena_reset(arena, ex_mark)
+		}
+
+		if !release_differs {
+			write_stderr("formulatool: each release build of the examples equals its debug build\n")
+			return false
+		}
+		return true
+	}
+}
+
+elf_check_symbols :: proc(arena: ^memory.Growing_Arena, bin_path: string, syms: []string) -> bool {
+	args := [2]string{"-sW", bin_path}
+	res, ok := run_capture(arena, "readelf", args[:])
+	if !ok || res.exit_code != 0 {
+		return fail("readelf -sW failed on ", bin_path)
+	}
+	text := transmute(string)res.stdout_bytes
+	for sym in syms {
+		needle := format.to_string(" {}\n", sym, allocator = memory.growing_arena_allocator(arena))
+		if len(needle) == 0 || !strings.contains(text, needle) {
+			return fail("missing ELF symbol in readelf -sW output: ", sym)
+		}
+	}
+	return true
+}
+
+elf_symbols_test :: proc(arena: ^memory.Growing_Arena, repo_root: string) -> bool {
+	#if target.OS == .Windows {
+		return true
+	} else {
+		mark := memory.growing_arena_mark(arena)
+		defer memory.growing_arena_reset(arena, mark)
+
+		hello_p, hp_ok := join_repo_path(arena, repo_root, "build/test/examples/debug/hello")
+		sys_p, sp_ok := join_repo_path(arena, repo_root, "build/test/examples/debug/linux_system")
+		if !hp_ok || !sp_ok do return false
+
+		// `write` of the root module `hello` is named by its module; the entry keeps its name.
+		hello_syms := [3]string{"_start", "main", "hello.write"}
+		if !elf_check_symbols(arena, hello_p, hello_syms[:]) do return false
+
+		if os.exists(sys_p) {
+			sys_syms := [8]string{"_start", "__formula_linux_open", "__formula_linux_mmap", "__formula_linux_poll", "entry", "test_files", "test_memory", "test_interprocess"}
+			if !elf_check_symbols(arena, sys_p, sys_syms[:]) do return false
+		}
+
+		ans_p, ap_ok := join_repo_path(arena, repo_root, "build/test/examples/debug/answer")
+		if ap_ok && os.exists(ans_p) {
+			ans_syms := [2]string{"_start", "entry"}
+			if !elf_check_symbols(arena, ans_p, ans_syms[:]) do return false
+		}
+		return true
+	}
+}

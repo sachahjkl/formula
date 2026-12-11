@@ -1,0 +1,486 @@
+#module commands
+
+// Documentation, example execution, symbol reference check, and static site
+// verification (`formulatool docs-verify`).
+
+#import "base:target"
+#import "std:collections"
+#import "std:devenv/project"
+#import "std:encoding/json"
+#import "std:format"
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+
+docs_is_ident_char :: proc "contextless" (ch: u8) -> bool {
+	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_'
+}
+
+docs_is_upper_ident :: proc "contextless" (text: string) -> bool {
+	if len(text) < 2 || text[0] < 'A' || text[0] > 'Z' do return false
+	for i := 1; i < len(text); i += 1 {
+		if !docs_is_ident_char(text[i]) do return false
+	}
+	return true
+}
+
+docs_run_example_snippet :: proc(arena: ^memory.Growing_Arena, compiler_bin: string, repo_root: string, modus_args: []string, ex_path: string, snippet: string) -> bool {
+	mark := memory.growing_arena_mark(arena)
+	defer memory.growing_arena_reset(arena, mark)
+
+	src := snippet
+	if !strings.has_prefix(strings.trim_space(src), "#module ") {
+		b := strings.builder_make(0, memory.growing_arena_allocator(arena))
+		if !append_str(&b, "#module _doc_example\n\n") ||
+		   !append_str(&b, src) ||
+		   !append_byte(&b, '\n') {
+			return false
+		}
+		src = strings.to_string(&b)
+	}
+	if !write_file_bytes(ex_path, transmute([]u8)src) do return false
+	cmd := collections.array_make(string, 0, memory.growing_arena_allocator(arena))
+	if collections.append(&cmd, "run") != .None || collections.append(&cmd, ex_path) != .None do return out_of_memory()
+	if len(modus_args) > 0 && collections.append_slice(&cmd, modus_args) != .None do return out_of_memory()
+	res, ok := run_capture(arena, compiler_bin, collections.to_slice(&cmd))
+	if !ok || res.exit_code != 0 {
+		format.eprintln("formulatool: doc example failed: {}", ex_path)
+		write_stderr(transmute(string)res.stdout_bytes)
+		write_stderr(transmute(string)res.stderr_bytes)
+		return false
+	}
+	_ = repo_root
+	return true
+}
+
+docs_symbol_exists :: proc(qualified_list: []string, bare_list: []string, current_mod: string, code: string) -> bool {
+	if dot := strings.index_byte(code, '.'); dot > 0 && dot + 1 < len(code) {
+		for q in qualified_list {
+			if q == code do return true
+		}
+		return false
+	}
+	for b in bare_list {
+		if b == code do return true
+	}
+	_ = current_mod
+	return false
+}
+
+docs_check_inline_refs :: proc(arena: ^memory.Growing_Arena, where_label: string, doc: string, mod_names: []string, qualified_list: []string, bare_list: []string, current_mod: string) -> bool {
+	if len(doc) == 0 do return true
+	mark := memory.growing_arena_mark(arena)
+	defer memory.growing_arena_reset(arena, mark)
+
+	rest := doc
+	in_fence := false
+	all_ok := true
+	for {
+		line, more := strings.lines_iterator(&rest)
+		if !more do break
+		trimmed := strings.trim_space(line)
+		if strings.has_prefix(trimmed, "```") {
+			in_fence = !in_fence
+			continue
+		}
+		if in_fence do continue
+		at := 0
+		for at < len(line) {
+			rel := strings.index_byte(line[at:], '`')
+			if rel < 0 do break
+			tick := at + rel
+			end_rel := strings.index_byte(line[tick + 1:], '`')
+			if end_rel < 0 do break
+			code := line[tick + 1 : tick + 1 + end_rel]
+			at = tick + 1 + end_rel + 1
+			if dot := strings.index_byte(code, '.'); dot > 0 && dot + 1 < len(code) {
+				mod_part := code[:dot]
+				sym_part := code[dot + 1:]
+				known_mod := false
+				for mn in mod_names {
+					if mn == mod_part {
+						known_mod = true
+						break
+					}
+				}
+				if known_mod && sym_part != "fm" && sym_part != "md" && sym_part != "dll" && sym_part != "exe" && sym_part != "obj" && sym_part != "module" && sym_part != "json" && sym_part != "html" && sym_part != "txt" {
+					all_ident := true
+					for k in 0 ..< len(sym_part) {
+						if !docs_is_ident_char(sym_part[k]) do all_ident = false
+					}
+					if all_ident && !docs_symbol_exists(qualified_list, bare_list, current_mod, code) {
+						format.eprintln("formulatool: {}: unresolved symbol reference `{}`", where_label, code)
+						all_ok = false
+					}
+				}
+			} else if docs_is_upper_ident(code) && code != "Context" && code != "Allocator" && code != "Allocator_Error" && code != "Allocator_Mode" && code != "Allocator_Proc" && code != "Logger" && code != "Atomic" && code != "Source_Code_Location" {
+				if !docs_symbol_exists(qualified_list, bare_list, current_mod, code) {
+					format.eprintln("formulatool: {}: unresolved symbol reference `{}`", where_label, code)
+					all_ok = false
+				}
+			}
+		}
+	}
+	return all_ok
+}
+
+// Verifies that every `base:*` type/constant declaration emits complete structural
+// facts (`fields`, `members`, `variants`, `backing`, `size`, `align`, `type`).
+docs_check_base_decl :: proc(tape: ^json.Tape, doc_target: string, d_node: json.Value_Index, d_name: string) -> bool {
+	kind := tape_get_string(tape, d_node, "kind")
+	if kind == "struct" {
+		size := tape_get_int(tape, d_node, "size")
+		align := tape_get_int(tape, d_node, "align")
+		fields_arr, has_fields := json.tape_object_get(tape, d_node, "fields")
+		if size <= 0 || align <= 0 || !has_fields || json.tape_kind(tape, fields_arr) != .Array || json.tape_array_count(tape, fields_arr) == 0 {
+			format.eprintln("formulatool: {}.{}: base struct missing size, align, or fields", doc_target, d_name)
+			return false
+		}
+		f_idx, has_f := json.tape_array_first(tape, fields_arr)
+		for has_f {
+			if json.tape_kind(tape, f_idx) != .Object ||
+			   len(tape_get_string(tape, f_idx, "name")) == 0 ||
+			   len(tape_get_string(tape, f_idx, "type")) == 0 ||
+			   len(tape_get_string(tape, f_idx, "doc")) == 0 ||
+			   tape_get_int(tape, f_idx, "size") <= 0 {
+				format.eprintln("formulatool: {}.{}: base struct field missing name, type, size, or doc", doc_target, d_name)
+				return false
+			}
+			f_idx, has_f = json.tape_array_next(tape, fields_arr, f_idx)
+		}
+	} else if kind == "enum" {
+		size := tape_get_int(tape, d_node, "size")
+		align := tape_get_int(tape, d_node, "align")
+		backing := tape_get_string(tape, d_node, "backing")
+		members_arr, has_members := json.tape_object_get(tape, d_node, "members")
+		if size <= 0 || align <= 0 || len(backing) == 0 || !has_members || json.tape_kind(tape, members_arr) != .Array || json.tape_array_count(tape, members_arr) == 0 {
+			format.eprintln("formulatool: {}.{}: base enum missing backing, size, align, or members", doc_target, d_name)
+			return false
+		}
+		m_idx, has_m := json.tape_array_first(tape, members_arr)
+		for has_m {
+			if json.tape_kind(tape, m_idx) != .Object ||
+			   len(tape_get_string(tape, m_idx, "name")) == 0 ||
+			   len(tape_get_string(tape, m_idx, "doc")) == 0 {
+				format.eprintln("formulatool: {}.{}: base enum member missing name or doc", doc_target, d_name)
+				return false
+			}
+			m_idx, has_m = json.tape_array_next(tape, members_arr, m_idx)
+		}
+	} else if kind == "union" {
+		vars_arr, has_vars := json.tape_object_get(tape, d_node, "variants")
+		if !has_vars || json.tape_kind(tape, vars_arr) != .Array || json.tape_array_count(tape, vars_arr) == 0 {
+			format.eprintln("formulatool: {}.{}: base union missing variants", doc_target, d_name)
+			return false
+		}
+		v_idx, has_v := json.tape_array_first(tape, vars_arr)
+		for has_v {
+			if json.tape_kind(tape, v_idx) != .Object ||
+			   len(tape_get_string(tape, v_idx, "type")) == 0 ||
+			   len(tape_get_string(tape, v_idx, "doc")) == 0 {
+				format.eprintln("formulatool: {}.{}: base union variant missing type or doc", doc_target, d_name)
+				return false
+			}
+			v_idx, has_v = json.tape_array_next(tape, vars_arr, v_idx)
+		}
+	} else if kind == "const" {
+		if len(tape_get_string(tape, d_node, "type")) == 0 {
+			format.eprintln("formulatool: {}.{}: base const missing type", doc_target, d_name)
+			return false
+		}
+	}
+	return true
+}
+
+// Verifies dual-compiler `tokens`/`docs` determinism, checks doc symbol refs,
+// runs all fenced ```formula examples in `library/` and `site/SKILL.md`, and
+// builds + verifies the static site.
+docs_verify :: proc(arena: ^memory.Growing_Arena, repo_root: string) -> bool {
+	#if target.OS == .Windows {
+		return true
+	} else {
+		work := memory.growing_arena_make(os.heap_allocator(), 256 * 1024)
+		defer memory.growing_arena_destroy(&work)
+
+		scratch := memory.growing_arena_make(os.heap_allocator(), 65536)
+		defer memory.growing_arena_destroy(&scratch)
+
+		compiler_bin, cb_ok := ensure_selfhost_release(&work, repo_root, false)
+		if !cb_ok do return false
+
+		// 1. Thread-determinism byte equality for `formula tokens library/binary/elf/elf.fm`.
+		elf_fm, ef_ok := join_repo_path(&work, repo_root, "library/binary/elf/elf.fm")
+		if !ef_ok do return false
+		tok_a := [4]string{"--threads", "1", "tokens", elf_fm}
+		tok_b := [4]string{"--threads", "16", "tokens", elf_fm}
+		ta_res, ta_ok := run_capture(&work, compiler_bin, tok_a[:])
+		tb_res, tb_ok := run_capture(&work, compiler_bin, tok_b[:])
+		if !ta_ok || !tb_ok || ta_res.exit_code != 0 || tb_res.exit_code != 0 {
+			write_stderr("formulatool: formula tokens failed\n")
+			return false
+		}
+		if !outputs_equal_report("library/binary/elf/elf.fm", "tokens JSON on 1 thread vs 16 threads", ta_res.stdout_bytes, tb_res.stdout_bytes) {
+			return false
+		}
+
+		// 2. Discover all base:* and library/* targets.
+		modus_dir, md_ok := join_repo_path(&work, repo_root, "build/modus")
+		has_modus := md_ok && os.is_dir(modus_dir)
+		modus_all_args: [10]string
+		modus_args: []string
+		work_alloc := memory.growing_arena_allocator(&work)
+		if has_modus {
+			coll_ok: bool
+			modus_all_args, coll_ok = modus_collection_arguments(&work, modus_dir)
+			if !coll_ok do return false
+			modus_args = modus_all_args[:2]
+		}
+
+		targets := collections.array_make(string, 0, work_alloc)
+		builtins := [5]string{"base:builtin", "base:compiler", "base:intrinsics", "base:target", "base:runtime"}
+		if collections.append_slice(&targets, builtins[:]) != .None do return out_of_memory()
+		lib_mods, lm_ok := discover_library_modules(&work, &scratch, repo_root, has_modus)
+		if !lm_ok do return false
+		for m in lib_mods {
+			if m.is_builtin do continue
+			target_path, tp_ok := join_repo_path(&work, repo_root, m.rel_target)
+			if !tp_ok do return false
+			if collections.append(&targets, target_path) != .None do return out_of_memory()
+		}
+		target_list := collections.to_slice(&targets)
+
+		// 3. Dual-compiler `docs` JSON byte equality + symbol index & doc collection.
+		mod_names := collections.array_make(string, 0, work_alloc)
+		qualified_syms := collections.array_make(string, 0, work_alloc)
+		bare_syms := collections.array_make(string, 0, work_alloc)
+		doc_texts := collections.array_make(string, 0, work_alloc)
+		doc_labels := collections.array_make(string, 0, work_alloc)
+		doc_mods := collections.array_make(string, 0, work_alloc)
+		examples := collections.array_make(string, 0, work_alloc)
+
+		for doc_target in target_list {
+			scratch_mark := memory.growing_arena_mark(&scratch)
+			scratch_alloc := memory.growing_arena_allocator(&scratch)
+			cmd_a := collections.array_make(string, 0, scratch_alloc)
+			cmd_b := collections.array_make(string, 0, scratch_alloc)
+			head_a := [4]string{"--threads", "1", "docs", doc_target}
+			head_b := [4]string{"--threads", "16", "docs", doc_target}
+			if collections.append_slice(&cmd_a, head_a[:]) != .None || collections.append_slice(&cmd_b, head_b[:]) != .None do return out_of_memory()
+			if len(modus_args) > 0 {
+				if collections.append_slice(&cmd_a, modus_args) != .None || collections.append_slice(&cmd_b, modus_args) != .None do return out_of_memory()
+			}
+
+			a_res, a_ok := run_capture(&scratch, compiler_bin, collections.to_slice(&cmd_a))
+			b_res, b_ok := run_capture(&scratch, compiler_bin, collections.to_slice(&cmd_b))
+			if !a_ok || !b_ok || a_res.exit_code != 0 || b_res.exit_code != 0 {
+				return fail("formula docs failed for ", doc_target)
+			}
+			if !outputs_equal_report(doc_target, "docs JSON on 1 thread vs 16 threads", a_res.stdout_bytes, b_res.stdout_bytes) {
+				return false
+			}
+
+			tape, parse_err := json.tape_parse(transmute(string)a_res.stdout_bytes, json.Parse_Options{}, scratch_alloc)
+			if parse_err.kind != .None {
+				return fail("invalid docs JSON for ", doc_target)
+			}
+			root := json.tape_root(&tape)
+			m_name_tmp := tape_get_string(&tape, root, "module")
+			m_path_tmp := tape_get_string(&tape, root, "path")
+			m_doc_tmp := tape_get_string(&tape, root, "doc")
+			m_name, _ := memory.growing_arena_clone_string(&work, m_name_tmp)
+			m_path, _ := memory.growing_arena_clone_string(&work, m_path_tmp)
+			m_doc, _ := memory.growing_arena_clone_string(&work, m_doc_tmp)
+			if len(m_name) > 0 {
+				_ = collections.append(&mod_names, m_name)
+			}
+			if len(m_doc) > 0 {
+				_ = collections.append(&doc_texts, m_doc)
+				_ = collections.append(&doc_labels, m_path)
+				_ = collections.append(&doc_mods, m_name)
+				m_blocks, mb_err := project.extract_fenced_blocks(m_doc, "formula", work_alloc)
+				if mb_err != .None do return out_of_memory()
+				for block in m_blocks {
+					if collections.append(&examples, block.body) != .None do return out_of_memory()
+				}
+			}
+
+			decls_node, has_decls := json.tape_object_get(&tape, root, "declarations")
+			if has_decls && json.tape_kind(&tape, decls_node) == .Array {
+				d_node, has_d := json.tape_array_first(&tape, decls_node)
+				for has_d {
+					if json.tape_kind(&tape, d_node) == .Object {
+						d_name_tmp := tape_get_string(&tape, d_node, "name")
+						d_doc_tmp := tape_get_string(&tape, d_node, "doc")
+						if strings.has_prefix(doc_target, "base:") {
+							if !docs_check_base_decl(&tape, doc_target, d_node, d_name_tmp) {
+								return false
+							}
+						}
+						d_name, _ := memory.growing_arena_clone_string(&work, d_name_tmp)
+						d_doc, _ := memory.growing_arena_clone_string(&work, d_doc_tmp)
+						if len(d_name) > 0 {
+							_ = collections.append(&bare_syms, d_name)
+							q := format.to_string("{}.{}", m_name, d_name, allocator = work_alloc)
+							if len(q) > 0 {
+								_ = collections.append(&qualified_syms, q)
+							}
+						}
+						// Internal compiler source declarations (`src/*`) carry implementation
+						// comments rather than cross-referenced public API prose; module-level
+						// `doc.fm` overviews are still checked above.
+						if len(d_doc) > 0 && !strings.has_prefix(m_path, "src/") {
+							lbl := format.to_string("{}.{}", m_path, d_name, allocator = work_alloc)
+							_ = collections.append(&doc_texts, d_doc)
+							_ = collections.append(&doc_labels, lbl)
+							_ = collections.append(&doc_mods, m_name)
+							d_blocks, db_err := project.extract_fenced_blocks(d_doc, "formula", work_alloc)
+							if db_err != .None do return out_of_memory()
+							for block in d_blocks {
+								if collections.append(&examples, block.body) != .None do return out_of_memory()
+							}
+						}
+					}
+					d_node, has_d = json.tape_array_next(&tape, decls_node, d_node)
+				}
+			}
+			memory.growing_arena_reset(&scratch, scratch_mark)
+		}
+
+		// 4. Verify all inline symbol references across all collected docs.
+		mod_name_slice := collections.to_slice(&mod_names)
+		qual_slice := collections.to_slice(&qualified_syms)
+		bare_slice := collections.to_slice(&bare_syms)
+		dt_slice := collections.to_slice(&doc_texts)
+		dl_slice := collections.to_slice(&doc_labels)
+		dm_slice := collections.to_slice(&doc_mods)
+		refs_ok := true
+		for i in 0 ..< len(dt_slice) {
+			if !docs_check_inline_refs(&work, dl_slice[i], dt_slice[i], mod_name_slice, qual_slice, bare_slice, dm_slice[i]) {
+				refs_ok = false
+			}
+		}
+		if !refs_ok do return false
+
+		// 5. Execute all fenced ```formula doc examples + site/SKILL.md examples using the self-hosted release compiler.
+		example_compiler := compiler_bin
+		tmp_dir, td_ok := join_repo_path(&work, repo_root, "build/test/docs/tmp")
+		if !td_ok || !make_directory_all(tmp_dir) do return false
+
+		ex_slice := collections.to_slice(&examples)
+		if len(ex_slice) == 0 {
+			write_stderr("formulatool: expected at least one runnable ```formula doc example\n")
+			return false
+		}
+		for i in 0 ..< len(ex_slice) {
+			ex_path := format.to_string("{}/doc_example_{}.fm", tmp_dir, i + 1, allocator = work_alloc)
+			if len(ex_path) == 0 do return out_of_memory()
+			if !docs_run_example_snippet(&work, example_compiler, repo_root, modus_args, ex_path, ex_slice[i]) {
+				return false
+			}
+		}
+
+		skill_path, sp_ok := join_repo_path(&work, repo_root, "site/SKILL.md")
+		if !sp_ok do return false
+		skill_bytes, sr_ok := read_file_bytes(&work, skill_path)
+		if !sr_ok do return false
+		skill_blocks, sb_err := project.extract_fenced_blocks(transmute(string)skill_bytes, "formula", work_alloc)
+		if sb_err != .None do return out_of_memory()
+		if len(skill_blocks) == 0 {
+			write_stderr("formulatool: expected at least one runnable ```formula example in site/SKILL.md\n")
+			return false
+		}
+		for block, i in skill_blocks {
+			sk_path := format.to_string("{}/skill_example_{}.fm", tmp_dir, i + 1, allocator = work_alloc)
+			if len(sk_path) == 0 do return out_of_memory()
+			if !docs_run_example_snippet(&work, example_compiler, repo_root, modus_args, sk_path, block.body) {
+				return false
+			}
+		}
+
+		// 6. Build the full static site into `build/site` and verify key generated pages.
+		if command_site(&work, repo_root, "") != 0 {
+			return false
+		}
+		required_pages := [21]string{
+			"build/site/index.html",
+			"build/site/benchmarks/index.html",
+			"build/site/changelog.html",
+			"build/site/changelog.xml",
+			"build/site/style.css",
+			"build/site/asciinema.js",
+			"build/site/demo.cast",
+			"build/site/SKILL.md",
+			"build/site/guide/index.html",
+			"build/site/notes/index.html",
+			"build/site/sources/index.html",
+			"build/site/ref/index.html",
+			"build/site/ref/base/builtin/index.html",
+			"build/site/ref/base/compiler/index.html",
+			"build/site/ref/base/intrinsics/index.html",
+			"build/site/ref/base/runtime/index.html",
+			"build/site/ref/base/target/index.html",
+			"build/site/ref/std/text/utf8/index.html",
+			"build/site/search-index.json",
+			"build/site/sitemap.xml",
+			"build/site/robots.txt",
+		}
+		for rel_page in required_pages {
+			p, p_ok := join_repo_path(&work, repo_root, rel_page)
+			if !p_ok || !os.exists(p) {
+				return fail("expected generated site file missing: ", rel_page)
+			}
+		}
+		Base_Page_Check :: struct {
+			rel_path: string,
+			needle:   string,
+		}
+		base_checks := [18]Base_Page_Check{
+			// Each page names its one address, the sitemap lists it, and robots.txt names the sitemap.
+			{"build/site/ref/std/strings/index.html", "<link rel=\"canonical\" href=\"https://formula.modus.systems/ref/std/strings/\">"},
+			{"build/site/sitemap.xml", "<url><loc>https://formula.modus.systems/guide/</loc></url>"},
+			{"build/site/sitemap.xml", "<url><loc>https://formula.modus.systems/ref/std/strings/</loc></url>"},
+			{"build/site/robots.txt", "Sitemap: https://formula.modus.systems/sitemap.xml"},
+			// The download section of the home page holds the changes of the newest version (its date changes at each release).
+			{"build/site/index.html", "</div>\n<div class=\"download-changes\">\n<h3>What changed <time datetime=\""},
+			// The ratio of the home page and the table of the benchmarks page come from benchmarks/results.tsv.
+			{"build/site/index.html", " of <code>clang -O2</code>, geometric mean of "},
+			{"build/site/benchmarks/index.html", "<tr><td><code>matmul</code></td>"},
+			// The oldest version never changes, so its rendered heading, its feed entry and its search entry are exact.
+			{"build/site/changelog.html", "<h2 id=\"0.1.0\"><a href=\"#0.1.0\">0.1.0</a> <time datetime=\"2026-12-03\">2026-12-03</time></h2>"},
+			{"build/site/changelog.xml", "<entry>\n<title>Formula 0.1.0</title>\n<id>https://formula.modus.systems/changelog#0.1.0</id>\n"},
+			{"build/site/guide/index.html", "<li><a href=\"../changelog.html\">Changelog</a></li>"},
+			{"build/site/search-index.json", "{\"label\":\"Changelog: 0.1.0\",\"name\":\"0.1.0\",\"section\":\"changelog\",\"kind\":\"version\",\"signature\":\"\",\"doc\":\"2026-12-03\",\"path\":\"changelog.html#0.1.0\"}"},
+			{"build/site/search-index.json", "{\"label\":\"The report of the translator\",\"name\":\"The report of the translator\",\"section\":\"changelog\",\"kind\":\"change\",\"signature\":\"\",\"doc\":\"Added in 0.1.0, 2026-12-03\",\"path\":\"changelog.html#0.1.0\"}"},
+			{"build/site/ref/base/builtin/index.html", "assertion_failed"},
+			{"build/site/ref/base/builtin/index.html", "Seq_Cst"},
+			{"build/site/ref/base/builtin/index.html", "The present value when non-nil."},
+			{"build/site/ref/base/compiler/index.html", "Workspace_Mode"},
+			{"build/site/ref/base/compiler/index.html", "Parsed_All"},
+			{"build/site/ref/base/target/index.html", "Freestanding"},
+		}
+		for bc in base_checks {
+			bp, bp_ok := join_repo_path(&work, repo_root, bc.rel_path)
+			if !bp_ok {
+				return false
+			}
+			b_bytes, br_ok := read_file_bytes(&work, bp)
+			if !br_ok || !strings.contains(transmute(string)b_bytes, bc.needle) {
+				format.eprintln("formulatool: {} missing expected rendered content '{}'", bc.rel_path, bc.needle)
+				return false
+			}
+		}
+		if idx_p, idx_p_ok := join_repo_path(&work, repo_root, "build/site/search-index.json"); idx_p_ok {
+			if idx_bytes, idx_ok := read_file_bytes(&work, idx_p); idx_ok {
+				idx_text := transmute(string)idx_bytes
+				if !strings.contains(idx_text, "\"label\":\"std:temporal.Instant\"") || !strings.contains(idx_text, "\"path\":\"ref/std/temporal/#Instant\"") {
+					write_stderr("formulatool: generated search-index.json is missing expected symbol entries (e.g. std:temporal.Instant)\n")
+					return false
+				}
+			} else {
+				write_stderr("formulatool: cannot read generated build/site/search-index.json\n")
+				return false
+			}
+		}
+		return true
+	}
+}

@@ -1,0 +1,586 @@
+#module commands
+
+// Self-tool verification (`formulatool self-tool` / `test-step self_tool`):
+// builds `tools/formulatool` for Linux and Windows, verifies PE32+ stack
+// probes, and exercises its subcommands end-to-end.
+
+#import "base:target"
+#import "std:devenv/project"
+#import "std:format"
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+
+// Verifies PE32+ SizeOfStackCommit == 0x1000 and `.text` guard-page stack probes (`test byte ptr [rsp], 0`).
+self_tool_pe_stack_probes_check :: proc(bytes: []u8, label: string) -> (probe_count: int, ok: bool) {
+	pe_off := int(read_u32_le(bytes, 0x3C))
+	optional := pe_off + 24
+	stack_commit := read_u64_le(bytes, optional + 80)
+	if stack_commit != u64(0x1000) {
+		format.eprintln("formulatool: {} SizeOfStackCommit expected 0x1000, got 0x{:x}", label, stack_commit)
+		return 0, false
+	}
+
+	section_count := int(read_u16_le(bytes, pe_off + 6))
+	table := optional + 240
+	found_text := false
+	probes := 0
+	for index in 0 ..< section_count {
+		at := table + 40 * index
+		if trim_right_zero_bytes(bytes[at : at + 8]) == ".text" {
+			found_text = true
+			sec_size := int(read_u32_le(bytes, at + 8))
+			file_size := int(read_u32_le(bytes, at + 16))
+			file_at := int(read_u32_le(bytes, at + 20))
+			scan_len := sec_size
+			if file_size < scan_len do scan_len = file_size
+			if file_at < 0 || file_at + scan_len > len(bytes) {
+				return 0, pe_fail(label, ".text section runs past the file")
+			}
+			for i := file_at; i + 4 <= file_at + scan_len; i += 1 {
+				if bytes[i] == 0xF6 && bytes[i + 1] == 0x04 && bytes[i + 2] == 0x24 && bytes[i + 3] == 0x00 {
+					probes += 1
+				}
+			}
+			break
+		}
+	}
+	if !found_text {
+		return 0, pe_fail(label, "missing .text section for stack probe verification")
+	}
+	if probes <= 0 {
+		return 0, pe_fail(label, "expected PE stack guard-page probes (`f6 04 24 00`) in .text")
+	}
+	return probes, true
+}
+
+// Verifies compiling `tools/formulatool` into standalone Linux ELF64 and Windows
+// PE32+ binaries via self-hosted `build/formula` (debug + `--release` +
+// thread determinism) and exercising its subcommands (`check`, `modules`,
+// `help`, `docs`, single-file `test`, `site`, `release-changelog`, `package`,
+// `bench` on Linux, and negative `check`).
+command_self_tool :: proc(arena: ^memory.Growing_Arena, repo_root: string) -> int {
+	mark := memory.growing_arena_mark(arena)
+	defer memory.growing_arena_reset(arena, mark)
+
+	compiler_bin, comp_ok := ensure_selfhost_release(arena, repo_root, false)
+	if !comp_ok {
+		write_stderr("formulatool: cannot locate or build self-hosted release compiler for self_tool\n")
+		return 1
+	}
+
+	st_root, sr_ok := join_repo_path(arena, repo_root, "build/self_tool")
+	fm_build, fb_ok := join_repo_path(arena, repo_root, "tools/formulatool/build.fm")
+	if !sr_ok || !fb_ok {
+		write_stderr("formulatool: self_tool cannot resolve paths under repo_root\n")
+		return 1
+	}
+	if !make_directory_all(st_root) do return 1
+
+	c_out, co_ok := join_path(arena, st_root, "debug")
+	rel_out, ro_ok := join_path(arena, st_root, "release")
+	if !co_ok || !ro_ok {
+		write_stderr("formulatool: self_tool cannot resolve debug/release output paths\n")
+		return 1
+	}
+	if !make_directory_all(c_out) || !make_directory_all(rel_out) do return 1
+
+	host_bin := ""
+	release_bin := ""
+
+	#if target.OS == .Windows {
+		w_args := [6]string{"build", fm_build, "--define", "TARGET_OS=Windows", "--out", c_out}
+		w_res, w_ok := run_capture(arena, compiler_bin, w_args[:])
+		if !w_ok || w_res.exit_code != 0 {
+			write_stderr("formulatool: build of tools/formulatool (Windows) failed\n")
+			write_stderr(transmute(string)w_res.stdout_bytes)
+			write_stderr(transmute(string)w_res.stderr_bytes)
+			return 1
+		}
+		hb, hb_ok := join_path(arena, c_out, "formulatool.exe")
+		if !hb_ok {
+			write_stderr("formulatool: self_tool cannot resolve debug formulatool.exe path\n")
+			return 1
+		}
+		host_bin = hb
+		{
+			bin_mark := memory.growing_arena_mark(arena)
+			defer memory.growing_arena_reset(arena, bin_mark)
+			exe_b, exer_ok := read_file_bytes(arena, host_bin)
+			if !exer_ok do return 1
+			if !windows_pe_headers_check(arena, exe_b, host_bin, nil) do return 1
+			win_probes, wp_ok := self_tool_pe_stack_probes_check(exe_b, host_bin)
+			if !wp_ok do return 1
+			format.println("self_tool: Windows PE verified ({}: SizeOfStackCommit=0x1000, {} stack probes)", host_bin, win_probes)
+		}
+
+		wr_args := [7]string{"build", fm_build, "--release", "--define", "TARGET_OS=Windows", "--out", rel_out}
+		wr_res, wr_ok := run_capture(arena, compiler_bin, wr_args[:])
+		if !wr_ok || wr_res.exit_code != 0 {
+			write_stderr("formulatool: release build of tools/formulatool (Windows) failed\n")
+			write_stderr(transmute(string)wr_res.stdout_bytes)
+			write_stderr(transmute(string)wr_res.stderr_bytes)
+			return 1
+		}
+		rb, rb_ok := join_path(arena, rel_out, "formulatool.exe")
+		if !rb_ok {
+			write_stderr("formulatool: self_tool cannot resolve release formulatool.exe path\n")
+			return 1
+		}
+		release_bin = rb
+		{
+			bin_mark := memory.growing_arena_mark(arena)
+			defer memory.growing_arena_reset(arena, bin_mark)
+			rel_b, relr_ok := read_file_bytes(arena, release_bin)
+			if !relr_ok do return 1
+			if !windows_pe_headers_check(arena, rel_b, release_bin, nil) do return 1
+			rel_probes, rp_ok := self_tool_pe_stack_probes_check(rel_b, release_bin)
+			if !rp_ok do return 1
+			format.println("self_tool: Windows PE verified ({}: SizeOfStackCommit=0x1000, {} stack probes)", release_bin, rel_probes)
+		}
+
+		l_args := [6]string{"build", fm_build, "--define", "TARGET_OS=Linux", "--out", c_out}
+		l_res, l_ok := run_capture(arena, compiler_bin, l_args[:])
+		if !l_ok || l_res.exit_code != 0 {
+			write_stderr("formulatool: cross-build of tools/formulatool (Linux) failed\n")
+			write_stderr(transmute(string)l_res.stdout_bytes)
+			write_stderr(transmute(string)l_res.stderr_bytes)
+			return 1
+		}
+		{
+			bin_mark := memory.growing_arena_mark(arena)
+			defer memory.growing_arena_reset(arena, bin_mark)
+			elf_p, ep_ok := join_path(arena, c_out, "formulatool")
+			if !ep_ok {
+				write_stderr("formulatool: self_tool cannot resolve cross-compiled formulatool path\n")
+				return 1
+			}
+			elf_b, er_ok := read_file_bytes(arena, elf_p)
+			if !er_ok || len(elf_b) < 64 || elf_b[0] != 0x7F || elf_b[1] != 'E' || elf_b[2] != 'L' || elf_b[3] != 'F' {
+				write_stderr("formulatool: cross-compiled formulatool has missing or invalid ELF64 header\n")
+				return 1
+			}
+		}
+	} else {
+		h_out, ho_ok := join_path(arena, st_root, "debug2")
+		if !ho_ok || !make_directory_all(h_out) do return 1
+
+		c_args := [6]string{"--threads", "1", "build", fm_build, "--out", c_out}
+		h_args := [6]string{"--threads", "16", "build", fm_build, "--out", h_out}
+		c_res, c_ok := run_capture(arena, compiler_bin, c_args[:])
+		h_res, h_ok := run_capture(arena, compiler_bin, h_args[:])
+		if !c_ok || c_res.exit_code != 0 || !h_ok || h_res.exit_code != 0 {
+			write_stderr("formulatool: build of tools/formulatool failed\n")
+			write_stderr(transmute(string)c_res.stdout_bytes)
+			write_stderr(transmute(string)c_res.stderr_bytes)
+			write_stderr(transmute(string)h_res.stdout_bytes)
+			write_stderr(transmute(string)h_res.stderr_bytes)
+			return 1
+		}
+		hb, hb_ok := join_path(arena, c_out, "formulatool")
+		chb, chb_ok := join_path(arena, h_out, "formulatool")
+		if !hb_ok || !chb_ok {
+			write_stderr("formulatool: self_tool cannot resolve Linux debug binary paths\n")
+			return 1
+		}
+		host_bin = hb
+		{
+			bin_mark := memory.growing_arena_mark(arena)
+			defer memory.growing_arena_reset(arena, bin_mark)
+			c_bytes, cr_ok := read_file_bytes(arena, host_bin)
+			h_bytes, hr_ok := read_file_bytes(arena, chb)
+			if !cr_ok || !hr_ok || !memory.bytes_equal(c_bytes, h_bytes) {
+				write_stderr("formulatool: tools/formulatool binaries differ across thread counts\n")
+				return 1
+			}
+		}
+
+		r_args := [5]string{"build", fm_build, "--release", "--out", rel_out}
+		r_res, r_ok := run_capture(arena, compiler_bin, r_args[:])
+		if !r_ok || r_res.exit_code != 0 {
+			write_stderr("formulatool: release build of tools/formulatool failed\n")
+			write_stderr(transmute(string)r_res.stdout_bytes)
+			write_stderr(transmute(string)r_res.stderr_bytes)
+			return 1
+		}
+		rb, rb_ok := join_path(arena, rel_out, "formulatool")
+		if !rb_ok {
+			write_stderr("formulatool: self_tool cannot resolve release binary path\n")
+			return 1
+		}
+		release_bin = rb
+
+		w_args := [6]string{"build", fm_build, "--define", "TARGET_OS=Windows", "--out", c_out}
+		w_res, w_ok := run_capture(arena, compiler_bin, w_args[:])
+		if !w_ok || w_res.exit_code != 0 {
+			write_stderr("formulatool: Windows cross-build of tools/formulatool failed\n")
+			write_stderr(transmute(string)w_res.stdout_bytes)
+			write_stderr(transmute(string)w_res.stderr_bytes)
+			return 1
+		}
+		{
+			bin_mark := memory.growing_arena_mark(arena)
+			defer memory.growing_arena_reset(arena, bin_mark)
+			w_exe, we_ok := join_path(arena, c_out, "formulatool.exe")
+			if !we_ok {
+				write_stderr("formulatool: self_tool cannot resolve cross-compiled formulatool.exe path\n")
+				return 1
+			}
+			w_bytes, wr_ok := read_file_bytes(arena, w_exe)
+			if !wr_ok do return 1
+			if !windows_pe_headers_check(arena, w_bytes, w_exe, nil) do return 1
+			w_probes, wp_ok := self_tool_pe_stack_probes_check(w_bytes, w_exe)
+			if !wp_ok do return 1
+			format.println("self_tool: Windows PE verified ({}: SizeOfStackCommit=0x1000, {} stack probes)", w_exe, w_probes)
+		}
+	}
+
+	// Execute `check`, `modules`, `help`, `docs`, single-file `test`, `site`,
+	// `release-changelog`, `package`, `bench` (Linux), and negative `check`.
+	chk_args := [3]string{"--root", repo_root, "check"}
+	chk_res, chk_ok := run_capture(arena, host_bin, chk_args[:])
+	chk_text := transmute(string)chk_res.stdout_bytes
+	if !chk_ok || chk_res.exit_code != 0 || !strings.contains(chk_text, "check ok") {
+		write_stderr("formulatool: self_tool check failed\n")
+		return 1
+	}
+	rchk_res, rchk_ok := run_capture(arena, release_bin, chk_args[:])
+	if !rchk_ok || rchk_res.exit_code != 0 || transmute(string)rchk_res.stdout_bytes != chk_text {
+		write_stderr("formulatool: self_tool release check differed\n")
+		return 1
+	}
+
+	mod_args := [3]string{"--root", repo_root, "modules"}
+	mod_res, mod_ok := run_capture(arena, host_bin, mod_args[:])
+	mod_text := transmute(string)mod_res.stdout_bytes
+	if !mod_ok || mod_res.exit_code != 0 ||
+	   !strings.contains(mod_text, "std:os") ||
+	   !strings.contains(mod_text, "std:memory") ||
+	   !strings.contains(mod_text, "std:strings") ||
+	   !strings.contains(mod_text, "std:threads") {
+		write_stderr("formulatool: self_tool modules failed\n")
+		return 1
+	}
+
+	// The help and the errors of the command line come from the records of `main.fm` (std:command_line).
+	help_args := [1]string{"--help"}
+	help_res, help_ok := run_capture(arena, host_bin, help_args[:])
+	help_text := transmute(string)help_res.stdout_bytes
+	if !help_ok || help_res.exit_code != 0 || strings.contains(help_text, "\x1b") ||
+	   !strings.contains(help_text, "formulatool <command> [flags] [arguments]") ||
+	   !strings.contains(help_text, "--root <folder>") ||
+	   !strings.contains(help_text, "keygen") ||
+	   !strings.contains(help_text, "sign") ||
+	   !strings.contains(help_text, "verify") ||
+	   !strings.contains(help_text, "measure") ||
+	   !strings.contains(help_text, "efi-run") ||
+	   !strings.contains(help_text, "fuzz") ||
+	   !strings.contains(help_text, "site") ||
+	   !strings.contains(help_text, "migrate") {
+		write_stderr("formulatool: self_tool help failed or missing commands\n")
+		write_stderr(help_text)
+		return 1
+	}
+	typo_args := [1]string{"tset"}
+	typo_res, typo_ok := run_capture(arena, host_bin, typo_args[:])
+	typo_text := transmute(string)typo_res.stderr_bytes
+	if !typo_ok || typo_res.exit_code != 2 || strings.contains(typo_text, "\x1b") ||
+	   !strings.contains(typo_text, "error: no command is named tset") || !strings.contains(typo_text, "help: did you mean test?") {
+		write_stderr("formulatool: self_tool: a mistyped command did not propose the closest one\n")
+		write_stderr(typo_text)
+		return 1
+	}
+
+	utf8_mod, um_ok := join_repo_path(arena, repo_root, "library/text/utf8")
+	if !um_ok {
+		write_stderr("formulatool: self_tool cannot resolve library/text/utf8 path\n")
+		return 1
+	}
+	docs_args := [2]string{"docs", utf8_mod}
+	docs_res, docs_ok := run_capture(arena, host_bin, docs_args[:])
+	docs_text := transmute(string)docs_res.stdout_bytes
+	if !docs_ok || docs_res.exit_code != 0 ||
+	   !strings.contains(docs_text, "<!DOCTYPE html>") ||
+	   !strings.contains(docs_text, "#module utf8") ||
+	   !strings.contains(docs_text, "is_ascii") ||
+	   !strings.contains(docs_text, "proc_group") ||
+	   !strings.contains(docs_text, "Overloads") ||
+	   !strings.contains(docs_text, "</html>") {
+		write_stderr("formulatool: self_tool docs library/text/utf8 failed\n")
+		write_stderr(transmute(string)docs_res.stderr_bytes)
+		return 1
+	}
+
+	test_utf8_args := [4]string{"--root", repo_root, "test", "tests/stdlib_utf8.fm"}
+	tu_res, tu_ok := run_capture(arena, host_bin, test_utf8_args[:])
+	if !tu_ok || tu_res.exit_code != 0 || !strings.contains(transmute(string)tu_res.stdout_bytes, " ✓ 1 passed  ·  1 file in ") {
+		write_stderr("formulatool: self_tool targeted test failed\n")
+		write_stderr(transmute(string)tu_res.stdout_bytes)
+		write_stderr(transmute(string)tu_res.stderr_bytes)
+		return 1
+	}
+
+	// Test `release-changelog` on an isolated temporary repository copy.
+	rel_repo, rr_ok := join_path(arena, st_root, "release_repo")
+	rel_frags, rf_ok := join_path(arena, rel_repo, "changelog.d")
+	if !rr_ok || !rf_ok {
+		write_stderr("formulatool: self_tool cannot resolve release_repo paths\n")
+		return 1
+	}
+	if os.exists(rel_repo) do _ = remove_tree(rel_repo)
+	if !make_directory_all(rel_frags) do return 1
+	defer _ = remove_tree(rel_repo)
+
+	rc_p, _ := join_path(arena, rel_repo, "CHANGELOG.md")
+	rm_p, _ := join_path(arena, rel_repo, "ROADMAP.md")
+	fr_p, _ := join_path(arena, rel_frags, "README.md")
+	fa_p, _ := join_path(arena, rel_frags, "20261203-100000-new-feature.md")
+	ff_p, _ := join_path(arena, rel_frags, "20261203-100100-bug-fix.md")
+	if !write_file_bytes(rc_p, transmute([]u8)string("# Changelog\n\n## [0.1.0] - 2026-01-01\n\n### Added\n\n- **Initial release**: baseline compiler.\n\n[0.1.0]: https://github.com/sachahjkl/formula/releases/tag/v0.1.0\n")) ||
+	   !write_file_bytes(rm_p, transmute([]u8)string("# Roadmap\n\n## Now\n\n- **Next item**: planned work.\n\n## Next\n\n## Later\n")) ||
+	   !write_file_bytes(fr_p, transmute([]u8)string("# changelog.d\n")) ||
+	   !write_file_bytes(fa_p, transmute([]u8)string("type: Added\n\n**New feature**: does a useful thing.\n")) ||
+	   !write_file_bytes(ff_p, transmute([]u8)string("type: Fixed\n\n**Bug fix**: resolves a corner case.\n")) {
+		write_stderr("formulatool: cannot seed temp repo for release-changelog test\n")
+		return 1
+	}
+	rlc_args := [5]string{"--root", rel_repo, "release-changelog", "0.3.0", "2026-12-03"}
+	rlc_res, rlc_ok := run_capture(arena, host_bin, rlc_args[:])
+	if !rlc_ok || rlc_res.exit_code != 0 || !strings.contains(transmute(string)rlc_res.stdout_bytes, "assembled CHANGELOG.md for 0.3.0 (2 fragments)") {
+		write_stderr("formulatool: self_tool release-changelog failed\n")
+		write_stderr(transmute(string)rlc_res.stdout_bytes)
+		write_stderr(transmute(string)rlc_res.stderr_bytes)
+		return 1
+	}
+	if os.exists(fa_p) || os.exists(ff_p) || !os.exists(fr_p) {
+		write_stderr("formulatool: self_tool release-changelog did not clean up fragments\n")
+		return 1
+	}
+	released_text := "# Changelog\n\n" +
+		"## [0.3.0] - 2026-12-03\n\n### Added\n\n- **New feature**: does a useful thing.\n\n### Fixed\n\n- **Bug fix**: resolves a corner case.\n\n" +
+		"## [0.1.0] - 2026-01-01\n\n### Added\n\n- **Initial release**: baseline compiler.\n\n" +
+		"[0.3.0]: https://github.com/sachahjkl/formula/releases/tag/v0.3.0\n" +
+		"[0.1.0]: https://github.com/sachahjkl/formula/releases/tag/v0.1.0\n"
+	if released_bytes, released_ok := read_file_bytes(arena, rc_p); !released_ok || transmute(string)released_bytes != released_text {
+		write_stderr("formulatool: self_tool release-changelog wrote another CHANGELOG.md\n")
+		return 1
+	}
+	rchk2_args := [3]string{"--root", rel_repo, "check"}
+	rchk2_res, rchk2_ok := run_capture(arena, host_bin, rchk2_args[:])
+	if !rchk2_ok || rchk2_res.exit_code != 0 || !strings.contains(transmute(string)rchk2_res.stdout_bytes, "check ok (0 fragments") {
+		write_stderr("formulatool: self_tool check after release-changelog failed\n")
+		write_stderr(transmute(string)rchk2_res.stdout_bytes)
+		write_stderr(transmute(string)rchk2_res.stderr_bytes)
+		return 1
+	}
+	notes_args := [4]string{"--root", rel_repo, "release-notes", "0.3.0"}
+	notes_res, notes_ok := run_capture(arena, host_bin, notes_args[:])
+	if !notes_ok || notes_res.exit_code != 0 ||
+	   transmute(string)notes_res.stdout_bytes != "### Added\n\n- **New feature**: does a useful thing.\n\n### Fixed\n\n- **Bug fix**: resolves a corner case.\n" {
+		write_stderr("formulatool: self_tool release-notes 0.3.0 printed other notes\n")
+		write_stderr(transmute(string)notes_res.stdout_bytes)
+		write_stderr(transmute(string)notes_res.stderr_bytes)
+		return 1
+	}
+	missing_notes_args := [4]string{"--root", rel_repo, "release-notes", "0.2.0"}
+	missing_notes_res, missing_notes_ok := run_capture(arena, host_bin, missing_notes_args[:])
+	if !missing_notes_ok || missing_notes_res.exit_code != 1 || transmute(string)missing_notes_res.stderr_bytes != "formulatool: CHANGELOG.md has no version 0.2.0\n" {
+		write_stderr("formulatool: self_tool release-notes accepted a version that the changelog does not have\n")
+		return 1
+	}
+
+	// `check` refuses `## [Unreleased]` and a version with no link, each on its line. The words of each refusal come
+	// from `std:devenv/project`, which `check` reads and `tests/stdlib_devenv_project.fm` tests: this step checks that
+	// `check` writes that one issue on its line, and keeps no copy of its words.
+	Changelog_Refusal :: struct {
+		changelog: string,
+		line:      int,
+	}
+	refusals := [2]Changelog_Refusal{
+		{"# Changelog\n\n## [Unreleased]\n\n## [0.1.0] - 2026-01-01\n\n### Added\n\n- **Initial release**: baseline compiler.\n\n[0.1.0]: https://github.com/sachahjkl/formula/releases/tag/v0.1.0\n", 3},
+		{"# Changelog\n\n## [0.1.0] - 2026-01-01\n\n### Added\n\n- **Initial release**: baseline compiler.\n", 3},
+	}
+	for refusal in refusals {
+		if !write_file_bytes(rc_p, transmute([]u8)refusal.changelog) {
+			write_stderr("formulatool: cannot write the changelog of the refusal test\n")
+			return 1
+		}
+		_, issues, issues_error := project.changelog_validate(refusal.changelog, memory.growing_arena_allocator(arena))
+		if issues_error != .None || len(issues) != 1 || issues[0].line != refusal.line {
+			return fail_status("self_tool: std:devenv/project does not give one issue on the line of the refusal in ", rc_p)
+		}
+		refusal_res, refusal_ok := run_capture(arena, host_bin, rchk2_args[:])
+		expected_error := fault_text(arena, rc_p, issues[0].line, issues[0].message)
+		if !refusal_ok || refusal_res.exit_code != 1 || transmute(string)refusal_res.stderr_bytes != expected_error {
+			write_stderr("formulatool: self_tool check did not refuse the changelog with the expected error\n")
+			write_stderr(expected_error)
+			write_stderr(transmute(string)refusal_res.stderr_bytes)
+			return 1
+		}
+	}
+
+	// Test `package` into an isolated temp directory.
+	pkg_dist, pd_ok := join_path(arena, st_root, "pkg_dist")
+	if !pd_ok {
+		write_stderr("formulatool: self_tool cannot resolve pkg_dist path\n")
+		return 1
+	}
+	if os.exists(pkg_dist) do _ = remove_tree(pkg_dist)
+	defer _ = remove_tree(pkg_dist)
+	pkg_args := [4]string{"--root", repo_root, "package", pkg_dist}
+	pkg_res, pkg_ok := run_capture(arena, host_bin, pkg_args[:])
+	pkg_text := transmute(string)pkg_res.stdout_bytes
+	if !pkg_ok || pkg_res.exit_code != 0 ||
+	   !strings.contains(pkg_text, "formulatool: packaged ") ||
+	   !strings.contains(pkg_text, "sha256=") ||
+	   !strings.contains(pkg_text, "formulatool: standalone archive smoke test passed") {
+		write_stderr("formulatool: self_tool package failed\n")
+		write_stderr(pkg_text)
+		write_stderr(transmute(string)pkg_res.stderr_bytes)
+		return 1
+	}
+
+	// Test `bench` on 1 fast benchmark (`matmul`) on Linux.
+	#if target.OS != .Windows {
+		bench_args := [6]string{"--root", repo_root, "bench", "--runs", "1", "matmul"}
+		b_res, b_ok := run_capture(arena, host_bin, bench_args[:])
+		b_text := transmute(string)b_res.stdout_bytes
+		results_path, results_path_ok := join_repo_path(arena, repo_root, "build/bench/results.tsv")
+		results_text := ""
+		results_ok := false
+		if results_path_ok {
+			results_bytes, read_ok := read_file_bytes(arena, results_path)
+			results_text = transmute(string)results_bytes
+			results_ok = read_ok
+		}
+		if !b_ok || b_res.exit_code != 0 || !results_ok ||
+		   !strings.contains(b_text, "| matmul |") ||
+		   !strings.contains(results_text, "matmul\t7540191140\t") {
+			write_stderr("formulatool: self_tool bench matmul failed\n")
+			write_stderr(b_text)
+			write_stderr(transmute(string)b_res.stderr_bytes)
+			return 1
+		}
+		// --compare of a results file with itself gives no change.
+		compare_args := [4]string{"bench", "--compare", results_path, results_path}
+		c_res, c_ok := run_capture(arena, host_bin, compare_args[:])
+		c_text := transmute(string)c_res.stdout_bytes
+		if !c_ok || c_res.exit_code != 0 || !strings.contains(c_text, "| matmul |") || !strings.contains(c_text, " 0.0% |") {
+			write_stderr("formulatool: self_tool bench --compare failed\n")
+			write_stderr(c_text)
+			write_stderr(transmute(string)c_res.stderr_bytes)
+			return 1
+		}
+	}
+
+	// Negative `check` on malformed repository.
+	bad_root, br_ok := join_path(arena, st_root, "bad_repo")
+	bad_frags, bf_ok := join_path(arena, bad_root, "changelog.d")
+	if !br_ok || !bf_ok {
+		write_stderr("formulatool: self_tool cannot resolve bad_repo paths\n")
+		return 1
+	}
+	if os.exists(bad_root) do _ = remove_tree(bad_root)
+	if !make_directory_all(bad_frags) do return 1
+	defer _ = remove_tree(bad_root)
+
+	bad_lib_foo, blf_ok := join_path(arena, bad_root, "library/foo")
+	bad_lib_ok, blo_ok := join_path(arena, bad_root, "library/ok")
+	bad_tools, bt_ok := join_path(arena, bad_root, "tools")
+	if !blf_ok || !blo_ok || !bt_ok ||
+	   !make_directory_all(bad_lib_foo) ||
+	   !make_directory_all(bad_lib_ok) ||
+	   !make_directory_all(bad_tools) {
+		return 1
+	}
+
+	bc_p, _ := join_path(arena, bad_root, "CHANGELOG.md")
+	bfr_p, _ := join_path(arena, bad_frags, "bad-fragment.md")
+	brm_p, _ := join_path(arena, bad_root, "ROADMAP.md")
+	blf_p, _ := join_path(arena, bad_lib_foo, "foo.fm")
+	blo_p, _ := join_path(arena, bad_lib_ok, "ok.fm")
+	btx_p, _ := join_path(arena, bad_tools, "x.fm")
+	legacy_tool_bytes := [10]u8{'f', 'o', 'r', 'm', 'u', 'l', 'a', '_', 'f', 'm'}
+	legacy_lang_bytes := [4]u8{'o', 'd', 'i', 'n'}
+	bad_tool_src := format.to_string("// {} {}\n", transmute(string)(legacy_lang_bytes[:]), transmute(string)(legacy_tool_bytes[:]), allocator = memory.growing_arena_allocator(arena))
+	_ = os.write_entire_file(bc_p, transmute([]u8)string("# Wrong\n"))
+	_ = os.write_entire_file(bfr_p, transmute([]u8)string("type: Unknown\n\nno bold\n"))
+	_ = os.write_entire_file(brm_p, transmute([]u8)string("# Roadmap\n\n## Now\n\nnot a bullet\n"))
+	_ = os.write_entire_file(blf_p, transmute([]u8)string("#module foo\nf :: proc(a: ^memory.Arena) {}\n"))
+	_ = os.write_entire_file(blo_p, transmute([]u8)string("#module ok\n// ^memory.Arena\ns :: \"^Arena\"\n"))
+	_ = os.write_entire_file(btx_p, transmute([]u8)bad_tool_src)
+	bad_args := [3]string{"--root", bad_root, "check"}
+	bad_res, bad_ok := run_capture(arena, host_bin, bad_args[:])
+	bad_text := transmute(string)bad_res.stderr_bytes
+	if !bad_ok || bad_res.exit_code != 1 ||
+	   !strings.contains(bad_text, "the title is not # Changelog") ||
+	   !strings.contains(bad_text, "the name is not <yyyymmdd-hhmmss>-<subject>.md") ||
+	   !strings.contains(bad_text, "line 1 is not type:") ||
+	   !strings.contains(bad_text, "the line is not an entry of the form - **summary**: text") ||
+	   !strings.contains(bad_text, "standard library code must use Allocator or ^memory.Growing_Arena instead of fixed ^memory.Arena") ||
+	   strings.contains(bad_text, "ok.fm") ||
+	   !strings.contains(bad_text, "stale legacy project tool name found; use formulatool") ||
+	   !strings.contains(bad_text, "stale legacy language reference found") {
+		write_stderr("formulatool: self_tool negative check did not emit expected diagnostics\n")
+		return 1
+	}
+
+	// End-to-end `migrate` verification (dry-run, --check, --rule, --apply idempotency).
+	mig_root, mr_ok := join_path(arena, st_root, "migrate_test")
+	mig_file, mf_ok := join_path(arena, mig_root, "sample.fm")
+	if !mr_ok || !mf_ok {
+		write_stderr("formulatool: self_tool cannot resolve migrate_test paths\n")
+		return 1
+	}
+	_ = remove_tree(mig_root)
+	if !make_directory_all(mig_root) do return 1
+	mig_src := "#module sample\n\nVec4 :: #simd[4]f32\n\nPacket :: struct {\n\titems:     [32]u32,\n\titems_len: int,\n\tname:      [64]u8,\n\tname_len:  u16,\n}\n\nunpack :: proc(x: u64, op: int) -> u64 {\n\tv := (x >> 4) & 0x3F\n\tu := (x & ~(u64(0x3F) << 4)) | (v << 4)\n\tif op < 10 {\n\t\treturn u + 1\n\t} else if op < 20 {\n\t\treturn u + 2\n\t} else if op < 30 {\n\t\treturn u + 3\n\t} else if op < 40 {\n\t\treturn u + 4\n\t}\n\treturn u\n}\n"
+	_ = os.write_entire_file(mig_file, transmute([]u8)mig_src)
+
+	mig_dry_args := [2]string{"migrate", mig_root}
+	mig_dry_res, mig_dry_ok := run_capture(arena, host_bin, mig_dry_args[:])
+	mig_dry_txt := transmute(string)mig_dry_res.stdout_bytes
+	if !mig_dry_ok || mig_dry_res.exit_code != 0 ||
+	   !strings.contains(mig_dry_txt, "[fixed-array]") ||
+	   !strings.contains(mig_dry_txt, "[small-string]") ||
+	   !strings.contains(mig_dry_txt, "[simd-guard]") ||
+	   !strings.contains(mig_dry_txt, "[bit-field]") ||
+	   !strings.contains(mig_dry_txt, "[dense-switch]") {
+		write_stderr("formulatool: self_tool migrate did not report all 5 rules\n")
+		return 1
+	}
+
+	mig_chk_args := [3]string{"migrate", "--check", mig_root}
+	mig_chk_res, mig_chk_ok := run_capture(arena, host_bin, mig_chk_args[:])
+	if !mig_chk_ok || mig_chk_res.exit_code != 1 {
+		write_stderr("formulatool: self_tool migrate --check did not exit 1 on findings\n")
+		return 1
+	}
+
+	mig_apply_args := [3]string{"migrate", "--apply", mig_root}
+	mig_apply_res, mig_apply_ok := run_capture(arena, host_bin, mig_apply_args[:])
+	if !mig_apply_ok || mig_apply_res.exit_code != 0 {
+		write_stderr("formulatool: self_tool migrate --apply failed\n")
+		return 1
+	}
+
+	// Verify idempotency: all 3 mechanical rules must now pass `--check` with exit 0.
+	mech_rules := [3]string{"--rule=fixed-array", "--rule=small-string", "--rule=simd-guard"}
+	for mr in mech_rules {
+		idemp_args := [4]string{"migrate", "--check", mr, mig_root}
+		idemp_res, idemp_ok := run_capture(arena, host_bin, idemp_args[:])
+		if !idemp_ok || idemp_res.exit_code != 0 {
+			write_stderr("formulatool: self_tool migrate --apply was not idempotent\n")
+			return 1
+		}
+	}
+	_ = remove_tree(mig_root)
+
+	// End-to-end Minisign 2 `keygen`/`sign`/`verify` + `formula upgrade` verification.
+	if !upgrade_self_test(arena, repo_root, compiler_bin, host_bin) {
+		return 1
+	}
+
+	format.println("self_tool: {} verified ({})", host_bin, strings.trim_space(chk_text))
+	return 0
+}
