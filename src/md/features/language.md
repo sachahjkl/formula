@@ -73,7 +73,7 @@ TABLE_OF_SQUARES :: #run squares_make(256) // computed by the compiler
 | Vectors | `#simd[N]T` | First class: section "Vectors" |
 | Integers | `i8` to `i128`, `u8` to `u128`, `int`, `uint` (64 bits), `uintptr`, endian forms `u32le`, `u32be` | `i128` and `u128` are full types: section "Integers of 128 bits" |
 | Floats | `f32`, `f64` | No `f16` and no 80-bit float until a user needs it |
-| Control | `if`, `for` (three forms and `for x in`), `switch` (with `fallthrough` and `#partial`), `defer`, `break`, `continue` with labels, `#if` (a compile-time `if`) | `#if` replaces Odin's `when`, freeing `when` as an identifier |
+| Control | `if`, `for` (three forms and `for x in`), `switch` statements (with `fallthrough` and `#partial`), value-producing `switch` expressions ([match.md](match.md)), `defer`, `break`, `continue` with labels, `#if` (a compile-time `if`) | `#if` replaces Odin's `when`, freeing `when` as an identifier |
 | Patterns | patterns in the cases of `switch` (`case Key{code = .Escape, pressed}:`, `case int(0..<10):`, `&name`, `_`), a guard `case P if cond:`, the test `x is P` | [match.md](match.md). `is` is a keyword |
 <<<<<<< HEAD
 | Errors | several results, `or_return`, `or_else`, `or_break`, `or_continue`, `or { ... }`, `or err { ... }`, `defer #on_error` | Section "Errors" |

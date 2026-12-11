@@ -607,6 +607,8 @@ Body_Checker :: struct {
 	untyped_answer:          Untyped_Answer,
 	// The operands of operators and literals that `check_expr` checks by recursion now (`CHECK_RECURSION_DEPTH`).
 	chain_depth:             u32,
+	// Nesting depth inside `Expr_Switch` arm expressions (allows all-diverging nested switches).
+	switch_expr_arm_depth:   u32,
 }
 
 body_checker_init :: proc(bc: ^Body_Checker, program: ^Program, file_index: File_Id, module_index: Module_Id, proc_symbol: u32 = 0, proc_type: Type_Id = TYPE_INVALID) {
@@ -668,6 +670,7 @@ body_checker_init :: proc(bc: ^Body_Checker, program: ^Program, file_index: File
 	bc.flow.journal.count = 0
 	bc.flow.reachable = true
 	bc.chain_depth = CHECK_RECURSION_DEPTH if program.list_walks else 0
+	bc.switch_expr_arm_depth = 0
 	bc.using_count = 0
 	bc.hit_polymorphic_call = false
 	bc.saw_context_read = false
@@ -2939,7 +2942,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			if switch_needs_pattern_engine(bc, node, subj_type) {
 				// The walk of the writes does not follow the cases of a pattern.
 				flow_stop(bc)
-				check_pattern_switch(bc, node, subj_type)
+				_ = check_pattern_switch(bc, node, subj_type)
 				if n.c != parser.NO_NODE do body_pop_scope(bc)
 				bc.loop_depth -= 1
 				bc.switch_depth -= 1
@@ -3043,7 +3046,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			if switch_needs_pattern_engine(bc, node, subj_type) {
 				// The walk of the writes does not follow the cases of a pattern.
 				flow_stop(bc)
-				check_pattern_switch(bc, node, subj_type)
+				_ = check_pattern_switch(bc, node, subj_type)
 				if n.c != parser.NO_NODE do body_pop_scope(bc)
 				bc.loop_depth -= 1
 				bc.switch_depth -= 1
@@ -3713,4 +3716,266 @@ check_context_closure :: proc(p: ^Program) {
 			program_error(p, sym.context_use_file, sym.context_use_tok, "#pure procedure cannot access context")
 		}
 	}
+}
+
+// Type-checks a value-producing `Expr_Switch` expression, enforcing exhaustiveness and arm type unification.
+switch_expr_check :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
+	p := bc.program
+	f := &p.files[bc.file_index]
+	n := f.ast.nodes[node]
+	if (n.flags & parser.NODE_FLAG_PARTIAL) != 0 {
+		program_error(p, bc.file_index, n.token, "`#partial` is not allowed on a `switch` expression")
+	}
+	if n.c != parser.NO_NODE {
+		body_push_scope(bc)
+		check_stmt(bc, n.c)
+	}
+	if n.b == parser.NO_NODE {
+		if n.a != parser.NO_NODE do _ = check_expr(bc, n.a, TYPE_INVALID)
+		program_error(p, bc.file_index, n.token, "a `switch` expression must have at least one case")
+		if n.c != parser.NO_NODE do body_pop_scope(bc)
+		return TYPE_INVALID
+	}
+
+	expr_result := switch_expr_result_init(p, expected)
+	cases: Flow_Branches = ---
+	if bc.flow.on {
+		bc.flow.nesting += 1
+		cases = Flow_Branches{journal = bc.flow.journal.count, reachable = bc.flow.reachable}
+	}
+	if (n.flags & parser.NODE_FLAG_TYPE_SWITCH) != 0 {
+		case_default := false
+		subj_type := check_expr(bc, n.a, TYPE_INVALID)
+		if subj_type == TYPE_INVALID {
+			if bc.flow.on do bc.flow.nesting -= 1
+			if n.c != parser.NO_NODE do body_pop_scope(bc)
+			return TYPE_INVALID
+		}
+		if switch_needs_pattern_engine(bc, node, subj_type) {
+			flow_stop(bc)
+			result := check_pattern_switch(bc, node, subj_type, expected)
+			if n.c != parser.NO_NODE do body_pop_scope(bc)
+			return result
+		}
+		union_type := subj_type
+		if p.types[union_type].kind == .Pointer {
+			union_type = p.types[union_type].element_type
+		}
+		ensure_type_layout(p, union_type)
+		if p.types[union_type].kind != .Union {
+			program_error(p, bc.file_index, n.token, "type `switch` subject must be a union or pointer to union")
+			if bc.flow.on do bc.flow.nesting -= 1
+			if n.c != parser.NO_NODE do body_pop_scope(bc)
+			return TYPE_INVALID
+		}
+		by_ref := (n.flags & parser.NODE_FLAG_BY_REF) != 0
+		bind_name := node_tok_text(p, bc.file_index, n.token)
+		variant_count := p.types[union_type].field_count
+		covered_word := u64(0)
+		covered_marks: [^]bool = nil
+		if variant_count > 64 do covered_marks = parameter_marks(p, bc.file_index, variant_count)
+		covered_nil := false
+		c := n.b
+		for c != parser.NO_NODE {
+			cn := f.ast.nodes[c]
+			if cn.a == parser.NO_NODE do case_default = true
+			if bc.flow.on do cases.journal = bc.flow.journal.count
+			match_count := u32(0)
+			single_type := TYPE_INVALID
+			is_nil_case := false
+			m := cn.a
+			for m != parser.NO_NODE {
+				mn := f.ast.nodes[m]
+				if mn.kind == .Expr_Nil {
+					f.node_symbols[m] = 0
+					f.node_types[m] = TYPE_NIL
+					is_nil_case = true
+					covered_nil = true
+				} else {
+					mt := resolve_type_node(p, bc.file_index, m)
+					vidx, _, found := union_find_variant(p, union_type, mt)
+					if !found {
+						program_error_typed_two(p, bc.file_index, mn.token, "", union_type, " has no variant ", mt, "")
+					} else {
+						f.node_symbols[m] = union_variant_tag(p, union_type, vidx)
+						f.node_types[m] = mt
+						single_type = mt
+						if vidx < 64 do covered_word |= u64(1) << vidx
+						else if covered_marks != nil do covered_marks[vidx] = true
+					}
+				}
+				match_count += 1
+				m = mn.next
+			}
+			body_push_scope(bc)
+			bind_type := union_type
+			if match_count == 1 && !is_nil_case && single_type != TYPE_INVALID {
+				bind_type = single_type
+			}
+			bind_lid := body_add_local(bc, bind_name, bind_type, false, 0, by_ref)
+			f.node_symbols[c] = LOCAL_SYMBOL_BASE + bind_lid
+			f.node_types[c] = bind_type
+			check_switch_expr_arm(bc, &expr_result, node, c, cn.b)
+			if bc.flow.on {
+				if bc.flow.journal.count != cases.journal do flow_branch_end(bc, &cases)
+				else if bc.flow.reachable do cases.quiet = true
+				else do bc.flow.reachable = cases.reachable
+			}
+			body_pop_scope(bc)
+			c = cn.next
+		}
+		if !case_default {
+			missing_variant := false
+			for variant in u32(0) ..< variant_count {
+				covered := (covered_word & (u64(1) << variant)) != 0 if variant < 64 else (covered_marks == nil || covered_marks[variant])
+				if covered do continue
+				union_switch_misses(p, bc.file_index, n.token, union_type, variant + 1, TYPE_INVALID, 0, true)
+				missing_variant = true
+				break
+			}
+			if !missing_variant && !p.types[union_type].is_no_nil && !covered_nil {
+				union_switch_misses_nil(p, bc.file_index, n.token, union_type)
+			}
+		}
+	} else {
+		subj_type := TYPE_BOOL
+		if n.a != parser.NO_NODE do subj_type = check_expr(bc, n.a, TYPE_INVALID)
+		if switch_needs_pattern_engine(bc, node, subj_type) {
+			flow_stop(bc)
+			result := check_pattern_switch(bc, node, subj_type, expected)
+			if n.c != parser.NO_NODE do body_pop_scope(bc)
+			return result
+		}
+		has_default := false
+		seen_wildcard := false
+		wildcard_token := NO_COVERING_CASE
+		subj_ut := type_unwrap_distinct(p, subj_type) if subj_type != TYPE_INVALID else TYPE_INVALID
+		is_enum_sw := n.a != parser.NO_NODE && subj_ut != TYPE_INVALID && p.types[subj_ut].kind == .Enum
+		is_bool_sw := n.a != parser.NO_NODE && subj_ut != TYPE_INVALID && p.types[subj_ut].kind == .Bool
+		covered_true := false
+		covered_false := false
+		covered_storage: [ENUM_SWITCH_MAX_VARIANTS]bool = ---
+		covered_enum: []bool = nil
+		if is_enum_sw {
+			fc := p.types[subj_ut].field_count
+			if fc > ENUM_SWITCH_MAX_VARIANTS {
+				marks := parameter_marks(p, bc.file_index, fc)
+				covered_enum = marks[:fc] if marks != nil else nil
+			} else {
+				for ei in u32(0) ..< fc do covered_storage[ei] = false
+				covered_enum = covered_storage[:fc]
+			}
+		}
+		c := n.b
+		for c != parser.NO_NODE {
+			cn := &f.ast.nodes[c]
+			if bc.flow.on do cases.journal = bc.flow.journal.count
+			if cn.a == parser.NO_NODE {
+				has_default = true
+			} else if seen_wildcard {
+				case_never_reached(p, bc.file_index, cn.a, wildcard_token)
+			}
+			m := cn.a
+			for m != parser.NO_NODE {
+				mn := &f.ast.nodes[m]
+				if mn.kind == .Expr_Ident && node_tok_text(p, bc.file_index, mn.token) == "_" {
+					program_error(p, bc.file_index, mn.token, "`_` is no condition: a switch with no subject takes booleans, and `case:` is its default")
+					if !seen_wildcard do wildcard_token = cn.token
+					seen_wildcard = true
+				} else if mn.kind == .Switch_Range {
+					case_value_check(bc, n.a != parser.NO_NODE, mn.a, subj_type, check_expr(bc, mn.a, subj_type))
+					case_value_check(bc, n.a != parser.NO_NODE, mn.b, subj_type, check_expr(bc, mn.b, subj_type))
+					if subj_ut != TYPE_INVALID && (p.types[subj_ut].is_big_endian || (!type_is_integer(p, subj_type) && !is_enum_sw && !type_is_float(p, subj_type))) {
+						program_error_typed(p, bc.file_index, error_place_node(m), "a range case needs a host-endian number or enumeration subject, not ", subj_type, "")
+					}
+					lv, lok := eval_const_int(p, bc.file_index, mn.a)
+					if !lok && is_enum_sw {
+						ln := f.ast.nodes[mn.a]
+						if ln.kind == .Expr_Selector && ln.a == parser.NO_NODE {
+							lv, lok = lookup_enum_member(p, subj_ut, node_tok_text(p, bc.file_index, ln.token))
+						}
+					}
+					hv, hok := eval_const_int(p, bc.file_index, mn.b)
+					if !hok && is_enum_sw {
+						hn := f.ast.nodes[mn.b]
+						if hn.kind == .Expr_Selector && hn.a == parser.NO_NODE {
+							hv, hok = lookup_enum_member(p, subj_ut, node_tok_text(p, bc.file_index, hn.token))
+						}
+					}
+					if is_enum_sw && lok && hok {
+						et := &p.types[subj_ut]
+						inc := (mn.flags & parser.NODE_FLAG_RANGE_INCLUSIVE) != 0
+						for ei in 0 ..< et.field_count {
+							if int(ei) < len(covered_enum) {
+								ev := p.enum_values[et.first_field + ei].value
+								if ev >= lv && (ev <= hv if inc else ev < hv) {
+									covered_enum[ei] = true
+								}
+							}
+						}
+					}
+				} else {
+					case_value_check(bc, n.a != parser.NO_NODE, m, subj_type, check_expr(bc, m, subj_type))
+					mv, mok := eval_const_int(p, bc.file_index, m)
+					if !mok && is_enum_sw && mn.kind == .Expr_Selector && mn.a == parser.NO_NODE {
+						mv, mok = lookup_enum_member(p, subj_ut, node_tok_text(p, bc.file_index, mn.token))
+					}
+					if is_enum_sw && mok {
+						et := &p.types[subj_ut]
+						for ei in 0 ..< et.field_count {
+							if int(ei) < len(covered_enum) && p.enum_values[et.first_field + ei].value == mv {
+								covered_enum[ei] = true
+							}
+						}
+					} else if is_bool_sw && mok {
+						if mv != 0 do covered_true = true
+						else do covered_false = true
+					}
+				}
+				m = mn.next
+			}
+			body_push_scope(bc)
+			check_switch_expr_arm(bc, &expr_result, node, c, cn.b)
+			if bc.flow.on {
+				if bc.flow.journal.count != cases.journal do flow_branch_end(bc, &cases)
+				else if bc.flow.reachable do cases.quiet = true
+				else do bc.flow.reachable = cases.reachable
+			}
+			body_pop_scope(bc)
+			c = cn.next
+		}
+		if !has_default && !seen_wildcard {
+			if n.a == parser.NO_NODE {
+				program_error(p, bc.file_index, n.token, "a `switch` expression with no subject must have a `case:` default")
+			} else if is_enum_sw {
+				et := &p.types[subj_ut]
+				if int(et.field_count) <= len(covered_enum) {
+					for ei in 0 ..< et.field_count {
+						if !covered_enum[ei] {
+							enum_switch_misses(p, bc.file_index, n.token, subj_ut, ei, true)
+							break
+						}
+					}
+				}
+			} else if is_bool_sw {
+				if !covered_true {
+					bool_switch_misses(p, bc.file_index, n.token, subj_type, true)
+				} else if !covered_false {
+					bool_switch_misses(p, bc.file_index, n.token, subj_type, false)
+				}
+			} else if subj_type != TYPE_INVALID {
+				program_error_typed(p, bc.file_index, n.token, "the `switch` expression on ", subj_type, " must have a `case:` default")
+			}
+		}
+	}
+	if bc.flow.on {
+		if cases.written > 0 {
+			flow_branches_end(bc, &cases, true)
+		} else {
+			bc.flow.nesting -= 1
+			bc.flow.reachable = cases.quiet
+		}
+	}
+	if n.c != parser.NO_NODE do body_pop_scope(bc)
+	return switch_expr_finalize_result(bc, &expr_result, node)
 }
