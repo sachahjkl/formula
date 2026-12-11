@@ -34,7 +34,7 @@ The address of the slot goes to `Context_Set`, which no analysis knows as a memo
 ## Subtleties
 
 - **The inliner does not inline a procedure with a push** (`has_push_context`, `opt_inline_calls`). A callee that only reads the context and that is inlined into a function with a push keeps its `Context_Address` at the place of the call, since the caller has `sets_context`.
-- **A bounds check and a reported trap read `r15` when they fail**: the handler is the one of the context at their place. `Bounds` has an effect and `Trap` ends its block, so each stays in order with `Context_Set`.
+- **A bounds check and a reported trap read `r15` when they fail**: the handler is the one of the context at their place. `Bounds` has an effect and `Trap` ends its block, so each stays in order with `Context_Set`. A check where no context is in force (`FLAG_CHECK_DEFAULT_CONTEXT`) sets `r15` to the record of the defaults in its cold block, which never returns, so the procedure keeps `r15` for its values outside it ([../features/context.md](../features/context.md), "A check with no context").
 - **The inliner carries `uses_context` and `debug_checks_use_context` of the callee to the caller** (`opt_inline_calls`). The allocator keeps `r15` for a procedure with a call or with these flags. A caller whose last call was inlined has no call left, so without the flags it gave `r15` to a value, and an inlined check that failed read that value as the context: a crash with no report in release (`tests/inline_bounds_context.fm`, before 2026-12-09). Cost: 128 bytes of the 5,608,471 of the code of `src/driver` in release.
 - **A trap leaves `r15` changed.** It does not return, so no caller sees it.
 
