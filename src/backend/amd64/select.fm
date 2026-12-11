@@ -117,6 +117,9 @@ Ssa_Emitter :: struct {
 	// comparison, a bitwise and in the `test` of its comparison with zero, a comparison in the `cmp` before the
 	// `cmov` of its select.
 	folded:           []bool,
+	// The scale, as its log 2, that the add which reads a product by `m * 2^s` takes: the product holds `x * m`
+	// (`ssa_scaled_add`); 0 for another value.
+	scaled:           []u8,
 	// Parameter spill home base offset from RBP (for Win64 register params)
 	param_home_base:  i32,
 	// The home of the float register of slot 0 of a `.Shared` procedure: the home of its integer register when the
@@ -819,6 +822,57 @@ ssa_prepare_mem_addr :: proc(em: ^Ssa_Emitter, v: ir.Value_Id, scratch_base: u8,
 	return base_r, true, idx_r, scale, i32(disp64)
 }
 
+// The factors of a product by a constant or of a left shift as `lea` writes it, `value = x * m * s`: `m` 1, 3, 5 or 9,
+// the base and the index of a first `lea`, and `s` 1, 2, 4 or 8, the scale of the index of a second one, as its log 2.
+// False for another value, or a product of other than 64 bits.
+ssa_scaled_factors :: proc(fn: ^ir.Ir_Function, value: ir.Value_Id) -> (x: ir.Value_Id, m: i64, s: u8, ok: bool) #no_bounds_check {
+	if fn.types[value] != .Integer_64 do return ir.NO_VALUE, 0, 0, false
+	a := ir.ir_operand(fn, ir.Value_Id(fn.operand_a[value]))
+	b := ir.ir_operand(fn, ir.Value_Id(fn.operand_b[value]))
+	if !ir.ir_is_constant(fn, b) do return ir.NO_VALUE, 0, 0, false
+	constant := fn.constants[b]
+	#partial switch fn.ops[value] {
+	case .Shift_Left:
+		if constant >= 1 && constant <= 3 do return a, 1, u8(constant), true
+	case .Multiply:
+		for shift in u8(0) ..= 3 {
+			factor := constant >> shift
+			if factor << shift != constant do break
+			if factor == 1 && shift > 0 || factor == 3 || factor == 5 || factor == 9 do return a, factor, shift, true
+		}
+	}
+	return ir.NO_VALUE, 0, 0, false
+}
+
+// True when `value`, a product by a constant or a left shift (`ssa_scaled_factors`), gives its scale to the `lea` of
+// `user`, an add of 64 bits that is its only use and does not add it to itself. `x * 10 + y` is `lea t, [x + x * 4]`
+// and `lea r, [y + t * 2]`, 2 cycles, where the product and the add took 4.
+// The values of the `lea` are in registers: a constant, an address or a spilled value as the other operand would take an
+// instruction more than the product and the add.
+ssa_scaled_add :: proc(fn: ^ir.Ir_Function, alloc: ^backend.Register_Allocation, use_counts: []u32, user: ir.Value_Id, value: ir.Value_Id) -> bool #no_bounds_check {
+	if use_counts[value] != 1 do return false
+	a := ir.ir_operand(fn, ir.Value_Id(fn.operand_a[user]))
+	b := ir.ir_operand(fn, ir.Value_Id(fn.operand_b[user]))
+	if a == b || (a != value && b != value) do return false
+	other := b if value == a else a
+	x, _, _, ok := ssa_scaled_factors(fn, value)
+	if !ok do return false
+	#partial switch fn.ops[other] {
+	case .Constant, .Slot, .Global_Address, .Rodata_Address, .Procedure_Address:
+		return false
+	}
+	return alloc.value_reg[other] != backend.SPILLED && alloc.value_reg[value] != backend.SPILLED && alloc.value_reg[x] != backend.SPILLED
+}
+// The log 2 of a scale of `lea`, 1, 2, 4 or 8.
+ssa_lea_scale :: proc "contextless" (scale: i64) -> u8 {
+	switch scale {
+	case 2: return 1
+	case 4: return 2
+	case 8: return 3
+	}
+	return 0
+}
+
 // ============================================================================
 // Comparison Condition Code Helper
 // ============================================================================
@@ -872,6 +926,18 @@ ssa_count_uses :: proc(fn: ^ir.Ir_Function, alloc: ^backend.Register_Allocation,
 			operand_count := ir.ir_value_operands(fn, v, operands)
 			for j in u32(0) ..< operand_count {
 				if u32(operands[j]) < fn.value_count do use_counts[operands[j]] += 1
+			}
+			// An add of 64 bits records each operand that is a product or a left shift, with the bit 31 of the value
+			// when that operand comes just before it (`ssa_scaled_add`).
+			if op == .Add && fn.types[v] == .Integer_64 {
+				for j in u32(0) ..< operand_count {
+					operand := operands[j]
+					if fn.ops[operand] != .Multiply && fn.ops[operand] != .Shift_Left do continue
+					next := k > 0 && list.items[k - 1] == operand
+					pairs[pair_count] = u64(v) << 32 | u64(operand) | (u64(1) << 31 if next else 0)
+					pair_count += 1
+				}
+				continue
 			}
 			if k > 0 && ((op >= .Equal && op <= .Greater_Equal) || op == .Select || op == .Bit_And) {
 				previous_op := fn.ops[list.items[k - 1]]
@@ -2740,6 +2806,29 @@ ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: ir.Block_Id, v: ir.Value_Id,
 		dst := em.alloc.value_reg[v] if em.alloc.value_reg[v] != backend.SPILLED else encoder.RAX
 		is_u32 := kind == .Unsigned_32
 
+		// An add that takes the scale of its operand (`ssa_scaled_add`): a folded product or shift is
+		// `lea rax, [x + x * (m - 1)]` when `m` is not 1, then `lea dst, [y + rax * 2^s]`; a scaled product holds `x * m`,
+		// and the add is `lea dst, [y + t * 2^s]`. rax is a scratch of the selection, which holds no other value.
+		if op == .Add && cg.release && (em.folded[a] || em.folded[b] || em.scaled[a] > 0 || em.scaled[b] > 0) {
+			scaled := a if em.folded[a] || em.scaled[a] > 0 else b
+			other := b if scaled == a else a
+			ry := ssa_use_gpr(em, other, encoder.RCX)
+			if em.scaled[scaled] > 0 {
+				rt := ssa_use_gpr(em, scaled, encoder.RAX)
+				encoder.emit_lea_indexed(&cg.code, dst, ry, rt, em.scaled[scaled], 0)
+			} else {
+				x, m, s, _ := ssa_scaled_factors(fn, scaled)
+				rx := ssa_use_gpr(em, x, encoder.RAX)
+				if m != 1 {
+					encoder.emit_lea_indexed(&cg.code, encoder.RAX, rx, rx, ssa_lea_scale(m - 1), 0)
+					rx = encoder.RAX
+				}
+				encoder.emit_lea_indexed(&cg.code, dst, ry, rx, s, 0)
+			}
+			ssa_store_gpr(em, v, dst)
+			return
+		}
+
 		// 3-address `lea` fast path for `Add`!
 		if op == .Add && (kind == .Integer_64 || is_u32) {
 			if ir.ir_is_constant(fn, b) {
@@ -2784,6 +2873,16 @@ ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: ir.Block_Id, v: ir.Value_Id,
 			if bv >= -SSA_IMM32_SYM_LIMIT && bv <= SSA_IMM32_SYM_LIMIT {
 				if op == .Multiply {
 					ra := ssa_use_gpr(em, a, encoder.RAX)
+					// A product of 64 bits by 3, 5 or 9, or by twice, 4 or 8 times one of them: a `lea`, then a shift,
+					// 2 cycles where `imul` takes 3.
+					// A product by 3, 5 or 9 is one `lea`, 1 cycle where `imul` takes 3; a scaled product
+					// (`ssa_scaled_add`) holds `x * m`, and its add takes the scale. Another product by `m * 2^s` stays
+					// one `imul`: a `lea` and a shift are two instructions.
+					if _, m, s, scaled := ssa_scaled_factors(fn, v); scaled && m != 1 && (s == 0 || (cg.release && em.scaled[v] > 0)) {
+						encoder.emit_lea_indexed(&cg.code, dst, ra, ra, ssa_lea_scale(m - 1), 0)
+						ssa_store_gpr(em, v, dst)
+						return
+					}
 					encoder.emit_imul_immediate(&cg.code, dst, ra, i32(bv))
 					if is_u32 do ssa_emit_mov32_rr(&cg.code, dst, dst)
 					else if ir.ir_type_size(kind) < 8 do encoder.emit_extend(&cg.code, dst, ir.ir_type_size(kind), ir.ir_type_is_signed_integer(kind))
@@ -4402,11 +4501,12 @@ ssa_emit_procedure :: proc(cg: ^backend.Codegen, sym_id: u32) -> bool #no_bounds
 	raw_bemit, bok2 := memory.arena_allocate_bytes(&cg.ssa_arena, int(fn.block_count + 1), 1)
 	raw_fused, fused_ok := memory.arena_allocate_bytes_uninitialized(&cg.ssa_arena, int(fn.block_count + 1) * size_of(ir.Value_Id), align_of(ir.Value_Id))
 	raw_folded, folded_ok := memory.arena_allocate_bytes(&cg.ssa_arena, int(fn.value_count + 1), 1)
-	raw_pairs, pairs_ok := memory.arena_allocate_bytes_uninitialized(&cg.ssa_arena, int(fn.value_count + 1) * 8, 8)
+	// Each instruction gives at most one pair, and an add two (`ssa_count_uses`).
+	raw_pairs, pairs_ok := memory.arena_allocate_bytes_uninitialized(&cg.ssa_arena, 2 * int(fn.value_count + 1) * 8, 8)
 	if !uok || !bok1 || !bok2 || !fused_ok || !folded_ok || !pairs_ok do return ssa_refuse(cg)
 
 	use_counts := ([^]u32)(raw_data(raw_uses))[:fn.value_count + 1]
-	load_compare_pairs := ([^]u64)(raw_data(raw_pairs))[:fn.value_count + 1]
+	load_compare_pairs := ([^]u64)(raw_data(raw_pairs))[:2 * (fn.value_count + 1)]
 	pair_count := ssa_count_uses(&fn, &alloc, cg.release, use_counts, load_compare_pairs)
 	fused_compares := ([^]ir.Value_Id)(raw_data(raw_fused))[:fn.block_count + 1]
 	for b in u32(0) ..< fn.block_count + 1 do fused_compares[b] = ir.NO_VALUE
@@ -4427,7 +4527,7 @@ ssa_emit_procedure :: proc(cg: ^backend.Codegen, sym_id: u32) -> bool #no_bounds
 	for index in 0 ..< pair_count {
 		user := ir.Value_Id(load_compare_pairs[index] >> 32)
 		value := ir.Value_Id(u32(load_compare_pairs[index]))
-		if fn.ops[user] == .Bit_And do continue
+		if fn.ops[user] == .Bit_And || fn.ops[user] == .Add do continue
 		if fn.ops[user] == .Select {
 			if ssa_compare_folds(&fn, use_counts, user, value) do folded[value] = true
 			continue
@@ -4448,6 +4548,32 @@ ssa_emit_procedure :: proc(cg: ^backend.Codegen, sym_id: u32) -> bool #no_bounds
 		user := ir.Value_Id(load_compare_pairs[index] >> 32)
 		value := ir.Value_Id(u32(load_compare_pairs[index]))
 		if fn.ops[user] == .Bit_And && folded[user] && ssa_shift_folds(&fn, use_counts, user, value) do folded[value] = true
+	}
+	// A product by a constant or a left shift that only an add reads gives that add its scale (`ssa_scaled_add`): next
+	// to the add it folds into the `lea` of the add; elsewhere a product by `m * 2^s` writes `x * m` and the `lea` of
+	// the add takes the scale `2^s`. Only release reads `scaled`.
+	scaled: []u8
+	if cg.release {
+		raw_scaled, scaled_ok := memory.arena_allocate_bytes(&cg.ssa_arena, int(fn.value_count + 1), 1)
+		if !scaled_ok do return ssa_refuse(cg)
+		scaled = ([^]u8)(raw_data(raw_scaled))[:fn.value_count + 1]
+		for index in 0 ..< pair_count {
+			user := ir.Value_Id(load_compare_pairs[index] >> 32)
+			if fn.ops[user] != .Add do continue
+			value := ir.Value_Id(u32(load_compare_pairs[index]) & 0x7FFF_FFFF)
+			next := (load_compare_pairs[index] & (u64(1) << 31)) != 0
+			if !ssa_scaled_add(&fn, &alloc, use_counts, user, value) || folded[value] || scaled[value] > 0 do continue
+			// One operand of the add gives its scale: the selection computes the other one in a register.
+			other := ir.ir_operand(&fn, ir.Value_Id(fn.operand_b[user]))
+			if other == value do other = ir.ir_operand(&fn, ir.Value_Id(fn.operand_a[user]))
+			if folded[other] || scaled[other] > 0 do continue
+			_, m, s, _ := ssa_scaled_factors(&fn, value)
+			if next {
+				folded[value] = true
+			} else if m != 1 && s > 0 {
+				scaled[value] = s
+			}
+		}
 	}
 
 	// Reserve the homes of the parameter registers (shared slots: the shadow space of the caller, or every register in
@@ -4583,6 +4709,7 @@ ssa_emit_procedure :: proc(cg: ^backend.Codegen, sym_id: u32) -> bool #no_bounds
 		use_counts                    = use_counts,
 		fused_compares                = fused_compares,
 		folded                        = folded,
+		scaled                        = scaled,
 		param_home_base               = param_home_base,
 		float_home_base               = float_home_base,
 		uses_ymm                      = uses_ymm,
