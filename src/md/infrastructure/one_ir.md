@@ -1,6 +1,6 @@
 # One IR: one lowering, every consumer reads the IR
 
-Status: **Decided by the owner on 2026-12-09. Steps 1 to 4 are implemented: each procedure goes through the IR in debug and release, and the AST backend of x86-64 is gone. Steps 5 (`#run`) and 6 (WASM) remain.** This file gives the target architecture of the self-hosted compiler (`src/`), the gap with the code of today, and the plan that closes the gap. [compiler_architecture.md](compiler_architecture.md) states the rule ("One pipeline and one IR", and "A second backend for debug" in "Refused forms"). The x86-64 code generator follows it since step 4; `#run` and WASM still read the AST.
+Status: **Decided by the owner on 2026-12-09. Steps 1 to 4 are implemented: each procedure goes through the IR in debug and release, and the AST backend of x86-64 is gone. Step 5 (`#run` on the IR) is under way: "Step 5: `#run` on the IR" says which sub-steps are built. Step 6 (WASM) is not implemented.** This file gives the target architecture of the self-hosted compiler (`src/`), the gap with the code of today, and the plan that closes the gap. [compiler_architecture.md](compiler_architecture.md) states the rule ("One pipeline and one IR", and "A second backend for debug" in "Refused forms"). The x86-64 code generator follows it since step 4; `#run` and WASM still read the AST.
 
 ## Purpose
 
