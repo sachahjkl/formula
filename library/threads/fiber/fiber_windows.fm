@@ -6,53 +6,12 @@
 
 #import "std:collections"
 #import "std:sys/windows"
-#import "std:temporal"
 
 // The shadow space of Win64 above the return address of `fiber_entry_trampoline`, which a fiber enters by a `ret`, not
 // by a call: the trampoline keeps the homes of its argument registers there, as any procedure of the convention does
 // (src/md/features/calling_conventions.md).
 @(private)
 FIBER_ENTRY_SHADOW_BYTES :: 32
-
-@(private)
-WIN_EXCEPTION_ACCESS_VIOLATION       :: u32(0xC0000005)
-@(private)
-WIN_EXCEPTION_ILLEGAL_INSTRUCTION    :: u32(0xC000001D)
-@(private)
-WIN_EXCEPTION_INT_DIVIDE_BY_ZERO     :: u32(0xC0000094)
-@(private)
-WIN_EXCEPTION_STACK_OVERFLOW         :: u32(0xC00000FD)
-@(private)
-WIN_EXCEPTION_CONTINUE_EXECUTION     :: windows.LONG(-1)
-@(private)
-WIN_EXCEPTION_CONTINUE_SEARCH        :: windows.LONG(0)
-@(private)
-WIN_PAGE_GUARD                       :: u32(0x100)
-@(private)
-WIN_POLLRDNORM                       :: i16(0x0100)
-@(private)
-WIN_POLLWRNORM                       :: i16(0x0010)
-@(private)
-WIN_POLLERR                          :: i16(0x0001)
-@(private)
-WIN_POLLHUP                          :: i16(0x0002)
-
-@(private)
-Win_Poll_Fd :: struct {
-	descriptor:      uintptr,
-	events:          i16,
-	returned_events: i16,
-}
-#assert(size_of(Win_Poll_Fd) == 16)
-
-// The block names ws2_32.dll, which exports WSAPoll: the writer of `formula build` imports it from that DLL
-// (src/md/infrastructure/outputs.md, the section of Windows).
-ws2_32 :: #foreign "system:Ws2_32.lib"
-
-@(private)
-#foreign ws2_32 {
-	WSAPoll :: proc "win64" (descriptors: rawptr, descriptor_count: u32, timeout_milliseconds: i32) -> i32 ---
-}
 
 @(private)
 Platform_Reactor :: struct {
@@ -66,18 +25,19 @@ Platform_Fault_Guard :: struct {
 }
 
 // Windows Vectored Exception Handler: isolates hardware exceptions occurring inside a fiber
-// by rewriting `ContextRecord` directly back to the scheduler's saved frame.
+// by rewriting `ContextRecord` directly back to the scheduler's saved frame inside
+// `fiber_swap_context`, whose Win64 epilogue then restores `xmm6..xmm15` from the stack.
 @(private)
-windows_fiber_veh :: proc "system" (info: ^windows.EXCEPTION_POINTERS) -> windows.LONG {
+windows_fiber_veh :: proc "win64" (info: ^windows.EXCEPTION_POINTERS) -> windows.LONG {
 	active := current_fiber_tls
 	if active == nil || active.scheduler == nil || info == nil || info.ExceptionRecord == nil || info.ContextRecord == nil {
-		return WIN_EXCEPTION_CONTINUE_SEARCH
+		return windows.EXCEPTION_CONTINUE_SEARCH
 	}
 	code := info.ExceptionRecord.ExceptionCode
 	kind := Fiber_Fault_Kind.None
 	fault_address := uintptr(0)
 	switch code {
-	case WIN_EXCEPTION_ACCESS_VIOLATION:
+	case windows.EXCEPTION_ACCESS_VIOLATION:
 		kind = .Access_Violation
 		if info.ExceptionRecord.NumberParameters >= 2 {
 			fault_address = uintptr(info.ExceptionRecord.ExceptionInformation[1])
@@ -85,14 +45,14 @@ windows_fiber_veh :: proc "system" (info: ^windows.EXCEPTION_POINTERS) -> window
 		if active.stack_base != nil && fault_address >= uintptr(active.stack_base) && fault_address < active.guard_page_end {
 			kind = .Stack_Overflow
 		}
-	case WIN_EXCEPTION_ILLEGAL_INSTRUCTION:
+	case windows.EXCEPTION_ILLEGAL_INSTRUCTION:
 		kind = .Assertion_Failed
-	case WIN_EXCEPTION_STACK_OVERFLOW:
+	case windows.EXCEPTION_STACK_OVERFLOW:
 		kind = .Stack_Overflow
-	case WIN_EXCEPTION_INT_DIVIDE_BY_ZERO:
+	case windows.EXCEPTION_INT_DIVIDE_BY_ZERO:
 		kind = .Divide_By_Zero
 	case:
-		return WIN_EXCEPTION_CONTINUE_SEARCH
+		return windows.EXCEPTION_CONTINUE_SEARCH
 	}
 
 	active.fault = Fiber_Fault{
@@ -115,7 +75,7 @@ windows_fiber_veh :: proc "system" (info: ^windows.EXCEPTION_POINTERS) -> window
 	ctx.Rdi = frame.rdi
 	ctx.Rsi = frame.rsi
 	current_fiber_tls = nil
-	return WIN_EXCEPTION_CONTINUE_EXECUTION
+	return windows.EXCEPTION_CONTINUE_EXECUTION
 }
 
 @(private)
@@ -124,7 +84,10 @@ platform_stack_alloc :: proc(total_size: int) -> rawptr {
 	base := windows.VirtualAlloc(nil, uint(total_size), windows.MEM_COMMIT | windows.MEM_RESERVE, windows.PAGE_READWRITE)
 	if base == nil do return nil
 	previous: windows.DWORD
-	if !bool(windows.VirtualProtect(base, uint(GUARD_PAGE_BYTES), windows.PAGE_READWRITE | WIN_PAGE_GUARD, &previous)) {
+	// Use PAGE_NOACCESS rather than one-shot PAGE_GUARD so a guard-page hit raises
+	// EXCEPTION_ACCESS_VIOLATION (caught and classified as .Stack_Overflow above)
+	// without silently disarming the guard page on the first touch.
+	if !bool(windows.VirtualProtect(base, uint(GUARD_PAGE_BYTES), windows.PAGE_NOACCESS, &previous)) {
 		_ = windows.VirtualFree(base, 0, windows.MEM_RELEASE)
 		return nil
 	}
@@ -151,6 +114,9 @@ platform_fault_guard_install :: proc(guard: ^Platform_Fault_Guard) -> bool {
 @(private)
 platform_fault_guard_uninstall :: proc(guard: ^Platform_Fault_Guard) {
 	if guard == nil || !guard.installed do return
+	if guard.veh_handle != nil {
+		_ = windows.RemoveVectoredExceptionHandler(guard.veh_handle)
+	}
 	guard^ = {}
 }
 
@@ -189,15 +155,15 @@ platform_reactor_disarm :: proc(reactor: ^Platform_Reactor, descriptor: uintptr)
 @(private)
 platform_reactor_poll :: proc(scheduler: ^Scheduler, timeout_milliseconds: i32) {
 	if scheduler == nil || !scheduler.reactor.open do return
-	poll_fds: [64]Win_Poll_Fd
+	poll_fds: [64]windows.WSAPOLLFD
 	poll_fibers: [64]^Fiber
 	count := 0
 	for item in collections.to_slice(&scheduler.fibers) {
 		if item == nil || count >= len(poll_fds) do continue
 		if item.state != .Waiting_Read && item.state != .Waiting_Write do continue
-		poll_fds[count] = Win_Poll_Fd{
-			descriptor = item.wait_descriptor,
-			events     = item.state == .Waiting_Write ? WIN_POLLWRNORM : WIN_POLLRDNORM,
+		poll_fds[count] = windows.WSAPOLLFD{
+			fd     = windows.SOCKET(item.wait_descriptor),
+			events = item.state == .Waiting_Write ? windows.POLLWRNORM : windows.POLLRDNORM,
 		}
 		poll_fibers[count] = item
 		count += 1
@@ -211,15 +177,15 @@ platform_reactor_poll :: proc(scheduler: ^Scheduler, timeout_milliseconds: i32) 
 	// Cap wait slice so `scheduler_stop` is responsive on Windows without a wakeup socket.
 	wait_ms := timeout_milliseconds
 	if wait_ms < 0 || wait_ms > 50 do wait_ms = 50
-	ready := WSAPoll(rawptr(&poll_fds[0]), u32(count), wait_ms)
+	ready := windows.WSAPoll(&poll_fds[0], u32(count), wait_ms)
 	if ready <= 0 do return
 	for index in 0 ..< count {
-		revents := poll_fds[index].returned_events
+		revents := poll_fds[index].revents
 		if revents == 0 do continue
 		status := Wait_Status.Ready
-		if (revents & WIN_POLLERR) != 0 {
+		if (revents & windows.POLLERR) != 0 {
 			status = .Error
-		} else if (revents & WIN_POLLHUP) != 0 && (revents & (WIN_POLLRDNORM | WIN_POLLWRNORM)) == 0 {
+		} else if (revents & windows.POLLHUP) != 0 && (revents & (windows.POLLRDNORM | windows.POLLWRNORM)) == 0 {
 			status = .Closed
 		}
 		scheduler_wake_fiber_io(scheduler, poll_fibers[index], status)
