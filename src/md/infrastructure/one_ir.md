@@ -496,6 +496,7 @@ On 2026-12-11, `check src/driver` (the frozen corpus of `cg.sh`) costs 2,305 mil
 - **A `#run` runs on the main thread** during the check, as today. A body that holds a `#run` leaves the parallel wave (compiler_architecture.md, "The parallel check of bodies").
 - **A procedure that a run calls is checked, then lowered, at its first call** (today the interpreter checks it at once too). The lowering needs the types of the nodes of the body, so a body must be checked before it runs.
 - **A cycle is an error that names it.** A `#run` in the body of `P` that calls `P` while `P` is checked cannot lower `P`: the error names the `#run` and `P` (`` `#run` calls `P`, whose check is not done ``). A constant whose `#run` reads the constant is the cycle of constants of today (`declaration_cycle_error`).
+  - Done on 2026-12-11 for both interpreters: `Symbol_Info.body_checking` marks a body whose check runs, `check_single_proc_body` does not start it again, the interpreter of the AST reports the cycle at the call that meets it (`ct_fail_run_cycle`), and the interpreter of the IR gives the run to it. Until then the check recursed until the stack of the thread ended (`formulatool fuzz`, in a mutant: `return intrinsics.syscall(#run host_pid())` in `host_pid`; `tests/error_run_cycle.fm`).
 - **Polymorphic procedures run their checked instance**, as today: the lowering of an instance is the lowering of its checked body.
 
 ### What the host gives
