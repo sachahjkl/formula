@@ -4712,16 +4712,17 @@ lower_indirect_call_into :: proc(lower: ^Lowerer, node: u32, dst_addr: Value_Id)
 	} else if dst_addr != NO_VALUE {
 		return lower_fail(lower, node)
 	}
-	// Collect positional arguments (reject named/default/variadic arguments cleanly).
-	arg_nodes := lower_node_list(lower, n.b)
-	if lower.failed do return NO_VALUE
-	arg_count := u32(len(arg_nodes))
-	for argument in arg_nodes {
-		if f.ast.nodes[argument].kind == .Field_Init do return lower_fail(lower, argument)
+	arg_offset := u32(1) if is_closure_call else u32(0)
+	if cpt.field_count < arg_offset do return lower_fail(lower, node)
+	user_param_count := cpt.field_count - arg_offset
+	forwards_memory := cpt.calling_convention == .Formula || cpt.calling_convention == .Contextless
+	variadic_index := user_param_count
+	for i in u32(0) ..< user_param_count {
+		pf := &p.fields[cpt.first_field + arg_offset + i]
+		if pf.is_c_vararg do return lower_fail(lower, node)
+		if pf.is_variadic do variadic_index = i
+		if !type_is_supported(p, pf.type_id) do return lower_fail(lower, node)
 	}
-	expected_user_args := cpt.field_count
-	if is_closure_call do expected_user_args = cpt.field_count - 1
-	if arg_count != expected_user_args do return lower_fail(lower, node)
 
 	// The callee runs before the arguments, as the source puts it first.
 	fn_ptr: Value_Id
@@ -4739,20 +4740,85 @@ lower_indirect_call_into :: proc(lower: ^Lowerer, node: u32, dst_addr: Value_Id)
 		if lower.failed do return NO_VALUE
 	}
 
-	arg_vals := lower_value_list(lower, arg_count + 1)
+	total_call_args := cpt.field_count
+	arg_vals := lower_value_list(lower, total_call_args)
+	given := lower_flag_list(lower, user_param_count)
 	if lower.failed do return NO_VALUE
-	total_call_args := arg_count
-	arg_offset := u32(0)
-	if is_closure_call {
-		arg_vals[0] = env_ptr
-		total_call_args = arg_count + 1
-		arg_offset = 1
+	if is_closure_call do arg_vals[0] = env_ptr
+
+	variadic_field_idx := arg_offset + variadic_index if variadic_index < user_param_count else cpt.field_count
+	variadic := lower_variadic_begin(lower, node, 0, variadic_field_idx, cpt)
+	position := u32(0)
+	for cur := n.b; cur != parser.NO_NODE; cur = f.ast.nodes[cur].next {
+		an := f.ast.nodes[cur]
+		if an.kind != .Field_Init && position >= variadic_index {
+			lower_variadic_element(lower, &variadic, cur)
+			if lower.failed do return NO_VALUE
+			position += 1
+			continue
+		}
+		argument_type := f.node_types[cur]
+		if an.kind != .Field_Init && argument_type != checker.TYPE_INVALID && p.types[checker.type_unwrap_distinct(p, argument_type)].kind == .Tuple {
+			tuple := &p.types[checker.type_unwrap_distinct(p, argument_type)]
+			results := lower_slot_of(lower, argument_type)
+			lower_expr_into(lower, cur, results, argument_type)
+			for k in u32(0) ..< tuple.field_count {
+				if position >= variadic_index || given[position] do return lower_fail(lower, node)
+				result_field := &p.fields[tuple.first_field + k]
+				parameter_type := p.fields[cpt.first_field + arg_offset + position].type_id
+				address := lower_add_offset(lower, results, i64(result_field.offset))
+				if type_is_register_value(p, parameter_type) {
+					result_kind, result_ok := ir_type_from_checker(p, result_field.type_id)
+					if !result_ok do return lower_fail(lower, node)
+					arg_vals[arg_offset + position] = lower_convert(lower, lower_load(lower, address, result_kind), result_field.type_id, parameter_type)
+				} else {
+					if checker.type_unwrap_distinct(p, result_field.type_id) != checker.type_unwrap_distinct(p, parameter_type) do return lower_fail(lower, node)
+					arg_vals[arg_offset + position] = address
+				}
+				given[position] = true
+				position += 1
+			}
+			if lower.failed do return NO_VALUE
+			continue
+		}
+		target := position
+		value_node := cur
+		if an.kind == .Field_Init {
+			name := checker.node_tok_text(p, lower.file_index, an.token)
+			target = user_param_count
+			for k in u32(0) ..< user_param_count {
+				if p.fields[cpt.first_field + arg_offset + k].name == name {
+					target = k
+					break
+				}
+			}
+			value_node = an.a
+		} else {
+			position += 1
+		}
+		if target >= user_param_count || given[target] do return lower_fail(lower, node)
+		given[target] = true
+		arg_vals[arg_offset + target] = lower_call_argument(lower, value_node, p.fields[cpt.first_field + arg_offset + target].type_id, forwards_memory)
+		if lower.failed do return NO_VALUE
 	}
-	for i in u32(0) ..< arg_count {
-		pf := &p.fields[cpt.first_field + i + arg_offset]
-		if pf.is_variadic || pf.is_c_vararg || pf.is_caller_location do return lower_fail(lower, node)
-		if !type_is_supported(p, pf.type_id) do return lower_fail(lower, node)
-		arg_vals[i + arg_offset] = lower_call_argument(lower, arg_nodes[i], pf.type_id, cpt.calling_convention == .Formula || cpt.calling_convention == .Contextless)
+	if variadic_index < user_param_count && !given[variadic_index] {
+		given[variadic_index] = true
+		arg_vals[arg_offset + variadic_index] = lower_variadic_end(lower, &variadic)
+		if lower.failed do return NO_VALUE
+	}
+	for i in u32(0) ..< user_param_count {
+		if given[i] do continue
+		pf := &p.fields[cpt.first_field + arg_offset + i]
+		if pf.is_caller_location {
+			arg_vals[arg_offset + i] = lower_caller_location(lower, node, pf.type_id)
+			if lower.failed do return NO_VALUE
+			continue
+		}
+		if !pf.has_default || pf.default_node == parser.NO_NODE do return lower_fail(lower, node)
+		saved_file := lower.file_index
+		lower.file_index = pf.default_file
+		arg_vals[arg_offset + i] = lower_call_argument(lower, pf.default_node, pf.type_id)
+		lower.file_index = saved_file
 		if lower.failed do return NO_VALUE
 	}
 
@@ -5178,7 +5244,13 @@ lower_expand_call :: proc(lower: ^Lowerer, call_node: u32, dst_slot: Value_Id) -
 			return lower_fail(lower)
 		}
 		rel := ab.local_id - lower.first_local
-		if ab.is_caller_loc do return lower_fail(lower)
+		if ab.is_caller_loc {
+			loc_addr := lower_caller_location(lower, call_node, ab.param_type)
+			if lower.failed do return NO_VALUE
+			if !lower.local_is_slot[rel] do return lower_fail(lower)
+			lower_copy_aggregate(lower, lower.local_slots[rel], loc_addr, ab.param_type)
+			continue
+		}
 		if ab.is_var_elem {
 			if !lower.local_is_slot[rel] do return lower_fail(lower)
 			elem_sz := p.types[checker.type_unwrap_distinct(p, ab.param_type)].size
@@ -5258,16 +5330,19 @@ lower_expand_call :: proc(lower: ^Lowerer, call_node: u32, dst_slot: Value_Id) -
 		}
 	}
 
-	is_scalar_ret := dst_slot == NO_VALUE && mpt.return_count > 0
+	is_scalar_ret := false
 	ret_slot := dst_slot
 	ret_ir := Ir_Type.Void
-	if is_scalar_ret {
+	if dst_slot == NO_VALUE && mpt.return_count > 0 {
 		rk, rkok := ir_type_from_checker(p, inst.ret_type)
-		if !rkok do return lower_fail(lower)
-		ret_ir = rk
-		ret_slot = ir_value_new(lower.function, .Slot, .Integer_64, NO_BLOCK)
-		lower.function.operand_a[ret_slot] = 8
-		lower.function.operand_b[ret_slot] = 8
+		if rkok {
+			is_scalar_ret = true
+			ret_ir = rk
+			ret_slot = lower_slot_of(lower, inst.ret_type)
+		} else {
+			// Discarded aggregate / multi-return / 128-bit result of an `#expand` call: sink into a temp slot.
+			ret_slot = lower_slot_of(lower, inst.ret_type)
+		}
 	}
 
 	exit_block := lower_block_new(lower)
