@@ -1076,6 +1076,9 @@ Source_File :: struct {
 	// no place in a file of the source, so it stands where the directive stands (`amd64_scope_proven`).
 	insert_file:          File_Id,
 	insert_token:         u32,
+	// Byte offset inside `origin_file` when this file holds a `#code` slice (`has_code_offset`).
+	code_offset:          u32,
+	has_code_offset:      bool,
 	// The place where the code of this file stands when it is not in its own text: 1 + the file and the token of the
 	// `#expand` call that copied the body of its macro, or of the declaration that a build program replaced with this
 	// text; 0 for none, so a file that sets neither field has none. The names that the checker makes write it
@@ -1285,7 +1288,8 @@ Workspace_State :: struct {
 	// The name of each procedure of the output in the outputs, which `compiler.procedure_output_name` gives.
 	procedure_names:      []string,
 	root_path:            string,
-	failed:               bool,
+	failed:                bool,
+	diagnostics_forwarded: bool,
 	has_output:           bool,
 	phase_state:          Workspace_Phase_State,
 	round:                u32,
@@ -1682,6 +1686,38 @@ diagnostic_add :: proc(program: ^Program, record: trace.Diagnostic) {
 	program.note_open = true
 }
 
+// Copies all recorded diagnostics from an inner workspace program `src` into `dst` (cloning strings and notes into
+// `dst.arena`), so inner workspace errors flow through the outer build's normal trace, JSON, LPF, and test pipelines.
+@(cold)
+program_forward_diagnostics :: proc(dst: ^Program, src: ^Program) {
+	if dst == nil || src == nil || dst.suppress_errors || dst.in_codegen || dst.parallel_mode do return
+	allocator := memory.arena_allocator(dst.arena)
+	for i in u32(0) ..< src.diagnostic_count {
+		rec := src.diagnostics[i]
+		copied := rec
+		if cloned, err := strings.clone(rec.path, allocator); err == .None do copied.path = cloned
+		if cloned, err := strings.clone(rec.source, allocator); err == .None do copied.source = cloned
+		copied.notes = nil
+		if len(rec.notes) > 0 {
+			raw, ok := memory.arena_allocate_bytes_uninitialized(dst.arena, len(rec.notes) * size_of(trace.Note), align_of(trace.Note))
+			if ok {
+				notes := ([^]trace.Note)(raw_data(raw))[:len(rec.notes)]
+				for ni in 0 ..< len(rec.notes) {
+					n := rec.notes[ni]
+					cn := trace.Note{kind = n.kind, declared_line = n.declared_line}
+					if cloned, err := strings.clone(n.message, allocator); err == .None do cn.message = cloned
+					if cloned, err := strings.clone(n.replace, allocator); err == .None do cn.replace = cloned
+					if cloned, err := strings.clone(n.declared_path, allocator); err == .None do cn.declared_path = cloned
+					notes[ni] = cn
+				}
+				copied.notes = notes
+			}
+		}
+		if rec.severity == .Error do dst.error_count += 1
+		diagnostic_add(dst, copied)
+		dst.note_open = false
+	}
+}
 // True when the last error was recorded, so a note added now reaches it. A caller computes a costly note, as the
 // closest name, only then: a speculative check, a parallel check that checks again in series, the code generation and
 // the language provider record no error (src/md/features/diagnostics.md, "The form").
@@ -1773,16 +1809,46 @@ program_error_span :: proc(program: ^Program, file_index: File_Id, span_start: i
 	program.error_count += 1
 	if program.suppress_errors do return
 	if int(file_index) < int(program.file_count) {
-		f := &program.files[file_index]
+		diag_file := file_index
+		diag_start := span_start
+		diag_end := span_end
+		for _ in 0 ..< 64 {
+			if int(diag_file) >= int(program.file_count) do break
+			df := &program.files[diag_file]
+			if df.has_code_offset && u32(df.origin_file) < program.file_count && df.origin_file != diag_file {
+				if diag_start >= 0 {
+					diag_start += int(df.code_offset)
+					diag_end += int(df.code_offset)
+				}
+				diag_file = df.origin_file
+				continue
+			}
+			if df.insert_file != NO_FILE && u32(df.insert_file) < program.file_count && df.insert_file != diag_file &&
+			   raw_data(df.ast.source) != raw_data(program.files[df.origin_file].ast.source) {
+				if_f := &program.files[df.insert_file]
+				if int(df.insert_token) < len(if_f.ast.tokens) {
+					itok := if_f.ast.tokens[df.insert_token]
+					diag_start = int(itok.start)
+					diag_end = int(itok.start) + int(itok.length)
+				} else {
+					diag_start = -1
+					diag_end = -1
+				}
+				diag_file = df.insert_file
+				continue
+			}
+			break
+		}
+		f := &program.files[diag_file]
 		offset := 0
 		end_offset := 0
 		has_span := false
-		if span_start >= 0 {
-			offset = span_start
-			end_offset = span_end
+		if diag_start >= 0 {
+			offset = diag_start
+			end_offset = diag_end
 			has_span = len(f.ast.source) > 0 && offset <= len(f.ast.source)
 		}
-		loc := file_location_of(program, file_index, u32(offset))
+		loc := file_location_of(program, diag_file, u32(offset))
 		record := trace.Diagnostic{path = f.path, line = loc.line, column = loc.column, offset = offset, message = message, source = f.ast.source}
 		if has_span {
 			record.length = end_offset - offset if end_offset > offset else 1
