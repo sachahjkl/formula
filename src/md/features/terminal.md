@@ -1,6 +1,6 @@
 # std:term: styled output, widgets and a live region
 
-Status: **Decided on 2026-12-09 (the owner approved the design). Steps 1 to 3 are implemented: `std:term/style`, `std:term/widgets`, `std:term/screen`, the capabilities, the live region, raw input, the prompts and the guard of `std:term`, and the showcase in `examples/term_demo`, which `tests/stdlib_term_showcase.fm` draws into the screen model.** Left: `std:term/app` (section "Steps"). The acceptance spec is the showcase of [recordings.md](recordings.md): `examples/term_demo` is done when its recording shows the showcase. It starts with the terminal reporter of [command_line.md](command_line.md). It follows the libraries of Charm (lipgloss, bubbles, bubbletea) in its parts, in the form of this library.
+Status: **Decided on 2026-12-09 (the owner approved the design). Steps 1 to 5 are implemented: `std:term/style`, `std:term/widgets`, `std:term/screen`, the capabilities, the live region, raw input, the prompts and the guard of `std:term`, `std:term/app`, and the showcase in `examples/term_demo`, which `tests/stdlib_term_showcase.fm` draws into the screen model.** Left: step 6, when a terminal of the users needs it (section "Steps"). The acceptance spec is the showcase of [recordings.md](recordings.md): `examples/term_demo` is done when its recording shows the showcase. It starts with the terminal reporter of [command_line.md](command_line.md). It follows the libraries of Charm (lipgloss, bubbles, bubbletea) in its parts, in the form of this library.
 
 ## Purpose
 
@@ -18,7 +18,7 @@ Status: **Decided on 2026-12-09 (the owner approved the design). Steps 1 to 3 ar
 | `std:term/widgets` | Spinner, progress bar, several bars at once, table, tree, key and value lines, the frame of a diagnostic, a diff, a box with a title, prompts | No |
 | `std:term/screen` | A model of a terminal for tests: a grid of cells that applies the sequences that this library writes | No |
 | `std:term` | The capabilities of the output, its width, raw input, the live region | Yes, through `std:os` |
-| `std:term/app` (later) | The loop of an interactive program: model, update, view | Yes |
+| `std:term/app` | The loop of an interactive program: model, update, view | Yes |
 
 - **The freestanding layers** (`style`, `widgets`) take a `Capabilities` record and write to an `io.Writer`. They run in `#run`, on Modus and in tests.
 - **`Capabilities` is a record of `std:term/style`**, because the freestanding layers take it; `std:term.Capabilities` names the same type. Its zero value is a pipe: no color, no escape sequence, no width limit.
@@ -114,13 +114,28 @@ Decided on 2026-12-10, in night mode (the owner asked for no question until morn
 - Refused: **a hook at the exit of the process.** A signal ends the process with no exit path.
 - Refused: **a guard that each program installs.** Each program forgets one signal or the mode of the input.
 
+### The loop of an interactive program
+
+Decided on 2026-12-10, in night mode.
+
+- **`std:term/app` runs a model, an update and a view**, in the form of Bubble Tea: `app.run(&model, update, view, options)`. The model is a record of the program. `update` takes a message and returns `.Continue` or `.Quit`. `view` writes the model as a block of lines. The library reads the keys, the ticks and the width, and draws the view in place at the bottom of the terminal, as a prompt does.
+- **A message** (`app.Message`) is a key, a tick or a new width. A tick comes each `tick_period` (none when it is 0) when no key came in that time, so a spinner in a view turns with no thread. The width is read at each message; a change sends `.Resize` first.
+- **It needs a terminal**, the standard input and the standard error. With none, `run` returns `.No_Terminal` and calls nothing. It takes raw mode and hides the cursor, under the guard. At `.Quit`, the last view stays, then a newline.
+- **A test drives it with no terminal** (`app.drive`): the keys come from a reader, the view goes to a writer, and no tick comes.
+- **The prompts and the app draw with one procedure** (`term.inline_view_draw`): back to the first line of the last view, erase below, then the new view, each line cut one column short of the width, in one synchronized write.
+- **A program that hides the cursor itself** calls `term.cursor_hide` and `term.cursor_show`, which take and give back the guard.
+- **A wait for a key has a bound** (`term.raw_wait`): `poll` of the standard input on Linux, `WaitForSingleObject` of the input console on Windows. On Windows, an event of the console that is no key (the focus, the mouse) ends the wait, and the read that follows waits for a key, so a tick can come late there.
+- **The view stays inline, under the output of before.** The full screen of the terminal (its alternate screen) is not built: no program asks for it yet.
+- Refused: **a thread for the ticks.** The model would need a lock, and an update would run beside a view.
+- Refused for now: **messages from the workers of a program.** No program needs them yet; they would come through a queue that the loop reads with the keys.
+
 ## Steps
 
 1. **Done**: `std:term/style`, `std:term/widgets` without the prompts, the capabilities and the live region of `std:term`, `examples/term_demo`.
 2. **Done: the showcase** of [recordings.md](recordings.md): the screen model; one style lowered side by side; the four borders with padding; a table with wide characters; a tree beside key and value lines; several jobs in the region; the header that stays on top; the width of a box; the same characters in a pipe. `examples/term_demo` prints the whole showcase from `examples/term_demo/showcase`, and `tests/stdlib_term_showcase.fm` draws each part into the screen model.
 3. **Done**: raw input and the prompts; the cursor shown again when the program stops on a signal ("Raw input and the prompts", "The cursor after a signal").
 4. The terminal reporter of the compiler ([command_line.md](command_line.md), step 4).
-5. `std:term/app`: the loop of an interactive program.
+5. **Done**: `std:term/app`, the loop of an interactive program ("The loop of an interactive program").
 6. Later, if a terminal of the users needs it: the width of a grapheme cluster (mode 2027) and the background from the terminal (OSC 11) instead of `COLORFGBG`.
 
 ## Refused

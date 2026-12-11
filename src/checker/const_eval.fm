@@ -114,7 +114,7 @@ check_const_fits_int_type :: proc(p: ^Program, file_index: File_Id, node: u32, v
 // own, so the check of each constant keeps its few values in registers.
 @(cold)
 const_int_does_not_fit :: proc(p: ^Program, file_index: File_Id, node: u32, val: i64, target_tid: Type_Id) {
-	start, end := operation_span(p, file_index, node)
+	start, end := node_span(p, file_index, node)
 	// The value, not the operation: `200 + 100` is `300`, which the underline shows whole.
 	if program_error_shown(p) {
 		message := strings.builder_make(0, context.temp_allocator)
@@ -521,9 +521,9 @@ eval_const_string_in :: proc(arena: ^memory.Arena, p: ^Program, file_index: File
 		dname := node_tok_text(p, file_index, n.token)
 		if dname == "#file" do return f.output_path, true
 		if dname == "#config" {
-			cname := node_tok_text(p, file_index, f.ast.nodes[n.a].token)
-			dval, found := lookup_define(p, cname)
-			if found do return dval, true
+			if config_kind(p, file_index, node) != .String do return "", false
+			_, _, text, found := config_define(p, file_index, node, .String)
+			if found do return text, true
 			return eval_const_string_in(arena, p, file_index, n.b)
 		}
 		if dname == "#load" {
@@ -959,9 +959,12 @@ eval_const_u128 :: proc(p: ^Program, file_index: File_Id, node: u32) -> (lo: u64
 			return (llo >> sh) | (lhi << (64 - sh)), lhi >> sh, true
 		}
 	}
-	v, vok := eval_const_int(p, file_index, node)
-	if !vok do return 0, 0, false
-	return u64(v), (~u64(0) if v < 0 else 0), true
+	whole := eval_const_typed(p, file_index, node, true)
+	if !whole.ok do return 0, 0, false
+	// An untyped integer keeps its high half; a typed one of 64 bits or less extends by its sign only when signed.
+	if whole.type_id == TYPE_UNTYPED_INT || whole.wide do return u64(whole.value), constant_high(whole), true
+	if whole.type_id != TYPE_INVALID && type_is_integer(p, whole.type_id) && !type_is_signed(p, whole.type_id) do return u64(whole.value), 0, true
+	return u64(whole.value), (~u64(0) if whole.value < 0 else 0), true
 }
 
 eval_global_array_len :: proc(p: ^Program, sym: u32) -> (i64, bool) {
@@ -996,7 +999,24 @@ eval_global_array_len :: proc(p: ^Program, sym: u32) -> (i64, bool) {
 Constant_Int :: struct {
 	value:   i64,
 	ok:      bool,
+	// An untyped integer is exact up to 128 bits: `high` holds its high half when `wide`, when it does not fit in 64
+	// signed bits (src/md/features/language.md, "An untyped integer constant is exact"). Else the high half is the
+	// sign of `value`, so each producer that knows only 64 bits stays right.
+	wide:    bool,
+	high:    u64,
 	type_id: Type_Id,
+}
+
+// The untyped integer `lo`, `hi`, wide only when it does not fit in 64 signed bits.
+constant_untyped :: proc "contextless" (lo: u64, hi: u64) -> Constant_Int {
+	sign := ~u64(0) if i64(lo) < 0 else 0
+	return Constant_Int{value = i64(lo), ok = true, wide = hi != sign, high = hi, type_id = TYPE_UNTYPED_INT}
+}
+
+// The high half of the integer `constant`.
+constant_high :: proc "contextless" (constant: Constant_Int) -> u64 {
+	if constant.wide do return constant.high
+	return ~u64(0) if constant.value < 0 else 0
 }
 
 // A level of a chain of operators that `eval_const_typed` holds on its stack, and the operand that it waits for.
@@ -1222,9 +1242,14 @@ eval_const_typed :: proc(p: ^Program, file_index: File_Id, node: u32, want_type:
 				result = Constant_Int{type_id = right.type_id}
 			} else {
 				left := eval_const_typed(p, file_index, n.a, operand_types)
-				value, ok := eval_const_int_binary_value(p, file_index, node, left.value, left.ok, right.value, right.ok)
-				result = Constant_Int{value = value, ok = ok}
-				if want_type do result.type_id = const_binary_type(p, tk, left.type_id, right.type_id)
+				untyped, exact := eval_const_untyped_binary(p, file_index, node, tk, left, right)
+				if exact {
+					result = untyped
+				} else {
+					value, ok := eval_const_int_binary_value(p, file_index, node, left.value, left.ok, right.value, right.ok)
+					result = Constant_Int{value = value, ok = ok}
+					if want_type do result.type_id = const_binary_type(p, tk, left.type_id, right.type_id)
+				}
 			}
 			p.constant_depth -= 1
 		}
@@ -1243,8 +1268,9 @@ eval_const_typed :: proc(p: ^Program, file_index: File_Id, node: u32, want_type:
 		result = Constant_Int{type_id = TYPE_UNTYPED_STRING}
 	// A literal, the most common operand, is read here, with no call of the evaluator of leaves.
 	case .Expr_Int:
-		value, parsed := lexer.parse_integer_literal(node_tok_text(p, file_index, n.token))
-		result = Constant_Int{value = i64(value), ok = parsed, type_id = TYPE_UNTYPED_INT}
+		lo, hi, _, parsed := lexer.parse_u128_literal(node_tok_text(p, file_index, n.token))
+		result = constant_untyped(lo, hi)
+		result.ok = parsed
 	case .Expr_Bool:
 		result = Constant_Int{value = 1 if f.ast.tokens[n.token].kind == .Keyword_True else 0, ok = true, type_id = TYPE_UNTYPED_BOOL}
 	case:
@@ -1293,7 +1319,10 @@ eval_const_name :: proc(p: ^Program, file_index: File_Id, node: u32) -> Constant
 	if type_bound, type_found := lookup_poly_binding(p, name); type_found do return Constant_Int{value = i64(type_bound), ok = true, type_id = TYPE_TYPEID}
 	for index := int(p.local_const_count) - 1; index >= 0; index -= 1 {
 		if p.local_const_names[index] == name {
-			return Constant_Int{value = p.local_const_vals[index], ok = true, type_id = p.ct_values[p.local_const_ct_ids[index]].type_id}
+			local := p.ct_values[p.local_const_ct_ids[index]]
+			// The value of `#run` keeps the high half of an untyped integer (metaprogramming.md).
+			if local.type_id == TYPE_UNTYPED_INT && local.kind == .Int do return constant_untyped(u64(local.int_val), local.int_hi)
+			return Constant_Int{value = p.local_const_vals[index], ok = true, type_id = local.type_id}
 		}
 	}
 	if p.current_enum_type != TYPE_INVALID {
@@ -1304,7 +1333,7 @@ eval_const_name :: proc(p: ^Program, file_index: File_Id, node: u32) -> Constant
 	sym := lookup_module_symbol_in_file(p, f.module_index, file_index, name)
 	if sym != 0 && p.symbols[sym].kind == .Const {
 		value, ok := eval_const_symbol(p, sym)
-		return Constant_Int{value = value, ok = ok, type_id = p.symbols[sym].type_id}
+		return Constant_Int{value = value, ok = ok, wide = p.symbols[sym].const_wide, high = p.symbols[sym].const_high, type_id = p.symbols[sym].type_id}
 	}
 	if sym != 0 && p.symbols[sym].kind == .Type && !p.symbols[sym].is_polymorphic {
 		return Constant_Int{value = i64(resolve_type_symbol(p, sym)), ok = true, type_id = TYPE_TYPEID}
@@ -1372,15 +1401,10 @@ eval_const_int :: proc(p: ^Program, file_index: File_Id, node: u32) -> (value: i
 			return 0, true
 		}
 		if dname == "#config" {
-			cname := node_tok_text(p, file_index, f.ast.nodes[n.a].token)
-			dval, found := lookup_define(p, cname)
-			if found {
-				if dval == "true" do return 1, true
-				if dval == "false" do return 0, true
-				iv, iok := lexer.parse_integer_literal(dval)
-				if iok do return i64(iv), true
-				return 0, false
-			}
+			kind := config_kind(p, file_index, node)
+			if kind != .Boolean && kind != .Integer do return 0, false
+			value, _, _, found := config_define(p, file_index, node, kind)
+			if found do return value, true
 			return eval_const_int(p, file_index, n.b)
 		}
 		return 0, false
@@ -1909,6 +1933,13 @@ eval_const_int_unary :: proc(p: ^Program, file_index: File_Id, node: u32, operan
 	if tk == .Bang && (type_id == TYPE_INVALID || !type_is_boolean(p, type_id)) do type_id = TYPE_UNTYPED_BOOL
 	if !operand.ok do return Constant_Int{type_id = type_id}
 	v := operand.value
+	// An untyped integer is exact: `-0x8000000000000000` and `~0xFFFFFFFFFFFFFFFF` need the high half.
+	if type_id == TYPE_UNTYPED_INT && (tk == .Minus || tk == .Tilde) {
+		high := constant_high(operand)
+		if tk == .Tilde do return constant_untyped(~u64(v), ~high)
+		lo, hi := ct_u128_neg(u64(v), high)
+		return constant_untyped(lo, hi)
+	}
 	#partial switch tk {
 	case .Minus:
 		return Constant_Int{value = -v, ok = true, type_id = type_id}
@@ -1928,11 +1959,86 @@ eval_const_int_unary :: proc(p: ^Program, file_index: File_Id, node: u32, operan
 	return {}
 }
 
+// A binary operator on two untyped integers, on 128 signed bits (src/md/features/language.md, "An untyped integer
+// constant is exact"). `exact` is false for another pair or operator, which the 64-bit path reads, and for a division
+// by zero, whose error that path reports. The types of the operands are known even where the caller asks for none: a
+// literal and a name carry theirs, and this result carries its own.
+eval_const_untyped_binary :: proc(p: ^Program, file_index: File_Id, node: u32, tk: lexer.Token_Kind, left: Constant_Int, right: Constant_Int) -> (result: Constant_Int, exact: bool) {
+	if !left.ok || !right.ok || left.type_id != TYPE_UNTYPED_INT || right.type_id != TYPE_UNTYPED_INT do return {}, false
+	alo, ahi := u64(left.value), constant_high(left)
+	blo, bhi := u64(right.value), constant_high(right)
+	#partial switch tk {
+	case .Plus:
+		lo, hi := ct_u128_add(alo, ahi, blo, bhi)
+		return constant_untyped(lo, hi), true
+	case .Minus:
+		lo, hi := ct_u128_sub(alo, ahi, blo, bhi)
+		return constant_untyped(lo, hi), true
+	case .Star:
+		lo, hi := ct_u128_mul(alo, ahi, blo, bhi)
+		return constant_untyped(lo, hi), true
+	case .Slash, .Percent, .Percent_Percent:
+		if blo == 0 && bhi == 0 do return {}, false
+		negative_left := (ahi >> 63) != 0
+		negative_right := (bhi >> 63) != 0
+		ulo, uhi := alo, ahi
+		if negative_left do ulo, uhi = ct_u128_neg(alo, ahi)
+		vlo, vhi := blo, bhi
+		if negative_right do vlo, vhi = ct_u128_neg(blo, bhi)
+		qlo, qhi, rlo, rhi := ct_u128_divmod(ulo, uhi, vlo, vhi)
+		if tk == .Slash {
+			if negative_left != negative_right do qlo, qhi = ct_u128_neg(qlo, qhi)
+			return constant_untyped(qlo, qhi), true
+		}
+		if negative_left do rlo, rhi = ct_u128_neg(rlo, rhi)
+		if tk == .Percent_Percent && (rlo != 0 || rhi != 0) && negative_left != negative_right do rlo, rhi = ct_u128_add(rlo, rhi, blo, bhi)
+		return constant_untyped(rlo, rhi), true
+	case .Ampersand:
+		return constant_untyped(alo & blo, ahi & bhi), true
+	case .Pipe:
+		return constant_untyped(alo | blo, ahi | bhi), true
+	case .Tilde:
+		return constant_untyped(alo ~ blo, ahi ~ bhi), true
+	case .Ampersand_Tilde:
+		return constant_untyped(alo &~ blo, ahi &~ bhi), true
+	case .Shift_Left, .Shift_Right:
+		// A negative count is no shift the check passes; a count past 127 leaves the sign.
+		if (bhi >> 63) != 0 do return {}, false
+		count := blo if bhi == 0 && blo < 128 else 128
+		if tk == .Shift_Left {
+			if count >= 128 do return constant_untyped(0, 0), true
+			lo, hi := ct_u128_shl(alo, ahi, count)
+			return constant_untyped(lo, hi), true
+		}
+		if count >= 128 {
+			sign := ~u64(0) if (ahi >> 63) != 0 else 0
+			return constant_untyped(sign, sign), true
+		}
+		lo, hi := ct_u128_shr(alo, ahi, count, true)
+		return constant_untyped(lo, hi), true
+	case .Equal_Equal, .Bang_Equal, .Less, .Less_Equal, .Greater, .Greater_Equal:
+		order := ct_u128_cmp(alo, ahi, blo, bhi, true)
+		holds := false
+		#partial switch tk {
+		case .Equal_Equal: holds = order == 0
+		case .Bang_Equal: holds = order != 0
+		case .Less: holds = order < 0
+		case .Less_Equal: holds = order <= 0
+		case .Greater: holds = order > 0
+		case .Greater_Equal: holds = order >= 0
+		}
+		return Constant_Int{value = 1 if holds else 0, ok = true, type_id = TYPE_UNTYPED_BOOL}, true
+	}
+	return {}, false
+}
+
 // A binary operator other than `&&`, `||`, `in` and `not_in`, on the values and the types of its operands. A
 // comparison is an untyped boolean; another operator has the type of its typed operand, else of its left one.
 eval_const_int_binary :: proc(p: ^Program, file_index: File_Id, node: u32, left: Constant_Int, right: Constant_Int) -> Constant_Int {
-	value, ok := eval_const_int_binary_value(p, file_index, node, left.value, left.ok, right.value, right.ok)
 	tk := p.files[file_index].ast.tokens[p.files[file_index].ast.nodes[node].token].kind
+	// The list form of the walk (`eval_const_int_chain`) folds two untyped integers exactly too.
+	if untyped, exact := eval_const_untyped_binary(p, file_index, node, tk, left, right); exact do return untyped
+	value, ok := eval_const_int_binary_value(p, file_index, node, left.value, left.ok, right.value, right.ok)
 	return Constant_Int{value = value, ok = ok, type_id = const_binary_type(p, tk, left.type_id, right.type_id)}
 }
 
@@ -2743,6 +2849,17 @@ eval_const_float :: proc(p: ^Program, file_index: File_Id, node: u32) -> (value:
 		v, parsed := lexer.parse_integer_literal(node_tok_text(p, file_index, n.token))
 		return f64(i64(v)), parsed
 	}
+	if n.kind == .Expr_Directive && node_tok_text(p, file_index, n.token) == "#config" {
+		kind := config_kind(p, file_index, node)
+		if kind == .Float {
+			_, value, _, found := config_define(p, file_index, node, .Float)
+			if found do return value, true
+			return eval_const_float(p, file_index, n.b)
+		}
+		if kind == .String do return f64(0), false
+		value, value_ok := eval_const_int(p, file_index, node)
+		return f64(value), value_ok
+	}
 	if n.kind == .Expr_Ident {
 		if int(node) < len(f.node_symbols) {
 			ns := f.node_symbols[node]
@@ -3132,18 +3249,27 @@ eval_const_symbol :: proc(p: ^Program, sym_id: u32) -> (value: i64, ok: bool) {
 			return 0, false
 		}
 		if dname == "#config" {
-			// Try int/bool first; fall back to string if not int/bool.
-			iv, iok := eval_const_int(p, fi, val_node)
-			if iok {
-				sym.const_busy = false
+			// The kind of its default gives the type of the constant (`config_kind`).
+			kind := config_kind(p, fi, val_node)
+			sym.const_busy = false
+			switch kind {
+			case .Boolean, .Integer:
+				iv, iok := eval_const_int(p, fi, val_node)
+				if !iok do return 0, false
 				sym.const_evaluated = true
 				sym.const_value = iv
-				sym.type_id = TYPE_UNTYPED_BOOL if config_default_boolean(p, fi, val_node) else TYPE_UNTYPED_INT
+				sym.type_id = TYPE_UNTYPED_BOOL if kind == .Boolean else TYPE_UNTYPED_INT
 				return iv, true
-			}
-			s, sok := eval_const_string(p, fi, val_node)
-			sym.const_busy = false
-			if sok {
+			case .Float:
+				fv, fok := eval_const_float(p, fi, val_node)
+				if !fok do return 0, false
+				sym.const_evaluated = true
+				sym.const_is_float = true
+				sym.const_value = i64(transmute(u64)fv)
+				sym.type_id = resolve_type_node(p, fi, n.a) if n.a != parser.NO_NODE else TYPE_UNTYPED_FLOAT
+			case .String:
+				s, sok := eval_const_string(p, fi, val_node)
+				if !sok do return 0, false
 				sym.const_evaluated = true
 				sym.const_is_string = true
 				sym.const_string = s
@@ -3351,7 +3477,13 @@ eval_const_symbol :: proc(p: ^Program, sym_id: u32) -> (value: i64, ok: bool) {
 		// `BLUE : Color : .Blue`.
 		val, cok = lookup_enum_member(p, type_unwrap_distinct(p, explicit_type), node_tok_text(p, fi, vn.token))
 	} else {
-		val, cok = eval_const_int(p, fi, val_node)
+		// The whole constant, with the high half of an untyped integer that does not fit in 64 signed bits.
+		whole := eval_const_typed(p, fi, val_node, false)
+		val, cok = whole.value, whole.ok
+		if cok && whole.wide {
+			sym.const_wide = true
+			sym.const_high = whole.high
+		}
 	}
 	if !cok {
 		if p.error_count > errors_before && p.cycle_error_count == cycles_before && !p.suppress_errors {
@@ -3419,7 +3551,7 @@ procedure_constant_error :: proc(p: ^Program, constant: u32, value_node: u32, fa
 	defer strings.destroy(&message)
 	switch fault {
 	case .Not_A_Procedure:
-		start, end := operation_span(p, c.file_index, value_node)
+		start, end := node_span(p, c.file_index, value_node)
 		_, _ = strings.builder_write_string(&message, "the constant `")
 		_, _ = strings.builder_write_string(&message, c.name)
 		_, _ = strings.builder_write_string(&message, "` of the type ")
@@ -3626,6 +3758,73 @@ const_operand_holds :: proc(p: ^Program, file_index: File_Id, check: Operand_Che
 }
 // True when the default of the `#config` directive `node` is a boolean expression, so that the value of the directive is
 // a boolean (src/md/features/language.md, "`#config(NAME, default)` has the type of its default").
+// The kind of the value of `#config(NAME, default)`, which its default gives (src/md/features/language.md, "#config"):
+// a boolean expression, an integer, a float or a string. Each reader of a `#config` takes it from here.
+Config_Kind :: enum u8 {
+	Boolean,
+	Integer,
+	Float,
+	String,
+}
+
+config_kind :: proc(p: ^Program, file_index: File_Id, node: u32) -> Config_Kind {
+	default_node := p.files[file_index].ast.nodes[node].b
+	if config_default_boolean(p, file_index, node) do return .Boolean
+	if _, ok := eval_const_int(p, file_index, default_node); ok do return .Integer
+	if _, ok := eval_const_float(p, file_index, default_node); ok do return .Float
+	return .String
+}
+
+// The value of the define that names `#config(NAME, default)`, as its kind reads it; `found` is false with no define.
+// A define that its kind does not read is an error that names the define and the type, once, and the default is the
+// value. Until 2026-12-10 a float default gave a string, and an integer define that did not parse made the `#config` a
+// string with no error.
+config_define :: proc(p: ^Program, file_index: File_Id, node: u32, kind: Config_Kind) -> (integer: i64, float: f64, text: string, found: bool) {
+	f := &p.files[file_index]
+	name := node_tok_text(p, file_index, f.ast.nodes[f.ast.nodes[node].a].token)
+	for index in 0 ..< int(p.define_count) {
+		define := &p.defines[index]
+		if define.name != name do continue
+		switch kind {
+		case .Boolean:
+			if define.value == "true" do return 1, 0, define.value, true
+			if define.value == "false" do return 0, 0, define.value, true
+		case .Integer:
+			if value, ok := lexer.parse_integer_literal(define.value); ok do return i64(value), 0, define.value, true
+		case .Float:
+			if value, ok := lexer.parse_float_literal(define.value); ok do return 0, value, define.value, true
+			if value, ok := lexer.parse_integer_literal(define.value); ok do return 0, f64(i64(value)), define.value, true
+		case .String:
+			return 0, 0, define.value, true
+		}
+		config_define_refused(p, file_index, node, define, kind)
+		return 0, 0, "", false
+	}
+	return 0, 0, "", false
+}
+
+@(cold)
+config_define_refused :: proc(p: ^Program, file_index: File_Id, node: u32, define: ^Define_Entry, kind: Config_Kind) {
+	// A guess counts an error that it does not show: the define is marked only when its error is shown.
+	if define.refused || p.suppress_errors || p.in_codegen || p.parallel_mode do return
+	define.refused = true
+	text := strings.builder_make(0, memory.arena_allocator(p.arena))
+	_, _ = strings.builder_write_string(&text, define.name)
+	_ = strings.builder_write_byte(&text, '=')
+	_, _ = strings.builder_write_string(&text, define.value)
+	type_id := TYPE_STRING
+	switch kind {
+	case .Boolean:
+		type_id = TYPE_BOOL
+	case .Integer:
+		type_id = TYPE_INT
+	case .Float:
+		type_id = TYPE_F64
+	case .String:
+		type_id = TYPE_STRING
+	}
+	program_error_message(p, file_index, error_place_node(node), message_two("the define ", subject_name(strings.to_string(&text)), " is no ", subject_type(type_id), ", the type of the default of its `#config`"))
+}
 config_default_boolean :: proc(p: ^Program, file_index: File_Id, node: u32) -> bool {
 	default_node := p.files[file_index].ast.nodes[node].b
 	if default_node == parser.NO_NODE do return false
