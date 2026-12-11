@@ -140,39 +140,80 @@ parse_source_spec :: proc(name: string, spec: string, allocator: Allocator = con
 	return input, "source must start with `github:`, `git:`, or `https://`", false
 }
 
-// Downloads bytes from `url` over HTTPS/HTTP following up to 5 redirects.
-download_bytes :: proc(url: string, allocator: Allocator = context.allocator) -> (data: []u8, error_message: string, ok: bool) {
-	cur_url := url
-	for _ in 0 ..< 5 {
-		req_headers := [1]http.Header{{name = "User-Agent", value = "formula-vendor/1.0"}}
-		resp, err := http.http_get(cur_url, http.Client_Options{headers = req_headers[:], max_response_bytes = MAX_ARCHIVE_BYTES}, allocator)
-		if err != .None {
-			return nil, "HTTP download failed", false
+@(private = "file")
+format_subject_error :: proc(allocator: Allocator, prefix: string, subject: string, suffix: string) -> string {
+	builder := strings.builder_make(0, allocator)
+	_, _ = strings.builder_write_string(&builder, prefix)
+	_, _ = strings.builder_write_string(&builder, subject)
+	_, _ = strings.builder_write_string(&builder, suffix)
+	return strings.to_string(&builder)
+}
+
+@(private = "file")
+resolve_redirect_url :: proc(current_url: string, location: string, allocator: Allocator) -> (next_url: string, err_message: string, ok: bool) {
+	if strings.has_prefix(location, "https://") do return location, "", true
+	if strings.has_prefix(location, "http://") {
+		if strings.has_prefix(current_url, "https://") {
+			return "", format_subject_error(allocator, "refused insecure redirect from `", current_url, "` to HTTP"), false
 		}
-		if resp.status == 301 || resp.status == 302 || resp.status == 303 || resp.status == 307 || resp.status == 308 {
-			loc := ""
-			for h in resp.headers {
-				if strings.equal_fold(h.name, "Location") {
-					loc = h.value
+		return location, "", true
+	}
+	if strings.has_prefix(location, "/") {
+		scheme_end := strings.index_string(current_url, "://")
+		if scheme_end < 0 do return "", format_subject_error(allocator, "invalid redirect base URL `", current_url, "`"), false
+		after_scheme := current_url[scheme_end + 3:]
+		host_slash := strings.index_byte(after_scheme, '/')
+		origin := current_url if host_slash < 0 else current_url[:scheme_end + 3 + host_slash]
+		builder := strings.builder_make(len(origin) + len(location), allocator)
+		_, _ = strings.builder_write_string(&builder, origin)
+		_, _ = strings.builder_write_string(&builder, location)
+		return strings.to_string(&builder), "", true
+	}
+	return "", format_subject_error(allocator, "unsupported redirect target `", location, "`"), false
+}
+
+// Downloads bytes from `url` over HTTPS/HTTP following up to 5 redirects (refusing HTTPS-to-HTTP downgrades).
+download_bytes :: proc(url: string, allocator: Allocator = context.allocator) -> (data: []u8, error_message: string, ok: bool) {
+	current_url := url
+	for _ in 0 ..< 5 {
+		request_headers := [1]http.Header{{name = "User-Agent", value = "formula-vendor/1.0"}}
+		response, request_error := http.http_get(current_url, http.Client_Options{headers = request_headers[:], max_response_bytes = MAX_ARCHIVE_BYTES}, allocator)
+		if request_error != .None {
+			return nil, format_subject_error(allocator, "HTTP download of `", current_url, "` failed"), false
+		}
+		if response.status == 301 || response.status == 302 || response.status == 303 || response.status == 307 || response.status == 308 {
+			location := ""
+			for header in response.headers {
+				if strings.equal_fold(header.name, "Location") {
+					location = header.value
 					break
 				}
 			}
-			if len(loc) == 0 do return nil, "HTTP redirect missing Location header", false
-			cur_url = loc
+			if len(location) == 0 {
+				http.response_destroy(&response)
+				return nil, format_subject_error(allocator, "redirect from `", current_url, "` is missing a Location header"), false
+			}
+			next_url, redirect_error, redirect_ok := resolve_redirect_url(current_url, location, allocator)
+			copied_next := ""
+			if redirect_ok do copied_next, _ = strings.clone(next_url, allocator)
+			http.response_destroy(&response)
+			if !redirect_ok do return nil, redirect_error, false
+			current_url = copied_next
 			continue
 		}
-		if resp.status != 200 {
-			b := strings.builder_make(0, allocator)
-			_, _ = strings.builder_write_string(&b, "HTTP ")
-			_, _ = strings.builder_write_i64(&b, i64(resp.status))
-			_, _ = strings.builder_write_string(&b, " downloading `")
-			_, _ = strings.builder_write_string(&b, cur_url)
-			_ = strings.builder_write_byte(&b, '`')
-			return nil, strings.to_string(&b), false
+		if response.status != 200 {
+			builder := strings.builder_make(0, allocator)
+			_, _ = strings.builder_write_string(&builder, "HTTP ")
+			_, _ = strings.builder_write_i64(&builder, i64(response.status))
+			_, _ = strings.builder_write_string(&builder, " downloading `")
+			_, _ = strings.builder_write_string(&builder, current_url)
+			_ = strings.builder_write_byte(&builder, '`')
+			http.response_destroy(&response)
+			return nil, strings.to_string(&builder), false
 		}
-		return resp.body, "", true
+		return response.body, "", true
 	}
-	return nil, "too many HTTP redirects during download", false
+	return nil, format_subject_error(allocator, "too many HTTP redirects while downloading `", url, "`"), false
 }
 
 @(private = "file")
@@ -183,66 +224,116 @@ safe_relative_path :: proc "contextless" (rel: string) -> bool {
 	return true
 }
 
-// Unpacks a `.tar.gz` archive into `dst_dir`, stripping the archive's common top-level directory and optionally
-// extracting only `subpath/` (rejecting path traversal and symlinks).
-unpack_tar_gz_tree :: proc(archive_bytes: []u8, subpath: string, dst_dir: string, allocator: Allocator = context.allocator) -> (error_message: string, ok: bool) {
-	tar_bytes, _, gz_err := gzip.decompress(archive_bytes, MAX_TAR_BYTES, allocator)
-	if gz_err != .None {
-		return "failed to decompress `.tar.gz` archive", false
+@(private = "file")
+strip_leading_dot_slash :: proc "contextless" (raw: string) -> string {
+	result := raw
+	for strings.has_prefix(result, "./") do result = result[2:]
+	return result
+}
+
+// Inspects tar entry names to determine if all entries share a single top-level wrapper directory
+// (as GitHub `/archive/<commit>.tar.gz` tarballs do). Flat archives with root files return `""`.
+@(private = "file")
+detect_common_tar_prefix :: proc(tar_bytes: []u8, allocator: Allocator) -> (prefix: string, ok: bool) {
+	reader := tar.tar_reader_init(tar_bytes)
+	candidate := ""
+	has_candidate := false
+	for {
+		entry, has_entry, tar_error := tar.tar_reader_next(&reader, allocator)
+		if tar_error != .None do return "", false
+		if !has_entry do break
+		cleaned := strings.trim_right(strip_leading_dot_slash(entry.name), "/")
+		if len(cleaned) == 0 || cleaned == "." do continue
+		slash := strings.index_byte(cleaned, '/')
+		top := cleaned if (slash < 0 && entry.entry_type == .Directory) else (cleaned[:slash] if slash > 0 else "")
+		if len(top) == 0 || top == ".." do return "", true
+		if !has_candidate {
+			candidate = top
+			has_candidate = true
+		} else if top != candidate {
+			return "", true
+		}
 	}
-	if os.make_directory_all(dst_dir) != .None {
-		return "cannot create destination directory for unpacked archive", false
+	return candidate, true
+}
+
+// Unpacks a `.tar.gz` archive into `destination_dir`, stripping a common top-level wrapper directory when present
+// and optionally extracting only `subpath/` (rejecting path traversal, symlinks, hardlinks, and special files).
+unpack_tar_gz_tree :: proc(archive_bytes: []u8, subpath: string, destination_dir: string, allocator: Allocator = context.allocator) -> (error_message: string, ok: bool) {
+	tar_bytes, _, gzip_error := gzip.decompress(archive_bytes, MAX_TAR_BYTES, allocator)
+	if gzip_error != .None {
+		return format_subject_error(allocator, "failed to decompress `.tar.gz` archive into `", destination_dir, "`"), false
 	}
-	clean_sub := strings.trim_right(strings.trim_left(subpath, "/"), "/")
+	defer memory.free_slice(tar_bytes, allocator)
+	if os.make_directory_all(destination_dir) != .None {
+		return format_subject_error(allocator, "cannot create destination directory `", destination_dir, "`"), false
+	}
+	common_prefix, prefix_ok := detect_common_tar_prefix(tar_bytes, allocator)
+	if !prefix_ok {
+		return format_subject_error(allocator, "corrupt `.tar` archive for `", destination_dir, "`"), false
+	}
+	clean_subpath := strings.trim_right(strings.trim_left(subpath, "/"), "/")
 	wrote_any := false
 	reader := tar.tar_reader_init(tar_bytes)
 	for {
-		entry, has_entry, tar_err := tar.tar_reader_next(&reader, allocator)
-		if tar_err != .None {
-			return "corrupt `.tar` archive entry", false
+		entry, has_entry, tar_error := tar.tar_reader_next(&reader, allocator)
+		if tar_error != .None {
+			return format_subject_error(allocator, "corrupt `.tar` archive entry for `", destination_dir, "`"), false
 		}
 		if !has_entry do break
-		raw_name := strings.trim_left(entry.name, "./")
-		if len(raw_name) == 0 do continue
-		// Strip the single top-level prefix directory (`owner-repo-<commit>/...`).
-		slash := strings.index_byte(raw_name, '/')
-		if slash < 0 do continue
-		rel := strings.trim_right(raw_name[slash + 1:], "/")
-		if len(rel) == 0 do continue
-		if len(clean_sub) > 0 {
-			if rel == clean_sub {
-				continue
+		// Check raw name before any stripping so `../` traversal or leading `/` is never masked.
+		raw_name := strip_leading_dot_slash(entry.name)
+		if len(raw_name) == 0 || raw_name == "." do continue
+		relative_path := strings.trim_right(raw_name, "/")
+		if len(relative_path) == 0 do continue
+		if len(common_prefix) > 0 {
+			if relative_path == common_prefix do continue
+			if strings.has_prefix(relative_path, common_prefix) && len(relative_path) > len(common_prefix) && relative_path[len(common_prefix)] == '/' {
+				relative_path = relative_path[len(common_prefix) + 1:]
 			}
-			prefix := join_two(clean_sub, "", allocator)
-			if !strings.has_prefix(rel, prefix) do continue
-			rel = rel[len(prefix):]
-			if len(rel) == 0 do continue
 		}
-		if !safe_relative_path(rel) {
-			return "archive contains unsafe path", false
+		if len(relative_path) == 0 do continue
+		if len(clean_subpath) > 0 {
+			if relative_path == clean_subpath do continue
+			sub_prefix := join_two(clean_subpath, "", allocator)
+			if !strings.has_prefix(relative_path, sub_prefix) do continue
+			relative_path = relative_path[len(sub_prefix):]
+			if len(relative_path) == 0 do continue
+		}
+		if !safe_relative_path(relative_path) {
+			return format_subject_error(allocator, "archive entry `", entry.name, "` has an unsafe path"), false
 		}
 		if entry.entry_type == .Symlink || entry.entry_type == .Link {
-			return "archive contains symbolic link, which MODTREEC v3 refuses", false
+			return format_subject_error(allocator, "archive entry `", entry.name, "` is a link, which MODTREEC v3 refuses"), false
 		}
-		target := join_two(dst_dir, rel, allocator)
+		if entry.entry_type == .Char_Device || entry.entry_type == .Block_Device || entry.entry_type == .Fifo {
+			return format_subject_error(allocator, "archive entry `", entry.name, "` is a special file, which MODTREEC v3 refuses"), false
+		}
+		target := join_two(destination_dir, relative_path, allocator)
 		if entry.entry_type == .Directory {
-			if os.make_directory_all(target) != .None do return "cannot create directory from archive", false
+			if os.make_directory_all(target) != .None {
+				return format_subject_error(allocator, "cannot create directory `", target, "` from archive"), false
+			}
 			wrote_any = true
 			continue
 		}
 		if entry.entry_type == .Regular {
 			if parent_slash := strings.last_index_byte(target, '/'); parent_slash > 0 {
-				if os.make_directory_all(target[:parent_slash]) != .None do return "cannot create parent directory from archive", false
+				if os.make_directory_all(target[:parent_slash]) != .None {
+					return format_subject_error(allocator, "cannot create parent directory for `", target, "`"), false
+				}
 			}
 			if os.write_entire_file(target, entry.data) != .None {
-				return "cannot write file extracted from archive", false
+				return format_subject_error(allocator, "cannot write extracted file `", target, "`"), false
 			}
 			wrote_any = true
 		}
 	}
 	if !wrote_any {
-		if len(clean_sub) > 0 do return "archive did not contain the requested `path` subfolder", false
-		return "archive contained no files", false
+		if len(clean_subpath) > 0 {
+			return format_subject_error(allocator, "archive did not contain the requested path `", clean_subpath, "`"), false
+		}
+		return format_subject_error(allocator, "archive unpacked into `", destination_dir, "` contained no files"), false
 	}
 	return "", true
 }
