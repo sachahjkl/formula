@@ -947,9 +947,77 @@ unify_interface_constraint :: proc(
 			}
 			fcur = fn.next
 		}
+		if idecl.d != parser.NO_NODE do return interface_where_holds(p, isym, tp_names[:tp_count], template_file, c_args[:ca_count], bindings, binding_count^)
 		return true
 	}
 	return false
+}
+
+// True when the where clauses of the polymorphic record `record`, the interface of a parameter, hold for what the match
+// bound to its parameters `names`: each argument of the interface (`caller_args`, in `caller_file`) is a name that
+// `bindings` binds (`$E`), a type, or a constant. An argument that nothing binds leaves the clauses unknown, so they
+// refuse nothing. The tables of the bindings are saved and restored around the clauses, as the instance of a record
+// does (`instantiate_poly_struct`). Until 2026-12-11 the match read only the fields, and `use_num(Str_Box{val = "hi"})`
+// passed `Num_Box($E) where intrinsics.type_is_numeric(E)` (`tests/error_interfaces.fm`).
+interface_where_holds :: proc(p: ^Program, record: u32, names: []string, caller_file: File_Id, caller_args: []u32, bindings: []Poly_Binding, binding_count: u32) -> bool {
+	sym := p.symbols[record]
+	decl := p.files[sym.file_index].ast.nodes[sym.decl_node]
+	found_bindings: [MAX_POLY_PARAMS]Poly_Binding
+	for i in 0 ..< len(names) {
+		argument := p.files[caller_file].ast.nodes[caller_args[i]]
+		binding := Poly_Binding{name = names[i]}
+		found := false
+		if argument.kind == .Type_Named || argument.kind == .Expr_Ident {
+			written := node_tok_text(p, caller_file, argument.token)
+			for bound in bindings[:binding_count] {
+				if bound.name != written do continue
+				binding.type_id = bound.type_id
+				binding.is_value = bound.is_value
+				binding.const_val = bound.const_val
+				found = true
+				break
+			}
+		}
+		if !found {
+			if (argument.flags & parser.NODE_FLAG_POLYMORPHIC) != 0 do return true
+			if value, constant := eval_const_int(p, caller_file, caller_args[i]); constant && argument.kind != .Type_Named {
+				binding.type_id = TYPE_INT
+				binding.is_value = true
+				binding.const_val = value
+			} else {
+				binding.type_id = resolve_type_node(p, caller_file, caller_args[i])
+				if binding.type_id == TYPE_INVALID do return true
+			}
+		}
+		found_bindings[i] = binding
+	}
+	saved_bindings, saved_binding_count := p.poly_bindings, p.poly_binding_count
+	saved_names, saved_values, saved_run_ids, saved_value_count := p.local_const_names, p.local_const_vals, p.local_const_ct_ids, p.local_const_count
+	p.poly_binding_count = 0
+	p.local_const_count = 0
+	for binding in found_bindings[:len(names)] {
+		p.poly_bindings[p.poly_binding_count] = binding
+		p.poly_binding_count += 1
+		if binding.is_value {
+			p.local_const_names[p.local_const_count] = binding.name
+			p.local_const_vals[p.local_const_count] = binding.const_val
+			p.local_const_ct_ids[p.local_const_count] = 0
+			p.local_const_count += 1
+		}
+	}
+	p.poly_depth += 1
+	holds := true
+	for clause := decl.d; clause != parser.NO_NODE; clause = p.files[sym.file_index].ast.nodes[clause].next {
+		value, constant := eval_const_int(p, sym.file_index, clause)
+		if !constant || value == 0 {
+			holds = false
+			break
+		}
+	}
+	p.poly_depth -= 1
+	p.poly_bindings, p.poly_binding_count = saved_bindings, saved_binding_count
+	p.local_const_names, p.local_const_vals, p.local_const_ct_ids, p.local_const_count = saved_names, saved_values, saved_run_ids, saved_value_count
+	return holds
 }
 
 // Unifies a parameter type pattern node in `template_file` against a concrete `arg_type`.
@@ -1175,6 +1243,35 @@ types_modify_convertible :: proc(p: ^Program, dst: Type_Id, src: Type_Id) -> boo
 	return false
 }
 
+// The arguments from `first` of the variadic parameter of an instance, whose type is the slice `slice`: each one a value
+// of its element, or one spread of the slice, as a call of a procedure that is not polymorphic checks them
+// (`bind_call_args_checked`). Before 2026-12-11 an instance checked no type there: `logged(2, 0, "x", int)` of a
+// `..string` passed, and the lowering stopped with an internal error (`formulatool fuzz`, seed 482000791).
+check_instance_variadic_arguments :: proc(bc: ^Body_Checker, first: u32, slice: Type_Id) -> bool {
+	p := bc.program
+	f := &p.files[bc.file_index]
+	element := p.types[slice].element_type
+	for argument := first; argument != parser.NO_NODE; argument = f.ast.nodes[argument].next {
+		node := f.ast.nodes[argument]
+		if node.kind == .Field_Init do break
+		if (node.flags & parser.NODE_FLAG_VARIADIC) != 0 {
+			spread := check_expr(bc, argument, slice)
+			if spread != TYPE_INVALID && !types_assignable(p, slice, spread) {
+				program_error_type(p, bc.file_index, error_place_node(argument), "argument", spread, slice)
+				return false
+			}
+		} else {
+			argument_type := check_expr(bc, argument, element)
+			if argument_type != TYPE_INVALID && !types_assignable(p, element, argument_type) {
+				program_error_type(p, bc.file_index, error_place_node(argument), "argument", argument_type, element)
+				return false
+			}
+			checker_record_any_coercion(bc, argument, element, argument_type)
+		}
+	}
+	return true
+}
+
 // Runs the `#modify` block of the polymorphic procedure `template_sym` on a copy of it, before the search for the
 // instance. The block runs only at compile time: the procedures of its literals leave the program after the run, so a
 // second call (or a second check of one call) makes its own, with the same names, and no procedure of a block reaches
@@ -1198,6 +1295,16 @@ eval_poly_modify_clause :: proc(
 		p.parallel_abort = true
 		return false
 	}
+	// A call of the procedure in its own block needs the block again before it ends. Until 2026-12-11 the check of
+	// such a call ran the block again until the stack of the compiler ended (`formulatool fuzz`, seed 480001533), as a
+	// `#run` that calls the procedure of its body did (`ct_fail_run_cycle`).
+	if (p.symbols[template_sym].marks & SYMBOL_MARK_MODIFY_RUNNING) != 0 {
+		name := p.symbols[template_sym].name
+		program_error_named_two(p, call_file, call_tok, "the `#modify` block of ", name, " calls ", name, ", whose block is not done")
+		return false
+	}
+	p.symbols[template_sym].marks |= SYMBOL_MARK_MODIFY_RUNNING
+	defer p.symbols[template_sym].marks &= ~SYMBOL_MARK_MODIFY_RUNNING
 	mod_fi, mod_block, clone_ok := clone_subtree_for_expand(p, tsym_file, modify_node, call_file, call_tok)
 	if !clone_ok do return false
 	symbols_before := p.symbol_count
@@ -1553,20 +1660,7 @@ instantiate_poly_proc :: proc(bc: ^Body_Checker, template_sym: u32, call_node: u
 			if (comptime_mask & (u32(1) << i)) != 0 do continue
 			if has_arg[i] {
 				if has_variadic && i == var_idx {
-					vslice := p.fields[inst_pt.first_field + rt_idx].type_id
-					velem := p.types[vslice].element_type
-					vc := cargs[i]
-					for vc != parser.NO_NODE {
-						van := cf.ast.nodes[vc]
-						if van.kind == .Field_Init do break
-						if (van.flags & parser.NODE_FLAG_VARIADIC) != 0 {
-							_ = check_expr(bc, vc, vslice)
-						} else {
-							vat := check_expr(bc, vc, velem)
-							checker_record_any_coercion(bc, vc, velem, vat)
-						}
-						vc = van.next
-					}
+					if !check_instance_variadic_arguments(bc, cargs[i], p.fields[inst_pt.first_field + rt_idx].type_id) do return 0, false
 				} else {
 					expected_pt := p.fields[inst_pt.first_field + rt_idx].type_id
 					actual_t := check_expr(bc, cargs[i], expected_pt)
@@ -1731,20 +1825,7 @@ instantiate_poly_proc :: proc(bc: ^Body_Checker, template_sym: u32, call_node: u
 		if (comptime_mask & (u32(1) << i)) != 0 do continue
 		if has_arg[i] {
 			if has_variadic && i == var_idx {
-				vslice := p.fields[inst_pt.first_field + rt_idx].type_id
-				velem := p.types[vslice].element_type
-				vc := cargs[i]
-				for vc != parser.NO_NODE {
-					van := cf.ast.nodes[vc]
-					if van.kind == .Field_Init do break
-					if (van.flags & parser.NODE_FLAG_VARIADIC) != 0 {
-						_ = check_expr(bc, vc, vslice)
-					} else {
-						vat := check_expr(bc, vc, velem)
-						checker_record_any_coercion(bc, vc, velem, vat)
-					}
-					vc = van.next
-				}
+				if !check_instance_variadic_arguments(bc, cargs[i], p.fields[inst_pt.first_field + rt_idx].type_id) do return 0, false
 			} else {
 				expected_pt := p.fields[inst_pt.first_field + rt_idx].type_id
 				actual_t := check_expr(bc, cargs[i], expected_pt)
@@ -2438,7 +2519,7 @@ expand_macro_call :: proc(bc: ^Body_Checker, macro_sym: u32, call_node: u32) -> 
 				arg_t := check_expr(bc, var_args[0], vslice)
 				if bc.hit_polymorphic_call || arg_t == TYPE_INVALID do return TYPE_INVALID
 				if !types_assignable(p, vslice, arg_t) {
-					program_error(p, caller_file, cf.ast.nodes[var_args[0]].token, "variadic spread argument must match slice type")
+					program_error_type(p, caller_file, cf.ast.nodes[var_args[0]].token, "argument", arg_t, vslice)
 					return TYPE_INVALID
 				}
 				if int(val_param_count) >= len(val_param_binds) {
@@ -2462,7 +2543,7 @@ expand_macro_call :: proc(bc: ^Body_Checker, macro_sym: u32, call_node: u32) -> 
 					arg_t := check_expr(bc, var_args[vi], velem)
 					if bc.hit_polymorphic_call || arg_t == TYPE_INVALID do return TYPE_INVALID
 					if !types_assignable(p, velem, arg_t) {
-						program_error(p, caller_file, cf.ast.nodes[var_args[vi]].token, "variadic argument type does not match element type")
+						program_error_type(p, caller_file, cf.ast.nodes[var_args[vi]].token, "argument", arg_t, velem)
 						return TYPE_INVALID
 					}
 					checker_record_any_coercion(bc, var_args[vi], velem, arg_t)

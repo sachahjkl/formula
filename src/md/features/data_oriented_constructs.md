@@ -122,6 +122,7 @@ inspect_struct :: proc(ctx: ^ui.Context, v: ^$T) -> (changed: bool) {
 
 - **Semantics:** Runs a compile-time block at polymorphic instantiation time that inspects or rewrites bound `$T` parameters before typechecking the body (for example, collapsing same-sized integer types or normalizing `[N]T` to `[]T`).
 - **Why:** Reduces monomorphization bloat and compile time while keeping call sites concise.
+- **A call of the procedure in its own block is a cycle**: the block runs before the instance exists, so the call needs the block again before it ends. It is an error at the call, `` the `#modify` block of `only_ints` calls `only_ints`, whose block is not done `` (`SYMBOL_MARK_MODIFY_RUNNING`), as a `#run` that calls the procedure of its body is. Until 2026-12-11 the check ran the block again until the stack of the compiler ended (`formulatool fuzz`, seed 480001533; `tests/error_modify_cycle.fm`).
 
 ### 11. Relative pointers and relative slices (`#rel(i32) ^T`, `#rel(i32) []T`)
 
