@@ -162,6 +162,9 @@ A small set, chosen for the code that modus is: many small procedures, records p
   - Refused: **the place as a constant in the read-only data**, whose address the call passes. It costs one instruction on each path, also where no inlining happens, but each writer of the image needs a constant record with the addresses of two strings, and `#run` a cell for it.
 - **Recursion is not inlined.** A call to the procedure itself, or to the caller from depth 1, stays a call. `opt_tail_recursion` turns a self tail call into a loop.
 - **If-conversion waits for inlining.** Phase A folds with no if-conversion. Before inlining, a flag is the result of a call, and a `select` hides the branch that jump threading needs after inlining.
+- **An IR value ID survives growth. A table address does not.** Creating a constant can replace all operand tables.
+  Create the constant before indexing the destination. Otherwise the bit test of a comparison chain can lose its
+  mask or its comparison with zero. Skipping the fold in the backend leaves the same invalid IR.
 - **A chain of comparisons of one value with constants is one test** (`opt_compare_chains`, `ir/opt_chains.fm`). `||`, `&&` and `else if` lower a chain of blocks, each with one comparison and its branch. The pass reads the set of values that the chain sends to each of its two targets, and writes one test for it:
   - an interval from the lowest or to the highest value of the type: one comparison;
   - two points that differ in one bit: one comparison after `or` (`'{'` and `'['`: `or r, 32`, `cmp r, 123`);
