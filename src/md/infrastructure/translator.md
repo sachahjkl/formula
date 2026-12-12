@@ -118,6 +118,10 @@ Each item is changed by hand once, in the Odin source of modus, or gets a rule; 
 
 ## The boot program
 
+The workspace reads the staged boot sources directly. The three loaded inputs are relative to that
+folder. A tracked link to the stage makes every source archive invalid under MODTREEC v3, even
+when the consumer never builds the boot example.
+
 `src/boot` of modus is a UEFI application, not a module. Odin builds it with `-target:freestanding_amd64_win64`, NASM assembles `jump.asm` and `memory.asm`, and `lld-link /subsystem:efi_application /entry:efi_main` links it. formula builds it with no other tool: `examples/modus_boot` compiles `build/modus/boot` and writes `boot.efi` with `std:binary/pe` ([outputs.md](outputs.md), "An EFI application").
 
 - **The borders of the firmware name their call form.** `efi_main`, each procedure of a table of UEFI and `boot_jump` are `proc "win64"` in the source, and formula gives them the Microsoft x64 convention ([../features/language.md](../features/language.md), "Procedures"). The other procedures of `boot` and of the modules that it imports call each other only, so they keep the forms of formula.
