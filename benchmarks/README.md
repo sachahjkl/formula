@@ -77,7 +77,7 @@ Each folder holds `<name>.fm` with its `build.fm`, `<name>.c`, and for the fifte
 
 ## The published numbers
 
-[`results.tsv`](results.tsv) holds the published numbers: one run of `nix develop .#bench -c ./build/formulatool bench --cycles` on the machine of [../src/md/infrastructure/speed_budget.md](../src/md/infrastructure/speed_budget.md), copied from `build/bench/results.tsv`. Its first lines give the commit, the date, the machine, the kernel, the runs, the processor and the version of each compiler. `formulatool site` makes the table of the [benchmarks page](https://formula.modus.systems/benchmarks/) and the ratio of the home page from this file, and stops when a folder of `benchmarks/` has no row. No other file holds these numbers. `bench --compare benchmarks/results.tsv build/bench/results.tsv` compares a new run with them.
+[`results.tsv`](results.tsv) holds the published numbers: one run of `nix develop .#bench -c ./build/formulatool bench --cycles --publish` on the machine of [../src/md/infrastructure/speed_budget.md](../src/md/infrastructure/speed_budget.md). Its first lines give the commit, the date, the machine, the kernel, the runs, the processor and the version of each compiler. `formulatool site` makes the table of the [benchmarks page](https://formula.modus.systems/benchmarks/) and the ratio of the home page from this file, and stops when a folder of `benchmarks/` has no row. The same run updates the generated summary in the root README. Run from a clean Git revision with a compiler built from that revision. `bench --compare benchmarks/results.tsv build/bench/results.tsv` compares a new run with them.
 
 ## A footnote
 

@@ -2,6 +2,12 @@
 
 ## Purpose
 
+The root README keeps the introduction and instructions in plain Markdown.
+Only the facts between the two markers come from the tool. They come from the same
+module discovery and published measurements as the reference and the site.
+The check compares bytes without running a benchmark or reading the host clock.
+This keeps a release snapshot reproducible even when the checkout has moved on.
+
 The documentation system turns compiler facts and plain `//` comments into a static HTML reference site and verifies that every documented example and symbol link stays true. The compiler is the single source of truth: no second parser reads `.fm` files.
 
 ## Doc comments

@@ -1,120 +1,87 @@
-<p align="center"><img src="docs/wordmark.svg" width="400" alt="formula"></p>
+<p align="center"><img src="docs/wordmark.svg" width="400" alt="Formula"></p>
 
 <p align="center">
-  <strong>A low-level, data-oriented programming language with explicit memory, compile-time execution, and direct deterministic code generation.</strong>
+  <strong>Write systems software with explicit memory management and run your own code at compile time.</strong>
 </p>
 
 <p align="center">
-  <a href="https://formula.modus.systems/">Website &amp; Reference</a> &middot;
-  <a href="https://formula.modus.systems/guide/">Guide</a> &middot;
-  <a href="https://formula.modus.systems/ref/">Standard Library (84 modules)</a> &middot;
-  <a href="https://formula.modus.systems/SKILL.md">SKILL.md</a> &middot;
+  <a href="https://formula.modus.systems/guide/">Language guide</a> ·
+  <a href="https://formula.modus.systems/ref/">Library reference</a> ·
+  <a href="https://formula.modus.systems/benchmarks/">Benchmarks</a> ·
   <a href="https://github.com/sachahjkl/formula/releases">Releases</a>
 </p>
 
----
+Formula is a data-oriented language with a self-hosted compiler. The compiler writes native executables directly.
+You can build it from a [plain-text hexadecimal seed](bootstrap/) without a C compiler, assembler or linker.
+
+## Run your first program
+
+Download the [Linux x86-64 archive](https://github.com/sachahjkl/formula/releases/latest/download/formula-linux-amd64.tar.gz)
+or the [Windows x86-64 archive](https://github.com/sachahjkl/formula/releases/latest/download/formula-windows-amd64.zip).
+Extract it and put the directory that contains `formula` on your `PATH`.
+With Nix, run `nix shell github:sachahjkl/formula`.
+
+Save this program as `squares.fm`:
 
 ```formula
-#module geometry
+#module squares
 
-#add_context scale: int = 1
+#import "std:format"
 
-Has_XY :: struct { x, y: int }
-Point  :: struct { using xy: Has_XY, z: int }
-
-manhattan :: proc(point: $T/interface Has_XY) -> int {
-	return (point.x + point.y) * context.scale
+square :: proc(value: int) -> int {
+    return value * value
 }
 
-ORIGIN_DISTANCE :: #run manhattan(Point{Has_XY{3, 4}, 5})
+FIRST :: #run square(3)
 
-main :: proc() -> int {
-	push_context(scale = 2) {
-		return manhattan(Point{Has_XY{3, 4}, 5}) + ORIGIN_DISTANCE
-	}
+main :: proc() {
+    format.println("{} {}", FIRST, square(4))
 }
 ```
 
 ```sh
-$ formula run geometry.fm
-21
+formula run squares.fm
+# 9 16
 ```
 
-## Language Tour
+`#run` evaluates `square(3)` during compilation. The same procedure is available to the running program.
 
-Formula combines Odin-style data-oriented syntax with a Jai-style implicit context, compile-time execution, and direct native code generation.
+| Task | Command |
+| --- | --- |
+| Check types without generating code | `formula check squares.fm` |
+| Build an optimized executable | `formula build squares.fm --release` |
+| Inspect the optimizer's output | `formula ir squares.fm square --release` |
+| Find a library procedure | `formula find println` |
+| Run tests in both modes | `formula test tests/` |
+| Time each compilation phase | `formula measure src/driver --threads 1` |
 
-- **Data layout and explicit memory**: structs, slices, fixed and enumerated arrays, tagged unions (`union`, `union #no_nil`, `Maybe(T)`), structural value equality (`==`/`!=`), bit sets, distinct types, `#soa`, `#packed`, `#raw_union`, `#align`, and explicit `Allocator` (`Allocator = context.allocator`) and arena APIs (`Growing_Arena`, `Arena`) with zero hidden heap allocations or runtime startup.
-- **Implicit context**: every procedure receives `context` (extended with `#add_context` and scoped with `push_context`); `proc "contextless"` and `proc "c"` pass no context and check the call graph at compile time.
-- **Compile-time execution, notes, macros, and programmable builds**: `#run`, `#assert`, `#insert`, and `#code` run pure Formula at compile time. Typed `@(...)` notes attach checked metadata queried through `base:compiler`. Hygienic `#expand` macros receive explicit compile-time `Scope` parameters (`#scope_caller`, `c.#local.name`). Build scripts (`build.fm`) drive the compiler through `base:compiler` workspaces to emit executables, objects, and modules directly.
-- **Polymorphism and overloading**: parametric types and procedures (`$T`, `$T/interface S`, `where`), procedure groups (`proc{a, b}`), default arguments, named arguments, and multi-return values with `or_return`, `or_else`, `or_break`, and `or_continue`.
-- **Systems control and calling conventions**: `^volatile T`, `Atomic(T)`, `i128`/`u128`, saturating (`+|`, `-|`, `*|`) and checked (`+?`, `-?`, `*?`) integer operators, `#secure` secret wiping, `#simd` vectors, `--no-simd`, inline `#asm(...)` procedures, C variadic `#c_vararg` / `...`, and data-driven `proc #abi(Descriptor)` calling conventions (`std:sys/abi`).
-- **Direct native x86-64 compiler (no LLVM, no external linker)**: emits static and dynamic Linux ELF64, relocatable `ET_REL` `.o`, Windows PE32+ (`.exe`), relocatable Windows COFF (`.obj`), UEFI applications (`.efi`), and Modus v9 `.module` binaries directly from Formula code.
-- **Self-hosted and deterministic**: [`src/`](src/) is the complete Formula compiler written in pure Formula. It passes all `tests/*.fm` suites in debug and `--release` and reaches cryptographic byte-for-byte fixed points (`debug-1 == debug-2` -> `build/formula-debug` and `release-1 == release-2` -> `build/formula`).
+## What the compiler does
 
-## Compiler Architecture
+- **Memory.** Pass an allocator to a procedure or set it in the implicit context. Use slices to borrow contiguous data.
+- **Compile-time execution.** Use `#run` to compute values and `#insert` to generate source. A [build program](tools/formulatool/build.fm) can compile another module.
+- **Code generation.** The [checker](src/checker/) and [SSA optimizer](src/ir/) feed the [backends](src/backend/). The compiler emits Linux ELF, Windows PE, Modus modules and freestanding WebAssembly. See [target support](src/md/infrastructure/backends.md).
+- **Reproducibility.** The test suite compares compiler output across worker counts. The bootstrap checks that two successive builds of the compiler produce identical bytes in each mode.
 
-- **[`src/`](src/) — Primary Compiler (Pure Formula)**:
-  - `library/lang/lexer/` (`std:lang/lexer`) — Freestanding UTF-8 tokenizer and literal parser, shared with the standard library
-  - `library/lang/parser/` (`std:lang/parser`) — Freestanding flat-arena AST parser, shared with the standard library
-  - `src/checker/` — Type checker, polymorphic instantiator, `#run` / `#insert` interpreter, and `base:compiler` workspace runtime
-  - `src/ir/` — SSA IR: the lowering of the typed AST, the release optimizer (`--release`) and the x86-64 register allocator
-  - `src/codegen/` — x86-64 instruction selection of the IR (one code generator for debug and `--release`), inline `#asm(...)` assembler, and ELF64 / PE32+ / COFF / Modus v9 `.module` / WebAssembly emitters
-  - `src/driver/` — CLI (`build`, `check`, `code`, `run`, `test`, `docs`, `tokens`, `measure`, `ir`, `version`)
-  - `src/md/` — Design intent and architectural decisions ([src/md/README.md](src/md/README.md))
-- **[`bootstrap/`](bootstrap/) — Zero-C Trusting-Trust Bootstrap**:
-  - Plain-text seed chain (`hex0 -> hex2 -> m0 -> proto -> bridge -> seed -> bootstrap`) for Linux x86-64 (ELF64) and Windows x86-64 (PE32+) with zero C compiler, assembler, or linker dependencies.
+## Library and performance
 
-## Measured Performance
+<!-- formulatool readme -->
 
-The [benchmarks page](https://formula.modus.systems/benchmarks/) shows the measured speed of the compiler, and the cost of its release code against C, Rust and Odin. That table is made from [`benchmarks/results.tsv`](benchmarks/results.tsv), which `formulatool bench --cycles` writes ([`benchmarks/README.md`](benchmarks/README.md)).
+The [standard library](https://formula.modus.systems/ref/) contains **122 modules**.
 
-## Download
+On 2026-12-11, Formula 0.15.0 (`2267a89`) used **1.059×** the user CPU cycles of C across **32 programs**.
+This is the geometric mean of the per-program ratios, using the best of 5 runs on Intel(R) Xeon(R) E-2388G CPU @ 3.20GHz with clang version 18.1.8.
 
-Self-contained x86-64 archives bundle the standalone compiler binary, the complete `library/` standard library, the source of the compiler in `src/` (the `formula:` collection), and `examples/` with zero external dependencies. The compiler locates `library/` beside its executable automatically.
+<!-- end formulatool readme -->
 
-- **Linux x86-64**: [formula-linux-amd64.tar.gz](https://github.com/sachahjkl/formula/releases/latest/download/formula-linux-amd64.tar.gz)
-- **Windows x86-64**: [formula-windows-amd64.zip](https://github.com/sachahjkl/formula/releases/latest/download/formula-windows-amd64.zip)
-- **Nix**: `nix run github:sachahjkl/formula -- --version`
-- **All releases and SHA-256 checksums**: [GitHub Releases](https://github.com/sachahjkl/formula/releases)
-
-## Command-Line Interface
-
-```sh
-formula --help                            # list the commands and the global flags
-formula build --help                      # list the flags of a command
-formula check path/to/file.fm             # parse and typecheck
-formula test tests                        # run the @(test) procedures, error annotations and IR patterns, in debug and release
-formula run examples/hello/src/hello.fm   # compile and execute
-formula build examples/hello/build.fm     # run a Formula build program
-formula build app/build.fm --release      # enable the release optimizer
-formula build app.fm --target windows     # emit a Windows PE32+ executable
-formula build kernel/build.fm --no-simd   # forbid implicit XMM/SIMD instructions
-formula docs library/sys/abi              # emit JSON API documentation
-formula report app.fm                     # reduce a program that gives an internal error to a case to send
-source <(formula completion bash)         # complete commands, flags and values in bash
-```
-
-## Standard Library (84 Modules)
-
-The standard library is split into three layers with no hidden global state:
-
-- **Layer 1 — Freestanding Core (70 modules, zero OS imports — runs in `#run`, Linux, Windows, UEFI, and Modus)**:
-  `abi` (data-driven calling convention descriptors for `proc #abi(Descriptor)`), `c`, `memory`, `strings`, `bytes`, `utf8`, `format`, `io`, `collections`, `sort` (66 procedures: `hodgepodge_sort`, `pdq_sort`, `power_sort`, `tim_sort`, `drift_sort`, `smooth_sort`, radix, selection, and binary search), `handles`, `hash` (FNV-1a, CRC-32, Adler-32, XXHash32, XXHash64, XXH3, `blake3`), `math`, `geometry`, `color`, `canvas`, `simd`, `random`, `temporal`, `encoding/base`, `json` (including `@(json.Field)` and `@(json.Skip)` notes), `lexer` (Formula tokenizer and literal parser), `parser` (Formula flat-arena AST parser), `command_line`, `glob`, `unicode`, `strconv`, `log`, `testing`, `sync`, `output`, `path`, `crypto` and submodules (`sha256`, `sha512`, `hmac`, `hkdf`, `chacha20poly1305`, `aes`, `x25519`, `ed25519`, `slh_dsa`, `minisign2`, `legacy/sha1`, `legacy/md5`), `compress` and single-codec submodules (`deflate`, `zlib`, `gzip`, `lz4`, `bzip2`, `lzma`, `ppmd`, `xz`), `sevenz` (7z archive codec), `image` core and codecs (`png`, `qoi`, `ppm`, `bmp`, `jpeg`), `audio` (WAV PCM/float, waveforms, DSP, resampling), `font` (TrueType/OpenType SFNT parser and anti-aliased rasterizer), `tar`, `zip` (Store, Deflate, Bzip2, LZMA, PPMd), `net/address` (IPv4/IPv6, CIDR, URL, DNS), and `websocket` (RFC 6455).
-- **Layer 2 — Binary Output Formats (4 modules, freestanding)**:
-  `elf` (static ELF64, dynamic ELF64, relocatable `ET_REL` `.o`), `elf_wrapper`, `pe` (Windows PE32+ `.exe`, relocatable COFF `.obj`, and UEFI `.efi`), and `module_image` (Modus v9 `.module`).
-- **Layer 3 — Platform & Host Services (10 modules)**:
-  `os`, `threads`, `socket` (Linux syscalls and Windows `ws2_32.dll`), `http` (HTTP/1.1 + HTTPS TLS 1.3 client, WHATWG SSE, UDP DNS, chunked encoding, ETag, Range), `tls` (RFC 8446 TLS 1.3 + DER/X.509), `dynlib`, `linux`, `posix`, `windows`, and `modus`.
-
-Large platform or third-party C libraries stay out of `library/` as `vendor/` bindings using `proc "c"` and zero-linker dynamic ELF/PE output (see [`vendor/raylib/`](vendor/raylib/) and [`examples/raylib/`](examples/raylib/)).
-
+See [each workload](https://formula.modus.systems/benchmarks/), the [raw counts](benchmarks/results.tsv) and the [measurement method](benchmarks/README.md).
+The ratios measure the generated programs. Use `formula measure` to time the compiler itself.
 ## Building from Source
 
 Build the self-hosted compiler directly with Nix:
 
 ```sh
 nix build .#default
-./result/bin/formula version
+./result/bin/formula --version
 ./result/bin/formula test tests
 ```
 
@@ -149,11 +116,17 @@ powershell -ExecutionPolicy Bypass -File bootstrap\windows\bootstrap.ps1
 
 After `formulatool build`, the verified binaries live at the root of `build/` (`build/formula`, `build/formula-debug`, `build/formulatool`), while seed and fixed-point intermediates stay under `build/bootstrap/`.
 
+## Keep the reference current
+
+Run `./build/formulatool readme` after adding or removing library modules.
+Run `./build/formulatool check` to detect stale generated text.
+Run `./build/formulatool docs-verify` to check examples, symbol links and the site.
+
 ## Ecosystem
 
 Formula compiles systems and desktop software:
 
-- **Modus OS**: a capability-based operating system whose 187 modules, kernel, and UEFI boot application compile through Formula (`--formula-all`).
+- **modus**: a capability-based operating system that uses Formula for its kernel, modules and UEFI boot application.
 - **Lex**: a structured configuration and manifest language (`lexicon.lex`, `pins.lex`) for pinned builds and reproducible dependency graphs.
 - **Native GUI applications**: freestanding libraries (`canvas`, `font`, `image`, `audio`, `http`, `tls`) paired with direct Linux/Windows bindings and `vendor/` C FFI.
 
@@ -181,7 +154,6 @@ Formula compiles systems and desktop software:
 
 - [Odin](https://odin-lang.org), by Ginger Bill: base syntax and data-oriented design.
 - Jai, by Jonathan Blow: implicit context, `#run`, and programmable build workspaces.
-- [chibicc](https://github.com/rui314/chibicc), by Rui Ueyama: C11 bootstrap compiler and diverse double-compilation partner.
 - [The RAD Debugger](https://github.com/EpicGamesExt/raddebugger): arena and scratch-arena memory architecture.
 - Braun et al., [Simple and Efficient Construction of SSA Form](https://doi.org/10.1007/978-3-642-37051-9_6): SSA construction.
 - [Latin Modern](https://www.gust.org.pl/projects/e-foundry/latin-modern), by GUST: typeface of the wordmark.
