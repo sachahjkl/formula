@@ -316,6 +316,9 @@ main :: proc() -> int {
   Nest that block inside other conditions. Use `#expand` and `defer` for the cleanup.
 - Mark an owning struct with `@(unique)`. Borrow a local by address. Mark the cleanup procedure with
   `@(release)` and register `defer destroy(&value)` immediately. To transfer a local to the caller, return it without registering cleanup.
+- Mark an initializer that writes an owner through a pointer with `@(acquire)`. Pass the local address in any argument position.
+  If the initializer returns a boolean, check it before registering cleanup. A failed initialization needs no release.
+  A `defer { ... }` block must release the owner on every path.
 - Mark a record that keeps text with `@(retained)`. Clone a `@(temporary)` result such as `format.temp` into the owner's allocator before storing it.
   These local checks do not track pointer aliases or infer temporary results through unmarked wrappers.
 - Mark blocking operations with `@(blocking)`. A `@(nonblocking)` procedure cannot call them through helpers.
