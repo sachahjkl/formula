@@ -4,6 +4,17 @@ All notable changes to this project are in this file.
 
 The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and the project uses [semantic versioning](https://semver.org/spec/v2.0.0.html). Each change waits as a fragment in [changelog.d](changelog.d/README.md) until a release.
 
+## [0.18.0] - 2026-12-12
+
+### Added
+
+- **Check contracts at the call site.** Mark scoped builders, unique resources, temporary results and retained records. Nonblocking calls and calls that need active state now carry their requirements through helpers.
+
+### Fixed
+
+- **Identify the published compiler.** The Linux and Windows archives now report the release commit instead of `unknown` in `formula --version`.
+- **Use constant ranges as array keys.** A fixed array accepts inclusive and exclusive ranges such as `'0' ..= '9' = true`. The next positional value follows the range.
+
 ## [0.17.0] - 2026-12-12
 
 ### Added
@@ -1072,6 +1083,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - **A system call in the release mode**: a value that lives across `intrinsics.syscall` no longer stays in a register that the arguments of the call overwrite, so code that makes two system calls gives the right result.
 - **Repeated live recompiles on one workspace and worker start-epoch synchronization**: `workspace_begin`, `workspace_compile`, and `workspace_check` now reclaim the previous compile's arenas (`w->arena`, `source`, `rodata`, `data`) instead of exhausting the 64 GiB workspace arena after ~11 live recompiles, and worker threads initialize their seen epoch from the current batch epoch when started lazily.
 
+[0.18.0]: https://github.com/sachahjkl/formula/releases/tag/v0.18.0
 [0.17.0]: https://github.com/sachahjkl/formula/releases/tag/v0.17.0
 [0.16.1]: https://github.com/sachahjkl/formula/releases/tag/v0.16.1
 [0.16.0]: https://github.com/sachahjkl/formula/releases/tag/v0.16.0
