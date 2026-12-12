@@ -4,6 +4,19 @@ All notable changes to this project are in this file.
 
 The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and the project uses [semantic versioning](https://semver.org/spec/v2.0.0.html). Each change waits as a fragment in [changelog.d](changelog.d/README.md) until a release.
 
+## [0.17.0] - 2026-12-12
+
+### Added
+
+- **Install a GitHub input offline.** `vendor.vendor_add_local` exports a commit from a local Git checkout or linked worktree. It preserves executable scripts and writes both manifests without including local edits.
+- **Report errors at field declarations.** Pass `compiler.type_field_location(T, index)` to `compiler.error` in a `#run` to point to a struct field or procedure parameter.
+
+### Fixed
+
+- **Report invalid ranges in literals.** The compiler now points to the range in an array, slice, vector or record literal instead of reporting an internal error.
+- **Check the fields of constant literals.** The compiler now reports a field of the wrong type inside a constant array at the field value, even when it infers the array type.
+- **Compile switches with unreachable loops in release mode.** The compiler no longer reports an internal error when it determines the selected case after unrolling a loop.
+
 ## [0.16.1] - 2026-12-12
 
 ### Added
@@ -1056,6 +1069,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - **A system call in the release mode**: a value that lives across `intrinsics.syscall` no longer stays in a register that the arguments of the call overwrite, so code that makes two system calls gives the right result.
 - **Repeated live recompiles on one workspace and worker start-epoch synchronization**: `workspace_begin`, `workspace_compile`, and `workspace_check` now reclaim the previous compile's arenas (`w->arena`, `source`, `rodata`, `data`) instead of exhausting the 64 GiB workspace arena after ~11 live recompiles, and worker threads initialize their seen epoch from the current batch epoch when started lazily.
 
+[0.17.0]: https://github.com/sachahjkl/formula/releases/tag/v0.17.0
 [0.16.1]: https://github.com/sachahjkl/formula/releases/tag/v0.16.1
 [0.16.0]: https://github.com/sachahjkl/formula/releases/tag/v0.16.0
 [0.15.0]: https://github.com/sachahjkl/formula/releases/tag/v0.15.0
