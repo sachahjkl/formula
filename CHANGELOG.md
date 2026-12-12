@@ -4,6 +4,28 @@ All notable changes to this project are in this file.
 
 The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and the project uses [semantic versioning](https://semver.org/spec/v2.0.0.html). Each change waits as a fragment in [changelog.d](changelog.d/README.md) until a release.
 
+## [0.16.1] - 2026-12-12
+
+### Added
+
+- **Keep the README in sync.** Run `formulatool bench --cycles --publish` to update the benchmark snapshot and README. Run `formulatool readme` after changing library modules. `formulatool check` detects stale summaries.
+- **Measure compiler scaling.** Run `formulatool measure --scaling` to compare loading, checking and code generation in debug and release builds across worker counts.
+
+### Changed
+
+- **Limited string splits**: `strings.split_n` now stops searching once it finds enough separators. A long final part no longer requires a full scan.
+- **Shorter signed division by two.** Release builds omit the rounding correction for products of integers that differ by an odd constant.
+
+### Fixed
+
+- **Appending a slice of the same array**: `collections.append_slice` and `collections.append_many` now preserve the appended values when the array grows.
+- **Drive roots**: `path.parent` now stops at a Windows drive root and keeps its separator, even with repeated separators.
+- **Appending a builder's own text**: `strings.builder_write_bytes` and `strings.builder_write_string` now preserve the source bytes when the builder moves to a larger buffer.
+- **Run deferred blocks on every return.** A context assignment or nested `defer` in a deferred block no longer replaces cleanup on later return paths.
+- **Build programs with chains of comparisons in release mode**: the compiler no longer crashes when a bit test needs more space for its constants.
+- **Keep vector constants and wide index checks intact**: the compiler now retains their operands when it grows the storage for a procedure.
+- **Keep executable files usable after extraction.** On Linux, `formula vendor` now restores the executable bit of scripts from Git archives.
+
 ## [0.16.0] - 2026-12-11
 
 ### Added
@@ -1034,6 +1056,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - **A system call in the release mode**: a value that lives across `intrinsics.syscall` no longer stays in a register that the arguments of the call overwrite, so code that makes two system calls gives the right result.
 - **Repeated live recompiles on one workspace and worker start-epoch synchronization**: `workspace_begin`, `workspace_compile`, and `workspace_check` now reclaim the previous compile's arenas (`w->arena`, `source`, `rodata`, `data`) instead of exhausting the 64 GiB workspace arena after ~11 live recompiles, and worker threads initialize their seen epoch from the current batch epoch when started lazily.
 
+[0.16.1]: https://github.com/sachahjkl/formula/releases/tag/v0.16.1
 [0.16.0]: https://github.com/sachahjkl/formula/releases/tag/v0.16.0
 [0.15.0]: https://github.com/sachahjkl/formula/releases/tag/v0.15.0
 [0.14.1]: https://github.com/sachahjkl/formula/releases/tag/v0.14.1
