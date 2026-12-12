@@ -75,11 +75,7 @@ TABLE_OF_SQUARES :: #run squares_make(256) // computed by the compiler
 | Floats | `f32`, `f64` | No `f16` and no 80-bit float until a user needs it |
 | Control | `if`, `for` (three forms and `for x in`), `switch` statements (with `fallthrough` and `#partial`), value-producing `switch` expressions ([match.md](match.md)), `defer`, `break`, `continue` with labels, `#if` (a compile-time `if`) | `#if` replaces Odin's `when`, freeing `when` as an identifier |
 | Patterns | patterns in the cases of `switch` (`case Key{code = .Escape, pressed}:`, `case int(0..<10):`, `&name`, `_`), a guard `case P if cond:`, the test `x is P` | [match.md](match.md). `is` is a keyword |
-<<<<<<< HEAD
 | Errors | several results, `or_return`, `or_else`, `or_break`, `or_continue`, `or { ... }`, `or err { ... }`, `defer #on_error` | Section "Errors" |
-=======
-| Errors | several results, `or_return`, `or_else`, `or_break`, `or_continue`, `defer #on_error` | Section "Errors" |
->>>>>>> master
 | Source modules | one folder is one source module (`#module name`), `#import "collection:path"`, `alias :: #import "collection:path"`; it builds to a module | [modules.md](modules.md) |
 | Foreign & inline asm | `lib :: #foreign "system:c"`, `#foreign lib { ... }`, `#asm(...)` | Compile-time compiler directives start with `#`, freeing `module`, `import`, `foreign`, `when`, and `asm` as identifiers |
 | Compile time | `#run`, `#insert`, `#code`, `#assert`, `#load` of a declared input, `#config`, `#if` | [metaprogramming.md](metaprogramming.md) |
