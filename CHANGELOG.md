@@ -10,6 +10,10 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 - **Track unique resources initialized through output pointers.** Mark the initializer with `@(acquire)` and the cleanup procedure with `@(release)`. Formula checks local addresses in any argument position and recognizes cleanup inside deferred blocks.
 
+### Fixed
+
+- **Recognize field-by-field initialization of unique locals.** The compiler accepts one release of a manually initialized record. You can compare a pointer field with nil after cleanup.
+
 ## [0.18.0] - 2026-12-12
 
 ### Added
