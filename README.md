@@ -68,7 +68,7 @@ formula run squares.fm
 
 The [standard library](https://formula.modus.systems/ref/) contains **122 modules**.
 
-On 2026-12-11, Formula 0.15.0 (`2267a89`) used **1.059×** the user CPU cycles of C across **32 programs**.
+On 2026-12-12, Formula 0.16.0 (`9262229`) used **1.052×** the user CPU cycles of C across **32 programs**.
 This is the geometric mean of the per-program ratios, using the best of 5 runs on Intel(R) Xeon(R) E-2388G CPU @ 3.20GHz with clang version 18.1.8.
 
 <!-- end formulatool readme -->
