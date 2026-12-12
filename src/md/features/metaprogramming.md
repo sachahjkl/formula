@@ -220,6 +220,8 @@ The test that breaks the design on its first day: compile the same workspace wit
 
 ## The interpreter
 
+An expression `#insert` has two parts: the source operand and the expression parsed from that source. Both count towards the nesting limit. Constant folding follows the checked expression in its generated file. Running the original insert again would ask the interpreter to fold the same node indefinitely.
+
 - **It runs the SSA IR of the compiler** ([../infrastructure/compiler_architecture.md](../infrastructure/compiler_architecture.md), "The IR"), after the same front end and the same lowering as the machine code. So a procedure has one meaning: there is no second front end for compile-time code.
 - **Its memory model is the target:** x86-64, 64-bit addresses, little-endian, the layout of the types of the target. Its float operations are the operations of SSE, on the host processor, which gives the same bits.
 - **A load or a store through a pointer reads the place as bytes of the layout when the place holds a value of another type**: a byte of a buffer, a field. `unaligned_*`, `volatile_*`, `atomic_*` and `read`/`write` take this one path (`ct_pointer_load`, `ct_pointer_store`). A place of the type of the pointer keeps its value whole, with the addresses that it holds. A union is its variant, then the tag of its layout. Until 2026-12-10 `volatile_*` and `atomic_*` took the cell as a value of the type of the pointer, so through bytes they read and wrote one byte, and a union went to bytes as nil.
