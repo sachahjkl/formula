@@ -34,6 +34,16 @@ The built-in `base:` packages (`base:builtin`, `base:compiler`, `base:intrinsics
 4. **Non-conflatable domain types:** angles use `math.Turns` instead of raw floats; time separates `Duration`, `Monotonic_Instant`, `Instant`, `Plain_Date`, `Plain_Time`, `Plain_Date_Time`, `Utc_Offset`, and `Offset_Date_Time` (and every timeout or sleep takes `temporal.Duration`); colors separate `Srgb8`, `Linear_Rgb`, `Oklab`, and `Oklch`; binary cursors require explicit endianness (`_le` / `_be`).
 5. **One mechanism per concept:** pre-1.0, obsolete shims and duplicate arena-vs-allocator variants are deleted (`strings.Builder` unifies string building; `collections.Array`/`Map`/`Queue`/`Bit_Array`/`Interner` unify containers; `std:archive`, `std:compress`, `std:handles`, `std:lang/lexer`, `std:lang/parser`, `std:media/audio`, `std:media/font`, `std:media/image`, and `std:sort` take `allocator: Allocator = context.allocator` directly; `std:format` `{}` + `..any` replaces `format.Value` and `printf_*`; `std:io.Stream`/`Reader`/`Writer`/`Read_Writer` unifies byte streams; `std:os` uses `File` value handles and `Process_Desc`; `std:log` wires directly to `context.logger`; `std:temporal` replaces `time`; turns-first trig replaces radians-first trig in `std:math`; `std:` replaces the old `formula:` collection prefix).
 
+### Borrowed slices, bounded splits and roots
+
+An array can append a slice of its own live elements. Growth must copy both the original elements and the appended slice before the allocator can reuse the old storage. Variadic append follows the same rule.
+
+The builder can append a view of its own bytes. Keep its offset across growth because a resize can release the original pages before it returns.
+
+For a positive limit and a nonempty separator, `split_n` stops searching after the last requested separator. The remainder is a borrowed slice. Its length is known without scanning it. Keep the exact allocation even when the limit is much larger than the number of parts.
+
+Parent traversal stops at a root. A drive root keeps its separator because `C:` alone refers to the current directory on that drive. Only a letter followed by a colon introduces a drive.
+
 ## Layered architecture
 
 ### Layer 1: Freestanding core (zero OS imports)
