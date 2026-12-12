@@ -4,6 +4,12 @@ All notable changes to this project are in this file.
 
 The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and the project uses [semantic versioning](https://semver.org/spec/v2.0.0.html). Each change waits as a fragment in [changelog.d](changelog.d/README.md) until a release.
 
+## [0.19.0] - 2026-12-12
+
+### Added
+
+- **Track unique resources initialized through output pointers.** Mark the initializer with `@(acquire)` and the cleanup procedure with `@(release)`. Formula checks local addresses in any argument position and recognizes cleanup inside deferred blocks.
+
 ## [0.18.0] - 2026-12-12
 
 ### Added
@@ -1083,6 +1089,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - **A system call in the release mode**: a value that lives across `intrinsics.syscall` no longer stays in a register that the arguments of the call overwrite, so code that makes two system calls gives the right result.
 - **Repeated live recompiles on one workspace and worker start-epoch synchronization**: `workspace_begin`, `workspace_compile`, and `workspace_check` now reclaim the previous compile's arenas (`w->arena`, `source`, `rodata`, `data`) instead of exhausting the 64 GiB workspace arena after ~11 live recompiles, and worker threads initialize their seen epoch from the current batch epoch when started lazily.
 
+[0.19.0]: https://github.com/sachahjkl/formula/releases/tag/v0.19.0
 [0.18.0]: https://github.com/sachahjkl/formula/releases/tag/v0.18.0
 [0.17.0]: https://github.com/sachahjkl/formula/releases/tag/v0.17.0
 [0.16.1]: https://github.com/sachahjkl/formula/releases/tag/v0.16.1
