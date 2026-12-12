@@ -123,6 +123,8 @@ With no input `std`, `std:` is the library that the compiler installed. With one
 
 ## The modules of the library
 
+An offline generator uses `vendor_add_local` with the GitHub repository name, a checkout and a full commit ID. Git reads the commit, not the index or the working files. The checkout can be a linked worktree. Disable lazy object fetches: a missing object is an error. Give the archive a wrapper directory so a tree with one folder keeps that folder. The local and downloaded archives share extraction, hashing and manifest updates. Only the GitHub source and revision belong in the project.
+
 | Module | What |
 |---|---|
 | `std:encoding/lex` | New. The one reader of Lex data and its canonical writer. The compiler, `formula vendor`, the tools of modus and build programs use it. It replaces the parser of pins of the compiler (`src/checker/pins.fm`). |
