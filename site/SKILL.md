@@ -13,7 +13,7 @@ Build the self-hosted `formula` compiler with Nix or use an installed release bi
 
 ```bash
 nix build .#default
-./result/bin/formula version
+./result/bin/formula --version
 ./result/bin/formula check hello.fm
 ./result/bin/formula run hello.fm
 ./result/bin/formula test tests
@@ -64,7 +64,7 @@ Subcommands:
 | `formula upgrade` | Install a signed release. |
 | `formula completion bash\|zsh\|fish\|powershell` | Print the completion script of a shell. |
 | `formula report <root> [-o <path>]` | Reduce a program that gives an internal error of the compiler to a small case that gives the same error, and write it. |
-| `formula --version` | Print compiler version (`formula 0.9.4`). |
+| `formula --version` | Print the compiler version and build identity. |
 
 The commands `tokens` (token spans as JSON), `code` (machine code in hexadecimal), `pins` and `lpf` (the language provider) serve the project tool, the site and the editors; the help does not list them.
 
@@ -76,12 +76,13 @@ Compiled from `tools/formulatool/`. `--help` lists each command, `<command> --he
 - `build [--release]`: Bootstrap the zero-C seed and pure-Formula fixed points (`build/formula-debug` and `build/formula`).
 - `test [--release]`: Run all `tests/*.fm` and `tests/language/*.fm` files, examples, self-hosting fixed points, `self_tool`, docs, and static site verification on self-hosted `build/formula`.
 - `package`: Build the release binary, stage portable `.tar.gz`/`.zip` archives with `library/`, `src/` and `examples/`, and run an extracted smoke test.
-- `selfhost-test`: Verify the 3-stage + release + PE32+ + Modus v9 + `formulatool_stage2` bootstrap chain.
+- `selfhost-test`: Check both compiler fixed points, PE32+, Modus modules, object emission and the project tool.
 - `modus-tests`: Run freestanding Modus `@(test)` suites.
-- `measure`: Generate the 1,000,000-line corpus and time each phase.
+- `measure`: Time a million-line corpus. Use `measure --scaling` to compare worker counts on `src/driver`.
 - `fuzz [--count N] [--seed N]`: Run deterministic crash and differential fuzzing.
 - `site [folder]`: Build the static site (honors `FORMULA_BIN`).
-- `bench [--runs N] [--cycles] [name...]`: Build, check and time each language of `benchmarks/`.
+- `bench [--runs N] [--cycles] [name...]`: Build and compare programs. Use `bench --cycles --publish` on a clean revision to refresh all results.
+- `readme`: Update the generated module count and benchmark summary. `check` detects stale values.
 - `efi-run`: Boot EFI examples headless in QEMU/OVMF (`nix develop .#efi`).
 
 ## Language Syntax and Core Constructs
@@ -453,7 +454,7 @@ Freestanding core (no OS imports — pure `#run`, Linux, Windows, UEFI, Modus):
 - `std:text/unicode`: [https://formula.modus.systems/ref/std/text/unicode/](https://formula.modus.systems/ref/std/text/unicode/)
 - `std:text/utf8`: [https://formula.modus.systems/ref/std/text/utf8/](https://formula.modus.systems/ref/std/text/utf8/)
 
-Executable and system formats (4 modules):
+Executable and system formats:
 
 - `std:binary/elf`: [https://formula.modus.systems/ref/std/binary/elf/](https://formula.modus.systems/ref/std/binary/elf/)
 - `std:binary/elf_wrapper`: [https://formula.modus.systems/ref/std/binary/elf_wrapper/](https://formula.modus.systems/ref/std/binary/elf_wrapper/)

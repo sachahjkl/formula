@@ -5,7 +5,7 @@ This guide explains how to build the self-hosted Formula compiler, run a first p
 ## Build and run
 
 1. Build the compiler with Nix: `nix build .#default`.
-2. Check the compiler version: `./result/bin/formula version`.
+2. Check the compiler version: `./result/bin/formula --version`.
 3. Run the compiler test suite: `./result/bin/formula test tests`.
 
 Write `hello.fm`:
@@ -18,7 +18,7 @@ main :: proc() -> int {
 }
 ```
 
-Compile and run it with `formula run hello.fm`. To typecheck without emitting output, run `formula check hello.fm`. If you bootstrap from a cold start without an existing Formula binary, follow the C11 seed steps in [../README.md](../README.md).
+Compile and run it with `formula run hello.fm`. To typecheck without emitting output, run `formula check hello.fm`. If you bootstrap from a cold start without an existing Formula binary, follow the zero-C bootstrap steps in [../bootstrap/README.md](../bootstrap/README.md).
 
 ## Commands
 

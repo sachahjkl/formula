@@ -4,7 +4,7 @@
 
 Formula targets high-throughput systems code (`src/`, Modus, Trame, `designer`, and native desktop tools). Everyday data-oriented code still suffers from three recurring sources of friction: manual bit-masking and layout boilerplate, conservative optimizer assumptions across slices and dispatch loops, and repetitive per-field reflection/serialization/UI code.
 
-This file records the intent of the next four waves of language constructs in the Jai lineage, ordered by dependency and impact. Every construct must have zero runtime overhead when unused, preserve byte-for-byte build determinism across thread counts, and keep `bootstrap/seed/fm2` bootstrapping `src/` cleanly.
+This file records the intent of the next four waves of language constructs in the Jai lineage, ordered by dependency and impact. Every construct must have zero runtime overhead when unused, preserve byte-for-byte build determinism across thread counts, and keep `bootstrap/seed` bootstrapping `src/` cleanly.
 
 ## Wave A: Layout and scope ergonomics (implemented)
 

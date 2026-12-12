@@ -6,7 +6,7 @@ This folder holds the intent of formula (<https://srcmd.org>). Read this file fi
 
 formula is a language and its compiler. The language is close to base Odin: procedures, records, closed enumerations, unions, distinct types, slices, fixed arrays, bit sets, vectors as first-class types, atomics, volatile access, integers of 128 bits, and type parameters. It adds an implicit context in the form of Jai, compile-time execution of any code, code generation, and a build program that receives the messages of the compiler during the compile.
 
-The primary compiler in `src/` is written in pure Formula, targets x86-64 (Linux ELF64, Windows PE32+, and Modus v9 `.module`), and compiles itself to byte-for-byte fixed points in debug and `--release` modes. A freestanding C11 bootstrap seed in `bootstrap/` (compiled by `chibicc` and `clang`) cold-starts the chain for Modus and Nix without any prior Formula binary.
+The primary compiler in `src/` is written in pure Formula, targets x86-64 (Linux ELF64, Windows PE32+, and Modus v9 `.module`), and compiles itself to byte-for-byte fixed points in debug and `--release` modes. A zero-C Trusting-Trust seed chain in `bootstrap/` (`hex0 -> hex2 -> m0 -> proto -> bridge -> seed`) cold-starts the chain for Modus and Nix without any prior Formula binary or C compiler.
 
 ## The numbers that drive the design
 
@@ -72,8 +72,8 @@ The primary compiler in `src/` is written in pure Formula, targets x86-64 (Linux
 - [infrastructure/translator.md](infrastructure/translator.md): historical design and counts of the retired Odin-to-Formula translator for modus, and the native Formula staging transition
 - [infrastructure/benchmarks.md](infrastructure/benchmarks.md): the benchmarks against C, Rust and Odin: their purpose, what each program stresses, the builds of each language, the check of the results, the method (wall time, or user cycles and instructions), the results file and `bench --compare`
 - [infrastructure/fuzzing.md](infrastructure/fuzzing.md): the fuzzer: a generator of valid programs with no trap and a checksum, swarm testing, the builds that must agree (debug, release, schedules, walks, `#run`, x86-64 levels, Windows under Wine), the mutants of the crash fuzzer, the signatures, the reduction with `std:lang/reduce`, the CI job and the measures
-- [infrastructure/bootstrap.md](infrastructure/bootstrap.md): the C11 cold-start bootstrap seed in `bootstrap/`, why chibicc compiles it, and the checks of the chain
-- [infrastructure/bootstrap_seed.md](infrastructure/bootstrap_seed.md): zero-tool Trusting-Trust seed chain (`hex0 -> hex2 -> m0 -> fm0`) for Linux ELF64 and Windows PE32+ with W^X sections and `certutil -decodehex` cold-start
+- [infrastructure/bootstrap.md](infrastructure/bootstrap.md): the move from the retired C11 seed to the zero-C Trusting-Trust chain in `bootstrap/`, the modules of modus, and the checks of the chain
+- [infrastructure/bootstrap_seed.md](infrastructure/bootstrap_seed.md): zero-tool Trusting-Trust seed chain (`hex0 -> hex2 -> m0 -> proto -> bridge -> seed`) for Linux ELF64 and Windows PE32+ with W^X sections and `certutil -decodehex` cold-start
 - [infrastructure/selfhost.md](infrastructure/selfhost.md): the pure-Formula compiler (`src/`), its modules, suite parity, and the debug + `--release` fixed-point bootstrap (`build/formula-debug`, `build/formula`)
 - [infrastructure/documentation.md](infrastructure/documentation.md): compiler-backed doc facts (`formula docs`), lexer token spans (`formula tokens`), doc comments, runnable examples, the static reference generator, the changelog page and its feed, the newest version in the download section of the home page, and the recording of the home page
 - [refused_forms.md](refused_forms.md): LLVM, a C backend, QBE as it is, a garbage collector, exceptions, a second language for the build

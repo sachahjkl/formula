@@ -2,7 +2,7 @@
 
 ## Purpose
 
-The `std:` collection (`library/`) gives Formula programs a self-contained, deeply data-oriented, arena-first standard library that compiles with zero C library, zero garbage collector, zero global mutable state, and byte-identical output across clang, chibicc, Linux, and Windows. It serves freestanding/Modus modules, hosted Linux and Windows tools, build programs, and the self-hosted Formula compiler from one codebase.
+The `std:` collection (`library/`) gives Formula programs a self-contained, deeply data-oriented, arena-first standard library that compiles with zero C library, zero garbage collector, zero global mutable state, and byte-identical output for the same inputs. It serves freestanding/Modus modules, hosted Linux and Windows tools, build programs, and the self-hosted Formula compiler from one codebase.
 
 ## Folder hierarchy
 
@@ -181,7 +181,7 @@ The `formula` binary locates `library/` automatically with zero configuration:
 1. `$FORMULA_ROOT/library` when the `FORMULA_ROOT` environment variable is set.
 2. `<exe_dir>/library` (portable Linux `.tar.gz` and Windows `.zip` release archives).
 3. `<exe_dir>/../share/formula/library` (Nix store and FHS `bin/formula` installs).
-4. `<exe_dir>/../library` and `<exe_dir>/../../library` (in-repository `build/clang/formula` builds).
+4. `<exe_dir>/../library` and `<exe_dir>/../../library` (in-repository `build/formula` builds).
 
 ## Naming and conventions
 
