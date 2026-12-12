@@ -6,6 +6,14 @@ The primary Formula compiler in `src/` is self-hosted in pure Formula ([selfhost
 
 ## Architecture of the Seed Chain
 
+The seed checks one queued body at a time. Scope bindings live only until that body finishes.
+Share one binding table across the queue. Each fresh body starts with a count of zero and writes
+each binding before reading it.
+
+The instance table needs room for every queued generic procedure. The old limit of 256 silently
+disabled reuse for later instances. Repeated calls cloned the same bodies until the seed exhausted
+its arena or its node table. Parsing and cloning share one checked node allocator.
+
 ```text
 Plain text    hex0         hex2         m0           proto         bridge       seed         bootstrap      Self-hosted
 hex0.hex  ──► hex0     ──► hex2     ──► m0       ──► proto     ──► bridge   ──► seed     ──► bootstrap  ──► build/formula-debug
