@@ -94,6 +94,8 @@
 
 ## The check guards the lowering
 
+- **A declared global uses the same assignment rule as a local.** An expected type guides the check of an initializer but does not force its result type. Check that result before recording any conversion. Only an inferred global needs the default concrete type.
+
 - **A compound constant needs a check of its elements.** The outer type of an array of records says nothing about the values assigned to each field. Check the literal even when the expression gives the type. Otherwise a failed constant evaluation can leave a call that uses the result of `#run` unresolved.
 
 - **A range in a literal denotes members of a bit set.** The parser does not know the type of an inferred literal. Once the type is known, `check_compound_next` rejects a range before treating it as a single field or element. Only the bit set case checks both bounds (`tests/error_literal_range.fm`).
