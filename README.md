@@ -75,6 +75,7 @@ This is the geometric mean of the per-program ratios, using the best of 5 runs o
 
 See [each workload](https://formula.modus.systems/benchmarks/), the [raw counts](benchmarks/results.tsv) and the [measurement method](benchmarks/README.md).
 The ratios measure the generated programs. Use `formula measure` to time the compiler itself.
+To compare worker counts on the compiler sources, run `./build/formulatool measure --scaling` after building from source.
 ## Building from Source
 
 Build the self-hosted compiler directly with Nix:

@@ -109,6 +109,13 @@ At 1,000,000 lines per second, 9 effective cores and a serial part of 5% give 0.
 
 ## The measures
 
+`formulatool measure --scaling` uses the real compiler sources. It discovers the
+default worker count from the compiler, then compares it with one worker and
+intermediate powers of two. Five samples give a median that tolerates two
+outliers. Each row uses the phases of the median run, not a combination of
+unrelated minima. Each process runs alone in the series: concurrent timings
+measure contention. These timings are observations, never a test threshold.
+
 - **`lines per second`** of a whole build of a corpus in each mode, and the time of each phase from the message `Complete`. The corpora: a generated corpus of 1,000,000 lines with the mix of declarations of modus; the translated `src` of modus when it exists.
 - **The time of each phase on one thread**, so a loss of the parallel split does not hide a slow phase.
 - **The parallel speedup**: the time on 1 thread divided by the time on 16 threads.
