@@ -18,6 +18,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - **Compile switches with unreachable loops in release mode.** The compiler no longer reports an internal error when it determines the selected case after unrolling a loop.
 - **Check nested `#insert` expressions.** If the inner expression produces a number instead of source text, the compiler now reports the type error without exhausting the stack.
 - **Check the initial value of a global variable.** The compiler now reports an incompatible type at the initializer instead of accepting it or stopping with an internal error.
+- **Use unary plus on arrays and vectors.** The compiler now preserves the operand when it stores the result in memory.
 
 ## [0.16.1] - 2026-12-12
 
