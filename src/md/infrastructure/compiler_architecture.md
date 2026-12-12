@@ -165,6 +165,7 @@ A small set, chosen for the code that modus is: many small procedures, records p
 - **An IR value ID survives growth. A table address does not.** Creating a constant can replace all operand tables.
   Create the constant before indexing the destination. Otherwise the bit test of a comparison chain can lose its
   mask or its comparison with zero. Skipping the fold in the backend leaves the same invalid IR.
+  The same rule applies before optimization, including vector broadcasts and the sentinel for a wide index.
 - **A chain of comparisons of one value with constants is one test** (`opt_compare_chains`, `ir/opt_chains.fm`). `||`, `&&` and `else if` lower a chain of blocks, each with one comparison and its branch. The pass reads the set of values that the chain sends to each of its two targets, and writes one test for it:
   - an interval from the lowest or to the highest value of the type: one comparison;
   - two points that differ in one bit: one comparison after `or` (`'{'` and `'['`: `or r, 32`, `cmp r, 123`);
