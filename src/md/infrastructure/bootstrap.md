@@ -19,7 +19,7 @@ hex0.hex -> hex0 -> hex2 -> m0 -> proto -> bridge -> seed -> bootstrap -> debug-
 - **Linux**: `sh bootstrap/linux/bootstrap.sh` writes `build/bootstrap/seed/*` and `build/bootstrap/stages/bootstrap`, requiring only POSIX `sh`, `awk`, `printf`, `cat`, `chmod`, `cmp`, and `mkdir`. `formulaPackage` in `flake.nix` builds inside `pkgs.stdenvNoCC` with `nativeBuildInputs = []`.
 - **Windows**: `bootstrap\windows\bootstrap.ps1` (or `bootstrap\windows\bootstrap.cmd`) requires zero installed build tools (only stock PowerShell + `certutil`).
 - **Fixed points**: `bootstrap --threads 1 build src/driver -o debug-1`, then `debug-1 build src/driver -o debug-2` verifies `debug-1 == debug-2` -> `build/formula-debug`. Then `debug-1 build src/driver --release` -> `release-1` and `release-1 build src/driver --release` -> `release-2` verify `release-1 == release-2` -> `build/formula`. Pass `--test` / `-Test` to run the seed tests (capturing negative-test output so passing builds stay clean).
-- **Diverse double compilation proof**: `stage2` built from the zero-C `hex0 -> ... -> fm2` seed reproduces the exact same SHA-256 hash (`d73eea97289ff4c2a152099eadb0ed5b8250aef4c17de62064118821542edfc7`) that the deleted C11 `clang`/`chibicc` seed previously produced, proving equivalence across independent bootstrap lineages.
+- **Diverse double compilation proof**: `debug-1` built from the zero-C `hex0 -> ... -> seed -> bootstrap` chain reproduces the exact same SHA-256 hash (`d73eea97289ff4c2a152099eadb0ed5b8250aef4c17de62064118821542edfc7`) that the deleted C11 `clang`/`chibicc` seed previously produced, proving equivalence across independent bootstrap lineages.
 
 Read [bootstrap_seed.md](bootstrap_seed.md) for stage-by-stage technical details and W^X binary invariants.
 

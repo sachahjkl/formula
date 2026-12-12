@@ -118,11 +118,11 @@ At 1,000,000 lines per second, 9 effective cores and a serial part of 5% give 0.
 ## The rules
 
 - **Measure, do not guess.** Each figure of this file is a plan value until its phase exists. The first measure of a phase replaces its row, with the date and the corpus.
-- **Measure with an optimised build** of the compiler (`-O2` of clang, and the build of chibicc, separately). Iterate with a fast build of the compiler.
+- **Measure with an optimised build** of the compiler (`build/formula`, built with `--release`). Iterate with `build/formula-debug`.
 - **A loss is read to its cause.** A phase that goes past two times its row is a fault of design to read before new work on that phase.
 
 ## Where the risk is
 
 - **The release optimisations and the allocator** are 75% of the release budget, and the speed of the code depends on them. If the code is past 1.5 times LLVM, the passes grow; their cost is then measured against the margin of 1.8.
 - **The growth of inlining** is the largest unknown of the release row: each phase after it works on the inlined code. Its factor is the first measure of the release mode.
-- **chibicc** keeps each value on the stack. A compiler built by chibicc runs several times slower than the one built by clang. That build serves the chain of the bootstrap only; its speed is a measure, not a target.
+- **The retired C seed** kept each value on the stack. A compiler built by chibicc ran several times slower than the one built by clang. That build served the first bootstrap chain only; its speed was a measure, not a target.

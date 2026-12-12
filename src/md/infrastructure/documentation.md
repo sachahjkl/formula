@@ -28,7 +28,7 @@ The documentation system turns compiler facts and plain `//` comments into a sta
   - `union` declarations add `size`, `align`, and `variants` (`type`, `doc`).
   - `proc` declarations add `call_form`, `params` (`name`, `type`, `default`), and `results` (`name`, `type`).
 - **`formula tokens <file>`** runs the real lexer (`lex`) plus exact comment scanning over the gaps between tokens, and writes deterministic JSON spans (`{"tokens":[{"k":"kw","s":0,"e":6},...]}`) with classes `kw`, `dir`, `ty`, `fn`, `lit`, `op`, `cm`, `ident`, `punct`.
-- **Determinism.** Both `clang` and `chibicc` builds produce identical bytes for `formula docs` and `formula tokens`.
+- **Determinism.** A build gives the same bytes for the same inputs: `formula docs` and `formula tokens` do not depend on the schedule or the thread count.
 
 ## Static site and reference generator (`tools/formulatool/src/commands/site_cmd.fm`, `tools/formulatool/src/commands/docs_cmd.fm`)
 
