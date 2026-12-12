@@ -418,6 +418,11 @@ compile_to_wasm ─▶ wasm_compile_function             (step 6)
 
 ## Decisions
 
+For signed division by two, an arithmetic shift alone rounds negative odd numbers down.
+If the dividend is a product of two integers that differ by an odd constant, one factor is even.
+The low bit stays zero even when the product wraps. The shift then gives the exact quotient.
+Prove this in the shared IR so each backend can omit the rounding correction.
+
 - **The lowering is the only reader of the typed AST after the checker.** A pass, a selector or the interpreter that reads an AST node kind is a fault.
 - **No fallback.** If the lowering or the selection cannot handle a procedure, the compile fails with an internal error that names the procedure and the construct. A silent second path is what this design removes.
 - **Debug is the release pipeline with no pass.** The two modes differ only in the passes, as [compiler_architecture.md](compiler_architecture.md), "The two modes", says. A simpler allocator for debug is a choice for a measure: the debug code of step 3 runs twice as fast as the code of the AST backend because it has the allocator of release.
