@@ -94,6 +94,8 @@
 
 ## The check guards the lowering
 
+- **A range in a literal denotes members of a bit set.** The parser does not know the type of an inferred literal. Once the type is known, `check_compound_next` rejects a range before treating it as a single field or element. Only the bit set case checks both bounds (`tests/error_literal_range.fm`).
+
 - **The invariant: the lowering never meets a program that the check accepted and cannot lower.** Each refusal of the lowering (`lower_fail`, `lower_reject`, `lower_refuse` in `src/ir/`, 431 sites on 2026-12-11) is an internal error: "formula can't compile ... because of a bug in formula". A site is right only when a rule of the check refuses each source that reaches it, or when it guards a state that no source makes (an arena, a table, a type that the check never gives). A program that the check accepts and the lowering refuses is a fault of one of the two: a hole of the check, or a case that the lowering lacks.
 - **A hole of one site is the hole of its group.** The sites ask a few questions, and each question has one rule of the check, which a fix extends instead of adding a rule at the site:
   - **The count of arguments**: one table of each builtin and intrinsic whose lowering reads a fixed count (`builtin_argument_count`); the x86 kernel intrinsics (`x86_kernel_argument_count`), the atomic intrinsics (`check_atomic_form`), `len` and `simd_shuffle` keep their own count; a conversion takes one value. A new builtin adds its row.
