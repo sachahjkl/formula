@@ -16,6 +16,11 @@ For a boolean acquisition, the true edge owns the result and the false edge does
 of the call or its local result, including negation. An unchecked result still needs cleanup because the
 call can succeed. Reassigning the result removes its connection to the acquisition.
 
+Writing a field of an empty unique local starts manual construction. A partial record can represent
+test data with no allocation. Permit one release, but require cleanup only after a whole value or
+an explicit acquisition. After release, comparing a direct field with nil can check that cleanup
+cleared the pointer. This comparison neither dereferences the pointer nor borrows the owner.
+
 The registration block owns a deferred release, even when the call is inside a deferred block.
 Join the paths inside that block before crediting cleanup. A conditional release cannot cover an
 unconditional acquisition. An error-only defer does not discharge normal exits.
