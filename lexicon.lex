@@ -1,5 +1,5 @@
 lexicon {
   inputs = {
-    modus = catalog.github.source(repository = "sachahjkl/modus", branch = "master"),
+    modus = github("sachahjkl/modus", branch = "master"),
   },
 }

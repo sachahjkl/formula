@@ -1,6 +1,6 @@
 # Vendored inputs of a project
 
-Status: **Decided on 2026-12-10 (the owner approved the design in a session). Steps 1 to 5 (`std:encoding/lex`, `std:hash/tree`, `std:vendor`, `std:net/git`, `std:vendor/fetch`, `formula vendor add|update|sync|check|list|hash|remove`, and `BASE_CONTRACT` / `library/base_contract.fm`) landed on 2026-12-11; step 6 (Modus migration) remains in modus.** It replaces "The sources that a project does not own" of [modules.md](modules.md), `--pins` and `formula pins`.
+Status: **All six steps landed on 2026-12-11.** This design replaces "The sources that a project does not own" of [modules.md](modules.md), `--pins` and `formula pins`.
 
 ## Purpose
 
@@ -14,6 +14,8 @@ A project names each source that it does not own, keeps an exact copy of it, and
 - **Refused**: the registry and the solver of versions of npm and Cargo ([modules.md](modules.md), "Refused forms"), and the nested copies of `node_modules`.
 
 ## The layout of a project
+
+Git records whether a regular file is executable. Nix includes that bit in the archive hash, but MODTREEC v3 hashes only paths and contents. Extract executable files with mode `0755` on Linux. Ignore special permission bits and archive ownership.
 
 ```
 project/
@@ -154,7 +156,7 @@ Each step is one landing, with its tests and the full suite.
 3. `formula vendor check`, `list`, `hash` and `remove`; `formula pins` goes; the hook runs `check`. Done on 2026-12-11 (`library/vendor/commands.fm`, `src/commands/vendor.fm`).
 4. `std:net/git`, `formula vendor add`, `update` and `sync`. Done on 2026-12-11 (`library/net/git/git.fm`, `library/vendor/fetch/fetch.fm`, `src/commands/vendor.fm`).
 5. `std` as an input, with `BASE_CONTRACT` and `base_contract.fm`. Done on 2026-12-11 (`library/base_contract.fm`, `base:runtime.BASE_CONTRACT`, `src/checker/loader.fm`).
-6. Modus vendors `std` and builds its modules with `std:binary/modus` (step 5 of [../infrastructure/backends.md](../infrastructure/backends.md), landing 7), in place of its own writer.
+6. Modus vendors `std` and uses `std:binary/modus` to write modules. Done in Modus commit `90c1a4937`.
 
 ## The test that breaks this design
 
