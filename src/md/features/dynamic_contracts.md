@@ -1,0 +1,24 @@
+# Dynamic callback contracts
+
+The checker knows the effects of a procedure, but a callback value can select a different procedure on each call.
+Check the selected procedure at entry, before its body. A wrapper inherits the effects of its direct callees.
+This puts the name and declaration of the actual callback in the trap report, even after inlining.
+An address table at each indirect call would keep unused procedures alive and grow with the number of possible targets.
+
+The incoming [context](context.md) carries two bits. A blocking callback fails inside a nonblocking scope.
+A callback that requires active state fails outside an active scope. Both checks run in debug and release.
+The scope starts after the entry checks. A nested scope adds its bits to those of the caller.
+
+Reserve two bytes after `thread_index`, inside the gap before `user_ptr`. The default record starts at zero.
+An active or nonblocking procedure pushes a private copy through the [context lowering](../infrastructure/ir_context.md).
+The usual restore runs after user defers on each return. No call writes the shared default record.
+Replacing the context inherits the current bits, even when the new record comes from a saved context or the defaults.
+A first push from a procedure without a context starts with neither bit.
+
+Two passes need information that the source alone cannot supply. Reachability keeps `trap_failed` for entry checks.
+Otherwise a program with no other reported trap stops without a diagnostic.
+Inlining copies `sets_context` to the caller. Otherwise the optimizer can reuse the context address from before a push
+and lose the outer scope when a second scope starts.
+
+The checks cover Formula procedures with a context. An external entry without a context starts a separate call chain.
+An unannotated operation that blocks outside Formula needs an annotated Formula wrapper.

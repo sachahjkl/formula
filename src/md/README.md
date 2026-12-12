@@ -29,6 +29,11 @@ The primary compiler in `src/` is written in pure Formula, targets x86-64 (Linux
 
 ## File Index
 
+- [features/contracts.md](features/contracts.md): declaration identity, lexical scopes and call-site diagnostics.
+- [features/resource_contracts.md](features/resource_contracts.md): local ownership, cleanup and temporary results.
+- [features/effect_contracts.md](features/effect_contracts.md): blocking calls and active state across direct calls.
+- [features/dynamic_contracts.md](features/dynamic_contracts.md): runtime checks at callback entry.
+
 - [features/diagnostics.md](features/diagnostics.md): the form of a diagnostic, the lines of the source with a caret and a label, the suggestions of names and fields, and the plan of the warnings.
 - [features/command_line.md](features/command_line.md): steps 1 to 4 implemented: each command a procedure of `formula:commands` (`src/commands`) with a record of options and a reporter, the command line derived from those records by `std:command_line` (scoped flags, help, the closest name, completion), what the commands show as sinks of the trace of the compiler ([infrastructure/trace.md](infrastructure/trace.md): a live region and frames on a terminal, plain lines in a pipe, JSON lines), and `formula report`, which reduces a program that the code generator refuses; the warnings are left
 - [features/recordings.md](features/recordings.md): the acceptance spec of the command line and of `std:term`: two recordings, each scene as text with its live frames, how a scene is checked, the corrections of the owner and the open points

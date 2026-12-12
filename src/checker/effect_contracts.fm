@@ -1,0 +1,161 @@
+#module checker
+
+#import "std:collections"
+#import "std:lang/parser"
+#import "std:memory"
+
+Effect_Call :: struct {
+	caller: u32,
+	callee: u32,
+	file: File_Id,
+	node: u32,
+	previous: u32,
+}
+
+Effect_Source :: struct {
+	last_call: u32,
+	blocking: u32,
+	requires_active: u32,
+}
+
+Effect_Node :: struct {
+	file: File_Id,
+	node: u32,
+}
+
+// A procedure literal has its own symbol. An expansion runs in the caller instead.
+effect_calls :: proc(p: ^Program, sources: []Effect_Source, calls: ^collections.Stack(Effect_Call)) -> bool {
+	pending := collections.stack_make([]Effect_Node{}, context.temp_allocator)
+	defer collections.stack_release(&pending)
+	for caller in u32(1) ..< p.symbol_count {
+		symbol := &p.symbols[caller]
+		if symbol.kind != .Proc || !symbol.checked || symbol.removed || symbol.is_foreign || symbol.is_asm || symbol.is_expand || symbol.is_polymorphic || symbol.alias_target != 0 do continue
+		if symbol.decl_node == parser.NO_NODE || u32(symbol.file_index) >= p.file_count do continue
+		body := p.files[symbol.file_index].ast.nodes[symbol.decl_node].c
+		if body == parser.NO_NODE do continue
+		if !collections.stack_push(&pending, Effect_Node{symbol.file_index, body}) do return false
+		for pending.count != 0 {
+			pending.count -= 1
+			item := pending.items[pending.count]
+			file := &p.files[item.file]
+			node := file.ast.nodes[item.node]
+			if node.kind == .Expr_Proc_Lit || node.kind == .Decl_Proc || node.kind == .Expr_Run do continue
+			if node.kind == .Expr_Call && int(item.node) < len(file.node_symbols) {
+				target := file.node_symbols[item.node]
+				if target >= EXPAND_SYMBOL_BASE && target - EXPAND_SYMBOL_BASE < p.expand_instance_count {
+					instance := &p.expand_instances[target - EXPAND_SYMBOL_BASE]
+					if !collections.stack_push(&pending, Effect_Node{instance.body_file, instance.body_node}) do return false
+					target = instance.macro_sym
+				}
+				if target != 0 && target < p.symbol_count && p.symbols[target].kind == .Proc {
+					call := Effect_Call{caller, target, item.file, item.node, sources[target].last_call}
+					if !collections.stack_push(calls, call) do return false
+					sources[target].last_call = calls.count
+				}
+			}
+			mask := parser.node_child_mask(node.kind)
+			children := [4]u32{node.a, node.b, node.c, node.d}
+			for index in u32(0) ..< 4 {
+				if mask & (parser.AST_CHILD_A << index) == 0 do continue
+				for child := children[index]; child != parser.NO_NODE; child = file.ast.nodes[child].next {
+					if !collections.stack_push(&pending, Effect_Node{item.file, child}) do return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+EFFECT_CONTRACTS :: parser.CONTRACT_BLOCKING | parser.CONTRACT_NONBLOCKING | parser.CONTRACT_ACTIVE | parser.CONTRACT_REQUIRES_ACTIVE
+
+check_effect_contracts :: proc(p: ^Program) {
+	// Importing std:os brings in blocking declarations even without a boundary to check.
+	needs_graph := false
+	previous_errors := p.error_count
+	for sid in u32(1) ..< p.symbol_count {
+		symbol := &p.symbols[sid]
+		if symbol.kind != .Proc do continue
+		flags := contract_flags(p, sid) & EFFECT_CONTRACTS
+		if flags == 0 do continue
+		if symbol.is_foreign || symbol.is_asm || !abi_has_context(p, symbol.abi_id) {
+			contract_error(p, symbol.file_index, symbol.decl_node, "the procedure needs a context for its effect contract", sid)
+		}
+		if flags & parser.CONTRACT_BLOCKING != 0 && flags & parser.CONTRACT_NONBLOCKING != 0 {
+			contract_error(p, symbol.file_index, symbol.decl_node, "the procedure cannot be both blocking and nonblocking", sid)
+		}
+		if flags & parser.CONTRACT_ACTIVE != 0 && flags & parser.CONTRACT_REQUIRES_ACTIVE != 0 {
+			contract_error(p, symbol.file_index, symbol.decl_node, "the procedure cannot both supply and require active state", sid)
+		}
+		if flags != parser.CONTRACT_BLOCKING do needs_graph = true
+	}
+	if !needs_graph || p.error_count != previous_errors do return
+
+	effects, failure := memory.make_slice(u16, int(p.symbol_count), memory.arena_allocator(p.arena))
+	sources, source_failure := memory.make_slice(Effect_Source, int(p.symbol_count), context.temp_allocator)
+	if failure != .None || source_failure != .None {
+		p.table_full = true
+		return
+	}
+	defer memory.free(sources, context.temp_allocator)
+	p.contract_effects = effects
+	queue := collections.stack_make([]u32{}, context.temp_allocator)
+	defer collections.stack_release(&queue)
+	for sid in u32(1) ..< p.symbol_count {
+		symbol := &p.symbols[sid]
+		if symbol.kind != .Proc do continue
+		flags := contract_flags(p, sid)
+		effects[sid] = flags
+		if flags & EFFECT_CONTRACTS == 0 do continue
+		if flags & parser.CONTRACT_BLOCKING != 0 do sources[sid].blocking = sid
+		if flags & parser.CONTRACT_REQUIRES_ACTIVE != 0 do sources[sid].requires_active = sid
+		if !collections.stack_push(&queue, sid) {
+			p.table_full = true
+			return
+		}
+	}
+	calls := collections.stack_make([]Effect_Call{}, context.temp_allocator)
+	defer collections.stack_release(&calls)
+	if !effect_calls(p, sources, &calls) {
+		p.table_full = true
+		return
+	}
+	// The reverse edges visit a recursive group at most once per new effect.
+	for index := u32(0); index < queue.count; index += 1 {
+		sid := queue.items[index]
+		for link := sources[sid].last_call; link != 0; link = calls.items[link - 1].previous {
+			caller := calls.items[link - 1].caller
+			added := effects[sid] & (parser.CONTRACT_BLOCKING | parser.CONTRACT_REQUIRES_ACTIVE) & ~effects[caller]
+			if effects[caller] & parser.CONTRACT_ACTIVE != 0 do added &= ~parser.CONTRACT_REQUIRES_ACTIVE
+			if added == 0 do continue
+			effects[caller] |= added
+			if added & parser.CONTRACT_BLOCKING != 0 do sources[caller].blocking = sources[sid].blocking
+			if added & parser.CONTRACT_REQUIRES_ACTIVE != 0 do sources[caller].requires_active = sources[sid].requires_active
+			if !collections.stack_push(&queue, caller) {
+				p.table_full = true
+				return
+			}
+		}
+	}
+	for index in u32(0) ..< queue.count {
+		symbol := &p.symbols[queue.items[index]]
+		if symbol.uses_context || !abi_has_context(p, symbol.abi_id) do continue
+		p.has_context_use = true
+		symbol.uses_context = true
+		symbol.context_use_file = symbol.file_index
+		symbol.context_use_tok = p.files[symbol.file_index].ast.nodes[symbol.decl_node].token
+	}
+	entry := lookup_module_symbol(p, Module_Id(0), "main")
+	for index in u32(0) ..< calls.count {
+		call := calls.items[index]
+		caller := &p.symbols[call.caller]
+		flags := effects[call.caller]
+		source := sources[call.callee]
+		if flags & parser.CONTRACT_NONBLOCKING != 0 && source.blocking != 0 {
+			contract_error(p, call.file, call.node, "the nonblocking procedure cannot make a blocking call", source.blocking)
+		}
+		root := call.caller == entry || caller.is_test || caller.is_init || caller.is_export || flags & parser.CONTRACT_NONBLOCKING != 0
+		if root && flags & parser.CONTRACT_ACTIVE == 0 && source.requires_active != 0 {
+			contract_error(p, call.file, call.node, "the call requires active state", source.requires_active)
+		}
+	}
+}

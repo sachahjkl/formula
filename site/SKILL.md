@@ -310,6 +310,19 @@ main :: proc() -> int {
 }
 ```
 
+### Declaration contracts
+
+- Mark a scoped builder with `@(scoped)`. Use its call as the entire condition of an `if` block.
+  Nest that block inside other conditions. Use `#expand` and `defer` for the cleanup.
+- Mark an owning struct with `@(unique)`. Borrow a local by address. Mark the cleanup procedure with
+  `@(release)` and register `defer destroy(&value)` immediately. To transfer a local to the caller, return it without registering cleanup.
+- Mark a record that keeps text with `@(retained)`. Clone a `@(temporary)` result such as `format.temp` into the owner's allocator before storing it.
+  These local checks do not track pointer aliases or infer temporary results through unmarked wrappers.
+- Mark blocking operations with `@(blocking)`. A `@(nonblocking)` procedure cannot call them through helpers.
+  The standard library marks `os.stat` and `os.lstat`. Other operations need explicit contracts.
+- Mark a state provider with `@(active)` and its users with `@(requires_active)`. The provider must establish the actual state.
+  The compiler checks the call chain. At runtime, it checks the selected Formula callback on entry.
+
 ### C FFI and `#c_vararg`
 
 Declare external symbols in `#foreign _ { ... }` or `#foreign lib_alias { ... }` (with `lib_alias :: #foreign "libname.so"`):
