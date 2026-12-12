@@ -94,6 +94,11 @@
 
 ## The check guards the lowering
 
+- **A range key selects consecutive elements of a fixed array.** The checker resolves both constant bounds and
+  stores the inclusive last index. The next positional element follows that index. Constant lookup, static data
+  and local initialization use the same bounds. A local evaluates the value once, then copies the first element.
+  A range without an assigned value is still a member range of a bit set only.
+
 - **A declared global uses the same assignment rule as a local.** An expected type guides the check of an initializer but does not force its result type. Check that result before recording any conversion. Only an inferred global needs the default concrete type.
 
 - **A compound constant needs a check of its elements.** The outer type of an array of records says nothing about the values assigned to each field. Check the literal even when the expression gives the type. Otherwise a failed constant evaluation can leave a call that uses the result of `#run` unresolved.
