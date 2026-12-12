@@ -6,6 +6,8 @@ The `std:` collection (`library/`) gives Formula programs a self-contained, deep
 
 ## Folder hierarchy
 
+The AMD64 assembler reads a subset of NASM syntax and writes ELF64 objects. It shares the instruction encoder with the compiler. External names and the base of a relocated data block come from the source. The assembler knows no module entry or interrupt convention. The assembler and the modus linker use a caller-supplied scratch allocator for the entire build, including the result.
+
 `library/` uses a flat core plus domain namespaces with no compatibility shims:
 
 - **Core primitives in `library/`:** `bytes`, `collections`, `command_line`, `crypto`, `format`, `geometry`, `handles`, `hash`, `io`, `log`, `math`, `memory`, `os`, `path`, `random`, `reflect`, `simd`, `slice`, `sort`, `strings`, `sync`, `temporal`, `testing`, `threads`.
@@ -27,6 +29,8 @@ The `std:` collection (`library/`) gives Formula programs a self-contained, deep
 The built-in `base:` packages (`base:builtin`, `base:compiler`, `base:intrinsics`, `base:runtime`, `base:target`) remain under `base:`.
 
 ## Design principles
+
+On modus, the completion word lets a joining thread read the result. It does not show that the worker has left its stack. Stop the worker synchronously before releasing that stack, including on detached cleanup.
 
 1. **Zero-is-initialization (ZII):** the zero value of every struct, handle, duration, interval, generator, cursor, and pool is valid or unambiguously empty/invalid.
 2. **Explicit memory ownership (allocator-last):** every allocating procedure takes `allocator: Allocator = context.allocator` as its last parameter, so callers pass `memory.growing_arena_allocator(&arena)`, `memory.arena_allocator(&arena)`, `os.heap_allocator()`, `os.page_allocator()`, or thread-local `os.temp_allocator()`, or bind `context.allocator` via `push_context`. Caller-buffer and zero-allocation slice paths come first whenever the output bound is known, and `memory.Arena` / `memory.Growing_Arena` provide direct bump-allocation helpers when zero indirect-call overhead is needed.
