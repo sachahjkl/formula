@@ -99,6 +99,12 @@ With no input `std`, `std:` is the library that the compiler installed. With one
 
 ## The inputs of an input
 
+Modus computes its catalog in a Lex `let` expression. Its final `lexicon` declares literal inputs.
+Only the read-only transitive check can project this record. It balances the bindings, subjects and
+outputs without executing them. It parses the complete inputs with the data reader. A computed input,
+duplicate field, malformed delimiter or trailing expression fails the check. Never write a projection
+back to an input: doing so loses its catalog. The project's own manifest and all pins remain data.
+
 **One copy for each name, which the project chooses.** The names of the inputs are one flat set, as a parent of modus decides for its sub-lexicons. No solver.
 
 - **A missing input**: when `vendor/raylib/lexicon.lex` takes `json` and the project names none, `formula vendor check` fails with the command that adds it, from the source in the lexicon of `raylib`.
