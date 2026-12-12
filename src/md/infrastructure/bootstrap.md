@@ -12,6 +12,11 @@ Formula bootstraps from plain-text hexadecimal seeds to a self-hosted native com
 
 ## Current zero-C bootstrap chain
 
+The release workflow verifies two builds with the same commit input. It passes that commit to
+`formulatool package` so the tool stages the verified binary. The local build cache has no record
+of these builds. Asking it for a fresh compiler would replace the binary with an unmarked build.
+The extracted archive must report the requested commit before publication.
+
 ```text
 hex0.hex -> hex0 -> hex2 -> m0 -> proto -> bridge -> seed -> bootstrap -> debug-1 == debug-2 (build/formula-debug) -> release-1 == release-2 (build/formula)
 ```
