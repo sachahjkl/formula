@@ -107,6 +107,7 @@
 - **Refused: a site that the check does not guard turned into an error of the program.** An error of the lowering names no rule of the language, has no test of its own, and the check would let the next stage meet the same program; each rule lives in the check, which a user reads in `language.md`.
 ## The IR
 
+- **Each exit sees the same pending defers** (`ir/lower_stmt.fm`). While the lowering emits a deferred statement, only earlier entries remain active. Keep the records for other exits intact. A nested `defer` or a context restore must go above them. Restoring only the count let a context assignment on an early return replace the cleanup on the final return (`tests/defer.fm`).
 - **One SSA form**, from the lowering to the selection of instructions.
 - **Built in SSA directly** by the algorithm of Braun et al. (2013, "Simple and Efficient Construction of Static Single Assignment Form"), with no pass over dominance frontiers (`lower_write_variable`, `lower_read_variable`, `lower_seal_block`, `lower_try_remove_trivial_phi` in `ir/lower.fm`). Each phi keeps the list of the phis that use it, so the removal of a trivial phi visits its own users only.
 - **The layout** (`Ir_Function`): for each value, an operation (`Ir_Op`, `u8`), a type (`Ir_Type`, `u8`), flags (`u8`), three operands (`u32`), a 64-bit constant, its block and its replacement. A call and a phi keep their other operands in `extra`, as a count and then the items. A block is a list of values with a list of predecessors.
