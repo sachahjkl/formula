@@ -11,3 +11,19 @@ Hover and definition queries must agree even when two scopes use the same name.
 Use the checked file's node bindings before module lookup. The checker gives each local a separate ID and a concrete type.
 The local name is a slice of the declaration source. Only report its location when that slice belongs to the queried file.
 Resolve these queries on demand so the ordinary diagnostic path pays no indexing cost.
+
+## Completion
+
+The selector operand in the checked tree determines the receiver type, even for a call or a chain of fields.
+A bare dot can stop parsing. Check a temporary source with a member name at the cursor in that case.
+Keep this tree separate from the document and its diagnostics. Only offsets before the inserted name belong to both.
+
+Only offer a receiver rewrite to a client that requests edit plans. Keep the receiver once, as the first argument.
+Use the checker's assignment rules. Take an address only for an lvalue. A qualified module keeps its alias.
+Use parameter names as editable arguments, skipping defaults. Tab stops refer to the inserted UTF-8 bytes.
+Show only the type or remaining signature beside the label. The first argument already appears in the receiver.
+An import belongs to the active file, even when a sibling already imports the module.
+Use the checked graph first. Never propose a private declaration from another module.
+For an unimported standard module, resolve the library declarations once per provider. Skip procedure bodies.
+Type IDs belong to one program. Only built-in IDs transfer directly between the document and the library.
+Resolve a named type by its module path and declaration name before comparing it in the library checker.
