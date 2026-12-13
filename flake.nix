@@ -50,6 +50,8 @@
         runHook preInstall
         mkdir -p $out/bin $out/share/formula/library $out/share/formula/src $out/share/formula/examples $out/share/doc/formula
         cp formula $out/bin/formula
+        mkdir -p $out/share/lpf/providers
+        substitute formula.lpf.in $out/share/lpf/providers/formula.lpf --subst-var version
         chmod 0755 $out/bin/formula
         cp -r library/. $out/share/formula/library/
         cp -r src/. $out/share/formula/src/
