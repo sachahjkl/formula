@@ -29,6 +29,8 @@ The primary compiler in `src/` is written in pure Formula, targets x86-64 (Linux
 
 ## File Index
 
+- [features/lpf_completion_plan.md](features/lpf_completion_plan.md): negotiated completion edits and Tab order.
+
 - [features/lpf.md](features/lpf.md): checked bindings for hover and definition queries.
 
 - [features/contracts.md](features/contracts.md): declaration identity, lexical scopes and call-site diagnostics.
