@@ -12,6 +12,16 @@ Use the checked file's node bindings before module lookup. The checker gives eac
 The local name is a slice of the declaration source. Only report its location when that slice belongs to the queried file.
 Resolve these queries on demand so the ordinary diagnostic path pays no indexing cost.
 
+## Module names
+
+The checked import binds a file-local alias to a module. The folder, declared name and alias can all differ.
+Resolve the import path as one token, the explicit alias at its declaration and the qualifier before a dot.
+Ignore matching text in comments, strings and field names. A checked local takes priority.
+Use the same source file for hover and definition. Prefer the module documentation selected by `formula docs`.
+Without documentation, show the module path and source file count. Use the built-in summaries for synthetic modules without a source location.
+Never resolve an absent or private imported member to an unrelated declaration in the current module.
+Keep the import spelling in the signature and the module declaration in the definition range.
+
 ## Completion
 
 The selector operand in the checked tree determines the receiver type, even for a call or a chain of fields.

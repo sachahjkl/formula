@@ -407,24 +407,19 @@ lpf_find_symbol :: proc(s: ^Lpf_Server, name: string, qual_mod: string) -> (sym_
 	p := &s.checked_program
 	if p.module_count == 0 do return 0, false
 
-	// Two files in the same module can use the same alias for different imports.
+	if len(name) == 0 || u32(s.checked_target) >= p.file_count do return 0, false
+	module := p.files[s.checked_target].module_index
 	if len(qual_mod) > 0 {
-		if target_mod, mok := lpf_resolve_import_module(s, qual_mod); mok {
-			for ti in u32(1) ..< p.symbol_count {
-				ts := p.symbols[ti]
-				if ts.module_index == target_mod && ts.name == name {
-					return ti, true
-				}
-			}
-		}
+		target, imported := lpf_resolve_import_module(s, qual_mod)
+		if !imported || u32(target) >= p.module_count do return 0, false
+		module = target
 	}
-
-	// Search module 0 declarations first.
-	for si in u32(1) ..< p.symbol_count {
-		sym := p.symbols[si]
-		if sym.module_index == 0 && sym.name == name {
-			return si, true
-		}
+	for i in u32(1) ..< p.symbol_count {
+		symbol := p.symbols[i]
+		if symbol.module_index != module || symbol.name != name do continue
+		if symbol.is_private_file && symbol.file_index != s.checked_target do continue
+		if symbol.is_private && module != p.files[s.checked_target].module_index do continue
+		return i, true
 	}
 	return 0, false
 }
@@ -599,6 +594,112 @@ lpf_handle_tokens :: proc(s: ^Lpf_Server, hdr: wire.Msg_Header, payload: []u8) {
 }
 
 @(private = "file")
+lpf_module_at :: proc(s: ^Lpf_Server, offset: u32, hover: ^wire.Hover_Input) -> bool {
+	p := &s.checked_program
+	if u32(s.checked_target) >= p.file_count do return false
+	file := &p.files[s.checked_target]
+	tokens := file.ast.tokens
+	allocator := memory.arena_allocator(s.check_arena)
+	index := checker.NO_MODULE
+	for token, i in tokens {
+		if token.start > offset do break
+		if offset >= token.start + token.length do continue
+		name := lexer.token_text(file.ast.source, token)
+		if token.kind == .Identifier && raw_data(name) == raw_data(file.ast.module_name) {
+			index = file.module_index
+			hover.name = name
+			hover.signature = strings.concatenate({"#module ", name}, allocator) or_else ""
+		} else {
+			qualifier := token.kind == .Identifier && i + 1 < len(tokens) && tokens[i + 1].kind == .Dot && (i == 0 || tokens[i - 1].kind != .Dot)
+			for binding in p.imports[file.first_import:file.first_import + file.import_count] {
+				if int(binding.token) >= len(tokens) || u32(binding.target_module) >= p.module_count do continue
+				path := tokens[binding.token]
+				if int(binding.token) != i && !(name == binding.alias && (qualifier || raw_data(name) == raw_data(binding.alias))) do continue
+				index = binding.target_module
+				hover.name = binding.alias
+				prefix := ""
+				if binding.token >= 3 && tokens[binding.token - 2].kind == .Colon_Colon {
+					prefix = strings.concatenate({binding.alias, " :: "}, allocator) or_else ""
+				}
+				hover.signature = strings.concatenate({prefix, "#import ", lexer.token_text(file.ast.source, path)}, allocator) or_else ""
+				break
+			}
+		}
+		if index == checker.NO_MODULE do return false
+		hover.start, hover.len = token.start, token.length
+		break
+	}
+	if u32(index) >= p.module_count || len(p.modules[index].name) == 0 do return false
+	mod := &p.modules[index]
+	hover.has_hover = true
+	hover.symbol_kind = .Module
+	comment, source := module_documentation(s.check_arena, p, index)
+	if source != checker.NO_FILE {
+		target := &p.files[source]
+		if len(target.ast.module_name) > 0 {
+			hover.has_def = true
+			hover.def_path = target.path
+			hover.def_start = u32(uintptr(raw_data(target.ast.module_name)) - uintptr(raw_data(target.ast.source)))
+			hover.def_len = u32(len(target.ast.module_name))
+			if source != s.checked_target do hover.def_doc_id = 0
+		}
+	}
+	if len(comment) == 0 {
+		description := strings.builder_make(0, allocator)
+		_, _ = strings.builder_write_string(&description, mod.output_path)
+		if mod.collection == "base" {
+			_, _ = strings.builder_write_string(&description, " (built-in module)")
+		} else {
+			_, _ = strings.builder_write_string(&description, " (")
+			_, _ = strings.builder_write_u64(&description, u64(mod.file_count))
+			_, _ = strings.builder_write_string(&description, " source file)" if mod.file_count == 1 else " source files)")
+		}
+		comment = strings.to_string(&description)
+	}
+	if mod.name != hover.name {
+		comment = strings.concatenate({"#module ", mod.name, "\n\n", comment}, allocator) or_else comment
+	}
+	hover.doc = comment
+	return true
+}
+
+@(private = "file")
+lpf_lookup :: proc(s: ^Lpf_Server, doc: ^transport.Document, offset: u32) -> wire.Hover_Input {
+	src := string(transport.store_text(doc))
+	word, start, length, qualifier := lpf_word_at(src, offset)
+	hover := wire.Hover_Input{start = start, len = length, symbol_kind = .Variable, def_doc_id = doc.doc_id}
+	if !s.checked_valid do return hover
+	p := &s.checked_program
+	if tid, at, local := lpf_local_at(s, word, start); local {
+		hover.has_hover = true
+		hover.name = word
+		hover.signature = lpf_typed_name(s.check_arena, p, word, tid)
+		hover.has_def = true
+		hover.def_start = at
+		hover.def_len = length
+		hover.def_path = doc.path
+		return hover
+	}
+	if lpf_module_at(s, offset, &hover) || len(word) == 0 do return hover
+	index, found := lpf_find_symbol(s, word, qualifier)
+	if !found do return hover
+	symbol := p.symbols[index]
+	hover.has_hover = true
+	hover.symbol_kind = lpf_sym_kind(p, symbol)
+	hover.name = symbol.name
+	hover.signature = lpf_symbol_signature(s.check_arena, p, symbol)
+	if path, at, size, ok := lpf_symbol_span(p, symbol); ok {
+		hover.has_def = true
+		hover.def_start = at
+		hover.def_len = size
+		hover.def_path = path
+		if path != doc.path do hover.def_doc_id = 0
+		hover.doc = extract_preceding_doc(s.check_arena, p.files[symbol.file_index].ast.source, at)
+	}
+	return hover
+}
+
+@(private = "file")
 lpf_handle_hover :: proc(s: ^Lpf_Server, hdr: wire.Msg_Header, payload: []u8) {
 	if lpf_query_is_superseded(s, .Hover, hdr) do return
 	q, qok := wire.decode_query_pos(payload)
@@ -609,43 +710,7 @@ lpf_handle_hover :: proc(s: ^Lpf_Server, hdr: wire.Msg_Header, payload: []u8) {
 	_ = lpf_ensure_checked(s, doc)
 	query_mark := memory.arena_mark(s.check_arena)
 	defer memory.arena_reset(s.check_arena, query_mark)
-	src := string(transport.store_text(doc))
-	word, wstart, wlen, qmod := lpf_word_at(src, q.byte_offset)
-
-	hover_in := wire.Hover_Input{
-		start       = wstart,
-		len         = wlen,
-		symbol_kind = .Variable,
-		def_doc_id  = hdr.doc_id,
-	}
-
-	if len(word) > 0 && s.checked_valid {
-		p := &s.checked_program
-		if tid, at, local := lpf_local_at(s, word, wstart); local {
-			hover_in.has_hover = true
-			hover_in.name = word
-			hover_in.signature = lpf_typed_name(s.check_arena, p, word, tid)
-			hover_in.has_def = true
-			hover_in.def_start = at
-			hover_in.def_len = wlen
-			hover_in.def_path = doc.path
-		} else if si, found := lpf_find_symbol(s, word, qmod); found {
-			sym := p.symbols[si]
-			hover_in.has_hover = true
-			hover_in.symbol_kind = lpf_sym_kind(p, sym)
-			hover_in.name = sym.name
-			hover_in.signature = lpf_symbol_signature(s.check_arena, p, sym)
-			if dp, ds, dl, sok := lpf_symbol_span(p, sym); sok {
-				hover_in.has_def = true
-				hover_in.def_start = ds
-				hover_in.def_len = dl
-				hover_in.def_path = dp
-				if dp != doc.path do hover_in.def_doc_id = 0
-				f := &p.files[sym.file_index]
-				hover_in.doc = extract_preceding_doc(s.check_arena, f.ast.source, ds)
-			}
-		}
-	}
+	hover_in := lpf_lookup(s, doc, q.byte_offset)
 
 	out_pay, enc_ok := wire.encode_hover(s.tx_scratch, hover_in)
 	if !enc_ok do return
@@ -668,31 +733,12 @@ lpf_handle_definition :: proc(s: ^Lpf_Server, hdr: wire.Msg_Header, payload: []u
 	_ = lpf_ensure_checked(s, doc)
 	query_mark := memory.arena_mark(s.check_arena)
 	defer memory.arena_reset(s.check_arena, query_mark)
-	src := string(transport.store_text(doc))
-	word, wstart, wlen, qmod := lpf_word_at(src, q.byte_offset)
-
+	hover := lpf_lookup(s, doc, q.byte_offset)
 	locs: [1]wire.Location_Input
 	count := 0
-
-	if len(word) > 0 && s.checked_valid {
-		p := &s.checked_program
-		if _, at, local := lpf_local_at(s, word, wstart); local {
-			locs[0] = wire.Location_Input{doc_id = hdr.doc_id, start = at, len = wlen, path = doc.path}
-			count = 1
-		} else if si, found := lpf_find_symbol(s, word, qmod); found {
-			sym := p.symbols[si]
-			if dp, ds, dl, sok := lpf_symbol_span(p, sym); sok {
-				def_doc_id := hdr.doc_id
-				if dp != doc.path do def_doc_id = 0
-				locs[0] = wire.Location_Input{
-					doc_id = def_doc_id,
-					start  = ds,
-					len    = dl,
-					path   = dp,
-				}
-				count = 1
-			}
-		}
+	if hover.has_def {
+		locs[0] = wire.Location_Input{doc_id = hover.def_doc_id, start = hover.def_start, len = hover.def_len, path = hover.def_path}
+		count = 1
 	}
 
 	out_pay, enc_ok := wire.encode_locations(s.tx_scratch, locs[:count])
