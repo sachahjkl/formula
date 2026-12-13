@@ -18,12 +18,12 @@ A Formula program must connect to public HTTPS servers (Let's Encrypt, GitHub, C
    - `std:crypto/ed25519` and `std:crypto/x25519`: Ed25519 signatures and X25519 key exchange.
 2. **Protocol & X.509 core (`library/net/tls/tls.fm`, `x509.fm`)**: freestanding, zero OS imports, usable in `#run`, Linux, Windows, UEFI, and Modus.
    - Protocol versions: TLS 1.3 (RFC 8446, preferred) and TLS 1.2 (RFC 5246) with AEAD ECDHE suites (`TLS_ECDHE_{ECDSA,RSA}_WITH_{AES_128_GCM_SHA256,AES_256_GCM_SHA384,CHACHA20_POLY1305_SHA256}`), Extended Master Secret (RFC 7627), Renegotiation Info (RFC 5746), and RFC 8446 Section 4.1.3 downgrade protection.
-   - Handshake reassembly uses a temporary 64 KiB scratch buffer (`HANDSHAKE_BUFFER_CAPACITY :: 65536`, attached via `client_set_handshake_buffer` and freed immediately when connected) with a compact 2 KiB inline fallback inside `Client_State` (`size_of(Client_State) == 4688 B`).
+   - Handshake reassembly uses a temporary 64 KiB scratch buffer (`HANDSHAKE_BUFFER_CAPACITY :: 65536`, attached via `client_set_handshake_buffer` and freed immediately when connected) with a compact 2 KiB inline fallback inside `Client_State`.
    - Cipher suites: `Tls_Aes_128_Gcm_Sha256` (0x1301), `Tls_Aes_256_Gcm_Sha384` (0x1302), `Tls_Chacha20_Poly1305_Sha256` (0x1303).
    - Key exchange: `X25519` (0x001D) and `Secp256r1` (0x0017), including RFC 8446 `HelloRetryRequest` with `Message_Hash` transcript replacement and `cookie` echoing.
-   - `CertificateVerify` schemes: `Ecdsa_Secp256r1_Sha256`, `Ecdsa_Secp384r1_Sha384`, `Rsa_Pss_Rsae_Sha256/384/512`, `Rsa_Pss_Pss_Sha256/384/512`, and `Ed25519`.
+   - `CertificateVerify` schemes: `Ecdsa_Secp256r1_Sha256`, `Ecdsa_Secp384r1_Sha384`, `Ecdsa_Secp521r1_Sha512`, `Rsa_Pss_Rsae_Sha256/384/512`, `Rsa_Pss_Pss_Sha256/384/512`, and `Ed25519`.
    - `signature_algorithms_cert` advertises the above plus `Rsa_Pkcs1_Sha256/384/512` for CA certificate chains.
-   - X.509 parser (`x509.fm`) extracts full raw `issuer` and `subject` DER, `Validity` (`UTCTime` and `GeneralizedTime` to Unix seconds), `BasicConstraints` (`is_ca`, `path_len_constraint`), `KeyUsage`, `SubjectPublicKeyInfo` (Ed25519, P-256, P-384, RSA), and keeps the raw `SAN` extension DER so hostname/IP matching scans every SAN without a fixed count cap.
+   - X.509 parser (`x509.fm`) extracts full raw `issuer` and `subject` DER, `Validity` (`UTCTime` and `GeneralizedTime` to Unix seconds), `BasicConstraints` (`is_ca`, `path_len_constraint`), `KeyUsage`, `SubjectPublicKeyInfo` (Ed25519, P-256, P-384, P-521, RSA), and keeps the raw `SAN` extension DER so hostname/IP matching scans every SAN without a fixed count cap.
    - Chain verification (`x509_verify_chain`) matches leaf hostname/IP (RFC 6125 wildcards, IPv4/IPv6 SANs, no common-name fallback), checks validity timestamps, enforces `BasicConstraints` and `KeyUsage.keyCertSign`, and cryptographically verifies every link up to a trusted root.
 3. **Trust store & OS CA roots (`trust_store.fm`, `trust_store_linux.fm`, `trust_store_windows.fm`, `trust_store_other.fm`)**:
    - `Trust_Store` holds allocator-backed parsed root certificates loaded from DER or PEM bundles (`std:encoding/base`). Unparseable or exotic legacy root entries inside system bundles are skipped so one unsupported CA does not block loading the rest.
@@ -80,7 +80,24 @@ Only server-authentication delegators enter the store. Keep their distrust
 dates. Reject an incomplete pair or a malformed date rather than giving
 a partially loaded store to a client. The returned store owns its DER.
 Preserve roots with unsupported keys for reproducible packaging. They
-cannot anchor a verified path. For example, NSS includes a P-521 root.
+cannot anchor a verified path.
+
+## ECDSA verification
+
+The Mozilla server roots include a secp521r1 key. A trust anchor can
+verify a certificate without serving as a key exchange group. Advertise
+the P-521 signature scheme in both signature lists. Keep key exchange
+separate. TLS 1.3 binds the signing key to the curve of its scheme.
+TLS 1.2 and X.509 identify the curve in the key and the hash in the
+signature. Use the leftmost bits of a digest longer than the order.
+
+P-384 and P-521 share Montgomery arithmetic and Jacobian point operations.
+Both have coefficient -3 and cofactor one. Reject a point outside the
+field or off the curve before scalar multiplication. P-521 uses nine
+64-bit limbs internally, 66 bytes per coordinate on the wire and the
+whole 64-byte SHA-512 digest as an integer. A DER sequence can exceed
+127 bytes. Accept only the shortest length and positive integers.
+Verification processes public data. It does not provide a P-521 signer.
 
 ## Refused Alternatives
 
