@@ -24,7 +24,7 @@ A Formula program must connect to public HTTPS servers (Let's Encrypt, GitHub, C
    - `CertificateVerify` schemes: `Ecdsa_Secp256r1_Sha256`, `Ecdsa_Secp384r1_Sha384`, `Rsa_Pss_Rsae_Sha256/384/512`, `Rsa_Pss_Pss_Sha256/384/512`, and `Ed25519`.
    - `signature_algorithms_cert` advertises the above plus `Rsa_Pkcs1_Sha256/384/512` for CA certificate chains.
    - X.509 parser (`x509.fm`) extracts full raw `issuer` and `subject` DER, `Validity` (`UTCTime` and `GeneralizedTime` to Unix seconds), `BasicConstraints` (`is_ca`, `path_len_constraint`), `KeyUsage`, `SubjectPublicKeyInfo` (Ed25519, P-256, P-384, RSA), and keeps the raw `SAN` extension DER so hostname/IP matching scans every SAN without a fixed count cap.
-   - Chain verification (`x509_verify_chain`) matches leaf hostname/IP (RFC 6125 wildcards, IPv4/IPv6 SANs, CN fallback only when no SAN is present), checks validity timestamps, enforces `BasicConstraints` and `KeyUsage.keyCertSign`, and cryptographically verifies every link up to a trusted root.
+   - Chain verification (`x509_verify_chain`) matches leaf hostname/IP (RFC 6125 wildcards, IPv4/IPv6 SANs, no common-name fallback), checks validity timestamps, enforces `BasicConstraints` and `KeyUsage.keyCertSign`, and cryptographically verifies every link up to a trusted root.
 3. **Trust store & OS CA roots (`trust_store.fm`, `trust_store_linux.fm`, `trust_store_windows.fm`, `trust_store_other.fm`)**:
    - `Trust_Store` holds allocator-backed parsed root certificates loaded from DER or PEM bundles (`std:encoding/base`). Unparseable or exotic legacy root entries inside system bundles are skipped so one unsupported CA does not block loading the rest.
    - Linux (`trust_store_linux.fm`): probes `SSL_CERT_FILE`, `NIX_SSL_CERT_FILE`, standard distro bundles (`/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-bundle.crt`, `/etc/ssl/ca-bundle.pem`, `/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem`, `/etc/ssl/cert.pem`), and falls back to `SSL_CERT_DIR` / `/etc/ssl/certs`.
@@ -34,6 +34,33 @@ A Formula program must connect to public HTTPS servers (Let's Encrypt, GitHub, C
    - `Tls_Stream` overlaps `Client_State`, `Server_State`, and `external_storage` via `#raw_union`, decrypts application records in-place inside `rx_wire`, and chunks outgoing writes in 4 KiB records (`size_of(Tls_Stream) == 28760 B`, down from ~125 KiB).
    - `std:net/tls/openssl` provides a reusable `openssl.Context` (`context_init`, `context_destroy`, `backend_with_context`) that loads `libssl` and OS CA roots once and shares one `SSL_CTX` across connections via `tls.External_Backend.user_data`.
    - `tls_connect` and `tls_connect_verified` accept an optional `trust_store: ^Trust_Store` and `backend: Tls_Backend`, automatically supplying the current Unix timestamp from `std:temporal`.
+
+## Server identity and trust policy
+
+A DNS name or IP address must match a subject alternative name.
+A common name is display text. A server path must allow server
+authentication at each certificate that restricts extended key usage.
+An absent extension imposes no restriction. An empty or malformed
+extension does not count as absent.
+
+A trust store can set a server distrust date on a root. This is local
+trust policy, not part of the certificate DER. Compare the leaf's
+notBefore time with the cutoff even when an intermediate issued the
+leaf. A path through another accepted root remains eligible.
+
+## Name constraints
+
+Keep the permitted and excluded GeneralSubtrees as slices of the issuer's
+DER. Test every DNS and IP subject alternative name below that issuer,
+including names other than the requested host. The alternatives within
+a permitted group form a union for each name type. Each issuer narrows
+the path again. An exclusion wins over a permission.
+
+DNS subtrees end at a label boundary. A leading dot excludes the apex.
+A wildcard must fit completely inside a permitted subtree. Reject it if
+even one expansion overlaps an exclusion. For IP addresses, compare the
+masked address bytes. Refuse an unsupported constraint type or distance
+rather than trusting a path whose restrictions the client cannot evaluate.
 
 ## Refused Alternatives
 
