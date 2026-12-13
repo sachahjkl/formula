@@ -29,6 +29,8 @@ The primary compiler in `src/` is written in pure Formula, targets x86-64 (Linux
 
 ## File Index
 
+- [features/lpf.md](features/lpf.md): checked bindings for hover and definition queries.
+
 - [features/contracts.md](features/contracts.md): declaration identity, lexical scopes and call-site diagnostics.
 - [features/resource_contracts.md](features/resource_contracts.md): local ownership, cleanup and temporary results.
 - [features/effect_contracts.md](features/effect_contracts.md): blocking calls and active state across direct calls.
