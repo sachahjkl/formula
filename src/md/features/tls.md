@@ -35,6 +35,14 @@ A Formula program must connect to public HTTPS servers (Let's Encrypt, GitHub, C
    - `std:net/tls/openssl` provides a reusable `openssl.Context` (`context_init`, `context_destroy`, `backend_with_context`) that loads `libssl` and OS CA roots once and shares one `SSL_CTX` across connections via `tls.External_Backend.user_data`.
    - `tls_connect` and `tls_connect_verified` accept an optional `trust_store: ^Trust_Store` and `backend: Tls_Backend`, automatically supplying the current Unix timestamp from `std:temporal`.
 
+## Client version policy
+
+Choose one policy before sending the first ClientHello. An application
+can allow both TLS versions or require exactly one. A maximum alone
+cannot express TLS 1.3 only. Apply the same policy to cipher suites,
+the supported versions extension, retries and the server response.
+Keep the legacy version fields required on the wire by RFC 8446.
+
 ## Server identity and trust policy
 
 A DNS name or IP address must match a subject alternative name.
