@@ -62,6 +62,18 @@ even one expansion overlaps an exclusion. For IP addresses, compare the
 masked address bytes. Refuse an unsupported constraint type or distance
 rather than trusting a path whose restrictions the client cannot evaluate.
 
+## Mozilla trust input
+
+Read an explicit NSS certdata file, without consulting the host.
+Pair each certificate with its trust record by the NSS SHA-1 fingerprint.
+This identifier only associates the two records. The caller authenticates
+the entire source separately. Never use SHA-1 for certificate signatures.
+Only server-authentication delegators enter the store. Keep their distrust
+dates. Reject an incomplete pair or a malformed date rather than giving
+a partially loaded store to a client. The returned store owns its DER.
+Preserve roots with unsupported keys for reproducible packaging. They
+cannot anchor a verified path. For example, NSS includes a P-521 root.
+
 ## Refused Alternatives
 
 - **Linking OpenSSL statically or requiring it by default in `std:net/tls`**: breaks freestanding / Modus / zero-dependency guarantees. Keeping `.Native` as the default and isolating `.OpenSSL` behind `std:sys/dynlib` in platform-suffixed files preserves zero C link dependencies while giving callers an audited system option when desired.
