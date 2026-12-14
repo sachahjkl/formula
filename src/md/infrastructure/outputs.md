@@ -29,6 +29,15 @@ The loader owns the thread pointer. Describe Formula's zero-filled thread block 
 initializes the environment before initializers, `getenv` and library loads. A workspace
 with an explicit entry can still start without libc.
 
+When the program reads `posix.environ`, static ELF startup finds `envp` after the null
+terminator of `argv` on the initial stack. Dynamic executables and objects use the
+third argument of C `main`. The seed passes only the original argument vector to
+`src/bootstrap`, so that entry derives the environment before it calls the compiler.
+An impure build script runs as a separate executable with the same startup rules.
+A pure build script names its entry after compilation. The workspace reports the
+argument initializer and environment slot by offset to avoid collisions with user
+symbols. Both ELF writers use the same startup code for an explicit entry.
+
 Keep the interpreter and its libc together. The package specifies both paths with
 `FORMULA_LINUX_INTERPRETER` and `FORMULA_LINUX_LIBRARY_PATH`. Local compilers can read
 the same environment variables. On NixOS, obtain the store interpreter from the ELF
