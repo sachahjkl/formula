@@ -129,6 +129,13 @@ Imports bind directories or collections:
 - A generator can return a `Code` value from `#code { ... }`. Use `#insert derive_decoder(Packet)` to check the selected block in the caller's scope.
 - With `#import "std:math"`, use `speed := 12 * math.metre / math.second`. Addition and subtraction require equal dimensions.
 - Use `type_info(T).fields` and `type_info(T).variants` at runtime or in `#run`. Use `#for field in type_info(T).fields` for typed access with `value.(field)`.
+- Use `match := find &p in players where p.id == id` to borrow the first match. Check for `nil` before writing. Keep the backing storage alive.
+- Use `collections.diff_sorted` for strictly ordered snapshots and `collections.index_by` for repeated lookup. Supply the index slots. Check duplicate positions before lookup.
+- With `std:encoding/wire`, annotate integer fields with `wire.Magic` or `wire.Order`. Use `@(wire.Count{"count"})` on a fixed array after its count field. Check the error from `wire.read` or `wire.write`.
+- Use `io.cursor_choice` for alternatives. Call `io.cursor_cut` after an unambiguous prefix. Use `reflect.migrate(old, defaults)` with explicit Rename, Drop and Convert notes for record changes.
+- Use `threads.task_group_run` on a worker. It joins all started threads. Check each task status in submission order. A long task must check `threads.task_cancelled`.
+- Use `collections.memo_refresh` to update a dependency graph. Supply immutable values and inspect the first changed dependency. Use `trace.finish` to detect unread events after replay.
+- Use `testing.expect_property` for integer and boolean records. Set the seed and case count for reproduction. The domain predicate also applies during reduction.
 - Preview syntax changes with `formula migrate src`. Apply them with `formula migrate --apply src`. Verify with `formula migrate --check src`.
 - Pointers: single pointer `^T`, multi-pointer `[^]T` (supports `p[i]`), `^volatile T`, `[^]volatile T` (stripping `volatile` requires an explicit cast).
 - Systems constructs: `Atomic(T)` prelude record, saturating (`+|`, `-|`, `*|`) and checked (`+?`, `-?`, `*?`, returning `(T, bool)`) operators, `bit_set` `.first`/`.last`, `#secure x = {}`, endian `read`/`write` (`u16le`..`i64be`), `for #simd` loops, and inline `#asm(...)` procedures.
@@ -440,6 +447,7 @@ Freestanding core (no OS imports — pure `#run`, Linux, Windows, UEFI, Modus):
 - `std:crypto/x25519`: [https://formula.modus.systems/ref/std/crypto/x25519/](https://formula.modus.systems/ref/std/crypto/x25519/)
 - `std:encoding/base`: [https://formula.modus.systems/ref/std/encoding/base/](https://formula.modus.systems/ref/std/encoding/base/)
 - `std:encoding/json`: [https://formula.modus.systems/ref/std/encoding/json/](https://formula.modus.systems/ref/std/encoding/json/)
+- `std:encoding/wire`: [https://formula.modus.systems/ref/std/encoding/wire/](https://formula.modus.systems/ref/std/encoding/wire/)
 - `std:format`: [https://formula.modus.systems/ref/std/format/](https://formula.modus.systems/ref/std/format/)
 - `std:geometry`: [https://formula.modus.systems/ref/std/geometry/](https://formula.modus.systems/ref/std/geometry/)
 - `std:handles`: [https://formula.modus.systems/ref/std/handles/](https://formula.modus.systems/ref/std/handles/)
