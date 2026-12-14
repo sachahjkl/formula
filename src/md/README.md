@@ -44,6 +44,7 @@ The primary compiler in `src/` is written in pure Formula, targets x86-64 (Linux
 - [features/terminal.md](features/terminal.md): steps 1 and 2 implemented: `std:term/style` (colors lowered in OKLab to what the terminal shows, blocks, wrap and cut, the display width from Unicode 17.0.0 tables read at compile time), `std:term/widgets` (spinners, progress, job lines, table, tree, diagnostic frame, diff, box) as pure procedures, `std:term/screen` (a terminal in memory that fails on a sequence it does not know), the capabilities of a terminal, a live region that the workers never wait on with its header on top, the same characters in a pipe, and the showcase; the prompts, raw input and `std:term/app` are left
 - [features/language.md](features/language.md): the language: its parts, its fixed semantics, errors, memory, and what it drops from Odin
 - [features/type_data.md](features/type_data.md): collection literals, implicit iteration, type descriptors and source migration
+- [features/everyday.md](features/everyday.md): searches, updates, lifetimes, formats, change tracking and compiler evidence
 - [features/composition.md](features/composition.md): collection construction, views, specialization, effects and dimensions
 - [features/match.md](features/match.md): patterns in the cases of `switch`, guards, the `is` test, completeness, the lowering to a chain of tests
 - [features/constructs.md](features/constructs.md): decided, not implemented: types and operators over the intrinsics: SIMD loops, volatile pointers, atomics, typed reads, saturating arithmetic.
