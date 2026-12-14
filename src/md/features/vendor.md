@@ -31,6 +31,39 @@ project/
 - **The folder is `vendor/`, not `modules/`.** In formula a module is the binary, and its source is a source module ([modules.md](modules.md), "The terms"). `vendor/` is the word of Go, Cargo and PHP for a committed copy.
 - **The project commits `vendor/`.** A clone builds with no network, and a review sees each changed line of an input. A project that does not commit it runs `formula vendor sync` after a clone.
 
+## Project templates (planned)
+
+`formula init mon_app` creates a minimal program. Explicit `--template minimal` selects the same
+offline template. `--template trame` adds a pinned Trame release through the same operation as
+`formula vendor add trame github:sachahjkl/trame@<version>`. Both templates write `src/main.fm`,
+`lexicon.lex` and `pins.lex`. Stage the new project beside its destination and refuse to replace
+existing files. Adding Trame to an existing project never creates or replaces its entry point.
+
+The Trame release owns `templates/formula/main.fm`. Copy its bytes without evaluating a generator.
+It declares `#module main`, imports `trame:platform` and displays a pixel buffer. It needs no Nix,
+Rust, native Trame archive or image decoder. The application owns its event loop. With `--smoke`
+it must present a frame and exit, reporting failure if opening the window or presenting fails.
+
+The dependency root can supply `collections.lex`, a data record:
+
+```lex
+{ root = "src", collections = { vendor = "vendor" } }
+```
+
+Resolve the consumer's input name to `root` inside the verified tree. Resolve the other collections
+only for imports originating in that tree. Two packages can thus use `vendor:` without exposing
+private imports to each other or the caller. Reject absolute paths, escapes and missing directories.
+Without a descriptor the input folder itself is the root. Keep the whole tree under its original
+pin: fetching only `src` loses both the template and the sibling `vendor` folder. This rule belongs
+to the loader, so `check`, `build`, `run` and the editor agree even without `init`.
+
+The release test starts in an empty folder. Run `formula init mon_app --template trame`, then
+`formula run mon_app/src main -- --smoke` with a virtual display and no network. Repeat with an
+existing project and `vendor add`. A successful build alone misses unresolved Linux imports:
+in 0.20.0 the static ELF reaches the trap in `emit_foreign_stub` on `getenv` in
+`platform.choose_backend`. System imports must resolve for both `build` and `run`; an unresolved
+import must fail at build time. Keep programs without system imports independent of a system linker.
+
 ## The files
 
 Both files are Lex records: the data form of the language of modus, which formula already reads for `pins.lex`. A project of formula is then a lexicon of modus too.

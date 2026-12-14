@@ -4,6 +4,8 @@ Each step adds one capability to a compiler that works, and has the measures tha
 
 ## Now
 
+- **Run Linux programs with system imports.** Resolve the system calls made through foreign libraries in `formula build` and `formula run`. Report unresolved imports before starting the program ([design](src/md/features/vendor.md#project-templates-planned)).
+- **Start a project with `formula init`.** Create a minimal program or a Trame window, then run it with `formula run mon_app/src`. Existing projects can add Trame with `formula vendor add` and use its collections without manual flags ([design](src/md/features/vendor.md#project-templates-planned)).
 
 ## Next
 
