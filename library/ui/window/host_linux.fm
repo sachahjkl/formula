@@ -2,8 +2,9 @@
 
 #import "std:math"
 #import "std:memory"
+#import "std:os"
 #import "std:sys/linux"
-#import "std:sys/x11"
+#import "std:windowing/x11"
 #import "std:text/unicode"
 #import "std:text/utf8"
 #import "std:ui"
@@ -16,11 +17,45 @@ Desktop :: struct {
 	length, columns: int,
 	read_mapping, read_selection, mapping_pending, selection_pending: bool,
 	paste_requested: bool,
-	paste_focus: int,
-	release_time, click_time: u32,
+	release_time: u32,
 	release_code: u8,
+	input: Linux_Input,
+}
+
+@(private)
+Linux_Input :: struct {
+	paste_focus: int,
+	paste_modal: ^ui.Context,
+	click_time: u32,
 	click_x, click_y: int,
 	accent: u32,
+}
+
+@(private)
+click_count :: proc(input: ^Linux_Input, event: ui.Event, timestamp: u32) -> int {
+	if input.click_time != 0 && timestamp - input.click_time <= 400 && math.absolute(event.x - input.click_x) <= 4 && math.absolute(event.y - input.click_y) <= 4 {
+		input.click_time = 0
+		return 2
+	}
+	input.click_time = timestamp
+	input.click_x = event.x
+	input.click_y = event.y
+	return 1
+}
+
+@(private)
+key_modifiers :: proc(mask: u32) -> ui.Modifiers {
+	result: ui.Modifiers
+	if mask & 1 != 0 do result += {.Shift}
+	if mask & 4 != 0 do result += {.Ctrl}
+	if mask & 8 != 0 do result += {.Alt}
+	if mask & 64 != 0 do result += {.Super}
+	return result
+}
+
+@(private)
+paste_target :: proc(state: ^ui.Context) -> int {
+	return state.focus if state.modal == nil else state.modal.focus
 }
 
 @(private)
@@ -71,12 +106,12 @@ key_symbol :: proc(desktop: ^Desktop, code: u8, modifiers: u16) -> u32 {
 }
 
 @(private)
-committed_point :: proc(desktop: ^Desktop, symbol: u32) -> u32 {
-	accent := desktop.accent
-	desktop.accent = 0
+committed_point :: proc(input: ^Linux_Input, symbol: u32) -> u32 {
+	accent := input.accent
+	input.accent = 0
 	if symbol >= 0xfe50 && symbol <= 0xfe57 {
 		marks := [8]u32{'`', '´', '^', '~', 0, 0, 0, '¨'}
-		desktop.accent = marks[symbol - 0xfe50]
+		input.accent = marks[symbol - 0xfe50]
 		return 0
 	}
 	point := symbol
@@ -124,7 +159,8 @@ send_input :: proc(desktop: ^Desktop, host: ^Host, event: ui.Event) -> bool {
 	}
 	if action.paste {
 		desktop.paste_requested = true
-		desktop.paste_focus = host.state.focus
+		desktop.input.paste_focus = paste_target(&host.state)
+		desktop.input.paste_modal = host.state.modal
 		convert: [24]u8
 		convert[0] = 24 // ConvertSelection
 		x11.put_u16_le(convert[:], 2, 6)
@@ -209,6 +245,18 @@ query_server :: proc(desktop: ^Desktop) -> bool {
 
 @(private)
 run_host :: proc(host: ^Host, title: string) -> bool {
+	if host.backend == .Wayland do return run_wayland(host, title)
+	if host.backend == .Auto {
+		display := os.get_env("WAYLAND_DISPLAY", os.heap_allocator())
+		configured := len(display) != 0
+		memory.free_string(display, os.heap_allocator())
+		if configured do return run_wayland(host, title)
+	} else if host.backend != .X11 do return false
+	return run_x11(host, title)
+}
+
+@(private)
+run_x11 :: proc(host: ^Host, title: string) -> bool {
 	desktop: Desktop
 	connection := &desktop.connection
 	if !x11.x11_connect(connection) do return false
@@ -224,23 +272,37 @@ run_host :: proc(host: ^Host, title: string) -> bool {
 	desktop.utf8_string = x11.x11_intern_atom(connection, "UTF8_STRING")
 	if desktop.clipboard == 0 || desktop.targets == 0 || desktop.utf8_string == 0 do return false
 
-	width := host.renderer.width
-	height := host.renderer.height
+	width := host.width
+	height := host.height
 	// Key and button transitions, motion, exposure, structure and focus.
 	mask := u32(0x0f | 0x40 | 0x8000 | 0x20000 | 0x200000)
 	if !x11.x11_create_window(connection, width, height, title, mask) do return false
 	desktop.read_mapping = true
 	redraw := true
 	queued := 0
+	interval := i64(host.refresh_milliseconds) * 1_000_000
+	deadline := linux.monotonic_nanoseconds() + interval
 	descriptors := [1]linux.Poll_Descriptor{{descriptor = descriptor, events = linux.POLLIN}}
 	for {
 		if !query_server(&desktop) do return false
+		if interval > 0 && linux.monotonic_nanoseconds() >= deadline {
+			if !dispatch(host, {kind = .Tick}) do return true
+			deadline = linux.monotonic_nanoseconds() + interval
+			redraw = true
+			queued = 0
+		}
 		// Coalesce bursts of motion without starving the display under sustained input.
 		if redraw && (queued == 0 || queued >= 32 || linux.poll_wait(descriptors[:], 0) <= 0) {
 			if !paint(host) do return true
 			if !x11.x11_present_framebuffer(connection, host.pixels, desktop.packet, width, height) do return false
 			redraw = false
 			queued = 0
+		}
+		if interval > 0 {
+			remaining := max(i64(0), deadline - linux.monotonic_nanoseconds())
+			ready := linux.poll_wait(descriptors[:], i32((remaining + 999999) / 1000000))
+			if ready == linux.EINTR || ready == 0 do continue
+			if ready < 0 do return false
 		}
 		message: [32]u8
 		if !x11.socket_read_exact(descriptor, message[:]) do return false
@@ -251,12 +313,10 @@ run_host :: proc(host: ^Host, title: string) -> bool {
 		timestamp := x11.get_u32_le(wire, 4)
 		modifiers := x11.get_u16_le(wire, 28)
 		event := ui.Event{
-			x = int(i16(x11.get_u16_le(wire, 24))),
-			y = int(i16(x11.get_u16_le(wire, 26))),
-			shift = modifiers & 1 != 0,
-			control = modifiers & 4 != 0,
-			alt = modifiers & 8 != 0,
+			x = logical_coordinate(int(i16(x11.get_u16_le(wire, 24))), host.scale),
+			y = logical_coordinate(int(i16(x11.get_u16_le(wire, 26))), host.scale),
 		}
+		event.modifiers = key_modifiers(u32(modifiers))
 		switch kind {
 		case 0:
 			// A selection requestor can close before the response.
@@ -274,7 +334,7 @@ run_host :: proc(host: ^Host, title: string) -> bool {
 			if !desktop.selection_pending || size > len(desktop.packet) do return false
 			desktop.selection_pending = false
 			if !x11.socket_read_exact(descriptor, desktop.packet[:size]) do return false
-			if desktop.paste_focus != host.state.focus do continue
+			if desktop.input.paste_modal != host.state.modal || desktop.input.paste_focus != paste_target(&host.state) do continue
 			if detail != 8 || x11.get_u32_le(wire, 8) != desktop.utf8_string || x11.get_u32_le(wire, 12) != 0 do continue
 			count := int(x11.get_u32_le(wire, 16))
 			if count == 0 || count > size || !utf8.is_valid(desktop.packet[:count], true) do continue
@@ -289,12 +349,12 @@ run_host :: proc(host: ^Host, title: string) -> bool {
 				if !send_input(&desktop, host, event) do return true
 				redraw = true
 				if host.state.consumed {
-					desktop.accent = 0
+					desktop.input.accent = 0
 					continue
 				}
 			}
-			if event.control || event.alt || (symbol >= 0xffe1 && symbol <= 0xffee) do continue
-			point := committed_point(&desktop, symbol)
+			if .Ctrl in event.modifiers || .Alt in event.modifiers || .Super in event.modifiers || (symbol >= 0xffe1 && symbol <= 0xffee) do continue
+			point := committed_point(&desktop.input, symbol)
 			if point == 0 do continue
 			encoded, length := utf8.encode_rune(point)
 			event.kind = .Text
@@ -312,17 +372,11 @@ run_host :: proc(host: ^Host, title: string) -> bool {
 			if detail == 4 || detail == 5 {
 				event.kind = .Wheel
 				event.wheel = 1 if detail == 4 else -1
+			} else if detail == 3 {
+				event.kind = .Context_Menu
 			} else if detail == 1 {
 				event.kind = .Press
-				event.clicks = 1
-				if desktop.click_time != 0 && timestamp - desktop.click_time <= 400 && math.absolute(event.x - desktop.click_x) <= 4 && math.absolute(event.y - desktop.click_y) <= 4 {
-					event.clicks = 2
-					desktop.click_time = 0
-				} else {
-					desktop.click_time = timestamp
-					desktop.click_x = event.x
-					desktop.click_y = event.y
-				}
+				event.clicks = click_count(&desktop.input, event, timestamp)
 			} else {
 				continue
 			}
@@ -333,9 +387,7 @@ run_host :: proc(host: ^Host, title: string) -> bool {
 			event.kind = .Move
 		case 10:
 			desktop.paste_requested = false
-			desktop.paste_focus = -1
-			desktop.accent = 0
-			desktop.click_time = 0
+			desktop.input = {paste_focus = -1}
 			desktop.release_code = 0
 			event = ui.Event{kind = .Blur}
 		case 12:

@@ -1,0 +1,177 @@
+#module wayland
+
+#import "std:memory"
+#import "std:os"
+#import "std:sys/linux"
+
+// Linux msghdr, with one iovec represented by a byte slice.
+@(private)
+Message :: struct {
+	address: rawptr,
+	address_length: u32,
+	vectors: ^[]u8,
+	vector_count: uint,
+	control: rawptr,
+	control_length: uint,
+	flags: i32,
+}
+
+@(private)
+Rights :: struct {
+	length: uint,
+	level, kind: i32,
+	descriptors: [32]i32,
+}
+
+@(private)
+Socket_Address :: struct {
+	family: u16,
+	path: [108]u8,
+}
+
+@(private)
+connect :: proc() -> i32 {
+	allocator := os.heap_allocator()
+	display := os.get_env("WAYLAND_DISPLAY", allocator)
+	defer memory.free_string(display, allocator)
+	name := display
+	if len(name) == 0 do name = "wayland-0"
+	address := Socket_Address{family = u16(linux.AF_UNIX)}
+	offset := 0
+	if name[0] != '/' {
+		directory := os.get_env("XDG_RUNTIME_DIR", allocator)
+		defer memory.free_string(directory, allocator)
+		if len(directory) == 0 || len(directory) >= len(address.path) do return -1
+		offset = memory.bytes_copy(address.path[:], transmute([]u8)directory)
+		address.path[offset] = '/'
+		offset += 1
+	}
+	if offset + len(name) >= len(address.path) do return -1
+	offset += memory.bytes_copy(address.path[offset:], transmute([]u8)name)
+	descriptor := i32(linux.socket_open(linux.AF_UNIX, linux.SOCK_STREAM | linux.SOCK_CLOEXEC, 0))
+	if descriptor < 0 do return -1
+	if linux.socket_connect(descriptor, &address, u32(offset + 3)) < 0 {
+		_ = linux.file_close(descriptor)
+		return -1
+	}
+	return descriptor
+}
+
+@(private)
+Stream :: struct {
+	socket: i32,
+	input: [16384]u32,
+	start, end: int,
+	descriptors: [32]i32,
+	count: int,
+	next_id: u32,
+	free_ids: [64]u32,
+	free_count: int,
+}
+
+@(private)
+allocate_id :: proc(stream: ^Stream) -> u32 {
+	if stream.free_count > 0 {
+		stream.free_count -= 1
+		return stream.free_ids[stream.free_count]
+	}
+	stream.next_id += 1
+	return stream.next_id
+}
+
+// SCM_RIGHTS travels with bytes, not necessarily with the start of its event.
+@(private)
+take_descriptor :: proc(stream: ^Stream) -> i32 {
+	if stream.count == 0 do return -1
+	result := stream.descriptors[0]
+	stream.count -= 1
+	for index in 0..<stream.count do stream.descriptors[index] = stream.descriptors[index + 1]
+	return result
+}
+
+@(private)
+receive :: proc(stream: ^Stream) -> bool {
+	bytes := ([^]u8)(&stream.input[0])[:size_of(stream.input)]
+	if stream.start != 0 {
+		stream.end = memory.bytes_copy(bytes, bytes[stream.start:stream.end])
+		stream.start = 0
+	}
+	vector := bytes[stream.end:]
+	rights: Rights
+	message := Message{vectors = &vector, vector_count = 1, control = &rights, control_length = size_of(Rights)}
+	count := linux.socket_receive_message(stream.socket, &message, linux.MSG_CMSG_CLOEXEC | linux.MSG_DONTWAIT)
+	if count == linux.EINTR || count == linux.EAGAIN do return true
+	if count <= 0 do return false
+	stream.end += int(count)
+	if message.control_length != 0 {
+		if rights.level != linux.SOL_SOCKET || rights.kind != 1 || rights.length < 16 || rights.length > size_of(Rights) do return false
+		overflow := false
+		for index in 0..<(int(rights.length) - 16) / 4 {
+			if stream.count == len(stream.descriptors) {
+				_ = linux.file_close(rights.descriptors[index])
+				overflow = true
+			} else {
+				stream.descriptors[stream.count] = rights.descriptors[index]
+				stream.count += 1
+			}
+		}
+		if overflow do return false
+	}
+	return message.flags & linux.MSG_CTRUNC == 0
+}
+
+@(private)
+packet :: proc(stream: ^Stream) -> (words: []u32, valid: bool) {
+	available := stream.end - stream.start
+	if available < 8 do return nil, true
+	first := stream.start / 4
+	length := int(stream.input[first + 1] >> 16)
+	if length < 8 || length % 4 != 0 do return nil, false
+	if length > available do return nil, true
+	stream.start += length
+	return stream.input[first:stream.start / 4], true
+}
+
+// Wayland words use the host byte order. The string length includes its NUL.
+@(private)
+request :: proc(stream: ^Stream, object, opcode: u32, arguments: []u32 = nil, descriptor: i32 = -1, text: string = "", after: []u32 = nil) -> bool {
+	words: [1024]u32
+	length := 2 + len(arguments)
+	words[0] = object
+	for value, index in arguments do words[2 + index] = value
+	bytes := ([^]u8)(&words[0])[:size_of(words)]
+	if len(text) > 0 {
+		if length + 1 + (len(text) + 4) / 4 + len(after) > len(words) do return false
+		words[length] = u32(len(text) + 1)
+		length += 1
+		_ = memory.bytes_copy(bytes[length * 4:], transmute([]u8)text)
+		length += (len(text) + 4) / 4
+	}
+	for value, index in after do words[length + index] = value
+	length += len(after)
+	words[1] = opcode | (u32(length) << 18)
+	vector := bytes[:length * 4]
+	message := Message{vectors = &vector, vector_count = 1}
+	rights := Rights{length = 20, level = linux.SOL_SOCKET, kind = 1}
+	if descriptor >= 0 {
+		rights.descriptors[0] = descriptor
+		message.control = &rights
+		message.control_length = 24
+	}
+	for len(vector) > 0 {
+		sent := linux.socket_send_message(stream.socket, &message, linux.MSG_NOSIGNAL | linux.MSG_DONTWAIT)
+		if sent == linux.EINTR do continue
+		if sent <= 0 do return false
+		message.control_length = 0
+		vector = vector[int(sent):]
+	}
+	return true
+}
+
+@(private)
+read_string :: proc(words: []u32) -> string {
+	if len(words) < 2 || words[0] == 0 || int(words[0]) > (len(words) - 1) * 4 do return ""
+	bytes := ([^]u8)(&words[1])[:int(words[0])]
+	if bytes[len(bytes) - 1] != 0 do return ""
+	return transmute(string)bytes[:len(bytes) - 1]
+}

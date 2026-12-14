@@ -60,9 +60,10 @@ formula run squares.fm
 For a minimal program, run `formula init hello`, then `formula run hello/src`. Both commands work offline.
 
 For an offline form, run `formula init my_app --template ui`, then `formula run my_app/src`.
-The standard library draws the widgets on the CPU. The window uses X11 (including Xwayland) or
-Win32. The build needs no C toolchain, window toolkit or system fonts. See the
-[interactive signal generator](examples/ui/) for menus, shortcuts and text editing.
+The standard library draws the widgets on the CPU. The window uses Wayland, X11 or Win32.
+The build needs no C toolchain, window toolkit or system fonts. Try the
+[signal generator](examples/ui/), [palette inspector](examples/inspector/main.fm) or
+[shared frame viewer](examples/frame_viewer/).
 
 For a window with Trame, run:
 
@@ -93,7 +94,7 @@ Run `formula vendor check` to verify the local copies against `lexicon.lex` and 
 
 <!-- formulatool readme -->
 
-The [standard library](https://formula.modus.systems/ref/) contains **127 modules**.
+The [standard library](https://formula.modus.systems/ref/) contains **128 modules**.
 
 On 2026-12-12, Formula 0.16.0 (`9262229`) used **1.052×** the user CPU cycles of C across **32 programs**.
 This is the geometric mean of the per-program ratios, using the best of 5 runs on Intel(R) Xeon(R) E-2388G CPU @ 3.20GHz with clang version 18.1.8.

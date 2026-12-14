@@ -29,6 +29,13 @@ The encoder reuses a converted pixel through a run of identical colors. It can w
 word per pixel on aligned little-endian rows. An odd stride can change alignment between rows.
 Choose the store from each row's address. Both paths convert NaN channels to zero before packing.
 
+## Image blits
+
+A source describes a borrowed BGRA8 byte slice, dimensions, stride and alpha convention.
+Validate storage before writes. Scale by nearest-neighbor sampling in the original destination
+rectangle, then clip to the target. A clipped viewport must not stretch the visible portion.
+The caller keeps source and destination storage separate.
+
 ## Coverage masks
 
 The renderer accepts a row-major 8-bit coverage mask and a straight color. Multiply premultiplied

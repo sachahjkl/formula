@@ -26,6 +26,33 @@ focus moves into the panel. The outline communicates selection independently of 
 The CPU renderer clips each control. Avoid system calls, font loading and allocation in widgets.
 
 The source tree must suffice to build a desktop tool. Dynamic loading of a toolkit breaks that
-contract just as linking one does. The optional window adapter uses the X11 wire protocol over
-a local socket or Win32 system calls. The visualiser and the window adapter share X11 transport.
+contract just as linking one does. The optional window adapter uses native Wayland, X11 or
+Win32. Display protocols belong under `std:windowing`, independent of system call bindings.
+Prefer a configured Wayland socket. Keep an explicit backend choice for reproducible tests.
+Present only complete frames. Do not reuse a shared Wayland buffer before its release.
+The visualiser and the window adapter share X11 transport.
 Keep the adapter outside the widget module so another host can supply its own event loop.
+
+## Input and composition
+
+The host sets one modifier bit set per input. Match a shortcut by exact equality so that
+Ctrl+Shift+S cannot also trigger Ctrl+S. Key repeat belongs to editing and navigation, not commands.
+An idle window waits for events. A caller can request a periodic tick to display external frames.
+Keep controls in logical coordinates when presentation uses an integral scale.
+
+Rows, columns and grids distribute integer remainders without gaps. Resizable splits use pointer
+capture. A scroll viewport clips painting and hit testing together. Large lists draw only visible
+rows. A modal dialog or context menu owns input until dismissed and restores focus. A tooltip
+never takes focus. Keep these surfaces in the same frame rather than opening OS windows.
+
+Tables, trees and folding sections borrow the caller's data and expansion state. Numeric controls
+and color pickers report changes like sliders. A multiline editor uses the same grapheme and
+selection rules as a field. Bound undo storage explicitly and invalidate redo on a new edit.
+Use caller-prepared glyph caches for text outside the built-in Latin tables.
+
+## Other applications
+
+A panel can show a borrowed BGRA image without knowing where it came from. A cooperating
+producer can publish frames in shared memory. The consumer must own a complete frame while
+drawing it. Never read an in-progress frame or wait for the producer on the UI thread.
+This is not access to arbitrary windows. Native window capture needs a separate source.

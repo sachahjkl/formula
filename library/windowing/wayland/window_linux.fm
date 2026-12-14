@@ -1,0 +1,155 @@
+#module wayland
+
+#import "std:memory"
+#import "std:sys/linux"
+
+Event_Kind :: enum {
+	None, Configure, Release, Close, Move, Button, Axis, Key, Blur, Paste,
+}
+
+Event :: struct {
+	kind: Event_Kind,
+	x, y, wheel: int,
+	time, button, symbol, modifiers: u32,
+	pressed, repeated: bool,
+	text: string,
+}
+
+Window :: struct {
+	title: string,
+	mapping: Keymap,
+	clipboard: Clipboard,
+	stream: Stream,
+	compositor, shell, shared_memory, seat, seat_version: u32,
+	surface, shell_surface, toplevel, viewporter, viewport: u32,
+	cursor_manager, cursor, pointer, keyboard: u32,
+	width, height, pending_width, pending_height, destination_width, destination_height: int,
+	storage: []u8,
+	buffers: [2]u32,
+	busy: [2]bool,
+	configured, focused: bool,
+	x, y: int,
+	serial, modifiers, group: u32,
+	repeat_delay, repeat_interval, repeat_at: int,
+	repeat_code: u32,
+}
+
+@(private)
+bind :: proc(window: ^Window, name, version: u32, interface_name: string, object: ^u32) -> bool {
+	if object^ != 0 do return true
+	object^ = allocate_id(&window.stream)
+	return request(&window.stream, 2, 0, {name}, -1, interface_name, {version, object^})
+}
+
+@(private)
+global :: proc(window: ^Window, arguments: []u32) -> bool {
+	if len(arguments) < 4 do return false
+	name := arguments[0]
+	interface_name := read_string(arguments[1:])
+	version := arguments[len(arguments) - 1]
+	switch interface_name {
+	case "wl_compositor": return bind(window, name, 1, interface_name, &window.compositor)
+	case "wl_shm": return bind(window, name, 1, interface_name, &window.shared_memory)
+	case "wl_data_device_manager": return bind(window, name, 1, interface_name, &window.clipboard.manager)
+	case "xdg_wm_base": return bind(window, name, 1, interface_name, &window.shell)
+	case "wp_viewporter": return bind(window, name, 1, interface_name, &window.viewporter)
+	case "wp_cursor_shape_manager_v1": return bind(window, name, 1, interface_name, &window.cursor_manager)
+	case "wl_seat":
+		if window.seat != 0 do return true
+		window.seat_version = 4 if version >= 4 else version
+		return bind(window, name, window.seat_version, interface_name, &window.seat)
+	}
+	return true
+}
+
+@(private)
+create_buffers :: proc(window: ^Window) -> bool {
+	stream := &window.stream
+	size := window.width * window.height * 4
+	descriptor, error := linux.memfd_create("formula", {.CLOEXEC})
+	if error != .NONE do return false
+	defer _ = linux.file_close(descriptor)
+	if linux.file_truncate(descriptor, i64(size * 2)) != 0 do return false
+	address := linux.memory_map_raw(nil, uint(size * 2), linux.PROT_READ | linux.PROT_WRITE, linux.MAP_SHARED, descriptor, 0)
+	if address < 0 do return false
+	window.storage = ([^]u8)(uintptr(address))[:size * 2]
+	pool := allocate_id(stream)
+	if !request(stream, window.shared_memory, 0, {pool, u32(size * 2)}, descriptor) do return false
+	for index in 0..<2 {
+		buffer := allocate_id(stream)
+		window.buffers[index] = buffer
+		// XRGB8888 ignores the alpha channel of the BGRA image.
+		if !request(stream, pool, 0, {buffer, u32(index * size), u32(window.width), u32(window.height), u32(window.width * 4), 1}) do return false
+	}
+	return request(stream, pool, 1)
+}
+
+@(private)
+create_surface :: proc(window: ^Window, title: string) -> bool {
+	if window.compositor == 0 || window.shell == 0 || window.shared_memory == 0 do return false
+	stream := &window.stream
+	window.surface = allocate_id(stream)
+	if !request(stream, window.compositor, 0, {window.surface}) do return false
+	window.shell_surface = allocate_id(stream)
+	if !request(stream, window.shell, 2, {window.shell_surface, window.surface}) do return false
+	window.toplevel = allocate_id(stream)
+	if !request(stream, window.shell_surface, 1, {window.toplevel}) do return false
+	if window.clipboard.manager != 0 && window.seat != 0 {
+		window.clipboard.device = allocate_id(stream)
+		if !request(stream, window.clipboard.manager, 1, {window.clipboard.device, window.seat}) do return false
+	}
+	if len(title) > 0 && !request(stream, window.toplevel, 2, nil, -1, title) do return false
+	if window.viewporter != 0 {
+		window.viewport = allocate_id(stream)
+		if !request(stream, window.viewporter, 1, {window.viewport, window.surface}) do return false
+	} else {
+		size := [2]u32{u32(window.width), u32(window.height)}
+		if !request(stream, window.toplevel, 7, size[:]) || !request(stream, window.toplevel, 8, size[:]) do return false
+	}
+	// The initial commit must have no buffer until xdg_surface.configure.
+	return create_buffers(window) && request(stream, window.surface, 6)
+}
+
+// Start registry discovery. Call close after a successful open.
+open :: proc(window: ^Window, title: string, width, height: int) -> bool {
+	if width <= 0 || height <= 0 || width > 8192 || height > 8192 do return false
+	socket := connect()
+	if socket < 0 do return false
+	window^ = Window{width = width, height = height, destination_width = width, destination_height = height}
+	window.stream.socket = socket
+	window.title = title
+	window.clipboard.input = -1
+	window.clipboard.output = -1
+	window.stream.next_id = 3
+	if !request(&window.stream, 1, 1, {2}) || !request(&window.stream, 1, 0, {3}) {
+		close(window)
+		return false
+	}
+	return true
+}
+
+close :: proc(window: ^Window) {
+	stop_transfer(&window.clipboard.input)
+	stop_transfer(&window.clipboard.output)
+	stream := &window.stream
+	_ = linux.file_close(stream.socket)
+	for stream.count > 0 do _ = linux.file_close(take_descriptor(stream))
+	if len(window.storage) > 0 do _ = linux.memory_free(window.storage)
+}
+
+can_present :: proc(window: ^Window) -> bool {
+	return window.configured && (!window.busy[0] || !window.busy[1])
+}
+
+// Copy a complete image into a buffer that the compositor has released.
+present :: proc(window: ^Window, pixels: []u32) -> bool {
+	if !can_present(window) || len(pixels) != window.width * window.height do return false
+	index := 1 if window.busy[0] else 0
+	size := len(pixels) * 4
+	_ = memory.bytes_copy(window.storage[index * size:], ([^]u8)(raw_data(pixels))[:size])
+	window.busy[index] = true
+	stream := &window.stream
+	return request(stream, window.surface, 1, {window.buffers[index], 0, 0}) &&
+		request(stream, window.surface, 2, {0, 0, u32(window.destination_width), u32(window.destination_height)}) &&
+		request(stream, window.surface, 6)
+}

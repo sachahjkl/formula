@@ -21,7 +21,8 @@ The `std:` collection (`library/`) gives Formula programs a self-contained, deep
   - `ui/`: [immediate controls](ui.md) and the optional `window` host
   - `arch/`: `amd64` (the encoder of machine code and the assembler of `#asm`, which the compiler uses)
   - `binary/`: `elf`, `elf_wrapper`, `gpt`, `pe`, `module_image`
-  - `sys/`: `abi`, `c`, `dynlib`, `linux`, `modus`, `posix`, `windows`, `x11`
+  - `sys/`: `abi`, `c`, `dynlib`, `linux`, `modus`, `posix`, `windows`
+  - `windowing/`: display protocols, including `x11` and `wayland`
   - `term/`: core (`term`, host), `style`, `widgets`, `screen`
   - `text/`: `glob`, `output`, `strconv`, `unicode`, `utf8`, `utf16`
   - `lang/`: `lexer`, `parser`, `build_tags` (the tags of a file name and the `#+build` lines, which the compiler and its tools share)
