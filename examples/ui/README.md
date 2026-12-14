@@ -11,6 +11,21 @@ The program compiles offline. The executable contains the glyphs it uses.
 - Use Ctrl+Tab to switch between the signal and the type specimen. F1 and F2 select them directly.
 - Use Ctrl+R to restore the signal. Use Ctrl+Q to quit. Escape closes an open menu first.
 
+## Choose a render driver
+
+The window system and the render driver are separate choices. Software is the default.
+On Linux, import `std:render/vulkan` and pass `driver = vulkan.driver()` to `window.run`.
+On Windows, import `std:render/d3d12` and pass `driver = d3d12.driver()`.
+An unavailable driver makes `window.run` return false. Modal windows use the same driver.
+
+At scale 1, Vulkan presents directly to X11 through XCB. Direct3D 12 presents to Win32 through DXGI.
+Wayland and scaled windows read the frame back before presentation.
+Linux builds with Vulkan need `ld` and the glibc startup objects. Software builds need neither.
+
+Run `formula run tests/gpu` to compare three frames with software on a machine with a compatible driver.
+Build `tests/gpu` and pass `inspector` to the executable to open the palette inspector with that driver.
+The shaders ship precompiled. To rebuild them, run `./build/formulatool shaders <shokado-prefix>`.
+
 ## Start a smaller program
 
 Run `formula init my_app --template ui`. Run `formula run my_app/src`.
@@ -122,4 +137,6 @@ Call your controls, then `ui.end(&state)`. Read `state.clipboard` before the nex
 Pass committed UTF-8 as `.Text` and clipboard input as `.Paste`.
 
 To paint, call `ui.begin(&state, &renderer)`, draw the controls and call `ui.end(&state)`.
-The renderer borrows your `[4]f32` pixels. Use `render.write_bgra8` for presentation.
+For software, lend the renderer your `[4]f32` pixels. For a device, pass both `driver` and
+`backend = driver.backend` to `render.init`. Call `render.destroy` after the last frame.
+Use `render.write_bgra8` for readback or `render.attach` and `render.present` for native presentation.

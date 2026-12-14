@@ -1,8 +1,24 @@
 # Offscreen rendering
 
 The first comparison with Trame isolates its software rasterizer from scheduling, window ownership,
-and graphics drivers. Software is a backend in its own right. Selecting Vulkan or D3D12 must report
-an unsupported backend until each has a working implementation. Never substitute a different backend.
+and graphics drivers. Software is a backend in its own right. Reject a missing or mismatched driver. Never
+substitute a different backend for an explicit choice.
+
+## Device boundary
+
+Follow Trame's split between the frame and the driver. Import drivers explicitly so a
+software program needs neither a loader nor a GPU SDK. Select the driver once per renderer.
+Keep the software rasterizer immediate: it needs no command copy and callers can inspect pixels.
+GPU draws append clipped quads in painter order. Copy borrowed masks and images before
+returning to the caller. A clear starts a new frame and discards earlier commands.
+Accumulate allocation failures and report them at submission, never submit a partial frame.
+
+One Bento source produces the Vulkan SPIR-V and Direct3D 12 DXIL entry points offline.
+Submit a single ordered draw with six vertices per quad, no vertex buffer, one packed
+storage buffer and premultiplied source-over blending. Keep resources until completion.
+Use BGRA8 for readback, not the software float frame. Native presentation can bypass
+readback when the host and driver share a surface. Test clipping, alpha, gradients,
+images and masks against the same software scene with a byte tolerance for target rounding.
 
 ## The first frame
 

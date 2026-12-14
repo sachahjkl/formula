@@ -1,6 +1,6 @@
 #module render
 
-// Draws into caller-owned premultiplied RGBA pixels and writes BGRA8 output.
+// Draw with software or a graphics driver. Present a window or read back BGRA8 pixels.
 //
 // ```formula
 // #module example
@@ -25,12 +25,11 @@
 // }
 // ```
 
-// Rendering backend. Only Software is available.
-Backend :: enum u8 {
-	Software = 0,
-	Vulkan   = 1,
-	D3D12    = 2,
-}
+#import "std:render/device"
+
+Backend :: device.Backend
+Driver :: device.Driver
+Surface :: device.Surface
 
 // Result of initializing a renderer.
 Error :: enum u8 {
@@ -38,21 +37,25 @@ Error :: enum u8 {
 	Unsupported_Backend = 1,
 	Invalid_Dimensions  = 2,
 	Buffer_Too_Small    = 3,
+	Device_Unavailable  = 4,
+	Out_Of_Memory       = 5,
 }
 
-// Backend, frame dimensions in pixels, and row-major premultiplied RGBA storage.
+// Supply pixels for software or a matching driver for Vulkan or Direct3D 12.
 Config :: struct {
 	backend: Backend,
 	width:   int,
 	height:  int,
 	pixels:  [][4]f32,
+	driver: Driver,
 }
 
-// A frame that borrows storage from the caller. Create it with `init`.
+// A renderer borrows software pixels or owns a device. Release it with `destroy`.
 Renderer :: struct {
 	width:  int,
 	height: int,
 	pixels: [][4]f32,
+	commands: ^Commands,
 }
 
 // Half-open bounds in pixels, measured from the top left of the frame.
@@ -66,9 +69,10 @@ Rect :: struct {
 // Borrows the visible pixels without changing their values.
 // Keep the pixel storage alive and synchronize access to it.
 // Clear the frame before drawing unless it already holds valid premultiplied RGBA.
-init :: proc "contextless" (config: Config) -> (Renderer, Error) {
-	if config.backend != .Software do return Renderer{}, .Unsupported_Backend
+init :: proc(config: Config, allocator: Allocator = context.allocator) -> (Renderer, Error) {
+	if config.driver.backend != config.backend do return {}, .Unsupported_Backend
 	if config.width <= 0 || config.height <= 0 do return Renderer{}, .Invalid_Dimensions
+	if config.backend != .Software do return open_device(config, allocator)
 	if config.width > len(config.pixels) / config.height do return Renderer{}, .Buffer_Too_Small
 	pixel_count := config.width * config.height
 	return Renderer{width = config.width, height = config.height, pixels = config.pixels[:pixel_count]}, .None
@@ -77,13 +81,17 @@ init :: proc "contextless" (config: Config) -> (Renderer, Error) {
 // Replaces all visible pixels with `color`, a straight RGBA color in sRGB values.
 clear :: proc "contextless" (renderer: ^Renderer, color: [4]f32) {
 	pixel := premultiply(color)
+	if renderer.commands != nil {
+		reset_commands(renderer.commands, pixel)
+		return
+	}
 	for index in 0 ..< len(renderer.pixels) {
 		renderer.pixels[index] = pixel
 	}
 }
 
 // Composites a straight RGBA color in sRGB values over the clipped rectangle.
-fill_rectangle :: proc "contextless" (renderer: ^Renderer, rectangle: Rect, color: [4]f32) {
+fill_rectangle :: proc(renderer: ^Renderer, rectangle: Rect, color: [4]f32) {
 	left := max(rectangle.left, 0)
 	top := max(rectangle.top, 0)
 	right := min(rectangle.right, renderer.width)
@@ -92,6 +100,10 @@ fill_rectangle :: proc "contextless" (renderer: ^Renderer, rectangle: Rect, colo
 
 	source := premultiply(color)
 	if source[3] == 0 do return
+	if renderer.commands != nil {
+		_ = record(renderer.commands, .Solid, {left, top, right, bottom}, rectangle, source)
+		return
+	}
 	if source[3] == 1 {
 		for row in top ..< bottom {
 			start := row * renderer.width
@@ -116,7 +128,7 @@ fill_rectangle :: proc "contextless" (renderer: ^Renderer, rectangle: Rect, colo
 // Composites a straight RGBA color through the row-major 8-bit coverage mask at `bounds`.
 // `clip` limits writes without changing the mask origin. Extra mask bytes are ignored.
 // Returns false before writing if the bounds or storage are invalid.
-draw_mask :: proc "contextless" (renderer: ^Renderer, bounds: Rect, clip: Rect, mask: []u8, color: [4]f32) -> bool {
+draw_mask :: proc(renderer: ^Renderer, bounds: Rect, clip: Rect, mask: []u8, color: [4]f32) -> bool {
 	mask_width := i128(bounds.right) - i128(bounds.left)
 	mask_height := i128(bounds.bottom) - i128(bounds.top)
 	if mask_width <= 0 || mask_height <= 0 || mask_height > i128(len(mask)) do return false
@@ -127,6 +139,10 @@ draw_mask :: proc "contextless" (renderer: ^Renderer, bounds: Rect, clip: Rect, 
 	right := min(min(bounds.right, clip.right), renderer.width)
 	bottom := min(min(bounds.bottom, clip.bottom), renderer.height)
 	if left >= right || top >= bottom do return true
+	if renderer.commands != nil {
+		return record(renderer.commands, .Mask, {left, top, right, bottom}, bounds, premultiply(color),
+		              bytes = mask[:int(mask_width * mask_height)], width = int(mask_width), height = int(mask_height))
+	}
 	if renderer.width > len(renderer.pixels) / renderer.height do return false
 
 	source := premultiply(color)
@@ -152,15 +168,16 @@ draw_mask :: proc "contextless" (renderer: ^Renderer, bounds: Rect, clip: Rect, 
 // Writes premultiplied BGRA8 to separate storage. Use a zero stride for tight packing.
 // Returns false before writing if the dimensions, pixel count, stride, or output length are invalid.
 // Row padding and spare output bytes keep their values.
-write_bgra8 :: proc "contextless" (renderer: ^Renderer, output: []u8, stride_bytes: int = 0) -> bool {
+write_bgra8 :: proc(renderer: ^Renderer, output: []u8, stride_bytes: int = 0) -> bool {
 	if renderer.width <= 0 || renderer.height <= 0 do return false
-	if renderer.width > len(renderer.pixels) / renderer.height do return false
 	if renderer.width > len(output) / 4 do return false
 	row_bytes := renderer.width * 4
 	stride := stride_bytes
 	if stride == 0 do stride = row_bytes
 	if stride < row_bytes do return false
 	if renderer.height - 1 > (len(output) - row_bytes) / stride do return false
+	if renderer.commands != nil do return submit(renderer, output, stride)
+	if renderer.width > len(renderer.pixels) / renderer.height do return false
 
 	native_one := u32(1)
 	little_endian := (^u8)(&native_one)^ == 1
