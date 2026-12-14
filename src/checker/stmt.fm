@@ -491,6 +491,7 @@ Comptime_For_Binding :: struct {
 	kind:       Comptime_For_Kind,
 	owner_type: Type_Id,
 	member_idx: u32,
+	collection_position: u32, // One-based: a filter can return the same member twice.
 	depth:      u32,
 }
 
@@ -1593,9 +1594,47 @@ comptime_for_descriptor :: proc(bc: ^Body_Checker, node: u32) -> (argument: u32,
 	member := node_tok_text(p, bc.file_index, selector.token)
 	if member != "fields" && member != "variants" do return 0, false
 	call := nodes[selector.a]
-	if call.kind != .Expr_Call || nodes[call.a].kind != .Expr_Ident || node_tok_text(p, bc.file_index, nodes[call.a].token) != "type_info" do return 0, false
+	if call.kind != .Expr_Call || nodes[call.a].kind != .Expr_Ident || p.prelude_module == 0 do return 0, false
+	callee := p.files[bc.file_index].node_symbols[call.a]
+	if callee == 0 || callee != lookup_module_symbol(p, p.prelude_module, "type_info") do return 0, false
 	if call.b == parser.NO_NODE || nodes[call.b].next != parser.NO_NODE do return 0, false
 	return call.b, member == "variants"
+}
+
+// A filter can edit a copy. Only its owner and index identify a member.
+comptime_for_member :: proc(p: ^Program, element: Comptime_Value, binding: ^Comptime_For_Binding) -> bool {
+	owner, has_owner := constant_object_field(p, element, 7)
+	index, has_index := constant_object_field(p, element, 3)
+	if !has_owner || owner.kind != .Int || owner.type_id != TYPE_TYPEID || owner.int_val <= 0 || owner.int_val >= i64(p.type_count) do return false
+	if !has_index || index.kind != .Int || index.type_id != TYPE_INT || index.int_val < 0 do return false
+	identity := Type_Id(owner.int_val)
+	base := type_unwrap_distinct(p, identity)
+	ensure_type_layout(p, base)
+	layout := &p.types[base]
+	if !layout.layout_done || index.int_val >= i64(layout.field_count) do return false
+	#partial switch layout.kind {
+	case .Struct, .Bit_Field: binding.kind = .Struct_Field
+	case .Enum: binding.kind = .Enum_Variant
+	case .Union: binding.kind = .Union_Variant
+	case: return false
+	}
+	binding.owner_type = identity
+	binding.collection_position = binding.member_idx + 1
+	binding.member_idx = u32(index.int_val)
+	return true
+}
+
+comptime_for_member_notes :: proc(p: ^Program, binding: Comptime_For_Binding) {
+	base := type_unwrap_distinct(p, binding.owner_type)
+	if !p.types[binding.owner_type].notes_evaluated do ensure_type_notes(p, binding.owner_type, nil)
+	if !p.types[base].notes_evaluated do ensure_type_notes(p, base, nil)
+	if p.types[base].kind != .Bit_Field do return
+	field := &p.fields[p.types[base].first_field + binding.member_idx]
+	if field.notes_evaluated do return
+	field.notes_evaluated = true
+	if field.note_list != parser.NO_NODE {
+		field.first_note, field.note_count = eval_note_list(p, field.note_file, field.note_list, nil)
+	}
 }
 
 comptime_for_constant :: proc(bc: ^Body_Checker, token: u32, name: string, value: Comptime_Value) {
@@ -3375,8 +3414,16 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			return
 		}
 		target_tid := TYPE_INVALID
-		argument, is_variants := comptime_for_descriptor(bc, n.b)
-		if n.d != 0 do is_variants = (n.flags & parser.NODE_FLAG_CT_FOR_VARIANTS) != 0
+		argument := parser.NO_NODE
+		is_variants := (n.flags & parser.NODE_FLAG_CT_FOR_VARIANTS) != 0
+		is_run := f.ast.nodes[n.b].kind == .Expr_Run
+		expression := f.ast.nodes[n.b].a if is_run else n.b
+		collection_type := TYPE_INVALID
+		if n.d == 0 {
+			collection_type = check_expr(bc, expression, TYPE_INVALID)
+			if collection_type == TYPE_INVALID do return
+			if !is_run do argument, is_variants = comptime_for_descriptor(bc, n.b)
+		}
 		if n.d != 0 && bc.comptime_for_count > 0 && n.b != parser.NO_NODE {
 			tn := f.ast.nodes[n.b]
 			if tn.kind == .Type_Named && tn.a != 0 && tn.b == parser.NO_NODE && node_tok_text(p, bc.file_index, tn.token) == "type" {
@@ -3395,7 +3442,6 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			target_tid = resolve_type_node(p, bc.file_index, n.b)
 		}
 		if argument != parser.NO_NODE {
-			if check_expr(bc, argument, TYPE_TYPEID) == TYPE_INVALID do return
 			target_tid = extract_typeid_from_expr(p, bc.file_index, argument)
 			if target_tid == TYPE_INVALID {
 				program_error(p, bc.file_index, error_place_node(argument), "#for requires a constant type for type_info")
@@ -3405,12 +3451,8 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 		collection: Comptime_Value
 		bkind := Comptime_For_Kind.Struct_Field
 		count := u32(0)
+		descriptor_elements := false
 		if n.d == 0 && argument == parser.NO_NODE {
-			source := f.ast.nodes[n.b]
-			is_run := source.kind == .Expr_Run
-			expression := source.a if is_run else n.b
-			collection_type := check_expr(bc, expression, TYPE_INVALID)
-			if collection_type == TYPE_INVALID do return
 			errors_before := p.error_count
 			constant, _, ok := eval_comptime_run(p, bc.file_index, expression, collection_type, bc, !is_run)
 			if !ok {
@@ -3428,27 +3470,12 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 				return
 			}
 			count = u32(length)
+			element_type := p.types[type_unwrap_distinct(p, target_tid)].element_type
+			descriptor_elements = element_type != TYPE_INVALID && element_type == prelude_type_lookup(p, "Field_Info")
 		} else {
 			if target_tid == TYPE_INVALID do return
 			ut := type_unwrap_distinct(p, target_tid)
 			ensure_type_layout(p, ut)
-			ensure_type_notes(p, target_tid, nil)
-			if ut != target_tid do ensure_type_notes(p, ut, nil)
-			if p.types[ut].kind == .Bit_Field {
-				ff := p.types[ut].first_field
-				fc := p.types[ut].field_count
-				for i in u32(0) ..< fc {
-					fld := &p.fields[ff + i]
-					if !fld.notes_evaluated {
-						fld.notes_evaluated = true
-						if fld.note_list != parser.NO_NODE {
-							first, ncount := eval_note_list(p, fld.note_file, fld.note_list, nil)
-							fld.first_note = first
-							fld.note_count = ncount
-						}
-					}
-				}
-			}
 			count = p.types[ut].field_count
 			if !is_variants {
 				if p.types[ut].kind != .Struct && p.types[ut].kind != .Bit_Field {
@@ -3553,25 +3580,31 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 		saved_fi := bc.file_index
 		bc.file_index = gen_fi
 		for i in u32(0) ..< count {
-			body_push_scope(bc)
-			bc.comptime_for_binds[bc.comptime_for_count] = Comptime_For_Binding{
+			binding := Comptime_For_Binding{
 				name       = val_name,
 				kind       = bkind,
 				owner_type = target_tid,
 				member_idx = i,
-				depth      = bc.scope_depth,
+				depth      = bc.scope_depth + 1,
 			}
-			bc.comptime_for_count += 1
+			element: Comptime_Value
 			if bkind == .Element {
-				element, ok := constant_object_index(p, collection, u64(i))
+				ok := false
+				element, ok = constant_object_index(p, collection, u64(i))
 				if !ok || element.kind == .Invalid {
 					program_error(p, bc.file_index, n.token, "#for cannot read this constant element")
-					bc.comptime_for_count -= 1
-					body_pop_scope(bc)
 					break
 				}
-				comptime_for_constant(bc, n.token, val_name, element)
+				if descriptor_elements && !comptime_for_member(p, element, &binding) {
+					program_error(p, bc.file_index, n.token, "#for received a Field_Info with an invalid owner or index")
+					break
+				}
 			}
+			if binding.kind != .Element do comptime_for_member_notes(p, binding)
+			body_push_scope(bc)
+			bc.comptime_for_binds[bc.comptime_for_count] = binding
+			bc.comptime_for_count += 1
+			if binding.kind == .Element do comptime_for_constant(bc, n.token, val_name, element)
 			if len(idx_name) > 0 {
 				comptime_for_constant(bc, n.token, idx_name, Comptime_Value{kind = .Int, type_id = TYPE_INT, int_val = i64(i)})
 			}

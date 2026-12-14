@@ -120,7 +120,10 @@ Imports bind directories or collections:
 - `x: T` declares a zero-initialized mutable variable of type `T`.
 - Primitive types: `bool`, `u8`, `u16`, `u32`, `u64`, `u128`, `i8`, `i16`, `i32`, `i64`, `i128`, `int`, `uint`, `uintptr`, `f32`, `f64`, `string`, `cstring`, `rawptr`, `typeid`, `any`.
 - SIMD vectors: `#simd[N]T` (16-byte SSE2 vectors such as `#simd[4]u32`, `#simd[4]f32`, `#simd[2]f64`).
-- Arrays and slices: fixed `[N]T`, length-inferred `[?]T{...}`, enumerated `[Enum]T`, slice `[]T`, slicing `a[lo:hi]`.
+- Arrays and slices: fixed `[N]T`, inferred length `int.[10, 20, 30]`, enumerated `[Enum]T`, slice `[]T`, slicing `a[lo:hi]`.
+- In `for values { ... }`, use `it` for the element and `it_index` for the index. Use explicit names for nested loops.
+- Use `type_info(T).fields` and `type_info(T).variants` at runtime or in `#run`. Use `#for field in type_info(T).fields` for typed access with `value.(field)`.
+- Preview syntax changes with `formula migrate src`. Apply them with `formula migrate --apply src`. Verify with `formula migrate --check src`.
 - Pointers: single pointer `^T`, multi-pointer `[^]T` (supports `p[i]`), `^volatile T`, `[^]volatile T` (stripping `volatile` requires an explicit cast).
 - Systems constructs: `Atomic(T)` prelude record, saturating (`+|`, `-|`, `*|`) and checked (`+?`, `-?`, `*?`, returning `(T, bool)`) operators, `bit_set` `.first`/`.last`, `#secure x = {}`, endian `read`/`write` (`u16le`..`i64be`), `for #simd` loops, and inline `#asm(...)` procedures.
 - Structs, `using`, unions, enums, bit sets, distinct types:
