@@ -3,7 +3,7 @@
 Run `formula run examples/icons`. Select a symbol to see its Iconify name and a 48 px preview.
 The diamond on the tint button comes from the application.
 
-The [catalog](../../library/media/icons/icons.fm) contains 96 Google Material Symbols
+The [catalog](../../library/media/icons/icons.fm) contains 96 Google Material Symbols Filled
 from Iconify. The sources include the [attribution](../../library/media/icons/NOTICE.txt)
 and [Apache 2.0 license](../../library/media/icons/LICENSE.txt). Keep them with redistributions.
 

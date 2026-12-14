@@ -52,8 +52,8 @@ Use caller-prepared glyph caches for text outside the built-in Latin tables.
 
 ## Vector icons
 
-Keep the original filled SVG path data from Iconify in the source tree. Material Symbols uses
-a 24-unit square and quadratic curves. Share the signed-area rasterizer with TrueType so text
+Use Material Symbols Filled for legibility at 16 px. Keep the SVG paths from Iconify in the source tree.
+The paths use a 24-unit square and quadratic curves. Share the signed-area rasterizer with TrueType so text
 and symbols use the same coverage convention. A path is data, not an SVG document: do not
 interpret styles, scripts, references or external resources.
 
