@@ -87,6 +87,44 @@ Each item below includes the case that distinguishes it from a shortcut.
     emitted decision. Never infer success from a source annotation. Verify
     a vectorized loop and a scalar counterexample. Normal builds stay quiet.
 
+## Boundaries of the implementation
+
+The parser recognizes `find`, `next`, `commit` and `with` from context.
+Reserving these words breaks existing variable names. A search borrows
+an array or slice. The checker rejects temporary arrays and slice literals.
+The caller still owns the lifetime of storage behind a returned slice.
+
+An update group accepts scalar numbers and booleans up to eight bytes.
+All numeric slices share one element type and length. Scratch capacity is
+the row count times the number of slice destinations. Check it by division
+before computing byte offsets. The group stages assignments, not arbitrary
+side effects from procedures called by their expressions.
+
+`with` resolves one release procedure in the owner's module. A deferred
+release reserves the owner, so a consuming call cannot also take it.
+The checker follows local aliases and direct transitions. Indirect callees
+remain responsible for keeping borrowed pointers within scope. The first
+result carries the new state because a multi-binding associates its first
+name with the call. A task group uses one thread per submitted slot and
+joins the submitted prefix even when the next submission fails.
+
+The stack check uses amd64 frame data after instruction selection. It counts
+the return address, saved registers and outgoing arguments on each path.
+An error handler can introduce an unknown call. Assert vectorization only
+for an optimized target. The assertion counts transformed loops, not
+hand-written vector instructions or independent operations packed together.
+
+Wire fields use unsigned integers and bounded arrays. A count names an
+earlier field so the reader never needs to scan ahead. A writer checks
+the full record before publishing bytes. Migrations take a destination
+value so the caller can supply defaults without a second annotation language.
+
+Memo nodes form a fixed graph. Refresh visits the reachable subgraph and
+reuses unchanged values. Replay borrows immutable payloads and compares
+source names in order. Property generation covers integer and boolean
+fields up to 64 bits. Shrinking tries smaller magnitudes within a fixed
+attempt budget. A non-monotone predicate can have a smaller counterexample.
+
 ## Validation order
 
 Use semantic tests before profiling. Validate the self-hosted compiler,
