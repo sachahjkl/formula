@@ -20,7 +20,8 @@ An unavailable driver makes `window.run` return false. Modal windows use the sam
 
 At scale 1, Vulkan presents directly to X11 through XCB. Direct3D 12 presents to Win32 through DXGI.
 Wayland and scaled windows read the frame back before presentation.
-Linux builds with Vulkan need `ld` and the glibc startup objects. Software builds need neither.
+On Linux, Formula writes the dynamic executable directly. The Nix package supplies
+the Vulkan loader and XCB. The system supplies the graphics driver.
 
 Run `formula run tests/gpu` to compare three frames with software on a machine with a compatible driver.
 Build `tests/gpu` and pass `inspector` to the executable to open the palette inspector with that driver.

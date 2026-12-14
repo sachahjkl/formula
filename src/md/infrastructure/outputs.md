@@ -19,24 +19,23 @@ The compiler gives facts: the image of the program (its bytes, rebases, referenc
 
 ## Native Linux programs with system imports
 
-The static ELF startup owns its context and has no C runtime. An unpatched foreign stub ends in
-`int3`: a successful file write does not prove that the program can call the system library.
-Select the link step from the foreign symbols reachable in the image. Unused declarations must
-not add a toolchain requirement. Keep the static writer for images with no such references.
+Use the static writer unless the executable reaches a foreign procedure. For native Linux
+amd64, resolve those procedures against the dynamic exports of the host system libraries.
+Reject missing symbols before writing the file. The compiler and build programs share the
+dynamic ELF writer. Neither an external linker nor C startup objects are required.
 
-For a native Linux executable with system references, pass Formula's ELF object directly to
-`ld`. Resolve the startup objects through the same library search path as libc. This keeps
-the host's multiarch layout and the Nix store paths out of the compiler. The startup code
-initializes process state such as the environment before `main`. The linker diagnoses missing
-symbols, including those from `std:sys/dynlib`. No C compiler is required.
-On a standard glibc system, specify the x86-64 interpreter because GNU ld can default to
-`/lib/ld64.so.1`. If the selected linker has a Nix interpreter configuration, let the wrapper
-select the loader paired with its libc. A Nix shell on Ubuntu also has a host libc.
-Using its loader with the shell's libc breaks their private symbol contract.
-The workspace dynamic writer expects explicit library and interpreter choices and cannot check
-the host's exports. Keep those explicit build programs independent of this host link step.
+The loader owns the thread pointer. Describe Formula's zero-filled thread block with
+`PT_TLS`. Pass the same C entry adapter as an ELF object to `__libc_start_main` so libc
+initializes the environment before initializers, `getenv` and library loads. A workspace
+with an explicit entry can still start without libc.
 
-The host libraries and linker are outside the build cache key. Do not cache their output.
+Keep the interpreter and its libc together. The package specifies both paths with
+`FORMULA_LINUX_INTERPRETER` and `FORMULA_LINUX_LIBRARY_PATH`. Local compilers can read
+the same environment variables. On NixOS, obtain the store interpreter from the ELF
+header of `/bin/sh` when neither is set. Include the configured library path in
+`DT_RUNPATH` for libraries loaded at run time, including Vulkan.
+
+The host libraries and loader are outside the build cache key. Do not cache their output.
 When the program also starts threads, require `--define THREADS_PTHREAD=true`: raw clone workers
 lack the C library's thread control block.
 

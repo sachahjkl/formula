@@ -28,6 +28,9 @@
     # The commit of the sources: `formula --version` shows it after `+`
     # (src/version/version.fm). A tree with changes gives `<hash>-dirty`.
     commit = inputs.self.shortRev or inputs.self.dirtyShortRev or "unknown";
+    linuxInterpreter = pkgs.stdenv.cc.bintools.dynamicLinker;
+    linuxLibraryPath = pkgs.lib.makeLibraryPath [pkgs.glibc pkgs.vulkan-loader pkgs.libxcb];
+    compilerOptions = "--define FORMULA_COMMIT=${commit} --define FORMULA_LINUX_INTERPRETER=${linuxInterpreter} --define FORMULA_LINUX_LIBRARY_PATH=${linuxLibraryPath}";
 
     formulaPackage = pkgs.stdenvNoCC.mkDerivation (finalAttrs: {
       pname = "formula";
@@ -40,8 +43,8 @@
         ./build/bootstrap/stages/bootstrap --threads 1 build src/driver -o build/bootstrap/stages/debug-1
         ./build/bootstrap/stages/debug-1 build src/driver -o build/bootstrap/stages/debug-2
         cmp -s build/bootstrap/stages/debug-1 build/bootstrap/stages/debug-2
-        ./build/bootstrap/stages/debug-1 build src/driver -o build/bootstrap/stages/release-1 --release --define FORMULA_COMMIT=${commit}
-        ./build/bootstrap/stages/release-1 build src/driver -o build/bootstrap/stages/release-2 --release --define FORMULA_COMMIT=${commit}
+        ./build/bootstrap/stages/debug-1 build src/driver -o build/bootstrap/stages/release-1 --release ${compilerOptions}
+        ./build/bootstrap/stages/release-1 build src/driver -o build/bootstrap/stages/release-2 --release ${compilerOptions}
         cmp -s build/bootstrap/stages/release-1 build/bootstrap/stages/release-2
         cp build/bootstrap/stages/release-1 formula
         runHook postBuild
@@ -71,6 +74,8 @@
         # The test lives in tests/, so the suite runs it and it keeps the form of the tests.
         cp ${./tests/install_smoke.fm} "$TMPDIR/install_smoke.fm"
         $out/bin/formula test "$TMPDIR/install_smoke.fm"
+        cp ${./tests/install/dynamic_linux.fm} "$TMPDIR/dynamic_linux.fm"
+        PATH=/no-tools "$out/bin/formula" run ./dynamic_linux.fm
         runHook postInstallCheck
       '';
       meta = {
@@ -103,6 +108,8 @@
       packages = preCommitCheck.enabledPackages ++ [pkgs.raylib pkgs.util-linux pkgs.wabt];
       # The native Formula source of modus for integration tests and examples.
       MODUS_SOURCE = modus;
+      FORMULA_LINUX_INTERPRETER = linuxInterpreter;
+      FORMULA_LINUX_LIBRARY_PATH = linuxLibraryPath;
       # Library directory of the raylib of nixpkgs for examples/raylib, whose
       # API vendor/raylib/raylib_api.json holds (the check raylib-api).
       RAYLIB_LIB = "${pkgs.raylib}/lib";
@@ -149,6 +156,8 @@
       # `pkgs.util-linux` gives setarch to the bench of matmul in self_tool.
       project = pkgs.runCommand "formula-project" {nativeBuildInputs = [pkgs.raylib pkgs.stdenv.cc pkgs.util-linux];} ''
         export HOME=$TMPDIR
+        export FORMULA_LINUX_INTERPRETER=${linuxInterpreter}
+        export FORMULA_LINUX_LIBRARY_PATH=${linuxLibraryPath}
         cp -r ${./.} $TMPDIR/source
         chmod -R u+w $TMPDIR/source
         cd $TMPDIR/source

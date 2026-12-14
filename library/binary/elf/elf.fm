@@ -369,8 +369,8 @@ Resolved_Library :: struct {
 	name_offset:  int,
 }
 
-// Byte offset of `.interp` inside page 0 (leaves room for up to 9 program headers).
-INTERP_OFFSET :: 0x240
+// Leave room for the TLS and stack headers before the interpreter.
+INTERP_OFFSET :: 0x300
 
 // ELF64 program header type for a loadable memory segment.
 PT_LOAD    :: 1
@@ -465,10 +465,10 @@ dynamic_entry :: proc(file: []u8, at: int, tag: int, value: int) {
 	put_u64(file, at + 8, value)
 }
 
-// Reports whether `name` matches any referenced foreign procedure in `workspace`.
-foreign_referenced :: proc(workspace: compiler.Workspace, foreign_total: int, name: string) -> bool {
-	for index in 0 ..< foreign_total {
-		if compiler.foreign_name(workspace, index) == name do return true
+// Reports whether the image references a procedure of an explicit import library.
+foreign_referenced :: proc(program: binary_image.Image, name: string) -> bool {
+	for symbol in program.foreign {
+		if symbol.name == name do return true
 	}
 	return false
 }
@@ -488,10 +488,15 @@ file_dynamic :: proc(
 	interpreter: string = "/lib64/ld-linux-x86-64.so.2",
 	rpath:       string = "$ORIGIN",
 ) -> []u8 {
-	result: []u8
 	program, program_ok := binary_image.from_workspace(workspace)
 	if !program_ok do return nil
-	main := compiler.procedure_place(workspace, entry)
+	return dynamic_executable_file(program, compiler.procedure_place(workspace, entry), libraries, interpreter, rpath, binary_image.compiler_bytes_allocator())
+}
+
+// Writes a dynamic ELF image. A C entry in the image requires libc startup.
+dynamic_executable_file :: proc(program: binary_image.Image, main: int, libraries: []Import_Library, interpreter: string, rpath: string, allocator: Allocator, location := #caller_location) -> []u8 {
+	result: []u8
+	hosted := program.entry >= 0
 	image := program.bytes
 	rebases := program.rebases
 	rodata := program.rodata_start
@@ -502,21 +507,22 @@ file_dynamic :: proc(
 	      rodata % 0x1000 == 0 && data % 0x1000 == 0 && len(image) % 0x1000 == 0 &&
 	      len(interpreter) > 0 && INTERP_OFFSET + len(interpreter) + 1 <= STUB
 
-	// Resolve active referenced shared-library imports present in `workspace`.
 	foreign_total := len(program.foreign)
-	library_capacity := len(libraries) + 1
-	import_capacity := foreign_total + 1
-	for library in libraries do import_capacity += len(library.procedures)
-	libraries_bytes := compiler.bytes_new(library_capacity * size_of(Resolved_Library))
-	imports_bytes := compiler.bytes_new(import_capacity * size_of(Resolved_Import))
-	resolved_libraries := ([^]Resolved_Library)(raw_data(libraries_bytes))[:library_capacity]
-	resolved_imports := ([^]Resolved_Import)(raw_data(imports_bytes))[:import_capacity]
+	resolved_libraries, library_error := memory.make_slice(Resolved_Library, len(libraries), allocator, location)
+	resolved_imports, import_error := memory.make_slice(Resolved_Import, foreign_total + 1, allocator, location)
+	if library_error != .None || import_error != .None do return nil
 	library_count := 0
 	import_count := 0
+	start_index := -1
 
 	for library in libraries {
 		if len(library.library_name) == 0 do ok = false
 		first := import_count
+		if hosted && start_index < 0 && library.library_name == "libc.so.6" {
+			start_index = import_count
+			resolved_imports[import_count].procedure_name = "__libc_start_main"
+			import_count += 1
+		}
 		if len(library.procedures) == 0 && len(libraries) == 1 {
 			for foreign_index in 0 ..< foreign_total {
 				procedure_name := program.foreign[foreign_index].name
@@ -535,7 +541,7 @@ file_dynamic :: proc(
 			}
 		} else {
 			for procedure_name in library.procedures {
-				if len(procedure_name) == 0 || !foreign_referenced(workspace, foreign_total, procedure_name) do continue
+				if len(procedure_name) == 0 || !foreign_referenced(program, procedure_name) do continue
 				duplicate := false
 				for existing in 0 ..< import_count {
 					if resolved_imports[existing].procedure_name == procedure_name do duplicate = true
@@ -555,7 +561,8 @@ file_dynamic :: proc(
 		}
 	}
 
-	stub := [?]u8{
+	if hosted && start_index < 0 do return nil
+	plain_start := [?]u8{
 		0x31, 0xED,                         // 00 xor ebp, ebp
 		0x48, 0x8B, 0x3C, 0x24,             // 02 mov rdi, [rsp]     (argc)
 		0x48, 0x8D, 0x74, 0x24, 0x08,       // 06 lea rsi, [rsp + 8] (argv)
@@ -567,9 +574,22 @@ file_dynamic :: proc(
 		0x0F, 0x05,                         // 25 syscall
 	}
 
-	// Layout dynamic read-only and read-write segments immediately after page 0
-	// so the Formula image (with `.data` + `.bss` tail) sits last in both file
-	// and virtual address order, letting the Linux loader map `.bss` via brk.
+	// System V gives the loader finalizer in rdx. libc takes it in r9 and calls the same main as an object.
+	libc_start := [?]u8{
+		0x31, 0xED,                         // xor ebp, ebp
+		0x49, 0x89, 0xD1,                   // mov r9, rdx
+		0x5E,                               // pop rsi (argc)
+		0x48, 0x89, 0xE2,                   // mov rdx, rsp (argv)
+		0x48, 0x83, 0xE4, 0xF0,             // and rsp, -16
+		0x50, 0x54,                         // padding, stack_end
+		0x45, 0x31, 0xC0, 0x31, 0xC9,       // no fini or init
+		0xBF, 0, 0, 0, 0,                   // mov edi, main
+		0xFF, 0x15, 0, 0, 0, 0,             // call [rip + __libc_start_main]
+		0xF4,                               // hlt
+	}
+	stub := libc_start[:] if hosted else plain_start[:]
+
+	// Keep the Formula image last so the loader can extend its data segment with zero-filled pages.
 	dynamic_ro_offset := 0x1000
 	hash_offset := dynamic_ro_offset
 	hash_size := (4 + import_count) * 4 // nbucket(1), nchain(1+N), bucket[1], chain[1+N]
@@ -617,8 +637,8 @@ file_dynamic :: proc(
 
 	// Collect non-loaded `.symtab` symbols for tooling (`readelf`, `nm`, `gdb`, `perf`).
 	maximum_symbols := 1 + len(program.procedures)
-	symbol_bytes := compiler.bytes_new(maximum_symbols * size_of(Symbol))
-	symbols := ([^]Symbol)(raw_data(symbol_bytes))[:maximum_symbols]
+	symbols, symbols_error := memory.make_slice(Symbol, maximum_symbols, allocator, location)
+	if symbols_error != .None do return nil
 	symbols[0] = Symbol{name = "_start", address = BASE + STUB, size = len(stub), section = 2}
 	symbol_count := procedure_symbols(program.procedures, image_address, symbols, 1)
 	for index in 1 ..< symbol_count do symbols[index].section = 3
@@ -635,7 +655,9 @@ file_dynamic :: proc(
 	total_size := section_headers_offset + 13 * 64
 
 	if ok {
-		result = compiler.bytes_new(total_size)
+		file, file_error := memory.make_slice(u8, total_size, allocator, location)
+		if file_error != .None do return nil
+		result = file
 
 		// Copy Formula image prefix at `image_offset` and apply fixed-address rebases.
 		copy(result[image_offset:prefix_size], image[:image_file_size])
@@ -647,11 +669,23 @@ file_dynamic :: proc(
 		// Write `.interp` string inside page 0.
 		_ = put_cstring(result, INTERP_OFFSET, interpreter)
 
-		// Write `.stub` (`_start`): argc/argv, 16-byte stack alignment, default context in r15,
-		// call `entry`, then exit_group.
-		for index in 0 ..< len(stub) do result[STUB + index] = stub[index]
-		put_u64(result, STUB + 17, image_address + context_place)
-		put_u32(result, STUB + 26, (image_address + main) - (BASE + STUB + 30))
+		copy(result[STUB:STUB + len(stub)], stub)
+		if hosted {
+			at := STUB + len(stub)
+			put_u32(result, STUB + 21, BASE + at)
+			put_u32(result, STUB + 27, got_offset + start_index * 8 - (STUB + 31))
+			code := Object_Bytes{bytes = result[at:0x1000]}
+			fixups: [2]Object_Fixup
+			count := object_start(program, at - image_offset, &code, fixups[:])
+			for fixup in fixups[:count] {
+				target := data if fixup.target == .Data else rodata
+				put_u32(result, image_offset + fixup.place, target + fixup.addend - fixup.place)
+			}
+			symbols[0].size += code.length
+		} else {
+			put_u64(result, STUB + 17, image_address + context_place)
+			put_u32(result, STUB + 26, (image_address + main) - (BASE + STUB + 30))
+		}
 
 		// Write `.hash`: nbucket = 1, nchain = 1 + import_count (all symbols are SHN_UNDEF).
 		put_u32(result, hash_offset + 0, 1)
@@ -696,7 +730,10 @@ file_dynamic :: proc(
 					break
 				}
 			}
-			if matched < 0 do continue
+			if matched < 0 {
+				if hosted do return nil
+				continue
+			}
 			declaration := program.foreign[foreign_index].place
 			if declaration < 0 || declaration + 6 > rodata {
 				ok = false
@@ -743,8 +780,9 @@ file_dynamic :: proc(
 		dynamic_entry(result, dyn_cursor, DT_NULL, 0)
 
 		// Write program headers in strictly ascending virtual address order,
-		// with `.data` + `.bss` as the final PT_LOAD segment.
-		phdr_count := 6
+		// with .data as the final PT_LOAD segment.
+		phdr_count := 7
+		if program.thread_local_size > 0 do phdr_count += 1
 		if rodata > 0 do phdr_count += 1
 		if data > rodata do phdr_count += 1
 		if data_memory_size > 0 do phdr_count += 1
@@ -772,6 +810,18 @@ file_dynamic :: proc(
 			phdr_index += 1
 		}
 		program_header(result, phdr_index, PT_DYNAMIC, 6, dynamic_offset, BASE + dynamic_offset, dynamic_size, dynamic_size, 8)
+		phdr_index += 1
+		if program.thread_local_size > 0 {
+			block := align_up(program.thread_local_size, program.thread_local_align)
+			program_header(result, phdr_index, int(PT_TLS), 4, image_offset, image_address, 0, block, program.thread_local_align)
+			phdr_index += 1
+			for reference := 0; reference + 2 < len(program.code_references); reference += 3 {
+				if program.code_references[reference + 1] != 4 do continue
+				variable := program.thread_locals[program.code_references[reference + 2]]
+				put_u32(result, image_offset + int(program.code_references[reference]), variable.place - block)
+			}
+		}
+		program_header(result, phdr_index, int(PT_GNU_STACK), 6, 0, 0, 0, 0, 16)
 		phdr_index += 1
 
 		// Write ELF64 header.
@@ -819,7 +869,7 @@ file_dynamic :: proc(
 
 		section_header(result, section_headers_offset + 0 * 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
 		section_header(result, section_headers_offset + 1 * 64, 1, 1, 2, BASE + INTERP_OFFSET, INTERP_OFFSET, len(interpreter) + 1, 0, 0, 1, 0)
-		section_header(result, section_headers_offset + 2 * 64, 9, 1, 6, BASE + STUB, STUB, len(stub), 0, 0, 16, 0)
+		section_header(result, section_headers_offset + 2 * 64, 9, 1, 6, BASE + STUB, STUB, symbols[0].size, 0, 0, 16, 0)
 		section_header(result, section_headers_offset + 3 * 64, 15, 1, 6, image_address, image_offset, rodata, 0, 0, 16, 0)
 		section_header(result, section_headers_offset + 4 * 64, 21, 5, 2, BASE + hash_offset, hash_offset, hash_size, 5, 0, 8, 4)
 		section_header(result, section_headers_offset + 5 * 64, 27, 11, 2, BASE + dynsym_offset, dynsym_offset, dynsym_size, 6, 1, 8, 24)
