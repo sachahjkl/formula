@@ -31,13 +31,17 @@ project/
 - **The folder is `vendor/`, not `modules/`.** In formula a module is the binary, and its source is a source module ([modules.md](modules.md), "The terms"). `vendor/` is the word of Go, Cargo and PHP for a committed copy.
 - **The project commits `vendor/`.** A clone builds with no network, and a review sees each changed line of an input. A project that does not commit it runs `formula vendor sync` after a clone.
 
-## Project templates (planned)
+## Project templates
 
 `formula init mon_app` creates a minimal program. Explicit `--template minimal` selects the same
 offline template. `--template trame` adds a pinned Trame release through the same operation as
 `formula vendor add trame github:sachahjkl/trame@<version>`. Both templates write `src/main.fm`,
 `lexicon.lex` and `pins.lex`. Stage the new project beside its destination and refuse to replace
 existing files. Adding Trame to an existing project never creates or replaces its entry point.
+
+With `--source <checkout>`, take the local Git HEAD through `vendor_add_local`. The project records
+the upstream and commit, never the machine's directory. This is also the release test for a Trame
+candidate before the public tag exists.
 
 The Trame release owns `templates/formula/main.fm`. Copy its bytes without evaluating a generator.
 It declares `#module main`, imports `trame:platform` and displays a pixel buffer. It needs no Nix,

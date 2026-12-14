@@ -55,6 +55,28 @@ formula run squares.fm
 | Run tests in both modes | `formula test tests/` |
 | Time each compilation phase | `formula measure src/driver --threads 1` |
 
+## Start a project
+
+For a minimal program, run `formula init hello`, then `formula run hello/src`. Both commands work offline.
+
+For a window, run:
+
+```sh
+formula init my_app --template trame
+formula run my_app/src
+```
+
+The second command opens a window. On Linux, install the system linker driver `cc` and the
+client libraries for your display server. The window needs no Nix, Rust or image codecs.
+To test one frame on a display, run `formula run my_app/src main -- --smoke`.
+
+The template copies `templates/formula/main.fm` from the pinned Trame package into `src/main.fm`.
+To use a local Git commit offline, append `--source /path/to/trame` to the initialization command.
+
+In an existing project, run `formula vendor add trame github:sachahjkl/trame@v0.412.0` from the root.
+Use `#import "trame:platform"` in your own module. The package supplies its collection paths.
+Run `formula vendor check` to verify the local copies against `lexicon.lex` and `pins.lex`.
+
 ## What the compiler does
 
 - **Memory.** Pass an allocator to a procedure or set it in the implicit context. Use slices to borrow contiguous data.

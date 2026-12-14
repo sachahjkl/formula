@@ -53,6 +53,8 @@ Subcommands:
 
 | Command | Action |
 |---|---|
+| `formula init <folder> [--template minimal\|trame]` | Create an offline minimal project or a window with a pinned copy of Trame. Use `--source <checkout>` with Trame to read the local Git commit. |
+| `formula vendor add <name> <source>` | Add a dependency and record the source and tree hash. Run `formula vendor check` to validate the project. |
 | `formula check <root>` | Parse and typecheck a `.fm` file or module directory without emitting output. |
 | `formula run <file> [proc] [args...]` | Compile and execute `proc` (`main` by default). |
 | `formula build <root> [-o <path>] [--target ...]` | Compile an executable or Modus `.module`, or run a `build.fm` build program with top-level `#run`. |
