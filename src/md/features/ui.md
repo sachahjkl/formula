@@ -21,7 +21,8 @@ The source distribution contains the original TrueType files and the OFL. No sys
 or download can change the result. Rasterize the common glyphs once at compile time with
 `std:media/font`. Keep the TrueType sources available to clients that need other sizes or scripts.
 Use coverage masks for anti-aliasing. A desaturated blue marks the focused title or control.
-Thin separators and compact rows leave most of the window for the inspected data.
+Title bars have one-pixel horizontal edges. Tabs have a closed outline even when keyboard
+focus moves into the panel. The outline communicates selection independently of focus.
 The CPU renderer clips each control. Avoid system calls, font loading and allocation in widgets.
 
 The source tree must suffice to build a desktop tool. Dynamic loading of a toolkit breaks that
