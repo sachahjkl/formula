@@ -18,6 +18,12 @@ slice into a callback's stack. Dismissal must not activate a control underneath.
 Keep committed UTF-8 separate from physical keys. The editor owns byte offsets at grapheme
 boundaries. Selection, word movement, deletion and clipboard shortcuts belong to the editor.
 The host transports clipboard data. Drawing and hit testing use the same cell advances.
+X11 and Wayland decode different wire events into the same key symbols. Dispatch the key
+before composing text. Consumption, closing a window or opening a modal cancels the accent.
+Keep clipboard transport specific to the protocol. Use the system socket definitions for
+both protocols and the process environment API for display and authority lookup.
+Unix stream clients supply path fragments. The system layer owns the terminator, address
+length, close-on-exec flag and cleanup on failure. Reject truncation before opening a socket.
 For monospaced ASCII lines, use byte offsets as cell positions. Keep the grapheme path
 for combining marks, emoji and CRLF. Appending a character must not decode the entire line.
 Choose a typeface per window and inherit it in dialogs. Use the same glyph advances for

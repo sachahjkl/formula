@@ -3,30 +3,12 @@
 #import "std:memory"
 #import "std:os"
 #import "std:sys/linux"
-
-// Linux msghdr, with one iovec represented by a byte slice.
-@(private)
-Message :: struct {
-	address: rawptr,
-	address_length: u32,
-	vectors: ^[]u8,
-	vector_count: uint,
-	control: rawptr,
-	control_length: uint,
-	flags: i32,
-}
+#import "std:sys/posix"
 
 @(private)
-Rights :: struct {
-	length: uint,
-	level, kind: i32,
+Rights_Buffer :: struct {
+	header: posix.cmsghdr,
 	descriptors: [32]i32,
-}
-
-@(private)
-Socket_Address :: struct {
-	family: u16,
-	path: [108]u8,
 }
 
 @(private)
@@ -36,25 +18,11 @@ connect :: proc() -> i32 {
 	defer memory.free_string(display, allocator)
 	name := display
 	if len(name) == 0 do name = "wayland-0"
-	address := Socket_Address{family = u16(linux.AF_UNIX)}
-	offset := 0
-	if name[0] != '/' {
-		directory := os.get_env("XDG_RUNTIME_DIR", allocator)
-		defer memory.free_string(directory, allocator)
-		if len(directory) == 0 || len(directory) >= len(address.path) do return -1
-		offset = memory.bytes_copy(address.path[:], transmute([]u8)directory)
-		address.path[offset] = '/'
-		offset += 1
-	}
-	if offset + len(name) >= len(address.path) do return -1
-	offset += memory.bytes_copy(address.path[offset:], transmute([]u8)name)
-	descriptor := i32(linux.socket_open(linux.AF_UNIX, linux.SOCK_STREAM | linux.SOCK_CLOEXEC, 0))
-	if descriptor < 0 do return -1
-	if linux.socket_connect(descriptor, &address, u32(offset + 3)) < 0 {
-		_ = linux.file_close(descriptor)
-		return -1
-	}
-	return descriptor
+	if name[0] == '/' do return linux.unix_stream_connect(name)
+	directory := os.get_env("XDG_RUNTIME_DIR", allocator)
+	defer memory.free_string(directory, allocator)
+	if len(directory) == 0 do return -1
+	return linux.unix_stream_connect(directory, "/", name)
 }
 
 @(private)
@@ -96,28 +64,30 @@ receive :: proc(stream: ^Stream) -> bool {
 		stream.end = memory.bytes_copy(bytes, bytes[stream.start:stream.end])
 		stream.start = 0
 	}
-	vector := bytes[stream.end:]
-	rights: Rights
-	message := Message{vectors = &vector, vector_count = 1, control = &rights, control_length = size_of(Rights)}
+	remaining := bytes[stream.end:]
+	vector := posix.iovec{iov_base = raw_data(remaining), iov_len = uint(len(remaining))}
+	rights: Rights_Buffer
+	message := posix.msghdr{msg_iov = ([^]posix.iovec)(&vector), msg_iovlen = 1, msg_control = &rights, msg_controllen = size_of(rights)}
 	count := linux.socket_receive_message(stream.socket, &message, linux.MSG_CMSG_CLOEXEC | linux.MSG_DONTWAIT)
 	if count == linux.EINTR || count == linux.EAGAIN do return true
 	if count <= 0 do return false
 	stream.end += int(count)
-	if message.control_length != 0 {
-		if rights.level != linux.SOL_SOCKET || rights.kind != 1 || rights.length < 16 || rights.length > size_of(Rights) do return false
-		overflow := false
-		for index in 0..<(int(rights.length) - 16) / 4 {
-			if stream.count == len(stream.descriptors) {
-				_ = linux.file_close(rights.descriptors[index])
-				overflow = true
-			} else {
-				stream.descriptors[stream.count] = rights.descriptors[index]
-				stream.count += 1
-			}
+	if message.msg_controllen != 0 {
+		header := posix.CMSG_FIRSTHDR(&message)
+		if header == nil || header.cmsg_level != linux.SOL_SOCKET || header.cmsg_type != posix.SCM_RIGHTS do return false
+		if header.cmsg_len < posix.CMSG_LEN(0) || header.cmsg_len > message.msg_controllen do return false
+		received := int(header.cmsg_len - posix.CMSG_LEN(0)) / size_of(i32)
+		descriptors := rights.descriptors[:received]
+		if message.msg_flags & linux.MSG_CTRUNC != 0 || received > len(stream.descriptors) - stream.count {
+			for descriptor in descriptors do _ = linux.file_close(descriptor)
+			return false
 		}
-		if overflow do return false
+		for descriptor in descriptors {
+			stream.descriptors[stream.count] = descriptor
+			stream.count += 1
+		}
 	}
-	return message.flags & linux.MSG_CTRUNC == 0
+	return message.msg_flags & linux.MSG_CTRUNC == 0
 }
 
 @(private)
@@ -159,20 +129,22 @@ request :: proc(stream: ^Stream, object, opcode: u32, arguments: []u32 = nil, de
 	for value, index in after do words[length + index] = value
 	length += len(after)
 	words[1] = opcode | (u32(length) << 18)
-	vector := bytes[:length * 4]
-	message := Message{vectors = &vector, vector_count = 1}
-	rights := Rights{length = 20, level = linux.SOL_SOCKET, kind = 1}
+	vector := posix.iovec{iov_base = raw_data(bytes), iov_len = uint(length * 4)}
+	message := posix.msghdr{msg_iov = ([^]posix.iovec)(&vector), msg_iovlen = 1}
+	rights: Rights_Buffer
 	if descriptor >= 0 {
+		rights.header = {cmsg_len = posix.CMSG_LEN(size_of(descriptor)), cmsg_level = linux.SOL_SOCKET, cmsg_type = posix.SCM_RIGHTS}
 		rights.descriptors[0] = descriptor
-		message.control = &rights
-		message.control_length = 24
+		message.msg_control = &rights
+		message.msg_controllen = posix.CMSG_SPACE(size_of(descriptor))
 	}
-	for len(vector) > 0 {
+	for vector.iov_len > 0 {
 		sent := linux.socket_send_message(stream.socket, &message, linux.MSG_NOSIGNAL | linux.MSG_DONTWAIT)
 		if sent == linux.EINTR do continue
 		if sent <= 0 do return false
-		message.control_length = 0
-		vector = vector[int(sent):]
+		message.msg_controllen = 0
+		vector.iov_base = rawptr(uintptr(vector.iov_base) + uintptr(sent))
+		vector.iov_len -= uint(sent)
 	}
 	return true
 }

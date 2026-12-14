@@ -2,6 +2,10 @@
 
 ## Purpose
 
+Read the processor brand from CPUID and the kernel release from uname. These values
+describe a run even when the host does not mount procfs. The brand is for display only.
+Use the feature checks of std:simd to select instructions.
+
 The benchmarks find where the optimiser and the backend of formula make code slower than C, Rust and Odin. The goal of the release mode is code at most 1.5 times the time of LLVM ([speed_budget.md](speed_budget.md)); clang, rustc and Odin all use LLVM, so each ratio to C is a distance to that goal. The programs and their rules are in [../../benchmarks/README.md](../../benchmarks/README.md).
 
 ## The programs and what each one stresses

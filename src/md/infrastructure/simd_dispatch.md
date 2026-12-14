@@ -5,6 +5,11 @@ the processor implements the whole level and the system saves its registers. Che
 outside the loop. CPUID alone cannot establish that the system saves the upper lanes. Never run XGETBV
 before checking OSXSAVE. Requiring the full level also covers scalar instructions that optimization selects.
 
+`std:simd.host_levels()` derives both x86 levels from the cached ISA. The fuzzer runs each supported
+level. The compiler caps `--cpu native` at v3 even on v4 hosts. The seed lacks CPUID and XGETBV
+intrinsics. Its `compiler.HAS_SIMD` is false, so the bootstrap compiler uses the amd64 baseline.
+Its command line accepts no CPU selection.
+
 `@(simd_bytes = width)` takes an integer parameter of the specialization or a literal: 16, 32 or 64.
 On amd64 these widths select x86-64, x86-64-v3 and x86-64-v4. Use an explicit lane count such as
 `#simd[width / 4]f32`. The program-wide type of `#simd[auto]` must stay stable across calls.

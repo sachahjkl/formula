@@ -12,6 +12,10 @@ Formula bootstraps from plain-text hexadecimal seeds to a self-hosted native com
 
 ## Current zero-C bootstrap chain
 
+The compiler, tests and tool use the same host queries. Check direct procfs paths for
+data already supplied by startup, CPUID or uname. Keep procfs for Linux interfaces
+that need it, such as the running executable and the task list.
+
 The release workflow verifies two builds with the same commit input. It passes that commit to
 `formulatool package` so the tool stages the verified binary. The local build cache has no record
 of these builds. Asking it for a fresh compiler would replace the binary with an unmarked build.

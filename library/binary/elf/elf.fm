@@ -204,19 +204,9 @@ write :: proc(workspace: compiler.Workspace, entry: string, name: string) -> boo
 	return len(file) > 0 && compiler.output_write(name, file, true)
 }
 
-// The static Linux x86-64 ELF executable of `program`, whose stub calls the procedure at `entry` and exits with its
-// result, in memory of `allocator`: `formula build` writes each Linux executable with it, and `write` each one of a
-// build program. When the image has `initialize_arguments`, the stub first gives the arguments of the process to the
-// procedure of `std:os` that fills `os.args`. Nil when there is no entry.
-executable_file :: proc(program: binary_image.Image, entry: int, allocator: Allocator, location := #caller_location) -> []u8 {
-	main := entry
-	if main < 0 do return nil
-	image := program.bytes
-	rebases := program.rebases
-	rodata := program.rodata_start
-	data := program.data_start
-	context_place := program.context_place
-
+// Static executables and explicit workspace entries both start on the kernel stack.
+@(private)
+linux_start :: proc(file: []u8, start: int, image_address: int, program: binary_image.Image, main: int) -> int {
 	stub_plain := [?]u8{
 		0x31, 0xED,                   // 00 xor ebp, ebp
 		0x48, 0x8B, 0x3C, 0x24,       // 02 mov rdi, [rsp]     (argc)
@@ -249,6 +239,36 @@ executable_file :: proc(program: binary_image.Image, entry: int, allocator: Allo
 	arguments := program.initialize_arguments >= 0
 	body := stub_arguments[:] if arguments else stub_plain[:]
 	entry_field := 0x23 if arguments else 0x1A
+	// The kernel places envp immediately after argv's null terminator.
+	environment_start := [?]u8{
+		0x48, 0x8B, 0x04, 0x24,          // mov rax, [rsp]
+		0x48, 0x8D, 0x44, 0xC4, 0x10,    // lea rax, [rsp + rax*8 + 16]
+		0x48, 0x89, 0x05, 0, 0, 0, 0,    // mov [rip + environ], rax
+	}
+	at := start
+	if program.environment >= 0 {
+		copy(file[at:at + len(environment_start)], environment_start[:])
+		at += len(environment_start)
+		put_u32(file, at - 4, (image_address + program.environment) - (BASE + at))
+	}
+	copy(file[at:at + len(body)], body)
+	put_u64(file, at + 17, image_address + program.context_place)
+	if arguments do put_u32(file, at + 0x1C, (image_address + program.initialize_arguments) - (BASE + at + 0x20))
+	put_u32(file, at + entry_field, (image_address + main) - (BASE + at + entry_field + 4))
+	return at + len(body) - start
+}
+
+// The static Linux x86-64 ELF executable of `program`, whose stub calls the procedure at `entry` and exits with its
+// result, in memory of `allocator`: `formula build` writes each Linux executable with it, and `write` each one of a
+// build program. When the image has `initialize_arguments`, the stub first gives the arguments of the process to the
+// procedure of `std:os` that fills `os.args`. Nil when there is no entry.
+executable_file :: proc(program: binary_image.Image, entry: int, allocator: Allocator, location := #caller_location) -> []u8 {
+	main := entry
+	if main < 0 do return nil
+	image := program.bytes
+	rebases := program.rebases
+	rodata := program.rodata_start
+	data := program.data_start
 	// The block of the thread-local variables of the main thread, below its thread pointer (src/md/features/
 	// thread_local.md): an anonymous `mmap` of the block and of 64 bytes, the thread pointer at the address plus the size
 	// of the block, `[tp] = tp`, then `arch_prctl(ARCH_SET_FS, tp)`; and the size of the block into
@@ -277,12 +297,11 @@ executable_file :: proc(program: binary_image.Image, entry: int, allocator: Allo
 		prefix = len(tls_start)
 		if program.thread_local_size_place >= 0 do prefix += len(tls_size_store)
 	}
-	stub_size := prefix + len(body)
 
 	maximum_symbols := 1 + len(program.procedures)
 	symbols, symbols_error := memory.make_slice(Symbol, maximum_symbols, allocator, location)
 	if symbols_error != .None do return nil
-	symbols[0] = Symbol{name = "_start", address = BASE + STUB, size = stub_size, section = SECTION_STUB}
+	symbols[0] = Symbol{name = "_start", address = BASE + STUB, section = SECTION_STUB}
 	symbol_count := procedure_symbols(program.procedures, IMAGE, symbols, 1)
 
 	data_memory_size := len(image) - data
@@ -334,11 +353,8 @@ executable_file :: proc(program: binary_image.Image, entry: int, allocator: Allo
 			put_u32(file, at + 7, block)
 		}
 	}
-	at := STUB + prefix
-	for index in 0 ..< len(body) do file[at + index] = body[index]
-	put_u64(file, at + 17, IMAGE + context_place)
-	if arguments do put_u32(file, at + 0x1C, (IMAGE + program.initialize_arguments) - (BASE + at + 0x20))
-	put_u32(file, at + entry_field, (IMAGE + main) - (BASE + at + entry_field + 4))
+	stub_size := prefix + linux_start(file, STUB + prefix, IMAGE, program, main)
+	symbols[0].size = stub_size
 	// Each thread offset of the code: the place of its variable in the block less the size of the block.
 	for reference := 0; reference + 2 < len(program.code_references); reference += 3 {
 		if program.code_references[reference + 1] != 4 do continue
@@ -562,18 +578,6 @@ dynamic_executable_file :: proc(program: binary_image.Image, main: int, librarie
 	}
 
 	if hosted && start_index < 0 do return nil
-	plain_start := [?]u8{
-		0x31, 0xED,                         // 00 xor ebp, ebp
-		0x48, 0x8B, 0x3C, 0x24,             // 02 mov rdi, [rsp]     (argc)
-		0x48, 0x8D, 0x74, 0x24, 0x08,       // 06 lea rsi, [rsp + 8] (argv)
-		0x48, 0x83, 0xE4, 0xF0,             // 0b and rsp, -16
-		0x49, 0xBF, 0, 0, 0, 0, 0, 0, 0, 0, // 0f mov r15, the default context
-		0xE8, 0, 0, 0, 0,                   // 19 call the entry
-		0x89, 0xC7,                         // 1e mov edi, eax
-		0xB8, 0xE7, 0, 0, 0,                // 20 mov eax, 231 (exit_group)
-		0x0F, 0x05,                         // 25 syscall
-	}
-
 	// System V gives the loader finalizer in rdx. libc takes it in r9 and calls the same main as an object.
 	libc_start := [?]u8{
 		0x31, 0xED,                         // xor ebp, ebp
@@ -587,7 +591,7 @@ dynamic_executable_file :: proc(program: binary_image.Image, main: int, librarie
 		0xFF, 0x15, 0, 0, 0, 0,             // call [rip + __libc_start_main]
 		0xF4,                               // hlt
 	}
-	stub := libc_start[:] if hosted else plain_start[:]
+	stub := libc_start[:]
 
 	// Keep the Formula image last so the loader can extend its data segment with zero-filled pages.
 	dynamic_ro_offset := 0x1000
@@ -669,8 +673,8 @@ dynamic_executable_file :: proc(program: binary_image.Image, main: int, librarie
 		// Write `.interp` string inside page 0.
 		_ = put_cstring(result, INTERP_OFFSET, interpreter)
 
-		copy(result[STUB:STUB + len(stub)], stub)
 		if hosted {
+			copy(result[STUB:STUB + len(stub)], stub)
 			at := STUB + len(stub)
 			put_u32(result, STUB + 21, BASE + at)
 			put_u32(result, STUB + 27, got_offset + start_index * 8 - (STUB + 31))
@@ -683,8 +687,7 @@ dynamic_executable_file :: proc(program: binary_image.Image, main: int, librarie
 			}
 			symbols[0].size += code.length
 		} else {
-			put_u64(result, STUB + 17, image_address + context_place)
-			put_u32(result, STUB + 26, (image_address + main) - (BASE + STUB + 30))
+			symbols[0].size = linux_start(result, STUB, image_address, program, main)
 		}
 
 		// Write `.hash`: nbucket = 1, nchain = 1 + import_count (all symbols are SHN_UNDEF).
