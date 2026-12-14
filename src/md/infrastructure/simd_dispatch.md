@@ -9,7 +9,8 @@ before checking OSXSAVE. Requiring the full level also covers scalar instruction
 On amd64 these widths select x86-64, x86-64-v3 and x86-64-v4. Use an explicit lane count such as
 `#simd[width / 4]f32`. The program-wide type of `#simd[auto]` must stay stable across calls.
 Use pointers or scalar arguments at the boundary. The attribute selects code, not a new calling convention.
-On other architectures the normal machine legalizes the body. The arm64 backend stops after register allocation.
+The ARMv8-A target includes NEON. Reuse the four-pixel kernels with 16-byte vectors.
+The arm64 backend legalizes their operations and stops after register allocation.
 
 A specialized body needs its own view of the machine from lowering through selection. The cached IR type of
 a wide vector depends on that machine. Neither that cache nor the shared inline forms can cross the boundary.
