@@ -46,6 +46,11 @@ to the last sample. Right-click the color controls to open the context menu.
   for its controls. The dialog closes on Escape or when its callback returns false.
   These overlays share the parent window.
 
+## Icons
+
+Use `ui.icon(state, bounds, .Search)` or `ui.icon_button(state, id, bounds, .Save, "Save")`.
+The [icon gallery](../icons/) shows all 96 symbols and how to add a custom SVG path.
+
 ## Images from another process
 
 Use `ui.blit(state, bounds, image)` with a borrowed `render.Image`. Supply BGRA8 bytes,

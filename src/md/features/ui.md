@@ -50,6 +50,18 @@ and color pickers report changes like sliders. A multiline editor uses the same 
 selection rules as a field. Bound undo storage explicitly and invalidate redo on a new edit.
 Use caller-prepared glyph caches for text outside the built-in Latin tables.
 
+## Vector icons
+
+Keep the original filled SVG path data from Iconify in the source tree. Material Symbols uses
+a 24-unit square and quadratic curves. Share the signed-area rasterizer with TrueType so text
+and symbols use the same coverage convention. A path is data, not an SVG document: do not
+interpret styles, scripts, references or external resources.
+
+Prepare coverage at the requested size before painting. Keep the standard set in a separate
+module so applications can choose individual paths or supply a different collection.
+An icon button uses the same focus, activation and clipping rules as a text button.
+Use icons for actions and disclosure state, not as decoration next to titles.
+
 ## Other applications
 
 A panel can show a borrowed BGRA image without knowing where it came from. A cooperating
