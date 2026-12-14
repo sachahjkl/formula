@@ -1,5 +1,6 @@
 #module window
 
+#import "std:collections"
 #import "std:math"
 #import "std:memory"
 #import "std:os"
@@ -12,20 +13,29 @@
 @(private)
 Desktop :: struct {
 	connection: x11.X11_Connection,
-	clipboard, targets, utf8_string: u32,
-	selection, mapping, packet: []u8,
-	length, columns: int,
+	windows: collections.Array(X11_Window),
+	next_id: u32,
+	clipboard, targets, incremental: u32,
+	selection, incoming: collections.Array(u8),
+	mapping, packet: []u8,
+	columns: int,
 	read_mapping, read_selection, mapping_pending, selection_pending: bool,
-	paste_requested: bool,
+	paste_requested, receiving_chunks: bool,
 	release_time: u32,
 	release_code: u8,
 	input: Linux_Input,
 }
 
 @(private)
+X11_Window :: struct {
+	host: ^Host,
+	connection: x11.X11_Connection,
+	redraw, destroyed: bool,
+}
+
+@(private)
 Linux_Input :: struct {
 	paste_focus: int,
-	paste_modal: ^ui.Context,
 	click_time: u32,
 	click_x, click_y: int,
 	accent: u32,
@@ -55,7 +65,7 @@ key_modifiers :: proc(mask: u32) -> ui.Modifiers {
 
 @(private)
 paste_target :: proc(state: ^ui.Context) -> int {
-	return state.focus if state.modal == nil else state.modal.focus
+	return state.focus
 }
 
 @(private)
@@ -82,8 +92,9 @@ key_from_symbol :: proc(symbol: u32) -> ui.Key {
 
 @(private)
 key_symbol :: proc(desktop: ^Desktop, code: u8, modifiers: u16) -> u32 {
-	if code < 8 || desktop.columns == 0 do return 0
-	offset := (int(code) - 8) * desktop.columns * 4
+	connection := &desktop.connection
+	if code < connection.first_keycode || code > connection.last_keycode || desktop.columns == 0 do return 0
+	offset := (int(code) - int(connection.first_keycode)) * desktop.columns * 4
 	// XKB exports the third and fourth levels after the two core groups.
 	if modifiers & 128 != 0 && desktop.columns >= 6 && x11.get_u32_le(desktop.mapping, offset + 16) != 0 {
 		offset += 16
@@ -145,11 +156,15 @@ committed_point :: proc(input: ^Linux_Input, symbol: u32) -> u32 {
 
 @(private)
 send_input :: proc(desktop: ^Desktop, host: ^Host, event: ui.Event) -> bool {
-	if !dispatch(host, event) do return false
+	if !dispatch(host, event) {
+		host.closing = true
+		return true
+	}
 	action := host.state.clipboard
 	connection := &desktop.connection
-	if len(action.copy) > 0 && len(action.copy) <= len(desktop.selection) {
-		desktop.length = memory.bytes_copy(desktop.selection, transmute([]u8)action.copy)
+	if len(action.copy) > 0 {
+		if collections.array_resize(&desktop.selection, len(action.copy)) != .None do return false
+		_ = memory.bytes_copy(collections.array_to_slice(&desktop.selection), transmute([]u8)action.copy)
 		owner: [16]u8
 		owner[0] = 22 // SetSelectionOwner
 		x11.put_u16_le(owner[:], 2, 4)
@@ -157,16 +172,15 @@ send_input :: proc(desktop: ^Desktop, host: ^Host, event: ui.Event) -> bool {
 		x11.put_u32_le(owner[:], 8, desktop.clipboard)
 		if !x11.socket_write_all(connection.socket_descriptor, owner[:]) do return false
 	}
-	if action.paste {
+	if action.paste && !desktop.paste_requested && !desktop.receiving_chunks && !desktop.read_selection && !desktop.selection_pending {
 		desktop.paste_requested = true
 		desktop.input.paste_focus = paste_target(&host.state)
-		desktop.input.paste_modal = host.state.modal
 		convert: [24]u8
 		convert[0] = 24 // ConvertSelection
 		x11.put_u16_le(convert[:], 2, 6)
 		x11.put_u32_le(convert[:], 4, connection.window_id)
 		x11.put_u32_le(convert[:], 8, desktop.clipboard)
-		x11.put_u32_le(convert[:], 12, desktop.utf8_string)
+		x11.put_u32_le(convert[:], 12, connection.utf8_string)
 		x11.put_u32_le(convert[:], 16, desktop.clipboard)
 		return x11.socket_write_all(connection.socket_descriptor, convert[:])
 	}
@@ -180,27 +194,17 @@ serve_selection :: proc(desktop: ^Desktop, event: []u8) -> bool {
 	property := x11.get_u32_le(event, 24)
 	if property == 0 do property = target
 	descriptor := desktop.connection.socket_descriptor
-	if x11.get_u32_le(event, 16) == desktop.clipboard && (target == desktop.targets || target == desktop.utf8_string) {
-		header: [24]u8
-		header[0] = 18 // ChangeProperty
-		x11.put_u32_le(header[:], 4, requestor)
-		x11.put_u32_le(header[:], 8, property)
-		atoms: [8]u8
-		data := desktop.selection[:(desktop.length + 3) &~ 3]
+	if x11.get_u32_le(event, 16) == desktop.clipboard && (target == desktop.targets || target == desktop.connection.utf8_string) {
+		connection := &desktop.connection
 		if target == desktop.targets {
-			x11.put_u32_le(header[:], 12, 4) // ATOM
-			header[16] = 32
-			x11.put_u32_le(header[:], 20, 2)
+			atoms: [8]u8
 			x11.put_u32_le(atoms[:], 0, desktop.targets)
-			x11.put_u32_le(atoms[:], 4, desktop.utf8_string)
-			data = atoms[:]
+			x11.put_u32_le(atoms[:], 4, connection.utf8_string)
+			if !x11.x11_change_property(connection, requestor, property, 4, 32, atoms[:]) do return false
 		} else {
-			x11.put_u32_le(header[:], 12, desktop.utf8_string)
-			header[16] = 8
-			x11.put_u32_le(header[:], 20, u32(desktop.length))
+			data := collections.array_to_slice(&desktop.selection)
+			if !x11.x11_change_property(connection, requestor, property, target, 8, data) do return false
 		}
-		x11.put_u16_le(header[:], 2, u16(6 + len(data) / 4))
-		if !x11.socket_write_all(descriptor, header[:]) || !x11.socket_write_all(descriptor, data) do return false
 	} else {
 		property = 0
 	}
@@ -223,8 +227,9 @@ query_server :: proc(desktop: ^Desktop) -> bool {
 	if desktop.read_mapping {
 		desktop.read_mapping = false
 		desktop.mapping_pending = true
-		// Xorg and Xwayland expose keycodes 8 through 255.
-		request := [8]u8{101, 0, 2, 0, 8, 248, 0, 0}
+		first := desktop.connection.first_keycode
+		count := desktop.connection.last_keycode - first + 1
+		request := [8]u8{101, 0, 2, 0, first, count, 0, 0}
 		return x11.socket_write_all(desktop.connection.socket_descriptor, request[:])
 	}
 	if desktop.read_selection {
@@ -236,8 +241,8 @@ query_server :: proc(desktop: ^Desktop) -> bool {
 		x11.put_u16_le(request[:], 2, 6)
 		x11.put_u32_le(request[:], 4, desktop.connection.window_id)
 		x11.put_u32_le(request[:], 8, desktop.clipboard)
-		x11.put_u32_le(request[:], 12, desktop.utf8_string)
-		x11.put_u32_le(request[:], 20, u32(len(desktop.packet) / 4))
+		// AnyPropertyType also accepts the ICCCM INCR handshake.
+		x11.put_u32_le(request[:], 20, 0x3fffffff)
 		return x11.socket_write_all(desktop.connection.socket_descriptor, request[:])
 	}
 	return true
@@ -256,47 +261,153 @@ run_host :: proc(host: ^Host, title: string) -> bool {
 }
 
 @(private)
-run_x11 :: proc(host: ^Host, title: string) -> bool {
+focus_window :: proc(connection: ^x11.X11_Connection) -> bool {
+	request: [12]u8
+	request[0] = 42 // SetInputFocus, revert to parent
+	request[1] = 2
+	x11.put_u16_le(request[:], 2, 3)
+	x11.put_u32_le(request[:], 4, connection.window_id)
+	return x11.socket_write_all(connection.socket_descriptor, request[:])
+}
+
+@(private)
+open_window :: proc(desktop: ^Desktop, host: ^Host, title: string) -> bool {
+	windows := &desktop.windows
+	connection := desktop.connection
+	parent := u32(0)
+	if windows.count != 0 {
+		parent = windows.data[windows.count - 1].connection.window_id
+		// Avoid reusing an ID while events from its previous window are queued.
+		unit := connection.window_id & connection.resource_mask
+		last := connection.resource_mask / unit
+		if windows.count >= int(last) - 1 do return false
+		for {
+			desktop.next_id = (desktop.next_id + 1) & last
+			if desktop.next_id <= 2 do continue
+			connection.window_id = connection.resource_base | (desktop.next_id * unit)
+			used := false
+			for window in collections.array_to_slice(windows) {
+				if window.connection.window_id == connection.window_id do used = true
+			}
+			if !used do break
+		}
+	}
+	// Key, button, motion, exposure, structure, focus and property events.
+	mask := u32(0x0f | 0x40 | 0x8000 | 0x20000 | 0x200000 | 0x400000)
+	if !x11.x11_create_window(&connection, host.width, host.height, title, mask, parent) do return false
+	if parent == 0 do desktop.connection = connection
+	window := X11_Window{host = host, connection = connection, redraw = true}
+	return collections.array_append(windows, window) == .None
+}
+
+@(private)
+close_window :: proc(desktop: ^Desktop) -> bool {
+	windows := &desktop.windows
+	window := windows.data[windows.count - 1]
+	windows.count -= 1
+	success := true
+	if !window.destroyed {
+		request: [8]u8
+		request[0] = 4 // DestroyWindow
+		x11.put_u16_le(request[:], 2, 2)
+		x11.put_u32_le(request[:], 4, window.connection.window_id)
+		success = x11.socket_write_all(window.connection.socket_descriptor, request[:])
+	}
+	if windows.count != 0 {
+		parent := &windows.data[windows.count - 1]
+		dismiss_child(parent.host)
+		parent.redraw = true
+	}
+	return success
+}
+
+@(private)
+shutdown_x11 :: proc(desktop: ^Desktop) {
+	for desktop.windows.count > 0 do _ = close_window(desktop)
+	collections.array_destroy(&desktop.windows)
+	collections.array_destroy(&desktop.selection)
+	collections.array_destroy(&desktop.incoming)
+	_ = linux.file_close(desktop.connection.socket_descriptor)
+}
+
+@(private)
+reset_input :: proc(desktop: ^Desktop) {
+	desktop.input = {paste_focus = -1}
+	desktop.release_code = 0
+}
+
+@(private)
+run_x11 :: proc(root: ^Host, title: string) -> bool {
 	desktop: Desktop
 	connection := &desktop.connection
 	if !x11.x11_connect(connection) do return false
 	descriptor := connection.socket_descriptor
-	defer _ = linux.file_close(descriptor)
-	storage := linux.memory_allocate(2 * 65536 + 248 * 255 * 4) or { return false }
+	defer shutdown_x11(&desktop)
+	desktop.windows.allocator = root.allocator
+	desktop.selection.allocator = root.allocator
+	desktop.incoming.allocator = root.allocator
+	key_count := int(connection.last_keycode) - int(connection.first_keycode) + 1
+	storage := linux.memory_allocate(connection.maximum_request_bytes + key_count * 255 * 4) or { return false }
 	defer _ = linux.memory_free(storage)
-	desktop.packet = storage[:65536]
-	desktop.selection = storage[65536:131072]
-	desktop.mapping = storage[131072:]
+	desktop.packet = storage[:connection.maximum_request_bytes]
+	desktop.mapping = storage[connection.maximum_request_bytes:]
 	desktop.clipboard = x11.x11_intern_atom(connection, "CLIPBOARD")
 	desktop.targets = x11.x11_intern_atom(connection, "TARGETS")
-	desktop.utf8_string = x11.x11_intern_atom(connection, "UTF8_STRING")
-	if desktop.clipboard == 0 || desktop.targets == 0 || desktop.utf8_string == 0 do return false
-
-	width := host.width
-	height := host.height
-	// Key and button transitions, motion, exposure, structure and focus.
-	mask := u32(0x0f | 0x40 | 0x8000 | 0x20000 | 0x200000)
-	if !x11.x11_create_window(connection, width, height, title, mask) do return false
+	desktop.incremental = x11.x11_intern_atom(connection, "INCR")
+	if desktop.clipboard == 0 || desktop.targets == 0 || desktop.incremental == 0 do return false
+	if !open_window(&desktop, root, title) do return false
 	desktop.read_mapping = true
-	redraw := true
 	queued := 0
-	interval := i64(host.refresh_milliseconds) * 1_000_000
+	interval := i64(root.refresh_milliseconds) * 1_000_000
 	deadline := linux.monotonic_nanoseconds() + interval
 	descriptors := [1]linux.Poll_Descriptor{{descriptor = descriptor, events = linux.POLLIN}}
+	windows := &desktop.windows
 	for {
+		active := &windows.data[windows.count - 1]
+		host := active.host
+		if host.closing {
+			if windows.count == 1 do return true
+			if !close_window(&desktop) do return false
+			reset_input(&desktop)
+			parent := &windows.data[windows.count - 1]
+			if !parent.host.closing && !focus_window(&parent.connection) do return false
+			queued = 0
+			continue
+		}
+		if host.child != nil {
+			if host.child.closing {
+				dismiss_child(host)
+			} else if !open_window(&desktop, host.child, host.child.title) {
+				dismiss_child(host)
+				return false
+			}
+			reset_input(&desktop)
+			queued = 0
+			continue
+		}
 		if !query_server(&desktop) do return false
 		if interval > 0 && linux.monotonic_nanoseconds() >= deadline {
-			if !dispatch(host, {kind = .Tick}) do return true
 			deadline = linux.monotonic_nanoseconds() + interval
-			redraw = true
+			if !dispatch(root, {kind = .Tick}) do return true
+			windows.data[0].redraw = true
 			queued = 0
+			if host.closing || host.child != nil do continue
 		}
 		// Coalesce bursts of motion without starving the display under sustained input.
-		if redraw && (queued == 0 || queued >= 32 || linux.poll_wait(descriptors[:], 0) <= 0) {
-			if !paint(host) do return true
-			if !x11.x11_present_framebuffer(connection, host.pixels, desktop.packet, width, height) do return false
-			redraw = false
+		if queued == 0 || queued >= 32 || linux.poll_wait(descriptors[:], 0) <= 0 {
+			for index in 0 ..< windows.count {
+				window := &windows.data[index]
+				if !window.redraw do continue
+				owner := window.host
+				if !paint(owner) || owner.closing {
+					for level in index ..< windows.count do windows.data[level].host.closing = true
+					break
+				}
+				if !x11.x11_present_framebuffer(&window.connection, owner.pixels, desktop.packet, owner.width, owner.height) do return false
+				window.redraw = false
+			}
 			queued = 0
+			if host.closing || host.child != nil do continue
 		}
 		if interval > 0 {
 			remaining := max(i64(0), deadline - linux.monotonic_nanoseconds())
@@ -310,7 +421,8 @@ run_x11 :: proc(host: ^Host, title: string) -> bool {
 		wire := message[:]
 		kind := wire[0] & 127
 		detail := wire[1]
-		timestamp := x11.get_u32_le(wire, 4)
+		if kind >= 2 && kind <= 6 && x11.get_u32_le(wire, 12) != active.connection.window_id do continue
+		window_id := x11.get_u32_le(wire, 4)
 		modifiers := x11.get_u16_le(wire, 28)
 		event := ui.Event{
 			x = logical_coordinate(int(i16(x11.get_u16_le(wire, 24))), host.scale),
@@ -319,36 +431,56 @@ run_x11 :: proc(host: ^Host, title: string) -> bool {
 		event.modifiers = key_modifiers(u32(modifiers))
 		switch kind {
 		case 0:
-			// A selection requestor can close before the response.
-			if detail == 3 && (wire[10] == 18 || wire[10] == 25) do continue
+			// A window can disappear or unmap while a request is in flight.
+			if detail == 3 && (wire[10] == 4 || wire[10] == 18 || wire[10] == 25 || wire[10] == 42) do continue
+			if detail == 8 && wire[10] == 42 do continue
+			if detail == 9 && wire[10] == 72 do continue
 			return false
 		case 1:
 			size := int(x11.get_u32_le(wire, 4)) * 4
 			if desktop.mapping_pending {
 				desktop.mapping_pending = false
-				if detail == 0 || size != 248 * int(detail) * 4 do return false
+				if detail == 0 || size != key_count * int(detail) * 4 do return false
 				if !x11.socket_read_exact(descriptor, desktop.mapping[:size]) do return false
 				desktop.columns = int(detail)
 				continue
 			}
-			if !desktop.selection_pending || size > len(desktop.packet) do return false
+			if !desktop.selection_pending do return false
 			desktop.selection_pending = false
-			if !x11.socket_read_exact(descriptor, desktop.packet[:size]) do return false
-			if desktop.input.paste_modal != host.state.modal || desktop.input.paste_focus != paste_target(&host.state) do continue
-			if detail != 8 || x11.get_u32_le(wire, 8) != desktop.utf8_string || x11.get_u32_le(wire, 12) != 0 do continue
+			incoming := &desktop.incoming
+			if !desktop.receiving_chunks do collections.array_clear(incoming)
+			offset := incoming.count
+			if collections.array_resize(incoming, offset + size) != .None do return false
+			if !x11.socket_read_exact(descriptor, collections.array_to_slice(incoming)[offset:]) do return false
+			property_type := x11.get_u32_le(wire, 8)
+			if property_type == desktop.incremental && detail == 32 {
+				// Deleting the handshake lets the owner publish its first chunk.
+				collections.array_clear(incoming)
+				desktop.receiving_chunks = true
+				continue
+			}
 			count := int(x11.get_u32_le(wire, 16))
-			if count == 0 || count > size || !utf8.is_valid(desktop.packet[:count], true) do continue
-			event = ui.Event{kind = .Paste, text = transmute(string)desktop.packet[:count]}
+			if detail != 8 || property_type != connection.utf8_string || x11.get_u32_le(wire, 12) != 0 || count > size {
+				desktop.receiving_chunks = false
+				continue
+			}
+			incoming.count = offset + count
+			if desktop.receiving_chunks && count != 0 do continue
+			desktop.receiving_chunks = false
+			if desktop.input.paste_focus != paste_target(&host.state) do continue
+			text := collections.array_to_slice(incoming)
+			if len(text) == 0 || !utf8.is_valid(text, true) do continue
+			event = ui.Event{kind = .Paste, text = transmute(string)text}
 		case 2:
 			symbol := key_symbol(&desktop, detail, modifiers)
 			event.kind = .Key_Down
 			event.key = key_from_symbol(symbol)
-			event.repeated = desktop.release_code == detail && desktop.release_time == timestamp
+			event.repeated = desktop.release_code == detail && desktop.release_time == x11.get_u32_le(wire, 4)
 			desktop.release_code = 0
 			if event.key != .None {
-				if !send_input(&desktop, host, event) do return true
-				redraw = true
-				if host.state.consumed {
+				if !send_input(&desktop, host, event) do return false
+				active.redraw = true
+				if host.closing || host.child != nil || host.state.consumed {
 					desktop.input.accent = 0
 					continue
 				}
@@ -360,13 +492,13 @@ run_x11 :: proc(host: ^Host, title: string) -> bool {
 			event.kind = .Text
 			event.key = .None
 			event.text = transmute(string)encoded[:length]
-			if !send_input(&desktop, host, event) do return true
-			redraw = true
+			if !send_input(&desktop, host, event) do return false
+			active.redraw = true
 			continue
 		case 3:
 			// Core autorepeat sends a release and press with the same timestamp.
 			desktop.release_code = detail
-			desktop.release_time = timestamp
+			desktop.release_time = x11.get_u32_le(wire, 4)
 			continue
 		case 4:
 			if detail == 4 || detail == 5 {
@@ -376,7 +508,7 @@ run_x11 :: proc(host: ^Host, title: string) -> bool {
 				event.kind = .Context_Menu
 			} else if detail == 1 {
 				event.kind = .Press
-				event.clicks = click_count(&desktop.input, event, timestamp)
+				event.clicks = click_count(&desktop.input, event, x11.get_u32_le(wire, 4))
 			} else {
 				continue
 			}
@@ -385,27 +517,48 @@ run_x11 :: proc(host: ^Host, title: string) -> bool {
 			event.kind = .Release
 		case 6:
 			event.kind = .Move
+		case 9:
+			if window_id != active.connection.window_id && !focus_window(&active.connection) do return false
+			continue
 		case 10:
-			desktop.paste_requested = false
-			desktop.input = {paste_focus = -1}
-			desktop.release_code = 0
+			if window_id != active.connection.window_id do continue
+			reset_input(&desktop)
 			event = ui.Event{kind = .Blur}
 		case 12:
-			if x11.get_u16_le(wire, 16) == 0 do redraw = true
+			if x11.get_u16_le(wire, 16) == 0 {
+				for index in 0 ..< windows.count {
+					if windows.data[index].connection.window_id == window_id do windows.data[index].redraw = true
+				}
+			}
 			continue
 		case 17:
-			return true
+			for index in 0 ..< windows.count {
+				if windows.data[index].connection.window_id != x11.get_u32_le(wire, 8) do continue
+				windows.data[index].destroyed = true
+				for level in index ..< windows.count do windows.data[level].host.closing = true
+				break
+			}
+			continue
+		case 19:
+			// A window manager can defer mapping. Focus only a viewable dialog.
+			if host != root && x11.get_u32_le(wire, 8) == active.connection.window_id {
+				if !focus_window(&active.connection) do return false
+			}
+			continue
+		case 28:
+			if desktop.receiving_chunks && window_id == connection.window_id && x11.get_u32_le(wire, 8) == desktop.clipboard && wire[16] == 0 do desktop.read_selection = true
+			continue
 		case 30:
 			if !serve_selection(&desktop, wire) do return false
 			continue
 		case 31:
 			if !desktop.paste_requested || x11.get_u32_le(wire, 8) != connection.window_id do continue
-			if x11.get_u32_le(wire, 12) != desktop.clipboard || x11.get_u32_le(wire, 16) != desktop.utf8_string do continue
+			if x11.get_u32_le(wire, 12) != desktop.clipboard || x11.get_u32_le(wire, 16) != connection.utf8_string do continue
 			desktop.paste_requested = false
 			desktop.read_selection = x11.get_u32_le(wire, 20) == desktop.clipboard
 			continue
 		case 33:
-			if detail == 32 && x11.get_u32_le(wire, 12) == connection.wm_delete_atom do return true
+			if detail == 32 && window_id == active.connection.window_id && x11.get_u32_le(wire, 8) == connection.wm_protocols && x11.get_u32_le(wire, 12) == connection.wm_delete_atom do host.closing = true
 			continue
 		case 34:
 			if wire[4] == 1 do desktop.read_mapping = true
@@ -413,7 +566,7 @@ run_x11 :: proc(host: ^Host, title: string) -> bool {
 		case:
 			continue
 		}
-		if !send_input(&desktop, host, event) do return true
-		redraw = true
+		if !send_input(&desktop, host, event) do return false
+		active.redraw = true
 	}
 }

@@ -34,10 +34,12 @@ X11_Connection :: struct {
 	root_window:       u32,
 	root_visual:       u32,
 	root_depth:        u8,
+	first_keycode, last_keycode: u8,
 	window_id:         u32,
 	graphics_context:  u32,
 	maximum_request_bytes: int,
-	wm_delete_atom:    u32,
+	wm_protocols, wm_delete_atom: u32,
+	net_state, net_modal, net_name, utf8_string: u32,
 }
 
 put_u16_le :: proc "contextless" (buffer: []u8, offset: int, value: u16) {
@@ -206,7 +208,7 @@ xauthority_read :: proc(environ_bytes: []u8, scratch: []u8, auth_name: []u8, aut
 }
 
 x11_connect :: proc(connection: ^X11_Connection) -> bool {
-	scratch := linux.memory_allocate(65536) or { return false }
+	scratch := linux.memory_allocate(65535 * 4) or { return false }
 	defer linux.memory_free(scratch)
 	environ_path := [20]u8{'/', 'p', 'r', 'o', 'c', '/', 's', 'e', 'l', 'f', '/', 'e', 'n', 'v', 'i', 'r', 'o', 'n', 0, 0}
 	environ_length := file_read_into(&environ_path[0], scratch[:32768])
@@ -293,7 +295,7 @@ x11_connect :: proc(connection: ^X11_Connection) -> bool {
 	vendor_length := int(get_u16_le(scratch, 16))
 	format_count := int(scratch[21])
 	screen_offset := 32 + ((vendor_length + 3) &~ 3) + format_count * 8
-	if scratch[20] == 0 || screen_offset + 40 > additional_bytes {
+	if scratch[20] == 0 || screen_offset + 40 > additional_bytes || scratch[26] < 8 || scratch[27] < scratch[26] {
 		_ = linux.file_close(descriptor)
 		return false
 	}
@@ -301,44 +303,75 @@ x11_connect :: proc(connection: ^X11_Connection) -> bool {
 	connection.resource_base = get_u32_le(scratch, 4)
 	connection.resource_mask = get_u32_le(scratch, 8)
 	connection.maximum_request_bytes = int(get_u16_le(scratch, 18)) * 4
+	connection.first_keycode = scratch[26]
+	connection.last_keycode = scratch[27]
 	connection.root_window = get_u32_le(scratch, screen_offset)
 	connection.root_visual = get_u32_le(scratch, screen_offset + 32)
 	connection.root_depth = scratch[screen_offset + 38]
-	connection.window_id = connection.resource_base | 1
-	connection.graphics_context = connection.resource_base | 2
+	// The protocol guarantees a contiguous resource mask, not its starting bit.
+	unit := connection.resource_mask & (~connection.resource_mask + 1)
+	connection.window_id = connection.resource_base | unit
+	connection.graphics_context = connection.resource_base | (unit << 1)
 	return true
 }
 
 x11_intern_atom :: proc(connection: ^X11_Connection, name: string) -> u32 {
-	request: [256]u8
-	if len(name) > len(request) - 8 do return 0
-	name_bytes := transmute([]u8)name
-	padded := (len(name_bytes) + 3) &~ 3
-	total := 8 + padded
+	request: [8]u8
+	padded := (len(name) + 3) &~ 3
+	if len(name) > 65535 || padded + 8 > connection.maximum_request_bytes do return 0
 	request[0] = X11_REQUEST_INTERN_ATOM
-	request[1] = 0
-	put_u16_le(request[:], 2, u16(total / 4))
-	put_u16_le(request[:], 4, u16(len(name_bytes)))
-	for index in 0 ..< len(name_bytes) {
-		request[8 + index] = name_bytes[index]
-	}
-	if !socket_write_all(connection.socket_descriptor, request[:total]) do return 0
+	put_u16_le(request[:], 2, u16(2 + padded / 4))
+	put_u16_le(request[:], 4, u16(len(name)))
+	descriptor := connection.socket_descriptor
+	padding: [3]u8
+	if !socket_write_all(descriptor, request[:]) || !socket_write_all(descriptor, transmute([]u8)name) || !socket_write_all(descriptor, padding[:padded - len(name)]) do return 0
 	reply: [32]u8
-	if !socket_read_exact(connection.socket_descriptor, reply[:]) do return 0
-	if reply[0] != 1 do return 0
+	if !socket_read_exact(descriptor, reply[:]) || reply[0] != 1 do return 0
 	return get_u32_le(reply[:], 8)
 }
 
-x11_create_window :: proc(connection: ^X11_Connection, width: int, height: int, title: string, event_mask: u32) -> bool {
-	title_request: [1024]u8
-	if len(title) > len(title_request) - 24 do return false
-	if width <= 0 || width > 8192 || height <= 0 || height > 32768 do return false
+// ChangeProperty counts elements, but the request length counts padded words.
+// Append subsequent chunks so each request fits the server's advertised limit.
+x11_change_property :: proc(connection: ^X11_Connection, window, property, atom: u32, format: u8, data: []u8) -> bool {
+	if format != 8 && format != 16 && format != 32 do return false
+	unit := int(format) / 8
+	if len(data) % unit != 0 || len(data) > 0xffffffff do return false
+	header: [24]u8
+	header[0] = X11_REQUEST_CHANGE_PROP
+	put_u32_le(header[:], 4, window)
+	put_u32_le(header[:], 8, property)
+	put_u32_le(header[:], 12, atom)
+	header[16] = format
+	descriptor := connection.socket_descriptor
+	padding: [3]u8
+	offset := 0
+	for {
+		count := min(len(data) - offset, connection.maximum_request_bytes - 24)
+		if count < 0 || (count == 0 && offset < len(data)) do return false
+		padded := (count + 3) &~ 3
+		put_u16_le(header[:], 2, u16(6 + padded / 4))
+		put_u32_le(header[:], 20, u32(count / unit))
+		if !socket_write_all(descriptor, header[:]) || !socket_write_all(descriptor, data[offset:offset + count]) || !socket_write_all(descriptor, padding[:padded - count]) do return false
+		offset += count
+		if offset == len(data) do return true
+		header[1] = 2 // Append
+	}
+}
 
-	// Resolve atoms before the event mask can queue property notifications.
-	wm_protocols := x11_intern_atom(connection, "WM_PROTOCOLS")
-	wm_delete := x11_intern_atom(connection, "WM_DELETE_WINDOW")
-	if wm_protocols == 0 || wm_delete == 0 do return false
-	connection.wm_delete_atom = wm_delete
+x11_create_window :: proc(connection: ^X11_Connection, width: int, height: int, title: string, event_mask: u32, parent: u32 = 0) -> bool {
+	// PutImage addresses the last pixel with signed 16-bit coordinates.
+	if width <= 0 || width > 32768 || height <= 0 || height > 32768 do return false
+
+	// Resolve atoms before the first window can queue events on this socket.
+	if parent == 0 {
+		connection.wm_protocols = x11_intern_atom(connection, "WM_PROTOCOLS")
+		connection.wm_delete_atom = x11_intern_atom(connection, "WM_DELETE_WINDOW")
+		connection.net_state = x11_intern_atom(connection, "_NET_WM_STATE")
+		connection.net_modal = x11_intern_atom(connection, "_NET_WM_STATE_MODAL")
+		connection.net_name = x11_intern_atom(connection, "_NET_WM_NAME")
+		connection.utf8_string = x11_intern_atom(connection, "UTF8_STRING")
+		if connection.wm_protocols == 0 || connection.wm_delete_atom == 0 || connection.net_state == 0 || connection.net_modal == 0 || connection.net_name == 0 || connection.utf8_string == 0 do return false
+	}
 
 	create_window: [36]u8
 	create_window[0] = X11_REQUEST_CREATE_WINDOW
@@ -357,40 +390,28 @@ x11_create_window :: proc(connection: ^X11_Connection, width: int, height: int, 
 	put_u32_le(create_window[:], 32, event_mask)
 	if !socket_write_all(connection.socket_descriptor, create_window[:]) do return false
 
+	window := connection.window_id
 	title_bytes := transmute([]u8)title
-	padded_title := (len(title_bytes) + 3) &~ 3
-	title_request[0] = X11_REQUEST_CHANGE_PROP
-	title_request[1] = 0
-	put_u16_le(title_request[:], 2, u16((24 + padded_title) / 4))
-	put_u32_le(title_request[:], 4, connection.window_id)
-	put_u32_le(title_request[:], 8, X11_ATOM_WM_NAME)
-	put_u32_le(title_request[:], 12, X11_ATOM_STRING)
-	title_request[16] = 8
-	put_u32_le(title_request[:], 20, u32(len(title_bytes)))
-	for index in 0 ..< len(title_bytes) {
-		title_request[24 + index] = title_bytes[index]
+	if !x11_change_property(connection, window, X11_ATOM_WM_NAME, X11_ATOM_STRING, 8, title_bytes) do return false
+	if !x11_change_property(connection, window, connection.net_name, connection.utf8_string, 8, title_bytes) do return false
+	value: [4]u8
+	put_u32_le(value[:], 0, connection.wm_delete_atom)
+	if !x11_change_property(connection, window, connection.wm_protocols, X11_ATOM_ATOM, 32, value[:]) do return false
+	if parent != 0 {
+		put_u32_le(value[:], 0, parent)
+		// Predefined atoms WM_TRANSIENT_FOR and WINDOW.
+		if !x11_change_property(connection, window, 68, 33, 32, value[:]) do return false
+		put_u32_le(value[:], 0, connection.net_modal)
+		if !x11_change_property(connection, window, connection.net_state, X11_ATOM_ATOM, 32, value[:]) do return false
+	} else {
+		// All windows on the connection share the root depth and graphics context.
+		create_gc: [16]u8
+		create_gc[0] = X11_REQUEST_CREATE_GC
+		put_u16_le(create_gc[:], 2, 4)
+		put_u32_le(create_gc[:], 4, connection.graphics_context)
+		put_u32_le(create_gc[:], 8, window)
+		if !socket_write_all(connection.socket_descriptor, create_gc[:]) do return false
 	}
-	if !socket_write_all(connection.socket_descriptor, title_request[:24 + padded_title]) do return false
-
-	prop: [28]u8
-	prop[0] = X11_REQUEST_CHANGE_PROP
-	prop[1] = 0
-	put_u16_le(prop[:], 2, 7)
-	put_u32_le(prop[:], 4, connection.window_id)
-	put_u32_le(prop[:], 8, wm_protocols)
-	put_u32_le(prop[:], 12, X11_ATOM_ATOM)
-	prop[16] = 32
-	put_u32_le(prop[:], 20, 1)
-	put_u32_le(prop[:], 24, wm_delete)
-	if !socket_write_all(connection.socket_descriptor, prop[:]) do return false
-
-	create_gc: [16]u8
-	create_gc[0] = X11_REQUEST_CREATE_GC
-	put_u16_le(create_gc[:], 2, 4)
-	put_u32_le(create_gc[:], 4, connection.graphics_context)
-	put_u32_le(create_gc[:], 8, connection.window_id)
-	put_u32_le(create_gc[:], 12, 0)
-	if !socket_write_all(connection.socket_descriptor, create_gc[:]) do return false
 
 	map_window: [8]u8
 	map_window[0] = X11_REQUEST_MAP_WINDOW
@@ -401,34 +422,35 @@ x11_create_window :: proc(connection: ^X11_Connection, width: int, height: int, 
 
 // PutImage uses a signed 16-bit destination ordinate and a 24-byte header.
 x11_present_framebuffer :: proc(connection: ^X11_Connection, pixels: []u32, strip_packet: []u8, width: int, height: int) -> bool {
-	if width <= 0 || width > 8192 || height <= 0 || height > 32768 do return false
+	if width <= 0 || width > 32768 || height <= 0 || height > 32768 do return false
 	if len(pixels) < width * height do return false
-	packet_limit := min(len(strip_packet), connection.maximum_request_bytes)
-	if packet_limit < 24 + width * 4 do return false
-	strip_rows := (packet_limit - 24) / (width * 4)
+	// A scanline can exceed the server request limit. Split such rows horizontally.
+	capacity := (min(len(strip_packet), connection.maximum_request_bytes) - 24) / 4
+	if capacity <= 0 do return false
+	strip_rows := max(1, capacity / width)
 	for y := 0; y < height; y += strip_rows {
-		rows := strip_rows
-		if y + rows > height do rows = height - y
-		pixel_bytes := width * rows * 4
-		total_bytes := 24 + pixel_bytes
-		strip_packet[0] = X11_REQUEST_PUT_IMAGE
-		strip_packet[1] = 2 // ZPixmap
-		put_u16_le(strip_packet, 2, u16(total_bytes / 4))
-		put_u32_le(strip_packet, 4, connection.window_id)
-		put_u32_le(strip_packet, 8, connection.graphics_context)
-		put_u16_le(strip_packet, 12, u16(width))
-		put_u16_le(strip_packet, 14, u16(rows))
-		put_u16_le(strip_packet, 16, 0)
-		put_u16_le(strip_packet, 18, u16(y))
-		strip_packet[20] = 0
-		strip_packet[21] = connection.root_depth
-		strip_packet[22] = 0
-		strip_packet[23] = 0
-
-		// The handshake selects the same little-endian word order as the framebuffer.
-		source := ([^]u8)(&pixels[y * width])[:pixel_bytes]
-		_ = memory.bytes_copy(strip_packet[24:total_bytes], source)
-		if !socket_write_all(connection.socket_descriptor, strip_packet[:total_bytes]) do return false
+		rows := min(strip_rows, height - y)
+		for x := 0; x < width; x += capacity {
+			columns := min(capacity, width - x)
+			pixel_bytes := columns * rows * 4
+			total_bytes := 24 + pixel_bytes
+			strip_packet[0] = X11_REQUEST_PUT_IMAGE
+			strip_packet[1] = 2 // ZPixmap
+			put_u16_le(strip_packet, 2, u16(total_bytes / 4))
+			put_u32_le(strip_packet, 4, connection.window_id)
+			put_u32_le(strip_packet, 8, connection.graphics_context)
+			put_u16_le(strip_packet, 12, u16(columns))
+			put_u16_le(strip_packet, 14, u16(rows))
+			put_u16_le(strip_packet, 16, u16(x))
+			put_u16_le(strip_packet, 18, u16(y))
+			strip_packet[20] = 0
+			strip_packet[21] = connection.root_depth
+			strip_packet[22] = 0
+			strip_packet[23] = 0
+			source := ([^]u8)(&pixels[y * width + x])[:pixel_bytes]
+			_ = memory.bytes_copy(strip_packet[24:total_bytes], source)
+			if !socket_write_all(connection.socket_descriptor, strip_packet[:total_bytes]) do return false
+		}
 	}
 	return true
 }

@@ -3,7 +3,7 @@
 Run `formula run examples/ui` on Linux or Windows. On Linux, a nonempty `WAYLAND_DISPLAY`
 selects native Wayland. Otherwise the window uses X11. Pass `backend = .Wayland` or
 `backend = .X11` to `window.run` to select one explicitly. Windows uses Win32.
-Pass `scale = 2` to double the pixels without changing layout or pointer coordinates.
+Pass `scale = 1.5` for 150% zoom. Layout and pointer events use logical coordinates.
 The program compiles offline. The executable contains the glyphs it uses.
 
 - Edit the channel name. Choose a waveform or a preset. Adjust a slider with the pointer or arrow keys.
@@ -17,7 +17,7 @@ Run `formula init my_app --template ui`. Run `formula run my_app/src`.
 
 `window.run` calls your procedure once per input event and once per repaint. Return `false` to close.
 Describe the same controls on each pass. Give each control a stable positive integer ID.
-The window keeps the order of up to 256 enabled controls for Tab. Check `state.overflow` for excess controls.
+The window grows the Tab order and clip stack as needed. Check `state.error` for allocation failures.
 
 Keep your application values outside the callback. A button returns `true` when activated.
 A checkbox, radio button, slider, text field or drop-down returns `true` when its value changes.
@@ -40,11 +40,18 @@ to the last sample. Right-click the color controls to open the context menu.
   up to, but excluding, `view.end`. A header click sets `view.sort_requested`.
   Keep the row order in your model. Use -1 for no selection or no sort.
 - Keep each node's expansion flag in your model. Draw its children only when
-  `ui.tree_node` or `ui.section` returns true. Use `ui.number_field` for an integer.
+  `ui.tree_node` or `ui.section` returns true.
   Reserve four consecutive IDs for `ui.color_picker`.
-- Draw a tooltip after its target. Draw a modal dialog last. Keep a second `ui.Context`
-  for its controls. The dialog closes on Escape or when its callback returns false.
-  These overlays share the parent window.
+- Draw a tooltip after its target. To open a separate native dialog, call
+  `window.modal(state, "Restore", 320, 90, reset_dialog)` in response to an input event.
+  The host keeps painting the owner but sends input to the dialog. Return false from
+  `reset_dialog` to dismiss it. An unhandled Escape also dismisses it.
+  Press Ctrl+R in the inspector to try it.
+
+Use `ui.number_field(state, id, bounds, &field, &value)` with a persistent `ui.Number_Field`.
+The value can be a signed or unsigned integer through 64 bits, an `f32` or an `f64`.
+Try `0,375` or `3.75e-1` in the Opacity field. Enter or loss of focus commits a valid draft.
+Escape cancels it. Call `ui.number_field_destroy(&field)` when the field goes out of use.
 
 ## Icons
 
@@ -64,20 +71,22 @@ is zero. An idle window then waits for input instead of repainting.
 
 ## Text and fonts
 
-Give `ui.Text_Field` a writable UTF-8 buffer. A separate `history` buffer holds up to 16 edits,
-limited by its byte capacity. Use `ui.value(&field)` to read the text. Copy it to keep a snapshot.
+Start with an empty `ui.Text_Field` or lend it a writable UTF-8 buffer. Text and undo history
+grow as you edit. Read the current text with `ui.value(&field)`. Copy it to keep a snapshot.
+Call `ui.text_field_reset(&field)` to clear text and history while keeping the storage.
+Call `ui.text_field_destroy(&field)` to release owned storage. The initial buffer stays yours.
 `ui.text_field` accepts one line. `ui.text_area` accepts multiple lines and scrolls on both axes.
 Use Ctrl+Home and Ctrl+End to reach the start and end of the document.
 
 Use Shift to select, Ctrl with the arrows to move by word, and Ctrl+A, C, X, V, Z and Y to
 select all, copy, cut, paste, undo and redo. Double-click to select a word.
-The X11 clipboard transfers up to 64 KiB of UTF-8.
 
 Controls use IBM Plex Mono. See `specimen` for proportional labels. `#run ui.typeface(plex.SANS)`
 and `#run ui.typeface(plex.SERIF)` rasterize the faces at compile time. The compact table covers
 printable Latin-1 and selected punctuation. To extend it, call
-`ui.glyph_cache_prepare(&cache, plex.MONO, text, entries[:])` before drawing.
-Keep the `ui.Glyph_Entry` array alive and assign `state.glyph_cache = &cache`.
+`ui.glyph_cache_prepare(&cache, plex.MONO, text)` before drawing.
+Assign `state.glyph_cache = &cache`. When no window uses the cache, call
+`ui.glyph_cache_destroy(&cache)`.
 Missing graphemes keep their UTF-8 bytes and display as `?`.
 For other sizes and code points, use `std:media/font` with the original
 [TrueType files and license](../../library/media/font/plex/).
@@ -85,6 +94,7 @@ For other sizes and code points, use `std:media/font` with the original
 ## Use your own host
 
 Keep one `ui.Context` per surface. Call `ui.begin(&state, nil, event)` for each input event.
+When the surface closes, call `ui.destroy(&state)`. With `window.run`, the host does this for you.
 Call your controls, then `ui.end(&state)`. Read `state.clipboard` before the next pass.
 Pass committed UTF-8 as `.Text` and clipboard input as `.Paste`.
 

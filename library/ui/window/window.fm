@@ -1,33 +1,43 @@
 #module window
 
+#import "std:math"
 #import "std:memory"
 #import "std:os"
 #import "std:render"
+#import "std:strings"
 #import "std:ui"
 
 Backend :: enum { Auto, Wayland, X11, Win32 }
 
 @(private)
-logical_coordinate :: proc(pixel, scale: int) -> int {
+logical_coordinate :: proc(pixel: int, scale: f64) -> int {
 	// A pointer just outside the left or top edge must remain outside.
-	return pixel / scale if pixel >= 0 else (pixel + 1) / scale - 1
+	return int(math.floor_f64(math.clamp(f64(pixel) / scale, -2147483648, 2147483647)))
 }
 
 @(private)
 Host :: struct {
+	parent, child: ^Host,
+	title: string,
+	closing: bool,
+	allocator: Allocator,
 	state: ui.Context,
 	renderer: render.Renderer,
-	pixels: []u32,
-	width, height, scale, refresh_milliseconds: int,
+	storage, pixels: []u32,
+	columns: []int,
+	width, height, refresh_milliseconds: int,
+	scale: f64,
 	backend: Backend,
 	draw: proc(state: ^ui.Context) -> bool,
 }
 
 @(private)
 dispatch :: proc(host: ^Host, event: ui.Event) -> bool {
+	if host.child != nil && event.kind != .Blur && event.kind != .Tick do return true
 	ui.begin(&host.state, nil, event)
 	defer ui.end(&host.state)
-	return host.draw(&host.state)
+	if !host.draw(&host.state) do return false
+	return host.parent == nil || !ui.shortcut(&host.state, .Escape)
 }
 
 @(private)
@@ -35,35 +45,107 @@ paint :: proc(host: ^Host) -> bool {
 	ui.begin(&host.state, &host.renderer)
 	keep_open := host.draw(&host.state)
 	ui.end(&host.state)
-	bytes := ([^]u8)(raw_data(host.pixels))[:len(host.pixels) * 4]
+	bytes := ([^]u8)(raw_data(host.storage))[:len(host.storage) * 4]
 	if !keep_open || !render.write_bgra8(&host.renderer, bytes) do return false
-	if host.scale > 1 {
-		// Expand backwards so unread pixels stay intact in the same allocation.
-		for y := host.height - 1; y >= 0; y -= 1 {
-			source := (y / host.scale) * host.renderer.width
-			for x := host.width - 1; x >= 0; x -= 1 {
-				host.pixels[y * host.width + x] = host.pixels[source + x / host.scale]
+	if host.scale != 1 {
+		// Expand backwards and shrink forwards so unread pixels stay intact.
+		expand := host.scale > 1
+		for row in 0 ..< host.height {
+			y := host.height - 1 - row if expand else row
+			source := min(host.renderer.height - 1, logical_coordinate(y, host.scale)) * host.renderer.width
+			for column in 0 ..< host.width {
+				x := host.width - 1 - column if expand else column
+				host.pixels[y * host.width + x] = host.storage[source + host.columns[x]]
 			}
 		}
 	}
 	return true
 }
 
-// Open a fixed-size software window. For each input or paint pass, describe the
-// same controls in draw. Return false from draw to close the window.
-// Scale is an integer zoom. A positive refresh interval requests periodic Tick events.
-run :: proc(title: string, width, height: int, draw: proc(state: ^ui.Context) -> bool, allocator: Allocator = os.heap_allocator(), backend: Backend = .Auto, scale: int = 1, refresh_milliseconds: int = 0) -> bool {
-	if scale < 1 || refresh_milliseconds < 0 || refresh_milliseconds > 2147483647 do return false
-	if draw == nil || width <= 0 || height <= 0 || width > 8192 / scale || height > 8192 / scale do return false
+@(private)
+initialize :: proc(host: ^Host, title: string, width, height: int, draw: proc(state: ^ui.Context) -> bool, allocator: Allocator, backend: Backend, scale: f64, refresh_milliseconds: int) -> bool {
+	if !(scale > 0) || refresh_milliseconds < 0 || refresh_milliseconds > 2147483647 do return false
+	// Native surface dimensions are signed 32-bit values. Check both byte counts before allocation.
+	if draw == nil || width <= 0 || height <= 0 || width > 2147483647 || height > 2147483647 do return false
+	if f64(width) * scale > 2147483647 || f64(height) * scale > 2147483647 do return false
+	host.width = int(math.ceiling_f64(f64(width) * scale))
+	host.height = int(math.ceiling_f64(f64(height) * scale))
+	if width * height > 0x7fffffffffffffff / 16 || host.width * host.height > 0x7fffffffffffffff / 4 do return false
+	host.allocator = allocator
+	host.state.allocator = allocator
+	host.state.window_host = host
+	host.title = strings.clone(title, allocator) or { return false }
 	frame, frame_error := memory.make_slice([4]f32, width * height, allocator)
 	if frame_error != .None do return false
-	defer memory.free_slice(frame, allocator)
-	pixels, pixels_error := memory.make_slice(u32, width * height * scale * scale, allocator)
-	if pixels_error != .None do return false
-	defer memory.free_slice(pixels, allocator)
+	host.renderer.pixels = frame
+	count := host.width * host.height
+	host.storage = memory.make_slice(u32, max(count, width * height), allocator) or { return false }
+	host.pixels = host.storage[:count]
+	if scale != 1 {
+		host.columns = memory.make_slice(int, host.width, allocator) or { return false }
+		for x in 0 ..< host.width do host.columns[x] = min(width - 1, logical_coordinate(x, scale))
+	}
 	renderer, error := render.init({backend = .Software, width = width, height = height, pixels = frame})
 	if error != .None do return false
-	host := Host{renderer = renderer, pixels = pixels, draw = draw, backend = backend,
-	             width = width * scale, height = height * scale, scale = scale, refresh_milliseconds = refresh_milliseconds}
-	return run_host(&host, title)
+	host.renderer = renderer
+	host.draw = draw
+	host.backend = backend
+	host.scale = scale
+	host.refresh_milliseconds = refresh_milliseconds
+	return true
+}
+
+@(private)
+release_host :: proc(host: ^Host) {
+	ui.destroy(&host.state)
+	memory.free_slice(host.columns, host.allocator)
+	memory.free_slice(host.storage, host.allocator)
+	memory.free_slice(host.renderer.pixels, host.allocator)
+	memory.free_string(host.title, host.allocator)
+}
+
+@(private)
+dismiss_child :: proc(parent: ^Host) {
+	child := parent.child
+	if child == nil do return
+	for child.child != nil do child = child.child
+	for child != parent {
+		owner := child.parent
+		owner.child = nil
+		release_host(child)
+		memory.free_ptr(child, owner.allocator)
+		child = owner
+	}
+}
+
+// Request an owned native window from an input callback. The owner keeps its focus order.
+// Return false from the child's draw procedure to close it. Escape also dismisses it.
+modal :: proc(state: ^ui.Context, title: string, width, height: int, draw: proc(state: ^ui.Context) -> bool) -> bool {
+	if state == nil || state.window_host == nil || state.renderer != nil || state.event.kind == .None do return false
+	parent := (^Host)(state.window_host)
+	if parent.child != nil || parent.closing do return false
+	child := memory.new(Host, parent.allocator) or { return false }
+	if !initialize(child, title, width, height, draw, parent.allocator, parent.backend, parent.scale, 0) {
+		release_host(child)
+		memory.free_ptr(child, parent.allocator)
+		return false
+	}
+	child.parent = parent
+	child.state.theme = state.theme
+	child.state.glyph_cache = state.glyph_cache
+	parent.child = child
+	state.consumed = true
+	state.active = 0
+	state.popup = 0
+	return true
+}
+
+// Open a software window. Return false from draw to close it.
+// Scale is a positive zoom factor. A positive refresh interval requests periodic Tick events.
+run :: proc(title: string, width, height: int, draw: proc(state: ^ui.Context) -> bool, allocator: Allocator = os.heap_allocator(), backend: Backend = .Auto, scale: f64 = 1, refresh_milliseconds: int = 0) -> bool {
+	host: Host
+	defer release_host(&host)
+	if !initialize(&host, title, width, height, draw, allocator, backend, scale, refresh_milliseconds) do return false
+	defer dismiss_child(&host)
+	return run_host(&host, host.title)
 }

@@ -1,32 +1,50 @@
 #module ui
 
+#import "std:collections"
 #import "std:memory"
-#import "std:sort"
 #import "std:strings"
 #import "std:text/unicode"
 #import "std:text/utf8"
 
-// Each edit reserves the larger of the removed and inserted byte counts.
-// Undo and redo exchange the bytes in place, including the selection.
+// Both byte ranges stay in history. A paste can borrow the text it replaces.
 Text_Edit :: struct {
-	offset, first, saved, current: int,
-	caret, anchor: int,
+	offset, first, removed, inserted: int,
+	caret, anchor, end_caret: int,
 }
 
-// Supply a valid UTF-8 buffer and its length. Offsets count bytes. A separate
-// history slice enables up to 16 edits. Reset the field when replacing its data.
+// Optionally supply a borrowed UTF-8 buffer and its length. Offsets count bytes.
+// The first edit selects the context allocator. Keep it alive until text_field_destroy.
+// If an edit fails, error reports the allocation failure until the next edit.
 Text_Field :: struct {
-	buffer, history: []u8,
+	buffer: []u8,
 	length, caret, anchor: int,
 	scroll, first_line: int,
-	edits: [16]Text_Edit,
-	undo_count, edit_count: int,
+	storage, history: collections.Array(u8),
+	edits: collections.Array(Text_Edit),
+	undo_count: int,
+	error: memory.Allocator_Error,
 	goal_column: int,
 	vertical: bool,
 	view_width, view_rows, caret_line, caret_end, visible_start: int,
 }
 
-// Returns a view into the caller's buffer.
+// Clears text, selection, history and scrolling. Keeps all storage for reuse.
+text_field_reset :: proc(field: ^Text_Field) {
+	field.storage.count = 0
+	field.history.count = 0
+	field.edits.count = 0
+	field^ = Text_Field{buffer = field.buffer, storage = field.storage, history = field.history, edits = field.edits}
+}
+
+// Releases owned storage and forgets the borrowed buffer.
+text_field_destroy :: proc(field: ^Text_Field) {
+	collections.array_destroy(&field.storage)
+	collections.array_destroy(&field.history)
+	collections.array_destroy(&field.edits)
+	field^ = {}
+}
+
+// Returns a view valid until the next edit, reset or destruction.
 value :: proc(field: ^Text_Field) -> string {
 	return transmute(string)field.buffer[:field.length]
 }
@@ -69,26 +87,82 @@ editor_step :: proc(text: string, offset: int, forward, words: bool) -> int {
 }
 
 @(private)
-editor_replace :: proc(field: ^Text_Field, first, last: int, insertion: string, cut: bool = false) -> bool {
-	text := value(field)
-	if len(insertion) > len(field.buffer) - field.length + (last - first) do return false
-	if text[first:last] == insertion {
+editor_record :: proc(field: ^Text_Field, allocator: Allocator, first, last: int, insertion: string) -> memory.Allocator_Error {
+	if field.edits.allocator.procedure == nil {
+		field.edits.allocator = allocator
+		field.history.allocator = allocator
+	}
+	used := 0
+	if field.undo_count > 0 {
+		previous := field.edits.data[field.undo_count - 1]
+		used = previous.offset + previous.removed + previous.inserted
+	}
+	removed := last - first
+	required := field.length - removed + len(insertion)
+	total := used + removed + len(insertion)
+	if required < 0 || total < 0 do return .Out_Of_Memory
+
+	// Reserve before discarding redo. A failed edit leaves both branches usable.
+	if error := collections.array_reserve(&field.edits, field.undo_count + 1); error != .None do return error
+	if error := collections.array_reserve(&field.history, total); error != .None do return error
+	storage := collections.Array(u8){allocator = field.edits.allocator}
+	if required > len(field.buffer) {
+		if error := collections.array_reserve(&storage, required); error != .None do return error
+	}
+
+	bytes := field.history.data[:total]
+	memory.bytes_copy(bytes[used:], field.buffer[first:last])
+	memory.bytes_copy(bytes[used + removed:], transmute([]u8)insertion)
+	if storage.capacity > 0 {
+		memory.bytes_copy(storage.data[:storage.capacity], field.buffer[:field.length])
+		collections.array_destroy(&field.storage)
+		field.storage = storage
+		field.buffer = storage.data[:storage.capacity]
+	}
+	field.history.count = total
+	field.edits.data[field.undo_count] = {used, first, removed, len(insertion), field.caret, field.anchor, 0}
+	field.undo_count += 1
+	field.edits.count = field.undo_count
+	return .None
+}
+
+@(private)
+editor_apply :: proc(field: ^Text_Field, edit: Text_Edit, forward: bool) {
+	offset, removed, inserted := edit.offset, edit.removed, edit.inserted
+	if forward {
+		offset += removed
+	} else {
+		removed, inserted = inserted, removed
+	}
+	memory.bytes_copy(field.buffer[edit.first + inserted:], field.buffer[edit.first + removed:field.length])
+	memory.bytes_copy(field.buffer[edit.first:], field.history.data[offset:offset + inserted])
+	field.length += inserted - removed
+	if field.storage.capacity > 0 do field.storage.count = field.length
+}
+
+@(private)
+editor_replace :: proc(state: ^Context, field: ^Text_Field, first, last: int, insertion: string, cut: bool = false) -> bool {
+	field.error = .None
+	if value(field)[first:last] == insertion {
 		field.caret = last
 		field.anchor = last
 		return false
 	}
-	editor_record(field, first, last, len(insertion))
-
-	end := first + len(insertion)
-	if cut {
-		// Keep the cut bytes after the new line for the host to read this pass.
-		sort.rotate(field.buffer[first:field.length], last - first)
-	} else {
-		memory.bytes_copy(field.buffer[end:], field.buffer[last:field.length])
-		memory.bytes_copy(field.buffer[first:], transmute([]u8)insertion)
+	field.error = editor_record(field, state.allocator, first, last, insertion)
+	if field.error != .None {
+		state.error = field.error
+		return false
 	}
-	field.length += end - last
+	edit := &field.edits.data[field.undo_count - 1]
+	editor_apply(field, edit^, true)
+	if cut {
+		// A later paste can reuse this view even if history grows.
+		tail := field.buffer[field.length:field.length + edit.removed]
+		memory.bytes_copy(tail, field.history.data[edit.offset:edit.offset + edit.removed])
+		state.clipboard.copy = transmute(string)tail
+	}
 	// An insertion or deletion can join clusters across the edit.
+	end := first + edit.inserted
 	start := editor_start(value(field), end)
 	iterator := utf8.decode_grapheme_iterator_make(value(field)[start:])
 	for iterator.byte_pos < end - start {
@@ -96,63 +170,19 @@ editor_replace :: proc(field: ^Text_Field, first, last: int, insertion: string, 
 	}
 	field.caret = start + iterator.byte_pos
 	field.anchor = field.caret
+	edit.end_caret = field.caret
 	return true
-}
-
-@(private)
-editor_record :: proc(field: ^Text_Field, first, last, inserted: int) {
-	size := max(last - first, inserted)
-	field.edit_count = field.undo_count
-	if size > len(field.history) {
-		field.undo_count = 0
-		field.edit_count = 0
-		return
-	}
-	used := 0
-	if field.edit_count > 0 {
-		previous := field.edits[field.edit_count - 1]
-		used = previous.offset + max(previous.saved, previous.current)
-	}
-	drop := 0
-	base := 0
-	for used - base + size > len(field.history) || field.edit_count - drop == len(field.edits) {
-		oldest := field.edits[drop]
-		base += max(oldest.saved, oldest.current)
-		drop += 1
-	}
-	if drop > 0 {
-		memory.bytes_copy(field.history, field.history[base:used])
-		used -= base
-		field.edit_count -= drop
-		for index in 0 ..< field.edit_count {
-			field.edits[index] = field.edits[index + drop]
-			field.edits[index].offset -= base
-		}
-	}
-	memory.bytes_copy(field.history[used:], field.buffer[first:last])
-	field.edits[field.edit_count] = {used, first, last - first, inserted, field.caret, field.anchor}
-	field.edit_count += 1
-	field.undo_count = field.edit_count
 }
 
 @(private)
 editor_restore :: proc(field: ^Text_Field, redo: bool) -> bool {
 	index := field.undo_count if redo else field.undo_count - 1
-	if index < 0 || index >= field.edit_count do return false
-	edit := &field.edits[index]
-	first := edit.first
-	tail := first + edit.current
-	destination := first + edit.saved
-	// Open space before growing, but preserve the old bytes before shrinking.
-	if destination > tail do memory.bytes_copy(field.buffer[destination:], field.buffer[tail:field.length])
-	for index in 0 ..< max(edit.saved, edit.current) {
-		field.buffer[first + index], field.history[edit.offset + index] = field.history[edit.offset + index], field.buffer[first + index]
-	}
-	if destination < tail do memory.bytes_copy(field.buffer[destination:], field.buffer[tail:field.length])
-	field.length += destination - tail
-	edit.saved, edit.current = edit.current, edit.saved
-	field.caret, edit.caret = edit.caret, field.caret
-	field.anchor, edit.anchor = edit.anchor, field.anchor
+	if index < 0 || index >= field.edits.count do return false
+	edit := field.edits.data[index]
+	editor_apply(field, edit, redo)
+	field.error = .None
+	field.caret = edit.end_caret if redo else edit.caret
+	field.anchor = edit.end_caret if redo else edit.anchor
 	field.undo_count = index + 1 if redo else index
 	return true
 }
@@ -226,7 +256,7 @@ editor_input :: proc(state: ^Context, field: ^Text_Field, multiline: bool) -> bo
 		state.consumed = true
 		if !editor_valid(event.text, multiline) do return false
 		field.vertical = false
-		return editor_replace(field, first, last, event.text)
+		return editor_replace(state, field, first, last, event.text)
 	}
 	if event.kind != .Key_Down || .Alt in event.modifiers || .Super in event.modifiers do return false
 	control := .Ctrl in event.modifiers
@@ -237,7 +267,7 @@ editor_input :: proc(state: ^Context, field: ^Text_Field, multiline: bool) -> bo
 	state.consumed = true
 	switch event.key {
 	case .Enter:
-		return editor_replace(field, first, last, "\n")
+		return editor_replace(state, field, first, last, "\n")
 	case .Up, .Down:
 		editor_vertical(field, event.key == .Down)
 	case .Home:
@@ -263,7 +293,7 @@ editor_input :: proc(state: ^Context, field: ^Text_Field, multiline: bool) -> bo
 				first = editor_step(text, first, false, (.Ctrl in event.modifiers))
 			}
 		}
-		return editor_replace(field, first, last, "")
+		return editor_replace(state, field, first, last, "")
 	case:
 		if !control || (.Shift in event.modifiers && event.key != .Z) || event.repeated {
 			state.consumed = false
@@ -276,9 +306,7 @@ editor_input :: proc(state: ^Context, field: ^Text_Field, multiline: bool) -> bo
 		case .C, .X:
 			if first == last do return false
 			if event.key == .X {
-				changed := editor_replace(field, first, last, "", true)
-				state.clipboard.copy = text[field.length:]
-				return changed
+				return editor_replace(state, field, first, last, "", true)
 			}
 			state.clipboard.copy = text[first:last]
 		case .V:

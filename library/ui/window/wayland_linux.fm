@@ -1,111 +1,172 @@
 #module window
 
+#import "std:memory"
 #import "std:sys/linux"
 #import "std:text/utf8"
 #import "std:ui"
 #import "std:windowing/wayland"
 
 @(private)
-wayland_input :: proc(host: ^Host, window: ^wayland.Window, input: ^Linux_Input, event: ui.Event) -> (keep_open, ok: bool) {
-	if !dispatch(host, event) do return false, true
-	action := host.state.clipboard
-	if len(action.copy) > 0 && !wayland.copy_text(window, action.copy) do return false, false
-	if action.paste {
-		input.paste_modal = host.state.modal
-		input.paste_focus = paste_target(&host.state)
-		if !wayland.paste_text(window) do return false, false
+Wayland_View :: struct {
+	host: ^Host,
+	parent, child: ^Wayland_View,
+	window: wayland.Window,
+	input: Linux_Input,
+	redraw: bool,
+}
+
+@(private)
+wayland_input :: proc(view: ^Wayland_View, event: ui.Event) -> bool {
+	host := view.host
+	view.redraw = true
+	if !dispatch(host, event) {
+		host.closing = true
+		return true
 	}
-	return true, true
+	action := host.state.clipboard
+	if len(action.copy) > 0 && !wayland.copy_text(&view.window, action.copy) do return false
+	if action.paste {
+		view.input.paste_focus = host.state.focus
+		if !wayland.paste_text(&view.window) do return false
+	}
+	return true
+}
+
+@(private)
+wayland_event :: proc(view: ^Wayland_View, message: wayland.Event) -> bool {
+	host := view.host
+	input := &view.input
+	if host.child != nil && message.kind != .Configure && message.kind != .Close && message.kind != .Blur do return true
+	event := ui.Event{x = logical_coordinate(message.x, host.scale), y = logical_coordinate(message.y, host.scale)}
+	event.modifiers = key_modifiers(message.modifiers)
+	switch message.kind {
+	case .None, .Release:
+		return true
+	case .Configure:
+		view.redraw = true
+		return true
+	case .Close:
+		host.closing = true
+		return true
+	case .Move:
+		event.kind = .Move
+	case .Button:
+		if message.button == 0x111 && message.pressed {
+			event.kind = .Context_Menu
+		} else if message.button != 0x110 {
+			return true
+		} else if message.pressed {
+			event.kind = .Press
+			event.clicks = click_count(input, event, message.time)
+		} else {
+			event.kind = .Release
+		}
+	case .Axis:
+		event.kind = .Wheel
+		event.wheel = message.wheel
+	case .Blur:
+		input^ = {paste_focus = -1}
+		event.kind = .Blur
+	case .Paste:
+		if input.paste_focus != host.state.focus do return true
+		event.kind = .Paste
+		event.text = message.text
+	case .Key:
+		symbol := message.symbol
+		event.kind = .Key_Down
+		event.key = key_from_symbol(symbol)
+		event.repeated = message.repeated
+		if event.key != .None {
+			if !wayland_input(view, event) do return false
+			if host.closing || host.child != nil do return true
+			if host.state.consumed {
+				input.accent = 0
+				return true
+			}
+		}
+		if .Ctrl in event.modifiers || .Alt in event.modifiers || .Super in event.modifiers || (symbol >= 0xffe1 && symbol <= 0xffee) do return true
+		point := committed_point(input, symbol)
+		if point == 0 do return true
+		encoded, length := utf8.encode_rune(point)
+		event.kind = .Text
+		event.key = .None
+		event.text = transmute(string)encoded[:length]
+		return wayland_input(view, event)
+	}
+	return wayland_input(view, event)
+}
+
+@(private)
+close_wayland_children :: proc(owner: ^Wayland_View) {
+	view := owner
+	for view.child != nil do view = view.child
+	for view != owner {
+		parent := view.parent
+		wayland.close(&view.window)
+		memory.free_ptr(view, parent.host.allocator)
+		parent.child = nil
+		view = parent
+	}
+	dismiss_child(owner.host)
+	owner.redraw = true
 }
 
 @(private)
 run_wayland :: proc(host: ^Host, title: string) -> bool {
-	window: wayland.Window
-	if !wayland.open(&window, title, host.width, host.height) do return false
-	defer wayland.close(&window)
-	input: Linux_Input
-	redraw := false
+	root := Wayland_View{host = host}
+	if !wayland.open(&root.window, title, host.width, host.height) do return false
+	defer wayland.close(&root.window)
+	defer close_wayland_children(&root)
 	next_tick := int(linux.monotonic_nanoseconds() / 1000000) + host.refresh_milliseconds
 	for {
-		if redraw && wayland.can_present(&window) {
-			if !paint(host) do return true
-			if !wayland.present(&window, host.pixels) do return false
-			redraw = false
-		}
 		wait := -1
 		if host.refresh_milliseconds > 0 {
 			now := int(linux.monotonic_nanoseconds() / 1000000)
-			if now >= next_tick {
+			if now >= next_tick && !host.closing {
 				next_tick = now + host.refresh_milliseconds
 				if !dispatch(host, {kind = .Tick}) do return true
-				redraw = true
+				root.redraw = true
+			}
+			wait = next_tick - now
+		}
+		view := &root
+		for view != nil {
+			current := view.host
+			if !current.closing && view.redraw && wayland.can_present(&view.window) {
+				if !paint(current) do current.closing = true
+				if !current.closing && !wayland.present(&view.window, current.pixels) do return false
+				view.redraw = false
+			}
+			if current.closing {
+				if view.parent == nil do return true
+				close_wayland_children(view.parent)
 				wait = 0
-			} else {
-				wait = next_tick - now
+				break
 			}
-		}
-		message := wayland.next(&window, wait) or { return false }
-		event := ui.Event{x = logical_coordinate(message.x, host.scale), y = logical_coordinate(message.y, host.scale)}
-		event.modifiers = key_modifiers(message.modifiers)
-		switch message.kind {
-		case .None, .Release:
-			continue
-		case .Configure:
-			redraw = true
-			continue
-		case .Close:
-			return true
-		case .Move:
-			event.kind = .Move
-		case .Button:
-			if message.button == 0x111 && message.pressed {
-				event.kind = .Context_Menu
-			} else if message.button != 0x110 {
-				continue
-			} else if message.pressed {
-				event.kind = .Press
-				event.clicks = click_count(&input, event, message.time)
-			} else {
-				event.kind = .Release
-			}
-		case .Axis:
-			event.kind = .Wheel
-			event.wheel = message.wheel
-		case .Blur:
-			input = {paste_focus = -1}
-			event.kind = .Blur
-		case .Paste:
-			if input.paste_modal != host.state.modal || input.paste_focus != paste_target(&host.state) do continue
-			event.kind = .Paste
-			event.text = message.text
-		case .Key:
-			symbol := message.symbol
-			event.kind = .Key_Down
-			event.key = key_from_symbol(symbol)
-			event.repeated = message.repeated
-			if event.key != .None {
-				keep_open, ok := wayland_input(host, &window, &input, event)
-				if !keep_open do return ok
-				redraw = true
-				if host.state.consumed {
-					input.accent = 0
-					continue
+			if current.child != nil && view.child == nil && view.window.configured {
+				child := current.child
+				if child.closing {
+					dismiss_child(current)
+					view.redraw = true
+					wait = 0
+					break
 				}
+				native := memory.new(Wayland_View, current.allocator) or { return false }
+				native.host = child
+				native.parent = view
+				if !wayland.open_modal(&native.window, &view.window, child.title, child.width, child.height) {
+					memory.free_ptr(native, current.allocator)
+					return false
+				}
+				view.input = {paste_focus = -1}
+				view.child = native
 			}
-			if .Ctrl in event.modifiers || .Alt in event.modifiers || .Super in event.modifiers || (symbol >= 0xffe1 && symbol <= 0xffee) do continue
-			point := committed_point(&input, symbol)
-			if point == 0 do continue
-			encoded, length := utf8.encode_rune(point)
-			event.kind = .Text
-			event.key = .None
-			event.text = transmute(string)encoded[:length]
-			keep_open, ok := wayland_input(host, &window, &input, event)
-			if !keep_open do return ok
-			redraw = true
-			continue
+			view = view.child
 		}
-		keep_open, ok := wayland_input(host, &window, &input, event)
-		if !keep_open do return ok
-		redraw = true
+		message := wayland.next(&root.window, wait) or { return false }
+		if message.target == nil do continue
+		target := &root
+		for target != nil && &target.window != message.target do target = target.child
+		if target != nil && !wayland_event(target, message) do return false
 	}
 }

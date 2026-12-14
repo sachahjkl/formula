@@ -1,7 +1,6 @@
 #module window
 
 #import "std:memory"
-#import "std:os"
 #import "std:sys/windows"
 #import "std:text/utf16"
 #import "std:ui"
@@ -16,7 +15,7 @@ window_procedure :: proc "win64" (window: windows.HWND, message: u32, word: uint
 	if message == windows.WM_KILLFOCUS {
 		_ = windows.PostMessageW(window, windows.WM_APP + 1, 0, 0)
 	}
-	// A modal system loop can validate the region before GetMessageW sees it.
+	// A system loop can validate the region before the host sees it.
 	if message == windows.WM_PAINT {
 		_ = windows.PostMessageW(window, windows.WM_APP + 2, 0, 0)
 	}
@@ -65,7 +64,7 @@ clipboard_write :: proc(window: windows.HWND, text: string) {
 }
 
 @(private)
-clipboard_read :: proc(window: windows.HWND) -> string {
+clipboard_read :: proc(window: windows.HWND, allocator: Allocator) -> string {
 	if !bool(windows.OpenClipboard(window)) do return ""
 	defer _ = windows.CloseClipboard()
 	block := windows.GetClipboardData(windows.CF_UNICODETEXT)
@@ -76,7 +75,7 @@ clipboard_read :: proc(window: windows.HWND) -> string {
 	units := ([^]u16)(data)[:int(windows.GlobalSize(block) / 2)]
 	count := 0
 	for count < len(units) && units[count] != 0 do count += 1
-	text, _ := utf16.decode_alloc(units[:count], .Replace, os.heap_allocator())
+	text, _ := utf16.decode_alloc(units[:count], .Replace, allocator)
 	return text
 }
 
@@ -85,13 +84,85 @@ deliver :: proc(host: ^Host, window: windows.HWND, event: ui.Event) -> bool {
 	if !dispatch(host, event) do return false
 	if len(host.state.clipboard.copy) != 0 do clipboard_write(window, host.state.clipboard.copy)
 	if host.state.clipboard.paste {
-		text := clipboard_read(window)
+		text := clipboard_read(window, host.allocator)
 		if len(text) != 0 {
-			defer memory.free_string(text, os.heap_allocator())
+			defer memory.free_string(text, host.allocator)
 			return dispatch(host, {kind = .Paste, text = text})
 		}
 	}
 	return true
+}
+
+@(private)
+Native_Window :: struct {
+	host: ^Host,
+	owner: ^Native_Window,
+	handle: windows.HWND,
+	high_surrogate: u16,
+	wheel: int,
+	tracking, dirty: bool,
+}
+
+@(private)
+open_window :: proc(native: ^Native_Window, title: string, window_class: ^windows.WNDCLASSEXW) -> bool {
+	host := native.host
+	name, error := utf16.encode_alloc(title, host.allocator)
+	if error != .None do return false
+	defer memory.free_slice(name, host.allocator)
+	style := windows.WS_CAPTION | windows.WS_SYSMENU
+	owner: windows.HWND
+	if native.owner == nil {
+		style |= windows.WS_MINIMIZEBOX
+	} else {
+		style |= windows.WS_POPUP
+		owner = native.owner.handle
+	}
+	window := windows.CreateWindowExW(0, window_class.lpszClassName, windows.wstring(&name[0]), style,
+		windows.CW_USEDEFAULT, windows.CW_USEDEFAULT, i32(host.width), i32(host.height), owner, nil, window_class.hInstance, nil)
+	if window == nil do return false
+	native.handle = window
+	if host.refresh_milliseconds > 0 && windows.SetTimer(window, 1, u32(host.refresh_milliseconds), nil) == 0 do return false
+	bounds := windows.RECT{right = i32(host.width), bottom = i32(host.height)}
+	if !bool(windows.AdjustWindowRectExForDpi(&bounds, style, windows.FALSE, 0, windows.GetDpiForWindow(window))) do return false
+	width := bounds.right - bounds.left
+	height := bounds.bottom - bounds.top
+	x, y: i32
+	flags := windows.SWP_NOZORDER | windows.SWP_NOACTIVATE
+	if owner == nil {
+		flags |= windows.SWP_NOMOVE
+	} else {
+		frame: windows.RECT
+		if !bool(windows.GetWindowRect(owner, &frame)) do return false
+		x = frame.left + (frame.right - frame.left - width) / 2
+		y = frame.top + (frame.bottom - frame.top - height) / 2
+	}
+	if !bool(windows.SetWindowPos(window, nil, x, y, width, height, flags)) do return false
+	if !paint(host) do host.closing = true
+	if host.closing do return true
+	if owner != nil {
+		if windows.GetCapture() == owner do _ = windows.ReleaseCapture()
+		_ = windows.EnableWindow(owner, windows.FALSE)
+	}
+	_ = windows.ShowWindow(window, windows.SW_SHOWNORMAL)
+	if owner != nil do _ = windows.SetFocus(window)
+	_ = windows.InvalidateRect(window, nil, windows.FALSE)
+	return true
+}
+
+@(private)
+close_window :: proc(native: ^Native_Window) -> ^Native_Window {
+	owner := native.owner
+	// Win32 chooses the next active window during destruction.
+	if owner != nil do _ = windows.EnableWindow(owner.handle, windows.TRUE)
+	if native.handle != nil do _ = windows.DestroyWindow(native.handle)
+	if owner != nil {
+		memory.free_ptr(native, owner.host.allocator)
+		dismiss_child(owner.host)
+		_ = windows.SetFocus(owner.handle)
+		owner.dirty = true
+		_ = windows.InvalidateRect(owner.handle, nil, windows.FALSE)
+	}
+	return owner
 }
 
 @(private)
@@ -109,63 +180,83 @@ run_host :: proc(host: ^Host, title: string) -> bool {
 	}
 	// The class stays registered for subsequent calls to run.
 	if windows.RegisterClassExW(&window_class) == 0 && windows.GetLastError() != 1410 do return false
-	name, error := utf16.encode_alloc(title, os.heap_allocator())
-	if error != .None do return false
-	defer memory.free_slice(name, os.heap_allocator())
-	style := windows.WS_CAPTION | windows.WS_SYSMENU | windows.WS_MINIMIZEBOX
-	width := host.width
-	height := host.height
-	window := windows.CreateWindowExW(0, window_class.lpszClassName, windows.wstring(&name[0]), style,
-		windows.CW_USEDEFAULT, windows.CW_USEDEFAULT, i32(width), i32(height), nil, nil, instance, nil)
-	if window == nil do return false
-	defer _ = windows.DestroyWindow(window)
-	if host.refresh_milliseconds > 0 && windows.SetTimer(window, 1, u32(host.refresh_milliseconds), nil) == 0 do return false
-	bounds := windows.RECT{right = i32(width), bottom = i32(height)}
-	if !bool(windows.AdjustWindowRectExForDpi(&bounds, style, windows.FALSE, 0, windows.GetDpiForWindow(window))) do return false
-	if !bool(windows.SetWindowPos(window, nil, 0, 0, bounds.right - bounds.left, bounds.bottom - bounds.top,
-		windows.SWP_NOMOVE | windows.SWP_NOZORDER | windows.SWP_NOACTIVATE)) do return false
-	if !paint(host) do return true
-	_ = windows.ShowWindow(window, windows.SW_SHOWNORMAL)
-	_ = windows.InvalidateRect(window, nil, windows.FALSE)
-
+	root := Native_Window{host = host}
+	top := &root
+	defer {
+		for top != nil do top = close_window(top)
+	}
+	if !open_window(top, title, &window_class) do return false
 	message: windows.MSG
-	high: u16
-	wheel: int
-	tracking := false
-	dirty := false
 	for {
-		result := windows.GetMessageW(&message, nil, 0, 0)
-		if result <= 0 do return result == 0
-		_ = windows.TranslateMessage(&message)
-		if message.hwnd != window {
+		// A timer or paint pass can close an owner while its modal is active.
+		for native := top; native != nil; {
+			owner := native.owner
+			if native.host.closing {
+				for top != native do top = close_window(top)
+				top = close_window(top)
+			}
+			native = owner
+		}
+		if top == nil do return true
+		if top.host.child != nil {
+			child, error := memory.new(Native_Window, top.host.allocator)
+			if error != .None do return false
+			child.owner = top
+			child.host = top.host.child
+			top = child
+			if !child.host.closing && !open_window(child, child.host.title, &window_class) do return false
+			continue
+		}
+		if !bool(windows.PeekMessageW(&message, nil, 0, 0, windows.PM_REMOVE)) {
+			if !bool(windows.WaitMessage()) do return false
+			continue
+		}
+		if message.message == windows.WM_QUIT do return true
+		native := top
+		for native != nil && native.handle != message.hwnd do native = native.owner
+		if native == nil {
+			_ = windows.TranslateMessage(&message)
 			_ = windows.DispatchMessageW(&message)
 			continue
 		}
-
+		host := native.host
+		window := native.handle
 		event: ui.Event
 		bytes: [6]u8
 		kind := message.message
+		// Input queued before EnableWindow must not reach a disabled owner.
+		if native == top {
+			_ = windows.TranslateMessage(&message)
+		} else if (kind >= windows.WM_KEYFIRST && kind <= windows.WM_KEYLAST) ||
+		          (kind >= windows.WM_MOUSEFIRST && kind <= windows.WM_MOUSEHWHEEL) || kind == windows.WM_MOUSELEAVE {
+			continue
+		}
 		switch kind {
 		case windows.WM_TIMER:
 			if message.wParam != 1 do continue
 			event.kind = .Tick
-		case windows.WM_APP:
-			return true
+		case windows.WM_APP, windows.WM_CLOSE:
+			host.closing = true
+			continue
 		case windows.WM_APP + 1:
-			high = 0
-			wheel = 0
+			native.high_surrogate = 0
+			native.wheel = 0
+			native.tracking = false
 			if windows.GetCapture() == window do _ = windows.ReleaseCapture()
 			event.kind = .Blur
 		case windows.WM_APP + 2:
 			_ = windows.InvalidateRect(window, nil, windows.FALSE)
 			continue
 		case windows.WM_PAINT:
-			if dirty && !paint(host) do return true
-			dirty = false
+			if native.dirty && !paint(host) {
+				host.closing = true
+				continue
+			}
+			native.dirty = false
 			region: windows.PAINTSTRUCT
 			device := windows.BeginPaint(window, &region)
 			if device == nil do return false
-			_ = windows.framebuffer_present(windows.Handle(device), host.pixels, width, height)
+			_ = windows.framebuffer_present(windows.Handle(device), host.pixels, host.width, host.height)
 			_ = windows.EndPaint(window, &region)
 			continue
 		case windows.WM_KEYDOWN, windows.WM_SYSKEYDOWN:
@@ -178,11 +269,11 @@ run_host :: proc(host: ^Host, title: string) -> bool {
 		case windows.WM_CHAR:
 			unit := u16(message.wParam)
 			if utf16.is_high_surrogate(u32(unit)) {
-				high = unit
+				native.high_surrogate = unit
 				continue
 			}
-			units := [2]u16{high, unit}
-			high = 0
+			units := [2]u16{native.high_surrogate, unit}
+			native.high_surrogate = 0
 			if unit < 32 || unit == 127 do continue
 			start := 1
 			if units[0] != 0 do start = 0
@@ -191,7 +282,7 @@ run_host :: proc(host: ^Host, title: string) -> bool {
 			event.kind = .Text
 			event.text = transmute(string)bytes[:count]
 		case windows.WM_MOUSELEAVE:
-			tracking = false
+			native.tracking = false
 			event.kind = .Move
 			event.x = -1
 			event.y = -1
@@ -202,9 +293,9 @@ run_host :: proc(host: ^Host, title: string) -> bool {
 			case windows.WM_RBUTTONDOWN:
 				event.kind = .Context_Menu
 			case windows.WM_MOUSEMOVE:
-				if !tracking {
+				if !native.tracking {
 					track := windows.TRACKMOUSEEVENT{cbSize = u32(size_of(windows.TRACKMOUSEEVENT)), dwFlags = windows.TME_LEAVE, hwndTrack = window}
-					tracking = bool(windows.TrackMouseEvent(&track))
+					native.tracking = bool(windows.TrackMouseEvent(&track))
 				}
 				event.kind = .Move
 			case windows.WM_LBUTTONDOWN, windows.WM_LBUTTONDBLCLK:
@@ -220,9 +311,9 @@ run_host :: proc(host: ^Host, title: string) -> bool {
 				if !bool(windows.ScreenToClient(window, &point)) do continue
 				event.x = int(point.x)
 				event.y = int(point.y)
-				wheel += int(i16((message.wParam >> 16) & 0xFFFF))
-				event.wheel = wheel / int(windows.WHEEL_DELTA)
-				wheel %= int(windows.WHEEL_DELTA)
+				native.wheel += int(i16((message.wParam >> 16) & 0xFFFF))
+				event.wheel = native.wheel / int(windows.WHEEL_DELTA)
+				native.wheel %= int(windows.WHEEL_DELTA)
 				if event.wheel == 0 do continue
 				event.kind = .Wheel
 			}
@@ -237,8 +328,8 @@ run_host :: proc(host: ^Host, title: string) -> bool {
 		if windows.GetKeyState(windows.VK_MENU) < 0 do event.modifiers += {.Alt}
 		if windows.GetKeyState(0x5B) < 0 || windows.GetKeyState(0x5C) < 0 do event.modifiers += {.Super}
 		if event.kind == .Key_Down || event.kind == .Text do event.repeated = (message.lParam & (1 << 30)) != 0
-		if !deliver(host, window, event) do return true
-		if !dirty do _ = windows.InvalidateRect(window, nil, windows.FALSE)
-		dirty = true
+		if !deliver(host, window, event) do host.closing = true
+		if !native.dirty do _ = windows.InvalidateRect(window, nil, windows.FALSE)
+		native.dirty = true
 	}
 }

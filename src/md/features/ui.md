@@ -4,7 +4,7 @@ A form, debug menu or inspector needs a keyboard contract more than a scene grap
 Keep application values in ordinary variables. A frame describes the visible controls in tab order.
 Stable nonzero IDs survive label changes and conditional rows. No tree, global context or retained
 callbacks are needed. A vertical layout can supply rectangles, but explicit rectangles remain useful
-for overlays. Use caller storage for the pixels and editable text.
+for overlays. The host owns the pixels. Each editor can start with a borrowed text buffer.
 
 Feed one event per pass in delivery order. A paint pass has no event. A host can process events
 without painting by passing a null renderer. Paint only when state changes. Tab uses the previous
@@ -23,7 +23,8 @@ or download can change the result. Rasterize the common glyphs once at compile t
 Use coverage masks for anti-aliasing. A desaturated blue marks the focused title or control.
 Title bars have a one-pixel outline on all four sides. Tabs keep their outline when keyboard
 focus moves into the panel. The outline communicates selection independently of focus.
-The CPU renderer clips each control. Avoid system calls, font loading and allocation in widgets.
+The CPU renderer clips each control. Grow storage on demand and reuse it across passes.
+Do not truncate the focus order or clip stack.
 
 The source tree must suffice to build a desktop tool. Dynamic loading of a toolkit breaks that
 contract just as linking one does. The optional window adapter uses native Wayland, X11 or
@@ -38,17 +39,25 @@ Keep the adapter outside the widget module so another host can supply its own ev
 The host sets one modifier bit set per input. Match a shortcut by exact equality so that
 Ctrl+Shift+S cannot also trigger Ctrl+S. Key repeat belongs to editing and navigation, not commands.
 An idle window waits for events. A caller can request a periodic tick to display external frames.
-Keep controls in logical coordinates when presentation uses an integral scale.
+Keep controls in logical coordinates. A fractional zoom rounds the surface size up.
+Map the pointer and the displayed pixels through the same inverse transform.
 
 Rows, columns and grids distribute integer remainders without gaps. Resizable splits use pointer
 capture. A scroll viewport clips painting and hit testing together. Large lists draw only visible
 rows. A modal dialog or context menu owns input until dismissed and restores focus. A tooltip
-never takes focus. Keep these surfaces in the same frame rather than opening OS windows.
+never takes focus. Menus and tooltips share the surface. A modal dialog has its own native
+window, renderer and focus order. Link it to the owner in the window system. Keep servicing
+the owner's window while suppressing its input. Closing the child restores the owner's focus.
+Request creation during an input pass. The host owns the child until dismissal or shutdown.
 
 Tables, trees and folding sections borrow the caller's data and expansion state. Numeric controls
 and color pickers report changes like sliders. A multiline editor uses the same grapheme and
-selection rules as a field. Bound undo storage explicitly and invalidate redo on a new edit.
-Use caller-prepared glyph caches for text outside the built-in Latin tables.
+selection rules as a field. Grow edit records and history bytes with the document. Discard
+redo on a new edit. Release owned storage when the editor closes. Keep partial decimal
+and exponent input separate from the last valid value. Parse floats at the destination precision.
+Prepare glyphs outside the built-in Latin tables before drawing. Grow the cache with the
+distinct characters in the text. Keep the actual bitmap sizes for application fonts.
+The cache owns this storage until the caller rebuilds or destroys it.
 
 ## Vector icons
 
