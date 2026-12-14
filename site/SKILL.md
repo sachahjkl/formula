@@ -130,6 +130,11 @@ Imports bind directories or collections:
 - With `#import "std:math"`, use `speed := 12 * math.metre / math.second`. Addition and subtraction require equal dimensions.
 - Use `type_info(T).fields` and `type_info(T).variants` at runtime or in `#run`. Use `#for field in type_info(T).fields` for typed access with `value.(field)`.
 - Use `match := find &p in players where p.id == id` to borrow the first match. Check for `nil` before writing. Keep the backing storage alive.
+- Group `next left = right` and `next right = left` on separate lines. End with `commit`. For cross-row reads, use `commit using scratch[:]`. Destinations must be disjoint.
+- Use `with handle := open(path) or_return { ... }` for a unique owner with one visible `@(release)` procedure. Do not consume the owner inside the block.
+- Mark direct transitions with `@(consume)`. Pass the unique local by value. Bind the new state from the first result before continuing.
+- On amd64, use `@(stack_bytes = 256, no_alloc, nonblocking)` to check a procedure and its callees. Build the program to check the final stack frames.
+- Add `#explain` after a procedure signature to inspect IR bounds checks, copies and loop vectorization. Use `#assert_vectorized(amd64)` on a release build to require a transformed loop.
 - Use `collections.diff_sorted` for strictly ordered snapshots and `collections.index_by` for repeated lookup. Supply the index slots. Check duplicate positions before lookup.
 - With `std:encoding/wire`, annotate integer fields with `wire.Magic` or `wire.Order`. Use `@(wire.Count{"count"})` on a fixed array after its count field. Check the error from `wire.read` or `wire.write`.
 - Use `io.cursor_choice` for alternatives. Call `io.cursor_cut` after an unambiguous prefix. Use `reflect.migrate(old, defaults)` with explicit Rename, Drop and Convert notes for record changes.

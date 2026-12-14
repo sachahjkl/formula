@@ -9,6 +9,9 @@ RESOURCE_PARTIAL :: u8(8)
 RESOURCE_LIVE :: u8(1)
 RESOURCE_RESERVED :: u8(2)
 RESOURCE_RELEASED :: u8(4)
+RESOURCE_CONSUMED :: u8(16)
+RESOURCE_INPUT :: u8(32)
+RESOURCE_EMPTY :: u8(64)
 
 Resource_Local :: struct {
 	symbol: u32,
@@ -16,6 +19,7 @@ Resource_Local :: struct {
 	owner: u32,
 	state: u8,
 	cleanup_depth: u32,
+	with_owner: bool,
 	acquisition: u32,
 	success_symbol: u32,
 	temporary: u32,
@@ -26,6 +30,9 @@ Resource_Walk :: struct {
 	file: File_Id,
 	depth: u32,
 	defer_depth: u32,
+	loop_base: u32,
+	loop_count: u32,
+	loop_post: u32,
 	records: []u32,
 	locals: collections.Stack(Resource_Local),
 	branches: collections.Stack(Resource_Local),
@@ -48,7 +55,6 @@ check_resource_contracts :: proc(p: ^Program) {
 		}
 		w.records[s.type_id] = sid
 	}
-	if len(w.records) == 0 do return
 	w.locals = collections.stack_make([]Resource_Local{}, allocator)
 	w.branches = collections.stack_make([]Resource_Local{}, allocator)
 	w.expressions = collections.stack_make([]u32{}, allocator)
@@ -60,11 +66,14 @@ check_resource_contracts :: proc(p: ^Program) {
 		declaration := p.files[w.file].ast.nodes[s.decl_node]
 		if declaration.kind != .Decl_Proc || declaration.c == 0 do continue
 		w.locals.count = 0
+		if declaration.contracts & parser.CONTRACT_CONSUME != 0 do resource_inputs(&w, sid)
+		if len(w.records) == 0 do continue
 		_ = resource_statement(&w, declaration.c)
 	}
 }
 
-resource_record :: proc(w: ^Resource_Walk, type_id: Type_Id, flag: u16) -> u32 {
+resource_record :: proc(w: ^Resource_Walk, type_id: Type_Id, flag: u32) -> u32 {
+	if len(w.records) == 0 do return 0
 	kind := type_id
 	if flag == parser.CONTRACT_RETAINED && w.p.types[kind].kind == .Pointer do kind = w.p.types[kind].element_type
 	sid := w.records[kind]
@@ -149,8 +158,11 @@ resource_expression :: proc(w: ^Resource_Walk, root: u32) {
 		case .Expr_Proc_Lit, .Expr_Run: continue
 		case .Expr_Call, .Expr_Compound:
 			retained := n.kind == .Expr_Compound && resource_record(w, f.node_types[node], parser.CONTRACT_RETAINED) != 0
-			acquire := contract_flags(w.p, resource_callee(w, node)) & parser.CONTRACT_ACQUIRE != 0
+			callee := resource_callee(w, node)
+			flags := contract_flags(w.p, callee)
+			acquire := flags & parser.CONTRACT_ACQUIRE != 0
 			for argument := n.b; argument != 0; argument = f.ast.nodes[argument].next {
+				if flags & parser.CONTRACT_CONSUME != 0 && resource_consume(w, node, argument, node == root) do continue
 				if acquire {
 					local := resource_address(w, argument)
 					if local != nil {
@@ -173,11 +185,16 @@ resource_expression :: proc(w: ^Resource_Walk, root: u32) {
 			operator := f.ast.tokens[n.token].kind
 			if operator == .Equal_Equal || operator == .Bang_Equal {
 				field := f.ast.nodes[n.a] if f.ast.nodes[n.b].kind == .Expr_Nil else f.ast.nodes[n.b]
-				if (f.ast.nodes[n.a].kind == .Expr_Nil || f.ast.nodes[n.b].kind == .Expr_Nil) && field.kind == .Expr_Selector && resource_local(w, field.a) != nil do continue
+				if (f.ast.nodes[n.a].kind == .Expr_Nil || f.ast.nodes[n.b].kind == .Expr_Nil) && field.kind == .Expr_Selector {
+					local := resource_local(w, field.a)
+					if local != nil && local.state & RESOURCE_CONSUMED == 0 do continue
+				}
 			}
 		case .Expr_Ident:
 			local := resource_local(w, node)
-			if local != nil && local.state & RESOURCE_RELEASED != 0 {
+			if local != nil && local.state & RESOURCE_CONSUMED != 0 {
+				contract_error(w.p, w.file, node, "cannot use a consumed unique value", local.owner)
+			} else if local != nil && local.state & RESOURCE_RELEASED != 0 {
 				contract_error(w.p, w.file, node, "cannot use a released unique value", local.owner)
 			}
 		}
@@ -192,7 +209,7 @@ resource_address :: proc(w: ^Resource_Walk, argument: u32) -> ^Resource_Local {
 	f := &w.p.files[w.file]
 	value := f.ast.nodes[argument]
 	if value.kind == .Field_Init do value = f.ast.nodes[value.a]
-	if value.kind != .Expr_Unary || f.ast.tokens[value.token].kind != .Ampersand do return nil
+	if value.kind != .Expr_Unary || (f.ast.tokens[value.token].kind != .Ampersand && value.flags & parser.NODE_FLAG_WITH == 0) do return nil
 	local := resource_local(w, value.a)
 	if local == nil || local.owner == 0 do return nil
 	return local
@@ -205,7 +222,10 @@ resource_release :: proc(w: ^Resource_Walk, node: u32) {
 	for argument := f.ast.nodes[node].b; argument != 0; argument = f.ast.nodes[argument].next {
 		local := resource_address(w, argument)
 		// The argument expression already reports a read after release.
-		if local == nil || local.state & RESOURCE_RELEASED != 0 do continue
+		if local == nil || local.state & (RESOURCE_RELEASED | RESOURCE_CONSUMED) != 0 do continue
+		// The lexical walk also sees releases through aliases and error-only defers.
+		if local.with_owner do continue
+		local.with_owner = f.ast.nodes[node].flags & parser.NODE_FLAG_WITH != 0
 		if local.state & RESOURCE_RESERVED != 0 || local.state == 0 {
 			contract_error(w.p, w.file, node, "cannot release a unique value twice", local.owner)
 			continue
@@ -234,6 +254,9 @@ resource_binding :: proc(w: ^Resource_Walk, target, value: u32, declaration: boo
 	resource_expression(w, value)
 	if !declaration && left.kind == .Expr_Selector {
 		owner := resource_local(w, left.a)
+		if owner != nil && owner.state & RESOURCE_CONSUMED != 0 {
+			contract_error(w.p, w.file, target, "cannot write a consumed unique value", owner.owner)
+		}
 		if owner != nil && owner.owner != 0 && (owner.state == 0 || owner.state == RESOURCE_RELEASED) {
 			owner.state = RESOURCE_PARTIAL
 		}
@@ -248,7 +271,10 @@ resource_binding :: proc(w: ^Resource_Walk, target, value: u32, declaration: boo
 	}
 	if declaration {
 		symbol := f.node_symbols[target]
-		if symbol < LOCAL_SYMBOL_BASE do return
+		if symbol < LOCAL_SYMBOL_BASE {
+			resource_discard(w, value)
+			return
+		}
 		kind := w.p.locals[symbol - LOCAL_SYMBOL_BASE].type_id
 		owner := resource_record(w, kind, parser.CONTRACT_UNIQUE)
 		if owner == 0 && w.p.types[kind].kind != .String do return
@@ -257,7 +283,10 @@ resource_binding :: proc(w: ^Resource_Walk, target, value: u32, declaration: boo
 		_ = collections.stack_push(&w.locals, local)
 	} else {
 		local := resource_local(w, target)
-		if local == nil do return
+		if local == nil {
+			resource_discard(w, value)
+			return
+		}
 		local.temporary = resource_origin(w, value)
 		if local.owner == 0 do return
 		if local.state & (RESOURCE_LIVE | RESOURCE_RESERVED) != 0 {
@@ -340,7 +369,7 @@ resource_branches :: proc(w: ^Resource_Walk, root: u32) -> bool {
 				branch = clause.next
 				done = has_default && branch == 0
 			case .Stmt_For, .Stmt_For_Range, .Stmt_For_In, .Stmt_For_Zip:
-				falls = resource_statement(w, clause.d if clause.kind == .Stmt_For else clause.c)
+				falls = resource_loop(w, branch, base, count)
 				branch = 0
 			case:
 				falls = resource_statement(w, branch)
@@ -351,6 +380,7 @@ resource_branches :: proc(w: ^Resource_Walk, root: u32) -> bool {
 			local := &w.locals.items[i]
 			if falls {
 				joined := &w.branches.items[base+2*i+1]
+				if reachable && local.owner != 0 && (joined.state == 0) != (local.state == 0) do joined.state |= RESOURCE_EMPTY
 				joined.state |= local.state
 				if local.state & RESOURCE_RESERVED != 0 do joined.cleanup_depth = local.cleanup_depth
 				if !reachable {
@@ -385,6 +415,7 @@ resource_statement :: proc(w: ^Resource_Walk, node: u32) -> bool {
 	n := f.ast.nodes[node]
 	#partial switch n.kind {
 	case .Stmt_Block:
+		if n.flags & parser.NODE_FLAG_WITH != 0 do with_scope(w, n.a)
 		return resource_list(w, n.a)
 	case .Stmt_Var_Decl, .Stmt_Assign:
 		declaration := n.kind == .Stmt_Var_Decl
@@ -395,6 +426,7 @@ resource_statement :: proc(w: ^Resource_Walk, node: u32) -> bool {
 		}
 	case .Stmt_Expr:
 		resource_expression(w, n.a)
+		resource_discard(w, n.a)
 		resource_release(w, n.a)
 	case .Stmt_Defer:
 		if n.flags & parser.NODE_FLAG_DEFER_ON_ERROR == 0 {
@@ -407,7 +439,7 @@ resource_statement :: proc(w: ^Resource_Walk, node: u32) -> bool {
 		for value := n.a; value != 0; value = f.ast.nodes[value].next {
 			resource_expression(w, value)
 			local := resource_local(w, value)
-			if local != nil && local.owner != 0 && local.state == RESOURCE_LIVE {
+			if local != nil && local.owner != 0 && (local.state == RESOURCE_LIVE || local.state == RESOURCE_INPUT) {
 				local.state = RESOURCE_RELEASED
 			} else {
 				resource_store(w, value, false)
@@ -418,6 +450,7 @@ resource_statement :: proc(w: ^Resource_Walk, node: u32) -> bool {
 	case .Stmt_If, .Stmt_Switch:
 		start := w.locals.count
 		_ = resource_statement(w, n.d if n.kind == .Stmt_If else n.c)
+		if n.kind == .Stmt_Switch do resource_expression(w, n.a)
 		falls := resource_branches(w, node)
 		if falls do resource_exit(w, start, 0)
 		w.locals.count = start
@@ -426,9 +459,23 @@ resource_statement :: proc(w: ^Resource_Walk, node: u32) -> bool {
 		if f.node_symbols[node] == 1 do return resource_statement(w, n.b)
 		if f.node_symbols[node] == 2 do return resource_statement(w, n.c)
 	case .Stmt_Labeled: return resource_statement(w, n.a)
+	case .Stmt_Continue:
+		resource_back_edge(w, node)
+		resource_exit(w, w.loop_count, node)
+		return false
 	case .Stmt_Push_Context: return resource_statement(w, n.b)
 	case .Stmt_For, .Stmt_For_Range, .Stmt_For_In, .Stmt_For_Zip:
-		return resource_branches(w, node)
+		start := w.locals.count
+		if n.kind == .Stmt_For {
+			_ = resource_statement(w, n.a)
+		} else {
+			if n.kind == .Stmt_For_Range do resource_expression(w, n.a)
+			for source := n.b; source != 0; source = f.ast.nodes[source].next do resource_expression(w, source)
+		}
+		falls := resource_branches(w, node)
+		if falls do resource_exit(w, start, 0)
+		w.locals.count = start
+		return falls
 	}
 	return true
 }

@@ -4,9 +4,6 @@ Each step adds one capability to a compiler that works, and has the measures tha
 
 ## Now
 
-- **Process collections in one pass.** Search, compare sorted states, index records and apply simultaneous updates. [Design](src/md/features/everyday.md).
-- **Bound resources and tasks.** Check resource lifetimes, protocol transitions and execution budgets. Join child tasks at scope exit. [Design](src/md/features/everyday.md).
-- **Explain and reproduce results.** Track incremental changes, replay events, reduce failing properties and inspect compiler decisions. [Design](src/md/features/everyday.md).
 - **Unify reflection.** Move remaining library and host queries to [type descriptors](src/md/features/type_data.md). Retire counted literals when the pinned sources use the new spelling.
 
 

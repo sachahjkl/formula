@@ -784,24 +784,12 @@ Slice_Step :: struct {
 
 // Capture each descriptor and scalar in source order. The postfix steps
 // live only in the compiler. The generated loop needs one index.
-lower_slice_elementwise :: proc(lower: ^Lowerer, node: u32, element_type: checker.Type_Id, op: lexer.Token_Kind) #no_bounds_check {
+lower_slice_steps :: proc(lower: ^Lowerer, node: u32, element_type: checker.Type_Id, steps: ^collections.Stack(Slice_Step)) #no_bounds_check {
 	p := lower.program
 	f := &p.files[lower.file_index]
 	n := f.ast.nodes[node]
-	fn := lower.function
-	kind, scalar := ir_type_from_checker(p, element_type)
-	if !scalar || ir_type_is_vector(kind) {
-		lower_reject(lower, node)
-		return
-	}
-	size := ir_constant_new(fn, .Integer_64, i64(p.types[checker.type_unwrap_distinct(p, element_type)].size))
-	signed := checker.type_is_signed(p, element_type)
-	destination := lower_value_address(lower, n.a, f.node_types[n.a])
-	destination_pointer := lower_load(lower, destination, .Integer_64, 0)
-	destination_length := lower_load(lower, destination, .Integer_64, 8)
 	allocator := memory.arena_allocator(lower.arena)
 	pending := collections.Stack(checker.Slice_Visit){allocator = allocator}
-	steps := collections.Stack(Slice_Step){allocator = allocator}
 	if !lower_push(lower, &pending, checker.Slice_Visit{node = n.b}) do return
 	for pending.count > 0 {
 		operand, operation := checker.slice_expression_next(p, lower.file_index, &pending, true)
@@ -821,23 +809,140 @@ lower_slice_elementwise :: proc(lower: ^Lowerer, node: u32, element_type: checke
 		} else {
 			step.value = lower_convert(lower, lower_expr_scalar(lower, operand), operand_type, element_type)
 		}
-		if lower.failed || !lower_push(lower, &steps, step) do return
+		if lower.failed || !lower_push(lower, steps, step) do return
 	}
-	bytes := lower_binary(lower, .Multiply, .Integer_64, destination_length, size)
-	for step in steps.items[:steps.count] {
-		if step.pointer == NO_VALUE do continue
-		same_length := lower_binary(lower, .Equal, .Unsigned_8, step.value, destination_length)
-		lower_trap_unless(lower, same_length, "slice assignment requires equal lengths", step.token)
-		// Unsigned distances avoid forming an address past either slice.
-		forward := lower_binary(lower, .Subtract, .Integer_64, step.pointer, destination_pointer)
-		backward := lower_binary(lower, .Subtract, .Integer_64, destination_pointer, step.pointer)
-		after := lower_binary(lower, .Greater_Equal, .Unsigned_8, forward, bytes)
-		before := lower_binary(lower, .Greater_Equal, .Unsigned_8, backward, bytes)
-		disjoint := lower_binary(lower, .Bit_And, .Unsigned_8, after, before)
-		identical := lower_binary(lower, .Equal, .Unsigned_8, step.pointer, destination_pointer)
-		lower_trap_unless(lower, lower_binary(lower, .Bit_Or, .Unsigned_8, identical, disjoint), "slice assignment rejects partial overlap", step.token)
+}
+
+Slice_Write :: struct {
+	token: u32,
+	pointer, bytes, scratch, value: Value_Id,
+	first, end: u32,
+}
+
+// Unsigned distances avoid forming an address past either range.
+lower_disjoint :: proc(lower: ^Lowerer, left, left_bytes, right, right_bytes: Value_Id) -> Value_Id {
+	forward := lower_binary(lower, .Subtract, .Integer_64, right, left)
+	backward := lower_binary(lower, .Subtract, .Integer_64, left, right)
+	after := lower_binary(lower, .Greater_Equal, .Unsigned_8, forward, left_bytes)
+	before := lower_binary(lower, .Greater_Equal, .Unsigned_8, backward, right_bytes)
+	return lower_binary(lower, .Bit_And, .Unsigned_8, after, before)
+}
+
+// The same schedule handles a single bulk assignment and a next group.
+lower_next_group :: proc(lower: ^Lowerer, first: u32, single: bool = false) {
+	p := lower.program
+	f := &p.files[lower.file_index]
+	fn := lower.function
+	allocator := memory.arena_allocator(lower.arena)
+	writes := collections.Stack(Slice_Write){allocator = allocator}
+	steps := collections.Stack(Slice_Step){allocator = allocator}
+	length := NO_VALUE
+	size := NO_VALUE
+	scratch := NO_VALUE
+	scratch_length := NO_VALUE
+	scratch_token := u32(0)
+	slices := 0
+	element := checker.TYPE_INVALID
+	operator := lexer.Token_Kind.Assign
+	for node := first; node != parser.NO_NODE; node = f.ast.nodes[node].next {
+		item := f.ast.nodes[node]
+		target_type := f.node_types[item.a]
+		if item.kind == .Stmt_Expr {
+			address := lower_value_address(lower, item.a, target_type)
+			scratch = lower_load(lower, address, .Integer_64)
+			scratch_length = lower_load(lower, address, .Integer_64, 8)
+			scratch_token = item.token
+			break
+		}
+		write := Slice_Write{token = item.token, scratch = NO_VALUE, value = NO_VALUE}
+		member, operation, slice := checker.slice_assignment(p, lower.file_index, node)
+		if slice {
+			element = member
+			operator = operation
+			address := lower_value_address(lower, item.a, target_type)
+			write.pointer = lower_load(lower, address, .Integer_64)
+			rows := lower_load(lower, address, .Integer_64, 8)
+			if length == NO_VALUE {
+				length = rows
+				size = ir_constant_new(fn, .Integer_64, i64(p.types[checker.type_unwrap_distinct(p, element)].size))
+			} else {
+				lower_trap_unless(lower, lower_binary(lower, .Equal, .Unsigned_8, rows, length), "next destinations require equal lengths", item.token)
+			}
+			write.bytes = lower_binary(lower, .Multiply, .Integer_64, length, size)
+			write.first = steps.count
+			lower_slice_steps(lower, node, element, &steps)
+			write.end = steps.count
+			slices += 1
+		} else {
+			write.pointer = lower_address(lower, item.a)
+			write.bytes = ir_constant_new(fn, .Integer_64, i64(p.types[target_type].size))
+			write.value = lower_convert(lower, lower_expr_scalar(lower, item.b), f.node_types[item.b], target_type)
+		}
+		if lower.failed || !lower_push(lower, &writes, write) do return
+		if single do break
 	}
-	elements := lower_value_list(lower, steps.count)
+	if lower.failed do return
+	targets := writes.items[:writes.count]
+	operations := steps.items[:steps.count]
+	zero := ir_constant_new(fn, .Integer_64, 0)
+	for write, index in targets {
+		for other in targets[:index] {
+			valid := lower_disjoint(lower, write.pointer, write.bytes, other.pointer, other.bytes)
+			if (write.value == NO_VALUE) != (other.value == NO_VALUE) {
+				valid = lower_binary(lower, .Bit_Or, .Unsigned_8, valid, lower_binary(lower, .Equal, .Unsigned_8, length, zero))
+			}
+			lower_trap_unless(lower, valid, "next rejects overlapping destinations", write.token)
+		}
+	}
+	if slices > 0 {
+		bytes := lower_binary(lower, .Multiply, .Integer_64, length, size)
+		scratch_bytes := NO_VALUE
+		if scratch != NO_VALUE {
+			columns := ir_constant_new(fn, .Integer_64, i64(slices))
+			capacity := lower_binary(lower, .Divide, .Integer_64, scratch_length, columns)
+			lower_trap_unless(lower, lower_binary(lower, .Greater_Equal, .Unsigned_8, capacity, length), "commit scratch is too short", scratch_token)
+			scratch_bytes = lower_binary(lower, .Multiply, .Integer_64, bytes, columns)
+			cursor := scratch
+			for &write in targets {
+				valid := lower_disjoint(lower, scratch, scratch_bytes, write.pointer, write.bytes)
+				if write.value != NO_VALUE do valid = lower_binary(lower, .Bit_Or, .Unsigned_8, valid, lower_binary(lower, .Equal, .Unsigned_8, length, zero))
+				lower_trap_unless(lower, valid, "commit scratch overlaps a destination", scratch_token)
+				if write.value != NO_VALUE do continue
+				write.scratch = cursor
+				cursor = lower_binary(lower, .Add, .Integer_64, cursor, bytes)
+			}
+		}
+		for step in operations {
+			if step.pointer == NO_VALUE do continue
+			same_length := lower_binary(lower, .Equal, .Unsigned_8, step.value, length)
+			lower_trap_unless(lower, same_length, "slice assignment requires equal lengths", step.token)
+			if scratch != NO_VALUE {
+				lower_trap_unless(lower, lower_disjoint(lower, step.pointer, bytes, scratch, scratch_bytes), "commit scratch overlaps a source", scratch_token)
+				continue
+			}
+			for write in targets {
+				if write.value != NO_VALUE do continue
+				disjoint := lower_disjoint(lower, step.pointer, bytes, write.pointer, bytes)
+				identical := lower_binary(lower, .Equal, .Unsigned_8, step.pointer, write.pointer)
+				message := "slice assignment rejects partial overlap" if single else "next needs commit using scratch for partial overlap"
+				lower_trap_unless(lower, lower_binary(lower, .Bit_Or, .Unsigned_8, identical, disjoint), message, step.token)
+			}
+		}
+		if lower.failed do return
+		lower_slice_rows(lower, targets, operations, element, operator, length, size, false)
+		if scratch != NO_VALUE && !lower.failed do lower_slice_rows(lower, targets, operations, element, operator, length, size, true)
+	}
+	for write in targets {
+		if write.value != NO_VALUE do lower_store(lower, write.pointer, write.value)
+	}
+}
+
+lower_slice_rows :: proc(lower: ^Lowerer, targets: []Slice_Write, steps: []Slice_Step, element: checker.Type_Id, op: lexer.Token_Kind, destination_length, size: Value_Id, publish: bool) {
+	fn := lower.function
+	kind, _ := ir_type_from_checker(lower.program, element)
+	signed := checker.type_is_signed(lower.program, element)
+	elements := lower_value_list(lower, u32(len(steps)))
+	results := lower_value_list(lower, u32(len(targets)))
 	if lower.failed do return
 	entry := lower.current_block
 	header := lower_block_new(lower)
@@ -851,22 +956,35 @@ lower_slice_elementwise :: proc(lower: ^Lowerer, node: u32, element_type: checke
 	lower_seal_block(lower, exit)
 	lower.current_block = body
 	offset := lower_binary(lower, .Multiply, .Integer_64, index, size)
-	count := u32(0)
-	for step in steps.items[:steps.count] {
-		if step.operator != .Invalid {
-			count -= 2
-			elements[count] = lower_arithmetic(lower, step.operator, kind, signed, elements[count], elements[count + 1], step.token)
-		} else if step.pointer != NO_VALUE {
-			elements[count] = lower_load(lower, lower_binary(lower, .Add, .Integer_64, step.pointer, offset), kind)
-		} else {
-			elements[count] = step.value
+	for write, position in targets {
+		if write.value != NO_VALUE do continue
+		if publish {
+			results[position] = lower_load(lower, lower_binary(lower, .Add, .Integer_64, write.scratch, offset), kind)
+			continue
 		}
-		count += 1
+		count := u32(0)
+		for step in steps[write.first:write.end] {
+			if step.operator != .Invalid {
+				count -= 2
+				elements[count] = lower_arithmetic(lower, step.operator, kind, signed, elements[count], elements[count + 1], step.token)
+			} else if step.pointer != NO_VALUE {
+				elements[count] = lower_load(lower, lower_binary(lower, .Add, .Integer_64, step.pointer, offset), kind)
+			} else {
+				elements[count] = step.value
+			}
+			count += 1
+		}
+		results[position] = elements[0]
+		if op != .Assign {
+			target := lower_binary(lower, .Add, .Integer_64, write.pointer, offset)
+			results[position] = lower_arithmetic(lower, op, kind, signed, lower_load(lower, target, kind), elements[0], write.token)
+		}
 	}
-	target := lower_binary(lower, .Add, .Integer_64, destination_pointer, offset)
-	result := elements[0]
-	if op != .Assign do result = lower_arithmetic(lower, op, kind, signed, lower_load(lower, target, kind), result, n.token)
-	lower_store(lower, target, result)
+	for write, position in targets {
+		if write.value != NO_VALUE do continue
+		base := write.scratch if !publish && write.scratch != NO_VALUE else write.pointer
+		lower_store(lower, lower_binary(lower, .Add, .Integer_64, base, offset), results[position])
+	}
 	next := lower_binary(lower, .Add, .Integer_64, index, ir_constant_new(fn, .Integer_64, 1))
 	lower_emit_jump(lower, header)
 	if lower.failed do return
