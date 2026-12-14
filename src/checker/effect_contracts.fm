@@ -16,6 +16,7 @@ Effect_Source :: struct {
 	last_call: u32,
 	blocking: u32,
 	requires_active: u32,
+	allocates: u32,
 }
 
 Effect_Node :: struct {
@@ -24,7 +25,7 @@ Effect_Node :: struct {
 }
 
 // A procedure literal has its own symbol. An expansion runs in the caller instead.
-effect_calls :: proc(p: ^Program, sources: []Effect_Source, calls: ^collections.Stack(Effect_Call)) -> bool {
+effect_calls :: proc(p: ^Program, sources: []Effect_Source, calls: ^collections.Stack(Effect_Call), check_allocation: bool) -> bool {
 	pending := collections.stack_make([]Effect_Node{}, context.temp_allocator)
 	defer collections.stack_release(&pending)
 	for caller in u32(1) ..< p.symbol_count {
@@ -47,7 +48,15 @@ effect_calls :: proc(p: ^Program, sources: []Effect_Source, calls: ^collections.
 					if !collections.stack_push(&pending, Effect_Node{instance.body_file, instance.body_node}) do return false
 					target = instance.macro_sym
 				}
-				if target != 0 && target < p.symbol_count && p.symbols[target].kind == .Proc {
+				resolved := target != 0 && target < p.symbol_count && p.symbols[target].kind == .Proc
+				indirect := false
+				if !resolved && check_allocation && int(node.a) < len(file.node_types) {
+					// Casts and intrinsics also use call syntax. Only procedure values need proof.
+					kind := p.types[file.node_types[node.a]].kind
+					indirect = kind == .Proc || kind == .Closure
+					target = 0
+				}
+				if resolved || indirect {
 					call := Effect_Call{caller, target, item.file, item.node, sources[target].last_call}
 					if !collections.stack_push(calls, call) do return false
 					sources[target].last_call = calls.count
@@ -66,18 +75,20 @@ effect_calls :: proc(p: ^Program, sources: []Effect_Source, calls: ^collections.
 	return true
 }
 
-EFFECT_CONTRACTS :: parser.CONTRACT_BLOCKING | parser.CONTRACT_NONBLOCKING | parser.CONTRACT_ACTIVE | parser.CONTRACT_REQUIRES_ACTIVE
+CONTEXT_CONTRACTS :: parser.CONTRACT_BLOCKING | parser.CONTRACT_NONBLOCKING | parser.CONTRACT_ACTIVE | parser.CONTRACT_REQUIRES_ACTIVE
+EFFECT_CONTRACTS :: CONTEXT_CONTRACTS | parser.CONTRACT_NO_ALLOC | parser.CONTRACT_ALLOCATES
 
 check_effect_contracts :: proc(p: ^Program) {
 	// Importing std:os brings in blocking declarations even without a boundary to check.
-	needs_graph := false
+	check_context := false
+	check_allocation := false
 	previous_errors := p.error_count
 	for sid in u32(1) ..< p.symbol_count {
 		symbol := &p.symbols[sid]
 		if symbol.kind != .Proc do continue
 		flags := contract_flags(p, sid) & EFFECT_CONTRACTS
 		if flags == 0 do continue
-		if symbol.is_foreign || symbol.is_asm || !abi_has_context(p, symbol.abi_id) {
+		if flags & CONTEXT_CONTRACTS != 0 && (symbol.is_foreign || symbol.is_asm || !abi_has_context(p, symbol.abi_id)) {
 			contract_error(p, symbol.file_index, symbol.decl_node, "the procedure needs a context for its effect contract", sid)
 		}
 		if flags & parser.CONTRACT_BLOCKING != 0 && flags & parser.CONTRACT_NONBLOCKING != 0 {
@@ -86,9 +97,13 @@ check_effect_contracts :: proc(p: ^Program) {
 		if flags & parser.CONTRACT_ACTIVE != 0 && flags & parser.CONTRACT_REQUIRES_ACTIVE != 0 {
 			contract_error(p, symbol.file_index, symbol.decl_node, "the procedure cannot both supply and require active state", sid)
 		}
-		if flags != parser.CONTRACT_BLOCKING do needs_graph = true
+		if flags & parser.CONTRACT_NO_ALLOC != 0 && flags & parser.CONTRACT_ALLOCATES != 0 {
+			contract_error(p, symbol.file_index, symbol.decl_node, "the #no_alloc procedure cannot declare allocation", sid)
+		}
+		if flags & (CONTEXT_CONTRACTS & ~parser.CONTRACT_BLOCKING) != 0 do check_context = true
+		if flags & parser.CONTRACT_NO_ALLOC != 0 do check_allocation = true
 	}
-	if !needs_graph || p.error_count != previous_errors do return
+	if (!check_context && !check_allocation) || p.error_count != previous_errors do return
 
 	effects, failure := memory.make_slice(u16, int(p.symbol_count), memory.arena_allocator(p.arena))
 	sources, source_failure := memory.make_slice(Effect_Source, int(p.symbol_count), context.temp_allocator)
@@ -97,16 +112,27 @@ check_effect_contracts :: proc(p: ^Program) {
 		return
 	}
 	defer memory.free(sources, context.temp_allocator)
-	p.contract_effects = effects
+	if check_context do p.contract_effects = effects
 	queue := collections.stack_make([]u32{}, context.temp_allocator)
 	defer collections.stack_release(&queue)
+	// Symbol zero is the unknown target of every unresolved indirect call.
+	if check_allocation {
+		effects[0] = parser.CONTRACT_ALLOCATES
+		if !collections.stack_push(&queue, u32(0)) {
+			p.table_full = true
+			return
+		}
+	}
 	for sid in u32(1) ..< p.symbol_count {
 		symbol := &p.symbols[sid]
 		if symbol.kind != .Proc do continue
 		flags := contract_flags(p, sid)
+		if !check_context do flags &= ~CONTEXT_CONTRACTS
+		if !check_allocation do flags &= ~parser.CONTRACT_ALLOCATES
 		effects[sid] = flags
 		if flags & EFFECT_CONTRACTS == 0 do continue
 		if flags & parser.CONTRACT_BLOCKING != 0 do sources[sid].blocking = sid
+		if flags & parser.CONTRACT_ALLOCATES != 0 do sources[sid].allocates = sid
 		if flags & parser.CONTRACT_REQUIRES_ACTIVE != 0 do sources[sid].requires_active = sid
 		if !collections.stack_push(&queue, sid) {
 			p.table_full = true
@@ -115,7 +141,7 @@ check_effect_contracts :: proc(p: ^Program) {
 	}
 	calls := collections.stack_make([]Effect_Call{}, context.temp_allocator)
 	defer collections.stack_release(&calls)
-	if !effect_calls(p, sources, &calls) {
+	if !effect_calls(p, sources, &calls, check_allocation) {
 		p.table_full = true
 		return
 	}
@@ -124,11 +150,12 @@ check_effect_contracts :: proc(p: ^Program) {
 		sid := queue.items[index]
 		for link := sources[sid].last_call; link != 0; link = calls.items[link - 1].previous {
 			caller := calls.items[link - 1].caller
-			added := effects[sid] & (parser.CONTRACT_BLOCKING | parser.CONTRACT_REQUIRES_ACTIVE) & ~effects[caller]
+			added := effects[sid] & (parser.CONTRACT_BLOCKING | parser.CONTRACT_REQUIRES_ACTIVE | parser.CONTRACT_ALLOCATES) & ~effects[caller]
 			if effects[caller] & parser.CONTRACT_ACTIVE != 0 do added &= ~parser.CONTRACT_REQUIRES_ACTIVE
 			if added == 0 do continue
 			effects[caller] |= added
 			if added & parser.CONTRACT_BLOCKING != 0 do sources[caller].blocking = sources[sid].blocking
+			if added & parser.CONTRACT_ALLOCATES != 0 do sources[caller].allocates = sources[sid].allocates
 			if added & parser.CONTRACT_REQUIRES_ACTIVE != 0 do sources[caller].requires_active = sources[sid].requires_active
 			if !collections.stack_push(&queue, caller) {
 				p.table_full = true
@@ -137,6 +164,7 @@ check_effect_contracts :: proc(p: ^Program) {
 		}
 	}
 	for index in u32(0) ..< queue.count {
+		if effects[queue.items[index]] & CONTEXT_CONTRACTS == 0 do continue
 		symbol := &p.symbols[queue.items[index]]
 		if symbol.uses_context || !abi_has_context(p, symbol.abi_id) do continue
 		p.has_context_use = true
@@ -150,6 +178,13 @@ check_effect_contracts :: proc(p: ^Program) {
 		caller := &p.symbols[call.caller]
 		flags := effects[call.caller]
 		source := sources[call.callee]
+		if flags & parser.CONTRACT_NO_ALLOC != 0 && effects[call.callee] & parser.CONTRACT_ALLOCATES != 0 {
+			if source.allocates == 0 {
+				program_error(p, call.file, error_place_node(call.node), "the #no_alloc procedure reaches an indirect call that can allocate")
+			} else {
+				contract_error(p, call.file, call.node, "the #no_alloc procedure cannot call an allocating procedure", source.allocates)
+			}
+		}
 		if flags & parser.CONTRACT_NONBLOCKING != 0 && source.blocking != 0 {
 			contract_error(p, call.file, call.node, "the nonblocking procedure cannot make a blocking call", source.blocking)
 		}

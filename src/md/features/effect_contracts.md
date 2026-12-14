@@ -20,3 +20,11 @@ Blocking alone has no observer. Validate declarations but skip the graph in
 that case, since importing `std:os` already brings in blocking procedures.
 A procedure cannot both forbid and declare blocking. Supplying active state
 and requiring the caller to supply it are mutually exclusive contracts.
+
+`#no_alloc` is a static boundary. Mark allocation primitives with
+`#allocates`, including arena paths that never call an allocator callback.
+Propagate possible allocation along the same reverse edges as blocking.
+An unresolved procedure or closure call has no proof of allocation freedom.
+Treat it as a call to one unknown allocating target. A resolved constant
+instead uses its actual procedure. Neither allocation flag needs a context
+or a runtime check.

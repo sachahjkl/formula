@@ -4,8 +4,7 @@ Each step adds one capability to a compiler that works, and has the measures tha
 
 ## Now
 
-- **Use types as data.** Share [type descriptors](src/md/features/type_data.md) between compile time and runtime. Specialize loops over constant collections.
-- **Simplify collection syntax.** Support [typed array literals and implicit iteration](src/md/features/type_data.md) and migrate existing sources with the distributed compiler.
+- **Unify reflection.** Move remaining library and host queries to [type descriptors](src/md/features/type_data.md). Retire counted literals when the pinned sources use the new spelling.
 
 
 ## Next

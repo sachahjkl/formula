@@ -122,6 +122,12 @@ Imports bind directories or collections:
 - SIMD vectors: `#simd[N]T` (16-byte SSE2 vectors such as `#simd[4]u32`, `#simd[4]f32`, `#simd[2]f64`).
 - Arrays and slices: fixed `[N]T`, inferred length `int.[10, 20, 30]`, enumerated `[Enum]T`, slice `[]T`, slicing `a[lo:hi]`.
 - In `for values { ... }`, use `it` for the element and `it_index` for the index. Use explicit names for nested loops.
+- Use `points: [2]Point = [.{x = 1}, .{x = 2}]` with a known destination. Use `squares := int.[for i in 0..<16 yield i*i]` for constant bounds. Split a fixed array with `first, ..rest := squares`.
+- In `for positions, velocities { it.0 += it.1 * dt }`, the shortest input determines the length. A field projection such as `players[:].health` aliases its rows and retains their stride.
+- Use `dst[:] = a[:] * scale + b[:]` for equal lengths. Exact aliases work. Partial overlap traps before the first write.
+- Use `#assert(!compiles(expr))` to check a rejected expression without running it. Use `proc() #no_alloc` to reject calls that reach `#allocates` or unknown indirect targets.
+- A generator can return a `Code` value from `#code { ... }`. Use `#insert derive_decoder(Packet)` to check the selected block in the caller's scope.
+- With `#import "std:math"`, use `speed := 12 * math.metre / math.second`. Addition and subtraction require equal dimensions.
 - Use `type_info(T).fields` and `type_info(T).variants` at runtime or in `#run`. Use `#for field in type_info(T).fields` for typed access with `value.(field)`.
 - Preview syntax changes with `formula migrate src`. Apply them with `formula migrate --apply src`. Verify with `formula migrate --check src`.
 - Pointers: single pointer `^T`, multi-pointer `[^]T` (supports `p[i]`), `^volatile T`, `[^]volatile T` (stripping `volatile` requires an explicit cast).
