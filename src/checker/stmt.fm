@@ -483,6 +483,7 @@ Comptime_For_Kind :: enum u8 {
 	Struct_Field  = 0,
 	Enum_Variant  = 1,
 	Union_Variant = 2,
+	Element       = 3,
 }
 
 Comptime_For_Binding :: struct {
@@ -744,7 +745,8 @@ check_parallel_lhs_write :: proc(bc: ^Body_Checker, lhs_node: u32) {
 body_lookup_comptime_for :: proc(bc: ^Body_Checker, name: string) -> (idx: u32, found: bool) {
 	if bc == nil do return 0, false
 	for i := int(bc.comptime_for_count) - 1; i >= 0; i -= 1 {
-		if bc.comptime_for_binds[i].name == name do return u32(i), true
+		binding := bc.comptime_for_binds[i]
+		if binding.name == name do return u32(i), binding.kind != .Element
 	}
 	return 0, false
 }
@@ -1084,6 +1086,11 @@ body_typed_constant :: proc(bc: ^Body_Checker, name: string, token: u32, value_n
 		return
 	}
 	run_value_record(p, bc.proc_symbol, rtid, cid)
+	body_bind_constant(bc, token, name, declared, cid)
+}
+
+body_bind_constant :: proc(bc: ^Body_Checker, token: u32, name: string, declared: Type_Id, cid: u32) {
+	p := bc.program
 	if !body_local_const_room(bc, token) do return
 	agg_sym := u32(0)
 	if !type_is_register_kind(p, declared) && int(p.symbol_count) < CAP_SYMBOLS {
@@ -1576,6 +1583,36 @@ range_bound_check :: proc(bc: ^Body_Checker, node: u32, type_id: Type_Id) -> boo
 	program_error_typed(p, bc.file_index, error_place_node(node), "the bound of a range is an integer of at most 64 bits or an enumeration, not a value of the type ", type_id, "")
 	return false
 }
+
+// Keep the owner of a descriptor range so value.(field) remains a typed place.
+comptime_for_descriptor :: proc(bc: ^Body_Checker, node: u32) -> (argument: u32, variants: bool) {
+	p := bc.program
+	nodes := p.files[bc.file_index].ast.nodes
+	selector := nodes[node]
+	if selector.kind != .Expr_Selector do return 0, false
+	member := node_tok_text(p, bc.file_index, selector.token)
+	if member != "fields" && member != "variants" do return 0, false
+	call := nodes[selector.a]
+	if call.kind != .Expr_Call || nodes[call.a].kind != .Expr_Ident || node_tok_text(p, bc.file_index, nodes[call.a].token) != "type_info" do return 0, false
+	if call.b == parser.NO_NODE || nodes[call.b].next != parser.NO_NODE do return 0, false
+	return call.b, member == "variants"
+}
+
+comptime_for_constant :: proc(bc: ^Body_Checker, token: u32, name: string, value: Comptime_Value) {
+	if name == "_" do return
+	p := bc.program
+	if value.type_id == TYPE_TYPEID && value.int_val > 0 && value.int_val < i64(p.type_count) {
+		body_local_type_push(bc, token, name, Type_Id(value.int_val))
+		return
+	}
+	constant := comptime_commit_simple(p, value)
+	if constant == 0 {
+		comptime_commit_error(p, nil, bc.file_index, token)
+		return
+	}
+	body_bind_constant(bc, token, name, value.type_id, constant)
+}
+
 check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 	if #unlikely(node == parser.NO_NODE || bc.hit_polymorphic_call) do return
 	p := bc.program
@@ -2641,28 +2678,6 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			}
 		}
 		if amd64_only do bc.amd64_scope_depth -= 1
-	case .Stmt_For:
-		body_push_scope(bc)
-		if n.a != parser.NO_NODE do check_stmt(bc, n.a)
-		if bc.flow.on do flow_target_begin(bc, node, .Loop)
-		if n.b != parser.NO_NODE {
-			if condition_type := check_expr(bc, n.b, TYPE_BOOL); condition_type != TYPE_BOOL do condition_check(bc, "for", n.b, condition_type)
-		}
-		// The check reads the statement after each turn before the body: its writes would come before the writes of the
-		// body, so the walk of the writes skips them, and the end of the loop reads them.
-		if n.c != parser.NO_NODE {
-			bc.flow.skip_writes += 1
-			check_stmt(bc, n.c)
-			bc.flow.skip_writes -= 1
-		}
-		bc.loop_depth += 1
-		if (n.flags & parser.NODE_FLAG_SIMD_FOR) != 0 && stmt_contains_simd_forbidden(p, bc.file_index, n.d) {
-			program_error(p, bc.file_index, n.token, "for #simd refuses branches")
-		}
-		check_stmt(bc, n.d)
-		if bc.flow.on do flow_loop_end(bc)
-		bc.loop_depth -= 1
-		body_pop_scope(bc)
 	case .Stmt_For_Range:
 		body_push_scope(bc)
 		st := check_expr(bc, n.a, TYPE_INVALID)
@@ -2703,9 +2718,35 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			bc.parallel_local_floor = prev_par_floor
 		}
 		body_pop_scope(bc)
-	case .Stmt_For_In:
+	case .Stmt_For, .Stmt_For_In:
 		body_push_scope(bc)
-		iter_t := check_expr(bc, n.b, TYPE_INVALID)
+		implicit := n.kind == .Stmt_For
+		iter_t := TYPE_INVALID
+		if implicit {
+			if n.a != parser.NO_NODE do check_stmt(bc, n.a)
+			if bc.flow.on do flow_target_begin(bc, node, .Loop)
+			if n.b != parser.NO_NODE do iter_t = check_expr(bc, n.b, TYPE_BOOL)
+			if (n.flags & parser.NODE_FLAG_FOR_EXPRESSION) == 0 || iter_t == TYPE_INVALID || type_is_boolean(p, iter_t) {
+				if n.b != parser.NO_NODE do condition_check(bc, "for", n.b, iter_t)
+				// The flow walk processes the writes of the post statement after the body.
+				if n.c != parser.NO_NODE {
+					bc.flow.skip_writes += 1
+					check_stmt(bc, n.c)
+					bc.flow.skip_writes -= 1
+				}
+				bc.loop_depth += 1
+				if (n.flags & parser.NODE_FLAG_SIMD_FOR) != 0 && stmt_contains_simd_forbidden(p, bc.file_index, n.d) {
+					program_error(p, bc.file_index, n.token, "for #simd refuses branches")
+				}
+				check_stmt(bc, n.d)
+				if bc.flow.on do flow_loop_end(bc)
+				bc.loop_depth -= 1
+				body_pop_scope(bc)
+				return
+			}
+		} else {
+			iter_t = check_expr(bc, n.b, TYPE_INVALID)
+		}
 		if iter_t == TYPE_INVALID {
 			body_pop_scope(bc)
 			return
@@ -2721,13 +2762,13 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 		}
 		if t.kind == .Slice || t.kind == .Rel_Slice || t.kind == .Array {
 			elem_type = t.element_type
-			if (t.kind == .Array || t.kind == .Slice) && t.index_enum != 0 do idx_type = t.index_enum
+			if !implicit && (t.kind == .Array || t.kind == .Slice) && t.index_enum != 0 do idx_type = t.index_enum
 		} else if t.kind == .String {
 			elem_type = TYPE_RUNE
 		} else if t.kind == .Bit_Set {
 			elem_type = t.element_type
-			if t.size == 16 do idx_type = iter_t
-		} else if t.kind == .Tuple && t.field_count >= 2 && p.fields[t.first_field + t.field_count - 1].type_id == TYPE_BOOL {
+			if !implicit && t.size == 16 do idx_type = iter_t
+		} else if !implicit && t.kind == .Tuple && t.field_count >= 2 && p.fields[t.first_field + t.field_count - 1].type_id == TYPE_BOOL {
 			elem_type = p.fields[t.first_field].type_id
 			if t.field_count >= 3 do idx_type = p.fields[t.first_field + 1].type_id
 		} else if iter_t == TYPE_TYPEID && node_sym_is_type(f.node_symbols[n.b]) {
@@ -2736,9 +2777,15 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 				elem_type = etid
 			} else {
 				program_error(p, bc.file_index, n.token, "for-in requires a slice, array, or string")
+				if implicit && bc.flow.on do flow_loop_end(bc)
 				body_pop_scope(bc)
 				return
 			}
+		} else if implicit {
+			condition_check(bc, "for", n.b, iter_t)
+			if bc.flow.on do flow_loop_end(bc)
+			body_pop_scope(bc)
+			return
 		} else {
 			program_error(p, bc.file_index, n.token, "for-in requires a slice, array, or string")
 			body_pop_scope(bc)
@@ -2752,43 +2799,50 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			bc.parallel_depth += 1
 		}
 		by_ref := (n.flags & parser.NODE_FLAG_BY_REF) != 0
-		val_name := node_tok_text(p, bc.file_index, n.token)
-		vlid := body_add_variable(bc, val_name, elem_type, by_ref)
+		vlid: u32
+		if implicit {
+			// Implicit names need no unused-variable warnings.
+			vlid = body_add_local(bc, "it", elem_type, false, 0)
+			_ = body_add_local(bc, "it_index", TYPE_INT, false, 0)
+		} else {
+			val_name := node_tok_text(p, bc.file_index, n.token)
+			vlid = body_add_variable(bc, val_name, elem_type, by_ref)
+			idx_name := "_"
+			if n.a != 0 do idx_name = node_tok_text(p, bc.file_index, n.a - 1)
+			_ = body_add_variable(bc, idx_name, idx_type)
+		}
 		if t.is_soa && by_ref {
 			p.locals[vlid].is_soa_ref = true
 			p.locals[vlid].soa_iter_type = t_tid
 		}
-		idx_name := "_"
-		if n.a != 0 do idx_name = node_tok_text(p, bc.file_index, n.a - 1)
-		ilid := body_add_variable(bc, idx_name, idx_type)
 		// Store val_lid in node_symbols[node]; idx_lid is always val_lid + 1.
 		// Array, slice, string, and rel_slice loops allocate `__for_iter` at val_lid + 2 so the
-		// iterable expression is evaluated once before the loop. Enum-indexed arrays and slices
+		// iterable expression is evaluated once before the loop. Named loops over enum-indexed arrays and slices
 		// also allocate a 64-bit signed slot counter at val_lid + 3 so narrow or unsigned enum
 		// backing types (e.g. enum u8) never wrap around.
 		if t.kind == .Array {
 			iter_slot_type := type_pointer(p, t_tid, false) if (is_ptr_arr || expr_is_lvalue(p, bc.file_index, n.b)) else t_tid
 			_ = body_add_local(bc, "__for_iter", iter_slot_type, false, 0)
-			if t.index_enum != 0 {
+			if !implicit && t.index_enum != 0 {
 				_ = body_add_local(bc, "__for_slot", TYPE_INT, false, 0)
 			}
 		} else if t.kind == .Slice || t.kind == .String {
 			_ = body_add_local(bc, "__for_iter", iter_t, false, 0)
-			if t.kind == .Slice && t.index_enum != 0 {
+			if !implicit && t.kind == .Slice && t.index_enum != 0 {
 				_ = body_add_local(bc, "__for_slot", TYPE_INT, false, 0)
 			}
 		} else if t.kind == .Rel_Slice {
 			_ = body_add_local(bc, "__for_iter", type_slice(p, t.element_type), false, 0)
 		}
-		_ = ilid
 		f.node_symbols[node] = LOCAL_SYMBOL_BASE + vlid
 		f.node_types[node] = elem_type
 		bc.loop_depth += 1
-		if bc.flow.on do flow_target_begin(bc, node, .Loop)
-		if (n.flags & parser.NODE_FLAG_SIMD_FOR) != 0 && stmt_contains_simd_forbidden(p, bc.file_index, n.c) {
+		if !implicit && bc.flow.on do flow_target_begin(bc, node, .Loop)
+		body := n.d if implicit else n.c
+		if (n.flags & parser.NODE_FLAG_SIMD_FOR) != 0 && stmt_contains_simd_forbidden(p, bc.file_index, body) {
 			program_error(p, bc.file_index, n.token, "for #simd refuses branches")
 		}
-		check_stmt(bc, n.c)
+		check_stmt(bc, body)
 		if bc.flow.on do flow_loop_end(bc)
 		bc.loop_depth -= 1
 		if is_parallel {
@@ -3321,7 +3375,9 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			return
 		}
 		target_tid := TYPE_INVALID
-		if bc.comptime_for_count > 0 && n.b != parser.NO_NODE {
+		argument, is_variants := comptime_for_descriptor(bc, n.b)
+		if n.d != 0 do is_variants = (n.flags & parser.NODE_FLAG_CT_FOR_VARIANTS) != 0
+		if n.d != 0 && bc.comptime_for_count > 0 && n.b != parser.NO_NODE {
 			tn := f.ast.nodes[n.b]
 			if tn.kind == .Type_Named && tn.a != 0 && tn.b == parser.NO_NODE && node_tok_text(p, bc.file_index, tn.token) == "type" {
 				qname := node_tok_text(p, bc.file_index, tn.a - 1)
@@ -3335,49 +3391,76 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 				}
 			}
 		}
-		if target_tid == TYPE_INVALID {
+		if n.d != 0 && target_tid == TYPE_INVALID {
 			target_tid = resolve_type_node(p, bc.file_index, n.b)
 		}
-		if target_tid == TYPE_INVALID do return
-		ut := type_unwrap_distinct(p, target_tid)
-		ensure_type_layout(p, ut)
-		ensure_type_notes(p, target_tid, nil)
-		if ut != target_tid do ensure_type_notes(p, ut, nil)
-		if p.types[ut].kind == .Bit_Field {
-			ff := p.types[ut].first_field
-			fc := p.types[ut].field_count
-			for i in u32(0) ..< fc {
-				fld := &p.fields[ff + i]
-				if !fld.notes_evaluated {
-					fld.notes_evaluated = true
-					if fld.note_list != parser.NO_NODE {
-						first, ncount := eval_note_list(p, fld.note_file, fld.note_list, nil)
-						fld.first_note = first
-						fld.note_count = ncount
+		if argument != parser.NO_NODE {
+			if check_expr(bc, argument, TYPE_TYPEID) == TYPE_INVALID do return
+			target_tid = extract_typeid_from_expr(p, bc.file_index, argument)
+			if target_tid == TYPE_INVALID {
+				program_error(p, bc.file_index, error_place_node(argument), "#for requires a constant type for type_info")
+				return
+			}
+		}
+		collection: Comptime_Value
+		bkind := Comptime_For_Kind.Struct_Field
+		count := u32(0)
+		if n.d == 0 && argument == parser.NO_NODE {
+			source := f.ast.nodes[n.b]
+			is_run := source.kind == .Expr_Run
+			expression := source.a if is_run else n.b
+			collection_type := check_expr(bc, expression, TYPE_INVALID)
+			if collection_type == TYPE_INVALID do return
+			errors_before := p.error_count
+			constant, _, ok := eval_comptime_run(p, bc.file_index, expression, collection_type, bc, !is_run)
+			if !ok {
+				if p.error_count == errors_before && !bc.hit_polymorphic_call && !(p.waiting_mode && p.waiting_hit) {
+					program_error(p, bc.file_index, error_place_node(n.b), "#for requires a compile-time constant collection")
+				}
+				return
+			}
+			collection = p.comptime_values[constant]
+			bkind = .Element
+			target_tid = collection.type_id
+			length, known := constant_object_length(p, collection)
+			if !known || length > CAP_COMPTIME_VALUES {
+				program_error(p, bc.file_index, error_place_node(n.b), "#for requires a constant collection of at most 131072 elements")
+				return
+			}
+			count = u32(length)
+		} else {
+			if target_tid == TYPE_INVALID do return
+			ut := type_unwrap_distinct(p, target_tid)
+			ensure_type_layout(p, ut)
+			ensure_type_notes(p, target_tid, nil)
+			if ut != target_tid do ensure_type_notes(p, ut, nil)
+			if p.types[ut].kind == .Bit_Field {
+				ff := p.types[ut].first_field
+				fc := p.types[ut].field_count
+				for i in u32(0) ..< fc {
+					fld := &p.fields[ff + i]
+					if !fld.notes_evaluated {
+						fld.notes_evaluated = true
+						if fld.note_list != parser.NO_NODE {
+							first, ncount := eval_note_list(p, fld.note_file, fld.note_list, nil)
+							fld.first_note = first
+							fld.note_count = ncount
+						}
 					}
 				}
 			}
-		}
-
-		is_variants := (n.flags & parser.NODE_FLAG_CT_FOR_VARIANTS) != 0
-		bkind := Comptime_For_Kind.Struct_Field
-		count := u32(0)
-		if !is_variants {
-			if p.types[ut].kind != .Struct && p.types[ut].kind != .Bit_Field {
-				program_error(p, bc.file_index, n.token, "#fields(T) requires a struct or bit_field type")
-				return
-			}
-			bkind = .Struct_Field
 			count = p.types[ut].field_count
-		} else {
-			if p.types[ut].kind == .Enum {
+			if !is_variants {
+				if p.types[ut].kind != .Struct && p.types[ut].kind != .Bit_Field {
+					program_error(p, bc.file_index, n.token, "#for over fields requires a struct or bit_field type")
+					return
+				}
+			} else if p.types[ut].kind == .Enum {
 				bkind = .Enum_Variant
-				count = p.types[ut].field_count
 			} else if p.types[ut].kind == .Union {
 				bkind = .Union_Variant
-				count = p.types[ut].field_count
 			} else {
-				program_error(p, bc.file_index, n.token, "#variants(E) requires an enum or union type")
+				program_error(p, bc.file_index, n.token, "#for over variants requires an enum or union type")
 				return
 			}
 		}
@@ -3390,6 +3473,10 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			return
 		}
 		body_sz := count_ast_subtree(f.ast.nodes, n.c, true)
+		if u64(count) * u64(body_sz) + 2 > 0xffffffff {
+			program_error(p, bc.file_index, n.token, "#for generates too many syntax nodes")
+			return
+		}
 		total_nodes := u32(2) + count * body_sz
 		iter_bytes, ok3 := memory.arena_allocate_bytes_uninitialized(p.arena, int(count) * size_of(u32), align_of(u32))
 		if !ok3 {
@@ -3459,11 +3546,14 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 
 		val_name := node_tok_text(p, bc.file_index, n.token)
 		idx_name := node_tok_text(p, bc.file_index, n.a - 1) if n.a != 0 else ""
+		if f.ast.tokens[n.token].kind == .Directive {
+			val_name = "it"
+			idx_name = "it_index"
+		}
 		saved_fi := bc.file_index
 		bc.file_index = gen_fi
 		for i in u32(0) ..< count {
 			body_push_scope(bc)
-			saved_plc := p.local_const_count
 			bc.comptime_for_binds[bc.comptime_for_count] = Comptime_For_Binding{
 				name       = val_name,
 				kind       = bkind,
@@ -3472,28 +3562,21 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 				depth      = bc.scope_depth,
 			}
 			bc.comptime_for_count += 1
-			if len(idx_name) > 0 && idx_name != "_" && int(p.comptime_value_count) < len(p.comptime_values) && body_local_const_room(bc, n.token) {
-				icid := comptime_value_add(p)
-				p.comptime_values[icid] = Comptime_Value{kind = .Int, type_id = TYPE_INT, int_val = i64(i)}
-				bc.local_consts[bc.local_const_count] = Local_Const{
-					name     = idx_name,
-					comptime_id    = icid,
-					type_id  = TYPE_INT,
-					depth    = bc.scope_depth,
-					scope_id = bc.current_scope,
+			if bkind == .Element {
+				element, ok := constant_object_index(p, collection, u64(i))
+				if !ok || element.kind == .Invalid {
+					program_error(p, bc.file_index, n.token, "#for cannot read this constant element")
+					bc.comptime_for_count -= 1
+					body_pop_scope(bc)
+					break
 				}
-				bc.local_const_count += 1
-				if int(p.local_const_count) < len(p.local_const_names) {
-					p.local_const_names[p.local_const_count] = idx_name
-					p.local_const_vals[p.local_const_count] = i64(i)
-					p.local_const_comptime_ids[p.local_const_count] = icid
-					p.local_const_count += 1
-					bc.local_consts[bc.local_const_count - 1].in_program = true
-				}
+				comptime_for_constant(bc, n.token, val_name, element)
+			}
+			if len(idx_name) > 0 {
+				comptime_for_constant(bc, n.token, idx_name, Comptime_Value{kind = .Int, type_id = TYPE_INT, int_val = i64(i)})
 			}
 			check_stmt(bc, iter_nodes[i])
 			bc.comptime_for_count -= 1
-			p.local_const_count = saved_plc
 			body_pop_scope(bc)
 			if bc.hit_polymorphic_call do break
 		}
