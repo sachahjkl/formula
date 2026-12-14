@@ -30,7 +30,9 @@ the host's multiarch layout and the Nix store paths out of the compiler. The sta
 initializes process state such as the environment before `main`. The linker diagnoses missing
 symbols, including those from `std:sys/dynlib`. No C compiler is required.
 On a standard glibc system, specify the x86-64 interpreter because GNU ld can default to
-`/lib/ld64.so.1`. On NixOS the binutils wrapper selects the interpreter paired with its libc.
+`/lib/ld64.so.1`. If the selected linker has a Nix interpreter configuration, let the wrapper
+select the loader paired with its libc. A Nix shell on Ubuntu also has a host libc.
+Using its loader with the shell's libc breaks their private symbol contract.
 The workspace dynamic writer expects explicit library and interpreter choices and cannot check
 the host's exports. Keep those explicit build programs independent of this host link step.
 
