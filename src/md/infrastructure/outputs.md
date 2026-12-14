@@ -17,6 +17,23 @@ The compiler gives facts: the image of the program (its bytes, rebases, referenc
 | A Windows executable (PE32+ `.exe`) | `library/binary/pe` (`std:binary/pe`) with `library/sys/windows` (`std:sys/windows`), run by the build program | Native Windows x86-64 programs (`SUBSYSTEM_WINDOWS_CUI` / `SUBSYSTEM_WINDOWS_GUI`), cross-compiled with no external linker |
 | A dynamic Linux executable (ELF64) | `library/binary/elf` (`elf.file_dynamic`, `elf.write_dynamic`), run by the build program | Linux x86-64 programs dynamically linking C `.so` shared libraries (`PT_INTERP`, `PT_DYNAMIC`, `.dynsym`, `.dynstr`, `.hash`, `.rela.dyn`, `.got`) with no external linker |
 
+## Native Linux programs with system imports
+
+The static ELF startup owns its context and has no C runtime. An unpatched foreign stub ends in
+`int3`: a successful file write does not prove that the program can call the system library.
+Select the link step from the foreign symbols reachable in the image. Unused declarations must
+not add a toolchain requirement. Keep the static writer for images with no such references.
+
+For a native Linux executable with system references, let the host C driver link Formula's ELF
+object with the system startup and libraries. It compiles no C source. The runtime initializes
+process state such as the environment before `main`. The host linker diagnoses missing symbols.
+The workspace dynamic writer expects explicit library and interpreter choices and cannot check
+the host's exports. Keep those explicit build programs independent of this host link step.
+
+The host libraries and linker are outside the build cache key. Do not cache their output.
+When the program also starts threads, require `--define THREADS_PTHREAD=true`: raw clone workers
+lack the C library's thread control block.
+
 ## One writer of the module format
 
 The design of modus refuses a second writer of the module format: "Two writers drift apart" (`src/md/features/first_compiler.md` of modus).
