@@ -20,6 +20,11 @@ Use BGRA8 for readback, not the software float frame. Native presentation can by
 readback when the host and driver share a surface. Test clipping, alpha, gradients,
 images and masks against the same software scene with a byte tolerance for target rounding.
 
+Prefer host-cached coherent memory for Vulkan readback. The CPU reads every byte of the
+frame. The first coherent memory type can favor writes and make those reads expensive.
+Keep the upload buffer independent. A device without cached coherent memory can still
+provide readback through coherent memory.
+
 ## The first frame
 
 `render.init(Config{backend = .Software, width = w, height = h, pixels = frame})` returns a
