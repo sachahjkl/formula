@@ -41,7 +41,7 @@ Error :: enum u8 {
 	Out_Of_Memory       = 5,
 }
 
-// Supply pixels for software or a matching driver for Vulkan or Direct3D 12.
+// Supply pixels for immediate software rendering or a driver for tiles, Vulkan or Direct3D 12.
 Config :: struct {
 	backend: Backend,
 	width:   int,
@@ -72,7 +72,7 @@ Rect :: struct {
 init :: proc(config: Config, allocator: Allocator = context.allocator) -> (Renderer, Error) {
 	if config.driver.backend != config.backend do return {}, .Unsupported_Backend
 	if config.width <= 0 || config.height <= 0 do return Renderer{}, .Invalid_Dimensions
-	if config.backend != .Software do return open_device(config, allocator)
+	if config.backend != .Software || config.driver.open != nil do return open_device(config, allocator)
 	if config.width > len(config.pixels) / config.height do return Renderer{}, .Buffer_Too_Small
 	pixel_count := config.width * config.height
 	return Renderer{width = config.width, height = config.height, pixels = config.pixels[:pixel_count]}, .None
@@ -85,9 +85,12 @@ clear :: proc "contextless" (renderer: ^Renderer, color: [4]f32) {
 		reset_commands(renderer.commands, pixel)
 		return
 	}
-	for index in 0 ..< len(renderer.pixels) {
-		renderer.pixels[index] = pixel
-	}
+	clear_premultiplied(renderer, pixel)
+}
+
+// Replaces a software frame with a premultiplied pixel.
+clear_premultiplied :: proc "contextless" (renderer: ^Renderer, pixel: [4]f32) {
+	solid_rows(renderer.pixels, len(renderer.pixels), len(renderer.pixels), 1, pixel, true)
 }
 
 // Composites a straight RGBA color in sRGB values over the clipped rectangle.
@@ -104,24 +107,17 @@ fill_rectangle :: proc(renderer: ^Renderer, rectangle: Rect, color: [4]f32) {
 		_ = record(renderer.commands, .Solid, {left, top, right, bottom}, rectangle, source)
 		return
 	}
+	fill_premultiplied(renderer, {left, top, right, bottom}, source)
+}
+
+// Composites a premultiplied color over a nonempty, clipped software area.
+fill_premultiplied :: proc "contextless" (renderer: ^Renderer, area: Rect, source: [4]f32) {
+	if source[3] == 0 do return
+	start := area.top * renderer.width + area.left
 	if source[3] == 1 {
-		for row in top ..< bottom {
-			start := row * renderer.width
-			for index in start + left ..< start + right do renderer.pixels[index] = source
-		}
-		return
-	}
-	inverse_alpha := 1.0 - source[3]
-	for row in top ..< bottom {
-		row_start := row * renderer.width
-		for column in left ..< right {
-			index := row_start + column
-			destination := renderer.pixels[index]
-			for channel in 0 ..< 4 {
-				destination[channel] = source[channel] + destination[channel] * inverse_alpha
-			}
-			renderer.pixels[index] = destination
-		}
+		solid_rows(renderer.pixels[start:], renderer.width, area.right - area.left, area.bottom - area.top, source, true)
+	} else {
+		solid_rows(renderer.pixels[start:], renderer.width, area.right - area.left, area.bottom - area.top, source, false)
 	}
 }
 
@@ -145,24 +141,16 @@ draw_mask :: proc(renderer: ^Renderer, bounds: Rect, clip: Rect, mask: []u8, col
 	}
 	if renderer.width > len(renderer.pixels) / renderer.height do return false
 
-	source := premultiply(color)
-	for row in top ..< bottom {
-		mask_row := (row - bounds.top) * int(mask_width)
-		pixel_row := row * renderer.width
-		for column in left ..< right {
-			sample := mask[mask_row + (column - bounds.left)]
-			if sample == 0 do continue
-			coverage := f32(sample) / 255.0
-			inverse_alpha := 1.0 - source[3] * coverage
-			index := pixel_row + column
-			destination := renderer.pixels[index]
-			for channel in 0 ..< 4 {
-				destination[channel] = source[channel] * coverage + destination[channel] * inverse_alpha
-			}
-			renderer.pixels[index] = destination
-		}
-	}
+	mask_premultiplied(renderer, bounds, {left, top, right, bottom}, mask, premultiply(color))
 	return true
+}
+
+// Composites a validated mask over a nonempty software area clipped to the mask and frame.
+mask_premultiplied :: proc "contextless" (renderer: ^Renderer, bounds, area: Rect, mask: []u8, source: [4]f32) {
+	stride := bounds.right - bounds.left
+	start := (area.top - bounds.top) * stride + (area.left - bounds.left)
+	pixels := renderer.pixels[area.top * renderer.width + area.left:]
+	mask_rows(pixels, renderer.width, area.right - area.left, area.bottom - area.top, mask[start:], stride, source)
 }
 
 // Writes premultiplied BGRA8 to separate storage. Use a zero stride for tight packing.
@@ -186,12 +174,6 @@ write_bgra8 :: proc(renderer: ^Renderer, output: []u8, stride_bytes: int = 0) ->
 	if stride == row_bytes {
 		span_count = 1
 		span_width = renderer.width * renderer.height
-		destination := raw_data(output)
-		if little_endian && uintptr(destination) % align_of(u32) == 0 {
-			words := ([^]u32)(destination)[:span_width]
-			write_bgra8_aligned(renderer.pixels[:span_width], words)
-			return true
-		}
 	}
 
 	cache: Bgra8_Cache
@@ -200,9 +182,9 @@ write_bgra8 :: proc(renderer: ^Renderer, output: []u8, stride_bytes: int = 0) ->
 		pixels := renderer.pixels[pixel_start:pixel_start + span_width]
 		destination := ([^]u8)(&output[span * stride])
 		if little_endian && uintptr(destination) % align_of(u32) == 0 {
-			write_bgra8_span(pixels, destination, &cache, true)
+			encode_pixels(pixels, destination, &cache, true)
 		} else {
-			write_bgra8_span(pixels, destination, &cache, false)
+			encode_pixels(pixels, destination, &cache, false)
 		}
 	}
 	return true
@@ -214,22 +196,7 @@ Bgra8_Cache :: struct {
 	word:  u32,
 }
 
-@(private)
-write_bgra8_aligned :: proc "contextless" (pixels: [][4]f32, words: []u32) {
-	previous := pixels[0]
-	word := pack_bgra8(previous)
-	words[0] = word
-	for index in 1 ..< len(pixels) {
-		pixel := pixels[index]
-		if pixel != previous {
-			previous = pixel
-			word = pack_bgra8(pixel)
-		}
-		words[index] = word
-	}
-}
-
-// The caller validates the output space for the complete span before writing.
+// The scalar encoder handles incomplete batches after the caller validates the output.
 @(private)
 write_bgra8_span :: proc "contextless" (pixels: [][4]f32, destination: [^]u8, cache: ^Bgra8_Cache, $packed_store: bool) {
 	previous := cache.pixel
@@ -277,7 +244,7 @@ premultiply :: proc "contextless" (color: [4]f32) -> [4]f32 {
 	}
 }
 
-@(private)
-channel_byte :: #force_inline proc "contextless" (value: f32) -> u8 {
+@(private, simd_bytes = 16)
+channel_byte :: proc "contextless" (value: f32) -> u8 {
 	return u8(clamp_channel(value) * 255.0 + 0.5)
 }

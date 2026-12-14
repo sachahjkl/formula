@@ -27,6 +27,14 @@ provide readback through coherent memory.
 
 ## The first frame
 
+Keep the software kernels on interleaved RGBA. Four vector accesses cover a batch of
+4, 8 or 16 pixels without transposing the frame. Select the widest supported batch
+that fits the row. Process remaining pixels individually. Keep the arithmetic in
+the scalar helpers at the baseline level too: implicit FMA changes rounding.
+Preserve the order of the floating-point operations, including division by 255 for
+coverage. A zero sample skips the store even when the destination contains a NaN.
+Clipped tile draws can pass premultiplied colors directly to the same kernels.
+
 `render.init(Config{backend = .Software, width = w, height = h, pixels = frame})` returns a
 `Renderer` and an `Error`. The caller lends the first w × h elements of a row-major `[][4]f32`.
 Initialization validates positive dimensions and capacity without overflowing and leaves the pixels
@@ -47,9 +55,10 @@ padding untouched and require only the visible bytes of the last row. Round
 each clamped channel with `u8(value * 255 + 0.5)`. Reject short output before writing. Leave spare
 capacity untouched. The byte order is explicit and independent of alignment.
 
-The encoder reuses a converted pixel through a run of identical colors. It can write one packed
-word per pixel on aligned little-endian rows. An odd stride can change alignment between rows.
-Choose the store from each row's address. Both paths convert NaN channels to zero before packing.
+The encoder reuses a converted pixel through a run of identical colors. Compare the bits
+of each batch with the repeated pixel. Different representations of zero can miss the
+cache but must give the same bytes. An odd stride can change alignment between rows.
+Convert NaN channels to zero before packing.
 
 ## Image blits
 
