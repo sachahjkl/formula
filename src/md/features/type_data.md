@@ -25,7 +25,10 @@ or additional work per element for an unused index.
 for records and `info.variants` for enums and unions. Preserve names, types,
 offsets, layout, variant values, tags and typed notes. Give readers a view
 of compiler-owned data, never a pointer into mutable checker storage.
-Group records by kind and keep each range of fields contiguous. Resolve
+Group records by kind and keep each range of fields contiguous. Keep a
+compact index of type IDs and record positions in ID order. A lookup can
+search this index without reading unrelated descriptors or storing one
+relocation per type. Resolve
 recursive types by identity. Publish a descriptor only after layout is known.
 Keep target sizes independent of the host. A compile-time query alone must
 not make the executable carry reflection tables. Emit only reachable data.

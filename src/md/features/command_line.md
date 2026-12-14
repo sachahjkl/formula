@@ -40,7 +40,7 @@ Left for step 3, and done there: `formula test` printed `N of M test files pass`
 
 ### The command line comes from the records of options
 
-- **`std:command_line` reads a record of options at compile time** with `#for f in #fields(T)` ([data_oriented_constructs.md](data_oriented_constructs.md), section 8):
+- **`std:command_line` reads a record of options at compile time** with `#for f in type_info(T).fields` ([data_oriented_constructs.md](data_oriented_constructs.md), section 8):
   - the name of a field gives the long flag (`debug_info` gives `--debug-info`);
   - its type gives the value: `bool` a switch, an enumeration a choice, `string`, an integer, a list of repeated values;
   - its typed note `@(command_line.Flag{short = 'o', group = "Output", value_name = "path"})` gives the short form, the group and the name of the value ([notes.md](notes.md));
