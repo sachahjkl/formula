@@ -472,6 +472,10 @@ Each step leaves a compiler that works and passes `./build/formulatool test`.
 
 ## Step 5: `#run` on the IR
 
+The virtual addresses of frames and persistent data must fit the target pointer.
+For 32-bit pointers, split the address space between the two regions. Otherwise
+a pointer cast loses the high bit of the former data base at 4 GiB.
+
 Status: **designed on 2026-12-11** (night of round 5, the owner asleep: each choice below is the recommended one, with its reason). Sub-step 1 is implemented (`ir/interpret.fm`, below).
 
 ### What it replaces
