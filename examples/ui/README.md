@@ -92,17 +92,27 @@ Use Ctrl+Home and Ctrl+End to reach the start and end of the document.
 Use Shift to select, Ctrl with the arrows to move by word, and Ctrl+A, C, X, V, Z and Y to
 select all, copy, cut, paste, undo and redo. Double-click to select a word.
 
-Set `state.face = &ui.sans` before drawing the controls to use IBM Plex Sans.
-Use `&ui.mono` for fixed columns. Dialogs inherit their owner's face.
+Controls use Selawik (`&ui.sans`). Set `state.face = &ui.mono` for Cascadia Mono
+or `state.face = &ui.serif` for Literata. Dialogs inherit their owner's face.
 Pass the same face and cache to `ui.text_width(text, state.face, state.glyph_cache)`.
-Use `#run ui.typeface(plex.SERIF)` to prepare another face at compile time. The compact table covers
+The default lowercase x measures 8 pixels. Baselines are 19 pixels apart.
+For another size, import `std:media/font/bundled` and prepare a face before drawing:
+
+```formula
+heading: ui.Typeface = #run ui.typeface(bundled.SANS, x_height = 12, line_height = 28)
+```
+
+Changing the line height alone does not resize the letters. Use `ui.line_height(state.face)`
+to size rows. For a runtime font, call `ui.typeface_prepare` with its TrueType bytes.
+Check the result and call `ui.typeface_destroy` with the same allocator after use.
+The compact table covers
 printable Latin-1 and selected punctuation. To extend it, call
-`ui.glyph_cache_prepare(&cache, plex.SANS, text)` with the matching font before drawing.
+`ui.glyph_cache_prepare(&cache, bundled.SANS, text, typeface = &heading)` before drawing.
 Assign `state.glyph_cache = &cache`. When no window uses the cache, call
 `ui.glyph_cache_destroy(&cache)`.
 Missing graphemes keep their UTF-8 bytes and display as `?`.
 For other sizes and code points, use `std:media/font` with the original
-[TrueType files and license](../../library/media/font/plex/).
+[TrueType files and licenses](../../library/media/font/bundled/).
 
 ## Use your own host
 

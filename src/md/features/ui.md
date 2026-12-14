@@ -19,7 +19,13 @@ The host transports clipboard data. Drawing and hit testing use the same cell ad
 For monospaced ASCII lines, use byte offsets as cell positions. Keep the grapheme path
 for combining marks, emoji and CRLF. Appending a character must not decode the entire line.
 Choose a typeface per window and inherit it in dialogs. Use the same glyph advances for
-painting, selection and pointer input. Keep IBM Plex Mono for fixed columns and code.
+painting, selection and pointer input. Default to Selawik for controls. Use Cascadia Mono
+for fixed columns and code, and Literata for long passages.
+Size text by the outline height of lowercase x, not the font's ascent and descent.
+Those include different amounts of whitespace in different fonts. If x is missing,
+estimate the height from the em. Set the distance between baselines independently.
+Center the lowercase body in the line. Use the same metrics for cached characters,
+caret height, scrolling and hit testing. Keep only the coverage each glyph needs.
 The source distribution contains the original TrueType files and the OFL. No system font lookup
 or download can change the result. Rasterize the common glyphs once at compile time with
 `std:media/font`. Keep the TrueType sources available to clients that need other sizes or scripts.
