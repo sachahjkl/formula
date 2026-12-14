@@ -1,0 +1,38 @@
+# Offscreen rendering
+
+The first comparison with Trame isolates its software rasterizer from scheduling, window ownership,
+and graphics drivers. Software is a backend in its own right. Selecting Vulkan or D3D12 must report
+an unsupported backend until each has a working implementation. Never substitute a different backend.
+
+## The first frame
+
+`render.init(Config{backend = .Software, width = w, height = h, pixels = frame})` returns a
+`Renderer` and an `Error`. The caller lends the first w × h elements of a row-major `[][4]f32`.
+Initialization validates positive dimensions and capacity without overflowing and leaves the pixels
+untouched. The caller must keep the slice alive and clear it before drawing unless it already holds
+valid premultiplied RGBA. No operation allocates, frees, or retains an output buffer. No teardown
+is needed. The caller chooses the execution thread and synchronizes access.
+
+`clear` replaces the frame. `fill_rectangle` composites a solid color over a half-open
+`Rect{left, top, right, bottom}` in integer pixels from the top left. Clip before computing offsets.
+Empty or reversed rectangles do nothing. Both operations accept straight RGBA `[4]f32` in sRGB
+values. Clamp finite input channels to [0, 1]. Blend in these values, as in Trame's sRGB CPU stage:
+multiply source RGB by source alpha, then add destination RGBA times one minus source alpha.
+
+`write_bgra8` writes premultiplied BGRA bytes to a separate caller slice. The optional
+`stride_bytes` defaults to zero for tight packing. A nonzero stride must hold a full row. Leave
+padding untouched and require only the visible bytes of the last row. Round
+each clamped channel with `u8(value * 255 + 0.5)`. Reject short output before writing. Leave spare
+capacity untouched. The byte order is explicit and independent of alignment.
+
+## Why these boundaries
+
+`std:media/canvas` stores packed RGB. It loses alpha and rounds between draws. `std:media/image`
+holds RGBA8 for codecs. `std:media/color` composites in linear light. None is the premultiplied
+floating-point frame that Trame's CPU stage and paint operations share. Keep font rasterization in
+`std:media/font` and presentation in the application. Test the arithmetic before adding paths,
+glyphs, color conversion, or driver resources.
+
+For comparison, clear a 3 × 2 frame to transparent black. Draw red at alpha 0.5 over
+[-1, 2) × [0, 2), then blue at alpha 0.5 over [1, 4) × [1, 3). The overlap must be
+BGRA (128, 0, 64, 191). Compare all 24 bytes, including the transparent corner.

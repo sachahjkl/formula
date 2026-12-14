@@ -17,6 +17,7 @@ The `std:` collection (`library/`) gives Formula programs a self-contained, deep
   - `archive/`: `tar`, `zip`, `sevenz`
   - `compress/`: core (`compress.fm`), `deflate`, `zlib`, `gzip`, `lz4`, `bzip2`, `lzma`, `ppmd`, `xz`
   - `media/`: `audio`, `canvas`, `color`, `font`, `image` (core + `bmp`, `jpeg`, `png`, `ppm`, `qoi`)
+  - `render/`: [caller-owned offscreen software frames](render.md), clipped source-over rectangles and premultiplied BGRA8 output
   - `arch/`: `amd64` (the encoder of machine code and the assembler of `#asm`, which the compiler uses)
   - `binary/`: `elf`, `elf_wrapper`, `gpt`, `pe`, `module_image`
   - `sys/`: `abi`, `c`, `dynlib`, `linux`, `modus`, `posix`, `windows`
