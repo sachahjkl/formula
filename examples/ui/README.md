@@ -14,6 +14,9 @@ The program compiles offline. The executable contains the glyphs it uses.
 ## Choose a render driver
 
 The window system and the render driver are separate choices. Software is the default.
+On x86-64, the software renderer selects SSE2, AVX2 or AVX-512 at runtime.
+For parallel software rendering, import `std:render/tiles` and pass `driver = tiles.driver(4)` to `window.run`.
+The budget includes the calling thread. The driver reuses the other threads across frames.
 On Linux, import `std:render/vulkan` and pass `driver = vulkan.driver()` to `window.run`.
 On Windows, import `std:render/d3d12` and pass `driver = d3d12.driver()`.
 An unavailable driver makes `window.run` return false. Modal windows use the same driver.
