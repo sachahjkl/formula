@@ -2,6 +2,8 @@
 
 A form, debug menu or inspector needs a keyboard contract more than a scene graph.
 Keep application values in ordinary variables. A frame describes the visible controls in tab order.
+Drop focus and capture before a fully clipped control can consume input. Use the same
+integer boundaries for tab painting and selection. Translate only unconsumed keys to text.
 Stable nonzero IDs survive label changes and conditional rows. No tree, global context or retained
 callbacks are needed. A vertical layout can supply rectangles, but explicit rectangles remain useful
 for overlays. The host owns the pixels. Each editor can start with a borrowed text buffer.
