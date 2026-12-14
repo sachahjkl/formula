@@ -15,6 +15,8 @@ Each step adds one capability to a compiler that works, and has the measures tha
 
 ## Maybe
 
+- **Link native objects and archives.** Wait for a program that needs a specific self-contained Linux library. Start with [explicit static inputs](src/md/infrastructure/static_link.md) rather than a general system linker.
+
 - **A division by a constant with a multiplier of 65 bits** (`x / 7` of a `u64`, the product and its add-back, where the code divides; a comment in `tests/release_gauntlet_opts.fm`): the AST backend had it. Waits for a program where it measures: on 2026-12-10 no benchmark divides by such a constant in a loop, and the divisions are 0.01% of the cycles of a release build of `src/driver`.
 - **Products of 8-bit and 64-bit lanes with SSE2 sequences** (`pmullw` on the even and the odd bytes, three `pmuludq`), where the legalization computes each lane: the AST backend had them. Waits for a program where they measure: on 2026-12-10 no benchmark multiplies such lanes.
 - **The step of a probe in the register of its phi** (`(slot + 1) & 63` as `add r, 1` and `and r, 63`, where the code takes a `lea`, an `and` and a move; a comment in `tests/release_paths.fm`): the AST backend had it. Waits for a program where it measures: on 2026-12-10 no benchmark probes this way.
