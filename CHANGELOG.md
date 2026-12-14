@@ -4,6 +4,22 @@ All notable changes to this project are in this file.
 
 The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and the project uses [semantic versioning](https://semver.org/spec/v2.0.0.html). Each change waits as a fragment in [changelog.d](changelog.d/README.md) until a release.
 
+## [0.21.0] - 2026-12-14
+
+### Added
+
+- **Draw offscreen with `std:render`.** The software backend clears a caller-owned frame, blends clipped rectangles and writes premultiplied BGRA8 pixels without allocating memory.
+- **Start a project with `formula init`.** Create a minimal program offline, or use `--template trame` for a window. Run the new project with `formula run <folder>/src`.
+- **Use a dependency's own collection paths.** A pinned package can declare its source folder and private collections in `collections.lex`. Consumers no longer need matching `--collection` flags.
+
+### Changed
+
+- **Reuse repeated colors during BGRA8 export.** The software renderer converts identical adjacent pixels once. It accepts unaligned output and odd row strides.
+
+### Fixed
+
+- **Link Linux programs that call system libraries.** On Linux x86-64, `formula build` and `formula run` use the system linker for programs that need foreign procedures. Missing symbols now fail at build time instead of trapping at the first call.
+
 ## [0.20.0] - 2026-12-14
 
 ### Added
@@ -1127,6 +1143,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - **A system call in the release mode**: a value that lives across `intrinsics.syscall` no longer stays in a register that the arguments of the call overwrite, so code that makes two system calls gives the right result.
 - **Repeated live recompiles on one workspace and worker start-epoch synchronization**: `workspace_begin`, `workspace_compile`, and `workspace_check` now reclaim the previous compile's arenas (`w->arena`, `source`, `rodata`, `data`) instead of exhausting the 64 GiB workspace arena after ~11 live recompiles, and worker threads initialize their seen epoch from the current batch epoch when started lazily.
 
+[0.21.0]: https://github.com/sachahjkl/formula/releases/tag/v0.21.0
 [0.20.0]: https://github.com/sachahjkl/formula/releases/tag/v0.20.0
 [0.19.3]: https://github.com/sachahjkl/formula/releases/tag/v0.19.3
 [0.19.2]: https://github.com/sachahjkl/formula/releases/tag/v0.19.2
