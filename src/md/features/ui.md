@@ -48,6 +48,8 @@ rows. A modal dialog or context menu owns input until dismissed and restores foc
 never takes focus. Menus and tooltips share the surface. A modal dialog has its own native
 window, renderer and focus order. Link it to the owner in the window system. Keep servicing
 the owner's window while suppressing its input. Closing the child restores the owner's focus.
+Some compositors omit window decorations. Paint a contrasting two-pixel frame inside every
+modal surface after the controls so it stays visible over a panel of the same color.
 Request creation during an input pass. The host owns the child until dismissal or shutdown.
 
 Tables, trees and folding sections borrow the caller's data and expansion state. Numeric controls
