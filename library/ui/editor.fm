@@ -1,0 +1,254 @@
+#module ui
+
+#import "std:memory"
+#import "std:sort"
+#import "std:text/unicode"
+#import "std:text/utf8"
+
+// Set buffer and length to a single valid UTF-8 line. For one undo and redo,
+// supply a separate history slice as large as buffer. Offsets count bytes.
+Text_Field :: struct {
+	buffer, history: []u8,
+	length, caret, anchor: int,
+	scroll: int,
+	saved_length, saved_caret, saved_anchor: int,
+	can_undo, can_redo: bool,
+}
+
+// Returns a view into the caller's buffer.
+value :: proc(field: ^Text_Field) -> string {
+	return transmute(string)field.buffer[:field.length]
+}
+
+@(private)
+editor_word :: proc(cluster: string) -> bool {
+	point, _ := utf8.decode_rune(cluster)
+	return point == '_' || unicode.is_letter(point) || unicode.is_digit(point)
+}
+
+// The forward iterator also gives the preceding boundary for contextual
+// clusters such as pairs of regional indicators.
+@(private)
+editor_step :: proc(text: string, offset: int, forward, words: bool) -> int {
+	iterator := utf8.decode_grapheme_iterator_make(text)
+	previous := 0
+	in_word := false
+	for iterator.byte_pos < len(text) {
+		cluster, position, _ := utf8.decode_grapheme_iterate(&iterator)
+		start := position.byte_index
+		if !forward && start >= offset do break
+		if words {
+			word := editor_word(cluster)
+			first := word && !in_word
+			in_word = word
+			if !first do continue
+		}
+		if forward && start > offset do return start
+		previous = start
+	}
+	if forward do return len(text)
+	return previous
+}
+
+@(private)
+editor_replace :: proc(field: ^Text_Field, first, last: int, insertion: string, cut: bool = false) -> bool {
+	text := value(field)
+	if len(insertion) > len(field.buffer) - field.length + (last - first) do return false
+	if text[first:last] == insertion {
+		field.caret = last
+		field.anchor = last
+		return false
+	}
+	field.can_redo = false
+	field.can_undo = len(field.history) >= max(field.length, field.length - (last - first) + len(insertion))
+	if field.can_undo {
+		field.saved_length = memory.bytes_copy(field.history, field.buffer[:field.length])
+		field.saved_caret = field.caret
+		field.saved_anchor = field.anchor
+	}
+
+	end := first + len(insertion)
+	if cut {
+		// Keep the cut bytes after the new line for the host to read this pass.
+		sort.rotate(field.buffer[first:field.length], last - first)
+	} else {
+		memory.bytes_copy(field.buffer[end:], field.buffer[last:field.length])
+		memory.bytes_copy(field.buffer[first:], transmute([]u8)insertion)
+	}
+	field.length += end - last
+	// An insertion or deletion can join clusters across the edit.
+	iterator := utf8.decode_grapheme_iterator_make(value(field))
+	for iterator.byte_pos < end {
+		_, _, _ = utf8.decode_grapheme_iterate(&iterator)
+	}
+	field.caret = iterator.byte_pos
+	field.anchor = field.caret
+	return true
+}
+
+@(private)
+editor_restore :: proc(field: ^Text_Field, redo: bool) -> bool {
+	if (redo && !field.can_redo) || (!redo && !field.can_undo) do return false
+	for index := 0; index < max(field.length, field.saved_length); index += 1 {
+		field.buffer[index], field.history[index] = field.history[index], field.buffer[index]
+	}
+	field.length, field.saved_length = field.saved_length, field.length
+	field.caret, field.saved_caret = field.saved_caret, field.caret
+	field.anchor, field.saved_anchor = field.saved_anchor, field.anchor
+	field.can_undo = redo
+	field.can_redo = !redo
+	return true
+}
+
+@(private)
+editor_input :: proc(state: ^Context, field: ^Text_Field) -> bool {
+	event := state.event
+	text := value(field)
+	first := min(field.caret, field.anchor)
+	last := max(field.caret, field.anchor)
+	if event.kind == .Text || event.kind == .Paste {
+		state.consumed = true
+		if len(event.text) == 0 || !utf8.is_valid(event.text, true) do return false
+		for point in event.text {
+			if point == 0x2028 || point == 0x2029 do return false
+		}
+		return editor_replace(field, first, last, event.text)
+	}
+	if event.kind != .Key_Down || event.alt do return false
+	state.consumed = true
+	switch event.key {
+	case .Home:
+		field.caret = 0
+	case .End:
+		field.caret = field.length
+	case .Left, .Right:
+		if !event.shift && !event.control && first != last {
+			field.caret = first
+			if event.key == .Right do field.caret = last
+		} else {
+			field.caret = editor_step(text, field.caret, event.key == .Right, event.control)
+		}
+	case .Delete, .Backspace:
+		if first == last {
+			if event.key == .Delete {
+				last = editor_step(text, last, true, event.control)
+			} else {
+				first = editor_step(text, first, false, event.control)
+			}
+		}
+		return editor_replace(field, first, last, "")
+	case:
+		if !event.control {
+			state.consumed = false
+			return false
+		}
+		switch event.key {
+		case .A:
+			field.anchor = 0
+			field.caret = field.length
+		case .C, .X:
+			if first == last do return false
+			if event.key == .X {
+				changed := editor_replace(field, first, last, "", true)
+				state.clipboard.copy = text[field.length:]
+				return changed
+			}
+			state.clipboard.copy = text[first:last]
+		case .V:
+			state.clipboard.paste = true
+		case .Z, .Y:
+			return editor_restore(field, event.key == .Y || event.shift)
+		case:
+			state.consumed = false
+		}
+		return false
+	}
+	if !event.shift do field.anchor = field.caret
+	return false
+}
+
+@(private)
+editor_pointer :: proc(field: ^Text_Field, x: int, extend, double_click: bool) {
+	text := value(field)
+	iterator := utf8.decode_grapheme_iterator_make(text)
+	left := 0
+	start := 0
+	in_word := false
+	for iterator.byte_pos < len(text) {
+		cluster, position, _ := utf8.decode_grapheme_iterate(&iterator)
+		width := CELL_WIDTH
+		if double_click {
+			word := editor_word(cluster)
+			if word != in_word do start = position.byte_index
+			in_word = word
+			if x < left + width {
+				field.anchor = start
+				field.caret = iterator.byte_pos
+				for iterator.byte_pos < len(text) {
+					next, _, _ := utf8.decode_grapheme_iterate(&iterator)
+					if editor_word(next) != word do break
+					field.caret = iterator.byte_pos
+				}
+				return
+			}
+		} else if x < left + (width + 1) / 2 {
+			iterator.byte_pos = position.byte_index
+			break
+		}
+		left += width
+	}
+	field.caret = iterator.byte_pos
+	if !extend do field.anchor = field.caret
+}
+
+// Handles one event and draws a single line. Returns true only for text changes.
+text_field :: proc(context_pointer: ^Context, id: int, bounds: Rect, field: ^Text_Field, disabled: bool = false) -> bool {
+	state := context_pointer
+	hover := register_control(state, id, bounds, disabled)
+	focused := id > 0 && !disabled && state.focus == id
+	clip := Rect{bounds.left + 4, bounds.top + 1, bounds.right - 4, bounds.bottom - 1}
+	changed := false
+	if id > 0 && !disabled && available(state) {
+		event := state.event
+		if state.active == id && (event.kind == .Press || event.kind == .Move || event.kind == .Release) {
+			if event.kind != .Release {
+				editor_pointer(field, state.x - clip.left + field.scroll, event.shift || event.kind == .Move, event.kind == .Press && event.clicks >= 2)
+			}
+			state.consumed = true
+		} else if focused {
+			changed = editor_input(state, field)
+		}
+	}
+
+	border := state.theme.border
+	color := state.theme.text
+	if focused do border = state.theme.accent
+	if disabled do color = state.theme.muted
+	surface := state.theme.surface
+	if hover && !disabled do surface = state.theme.hover
+	box(state, bounds, surface, border)
+	if clip.right <= clip.left || clip.bottom <= clip.top do return changed
+	text := value(field)
+	caret := text_width(text[:field.caret])
+	width := clip.right - clip.left - 1
+	field.scroll = max(caret - width, min(field.scroll, caret))
+	if field.scroll > 0 && caret - field.scroll < width {
+		field.scroll = max(0, min(field.scroll, caret + text_width(text[field.caret:]) - width))
+	}
+	if state.renderer == nil do return changed
+	origin := clip.left - field.scroll
+	top := clip.top + (clip.bottom - clip.top - TEXT_HEIGHT) / 2
+	line_top := max(top, clip.top)
+	line_bottom := min(top + TEXT_HEIGHT, clip.bottom)
+	if focused && field.anchor != field.caret {
+		anchor := text_width(text[:field.anchor])
+		left := max(clip.left, origin + min(anchor, caret))
+		right := min(clip.right, origin + max(anchor, caret))
+		fill(state, Rect{left, line_top, right, line_bottom}, state.theme.selection)
+	}
+	paint_text(state, clip, origin, top, text, color)
+	if focused {
+		fill(state, Rect{origin + caret, line_top, origin + caret + 1, line_bottom}, state.theme.accent)
+	}
+	return changed
+}

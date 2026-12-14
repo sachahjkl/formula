@@ -34,8 +34,11 @@ project/
 ## Project templates
 
 `formula init mon_app` creates a minimal program. Explicit `--template minimal` selects the same
-offline template. `--template trame` adds a pinned Trame release through the same operation as
-`formula vendor add trame github:sachahjkl/trame@<version>`. Both templates write `src/main.fm`,
+offline template. `--template ui` adds a small interactive form built entirely from the
+[standard widgets](ui.md) and their native window host. It shares the minimal template's
+empty manifests. Both work from the compiler distribution without a package fetch.
+`--template trame` adds a pinned Trame release through the same operation as
+`formula vendor add trame github:sachahjkl/trame@<version>`. All templates write `src/main.fm`,
 `lexicon.lex` and `pins.lex`. Stage the new project beside its destination and refuse to replace
 existing files. Adding Trame to an existing project never creates or replaces its entry point.
 

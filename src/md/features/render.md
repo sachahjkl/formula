@@ -29,6 +29,13 @@ The encoder reuses a converted pixel through a run of identical colors. It can w
 word per pixel on aligned little-endian rows. An odd stride can change alignment between rows.
 Choose the store from each row's address. Both paths convert NaN channels to zero before packing.
 
+## Coverage masks
+
+The renderer accepts a row-major 8-bit coverage mask and a straight color. Multiply premultiplied
+color and alpha by coverage before composition. The source rectangle places the full mask.
+Intersect it with the frame and a caller clip without shifting the source. Validate the mask
+before any write. This keeps the renderer independent of font formats.
+
 ## Why these boundaries
 
 `std:media/canvas` stores packed RGB. It loses alpha and rounds between draws. `std:media/image`

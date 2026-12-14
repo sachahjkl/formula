@@ -16,11 +16,12 @@ The `std:` collection (`library/`) gives Formula programs a self-contained, deep
   - `encoding/`: `base` (`#module base`), `json`
   - `archive/`: `tar`, `zip`, `sevenz`
   - `compress/`: core (`compress.fm`), `deflate`, `zlib`, `gzip`, `lz4`, `bzip2`, `lzma`, `ppmd`, `xz`
-  - `media/`: `audio`, `canvas`, `color`, `font`, `image` (core + `bmp`, `jpeg`, `png`, `ppm`, `qoi`)
+  - `media/`: `audio`, `canvas`, `color`, `font` (TrueType + the vendored `plex` faces), `image` (core + `bmp`, `jpeg`, `png`, `ppm`, `qoi`)
   - `render/`: [caller-owned offscreen software frames](render.md), clipped source-over rectangles and premultiplied BGRA8 output
+  - `ui/`: [immediate controls](ui.md) and the optional `window` host
   - `arch/`: `amd64` (the encoder of machine code and the assembler of `#asm`, which the compiler uses)
   - `binary/`: `elf`, `elf_wrapper`, `gpt`, `pe`, `module_image`
-  - `sys/`: `abi`, `c`, `dynlib`, `linux`, `modus`, `posix`, `windows`
+  - `sys/`: `abi`, `c`, `dynlib`, `linux`, `modus`, `posix`, `windows`, `x11`
   - `term/`: core (`term`, host), `style`, `widgets`, `screen`
   - `text/`: `glob`, `output`, `strconv`, `unicode`, `utf8`, `utf16`
   - `lang/`: `lexer`, `parser`, `build_tags` (the tags of a file name and the `#+build` lines, which the compiler and its tools share)
