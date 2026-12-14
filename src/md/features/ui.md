@@ -32,7 +32,15 @@ or download can change the result. Rasterize the common glyphs once at compile t
 Use coverage masks for anti-aliasing. A desaturated blue marks the focused title or control.
 Title bars have a one-pixel outline on all four sides. Tabs keep their outline when keyboard
 focus moves into the panel. The outline communicates selection independently of focus.
-The CPU renderer clips each control. Grow storage on demand and reuse it across passes.
+Keep controls and hit testing in logical coordinates. Request server decorations for
+top-level Wayland windows. Size the buffer for the compositor's preferred scale instead
+of stretching a fixed bitmap into a tile. Convert shared edges once at the paint boundary.
+Rasterize text at the physical size and keep logical advances for selection and input.
+Cache the resulting masks per window and release them when the scale changes.
+Gradients follow the same clip and popup rules as images. Clip writes, not the domain
+of interpolation: otherwise each visible region restarts the gradient.
+
+The renderer clips each control. Grow storage on demand and reuse it across passes.
 Do not truncate the focus order or clip stack.
 
 The source tree must suffice to build a desktop tool. Dynamic loading of a toolkit breaks that
