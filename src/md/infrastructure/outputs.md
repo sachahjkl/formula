@@ -24,9 +24,13 @@ The static ELF startup owns its context and has no C runtime. An unpatched forei
 Select the link step from the foreign symbols reachable in the image. Unused declarations must
 not add a toolchain requirement. Keep the static writer for images with no such references.
 
-For a native Linux executable with system references, let the host C driver link Formula's ELF
-object with the system startup and libraries. It compiles no C source. The runtime initializes
-process state such as the environment before `main`. The host linker diagnoses missing symbols.
+For a native Linux executable with system references, pass Formula's ELF object directly to
+`ld`. Resolve the startup objects through the same library search path as libc. This keeps
+the host's multiarch layout and the Nix store paths out of the compiler. The startup code
+initializes process state such as the environment before `main`. The linker diagnoses missing
+symbols, including those from `std:sys/dynlib`. No C compiler is required.
+On a standard glibc system, specify the x86-64 interpreter because GNU ld can default to
+`/lib/ld64.so.1`. On NixOS the binutils wrapper selects the interpreter paired with its libc.
 The workspace dynamic writer expects explicit library and interpreter choices and cannot check
 the host's exports. Keep those explicit build programs independent of this host link step.
 
