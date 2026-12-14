@@ -16,7 +16,10 @@ slice into a callback's stack. Dismissal must not activate a control underneath.
 Keep committed UTF-8 separate from physical keys. The editor owns byte offsets at grapheme
 boundaries. Selection, word movement, deletion and clipboard shortcuts belong to the editor.
 The host transports clipboard data. Drawing and hit testing use the same cell advances.
-Use IBM Plex Mono for controls and editable cells. Keep Sans and Serif available for prose.
+For monospaced ASCII lines, use byte offsets as cell positions. Keep the grapheme path
+for combining marks, emoji and CRLF. Appending a character must not decode the entire line.
+Choose a typeface per window and inherit it in dialogs. Use the same glyph advances for
+painting, selection and pointer input. Keep IBM Plex Mono for fixed columns and code.
 The source distribution contains the original TrueType files and the OFL. No system font lookup
 or download can change the result. Rasterize the common glyphs once at compile time with
 `std:media/font`. Keep the TrueType sources available to clients that need other sizes or scripts.
@@ -55,7 +58,12 @@ Request creation during an input pass. The host owns the child until dismissal o
 Tables, trees and folding sections borrow the caller's data and expansion state. Numeric controls
 and color pickers report changes like sliders. A multiline editor uses the same grapheme and
 selection rules as a field. Grow edit records and history bytes with the document. Discard
-redo on a new edit. Release owned storage when the editor closes. Keep partial decimal
+redo on a new edit. The application can dedicate an allocator and a byte budget to history.
+Count record metadata and saved text against the budget. Zero means no explicit budget.
+When growth fails or reaches the budget, reuse storage from the oldest complete records first.
+Keep the newest contiguous sequence: if a single edit cannot fit, clear the undo chain and
+apply that edit anyway. Reserve document space first so a failed text allocation preserves
+the selection and both branches. Release owned storage when the editor closes. Keep partial decimal
 and exponent input separate from the last valid value. Parse floats at the destination precision.
 Prepare glyphs outside the built-in Latin tables before drawing. Grow the cache with the
 distinct characters in the text. Keep the actual bitmap sizes for application fonts.

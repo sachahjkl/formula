@@ -75,16 +75,29 @@ Start with an empty `ui.Text_Field` or lend it a writable UTF-8 buffer. Text and
 grow as you edit. Read the current text with `ui.value(&field)`. Copy it to keep a snapshot.
 Call `ui.text_field_reset(&field)` to clear text and history while keeping the storage.
 Call `ui.text_field_destroy(&field)` to release owned storage. The initial buffer stays yours.
+
+To budget undo and redo together, set `history_limit_bytes` before the first edit.
+For example, `field := ui.Text_Field{history_limit_bytes = 64 * 1024}` reserves at most
+64 KiB for records and saved text. Zero allows growth without a preset limit.
+To isolate the history from document storage, set `field.history_allocator` to a separate allocator.
+Keep that allocator alive until you destroy the field.
+
+When storage fills or the allocator refuses growth, the editor reuses the oldest records first.
+If one change cannot fit, the editor applies it and clears history. If the document itself
+cannot grow, the editor preserves the text, selection and history. Check `field.error`.
+
 `ui.text_field` accepts one line. `ui.text_area` accepts multiple lines and scrolls on both axes.
 Use Ctrl+Home and Ctrl+End to reach the start and end of the document.
 
 Use Shift to select, Ctrl with the arrows to move by word, and Ctrl+A, C, X, V, Z and Y to
 select all, copy, cut, paste, undo and redo. Double-click to select a word.
 
-Controls use IBM Plex Mono. See `specimen` for proportional labels. `#run ui.typeface(plex.SANS)`
-and `#run ui.typeface(plex.SERIF)` rasterize the faces at compile time. The compact table covers
+Set `state.face = &ui.sans` before drawing the controls to use IBM Plex Sans.
+Use `&ui.mono` for fixed columns. Dialogs inherit their owner's face.
+Pass the same face and cache to `ui.text_width(text, state.face, state.glyph_cache)`.
+Use `#run ui.typeface(plex.SERIF)` to prepare another face at compile time. The compact table covers
 printable Latin-1 and selected punctuation. To extend it, call
-`ui.glyph_cache_prepare(&cache, plex.MONO, text)` before drawing.
+`ui.glyph_cache_prepare(&cache, plex.SANS, text)` with the matching font before drawing.
 Assign `state.glyph_cache = &cache`. When no window uses the cache, call
 `ui.glyph_cache_destroy(&cache)`.
 Missing graphemes keep their UTF-8 bytes and display as `?`.

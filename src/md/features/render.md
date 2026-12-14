@@ -15,6 +15,7 @@ is needed. The caller chooses the execution thread and synchronizes access.
 
 `clear` replaces the frame. `fill_rectangle` composites a solid color over a half-open
 `Rect{left, top, right, bottom}` in integer pixels from the top left. Clip before computing offsets.
+Opaque fills replace pixels without reading the destination. Transparent fills do no work.
 Empty or reversed rectangles do nothing. Both operations accept straight RGBA `[4]f32` in sRGB
 values. Clamp finite input channels to [0, 1]. Blend in these values, as in Trame's sRGB CPU stage:
 multiply source RGB by source alpha, then add destination RGBA times one minus source alpha.
