@@ -7,6 +7,7 @@
 #import "std:devenv/project"
 #import "std:format"
 #import "std:lang/lexer"
+#import "std:lang/parser"
 #import "std:memory"
 #import "std:os"
 #import "std:slice"
@@ -15,6 +16,12 @@
 Checker :: struct {
 	arena:       ^memory.Growing_Arena,
 	fault_count: int,
+	bodies: collections.Map(string, Body_Location),
+}
+
+Body_Location :: struct {
+	file, name: string,
+	line: int,
 }
 
 fault :: proc(checker: ^Checker, file: string, line: int, message: string) {
@@ -589,24 +596,70 @@ validate_repository :: proc(arena: ^memory.Growing_Arena, repo_root: string) -> 
 	return count, true
 }
 
-// Guards against re-introducing hand-rolled duplicates of helpers that live in `std:` (`./build/formulatool find`).
-// Grows as each category of the cross-repo redundancy cleanup is completed.
+// Use the parser so default values, nested blocks and braces in literals need no special handling.
 @(private = "file")
-decl_name_on_line :: proc "contextless" (line: string) -> (name: string, ok: bool) {
-	if len(line) == 0 do return "", false
-	c0 := line[0]
-	if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_') do return "", false
-	end := 1
-	for end < len(line) {
-		c := line[end]
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') do break
-		end += 1
+check_bodies :: proc(checker: ^Checker, file: string, source: string, rel_path: string) {
+	scratch := memory.growing_arena_make(os.heap_allocator())
+	defer memory.growing_arena_destroy(&scratch)
+	temporary := memory.growing_arena_allocator(&scratch)
+	ast := parser.parse_source(source, temporary) or {
+		fault(checker, file, 1, "cannot parse procedures for the duplicate check")
+		return
 	}
-	rest := strings.trim_left_space(line[end:])
-	if !strings.has_prefix(rest, "::") do return "", false
-	return line[:end], true
+	lines := lexer.build_line_offsets(source, temporary)
+	allocator := memory.growing_arena_allocator(checker.arena)
+	for declaration in ast.nodes[:ast.node_count] {
+		if declaration.kind != .Decl_Proc || declaration.c == parser.NO_NODE do continue
+		block := ast.nodes[declaration.c]
+		if block.kind != .Stmt_Block do continue
+		first := int(block.token) + 1
+		// A single expression can implement different arithmetic at different precisions.
+		// Compare its signature too, omitting only the procedure name.
+		if block.a != parser.NO_NODE && ast.nodes[block.a].kind == .Stmt_Return && ast.nodes[block.a].next == parser.NO_NODE {
+			first = int(declaration.token) + 1
+		}
+		end := first
+		size := 0
+		for end < len(ast.tokens) && ast.tokens[end].start + ast.tokens[end].length < declaration.span_end {
+			size += int(ast.tokens[end].length) + 1
+			end += 1
+		}
+		// Short wrappers often differ only in the types of their parameters.
+		if end - int(block.token) - 1 < 32 do continue
+		key, err := memory.make_slice_non_zeroed(u8, size, allocator)
+		if err != .None {
+			fault(checker, file, 1, "cannot allocate the procedure key")
+			return
+		}
+		at := 0
+		for token in ast.tokens[first:end] {
+			text := lexer.token_text(source, token)
+			at += memory.bytes_copy(key[at:], transmute([]u8)text)
+			key[at] = 0
+			at += 1
+		}
+		name_token := ast.tokens[declaration.token]
+		name := lexer.token_text(source, name_token)
+		line := lexer.location_of_lines(lines, int(name_token.start)).line
+		body := transmute(string)key
+		if prior, found := collections.map_get(&checker.bodies, body); found {
+			message := format.to_string("`{}` duplicates the body of `{}` at {}:{}", name, prior.name, prior.file, prior.line, allocator = temporary)
+			fault(checker, file, line, message)
+		} else if collections.map_set(&checker.bodies, body, Body_Location{file, name, line}) != .None {
+			fault(checker, file, line, "cannot index the procedure body")
+			return
+		}
+	}
+	for token, index in ast.tokens {
+		if token.kind != .Identifier || index + 1 >= len(ast.tokens) || ast.tokens[index + 1].kind != .Colon_Colon do continue
+		name := lexer.token_text(source, token)
+		line := lexer.location_of_lines(lines, int(token.start)).line
+		check_helper_name(checker, rel_path, name, line)
+	}
 }
+
 duplicate_helper_check :: proc(checker: ^Checker, repo_root: string) {
+	checker.bodies = collections.map_make(string, Body_Location, 0, memory.growing_arena_allocator(checker.arena))
 	roots := [3]string{"library", "src", "tools"}
 	for root in roots {
 		duplicate_helper_walk(checker, repo_root, root)
@@ -624,48 +677,42 @@ duplicate_helper_walk :: proc(checker: ^Checker, repo_root: string, rel_dir: str
 			duplicate_helper_walk(checker, repo_root, child_rel)
 		} else if entry.type == .Regular && strings.has_suffix(entry.name, ".fm") {
 			child_full, fok := join_repo_path(checker.arena, repo_root, child_rel)
-			if fok do duplicate_helper_scan_file(checker, child_full, child_rel)
+			if fok {
+				source := read_text_file(checker, child_full) or { continue }
+				check_bodies(checker, child_full, source, child_rel)
+			}
 		}
 	}
 }
 
 @(private = "file")
-duplicate_helper_scan_file :: proc(checker: ^Checker, full_path: string, rel_path: string) {
-	if rel_path == "tools/formulatool/src/commands/check.fm" do return
-	raw := read_file_bytes(checker.arena, full_path, true) or { return }
-	rest := transmute(string)raw
-	line_no := 0
-	for {
-		line := strings.lines_iterator(&rest) or { break }
-		line_no += 1
-		name := decl_name_on_line(line) or { continue }
-		if name == "append_json_escaped" && rel_path != "library/encoding/json/json.fm" {
-			fault(checker, rel_path, line_no, "hand-rolled JSON escaper `append_json_escaped`; use `std:encoding/json` (`json.escape_into` / `json.quote_into`)")
-		}
-		if strings.has_suffix(name, "_minisign2_error_text") && rel_path != "library/crypto/minisign2/minisign2.fm" {
-			fault(checker, rel_path, line_no, "hand-rolled Minisign 2 error formatter; use `std:crypto/minisign2.error_text`")
-		}
-		if name == "compiler_bytes_allocate" && rel_path != "library/binary/image/image.fm" {
-			fault(checker, rel_path, line_no, "duplicate `compiler_bytes_allocate`; use `std:binary/image.compiler_bytes_allocator`")
-		}
-		if name == "data_initialized_size" && rel_path != "library/binary/image/image.fm" {
-			fault(checker, rel_path, line_no, "duplicate `data_initialized_size`; use `std:binary/image.data_initialized_size`")
-		}
-		if name == "strings_equal" {
-			fault(checker, rel_path, line_no, "hand-rolled `strings_equal`; use `==` directly")
-		}
-		if name == "selfhost_pe_file_at" || name == "selfhost_trim_right_zero" {
-			fault(checker, rel_path, line_no, "duplicate PE helper; use `pe_file_at` / `trim_right_zero_bytes`")
-		}
-		if name == "align_up_int" || name == "selfhost_align_up" {
-			fault(checker, rel_path, line_no, "hand-rolled alignment helper; use `std:memory.align_forward`")
-		}
-		if strings.has_prefix(name, "fe25519_") && rel_path != "library/crypto/fe25519.fm" {
-			fault(checker, rel_path, line_no, "duplicate Curve25519 field arithmetic; use `std:crypto` (`library/crypto/fe25519.fm`)")
-		}
-		if (name == "load_u32_be" || name == "load_u64_be" || name == "load_u64_le" || name == "store_u32_be" || name == "store_u64_be" || name == "store_u64_le" || name == "read_u16_be" || name == "read_u32_be" || name == "write_u16_be" || name == "write_u32_be") && !strings.has_prefix(rel_path, "library/bytes/") {
-			fault(checker, rel_path, line_no, "duplicate endianness helper; use `std:bytes` (`unchecked_get_*` / `unchecked_put_*`)")
-		}
+check_helper_name :: proc(checker: ^Checker, rel_path: string, name: string, line_no: int) {
+	if name == "append_json_escaped" && rel_path != "library/encoding/json/json.fm" {
+		fault(checker, rel_path, line_no, "hand-rolled JSON escaper `append_json_escaped`; use `std:encoding/json` (`json.escape_into` / `json.quote_into`)")
+	}
+	if strings.has_suffix(name, "_minisign2_error_text") && rel_path != "library/crypto/minisign2/minisign2.fm" {
+		fault(checker, rel_path, line_no, "hand-rolled Minisign 2 error formatter; use `std:crypto/minisign2.error_text`")
+	}
+	if name == "compiler_bytes_allocate" && rel_path != "library/binary/image/image.fm" {
+		fault(checker, rel_path, line_no, "duplicate `compiler_bytes_allocate`; use `std:binary/image.compiler_bytes_allocator`")
+	}
+	if name == "data_initialized_size" && rel_path != "library/binary/image/image.fm" {
+		fault(checker, rel_path, line_no, "duplicate `data_initialized_size`; use `std:binary/image.data_initialized_size`")
+	}
+	if name == "strings_equal" {
+		fault(checker, rel_path, line_no, "hand-rolled `strings_equal`; use `==` directly")
+	}
+	if name == "selfhost_pe_file_at" || name == "selfhost_trim_right_zero" {
+		fault(checker, rel_path, line_no, "duplicate PE helper; use `pe_file_at` / `trim_right_zero_bytes`")
+	}
+	if name == "align_up_int" || name == "selfhost_align_up" {
+		fault(checker, rel_path, line_no, "hand-rolled alignment helper; use `std:memory.align_forward`")
+	}
+	if strings.has_prefix(name, "fe25519_") && rel_path != "library/crypto/fe25519.fm" {
+		fault(checker, rel_path, line_no, "duplicate Curve25519 field arithmetic; use `std:crypto` (`library/crypto/fe25519.fm`)")
+	}
+	if (name == "load_u32_be" || name == "load_u64_be" || name == "load_u64_le" || name == "store_u32_be" || name == "store_u64_be" || name == "store_u64_le" || name == "read_u16_be" || name == "read_u32_be" || name == "write_u16_be" || name == "write_u32_be") && !strings.has_prefix(rel_path, "library/bytes/") {
+		fault(checker, rel_path, line_no, "duplicate endianness helper; use `std:bytes` (`unchecked_get_*` / `unchecked_put_*`)")
 	}
 }
 command_check :: proc(arena: ^memory.Growing_Arena, repo_root: string) -> int {

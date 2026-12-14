@@ -1598,16 +1598,21 @@ client_handle_certificate_request :: proc "contextless" (state: ^Client_State, m
 
 @(private)
 client_handle_certificate :: proc "contextless" (state: ^Client_State, msg: []u8) -> Tls_Error {
-	if len(msg) < 4 + 1 + 3 do return .Decode_Error
+	if len(msg) < 4 + 3 do return .Decode_Error
 	body := msg[4:]
-	ctx_len := int(body[0])
-	cursor := 1 + ctx_len
-	if cursor + 3 > len(body) do return .Decode_Error
+	tls12 := state.negotiated_version == .Tls_1_2
+	cursor := 0
+	minimum_length := 4
+	if !tls12 {
+		// TLS 1.3 adds a request context and per-certificate extensions.
+		cursor = 1 + int(body[0])
+		if cursor + 3 > len(body) do return .Decode_Error
+		minimum_length = 5
+	}
 	list_len := read_u24_be(body, cursor)
 	cursor += 3
-	if cursor + list_len != len(body) || list_len < 5 do return .Bad_Certificate
+	if cursor + list_len != len(body) || list_len < minimum_length do return .Bad_Certificate
 
-	// Extract all DER certificates from the TLS 1.3 CertificateEntry list.
 	chain_ders: [MAX_CHAIN_CERTIFICATES][]u8
 	chain_count := 0
 	list_end := cursor + list_len
@@ -1615,13 +1620,15 @@ client_handle_certificate :: proc "contextless" (state: ^Client_State, msg: []u8
 		if cursor + 3 > list_end do return .Decode_Error
 		cert_len := read_u24_be(body, cursor)
 		cursor += 3
-		if cert_len == 0 || cursor + cert_len + 2 > list_end do return .Decode_Error
+		if cert_len == 0 || cursor + cert_len > list_end do return .Decode_Error
 		cert_der := body[cursor : cursor + cert_len]
 		cursor += cert_len
-		entry_ext_len := int(byte_codec.unchecked_get_u16_be(body[cursor:]))
-		cursor += 2
-		if cursor + entry_ext_len > list_end do return .Decode_Error
-		cursor += entry_ext_len
+		if !tls12 {
+			if cursor + 2 > list_end do return .Decode_Error
+			extensions_length := int(byte_codec.unchecked_get_u16_be(body[cursor:]))
+			cursor += 2 + extensions_length
+			if cursor > list_end do return .Decode_Error
+		}
 		if chain_count < MAX_CHAIN_CERTIFICATES {
 			chain_ders[chain_count] = cert_der
 			chain_count += 1
@@ -1631,6 +1638,9 @@ client_handle_certificate :: proc "contextless" (state: ^Client_State, msg: []u8
 
 	leaf, p_err := x509_parse(chain_ders[0])
 	if p_err != .None || leaf.public_key_kind == .Unknown do return .Bad_Certificate
+	if tls12 && tls12_suite_is_rsa(state.negotiated_cipher_suite) != (leaf.public_key_kind == .Rsa) {
+		return .Bad_Certificate
+	}
 
 	host := transmute(string)state.server_name[:state.server_name_length] if state.server_name_length > 0 else ""
 	if state.verify_peer {
@@ -1660,7 +1670,7 @@ client_handle_certificate :: proc "contextless" (state: ^Client_State, msg: []u8
 	}
 	state.has_peer_public_key = true
 	transcript_update(&state.transcript, msg)
-	state.phase = .Wait_Certificate_Verify
+	state.phase = .Wait_Server_Key_Exchange if tls12 else .Wait_Certificate_Verify
 	return .None
 }
 
@@ -1813,11 +1823,7 @@ client_drain_handshake_messages :: proc "contextless" (
 			e := client_handle_encrypted_extensions(state, msg)
 			if e != .None do return nil, e
 		case .Wait_Certificate:
-			if state.negotiated_version == .Tls_1_2 {
-				if msg_type != .Certificate do return nil, .Unexpected_Message
-				e := client_handle_tls12_certificate(state, msg)
-				if e != .None do return nil, e
-			} else if msg_type == .Certificate_Request {
+			if msg_type == .Certificate_Request && state.negotiated_version != .Tls_1_2 {
 				e := client_handle_certificate_request(state, msg)
 				if e != .None do return nil, e
 			} else if msg_type == .Certificate {
@@ -2054,6 +2060,12 @@ client_process_record :: proc "contextless" (
 	return Process_Result{consumed = consumed}, .Unexpected_Message
 }
 
+@(private)
+write_application_data :: proc "contextless" (state: ^$State, output, plaintext: []u8) -> (written: []u8, err: Tls_Error) {
+	if state == nil || state.phase != .Connected do return nil, .Unexpected_Message
+	return record_encrypt(output, &state.write_keys, .Application_Data, plaintext)
+}
+
 // Encrypts `plaintext` as an application data record from a connected `Client_State`.
 @(require_results)
 client_write_application_data :: proc "contextless" (
@@ -2061,8 +2073,21 @@ client_write_application_data :: proc "contextless" (
 	output:    []u8,
 	plaintext: []u8,
 ) -> (written: []u8, err: Tls_Error) {
-	if state == nil || state.phase != .Connected do return nil, .Unexpected_Message
-	return record_encrypt(output, &state.write_keys, .Application_Data, plaintext)
+	return write_application_data(state, output, plaintext)
+}
+
+@(private)
+write_close_notify :: proc "contextless" (
+	keys:   ^Traffic_Keys,
+	phase:  ^Handshake_Phase,
+	output: []u8,
+) -> (written: []u8, err: Tls_Error) {
+	if !keys.active do return nil, .Unexpected_Message
+	alert_bytes := [2]u8{u8(Alert_Level.Warning), u8(Alert_Description.Close_Notify)}
+	record, enc_err := record_encrypt(output, keys, .Alert, alert_bytes[:])
+	if enc_err != .None do return nil, enc_err
+	phase^ = .Closed
+	return record, .None
 }
 
 // Emits an encrypted `Alert_Description.Close_Notify` alert record from `Client_State`.
@@ -2071,12 +2096,8 @@ client_write_close_notify :: proc "contextless" (
 	state:  ^Client_State,
 	output: []u8,
 ) -> (written: []u8, err: Tls_Error) {
-	if state == nil || !state.write_keys.active do return nil, .Unexpected_Message
-	alert_bytes := [2]u8{u8(Alert_Level.Warning), u8(Alert_Description.Close_Notify)}
-	record, enc_err := record_encrypt(output, &state.write_keys, .Alert, alert_bytes[:])
-	if enc_err != .None do return nil, enc_err
-	state.phase = .Closed
-	return record, .None
+	if state == nil do return nil, .Unexpected_Message
+	return write_close_notify(&state.write_keys, &state.phase, output)
 }
 
 // ============================================================================
@@ -2679,8 +2700,7 @@ server_write_application_data :: proc "contextless" (
 	output:    []u8,
 	plaintext: []u8,
 ) -> (written: []u8, err: Tls_Error) {
-	if state == nil || state.phase != .Connected do return nil, .Unexpected_Message
-	return record_encrypt(output, &state.write_keys, .Application_Data, plaintext)
+	return write_application_data(state, output, plaintext)
 }
 
 // Emits an encrypted `Alert_Description.Close_Notify` alert record from `Server_State`.
@@ -2689,10 +2709,6 @@ server_write_close_notify :: proc "contextless" (
 	state:  ^Server_State,
 	output: []u8,
 ) -> (written: []u8, err: Tls_Error) {
-	if state == nil || !state.write_keys.active do return nil, .Unexpected_Message
-	alert_bytes := [2]u8{u8(Alert_Level.Warning), u8(Alert_Description.Close_Notify)}
-	record, enc_err := record_encrypt(output, &state.write_keys, .Alert, alert_bytes[:])
-	if enc_err != .None do return nil, enc_err
-	state.phase = .Closed
-	return record, .None
+	if state == nil do return nil, .Unexpected_Message
+	return write_close_notify(&state.write_keys, &state.phase, output)
 }

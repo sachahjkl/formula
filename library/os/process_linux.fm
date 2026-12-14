@@ -3,6 +3,7 @@
 #import "base:intrinsics"
 #import "std:collections"
 #import "std:memory"
+#import "std:slice"
 #import "std:strings"
 #import "std:sys/linux"
 #import "std:temporal"
@@ -425,43 +426,12 @@ linux_drain_pipe_array :: proc(descriptor: i32, accum: ^collections.Array(u8), s
 }
 
 @(private)
-platform_process_run :: proc(desc: Process_Desc, allocator: Allocator, location: Source_Place) -> (output: Process_Output, err: Error) {
-	out_read, out_write, out_pipe_err := pipe()
-	if out_pipe_err != .None do return {}, out_pipe_err
-	err_read, err_write, err_pipe_err := pipe()
-	if err_pipe_err != .None {
-		_ = close(out_read)
-		_ = close(out_write)
-		return {}, err_pipe_err
-	}
-
-	run_desc := desc
-	run_desc.stdout = out_write
-	run_desc.stderr = err_write
-
-	child, start_err := platform_process_start(run_desc)
-	// Close parent copies of write ends immediately so pipes reach EOF when child exits.
-	_ = close(out_write)
-	_ = close(err_write)
-	if start_err != .None {
-		_ = close(out_read)
-		_ = close(err_read)
-		return {}, start_err
-	}
-	defer _ = process_close(&child)
-
+platform_drain_pipes :: proc(out_read: File, err_read: File, stdout: ^collections.Array(u8), stderr: ^collections.Array(u8)) -> Error {
 	linux_set_nonblocking(out_read.descriptor)
 	linux_set_nonblocking(err_read.descriptor)
 
-	// Accumulate pipe output on the heap so callers passing a fixed bump arena only
-	// pay for the exact final byte count once instead of geometric growth + shrink copies.
-	out_accum := collections.array_make(u8, 256, heap_allocator())
-	defer collections.destroy(&out_accum)
-	err_accum := collections.array_make(u8, 256, heap_allocator())
-	defer collections.destroy(&err_accum)
 	out_open := true
 	err_open := true
-	drain_err := Error.None
 	chunk: [8192]u8
 
 	for out_open || err_open {
@@ -482,64 +452,24 @@ platform_process_run :: proc(desc: Process_Desc, allocator: Allocator, location:
 		ready := linux.poll_wait(fds[:fd_count], -1)
 		if ready == linux.EINTR do continue
 		if ready < 0 {
-			drain_err = linux_errno_to_error(ready)
-			break
+			return linux_errno_to_error(ready)
 		}
 		if out_slot >= 0 && fds[out_slot].returned_events != 0 {
-			still_open, step_err := linux_drain_pipe_array(out_read.descriptor, &out_accum, chunk[:])
+			still_open, step_err := linux_drain_pipe_array(out_read.descriptor, stdout, chunk[:])
 			if step_err != .None {
-				drain_err = step_err
-				break
+				return step_err
 			}
 			out_open = still_open
 		}
 		if err_slot >= 0 && fds[err_slot].returned_events != 0 {
-			still_open, step_err := linux_drain_pipe_array(err_read.descriptor, &err_accum, chunk[:])
+			still_open, step_err := linux_drain_pipe_array(err_read.descriptor, stderr, chunk[:])
 			if step_err != .None {
-				drain_err = step_err
-				break
+				return step_err
 			}
 			err_open = still_open
 		}
 	}
-
-	_ = close(out_read)
-	_ = close(err_read)
-
-	state, wait_err := process_wait(&child)
-	if drain_err != .None do return {}, drain_err
-	if wait_err != .None do return {}, wait_err
-
-	out_src := collections.to_slice(&out_accum)
-	err_src := collections.to_slice(&err_accum)
-	out_final: []u8
-	err_final: []u8
-	if len(out_src) > 0 {
-		buf, alloc_err := memory.make_slice_non_zeroed(u8, len(out_src), allocator, location)
-		if alloc_err == .Mode_Not_Implemented {
-			buf, alloc_err = memory.make_slice(u8, len(out_src), allocator, location)
-		}
-		if alloc_err != .None do return {}, allocator_error_to_os_error(alloc_err)
-		_ = memory.bytes_copy(buf, out_src)
-		out_final = buf
-	}
-	if len(err_src) > 0 {
-		buf, alloc_err := memory.make_slice_non_zeroed(u8, len(err_src), allocator, location)
-		if alloc_err == .Mode_Not_Implemented {
-			buf, alloc_err = memory.make_slice(u8, len(err_src), allocator, location)
-		}
-		if alloc_err != .None {
-			if len(out_final) > 0 do memory.free(out_final, allocator, location)
-			return {}, allocator_error_to_os_error(alloc_err)
-		}
-		_ = memory.bytes_copy(buf, err_src)
-		err_final = buf
-	}
-	return Process_Output{
-		exit_code    = state.exit_code,
-		stdout_bytes = out_final,
-		stderr_bytes = err_final,
-	}, .None
+	return .None
 }
 
 @(private)
@@ -631,14 +561,8 @@ platform_process_list :: proc(allocator: Allocator, location: Source_Place) -> (
 		}
 	}
 
-	items := collections.to_slice(&list)
-	if len(items) == 0 do return nil, .None
-	result, slice_err := memory.make_slice_non_zeroed(int, len(items), allocator, location)
-	if slice_err != .None do return nil, allocator_error_to_os_error(slice_err)
-	for item, index in items {
-		result[index] = item
-	}
-	return result, .None
+	result, clone_error := slice.clone(collections.to_slice(&list), allocator, location)
+	return result, allocator_error_to_os_error(clone_error)
 }
 
 @(private)
@@ -691,11 +615,9 @@ platform_process_info_by_pid :: proc(process_id: int, selection: Process_Info_Fi
 					if .Command_Args in selection {
 						arg_items := collections.to_slice(&arg_list)
 						if len(arg_items) > 0 {
-							if arg_slice, slice_err := memory.make_slice_non_zeroed(string, len(arg_items), allocator, location); slice_err == .None {
-								for item, idx in arg_items {
-									arg_slice[idx] = item
-								}
-								info.command_args = arg_slice
+							arguments, list_error := finish_string_list(arg_items, .None, allocator, location)
+							if list_error == .None {
+								info.command_args = arguments
 								info.fields += {.Command_Args}
 							}
 						}

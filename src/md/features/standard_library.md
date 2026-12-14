@@ -2,6 +2,14 @@
 
 ## Purpose
 
+Keep each algorithm with the module that defines its contract. Protocol code supplies
+the framing and policy. Byte order, integer formatting, Unicode, hashes and builder
+adapters belong to the shared modules. A cursor advances only after a complete write.
+Keep allocation retries and ownership rules when sharing archive storage. Platform
+files perform the system calls; shared code owns common results and cleanup.
+The compiler also uses these primitives. Verify the cold seed before relying on a
+new import or builtin.
+
 The `std:` collection (`library/`) gives Formula programs a self-contained, deeply data-oriented, arena-first standard library that compiles with zero C library, zero garbage collector, zero global mutable state, and byte-identical output for the same inputs. It serves freestanding/Modus modules, hosted Linux and Windows tools, build programs, and the self-hosted Formula compiler from one codebase.
 
 ## Folder hierarchy

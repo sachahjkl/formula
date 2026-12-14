@@ -12,6 +12,12 @@ Formula bootstraps from plain-text hexadecimal seeds to a self-hosted native com
 
 ## Current zero-C bootstrap chain
 
+Check procedure bodies of at least 32 tokens across the library, compiler and project tools.
+Compare source tokens, not lines or procedure names. Keep literals and references
+to other procedures significant. Name both locations so the author can choose the
+shared implementation. Include the signature for a single return expression. For
+example, single and double precision dot products use the same expression.
+
 The compiler, tests and tool use the same host queries. Check direct procfs paths for
 data already supplied by startup, CPUID or uname. Keep procfs for Linux interfaces
 that need it, such as the running executable and the task list.
