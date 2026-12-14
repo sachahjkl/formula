@@ -25,6 +25,10 @@ padding untouched and require only the visible bytes of the last row. Round
 each clamped channel with `u8(value * 255 + 0.5)`. Reject short output before writing. Leave spare
 capacity untouched. The byte order is explicit and independent of alignment.
 
+The encoder reuses a converted pixel through a run of identical colors. It can write one packed
+word per pixel on aligned little-endian rows. An odd stride can change alignment between rows.
+Choose the store from each row's address. Both paths convert NaN channels to zero before packing.
+
 ## Why these boundaries
 
 `std:media/canvas` stores packed RGB. It loses alpha and rounds between draws. `std:media/image`
