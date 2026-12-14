@@ -29,6 +29,7 @@ The primary compiler in `src/` is written in pure Formula, targets x86-64 (Linux
 
 ## File Index
 
+- [infrastructure/duplicate_procedures.md](infrastructure/duplicate_procedures.md): one procedure index across source folders and the scope of repository rules
 - [features/lpf_completion_plan.md](features/lpf_completion_plan.md): negotiated completion edits and Tab order.
 
 - [features/lpf.md](features/lpf.md): checked bindings for hover and definition queries.
@@ -38,12 +39,15 @@ The primary compiler in `src/` is written in pure Formula, targets x86-64 (Linux
 - [features/effect_contracts.md](features/effect_contracts.md): blocking calls and active state across direct calls.
 - [features/dynamic_contracts.md](features/dynamic_contracts.md): runtime checks at callback entry.
 
+- [features/git_tree.md](features/git_tree.md): Git commit roots, tree order and duplicate sibling names.
 - [features/diagnostics.md](features/diagnostics.md): the form of a diagnostic, the lines of the source with a caret and a label, the suggestions of names and fields, and the plan of the warnings.
 - [features/command_line.md](features/command_line.md): steps 1 to 4 implemented: each command a procedure of `formula:commands` (`src/commands`) with a record of options and a reporter, the command line derived from those records by `std:command_line` (scoped flags, help, the closest name, completion), what the commands show as sinks of the trace of the compiler ([infrastructure/trace.md](infrastructure/trace.md): a live region and frames on a terminal, plain lines in a pipe, JSON lines), and `formula report`, which reduces a program that the code generator refuses; the warnings are left
 - [features/recordings.md](features/recordings.md): the acceptance spec of the command line and of `std:term`: two recordings, each scene as text with its live frames, how a scene is checked, the corrections of the owner and the open points
 - [features/terminal.md](features/terminal.md): steps 1 and 2 implemented: `std:term/style` (colors lowered in OKLab to what the terminal shows, blocks, wrap and cut, the display width from Unicode 17.0.0 tables read at compile time), `std:term/widgets` (spinners, progress, job lines, table, tree, diagnostic frame, diff, box) as pure procedures, `std:term/screen` (a terminal in memory that fails on a sequence it does not know), the capabilities of a terminal, a live region that the workers never wait on with its header on top, the same characters in a pipe, and the showcase; the prompts, raw input and `std:term/app` are left
 - [features/language.md](features/language.md): the language: its parts, its fixed semantics, errors, memory, and what it drops from Odin
+- [features/runtime_type_info.md](features/runtime_type_info.md): one descriptor for compile-time inspection and runtime formatting
 - [features/type_data.md](features/type_data.md): collection literals, implicit iteration, type descriptors and source migration
+- [features/inferred_array_literals.md](features/inferred_array_literals.md): inferred array lengths and the boundary between parsing and migration.
 - [features/everyday.md](features/everyday.md): searches, updates, lifetimes, formats, change tracking and compiler evidence
 - [features/composition.md](features/composition.md): collection construction, views, specialization, effects and dimensions
 - [features/match.md](features/match.md): patterns in the cases of `switch`, guards, the `is` test, completeness, the lowering to a chain of tests
@@ -54,6 +58,7 @@ The primary compiler in `src/` is written in pure Formula, targets x86-64 (Linux
 - [features/thread_local.md](features/thread_local.md): `@(thread_local)`: zero in each thread, the block of an executable on Linux (the stub, `CLONE_SETTLS`) and on Windows (the TLS directory)
 - [features/calling_conventions.md](features/calling_conventions.md): data-driven calling conventions (`Abi_Descriptor` in the backend, future `proc #abi(Descriptor)` with structural type equality for `Preserve_All`, syscalls, interrupts, and VMs)
 - [features/notes.md](features/notes.md): typed compile-time `@(...)` notes on declarations, struct fields, enum variants, and parameters for zero-cost `#run`/`#insert` codecs, CLI parsers, UI panels, and live editors
+- [features/field_metadata.md](features/field_metadata.md): field locations and typed notes during a compile
 - [features/metaprogramming.md](features/metaprogramming.md): `#run`, `#insert`, the build program, its messages, the waves, the place of generated code, the modification mode, determinism and the interpreter
 - [features/visualiser.md](features/visualiser.md): the graphical compilation visualiser driven by `message_next`, `std:media/canvas`, pure-Formula X11 and Win32 hosts, slow mode, and headless verification
 - [features/render.md](features/render.md): caller-owned offscreen frames, software blending and BGRA8 output
@@ -63,6 +68,8 @@ The primary compiler in `src/` is written in pure Formula, targets x86-64 (Linux
 - [features/string_value_parameters.md](features/string_value_parameters.md): `$text: string`, a constant string as a polymorphic value parameter, a constant in the body and the signature; one table of the program deduplicates the texts for the key of an instance, and the mangled name holds a hash of the content
 - [features/utf16.md](features/utf16.md): `std:text/utf16`, one UTF-16 system: encode and decode with one rule for invalid input, WTF-8 for every name (`Keep`: `std:os`, 7z, the compiler), U+FFFD for a text that must be valid UTF-8 (`Replace`, no user yet), a buffer that is too small never filled in part, a scratch on the stack for a call of Windows, and a constant `[N]u16` computed by `#run`
 - [features/upgrade.md](features/upgrade.md): post-quantum Minisign 2 (`SLH-DSA-SHA2-128s`) signing in `std:crypto/minisign2` and `std:crypto/slh_dsa` and the `formula upgrade` self-updater for binary and `library/`
+- [features/git_v2.md](features/git_v2.md): stateless Git v2 discovery, reference resolution and shallow fetch
+- [features/git_v2_refs.md](features/git_v2_refs.md): reference prefixes, symbolic targets and cycle checks.
 - [features/vendor.md](features/vendor.md): the inputs of a project, `lexicon.lex`, `pins.lex` and a committed `vendor/`, the resolution of collections through them, `std` as an input checked by `BASE_CONTRACT`, and `formula vendor` (add, update, sync, check, list, remove, hash)
 - [features/program_identity.md](features/program_identity.md): steps 1 to 4 implemented: what an executable says about its program: icon, names, version and manifest as Windows resources from one record of `std:binary/pe`, with no resource compiler, in the `.rsrc` of an executable and in the `.rsrc$01` and `.rsrc$02` of an object as `cvtres` writes them; `formula build` takes them from a constant marked `@(identity)` and from its flags, and `trame:toolbox` uses it with no `.rc` or `rc.exe`; desktop entries stay in `trame:desktop`
 - [features/windows_availability.md](features/windows_availability.md): implemented: the oldest Windows and the oldest Linux kernel of a program (`--os-minimum`, `target.OS_MINIMUM`), the first Windows that exports each procedure, weak imports behind `windows.available` and the guard that the checker requires, and the first Linux of each syscall and flag of the library.
@@ -93,4 +100,6 @@ The primary compiler in `src/` is written in pure Formula, targets x86-64 (Linux
 - [infrastructure/simd_dispatch.md](infrastructure/simd_dispatch.md): select a vector width at runtime and isolate each specialized procedure.
 - [infrastructure/selfhost.md](infrastructure/selfhost.md): the pure-Formula compiler (`src/`), its modules, suite parity, and the debug + `--release` fixed-point bootstrap (`build/formula-debug`, `build/formula`)
 - [infrastructure/documentation.md](infrastructure/documentation.md): compiler-backed doc facts (`formula docs`), lexer token spans (`formula tokens`), doc comments, runnable examples, the static reference generator, the changelog page and its feed, the newest version in the download section of the home page, and the recording of the home page
+- [features/deflate_validation.md](features/deflate_validation.md): Deflate tables, history limits and zlib stream boundaries
+- [features/git_pack.md](features/git_pack.md): self-contained Git packs, member boundaries and delta dependencies
 - [refused_forms.md](refused_forms.md): LLVM, a C backend, QBE as it is, a garbage collector, exceptions, a second language for the build

@@ -55,6 +55,30 @@ formula run squares.fm
 | Run tests in both modes | `formula test tests/` |
 | Time each compilation phase | `formula measure src/driver --threads 1` |
 
+## Learn the language
+
+Start with a change to `squares.fm`. Replace the body of `main` with these lines:
+
+    values := int.[3, 4, 5]
+    for values {
+        format.println("{}: {}", it_index, square(it))
+    }
+
+The compiler infers a length of three. The first line of output is `0: 9`.
+If you change the last input, only the last line changes. If you add an input, the loop visits it too.
+
+| What do you need? | Read in the guide |
+| --- | --- |
+| Choose a fixed array or a view of existing data | [Arrays](https://formula.modus.systems/guide/#arrays) and [loops](https://formula.modus.systems/guide/#implicit-loops) |
+| Find one row or query the same table repeatedly | [Search](https://formula.modus.systems/guide/#search) and [tables](https://formula.modus.systems/guide/#tables) |
+| Compute a new state from the previous state | [Simultaneous updates](https://formula.modus.systems/guide/#updates) |
+| Inspect a field or generate code for each field | [Reflection](https://formula.modus.systems/guide/#reflection) and [typed notes](https://formula.modus.systems/guide/#typed-notes) |
+| Read a binary message and recover from incomplete input | [Wire layouts](https://formula.modus.systems/guide/#wire) and [readers](https://formula.modus.systems/guide/#readers) |
+| Check a rule over many inputs and reproduce a failure | [Properties](https://formula.modus.systems/guide/#properties) and [replay](https://formula.modus.systems/guide/#replay) |
+
+For an existing codebase, preview edits with `formula migrate src`.
+Read the [upgrade guide](https://formula.modus.systems/guide/#upgrade) before you apply them.
+
 ## Start a project
 
 For a minimal program, run `formula init hello`, then `formula run hello/src`. Both commands work offline.
@@ -94,7 +118,7 @@ Run `formula vendor check` to verify the local copies against `lexicon.lex` and 
 
 <!-- formulatool readme -->
 
-The [standard library](https://formula.modus.systems/ref/) contains **142 modules**.
+The [standard library](https://formula.modus.systems/ref/) contains **145 modules**.
 
 On 2026-12-12, Formula 0.16.0 (`9262229`) used **1.052×** the user CPU cycles of C across **32 programs**.
 This is the geometric mean of the per-program ratios, using the best of 5 runs on Intel(R) Xeon(R) E-2388G CPU @ 3.20GHz with clang version 18.1.8.

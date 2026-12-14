@@ -4,8 +4,7 @@ Each step adds one capability to a compiler that works, and has the measures tha
 
 ## Now
 
-- **Unify reflection.** Move remaining library and host queries to [type descriptors](src/md/features/type_data.md). Retire counted literals when the pinned sources use the new spelling.
-
+- **Share the native library with Modus.** Move the native compiler and its pinned toolkit to the same [type descriptors](src/md/features/type_data.md) as the host compiler.
 
 ## Next
 

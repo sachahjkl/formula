@@ -39,7 +39,7 @@ CRC_TABLE :: #run crc_table_make() // 1 KiB of constant data
 `#insert` takes a compile-time string or a `Code` value and puts its declarations or statements at its place.
 
 ```
-Fields :: [?]string{"x", "y", "z", "w"}
+Fields :: string.["x", "y", "z", "w"]
 
 Vector4 :: struct {
 	#insert #run fields_text(Fields, "f32") // "x: f32, y: f32, z: f32, w: f32,"
@@ -238,7 +238,7 @@ An expression `#insert` has two parts: the source operand and the expression par
 
 ## The state of the compiler
 
-Field validators use `compiler.type_field_location(T, index)` as the place of `compiler.error`. The place names the field, not the owner type or its annotation. It follows the same field order as `type_field_name`. A field with no source or an invalid index gives an empty place.
+Field validators pass `type_info(T).fields[index].location` to `compiler.error`. See [field metadata](field_metadata.md).
 
 - **`#run` works on one thread, during the typecheck.** A `#run` that calls a procedure checks the body of that procedure at once, then lowers it. The waves and the build program come next.
 - **A polymorphic procedure runs its checked instance in `#run`.** Only the checker unrolls `#for` and runs `#modify`, so the interpreter runs the instance that compiled code runs. Before a `#run` expression runs, the checker checks each of its calls that names a polymorphic procedure, as callee or as argument, as a body checks a call (`ct_check_polymorphic_calls`): this makes the instance. In a body, that check sees the local constants and adds no call to the procedure. A procedure that the expression calls is checked before it runs, so its own calls hold instances. A call in a generic body that the interpreter runs holds none, so the interpreter takes the instance from the cache of the checker by the bindings of the call (`ct_checked_poly_instance`); a procedure with `#modify` runs its instance only when the call holds it, as the clause rewrites the key of the cache. If no instance exists, the generic body runs, except when it holds a `#for`: then the `#run` fails at its place, with the name of the procedure. *Refused:* a second unrolling of `#for` in the interpreter, which would have to give the same nodes and facts as the checker. *Refused:* run a generic body with its `#for` skipped, which gave a wrong value with no error.

@@ -150,5 +150,5 @@ inspect_struct :: proc(ctx: ^ui.Context, v: ^$T) -> (changed: bool) {
 ## Refused forms
 
 - **Text-macro or preprocessor metaprogramming:** `#for type_info(T).fields` and `#bake_arguments` operate on typed AST/type tables, never unparsed token streams.
-- **Mandatory runtime RTTI for generic inspection:** `#for type_info(T).fields` generates static monomorphized code with zero `.rodata` reflection tables unless a program explicitly uses `std:reflect`.
+- **Mandatory runtime RTTI for generic inspection:** `#for type_info(T).fields` generates static monomorphized code with zero `.rodata` reflection tables unless a runtime `type_info` lookup is reachable.
 - **Borrow-checker lifetime annotations:** Data-race freedom for `for #parallel` relies on `#pure` + `#no_alias` disjoint slices, not viral lifetime parameters.

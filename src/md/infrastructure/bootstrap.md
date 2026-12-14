@@ -44,7 +44,7 @@ Read [bootstrap_seed.md](bootstrap_seed.md) for stage-by-stage technical details
 
 ## The pin of modus
 
-- **modus is pinned as modus pins its inputs**, not as a flake input: `catalog.github.source(repository = "sachahjkl/modus", branch = "master")` in `lexicon.lex`, and its commit, Nix archive hash, and tree in `pins.lex`, written by `modustool pins update`.
+- **One checkout supplies both hashes and the reader.** `lexicon.lex` names `sachahjkl/modus`. `formulatool pin-modus <full-git-revision>` checks the revision that Nix returns before it updates `pins.lex`. It keeps the explicit fields and replaces only the commit, Nix archive hash and tree hash. It hashes the Nix store path with `std:vendor` so Formula needs no vendored copy of Modus.
 - **The reader of the pins is a copy of `tools/modustool/pins/pins_reader.nix` of modus**, in `nix/pins_reader.nix`. Nobody edits the copy by hand. A flake check refuses it when it differs byte for byte from the reader in the pinned modus tree.
 - **Direct Modus compilation verification (`formulatool modus-tests`)**: compiles the pinned native Modus kernel (`build/modus/modulus`) directly with `build/formula --no-simd` to Modus v9 `.module` (verifying debug and `--release` determinism across 1 and 4 threads) and ELF64 `.o` (verifying 0 forbidden SIMD/x87 instructions via `objdump -d`), compiles the UEFI bootloader (`build/modus/boot`) embedding the compiled kernel `.module` (`--target windows --no-simd --emit obj`, debug and `--release`, deterministic across thread counts), and executes 16 freestanding Modus `@(test)` suites (233 procedures, 919,880 assertions).
 - **Refused: a second pin of modus or of its reader.** Two pins of one thing can disagree.
@@ -56,16 +56,17 @@ Read [bootstrap_seed.md](bootstrap_seed.md) for stage-by-stage technical details
   - each `module.lex` under `src/modules/` gives one module, or one for each item of its `let ... in [...]` (`script_fonts_planner` gives two);
   - the module has the target `Freestanding`, a form that is not `Kernel`, no source outside, and no `.asm` file;
   - each module that it imports is such a module.
-  On the pin of 2026-12-10 they are 186.
+  The toolkit demo also needs a Trame checkout for this language revision.
+  Use `TRAME_SOURCE` for that integration. Keep the toolkit out of the compiler's
+  dependency graph. Modus pins its own toolkit for the native compiler.
 - **Each module builds as modustool compiles it**:
   - its folder of the tree that `MODUS_SOURCE` names;
-  - the collections `modus`, `driver`, `internal`, `lex` and `modulus`;
-  - `--define TARGET_OS=Freestanding` and each define of its `module.lex`;
+  - the collections `modus`, `driver`, `internal`, `lex` and `modulus`. Bind `std` to this compiler's library. The source checkout also holds the library of the native Modus compiler, which has its own language revision;
+  - `--define TARGET_OS=Freestanding` and each define of its `module.lex`. The Trame demo needs `TARGET_OS=Modus` to select the Modus window driver;
   - an object (`--emit obj`), as a module calls the procedures of the modules that it imports, which modustool binds after the compile.
   - Refused: the copy of `modus_stage`, as a module reads its fonts with `#load` from a path relative to its folder (`../../../../resources/fonts`), which holds only in the tree of the repository. The compiler loads no test file in a build, so the tree gives the files of the view of modustool.
   - Refused: running modustool itself. It passes `--release`, `--collection` and `--out` before `build`, which the compiler refuses since its flags follow their command.
-- **The modules that do not build are one list, with the reason of each** (`MODUS_MODULE_FAULTS` in tools/formulatool/src/commands/modus_modules_cmd.fm, with the modes of each).
-  - The step fails when a module of the list builds: its entry goes with the fix. It also fails when another module does not build: it names the module, its folder, its mode and its exit code, and writes its output.
+- **All selected modules must build in both modes.** The current pin fixes the last three failures in `panel_display`, `gears` and `code`. Report each failure with its module, folder, mode, exit code and log.
   - On 2026-12-10 the list held `panel_display`, a fault of modus, and the three internal errors of the lowering of formula, in `assemble`, `display_conformance` and `settings` (`store$T` of the writer of modules), `root` (named arguments) and `probe` (a conversion of a slice in a call). The first went the same day: `unaligned_store` of a record (`tests/memory_intrinsics_aggregates.fm`); then `root`: a named argument that takes the address of a local (`tests/named_argument_places.fm`); then `probe`: a constant of a body that a union takes (`tests/union_constant_variants.fm`). The faults of formula in the list are gone.
   - The step found a SIGSEGV of `--release` in `drawing` and `text_rendering`, fixed the same day ([one_ir.md](one_ir.md), "A failed lowering reads no table at NO_VALUE").
 - **Time**: 22.5 s on 16 processors, alone, and 94 s of processor. The compiles of a mode run as many at once as the machine has processors, each on one thread. Each worker takes the next module, so a long compile holds one worker only. The first form, which waited for the oldest compile, took 36 s.

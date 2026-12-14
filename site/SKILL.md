@@ -1,6 +1,6 @@
 ---
 name: formula
-description: Write, check, compile, test, and build programs in the Formula programming language (data-oriented types, read-only context, #run metaprogramming, @(...) typed notes, #expand macros with Scope, proc #abi(Descriptor), and direct ELF64/PE32+/COFF/Modus emission).
+description: Write, migrate, build and test Formula programs. Covers array and column operations, type_info reflection, compile-time code, ownership, effect checks, standard library choices and the Formula CLI.
 ---
 
 # Formula Programming Language
@@ -9,22 +9,38 @@ Formula is a low-level, data-oriented systems programming language with explicit
 
 ## Quick Start
 
-Build the self-hosted `formula` compiler with Nix or use an installed release binary:
+Use an installed compiler or run `nix build .#default` in the compiler repository. With Nix, substitute `./result/bin/formula` for `formula`.
 
-```bash
-nix build .#default
-./result/bin/formula --version
-./result/bin/formula check hello.fm
-./result/bin/formula run hello.fm
-./result/bin/formula test tests
+Save this program as `hello.fm`. Each complete example below runs as a separate file.
+
+```formula
+#module hello
+
+main :: proc() -> int {
+	values := int.[10, 15, 17]
+	total := 0
+	for values do total += it
+	assert(total == 42)
+	return 0
+}
 ```
 
-For repository development inside `nix develop`, build and run the pure-Formula project tool (`./build/formulatool`):
+```bash
+formula --version
+formula check hello.fm
+formula run hello.fm
+formula find --scope std index_by
+```
+
+Before adding a helper, search the project and library with `formula find <words>`. Inspect signatures with `formula docs <target>`.
+Run `formula test <file> --mode debug` while editing tests. Run `formula test <file>` to check both modes.
+
+For compiler development, build the project tool before running its checks:
 
 ```bash
 nix develop
+./build/formula build tools/formulatool/build.fm --out build
 ./build/formulatool test
-./build/formulatool test --release
 ```
 
 ## CLI Reference
@@ -63,6 +79,8 @@ Subcommands:
 | `formula ir <file> [proc]` | Print SSA IR per procedure (debug or `--release`). |
 | `formula measure <file> [--trace <file.json>]` | Print compile time per compiler phase; `--trace` writes a Perfetto trace of the phases and of each procedure. |
 | `formula fmt <path...> [--check] [-w]` | Format source files. |
+| `formula find <words...> [--scope std\|project\|all]` | Search names, signatures and comments. |
+| `formula migrate <paths...> [--check\|--apply]` | Preview, check or apply source edits. Repeat `--rule` to select `arrays`, `fields` or `variants`. |
 | `formula upgrade` | Install a signed release. |
 | `formula completion bash\|zsh\|fish\|powershell` | Print the completion script of a shell. |
 | `formula report <root> [-o <path>]` | Reduce a program that gives an internal error of the compiler to a small case that gives the same error, and write it. |
@@ -70,11 +88,44 @@ Subcommands:
 
 The commands `tokens` (token spans as JSON), `code` (machine code in hexadecimal), `pins` and `lpf` (the language provider) serve the project tool, the site and the editors; the help does not list them.
 
+### Migrate source files
+
+Start with a clean diff. Preview all owned roots together. The preview prints each path and its proposed source.
+To stage one rule, add `--rule arrays` to the preview and apply commands.
+
+```bash
+formula migrate src tests
+formula migrate --apply src tests
+git diff -- src tests
+formula migrate --check src tests
+formula check src
+formula test tests
+```
+
+`--check` writes nothing and fails on pending edits. Resolve diagnostics before treating the migration as complete.
+Review generator inputs, embedded source strings and documentation separately. Regenerate outputs from their sources.
+
+| Old source | Current source |
+|---|---|
+| `[?]int{1, 2}` | `int.[1, 2]` |
+| `#fields(T)` | `type_info(T).fields` |
+| `#variants(T)` | `type_info(T).variants` |
+
+The `fields` rule also rewrites direct field queries through `base:compiler`.
+Check each index against `len(type_info(T).fields)`. Prefer iterating over fields.
+For `type_field_has_note`, bind `_, present := field_note(field, Label)` at compile time.
+Review ambiguous names and complex indices manually. Remove unused imports.
+
+For manual reflection code, replace registry lookups and `reflect.Type_Info` with `type_info(id)`.
+Use `reflect.migrate` only for converting record **values**.
+
 ### Project Tool (`./build/formulatool <command>`)
 
 Compiled from `tools/formulatool/`. `--help` lists each command, `<command> --help` its flags, and `--root <folder>` names the repository (`.` by default):
 
+- `duplicates src tools`: Compare procedure bodies across both folders. The report names both locations. Bodies shorter than 32 tokens are excluded.
 - `check`: Validate `CHANGELOG.md`, `changelog.d/` fragments, `ROADMAP.md`, `library/` `Allocator` API rules (`stdlib_api_check`), and repository hygiene (`repo_hygiene_check`).
+- `duplicates <folders...>`: Report matching procedure bodies with both source locations.
 - `build [--release]`: Bootstrap the zero-C seed and pure-Formula fixed points (`build/formula-debug` and `build/formula`).
 - `test [--release]`: Run all `tests/*.fm` and `tests/language/*.fm` files, examples, self-hosting fixed points, `self_tool`, docs, and static site verification on self-hosted `build/formula`.
 - `package`: Build the release binary, stage portable `.tar.gz`/`.zip` archives with `library/`, `src/` and `examples/`, and run an extracted smoke test.
@@ -121,27 +172,6 @@ Imports bind directories or collections:
 - Primitive types: `bool`, `u8`, `u16`, `u32`, `u64`, `u128`, `i8`, `i16`, `i32`, `i64`, `i128`, `int`, `uint`, `uintptr`, `f32`, `f64`, `string`, `cstring`, `rawptr`, `typeid`, `any`.
 - SIMD vectors: `#simd[N]T` (16-byte SSE2 vectors such as `#simd[4]u32`, `#simd[4]f32`, `#simd[2]f64`).
 - Arrays and slices: fixed `[N]T`, inferred length `int.[10, 20, 30]`, enumerated `[Enum]T`, slice `[]T`, slicing `a[lo:hi]`.
-- In `for values { ... }`, use `it` for the element and `it_index` for the index. Use explicit names for nested loops.
-- Use `points: [2]Point = [.{x = 1}, .{x = 2}]` with a known destination. Use `squares := int.[for i in 0..<16 yield i*i]` for constant bounds. Split a fixed array with `first, ..rest := squares`.
-- In `for positions, velocities { it.0 += it.1 * dt }`, the shortest input determines the length. A field projection such as `players[:].health` aliases its rows and retains their stride.
-- Use `dst[:] = a[:] * scale + b[:]` for equal lengths. Exact aliases work. Partial overlap traps before the first write.
-- Use `#assert(!compiles(expr))` to check a rejected expression without running it. Use `proc() #no_alloc` to reject calls that reach `#allocates` or unknown indirect targets.
-- A generator can return a `Code` value from `#code { ... }`. Use `#insert derive_decoder(Packet)` to check the selected block in the caller's scope.
-- With `#import "std:math"`, use `speed := 12 * math.metre / math.second`. Addition and subtraction require equal dimensions.
-- Use `type_info(T).fields` and `type_info(T).variants` at runtime or in `#run`. Use `#for field in type_info(T).fields` for typed access with `value.(field)`.
-- Use `match := find &p in players where p.id == id` to borrow the first match. Check for `nil` before writing. Keep the backing storage alive.
-- Group `next left = right` and `next right = left` on separate lines. End with `commit`. For cross-row reads, use `commit using scratch[:]`. Destinations must be disjoint.
-- Use `with handle := open(path) or_return { ... }` for a unique owner with one visible `@(release)` procedure. Do not consume the owner inside the block.
-- Mark direct transitions with `@(consume)`. Pass the unique local by value. Bind the new state from the first result before continuing.
-- On amd64, use `@(stack_bytes = 256, no_alloc, nonblocking)` to check a procedure and its callees. Build the program to check the final stack frames.
-- Add `#explain` after a procedure signature to inspect IR bounds checks, copies and loop vectorization. Use `#assert_vectorized(amd64)` on a release build to require a transformed loop.
-- Use `collections.diff_sorted` for strictly ordered snapshots and `collections.index_by` for repeated lookup. Supply the index slots. Check duplicate positions before lookup.
-- With `std:encoding/wire`, annotate integer fields with `wire.Magic` or `wire.Order`. Use `@(wire.Count{"count"})` on a fixed array after its count field. Check the error from `wire.read` or `wire.write`.
-- Use `io.cursor_choice` for alternatives. Call `io.cursor_cut` after an unambiguous prefix. Use `reflect.migrate(old, defaults)` with explicit Rename, Drop and Convert notes for record changes.
-- Use `threads.task_group_run` on a worker. It joins all started threads. Check each task status in submission order. A long task must check `threads.task_cancelled`.
-- Use `collections.memo_refresh` to update a dependency graph. Supply immutable values and inspect the first changed dependency. Use `trace.finish` to detect unread events after replay.
-- Use `testing.expect_property` for integer and boolean records. Set the seed and case count for reproduction. The domain predicate also applies during reduction.
-- Preview syntax changes with `formula migrate src`. Apply them with `formula migrate --apply src`. Verify with `formula migrate --check src`.
 - Pointers: single pointer `^T`, multi-pointer `[^]T` (supports `p[i]`), `^volatile T`, `[^]volatile T` (stripping `volatile` requires an explicit cast).
 - Systems constructs: `Atomic(T)` prelude record, saturating (`+|`, `-|`, `*|`) and checked (`+?`, `-?`, `*?`, returning `(T, bool)`) operators, `bit_set` `.first`/`.last`, `#secure x = {}`, endian `read`/`write` (`u16le`..`i64be`), `for #simd` loops, and inline `#asm(...)` procedures.
 - Structs, `using`, unions, enums, bit sets, distinct types:
@@ -149,6 +179,225 @@ Imports bind directories or collections:
   - `using field: Inner` promotes fields of `Inner` into the outer struct.
   - `#packed`, `#align(N)`, and `#raw_union` control memory layout.
   - `enum` (optional backing integer: `enum u8 { ... }`), `bit_set[Enum]`, `union { A, B }`, `union #no_nil { ... }`, `distinct T`.
+
+### Arrays, views and updates
+
+Choose the result type first:
+
+- With no destination type, write `int.[10, 20]` for `[2]int`. For nested arrays, write `([2]int).[int.[1, 2], int.[3, 4]]`.
+- With a fixed destination, supply exactly its length. With a slice destination, check the backing storage lifetime.
+- For sparse constants, `int.[1, 3 = 7, 9]` gives five elements. Gaps start at zero. The next implicit index is four.
+- For a computed array, supply constant range bounds. The `yield` expression can read runtime data.
+- For a fixed array, `first, ..tail := values` copies the tail. For an alias, use `values[1:]`.
+
+```formula
+#module motion
+
+Row :: struct { position, velocity: int }
+
+advance :: proc() -> int #no_alloc {
+	rows: [3]Row = [.{velocity = 2}, .{velocity = 3}, .{velocity = 4}]
+	for rows[:].position, rows[:].velocity {
+		it.0 += it.1 * (it_index + 1)
+	}
+	values := int.[for index in 0..<3 yield rows[index].position]
+	first, ..tail := values
+	tail[:] = tail[:] * first + values[1:]
+	return tail[0] + tail[1]
+}
+
+#assert(compiles(advance()))
+#assert(!compiles(advance(1)))
+#assert(#run advance() == 54)
+
+main :: proc() -> int {
+	assert(advance() == 54)
+	return 0
+}
+```
+
+`for rows` evaluates the collection once. A nested implicit loop shadows `it` and `it_index`. Name the outer bindings if you need both.
+A Boolean loop condition runs on each iteration. A zip stops at the shortest input.
+A projected column retains the row stride. Writes update the original rows. Do not pass it as a contiguous slice.
+
+Bulk assignment requires equal lengths. Exact aliases work. Partial overlap traps before the first write.
+If multiple assignments need the same old values, group them:
+
+```formula
+#module updates
+
+main :: proc() -> int {
+	left := int.[1, 2, 4, 8]
+	right := int.[5, 6, 7, 8]
+	next left[:] = right[:]
+	next right[:] = left[:]
+	commit
+	scratch: [2]int
+	next right[1:3] = right[:2] + right[2:]
+	commit using scratch[:]
+	assert(left[0] == 5 && right[1] == 5 && right[2] == 10)
+	return 0
+}
+```
+
+Use disjoint destinations. Numeric slices must share one element type and length.
+For shifted reads, supply one scratch element per row per slice destination. `commit` stages assignments, not side effects in called procedures.
+
+### Search, compare or cache
+
+- **One writable match:** `match := find &p in players where p.id == id`. Check `match != nil`. Keep the array or slice storage alive.
+- **A copy or aggregate:** use `std:slice` procedures `first`, `last`, `count`, `argmin` or `argmax`. Check the presence flag on copied results. Extrema keep the first tie.
+- **Repeated lookups:** call `collections.index_by(rows, key_of, storage)` with `collections.Index_Entry(Key)` slots. Check both duplicate positions on failure. Rebuild after changing keys or row order.
+- **Two snapshots:** use `collections.diff_sorted` on strictly increasing keys. Keep both slices alive while reading added, removed and changed rows. Duplicate or descending keys invalidate the input.
+- **Derived results:** call `collections.memo_refresh` on caller-owned nodes. Keep values immutable. Check cycles and computation errors. Equal results stop invalidation. Inspect the first changed dependency to explain a refresh.
+
+### Type descriptors and generated code
+
+Use `type_info(id)` for a runtime `typeid`. Check for `nil` before reading an unknown ID.
+Compare `info.id` for type identity. Use `kind`, `size`, `align`, `element` and `count` for target layout.
+Read `.variants` for enum names and values or union payload types. A query only in `#run` adds no runtime table.
+
+Use `for` for uniform metadata. Use `#for` for typed access, writes or addresses. It specializes a body per constant element.
+A filter can return an array or slice of `Field_Info`. Its result order determines the iteration position. `field.index` retains the declaration position.
+Use a field only with its declaring type. An identical layout on another record does not grant access.
+
+```formula
+#module scores
+
+Player :: struct { identifier: int, name: string, score: int }
+
+editable :: proc(id: typeid) -> []Field_Info {
+	return type_info(id).fields[1:]
+}
+
+update :: proc() -> int {
+	player := Player{7, "Jo", 40}
+	#for field in #run editable(Player) {
+		#if field.type == int do player.(field) += 2
+	}
+	assert(player.identifier == 7)
+	return player.score
+}
+
+#assert(#run update() == 42)
+
+main :: proc() -> int {
+	assert(type_info(Player).fields[2].name == "score")
+	assert(update() == 42)
+	return 0
+}
+```
+
+Use `#if` to discard incompatible arms before checking them. Use `compiles(expr)` to probe an expression without executing it.
+If the generator must choose a whole block, return `Code` from `#code`. Names in the block resolve at the insertion site.
+For a closed union, use an exhaustive switch expression. Include `nil` if the union permits it.
+
+```formula
+#module messages
+
+Packet :: struct { left, right: u8 }
+Text :: struct { bytes: string }
+Message :: union { Packet, Text }
+
+derive_decoder :: proc(id: typeid) -> Code {
+	for type_info(id).fields do assert(it.type == u8)
+	return #code {
+		#for field in type_info(T).fields {
+			output.(field) = input[field.index]
+		}
+	}
+}
+
+decode :: proc($T: typeid, input: []u8) -> T {
+	assert(len(input) == len(type_info(T).fields))
+	output: T
+	#insert derive_decoder(T)
+	return output
+}
+
+payload_size :: proc(message: Message) -> int {
+	return switch item in message {
+	case Packet: size_of(item)
+	case Text: len(item.bytes)
+	case nil: 0
+	}
+}
+
+main :: proc() -> int {
+	bytes := u8.[3, 5]
+	packet := decode(Packet, bytes[:])
+	assert(packet.right == 5 && payload_size(packet) == 2)
+	return 0
+}
+```
+
+### Data boundaries
+
+For external bytes, prefer `std:encoding/wire` to copying record memory. It omits host padding.
+Use `wire.Magic` for a fixed unsigned value and `wire.Order` for byte order.
+On a bounded array, `@(wire.Count{"count"})` refers to an earlier unsigned field.
+Use `wire.measure` before reserving space. Check the error before consuming bytes. Inspect its field, element and offset on failure.
+
+```formula
+#module packets
+
+#import "std:encoding/wire"
+#import "std:reflect"
+
+Packet :: struct {
+	@(wire.Order{.Big})
+	number: u16,
+	value: u32,
+}
+
+Row :: struct {
+	@(reflect.Rename{"number"})
+	identifier: u16,
+	value: u32,
+	active: bool,
+}
+
+main :: proc() -> int {
+	buffer: [6]u8
+	written, failure := wire.write(buffer[:], Packet{7, 42})
+	assert(failure.kind == .None && written == len(buffer))
+	decoded, consumed, issue := wire.read(Packet, buffer[:written])
+	assert(issue.kind == .None && consumed == written)
+	rows := Row.[reflect.migrate(decoded, Row{active = true})]
+	match := find &row in rows where row.identifier == 7
+	assert(match != nil && match.active && match.value == 42)
+	match.active = false
+	assert(!rows[0].active)
+	return 0
+}
+```
+
+`reflect.migrate` keeps defaults for new fields. Mark discarded source fields with `@(reflect.Drop)`.
+On the destination, use `@(reflect.Convert(i32, i64){widen})` for a typed conversion. Never consume a source field twice.
+
+For alternative formats, use `io.cursor_choice`. A soft failure restores the cursor. After a decisive prefix, call `io.cursor_cut`.
+For example, after `0x`, report a malformed hexadecimal number instead of retrying decimal. The cursor keeps the furthest failure.
+
+For quantities, import `std:math`. Write `speed := 12 * math.metre / math.second`.
+Multiplication and division combine dimensions. Addition and subtraction require equal dimensions. Extract the `f64` magnitude with `.value` at the boundary.
+
+### Ownership, tasks and compiler checks
+
+- **Release on scope exit:** use `with handle := open(path) or_return { ... }` for a unique owner with one `@(release)` procedure in its module. Success reserves cleanup on every exit. Keep borrowed pointers inside the block.
+- **Transfer ownership:** use `@(consume)` on a direct transition. Pass the unique local by value. Bind the new state from the first result, even on failure. Never consume a value reserved for cleanup.
+- **Run related jobs:** call `threads.task_group_run` on a worker. Supply one slot per task. Each submitted task uses one thread. Long tasks must check `threads.task_cancelled`. Failure requests cancellation. The group joins all started threads. Inspect statuses in submission order.
+- **Forbid allocation:** use `proc() #no_alloc`. The check follows helpers and rejects calls to `#allocates` procedures and unproven indirect calls.
+- **Bound a call chain:** on amd64, use `@(stack_bytes = 256, no_alloc, nonblocking)`. Build to check final frames. The budget covers the longest live path. Recursion or an unknown callee can prevent proof.
+- **Verify optimization:** add `#explain` after a signature. Inspect bounds checks, copies, vector widths and tails. Use `#assert_vectorized(amd64)` in an optimized build to require a transformed loop. Handwritten SIMD does not count.
+
+### Reproduce a failure
+
+Use `testing.expect_property(t, &example, predicate)` with a record of integer and Boolean fields up to 64 bits.
+Set the seed and case count for repeatable runs. The domain predicate also applies during reduction.
+Save the reported record literal as a regression case. Reduction has a bounded attempt count.
+
+If a failure depends on external observations, record `trace.read_clock`, `trace.read_input` and `trace.read_external` in caller storage.
+Keep payloads immutable. Replay checks source names and order without calling live providers. Call `trace.finish` to detect unread events.
 
 ### Procedures, Overloads, and Polymorphism
 
@@ -209,7 +458,7 @@ main :: proc() -> int {
 - `#add_context field: T = default` extends `Context`.
 - `context` is read-only inside procedures. Change it for a lexical block with `push_context(field = value) { ... }`.
 - The compiler passes `context` in `r15` only through call subgraphs that read it.
-- `#run expr` evaluates pure Formula code at compile time.
+- `#run expr` evaluates Formula code at compile time. `--impure` runs it as native code.
 - `#insert` splices a compile-time `string` or `Code` (`#code { ... }`) value.
 - `#load("path")` embeds file bytes at compile time.
 - `#assert(cond)` checks a compile-time invariant.
@@ -241,9 +490,11 @@ Editor_Prefs :: struct {
 verify :: proc() -> int {
 	doc, ok := compiler.type_note(Editor_Prefs, Doc)
 	assert(ok && doc.summary == "Editor preferences")
-	f, fok := compiler.type_field_note(Editor_Prefs, 0, Json_Field)
+	fields := type_info(Editor_Prefs).fields
+	f, fok := field_note(fields[0], Json_Field)
 	assert(fok && f.name == "font_size" && f.omit_empty)
-	assert(compiler.type_field_has_note(Editor_Prefs, 1, Json_Skip))
+	_, skipped := field_note(fields[1], Json_Skip)
+	assert(skipped)
 	file, start, end := compiler.type_source_span(Editor_Prefs)
 	assert(len(file) > 0 && end > start)
 	return 1
@@ -254,14 +505,16 @@ verify :: proc() -> int {
 main :: proc() -> int { return 0 }
 ```
 
-Key `base:compiler` introspection calls (usable with concrete types, `$T: typeid`, or `typeid_of(type_of(fn))` for procedure parameters):
+Compile-time introspection accepts concrete types, `$T: typeid`, or `typeid_of(type_of(fn))` for procedure parameters:
 
 - Type metadata: `compiler.type_name(T)`, `compiler.type_note_count(T)`, `compiler.type_has_note(T, Note_Type)`, `compiler.type_note(T, Note_Type) -> (Note_Type, bool)`, `compiler.type_source_span(T) -> (file, start, end)`.
-- Struct fields / proc params: `compiler.type_field_count(T)`, `compiler.type_field_name(T, i)`, `compiler.type_field_type(T, i)`, `compiler.type_field_type_name(T, i)`, `compiler.type_field_note_count(T, i)`, `compiler.type_field_has_note(T, i, Note_Type)`, `compiler.type_field_note(T, i, Note_Type) -> (Note_Type, bool)`.
+- Struct fields and procedure parameters: `fields := type_info(T).fields`, `field := fields[i]`, `field.name`, `field.type`, `type_info(field.type).name`, `field.location`, `field.notes`, `value, found := field_note(field, Note_Type)`.
 - Enum variants: `compiler.enum_variant_count(E)`, `compiler.enum_variant_name(E, i)`, `compiler.enum_variant_value(E, i)`, `compiler.enum_variant_note_count(E, i)`, `compiler.enum_variant_has_note(E, i, Note_Type)`, `compiler.enum_variant_note(E, i, Note_Type) -> (Note_Type, bool)`.
 - Workspace declarations: `compiler.declaration_note_count(w, i)`, `compiler.declaration_source_span(w, i) -> (file, start, end)`.
 
-Notes use their `typeid` as namespace and emit zero bytes into `.rodata` unless explicitly materialized into runtime data.
+Runtime field descriptors keep note type IDs. Only the interpreter fills `field.location` and `field.note_values`.
+Pass `field.location` to `compiler.error` to report an invalid annotation at its declaration.
+For a string tag, call `reflect.struct_tag_lookup(field.struct_tag, key)` from `std:reflect`.
 
 ### Compile-Time `Scope`, `#scope_caller`, and `#expand` Macros
 
@@ -319,6 +572,8 @@ Calling conventions are compile-time `abi.Descriptor` constants in `std:sys/abi`
 - Custom conventions define a compile-time `abi.Descriptor` constant specifying `architecture`, `integer_arguments`, `float_arguments`, `slot_pairing` (`.Independent` or `.Shared`), `integer_returns`, `float_returns`, `preserved_registers` (`abi.Register_Set`), `shadow_space`, `stack_alignment`, `aggregate_rule`, `indirect_return_mode`, `indirect_return_register`, `indirect_return_in_return_register`, `context_mode`, `variadic_arguments_rule`, and `return_kind` (`.Return`, `.Interrupt_Return`, `.Syscall_Return`, `.Naked`).
 
 ```formula
+#module conventions
+
 #import "std:sys/abi"
 
 cold_path :: #force_no_inline proc #abi(abi.Preserve_All) (x: u64, y: u64) -> u64 {
@@ -354,6 +609,8 @@ main :: proc() -> int {
 Declare external symbols in `#foreign _ { ... }` or `#foreign lib_alias { ... }` (with `lib_alias :: #foreign "libname.so"`):
 
 ```formula
+#module foreign_calls
+
 libc :: #foreign "libc.so.6"
 
 #foreign libc {
@@ -513,3 +770,4 @@ Host OS:
 - `std:sys/posix`: [https://formula.modus.systems/ref/std/sys/posix/](https://formula.modus.systems/ref/std/sys/posix/)
 - `std:sys/windows`: [https://formula.modus.systems/ref/std/sys/windows/](https://formula.modus.systems/ref/std/sys/windows/)
 - `std:threads`: [https://formula.modus.systems/ref/std/threads/](https://formula.modus.systems/ref/std/threads/)
+- `std:trace`: [https://formula.modus.systems/ref/std/trace/](https://formula.modus.systems/ref/std/trace/)

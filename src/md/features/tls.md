@@ -35,6 +35,33 @@ A Formula program must connect to public HTTPS servers (Let's Encrypt, GitHub, C
    - `std:net/tls/openssl` provides a reusable `openssl.Context` (`context_init`, `context_destroy`, `backend_with_context`) that loads `libssl` and OS CA roots once and shares one `SSL_CTX` across connections via `tls.External_Backend.user_data`.
    - `tls_connect` and `tls_connect_verified` accept an optional `trust_store: ^Trust_Store` and `backend: Tls_Backend`, automatically supplying the current Unix timestamp from `std:temporal`.
 
+## Client version policy
+
+Choose one policy before sending the first ClientHello. An application
+can allow both TLS versions or require exactly one. A maximum alone
+cannot express TLS 1.3 only. Apply the same policy to cipher suites,
+the supported versions extension, retries and the server response.
+Keep the legacy version fields required on the wire by RFC 8446.
+
+## Server distrust dates
+
+A trust store can set a server distrust date on a root. This is local
+trust policy, not part of the certificate DER. Compare the leaf's
+notBefore time with the cutoff even when an intermediate issued the
+leaf. A path through another accepted root remains eligible.
+
+## Mozilla trust input
+
+Read an explicit NSS certdata file, without consulting the host.
+Pair each certificate with its trust record by the NSS SHA-1 fingerprint.
+This identifier only associates the two records. The caller authenticates
+the entire source separately. Never use SHA-1 for certificate signatures.
+Only server-authentication delegators enter the store. Keep their distrust
+dates. Reject an incomplete pair or a malformed date rather than giving
+a partially loaded store to a client. The returned store owns its DER.
+Preserve roots with unsupported keys for reproducible packaging. They
+cannot anchor a verified path. For example, NSS includes a P-521 root.
+
 ## Refused Alternatives
 
 - **Linking OpenSSL statically or requiring it by default in `std:net/tls`**: breaks freestanding / Modus / zero-dependency guarantees. Keeping `.Native` as the default and isolating `.OpenSSL` behind `std:sys/dynlib` in platform-suffixed files preserves zero C link dependencies while giving callers an audited system option when desired.

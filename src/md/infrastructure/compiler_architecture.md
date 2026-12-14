@@ -66,7 +66,7 @@
 - **Polymorphic instances are interned by their key**: the template, the type arguments and the value arguments (`poly_cache_lookup_full`, `checker/poly.fm`). One key gives one instance. A string argument is the index of its entry in the table of strings of the program, which deduplicates by content; the mangled name holds the hash of the content, not the index ([../features/string_value_parameters.md](../features/string_value_parameters.md)).
 - **An instance is a symbol with its own copy of the tree** of its template (`clone_subtree_for_expand`), with its own facts of nodes. Two instances share no facts.
 - **Names are not interned.** Each module keeps a hash table of its symbols by name (`Module_Info.sym_hash`). A lookup compares the hash, then the name.
-- **A type number is no key of order unless the program can see it.** A type number reaches an output only through `typeid`, `std:reflect` and `#run`. When a program has none of them (`program_can_parallel_intern_types`), the workers of pass 4 intern types under one lock (`Program.type_lock`), and the numbers follow the schedule. Otherwise the numbers are the ones of one thread ("The parallel check of bodies").
+- **A type number is no key of order unless the program can see it.** A type number reaches an output only through `typeid`, `type_info` and `#run`. When a program has none of them (`program_can_parallel_intern_types`), the workers of pass 4 intern types under one lock (`Program.type_lock`), and the numbers follow the schedule. Otherwise the numbers are the ones of one thread ("The parallel check of bodies").
 
 ## The lexer and the parser
 
@@ -78,6 +78,10 @@
 - **A node index depends on the count of threads**: the count of chunks follows it, and the ranges leave holes. So no output and no order of work that reaches an output depends on a node index. The weight of a procedure for the schedule (`estimate_proc_work`) reads node indexes; the schedule does not reach the output.
 
 ## Typecheck
+
+- **Constant arrays** use the same inclusive key bounds as the checker. A field initializer stores the value in its first child.
+  The key can be a name, an expression or a range. Subtract the lowest enum index before writing the array.
+  Fold each value once. A positional element after a range follows its last index.
 
 - **Six passes** (`check_program`, `checker/pass4.fm`): 1 registers the symbols of each module; 2 expands `#if` and `#insert` in waves and resolves types, layouts, signatures and constants; 3 checks `#assert` and the default parameters; 4 checks the bodies; 5 closes `uses_context` over the call graph; 6 runs the top-level `#run` directives.
 - **Pass 2 resolves the procedure signatures on workers**, and a join on one thread interns their pending types in symbol order ([units.md](units.md), "The state of layer 2 in pure Formula").
