@@ -73,6 +73,7 @@
 
 - **The lexer** (`std:lang/lexer`) reads 8 bytes at a time with operations of 64-bit integers (SWAR): whitespace, names, comments and strings. It finds a keyword by a switch on its first byte. A token is its kind (`u16`), its start and its length (`u32`).
 - **The parser** (`std:lang/parser`) is a recursive descent with precedence climbing for expressions. Each file gets one flat array of `Ast_Node`, linked by `u32` indexes.
+- **Keep rare attribute tokens out of the common node.** A syntax node occupies 64 bytes. Only declarations with link names, link prefixes, stack budgets or SIMD budgets need a separate record of token indexes. Keep it in the same node array so the parser owns no extra allocation. Cloning and relocation remap the record index, never the token indexes in the record.
 - **No symbol lookup during the parse.** The grammar, with `::`, does not need one.
 - **The files of the modules load on workers**, in waves (`load_worker_run`). The files of a folder are sorted by the bytes of their names (`sys_list_fm_files`), and the join takes them in that order.
 - **A large file loads in chunks.** On 2 threads or more, a file of 128 KiB or more splits into chunks of about 64 KiB, at most one for each thread. A cut is at the start of a top-level declaration, never after an attribute on its own line (`find_top_level_chunks`). Each chunk lexes and parses on a thread into its own range of the node array. The join links the declaration chains in source order, with no rewrite of indexes.
