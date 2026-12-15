@@ -2,12 +2,10 @@
 
 ## Values and iteration
 
-- Contextual arrays: `[.{x = 1}, .{x = 2}]` borrows the element type from
-  the destination. A fixed length must match. Without an element type use
-  `Point.[...]`. Keep type expressions such as `[2]Point` unambiguous.
-- Computed arrays: `int.[for i in 0..<16 yield i*i]` derives the length
-  from constant bounds. Evaluate the body once per element, in order.
-  A runtime value in the body does not change the result type.
+- Contextual arrays: the destination supplies the element type and any required length.
+  Without a destination, [infer the element type](inferred_literals.md) or specify it with `Point.[...]`.
+- Computed arrays take their length from constant bounds or a [fixed array](collection_yield.md).
+  Evaluate the body once per element, in order. Runtime values do not change the result type.
 - Decomposition: `x, y, ..rest := point` evaluates its source once.
   For fixed arrays the tail is a fixed array. Reject excess bindings.
   Preserve the existing rules for multiple procedure results.

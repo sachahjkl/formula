@@ -110,7 +110,12 @@ Square :: struct { side: f32 }
 Shape  :: union { Circle, Square }
 
 main :: proc() {
-	values := int.[1, 2, 3, 4]
+	x, y := f32(2), f32(5)
+	point := Vector{.y, .x}
+	assert(point.x == 2 && point.y == 5)
+	assert(typeid_of(point) == typeid_of(Vector))
+
+	values := [1, 2, 3, 4]
 	part := values[1:3]
 	names := [Color]string{.Red = "red", .Green = "green", .Blue = "blue"}
 	assert(len(part) == 2 && part[0] == 2)
@@ -118,13 +123,18 @@ main :: proc() {
 }
 ```
 
+`Vector{.y, .x}` means `Vector{y = y, x = x}`. Each field takes the local value with the same name. The order does not matter.
+If a name also matches a positional enum member, write `x = x` for the field or `Axis.x` for the enum member.
+
 Named `struct` declarations are nominal. Unnamed `struct { ... }` types share structural identity when their field names, types, order, and layout flags match.
 
 ### Arrays, columns and updates
 
-`T.[...]` infers the length from the highest index. In `int.[1, 3 = 7, 9]`, indices one and two hold zero.
-With a known destination, omit the element type. A fixed destination requires the exact length.
-Computed arrays need constant range bounds. The body can use runtime data.
+Write `values := [1, 2, 3]` for a `[3]int`. Choose `u8.[1, 2, 3]` for bytes.
+A fixed destination supplies the element type and requires the exact length.
+Use an explicit element type for an empty array. In `[u8(1), 2]`, both elements are bytes. `[u8(1), 256]` fails because `256` does not fit.
+In `int.[1, 3 = 7, 9]`, indices one and two hold zero.
+A computed array takes its length from a fixed array or a constant range. The body can use runtime data.
 
 ```formula
 #module motion
@@ -136,7 +146,7 @@ main :: proc() {
 	for rows[:].position, rows[:].velocity {
 		it.0 += it.1 * (it_index + 1)
 	}
-	values := int.[for index in 0..<len(rows) yield rows[index].position]
+	values := int.[for row in rows yield row.position]
 	first, ..tail := values
 	tail[:] = tail[:] * first + values[1:]
 	assert(tail[0] == 18 && values[1] == 6)
@@ -153,7 +163,7 @@ main :: proc() {
 - A zip stops at the shortest input. A column view keeps the row stride and aliases the original fields.
 - Decomposition copies a fixed tail. A slice borrows storage. Bulk assignment requires equal lengths and permits exact aliases. Partial overlap traps before any write.
 - `find &row` borrows the first match or returns `nil`. Keep its storage alive. For copies or aggregates, use `std:slice` (`first`, `last`, `count`, `argmin`, `argmax`).
-- `next` assignments read one old state. Destinations must be disjoint. For shifted reads, use `commit using scratch[:]` with one element per row per slice destination.
+- `next` assignments read one old state. Destinations must be disjoint. For shifted reads, use `commit using scratch` with one element per row per slice destination.
 
 ### Control flow
 
@@ -170,7 +180,7 @@ check :: proc(values: []int) {
 
 main :: proc() {
 	values: [3]int
-	defer check(values[:])
+	defer check(values)
 	for index in 0..<len(values) do values[index] = index + 1
 }
 ```
@@ -199,11 +209,14 @@ first      :: proc(s: $T/interface Slice_Like($E)) -> E { return s.data[0] }
 
 main :: proc() {
 	values := i32.[1, 2, 3]
-	assert(sum(values[:]) == 6)
+	assert(sum(values) == 6)
 }
 ```
 
-`sum(values[:])` infers `T` as `i32` from the slice. Use `[:]` to pass a fixed array to a slice parameter. The compiler generates one instance per distinct set of type arguments. `where` restricts the allowed types. `$T/interface S` requires a struct with every field of `S`, directly or through `using`.
+`sum(values)` infers `T` as `i32` from the array elements. A `[]T` parameter borrows the whole array without copying its elements. Writes through the slice change the array. Use `sum(values[1:])` to skip the first element. If an overload takes the exact array type, it wins. Use `sum(values[:])` to select the slice overload.
+The implicit view requires a writable fixed array with the same element type. It does not extend the lifetime of the array.
+
+The compiler generates one instance per distinct set of type arguments. `where` restricts the allowed types. `$T/interface S` requires a struct with every field of `S`, directly or through `using`.
 
 ### The implicit context
 

@@ -48,6 +48,11 @@ The primary compiler in `src/` is written in pure Formula, targets x86-64 (Linux
 - [features/runtime_type_info.md](features/runtime_type_info.md): one descriptor for compile-time inspection and runtime formatting
 - [features/type_data.md](features/type_data.md): collection literals, implicit iteration, type descriptors and source migration
 - [features/inferred_array_literals.md](features/inferred_array_literals.md): inferred array lengths and the boundary between parsing and migration.
+- [features/inferred_literals.md](features/inferred_literals.md): element types of arrays without a destination
+- [features/collection_yield.md](features/collection_yield.md): computed arrays over fixed collections
+- [features/field_shorthand.md](features/field_shorthand.md): field names as initializers and enum disambiguation
+- [features/value_typeid.md](features/value_typeid.md): static type identity without evaluation
+- [features/array_scratch.md](features/array_scratch.md): fixed storage for simultaneous updates
 - [features/everyday.md](features/everyday.md): searches, updates, lifetimes, formats, change tracking and compiler evidence
 - [features/composition.md](features/composition.md): collection construction, views, specialization, effects and dimensions
 - [features/match.md](features/match.md): patterns in the cases of `switch`, guards, the `is` test, completeness, the lowering to a chain of tests

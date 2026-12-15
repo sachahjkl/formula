@@ -462,6 +462,56 @@ check_inline_proc_default :: proc(p: ^Program, field_index: u32) {
 	}
 	if dbc.saw_context_read do p.fields[field_index].default_uses_context = true
 }
+// Borrow only a variable of an ordinary fixed array type, and keep the element type unchanged.
+array_argument_is_place :: proc(p: ^Program, file_index: File_Id, node: u32, array_type: Type_Id) -> bool #no_bounds_check {
+	array := &p.types[array_type]
+	return array.kind == .Array && !array.is_soa && array.index_enum == TYPE_INVALID && expr_is_lvalue(p, file_index, node, true)
+}
+
+array_argument_matches_slice :: proc(p: ^Program, slice_type: Type_Id, array_type: Type_Id) -> bool #no_bounds_check {
+	slice := &p.types[slice_type]
+	return slice.kind == .Slice && !slice.is_soa && slice.index_enum == TYPE_INVALID && slice.element_type == p.types[array_type].element_type
+}
+
+can_borrow_array_argument :: proc(p: ^Program, file_index: File_Id, node: u32, slice_type: Type_Id, array_type: Type_Id) -> bool #no_bounds_check {
+	return array_argument_matches_slice(p, slice_type, array_type) && array_argument_is_place(p, file_index, node, array_type)
+}
+
+// Keep the source type on the node. Only the argument uses a slice of the source place.
+@(cold)
+record_array_slice_argument :: proc(bc: ^Body_Checker, node: u32) -> bool {
+	p := bc.program
+	if p.checking_probe do return true
+	f := &p.files[bc.file_index]
+	if int(node) >= len(f.array_slice_arguments) {
+		if p.parallel_mode {
+			p.parallel_abort = true
+			return false
+		}
+		count := len(f.node_types)
+		bytes, allocated := memory.arena_allocate_bytes(p.arena, count, 1)
+		if !allocated {
+			program_error(p, bc.file_index, error_place_node(node), "the arena of the checker is exhausted")
+			return false
+		}
+		f.array_slice_arguments = ([^]bool)(raw_data(bytes))[:count]
+	}
+	f.array_slice_arguments[node] = true
+	return true
+}
+
+bind_argument_type :: proc(bc: ^Body_Checker, node: u32, parameter_type: Type_Id, argument_type: Type_Id, other_conversion := false) -> bool {
+	p := bc.program
+	if types_assignable(p, parameter_type, argument_type) {
+		checker_record_any_coercion(bc, node, parameter_type, argument_type)
+		return true
+	}
+	if can_borrow_array_argument(p, bc.file_index, node, parameter_type, argument_type) do return record_array_slice_argument(bc, node)
+	if other_conversion do return true
+	program_error_type(p, bc.file_index, error_place_node(node), "argument", argument_type, parameter_type)
+	return false
+}
+
 // Binds positional, named (`name = value`), and defaulted arguments for a concrete procedure call.
 bind_call_args_checked :: proc(bc: ^Body_Checker, call_node: u32, proc_type: Type_Id) -> bool {
 	p := bc.program
@@ -544,19 +594,12 @@ bind_call_args_checked :: proc(bc: ^Body_Checker, call_node: u32, proc_type: Typ
 				if (an.flags & parser.NODE_FLAG_VARIADIC) != 0 {
 					arg_type := check_expr(bc, val_node, vslice)
 					if bc.hit_polymorphic_call do return false
-					if vslice != TYPE_INVALID && arg_type != TYPE_INVALID && !types_assignable(p, vslice, arg_type) {
-						program_error_type(p, bc.file_index, error_place_node(val_node), "argument", arg_type, vslice)
-						return false
-					}
+					if !bind_argument_type(bc, val_node, vslice, arg_type) do return false
 				} else {
 					velem := p.types[vslice].element_type
 					arg_type := check_expr(bc, val_node, velem)
 					if bc.hit_polymorphic_call do return false
-					if velem != TYPE_INVALID && arg_type != TYPE_INVALID && !types_assignable(p, velem, arg_type) {
-						program_error_type(p, bc.file_index, error_place_node(val_node), "argument", arg_type, velem)
-						return false
-					}
-					checker_record_any_coercion(bc, val_node, velem, arg_type)
+					if !bind_argument_type(bc, val_node, velem, arg_type) do return false
 				}
 				arg = an.next
 				continue
@@ -603,13 +646,9 @@ bind_call_args_checked :: proc(bc: ^Body_Checker, call_node: u32, proc_type: Typ
 				}
 			}
 			if vtup.field_count > 1 do pos_idx += vtup.field_count - 1
-		} else if param_type != TYPE_INVALID && arg_type != TYPE_INVALID && !types_assignable(p, param_type, arg_type) {
-			if !(p.fields[first_field + target_idx].is_any_int && type_is_integer(p, arg_type)) {
-				program_error_type(p, bc.file_index, error_place_node(val_node), "argument", arg_type, param_type)
-				return false
-			}
 		} else {
-			checker_record_any_coercion(bc, val_node, param_type, arg_type)
+			any_integer := p.fields[first_field + target_idx].is_any_int && type_is_integer(p, arg_type)
+			if !bind_argument_type(bc, val_node, param_type, arg_type, any_integer) do return false
 		}
 		arg = an.next
 	}
@@ -655,6 +694,7 @@ match_proc_candidate :: proc(
 	arg_types:     []Type_Id,
 	arg_needs_exp: []bool,
 	cand_sym:      u32,
+	borrows_array: ^bool,
 ) -> (matched: bool, exact: bool) {
 	msym := p.symbols[cand_sym]
 	if msym.kind != .Proc || msym.is_polymorphic || msym.type_id == TYPE_INVALID do return false, false
@@ -703,7 +743,10 @@ match_proc_candidate :: proc(
 					at := arg_types[i]
 					if at == TYPE_INVALID do return false, false
 					if at != exp_vt {
-						if !types_assignable(p, exp_vt, at) do return false, false
+						if !types_assignable(p, exp_vt, at) {
+							if !can_borrow_array_argument(p, file_index, val_node, exp_vt, at) do return false, false
+							borrows_array^ = true
+						}
 						if type_default_concrete(p, at) != exp_vt do all_exact = false
 					}
 				}
@@ -730,7 +773,10 @@ match_proc_candidate :: proc(
 			at := arg_types[i]
 			if at == TYPE_INVALID do return false, false
 			if at != param_type {
-				if !types_assignable(p, param_type, at) do return false, false
+				if !types_assignable(p, param_type, at) {
+					if !can_borrow_array_argument(p, file_index, val_node, param_type, at) do return false, false
+					borrows_array^ = true
+				}
 				if type_default_concrete(p, at) != param_type do all_exact = false
 			}
 		}
@@ -792,11 +838,19 @@ resolve_proc_group_call :: proc(bc: ^Body_Checker, group_sym: u32, call_node: u3
 	exact_winner := u32(0)
 	assign_count := 0
 	assign_winner := u32(0)
+	borrow_count := 0
+	borrow_winner := u32(0)
 
 	for m in 0 ..< gsym.member_count {
 		cand := p.group_members[gsym.first_member + m]
-		matched, exact := match_proc_candidate(p, bc.file_index, arg_nodes[:argc], arg_types[:argc], arg_needs_exp[:argc], cand)
+		borrows_array := false
+		matched, exact := match_proc_candidate(p, bc.file_index, arg_nodes[:argc], arg_types[:argc], arg_needs_exp[:argc], cand, &borrows_array)
 		if matched {
+			if borrows_array {
+				borrow_count += 1
+				borrow_winner = cand
+				continue
+			}
 			if exact {
 				exact_count += 1
 				exact_winner = cand
@@ -818,21 +872,41 @@ resolve_proc_group_call :: proc(bc: ^Body_Checker, group_sym: u32, call_node: u3
 		program_error(p, bc.file_index, cn.token, "ambiguous call to procedure group: multiple overloads match")
 		return 0, false
 	} else {
-		// Try polymorphic members in group order (speculatively, suppressing errors while probing).
+		// A slice borrow loses to a matching polymorphic array parameter too.
+		first_deferred := gsym.member_count
 		for m in 0 ..< gsym.member_count {
 			cand := p.group_members[gsym.first_member + m]
 			if !p.symbols[cand].is_polymorphic do continue
 			saved_err := p.error_count
 			saved_sup := suppress_begin(p)
-			inst_sym, inst_ok := instantiate_poly_proc(bc, cand, call_node)
+			deferred := false
+			inst_sym, inst_ok := instantiate_poly_proc(bc, cand, call_node, &deferred)
 			suppress_end(p, saved_sup)
+			if deferred && m < first_deferred do first_deferred = m
 			if inst_ok && p.error_count == saved_err {
 				return inst_sym, true
 			}
 			p.error_count = saved_err
 		}
-		program_error(p, bc.file_index, error_place_node(call_node), "no procedure of the group takes these arguments")
-		return 0, false
+		if borrow_count == 1 {
+			chosen = borrow_winner
+		} else if borrow_count > 1 {
+			program_error(p, bc.file_index, cn.token, "ambiguous call to procedure group: multiple overloads match")
+			return 0, false
+		} else {
+			for m in first_deferred ..< gsym.member_count {
+				cand := p.group_members[gsym.first_member + m]
+				if !p.symbols[cand].is_polymorphic do continue
+				saved_err := p.error_count
+				saved_sup := suppress_begin(p)
+				inst_sym, inst_ok := instantiate_poly_proc(bc, cand, call_node)
+				suppress_end(p, saved_sup)
+				if inst_ok && p.error_count == saved_err do return inst_sym, true
+				p.error_count = saved_err
+			}
+			program_error(p, bc.file_index, error_place_node(call_node), "no procedure of the group takes these arguments")
+			return 0, false
+		}
 	}
 
 	if !bind_call_args_checked(bc, call_node, p.symbols[chosen].type_id) do return 0, false
@@ -1433,6 +1507,7 @@ operand_first_token :: proc(p: ^Program, file_index: File_Id, node: u32) -> u32 
 Compound_Form :: enum u8 {
 	Record, // a struct, `any` or `bit_field`
 	Array,  // an array, a slice or a `#simd` vector
+	Inferred_Array,
 	Set,    // a `bit_set`
 }
 
@@ -1441,6 +1516,7 @@ Compound_Value :: enum u8 {
 	Field,      // `name = value` of a record: the value of field `field`
 	Position,   // a positional value of a record, of type `value_expected`
 	Element,    // an element of an array, a slice or a vector
+	Inferred_Element,
 	Range_Low,  // the low bound of a range of a `bit_set`
 	Range_High, // its high bound
 	Member,     // a member of a `bit_set`
@@ -1461,6 +1537,9 @@ Compound_State :: struct {
 	elem_count:     u32,
 	max_len:        u32,
 	pos_idx:        u32,
+	has_shorthand:  bool,
+	concrete_type:  Type_Id,
+	default_type:   Type_Id,
 }
 
 // What a compound literal does after a step: check a value, end with its type, or fail with no type for its node.
@@ -1583,10 +1662,15 @@ conversion_to_aggregate_check :: proc(p: ^Program, file_index: File_Id, node: u3
 	return false
 }
 
+is_bracket_literal :: proc(f: ^Source_File, node: u32) -> bool {
+	n := &f.ast.nodes[node]
+	return n.kind == .Expr_Compound && n.a == parser.NO_NODE && f.ast.tokens[n.token].kind == .Left_Bracket
+}
+
 check_contextual_array :: proc(p: ^Program, file_index: File_Id, node: u32, target: Type_Id) -> bool {
 	f := &p.files[file_index]
 	n := &f.ast.nodes[node]
-	if n.a != parser.NO_NODE || f.ast.tokens[n.token].kind != .Left_Bracket do return true
+	if !is_bracket_literal(f, node) do return true
 	t := &p.types[type_unwrap_distinct(p, target)]
 	if t.kind != .Array && t.kind != .Slice {
 		program_error(p, file_index, error_place_node(node), "a bracket literal needs an array or slice destination")
@@ -1607,6 +1691,81 @@ check_contextual_array :: proc(p: ^Program, file_index: File_Id, node: u32, targ
 	return true
 }
 
+inferred_element_needs_context :: proc(f: ^Source_File, node: u32) -> bool {
+	n := &f.ast.nodes[node]
+	return n.kind == .Expr_Undef || (n.a == parser.NO_NODE && (n.kind == .Expr_Selector || (n.kind == .Expr_Compound && !is_bracket_literal(f, node))))
+}
+
+inferred_element_error :: proc(bc: ^Body_Checker, node: u32, actual: Type_Id, expected: Type_Id) {
+	program_error_message(bc.program, bc.file_index, error_place_node(node), message_two("the bracket literal cannot infer one element type from ", subject_type(actual), " and ", subject_type(expected), ""))
+}
+
+// Keep both passes in the compound walk. A nested array supplies a concrete
+// type on the first pass, so the second pass does not visit it again.
+check_inferred_array_next :: proc(bc: ^Body_Checker, node: u32, state: ^Compound_State) -> (step: Compound_Step, value: u32, value_expected: Type_Id) {
+	p := bc.program
+	f := &p.files[bc.file_index]
+	for {
+		if state.next_element == parser.NO_NODE {
+			if state.type_id != TYPE_INVALID do return .Done, parser.NO_NODE, TYPE_INVALID
+			element_type := state.concrete_type
+			if element_type == TYPE_INVALID do element_type = state.default_type
+			if element_type == TYPE_INVALID {
+				program_error(p, bc.file_index, error_place_node(node), "cannot infer the element type of a bracket literal; use T.[...]")
+				return .Fail, parser.NO_NODE, TYPE_INVALID
+			}
+			ensure_type_layout(p, element_type)
+			if u64(state.elem_count) * u64(p.types[element_type].size) > 0xffffffff {
+				program_error(p, bc.file_index, error_place_node(node), "the inferred array exceeds the size limit")
+				return .Fail, parser.NO_NODE, TYPE_INVALID
+			}
+			state.type_id = type_array(p, element_type, state.elem_count)
+			if state.type_id == TYPE_INVALID do return .Fail, parser.NO_NODE, TYPE_INVALID
+			state.next_element = f.ast.nodes[node].b
+		}
+		current := state.next_element
+		element := &f.ast.nodes[current]
+		state.next_element = element.next
+		needs_context := inferred_element_needs_context(f, current)
+		state.element = current
+		state.value = current
+		if state.type_id == TYPE_INVALID {
+			if element.kind == .Field_Init || element.kind == .Switch_Range {
+				program_error(p, bc.file_index, error_place_node(current), "a bracket literal takes positional elements")
+				return .Fail, parser.NO_NODE, TYPE_INVALID
+			}
+			state.elem_count += 1
+			if needs_context do continue
+			state.value_kind = .Inferred_Element
+			return .Descend, current, TYPE_INVALID
+		}
+		element_type := p.types[state.type_id].element_type
+		state.pos_idx += 1
+		if !needs_context {
+			actual := f.node_types[current]
+			if actual == element_type do continue
+			kind := p.types[type_unwrap_distinct(p, element_type)].kind
+			if kind == .Array || kind == .Simd || !types_assignable(p, element_type, actual) {
+				inferred_element_error(bc, current, actual, element_type)
+				return .Fail, parser.NO_NODE, TYPE_INVALID
+			}
+		}
+		state.value_kind = .Element
+		return .Descend, current, element_type
+	}
+}
+
+check_inferred_array_enter :: proc(bc: ^Body_Checker, node: u32) -> (result: Type_Id, operand: u32, operand_expected: Type_Id, descend: bool, compound: u32) {
+	state := Compound_State{form = .Inferred_Array, next_element = bc.program.files[bc.file_index].ast.nodes[node].b}
+	step, value, value_expected := check_inferred_array_next(bc, node, &state)
+	if step != .Descend do return TYPE_INVALID, parser.NO_NODE, TYPE_INVALID, false, 0
+	if !collections.stack_push(&bc.compound_states, state) {
+		program_error(bc.program, bc.file_index, 0, "the arena of the checker is exhausted")
+		return TYPE_INVALID, parser.NO_NODE, TYPE_INVALID, false, 0
+	}
+	return TYPE_INVALID, value, value_expected, true, bc.compound_states.count
+}
+
 check_compound_enter :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> (result: Type_Id, operand: u32, operand_expected: Type_Id, descend: bool, compound: u32) {
 	p := bc.program
 	f := &p.files[bc.file_index]
@@ -1614,8 +1773,8 @@ check_compound_enter :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) ->
 	tid := TYPE_INVALID
 	if n.a == parser.NO_NODE {
 		if expected == TYPE_INVALID {
-			message := "cannot infer the element type of a bracket literal; use T.[...]" if f.ast.tokens[n.token].kind == .Left_Bracket else "cannot infer type of untyped compound literal"
-			program_error(p, bc.file_index, error_place_node(node), message)
+			if is_bracket_literal(f, node) do return check_inferred_array_enter(bc, node)
+			program_error(p, bc.file_index, error_place_node(node), "cannot infer type of untyped compound literal")
 			return TYPE_INVALID, parser.NO_NODE, TYPE_INVALID, false, 0
 		}
 		tid = expected
@@ -1630,12 +1789,17 @@ check_compound_enter :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) ->
 		// Resolve names first. A local bound can shadow a module constant.
 		if n.c != parser.NO_NODE {
 			bounds := f.ast.nodes[n.c]
-			first := check_operand(bc, bounds.a, TYPE_INT)
-			last := check_operand(bc, bounds.b, TYPE_INT)
-			if first == TYPE_INVALID || last == TYPE_INVALID do return TYPE_INVALID, parser.NO_NODE, TYPE_INVALID, false, 0
-			if !type_is_integer(p, first) || !type_is_integer(p, last) {
-				program_error(p, bc.file_index, bounds.token, "the bounds of a computed array must be constant integers")
-				return TYPE_INVALID, parser.NO_NODE, TYPE_INVALID, false, 0
+			if bounds.kind == .Switch_Range {
+				first := check_operand(bc, bounds.a, TYPE_INT)
+				last := check_operand(bc, bounds.b, TYPE_INT)
+				if first == TYPE_INVALID || last == TYPE_INVALID do return TYPE_INVALID, parser.NO_NODE, TYPE_INVALID, false, 0
+				if !type_is_integer(p, first) || !type_is_integer(p, last) {
+					program_error(p, bc.file_index, bounds.token, "the bounds of a computed array must be constant integers")
+					return TYPE_INVALID, parser.NO_NODE, TYPE_INVALID, false, 0
+				}
+			} else {
+				source := check_operand(bc, n.c, TYPE_INVALID)
+				if source == TYPE_INVALID do return TYPE_INVALID, parser.NO_NODE, TYPE_INVALID, false, 0
 			}
 		}
 		tid = resolve_compound_const_type(p, bc.file_index, node)
@@ -1648,9 +1812,20 @@ check_compound_enter :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) ->
 	if n.c != parser.NO_NODE {
 		body_push_scope(bc)
 		defer body_pop_scope(bc)
-		name := node_tok_text(p, bc.file_index, f.ast.nodes[n.d].token)
-		local := body_add_local(bc, name, TYPE_INT, false, 0)
-		f.node_symbols[n.d] = LOCAL_SYMBOL_BASE + local
+		binding_type := TYPE_INT
+		if f.ast.nodes[n.c].kind != .Switch_Range {
+			binding_type = p.types[type_unwrap_distinct(p, f.node_types[n.c])].element_type
+		}
+		for binding := n.d; binding != parser.NO_NODE; binding = f.ast.nodes[binding].next {
+			name := node_tok_text(p, bc.file_index, f.ast.nodes[binding].token)
+			if binding != n.d && name != "_" && name == node_tok_text(p, bc.file_index, f.ast.nodes[n.d].token) {
+				program_error_named(p, bc.file_index, error_place_node(binding), "the computed array binds ", name, " twice")
+				return TYPE_INVALID, parser.NO_NODE, TYPE_INVALID, false, 0
+			}
+			local := body_add_local(bc, name, binding_type, false, 0)
+			f.node_symbols[binding] = LOCAL_SYMBOL_BASE + local
+			binding_type = TYPE_INT
+		}
 		actual := check_operand(bc, n.b, t.element_type)
 		if !types_assignable(p, t.element_type, actual) {
 			program_error_message(p, bc.file_index, error_place_node(n.b), message_two("the computed element has the type ", subject_type(actual), ", not ", subject_type(t.element_type), ""))
@@ -1695,40 +1870,70 @@ check_compound_next :: proc(bc: ^Body_Checker, node: u32, state: ^Compound_State
 	p := bc.program
 	f := &p.files[bc.file_index]
 	tid := state.type_id
-	t := &p.types[type_unwrap_distinct(p, tid)]
+	base_type := type_unwrap_distinct(p, tid)
+	t := &p.types[base_type]
 	cur := state.next_element
 	if cur != parser.NO_NODE && state.form != .Set && f.ast.nodes[cur].kind == .Switch_Range {
 		program_error_typed(p, bc.file_index, f.ast.nodes[cur].token, "a literal of ", tid, " cannot contain a range; only a bit_set literal accepts ranges")
 		return .Fail, parser.NO_NODE, TYPE_INVALID
 	}
 	switch state.form {
+	case .Inferred_Array:
+		return check_inferred_array_next(bc, node, state)
 	case .Record:
-		if cur == parser.NO_NODE do return .Done, parser.NO_NODE, TYPE_INVALID
+		if cur == parser.NO_NODE {
+			if state.has_shorthand && !check_shorthand_duplicates(bc, node, t) do return .Fail, parser.NO_NODE, TYPE_INVALID
+			return .Done, parser.NO_NODE, TYPE_INVALID
+		}
 		en := &f.ast.nodes[cur]
 		state.element = cur
 		state.next_element = en.next
-		if en.kind == .Field_Init {
-			fname := node_tok_text(p, bc.file_index, en.token)
-			fid := u32(0)
-			found := false
-			// The fields of a distinct record or bit_field are those of its base.
-			if t.kind == .Bit_Field {
-				fid, found = lookup_bit_field_member(p, type_unwrap_distinct(p, tid), fname)
-			} else {
-				fid, found = lookup_struct_field(p, type_unwrap_distinct(p, tid), fname)
-			}
-			if !found {
-				program_error(p, bc.file_index, en.token, "bit_field literal has unknown field" if t.kind == .Bit_Field else "struct literal has unknown field")
-				return .Fail, parser.NO_NODE, TYPE_INVALID
-			}
-			f.node_symbols[cur] = fid
-			state.value_kind = .Field
-			state.field = fid
-			state.value = en.a
-			return .Descend, en.a, p.fields[fid].type_id
-		}
 		for state.pos < t.field_count && p.fields[t.first_field + state.pos].is_placed {
 			state.pos += 1
+		}
+		field := u32(0)
+		found_field := false
+		if en.kind == .Expr_Selector && en.d != parser.NO_NODE {
+			name := node_tok_text(p, bc.file_index, en.token)
+			positional: bool
+			field, found_field, positional = record_dot_interpretations(p, base_type, state.pos, name)
+			if found_field && positional {
+				program_error_named(p, bc.file_index, en.token, "the shorthand ", name, " names both a field and a positional enum member")
+				program_note(p, .Help, "write an explicit named initializer or qualify the enum member")
+				return .Fail, parser.NO_NODE, TYPE_INVALID
+			}
+			if !found_field && !positional {
+				program_error_lacks(p, bc.file_index, en.token, tid, "field", name)
+				suggest_field(p, base_type, name, bc.file_index)
+				return .Fail, parser.NO_NODE, TYPE_INVALID
+			}
+			if found_field {
+				if p.parallel_mode {
+					p.parallel_abort = true
+					return .Fail, parser.NO_NODE, TYPE_INVALID
+				}
+				// Every later reader can treat this element as an explicit named initializer.
+				en.kind = .Field_Init
+				en.flags |= parser.NODE_FLAG_FIELD_SHORTHAND
+				en.a = en.d
+				en.d = parser.NO_NODE
+			}
+		}
+		if en.kind == .Field_Init {
+			if !found_field {
+				name := node_tok_text(p, bc.file_index, en.token)
+				field, found_field = record_literal_field(p, base_type, name)
+				if !found_field {
+					program_error(p, bc.file_index, en.token, "bit_field literal has unknown field" if t.kind == .Bit_Field else "struct literal has unknown field")
+					return .Fail, parser.NO_NODE, TYPE_INVALID
+				}
+			}
+			state.has_shorthand = state.has_shorthand || (en.flags & parser.NODE_FLAG_FIELD_SHORTHAND) != 0
+			f.node_symbols[cur] = field
+			state.value_kind = .Field
+			state.field = field
+			state.value = en.a
+			return .Descend, en.a, p.fields[field].type_id
 		}
 		ft := TYPE_INVALID
 		if state.pos < t.field_count {
@@ -1898,7 +2103,24 @@ check_compound_resume :: proc(bc: ^Body_Checker, level: Check_Level, value_type:
 			return parser.NO_NODE, TYPE_INVALID, false, TYPE_INVALID
 		}
 		checker_record_any_coercion(bc, state.value, t.element_type, value_type)
-		state.elem_count += 1
+		if state.form != .Inferred_Array do state.elem_count += 1
+	case .Inferred_Element:
+		if value_type == TYPE_INVALID do return parser.NO_NODE, TYPE_INVALID, false, TYPE_INVALID
+		kind := p.types[type_unwrap_distinct(p, value_type)].kind
+		if kind == .Void || kind == .Tuple || kind == .Code || kind == .Scope {
+			program_error_typed(p, bc.file_index, error_place_node(state.value), "a bracket literal cannot infer an element of type ", value_type, "")
+			return parser.NO_NODE, TYPE_INVALID, false, TYPE_INVALID
+		}
+		if type_is_untyped(p, value_type) {
+			fallback := type_default_concrete(p, value_type)
+			if state.default_type == TYPE_INVALID || (state.default_type == TYPE_INT && fallback == TYPE_F64) do state.default_type = fallback
+		} else if value_type != TYPE_NIL {
+			if state.concrete_type != TYPE_INVALID && state.concrete_type != value_type {
+				inferred_element_error(bc, state.value, value_type, state.concrete_type)
+				return parser.NO_NODE, TYPE_INVALID, false, TYPE_INVALID
+			}
+			state.concrete_type = value_type
+		}
 	case .Range_Low:
 		state.low_type = value_type
 		state.value_kind = .Range_High
@@ -2634,13 +2856,13 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 		if expected != TYPE_INVALID do result = expected
 		else do result = TYPE_VOID
 	case .Expr_Context:
-		if bc.in_pure_proc {
-			program_error(p, bc.file_index, n.token, "#pure procedure cannot access context")
-		}
-		p.has_context_use = true
-		bc.saw_context_read = true
-		if bc.push_context_depth == 0 && bc.proc_symbol != 0 {
-			if !p.symbols[bc.proc_symbol].uses_context {
+		if !bc.unevaluated_operand {
+			if bc.in_pure_proc {
+				program_error(p, bc.file_index, n.token, "#pure procedure cannot access context")
+			}
+			p.has_context_use = true
+			bc.saw_context_read = true
+			if bc.push_context_depth == 0 && bc.proc_symbol != 0 && !p.symbols[bc.proc_symbol].uses_context {
 				p.symbols[bc.proc_symbol].uses_context = true
 				p.symbols[bc.proc_symbol].context_use_file = bc.file_index
 				p.symbols[bc.proc_symbol].context_use_tok = n.token
@@ -2810,7 +3032,7 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 					}
 					lid += u32(selector[0] - '0')
 				}
-				if bc.in_pure_proc && p.locals[lid].static_symbol != 0 {
+				if bc.in_pure_proc && !bc.unevaluated_operand && p.locals[lid].static_symbol != 0 {
 					program_error(p, bc.file_index, n.token, "#pure procedure cannot access mutable global")
 				}
 				f.node_symbols[node] = LOCAL_SYMBOL_BASE + lid
@@ -2921,7 +3143,7 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 						p.waiting_hit = true
 						return TYPE_INVALID
 					}
-					if bc.in_pure_proc && p.symbols[sym].kind == .Global {
+					if bc.in_pure_proc && !bc.unevaluated_operand && p.symbols[sym].kind == .Global {
 						program_error(p, bc.file_index, n.token, "#pure procedure cannot access mutable global")
 					}
 					f.node_symbols[node] = sym
@@ -2953,6 +3175,7 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 						}
 					} else {
 						result = p.symbols[sym].type_id
+						if result == TYPE_INVALID && bc.unevaluated_operand do result = resolve_type_query_declaration(p, sym)
 					}
 				}
 				}
@@ -2963,29 +3186,11 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 		mt := f.ast.tokens[n.token]
 		member := f.ast.source[mt.start : mt.start + mt.length]
 		if n.a == parser.NO_NODE {
-			// `.Member` enum shorthand using expected type (also checks single-enum variant inside Maybe(Enum) / Union).
-			enum_t := expected
-			if enum_t != TYPE_INVALID && p.types[enum_t].kind == .Union {
-				ensure_type_layout(p, enum_t)
-				ut := &p.types[enum_t]
-				for vi in 0 ..< ut.field_count {
-					vt := p.fields[ut.first_field + vi].type_id
-					ensure_type_layout(p, vt)
-					if p.types[vt].kind == .Enum {
-						_, found_v := lookup_enum_member(p, vt, member)
-						if found_v {
-							enum_t = vt
-							break
-						}
-					}
-				}
-			}
-			if enum_t == TYPE_INVALID || p.types[enum_t].kind != .Enum {
+			enum_t, found := implicit_enum_member(p, expected, member)
+			if enum_t == TYPE_INVALID {
 				program_error(p, bc.file_index, n.token, "cannot infer enum type for dot shorthand")
 				return TYPE_INVALID
 			}
-			ensure_type_layout(p, enum_t)
-			_, found := lookup_enum_member(p, enum_t, member)
 			if !found {
 				program_error_lacks(p, bc.file_index, n.token, enum_t, "member", member)
 				return TYPE_INVALID
@@ -3101,10 +3306,11 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 										f.node_symbols[node] = node_sym_encode_type(tid)
 										result = TYPE_TYPEID
 									} else {
-										if bc.in_pure_proc && p.symbols[sym].kind == .Global {
+									if bc.in_pure_proc && !bc.unevaluated_operand && p.symbols[sym].kind == .Global {
 											program_error(p, bc.file_index, n.token, "#pure procedure cannot access mutable global")
 										}
-										result = p.symbols[sym].type_id
+									result = p.symbols[sym].type_id
+									if result == TYPE_INVALID && bc.unevaluated_operand do result = resolve_type_query_declaration(p, sym)
 									}
 								}
 							}
@@ -3168,10 +3374,11 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 								f.node_symbols[node] = node_sym_encode_type(tid)
 								result = TYPE_TYPEID
 							} else {
-								if bc.in_pure_proc && p.symbols[sym].kind == .Global {
+								if bc.in_pure_proc && !bc.unevaluated_operand && p.symbols[sym].kind == .Global {
 									program_error(p, bc.file_index, n.token, "#pure procedure cannot access mutable global")
 								}
 								result = p.symbols[sym].type_id
+								if result == TYPE_INVALID && bc.unevaluated_operand do result = resolve_type_query_declaration(p, sym)
 							}
 						}
 					} else {
@@ -3248,7 +3455,7 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 					binding := &body_bindings(bc)[local_base_bidx]
 					if binding.marks != 0 do body_binding_use(bc, binding)
 					lid := binding.local_id
-					if bc.in_pure_proc && p.locals[lid].static_symbol != 0 {
+				if bc.in_pure_proc && !bc.unevaluated_operand && p.locals[lid].static_symbol != 0 {
 						program_error(p, bc.file_index, base_node.token, "#pure procedure cannot access mutable global")
 					}
 					f.node_symbols[n.a] = LOCAL_SYMBOL_BASE + lid
@@ -3877,6 +4084,11 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 		if compound != 0 do bc.compound_states.count -= 1
 		return literal_type
 	case .Expr_Run:
+		if bc.unevaluated_operand {
+			// A later constant check, such as an array bounds check, must not execute this operand.
+			f.node_symbols[node] = UNEVALUATED_RUN_SYMBOL
+			return check_expr_finish(bc, node, expected, check_expr(bc, n.a, expected))
+		}
 		if p.checking_probe do return check_expr(bc, n.a, expected)
 		if p.parallel_mode {
 			p.parallel_abort = true
@@ -4273,10 +4485,7 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 						result = TYPE_INT
 					}
 				} else if bi == BUILTIN_TYPEID_OF {
-					tid := resolve_type_node(p, bc.file_index, n.b)
-					ensure_type_layout(p, tid)
-					tid = canonical_proc_type(p, tid)
-					f.node_types[n.b] = tid
+					if resolve_typeid_operand(p, bc.file_index, n.b, bc) == TYPE_INVALID do return TYPE_INVALID
 					result = TYPE_TYPEID
 				} else if bi == BUILTIN_CONTEXT_DEFAULT {
 					p.has_context_use = true
@@ -5146,9 +5355,13 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 				// procedure whose signature waits for its pass: the check resolves it here, as the interpreter of the AST
 				// does (`comptime_call_proc`).
 				if callee_info != nil && callee_info.kind == .Proc && callee_info.type_id == TYPE_INVALID && !callee_info.is_polymorphic && !callee_info.is_expand {
-					declaration := p.files[callee_info.file_index].ast.nodes[callee_info.decl_node]
-					callee_info.type_id = resolve_proc_signature(p, callee_info.file_index, declaration.a, declaration.b, callee_info.calling_convention)
-					callee_type = callee_info.type_id
+					if bc.unevaluated_operand {
+						callee_type = resolve_type_query_declaration(p, callee_sym)
+					} else {
+						declaration := p.files[callee_info.file_index].ast.nodes[callee_info.decl_node]
+						callee_info.type_id = resolve_proc_signature(p, callee_info.file_index, declaration.a, declaration.b, callee_info.calling_convention)
+						callee_type = callee_info.type_id
+					}
 					f.node_types[n.a] = callee_type
 				}
 				if callee_info != nil && callee_info.kind == .Proc_Group {
@@ -5224,17 +5437,17 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 				} else if callee_type != TYPE_INVALID && (p.types[callee_type].kind == .Proc || p.types[callee_type].kind == .Closure) {
 					callee_is_pure = p.types[callee_type].is_pure
 				}
-				if bc.in_pure_proc && !callee_is_pure {
+				if !bc.unevaluated_operand && bc.in_pure_proc && !callee_is_pure {
 					program_error(p, bc.file_index, error_place_node(node), "#pure procedure cannot call non-#pure procedure")
 				}
-				if bc.parallel_depth > 0 && !callee_is_pure {
+				if !bc.unevaluated_operand && bc.parallel_depth > 0 && !callee_is_pure {
 					program_error(p, bc.file_index, error_place_node(node), "for #parallel can only call #pure procedures")
 				}
-				if bc.context_absent && bc.push_context_depth == 0 && bc.proc_symbol != 0 && callee_needs_context(p, called_sym, callee_type) {
+				if !bc.unevaluated_operand && bc.context_absent && bc.push_context_depth == 0 && bc.proc_symbol != 0 && callee_needs_context(p, called_sym, callee_type) {
 					// The procedure as the call writes it, and where the call can have the context.
 					program_error_named(p, bc.file_index, error_place_node(node), "", node_tok_text(p, bc.file_index, f.ast.nodes[n.a].token), " needs the context")
 					program_note(p, .Help, "call it inside `push_context`, or after `context = value`")
-				} else if bc.push_context_depth == 0 && bc.proc_symbol != 0 {
+				} else if !bc.unevaluated_operand && bc.push_context_depth == 0 && bc.proc_symbol != 0 {
 					if called_sym > 0 && called_sym < p.symbol_count {
 						context_call_push(p, Context_Call_Edge{
 							caller_sym = bc.proc_symbol,

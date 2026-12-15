@@ -59,9 +59,9 @@ formula run squares.fm
 
 In `squares.fm`, replace the body of `main` with this loop:
 
-    for int.[3, 4, 5] do format.println("{}: {}", it_index, square(it))
+    for [3, 4, 5] do format.println("{}: {}", it_index, square(it))
 
-The compiler infers a length of three. Each iteration binds `it` to a value and `it_index` to its zero-based index.
+The compiler infers `[3]int`. Each iteration binds `it` to a value and `it_index` to its zero-based index.
 The first line of output is `0: 9`.
 
 | What do you need? | Read in the guide |

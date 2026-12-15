@@ -125,6 +125,8 @@ NODE_FLAG_LIKELY          :: u64(1 << 53)
 NODE_FLAG_UNLIKELY        :: u64(1 << 54)
 // Node flag marking a `#threaded switch` statement.
 NODE_FLAG_THREADED        :: u64(1 << 55)
+// Node flag marking a checked named initializer written as `.field`.
+NODE_FLAG_FIELD_SHORTHAND  :: u64(1 << 56)
 // Node flag marking a `.Expr_Type_Assert` rewritten to indexed struct field access `v.(f)`.
 NODE_FLAG_CT_FIELD_ACCESS :: u64(1 << 57)
 // Node flag marking target-width `#simd[auto]T`.
@@ -239,7 +241,7 @@ Node_Kind :: enum u16 {
 	Expr_Op_Token,   // token = operator (for reduce(+, v))
 	Expr_Unary,      // token = op, a = operand expr
 	Expr_Binary,     // token = op, a = left expr, b = right expr
-	Expr_Selector,   // token = field/member name, a = operand expr (0 for .EnumMember)
+	Expr_Selector,   // token = field/member name, a = operand expr (0 for .EnumMember), d = alternate field shorthand value
 	Expr_Type_Assert,// a = union expr, b = target type node
 	Expr_Maybe_Unwrap,// a = optional expr (expr.?)
 	Expr_Deref,      // a = pointer expr
@@ -248,7 +250,7 @@ Node_Kind :: enum u16 {
 	Expr_Call,       // a = callee expr, b = arg expr list
 	Expr_Cast,       // a = target type, b = value expr
 	Expr_Transmute,  // a = target type, b = value expr
-	Expr_Compound,   // a = type node, b = element list (Field_Init or expr)
+	Expr_Compound,   // a = type node, b = element list; computed: b = body, c = range or collection, d = bindings
 	Field_Init,      // token = field name, a = value expr, b = key expr (when KEYED_INIT)
 	Expr_Ternary,    // a = cond expr, b = then expr, c = else expr
 	Expr_Is,         // a = subject expr, b = pattern node
@@ -1498,7 +1500,9 @@ parse_compound_literal :: proc(p: ^Parser, type_node: u32, opening: u32) -> u32 
 			_ = advance(p)
 			compound_field_append(p, &head, &tail, field_tok, parse_element_range(p, parse_expression(p, true)))
 		} else {
-			compound_element_append(p, &head, &tail, parse_element_range(p, parse_expression(p, true)))
+			start := p.cursor
+			value := parse_element_range(p, parse_expression(p, true))
+			compound_element_append(p, &head, &tail, value, start, end == .Right_Brace)
 		}
 		if peek_kind(p) == .Comma {
 			_ = advance(p)
@@ -1565,24 +1569,33 @@ open_array_literal :: proc(p: ^Parser, element: u32, opened: ^bool) -> u32 #no_b
 		p.nested_machine_depth += 1
 		defer p.nested_machine_depth -= 1
 		_ = advance(p)
-		name := expect(p, .Identifier, "expected an index name after `for`")
-		_ = expect(p, .Keyword_In, "expected `in` after the array index")
-		bounds := parse_element_range(p, parse_expression(p, true))
-		if bounds == NO_NODE || p.nodes[bounds].kind != .Switch_Range {
-			parser_fail(p, "expected a range for the computed array")
+		name := expect(p, .Identifier, "expected a binding name after `for`")
+		index := NO_NODE
+		if peek_kind(p) == .Comma {
+			_ = advance(p)
+			index = expect(p, .Identifier, "expected an index name after `,`")
+		}
+		_ = expect(p, .Keyword_In, "expected `in` after the computed array bindings")
+		source := parse_element_range(p, parse_expression(p, true))
+		if source == NO_NODE do return NO_NODE
+		if p.nodes[source].kind == .Switch_Range && index != NO_NODE {
+			parser_fail(p, "a computed array range takes one binding")
 			return NO_NODE
 		}
 		if token_str(p, p.cursor) != "yield" {
-			parser_fail(p, "expected `yield` after the array range")
+			parser_fail(p, "expected `yield` after the computed array source")
 			return NO_NODE
 		}
 		_ = advance(p)
 		literal := node_new(p, .Expr_Compound, bracket)
 		p.nodes[literal].a = array
-		p.nodes[literal].c = bounds
-		p.nodes[literal].d = node_new(p, .Expr_Ident, name)
+		p.nodes[literal].c = source
+		binding := node_new(p, .Expr_Ident, name)
+		p.nodes[literal].d = binding
+		if index != NO_NODE do p.nodes[binding].next = node_new(p, .Expr_Ident, index)
 		p.nodes[literal].b = parse_expression(p, true)
 		expect_compound_end(p, literal)
+		node_span_set(p, literal, bracket)
 		return literal
 	}
 	return open_compound_literal(p, array, bracket, opened)
@@ -2145,7 +2158,7 @@ parse_postfix_loop :: proc(p: ^Parser, primary: u32, allow_compound: bool) -> u3
 			tail := NO_NODE
 			arg_idx := u32(0)
 			for peek_kind(p) != .Right_Paren && peek_kind(p) != .End_Of_File && !p.had_error {
-				// Support `size_of(Type)` / `align_of(Type)` / `typeid_of(Type)` / `offset_of(Type, field)` and `reduce(op, vec)`.
+				// Reflection builtins accept type syntax in their argument lists.
 				arg := NO_NODE
 				callee_name := token_str(p, p.nodes[expr].token) if p.nodes[expr].kind == .Expr_Ident else ""
 				if callee_name == "size_of" || callee_name == "align_of" || (callee_name == "offset_of" && arg_idx == 0) {
@@ -2164,7 +2177,24 @@ parse_postfix_loop :: proc(p: ^Parser, primary: u32, allow_compound: bool) -> u3
 						arg = parse_expression(p, true)
 					}
 				} else if callee_name == "typeid_of" {
-					arg = parse_type(p)
+					if peek_kind(p) == .Identifier && peek_at(p, 1) == .Left_Paren && token_str(p, p.cursor) == "type_of" {
+						arg = parse_type(p)
+					} else {
+						saved_cursor := p.cursor
+						saved_nodes := p.node_count
+						saved_error := p.had_error
+						saved_error_token := p.error_token
+						saved_error_text := p.error_text
+						arg = parse_expression(p, true)
+						if p.had_error || (peek_kind(p) != .Right_Paren && peek_kind(p) != .Comma) {
+							p.cursor = saved_cursor
+							p.node_count = saved_nodes
+							p.had_error = saved_error
+							p.error_token = saved_error_token
+							p.error_text = saved_error_text
+							arg = parse_type(p)
+						}
+					}
 				} else if callee_name == "reduce" && arg_idx == 0 && (peek_kind(p) == .Plus || peek_kind(p) == .Star || peek_kind(p) == .Ampersand || peek_kind(p) == .Pipe || peek_kind(p) == .Tilde) {
 					op_t := advance(p)
 					arg = node_new(p, .Expr_Op_Token, op_t)
@@ -2575,7 +2605,7 @@ parse_binary_machine :: proc(p: ^Parser, min_precedence: int, allow_compound: bo
 			if top.state == .Compound_Field {
 				compound_field_append(p, &top.head, &top.tail, top.field_token, value)
 			} else {
-				compound_element_append(p, &top.head, &top.tail, value)
+				compound_element_append(p, &top.head, &top.tail, value, result_start, compound_end(p, top.literal) == .Right_Brace)
 			}
 			// A comma goes on to the next element, else the literal closes.
 			if peek_kind(p) == .Comma {
@@ -2636,8 +2666,18 @@ compound_field_append :: proc(p: ^Parser, head: ^u32, tail: ^u32, field_token: u
 
 // A positional element of a compound literal, or `key = value` when a `=` follows it.
 @(private = "file")
-compound_element_append :: proc(p: ^Parser, head: ^u32, tail: ^u32, element: u32) #no_bounds_check {
+compound_element_append :: proc(p: ^Parser, head: ^u32, tail: ^u32, element: u32, start: u32, braced: bool) #no_bounds_check {
 	if peek_kind(p) != .Assign {
+		if braced && element != NO_NODE && p.cursor == start + 2 && p.tokens[start].kind == .Dot {
+			selector := &p.nodes[element]
+			if selector.kind == .Expr_Selector && selector.a == NO_NODE {
+				// The checker needs both interpretations until it knows the destination type.
+				member_token := selector.token
+				identifier := node_new(p, .Expr_Ident, member_token)
+				p.nodes[element].d = identifier
+				if p.record_spans do node_span_set(p, identifier, member_token)
+			}
+		}
 		list_append(p, head, tail, element)
 		return
 	}

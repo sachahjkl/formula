@@ -17,7 +17,7 @@ Save this program as `hello.fm`. Each complete example below runs as a separate 
 #module hello
 
 main :: proc() {
-	values := int.[10, 15, 17]
+	values := [10, 15, 17]
 	total := 0
 	for values do total += it
 	assert(total == 42)
@@ -182,11 +182,12 @@ Imports bind directories or collections:
 
 Choose the result type first:
 
-- Without a destination type, write `int.[10, 20]` for `[2]int`. For nested arrays, write `([2]int).[[1, 2], [3, 4]]`.
-- A parameter supplies the destination type. Pass `[3, 5]` to a `[]u8` parameter or `{3, 4}` to a `Point` parameter.
+- Write `values := [10, 20]` for a `[2]int`. Choose `u8.[10, 20]` for bytes.
+- A slice parameter borrows the array. Pass `values` for all elements or `values[1:]` for the tail.
+- `Vector{.y, .x}` means `Vector{y = y, x = x}`. Each field takes the local value with the same name. The order does not matter. If a name also matches a positional enum member, write `x = x` for the field or `Axis.x` for the enum member.
 - With a fixed destination, supply exactly its length. With a slice destination, check the backing storage lifetime.
 - For sparse constants, `int.[1, 3 = 7, 9]` gives five elements. Gaps start at zero. The next implicit index is four.
-- For a computed array, supply constant range bounds. The `yield` expression can read runtime data.
+- For a computed array, use a fixed array or a constant range. The `yield` expression can read runtime data.
 - For a fixed array, `first, ..tail := values` copies the tail. For an alias, use `values[1:]`.
 
 ```formula
@@ -199,7 +200,7 @@ advance :: proc() -> int #no_alloc {
 	for rows[:].position, rows[:].velocity {
 		it.0 += it.1 * (it_index + 1)
 	}
-	values := int.[for index in 0..<len(rows) yield rows[index].position]
+	values := int.[for row in rows yield row.position]
 	first, ..tail := values
 	tail[:] = tail[:] * first + values[1:]
 	return tail[0] + tail[1]
@@ -225,14 +226,14 @@ If multiple assignments need the same old values, group them:
 #module updates
 
 main :: proc() {
-	left := int.[1, 2, 4, 8]
-	right := int.[5, 6, 7, 8]
+	left := [1, 2, 4, 8]
+	right := [5, 6, 7, 8]
 	next left[:] = right[:]
 	next right[:] = left[:]
 	commit
 	scratch: [2]int
 	next right[1:3] = right[:2] + right[2:]
-	commit using scratch[:]
+	commit using scratch
 	assert(left[0] == 5 && right[1] == 5 && right[2] == 10)
 }
 ```
@@ -351,7 +352,7 @@ Row :: struct {
 
 main :: proc() {
 	buffer: [6]u8
-	written, failure := wire.write(buffer[:], Packet{7, 42})
+	written, failure := wire.write(buffer, Packet{7, 42})
 	assert(failure.kind == .None && written == len(buffer))
 	decoded, consumed, issue := wire.read(Packet, buffer[:written])
 	assert(issue.kind == .None && consumed == written)
@@ -485,7 +486,7 @@ verify :: proc() {
 main :: proc() {}
 ```
 
-Compile-time introspection accepts concrete types, `$T: typeid`, or `typeid_of(type_of(fn))` for procedure parameters:
+Use `typeid_of(fn)` for the type of a procedure. `typeid_of(expression)` reads the static type without running the expression.
 
 - Type metadata: `compiler.type_name(T)`, `compiler.type_note_count(T)`, `compiler.type_has_note(T, Note_Type)`, `compiler.type_note(T, Note_Type) -> (Note_Type, bool)`, `compiler.type_source_span(T) -> (file, start, end)`.
 - Struct fields and procedure parameters: `fields := type_info(T).fields`, `field := fields[i]`, `field.name`, `field.type`, `type_info(field.type).name`, `field.location`, `field.notes`, `value, found := field_note(field, Note_Type)`.
@@ -598,11 +599,11 @@ Formula builds executables, objects, and OS modules through Formula programs run
 2. Compile directly with `compiler.workspace_compile(w, "program.fm")`, or run an interactive message loop with `compiler.workspace_begin(w, "program.fm")`, `compiler.message_next(w)` (`.Typechecked`, `.Phase`, `.Complete`), and `compiler.code_add(w, text)`.
 3. Emit the target binary with no external assembler or linker:
    - **Linux static ELF64**: `elf.write(w, "main", "out")` (`std:binary/elf`).
-   - **Linux dynamic ELF64**: `elf.write_dynamic(w, "main", "out", libs[:], interpreter, rpath)` (`std:binary/elf`, `procedures = nil` auto-discovers referenced foreign symbols).
+   - **Linux dynamic ELF64**: `elf.write_dynamic(w, "main", "out", libs, interpreter, rpath)` (`std:binary/elf`, `procedures = nil` auto-discovers referenced foreign symbols).
    - **Linux relocatable ELF64 object (`.o`)**: `elf.write_object(w, "out.o", "main")` (omit `entry` or pass `""` for library mode).
    - **Windows PE32+ executable (`.exe`)**: `pe.write_windows(w, "main", pe.SUBSYSTEM_WINDOWS_CUI, nil, "app.exe")` (`std:binary/pe`, from a build run with `--target windows`): each foreign procedure comes from the DLL that its `#foreign` block names. A last argument `pe.Program_Identity{name = "app", title = "App", version = {1, 0, 0, 0}, icon = images[:]}` writes the icon (PNG images or an `.ico` file), the version strings and the manifest; `pe.resources_layout(identity)` gives the error of a bad icon.
    - **Windows relocatable COFF object (`.obj`)**: `pe.write_object(w, "app.obj", "main")` (or `pe.file_object(w, entry)`; omit `entry` for library mode, linkable with `lld-link` or MSVC `link.exe`; a last argument `identity` adds `.rsrc$01` and `.rsrc$02`).
-   - **UEFI PE32+ application (`.efi`)**: `pe.write(w, "efi_main", bindings[:], "out.efi")` (`std:binary/pe`).
+   - **UEFI PE32+ application (`.efi`)**: `pe.write(w, "efi_main", bindings, "out.efi")` (`std:binary/pe`).
    - **Modus `.module` image**: `module_image.write(w, "entry", "Description.")` (`std:binary/module_image`) and optional host Linux wrapper `elf_wrapper.write(w, file, "out")` (`std:binary/elf_wrapper`).
 
 ## Rules and Common Pitfalls

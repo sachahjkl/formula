@@ -200,6 +200,19 @@ These built-in procedures and intrinsics have the semantics of Odin.
 - **`has_target_feature(names)`** is a constant: true when each feature of the list, split at commas, is in the target. The target is the x86-64 baseline: `sse`, `sse2`, `cmov`, `cx8`, `fxsr` and `mmx` are true, each other feature false, until a build option adds features.
 - **`simd_extract_msbs(v)`** gives the top bit of each lane of a vector of integers as a `bit_set[0..<N]`. The newer names of Odin `simd_bit_and`, `simd_bit_or`, `simd_bit_xor` and `simd_bit_and_not` are `simd_and` and its neighbours.
 
+## Array arguments
+
+A parameter of type `[]T` asks for a view. For an array variable of type `[N]T`, passing `values` gives the same view as `values[:]`.
+The call borrows the storage. Writes reach the original elements. The view does not extend their lifetime.
+
+Resolve an exact array overload before a slice conversion. Infer `T` in `[]$T` from the element type, never from the length.
+Keep element identity: converting the elements requires new storage and breaks aliasing.
+Restrict this rule to arguments. An assignment or return that creates a view still needs explicit slicing.
+
+A bracket literal passed to an unconstrained `$T` supplies the whole fixed array type.
+A bracket literal passed to a slice parameter uses the slice's element type and creates its own storage.
+For `[]$T`, infer `T` from the other arguments first. If they do not supply `T`, infer it from the bracket literal's elements.
+
 ## Small rules of typing from Odin
 
 - **A boolean converts to an integer**: `int(b)` is 0 or 1. An integer does not convert to a boolean: compare it.

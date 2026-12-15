@@ -567,6 +567,7 @@ Body_Checker :: struct {
 	has_hygienic_scopes:  bool,
 	in_modify_block:      bool,
 	in_pure_proc:         bool,
+	unevaluated_operand:  bool,
 	// The name that `check_expr` checks is the target of an assignment, which writes its variable and reads nothing.
 	assignment_target:    bool,
 	// The variables of the body that the pop of their scope found unread: the pass of the warnings reads the body only
@@ -679,6 +680,7 @@ body_checker_init :: proc(bc: ^Body_Checker, program: ^Program, file_index: File
 	bc.has_hygienic_scopes = false
 	bc.in_modify_block = false
 	bc.in_pure_proc = false
+	bc.unevaluated_operand = false
 	bc.in_import_available = false
 	bc.context_absent = proc_symbol != 0 && proc_symbol < program.symbol_count && !abi_has_context(program, program.symbols[proc_symbol].abi_id)
 	if proc_symbol != 0 && proc_symbol < program.symbol_count && program.symbols[proc_symbol].is_pure {
@@ -906,7 +908,7 @@ flow_assigned :: proc(bc: ^Body_Checker, node: u32, written: ^[4]u32, count: ^in
 }
 
 // Reports whether `node` has a direct memory address (mirrors codegen `is_lvalue`).
-expr_is_lvalue :: proc(p: ^Program, file_index: File_Id, node: u32) -> bool {
+expr_is_lvalue :: proc(p: ^Program, file_index: File_Id, node: u32, variable_only := false) -> bool {
 	f := &p.files[file_index]
 	n := f.ast.nodes[node]
 	if n.kind == .Expr_Insert {
@@ -914,16 +916,16 @@ expr_is_lvalue :: proc(p: ^Program, file_index: File_Id, node: u32) -> bool {
 		if enc == 0 do return false
 		gen_fi := File_Id(enc - 1)
 		gen_expr := p.files[gen_fi].ast.nodes[p.files[gen_fi].ast.root].a
-		return expr_is_lvalue(p, gen_fi, gen_expr)
+		return expr_is_lvalue(p, gen_fi, gen_expr, variable_only)
 	}
 	if n.kind == .Expr_Context do return true
 	if n.kind == .Expr_Ident {
 		sym := f.node_symbols[node]
-		if sym >= LOCAL_SYMBOL_BASE do return true
-		if node_sym_is_using_field(sym) do return true
+		if sym >= LOCAL_SYMBOL_BASE do return !variable_only || !p.locals[sym - LOCAL_SYMBOL_BASE].is_readonly
+		if node_sym_is_using_field(sym) do return !variable_only || !p.locals[n.a - 1].is_readonly
 		if sym > 0 && sym < COMPTIME_SYMBOL_BASE && sym < p.symbol_count {
 			s := p.symbols[sym]
-			return s.kind == .Global || (s.kind == .Const && s.const_is_array)
+			return s.kind == .Global || (!variable_only && s.kind == .Const && s.const_is_array)
 		}
 		return false
 	}
@@ -932,13 +934,13 @@ expr_is_lvalue :: proc(p: ^Program, file_index: File_Id, node: u32) -> bool {
 		if n.a == parser.NO_NODE do return false
 		bt := type_unwrap_distinct(p, f.node_types[n.a])
 		bk := p.types[bt].kind
-		if bk == .Array || bk == .Simd do return expr_is_lvalue(p, file_index, n.a)
+		if bk == .Array || bk == .Simd do return expr_is_lvalue(p, file_index, n.a, variable_only)
 		return true
 	}
 	if n.kind == .Expr_Type_Assert || n.kind == .Expr_Maybe_Unwrap {
 		if n.a == parser.NO_NODE do return false
 		bk := p.types[type_unwrap_distinct(p, f.node_types[n.a])].kind
-		return expr_is_lvalue(p, file_index, n.a) || bk == .Pointer || bk == .Rel_Pointer
+		return expr_is_lvalue(p, file_index, n.a, variable_only) || bk == .Pointer || bk == .Rel_Pointer
 	}
 	if n.kind == .Expr_Selector {
 		if n.a == parser.NO_NODE do return false
@@ -947,14 +949,14 @@ expr_is_lvalue :: proc(p: ^Program, file_index: File_Id, node: u32) -> bool {
 			sym := f.node_symbols[node]
 			if sym > 0 && sym < p.symbol_count {
 				s := p.symbols[sym]
-				return s.kind == .Global || (s.kind == .Const && s.const_is_array)
+				return s.kind == .Global || (!variable_only && s.kind == .Const && s.const_is_array)
 			}
 			return false
 		}
 		sym := f.node_symbols[node]
 		if sym < p.field_count && p.fields[sym].deref_count != 0 do return true
 		bk := p.types[type_unwrap_distinct(p, f.node_types[n.a])].kind
-		return expr_is_lvalue(p, file_index, n.a) || bk == .Pointer || bk == .Rel_Pointer
+		return expr_is_lvalue(p, file_index, n.a, variable_only) || bk == .Pointer || bk == .Rel_Pointer
 	}
 	return false
 }
@@ -1733,9 +1735,19 @@ check_next_group :: proc(bc: ^Body_Checker, first: u32) {
 		item := f.ast.nodes[current]
 		if item.kind == .Stmt_Expr {
 			scratch := check_expr(bc, item.a, TYPE_INVALID)
-			scratch_element, slice := type_is_numeric_slice(p, scratch)
-			if !slice || scratch_element != element {
-				program_error(p, file, item.token, "commit requires a scratch slice of the destination element type")
+			if scratch == TYPE_INVALID || bc.hit_polymorphic_call || p.parallel_abort || p.table_full do return
+			scratch_type := &p.types[type_unwrap_distinct(p, scratch)]
+			scratch_element, valid := type_is_numeric_slice(p, scratch)
+			if scratch_type.kind == .Array && !scratch_type.is_soa {
+				if !expr_is_lvalue(p, file, item.a, variable_only = true) {
+					program_error(p, file, item.token, "commit requires a writable fixed array variable for scratch")
+					return
+				}
+				scratch_element = scratch_type.element_type
+				valid = true
+			}
+			if !valid || element == TYPE_INVALID || scratch_element != element {
+				program_error(p, file, item.token, "commit requires a scratch slice or fixed array of the destination element type")
 			}
 			check_parallel_lhs_write(bc, item.a)
 			break
@@ -2869,8 +2881,12 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 		if implicit {
 			if n.a != parser.NO_NODE do check_stmt(bc, n.a)
 			if bc.flow.on do flow_target_begin(bc, node, .Loop)
-			if n.b != parser.NO_NODE do iter_t = check_expr(bc, n.b, TYPE_BOOL)
-			if (n.flags & parser.NODE_FLAG_FOR_EXPRESSION) == 0 || iter_t == TYPE_INVALID || type_is_boolean(p, iter_t) {
+			expression_loop := (n.flags & parser.NODE_FLAG_FOR_EXPRESSION) != 0
+			if n.b != parser.NO_NODE {
+				expected := TYPE_INVALID if expression_loop && is_bracket_literal(f, n.b) else TYPE_BOOL
+				iter_t = check_expr(bc, n.b, expected)
+			}
+			if !expression_loop || iter_t == TYPE_INVALID || type_is_boolean(p, iter_t) {
 				if n.b != parser.NO_NODE do condition_check(bc, "for", n.b, iter_t)
 				// The flow walk processes the writes of the post statement after the body.
 				if n.c != parser.NO_NODE {

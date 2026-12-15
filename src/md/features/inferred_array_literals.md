@@ -1,6 +1,6 @@
 # Inferred array literals
 
-Only `T.[...]` infers the length of a fixed array. The length belongs to the
+Both `T.[...]` and `[a, b]` can infer a fixed length. The length belongs to the
 literal, so a type declaration needs an explicit bound. Keep the inferred
 array node for element checking and for the length of keyed literals.
 

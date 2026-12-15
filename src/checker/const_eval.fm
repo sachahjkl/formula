@@ -434,6 +434,9 @@ infer_const_chain_type :: proc(p: ^Program, file_index: File_Id, node: u32) -> T
 @(private = "file")
 infer_const_leaf_type :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_Id {
 	if node == parser.NO_NODE do return TYPE_INVALID
+	if p.computed_binding != nil {
+		if bound, found := computed_binding_value(p, file_index, node); found do return bound.type_id
+	}
 	f := &p.files[file_index]
 	n := f.ast.nodes[node]
 	if n.kind == .Expr_Bool do return TYPE_UNTYPED_BOOL
@@ -449,6 +452,7 @@ infer_const_leaf_type :: proc(p: ^Program, file_index: File_Id, node: u32) -> Ty
 		if callee.kind == .Expr_Ident {
 			cname := node_tok_text(p, file_index, callee.token)
 			if cname == "enum_valid" || cname == "compiles" do return TYPE_BOOL
+			if cname == "typeid_of" do return TYPE_TYPEID
 			if (cname == "min" || cname == "max") && n.b != parser.NO_NODE && f.ast.nodes[n.b].next == parser.NO_NODE {
 				saved_err := p.error_count
 				saved_sup := suppress_begin(p)
@@ -584,6 +588,9 @@ lookup_define :: proc(p: ^Program, name: string) -> (val: string, found: bool) {
 // (safe to call concurrently across codegen/IR worker threads when `arena` is worker-private).
 eval_const_string_in :: proc(arena: ^memory.Arena, p: ^Program, file_index: File_Id, node: u32) -> (value: string, ok: bool) {
 	if node == parser.NO_NODE do return "", false
+	if p.computed_binding != nil {
+		if bound, found := computed_binding_value(p, file_index, node); found do return bound.str_val, bound.kind == .String
+	}
 	f := &p.files[file_index]
 	if int(node) < len(f.node_symbols) {
 		nsym := f.node_symbols[node]
@@ -672,6 +679,7 @@ eval_const_string_in :: proc(arena: ^memory.Arena, p: ^Program, file_index: File
 		return text[low:high], true
 	}
 	if n.kind == .Expr_Run {
+		if int(node) < len(f.node_symbols) && f.node_symbols[node] == UNEVALUATED_RUN_SYMBOL do return "", false
 		if p.parallel_mode {
 			p.parallel_abort = true
 			return "", false
@@ -1322,6 +1330,12 @@ eval_const_int_level :: proc(p: ^Program, file_index: File_Id, node: u32, left: 
 eval_const_int_known :: proc(p: ^Program, file_index: File_Id, node: u32) -> (known: Constant_Int, found: bool) #no_bounds_check {
 	f := &p.files[file_index]
 	if int(node) >= len(f.node_symbols) do return {}, false
+	if p.computed_binding != nil {
+		if bound, in_scope := computed_binding_value(p, file_index, node); in_scope {
+			wide := p.types[type_unwrap_distinct(p, bound.type_id)].size == 16
+			return Constant_Int{value = bound.int_val, high = bound.int_hi, wide = wide, type_id = bound.type_id, ok = bound.kind == .Int}, true
+		}
+	}
 	nsym := f.node_symbols[node]
 	if node_sym_is_comptime(nsym) {
 		cv := p.comptime_values[nsym - COMPTIME_SYMBOL_BASE]
@@ -1497,12 +1511,64 @@ eval_const_typed :: proc(p: ^Program, file_index: File_Id, node: u32, want_type:
 	return result
 }
 
-// A local constant has already passed the expression checker. Its index has a local symbol.
-// A module constant can fold before the check, when only the name is known.
-Computed_Index :: struct {
-	outer: ^Computed_Index,
+// A local constant has checked symbols. A module constant can fold before its body is checked.
+Computed_Binding :: struct {
+	outer: ^Computed_Binding,
 	symbol: u32,
-	value: i64,
+	file: File_Id,
+	name: string,
+	start: u32,
+	end: u32,
+	value: Comptime_Value,
+}
+
+@(private = "file")
+computed_binding_value :: proc(p: ^Program, file_index: File_Id, node: u32, depth: u32 = 0) -> (value: Comptime_Value, ok: bool) {
+	if node == parser.NO_NODE || depth >= parser.EXPRESSION_NEST_LIMIT do return {}, false
+	f := &p.files[file_index]
+	n := f.ast.nodes[node]
+	#partial switch n.kind {
+	case .Expr_Ident:
+		symbol := f.node_symbols[node]
+		for binding := p.computed_binding; binding != nil; binding = binding.outer {
+			if binding.file != file_index || binding.name == "_" do continue
+			if symbol >= LOCAL_SYMBOL_BASE && binding.symbol == symbol {
+				return binding.value, true
+			}
+			offset := f.ast.tokens[n.token].start
+			if symbol == 0 && offset >= binding.start && offset < binding.end && binding.name == node_tok_text(p, file_index, n.token) {
+				return binding.value, true
+			}
+		}
+	case .Expr_Selector:
+		base, known := computed_binding_value(p, file_index, n.a, depth + 1)
+		if !known do return {}, false
+		base_type := type_unwrap_distinct(p, base.type_id)
+		info := &p.types[base_type]
+		if info.kind == .Pointer && !info.is_multi do base_type = type_unwrap_distinct(p, info.element_type)
+		name := node_tok_text(p, file_index, n.token)
+		if p.types[base_type].kind == .Struct {
+			if field, found := lookup_struct_field(p, base_type, name); found {
+				return constant_object_field(p, base, field - p.types[base_type].first_field)
+			}
+		} else if (info.kind == .Array || info.kind == .Simd) && len(name) == 1 {
+			lane: u64
+			switch name[0] {
+			case 'x', 'r': lane = 0
+			case 'y', 'g': lane = 1
+			case 'z', 'b': lane = 2
+			case 'w', 'a': lane = 3
+			case: return {}, false
+			}
+			return constant_object_index(p, base, lane)
+		}
+	case .Expr_Index:
+		base, known := computed_binding_value(p, file_index, n.a, depth + 1)
+		if !known do return {}, false
+		position, valid := eval_const_int(p, file_index, n.b)
+		if valid && position >= 0 do return constant_object_index(p, base, u64(position))
+	}
+	return {}, false
 }
 
 // True when `node` is a name of a local of a body, or of a field that `using` gives: it has no constant value and no
@@ -1521,11 +1587,6 @@ eval_const_name :: proc(p: ^Program, file_index: File_Id, node: u32) -> Constant
 	n := &f.ast.nodes[node]
 	if n.kind == .Expr_Ident && int(node) < len(f.node_symbols) {
 		ns := f.node_symbols[node]
-		if ns >= LOCAL_SYMBOL_BASE {
-			for index := p.computed_index; index != nil; index = index.outer {
-				if index.symbol == ns do return Constant_Int{value = index.value, type_id = TYPE_INT, ok = true}
-			}
-		}
 		if ns >= LOCAL_SYMBOL_BASE || node_sym_is_using_field(ns) do return {}
 		if ns > 0 && ns < COMPTIME_SYMBOL_BASE && p.symbols[ns].kind == .Global do return {}
 	}
@@ -1583,6 +1644,9 @@ eval_const_int_converted :: proc(p: ^Program, file_index: File_Id, argument: u32
 }
 eval_const_int :: proc(p: ^Program, file_index: File_Id, node: u32) -> (value: i64, ok: bool) {
 	if node == parser.NO_NODE do return 0, false
+	if p.computed_binding != nil {
+		if known, found := eval_const_int_known(p, file_index, node); found do return known.value, known.ok
+	}
 	f := &p.files[file_index]
 	if int(node) < len(f.node_symbols) {
 		nsym := f.node_symbols[node]
@@ -1598,14 +1662,14 @@ eval_const_int :: proc(p: ^Program, file_index: File_Id, node: u32) -> (value: i
 	// sends them back here. An operator over a local, most of those that a body evaluates, has no value: a unary one on
 	// its operand, a binary one other than a comparison on its right operand, as `eval_const_typed` reads them.
 	if n.kind == .Expr_Unary {
-		if p.computed_index == nil && const_node_is_local(f, n.a) do return 0, false
+		if p.computed_binding == nil && const_node_is_local(f, n.a) do return 0, false
 		result := eval_const_typed(p, file_index, node, false)
 		return result.value, result.ok
 	}
 	if n.kind == .Expr_Binary {
 		tk := f.ast.tokens[n.token].kind
 		if tk != .Keyword_In && tk != .Keyword_Not_In {
-			if p.computed_index == nil && const_node_is_local(f, n.b) && tk != .Equal_Equal && tk != .Bang_Equal && tk != .Less && tk != .Less_Equal && tk != .Greater && tk != .Greater_Equal && tk != .Logical_And && tk != .Logical_Or do return 0, false
+			if p.computed_binding == nil && const_node_is_local(f, n.b) && tk != .Equal_Equal && tk != .Bang_Equal && tk != .Less && tk != .Less_Equal && tk != .Greater && tk != .Greater_Equal && tk != .Logical_And && tk != .Logical_Or do return 0, false
 			result := eval_const_typed(p, file_index, node, false)
 			return result.value, result.ok
 		}
@@ -1615,7 +1679,7 @@ eval_const_int :: proc(p: ^Program, file_index: File_Id, node: u32) -> (value: i
 		return result.value, result.ok
 	}
 	if n.kind == .Expr_Ident {
-		if p.computed_index == nil && const_node_is_local(f, node) do return 0, false
+		if p.computed_binding == nil && const_node_is_local(f, node) do return 0, false
 		name := eval_const_name(p, file_index, node)
 		return name.value, name.ok
 	}
@@ -1646,6 +1710,7 @@ eval_const_int :: proc(p: ^Program, file_index: File_Id, node: u32) -> (value: i
 		return 0, false
 	}
 	if n.kind == .Expr_Run {
+		if int(node) < len(f.node_symbols) && f.node_symbols[node] == UNEVALUATED_RUN_SYMBOL do return 0, false
 		if p.parallel_mode {
 			p.parallel_abort = true
 			return 0, false
@@ -1980,12 +2045,12 @@ eval_const_int :: proc(p: ^Program, file_index: File_Id, node: u32) -> (value: i
 				ensure_type_layout(p, tid)
 				return i64(p.types[tid].align), tid != TYPE_INVALID
 			}
-			if cname == "typeid_of" && n.b != parser.NO_NODE {
-				tid := resolve_type_node(p, file_index, n.b)
-				if tid == TYPE_INVALID do return 0, false
-				ensure_type_layout(p, tid)
-				tid = canonical_proc_type(p, tid)
-				return i64(tid), true
+			if cname == "typeid_of" && n.b != parser.NO_NODE && f.ast.nodes[n.b].next == parser.NO_NODE {
+				tid := f.node_types[n.b]
+				if f.node_symbols[node] != BUILTIN_SYMBOL_BASE + BUILTIN_TYPEID_OF || tid == TYPE_INVALID {
+					tid = resolve_typeid_operand(p, file_index, n.b, p.active_bc)
+				}
+				return i64(tid), tid != TYPE_INVALID
 			}
 			if cname == "offset_of" && n.b != parser.NO_NODE {
 				field_arg := f.ast.nodes[n.b].next
@@ -2717,15 +2782,14 @@ resolve_const_aggregate_node :: proc(p: ^Program, file_index: File_Id, node: u32
 			pos := u32(0)
 			cur := comp.b
 			for cur != parser.NO_NODE {
-				en := cf.ast.nodes[cur]
+				for pos < bt.field_count && p.fields[bt.first_field + pos].is_placed do pos += 1
+				en, valid := const_record_entry(p, bfi, ut, pos, cf.ast.nodes[cur])
+				if !valid do return 0, parser.NO_NODE, TYPE_INVALID, false, false
 				if en.kind == .Field_Init {
 					if node_tok_text(p, bfi, en.token) == member {
 						return bfi, en.a, ftid, false, true
 					}
 				} else {
-					for pos < bt.field_count && p.fields[bt.first_field + pos].is_placed {
-						pos += 1
-					}
 					if pos < bt.field_count {
 						if p.fields[bt.first_field + pos].name == member {
 							return bfi, cur, ftid, false, true
@@ -3372,6 +3436,12 @@ check_const_initializer :: proc(p: ^Program, owner: u32, fi: File_Id, node: u32)
 }
 eval_const_float :: proc(p: ^Program, file_index: File_Id, node: u32) -> (value: f64, ok: bool) {
 	if node == parser.NO_NODE do return f64(0), false
+	if p.computed_binding != nil {
+		if bound, found := computed_binding_value(p, file_index, node); found {
+			if bound.kind == .Int do return f64(bound.int_val), true
+			return bound.float_val, bound.kind == .Float
+		}
+	}
 	f := &p.files[file_index]
 	if int(node) < len(f.node_symbols) {
 		nsym := f.node_symbols[node]
@@ -3383,6 +3453,7 @@ eval_const_float :: proc(p: ^Program, file_index: File_Id, node: u32) -> (value:
 	}
 	n := f.ast.nodes[node]
 	if n.kind == .Expr_Run {
+		if int(node) < len(f.node_symbols) && f.node_symbols[node] == UNEVALUATED_RUN_SYMBOL do return f64(0), false
 		if p.parallel_mode {
 			p.parallel_abort = true
 			return f64(0), false
@@ -3842,7 +3913,8 @@ eval_const_bit_field_compound :: proc(p: ^Program, file_index: File_Id, node: u3
 	pos := u32(0)
 	cur := n.b
 	for cur != parser.NO_NODE {
-		en := f.ast.nodes[cur]
+		en, valid := const_record_entry(p, file_index, tid, pos, f.ast.nodes[cur])
+		if !valid do return 0, false
 		fid := u32(0)
 		val_node := cur
 		if en.kind == .Field_Init {
@@ -3890,6 +3962,11 @@ constant_value_fold :: proc(ev: ^Comptime_Eval, file_index: File_Id, node: u32, 
 	if node == parser.NO_NODE || depth >= parser.EXPRESSION_NEST_LIMIT do return {}, false
 	f := &p.files[file_index]
 	n := f.ast.nodes[node]
+	if p.computed_binding != nil {
+		if bound, found := computed_binding_value(p, file_index, node); found {
+			return constant_wrap_union(ev, file_index, n.token, bound, expected)
+		}
+	}
 	// Fast path for non-scalar shapes (compound literals, nil, unions, aggregate selects/indexes) so `eval_const_typed`
 	// does not do wasted work on `u8.[...]` or `Struct{...}`.
 	if n.kind == .Expr_Compound || n.kind == .Expr_Nil || n.kind == .Expr_Proc_Lit || n.kind == .Expr_Code || (expected != TYPE_INVALID && p.types[type_unwrap_distinct(p, expected)].kind == .Union) {
@@ -4204,6 +4281,7 @@ constant_aggregate_fold :: proc(ev: ^Comptime_Eval, file_index: File_Id, node: u
 	}
 
 	if n.kind == .Expr_Run && n.a != parser.NO_NODE && run_on_ir != nil {
+		if int(node) < len(f.node_symbols) && f.node_symbols[node] == UNEVALUATED_RUN_SYMBOL do return {}, false
 		if check_run_operand(p, file_index, n.a, expected, nil) {
 			rval, outcome := comptime_run_on_ir(ev, file_index, n.a)
 			if outcome == .Done do return constant_wrap_union(ev, file_index, n.token, rval, expected)
@@ -4256,6 +4334,8 @@ constant_aggregate_fold :: proc(ev: ^Comptime_Eval, file_index: File_Id, node: u
 		target := expected
 		if n.a != parser.NO_NODE {
 			target = resolve_compound_const_type(p, file_index, node)
+		} else if target == TYPE_INVALID && is_bracket_literal(f, node) {
+			target = f.node_types[node]
 		}
 		if target == TYPE_INVALID do return {}, false
 		ensure_type_layout(p, target)
@@ -4285,6 +4365,10 @@ constant_aggregate_fold :: proc(ev: ^Comptime_Eval, file_index: File_Id, node: u
 			return {}, false
 		}
 		if t.kind == .Array || t.kind == .Simd {
+			if t.array_length > 65536 && n.c != parser.NO_NODE && f.ast.nodes[n.c].kind != .Switch_Range && ev.constant_value {
+				comptime_fail(ev, file_index, n.token, "a constant computed array exceeds the limit of 65536 elements")
+				return {}, false
+			}
 			if t.is_soa || t.array_length > 65536 do return {}, false
 			obj_id, ok_obj := constant_object_new(p, t.size, t.align)
 			if !ok_obj do return {}, false
@@ -4292,19 +4376,43 @@ constant_aggregate_fold :: proc(ev: ^Comptime_Eval, file_index: File_Id, node: u
 			ensure_type_layout(p, elem_cur)
 			elem_size := p.types[elem_cur].size
 			if n.c != parser.NO_NODE {
-				first, known := eval_const_int(p, file_index, f.ast.nodes[n.c].a)
-				if !known || p.local_const_count >= MAX_PROGRAM_LOCAL_CONSTS do return {}, false
-				slot := p.local_const_count
-				p.local_const_names[slot] = node_tok_text(p, file_index, f.ast.nodes[n.d].token)
-				p.local_const_comptime_ids[slot] = 0
-				p.local_const_count += 1
-				defer p.local_const_count = slot
-				binding := Computed_Index{outer = p.computed_index, symbol = f.node_symbols[n.d]}
-				p.computed_index = &binding
-				defer p.computed_index = binding.outer
+				first := i64(0)
+				source: Comptime_Value
+				has_collection := f.ast.nodes[n.c].kind != .Switch_Range
+				if has_collection {
+					known: bool
+					source, known = constant_value_fold(ev, file_index, n.c, f.node_types[n.c], next_depth)
+					if !known {
+						if ev.constant_value && !ev.had_error do comptime_fail(ev, file_index, f.ast.nodes[n.c].token, "the computed array source is not constant")
+						return {}, false
+					}
+				} else {
+					known: bool
+					first, known = eval_const_int(p, file_index, f.ast.nodes[n.c].a)
+					if !known do return {}, false
+				}
+				saved_binding := p.computed_binding
+				defer p.computed_binding = saved_binding
+				start := f.ast.tokens[f.ast.nodes[n.d].token].start
+				binding := Computed_Binding{outer = saved_binding, symbol = f.node_symbols[n.d], file = file_index,
+					name = node_tok_text(p, file_index, f.ast.nodes[n.d].token), start = start, end = n.span_end}
+				p.computed_binding = &binding
+				index_binding: Computed_Binding
+				if index := f.ast.nodes[n.d].next; index != parser.NO_NODE {
+					index_binding = Computed_Binding{outer = &binding, symbol = f.node_symbols[index], file = file_index,
+						name = node_tok_text(p, file_index, f.ast.nodes[index].token), start = start, end = n.span_end}
+					p.computed_binding = &index_binding
+				}
 				for index in u32(0) ..< t.array_length {
-					binding.value = first + i64(index)
-					p.local_const_vals[slot] = binding.value
+					index_value := Comptime_Value{kind = .Int, type_id = TYPE_INT, int_val = first + i64(index)}
+					if has_collection {
+						known: bool
+						binding.value, known = constant_object_index(p, source, u64(index))
+						if !known do return {}, false
+						index_binding.value = index_value
+					} else {
+						binding.value = index_value
+					}
 					element, folded := constant_value_fold(ev, file_index, n.b, t.element_type, next_depth)
 					if !folded {
 						if ev.constant_value && !ev.had_error do comptime_fail(ev, file_index, f.ast.nodes[n.b].token, "the computed array body is not constant")
@@ -4356,7 +4464,8 @@ constant_aggregate_fold :: proc(ev: ^Comptime_Eval, file_index: File_Id, node: u
 			}
 			pos_idx := u32(0)
 			for cur := n.b; cur != parser.NO_NODE; cur = f.ast.nodes[cur].next {
-				en := f.ast.nodes[cur]
+				en, valid := const_record_entry(p, file_index, ut, pos_idx, f.ast.nodes[cur])
+				if !valid do return {}, false
 				fi := pos_idx
 				val_node := cur
 				if en.kind == .Field_Init {
@@ -4674,9 +4783,23 @@ const_symbol_evaluate :: proc(p: ^Program, sym_id: u32) -> (value: i64, ok: bool
 	if vn.kind == .Expr_Compound {
 		ct := TYPE_INVALID
 		if vn.a != parser.NO_NODE {
+			errors_before := p.error_count
+			cycles_before := p.cycle_error_count
 			ct = resolve_compound_const_type(p, fi, val_node)
+			if ct == TYPE_INVALID && vn.c != parser.NO_NODE && f.ast.nodes[vn.c].kind != .Switch_Range && p.error_count > errors_before {
+				sym.const_busy = false
+				sym.const_evaluated = p.cycle_error_count == cycles_before && !p.suppress_errors
+				return 0, false
+			}
 		} else if n.a != parser.NO_NODE {
 			ct = resolve_type_node(p, fi, n.a)
+		} else if is_bracket_literal(f, val_node) {
+			ct = module_bracket_literal_type(p, fi, val_node)
+			if ct == TYPE_INVALID {
+				sym.const_busy = false
+				sym.waited = p.waiting_mode && p.waiting_hit
+				return 0, false
+			}
 		}
 		if ct != TYPE_INVALID {
 			uct := type_unwrap_distinct(p, ct)
@@ -5182,8 +5305,27 @@ resolve_compound_const_type :: proc(p: ^Program, file_index: File_Id, node: u32)
 	ty_node := f.ast.nodes[n.a]
 	if ty_node.kind == .Type_Array && (ty_node.flags & parser.NODE_FLAG_INFERRED_ARRAY) != 0 {
 		elem := resolve_type_node(p, file_index, ty_node.b)
+		if elem == TYPE_INVALID do return TYPE_INVALID
 		if n.c != parser.NO_NODE {
 			bounds := f.ast.nodes[n.c]
+			if bounds.kind != .Switch_Range {
+				source_type := f.node_types[n.c]
+				if source_type == TYPE_INVALID && p.computed_binding != nil {
+					if bound, found := computed_binding_value(p, file_index, n.c); found do source_type = bound.type_id
+				}
+				if source_type == TYPE_INVALID do source_type = infer_default_param_type(p, file_index, n.c)
+				source := &p.types[type_unwrap_distinct(p, source_type)]
+				if source.kind != .Array || source.is_soa || source.index_enum != TYPE_INVALID {
+					program_error(p, file_index, error_place_node(n.c), "the source of a computed array needs an ordinary fixed array")
+					return TYPE_INVALID
+				}
+				ensure_type_layout(p, elem)
+				if u64(source.array_length) * u64(p.types[elem].size) > 0xffffffff {
+					program_error(p, file_index, error_place_node(n.c), "the computed array exceeds the size limit")
+					return TYPE_INVALID
+				}
+				return type_array(p, elem, source.array_length)
+			}
 			first, first_known := eval_const_int(p, file_index, bounds.a)
 			last, last_known := eval_const_int(p, file_index, bounds.b)
 			if !first_known || !last_known {
