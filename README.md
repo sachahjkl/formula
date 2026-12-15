@@ -57,15 +57,12 @@ formula run squares.fm
 
 ## Learn the language
 
-Start with a change to `squares.fm`. Replace the body of `main` with these lines:
+In `squares.fm`, replace the body of `main` with this loop:
 
-    values := int.[3, 4, 5]
-    for values {
-        format.println("{}: {}", it_index, square(it))
-    }
+    for int.[3, 4, 5] do format.println("{}: {}", it_index, square(it))
 
-The compiler infers a length of three. The first line of output is `0: 9`.
-If you change the last input, only the last line changes. If you add an input, the loop visits it too.
+The compiler infers a length of three. Each iteration binds `it` to a value and `it_index` to its zero-based index.
+The first line of output is `0: 9`.
 
 | What do you need? | Read in the guide |
 | --- | --- |

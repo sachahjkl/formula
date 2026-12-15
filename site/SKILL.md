@@ -16,12 +16,11 @@ Save this program as `hello.fm`. Each complete example below runs as a separate 
 ```formula
 #module hello
 
-main :: proc() -> int {
+main :: proc() {
 	values := int.[10, 15, 17]
 	total := 0
 	for values do total += it
 	assert(total == 42)
-	return 0
 }
 ```
 
@@ -149,9 +148,8 @@ Every `.fm` file starts with a `#module` header. All `.fm` files in one director
 
 add :: proc(a, b: int) -> int { return a + b }
 
-main :: proc() -> int {
+main :: proc() {
 	assert(add(20, 22) == 42)
-	return 0
 }
 ```
 
@@ -184,7 +182,8 @@ Imports bind directories or collections:
 
 Choose the result type first:
 
-- With no destination type, write `int.[10, 20]` for `[2]int`. For nested arrays, write `([2]int).[int.[1, 2], int.[3, 4]]`.
+- Without a destination type, write `int.[10, 20]` for `[2]int`. For nested arrays, write `([2]int).[[1, 2], [3, 4]]`.
+- A parameter supplies the destination type. Pass `[3, 5]` to a `[]u8` parameter or `{3, 4}` to a `Point` parameter.
 - With a fixed destination, supply exactly its length. With a slice destination, check the backing storage lifetime.
 - For sparse constants, `int.[1, 3 = 7, 9]` gives five elements. Gaps start at zero. The next implicit index is four.
 - For a computed array, supply constant range bounds. The `yield` expression can read runtime data.
@@ -196,11 +195,11 @@ Choose the result type first:
 Row :: struct { position, velocity: int }
 
 advance :: proc() -> int #no_alloc {
-	rows: [3]Row = [.{velocity = 2}, .{velocity = 3}, .{velocity = 4}]
+	rows := Row.[{velocity = 2}, {velocity = 3}, {velocity = 4}]
 	for rows[:].position, rows[:].velocity {
 		it.0 += it.1 * (it_index + 1)
 	}
-	values := int.[for index in 0..<3 yield rows[index].position]
+	values := int.[for index in 0..<len(rows) yield rows[index].position]
 	first, ..tail := values
 	tail[:] = tail[:] * first + values[1:]
 	return tail[0] + tail[1]
@@ -210,9 +209,8 @@ advance :: proc() -> int #no_alloc {
 #assert(!compiles(advance(1)))
 #assert(#run advance() == 54)
 
-main :: proc() -> int {
+main :: proc() {
 	assert(advance() == 54)
-	return 0
 }
 ```
 
@@ -226,7 +224,7 @@ If multiple assignments need the same old values, group them:
 ```formula
 #module updates
 
-main :: proc() -> int {
+main :: proc() {
 	left := int.[1, 2, 4, 8]
 	right := int.[5, 6, 7, 8]
 	next left[:] = right[:]
@@ -236,7 +234,6 @@ main :: proc() -> int {
 	next right[1:3] = right[:2] + right[2:]
 	commit using scratch[:]
 	assert(left[0] == 5 && right[1] == 5 && right[2] == 10)
-	return 0
 }
 ```
 
@@ -281,10 +278,9 @@ update :: proc() -> int {
 
 #assert(#run update() == 42)
 
-main :: proc() -> int {
+main :: proc() {
 	assert(type_info(Player).fields[2].name == "score")
 	assert(update() == 42)
-	return 0
 }
 ```
 
@@ -302,9 +298,7 @@ Message :: union { Packet, Text }
 derive_decoder :: proc(id: typeid) -> Code {
 	for type_info(id).fields do assert(it.type == u8)
 	return #code {
-		#for field in type_info(T).fields {
-			output.(field) = input[field.index]
-		}
+		#for type_info(T).fields do output.(it) = input[it.index]
 	}
 }
 
@@ -323,11 +317,9 @@ payload_size :: proc(message: Message) -> int {
 	}
 }
 
-main :: proc() -> int {
-	bytes := u8.[3, 5]
-	packet := decode(Packet, bytes[:])
+main :: proc() {
+	packet := decode(Packet, [3, 5])
 	assert(packet.right == 5 && payload_size(packet) == 2)
-	return 0
 }
 ```
 
@@ -357,7 +349,7 @@ Row :: struct {
 	active: bool,
 }
 
-main :: proc() -> int {
+main :: proc() {
 	buffer: [6]u8
 	written, failure := wire.write(buffer[:], Packet{7, 42})
 	assert(failure.kind == .None && written == len(buffer))
@@ -368,7 +360,6 @@ main :: proc() -> int {
 	assert(match != nil && match.active && match.value == 42)
 	match.active = false
 	assert(!rows[0].active)
-	return 0
 }
 ```
 
@@ -404,42 +395,32 @@ Keep payloads immutable. Replay checks source names and order without calling li
 ```formula
 #module poly_demo
 
-Has_XY :: struct {
-	x: i32,
-	y: i32,
+Coordinates :: struct { x, y: i32 }
+Point :: struct { using coordinates: Coordinates, z: i32 }
+
+Pair :: struct($Element: typeid) { first, second: Element }
+
+sum_xy :: proc(point: $T/interface Coordinates) -> i32 {
+	return point.x + point.y
 }
 
-Point3 :: struct {
-	using xy: Has_XY,
-	z:        i32,
+first :: proc(pair: $T/interface Pair($Element)) -> Element {
+	return pair.first
 }
 
-Slice_Like :: struct($E: typeid) {
-	data: [^]E,
-	len:  int,
-}
-
-sum_xy :: proc(p: $T/interface Has_XY) -> i32 {
-	return p.x + p.y
-}
-
-first_elem :: proc(s: $T/interface Slice_Like($E)) -> E {
-	return s.data[0]
-}
-
-double_i32 :: proc(x: i32) -> i32 { return x * 2 }
-double_int :: proc(x: int) -> int { return x * 2 }
+double_i32 :: proc(value: i32) -> i32 { return value * 2 }
+double_int :: proc(value: int) -> int { return value * 2 }
 double :: proc{double_i32, double_int}
 
-main :: proc() -> int {
-	p := Point3{Has_XY{3, 4}, 5}
-	assert(sum_xy(p) == 7 && double(i32(4)) == 8)
-	return 0
+main :: proc() {
+	point := Point{{3, 4}, 5}
+	assert(double(sum_xy(point)) == 14)
+	assert(double(first(Pair(int){3, 4})) == 6)
 }
 ```
 
 - Multiple return values and named returns: `divide :: proc(a, b: int) -> (q: int, ok: bool)`.
-- Polymorphism: `$T` type parameters, `struct($T: typeid)`, `where` clauses, and `$T/interface S` structural matching (including fields reachable through `using` and polymorphic templates such as `$T/interface Slice_Like($E)`).
+- Polymorphism: `$T` type parameters, `struct($T: typeid)`, `where` clauses, and `$T/interface S` structural matching (including fields reachable through `using` and polymorphic templates such as `$T/interface Pair($Element)`).
 - Procedure groups: `name :: proc{a, b}` dispatches by argument types, `where`, and `$T/interface` satisfaction.
 - Directives and built-in attributes: `#force_inline`, `#force_no_inline`, `@(private)`, `@(test)`, `@(cold)`.
 
@@ -478,7 +459,7 @@ Doc        :: struct { summary: string }
 Json_Field :: struct { name: string, omit_empty: bool }
 Json_Skip  :: struct {}
 
-@(Doc{summary = "Editor preferences"})
+@(Doc{"Editor preferences"})
 Editor_Prefs :: struct {
 	@(Json_Field{name = "font_size", omit_empty = true})
 	font_size: f32,
@@ -487,22 +468,21 @@ Editor_Prefs :: struct {
 	dirty_generation: u64,
 }
 
-verify :: proc() -> int {
+verify :: proc() {
 	doc, ok := compiler.type_note(Editor_Prefs, Doc)
 	assert(ok && doc.summary == "Editor preferences")
 	fields := type_info(Editor_Prefs).fields
-	f, fok := field_note(fields[0], Json_Field)
-	assert(fok && f.name == "font_size" && f.omit_empty)
+	note, found := field_note(fields[0], Json_Field)
+	assert(found && note.name == "font_size" && note.omit_empty)
 	_, skipped := field_note(fields[1], Json_Skip)
 	assert(skipped)
 	file, start, end := compiler.type_source_span(Editor_Prefs)
 	assert(len(file) > 0 && end > start)
-	return 1
 }
 
-#assert(#run verify() == 1)
+#run verify()
 
-main :: proc() -> int { return 0 }
+main :: proc() {}
 ```
 
 Compile-time introspection accepts concrete types, `$T: typeid`, or `typeid_of(type_of(fn))` for procedure parameters:
@@ -523,35 +503,20 @@ Procedures marked `#expand` (postfix `proc(...) #expand` or prefix `#expand proc
 ```formula
 #module scope_demo
 
-MODULE_BIAS :: 100
-
-alpha :: proc(c1 := #scope_caller) #expand {
+combine :: proc(caller := #scope_caller) #expand {
 	value := 19
-	beta(c1)
+	add_values(caller)
 }
 
-beta :: proc(c1: Scope, c2 := #scope_caller) #expand {
-	c1.result = c1.value + c2.value
+add_values :: proc(outer: Scope, inner := #scope_caller) #expand {
+	outer.result = outer.value + inner.#local.value
 }
 
-read_scopes :: proc(c := #scope_caller) -> int #expand {
-	p := &c.#local.inner_val
-	p^ += 1
-	return c.outer_val + c.#local.inner_val + c.MODULE_BIAS
-}
-
-scoped_bump :: proc(c := #scope_caller) #expand {
-	tag := 9
-	c.log = c.log * 10 + 1
-	defer { c.log = c.log * 10 + tag }
-}
-
-main :: proc() -> int {
+main :: proc() {
 	value := 23
 	result := 0
-	alpha()
-	assert(result == 42)
-	return 0
+	combine()
+	assert(result == 42 && value == 23)
 }
 ```
 
@@ -561,7 +526,7 @@ Rules:
 - `c.name` resolves upward from scope `c` through enclosing blocks and module declarations.
 - `c.#local.name` checks only scope `c` itself and errors if `name` is absent from that exact block.
 - `defer` inside `#expand` attaches to the caller's enclosing block (LIFO order relative to caller `defer` statements).
-- `#expand` supports polymorphic `$T` parameters, value-returning `return` statements, and multi-level scope forwarding (`c1: Scope` passed to nested `#expand` calls).
+- `#expand` supports polymorphic `$T` parameters, value-returning `return` statements, and multi-level scope forwarding (`outer: Scope` passed to nested `#expand` calls).
 
 ### Data-Driven Calling Conventions (`std:sys/abi`, `proc #abi(Descriptor)`)
 
@@ -606,18 +571,20 @@ main :: proc() -> int {
 
 ### C FFI and `#c_vararg`
 
-Declare external symbols in `#foreign _ { ... }` or `#foreign lib_alias { ... }` (with `lib_alias :: #foreign "libname.so"`):
+On Linux, name the library and calling convention once. Use `...` for extra C arguments:
 
 ```formula
-#module foreign_calls
+#module ffi_demo
 
-libc :: #foreign "libc.so.6"
-
-#foreign libc {
-	printf :: proc "c" (fmt: cstring, #c_vararg args: ..any) -> i32 ---
+#foreign "libc.so.6" "c" {
+	puts   :: proc(text: cstring) -> i32
+	printf :: proc(fmt: cstring, ...) -> i32
 }
 
-main :: proc() -> int { return 0 }
+main :: proc() {
+	_ = puts("Hello")
+	_ = printf("Answer: %d\n", i32(42))
+}
 ```
 
 - All `#c_vararg` parameter forms (`#c_vararg args: ..any`, `args: ..#c_vararg any`, `args: #c_vararg ..any`, and `...` shorthand) produce the same canonical procedure type.

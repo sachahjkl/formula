@@ -6,7 +6,7 @@ This guide explains how to build the self-hosted Formula compiler, run a first p
 
 1. Build the compiler with Nix: `nix build .#default`.
 2. Check the compiler version: `./result/bin/formula --version`.
-3. Run the compiler test suite: `./result/bin/formula test tests`.
+3. Add `./result/bin` to your `PATH` for the commands below.
 
 Write `hello.fm`:
 
@@ -18,7 +18,8 @@ main :: proc() -> int {
 }
 ```
 
-Compile and run it with `formula run hello.fm`. To typecheck without emitting output, run `formula check hello.fm`. If you bootstrap from a cold start without an existing Formula binary, follow the zero-C bootstrap steps in [../bootstrap/README.md](../bootstrap/README.md).
+Run `formula check hello.fm`. Then run `formula run hello.fm`. The program exits with status 42.
+Save each standalone example in a separate file. For a build without an existing compiler, follow the [bootstrap instructions](../bootstrap/README.md).
 
 ## Commands
 
@@ -34,11 +35,11 @@ Compile and run it with `formula run hello.fm`. To typecheck without emitting ou
 | `formula docs <target> [--private]` | Emits JSON API documentation for a module directory or `base:` package. |
 | `formula tokens <file>` | Emits lexer token spans and syntax classes as JSON. |
 | `formula ir <file> [proc]` | Prints SSA IR per procedure. |
-| `formula measure [--trace <file.json>] <file>` | Prints compile time for each compiler phase. `--trace` also writes a Chrome trace, which Perfetto opens: the phases, and the code generation of each procedure on its worker thread. |
+| `formula measure [--trace <file.json>] <file>` | Times each compiler phase. Open the optional Chrome trace in Perfetto to inspect code generation by procedure and worker. |
 | `formula completion <shell>` | Prints the completion script of bash, zsh, fish or PowerShell. |
 | `formula --version` | Prints the compiler version. |
 
-Key flags (the flags of a command come after its name; `formula <command> --help` lists them):
+Put flags after the command name. Run `formula <command> --help` for the full list.
 
 - `-O` (or `--release`): enables release optimization passes.
 - `--no-simd`: disables implicit SIMD and XMM instructions.
@@ -77,6 +78,7 @@ Replace manual registry lookups and `reflect.Type_Info` with `type_info(id)`. Fo
 ### Procedures and values
 
 ```formula
+#module arithmetic
 add :: proc(a, b: int) -> int {
 	return a + b
 }
@@ -85,21 +87,35 @@ divide :: proc(a, b: int) -> (quotient: int, ok: bool) {
 	if b == 0 do return 0, false
 	return a / b, true
 }
+
+main :: proc() {
+	quotient, ok := divide(add(8, 4), 3)
+	assert(ok && quotient == 4)
+	_, valid := divide(8, 0)
+	assert(!valid)
+}
 ```
 
-`::` declares a constant, procedure, or type. `:=` declares a variable with inferred type. `x: T` declares a zero-initialized variable of type `T`.
+`::` declares a constant, procedure or type. `:=` infers the types of new variables from the results. Use `_` to discard a result. A declaration such as `total: int` starts at zero.
 
 ### Types
 
 ```formula
+#module shapes
 Vector :: struct { x, y: f32 }
 Color  :: enum { Red, Green, Blue }
 Colors :: bit_set[Color]
+Circle :: struct { radius: f32 }
+Square :: struct { side: f32 }
 Shape  :: union { Circle, Square }
 
-values := int.[1, 2, 3, 4]
-part   := values[1:3]
-names  := [Color]string{.Red = "red", .Green = "green", .Blue = "blue"}
+main :: proc() {
+	values := int.[1, 2, 3, 4]
+	part := values[1:3]
+	names := [Color]string{.Red = "red", .Green = "green", .Blue = "blue"}
+	assert(len(part) == 2 && part[0] == 2)
+	assert(names[.Green] == "green")
+}
 ```
 
 Named `struct` declarations are nominal. Unnamed `struct { ... }` types share structural identity when their field names, types, order, and layout flags match.
@@ -115,12 +131,12 @@ Computed arrays need constant range bounds. The body can use runtime data.
 
 Row :: struct { position, velocity: int }
 
-main :: proc() -> int {
-	rows: [2]Row = [.{velocity = 2}, .{velocity = 3}]
+main :: proc() {
+	rows := Row.[{velocity = 2}, {velocity = 3}]
 	for rows[:].position, rows[:].velocity {
 		it.0 += it.1 * (it_index + 1)
 	}
-	values := int.[for index in 0..<2 yield rows[index].position]
+	values := int.[for index in 0..<len(rows) yield rows[index].position]
 	first, ..tail := values
 	tail[:] = tail[:] * first + values[1:]
 	assert(tail[0] == 18 && values[1] == 6)
@@ -130,7 +146,6 @@ main :: proc() -> int {
 	next match.velocity = match.position
 	commit
 	assert(rows[1].position == 3 && rows[1].velocity == 6)
-	return 0
 }
 ```
 
@@ -143,53 +158,70 @@ main :: proc() -> int {
 ### Control flow
 
 ```formula
-for i in 0..<10 { ... }
-for value, index in part { ... }
-switch color {
-case .Red: ...
-case: ...
+#module ranges
+check :: proc(values: []int) {
+	for value, index in values {
+		switch index {
+		case 0: assert(value == 1)
+		case: assert(value > values[index - 1])
+		}
+	}
 }
-defer close(file)
-value := parse(text) or_return
+
+main :: proc() {
+	values: [3]int
+	defer check(values[:])
+	for index in 0..<len(values) do values[index] = index + 1
+}
 ```
+
+`0..<len(values)` excludes the upper bound. In a collection loop, the value comes first and the index second. Each `switch` case ends without falling through. The empty `case:` handles all other indices.
+
+`defer` runs the check when `main` exits, after the loop fills the array. Multiple deferred statements run in reverse order. If a call ends in a Boolean or error result, `or_return` propagates failure to the caller. For example, `value := parse(text) or_return` binds `value` only on success.
 
 ### Polymorphism
 
 ```formula
+#module sums
 sum :: proc(values: []$T) -> T {
 	total: T
-	for v in values do total += v
+	for values do total += it
 	return total
 }
 
-Pair :: struct($T: typeid) { first, second: T }
-small :: proc(a: $T) -> T where size_of(T) <= 4 { return a }
+Pair       :: struct($T: typeid) { first, second: T }
+small      :: proc(a: $T) -> T where size_of(T) <= 4 { return a }
 
-Has_XY :: struct { x, y: f32 }
+Has_XY     :: struct { x, y: f32 }
 Slice_Like :: struct($E: typeid) { data: [^]E, len: int }
+norm2      :: proc(p: $T/interface Has_XY) -> f32 { return p.x * p.x + p.y * p.y }
+first      :: proc(s: $T/interface Slice_Like($E)) -> E { return s.data[0] }
 
-norm2 :: proc(p: $T/interface Has_XY) -> f32 { return p.x * p.x + p.y * p.y }
-first :: proc(s: $T/interface Slice_Like($E)) -> E { return s.data[0] }
+main :: proc() {
+	values := i32.[1, 2, 3]
+	assert(sum(values[:]) == 6)
+}
 ```
 
-Each distinct set of type arguments produces one monomorphic instance. `$T/interface S` checks at compile time that `T` is a `struct` providing every field in `S`, directly or through `using`.
+`sum(values[:])` infers `T` as `i32` from the slice. Use `[:]` to pass a fixed array to a slice parameter. The compiler generates one instance per distinct set of type arguments. `where` restricts the allowed types. `$T/interface S` requires a struct with every field of `S`, directly or through `using`.
 
 ### The implicit context
 
 ```formula
+#module depths
 #add_context depth: int = 7
 
 inner :: proc() -> int { return context.depth }
 
-outer :: proc() -> int {
+main :: proc() {
 	push_context(depth = 5) {
-		return inner() // 5
+		assert(inner() == 5)
 	}
-	return 0
+	assert(inner() == 7)
 }
 ```
 
-`context` is read-only inside procedures. Change it for a block with `push_context`. Procedures marked `"c"` or `"contextless"` receive no context.
+`push_context` changes what `inner` reads during the block. The previous value applies again on exit. Procedures can read `context` but cannot assign to it. Procedures marked `"c"` or `"contextless"` receive no context.
 
 ### Reflection and specialization
 
@@ -210,13 +242,12 @@ update :: proc() -> int {
 	return player.score
 }
 
-#assert(!compiles(update(1)))
+#assert(!compiles(Player{}.rank))
 #assert(#run update() == 42)
 
-main :: proc() -> int {
+main :: proc() {
 	assert(type_info(Player).fields[1].name == "score")
 	assert(update() == 42)
-	return 0
 }
 ```
 
@@ -231,11 +262,10 @@ See the [decoder example](../tests/generated_decoder.fm).
 
 ### Typed compile-time notes (`@(...)`)
 
-Attach any compile-time constant value to declarations, struct fields, enum variants, or procedure parameters with `@(...)`, and inspect them at compile time through `base:compiler`:
+Use `@(...)` to attach a constant to a declaration, struct field, enum variant or procedure parameter. Read a field note with `field_note` during compilation.
 
 ```formula
-#import "base:compiler"
-
+#module preferences
 Json_Field :: struct { name: string, omit_empty: bool }
 Json_Skip  :: struct {}
 
@@ -246,11 +276,21 @@ Editor_Prefs :: struct {
 	@(Json_Skip)
 	dirty_generation: u64,
 }
+
+key :: proc() -> string {
+	fields := type_info(Editor_Prefs).fields
+	label, found := field_note(fields[0], Json_Field)
+	_, skipped := field_note(fields[1], Json_Skip)
+	assert(found && label.omit_empty && skipped)
+	return label.name
+}
+
+#assert(#run key() == "font_size")
 ```
 
-In `#run`, iterate over `type_info(T).fields` for struct fields or procedure parameters. Use `value, found := field_note(field, Note_Type)` to read a typed note. Pass `field.location` to `compiler.error` to report an error at the declaration. Runtime descriptors keep note type IDs in `field.notes` and omit source locations and note values.
+`field_note` returns the value and a presence flag. For a marker such as `Json_Skip`, keep only the flag. Runtime descriptors list note types in `field.notes` but omit note values and source locations.
 
-Use `compiler.type_note` and `compiler.enum_variant_note` for types and enum variants. Use `compiler.type_source_span` to locate a type declaration.
+Import `base:compiler` for declaration queries and diagnostics. Use `compiler.type_note` for types and `compiler.enum_variant_note` for enum variants. Use `compiler.type_source_span` to locate a type. Pass `field.location` to `compiler.error` to report an error at the field.
 For string tags, use `reflect.struct_tag_lookup(field.struct_tag, key)` from `std:reflect`.
 
 ### Ownership and work limits
@@ -279,48 +319,79 @@ See the [wire round trip and property test](../tests/everyday_composition.fm) an
 
 ### Compile-time `Scope` and `#expand` macros
 
-Mark a procedure `#expand` to expand it inline at each call site with hygienic locals. Accept a compile-time `Scope` parameter defaulted to `#scope_caller` to read or update caller bindings explicitly:
+`#expand` inserts the body at each call site. Local names stay separate: `caller.value` reads 23 from `main`, while `local_scope.value` reads 19 from `add_bias`. Pass `#scope_caller` to access a caller’s bindings.
 
 ```formula
-alpha :: proc(c1 := #scope_caller) #expand {
+#module scopes
+add_bias :: proc(caller := #scope_caller) #expand {
 	value := 19
-	beta(c1)
+	combine(caller)
 }
 
-beta :: proc(c1: Scope, c2 := #scope_caller) #expand {
-	c1.result = c1.value + c2.value
+combine :: proc(caller: Scope, local_scope := #scope_caller) #expand {
+	caller.result = caller.value + local_scope.value
+}
+
+main :: proc() {
+	value := 23
+	result := 0
+	add_bias()
+	assert(result == 42)
 }
 ```
 
-`c.name` searches upward through enclosing scopes. `c.#local.name` checks only scope `c` itself. `defer` inside `#expand` attaches to the caller's enclosing block.
+`caller.name` searches enclosing scopes. `caller.#local.name` searches only the given block. A deferred statement in a macro runs when the caller leaves the block.
 
 ### Data-driven calling conventions (`std:sys/abi`)
 
-Specify calling conventions as compile-time `abi.Descriptor` constants with `proc #abi(Descriptor)`. Predefined descriptors include `abi.Win64`, `abi.SysV`, `abi.C`, `abi.Formula`, `abi.Contextless`, `abi.Preserve_All`, `abi.Interrupt`, `abi.Syscall`, and `abi.Naked`. Procedure types compare descriptors structurally, so `proc "win64" (u64) -> u64` and `proc #abi(abi.Win64) (u64) -> u64` are identical types.
+Use `proc #abi(Descriptor)` to select a calling convention at compile time. The compiler compares `abi.Descriptor` fields. For example, `proc "win64" (u64) -> u64` and `proc #abi(abi.Win64) (u64) -> u64` are identical types.
 
 ### C FFI and object emission
 
-Declare external C procedures with `lib :: #foreign "..."`, `#foreign lib { ... }`, and `proc "c"`. Use `#c_vararg args: ..any` or `...` for C variadic parameters. Build programs emit executables and relocatable objects directly with `elf.write`, `elf.write_dynamic`, `elf.write_object`, `pe.write`, `pe.write_windows`, and `pe.write_object` (Windows COFF `.obj`).
+On Linux, declare a library and the calling convention for its procedures in one block:
+
+```formula
+#module ffi_demo
+
+#foreign "libc.so.6" "c" {
+	puts   :: proc(text: cstring) -> i32
+	printf :: proc(fmt: cstring, ...) -> i32
+}
+
+main :: proc() {
+	_ = puts("Hello")
+	_ = printf("Answer: %d\n", i32(42))
+}
+```
+
+Use `...` for extra C arguments. An explicit convention on a procedure overrides the block convention.
+If several blocks share a library, declare `libc :: #foreign "libc.so.6"` once. Then write `#foreign libc "c" { ... }`.
+
+Build programs emit executables and relocatable objects directly with `elf.write`, `elf.write_dynamic`, `elf.write_object`, `pe.write`, `pe.write_windows`, and `pe.write_object` (Windows COFF `.obj`).
 
 ### Source modules
 
 ```formula
 #module game
-
 #import "geometry"
-s :: #import "shapes:square"
-#import "base:intrinsics"
 
-area :: proc(v: geometry.Vector) -> f32 { return v.x * v.y }
+area :: proc(size: geometry.Vector) -> f32 {
+	return size.x * size.y
+}
 ```
 
-All `.fm` files in one directory form one source module and start with the same `#module` header.
+Put `Vector :: struct { x, y: f32 }` after `#module geometry` in `geometry/vector.fm`. Save the example in `game.fm` next to the `geometry` directory. Run `formula check game.fm`.
+
+All `.fm` files in a module directory share the same `#module` header. The default import name is the module name. To choose another name, write `square :: #import "shapes:square"`. For compiler intrinsics, use `#import "base:intrinsics"`.
 
 ## Compiler tests
 
-A compiler test is a `.fm` file in `tests/`. Its `@(test)` procedures check values with `std:testing`, and annotations state the errors that its check must give, on their lines:
+Save the following examples in separate files. Run `formula test <file>` for each one. To run the repository tests in `tests/`, use `formula test tests`.
+
+Use `@(test)` to check a result:
 
 ```formula
+#module arithmetic_tests
 #import "std:testing"
 
 add :: proc(a, b: int) -> int { return a + b }
@@ -331,10 +402,13 @@ test_add :: proc(t: ^testing.T) {
 }
 ```
 
+To check a diagnostic, put `// expected-error:` on the line that must fail:
+
 ```formula
+#module missing_name
 f :: proc() -> int {
 	return nope // expected-error: `nope` is not declared
 }
 ```
 
-A file with annotations must fail to compile with exactly those errors. `src/md/infrastructure/tests_as_code.md` describes the forms.
+Missing or unexpected errors fail the test. See [test annotations](../src/md/infrastructure/tests_as_code.md).
