@@ -420,8 +420,8 @@ U32_List :: struct {
 }
 
 @(cold)
-u32_list_grow :: proc(arena: ^memory.Arena, list: ^U32_List) -> bool #no_bounds_check {
-	new_capacity := IR_LIST_INIT_CAP if list.capacity == 0 else list.capacity * 2
+u32_list_grow :: proc(arena: ^memory.Arena, list: ^U32_List, minimum: u32 = 0) -> bool #no_bounds_check {
+	new_capacity := max(minimum, IR_LIST_INIT_CAP if list.capacity == 0 else list.capacity * 2)
 	raw  := memory.arena_allocate_bytes_uninitialized(arena, int(new_capacity) * 4, 4) or_return
 	next := ([^]u32)(raw_data(raw))
 
@@ -504,7 +504,8 @@ block_list_push :: proc(arena: ^memory.Arena, list: ^Block_List, item: Block_Id)
 
 // String literal table entry captured during lowering (emitted to .rodata only if SSA succeeds).
 Ir_String_Literal :: struct {
-	text: string,
+	text:        string,
+	loaded_file: u32, // nonzero when the bytes live in the program arena
 }
 
 // Per-procedure SSA IR function.
@@ -611,8 +612,8 @@ ir_function_init :: proc(arena: ^memory.Arena, symbol_id: u32, proc_type: checke
 }
 
 // A copy of `source` in `arena`, with the same values, blocks, lists and strings, and arrays as long as their content.
-// A pass can change the copy and leave the source as it is. With `copy_texts`, the bytes of the strings move to `arena`
-// too: the lowering can make a text in an arena that its owner resets.
+// A pass can change the copy and leave the source as it is. With `copy_texts`, ordinary strings move to `arena` too:
+// lowering can make a text in temporary storage. Loaded files already live as long as the program.
 ir_function_copy :: proc(arena: ^memory.Arena, source: ^Ir_Function, copy_texts: bool, extra_values: u32 = 0) -> (copy: Ir_Function, ok: bool) #no_bounds_check {
 	copy       = source^
 	copy.arena = arena
@@ -683,14 +684,14 @@ ir_function_copy :: proc(arena: ^memory.Arena, source: ^Ir_Function, copy_texts:
 	copy.string_capacity = source.string_count
 
 	for index in u32(0)..<source.string_count {
-		text := source.strings[index].text
-		if copy_texts && len(text) > 0 {
-			raw_text, ok_text := memory.arena_allocate_bytes_uninitialized(arena, len(text), 1)
+		literal := source.strings[index]
+		if copy_texts && literal.loaded_file == 0 && len(literal.text) > 0 {
+			raw_text, ok_text := memory.arena_allocate_bytes_uninitialized(arena, len(literal.text), 1)
 			if !ok_text do return Ir_Function {}, false
-			_    = memory.bytes_copy(raw_text, transmute([]u8) text)
-			text = transmute(string) raw_text
+			_ = memory.bytes_copy(raw_text, transmute([]u8) literal.text)
+			literal.text = transmute(string) raw_text
 		}
-		copy.strings[index] = Ir_String_Literal {.text}
+		copy.strings[index] = literal
 	}
 
 	return copy, true
@@ -799,16 +800,24 @@ ir_strings_grow :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
 	return true
 }
 
-ir_string_add :: proc(function: ^Ir_Function, text: string) -> u32 #no_bounds_check {
+ir_string_add :: proc(function: ^Ir_Function, text: string, program: ^checker.Program = nil) -> u32 #no_bounds_check {
+	literal := Ir_String_Literal {.text}
+	if program != nil do literal.loaded_file = checker.program_loaded_file_id(program, text)
+	return ir_string_add_literal(function, literal)
+}
+
+ir_string_add_literal :: proc(function: ^Ir_Function, literal: Ir_String_Literal) -> u32 #no_bounds_check {
 	for index in u32(0)..<function.string_count {
-		if function.strings[index].text == text do return index
+		entry := &function.strings[index]
+		if entry.loaded_file != literal.loaded_file do continue
+		if literal.loaded_file != 0 || entry.text == literal.text do return index
 	}
 
 	if #unlikely(function.string_count == function.string_capacity) {
 		if !ir_strings_grow(function) do return 0
 	}
 	id := function.string_count
-	function.strings[id]   = Ir_String_Literal {.text}
+	function.strings[id]   = literal
 	function.string_count += 1
 	return id
 }
@@ -846,11 +855,17 @@ ir_block_add :: proc(function: ^Ir_Function) -> Block_Id #no_bounds_check {
 
 ir_list_add :: proc(function: ^Ir_Function, count: u32) -> u32 #no_bounds_check {
 	if count > function.longest_list do ir_list_longest_grow(function, count)
-	start := function.extra.count
-	u32_list_push(function.arena, &function.extra, count)
+	list  := &function.extra
+	start := list.count
+	end   := start + 1 + count
+	if #unlikely(end > list.capacity) {
+		if !u32_list_grow(function.arena, list, end) do return start
+	}
+	list.count        = end
+	list.items[start] = count
 
-	for _ in u32(0)..<count {
-		u32_list_push(function.arena, &function.extra, u32(NO_VALUE))
+	for index in start + 1..<end {
+		list.items[index] = u32(NO_VALUE)
 	}
 
 	return start
@@ -955,30 +970,11 @@ ir_nops_remove :: proc(function: ^Ir_Function) #no_bounds_check {
 }
 
 ir_resolve_operands :: proc(function: ^Ir_Function) #no_bounds_check {
-	ops := function.ops
 	if !function.has_replacements {
-		if function.has_nops {
-			for block in u32(0)..<function.block_count {
-				list  := &function.block_instructions[block]
-				items := list.items
-				count := list.count
-				kept  := u32(0)
-
-				for index in u32(0)..<count {
-					v := items[index]
-					if ops[v] != .Nop {
-						items[kept] = v
-						kept       += 1
-					}
-				}
-
-				list.count = kept
-			}
-
-			function.has_nops = false
-		}
+		ir_nops_remove(function)
 		return
 	}
+	ops    := function.ops
 	op_a   := function.operand_a
 	op_b   := function.operand_b
 	vcount := function.value_count

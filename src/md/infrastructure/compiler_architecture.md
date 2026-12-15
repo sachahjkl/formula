@@ -63,6 +63,13 @@
 
 ## Interning
 
+Repeated references to one immutable `#load` must share one image offset,
+even after inlining. Use the identity of the compiler-owned bytes to avoid
+scanning the resource at each use. Assign offsets in emission order, including
+the ordered replay of worker output. Neither addresses nor worker order can
+choose the layout. Never reuse temporary storage as an identity. Keep writable
+initializers separate and respect the alignment of each reference.
+
 - **Types are interned.** `type_intern_table` (`checker/types.fm`) holds one `Type_Id` for each shape of a structural type: a pointer, a slice, an array, a procedure type, a `#simd`. A comparison of types is a comparison of integers.
 - **Polymorphic instances are interned by their key**: the template, the type arguments and the value arguments (`poly_cache_lookup_full`, `checker/poly.fm`). One key gives one instance. A string argument is the index of its entry in the table of strings of the program, which deduplicates by content; the mangled name holds the hash of the content, not the index ([../features/string_value_parameters.md](../features/string_value_parameters.md)).
 - **An instance is a symbol with its own copy of the tree** of its template (`clone_subtree_for_expand`), with its own facts of nodes. Two instances share no facts.
@@ -99,7 +106,7 @@
 - **Startup visits symbols in declaration order.** Count reachable globals and initializers per module, then fill their slices in reverse module order. Plain procedures cannot be initializers or exports. Skip their run unless the image needs the entire root module.
 - **Pass 2 resolves the procedure signatures on workers**, and a join on one thread interns their pending types in symbol order ([units.md](units.md), "The state of layer 2 in pure Formula").
   - A field takes 64 bytes. Its name, notes and default share a source file. Only tags, notes and synthetic pointer paths need extra storage. Copy each path into the arena instead of keeping a second table with a fixed limit.
-  - The signature join writes each procedure type in place. Below the pending type range, new slots start zeroed. Above that boundary a previous body check can leave a temporary type, so clear the slot first.
+  - Reserve two waves of temporary types and fields after the permanent tables and their overflow slack. Only the workers commit these pages, on demand. A later signature can grow through the entire permanent table without reusing a temporary slot. The extra virtual address space costs no physical pages until a worker writes to it.
   - Grouped parameter names can share a type node. Reuse its resolved type within the signature when the node is identical and resolution has no pending work.
   - Keep the longest consecutive run in each append-only table. Plain procedures have no contracts, declaration notes or aliases. Joined procedure types have a finished layout. A gap ends a run, so a deferred declaration cannot hide another kind of entry. Shorter runs still use the ordinary checks.
   - Propagate indirect context calls even without a context read. Only procedures that read context need the final ABI and purity checks.

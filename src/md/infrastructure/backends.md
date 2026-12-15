@@ -22,6 +22,8 @@ Measured on the merge of the fallback branches (`fb-merge`, 2026-12-09):
 
 ## Decisions
 
+- A spill store leaves its value in the scratch register. Reuse it only at the recorded code offset in the same block. Emitting any bytes ends that proof, except for an integer operation that reads two frame slots and writes only its allocated register. This avoids a store-to-load dependency on a path of arithmetic operations.
+
 ### The `Machine` table
 
 - **A backend is data and one selection.** `formula:backend` defines `Machine`: the architecture, the general, float and scratch registers, the mask of the registers that a call clobbers, the register of the context, the vector widths, the native vector operations of each lane type, the fixed operands of each `Ir_Op` and `Intrinsic_Kind`, the stack alignment, and the machine types of ELF and PE.

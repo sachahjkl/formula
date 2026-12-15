@@ -74,6 +74,7 @@ Rodata_Op_Kind :: enum u8 {
 	File_Path      = 3,
 	Jump_Tables    = 4,
 	Check_Place    = 5,
+	Loaded_File    = 6,
 }
 
 Debug_Line_Entry :: struct {
@@ -92,6 +93,7 @@ Rodata_Op :: struct {
 	symbol:     u32, // the procedure of `.Jump_Tables` and of `.Check_Place`
 	line:       u32, // the place of `.Check_Place`
 	column:     u32,
+	loaded_file: u32,
 }
 
 // A place of the read-only data (`rodata_add_check_place`), found by its file, line, column and procedure.
@@ -115,8 +117,10 @@ Codegen :: struct {
 	code:        encoder.Byte_Buffer,
 	rodata:      encoder.Byte_Buffer,
 	rodata_strs: []Rodata_Str_Entry,
-	data_size:   u32,
-	tbss_size:   u32,
+	rodata_load_offsets:   []u32, // image offsets plus one, indexed by loaded file
+	rodata_load_alignment: u32,
+	data_size: u32,
+	tbss_size: u32,
 	thread_local_block: bool, // the thread-local globals live in a block of each thread (src/md/features/thread_local.md)
 	patches:     []Patch,
 	patch_count: u32,
@@ -429,7 +433,7 @@ write_comptime_value_into :: proc(cg: ^Codegen, dst: []u8, relocs: ^Data_Reloc_L
 	}
 	if t.kind == .String || t.kind == .Untyped_String {
 		if len(cv.str_val) > 0 {
-			str_off := rodata_add_string(cg, cv.str_val)
+			str_off := rodata_add_static_text(cg, cv.str_val)
 			static_emit_ptr_reloc(cg, relocs, base_off, .Rodata, str_off)
 			static_patch_scalar(cg, dst, relocs, base_off + 8, 8, u64(len(cv.str_val)))
 		}
@@ -437,7 +441,7 @@ write_comptime_value_into :: proc(cg: ^Codegen, dst: []u8, relocs: ^Data_Reloc_L
 	}
 	if t.kind == .Cstring {
 		if cv.kind == .String {
-			str_off := rodata_add_string(cg, cv.str_val)
+			str_off := rodata_add_static_text(cg, cv.str_val)
 			static_emit_ptr_reloc(cg, relocs, base_off, .Rodata, str_off)
 		}
 		return
@@ -457,7 +461,7 @@ write_comptime_value_into :: proc(cg: ^Codegen, dst: []u8, relocs: ^Data_Reloc_L
 		elem_align := elem_t.align
 		if elem_align < 1 do elem_align = 1
 		if (cv.kind == .String || cv.kind == .Bytes) && len(cv.str_val) > 0 {
-			s_off := rodata_add_aligned_bytes(cg, transmute([]u8) cv.str_val, elem_align)
+			s_off := rodata_add_static_text(cg, cv.str_val, elem_align)
 			static_emit_ptr_reloc(cg, relocs, base_off, .Rodata, s_off)
 			elem_count := u64(len(cv.str_val)) / u64(elem_size) if elem_size > 1 else u64(len(cv.str_val))
 			static_patch_scalar(cg, dst, relocs, base_off + 8, 8, elem_count)
@@ -606,7 +610,7 @@ rodata_add_string :: proc(cg: ^Codegen, text: string) -> u32 {
 	}
 	bytes := transmute([]u8) text
 	nlen  := u32(len(bytes))
-	// Skip hash deduplication for multi-KB blobs (e.g. multi-MB `#load` payloads).
+	// Large texts without a file identity do not use the content table.
 	if nlen <= RODATA_STR_DEDUP_MAX_LEN && len(cg.rodata_strs) == RODATA_STR_BUCKETS {
 		h := FNV1A_64_OFFSET_BASIS
 
@@ -648,11 +652,14 @@ rodata_add_string :: proc(cg: ^Codegen, text: string) -> u32 {
 	return offset
 }
 
-rodata_add_aligned_bytes :: proc(cg: ^Codegen, bytes: []u8, align: u32) -> u32 {
-	if align <= 1 {
-		return rodata_add_string(cg, transmute(string) bytes)
-	}
+rodata_add_static_text :: proc(cg: ^Codegen, text: string, align: u32 = 1) -> u32 {
+	loaded_file := checker.program_loaded_file_id(cg.program, text)
+	if loaded_file != 0 && (align & (align - 1)) == 0 do return rodata_add_loaded_file(cg, loaded_file)
+	if align <= 1 do return rodata_add_string(cg, text)
+	return rodata_append_aligned_bytes(cg, transmute([]u8) text, align)
+}
 
+rodata_append_aligned_bytes :: proc(cg: ^Codegen, bytes: []u8, align: u32) -> u32 {
 	for (cg.rodata.length % align) != 0 {
 		encoder.emit_u8(&cg.rodata, 0)
 	}
@@ -660,6 +667,45 @@ rodata_add_aligned_bytes :: proc(cg: ^Codegen, bytes: []u8, align: u32) -> u32 {
 	offset := cg.rodata.length
 	encoder.buffer_append_bytes(&cg.rodata, bytes)
 	encoder.emit_u8(&cg.rodata, 0)
+	return offset
+}
+
+// Workers replay a file ID instead of copying its bytes into their operation log.
+rodata_add_loaded_file :: proc(cg: ^Codegen, identifier: u32) -> u32 {
+	if cg.defer_rodata {
+		return add_rodata_op(cg, Rodata_Op {kind = .Loaded_File, loaded_file = identifier})
+	}
+	if int(identifier) > len(cg.rodata_load_offsets) {
+		offsets, failure := memory.make_slice(u32, len(cg.program.loaded_files), memory.arena_allocator(cg.arena))
+		if failure != .None {
+			cg.failed = true
+			return 0
+		}
+
+		for offset, index in cg.rodata_load_offsets do offsets[index] = offset
+
+		cg.rodata_load_offsets = offsets
+	}
+	entry := &cg.rodata_load_offsets[identifier - 1]
+	if entry^ != 0 do return entry^ - 1
+	if cg.rodata_load_alignment == 0 {
+		// A string view can be emitted before a typed slice view of the same file.
+		alignment := u32(1)
+
+		for index in u32(0)..<cg.program.type_count {
+			info := &cg.program.types[index]
+			if info.kind == .Slice {
+				element_alignment := cg.program.types[info.element_type].align
+				if element_alignment > alignment && (element_alignment & (element_alignment - 1)) == 0 {
+					alignment = element_alignment
+				}
+			}
+		}
+
+		cg.rodata_load_alignment = alignment
+	}
+	offset := rodata_append_aligned_bytes(cg, cg.program.loaded_files[identifier - 1].bytes, cg.rodata_load_alignment)
+	entry^  = offset + 1
 	return offset
 }
 
@@ -992,7 +1038,7 @@ write_const_expr_into :: proc(cg: ^Codegen, dst: []u8, relocs: ^Data_Reloc_List,
 	if t.kind == .String {
 		sv, sok := checker.eval_const_string(p, fi, cur_node)
 		if sok && len(sv) > 0 {
-			s_off := rodata_add_string(cg, sv)
+			s_off := rodata_add_static_text(cg, sv)
 			static_emit_ptr_reloc(cg, relocs, base_off, .Rodata, s_off)
 			static_patch_scalar(cg, dst, relocs, base_off + 8, 8, u64(len(sv)))
 		}
@@ -1002,7 +1048,7 @@ write_const_expr_into :: proc(cg: ^Codegen, dst: []u8, relocs: ^Data_Reloc_List,
 		if n.kind == .Expr_Nil do return
 		sv, sok := checker.eval_const_string(p, fi, cur_node)
 		if sok {
-			s_off := rodata_add_string(cg, sv)
+			s_off := rodata_add_static_text(cg, sv)
 			static_emit_ptr_reloc(cg, relocs, base_off, .Rodata, s_off)
 		}
 		return
@@ -1293,7 +1339,7 @@ write_const_expr_into :: proc(cg: ^Codegen, dst: []u8, relocs: ^Data_Reloc_List,
 		}
 		sv, sok := checker.eval_const_string(p, fi, cur_node)
 		if sok && len(sv) > 0 {
-			s_off := rodata_add_aligned_bytes(cg, transmute([]u8) sv, elem_align)
+			s_off := rodata_add_static_text(cg, sv, elem_align)
 			static_emit_ptr_reloc(cg, relocs, base_off, .Rodata, s_off)
 			elem_count := u64(len(sv)) / u64(elem_size) if elem_size > 1 else u64(len(sv))
 			static_patch_scalar(cg, dst, relocs, base_off + 8, 8, elem_count)
