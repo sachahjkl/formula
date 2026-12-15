@@ -93,6 +93,8 @@
 - **Large file reads use full pages.** On Linux, request huge pages only for the aligned interior of the read buffer. Adjacent arena allocations keep their own policy.
 - **Prepared names use the reserved module table.** A batch that fits at the current load factor can fill vacant home slots directly. Collisions still use the ordinary duplicate checks.
 - **A name hash belongs to its index.** Keep it in the module hash slot, not in every symbol. When the index grows, hash names in declaration order to preserve lookup order.
+- **Keep external names off ordinary symbols.** Foreign declarations and explicit link names own a link record. Other symbols use their declared name without allocating a record.
+  - A constant can hold text or the high word of a wide integer, never both. Only read the high word for wide integers.
 - **Reserve symbols by prepared group.** When both tables fit, reserve consecutive IDs and link the module once. Check collisions in declaration order. Near the symbol limit, register one name at a time to keep the exact error location.
 - **Startup visits symbols in declaration order.** Count reachable globals and initializers per module, then fill their slices in reverse module order. Plain procedures cannot be initializers or exports. Skip their run unless the image needs the entire root module.
 - **Pass 2 resolves the procedure signatures on workers**, and a join on one thread interns their pending types in symbol order ([units.md](units.md), "The state of layer 2 in pure Formula").
