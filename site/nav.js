@@ -28,8 +28,8 @@
 		}
 	}
 
-	// Responsive disclosure sync for browsers without ::details-content.
 	const barMenu = document.querySelector(".bar-menu");
+	const barGroups = [...document.querySelectorAll(".bar-group")];
 	const outline = document.querySelector(".outline");
 	if (outline) outline.open = window.innerWidth >= 1100;
 	let prevWideOut = window.innerWidth >= 1100;
@@ -39,18 +39,16 @@
 		prevWideOut = wo;
 	}, { passive: true });
 
-	// The top bar keeps one row. When its links do not fit on one row, it shows the drawer menu of narrow screens
-	// (.bar-compact), whatever the width; the test reads the bar itself, so a new link needs no new breakpoint. The
-	// class needs ::details-content, which keeps the left tree of the documentation visible while the menu is closed;
-	// elsewhere, and with no script, the bar wraps. --bar-offset is the real height of the bar, which the scroll
-	// margins of the anchors and the sticky outline read.
+	// Measure only the top-level items. Open groups are overlays, so their links do not affect the fit.
 	const bar = document.querySelector(".bar");
 	const barInner = bar ? bar.querySelector(".bar-inner") : null;
-	const canCompact = barInner !== null && barMenu !== null && window.CSS && CSS.supports("selector(::details-content)");
+	const canCompact = barInner && barMenu && window.CSS && CSS.supports("selector(::details-content)");
+	const narrowBar = window.matchMedia("(max-width: 719px)");
+	const barUsesDrawer = () => narrowBar.matches || bar?.classList.contains("bar-compact");
 	const linksWrap = () => {
 		const items = [
 			barInner.querySelector(".bar-home"),
-			...barInner.querySelectorAll(".bar-sections li"),
+			...barInner.querySelectorAll(".bar-sections > ul > li"),
 			barInner.querySelector(".search"),
 			barInner.querySelector(".theme-toggle"),
 		].filter((item) => item !== null);
@@ -65,16 +63,18 @@
 	let barWide = null;
 	const fitBar = () => {
 		if (!bar) return;
-		let compact = false;
+		bar.classList.add("bar-enhanced");
 		if (canCompact) {
 			// Lay the links out in the row to see whether they fit; no frame is painted in between.
 			bar.classList.remove("bar-compact");
-			compact = window.innerWidth >= 720 && linksWrap();
-			bar.classList.toggle("bar-compact", compact);
+			bar.classList.toggle("bar-compact", !narrowBar.matches && linksWrap());
 		}
-		const wide = window.innerWidth >= 720 && !compact;
+		const wide = !barUsesDrawer();
 		if (barMenu && wide !== barWide) barMenu.open = wide;
 		barWide = wide;
+		updateBarOffset();
+	};
+	const updateBarOffset = () => {
 		document.documentElement.style.setProperty("--bar-offset", `${bar.getBoundingClientRect().height}px`);
 	};
 	fitBar();
@@ -83,12 +83,46 @@
 		let barWidth = -1;
 		new ResizeObserver((entries) => {
 			const width = entries[0].contentRect.width;
-			if (width === barWidth) return;
+			if (width === barWidth) {
+				updateBarOffset();
+				return;
+			}
 			barWidth = width;
 			fitBar();
 		}).observe(barInner);
+	} else {
+		window.addEventListener("resize", fitBar, { passive: true });
 	}
 	if (document.fonts) document.fonts.ready.then(fitBar);
+
+	const closeDisclosure = (disclosure) => {
+		if (!disclosure.open) return;
+		const restoreFocus = disclosure.contains(document.activeElement);
+		disclosure.open = false;
+		if (restoreFocus) disclosure.querySelector(":scope > summary").focus();
+	};
+
+	document.addEventListener("click", (event) => {
+		for (const group of barGroups) {
+			if (!group.contains(event.target)) closeDisclosure(group);
+		}
+		if (barMenu && barUsesDrawer() && (!barMenu.contains(event.target) ||
+			event.target.closest(".tree a, #site-search-list a"))) {
+			closeDisclosure(barMenu);
+		}
+	});
+
+	document.addEventListener("keydown", (event) => {
+		if (event.key !== "Escape" || event.defaultPrevented) return;
+		const openGroup = barGroups.find((group) => group.open && group.contains(event.target));
+		if (openGroup) {
+			closeDisclosure(openGroup);
+		} else if (barMenu?.open && barUsesDrawer()) {
+			closeDisclosure(barMenu);
+		} else {
+			for (const group of barGroups) closeDisclosure(group);
+		}
+	});
 
 	// Subtle scroll-spy on the right "On this page" outline.
 	const outlineLinks = outline ? Array.from(outline.querySelectorAll('a[href^="#"]')) : [];
@@ -276,10 +310,10 @@
 		} else if (e.key === "Enter" && selected >= 0 && selected < shown.length) {
 			e.preventDefault();
 			list.children[selected].querySelector("a").click();
-		} else if (e.key === "Escape") {
+		} else if (e.key === "Escape" && (!panel.hidden || input.value)) {
+			e.preventDefault();
 			input.value = "";
 			closePanel();
-			input.blur();
 		}
 	});
 
@@ -296,8 +330,5 @@
 	document.addEventListener("click", (e) => {
 		const result = e.target.closest("#site-search-list a");
 		if (!panel.hidden && (result || (!panel.contains(e.target) && e.target !== input))) closePanel();
-		if (barMenu && barMenu.open && window.innerWidth < 720 && (result || e.target.closest(".tree a"))) {
-			barMenu.open = false;
-		}
 	});
 })();
