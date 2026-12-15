@@ -1,11 +1,10 @@
 #module commands
 
-// Generates a deterministic 1,000,000-line Formula corpus into
-// `build/corpus.fm`, ensures self-hosted `build/formula` is built, and runs
-// `formula measure build/corpus.fm` to time each compiler phase.
+// Measures a generated corpus or the compiler sources using timings from the self-hosted compiler.
 
 #import "std:format"
 #import "std:encoding/json"
+#import "std:slice"
 #import "std:sort"
 #import "std:text/strconv"
 #import "std:memory"
@@ -13,6 +12,30 @@
 #import "std:strings"
 
 MEASURE_CORPUS_LINES :: 1_000_000
+MEASURE_CORPUS_MODULES :: 32
+MEASURE_CORPUS_FILES_PER_MODULE :: 64
+
+corpus_procedure_count :: proc() -> (count, lines: int) {
+	for lines < MEASURE_CORPUS_LINES - 1 {
+		lines += 5 if count % 3 == 0 else 4
+		count += 1
+	}
+
+	return count, lines
+}
+
+corpus_procedure_write :: proc(builder: ^strings.Builder, index: int) -> bool {
+	error: memory.Allocator_Error
+	switch index % 3 {
+	case 0:
+		_, error = format.write(builder, "\n// The sum of two values, {}.\nsum_{} :: proc(a, b: i64) -> i64 {{\n\treturn a + b\n}}\n", index, index)
+	case 1:
+		_, error = format.write(builder, "\nmix_{} :: proc(left, right, bias: int) -> int {{\n\treturn (left - right) * {} + -bias\n}}\n", index, index % 97 + 1)
+	case:
+		_, error = format.write(builder, "\nconstant_{} :: proc() -> u32 {{\n\treturn {} * 7 + 0x1_00\n}}\n", index, index % 1000)
+	}
+	return error == .None || out_of_memory()
+}
 
 corpus_write :: proc(corpus_path: string) -> bool {
 	// 1,000,000 lines is ~22 MiB; allocate a dedicated temporary growing arena so
@@ -27,23 +50,125 @@ corpus_write :: proc(corpus_path: string) -> bool {
 	}
 	if _, err := strings.builder_write_string(&builder, "#module corpus\n"); err != .None do return out_of_memory()
 
-	lines := 1
+	count, _ := corpus_procedure_count()
 
-	for index := 0; lines < MEASURE_CORPUS_LINES; index += 1 {
-		kind := index % 3
-		if kind == 0 {
-			if _, err := format.write(&builder, "\n// The sum of two values, {}.\nsum_{} :: proc(a, b: i64) -> i64 {{\n\treturn a + b\n}}\n", index, index); err != .None do return out_of_memory()
-			lines += 5
-		} else if kind == 1 {
-			if _, err := format.write(&builder, "\nmix_{} :: proc(left, right, bias: int) -> int {{\n\treturn (left - right) * {} + -bias\n}}\n", index, index % 97 + 1); err != .None do return out_of_memory()
-			lines += 4
-		} else {
-			if _, err := format.write(&builder, "\nconstant_{} :: proc() -> u32 {{\n\treturn {} * 7 + 0x1_00\n}}\n", index, index % 1000); err != .None do return out_of_memory()
-			lines += 4
-		}
+	for index in 0..<count {
+		if !corpus_procedure_write(&builder, index) do return false
 	}
 
 	return write_file_bytes(corpus_path, builder_bytes(&builder))
+}
+
+corpus_many_directory :: proc(arena: ^memory.Growing_Arena, directory: string, file_names: []string) -> bool {
+	info, error := os.lstat(directory, memory.growing_arena_allocator(arena))
+	if error == .Not_Found do return make_directory_all(directory)
+	if error != .None || !info.is_dir {
+		format.eprintln("formulatool: cannot use {} as a corpus directory", directory)
+		return false
+	}
+
+	// Refuse extra sources because the compiler loads the whole source module.
+	entries := list_dir_entries(arena, directory) or { return false }
+
+	for entry in entries {
+		if !strings.has_suffix(entry.name, ".fm") do continue
+		if entry.type != .Regular || !slice.contains(file_names, entry.name) {
+			format.eprintln("formulatool: unexpected corpus source {}", entry.fullpath)
+			return false
+		}
+	}
+
+	return true
+}
+
+corpus_many_entry_write :: proc(builder: ^strings.Builder, module_names: []string, procedure_count: int) -> bool {
+	for name in module_names[1:] {
+		if _, error := format.write(builder, "#import \"{}\"\n", name); error != .None do return out_of_memory()
+	}
+
+	if _, error := strings.builder_write_string(builder, "main :: proc() -> int {\n\ttotal := i64(0)\n"); error != .None do return out_of_memory()
+
+	for index in 1..<len(module_names) {
+		first := procedure_count * index / len(module_names)
+		sum   := (first + 2) / 3 * 3
+		if _, error := format.write(builder, "\ttotal = {}.sum_{}(total, 1)\n", module_names[index], sum); error != .None do return out_of_memory()
+	}
+
+	if _, error := format.write(builder, "\treturn int(total - {})\n}}\n", len(module_names) - 1); error != .None do return out_of_memory()
+	return true
+}
+
+corpus_many_write :: proc(corpus_path: string) -> bool {
+	scratch := memory.growing_arena_make(os.heap_allocator(), 65536)
+	defer memory.growing_arena_destroy(&scratch)
+	allocator := memory.growing_arena_allocator(&scratch)
+
+	file_names: [MEASURE_CORPUS_FILES_PER_MODULE]string
+
+	for index in 0..<len(file_names) {
+		file_names[index] = format.to_string("part_{:02}.fm", index, allocator = allocator)
+		if len(file_names[index]) == 0 do return out_of_memory()
+	}
+
+	module_names: [MEASURE_CORPUS_MODULES]string
+	module_names[0] = "corpus"
+
+	for index in 1..<len(module_names) {
+		module_names[index] = format.to_string("module_{:02}", index, allocator = allocator)
+		if len(module_names[index]) == 0 do return out_of_memory()
+	}
+
+	builder := strings.builder_make(0, allocator)
+	procedure_count, procedure_lines := corpus_procedure_count()
+
+	for name, module_index in module_names {
+		directory := corpus_path
+		if module_index != 0 do directory = join_path(&scratch, corpus_path, name) or { return false }
+		if !corpus_many_directory(&scratch, directory, file_names) do return false
+
+		// A cubic distribution covers the middle sizes too. The odd stride permutes all 64 ranks.
+		weights: [MEASURE_CORPUS_FILES_PER_MODULE]int
+		total_weight := 0
+
+		for file_index in 0..<len(weights) {
+			variation := module_index * 11 + file_index * 13
+			rank      := variation % len(weights)
+			weight    := 1 + rank * rank * rank / 1024
+			// Eight modules also exercise the large-file path.
+			if file_index == len(weights) - 1 && module_index % 4 == 0 do weight = 1500 + variation % 151
+			weights[file_index] = weight
+			total_weight       += weight
+		}
+
+		module_first := procedure_count * module_index / len(module_names)
+		module_count := procedure_count * (module_index + 1) / len(module_names) - module_first
+		index        := module_first
+		weight       := 0
+
+		for file_name, file_index in file_names {
+			strings.clear(&builder)
+			if _, error := format.write(&builder, "#module {}\n", name); error != .None do return out_of_memory()
+			if module_index == 0 && file_index == 0 {
+				if !corpus_many_entry_write(&builder, module_names, procedure_count) do return false
+			}
+			weight += weights[file_index]
+			end    := module_first + module_count * weight / total_weight
+
+			for index < end {
+				if !corpus_procedure_write(&builder, index) do return false
+				index += 1
+			}
+
+			file_path := join_path(&scratch, directory, file_name) or { return false }
+			if !write_file_bytes(file_path, builder_bytes(&builder)) do return false
+		}
+	}
+
+	file_count  := len(module_names) * len(file_names)
+	entry_lines := 2 * (len(module_names) - 1) + 4
+	format.println("{} · {} files · {} source modules · {} procedures plus main", corpus_path, file_count, len(module_names), procedure_count)
+	format.println("{} procedure lines + {} module headers + {} import and entry point lines", procedure_lines, file_count, entry_lines)
+	return true
 }
 
 Scaling_Run :: struct {
@@ -91,12 +216,10 @@ scaling_run :: proc(arena: ^memory.Growing_Arena, compiler, source: string, work
 	return run, run.total > 0 && run.load > 0 && run.check > 0 && run.generate > 0
 }
 
-measure_scaling :: proc(arena: ^memory.Growing_Arena, repo_root: string) -> int {
-	compiler    := ensure_selfhost_release(arena, repo_root, false) or { return 1 }
-	source      := join_repo_path(arena, repo_root, "src/driver") or { return 1 }
+measure_scaling :: proc(arena: ^memory.Growing_Arena, compiler, source: string) -> int {
 	default_run := scaling_run(arena, compiler, source, 0, false) or { return fail_status("cannot measure the default worker count") }
 	modes       := ["debug", "release"]
-	format.println("src/driver · median of 5 runs · milliseconds")
+	format.println("{} · median of 5 runs · milliseconds", source)
 	format.println("mode\tthreads\tload\tcheck\tgenerate\ttotal\tspeedup")
 
 	for mode in modes {
@@ -121,15 +244,24 @@ measure_scaling :: proc(arena: ^memory.Growing_Arena, repo_root: string) -> int 
 }
 
 // `measure`
-command_measure :: proc(arena: ^memory.Growing_Arena, repo_root: string) -> int {
+command_measure :: proc(arena: ^memory.Growing_Arena, repo_root: string, many_files, scaling: bool) -> int {
 	compiler_bin := ensure_selfhost_release(arena, repo_root, false) or { return 1 }
 
-	build_dir := join_repo_path(arena, repo_root, "build") or { return 1 }
-	if !make_directory_all(build_dir) do return 1
-	corpus_path := join_repo_path(arena, repo_root, "build/corpus.fm") or { return 1 }
-	if !corpus_write(corpus_path) do return 1
+	source := ""
+	if many_files {
+		source = join_repo_path(arena, repo_root, "build/corpus-many") or { return 1 }
+		if !corpus_many_write(source) do return 1
+	} else if scaling {
+		source = join_repo_path(arena, repo_root, "src/driver") or { return 1 }
+	} else {
+		build_dir := join_repo_path(arena, repo_root, "build") or { return 1 }
+		if !make_directory_all(build_dir) do return 1
+		source = join_repo_path(arena, repo_root, "build/corpus.fm") or { return 1 }
+		if !corpus_write(source) do return 1
+	}
+	if scaling do return measure_scaling(arena, compiler_bin, source)
 
-	args    := ["measure", corpus_path]
+	args    := ["measure", source]
 	res, ok := run_capture(arena, compiler_bin, args)
 	if !ok || res.exit_code != 0 {
 		write_stderr("formulatool: measure failed\n")

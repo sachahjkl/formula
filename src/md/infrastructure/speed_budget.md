@@ -109,6 +109,15 @@ At 1,000,000 lines per second, 9 effective cores and a serial part of 5% give 0.
 
 ## The measures
 
+`formulatool measure --many-files` distributes the same procedure stream as
+`build/corpus.fm` across 2,048 files in 32 local modules. Vary sizes from
+small helpers to files above the chunk threshold. Keep the order and sizes
+deterministic. The root calls into the other modules so discovery, import
+resolution and file scheduling contribute to the measurement. Count module
+headers and the entry point separately from the shared procedure stream.
+Generate the files before timing. Use `--many-files --scaling` to compare
+worker counts on the same input.
+
 `formulatool measure --scaling` uses the real compiler sources. It discovers the
 default worker count from the compiler, then compares it with one worker and
 intermediate powers of two. Five samples give a median that tolerates two

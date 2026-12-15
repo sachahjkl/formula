@@ -125,6 +125,16 @@ This is the geometric mean of the per-program ratios, using the best of 5 runs o
 See [each workload](https://formula.modus.systems/benchmarks/), the [raw counts](benchmarks/results.tsv) and the [measurement method](benchmarks/README.md).
 The ratios measure the generated programs. Use `formula measure` to time the compiler itself.
 To compare worker counts on the compiler sources, run `./build/formulatool measure --scaling` after building from source.
+
+To measure the cost of loading many files, run these commands after building from source:
+
+```sh
+./build/formulatool measure                 # One million lines in one file
+./build/formulatool measure --many-files    # Same procedures in 2,048 files across 32 modules
+```
+
+The tool generates the sources before timing starts. Add `--scaling` to `--many-files` to compare worker counts.
+
 ## Building from Source
 
 Build the self-hosted compiler directly with Nix:
