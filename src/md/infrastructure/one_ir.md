@@ -455,7 +455,8 @@ Prove this in the shared IR so each backend can omit the rounding correction.
 
 - SROA reads reachability and loop membership. An acyclic graph needs no dominator tree for either answer.
 
-- SROA opens the same number of slots at each reachable join. The block prefix records the new phis in reverse field order. Read it again after all predecessors have outgoing definitions, including back edges. A second table of block, field and value triples duplicates that information. Reserve the operand lists together because the predecessor counts give their exact size.
+- SROA reuses a field definition when all predecessors already provide the same value. An unknown definition can be a back edge and requires a phi. Reserve the upper bound once. Until the second walk fills the inputs, the first operand holds the field index. This avoids a separate table for the sparse block prefix.
+- Count skipped joins in the work estimate for inlining and compaction. Storage alone understates the cost of a branch-heavy caller. It can also skip compaction after promotion and leave unused stack slots in the final frame. The actual value count still bounds every array access.
 
 - **`#run` needs the IR during the typecheck.** The checker asks the lowering for a procedure before the end of the typecheck. A procedure can be lowered only after its body and the bodies that it calls are checked. A cycle (a `#run` that calls the procedure that contains it) is a diagnostic of the checker, as today.
 - **A polymorphic instance is a symbol with its own tree**, so it lowers on any worker as any procedure ([compiler_architecture.md](compiler_architecture.md), "The job system"). The interpreter can lower it on demand by the same rule.
