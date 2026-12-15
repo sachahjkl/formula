@@ -8,10 +8,6 @@ Each step adds one capability to a compiler that works, and has the measures tha
 
 ## Next
 
-- **Share edit validation in `std:devenv/edits`.** Move sorting, deduplication, conflict detection and UTF-8 boundary checks out of the compiler. Use the same [edit rules](src/md/features/analyzers.md) in Formula and editors.
-- **Give analyzers a read-only semantic view.** Expose the facts that [analysis callbacks](src/md/features/analyzers.md) need without exposing mutable `checker.Program` internals.
-- **Separate rules and refactorings in native packs.** Register selection actions independently of warning policy. Use [one edit producer](src/md/features/analyzers.md#repetition-and-destinations) with explicit repetition scopes and destination limits.
-
 - **The native chain on Modus**: run the Formula compiler directly as a native Modus module built by the pure-Formula compiler; the Modus image it builds equals the image built on Linux ([src/md/infrastructure/bootstrap.md](src/md/infrastructure/bootstrap.md)).
 
 ## Later

@@ -4,6 +4,7 @@
 #import "std:devenv/actions"
 #import "std:devenv/lpf/transport"
 #import "std:devenv/lpf/wire"
+#import "std:encoding/json"
 #import "std:os"
 #import "std:path"
 #import "std:strings"
@@ -52,8 +53,8 @@ receive_action_frame :: proc(host: ^Action_Test_Host, request: u64) -> (wire.Msg
 	return {}, nil, false
 }
 
-hello_actions :: proc(host: ^Action_Test_Host, offered: u32) -> (u32, bool) {
-	payload, encoded := wire.encode_hello(host.transmit[:], offered, "provider-actions-test", "")
+hello_actions :: proc(host: ^Action_Test_Host, offered: u32, root: string = "") -> (u32, bool) {
+	payload, encoded := wire.encode_hello(host.transmit[:], offered, "provider-actions-test", root)
 	if !encoded do return 0, false
 	host.request += 1
 	if transport.host_push(host.channel, { kind = .Hello, req_id = host.request }, payload) != .None do return 0, false
@@ -91,8 +92,8 @@ list_actions :: proc(host: ^Action_Test_Host, start, length: u32) -> (wire.Decod
 	return wire.decode_actions_result(payload)
 }
 
-send_resolution :: proc(host: ^Action_Test_Host, handle: u64, scope: wire.Action_Scope, cancel := false, owner := ACTION_OWNER) -> bool {
-	payload, encoded := wire.encode_resolve_action(host.transmit[:], handle, owner, ACTION_ID, scope, nil)
+send_resolution :: proc(host: ^Action_Test_Host, handle: u64, scope: actions.Action_Scope, cancel := false, owner := ACTION_OWNER, action := ACTION_ID) -> bool {
+	payload, encoded := wire.encode_resolve_action(host.transmit[:], handle, owner, action, scope, nil)
 	return encoded && send_action_request(host, .Resolve_Action, payload, cancel)
 }
 
@@ -117,6 +118,113 @@ expect_action_edits :: proc(t: ^testing.T, host: ^Action_Test_Host, offsets: []u
 	}
 
 	return true
+}
+
+@(test)
+approved_pack_runs_only_for_its_project :: proc(t: ^testing.T) {
+	compiler, found := os.lookup_env("FORMULA_TEST_BIN")
+	if !testing.expect(t, found, "FORMULA_TEST_BIN names the compiler") do return
+	folder, create_error := os.make_directory_temp("", "formula_lpf_grant_*")
+	if !testing.expect_value(t, create_error, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	root, root_error := os.canonical_path(folder)
+	if !testing.expect_value(t, root_error, os.Error.None) do return
+	manifest :: `lexicon { analyzers = ["./lint.fm"], }`
+	pack :: `#module lint
+#import "formula:checker"
+#import "std:devenv/actions"
+#import "std:memory"
+
+check_number :: proc(batch: ^checker.Batch) {
+	for index in batch.nodes {
+		offset, length := checker.semantic_node_span(batch.view, index)
+		checker.report(batch, offset, length, "group digits", "1_000")
+	}
+}
+
+change_base :: proc(request: ^checker.Action_Context, arguments: []actions.Argument, allocator: Allocator) -> (checker.Edit_Plan, bool) {
+	_ = arguments
+	edits, edit_error := memory.make_slice(checker.Action_Edit, 1, allocator)
+	if edit_error != .None do return {}, false
+	edits[0] = {offset = request.offset, length = request.length, replacement = "0x3E8"}
+	documents, document_error := memory.make_slice(checker.Document_Edit, 1, allocator)
+	if document_error != .None do return {}, false
+	documents[0] = {edits = edits}
+	return {documents = documents}, true
+}
+
+registry := [1]checker.Rule {
+	{id = "TEAM0001", name = "group", default_severity = .Warning, trigger = {kinds = {.Expr_Int}}, check = check_number},
+}
+refactors := [1]checker.Refactor {{
+	id = "TEAM0002", trigger = {kinds = {.Expr_Int}},
+	action = {id = "hex", title = "Use hexadecimal", kind = .Refactor, scopes = {.Occurrence}, resolve = change_base},
+}}
+pack :: proc() -> checker.Pack { return {rules = registry[:], refactors = refactors[:]} }
+`
+	source :: "#module sample\nmain :: proc() { _ = 1000 }\n"
+	document  := path.join(root, "sample.fm")
+	pack_file := path.join(root, "lint.fm")
+	if !testing.expect_value(t, os.write_entire_file(path.join(root, "lexicon.lex"), transmute([]u8) manifest), .None) do return
+	if !testing.expect_value(t, os.write_entire_file(pack_file, transmute([]u8) pack), .None) do return
+	if !testing.expect_value(t, os.write_entire_file(document, transmute([]u8) source), .None) do return
+	inspection, fault := os.process_run({command = {compiler, "lpf", "--inspect-project", root}})
+	if !testing.expect_value(t, fault, os.Error.None) do return
+	defer os.process_output_destroy(inspection)
+	if !testing.expect(t, inspection.exit_code == 0, string(inspection.stderr_bytes)) do return
+	tape, parse_error := json.tape_parse_string(string(inspection.stdout_bytes))
+	if !testing.expect_value(t, parse_error.kind, .None) do return
+	defer json.tape_destroy(&tape)
+	index, present := json.tape_object_get(&tape, json.tape_root(&tape), "fingerprint")
+	if !testing.expect(t, present, "inspection includes the fingerprint") do return
+	fingerprint, valid := json.tape_string(&tape, index)
+	if !testing.expect(t, valid && strings.has_prefix(fingerprint, "blake3:"), "BLAKE3 grant") do return
+
+	supervisor: transport.Supervisor
+	transport.supervisor_init_approved(&supervisor, compiler, root, fingerprint, 65536, 65536)
+	if !testing.expect(t, transport.supervisor_start(&supervisor), "start approved provider") do return
+	defer transport.supervisor_stop(&supervisor)
+	if !testing.expect(t, transport.supervisor_wait_ready(&supervisor, 30000), "approved provider is ready") do return
+	host    := Action_Test_Host {channel = &supervisor.channel, revision = 1}
+	offered := wire.CAP_ACTIONS | wire.CAP_ACTION_WORKSPACE
+	caps, negotiated := hello_actions(&host, offered, root)
+	if !testing.expect(t, negotiated && caps & offered == offered, "negotiate actions for this root") do return
+	if !testing.expect_value(t, transport.host_send_doc_transfer(host.channel, .Doc_Open, DOCUMENT_ID, host.revision,
+			"formula", document, transmute([]u8) source, host.transmit[:]), wire.Ring_Error.None) do return
+	offset       := u32(strings.index(source, "1000"))
+	list, listed := list_actions(&host, offset, 4)
+	if !testing.expect(t, listed && list.action_count == 2, "the native pack contributes a fix and a refactoring") do return
+	item, decoded := wire.action_at(list, 0)
+	if !testing.expect(t, decoded && item.owner == "TEAM0001", "the approved rule owns the action") do return
+
+	disabled :: "root = true\n[*.fm]\nformula_diagnostic.TEAM0001.severity = none\nformula_diagnostic.TEAM0002.severity = none\n"
+	if !testing.expect_value(t, os.write_entire_file(path.join(root, ".editorconfig"), transmute([]u8) disabled), .None) do return
+	list, listed  = list_actions(&host, offset, 4)
+	item, decoded = wire.action_at(list, 0)
+	if !testing.expect(t, listed && decoded && list.action_count == 1 && item.owner == "TEAM0002" && item.kind == .Refactor,
+		"warning policy hides the fix and leaves the independent refactoring") do return
+	if !testing.expect(t, send_resolution(&host, item.handle, .Occurrence, owner = item.owner, action = item.id),
+		"resolve the refactoring without a diagnostic") do return
+	reply, received        := action_reply(&host, .Action_Result)
+	result, result_decoded := wire.decode_action_result(reply)
+	edit, edit_valid       := wire.action_edit(result, 0)
+	if !testing.expect(t, received && result_decoded && result.document_count == 1 && result.edit_count == 1 &&
+		edit_valid && edit.start == offset && edit.old_len == 4 && edit.new_text == "0x3E8",
+		"the independent refactoring edits the selected literal") do return
+
+	other := path.join(root, "nested")
+	if !testing.expect_value(t, os.make_directory_all(other), .None) do return
+	if !testing.expect_value(t, os.write_entire_file(path.join(other, "lexicon.lex"), transmute([]u8) "lexicon {}"), .None) do return
+	if !testing.expect_value(t, os.write_entire_file(path.join(other, "other.fm"), transmute([]u8) source), .None) do return
+	if !testing.expect_value(t, transport.host_send_doc_transfer(host.channel, .Doc_Open, wire.doc_id_make(2, 1), 1,
+			"formula", path.join(other, "other.fm"), transmute([]u8) source, host.transmit[:]), wire.Ring_Error.None) do return
+	deadline := os.monotonic_nanoseconds() + 5_000_000_000
+
+	for os.monotonic_nanoseconds() < deadline && !transport.supervisor_is_crashed(&supervisor) {
+		_ = transport.host_wait_readable(host.channel, 20)
+	}
+
+	testing.expect(t, transport.supervisor_is_crashed(&supervisor), "a nested project cannot use the grant")
 }
 
 @(test)
@@ -163,13 +271,13 @@ provider_actions_use_the_checked_snapshot :: proc(t: ^testing.T) {
 	right, right_ok := wire.action_at(list, 1)
 	list_request    := host.request
 	if !testing.expect(t, left_ok && right_ok && left.owner == ACTION_OWNER && left.id == ACTION_ID &&
-		right.owner == ACTION_OWNER && right.id == ACTION_ID && left.kind == .Quick_Fix && left.fix_all &&
+		right.owner == ACTION_OWNER && right.id == ACTION_ID && left.kind == .Quick_Fix && .Document in left.scopes &&
 		left.handle != right.handle, "each occurrence has a separate opaque handle") do return
-	if !testing.expect(t, send_resolution(&host, left.handle, .One), "resolve one edit") do return
+	if !testing.expect(t, send_resolution(&host, left.handle, .Occurrence), "resolve one edit") do return
 	if !expect_action_edits(t, &host, []u32 { first }) do return
 
 	arguments        := []actions.Argument {{id = "extra", value = "text"}}
-	invalid, encoded := wire.encode_resolve_action(host.transmit[:], left.handle, ACTION_OWNER, ACTION_ID, .One, arguments)
+	invalid, encoded := wire.encode_resolve_action(host.transmit[:], left.handle, ACTION_OWNER, ACTION_ID, .Occurrence, arguments)
 	if !testing.expect(t, encoded && send_action_request(&host, .Resolve_Action, invalid), "send an unknown argument") do return
 	argument_reply, argument_received := action_reply(&host, .Action_Result)
 	errors, errors_decoded := wire.decode_action_result(argument_reply)
@@ -177,30 +285,30 @@ provider_actions_use_the_checked_snapshot :: proc(t: ^testing.T) {
 	if !testing.expect(t, argument_received && errors_decoded && errors.document_count == 0 && errors.error_count == 1 &&
 		field_valid && field.id == "extra", "return a field error without edits") do return
 
-	if !testing.expect(t, send_resolution(&host, right.handle, .Fix_All_Document), "resolve fixes in this document") do return
+	if !testing.expect(t, send_resolution(&host, right.handle, .Document), "resolve fixes in this document") do return
 	if !expect_action_edits(t, &host, []u32 { first, second }) do return
 	if !testing.expect(t, !os.exists(document), "provider does not write the proposed source") do return
 
-	if !testing.expect(t, send_resolution(&host, left.handle, .One, cancel = true), "cancel a resolution") do return
-	if !testing.expect(t, send_resolution(&host, left.handle, .One), "retry after cancellation") do return
+	if !testing.expect(t, send_resolution(&host, left.handle, .Occurrence, cancel = true), "cancel a resolution") do return
+	if !testing.expect(t, send_resolution(&host, left.handle, .Occurrence), "retry after cancellation") do return
 	if !expect_action_edits(t, &host, []u32 { first }) do return
 
 	wire.cancel_publish(host.channel.ctrl, list_request)
 	cancel_list := wire.Msg_Header {kind = .Cancel, req_id = list_request}
 	if !testing.expect_value(t, transport.host_push(host.channel, cancel_list, nil), wire.Ring_Error.None) do return
-	if !testing.expect(t, send_resolution(&host, left.handle, .One) && action_status(&host, .Stale), "cancelled lists invalidate their handles") do return
+	if !testing.expect(t, send_resolution(&host, left.handle, .Occurrence) && action_status(&host, .Stale), "cancelled lists invalidate their handles") do return
 	list, listed  = list_actions(&host, first, item_length)
 	fresh, valid := wire.action_at(list, 0)
 	if !testing.expect(t, listed && valid && fresh.handle != left.handle, "fresh list does not reuse an old handle") do return
 
 	if !testing.expect_value(t, os.write_entire_file(imported, transmute([]u8) "#module dependency\nVALUE :: 2\n"), os.Error.None) do return
-	if !testing.expect(t, send_resolution(&host, fresh.handle, .One) && action_status(&host, .Stale), "changed dependency invalidates a handle") do return
+	if !testing.expect(t, send_resolution(&host, fresh.handle, .Occurrence) && action_status(&host, .Stale), "changed dependency invalidates a handle") do return
 	list, listed = list_actions(&host, first, item_length)
 	fresh, valid = wire.action_at(list, 0)
 	if !testing.expect(t, listed && valid, "list again after the dependency change") do return
 
 	if !testing.expect_value(t, os.write_entire_file(policy, transmute([]u8) disabled), os.Error.None) do return
-	if !testing.expect(t, send_resolution(&host, fresh.handle, .One) && action_status(&host, .Stale), "policy change invalidates a handle") do return
+	if !testing.expect(t, send_resolution(&host, fresh.handle, .Occurrence) && action_status(&host, .Stale), "policy change invalidates a handle") do return
 	list, listed = list_actions(&host, first, item_length)
 	if !testing.expect(t, listed && list.action_count == 0, "disabled rules offer no action") do return
 
@@ -211,7 +319,7 @@ provider_actions_use_the_checked_snapshot :: proc(t: ^testing.T) {
 	host.revision += 1
 	if !testing.expect_value(t, transport.host_send_doc_transfer(host.channel, .Doc_Sync, DOCUMENT_ID, host.revision,
 			"formula", document, transmute([]u8) SOURCE, host.transmit[:]), wire.Ring_Error.None) do return
-	if !testing.expect(t, send_resolution(&host, fresh.handle, .One) && action_status(&host, .Stale), "new revision invalidates handles even for identical text") do return
+	if !testing.expect(t, send_resolution(&host, fresh.handle, .Occurrence) && action_status(&host, .Stale), "new revision invalidates handles even for identical text") do return
 
 	nested :: "#module program\n// café\nfirst :: proc(flag: bool) -> bool { return !!!!!flag }\n"
 	host.revision += 1
@@ -219,8 +327,8 @@ provider_actions_use_the_checked_snapshot :: proc(t: ^testing.T) {
 			"formula", document, transmute([]u8) nested, host.transmit[:]), wire.Ring_Error.None) do return
 	list, listed = list_actions(&host, 0, u32(len(nested)))
 	fresh, valid = wire.action_at(list, 0)
-	if !testing.expect(t, listed && valid && fresh.fix_all && fresh.owner == "A1010", "list nested negations") do return
-	if !testing.expect(t, send_resolution(&host, fresh.handle, .Fix_All_Document, owner = "A1010"), "resolve nested negations") do return
+	if !testing.expect(t, listed && valid && .Document in fresh.scopes && fresh.owner == "A1010", "list nested negations") do return
+	if !testing.expect(t, send_resolution(&host, fresh.handle, .Document, owner = "A1010"), "resolve nested negations") do return
 	reply, received := action_reply(&host, .Action_Result)
 	result, decoded := wire.decode_action_result(reply)
 	if !testing.expect(t, received && decoded && result.edit_count == 1, "publish one edit against the original text") do return

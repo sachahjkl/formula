@@ -40,7 +40,13 @@ Resolve a named type by its module path and declaration name before comparing it
 
 ## Deferred actions
 
+The scoped action protocol uses capability bits 10 and 11. Retire bits 8 and 9:
+the old payloads cannot describe action scopes or parameter presence.
+Keep the transport version unchanged. The other messages have the same layout.
+
 The list describes each action and its parameter schema. Resolve an action against the snapshot that produced its handle.
+Store a bounded table of match keys, not borrowed pointers. Rebind only the selected
+match after checking the snapshot. Do not list unrelated actions again.
 The list and resolve requests occupy different query slots. A newer request supersedes only requests in its own slot.
 The transport borrows validated records from the copied payload. It never keeps views of the shared ring.
 An action result carries either a complete edit plan or parameter errors. The host checks all document revisions before it applies any edit.

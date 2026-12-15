@@ -1,0 +1,240 @@
+#+build linux
+#module lpf_workspace_actions
+
+#import "std:devenv/actions"
+#import "std:devenv/lpf/transport"
+#import "std:devenv/lpf/wire"
+#import "std:encoding/json"
+#import "std:os"
+#import "std:path"
+#import "std:strings"
+#import "std:testing"
+
+MAIN_SOURCE :: "#module main\n#import \"./dependency\"\nmain :: proc() -> int { return dependency.OLD() }\n"
+DEPENDENCY_DISK :: "#module dependency\nOLD :: proc() -> int { return 1 }\n"
+DEPENDENCY_OPEN :: "#module dependency\n// Unsaved source shifts the edit offset.\nOLD :: proc() -> int { return BUFFER_VALUE }\n"
+SUPPORT_DISK :: "#module dependency\nDISK_VALUE :: 1\n"
+SUPPORT_OPEN :: "#module dependency\nBUFFER_VALUE :: 2\n"
+MAIN_DOCUMENT :: #run wire.doc_id_make(1, 1)
+DEPENDENCY_DOCUMENT :: #run wire.doc_id_make(2, 1)
+ALIAS_DOCUMENT :: #run wire.doc_id_make(3, 1)
+SUPPORT_DOCUMENT :: #run wire.doc_id_make(4, 1)
+MAIN_REVISION :: u64(7)
+DEPENDENCY_REVISION :: u64(11)
+ACTION_CAPS :: wire.CAP_ACTIONS | wire.CAP_ACTION_WORKSPACE
+
+PACK :: `#module lint
+#import "formula:checker"
+#import "std:devenv/actions"
+#import "std:memory"
+#import "std:strings"
+
+rename_dependency :: proc(request: ^checker.Action_Context, arguments: []actions.Argument, allocator: Allocator) -> (checker.Edit_Plan, bool) {
+	mismatch, provided := actions.value(request.parameters, arguments, "mismatch")
+
+	for index in u32(0)..<checker.semantic_file_count(request.view) {
+		file := checker.File_Id(index)
+		view, found := checker.semantic_document(request.view, file)
+		if !found do continue
+		source := checker.semantic_source(view)
+		if !strings.has_prefix(source, "#module dependency\n") do continue
+		offset := strings.index_string(source, "OLD :: proc")
+		if offset < 0 do continue
+
+		edits, edit_error := memory.make_slice(checker.Action_Edit, 2, allocator)
+		if edit_error != .None do return {}, false
+		documents, document_error := memory.make_slice(checker.Document_Edit, 2, allocator)
+		if document_error != .None do return {}, false
+		name := "OTHER" if provided && mismatch == "true" else "NEW"
+		edits[0] = {offset = request.selection_start, length = request.selection_length, replacement = "NEW"}
+		edits[1] = {offset = u32(offset), length = 3, replacement = name}
+		documents[0] = {edits = edits[:1]}
+		documents[1] = {target = checker.Edit_Target(file), edits = edits[1:]}
+		return {documents = documents}, true
+	}
+	return {}, false
+}
+
+refactors := [1]checker.Refactor {{
+	id = "TEAM0001", trigger = {kinds = {.Expr_Selector}},
+	action = {id = "rename", title = "Rename the imported procedure", kind = .Refactor, scopes = {.Occurrence},
+		destination = .Workspace, resolve = rename_dependency,
+		parameters = {{id = "mismatch", label = "Mismatched names", kind = .Boolean}}},
+}}
+
+pack :: proc() -> checker.Pack { return {refactors = refactors[:]} }
+`
+
+Workspace_Test_Host :: struct {
+	channel:  ^transport.Channel,
+	request:  u64,
+	transmit: [4096]u8,
+	receive:  [32768]u8,
+}
+
+receive_reply :: proc(host: ^Workspace_Test_Host, kind: wire.Msg_Kind) -> ([]u8, bool) {
+	deadline := os.monotonic_nanoseconds() + 10_000_000_000
+
+	for os.monotonic_nanoseconds() < deadline {
+		header, payload, fault := transport.host_pop(host.channel, host.receive[:])
+		if fault == .None {
+			if header.req_id != host.request && header.kind == .Diagnostics do continue
+			return payload, header.req_id == host.request && header.kind == kind
+		}
+		if fault != .Empty do return nil, false
+		state := wire.Provider_State(host.channel.ctrl.provider_state.load(.Acquire))
+		if state == .Closed || state == .Crashed do return nil, false
+		_ = transport.host_wait_readable(host.channel, 20)
+	}
+
+	return nil, false
+}
+
+negotiate :: proc(host: ^Workspace_Test_Host, root: string, offered: u32) -> (u32, bool) {
+	host.request     += 1
+	payload, encoded := wire.encode_hello(host.transmit[:], offered, "workspace-test", root)
+	if !encoded || transport.host_push(host.channel, { kind = .Hello, req_id = host.request }, payload) != .None do return 0, false
+	reply, received := receive_reply(host, .Hello_Ack)
+	ack, decoded    := wire.decode_hello_ack(reply)
+	return ack.caps & ACTION_CAPS, received && decoded
+}
+
+send_query :: proc(host: ^Workspace_Test_Host, kind: wire.Msg_Kind, payload: []u8) -> bool {
+	host.request += 1
+	slot         := wire.Query_Slot.Actions if kind == .Query_Actions else wire.Query_Slot.Resolve_Action
+	wire.query_publish(host.channel.ctrl, slot, host.request)
+	header := wire.Msg_Header {kind = kind, req_id = host.request, doc_id = MAIN_DOCUMENT, rev = MAIN_REVISION}
+	return transport.host_push(host.channel, header, payload) == .None
+}
+
+query_actions :: proc(host: ^Workspace_Test_Host) -> (wire.Decoded_Actions, bool) {
+	start := u32(strings.index_string(MAIN_SOURCE, "OLD"))
+	payload, encoded := wire.encode_query_actions(host.transmit[:], start, 3)
+	if !encoded || !send_query(host, .Query_Actions, payload) do return {}, false
+	reply, received := receive_reply(host, .Actions_Result)
+	if !received do return {}, false
+	return wire.decode_actions_result(reply)
+}
+
+resolve_action :: proc(host: ^Workspace_Test_Host, action: wire.Action_Item, arguments: []actions.Argument = nil, scope: actions.Action_Scope = .Occurrence) -> bool {
+	payload, encoded := wire.encode_resolve_action(host.transmit[:], action.handle, action.owner, action.id, scope, arguments)
+	return encoded && send_query(host, .Resolve_Action, payload)
+}
+
+expect_error :: proc(host: ^Workspace_Test_Host, expected: wire.Status_Code) -> bool {
+	reply, received := receive_reply(host, .Error_Response)
+	detail, decoded := wire.decode_error(reply)
+	return received && decoded && detail.status == expected
+}
+
+@(test)
+workspace_action_checks_and_binds_unsaved_imports :: proc(test: ^testing.T) {
+	compiler, found := os.lookup_env("FORMULA_TEST_BIN")
+	if !testing.expect(test, found, "FORMULA_TEST_BIN names the compiler") do return
+	folder, fault := os.make_directory_temp("", "formula_lpf_workspace_*")
+	if !testing.expect_value(test, fault, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	root, root_error := os.canonical_path(folder)
+	if !testing.expect_value(test, root_error, os.Error.None) do return
+	main_path    := path.join(root, "main.fm")
+	dependency   := path.join(root, "dependency")
+	import_path  := path.join(dependency, "dependency.fm")
+	support_path := path.join(dependency, "value.fm")
+	if !testing.expect_value(test, os.make_directory_all(dependency), os.Error.None) do return
+	manifest :: `lexicon { analyzers = ["./lint.fm"], }`
+	if !testing.expect_value(test, os.write_entire_file(path.join(root, "lexicon.lex"), transmute([]u8) manifest), os.Error.None) do return
+	if !testing.expect_value(test, os.write_entire_file(path.join(root, "lint.fm"), transmute([]u8) string(PACK)), os.Error.None) do return
+	if !testing.expect_value(test, os.write_entire_file(main_path, transmute([]u8) string(MAIN_SOURCE)), os.Error.None) do return
+	if !testing.expect_value(test, os.write_entire_file(import_path, transmute([]u8) string(DEPENDENCY_DISK)), os.Error.None) do return
+	if !testing.expect_value(test, os.write_entire_file(support_path, transmute([]u8) string(SUPPORT_DISK)), os.Error.None) do return
+
+	inspection, inspect_error := os.process_run({command = {compiler, "lpf", "--inspect-project", root}})
+	if !testing.expect_value(test, inspect_error, os.Error.None) do return
+	defer os.process_output_destroy(inspection)
+	if !testing.expect(test, inspection.exit_code == 0, string(inspection.stderr_bytes)) do return
+	tape, parse_error := json.tape_parse_string(string(inspection.stdout_bytes))
+	if !testing.expect_value(test, parse_error.kind, .None) do return
+	defer json.tape_destroy(&tape)
+	fingerprint_index, present := json.tape_object_get(&tape, json.tape_root(&tape), "fingerprint")
+	if !testing.expect(test, present, "Inspection includes the workspace pack fingerprint") do return
+	fingerprint, valid := json.tape_string(&tape, fingerprint_index)
+	if !testing.expect(test, valid, "Inspection returns a fingerprint string") do return
+
+	supervisor: transport.Supervisor
+	transport.supervisor_init_approved(&supervisor, compiler, root, fingerprint, 65536, 65536)
+	if !testing.expect(test, transport.supervisor_start(&supervisor), "Start the workspace pack provider") do return
+	defer transport.supervisor_stop(&supervisor, graceful = true)
+	if !testing.expect(test, transport.supervisor_wait_ready(&supervisor, 30000), "The workspace pack provider is ready") do return
+	channel := &supervisor.channel
+	host    := Workspace_Test_Host {channel = channel}
+
+	caps, negotiated := negotiate(&host, root, wire.CAP_ACTION_WORKSPACE)
+	if !testing.expect(test, negotiated && caps == 0, "Workspace alone enables no actions") do return
+	caps, negotiated = negotiate(&host, root, wire.CAP_ACTIONS)
+	if !testing.expect(test, negotiated && caps == wire.CAP_ACTIONS, "Negotiate document actions") do return
+	if !testing.expect_value(test, transport.host_send_doc_transfer(channel, .Doc_Open, MAIN_DOCUMENT, MAIN_REVISION,
+			"formula", main_path, transmute([]u8) string(MAIN_SOURCE), host.transmit[:]), wire.Ring_Error.None) do return
+	if !testing.expect_value(test, transport.host_send_doc_transfer(channel, .Doc_Open, DEPENDENCY_DOCUMENT, DEPENDENCY_REVISION,
+			"formula", import_path, transmute([]u8) string(DEPENDENCY_OPEN), host.transmit[:]), wire.Ring_Error.None) do return
+	if !testing.expect_value(test, transport.host_send_doc_transfer(channel, .Doc_Open, SUPPORT_DOCUMENT, 1,
+			"formula", support_path, transmute([]u8) string(SUPPORT_OPEN), host.transmit[:]), wire.Ring_Error.None) do return
+	list, listed := query_actions(&host)
+	if !testing.expect(test, listed && list.action_count == 0, "Omit the native workspace action without both capabilities") do return
+
+	caps, negotiated = negotiate(&host, root, ACTION_CAPS)
+	if !testing.expect(test, negotiated && caps == ACTION_CAPS, "Negotiate both action capabilities") do return
+	list, listed   = query_actions(&host)
+	action, bound := wire.action_at(list, 0)
+	if !testing.expect(test, listed && bound && list.action_count == 1 && action.owner == "TEAM0001" &&
+		action.id == "rename" && action.scopes == {.Occurrence}, "List the workspace action from a pack with no rules") do return
+	if !testing.expect(test, resolve_action(&host, action, scope = .Document) && expect_error(&host, .Bad_Request),
+		"Reject document Fix All for a workspace action") do return
+	args := []actions.Argument {{id = "mismatch", value = "true"}}
+	if !testing.expect(test, resolve_action(&host, action, args) && expect_error(&host, .Internal),
+		"Reject the whole plan when the joint compiler check fails") do return
+	if !testing.expect(test, resolve_action(&host, action), "Resolve the workspace action") do return
+	reply, received := receive_reply(&host, .Action_Result)
+	result, decoded := wire.decode_action_result(reply)
+	problem, failed := wire.decode_error(reply)
+	if !testing.expectf(test, received && decoded && result.document_count == 2 && result.edit_count == 2,
+		"Return only the two jointly checked edits (error reply: {}, {})", failed, problem) do return
+
+	for index in 0..<result.document_count {
+		document, valid  := wire.action_document(result, index)
+		edit, edit_valid := wire.action_edit(result, index)
+		if !testing.expect(test, valid && edit_valid && edit.old_len == 3 && edit.new_text == "NEW", "Each document has a rename edit") do return
+		if document.doc_id == MAIN_DOCUMENT {
+			if !testing.expect(test, document.base_rev == MAIN_REVISION && edit.start == u32(strings.index_string(MAIN_SOURCE, "OLD")),
+				"Bind the query edit to its original revision") do return
+		} else {
+			if !testing.expect(test, document.doc_id == DEPENDENCY_DOCUMENT && document.base_rev == DEPENDENCY_REVISION &&
+				edit.start == u32(strings.index_string(DEPENDENCY_OPEN, "OLD")), "Bind the import edit to its unsaved text and revision") do return
+		}
+	}
+
+	bytes, read_fault := os.read_entire_file(import_path)
+	if !testing.expect(test, read_fault == .None && string(bytes) == DEPENDENCY_DISK, "Resolution leaves the dependency file unchanged") do return
+	bytes, read_fault = os.read_entire_file(main_path)
+	if !testing.expect(test, read_fault == .None && string(bytes) == MAIN_SOURCE, "Resolution leaves the query file unchanged") do return
+
+	if !testing.expect_value(test, transport.host_send_doc_transfer(channel, .Doc_Open, ALIAS_DOCUMENT, 1,
+			"formula", import_path, transmute([]u8) string(DEPENDENCY_OPEN), host.transmit[:]), wire.Ring_Error.None) do return
+	list, listed  = query_actions(&host)
+	action, bound = wire.action_at(list, 0)
+	if !testing.expect(test, listed && bound && resolve_action(&host, action) && expect_error(&host, .Stale),
+		"Reject two open documents for the same target path") do return
+	if !testing.expect_value(test, transport.host_push(channel, { kind = .Doc_Close, doc_id = ALIAS_DOCUMENT, rev = 1 }, nil),
+		wire.Ring_Error.None) do return
+	list, listed  = query_actions(&host)
+	action, bound = wire.action_at(list, 0)
+	if !testing.expect(test, listed && bound, "List after closing the alias") do return
+
+	wire.doc_publish_rev(channel.ctrl, DEPENDENCY_DOCUMENT, DEPENDENCY_REVISION + 1)
+	if !testing.expect(test, resolve_action(&host, action) && expect_error(&host, .Stale), "Reject a dependency superseded before synchronization") do return
+	close := wire.Msg_Header {kind = .Doc_Close, doc_id = DEPENDENCY_DOCUMENT, rev = DEPENDENCY_REVISION + 1}
+	if !testing.expect_value(test, transport.host_push(channel, close, nil), wire.Ring_Error.None) do return
+	list, listed  = query_actions(&host)
+	action, bound = wire.action_at(list, 0)
+	if !testing.expect(test, listed && bound && resolve_action(&host, action) && expect_error(&host, .Stale),
+		"Reject a target present on disk but closed in the editor") do return
+}

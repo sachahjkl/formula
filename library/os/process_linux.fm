@@ -244,9 +244,19 @@ linux_child_apply_stdio :: proc(desc: Process_Desc) -> i64 {
 // frames and in its own table of files, then runs execve or ends; it reports an error number on err_write. It ends
 // with the system call itself: the exit of a C library would run the handlers of the parent in its memory.
 @(private)
-linux_child_execute :: proc(desc: Process_Desc, err_read: i32, err_write: i32, cwd_cstr: [^]u8, resolved_cstr: [^]u8, argv_slice: [][^]u8, env_slice: [][^]u8) {
+linux_child_execute :: proc(desc: Process_Desc, parent: linux.Pid, err_read: i32, err_write: i32, cwd_cstr: [^]u8, resolved_cstr: [^]u8, argv_slice: [][^]u8, env_slice: [][^]u8) {
 	_     = linux.file_close(err_read)
-	code := linux_child_apply_stdio(desc)
+	code := linux_child_process_policy(desc, parent)
+	if code == 0 do code = linux_child_apply_stdio(desc)
+	if code == 0 && desc.inherit_file.kind == .Handle {
+		result := linux.close_range(3, -1, {.CLOEXEC})
+		if result == .NONE {
+			// The error pipe keeps CLOEXEC, so the parent sees EOF after execve.
+			code = linux.descriptor_fcntl(desc.inherit_file.descriptor, linux.F_SETFD, 0)
+		} else {
+			code = -i64(i32(result))
+		}
+	}
 	if code == 0 && cwd_cstr != nil do code = linux.working_directory_set(cwd_cstr)
 	if code == 0 do code = linux.process_execute(resolved_cstr, raw_data(argv_slice), raw_data(env_slice))
 	_ = linux.write_bytes(err_write, memory.ptr_to_bytes(&code))
@@ -255,6 +265,10 @@ linux_child_execute :: proc(desc: Process_Desc, err_read: i32, err_write: i32, c
 
 @(private)
 platform_process_start :: proc(desc: Process_Desc) -> (proc_handle: Process, err: Error) {
+	if desc.inherit_file.kind == .Handle {
+		descriptor := desc.inherit_file.descriptor
+		if descriptor < 3 || linux.descriptor_fcntl(descriptor, linux.F_GETFD, 0) < 0 do return {}, .Invalid_File
+	}
 	prep_arena := memory.growing_arena_make(heap_allocator(), 65536)
 	defer memory.growing_arena_destroy(&prep_arena)
 
@@ -264,6 +278,8 @@ platform_process_start :: proc(desc: Process_Desc) -> (proc_handle: Process, err
 	// execve fails with ETXTBSY while another process holds the executable open for writing: a thread of this process
 	// that wrote it has closed it, but a child that another thread starts keeps a copy until its own execve, which it
 	// runs at once. So the start tries again after a short pause, a bounded number of times.
+	parent := linux.getpid()
+
 	for attempt := 1;; attempt += 1 {
 		// O_CLOEXEC pipe for reporting child chdir/execve errno accurately back to the parent.
 		err_fds: [2]i32
@@ -285,7 +301,7 @@ platform_process_start :: proc(desc: Process_Desc) -> (proc_handle: Process, err
 			_ = linux.file_close(err_write)
 			return Process {}, linux_errno_to_error(child_pid)
 		}
-		if child_pid == 0 do linux_child_execute(desc, err_read, err_write, cwd_cstr, resolved_cstr, argv_slice, env_slice)
+		if child_pid == 0 do linux_child_execute(desc, parent, err_read, err_write, cwd_cstr, resolved_cstr, argv_slice, env_slice)
 
 		_ = linux.file_close(err_write)
 		child_errno: i64 = 0
@@ -318,8 +334,9 @@ platform_process_start :: proc(desc: Process_Desc) -> (proc_handle: Process, err
 		}
 
 		return Process {
-			pid     = i32(child_pid),
-			running = true,
+			pid       = i32(child_pid),
+			kill_tree = desc.kill_tree,
+			running   = true,
 		}, .None
 	}
 }
@@ -332,6 +349,7 @@ LINUX_TEXT_BUSY_TRIES :: 50
 @(private)
 platform_process_wait :: proc(proc_handle: ^Process, timeout: temporal.Duration) -> (state: Process_State, err: Error) {
 	if proc_handle.pid <= 0 do return {}, .Invalid_Argument
+	if proc_handle.kill_tree do return linux_wait_group_leader(proc_handle, timeout)
 	wait_status: i32 = 0
 
 	if timeout < 0 {
@@ -411,15 +429,25 @@ platform_process_wait :: proc(proc_handle: ^Process, timeout: temporal.Duration)
 @(private)
 platform_process_kill :: proc(proc_handle: ^Process) -> Error {
 	if proc_handle.pid <= 0 do return .Invalid_Argument
-	kill_err := linux.kill(proc_handle.pid, .SIGKILL)
+	identifier := -proc_handle.pid if proc_handle.kill_tree else proc_handle.pid
+	kill_err   := linux.kill(identifier, .SIGKILL)
+	if proc_handle.kill_tree && kill_err == .ESRCH do return .None
 	if kill_err != .NONE do return linux_errno_to_error(-i64(i32(kill_err)))
 	return .None
 }
 
 @(private)
 platform_process_close :: proc(proc_handle: ^Process) -> Error {
-	_ = proc_handle
-	return .None
+	if !proc_handle.kill_tree do return .None
+	if kill_error := platform_process_kill(proc_handle); kill_error != .None do return kill_error
+
+	status: i32
+
+	for {
+		waited := linux.process_wait(proc_handle.pid, &status, 0)
+		if waited == linux.EINTR do continue
+		return linux_errno_to_error(waited) if waited < 0 else .None
+	}
 }
 
 @(private)

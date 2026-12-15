@@ -81,12 +81,12 @@ after the detail in the existing string pool. Check the range before exposing a 
 Omit an edit above 65535 bytes. Never discard the diagnostic because an edit does not fit.
 An editor must reject stale revisions and spans that split a UTF-8 character.
 
-## Proposed: discover native packs without a build program
+## Discover native packs without a build program
 
 A loose file gets the standard registry. For a project, use the nearest `lexicon.lex`
 of the explicit root, even for one file. Resolve pack paths relative to that manifest.
 For example, `lexicon { analyzers = ["./tools/lint", "vendor/name/path"], }`
-loads two packs in order. The new entry point is `pack :: proc() -> checker.Pack`.
+loads two packs in order. Each exports `pack :: proc() -> checker.Pack`.
 Append each explicit `--analyzer` path relative to the working directory.
 If migration roots select different packs, require separate invocations.
 Use `--no-analyzers` to skip project packs and keep the standard registry.
@@ -114,8 +114,8 @@ its actions. Replace the provider only after the new driver is ready.
 
 ## Registry and action contract before 1.0
 
-Replace the pack entry point in one change across the generated driver, examples
-and tests. Do not adapt a refactoring into a rule with a missing check.
+The driver accepts a pack even when it contains no rules. A selection does not
+need a diagnostic, so a refactoring never needs an empty rule.
 
 ```fm
 Pack :: struct {

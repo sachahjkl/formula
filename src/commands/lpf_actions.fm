@@ -2,6 +2,7 @@
 
 #import "std:crypto"
 #import "std:devenv/actions"
+#import "std:devenv/edits"
 #import "std:devenv/lpf/transport"
 #import "std:devenv/lpf/wire"
 #import "std:memory"
@@ -39,7 +40,7 @@ lpf_action_reply :: proc(server: ^Lpf_Server, request: wire.Msg_Header, kind: wi
 	reply      := request
 	reply.kind  = kind
 	reply.flags = wire.FLAG_FINAL
-	return lpf_send(server, reply, payload, &request, stale_reply)
+	return lpf_send(server, reply, payload, &request, stale_reply, kind != .Error_Response)
 }
 
 @(private = "file")
@@ -79,10 +80,7 @@ lpf_handle_actions :: proc(server: ^Lpf_Server, request: wire.Msg_Header, payloa
 	if document == nil do return
 	selection, decoded := wire.decode_query_actions(payload)
 	source := transport.store_text(document)
-	end    := u64(selection.start) + u64(selection.len)
-	if !decoded || end > u64(len(source)) ||
-	(int(selection.start) < len(source) && !utf8.rune_start(source[selection.start])) ||
-	(end < u64(len(source)) && !utf8.rune_start(source[end])) {
+	if !decoded || !edits.valid_range(string(source), selection.start, selection.len) {
 		lpf_action_error(server, request, .Bad_Request, "Invalid action selection")
 		return
 	}
@@ -92,12 +90,17 @@ lpf_handle_actions :: proc(server: ^Lpf_Server, request: wire.Msg_Header, payloa
 		return
 	}
 	if lpf_action_superseded(server, request) do return
+	if !lpf_workspace_current(server) {
+		lpf_action_error(server, request, .Stale, "The checked workspace changed")
+		return
+	}
 	mark := memory.arena_mark(server.check_arena)
 	defer memory.arena_reset(server.check_arena, mark)
 	allocator := memory.arena_allocator(server.check_arena)
 	items: []checker.Available_Action
 	if server.checked_target != checker.NO_FILE {
-		listed, ok := checker.list_actions(&server.checked_program, server.checked_target, selection.start, selection.len, allocator)
+		workspace  := lpf_workspace_available(server, request.doc_id)
+		listed, ok := checker.list_actions(&server.checked_program, server.checked_target, selection.start, selection.len, allocator, workspace)
 		if !ok {
 			lpf_action_error(server, request, .Internal, "Cannot list actions for the selection")
 			return
@@ -121,9 +124,10 @@ lpf_handle_actions :: proc(server: ^Lpf_Server, request: wire.Msg_Header, payloa
 	first := server.next_action_handle
 
 	for item, index in items {
+		server.action_keys[index] = checker.action_key(item)
 		specs[index] = wire.Action_Spec {
 			handle = server.next_action_handle, owner = item.owner, id = item.action.id, title = item.action.title,
-			kind = wire.Action_Kind(item.action.kind), fix_all = item.action.fix_all, parameters = item.action.parameters,
+			kind = wire.Action_Kind(item.action.kind), scopes = item.action.scopes, parameters = item.action.parameters,
 		}
 		server.next_action_handle += 1
 	}
@@ -131,6 +135,10 @@ lpf_handle_actions :: proc(server: ^Lpf_Server, request: wire.Msg_Header, payloa
 	result, encoded := wire.encode_actions_result(lpf_action_buffer(server), specs)
 	if !encoded {
 		lpf_action_error(server, request, .Unsupported, "Action list exceeds the result limit")
+		return
+	}
+	if !lpf_workspace_current(server) {
+		lpf_action_error(server, request, .Stale, "The checked workspace changed")
 		return
 	}
 	if lpf_action_reply(server, request, .Actions_Result, result) {
@@ -144,7 +152,7 @@ lpf_action_verify :: proc(server: ^Lpf_Server, proposed: string) -> bool {
 	defer memory.arena_reset(server.check_arena, mark)
 	program := checker.program_create(server.check_arena) or_return
 	defer checker.program_destroy(&program)
-	file := lpf_load_checked(server, &program, server.document_path, proposed, .Action_Verify)
+	file := lpf_load_checked(server, &program, server.document_path, proposed, .Action_Verify, server.checked_program.overrides[1:])
 	return file != checker.NO_FILE && program.error_count == 0 && !program.table_full
 }
 
@@ -165,7 +173,7 @@ lpf_repeat_inline :: proc(pass: ^Lpf_Inline_Pass, source: string, allocator: All
 	defer checker.program_destroy(&program)
 	analysis: checker.Migration_Analysis
 	program.migration = &analysis
-	file := lpf_load_checked(server, &program, server.document_path, source, .Action_Snapshot)
+	file := lpf_load_checked(server, &program, server.document_path, source, .Action_Snapshot, server.checked_program.overrides[1:])
 	if file == checker.NO_FILE || program.error_count != 0 || program.table_full do return "", false
 	return migration_inline_pass(&program, file, pass.owner, source, allocator)
 }
@@ -210,7 +218,7 @@ lpf_handle_resolve_action :: proc(server: ^Lpf_Server, request: wire.Msg_Header,
 		return
 	}
 	if !lpf_ensure_checked(server, document, .Action_Snapshot) || server.checked_target == checker.NO_FILE ||
-	server.action_snapshot != list.snapshot {
+	server.action_snapshot != list.snapshot || !lpf_workspace_current(server) {
 		server.action_list = {}
 		lpf_action_error(server, request, .Stale, "The checked source or action policy changed")
 		return
@@ -221,16 +229,15 @@ lpf_handle_resolve_action :: proc(server: ^Lpf_Server, request: wire.Msg_Header,
 	allocator := memory.arena_allocator(server.check_arena)
 	program   := &server.checked_program
 	file      := server.checked_target
-	items, listed := checker.list_actions(program, file, list.range.start, list.range.len, allocator)
-	index         := int(query.handle - list.first)
-	if !listed || index >= len(items) || items[index].owner != query.owner || items[index].action.id != query.id {
+	workspace := lpf_workspace_available(server, request.doc_id)
+	index     := int(query.handle - list.first)
+	item, matched := checker.rebind_action(program, file, list.range.start, list.range.len, workspace, server.action_keys[index])
+	if !matched || item.owner != query.owner || item.action.id != query.id {
 		lpf_action_error(server, request, .Stale, "The selected action is no longer available")
 		return
 	}
-	item    := items[index]
-	fix_all := query.scope == .Fix_All_Document
-	if fix_all && (!item.action.fix_all || item.action.kind != .Quick_Fix || len(item.action.parameters) != 0) {
-		lpf_action_error(server, request, .Bad_Request, "The selected action does not support Fix All")
+	if !(query.scope in item.action.scopes) {
+		lpf_action_error(server, request, .Bad_Request, "The selected action does not support this scope")
 		return
 	}
 	arguments, fault := memory.make_slice(actions.Argument, query.value_count, allocator)
@@ -249,29 +256,43 @@ lpf_handle_resolve_action :: proc(server: ^Lpf_Server, request: wire.Msg_Header,
 	}
 
 	if lpf_action_superseded(server, request) do return
-	if lpf_action_superseded(server, list.request) {
+	if lpf_action_superseded(server, list.request) || !lpf_workspace_current(server) {
 		server.action_list = {}
 		lpf_action_error(server, request, .Stale, "The action list has expired")
 		return
 	}
-	edits, proposed, problem, resolved := checker.resolve_action(program, file, item, arguments, fix_all, allocator)
+	plans, problem, resolved := checker.resolve_action(program, file, item, arguments, query.scope, allocator)
 	if lpf_action_superseded(server, request) do return
-	if !resolved || len(edits) == 0 {
-		if problem.id != "" {
-			errors := []wire.Action_Error {{id = problem.id, message = actions.error_message(problem)}}
-			result, encoded := wire.encode_action_result(lpf_action_buffer(server), nil, errors)
-			if encoded {
-				_ = lpf_action_reply(server, request, .Action_Result, result)
-				return
-			}
-		}
-		lpf_action_error(server, request, .Internal, "Cannot resolve the selected action")
+	if lpf_action_superseded(server, list.request) || !lpf_workspace_current(server) {
+		server.action_list = {}
+		lpf_action_error(server, request, .Stale, "The action list has expired")
 		return
 	}
+	if !resolved || len(plans) == 0 {
+		lpf_action_resolution_failed(server, request, problem)
+		return
+	}
+	if item.action.destination == .Workspace {
+		documents, status := lpf_workspace_plan(server, plans, allocator)
+		if status != .Ok {
+			message := "The proposed workspace edits do not pass the compiler check"
+			if status == .Stale do message = "A workspace edit target is unavailable or changed"
+			if status == .Unsupported do message = "Action plan exceeds the result limit"
+			lpf_action_error(server, request, status, message)
+			return
+		}
+		lpf_action_plan_reply(server, request, documents)
+		return
+	}
+	if len(plans) != 1 || plans[0].file != file || len(plans[0].edits) == 0 {
+		lpf_action_error(server, request, .Internal, "Invalid document action plan")
+		return
+	}
+	proposals, proposed := plans[0].edits, plans[0].result
 	final := proposed
 	repeat_arena: memory.Growing_Arena
 	defer memory.growing_arena_destroy(&repeat_arena)
-	if fix_all && item.action.id == checker.INLINE_ACTION_ID {
+	if query.scope == .Document && item.action.id == checker.INLINE_ACTION_ID {
 		pass := Lpf_Inline_Pass {server = server, request = request, owner = item.owner}
 		// Round text must survive each temporary checked program's arena reset.
 		repeat_arena      = memory.growing_arena_make(os.page_allocator())
@@ -295,14 +316,10 @@ lpf_handle_resolve_action :: proc(server: ^Lpf_Server, request: wire.Msg_Header,
 		lpf_action_error(server, request, .Stale, "The action list has expired")
 		return
 	}
-	changes, changes_fault := memory.make_slice(wire.Edit_Input, len(edits), allocator)
-	if changes_fault != .None {
+	changes, allocated := lpf_action_edits(proposals, allocator)
+	if !allocated {
 		lpf_action_error(server, request, .Internal, "Cannot allocate action edits")
 		return
-	}
-
-	for edit, index in edits {
-		changes[index] = {start = edit.offset, old_len = edit.length, new_text = edit.replacement}
 	}
 
 	if final != proposed {
@@ -310,10 +327,44 @@ lpf_handle_resolve_action :: proc(server: ^Lpf_Server, request: wire.Msg_Header,
 		changes    = changes[:1]
 	}
 
-	documents       := []wire.Action_Document {{doc_id = request.doc_id, base_rev = request.rev, edits = changes}}
+	documents := []wire.Action_Document {{doc_id = request.doc_id, base_rev = request.rev, edits = changes}}
+	lpf_action_plan_reply(server, request, documents)
+}
+
+@(private)
+lpf_action_edits :: proc(proposals: []checker.Action_Edit, allocator: Allocator) -> ([]wire.Edit_Input, bool) {
+	changes, fault := memory.make_slice(wire.Edit_Input, len(proposals), allocator)
+	if fault != .None do return nil, false
+
+	for edit, index in proposals {
+		changes[index] = {start = edit.offset, old_len = edit.length, new_text = edit.replacement}
+	}
+
+	return changes, true
+}
+
+@(private = "file")
+lpf_action_resolution_failed :: proc(server: ^Lpf_Server, request: wire.Msg_Header, problem: actions.Problem) {
+	if problem.id != "" {
+		errors := []wire.Action_Error {{id = problem.id, message = actions.error_message(problem)}}
+		result, encoded := wire.encode_action_result(lpf_action_buffer(server), nil, errors)
+		if encoded {
+			_ = lpf_action_reply(server, request, .Action_Result, result)
+			return
+		}
+	}
+	lpf_action_error(server, request, .Internal, "Cannot resolve the selected action")
+}
+
+@(private = "file")
+lpf_action_plan_reply :: proc(server: ^Lpf_Server, request: wire.Msg_Header, documents: []wire.Action_Document) {
 	result, encoded := wire.encode_action_result(lpf_action_buffer(server), documents, nil)
 	if !encoded {
 		lpf_action_error(server, request, .Unsupported, "Action plan exceeds the result limit")
+		return
+	}
+	if !lpf_workspace_current(server) {
+		lpf_action_error(server, request, .Stale, "The checked workspace changed")
 		return
 	}
 	_ = lpf_action_reply(server, request, .Action_Result, result)

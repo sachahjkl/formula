@@ -79,6 +79,9 @@ A module is a function of its key. The cache keeps modules by key, so a build th
 
 - **Where the cache is.** On modus, the realisations of the recipes: the same mechanism, so formula adds no second store. On a Linux host, one folder for each user, which the build program names (`~/.cache/formula` by default). Two projects share each module that they build from the same key: a hit is exact, so the sharing is safe.
 - **A hit skips the work of the output.** If each output of a workspace hits, the compile reads and hashes the source and does nothing else.
+  The analyzer driver imports the compiler. A warm hit still reads every source byte.
+  Process four consecutive 16-byte blocks per iteration. Keep the same block order
+  and tail so the content key stays identical at every length.
 - **This is not incremental compilation**, which [../infrastructure/compiler_architecture.md](../infrastructure/compiler_architecture.md) refuses. Incremental compilation keeps results of declarations and invalidates them on a change: a fault of the invalidation gives a wrong build. A key names everything that the output depends on, so a hit is exact by construction, and nothing is invalidated.
 
 **The identity of the compiler** is the hash of the bytes of the executable that runs. Two builds of one source can give other code (a fault of the compiler that built it), so a key of the source of the compiler would name two behaviours with one identity.

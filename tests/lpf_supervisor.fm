@@ -1,0 +1,137 @@
+#+build linux, windows
+#module main
+
+#import "base:target"
+#import "std:devenv/lpf/transport"
+#import "std:devenv/lpf/wire"
+#import "std:memory"
+#import "std:os"
+#import "std:temporal"
+#import "std:testing"
+#import "std:text/strconv"
+#import "std:threads"
+
+PROJECT_ROOT :: "/approved project"
+FINGERPRINT :: "b3:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+WAIT_LIMIT :: 10_000_000_000
+
+// The same executable acts as a provider and as a process that outlives that provider.
+provider_fixture :: proc(arguments: []string) -> int {
+	descendant := arguments[1] == "lpf-test-descendant"
+	if !descendant {
+		if len(arguments) != 10 do return 1
+		if arguments[6] != "--project-root" || arguments[7] != PROJECT_ROOT do return 2
+		if arguments[8] != "--approval" || arguments[9] != FINGERPRINT do return 3
+	}
+	if len(arguments) < 6 || arguments[2] != "--descriptor" || arguments[4] != "--size" do return 4
+	descriptor, valid_descriptor := strconv.parse_u64(arguments[3], 10)
+	size, valid_size := strconv.parse_u64(arguments[5], 10)
+	if !valid_descriptor || !valid_size do return 5
+	channel, attached := transport.channel_attach_shm(i32(descriptor), size)
+	if !attached do return 6
+	defer transport.channel_destroy(&channel)
+
+	deadline := os.monotonic_nanoseconds() + 3 * WAIT_LIMIT
+	if descendant {
+		channel.ctrl.provider_pid.store(u32(os.pid()), .Release)
+		channel.ctrl.provider_state.store(u32(wire.Provider_State.Ready), .Release)
+		transport.provider_wake_host(&channel)
+
+		// Stop a leaked fixture after the test deadline.
+		for os.monotonic_nanoseconds() < deadline {
+			if wire.Host_State(channel.ctrl.host_state.load(.Acquire)) == .Dead do return 0
+			threads.sleep(temporal.from_milliseconds(10))
+		}
+
+		return 7
+	}
+
+	command := [6]string {arguments[0], "lpf-test-descendant", "--descriptor", arguments[3], "--size", arguments[5]}
+	child, child_error := os.process_start({
+			command      = command[:],
+			inherit_file = os.File {kind = .Handle, descriptor = i32(descriptor), handle = rawptr(uintptr(descriptor))},
+		})
+	if child_error != .None do return 8
+	defer _ = os.process_close(&child)
+
+	buffer: [64]u8
+
+	for os.monotonic_nanoseconds() < deadline {
+		header, _, pop_error := transport.provider_pop(&channel, buffer[:])
+		if pop_error == .None && header.kind == .Shutdown do return 9
+		_ = transport.provider_wait_readable(&channel, 10)
+	}
+
+	return 10
+}
+
+// A Linux zombie has no executable and cannot run, even if its new parent has not reaped it.
+descendant_is_running :: proc(process_identifier: int, handle: ^os.Process) -> bool {
+	#if target.OS == .Windows {
+		_ = process_identifier
+		_, wait_error := os.process_wait(handle, 0)
+		return wait_error == .Timeout
+	} else {
+		_ = handle
+		allocator        := os.heap_allocator()
+		info, info_error := os.process_info_by_pid(process_identifier, {.Executable_Path}, allocator)
+		defer os.process_info_destroy(info, allocator)
+		return info_error == .None && .Executable_Path in info.fields
+	}
+}
+
+@(test)
+approved_provider_stops_descendants :: proc(test: ^testing.T) {
+	arguments := os.args
+	if len(arguments) > 1 && (arguments[1] == "lpf" || arguments[1] == "lpf-test-descendant") {
+		os.exit(provider_fixture(arguments))
+		return
+	}
+
+	allocator := os.heap_allocator()
+	executable, path_error := os.executable_path(allocator)
+	if !testing.expect(test, path_error == .None, "find the test executable") do return
+	defer memory.free(executable, allocator)
+
+	scenarios := [2]bool {false, true}
+
+	for provider_exits_first in scenarios {
+		supervisor: transport.Supervisor
+		transport.supervisor_init_approved(&supervisor, executable, PROJECT_ROOT, FINGERPRINT)
+		if !testing.expect(test, transport.supervisor_start(&supervisor), "start the approved provider") do return
+		defer transport.supervisor_stop(&supervisor, graceful = false)
+		if !testing.expect(test, transport.supervisor_wait_ready(&supervisor, WAIT_LIMIT / 1_000_000), "receive the descendant's ready signal") do return
+
+		process_identifier := int(supervisor.channel.ctrl.provider_pid.load(.Acquire))
+		handle, open_error := os.process_open(process_identifier)
+		if !testing.expect(test, open_error == .None, "open the descendant process") do return
+		defer _ = os.process_close(&handle)
+		if !testing.expect(test, descendant_is_running(process_identifier, &handle), "the descendant is alive before termination") do return
+
+		if provider_exits_first {
+			posted := transport.host_push(&supervisor.channel, wire.Msg_Header {kind = .Shutdown}, nil)
+			if !testing.expect(test, posted == .None, "tell the provider to exit") do return
+			deadline := os.monotonic_nanoseconds() + WAIT_LIMIT
+
+			for !transport.supervisor_is_crashed(&supervisor) && os.monotonic_nanoseconds() < deadline {
+				_ = transport.host_wait_readable(&supervisor.channel, 10)
+			}
+
+			if !testing.expect(test, transport.supervisor_is_crashed(&supervisor), "detect the provider exit") do return
+			restarted := transport.supervisor_recover(&supervisor, os.monotonic_nanoseconds() / 1_000_000)
+			_ = testing.expect(test, !restarted && supervisor.total_restarts == 0, "do not restart the approved provider")
+		} else {
+			transport.supervisor_stop(&supervisor)
+		}
+		_ = testing.expect(test, supervisor.channel.ctrl == nil, "discard the shared channel")
+		_ = testing.expect(test, !transport.supervisor_start(&supervisor), "consume the grant on stop")
+
+		deadline := os.monotonic_nanoseconds() + WAIT_LIMIT
+
+		for descendant_is_running(process_identifier, &handle) && os.monotonic_nanoseconds() < deadline {
+			threads.sleep(temporal.from_milliseconds(10))
+		}
+
+		_ = testing.expect(test, !descendant_is_running(process_identifier, &handle), "stop the descendant")
+	}
+}

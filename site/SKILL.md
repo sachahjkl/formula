@@ -79,7 +79,7 @@ Subcommands:
 | `formula measure <file> [--trace <file.json>]` | Print compile time per compiler phase; `--trace` writes a Perfetto trace of the phases and of each procedure. |
 | `formula fmt <path...> [--check] [-w]` | Format source files. |
 | `formula find <words...> [--scope std\|project\|all]` | Search names, signatures and comments. |
-| `formula migrate <paths...> [--check\|--apply]` | Preview, check or apply source edits. Repeat `--rule` to select `arrays`, `fields` or `variants`. |
+| `formula migrate <paths...> [--check\|--apply]` | Preview, check or apply source edits. Use `--rule` to select rules or `--list-actions` to list actions for one file. |
 | `formula upgrade` | Install a signed release. |
 | `formula completion bash\|zsh\|fish\|powershell` | Print the completion script of a shell. |
 | `formula report <root> [-o <path>]` | Reduce a program that gives an internal error of the compiler to a small case that gives the same error, and write it. |
@@ -203,6 +203,53 @@ Preview selected fixes with `formula migrate --rule A1004 --rule A1005 src`.
 Use `--rule simplify` for all built-in simplifications, regardless of severity.
 Use `--enabled` instead for fixes enabled by EditorConfig, including silent fixes.
 Add `--check` to fail on pending changes or `--apply` to write the checked changes.
+
+### Use native analysis packs and actions
+
+Declare project packs with `lexicon { analyzers = ["./tools/lint"], }` in `lexicon.lex`.
+Use `--analyzer ./tools/lint` to load a pack for one build, check or migration.
+Use `--no-analyzers` to skip project packs and retain built-in analysis.
+Native pack code runs with your permissions.
+
+Import `formula:checker` and export `pack :: proc() -> checker.Pack`.
+Return `rules: []checker.Rule` for batch diagnostics and `refactors: []checker.Refactor` for selection actions.
+Set the syntax kinds in each owner's `trigger`. Give each owner a unique ID across both collections.
+An analysis rule has a batch check and a severity. A selection refactoring has a `Refactor` action.
+EditorConfig and `-W` control rules only.
+
+Read source, syntax and type facts through the borrowed semantic view.
+Use `checker.report` to attach a replacement or to select registered action IDs for a diagnostic.
+The immediate replacement uses the reserved ID `replace`.
+Use `available` to check applicability without generating edits.
+Use `resolve` to return a document-grouped `Edit_Plan` from validated arguments.
+Set parameter presence to `.Optional`, `.Required` or `.Default`. Only an omitted argument selects a declared default.
+Declare `Occurrence` scope on each action. Add `Document` only for repeatable, parameterless quick fixes in the current document.
+The destination defaults to `.Current`. Declare `.Workspace` to allow edits to other documents in one occurrence.
+See [the analyzer example](https://github.com/sachahjkl/formula/blob/master/examples/analyzer/main.fm).
+
+Run `formula migrate --list-actions sample.fm` to find action IDs and byte ranges.
+Add `--offset BYTE` to list actions at a position. Add `--length BYTES` to select a range.
+Preview a selected occurrence with `--action OWNER:ID --offset BYTE`.
+For parameters, repeat `--argument ID=VALUE` and use choice IDs from the listing.
+An explicit empty value is distinct from an omitted argument.
+Use `--fix-all` instead of a selection for a parameterless quick fix with document scope.
+The migration command accepts actions for one file. Add `--apply` to write the checked result.
+
+### Integrate editor approval for native packs
+
+The default LPF provider keeps built-in analysis available without executing project code.
+It checks open documents and their imports without build programs, project compile-time execution or source `#load` reads.
+Document execution stays disabled even when an approved provider runs native packs.
+
+Inspect with `formula lpf --inspect-project ROOT` before asking for approval.
+Inspection runs no project code. Its JSON lists `root`, `packs`, `inputs`, `compiler` and `fingerprint`.
+Pass the canonical `root` as `--project-root ROOT` and the fingerprint as `--approval FINGERPRINT` with the LPF launch arguments.
+The grant binds the project root, compiler, host and executable inputs. Changes to these inputs require new approval.
+
+On revocation, discard outstanding requests and handles. Stop the whole approved provider process group or Windows Job Object.
+Reopen the documents in the default provider. Obtain a new grant before starting another approved provider.
+Negotiate `CAP_ACTIONS` for action requests. Only an approved provider can also negotiate `CAP_ACTION_WORKSPACE`.
+Use workspace actions only if the editor can check every document revision and commit the edits together.
 
 ### Migrate source files
 
