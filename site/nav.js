@@ -275,7 +275,7 @@
 			updateSelection((selected - 1 + shown.length) % shown.length);
 		} else if (e.key === "Enter" && selected >= 0 && selected < shown.length) {
 			e.preventDefault();
-			window.location.href = root + shown[selected].path;
+			list.children[selected].querySelector("a").click();
 		} else if (e.key === "Escape") {
 			input.value = "";
 			closePanel();
@@ -294,8 +294,9 @@
 	});
 
 	document.addEventListener("click", (e) => {
-		if (!panel.hidden && !panel.contains(e.target) && e.target !== input) closePanel();
-		if (barMenu && barMenu.open && window.innerWidth < 720 && e.target.closest(".tree a")) {
+		const result = e.target.closest("#site-search-list a");
+		if (!panel.hidden && (result || (!panel.contains(e.target) && e.target !== input))) closePanel();
+		if (barMenu && barMenu.open && window.innerWidth < 720 && (result || e.target.closest(".tree a"))) {
 			barMenu.open = false;
 		}
 	});

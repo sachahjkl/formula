@@ -2,6 +2,18 @@
 
 A diagnostic helps the author fix the program: it says where, what, and when it can, what was meant.
 
+## Stable error IDs
+
+A mandatory diagnostic identifies a failed language constraint, independent of its text,
+the offending name and its location. Assign the ID at the reporting site. Related forms
+of one error share an ID. Never derive it from a message, line number or table index.
+Keep IDs after a wording change. Never reuse a retired ID.
+
+Use the existing diagnostic code field throughout the compiler, including workspace
+forwarding, JSON and LPF. Only analyzer rules enter severity selection. An error ID
+does not make a help note an edit. The CLI and site read the same catalogue.
+Each entry names the constraint and gives a corrective action.
+
 ## The form
 
 ```

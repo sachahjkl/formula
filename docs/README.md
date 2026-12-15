@@ -79,6 +79,22 @@ Defaults are tabs, four columns, LF, trimmed line ends and a final newline.
 Protected lines and multiline literals keep their original bytes.
 A nearer file or later matching section overrides individual properties. Use `unset` to restore a default.
 
+## Look up compiler errors
+
+A compiler error ends with a stable ID such as `[FM6008]`. The ID identifies the failed check even when the name or message changes.
+Use the [error catalogue](https://formula.modus.systems/errors/#FM6008) or the installed compiler:
+
+```sh
+formula check --list-errors
+formula check --explain FM6008
+```
+
+For example, `FM6008` means the name is not declared. Check the spelling and the scope of the declaration.
+For `FM8001`, compare the reported type with the expected type.
+
+JSON reports the ID in `rule_id`. LPF reports it in `code`.
+EditorConfig and `-W` cannot disable mandatory errors.
+
 ## Configure analysis rules
 
 Run `formula check --list-rules` to see the IDs, names and defaults.
