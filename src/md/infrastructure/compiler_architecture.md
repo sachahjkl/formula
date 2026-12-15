@@ -210,7 +210,7 @@ A small set, chosen for the code that modus is: many small procedures, records p
 | B | `opt_inline_calls` (3 rounds at most, each followed by phase A with if-conversion), `opt_tail_recursion`, `opt_field_writes` | Inlining, if-conversion, self tail calls and accumulators to loops, one mask for the writes of the fields of a word |
 | C | `opt_insert_loop_preheaders`, `opt_alias_analyze`, `opt_loads_forward`, `opt_values_number`, `opt_invariants_hoist`, `opt_bounds_eliminate`, `opt_ivs_strength_reduce`, `opt_rotations_fold`, `opt_addresses_fold` | Redundant loads, value numbering on the dominator tree, loop-invariant motion, bounds checks that loops and dominators prove, induction variables, rotations, address forms |
 | D | `loops_vectorize`, `values_pair`, `opt_loops_unroll`, `opt_operations_fuse` | Vector loops, pairs of f64 lanes, unrolling of small inner loops, the fused multiply-add and the and-not where the machine has them (`Machine.operations`: `--cpu=x86-64-v3` on amd64) |
-| E | `opt_dead_remove`, `ir_resolve_operands`, `opt_slot_stores_sink` after inlining, `ir_compact`, `opt_compares_sink` | Dead values out, the stores of each argument at its call, dense arrays for the allocator, each comparison next to the select that reads it |
+| E | `opt_dead_remove` after a rewrite, `opt_slot_stores_sink` after inlining, `ir_compact`, `opt_compares_sink` | Live inputs resolved, dead values removed, the stores of each argument at its call, dense arrays for the allocator, each comparison next to the select that reads it |
 
 `opt_fold_and_cfg` runs rounds of folding, cleanup of the control flow (jump threading, merging of blocks), if-conversion when allowed, and removal of dead values, until a round changes nothing.
 

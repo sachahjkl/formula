@@ -418,6 +418,9 @@ compile_to_wasm ─▶ wasm_compile_function             (step 6)
 
 ## Decisions
 
+- When dead code elimination follows folding, resolve replacements while marking live inputs. The sweep already removes discarded instructions. No later pass needs the operands of dead values. If scratch allocation fails, resolve the whole function before continuing without elimination.
+- Folding ends with a complete sweep. Only repeat it after a later rewrite. Vectorization and pairing create values on every successful rewrite, so their existing value epoch distinguishes a rewrite from a failed match.
+
 For signed division by two, an arithmetic shift alone rounds negative odd numbers down.
 If the dividend is a product of two integers that differ by an odd constant, one factor is even.
 The low bit stays zero even when the product wraps. The shift then gives the exact quotient.
