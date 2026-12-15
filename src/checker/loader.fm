@@ -18,6 +18,7 @@ CHUNKED_LEX_MIN_BYTES :: 131072
 CHUNKED_LEX_TARGET_BYTES :: 65536
 CHUNK_NODE_SLACK :: u32(128)
 CHUNK_NODE_ALIGN :: 64
+CHUNK_MIN_PREPARED_PROCEDURES :: 32
 LOAD_WORKER_MIN_REMAINING :: 1 * MIB
 LOAD_WAVE_INITIAL_CAP :: 64
 LOAD_PARALLEL_MIN_TASKS :: 4
@@ -296,6 +297,7 @@ Chunk_Worker_State :: struct {
 	is_first:   bool,
 	parse_res:  parser.Chunk_Parse_Result,
 	parse_ok:   bool,
+	prepared_procedures: []Prepared_Procedure,
 	all_nodes:  []parser.Ast_Node,
 	node_base:  u32,
 	node_limit: u32,
@@ -319,6 +321,41 @@ chunk_parse_worker_run :: proc(w: ^Chunk_Worker_State) {
 		_ = memory.bytes_copy(dst_bytes, src_bytes)
 	}
 	w.parse_res, w.parse_ok = parser.parse_token_range_direct(w.source, w.all_tokens, w.tok_start, w.tok_end, w.all_nodes, w.node_base, w.node_limit, w.is_first, memory.arena_allocator(&w.arena))
+	if w.parse_ok do w.prepared_procedures = chunk_prepare_procedures(w)
+}
+
+@(private = "file")
+chunk_prepare_procedures :: proc(w: ^Chunk_Worker_State) -> []Prepared_Procedure #no_bounds_check {
+	head  := w.parse_res.decl_head
+	count := 0
+
+	for declaration := head; declaration != parser.NO_NODE; declaration = w.all_nodes[declaration].next {
+		node := &w.all_nodes[declaration]
+		if node.kind != .Decl_Proc || node.flags != 0 || node.notes != parser.NO_NODE || node.attribute_metadata != parser.NO_NODE do return nil
+		count += 1
+	}
+
+	if count < CHUNK_MIN_PREPARED_PROCEDURES do return nil
+	records, ok := memory.arena_allocate_slice_uninitialized(&w.arena, Prepared_Procedure, count)
+	if !ok do return nil
+	declaration := head
+
+	for i in 0..<count {
+		node := &w.all_nodes[declaration]
+		name := w.all_tokens[node.token]
+		records[i] = Prepared_Procedure {
+			.declaration,
+			token       = node.token,
+			name_start  = name.start,
+			name_length = name.length,
+			name_hash   = symbol_name_hash(w.source[name.start:name.start + name.length]),
+			span_start  = node.span_start,
+			span_end    = node.span_end,
+		}
+		declaration = node.next
+	}
+
+	return records
 }
 
 chunk_parse_worker_entry :: proc "contextless" (raw: rawptr) {
@@ -432,7 +469,7 @@ find_top_level_chunks_parallel :: proc(source: string, max_chunks: int, out_boun
 	return cuts
 }
 
-load_large_file_parallel :: proc(program: ^Program, src: string) -> (ast: parser.Ast, ok: bool, fallback: bool) {
+load_large_file_parallel :: proc(program: ^Program, src: string, prepared: ^[][]Prepared_Procedure) -> (ast: parser.Ast, ok: bool, fallback: bool) {
 	max_chunks := int(program.thread_count)
 	if max_chunks > int(MAX_COMPILER_THREADS) do max_chunks = int(MAX_COMPILER_THREADS)
 	if max_chunks < 2 || len(src) < CHUNKED_LEX_MIN_BYTES do return parser.Ast {}, false, true
@@ -603,8 +640,10 @@ load_large_file_parallel :: proc(program: ^Program, src: string) -> (ast: parser
 
 	has_any_imports := false
 	analysis_allows := parser.NO_NODE
+	prepared_count  := 0
 
 	for ci in 0..<chunk_count {
+		if len(workers[ci].prepared_procedures) != 0 do prepared_count += 1
 		if workers[ci].parse_res.ast.has_imports do has_any_imports = true
 		head := workers[ci].parse_res.ast.analysis_allows
 		if head == parser.NO_NODE do continue
@@ -614,6 +653,21 @@ load_large_file_parallel :: proc(program: ^Program, src: string) -> (ast: parser
 
 		all_nodes[tail].next = analysis_allows
 		analysis_allows      = head
+	}
+
+	if prepared_count > 0 {
+		if chunks, allocated := memory.arena_allocate_slice_uninitialized(program.arena, []Prepared_Procedure, prepared_count); allocated {
+			index := 0
+
+			for ci in 0..<chunk_count {
+				records := workers[ci].prepared_procedures
+				if len(records) == 0 do continue
+				chunks[index] = records
+				index        += 1
+			}
+
+			prepared^ = chunks
+		}
 	}
 
 	t_parse1 := program.timing_clock() if program.timing_clock != nil else 0
@@ -819,10 +873,11 @@ load_single_file :: proc(program: ^Program, path: string, module_index: Module_I
 
 load_read_source :: proc(program: ^Program, path: string, resolved_path: string, module_index: Module_Id, source: string, lines: build_tags.Lines) -> bool {
 	ast: parser.Ast
+	prepared_procedures: [][]Prepared_Procedure
 	parse_ok: bool
 	fallback := true
 	if program.thread_count >= 2 && len(source) >= CHUNKED_LEX_MIN_BYTES {
-		ast, parse_ok, fallback = load_large_file_parallel(program, source)
+		ast, parse_ok, fallback = load_large_file_parallel(program, source, &prepared_procedures)
 	}
 	if fallback {
 		lex_start      := program.timing_clock() if program.timing_clock != nil else 0
@@ -843,6 +898,7 @@ load_read_source :: proc(program: ^Program, path: string, resolved_path: string,
 			.module_index,
 			file_private = extract_file_private(source),
 			.ast,
+			.prepared_procedures,
 		}, lines, parse_ok)
 }
 
