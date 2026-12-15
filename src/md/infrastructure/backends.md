@@ -22,6 +22,10 @@ Measured on the merge of the fallback branches (`fb-merge`, 2026-12-09):
 
 ## Decisions
 
+- Both call layouts stage stack aggregates after scalar arguments. Share small copies with ordinary copies when SIMD is enabled.
+  Keep scalar reads for local slots. A wide load after separate field stores increased blocked store forwarding by 29% during self-compilation.
+  Use the reserved XMM scratch register and never read beyond the argument.
+
 - A constant right shift can select the high byte, word or double word of an integer load. On little-endian amd64, load that part directly at the original instruction. Require a single use, adjacency, matching widths and an ordinary nonvolatile load. The shift selects sign or zero extension. Keep the original operation when a different fold already owns either value.
 
 - A spill store leaves its value in the scratch register. Reuse it only at the recorded code offset in the same block. Emitting any bytes ends that proof, except for an integer operation that reads two frame slots and writes only its allocated register. This avoids a store-to-load dependency on a path of arithmetic operations.
