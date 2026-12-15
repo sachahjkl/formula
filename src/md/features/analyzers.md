@@ -175,6 +175,12 @@ a read-only semantic view. Return values and snapshot-local IDs. Do not expose
 separate from queries. Derive queries from actual consumers, including the built-in
 borrow checks. Do not copy the program per callback. Native code still needs trust.
 
+The compiler can run its own read-only callbacks on different files in parallel.
+Build shared indexes first. Keep scratch storage and reports local to each worker.
+Join the reports in source file order before applying exceptions and sorting.
+Preserve callback order within a file. A pack from a project has no concurrency
+contract, so a command with project rules keeps the serial path.
+
 ## Repetition and destinations
 
 `kind` describes the user's choice. A diagnostic can offer a quick fix or a

@@ -1,7 +1,7 @@
 #module checker
 
-// The warnings of the checker (src/md/features/diagnostics.md, "Warnings"): one pass after the check of the bodies, on
-// the main thread. The check marks what a rule can warn about (a body with a statement after `return`, a variable that
+// The warnings of the checker (src/md/features/diagnostics.md, "Warnings"): one pass after the check of the bodies.
+// The check marks what a rule can warn about (a body with a statement after `return`, a variable that
 // an expression reads, an import that a name reads), so the pass reads the marks and walks a body only when a mark
 // asks. It sorts the warnings by their place in the source, so their order is the same for any count of threads.
 
@@ -11,6 +11,7 @@
 #import "std:os"
 #import "std:slice"
 #import "std:strings"
+#import "std:threads"
 #import "std:lang/lexer"
 #import "std:lang/parser"
 #import "../trace"
@@ -103,6 +104,84 @@ prepare_analysis :: proc(p: ^Program) -> bool {
 	return true
 }
 
+@(private = "file")
+File_Analysis :: struct {
+	items:         []Found_Diagnostic,
+	callbacks_ran: bool,
+}
+
+@(private = "file")
+Analysis_Worker :: struct {
+	program:   ^Program,
+	files:     []File_Analysis,
+	next_file: ^Atomic(u32),
+	allocator: Allocator,
+}
+
+@(private = "file")
+analysis_worker :: proc "contextless" (signal: ^threads.Task_Cancellation, data: rawptr) -> int {
+	push_context () {
+		worker  := (^Analysis_Worker)(data)
+		scratch := memory.growing_arena_make(os.page_allocator())
+		defer memory.growing_arena_destroy(&scratch)
+
+		for !threads.task_cancelled(signal) {
+			index := worker.next_file.add(1, .Relaxed)
+			if int(index) >= len(worker.files) do break
+			file_index := File_Id(index)
+			program    := worker.program
+			policy     := program.files[index].analysis
+			if policy == nil || !file_gets_warnings(program, file_index) do continue
+			found         := Found_Diagnostics {.program, items = {allocator = worker.allocator}}
+			callbacks_ran := analyze_rules(&found, file_index, policy, memory.growing_arena_allocator(&scratch))
+			worker.files[index] = {items = found.items.data[:found.items.count], .callbacks_ran}
+			memory.growing_arena_clear(&scratch)
+		}
+	}
+
+	return 0
+}
+
+// Only the command that assembled a built-in-only registry enables this path.
+@(private = "file")
+analyze_files_parallel :: proc(found: ^Found_Diagnostics, scratch: ^memory.Growing_Arena) -> []File_Analysis {
+	program := found.program
+	if !program.parallel_builtin_analysis || program.thread_count < 2 do return nil
+	file_count := 0
+	node_count := 0
+
+	for index in 0..<int(program.file_count) {
+		file := &program.files[index]
+		if file.analysis == nil || !file_gets_warnings(program, File_Id(index)) do continue
+		file_count += 1
+		node_count += int(file.ast.node_count)
+	}
+
+	// Keep thread startup out of small checks and files with large dependency trees.
+	if file_count < 4 || node_count < 8192 do return nil
+	worker_count     := min(file_count, int(min(program.thread_count, MAX_COMPILER_THREADS)))
+	files, allocated := memory.growing_arena_allocate_slice(scratch, File_Analysis, int(program.file_count))
+	if !allocated do return nil
+	next_file: Atomic(u32)
+	workers: [MAX_COMPILER_THREADS]Analysis_Worker
+	tasks: [MAX_COMPILER_THREADS]threads.Task
+
+	for index in 0..<worker_count {
+		arena, ready := program_worker_arena(program, index)
+		if !ready do return nil
+		workers[index] = {.program, .files, next_file = &next_file, allocator = memory.arena_allocator(arena)}
+		tasks[index]   = {entry = analysis_worker, data = rawptr(&workers[index])}
+	}
+
+	if !threads.task_group_run(tasks[:worker_count]) do return nil
+	count := found.items.count
+
+	for file in files do count += len(file.items)
+
+	if collections.array_reserve(&found.items, count) != .None do return nil
+	return files
+}
+
 // Gives the warnings of the code of the user, after the check of the bodies.
 check_warnings :: proc(p: ^Program) {
 	if p.analysis_disabled || p.parallel_mode || p.in_codegen || p.suppress_errors do return
@@ -120,14 +199,23 @@ check_warnings :: proc(p: ^Program) {
 		defer memory.growing_arena_destroy(&scratch)
 		quality_index_private_procedures(p, memory.growing_arena_allocator(&scratch))
 		memory.growing_arena_clear(&scratch)
+		parallel_files := analyze_files_parallel(&found, &scratch)
+		if len(parallel_files) == 0 do memory.growing_arena_clear(&scratch)
 
 		for index in 0..<int(p.file_count) {
 			file_index := File_Id(index)
 			file       := &p.files[index]
 			if !file_gets_warnings(p, file_index) || file.analysis == nil do continue
-			callbacks_ran := analyze_rules(&found, file_index, file.analysis, memory.growing_arena_allocator(&scratch))
+			callbacks_ran: bool
+			if len(parallel_files) != 0 {
+				result := parallel_files[index]
+				_       = collections.append_slice(&found.items, result.items)
+				callbacks_ran = result.callbacks_ran
+			} else {
+				callbacks_ran = analyze_rules(&found, file_index, file.analysis, memory.growing_arena_allocator(&scratch))
+				memory.growing_arena_clear(&scratch)
+			}
 			if unused_allow_rule >= 0 do mark_unused_analysis_allows(file, unused_allow_rule, callbacks_ran)
-			memory.growing_arena_clear(&scratch)
 		}
 	}
 
