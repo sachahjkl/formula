@@ -67,6 +67,8 @@ node, token and type tables in the process. Do not copy the tree across LPF.
 Resolve policy by file. Exclude dependencies and skip disabled rules before building any
 index of syntax. Dispatch in batches, never through an indirect call per node. A callback
 must treat all borrowed data as read-only. Scratch storage dies after the file.
+Most calls contain no slice argument. For A1004, inspect argument syntax before
+querying overloads and parameter types. Include named arguments in this filter.
 Only a typed match needs the closing token of a group. Reuse the parser's group scan
 on that span. A complete table of edit slots belongs to migration, where edits interact.
 Keep findings in source order. Copy their messages and edits into program storage.
