@@ -195,6 +195,7 @@ Groups override EditorConfig. Individual switches override groups. The last choi
 | A1012 | Omit an explicit zero initializer | none |
 | A1013 | Use a compound assignment | none |
 | A1014 | Remove `else` after an unconditional return | none |
+| A1015 | Remove a neutral boolean operand | none |
 | A2001 | Self-assignment | none |
 | A2002 | Identical branches | none |
 | A2003 | Repeated condition | none |
@@ -202,6 +203,10 @@ Groups override EditorConfig. Individual switches override groups. The last choi
 | A2005 | Local declaration hides an outer binding | none |
 | A2006 | Unused parameter | none |
 | A2007 | Unused private procedure | none |
+| A2008 | Copy of a slice onto itself | none |
+| A2009 | Early exit that skips cleanup | none |
+| A2010 | Public procedure name outside snake case | none |
+| A2011 | Unused analyzer exception | none |
 | A3001 | `prefer-or-return` | none |
 | A3002 | `prefer-or-else` | none |
 | A3003 | `prefer-or-break` | none |

@@ -33,12 +33,12 @@ flowchart TD
 
 ## Selection and fixes
 
-Expose each typed simplification once. A1001–A1014 report a byte range and a replacement.
+Expose each typed simplification once. A1001–A1015 report a byte range and a replacement.
 The editor offers one edit. Migration selects rule IDs or the effective policy, batches
 non-overlapping edits, then checks the result in memory. An enclosing edit takes precedence.
 Recheck nested matches on the next pass. Reject an unstable result before writing.
 Obsolete syntax still needs a token pass before the checker can build a typed tree.
-A2001–A2007 report suspicious code. Do not silently remove side effects.
+A2001–A2011 report suspicious code. Do not silently remove side effects.
 
 A silent rule supplies editor fixes without CLI output. Suggestions reach the editor and
 the CLI. Neither counts as a warning or an error. Store only builds without diagnostics
@@ -220,6 +220,22 @@ Require one analyzer ID and a nonempty reason. Apply the exception to findings
 inside that declaration only, before promotion, action listing or migration.
 Do not exempt other declarations, selection refactorings, groups or mandatory errors.
 Treat the note as compiler metadata, not a reflected application value.
+
+## Additional quality checks
+
+Keep these rules opt-in for other projects. The compiler and its tools enforce them.
+A1015 simplifies boolean identities only when the replacement keeps the type,
+precedence, evaluation and comments. A2008 reports a copy from a local slice to
+itself only for the built-in operation. A2009 reports an exit that skips a matching
+release of a local resource. Use checked standard library identities, not spelling.
+Exclude ownership transfers and paths with deferred cleanup. A2010 checks public
+procedure names for snake case. Exclude foreign names, exports and type declarations.
+Keep these three checks diagnostic-only: changing ownership or an API requires review.
+
+A2011 reports an unused exception only after the named rule actually ran. A disabled
+or unavailable analyzer supplies no evidence. Do not infer use from source text.
+Use the findings before filtering. Keep the diagnostic out of forced migration.
+Never suppress a mandatory error or exempt an entire group.
 
 ## Shared edit checks
 
