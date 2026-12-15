@@ -114,6 +114,8 @@ initializers separate and respect the alignment of each reference.
   - Propagate indirect context calls even without a context read. Only procedures that read context need the final ABI and purity checks.
 - **Demand checking starts with the roots in symbol order.** Follow context defaults first. If these and the roots reach every checkable body, token and reference scans cannot discover another one. Still check symbols created by the wave.
 - **Remember empty note lists.** A signature worker already reads the procedure and its parameters. If neither has notes, the join can mark the symbol complete without fetching its declaration again. Keep evaluation of actual notes in symbol order.
+- **Skip procedures in declaration-only checks.** Reuse the plain procedure range after inserts and conditional declarations expand. Neither group membership nor constant initializers need those symbols. The value check can skip them only while no procedure has default parameters.
+  - Keep all context call edges. Only the final diagnostic scan skips plain procedures: they are not pure and the default Formula convention carries context. An explicit ABI is never plain.
 - **Carry signature attributes into the join.** The worker reads the calling convention and purity from the declaration symbol. The join can use the same values without fetching the last cache line of that symbol. Pending indices fit in 16 bits because each worker owns a bounded list.
   - A single return needs a type ID. Multiple returns need the tuple size instead. Share their slot so two results fit in 64 bytes.
 - **Pass 4 checks the bodies on workers** ("The parallel check of bodies").
