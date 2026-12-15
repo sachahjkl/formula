@@ -99,6 +99,7 @@ initializers separate and respect the alignment of each reference.
 - **Prepare declaration names while the syntax is hot.** File workers and chunk workers use the same procedure to collect ordinary procedure indexes, name spans and hashes in source order. Registration reads these dense records instead of chasing a linked list across the entire syntax tree. The ordinary registration code still owns symbol IDs, duplicate checks and all diagnostics. If storage is unavailable, the original chain remains authoritative.
 - **Large file reads use full pages.** On Linux, request huge pages only for the aligned interior of the read buffer. Adjacent arena allocations keep their own policy.
 - **Prepared names use the reserved module table.** A batch that fits at the current load factor can fill vacant home slots directly. Collisions still use the ordinary duplicate checks.
+- **Use one load limit for module indexes.** Reserve two slots per estimated symbol. Apply the same limit to individual and grouped insertions so the first generated symbol does not force an early rebuild.
 - **A name hash belongs to its index.** Keep it in the module hash slot, not in every symbol. When the index grows, hash names in declaration order to preserve lookup order.
 - **Keep external names off ordinary symbols.** Foreign declarations and explicit link names own a link record. Other symbols use their declared name without allocating a record.
   - A constant can hold text or the high word of a wide integer, never both. Only read the high word for wide integers.
