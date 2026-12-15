@@ -1,0 +1,115 @@
+#module codegen
+
+#import "std:threads"
+#import "std:lang/parser"
+#import "../backend"
+#import "../checker"
+
+DCE_BATCH_MIN :: 128
+DCE_BATCH_MAX :: 512
+DCE_BATCH_MIN_WORK :: 8_192
+DCE_MARK_LIMIT :: 128
+DCE_PENDING_LIMIT :: 512
+
+dce_batch_has_work :: proc(program: ^checker.Program, symbols: []u32) -> bool {
+	work := u32(0)
+
+	for id in symbols {
+		symbol := &program.symbols[id]
+		if symbol.kind != .Proc || !symbol.checked do continue
+		work += backend.estimate_proc_work(program, id)
+		if work >= DCE_BATCH_MIN_WORK do return true
+	}
+
+	return false
+}
+
+// A symbol to enqueue, or a selector that marks its import on the main thread.
+Dce_Mark :: struct {
+	symbol: u32,
+	file:   checker.File_Id,
+	node:   u32,
+}
+
+Dce_Result :: struct {
+	marks:        [DCE_MARK_LIMIT]Dce_Mark,
+	count:        int,
+	retry_serial: bool,
+}
+
+dce_record :: proc(result: ^Dce_Result, mark: Dce_Mark) {
+	if result.count == len(result.marks) {
+		result.retry_serial = true
+		return
+	}
+	result.marks[result.count] = mark
+	result.count += 1
+}
+
+Dce_Batch :: struct {
+	// Workers only read the program, marks and queue prefix. Each claimed result belongs to one worker until the join.
+	program:   ^checker.Program,
+	reachable: []bool,
+	symbols:   []u32,
+	results:   []Dce_Result,
+	next:      Atomic(u32),
+}
+
+dce_batch_body :: proc(batch: ^Dce_Batch, index: u32) {
+	program     := batch.program
+	result      := &batch.results[index]
+	result.count = 0
+	result.retry_serial = false
+	symbol := &program.symbols[batch.symbols[index]]
+	if symbol.kind != .Proc {
+		result.retry_serial = true
+		return
+	}
+	if !symbol.checked do return
+	signature := &program.types[symbol.type_id]
+
+	for field_index in 0..<signature.field_count {
+		field := &program.fields[signature.first_field + field_index]
+		if .Has_Default in field.flags && field.default_node != parser.NO_NODE {
+			result.retry_serial = true
+			return
+		}
+	}
+
+	dce_walk_body(program, batch.reachable, nil, nil, symbol, result)
+}
+
+dce_batch_worker :: proc "contextless" (signal: ^threads.Task_Cancellation, data: rawptr) -> int {
+	push_context () {
+		batch := (^Dce_Batch)(data)
+
+		for !threads.task_cancelled(signal) {
+			start := batch.next.add(4, .Relaxed)
+			if start >= u32(len(batch.symbols)) do break
+
+			for index in start..<min(start + 4, u32(len(batch.symbols))) do dce_batch_body(batch, index)
+		}
+	}
+	return 0
+}
+
+dce_batch_run :: proc(program: ^checker.Program, reachable: []bool, symbols: []u32, results: []Dce_Result) -> bool {
+	batch := Dce_Batch {.program, .reachable, .symbols, .results}
+	tasks: [checker.MAX_COMPILER_THREADS]threads.Task
+	count := min(len(tasks), min(int(program.thread_count), len(symbols) / 32))
+
+	for index in 0..<count do tasks[index] = { entry = dce_batch_worker, data = rawptr(&batch) }
+
+	return threads.task_group_run(tasks[:count])
+}
+
+dce_batch_commit :: proc(program: ^checker.Program, reachable: []bool, queue: []u32, tail: ^u32, result: ^Dce_Result) {
+	for mark in result.marks[:result.count] {
+		if mark.node == parser.NO_NODE {
+			if !reachable[mark.symbol] do dce_enqueue(reachable, queue, tail, mark.symbol)
+		} else {
+			symbol := dce_selector_symbol(program, mark.file, mark.node)
+			if symbol < checker.COMPTIME_SYMBOL_BASE do dce_mark_sym(program, reachable, queue, tail, symbol)
+		}
+	}
+}

@@ -430,6 +430,18 @@ The unit, the workspace, the wave, the windows of modification, a run of the int
 - **A value of `#run` has no nesting limit** (decided on 2026-12-11, sub-step 2 of [one_ir.md](one_ir.md)): results commit iteratively into flat `Program.constant_objects` (bytes, alignment, and relocations), and reachability, `.rodata`/`.data` emission, WASM emission, and IR lowering read them iteratively with zero recursion. Chains of 30,000 records (`tests/run_deep_values.fm`) and cyclic pointer graphs (`tests/run_pointers_and_cycles.fm`) compile cleanly, and `COMPTIME_VALUE_NEST_LIMIT` and the `interpreter_frames` check are removed.
 - **A procedure reserves 4 GiB of address space for its work** (`SSA_ARENA_SIZE`, `os.arena_reserve`): a page gets memory when it is first touched, so the reservation is the worst case of one procedure and costs nothing. A debug build needs about 500 bytes for each term of an expression: 256 MiB refused a chain of 600,000 terms.
 
+## Parallel reachability
+
+Reachability takes a bounded prefix of the pending FIFO queue. The workers read the checked trees
+and record ordered marks for each body. The main thread commits marks and import use in FIFO order. If a body needs
+constant evaluation that can change the program, the main thread runs the original walk. Any serial walk that calls
+such an evaluator invalidates the remaining results of its batch. An overflow takes the serial path too. The main
+thread keeps later results if the serial walk did not call an evaluator that can change the program. It walks the
+discarded suffix in series to bound the number of worker launches when many bodies need constant evaluation.
+If two batches lose at least three quarters of their results, the rest of the traversal runs in series.
+The main thread skips a batch whose estimated tree size does not pay for worker startup. Global and constant
+initializers, parameter defaults, literal divisor evaluation and constant relocations stay on the main thread.
+
 ## The parallel check of bodies
 
 - **A wave** (`run_pass4_parallel_wave`, `checker/pass4.fm`) checks a list of bodies on the workers, the largest first. A worker writes its locals, its context calls and its pending types to its own ranges.
