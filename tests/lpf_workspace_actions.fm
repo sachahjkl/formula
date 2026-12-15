@@ -68,6 +68,8 @@ pack :: proc() -> checker.Pack { return {refactors = refactors[:]} }
 Workspace_Test_Host :: struct {
 	channel:  ^transport.Channel,
 	request:  u64,
+	document: u32,
+	revision: u64,
 	transmit: [4096]u8,
 	receive:  [32768]u8,
 }
@@ -79,7 +81,11 @@ receive_reply :: proc(host: ^Workspace_Test_Host, kind: wire.Msg_Kind) -> ([]u8,
 		header, payload, fault := transport.host_pop(host.channel, host.receive[:])
 		if fault == .None {
 			if header.req_id != host.request && header.kind == .Diagnostics do continue
-			return payload, header.req_id == host.request && header.kind == kind
+			matches := header.req_id == host.request && header.kind == kind
+			if kind != .Hello_Ack {
+				matches = matches && header.doc_id == host.document && header.rev == host.revision && header.flags == wire.FLAG_FINAL
+			}
+			return payload, matches
 		}
 		if fault != .Empty do return nil, false
 		state := wire.Provider_State(host.channel.ctrl.provider_state.load(.Acquire))
@@ -96,24 +102,24 @@ negotiate :: proc(host: ^Workspace_Test_Host, root: string, offered: u32) -> (u3
 	if !encoded || transport.host_push(host.channel, { kind = .Hello, req_id = host.request }, payload) != .None do return 0, false
 	reply, received := receive_reply(host, .Hello_Ack)
 	ack, decoded    := wire.decode_hello_ack(reply)
-	return ack.caps & ACTION_CAPS, received && decoded
+	return ack.caps & TARGET_CAPS, received && decoded
 }
 
 send_query :: proc(host: ^Workspace_Test_Host, kind: wire.Msg_Kind, payload: []u8) -> bool {
 	host.request += 1
 	slot         := wire.Query_Slot.Actions if kind == .Query_Actions else wire.Query_Slot.Resolve_Action
 	wire.query_publish(host.channel.ctrl, slot, host.request)
-	header := wire.Msg_Header {kind = kind, req_id = host.request, doc_id = MAIN_DOCUMENT, rev = MAIN_REVISION}
+	header := wire.Msg_Header {kind = kind, req_id = host.request, doc_id = host.document, rev = host.revision}
 	return transport.host_push(host.channel, header, payload) == .None
 }
 
-query_actions :: proc(host: ^Workspace_Test_Host) -> (wire.Decoded_Actions, bool) {
-	start := u32(strings.index_string(MAIN_SOURCE, "OLD"))
-	payload, encoded := wire.encode_query_actions(host.transmit[:], start, 3)
+query_actions :: proc(host: ^Workspace_Test_Host, start := u32(strings.index_string(MAIN_SOURCE, "OLD")),
+		length := u32(3), caps := u32(0)) -> (wire.Decoded_Actions, bool) {
+	payload, encoded := wire.encode_query_actions(host.transmit[:], start, length)
 	if !encoded || !send_query(host, .Query_Actions, payload) do return {}, false
 	reply, received := receive_reply(host, .Actions_Result)
 	if !received do return {}, false
-	return wire.decode_actions_result(reply)
+	return wire.decode_actions_result(reply, caps)
 }
 
 resolve_action :: proc(host: ^Workspace_Test_Host, action: wire.Action_Item, arguments: []actions.Argument = nil, scope: actions.Action_Scope = .Occurrence) -> bool {
@@ -166,7 +172,7 @@ workspace_action_checks_and_binds_unsaved_imports :: proc(test: ^testing.T) {
 	defer transport.supervisor_stop(&supervisor, graceful = true)
 	if !testing.expect(test, transport.supervisor_wait_ready(&supervisor, 30000), "The workspace pack provider is ready") do return
 	channel := &supervisor.channel
-	host    := Workspace_Test_Host {channel = channel}
+	host    := Workspace_Test_Host {channel = channel, document = MAIN_DOCUMENT, revision = MAIN_REVISION}
 
 	caps, negotiated := negotiate(&host, root, wire.CAP_ACTION_WORKSPACE)
 	if !testing.expect(test, negotiated && caps == 0, "Workspace alone enables no actions") do return
@@ -237,4 +243,240 @@ workspace_action_checks_and_binds_unsaved_imports :: proc(test: ^testing.T) {
 	action, bound = wire.action_at(list, 0)
 	if !testing.expect(test, listed && bound && resolve_action(&host, action) && expect_error(&host, .Stale),
 		"Reject a target present on disk but closed in the editor") do return
+}
+
+RENAME_MAIN_DISK :: `#module main
+#import "./dependency"
+main :: proc() -> int { return dependency.call() }
+`
+RENAME_MAIN_OPEN :: `#module main
+#import "./dependency"
+
+main :: proc() -> int {
+	// Keep calculate in this comment.
+	_ = "calculate"
+	calculate := 2
+	return calculate + dependency.calculate() + dependency.call()
+}
+`
+RENAME_DECLARATION :: `#module dependency
+calculate :: proc() -> int { return 1 }
+`
+RENAME_REFERENCE :: `#module dependency
+call :: proc() -> int { return calculate() }
+other :: proc(calculate: int) -> int { return calculate }
+`
+RENAME_REFERENCE_CHANGED :: `#module dependency
+call :: proc() -> int { return calculate() + calculate() }
+other :: proc(calculate: int) -> int { return calculate }
+`
+RENAME_DECLARATION_ID :: #run wire.doc_id_make(2, 1)
+RENAME_REFERENCE_ID :: #run wire.doc_id_make(3, 1)
+RENAME_DECLARATION_REVISION :: u64(13)
+RENAME_REFERENCE_REVISION :: u64(19)
+TARGET_CAPS :: ACTION_CAPS | wire.CAP_ACTION_TARGETS
+
+rename_action :: proc(test: ^testing.T, host: ^Workspace_Test_Host, offset: u32) -> (wire.Action_Item, bool) {
+	list, listed := query_actions(host, offset, u32(len("calculate")), TARGET_CAPS)
+	if !testing.expect(test, listed, "List actions for the selected symbol") do return {}, false
+
+	for index in 0..<list.action_count {
+		item, valid := wire.action_at(list, index)
+		if !valid || !item.requires_targets do continue
+		param, decoded := wire.action_parameter(list, item.first_parameter, nil)
+		schema_ok := item.kind == .Refactor && item.scopes == {.Occurrence} && item.parameter_count == 1 &&
+			decoded && param.id == "name" && param.kind == .Identifier && param.presence == .Required
+		return item, testing.expect(test, schema_ok, "Rename requires target discovery and one identifier field named name")
+	}
+
+	return {}, testing.expect(test, false, "Find the targeted rename action")
+}
+
+send_rename_discovery :: proc(host: ^Workspace_Test_Host, action: wire.Action_Item, arguments: []actions.Argument) -> bool {
+	payload, encoded := wire.encode_discover_action_targets(host.transmit[:], MAIN_DOCUMENT, MAIN_REVISION,
+		action.handle, action.owner, action.id, .Occurrence, arguments)
+	return encoded && send_query(host, .Discover_Action_Targets, payload)
+}
+
+Rename_Target :: struct {
+	path:    string,
+	binding: wire.Action_Target_Document,
+}
+
+discover_rename :: proc(test: ^testing.T, host: ^Workspace_Test_Host, offset: u32, expected: []Rename_Target,
+		bindings: []wire.Action_Target_Document) -> (u64, bool) {
+	action, found := rename_action(test, host, offset)
+	if !found do return 0, false
+	arguments := []actions.Argument {{id = "name", value = "compute"}}
+	if !testing.expect(test, send_rename_discovery(host, action, arguments), "Send discovery with main.fm as entry") do return 0, false
+	reply, received := receive_reply(host, .Action_Targets_Result)
+	targets, decoded := wire.decode_action_targets_result(reply)
+	problem, failed  := wire.decode_error(reply)
+	if !testing.expectf(test, received && decoded && targets.target_count == len(expected),
+		"Discover exactly the secondary edit destinations (error reply: {}, {})", failed, problem) do return 0, false
+	for index in 0..<targets.target_count {
+		path, present := wire.action_target(targets, index)
+		known := false
+		for target in expected {
+			if present && path == target.path {
+				bindings[index] = target.binding
+				known = true
+				break
+			}
+		}
+		if !testing.expectf(test, known, "Unexpected discovery target: {}", path) do return 0, false
+	}
+	return host.request, true
+}
+
+resolve_rename :: proc(host: ^Workspace_Test_Host, discovery: u64, bindings: []wire.Action_Target_Document) -> bool {
+	payload, encoded := wire.encode_resolve_targeted_action(host.transmit[:], discovery, bindings)
+	return encoded && send_query(host, .Resolve_Targeted_Action, payload)
+}
+
+expect_rename :: proc(test: ^testing.T, host: ^Workspace_Test_Host, reference: wire.Action_Target_Document) -> bool {
+	reply, received := receive_reply(host, .Action_Result)
+	result, decoded := wire.decode_action_result(reply)
+	problem, failed := wire.decode_error(reply)
+	if !testing.expectf(test, received && decoded && result.document_count == 3 && result.edit_count == 3 && result.error_count == 0,
+		"Return three edits across the entry and both imported files (error reply: {}, {})", failed, problem) do return false
+
+	for index in 0..<result.document_count {
+		document, valid := wire.action_document(result, index)
+		edit, edit_valid := wire.action_edit(result, document.first_edit)
+		if !testing.expect(test, valid && edit_valid && document.edit_count == 1 && edit.old_len == u32(len("calculate")) &&
+			edit.new_text == "compute", "Replace only the selected declaration and its bound uses") do return false
+		revision: u64
+		offset: int
+		switch document.doc_id {
+		case MAIN_DOCUMENT:
+			revision = MAIN_REVISION
+			offset   = strings.index_string(RENAME_MAIN_OPEN, "calculate()")
+		case RENAME_DECLARATION_ID:
+			revision = RENAME_DECLARATION_REVISION
+			offset   = strings.index_string(RENAME_DECLARATION, "calculate ::")
+		case reference.doc_id:
+			revision = reference.rev
+			offset   = strings.index_string(RENAME_REFERENCE, "calculate()")
+		}
+		if !testing.expect(test, revision != 0 && document.base_rev == revision && edit.start == u32(offset),
+			"Match the full document ID, revision and byte offset of the bound symbol") do return false
+	}
+	return true
+}
+
+@(test)
+targeted_rename_uses_the_entry_and_synchronizes_closed_files :: proc(test: ^testing.T) {
+	compiler, found := os.lookup_env("FORMULA_TEST_BIN")
+	if !testing.expect(test, found, "FORMULA_TEST_BIN names the compiler") do return
+	folder, create_error := os.make_directory_temp("", "formula_lpf_targets_*")
+	if !testing.expect_value(test, create_error, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	root, root_error := os.canonical_path(folder)
+	if !testing.expect_value(test, root_error, os.Error.None) do return
+	if !testing.expect_value(test, os.make_directory_all(path.join(root, "dependency")), .None) do return
+	declaration_relative :: "dependency/declaration.fm"
+	reference_relative   :: "dependency/reference.fm"
+	main_path        := path.join(root, "main.fm")
+	declaration_path := path.join(root, declaration_relative)
+	reference_path   := path.join(root, reference_relative)
+	if !testing.expect_value(test, os.write_entire_file(main_path, transmute([]u8) string(RENAME_MAIN_DISK)), .None) do return
+	if !testing.expect_value(test, os.write_entire_file(declaration_path, transmute([]u8) string(RENAME_DECLARATION)), .None) do return
+	if !testing.expect_value(test, os.write_entire_file(reference_path, transmute([]u8) string(RENAME_REFERENCE)), .None) do return
+
+	supervisor: transport.Supervisor
+	transport.supervisor_init(&supervisor, compiler, 65536, 65536)
+	if !testing.expect(test, transport.supervisor_start(&supervisor), "Start the provider without execution approval") do return
+	defer transport.supervisor_stop(&supervisor, graceful = true)
+	if !testing.expect(test, transport.supervisor_wait_ready(&supervisor, 5000), "The provider is ready") do return
+	channel := &supervisor.channel
+	host    := Workspace_Test_Host {channel = channel, document = MAIN_DOCUMENT, revision = MAIN_REVISION}
+	caps, negotiated := negotiate(&host, root, TARGET_CAPS)
+	if !testing.expectf(test, negotiated && caps == TARGET_CAPS,
+		"Negotiate target discovery without execution approval (capabilities: {}, expected: {})", caps, TARGET_CAPS) do return
+	if !testing.expect_value(test, transport.host_send_doc_transfer(channel, .Doc_Open, MAIN_DOCUMENT, MAIN_REVISION - 1,
+			"formula", main_path, transmute([]u8) string(RENAME_MAIN_DISK), host.transmit[:]), wire.Ring_Error.None) do return
+	if !testing.expect_value(test, transport.host_send_doc_transfer(channel, .Doc_Sync, MAIN_DOCUMENT, MAIN_REVISION,
+			"formula", main_path, transmute([]u8) string(RENAME_MAIN_OPEN), host.transmit[:]), wire.Ring_Error.None) do return
+
+	entry_offset := u32(strings.index_string(RENAME_MAIN_OPEN, "calculate()"))
+	action, found := rename_action(test, &host, entry_offset)
+	if !found do return
+	if !testing.expect(test, send_rename_discovery(&host, action, nil), "Send discovery without the required name") do return
+	reply, received := receive_reply(&host, .Action_Result)
+	errors, decoded := wire.decode_action_result(reply)
+	field, valid    := wire.action_error(errors, 0)
+	if !testing.expect(test, received && decoded && errors.document_count == 0 && errors.edit_count == 0 &&
+		errors.error_count == 1 && valid && field.id == "name", "Return only the name field error") do return
+
+	action, found = rename_action(test, &host, entry_offset)
+	if !found do return
+	if !testing.expect(test, send_rename_discovery(&host, action, {{id = "name", value = "call"}}), "Try a conflicting procedure name") do return
+	reply, received = receive_reply(&host, .Action_Result)
+	errors, decoded = wire.decode_action_result(reply)
+	field, valid = wire.action_error(errors, 0)
+	if !testing.expect(test, received && decoded && errors.document_count == 0 && errors.edit_count == 0 &&
+		errors.error_count == 1 && valid && field.id == "name", "Reject the collision without edits") do return
+
+	declaration := wire.Action_Target_Document {doc_id = RENAME_DECLARATION_ID, rev = RENAME_DECLARATION_REVISION}
+	reference   := wire.Action_Target_Document {doc_id = RENAME_REFERENCE_ID, rev = RENAME_REFERENCE_REVISION}
+	entry_targets := []Rename_Target {{path = declaration_relative, binding = declaration}, {path = reference_relative, binding = reference}}
+	bindings: [2]wire.Action_Target_Document
+	discovery, discovered := discover_rename(test, &host, entry_offset, entry_targets, bindings[:])
+	if !discovered do return
+	if !testing.expect_value(test, transport.host_send_doc_transfer(channel, .Doc_Open, RENAME_DECLARATION_ID, RENAME_DECLARATION_REVISION,
+			"formula", declaration_path, transmute([]u8) string(RENAME_DECLARATION), host.transmit[:]), wire.Ring_Error.None) do return
+	if !testing.expect_value(test, transport.host_send_doc_transfer(channel, .Doc_Open, RENAME_REFERENCE_ID, RENAME_REFERENCE_REVISION,
+			"formula", reference_path, transmute([]u8) string(RENAME_REFERENCE), host.transmit[:]), wire.Ring_Error.None) do return
+	if !testing.expect(test, resolve_rename(&host, discovery, bindings[:]), "Resolve from the unsaved reference") do return
+	if !expect_rename(test, &host, reference) do return
+	if !testing.expect(test, resolve_rename(&host, discovery, bindings[:]) && expect_error(&host, .Stale),
+		"Consume the discovery after the first resolution") do return
+
+	close_reference := wire.Msg_Header {kind = .Doc_Close, doc_id = RENAME_REFERENCE_ID, rev = RENAME_REFERENCE_REVISION}
+	if !testing.expect_value(test, transport.host_push(channel, close_reference, nil), wire.Ring_Error.None) do return
+	host.document = RENAME_DECLARATION_ID
+	host.revision = RENAME_DECLARATION_REVISION
+	declaration_offset  := u32(strings.index_string(RENAME_DECLARATION, "calculate ::"))
+	reopened := wire.Action_Target_Document {doc_id = wire.doc_id_make(3, 2), rev = RENAME_REFERENCE_REVISION + 1}
+	declaration_targets := []Rename_Target {
+		{path = reference_relative, binding = reopened}, {path = "main.fm", binding = {doc_id = MAIN_DOCUMENT, rev = MAIN_REVISION}},
+	}
+	discovery, discovered = discover_rename(test, &host, declaration_offset, declaration_targets, bindings[:])
+	if !discovered do return
+	if !testing.expect_value(test, transport.host_send_doc_transfer(channel, .Doc_Open, reopened.doc_id, reopened.rev,
+			"formula", reference_path, transmute([]u8) string(RENAME_REFERENCE), host.transmit[:]), wire.Ring_Error.None) do return
+	if !testing.expect(test, resolve_rename(&host, discovery, bindings[:]), "Resolve from the imported declaration") do return
+	if !expect_rename(test, &host, reopened) do return
+
+	discovery, discovered = discover_rename(test, &host, declaration_offset, declaration_targets, bindings[:])
+	if !discovered do return
+	wire.cancel_publish(channel.ctrl, discovery)
+	if !testing.expect_value(test, transport.host_push(channel, {kind = .Cancel, req_id = discovery}, nil), wire.Ring_Error.None) do return
+	if !testing.expect(test, resolve_rename(&host, discovery, bindings[:]) && expect_error(&host, .Stale),
+		"Cancel a discovery after delivery of its target list") do return
+
+	discovery, discovered = discover_rename(test, &host, declaration_offset, declaration_targets, bindings[:])
+	if !discovered do return
+	close_reference = {kind = .Doc_Close, doc_id = reopened.doc_id, rev = reopened.rev}
+	if !testing.expect_value(test, transport.host_push(channel, close_reference, nil), wire.Ring_Error.None) do return
+	if !testing.expect(test, resolve_rename(&host, discovery, bindings[:]) && expect_error(&host, .Stale),
+		"Reject a target closed between discovery and resolution") do return
+
+	changed := wire.Action_Target_Document {doc_id = wire.doc_id_make(3, 3), rev = RENAME_REFERENCE_REVISION + 2}
+	declaration_targets[0].binding = changed
+	discovery, discovered = discover_rename(test, &host, declaration_offset, declaration_targets, bindings[:])
+	if !discovered do return
+	if !testing.expect_value(test, transport.host_send_doc_transfer(channel, .Doc_Open, changed.doc_id, changed.rev,
+			"formula", reference_path, transmute([]u8) string(RENAME_REFERENCE_CHANGED), host.transmit[:]), wire.Ring_Error.None) do return
+	if !testing.expect(test, resolve_rename(&host, discovery, bindings[:]) && expect_error(&host, .Stale),
+		"Reject a new reference in a target opened after discovery") do return
+
+	files := []struct {path, source: string} {
+		{main_path, RENAME_MAIN_DISK}, {declaration_path, RENAME_DECLARATION}, {reference_path, RENAME_REFERENCE},
+	}
+	for file in files {
+		bytes, fault := os.read_entire_file(file.path)
+		testing.expect(test, fault == .None && string(bytes) == file.source, "Leave the source file unchanged")
+	}
 }

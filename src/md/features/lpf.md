@@ -58,3 +58,23 @@ against open buffers, including unsaved dependencies. Bind the plan to file iden
 and revisions. Reject aliases, unknown targets, stale text and conflicts. Check all
 proposed sources together before sending any edits. Fix All stays in the query document.
 The host owns the transaction and grouped undo. The provider never saves a file.
+
+## Discovering rename targets
+
+Only peers with actions and workspace edits can negotiate bit 12. Mark an occurrence
+that needs discovery with bit 8 of the scope word. Keep document Fix All local.
+The host supplies an explicit synchronized entry. Checking the active file alone
+misses callers when the cursor is on an imported declaration. Use the canonical
+Hello root for paths, independently of permission to execute project code.
+
+Discover without running code or loading packs. Check the entry with synchronized
+sources over disk. Require a proven declaration and bound uses. Return only the
+other files that need edits, in stable order, relative to the root. Reject ambiguous
+identities, aliases, read-only destinations and paths outside the root.
+
+Keep one pending discovery per connection. Both phases share resolve slot 8.
+Cancel, replacement, a new list, close, root change or unrelated mutation drops it.
+Only the expected file openings with identical contents can add identities.
+Consume the discovery once. Bind the ordered revisions, then check the graph,
+contents, declaration and uses again. Check the proposed name and all edits together
+to catch shadowing. A field error has no edits. A stale snapshot has no partial plan.

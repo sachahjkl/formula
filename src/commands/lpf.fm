@@ -42,6 +42,8 @@ Lpf_Server :: struct {
 	dirty_count:        int,
 	shutdown_requested: bool,
 	workspace_root:     string,
+	root_identity:      Lpf_Workspace_Identity,
+	discovery:          Lpf_Discovery,
 	approved_root:      string,
 	action_caps:        u32,
 	next_action_handle: u64,
@@ -90,7 +92,10 @@ lpf_send :: proc "contextless" (s: ^Lpf_Server, hdr: wire.Msg_Header, payload: [
 		if action_request != nil {
 			if lpf_action_cancelled(s, action_request^) do return false
 			if !stale_reply && wire.doc_is_stale(s.ch.ctrl, hdr.doc_id, hdr.rev) do return false
-			if hdr.kind == .Action_Result && lpf_action_superseded(s, s.action_list.request) do return false
+			if hdr.kind == .Action_Result || hdr.kind == .Action_Targets_Result {
+				if lpf_action_superseded(s, s.action_list.request) do return false
+				if action_request.kind == .Resolve_Targeted_Action && wire.req_is_cancelled(s.ch.ctrl, s.discovery.request.req_id) do return false
+			}
 			if workspace_reply && !lpf_workspace_current(s) do return false
 		}
 		err := transport.provider_push(&s.ch, hdr, payload)
@@ -175,7 +180,7 @@ lpf_check_root :: proc(p: ^checker.Program, path, source: string) -> string {
 }
 
 @(private)
-Lpf_Check_Mode :: enum { Document, Action_Snapshot, Action_Verify }
+Lpf_Check_Mode :: enum { Document, Action_Snapshot, Action_Rebind, Action_Verify }
 
 @(private)
 lpf_load_checked :: proc(s: ^Lpf_Server, p: ^checker.Program, norm_path, src: string, mode: Lpf_Check_Mode = .Document, workspace: []checker.Source_Override = nil) -> checker.File_Id {
@@ -184,7 +189,7 @@ lpf_load_checked :: proc(s: ^Lpf_Server, p: ^checker.Program, norm_path, src: st
 	p.no_project_execution = true
 	p.thread_count         = 1
 	p.retain_actions       = mode == .Action_Snapshot
-	p.analysis_disabled    = mode == .Action_Verify
+	p.analysis_disabled    = mode == .Action_Verify || mode == .Action_Rebind
 	if mode == .Document && s.ast_cache_ready {
 		p.ast_cache = &s.ast_cache
 	}
@@ -198,6 +203,11 @@ lpf_load_checked :: proc(s: ^Lpf_Server, p: ^checker.Program, norm_path, src: st
 	_     = checker.load_program(p, root)
 	if p.file_count > 0 {
 		_ = checker.check_program(p)
+		if mode == .Action_Rebind {
+			// Include the list's policy inputs in the key without running its analyzers.
+			p.analysis_disabled = false
+			checker.modules_mark_warnings(p)
+		}
 
 		for fi in u32(0)..<p.file_count {
 			if p.files[fi].path == norm_path do return checker.File_Id(fi)
@@ -252,13 +262,14 @@ lpf_ensure_checked :: proc(s: ^Lpf_Server, doc: ^transport.Document, mode: Lpf_C
 		cache_hash_analysis_policy(s.check_arena, &policy_hash, &configuration, s.document_path, s.settings.analysis_pack.rules)
 	}
 	overlays: []checker.Source_Override
-	if mode == .Action_Snapshot && s.action_caps & wire.CAP_ACTION_WORKSPACE != 0 {
+	snapshot := mode == .Action_Snapshot || mode == .Action_Rebind
+	if snapshot && s.action_caps & wire.CAP_ACTION_WORKSPACE != 0 {
 		ok: bool
 		overlays, ok = lpf_workspace_overlays(s, doc)
 		if !ok do return false
 	}
 	s.checked_target = lpf_load_checked(s, p, s.document_path, src, mode, overlays)
-	if mode == .Action_Snapshot {
+	if snapshot {
 		lpf_workspace_bind(s, p, &policy_hash)
 		mark := memory.arena_mark(s.check_arena)
 		key  := compute_program_content_key(s.check_arena, policy_hash, p)
@@ -267,7 +278,7 @@ lpf_ensure_checked :: proc(s: ^Lpf_Server, doc: ^transport.Document, mode: Lpf_C
 		memory.arena_reset(s.check_arena, mark)
 	}
 	p.analysis_configuration = nil
-	if mode == .Action_Snapshot && s.action_snapshot[0] == 0 do return false
+	if snapshot && s.action_snapshot[0] == 0 do return false
 	// The diagnostics reach the provider as each reader gets them: events of a trace, which its sink reads
 	// (src/md/infrastructure/trace.md, "Step 3 as built").
 	provider_trace := trace.trace_make()
@@ -1537,6 +1548,7 @@ lpf_handle_references :: proc(s: ^Lpf_Server, hdr: wire.Msg_Header, payload: []u
 lpf_handle_message :: proc(s: ^Lpf_Server, hdr: wire.Msg_Header, payload: []u8) {
 	switch hdr.kind {
 	case .Hello:
+		s.discovery = {}
 		s.action_caps = 0
 		s.action_list = {}
 		hello, valid := wire.decode_hello(payload)
@@ -1544,10 +1556,9 @@ lpf_handle_message :: proc(s: ^Lpf_Server, hdr: wire.Msg_Header, payload: []u8) 
 			s.shutdown_requested = true
 			return
 		}
-		if valid {
-			accepted := wire.CAP_ACTIONS
-			if s.approved_root != "" do accepted |= wire.CAP_ACTION_WORKSPACE
-			s.action_caps = wire.negotiate_action_caps(hello.caps, accepted)
+		if s.workspace_root != "" && (!valid || hello.root_path != s.workspace_root) {
+			s.shutdown_requested = true
+			return
 		}
 		if valid && len(hello.root_path) > 0 {
 			if len(s.workspace_root) > 0 {
@@ -1559,6 +1570,14 @@ lpf_handle_message :: proc(s: ^Lpf_Server, hdr: wire.Msg_Header, payload: []u8) 
 				s.workspace_root = transmute(string) root_copy
 			}
 			s.collections_dir = ""
+		}
+		if valid {
+			accepted := wire.CAP_ACTIONS
+			if s.approved_root != "" do accepted |= wire.CAP_ACTION_WORKSPACE
+			if hello.caps & wire.CAP_ACTION_TARGETS != 0 && lpf_analysis_root(s) {
+				accepted |= wire.CAP_ACTION_WORKSPACE | wire.CAP_ACTION_TARGETS
+			}
+			s.action_caps = wire.negotiate_action_caps(hello.caps, accepted)
 		}
 		if out_pay, enc_ok := wire.encode_hello_ack(s.tx_scratch, LPF_PROVIDER_CAPS | s.action_caps, LPF_PROVIDER_NAME); enc_ok {
 			_ = lpf_send(s, wire.Msg_Header {kind = .Hello_Ack, req_id = hdr.req_id}, out_pay)
@@ -1572,12 +1591,17 @@ lpf_handle_message :: proc(s: ^Lpf_Server, hdr: wire.Msg_Header, payload: []u8) 
 				s.shutdown_requested = true
 				return
 			}
+			expected := lpf_expected_transfer(s, hdr, xfer)
 			complete, ok := transport.store_apply_transfer(&s.store, hdr.doc_id, hdr.rev, hdr.flags, xfer)
-			s.action_list = {}
+			if !expected || !ok {
+				s.discovery = {}
+				s.action_list = {}
+			}
 			if s.checked_doc_id == hdr.doc_id do s.checked_valid = false
 			if ok && complete do lpf_mark_dirty(s, hdr.doc_id)
 		}
 	case .Doc_Edit:
+		s.discovery = {}
 		if decoded, dok := wire.decode_doc_edits(payload); dok {
 			if transport.store_apply_edits(&s.store, hdr.doc_id, hdr.rev, decoded) {
 				s.action_list = {}
@@ -1585,18 +1609,22 @@ lpf_handle_message :: proc(s: ^Lpf_Server, hdr: wire.Msg_Header, payload: []u8) 
 			}
 		}
 	case .Doc_Close:
+		s.discovery = {}
 		transport.store_close(&s.store, hdr.doc_id)
 		s.action_list = {}
 		if s.checked_valid && s.checked_doc_id == hdr.doc_id {
 			s.checked_valid = false
 		}
 	case .Doc_Save:
+		s.discovery = {}
 		// Refresh `build.fm` collection discovery on save in case the user edited `build.fm`.
 		s.collections_dir = ""
 		s.action_list     = {}
 		s.checked_valid   = false
 	case .Cancel:
+		if hdr.req_id == s.discovery.request.req_id || wire.req_is_cancelled(s.ch.ctrl, s.discovery.request.req_id) do s.discovery = {}
 		if hdr.req_id == s.action_list.request.req_id || wire.req_is_cancelled(s.ch.ctrl, s.action_list.request.req_id) {
+			s.discovery = {}
 			s.action_list = {}
 		}
 	case .Query_Tokens:
@@ -1614,12 +1642,21 @@ lpf_handle_message :: proc(s: ^Lpf_Server, hdr: wire.Msg_Header, payload: []u8) 
 	case .Query_References:
 		lpf_handle_references(s, hdr, payload)
 	case .Query_Actions:
+		s.discovery = {}
+		s.action_list = {}
 		lpf_handle_actions(s, hdr, payload)
 	case .Resolve_Action:
+		s.discovery = {}
 		lpf_handle_resolve_action(s, hdr, payload)
+	case .Discover_Action_Targets:
+		s.discovery = {}
+		lpf_discover_targets(s, hdr, payload)
+	case .Resolve_Targeted_Action:
+		lpf_resolve_targeted(s, hdr, payload)
+		s.discovery = {}
 	case .Pad, .Hello_Ack, .Shutdown_Ack, .Error_Response, .Diagnostics,
 		.Tokens_Result, .Hover_Result, .Locations_Result, .Completion_Result,
-		.Symbols_Result, .Progress, .Signature_Result, .Actions_Result, .Action_Result:
+		.Symbols_Result, .Progress, .Signature_Result, .Actions_Result, .Action_Result, .Action_Targets_Result:
 	}
 }
 
@@ -1694,6 +1731,7 @@ command_lpf :: proc(arena: ^memory.Arena, fd: i32, shm_size: u64, settings: ^Com
 	transport.provider_wake_host(&srv.ch)
 
 	for !srv.shutdown_requested {
+		if srv.discovery.request.req_id != 0 && os.monotonic_nanoseconds() >= srv.discovery.expires do srv.discovery = {}
 		for {
 			hdr, payload, pop_err := transport.provider_pop(&srv.ch, srv.rx_scratch)
 			if pop_err == .Empty do break
