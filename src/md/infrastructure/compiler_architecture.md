@@ -75,6 +75,7 @@
 - **No symbol lookup during the parse.** The grammar, with `::`, does not need one.
 - **The files of the modules load on workers**, in waves (`load_worker_run`). The files of a folder are sorted by the bytes of their names (`sys_list_fm_files`), and the join takes them in that order.
 - **A large file loads in chunks.** On 2 threads or more, a file of 128 KiB or more splits into chunks of about 64 KiB, at most one for each thread. A cut is at the start of a top-level declaration, never after an attribute on its own line (`find_top_level_chunks`). Each chunk lexes and parses on a thread into its own range of the node array. The join links the declaration chains in source order, with no rewrite of indexes.
+- **File workers must preserve chunking.** A wave can contain one large input and several small implicit dependencies. If one file has enough chunks for all threads, keep its bytes until the file workers finish. Run the chunk loader in source order. Smaller files stay with their workers because a separate pool for each file slows down multi-file builds.
 - **A node index depends on the count of threads**: the count of chunks follows it, and the ranges leave holes. So no output and no order of work that reaches an output depends on a node index. The weight of a procedure for the schedule (`estimate_proc_work`) reads node indexes; the schedule does not reach the output.
 
 ## Typecheck
