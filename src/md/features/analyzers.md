@@ -190,6 +190,37 @@ allocation for each diagnostic during analysis. Materialize the immediate plan
 only on demand. The host expands repetition against one snapshot, then validates
 the combined plan. A producer never writes a file.
 
+## Idiomatic syntax suggestions
+
+Use the A3 family for preferences. Enable it with `-Wstyle` or the per-file
+`formula_diagnostic.style.severity` setting. The default is off. An explicit ID
+in EditorConfig overrides the family. The CLI group requests suggestions. Only an
+explicit warning or error policy escalates them. Use the same typed replacements
+in LPF and `migrate --rule style`. Keep style separate from `-Wsimplify` and formatting.
+
+Prefer an idiom only when it preserves evaluation order, types, lifetime and control
+flow. Reject missing semantic facts and spans with comments that the rewrite loses.
+For failure propagation, match the exact success convention and returned values.
+For loops, prove that bounds are stable and that the induction variable cannot escape.
+For min and max, exclude floating point, side effects and overloaded operations.
+Restrict short forms to single, readable expressions. Skip ambiguous matches rather
+than relying on a successful recompile as proof of equivalence.
+
+## Strict projects and local exceptions
+
+Set `formula_diagnostic.all.severity = error` on first-party compiler and tool
+sources. This also covers new rules. A family setting overrides the project default,
+then the individual rule and CLI options apply. Test fixtures can deliberately
+exercise other policies.
+
+A declaration can document an exception with `@(allow("A2006", reason = "callback signature"))`.
+Keep the rule ID and the named reason as separate string tokens. Report invalid
+values at their own tokens. A colon in a reason has no special meaning.
+Require one analyzer ID and a nonempty reason. Apply the exception to findings
+inside that declaration only, before promotion, action listing or migration.
+Do not exempt other declarations, selection refactorings, groups or mandatory errors.
+Treat the note as compiler metadata, not a reflected application value.
+
 ## Shared edit checks
 
 `std:devenv/edits` owns byte ranges, replacement validation, canonical ordering,

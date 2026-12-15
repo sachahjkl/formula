@@ -151,6 +151,12 @@ In a matching `.editorconfig` section, set `formula_diagnostic.<ID>.severity`:
 | `error` | Fail the check or build. |
 | `unset` | Remove the inherited value and restore the rule default. |
 
+Set `formula_diagnostic.all.severity = error` to enforce every analyzer, including new rules.
+A setting for `style` overrides `all`. An individual ID overrides both.
+For one exception, put `@(allow("A2006", reason = "callback signature"))` before the affected
+parameter or declaration. Give one analyzer ID and a reason. The exception also
+applies to editor fixes and explicit migrations.
+
 Syntax and type errors always fail. Use these switches after `build` or `check`:
 
 ```sh
@@ -162,7 +168,8 @@ formula check src -Weverything
 
 `-Wall` enables the default warnings. `-Wextra` enables the quality checks.
 `-Wsimplify` enables typed simplifications. `-Weverything` enables all rules, including project rules.
-Use `-W<ID>` to enable a warning and `-Wno-<ID>` to disable it. A unique name also works.
+Use `-Wstyle` for suggestions. Preview the changes with `formula migrate --rule style src`.
+Use `-W<ID>` to enable a rule and `-Wno-<ID>` to disable it. A unique name also works.
 Groups override EditorConfig. Individual switches override groups. The last choice at the same level wins.
 
 `-Werror` promotes warnings to errors before code generation. `-Werror=<ID>` enables and promotes one rule.
@@ -195,6 +202,18 @@ Groups override EditorConfig. Individual switches override groups. The last choi
 | A2005 | Local declaration hides an outer binding | none |
 | A2006 | Unused parameter | none |
 | A2007 | Unused private procedure | none |
+| A3001 | `prefer-or-return` | none |
+| A3002 | `prefer-or-else` | none |
+| A3003 | `prefer-or-break` | none |
+| A3004 | `prefer-or-continue` | none |
+| A3005 | `prefer-if-expression` | none |
+| A3006 | `prefer-direct-return` | none |
+| A3007 | `prefer-min-max` | none |
+| A3008 | `prefer-implicit-enum` | none |
+| A3009 | `prefer-inferred-type` | none |
+| A3010 | `prefer-do` | none |
+| A3011 | `prefer-range-loop` | none |
+| A3012 | `prefer-element-loop` | none |
 
 `formula check` reports suggestions without editing files.
 For tools, `formula --format json check src` includes `rule_id`, byte `offset`, `place.length` and, for fixes, `help[].replace`.

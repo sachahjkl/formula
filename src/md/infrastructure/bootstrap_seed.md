@@ -4,6 +4,20 @@
 
 The primary Formula compiler in `src/` is self-hosted in pure Formula ([selfhost.md](selfhost.md)). `bootstrap/` is the sole cold-start bootstrap chain for both x86-64 Linux (ELF64) and x86-64 Windows (PE32+), replacing the deleted C11 bootstrap compiler ([bootstrap.md](bootstrap.md)). An auditor inspects plain-text hexadecimal, assembly, and minimal Formula sources and builds the full self-hosted compiler without any pre-existing C compiler, assembler, linker, or external library.
 
+## Syntax used by the compiler
+
+The compiler and its tools enforce the same analysis policy as new code.
+Keep the seed able to read the resulting source. Lower field shorthand to the
+existing named initializer representation. Infer array literals from a known
+element type or homogeneous elements. Reuse slice lowering when a fixed array
+place binds to a slice parameter. Check each change by building the migrated
+compiler through the cold chain and verifying the self-hosted fixed point.
+Bind each type parameter by name. Include all bindings in the instance cache key:
+the style analysis uses a map from names to token indices. A cache keyed only by
+the first type can reuse a map with a different value type. For loop exits inside
+expressions, discard temporary values before transferring control to the loop.
+Do not maintain an expanded copy of the compiler or exempt whole source trees.
+
 ## Architecture of the Seed Chain
 
 The seed checks one queued body at a time. Scope bindings live only until that body finishes.

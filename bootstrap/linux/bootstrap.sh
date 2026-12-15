@@ -149,8 +149,8 @@ if [ "$RUN_TESTS" -eq 1 ]; then
 	}
 	pos_count=$((pos_count + 1))
 
-	# Positive seed tests (#load and constant aggregates)
-	for name in seed_load seed_constants; do
+	# Positive seed tests
+	for name in seed_load seed_constants seed_slice_borrow seed_or_forms seed_generic_bindings; do
 		"$SEED_OUT/seed" build "$BOOT_DIR/tests/$name" -o "$VERIFY_OUT/$name" > "$VERIFY_OUT/$name.log" 2>&1 || {
 			echo "bootstrap: FAIL: seed failed to build $name:" >&2
 			cat "$VERIFY_OUT/$name.log" >&2
