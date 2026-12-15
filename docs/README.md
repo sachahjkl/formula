@@ -71,6 +71,17 @@ If you used the import only for field queries, remove it after migration.
 Run `formula migrate --apply src tests`. Review the diff and resolve diagnostics. Check generator inputs, embedded source strings and examples separately.
 Run `formula migrate --check src tests` to detect remaining edits without writing files. Then check the application and run its tests.
 
+Once the module passes type checking, run `formula migrate --rule simplify src` separately.
+The argument is a module folder or a single source file. Only loaded files under that root are eligible.
+Use `--target windows` to check Windows branches on another host.
+The rule skips generated files and leaves ambiguous cases for review.
+It checks the proposed source in memory before writing it.
+
+```sh
+formula migrate --rule simplify --apply src
+formula migrate --rule simplify --check src
+```
+
 Replace manual registry lookups and `reflect.Type_Info` with `type_info(id)`. For changes to record values, use `reflect.migrate` instead.
 
 ## Language tour
@@ -147,6 +158,11 @@ main :: proc() {
 		it.0 += it.1 * (it_index + 1)
 	}
 	values := int.[for row in rows yield row.position]
+	squares := int.[for row in rows yield {
+		distance := row.position - 1
+		distance * distance
+	}]
+	assert(squares[1] == 25)
 	first, ..tail := values
 	tail[:] = tail[:] * first + values[1:]
 	assert(tail[0] == 18 && values[1] == 6)

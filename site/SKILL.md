@@ -104,6 +104,13 @@ formula test tests
 `--check` writes nothing and fails on pending edits. Resolve diagnostics before treating the migration as complete.
 Review generator inputs, embedded source strings and documentation separately. Regenerate outputs from their sources.
 
+Once the module passes type checking, run `formula migrate --rule simplify src` separately.
+The argument is a module folder or a single source file. Only loaded files under that root are eligible.
+Use `--target windows` to check Windows branches on another host.
+The rule skips generated files and leaves ambiguous cases for review.
+It checks the proposed source in memory before writing it.
+Add `--apply` to write the changes. Repeat with `--check` to verify that no edits remain.
+
 | Old source | Current source |
 |---|---|
 | `[?]int{1, 2}` | `int.[1, 2]` |
@@ -201,6 +208,11 @@ advance :: proc() -> int #no_alloc {
 		it.0 += it.1 * (it_index + 1)
 	}
 	values := int.[for row in rows yield row.position]
+	squares := int.[for row in rows yield {
+		distance := row.position - 1
+		distance * distance
+	}]
+	assert(squares[1] == 25)
 	first, ..tail := values
 	tail[:] = tail[:] * first + values[1:]
 	return tail[0] + tail[1]

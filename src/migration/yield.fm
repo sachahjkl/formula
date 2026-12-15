@@ -1,0 +1,314 @@
+#module migration
+
+#import "../checker"
+#import "std:lang/lexer"
+#import "std:lang/parser"
+#import "std:memory"
+#import "std:strings"
+
+@(private = "file")
+Yield_Source :: struct {
+	program:      ^checker.Program,
+	file:         ^checker.Source_File,
+	slots:        []Slot,
+	allocator:    Allocator,
+	row_name:     string,
+	element_name: string,
+}
+
+@(private = "file")
+yield_text :: proc(source: ^Yield_Source, token: u32) -> string {
+	return lexer.token_text(source.file.ast.source, source.file.ast.tokens[token])
+}
+
+// Each candidate owns its full span, so later rules can skip it in one step.
+@(private = "file")
+yield_clear_span :: proc(source: ^Yield_Source, first, last: u32) -> bool {
+	tokens := source.file.ast.tokens
+	text := source.file.ast.source
+	for token in first ..= last {
+		if source.slots[token].replace do return false
+		if token == last do break
+		gap := text[tokens[token].start + tokens[token].length:tokens[token + 1].start]
+		if strings.trim_space(gap) != "" do return false
+	}
+	return true
+}
+
+@(private = "file")
+yield_fixed_array :: proc(program: ^checker.Program, type: checker.Type_Id) -> bool {
+	if !checker.type_id_valid(program, type) do return false
+	info := &program.types[type]
+	return info.kind == .Array && info.index_enum == checker.TYPE_INVALID && !info.is_soa && !info.is_aosoa
+}
+
+@(private = "file")
+yield_scalar :: proc(program: ^checker.Program, type: checker.Type_Id) -> bool {
+	if !checker.type_id_valid(program, type) do return false
+	#partial switch program.types[checker.type_unwrap_distinct(program, type)].kind {
+	case .Int, .Float, .Bool, .String, .Enum, .Untyped_Int, .Untyped_Float, .Untyped_Bool, .Untyped_String:
+		return true
+	}
+	return false
+}
+
+@(private = "file")
+yield_local :: proc(source: ^Yield_Source, node: u32) -> bool {
+	symbol := source.file.node_symbols[node]
+	if symbol < checker.LOCAL_SYMBOL_BASE || symbol - checker.LOCAL_SYMBOL_BASE >= source.program.local_count do return false
+	local := &source.program.locals[symbol - checker.LOCAL_SYMBOL_BASE]
+	return !local.is_ref && !local.is_soa_ref && local.static_symbol == 0
+}
+
+@(private = "file")
+yield_number :: proc(source: ^Yield_Source, node: u32, expected: u64) -> bool {
+	item := source.file.ast.nodes[node]
+	if item.kind != .Expr_Int do return false
+	value, valid := lexer.parse_integer_literal(yield_text(source, item.token))
+	return valid && value == expected
+}
+
+// `len` must resolve to the builtin and take a single plain identifier.
+@(private = "file")
+yield_length_argument :: proc(source: ^Yield_Source, node: u32, first: u32) -> u32 {
+	file := source.file
+	item := file.ast.nodes[node]
+	if item.kind != .Expr_Call || item.token != first + 1 || item.b == parser.NO_NODE do return parser.NO_NODE
+	if file.node_symbols[node] != checker.BUILTIN_SYMBOL_BASE + checker.BUILTIN_LEN &&
+	   file.node_symbols[item.a] != checker.BUILTIN_SYMBOL_BASE + checker.BUILTIN_LEN do return parser.NO_NODE
+	callee := file.ast.nodes[item.a]
+	argument := file.ast.nodes[item.b]
+	if callee.kind != .Expr_Ident || callee.token != first || argument.kind != .Expr_Ident ||
+	   argument.token != first + 2 || argument.next != parser.NO_NODE ||
+	   source.slots[first + 1].mate != int(first + 3) do return parser.NO_NODE
+	return item.b
+}
+
+// A deliberately small value grammar keeps evaluation independent of storage and call effects.
+// The depth limit makes long operator chains ineligible without recursing over their full length.
+@(private = "file")
+yield_value :: proc(source: ^Yield_Source, node: u32, destination: u32, depth: int = 0) -> bool {
+	if node == parser.NO_NODE || depth == 64 || !yield_scalar(source.program, source.file.node_types[node]) do return false
+	item := source.file.ast.nodes[node]
+	#partial switch item.kind {
+	case .Expr_Int, .Expr_Float, .Expr_Bool, .Expr_String, .Expr_Char:
+		return true
+	case .Expr_Ident:
+		return source.file.node_symbols[node] != destination && yield_local(source, node)
+	case .Expr_Binary:
+		return yield_value(source, item.a, destination, depth + 1) &&
+		       yield_value(source, item.b, destination, depth + 1)
+	case .Expr_Unary:
+		#partial switch source.file.ast.tokens[item.token].kind {
+		case .Plus, .Minus, .Bang, .Tilde:
+			return yield_value(source, item.a, destination, depth + 1)
+		}
+	}
+	return false
+}
+
+@(private = "file")
+yield_construction :: proc(source: ^Yield_Source, declaration: u32) -> bool {
+	file := source.file
+	nodes := file.ast.nodes
+	tokens := file.ast.tokens
+	text := file.ast.source
+	decl := nodes[declaration]
+	loop := nodes[decl.next]
+	if decl.flags != 0 || decl.notes != parser.NO_NODE || decl.b == parser.NO_NODE ||
+	   decl.c != parser.NO_NODE || decl.a == parser.NO_NODE || nodes[decl.a].next != parser.NO_NODE ||
+	   loop.kind != .Stmt_For_Range || loop.flags != 0 || loop.notes != parser.NO_NODE ||
+	   file.node_types[decl.next] != checker.TYPE_INT || !yield_local(source, decl.a) do return false
+	array := nodes[decl.b]
+	type := file.node_types[decl.a]
+	if array.kind != .Type_Array || array.flags != 0 || !yield_fixed_array(source.program, type) do return false
+	array_type := &source.program.types[type]
+	if !yield_scalar(source.program, array_type.element_type) ||
+	   !yield_number(source, array.a, u64(array_type.array_length)) do return false
+	element := nodes[array.b]
+	first := decl.token
+	for_token := loop.token - 1
+	if tokens[first + 1].kind != .Colon || array.token != first + 2 ||
+	   nodes[array.a].token != first + 3 || source.slots[array.token].mate != int(first + 4) ||
+	   element.kind != .Type_Named || element.a != 0 || element.b != parser.NO_NODE || element.token != first + 5 ||
+	   tokens[for_token].kind != .Keyword_For ||
+	   !(for_token == first + 6 || (for_token == first + 7 && tokens[first + 6].kind == .Semicolon)) ||
+	   tokens[loop.token + 1].kind != .Keyword_In || nodes[loop.a].token != loop.token + 2 ||
+	   !yield_number(source, loop.a, 0) || tokens[loop.token + 3].kind != .Dot_Dot_Less do return false
+
+	destination := file.node_symbols[decl.a]
+	upper := loop.token + 4
+	last_bound := upper
+	length := yield_text(source, nodes[array.a].token)
+	if !yield_number(source, loop.b, u64(array_type.array_length)) || nodes[loop.b].token != upper {
+		argument := yield_length_argument(source, loop.b, upper)
+		if argument == parser.NO_NODE || file.node_symbols[argument] != destination do return false
+		last_bound += 3
+	} else {
+		length = yield_text(source, upper)
+	}
+	block := nodes[loop.c]
+	open := last_bound + 1
+	if block.kind != .Stmt_Block || block.token != open || block.a == parser.NO_NODE ||
+	   tokens[open].kind != .Left_Brace do return false
+	close := u32(source.slots[open].mate)
+
+	assignment := block.a
+	for nodes[assignment].next != parser.NO_NODE {
+		step := nodes[assignment]
+		if step.kind != .Stmt_Var_Decl || step.flags != 0 || step.notes != parser.NO_NODE ||
+		   step.b != parser.NO_NODE || step.a == parser.NO_NODE || nodes[step.a].next != parser.NO_NODE ||
+		   step.c == parser.NO_NODE || nodes[step.c].next != parser.NO_NODE ||
+		   !yield_value(source, step.c, destination) do return false
+		assignment = step.next
+	}
+	store := nodes[assignment]
+	if store.kind != .Stmt_Assign || store.flags != 0 || store.notes != parser.NO_NODE ||
+	   tokens[store.token].kind != .Assign || store.a == parser.NO_NODE || nodes[store.a].next != parser.NO_NODE ||
+	   store.b == parser.NO_NODE || nodes[store.b].next != parser.NO_NODE ||
+	   !yield_value(source, store.b, destination) do return false
+	target := nodes[store.a]
+	if target.kind != .Expr_Index || nodes[target.a].kind != .Expr_Ident || nodes[target.b].kind != .Expr_Ident ||
+	   file.node_symbols[target.a] != destination || file.node_symbols[target.b] != file.node_symbols[decl.next] ||
+	   file.node_types[store.a] != array_type.element_type do return false
+	target_first := nodes[target.a].token
+	if target_first + 4 != store.token || target.token != target_first + 1 || nodes[target.b].token != target_first + 2 ||
+	   source.slots[target.token].mate != int(target_first + 3) ||
+	   !yield_clear_span(source, first, close) do return false
+
+	if strings.contains_byte(text[tokens[first].start:tokens[element.token].start], '\n') ||
+	   strings.contains_byte(text[tokens[upper].start:tokens[open].start], '\n') do return false
+	separator := text[tokens[element.token].start + tokens[element.token].length:tokens[for_token].start]
+	newline := strings.index_byte(separator, '\n')
+	if newline >= 0 && strings.contains_byte(separator[newline + 1:], '\n') do return false
+	prefix := text[tokens[for_token].start:tokens[upper].start]
+	right := tokens[store.token + 1].start
+	if strings.contains_byte(text[tokens[target_first].start:right], '\n') do return false
+	body := text[tokens[open].start:tokens[target_first].start]
+	tail_end := tokens[close].start + tokens[close].length
+	tail := text[right:tail_end]
+	if assignment == block.a {
+		if target_first != open + 1 do return false
+		body = text[tokens[open].start + tokens[open].length:tokens[target_first].start]
+		if !strings.contains_byte(body, '\n') do body = " "
+		expression_last := close - 1
+		if tokens[expression_last].kind == .Semicolon do expression_last -= 1
+		if tokens[expression_last].kind == .Semicolon do return false
+		expression_end := tokens[expression_last].start + tokens[expression_last].length
+		if tokens[close - 1].kind == .Semicolon &&
+		   strings.contains_byte(text[expression_end:tokens[close - 1].start], '\n') do return false
+		closing_gap := text[tokens[close - 1].start + tokens[close - 1].length:tokens[close].start]
+		if strings.contains_byte(closing_gap, '\n') {
+			tail = strings.concatenate({text[right:expression_end], closing_gap}, source.allocator) or_else ""
+			if tail == "" do return false
+		} else {
+			tail = text[right:expression_end]
+		}
+	}
+	marker := " yield " if assignment != block.a else " yield"
+	replacement := strings.concatenate({
+		yield_text(source, first), " := ", yield_text(source, element.token), ".[",
+		prefix, length, marker, body, tail, "]",
+	}, source.allocator) or_else ""
+	if replacement == "" do return false
+	source.slots[first].replace = true
+	source.slots[first].end = int(tail_end)
+	source.slots[first].replacement = replacement
+	return true
+}
+
+@(private = "file")
+yield_collection :: proc(source: ^Yield_Source, literal: u32) -> bool {
+	file := source.file
+	nodes := file.ast.nodes
+	tokens := file.ast.tokens
+	item := nodes[literal]
+	if item.c == parser.NO_NODE || item.d == parser.NO_NODE || item.b == parser.NO_NODE ||
+	   !yield_fixed_array(source.program, file.node_types[literal]) do return false
+	bounds := nodes[item.c]
+	binding := nodes[item.d]
+	if bounds.kind != .Switch_Range || bounds.flags != 0 || binding.next != parser.NO_NODE ||
+	   !yield_number(source, bounds.a, 0) || !yield_local(source, item.d) ||
+	   bounds.token != binding.token + 3 || nodes[bounds.a].token != bounds.token - 1 ||
+	   tokens[binding.token + 1].kind != .Keyword_In do return false
+	argument := yield_length_argument(source, bounds.b, bounds.token + 1)
+	if argument == parser.NO_NODE || !yield_local(source, argument) ||
+	   !yield_fixed_array(source.program, file.node_types[argument]) do return false
+	if source.program.types[file.node_types[literal]].array_length !=
+	   source.program.types[file.node_types[argument]].array_length do return false
+	value := nodes[item.b]
+	index := nodes[value.a] if value.kind == .Expr_Selector else value
+	if index.kind != .Expr_Index || nodes[index.a].kind != .Expr_Ident || nodes[index.b].kind != .Expr_Ident ||
+	   file.node_symbols[index.a] != file.node_symbols[argument] ||
+	   file.node_symbols[index.b] != file.node_symbols[item.d] ||
+	   !yield_scalar(source.program, file.node_types[item.b]) do return false
+	if value.kind == .Expr_Selector {
+		// Copying the row must not move relative storage or introduce a volatile read.
+		record := &source.program.types[file.node_types[value.a]]
+		if record.kind != .Struct || record.is_raw_union || record.has_placed_fields do return false
+		field := file.node_symbols[item.b]
+		if field < record.first_field || field >= record.first_field + record.field_count do return false
+		for offset in u32(0) ..< record.field_count {
+			if !yield_scalar(source.program, source.program.fields[record.first_field + offset].type_id) do return false
+		}
+	}
+
+	first := binding.token
+	receiver := nodes[index.a].token
+	last := receiver + 3
+	if yield_text(source, bounds.token + 5) != "yield" || receiver != bounds.token + 6 ||
+	   index.token != receiver + 1 || nodes[index.b].token != receiver + 2 ||
+	   source.slots[index.token].mate != int(last) ||
+	   (value.kind == .Expr_Selector && (value.token != last + 2 || tokens[last + 1].kind != .Dot)) ||
+	   !yield_clear_span(source, first, last) do return false
+	text := file.ast.source
+	end := tokens[last].start + tokens[last].length
+	bound_end := tokens[bounds.token + 4].start + tokens[bounds.token + 4].length
+	if strings.contains_byte(text[tokens[first].start:bound_end], '\n') ||
+	   strings.contains_byte(text[tokens[receiver].start:end], '\n') do return false
+	collection := yield_text(source, nodes[argument].token)
+	name := source.row_name if collection == "rows" && source.row_name != "" else source.element_name
+	if name == "" do return false
+	yield_start := tokens[bounds.token + 5].start
+	gap := text[bound_end:yield_start]
+	if gap == "" do gap = " "
+	replacement := strings.concatenate({name, " in ", collection, gap, text[yield_start:tokens[receiver].start], name},
+	                                  source.allocator) or_else ""
+	if replacement == "" do return false
+	source.slots[first].replace = true
+	source.slots[first].end = int(end)
+	source.slots[first].replacement = replacement
+	return true
+}
+
+simplify_yield :: proc(p: ^checker.Program, file: checker.File_Id, slots: []Slot) -> bool {
+	if u32(file) >= p.file_count do return false
+	input := &p.files[file]
+	if input.origin_file != file || input.place_file != 0 || len(slots) != len(input.ast.tokens) ||
+	   len(input.node_types) < int(input.ast.node_count) || len(input.node_symbols) < int(input.ast.node_count) do return false
+	source := Yield_Source{program = p, file = input, slots = slots, allocator = memory.arena_allocator(p.arena)}
+	row_used := false
+	element_used := false
+	item_used := false
+	for token in source.file.ast.tokens {
+		if token.kind != .Identifier do continue
+		#partial switch lexer.token_text(source.file.ast.source, token) {
+		case "row": row_used = true
+		case "element": element_used = true
+		case "item": item_used = true
+		}
+	}
+	if !row_used do source.row_name = "row"
+	if !element_used do source.element_name = "element"
+	else if !item_used do source.element_name = "item"
+	changed := false
+	for node in u32(1) ..< source.file.ast.node_count {
+		#partial switch source.file.ast.nodes[node].kind {
+		case .Stmt_Var_Decl:
+			if yield_construction(&source, node) do changed = true
+		case .Expr_Compound:
+			if yield_collection(&source, node) do changed = true
+		}
+	}
+	return changed
+}

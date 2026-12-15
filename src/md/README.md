@@ -47,6 +47,8 @@ The primary compiler in `src/` is written in pure Formula, targets x86-64 (Linux
 - [features/language.md](features/language.md): the language: its parts, its fixed semantics, errors, memory, and what it drops from Odin
 - [features/runtime_type_info.md](features/runtime_type_info.md): one descriptor for compile-time inspection and runtime formatting
 - [features/type_data.md](features/type_data.md): collection literals, implicit iteration, type descriptors and source migration
+- [features/simplify.md](features/simplify.md): checked, opt-in rewrites of current source idioms
+- [features/yield_blocks.md](features/yield_blocks.md): local computation of one element in a computed array
 - [features/inferred_array_literals.md](features/inferred_array_literals.md): inferred array lengths and the boundary between parsing and migration.
 - [features/inferred_literals.md](features/inferred_literals.md): element types of arrays without a destination
 - [features/collection_yield.md](features/collection_yield.md): computed arrays over fixed collections

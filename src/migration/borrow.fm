@@ -1,0 +1,171 @@
+#module migration
+
+#import "../checker"
+#import "std:lang/lexer"
+#import "std:lang/parser"
+#import "std:strings"
+
+// The instance type alone cannot distinguish []$Element from a parameter
+// that infers the type of the whole argument.
+@(private = "file")
+borrow_slice_pattern :: proc(p: ^checker.Program, template: ^checker.Symbol_Info, index: u32) -> bool {
+	file := &p.files[template.file_index]
+	declaration := file.ast.nodes[template.decl_node]
+	if declaration.modify_block != parser.NO_NODE do return false
+	parameter := declaration.a
+	for _ in 0 ..< index {
+		if parameter == parser.NO_NODE do return false
+		parameter = file.ast.nodes[parameter].next
+	}
+	if parameter == parser.NO_NODE do return false
+	pattern := file.ast.nodes[file.ast.nodes[parameter].a]
+	return pattern.kind == .Type_Slice && pattern.flags == 0
+}
+
+@(private = "file")
+borrow_suffix :: proc(p: ^checker.Program, file: checker.File_Id, value: u32, parameter: checker.Type_Id, owner_token: u32, slots: []Slot, scratch := false) -> bool {
+	source := &p.files[file]
+	slice := source.ast.nodes[value]
+	if slice.kind != .Expr_Slice || slice.a == parser.NO_NODE || slice.b != parser.NO_NODE || slice.c != parser.NO_NODE ||
+	   (slice.flags & parser.NODE_FLAG_VARIADIC) != 0 || source.node_types[value] != parameter do return false
+	// A name or field chain has the same type when checked against the
+	// parameter. Bound the depth of the checker lvalue walk.
+	base := slice.a
+	for _ in 0 ..< checker.CHECK_RECURSION_DEPTH {
+		if source.ast.nodes[base].kind != .Expr_Selector do break
+		if source.ast.nodes[base].flags != 0 do return false
+		base = source.ast.nodes[base].a
+	}
+	if source.ast.nodes[base].kind != .Expr_Ident do return false
+	array_type := source.node_types[slice.a]
+	if !checker.type_id_valid(p, array_type) || !checker.can_borrow_array_argument(p, file, slice.a, parameter, array_type) ||
+	   p.types[array_type].is_aosoa do return false
+
+	tokens := source.ast.tokens
+	open := int(slice.token)
+	if open <= int(owner_token) || open + 3 >= len(tokens) do return false
+	if tokens[open].kind != .Left_Bracket || tokens[open + 1].kind != .Colon || tokens[open + 2].kind != .Right_Bracket do return false
+	before := tokens[open - 1].kind
+	after := tokens[open + 3].kind
+	if before != .Identifier && before != .Right_Paren do return false
+	if scratch {
+		close := tokens[open + 2]
+		gap := source.ast.source[close.start + close.length:tokens[open + 3].start]
+		if after != .Right_Paren && after != .Right_Brace && after != .Semicolon && after != .End_Of_File &&
+		   !strings.contains_byte(gap, '\n') do return false
+	} else if after != .Comma && after != .Right_Paren {
+		return false
+	}
+	for token in open - 1 ..= open + 3 {
+		if slots[token].replace do return false
+	}
+
+	// These boundaries cannot form a new token. The lexer omits only trivia
+	// in the gaps, so comments and their terminating newlines stay in place.
+	for token in open ..= open + 2 {
+		slots[token].replace = true
+		slots[token].replacement = ""
+	}
+	return true
+}
+
+@(private = "file")
+borrow_commit_scratch :: proc(p: ^checker.Program, file: checker.File_Id, group: parser.Ast_Node, slots: []Slot) -> bool {
+	source := &p.files[file]
+	tokens := source.ast.tokens
+	for node := group.a; node != parser.NO_NODE; node = source.ast.nodes[node].next {
+		item := source.ast.nodes[node]
+		if item.kind != .Stmt_Expr do continue
+		if item.a == parser.NO_NODE || int(item.token) + 1 >= len(tokens) || tokens[item.token + 1].kind != .Keyword_Using ||
+		   lexer.token_text(source.ast.source, tokens[item.token]) != "commit" do return false
+		scratch_type := source.node_types[item.a]
+		if !checker.type_id_valid(p, scratch_type) do return false
+		return borrow_suffix(p, file, item.a, scratch_type, item.token, slots, scratch = true)
+	}
+	return false
+}
+
+// Removes full-slice suffixes when the checked call or commit can borrow the same array place.
+simplify_borrows :: proc(p: ^checker.Program, file: checker.File_Id, slots: []Slot) -> bool {
+	if p.error_count != 0 || u32(file) >= p.file_count do return false
+	source := &p.files[file]
+	tokens := source.ast.tokens
+	if source.origin_file != file || source.place_file != 0 || len(slots) != len(tokens) do return false
+	// Parallel write checks inspect a bare scratch place differently from
+	// an explicit slice. This pass does not track the enclosing loop.
+	parallel := false
+	for node in u32(1) ..< source.ast.node_count {
+		if (source.ast.nodes[node].flags & parser.NODE_FLAG_PARALLEL) != 0 {
+			parallel = true
+			break
+		}
+	}
+	changed := false
+	for node in u32(1) ..< source.ast.node_count {
+		call := source.ast.nodes[node]
+		if !parallel && call.kind == .Stmt_Block && (call.flags & parser.NODE_FLAG_NEXT) != 0 {
+			if borrow_commit_scratch(p, file, call, slots) do changed = true
+			continue
+		}
+		if call.kind != .Expr_Call || call.a == parser.NO_NODE || call.b == parser.NO_NODE ||
+		   (call.flags & parser.NODE_FLAG_WITH) != 0 || !checker.type_id_valid(p, source.node_types[node]) do continue
+		if int(call.token) >= len(tokens) || tokens[call.token].kind != .Left_Paren do continue
+
+		callee := source.ast.nodes[call.a]
+		if callee.kind == .Expr_Ident {
+			// The parser also accepts type syntax after these spellings.
+			name := lexer.token_text(source.ast.source, tokens[callee.token])
+			if name == "size_of" || name == "align_of" || name == "offset_of" || name == "typeid_of" do continue
+		} else if callee.kind != .Expr_Selector || callee.a == parser.NO_NODE ||
+		          source.ast.nodes[callee.a].kind != .Expr_Ident || source.node_types[callee.a] != checker.TYPE_INVALID {
+			continue
+		}
+		named_symbol := source.node_symbols[call.a]
+		selected_symbol := source.node_symbols[node]
+		if named_symbol == 0 || named_symbol >= p.symbol_count || selected_symbol == 0 || selected_symbol >= p.symbol_count do continue
+		template := &p.symbols[named_symbol]
+		selected := &p.symbols[selected_symbol]
+		// In an overload group a bare array can select a different procedure.
+		if template.kind != .Proc || template.is_expand || template.removed || selected.kind != .Proc || selected.removed do continue
+		if !template.is_polymorphic && named_symbol != selected_symbol do continue
+		if selected.comptime_arg_mask != 0 || !checker.type_id_valid(p, selected.type_id) do continue
+		procedure_type := &p.types[selected.type_id]
+		if procedure_type.kind != .Proc || procedure_type.is_c_vararg do continue
+		_, variadic := checker.proc_variadic_index(p, selected.type_id)
+		if variadic do continue
+
+		parameters := p.fields[procedure_type.first_field:procedure_type.first_field + procedure_type.field_count]
+		position := u32(0)
+		for argument := call.b; argument != parser.NO_NODE; argument = source.ast.nodes[argument].next {
+			actual := source.ast.nodes[argument]
+			value := argument
+			index := position
+			if actual.kind == .Field_Init {
+				name := lexer.token_text(source.ast.source, tokens[actual.token])
+				value = actual.a
+				index = u32(len(parameters))
+				for parameter, candidate in parameters {
+					if parameter.name == name {
+						index = u32(candidate)
+						break
+					}
+				}
+			} else {
+				position += 1
+			}
+			if index >= u32(len(parameters)) || value == parser.NO_NODE do break
+			parameter := parameters[index].type_id
+			value_type := source.node_types[value]
+			if !checker.type_id_valid(p, parameter) || !checker.type_id_valid(p, value_type) do break
+			if actual.kind != .Field_Init && !template.is_polymorphic &&
+			   p.types[value_type].kind == .Tuple && p.types[parameter].kind != .Tuple {
+				position += p.types[value_type].field_count - 1
+				continue
+			}
+			if source.ast.nodes[value].kind != .Expr_Slice || p.types[parameter].kind != .Slice do continue
+			if template.is_polymorphic && !borrow_slice_pattern(p, template, index) do continue
+			if borrow_suffix(p, file, value, parameter, call.token, slots) do changed = true
+		}
+	}
+	return changed
+}
