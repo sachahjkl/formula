@@ -1392,6 +1392,71 @@ demand_walk_ast :: proc(p: ^Program, fi: File_Id, mi: Module_Id, imp_mask: u64, 
 	}
 }
 
+demand_proc_candidate :: proc(program: ^Program, symbol: ^Symbol_Info) -> bool {
+	return symbol.kind == .Proc && !symbol.is_polymorphic && !symbol.is_expand && !symbol.is_foreign && !symbol.checked && symbol.alias_target == 0 &&
+	u32(symbol.file_index) < program.file_count && u32(symbol.module_index) < program.module_count && symbol.decl_node != parser.NO_NODE
+}
+
+demand_proc_has_body :: proc(program: ^Program, symbol: ^Symbol_Info) -> bool {
+	return demand_proc_candidate(program, symbol) && !symbol.removed &&
+	program.files[symbol.file_index].ast.nodes[symbol.decl_node].c != parser.NO_NODE
+}
+
+demand_import_mask :: proc(program: ^Program, file: File_Id) -> u64 {
+	origin := &program.files[program.files[file].origin_file]
+	mask   := u64(0)
+
+	for index := origin.first_import; index < origin.first_import + origin.import_count; index += 1 {
+		alias := program.imports[index].alias
+		if len(alias) > 0 do mask |= u64(1) << u64(alias[0] & U64_BIT_INDEX_MASK)
+	}
+
+	return mask
+}
+
+demand_scan_symbol :: proc(p: ^Program, s: ^Symbol_Info, import_mask: u64, mod_blooms: []Demand_Mod_Bloom, reachable: []bool, queue: []u32, tail: ^int) {
+	if u32(s.file_index) >= p.file_count || u32(s.module_index) >= p.module_count || s.decl_node == parser.NO_NODE do return
+	if s.kind != .Proc && s.kind != .Global && s.kind != .Const do return
+	bloom := &mod_blooms[s.module_index]
+	if !bloom.has_candidates && import_mask == 0 do return
+	file   := &p.files[s.file_index]
+	decl   := &file.ast.nodes[s.decl_node]
+	tokens := file.ast.tokens
+	start  := int(decl.token) + 1
+	if start >= len(tokens) do return
+	if s.span_end > s.span_start {
+		low  := start
+		high := len(tokens)
+
+		for low < high {
+			middle := low + ((high - low) >> 1)
+			if tokens[middle].start < s.span_end && tokens[middle].kind != .End_Of_File {
+				low = middle + 1
+			} else {
+				high = middle
+			}
+		}
+
+		if low > start {
+			demand_scan_tokens_range(p, s.file_index, s.module_index, import_mask, bloom, start, low, reachable, queue, tail)
+		}
+	} else if s.kind == .Proc {
+		if decl.a != parser.NO_NODE do demand_walk_ast(p, s.file_index, s.module_index, import_mask, bloom, decl.a, false, reachable, queue, tail)
+		if decl.c != parser.NO_NODE do demand_walk_ast(p, s.file_index, s.module_index, import_mask, bloom, decl.c, true, reachable, queue, tail)
+	} else if decl.b != parser.NO_NODE {
+		demand_walk_ast(p, s.file_index, s.module_index, import_mask, bloom, decl.b, true, reachable, queue, tail)
+	}
+}
+
+check_demanded_wave :: proc(program: ^Program, procedures: []u32, original_count: u32) {
+	check_bodies_list(program, procedures)
+
+	// A body can lift another procedure or instantiate a template.
+	for sid := original_count; sid < program.symbol_count; sid += 1 {
+		check_single_proc_body(program, sid)
+	}
+}
+
 demand_scan_file_resolved_refs :: proc(p: ^Program, fi: File_Id, reachable: []bool, next_list: []u32, next_count: ^int) #no_bounds_check {
 	f     := &p.files[fi]
 	ns    := f.node_symbols
@@ -1416,13 +1481,11 @@ demand_scan_file_resolved_refs :: proc(p: ^Program, fi: File_Id, reachable: []bo
 		resolved := resolve_symbol_alias(p, sym_ref)
 		if resolved == 0 || resolved >= r_len || reachable[resolved] do continue
 		s := &p.symbols[resolved]
-		if s.kind == .Proc && !s.is_polymorphic && !s.is_expand && !s.is_foreign && !s.checked && s.alias_target == 0 {
-			if u32(s.file_index) < p.file_count && p.files[s.file_index].ast.nodes[s.decl_node].c != parser.NO_NODE {
-				reachable[resolved] = true
-				if next_count^ < len(next_list) {
-					next_list[next_count^] = resolved
-					next_count^ += 1
-				}
+		if demand_proc_candidate(p, s) && p.files[s.file_index].ast.nodes[s.decl_node].c != parser.NO_NODE {
+			reachable[resolved] = true
+			if next_count^ < len(next_list) {
+				next_list[next_count^] = resolved
+				next_count^ += 1
 			}
 		}
 	}
@@ -1434,49 +1497,29 @@ check_pass4_demand_driven :: proc(p: ^Program) {
 	r_raw, ok1  := memory.arena_allocate_bytes(p.arena, cap * size_of(bool), align_of(bool))
 	q_raw, ok2  := memory.arena_allocate_bytes_uninitialized(p.arena, cap * size_of(u32), align_of(u32))
 	s_raw, ok3  := memory.arena_allocate_bytes_uninitialized(p.arena, cap * size_of(u32), align_of(u32))
-	im_raw, ok4 := memory.arena_allocate_bytes(p.arena, int(p.file_count + 1) * size_of(u64), align_of(u64))
-	ft_raw, ok5 := memory.arena_allocate_bytes(p.arena, int(p.file_count + 1) * size_of(bool), align_of(bool))
-	bl_raw, ok6 := memory.arena_allocate_bytes(p.arena, int(p.module_count + 1) * size_of(Demand_Mod_Bloom), align_of(Demand_Mod_Bloom))
-	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 {
+	bl_raw, ok4 := memory.arena_allocate_bytes(p.arena, int(p.module_count + 1) * size_of(Demand_Mod_Bloom), align_of(Demand_Mod_Bloom))
+	if !ok1 || !ok2 || !ok3 || !ok4 {
 		for sid := u32(1); sid < p.symbol_count; sid += 1 {
 			check_single_proc_body(p, sid)
 		}
 
 		return
 	}
-	reachable    := ([^]bool)(raw_data(r_raw))[:cap]
-	queue        := ([^]u32)(raw_data(q_raw))[:cap]
-	proc_sids    := ([^]u32)(raw_data(s_raw))[:cap]
-	imp_masks    := ([^]u64)(raw_data(im_raw))[:p.file_count + 1]
-	file_touched := ([^]bool)(raw_data(ft_raw))[:p.file_count + 1]
-	mod_blooms   := ([^]Demand_Mod_Bloom)(raw_data(bl_raw))[:p.module_count + 1]
-	q_head       := 0
-	q_tail       := 0
-
-	// Precompute the first-byte mask of the imports visible in each file.
-	for fi := u32(0); fi < p.file_count; fi += 1 {
-		f    := &p.files[fi]
-		orig := f.origin_file
-		of   := &p.files[orig]
-		mask := u64(0)
-
-		for ii := of.first_import; ii < of.first_import + of.import_count; ii += 1 {
-			al := p.imports[ii].alias
-			if len(al) > 0 {
-				mask |= u64(1) << u64(al[0] & U64_BIT_INDEX_MASK)
-			}
-		}
-
-		imp_masks[fi] = mask
-	}
+	reachable  := ([^]bool)(raw_data(r_raw))[:cap]
+	queue      := ([^]u32)(raw_data(q_raw))[:cap]
+	proc_sids  := ([^]u32)(raw_data(s_raw))[:cap]
+	mod_blooms := ([^]Demand_Mod_Bloom)(raw_data(bl_raw))[:p.module_count + 1]
+	q_tail     := 0
+	procedure_count  := 0
+	unreached_count  := 0
+	windows_target   := p.target_os == "Windows"
+	known_procedures := u32(0)
 
 	// A symbol can become reachable after its name enters the filter. Extra names only cost lookups.
-	windows_target := p.target_os == "Windows"
-
 	for sid := u32(1); sid < initial_sym_count; sid += 1 {
 		s := &p.symbols[sid]
 		module_index := s.module_index
-		if u32(module_index) >= p.module_count || reachable[sid] do continue
+		if u32(module_index) >= p.module_count do continue
 		if s.alias_target == 0 {
 			if s.kind == .Proc {
 				mod := &p.modules[module_index]
@@ -1486,8 +1529,20 @@ check_pass4_demand_driven :: proc(p: ^Program) {
 				if module_index == 0 || mod.owned || s.is_export || s.is_init || s.is_test || is_synthetic ||
 				mod.path == "base:prelude" || (s.name == "hosted_initialize_args" && mod.name == "os") ||
 				(windows_target && s.name == "startup" && mod.output_path == WINDOWS_START_PATH) {
-					demand_enqueue_sym(p, sid, reachable, queue, &q_tail)
+					reachable[sid] = true
+					queue[q_tail]  = sid
+					q_tail        += 1
+					if !s.is_foreign && !s.is_polymorphic do known_procedures += 1
+					if demand_proc_candidate(p, s) {
+						proc_sids[procedure_count] = sid
+						procedure_count += 1
+					}
 					continue
+				}
+				if demand_proc_has_body(p, s) {
+					proc_sids[procedure_count] = sid
+					procedure_count += 1
+					unreached_count += 1
 				}
 			} else if s.kind == .Global && !s.is_polymorphic {
 				demand_enqueue_sym(p, sid, reachable, queue, &q_tail)
@@ -1500,58 +1555,66 @@ check_pass4_demand_driven :: proc(p: ^Program) {
 		}
 	}
 
+	if p.progress != nil do p.progress.procedures_known.add(known_procedures, .Relaxed)
+
+	if unreached_count == 0 {
+		check_demanded_wave(p, proc_sids[:procedure_count], initial_sym_count)
+		return
+	}
+
+	root_end := q_tail
+
 	for ci in u32(0)..<p.context_default_count {
 		cd := p.context_defaults[ci]
 		if cd.value_node != parser.NO_NODE && u32(cd.file_index) < p.file_count {
 			mi := p.files[cd.file_index].module_index
 			if u32(mi) >= p.module_count do continue
 			bl := &mod_blooms[mi]
-			im := imp_masks[cd.file_index]
+			im := demand_import_mask(p, cd.file_index)
 			if bl.has_candidates || im != 0 {
 				demand_walk_ast(p, cd.file_index, mi, im, bl, cd.value_node, true, reachable, queue, &q_tail)
 			}
 		}
 	}
 
-	// BFS over contiguous declaration token spans using per-module Bloom filters.
-	for q_head < q_tail {
-		sid    := queue[q_head]
-		q_head += 1
-		s      := &p.symbols[sid]
-		if u32(s.file_index) >= p.file_count || u32(s.module_index) >= p.module_count || s.decl_node == parser.NO_NODE do continue
-		if s.kind != .Proc && s.kind != .Global && s.kind != .Const do continue
-		im := imp_masks[s.file_index]
-		bl := &mod_blooms[s.module_index]
-		if !bl.has_candidates && im == 0 do continue
-		f       := &p.files[s.file_index]
-		dn      := &f.ast.nodes[s.decl_node]
-		toks    := f.ast.tokens
-		t_start := int(dn.token) + 1
-		if t_start >= len(toks) do continue
-		if s.span_end > s.span_start {
-			lo         := t_start
-			hi         := len(toks)
-			target_end := s.span_end
+	// Context defaults can reach the last missing bodies without scanning the ordinary roots.
+	// Pop only their work. The reachable set prevents a second visit from the roots.
+	for q_tail > root_end {
+		q_tail -= 1
+		symbol := &p.symbols[queue[q_tail]]
+		if demand_proc_has_body(p, symbol) {
+			unreached_count -= 1
+			if unreached_count == 0 {
+				check_demanded_wave(p, proc_sids[:procedure_count], initial_sym_count)
+				return
+			}
+		}
+		if u32(symbol.file_index) < p.file_count {
+			mask := demand_import_mask(p, symbol.file_index)
+			demand_scan_symbol(p, symbol, mask, mod_blooms, reachable, queue, &q_tail)
+		}
+	}
 
-			for lo < hi {
-				mid := lo + ((hi - lo) >> 1)
-				if toks[mid].start < target_end && toks[mid].kind != .End_Of_File {
-					lo = mid + 1
-				} else {
-					hi = mid
-				}
-			}
+	im_raw, masks_ok := memory.arena_allocate_bytes(p.arena, int(p.file_count + 1) * size_of(u64), align_of(u64))
+	ft_raw, touch_ok := memory.arena_allocate_bytes(p.arena, int(p.file_count + 1) * size_of(bool), align_of(bool))
+	if !masks_ok || !touch_ok {
+		for sid := u32(1); sid < p.symbol_count; sid += 1 {
+			check_single_proc_body(p, sid)
+		}
 
-			if lo > t_start {
-				demand_scan_tokens_range(p, s.file_index, s.module_index, im, bl, t_start, lo, reachable, queue, &q_tail)
-			}
-		} else {
-			if s.kind == .Proc {
-				if dn.a != parser.NO_NODE do demand_walk_ast(p, s.file_index, s.module_index, im, bl, dn.a, false, reachable, queue, &q_tail)
-				if dn.c != parser.NO_NODE do demand_walk_ast(p, s.file_index, s.module_index, im, bl, dn.c, true, reachable, queue, &q_tail)
-			} else if dn.b != parser.NO_NODE {
-				demand_walk_ast(p, s.file_index, s.module_index, im, bl, dn.b, true, reachable, queue, &q_tail)
-			}
+		return
+	}
+	imp_masks    := ([^]u64)(raw_data(im_raw))[:p.file_count + 1]
+	file_touched := ([^]bool)(raw_data(ft_raw))[:p.file_count + 1]
+
+	for fi := u32(0); fi < p.file_count; fi += 1 {
+		imp_masks[fi] = demand_import_mask(p, File_Id(fi))
+	}
+
+	for head := 0; head < q_tail; head += 1 {
+		symbol := &p.symbols[queue[head]]
+		if u32(symbol.file_index) < p.file_count {
+			demand_scan_symbol(p, symbol, imp_masks[symbol.file_index], mod_blooms, reachable, queue, &q_tail)
 		}
 	}
 
@@ -1560,12 +1623,9 @@ check_pass4_demand_driven :: proc(p: ^Program) {
 
 	for sid := u32(1); sid < initial_sym_count; sid += 1 {
 		if !reachable[sid] do continue
-		s := &p.symbols[sid]
-		if s.kind == .Proc && !s.is_polymorphic && !s.is_expand && !s.is_foreign && !s.checked && s.alias_target == 0 {
-			if u32(s.file_index) < p.file_count && u32(s.module_index) < p.module_count && s.decl_node != parser.NO_NODE {
-				proc_sids[pcount] = sid
-				pcount += 1
-			}
+		if demand_proc_candidate(p, &p.symbols[sid]) {
+			proc_sids[pcount] = sid
+			pcount += 1
 		}
 	}
 
@@ -1575,12 +1635,7 @@ check_pass4_demand_driven :: proc(p: ^Program) {
 	wave_sids       := proc_sids[:pcount]
 
 	for len(wave_sids) > 0 {
-		check_bodies_list(p, wave_sids)
-
-		// Check any newly created symbols (anonymous proc literals, polymorphic instantiations).
-		for new_sid := prev_sym_end; new_sid < p.symbol_count; new_sid += 1 {
-			check_single_proc_body(p, new_sid)
-		}
+		check_demanded_wave(p, wave_sids, prev_sym_end)
 
 		// Linearly scan `node_symbols` of files touched in this wave + any newly cloned files
 		// so any dynamically discovered callee (e.g. via `using`, proc groups, or poly templates) is checked too.

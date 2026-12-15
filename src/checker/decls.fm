@@ -984,21 +984,31 @@ register_proc_symbol :: proc(p: ^Program, f: ^Source_File, fi: File_Id, declarat
 	f.node_symbols[declaration] = sid
 }
 
+plain_procedure :: proc(node: ^parser.Ast_Node) -> bool {
+	return node.kind == .Decl_Proc && node.flags == 0 && node.contracts == 0 && node.notes == parser.NO_NODE && node.attribute_metadata == parser.NO_NODE
+}
+
 @(private = "file")
 register_prepared_procedures :: proc(p: ^Program, mi: Module_Id, fi: File_Id, records: []Prepared_Procedure) -> bool #no_bounds_check {
-	f      := &p.files[fi]
-	mod    := &p.modules[mi]
-	source := f.ast.source
+	f        := &p.files[fi]
+	mod      := &p.modules[mi]
+	source   := f.ast.source
+	capacity := u32(len(mod.sym_hash))
+	reserved := (mod.symbol_count + u32(len(records))) * 2 <= capacity
+	first    := p.symbol_count
 
 	for record in records {
 		if p.table_full do return false
 		program_set_place(p, fi, record.token)
-		name        := source[record.name_start:record.name_start + record.name_length]
-		slot, found := module_decl_slot(p, mod, fi, record.token, name, record.name_hash, false)
+		name  := source[record.name_start:record.name_start + record.name_length]
+		slot  := record.name_hash & (capacity - 1) if reserved else u32(0)
+		found := reserved && mod.sym_hash[slot].sid == 0
+		if !found do slot, found = module_decl_slot(p, mod, fi, record.token, name, record.name_hash, false)
 		sid, symbol := module_alloc_symbol_at_slot(p, mi, name, record.name_hash, slot) if found else module_alloc_symbol_hashed(p, mi, name, record.name_hash)
 		register_proc_symbol(p, f, fi, record.declaration, record.span_start, record.span_end, sid, symbol)
 	}
 
+	if !p.table_full do record_procedure_run(&p.plain_procedures, first, p.symbol_count)
 	return true
 }
 
@@ -1069,6 +1079,7 @@ register_decl_list :: proc(p: ^Program, mi: Module_Id, fi: File_Id, head: u32, p
 		if nk == .Decl_Proc {
 			sid, s := module_alloc_symbol_at_slot(p, mi, dname, dhash, insert_slot) if has_slot else module_alloc_symbol_hashed(p, mi, dname, dhash)
 			register_proc_symbol(p, f, fi, decl, n.span_start, n.span_end, sid, s)
+			if plain_procedure(&f.ast.nodes[decl]) do record_procedure_run(&p.plain_procedures, sid, sid + 1)
 			if n.attribute_metadata != parser.NO_NODE {
 				token := parser.attribute_tokens(f.ast.nodes, n.attribute_metadata).link_name
 				if token != 0 {
@@ -1981,7 +1992,7 @@ resolve_single_proc_decl :: proc(p: ^Program, sid: u32) {
 pass2_resolve_type_or_pending :: proc(wp: ^Program, w: ^Pass2_Proc_Worker, file_index: File_Id, node: u32) -> Type_Id {
 	if node == parser.NO_NODE do return TYPE_INVALID
 	f := &wp.files[file_index]
-	n := f.ast.nodes[node]
+	n := &f.ast.nodes[node]
 	if n.kind == .Type_Pointer && (n.flags & parser.NODE_FLAG_VOLATILE) == 0 && n.a != parser.NO_NODE {
 		wp.in_pointer_type_depth += 1
 		elem := resolve_type_node(wp, file_index, n.a)
@@ -2099,13 +2110,16 @@ pass2_proc_worker_run :: proc(w: ^Pass2_Proc_Worker) {
 			param_count  := u32(0)
 			cur      := n.a
 			deferred := false
+			previous_type_node: ^parser.Ast_Node
+			previous_type := TYPE_INVALID
 
 			for cur != parser.NO_NODE && param_count < MAX_PROC_PARAMS {
-				fn := &f.ast.nodes[cur]
+				fn        := &f.ast.nodes[cur]
+				type_node := &f.ast.nodes[fn.a] if fn.a != parser.NO_NODE else nil
 				param_nodes[param_count]    = cur
 				param_variadic[param_count] = false
 				param_c_vararg[param_count] = false
-				is_cvar := (fn.flags & parser.NODE_FLAG_C_VARARG) != 0 || (fn.a != parser.NO_NODE && (f.ast.nodes[fn.a].flags & parser.NODE_FLAG_C_VARARG) != 0)
+				is_cvar := (fn.flags & parser.NODE_FLAG_C_VARARG) != 0 || (type_node != nil && (type_node.flags & parser.NODE_FLAG_C_VARARG) != 0)
 				if is_cvar {
 					if fn.next != parser.NO_NODE || abi_get_descriptor(wp, abi_id).variadic_arguments_rule == .None {
 						deferred = true
@@ -2117,10 +2131,13 @@ pass2_proc_worker_run :: proc(w: ^Pass2_Proc_Worker) {
 				}
 				param_any_int[param_count]  = (fn.flags & parser.NODE_FLAG_ANY_INT) != 0
 				param_no_alias[param_count] = (fn.flags & parser.NODE_FLAG_NO_ALIAS) != 0
-				if fn.a == parser.NO_NODE && fn.b != parser.NO_NODE {
-					deferred = true
-					break
-				} else if fn.a != parser.NO_NODE && f.ast.nodes[fn.a].kind == .Type_Slice && f.ast.nodes[fn.a].a == parser.NO_NODE {
+				if type_node == nil {
+					if fn.b != parser.NO_NODE {
+						deferred = true
+						break
+					}
+					param_types[param_count] = TYPE_INVALID
+				} else if type_node.kind == .Type_Slice && type_node.a == parser.NO_NODE {
 					cached_any_slice := wp.types[TYPE_ANY].slice_type
 					if cached_any_slice != TYPE_INVALID {
 						param_types[param_count] = cached_any_slice
@@ -2135,8 +2152,15 @@ pass2_proc_worker_run :: proc(w: ^Pass2_Proc_Worker) {
 					}
 					param_variadic[param_count] = true
 				} else {
-					param_types[param_count] = pass2_resolve_type_or_pending(wp, w, file_index, fn.a)
-					if fn.a != parser.NO_NODE && (f.ast.nodes[fn.a].flags & parser.NODE_FLAG_VARIADIC) != 0 {
+					// Grouped names share a type node. A plain name has no type arguments to evaluate again.
+					if type_node == previous_type_node && type_node.kind == .Type_Named && type_node.b == parser.NO_NODE && previous_type != TYPE_INVALID {
+						param_types[param_count] = previous_type
+					} else {
+						previous_type      = pass2_resolve_type_or_pending(wp, w, file_index, fn.a)
+						previous_type_node = type_node
+						param_types[param_count] = previous_type
+					}
+					if (type_node.flags & parser.NODE_FLAG_VARIADIC) != 0 {
 						param_variadic[param_count] = true
 					}
 				}
@@ -2436,6 +2460,8 @@ run_pass2_parallel_procs :: proc(p: ^Program, proc_sids: []u32) -> bool {
 	// Canonical serial join in ascending `sid` order: assigns bit-identical `Type_Id`s
 	// and replays any deferred procedures at their exact canonical slot.
 	resolved_pending: [MAX_PROC_PARAMS + MAX_PROC_RETURNS]Type_Id = ---
+	run_start := p.type_count
+	run_end   := run_start
 
 	for idx in 0..<count {
 		sid := proc_sids[idx]
@@ -2507,17 +2533,26 @@ run_pass2_parallel_procs :: proc(p: ^Program, proc_sids: []u32) -> bool {
 		}
 		sym.abi_id  = r.abi_id
 		sym.type_id = pid
+		// Deferred declarations and pending types can insert other layouts between signatures.
+		if u32(pid) != run_end {
+			record_procedure_run(&p.procedure_layouts, run_start, run_end)
+			run_start = u32(pid)
+		}
+		run_end = u32(pid) + 1
 		if r.no_notes do sym.notes_evaluated = true
 		if p.has_scope_type_ref {
 			validate_proc_scope_rules(p, sym.file_index, p.files[sym.file_index].ast.nodes[sym.decl_node].token, pid, sym.is_expand && !sym.is_foreign)
 		}
 	}
 
+	record_procedure_run(&p.procedure_layouts, run_start, run_end)
 	return true
 }
 
 // Resolves types, globals, signatures, proc groups, and constants for symbols in `[start_sid ..< p.symbol_count)`.
 resolve_symbol_range :: proc(p: ^Program, start_sid: u32) {
+	plain       := &p.plain_procedures
+	first_other := skip_procedures(plain, start_sid)
 	// Promote user-defined type aliases (`Alias :: Some_Struct`, `Wide_Table :: Hash_Table(u64, u64, 64)`,
 	// `Bytes :: collections.Dynamic_Array(u8)`) and proc aliases (`doubled :: twice`) from .Const.
 	any_alias := false
@@ -2527,7 +2562,7 @@ resolve_symbol_range :: proc(p: ^Program, start_sid: u32) {
 		for alias_changed {
 			alias_changed = false
 
-			for sid := start_sid; sid < p.symbol_count; sid += 1 {
+			for sid := first_other; sid < p.symbol_count; sid = skip_procedures(plain, sid + 1) {
 				if p.table_full do return
 				sym := &p.symbols[sid]
 				if sym.removed || sym.kind != .Const || sym.alias_target != 0 do continue
@@ -2614,7 +2649,7 @@ resolve_symbol_range :: proc(p: ^Program, start_sid: u32) {
 	}
 	// Flatten multi-hop alias chains so every alias records its final resolved kind and target.
 	if any_alias {
-		for sid := start_sid; sid < p.symbol_count; sid += 1 {
+		for sid := first_other; sid < p.symbol_count; sid = skip_procedures(plain, sid + 1) {
 			if p.table_full do return
 			sym := &p.symbols[sid]
 			if sym.alias_target == 0 do continue
@@ -2641,7 +2676,7 @@ resolve_symbol_range :: proc(p: ^Program, start_sid: u32) {
 	// Phase 2a: resolve all named types and polymorphic proc scope rules, and finalize all type layouts
 	// before procedure signatures resolve (enables lock-free parallel Pass 2 proc resolution).
 	if p.has_type_decls {
-		for sid := start_sid; sid < p.symbol_count; sid += 1 {
+		for sid := first_other; sid < p.symbol_count; sid = skip_procedures(plain, sid + 1) {
 			if p.table_full do return
 			sym := &p.symbols[sid]
 			if sym.removed || sym.alias_target != 0 || sym.is_polymorphic do continue
@@ -2727,7 +2762,7 @@ resolve_symbol_range :: proc(p: ^Program, start_sid: u32) {
 
 	// Phase 2c: resolve global variable types after all types and procedure signatures are known.
 	if p.has_global_decls {
-		for sid := start_sid; sid < p.symbol_count; sid += 1 {
+		for sid := first_other; sid < p.symbol_count; sid = skip_procedures(plain, sid + 1) {
 			if p.table_full do return
 			sym := &p.symbols[sid]
 			if sym.removed || sym.alias_target != 0 || sym.is_polymorphic || sym.kind != .Global do continue
@@ -2757,7 +2792,7 @@ resolve_symbol_range :: proc(p: ^Program, start_sid: u32) {
 		finalize_deferred_type_layouts(p)
 	}
 	if p.has_proc_group_decls {
-		for sid := start_sid; sid < p.symbol_count; sid += 1 {
+		for sid := first_other; sid < p.symbol_count; sid = skip_procedures(plain, sid + 1) {
 			if p.symbols[sid].kind == .Proc_Group && p.symbols[sid].alias_target == 0 {
 				resolve_proc_group_members(p, sid)
 			}
@@ -2765,7 +2800,7 @@ resolve_symbol_range :: proc(p: ^Program, start_sid: u32) {
 	}
 	// Evaluate non-`#run` constants first so compile-time notes can reference constant expressions.
 	if p.has_const_decls {
-		for sid := start_sid; sid < p.symbol_count; sid += 1 {
+		for sid := first_other; sid < p.symbol_count; sid = skip_procedures(plain, sid + 1) {
 			if p.table_full do return
 			sym := &p.symbols[sid]
 			if sym.removed || sym.is_polymorphic || sym.alias_target != 0 || sym.is_foreign do continue
@@ -2778,7 +2813,7 @@ resolve_symbol_range :: proc(p: ^Program, start_sid: u32) {
 		}
 
 		// Resolve top-level `#bake_arguments` procedure specializations after all proc signatures and constants are known.
-		for sid := start_sid; sid < p.symbol_count; sid += 1 {
+		for sid := first_other; sid < p.symbol_count; sid = skip_procedures(plain, sid + 1) {
 			if p.table_full do return
 			sym := &p.symbols[sid]
 			if sym.kind != .Const || sym.is_polymorphic || sym.alias_target != 0 || sym.const_evaluated do continue
@@ -2816,7 +2851,7 @@ resolve_symbol_range :: proc(p: ^Program, start_sid: u32) {
 	}
 	// Evaluate remaining constants (including top-level `#run` constants that inspect notes).
 	if p.has_const_decls {
-		for sid := start_sid; sid < p.symbol_count; sid += 1 {
+		for sid := first_other; sid < p.symbol_count; sid = skip_procedures(plain, sid + 1) {
 			if p.table_full do return
 			sym := &p.symbols[sid]
 			if sym.removed || sym.is_polymorphic || sym.alias_target != 0 || sym.is_foreign do continue
