@@ -9,6 +9,7 @@ Align field types in a struct. Split a group if alignment adds more than
 eight spaces. Keep the author's line breaks and argument groups in calls.
 
 Separate a type name from its opening brace in declarations and literals.
+Separate a procedure body from the no-return marker `!` as well.
 Keep punctuation forms such as `.{...}` intact.
 
 Separate procedures and the statements around a loop with a blank line.
