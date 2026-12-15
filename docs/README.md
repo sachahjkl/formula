@@ -69,8 +69,8 @@ indent_size = 2
 end_of_line = lf
 
 [tests/**.fm]
-formula_diagnostic.FM0001.severity = none
-formula_diagnostic.FM1001.severity = warning
+formula_diagnostic.A0001.severity = none
+formula_diagnostic.A1001.severity = warning
 ```
 
 The formatter reads `indent_style` (tab or space), `indent_size` (a positive number or tab),
@@ -81,16 +81,17 @@ A nearer file or later matching section overrides individual properties. Use `un
 
 ## Look up compiler errors
 
-A compiler error ends with a stable ID such as `[FM6008]`. The ID identifies the failed check even when the name or message changes.
-Use the [error catalogue](https://formula.modus.systems/errors/#FM6008) or the installed compiler:
+A diagnostic starts with its severity and ID, for example `error[E6008]:` or `warning[A0001]:`.
+The ID identifies the check even when its message or severity changes. With `-Werror`, the same warning becomes `error[A0001]:`.
+Use the [error catalogue](https://formula.modus.systems/errors/#E6008) or the installed compiler:
 
 ```sh
 formula check --list-errors
-formula check --explain FM6008
+formula check --explain E6008
 ```
 
-For example, `FM6008` means the name is not declared. Check the spelling and the scope of the declaration.
-For `FM8001`, compare the reported type with the expected type.
+For example, `E6008` means the name is not declared. Check the spelling and the scope of the declaration.
+For `E8001`, compare the reported type with the expected type.
 
 JSON reports the ID in `rule_id`. LPF reports it in `code`.
 EditorConfig and `-W` cannot disable mandatory errors.
@@ -112,8 +113,8 @@ In a matching `.editorconfig` section, set `formula_diagnostic.<ID>.severity`:
 Syntax and type errors always fail. Use these switches after `build` or `check`:
 
 ```sh
-formula build src -Wall -Wextra -Werror -Wno-error=FM2006
-formula check src -Wsimplify -Wno-FM1001
+formula build src -Wall -Wextra -Werror -Wno-error=A2006
+formula check src -Wsimplify -Wno-A1001
 formula check src -Werror=unused-import
 formula check src -Weverything
 ```
@@ -128,36 +129,36 @@ Groups override EditorConfig. Individual switches override groups. The last choi
 
 | ID | Rule | Default |
 |---|---|---|
-| FM0001 | Variable never read | warning |
-| FM0002 | Value overwritten before a read | warning |
-| FM0003 | Unused import | warning |
-| FM0004 | Unreachable statement | warning |
-| FM1001 | Use `.x` for `x = x` in a record | none |
-| FM1002 | Use `typeid_of(x)` for `typeid_of(type_of(x))` | none |
-| FM1003 | Infer an array literal from its elements or destination | none |
-| FM1004 | Borrow an array without a full slice | none |
-| FM1005 | Replace an array construction loop with `yield` | none |
-| FM1006 | Iterate over elements directly in `yield` | none |
-| FM1007 | Return a boolean condition directly | none |
-| FM1008 | Remove a comparison to `true` | none |
-| FM1009 | Negate instead of comparing to `false` | none |
-| FM1010 | Remove a double negation | none |
-| FM1011 | Remove a redundant type conversion | none |
-| FM1012 | Omit an explicit zero initializer | none |
-| FM1013 | Use a compound assignment | none |
-| FM1014 | Remove `else` after an unconditional return | none |
-| FM2001 | Self-assignment | none |
-| FM2002 | Identical branches | none |
-| FM2003 | Repeated condition | none |
-| FM2004 | Constant condition | none |
-| FM2005 | Local declaration hides an outer binding | none |
-| FM2006 | Unused parameter | none |
-| FM2007 | Unused private procedure | none |
+| A0001 | Variable never read | warning |
+| A0002 | Value overwritten before a read | warning |
+| A0003 | Unused import | warning |
+| A0004 | Unreachable statement | warning |
+| A1001 | Use `.x` for `x = x` in a record | none |
+| A1002 | Use `typeid_of(x)` for `typeid_of(type_of(x))` | none |
+| A1003 | Infer an array literal from its elements or destination | none |
+| A1004 | Borrow an array without a full slice | none |
+| A1005 | Replace an array construction loop with `yield` | none |
+| A1006 | Iterate over elements directly in `yield` | none |
+| A1007 | Return a boolean condition directly | none |
+| A1008 | Remove a comparison to `true` | none |
+| A1009 | Negate instead of comparing to `false` | none |
+| A1010 | Remove a double negation | none |
+| A1011 | Remove a redundant type conversion | none |
+| A1012 | Omit an explicit zero initializer | none |
+| A1013 | Use a compound assignment | none |
+| A1014 | Remove `else` after an unconditional return | none |
+| A2001 | Self-assignment | none |
+| A2002 | Identical branches | none |
+| A2003 | Repeated condition | none |
+| A2004 | Constant condition | none |
+| A2005 | Local declaration hides an outer binding | none |
+| A2006 | Unused parameter | none |
+| A2007 | Unused private procedure | none |
 
 `formula check` reports suggestions without editing files.
 For tools, `formula --format json check src` includes `rule_id`, byte `offset`, `place.length` and, for fixes, `help[].replace`.
 
-Preview selected fixes with `formula migrate --rule FM1004 --rule FM1005 src`.
+Preview selected fixes with `formula migrate --rule A1004 --rule A1005 src`.
 Use `--rule simplify` for all built-in simplifications, regardless of severity.
 Use `--enabled` instead for fixes enabled by EditorConfig, including silent fixes.
 Add `--check` to fail on pending changes or `--apply` to write the checked changes.
@@ -173,12 +174,14 @@ Build [the example driver](../examples/analyzer/main.fm) from a Formula checkout
 ```
 
 Use the same executable for the editor's `lpf` command.
-The example registers `TEAM001` for integer literals. It proposes `1_000_000` for `1000000`.
-Use `formula_diagnostic.TEAM001.severity = error` to enforce it.
+The example registers `TEAM0001` for integer literals. It proposes `1_000_000` for `1000000`.
+Use `formula_diagnostic.TEAM0001.severity = error` to enforce it.
 
 Pass a slice of `checker.Rule` to `driver.run(os.args, rules)`.
 Give each rule a unique ASCII identifier, a name, a default state, node kinds and a callback.
-IDs ignore case. Formula reserves the `FM` prefix.
+IDs use ASCII letters followed by at least four digits, with no numeric limit.
+Formula reserves the exact prefixes `E` for mandatory errors and `A` for built-in analyzers.
+Choose a project prefix such as `TRAME`, `MODUS` or `FRO`. The driver rejects duplicate IDs regardless of case.
 Rebuild the driver when you change the rules. Severity changes require no rebuild.
 
 Read `batch.nodes` as indices into `batch.ast.nodes`, `batch.types` and `batch.symbols`.

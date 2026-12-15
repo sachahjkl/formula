@@ -9,6 +9,12 @@ the offending name and its location. Assign the ID at the reporting site. Relate
 of one error share an ID. Never derive it from a message, line number or table index.
 Keep IDs after a wording change. Never reuse a retired ID.
 
+Use an ASCII letter prefix and at least four decimal digits. The suffix is text,
+not an integer. It can grow past 9999. Only the exact prefixes E (mandatory errors)
+and A (built-in analysis) belong to Formula. A project picks its own prefix.
+Reject duplicate IDs in the active registry without regard to ASCII case.
+Severity changes the label before the brackets, never the ID inside them.
+
 Use the existing diagnostic code field throughout the compiler, including workspace
 forwarding, JSON and LPF. Only analyzer rules enter severity selection. An error ID
 does not make a help note an edit. The CLI and site read the same catalogue.
@@ -17,7 +23,7 @@ Each entry names the constraint and gives a corrective action.
 ## The form
 
 ```
-src/net/resolve.fm:42:17: error: adresses is not declared
+src/net/resolve.fm:42:17: error[E6008]: adresses is not declared
    │
 40 │ resolve :: proc(host: string) -> (Address, Error) {
 41 │     addresses := lookup_hosts(host)
@@ -29,7 +35,7 @@ src/net/resolve.fm:42:17: error: adresses is not declared
 
 This is the form of scene 5 of [recordings.md](recordings.md), which is its acceptance spec. The frame and its colors are the widget of [terminal.md](terminal.md). Today the compiler writes the head, the line of the place with `|` as its gutter, and the notes; the rest comes with the terminal reporter ([command_line.md](command_line.md), step 4).
 
-- **The head** is `path:line:column: error: message` (or `warning:`), on one line, so editors and `grep` read it. A test names each head and each note that it expects in annotations on the line of the error (`// expected-error:`, `// expected-note:`, [../infrastructure/tests_as_code.md](../infrastructure/tests_as_code.md)).
+- **The head** is `path:line:column: error[E6008]: message` (or `warning[A0001]:`), on one line, so editors and `grep` read it. A test names each head and each note that it expects in annotations on the line of the error (`// expected-error:`, `// expected-note:`, [../infrastructure/tests_as_code.md](../infrastructure/tests_as_code.md)).
 - **The head names its subject**: its name, its value or its type, between backticks: `` `total_cont` is not declared ``, `` `300` does not fit in `u8` ``, ``the switch on `Color` does not handle each value``. A token is a subject too, between backticks and not apostrophes: ``expected `)` after arguments``. The head then reads alone, in JSON, in the list of problems of an editor, in a log of one line and in the language provider, which shows the head only. The caret and the line of code add the place; they never replace the subject. Decided on 2026-12-10 by the owner, who read `this name is not declared` and asked which name. A message builds its text only when a reader sees the error (`program_error_shown`, `src/checker/error_subjects.fm`), so a check that fails in an attempt costs no text. A fault of `#run` keeps the parts of its message instead (`Ct_Eval.error_parts`, `ct_fail_message`): a name as a slice of the source, a type, a value, or the kind of a node, which costs a copy and no text when an attempt clears the fault; `ct_error_report` writes it with the same words as the checker: ``the index `5` is outside a length of `3` ``, ``a pointer of the type `^Node` is nil``, `` `#run` does not evaluate a type assertion``. `formulatool check` refuses a message of `src/` and `library/lang/` that starts with `this ` and holds no backtick (`message_subject_check`). A construct with no name keeps `this` only next to its line of code, as the report of an internal error does for `this literal`.
 - **The lines of the source** follow, with their numbers and a gutter `│`: the line of the place and the lines around it that the span and the labels need, with a caret under the first byte and `~` under the rest of the token, and the label of the span after it. A tab of the source stays a tab under it, and the bytes that continue a UTF-8 character take no column, so the caret stands under its byte in any editor width of a tab.
 - **Notes** come after, indented by four spaces: `help:` proposes a change, `note:` gives a fact (the fields of a record, the range of a type), `expected:` the type that the place wants. A proposed name says where it is declared: `(declared at line 41)`, or `(declared at src/net/address.fm:12)` in another file.
@@ -106,9 +112,9 @@ failures.fm:34:16: error: index 5 is out of the bounds 0..<1
 
 Each analysis rule has a stable ID independent of its text and source location.
 The checker owns the rule catalog and the ordered diagnostic stream.
-`formula check --list-rules` reads this catalog. Text shows the ID after the message.
+`formula check --list-rules` reads this catalog. Text shows the ID after the severity.
 JSON and LPF carry the ID separately so tools never need to parse the message.
-Syntax, type and safety errors are mandatory. They are outside the catalog.
+Syntax, type and safety errors are mandatory. `formula check --list-errors` lists them separately.
 
 ### Purpose
 
@@ -117,10 +123,10 @@ Syntax, type and safety errors are mandatory. They are outside the catalog.
 
 ### Decisions
 
-- **A warning has the form of an error** with `warning:` in its head, its frame and its notes. It does not stop the build, and the line that ends the command counts both: `✗ 1 error, 1 warning in src/net  ·  check stopped after 63 ms`.
+- **A warning has the form of an error** with `warning[A0001]:` in its head, its frame and its notes. It does not stop the build, and the line that ends the command counts both: `✗ 1 error, 1 warning in src/net  ·  check stopped after 63 ms`.
 - **The checker gives them**, after it checks a body, so `formula check`, each build and the language provider show the same warnings. They come in the order of the source, for any count of threads, as the errors do.
 - **Each warning has a local fix that states the intent.** Remove the write, remove the variable, name it `_`, remove the import, remove the code.
-- **Resolve policy at the source file.** The same EditorConfig reader serves the formatter and checker. `formula_diagnostic.FM0001.severity` accepts `none`, `silent`, `suggestion`, `warning` and `error`. `unset` restores the rule default. The four correctness warnings default to warning. Syntax suggestions are opt-in. The policy cannot suppress compiler errors.
+- **Resolve policy at the source file.** The same EditorConfig reader serves the formatter and checker. `formula_diagnostic.A0001.severity` accepts `none`, `silent`, `suggestion`, `warning` and `error`. `unset` restores the rule default. The four correctness warnings default to warning. Syntax suggestions are opt-in. The policy cannot suppress compiler errors.
 - **Match once.** The commands layer registers typed AST analysis from the migration module. The checker supplies the checked file and enabled rules. Reuse migration decisions for field shorthand, value type IDs and inferred arrays. A suggestion carries the source span and replacement. Checking never edits files. Explicit migration must still work when a suggestion has error severity.
 - **`--warnings error` makes each warning fail the command.** It is for CI. It changes the exit code only, never the code that the compiler writes.
 - **Code that the project owns gets warnings; code that it does not own gets none**, as Cargo caps the lints of a crate of a registry. The project owns the root and each collection that `--collection` or `#collection` names. It does not own `base:`, `std:` and `formula:`, nor a collection that a pin of `--pins` verifies ([modules.md](modules.md), `pins.lex`): the hash of the pin fixes that source, and its user does not change it. Checking the folder of such a collection as the root shows its warnings, as any root does. Decided on 2026-12-10 by the owner; modus builds each of its modules as a root with its collections and no pin, so it sees the warnings of its library. The code of `base:`, `std:` and `formula:` holds no warning: the step `warnings` of `formulatool test` fails on one (decided on 2026-12-10: `formulatool check` runs no compiler, and the landing runs it before the compiler is built). It checks each folder of `library/` as a root, which gets warnings as any root does, with `src/driver`, `tools/formulatool`, the examples and the benchmarks, in 27 s. So a user never sees a warning that they cannot fix.

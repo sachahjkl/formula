@@ -20,7 +20,7 @@ flowchart TD
     Check --> Marks["Four checks on marks and bindings"]
     Check --> Batch["Shared typed tables<br/>batches of node indices"]
     Active --> Batch
-    Batch --> Builtin["FM1001–1014: simplifications<br/>FM2001–2007: quality checks"]
+    Batch --> Builtin["A1001–1014: simplifications<br/>A2001–2007: quality checks"]
     Batch --> Custom["Project callbacks"]
     Builtin --> Results["Ordered diagnostics and replacements"]
     Custom --> Results
@@ -34,12 +34,12 @@ flowchart TD
 
 ## Selection and fixes
 
-Expose each typed simplification once. FM1001–FM1014 report a byte range and a replacement.
+Expose each typed simplification once. A1001–A1014 report a byte range and a replacement.
 The editor offers one edit. Migration selects rule IDs or the effective policy, batches
 non-overlapping edits, then checks the result in memory. An enclosing edit takes precedence.
 Recheck nested matches on the next pass. Reject an unstable result before writing.
 Obsolete syntax still needs a token pass before the checker can build a typed tree.
-FM2001–FM2007 report suspicious code. Do not silently remove side effects.
+A2001–A2007 report suspicious code. Do not silently remove side effects.
 
 A silent rule supplies editor fixes without CLI output. Suggestions reach the editor and
 the CLI. Neither counts as a warning or an error. Store only builds without diagnostics
