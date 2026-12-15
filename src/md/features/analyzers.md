@@ -146,3 +146,27 @@ at the same offset. Never apply half a refactoring. For repeated simplifications
 reuse migration's outer-first passes and stability check. Recheck the proposed source
 before writing. A project-wide run must report skipped and failed files explicitly.
 Cross-file actions need a versioned workspace transaction before they can be enabled.
+
+## Shared parameters and host responsibilities
+
+`std:devenv/actions` owns the parameter schema and checks common to CLI and LPF.
+Use stable IDs for fields and choices. Labels are display text. A declared default
+and an explicit empty string are distinct from an absent argument. Check the schema
+once at registration. Validate supplied values before invoking a producer. Use bounded
+borrowed slices: a small form needs neither a map nor an allocation per resolution.
+The host collects text, identifiers, choices and booleans. The provider checks language
+syntax, scope and collisions against the same snapshot. Return errors by field ID.
+No callback can wait for UI input. A CLI invocation without required inputs fails.
+
+The provider proposes edits. The host owns the preview, document locks and undo.
+Stage edits against all original versions and check the virtual result. Commit one
+undo group only after every version still matches. Reject the entire plan on conflict.
+An editor without workspace transactions must decline multi-document actions.
+For disk writes, recovery requires a journal. Renaming each file separately does not
+give readers an atomic workspace snapshot.
+
+Bind editor trust to the canonical root, compiler identity and a verified digest of
+executable inputs. Check before discovery evaluates project code, including build
+programs and compile-time execution. Run only the authorized snapshot. On revocation,
+stop the provider and discard pending handles. Built-in analysis is safe in an
+untrusted project only if the host also prevents other project code from running.
