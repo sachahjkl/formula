@@ -3,6 +3,7 @@
 // Shared typed-program tables (`Program`, `Module_Info`, `Source_File`,
 // `Symbol_Info`, `Type_Info`, `Local_Info`), primitive/builtin IDs, and diagnostics.
 
+#import "base:target"
 #import "std:devenv/editorconfig"
 #import "std:memory"
 #import "std:os"
@@ -128,8 +129,7 @@ Program_Table :: enum u8 {
 // One for each member of `Program_Table`; `Program.tables` is indexed by `int(table)`.
 PROGRAM_TABLE_COUNT :: 21
 
-// An add that passes the committed part of a table commits up to the next multiple of this step. Windows reserves
-// address space in units of 64 KiB, so each table starts on such a boundary.
+// The default step for contiguous growth. Windows reserves address space in units of 64 KiB.
 TABLE_COMMIT_STEP :: 64 * 1024
 // The unit of a commit of a range that starts past the committed part (the ranges of the workers of pass 4).
 TABLE_PAGE_BYTES :: 4096
@@ -173,6 +173,14 @@ program_table_shape :: proc "contextless" (table: Program_Table) -> (entry_size:
 	case .Group_Members: return size_of(u32), CAP_GROUP_MEMBERS
 	}
 	return 0, 0
+}
+
+// Large dense tables can use transparent huge pages on Linux.
+program_table_alignment :: proc "contextless" (table: Program_Table) -> int {
+	#if target.OS == .Linux {
+		if table == .Types || table == .Fields || table == .Symbols do return HUGE_PAGE_SIZE_BYTES
+	}
+	return TABLE_COMMIT_STEP
 }
 
 // The name of a table in the message of a full table.
@@ -299,14 +307,19 @@ program_table_commit_range :: proc(p: ^Program, table: Program_Table, first: int
 	if os.vmem_commit(rawptr(uintptr(held.base) + uintptr(start)), uint(stop - start)) != .None do program_table_refused(table)
 }
 
-// Commits the first `end_bytes` of a table, up to the next multiple of `TABLE_COMMIT_STEP`.
+// Commits the first `end_bytes` of a table, rounded to the next growth step.
 @(cold)
 program_table_commit_bytes :: proc(held: ^Table_Memory, table: Program_Table, end_bytes: int) {
 	if end_bytes <= held.committed_bytes do return
-	end := memory.align_forward(end_bytes, TABLE_COMMIT_STEP)
+	step := TABLE_COMMIT_STEP
+	if end_bytes > HUGE_PAGE_SIZE_BYTES do step = program_table_alignment(table)
+	end := memory.align_forward(end_bytes, step)
 	if end > held.reserved_bytes do end = held.reserved_bytes
 	start := held.committed_bytes
 	if os.vmem_commit(rawptr(uintptr(held.base) + uintptr(start)), uint(end - start)) != .None do program_table_refused(table)
+	#if target.OS == .Linux {
+		if step == HUGE_PAGE_SIZE_BYTES do program_table_advise_huge_pages(held.base, start, end)
+	}
 	held.committed_bytes = end
 	held.committed       = min(end / held.entry_size, held.capacity)
 }
@@ -866,28 +879,49 @@ Symbol_Kind :: enum u8 {
 	Module,
 }
 
+// The first 64 bytes group declaration identity and the fields pass 4 reads to find reachable bodies.
+// Each symbol takes 232 bytes.
 Symbol_Info :: struct {
-	name:      string,
-	link_name: string,
+	name:         string,
+	alias_target: u32,
+	next_module_sym: u32,
+	kind: Symbol_Kind,
+	is_polymorphic: bool,
+	is_expand:      bool,
+	is_foreign:     bool,
+	checked:        bool,
+	// The check of the body runs (`check_single_proc_body`): a `#run` in the body that calls the procedure meets a cycle.
+	body_checking: bool,
+	removed:       bool,
+	is_asm:        bool,
+	is_private_file: bool,
+	is_export:       bool,
+	is_init:         bool,
+	is_test:         bool,
+	waited:       bool,
+	is_private:   bool,
+	uses_context: bool,
+	marks:        u8, // SYMBOL_MARK_*
+	file_index:   File_Id,
+	module_index: Module_Id,
+	decl_node:    u32,
+	span_start:   u32,
+	span_end:     u32,
+	type_id:      Type_Id,
+
+	link_name:      string,
 	foreign_module: string,
 	const_string:   string,
 	const_value:    i64,
 	// The high half of an untyped integer constant that does not fit in 64 signed bits, when `const_wide`
 	// (src/md/features/language.md, "An untyped integer constant is exact").
-	const_high:   u64,
-	nested_scope: ^Nested_Scope,
-	module_index: Module_Id,
-	file_index:   File_Id,
-	decl_node:    u32,
-	type_id:      Type_Id,
+	const_high:        u64,
+	nested_scope:      ^Nested_Scope,
 	const_comptime_id: u32,
 	name_hash:         u32,
-	next_module_sym:   u32,
-	alias_target:      u32,
 	abi_id: Abi_Id,
 	context_use_file:  File_Id,
 	context_use_tok:   u32,
-	simd_bytes:        u8,
 	comptime_arg_mask: u32,
 	first_local:       u32,
 	local_count:       u32,
@@ -897,12 +931,10 @@ Symbol_Info :: struct {
 	rodata_offset:     u32,
 	code_offset:       u32,
 	code_size:         u32,
-	span_start:        u32,
-	span_end:        u32,
-	first_note:      u32,
-	note_count:      u32,
-	closure_info_id: u32, // 1-based index into Program.closures (0 = not a closure/thunk proc)
-	kind: Symbol_Kind,
+	first_note:        u32,
+	note_count:        u32,
+	closure_info_id:   u32, // 1-based index into Program.closures (0 = not a closure/thunk proc)
+	simd_bytes:        u8,
 	calling_convention: Calling_Convention,
 	const_evaluated:    bool,
 	const_wide:         bool,
@@ -917,35 +949,17 @@ Symbol_Info :: struct {
 	// `const_aggregate_settle` ran: the aggregate value is a literal that the code generator writes, or `const_comptime_id`.
 	const_settled: bool,
 	// `declaration_cycle_error` reported this declaration: each later check that meets the cycle stays silent.
-	cycle_reported: bool,
-	is_polymorphic: bool,
-	is_expand:      bool,
-	is_foreign:     bool,
-	is_export:      bool,
-	is_init:        bool,
-	is_asm:         bool,
-	is_test:        bool,
-	is_private:     bool,
-	is_private_file: bool,
+	cycle_reported:  bool,
 	is_cold:         bool,
 	is_pure:         bool,
 	require_results: bool,
 	is_static_local: bool,
 	is_thread_local: bool,
-	uses_context:    bool,
 	has_push_context:   bool,
 	calls_indirect_ctx: bool,
-	checked: bool,
-	// The check of the body runs (`check_single_proc_body`): a `#run` in the body that calls the procedure meets a cycle.
-	body_checking: bool,
-	waited:        bool,
-	delivered:     bool,
-	wave_closed:   bool,
-	removed:       bool,
+	delivered:       bool,
+	wave_closed:     bool,
 	notes_evaluated: bool,
-	// The marks of the symbol (`SYMBOL_MARK_*`). They take the last byte of padding of the record, so it keeps 216
-	// bytes, which each copy of a symbol moves.
-	marks: u8,
 }
 
 // A foreign procedure: only a Windows newer than `target.OS_MINIMUM` exports it first, so it is a weak import. A
@@ -2121,14 +2135,17 @@ program_create :: proc(arena: ^memory.Arena) -> (program: Program, ok: bool) {
 		place_file  = NO_FILE,
 	}
 
-	// One reservation holds every table (plus uncommitted overflow slack) and the demand-zero type intern hash table;
-	// each starts on a multiple of the commit step.
+	// One reservation holds every table, its overflow slack and the demand-zero type intern hash table.
 	intern_bytes      := memory.align_forward(int(TYPE_INTERN_BUCKETS) * size_of(Type_Id), TABLE_COMMIT_STEP)
 	reservation_bytes := intern_bytes
 
 	for index in 0..<PROGRAM_TABLE_COUNT {
-		entry_size, capacity := program_table_shape(Program_Table(index))
+		table := Program_Table(index)
+		entry_size, capacity := program_table_shape(table)
 		reservation_bytes    += memory.align_forward(entry_size * (capacity + TABLE_OVERFLOW_SLACK), TABLE_COMMIT_STEP)
+		alignment := program_table_alignment(table)
+		// The reservation base can have only base-page alignment.
+		if alignment > TABLE_COMMIT_STEP do reservation_bytes += alignment - TABLE_PAGE_BYTES
 	}
 
 	reservation, reserve_error := os.vmem_reserve(uint(reservation_bytes))
@@ -2138,13 +2155,19 @@ program_create :: proc(arena: ^memory.Arena) -> (program: Program, ok: bool) {
 		program_destroy(&p)
 		return Program {}, false
 	}
-	table_offset := intern_bytes
+	reservation_base := int(uintptr(raw_data(reservation)))
+	table_offset     := intern_bytes
 
 	for index in 0..<PROGRAM_TABLE_COUNT {
-		entry_size, capacity := program_table_shape(Program_Table(index))
+		table := Program_Table(index)
+		entry_size, capacity := program_table_shape(table)
+		alignment := program_table_alignment(table)
+		if alignment > TABLE_COMMIT_STEP {
+			table_offset = memory.align_forward(reservation_base + table_offset, alignment) - reservation_base
+		}
 		table_bytes := memory.align_forward(entry_size * (capacity + TABLE_OVERFLOW_SLACK), TABLE_COMMIT_STEP)
 		p.tables[index] = Table_Memory {
-			base = ([^]u8)(uintptr(raw_data(reservation)) + uintptr(table_offset)),
+			base = ([^]u8)(uintptr(reservation_base + table_offset)),
 			.entry_size,
 			.capacity,
 			reserved_bytes = table_bytes,
