@@ -90,11 +90,12 @@
 
 - **Six passes** (`check_program`, `checker/pass4.fm`): 1 registers the symbols of each module; 2 expands `#if` and `#insert` in waves and resolves types, layouts, signatures and constants; 3 checks `#assert` and the default parameters; 4 checks the bodies; 5 closes `uses_context` over the call graph; 6 runs the top-level `#run` directives.
 - **Prepare declaration names while the syntax is hot.** File workers and chunk workers use the same procedure to collect ordinary procedure indexes, name spans and hashes in source order. Registration reads these dense records instead of chasing a linked list across the entire syntax tree. The ordinary registration code still owns symbol IDs, duplicate checks and all diagnostics. If storage is unavailable, the original chain remains authoritative.
+- **Large file reads use full pages.** On Linux, request huge pages only for the aligned interior of the read buffer. Adjacent arena allocations keep their own policy.
 - **Prepared names use the reserved module table.** A batch that fits at the current load factor can fill vacant home slots directly. Collisions still use the ordinary duplicate checks.
+- **A name hash belongs to its index.** Keep it in the module hash slot, not in every symbol. When the index grows, hash names in declaration order to preserve lookup order.
 - **Startup visits symbols in declaration order.** Count reachable globals and initializers per module, then fill their slices in reverse module order. Plain procedures cannot be initializers or exports. Skip their run unless the image needs the entire root module.
 - **Pass 2 resolves the procedure signatures on workers**, and a join on one thread interns their pending types in symbol order ([units.md](units.md), "The state of layer 2 in pure Formula").
   - The signature join writes each procedure type in place. Below the pending type range, new slots start zeroed. Above that boundary a previous body check can leave a temporary type, so clear the slot first.
-- **Large file reads use full pages.** On Linux, request huge pages only for the aligned interior of the read buffer. Adjacent arena allocations keep their own policy.
   - Grouped parameter names can share a type node. Reuse its resolved type within the signature when the node is identical and resolution has no pending work.
   - Keep the longest consecutive run in each append-only table. Plain procedures have no contracts, declaration notes or aliases. Joined procedure types have a finished layout. A gap ends a run, so a deferred declaration cannot hide another kind of entry. Shorter runs still use the ordinary checks.
   - Propagate indirect context calls even without a context read. Only procedures that read context need the final ABI and purity checks.
