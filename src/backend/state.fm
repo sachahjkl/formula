@@ -42,15 +42,9 @@ checked_proc_code_offset :: proc(program: ^checker.Program, sid: u32) -> u32 {
 	return s.code_offset
 }
 
-RODATA_STR_BUCKETS :: 16384
-RODATA_STR_DEDUP_MAX_LEN :: 4096
 CODEGEN_INIT_PATCH_GROW_CAP :: 4096
 CODEGEN_INIT_RODATA_OP_CAP :: 1024
 PAGE_SIZE :: 4096
-
-// FNV-1a 64-bit hash parameters.
-FNV1A_64_OFFSET_BASIS :: u64(0xCBF29CE484222325)
-FNV1A_64_PRIME :: u64(1099511628211)
 
 // Shared codegen sentinels and default buffer capacities.
 CODEGEN_INVALID_U32 :: u32(0xFFFF_FFFF)
@@ -58,11 +52,10 @@ CODEGEN_DEFAULT_CODE_CAP :: 16777216 // 16 MiB
 CODEGEN_DEFAULT_RODATA_CAP :: 2097152 // 2 MiB
 CODEGEN_DEFAULT_PATCH_CAP :: 524288
 
-Rodata_Str_Entry :: struct {
-	hash:   u64,
-	offset: u32,
+Rodata_String :: struct {
+	hash:   u32,
+	start:  u32, // Offset plus one. Zero marks an empty slot.
 	length: u32,
-	used:   bool,
 }
 
 RODATA_LOCAL_BIT :: u32(0x80000000)
@@ -107,16 +100,17 @@ Rodata_Check_Place :: struct {
 }
 
 Codegen :: struct {
-	arena:       ^memory.Arena,
-	ssa_arena:   memory.Arena, // reserved on first use (os.arena_reserve); empty until then
-	program:     ^checker.Program,
-	target:      Target_OS,
-	release:     bool,
-	no_simd:     bool,
-	machine:     ^Machine, // the machine of the program: the baseline under `--no-simd`
-	code:        encoder.Byte_Buffer,
-	rodata:      encoder.Byte_Buffer,
-	rodata_strs: []Rodata_Str_Entry,
+	arena:     ^memory.Arena,
+	ssa_arena: memory.Arena, // reserved on first use (os.arena_reserve); empty until then
+	program:   ^checker.Program,
+	target:    Target_OS,
+	release:   bool,
+	no_simd:   bool,
+	machine:   ^Machine, // the machine of the program: the baseline under `--no-simd`
+	code:      encoder.Byte_Buffer,
+	rodata:    encoder.Byte_Buffer,
+	rodata_strings:        []Rodata_String,
+	rodata_string_count:   u32,
 	rodata_load_offsets:   []u32, // image offsets plus one, indexed by loaded file
 	rodata_load_alignment: u32,
 	data_size: u32,
@@ -306,16 +300,14 @@ rodata_ensure_constant_object :: proc(cg: ^Codegen, obj_id: u32) -> u32 {
 	p := cg.program
 	if obj_id == 0 || obj_id >= p.constant_object_count do return 0
 	if len(cg.constant_object_ro_off) < int(p.constant_object_count) {
-		raw, ok := memory.arena_allocate_bytes_uninitialized(cg.arena, int(p.constant_object_count) * size_of(u32), align_of(u32))
+		grown, ok := memory.arena_allocate_slice_uninitialized(cg.arena, u32, len(p.constant_objects))
 		if !ok {
 			cg.failed = true
 			return 0
 		}
-		grown := ([^]u32)(raw_data(raw))[:p.constant_object_count]
+		copy(grown, cg.constant_object_ro_off)
 
-		for i in 0..<len(cg.constant_object_ro_off) do grown[i] = cg.constant_object_ro_off[i]
-
-		for i in len(cg.constant_object_ro_off)..<int(p.constant_object_count) do grown[i] = 0xFFFFFFFF
+		for i in len(cg.constant_object_ro_off)..<len(grown) do grown[i] = CODEGEN_INVALID_U32
 
 		cg.constant_object_ro_off = grown
 	}
@@ -329,15 +321,17 @@ rodata_ensure_constant_object :: proc(cg: ^Codegen, obj_id: u32) -> u32 {
 	reserve_one :: proc(cg: ^Codegen, id: u32, queue: ^[]u32, q_tail: ^int) -> u32 {
 		if cg.constant_object_ro_off[id] != 0xFFFFFFFF do return cg.constant_object_ro_off[id]
 		obj := &cg.program.constant_objects[id]
-		al  := obj.align if obj.align >= 1 else u32(1)
+		if obj.string_storage && obj.reloc_count == 0 {
+			offset := rodata_add_string(cg, transmute(string) obj.bytes[:len(obj.bytes) - 1])
+			cg.constant_object_ro_off[id] = offset
+			return offset
+		}
+		al := obj.align if obj.align >= 1 else u32(1)
 
 		for (cg.rodata.length % al) != 0 do encoder.emit_u8(&cg.rodata, 0)
 
 		off := cg.rodata.length
-		if len(obj.bytes) > 0 {
-			encoder.buffer_append_zeros(&cg.rodata, u32(len(obj.bytes)))
-			_ = memory.bytes_copy(cg.rodata.data[off:off + u32(len(obj.bytes))], obj.bytes)
-		}
+		encoder.buffer_append_bytes(&cg.rodata, obj.bytes)
 		cg.constant_object_ro_off[id] = off
 		if obj.reloc_count > 0 {
 			if q_tail^ >= len(queue^) {
@@ -604,51 +598,52 @@ rodata_jump_entry_target :: proc(cg: ^Codegen, entry: u32, symbol: u32) -> i64 #
 	return i64(checked_proc_code_offset(cg.program, symbol)) + i64(in_place)
 }
 
+@(private = "file")
+grow_rodata_strings :: proc(cg: ^Codegen) -> bool {
+	capacity := max(1024, len(cg.rodata_strings) * 2)
+	next, ok := memory.arena_allocate_slice(cg.arena, Rodata_String, capacity)
+	if !ok {
+		cg.failed = true
+		return false
+	}
+	mask := u32(capacity - 1)
+
+	for entry in cg.rodata_strings {
+		if entry.start == 0 do continue
+		slot := entry.hash & mask
+
+		for next[slot].start != 0 do slot = (slot + 1) & mask
+
+		next[slot] = entry
+	}
+
+	cg.rodata_strings = next
+	return true
+}
+
 rodata_add_string :: proc(cg: ^Codegen, text: string) -> u32 {
 	if cg.defer_rodata {
 		return add_rodata_op(cg, Rodata_Op {kind = .String, .text})
 	}
-	bytes := transmute([]u8) text
-	nlen  := u32(len(bytes))
-	// Large texts without a file identity do not use the content table.
-	if nlen <= RODATA_STR_DEDUP_MAX_LEN && len(cg.rodata_strs) == RODATA_STR_BUCKETS {
-		h := FNV1A_64_OFFSET_BASIS
-
-		for b in bytes {
-			h ~= u64(b)
-			h *= FNV1A_64_PRIME
-		}
-
-		mask := u32(RODATA_STR_BUCKETS - 1)
-		slot := u32(h) & mask
-
-		for probe in 0..<64 {
-			idx := (slot + u32(probe)) & mask
-			ent := cg.rodata_strs[idx]
-			if !ent.used {
-				offset := cg.rodata.length
-				encoder.buffer_append_bytes(&cg.rodata, bytes)
-				encoder.emit_u8(&cg.rodata, 0)
-				cg.rodata_strs[idx] = Rodata_Str_Entry {hash = h, .offset, length = nlen, used = true}
-				return offset
-			}
-			if ent.hash == h && ent.length == nlen {
-				same := true
-
-				for i in u32(0)..<nlen {
-					if cg.rodata.data[ent.offset + i] != bytes[i] {
-						same = false
-						break
-					}
-				}
-
-				if same do return ent.offset
-			}
-		}
+	if cg.rodata_string_count * 4 >= u32(len(cg.rodata_strings)) * 3 {
+		if !grow_rodata_strings(cg) do return 0
 	}
-	offset := cg.rodata.length
-	encoder.buffer_append_bytes(&cg.rodata, bytes)
-	encoder.emit_u8(&cg.rodata, 0)
+	bytes := transmute([]u8) text
+	hash  := checker.symbol_name_hash(text)
+	mask  := u32(len(cg.rodata_strings) - 1)
+	slot  := hash & mask
+
+	for cg.rodata_strings[slot].start != 0 {
+		entry  := cg.rodata_strings[slot]
+		offset := entry.start - 1
+		if entry.hash == hash && entry.length == u32(len(bytes)) && memory.bytes_equal(cg.rodata.data[offset:offset + entry.length], bytes) do return offset
+		slot = (slot + 1) & mask
+	}
+
+	offset := rodata_append_aligned_bytes(cg, bytes, 1)
+	if cg.rodata.overflowed do return 0
+	cg.rodata_strings[slot] = Rodata_String {.hash, start = offset + 1, length = u32(len(bytes))}
+	cg.rodata_string_count += 1
 	return offset
 }
 
@@ -1126,8 +1121,8 @@ write_const_expr_into :: proc(cg: ^Codegen, dst: []u8, relocs: ^Data_Reloc_List,
 		if csym > 0 && csym < checker.COMPTIME_SYMBOL_BASE && p.symbols[csym].kind == .Const {
 			if p.symbols[csym].alias_target != 0 do csym = p.symbols[csym].alias_target
 			cs := p.symbols[csym]
-			if cs.const_comptime_id != 0 {
-				write_comptime_value_into(cg, dst, relocs, tid, p.comptime_values[cs.const_comptime_id], base_off)
+			if cs.kind == .Const && cs.kind_data.constant.comptime_id != 0 {
+				write_comptime_value_into(cg, dst, relocs, tid, p.comptime_values[cs.kind_data.constant.comptime_id], base_off)
 				return
 			}
 			cdecl := p.files[cs.file_index].ast.nodes[cs.decl_node]
@@ -1158,7 +1153,6 @@ write_const_expr_into :: proc(cg: ^Codegen, dst: []u8, relocs: ^Data_Reloc_List,
 	}
 	if t.kind == .Bit_Set && n.kind == .Expr_Compound {
 		elem_t  := checker.type_unwrap_distinct(p, t.element_type)
-		lo      := t.array_low
 		mask_lo := u64(0)
 		mask_hi := u64(0)
 		cur     := n.b
@@ -1171,7 +1165,7 @@ write_const_expr_into :: proc(cg: ^Codegen, dst: []u8, relocs: ^Data_Reloc_List,
 			} else {
 				ev, _ = checker.eval_const_int(p, fi, cur)
 			}
-			bit := u64(ev - lo)
+			bit := u64(ev)
 			if bit < 64 do mask_lo |= u64(1) << bit
 			else if bit < 128 do mask_hi |= u64(1) << (bit - 64)
 			cur = en.next
@@ -1198,9 +1192,9 @@ write_const_expr_into :: proc(cg: ^Codegen, dst: []u8, relocs: ^Data_Reloc_List,
 		if vi < t.field_count {
 			vtid := p.fields[t.first_field + vi].type_id
 			write_const_expr_into(cg, dst, relocs, fi, vtid, cur_node, base_off)
-			if t.tag_size > 0 {
+			if t.kind_data.union_tag.size > 0 {
 				tag := checker.union_variant_tag(p, utid, vi)
-				static_patch_scalar(cg, dst, relocs, base_off + t.tag_offset, t.tag_size, u64(tag))
+				static_patch_scalar(cg, dst, relocs, base_off + t.kind_data.union_tag.offset, t.kind_data.union_tag.size, u64(tag))
 			}
 		}
 		return
@@ -1237,7 +1231,7 @@ write_const_expr_into :: proc(cg: ^Codegen, dst: []u8, relocs: ^Data_Reloc_List,
 				}
 				if eok {
 					if p.types[ftu].kind == .Bool do ev = 1 if ev != 0 else 0
-					lo, hi = checker.bit_field_insert_u128(lo, hi, fld.bit_offset, fld.bit_width, u64(ev))
+					lo, hi = checker.bit_field_insert_u128(lo, hi, u16(fld.bit_offset), u16(fld.bit_width), u64(ev))
 				}
 			}
 			cur = en.next
@@ -1265,7 +1259,7 @@ write_const_expr_into :: proc(cg: ^Codegen, dst: []u8, relocs: ^Data_Reloc_List,
 					write_const_expr_into(cg, dst, relocs, fi, ftid, en.a, base_off + foff)
 				}
 			} else {
-				for pos < t.field_count && p.fields[t.first_field + pos].is_placed {
+				for pos < t.field_count && .Placed in p.fields[t.first_field + pos].flags {
 					pos += 1
 				}
 
@@ -1358,7 +1352,7 @@ write_const_expr_into :: proc(cg: ^Codegen, dst: []u8, relocs: ^Data_Reloc_List,
 				val_node   := cur
 				if en.kind == .Field_Init {
 					cval, last, _ := checker.array_key_bounds(p, fi, cur, t.index_enum)
-					kv        := cval - (t.array_low if t.index_enum != 0 else 0)
+					kv        := cval - (t.kind_data.array_low if t.index_enum != 0 else 0)
 					target_idx = u32(kv)
 					idx        = target_idx + u32(last - cval) + 1
 					val_node   = en.a
@@ -1423,8 +1417,8 @@ emit_constant_array_rodata :: proc(cg: ^Codegen, sym_id: u32) {
 	// of a module; one that a later step made settles here.
 	checker.const_aggregate_settle(p, sym_id)
 	// Compile-time evaluated `#run` aggregate constant (array, struct, or #simd).
-	if sym.const_comptime_id != 0 {
-		rodata_emit_comptime_value(cg, sym.type_id, p.comptime_values[sym.const_comptime_id])
+	if sym.kind_data.constant.comptime_id != 0 {
+		rodata_emit_comptime_value(cg, sym.type_id, p.comptime_values[sym.kind_data.constant.comptime_id])
 		return
 	}
 

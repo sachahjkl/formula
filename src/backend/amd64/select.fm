@@ -857,6 +857,35 @@ ssa_prepare_mem_addr :: proc(em: ^Ssa_Emitter, v: ir.Value_Id, scratch_base: u8,
 	return base_r, true, idx_r, scale, i32(disp64)
 }
 
+@(private = "file")
+ssa_load_integer :: proc(em: ^Ssa_Emitter, load, result: ir.Value_Id, size: u32, signed: bool, skip: i32) #no_bounds_check {
+	base, indexed, index, scale, displacement := ssa_prepare_mem_addr(em, load, encoder.RAX, encoder.RCX)
+	dst := em.alloc.value_reg[result] if em.alloc.value_reg[result] != backend.SPILLED else encoder.RAX
+	if indexed {
+		encoder.emit_load_indexed(&em.cg.code, dst, base, index, scale, displacement + skip, size, signed)
+	} else {
+		encoder.emit_load(&em.cg.code, dst, base, displacement + skip, size, signed)
+	}
+	ssa_store_gpr(em, result, dst)
+}
+
+@(private = "file")
+ssa_load_high_part :: proc(em: ^Ssa_Emitter, load, shift: ir.Value_Id) -> bool #no_bounds_check {
+	fn := em.function
+	if em.folded[load] || em.folded[shift] || (fn.flags[load] & ir.FLAG_VOLATILE) != 0 do return false
+	if fn.types[load] != fn.types[shift] || ir.ir_operand(fn, ir.Value_Id(fn.operand_a[shift])) != load do return false
+	count := ir.ir_operand(fn, ir.Value_Id(fn.operand_b[shift]))
+	if !ir.ir_is_constant(fn, count) do return false
+	width  := fn.operand_c[shift]
+	amount := fn.constants[count]
+	if width != ir.ir_type_size(fn.types[load]) * 8 || amount <= 0 || amount >= i64(width) do return false
+	bits := width - u32(amount)
+	if bits != 8 && bits != 16 && bits != 32 do return false
+	if fn.constants[load] > SSA_SAFE_DISP32_LIMIT do return false
+	ssa_load_integer(em, load, shift, bits / 8, (fn.flags[shift] & ir.FLAG_SIGNED) != 0, i32(amount / 8))
+	return true
+}
+
 // The factors of a product by a constant or of a left shift as `lea` writes it, `value = x * m * s`: `m` 1, 3, 5 or 9,
 // the base and the index of a first `lea`, and `s` 1, 2, 4 or 8, the scale of the index of a second one, as its log 2.
 // False for another value, or a product of other than 64 bits.
@@ -1969,6 +1998,41 @@ ssa_store_aggregate_result :: proc(em: ^Ssa_Emitter, abi: ^Abi_Descriptor, info:
 	}
 }
 
+@(private = "file")
+ssa_copy_small :: proc(cg: ^backend.Codegen, destination: u8, displacement: i32, source: u8, size: u32) {
+	offset := u32(0)
+
+	for offset < size {
+		remaining := size - offset
+		kind      := ir.Ir_Type.Vector_128 if remaining >= 16 else (ir.Ir_Type.Float_64 if remaining >= 8 else ir.Ir_Type.Float_32)
+		ssa_emit_xmm_load_slot(cg, encoder.XMM0, source, i32(offset), kind)
+		ssa_emit_xmm_store_slot(cg, destination, displacement + i32(offset), encoder.XMM0, kind)
+		offset += ir.ir_type_size(kind)
+	}
+}
+
+@(private = "file")
+ssa_copy_stack_argument :: proc(em: ^Ssa_Emitter, argument: ir.Value_Id, offset: i32, size: u32) #no_bounds_check {
+	cg := em.cg
+	if size <= 64 && (size & 7) == 0 {
+		source := ssa_use_gpr(em, argument, encoder.RAX)
+		// A wide reload of fields just written separately stalls store forwarding.
+		if size >= 16 && !cg.no_simd && em.function.ops[argument] != .Slot {
+			ssa_copy_small(cg, encoder.RSP, offset, source, size)
+			return
+		}
+
+		for position := u32(0); position < size; position += 8 {
+			encoder.emit_load(&cg.code, encoder.RCX, source, i32(position), 8, false)
+			encoder.emit_store(&cg.code, encoder.RSP, offset + i32(position), encoder.RCX, 8)
+		}
+	} else {
+		ssa_materialize_gpr(em, argument, encoder.RSI)
+		encoder.emit_lea(&cg.code, encoder.RDI, encoder.RSP, offset)
+		encoder.emit_copy_bytes_constant(&cg.code, size)
+	}
+}
+
 ssa_emit_call :: proc(em: ^Ssa_Emitter, v: ir.Value_Id) #no_bounds_check {
 	cg       := em.cg
 	p        := cg.program
@@ -2027,7 +2091,7 @@ ssa_emit_call :: proc(em: ^Ssa_Emitter, v: ir.Value_Id) #no_bounds_check {
 	ret_info := abi_aggregate_return_registers(p, &callee_abi, callee_type) if aggregate_in_registers else Sysv_Aggregate_Info {}
 	ret_ir   := fn.types[v]
 	has_ret  := !has_ret_buf && ret_ir != .Void
-	ret_size := p.types[cpt.return_type].size if has_ret else u32(0)
+	ret_size := p.types[cpt.kind_data.procedure_returns.type_id].size if has_ret else u32(0)
 	call_reg := abi_indirect_call_register(&callee_abi)
 	clobber_gprs, clobber_xmms := abi_call_clobbers(&callee_abi, is_indirect)
 
@@ -2075,18 +2139,7 @@ ssa_emit_call :: proc(em: ^Ssa_Emitter, v: ir.Value_Id) #no_bounds_check {
 			off   := i32(backend.param_block_offset(p, callee_type, i))
 			arg_v := ir.ir_operand(fn, ir.Value_Id(fn.extra.items[arg_base + i]))
 			sz    := p.types[checker.type_unwrap_distinct(p, pf.type_id)].size
-			if sz <= 64 && (sz & 7) == 0 {
-				src_r := ssa_use_gpr(em, arg_v, encoder.RAX)
-
-				for woff := u32(0); woff < sz; woff += 8 {
-					encoder.emit_load(&cg.code, encoder.RCX, src_r, i32(woff), 8, false)
-					encoder.emit_store(&cg.code, encoder.RSP, off + i32(woff), encoder.RCX, 8)
-				}
-			} else {
-				ssa_materialize_gpr(em, arg_v, encoder.RSI)
-				encoder.emit_lea(&cg.code, encoder.RDI, encoder.RSP, off)
-				encoder.emit_copy_bytes_constant(&cg.code, sz)
-			}
+			ssa_copy_stack_argument(em, arg_v, off, sz)
 		}
 
 		if uses_sret {
@@ -2501,18 +2554,7 @@ ssa_emit_call :: proc(em: ^Ssa_Emitter, v: ir.Value_Id) #no_bounds_check {
 		arg_v := ir.ir_operand(fn, ir.Value_Id(fn.extra.items[arg_base + i]))
 		sz    := backend.type_size_safe(p, pf.type_id)
 		off   := i32(shadow + loc.slot * 8)
-		if sz <= 64 && (sz & 7) == 0 {
-			src_r := ssa_use_gpr(em, arg_v, encoder.RAX)
-
-			for woff := u32(0); woff < sz; woff += 8 {
-				encoder.emit_load(&cg.code, encoder.RCX, src_r, i32(woff), 8, false)
-				encoder.emit_store(&cg.code, encoder.RSP, off + i32(woff), encoder.RCX, 8)
-			}
-		} else {
-			ssa_materialize_gpr(em, arg_v, encoder.RSI)
-			encoder.emit_lea(&cg.code, encoder.RDI, encoder.RSP, off)
-			encoder.emit_copy_bytes_constant(&cg.code, sz)
-		}
+		ssa_copy_stack_argument(em, arg_v, off, sz)
 	}
 
 	// Load the indirect target (never an argument register), then load XMM and GPR arg registers.
@@ -2873,8 +2915,8 @@ ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: ir.Block_Id, v: ir.Value_Id,
 
 	case .Load:
 		if em.folded[v] do return
-		base_r, has_idx, idx_r, scale, disp := ssa_prepare_mem_addr(em, v, encoder.RAX, encoder.RCX)
 		if ir.ir_type_is_float(kind) {
+			base_r, has_idx, idx_r, scale, disp := ssa_prepare_mem_addr(em, v, encoder.RAX, encoder.RCX)
 			dst_x := em.alloc.value_reg[v] if em.alloc.value_reg[v] != backend.SPILLED else encoder.XMM0
 			if level_v3(cg.machine) {
 				if has_idx {
@@ -2889,13 +2931,7 @@ ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: ir.Block_Id, v: ir.Value_Id,
 			}
 			ssa_store_xmm(em, v, dst_x)
 		} else {
-			dst := em.alloc.value_reg[v] if em.alloc.value_reg[v] != backend.SPILLED else encoder.RAX
-			if has_idx {
-				encoder.emit_load_indexed(&cg.code, dst, base_r, idx_r, scale, disp, ir.ir_type_size(kind), ir.ir_type_is_signed_integer(kind))
-			} else {
-				encoder.emit_load(&cg.code, dst, base_r, disp, ir.ir_type_size(kind), ir.ir_type_is_signed_integer(kind))
-			}
-			ssa_store_gpr(em, v, dst)
+			ssa_load_integer(em, v, v, ir.ir_type_size(kind), ir.ir_type_is_signed_integer(kind), 0)
 		}
 
 	case .Store:
@@ -4087,41 +4123,7 @@ ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: ir.Block_Id, v: ir.Value_Id,
 		if sz <= 64 && (sz & 3) == 0 && !cg.no_simd {
 			r_dst := ssa_use_gpr(em, dst_v, encoder.RAX)
 			r_src := ssa_use_gpr(em, src_v, encoder.RCX)
-			off   := u32(0)
-			if level_v3(cg.machine) {
-				for off + 16 <= sz {
-					encoder.emit_vmovdqu_load(&cg.code, encoder.XMM0, r_src, i32(off), false)
-					encoder.emit_vmovdqu_store(&cg.code, r_dst, i32(off), encoder.XMM0, false)
-					off += 16
-				}
-
-				if off + 8 <= sz {
-					encoder.emit_vex_scalar_float_load(&cg.code, encoder.XMM0, r_src, i32(off), true)
-					encoder.emit_vex_scalar_float_store(&cg.code, r_dst, i32(off), encoder.XMM0, true)
-					off += 8
-				}
-				if off + 4 <= sz {
-					encoder.emit_vex_scalar_float_load(&cg.code, encoder.XMM0, r_src, i32(off), false)
-					encoder.emit_vex_scalar_float_store(&cg.code, r_dst, i32(off), encoder.XMM0, false)
-				}
-				return
-			}
-
-			for off + 16 <= sz {
-				encoder.emit_movdqu_load(&cg.code, encoder.XMM0, r_src, i32(off))
-				encoder.emit_movdqu_store(&cg.code, r_dst, i32(off), encoder.XMM0)
-				off += 16
-			}
-
-			if off + 8 <= sz {
-				encoder.emit_scalar_float_load(&cg.code, encoder.XMM0, r_src, i32(off), true)
-				encoder.emit_scalar_float_store(&cg.code, r_dst, i32(off), encoder.XMM0, true)
-				off += 8
-			}
-			if off + 4 <= sz {
-				encoder.emit_scalar_float_load(&cg.code, encoder.XMM0, r_src, i32(off), false)
-				encoder.emit_scalar_float_store(&cg.code, r_dst, i32(off), encoder.XMM0, false)
-			}
+			ssa_copy_small(cg, r_dst, 0, r_src, sz)
 			return
 		}
 		ssa_materialize_gpr(em, dst_v, encoder.RAX)
@@ -4640,7 +4642,7 @@ ssa_call_effects :: proc(cg: ^backend.Codegen, fn: ^ir.Ir_Function, convention: 
 			if ir.Value_Id(fn.operand_b[v]) != ir.NO_VALUE {
 				ct := callee_type
 				if p.types[ct].kind == .Distinct do ct = checker.type_unwrap_distinct(p, ct)
-				return_type := p.types[ct].return_type
+				return_type := p.types[ct].kind_data.procedure_returns.type_id
 				if p.types[return_type].kind == .Distinct do return_type = checker.type_unwrap_distinct(p, return_type)
 				results[v] = p.types[return_type].size
 			}
@@ -5150,6 +5152,13 @@ ssa_emit_procedure :: proc(cg: ^backend.Codegen, sym_id: u32) -> bool #no_bounds
 				k += 1
 				continue
 			}
+			if op == .Load && cg.release && k + 1 < list.count && use_counts[v] == 1 {
+				next := list.items[k + 1]
+				if ops[next] == .Shift_Right && ssa_load_high_part(&em, v, next) {
+					k += 2
+					continue
+				}
+			}
 			// Fuse adjacent `Multiply(a, b)` + `Mul_High(a, b)` into one `mulx` (x86-64-v3) or `mul r64` (`RDX:RAX`).
 			// A product whose add takes its scale (`ssa_scaled_add`) holds `x * m`, which `mul` does not give: the add
 			// applied its scale to the whole product (`3 + 72 * 3` of `u128` gave `3 + 72 * 24`, fuzz seed 16409).
@@ -5311,12 +5320,12 @@ ssa_emit_procedure :: proc(cg: ^backend.Codegen, sym_id: u32) -> bool #no_bounds
 		// Win64 and SysV indirect `sret` ABI require returning the hidden `sret` pointer in `rax`.
 		int_ret_reg := register_hardware_index(proc_abi.integer_returns[0])
 		encoder.emit_load(&cg.code, int_ret_reg, encoder.RBP, -8, 8, false)
-	} else if proc_abi.indirect_return_mode == .Dedicated_Register && pt.field_count == 0 && pt.return_count == 1 && backend.is_scalar_type(p, pt.return_type) && !checker.type_is_float(p, pt.return_type) {
+	} else if proc_abi.indirect_return_mode == .Dedicated_Register && pt.field_count == 0 && pt.kind_data.procedure_returns.count == 1 && backend.is_scalar_type(p, pt.kind_data.procedure_returns.type_id) && !checker.type_is_float(p, pt.kind_data.procedure_returns.type_id) {
 		// Mirror a 0-arg scalar Formula return into RAX as well as `[rdi]`, so the C-ABI entry wrappers of
 		// `elf.file_object` read the exact return value.
 		encoder.emit_load(&cg.code, encoder.RDI, encoder.RBP, -8, 8, false)
-		encoder.emit_load(&cg.code, encoder.RAX, encoder.RDI, 0, p.types[pt.return_type].size, backend.scalar_load_signed(p, pt.return_type))
-	} else if cg.is_entry_main && pt.return_type == checker.TYPE_VOID {
+		encoder.emit_load(&cg.code, encoder.RAX, encoder.RDI, 0, p.types[pt.kind_data.procedure_returns.type_id].size, backend.scalar_load_signed(p, pt.kind_data.procedure_returns.type_id))
+	} else if cg.is_entry_main && pt.kind_data.procedure_returns.type_id == checker.TYPE_VOID {
 		// The startup code ends the process with the status in rax: an entry with no result gives 0.
 		encoder.emit_mov_immediate(&cg.code, encoder.RAX, 0)
 	}
