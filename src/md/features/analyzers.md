@@ -1,8 +1,7 @@
-# Native analysis rules
+# Native analysis packs
 
-A project compiles its rules with the Formula driver. Its entry point passes a slice of
-descriptors to the driver. Each descriptor names an ID, a short name, a default severity,
-the syntax of interest and a procedure. Built-in simplifications use the same path.
+A project compiles a pack with the Formula driver. Its registry separates diagnostic
+rules from selection refactorings. Built-in simplifications use the rule path.
 A linked pack uses the compiler's type system to check the interface. New rules require
 no compiler source changes. The compiler does not execute paths from EditorConfig.
 
@@ -87,7 +86,7 @@ An editor must reject stale revisions and spans that split a UTF-8 character.
 A loose file gets the standard registry. For a project, use the nearest `lexicon.lex`
 of the explicit root, even for one file. Resolve pack paths relative to that manifest.
 For example, `lexicon { analyzers = ["./tools/lint", "vendor/name/path"], }`
-loads two packs in order. Each exports `rules :: proc() -> []checker.Rule`.
+loads two packs in order. The new entry point is `pack :: proc() -> checker.Pack`.
 Append each explicit `--analyzer` path relative to the working directory.
 If migration roots select different packs, require separate invocations.
 Use `--no-analyzers` to skip project packs and keep the standard registry.
@@ -113,57 +112,117 @@ before building or running one. Keep built-ins available in untrusted folders.
 If a requested pack fails, fail the CLI command. In LPF, show the failure and invalidate
 its actions. Replace the provider only after the new driver is ready.
 
-## Proposed: quick fixes and refactorings
+## Registry and action contract before 1.0
 
-An action has a stable ID within its owner, a display title, a kind, an optional
-availability check, an edit producer and a `fix_all` capability. Titles are not keys.
-A `Quick_Fix` addresses a finding. A `Refactor` expresses a user choice. It can attach
-to a finding or register independently by syntax kind and selection. A selection
-query must work without a diagnostic. Disabling a rule hides its attached actions.
+Replace the pack entry point in one change across the generated driver, examples
+and tests. Do not adapt a refactoring into a rule with a missing check.
 
-For example, grouping digits and extracting a constant can share one finding.
-Only grouping digits is safe to repeat automatically. `Fix All` is a scope for one
-action, not a third kind. Select by owner ID and action ID, never by rule alone.
-Default `fix_all` to false. Exclude interactive actions and voluntary refactorings
-from automatic runs. Never select the first alternative by registration order.
-
-Keep cheap inline replacements. Give each a stable quick-fix identity and reuse its
-edit in migration. Reserve `replace` for this action. Select an occurrence with
-`migrate --action OWNER:ID --offset BYTE`, or select the document with `--fix-all`.
-A query without an offset lists the actions for the entire file.
-Discover other actions on request. Compute edits only for the
-selected action. Callbacks return UTF-8 byte edits, never write files and never
-retain a batch pointer. Reuse typed matches and the migration planner in CLI and LPF.
-
-```mermaid
-flowchart LR
-    Finding[Diagnostic] --> List[Available actions]
-    Cursor[Cursor or selection] --> List
-    List --> Choice[Owner ID + action ID]
-    Choice --> One[One occurrence]
-    Choice --> All[Fix All if eligible]
-    One --> Plan[Validate edit plan]
-    All --> Plan
-    Plan --> Preview[Preview or apply]
+```fm
+Pack :: struct {
+    rules:     []Rule,
+    refactors: []Refactor,
+}
 ```
 
-LPF needs a negotiated list and resolve operation for deferred actions. Bind each
-opaque handle to the provider generation, checked snapshot, document and revision.
-Reject stale handles after edits, dependency or policy changes, cancellation or restart.
-Recheck applicability before resolving. Never use a raw node index across snapshots.
+A rule has a `Trigger`, a required batch check and a severity. A diagnostic identifies
+one occurrence. It can offer a subset of its rule's actions. A refactoring has a stable
+owner ID, a `Trigger` and a selection action. It needs no diagnostic or severity.
+Both collections can be empty independently. Validate owner IDs together, ignoring
+ASCII case. Keep `OWNER:ID` unique and reserve `replace` for diagnostic replacements.
+Apply EditorConfig and `-W` only to rules. Apply project trust to the whole pack.
 
-Start with one document per action. Treat all its edits as one undoable change.
-Validate ranges, UTF-8 boundaries and the original revision again at application.
-Deduplicate identical edits. Reject conflicting edits, including different insertions
-at the same offset. Never apply half a refactoring. For repeated simplifications,
-reuse migration's outer-first passes and stability check. Recheck the proposed source
-before writing. A project-wide run must report skipped and failed files explicitly.
-Cross-file actions need a versioned workspace transaction before they can be enabled.
+```mermaid
+flowchart TD
+    Pack --> Rule --> Diagnostic --> Action
+    Pack --> Refactor --> Action
+    Action --> Parameters
+    Action --> Scopes
+    Action --> Resolve --> Edit_Plan --> Document_Edit --> Text_Edit
+```
+
+Select an occurrence with `migrate --action OWNER:ID --offset BYTE`.
+List the entire file when no offset is supplied. Never choose an alternative
+by registration order.
+
+Keep the trigger on the owner. It describes syntax kinds, not applicability.
+Use the same syntax index for batch checks and selection queries. Build selection
+data on demand. A build that emits diagnostics never needs the refactoring index.
+Resolve the selection once per candidate. Keep both the user's range and the matched
+node or diagnostic span. Nested matches can share an owner and action ID.
+
+Give `available` and `resolve` the same borrowed context. Availability needs no form
+values. Only resolution receives validated arguments and output storage. Do not
+compute edits while listing. Bind each handle to the exact match and snapshot,
+not an index into a newly computed list. Recheck that match on resolution.
+Invalidate handles on provider restart, cancellation, revision changes, dependency
+changes or policy changes. Release the match table when the list expires.
+Never retain a pointer into scratch storage.
+
+Expose syntax, source ranges, symbol identity, references and type facts through
+a read-only semantic view. Return values and snapshot-local IDs. Do not expose
+`^Program`, mutable AST tables or a cast back to the compiler. Keep reporting
+separate from queries. Derive queries from actual consumers, including the built-in
+borrow checks. Do not copy the program per callback. Native code still needs trust.
+
+## Repetition and destinations
+
+`kind` describes the user's choice. A diagnostic can offer a quick fix or a
+refactoring. A selection-only refactoring must have kind `Refactor`.
+`scopes: bit_set[Action_Scope]` declares where to repeat the selected action.
+Require `Occurrence`. Offer `Document` only for repeatable, parameterless quick
+fixes. `--fix-all` requests `Document`. Reserve `Module` and `Project` until
+the host can enumerate and check every occurrence. Reject unsupported scopes.
+
+A destination limit describes where one application can write. Default to the
+current document. Require an explicit workspace declaration to offer actions that
+can touch other documents. Check this limit before listing and against every
+returned target. Never infer it from kind, scope or the number of edits.
+One rename at one selection can edit three files. A document fix can instead
+repeat a hundred times in one file. Keep document repetition local for now.
+
+Use one result, `Edit_Plan`, grouped by document. An omitted target means the
+current document. Use an explicit target variant because file ID zero is valid.
+An immediate replacement supplies a ready plan. A deferred action supplies one
+`resolve` procedure that produces the same plan. Avoid a procedure call and plan
+allocation for each diagnostic during analysis. Materialize the immediate plan
+only on demand. The host expands repetition against one snapshot, then validates
+the combined plan. A producer never writes a file.
+
+## Shared edit checks
+
+`std:devenv/edits` owns byte ranges, replacement validation, canonical ordering,
+deduplication and conflict detection. Accept unsorted edits from producers.
+For ordered LPF input, verify order and stream unique edits without sorting again.
+Check source length and UTF-8 boundaries through a source view. Plume can query
+a segmented revision without flattening it. Compare each replacement against
+the original range to remove no-ops. Reject overflow before computing final sizes.
+
+Keep nested simplification passes and the fixed-point check in migration.
+Keep file eligibility and joint semantic checks in Formula. Keep wire limits,
+handles and pool offsets in LPF. Keep revision locks, preview limits, byte-to-position
+conversion and grouped undo in Plume. No layer can silently drop a conflicting target.
+
+## Acceptance cases
+
+- Load a pack with only refactorings. Disable every warning. List and resolve a
+  selection without producing a diagnostic. Reject duplicate owners across both lists.
+- List two nested matches with the same action ID. Invalidate one. A stale handle
+  must never resolve to the other match.
+- Resolve one occurrence across three open documents. Change the third revision
+  before commit. Apply nothing. Without workspace support, never call the producer.
+- Compare immediate and deferred plans for the same edit. Check duplicate insertions,
+  conflicting insertions and split UTF-8 characters on contiguous and segmented text.
+- Round-trip absence, an explicit empty string and a default through CLI and LPF.
+  Reject unknown scopes before invoking a callback.
+- Measure listing and resolution separately as trigger counts grow. Resolution
+  must not rescan the entire tree for every registered refactoring.
 
 ## Shared parameters and host responsibilities
 
 `std:devenv/actions` owns the parameter schema and checks common to CLI and LPF.
-Use stable IDs for fields and choices. Labels are display text. A declared default
+Use `Optional`, `Required` or `Default(value)` for each parameter. Reject a missing
+required value. Only a missing argument selects its default. Use stable IDs for
+fields and choices. Labels are display text. A declared default
 and an explicit empty string are distinct from an absent argument. Check the schema
 once at registration. Validate supplied values before invoking a producer. Use bounded
 borrowed slices: a small form needs neither a map nor an allocation per resolution.

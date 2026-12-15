@@ -45,3 +45,10 @@ The list and resolve requests occupy different query slots. A newer request supe
 The transport borrows validated records from the copied payload. It never keeps views of the shared ring.
 An action result carries either a complete edit plan or parameter errors. The host checks all document revisions before it applies any edit.
 The workspace capability allows an edit plan to name other open documents. Both peers must negotiate actions before they negotiate workspace edits.
+Check the declared destination limit before calling the shared [action producer](analyzers.md#repetition-and-destinations).
+A document-only host must reject a workspace destination, even for one occurrence.
+Offer it only for synchronized documents in the same project. Check the original graph
+against open buffers, including unsaved dependencies. Bind the plan to file identities
+and revisions. Reject aliases, unknown targets, stale text and conflicts. Check all
+proposed sources together before sending any edits. Fix All stays in the query document.
+The host owns the transaction and grouped undo. The provider never saves a file.
