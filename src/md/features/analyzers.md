@@ -81,3 +81,68 @@ Use its spare 16 bits for the replacement length. Store replacement bytes immedi
 after the detail in the existing string pool. Check the range before exposing a view.
 Omit an edit above 65535 bytes. Never discard the diagnostic because an edit does not fit.
 An editor must reject stale revisions and spans that split a UTF-8 character.
+
+## Proposed: discover native packs without a build program
+
+A loose file gets the standard registry. For a project, use the nearest `lexicon.lex`
+of the explicit root, even for one file. Resolve pack paths relative to that manifest.
+Use the normal vendor and `pins.lex` checks. An imported file cannot add executable
+code to the registry. An explicit `--analyzer` adds a pack for this invocation.
+Canonicalize and deduplicate pack paths. Reject conflicting IDs under the existing
+namespace rules. Keep severity in the existing policy, including `-W` overrides.
+An explicit `default_severity` can replace the binary default on a rule.
+
+Build a host driver from the compiler and the selected packs, even for a cross target.
+Disable pack discovery during this build. The driver receives the original target.
+Share the driver between build, check, migration and LPF. Key it by compiler identity,
+host, build options, ordered packs and their transitive inputs. Publish a complete
+driver atomically. A policy change invalidates findings, not the driver.
+
+Native packs execute with the user's privileges. Require project trust in the editor
+before building or running one. Keep built-ins available in untrusted folders.
+If a requested pack fails, fail the CLI command. In LPF, show the failure and invalidate
+its actions. Replace the provider only after the new driver is ready.
+
+## Proposed: quick fixes and refactorings
+
+An action has a stable ID within its owner, a display title, a kind, an optional
+availability check, an edit producer and a `fix_all` capability. Titles are not keys.
+A `Quick_Fix` addresses a finding. A `Refactor` expresses a user choice. It can attach
+to a finding or register independently by syntax kind and selection. A selection
+query must work without a diagnostic. Disabling a rule hides its attached actions.
+
+For example, grouping digits and extracting a constant can share one finding.
+Only grouping digits is safe to repeat automatically. `Fix All` is a scope for one
+action, not a third kind. Select by owner ID and action ID, never by rule alone.
+Default `fix_all` to false. Exclude interactive actions and voluntary refactorings
+from automatic runs. Never select the first alternative by registration order.
+
+Keep cheap inline replacements. Give each a stable quick-fix identity and reuse its
+edit in migration. Discover other actions on request. Compute edits only for the
+selected action. Callbacks return UTF-8 byte edits, never write files and never
+retain a batch pointer. Reuse typed matches and the migration planner in CLI and LPF.
+
+```mermaid
+flowchart LR
+    Finding[Diagnostic] --> List[Available actions]
+    Cursor[Cursor or selection] --> List
+    List --> Choice[Owner ID + action ID]
+    Choice --> One[One occurrence]
+    Choice --> All[Fix All if eligible]
+    One --> Plan[Validate edit plan]
+    All --> Plan
+    Plan --> Preview[Preview or apply]
+```
+
+LPF needs a negotiated list and resolve operation for deferred actions. Bind each
+opaque handle to the provider generation, checked snapshot, document and revision.
+Reject stale handles after edits, dependency or policy changes, cancellation or restart.
+Recheck applicability before resolving. Never use a raw node index across snapshots.
+
+Start with one document per action. Treat all its edits as one undoable change.
+Validate ranges, UTF-8 boundaries and the original revision again at application.
+Deduplicate identical edits. Reject conflicting edits, including different insertions
+at the same offset. Never apply half a refactoring. For repeated simplifications,
+reuse migration's outer-first passes and stability check. Recheck the proposed source
+before writing. A project-wide run must report skipped and failed files explicitly.
+Cross-file actions need a versioned workspace transaction before they can be enabled.
