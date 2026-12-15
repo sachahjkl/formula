@@ -11,18 +11,48 @@ token_end :: proc(token: lexer.Token) -> int {
 	return int(token.start + token.length)
 }
 
+// Migration joins edits across the file. Analysis reports each match on its original source.
+@(private = "file")
+literal_edit :: proc(ast: ^parser.Ast, slots: []Slot, analysis: ^checker.Batch, message: string,
+	first, last: u32, head: Slot, tail: Slot = {}, span_first: u32 = parser.NO_NODE, span_last: u32 = parser.NO_NODE) {
+	if analysis == nil {
+		slots[first].replace     = true
+		slots[first].replacement = head.replacement
+		slots[first].end         = head.end
+		if tail.replace {
+			slots[last].replace     = true
+			slots[last].replacement = tail.replacement
+		}
+		return
+	}
+
+	start      := int(ast.tokens[span_first if span_first != parser.NO_NODE else first].start)
+	end        := token_end(ast.tokens[span_last if span_last != parser.NO_NODE else last])
+	tail_start := int(ast.tokens[last].start) if tail.replace else end
+	tail_end   := token_end(ast.tokens[last]) if tail.replace else end
+	replacement, failure := strings.concatenate({
+			ast.source[start:int(ast.tokens[first].start)],
+			head.replacement,
+			ast.source[head.end:tail_start],
+			tail.replacement,
+			ast.source[tail_end:end],
+		}, analysis.scratch)
+	if failure != .None do return
+	checker.report(analysis, start, end - start, message, replacement)
+}
+
 // Only horizontal gaps vanish with the tokens. A comment or a line break keeps the original spelling.
 @(private = "file")
 literal_span_clear :: proc(ast: ^parser.Ast, slots: []Slot, first, last: u32) -> bool {
 	for cursor := first; cursor < last; cursor += 1 {
-		if slots[cursor].replace do return false
+		if len(slots) != 0 && slots[cursor].replace do return false
 
 		for byte in ast.source[token_end(ast.tokens[cursor]):int(ast.tokens[cursor + 1].start)] {
 			if byte != ' ' && byte != '\t' do return false
 		}
 	}
 
-	return !slots[last].replace
+	return len(slots) == 0 || !slots[last].replace
 }
 
 // Type inference must give the same result without an element hint. A scalar literal or a binding
@@ -51,7 +81,7 @@ independent_element_type :: proc(p: ^checker.Program, file: ^checker.Source_File
 }
 
 @(private = "file")
-simplify_array :: proc(p: ^checker.Program, file: ^checker.Source_File, slots: []Slot, node: u32, destination: checker.Type_Id, annotated: bool, inferred_global: checker.Type_Id = checker.TYPE_INVALID) -> bool {
+simplify_array :: proc(p: ^checker.Program, file: ^checker.Source_File, slots: []Slot, analysis: ^checker.Batch, node: u32, destination: checker.Type_Id, annotated: bool, inferred_global: checker.Type_Id = checker.TYPE_INVALID) -> bool {
 	if node == parser.NO_NODE do return false
 	ast     := &file.ast
 	literal := ast.nodes[node]
@@ -105,13 +135,9 @@ simplify_array :: proc(p: ^checker.Program, file: ^checker.Source_File, slots: [
 	}
 	if !literal_span_clear(ast, slots, first, open) do return false
 
-	slots[first].replace     = true
-	slots[first].replacement = "["
-	slots[first].end         = token_end(ast.tokens[open])
-	if ast.tokens[close].kind == .Right_Brace {
-		slots[close].replace     = true
-		slots[close].replacement = "]"
-	}
+	tail := Slot { replace = true, replacement = "]" } if ast.tokens[close].kind == .Right_Brace else Slot {}
+	literal_edit(ast, slots, analysis, "the array literal gives its length explicitly", first, close,
+		{replacement = "[", end = token_end(ast.tokens[open])}, tail)
 	return true
 }
 
@@ -127,7 +153,7 @@ homonymous_field :: proc(ast: ^parser.Ast, entry: parser.Ast_Node) -> bool {
 }
 
 @(private = "file")
-simplify_record :: proc(p: ^checker.Program, file_id: checker.File_Id, slots: []Slot, node: u32, checked: checker.Type_Id) -> bool {
+simplify_record :: proc(p: ^checker.Program, file_id: checker.File_Id, slots: []Slot, analysis: ^checker.Batch, node: u32, checked: checker.Type_Id) -> bool {
 	if checked == checker.TYPE_INVALID do return false
 	record_type := checker.type_unwrap_distinct(p, checked)
 	record      := &p.types[record_type]
@@ -144,14 +170,16 @@ simplify_record :: proc(p: ^checker.Program, file_id: checker.File_Id, slots: []
 	if candidate == parser.NO_NODE do return false
 
 	// Existing explicit initializers can collide. Adding a shorthand must not add a duplicate error.
-	mark := memory.arena_mark(p.arena)
-	defer memory.arena_reset(p.arena, mark)
 	small: [64]u8
 	counts := small[:]
+	allocated: []u8
+	allocator := context.allocator if analysis == nil else analysis.scratch
+	defer if len(allocated) != 0 do memory.free(allocated, allocator)
 	if record.field_count > u32(len(counts)) {
-		allocated: bool
-		counts, allocated = memory.arena_allocate_bytes(p.arena, int(record.field_count), 1)
-		if !allocated do return false
+		failure: memory.Allocator_Error
+		allocated, failure = memory.make_slice(u8, int(record.field_count), allocator)
+		if failure != .None do return false
+		counts = allocated
 	}
 
 	for index in 0..<int(record.field_count) do counts[index] = 0
@@ -199,17 +227,16 @@ simplify_record :: proc(p: ^checker.Program, file_id: checker.File_Id, slots: []
 		if !found || positional || counts[field - record.first_field] != 1 do continue
 		value_token := ast.nodes[entry.a].token
 		if !literal_span_clear(ast, slots, entry.token, value_token) do continue
-		slots[entry.token].replace     = true
-		slots[entry.token].replacement = "."
-		slots[entry.token].end         = int(ast.tokens[value_token].start)
+		literal_edit(ast, slots, analysis, "the field initializer repeats its name", entry.token, value_token, {
+				replacement = ".", end = int(ast.tokens[value_token].start),
+			})
 		changed = true
 	}
 
 	return changed
 }
 
-@(private = "file")
-simplify_value_typeid :: proc(p: ^checker.Program, file_id: checker.File_Id, slots: []Slot, node: u32) -> bool {
+simplify_value_typeid :: proc(p: ^checker.Program, file_id: checker.File_Id, slots: []Slot, analysis: ^checker.Batch, node: u32) -> bool {
 	file := &p.files[file_id]
 	ast  := &file.ast
 	call := ast.nodes[node]
@@ -229,10 +256,10 @@ simplify_value_typeid :: proc(p: ^checker.Program, file_id: checker.File_Id, slo
 	if value.kind == .Expr_Call {
 		callee := ast.nodes[value.a]
 		if callee.kind == .Expr_Ident && checker.node_tok_text(p, file_id, callee.token) == "type_of" do return false
-		if checker.call_names_parametric_type(p, file_id, file.module_index, wrapper.a) do return false
+		if checker.call_names_parametric_type(p, file_id, file.module_index, wrapper.a, analysis == nil) do return false
 		if callee.kind == .Expr_Selector && callee.a != parser.NO_NODE && ast.nodes[callee.a].kind == .Expr_Ident {
 			alias := checker.node_tok_text(p, file_id, ast.nodes[callee.a].token)
-			target, imported := checker.lookup_import(p, file_id, alias)
+			target, imported := checker.lookup_import(p, file_id, alias, analysis == nil)
 			if imported && p.modules[target].is_intrinsics do return false
 		}
 	}
@@ -245,10 +272,57 @@ simplify_value_typeid :: proc(p: ^checker.Program, file_id: checker.File_Id, slo
 	if !literal_span_clear(ast, slots, first, open + 1) do return false
 	// A gap before the close has no token of its own to replace. Preserve its layout.
 	if token_end(ast.tokens[close - 1]) != int(ast.tokens[close].start) do return false
-	slots[first].replace = true
-	slots[first].end     = int(ast.tokens[open + 1].start)
-	slots[close].replace = true
+	literal_edit(ast, slots, analysis, "`typeid_of(type_of(...))` repeats the type query", first, close,
+		{end = int(ast.tokens[open + 1].start)}, {replace = true},
+		ast.nodes[call.a].token, u32(slots[call.token].mate))
 	return true
+}
+
+simplify_array_node :: proc(p: ^checker.Program, file_id: checker.File_Id, slots: []Slot, analysis: ^checker.Batch, node: u32) -> bool {
+	file  := &p.files[file_id]
+	entry := file.ast.nodes[node]
+	#partial switch entry.kind {
+	case .Stmt_Var_Decl:
+		if entry.a == parser.NO_NODE || file.ast.nodes[entry.a].next != parser.NO_NODE do return false
+		return simplify_array(p, file, slots, analysis, entry.c, file.node_types[entry.a], entry.b != parser.NO_NODE)
+	case .Stmt_Assign:
+		if entry.a == parser.NO_NODE || file.ast.nodes[entry.a].next != parser.NO_NODE ||
+		file.ast.tokens[entry.token].kind != .Assign do return false
+		destination := file.node_types[entry.a]
+		if destination == checker.TYPE_INVALID do return false
+		return simplify_array(p, file, slots, analysis, entry.b, destination, true)
+	case .Decl_Var, .Decl_Const:
+		return simplify_literal_declaration(p, file_id, slots, analysis, node, true, false)
+	}
+	return false
+}
+
+simplify_record_node :: proc(p: ^checker.Program, file_id: checker.File_Id, slots: []Slot, analysis: ^checker.Batch, node: u32) -> bool {
+	file := &p.files[file_id]
+	#partial switch file.ast.nodes[node].kind {
+	case .Decl_Var, .Decl_Const:
+		return simplify_literal_declaration(p, file_id, slots, analysis, node, false, true)
+	case .Expr_Compound:
+		return simplify_record(p, file_id, slots, analysis, node, file.node_types[node])
+	}
+	return false
+}
+
+@(private = "file")
+simplify_literal_declaration :: proc(p: ^checker.Program, file_id: checker.File_Id, slots: []Slot, analysis: ^checker.Batch, node: u32, arrays, fields: bool) -> bool {
+	file  := &p.files[file_id]
+	entry := file.ast.nodes[node]
+	if entry.b == parser.NO_NODE || file.ast.nodes[entry.b].kind != .Expr_Compound do return false
+	binding := checker.lookup_module_symbol_in_file(p, file.module_index, file_id, checker.node_tok_text(p, file_id, entry.token))
+	if binding == 0 || p.symbols[binding].file_index != file_id || p.symbols[binding].decl_node != node do return false
+	destination := p.symbols[binding].type_id
+	inferred    := destination if entry.a == parser.NO_NODE else checker.TYPE_INVALID
+	changed     := arrays && simplify_array(p, file, slots, analysis, entry.b, destination, entry.a != parser.NO_NODE, inferred)
+	literal     := file.ast.nodes[entry.b]
+	if fields && file.node_types[entry.b] == checker.TYPE_INVALID && (entry.a == parser.NO_NODE || literal.a == parser.NO_NODE) {
+		if simplify_record(p, file_id, slots, analysis, entry.b, destination) do changed = true
+	}
+	return changed
 }
 
 simplify_literals :: proc(p: ^checker.Program, file_id: checker.File_Id, slots: []Slot) -> bool {
@@ -259,32 +333,15 @@ simplify_literals :: proc(p: ^checker.Program, file_id: checker.File_Id, slots: 
 	changed := false
 
 	for node in u32(1)..<ast.node_count {
-		entry := ast.nodes[node]
-		#partial switch entry.kind {
-		case .Stmt_Var_Decl:
-			if entry.a == parser.NO_NODE || ast.nodes[entry.a].next != parser.NO_NODE do continue
-			if simplify_array(p, file, slots, entry.c, file.node_types[entry.a], entry.b != parser.NO_NODE) do changed = true
-		case .Stmt_Assign:
-			if entry.a == parser.NO_NODE || ast.nodes[entry.a].next != parser.NO_NODE ||
-			ast.tokens[entry.token].kind != .Assign do continue
-			destination := file.node_types[entry.a]
-			if destination == checker.TYPE_INVALID do continue
-			if simplify_array(p, file, slots, entry.b, destination, true) do changed = true
+		#partial switch ast.nodes[node].kind {
+		case .Stmt_Var_Decl, .Stmt_Assign:
+			if simplify_array_node(p, file_id, slots, nil, node) do changed = true
 		case .Decl_Var, .Decl_Const:
-			if entry.b == parser.NO_NODE || ast.nodes[entry.b].kind != .Expr_Compound do continue
-			binding := checker.lookup_module_symbol_in_file(p, file.module_index, file_id, checker.node_tok_text(p, file_id, entry.token))
-			if binding == 0 || p.symbols[binding].file_index != file_id || p.symbols[binding].decl_node != node do continue
-			destination := p.symbols[binding].type_id
-			inferred    := destination if entry.a == parser.NO_NODE else checker.TYPE_INVALID
-			if simplify_array(p, file, slots, entry.b, destination, entry.a != parser.NO_NODE, inferred) do changed = true
-			literal := ast.nodes[entry.b]
-			if file.node_types[entry.b] == checker.TYPE_INVALID && (entry.a == parser.NO_NODE || literal.a == parser.NO_NODE) {
-				if simplify_record(p, file_id, slots, entry.b, destination) do changed = true
-			}
+			if simplify_literal_declaration(p, file_id, slots, nil, node, true, true) do changed = true
 		case .Expr_Compound:
-			if simplify_record(p, file_id, slots, node, file.node_types[node]) do changed = true
+			if simplify_record_node(p, file_id, slots, nil, node) do changed = true
 		case .Expr_Call:
-			if simplify_value_typeid(p, file_id, slots, node) do changed = true
+			if simplify_value_typeid(p, file_id, slots, nil, node) do changed = true
 		}
 	}
 

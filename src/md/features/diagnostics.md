@@ -92,7 +92,11 @@ failures.fm:34:16: error: index 5 is out of the bounds 0..<1
 - **Plain text, with the backticks of plain text and no color.** The handler does not know whether the standard error is a terminal.
 ## Warnings
 
-Status: **planned on 2026-12-09 (the owner asked for warnings); steps 1 to 4 built on 2026-12-10.** Scene 5 of [recordings.md](recordings.md) shows the warning of step 4. The steps are at the end of this section.
+Each analysis rule has a stable ID independent of its text and source location.
+The checker owns the rule catalog and the ordered diagnostic stream.
+`formula check --list-rules` reads this catalog. Text shows the ID after the message.
+JSON and LPF carry the ID separately so tools never need to parse the message.
+Syntax, type and safety errors are mandatory. They are outside the catalog.
 
 ### Purpose
 
@@ -103,7 +107,9 @@ Status: **planned on 2026-12-09 (the owner asked for warnings); steps 1 to 4 bui
 
 - **A warning has the form of an error** with `warning:` in its head, its frame and its notes. It does not stop the build, and the line that ends the command counts both: `✗ 1 error, 1 warning in src/net  ·  check stopped after 63 ms`.
 - **The checker gives them**, after it checks a body, so `formula check`, each build and the language provider show the same warnings. They come in the order of the source, for any count of threads, as the errors do.
-- **Each warning has a local fix that states the intent.** Remove the write, remove the variable, name it `_`, remove the import, remove the code. There is no switch that hides one kind of warning in a build: a switch hides the next true fault too.
+- **Each warning has a local fix that states the intent.** Remove the write, remove the variable, name it `_`, remove the import, remove the code.
+- **Resolve policy at the source file.** The same EditorConfig reader serves the formatter and checker. `formula_diagnostic.FM0001.severity` accepts `none`, `warning` and `error`. `unset` restores the rule default. The four correctness warnings default to warning. Syntax suggestions are opt-in. The policy cannot suppress compiler errors.
+- **Match once.** The commands layer registers typed AST analysis from the migration module. The checker supplies the checked file and enabled rules. Reuse migration decisions for field shorthand, value type IDs and inferred arrays. A suggestion carries the source span and replacement. Checking never edits files. Explicit migration must still work when a suggestion has error severity.
 - **`--warnings error` makes each warning fail the command.** It is for CI. It changes the exit code only, never the code that the compiler writes.
 - **Code that the project owns gets warnings; code that it does not own gets none**, as Cargo caps the lints of a crate of a registry. The project owns the root and each collection that `--collection` or `#collection` names. It does not own `base:`, `std:` and `formula:`, nor a collection that a pin of `--pins` verifies ([modules.md](modules.md), `pins.lex`): the hash of the pin fixes that source, and its user does not change it. Checking the folder of such a collection as the root shows its warnings, as any root does. Decided on 2026-12-10 by the owner; modus builds each of its modules as a root with its collections and no pin, so it sees the warnings of its library. The code of `base:`, `std:` and `formula:` holds no warning: the step `warnings` of `formulatool test` fails on one (decided on 2026-12-10: `formulatool check` runs no compiler, and the landing runs it before the compiler is built). It checks each folder of `library/` as a root, which gets warnings as any root does, with `src/driver`, `tools/formulatool`, the examples and the benchmarks, in 27 s. So a user never sees a warning that they cannot fix.
 - **Code that `#insert` writes, and each instance of a polymorphic procedure, get no warning in the first steps.** An `#if` on a type parameter can make a write dead in one instance and live in another, and the author of a generator cannot fix the code that it writes. A later step can report a warning that each instance has.

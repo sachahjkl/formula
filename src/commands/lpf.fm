@@ -6,9 +6,9 @@
 // diagnostics, semantic tokens, hover cards, go-to-definition, completions, signature
 // help, document symbols, and references.
 
+#import "std:devenv/editorconfig"
 #import "std:devenv/lpf/transport"
 #import "std:devenv/lpf/wire"
-#import "std:hash"
 #import "std:lang/build_tags"
 #import "std:lang/lexer"
 #import "std:memory"
@@ -65,8 +65,8 @@ Lpf_Server :: struct {
 	checked_valid:  bool,
 	checked_doc_id: u32,
 	checked_rev:    u64,
-	checked_content_hash: u64,
-	checked_content_len:  int,
+	checked_content_hash: Cache_Hash,
+	checked_policy_hash:  Cache_Hash,
 	checked_target:       checker.File_Id,
 	checked_program:      checker.Program,
 	diags:      [LPF_MAX_DIAGS]wire.Diagnostic_Input,
@@ -113,13 +113,6 @@ lpf_mark_dirty :: proc(s: ^Lpf_Server, doc_id: u32) {
 }
 
 // ---- Formula real checker integration ----
-
-@(private = "file")
-lpf_hash_document :: proc "contextless" (path: string, src: string) -> u64 {
-	path_hash := hash.fnv1a_64_string(path)
-	seed      := (path_hash ~ 0xFF) * hash.FNV1A_64_PRIME
-	return hash.fnv1a_64_string(src, seed)
-}
 
 @(private = "file")
 lpf_copy_string :: proc(arena: ^memory.Arena, text: string) -> string {
@@ -204,12 +197,21 @@ lpf_ensure_checked :: proc(s: ^Lpf_Server, doc: ^transport.Document) -> bool {
 	eff_path := doc.path
 	if len(eff_path) == 0 do eff_path = "buffer.fm"
 	src := string(transport.store_text(doc))
-	content_hash := lpf_hash_document(eff_path, src)
+	content_hash := cache_hash_init()
+	cache_hash_string(&content_hash, eff_path)
+	cache_hash_string(&content_hash, src)
 
-	// Skip redundant re-check when a revision bump carries identical path and content.
-	if s.checked_valid && s.checked_doc_id == doc.doc_id && s.checked_content_len == len(src) && s.checked_content_hash == content_hash {
-		s.checked_rev = doc.rev
-		return true
+	// A new revision can see a different policy. Share its EditorConfig reads with the checker.
+	configuration: editorconfig.Cache
+	defer editorconfig.destroy(&configuration)
+	policy_hash  := cache_hash_init()
+	same_content := s.checked_valid && s.checked_doc_id == doc.doc_id && s.checked_content_hash == content_hash
+	if same_content {
+		cache_hash_analysis_policy(s.check_arena, &policy_hash, &configuration, s.document_path, s.settings.rules)
+		if s.checked_policy_hash == policy_hash {
+			s.checked_rev = doc.rev
+			return true
+		}
 	}
 
 	// The last checked program lives in this arena, but its tables do not.
@@ -225,7 +227,12 @@ lpf_ensure_checked :: proc(s: ^Lpf_Server, doc: ^transport.Document) -> bool {
 
 	s.settings.collections = lpf_resolve_collections(s, doc.path)
 	s.document_path        = checker.path_normalize(s.check_arena, eff_path)
-	s.checked_target       = lpf_load_checked(s, p, s.document_path, src)
+	p.analysis_configuration = &configuration
+	if !same_content {
+		cache_hash_analysis_policy(s.check_arena, &policy_hash, &configuration, s.document_path, s.settings.rules)
+	}
+	s.checked_target         = lpf_load_checked(s, p, s.document_path, src)
+	p.analysis_configuration = nil
 	// The diagnostics reach the provider as each reader gets them: events of a trace, which its sink reads
 	// (src/md/infrastructure/trace.md, "Step 3 as built").
 	provider_trace := trace.trace_make()
@@ -234,7 +241,7 @@ lpf_ensure_checked :: proc(s: ^Lpf_Server, doc: ^transport.Document) -> bool {
 	s.checked_doc_id = doc.doc_id
 	s.checked_rev    = doc.rev
 	s.checked_content_hash = content_hash
-	s.checked_content_len  = len(src)
+	s.checked_policy_hash  = policy_hash
 	s.checked_valid        = true
 	return true
 }
@@ -251,6 +258,7 @@ lpf_diagnostic_receive :: proc(data: rawptr, record: ^trace.Record) {
 	allocator  := memory.arena_allocator(s.check_arena)
 	input := wire.Diagnostic_Input {
 		severity = .Warning if diagnostic.severity == .Warning else .Error,
+		code     = diagnostic.rule_id,
 		message  = diagnostic.message,
 	}
 	if len(diagnostic.path) > 0 {
@@ -272,6 +280,12 @@ lpf_diagnostic_receive :: proc(data: rawptr, record: ^trace.Record) {
 
 		for index in 0..<len(diagnostic.notes) {
 			note := &diagnostic.notes[index]
+			if note.kind == .Help && len(diagnostic.rule_id) > 0 && diagnostic.line > 0 && diagnostic.path == s.document_path &&
+			input.flags & wire.DIAGNOSTIC_HAS_REPLACEMENT == 0 {
+				input.flags      |= wire.DIAGNOSTIC_HAS_REPLACEMENT
+				input.replacement = note.replace
+				input.len         = u32(diagnostic.length)
+			}
 			if index > 0 do _ = strings.builder_write_byte(&detail, '\n')
 			_, _ = strings.builder_write_string(&detail, trace.note_kind_name(note.kind))
 			_, _ = strings.builder_write_string(&detail, ": ")
@@ -297,9 +311,10 @@ lpf_publish_diagnostics :: proc(s: ^Lpf_Server, doc_id: u32) {
 	_ = lpf_ensure_checked(s, doc)
 	if wire.doc_is_stale(s.ch.ctrl, doc_id, doc.rev) do return
 
-	payload, enc_ok := wire.encode_diagnostics(s.tx_scratch, s.diags[:s.diag_count])
+	buffer := s.tx_scratch[:min(len(s.tx_scratch), int(wire.ring_max_payload(s.ch.prov_ring)))]
+	payload, enc_ok := wire.encode_diagnostics(buffer, s.diags[:s.diag_count])
 	if !enc_ok {
-		payload, enc_ok = wire.encode_diagnostics(s.tx_scratch, nil)
+		payload, enc_ok = wire.encode_diagnostics(buffer, nil)
 		if !enc_ok do return
 	}
 	_ = lpf_send(s, wire.Msg_Header {

@@ -58,6 +58,75 @@ Put `// fmt:skip` on its own line to preserve the next line.
 For a region, put `// fmt:off` before it and `// fmt:on` after it.
 Use a separate line for each directive. An unmatched directive stops the formatter from writing that file.
 
+Set the style per file in `.editorconfig`. For example:
+
+```ini
+root = true
+
+[*.fm]
+indent_style = space
+indent_size = 2
+end_of_line = lf
+
+[tests/**.fm]
+formula_diagnostic.FM0001.severity = none
+formula_diagnostic.FM1001.severity = warning
+```
+
+The formatter reads `indent_style` (tab or space), `indent_size` (a positive number or tab),
+`tab_width`, `end_of_line` (lf or crlf), `trim_trailing_whitespace` and `insert_final_newline`.
+Defaults are tabs, four columns, LF, trimmed line ends and a final newline.
+Protected lines and multiline literals keep their original bytes.
+A nearer file or later matching section overrides individual properties. Use `unset` to restore a default.
+
+## Configure analysis rules
+
+Run `formula check --list-rules` to see the IDs and defaults.
+Use `formula_diagnostic.<ID>.severity = none`, `warning` or `error` in a matching section.
+Syntax and type errors always fail. `--warnings error` also fails on warnings that remain enabled.
+
+| ID | Rule | Default |
+|---|---|---|
+| FM0001 | Variable never read | warning |
+| FM0002 | Value overwritten before a read | warning |
+| FM0003 | Unused import | warning |
+| FM0004 | Unreachable statement | warning |
+| FM1001 | Use `.x` for `x = x` in a record | none |
+| FM1002 | Use `typeid_of(x)` for `typeid_of(type_of(x))` | none |
+| FM1003 | Infer an array literal from its elements or destination | none |
+
+`formula check` reports suggestions without editing files.
+For tools, `formula --format json check src` includes `rule_id`, byte `offset`, `place.length` and, for suggestions, `help[].replace`.
+Preview all supported simplifications with `formula migrate --rule simplify src`.
+Add `--apply` to write the changes. This explicit migration runs independently of the enabled diagnostics.
+
+### Add a project rule
+
+Build [the example driver](../examples/analyzer/main.fm) from a Formula checkout:
+
+```sh
+./build/formula build examples/analyzer -o build/team-formula
+./build/team-formula check --list-rules
+./build/team-formula check src
+```
+
+Use the same executable for the editor's `lpf` command.
+The example registers `TEAM001` for integer literals. It proposes `1_000_000` for `1000000`.
+Use `formula_diagnostic.TEAM001.severity = error` to enforce it.
+
+Pass a slice of `checker.Rule` to `driver.run(os.args, rules)`.
+Give each rule a unique ASCII identifier, a name, a default state, node kinds and a callback.
+IDs ignore case. Formula reserves the `FM` prefix.
+Rebuild the driver when you change the rules. Severity changes require no rebuild.
+
+Read `batch.nodes` as indices into `batch.ast.nodes`, `batch.types` and `batch.symbols`.
+Treat the tables as read-only. Use `batch.scratch` for temporary data.
+Call `checker.report(batch, start, length, message)` with a UTF-8 byte range.
+Pass a fifth argument to replace the range. An empty replacement deletes it.
+LPF clients read the edit with `wire.diagnostic_replacement(pool, record)`.
+Check the document ID, revision and UTF-8 boundaries before applying it.
+See the [data flow diagram](../src/md/features/analyzers.md#data-flow).
+
 ## Migrate existing source
 
 Preview changes with `formula migrate src tests`. To limit the preview, repeat `--rule` with `arrays`, `fields` or `variants`.

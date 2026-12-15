@@ -1,16 +1,16 @@
 #module commands
 
 // Canonical Formula source formatter (`formula fmt [--check] [-w] <path...>`).
-// Uses `std:lang/lexer` to normalize line endings, tab indentation (including
+// Uses `std:lang/lexer` to normalize line endings, indentation (including
 // `switch`/`case` alignment), blank lines, and intra-line operator/punctuation
 // spacing while preserving all comments, strings, character literals, and raw strings.
 
+#import "std:devenv/editorconfig"
 #import "std:lang/lexer"
 #import "std:memory"
 #import "std:os"
 #import "std:strings"
 #import "../checker"
-#import "../migration"
 
 @(private = "file") FMT_MAX_STACK :: 256
 
@@ -53,28 +53,56 @@ fmt_trim_right_horiz :: proc "contextless" (text: string) -> string {
 	return text[:hi]
 }
 
-@(private = "file")
-fmt_normalize_newlines :: proc(arena: ^memory.Arena, raw_source: string) -> string {
-	bytes := transmute([]u8) raw_source
-	if !strings.contains_byte(raw_source, '\r') do return raw_source
-	b := strings.builder_make(len(bytes), memory.arena_allocator(arena))
-	i := 0
+// Give the lexer LF line boundaries without changing token offsets.
+// The renderer copies literal and protected bytes from the original source.
+@(private)
+fmt_newline_view :: proc(source: string, allocator: Allocator) -> (string, bool) {
+	first := strings.index_byte(source, '\r')
+	if first < 0 do return source, true
+	bytes, error := memory.make_slice(u8, len(source), allocator)
+	if error != .None do return "", false
+	copy(bytes, transmute([]u8) source)
 
-	for i < len(bytes) {
-		if bytes[i] == '\r' {
-			_ = strings.builder_write_byte(&b, '\n')
-			if i + 1 < len(bytes) && bytes[i + 1] == '\n' {
-				i += 2
-			} else {
-				i += 1
-			}
-		} else {
-			_  = strings.builder_write_byte(&b, bytes[i])
-			i += 1
+	for index := first; index < len(bytes); index += 1 {
+		if bytes[index] == '\r' {
+			bytes[index] = ' ' if index + 1 < len(bytes) && bytes[index + 1] == '\n' else '\n'
 		}
 	}
 
-	return strings.to_string(&b)
+	return transmute(string) bytes, true
+}
+
+@(private = "file")
+fmt_write_indent :: proc(output: ^strings.Builder, levels, indent_size, tab_width: int, use_spaces: bool) -> bool {
+	if levels == 0 do return true
+	if !use_spaces && indent_size == tab_width {
+		_, error := strings.builder_write_repeated(output, '\t', levels)
+		return error == .None
+	}
+	if indent_size > 0x7fff_ffff_ffff_ffff / levels do return false
+	columns := levels * indent_size
+	tabs    := 0
+	if !use_spaces {
+		tabs    = columns / tab_width
+		columns = columns % tab_width
+	}
+	// Token positions cannot represent a line that starts beyond this offset.
+	if tabs + columns > 0xffff_ffff - output.length do return false
+	_, tab_error := strings.builder_write_repeated(output, '\t', tabs)
+	if tab_error != .None do return false
+	_, space_error := strings.builder_write_repeated(output, ' ', columns)
+	return space_error == .None
+}
+
+@(private = "file")
+fmt_write_line_end :: proc(output: ^strings.Builder, newline: string) -> int {
+	// A blank line after a protected bare CR must not absorb that CR.
+	ending := newline
+	if newline == "\n" && output.length > 0 && output.buffer[output.length - 1] == '\r' {
+		ending = "\r\n"
+	}
+	written, _ := strings.builder_write_string(output, ending)
+	return written
 }
 
 @(private = "file")
@@ -340,23 +368,27 @@ fmt_needs_space :: proc "contextless" (
 // Formats a Formula source string into canonical form using `std:lang/lexer`.
 // Preserves all comments, string literals, character literals, and raw strings.
 @(private)
-format_source :: proc(arena: ^memory.Arena, raw_source: string) -> (formatted: string, status: Fmt_Status) {
-	source := fmt_normalize_newlines(arena, raw_source)
+format_source :: proc(arena: ^memory.Arena, source: string, style: Fmt_Style = {}) -> (formatted: string, status: Fmt_Status) {
 	if len(source) == 0 do return "", .Ready
 
 	allocator := memory.arena_allocator(arena)
-	toks, ok  := lexer.tokenize(source, allocator)
+	line_view, view_ok := fmt_newline_view(source, allocator)
+	if !view_ok do return "", .Cannot_Format
+	toks, ok := lexer.tokenize(line_view, allocator)
 	if !ok do return "", .Cannot_Format
 	tokens := toks.tokens
-	if migration.generated(source, tokens) do return raw_source, .Ready
-	protected, protection_status := fmt_find_protection(source, tokens, allocator)
+	if checker.analysis_generated(line_view, tokens) do return source, .Ready
+	protected, protection_status := fmt_find_protection(line_view, tokens, allocator)
 	if protection_status != .Ready do return "", protection_status
-	bytes   := transmute([]u8) source
-	src_len := len(bytes)
+	bytes       := transmute([]u8) line_view
+	src_len     := len(bytes)
+	tab_width   := style.tab_width if style.tab_width > 0 else 4
+	indent_size := style.indent_size if style.indent_size > 0 else tab_width
+	newline     := "\r\n" if style.crlf else "\n"
 
 	insertions, group_error := memory.make_slice(bool, src_len, allocator)
 	if group_error != .None do return "", .Cannot_Format
-	fmt_groups(arena, source, toks, insertions)
+	fmt_groups(arena, line_view, toks, insertions)
 	positions, token_error := memory.make_slice(lexer.Token, len(tokens), allocator)
 	if token_error != .None do return "", .Cannot_Format
 	out := strings.builder_make(src_len + 64, allocator)
@@ -370,6 +402,8 @@ format_source :: proc(arena: ^memory.Arena, raw_source: string) -> (formatted: s
 	tok_idx := 0
 	cursor  := 0
 	protected_index := 0
+	trim_end        := 0
+	final_newline_size := 0
 
 	for cursor < src_len {
 		line_start := cursor
@@ -405,6 +439,10 @@ format_source :: proc(arena: ^memory.Arena, raw_source: string) -> (formatted: s
 			line_tok_end += 1
 		}
 
+		if line_end < src_len && line_end > line_start && source[line_end - 1] == '\r' && source[line_end] == '\n' {
+			line_end -= 1
+		}
+
 		tok_idx        = line_tok_end
 		protected_end := line_start
 		if protected_index < len(protected) && line_start >= protected[protected_index].start {
@@ -416,7 +454,7 @@ format_source :: proc(arena: ^memory.Arena, raw_source: string) -> (formatted: s
 				protected_index  += 1
 			}
 		} else if in_block_comment == 0 && insertions[line_start] && blank_lines == 0 {
-			_ = strings.builder_write_byte(&out, '\n')
+			_ = fmt_write_line_end(&out, newline)
 		}
 
 		copy_line    := protected_end == next_cursor || in_block_comment > 0
@@ -438,10 +476,14 @@ format_source :: proc(arena: ^memory.Arena, raw_source: string) -> (formatted: s
 			} else {
 				in_block_comment = fmt_update_block_comment_depth(in_block_comment, source[line_start:line_end])
 			}
+			final_newline_size = 0
 			if protected_end < next_cursor {
-				_, _ = strings.builder_write_string(&out, fmt_trim_right_horiz(source[protected_end:line_end]))
-				_    = strings.builder_write_byte(&out, '\n')
+				trailing := source[protected_end:line_end]
+				if !style.keep_trailing do trailing = fmt_trim_right_horiz(trailing)
+				_, _ = strings.builder_write_string(&out, trailing)
+				final_newline_size = fmt_write_line_end(&out, newline)
 			}
+			trim_end         = out.length
 			has_emitted_line = true
 			blank_lines      = 0
 			if in_block_comment == 0 && fmt_trim_horiz(source[line_start:line_end]) == "" do blank_lines = 1
@@ -455,20 +497,32 @@ format_source :: proc(arena: ^memory.Arena, raw_source: string) -> (formatted: s
 			}
 			trimmed := fmt_trim_horiz(source[line_start:line_end])
 			if len(trimmed) == 0 {
-				if has_emitted_line && blank_lines == 0 {
-					_ = strings.builder_write_byte(&out, '\n')
-					blank_lines += 1
+				if style.keep_trailing && line_start < line_end {
+					_, _     = strings.builder_write_string(&out, source[line_start:line_end])
+					_, _     = strings.builder_write_string(&out, newline)
+					trim_end = out.length
+					final_newline_size = len(newline)
+					has_emitted_line   = true
+					blank_lines        = 1
+				} else if has_emitted_line && blank_lines == 0 {
+					_ = fmt_write_line_end(&out, newline)
+					blank_lines = 1
 				}
 			} else {
 				indent := fmt_stack_indent(block_stack[:stack_depth])
-
-				for _ in 0..<indent do _ = strings.builder_write_byte(&out, '\t')
-
-				_, _ = strings.builder_write_string(&out, trimmed)
-				_    = strings.builder_write_byte(&out, '\n')
-				in_block_comment = fmt_update_block_comment_depth(in_block_comment, trimmed)
-				has_emitted_line = true
-				blank_lines      = 0
+				if !fmt_write_indent(&out, indent, indent_size, tab_width, style.use_spaces) do return "", .Cannot_Format
+				comment := trimmed
+				if style.keep_trailing {
+					leading_size := len(fmt_trim_right_horiz(source[line_start:line_end])) - len(trimmed)
+					comment       = source[line_start + leading_size:line_end]
+				}
+				_, _     = strings.builder_write_string(&out, comment)
+				_, _     = strings.builder_write_string(&out, newline)
+				trim_end = out.length
+				final_newline_size = len(newline)
+				in_block_comment   = fmt_update_block_comment_depth(in_block_comment, trimmed)
+				has_emitted_line   = true
+				blank_lines        = 0
 			}
 			cursor = next_cursor
 			continue
@@ -504,7 +558,7 @@ format_source :: proc(arena: ^memory.Arena, raw_source: string) -> (formatted: s
 			indent := fmt_stack_indent(block_stack[:stack_depth])
 
 			if protected_end == line_start {
-				for _ in 0..<indent do _ = strings.builder_write_byte(&out, '\t')
+				if !fmt_write_indent(&out, indent, indent_size, tab_width, style.use_spaces) do return "", .Cannot_Format
 
 				leading_gap := fmt_trim_horiz(source[line_start:int(tokens[line_tok_start].start)])
 				if len(leading_gap) > 0 {
@@ -574,17 +628,23 @@ format_source :: proc(arena: ^memory.Arena, raw_source: string) -> (formatted: s
 			last_end := int(last_tok.start + last_tok.length)
 			_, _      = strings.builder_write_string(&out, source[run_start:last_end])
 			if last_end < line_end {
-				trailing := fmt_trim_horiz(source[last_end:line_end])
+				tail     := source[last_end:line_end]
+				trailing := fmt_trim_horiz(tail)
 				if len(trailing) > 0 {
 					_    = strings.builder_write_byte(&out, ' ')
 					_, _ = strings.builder_write_string(&out, trailing)
 					in_block_comment = fmt_update_block_comment_depth(in_block_comment, trailing)
 				}
+				if style.keep_trailing {
+					_, _ = strings.builder_write_string(&out, tail[len(fmt_trim_right_horiz(tail)):])
+				}
 			}
 
-			_ = strings.builder_write_byte(&out, '\n')
-			has_emitted_line = true
-			blank_lines      = 0
+			_, _     = strings.builder_write_string(&out, newline)
+			trim_end = out.length
+			final_newline_size = len(newline)
+			has_emitted_line   = true
+			blank_lines        = 0
 		}
 
 		// Update block indentation stack for all tokens on this line.
@@ -636,37 +696,22 @@ format_source :: proc(arena: ^memory.Arena, raw_source: string) -> (formatted: s
 		cursor = next_cursor
 	}
 
-	result := strings.to_string(&out)
-	// Ensure at most one trailing newline at EOF.
-	rbytes   := transmute([]u8) result
-	trim_end := len(rbytes)
-
-	trim_limit := 1
-	if len(protected) > 0 do trim_limit = max(trim_limit, protected[len(protected) - 1].render_end)
-
-	for trim_end > trim_limit && rbytes[trim_end - 1] == '\n' && rbytes[trim_end - 2] == '\n' {
-		trim_end -= 1
-	}
-
+	if style.no_final_newline do trim_end -= final_newline_size
 	positions[len(tokens) - 1] = {kind = .End_Of_File, start = u32(trim_end)}
-	rendered := result[:trim_end]
-	output, aligned_ok := fmt_align(arena, rendered, positions, protected)
+	rendered := strings.to_string(&out)[:trim_end]
+	output, aligned_ok := fmt_align(arena, rendered, positions, protected, tab_width)
 	if !aligned_ok do return "", .Cannot_Format
 	if output != source {
 		// Whitespace can merge tokens such as a unary minus and a subtraction.
-		checked, checked_ok := lexer.tokenize(output, allocator)
+		output_view, output_view_ok := fmt_newline_view(output, allocator)
+		if !output_view_ok do return "", .Cannot_Format
+		checked, checked_ok := lexer.tokenize(output_view, allocator)
 		if !checked_ok || len(tokens) != len(checked.tokens) do return "", .Cannot_Format
 
 		for token, index in tokens {
 			other := checked.tokens[index]
 			if token.kind != other.kind || lexer.token_text(source, token) != lexer.token_text(output, other) do return "", .Cannot_Format
 		}
-	}
-	if len(protected) > 0 && source != raw_source {
-		fmt_locate_original_protection(raw_source, protected)
-		restored, restored_ok := fmt_restore_protection(output, protected, raw_data(output) != raw_data(rendered), allocator)
-		if !restored_ok do return "", .Cannot_Format
-		output = restored
 	}
 	return output, .Ready
 }
@@ -707,13 +752,14 @@ command_fmt :: proc(arena: ^memory.Arena, paths: []string, check_only: bool, wri
 		return 2
 	}
 	run := Fmt_Run {streams = streams, all_ok = true}
+	defer editorconfig.destroy(&run.configuration)
 	if check_only {
 		run.mode = .Check
 	} else if write_in_place {
 		run.mode = .Write
 	}
 	if len(paths) == 1 && !os.is_dir(paths[0]) {
-		if !fmt_process_file(arena, paths[0], &run) do return 1
+		if !fmt_queue_file(arena, paths[0], &run) do return 1
 	} else {
 		fmt_process_paths(arena, paths, &run, threads)
 	}

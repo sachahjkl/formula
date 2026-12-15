@@ -36,6 +36,24 @@ Ignore lookalikes in raw strings, quoted strings, and block comments.
 Reject unmatched markers without writing the file. Keep the common
 case without directives on the normal formatting path.
 
+## EditorConfig
+
+Keep the parser and section matcher in `std:devenv/editorconfig`. Both work on
+memory so editors can inspect unsaved files. Only the resolver reads the disk.
+Use `std:text/glob` for path patterns and the standard path operations.
+Keep Formula defaults and diagnostic IDs out of the library.
+
+Resolve standard EditorConfig properties for each source path before dispatch.
+Read each directory once per run. Pass values to workers, not mutable configuration.
+All modes use the same settings. A nearer file or later matching section overrides
+individual properties. Stop at `root = true`. An unset property uses the formatter default.
+
+Keep tabs, LF, trimmed line ends and a final newline by default. Use spaces
+for alignment after indentation. A tab advances to the next tab stop.
+Keep manual call breaks. Do not wrap lines to a configured width.
+Protected lines and literal contents take precedence over whitespace settings.
+Use the native bootstrap toolchain without a system EditorConfig library.
+
 Consumers pin the formatter independently from their compiler. The
 composite action builds its own revision from the bootstrap sources.
 This keeps style checks consistent across projects with different language
