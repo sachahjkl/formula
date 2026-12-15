@@ -94,6 +94,7 @@
 - **Startup visits symbols in declaration order.** Count reachable globals and initializers per module, then fill their slices in reverse module order. Plain procedures cannot be initializers or exports. Skip their run unless the image needs the entire root module.
 - **Pass 2 resolves the procedure signatures on workers**, and a join on one thread interns their pending types in symbol order ([units.md](units.md), "The state of layer 2 in pure Formula").
   - The type table grows into zero-filled virtual memory. The signature join writes a new procedure type in place. Field slots can be reused after a duplicate parameter, so their contents cannot be assumed zero.
+- **Large file reads use full pages.** On Linux, request huge pages only for the aligned interior of the read buffer. Adjacent arena allocations keep their own policy.
   - Grouped parameter names can share a type node. Reuse its resolved type within the signature when the node is identical and resolution has no pending work.
   - Keep the longest consecutive run in each append-only table. Plain procedures have no contracts, declaration notes or aliases. Joined procedure types have a finished layout. A gap ends a run, so a deferred declaration cannot hide another kind of entry. Shorter runs still use the ordinary checks.
   - Propagate indirect context calls even without a context read. Only procedures that read context need the final ABI and purity checks.
