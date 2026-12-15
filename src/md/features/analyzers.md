@@ -86,6 +86,13 @@ An editor must reject stale revisions and spans that split a UTF-8 character.
 
 A loose file gets the standard registry. For a project, use the nearest `lexicon.lex`
 of the explicit root, even for one file. Resolve pack paths relative to that manifest.
+For example, `lexicon { analyzers = ["./tools/lint", "vendor/name/path"], }`
+loads two packs in order. Each exports `rules :: proc() -> []checker.Rule`.
+Append each explicit `--analyzer` path relative to the working directory.
+If migration roots select different packs, require separate invocations.
+Use `--no-analyzers` to skip project packs and keep the standard registry.
+A linked driver already has its registry, even if a pack returns no rules.
+Never rediscover packs from its arguments or during its own build.
 Use the normal vendor and `pins.lex` checks. An imported file cannot add executable
 code to the registry. An explicit `--analyzer` adds a pack for this invocation.
 Canonicalize and deduplicate pack paths. Reject conflicting IDs under the existing
@@ -97,6 +104,9 @@ Disable pack discovery during this build. The driver receives the original targe
 Share the driver between build, check, migration and LPF. Key it by compiler identity,
 host, build options, ordered packs and their transitive inputs. Publish a complete
 driver atomically. A policy change invalidates findings, not the driver.
+Keep the generated source in the cache. Use the original root to resolve pins.
+Build without analysis policy. Reuse the artifact manifest and run the result
+from a private staging folder. A pack with `#run` bypasses the artifact cache.
 
 Native packs execute with the user's privileges. Require project trust in the editor
 before building or running one. Keep built-ins available in untrusted folders.
@@ -118,7 +128,10 @@ Default `fix_all` to false. Exclude interactive actions and voluntary refactorin
 from automatic runs. Never select the first alternative by registration order.
 
 Keep cheap inline replacements. Give each a stable quick-fix identity and reuse its
-edit in migration. Discover other actions on request. Compute edits only for the
+edit in migration. Reserve `replace` for this action. Select an occurrence with
+`migrate --action OWNER:ID --offset BYTE`, or select the document with `--fix-all`.
+A query without an offset lists the actions for the entire file.
+Discover other actions on request. Compute edits only for the
 selected action. Callbacks return UTF-8 byte edits, never write files and never
 retain a batch pointer. Reuse typed matches and the migration planner in CLI and LPF.
 

@@ -1,13 +1,25 @@
 #module checker
 
+#import "std:memory"
 #import "std:slice"
 #import "std:sort"
-#import "std:strings"
 #import "std:text/utf8"
+
+Action_Edit :: struct {
+	offset:      u32,
+	length:      u32,
+	replacement: string,
+}
 
 Migration_Analysis :: struct {
 	forced:   bool,
 	findings: []Found_Diagnostic,
+}
+
+@(private = "file")
+action_span_before :: proc(left_offset, left_length, right_offset, right_length: u32) -> bool {
+	if left_offset != right_offset do return left_offset < right_offset
+	return left_length > right_length
 }
 
 @(private)
@@ -24,37 +36,152 @@ migration_sort_findings :: proc(items: []Found_Diagnostic) -> []Found_Diagnostic
 	// A longer edit at the same offset encloses the shorter edit. Ties keep registry order.
 	slice.stable_sort_by(edits, proc(left, right: Found_Diagnostic) -> bool {
 			if left.file_index != right.file_index do return left.file_index < right.file_index
-			if left.offset != right.offset do return left.offset < right.offset
-			return left.length > right.length
+			return action_span_before(left.offset, left.length, right.offset, right.length)
 		})
 	return edits
+}
+
+// Plans one document change without modifying edits. The ordered edits borrow the replacement strings.
+// In outer-first mode, an enclosing edit takes precedence over edits strictly within its span.
+action_plan :: proc(source: string, edits: []Action_Edit, allocator: Allocator, outer_first: bool = false) -> (ordered: []Action_Edit, result: string, ok: bool) {
+	sorted, allocation_error := slice.clone(edits, allocator)
+	if allocation_error != .None do return nil, "", false
+	keep_sorted := false
+	defer if !keep_sorted do memory.free_slice(sorted, allocator)
+
+	slice.sort_by(sorted, proc(left, right: Action_Edit) -> bool {
+			return action_span_before(left.offset, left.length, right.offset, right.length)
+		})
+	count, valid := action_select(source, sorted, allocator, outer_first)
+	if !valid do return nil, "", false
+	selected := sorted[:count]
+	if count != len(sorted) {
+		selected, allocation_error = slice.clone(selected, allocator)
+		if allocation_error != .None do return nil, "", false
+	}
+
+	text, written := action_rewrite(source, selected, allocator)
+	if !written {
+		if count != len(sorted) do memory.free_slice(selected, allocator)
+		return nil, "", false
+	}
+	keep_sorted = count == len(sorted)
+	return selected, text, true
+}
+
+// Validates the sorted edits and keeps the selected edits at the start of the slice.
+@(private = "file")
+action_select :: proc(source: string, edits: []Action_Edit, allocator: Allocator, outer_first: bool, skip_unchanged: bool = false) -> (int, bool) {
+	if !utf8.is_valid(source) do return 0, false
+	if len(edits) == 0 do return 0, true
+
+	single_end: [1]u32
+	active_ends := single_end[:]
+	if outer_first && len(edits) > 1 {
+		ends, allocation_error := memory.make_slice_non_zeroed(u32, len(edits), allocator)
+		if allocation_error != .None do return 0, false
+		active_ends = ends
+	}
+	defer if len(active_ends) > 1 do memory.free_slice(active_ends, allocator)
+
+	depth := 0
+	count := 0
+	previous: Action_Edit
+	have_previous := false
+
+	for edit in edits {
+		end := u64(edit.offset) + u64(edit.length)
+		if end > 0xFFFF_FFFF || end > u64(len(source)) do return 0, false
+		start_byte := int(edit.offset)
+		end_byte   := int(end)
+		if start_byte < len(source) && !utf8.rune_start(source[start_byte]) do return 0, false
+		if end_byte < len(source) && !utf8.rune_start(source[end_byte]) do return 0, false
+		if !utf8.is_valid(edit.replacement) do return 0, false
+		if skip_unchanged && source[start_byte:end_byte] == edit.replacement do continue
+
+		if have_previous && edit.offset == previous.offset && edit.length == previous.length {
+			if edit.replacement != previous.replacement do return 0, false
+			continue
+		}
+		previous      = edit
+		have_previous = true
+
+		for depth > 0 && edit.offset >= active_ends[depth - 1] {
+			depth -= 1
+		}
+
+		if depth == 0 {
+			edits[count] = edit
+			count       += 1
+		} else if !outer_first || end > u64(active_ends[depth - 1]) {
+			return 0, false
+		}
+
+		// Track skipped ranges too, so one outer edit cannot hide a partial overlap.
+		if edit.length != 0 {
+			active_ends[depth] = u32(end)
+			depth += 1
+		}
+	}
+
+	return count, true
+}
+
+@(private = "file")
+action_rewrite :: proc(source: string, edits: []Action_Edit, allocator: Allocator) -> (string, bool) {
+	maximum_length :: int(0x7FFF_FFFF_FFFF_FFFF)
+	retained_length    := len(source)
+	replacement_length := 0
+	changed := false
+
+	for edit in edits {
+		start := int(edit.offset)
+		retained_length -= int(edit.length)
+		if len(edit.replacement) > maximum_length - replacement_length do return "", false
+		replacement_length += len(edit.replacement)
+		changed = changed || source[start:start + int(edit.length)] != edit.replacement
+	}
+
+	if !changed do return source, true
+	if replacement_length > maximum_length - retained_length do return "", false
+
+	output, allocation_error := memory.make_slice_non_zeroed(u8, retained_length + replacement_length, allocator)
+	if allocation_error != .None do return "", false
+	cursor  := 0
+	written := 0
+
+	for edit in edits {
+		start   := int(edit.offset)
+		written += copy(output[written:], transmute([]u8) source[cursor:start])
+		written += copy(output[written:], transmute([]u8) edit.replacement)
+		cursor   = start + int(edit.length)
+	}
+
+	_ = copy(output[written:], transmute([]u8) source[cursor:])
+	return transmute(string) output, true
 }
 
 migration_rewrite :: proc(analysis: ^Migration_Analysis, file: File_Id, source: string, allocator: Allocator) -> (string, bool) {
 	first := sort.lower_bound(analysis.findings, Found_Diagnostic { file_index = file }, proc(left, right: Found_Diagnostic) -> bool {
 			return left.file_index < right.file_index
 		})
-	builder: strings.Builder
-	last_start := -1
-	cursor     := 0
+	last := first
 
-	for edit in analysis.findings[first:] {
-		if edit.file_index != file do break
-		start := int(edit.offset)
-		end   := start + int(edit.length)
-		if start < cursor || start == last_start do continue
-		if source[start:end] == edit.replacement do continue
-		if start < len(source) && !utf8.rune_start(source[start]) do return "", false
-		if end < len(source) && !utf8.rune_start(source[end]) do return "", false
-		if last_start == -1 do builder = strings.builder_make(len(source), allocator)
-		_, prefix_error := strings.builder_write_string(&builder, source[cursor:start])
-		_, edit_error   := strings.builder_write_string(&builder, edit.replacement)
-		if prefix_error != .None || edit_error != .None do return "", false
-		last_start = start
-		cursor     = end
+	for last < len(analysis.findings) && analysis.findings[last].file_index == file {
+		last += 1
 	}
 
-	if last_start == -1 do return source, true
-	_, tail_error := strings.builder_write_string(&builder, source[cursor:])
-	return strings.to_string(&builder), tail_error == .None
+	if first == last do return source, true
+
+	edits, allocation_error := memory.make_slice_non_zeroed(Action_Edit, last - first, allocator)
+	if allocation_error != .None do return "", false
+	defer memory.free_slice(edits, allocator)
+
+	for finding, index in analysis.findings[first:last] {
+		edits[index] = Action_Edit {offset = finding.offset, length = finding.length, replacement = finding.replacement}
+	}
+
+	count, valid := action_select(source, edits, allocator, outer_first = true, skip_unchanged = true)
+	if !valid do return "", false
+	return action_rewrite(source, edits[:count], allocator)
 }

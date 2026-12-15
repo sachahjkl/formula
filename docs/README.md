@@ -165,24 +165,51 @@ Add `--check` to fail on pending changes or `--apply` to write the checked chang
 
 ### Add a project rule
 
-Build [the example driver](../examples/analyzer/main.fm) from a Formula checkout:
+From a Formula checkout, try [the example pack](../examples/analyzer/main.fm) on a file that contains `1000000`:
 
 ```sh
-./build/formula build examples/analyzer -o build/team-formula
-./build/team-formula check --list-rules
-./build/team-formula check src
+./build/formula check --analyzer examples/analyzer sample.fm
+./build/formula migrate --analyzer examples/analyzer --list-actions sample.fm
+./build/formula migrate --analyzer examples/analyzer --action TEAM0001:replace --fix-all sample.fm
 ```
 
-Use the same executable for the editor's `lpf` command.
-The example registers `TEAM0001` for integer literals. It proposes `1_000_000` for `1000000`.
-Use `formula_diagnostic.TEAM0001.severity = error` to enforce it.
+The last command previews `1_000_000` for each occurrence. Add `--apply` to write the result.
+For a different notation, use the offset from `--list-actions`. For example, if the number starts at byte 41, run:
 
-Pass a slice of `checker.Rule` to `driver.run(os.args, rules)`.
-Give each rule a unique ASCII identifier, a name, a default state, node kinds and a callback.
+```sh
+./build/formula migrate --analyzer examples/analyzer --action TEAM0001:notation --offset 41 --argument base=hex sample.fm
+```
+
+To load packs for a project, add `analyzers` to the nearest `lexicon.lex`:
+
+```lex
+lexicon {
+  analyzers = ["./tools/lint", "vendor/name/path"],
+}
+```
+
+`build`, `check` and `migrate` resolve these paths relative to the manifest, even for one source file.
+Vendor copies must match `pins.lex`. Each `--analyzer` adds a path relative to the working directory.
+Formula loads each pack once, in order. Native packs run with your permissions.
+To skip project packs and keep the built-in rules, use `--no-analyzers`.
+For the default editor provider, only built-in rules run. LPF actions require capability negotiation and apply to one document.
+The provider skips build programs, `#run`, `#modify` and `#load`. Generated declarations can be unavailable.
+
+Export `rules :: proc() -> []checker.Rule` from the pack. Keep the returned storage alive for the command.
+Formula builds a host driver and forwards the original target. No `build.fm` is required.
+Give each rule an ID, a name and a `default_severity`. Set `kinds` and `check` for a rule that reports findings.
+Use `formula_diagnostic.TEAM0001.severity = error` in `.editorconfig` to enforce the example rule.
 IDs use ASCII letters followed by at least four digits, with no numeric limit.
 Formula reserves the exact prefixes `E` for mandatory errors and `A` for built-in analyzers.
 Choose a project prefix such as `TRAME`, `MODUS` or `FRO`. The driver rejects duplicate IDs regardless of case.
-Rebuild the driver when you change the rules. Severity changes require no rebuild.
+
+Add `checker.Action` entries to `rule.actions`. Use a unique action ID within the rule. Formula reserves `replace` for inline edits.
+Use `.Quick_Fix` for a finding. Set `fix_all = true` only for repeatable fixes without parameters.
+For a `.Refactor` that needs no finding, set its syntax `kinds`. Otherwise, it attaches to a finding.
+Use `available` to filter occurrences. In `resolve`, return edits relative to the original document. Never write files from a callback.
+Declare `Text`, `Identifier`, `Choice` or `Boolean` parameters with `std:devenv/actions`. Read validated arguments and defaults with `actions.value`.
+Selections use UTF-8 byte offsets and lengths. Formula rejects conflicting edits and checks the resulting source before it writes a file.
+
 
 Read `batch.nodes` as indices into `batch.ast.nodes`, `batch.types` and `batch.symbols`.
 Treat the tables as read-only. Use `batch.scratch` for temporary data.

@@ -1,0 +1,291 @@
+#module checker
+
+#import "std:collections"
+#import "std:devenv/actions"
+#import "std:lang/lexer"
+#import "std:lang/parser"
+#import "std:memory"
+#import "std:os"
+#import "std:sort"
+#import "std:text/utf8"
+
+Action_Kind :: enum u8 {
+	Quick_Fix = 1,
+	Refactor,
+}
+
+Action :: struct {
+	id:         string,
+	title:      string,
+	kind:       Action_Kind,
+	fix_all:    bool,
+	parameters: []actions.Parameter,
+	kinds:      []parser.Node_Kind,
+	available:  proc(request: ^Action_Context) -> bool,
+	resolve:    proc(request: ^Action_Context) -> ([]Action_Edit, bool),
+}
+
+// A callback borrows its checked program and request. Its edits address the request file.
+Action_Context :: struct {
+	program: ^Program,
+	file:    File_Id,
+	node:    u32,
+	offset, length: u32,
+	selection_start, selection_length: u32,
+	parameters: []actions.Parameter,
+	arguments:  []actions.Argument,
+	allocator:  Allocator,
+}
+
+Available_Action :: struct {
+	owner:  string,
+	action: Action,
+	offset, length: u32,
+	scope:  Action_Scope,
+	target: Action_Target,
+}
+
+@(private = "file")
+Action_Scope :: struct {
+	program: ^Program,
+	file:    File_Id,
+	source:  string,
+	start, length: u32,
+}
+
+@(private = "file")
+Action_Target :: struct {
+	rule_index, action_index: int,
+	finding: int,
+	node:    u32,
+}
+
+INLINE_ACTION_ID :: "replace"
+INLINE_ACTION :: Action {id = INLINE_ACTION_ID, title = "Replace highlighted text", kind = .Quick_Fix, fix_all = true}
+
+valid_action_identifier :: proc(value: string) -> bool {
+	return lexer.valid_identifier(value)
+}
+
+@(private = "file")
+action_range_valid :: proc(source: string, start, length: u32) -> bool {
+	end := int(start) + int(length)
+	return end <= len(source) &&
+	(int(start) == len(source) || utf8.rune_start(source[start])) &&
+	(end == len(source) || utf8.rune_start(source[end]))
+}
+
+@(private = "file")
+action_scope :: proc(program: ^Program, file: File_Id, start, length: u32) -> (Action_Scope, bool) {
+	if program == nil || !program.action_ready || u32(file) >= program.file_count do return {}, false
+	source := &program.files[file]
+	if !file_gets_warnings(program, file) || source.analysis == nil || !action_range_valid(source.ast.source, start, length) do return {}, false
+	return Action_Scope {program = program, file = file, source = source.ast.source, start = start, length = length}, true
+}
+
+@(private = "file")
+action_intersects :: proc(scope: Action_Scope, offset, length: u32) -> bool {
+	selection_end := int(scope.start) + int(scope.length)
+	end := int(offset) + int(length)
+	if scope.length == 0 do return scope.start == offset || (offset < scope.start && int(scope.start) < end)
+	if length == 0 do return scope.start <= offset && int(offset) <= selection_end
+	return int(offset) < selection_end && int(scope.start) < end
+}
+
+@(private = "file")
+action_has_kind :: proc(action: ^Action, kind: parser.Node_Kind) -> bool {
+	for subscribed in action.kinds {
+		if subscribed == kind do return true
+	}
+
+	return false
+}
+
+@(private = "file")
+action_candidate :: proc(scope: Action_Scope, target: Action_Target) -> (Available_Action, bool) {
+	program := scope.program
+	file    := &program.files[scope.file]
+	index   := target.rule_index
+	if index < 0 || index >= len(file.analysis.rules) || analysis_severity(file.analysis, ANALYSIS_RULE_COUNT + index) == .None do return {}, false
+	rule   := &file.analysis.rules[index]
+	action := INLINE_ACTION
+	if target.action_index != -1 {
+		if target.action_index < 0 || target.action_index >= len(rule.actions) do return {}, false
+		action = rule.actions[target.action_index]
+		if action.resolve == nil do return {}, false
+	}
+
+	offset, length: u32
+	if target.finding >= 0 {
+		if len(action.kinds) != 0 || target.finding >= len(program.action_findings) do return {}, false
+		item := &program.action_findings[target.finding]
+		if item.file_index != scope.file || item.rule_id != rule.id || item.rule_index != index do return {}, false
+		if target.action_index == -1 && !item.has_replacement do return {}, false
+		offset, length = item.offset, item.length
+		target.node    = item.node
+	} else {
+		if target.action_index == -1 || target.node == parser.NO_NODE || target.node >= file.ast.node_count do return {}, false
+		if !action_has_kind(&action, file.ast.nodes[target.node].kind) do return {}, false
+		start, end := node_span(program, scope.file, target.node, first_line_only = false)
+		if start < 0 || end <= start do return {}, false
+		offset, length = u32(start), u32(end - start)
+	}
+	if !action_range_valid(scope.source, offset, length) || !action_intersects(scope, offset, length) do return {}, false
+	return Available_Action {owner = rule.id, action = action, offset = offset, length = length, scope = scope, target = target}, true
+}
+
+@(private = "file")
+action_request :: proc(candidate: ^Available_Action, allocator: Allocator) -> Action_Context {
+	scope         := &candidate.scope
+	start, length := scope.start, scope.length
+	if candidate.action.fix_all && start == 0 && int(length) == len(scope.source) {
+		start, length = candidate.offset, candidate.length
+	}
+	return {
+		program = scope.program, file = scope.file, node = candidate.target.node,
+		offset = candidate.offset, length = candidate.length,
+		selection_start = start, selection_length = length,
+		parameters = candidate.action.parameters, allocator = allocator,
+	}
+}
+
+@(private = "file")
+action_is_available :: proc(candidate: ^Available_Action, scratch: ^memory.Growing_Arena) -> bool {
+	if candidate.action.available == nil do return true
+	mark := memory.growing_arena_mark(scratch)
+	defer memory.growing_arena_reset(scratch, mark)
+	request := action_request(candidate, memory.growing_arena_allocator(scratch))
+	return candidate.action.available(&request)
+}
+
+@(private = "file")
+first_action_finding :: proc(program: ^Program, file: File_Id) -> int {
+	return sort.lower_bound(program.action_findings, Found_Diagnostic {file_index = file},
+		proc(left, right: Found_Diagnostic) -> bool { return left.file_index < right.file_index })
+}
+
+@(private = "file")
+append_action :: proc(list: ^collections.Array(Available_Action), scope: Action_Scope, target: Action_Target, scratch: ^memory.Growing_Arena) -> bool {
+	candidate, matched := action_candidate(scope, target)
+	if !matched || !action_is_available(&candidate, scratch) do return true
+	return collections.array_append(list, candidate) == .None
+}
+
+// Lists actions for a byte selection. A selection of length zero is a caret.
+list_actions :: proc(program: ^Program, file: File_Id, start, length: u32, allocator: Allocator) -> ([]Available_Action, bool) {
+	scope, ok := action_scope(program, file, start, length)
+	if !ok do return nil, false
+	list   := collections.Array(Available_Action) {allocator = allocator}
+	source := &program.files[file]
+	if analysis_generated(scope.source, source.ast.tokens) do return nil, true
+
+	scratch := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&scratch)
+	succeeded := false
+	defer if !succeeded do collections.array_destroy(&list)
+
+	rules := source.analysis.rules
+
+	for index in first_action_finding(program, file)..<len(program.action_findings) {
+		item := &program.action_findings[index]
+		if item.file_index != file || int(item.offset) > int(start) + int(length) do break
+		if item.rule_id == "" || !action_intersects(scope, item.offset, item.length) do continue
+		target := Action_Target {rule_index = item.rule_index, action_index = -1, finding = index}
+		if item.has_replacement && !append_action(&list, scope, target, &scratch) do return nil, false
+
+		for action, action_index in rules[item.rule_index].actions {
+			if len(action.kinds) != 0 do continue
+			target.action_index = action_index
+			if !append_action(&list, scope, target, &scratch) do return nil, false
+		}
+	}
+
+	for rule, rule_index in rules {
+		if analysis_severity(source.analysis, ANALYSIS_RULE_COUNT + rule_index) == .None do continue
+
+		for action, action_index in rule.actions {
+			if len(action.kinds) == 0 do continue
+
+			for node in u32(1)..<source.ast.node_count {
+				if !action_has_kind(&action, source.ast.nodes[node].kind) do continue
+				target := Action_Target {rule_index = rule_index, action_index = action_index, finding = -1, node = node}
+				if !append_action(&list, scope, target, &scratch) do return nil, false
+			}
+		}
+	}
+
+	succeeded = true
+	return list.data[:list.count], true
+}
+
+@(private = "file")
+validate_action_arguments :: proc(parameters: []actions.Parameter, arguments: []actions.Argument) -> actions.Problem {
+	problem := actions.validate_arguments(parameters, arguments)
+	if problem.code != .None do return problem
+
+	for parameter in parameters {
+		if parameter.kind != .Identifier do continue
+		value, supplied := actions.value(parameters, arguments, parameter.id)
+		if supplied && !valid_action_identifier(value) do return { id = parameter.id, code = .Invalid_Value }
+	}
+
+	return {}
+}
+
+@(private = "file")
+append_action_edits :: proc(edits: ^collections.Array(Action_Edit), candidate: ^Available_Action, arguments: []actions.Argument, allocator: Allocator) -> bool {
+	if candidate.target.action_index == -1 {
+		item := &candidate.scope.program.action_findings[candidate.target.finding]
+		return collections.array_append(edits, Action_Edit {offset = item.offset, length = item.length, replacement = item.replacement}) == .None
+	}
+	request := action_request(candidate, allocator)
+	request.arguments = arguments
+	proposed, ok     := candidate.action.resolve(&request)
+	if !ok || len(proposed) == 0 do return false
+
+	for edit in proposed {
+		if collections.array_append(edits, edit) != .None do return false
+	}
+
+	return true
+}
+
+// Resolves a listed occurrence against its checked program. Recheck the proposed source before applying it.
+resolve_action :: proc(program: ^Program, file: File_Id, selected: Available_Action, arguments: []actions.Argument, fix_all: bool, allocator: Allocator) -> (edits: []Action_Edit, result: string, problem: actions.Problem, ok: bool) {
+	if selected.scope.program != program || selected.scope.file != file do return nil, "", {}, false
+	scope, valid := action_scope(program, file, selected.scope.start, selected.scope.length)
+	if !valid || raw_data(scope.source) != raw_data(selected.scope.source) || len(scope.source) != len(selected.scope.source) do return nil, "", {}, false
+	if analysis_generated(scope.source, program.files[file].ast.tokens) do return nil, "", {}, false
+
+	candidate, found := action_candidate(scope, selected.target)
+	if !found || candidate.owner != selected.owner || candidate.action.id != selected.action.id ||
+	candidate.offset != selected.offset || candidate.length != selected.length do return nil, "", {}, false
+	if fix_all && (!candidate.action.fix_all || candidate.action.kind != .Quick_Fix ||
+		len(candidate.action.parameters) != 0 || candidate.target.finding < 0) do return nil, "", {}, false
+	problem = validate_action_arguments(candidate.action.parameters, arguments)
+	if problem.code != .None do return nil, "", problem, false
+
+	scratch := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&scratch)
+	if fix_all do candidate.scope.start, candidate.scope.length = 0, u32(len(scope.source))
+	if !action_is_available(&candidate, &scratch) do return nil, "", {}, false
+	proposed := collections.Array(Action_Edit) {allocator = memory.growing_arena_allocator(&scratch)}
+	if !append_action_edits(&proposed, &candidate, arguments, allocator) do return nil, "", {}, false
+	if fix_all {
+		scope.start, scope.length = 0, u32(len(scope.source))
+		target := candidate.target
+
+		for index in first_action_finding(program, file)..<len(program.action_findings) {
+			item := &program.action_findings[index]
+			if item.file_index != file do break
+			if index == candidate.target.finding || item.rule_id != candidate.owner do continue
+			target.finding       = index
+			occurrence, matched := action_candidate(scope, target)
+			if !matched do continue
+			if !action_is_available(&occurrence, &scratch) do continue
+			if !append_action_edits(&proposed, &occurrence, nil, allocator) do return nil, "", {}, false
+		}
+	}
+	edits, result, ok = action_plan(scope.source, proposed.data[:proposed.count], allocator, outer_first = fix_all && candidate.target.action_index == -1)
+	return edits, result, {}, ok
+}

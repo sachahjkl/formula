@@ -37,3 +37,11 @@ Use the checked graph first. Never propose a private declaration from another mo
 For an unimported standard module, resolve the library declarations once per provider. Skip procedure bodies.
 Type IDs belong to one program. Only built-in IDs transfer directly between the document and the library.
 Resolve a named type by its module path and declaration name before comparing it in the library checker.
+
+## Deferred actions
+
+The list describes each action and its parameter schema. Resolve an action against the snapshot that produced its handle.
+The list and resolve requests occupy different query slots. A newer request supersedes only requests in its own slot.
+The transport borrows validated records from the copied payload. It never keeps views of the shared ring.
+An action result carries either a complete edit plan or parameter errors. The host checks all document revisions before it applies any edit.
+The workspace capability allows an edit plan to name other open documents. Both peers must negotiate actions before they negotiate workspace edits.

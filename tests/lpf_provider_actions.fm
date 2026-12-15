@@ -1,0 +1,232 @@
+#+build linux
+#module lpf_provider_actions
+
+#import "std:devenv/actions"
+#import "std:devenv/lpf/transport"
+#import "std:devenv/lpf/wire"
+#import "std:os"
+#import "std:path"
+#import "std:strings"
+#import "std:testing"
+
+SOURCE :: `#module program
+#import "./dependency"
+
+// café
+first :: proc(value: int) -> bool { return (value > 0) == true }
+second :: proc(value: int) -> bool { return (value > 0) == true }
+main :: proc() -> int { return dependency.VALUE if first(1) && second(1) else 0 }
+`
+
+ACTION_OWNER :: "A1008"
+ACTION_ID :: "replace"
+MATCH :: "(value > 0) == true"
+REPLACEMENT :: "(value > 0)"
+DOCUMENT_ID :: #run wire.doc_id_make(1, 1)
+
+Action_Test_Host :: struct {
+	channel:  ^transport.Channel,
+	request:  u64,
+	revision: u64,
+	transmit: [4096]u8,
+	receive:  [32768]u8,
+}
+
+receive_action_frame :: proc(host: ^Action_Test_Host, request: u64) -> (wire.Msg_Header, []u8, bool) {
+	deadline := os.monotonic_nanoseconds() + 10_000_000_000
+
+	for os.monotonic_nanoseconds() < deadline {
+		header, payload, fault := transport.host_pop(host.channel, host.receive[:])
+		if fault == .None {
+			if header.req_id == request do return header, payload, true
+			// A diagnostic can arrive between any two replies.
+			if header.kind != .Diagnostics do return {}, nil, false
+			continue
+		}
+		if fault != .Empty do return {}, nil, false
+		state := wire.Provider_State(host.channel.ctrl.provider_state.load(.Acquire))
+		if state == .Closed || state == .Crashed do return {}, nil, false
+		_ = transport.host_wait_readable(host.channel, 20)
+	}
+
+	return {}, nil, false
+}
+
+hello_actions :: proc(host: ^Action_Test_Host, offered: u32) -> (u32, bool) {
+	payload, encoded := wire.encode_hello(host.transmit[:], offered, "provider-actions-test", "")
+	if !encoded do return 0, false
+	host.request += 1
+	if transport.host_push(host.channel, { kind = .Hello, req_id = host.request }, payload) != .None do return 0, false
+	reply, result, received := receive_action_frame(host, host.request)
+	if !received || reply.kind != .Hello_Ack do return 0, false
+	ack, decoded := wire.decode_hello_ack(result)
+	return ack.caps, decoded
+}
+
+send_action_request :: proc(host: ^Action_Test_Host, kind: wire.Msg_Kind, payload: []u8, cancel := false) -> bool {
+	host.request += 1
+	slot         := wire.Query_Slot.Actions if kind == .Query_Actions else wire.Query_Slot.Resolve_Action
+	wire.query_publish(host.channel.ctrl, slot, host.request)
+	if cancel do wire.cancel_publish(host.channel.ctrl, host.request)
+	header := wire.Msg_Header {kind = kind, req_id = host.request, doc_id = DOCUMENT_ID, rev = host.revision}
+	return transport.host_push(host.channel, header, payload) == .None
+}
+
+action_reply :: proc(host: ^Action_Test_Host, expected: wire.Msg_Kind) -> ([]u8, bool) {
+	header, payload, received := receive_action_frame(host, host.request)
+	ok := received && header.kind == expected && header.rev == host.revision &&
+	header.doc_id == DOCUMENT_ID && header.flags == wire.FLAG_FINAL
+	return payload, ok
+}
+
+send_list :: proc(host: ^Action_Test_Host, start, length: u32) -> bool {
+	payload, encoded := wire.encode_query_actions(host.transmit[:], start, length)
+	return encoded && send_action_request(host, .Query_Actions, payload)
+}
+
+list_actions :: proc(host: ^Action_Test_Host, start, length: u32) -> (wire.Decoded_Actions, bool) {
+	if !send_list(host, start, length) do return {}, false
+	payload, received := action_reply(host, .Actions_Result)
+	if !received do return {}, false
+	return wire.decode_actions_result(payload)
+}
+
+send_resolution :: proc(host: ^Action_Test_Host, handle: u64, scope: wire.Action_Scope, cancel := false, owner := ACTION_OWNER) -> bool {
+	payload, encoded := wire.encode_resolve_action(host.transmit[:], handle, owner, ACTION_ID, scope, nil)
+	return encoded && send_action_request(host, .Resolve_Action, payload, cancel)
+}
+
+action_status :: proc(host: ^Action_Test_Host, status: wire.Status_Code) -> bool {
+	payload, received := action_reply(host, .Error_Response)
+	error, decoded    := wire.decode_error(payload)
+	return received && decoded && error.status == status
+}
+
+expect_action_edits :: proc(t: ^testing.T, host: ^Action_Test_Host, offsets: []u32) -> bool {
+	payload, received := action_reply(host, .Action_Result)
+	result, decoded   := wire.decode_action_result(payload)
+	if !testing.expect(t, received && decoded && result.document_count == 1 && result.error_count == 0, "one document edit plan") do return false
+	document, valid := wire.action_document(result, 0)
+	if !testing.expect(t, valid && document.doc_id == DOCUMENT_ID && document.base_rev == host.revision &&
+		document.edit_count == len(offsets), "edit plan uses the original revision") do return false
+
+	for offset, index in offsets {
+		edit, exact := wire.action_edit(result, index)
+		if !testing.expect(t, exact && edit.start == offset && edit.old_len == u32(len(MATCH)) &&
+			edit.new_text == REPLACEMENT, "edit replaces only the selected comparison") do return false
+	}
+
+	return true
+}
+
+@(test)
+provider_actions_use_the_checked_snapshot :: proc(t: ^testing.T) {
+	compiler, found := os.lookup_env("FORMULA_TEST_BIN")
+	if !testing.expect(t, found, "FORMULA_TEST_BIN names the compiler") do return
+	folder, folder_error := os.make_directory_temp("", "formula_lpf_actions_*")
+	if !testing.expect_value(t, folder_error, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	policy     := path.join(folder, ".editorconfig")
+	dependency := path.join(folder, "dependency")
+	imported   := path.join(dependency, "dependency.fm")
+	document   := path.join(folder, "program.fm")
+	enabled :: "root = true\n[*.fm]\nformula_diagnostic.A1008.severity = error\nformula_diagnostic.A1010.severity = error\n"
+	disabled :: "root = true\n[*.fm]\nformula_diagnostic.A1008.severity = none\n"
+	if !testing.expect_value(t, os.write_entire_file(policy, transmute([]u8) enabled), os.Error.None) do return
+	if !testing.expect_value(t, os.make_directory_all(dependency), os.Error.None) do return
+	if !testing.expect_value(t, os.write_entire_file(imported, transmute([]u8) "#module dependency\nVALUE :: 1\n"), os.Error.None) do return
+
+	supervisor: transport.Supervisor
+	transport.supervisor_init(&supervisor, compiler, 64 * 1024, 64 * 1024)
+	if !testing.expect(t, transport.supervisor_start(&supervisor), "start provider") do return
+	defer transport.supervisor_stop(&supervisor, graceful = true)
+	if !testing.expect(t, transport.supervisor_wait_ready(&supervisor, 5000), "provider is ready") do return
+	host        := Action_Test_Host {channel = &supervisor.channel, revision = 1}
+	action_caps := wire.CAP_ACTIONS | wire.CAP_ACTION_WORKSPACE
+	caps, negotiated := hello_actions(&host, wire.CAP_ACTION_WORKSPACE)
+	if !testing.expect(t, negotiated && caps & action_caps == 0, "workspace capability alone enables no actions") do return
+	if !testing.expect(t, send_list(&host, 0, 0) && action_status(&host, .Unsupported), "unnegotiated action request") do return
+	caps, negotiated = hello_actions(&host, action_caps)
+	if !testing.expect(t, negotiated && caps & action_caps == wire.CAP_ACTIONS, "provider negotiates single-document actions") do return
+
+	if !testing.expect_value(t, transport.host_send_doc_transfer(host.channel, .Doc_Open, DOCUMENT_ID, host.revision,
+			"formula", document, transmute([]u8) SOURCE, host.transmit[:]), wire.Ring_Error.None) do return
+	first       := u32(strings.index(SOURCE, MATCH))
+	second      := first + 1 + u32(strings.index(SOURCE[first + 1:], MATCH))
+	inside_utf8 := u32(strings.index(SOURCE, "é") + 1)
+	if !testing.expect(t, send_list(&host, inside_utf8, 0) && action_status(&host, .Bad_Request), "reject selection inside a UTF-8 rune") do return
+
+	item_length  := u32(len(MATCH))
+	list, listed := list_actions(&host, first, second - first + item_length)
+	if !testing.expect(t, listed && list.action_count == 2, "list both occurrences") do return
+	left, left_ok   := wire.action_at(list, 0)
+	right, right_ok := wire.action_at(list, 1)
+	list_request    := host.request
+	if !testing.expect(t, left_ok && right_ok && left.owner == ACTION_OWNER && left.id == ACTION_ID &&
+		right.owner == ACTION_OWNER && right.id == ACTION_ID && left.kind == .Quick_Fix && left.fix_all &&
+		left.handle != right.handle, "each occurrence has a separate opaque handle") do return
+	if !testing.expect(t, send_resolution(&host, left.handle, .One), "resolve one edit") do return
+	if !expect_action_edits(t, &host, []u32 { first }) do return
+
+	arguments        := []actions.Argument {{id = "extra", value = "text"}}
+	invalid, encoded := wire.encode_resolve_action(host.transmit[:], left.handle, ACTION_OWNER, ACTION_ID, .One, arguments)
+	if !testing.expect(t, encoded && send_action_request(&host, .Resolve_Action, invalid), "send an unknown argument") do return
+	argument_reply, argument_received := action_reply(&host, .Action_Result)
+	errors, errors_decoded := wire.decode_action_result(argument_reply)
+	field, field_valid     := wire.action_error(errors, 0)
+	if !testing.expect(t, argument_received && errors_decoded && errors.document_count == 0 && errors.error_count == 1 &&
+		field_valid && field.id == "extra", "return a field error without edits") do return
+
+	if !testing.expect(t, send_resolution(&host, right.handle, .Fix_All_Document), "resolve fixes in this document") do return
+	if !expect_action_edits(t, &host, []u32 { first, second }) do return
+	if !testing.expect(t, !os.exists(document), "provider does not write the proposed source") do return
+
+	if !testing.expect(t, send_resolution(&host, left.handle, .One, cancel = true), "cancel a resolution") do return
+	if !testing.expect(t, send_resolution(&host, left.handle, .One), "retry after cancellation") do return
+	if !expect_action_edits(t, &host, []u32 { first }) do return
+
+	wire.cancel_publish(host.channel.ctrl, list_request)
+	cancel_list := wire.Msg_Header {kind = .Cancel, req_id = list_request}
+	if !testing.expect_value(t, transport.host_push(host.channel, cancel_list, nil), wire.Ring_Error.None) do return
+	if !testing.expect(t, send_resolution(&host, left.handle, .One) && action_status(&host, .Stale), "cancelled lists invalidate their handles") do return
+	list, listed  = list_actions(&host, first, item_length)
+	fresh, valid := wire.action_at(list, 0)
+	if !testing.expect(t, listed && valid && fresh.handle != left.handle, "fresh list does not reuse an old handle") do return
+
+	if !testing.expect_value(t, os.write_entire_file(imported, transmute([]u8) "#module dependency\nVALUE :: 2\n"), os.Error.None) do return
+	if !testing.expect(t, send_resolution(&host, fresh.handle, .One) && action_status(&host, .Stale), "changed dependency invalidates a handle") do return
+	list, listed = list_actions(&host, first, item_length)
+	fresh, valid = wire.action_at(list, 0)
+	if !testing.expect(t, listed && valid, "list again after the dependency change") do return
+
+	if !testing.expect_value(t, os.write_entire_file(policy, transmute([]u8) disabled), os.Error.None) do return
+	if !testing.expect(t, send_resolution(&host, fresh.handle, .One) && action_status(&host, .Stale), "policy change invalidates a handle") do return
+	list, listed = list_actions(&host, first, item_length)
+	if !testing.expect(t, listed && list.action_count == 0, "disabled rules offer no action") do return
+
+	if !testing.expect_value(t, os.write_entire_file(policy, transmute([]u8) enabled), os.Error.None) do return
+	list, listed = list_actions(&host, first, item_length)
+	fresh, valid = wire.action_at(list, 0)
+	if !testing.expect(t, listed && valid, "list again after enabling the rule") do return
+	host.revision += 1
+	if !testing.expect_value(t, transport.host_send_doc_transfer(host.channel, .Doc_Sync, DOCUMENT_ID, host.revision,
+			"formula", document, transmute([]u8) SOURCE, host.transmit[:]), wire.Ring_Error.None) do return
+	if !testing.expect(t, send_resolution(&host, fresh.handle, .One) && action_status(&host, .Stale), "new revision invalidates handles even for identical text") do return
+
+	nested :: "#module program\n// café\nfirst :: proc(flag: bool) -> bool { return !!!!!flag }\n"
+	host.revision += 1
+	if !testing.expect_value(t, transport.host_send_doc_transfer(host.channel, .Doc_Sync, DOCUMENT_ID, host.revision,
+			"formula", document, transmute([]u8) nested, host.transmit[:]), wire.Ring_Error.None) do return
+	list, listed = list_actions(&host, 0, u32(len(nested)))
+	fresh, valid = wire.action_at(list, 0)
+	if !testing.expect(t, listed && valid && fresh.fix_all && fresh.owner == "A1010", "list nested negations") do return
+	if !testing.expect(t, send_resolution(&host, fresh.handle, .Fix_All_Document, owner = "A1010"), "resolve nested negations") do return
+	reply, received := action_reply(&host, .Action_Result)
+	result, decoded := wire.decode_action_result(reply)
+	if !testing.expect(t, received && decoded && result.edit_count == 1, "publish one edit against the original text") do return
+	edit, edit_valid := wire.action_edit(result, 0)
+	if !testing.expect(t, edit_valid && u64(edit.start) + u64(edit.old_len) <= u64(len(nested)), "edit fits the original text") do return
+	text, fault := strings.concatenate({nested[:edit.start], edit.new_text, nested[edit.start + edit.old_len:]})
+	testing.expectf(t, fault == .None && strings.contains(text, "café") && strings.contains(text, "return !flag"),
+		"nested Fix All reaches a stable result: {}", text)
+}

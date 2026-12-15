@@ -30,7 +30,7 @@
 @(private = "file") LPF_COLLECTIONS_ARENA_BYTES :: 64 * 1024
 @(private = "file") LPF_AST_CACHE_ARENA_BYTES :: 64 * 1024 * 1024
 
-@(private = "file")
+@(private)
 Lpf_Server :: struct {
 	ch:         transport.Channel,
 	store:      transport.Store,
@@ -42,6 +42,10 @@ Lpf_Server :: struct {
 	dirty_count:        int,
 	shutdown_requested: bool,
 	workspace_root:     string,
+	action_caps:        u32,
+	next_action_handle: u64,
+	action_list:        Lpf_Action_List,
+	action_snapshot:    [CACHE_HEX_LEN]u8,
 
 	// Cached `build.fm` collection discovery (reset on directory change or `Doc_Save`).
 	collections_arena:      memory.Arena,
@@ -77,9 +81,14 @@ Lpf_Server :: struct {
 	ref_buf:    [LPF_MAX_REFS]wire.Location_Input,
 }
 
-@(private = "file")
-lpf_send :: proc "contextless" (s: ^Lpf_Server, hdr: wire.Msg_Header, payload: []u8) -> bool {
+@(private)
+lpf_send :: proc "contextless" (s: ^Lpf_Server, hdr: wire.Msg_Header, payload: []u8, action_request: ^wire.Msg_Header = nil, stale_reply := false) -> bool {
 	for _ in 0..<2000 {
+		if action_request != nil {
+			if lpf_action_cancelled(s, action_request^) do return false
+			if !stale_reply && wire.doc_is_stale(s.ch.ctrl, hdr.doc_id, hdr.rev) do return false
+			if hdr.kind == .Action_Result && lpf_action_superseded(s, s.action_list.request) do return false
+		}
 		err := transport.provider_push(&s.ch, hdr, payload)
 		if err == .None do return true
 		if err != .Full do return false
@@ -161,12 +170,18 @@ lpf_check_root :: proc(p: ^checker.Program, path, source: string) -> string {
 	return path
 }
 
-@(private = "file")
-lpf_load_checked :: proc(s: ^Lpf_Server, p: ^checker.Program, norm_path, src: string) -> checker.File_Id {
+@(private)
+Lpf_Check_Mode :: enum { Document, Action_Snapshot, Action_Verify }
+
+@(private)
+lpf_load_checked :: proc(s: ^Lpf_Server, p: ^checker.Program, norm_path, src: string, mode: Lpf_Check_Mode = .Document) -> checker.File_Id {
 	// The program points at the machine of the settings, so they stay in the server, not in this frame.
 	apply_cli_options(p, &s.settings)
-	p.thread_count = 1
-	if s.ast_cache_ready {
+	p.no_project_execution = true
+	p.thread_count         = 1
+	p.retain_actions       = mode == .Action_Snapshot
+	p.analysis_disabled    = mode == .Action_Verify
+	if mode == .Document && s.ast_cache_ready {
 		p.ast_cache = &s.ast_cache
 	}
 	overrides, overrides_error := memory.make_slice(checker.Source_Override, 1, memory.arena_allocator(s.check_arena))
@@ -188,9 +203,9 @@ lpf_load_checked :: proc(s: ^Lpf_Server, p: ^checker.Program, norm_path, src: st
 	return checker.NO_FILE
 }
 
-@(private = "file")
-lpf_ensure_checked :: proc(s: ^Lpf_Server, doc: ^transport.Document) -> bool {
-	if s.checked_valid && s.checked_doc_id == doc.doc_id && s.checked_rev == doc.rev {
+@(private)
+lpf_ensure_checked :: proc(s: ^Lpf_Server, doc: ^transport.Document, mode: Lpf_Check_Mode = .Document) -> bool {
+	if mode == .Document && s.checked_valid && s.checked_doc_id == doc.doc_id && s.checked_rev == doc.rev {
 		return true
 	}
 
@@ -205,7 +220,7 @@ lpf_ensure_checked :: proc(s: ^Lpf_Server, doc: ^transport.Document) -> bool {
 	configuration: editorconfig.Cache
 	defer editorconfig.destroy(&configuration)
 	policy_hash  := cache_hash_init()
-	same_content := s.checked_valid && s.checked_doc_id == doc.doc_id && s.checked_content_hash == content_hash
+	same_content := mode == .Document && s.checked_valid && s.checked_doc_id == doc.doc_id && s.checked_content_hash == content_hash
 	if same_content {
 		cache_hash_analysis_policy(s.check_arena, &policy_hash, &configuration, s.document_path, s.settings.rules)
 		if s.checked_policy_hash == policy_hash {
@@ -231,8 +246,16 @@ lpf_ensure_checked :: proc(s: ^Lpf_Server, doc: ^transport.Document) -> bool {
 	if !same_content {
 		cache_hash_analysis_policy(s.check_arena, &policy_hash, &configuration, s.document_path, s.settings.rules)
 	}
-	s.checked_target         = lpf_load_checked(s, p, s.document_path, src)
+	s.checked_target = lpf_load_checked(s, p, s.document_path, src, mode)
+	if mode == .Action_Snapshot {
+		mark := memory.arena_mark(s.check_arena)
+		key  := compute_program_content_key(s.check_arena, policy_hash, p)
+		s.action_snapshot = {}
+		if len(key) == CACHE_HEX_LEN do copy(s.action_snapshot[:], transmute([]u8) key)
+		memory.arena_reset(s.check_arena, mark)
+	}
 	p.analysis_configuration = nil
+	if mode == .Action_Snapshot && s.action_snapshot[0] == 0 do return false
 	// The diagnostics reach the provider as each reader gets them: events of a trace, which its sink reads
 	// (src/md/infrastructure/trace.md, "Step 3 as built").
 	provider_trace := trace.trace_make()
@@ -809,7 +832,8 @@ lpf_library :: proc(server: ^Lpf_Server) -> ^checker.Program {
 	program^ = created
 	defer if server.library == nil do checker.program_destroy(program)
 	apply_cli_options(program, &server.settings)
-	program.thread_count = 1
+	program.no_project_execution = true
+	program.thread_count         = 1
 	root   := checker.path_normalize(program.arena, server.settings.library)
 	target := checker.build_target_of(program)
 	walker := os.walker_make(root, server.alloc)
@@ -1504,7 +1528,13 @@ lpf_handle_references :: proc(s: ^Lpf_Server, hdr: wire.Msg_Header, payload: []u
 lpf_handle_message :: proc(s: ^Lpf_Server, hdr: wire.Msg_Header, payload: []u8) {
 	switch hdr.kind {
 	case .Hello:
-		if hello, hok := wire.decode_hello(payload); hok && len(hello.root_path) > 0 {
+		s.action_caps = 0
+		s.action_list = {}
+		hello, valid := wire.decode_hello(payload)
+		if valid {
+			s.action_caps = wire.negotiate_action_caps(hello.caps, wire.CAP_ACTIONS) & wire.CAP_ACTIONS
+		}
+		if valid && len(hello.root_path) > 0 {
 			if len(s.workspace_root) > 0 {
 				memory.free(transmute([]u8) s.workspace_root, s.alloc)
 				s.workspace_root = ""
@@ -1515,7 +1545,7 @@ lpf_handle_message :: proc(s: ^Lpf_Server, hdr: wire.Msg_Header, payload: []u8) 
 			}
 			s.collections_dir = ""
 		}
-		if out_pay, enc_ok := wire.encode_hello_ack(s.tx_scratch, LPF_PROVIDER_CAPS, LPF_PROVIDER_NAME); enc_ok {
+		if out_pay, enc_ok := wire.encode_hello_ack(s.tx_scratch, LPF_PROVIDER_CAPS | s.action_caps, LPF_PROVIDER_NAME); enc_ok {
 			_ = lpf_send(s, wire.Msg_Header {kind = .Hello_Ack, req_id = hdr.req_id}, out_pay)
 		}
 	case .Shutdown:
@@ -1524,23 +1554,32 @@ lpf_handle_message :: proc(s: ^Lpf_Server, hdr: wire.Msg_Header, payload: []u8) 
 	case .Doc_Open, .Doc_Sync:
 		if xfer, xok := wire.decode_doc_transfer(payload); xok {
 			complete, ok := transport.store_apply_transfer(&s.store, hdr.doc_id, hdr.rev, hdr.flags, xfer)
+			s.action_list = {}
+			if s.checked_doc_id == hdr.doc_id do s.checked_valid = false
 			if ok && complete do lpf_mark_dirty(s, hdr.doc_id)
 		}
 	case .Doc_Edit:
 		if decoded, dok := wire.decode_doc_edits(payload); dok {
 			if transport.store_apply_edits(&s.store, hdr.doc_id, hdr.rev, decoded) {
+				s.action_list = {}
 				lpf_mark_dirty(s, hdr.doc_id)
 			}
 		}
 	case .Doc_Close:
 		transport.store_close(&s.store, hdr.doc_id)
+		s.action_list = {}
 		if s.checked_valid && s.checked_doc_id == hdr.doc_id {
 			s.checked_valid = false
 		}
 	case .Doc_Save:
 		// Refresh `build.fm` collection discovery on save in case the user edited `build.fm`.
 		s.collections_dir = ""
+		s.action_list     = {}
+		s.checked_valid   = false
 	case .Cancel:
+		if hdr.req_id == s.action_list.request.req_id || wire.req_is_cancelled(s.ch.ctrl, s.action_list.request.req_id) {
+			s.action_list = {}
+		}
 	case .Query_Tokens:
 		lpf_handle_tokens(s, hdr, payload)
 	case .Query_Hover:
@@ -1555,9 +1594,13 @@ lpf_handle_message :: proc(s: ^Lpf_Server, hdr: wire.Msg_Header, payload: []u8) 
 		lpf_handle_symbols(s, hdr, payload)
 	case .Query_References:
 		lpf_handle_references(s, hdr, payload)
+	case .Query_Actions:
+		lpf_handle_actions(s, hdr, payload)
+	case .Resolve_Action:
+		lpf_handle_resolve_action(s, hdr, payload)
 	case .Pad, .Hello_Ack, .Shutdown_Ack, .Error_Response, .Diagnostics,
 		.Tokens_Result, .Hover_Result, .Locations_Result, .Completion_Result,
-		.Symbols_Result, .Progress, .Signature_Result:
+		.Symbols_Result, .Progress, .Signature_Result, .Actions_Result, .Action_Result:
 	}
 }
 
@@ -1623,6 +1666,7 @@ command_lpf :: proc(arena: ^memory.Arena, fd: i32, shm_size: u64, settings: ^Com
 	defer os.arena_release(srv.ast_cache_arena)
 	defer os.arena_release(srv.library_arena)
 	defer checker.program_destroy(srv.library)
+	defer checker.program_destroy(&srv.checked_program)
 
 	transport.set_parent_death_signal()
 	srv.ch.ctrl.provider_pid.store(transport.current_pid(), .Release)
