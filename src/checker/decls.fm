@@ -926,7 +926,7 @@ bind_foreign_libraries :: proc(p: ^Program, fi: File_Id, head: u32) {
 }
 
 @(private = "file")
-module_decl_slot :: proc(p: ^Program, mod: ^Module_Info, fi: File_Id, token: u32, name: string, name_hash: u32, is_private_file: bool) -> (slot_index: u32, found: bool) #no_bounds_check {
+module_decl_slot :: proc(p: ^Program, mod: ^Module_Info, fi: File_Id, token: u32, name: string, name_hash: u32, is_private_file: bool, registration: ^Module_Registration = nil) -> (slot_index: u32, found: bool) #no_bounds_check {
 	capacity := u32(len(mod.sym_hash))
 	if capacity == 0 {
 		module_sym_hash_rehash(p, mod, MODULE_SYM_INITIAL_BUCKETS)
@@ -935,33 +935,57 @@ module_decl_slot :: proc(p: ^Program, mod: ^Module_Info, fi: File_Id, token: u32
 		module_sym_hash_rehash(p, mod, capacity * 2)
 		capacity = u32(len(mod.sym_hash))
 	}
-	if capacity > 0 {
-		mask  := capacity - 1
-		index := name_hash & mask
-		check_duplicate := len(name) > 0 && name != "_"
-		duplicate_found := false
-
-		for {
-			slot := mod.sym_hash[index]
-			if slot.sid == 0 do return index, true
-			if check_duplicate && !duplicate_found && slot.hash == name_hash {
-				existing := &p.symbols[slot.sid]
-				if !existing.removed && existing.name == name {
-					if (!existing.is_private_file && !is_private_file) || (existing.is_private_file && is_private_file && existing.file_index == fi) {
-						program_error(p, fi, token, "duplicate declaration name in module", "E6063")
-						duplicate_found = true
-					}
-				}
-			}
-			index = (index + 1) & mask
-		}
+	if capacity == 0 do return 0, false
+	index, duplicate := probe_declaration(p, mod, fi, name, name_hash, is_private_file)
+	if duplicate {
+		if registration == nil do report_duplicate_declaration(p, fi, token)
+		else do registration.has_duplicates = true
 	}
-	return 0, false
+	return index, true
 }
 
 @(private = "file")
-register_proc_symbol :: proc(p: ^Program, f: ^Source_File, fi: File_Id, declaration: u32, span_start: u32, span_end: u32, sid: u32, symbol: ^Symbol_Info) #no_bounds_check {
-	if builtin_type_name(symbol.name) do p.declares_builtin_type_name = true
+probe_declaration :: proc(p: ^Program, mod: ^Module_Info, fi: File_Id, name: string, name_hash: u32, is_private_file: bool, stop_symbol: u32 = 0) -> (slot_index: u32, duplicate: bool) #no_bounds_check {
+	mask  := u32(len(mod.sym_hash)) - 1
+	index := name_hash & mask
+	check_duplicate := len(name) > 0 && name != "_"
+	duplicate_found := false
+
+	for {
+		slot := mod.sym_hash[index]
+		if slot.sid == 0 || slot.sid == stop_symbol do return index, duplicate_found
+		if check_duplicate && !duplicate_found && slot.hash == name_hash {
+			existing := &p.symbols[slot.sid]
+			if !existing.removed && existing.name == name {
+				if (!existing.is_private_file && !is_private_file) || (existing.is_private_file && is_private_file && existing.file_index == fi) {
+					duplicate_found = true
+				}
+			}
+		}
+		index = (index + 1) & mask
+	}
+}
+
+@(private = "file")
+report_duplicate_declaration :: proc(p: ^Program, fi: File_Id, token: u32) {
+	program_error(p, fi, token, "duplicate declaration name in module", "E6063")
+}
+
+// The table did not grow between insertion and replay. Each symbol ends its own original probe.
+report_duplicate_procedures :: proc(p: ^Program, mod: ^Module_Info, first, end: u32) {
+	for sid in first..<end {
+		symbol       := &p.symbols[sid]
+		_, duplicate := probe_declaration(p, mod, symbol.file_index, symbol.name, symbol_name_hash(symbol.name), false, sid)
+		if duplicate {
+			file := &p.files[symbol.file_index]
+			report_duplicate_declaration(p, symbol.file_index, file.ast.nodes[symbol.decl_node].token)
+		}
+	}
+}
+
+@(private = "file")
+register_proc_symbol :: proc(f: ^Source_File, fi: File_Id, declaration: u32, span_start: u32, span_end: u32, sid: u32, symbol: ^Symbol_Info, declares_builtin: ^bool) #no_bounds_check {
+	if builtin_type_name(symbol.name) do declares_builtin^ = true
 	symbol.kind       = .Proc
 	symbol.file_index = fi
 	symbol.decl_node  = declaration
@@ -975,41 +999,57 @@ plain_procedure :: proc(node: ^parser.Ast_Node) -> bool {
 }
 
 @(private = "file")
-register_prepared_procedures :: proc(p: ^Program, mi: Module_Id, fi: File_Id, records: []Prepared_Procedure) -> bool #no_bounds_check {
-	f        := &p.files[fi]
-	mod      := &p.modules[mi]
-	source   := f.ast.source
-	capacity := u32(len(mod.sym_hash))
-	count    := u32(len(records))
-	if p.parallel_mode || (mod.symbol_count + count) * MODULE_SLOTS_PER_SYMBOL > capacity || int(p.symbol_count) + len(records) > CAP_SYMBOLS do return false
-	first := symbol_add(p, count)
+register_prepared_procedures :: proc(p: ^Program, mi: Module_Id, fi: File_Id, records: []Prepared_Procedure, registration: ^Module_Registration) -> bool #no_bounds_check {
+	f     := &p.files[fi]
+	mod   := &p.modules[mi]
+	count := u32(len(records))
+	first: u32
+	if registration == nil {
+		capacity := u32(len(mod.sym_hash))
+		if p.parallel_mode || (mod.symbol_count + count) * MODULE_SLOTS_PER_SYMBOL > capacity || int(p.symbol_count) + len(records) > CAP_SYMBOLS do return false
+		first = symbol_add(p, count)
+	} else {
+		first = registration.next_symbol
+		registration.next_symbol += count
+	}
+
+	source := f.ast.source
+	mask   := u32(len(mod.sym_hash)) - 1
+	declares_builtin := &registration.declares_builtin if registration != nil else &p.declares_builtin_type_name
 	small := mi == 0 || mod.owned
 
 	for record, index in records {
 		if record.span_end - record.span_start >= PASS4_MED_SPAN_BYTES do small = false
 		sid  := first + u32(index)
 		name := source[record.name_start:record.name_start + record.name_length]
-		slot := record.name_hash & (capacity - 1)
+		slot := record.name_hash & mask
 		if mod.sym_hash[slot].sid != 0 {
-			slot, _ = module_decl_slot(p, mod, fi, record.token, name, record.name_hash, false)
+			slot, _ = module_decl_slot(p, mod, fi, record.token, name, record.name_hash, false, registration)
 		}
 		mod.sym_hash[slot] = Sym_Hash_Slot {hash = record.name_hash, .sid}
 		symbol     := &p.symbols[sid]
 		symbol.name = name
 		symbol.module_index    = mi
 		symbol.next_module_sym = sid + 1
-		register_proc_symbol(p, f, fi, record.declaration, record.span_start, record.span_end, sid, symbol)
+		register_proc_symbol(f, fi, record.declaration, record.span_start, record.span_end, sid, symbol, declares_builtin)
 	}
 
 	module_link_symbols(p, mod, first, count)
-	program_set_place(p, fi, records[len(records) - 1].token)
-	record_procedure_run(&p.plain_procedures, first, p.symbol_count)
-	if small do record_procedure_run(&p.small_body_roots, first, p.symbol_count)
+	token := records[len(records) - 1].token
+	if registration == nil {
+		program_set_place(p, fi, token)
+		record_procedure_run(&p.plain_procedures, first, p.symbol_count)
+		if small do record_procedure_run(&p.small_body_roots, first, p.symbol_count)
+	} else {
+		if !small do registration.skip_body_range = true
+		registration.last_file  = fi
+		registration.last_token = token
+	}
 	return true
 }
 
 // Registers a linked list of top-level declarations in `fi` into module `mi`.
-register_decl_list :: proc(p: ^Program, mi: Module_Id, fi: File_Id, head: u32, prepared_chunks: [][]Prepared_Procedure = nil) #no_bounds_check {
+register_decl_list :: proc(p: ^Program, mi: Module_Id, fi: File_Id, head: u32, prepared_chunks: [][]Prepared_Procedure = nil, registration: ^Module_Registration = nil) #no_bounds_check {
 	f   := &p.files[fi]
 	mod := &p.modules[mi]
 	has_foreign_libraries := false
@@ -1017,16 +1057,36 @@ register_decl_list :: proc(p: ^Program, mi: Module_Id, fi: File_Id, head: u32, p
 	prepared := prepared_chunks
 
 	for decl != parser.NO_NODE {
-		if p.table_full do return
+		if registration == nil && p.table_full do return
 		if len(prepared) != 0 && decl == prepared[0][0].declaration {
 			records := prepared[0]
 			prepared = prepared[1:]
-			if register_prepared_procedures(p, mi, fi, records) {
+			if register_prepared_procedures(p, mi, fi, records, registration) {
 				decl = f.ast.nodes[records[len(records) - 1].declaration].next
 				continue
 			}
 		}
 		n := &f.ast.nodes[decl]
+		if registration != nil {
+			// Planning admits only imports and plain procedures outside prepared chunks.
+			if n.kind != .Decl_Import {
+				name := f.ast.tokens[n.token]
+				record := Prepared_Procedure {
+					declaration = decl,
+					token       = n.token,
+					name_start  = name.start,
+					name_length = name.length,
+					name_hash   = symbol_name_hash(f.ast.source[name.start:name.start + name.length]),
+					span_start  = n.span_start,
+					span_end    = n.span_end,
+				}
+				_ = register_prepared_procedures(p, mi, fi, (&record)[:1], registration)
+			}
+			registration.last_file  = fi
+			registration.last_token = n.token
+			decl = n.next
+			continue
+		}
 		program_set_place(p, fi, n.token)
 		nk := n.kind
 		if nk == .Decl_When {
@@ -1077,7 +1137,7 @@ register_decl_list :: proc(p: ^Program, mi: Module_Id, fi: File_Id, head: u32, p
 		}
 		if nk == .Decl_Proc {
 			sid, s := module_alloc_symbol_hashed(p, mi, dname, dhash, insert_slot, has_slot)
-			register_proc_symbol(p, f, fi, decl, n.span_start, n.span_end, sid, s)
+			register_proc_symbol(f, fi, decl, n.span_start, n.span_end, sid, s, &p.declares_builtin_type_name)
 			if plain_procedure(&f.ast.nodes[decl]) {
 				record_procedure_run(&p.plain_procedures, sid, sid + 1)
 				if (mi == 0 || p.modules[mi].owned) && n.span_end - n.span_start < PASS4_MED_SPAN_BYTES {
@@ -1274,11 +1334,12 @@ register_decl_list :: proc(p: ^Program, mi: Module_Id, fi: File_Id, head: u32, p
 }
 
 // Registers all non-insert top-level declarations in `fi` into module `mi`.
-register_file_decls :: proc(p: ^Program, mi: Module_Id, fi: File_Id) {
+register_file_decls :: proc(p: ^Program, mi: Module_Id, fi: File_Id, registration: ^Module_Registration = nil) {
 	f        := &p.files[fi]
 	prepared := f.prepared_procedures if f.origin_file == fi else nil
 	f.prepared_procedures = nil
-	register_decl_list(p, mi, fi, f.ast.nodes[f.ast.root].a, prepared)
+	register_decl_list(p, mi, fi, f.ast.nodes[f.ast.root].a, prepared, registration)
+	if registration != nil do return
 	if p.modules[mi].path == "base:compiler" && lookup_module_symbol(p, mi, "HAS_SIMD") == 0 {
 		_ = module_add_symbol(p, mi, Symbol_Info {
 				name       = "HAS_SIMD",
