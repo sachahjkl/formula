@@ -89,6 +89,7 @@ growing exactly to the current count copies the entire index each time.
 ## The lexer and the parser
 
 - **The lexer** (`std:lang/lexer`) reads 8 bytes at a time with operations of 64-bit integers (SWAR): whitespace, names, comments and strings. It finds a keyword by a switch on its first byte. A token is its kind (`u16`), its start and its length (`u32`).
+- **Size line tables before writing offsets.** Count line feeds before allocating so a file needs one exact-size table and no scratch storage. Share byte counting with `std:strings` through `std:simd`. Both passes need exact masks: a borrow from an adjacent byte can otherwise add a false match. Read only complete blocks, then scan the remaining bytes.
 - **The parser** (`std:lang/parser`) is a recursive descent with precedence climbing for expressions. Each file gets one flat array of `Ast_Node`, linked by `u32` indexes.
 - **Keep rare syntax data out of the common node.** A syntax node occupies 48 bytes. Keep notes, contracts, ABI expressions, modification blocks and attribute tokens in optional metadata in the same node array. A plain node needs no extra allocation. Cloning and relocation remap node references exactly once, never token indexes or contract bits. Grouped declarations share the source notes. Each cloned subtree owns its copy of those notes.
 - **No symbol lookup during the parse.** The grammar, with `::`, does not need one.
