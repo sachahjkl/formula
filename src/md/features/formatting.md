@@ -18,3 +18,11 @@ An array comprehension is an expression, not a loop statement.
 Formatting must preserve tokens, comments and literal contents. A second
 pass must produce identical bytes. Bulk formatting excludes generated and
 vendored files and must not rewrite unrelated work.
+
+Share the source tokens between spacing and statement grouping. Reuse
+positions from rendering to align fields and assignments. Verify changed
+output independently. Identical bytes need no second lexical check.
+
+Parallelize across files. Each worker owns its scratch memory. Bound the
+number of outstanding results and publish them in traversal order. Keep
+one file on the calling thread. Never race writes to repeated paths.
