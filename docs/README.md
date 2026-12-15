@@ -49,6 +49,15 @@ Put flags after the command name. Run `formula <command> --help` for the full li
 - `--define NAME=value` (or `-D NAME=value`): defines a `#config(NAME, default)` constant.
 - `-o <path>` (or `--out <path>`): sets the output file or build output directory.
 
+## Format source files
+
+Preview with `formula fmt src`. Write the result with `formula fmt -w src`.
+Run `formula fmt --check .` in CI. Use `formula --threads 4 fmt --check .` to limit parallel work.
+
+Put `// fmt:skip` on its own line to preserve the next line.
+For a region, put `// fmt:off` before it and `// fmt:on` after it.
+Use a separate line for each directive. An unmatched directive stops the formatter from writing that file.
+
 ## Migrate existing source
 
 Preview changes with `formula migrate src tests`. To limit the preview, repeat `--rule` with `arrays`, `fields` or `variants`.

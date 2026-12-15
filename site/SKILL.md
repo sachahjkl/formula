@@ -87,6 +87,15 @@ Subcommands:
 
 The commands `tokens` (token spans as JSON), `code` (machine code in hexadecimal), `pins` and `lpf` (the language provider) serve the project tool, the site and the editors; the help does not list them.
 
+### Format source files
+
+Preview with `formula fmt src`. Write the result with `formula fmt -w src`.
+Run `formula fmt --check .` in CI. Use `formula --threads 4 fmt --check .` to limit parallel work.
+
+Put `// fmt:skip` on its own line to preserve the next line.
+For a region, put `// fmt:off` before it and `// fmt:on` after it.
+Use a separate line for each directive. An unmatched directive stops the formatter from writing that file.
+
 ### Migrate source files
 
 Start with a clean diff. Preview all owned roots together. The preview prints each path and its proposed source.

@@ -26,3 +26,17 @@ output independently. Identical bytes need no second lexical check.
 Parallelize across files. Each worker owns its scratch memory. Bound the
 number of outstanding results and publish them in traversal order. Keep
 one file on the calling thread. Never race writes to repeated paths.
+
+A standalone line comment `// fmt:skip` protects the next physical line.
+`// fmt:off` and `// fmt:on` delimit a protected region. Preserve the
+protected bytes including whitespace and original line endings, even
+inside a call. Continue tracking the surrounding syntax across the region.
+Ignore lookalikes in raw strings, quoted strings, and block comments.
+Reject unmatched markers without writing the file. Keep the common
+case without directives on the normal formatting path.
+
+Consumers pin the formatter independently from their compiler. The
+composite action builds its own revision from the bootstrap sources.
+This keeps style checks consistent across projects with different language
+versions. Formula checks its own build and includes the first-party
+`library/vendor` module explicitly.
