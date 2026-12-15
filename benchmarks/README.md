@@ -14,6 +14,22 @@ Thirty-two programs show where the code of the release mode of formula is slower
 
 Run it in the dev shell `.#bench`: `nix develop .#bench -c ./build/formulatool bench --cycles`. The shell gives clang 18, rustc, odin, perf, taskset and setarch. Out of the shell, a missing compiler removes its column, and `bench` names it on the standard error. `bench` stops when `setarch` or `env` is missing, and `--cycles` stops when perf or taskset is missing. `test` does not run `bench`.
 
+## Unicode throughput
+
+The tool measures its own copy of the standard library. Build both variants with the same compiler:
+
+```sh
+./build/formula build tools/formulatool/src --release -o build/formulatool
+./build/formula build tools/formulatool/src --release --no-simd -o build/formulatool-no-auto
+./build/formulatool bench-utf
+./build/formulatool-no-auto bench-utf
+```
+
+The `--no-simd` option disables automatic vectorization. Explicit vectors remain available on amd64.
+Compare the same operation on the same input. Each UTF-16 unit counts as two input bytes.
+For malformed input, validation counts the valid prefix before the final invalid byte.
+The benchmark checks the results before timing and reuses the output buffers.
+
 ## The programs in four languages
 
 | Program | Work | What it measures | Result |
