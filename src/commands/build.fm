@@ -711,9 +711,8 @@ command_build_or_check :: proc(arena: ^memory.Arena, plan: ^Build_Plan, settings
 	if !plan.check_only && !plan.test && !plan.impure && plan.emit != .Ir && !(settings.target == .Modus && plan.debug_info) && cache_wanted {
 		cdir, cok := resolve_cache_dir(arena)
 		if cok {
-			use_build_cache = true
-			cache.folder    = cdir
-			cache.options   = compute_build_options_hash(arena, settings.target, settings.os_minimum, settings.release, settings.no_simd, settings_machine(settings), emit_obj, project_pins, settings.library, settings.collections, settings.defines)
+			cache.folder = cdir
+			cache.options, use_build_cache = compute_build_options_hash(arena, settings.target, settings.os_minimum, settings.release, settings.no_simd, settings_machine(settings), emit_obj, project_pins, settings.library, settings.collections, settings.defines)
 			cache_hash_u64(&cache.options, 1 if plan.debug_info else 0)
 			if analyzer_build do cache_hash_string(&cache.options, ANALYZER_BUILD_PROJECT)
 			if settings.analysis_disabled do cache_hash_string(&cache.options, "--no-analyzers")
@@ -727,7 +726,7 @@ command_build_or_check :: proc(arena: ^memory.Arena, plan: ^Build_Plan, settings
 			cache_hash_string(&invocation, sys_get_cwd(arena))
 			cache_hash_string(&invocation, root_path)
 			cache.manifest = cache_manifest_path(arena, cdir, cache_hash_hex(arena, invocation))
-			if plan.cache != .Verify {
+			if use_build_cache && plan.cache != .Verify {
 				eff_out := default_output_path(arena, plan, settings)
 				hit     := false
 				hit, manifest_found = cache_try_warm_hit(arena, &cache, project_pins, eff_out, cache_exec)
@@ -771,25 +770,14 @@ command_build_or_check :: proc(arena: ^memory.Arena, plan: ^Build_Plan, settings
 	// Check the same configuration that the lookups used if the build misses.
 	if use_build_cache && !program.analysis_disabled do program.analysis_configuration = &cache.analysis_configuration
 
-	// Post-load content-hash lookup (catches hits when manifest was missing or moved).
-	// Skip when `#load` is present because loaded resource paths are only known after check_program
-	// (warm manifest hits above already hash `L` entries for `#load` files).
-	cache_key_hex  := ""
-	cache_obj_path := ""
-	if use_build_cache && plan.cache != .Verify && !cache_program_has_load(&program) {
-		if options_key, keyed := build_cache_key(arena, &cache); keyed {
-			checker.modules_mark_warnings(&program)
-			ckey         := compute_program_content_key(arena, options_key, &program)
-			cobj         := cache_object_path(arena, cache.folder, ckey)
-			cache_key_hex = ckey
-			cache_obj_path = cobj
-			if cached_bytes, hit := checker.sys_read_file(arena, cobj); hit {
-				eff_out := default_output_path(arena, plan, settings)
-				if checker.sys_write_file(arena, eff_out, cached_bytes, cache_exec) {
-					cache_write_manifest(arena, cache.manifest, options_key, root_path, &program)
-					return build_succeeded(streams, &program, plan, eff_out, 0, started, progress, true)
-				}
-			}
+	// A program with `#load` needs the checker to collect the resources before an object lookup.
+	lookup_cache := use_build_cache && plan.cache != .Verify
+	has_load     := lookup_cache && cache_program_has_load(&program)
+	if lookup_cache && !has_load {
+		checker.modules_mark_warnings(&program)
+		eff_out := default_output_path(arena, plan, settings)
+		if cache_try_program_hit(arena, &cache, &program, root_path, eff_out, cache_exec) {
+			return build_succeeded(streams, &program, plan, eff_out, 0, started, progress, true)
 		}
 	}
 
@@ -804,6 +792,19 @@ command_build_or_check :: proc(arena: ^memory.Arena, plan: ^Build_Plan, settings
 	constant_identity, identity_ok := identity_of_program(arena, &program)
 	if !identity_ok do return build_failed(streams, &program, plan, .Check, started, progress)
 	if plan.check_only do return build_succeeded(streams, &program, plan, "", procedures, started, progress)
+	if has_load && program.entry_symbol != 0 && program.diagnostic_count == 0 && !program.explanation_written &&
+	program.load_input_failed.load(.Relaxed) == 0 && program.workspace_count == 0 &&
+	!selection_missing(settings) && (plan.emit != .Module || settings.target == .Modus) &&
+	(!emit_obj || settings.target == .Linux || settings.target == .Windows) {
+		eff_out := default_output_path(arena, plan, settings)
+		identity, problem := program_identity(arena, constant_identity, plan.identity, eff_out)
+		// A Windows identity without an explicit name uses the output path, which the cache key omits.
+		if problem == "" && (settings.target != .Windows || constant_identity.name != "" || identity.name == "") &&
+		cache_try_program_hit(arena, &cache, &program, root_path, eff_out, cache_exec, checked = true) {
+			return build_succeeded(streams, &program, plan, eff_out, procedures, started, progress, true)
+		}
+	}
+
 	// The code of #run counts no procedure of the program.
 	counts.procedures_generated.store(0, .Relaxed)
 	if progress do phase_started = phase_begin(streams, .Generate, procedures, &counts.procedures_generated, nil)
@@ -966,32 +967,27 @@ command_build_or_check :: proc(arena: ^memory.Arena, plan: ^Build_Plan, settings
 		phase_end(streams, .Generate, phase_started, procedures)
 	}
 
-	options_key, keyed := Cache_Hash {}, false
-	// A cache hit skips both the checker and the optimizer. Repeat requested diagnostics on every build.
+	// A cache hit can skip the checker or the optimizer. Repeat requested diagnostics on every build.
 	// The cache key does not cover the system loader or libraries.
-	if use_build_cache && !linked && !program.explanation_written && program.entry_symbol != 0 && program.diagnostic_count == 0 &&
-	(!analyzer_build || program.workspace_count == 0) do options_key, keyed = build_cache_key(arena, &cache)
-	if keyed {
-		if len(cache_key_hex) == 0 || program.loaded_file_count > 0 {
-			cache_key_hex  = compute_program_content_key(arena, options_key, &program)
-			cache_obj_path = cache_object_path(arena, cache.folder, cache_key_hex)
-		}
+	if use_build_cache && !linked && !program.explanation_written && program.entry_symbol != 0 &&
+	program.diagnostic_count == 0 && program.load_input_failed.load(.Relaxed) == 0 &&
+	(!analyzer_build || program.workspace_count == 0) && cache_key_program(arena, &cache, &program) {
 		if built_bytes, rok := checker.sys_read_file(arena, output_path); rok {
 			if plan.cache == .Verify {
-				if cached_bytes, cok := checker.sys_read_file(arena, cache_obj_path); cok {
+				if cached_bytes, cok := checker.sys_read_file(arena, cache.object_path); cok {
 					if len(cached_bytes) != len(built_bytes) || !memory.bytes_equal(cached_bytes, built_bytes) {
 						message := strings.builder_make(0, memory.arena_allocator(arena))
 						_, _     = strings.builder_write_string(&message, "--cache verify: the build of ")
 						_, _     = strings.builder_write_string(&message, output_path)
 						_, _     = strings.builder_write_string(&message, " differs from the cache (key ")
-						_, _     = strings.builder_write_string(&message, cache_key_hex)
+						_, _     = strings.builder_write_string(&message, cache.object_key)
 						_, _     = strings.builder_write_string(&message, ")")
 						return build_refused(streams, plan, .Generate, started, progress, strings.to_string(&message))
 					}
 				}
 			}
-			_ = cache_write_file_atomic(arena, cache_obj_path, built_bytes)
-			cache_write_manifest(arena, cache.manifest, options_key, root_path, &program)
+			_ = cache_write_file_atomic(arena, cache.object_path, built_bytes)
+			cache_write_manifest(arena, cache.manifest, cache.key, root_path, &program)
 		}
 	}
 	return build_succeeded(streams, &program, plan, output_path, procedures, started, progress)
