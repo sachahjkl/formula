@@ -453,6 +453,10 @@ Prove this in the shared IR so each backend can omit the rounding correction.
 
 ## Subtleties
 
+- SROA reads reachability and loop membership. An acyclic graph needs no dominator tree for either answer.
+
+- SROA opens the same number of slots at each reachable join. The block prefix records the new phis in reverse field order. Read it again after all predecessors have outgoing definitions, including back edges. A second table of block, field and value triples duplicates that information. Reserve the operand lists together because the predecessor counts give their exact size.
+
 - **`#run` needs the IR during the typecheck.** The checker asks the lowering for a procedure before the end of the typecheck. A procedure can be lowered only after its body and the bodies that it calls are checked. A cycle (a `#run` that calls the procedure that contains it) is a diagnostic of the checker, as today.
 - **A polymorphic instance is a symbol with its own tree**, so it lowers on any worker as any procedure ([compiler_architecture.md](compiler_architecture.md), "The job system"). The interpreter can lower it on demand by the same rule.
 - **Determinism.** The lowering of a procedure depends only on its symbol and the `Program`. A lowering on demand for `#run` and a lowering for the code give the same `Ir_Function`. A test compares the two.

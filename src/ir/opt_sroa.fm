@@ -9,7 +9,6 @@
 SROA_MAX_FIELDS :: 20
 SROA_MAX_SLOTS :: 128
 SROA_ADDR_PEEL_DEPTH :: 4
-SROA_PHI_INIT_CAP :: u32(64)
 SROA_MULTI_BLOCK :: Block_Id(0xFFFF_FFFE) // sentinel: field accessed in more than one block
 
 Sroa_Field :: struct {
@@ -21,12 +20,6 @@ Sroa_Slot_Info :: struct {
 	eligible:    bool,
 	field_count: u32,
 	fields:      [SROA_MAX_FIELDS]Sroa_Field,
-}
-
-Sroa_Phi :: struct {
-	blk: Block_Id,
-	vi:  u32,
-	phi: Value_Id,
 }
 
 // Checks if `value` is `slot` or nested `slot + const_disp`, returning `(slot_id, disp, ok)`.
@@ -375,7 +368,7 @@ sroa_promote :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
 	}
 
 	// Promote using Braun SSA over CFG (in RPO order so single-pass with phis on loop headers!).
-	cfg := ir_cfg_compute(function, arena) or_return
+	cfg := ir_cfg_compute(function, arena, need_idom_when_acyclic = false) or_return
 
 	blocks := function.block_count
 	var_types_raw, ok3     := memory.arena_allocate_bytes_uninitialized(arena, int(total_vars), 1)
@@ -486,24 +479,25 @@ sroa_promote :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
 	defs: [^]Value_Id
 	phi_var_slot: [^]u32
 	phi_vars: [^]u32
-	sroa_phis: [^]Sroa_Phi
-	sroa_phi_cap   := u32(0)
 	sroa_phi_count := u32(0)
 	if phis_in_block > 0 {
-		multi_pred_blocks := u32(0)
+		operand_words := u64(0)
 
 		for r in u32(0)..<cfg.reachable_count {
-			if function.block_predecessors[cfg.order[r]].count >= 2 do multi_pred_blocks += 1
+			count := function.block_predecessors[cfg.order[r]].count
+			if count < 2 do continue
+			sroa_phi_count += phis_in_block
+			operand_words  += u64(count) + 1
 		}
 
-		// Pre-reserve value capacity once for all SROA phis and entry zero constants so `ir_value_new` avoids repeated grows.
-		ir_values_grow(function, multi_pred_blocks * phis_in_block + total_vars)
-		defs_raw, ok2       := memory.arena_allocate_bytes_uninitialized(arena, int(blocks * phis_in_block) * 4, 4)
-		pvs_raw, ok_pvs     := memory.arena_allocate_bytes_uninitialized(arena, int(total_vars) * 4, 4)
-		pv_raw, ok_pv       := memory.arena_allocate_bytes_uninitialized(arena, int(phis_in_block) * 4, 4)
-		sroa_phi_cap         = max(multi_pred_blocks * phis_in_block, SROA_PHI_INIT_CAP)
-		sroa_phi_raw, ok_sp := memory.arena_allocate_bytes_uninitialized(arena, int(sroa_phi_cap) * size_of(Sroa_Phi), align_of(Sroa_Phi))
-		if !ok2 || !ok_pvs || !ok_pv || !ok_sp do return false
+		required := u64(function.extra.count) + operand_words * u64(phis_in_block)
+		if required > 0xffff_ffff do return false
+		if required > u64(function.extra.capacity) && !u32_list_grow(arena, &function.extra, u32(required)) do return false
+		ir_values_grow(function, sroa_phi_count + total_vars)
+		defs_raw, ok2   := memory.arena_allocate_bytes_uninitialized(arena, int(blocks * phis_in_block) * 4, 4)
+		pvs_raw, ok_pvs := memory.arena_allocate_bytes_uninitialized(arena, int(total_vars) * 4, 4)
+		pv_raw, ok_pv   := memory.arena_allocate_bytes_uninitialized(arena, int(phis_in_block) * 4, 4)
+		if !ok2 || !ok_pvs || !ok_pv do return false
 		defs = ([^]Value_Id)(raw_data(defs_raw))
 
 		for i in u32(0)..<blocks * phis_in_block {
@@ -512,7 +506,6 @@ sroa_promote :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
 
 		phi_var_slot = ([^]u32)(raw_data(pvs_raw))
 		phi_vars     = ([^]u32)(raw_data(pv_raw))
-		sroa_phis    = ([^]Sroa_Phi)(raw_data(sroa_phi_raw))
 		pvi         := u32(0)
 
 		for vi in u32(0)..<total_vars {
@@ -545,15 +538,6 @@ sroa_promote :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
 					function.operand_c[phi] = plist
 					function.block_instructions[blk].items[phis_in_block - 1 - pvi] = phi
 					defs[blk_base + pvi] = phi
-					if sroa_phi_count == sroa_phi_cap {
-						new_cap  := sroa_phi_cap * 2
-						nraw     := memory.arena_allocate_bytes_uninitialized(arena, int(new_cap) * size_of(Sroa_Phi), align_of(Sroa_Phi)) or_return
-						_         = memory.bytes_copy(nraw[:int(sroa_phi_count) * size_of(Sroa_Phi)], ([^]u8)(sroa_phis)[:int(sroa_phi_count) * size_of(Sroa_Phi)])
-						sroa_phis = ([^]Sroa_Phi)(raw_data(nraw))
-						sroa_phi_cap = new_cap
-					}
-					sroa_phis[sroa_phi_count] = Sroa_Phi {.blk, .vi, .phi}
-					sroa_phi_count += 1
 				}
 			}
 		} else if preds.count == 1 {
@@ -656,18 +640,24 @@ sroa_promote :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
 		}
 	}
 
-	// Wire up phi operands from each predecessor's outgoing defs.
-	for spi in u32(0)..<sroa_phi_count {
-		sp    := sroa_phis[spi]
-		preds := &function.block_predecessors[sp.blk]
-		plist := function.operand_c[sp.phi]
-		pvi   := phi_var_slot[sp.vi]
+	// Back edges now have definitions. The block prefix holds the phis in reverse field order.
+	if sroa_phi_count > 0 {
+		for r in u32(0)..<cfg.reachable_count {
+			block := cfg.order[r]
+			preds := &function.block_predecessors[block]
+			if preds.count < 2 do continue
+			items := function.block_instructions[block].items
 
-		for pi in u32(0)..<preds.count {
-			pred := preds.items[pi]
-			val  := defs[u32(pred) * phis_in_block + pvi]
-			if val == NO_VALUE do val = ir_constant_new(function, var_types[sp.vi], 0)
-			function.extra.items[plist + 1 + pi] = u32(val)
+			for slot in u32(0)..<phis_in_block {
+				phi   := items[phis_in_block - 1 - slot]
+				start := function.operand_c[phi] + 1
+
+				for index in u32(0)..<preds.count {
+					value := defs[u32(preds.items[index]) * phis_in_block + slot]
+					if value == NO_VALUE do value = ir_constant_new(function, var_types[phi_vars[slot]], 0)
+					function.extra.items[start + index] = u32(value)
+				}
+			}
 		}
 	}
 
