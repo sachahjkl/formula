@@ -91,7 +91,15 @@ For example, `lexicon { analyzers = ["./tools/lint", "vendor/name/path"], }`
 loads two packs in order. Each exports `pack :: proc() -> checker.Pack`.
 Append each explicit `--analyzer` path relative to the working directory.
 If migration roots select different packs, require separate invocations.
-Use `--no-analyzers` to skip project packs and keep the standard registry.
+Use `--no-analyzer-packs` to skip project packs and keep the standard registry.
+For `build` and `check`, `--no-analyzers` skips all optional analysis. Reject explicit
+packs, rule switches and rule listing in this mode. Migration requires rules.
+Keep language errors, including malformed exception annotations, mandatory.
+Skip pack discovery, the registry, EditorConfig, rule preparation and reporting.
+Pass this choice to child workspaces. Distinguish the mode in both cache paths:
+a raw cache hit cannot certify that a strict build passed. Keep cache reuse
+independent from this choice. Do not equate disabling every rule by severity
+with bypassing the analyzer machinery.
 A linked driver already has its registry, even if a pack returns no rules.
 Never rediscover packs from its arguments or during its own build.
 Use the normal vendor and `pins.lex` checks. An imported file cannot add executable

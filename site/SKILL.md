@@ -232,7 +232,10 @@ Add `--check` to fail on pending changes or `--apply` to write the checked chang
 
 Declare project packs with `lexicon { analyzers = ["./tools/lint"], }` in `lexicon.lex`.
 Use `--analyzer ./tools/lint` to load a pack for one build, check or migration.
-Use `--no-analyzers` to skip project packs and retain built-in analysis.
+Use `--no-analyzer-packs` to skip project packs and retain built-in analysis.
+For a raw build, run `formula build src --no-analyzers`. The same flag works with
+`check`. It skips all optional rules and their EditorConfig settings. Mandatory
+errors still apply. Use `--cache never` separately to disable cache reuse.
 Native pack code runs with your permissions.
 
 Import `formula:checker` and export `pack :: proc() -> checker.Pack`.
