@@ -10,6 +10,7 @@
 #import "std:os"
 #import "std:strings"
 #import "../checker"
+#import "../migration"
 
 @(private = "file") FMT_MAX_STACK :: 256
 
@@ -212,7 +213,6 @@ fmt_needs_space :: proc "contextless" (
 	prev_was_unary: bool,
 	curr_is_unary: bool,
 	line_has_block_header: bool,
-	curr_is_block_lbrace: bool,
 	in_brackets: bool,
 ) -> bool {
 	// Never put a space after opening delimiters or `@`, or before closing delimiters / `,` / `;` / `.?`.
@@ -229,6 +229,8 @@ fmt_needs_space :: proc "contextless" (
 	}
 
 	// Unary prefix operators bind tightly to their operand (`-x`, `!ok`, `&val`, `~mask`).
+	if prev == .Minus && curr == .Minus || prev == .Bang && curr == .Assign do return true
+	if prev == .Ampersand && (curr == .Ampersand || curr == .Tilde) do return true
 	if prev_was_unary do return false
 	if prev == .Bang do return false
 
@@ -306,23 +308,13 @@ fmt_needs_space :: proc "contextless" (
 
 	// `]` followed by type (`[]u8`, `[N]T`, `[]struct`) has no space; followed by `{` or operator/keyword gets a space.
 	if prev == .Right_Bracket {
-		if curr == .Left_Brace {
-			return curr_is_block_lbrace
-		}
 		if curr == .Identifier || curr == .Left_Bracket || curr == .Caret || curr == .Keyword_Struct || curr == .Keyword_Union || curr == .Keyword_Enum || curr == .Keyword_Proc || curr == .Keyword_Bit_Set || curr == .Keyword_Bit_Field || curr == .Directive {
 			return false
 		}
 		return true
 	}
 
-	// `{` spacing: space before block `{`, tight for compound literals `Foo{...}`.
-	if curr == .Left_Brace {
-		if curr_is_block_lbrace do return true
-		if prev == .Identifier || prev == .Right_Bracket || prev == .Left_Brace {
-			return false
-		}
-		return true
-	}
+	if curr == .Left_Brace do return true
 
 	// Directive `#module foo`, `#import "std:os"`, `#no_bounds_check` gets space after.
 	if prev == .Directive do return true
@@ -348,6 +340,7 @@ format_source :: proc(arena: ^memory.Arena, raw_source: string) -> (formatted: s
 
 	toks := lexer.tokenize(source, memory.arena_allocator(arena)) or_return
 	tokens := toks.tokens
+	if migration.generated(source, tokens) do return raw_source, true
 	bytes := transmute([]u8)source
 	src_len := len(bytes)
 
@@ -460,17 +453,11 @@ format_source :: proc(arena: ^memory.Arena, raw_source: string) -> (formatted: s
 		}
 
 		line_has_block_header := false
-		last_lbrace_idx := -1
 		for ti := line_tok_start; ti < line_tok_end; ti += 1 {
 			if fmt_is_block_header_token(source, tokens[ti]) {
 				line_has_block_header = true
 			}
-			if tokens[ti].kind == .Left_Brace {
-				last_lbrace_idx = ti
-				if fmt_is_or_block_lbrace(source, tokens, line_tok_start, ti) {
-					line_has_block_header = true
-				}
-			}
+			if fmt_is_or_block_lbrace(source, tokens, line_tok_start, ti) do line_has_block_header = true
 		}
 
 		prev_was_unary := false
@@ -495,8 +482,7 @@ format_source :: proc(arena: ^memory.Arena, raw_source: string) -> (formatted: s
 					_, _ = strings.builder_write_string(&out, gap)
 					_ = strings.builder_write_byte(&out, ' ')
 				} else {
-					is_block_lbrace := (line_has_block_header && ti == last_lbrace_idx) || fmt_is_or_block_lbrace(source, tokens, line_tok_start, ti)
-					if fmt_needs_space(prev_tok.kind, tok.kind, prev_was_unary, curr_is_unary, line_has_block_header, is_block_lbrace, line_bracket_depth > 0) {
+					if fmt_needs_space(prev_tok.kind, tok.kind, prev_was_unary, curr_is_unary, line_has_block_header, line_bracket_depth > 0) {
 						_ = strings.builder_write_byte(&out, ' ')
 					}
 				}
@@ -580,7 +566,16 @@ format_source :: proc(arena: ^memory.Arena, raw_source: string) -> (formatted: s
 	for trim_end > 1 && rbytes[trim_end - 1] == '\n' && rbytes[trim_end - 2] == '\n' {
 		trim_end -= 1
 	}
-	return result[:trim_end], true
+	grouped := fmt_groups(arena, result[:trim_end]) or_return
+	output := fmt_align(arena, grouped) or_return
+	// Whitespace can merge tokens such as a unary minus and a subtraction.
+	checked := lexer.tokenize(output, memory.arena_allocator(arena)) or_return
+	if len(tokens) != len(checked.tokens) do return "", false
+	for token, index in tokens {
+		other := checked.tokens[index]
+		if token.kind != other.kind || lexer.token_text(source, token) != lexer.token_text(output, other) do return "", false
+	}
+	return output, true
 }
 
 @(private = "file")
@@ -600,7 +595,7 @@ fmt_process_file :: proc(arena: ^memory.Arena, path: string, check_only: bool, w
 	formatted, fmt_ok := format_source(arena, source)
 	if !fmt_ok {
 		write_error_prefix(streams)
-		checker.sys_write_fd(STDERR_FD, "failed to lex file: ")
+		checker.sys_write_fd(STDERR_FD, "cannot format file without changing tokens: ")
 		checker.sys_write_fd(STDERR_FD, path)
 		checker.sys_write_fd(STDERR_FD, "\n")
 		return false
@@ -641,10 +636,11 @@ fmt_process_path :: proc(arena: ^memory.Arena, path: string, check_only: bool, w
 			if len(entry.name) == 0 || entry.name[0] == '.' do continue
 			child := checker.path_join(arena, path, entry.name)
 			if entry.kind == .Directory {
+				if skip_directory(entry.name) || os.exists(checker.path_join(arena, child, ".git")) do continue
 				if !fmt_process_path(arena, child, check_only, write_in_place, any_changed, streams) {
 					all_ok = false
 				}
-			} else if entry.kind == .Regular && strings.has_suffix(entry.name, ".fm") {
+			} else if entry.kind == .Regular && strings.has_suffix(entry.name, ".fm") && !strings.has_suffix(entry.name, ".generated.fm") {
 				if !fmt_process_file(arena, child, check_only, write_in_place, any_changed, streams) {
 					all_ok = false
 				}
