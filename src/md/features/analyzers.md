@@ -96,7 +96,8 @@ For `build` and `check`, `--no-analyzers` skips all optional analysis. Reject ex
 packs, rule switches and rule listing in this mode. Migration requires rules.
 Keep language errors, including malformed exception annotations, mandatory.
 Skip pack discovery, the registry, EditorConfig, rule preparation and reporting.
-Pass this choice to child workspaces. Distinguish the mode in both cache paths:
+Apply this choice to each program, including child workspaces, the test harness
+and the host executable for native compile-time calls. Distinguish the mode in both cache paths:
 a raw cache hit cannot certify that a strict build passed. Keep cache reuse
 independent from this choice. Do not equate disabling every rule by severity
 with bypassing the analyzer machinery.
