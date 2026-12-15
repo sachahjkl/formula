@@ -97,7 +97,7 @@ growing exactly to the current count copies the entire index each time.
 - **Skip ordinary bytes in the balance scan.** A block mask identifies potential delimiters, quotes and comment starts. Only the scalar scanner interprets them. Discard positions already consumed inside a literal or comment, and never read beyond a chunk.
 - **Size chunk storage from the token type.** The lexer reserves one token per source byte plus two slots. A fixed byte multiplier made large chunks run out of memory and restart on one thread. Keep the extra slots within the existing scratch allowance.
 - **File workers must preserve chunking.** A wave can contain one large input and several small implicit dependencies. If one file has enough chunks for all threads, keep its bytes until the file workers finish. Run the chunk loader in source order. Smaller files stay with their workers because a separate pool for each file slows down multi-file builds.
-- **A node index depends on the count of threads**: the count of chunks follows it, and the ranges leave holes. So no output and no order of work that reaches an output depends on a node index. The weight of a procedure for the schedule (`estimate_proc_work`) reads node indexes; the schedule does not reach the output.
+- **A node index depends on the count of threads**: the count of chunks follows it, and the ranges leave holes. So no output and no order of work that reaches an output depends on a node index. The scheduler uses the parser's block count and the local count. Pack the inverse weight and task index into a numeric key so the in-place library sort can order it without reading the full task records. The merge still follows symbol order.
 
 ## Typecheck
 

@@ -13,6 +13,7 @@
 
 #import "std:memory"
 #import "std:os"
+#import "std:sort"
 #import "std:threads"
 #import "std:strings"
 #import "std:lang/parser"
@@ -23,7 +24,6 @@ encoder :: #import "std:arch/amd64"
 #import "../ir"
 #import "../trace"
 
-PARALLEL_MAX_STMT_SCAN :: 4096
 PARALLEL_WORKER_FIXED_HEADROOM :: 2 * 1024 * 1024
 PARALLEL_WORKER_CODE_HEADROOM :: 16 * 1024 * 1024
 PARALLEL_WORKER_CODE_CAP :: 262144
@@ -39,7 +39,6 @@ Foreign_Stub_Kind :: enum u8 {
 
 Proc_Emit_Task :: struct {
 	sym_id:       u32,
-	work_weight:  u32,
 	worker_index: u32,
 	code_start:   u32,
 	code_len:     u32,
@@ -60,7 +59,7 @@ Proc_Emit_Task :: struct {
 Codegen_Worker_State :: struct {
 	main_cg:      ^Codegen,
 	tasks:        []Proc_Emit_Task,
-	dispatch:     []u32,
+	dispatch:     []u64,
 	next_index:   ^Atomic(u32),
 	worker_id:    u32,
 	worker_arena: memory.Arena,
@@ -103,93 +102,15 @@ codegen_inline_cache :: proc(cg: ^Codegen) -> ^ir.Inline_Cache {
 	return cache
 }
 
-// Fast O(1) exact AST-size weight for LPT (Longest Processing Time first) scheduling:
-// `parse_block` allocates `decl.c` before parsing the body and `Decl_Proc` allocates
-// `sym.decl_node` right after, so `sym.decl_node - decl.c` is the exact body node count.
+// A clone can reorder nodes but retains the size estimate of its original body.
 estimate_proc_work :: proc(p: ^checker.Program, sym_id: u32) -> u32 {
-	sym := p.symbols[sym_id]
-	if sym.decl_node == parser.NO_NODE do return 16
-	f      := &p.files[sym.file_index]
-	decl   := f.ast.nodes[sym.decl_node]
-	weight := sym.kind_data.procedure.local_count * 4
-	if decl.c != parser.NO_NODE && int(decl.c) < len(f.ast.nodes) {
-		if sym.decl_node > decl.c {
-			weight += sym.decl_node - decl.c
-		} else {
-			body := f.ast.nodes[decl.c]
-			if body.kind == .Stmt_Block {
-				s      := body.a
-				last_s := decl.c
-				stmt_count := u32(0)
-
-				for s != parser.NO_NODE && stmt_count < PARALLEL_MAX_STMT_SCAN {
-					if s > last_s do last_s = s
-					stmt_count += 1
-					s = f.ast.nodes[s].next
-				}
-
-				weight += stmt_count * 8
-				if last_s > decl.c {
-					weight += last_s - decl.c
-				}
-			}
-		}
-	}
+	symbol := &p.symbols[sym_id]
+	if symbol.decl_node == parser.NO_NODE do return 16
+	nodes  := p.files[symbol.file_index].ast.nodes
+	body   := nodes[symbol.decl_node].c
+	weight := symbol.kind_data.procedure.local_count * 4
+	if body != parser.NO_NODE && nodes[body].kind == .Stmt_Block do weight += nodes[body].b
 	return weight
-}
-
-// Sorts `dispatch` indices in descending order of `tasks[idx].work_weight` (heapsort, O(N log N)).
-sort_dispatch_lpt :: proc(tasks: []Proc_Emit_Task, dispatch: []u32) {
-	n := len(dispatch)
-	if n < 2 do return
-
-	// Build min-heap (smallest weight at root) so popping leaves descending order.
-	for start := n / 2 - 1; start >= 0; start -= 1 {
-		root := start
-
-		for {
-			left := root * 2 + 1
-			if left >= n do break
-			smallest := root
-			if tasks[dispatch[left]].work_weight < tasks[dispatch[smallest]].work_weight {
-				smallest = left
-			}
-			right := left + 1
-			if right < n && tasks[dispatch[right]].work_weight < tasks[dispatch[smallest]].work_weight {
-				smallest = right
-			}
-			if smallest == root do break
-			tmp := dispatch[root]
-			dispatch[root]     = dispatch[smallest]
-			dispatch[smallest] = tmp
-			root = smallest
-		}
-	}
-
-	for end := n - 1; end > 0; end -= 1 {
-		tmp        := dispatch[0]
-		dispatch[0] = dispatch[end]
-		dispatch[end] = tmp
-		root         := 0
-
-		for {
-			left := root * 2 + 1
-			if left >= end do break
-			smallest := root
-			if tasks[dispatch[left]].work_weight < tasks[dispatch[smallest]].work_weight {
-				smallest = left
-			}
-			right := left + 1
-			if right < end && tasks[dispatch[right]].work_weight < tasks[dispatch[smallest]].work_weight {
-				smallest = right
-			}
-			if smallest == root do break
-			sw := dispatch[root]
-			dispatch[root]     = dispatch[smallest]
-			dispatch[smallest] = sw
-			root = smallest
-		}
-	}
 }
 
 codegen_worker_init :: proc(w: ^Codegen_Worker_State) -> bool {
@@ -269,7 +190,7 @@ codegen_worker_run :: proc(w: ^Codegen_Worker_State) {
 	for {
 		didx := int(w.next_index.add(1, .Relaxed))
 		if didx >= total do break
-		task_idx := w.dispatch[didx]
+		task_idx := u32(w.dispatch[didx])
 		task     := &w.tasks[task_idx]
 
 		// A worker arena with less than 2 MiB left gives the procedure to the main thread.
@@ -629,11 +550,11 @@ emit_all_procedures :: proc(
 	}
 
 	task_raw, tok1 := memory.arena_allocate_bytes(cg.arena, parallel_count * size_of(Proc_Emit_Task), align_of(Proc_Emit_Task))
-	disp_raw, tok2 := memory.arena_allocate_bytes_uninitialized(cg.arena, parallel_count * size_of(u32), align_of(u32))
+	disp_raw, tok2 := memory.arena_allocate_bytes_uninitialized(cg.arena, parallel_count * size_of(u64), align_of(u64))
 	map_raw, tok3  := memory.arena_allocate_bytes(cg.arena, int(program.symbol_count + 1) * size_of(i32), align_of(i32))
-	if !codegen_allocated(program, tok1 && tok2 && tok3, parallel_count * (size_of(Proc_Emit_Task) + size_of(u32)) + int(program.symbol_count + 1) * size_of(i32), " bytes to the tasks of the workers") do return false
+	if !codegen_allocated(program, tok1 && tok2 && tok3, parallel_count * (size_of(Proc_Emit_Task) + size_of(u64)) + int(program.symbol_count + 1) * size_of(i32), " bytes to the tasks of the workers") do return false
 	tasks       := ([^]Proc_Emit_Task)(raw_data(task_raw))[:parallel_count]
-	dispatch    := ([^]u32)(raw_data(disp_raw))[:parallel_count]
+	dispatch    := ([^]u64)(raw_data(disp_raw))[:parallel_count]
 	sym_to_task := ([^]i32)(raw_data(map_raw))[:program.symbol_count + 1]
 
 	for i in 0..<int(program.symbol_count + 1) do sym_to_task[i] = -1
@@ -645,17 +566,15 @@ emit_all_procedures :: proc(
 		s := program.symbols[sid]
 		if s.alias_target != 0 || s.kind != .Proc || !s.checked || s.is_asm do continue
 		if cg.target != .Modus && sid == program.entry_symbol do continue
-		tasks[tidx] = Proc_Emit_Task {
-			sym_id      = sid,
-			work_weight = estimate_proc_work(program, sid),
-		}
-		dispatch[tidx]   = u32(tidx)
+		tasks[tidx].sym_id = sid
+		weight        := estimate_proc_work(program, sid)
+		dispatch[tidx] = (u64(~weight) << 32) | u64(tidx)
 		sym_to_task[sid] = i32(tidx)
 		tidx += 1
 	}
 
 	// Schedule largest procedures first (LPT) so long SSA procedures start immediately on dedicated cores.
-	sort_dispatch_lpt(tasks, dispatch)
+	sort.american_flag_sort(dispatch)
 
 	active_workers := max_workers
 	if active_workers > parallel_count do active_workers = parallel_count
