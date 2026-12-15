@@ -34,10 +34,9 @@ Found_Diagnostics :: struct {
 	items:   collections.Array(Found_Diagnostic),
 }
 
-// Gives the warnings of the code of the user, after the check of the bodies.
-check_warnings :: proc(p: ^Program) {
-	if p.parallel_mode || p.in_codegen || p.suppress_errors do return
-	found  := Found_Diagnostics {program = p, items = collections.Array(Found_Diagnostic) {allocator = memory.arena_allocator(p.arena)}}
+@(private = "file")
+collect_marked_warnings :: proc(found: ^Found_Diagnostics) {
+	p      := found.program
 	marked := false
 
 	for file_index in u32(0)..<p.file_count {
@@ -53,45 +52,75 @@ check_warnings :: proc(p: ^Program) {
 		if (sym.marks & SYMBOL_MARKS_OF_WARNINGS) == 0 do continue
 		if sym.kind != .Proc || !sym.checked || sym.is_polymorphic || sym.is_expand || sym.is_foreign || sym.is_asm || sym.alias_target != 0 do continue
 		if !file_gets_warnings(p, sym.file_index) do continue
-		if (sym.marks & SYMBOL_MARK_UNREAD_VARIABLE) != 0 do warn_unread_variables(&found, sym)
-		if (sym.marks & SYMBOL_MARK_DEAD_WRITE) != 0 do warn_dead_writes(&found, sym)
+		if (sym.marks & SYMBOL_MARK_UNREAD_VARIABLE) != 0 do warn_unread_variables(found, sym)
+		if (sym.marks & SYMBOL_MARK_DEAD_WRITE) != 0 do warn_dead_writes(found, sym)
 		if (sym.marks & SYMBOL_MARK_STATEMENT_AFTER_END) != 0 {
 			body := p.files[sym.file_index].ast.nodes[sym.decl_node].c
-			if body != parser.NO_NODE do warn_statement(&found, sym.file_index, body)
+			if body != parser.NO_NODE do warn_statement(found, sym.file_index, body)
 		}
 	}
 
-	warn_unused_imports(&found)
-	analyze := p.error_count == 0 && len(p.rules) != 0
-	if found.items.count == 0 && !analyze do return
+	warn_unused_imports(found)
+}
 
-	mark_policies: [][ANALYSIS_RULE_COUNT]Analysis_Severity
-	if found.items.count != 0 {
-		ok: bool
-		mark_policies, ok = memory.arena_allocate_slice(p.arena, [ANALYSIS_RULE_COUNT]Analysis_Severity, int(p.file_count))
-		if !ok do return
+// Resolve once before workers mark local bindings. The policy borrows only the registry.
+prepare_analysis :: proc(p: ^Program) -> bool {
+	policies, ok := memory.arena_allocate_slice(p.arena, Analysis_Policy, int(p.file_count))
+	if !ok {
+		program_error(p, NO_FILE, 0, "cannot allocate file analysis policies")
+		return false
 	}
 	configuration: editorconfig.Cache
 	defer editorconfig.destroy(&configuration)
 	cache := p.analysis_configuration
 	if cache == nil do cache = &configuration
-	scratch := memory.growing_arena_make(os.page_allocator())
-	defer memory.growing_arena_destroy(&scratch)
 
-	for file_index in u32(0)..<p.file_count {
-		file := File_Id(file_index)
-		if !file_gets_warnings(p, file) do continue
-		source    := &p.files[file]
-		allocator := memory.growing_arena_allocator(&scratch)
-		policy    := analysis_policy(cache, source.path, allocator, p.rules)
-		if len(mark_policies) != 0 do mark_policies[file] = policy.marks
-		if analyze do analyze_rules(&found, file, &policy, allocator)
+	for index in 0..<int(p.file_count) {
+		if !file_gets_warnings(p, File_Id(index)) do continue
+		file   := &p.files[index]
+		policy := &policies[index]
+		if p.migration != nil && p.migration.forced {
+			policy.rules = p.rules
+		} else {
+			policy^ = analysis_policy(cache, file.path, memory.arena_allocator(p.arena), p.rules, p.warning_options)
+		}
+		file.analysis = policy
+		quality_prepare(file, policy)
+	}
+
+	return true
+}
+
+// Gives the warnings of the code of the user, after the check of the bodies.
+check_warnings :: proc(p: ^Program) {
+	if p.parallel_mode || p.in_codegen || p.suppress_errors do return
+	found := Found_Diagnostics {program = p, items = collections.Array(Found_Diagnostic) {allocator = memory.arena_allocator(p.arena)}}
+	if p.migration == nil do collect_marked_warnings(&found)
+	analyze := p.error_count == 0 && len(p.rules) != 0
+	if found.items.count == 0 && !analyze do return
+
+	if analyze {
+		scratch := memory.growing_arena_make(os.page_allocator())
+		defer memory.growing_arena_destroy(&scratch)
+		quality_index_private_procedures(p, memory.growing_arena_allocator(&scratch))
 		memory.growing_arena_clear(&scratch)
+
+		for index in 0..<int(p.file_count) {
+			file := File_Id(index)
+			if !file_gets_warnings(p, file) || p.files[file].analysis == nil do continue
+			analyze_rules(&found, file, p.files[file].analysis, memory.growing_arena_allocator(&scratch))
+			memory.growing_arena_clear(&scratch)
+		}
 	}
 
 	// The order of the source: by file, then by place in the file. A local of a procedure literal that the check of its
 	// outer body declared comes twice: once is enough.
 	items := found.items.data[:found.items.count]
+	if p.migration != nil {
+		p.migration.findings = migration_sort_findings(items)
+		return
+	}
+
 	slice.stable_sort_by(items, proc(left: Found_Diagnostic, right: Found_Diagnostic) -> bool {
 			if left.file_index != right.file_index do return left.file_index < right.file_index
 			return left.offset < right.offset
@@ -105,16 +134,23 @@ check_warnings :: proc(p: ^Program) {
 		resolved := item.severity
 		rule_id  := item.rule_id
 		if len(rule_id) == 0 {
-			policy  := Analysis_Policy {marks = mark_policies[item.file_index]}
-			resolved = analysis_severity(&policy, int(item.rule))
+			policy := p.files[item.file_index].analysis
+			if policy == nil do continue
+			resolved = analysis_severity(policy, int(item.rule))
 			if resolved == .None do continue
 			rule_id = rules[int(item.rule)].id
 			if last_warning_file == item.file_index && last_warning_offset == item.offset do continue
 			last_warning_file   = item.file_index
 			last_warning_offset = item.offset
 		}
-		severity := trace.Severity.Warning
-		if resolved == .Error do severity = .Error
+		severity: trace.Severity
+		switch resolved {
+		case .Error: severity = .Error
+		case .Warning: severity = .Warning
+		case .Suggestion: severity = .Suggestion
+		case .Silent: severity = .Silent
+		case .Default, .None: continue
+		}
 		program_analysis_diagnostic(p, item.file_index, int(item.offset), int(item.length), item.message, severity, rule_id)
 		if len(item.note) > 0 do program_note(p, .Note, item.note)
 		if item.has_replacement {

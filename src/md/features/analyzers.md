@@ -13,21 +13,50 @@ flowchart TD
     Config[".editorconfig"] --> Policy["std:devenv/editorconfig<br/>effective properties per path"]
     Policy --> Format["fmt: layout per file"]
     Policy --> Active["Enabled rules and severities"]
+    Flags["-W groups and individual options"] --> Active
     Active --> Cache["Build cache key"]
     Native["Project driver<br/>Rule descriptors"] --> Active
     Source["Source or LPF document revision"] --> Check["Parser and type checker"]
     Check --> Marks["Four checks on marks and bindings"]
     Check --> Batch["Shared typed tables<br/>batches of node indices"]
     Active --> Batch
-    Batch --> Builtin["FM1001–3<br/>migration matchers"]
+    Batch --> Builtin["FM1001–1014: simplifications<br/>FM2001–2007: quality checks"]
     Batch --> Custom["Project callbacks"]
     Builtin --> Results["Ordered diagnostics and replacements"]
     Custom --> Results
     Marks --> Results
     Active --> Results
     Results --> CLI["CLI text / JSON"]
+    Results --> Fix["migrate: selected edits"]
+    Fix --> Verify["Check the new source before writing"]
     Results --> LPF["LPF shared memory<br/>document + revision + byte span"]
 ```
+
+## Selection and fixes
+
+Expose each typed simplification once. FM1001–FM1014 report a byte range and a replacement.
+The editor offers one edit. Migration selects rule IDs or the effective policy, batches
+non-overlapping edits, then checks the result in memory. An enclosing edit takes precedence.
+Recheck nested matches on the next pass. Reject an unstable result before writing.
+Obsolete syntax still needs a token pass before the checker can build a typed tree.
+FM2001–FM2007 report suspicious code. Do not silently remove side effects.
+
+A silent rule supplies editor fixes without CLI output. Suggestions reach the editor and
+the CLI. Neither counts as a warning or an error. Store only builds without diagnostics
+in the artifact cache so a cache hit cannot hide a configured message.
+
+For build and check, start with defaults and the policy of each file. Apply group switches,
+then individual switches. The last switch at equal specificity wins. Accept IDs and unique
+rule names. Use `-Wall` for standard warnings, `-Wextra` for additional quality checks,
+`-Wsimplify` for typed rewrites and `-Weverything` for the whole registry.
+`-Werror` promotes enabled warnings. `-Werror=ID` also enables a rule.
+`-Wno-error=ID` exempts an enabled rule without enabling it. Disabling a rule takes it
+out of promotion. Hash effective severities on both cache paths. Keep mandatory errors
+outside this policy. The existing `--warnings error` controls exit status.
+
+Compilation checks every procedure in modules that receive diagnostics. Otherwise a private
+procedure in a project import can disappear from build diagnostics but remain in check.
+Dependency bodies still follow reachability. Emission only needs reachable procedures.
 
 ## Execution model
 

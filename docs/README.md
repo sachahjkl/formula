@@ -81,9 +81,34 @@ A nearer file or later matching section overrides individual properties. Use `un
 
 ## Configure analysis rules
 
-Run `formula check --list-rules` to see the IDs and defaults.
-Use `formula_diagnostic.<ID>.severity = none`, `warning` or `error` in a matching section.
-Syntax and type errors always fail. `--warnings error` also fails on warnings that remain enabled.
+Run `formula check --list-rules` to see the IDs, names and defaults.
+In a matching `.editorconfig` section, set `formula_diagnostic.<ID>.severity`:
+
+| Value | Compiler and editor behavior |
+|---|---|
+| `none` | Skip the rule. |
+| `silent` | Offer a fix in the editor without CLI output. |
+| `suggestion` | Show a suggestion. The command succeeds. |
+| `warning` | Show a warning. A strict build can fail. |
+| `error` | Fail the check or build. |
+| `unset` | Remove the inherited value and restore the rule default. |
+
+Syntax and type errors always fail. Use these switches after `build` or `check`:
+
+```sh
+formula build src -Wall -Wextra -Werror -Wno-error=FM2006
+formula check src -Wsimplify -Wno-FM1001
+formula check src -Werror=unused-import
+formula check src -Weverything
+```
+
+`-Wall` enables the default warnings. `-Wextra` enables the quality checks.
+`-Wsimplify` enables typed simplifications. `-Weverything` enables all rules, including project rules.
+Use `-W<ID>` to enable a warning and `-Wno-<ID>` to disable it. A unique name also works.
+Groups override EditorConfig. Individual switches override groups. The last choice at the same level wins.
+
+`-Werror` promotes warnings to errors before code generation. `-Werror=<ID>` enables and promotes one rule.
+`-Wno-error=<ID>` exempts a rule without enabling it. `--warnings error` changes only the exit status.
 
 | ID | Rule | Default |
 |---|---|---|
@@ -94,11 +119,32 @@ Syntax and type errors always fail. `--warnings error` also fails on warnings th
 | FM1001 | Use `.x` for `x = x` in a record | none |
 | FM1002 | Use `typeid_of(x)` for `typeid_of(type_of(x))` | none |
 | FM1003 | Infer an array literal from its elements or destination | none |
+| FM1004 | Borrow an array without a full slice | none |
+| FM1005 | Replace an array construction loop with `yield` | none |
+| FM1006 | Iterate over elements directly in `yield` | none |
+| FM1007 | Return a boolean condition directly | none |
+| FM1008 | Remove a comparison to `true` | none |
+| FM1009 | Negate instead of comparing to `false` | none |
+| FM1010 | Remove a double negation | none |
+| FM1011 | Remove a redundant type conversion | none |
+| FM1012 | Omit an explicit zero initializer | none |
+| FM1013 | Use a compound assignment | none |
+| FM1014 | Remove `else` after an unconditional return | none |
+| FM2001 | Self-assignment | none |
+| FM2002 | Identical branches | none |
+| FM2003 | Repeated condition | none |
+| FM2004 | Constant condition | none |
+| FM2005 | Local declaration hides an outer binding | none |
+| FM2006 | Unused parameter | none |
+| FM2007 | Unused private procedure | none |
 
 `formula check` reports suggestions without editing files.
-For tools, `formula --format json check src` includes `rule_id`, byte `offset`, `place.length` and, for suggestions, `help[].replace`.
-Preview all supported simplifications with `formula migrate --rule simplify src`.
-Add `--apply` to write the changes. This explicit migration runs independently of the enabled diagnostics.
+For tools, `formula --format json check src` includes `rule_id`, byte `offset`, `place.length` and, for fixes, `help[].replace`.
+
+Preview selected fixes with `formula migrate --rule FM1004 --rule FM1005 src`.
+Use `--rule simplify` for all built-in simplifications, regardless of severity.
+Use `--enabled` instead for fixes enabled by EditorConfig, including silent fixes.
+Add `--check` to fail on pending changes or `--apply` to write the checked changes.
 
 ### Add a project rule
 

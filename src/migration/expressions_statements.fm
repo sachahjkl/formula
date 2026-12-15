@@ -1,0 +1,203 @@
+#module migration
+
+#import "../checker"
+#import "std:lang/lexer"
+#import "std:lang/parser"
+#import "std:strings"
+
+@(private = "file")
+expression_return_literal :: proc(batch: ^checker.Batch, index: u32, kind: lexer.Token_Kind) -> bool {
+	entry := batch.ast.nodes[index]
+	if entry.kind != .Stmt_Return || entry.a == parser.NO_NODE || batch.types[entry.a] != checker.TYPE_BOOL do return false
+	value := batch.ast.nodes[entry.a]
+	return value.kind == .Expr_Bool && value.next == parser.NO_NODE && value.token == entry.token + 1 &&
+	batch.ast.tokens[value.token].kind == kind && expression_clear_gaps(batch.ast, entry.token, value.token)
+}
+
+@(private)
+check_boolean_return :: proc(batch: ^checker.Batch) {
+	ast := batch.ast
+
+	for index in batch.nodes {
+		entry := ast.nodes[index]
+		if entry.c != parser.NO_NODE || entry.d != parser.NO_NODE || entry.next == parser.NO_NODE ||
+		!expression_canonical_bool(batch, entry.a) || !expression_return_literal(batch, entry.next, .Keyword_False) do continue
+		branch     := ast.nodes[entry.b]
+		then_start := branch.token
+		then_end   := branch.token + 1
+		if branch.kind == .Stmt_Block && branch.flags == 0 && ast.tokens[branch.token].kind == .Left_Brace {
+			if branch.a == parser.NO_NODE || ast.nodes[branch.a].next != parser.NO_NODE ||
+			!expression_return_literal(batch, branch.a, .Keyword_True) do continue
+			then_end = parser.group_close(ast.tokens, branch.token)
+			if then_end <= then_start do continue
+			if then_start > 0 && ast.tokens[then_start - 1].kind == .Keyword_Do do then_start -= 1
+		} else {
+			if !expression_return_literal(batch, entry.b, .Keyword_True) || then_start == 0 ||
+			ast.tokens[then_start - 1].kind != .Keyword_Do do continue
+			then_start -= 1
+		}
+
+		condition_first := entry.token + 1
+		if then_start <= condition_first do continue
+		condition_last  := then_start - 1
+		following       := ast.nodes[entry.next]
+		following_token := then_end + 1
+
+		for ast.tokens[following_token].kind == .Semicolon do following_token += 1
+
+		if following_token != following.token || !expression_clear_gaps(ast, entry.token, condition_first) ||
+		!expression_clear_gaps(ast, condition_last, following.token + 1) do continue
+
+		condition := expression_text(ast, condition_first, condition_last)
+		replacement, failure := strings.concatenate({"return ", condition}, batch.scratch)
+		if failure == .None {
+			expression_report_tokens(batch, entry.token, following.token + 1, "return the boolean condition directly", replacement)
+		}
+	}
+}
+
+@(private = "file")
+expression_variable_type :: proc(batch: ^checker.Batch, index: u32) -> checker.Type_Id {
+	entry := batch.ast.nodes[index]
+	if entry.kind == .Stmt_Var_Decl do return batch.types[index]
+
+	file    := &batch.program.files[batch.file]
+	name    := checker.node_tok_text(batch.program, batch.file, entry.token)
+	binding := checker.lookup_module_symbol(batch.program, file.module_index, name)
+	if binding == 0 || binding >= batch.program.symbol_count do return checker.TYPE_INVALID
+	symbol := &batch.program.symbols[binding]
+	if symbol.kind != .Global || symbol.file_index != batch.file || symbol.decl_node != index do return checker.TYPE_INVALID
+	return symbol.type_id
+}
+
+@(private)
+check_redundant_zero :: proc(batch: ^checker.Batch) {
+	ast := batch.ast
+
+	for index in batch.nodes {
+		entry := ast.nodes[index]
+		if entry.flags != 0 || entry.token == 0 || ast.tokens[entry.token - 1].kind == .Comma ||
+		ast.tokens[entry.token + 1].kind != .Colon do continue
+		declared := entry.a
+		value    := entry.b
+		if entry.kind == .Stmt_Var_Decl {
+			if entry.a == parser.NO_NODE || ast.nodes[entry.a].next != parser.NO_NODE do continue
+			declared = entry.b
+			value    = entry.c
+		}
+		if declared == parser.NO_NODE || value == parser.NO_NODE || ast.nodes[value].next != parser.NO_NODE do continue
+		literal := ast.nodes[value]
+		if literal.token < entry.token + 4 || ast.tokens[literal.token - 1].kind != .Assign ||
+		!expression_clear_gaps(ast, literal.token - 2, literal.token) do continue
+		checked := expression_variable_type(batch, index)
+		if !checker.type_id_valid(batch.program, checked) do continue
+		kind := batch.program.types[checked].kind
+		// Literal scalar zeros are the same as the implicit initializer. Empty strings can carry a data address.
+		if !(kind == .Int && literal.kind == .Expr_Int || kind == .Float && (literal.kind == .Expr_Int || literal.kind == .Expr_Float) ||
+			kind == .Bool && literal.kind == .Expr_Bool || kind == .Pointer && literal.kind == .Expr_Nil) do continue
+		if !checker.expr_is_zero_value(batch.program, batch.file, value) do continue
+		type_token := ast.tokens[literal.token - 2]
+		last       := ast.tokens[literal.token]
+		expression_report(batch, type_token.start + type_token.length, last.start + last.length, "the variable starts at zero by default", "")
+	}
+}
+
+@(private = "file")
+expression_direct_local :: proc(batch: ^checker.Batch, index: u32) -> bool {
+	entry := batch.ast.nodes[index]
+	if entry.kind != .Expr_Ident || entry.b != 0 do return false
+	binding := batch.symbols[index]
+	if binding < checker.LOCAL_SYMBOL_BASE || binding - checker.LOCAL_SYMBOL_BASE >= batch.program.local_count do return false
+	local := &batch.program.locals[binding - checker.LOCAL_SYMBOL_BASE]
+	return !local.is_ref && !local.is_soa_ref
+}
+
+@(private = "file")
+expression_compound_operators := [10]lexer.Token_Kind {
+	.Plus_Assign, .Minus_Assign, .Star_Assign, .Slash_Assign, .Percent_Assign, .Percent_Percent_Assign,
+	.Ampersand_Assign, .Pipe_Assign, .Tilde_Assign, .Ampersand_Tilde_Assign,
+}
+
+@(private)
+check_compound_assignment :: proc(batch: ^checker.Batch) {
+	ast := batch.ast
+
+	for index in batch.nodes {
+		entry := ast.nodes[index]
+		if entry.flags != 0 || ast.tokens[entry.token].kind != .Assign || entry.a == parser.NO_NODE ||
+		entry.b == parser.NO_NODE || !expression_direct_local(batch, entry.a) do continue
+		target := ast.nodes[entry.a]
+		value  := ast.nodes[entry.b]
+		if target.next != parser.NO_NODE || target.token + 1 != entry.token ||
+		value.kind != .Expr_Binary || value.next != parser.NO_NODE || !expression_direct_local(batch, value.a) ||
+		batch.symbols[entry.a] != batch.symbols[value.a] do continue
+		checked := batch.types[entry.a]
+		if !checker.type_id_valid(batch.program, checked) || batch.program.types[checked].kind != .Int ||
+		batch.types[entry.b] != checked || batch.types[value.a] != checked || batch.types[value.b] != checked do continue
+		// A compound assignment reads its target after the other operand.
+		// An integer literal or a direct local has no effect that can observe this order.
+		right := ast.nodes[value.b]
+		if right.kind != .Expr_Int && !expression_direct_local(batch, value.b) do continue
+		if ast.nodes[value.a].token != entry.token + 1 || value.token != entry.token + 2 || right.token != entry.token + 3 ||
+		!expression_clear_gaps(ast, entry.token, right.token) do continue
+
+		operator := ast.tokens[value.token]
+
+		for assignment in expression_compound_operators {
+			binary, _ := checker.assign_binary_operator(assignment)
+			if binary != operator.kind do continue
+			replacement, failure := strings.concatenate({lexer.token_text(ast.source, operator), "= "}, batch.scratch)
+			if failure == .None {
+				expression_report(batch, ast.tokens[entry.token].start, ast.tokens[right.token].start,
+					"use the compound assignment operator", replacement)
+			}
+			break
+		}
+	}
+}
+
+@(private)
+check_else_after_return :: proc(batch: ^checker.Batch) {
+	ast := batch.ast
+
+	for index in batch.nodes {
+		block := ast.nodes[index]
+		if block.flags != 0 || ast.tokens[block.token].kind != .Left_Brace do continue
+
+		// Only siblings in a real block can gain a new statement. A `do` body cannot.
+		for statement := block.a; statement != parser.NO_NODE; statement = ast.nodes[statement].next {
+			entry := ast.nodes[statement]
+			if entry.kind != .Stmt_If || entry.c == parser.NO_NODE || entry.d != parser.NO_NODE ||
+			batch.types[entry.a] != checker.TYPE_BOOL do continue
+			branch      := ast.nodes[entry.b]
+			alternative := ast.nodes[entry.c]
+			if alternative.kind != .Stmt_Block || alternative.flags != 0 || ast.tokens[alternative.token].kind != .Left_Brace ||
+			alternative.token < 2 || ast.tokens[alternative.token - 1].kind != .Keyword_Else do continue
+			if branch.kind == .Stmt_Block && branch.flags == 0 && ast.tokens[branch.token].kind == .Left_Brace {
+				last := branch.a
+				if last == parser.NO_NODE do continue
+
+				for ast.nodes[last].next != parser.NO_NODE do last = ast.nodes[last].next
+
+				if ast.nodes[last].kind != .Stmt_Return do continue
+			} else if branch.kind != .Stmt_Return {
+				continue
+			}
+
+			// Keep the alternative block and its scope. Replace only the `else` and its separating gaps.
+			previous := ast.tokens[alternative.token - 2]
+			keyword  := ast.tokens[alternative.token - 1]
+			opening  := ast.tokens[alternative.token]
+			before   := ast.source[previous.start + previous.length:keyword.start]
+			after    := ast.source[keyword.start + keyword.length:opening.start]
+			if strings.trim_space(before) != "" || strings.trim_space(after) != "" do continue
+			if strings.contains_byte(before, '\n') {
+				expression_report(batch, keyword.start, opening.start, "the previous branch always returns", "")
+			} else if strings.contains_byte(after, '\n') {
+				expression_report(batch, previous.start + previous.length, keyword.start + keyword.length, "the previous branch always returns", "")
+			} else {
+				expression_report(batch, previous.start + previous.length, opening.start, "the previous branch always returns", "; ")
+			}
+		}
+	}
+}

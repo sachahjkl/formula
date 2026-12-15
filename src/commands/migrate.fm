@@ -1,5 +1,6 @@
 #module commands
 
+#import "std:collections"
 #import "std:command_line"
 #import "std:lang/lexer"
 #import "std:memory"
@@ -15,9 +16,11 @@ Migrate_Options :: struct {
 	check: bool,
 	@(command_line.Flag {help = "Update each safe file in place"})
 	apply: bool,
-	@(command_line.Flag {value_name = "name", help = "Combine arrays, fields and variants, or use simplify alone on a module root", default_text = "arrays, fields, variants"})
+	@(command_line.Flag {value_name = "rule", help = "Select a rule ID, simplify, or an obsolete syntax rule. Repeat to combine rules", default_text = "arrays, fields, variants"})
 	rule: []string,
-	@(command_line.Flag {value_name = "target", default_text = "host", help = "Select the system and architecture for simplify"})
+	@(command_line.Flag {help = "Apply fixes from rules enabled by the effective EditorConfig policy"})
+	enabled: bool,
+	@(command_line.Flag {value_name = "target", default_text = "host", help = "Select the system and architecture for typed rules"})
 	target:  Target,
 	modules: Module_Options,
 }
@@ -31,8 +34,15 @@ Migration :: struct {
 	arena:   ^memory.Arena,
 	options: Migrate_Options,
 	rules:   migration.Rules,
-	changed: bool,
 	plan:    ^Migration_Plan,
+	changes: collections.Array(Migration_Change),
+}
+
+@(private = "file")
+Migration_Change :: struct {
+	path:     string,
+	original: string,
+	text:     string,
 }
 
 @(private = "file")
@@ -51,8 +61,7 @@ migrate_file :: proc(run: ^Migration, path: string) -> bool {
 	source := transmute(string) bytes
 	result := migration.rewrite(source, run.rules, memory.arena_allocator(run.arena))
 	if result.problem != "" do return migration_problem(path, source, result)
-	if result.text == source do return true
-	return migration_output(run, path, result.text)
+	return migration_stage(run, path, source, result.text)
 }
 
 @(private = "file")
@@ -71,7 +80,6 @@ migration_problem :: proc(path, source: string, result: migration.Result) -> boo
 
 @(private = "file")
 migration_output :: proc(run: ^Migration, path, text: string) -> bool {
-	run.changed = true
 	if run.options.apply && !cache_write_file_atomic(run.arena, path, transmute([]u8) text) {
 		return migration_error(path, "cannot write migrated source")
 	}
@@ -81,6 +89,45 @@ migration_output :: proc(run: ^Migration, path, text: string) -> bool {
 		checker.sys_write_fd(STDOUT_FD, text)
 		if !strings.has_suffix(text, "\n") do checker.sys_write_fd(STDOUT_FD, "\n")
 	}
+	return true
+}
+
+@(private = "file")
+migration_stage :: proc(run: ^Migration, path, original, text: string) -> bool {
+	if text == original do return true
+
+	for change in run.changes.data[:run.changes.count] {
+		if change.path != path do continue
+		if change.original == original && change.text == text do return true
+		return migration_error(path, "module roots propose different changes to this file")
+	}
+
+	allocator        := run.changes.allocator
+	name, path_error := strings.clone(path, allocator)
+	before, original_error := strings.clone(original, allocator)
+	after, text_error      := strings.clone(text, allocator)
+	if path_error != .None || original_error != .None || text_error != .None ||
+	collections.array_append(&run.changes, {path = name, original = before, text = after}) != .None {
+		return migration_error(path, "cannot save migrated source")
+	}
+	return true
+}
+
+@(private = "file")
+migration_publish :: proc(run: ^Migration) -> bool {
+	for change in run.changes.data[:run.changes.count] {
+		mark := memory.arena_mark(run.arena)
+		bytes, read_ok := checker.sys_read_file(run.arena, change.path)
+		matches        := read_ok && transmute(string) bytes == change.original
+		memory.arena_reset(run.arena, mark)
+		if !read_ok do return migration_error(change.path, "cannot read source")
+		if !matches do return migration_error(change.path, "source changed during migration")
+	}
+
+	for change in run.changes.data[:run.changes.count] {
+		if !migration_output(run, change.path, change.text) do return false
+	}
+
 	return true
 }
 
@@ -120,7 +167,7 @@ migrate_path :: proc(run: ^Migration, path: string, depth: int) -> bool {
 	return success
 }
 
-// A checked rule only sees the original files that the normal source walk admits.
+// Only original files that the normal source walk admits can receive edits.
 // Keep the replacement texts outside the program arena across validation passes.
 @(private = "file")
 Migration_Plan :: struct {
@@ -141,11 +188,11 @@ plan_file :: proc(run: ^Migration, path: string) -> bool {
 	for index in u32(0)..<program.file_count {
 		file := &program.files[index]
 		if file.origin_file != checker.File_Id(index) || file.path != normal do continue
-		source := file.ast.source
-		result := migration.simplify(program, checker.File_Id(index), memory.arena_allocator(run.arena))
-		if result.problem != "" do return migration_problem(path, source, result)
-		if result.text == source do return true
-		text, text_error := strings.clone(result.text, plan.allocator)
+		source     := file.ast.source
+		result, ok := checker.migration_rewrite(program.migration, checker.File_Id(index), source, memory.arena_allocator(run.arena))
+		if !ok do return migration_error(path, "cannot apply typed edits")
+		if result == source do return true
+		text, text_error := strings.clone(result, plan.allocator)
 		if text_error != .None do return migration_error(path, "cannot save migrated source")
 		plan.updated = true
 
@@ -171,20 +218,20 @@ plan_file :: proc(run: ^Migration, path: string) -> bool {
 }
 
 @(private = "file")
-simplify_pass :: proc(run: ^Migration, path: string, settings: ^Compile_Settings, streams: Streams) -> bool {
+typed_migration_pass :: proc(run: ^Migration, path: string, settings: ^Compile_Settings, streams: Streams) -> bool {
 	mark := memory.arena_mark(run.arena)
 	defer memory.arena_reset(run.arena, mark)
 	program, ok := checker.program_create(run.arena)
 	if !ok do return migration_error(path, "cannot create the checker")
 	defer checker.program_destroy(&program)
 	apply_cli_options(&program, settings)
-	program.rules         = nil
-	program.demand_driven = true
+	analysis         := checker.Migration_Analysis {forced = !run.options.enabled}
+	program.migration = &analysis
 	plan := run.plan
 	program.overrides = plan.overrides[:plan.count]
-	if !checker.load_program(&program, path) || !checker.check_program(&program) || program.error_count > 0 {
+	if !checker.load_program(&program, path) || !checker.check_program(&program) || program_failed(&program) {
 		_, _, _ = report_errors(streams, &program, "")
-		return migration_error(path, "simplify requires a module that passes type checking")
+		return migration_error(path, "typed migration requires a module that passes type checking")
 	}
 	if len(plan.overrides) == 0 {
 		overrides, plan_error := memory.make_slice(checker.Source_Override, int(program.file_count), plan.allocator)
@@ -201,11 +248,9 @@ simplify_pass :: proc(run: ^Migration, path: string, settings: ^Compile_Settings
 }
 
 @(private = "file")
-simplify_root :: proc(run: ^Migration, path: string, streams: Streams) -> bool {
+typed_migration_root :: proc(run: ^Migration, path: string, settings: ^Compile_Settings, streams: Streams) -> bool {
 	mark := memory.arena_mark(run.arena)
 	defer memory.arena_reset(run.arena, mark)
-	settings, ok := settings_make(run.arena, {target = run.options.target}, {}, run.options.modules, {}, streams)
-	if !ok do return false
 	storage, reserved := command_arena_reserve()
 	if !reserved do return migration_error(path, "cannot reserve the migration plan")
 	defer command_arena_release(&storage)
@@ -215,66 +260,100 @@ simplify_root :: proc(run: ^Migration, path: string, streams: Streams) -> bool {
 
 	// A rewrite can expose another eligible expression. Publish only a checked fixed point.
 	for _ in 0..<8 {
-		if !simplify_pass(run, path, &settings, streams) do return false
+		if !typed_migration_pass(run, path, settings, streams) do return false
 		if plan.updated do continue
 
 		for item, index in plan.overrides[:plan.count] {
-			bytes, read_ok := checker.sys_read_file(run.arena, item.path)
-			if !read_ok do return migration_error(item.path, "cannot read source")
-			if transmute(string) bytes != plan.originals[index] do return migration_error(item.path, "source changed during migration")
-		}
-
-		for item in plan.overrides[:plan.count] {
-			if !migration_output(run, item.path, item.source) do return false
+			if !migration_stage(run, item.path, plan.originals[index], item.source) do return false
 		}
 
 		return true
 	}
 
-	return migration_error(path, "simplify did not reach a stable result")
+	return migration_error(path, "typed migration did not reach a stable result")
+}
+
+@(private = "file")
+migration_select_rules :: proc(run: ^Migration, settings: ^Compile_Settings) -> bool {
+	if run.options.enabled do return true
+	selection, ok := memory.arena_allocate_slice(run.arena, checker.Rule, len(settings.rules))
+	if !ok do return migration_error("formula migrate", "cannot allocate selected rules")
+	count := 0
+
+	for rule in settings.rules {
+		for name in run.options.rule {
+			if !strings.ascii_equal_fold(rule.id, name) &&
+			!(name == "simplify" && strings.has_prefix(rule.id, "FM1")) do continue
+			selection[count] = rule
+			selection[count].default_enabled = true
+			count += 1
+			break
+		}
+	}
+
+	for name in run.options.rule {
+		if name == "simplify" do continue
+		matched := false
+
+		for rule in selection[:count] {
+			if !strings.ascii_equal_fold(rule.id, name) do continue
+			matched = true
+			break
+		}
+
+		if !matched do return migration_error(name, "unknown typed migration rule ID")
+	}
+
+	settings.rules = selection[:count]
+	return true
 }
 
 migrate :: proc(options: Migrate_Options, streams: Streams) -> Migrate_Result {
-	if len(options.paths) == 0 || options.check && options.apply {
-		_ = migration_error("formula migrate", "use [--check | --apply] [--rule name] <path...>")
+	if len(options.paths) == 0 || options.check && options.apply || options.enabled && len(options.rule) != 0 {
+		_ = migration_error("formula migrate", "use [--check | --apply] [--enabled | --rule rule ...] <path...>")
 		return {exit_code = 2}
 	}
 	arena, ok := command_arena_reserve()
 	if !ok do return { exit_code = arena_failed(streams) }
 	defer command_arena_release(&arena)
-	run := Migration {arena = &arena, options = options}
-	if len(options.rule) == 0 do run.rules = { arrays = true, fields = true, variants = true }
-	simplify := false
+	run   := Migration {arena = &arena, options = options}
+	typed := options.enabled
 
 	for name in options.rule {
 		switch name {
 		case "arrays": run.rules.arrays = true
 		case "fields": run.rules.fields = true
 		case "variants": run.rules.variants = true
-		case "simplify":
-			if len(options.rule) != 1 {
-				_ = migration_error(name, "run simplify separately after migrating obsolete syntax")
-				return {exit_code = 2}
-			}
-			simplify = true
-		case:
-			_ = migration_error(name, "expected arrays, fields, variants or simplify for --rule")
-			return {exit_code = 2}
+		case: typed = true
 		}
 	}
 
-	if !simplify && (options.target != default_target() || len(options.modules.collection) > 0 || len(options.modules.define) > 0) {
-		_ = migration_error("formula migrate", "target and module options require --rule simplify")
+	if typed && (run.rules.arrays || run.rules.fields || run.rules.variants) {
+		_ = migration_error("formula migrate", "migrate obsolete syntax before selecting typed rules")
 		return {exit_code = 2}
 	}
+	if !typed && (options.target != default_target() || len(options.modules.collection) > 0 || len(options.modules.define) > 0) {
+		_ = migration_error("formula migrate", "target and module options require typed rules")
+		return {exit_code = 2}
+	}
+	if !typed && len(options.rule) == 0 do run.rules = { arrays = true, fields = true, variants = true }
+	settings: Compile_Settings
+	if typed {
+		settings, ok = settings_make(&arena, {target = options.target}, {}, options.modules, {}, streams)
+		if !ok || !migration_select_rules(&run, &settings) do return { exit_code = 2 }
+	}
+	storage, reserved := command_arena_reserve()
+	if !reserved do return { exit_code = arena_failed(streams) }
+	defer command_arena_release(&storage)
+	run.changes.allocator = memory.arena_allocator(&storage)
 	success := true
 
 	for path in options.paths {
-		if simplify {
-			if !simplify_root(&run, path, streams) do success = false
+		if typed {
+			if !typed_migration_root(&run, path, &settings, streams) do success = false
 		} else if !migrate_path(&run, path, 0) do success = false
 	}
 
-	if !success || options.check && run.changed do return { exit_code = 1 }
+	if !success || !migration_publish(&run) || options.check && run.changes.count != 0 do return { exit_code = 1 }
 	return {}
 }
