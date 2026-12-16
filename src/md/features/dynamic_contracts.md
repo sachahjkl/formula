@@ -29,3 +29,11 @@ and lose the outer scope when a second scope starts.
 
 The checks cover Formula procedures with a context. An external entry without a context starts a separate call chain.
 An unannotated operation that blocks outside Formula needs an annotated Formula wrapper.
+
+A nonblocking procedure cannot reach an unresolved callback across a contextless call.
+This includes a contextless procedure that creates a new context before invoking the callback.
+A Formula callback that reaches such a call rejects entry inside a nonblocking scope, before entering the callback body.
+This rejects a missing proof of nonblocking behavior. It does not identify a blocking implementation.
+A static closure adapter checks before forwarding to a contextless procedure with a known blocking effect.
+The check cannot protect foreign dispatch or an opaque value whose conversion hides its contextless signature.
+Compiler failure reporters can invoke the assertion hook even in a nonblocking scope.

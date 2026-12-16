@@ -10,6 +10,7 @@ Effect_Call :: struct {
 	file:     File_Id,
 	node:     u32,
 	previous: u32,
+	unchecked_callback: bool,
 }
 
 Effect_Source :: struct {
@@ -26,7 +27,7 @@ Effect_Node :: struct {
 }
 
 // A procedure literal has its own symbol. An expansion runs in the caller instead.
-effect_calls :: proc(p: ^Program, sources: []Effect_Source, calls: ^collections.Stack(Effect_Call), check_allocation: bool) -> bool {
+effect_calls :: proc(p: ^Program, sources: []Effect_Source, calls: ^collections.Stack(Effect_Call), check_allocation, check_nonblocking: bool) -> bool {
 	pending := collections.stack_make([]Effect_Node {}, context.temp_allocator)
 	defer collections.stack_release(&pending)
 	defaults := collections.map_make(Effect_Default, bool, allocator = context.temp_allocator)
@@ -35,9 +36,16 @@ effect_calls :: proc(p: ^Program, sources: []Effect_Source, calls: ^collections.
 	for caller in u32(1)..<p.symbol_count {
 		symbol := &p.symbols[caller]
 		if symbol.kind != .Proc || !symbol.checked || symbol.removed || symbol.is_foreign || symbol.is_asm || symbol.is_expand || symbol.is_polymorphic || symbol.alias_target != 0 do continue
+		// The compiler's failure reporters call the assertion hook, including when a callback check fails.
+		// Guarding that hook would recursively report the same failure.
+		if p.modules[symbol.module_index].path == "base:prelude" do continue
 		if symbol.decl_node == parser.NO_NODE || u32(symbol.file_index) >= p.file_count do continue
 		body := p.files[symbol.file_index].ast.nodes[symbol.decl_node].c
 		if body == parser.NO_NODE do continue
+		has_context := abi_has_context(p, symbol.abi_id)
+		bindings := Effect_Bindings {}
+		defer memory.free(bindings.locals, context.temp_allocator)
+		checked_bindings := false
 		if collections.map_len(&defaults) != 0 do collections.map_clear(&defaults)
 		if !collections.stack_push(&pending, Effect_Node { file = symbol.file_index, node = body }) do return false
 
@@ -46,28 +54,46 @@ effect_calls :: proc(p: ^Program, sources: []Effect_Source, calls: ^collections.
 			item := pending.items[pending.count]
 			file := &p.files[item.file]
 			node := file.ast.nodes[item.node]
-			if node.kind == .Expr_Proc_Lit || node.kind == .Decl_Proc || node.kind == .Expr_Run || node.kind == .Type_Proc do continue
+			if node.kind == .Expr_Proc_Lit || node.kind == .Decl_Proc || node.kind == .Expr_Run || node.kind == .Type_Proc || node.kind == .Expr_Code || node.kind == .Expr_Bake_Arguments do continue
+			if node.kind == .Stmt_When {
+				taken  := file.node_symbols[item.node]
+				branch := node.b if taken == 1 else node.c
+				if taken != 0 && branch != parser.NO_NODE && !collections.stack_push(&pending, Effect_Node {item.file, branch, item.default_site}) do return false
+				continue
+			}
+			if node.kind == .Stmt_Insert || node.kind == .Stmt_Comptime_For || node.kind == .Expr_Insert {
+				generated := effect_generated_nodes(p, file.node_symbols[item.node])
+				for child := generated.node; child != parser.NO_NODE; child = p.files[generated.file].ast.nodes[child].next {
+					if !collections.stack_push(&pending, Effect_Node {generated.file, child, item.default_site}) do return false
+				}
+				continue
+			}
 			if node.kind == .Expr_Call && int(item.node) < len(file.node_symbols) {
-				target := file.node_symbols[item.node]
-				if target == BUILTIN_SYMBOL_BASE + BUILTIN_TYPEID_OF do continue
+				binding := file.node_symbols[item.node]
+				if binding == BUILTIN_SYMBOL_BASE + BUILTIN_TYPEID_OF do continue
 				if !effect_call_defaults(p, item, &pending, &defaults) do return false
-				if target >= EXPAND_SYMBOL_BASE && target - EXPAND_SYMBOL_BASE < p.expand_instance_count {
-					instance := &p.expand_instances[target - EXPAND_SYMBOL_BASE]
+				resolution := Effect_Target {}
+				if binding >= EXPAND_SYMBOL_BASE && binding - EXPAND_SYMBOL_BASE < p.expand_instance_count {
+					instance := &p.expand_instances[binding - EXPAND_SYMBOL_BASE]
 					if !collections.stack_push(&pending, Effect_Node { instance.body_file, instance.body_node, item.default_site }) do return false
-					target = instance.macro_sym
+					resolution.symbol = instance.macro_sym
+				} else {
+					place := Effect_Place {item.file, item.node}
+					resolution = effect_call_target(p, place, bindings)
+					if resolution.symbol == 0 && resolution.indirect && !checked_bindings {
+						failure: memory.Allocator_Error
+						bindings, failure = effect_bindings(p, caller, context.temp_allocator)
+						if failure != .None do return false
+						checked_bindings = true
+						resolution = effect_call_target(p, place, bindings)
+					}
 				}
-				resolved := target != 0 && target < p.symbol_count && p.symbols[target].kind == .Proc
-				indirect := false
-				if !resolved && check_allocation && int(node.a) < len(file.node_types) {
-					// Casts and intrinsics also use call syntax. Only procedure values need proof.
-					kind    := p.types[file.node_types[node.a]].kind
-					indirect = kind == .Proc || kind == .Closure
-					target   = 0
-				}
-				if resolved || indirect {
+				target := resolution.symbol
+				unchecked := check_nonblocking && target == 0 && resolution.indirect && (resolution.contextless || !has_context)
+				if target != 0 || (resolution.indirect && (check_allocation || check_nonblocking)) {
 					site := item.default_site
 					if site.node == parser.NO_NODE do site = { item.file, item.node }
-					call := Effect_Call {caller, target, site.file, site.node, sources[target].last_call}
+					call := Effect_Call {caller, target, site.file, site.node, sources[target].last_call, unchecked}
 					if !collections.stack_push(calls, call) do return false
 					sources[target].last_call = calls.count
 				}
@@ -90,11 +116,18 @@ effect_calls :: proc(p: ^Program, sources: []Effect_Source, calls: ^collections.
 
 CONTEXT_CONTRACTS :: parser.CONTRACT_BLOCKING | parser.CONTRACT_NONBLOCKING | parser.CONTRACT_ACTIVE | parser.CONTRACT_REQUIRES_ACTIVE
 EFFECT_CONTRACTS :: CONTEXT_CONTRACTS | parser.CONTRACT_NO_ALLOC | parser.CONTRACT_ALLOCATES
+// This internal effect marks a callback that can bypass the runtime entry checks.
+EFFECT_UNCHECKED_CALLBACK :: u32(1 << 31)
+EFFECT_ENTRY_CHECKS :: parser.CONTRACT_BLOCKING | parser.CONTRACT_REQUIRES_ACTIVE | EFFECT_UNCHECKED_CALLBACK
+// A contextual callback needs a guard only if a contextless call interrupts the scope on its path.
+@(private = "file")
+EFFECT_UNRESOLVED_CALLBACK :: u32(1 << 30)
 
 check_effect_contracts :: proc(p: ^Program) {
 	// Importing std:os brings in blocking declarations even without a boundary to check.
 	check_context    := false
 	check_allocation := false
+	check_nonblocking := false
 	previous_errors  := p.error_count
 
 	for sid in u32(1)..<p.symbol_count {
@@ -118,6 +151,7 @@ check_effect_contracts :: proc(p: ^Program) {
 		}
 		if flags & (CONTEXT_CONTRACTS & ~parser.CONTRACT_BLOCKING) != 0 do check_context = true
 		if flags & parser.CONTRACT_NO_ALLOC != 0 do check_allocation = true
+		if flags & parser.CONTRACT_NONBLOCKING != 0 do check_nonblocking = true
 	}
 
 	if (!check_context && !check_allocation) || p.error_count != previous_errors do return
@@ -160,9 +194,20 @@ check_effect_contracts :: proc(p: ^Program) {
 
 	calls := collections.stack_make([]Effect_Call {}, context.temp_allocator)
 	defer collections.stack_release(&calls)
-	if !effect_calls(p, sources, &calls, check_allocation) {
+	if !effect_calls(p, sources, &calls, check_allocation, check_nonblocking) {
 		p.table_full = true
 		return
+	}
+	for call in calls.items[:calls.count] {
+		if !check_nonblocking || call.callee != 0 do continue
+		flags := EFFECT_UNRESOLVED_CALLBACK
+		if call.unchecked_callback do flags |= EFFECT_UNCHECKED_CALLBACK
+		if flags & ~effects[call.caller] == 0 do continue
+		effects[call.caller] |= flags
+		if !collections.stack_push(&queue, call.caller) {
+			p.table_full = true
+			return
+		}
 	}
 
 	// The reverse edges visit a recursive group at most once per new effect.
@@ -171,8 +216,11 @@ check_effect_contracts :: proc(p: ^Program) {
 
 		for link := sources[sid].last_call; link != 0; link = calls.items[link - 1].previous {
 			caller := calls.items[link - 1].caller
-			added  := effects[sid] & (parser.CONTRACT_BLOCKING | parser.CONTRACT_REQUIRES_ACTIVE | parser.CONTRACT_ALLOCATES) & ~effects[caller]
+			added  := effects[sid] & (EFFECT_ENTRY_CHECKS | EFFECT_UNRESOLVED_CALLBACK | parser.CONTRACT_ALLOCATES) & ~effects[caller]
 			if effects[caller] & parser.CONTRACT_ACTIVE != 0 do added &= ~parser.CONTRACT_REQUIRES_ACTIVE
+			if added & EFFECT_UNRESOLVED_CALLBACK != 0 && !abi_has_context(p, p.symbols[caller].abi_id) {
+				added |= EFFECT_UNCHECKED_CALLBACK & ~effects[caller]
+			}
 			if added == 0 do continue
 			effects[caller] |= added
 			if added & parser.CONTRACT_BLOCKING != 0 do sources[caller].blocking = sources[sid].blocking
@@ -186,7 +234,7 @@ check_effect_contracts :: proc(p: ^Program) {
 	}
 
 	for index in u32(0)..<queue.count {
-		if effects[queue.items[index]] & CONTEXT_CONTRACTS == 0 do continue
+		if effects[queue.items[index]] & (CONTEXT_CONTRACTS | EFFECT_UNCHECKED_CALLBACK) == 0 do continue
 		symbol := &p.symbols[queue.items[index]]
 		if symbol.uses_context || !abi_has_context(p, symbol.abi_id) do continue
 		p.has_context_use   = true
@@ -211,6 +259,8 @@ check_effect_contracts :: proc(p: ^Program) {
 		}
 		if flags & parser.CONTRACT_NONBLOCKING != 0 && source.blocking != 0 {
 			contract_error(p, call.file, call.node, "the nonblocking procedure cannot make a blocking call", source.blocking, "E5416")
+		} else if flags & parser.CONTRACT_NONBLOCKING != 0 && (call.unchecked_callback || effects[call.callee] & EFFECT_UNCHECKED_CALLBACK != 0) {
+			program_error(p, call.file, error_place_node(call.node), "the nonblocking procedure reaches an unresolved callback across a contextless call", "E5418")
 		}
 		root := call.caller == entry || caller.is_test || caller.is_init || caller.is_export || flags & parser.CONTRACT_NONBLOCKING != 0
 		if root && flags & parser.CONTRACT_ACTIVE == 0 && source.requires_active != 0 {

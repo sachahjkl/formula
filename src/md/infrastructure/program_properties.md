@@ -91,12 +91,19 @@ Allocation through an unknown target stays conservative for `#no_alloc`. Symbol 
 | Expansion | Emitted calls belong to the enclosing execution, not a second invocation of the template |
 | Deferred call | Enclosing body to cleanup, including error-only cleanup as a possible path |
 | Closure literal | Creation evaluates captures; its body belongs to the closure target |
-| Indirect call | A proven single target or an explicit unknown site; never silently omit it |
+| Indirect call | Read a checked constant, literal, or unmodified local copy. Keep the call signature for defaults and arguments. |
 | Skipped body, runtime hook or unclassified foreign operation | Record the gap at the use unless a trusted summary applies |
 | Compile-time-only expression or rejected speculative branch | No runtime edge |
 | Bound service | Caller to selected provider; record the original operation as explanatory metadata |
 
 Start with the existing walk as evidence for **positive source paths**. It does not cover this entire table.
+The checker exposes the resolved effect target separately from the binding used for lowering.
+Resolve local copies only while their initializers and uses prove one target for the entire body.
+A write, borrowed storage, or a reference capture invalidates that proof. Stop at unsupported expressions and analysis limits.
+Follow the selected body of a baked procedure. For a known closure adapter, follow the procedure it wraps.
+An unresolved call without a context ABI cannot use the callback entry check.
+Reject that path at a nonblocking boundary. Guard context-bearing wrappers that can enter it through dynamic dispatch.
+Keep this reason distinct from declared blocking. The analysis does not classify unannotated host behavior or prove a negative property.
 For a new strict effect, audit each row against lowering, including generated calls and trap handlers, before reporting absence.
 Mark filesystem primitives by declaration, never by module path. Parse new flags in `library/lang/parser/parser.fm`
 alongside `attribute_contracts`; validate conflicts in `contracts.fm`. Do not widen whole-program records to support one flag.

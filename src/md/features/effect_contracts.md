@@ -28,3 +28,7 @@ An unresolved procedure or closure call has no proof of allocation freedom.
 Treat it as a call to one unknown allocating target. A resolved constant
 instead uses its actual procedure. Neither allocation flag needs a context
 or a runtime check.
+
+The same walk follows a checked procedure constant through local copies and closure adapters.
+Only unresolved calls that can lose the current nonblocking scope need an extra dynamic guard.
+See [dynamic callback contracts](dynamic_contracts.md) for the boundary and its limits.
