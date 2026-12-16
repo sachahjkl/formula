@@ -239,6 +239,9 @@ Only a candidate postfix ternary needs a scan for a newline.
   Compaction writes one byte per live value and block. Count those marks with `std:simd.count_byte` before allocating the maps. A dense function needs neither map.
   Move the live values while assigning their IDs. Remap operands in the same order once both maps are complete.
 - **One table of operations**: `IR_OP_INFOS` gives the field kinds and the flags of each operation (effect, result, terminator, call), and `ir_op_info` reads it.
+  The dead-code walk starts with zero marks. Retained leaves already have that mark. Only roots with inputs need a queue entry.
+  An instruction without a value input cannot expose a slot address. Skip it before classifying escapes.
+  Alias analysis visits value inputs directly. Exclude memory bases, but keep indexes, stored values, lengths and variable argument lists.
 - **One analysis of the control flow**: `ir_cfg_compute` (`ir/cfg.fm`) gives the reverse postorder, the dominators by the algorithm of Cooper, Harvey and Kennedy, and the natural loops with their depths. The passes and the allocator share it.
   The depth-first walk records when a block has no successor left. It can then finish that block without reading its terminator again.
   When every block is reachable, the reverse postorder assigns every block index. Only a function with unreachable blocks needs the missing-index sentinel.
