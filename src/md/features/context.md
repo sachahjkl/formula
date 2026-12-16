@@ -173,9 +173,20 @@ The provider can access scalar fields of its state. It cannot take their address
 forward the state pointer or derive a borrowed view from the state. The checker inspects call
 arguments as well as assignments. A direct helper that receives only values can run unchanged
 when its checked call path does not reach a selected operation. The built-in `len` is a leaf.
+A copied string can still refer to bytes outside the record. The borrow check protects
+the storage of the state record.
 
-Reject indirect calls and unsupported paths when a scope is active. Reject references
-to bound operations or helpers that require their state as procedure values.
+Follow resolved calls before deciding whether their signatures need specialization.
+Keep ordinary arguments and defaults on the original call interface. A specialized
+body reports its original procedure name in source places, including caller locations.
+An omitted default can call other procedures. Inspect it without changing its shared
+expression, and reject it if it needs the selected state.
+Use checked target evidence for procedure values. When the target is unknown, check
+the compatible concrete procedures in the loaded program. Reject the call if any
+candidate can use a selected operation. This assumes a procedure value uses its
+declared callback signature, including when it comes from untyped storage.
+Reject unsupported paths that require selected state. Reject references to bound
+operations or helpers that require their state as procedure values.
 Procedure values use the public ABI. They have no slot for borrowed state and can leave the block.
 For example, passing a bound `std:trace.cycle_clock` to `trace_make` would store the
 ordinary clock and read it later, outside the binding.

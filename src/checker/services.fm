@@ -34,9 +34,12 @@ Service_Instance :: struct {
 
 Service_Use :: struct {
 	target: ^Service_Instance,
+	signature: Type_Id,
+	file: File_Id,
 	token: u32,
 	dispatch: int, // One plus the slot for the provider's explicit state parameter.
 	value: bool,
+	rewriteable: bool,
 	next: ^Service_Use,
 }
 
@@ -45,12 +48,31 @@ Service_Check :: struct {
 	allocator: Allocator,
 	instances, pending: ^Service_Instance,
 	resolved_bindings, visit: u32,
+	callbacks: ^Service_Callback,
+	interfaces: ^Service_Interface,
+}
+
+Service_Interface :: struct {
+	operation, target: u32,
+	signature: Type_Id,
+	next: ^Service_Interface,
+}
+
+Service_Callback :: struct {
+	caller: ^Service_Instance,
+	use: Service_Use,
+	bindings: []Service_Binding,
+	examined: u32,
+	next: ^Service_Callback,
 }
 
 Service_Frame :: struct {
 	node, block, parent: u32,
+	file: File_Id,
+	default_site: Effect_Place,
 	bindings: []Service_Binding,
 	blocked_borrow: bool,
+	shared, single: bool,
 }
 check_service_binding :: proc(bc: ^Body_Checker, node: u32) {
 	p := bc.program
@@ -132,6 +154,15 @@ service_signature :: proc(p: ^Program, symbol: u32) -> bool {
 	}
 
 	return true
+}
+
+service_cloneable :: proc(p: ^Program, symbol: u32) -> bool {
+	s := &p.symbols[symbol]
+	return !s.is_asm && !s.is_export && !s.is_init && !s.is_test && !s.is_pure &&
+	       s.comptime_arg_mask == 0 && s.kind_data.procedure.nested_scope == nil &&
+	       s.kind_data.procedure.closure_info_id == 0 &&
+	       (s.calling_convention == .Formula || s.calling_convention == .Contextless) &&
+	       p.files[s.file_index].origin_file == s.file_index
 }
 
 service_matches :: proc(p: ^Program, operation, provider: u32, pointer: Type_Id) -> bool {
@@ -258,13 +289,56 @@ service_state_argument :: proc(p: ^Program, caller, token, head: u32, binding: S
 	return service_argument(p, file, argument, f.node_symbols[address], f.node_types[address])
 }
 
-service_retarget :: proc(p: ^Program, caller, node: u32, use: Service_Use, bindings: []Service_Binding, original: ^Service_Instance) {
+// A provider's parameter names are private to its body. The caller still names
+// the public operation's parameters.
+service_call_interface :: proc(check: ^Service_Check, operation, target: u32) -> Type_Id {
+	p := check.program
+	actual := p.types[p.symbols[target].type_id]
+	expected := p.types[p.symbols[operation].type_id]
+	hidden := actual.field_count - expected.field_count
+	different := false
+	for index in u32(0)..<expected.field_count {
+		different ||= p.fields[actual.first_field + hidden + index].name != p.fields[expected.first_field + index].name
+	}
+	if !different do return p.symbols[target].type_id
+	for entry := check.interfaces; entry != nil; entry = entry.next {
+		if entry.operation == operation && entry.target == target do return entry.signature
+	}
+
+	fields := field_add(p, actual.field_count)
+	signature := type_add(p)
+	entries, failure := memory.make_slice(Service_Interface, 1, check.allocator)
+	if p.table_full || failure != .None {
+		p.table_full = true
+		return TYPE_INVALID
+	}
+	for index in u32(0)..<actual.field_count do p.fields[fields + index] = p.fields[actual.first_field + index]
+	for index in u32(0)..<expected.field_count do p.fields[fields + hidden + index].name = p.fields[expected.first_field + index].name
+	actual.first_field = fields
+	actual.is_canonical_proc = false
+	p.types[signature] = actual
+	entries[0] = {.operation, .target, .signature, next = check.interfaces}
+	check.interfaces = &entries[0]
+	return signature
+}
+
+service_retarget :: proc(check: ^Service_Check, caller, node: u32, use: Service_Use, bindings: []Service_Binding, original: ^Service_Instance) {
+	if !use.rewriteable || (use.target.selected == use.target.original && use.dispatch == 0) do return
+	p := check.program
 	target := use.target.selected
 	file := p.symbols[caller].file_index
 	f := &p.files[file]
-	if f.node_symbols[node] == target && use.dispatch == 0 do return
 	call := f.ast.nodes[node]
 	head := call.b
+	signature := p.symbols[target].type_id
+	if use.dispatch != 0 {
+		for argument := head; argument != parser.NO_NODE; argument = f.ast.nodes[argument].next {
+			if f.ast.nodes[argument].kind != .Field_Init do continue
+			signature = service_call_interface(check, f.node_symbols[node], target)
+			if p.table_full do return
+			break
+		}
+	}
 	incoming_slot := 0
 	if !original.is_root {
 		for needed in original.required {
@@ -295,7 +369,7 @@ service_retarget :: proc(p: ^Program, caller, node: u32, use: Service_Use, bindi
 	f.ast.nodes[node].b    = head
 	f.node_symbols[node]   = target
 	f.node_symbols[call.a] = target
-	f.node_types[call.a]   = p.symbols[target].type_id
+	f.node_types[call.a]   = signature
 
 	for i in u32(0)..<p.context_call_count {
 		edge := &p.context_calls[i]
@@ -307,6 +381,7 @@ service_clone :: proc(p: ^Program, instance: ^Service_Instance) -> u32 {
 	source := p.symbols[instance.original]
 	file, declaration, ok := clone_subtree_for_expand(p, source.file_index, source.decl_node, source.file_index, p.files[source.file_index].ast.nodes[source.decl_node].token)
 	if !ok do return 0
+	p.files[file].service_original = instance.original
 	signature := p.types[source.type_id]
 	first := signature.first_field
 	extra := u32(0)
@@ -344,8 +419,10 @@ service_clone :: proc(p: ^Program, instance: ^Service_Instance) -> u32 {
 	p.symbols[symbol] = Symbol_Info {
 		kind = .Proc, name = strings.to_string(&name), module_index = source.module_index,
 		file_index = file, decl_node = declaration, type_id = kind,
+		span_start = source.span_start, span_end = source.span_end,
 		calling_convention = source.calling_convention, abi_id = source.abi_id,
-		is_private_file = source.is_private_file,
+		is_private = source.is_private, is_private_file = source.is_private_file,
+		is_cold = source.is_cold, require_results = source.require_results,
 	}
 	check_single_proc_body(p, symbol)
 	return symbol
@@ -382,39 +459,42 @@ service_instance :: proc(check: ^Service_Check, original: u32, bindings: []Servi
 	return entry
 }
 
-service_call :: proc(check: ^Service_Check, caller, node: u32, bindings: []Service_Binding) -> Service_Use {
+service_named_callee :: proc(f: ^Source_File, node: u32) -> bool {
+	callee := f.ast.nodes[node]
+	return callee.kind == .Expr_Ident ||
+	       (callee.kind == .Expr_Selector && callee.a != parser.NO_NODE && f.node_types[callee.a] == TYPE_INVALID)
+}
+
+service_call :: proc(check: ^Service_Check, file: File_Id, node: u32, bindings: []Service_Binding, locals: Effect_Bindings) -> Service_Use {
 	p := check.program
-	file := p.symbols[caller].file_index
 	f := &p.files[file]
 	call := f.ast.nodes[node]
 	original := f.node_symbols[node]
-	if original == BUILTIN_SYMBOL_BASE + BUILTIN_ASSERT || original == BUILTIN_SYMBOL_BASE + BUILTIN_LEN || node_sym_is_type(original) do return {}
-	callee := f.ast.nodes[call.a]
-	if !service_signature(p, original) || f.node_symbols[call.a] != original ||
-	(callee.kind != .Expr_Ident && !(callee.kind == .Expr_Selector && callee.a != parser.NO_NODE && f.node_types[callee.a] == TYPE_INVALID)) {
-		program_error(p, file, call.token, "a service binding requires a direct Formula call with a fixed signature", "E5608")
+	if original >= BUILTIN_SYMBOL_BASE && original < PATTERN_TAG_SYMBOL_BASE || node_sym_is_type(original) do return {}
+	if original >= EXPAND_SYMBOL_BASE && original - EXPAND_SYMBOL_BASE < p.expand_instance_count do return {}
+	resolution := effect_call_target(p, {file, node}, locals)
+	if resolution.symbol == 0 {
+		if resolution.indirect do return {signature = type_unwrap_distinct(p, f.node_types[call.a]), .file, token = call.token}
 		return {}
 	}
-	for argument := call.b; argument != parser.NO_NODE; argument = f.ast.nodes[argument].next {
-		if f.ast.nodes[argument].kind == .Field_Init {
-			program_error(p, file, call.token, "the service scope needs positional arguments", "E5613")
-			return {}
-		}
-	}
+	original = resolution.symbol
+	s := &p.symbols[original]
+	if s.is_foreign || s.is_asm do return {}
+	direct := !resolution.indirect && f.node_types[call.a] == s.type_id && service_named_callee(f, call.a)
 	for binding, index in bindings {
 		if binding.service != p.symbols[original].module_index do continue
 		for operation in binding.operations {
 			if operation.original != original do continue
-			return {target = service_instance(check, operation.provider, bindings), token = call.token, dispatch = index + 1}
+			return {target = service_instance(check, operation.provider, bindings), .file, token = call.token, dispatch = index + 1, rewriteable = direct}
 		}
 		break
 	}
-	return {target = service_instance(check, original, bindings), token = call.token}
+	return {target = service_instance(check, original, bindings), .file, token = call.token, rewriteable = direct}
 }
 service_value_use :: proc(check: ^Service_Check, file: File_Id, node: u32, bindings: []Service_Binding) -> Service_Use {
 	p := check.program
 	f := &p.files[file]
-	reference := f.node_symbols[node]
+	reference := effect_reference_symbol(p, f.node_symbols[node])
 	kind := f.node_types[node]
 	if kind == TYPE_INVALID || p.types[kind].kind != .Proc || reference == 0 || reference >= p.symbol_count || p.symbols[reference].kind != .Proc do return {}
 	for binding in bindings {
@@ -424,20 +504,28 @@ service_value_use :: proc(check: ^Service_Check, file: File_Id, node: u32, bindi
 			return {}
 		}
 	}
-	if !service_signature(p, reference) {
-		program_error_named(p, file, f.ast.nodes[node].token, "the service scope cannot verify the procedure value ", p.symbols[reference].name, "", "E5608")
-		return {}
-	}
-	return {target = service_instance(check, reference, bindings), token = f.ast.nodes[node].token, value = true}
+	if p.symbols[reference].is_foreign || p.symbols[reference].is_asm do return {}
+	return {target = service_instance(check, reference, bindings), .file, token = f.ast.nodes[node].token, value = true}
 }
 
 service_walk :: proc(check: ^Service_Check, caller, first: u32, bindings: []Service_Binding, instance: ^Service_Instance, borrow: u32, rewrite: bool) -> bool {
 	p := check.program
-	file := p.symbols[caller].file_index
-	f := &p.files[file]
 	stack := collections.array_make(Service_Frame, allocator = check.allocator)
 	defer collections.array_destroy(&stack)
-	frame := Service_Frame {node = first, .bindings}
+	defaults := collections.stack_make([]Effect_Node {}, check.allocator)
+	defer collections.stack_release(&defaults)
+	seen := collections.map_make(Effect_Default, bool, allocator = check.allocator)
+	defer collections.map_destroy(&seen)
+	frame := Service_Frame {node = first, file = p.symbols[caller].file_index, .bindings}
+	locals: Effect_Bindings
+	if instance != nil {
+		failure: memory.Allocator_Error
+		locals, failure = effect_bindings(p, caller, check.allocator)
+		if failure != .None {
+			p.table_full = true
+			return false
+		}
+	}
 	for {
 		for frame.node == parser.NO_NODE {
 			previous, found := collections.array_pop(&stack)
@@ -445,15 +533,18 @@ service_walk :: proc(check: ^Service_Check, caller, first: u32, bindings: []Serv
 			frame = previous
 		}
 		if p.error_count != 0 || p.table_full do return false
+		file := frame.file
+		f := &p.files[file]
 		node := frame.node
 		n := f.ast.nodes[node]
-		frame.node = n.next
+		frame.node = parser.NO_NODE if frame.single else n.next
 		active := len(frame.bindings) != 0
 		mask := parser.node_child_mask(n.kind)
 		child_block := parser.NO_NODE
 		borrow_mask := u8(0)
 		b := n.b
 		use: Service_Use
+		parent_frame := frame
 		#partial switch n.kind {
 		case .Stmt_Provide:
 			if borrow != 0 || instance == nil || !instance.is_root || frame.block == parser.NO_NODE {
@@ -471,8 +562,23 @@ service_walk :: proc(check: ^Service_Check, caller, first: u32, bindings: []Serv
 			mask = parser.AST_CHILD_B
 		case .Expr_Call:
 			if active {
-				use = service_call(check, caller, node, frame.bindings)
-				mask = parser.AST_CHILD_B
+				if f.node_symbols[node] == BUILTIN_SYMBOL_BASE + BUILTIN_TYPEID_OF do continue
+				use = service_call(check, file, node, frame.bindings, locals)
+				if !rewrite {
+					if !effect_call_defaults(p, Effect_Node {file, node, frame.default_site}, &defaults, &seen) {
+						p.table_full = true
+						return false
+					}
+					binding := f.node_symbols[node]
+					if binding >= EXPAND_SYMBOL_BASE && binding - EXPAND_SYMBOL_BASE < p.expand_instance_count {
+						expanded := &p.expand_instances[binding - EXPAND_SYMBOL_BASE]
+						if !collections.stack_push(&defaults, Effect_Node {expanded.body_file, expanded.body_node, frame.default_site}) {
+							p.table_full = true
+							return false
+						}
+					}
+				}
+				if node_sym_is_type(f.node_symbols[node]) || service_named_callee(f, n.a) do mask = parser.AST_CHILD_B
 			}
 		case .Expr_Ident:
 			if borrow != 0 && f.node_symbols[node] == borrow {
@@ -500,7 +606,19 @@ service_walk :: proc(check: ^Service_Check, caller, first: u32, bindings: []Serv
 			if n.flags & (parser.NODE_FLAG_BY_REF | parser.NODE_FLAG_PATTERN_SWITCH) != 0 do borrow_mask = parser.AST_CHILD_A
 		case .Stmt_For_In, .Stmt_For_Zip, .Expr_Find:
 			borrow_mask = parser.AST_CHILD_B
-		case .Expr_Proc_Lit, .Expr_Run, .Expr_Insert, .Stmt_Insert, .Stmt_Comptime_For, .Expr_Bake_Arguments, .Expr_Code:
+		case .Expr_Insert, .Stmt_Insert, .Stmt_Comptime_For:
+			if borrow != 0 do return false
+			if active && !rewrite {
+				generated := effect_generated_nodes(p, f.node_symbols[node])
+				for child := generated.node; child != parser.NO_NODE; child = p.files[generated.file].ast.nodes[child].next {
+					if !collections.stack_push(&defaults, Effect_Node {generated.file, child, frame.default_site}) {
+						p.table_full = true
+						return false
+					}
+				}
+			}
+			mask = 0
+		case .Expr_Proc_Lit, .Expr_Run, .Expr_Bake_Arguments, .Expr_Code:
 			if borrow != 0 do return false
 			if active do program_error(p, file, n.token, "the service scope accepts only synchronous runtime calls", "E5612")
 			continue
@@ -511,9 +629,19 @@ service_walk :: proc(check: ^Service_Check, caller, first: u32, bindings: []Serv
 			return false
 		}
 
+		if use.signature != TYPE_INVALID && !rewrite {
+			callbacks, failure := memory.make_slice(Service_Callback, 1, check.allocator)
+			if failure != .None {
+				p.table_full = true
+				return false
+			}
+			callbacks[0] = {caller = instance, .use, bindings = frame.bindings, examined = 1, next = check.callbacks}
+			check.callbacks = &callbacks[0]
+		}
 		if use.target != nil {
+			use.rewriteable &&= !frame.shared
 			if rewrite {
-				if !use.value do service_retarget(p, caller, node, use, frame.bindings, instance)
+				if !use.value do service_retarget(check, caller, node, use, frame.bindings, instance)
 			} else {
 				uses, failure := memory.make_slice(Service_Use, 1, check.allocator)
 				if failure != .None {
@@ -537,9 +665,52 @@ service_walk :: proc(check: ^Service_Check, caller, first: u32, bindings: []Serv
 				p.table_full = true
 				return false
 			}
-			frame = {node = child, block = child_block, parent = node, bindings = frame.bindings, blocked_borrow = block_borrow || borrow_mask & bit != 0}
+			frame = {node = child, block = child_block, parent = node, .file, default_site = parent_frame.default_site, bindings = parent_frame.bindings, blocked_borrow = block_borrow || borrow_mask & bit != 0, shared = parent_frame.shared}
+		}
+		for defaults.count != 0 {
+			defaults.count -= 1
+			item := defaults.items[defaults.count]
+			if frame.node != parser.NO_NODE && collections.array_append(&stack, frame) != .None {
+				p.table_full = true
+				return false
+			}
+			frame = {node = item.node, parent = parser.NO_NODE, file = item.file, default_site = item.default_site, bindings = parent_frame.bindings, shared = true, single = true}
 		}
 	}
+}
+
+// An unresolved call keeps its existing ABI. Consider every declared target
+// that fits it, including one passed from outside the lexical block.
+service_callback_edges :: proc(check: ^Service_Check) -> bool {
+	p := check.program
+	for callback := check.callbacks; callback != nil; callback = callback.next {
+		for callback.examined < p.symbol_count {
+			target := callback.examined
+			callback.examined += 1
+			s := &p.symbols[target]
+			if s.kind != .Proc || s.is_polymorphic || s.is_expand || s.is_foreign || s.is_asm || s.removed ||
+			s.alias_target != 0 || !type_id_valid(p, s.type_id) ||
+			!types_assignable(p, callback.use.signature, s.type_id) do continue
+			for binding in callback.bindings {
+				for operation in binding.operations {
+					if operation.original != target do continue
+					program_error_named(p, callback.use.file, callback.use.token, "the indirect call can reach the bound operation ", s.name, "", "E5608")
+					return false
+				}
+			}
+			uses, failure := memory.make_slice(Service_Use, 1, check.allocator)
+			if failure != .None {
+				p.table_full = true
+				return false
+			}
+			uses[0] = callback.use
+			uses[0].target = service_instance(check, target, callback.bindings)
+			if uses[0].target == nil do return false
+			uses[0].next = callback.caller.uses
+			callback.caller.uses = &uses[0]
+		}
+	}
+	return true
 }
 
 // A marked dispatch edge must not belong to a cycle. Helper-only cycles are
@@ -557,7 +728,7 @@ service_dispatch_cycles :: proc(check: ^Service_Check) -> bool {
 			for {
 				if target == entry {
 					operation := p.symbols[dispatch.target.original].name
-					program_error_named(p, p.symbols[entry.original].file_index, dispatch.token, "the provider operation ", operation, " is part of a recursive service dispatch", "E5609")
+					program_error_named(p, dispatch.file, dispatch.token, "the provider operation ", operation, " is part of a recursive service dispatch", "E5609")
 					return false
 				}
 				if target.visited != check.visit {
@@ -602,14 +773,18 @@ check_services :: proc(p: ^Program) {
 		}
 	}
 
-	for check.pending != nil {
-		entry := check.pending
-		check.pending = entry.pending
-		if entry.is_root do continue
-		check_single_proc_body(p, entry.original)
-		if p.error_count != 0 || p.table_full do return
-		s := &p.symbols[entry.original]
-		if !service_walk(&check, entry.original, p.files[s.file_index].ast.nodes[s.decl_node].c, entry.incoming, entry, 0, false) do return
+	for {
+		for check.pending != nil {
+			entry := check.pending
+			check.pending = entry.pending
+			if entry.is_root do continue
+			check_single_proc_body(p, entry.original)
+			if p.error_count != 0 || p.table_full do return
+			s := &p.symbols[entry.original]
+			if !service_walk(&check, entry.original, p.files[s.file_index].ast.nodes[s.decl_node].c, entry.incoming, entry, 0, false) do return
+		}
+		if !service_callback_edges(&check) do return
+		if check.pending == nil do break
 	}
 	if !service_dispatch_cycles(&check) do return
 
@@ -630,10 +805,16 @@ check_services :: proc(p: ^Program) {
 	}
 	for entry := check.instances; entry != nil; entry = entry.next {
 		for use := entry.uses; use != nil; use = use.next {
+			needs_state := use.dispatch != 0
+			for needed in use.target.required do needs_state ||= needed
+			if needs_state && !use.value && !use.rewriteable {
+				program_error_named(p, use.file, use.token, "the service-dependent call to ", p.symbols[use.target.original].name, " needs a direct call with its declared signature", "E5608")
+				return
+			}
 			if !use.value do continue
 			for needed in use.target.required {
 				if !needed do continue
-				program_error_named(p, p.symbols[entry.original].file_index, use.token, "the service-dependent procedure ", p.symbols[use.target.original].name, " cannot be used as a procedure value", "E5608")
+				program_error_named(p, use.file, use.token, "the service-dependent procedure ", p.symbols[use.target.original].name, " cannot be used as a procedure value", "E5608")
 				return
 			}
 		}
@@ -644,6 +825,11 @@ check_services :: proc(p: ^Program) {
 		has_state := false
 		for needed in entry.required do has_state ||= needed
 		if !has_state do continue
+		if !service_cloneable(p, entry.original) {
+			s := &p.symbols[entry.original]
+			program_error_named(p, s.file_index, p.files[s.file_index].ast.nodes[s.decl_node].token, "the service-dependent procedure ", s.name, " cannot be specialized", "E5608")
+			return
+		}
 		shared := false
 		for other := check.instances; other != entry; other = other.next {
 			if other.original != entry.original || !service_same_selection(entry.incoming, other.incoming, entry.required, other.required) do continue

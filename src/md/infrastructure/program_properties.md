@@ -335,18 +335,21 @@ through an unmarked procedure. Calling the marked rename from its own provider c
 The current compiler requires both operations in the provider and checks scalar state access.
 The trial's probes also read the file and call testing procedures. Those calls need the same dispatch rules.
 
-The current pass can keep an ordinary direct helper when its checked body needs no selected operation.
-It still rejects an unsupported call before proving that the call is unrelated. The first obstacle on this path is
-the default caller location on `save_user`. The path also uses named arguments, generic formatting, contextless and
-foreign calls, including the POSIX operations that must still execute.
-The next experiment must follow caller defaults and selected generic bodies, and preserve proven independent calls.
-An unresolved callback can still reach a marked operation. Require evidence before treating it as independent.
+The static Trame trial binds two single-operation modules. The sync-failure test keeps the real rename.
+Both failure providers read the real file to check the order of the operations.
+The compiler follows checked calls through defaults, expansion bodies and concrete generic instances.
+It preserves the original named arguments and defaults when it adds state parameters.
+An unresolved callback can still reach a marked operation. Check compatible Formula targets before keeping the call unchanged.
 
-The static Trame trial instead binds two single-operation modules, so the sync test can keep the default rename.
-Its minimal reproduction calls `observe(path)` and assigns the result to a state field. The checked call
-receives no state address, and `len` cannot dispatch to a marked operation. The reproduction checks and runs.
-Checking the entire `src/config` module still reports E5608 at the bound `save_user` call in
-`save_user_linux_test.fm:38`, before it reaches any disk operation.
+The Linux debug test image of `src/config` passes all 53 tests, including the two failure paths.
+Its service pass visits 1,002 provisional pairs, including the test root. It checks 66 unresolved call sites across 15 callback signatures.
+The compiler emits 11 specialized procedures. Five have two extra parameters, and six have one extra parameter.
+`save_user` keeps its ordinary three-parameter signature. Its two instances take four and five parameters.
+No allocator, formatter or POSIX import receives a specialized signature.
+
+A generic body that itself needs state still cannot be cloned. A shared default or expansion that reaches
+the selection is rejected because it has no private copy to rewrite.
+Candidate matching assumes a valid typed callback target. It does not model arbitrary addresses from foreign code.
 
 ## 5. Test reuse: explain eligibility without suppressing a run
 
