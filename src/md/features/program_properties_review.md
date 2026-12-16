@@ -205,7 +205,7 @@ Each build matched its reference binary. The host was 91% idle at the start. Thi
 
 The branch took 3.2 ms less on unchanged inputs in this run. Its own self-build missed the 237.50 ms limit by 33.70 ms.
 None of the 80 builds in any row reached the floor. The fastest branch self-build took 245 ms.
-Keep the release gate open. Do not infer the cost of the new language features from the difference between the two self-builds.
+This revision missed the gate. Do not infer the cost of the new language features from the difference between the two self-builds.
 
 ### Waiting between compiler phases
 
@@ -226,6 +226,27 @@ Do not add the differences. Some work overlaps, and CPU time is not elapsed time
 - **Static ELF.** Reserving space before the image removed a 7.7 MiB copy.
   The writer took 4.55 then 0.60 ms of main-thread CPU time in seven pairs.
   The median elapsed time from the last procedure to the end of generation changed from 20.0 to 19.6 ms in nine separate pairs.
+
+### Release gate after scheduling changes
+
+The 43 test steps passed at `de600be0`. The two commits through `ee89715a` changed only the intent.
+The first 80 triples under concurrent load gave 274.55 ms for the branch self-build. Only 16 met the limit.
+Repeat the full protocol on a quieter host instead of selecting individual fast runs.
+
+On 2026-12-16 on workhorse, the next series started after 15 seconds with at least 88% CPU idle.
+It recorded host CPU counters and process times throughout. Across groups of ten triples, median background load ranged from 1.33 to 1.43 CPU cores.
+The release builds used 16 threads, `--cache never`, 120 warm-up builds and 80 alternating triples.
+Every output matched its reference with `cmp`. Only the separate `measure` command supplied the line counts.
+
+| Compiler | Sources | Lines | Median, ms | Last 24, ms | At floor or faster | Lines/s |
+|---|---|---:|---:|---:|---:|---:|
+| `c4d9ae80` | `c4d9ae80` | 232,120 | 238.80 | 239.60 | 11/80 | 972,027 |
+| `de600be0` | `c4d9ae80` | 232,120 | 220.50 | 222.45 | 76/80 | 1,052,698 |
+| `de600be0` | `de600be0` | 237,672 | 230.95 | 232.35 | 67/80 | 1,029,106 |
+
+The self-build passed the [speed gate](../infrastructure/speed_budget.md) by 6.722 ms at the median.
+On unchanged inputs, the candidate won 77 of 80 pairs. The median paired saving was 19.70 ms.
+The difference between the two medians was 18.30 ms. The two statistics answer different questions.
 
 ## Decisions after the trials
 
