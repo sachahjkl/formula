@@ -548,3 +548,16 @@ The one-minute load average ranged from 28.06 to 59.36 on 16 hardware threads.
 
 The candidate won 32 of 80 common-input pairs. The median paired difference was 36 ms slower.
 The self-build reached 225,759 lines/s. No sample reached the floor. This run establishes no elapsed-time gain.
+
+#### Repeat after the other suite finished
+
+The same 80 triples ran with a one-minute load average between 9.49 and 12.77.
+On the common sources, the reference took 268.95 ms and the candidate took 268.30 ms at the median.
+The candidate won 51 pairs. The median paired saving was 3.90 ms.
+Four alternating single-worker builds pinned to CPU 4 reduced median user instructions from 10,355,462,939 to 10,279,001,899 (0.74%).
+Median cycles increased from 5.683 to 5.699 billion.
+
+On its own 243,052 lines, `e066dba5` took 267.25 ms (909,456 lines/s). Four of 80 builds reached the floor.
+A separate check combined that revision with `1893ef8e` and `52b12a5d` (tree `1e666bc6`).
+Discard eight warm-ups. The 24 self-builds of 244,222 lines took 259.35 ms at the median (941,670 lines/s).
+Six reached the floor. Every image matched its reference. The throughput target remains open.
