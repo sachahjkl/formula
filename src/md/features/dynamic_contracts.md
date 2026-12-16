@@ -39,9 +39,14 @@ preserves the scope, so that procedure can perform the check at the boundary.
 Static checking still follows the entire path from a declared nonblocking root.
 This rejects a missing proof of nonblocking behavior. It does not identify a blocking implementation.
 A static closure adapter checks before forwarding to a contextless procedure that blocks or reaches an unresolved callback.
-Reject conversions that hide the contextless signature in a plain contextual procedure pointer.
+Reject conversions that add or remove a procedure's implicit context without an adapter.
+The check also compares callable types in corresponding parameters and results.
+A converted outer procedure does not adapt the callback values that pass through it.
+Forwarding multiple results preserves their types. Destructure the results to adapt a callback separately.
 Use a contextless slot when every caller needs only that interface, as for the checker's timing clock.
-An opaque pointer from foreign dispatch carries no proof about its actual target.
+These checks use the declared types on both sides of a conversion.
+Opaque values from foreign dispatch, raw pointers and untyped storage carry no proof about the target's convention or effects.
+A raw conversion from such a value does not establish that the target honors the declared convention.
 The assertion hook calls in the synthetic `trap_failed` and `bounds_failed` reporters are exempt.
 If an entry check fails, the hook must run without triggering the same check again.
 Other calls in these reporters still participate in effect checking.
