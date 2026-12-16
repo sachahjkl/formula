@@ -498,7 +498,7 @@ In this example a path-insensitive analysis can include `.Invalid` even though `
 If coverage is incomplete, JSON `variants` still gives the conservative bound.
 The `known_variants` and `known_may_succeed` fields give the contributions found in checked exits.
 The `may_return_unnamed` field includes unnamed enum values in the bound. If coverage is incomplete, `known_unnamed_failure` records a checked contribution.
-These contributions do not prove that the program can reach an exit.
+These contributions do not prove that the program can reach an exit or that deferred cleanup lets the caller receive the captured status.
 Use `formula diff old/root new/root --errors module.name` to see both summaries for a procedure in both roots.
 
 ```text

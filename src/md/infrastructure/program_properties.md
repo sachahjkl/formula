@@ -487,7 +487,7 @@ Do not infer errors from every enum API in a diff.
 | Literal last result | One enum value, or success for zero |
 | End of a checked procedure | Include the implicit zero result if control can reach the end. A switch without a default can miss unnamed enum values. |
 | Direct return forwarding the same last-result type | Include the callee summary, including possible success |
-| `or_return` with unchanged enum | Add the callee's failures at the implicit return. Continue analyzing the success path separately. |
+| `or_return` with unchanged enum | Add failures at the implicit return. Omit the continuation when a bounded check proves the status nonzero. |
 | Read of a local with one checked initializer and no reachable write or alias | Follow the initializer. On the nonzero branch of an enum test, forward only its failures. |
 | Conditional expression | Join contributions from its two value branches. |
 | `or_else`, `or_break`, `or_continue` | Do not propagate the caught failure automatically. Analyze reachable enclosing exits. |
@@ -503,7 +503,8 @@ An ignored cleanup call does not propagate the cleanup's errors. A return captur
 An assignment deferred directly in the procedure body cannot change that captured named result.
 A cleanup in a scope that ends earlier can change the named status read by a later bare return.
 Recognize a bare return immediately after a block with one unconditional literal assignment in cleanup.
-Other nested cleanup and alias writes can require widening. The walk does not prove which cleanup calls terminate.
+Other nested cleanup and alias writes can require widening.
+The summary reports captured statuses even if cleanup never finishes. For example, `defer intrinsics.trap()` prevents the caller from receiving a captured status.
 A handler or mapping can contribute a replacement without propagating its input enum.
 
 Store forwarding edges separately from ordinary calls.
@@ -511,6 +512,11 @@ Use a work queue. Revisit a procedure only when a new edge allows more results i
 Track exclusions for the first 64 declared variants. Beyond that limit, retain the result as possible.
 Match a local break to its enclosing loop or switch. Use the checker's non-returning call rules for statement calls.
 Use the same fallthrough analysis to find the implicit exit and stop scanning unreachable sibling statements.
+Use the status's backing integer type to recognize constants.
+Apply the proof to `or_return` as a standalone statement, a sole initializer or a sole expression in a discard assignment.
+Also recognize a direct parameterless call with a checked body that contains only a return with a constant last result.
+Inspect at most 64 results for that proof. Require literal expressions for all preceding results.
+Do not follow another call for this proof. Leave calls with arguments, defaults or cleanup to the existing conservative analysis.
 Widen when an unsupported transfer can affect the implicit exit. The walk does not evaluate arbitrary branch conditions.
 Inspect up to 16 levels of guard expressions and 64 levels of flow and value expressions.
 Trace at most 16,384 return values per procedure visit. Retain the contributions collected before that limit.
