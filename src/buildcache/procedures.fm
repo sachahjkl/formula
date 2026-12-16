@@ -9,30 +9,48 @@ PROCEDURE_COUNT_LIMIT :: 16 * 1024
 PROCEDURE_CODE_LIMIT :: 512
 
 @(private = "file")
-PROCEDURE_MAGIC :: u64(0x003153434F525046) // FPROCS1
+PROCEDURE_MAGIC :: u64(0x003253434F525046) // FPROCS2
 @(private = "file")
 PROCEDURE_FILE_HEADER :: 32
 @(private = "file")
-PROCEDURE_RECORD_HEADER :: 24
+PROCEDURE_MISS_DIVISOR :: 16
+@(private = "file")
+PROCEDURE_MINIMUM_HITS :: 16
 
-Procedure_Entry :: struct {
-	key:  Cache_Hash,
-	code: []u8,
+// A file read only guarantees byte alignment. The index is a view of those bytes.
+Procedure_Record :: struct #packed {
+	key_low:  u64le,
+	key_high: u64le,
+	offset:   u32le,
+	length:   u32le,
 }
 
 @(private = "file")
-procedure_entry_less :: proc(left, right: Procedure_Entry) -> bool {
-	if left.key.lo != right.key.lo do return left.key.lo < right.key.lo
-	return left.key.hi < right.key.hi
+procedure_record_less :: proc(left, right: Procedure_Record) -> bool {
+	if left.key_low != right.key_low do return u64(left.key_low) < u64(right.key_low)
+	return u64(left.key_high) < u64(right.key_high)
+}
+
+@(private = "file")
+procedure_record_equal :: proc(left, right: Procedure_Record) -> bool {
+	return left.key_low == right.key_low && left.key_high == right.key_high
+}
+
+@(private = "file")
+procedure_records :: proc(data: []u8, count: int) -> []Procedure_Record {
+	return ([^]Procedure_Record)(&data[PROCEDURE_FILE_HEADER])[:count]
+}
+
+Procedure_Table :: struct {
+	records: []Procedure_Record,
+	data:    []u8,
 }
 
 // Workers read the key and table. The main thread records reuse and writes the output.
 Procedure_Cache :: struct {
 	key:    Cache_Hash,
-	table:  []Procedure_Entry,
+	table:  Procedure_Table,
 	output: []u8,
-	length: int,
-	count:  int,
 	reused: int,
 }
 
@@ -44,16 +62,23 @@ Procedure_Result :: struct {
 
 Procedure_Write_Plan :: struct {
 	payload_length: int,
-	count:    int,
-	has_miss: bool,
+	count: int,
+	eligible_bytes: int,
+	miss_bytes:     int,
 }
 
-procedure_cache_read :: proc(arena: ^memory.Arena, key: Cache_Hash, data: []u8) -> (table: []Procedure_Entry, ok: bool) {
+Procedure_Write_Buffer :: struct {
+	data:    []u8,
+	records: []Procedure_Record,
+	count:   int,
+}
+
+procedure_cache_read :: proc(key: Cache_Hash, data: []u8) -> (table: Procedure_Table, ok: bool) {
 	if len(data) < PROCEDURE_FILE_HEADER || len(data) > PROCEDURE_FILE_LIMIT do return {}, false
 	if u64(intrinsics.unaligned_load((^u64le)(&data[0]))) != PROCEDURE_MAGIC do return {}, false
 	count := u64(intrinsics.unaligned_load((^u64le)(&data[8])))
 	if count == 0 || count > PROCEDURE_COUNT_LIMIT do return {}, false
-	if count > u64((len(data) - PROCEDURE_FILE_HEADER) / (PROCEDURE_RECORD_HEADER + 1)) do return {}, false
+	if count > u64((len(data) - PROCEDURE_FILE_HEADER) / (size_of(Procedure_Record) + 1)) do return {}, false
 
 	checksum := key
 	cache_hash_u64(&checksum, count)
@@ -61,73 +86,87 @@ procedure_cache_read :: proc(arena: ^memory.Arena, key: Cache_Hash, data: []u8) 
 	if checksum.lo != u64(intrinsics.unaligned_load((^u64le)(&data[16]))) ||
 	checksum.hi != u64(intrinsics.unaligned_load((^u64le)(&data[24]))) do return {}, false
 
-	table     = memory.arena_allocate_slice(arena, Procedure_Entry, int(count)) or_return
-	position := PROCEDURE_FILE_HEADER
+	records  := procedure_records(data, int(count))
+	position := PROCEDURE_FILE_HEADER + len(records) * size_of(Procedure_Record)
 
-	for index in 0..<len(table) {
-		if len(data) - position < PROCEDURE_RECORD_HEADER do return {}, false
-		record_key := Cache_Hash {
-			lo = u64(intrinsics.unaligned_load((^u64le)(&data[position]))),
-			hi = u64(intrinsics.unaligned_load((^u64le)(&data[position + 8]))),
-		}
-		size     := u64(intrinsics.unaligned_load((^u64le)(&data[position + 16])))
-		position += PROCEDURE_RECORD_HEADER
-		if size == 0 || size > PROCEDURE_CODE_LIMIT || size > u64(len(data) - position) do return {}, false
-		end         := position + int(size)
-		table[index] = Procedure_Entry {key = record_key, code = data[position:end]}
-		position     = end
+	for record, index in records {
+		if index > 0 && !procedure_record_less(records[index - 1], record) do return {}, false
+		size := int(u32(record.length))
+		if int(u32(record.offset)) != position || size == 0 || size > PROCEDURE_CODE_LIMIT ||
+		size > len(data) - position do return {}, false
+		position += size
 	}
 
 	if position != len(data) do return {}, false
-	sort.heap_sort(table, procedure_entry_less)
-	return table, true
+	return Procedure_Table {.records, .data}, true
 }
 
-procedure_cache_lookup :: proc(table: []Procedure_Entry, key: Cache_Hash) -> []u8 {
-	index := sort.lower_bound(table, Procedure_Entry {.key}, procedure_entry_less)
-	if index == len(table) do return nil
-	if table[index].key.lo != key.lo || table[index].key.hi != key.hi do return nil
-	return table[index].code
+procedure_cache_lookup :: proc(table: Procedure_Table, key: Cache_Hash) -> []u8 {
+	target := Procedure_Record {key_low = u64le(key.lo), key_high = u64le(key.hi)}
+	index  := sort.lower_bound(table.records, target, procedure_record_less)
+	if index == len(table.records) do return nil
+	record := table.records[index]
+	if !procedure_record_equal(record, target) do return nil
+	offset := int(u32(record.offset))
+	return table.data[offset:offset + int(u32(record.length))]
 }
 
 procedure_cache_plan_entry :: proc(plan: ^Procedure_Write_Plan, code_length: u32, reused: bool) -> bool {
-	if code_length == 0 || code_length > PROCEDURE_CODE_LIMIT || plan.count == PROCEDURE_COUNT_LIMIT do return false
-	payload_length := plan.payload_length + PROCEDURE_RECORD_HEADER + int(code_length)
-	if PROCEDURE_FILE_HEADER + payload_length > PROCEDURE_FILE_LIMIT do return false
-	plan.payload_length = payload_length
-	plan.count         += 1
-	plan.has_miss       = plan.has_miss || !reused
+	if code_length == 0 || code_length > PROCEDURE_CODE_LIMIT do return false
+	record_bytes        := size_of(Procedure_Record) + int(code_length)
+	plan.eligible_bytes += record_bytes
+	if !reused do plan.miss_bytes += record_bytes
+	if plan.count == PROCEDURE_COUNT_LIMIT || PROCEDURE_FILE_HEADER + plan.payload_length + record_bytes > PROCEDURE_FILE_LIMIT do return false
+	plan.payload_length += record_bytes
+	plan.count += 1
 	return true
 }
 
-procedure_cache_begin :: proc(cache: ^Procedure_Cache, arena: ^memory.Arena, plan: Procedure_Write_Plan) -> bool {
-	if !plan.has_miss do return false
-	output      := memory.arena_allocate_bytes_uninitialized(arena, PROCEDURE_FILE_HEADER + plan.payload_length, 8) or_return
-	cache.output = output
-	cache.length = PROCEDURE_FILE_HEADER
-	return true
+procedure_cache_begin :: proc(cache: ^Procedure_Cache, arena: ^memory.Arena, plan: Procedure_Write_Plan) -> Procedure_Write_Buffer {
+	if plan.count == 0 || plan.miss_bytes == 0 do return {}
+	if len(cache.table.records) != 0 && cache.reused >= PROCEDURE_MINIMUM_HITS &&
+	plan.miss_bytes <= plan.eligible_bytes / PROCEDURE_MISS_DIVISOR do return {}
+	data, allocated := memory.arena_allocate_bytes_uninitialized(arena, PROCEDURE_FILE_HEADER + plan.payload_length, 8)
+	if !allocated do return {}
+	return Procedure_Write_Buffer {.data, records = procedure_records(data, plan.count)}
 }
 
-procedure_cache_collect :: proc(cache: ^Procedure_Cache, key: Cache_Hash, code: []u8) {
-	position := cache.length
-	end      := position + PROCEDURE_RECORD_HEADER + len(code)
-	intrinsics.unaligned_store((^u64le)(&cache.output[position]), u64le(key.lo))
-	intrinsics.unaligned_store((^u64le)(&cache.output[position + 8]), u64le(key.hi))
-	intrinsics.unaligned_store((^u64le)(&cache.output[position + 16]), u64le(len(code)))
-	_ = memory.bytes_copy(cache.output[position + PROCEDURE_RECORD_HEADER:end], code)
-	cache.length = end
-	cache.count += 1
+procedure_cache_collect :: proc(buffer: ^Procedure_Write_Buffer, key: Cache_Hash, offset, length: u32) {
+	buffer.records[buffer.count] = Procedure_Record {
+		key_low  = u64le(key.lo),
+		key_high = u64le(key.hi),
+		offset   = u32le(offset),
+		length   = u32le(length),
+	}
+	buffer.count += 1
 }
 
-procedure_cache_bytes :: proc(cache: ^Procedure_Cache) -> []u8 {
-	if cache.count == 0 || cache.length != len(cache.output) do return nil
-	data     := cache.output[:cache.length]
+procedure_cache_finish :: proc(cache: ^Procedure_Cache, buffer: Procedure_Write_Buffer, code: []u8) {
+	if buffer.count == 0 || buffer.count != len(buffer.records) do return
+	records := buffer.records
+	sort.sort_slice(records, procedure_record_less)
+	records = sort.dedup_sorted(records, procedure_record_equal)
+
+	// The unfinished index points into the merged code. Serialize each distinct result once.
+	position := PROCEDURE_FILE_HEADER + len(records) * size_of(Procedure_Record)
+
+	for record, index in records {
+		start := int(u32(record.offset))
+		size  := int(u32(record.length))
+		end   := position + size
+		_      = memory.bytes_copy(buffer.data[position:end], code[start:start + size])
+		records[index].offset = u32le(position)
+		position = end
+	}
+
+	data     := buffer.data[:position]
 	checksum := cache.key
-	cache_hash_u64(&checksum, u64(cache.count))
+	count    := u64(len(records))
+	cache_hash_u64(&checksum, count)
 	cache_hash_bytes(&checksum, data[PROCEDURE_FILE_HEADER:])
 	intrinsics.unaligned_store((^u64le)(&data[0]), u64le(PROCEDURE_MAGIC))
-	intrinsics.unaligned_store((^u64le)(&data[8]), u64le(cache.count))
+	intrinsics.unaligned_store((^u64le)(&data[8]), u64le(count))
 	intrinsics.unaligned_store((^u64le)(&data[16]), u64le(checksum.lo))
 	intrinsics.unaligned_store((^u64le)(&data[24]), u64le(checksum.hi))
-	return data
+	cache.output = data
 }

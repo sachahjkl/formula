@@ -468,8 +468,9 @@ in the lowered block.
 The existing build cache keeps one procedure file of at most 4 MiB per invocation. Each body is at most 512 bytes.
 Workers read the validated table and append a hit to their current code buffer.
 After the workers finish, one pass over their tasks selects successful results with no patches or read-only data.
-It counts restored procedures and sizes the output from the selected records. If none contains new code, it allocates no output.
-The regular merge copies the selected records in symbol order. The command replaces the file atomically after a successful build without diagnostics.
+The merge writes code in symbol order. If the [snapshot policy](../features/modules.md#the-procedure-snapshot) calls for a replacement,
+the writer records offsets into that code. It sorts and deduplicates the keys before copying each distinct body once.
+The command publishes the resulting buffer atomically after a successful build without diagnostics.
 A missing, invalid or full cache leaves the ordinary code path available. Cache verification always generates code from the current input.
 
 ## Refused forms

@@ -79,6 +79,8 @@ A module is a function of its key. The cache keeps modules by key, so a build th
 
 **The diagnostic policy** is part of the key for each source file that the checker analyzes, including imported files. The manifest marks these paths so the warm lookup resolves only their policies. The post-load lookup uses the same ownership marks as the checker. Both lookups share one EditorConfig cache with the checker, so it checks the policy that the key names. A new, changed or deleted configuration that changes the policy changes the key, even when the source bytes stay the same. A configuration change that leaves the policy unchanged keeps the same key.
 
+**Cache publication reuses the ELF writer's buffer.** After a successful write, the cache can use the bytes already in the build arena. This avoids reading and allocating the entire executable again. Other output formats still read the file. Verify mode always reads the output file so it compares the bytes on disk. The cache excludes executables produced by the system linker because the key does not cover its libraries.
+
 - **Where the cache is.** On modus, the realisations of the recipes: the same mechanism, so formula adds no second store. On a Linux host, one folder for each user, which the build program names (`~/.cache/formula` by default). Two projects share each module that they build from the same key: a hit is exact, so the sharing is safe.
 - **A hit skips the work of the output.** If each output of a workspace hits, the compile reads and hashes the source and does nothing else.
   The analyzer driver imports the compiler. A warm hit still reads every source byte.
@@ -100,6 +102,14 @@ A module is a function of its key. The cache keeps modules by key, so a build th
 - **The name of a manifest is the key of the invocation**: the options without the identity of the compiler, the folder and the root. The manifest holds the key of the options with the identity, which a warm hit must match. So a build reads the identity only when its invocation has a manifest.
 - **After the load, the sources decide.** A program with `#run` (the flag of each file that its lexer sets, then its tokens) gets no key and no lookup. If its invocation has a manifest, which it wrote before it had a `#run`, the compiler deletes it, so the next build reads none.
 **The test that breaks it**: build a root whose `#run` reads the input `table.bin`. Then change only `table.bin`: the cache must miss. Change one file of an included source module: miss. Change the compiler: miss, also when the new executable takes the inode, the size and the time of modification of the old one (`tests/build_cache.fm`). Change nothing: hit, and the option `--cache verify` builds the module again and finds the same bytes.
+
+### The procedure snapshot
+
+When the output misses, the backend can reuse complete machine code for eligible procedures without relocations. It computes the key from the current lowered procedure before each lookup. A missing key follows the normal code generation path.
+
+An invocation keeps one bounded snapshot. Keep a valid snapshot when all eligible results hit. Also keep it when at least 16 eligible results hit and misses account for at most 1/16 of eligible result bytes. Count the record and machine code for each result before applying the snapshot's file and record count limits. This avoids publishing after small edits at the cost of compiling the changed procedures again on later output misses. Otherwise publish a bounded replacement atomically when there are eligible results.
+
+The writer sorts fixed-size records by key and stores the code once after the records. The reader checks the version, size, checksum, record order and code spans. Binary search uses the records in the file buffer, with no separate index allocation or code copy.
 
 ## Refused forms
 
