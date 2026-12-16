@@ -147,15 +147,23 @@ procedure :: proc(...) {
 ## Explaining test reuse
 
 `formula test --explain-reuse` reports each file and mode in folder order. It always runs the same jobs.
-The first check can disappear before the executable builds. Read the second program's checked entry and test table instead.
-Keep the table order and distinguish wrappers from direct calls. Write the evidence outside the program arena before the worker resets it.
-Copy the report into the mode result before the worker takes its next job.
-Each reason gives its occurrence count and the first byte offset in the procedure's source file.
-Stop at calls without a replay contract. A selector of a record holds a field index, which can coincide with a global symbol number.
+Read the checked entry and test table from the generated program. Resolve the runner and wrappers through checked call targets.
+Report the runner and cleanup separately from the tests. The runner reads the environment and dispatches tests and cleanup callbacks indirectly.
+Host startup and global initializers are outside the walk. Report invocation counts only from the runner summary.
 
-The report treats the runner as unknown. Its environment reads, indirect calls and cleanup have no replay contract.
-Only a closed subset of integer operations can qualify a test body as a candidate. An unknown operation excludes the body.
-The body verdict never certifies the executable. Use the runner summary for invocation counts, independently of the file's check count.
+Walk checked test bodies and their direct callees in breadth-first order. Start with the test table order.
+Count each checked procedure once per image, including shared callees and recursive procedures.
+Stop beyond eight direct edges, 512 queued procedures or 100,000 syntax nodes. Report each limit that cuts the walk.
+Report facts for explicit state access, verified host APIs and foreign, assembly or syscall boundaries.
+An API fact describes a reachable call site, not a call that ran or an input that it consumed.
+Report counts per kind and one source witness with its test root and declaring procedure.
+Keep coverage gaps separate: indirect calls, unavailable bodies, generated syntax outside the walk, and traversal limits.
+The walk does not model aliases, implicit operations, omitted default arguments or runtime branch outcomes.
+Use the call node's checked target for direct edges. Never interpret a record selector's field index as a declaration.
+Treat conversions separately from procedure calls. Walk assertions like other code, including state updates and unresolved callbacks.
+
+Do not rank or certify tests for reuse from this report. An empty set of facts only describes the scope of the walk.
+Write the evidence outside the program arena before the worker resets it. Copy the report into the mode result before the next job.
 A missing summary leaves the invocation count unknown. A job without an image has no result to reuse.
 See [the storage gate](program_properties.md#5-test-reuse-explain-eligibility-without-suppressing-a-run).
 

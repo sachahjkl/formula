@@ -1,3 +1,3 @@
 type: Added
 
-**Explain test reuse.** `formula test --explain-reuse` reports why each test image runs and how many tests the runner counted. It always runs the tests.
+**Explain test dependencies.** `formula test --explain-reuse` follows checked direct calls and reports dependency facts with source locations. It lists coverage gaps and runner behavior separately. It always runs the tests.
