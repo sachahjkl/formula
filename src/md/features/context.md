@@ -154,6 +154,21 @@ Decided by the owner on 2026-12-11. Before, a program with no `#context_default 
 - **`assert` and `panic` keep their stores.** They call the handler in the IR, with the place as a value on the stack, as each call that takes a `Source_Place` does. `src/` holds 17 of them.
 - **The runner gives each call a copy of the default context**, as the entry of a thread will.
 
+## Scoped services: direct-call experiment
+
+Keep borrowed service state out of the context. A context copy can outlive a test.
+Instead, specialize checked direct calls in a test or the main procedure. Recheck a private
+copy of each affected helper with leading pointer parameters. Rewrite only the selected
+calls, before contracts and context closure. The normal call ABI then carries the pointers.
+The instance key uses the helper and required operations, never the addresses of locals.
+An address of a named local has no side effects. Passing it at each call also gives a
+deferred call the state selected at registration.
+
+Limit this experiment to two simultaneous modules, one marked operation per module,
+acyclic helpers and leaf providers. Require direct field access on the provider state.
+Reject indirect calls and unsupported paths instead of assuming they cannot reach a service.
+Only the root can bind or shadow a service. See [the intended extension](program_properties.md#4-scoped-service-substitution).
+
 ## Subtle points
 
 - **Inlining keeps the analysis right.** `uses_context` is computed before inlining. An inlined procedure that reads the context makes its caller use it, and the caller was already marked by the call.
