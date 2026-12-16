@@ -51,6 +51,10 @@ Proc_Emit_Task :: struct {
 	// generates it again at its place in symbol order, through the same path. Not a refusal of the IR path, which no
 	// thread can undo.
 	retry_on_main_thread: bool,
+	report: ^Procedure_Report,
+}
+
+Procedure_Report :: struct {
 	refusal:      ir.Lower_Failure,
 	legalization: Legalization_Refusal,
 	allocation:   Allocation_Fault,
@@ -210,6 +214,16 @@ codegen_worker_run :: proc(w: ^Codegen_Worker_State) {
 
 		if w.procedure_results != nil do wcg.procedure_result = &w.procedure_results[task_idx]
 		emit_procedure_traced(wcg, task.sym_id, w.worker_id)
+		if !wcg.failed && !wcg.code.overflowed &&
+		(wcg.refusal.refused || wcg.legalization.refused || wcg.allocation.rule != .None || wcg.explanation.requested || wcg.explanation.required) {
+			report, allocated := memory.arena_allocate(&w.worker_arena, Procedure_Report)
+			if allocated {
+				report^     = Procedure_Report {wcg.refusal, wcg.legalization, wcg.allocation, wcg.explanation}
+				task.report = report
+			} else {
+				wcg.failed = true
+			}
+		}
 		if wcg.failed || wcg.code.overflowed {
 			wcg.code.length       = code_start
 			wcg.code.overflowed   = false
@@ -228,10 +242,6 @@ codegen_worker_run :: proc(w: ^Codegen_Worker_State) {
 		task.patch_count     = wcg.patch_count - first_patch
 		task.first_rodata_op = first_ro
 		task.rodata_op_count = wcg.rodata_op_count - first_ro
-		task.refusal         = wcg.refusal
-		task.legalization    = wcg.legalization
-		task.allocation      = wcg.allocation
-		task.explanation     = wcg.explanation
 	}
 }
 
@@ -261,22 +271,23 @@ emit_foreign_stub :: proc(cg: ^Codegen, sym: ^checker.Symbol_Info, stub_kind: Fo
 	sym.code_size = cg.code.length - sym.code_offset
 }
 
-replay_rodata_op :: proc(cg: ^Codegen, op: Rodata_Op) -> u32 {
+replay_rodata_op :: proc(cg: ^Codegen, op: ^Rodata_Op) -> u32 {
 	switch op.kind {
 	case .String:
-		return rodata_add_string(cg, op.text)
+		return rodata_add_string(cg, op.payload.text)
 	case .Loaded_File:
-		return rodata_add_loaded_file(cg, op.loaded_file)
+		return rodata_add_loaded_file(cg, op.index.loaded_file)
 	case .Comptime_Value:
-		return rodata_emit_comptime_value_aligned(cg, op.tid, op.cv)
+		return rodata_emit_comptime_value_aligned(cg, op.index.type_id, op.payload.value^)
 	case .Enum_Table:
-		return rodata_emit_enum_table(cg, op.tid)
+		return rodata_emit_enum_table(cg, op.index.type_id)
 	case .File_Path:
-		return cg_rodata_file_path(cg, op.file_index)
+		return cg_rodata_file_path(cg, op.index.file)
 	case .Jump_Tables:
-		return rodata_add_jump_tables(cg, op.text, op.symbol)
+		return rodata_add_jump_tables(cg, op.payload.text, op.index.procedure)
 	case .Check_Place:
-		return rodata_check_place(cg, op.file_index, op.line, op.column, op.symbol)
+		place := &op.payload.check_place
+		return rodata_check_place(cg, op.index.file, place.line, place.column, place.procedure)
 	}
 	return 0
 }
@@ -512,8 +523,9 @@ prepare_procedure_merge :: proc(cg: ^Codegen, tasks: []Proc_Emit_Task, results: 
 		remap_count    = max(remap_count, int(task.rodata_op_count))
 		if results == nil do continue
 		result := &results[index]
+		report := task.report
 		if !result.valid || task.retry_on_main_thread || task.patch_count != u32(result.patch_count) || task.rodata_op_count != 0 ||
-		task.refusal.refused || task.legalization.refused || task.allocation.rule != .None {
+		(report != nil && (report.refusal.refused || report.legalization.refused || report.allocation.rule != .None)) {
 			result.valid = false
 			continue
 		}
@@ -611,17 +623,13 @@ emit_all_procedures :: proc(
 
 	task_raw, tok1 := memory.arena_allocate_bytes(cg.arena, parallel_count * size_of(Proc_Emit_Task), align_of(Proc_Emit_Task))
 	disp_raw, tok2 := memory.arena_allocate_bytes_uninitialized(cg.arena, parallel_count * size_of(u64), align_of(u64))
-	map_raw, tok3  := memory.arena_allocate_bytes(cg.arena, int(program.symbol_count + 1) * size_of(i32), align_of(i32))
-	if !codegen_allocated(program, tok1 && tok2 && tok3, parallel_count * (size_of(Proc_Emit_Task) + size_of(u64)) + int(program.symbol_count + 1) * size_of(i32), " bytes to the tasks of the workers") do return false
-	tasks       := ([^]Proc_Emit_Task)(raw_data(task_raw))[:parallel_count]
-	dispatch    := ([^]u64)(raw_data(disp_raw))[:parallel_count]
-	sym_to_task := ([^]i32)(raw_data(map_raw))[:program.symbol_count + 1]
+	if !codegen_allocated(program, tok1 && tok2, parallel_count * (size_of(Proc_Emit_Task) + size_of(u64)), " bytes to the tasks of the workers") do return false
+	tasks    := ([^]Proc_Emit_Task)(raw_data(task_raw))[:parallel_count]
+	dispatch := ([^]u64)(raw_data(disp_raw))[:parallel_count]
 	procedure_results: []buildcache.Procedure_Result
 	if cg.procedure_cache != nil && cg.stack_frames == nil && program.procedure_spans == nil {
 		procedure_results, _ = memory.arena_allocate_slice(cg.arena, buildcache.Procedure_Result, parallel_count)
 	}
-
-	for i in 0..<int(program.symbol_count + 1) do sym_to_task[i] = -1
 
 	tidx := 0
 
@@ -633,7 +641,6 @@ emit_all_procedures :: proc(
 		// The body estimate excludes startup code for globals and module initializers.
 		weight        := ~u32(0) if sid == program.entry_symbol else estimate_proc_work(program, sid)
 		dispatch[tidx] = (u64(~weight) << 32) | u64(tidx)
-		sym_to_task[sid] = i32(tidx)
 		tidx += 1
 	}
 
@@ -720,7 +727,8 @@ emit_all_procedures :: proc(
 		remap = ([^]u32)(raw_data(remap_raw))[:remap_count]
 	}
 
-	compiled := true
+	compiled   := true
+	task_index := 0
 
 	for sid := u32(1); sid < program.symbol_count; sid += 1 {
 		s := &program.symbols[sid]
@@ -729,14 +737,18 @@ emit_all_procedures :: proc(
 		// `include_foreign_in_proc_syms` only lists the stubs with the procedures, for the names of a disassembly.
 		if !reachable[sid] || s.alias_target != 0 do continue
 		if s.kind == .Proc && s.checked {
-			mapped := sym_to_task[sid]
-			if mapped < 0 || tasks[mapped].retry_on_main_thread {
+			task: ^Proc_Emit_Task
+			if !s.is_asm {
+				task        = &tasks[task_index]
+				task_index += 1
+			}
+			if task == nil || task.retry_on_main_thread {
 				align_proc_entry(&cg.code)
 				emit_procedure_traced(cg, sid, 0)
 				if !procedure_refusal_report(cg, sid, cg.refusal, cg.legalization, cg.allocation) do compiled = false
+				if !explanation_report(program, sid, cg.explanation) do compiled = false
 			} else {
-				task := &tasks[mapped]
-				wcg  := workers[task.worker_index].worker_cg
+				wcg := workers[task.worker_index].worker_cg
 				if sid == program.entry_symbol do cg.data_size = wcg.data_size
 				align_proc_entry(&cg.code)
 				merged_start := cg.code.length
@@ -746,13 +758,14 @@ emit_all_procedures :: proc(
 				if task.code_len > 0 {
 					code := wcg.code.data[task.code_start:task.code_start + task.code_len]
 					encoder.buffer_append_bytes(&cg.code, code)
-					if save_procedure_cache && procedure_results[mapped].valid && !cg.code.overflowed {
-						buildcache.procedure_cache_collect(&procedure_output, procedure_results[mapped].key, u32(mapped), task.code_len, task.patch_count)
+					index := task_index - 1
+					if save_procedure_cache && procedure_results[index].valid && !cg.code.overflowed {
+						buildcache.procedure_cache_collect(&procedure_output, procedure_results[index].key, u32(index), task.code_len, task.patch_count)
 					}
 				}
 
 				for ri in u32(0)..<task.rodata_op_count {
-					remap[ri] = replay_rodata_op(cg, wcg.rodata_ops[task.first_rodata_op + ri])
+					remap[ri] = replay_rodata_op(cg, &wcg.rodata_ops[task.first_rodata_op + ri])
 				}
 
 				for pi in u32(0)..<task.patch_count {
@@ -767,10 +780,11 @@ emit_all_procedures :: proc(
 					add_patch(cg, pt.form, pt.target_kind, pt_off, pt_target)
 				}
 
-				if !procedure_refusal_report(cg, sid, task.refusal, task.legalization, task.allocation) do compiled = false
-				cg.explanation = task.explanation
+				if report := task.report; report != nil {
+					if !procedure_refusal_report(cg, sid, report.refusal, report.legalization, report.allocation) do compiled = false
+					if !explanation_report(program, sid, report.explanation) do compiled = false
+				}
 			}
-			if !explanation_report(program, sid, cg.explanation) do compiled = false
 			if proc_count_out != nil && len(proc_syms_out) > proc_count_out^ {
 				proc_syms_out[proc_count_out^] = sid
 				proc_count_out^ += 1

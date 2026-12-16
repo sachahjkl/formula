@@ -37,9 +37,12 @@ Patch :: struct {
 
 // Fail fast if a patch references a procedure with a body that Pass 4 or DCE failed to emit, rather than silently targeting `.text + 0`.
 checked_proc_code_offset :: proc(program: ^checker.Program, sid: u32) -> u32 {
-	s        := program.symbols[sid]
-	has_body := s.decl_node != parser.NO_NODE && u32(s.file_index) < program.file_count && program.files[s.file_index].ast.nodes[s.decl_node].c != parser.NO_NODE
-	assert(s.kind == .Proc && (!has_body || s.is_foreign || (s.checked && (s.code_size > 0 || s.is_asm))), "unemitted procedure target in codegen patch")
+	s       := &program.symbols[sid]
+	emitted := s.checked && (s.code_size > 0 || s.is_asm)
+	if #unlikely(s.kind != .Proc || !(s.is_foreign || emitted)) {
+		has_body := s.decl_node != parser.NO_NODE && u32(s.file_index) < program.file_count && program.files[s.file_index].ast.nodes[s.decl_node].c != parser.NO_NODE
+		assert(s.kind == .Proc && !has_body, "unemitted procedure target in codegen patch")
+	}
 	return s.code_offset
 }
 
@@ -79,15 +82,22 @@ Debug_Line_Entry :: struct {
 }
 
 Rodata_Op :: struct {
-	kind:       Rodata_Op_Kind,
-	text:       string,
-	tid:        checker.Type_Id,
-	file_index: checker.File_Id,
-	cv:         checker.Comptime_Value,
-	symbol:     u32, // the procedure of `.Jump_Tables` and of `.Check_Place`
-	line:       u32, // the place of `.Check_Place`
-	column:     u32,
-	loaded_file: u32,
+	kind: Rodata_Op_Kind,
+	index: struct #raw_union {
+		type_id:     checker.Type_Id,
+		file:        checker.File_Id,
+		procedure:   u32,
+		loaded_file: u32,
+	},
+	payload: struct #raw_union {
+		text:  string,
+		value: ^checker.Comptime_Value,
+		check_place: struct {
+			line:      u32,
+			column:    u32,
+			procedure: u32,
+		},
+	},
 }
 
 // A place of the read-only data (`rodata_add_check_place`), found by its file, line, column and procedure.
@@ -96,8 +106,7 @@ Rodata_Check_Place :: struct {
 	line:       u32,
 	column:     u32,
 	symbol:     u32,
-	offset:     u32,
-	used:       bool,
+	offset_plus_one: u32,
 }
 
 Codegen :: struct {
@@ -148,8 +157,10 @@ Codegen :: struct {
 	file_path_ro_off: []u32,
 	// The places of the failed checks in the read-only data, one for each place (`rodata_add_check_place`): a table
 	// with open addressing, half full at most.
-	rodata_check_places:      []Rodata_Check_Place,
-	rodata_check_place_count: u32,
+	rodata_check_places:       []Rodata_Check_Place,
+	rodata_check_place_count:  u32,
+	check_place_name_symbol:   u32,
+	check_place_name_plus_one: u32,
 	// Cached `.rodata` offsets of emitted `Program.constant_objects` (0xFFFFFFFF = not yet emitted).
 	constant_object_ro_off: []u32,
 	// Per-procedure out-of-line cold bounds-check stubs (flushed right after epilogue `ret`).
@@ -519,10 +530,10 @@ grow_rodata_ops :: proc(cg: ^Codegen) -> bool {
 
 add_rodata_op :: proc(cg: ^Codegen, op: Rodata_Op) -> u32 {
 	item := op
-	if item.kind == .String && len(item.text) > 0 {
-		// Clone string bytes into `cg.arena` so transient SSA scratch resets cannot invalidate `item.text`.
-		if cloned, cok := memory.arena_clone_string(cg.arena, item.text); cok {
-			item.text = cloned
+	if item.kind == .String && len(item.payload.text) > 0 {
+		// Clone string bytes into `cg.arena` so transient SSA scratch resets cannot invalidate them.
+		if cloned, cok := memory.arena_clone_string(cg.arena, item.payload.text); cok {
+			item.payload.text = cloned
 		} else {
 			cg.failed = true
 			return RODATA_LOCAL_BIT
@@ -541,7 +552,13 @@ rodata_emit_comptime_value_aligned :: proc(cg: ^Codegen, tid: checker.Type_Id, c
 	p    := cg.program
 	ctid := checker.type_default_concrete(p, tid)
 	if cg.defer_rodata {
-		return add_rodata_op(cg, Rodata_Op {kind = .Comptime_Value, tid = ctid, .cv})
+		value, allocated := memory.arena_allocate(cg.arena, checker.Comptime_Value)
+		if !allocated {
+			cg.failed = true
+			return RODATA_LOCAL_BIT
+		}
+		value^ = cv
+		return add_rodata_op(cg, Rodata_Op {kind = .Comptime_Value, index = {type_id = ctid}, payload = {.value}})
 	}
 	t  := p.types[checker.type_unwrap_distinct(p, ctid)]
 	al := t.align
@@ -556,7 +573,7 @@ rodata_emit_comptime_value_aligned :: proc(cg: ^Codegen, tid: checker.Type_Id, c
 
 rodata_emit_enum_table :: proc(cg: ^Codegen, enum_tid: checker.Type_Id) -> u32 {
 	if cg.defer_rodata {
-		return add_rodata_op(cg, Rodata_Op {kind = .Enum_Table, tid = enum_tid})
+		return add_rodata_op(cg, Rodata_Op {kind = .Enum_Table, index = {type_id = enum_tid}})
 	}
 	p      := cg.program
 	et     := p.types[enum_tid]
@@ -581,7 +598,7 @@ type_size_safe :: proc(p: ^checker.Program, tid: checker.Type_Id) -> u32 {
 // to the target (`Entry_Relative_32`). The area shares no bytes: equal entries of two procedures give different
 // distances.
 rodata_add_jump_tables :: proc(cg: ^Codegen, entries: string, symbol: u32) -> u32 {
-	if cg.defer_rodata do return add_rodata_op(cg, Rodata_Op { kind = .Jump_Tables, text = entries, .symbol })
+	if cg.defer_rodata do return add_rodata_op(cg, Rodata_Op { kind = .Jump_Tables, index = { procedure = symbol }, payload = { text = entries } })
 
 	for cg.rodata.length % 4 != 0 do encoder.emit_u8(&cg.rodata, 0)
 
@@ -626,7 +643,7 @@ grow_rodata_strings :: proc(cg: ^Codegen) -> bool {
 
 rodata_add_string :: proc(cg: ^Codegen, text: string) -> u32 {
 	if cg.defer_rodata {
-		return add_rodata_op(cg, Rodata_Op {kind = .String, .text})
+		return add_rodata_op(cg, Rodata_Op {kind = .String, payload = {.text}})
 	}
 	if cg.rodata_string_count * 4 >= u32(len(cg.rodata_strings)) * 3 {
 		if !grow_rodata_strings(cg) do return 0
@@ -671,7 +688,7 @@ rodata_append_aligned_bytes :: proc(cg: ^Codegen, bytes: []u8, align: u32) -> u3
 // Workers replay a file ID instead of copying its bytes into their operation log.
 rodata_add_loaded_file :: proc(cg: ^Codegen, identifier: u32) -> u32 {
 	if cg.defer_rodata {
-		return add_rodata_op(cg, Rodata_Op {kind = .Loaded_File, loaded_file = identifier})
+		return add_rodata_op(cg, Rodata_Op {kind = .Loaded_File, index = {loaded_file = identifier}})
 	}
 	if int(identifier) > len(cg.rodata_load_offsets) {
 		offsets, failure := memory.make_slice(u32, len(cg.program.loaded_files), memory.arena_allocator(cg.arena))
@@ -915,7 +932,7 @@ source_debug_path :: proc(arena: ^memory.Arena, program: ^checker.Program, file:
 // names no folder of the host (compiler_architecture.md, "Determinism", rule 7).
 cg_rodata_file_path :: proc(cg: ^Codegen, loc_file: checker.File_Id) -> u32 {
 	if cg.defer_rodata {
-		return add_rodata_op(cg, Rodata_Op {kind = .File_Path, file_index = loc_file})
+		return add_rodata_op(cg, Rodata_Op {kind = .File_Path, index = {file = loc_file}})
 	}
 	if int(loc_file) < len(cg.file_path_ro_off) {
 		cached := cg.file_path_ro_off[loc_file]
@@ -936,7 +953,11 @@ rodata_add_check_place :: proc(cg: ^Codegen, file_index: checker.File_Id, token:
 	offset := int(file.ast.tokens[at].start) if len(file.ast.tokens) > 0 else 0
 	place  := checker.file_location_of(cg.program, file_index, u32(offset))
 	if cg.defer_rodata {
-		return add_rodata_op(cg, Rodata_Op {kind = .Check_Place, .file_index, line = u32(place.line), column = u32(place.column), .symbol})
+		return add_rodata_op(cg, Rodata_Op {
+				kind    = .Check_Place,
+				index   = {file = file_index},
+				payload = {check_place = {line = u32(place.line), column = u32(place.column), procedure = symbol}},
+			})
 	}
 	return rodata_check_place(cg, file_index, u32(place.line), u32(place.column), symbol)
 }
@@ -952,27 +973,34 @@ rodata_check_place :: proc(cg: ^Codegen, file_index: checker.File_Id, line: u32,
 	mask := u32(len(cg.rodata_check_places) - 1)
 	slot := rodata_check_place_hash(file_index, line, column, symbol) & mask
 
-	for cg.rodata_check_places[slot].used {
+	for cg.rodata_check_places[slot].offset_plus_one != 0 {
 		entry := cg.rodata_check_places[slot]
-		if entry.file_index == file_index && entry.line == line && entry.column == column && entry.symbol == symbol do return entry.offset
+		if entry.file_index == file_index && entry.line == line && entry.column == column && entry.symbol == symbol do return entry.offset_plus_one - 1
 		slot = (slot + 1) & mask
 	}
 
 	p       := cg.program
 	file_ro := cg_rodata_file_path(cg, file_index)
 	name    := p.symbols[symbol].name if symbol > 0 else ""
-	name_ro := rodata_add_string(cg, name)
+	if cg.check_place_name_plus_one == 0 || cg.check_place_name_symbol != symbol {
+		cg.check_place_name_symbol   = symbol
+		cg.check_place_name_plus_one = rodata_add_string(cg, name) + 1
+	}
+	name_ro := cg.check_place_name_plus_one - 1
 
 	for cg.rodata.length % 4 != 0 do encoder.emit_u8(&cg.rodata, 0)
 
 	offset := cg.rodata.length
-	encoder.emit_u32(&cg.rodata, u32(i64(file_ro) - i64(offset)))
-	encoder.emit_u32(&cg.rodata, u32(len(p.files[file_index].output_path)))
-	encoder.emit_u32(&cg.rodata, line)
-	encoder.emit_u32(&cg.rodata, column)
-	encoder.emit_u32(&cg.rodata, u32(i64(name_ro) - i64(offset)))
-	encoder.emit_u32(&cg.rodata, u32(len(name)))
-	cg.rodata_check_places[slot] = Rodata_Check_Place {.file_index, .line, .column, .symbol, .offset, used = true}
+	record := [6]u32le {
+		u32le(u32(i64(file_ro) - i64(offset))),
+		u32le(len(p.files[file_index].output_path)),
+		u32le(line),
+		u32le(column),
+		u32le(u32(i64(name_ro) - i64(offset))),
+		u32le(len(name)),
+	}
+	encoder.buffer_append_bytes(&cg.rodata, ([^]u8)(&record)[:len(record) * size_of(u32le)])
+	cg.rodata_check_places[slot] = Rodata_Check_Place {.file_index, .line, .column, .symbol, offset_plus_one = offset + 1}
 	cg.rodata_check_place_count += 1
 	return offset
 }
@@ -997,10 +1025,10 @@ grow_rodata_check_places :: proc(cg: ^Codegen) -> bool #no_bounds_check {
 	mask := u32(capacity - 1)
 
 	for entry in cg.rodata_check_places {
-		if !entry.used do continue
+		if entry.offset_plus_one == 0 do continue
 		slot := rodata_check_place_hash(entry.file_index, entry.line, entry.column, entry.symbol) & mask
 
-		for next[slot].used do slot = (slot + 1) & mask
+		for next[slot].offset_plus_one != 0 do slot = (slot + 1) & mask
 
 		next[slot] = entry
 	}
