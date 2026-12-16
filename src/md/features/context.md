@@ -164,7 +164,9 @@ The instance key uses the helper and required operations, never the addresses of
 An address of a named local has no side effects. Passing it at each call also gives a
 deferred call the state selected at registration.
 
-Match every marked operation before accepting a provider. Import aliases share one
+Match every marked operation before accepting a provider. The provider and the operation
+must agree on whether they return. Hidden state parameters have no public argument name.
+Import aliases share one
 binding identity. Select calls in provider bodies using the same scope as calls in helpers.
 Ordinary recursive helpers share the selected state. Reject recursive service dispatch
 through one or more replacements.
@@ -177,6 +179,10 @@ A copied string can still refer to bytes outside the record. The borrow check pr
 the storage of the state record.
 
 Follow resolved calls before deciding whether their signatures need specialization.
+An unchanged local copy of a procedure can supply the target of a specialized call.
+Use its checked call signature, including names and defaults. Reject a use of the copy
+as a value if the procedure needs the selected state.
+A checked field or literal index of an immutable aggregate can also supply the target.
 Keep ordinary arguments and defaults on the original call interface. A specialized
 body reports its original procedure name in source places, including caller locations.
 An omitted default can call other procedures. Inspect it without changing its shared
@@ -191,6 +197,11 @@ Procedure values use the public ABI. They have no slot for borrowed state and ca
 For example, passing a bound `std:trace.cycle_clock` to `trace_make` would store the
 ordinary clock and read it later, outside the binding.
 Treat checked type conversions as expressions. Inspect their operands for service calls.
+A completed runtime expression `#run` keeps its compile-time result in a specialized body.
+Compile-time execution cannot enter a service binding. Reject a `#run` with no recorded
+result or a procedure literal in a body that requires specialization. Independent plain
+procedure literals and concrete generic instances can run unchanged. A direct call to a
+capture-free literal can specialize the literal at a runtime root.
 Only a runtime test or `main` can bind or shadow a service.
 See [the intended extension](program_properties.md#4-scoped-service-substitution).
 
