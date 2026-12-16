@@ -74,6 +74,8 @@ of enabled rules so workers reuse the same pages across files. Larger files can
 still grow the arena. Findings use separate storage and survive the reset.
 Most calls contain no slice argument. For A1004, inspect argument syntax before
 querying overloads and parameter types. Include named arguments in this filter.
+Check the file for parallel loops only when the rule reaches a scratch commit
+candidate. Keep the file-wide exclusion for those candidates.
 A3008 requires an explicit selector where the context supplies an enum type.
 Use syntax and checked bindings to reject other expressions before looking up
 the expected type. For calls, scan positional arguments for a candidate before
@@ -192,6 +194,10 @@ a read-only semantic view. Return values and snapshot-local IDs. Do not expose
 `^Program`, mutable AST tables or a cast back to the compiler. Keep reporting
 separate from queries. Derive queries from actual consumers, including the built-in
 borrow checks. Do not copy the program per callback. Native code still needs trust.
+Use scalar kind and sibling queries to reject candidates or advance a walk
+without copying a syntax record. If a walk already reads the record, reuse its
+sibling index. Scalar queries keep the same bounds and default values as the
+record queries.
 
 The compiler can run its own read-only callbacks on different files in parallel.
 Build shared indexes first. Keep scratch storage and reports local to each worker.
