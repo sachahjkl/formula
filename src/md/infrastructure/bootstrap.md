@@ -44,6 +44,12 @@ Read [bootstrap_seed.md](bootstrap_seed.md) for stage-by-stage technical details
 
 ## The pin of modus
 
+The pinned revision predates error enums. Apply the status declarations in
+`nix/modus-error-enums.patch` to the integration source. Each enum already names zero
+as success. The second patch records explicit discards from `migrate --rule E5087`.
+Generic bodies need explicit discards for `system.call` and two deferred calls to `memory_unmap`.
+Check both patches against the pinned tree. Remove them when the pin contains the edits.
+
 - **One checkout supplies both hashes and the reader.** `lexicon.lex` names `sachahjkl/modus`. `formulatool pin-modus <full-git-revision>` checks the revision that Nix returns before it updates `pins.lex`. It keeps the explicit fields and replaces only the commit, Nix archive hash and tree hash. It hashes the Nix store path with `std:vendor` so Formula needs no vendored copy of Modus.
 - **The reader of the pins is a copy of `tools/modustool/pins/pins_reader.nix` of modus**, in `nix/pins_reader.nix`. Nobody edits the copy by hand. A flake check refuses it when it differs byte for byte from the reader in the pinned modus tree.
 - **Direct Modus compilation verification (`formulatool modus-tests`)**: compiles the pinned native Modus kernel (`build/modus/modulus`) directly with `build/formula --no-simd` to Modus v9 `.module` (verifying debug and `--release` determinism across 1 and 4 threads) and ELF64 `.o` (verifying 0 forbidden SIMD/x87 instructions via `objdump -d`), compiles the UEFI bootloader (`build/modus/boot`) embedding the compiled kernel `.module` (`--target windows --no-simd --emit obj`, debug and `--release`, deterministic across thread counts), and executes 16 freestanding Modus `@(test)` suites (233 procedures, 919,880 assertions).
