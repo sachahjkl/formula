@@ -12,6 +12,7 @@ Property_Step :: struct {
 	caller, target:   u32,
 	role, path, name: string,
 	start, end:       int,
+	failures_only:    bool,
 }
 
 @(private)
@@ -47,11 +48,11 @@ property_name :: proc(p: ^checker.Program, index: u32) -> string {
 }
 
 @(private)
-property_step :: proc(q: ^Property_Query, caller, target: u32, file: checker.File_Id, index: u32, role: string) -> Property_Step {
+property_step :: proc(q: ^Property_Query, caller, target: u32, file: checker.File_Id, index: u32, role: string, failures_only := false) -> Property_Step {
 	view := checker.semantic_view(q.program, file)
 	if q.document_only {
 		token := checker.semantic_token(view, checker.semantic_node(view, index).token)
-		return {caller, target, role, "", q.program.symbols[target].name, int(token.start), int(token.start + token.length)}
+		return {caller, target, role, "", q.program.symbols[target].name, int(token.start), int(token.start + token.length), failures_only}
 	}
 	path := checker.semantic_path(view)
 	if relative, ok := checker.path_relative(q.program.arena, q.folder, path); ok do path = relative
@@ -60,7 +61,7 @@ property_step :: proc(q: ^Property_Query, caller, target: u32, file: checker.Fil
 		token        := checker.semantic_token(view, checker.semantic_node(view, index).token)
 		start, length = int(token.start), int(token.length)
 	}
-	return {caller, target, role, path, property_name(q.program, target), start, start + length}
+	return {caller, target, role, path, property_name(q.program, target), start, start + length, failures_only}
 }
 
 @(private)
@@ -90,7 +91,7 @@ property_target :: proc(p: ^checker.Program, view: checker.Semantic_View, index:
 	return target
 }
 
-// A return forwards success and failure. An or_return forwards only failure.
+// An unconditional forward carries success and failure. A guard carries only failure.
 // The two states keep a recursive path from inventing a successful return.
 @(private)
 property_exit :: proc(q: ^Property_Query, visit: Property_Visit, file: checker.File_Id, index: u32) -> bool {
@@ -136,10 +137,76 @@ property_exit :: proc(q: ^Property_Query, visit: Property_Visit, file: checker.F
 	target := property_target(p, view, last)
 	if target != 0 && property_result(p, target).type_id == q.status_type {
 		role := "or_return" if propagate else "forward"
-		return collections.stack_push(&q.outgoing, property_step(q, caller, target, file, last, role))
+		return collections.stack_push(&q.outgoing, property_step(q, caller, target, file, last, role, propagate))
 	}
 	q.gap = "dynamic or unsupported return"
 	return true
+}
+
+@(private)
+property_zero_result :: proc(view: checker.Semantic_View, index: u32, result: checker.Type_Id) -> bool {
+	node := checker.semantic_node(view, index)
+	if node.flags != 0 || checker.semantic_type(view, index) != result do return false
+	#partial switch node.kind {
+	case .Expr_Nil:
+		return true
+	case .Expr_Int:
+		return checker.semantic_token_text(view, node.token) == "0"
+	case .Expr_Bool:
+		return checker.semantic_token(view, node.token).kind == .Keyword_False
+	case .Expr_String:
+		return result == checker.TYPE_STRING && checker.semantic_token_text(view, node.token) == "\"\""
+	case .Expr_Compound:
+		return node.b == parser.NO_NODE && node.c == parser.NO_NODE && node.d == parser.NO_NODE &&
+			(node.a == parser.NO_NODE || checker.semantic_node(view, node.a).kind == .Type_Named)
+	}
+	return false
+}
+
+@(private)
+property_status_read :: proc(view: checker.Semantic_View, index, binding: u32, status_type: checker.Type_Id) -> bool {
+	node := checker.semantic_node(view, index)
+	return node.kind == .Expr_Ident && node.b == parser.NO_NODE &&
+		checker.semantic_symbol(view, index) == binding && checker.semantic_type(view, index) == status_type
+}
+
+// Adjacency and a fresh local make the initializer the only possible write before the return.
+@(private)
+property_guarded_return :: proc(q: ^Property_Query, view: checker.Semantic_View, caller: u32, declaration, guard: parser.Ast_Node) -> (target, status: u32) {
+	if declaration.kind != .Stmt_Var_Decl || declaration.flags != 0 || declaration.b != parser.NO_NODE ||
+		guard.kind != .Stmt_If || guard.c != parser.NO_NODE || guard.d != parser.NO_NODE do return 0, 0
+	call := declaration.c
+	if checker.semantic_node(view, call).next != parser.NO_NODE do return 0, 0
+	target = property_target(q.program, view, call)
+	if target == 0 || property_result(q.program, target).type_id != q.status_type do return 0, 0
+
+	_, count := checker.semantic_procedure_results(view, q.program.symbols[target].type_id)
+	local := declaration.a
+	for _ in u32(1)..<count do local = checker.semantic_node(view, local).next
+	binding := checker.semantic_symbol(view, local)
+	if binding < checker.LOCAL_SYMBOL_BASE || checker.semantic_type(view, local) != q.status_type ||
+		checker.semantic_node(view, local).next != parser.NO_NODE do return 0, 0
+
+	condition := checker.semantic_node(view, guard.a)
+	if condition.kind != .Expr_Binary || checker.semantic_token(view, condition.token).kind != .Bang_Equal do return 0, 0
+	read, zero := condition.a, condition.b
+	if !property_status_read(view, read, binding, q.status_type) do read, zero = zero, read
+	if !property_status_read(view, read, binding, q.status_type) ||
+		checker.semantic_type(view, zero) != q.status_type || !checker.semantic_is_zero_enum_member(view, zero) do return 0, 0
+
+	exit := checker.semantic_node(view, guard.b)
+	if exit.kind == .Stmt_Block && exit.flags == 0 do exit = checker.semantic_node(view, exit.a)
+	if exit.kind != .Stmt_Return || exit.next != parser.NO_NODE do return 0, 0
+
+	first, result_count := checker.semantic_procedure_results(view, q.program.symbols[caller].type_id)
+	status = exit.a
+	for position in first..<first + result_count - 1 {
+		if !property_zero_result(view, status, q.program.fields[position].type_id) do return 0, 0
+		status = checker.semantic_node(view, status).next
+	}
+	if !property_status_read(view, status, binding, q.status_type) ||
+		checker.semantic_node(view, status).next != parser.NO_NODE do return 0, 0
+	return target, status
 }
 
 @(private)
@@ -218,7 +285,19 @@ property_body :: proc(q: ^Property_Query, visit: Property_Visit) -> bool {
 		for slot in u32(0)..<4 {
 			if mask & (parser.AST_CHILD_A << slot) == 0 do continue
 
+			statement_list := errors && ((node.kind == .Stmt_Block && node.flags == 0) || (node.kind == .Switch_Case && slot == 1))
+			previous := parser.Ast_Node {}
 			for child := children[slot]; child != parser.NO_NODE; child = checker.semantic_node(view, child).next {
+				if statement_list {
+					statement := checker.semantic_node(view, child)
+					target, status := property_guarded_return(q, view, caller, previous, statement)
+					previous = statement
+					if target != 0 {
+						step := property_step(q, caller, target, item.file, status, "guarded_return", true)
+						if !collections.stack_push(&q.outgoing, step) do return false
+						continue
+					}
+				}
 				if q.document_only && int(q.pending.count) >= q.remaining do return false
 				if !collections.stack_push(&q.pending, checker.Effect_Node { item.file, child }) do return false
 			}
@@ -288,7 +367,7 @@ property_query :: proc(q: ^Property_Query, subject: u32, errors: bool) -> bool {
 			if q.document_only && p.symbols[edge.target].file_index != q.document do continue
 			if errors && !collections.stack_push(&q.evidence, edge) do return false
 			if edge.target == 0 do continue
-			failures_only := visit.failures_only || edge.role == "or_return"
+			failures_only := visit.failures_only || edge.failures_only
 			flag := u8(2) if failures_only else u8(1)
 			if q.seen[edge.target] & flag != 0 do continue
 			q.seen[edge.target] |= flag

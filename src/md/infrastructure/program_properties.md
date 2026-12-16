@@ -376,10 +376,18 @@ Top means any variant plus possible success, not proven failure. A non-returning
 | Literal last result | One enum value, or success for zero |
 | Direct return forwarding the same last-result type | Include the callee summary, including possible success |
 | `or_return` with unchanged enum | Add the callee's failures at the implicit return. Continue analyzing the success path separately. |
+| Explicit guard immediately after a fresh call declaration | Add the callee's failures at the guarded return. Keep the explicit return's source role. |
 | `or_else`, `or_break`, `or_continue` | Do not propagate the caught failure automatically. Analyze reachable enclosing exits. |
 | `or err { ... }` | Follow the handler's actual returns. A mapping contributes its replacement, not the original. |
 | Named return or assignment through an alias | Use a known final value only if cleanup and intervening writes cannot change it. Otherwise widen. |
 | Different enum, dynamic status, unchecked body or unsupported conversion | Widen in the caller's result domain. Never merge by member name. |
+
+Recognize the explicit guard so existing code does not need to use `or_return` to get an error summary.
+Require adjacent statements in an ordinary block or switch case. The declaration binds a single direct call's last result to a fresh local.
+The guard compares the local with a proven zero member using `!=` and returns that same binding as its last result.
+Require identical checked enum types for the call, binding, comparison and caller's last result.
+Accept only literal zeros in the other return results. This excludes calls, handlers and alias writes before the status read.
+If any part of the proof fails, analyze the actual branch normally. A replacement status remains a separate contribution.
 
 Compute local contributions once for the requested subgraph. Store forwarding edges separately from ordinary calls.
 Propagate additions with a work queue. For recursive groups, stop when no set grows. If a work limit is hit, widen pending groups and dependents.
