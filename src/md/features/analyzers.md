@@ -200,7 +200,11 @@ sibling index. Scalar queries keep the same bounds and default values as the
 record queries.
 
 The compiler can run its own read-only callbacks on different files in parallel.
-Build shared indexes first. Keep scratch storage and reports local to each worker.
+The main thread builds the A2007 private-use index while workers run the other
+built-in callbacks. Those callbacks do not depend on the index.
+Keep scratch storage and reports local to each worker. For A2007, retain its
+batch and the place of its findings among the other callbacks for that file.
+Publish the private-use marks after the join so workers only read symbol marks.
 Join the reports in source file order before applying exceptions and sorting.
 Preserve callback order within a file. A pack from a project has no concurrency
 contract, so a command with project rules keeps the serial path.
