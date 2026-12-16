@@ -16,6 +16,7 @@ Contracts belong to declarations, not structural procedure types. An indirect ca
 the call site. Runtime checks need the selected procedure and its effects. A procedure that supplies active
 state is a boundary for callers, not evidence that every procedure has that state.
 
-An incremental workspace must check contracts on the final bodies. A replacement can introduce or remove a blocking call.
+Workspaces driven by `workspace_begin` and `message_next` must check contracts on the final bodies.
+A replacement can introduce or remove a blocking call.
 Wait until the last wave has resolved waiting declarations. Check contracts before context closure so callback entry checks
 see the same effects as in a direct build. Skip contract checks on an invalid program, as the direct checker does.
