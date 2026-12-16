@@ -8,6 +8,8 @@ A document mutation or save invalidates the snapshot. If the overlay set is ambi
 or over its budget, do not report cross-file definitions or blocking evidence.
 In the default provider, one worker loads and checks copies of the document sources.
 The provider continues to receive editor messages while the worker runs.
+On Linux, open seekable inputs with `O_NONBLOCK`. Otherwise a named pipe with a source suffix can wait
+for a writer before the seek rejects the input. Cancellation cannot interrupt a regular file system read.
 An input change cancels the build at a checker boundary.
 Approved native packs run serially with actions because their callbacks can share process state.
 Cancelling a request drops its reply. It can leave the shared build available for other queries.
