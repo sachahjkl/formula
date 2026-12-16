@@ -140,6 +140,8 @@ EditorConfig and `-W` cannot disable mandatory errors.
 ### Configure analysis rules
 
 Run `formula check --list-rules` to see the IDs, names and defaults.
+With `--format json`, read one `rule` or `error_entry` event per catalog entry.
+An invalid option gives a `command_error` event and exit code 2.
 In a matching `.editorconfig` section, set `formula_diagnostic.<ID>.severity`:
 
 | Value | Compiler and editor behavior |
