@@ -255,3 +255,31 @@ The difference between the two medians was 18.30 ms. The two statistics answer d
 - **Keep the diagnostic local.** A2012 needs allocation provenance before it can follow a view returned by a helper.
 - **Do not ship scoped services yet.** Require a real consumer that gets simpler while preserving callback ownership.
 - **Do not cache test results.** The current reports identify dependencies but never establish a closed execution.
+
+## Consumer challenges for the next implementation
+
+### Select a service where the choice lives
+
+Trame at `095a775f` supplies the deciding case. In `src/config/config.fm`, `save_user` reaches
+`fsx.write_atomic` through `write_user_file` with flushing enabled. The Unix implementation calls
+`write_over`, then `replace`. A failed rename leaves the previous preferences in place.
+A failed directory sync after a successful rename leaves the new preferences visible. Both return false.
+Replacing the whole save operation hides the distinction.
+
+Inject failures at the rename and directory sync boundaries. Check the return value, file contents,
+operation order and cleanup in both cases. Compare an explicit provider with static selection across the call chain.
+Count changed signatures, indirect calls and specialized bodies. Require two states of one provider type to
+produce separate logs without duplicating code. Keep the test that exercises the real file system.
+
+For delayed work, the owner selects the service. Two LPF servers can have different clocks.
+A suite worker runs after submission under a fresh context. A borrowed binding cannot follow that worker
+past the end of its scope. Compare a clock stored in the owner with a timestamp argument at each decision.
+Use the timestamp when it preserves the number and order of reads. Do not copy borrowed state into the ambient context.
+
+### Separate test compilation from test execution
+
+An image hash computed after emission cannot save compilation. Measure the two checks, emission and execution
+separately on `tests/stdlib_utf8.fm`. Compare a targeted run with the same file in a directory run.
+Treat the harness executable as a possible reusable artifact. Run it again for each invocation.
+Changing `FORMULA_TEST_FILTER` can change which tests run without changing any executable byte.
+Keep qualification builds independent: `--list-walks` must exercise its own compiler path.
