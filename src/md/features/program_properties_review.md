@@ -579,6 +579,21 @@ Median user cycles increased from 5.876 to 6.028 billion. At 16 workers, discard
 The next 80 pairs took 408.20 and 395.75 ms at the median. The candidate won 43 pairs and saved 6.85 ms per pair at the median.
 The last 24 medians were 361.25 and 359.65 ms. All outputs matched. Only the instruction reduction is established.
 
+#### Integrated self-build at c552790f
+
+On workhorse, the release compiler counted 244,241 lines in `src/driver`.
+Build a reference with one worker. Run the following command 100 times and compare each image with the reference using `cmp`.
+
+```sh
+./build/formula build src/driver -q --threads 16 --release --cache never --format json -o build/gate-final
+```
+
+Discard 20 warm-ups. The 80 compiler-reported times ranged from 230.20 to 1,077 ms.
+The median was 269.40 ms (906,611 lines/s). The last 24 builds had a median of 434.15 ms.
+Only 17 of 80 builds met the 244.241 ms limit. All images matched the reference.
+The median residual load was 3.94 CPU equivalents by the `/proc/stat` method above.
+The median missed the target. This run does not isolate the effect of contention.
+
 ### Combined validation at 7c85b79b
 
 The integration combines `2ba74222`, `master` at `1893ef8e` and the consumer changes through `dce4ceb1`.
