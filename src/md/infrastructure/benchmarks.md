@@ -65,6 +65,10 @@ Each program stresses one part of the code generator that the others do not, so 
 - **`bench --compare <old> <new>`** reads two results files of the same measure and prints, for each benchmark in both, the formula cost of each, its change, the change of the instructions, and the ratio to C of each file; the last row is the geometric mean. After the table, it names each benchmark that is in one file only, and each benchmark whose result changed (a result `-` is unknown and not compared). A performance round runs `bench` before and after, and compares.
 - **Opt-in.** A cost depends on the host and its load, so `bench` is not part of `test` or of `nix flake check`.
 
+## Compiler build times
+
+Sections 1–3 of the benchmarks page show a fixed compiler snapshot. `formulatool site` draws the charts and fills the tables from `benchmarks/compiler-results.tsv`. The 16-thread Formula rows also supply the last points of the scaling chart. The phase chart shows each phase as a share of the sum of the three phase medians. That sum can differ from the median build time. Section 4 uses the runtime results from `benchmarks/results.tsv`.
+
 ## Refused forms
 
 - **The table of `benchmarks/README.md` as the source of the site.** It is a rounded view that a person copies; the site would parse Markdown, and `--compare` could not read it.
