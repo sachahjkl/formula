@@ -9,7 +9,7 @@
   [LPF](../features/lpf.md) adds short positive paths in the current document only. It visits at most 256 body nodes.
 - `formula explain root module.name errors` follows a final enum result with a named zero.
   An unresolved return widens the result to all named failures. No inferred result changes the public signature.
-- The phase C proof uses dominating guards on the same SSA length. It excludes slice checks.
+- The phase C proof uses dominating guards on the same SSA operands for element and slice checks.
 - [Scoped services](../features/context.md#scoped-services-direct-call-experiment) specialize direct calls from tests or `main`.
   The prototype accepts two active modules with one operation each. Message-driven workspaces reject bindings.
 - [Test reuse](tests_as_code.md) reports exclusions for each image. The runner still executes every test.
@@ -182,6 +182,25 @@ Use the existing removal and cleanup. No additional pass, traversal, graph or so
 Baseline: `build/formula` SHA-256 `311ed26b846e1549c8033c19093b450b62c506b70252668db983506fa9a188cc`.
 These counts concern the final allocated IR. They do not measure assembly speed or compiler throughput.
 Keep an unguarded path at a merge, an unrelated length and a changed descriptor as negative tests.
+
+**Slice endpoints in phase C.** Lowering checks the explicit high endpoint against the source length, then the explicit low endpoint against the high endpoint.
+An omitted high endpoint uses the source length for the low check. Equality permits empty slices. A length fact does not prove endpoint order.
+The optimizer uses the exact lowered operands, including the actual length load. A capacity, a different descriptor or a load after mutation gives no proof.
+
+The IR encodes an inclusive slice check as `endpoint <u (limit + 1)`. Reuse the bounded dominator walk when the exclusive limit is the exact SSA addition of one.
+Prove `endpoint <=u limit` and exclude an all-ones limit, because its increment wraps to zero.
+A matching signed guard proves both facts if the endpoint is nonnegative. A matching unsigned guard also needs proof that the limit cannot wrap.
+A constant endpoint can use a stronger constant lower bound on the same limit. Use comparisons without incrementing that lower bound.
+Keep each unproved check in its original order, with its source place. No call result or merge of unrelated edges establishes a range.
+
+| Procedure, final allocated release IR | Slice checks before | Slice checks after |
+|---|---:|---:|
+| `library/binary/elf` `parse_header` | 13 | 0 |
+| `library/binary/git_pack` `read` | 15 | 13 |
+| `library/binary/elf` `parse_program_header`, `parse_section_header`, `program_header_bytes`, `section_header_bytes` | 2 each | 2 each |
+
+The four remaining ELF paths use `elf_range_within`. Its inlined boolean result joins multiple edges.
+Proving those ranges needs facts about unsigned subtraction and the successful inputs to that join.
 
 **Measured separately on workhorse.** Compare release compilers at `c4d9ae80` and `c104dfa4` with the same library.
 The fixture cycles through `12:34:56`, `23:59:59.125`, `09:10:11` and `00:00:00` for four million calls to `parse_plain_time`.
