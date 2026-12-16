@@ -270,12 +270,26 @@ or unavailable analyzer supplies no evidence. Do not infer use from source text.
 Use the findings before filtering. Keep the diagnostic out of forced migration.
 Never suppress a mandatory error or exempt an entire group.
 
-A2012 (`arena-use-after-reset`) follows successful byte allocations from a
-local fixed arena. Copies and subslices share the original region. A reset
-ends only the suffix after its mark. A clear ends every live region.
-Report an element access or a returned view, including a return through a
-deferred clear. Cite the allocation and the first operation that ended it.
-Stop at uncertain control flow or mutation. See [arena diagnostics](../infrastructure/program_properties.md#6-arena-diagnostics-ordering-not-addresses).
+A2012 (`arena-use-after-reset`) follows successful byte, slice and pointer allocations
+from a local fixed or growing arena. A local mark on a growing arena parameter
+can also start a proof.
+An explicit allocator from that growing arena supplies the same region to
+known standard library allocation calls. Follow local copies of these views,
+marks and allocators by checked binding identity.
+
+A reset ends only the suffix after its mark. A clear or destroy ends every
+live region. Check deferred releases in reverse order after evaluating the
+return expressions. Cite the allocation and the first operation that ended
+its region. Report storage accesses and returns that carry the stale view.
+A successful zero-size allocation has no storage. Require evidence of
+nonempty storage before reporting a returned view.
+
+Follow at most 128 straight-line statements per proof and 128 expression
+nodes per statement. Discard the proof at uncertain control flow, mutable aliases
+or calls with unknown effects. A mark on a parameter says nothing about earlier
+allocations. Do not equate distinct pointer parameters or infer allocator
+provenance through fields, context or a call to a wrapper.
+See the [initial fixed-arena design](../infrastructure/program_properties.md#6-arena-diagnostics-ordering-not-addresses).
 
 ## Shared edit checks
 
