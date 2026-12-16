@@ -302,14 +302,18 @@ return expressions. Cite the allocation and the first operation that ended
 its region. Report storage accesses and returns that carry the stale view.
 A successful zero-size allocation has no storage. Require evidence of
 nonempty storage before reporting a returned view.
+Two plain reads of the same checked local binding give an empty subslice,
+even if the bound is unknown. Exclude reference bindings and static locals.
+Do not treat matching expressions as equal bounds.
 
 Follow at most 128 straight-line statements per proof and 128 expression
 nodes per statement. Analyze at most four nested helper calls and 128 helper
-statements per procedure. In helpers, accept positional arguments and a
-limited set of success and failure returns. Analyze each helper in a separate
-state. A failure path with unknown effects requires a caller guard that exits
-on failure. Discard the proof at uncertain control flow, mutable aliases or
-calls with unknown effects on the continuation.
+statements per procedure. Map positional and named arguments to checked helper
+parameters. For omitted arguments, accept only boolean, integer, string and
+nil literals as defaults. Analyze each helper in a separate state and accept
+a limited set of success and failure returns. If a failure path has unknown effects,
+require a caller guard that exits on failure. Discard the proof at uncertain control
+flow, mutable aliases or calls with unknown effects on the continuation.
 A mark on a parameter says nothing about earlier allocations. Do not equate
 distinct pointer parameters or infer the allocator from the implicit context.
 See the [initial fixed-arena design](../infrastructure/program_properties.md#6-arena-diagnostics-ordering-not-addresses).
