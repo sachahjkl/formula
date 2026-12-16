@@ -286,6 +286,15 @@ can also start a proof.
 An explicit allocator from that growing arena supplies the same region to
 known standard library allocation calls. Follow local copies of these views,
 marks and allocators by checked binding identity.
+Inspect checked direct calls when they pass a known arena pointer or allocator.
+For a supported helper, prove that its first result on success comes from
+that argument. Associate it with the region at the call site. The standard
+library's whole-file read supplies allocated bytes through its explicit
+allocator, including an empty result for an empty file.
+Follow an allocator returned directly from a known arena or copied from
+another proven allocator argument.
+Track explicitly initialized fields of local records without default values.
+Follow record copies by value. An unsupported field write ends the proof.
 
 A reset ends only the suffix after its mark. A clear or destroy ends every
 live region. Check deferred releases in reverse order after evaluating the
@@ -295,10 +304,14 @@ A successful zero-size allocation has no storage. Require evidence of
 nonempty storage before reporting a returned view.
 
 Follow at most 128 straight-line statements per proof and 128 expression
-nodes per statement. Discard the proof at uncertain control flow, mutable aliases
-or calls with unknown effects. A mark on a parameter says nothing about earlier
-allocations. Do not equate distinct pointer parameters or infer allocator
-provenance through fields, context or a call to a wrapper.
+nodes per statement. Analyze at most four nested helper calls and 128 helper
+statements per procedure. In helpers, accept positional arguments and a
+limited set of success and failure returns. Analyze each helper in a separate
+state. A failure path with unknown effects requires a caller guard that exits
+on failure. Discard the proof at uncertain control flow, mutable aliases or
+calls with unknown effects on the continuation.
+A mark on a parameter says nothing about earlier allocations. Do not equate
+distinct pointer parameters or infer the allocator from the implicit context.
 See the [initial fixed-arena design](../infrastructure/program_properties.md#6-arena-diagnostics-ordering-not-addresses).
 
 ## Shared edit checks

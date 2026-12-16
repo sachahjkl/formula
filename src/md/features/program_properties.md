@@ -406,12 +406,14 @@ allocates scratch and resets to the mark. The header survives. A view of scratch
 Recognize resolved arena operations, not procedure names. Track direct local arenas, nested local marks and allocation sites in straight-line code.
 Push a region at a mark. A reset to a known mark ends allocations since that mark, including nested regions.
 New allocations after reset get fresh identities even when their addresses repeat. Invalidate deeper marks after resetting an outer mark. Destruction ends all regions.
-Start with fixed arenas only.
+Track fixed and growing arenas. A mark on a growing arena parameter gives a boundary for later allocations.
 Carry origins through direct copies and subslices. A use after a known end cites the allocation, reset and use.
 Check returns against deferred destruction before the value leaves the procedure.
 
 For the first diagnostic, stop tracking a proof across an unresolved alias, escaping storage, unknown reset, loop or ambiguous join.
-Do not use missing evidence to optimize. Leave field-sensitive storage, allocator callbacks and cross-procedure summaries for separate decisions.
+For a checked direct helper call, follow the returned view from an explicit arena pointer or allocator argument.
+Treat failure separately from success. Reject unknown calls on a path that contributes to the proof.
+Do not use missing evidence to optimize. Leave arbitrary pointer aliases and allocator callbacks outside the analysis.
 Keep [resource ownership](resource_contracts.md) distinct: an owner can remain live while some of its views are dead.
 
 **Deciding case.** Keep one view before a mark and one after it. Reset, allocate at the same address and read all three.

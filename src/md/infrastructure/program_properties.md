@@ -15,7 +15,7 @@
 - [Scoped services](../features/context.md#scoped-services-direct-call-experiment) specialize direct calls from tests or `main`.
   Bindings replace all marked operations of a module. Message-driven workspaces reject bindings.
 - [Test reuse](tests_as_code.md) reports exclusions for each image. The runner still executes every test.
-- [A2012](../features/analyzers.md) checks local views of fixed and growing arenas on request. It gives no lifetime guarantee across calls.
+- [A2012](../features/analyzers.md) checks local views of fixed and growing arenas on request. It follows proven origins through direct calls.
 - [Diff and impact](../features/command_line.md) use checked declarations and references.
   Indirect calls, generic instances, aliases and generated code can make coverage partial. Diff does not compare inferred effects.
 
@@ -32,7 +32,7 @@ Paths start at the repository root. Existing procedures have file references. Re
 | Lengths | Compare early removal with the current late pass on ordinary guards | Parsing `requires` |
 | Services | Bind two providers through direct calls in an isolated test root | General callback capture or task inheritance |
 | Tests | Explain why an actual harness cannot reuse results | Reading or publishing a cached pass |
-| Arenas | Warn on a proven use after a fixed arena reset | Inferring arbitrary allocator or pointer lifetimes |
+| Arenas | Warn on a proven use after a fixed or growing arena reset | Inferring arbitrary allocator or pointer lifetimes |
 | Errors | List possible failures from one last-result enum | Enforcing public ceilings or deleting code |
 | Diff | Compare two supplied roots and print one impact path | Git manipulation, merge or build invalidation |
 
@@ -389,8 +389,13 @@ That is not a proof of one arena region. Do not overload `Resource_Local.tempora
 
 **Recognition.** Initially recognize only checked declarations from the actual `std:memory` module in `library/memory/memory.fm`.
 Use module and declaration identity plus verified argument and result positions. Resolve aliases; ignore unrelated procedures with the same name.
-Start with `arena_make`, `arena_mark`, `arena_reset`, `arena_clear` and `arena_allocate_bytes` over a local fixed array.
-Do not infer a view from an arbitrary `Allocator`, a growing arena or a returned pointer.
+Recognize fixed and growing arena operations. Treat the checked `std:os.read_entire_file` declaration as an allocator-backed source.
+Its success result can be empty, so a plain return of that view does not prove a stale storage escape.
+For other direct calls, bind explicit arguments to checked parameter slots and inspect the callee body.
+Seed only the arena pointers and allocators with known provenance. A callee cannot mutate the caller's analysis state.
+Require a proven origin for the first successful result. Map it back to the caller's region at the call site.
+Analyze a documented failure exit separately. Ignore unknown work on that exit only when the caller rejects failure.
+Bound recursion and total work. Analyze no allocator callback or indirect call.
 Use an opt-in diagnostic producer in `src/checker/quality.fm:quality_catalog` with a procedure declaration trigger.
 Use the existing analyzer policy for severity and suppression. Do not add an unconditional extra pass through `check_contracts`.
 The latter can skip resource work entirely for a program without unique or retained types.
