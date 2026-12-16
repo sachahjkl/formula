@@ -537,9 +537,12 @@ Keep one shortest stable path per affected declaration. Store and print each pre
 Collapse cycles by a visited set, and distinguish direct references from transitive references.
 Reuse checked effect calls for runtime calls in omitted defaults and copied expansion bodies.
 Keep the checked expression and the first omission site separately, including for recursive defaults.
-Attribute omitted defaults to the omission site and calls in an expansion to the expansion site.
+Attribute omitted defaults to the omission site. Attribute each nested expansion and its calls to the caller's outer expansion site.
+Do not treat a token in a copied body as a token in the procedure that defined it.
 An explicit argument does not depend on the unused default expression.
 Compare the set of checked references at each site. A newly resolved reference does not change the site's other bindings.
+Pair a removed target with an added target only when one of each remains at that site and role.
+For an ambiguous set, report each removal and addition separately.
 Retain references used to compute bit-field widths regardless of whether a field value is supplied.
 Link a procedure alias only where the checked target and visible alias agree. Preserve the resolved call independently of the alias spelling.
 Give relocated declarations a location change, not a new identity, unless location-dependent semantics differ.
@@ -554,6 +557,7 @@ Print the first step and the declaration at the end of one shortest proof. Do no
 Report a proven call through local storage as a resolved call. An unproven reassignment leaves a coverage gap.
 Propagate effects to aliases even when the target has no declaration row.
 The JSON report includes declaration changes, binding changes and input changes alongside effects and reverse references.
+Include public visibility in declaration summaries. Include the relevant fingerprint on both sides of a declaration change.
 
 **Acceptance.** Compare a root against itself under different worker counts and checkout prefixes.
 Then change only a default argument, reorder two fields, delete a selected overload, move a `#file` use and edit a skipped `#load` input.

@@ -1,6 +1,8 @@
 #+build linux, windows
 #module inspection_cli
 
+#import "std:encoding/json"
+#import "std:memory"
 #import "std:os"
 #import "std:path"
 #import "std:strings"
@@ -21,6 +23,13 @@ run_query :: proc(t: ^testing.T, command: []string) -> string {
 	if !testing.expect_value(t, error, os.Error.None) do return ""
 	if !testing.expect(t, result.exit_code == 0, string(result.stderr_bytes)) do return ""
 	return string(result.stdout_bytes)
+}
+
+@(private = "file")
+inspection_json_string :: proc(value: json.Value, steps: ..json.Path_Step) -> string {
+	field, _ := json.path(value, ..steps)
+	text, _ := json.as_string(field)
+	return text
 }
 
 @(test)
@@ -49,8 +58,67 @@ test_inspection :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(changed, "app.extra: added") &&
 		!strings.contains(changed, "app.member") && !strings.contains(changed, "app.place"), changed)
 	impact := run_query(t, {compiler, "impact", after, "app.leaf"})
-	testing.expect(t, strings.contains(impact, "direct: app.middle\ntransitive: app.top via app.middle\n") &&
-		!strings.contains(impact, "app.member"), impact)
+	testing.expect(t, strings.contains(impact, "direct: app.top\n") &&
+		!strings.contains(impact, "app.middle") && !strings.contains(impact, "app.member"), impact)
+}
+
+@(test)
+test_inspection_nested_expansion_sites :: proc(t: ^testing.T) {
+	compiler, found := os.lookup_env("FORMULA_TEST_BIN")
+	if !testing.expect(t, found, "the test needs the compiler path") do return
+	folder, failure := os.make_directory_temp("", "formula expansion sites *")
+	if !testing.expect_value(t, failure, .None) do return
+	defer _ = os.remove_all(folder)
+
+	before := path.join(folder, "before")
+	after := path.join(folder, "after")
+	caller :: "#module app\ncaller :: proc() -> int { return outer() + outer() }\n"
+	old_outer :: "#module app\nouter :: proc() -> int #expand { return inner() }\n"
+	new_outer :: "#module app\nouter :: proc() -> int #expand { return replacement() }\n"
+	inner :: `#module app
+inner :: proc() -> int #expand { return leaf() }
+replacement :: proc() -> int #expand { return leaf() }
+leaf :: proc() -> int { return 1 }
+`
+	for directory in ([2]string {before, after}) {
+		if !testing.expect_value(t, os.make_directory(directory), .None) do return
+		outer := old_outer if directory == before else new_outer
+		if !testing.expect_value(t, os.write_entire_file(path.join(directory, "caller.fm"), transmute([]u8) caller), .None) ||
+			!testing.expect_value(t, os.write_entire_file(path.join(directory, "outer.fm"), transmute([]u8) outer), .None) ||
+			!testing.expect_value(t, os.write_entire_file(path.join(directory, "inner.fm"), transmute([]u8) inner), .None) do return
+	}
+
+	for target in ([2]string {"app.inner", "app.leaf"}) {
+		impact := run_query(t, {compiler, "impact", before, target})
+		role := "" if target == "app.inner" else " (expanded call)"
+		expected, allocation_error := strings.concatenate({"direct: app.caller", role, "\n"}, context.allocator)
+		if !testing.expect_value(t, allocation_error, .None) do return
+		testing.expect(t, strings.contains(impact, expected) && !strings.contains(impact, "direct: app.outer") &&
+			!strings.contains(impact, "direct: app.inner"), impact)
+	}
+
+	answer := run_query(t, {compiler, "diff", before, after, "--format", "json"})
+	root, parse_error := json.parse(answer)
+	if !testing.expect_value(t, parse_error.kind, .None) do return
+	defer json.destroy(&root)
+	array, _ := json.path(root, "events")
+	events, array_ok := json.as_array(array)
+	if !testing.expect(t, array_ok, answer) do return
+	count := 0
+	last_token := i64(0)
+	for event in events {
+		if inspection_json_string(event, "event") != "binding" do continue
+		testing.expect_value(t, inspection_json_string(event, "subject", "name"), "app.caller")
+		testing.expect_value(t, inspection_json_string(event, "role"), "expansion")
+		testing.expect_value(t, inspection_json_string(event, "before", "name"), "app.inner")
+		testing.expect_value(t, inspection_json_string(event, "after", "name"), "app.replacement")
+		field, _ := json.path(event, "token")
+		token, token_ok := json.as_i64(field)
+		testing.expect(t, token_ok && token > last_token, answer)
+		last_token = token
+		count += 1
+	}
+	testing.expect_value(t, count, 2)
 }
 
 @(test)
@@ -171,9 +239,13 @@ WIDTH :: 3
 Flags :: bit_field u8 { value: u8 | WIDTH }
 added :: proc() -> int { return 1 }
 stable :: proc() -> int { return 2 }
+first :: proc() -> int { return 3 }
+second :: proc() -> int { return 4 }
 copied :: proc() -> int { callback := stable; return callback() }
 mix :: proc(value: int = stable()) -> int { return value }
 mixed :: proc() -> int { return mix() }
+choice :: proc(value: int = first() + second()) -> int { return value }
+chosen :: proc() -> int { return choice() }
 imported :: proc(value: int = dependency.alias()) -> int { return value }
 omitted :: proc() -> int { return imported() }
 supplied :: proc() -> int { return imported(0) }
@@ -186,8 +258,16 @@ main :: proc() {}
 	after := path.join(folder, "after")
 	wider, width_error := strings.replace_all(source, "WIDTH :: 3", "WIDTH :: 4", context.allocator)
 	if !testing.expect_value(t, width_error, .None) do return
-	revised, replace_error := strings.replace_all(wider, "value: int = stable()", "value: int = added() + stable()", context.allocator)
-	if !testing.expect_value(t, replace_error, .None) do return
+	revised := wider
+	for change in ([3][2]string {
+		{"value: int = stable()", "value: int = added() + stable()"},
+		{"value: int = first() + second()", "value: int = added() + stable()"},
+		{"copied :: proc() -> int { callback := stable; return callback() }", "@(private) copied :: proc() -> int { return stable() + 1 }"},
+	}) {
+		replace_error: memory.Allocator_Error
+		revised, replace_error = strings.replace_all(revised, change[0], change[1], context.allocator)
+		if !testing.expect_value(t, replace_error, .None) do return
+	}
 	for directory in ([2]string {before, after}) {
 		if !testing.expect_value(t, os.make_directory(directory), .None) do return
 		imported_directory := path.join(directory, "dependency")
@@ -203,12 +283,56 @@ main :: proc() {}
 	diff := run_query(t, {compiler, "diff", before, after, "--format", "json"})
 	testing.expect(t, strings.contains(diff, "app.mixed: binding changed: (none) -> app.added") &&
 		!strings.contains(diff, "app.mixed: binding changed: app.stable") &&
-		strings.contains(diff, "app.Flags: layout changed") && strings.contains(diff, `"event":"layout"`) &&
-		strings.contains(diff, `"coverage":"complete"`) &&
-		strings.contains(diff, `"event":"binding"`) &&
 		!strings.contains(diff, `"file":"shared.fm"`) &&
 		strings.contains(diff, `"event":"removed","subject":{"name":"app.hidden","module":"","file":"old.fm"`) &&
 		strings.contains(diff, `"event":"added","subject":{"name":"app.hidden","module":"","file":"new.fm"`), diff)
+	root, parse_error := json.parse(diff)
+	if !testing.expect_value(t, parse_error.kind, .None) do return
+	defer json.destroy(&root)
+	testing.expect_value(t, inspection_json_string(root, "coverage"), "complete")
+	array, _ := json.path(root, "events")
+	events, array_ok := json.as_array(array)
+	if !testing.expect(t, array_ok, diff) do return
+	layout_found, body_found, visibility_found := false, false, false
+	removed, added := 0, 0
+	for event in events {
+		kind := inspection_json_string(event, "event")
+		subject := inspection_json_string(event, "subject", "name")
+		if kind == "layout" && subject == "app.Flags" {
+			old_layout := inspection_json_string(event, "before", "layout")
+			new_layout := inspection_json_string(event, "after", "layout")
+			layout_found = len(old_layout) == 64 && len(new_layout) == 64 && old_layout != new_layout &&
+				inspection_json_string(event, "before", "signature") == inspection_json_string(event, "after", "signature")
+		}
+		if kind == "body" && subject == "app.copied" {
+			old_body := inspection_json_string(event, "before", "body")
+			new_body := inspection_json_string(event, "after", "body")
+			body_found = len(old_body) == 64 && len(new_body) == 64 && old_body != new_body
+		}
+		if kind == "signature" && subject == "app.copied" {
+			old_public, _ := json.path(event, "before", "public")
+			new_public, _ := json.path(event, "after", "public")
+			was_public, old_ok := json.as_bool(old_public)
+			is_public, new_ok := json.as_bool(new_public)
+			visibility_found = old_ok && new_ok && was_public && !is_public
+		}
+		if kind == "binding" && subject == "app.chosen" && inspection_json_string(event, "role") == "default reference" {
+			old_target, old_ok := json.path(event, "before")
+			new_target, new_ok := json.path(event, "after")
+			old_name := inspection_json_string(old_target, "name")
+			new_name := inspection_json_string(new_target, "name")
+			if old_ok && new_ok && json.is_null(new_target) && (old_name == "app.first" || old_name == "app.second") {
+				removed += 1
+			} else if old_ok && new_ok && json.is_null(old_target) && (new_name == "app.added" || new_name == "app.stable") {
+				added += 1
+			} else {
+				testing.expect(t, false, diff)
+			}
+		}
+	}
+	testing.expect(t, layout_found && body_found && visibility_found, diff)
+	testing.expect_value(t, removed, 2)
+	testing.expect_value(t, added, 2)
 	width := run_query(t, {compiler, "impact", before, "app.WIDTH"})
 	testing.expect(t, strings.contains(width, "direct: app.Flags"), width)
 	alias := run_query(t, {compiler, "impact", before, "dependency.alias"})
