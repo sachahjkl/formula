@@ -28,6 +28,8 @@ The base library declares the record `Context` with these fields:
 
 The loader finishes the program's imports before it adds the hosted modules. This keeps runtime-only dependencies out of workspace results. A module that the program also imports stays visible.
 
+The lexer records possible reads of the context alongside the existing token facts. Without a read, the loader can omit the allocator module and its platform bindings. An insert or an open workspace can supply more code, so both keep the module available. Reachability still decides what enters the binary.
+
 A reachable allocator field, a copy of `context` or a call to `context_default()` keeps the allocator defaults. A copy can expose both fields. Reporting a check alone does not require the heap. On Windows, cursor and COM pointers use individual global initializers. A module-wide initializer kept unrelated data in every program that loaded the Windows memory bindings.
 
 - **An allocation with no allocator is a fault of the program.** A debug build stops at it with the reason (`target.DEBUG`); a release build returns `.Invalid_Argument`.
