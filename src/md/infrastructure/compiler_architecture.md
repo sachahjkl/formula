@@ -266,6 +266,12 @@ A small set, chosen for the code that modus is: many small procedures, records p
 | D | `loops_vectorize`, `values_pair`, `opt_loops_unroll`, `opt_operations_fuse` | Vector loops, pairs of f64 lanes, unrolling of small inner loops, the fused multiply-add and the and-not where the machine has them (`Machine.operations`: `--cpu=x86-64-v3` on amd64) |
 | E | `opt_dead_remove` after a rewrite, `opt_slot_stores_sink` after inlining, `ir_compact`, `opt_compares_sink` | Live inputs resolved, dead values removed, the stores of each argument at its call, dense arrays for the allocator, each comparison next to the select that reads it |
 
+Phase C uses the [length proof](program_properties.md) after load forwarding and value numbering.
+The existing dominator walk follows a branch outcome only through a single-predecessor successor.
+For an element check on the same resolved length, `K <= length` proves `index < K` safe.
+With `K < length`, equality with `K` is safe too. Both constants must be nonnegative.
+Comparing them directly avoids overflow. A different length after a descriptor change needs its own proof.
+
 `opt_fold_and_cfg` runs rounds of folding, cleanup of the control flow (jump threading, merging of blocks), if-conversion when allowed, and removal of dead values, until a round changes nothing.
 
 If only the dead-code sweep changes a round, the next round starts with CFG cleanup. The sweep removes no input of a live fold. It can expose a jump trampoline or make an arm short enough for if-conversion.
