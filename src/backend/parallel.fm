@@ -12,6 +12,7 @@
 // thread counts, guaranteeing byte-for-byte identical binaries (`--threads 1 == N`).
 
 #import "std:memory"
+#import "std:collections"
 #import "std:os"
 #import "std:sort"
 #import "std:threads"
@@ -45,8 +46,10 @@ Proc_Emit_Task :: struct {
 	code_len:     u32,
 	first_patch:  u32,
 	patch_count:  u32,
-	first_rodata_op: u32,
-	rodata_op_count: u32,
+	first_rodata_op:    u32,
+	rodata_op_count:    u32,
+	first_source_place: int,
+	source_place_count: int,
 	// The worker could not finish the procedure (its arena ran low, or its code overflowed the buffer): the main thread
 	// generates it again at its place in symbol order, through the same path. Not a refusal of the IR path, which no
 	// thread can undo.
@@ -173,9 +176,12 @@ codegen_worker_init :: proc(w: ^Codegen_Worker_State) -> bool {
 		inline_cache     = ir.Inline_Cache {base = main_cg.inline_cache.base, deep = main_cg.inline_cache.deep, symbol_count = main_cg.inline_cache.symbol_count},
 	}
 	wcg.ssa_arena = w.ssa_arena
-	w.ssa_arena   = memory.Arena {}
-	w.worker_cg   = wcg
-	w.init_ok     = true
+	if main_cg.source_places.allocator.procedure != nil {
+		wcg.source_places.allocator = memory.arena_allocator(a)
+	}
+	w.ssa_arena = memory.Arena {}
+	w.worker_cg = wcg
+	w.init_ok   = true
 	return true
 }
 
@@ -211,6 +217,7 @@ codegen_worker_run :: proc(w: ^Codegen_Worker_State) {
 		code_start  := wcg.code.length
 		first_patch := wcg.patch_count
 		first_ro    := wcg.rodata_op_count
+		first_source_place := wcg.source_places.count
 
 		if w.procedure_results != nil do wcg.procedure_result = &w.procedure_results[task_idx]
 		emit_procedure_traced(wcg, task.sym_id, w.worker_id)
@@ -225,11 +232,12 @@ codegen_worker_run :: proc(w: ^Codegen_Worker_State) {
 			}
 		}
 		if wcg.failed || wcg.code.overflowed {
-			wcg.code.length       = code_start
-			wcg.code.overflowed   = false
-			wcg.patch_count       = first_patch
-			wcg.rodata_op_count   = first_ro
-			wcg.bounds_stub_count = 0
+			wcg.code.length         = code_start
+			wcg.code.overflowed     = false
+			wcg.patch_count         = first_patch
+			wcg.rodata_op_count     = first_ro
+			wcg.source_places.count = first_source_place
+			wcg.bounds_stub_count   = 0
 			wcg.failed = false
 			task.retry_on_main_thread = true
 			continue
@@ -242,6 +250,8 @@ codegen_worker_run :: proc(w: ^Codegen_Worker_State) {
 		task.patch_count     = wcg.patch_count - first_patch
 		task.first_rodata_op = first_ro
 		task.rodata_op_count = wcg.rodata_op_count - first_ro
+		task.first_source_place = first_source_place
+		task.source_place_count = wcg.source_places.count - first_source_place
 	}
 }
 
@@ -309,7 +319,7 @@ emit_procedure :: proc(cg: ^Codegen, sym_id: u32) {
 	}
 	sym.code_offset      = cg.code.length
 	cg.proc_symbol       = sym_id
-	cg.is_entry_main     = cg.target != .Modus && (sym_id == p.entry_symbol || (p.entry_symbol == 0 && sym.module_index == 0 && sym.name == "entry" && p.types[sym.type_id].field_count == 0))
+	cg.is_entry_main     = procedure_is_entry(p, sym_id, cg.target)
 	cg.bounds_stub_count = 0
 	switch cg.machine.architecture {
 	case .amd64:
@@ -363,11 +373,13 @@ profile_procedure_part :: proc(profile: ^checker.Native_Profile, part: trace.Par
 }
 
 @(private = "file")
-profile_procedure_span :: proc(program: ^checker.Program, symbol: int, span: checker.Procedure_Span) {
+profile_procedure_span :: proc(program: ^checker.Program, symbol: int, span: checker.Procedure_Span, retried: bool = false) {
 	if span.end_ns <= span.start_ns do return
 	profile := program.native_profile
 	thread  := span.worker + 1
-	fields  := trace.Procedure {name = program.symbols[symbol].name, assembly = span.path == .Assembly}
+	fields := trace.Procedure {
+		name = program.symbols[symbol].name, symbol = u32(symbol), assembly = span.path == .Assembly, .retried,
+	}
 	trace.complete(profile.log, .Procedure, trace.Tick(span.start_ns), trace.Tick(span.end_ns - span.start_ns), &fields, thread)
 	if span.lower_start_ns == 0 do return
 	lowered   := span.lower_start_ns + span.lower_ns
@@ -801,7 +813,7 @@ emit_all_procedures :: proc(
 			}
 			if task == nil || task.retry_on_main_thread {
 				if profile != nil && int(sid) < len(program.procedure_spans) {
-					profile_procedure_span(program, int(sid), program.procedure_spans[sid])
+					profile_procedure_span(program, int(sid), program.procedure_spans[sid], retried = true)
 				}
 				align_proc_entry(&cg.code)
 				emit_procedure_traced(cg, sid, 0)
@@ -814,6 +826,17 @@ emit_all_procedures :: proc(
 				merged_start := cg.code.length
 				s.code_offset = merged_start
 				s.code_size   = task.code_len
+
+				if task.source_place_count > 0 {
+					first  := task.first_source_place
+					places := wcg.source_places.data[first:first + task.source_place_count]
+					delta  := int(merged_start) - int(task.code_start)
+
+					for index in 0..<len(places) do places[index].code_offset += delta
+
+					allocated := collections.append_slice(&cg.source_places, places) == .None
+					if !codegen_allocated(program, allocated, len(places) * size_of(checker.Workspace_Source_Place), " bytes to the source map") do return false
+				}
 
 				if task.code_len > 0 {
 					code := wcg.code.data[task.code_start:task.code_start + task.code_len]

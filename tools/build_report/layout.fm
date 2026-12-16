@@ -3,6 +3,7 @@
 #import "../../src/checker"
 #import "std:devenv/build_profile"
 #import "std:memory"
+#import "std:sort"
 
 LAYOUT_MAP_CELLS :: 96
 
@@ -12,6 +13,7 @@ Structure_Layout :: struct {
 	ranges:      []build_profile.Layout_Range,
 	map:         [LAYOUT_MAP_CELLS]u8,
 	padding:     int,
+	suggestion:  build_profile.Layout_Suggestion,
 }
 
 Structure_Layouts :: struct {
@@ -22,41 +24,51 @@ Structure_Layouts :: struct {
 
 Dependency_Link :: struct {
 	target, distance: int,
-	cycle: bool,
+	cycle:     bool,
+	first_hop: u32,
 }
 
 Dependency_Module :: struct {
 	path: string,
-	direct, transitive: []Dependency_Link,
-	cycle_length:       int,
+	direct, transitive, incoming:  []Dependency_Link,
+	cycle_length, cycle_first_hop: int,
 }
 
 // Derived data lives in the report workspace and expires with the report.
 structure_layouts :: proc(report: ^Report) -> (Structure_Layouts, bool) {
-	allocator := memory.arena_allocator(&report.workspace.arena)
-	count     := 0
+	allocator      := memory.arena_allocator(&report.workspace.arena)
+	count, largest := 0, 0
 
 	for declaration in report.declarations {
-		if declaration.kind == .Type && declaration.type.kind == .Struct && declaration.type.alignment != 0 do count += 1
+		if declaration.kind != .Type || declaration.type.kind != .Struct || declaration.type.alignment == 0 do continue
+		count  += 1
+		largest = max(largest, int(report.workspace.sub.types[declaration.type.index].field_count))
 	}
 
+	alignments, alignment_error := memory.make_slice_non_zeroed(int, largest, allocator)
+	if alignment_error != .None do return {}, false
 	rows, error := memory.make_slice(Structure_Layout, count, allocator)
 	if error != .None do return {}, false
 	by_declaration, lookup_error := memory.make_slice(int, len(report.declarations), allocator)
 	if lookup_error != .None do return {}, false
 	by_type, type_error := memory.make_slice(int, int(report.workspace.sub.type_count), allocator)
 	if type_error != .None do return {}, false
-	used, initial := 0, -1
+	used, initial, initial_savings, first_padded := 0, 0, 0, -1
 
 	for declaration, index in report.declarations {
 		if declaration.kind != .Type || declaration.type.kind != .Struct || declaration.type.alignment == 0 do continue
-		source := checker.workspace_struct_fields(&report.workspace, declaration.type)
+		source   := checker.workspace_struct_fields(&report.workspace, declaration.type)
+		info     := &report.workspace.sub.types[declaration.type.index]
+		ordinary := !info.is_packed && !info.is_raw_union && !info.has_placed_fields &&
+		!info.is_soa && !info.is_aosoa && info.kind_data.record.explicit_align == 0
 		fields, fields_error := memory.make_slice_non_zeroed(build_profile.Layout_Field, len(source), allocator)
 		if fields_error != .None do return {}, false
 
 		for field, position in source {
 			reference       := checker.workspace_type_data(&report.workspace, i64(declaration.workspace), field.type_id)
 			fields[position] = {name = field.name, type_name = reference.name, offset = int(field.offset), size = reference.size}
+			alignments[position] = reference.alignment
+			ordinary = ordinary && field.flags == {} && field.metadata == nil && reference.alignment > 0
 		}
 
 		ranges, ranges_error := build_profile.layout_ranges(declaration.type.size, fields, allocator)
@@ -64,7 +76,17 @@ structure_layouts :: proc(report: ^Report) -> (Structure_Layouts, bool) {
 		row := &rows[used]
 		row^ = {declaration = index, .fields, .ranges}
 		fill_structure_map(row, declaration.type.size)
-		if initial < 0 && row.padding > 0 && len(fields) >= 3 do initial = used
+		if first_padded < 0 && row.padding > 0 && len(fields) >= 3 do first_padded = used
+		if ordinary {
+			suggestion, suggestion_error := build_profile.layout_suggestion(declaration.type.size,
+				declaration.type.alignment, fields, alignments[:len(fields)], allocator)
+			if suggestion_error == .None do row.suggestion = suggestion
+			if suggestion_error != .None && suggestion_error != .Invalid_Argument do return {}, false
+		}
+		if row.suggestion.savings > initial_savings {
+			initial         = used
+			initial_savings = row.suggestion.savings
+		}
 		by_declaration[index] = used + 1
 		if by_type[declaration.type.index] == 0 do by_type[declaration.type.index] = used + 1
 		used += 1
@@ -76,7 +98,8 @@ structure_layouts :: proc(report: ^Report) -> (Structure_Layouts, bool) {
 		}
 	}
 
-	return {.rows, .by_declaration, initial = max(0, initial)}, true
+	if initial_savings == 0 do initial = max(0, first_padded)
+	return {.rows, .by_declaration, .initial}, true
 }
 
 @(private = "file")
@@ -114,29 +137,36 @@ dependency_modules :: proc(report: ^Report) -> ([]Dependency_Module, bool) {
 
 	graph, graph_error := build_profile.dependency_graph(count, imports, allocator)
 	if graph_error != .None do return nil, false
-	scratch, scratch_error := memory.make_slice_non_zeroed(int, count * 3, allocator)
+	scratch, scratch_error := memory.make_slice_non_zeroed(int, count * 4, allocator)
 	if scratch_error != .None do return nil, false
-	forward, reverse, queue := scratch[:count], scratch[count:2 * count], scratch[2 * count:]
+	forward, reverse := scratch[:count], scratch[count:2 * count]
+	queue, first_hop := scratch[2 * count:3 * count], scratch[3 * count:]
 
 	for index in 0..<count {
-		if !build_profile.dependency_distances(&graph, index, forward, reverse, queue) do return nil, false
-		direct_count, reach_count := 0, 0
+		if !build_profile.dependency_routes(&graph, index, forward, reverse, queue, first_hop) do return nil, false
+		direct_count, reach_count, incoming_count := 0, 0, 0
 
 		for distance, target in forward {
 			if distance == 1 do direct_count += 1
 			if distance == 1 || (distance > 1 && target != index) do reach_count += 1
+			if reverse[target] == 1 do incoming_count += 1
 		}
 
-		links, links_error := memory.make_slice_non_zeroed(Dependency_Link, reach_count, allocator)
+		links, links_error := memory.make_slice_non_zeroed(Dependency_Link, reach_count + incoming_count, allocator)
 		if links_error != .None do return nil, false
-		direct, transitive := 0, direct_count
+		direct, transitive, incoming := 0, direct_count, reach_count
 
 		for distance, target in forward {
-			link := Dependency_Link {.target, .distance, cycle = reverse[target] > 0}
+			if reverse[target] == 1 {
+				links[incoming] = {.target, distance = 1, cycle = distance > 0}
+				incoming       += 1
+			}
+			if distance < 1 || (target == index && distance > 1) do continue
+			link := Dependency_Link {.target, .distance, cycle = reverse[target] > 0, first_hop = u32(first_hop[target])}
 			if distance == 1 {
 				links[direct] = link
 				direct       += 1
-			} else if distance > 1 && target != index {
+			} else {
 				links[transitive] = link
 				transitive       += 1
 			}
@@ -145,10 +175,23 @@ dependency_modules :: proc(report: ^Report) -> ([]Dependency_Module, bool) {
 		modules[index] = {
 			path         = program.modules[index].output_path,
 			direct       = links[:direct_count],
-			transitive   = links[direct_count:],
+			transitive   = links[direct_count:reach_count],
+			incoming     = links[reach_count:],
 			cycle_length = forward[index],
+			cycle_first_hop = first_hop[index],
 		}
 	}
 
 	return modules, true
+}
+
+// The target must be reachable from source. Use the cycle hop when they are equal.
+// Each suffix takes a shortest path too, so no complete paths need to be retained.
+dependency_next_hop :: proc(modules: []Dependency_Module, source, target: int) -> int {
+	node := &modules[source]
+	if source == target do return node.cycle_first_hop
+	index, found := sort.binary_search(node.transitive, Dependency_Link { .target }, proc(left, right: Dependency_Link) -> int {
+			return left.target - right.target
+		})
+	return int(node.transitive[index].first_hop) if found else target
 }

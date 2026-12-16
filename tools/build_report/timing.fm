@@ -7,38 +7,31 @@
 #import "std:memory"
 #import "std:os"
 
-TIMING_BINS :: 384
-
 Timing_Band :: struct {
 	name:       string,
 	start, end: i64,
 	kind:       build_profile.Timing_Kind,
 }
 
-Timing_Run :: struct {
-	first, end: int,
-	kind:       build_profile.Timing_Kind,
-}
-
 Timing_Lane :: struct {
 	slot:      int,
-	runs:      [TIMING_BINS]Timing_Run,
-	run_count: int,
-}
-
-Timing_Activity :: struct {
-	span: build_profile.Timing_Span,
-	slot: u32,
+	intervals: []build_profile.Cost_Interval,
 }
 
 Timing :: struct {
-	duration:     i64,
+	duration: i64,
+	sequential_nanoseconds: i64,
 	phases:       [trace.PHASE_COUNT]Timing_Band,
 	check_passes: [5]Timing_Band,
-	check_pass_count:      int,
-	procedure_nanoseconds: i64,
-	assembly_nanoseconds:  i64,
-	part_nanoseconds:      [4]i64,
+	check_pass_count: int,
+	total_procedure_nanoseconds: i64,
+	procedure_nanoseconds:       []i64,
+	hotspots: []build_profile.Cost_Rank,
+	generation_coverage:      build_profile.Cost_Coverage,
+	longest_lane_nanoseconds: i64,
+	longest_lane_slot:        int,
+	assembly_nanoseconds:     i64,
+	part_nanoseconds:         [4]i64,
 	lanes:      [checker.MAX_COMPILER_THREADS]Timing_Lane,
 	lane_count: int,
 	memory_samples: []checker.Profile_Memory,
@@ -48,7 +41,7 @@ Timing :: struct {
 	@(private) arena: memory.Arena,
 	@(private) log: trace.Trace,
 	@(private) recorder: checker.Native_Profile,
-	@(private) activity: collections.Array(Timing_Activity),
+	@(private) activity: collections.Array(build_profile.Cost_Interval),
 }
 
 @(private = "file")
@@ -68,8 +61,9 @@ receive_timing :: proc(data: rawptr, record: ^trace.Record) {
 	start    := i64(record.start) - timing.origin
 	duration := i64(record.duration)
 	if record.phase != .Complete || duration <= 0 do return
-	end  := start + duration
-	kind := build_profile.Timing_Kind.Unobserved
+	end      := start + duration
+	kind     := build_profile.Timing_Kind.Unobserved
+	interval := build_profile.Cost_Interval {procedure = -1}
 
 	switch trace.Kind(record.kind) {
 	case .Phase:
@@ -89,8 +83,12 @@ receive_timing :: proc(data: rawptr, record: ^trace.Record) {
 		}
 		return
 	case .Procedure:
-		timing.procedure_nanoseconds += duration
-		if (^trace.Procedure)(record.fields).assembly do timing.assembly_nanoseconds += duration
+		procedure := (^trace.Procedure)(record.fields)
+		timing.total_procedure_nanoseconds += duration
+		if procedure.assembly do timing.assembly_nanoseconds += duration
+		interval.procedure = int(procedure.symbol)
+		interval.assembly  = procedure.assembly
+		interval.retried   = procedure.retried
 		kind = .Generate
 	case .Procedure_Part:
 		part := (^trace.Procedure_Part)(record.fields).part
@@ -101,7 +99,9 @@ receive_timing :: proc(data: rawptr, record: ^trace.Record) {
 	}
 
 	if record.thread > 0 && record.thread <= checker.MAX_COMPILER_THREADS && !timing.incomplete {
-		failure := collections.array_append(&timing.activity, {span = {start, end, kind}, slot = record.thread - 1})
+		interval.span = {start, end, kind}
+		interval.slot = int(record.thread) - 1
+		failure      := collections.array_append(&timing.activity, interval)
 		timing.incomplete = failure != .None
 	}
 }
@@ -111,7 +111,7 @@ start_timing :: proc(report: ^Report, parent: ^checker.Program) {
 	reserved: bool
 	timing.arena, reserved = os.arena_reserve(64 * 1024 * 1024)
 	if !reserved do return
-	timing.activity = collections.array_make(Timing_Activity, 0, memory.arena_allocator(&timing.arena))
+	timing.activity = collections.array_make(build_profile.Cost_Interval, 0, memory.arena_allocator(&timing.arena))
 	timing.log      = trace.trace_make()
 	mask := trace.kind_bit(.Phase) | trace.kind_bit(.Check_Pass) | trace.kind_bit(.Procedure) | trace.kind_bit(.Procedure_Part)
 	_     = trace.add_sink(&timing.log, {kinds = mask, receive = receive_timing, data = timing})
@@ -135,47 +135,79 @@ finish_timing :: proc(report: ^Report) {
 	timing.memory_samples = timing.recorder.memory_samples[:timing.recorder.memory_count]
 
 	// Stop the axis at the last compiler phase. Report collection follows it.
-	for phase in timing.phases do timing.duration = max(timing.duration, phase.end)
+	for phase in timing.phases {
+		if phase.end <= phase.start do continue
+		timing.sequential_nanoseconds += max(0, phase.end - max(timing.duration, phase.start))
+		timing.duration = max(timing.duration, phase.end)
+	}
 
 	for sample in timing.memory_samples {
 		timing.memory_used_scale     = max(timing.memory_used_scale, sample.workspace.used + sample.workers.used)
 		timing.memory_capacity_scale = max(timing.memory_capacity_scale, sample.workspace.capacity + sample.workers.capacity)
 	}
 
-	bins: [checker.MAX_COMPILER_THREADS][TIMING_BINS]build_profile.Timing_Bin
+}
 
-	for activity in collections.array_to_slice(&timing.activity) {
-		build_profile.timing_add_span(bins[activity.slot][:], timing.duration, activity.span)
+// Adapts the trace on the worker, after the workspace snapshot fixes the procedure indices.
+prepare_costs :: proc(report: ^Report) {
+	timing := &report.timing
+	defer destroy_timing(report)
+	recorded        := collections.array_to_slice(&timing.activity)
+	storage         := &report.settings_arena
+	procedure_count := len(report.procedures)
+	nanoseconds, times_ok := memory.arena_allocate_slice(storage, i64, procedure_count)
+	if times_ok do timing.procedure_nanoseconds = nanoseconds
+	if len(recorded) == 0 do return
+
+	intervals, intervals_ok := memory.arena_allocate_slice(storage, build_profile.Cost_Interval, len(recorded))
+	if !intervals_ok {
+		timing.incomplete = true
+		return
+	}
+	ranks, ranks_ok  := memory.arena_allocate_slice(storage, build_profile.Cost_Rank, procedure_count)
+	edges, edges_ok  := memory.arena_allocate_slice(&timing.arena, build_profile.Cost_Edge, 2 * len(recorded))
+	timing.incomplete = timing.incomplete || !times_ok || !ranks_ok || !edges_ok
+
+	for interval, index in recorded {
+		procedure         := procedure_index(report, interval.procedure)
+		interval.procedure = procedure
+		intervals[index]   = interval
+		if procedure < 0 do continue
+		duration := interval.end - interval.start
+		if times_ok do nanoseconds[procedure] += duration
+		if ranks_ok do build_profile.cost_add_attempt(&ranks[procedure], interval)
 	}
 
-	for slot in 0..<len(bins) {
-		row   := &timing.lanes[timing.lane_count]
-		index := 0
+	timing.hotspots = build_profile.cost_rank(ranks)
+	build_profile.cost_order_intervals(intervals)
 
-		for index < TIMING_BINS {
-			kind  := bins[slot][index].kind
-			first := index
-			index += 1
+	first, edge_count: int
 
-			for index < TIMING_BINS && bins[slot][index].kind == kind do index += 1
+	for first < len(intervals) {
+		slot := intervals[first].slot
+		end  := first + 1
 
-			if kind == .Unobserved do continue
-			row.runs[row.run_count] = {first, index, kind}
-			row.run_count += 1
+		for end < len(intervals) && intervals[end].slot == slot do end += 1
+
+		lane := intervals[first:end]
+		timing.lanes[timing.lane_count] = {slot, lane}
+		timing.lane_count += 1
+		if edges_ok {
+			count, work := build_profile.cost_generation_edges(lane, edges[edge_count:])
+			edge_count  += count
+			if work > timing.longest_lane_nanoseconds {
+				timing.longest_lane_nanoseconds = work
+				timing.longest_lane_slot        = slot
+			}
 		}
-
-		if row.run_count != 0 {
-			row.slot = slot
-			timing.lane_count += 1
-		}
+		first = end
 	}
 
-	os.arena_release(timing.arena)
-	timing.arena    = {}
-	timing.activity = {}
+	timing.generation_coverage = build_profile.cost_coverage(edges[:edge_count])
 }
 
 destroy_timing :: proc(report: ^Report) {
 	os.arena_release(report.timing.arena)
-	report.timing.arena = {}
+	report.timing.arena    = {}
+	report.timing.activity = {}
 }

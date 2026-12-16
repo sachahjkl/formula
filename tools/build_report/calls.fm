@@ -1,0 +1,218 @@
+#module build_report
+
+#import "../../src/checker"
+#import "../../src/codegen"
+#import "std:arch/amd64"
+#import "std:collections"
+#import "std:devenv/build_profile"
+#import "std:memory"
+#import "std:os"
+
+Call_Root :: enum u8 { None, Entry, Initializer, Export, Workspace, Startup, Arguments, Stack_Contract }
+
+Call_Procedure :: struct {
+	root:      Call_Root,
+	reachable: bool,
+	static_references, indirect_calls, unresolved_transfers: int,
+	undecoded: bool,
+}
+
+Generic :: struct {
+	using group:  build_profile.Generic_Group,
+	name, module: string,
+}
+
+Calls :: struct {
+	graph:      build_profile.Call_Graph,
+	paths:      build_profile.Call_Paths,
+	procedures: []Call_Procedure,
+	generics:   []Generic,
+	ready, generics_ready: bool,
+}
+
+prepare_calls :: proc(report: ^Report) {
+	if len(report.by_symbol) == 0 do return
+	allocator := memory.arena_allocator(&report.workspace.arena)
+	temporary := memory.growing_arena_make(os.heap_allocator())
+	defer memory.growing_arena_destroy(&temporary)
+	scratch := memory.growing_arena_allocator(&temporary)
+	prepare_generics(report, allocator)
+	if report.output.available do prepare_call_graph(report, allocator, scratch)
+}
+
+@(private = "file")
+prepare_generics :: proc(report: ^Report, allocator: Allocator) {
+	program   := report.workspace.sub
+	instances := program.poly_instances[:program.poly_instance_count]
+	count     := 0
+
+	for specialization in instances {
+		if specialization.is_proc do count += 1
+	}
+
+	input, error := memory.make_slice_non_zeroed(build_profile.Generic_Instance, count, allocator)
+	if error != .None do return
+	storage, storage_error := memory.make_slice_non_zeroed(build_profile.Generic_Group, count, allocator)
+	if storage_error != .None do return
+	times := report.timing.procedure_nanoseconds
+	used  := 0
+
+	for specialization in instances {
+		if !specialization.is_proc do continue
+		procedure := procedure_index(report, int(specialization.result_id))
+		item      := build_profile.Generic_Instance {template = int(specialization.template_sym), .procedure}
+		if procedure >= 0 {
+			item.code_bytes = i64(report.procedures[procedure].size)
+			if procedure < len(times) do item.generation_nanoseconds = times[procedure]
+		}
+		input[used] = item
+		used       += 1
+	}
+
+	groups := build_profile.generic_groups(input, storage)
+	generics, generics_error := memory.make_slice_non_zeroed(Generic, len(groups), allocator)
+	if generics_error != .None do return
+
+	for group, index in groups {
+		source         := &program.symbols[group.template]
+		generics[index] = {.group, name = source.name, module = checker.module_output_name(program, source.module_index)}
+	}
+
+	report.calls.generics       = generics
+	report.calls.generics_ready = true
+}
+
+@(private = "file")
+call_target :: proc(ranges: []build_profile.Address_Range, offset: i64) -> int {
+	if offset < 0 || offset > i64(max(u32)) do return -1
+	range, found := build_profile.address_lookup(ranges, int(offset))
+	return range.index if found && range.start == int(offset) else -1
+}
+
+@(private = "file")
+observe_calls :: proc(code: []u8, range: build_profile.Address_Range, ranges: []build_profile.Address_Range,
+	node: ^Call_Procedure, observations: ^collections.Array(build_profile.Call_Edge)) -> bool {
+	offset := u32(range.start)
+
+	for offset < u32(range.end) {
+		instruction, decoded := amd64.instruction_decode(code, offset)
+		if !decoded {
+			node.undecoded = true
+			break
+		}
+		offset += instruction.length
+		observation, target, kind := build_profile.call_instruction(&instruction, i64(offset), i64(range.start), i64(range.end))
+		if observation == .Indirect do node.indirect_calls += 1
+		if observation != .Target do continue
+		procedure := call_target(ranges, target)
+		if procedure < 0 {
+			if kind != .Address do node.unresolved_transfers += 1
+			continue
+		}
+		if collections.array_append(observations, { range.index, procedure, kind }) != .None do return false
+	}
+
+	return true
+}
+
+@(private = "file")
+observe_rebased_addresses :: proc(output: ^checker.Workspace_Compile_Output, ranges: []build_profile.Address_Range,
+	nodes: []Call_Procedure, observations: ^collections.Array(build_profile.Call_Edge)) -> bool {
+	for rebase in output.rebases {
+		offset := int(rebase)
+		if offset > len(output.image) - 8 do continue
+		target := u64(read(output.image[offset:offset + 8], u64le))
+		if target >= u64(output.code_size) do continue
+		procedure := call_target(ranges, i64(target))
+		if procedure < 0 do continue
+		if rebase >= output.rodata_start {
+			nodes[procedure].static_references += 1
+		} else if source, found := build_profile.address_lookup(ranges, offset); found && source.end - offset >= 8 {
+			if collections.array_append(observations, { source.index, procedure, .Address }) != .None do return false
+		}
+	}
+
+	return true
+}
+
+@(private = "file")
+record_call_roots :: proc(report: ^Report, ranges: []build_profile.Address_Range,
+	nodes: []Call_Procedure, roots: []int, scratch: Allocator) -> (int, bool) {
+	program        := report.workspace.sub
+	symbols, error := memory.make_slice_non_zeroed(u32, int(program.symbol_count) + 1, scratch)
+	if error != .None do return 0, false
+	count := codegen.image_roots(program, .Workspace, symbols)
+	used  := 0
+
+	for symbol in symbols[:count] {
+		index := procedure_index(report, int(symbol))
+		if index < 0 || nodes[index].root != .None do continue
+		item := &program.symbols[symbol]
+		root := Call_Root.Stack_Contract
+		if symbol == program.entry_symbol {
+			root = .Entry
+		} else if i64(item.code_offset) == report.workspace.output.startup_place {
+			root = .Startup
+		} else if item.is_init {
+			root = .Initializer
+		} else if item.is_export {
+			root = .Export
+		} else if item.module_index == 0 {
+			root = .Workspace
+		}
+		nodes[index].root = root
+		roots[used]       = index
+		used += 1
+	}
+
+	if index := call_target(ranges, report.workspace.output.initialize_arguments_place); index >= 0 && nodes[index].root == .None {
+		nodes[index].root = .Arguments
+		roots[used]       = index
+		used += 1
+	}
+	return used, true
+}
+
+@(private = "file")
+prepare_call_graph :: proc(report: ^Report, allocator, scratch: Allocator) {
+	output       := &report.workspace.output
+	count        := len(report.procedures)
+	nodes, error := memory.make_slice(Call_Procedure, count, allocator)
+	if error != .None do return
+	ranges, range_error := memory.make_slice(build_profile.Address_Range, count, scratch)
+	if range_error != .None do return
+	roots, root_error := memory.make_slice_non_zeroed(int, count, scratch)
+	if root_error != .None do return
+	queue, queue_error := memory.make_slice_non_zeroed(int, count, scratch)
+	if queue_error != .None do return
+	used := 0
+
+	for item, index in report.procedures {
+		nodes[index].reachable = output.reachable[item.symbol]
+		range, valid := build_profile.address_range(item.start, item.size, index)
+		if !valid || range.end > int(output.code_size) || range.end > len(output.image) do continue
+		ranges[used] = range
+		used        += 1
+	}
+
+	ranges = ranges[:used]
+	build_profile.address_index(ranges)
+	roots_used, roots_ok := record_call_roots(report, ranges, nodes, roots, scratch)
+	if !roots_ok do return
+	observations := collections.array_make(build_profile.Call_Edge, count, scratch)
+
+	for range in ranges {
+		if report.procedures[range.index].is_foreign do continue
+		if !observe_calls(output.image[:range.end], range, ranges, &nodes[range.index], &observations) do return
+	}
+
+	if !observe_rebased_addresses(output, ranges, nodes, &observations) do return
+	graph, graph_error := build_profile.call_graph(count, collections.array_to_slice(&observations), allocator)
+	if graph_error != .None do return
+	paths, path_error := build_profile.call_paths(&graph.outgoing, roots[:roots_used], queue, allocator)
+	if path_error != .None do return
+	report.calls.graph      = graph
+	report.calls.paths      = paths
+	report.calls.procedures = nodes
+	report.calls.ready      = true
+}

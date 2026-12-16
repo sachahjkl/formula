@@ -4,6 +4,7 @@
 // `backend.Register_Allocation`, and writes deterministic machine code with `std:arch/amd64` directly into
 // `codegen.Codegen.code` and `codegen.Codegen.patches`.
 
+#import "std:collections"
 #import "std:memory"
 #import "std:os"
 #import "std:lang/parser"
@@ -4626,7 +4627,7 @@ ssa_call_effects :: proc(cg: ^backend.Codegen, fn: ^ir.Ir_Function, convention: 
 		if op != .Call && op != .Intrinsic do continue
 		if !allocated {
 			n       := int(vcount + 1)
-			raw, ok := memory.arena_allocate_bytes(&cg.ssa_arena, n * 12, 4)
+			raw, ok := memory.arena_allocate_bytes(fn.arena, n * 12, 4)
 			if #unlikely(!ok) do return false
 			words    := ([^]u32)(raw_data(raw))
 			gprs      = words[:vcount]
@@ -4657,6 +4658,18 @@ ssa_call_effects :: proc(cg: ^backend.Codegen, fn: ^ir.Ir_Function, convention: 
 	convention.call_float        = xmms
 	convention.call_result_bytes = results
 	return true
+}
+
+// Apply the same ABI and per-call constraints for selection and inspection.
+ssa_allocate :: proc(cg: ^backend.Codegen, program: ^checker.Program, fn: ^ir.Ir_Function, proc_abi: ^Abi_Descriptor, uses_sret: bool, observer: ^backend.Register_Observer = nil) -> (backend.Register_Allocation, bool) {
+	procedure_type := program.symbols[fn.symbol_id].type_id
+	convention     := backend.Register_Convention {}
+	convention.preserved_general, convention.preserved_float = abi_register_masks(proc_abi.preserved_registers)
+	convention.return_general, convention.return_float       = abi_result_registers(program, proc_abi, procedure_type)
+	if cg.is_entry_main && cg.has_ctx_runtime do convention.fixed_general = u32(1) << encoder.R15
+	convention.no_simd = cg.no_simd
+	if !ssa_call_effects(cg, fn, &convention) do return {}, false
+	return backend.register_allocate(fn, fn.arena, &convention, uses_sret, cg.machine, cg.release, observer)
 }
 
 // Records why the selection refuses a procedure, for its internal error (`codegen.procedure_refusal_report`).
@@ -4699,7 +4712,7 @@ ssa_emit_procedure :: proc(cg: ^backend.Codegen, sym_id: u32) -> bool #no_bounds
 	phase_start := os.monotonic_nanoseconds() if measured else 0
 	if measured do cg.phase_lower_start_ns = phase_start
 	if p.lowering_sweep do ir.lower_sweep(&cg.ssa_arena, p, sym_id, startup_pointer)
-	fn, lower_failure := ir.lower_procedure(&cg.ssa_arena, p, sym_id, 0, startup_pointer)
+	fn, lower_failure := ir.lower_procedure(&cg.ssa_arena, p, sym_id, 0, startup_pointer, record_source_places = cg.source_places.allocator.procedure != nil)
 	if measured {
 		now := os.monotonic_nanoseconds()
 		cg.phase_lower_ns = now - phase_start
@@ -4748,13 +4761,7 @@ ssa_emit_procedure :: proc(cg: ^backend.Codegen, sym_id: u32) -> bool #no_bounds
 	aggregate_return_in_registers := fn.return_slot != ir.NO_VALUE && !uses_sret
 	is_naked := proc_abi.return_kind == .Naked
 
-	convention := backend.Register_Convention {}
-	convention.preserved_general, convention.preserved_float = abi_register_masks(proc_abi.preserved_registers)
-	convention.return_general, convention.return_float       = abi_result_registers(p, &proc_abi, sym.type_id)
-	if cg.is_entry_main && cg.has_ctx_runtime do convention.fixed_general = u32(1) << encoder.R15
-	convention.no_simd = cg.no_simd
-	if !ssa_call_effects(cg, &fn, &convention) do return ssa_refuse(cg)
-	alloc, aok := backend.register_allocate(&fn, &cg.ssa_arena, &convention, uses_sret, cg.machine, cg.release)
+	alloc, aok := ssa_allocate(cg, p, &fn, &proc_abi, uses_sret)
 	if measured do cg.phase_allocate_ns = os.monotonic_nanoseconds() - phase_start
 	if !aok do return ssa_refuse(cg)
 	defer if measured do cg.phase_select_end_ns = os.monotonic_nanoseconds()
@@ -5139,131 +5146,10 @@ ssa_emit_procedure :: proc(cg: ^backend.Codegen, sym_id: u32) -> bool #no_bounds
 		emit_addr_patchable(cg, encoder.R15, .Data, cg.ctx_def_data_off)
 	}
 
-	// Emit basic blocks in loop-aware order.
-	for oi in u32(0)..<alloc.block_order_count {
-		blk      := alloc.block_order[oi]
-		next_blk := alloc.block_order[oi + 1] if oi + 1 < alloc.block_order_count else ir.NO_BLOCK
-
-		if alloc.is_loop_header[blk] {
-			ssa_emit_align_16(&cg.code)
-		}
-		em.block_offsets[blk] = cg.code.length
-		em.block_emitted[blk] = true
-		em.spill_end = 0
-
-		list       := &fn.block_instructions[blk]
-		skip_cmp_v := fused_compares[blk]
-		ops        := fn.ops
-
-		k := u32(0)
-
-		for k < list.count {
-			v  := list.items[k]
-			op := ops[v]
-			if v == skip_cmp_v || (u64(op) < 64 && ((SSA_NO_EMIT_OP_MASK >> u64(op)) & 1) != 0) {
-				k += 1
-				continue
-			}
-			if op == .Load && cg.release && k + 1 < list.count && use_counts[v] == 1 {
-				next := list.items[k + 1]
-				if ops[next] == .Shift_Right && ssa_load_high_part(&em, v, next) {
-					k += 2
-					continue
-				}
-			}
-			// Fuse adjacent `Multiply(a, b)` + `Mul_High(a, b)` into one `mulx` (x86-64-v3) or `mul r64` (`RDX:RAX`).
-			// A product whose add takes its scale (`ssa_scaled_add`) holds `x * m`, which `mul` does not give: the add
-			// applied its scale to the whole product (`3 + 72 * 3` of `u128` gave `3 + 72 * 24`, fuzz seed 16409).
-			if op == .Multiply && k + 1 < list.count && fn.types[v] == .Integer_64 && !(cg.release && em.scaled[v] > 0) {
-				v2 := list.items[k + 1]
-				if fn.ops[v2] == .Mul_High && fn.types[v2] == .Integer_64 {
-					a1 := ir.ir_operand(&fn, ir.Value_Id(fn.operand_a[v]))
-					b1 := ir.ir_operand(&fn, ir.Value_Id(fn.operand_b[v]))
-					a2 := ir.ir_operand(&fn, ir.Value_Id(fn.operand_a[v2]))
-					b2 := ir.ir_operand(&fn, ir.Value_Id(fn.operand_b[v2]))
-					if (a1 == a2 && b1 == b2) || (a1 == b2 && b1 == a2) {
-						lo_reg := em.alloc.value_reg[v]
-						hi_reg := em.alloc.value_reg[v2]
-						if level_v3(cg.machine) {
-							ra_h := em.alloc.value_reg[a1] if (fn.ops[a1] != .Constant && fn.ops[a1] != .Slot && fn.ops[a1] != .Global_Address && fn.ops[a1] != .Rodata_Address && fn.ops[a1] != .Procedure_Address) else backend.SPILLED
-							rb_h := em.alloc.value_reg[b1] if (fn.ops[b1] != .Constant && fn.ops[b1] != .Slot && fn.ops[b1] != .Global_Address && fn.ops[b1] != .Rodata_Address && fn.ops[b1] != .Procedure_Address) else backend.SPILLED
-							src_r: u8
-							if rb_h == encoder.RDX {
-								src_r = ssa_use_gpr(&em, a1, encoder.RCX)
-							} else if ra_h == encoder.RDX {
-								src_r = ssa_use_gpr(&em, b1, encoder.RCX)
-							} else {
-								src_r = ssa_use_gpr(&em, b1, encoder.RCX)
-								ssa_materialize_gpr(&em, a1, encoder.RDX)
-							}
-							lo_dst := lo_reg if lo_reg != backend.SPILLED else encoder.RAX
-							hi_dst := hi_reg if hi_reg != backend.SPILLED else (encoder.RCX if lo_dst != encoder.RCX else encoder.RAX)
-							if hi_dst == lo_dst {
-								lo_dst = encoder.RAX
-								hi_dst = encoder.RCX
-							}
-							encoder.emit_mulx(&cg.code, hi_dst, lo_dst, src_r)
-							ssa_store_gpr(&em, v, lo_dst)
-							ssa_store_gpr(&em, v2, hi_dst)
-							k += 2
-							continue
-						}
-						rb := ssa_use_gpr(&em, b1, encoder.RCX)
-						ssa_materialize_gpr(&em, a1, encoder.RAX)
-						encoder.emit_mul(&cg.code, rb)
-						if lo_reg == encoder.RDX {
-							encoder.emit_mov(&cg.code, encoder.RCX, encoder.RDX)
-							encoder.emit_mov(&cg.code, encoder.RDX, encoder.RAX)
-							if hi_reg != backend.SPILLED && hi_reg != encoder.RCX do encoder.emit_mov(&cg.code, hi_reg, encoder.RCX)
-							ssa_store_gpr(&em, v2, hi_reg if hi_reg != backend.SPILLED else encoder.RCX)
-						} else {
-							if lo_reg != backend.SPILLED && lo_reg != encoder.RAX do encoder.emit_mov(&cg.code, lo_reg, encoder.RAX)
-							ssa_store_gpr(&em, v, lo_reg if lo_reg != backend.SPILLED else encoder.RAX)
-							if hi_reg != backend.SPILLED && hi_reg != encoder.RDX do encoder.emit_mov(&cg.code, hi_reg, encoder.RDX)
-							ssa_store_gpr(&em, v2, hi_reg if hi_reg != backend.SPILLED else encoder.RDX)
-						}
-						k += 2
-						continue
-					}
-				}
-			}
-			// Fuse adjacent `Add(a, b)` + `Add_Carry(hi, sum, a|b)` into `add; adc dst_hi, 0` (zero `cmp`!).
-			if op == .Add && k + 1 < list.count && fn.types[v] == .Integer_64 {
-				v2 := list.items[k + 1]
-				if fn.ops[v2] == .Add_Carry && fn.types[v2] == .Integer_64 {
-					a1      := ir.ir_operand(&fn, ir.Value_Id(fn.operand_a[v]))
-					b1      := ir.ir_operand(&fn, ir.Value_Id(fn.operand_b[v]))
-					hi_in   := ir.ir_operand(&fn, ir.Value_Id(fn.operand_a[v2]))
-					lo_sum  := ir.ir_operand(&fn, ir.Value_Id(fn.operand_b[v2]))
-					lo_orig := ir.ir_operand(&fn, ir.Value_Id(fn.operand_c[v2]))
-					lo_reg  := em.alloc.value_reg[v]
-					hi_reg  := em.alloc.value_reg[v2]
-					if lo_sum == v && (lo_orig == a1 || lo_orig == b1) && lo_reg != backend.SPILLED && hi_reg != backend.SPILLED && lo_reg != hi_reg {
-						a_reg := em.alloc.value_reg[a1] if u32(a1) < fn.value_count else backend.SPILLED
-						b_reg := em.alloc.value_reg[b1] if u32(b1) < fn.value_count else backend.SPILLED
-						if hi_reg != a_reg && hi_reg != b_reg {
-							// Materialize `hi_in` into `hi_reg` BEFORE `add` so flags are never clobbered.
-							ssa_materialize_gpr(&em, hi_in, hi_reg)
-							ra := ssa_use_gpr(&em, a1, encoder.RAX)
-							rb := ssa_use_gpr(&em, b1, encoder.RCX)
-							if lo_reg == ra {
-								encoder.emit_alu(&cg.code, encoder.ALU_ADD, lo_reg, rb)
-							} else if lo_reg == rb {
-								encoder.emit_alu(&cg.code, encoder.ALU_ADD, lo_reg, ra)
-							} else {
-								encoder.emit_mov(&cg.code, lo_reg, ra)
-								encoder.emit_alu(&cg.code, encoder.ALU_ADD, lo_reg, rb)
-							}
-							encoder.emit_alu_immediate(&cg.code, encoder.ALU_EXTENSION_ADC, hi_reg, 0) // adc hi_reg, 0
-							k += 2
-							continue
-						}
-					}
-				}
-			}
-			ssa_emit_instruction(&em, blk, v, next_blk, skip_cmp_v)
-			k += 1
-		}
+	if #unlikely(fn.source_places != nil) {
+		ssa_emit_blocks(&em, use_counts, true)
+	} else {
+		ssa_emit_blocks(&em, use_counts, false)
 	}
 
 	// Patch all forward inter-block jumps.
@@ -5377,4 +5263,174 @@ ssa_emit_procedure :: proc(cg: ^backend.Codegen, sym_id: u32) -> bool #no_bounds
 	sym.code_size = cg.code.length - sym.code_offset
 	if cache_eligible do procedure_cache_save(cg, &fn, &cache_calls, sym.code_offset, cache_first_patch)
 	return true
+}
+
+@(private = "file")
+ssa_record_source_place :: proc(em: ^Ssa_Emitter, value: ir.Value_Id, code_start: u32) #no_bounds_check {
+	cg := em.cg
+	if code_start == cg.code.length do return
+	place := em.function.source_places[value]
+	if !place.valid do return
+	rows := &cg.source_places
+	if rows.count > 0 {
+		previous := &rows.data[rows.count - 1]
+		if previous.code_offset == int(code_start) && previous.file == place.file && previous.offset == place.offset do return
+	}
+	row := checker.Workspace_Source_Place {symbol = cg.proc_symbol, code_offset = int(code_start), file = place.file, offset = place.offset}
+	if collections.array_append(rows, row) != .None do cg.failed = true
+}
+
+@(private = "file")
+ssa_emit_blocks :: proc(em: ^Ssa_Emitter, use_counts: []u32, $record_source_places: bool) #no_bounds_check {
+	cg    := em.cg
+	fn    := em.function
+	alloc := em.alloc
+
+	// Emit basic blocks in loop-aware order.
+	for oi in u32(0)..<alloc.block_order_count {
+		blk      := alloc.block_order[oi]
+		next_blk := alloc.block_order[oi + 1] if oi + 1 < alloc.block_order_count else ir.NO_BLOCK
+
+		if alloc.is_loop_header[blk] {
+			ssa_emit_align_16(&cg.code)
+		}
+		em.block_offsets[blk] = cg.code.length
+		em.block_emitted[blk] = true
+		em.spill_end = 0
+
+		list       := &fn.block_instructions[blk]
+		skip_cmp_v := em.fused_compares[blk]
+		ops        := fn.ops
+
+		k := u32(0)
+
+		for k < list.count {
+			v  := list.items[k]
+			op := ops[v]
+			if v == skip_cmp_v || (u64(op) < 64 && ((SSA_NO_EMIT_OP_MASK >> u64(op)) & 1) != 0) {
+				k += 1
+				continue
+			}
+			#if record_source_places {
+				code_start := cg.code.length
+			}
+			if op == .Load && cg.release && k + 1 < list.count && use_counts[v] == 1 {
+				next := list.items[k + 1]
+				if ops[next] == .Shift_Right && ssa_load_high_part(em, v, next) {
+					k += 2
+					continue
+				}
+			}
+			// Fuse adjacent `Multiply(a, b)` + `Mul_High(a, b)` into one `mulx` (x86-64-v3) or `mul r64` (`RDX:RAX`).
+			// A product whose add takes its scale (`ssa_scaled_add`) holds `x * m`, which `mul` does not give: the add
+			// applied its scale to the whole product (`3 + 72 * 3` of `u128` gave `3 + 72 * 24`, fuzz seed 16409).
+			if op == .Multiply && k + 1 < list.count && fn.types[v] == .Integer_64 && !(cg.release && em.scaled[v] > 0) {
+				v2 := list.items[k + 1]
+				if fn.ops[v2] == .Mul_High && fn.types[v2] == .Integer_64 {
+					a1 := ir.ir_operand(fn, ir.Value_Id(fn.operand_a[v]))
+					b1 := ir.ir_operand(fn, ir.Value_Id(fn.operand_b[v]))
+					a2 := ir.ir_operand(fn, ir.Value_Id(fn.operand_a[v2]))
+					b2 := ir.ir_operand(fn, ir.Value_Id(fn.operand_b[v2]))
+					if (a1 == a2 && b1 == b2) || (a1 == b2 && b1 == a2) {
+						lo_reg := em.alloc.value_reg[v]
+						hi_reg := em.alloc.value_reg[v2]
+						if level_v3(cg.machine) {
+							ra_h := em.alloc.value_reg[a1] if (fn.ops[a1] != .Constant && fn.ops[a1] != .Slot && fn.ops[a1] != .Global_Address && fn.ops[a1] != .Rodata_Address && fn.ops[a1] != .Procedure_Address) else backend.SPILLED
+							rb_h := em.alloc.value_reg[b1] if (fn.ops[b1] != .Constant && fn.ops[b1] != .Slot && fn.ops[b1] != .Global_Address && fn.ops[b1] != .Rodata_Address && fn.ops[b1] != .Procedure_Address) else backend.SPILLED
+							src_r: u8
+							if rb_h == encoder.RDX {
+								src_r = ssa_use_gpr(em, a1, encoder.RCX)
+							} else if ra_h == encoder.RDX {
+								src_r = ssa_use_gpr(em, b1, encoder.RCX)
+							} else {
+								src_r = ssa_use_gpr(em, b1, encoder.RCX)
+								ssa_materialize_gpr(em, a1, encoder.RDX)
+							}
+							lo_dst := lo_reg if lo_reg != backend.SPILLED else encoder.RAX
+							hi_dst := hi_reg if hi_reg != backend.SPILLED else (encoder.RCX if lo_dst != encoder.RCX else encoder.RAX)
+							if hi_dst == lo_dst {
+								lo_dst = encoder.RAX
+								hi_dst = encoder.RCX
+							}
+							encoder.emit_mulx(&cg.code, hi_dst, lo_dst, src_r)
+							ssa_store_gpr(em, v, lo_dst)
+							ssa_store_gpr(em, v2, hi_dst)
+							#if record_source_places {
+								ssa_record_source_place(em, v, code_start)
+								ssa_record_source_place(em, v2, code_start)
+							}
+							k += 2
+							continue
+						}
+						rb := ssa_use_gpr(em, b1, encoder.RCX)
+						ssa_materialize_gpr(em, a1, encoder.RAX)
+						encoder.emit_mul(&cg.code, rb)
+						if lo_reg == encoder.RDX {
+							encoder.emit_mov(&cg.code, encoder.RCX, encoder.RDX)
+							encoder.emit_mov(&cg.code, encoder.RDX, encoder.RAX)
+							if hi_reg != backend.SPILLED && hi_reg != encoder.RCX do encoder.emit_mov(&cg.code, hi_reg, encoder.RCX)
+							ssa_store_gpr(em, v2, hi_reg if hi_reg != backend.SPILLED else encoder.RCX)
+						} else {
+							if lo_reg != backend.SPILLED && lo_reg != encoder.RAX do encoder.emit_mov(&cg.code, lo_reg, encoder.RAX)
+							ssa_store_gpr(em, v, lo_reg if lo_reg != backend.SPILLED else encoder.RAX)
+							if hi_reg != backend.SPILLED && hi_reg != encoder.RDX do encoder.emit_mov(&cg.code, hi_reg, encoder.RDX)
+							ssa_store_gpr(em, v2, hi_reg if hi_reg != backend.SPILLED else encoder.RDX)
+						}
+						#if record_source_places {
+							ssa_record_source_place(em, v, code_start)
+							ssa_record_source_place(em, v2, code_start)
+						}
+						k += 2
+						continue
+					}
+				}
+			}
+			// Fuse adjacent `Add(a, b)` + `Add_Carry(hi, sum, a|b)` into `add; adc dst_hi, 0` (zero `cmp`!).
+			if op == .Add && k + 1 < list.count && fn.types[v] == .Integer_64 {
+				v2 := list.items[k + 1]
+				if fn.ops[v2] == .Add_Carry && fn.types[v2] == .Integer_64 {
+					a1      := ir.ir_operand(fn, ir.Value_Id(fn.operand_a[v]))
+					b1      := ir.ir_operand(fn, ir.Value_Id(fn.operand_b[v]))
+					hi_in   := ir.ir_operand(fn, ir.Value_Id(fn.operand_a[v2]))
+					lo_sum  := ir.ir_operand(fn, ir.Value_Id(fn.operand_b[v2]))
+					lo_orig := ir.ir_operand(fn, ir.Value_Id(fn.operand_c[v2]))
+					lo_reg  := em.alloc.value_reg[v]
+					hi_reg  := em.alloc.value_reg[v2]
+					if lo_sum == v && (lo_orig == a1 || lo_orig == b1) && lo_reg != backend.SPILLED && hi_reg != backend.SPILLED && lo_reg != hi_reg {
+						a_reg := em.alloc.value_reg[a1] if u32(a1) < fn.value_count else backend.SPILLED
+						b_reg := em.alloc.value_reg[b1] if u32(b1) < fn.value_count else backend.SPILLED
+						if hi_reg != a_reg && hi_reg != b_reg {
+							// Materialize `hi_in` into `hi_reg` BEFORE `add` so flags are never clobbered.
+							ssa_materialize_gpr(em, hi_in, hi_reg)
+							ra := ssa_use_gpr(em, a1, encoder.RAX)
+							rb := ssa_use_gpr(em, b1, encoder.RCX)
+							if lo_reg == ra {
+								encoder.emit_alu(&cg.code, encoder.ALU_ADD, lo_reg, rb)
+							} else if lo_reg == rb {
+								encoder.emit_alu(&cg.code, encoder.ALU_ADD, lo_reg, ra)
+							} else {
+								encoder.emit_mov(&cg.code, lo_reg, ra)
+								encoder.emit_alu(&cg.code, encoder.ALU_ADD, lo_reg, rb)
+							}
+							encoder.emit_alu_immediate(&cg.code, encoder.ALU_EXTENSION_ADC, hi_reg, 0) // adc hi_reg, 0
+							#if record_source_places {
+								ssa_record_source_place(em, v, code_start)
+								ssa_record_source_place(em, v2, code_start)
+							}
+							k += 2
+							continue
+						}
+					}
+				}
+			}
+			ssa_emit_instruction(em, blk, v, next_blk, skip_cmp_v)
+			#if record_source_places {
+				ssa_record_source_place(em, v, code_start)
+				if op == .Branch && skip_cmp_v != ir.NO_VALUE && ir.ir_operand(fn, ir.Value_Id(fn.operand_a[v])) == skip_cmp_v {
+					ssa_record_source_place(em, skip_cmp_v, code_start)
+				}
+			}
+			k += 1
+		}
+	}
 }

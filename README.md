@@ -144,12 +144,15 @@ To inspect a self-build, run this command from the repository root with the curr
 ```
 
 Select **Start** or press **Ctrl+R**. The window shows the time spent loading, checking and generating code for `src/driver`.
-Press **Ctrl+P** to find a procedure, declaration, input, diagnostic or binary region.
+Press **Ctrl+P** to find a view, procedure, declaration, input, diagnostic or binary region.
+Right-click a procedure in the ranking or procedure list to choose a destination.
+Use **Alt+Left** and **Alt+Right** to revisit views and procedures within the current build.
 
-- **Build**: Open **Treemap**. Select a module, then a procedure. Rebuild to compare procedure sizes with the previous successful build. **History** keeps the last 16 successful builds in this session.
-- **Inspect**: Browse the typed build result. Open **Binary** to inspect ELF sections and segments or PE sections and resources.
-- **Explore**: Compare source, IR and assembly. Select **Show in binary** to see the emitted bytes. Inspect structure padding and module dependencies.
-- **Trace**: Inspect phase durations, recorded worker activity and arena use. Memory samples show usage at each measurement point, not peak usage.
+- **Build**: Select a baseline in **Compare**. Follow a size change from a module to a procedure in **Treemap**. **History** keeps the last 16 successful builds in this session.
+- **Inspect**: Open **Binary**. Enter a virtual address (RVA for PE), or prefix a file offset with `+`. Select a section or resource to inspect its bytes.
+- **Explore**: Compare source, IR and assembly. Follow calls, paths from entry points, generic instances and string references. Try a different field order in **Structures** without changing the source. Use **Dependencies** to find importers and shortest paths.
+- **Trace**: Rank procedures by generation time. Zoom into worker activity. Inspect compiler phases, compile-time execution and arena use. The arena samples show usage at each measurement point.
+- **Passes**: Inspect inline decisions, IR changes and register allocation for the selected procedure. A release replay shows a separate optimization run. **Code** shows assembly from the original executable.
 
 For analysis without a window, import [`std:devenv/build_profile`](library/devenv/build_profile/).
 For example, pass `result.procedures` from `base:compiler` to `build_profile.procedure_summary` to get size counts and the largest procedures.

@@ -1,5 +1,41 @@
 # Build View
 
+## Following a symbol
+
+Use the procedure index within one report for all navigation. Keep back and
+forward history local to that report. A rebuild invalidates every such index.
+Only qualified output identities can cross the boundary between two builds.
+Retain bounded compact snapshots rather than workspaces. Prepare comparisons
+on the worker when the baseline changes.
+
+Expose reusable analysis in std:devenv/build_profile. The inspector adapts
+compiler data to plain records. Keep graph traversal, ranking, address lookup
+and layout experiments usable without the compiler or a display.
+
+Distinguish measured procedure generation from time spent checking a whole
+module. Attribute retries to the symbol that consumed the time. Preserve
+worker intervals for zoom. A pipeline path follows observed dependencies,
+not the sum of overlapping spans. Only count compile-time work that ran.
+
+Use recorded edges to explain direct calls and reachability. Keep address
+references separate from calls. Missing edges, indirect calls and roots must
+not become invented callers. Attribute specializations to their source generic.
+String references must come from real references to emitted data.
+
+Inspect the selected procedure on demand. Reuse the compiler's lowering,
+optimization and allocation passes. Label regenerated IR and distinguish it
+from the executable's bytes. Synchronize panes only at known source or
+instruction locations. Never infer correspondence from relative scroll offsets.
+Only a native debug workspace collects source places during selection. Keep the
+places of values that emit bytes. Rebase worker offsets when their code joins
+the image. Discard places from a failed attempt and collect them on retry.
+Report actual inline decisions and allocation locations when available.
+
+Show proposed field order separately from the checked layout. Restrict the
+experiment to ordinary structures and never edit source. Restrict address
+navigation to validated extents. A graph or table paints bounded visible
+work. Use the existing UI splitters, tooltips and menus.
+
 ## Profiles and navigation
 
 Keep the reusable calculations in `std:devenv/build_profile`. Accept plain records
