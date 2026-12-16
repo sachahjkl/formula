@@ -269,6 +269,79 @@ observe_inline :: proc(observer: ^Optimize_Observer, value: Value_Id, callee: u3
 	if observer != nil && observer.inline_decision != nil do observer.inline_decision(observer.data, value, callee, decision)
 }
 
+@(private = "file")
+Inline_Budget :: enum { Refused, Normal, Shared }
+
+@(private = "file")
+inline_callee_budget :: proc(program: ^checker.Program, cache: ^Inline_Cache, observer: ^Optimize_Observer, value: Value_Id, callee: u32, caller: u32, parent: u32) -> Inline_Budget #no_bounds_check #force_inline {
+	if callee == caller || (parent != 0 && callee == parent) {
+		observe_inline(observer, value, callee, .Recursive)
+		return .Refused
+	}
+	if callee == 0 || callee >= program.symbol_count {
+		observe_inline(observer, value, callee, .Invalid_Callee)
+		return .Refused
+	}
+	if inline_refused(cache, callee) {
+		observe_inline(observer, value, callee, .Cached_Refusal)
+		return .Refused
+	}
+	symbol := &program.symbols[callee]
+	if symbol.kind != .Proc || !symbol.checked || symbol.is_foreign || symbol.is_polymorphic || symbol.is_asm || symbol.is_expand || symbol.is_init || symbol.has_push_context || symbol.kind_data.procedure.local_count > INLINE_MAX_CALLEE_LOCALS {
+		observe_inline(observer, value, callee, .Ineligible)
+		inline_refuse(cache, callee)
+		return .Refused
+	}
+	if symbol.simd_bytes != 0 {
+		observe_inline(observer, value, callee, .Simd_Variant)
+		return .Refused
+	}
+	if symbol.is_cold {
+		observe_inline(observer, value, callee, .Cold)
+		inline_refuse(cache, callee)
+		return .Refused
+	}
+	shared := ((symbol.marks | program.symbols[caller].marks) & checker.SYMBOL_MARK_SHARED_CALLEE) != 0
+	if symbol.decl_node == parser.NO_NODE {
+		if symbol.kind_data.procedure.closure_info_id == 0 {
+			observe_inline(observer, value, callee, .No_Body)
+			inline_refuse(cache, callee)
+			return .Refused
+		}
+	} else {
+		declaration := &program.files[symbol.file_index].ast.nodes[symbol.decl_node]
+		if declaration.flags & parser.NODE_FLAG_FORCE_INLINE != 0 do shared = false
+		if declaration.c == parser.NO_NODE || (declaration.flags & parser.NODE_FLAG_FORCE_NO_INLINE) != 0 {
+			observe_inline(observer, value, callee, .No_Body if declaration.c == parser.NO_NODE else .Inline_Disabled)
+			inline_refuse(cache, callee)
+			return .Refused
+		}
+	}
+	if !shared do return .Normal
+	if symbol.kind_data.procedure.local_count > INLINE_SHARED_MAX_LOCALS {
+		observe_inline(observer, value, callee, .Callee_Budget)
+		return .Refused
+	}
+	return .Shared
+}
+
+@(private = "file")
+inline_call_fits :: proc(function: ^Ir_Function, value: Value_Id, callee: u32, callee_ir: ^Ir_Function, callee_fits: bool, budget: Inline_Budget, observer: ^Optimize_Observer) -> bool #no_bounds_check #force_inline {
+	if !callee_fits || (budget == .Shared && callee_ir.block_count > 1 && ir_value_work(callee_ir) > INLINE_SHARED_MAX_VALUES) {
+		observe_inline(observer, value, callee, .Callee_Budget)
+		return false
+	}
+	if callee_ir.return_slot != NO_VALUE && Value_Id(function.operand_b[value]) == NO_VALUE {
+		observe_inline(observer, value, callee, .Missing_Result_Slot)
+		return false
+	}
+	if ir_value_work(function) + ir_value_work(callee_ir) > INLINE_MAX_CALLER_INSTS {
+		observe_inline(observer, value, callee, .Caller_Budget)
+		return false
+	}
+	return true
+}
+
 // Inlines the small callees of `function`. At depth 0 it takes the deep form of each callee from `cache`; at depth 1,
 // inside a deep form, the base form. The inlining inside a callee skips its caller (`parent_sym`), so recursion is
 // never inlined: a caller that the deep form of a callee met prepares that callee itself, with itself skipped.
@@ -299,54 +372,8 @@ opt_inline_calls :: proc(function: ^Ir_Function, program: ^checker.Program, cach
 			callee_sym := function.operand_a[v]
 			// Each call that a deep form meets, before any rule skips it: a caller among them would be skipped here.
 			if met != nil do inline_met_add(function.arena, met, callee_sym)
-			if callee_sym == function.symbol_id || (parent_sym != 0 && callee_sym == parent_sym) {
-				observe_inline(observer, v, callee_sym, .Recursive)
-				continue
-			}
-			if callee_sym == 0 || callee_sym >= program.symbol_count {
-				observe_inline(observer, v, callee_sym, .Invalid_Callee)
-				continue
-			}
-			if inline_refused(cache, callee_sym) {
-				observe_inline(observer, v, callee_sym, .Cached_Refusal)
-				continue
-			}
-			cs := &program.symbols[callee_sym]
-			if cs.kind != .Proc || !cs.checked || cs.is_foreign || cs.is_polymorphic || cs.is_asm || cs.is_expand || cs.is_init || cs.has_push_context || cs.kind_data.procedure.local_count > INLINE_MAX_CALLEE_LOCALS {
-				observe_inline(observer, v, callee_sym, .Ineligible)
-				inline_refuse(cache, callee_sym)
-				continue
-			}
-			if cs.simd_bytes != 0 {
-				observe_inline(observer, v, callee_sym, .Simd_Variant)
-				continue
-			}
-			if cs.is_cold {
-				observe_inline(observer, v, callee_sym, .Cold)
-				inline_refuse(cache, callee_sym)
-				continue
-			}
-			limit_growth := ((cs.marks | program.symbols[function.symbol_id].marks) & checker.SYMBOL_MARK_SHARED_CALLEE) != 0
-			if cs.decl_node == parser.NO_NODE {
-				if cs.kind_data.procedure.closure_info_id == 0 {
-					observe_inline(observer, v, callee_sym, .No_Body)
-					inline_refuse(cache, callee_sym)
-					continue
-				}
-			} else {
-				cdecl := &program.files[cs.file_index].ast.nodes[cs.decl_node]
-				if cdecl.flags & parser.NODE_FLAG_FORCE_INLINE != 0 do limit_growth = false
-				if cdecl.c == parser.NO_NODE || (cdecl.flags & parser.NODE_FLAG_FORCE_NO_INLINE) != 0 {
-					observe_inline(observer, v, callee_sym, .No_Body if cdecl.c == parser.NO_NODE else .Inline_Disabled)
-					inline_refuse(cache, callee_sym)
-					continue
-				}
-			}
-
-			if limit_growth && cs.kind_data.procedure.local_count > INLINE_SHARED_MAX_LOCALS {
-				observe_inline(observer, v, callee_sym, .Callee_Budget)
-				continue
-			}
+			budget := inline_callee_budget(program, cache, observer, v, callee_sym, function.symbol_id, parent_sym)
+			if budget == .Refused do continue
 			callee_ir: ^Ir_Function
 			callee_fits := false
 			form        := inline_form(cache, program, callee_sym, depth == 0, function.arena)
@@ -412,18 +439,7 @@ opt_inline_calls :: proc(function: ^Ir_Function, program: ^checker.Program, cach
 					}
 				}
 			}
-			if !callee_fits || (limit_growth && callee_ir.block_count > 1 && ir_value_work(callee_ir) > INLINE_SHARED_MAX_VALUES) {
-				observe_inline(observer, v, callee_sym, .Callee_Budget)
-				continue
-			}
-			if callee_ir.return_slot != NO_VALUE && Value_Id(function.operand_b[v]) == NO_VALUE {
-				observe_inline(observer, v, callee_sym, .Missing_Result_Slot)
-				continue
-			}
-			if ir_value_work(function) + ir_value_work(callee_ir) > INLINE_MAX_CALLER_INSTS {
-				observe_inline(observer, v, callee_sym, .Caller_Budget)
-				continue
-			}
+			if !inline_call_fits(function, v, callee_sym, callee_ir, callee_fits, budget, observer) do continue
 			if shared_arrays {
 				copied, ok := ir_function_copy(function.arena, function, false, extra_values = copy_extra_values)
 				function^   = copied
