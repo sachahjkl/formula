@@ -52,6 +52,22 @@ The documentation system turns compiler facts and plain `//` comments into a sta
 - **Unified search (`build/site/search-index.json` + `site/nav.js`):** indexes Guide sections, Notes pages, every Reference module and symbol, and each version of the changelog, so `/` search works from every page on the site.
 - **Addresses for search engines:** each page names one canonical address under `SITE_ADDRESS`, the form that the links of the site use (`guide/`, `ref/std/strings/`, `changelog`). GitHub Pages answers for the same page at `x.html`, `x` and `x/index.html`; without a canonical link, a search engine splits one page into several. `sitemap.xml` lists the same addresses, from the list that writes the pages, so a page cannot be written and left out of it. `robots.txt` names the sitemap. The home page carries `WebSite` structured data, which gives the name that a search engine shows for the site.
 
+## Home page examples
+
+Put a short introduction beside a set of runnable language examples. Use the
+paper layout around a dark code panel. Keep compiler facts below the examples.
+Use geometry once, as the example of typed reflection and compile-time execution.
+
+Keep complete programs in `site/examples/`. The home template marks their
+positions. The site generator renders the files with compiler tokens and
+publishes the original files for download. The docs check runs those same files
+and checks their exit status, including 21 for geometry. Keep code out of the
+home template so the published code cannot drift from the runnable examples.
+
+Without JavaScript, the example links jump to the full examples. With JavaScript,
+the links become tabs with arrow, Home and End navigation. Copy reads the rendered
+code, and the download link stays available if the clipboard is unavailable.
+
 ## Diagnostic reference
 
 Keep Guide, Reference, Compiler Errors and Analyzers together under Documentation.
