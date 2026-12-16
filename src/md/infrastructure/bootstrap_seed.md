@@ -91,6 +91,10 @@ hex0.hex  ──► hex0     ──► hex2     ──► m0       ──► pro
 
 ### Stage 5: `seed`
 
+The seed uses raw integer offsets for array indices. It accepts an enum as an array bound only when its least value is zero.
+The greatest value plus one gives the length, including gaps. Both declaration and body checking use this rule.
+An unresolved bound must fail. Treating it as zero reserves no storage and skips the prefix sum over `[checker.Type_Kind]u32` in the runtime descriptor writer.
+
 - **Sources**: `seed/os_linux.fm` (or `seed/os_windows.fm`) plus 11 shared compiler modules (`ast.fm`, `lexer.fm`, `parser.fm`, `loader.fm`, `checker.fm`, `checker_body.fm`, `x64.fm`, `codegen.fm`, `codegen_expr.fm`, `output.fm`, `main.fm`).
 - **CLI**: `seed [--target linux|windows] build <root> -o <out>`.
 - **`#caller_location` defaults carry the place of the call**: the checker puts a directive node with the token of the call where an argument is left out, and keeps the default in its operand `a`, which the code generator reads. The internal error of a procedure that the IR path refuses names the line of the compiler that refused it from that place; whether a procedure was refused comes from `Lower_Failure.refused`, so a zero place makes only the error poorer.
@@ -101,6 +105,9 @@ hex0.hex  ──► hex0     ──► hex2     ──► m0       ──► pro
 - **A typed note is parsed and dropped**: `@(command_line.Flag{short = 'o'})` on a field of `formula:commands` is a value that `seed` parses as an expression and keeps nowhere, as it keeps no other note.
 - **No context defaults**: `seed` builds the base `Context` with its fields and reads `#add_context` and `#context_default`, but gives no field a default; `base:target` has `DEBUG :: true`. The compiler sets its own allocators, so `bootstrap` does not need them, and `debug-1` is built by `bootstrap`, which applies them.
 - **Role**: Formula-2 compiler written in Formula-1 and compiled by `bridge` + `hex2`. Implements `#import` / `std:*` / `base:*` loading, `struct`, `enum`, `union`, `bit_set`, `distinct`, `switch`, `defer`, `#if`, `using`, `or_return`/`or_else`/`or_break`, multi-return, `proc{...}` overloading, and direct ELF64 / PE32+ emission without requiring any external linker.
+
+The single-argument forms of `min` and `max` name integer limits or enum endpoints. Fold them in the seed before binary comparison lowering.
+The descriptor writer checks its allocation against `max(u32)`. Comparing against a missing second operand rejects valid tables.
 
 ### Bootstrap Compiler & Self-Hosted Fixed Points: `bootstrap -> build/formula-debug -> build/formula`
 
