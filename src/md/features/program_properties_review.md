@@ -395,3 +395,25 @@ On the common tree, the candidate won 77 of 80 pairs. The median paired saving w
 On CPU 4 with one thread, alternate eight pairs and discard the first two pairs.
 Median user instructions fell from 9,680,569,973 to 9,538,943,828 (1.46%).
 The self-build passed by 2.699 ms at the median. It took 5.65 ms longer than the old compiler building its own tree.
+
+### Final verification at df8f8ba7
+
+The last review found a lost module sibling through a symbolic link and a shorter hover search after default matching.
+Load the collection's siblings without changing the logical document path. Skip argument matching for signatures without default expressions.
+Stop the error walk after a proven failing `or_return`. A status captured before a nonreturning cleanup remains in the bound.
+The independent final reviews of contracts and arena and slice proofs stopped before a verdict.
+Passing tests do not replace those reviews.
+
+All 43 steps passed again, including 912 test files, nine language files and 199 Modus modules in both modes.
+The optional Trame desktop demo was outside the module set. The separate Trame and Lex tests passed again.
+The release image matched the single-thread list walk. Repeat the four-case protocol above on workhorse:
+
+| Compiler | Sources | Lines | Median, ms | Last 24, ms | At floor or faster | Lines/s |
+|---|---|---:|---:|---:|---:|---:|
+| `c4d9ae80` | own | 232,120 | 235.35 | 235.60 | 23/80 | 986,276 |
+| `c4d9ae80` | common | 232,120 | 235.30 | 235.15 | 19/80 | 986,485 |
+| `df8f8ba7` | common | 232,120 | 219.45 | 219.75 | 74/80 | 1,057,735 |
+| `df8f8ba7` | own | 242,707 | 240.30 | 240.60 | 63/80 | 1,010,017 |
+
+The self-build passed by 2.407 ms at the median. The common-input comparison favored the candidate in 79 of 80 pairs.
+The median paired saving was 16.25 ms. Median user instructions on CPU 4 fell from 9,680,569,911 to 9,539,071,502 (1.46%).
