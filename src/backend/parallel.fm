@@ -31,7 +31,7 @@ PARALLEL_WORKER_CODE_CAP :: 262144
 PARALLEL_WORKER_PATCH_CAP :: 4096
 PARALLEL_WORKER_RODATA_OP_CAP :: 1024
 PARALLEL_WORKER_LOW_WATERMARK :: 2 * 1024 * 1024
-PARALLEL_REMAP_INIT_CAP :: 256
+PROCEDURE_ALIGNMENT :: 16
 
 Foreign_Stub_Kind :: enum u8 {
 	Ud2 = 0, // 2-byte `ud2` (standalone ELF64 / PE32+ / Modus)
@@ -71,7 +71,7 @@ Codegen_Worker_State :: struct {
 }
 
 align_proc_entry :: proc(buf: ^encoder.Byte_Buffer) {
-	for (buf.length & 15) != 0 {
+	for (buf.length & (PROCEDURE_ALIGNMENT - 1)) != 0 {
 		encoder.emit_u8(buf, encoder.OPCODE_INT3)
 	}
 }
@@ -175,7 +175,7 @@ codegen_worker_init :: proc(w: ^Codegen_Worker_State) -> bool {
 }
 
 codegen_worker_free :: proc(w: ^Codegen_Worker_State) {
-	// The Codegen of the worker lives in the worker arena: release its arena first.
+	// Release the scratch and inline arenas while the worker's Codegen is still valid.
 	cg_release_ssa_arena(w.worker_cg)
 	os.arena_release(w.ssa_arena)
 	os.arena_release(w.worker_arena)
@@ -499,11 +499,17 @@ procedure_refusal_report :: proc(cg: ^Codegen, sym_id: u32, lowering: ir.Lower_F
 
 // Tasks already follow the merge order. A result stays valid for collection only if it fits the output plan.
 @(private = "file")
-procedure_cache_prepare_merge :: proc(cg: ^Codegen, tasks: []Proc_Emit_Task, results: []buildcache.Procedure_Result) -> buildcache.Procedure_Write_Buffer {
+prepare_procedure_merge :: proc(cg: ^Codegen, tasks: []Proc_Emit_Task, results: []buildcache.Procedure_Result) -> (output: buildcache.Procedure_Write_Buffer, remap_count: int) {
 	cache := cg.procedure_cache
 	plan: buildcache.Procedure_Write_Plan
 
-	for task, index in tasks {
+	code_capacity := memory.align_forward(int(cg.code.length), PROCEDURE_ALIGNMENT)
+
+	for index in 0..<len(tasks) {
+		task := &tasks[index]
+		code_capacity += memory.align_forward(int(task.code_len), PROCEDURE_ALIGNMENT)
+		remap_count    = max(remap_count, int(task.rodata_op_count))
+		if results == nil do continue
 		result := &results[index]
 		if !result.valid || task.retry_on_main_thread || task.patch_count != u32(result.patch_count) || task.rodata_op_count != 0 ||
 		task.refusal.refused || task.legalization.refused || task.allocation.rule != .None {
@@ -514,7 +520,13 @@ procedure_cache_prepare_merge :: proc(cg: ^Codegen, tasks: []Proc_Emit_Task, res
 		result.valid = buildcache.procedure_cache_plan_entry(&plan, task.code_len, task.patch_count, result.reused)
 	}
 
-	return buildcache.procedure_cache_begin(cache, cg.arena, plan)
+	// Reservation is optional. On failure keep the current buffer for ordinary incremental growth.
+	if !cg.code.overflowed && code_capacity > int(cg.code.capacity) && code_capacity <= int(CODEGEN_INVALID_U32) / 2 {
+		code := cg.code
+		if encoder.buffer_reserve(&code, u32(code_capacity) - code.length, code.location) do cg.code = code
+	}
+	if results != nil do output = buildcache.procedure_cache_begin(cache, cg.arena, plan)
+	return output, remap_count
 }
 
 @(private = "file")
@@ -689,14 +701,24 @@ emit_all_procedures :: proc(
 	}
 
 	program.lines_shared = false
-	procedure_output: buildcache.Procedure_Write_Buffer
-	if procedure_results != nil do procedure_output = procedure_cache_prepare_merge(cg, tasks, procedure_results)
+
+	// Serial emission can still use the shared inline forms. Only the SSA scratch is dead.
+	for index in 0..<active_workers {
+		worker := workers[index].worker_cg
+		if worker == nil do continue
+		os.arena_release(worker.ssa_arena)
+		worker.ssa_arena = {}
+	}
+
+	procedure_output, remap_count := prepare_procedure_merge(cg, tasks, procedure_results)
 	save_procedure_cache := procedure_output.data != nil
 	// Deterministic merge in strict ascending symbol-ID order.
-	remap_cap      := PARALLEL_REMAP_INIT_CAP
-	remap_raw, rok := memory.arena_allocate_bytes_uninitialized(cg.arena, remap_cap * size_of(u32), align_of(u32))
-	if !codegen_allocated(program, rok, remap_cap * size_of(u32), " bytes to the merge of the read-only data") do return false
-	remap := ([^]u32)(raw_data(remap_raw))[:remap_cap]
+	remap: []u32
+	if remap_count > 0 {
+		remap_raw, allocated := memory.arena_allocate_bytes_uninitialized(cg.arena, remap_count * size_of(u32), align_of(u32))
+		if !codegen_allocated(program, allocated, remap_count * size_of(u32), " bytes to the merge of the read-only data") do return false
+		remap = ([^]u32)(raw_data(remap_raw))[:remap_count]
+	}
 
 	compiled := true
 
@@ -726,17 +748,6 @@ emit_all_procedures :: proc(
 					if save_procedure_cache && procedure_results[mapped].valid && !cg.code.overflowed {
 						buildcache.procedure_cache_collect(&procedure_output, procedure_results[mapped].key, u32(mapped), task.code_len, task.patch_count)
 					}
-				}
-
-				if int(task.rodata_op_count) > remap_cap {
-					new_cap := remap_cap
-
-					for new_cap < int(task.rodata_op_count) do new_cap *= 2
-
-					nraw, nok := memory.arena_allocate_bytes_uninitialized(cg.arena, new_cap * size_of(u32), align_of(u32))
-					if !codegen_allocated(program, nok, new_cap * size_of(u32), " bytes to the merge of the read-only data") do return false
-					remap     = ([^]u32)(raw_data(nraw))[:new_cap]
-					remap_cap = new_cap
 				}
 
 				for ri in u32(0)..<task.rodata_op_count {
