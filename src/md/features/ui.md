@@ -45,6 +45,13 @@ top-level Wayland windows. Size the buffer for the compositor's preferred scale 
 of stretching a fixed bitmap into a tile. Convert shared edges once at the paint boundary.
 Rasterize text at the physical size and keep logical advances for selection and input.
 Cache the resulting masks per window and release them when the scale changes.
+
+On Windows, opt the host thread into per-monitor DPI awareness for the lifetime
+of its windows. Use the actual client pixels for the renderer and the same scale
+for layout, glyphs and pointer events. Never stretch a completed frame for DPI.
+The system owns the message loop during an interactive resize. Service paint
+requests there with the window's saved context. Keep owned dialogs fixed in
+logical units and ignore empty client areas during minimization.
 Gradients follow the same clip and popup rules as images. Clip writes, not the domain
 of interpolation: otherwise each visible region restarts the gradient.
 

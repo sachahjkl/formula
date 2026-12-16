@@ -16,7 +16,31 @@ window_procedure :: proc "win64" (window: windows.HWND, message: u32, word: uint
 	if message == windows.WM_KILLFOCUS {
 		_ = windows.PostMessageW(window, windows.WM_APP + 1, 0, 0)
 	}
-	// A system loop can validate the region before the host sees it.
+	if message == windows.WM_DPICHANGED {
+		bounds := (^windows.RECT)(rawptr(parameter))
+		_       = windows.SetWindowPos(window, nil, bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top, windows.SWP_NOZORDER | windows.SWP_NOACTIVATE)
+		_       = windows.InvalidateRect(window, nil, windows.FALSE)
+		return 0
+	}
+	if message == windows.WM_SIZE {
+		if word != windows.SIZE_MINIMIZED do _ = windows.InvalidateRect(window, nil, windows.FALSE)
+		return 0
+	}
+	// DefWindowProc runs its own message loop while the user drags a border.
+	if message == windows.WM_ENTERSIZEMOVE || message == windows.WM_EXITSIZEMOVE || message == windows.WM_PAINT {
+		native := (^Native_Window)(rawptr(windows.GetWindowLongPtrW(window, windows.GWLP_USERDATA)))
+		if native != nil {
+			if message != windows.WM_PAINT {
+				native.sizing = message == windows.WM_ENTERSIZEMOVE
+			} else if native.sizing && !native.painting {
+				saved := native.saved_context
+				push_context saved {
+					if !paint_window(native) do native.host.failed = true
+				}
+				return 0
+			}
+		}
+	}
 	if message == windows.WM_PAINT {
 		_ = windows.PostMessageW(window, windows.WM_APP + 2, 0, 0)
 	}
@@ -98,6 +122,8 @@ deliver :: proc(host: ^Host, window: windows.HWND, event: ui.Event) -> bool {
 
 @(private)
 Native_Window :: struct {
+	saved_context:    Context,
+	sizing, painting: bool,
 	host:   ^Host,
 	owner:  ^Native_Window,
 	handle: windows.HWND,
@@ -107,16 +133,50 @@ Native_Window :: struct {
 }
 
 @(private)
+paint_window :: proc(native: ^Native_Window) -> bool {
+	window := native.handle
+	host   := native.host
+	native.painting = true
+	defer native.painting = false
+	region: windows.PAINTSTRUCT
+	device := windows.BeginPaint(window, &region)
+	if device == nil do return false
+	defer _ = windows.EndPaint(window, &region)
+	if host.closing || bool(windows.IsIconic(window)) do return true
+	client: windows.RECT
+	if !bool(windows.GetClientRect(window, &client)) do return false
+	width, height := int(client.right), int(client.bottom)
+	if width <= 0 || height <= 0 do return true
+	dpi := int(windows.GetDpiForWindow(window))
+	if dpi <= 0 do return false
+	resized        := width != host.renderer.width || height != host.renderer.height
+	previous_scale := host.state.scale_120
+	if !prepare_frame(host, width, height, (dpi * 120 + 48) / 96) do return false
+	if resized && host.driver.attach != nil {
+		host.direct = render.attach(&host.renderer, {kind = .Win32, window = rawptr(window)})
+		if !host.direct do return false
+	}
+	if resized || previous_scale != host.state.scale_120 || native.dirty || host.direct {
+		if !paint(host, client_viewport = true) {
+			host.closing = true
+			return !host.failed
+		}
+		native.dirty = false
+	}
+	if !host.direct do _ = windows.framebuffer_present(windows.Handle(device), host.pixels, width, height)
+	return true
+}
+
+@(private)
 open_window :: proc(native: ^Native_Window, title: string, window_class: ^windows.WNDCLASSEXW) -> bool {
-	host := native.host
-	if !prepare_frame(host, host.logical_width, host.logical_height) do return false
+	host        := native.host
 	name, error := utf16.encode_alloc(title, host.allocator)
 	if error != .None do return false
 	defer memory.free_slice(name, host.allocator)
 	style := windows.WS_CAPTION | windows.WS_SYSMENU
 	owner: windows.HWND
 	if native.owner == nil {
-		style |= windows.WS_MINIMIZEBOX
+		style = windows.WS_OVERLAPPEDWINDOW
 	} else {
 		style |= windows.WS_POPUP
 		owner  = native.owner.handle
@@ -124,16 +184,28 @@ open_window :: proc(native: ^Native_Window, title: string, window_class: ^window
 	window := windows.CreateWindowExW(0, window_class.lpszClassName, windows.wstring(&name[0]), style,
 		windows.CW_USEDEFAULT, windows.CW_USEDEFAULT, i32(host.width), i32(host.height), owner, nil, window_class.hInstance, nil)
 	if window == nil do return false
-	native.handle = window
+	native.handle        = window
+	native.saved_context = context
+	_ = windows.SetWindowLongPtrW(window, windows.GWLP_USERDATA, int(rawptr(native)))
 	if host.refresh_milliseconds > 0 && windows.SetTimer(window, 1, u32(host.refresh_milliseconds), nil) == 0 do return false
-	bounds := windows.RECT {right = i32(host.width), bottom = i32(host.height)}
-	if !bool(windows.AdjustWindowRectExForDpi(&bounds, style, windows.FALSE, 0, windows.GetDpiForWindow(window))) do return false
+	dpi := windows.GetDpiForWindow(owner if owner != nil else window)
+	if dpi == 0 || max(host.width, host.height) * int(dpi) > 2147483647 * 96 do return false
+	bounds := windows.RECT {right = i32((host.width * int(dpi) + 48) / 96), bottom = i32((host.height * int(dpi) + 48) / 96)}
+	if !bool(windows.AdjustWindowRectExForDpi(&bounds, style, windows.FALSE, 0, dpi)) do return false
 	width  := bounds.right - bounds.left
 	height := bounds.bottom - bounds.top
 	x, y: i32
 	flags := windows.SWP_NOZORDER | windows.SWP_NOACTIVATE
 	if owner == nil {
-		flags |= windows.SWP_NOMOVE
+		monitor := windows.MonitorFromWindow(window, windows.MONITOR_DEFAULTTONEAREST)
+		info    := windows.MONITORINFO {cbSize = u32(size_of(windows.MONITORINFO))}
+		frame: windows.RECT
+		if !bool(windows.GetMonitorInfoW(monitor, &info)) || !bool(windows.GetWindowRect(window, &frame)) do return false
+		work  := info.rcWork
+		width  = min(width, work.right - work.left)
+		height = min(height, work.bottom - work.top)
+		x      = max(work.left, min(frame.left, work.right - width))
+		y      = max(work.top, min(frame.top, work.bottom - height))
 	} else {
 		frame: windows.RECT
 		if !bool(windows.GetWindowRect(owner, &frame)) do return false
@@ -141,13 +213,6 @@ open_window :: proc(native: ^Native_Window, title: string, window_class: ^window
 		y = frame.top + (frame.bottom - frame.top - height) / 2
 	}
 	if !bool(windows.SetWindowPos(window, nil, x, y, width, height, flags)) do return false
-	if host.scale == 1 && host.driver.attach != nil {
-		host.direct = render.attach(&host.renderer, {kind = .Win32, window = rawptr(window)})
-		if !host.direct do return false
-	}
-	if !paint(host) do host.closing = true
-	if host.failed do return false
-	if host.closing do return true
 	if owner != nil {
 		if windows.GetCapture() == owner do _ = windows.ReleaseCapture()
 		_ = windows.EnableWindow(owner, windows.FALSE)
@@ -155,7 +220,7 @@ open_window :: proc(native: ^Native_Window, title: string, window_class: ^window
 	_ = windows.ShowWindow(window, windows.SW_SHOWNORMAL)
 	if owner != nil do _ = windows.SetFocus(window)
 	_ = windows.InvalidateRect(window, nil, windows.FALSE)
-	return true
+	return paint_window(native)
 }
 
 @(private)
@@ -177,6 +242,9 @@ close_window :: proc(native: ^Native_Window) -> ^Native_Window {
 @(private)
 run_host :: proc(host: ^Host, title: string) -> bool {
 	if host.backend != .Auto && host.backend != .Win32 do return false
+	previous := windows.SetThreadDpiAwarenessContext(windows.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+	if previous == nil do return false
+	defer _ = windows.SetThreadDpiAwarenessContext(previous)
 	class_name := utf16.literal("Formula.UI.Window")
 	instance   := windows.GetModuleHandleW(nil)
 	window_class := windows.WNDCLASSEXW {
@@ -201,6 +269,7 @@ run_host :: proc(host: ^Host, title: string) -> bool {
 		// A timer or paint pass can close an owner while its modal is active.
 		for native := top; native != nil; {
 			owner := native.owner
+			if native.host.failed do return false
 			if native.host.closing {
 				for top != native do top = close_window(top)
 
@@ -260,17 +329,7 @@ run_host :: proc(host: ^Host, title: string) -> bool {
 			_ = windows.InvalidateRect(window, nil, windows.FALSE)
 			continue
 		case windows.WM_PAINT:
-			if (native.dirty || host.direct) && !paint(host) {
-				if host.failed do return false
-				host.closing = true
-				continue
-			}
-			native.dirty = false
-			region: windows.PAINTSTRUCT
-			device := windows.BeginPaint(window, &region)
-			if device == nil do return false
-			if !host.direct do _ = windows.framebuffer_present(windows.Handle(device), host.pixels, host.width, host.height)
-			_ = windows.EndPaint(window, &region)
+			if !paint_window(native) do return false
 			continue
 		case windows.WM_KEYDOWN, windows.WM_SYSKEYDOWN:
 			event.key = virtual_key(message.wParam)
@@ -331,8 +390,9 @@ run_host :: proc(host: ^Host, title: string) -> bool {
 				if event.wheel == 0 do continue
 				event.kind = .Wheel
 			}
-			event.x = logical_coordinate(event.x, host.scale)
-			event.y = logical_coordinate(event.y, host.scale)
+			scale  := f64(max(1, host.state.scale_120)) / 120
+			event.x = logical_coordinate(event.x, scale)
+			event.y = logical_coordinate(event.y, scale)
 		case:
 			_ = windows.DispatchMessageW(&message)
 			continue
