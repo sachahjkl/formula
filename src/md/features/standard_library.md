@@ -16,6 +16,13 @@ for `formula explain`. Keep the branch when a caller maps an error, returns part
 progress or performs cleanup. In particular, CIDR parsing maps an invalid IP to
 `Invalid_Cidr`; forwarding `Invalid_Ip` changes the contract.
 
+On Windows, futexes use native address waits on the 32-bit atomic word.
+Publish the value before waking. The native comparison closes the race between
+publication and parking without a Formula lock on the wake path. Both Windows
+wake procedures retain their existing behavior of waking all waiters on that
+word. A timed wait checks the word again after a wake. It uses the same
+monotonic deadline on each retry and rounds the remaining time up to 100 ns.
+
 The `std:` collection (`library/`) gives Formula programs a self-contained, deeply data-oriented, arena-first standard library that compiles with zero C library, zero garbage collector, zero global mutable state, and byte-identical output for the same inputs. It serves freestanding/Modus modules, hosted Linux and Windows tools, build programs, and the self-hosted Formula compiler from one codebase.
 
 ## Folder hierarchy
