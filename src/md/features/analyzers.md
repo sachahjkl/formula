@@ -38,7 +38,7 @@ The editor offers one edit. Migration selects rule IDs or the effective policy, 
 non-overlapping edits, then checks the result in memory. An enclosing edit takes precedence.
 Recheck nested matches on the next pass. Reject an unstable result before writing.
 Obsolete syntax still needs a token pass before the checker can build a typed tree.
-A2001–A2011 report suspicious code. Do not silently remove side effects.
+A2001–A2012 report suspicious code. Do not silently remove side effects.
 
 A silent rule supplies editor fixes without CLI output. Suggestions reach the editor and
 the CLI. Neither counts as a warning or an error. Store only builds without diagnostics
@@ -269,6 +269,13 @@ A2011 reports an unused exception only after the named rule actually ran. A disa
 or unavailable analyzer supplies no evidence. Do not infer use from source text.
 Use the findings before filtering. Keep the diagnostic out of forced migration.
 Never suppress a mandatory error or exempt an entire group.
+
+A2012 (`arena-use-after-reset`) follows successful byte allocations from a
+local fixed arena. Copies and subslices share the original region. A reset
+ends only the suffix after its mark. A clear ends every live region.
+Report an element access or a returned view, including a return through a
+deferred clear. Cite the allocation and the first operation that ended it.
+Stop at uncertain control flow or mutation. See [arena diagnostics](../infrastructure/program_properties.md#6-arena-diagnostics-ordering-not-addresses).
 
 ## Shared edit checks
 
