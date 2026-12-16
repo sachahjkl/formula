@@ -511,6 +511,7 @@ Each row holds a logical collection and module path, declaration kind and name, 
 signature, layout, contracts, relevant constant value, body fingerprint, outgoing reference roles and coverage.
 Normalize root prefixes only. Keep module-relative paths for evidence. A single unambiguous declaration can change signature without becoming a rename.
 For overloads, match exact signatures first. Match remaining pairs only when identity is unambiguous; otherwise report additions and removals.
+The source file is part of a file-private declaration's identity.
 
 **Equality rules.**
 
@@ -528,7 +529,11 @@ Use the old graph for removals and the new graph for additions. For changed bind
 Keep one shortest stable path per affected declaration. Store and print each predecessor once, even in a long chain.
 Collapse cycles by a visited set, and distinguish direct references from transitive references.
 Reuse checked effect calls for runtime calls in omitted defaults and copied expansion bodies.
-Attribute omitted defaults to the omission site. An explicit argument does not depend on the unused default expression.
+Keep the checked expression and the first omission site separately, including for recursive defaults.
+Attribute omitted defaults to the omission site and calls in an expansion to the expansion site.
+An explicit argument does not depend on the unused default expression.
+Compare the set of checked references at each site. A newly resolved reference does not change the site's other bindings.
+Retain references used to compute bit-field widths regardless of whether a field value is supplied.
 Link a procedure alias only where the checked target and visible alias agree. Preserve the resolved call independently of the alias spelling.
 Give relocated declarations a location change, not a new identity, unless location-dependent semantics differ.
 A suggested rename never suppresses a removal. Sort rows by logical module, name, kind and span.
@@ -539,6 +544,9 @@ Keep declared flags independent of propagated effects. An active-state supplier 
 An unresolved call, unavailable body or skipped generation does not establish absence.
 Report a newly found proof after an unknown result as new evidence. Apply the same rule in reverse when a proof disappears.
 Print the first step and the declaration at the end of one shortest proof. Do not copy every path into every declaration.
+Report a proven call through local storage as a resolved call. An unproven reassignment leaves a coverage gap.
+Propagate effects to aliases even when the target has no declaration row.
+The JSON report includes declaration changes, binding changes and input changes alongside effects and reverse references.
 
 **Acceptance.** Compare a root against itself under different worker counts and checkout prefixes.
 Then change only a default argument, reorder two fields, delete a selected overload, move a `#file` use and edit a skipped `#load` input.
