@@ -143,6 +143,26 @@ The [implementation design](../infrastructure/program_properties.md) addresses t
    On the CPU clock change in `std:os`, removing repeated transitive paths and spurious location changes cut 98,688 lines to nine.
    Use `impact` for the transitive paths. Fewer lines alone do not prove that all changes were found.
 
+## Release self-build on workhorse
+
+The 43 test steps passed at `b43f8e85`. The [speed gate](../infrastructure/speed_budget.md) did not pass.
+The branch has 237,404 source lines. Its complete uncached release build must take at most 237.404 ms at the median.
+The reference at `c4d9ae80` has 232,120 lines. Each series used 120 warm-up builds and 80 alternating triples on 16 threads.
+Each build matched its reference binary. Other jobs ran during both series.
+
+| Compiler and sources | Median, ms | Last 24, ms | Builds at the floor or faster |
+|---|---:|---:|---:|
+| Reference, first series | 321.40 | 305.35 | 3/80 |
+| Branch on reference sources | 327.95 | 310.80 | 1/80 |
+| Branch on its own sources | 353.45 | 321.70 | 0/80 |
+| Reference, second series | 414.25 | 501.85 | 0/80 |
+| Branch on reference sources | 540.95 | 537.00 | 0/80 |
+| Branch on its own sources | 553.05 | 606.60 | 0/80 |
+
+Neither series isolates the elapsed cost of the changes. Repeat on an idle host before release.
+On the same reference sources, CPU 4 and one thread, the median user instruction count rose from 9,680,568,193 to 9,698,257,164 (+0.18%).
+This comparison used six alternating pairs after two warm-up pairs. The runtime gain in the time parser does not demonstrate a compiler speedup.
+
 ## Decisions after the trials
 
 - **Keep the length proofs.** They remove checks from existing code without new syntax.
