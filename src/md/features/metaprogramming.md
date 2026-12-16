@@ -90,6 +90,8 @@ build :: proc() {
 
 ## Workspace data in a build program
 
+`global_place` reports a location only for a global retained in the output. A declaration alone does not reserve storage. Otherwise a discarded runtime global such as `linux_slots` can create a spurious module import.
+
 The same build program can check several roots. Creation takes optional settings for the system, mode and collections.
 Keep the short call for the default configuration. A check or compilation returns a Build_Result. Its ok flag reports
 success. Diagnostics survive failure. A build program reads typed records, never the rendering for a terminal or JSON.
