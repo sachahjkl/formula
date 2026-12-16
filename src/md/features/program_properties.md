@@ -497,7 +497,9 @@ load_config :: proc(allowed: bool) -> (int, Config_Error) {
 In this example a path-insensitive analysis can include `.Invalid` even though `read_config` returns `1` on success.
 If coverage is incomplete, JSON `variants` still gives the conservative bound.
 The `known_variants` and `known_may_succeed` fields give the contributions found in checked exits.
+The `may_return_unnamed` field includes unnamed enum values in the bound. If coverage is incomplete, `known_unnamed_failure` records a checked contribution.
 These contributions do not prove that the program can reach an exit.
+Use `formula diff old/root new/root --errors module.name` to see both summaries for a procedure in both roots.
 
 ```text
 $ formula explain app app.load_config errors
