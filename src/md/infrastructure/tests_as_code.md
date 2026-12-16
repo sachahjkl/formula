@@ -153,6 +153,8 @@ The table proves which procedures the normal runner dispatch can select. It does
 List checked `@(init)` declarations apart from the runner and tests. Declaration order does not establish startup order.
 The native entry stub and implicit operations remain outside the proof.
 Count listed rows from the table and executed tests from the runner summary.
+Use the normal runner's nonempty `FORMULA_TEST_FILTER` substring to select test rows for detail.
+Match the name in the table, since a wrapper name does not select a test. Keep original row numbers.
 
 Walk checked bodies in breadth-first order. Count each concrete procedure once per root, including recursive procedures.
 Retain the first incoming call edge to show a shortest witness path. Abbreviate long paths and print a shared witness once per image.
@@ -161,6 +163,7 @@ Source paths show one witness per category and root. Sharing a witness across ro
 Bound work per graph and per image. Charge local callback proof, default lookup and scalar proof against the traversal budgets.
 Report syntax nodes visited and the total work charged separately. A cut callback proof supplies no local bindings.
 Build detail sections in a fixed byte buffer. If a section does not fit, omit it and all later details.
+Tell the reader to focus the report with `FORMULA_TEST_FILTER` if a test row is missing.
 Keep the init, table and runner counts. Use a byte offset when a source has no line index.
 Report explicit state access, verified host APIs and foreign, assembly or syscall boundaries as facts.
 An API fact describes a reachable call site, not a call that ran or an input that it consumed.

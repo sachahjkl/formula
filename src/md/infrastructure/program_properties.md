@@ -386,6 +386,7 @@ Report `not applicable` for that file. Keep its checks and failures in normal to
    Classify test-body evidence separately from harness evidence. A literal arithmetic test inside an unclassified harness is still ineligible.
 2. Keep the resolved table rows separate from the runner and the dependencies of each test root.
    The rows resolve a dispatch set for the normal runner. They do not prove which tests run or resolve other callbacks.
+   If the normal runner has a name filter, use it to select details from that table. Keep the original table count and row numbers.
    Charge auxiliary proof walks to the traversal budgets, with no depth cutoff. Do not retain local bindings from a cut proof.
    Bound rendering before copying source text. Preserve dispatch and runner counts even when the detail buffer fills.
    Distinguish a procedure relocation from a proven call target and an initializer declaration from startup order.
