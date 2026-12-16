@@ -83,9 +83,24 @@ The performance comparison must use identical read order, failure behavior and m
 - **Change the program being timed.** A more restrictive input contract can remove observable error handling.
   Compare equivalent behavior first. Reject an apparent speedup that changes failure order or drops a cleanup.
 
+## Integration review
+
+The [implementation design](../infrastructure/program_properties.md) addresses these failures across features:
+
+| Interaction | Failure to reproduce | Required result |
+|---|---|---|
+| Workspace and contracts | Replace a previously checked body with a blocking call during a modification wave | Same diagnostic as checking the final source directly, with no stale path |
+| Query and lowering | Request a blocking path without an active contract | Evidence must not enable an entry trap or change the executable |
+| Length and SSA | Four indexes reload one descriptor into four different IDs | Use the forwarded value in phase C. Never merge by spelling |
+| Service and cache | Swap two implementations with identical signatures on a warm build | The selected target and observable state must change together |
+| Test and runner | First checked program is destroyed before harness compilation | No dangling symbol or eligibility decision from the first check |
+| Arena and ownership | A valid owner survives a mark reset | Only the invalid suffix view receives the diagnostic |
+| Errors and cleanup | A deferred write changes the last result | No narrow promise or branch removal based on the earlier return |
+| Diff and editor | A generated declaration is absent only under restricted execution | Report the policy gap, not a deletion or a complete negative result |
+
 ## Decisions for the owner
 
-- **First experiment:** compare early elimination on existing guards with the current late pass. Require no new syntax.
+- **First experiment:** extend the existing guard proof in phase C. Compare earlier elimination only if the compiler still spends time on redundant checks.
 - **First user-facing result:** explain a known blocking path on demand. Decide whether strict filesystem contracts must cover failure handlers before promising absence.
 - **Next evidence:** test transitive `provide`, a local arena diagnostic, error summaries and a two-root diff independently.
   Require a concrete workload before combining their data structures. Keep persistent test reuse on hold.

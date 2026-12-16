@@ -29,6 +29,7 @@ The primary compiler in `src/` is written in pure Formula, targets x86-64 (Linux
 ## File Index
 
 - [features/program_properties.md](features/program_properties.md): eight proposals for review and experiments on compilation and execution speed.
+- [infrastructure/program_properties.md](infrastructure/program_properties.md): integration, analysis algorithms, state ownership and delivery gates for the eight proposals.
 - [features/program_properties_review.md](features/program_properties_review.md): two rounds of counterexamples and decisions for the proposals.
 
 - [infrastructure/duplicate_procedures.md](infrastructure/duplicate_procedures.md): one procedure index across source folders and the scope of repository rules

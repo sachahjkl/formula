@@ -5,6 +5,7 @@
 **Deferred** records an alternative, not an implementation request. Diagnostics and command output are illustrative.
 If a target changes during review, update its example and deciding case together.
 The [two reviews](program_properties_review.md) record counterexamples and open questions.
+The [implementation design](../infrastructure/program_properties.md) gives the compiler integration, algorithms and limits for each numbered proposal.
 
 Start with two independent experiments. Explain a known blocking path using existing contracts.
 Then [test whether earlier proofs save work twice](#can-a-proof-pay-for-itself-twice) on existing source.
@@ -112,7 +113,7 @@ app.frame: blocking (inferred)
   read_file: blocking (declared)
 ```
 
-Hover on `frame` shows `blocking · via load_icon → read_file`. The evidence links point to the two calls and the declaration.
+Hover on `frame` shows `blocking · via load_icon → read_file`. The CLI preserves the locations of the two calls and the declaration.
 For skipped generation, show `blocking: unknown (generated body unavailable)`. For complete negative evidence, show `blocking: absent`.
 A known path with incomplete coverage still proves presence. Do not silently choose among overloads. List candidates if the name is ambiguous.
 No new source syntax or LPF transport is required for the first hover.
@@ -385,9 +386,9 @@ Keep compiler qualification and determinism checks independent of reuse.
 For this example, `arithmetic.fm` contains one closed integer test. `counter.fm` contains two tests sharing a global counter.
 
 ```text
-$ formula test tests --explain-reuse
-arithmetic.fm: candidate (closed integer image)
-counter.fm: ineligible (shared mutable state: counter)
+$ formula test tests --mode debug --explain-reuse
+arithmetic.fm [debug]: ineligible (runner not classified; body: closed integer candidate)
+counter.fm [debug]: ineligible (shared mutable state: counter)
 3 tests passed · 3 executed · 0 reused
 ```
 
@@ -557,7 +558,9 @@ Try the same pattern in an actual compiler reader. Count eligible sites before a
 A late removal can improve machine code after the compiler has already copied and analyzed the check.
 A fact at construction can avoid both costs. One check is not a whole control-flow block.
 
-Compare three builds on identical checked source:
+The [IR experiment](../infrastructure/program_properties.md#3-lengths-establish-the-proof-before-moving-it-earlier) found different length IDs before phase C.
+First extend the existing dominating guard check after load forwarding. Use that result as a fourth comparison for the earlier experiment.
+Compare the following three builds on identical checked source:
 
 1. Keep the current pipeline.
 2. Recognize a dominating minimum length but emit the same checks. Measure the cost of finding the fact.
