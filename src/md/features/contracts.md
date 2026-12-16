@@ -27,6 +27,11 @@ Declare blocking where an implementation introduces a wait, including
 synchronous filesystem and process operations. Let direct callers inherit it.
 Do not declare it on a stub or a probe that cannot wait for progress.
 
+The compiler also calls the host directly. Mark the native file, directory,
+publication and process boundaries in the checker and commands. An output
+descriptor can point to a full pipe. Treat a diagnostic write as a possible wait.
+Keep wrappers unmarked when their callees already carry the contract.
+
 Workspaces driven by `workspace_begin` and `message_next` must check contracts on the final bodies.
 A replacement can introduce or remove a blocking call.
 Wait until the last wave has resolved waiting declarations. Check contracts before context closure so callback entry checks
