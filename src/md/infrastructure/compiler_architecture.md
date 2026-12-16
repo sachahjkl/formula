@@ -327,7 +327,7 @@ The fold reuses each binary operand's opcode for replacement and constant checks
   - Refused: **the place as a constant in the read-only data**, whose address the call passes. It costs one instruction on each path, also where no inlining happens, but each writer of the image needs a constant record with the addresses of two strings, and `#run` a cell for it.
 - **Recursion is not inlined.** A call to the procedure itself, or to the caller from depth 1, stays a call. `opt_tail_recursion` turns a self tail call into a loop.
 - **If-conversion waits for inlining.** Phase A folds with no if-conversion. Before inlining, a flag is the result of a call, and a `select` hides the branch that jump threading needs after inlining.
-- **A linear merge without phi replacements does not restart folding.** It moves the same instructions and removes a jump. If the preceding fold made no changes, each remaining instruction still has the same inputs.
+- **A linear merge without phi replacements does not restart folding.** It moves the same instructions and removes a jump. If the preceding fold made no changes, each remaining instruction still has the same inputs. After a full sweep, this merge also preserves liveness. The removed jump had no value inputs. Keep the first sweep because earlier passes can leave dead instructions.
 - **An IR value ID survives growth. A table address does not.** Creating a constant can replace all operand tables.
   Create the constant before indexing the destination. Otherwise the bit test of a comparison chain can lose its
   mask or its comparison with zero. Skipping the fold in the backend leaves the same invalid IR.
