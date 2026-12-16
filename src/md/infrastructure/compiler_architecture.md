@@ -39,7 +39,8 @@
 | Write | `codegen/outputs.fm`, `pe.fm`, `workspace_img.fm`, `wasm_*.fm`, and the writers of `std:binary` | Output | No | The file |
 
 - **The data between the stages**: `Ast` (`library/lang/parser/parser.fm`), `Program` (`src/checker/program.fm`), `Ir_Function` (`src/ir/ir.fm`), `Register_Allocation` (`src/backend/register_allocate.fm`) and `Codegen` with its `Byte_Buffer` of `std:arch/amd64` (`src/codegen/state.fm`). [one_ir.md](one_ir.md) gives the contract of each stage.
-- **Bodies on demand.** A program with no top-level `#run` checks only the bodies that its roots reach: the entry, the exports, the `#init` procedures and the tests (`check_pass4_demand_driven`). A breadth-first walk finds them, with a Bloom filter of the names of each module. Code generation emits the reachable procedures only.
+- **Bodies on demand.** A program with no top-level `#run` checks only the bodies that its roots reach: the entry, the exports, the `#init` procedures and the tests (`check_pass4_demand_driven`). A graph walk finds them, with a Bloom filter of the names of each module. Code generation emits the reachable procedures only.
+  - Workers claim roots from one list. The first worker to mark a symbol scans its dependencies on a private stack. A mark assigns ownership, not a result, so relaxed atomics suffice. No worker waits for another stack. After the join, collect procedures in symbol order. Use the same walk with one worker for small inputs.
   - Before probing a module hash table, the token walk uses name lengths and initial bytes to reject unqualified names early. Qualified names still go through import lookup, which records use of the import. The token and AST walks then use the same membership test.
   - After each wave, direct references use their existing symbol. Only alias references walk the alias chain.
 - **The build cache** (`src/commands/cache.fm`) skips the whole pipeline on a hit by key ([../features/modules.md](../features/modules.md)).
@@ -109,6 +110,10 @@ growing exactly to the current count copies the entire index each time.
 ## Typecheck
 
 - **Keep the statement dispatch small.** A statement changes the active checker and invalidates local facts once. The large cases run in separate procedures so recursive calls do not reserve stack slots for unrelated statement kinds.
+- **Return local binding indices directly.** A negative index marks a miss. Expression checking and other local reads share the same search without a multiple-result return on the common path.
+- **Check bounds only for integer literals that can exceed them.** The token length bounds the magnitude before decoding. Longer tokens follow the full range check and keep its diagnostics.
+- **Limit closure registration to conversions.** Only closure types and distinct types can require this check. Equal types need no conversion.
+- **Read binary operands only when the expected type needs them.** Most destinations cannot require a check of the integer constant before checking the operands.
 
 - **Constant arrays** use the same inclusive key bounds as the checker. A field initializer stores the value in its first child.
   The key can be a name, an expression or a range. Subtract the lowest enum index before writing the array.
@@ -206,11 +211,15 @@ growing exactly to the current count copies the entire index each time.
   When every block is reachable, the reverse postorder assigns every block index. Only a function with unreachable blocks needs the missing-index sentinel.
   The walk reuses the most recent switch successor list when it returns to that switch.
 - **Records do not live in values.** A local record is a `Slot`. `sroa_promote` moves its fields into values when its address does not escape ("The optimisations").
-- **SROA resolves addresses on demand.** The address walk calls `ir_resolve` only for `Nop` values. A rewrite can change an address, so the walk retains no result between visits.
+- **SROA resolves addresses on demand.** The walk returns a slot and displacement, with `NO_VALUE` for an address it cannot peel. It calls `ir_resolve` only for `Nop` values.
 - **SROA analyzes escapes before promotion.** The analysis skips field registration after a slot becomes ineligible. A store still checks whether the stored value makes another slot escape.
+- **Escape analysis reads operands in place.** It checks the operand mask and resolves only operands that can name a slot. The analysis does not need an operand buffer.
+- **Escape analysis remembers which slots an add can name.** A load, store or zero skips the address walk for a direct slot or an add with no tracked slot. The rewrite uses the map only for slot IDs because replacements can change an add.
 - **SROA records the field of each load and store during escape analysis.** Classification uses these indices once reachability is known. Promotion reuses an index only for direct slot addresses. It resolves other addresses again because replacements can change them.
+- **SROA records the field size when it registers the field.** The overlap check then reads each registered field's size directly.
 - **Every field of a promoted slot in a one-block acyclic function is local.** A load or store in that block registered the field. The pass needs no second scan to classify it.
 - **Move a block once when inserting several values** (`ir_block_open_front`). SROA allocates only the phis still needed at a join. Their consecutive value IDs give the exact prefix length. Insert them in reverse field order, in one move.
+- **Phi cleanup skips functions that have no phi opcode.** It keeps the value columns between visits. Creating a zero definition can move those columns.
 - **Vectors** have their own design ([ir_vectors.md](ir_vectors.md)), and so do the places of the slots in the frame ([ir_stack_slots.md](ir_stack_slots.md)).
 - **The lowering of a procedure depends only on its symbol and the `Program`.** The inliner and the code of the procedure lower it the same way ([one_ir.md](one_ir.md), "Subtleties").
 - **`formula ir <file> [proc]`** prints the IR, and with `--release` the IR after each phase of `optimize_release` ([one_ir.md](one_ir.md), "The measure").
@@ -232,6 +241,7 @@ A small set, chosen for the code that modus is: many small procedures, records p
 `opt_fold_and_cfg` runs rounds of folding, cleanup of the control flow (jump threading, merging of blocks), if-conversion when allowed, and removal of dead values, until a round changes nothing.
 
 If only the dead-code sweep changes a round, the next round starts with CFG cleanup. The sweep removes no input of a live fold. It can expose a jump trampoline or make an arm short enough for if-conversion.
+After a commutative swap, only subtraction and identical operands can simplify without a constant on the right.
 
 CFG cleanup reuses reachability marks across rounds. Merging and threading clear the marks of blocks they empty. A branch fold that removes an edge or if-conversion invalidates the marks. Comparison-chain merging runs before the first cleanup.
 
@@ -255,6 +265,10 @@ The fold reuses each binary operand's opcode for replacement and constant checks
 - Refused: **the fold of `Convert(Convert(x, M), T)` as `Convert(x, T)`**, when `M` keeps the value of `x`. It saved the instructions of the middle conversion, which a conversion that keeps its bits no longer costs. What it still changes is the life of the values: without a count of uses it kept both `x` and the middle conversion live (`cfg_dfa` +5.2%: `token := u32(stream[cursor])`, then `u64(token)`), and with one it would remove a value that the allocator already gives one register.
 - **Inlining prepares each callee once for a build** (`Inline_Cache`, `ir/opt_inline.fm`). A callee has two forms. The base form is lowered with 512 values at most, legalized for the machine, with its debug checks removed, then SROA, folding and devirtualization: depth 1 inlines it. The deep form is the base form with one level of inlining in it, then SROA and folding: depth 0 inlines it. Before, each caller lowered and optimized each of its callees again: that was 29% of the instructions of a release build of `src/driver`, of which 21% was the inlining inside the callee.
 - **A form is a function of its callee alone.** Its IR depends on the `Program` and on the symbol of the callee, not on the caller, the depth or the budget of the caller. The caller only decides if it inlines the form: a result buffer for a callee that returns through one, and `INLINE_MAX_CALLER_INSTS`. There is one exception: the inlining inside a callee skips each call to its caller, so recursion is never inlined. A deep form is made with no caller to skip, and keeps the callees whose calls its inlining met (`Inline_Form.met`). If that list holds the caller, the form of that caller would differ, so the caller prepares the callee itself, with itself skipped (43 times in a release build of `src/driver`). Else the inlining met no call to the caller, and made each decision that it makes for that caller: the output has the bytes of a preparation for each caller.
+- **An inline split gives the continuation the tail of the caller's instruction list.** The two lists have disjoint capacities, and only the moved values need new block IDs. Callee block IDs form a contiguous range in the caller, and the caller's value budget bounds the temporary value map.
+- **Deep preparation reads the base form until it finds a call to inline.** Only a rewrite needs a private copy. If no call qualifies, the deep form shares the base IR and still records the callees it met.
+- **The inliner stops the fit scan as soon as a block exceeds the budget.**
+- **Cloning grows the caller's value arrays only for values it creates.** Callee value IDs still count against the budget, even when the clone skips them.
 - **The workers share the forms with no lock and no wait.** A worker that finds no form prepares it in its own arena, then publishes its address in a table with one `Atomic(u64)` for each symbol (`compare_exchange`). If two workers prepare the same form, both use the one published first: it is the same IR. The code generation makes the tables before its workers start. A form lives in the cache arena of the `Codegen` that made it, released with its arena of procedures at the end of the code generation of the module, after the merge and the retries on the main thread. Its peak, for `src/driver`: 16 MB with 1 thread, 15.9 MB for all the workers with 16 threads.
 - **A deep form that does not fit keeps no IR**: no caller inlines it. These forms were 76 MB of the cache. A base form that does not fit keeps its IR, because its deep form and the callers that the deep form met start from it.
 - **The refusals of the inliner stay one byte for each symbol and each worker** (`Inline_Cache.refused`: `#force_no_inline`, `@(cold)`, `push_context`, foreign, `#asm`, and a lowering or a legalization that refuses). Each refusal is a fact of the callee alone. A missing refusal costs one more look at a form, never another result.
