@@ -40,6 +40,8 @@
 
 - **The data between the stages**: `Ast` (`library/lang/parser/parser.fm`), `Program` (`src/checker/program.fm`), `Ir_Function` (`src/ir/ir.fm`), `Register_Allocation` (`src/backend/register_allocate.fm`) and `Codegen` with its `Byte_Buffer` of `std:arch/amd64` (`src/codegen/state.fm`). [one_ir.md](one_ir.md) gives the contract of each stage.
 - **Bodies on demand.** A program with no top-level `#run` checks only the bodies that its roots reach: the entry, the exports, the `#init` procedures and the tests (`check_pass4_demand_driven`). A breadth-first walk finds them, with a Bloom filter of the names of each module. Code generation emits the reachable procedures only.
+  - Before probing a module hash table, the token walk uses name lengths and initial bytes to reject unqualified names early. Qualified names still go through import lookup, which records use of the import.
+  - After each wave, direct references use their existing symbol. Only alias references walk the alias chain.
 - **The build cache** (`src/commands/cache.fm`) skips the whole pipeline on a hit by key ([../features/modules.md](../features/modules.md)).
 
 ## Memory
