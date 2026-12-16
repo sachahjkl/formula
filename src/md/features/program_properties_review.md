@@ -298,3 +298,31 @@ Each column gives a separate median in milliseconds.
 With both checks retained, a free cache hit saves at most 21% on UTF-8 and 4% on RSA across both modes.
 Avoiding the harness check as well raises those estimates to 48% and 9%. These are estimates, not measured cache gains.
 First test whether one invocation can share checked declarations without hiding diagnostics or changing compile-time execution.
+
+The [single-check trial](../infrastructure/tests_as_code.md#why-the-harness-has-a-separate-check) used a debug compiler for nine pairs on one thread.
+UTF-8 fell from 77.3 to 51.9 ms in debug and from 94.9 to 65.2 ms in release.
+Reject that implementation. The harness missed an imported warning that the build policy turns into error A0001.
+
+### First implementation review at 8345ed28
+
+The full suite passed 40 of 43 steps. Two failures came from the same runtime check:
+`standard_contracts.fm` stopped in `page_allocator_proc` under both ordinary and list walks.
+The CLI test still expected the entire chain on each line of `impact`. The updated test checks one predecessor per line.
+The separate Linux Build View check found three E5418 diagnostics on paths to the system clock.
+
+- **Callbacks.** Test the same operation through a direct call, a copied procedure, a closure and a field imported with `using`.
+  A contextless procedure converted to a contextual procedure value can lose its entry check.
+- **LPF.** Compare definition locations before and after completion with an unsaved import.
+  Close the import while a reply waits for space. The old reply must not describe a discarded buffer.
+- **Slices.** Release IR for ELF `parse_header` went from 13 slice checks to zero. Git pack `read` went from 15 to 13.
+  Four ELF readers still had two checks each after a range helper.
+- **Services.** Explicit callbacks in Trame changed five signatures on Unix and nine declarations across platforms.
+  The two failure cases passed with 53 config tests and 30 file system tests. Static selection preserved the signatures.
+  It first rejected the provider's independent file read. After that fix, it rejected the default caller location on `save_user`.
+- **Test reports.** A nested assertion has effects even when it returns a scalar.
+  An absent source initializer does not establish zero storage: the image writer fills the type descriptor table.
+- **Arenas.** The checker now finds the injected read after reset through `read_file_bytes`.
+  A fixed array length needs no evaluation. Reading an indirectly addressed slice length does.
+- **Errors.** A switch that lists every named member can still fall through for an unnamed enum value.
+  An inner loop exit does not prove that the outer loop returns.
+- **Impact.** A target resolved from a local copy differs from its syntactic binding. That difference alone does not identify a default argument.
