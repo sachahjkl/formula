@@ -29,13 +29,14 @@ Left for step 3, and done there: `formula test` printed `N of M test files pass`
   `formula impact root module.name` walks reverse edges in breadth-first order. A direct reference wins over a longer path.
   Collect module references from checked bindings. Field indexes and enum values do not identify declarations.
   Diff compares bindings at unchanged source sites. An edited declaration reports its source change instead of pairing unrelated references.
-  Record the source sites of checked expansion calls. References inside generated bodies do not have complete coverage.
+  Diff reports declared contract changes and evidence for blocking, allocation and active-state requirements.
+  Checked implicit calls include omitted defaults and expansions. Some references inside generated bodies remain unavailable.
   A default `#caller_location` uses the caller's location. Moving the declaration does not change this default.
-  Diff shows direct references to changed declarations. Use impact for transitive paths.
+  Diff shows direct references to changed declarations. Impact shows one predecessor per declaration on a shortest path.
   Both commands disable project execution and analyzers. Report missing evidence separately from changes.
   A well-typed assertion can remain unverified when its value needs project execution.
   A false assertion still fails the check. A required array length with no known value prevents inspection.
-  In JSON, `diff` and `impact` give `coverage`, `gaps`, and the comparison or reference report in `report`.
+  JSON gives `coverage`, `gaps` and the text in `report`. The `events` array gives contract changes, effect changes and reference edges.
   See [comparison identity](../infrastructure/program_properties.md#8-diff-and-impact-identity-across-programs).
 - **Property explanations.** `formula explain` uses the same non-executing check.
   A blocking path proves a declared effect is reachable through checked calls. An unknown result gives no proof of absence.

@@ -25,6 +25,7 @@ Inspection :: struct {
 	aliases:         bool,
 	generic:         bool,
 	expanded:        bool,
+	unavailable_effects: bool,
 }
 
 Inspection_Row :: struct {
@@ -33,26 +34,56 @@ Inspection_Row :: struct {
 	file:        string,
 	start:       u32,
 	end:         u32,
+	signature_end: u32,
 	first_token: u32,
 	kind:        checker.Symbol_Kind,
 	public:      bool,
+	file_private: bool,
 	signature:   blake3.Digest,
+	attributes:  blake3.Digest,
 	body:        blake3.Digest,
 	layout:      blake3.Digest,
-	contracts:   u64,
+	contracts:   u32,
+	stack_budget: u64,
+	effects:     [3]Inspection_Proof,
+	effect_gap:  bool,
 	location:    blake3.Digest,
 	value:       blake3.Digest,
 	generic:     bool,
 	references:  collections.Array(Inspection_Reference),
-	users:       collections.Array(^Inspection_Row),
+	users:       collections.Array(Inspection_User),
 	via:         ^Inspection_Row,
 	peer:        ^Inspection_Row,
+}
+
+Inspection_User :: struct {
+	row:  ^Inspection_Row,
+	role: string,
+}
+
+Inspection_Proof :: struct {
+	source, through: ^Inspection_Row,
+	role:    string,
+	present: bool,
 }
 
 Inspection_Reference :: struct {
 	target:   ^Inspection_Row,
 	token:    u32,
 	role:     string,
+}
+
+@(private)
+Inspection_Alias_Key :: struct {
+	module: checker.Module_Id,
+	file:   checker.File_Id,
+	name:   string,
+}
+
+@(private = "file")
+Inspection_Declaration :: struct {
+	file: checker.File_Id,
+	node: u32,
 }
 
 @(private)
@@ -127,7 +158,9 @@ inspection_tokens :: proc(row: ^Inspection_Row, program: ^checker.Program, file:
 	if declaration.kind == .Decl_Proc && declaration.c != parser.NO_NODE {
 		body_start = tree.tokens[tree.nodes[declaration.c].token].start
 	}
+	row.signature_end = body_start
 	signature := blake3.init()
+	attributes := blake3.init()
 	body      := blake3.init()
 	location  := blake3.init()
 
@@ -145,12 +178,16 @@ inspection_tokens :: proc(row: ^Inspection_Row, program: ^checker.Program, file:
 				inspection_number(&location, u64(place.column))
 			}
 		}
-		hash := &body if token.start >= body_start else &signature
+		// Contracts and attribute tokens remain visible without changing the signature fingerprint.
+		contract_directive := token.kind == .Directive && (text == "#allocates" || text == "#no_alloc")
+		hash := &body if token.start >= body_start else
+			&attributes if token.start < tree.tokens[declaration.token].start || contract_directive else &signature
 		inspection_number(hash, u64(token.kind))
 		inspection_text(hash, text)
 	}
 
 	row.signature = blake3.final(&signature)
+	row.attributes = blake3.final(&attributes)
 	row.body      = blake3.final(&body)
 	row.location  = blake3.final(&location)
 }
@@ -168,6 +205,37 @@ inspection_owner :: proc(rows: []^Inspection_Row, position: u32) -> ^Inspection_
 
 	if low == 0 || rows[low - 1].end <= position do return nil
 	return rows[low - 1]
+}
+
+@(private)
+inspection_reference_target :: proc(symbol: u32, symbols, types: []^Inspection_Row) -> ^Inspection_Row {
+	if checker.node_sym_is_type(symbol) {
+		type := checker.node_sym_type_id(symbol)
+		return types[type] if int(type) < len(types) else nil
+	}
+	return symbols[symbol] if symbol > 0 && int(symbol) < len(symbols) else nil
+}
+
+@(private)
+inspection_alias_at :: proc(program: ^checker.Program, aliases: ^collections.Map(Inspection_Alias_Key, u32),
+	file: checker.File_Id, node: parser.Ast_Node, target: u32) -> u32 {
+	view := checker.semantic_view(program, file)
+	module := program.files[file].module_index
+	scope := program.files[file].origin_file
+	if node.kind == .Expr_Selector {
+		base := checker.semantic_node(view, node.a)
+		if base.kind != .Expr_Ident || checker.semantic_type(view, node.a) != checker.TYPE_INVALID do return 0
+		imported, found := checker.lookup_import(program, file, checker.semantic_token_text(view, base.token), false)
+		if !found do return 0
+		module = imported
+		scope = checker.NO_FILE
+	} else if node.kind != .Expr_Ident do return 0
+
+	name := checker.semantic_token_text(view, node.token)
+	symbol, _ := collections.map_get(aliases, {module, scope, name})
+	if symbol == 0 do symbol, _ = collections.map_get(aliases, {module, checker.NO_FILE, name})
+	if symbol != 0 && program.symbols[symbol].alias_target == target do return symbol
+	return 0
 }
 
 @(private = "file")
@@ -194,28 +262,49 @@ inspection_export :: proc(program: ^checker.Program, allocator: Allocator) -> (I
 
 	snapshot.collections_key = blake3.final(&collection_hash)
 
+	alias_declarations, alias_error := memory.make_slice(Inspection_Declaration, int(program.symbol_count), work)
+	if alias_error != .None do return {}, false
+	aliases := collections.map_make(Inspection_Alias_Key, u32, allocator = work)
+	for source, file in program.files[:program.file_count] {
+		if int(source.origin_file) != file do continue
+		for node, index in source.ast.nodes[:min(int(source.ast.node_count), len(source.node_symbols))] {
+			if node.kind != .Decl_Const do continue
+			symbol := source.node_symbols[index]
+			if symbol == 0 || symbol >= program.symbol_count do continue
+			entry := &program.symbols[symbol]
+			if entry.kind != .Proc || entry.alias_target == 0 || entry.removed || entry.module_index != source.module_index ||
+				entry.span_start != node.span_start || entry.span_end != node.span_end ||
+				entry.name != lexer.token_text(source.ast.source, source.ast.tokens[node.token]) do continue
+			place := Inspection_Declaration {checker.File_Id(file), u32(index)}
+			alias_declarations[symbol] = place
+			key := Inspection_Alias_Key {entry.module_index, place.file if entry.is_private_file else checker.NO_FILE, entry.name}
+			if collections.map_set(&aliases, key, symbol) != .None do return {}, false
+		}
+	}
+
 	for index in u32(1)..<program.symbol_count {
 		entry := &program.symbols[index]
-		if entry.removed || u32(entry.file_index) >= program.file_count || entry.decl_node == parser.NO_NODE do continue
-		// Resolved procedure aliases point at the target's syntax, not the alias declaration.
+		if entry.removed do continue
+		place := Inspection_Declaration {entry.file_index, entry.decl_node}
 		if entry.alias_target != 0 && entry.kind == .Proc {
-			snapshot.aliases = true
-			continue
+			place = alias_declarations[index]
+			if place.node == parser.NO_NODE {
+				snapshot.aliases = true
+				continue
+			}
 		}
-		source := &program.files[entry.file_index]
-		if source.origin_file != entry.file_index || entry.decl_node >= source.ast.node_count do continue
-		declaration := source.ast.nodes[entry.decl_node]
+		if u32(place.file) >= program.file_count || place.node == parser.NO_NODE do continue
+		source := &program.files[place.file]
+		if source.origin_file != place.file || place.node >= source.ast.node_count do continue
+		declaration := source.ast.nodes[place.node]
 		if declaration.span_end <= declaration.span_start || entry.kind == .Module || entry.kind == .None do continue
 		module := &program.modules[source.module_index]
 		if module.implicit || module.collection == "base" || entry.name != lexer.token_text(source.ast.source, source.ast.tokens[declaration.token]) do continue
-		view := checker.semantic_view(program, entry.file_index)
-		fact := checker.semantic_declaration(view, entry.decl_node)
-		if fact.file_index == checker.NO_FILE do fact = checker.semantic_symbol_info(view, index)
 		// Only the compact row and its edges survive destruction of this program.
 		owned, allocation_error := memory.make_slice(Inspection_Row, 1, allocator)
 		if allocation_error != .None do return {}, false
 		row := &owned[0]
-		row.name, allocation_error = strings.concatenate({module.name, ".", fact.name}, allocator)
+		row.name, allocation_error = strings.concatenate({module.name, ".", entry.name}, allocator)
 		if allocation_error != .None do return {}, false
 		path := module.output_path
 		if source.module_index == 0 do path = ""
@@ -230,13 +319,15 @@ inspection_export :: proc(program: ^checker.Program, allocator: Allocator) -> (I
 		if allocation_error != .None do return {}, false
 		row.start      = declaration.span_start
 		row.end        = declaration.span_end
-		row.kind       = fact.kind
+		row.kind       = entry.kind
 		row.public     = !entry.is_private && !entry.is_private_file
-		row.contracts  = declaration.flags
-		row.layout     = inspection_layout(program, fact.type_id)
+		row.file_private = entry.is_private_file
+		row.contracts  = parser.attribute_contracts(source.ast.nodes, declaration.attribute_metadata)
+		if int(index) < len(program.stack_budgets) do row.stack_budget = program.stack_budgets[index]
+		row.layout     = inspection_layout(program, entry.type_id)
 		row.references = collections.array_make(Inspection_Reference, 0, allocator)
-		row.users      = collections.array_make(^Inspection_Row, 0, allocator)
-		inspection_tokens(row, program, entry.file_index, declaration)
+		row.users      = collections.array_make(Inspection_User, 0, allocator)
+		inspection_tokens(row, program, place.file, declaration)
 		if entry.kind == .Const && entry.const_evaluated && !entry.const_is_load && !entry.const_is_procedure &&
 		!entry.const_is_array && !entry.const_is_code {
 			constant := entry.kind_data.constant
@@ -252,15 +343,28 @@ inspection_export :: proc(program: ^checker.Program, allocator: Allocator) -> (I
 		row.generic = entry.is_polymorphic
 		if entry.is_polymorphic do snapshot.generic = true
 		if collections.array_append(&rows, row) != .None do return {}, false
-		list := &files[entry.file_index]
+		list := &files[place.file]
 		if list.count == 0 do list^ = collections.array_make(^Inspection_Row, 0, work)
 		if collections.array_append(list, row) != .None do return {}, false
 		by_symbol[index] = row
-		if entry.kind == .Type && u32(entry.type_id) < program.type_count do by_type[entry.type_id] = row
+		if entry.kind == .Type && entry.alias_target == 0 && u32(entry.type_id) < program.type_count {
+			nominal := checker.type_declaration(&program.types[entry.type_id])
+			if nominal.name == entry.name && nominal.decl_file == place.file && nominal.decl_node == place.node {
+				by_type[entry.type_id] = row
+			}
+		}
 	}
 
 	for entry, index in program.symbols[:program.symbol_count] {
-		if entry.alias_target != 0 && entry.kind == .Proc do by_symbol[index] = by_symbol[checker.resolve_symbol_alias(program, u32(index))]
+		if entry.alias_target == 0 || entry.kind != .Proc || by_symbol[index] == nil do continue
+		place := alias_declarations[index]
+		source := &program.files[place.file]
+		target := checker.resolve_symbol_alias(program, u32(index))
+		value := source.ast.nodes[source.ast.nodes[place.node].b]
+		if alias := inspection_alias_at(program, &aliases, place.file, value, target); alias != 0 do target = alias
+		if by_symbol[target] == nil do continue
+		row := by_symbol[index]
+		if collections.array_append(&row.references, {target = by_symbol[target], token = value.token - row.first_token, role = "alias"}) != .None do return {}, false
 	}
 
 	for instance in program.poly_instances[:program.poly_instance_count] {
@@ -274,6 +378,8 @@ inspection_export :: proc(program: ^checker.Program, allocator: Allocator) -> (I
 
 	snapshot.rows = rows.data[:rows.count]
 	slice.sort_by(snapshot.rows, inspection_less)
+	default_pending := collections.stack_make([]checker.Effect_Node {}, work)
+	default_seen := collections.map_make(checker.Effect_Default, bool, allocator = work)
 
 	for list, file_index in files {
 		source := &program.files[file_index]
@@ -288,56 +394,83 @@ inspection_export :: proc(program: ^checker.Program, allocator: Allocator) -> (I
 			text := lexer.token_text(source.ast.source, token)
 			if text == "#run" || text == "#load" || text == "#insert" || text == "#modify" do snapshot.generation = true
 		}
+		if len(local) == 0 do continue
 
 		callees, callee_error := memory.make_slice(bool, int(source.ast.node_count), work)
-		if callee_error != .None do return {}, false
+		defaults, default_error := memory.make_slice(bool, len(source.ast.tokens), work)
+		if callee_error != .None || default_error != .None do return {}, false
 
 		for node in source.ast.nodes[:source.ast.node_count] {
 			if node.kind == .Expr_Call do callees[node.a] = true
+			if node.kind != .Field || node.b == parser.NO_NODE do continue
+			first, length := checker.semantic_node_span(view, node.b)
+			for token := source.ast.nodes[node.b].token; token > 0 && int(source.ast.tokens[token - 1].start) >= first; token -= 1 {
+				defaults[token - 1] = true
+			}
+			for token := source.ast.nodes[node.b].token; int(token) < len(defaults) && int(source.ast.tokens[token].start) < first + length; token += 1 {
+				defaults[token] = true
+			}
 		}
 
 		for node, index in source.ast.nodes[:source.ast.node_count] {
 			if node.kind != .Expr_Call && node.kind != .Expr_Ident && node.kind != .Expr_Selector && node.kind != .Type_Named do continue
+			if defaults[node.token] do continue
 			position := source.ast.tokens[node.token].start
 			owner    := inspection_owner(local, position)
 			if owner == nil do continue
 			symbol := checker.semantic_symbol(view, u32(index))
+			if node.kind == .Expr_Call && checker.semantic_type(view, u32(index)) != checker.TYPE_INVALID &&
+				!inspection_default_references(program, checker.File_Id(file_index), u32(index), owner, by_symbol, by_type,
+					&default_pending, &default_seen) do return {}, false
 			if node.kind == .Expr_Selector {
 				// Value selectors store field indexes in the same table as module references.
 				if node.a == parser.NO_NODE || checker.semantic_type(view, node.a) != checker.TYPE_INVALID do continue
 				selector_base := checker.semantic_node(view, node.a)
 				if selector_base.kind != .Expr_Ident do continue
 				module, found := checker.lookup_import(program, checker.File_Id(file_index), checker.semantic_token_text(view, selector_base.token), false)
-				if !found || (symbol > 0 && symbol < program.symbol_count && program.symbols[symbol].module_index != module) do continue
+				if !found || (symbol > 0 && symbol < program.symbol_count && program.symbols[symbol].module_index != module &&
+					checker.lookup_module_symbol(program, module, checker.semantic_token_text(view, node.token)) != symbol) do continue
 			}
-			// The checker can fold a constant or resolve a type without retaining a node symbol.
-			if symbol == 0 && (node.kind == .Type_Named || node.kind == .Expr_Ident &&
-				(owner.kind == .Const || owner.kind == .Proc_Group || owner.kind == .Global)) {
+			// Signature resolution can leave no node type. Only repeat module lookup in a concrete declaration.
+			node_type := checker.semantic_type(view, u32(index))
+			if symbol == 0 && node.kind == .Type_Named &&
+				(node_type != checker.TYPE_INVALID || !owner.generic && position < owner.signature_end &&
+					(owner.kind == .Proc || owner.kind == .Type)) {
 				name := checker.semantic_token_text(view, node.token)
-				if node.kind == .Type_Named && node.a != 0 {
-					module, found := checker.lookup_import(program, checker.File_Id(file_index), checker.semantic_token_text(view, node.a), false)
+				if node.a != 0 {
+					module, found := checker.lookup_import(program, checker.File_Id(file_index), checker.semantic_token_text(view, node.a - 1), false)
 					if found do symbol = checker.lookup_module_symbol(program, module, name)
-				} else {
+				} else if checker.primitive_type_lookup(name) == checker.TYPE_INVALID && (node.b == parser.NO_NODE ||
+					name != "Atomic" && name != "Maybe") {
 					symbol = checker.semantic_module_symbol(view, name)
 				}
+				if symbol != 0 && (program.symbols[symbol].kind != .Type ||
+					node_type != checker.TYPE_INVALID && !program.symbols[symbol].is_polymorphic &&
+						program.symbols[symbol].type_id != node_type) do symbol = 0
 			}
 			role := "read"
 			if node.kind == .Expr_Call {
 				role = "call"
 			}
-			target: ^Inspection_Row
-			if checker.node_sym_is_type(symbol) {
-				type := checker.node_sym_type_id(symbol)
-				if u32(type) < program.type_count do target = by_type[type]
-			} else if symbol > 0 && symbol < program.symbol_count {
-				target = by_symbol[symbol]
-			}
+			target := inspection_reference_target(symbol, by_symbol, by_type)
 			if target == nil {
 				if node.kind == .Expr_Call && (symbol == 0 || symbol >= checker.LOCAL_SYMBOL_BASE) {
 					kind := program.types[checker.semantic_type(view, node.a)].kind
 					if kind == .Proc || kind == .Closure do snapshot.indirect = true
 				}
 				continue
+			}
+			alias: ^Inspection_Row
+			if node.kind == .Expr_Call && symbol != 0 && symbol < program.symbol_count {
+				binding := checker.semantic_symbol(view, node.a)
+				if binding == symbol || binding > 0 && binding < program.symbol_count &&
+					checker.resolve_symbol_alias(program, binding) == symbol {
+					alias = by_symbol[inspection_alias_at(program, &aliases, checker.File_Id(file_index),
+						checker.semantic_node(view, node.a), symbol)]
+				}
+			} else if !callees[index] && (node.kind == .Expr_Ident || node.kind == .Expr_Selector) && symbol > 0 && symbol < program.symbol_count &&
+				program.symbols[symbol].kind == .Proc {
+				alias = by_symbol[inspection_alias_at(program, &aliases, checker.File_Id(file_index), node, symbol)]
 			}
 			if callees[index] && target.kind == .Proc do continue
 			if role == "call" && target.generic do role = "generic instance"
@@ -346,8 +479,11 @@ inspection_export :: proc(program: ^checker.Program, allocator: Allocator) -> (I
 			else if owner.kind == .Global do role = "initializer"
 			token := node.token - owner.first_token
 			if collections.array_append(&owner.references, { .target, .token, .role }) != .None do return {}, false
+			if alias != nil && alias != target && collections.array_append(&owner.references, {target = alias, .token, role = "alias use"}) != .None do return {}, false
 		}
 	}
+
+	if !inspection_effects(program, &snapshot, by_symbol, &aliases, work) do return {}, false
 
 	for instance in program.expand_instances[:program.expand_instance_count] {
 		target := by_symbol[instance.macro_sym]
@@ -377,8 +513,8 @@ inspection_export :: proc(program: ^checker.Program, allocator: Allocator) -> (I
 			references[count] = reference
 			count += 1
 			users := &reference.target.users
-			if users.count > 0 && users.data[users.count - 1] == row do continue
-			if collections.array_append(users, row) != .None do return {}, false
+			if users.count > 0 && users.data[users.count - 1].row == row do continue
+			if collections.array_append(users, {row, reference.role}) != .None do return {}, false
 		}
 		row.references.count = count
 	}

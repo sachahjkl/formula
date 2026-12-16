@@ -516,8 +516,9 @@ Compare inferred properties only when both sides support the same analysis. A ch
 An equal body fingerprint suggests a move or rename. It cannot establish identity. Keep ambiguous candidates as additions and removals.
 
 Walk reverse references in both snapshots. Include calls, constant reads, type uses and generic instances where known.
+Include calls from omitted defaults and checked expansions. Preserve visible procedure aliases as separate reference targets where the checker confirms them.
 Separate missing inputs from deletions. A skipped generator can hide a changed `#load` input.
-Show one path per affected root. Mark indirect calls, missing roots and skipped generation as gaps.
+Show the predecessor of each affected declaration in a shortest path from the subject. Mark indirect calls, missing roots and skipped generation as gaps.
 Sort results by stable source keys. Do not persist a graph for future invalidation.
 
 **Deciding case.** Delete an overload so an unchanged caller selects another. Report the changed binding using both snapshots.

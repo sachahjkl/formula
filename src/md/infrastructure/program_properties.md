@@ -17,7 +17,8 @@
 - [Test reuse](tests_as_code.md) reports exclusions for each image. The runner still executes every test.
 - [A2012](../features/analyzers.md) checks local views of fixed and growing arenas on request. It follows proven origins through direct calls.
 - [Diff and impact](../features/command_line.md) use checked declarations and references.
-  Indirect calls, generic instances, aliases and generated code can make coverage partial. Diff does not compare inferred effects.
+  Indirect calls, generic instances, aliases and generated code can make coverage partial.
+  Diff compares declared contracts and positive evidence for blocking, allocation and active-state requirements.
 
 Use the [source examples](../features/program_properties.md) as the interface.
 The [review cases](../features/program_properties_review.md) constrain the design. This file records where each decision belongs and why.
@@ -503,10 +504,20 @@ For overloads, match exact signatures first. Match remaining pairs only when ide
 
 **Impact paths.** Traverse reverse references from each changed declaration in its own snapshot.
 Use the old graph for removals and the new graph for additions. For changed bindings, report the old and new targets.
-Keep one shortest stable path per root, collapse cycles by a visited set, and exclude direct callers from transitive counts.
+Keep one shortest stable path per affected declaration. Store and print each predecessor once, even in a long chain.
+Collapse cycles by a visited set, and distinguish direct references from transitive references.
+Reuse checked effect calls for runtime calls in omitted defaults and copied expansion bodies.
+Attribute omitted defaults to the omission site. An explicit argument does not depend on the unused default expression.
+Link a procedure alias only where the checked target and visible alias agree. Preserve the resolved call independently of the alias spelling.
 Give relocated declarations a location change, not a new identity, unless location-dependent semantics differ.
 A suggested rename never suppresses a removal. Sort rows by logical module, name, kind and span.
 Report a failed root independently. A failed parse is not a tree of deletions.
+
+**Effects.** Compute positive evidence once per snapshot over the checked runtime call graph.
+Keep declared flags independent of propagated effects. An active-state supplier stops that requirement at its own boundary.
+An unresolved call, unavailable body or skipped generation does not establish absence.
+Report a newly found proof after an unknown result as new evidence. Apply the same rule in reverse when a proof disappears.
+Print the first step and the declaration at the end of one shortest proof. Do not copy every path into every declaration.
 
 **Acceptance.** Compare a root against itself under different worker counts and checkout prefixes.
 Then change only a default argument, reorder two fields, delete a selected overload, move a `#file` use and edit a skipped `#load` input.
