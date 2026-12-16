@@ -387,6 +387,30 @@ two ordinary procedures inside a value block. A direct call from the replacement
 the original directory sync. Trame `0e929124` also handles error results explicitly.
 The 53 configuration tests and 30 filesystem tests passed in debug and release.
 
+### Tool migrations with the integrated compiler
+
+Formula at `7c85b79b` built these local tool revisions. Select the migrated Trame checkout
+with the `trame` and `vendor` collections. The repositories still pin their published inputs.
+
+| Original Trame | Local Trame | Local project revisions |
+|---|---|---|
+| `521c41e5` | `905be5cd1` | Ardoise `6ec934245`, Inspecteur `6df7fd2ba`, Socle `72c6dd2f4` |
+| `a630c0d4` | `7d093a0c1` | Atelier `c6dd7bf16`, Cliché `8b628da34`, Classeur `6ec2de0cd`, Feuille `fbd9e6918`, Galerie `28360b3ea` |
+| `a630c0d4` | `7d093a0c1` | Papier `88993c764`, Plume `144a5fb2a`, Wren `985ff3d58`, Tower `f52c7347b` |
+| Windows only | `7d093a0c1` | Ivoire `f08c99b2e` builds directly on Linux |
+
+Run `migrate --rule E4193 --rule E5087 --check` on each tool root for both targets.
+The second pass found no edits. Ardoise needed no source change.
+Wren returns an integer exit code from `package_extras`. Test it against zero and return the actual code.
+The migrator cannot infer that convention from an integer type.
+
+All 13 project tools and both Trame tools linked on Linux and printed their command lists.
+Ivoire reports usage with status 2. Windows coverage stops at object generation.
+Trame's toolbox passed 91 and 92 tests respectively with Cargo and `FORMULA_ROOT` set.
+Reading catalogue metadata through `trame:i18n` keeps the tool independent of widget construction.
+These checks do not cover the graphical applications. In both original checkouts,
+`ui.build_overlays` reaches blocking operations through font caches, task submission and native window calls.
+
 ### Third-cycle measurement on workhorse
 
 The 43 test steps passed at `ed86b619`. This includes 912 test files, nine language files and 199 Modus modules
