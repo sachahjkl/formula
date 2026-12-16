@@ -471,14 +471,16 @@ A zero-valued member denotes success, regardless of spelling. Keep success and m
 For an enum without a representable named success, report unsupported rather than inventing `.None`.
 Do not infer an error API from a bare enum used as data. Run only on an explicit `errors` query.
 
-**Representation.** Map distinct declared values to dense ordinals in declaration order. Preserve aliases for display.
+**Representation.** Compare enum values in their backing integer type. Truncation can turn a declaration into a zero or nonzero alias.
+Index the declared variants in declaration order. Preserve aliases for display.
 Do not index by the raw discriminant. Use a word for small enums and a scratch bit set or top for larger sets.
 A summary contains `may_succeed`, possible nonzero variants, reasons for widening and a source exit for each reported contribution.
 An integer conversion can produce an enum value that has no name. Track possible unnamed failures separately from the declared variants.
 Top means any variant plus possible success, not proven failure. A non-returning cycle cannot justify assuming success.
 Keep the contributions found in checked code separate from that bound. They are path-insensitive candidates, not witnesses.
 Export the same summary to `diff --errors module.name`. Copy the names out of each program before releasing that program.
-Show the two summaries side by side. Do not infer errors from every enum API in a diff.
+Show the two summaries side by side. Include either summary's coverage gaps in the overall diff coverage.
+Do not infer errors from every enum API in a diff.
 
 | Exit form | Contribution |
 |---|---|
@@ -497,23 +499,27 @@ Recognize explicit guards so existing code does not need to use `or_return` to g
 Use checked binding identity and nominal enum identity. Scope a comparison to its branch and to the statements after a terminating branch.
 Carry excluded values along the forwarding edge. A join keeps a value excluded only if every incoming edge excludes it.
 Reject local provenance if a write, address escape or generated code can change the binding.
-An ignored cleanup call does not propagate the cleanup's errors. An explicit return captures its results before cleanup runs.
+An ignored cleanup call does not propagate the cleanup's errors. A return captures its results before exit cleanup runs.
+An assignment deferred directly in the procedure body cannot change that captured named result.
 A cleanup in a scope that ends earlier can change the named status read by a later bare return.
 Recognize a bare return immediately after a block with one unconditional literal assignment in cleanup.
-For other prior writes, widen unless the return expression captures its own value.
+Other nested cleanup and alias writes can require widening. The walk does not prove which cleanup calls terminate.
 A handler or mapping can contribute a replacement without propagating its input enum.
 
 Store forwarding edges separately from ordinary calls.
 Use a work queue. Revisit a procedure only when a new edge allows more results in the same mode.
 Track exclusions for the first 64 declared variants. Beyond that limit, retain the result as possible.
-Match a local break to its enclosing loop or switch. Stop sequencing at a break, continue, or return. Widen when an unsupported transfer can affect the implicit exit.
-Bound expression tracing per procedure and retain the contributions collected before that limit.
+Match a local break to its enclosing loop or switch. Use the checker's non-returning call rules for statement calls.
+Use the same fallthrough analysis to find the implicit exit and stop scanning unreachable sibling statements.
+Widen when an unsupported transfer can affect the implicit exit. The walk does not evaluate arbitrary branch conditions.
+Inspect up to 16 levels of guard expressions and 64 levels of flow and value expressions.
+Trace at most 16,384 return values per procedure visit. Retain the contributions collected before that limit.
 Use the checked control-flow meaning of cleanup in `src/ir/lower_stmt.fm:lower_sync_named_returns_before_defer` as a reference.
 Do not lower machine code to answer the query. If the checker cannot establish the last write, report the full bound and the retained contributions.
 
 **Case that distinguishes the designs.** Map `.Denied` to `.Invalid` in one handler, then propagate a second call with `or_return`.
 The result contains both variants. Replace the second call with success and only `.Invalid` remains.
-Add a deferred assignment to the named status. Preserve a captured explicit return and widen a bare return after a possible prior write.
+Add a deferred assignment to the named status. The result changes only when the assignment runs before the return captures the status.
 An explicit public ceiling, if adopted, must check all possible failures, reject `.None` in the list and survive a change in private implementation.
 
 ## 8. Diff and impact: identity across programs

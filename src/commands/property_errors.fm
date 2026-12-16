@@ -41,7 +41,7 @@ property_error_excludes :: proc(summary: Property_Error_Summary, ordinal: int) -
 Error_Node :: struct {
 	place: checker.Effect_Node,
 	nonzero_binding: u32,
-	deferred: bool,
+	deferred, exit_cleanup: bool,
 	excluded_binding: u32,
 	excluded: u64,
 	named_value: u32,
@@ -62,6 +62,7 @@ Error_Body :: struct {
 	defaults: collections.Stack(checker.Effect_Node),
 	seen_defaults: collections.Map(checker.Effect_Default, bool),
 	locals: collections.Map(u32, Error_Local),
+	root: checker.Effect_Node,
 	named_status: u32,
 	remaining_values: int,
 	generated, named_aliased: bool,
@@ -99,6 +100,25 @@ error_binding :: proc(view: checker.Semantic_View, index: u32, status_type: chec
 }
 
 @(private = "file")
+error_integer_storage :: proc(p: ^checker.Program, type: checker.Type_Id, low, high: u64) -> [2]u64 {
+	backing := p.types[type].element_type if p.types[type].kind == .Enum else type
+	if p.types[backing].size == 16 do return {low, high}
+	value := checker.truncate_const(p, backing, i64(low))
+	return {u64(value), ~u64(0) if p.types[backing].is_signed && value < 0 else 0}
+}
+
+@(private = "file")
+error_member_storage :: proc(p: ^checker.Program, status_type: checker.Type_Id, member: checker.Enum_Value) -> [2]u64 {
+	return error_integer_storage(p, status_type, u64(member.value), member.value_hi)
+}
+
+@(private)
+property_error_member_is_zero :: proc(p: ^checker.Program, status_type: checker.Type_Id, member: checker.Enum_Value) -> bool {
+	value := error_member_storage(p, status_type, member)
+	return value[0] == 0 && value[1] == 0
+}
+
+@(private = "file")
 error_branch_filter :: proc(p: ^checker.Program, view: checker.Semantic_View, index: u32, status_type: checker.Type_Id, on_true: bool, item: ^Error_Node, depth := 16) {
 	if depth == 0 do return
 	node := checker.semantic_node(view, index)
@@ -118,9 +138,10 @@ error_branch_filter :: proc(p: ^checker.Program, view: checker.Semantic_View, in
 		member = node.a
 	}
 	if binding == 0 do return
-	value := error_enum_member(p, view, member, status_type)
-	if value == nil do return
-	if value.value == 0 && value.value_hi == 0 {
+	if checker.semantic_type(view, member) != status_type do return
+	value, known := error_status_constant(p, view, member, status_type)
+	if !known do return
+	if value[0] == 0 && value[1] == 0 {
 		item.nonzero_binding = binding
 		return
 	}
@@ -128,7 +149,7 @@ error_branch_filter :: proc(p: ^checker.Program, view: checker.Semantic_View, in
 	excluded := u64(0)
 	for ordinal in u32(0)..<min(domain.field_count, u32(64)) {
 		alias := p.enum_values[domain.first_field + ordinal]
-		if alias.value == value.value && alias.value_hi == value.value_hi do excluded |= u64(1) << ordinal
+		if error_member_storage(p, status_type, alias) == value do excluded |= u64(1) << ordinal
 	}
 	if item.excluded_binding != binding do item.excluded = 0
 	item.excluded_binding = binding
@@ -232,7 +253,10 @@ error_scan :: proc(body: ^Error_Body) -> bool {
 			}
 		case .Stmt_Assign:
 			for left := node.a; left != parser.NO_NODE; left = checker.semantic_node(view, left).next {
-				if !error_local_write(body, error_binding(view, left, q.status_type)) do return false
+				binding := error_binding(view, left, q.status_type)
+				// Procedure-scope cleanup runs after the named result is captured.
+				if item.exit_cleanup && binding == body.named_status do continue
+				if !error_local_write(body, binding) do return false
 			}
 		case .Expr_Unary:
 			if checker.semantic_token_kind(view, node.token) == .Ampersand &&
@@ -279,11 +303,13 @@ error_scan :: proc(body: ^Error_Body) -> bool {
 				error_branch_filter(p, view, node.a, q.status_type, slot == 1, &child)
 			}
 			for index := children[slot]; index != parser.NO_NODE; index = checker.semantic_node(view, index).next {
+				statement := checker.semantic_node(view, index)
+				child.exit_cleanup = item.exit_cleanup || (place == body.root && statement.kind == .Stmt_Defer)
 				child.place.node = index
 				if !collections.stack_push(&body.pending, child) do return false
 				child.named_value = parser.NO_NODE
 				if (node.kind == .Stmt_Block && slot == 0) || (node.kind == .Switch_Case && slot == 1) {
-					statement := checker.semantic_node(view, index)
+					if statement.next == parser.NO_NODE do break
 					next := checker.semantic_node(view, statement.next)
 					if next.kind == .Stmt_Return && next.a == parser.NO_NODE {
 						child.named_value = error_scoped_named_value(body, view, statement)
@@ -291,12 +317,14 @@ error_scan :: proc(body: ^Error_Body) -> bool {
 					if statement.kind == .Stmt_Return || statement.kind == .Stmt_Break ||
 						statement.kind == .Stmt_Continue || statement.kind == .Stmt_Continue_Switch ||
 						statement.kind == .Stmt_Fallthrough do break
+					flow := error_flow(view, index, 64)
+					if !flow.next && !flow.unknown do break
 					if statement.kind == .Stmt_If && statement.c == parser.NO_NODE {
 						filtered := child
 						error_branch_filter(p, view, statement.a, q.status_type, false, &filtered)
 						if child != filtered {
-							flow := error_flow(view, statement.b, 64)
-							if !flow.next && !flow.unknown do child = filtered
+							branch := error_flow(view, statement.b, 64)
+							if !branch.next && !branch.unknown do child = filtered
 						}
 					}
 				}
@@ -341,14 +369,16 @@ error_constant_integer :: proc(p: ^checker.Program, view: checker.Semantic_View,
 	if argument == parser.NO_NODE || !checker.type_is_integer(p, checker.semantic_type(view, argument)) do return 0, 0, false
 	value, upper, known := error_constant_integer(p, view, argument, depth - 1)
 	if !known do return 0, 0, false
-	backing := &p.types[p.types[type].element_type] if p.types[type].kind == .Enum else &p.types[type]
-	bits := u32(backing.size) * 8
-	if bits == 128 do return value, upper, true
-	if bits < 64 {
-		shift := 64 - bits
-		value = u64(i64(value << shift) >> shift) if backing.is_signed else (value << shift) >> shift
-	}
-	return value, ~u64(0) if backing.is_signed && i64(value) < 0 else 0, true
+	stored := error_integer_storage(p, type, value, upper)
+	return stored[0], stored[1], true
+}
+
+@(private = "file")
+error_status_constant :: proc(p: ^checker.Program, view: checker.Semantic_View, index: u32, status_type: checker.Type_Id) -> ([2]u64, bool) {
+	member := error_enum_member(p, view, index, status_type)
+	if member != nil do return error_member_storage(p, status_type, member^), true
+	low, high, known := error_constant_integer(p, view, index, 64)
+	return error_integer_storage(p, status_type, low, high), known
 }
 
 @(private = "file")
@@ -392,16 +422,9 @@ error_value :: proc(body: ^Error_Body, exit: Error_Node, index, evidence: u32, r
 			return error_value(body, exit, local.initial, evidence, next_role, failures_only || guarded || local.handler, depth - 1, local_excluded)
 		}
 	}
-	member := error_enum_member(p, view, index, q.status_type)
-	low, high: u64
-	known: bool
-	if member != nil {
-		low, high, known = u64(member.value), member.value_hi, true
-	} else {
-		low, high, known = error_constant_integer(p, view, index, 64)
-	}
+	value, known := error_status_constant(p, view, index, q.status_type)
 	if known {
-		if low == 0 && high == 0 {
+		if value[0] == 0 && value[1] == 0 {
 			if !failures_only && !body.visit.failures_only do q.may_succeed = true
 			return true
 		}
@@ -411,7 +434,7 @@ error_value :: proc(body: ^Error_Body, exit: Error_Node, index, evidence: u32, r
 		disallowed := excluded | body.visit.step.excluded
 		for ordinal in u32(0)..<domain.field_count {
 			alias := p.enum_values[domain.first_field + ordinal]
-			if u64(alias.value) != low || alias.value_hi != high do continue
+			if error_member_storage(p, q.status_type, alias) != value do continue
 			if name == "" do name = alias.name
 			if ordinal < 64 && disallowed & (u64(1) << ordinal) != 0 do continue
 			report = report || !q.variants[ordinal]
@@ -454,6 +477,7 @@ property_error_body :: proc(q: ^Property_Query, visit: Property_Visit) -> bool {
 		error_gap(&body, "body unavailable")
 		return true
 	}
+	body.root = { file = symbol.file_index, node = block }
 
 	allocator := context.temp_allocator
 	body.pending = collections.stack_make([]Error_Node {}, allocator)
@@ -476,7 +500,7 @@ property_error_body :: proc(q: ^Property_Query, visit: Property_Visit) -> bool {
 	if property_result(p, visit.step.target).name != "" {
 		body.named_status = checker.LOCAL_SYMBOL_BASE + symbol.kind_data.procedure.first_local + signature.field_count + named - 1
 	}
-	if !collections.stack_push(&body.pending, Error_Node { place = { file = symbol.file_index, node = block } }) ||
+	if !collections.stack_push(&body.pending, Error_Node { place = body.root, named_value = parser.NO_NODE }) ||
 		!error_scan(&body) do return false
 
 	named_status, _ := collections.map_get(&body.locals, body.named_status)
