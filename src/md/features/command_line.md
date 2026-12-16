@@ -33,7 +33,9 @@ Left for step 3, and done there: `formula test` printed `N of M test files pass`
   A default `#caller_location` uses the caller's location. Moving the declaration does not change this default.
   Diff shows direct references to changed declarations. Use impact for transitive paths.
   Both commands disable project execution and analyzers. Report missing evidence separately from changes.
-  A failed check gives no comparison. An assertion that depends on skipped generation can prevent inspection.
+  A well-typed assertion can remain unverified when its value needs project execution.
+  A false assertion still fails the check. A required array length with no known value prevents inspection.
+  In JSON, `diff` and `impact` give `coverage`, `gaps`, and the comparison or reference report in `report`.
   See [comparison identity](../infrastructure/program_properties.md#8-diff-and-impact-identity-across-programs).
 - **Property explanations.** `formula explain` uses the same non-executing check.
   A blocking path proves a declared effect is reachable through checked calls. An unknown result gives no proof of absence.

@@ -1521,6 +1521,108 @@ assert_failure_message :: proc(p: ^Program, fi: File_Id, message_node: u32) -> s
 	return transmute(string) bytes
 }
 
+// A value can be unavailable even when its type and all its bindings are known.
+// Follow only value dependencies that the restricted check can identify.
+restricted_value_blocked :: proc(p: ^Program, file: File_Id, node: u32, depth: u32 = 0) -> bool {
+	if !p.no_project_execution || node == parser.NO_NODE || depth >= parser.EXPRESSION_NEST_LIMIT do return false
+	source := &p.files[file]
+	expression := source.ast.nodes[node]
+	next_depth := depth + 1
+	#partial switch expression.kind {
+	case .Expr_Run:
+		if source.node_symbols[node] == UNEVALUATED_RUN_SYMBOL || node_sym_is_comptime(source.node_symbols[node]) do return false
+		return restricted_value_blocked(p, file, expression.a, next_depth)
+	case .Expr_Directive:
+		if node_tok_text(p, file, expression.token) != "#load" do return false
+		_, valid := eval_const_string(p, file, expression.a)
+		return valid
+	case .Expr_Call:
+		symbol := source.node_symbols[node]
+		if source.node_types[node] == TYPE_INVALID do return false
+		if symbol > 0 && symbol < p.symbol_count {
+			target := &p.symbols[resolve_symbol_alias(p, symbol)]
+			return target.kind == .Proc && !target.is_foreign && !target.is_expand && !target.removed
+		}
+		if symbol == BUILTIN_SYMBOL_BASE + BUILTIN_LEN {
+			return restricted_value_blocked(p, file, expression.b, next_depth)
+		}
+	case .Expr_Unary:
+		if source.ast.tokens[expression.token].kind == .Bang {
+			return restricted_value_blocked(p, file, expression.a, next_depth)
+		}
+	case .Expr_Binary:
+		operator := source.ast.tokens[expression.token].kind
+		if operator == .Logical_And || operator == .Logical_Or || binary_is_comparison(operator) ||
+			operator == .Plus || operator == .Minus || operator == .Star {
+			evaluation := Comptime_Eval {program = p}
+			if _, folded := constant_value_fold(&evaluation, file, node, TYPE_INVALID); folded || evaluation.had_error do return false
+			left := restricted_value_blocked(p, file, expression.a, next_depth)
+			right := restricted_value_blocked(p, file, expression.b, next_depth)
+			if left && right do return true
+			if left || right {
+				_, folded := constant_value_fold(&evaluation, file, expression.b if left else expression.a, TYPE_INVALID)
+				return folded && !evaluation.had_error
+			}
+		}
+	case .Expr_Ident, .Expr_Selector:
+		symbol := source.node_symbols[node]
+		if expression.kind == .Expr_Selector && expression.a != parser.NO_NODE {
+			if restricted_value_blocked(p, file, expression.a, next_depth) do return true
+		}
+		if symbol > 0 && symbol < p.symbol_count {
+			constant := &p.symbols[resolve_symbol_alias(p, symbol)]
+			if constant.kind == .Const && !constant.const_evaluated && constant.decl_node != parser.NO_NODE {
+				declaration := p.files[constant.file_index].ast.nodes[constant.decl_node]
+				if declaration.kind == .Decl_Const {
+					return restricted_value_blocked(p, constant.file_index, declaration.b, next_depth)
+				}
+			}
+		}
+	}
+	return false
+}
+
+check_static_assertion :: proc(p: ^Program, file: File_Id, node: u32, body: ^Body_Checker = nil) -> bool {
+	assertion := p.files[file].ast.nodes[node]
+	errors_before := p.error_count
+	value, folded := const_condition_eval(p, file, .Static_Assert, assertion.a)
+	if p.error_count != errors_before do return false
+	if !folded {
+		if p.parallel_mode {
+			p.parallel_abort = true
+			return false
+		}
+		operand_checked := (body != nil && !p.no_project_execution) || check_run_operand(p, file, assertion.a, TYPE_BOOL, body)
+		if p.error_count != errors_before do return false
+		constant, evaluated := u32(0), false
+		if operand_checked {
+			if p.no_project_execution {
+				type := p.files[file].node_types[assertion.a]
+				if !const_operand_holds(p, file, .Static_Assert, assertion.a, type) do return false
+			}
+			constant, _, evaluated = eval_comptime_run(p, file, assertion.a, TYPE_BOOL, body)
+		}
+		if evaluated {
+			value = p.comptime_values[constant].int_val
+			folded = true
+		} else if p.no_project_execution && p.error_count == errors_before {
+			blocked := operand_checked && p.files[file].node_types[assertion.a] != TYPE_INVALID &&
+				restricted_value_blocked(p, file, assertion.a)
+			if p.error_count != errors_before do return false
+			if blocked {
+				if !p.suppress_errors && !p.checking_probe do p.unverified_assertions = true
+				return false
+			}
+			program_error(p, file, assertion.token, "#assert condition cannot be evaluated with project execution disabled", "E6074")
+			return false
+		}
+	}
+	if p.error_count != errors_before do return false
+	if folded && value != 0 do return true
+	program_error(p, file, assertion.token, assert_failure_message(p, file, assertion.b), "E6058")
+	return false
+}
+
 check_assert_decls_in_list :: proc(p: ^Program, fi: File_Id, head: u32) {
 	f    := &p.files[fi]
 	decl := head
@@ -1528,18 +1630,7 @@ check_assert_decls_in_list :: proc(p: ^Program, fi: File_Id, head: u32) {
 	for decl != parser.NO_NODE {
 		n := f.ast.nodes[decl]
 		if n.kind == .Decl_Assert {
-			prev_errs := p.error_count
-			v, ok     := const_condition_eval(p, fi, .Static_Assert, n.a)
-			if !ok && p.error_count == prev_errs && check_run_operand(p, fi, n.a, TYPE_BOOL, nil) {
-				cid, _, rok := eval_comptime_run(p, fi, n.a, TYPE_BOOL)
-				if rok {
-					v  = p.comptime_values[cid].int_val
-					ok = true
-				}
-			}
-			if (!ok || v == 0) && p.error_count == prev_errs {
-				program_error(p, fi, n.token, assert_failure_message(p, fi, n.b), "E6058")
-			}
+			_ = check_static_assertion(p, fi, decl)
 		} else if n.kind == .Decl_When {
 			if f.node_symbols[decl] == 1 {
 				check_assert_decls_in_list(p, fi, n.b)

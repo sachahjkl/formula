@@ -116,6 +116,13 @@ Use an explicit root and qualified name. Split the declaration from the final se
 Select a single checked instance or list candidates with their signatures and locations. Never select the first homonym.
 Use the restricted editor execution policy by default. A request cannot grant itself access to generated code.
 
+A restricted check can continue past a well-typed assertion whose value depends on blocked compile-time execution.
+Keep that assertion unverified in the checked program. Report the gap in text and JSON for each inspection that uses it.
+A folded false condition still fails. An invalid condition keeps its diagnostic.
+If the checker cannot build a reliable typed program, refuse the inspection at the blocking construct.
+Never supply a substitute constant or select a compile-time branch without its value.
+Canonicalize the source root before loading imports. Report evidence relative to the root, while keeping module identity.
+
 Build the result from `src/checker/semantic_view.fm` bindings and the committed graph, not rendered diagnostics.
 Return subject, property, status, coverage, ordered evidence and gaps. Each evidence step has source path, byte span, caller, target and role.
 Use a breadth-first queue, a visited bit per concrete instance and a predecessor edge. Visit outgoing calls in stable source order.
