@@ -430,3 +430,56 @@ The release image matched the single-thread list walk. Repeat the four-case prot
 
 The self-build passed by 2.407 ms at the median. The common-input comparison favored the candidate in 79 of 80 pairs.
 The median paired saving was 16.25 ms. Median user instructions on CPU 4 fell from 9,680,569,911 to 9,539,071,502 (1.46%).
+
+### Completed reviews at 40ae7ef9
+
+The two interrupted reviews resumed independently. The contracts review caught two failures that the suite missed.
+Build View rejected identical reports because two sort specializations had the same name.
+Qualifying the comparator by its declaration fixed Compare in both headless Linux captures.
+The Windows target now rejects the same page allocations as Linux under `#no_alloc` (nine E5415 diagnostics in the Windows fixture).
+Cross-compilation does not exercise native Windows execution.
+
+The arena review found a valid empty slice that triggered A2012 after reset.
+Two direct reads of the same local in `data[i:i]` prove zero length. Distinct locals and volatile reads do not.
+The slice review confirmed zero remaining checks in ELF `parse_header` and 13 in Git pack `read`.
+
+The error query now shares a bounded proof that a direct call cannot return success.
+On standalone WASM, `tcp_connect` returns `.Unsupported`. An unreachable continuation no longer adds `.Invalid_Address`.
+The same continuation stays in the Linux result. Unknown calls retain the continuation. Cleanup can still prevent a captured return.
+
+The test cache review reproduced a false pass after changing an import named `<helper.fm`.
+The loader now identifies source inputs. A file name cannot classify a synthetic input.
+The regression fails on the previous compiler. Generated directives exclude an image, and unreadable entries fail verification.
+Changing the filter can turn a pass into a failure with the same executable.
+
+On workhorse, pin `formula test tests/arithmetic.fm --threads 1 --mode MODE --cache POLICY` to CPU 4.
+Use one cache directory. Alternate the order of `never`, `always`, `verify` and its reverse.
+Discard two warm-ups per cell. These are medians of 11 runs in milliseconds, including all 16 tests.
+
+| Mode | Never CPU / wall | Warm always CPU / wall | Verify CPU / wall |
+|---|---:|---:|---:|
+| Debug | 70 / 73 | 58 / 62 | 73 / 86 |
+| Release | 77 / 79 | 51 / 52 | 81 / 83 |
+
+All 43 steps passed in 2:48 (913 test files, nine language files, 199 Modus modules per mode).
+The release image matched the single-thread list walk. Lex passed seven files. Trame passed 53 config and 30 fsx tests per mode.
+
+### Self-build at 40ae7ef9
+
+The first series missed the floor: 270.45 ms for 243,022 lines (898,584 lines/s, 10/80 at the floor or faster).
+The reference on its own sources also slowed: 264.40 ms overall and 323.75 ms over the last 24 builds.
+On common sources the candidate won 68/80 pairs. Median user instructions fell from 9,680,570,024 to 9,539,346,538 (1.46%).
+
+Repeat the same four-case protocol. Sample busy CPU time from `/proc/stat` between builds.
+Subtract the timed command's user and system time and divide by elapsed time.
+The median residual per block of ten quadruplets ranged from 1.30 to 1.39 CPU equivalents.
+
+| Compiler | Sources | Lines | Median, ms | Last 24, ms | At floor or faster | Lines/s |
+|---|---|---:|---:|---:|---:|---:|
+| `c4d9ae80` | own | 232,120 | 236.65 | 236.65 | 12/80 | 980,858 |
+| `c4d9ae80` | common | 232,120 | 237.00 | 236.55 | 9/80 | 979,409 |
+| `40ae7ef9` | common | 232,120 | 220.55 | 220.95 | 75/80 | 1,052,460 |
+| `40ae7ef9` | own | 243,022 | 241.50 | 241.60 | 55/80 | 1,006,302 |
+
+The candidate won 77/80 common-input pairs with a median paired saving of 16.25 ms.
+The self-build cleared the floor by 1.522 ms at the median. Neither series establishes a per-build guarantee.

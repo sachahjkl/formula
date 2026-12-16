@@ -371,7 +371,8 @@ Candidate matching assumes a valid typed callback target. It does not model arbi
 
 **Actual unit.** `src/commands/test_runner.fm:run_single_test_file` calls `src/commands/test_code.fm:code_test_file_status`.
 The latter generates a harness with `src/commands/test_harness.fm:test_harness_source`, destroys the first checked program and can reset its arena.
-`run_test_harness` checks a new demand-driven program, emits a host executable and calls `run_test_executable`.
+`run_test_harness` checks a new demand-driven program, prepares a host executable and calls `run_test_executable`.
+The [executable cache](tests_as_code.md#reusing-an-executable) can replace emission. It stores no test results.
 An eligibility record from the first program cannot describe the second. Its node references can already be invalid.
 
 Add `explain_reuse` to `Test_Options`, not to global compiler options. Carry it with the test job.
@@ -402,10 +403,10 @@ Report `not applicable` for that file. Keep its checks and failures in normal to
 Print the mode with each image. Count executed test invocations using actual runner reports, never by multiplying declarations.
 If a process dies before the summary, mark that image incomplete. Never invent passing tests from a previous run.
 
-**Later storage gate.** Time eligibility, image hashing and execution separately. If no eligible group saves time, stop.
-Before permitting any hit, require a deterministic runner, an exact identity for the image and all observations, complete output semantics,
+**Gate for reusing a verdict.** Time eligibility, image hashing and execution separately. If no eligible group saves time, stop.
+Before reusing a verdict, require a deterministic runner, an exact identity for the image and all observations, complete output semantics,
 and a forced replay comparison. Include target features, runtime policy and ordered tests. Filesystem failures and interrupted runs forbid publication.
-An image hit cannot bypass `code_test_file_status`, negative diagnostics or IR assertions. No persistent format is approved.
+An image hit cannot bypass `code_test_file_status`, negative diagnostics or IR assertions. No persistent verdict format is approved.
 
 ## 6. Arena diagnostics: ordering, not addresses
 

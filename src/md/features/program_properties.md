@@ -362,7 +362,7 @@ The bound procedure takes `(^Clock, int)` and returns `bool`. Check the read ord
 
 ## 5. Reuse of test results
 
-**Decision: defer persistent hits. Start with an eligibility report.** A passing test is an observation about an execution.
+**Decision: reuse compilation work, never a verdict.** A passing test is an observation about an execution.
 A procedure cache hit proves neither isolation nor repeatability. Absence of named effects is insufficient.
 
 Use one independently initialized test image as the candidate unit, including startup, ordered tests and teardown.
@@ -382,7 +382,11 @@ Keep compiler qualification and determinism checks independent of reuse.
 
 ### Command and accounting
 
-**Report only.** The unit of reuse is still the runner image. The report counts table rows separately from executed tests.
+**Executable reuse.** With `--cache always`, the runner can restore the executable after both checks.
+With `--cache verify`, it rebuilds and compares a stored image. Both modes run the selected tests.
+See [test inputs and exclusions](../infrastructure/tests_as_code.md#reusing-an-executable).
+
+**Verdict report.** The report counts table rows separately from executed tests.
 For example, the shift checks in `tests/arithmetic.fm` pass closed scalar values to `testing.expect_value`.
 The divide checks remain outside the scalar subset because division can trap.
 
@@ -402,8 +406,7 @@ $ formula test tests/arithmetic.fm --mode debug --explain-reuse
 The scalar proof covers the inputs to the expectations. It does not cover test state, output, termination or the whole image.
 The flag must not read or publish saved results. Preserve the normal exit status on a failing test.
 
-**Deferred output.** A future verified hit for the first image gives `3 tests passed · 2 executed · 1 reused`.
-The earlier `4,218 tests passed` example was fictional. Do not add a cache flag or a test purity annotation in the report experiment.
+An executable hit counts as execution. The scalar proof never authorizes reuse of a test result.
 
 ## 6. Arena lifetimes
 
@@ -595,7 +598,7 @@ If the smaller body now crosses an inlining threshold, check whether *more* copi
 | 2. Queries | Reconstruct paths only when asked | None expected | Retaining all snapshots costs more than a new query |
 | 3. Lengths | Avoid creating checks and their inline copies | Drop comparisons still left after phase C | A duplicate entry check slows the common path |
 | 4. Services | Share instances across states and irrelevant bindings | Direct calls to selected providers can expose constants | Cloning and hidden state arguments can outweigh dispatch savings |
-| 5. Tests | None for a full build; reuse can skip test execution | None in the delivered program | Hashing the image costs more than running it |
+| 5. Tests | Reuse syntax and optionally skip emission | None in the delivered program | Hashing and reading the image cost more than emission |
 | 6. Arenas | Local diagnostics alone save no compiler work | No initial optimization | Two live views can overlap even when both lifetimes are valid |
 | 7. Errors | Avoid constructing impossible branches only from a complete, stable proof | Remove an impossible failure branch without inlining | A widened set or a replaced body invalidates the proof |
 | 8. Diff | No normal build work | None expected | Using an incomplete impact report for invalidation |
