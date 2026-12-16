@@ -214,7 +214,7 @@ growing exactly to the current count copies the entire index each time.
 - **Reserve copied block lists together.** Each list gets its own range sized from its count. A change to one block can grow its list without moving the others.
 - **The types are machine types**: integers of 8 to 64 bits, signed or unsigned, `Float_32`, `Float_64`, `Vector_128`, `Vector_256` and `Vector_512`. An `i128` is two 64-bit values.
 - **A constant is a value**, with its bits in `constants`.
-- **A pass replaces a value through `replacements`**: `ir_resolve_operands` forwards the operands, and `ir_compact` makes the arrays dense before the allocation.
+- **A replaced value keeps its successor in `operand_a`.** Only `.Nop` uses this field as a replacement link. A discarded value stores `NO_VALUE`. No live instruction needs a separate link column. `ir_resolve_operands` forwards the operands before `ir_compact` makes the arrays dense.
   Compaction writes one byte per live value and block. Count those marks with `std:simd.count_byte` before allocating the maps. A dense function needs neither map.
 - **One table of operations**: `IR_OP_INFOS` gives the field kinds and the flags of each operation (effect, result, terminator, call), and `ir_op_info` reads it.
 - **One analysis of the control flow**: `ir_cfg_compute` (`ir/cfg.fm`) gives the reverse postorder, the dominators by the algorithm of Cooper, Harvey and Kennedy, and the natural loops with their depths. The passes and the allocator share it.
@@ -273,9 +273,9 @@ A one-block function skips CFG cleanup. Comparison-chain merging and if-conversi
 
 CFG cleanup reuses reachability marks across rounds. Merging and threading clear the marks of blocks they empty. A branch fold that removes an edge or if-conversion invalidates the marks. Comparison-chain merging runs before the first cleanup.
 
-The dead-code root scan reads effects and retention from the same opcode table. Only operations with conditional
-effects call `ir_has_effect`. The sweep reads the marks.
-Values outside block lists have no inputs. Their default mark keeps them out of the queue.
+The dead-code root scan derives initial marks from the opcode table. Only operations with conditional effects call
+`ir_has_effect`. Each mark carries the operand mask so the queue walk does not read the opcode again.
+Only listed instructions get initial marks. Unlisted values keep their default mark and stay out of the queue.
 Each live instruction enters the queue once, except roots without inputs. Count those roots separately.
 If the two counts cover every listed instruction, no dead instruction or no-op needs removal.
 
@@ -357,6 +357,7 @@ The fold reuses each binary operand's opcode for replacement and constant checks
 - **The bounds checks of a vector loop stay exact.** The count of vector turns stops at each length, so the scalar loop traps at the same element, after the same stores, as the loop with no vectors.
 - **Overlap is checked at run time.** The 1-vector loop needs two accesses at the same address or at least one vector apart. The unrolled loop needs them at least 4 vectors apart, because it loads the 4 copies of an instruction before it stores. Each rule gives its own count of turns. `#no_alias` parameters, distinct `#soa` columns, slots and globals need no check.
 - **Pairs of f64 lanes** (`values_pair`, `ir/slp.fm`) join two like f64 chains of one block into one chain of 2-lane vectors, from two stores 8 bytes apart. A pair changes the block only when it saves instructions.
+  Keep the first store until the pair has read its address. Dropping an instruction releases its first operand for the replacement link.
 - **Not in the set**: vectorisation of other loops (reductions, conditions, strides, several blocks), interprocedural alias analysis and profile-guided layout. Each one is a step only if the measure of the code of modus against LLVM names a loss that it removes ([speed_budget.md](speed_budget.md), "The measures").
 
 ## The backend
