@@ -226,6 +226,8 @@ A small set, chosen for the code that modus is: many small procedures, records p
 
 `opt_fold_and_cfg` runs rounds of folding, cleanup of the control flow (jump threading, merging of blocks), if-conversion when allowed, and removal of dead values, until a round changes nothing.
 
+The dead-code root scan uses `ir_has_effect` to identify effects. It also marks existing nops and values that the sweep keeps without uses. The sweep reads these marks instead of decoding opcodes again.
+
 The fold reuses each binary operand's opcode for replacement and constant checks. CFG cleanup tests directly for a final jump before a merge. It checks predecessor counts before it scans a block for jump threading.
 
 - **The folding knows which bits a value can have** (`ir_possible_bits`, `ir/opt_fold_cfg.fm`). For an integer value it gives the bits that can be 1 in its canonical 64-bit form (`ir_canonical`), from constants, `&`, `|`, `~` of two values, shifts by a constant, conversions, comparisons (0 or 1) and selects, up to 6 operands back; any other value can have each bit of its type. `x & c` folds to `x` when `c` holds each bit that `x` can have: a `bit_field` write masks its value again, and a read masks after a shift that already cut the bits. The fold never makes a value live longer than the mask was.
