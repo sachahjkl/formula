@@ -106,6 +106,11 @@ growing exactly to the current count copies the entire index each time.
 
 ## The lexer and the parser
 
+The parser reads the same token kind several times before it advances.
+Keep the end check against the current token limit, including for a bounded subrange.
+Reuse the current kind to exclude contextual `or` and ternary suffixes.
+Only a candidate postfix ternary needs a scan for a newline.
+
 - **The lexer** (`std:lang/lexer`) reads 8 bytes at a time with operations of 64-bit integers (SWAR): whitespace, names, comments and strings. It finds a keyword by a switch on its first byte. A token is its kind (`u16`), its start and its length (`u32`).
 - **Size line tables before writing offsets.** Count line feeds before allocating so a file needs one exact-size table and no scratch storage. Share byte counting with `std:strings` through `std:simd`. Both passes need exact masks: a borrow from an adjacent byte can otherwise add a false match. Read only complete blocks, then scan the remaining bytes.
   A file worker builds the table while its source is hot. The file owns it with the AST. Deferred files and failed allocations still use the lazy path before code generation shares the tables.
