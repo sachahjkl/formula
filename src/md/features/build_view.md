@@ -23,7 +23,8 @@ Rebuilding retires the previous report on the worker. A frame draws only the
 visible rows; the report stays valid while a frame uses it.
 
 The native window uses the same controls and software renderer as the headless
-capture. Start with the toolkit's dark theme. Changing the theme does not reset
-the selected region or issue another build.
+capture. The default theme uses a near-black background. Reserve bright colors
+for actions, measurements and addresses. Keep labels readable on selected rows.
+Changing the theme does not reset the selected region or issue another build.
 Headless mode runs the same build and captures the resulting views without
 connecting to a display server.
