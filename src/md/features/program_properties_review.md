@@ -561,3 +561,15 @@ On its own 243,052 lines, `e066dba5` took 267.25 ms (909,456 lines/s). Four of 8
 A separate check combined that revision with `1893ef8e` and `52b12a5d` (tree `1e666bc6`).
 Discard eight warm-ups. The 24 self-builds of 244,222 lines took 259.35 ms at the median (941,670 lines/s).
 Six reached the floor. Every image matched its reference. The throughput target remains open.
+
+#### Sparse alias groups and load forwarding
+
+On the integrated tree `1e666bc6`, a one-worker release profile attributed 1.95% of sampled cycles to alias analysis
+and 1.90% to forwarding inside a block. Search the opcode column for slots. Skip groups of eight flag bytes
+that cannot mark a parameter or a column. Skip forwarding if the function has no scalar load.
+
+Both compilers built the unchanged 244,222 lines with the cache disabled. Compare every image with the reference using `cmp`.
+In six alternating pairs on CPU 4, median user instructions fell from 10,403,792,283 to 10,309,096,774 (0.91%).
+Median user cycles increased from 5.876 to 6.028 billion. At 16 workers, discard 20 warm-up pairs.
+The next 80 pairs took 408.20 and 395.75 ms at the median. The candidate won 43 pairs and saved 6.85 ms per pair at the median.
+The last 24 medians were 361.25 and 359.65 ms. All outputs matched. Only the instruction reduction is established.
