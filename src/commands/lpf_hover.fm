@@ -9,71 +9,86 @@
 #import "../checker"
 
 @(private)
-LPF_HOVER_OVERLAY_LIMIT :: 64
+LPF_OVERLAY_LIMIT :: 64
 
 @(private)
-Lpf_Hover_Request :: struct {
-	pending:    bool,
+Lpf_Position_Query :: enum { Hover, Definition }
+
+@(private)
+Lpf_Position_Request :: struct {
 	header:     wire.Msg_Header,
 	offset:     u32,
 	generation: u64,
+	buffer:     []u8,
+	reply:      []u8,
 }
 
 @(private)
-Lpf_Hover_Document :: struct {
-	id:       u32,
-	revision: u64,
+lpf_snapshot_current :: proc "contextless" (server: ^Lpf_Server) -> bool {
+	return server.checked_valid && server.checked_generation == server.source_generation && lpf_document_revisions_current(server)
 }
 
 @(private)
-lpf_hover_current :: proc "contextless" (server: ^Lpf_Server, header: wire.Msg_Header) -> bool {
-	return !lpf_query_is_superseded(server, .Hover, header) && lpf_hover_snapshot_current(server)
-}
-
-@(private)
-lpf_hover_snapshot_current :: proc "contextless" (server: ^Lpf_Server) -> bool {
-	if !server.checked_valid || !server.checked_hover || server.hover_generation != server.source_generation do return false
-
-	for document in server.hover_documents[:server.hover_document_count] {
-		if wire.doc_is_stale(server.ch.ctrl, document.id, document.revision) do return false
+lpf_document_revisions_current :: proc "contextless" (server: ^Lpf_Server) -> bool {
+	for &document in server.store.docs {
+		if document.active && wire.doc_is_stale(server.ch.ctrl, document.doc_id, document.rev) do return false
 	}
-
 	return true
 }
 
 @(private)
-lpf_hover_overlays :: proc(server: ^Lpf_Server, active: ^transport.Document) -> ([]checker.Source_Override, bool) {
+lpf_document_overlays :: proc(server: ^Lpf_Server, active: ^transport.Document, job: ^Lpf_Document_Check) -> ([]checker.Source_Override, bool) {
 	TEXT_LIMIT :: 8 * 1024 * 1024
-	server.hover_document_count = 0
 	remaining := TEXT_LIMIT
-	overrides, failure := memory.make_slice(checker.Source_Override, LPF_HOVER_OVERLAY_LIMIT, memory.arena_allocator(server.check_arena))
+	allocator := memory.arena_allocator(job.arena)
+	overrides, failure := memory.make_slice(checker.Source_Override, LPF_OVERLAY_LIMIT, allocator)
 	if failure != .None do return nil, false
 	count := 0
 
 	for &document in server.store.docs {
 		if !document.active || document.doc_id == active.doc_id || document.lang != active.lang ||
 		!strings.has_suffix(document.path, ".fm") do continue
-		if server.hover_document_count == LPF_HOVER_OVERLAY_LIMIT do return nil, false
-		server.hover_documents[server.hover_document_count] = {id = document.doc_id, revision = document.rev}
-		server.hover_document_count += 1
-		if !document.complete do return nil, false
-		path := checker.path_normalize(server.check_arena, document.path)
-		if path == server.document_path do return nil, false
-
-		for previous in overrides[:count] {
-			if previous.path == path do return nil, false
-		}
-
+		if count == len(overrides) || !document.complete do return nil, false
 		text := transport.store_text(&document)
-		if path == "" || len(text) > remaining do return nil, false
-		source := lpf_copy_string(server.check_arena, string(text))
-		if len(source) != len(text) do return nil, false
+		if len(text) + len(document.path) > remaining do return nil, false
+		source := lpf_copy_string(job.arena, string(text))
+		path := lpf_copy_string(job.arena, document.path)
+		if len(source) != len(text) || len(path) != len(document.path) do return nil, false
 		overrides[count] = {.path, .source}
+		job.overlay_documents[count] = document.doc_id
 		count += 1
-		remaining -= len(text)
+		remaining -= len(text) + len(path)
 	}
 
 	return overrides[:count], true
+}
+
+// A generated file can use the origin path with a different source buffer.
+@(private)
+lpf_written_file :: proc(program: ^checker.Program, index: checker.File_Id) -> bool {
+	if u32(index) >= program.file_count do return false
+	file := &program.files[index]
+	if file.path == "" || file.place_file != 0 || u32(file.origin_file) >= program.file_count do return false
+	origin := &program.files[file.origin_file]
+	return origin.origin_file == file.origin_file && raw_data(file.ast.source) == raw_data(origin.ast.source) && len(file.ast.source) == len(origin.ast.source)
+}
+
+@(private)
+lpf_definition_document :: proc(server: ^Lpf_Server, index: checker.File_Id) -> u32 {
+	file := &server.checked_program.files[index]
+	if file.origin_file == server.checked_target do return server.checked_doc_id
+	for override, slot in server.checked_program.overrides[1:] {
+		if raw_data(file.ast.source) == raw_data(override.source) do return server.overlay_documents[slot]
+	}
+	return 0
+}
+
+@(private)
+lpf_definition_path :: proc(server: ^Lpf_Server, document_id: u32, fallback: string) -> string {
+	if document_id == 0 do return fallback
+	document := transport.store_get(&server.store, document_id)
+	if document != nil && document.path != "" do return document.path
+	return fallback
 }
 
 @(private)
@@ -81,7 +96,7 @@ lpf_hover_subject :: proc(server: ^Lpf_Server, offset: u32) -> u32 {
 	program := &server.checked_program
 	view    := checker.semantic_view(program, server.checked_target)
 	count   := checker.semantic_node_count(view)
-	if program.error_count != 0 || program.table_full || count > 4096 do return 0
+	if !program.semantic_check_passed || program.table_full || count > 4096 do return 0
 	subject := u32(0)
 
 	for index in u32(1)..<count {
@@ -112,25 +127,28 @@ lpf_hover_subject :: proc(server: ^Lpf_Server, offset: u32) -> u32 {
 }
 
 @(private = "file")
-lpf_write_blocking_step :: proc(builder: ^strings.Builder, program: ^checker.Program, step: Property_Step) -> bool {
+lpf_write_blocking_step :: proc(server: ^Lpf_Server, builder: ^strings.Builder, step: Property_Step) -> bool {
+	program := &server.checked_program
 	if step.path == "" || step.start >= step.end || u32(step.file) >= program.file_count do return false
 	file := &program.files[step.file]
+	if !lpf_written_file(program, step.file) do return false
 	if step.end > len(file.ast.source) do return false
 	symbol := &program.symbols[step.target]
 	kind   := "Declaration" if step.role == "declared" else "Call"
 	module := program.modules[symbol.module_index].name
+	path := lpf_definition_path(server, lpf_definition_document(server, step.file), step.path)
 	if len(file.line_offsets) == 0 && step.start > 64 * 1024 {
-		_, failure := format.write_builder(builder, "\n{} {}.{} — {} (byte {})", kind, module, step.name, step.path, step.start)
+		_, failure := format.write_builder(builder, "\n{} {}.{} — {} (byte {})", kind, module, step.name, path, step.start)
 		return failure == .None
 	}
 	place := lexer.location_of_lines(file.line_offsets, step.start) if len(file.line_offsets) != 0 else lexer.location_of(file.ast.source, step.start)
-	_, failure := format.write_builder(builder, "\n{} {}.{} — {}:{}:{}", kind, module, step.name, step.path, place.line, place.column)
+	_, failure := format.write_builder(builder, "\n{} {}.{} — {}:{}:{}", kind, module, step.name, path, place.line, place.column)
 	return failure == .None
 }
 
 @(private)
 lpf_blocking_note :: proc(server: ^Lpf_Server, hover: wire.Hover_Input, subject: u32) -> string {
-	if subject == 0 || !server.hover_overlays_valid || hover.symbol_kind != .Function || !hover.has_def do return ""
+	if subject == 0 || !server.overlays_valid || hover.symbol_kind != .Function || !hover.has_def do return ""
 	program := &server.checked_program
 	query := Property_Query {.program, hover = true, remaining = 256}
 	if !property_query(&query, subject, false) {
@@ -145,7 +163,7 @@ lpf_blocking_note :: proc(server: ^Lpf_Server, hover: wire.Hover_Input, subject:
 	if failure != .None do return ""
 
 	for index in u32(0)..<min(calls, u32(3)) {
-		if !lpf_write_blocking_step(&note, program, query.evidence.items[index]) do return ""
+		if !lpf_write_blocking_step(server, &note, query.evidence.items[index]) do return ""
 	}
 
 	if calls > 3 {
@@ -154,6 +172,6 @@ lpf_blocking_note :: proc(server: ^Lpf_Server, hover: wire.Hover_Input, subject:
 		_, omitted := format.write_builder(&note, "\n… {} more {}", remaining, label)
 		if omitted != .None do return ""
 	}
-	if !lpf_write_blocking_step(&note, program, query.evidence.items[calls]) do return ""
+	if !lpf_write_blocking_step(server, &note, query.evidence.items[calls]) do return ""
 	return strings.to_string(&note)
 }

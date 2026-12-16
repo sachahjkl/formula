@@ -2,11 +2,23 @@
 
 ## Blocking evidence
 
-The provider prepares a restricted snapshot before rendering a hover. The hover reads checked bindings only.
-Preparation applies synchronized Formula buffers over matching loader paths. A document mutation or save invalidates the snapshot.
-If the overlay set is ambiguous, incomplete or over its budget, keep the card without evidence.
-The provider owns the snapshot. It discards superseded requests and replies whose document or overlay revisions changed.
+Hover, definition, completion and diagnostics for the same document share a checked snapshot.
+Apply synchronized Formula buffers over disk sources. Match exact paths and canonical paths of existing files.
+A document mutation or save invalidates the snapshot. If the overlay set is ambiguous, incomplete
+or over its budget, do not report cross-file definitions or blocking evidence.
+In the default provider, one worker loads and checks copies of the document sources.
+The provider continues to receive editor messages while the worker runs.
+An input change cancels the build at a checker boundary.
+Approved native packs run serially with actions because their callbacks can share process state.
+Cancelling a request drops its reply. It can leave the shared build available for other queries.
+Keep one checked document per provider. Changing the active document can require another check.
+Drain editor messages before publishing hover or definition. If the response ring is full,
+keep the encoded reply until the next publication attempt. Check its request and source generation again.
+Return the open document ID when the definition uses its buffer. Do not report fragment offsets as document offsets.
 Rendering neither loads source files nor runs project code.
+The loader still discovers module members on disk. A buffer can replace an existing member by path.
+Hard links do not share an overlay. Changes on disk require an editor notification to invalidate a cached check.
+The two rings do not publish lifecycle messages and replies atomically.
 
 Bind the exact declaration or direct call before adding evidence. Follow resolved calls across checked modules.
 Search at most 256 body nodes. Skip generated code and defaults in hover. A missing path is unknown.
@@ -42,7 +54,8 @@ Keep the import spelling in the signature and the module declaration in the defi
 
 The selector operand in the checked tree determines the receiver type, even for a call or a chain of fields.
 A bare dot can stop parsing. Check a temporary source with a member name at the cursor in that case.
-Keep this tree separate from the document and its diagnostics. Only offsets before the inserted name belong to both.
+Keep this tree separate from the document and its diagnostics. Reuse its dependency overrides.
+Only offsets before the inserted name belong to both.
 
 Only offer a receiver rewrite to a client that requests edit plans. Keep the receiver once, as the first argument.
 Use the checker's assignment rules. Take an address only for an lvalue. A qualified module keeps its alias.
