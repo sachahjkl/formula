@@ -30,18 +30,18 @@ Paths start at the repository root. Existing procedures have file references. Re
 | Effects | Recover a known transitive blocking path | A negative guarantee with incomplete runtime edges |
 | Queries | Explain that path by CLI and hover | Persistent graph storage or a new wire message |
 | Lengths | Compare early removal with the current late pass on ordinary guards | Parsing `requires` |
-| Services | Bind two providers through direct calls in an isolated test root | General callback capture or task inheritance |
+| Replacements | Select procedures or groups for direct calls in a lexical scope | General callback capture or task inheritance |
 | Tests | Explain why an actual harness cannot reuse results | Reading or publishing a cached pass |
 | Arenas | Warn on a proven use after a fixed or growing arena reset | Inferring arbitrary allocator or pointer lifetimes |
 | Errors | List possible failures from one last-result enum | Enforcing public ceilings or deleting code |
 | Diff | Compare two supplied roots and print one impact path | Git manipulation, merge or build invalidation |
 
 These are separate experiments. In particular, do not implement a general analysis framework before trying the guard optimization.
-Only the service experiment needs new source syntax. It has a separate bootstrap decision below.
+The parser recognizes contextual `replace` and the enum attribute `@(error)`.
 
 ## Who owns a fact?
 
-- **Checked body:** identify a concrete procedure by its resolved symbol within one program. Include the selected provider instance when applicable.
+- **Checked body:** identify a concrete procedure by its resolved symbol within one program. Include the selected replacement instance when applicable.
   An occurrence has a file, syntax node and role. A call in a default argument belongs to the caller that omitted the argument.
   A source location alone cannot distinguish two instances of one generic body.
 - **Evidence:** keep the operation, source occurrence and reason for uncertainty. Distinguish unchecked, proven present, proven absent and incomplete.
@@ -62,7 +62,7 @@ rechecks waiting bodies separately. Before `f6614316` it skipped contract checks
 requires E5416 on both the original blocking call and a replacement through a helper. An empty replacement clears the error.
 
 Use one finalization operation at the two closure sites, once per completed body generation. Do not call it on every message.
-Finish pending symbols, resolve provider bindings when present, check contracts, then compute context closure and import guards.
+Finish pending symbols, resolve replacements, check contracts, then compute context closure and import guards.
 Preserve existing error ordering. Where the workspace has more waves, discard affected experimental summaries and recompute from committed bodies.
 Do not release executable code for a changed body under stale contracts. A modification after a consumed generation remains subject to existing modification windows.
 
@@ -73,7 +73,7 @@ A worker result with no calls replaces the old edge list with an empty list. Mer
 Compare the two collectors on the same committed bodies. Reject the replacement if any target, call role or span differs.
 
 `#run` can ask for code before ordinary finalization. Do not assume a final program graph exists there.
-For the service prototype reject a compile-time call entering a binding before interpretation, with its source location.
+Reject a compile-time call that enters a replacement scope. Report its source location before interpretation.
 Keep ordinary compile-time code working. Editor checks must never execute project code to complete an answer.
 
 ## 1. Effects: edges, transfer and diagnostics
@@ -96,7 +96,7 @@ Allocation through an unknown target stays conservative for `#no_alloc`. Symbol 
 | Indirect call | Read a checked constant, literal, or unmodified local copy. Keep the call signature for defaults and arguments. |
 | Skipped body, runtime hook or unclassified foreign operation | Record the gap at the use unless a trusted summary applies |
 | Compile-time-only expression or rejected speculative branch | No runtime edge |
-| Bound service | Caller to selected provider; record the original operation as explanatory metadata |
+| Replacement | Caller to selected procedure; retain the original target for diagnostics |
 
 Start with the existing walk as evidence for **positive source paths**. It does not cover this entire table.
 The checker exposes the resolved effect target separately from the binding used for lowering.
@@ -449,7 +449,7 @@ Do not lower machine code to answer the query. If the checker cannot establish t
 **Case that distinguishes the designs.** Map `.Denied` to `.Invalid` in one handler, then propagate a second call with `or_return`.
 The result contains both variants. Replace the second call with success and only `.Invalid` remains.
 Add a deferred assignment to the named status. The result changes only when the assignment runs before the return captures the status.
-An explicit public ceiling, if adopted, must check all possible failures, reject `.None` in the list and survive a change in private implementation.
+Infer the set from the implementation. A second list in the public signature can drift from the actual return paths.
 
 ## 8. Diff and impact: identity across programs
 
@@ -479,7 +479,7 @@ The source file is part of a file-private declaration's identity.
 - Fingerprint ordered tokens excluding trivia for body edits. Compare referenced declaration keys separately.
   Use tagged, length-delimited data with existing BLAKE3 support. Confirm candidate identity against actual keys.
   Identical bytes are not proof of semantic equivalence. `#line`, `#file`, caller locations, generated inputs and configuration can make a move observable.
-- Retain reference roles for call, type, constant, global initializer, provider selection and generic instance.
+- Retain reference roles for call, type, constant, global initializer, replacement selection and generic instance.
   A changed initializer can affect a root with no direct call. A skipped generator or unresolved dispatch contributes a gap.
   Unknown coverage on either side cannot become a claim of no change.
 
@@ -524,12 +524,10 @@ Do not add a silent alternate language or accept a contract that the active targ
 
 1. Establish the baseline with [the speed gate](speed_budget.md) and the existing fixtures. Count eligible bounds sites first.
 2. Try section 3 without new syntax. Independently ship sections 1 and 2 as positive evidence only if the editor remains responsive.
-3. Reuse the query transport for section 7. Evaluate sections 5, 6 and 8 separately. None depends on a service implementation.
-4. Prototype section 4 in a test root after per-instance reachability and non-escape checks have an oracle.
-   Keep the interface decision separate from the choice of static or context-based lowering.
+3. Reuse the query transport for section 7. Evaluate sections 5, 6 and 8 separately.
+4. Verify section 4 in both production and test roots. Compare direct calls, selected state and effects.
 5. For each candidate, compare identical inputs, debug and release behavior, one and sixteen workers, cold and warm cache results and fixed points.
    Run the relevant focused tests, documentation checks when affected, and the full project suite before integration.
 
-**Still open for owner review:** whether to ship `requires`, negative filesystem contracts and public error ceilings;
-whether the native-only service experiment merits a full language feature; whether any test image warrants persistent storage.
+**Open questions:** whether to ship `requires`, negative filesystem contracts or persistent storage for test images.
 No current design authorizes optimizing from a partial editor graph, a warning, an inferred error list or a diff.
