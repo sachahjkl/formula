@@ -1,5 +1,9 @@
 # LPF bindings
 
+Only add blocking evidence from the current checked snapshot. Bind the exact declaration or call before adding a note.
+Limit the lookup to a small document and a bounded number of syntax nodes. Keep the original card on overflow.
+Do not cache evidence across edits. A missing path does not prove that the procedure cannot block.
+
 Install the language association with the compiler. Editors discover it through LPF without knowing the compiler's name or extensions.
 
 An editor opens a file, but a collection import loads a module. Check the containing module for a file inside a collection.

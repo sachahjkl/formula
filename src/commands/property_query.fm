@@ -1,0 +1,299 @@
+#module commands
+
+#import "std:collections"
+#import "std:lang/parser"
+#import "std:memory"
+#import "std:sort"
+#import "std:strings"
+#import "../checker"
+
+@(private)
+Property_Step :: struct {
+	caller, target:   u32,
+	role, path, name: string,
+	start, end:       int,
+}
+
+@(private)
+Property_Visit :: struct {
+	step:   Property_Step,
+	parent: u32,
+	failures_only: bool,
+}
+
+@(private)
+Property_Query :: struct {
+	program:       ^checker.Program,
+	document_only: bool,
+	document:      checker.File_Id,
+	remaining:     int,
+	folder:        string,
+	status_type:   checker.Type_Id,
+	seen:     []u8,
+	queue:    collections.Stack(Property_Visit),
+	evidence: collections.Stack(Property_Step),
+	outgoing: collections.Stack(Property_Step),
+	pending:  collections.Stack(checker.Effect_Node),
+	variants: []bool,
+	may_succeed, present: bool,
+	gap: string,
+}
+
+@(private)
+property_name :: proc(p: ^checker.Program, index: u32) -> string {
+	if index == 0 do return ""
+	symbol := &p.symbols[index]
+	return strings.concatenate({p.modules[symbol.module_index].name, ".", symbol.name}, memory.arena_allocator(p.arena)) or_else ""
+}
+
+@(private)
+property_step :: proc(q: ^Property_Query, caller, target: u32, file: checker.File_Id, index: u32, role: string) -> Property_Step {
+	view := checker.semantic_view(q.program, file)
+	if q.document_only {
+		token := checker.semantic_token(view, checker.semantic_node(view, index).token)
+		return {caller, target, role, "", q.program.symbols[target].name, int(token.start), int(token.start + token.length)}
+	}
+	path := checker.semantic_path(view)
+	if relative, ok := checker.path_relative(q.program.arena, q.folder, path); ok do path = relative
+	start, length := checker.semantic_node_span(view, index)
+	if role == "declared" {
+		token        := checker.semantic_token(view, checker.semantic_node(view, index).token)
+		start, length = int(token.start), int(token.length)
+	}
+	return {caller, target, role, path, property_name(q.program, target), start, start + length}
+}
+
+@(private)
+property_step_less :: proc(left, right: Property_Step) -> bool {
+	if left.path != right.path do return left.path < right.path
+	if left.start != right.start do return left.start < right.start
+	if left.end != right.end do return left.end < right.end
+	return left.name < right.name
+}
+
+@(private)
+property_result :: proc(p: ^checker.Program, index: u32) -> checker.Field_Info {
+	signature := &p.types[p.symbols[index].type_id]
+	if signature.kind != .Proc do return {}
+	results := signature.kind_data.procedure_returns
+	if results.count == 0 do return {}
+	return p.fields[results.first_field + results.count - 1]
+}
+
+@(private)
+property_target :: proc(p: ^checker.Program, view: checker.Semantic_View, index: u32) -> u32 {
+	if checker.semantic_node(view, index).kind != .Expr_Call do return 0
+	target := checker.semantic_symbol(view, index)
+	if target == 0 || target >= p.symbol_count do return 0
+	target = checker.resolve_symbol_alias(p, target)
+	if target == 0 || p.symbols[target].kind != .Proc || p.symbols[target].removed do return 0
+	return target
+}
+
+// A return forwards success and failure. An or_return forwards only failure.
+// The two states keep a recursive path from inventing a successful return.
+@(private)
+property_exit :: proc(q: ^Property_Query, visit: Property_Visit, file: checker.File_Id, index: u32) -> bool {
+	p         := q.program
+	view      := checker.semantic_view(p, file)
+	node      := checker.semantic_node(view, index)
+	caller    := visit.step.target
+	last      := node.a
+	propagate := node.kind == .Expr_Or_Return
+	if !propagate {
+		for last != parser.NO_NODE && checker.semantic_node(view, last).next != parser.NO_NODE {
+			last = checker.semantic_node(view, last).next
+		}
+	}
+	expression := checker.semantic_node(view, last)
+	if !propagate && expression.kind == .Expr_Selector && (expression.a == parser.NO_NODE || checker.node_sym_is_type(checker.semantic_symbol(view, expression.a))) {
+		name   := checker.semantic_token_text(view, expression.token)
+		domain := &p.types[q.status_type]
+
+		for ordinal in u32(0)..<domain.field_count {
+			member := p.enum_values[domain.first_field + ordinal]
+			if member.name != name do continue
+			if member.value == 0 && member.value_hi == 0 {
+				if !visit.failures_only do q.may_succeed = true
+				return true
+			}
+			if q.variants[ordinal] do return true
+
+			for alias in u32(0)..<domain.field_count {
+				other := p.enum_values[domain.first_field + alias]
+				if other.value == member.value && other.value_hi == member.value_hi do q.variants[alias] = true
+			}
+
+			step     := property_step(q, caller, 0, file, last, "return")
+			step.name = name
+			return collections.stack_push(&q.outgoing, step)
+		}
+	}
+	target := property_target(p, view, last)
+	if target != 0 && property_result(p, target).type_id == q.status_type {
+		role := "or_return" if propagate else "forward"
+		return collections.stack_push(&q.outgoing, property_step(q, caller, target, file, last, role))
+	}
+	q.gap = "dynamic or unsupported return"
+	return true
+}
+
+@(private)
+property_body :: proc(q: ^Property_Query, visit: Property_Visit) -> bool {
+	p      := q.program
+	caller := visit.step.target
+	symbol := &p.symbols[caller]
+	if !symbol.checked || symbol.is_foreign || symbol.is_asm || symbol.is_polymorphic || symbol.is_expand || symbol.decl_node == parser.NO_NODE || u32(symbol.file_index) >= p.file_count {
+		q.gap = "body unavailable"
+		return true
+	}
+	body := p.files[symbol.file_index].ast.nodes[symbol.decl_node].c
+	if body == parser.NO_NODE {
+		q.gap = "body unavailable"
+		return true
+	}
+	errors := q.status_type != checker.TYPE_INVALID
+	if errors && property_result(p, caller).name != "" {
+		q.gap = "named result can change before exit"
+		return true
+	}
+	if !collections.stack_push(&q.pending, checker.Effect_Node { symbol.file_index, body }) do return false
+
+	for q.pending.count != 0 {
+		if q.document_only {
+			if q.remaining == 0 do return false
+			q.remaining -= 1
+		}
+		q.pending.count -= 1
+		item := q.pending.items[q.pending.count]
+		view := checker.semantic_view(p, item.file)
+		node := checker.semantic_node(view, item.node)
+		if node.kind == .Expr_Proc_Lit || node.kind == .Decl_Proc || node.kind == .Expr_Run do continue
+		if node.kind == .Stmt_Insert || node.kind == .Expr_Insert || node.kind == .Stmt_Comptime_For {
+			q.gap = "generated body unavailable"
+			continue
+		}
+		if node.kind == .Stmt_When {
+			taken  := checker.semantic_symbol(view, item.node)
+			branch := node.b if taken == 1 else node.c
+			if taken != 0 && branch != parser.NO_NODE && !collections.stack_push(&q.pending, checker.Effect_Node { item.file, branch }) do return false
+			continue
+		}
+		if errors && (node.kind == .Stmt_Return || node.kind == .Expr_Or_Return) {
+			if !property_exit(q, visit, item.file, item.node) do return false
+		}
+		if node.kind == .Expr_Call {
+			binding := checker.semantic_symbol(view, item.node)
+			if binding == checker.BUILTIN_SYMBOL_BASE + checker.BUILTIN_TYPEID_OF do continue
+			if binding >= checker.EXPAND_SYMBOL_BASE && binding - checker.EXPAND_SYMBOL_BASE < p.expand_instance_count {
+				if q.document_only do return false
+				instance := &p.expand_instances[binding - checker.EXPAND_SYMBOL_BASE]
+				if errors {
+					q.gap = "expanded return not tracked"
+				} else if !collections.stack_push(&q.pending, checker.Effect_Node { instance.body_file, instance.body_node }) do return false
+			} else if !errors {
+				target := property_target(p, view, item.node)
+				if target != 0 {
+					if !collections.stack_push(&q.outgoing, property_step(q, caller, target, item.file, node.a, "call")) do return false
+				} else {
+					kind := p.types[checker.semantic_type(view, node.a)].kind
+					if kind == .Proc || kind == .Closure do q.gap = "indirect call"
+				}
+			}
+		}
+		mask     := parser.node_child_mask(node.kind)
+		children := [4]u32 {node.a, node.b, node.c, node.d}
+
+		for slot in u32(0)..<4 {
+			if mask & (parser.AST_CHILD_A << slot) == 0 do continue
+
+			for child := children[slot]; child != parser.NO_NODE; child = checker.semantic_node(view, child).next {
+				if q.document_only && int(q.pending.count) >= q.remaining do return false
+				if !collections.stack_push(&q.pending, checker.Effect_Node { item.file, child }) do return false
+			}
+		}
+	}
+
+	return true
+}
+
+@(private)
+property_query :: proc(q: ^Property_Query, subject: u32, errors: bool) -> bool {
+	p         := q.program
+	allocator := memory.arena_allocator(p.arena)
+	if errors {
+		q.status_type = property_result(p, subject).type_id
+		domain       := &p.types[q.status_type]
+		zero         := false
+		if domain.kind == .Enum {
+			for ordinal in u32(0)..<domain.field_count {
+				member := p.enum_values[domain.first_field + ordinal]
+				if member.value == 0 && member.value_hi == 0 do zero = true
+			}
+		}
+		if !zero {
+			q.gap         = "unsupported last result: expected an enum with a named zero"
+			q.status_type = checker.TYPE_INVALID
+			return true
+		}
+		variants, failure := memory.make_slice(bool, int(domain.field_count), allocator)
+		if failure != .None do return false
+		q.variants = variants
+	}
+	seen, failure := memory.make_slice(u8, int(p.symbol_count), allocator)
+	if failure != .None do return false
+	q.seen     = seen
+	q.pending  = collections.stack_make([]checker.Effect_Node {}, allocator)
+	q.outgoing = collections.stack_make([]Property_Step {}, allocator)
+	q.evidence = collections.stack_make([]Property_Step {}, allocator)
+	q.queue    = collections.stack_make([]Property_Visit {}, allocator)
+	q.seen[subject] = 1
+	if !collections.stack_push(&q.queue, Property_Visit { step = { target = subject } }) do return false
+
+	for position := u32(0); position < q.queue.count; position += 1 {
+		visit  := q.queue.items[position]
+		caller := visit.step.target
+		if !errors && checker.contract_flags(p, caller) & parser.CONTRACT_BLOCKING != 0 {
+			symbol   := &p.symbols[caller]
+			q.present = true
+
+			for cursor := position; cursor != 0; cursor = q.queue.items[cursor].parent {
+				if !collections.stack_push(&q.evidence, q.queue.items[cursor].step) do return false
+			}
+
+			for index in u32(0)..<q.evidence.count / 2 {
+				other := q.evidence.count - index - 1
+				q.evidence.items[index], q.evidence.items[other] = q.evidence.items[other], q.evidence.items[index]
+			}
+
+			return collections.stack_push(&q.evidence, property_step(q, caller, caller, symbol.file_index, symbol.decl_node, "declared"))
+		}
+		q.outgoing.count = 0
+		if !property_body(q, visit) do return false
+		edges := q.outgoing.items[:q.outgoing.count]
+		sort.heap_sort(edges, property_step_less)
+
+		for edge in edges {
+			if q.document_only && p.symbols[edge.target].file_index != q.document do continue
+			if errors && !collections.stack_push(&q.evidence, edge) do return false
+			if edge.target == 0 do continue
+			failures_only := visit.failures_only || edge.role == "or_return"
+			flag := u8(2) if failures_only else u8(1)
+			if q.seen[edge.target] & flag != 0 do continue
+			q.seen[edge.target] |= flag
+			if !collections.stack_push(&q.queue, Property_Visit { edge, position, failures_only }) do return false
+		}
+	}
+
+	if !errors && q.gap == "" do q.gap = "implicit calls not covered"
+	if errors && q.gap != "" {
+		q.may_succeed = true
+		domain       := &p.types[q.status_type]
+
+		for ordinal in u32(0)..<domain.field_count {
+			member := p.enum_values[domain.first_field + ordinal]
+			q.variants[ordinal] = member.value != 0 || member.value_hi != 0
+		}
+	}
+	return true
+}
