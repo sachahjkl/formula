@@ -37,9 +37,11 @@ The first review attacks the initial design. The second attacks its replacement.
 3. **Lengths — try existing guards first.** A helper writes a byte to an output stream before its first index.
    Adding an entry guard changes observable behavior on short input. Never infer a new precondition from the first access.
    Compare traces on short input. If existing guards suffice, reject new syntax for this use case.
-4. **Services — prefer a value when equivalent.** A retry loop observes cancellation between reads.
-   Hoisting all clock reads to the caller freezes time and changes termination. Check the order of reads and cancellation.
-   A new language mechanism needs a real case that an explicit state and reader cannot express at acceptable cost.
+4. **Services — challenge the local example.** Binding a reader to one procedure does not exercise transitive replacement.
+   Test `run_application → save_draft → save_note` with both host services replaced. See [scoped substitution](program_properties.md#4-scoped-service-substitution).
+   A saved callback can outlive the borrowed clock. Reject its escape. Test nested bindings, early return and deferred cleanup.
+   Compare two states of one provider and an unrelated binding. Neither must duplicate a clock-only body.
+   Keep the scripted deadline test for read order. It cannot decide whether to adopt `provide`.
 5. **Test reuse — no hits yet.** The same arithmetic test can observe a different rounding mode or target instruction set.
    Start with integer-only operations and a controlled runner. Include the harness, not only the test body, in the proof.
    If a closed image is cheaper to run than to certify, abandon this cache. Never use an impact report as a substitute.
@@ -53,6 +55,27 @@ The first review attacks the initial design. The second attacks its replacement.
    The restricted checker can see identical source on both sides. Show unknown generated behavior, not an empty change set.
    Distinguish an unavailable root from a deleted one. Do not silently run either revision to fill missing information.
 
+## Follow-up review of transitive service binding
+
+The local clock experiment checked read order only. It gave no evidence for or against substitution through an unchanged caller.
+These cases challenge the revised `provide` design. They are acceptance criteria, not passing compiler tests.
+
+| Counterexample | Required outcome |
+|---|---|
+| An alias imports `clock`; another module also exports `now` | Substitute only the resolved marked operation of `clock`. |
+| A pointer to `run_application` exists before the binding | Resolve it under the current selection or reject the call. Never call the host by accident. |
+| Two tests use `fixed` with distinct local states | Share code, keep separate read counts. Swapping test order must not change either count. |
+| A clock logs through the selected filesystem | Include the filesystem in this instance key. Without logging, share the clock-only instance. |
+| A file provider timestamps writes through that logging clock | Reject the provider cycle with both operation names. Ordinary recursive helpers remain valid. |
+| A helper shadows a clock, registers cleanup and returns early | The inner cleanup observes the inner clock. The outer cleanup observes the outer clock. |
+| One root contains both a bound test and an unbound production entry | Keep the host reachable from production only. Check both call paths, not just the executable's symbol list. |
+| A provider stores its state pointer in a global through a helper | Reject the escape or missing proof. A successful direct-call rewrite cannot establish lifetime safety. |
+
+**Remaining risk.** The existing local resource checks do not prove arbitrary pointer non-escape.
+Start with providers that access scalar fields directly. A forwarded state address needs a checked non-escape summary.
+If that proof costs more than the call substitution saves, measure the explicit-provider baseline before extending the accepted subset.
+The performance comparison must use identical read order, failure behavior and mutable state.
+
 ## Two ways to fool the performance experiment
 
 - **Move work instead of removing it.** Collecting edges eagerly can slow every worker while a serial phase looks faster.
@@ -64,5 +87,5 @@ The first review attacks the initial design. The second attacks its replacement.
 
 - **First experiment:** compare early elimination on existing guards with the current late pass. Require no new syntax.
 - **First user-facing result:** explain a known blocking path on demand. Decide whether strict filesystem contracts must cover failure handlers before promising absence.
-- **Next evidence:** test a scripted clock, a local arena diagnostic, error summaries and a two-root diff independently.
+- **Next evidence:** test transitive `provide`, a local arena diagnostic, error summaries and a two-root diff independently.
   Require a concrete workload before combining their data structures. Keep persistent test reuse on hold.

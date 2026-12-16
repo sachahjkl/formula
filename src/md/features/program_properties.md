@@ -187,28 +187,147 @@ pixel :: proc(image: Image, x, y: int) -> Color
 `set_opacity(120)` for a `Percentage` parameter was the intended rejection. Conversion and assignment rules remain open.
 The `pixel` sketch needs chained comparisons, a storage invariant and overflow proofs. Neither axis bound alone proves the final index.
 
-## 4. Static service substitution
+## 4. Scoped service substitution
 
-**Decision: try ordinary parameters before adding language support.** A retry loop must stop exactly at its deadline.
-Separate the decision from the clock read. If one timestamp suffices, pass the value.
-For repeated reads, pass an explicit state pointer and a statically selected read procedure through existing polymorphism.
-Use `std:trace` providers in `library/trace/replay.fm` when runtime choice or replay matters.
-
-A production caller selects the host reader. A test selects a scripted reader over its own ticks.
-Keep each read in order relative to cancellation and other observations. The reader consumes one tick per request. Treat exhaustion as a test failure. Do not read the host as a fallback.
-Specialize by procedure and state type, never by state address or timestamp. Give the same reader two independent states.
-Compute effects from the resolved reader. A wrapper around a host clock retains that dependency.
-
-Avoid an implicit provider stack. It makes the meaning of an escaping callback depend on a scope that no longer exists.
-If callbacks must escape, pass an explicit provider with a lifetime that covers the call. Keep runtime dispatch visible.
-
-**Deciding case.** Script ticks just before, at and after the deadline. The last tick must remain unread.
-Compare results against the runtime provider. Inspect reachability and machine code for the test root alone.
-Measure specialization count, text size and build time. If an ordinary value solves the case, stop there.
+**Target: `provide` selects a service implementation across a call chain.** A test must drive real application code without threading clock and storage parameters through every helper.
+Binding an existing argument with `#bake_arguments` solves a different problem. Keep it as a comparison below.
 
 ### Source and observable calls
 
-**Current Formula.** The state belongs to the caller. Bind the reader with `#bake_arguments`, not a new provider keyword.
+**Target.** In this example `clock` and `filesystem` are imported module bindings.
+Their ordinary `now` and `write` bodies supply the production defaults.
+Mark replaceable operations with `@(service)` on their declarations. Unmarked helpers keep their bodies.
+For this fixture the signatures are `now :: proc() -> int` and `write :: proc(path, text: string, tick: int) -> bool`.
+The modules `fixed` and `memory_files` implement those operations with an extra first parameter for borrowed state.
+
+**Target declarations.** In module `clock`, mark the ordinary implementation. `host_now` is the fixture's unmarked platform reader.
+Apply the same mark to `write` in module `filesystem`. Imports in the application and test use the module names shown below.
+
+```formula
+@(service)
+now :: proc() -> int { return host_now() }
+```
+
+**Target application and test.** The application uses the service modules. Only the test imports the two provider modules.
+
+```formula
+save_note :: proc(path, text: string) -> bool {
+	return filesystem.write(path, text, clock.now())
+}
+
+save_draft :: proc() -> bool {
+	return save_note("note.txt", "Hello")
+}
+
+run_application :: proc() -> bool {
+	return save_draft()
+}
+
+@(test)
+save_note_test :: proc(t: ^testing.T) {
+	time := fixed.State {tick = 10}
+	files: memory_files.State
+
+	provide clock = fixed(&time)
+	provide filesystem = memory_files(&files)
+	assert(run_application())
+	assert(time.reads == 1)
+	assert(files.writes == 1)
+	assert(files.path == "note.txt" && files.text == "Hello" && files.tick == 10)
+}
+```
+
+The following declarations belong to separate provider modules. No service lookup depends on a string at runtime.
+
+```formula
+#module fixed
+
+State :: struct { tick, reads: int }
+
+now :: proc(state: ^State) -> int {
+	state.reads += 1
+	return state.tick
+}
+```
+
+```formula
+#module memory_files
+
+State :: struct {
+	path, text: string,
+	tick, writes: int,
+}
+
+write :: proc(state: ^State, path, text: string, tick: int) -> bool {
+	state.writes += 1
+	state.path = path
+	state.text = text
+	state.tick = tick
+	return true
+}
+```
+
+The fixture retains string literals only. A real provider must own any bytes it retains past their lifetime.
+`provide clock = fixed(&time)` is a binding statement. `fixed` names an imported module, not a constructor.
+The earlier shorthand `provide clock = Fixed_Clock` left state ownership unspecified. Use the explicit form for the prototype.
+
+### Binding and lifetime
+
+- Recognize `provide` only in statement position with this binding form. Resolve the left side to the service module, not its local spelling.
+  Importing that module under another alias must reach the same binding. An unrelated module's `now` stays untouched.
+- Evaluate the state argument once under the preceding bindings. Require a pointer to a live local of the provider's `State` type.
+  Match each marked operation by name and checked signature after the state parameter. Reject an incomplete provider at the binding.
+  Example: `memory_files does not implement filesystem.write(path: string, text: string, tick: int) -> bool`.
+  Never fall back to a real operation inside a partial replacement.
+  Start with named, non-overloaded Formula operations without defaults or generics. Reject unsupported operation declarations at `@(service)`.
+  Apply substitution after resolving a direct call, including calls through import aliases. Do not rewrite a module or scan for matching names.
+- The binding covers the rest of the block and its synchronous, statically resolved callees. Different services compose.
+  Reject a duplicate binding in one block. An inner block can shadow one service. Restore the outer selection on every exit.
+  Deferred calls use the bindings at registration. Run them before releasing their borrowed state.
+  For example, with outer tick 10, register a deferred read, bind tick 20 in a nested block, register another read and return.
+  The observed ticks must be 20 then 10. A call in a sibling block still sees 10.
+- A provider receives its own state explicitly. It cannot retain the pointer, call its own service recursively or bypass another binding.
+  If a borrow or dispatch cannot be verified, reject that use in the prototype. Never silently call the host.
+  A binding replaces marked operations, not arbitrary system calls. A direct host access elsewhere remains visible to effect analysis.
+
+### Dispatch and counterexamples
+
+**First prototype: synchronous direct calls.** Select operations at compile time. Pass only needed state pointers as hidden arguments to internal instances.
+Keep the source signatures, ordinary unbound calls and public ABI unchanged. Specialize by original instance and the providers it can reach.
+Never include state addresses or values in that key. Resolve recursive groups together. Keep the provider selection separate from [context](context.md):
+a `push_context` inside `save_draft` must not restore the host clock. A saved context must not capture a borrowed provider.
+Compute effects on selected bodies. A fake clock that calls the real host still carries that effect.
+
+**Which providers belong in an instance key?** Follow the selected operation body, not the default body.
+If `fixed.now` logs through `filesystem.write`, a clock reader also depends on the selected filesystem.
+If a nested binding shadows the incoming clock, calls below it depend on the local selection, not the displaced one.
+Compute these requirements to a fixed point before sharing instances. Order keys by stable module identity, never by worker order.
+Distinguish ordinary recursive helpers from a provider cycle: reject `fixed.now → memory_files.write → fixed.now` through marked operations.
+An unbound call and a bound call can coexist in one executable. Never mutate the shared declaration or specialize the entire module.
+
+For a service-dependent procedure value that escapes, report `run_application cannot escape the binding of clock`.
+For an unresolved indirect call that can observe a replacement, report `cannot resolve service bindings for this call`.
+This includes pointers created before the binding. If the checker proves one target, apply the current binding at the call site.
+Never depend on an optimizer devirtualizing that call. A rejected debug call must not become legal in release.
+Do not implicitly propagate bindings to a worker, foreign callback or suspended task.
+A resolved direct helper proven independent of these services needs no specialization.
+Use an explicit provider with an appropriate lifetime when runtime choice is required. See `library/trace/replay.fm`.
+
+**Deciding cases.** Call the same application under two clocks and one file provider.
+The inner invocation must record the inner tick. After an early return from the helper that installed it, the next write must record the outer tick.
+Use the same clock implementation with two distinct states. Require separate read counts and one shared code instance.
+Remove `write` from the provider and require a diagnostic before execution. Store `run_application` in a global and require the escape diagnostic.
+Verify that the isolated test root cannot reach either host implementation through these operations. Check dispatch in release assembly.
+
+**Cost comparison.** Compare explicit parameter passing, an existing context with callback fields, and static `provide` on the same call graph.
+Count specialized bodies, retained host procedures, code bytes, build instructions and runtime instructions.
+Vary the number of unrelated services. An extra filesystem binding must not clone a clock-only helper whose selected reader does no logging.
+If static cloning dominates, reconsider the lowering before abandoning the source interface.
+A context-based implementation must still account for scope escape, indirect dispatch and saved contexts.
+
+### Local comparison: binding a procedure argument
+
+**Current Formula.** This example verifies read order for one explicit argument. It cannot replace `clock.now()` inside `save_note`.
 
 ```formula
 Clock :: struct {
@@ -239,21 +358,6 @@ check_clock :: proc() {
 
 The first call returns `false`, the second `true`. A third read is a failure of this example even though the array permits it.
 The bound procedure takes `(^Clock, int)` and returns `bool`. Check the read order as well as the results. Inspect release code separately for an indirect call.
-
-**Earlier alternative, deferred.** The proposed block-local substitution looked like this:
-
-```formula
-@(test)
-save_note_test :: proc(t: ^testing.T) {
-	provide filesystem = Memory_Filesystem
-	provide clock = Fixed_Clock
-	save_note("note.txt", "Hello") or { assert(false); return }
-	assert(filesystem.exists("note.txt"))
-}
-```
-
-This was a sketch for replacing both services in transitive calls. `provide` is not part of the selected experiment.
-The clock example does not solve filesystem substitution. Revisit scoped syntax only with a caller that needs it and a rule for escaping callbacks.
 
 ## 5. Reuse of test results
 
@@ -471,7 +575,7 @@ If the smaller body now crosses an inlining threshold, check whether *more* copi
 | 1. Effects | Record resolved calls once instead of rediscovering them in a second syntax walk | A separate proof of no memory writes can preserve a load across a call | More writes on the hot checking path; a callback can mutate memory without blocking |
 | 2. Queries | Reconstruct paths only when asked | None expected | Retaining all snapshots costs more than a new query |
 | 3. Lengths | Avoid creating checks and their inline copies | Drop comparisons still left after phase C | A duplicate entry check slows the common path |
-| 4. Services | Pass a sampled value when only one read is needed | Eliminate indirect dispatch for a fixed reader | Instance growth or changed sampling semantics |
+| 4. Services | Share instances across states and irrelevant bindings | Direct calls to selected providers can expose constants | Cloning and hidden state arguments can outweigh dispatch savings |
 | 5. Tests | None for a full build; reuse can skip test execution | None in the delivered program | Hashing the image costs more than running it |
 | 6. Arenas | Local diagnostics alone save no compiler work | No initial optimization | Two live views can overlap even when both lifetimes are valid |
 | 7. Errors | Avoid constructing impossible branches only from a complete, stable proof | Remove an impossible failure branch without inlining | A widened set or a replaced body invalidates the proof |
