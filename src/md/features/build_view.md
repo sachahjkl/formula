@@ -23,6 +23,15 @@ worker time. Warm colors separate adjacent frames. Keep wall time on a separate
 axis. Index cumulative boundaries on the worker so zoom and drawing can skip
 subpixel frames without scanning the report.
 
+Threads shows wall time by scheduler slot, not CPU utilization. Slot zero is
+the calling thread. Partition its phase scopes at check passes, image finalization,
+jobs and joins. A more specific interval replaces its parent for that time.
+Keep the original procedure spans for cost and coverage. A join measures the
+call, including cleanup, not time asleep. Once a worker returns, its slot has
+no task until the join barrier ends. The OS thread can already have exited.
+Do not extend this observation to the next wave. Leave other gaps unobserved.
+Only the caller publishes trace records, after joining the worker that wrote them.
+
 Use recorded edges to explain direct calls and reachability. Keep address
 references separate from calls. Missing edges, indirect calls and roots must
 not become invented callers. Attribute specializations to their source generic.
