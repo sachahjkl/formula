@@ -460,8 +460,10 @@ Use the existing APIs. No lifetime parameter, ownership transfer or `@(unique)` 
 
 ## 7. Error sets
 
-**Decision: report escaping variants of one existing error enum before enforcing public promises.**
-Use the checker's fallible last-result convention. Exclude its success value. Do not introduce exceptions, new result layouts or implicit conversions.
+**Decision: infer escaping variants only for an enum declared with `@(error)`.**
+The enum has a named zero for success. Ordinary enums do not encode failure, even when they have a named zero.
+An error enum retains its normal enum layout and operations. A caller must handle, propagate or explicitly discard an error result.
+Boolean statuses still propagate. Union assertions and other fallible operations keep their existing status semantics.
 A boolean failure carries no enum variants. Different enum types never merge by spelling.
 
 Compute a conservative upper bound for each exit. A literal contributes its variant. An unchanged `or_return` contributes the callee's failures.
@@ -472,17 +474,17 @@ When no normal exit from a direct callee can return success, omit unreachable ex
 Do not infer a narrow set from a body that was never checked.
 
 For recursive groups, propagate growing sets to a fixed point. Bound memory by widening to the full enum when needed.
-Expose possible errors in queries. A future explicit public ceiling must include every possible failure.
-Clients rely on that ceiling, not the current implementation's narrower set.
+Expose possible errors in queries. The inferred set describes the checked body without changing the signature.
 
 **Deciding case.** Map a read error to a configuration error at one call and propagate it unchanged at another.
 Both must appear. Remove the second call and check that the original disappears. Repeat through recursion and an unknown callback.
 
-### Source, query and optional public ceiling
+### Source and query
 
 **Current Formula.** Both procedures return the same enum. No inference changes the result type.
 
 ```formula
+@(error)
 Config_Error :: enum u8 { None, Denied, Invalid }
 
 read_config :: proc(allowed: bool) -> (int, Config_Error) {
@@ -512,10 +514,11 @@ app.load_config: Config_Error (possible failures)
   .Invalid via return
 ```
 
-**Deferred.** The candidate spelling for an explicit ceiling is `@(fails = {.Denied, .Invalid})` on `load_config`.
-Resolve variants against the last result enum. Do not list `.None`. With `@(fails = {.Invalid})`, the proposed error is
-`load_config can return .Denied through read_config`. This is a contract on results, not a second return channel.
-Do not implement enforcement as part of the query.
+Offer migration only when checked propagation uses an ordinary enum as an error status.
+A named zero alone does not distinguish an error enum from any other enum.
+Share the diagnostic edit with the language provider and the CLI.
+Limit the edit to an owned source file that contains the declaration and a propagation with a matching destination.
+Recheck the edited program before the CLI writes files.
 
 ## 8. Semantic diff and impact
 

@@ -9,7 +9,7 @@
   Resolve callback calls with the same evidence as the contract checker. A mutable local is not a fixed target.
   Hover can spend one additional walk of at most 256 nodes on local bindings, shared across the query.
   [LPF](../features/lpf.md) adds bounded positive source paths across the checked imports. It visits at most 256 body nodes.
-- `formula explain root module.name errors` follows a final enum result with a named zero.
+- `formula explain root module.name errors` follows a final `@(error)` enum result.
   An unresolved return widens the result to all named failures. No inferred result changes the public signature.
 - The phase C proof uses dominating guards on the same SSA operands for element and slice checks.
 - [Scoped services](../features/context.md#scoped-services-direct-call-experiment) specialize direct calls from tests or `main`.
@@ -467,10 +467,10 @@ A parser with a valid prefix, a reset suffix, an inner mark, a repeated reset an
 ## 7. Error summaries: exit contributions
 
 **Scope.** `src/checker/semantic_or.fm:semantic_is_or_status` accepts more than enums through `failure_type_allowed` in `src/checker/types.fm`.
-For this query require an enum last result and preserve its nominal identity. Do not reuse the wider predicate as a classification rule.
+For this query require a last result declared with `@(error)` and preserve its nominal identity.
 A zero-valued member denotes success, regardless of spelling. Keep success and missing evidence separate.
-For an enum without a representable named success, report unsupported rather than inventing `.None`.
-Do not infer an error API from a bare enum used as data. Run only on an explicit `errors` query.
+The checker requires an explicit named success when it resolves the enum declaration.
+Do not infer an error API from a bare enum used as data. Compute the summary on demand.
 
 **Representation.** Compare enum values in their backing integer type. Truncation can turn a declaration into a zero or nonzero alias.
 Index the declared variants in declaration order. Preserve aliases for display.
