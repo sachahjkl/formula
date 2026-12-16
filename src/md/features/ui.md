@@ -1,5 +1,16 @@
 # Small graphical tools
 
+The host combines monitor scale and user zoom once. Use that scale for both
+physical rendering and pointer conversion. Keep the physical window size
+when zoom changes. Give the hovered control its cursor each frame. Capture
+keeps the drag cursor until release. Let native window borders take priority.
+
+On Windows an opt-in client title bar keeps the native resize frame and
+system commands. Hit-test only the drag region and caption buttons as
+non-client space. Keep the maximize hit target for the system snap menu.
+Tab overflow uses the same measured widths for drawing and hit testing.
+Reserve the selected tab and the overflow button before filling the row.
+
 A form, debug menu or inspector needs a keyboard contract more than a scene graph.
 Keep application values in ordinary variables. A frame describes the visible controls in tab order.
 Drop focus and capture before a fully clipped control can consume input. Use the same

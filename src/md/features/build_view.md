@@ -1,5 +1,21 @@
 # Build View
 
+Use the first toolbar as the Windows title bar. Keep an empty drag target
+between commands and window controls. The Formula mark identifies both
+the application and its executable. Keep every page accessible at narrow
+widths through the overflow menu. User zoom applies to the whole interface,
+including charts, and persists independently of the monitor DPI. Reserve
+Ctrl+wheel for interface zoom. Chart zoom has its own controls.
+
+Search ranks exact names before prefixes, substrings and qualifier hits.
+Only then show fuzzy subsequences. Keep ranking and filtering off the UI
+thread. Use the same matcher for highlights and ranking, with byte ranges
+on UTF-8 boundaries. Keep match positions only for visible results. Filter
+by destination or restrict matching to contiguous text without rebuilding
+the corpus. A new query invalidates the previous selection and results.
+Use the theme's accent background and contrasting text on each matched
+grapheme. Keep row selection visible in the space around each match.
+
 ## Following a symbol
 
 Use the procedure index within one report for all navigation. Keep back and
