@@ -1,6 +1,7 @@
 #module codegen
 
 #import "std:threads"
+#import "std:sync"
 #import "std:lang/parser"
 #import "../backend"
 #import "../checker"
@@ -47,12 +48,16 @@ dce_record :: proc(result: ^Dce_Result, mark: Dce_Mark) {
 }
 
 Dce_Batch :: struct {
-	// Workers only read the program, marks and queue prefix. Each claimed result belongs to one worker until the join.
+	// Each claimed result belongs to one worker until the batch barrier.
 	program:   ^checker.Program,
 	reachable: []bool,
 	symbols:   []u32,
 	results:   []Dce_Result,
 	next:      Atomic(u32),
+	epoch:     sync.Futex,
+	done:      sync.Wait_Group,
+	workers:   [DCE_BATCH_MAX / 64 - 1]threads.Thread,
+	count:     int,
 }
 
 dce_batch_body :: proc(batch: ^Dce_Batch, index: u32) {
@@ -66,41 +71,66 @@ dce_batch_body :: proc(batch: ^Dce_Batch, index: u32) {
 		return
 	}
 	if !symbol.checked do return
-	signature := &program.types[symbol.type_id]
-
-	for field_index in 0..<signature.field_count {
-		field := &program.fields[signature.first_field + field_index]
-		if .Has_Default in field.flags && field.default_node != parser.NO_NODE {
-			result.retry_serial = true
-			return
-		}
-	}
-
 	dce_walk_body(program, batch.reachable, nil, nil, symbol, result)
 }
 
-dce_batch_worker :: proc "contextless" (signal: ^threads.Task_Cancellation, data: rawptr) -> int {
-	push_context () {
-		batch := (^Dce_Batch)(data)
-
-		for !threads.task_cancelled(signal) {
-			start := batch.next.add(4, .Relaxed)
-			if start >= u32(len(batch.symbols)) do break
-
-			for index in start..<min(start + 4, u32(len(batch.symbols))) do dce_batch_body(batch, index)
-		}
+dce_batch_claim :: proc(batch: ^Dce_Batch) {
+	for {
+		start := batch.next.add(4, .Relaxed)
+		if start >= u32(len(batch.symbols)) do return
+		for index in start..<min(start + 4, u32(len(batch.symbols))) do dce_batch_body(batch, index)
 	}
-	return 0
 }
 
-dce_batch_run :: proc(program: ^checker.Program, reachable: []bool, symbols: []u32, results: []Dce_Result) -> bool {
-	batch := Dce_Batch {.program, .reachable, .symbols, .results}
-	tasks: [checker.MAX_COMPILER_THREADS]threads.Task
-	count := min(len(tasks), min(int(program.thread_count), len(symbols) / 64))
+dce_batch_worker :: proc "contextless" (data: rawptr) {
+	push_context () {
+		batch    := (^Dce_Batch)(data)
+		previous := u32(0)
+		for {
+			epoch := batch.epoch.load(.Acquire)
+			if epoch == previous {
+				sync.futex_wait(&batch.epoch, previous)
+				continue
+			}
+			// Only shutdown publishes zero after the first batch.
+			if epoch == 0 do break
+			previous = epoch
+			dce_batch_claim(batch)
+			sync.wait_group_done(&batch.done)
+		}
+		sync.wait_group_done(&batch.done)
+	}
+}
 
-	for index in 0..<count do tasks[index] = { entry = dce_batch_worker, data = rawptr(&batch) }
+dce_batch_close :: proc(batch: ^Dce_Batch) {
+	if batch.count == 0 do return
+	sync.wait_group_add(&batch.done, batch.count)
+	batch.epoch.store(0, .Release)
+	sync.futex_broadcast(&batch.epoch)
+	sync.wait_group_wait(&batch.done)
+	for &worker in batch.workers[:batch.count] do _ = threads.thread_join(&worker)
+}
 
-	return threads.task_group_run(tasks[:count])
+dce_batch_run :: proc(batch: ^Dce_Batch, program: ^checker.Program, reachable: []bool, symbols: []u32, results: []Dce_Result) -> bool {
+	if batch.count == 0 {
+		batch.program   = program
+		batch.reachable = reachable
+		batch.results   = results
+		for index in 0..<min(len(batch.workers), int(program.thread_count) - 1) {
+			worker := threads.thread_spawn(dce_batch_worker, rawptr(batch)) or_break
+			batch.workers[index] = worker
+			batch.count += 1
+		}
+		if batch.count == 0 do return false
+	}
+	batch.symbols = symbols
+	batch.next.store(0, .Relaxed)
+	sync.wait_group_add(&batch.done, batch.count)
+	_ = batch.epoch.add(1, .Release)
+	sync.futex_broadcast(&batch.epoch)
+	dce_batch_claim(batch)
+	sync.wait_group_wait(&batch.done)
+	return true
 }
 
 dce_batch_commit :: proc(program: ^checker.Program, reachable: []bool, queue: []u32, tail: ^u32, result: ^Dce_Result) {

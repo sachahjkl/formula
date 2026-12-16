@@ -177,7 +177,14 @@ Only a candidate postfix ternary needs a scan for a newline.
 - **Reuse the result of local lookup.** A local variable cannot be an untyped integer constant. Pass that answer to the enclosing operator after checking the binding, so the first lookup still records the read.
 - **Reachability only needs new edges.** Seed the roots and collect candidate names in one pass over the symbol array. Extra names can only cause extra lookups. A symbol already in the queue cannot add another entry. If a module has no remaining candidates and a file has no import aliases, skip the token scan for its queued declarations. Keep the resolved-reference scan after body checking.
 - **Evaluate literal divisors in reachability batches.** Without a computed binding, the integer evaluator only reads the literal or its checked value. Reserve serial evaluation for computed bindings and conditional expressions.
-- **Bound thread creation for short reachability batches.** Give each task at least 64 symbols on average. A task claims four symbols at a time so long bodies can overlap.
+- **Bound the reachability team.** Use at most eight participants for a queue prefix of up to 512 symbols.
+  Each participant claims four symbols at a time so long bodies can overlap.
+- **Measure reachability across waves.** A new OS thread for every small queue prefix can cost more than the walk.
+  Start a bounded team on the first useful batch. The caller also walks bodies.
+  A release on the batch number publishes the queue prefix. Each worker acknowledges one number before the next publication.
+  Keep queue commits in symbol order and keep the serial retry for a batch invalidated by constant evaluation.
+  A default parameter alone does not force a serial body walk. Process defaults in order before committing body marks.
+  If a default can change the checked program, discard the current body marks too.
 - **Skip division checks that cannot add a reachability edge.** Once the trap reporter is marked, a walk without computed bindings does not need operator tokens to find divisions or remainders.
 - **Reject common expression leaves before dispatch.** The contiguous literal kinds and resolved local names cannot add edges. Keep this check on the child path to avoid a call for each leaf.
 - **Keep the scheduler on dense arrays.** Let the body checker test for an absent body when it reads the declaration. If a wave has only small procedures, the original order already satisfies the size policy.
