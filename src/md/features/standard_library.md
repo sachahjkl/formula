@@ -10,6 +10,12 @@ files perform the system calls; shared code owns common results and cleanup.
 The compiler also uses these primitives. Verify the cold seed before relying on a
 new import or builtin.
 
+In `std:net/address`, use `or_return` when a parser forwards the same error and
+all other results still hold their zero values. This makes the failure edge explicit
+for `formula explain`. Keep the branch when a caller maps an error, returns partial
+progress or performs cleanup. In particular, CIDR parsing maps an invalid IP to
+`Invalid_Cidr`; forwarding `Invalid_Ip` changes the contract.
+
 The `std:` collection (`library/`) gives Formula programs a self-contained, deeply data-oriented, arena-first standard library that compiles with zero C library, zero garbage collector, zero global mutable state, and byte-identical output for the same inputs. It serves freestanding/Modus modules, hosted Linux and Windows tools, build programs, and the self-hosted Formula compiler from one codebase.
 
 ## Folder hierarchy
