@@ -1,7 +1,9 @@
 # Build View
 
-Use the first toolbar as the Windows title bar. Keep an empty drag target
-between commands and window controls. The Formula mark identifies both
+Use the first toolbar as the Windows title bar. Drag from any passive
+area, including the logo, path and build status. Reserve 112 logical
+pixels between controls. Move commands down when that space runs out.
+The Formula mark identifies both
 the application and its executable. Keep every page accessible at narrow
 widths through the overflow menu. User zoom applies to the whole interface,
 including charts, and persists independently of the monitor DPI. Reserve
