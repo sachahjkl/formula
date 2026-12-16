@@ -311,6 +311,7 @@ Comparing them directly avoids overflow. A different length after a descriptor c
 
 If only the dead-code sweep changes a round, the next round starts with CFG cleanup. The sweep removes no input of a live fold. It can expose a jump trampoline or make an arm short enough for if-conversion.
 After a commutative swap, only subtraction and identical operands can simplify without a constant on the right.
+The binary fold rejects other pairs without a right constant before the swapped and unchanged operands join.
 The swap updates the cached operand opcodes. Folding uses those opcodes for the remaining constant checks.
 The instruction scan advances a cursor over the block list.
 Only a fold that inserts instructions needs the current list index or must reload the cursor and list end.
