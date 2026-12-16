@@ -414,10 +414,14 @@ That is not a proof of one arena region. Do not overload `Resource_Local.tempora
 Use module and declaration identity plus verified argument and result positions. Resolve aliases; ignore unrelated procedures with the same name.
 Recognize fixed and growing arena operations. Treat the checked `std:os.read_entire_file` declaration as an allocator-backed source.
 Its success result can be empty, so a plain return of that view does not prove a stale storage escape.
+An empty path cannot succeed. Carry a proven empty path through local copies and direct arguments.
 For other direct calls, bind explicit arguments to checked parameter slots and inspect the callee body.
 Seed only the arena pointers and allocators with known provenance. A callee cannot mutate the caller's analysis state.
 Require a proven origin for the first successful result. Map it back to the caller's region at the call site.
-Analyze a documented failure exit separately. Ignore unknown work on that exit only when the caller rejects failure.
+Analyze a documented failure exit separately. Ignore work that runs only on failure when the caller exits on failure.
+Accept an immediate status guard or an `or` handler that ends in a return. A call or reset in that handler does not affect the success path.
+Apply literal boolean arguments and defaults to conditional failure logging.
+Treat the checked `std:crypto/sha256.hash_bytes` declaration as a read of the input bytes unless the view is known empty.
 Bound recursion and total work. Analyze no allocator callback or indirect call.
 Use an opt-in diagnostic producer in `src/checker/quality.fm:quality_catalog` with a procedure declaration trigger.
 Use the existing analyzer policy for severity and suppression. Do not add an unconditional extra pass through `check_contracts`.
@@ -441,11 +445,13 @@ Use a scratch arena per checked body. Do not attach lifetime state to all compil
 
 Treat `assert(ok)` as success on the continuation only if it resolves to the builtin assertion with a terminating failure path.
 Also recognize `if !ok do return ...`. Reassignment or an unchecked acquisition loses that correlation.
-Reading the length alone does not access ended bytes. Treat a copied header overwritten with a new slice independently of its old origin.
+Reading a slice length uses its header. If the header itself is behind an ended pointer, warn at the length read.
+Fixed array and SIMD lengths do not evaluate their operands. Treat a copied header overwritten with a new slice independently of its old origin.
 Use region records shared by all derived views. Reset touches popped regions, not every local. An outer reset must not overwrite an earlier ending site.
 
 For the first warning, follow straight-line code with a recognized rejecting guard. Drop facts at unsupported joins and loops.
-Process an unconditional deferred clear in reverse registration order after return values are evaluated. If a returned view then ends, cite the return.
+Process unconditional deferred releases in reverse registration order after return values are evaluated.
+If a returned view then ends, cite the return. Include nonempty constant subslices and explicitly initialized record fields.
 Do not assume conditional cleanup fires. Do not claim that absence of a warning proves a borrow safe.
 A parser with a valid prefix, a reset suffix, an inner mark, a repeated reset and a fresh allocation at the old address exercises all five transitions.
 
