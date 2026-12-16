@@ -1283,11 +1283,11 @@ resolve_collection_import :: proc(program: ^Program, file: File_Id, token: u32, 
 	return collection_module_find_or_add(program, joined, name, rest, name), true
 }
 
-resolve_module_imports :: proc(program: ^Program, module_index: Module_Id, working_directory: string) -> bool {
-	mod         := &program.modules[module_index]
-	base_folder := mod.path
-	if strings.has_suffix(base_folder, ".fm") do base_folder = path_folder(base_folder)
-	owner_index := private_collection_owner(program, base_folder, working_directory)
+resolve_module_imports :: proc(program: ^Program, module_index: Module_Id, working_directory: string, logical_source := "") -> bool {
+	mod           := &program.modules[module_index]
+	module_folder := mod.path
+	if strings.has_suffix(module_folder, ".fm") do module_folder = path_folder(module_folder)
+	module_owner := private_collection_owner(program, module_folder, working_directory)
 
 	for fi := mod.first_file; fi < mod.first_file + mod.file_count; fi += 1 {
 		fid := File_Id(fi)
@@ -1297,6 +1297,9 @@ resolve_module_imports :: proc(program: ^Program, module_index: Module_Id, worki
 			f.import_count = 0
 			continue
 		}
+		linked      := logical_source != "" && f.path == logical_source
+		base_folder := path_folder(logical_source) if linked else module_folder
+		owner_index := private_collection_owner(program, base_folder, working_directory) if linked else module_owner
 		decl := f.ast.nodes[f.ast.root].a
 
 		for decl != parser.NO_NODE {
@@ -1339,8 +1342,8 @@ resolve_module_imports :: proc(program: ^Program, module_index: Module_Id, worki
 					joined    := path_normalize(program.arena, path_join(program.arena, base_folder, imp_path))
 					target_mod = module_find(program, joined)
 					if target_mod == NO_MODULE {
-						output_path := module_relative_output_path(program, module_index, imp_path, joined)
-						target_mod   = module_add(program, joined, output_path, mod.collection, false, mod.is_library)
+						output_path := joined if linked else module_relative_output_path(program, module_index, imp_path, joined)
+						target_mod   = module_add(program, joined, output_path, "" if linked else mod.collection, false, !linked && mod.is_library)
 					}
 				}
 				alias := ""
@@ -1369,9 +1372,38 @@ resolve_module_imports :: proc(program: ^Program, module_index: Module_Id, worki
 	return true
 }
 
+@(private = "file")
+editor_collection_member :: proc(program: ^Program, path: string, canonical: bool) -> (member, collection: string) {
+	if !strings.has_suffix(path, ".fm") do return "", ""
+	folder := path_folder(path)
+
+	// Only the registered collection roots need identity checks.
+	for index in 0..<int(program.collection_count) {
+		entry := &program.collections[index]
+		source_root := collection_source_root(entry)
+		if source_root == "" do continue
+		root   := path_normalize(program.arena, source_root)
+		prefix := root
+		if canonical {
+			resolved := os.canonical_path(root, memory.arena_allocator(program.arena)) or_continue
+			prefix = path_normalize(program.arena, resolved)
+		}
+		if len(folder) <= len(prefix) || !strings.has_prefix(folder, prefix) do continue
+		start := len(prefix)
+		if !path_is_sep(prefix[start - 1]) {
+			if !path_is_sep(path[start]) do continue
+			start += 1
+		}
+		return path_join(program.arena, root, path[start:]) if canonical else path, entry.name
+	}
+
+	return "", ""
+}
+
 // Loads root (a `.fm` file or module folder) and all transitively imported modules.
 // When `extra_source` is non-empty, appends it as a synthetic file in the root module (used by `run` and `test`).
-load_program :: proc(program: ^Program, root_path: string, extra_source: string = "", project_anchor: string = "", open_workspace := false) -> bool {
+// An editor source can load its containing module while retaining the path of its open buffer.
+load_program :: proc(program: ^Program, root_path: string, extra_source: string = "", project_anchor: string = "", open_workspace := false, editor_source: ^Source_Override = nil) -> bool {
 	if program.sealed_inputs do return false
 	// Before any worker copies the program (abi.fm).
 	abi_ensure_initialized(program)
@@ -1428,7 +1460,30 @@ load_program :: proc(program: ^Program, root_path: string, extra_source: string 
 		}
 	}
 
-	norm_root        := path_normalize(program.arena, root_path)
+	norm_root := path_normalize(program.arena, root_path)
+	logical_source, linked_member: string
+	if editor_source != nil && strings.has_suffix(norm_root, ".fm") {
+		member, collection := editor_collection_member(program, norm_root, false)
+		if member == "" && editor_source.canonical_path != "" && editor_source.canonical_path != norm_root {
+			canonical := path_normalize(program.arena, editor_source.canonical_path)
+			if canonical != norm_root do member, collection = editor_collection_member(program, canonical, true)
+		}
+		if member != "" {
+			target       := build_target_of(program)
+			logical_tags := build_tags.name_tags(norm_root[path_last_sep(norm_root) + 1:])
+			member_tags  := build_tags.name_tags(member[path_last_sep(member) + 1:])
+			if logical_tags.fault == .None && member_tags.fault == .None &&
+			build_tags.name_tags_hold(target, logical_tags) && build_tags.name_tags_hold(target, member_tags) &&
+			build_tags.lines_read(target, editor_source.source).verdict != .Excluded && os.is_file(norm_root) {
+				if member != norm_root {
+					logical_source = norm_root
+					linked_member  = member
+				}
+				norm_root = path_folder(member)
+				program.root_collection = collection
+			}
+		}
+	}
 	root_output_path := program.root_output_path if len(program.root_output_path) > 0 else norm_root
 	_ = module_find_or_add(program, norm_root, root_output_path, program.root_collection, false, false)
 	// Finish the program's import graph first. Only modules added after it belong exclusively to the runtime.
@@ -1524,6 +1579,8 @@ load_program :: proc(program: ^Program, root_path: string, extra_source: string 
 					if !build_tags.name_tags_hold(build_target_of(program), tags) do continue
 					if mod_id != 0 && build_tags.name_is_test(tags) do continue
 					full := path_join(program.arena, mod.path, name)
+					// Keep the canonical member's place in the sorted load order.
+					if mod_id == 0 && full == linked_member do full = logical_source
 					if task_count >= len(wave_tasks) {
 						new_cap := LOAD_WAVE_INITIAL_CAP if len(wave_tasks) == 0 else len(wave_tasks) * 2
 						raw     := memory.arena_allocate_bytes(program.arena, new_cap * size_of(Load_File_Task), align_of(Load_File_Task)) or_return
@@ -1708,7 +1765,7 @@ load_program :: proc(program: ^Program, root_path: string, extra_source: string 
 				}
 			}
 			mod.file_count = program.file_count - mod.first_file
-			if !resolve_module_imports(program, mod_id, working_directory) do return false
+			if !resolve_module_imports(program, mod_id, working_directory, logical_source if mod_id == 0 else "") do return false
 		}
 
 		cursor = wave_end

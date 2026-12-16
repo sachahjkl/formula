@@ -4,7 +4,7 @@
 
 Hover, definition, completion and diagnostics for the same document share a checked snapshot.
 Apply synchronized Formula buffers over disk sources. Use the active document's logical path for relative imports
-and project configuration. Use canonical paths of existing files only to match buffer identities.
+and project configuration. Use canonical paths of existing files to match buffer identities and recover collection membership.
 A document mutation or save invalidates the snapshot. Queue diagnostics again for complete open documents.
 A dependency can change the result without a revision change in its importer, and the provider keeps no reverse import index.
 If the host publishes a revision before the edit arrives, keep diagnostics pending until the mirror catches up or the document closes.
@@ -28,7 +28,8 @@ Hard links do not share an overlay. Changes on disk require an editor notificati
 The two rings do not publish lifecycle messages and replies atomically.
 
 Bind the exact declaration or direct call before adding evidence. Follow resolved calls across checked modules.
-Share 256 work units between body nodes and default argument matching. Skip generated code in hover.
+Share 256 work units between body nodes and default argument matching. Skip matching for signatures without executable defaults.
+Skip generated code in hover.
 For an omitted argument, show the call that selects the default and the call within the default.
 A missing path is unknown.
 A known source path can coexist with unchecked or indirect calls. Label a blocking annotation as a declaration.
@@ -41,6 +42,8 @@ Install the language association with the compiler. Editors discover it through 
 
 An editor opens a file, but a collection import loads a module. Check the containing module for a file inside a collection.
 Keep the document override, diagnostics and import aliases tied to the exact file. Sibling declarations share the module scope.
+Prefer the logical path's collection. If only the canonical path belongs to a collection, load that folder once.
+Substitute the logical path at the canonical member's place in the load.
 Use the compiler's target selection. A buffer without a disk entry or a file excluded by its build tags still needs its own check.
 Never use the first sibling as the active file if the loader did not reach the document.
 
