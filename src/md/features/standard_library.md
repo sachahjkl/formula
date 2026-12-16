@@ -10,6 +10,9 @@ files perform the system calls; shared code owns common results and cleanup.
 The compiler also uses these primitives. Verify the cold seed before relying on a
 new import or builtin.
 
+On Linux, the page allocator maps and unmaps memory through direct kernel calls.
+It can run under a nonblocking scope without dispatching through mutable module slots.
+
 In `std:net/address`, use `or_return` when a parser forwards the same error and
 all other results still hold their zero values. This makes the failure edge explicit
 for `formula explain`. Keep the branch when a caller maps an error, returns partial

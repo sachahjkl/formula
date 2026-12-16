@@ -2,6 +2,8 @@
 
 The nonblocking boundary is `draw`. A tick reads the completion flag and submits work.
 Keep `finish_work` outside this boundary: it waits for the worker during shutdown.
+The Linux monotonic clock reads `CLOCK_MONOTONIC` with the `clock_gettime` syscall.
+This keeps the frame's clock read independent of the mutable Linux import table.
 
 ## Following a symbol
 

@@ -30,5 +30,8 @@ instead uses its actual procedure. Neither allocation flag needs a context
 or a runtime check.
 
 The same walk follows a checked procedure constant through local copies and closure adapters.
+Comparing a local to nil, copying it in a grouped declaration and capturing it by value
+do not invalidate its storage. A write, address escape or reference capture does.
+A field brought into scope by `using` has the same unknown target as an explicit record selector.
 Only unresolved calls that can lose the current nonblocking scope need an extra dynamic guard.
 See [dynamic callback contracts](dynamic_contracts.md) for the boundary and its limits.

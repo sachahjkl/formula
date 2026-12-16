@@ -36,9 +36,8 @@ effect_calls :: proc(p: ^Program, sources: []Effect_Source, calls: ^collections.
 	for caller in u32(1)..<p.symbol_count {
 		symbol := &p.symbols[caller]
 		if symbol.kind != .Proc || !symbol.checked || symbol.removed || symbol.is_foreign || symbol.is_asm || symbol.is_expand || symbol.is_polymorphic || symbol.alias_target != 0 do continue
-		// The compiler's failure reporters call the assertion hook, including when a callback check fails.
-		// Guarding that hook would recursively report the same failure.
-		if p.modules[symbol.module_index].path == "base:prelude" do continue
+		failure_reporter := p.modules[symbol.module_index].path == "base:prelude" &&
+			(symbol.name == "trap_failed" || symbol.name == "bounds_failed")
 		if symbol.decl_node == parser.NO_NODE || u32(symbol.file_index) >= p.file_count do continue
 		body := p.files[symbol.file_index].ast.nodes[symbol.decl_node].c
 		if body == parser.NO_NODE do continue
@@ -90,7 +89,14 @@ effect_calls :: proc(p: ^Program, sources: []Effect_Source, calls: ^collections.
 				}
 				target := resolution.symbol
 				unchecked := check_nonblocking && target == 0 && resolution.indirect && (resolution.contextless || !has_context)
-				if target != 0 || (resolution.indirect && (check_allocation || check_nonblocking)) {
+				record_call := target != 0 || (resolution.indirect && (check_allocation || check_nonblocking))
+				if failure_reporter && record_call && target == 0 {
+					callee := file.ast.nodes[node.a]
+					// An entry check can fail in a nonblocking scope and call this same hook.
+					if callee.kind == .Expr_Selector && callee.a != parser.NO_NODE && file.ast.nodes[callee.a].kind == .Expr_Context &&
+						node_tok_text(p, item.file, callee.token) == "assertion_failed" do record_call = false
+				}
+				if record_call {
 					site := item.default_site
 					if site.node == parser.NO_NODE do site = { item.file, item.node }
 					call := Effect_Call {caller, target, site.file, site.node, sources[target].last_call, unchecked}
@@ -116,12 +122,18 @@ effect_calls :: proc(p: ^Program, sources: []Effect_Source, calls: ^collections.
 
 CONTEXT_CONTRACTS :: parser.CONTRACT_BLOCKING | parser.CONTRACT_NONBLOCKING | parser.CONTRACT_ACTIVE | parser.CONTRACT_REQUIRES_ACTIVE
 EFFECT_CONTRACTS :: CONTEXT_CONTRACTS | parser.CONTRACT_NO_ALLOC | parser.CONTRACT_ALLOCATES
-// This internal effect marks a callback that can bypass the runtime entry checks.
+// The runtime must check the scope at this entry before a call can lose it.
 EFFECT_UNCHECKED_CALLBACK :: u32(1 << 31)
 EFFECT_ENTRY_CHECKS :: parser.CONTRACT_BLOCKING | parser.CONTRACT_REQUIRES_ACTIVE | EFFECT_UNCHECKED_CALLBACK
 // A contextual callback needs a guard only if a contextless call interrupts the scope on its path.
 @(private = "file")
 EFFECT_UNRESOLVED_CALLBACK :: u32(1 << 30)
+// Static checking follows this effect even through calls that preserve the scope.
+@(private = "file")
+EFFECT_UNCHECKED_PATH :: u32(1 << 29)
+@(private = "file")
+EFFECT_PROPAGATED :: parser.CONTRACT_BLOCKING | parser.CONTRACT_REQUIRES_ACTIVE | parser.CONTRACT_ALLOCATES |
+	EFFECT_UNRESOLVED_CALLBACK | EFFECT_UNCHECKED_PATH
 
 check_effect_contracts :: proc(p: ^Program) {
 	// Importing std:os brings in blocking declarations even without a boundary to check.
@@ -201,7 +213,7 @@ check_effect_contracts :: proc(p: ^Program) {
 	for call in calls.items[:calls.count] {
 		if !check_nonblocking || call.callee != 0 do continue
 		flags := EFFECT_UNRESOLVED_CALLBACK
-		if call.unchecked_callback do flags |= EFFECT_UNCHECKED_CALLBACK
+		if call.unchecked_callback do flags |= EFFECT_UNCHECKED_PATH
 		if flags & ~effects[call.caller] == 0 do continue
 		effects[call.caller] |= flags
 		if !collections.stack_push(&queue, call.caller) {
@@ -216,10 +228,10 @@ check_effect_contracts :: proc(p: ^Program) {
 
 		for link := sources[sid].last_call; link != 0; link = calls.items[link - 1].previous {
 			caller := calls.items[link - 1].caller
-			added  := effects[sid] & (EFFECT_ENTRY_CHECKS | EFFECT_UNRESOLVED_CALLBACK | parser.CONTRACT_ALLOCATES) & ~effects[caller]
+			added  := effects[sid] & EFFECT_PROPAGATED & ~effects[caller]
 			if effects[caller] & parser.CONTRACT_ACTIVE != 0 do added &= ~parser.CONTRACT_REQUIRES_ACTIVE
 			if added & EFFECT_UNRESOLVED_CALLBACK != 0 && !abi_has_context(p, p.symbols[caller].abi_id) {
-				added |= EFFECT_UNCHECKED_CALLBACK & ~effects[caller]
+				added |= EFFECT_UNCHECKED_PATH & ~effects[caller]
 			}
 			if added == 0 do continue
 			effects[caller] |= added
@@ -233,16 +245,6 @@ check_effect_contracts :: proc(p: ^Program) {
 		}
 	}
 
-	for index in u32(0)..<queue.count {
-		if effects[queue.items[index]] & (CONTEXT_CONTRACTS | EFFECT_UNCHECKED_CALLBACK) == 0 do continue
-		symbol := &p.symbols[queue.items[index]]
-		if symbol.uses_context || !abi_has_context(p, symbol.abi_id) do continue
-		p.has_context_use   = true
-		symbol.uses_context = true
-		symbol.kind_data.procedure.context_use_file = symbol.file_index
-		symbol.kind_data.procedure.context_use_tok  = p.files[symbol.file_index].ast.nodes[symbol.decl_node].token
-	}
-
 	entry := lookup_module_symbol(p, Module_Id(0), "main")
 
 	for index in u32(0)..<calls.count {
@@ -250,6 +252,11 @@ check_effect_contracts :: proc(p: ^Program) {
 		caller := &p.symbols[call.caller]
 		flags  := effects[call.caller]
 		source := sources[call.callee]
+		unchecked_path := effects[call.callee] & EFFECT_UNCHECKED_PATH != 0
+		// A contextual callee keeps the scope and checks its own entry.
+		if call.unchecked_callback || (unchecked_path && !abi_has_context(p, p.symbols[call.callee].abi_id)) {
+			effects[call.caller] |= EFFECT_UNCHECKED_CALLBACK
+		}
 		if flags & parser.CONTRACT_NO_ALLOC != 0 && effects[call.callee] & parser.CONTRACT_ALLOCATES != 0 {
 			if source.allocates == 0 {
 				program_error(p, call.file, error_place_node(call.node), "the #no_alloc procedure reaches an indirect call that can allocate", "E5415")
@@ -259,12 +266,27 @@ check_effect_contracts :: proc(p: ^Program) {
 		}
 		if flags & parser.CONTRACT_NONBLOCKING != 0 && source.blocking != 0 {
 			contract_error(p, call.file, call.node, "the nonblocking procedure cannot make a blocking call", source.blocking, "E5416")
-		} else if flags & parser.CONTRACT_NONBLOCKING != 0 && (call.unchecked_callback || effects[call.callee] & EFFECT_UNCHECKED_CALLBACK != 0) {
+		} else if flags & parser.CONTRACT_NONBLOCKING != 0 && (call.unchecked_callback || unchecked_path) {
 			program_error(p, call.file, error_place_node(call.node), "the nonblocking procedure reaches an unresolved callback across a contextless call", "E5418")
 		}
 		root := call.caller == entry || caller.is_test || caller.is_init || caller.is_export || flags & parser.CONTRACT_NONBLOCKING != 0
 		if root && flags & parser.CONTRACT_ACTIVE == 0 && source.requires_active != 0 {
 			contract_error(p, call.file, call.node, "the call requires active state", source.requires_active, "E5417")
 		}
+	}
+
+	for sid in queue.items[:queue.count] {
+		if effects[sid] & (CONTEXT_CONTRACTS | EFFECT_UNCHECKED_PATH | EFFECT_UNCHECKED_CALLBACK) == 0 do continue
+		symbol := &p.symbols[sid]
+		if !abi_has_context(p, symbol.abi_id) {
+			// A static adapter checks before entering a procedure that cannot receive the scope.
+			if effects[sid] & EFFECT_UNCHECKED_PATH != 0 do effects[sid] |= EFFECT_UNCHECKED_CALLBACK
+			continue
+		}
+		if symbol.uses_context || effects[sid] & (CONTEXT_CONTRACTS | EFFECT_UNCHECKED_CALLBACK) == 0 do continue
+		p.has_context_use   = true
+		symbol.uses_context = true
+		symbol.kind_data.procedure.context_use_file = symbol.file_index
+		symbol.kind_data.procedure.context_use_tok  = p.files[symbol.file_index].ast.nodes[symbol.decl_node].token
 	}
 }

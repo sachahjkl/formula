@@ -1,8 +1,9 @@
 # Dynamic callback contracts
 
 The checker knows the effects of a procedure, but a callback value can select a different procedure on each call.
-Check the selected procedure at entry, before its body. A wrapper inherits the effects of its direct callees.
-This puts the name and declaration of the actual callback in the trap report, even after inlining.
+Check blocking and active-state requirements at the selected procedure's entry, before its body.
+A wrapper inherits those effects from its direct callees.
+This keeps the callback's name and declaration in the trap report after inlining.
 An address table at each indirect call would keep unused procedures alive and grow with the number of possible targets.
 
 An omitted argument runs its default expression in the caller, even when the procedure is declared in another file.
@@ -32,8 +33,13 @@ An unannotated operation that blocks outside Formula needs an annotated Formula 
 
 A nonblocking procedure cannot reach an unresolved callback across a contextless call.
 This includes a contextless procedure that creates a new context before invoking the callback.
-A Formula callback that reaches such a call rejects entry inside a nonblocking scope, before entering the callback body.
+A Formula callback rejects entry inside a nonblocking scope if it directly invokes an unresolved
+contextless callback or enters an unsafe contextless callee. A call to a contextual procedure
+preserves the scope, so that procedure can perform the check at the boundary.
+Static checking still follows the entire path from a declared nonblocking root.
 This rejects a missing proof of nonblocking behavior. It does not identify a blocking implementation.
-A static closure adapter checks before forwarding to a contextless procedure with a known blocking effect.
+A static closure adapter checks before forwarding to a contextless procedure that blocks or reaches an unresolved callback.
 The check cannot protect foreign dispatch or an opaque value whose conversion hides its contextless signature.
-Compiler failure reporters can invoke the assertion hook even in a nonblocking scope.
+The assertion hook calls in the synthetic `trap_failed` and `bounds_failed` reporters are exempt.
+If an entry check fails, the hook must run without triggering the same check again.
+Other calls in these reporters still participate in effect checking.
