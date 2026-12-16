@@ -6,6 +6,8 @@
   A witness proves presence, not full coverage. Report the limits of the source walk even on early success.
   Keep the call that selects a default and the expression that runs in its place as two source locations.
   Attach the selection to the edge so the extra location cannot change the shortest path.
+  Resolve callback calls with the same evidence as the contract checker. A mutable local is not a fixed target.
+  Hover can spend one additional walk of at most 256 nodes on local bindings, shared across the query.
   [LPF](../features/lpf.md) adds bounded positive source paths across the checked imports. It visits at most 256 body nodes.
 - `formula explain root module.name errors` follows a final enum result with a named zero.
   An unresolved return widens the result to all named failures. No inferred result changes the public signature.
