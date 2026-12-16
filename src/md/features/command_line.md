@@ -27,8 +27,19 @@ Left for step 3, and done there: `formula test` printed `N of M test files pass`
   Keep only declaration summaries and resolved edges between checks. Compare logical module paths relative to each root.
   Report pin changes first. Both checks use the same host target and features.
   `formula impact root module.name` walks reverse edges in breadth-first order. A direct reference wins over a longer path.
+  Collect module references from checked bindings. Field indexes and enum values do not identify declarations.
+  Diff compares bindings at unchanged source sites. An edited declaration reports its source change instead of pairing unrelated references.
+  Record the source sites of checked expansion calls. References inside generated bodies do not have complete coverage.
+  A default `#caller_location` uses the caller's location. Moving the declaration does not change this default.
+  Diff shows direct references to changed declarations. Use impact for transitive paths.
   Both commands disable project execution and analyzers. Report missing evidence separately from changes.
-  A failed check gives no comparison. See [comparison identity](../infrastructure/program_properties.md#8-diff-and-impact-identity-across-programs).
+  A failed check gives no comparison. An assertion that depends on skipped generation can prevent inspection.
+  See [comparison identity](../infrastructure/program_properties.md#8-diff-and-impact-identity-across-programs).
+- **Property explanations.** `formula explain` uses the same non-executing check.
+  A blocking path proves a declared effect is reachable through checked calls. An unknown result gives no proof of absence.
+  Error evidence traces explicit returns and `or_return`, including for named results.
+  Use a conservative bound for bare returns, a named error result with a possible alias, or a deferred statement that can change it.
+  If a return cannot be resolved, the enum gives the failure bound. The bound does not establish that each failure can occur.
 
 ### The commands
 

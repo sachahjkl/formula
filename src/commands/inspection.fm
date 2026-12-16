@@ -21,6 +21,7 @@ Inspection :: struct {
 	indirect:        bool,
 	aliases:         bool,
 	generic:         bool,
+	expanded:        bool,
 }
 
 Inspection_Row :: struct {
@@ -29,6 +30,7 @@ Inspection_Row :: struct {
 	file:        string,
 	start:       u32,
 	end:         u32,
+	first_token: u32,
 	kind:        checker.Symbol_Kind,
 	public:      bool,
 	signature:   blake3.Digest,
@@ -46,7 +48,7 @@ Inspection_Row :: struct {
 
 Inspection_Reference :: struct {
 	target:   ^Inspection_Row,
-	position: u32,
+	token:    u32,
 	role:     string,
 }
 
@@ -116,6 +118,7 @@ inspection_tokens :: proc(row: ^Inspection_Row, program: ^checker.Program, file:
 	start := declaration.token
 
 	for start > 0 && tree.tokens[start - 1].start >= row.start do start -= 1
+	row.first_token = start
 
 	body_start := row.end
 	if declaration.kind == .Decl_Proc && declaration.c != parser.NO_NODE {
@@ -128,11 +131,16 @@ inspection_tokens :: proc(row: ^Inspection_Row, program: ^checker.Program, file:
 	for token in tree.tokens[start:] {
 		if token.start >= row.end do break
 		text := lexer.token_text(tree.source, token)
-		if token.kind == .Directive && (text == "#file" || text == "#line" || text == "#caller_location") {
-			place := checker.file_location_of(program, file, token.start)
+		if token.kind == .Directive && text == "#file" {
 			inspection_text(&location, row.file)
+		} else if token.kind == .Directive && (text == "#line" || text == "#caller_location" &&
+			(declaration.kind != .Decl_Proc || token.start >= body_start)) {
+			place := checker.file_location_of(program, file, token.start)
 			inspection_number(&location, u64(place.line))
-			inspection_number(&location, u64(place.column))
+			if text == "#caller_location" {
+				inspection_text(&location, row.file)
+				inspection_number(&location, u64(place.column))
+			}
 		}
 		hash := &body if token.start >= body_start else &signature
 		inspection_number(hash, u64(token.kind))
@@ -249,7 +257,7 @@ inspection_export :: proc(program: ^checker.Program, allocator: Allocator) -> (I
 	}
 
 	for entry, index in program.symbols[:program.symbol_count] {
-		if entry.alias_target != 0 && entry.kind == .Proc do by_symbol[index] = by_symbol[entry.alias_target]
+		if entry.alias_target != 0 && entry.kind == .Proc do by_symbol[index] = by_symbol[checker.resolve_symbol_alias(program, u32(index))]
 	}
 
 	for instance in program.poly_instances[:program.poly_instance_count] {
@@ -291,6 +299,14 @@ inspection_export :: proc(program: ^checker.Program, allocator: Allocator) -> (I
 			owner    := inspection_owner(local, position)
 			if owner == nil do continue
 			symbol := checker.semantic_symbol(view, u32(index))
+			if node.kind == .Expr_Selector {
+				// Value selectors store field indexes in the same table as module references.
+				if node.a == parser.NO_NODE || checker.semantic_type(view, node.a) != checker.TYPE_INVALID do continue
+				selector_base := checker.semantic_node(view, node.a)
+				if selector_base.kind != .Expr_Ident do continue
+				module, found := checker.lookup_import(program, checker.File_Id(file_index), checker.semantic_token_text(view, selector_base.token), false)
+				if !found || (symbol > 0 && symbol < program.symbol_count && program.symbols[symbol].module_index != module) do continue
+			}
 			// The checker can fold a constant or resolve a type without retaining a node symbol.
 			if symbol == 0 && (node.kind == .Type_Named || node.kind == .Expr_Ident &&
 				(owner.kind == .Const || owner.kind == .Proc_Group || owner.kind == .Global)) {
@@ -305,7 +321,6 @@ inspection_export :: proc(program: ^checker.Program, allocator: Allocator) -> (I
 			role := "read"
 			if node.kind == .Expr_Call {
 				role = "call"
-				if symbol == 0 do symbol = checker.semantic_symbol(view, node.a)
 			}
 			target: ^Inspection_Row
 			if checker.node_sym_is_type(symbol) {
@@ -315,7 +330,10 @@ inspection_export :: proc(program: ^checker.Program, allocator: Allocator) -> (I
 				target = by_symbol[symbol]
 			}
 			if target == nil {
-				if node.kind == .Expr_Call && (symbol == 0 || symbol >= checker.LOCAL_SYMBOL_BASE) do snapshot.indirect = true
+				if node.kind == .Expr_Call && (symbol == 0 || symbol >= checker.LOCAL_SYMBOL_BASE) {
+					kind := program.types[checker.semantic_type(view, node.a)].kind
+					if kind == .Proc || kind == .Closure do snapshot.indirect = true
+				}
 				continue
 			}
 			if callees[index] && target.kind == .Proc do continue
@@ -323,26 +341,59 @@ inspection_export :: proc(program: ^checker.Program, allocator: Allocator) -> (I
 			if target.kind == .Type do role = "type"
 			else if target.kind == .Const do role = "constant"
 			else if owner.kind == .Global do role = "initializer"
-			if collections.array_append(&owner.references, { .target, .position, .role }) != .None do return {}, false
+			token := node.token - owner.first_token
+			if collections.array_append(&owner.references, { .target, .token, .role }) != .None do return {}, false
 		}
+	}
+
+	for instance in program.expand_instances[:program.expand_instance_count] {
+		target := by_symbol[instance.macro_sym]
+		if target == nil do continue
+		source := &program.files[instance.call_file]
+		list   := &files[source.origin_file]
+		position := source.ast.tokens[instance.call_token].start
+		owner := inspection_owner(list.data[:list.count], position)
+		if owner == nil do continue
+		token := instance.call_token - owner.first_token
+		snapshot.expanded = true
+		if collections.array_append(&owner.references, { .target, .token, role = "expansion" }) != .None do return {}, false
 	}
 
 	for row in snapshot.rows {
 		references := row.references.data[:row.references.count]
 		slice.sort_by(references, proc(left, right: Inspection_Reference) -> bool {
-				if left.position != right.position do return left.position < right.position
+				if left.token != right.token do return left.token < right.token
 				if left.role != right.role do return left.role < right.role
 				return inspection_less(left.target, right.target)
 			})
 
+		count := 0
 		for reference in references {
+			if count != 0 && references[count - 1].token == reference.token &&
+				references[count - 1].role == reference.role && references[count - 1].target == reference.target do continue
+			references[count] = reference
+			count += 1
 			users := &reference.target.users
 			if users.count > 0 && users.data[users.count - 1] == row do continue
 			if collections.array_append(users, row) != .None do return {}, false
 		}
+		row.references.count = count
 	}
 
 	return snapshot, true
+}
+
+@(private)
+inspection_load :: proc(program: ^checker.Program, settings: ^Compile_Settings, streams: Streams, root: string) -> bool {
+	apply_cli_options(program, settings)
+	program.no_project_execution = true
+	if checker.load_program(program, root) && checker.check_program(program) && program.error_count == 0 do return true
+
+	checker.sys_write_fd(STDERR_FD, "coverage: incomplete; cannot check root with project execution disabled: ")
+	checker.sys_write_fd(STDERR_FD, root)
+	checker.sys_write_fd(STDERR_FD, "\n")
+	_, _, _ = report_errors(streams, program, report_command(program.arena, settings, root))
+	return false
 }
 
 @(private)
@@ -355,14 +406,6 @@ inspection_check :: proc(root: string, schedule: Schedule_Options, streams: Stre
 	program, created := checker.program_create(&arena)
 	if !created do return {}, false
 	defer checker.program_destroy(&program)
-	apply_cli_options(&program, &settings)
-	program.no_project_execution = true
-	if !checker.load_program(&program, root) || !checker.check_program(&program) || program.error_count > 0 {
-		checker.sys_write_fd(STDERR_FD, "coverage: incomplete; cannot check root: ")
-		checker.sys_write_fd(STDERR_FD, root)
-		checker.sys_write_fd(STDERR_FD, "\n")
-		_, _, _ = report_errors(streams, &program, report_command(&arena, &settings, root))
-		return {}, false
-	}
+	if !inspection_load(&program, &settings, streams, root) do return {}, false
 	return inspection_export(&program, allocator)
 }
