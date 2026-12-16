@@ -116,7 +116,10 @@ The paths use a 24-unit square and quadratic curves. Share the signed-area raste
 and symbols use the same coverage convention. A path is data, not an SVG document: do not
 interpret styles, scripts, references or external resources.
 
-Prepare coverage at the requested size before painting. Keep the standard set in a separate
+Keep icon layout in logical units. Rasterize named symbols at the physical
+size and share the window's glyph cache across rows. The atlas supplies
+the default physical size directly. A custom mask already has pixel dimensions.
+Keep the standard set in a separate
 module so applications can choose individual paths or supply a different collection.
 An icon button uses the same focus, activation and clipping rules as a text button.
 Use icons for actions and disclosure state, not as decoration next to titles.
