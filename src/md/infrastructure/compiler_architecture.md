@@ -40,7 +40,7 @@
 
 - **The data between the stages**: `Ast` (`library/lang/parser/parser.fm`), `Program` (`src/checker/program.fm`), `Ir_Function` (`src/ir/ir.fm`), `Register_Allocation` (`src/backend/register_allocate.fm`) and `Codegen` with its `Byte_Buffer` of `std:arch/amd64` (`src/codegen/state.fm`). [one_ir.md](one_ir.md) gives the contract of each stage.
 - **Bodies on demand.** A program with no top-level `#run` checks only the bodies that its roots reach: the entry, the exports, the `#init` procedures and the tests (`check_pass4_demand_driven`). A breadth-first walk finds them, with a Bloom filter of the names of each module. Code generation emits the reachable procedures only.
-  - Before probing a module hash table, the token walk uses name lengths and initial bytes to reject unqualified names early. Qualified names still go through import lookup, which records use of the import.
+  - Before probing a module hash table, the token walk uses name lengths and initial bytes to reject unqualified names early. Qualified names still go through import lookup, which records use of the import. The token and AST walks then use the same membership test.
   - After each wave, direct references use their existing symbol. Only alias references walk the alias chain.
 - **The build cache** (`src/commands/cache.fm`) skips the whole pipeline on a hit by key ([../features/modules.md](../features/modules.md)).
 
@@ -95,6 +95,7 @@ growing exactly to the current count copies the entire index each time.
 
 - **The lexer** (`std:lang/lexer`) reads 8 bytes at a time with operations of 64-bit integers (SWAR): whitespace, names, comments and strings. It finds a keyword by a switch on its first byte. A token is its kind (`u16`), its start and its length (`u32`).
 - **Size line tables before writing offsets.** Count line feeds before allocating so a file needs one exact-size table and no scratch storage. Share byte counting with `std:strings` through `std:simd`. Both passes need exact masks: a borrow from an adjacent byte can otherwise add a false match. Read only complete blocks, then scan the remaining bytes.
+  A file worker builds the table while its source is hot. The file owns it with the AST. Deferred files and failed allocations still use the lazy path before code generation shares the tables.
 - **The parser** (`std:lang/parser`) is a recursive descent with precedence climbing for expressions. Each file gets one flat array of `Ast_Node`, linked by `u32` indexes.
 - **Keep rare syntax data out of the common node.** A syntax node occupies 48 bytes. Keep notes, contracts, ABI expressions, modification blocks and attribute tokens in optional metadata in the same node array. A plain node needs no extra allocation. Cloning and relocation remap node references exactly once, never token indexes or contract bits. Grouped declarations share the source notes. Each cloned subtree owns its copy of those notes.
 - **No symbol lookup during the parse.** The grammar, with `::`, does not need one.
@@ -234,7 +235,12 @@ If only the dead-code sweep changes a round, the next round starts with CFG clea
 
 CFG cleanup reuses reachability marks across rounds. Merging and threading clear the marks of blocks they empty. A branch fold that removes an edge or if-conversion invalidates the marks. Comparison-chain merging runs before the first cleanup.
 
-The dead-code root scan uses `ir_has_effect` to identify effects. It also marks existing nops and values that the sweep keeps without uses. The sweep reads these marks instead of decoding opcodes again.
+The dead-code root scan reads effects and retention from the same opcode table. Only operations with conditional
+effects call `ir_has_effect`. The sweep reads the marks.
+
+After unrolling, CFG cleanup follows replacement chains itself. Resolve operands once after the first cleanup.
+The final dead-code sweep resolves replacements from the second fold. The IR trace resolves them before printing its
+snapshot.
 
 The fold reuses each binary operand's opcode for replacement and constant checks. CFG cleanup tests directly for a final jump before a merge. It checks predecessor counts before it scans a block for jump threading.
 
@@ -468,6 +474,11 @@ discarded suffix in series to bound the number of worker launches when many bodi
 If two batches lose at least three quarters of their results, the rest of the traversal runs in series.
 The main thread skips a batch whose estimated tree size does not pay for worker startup. Global and constant
 initializers, parameter defaults, literal divisor evaluation and constant relocations stay on the main thread.
+
+The expression walk skips literal, context and compile-time directive expressions before it descends. On the recursive
+path it also skips identifiers whose annotations cannot name a runtime symbol. A direct call can also skip an
+immediate callee visit that repeats its own mark. The list still reads annotations when it takes items, since a
+serial walk can evaluate constants between visits.
 
 ## The parallel check of bodies
 

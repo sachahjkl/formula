@@ -505,6 +505,7 @@ On 2026-12-11, `check src/driver` (the frozen corpus of `cg.sh`) costs 2,305 mil
 ### Calls as data
 
 - **The frames are a list, not the native stack.** A frame holds its `Ir_Function`, the values of its SSA registers (8 bytes each; a vector value 16 or 32), its block and its position, and the place where its result goes. A call pushes a frame and the loop goes on; a return pops it. So the interpreter has no `CT_MAX_DEPTH`, no `CT_FRAME_*` and no step `interpreter_frames`: the depth of a recursion is bounded by the memory of the run and by the budget of instructions, which stays.
+- **Resolve SSA inputs once before interpretation.** Reuse the optimizer’s operand walk, but keep the nops. Dropping instructions changes when a run reaches its step budget.
 - **Each procedure is lowered once for the runs of a compile**, in debug mode (no pass), and kept in a cache of the program by symbol, in an arena that lives as long as the check. Lowering runs the same `lower_procedure` as a build, so `debug == #run` holds by construction for the semantics of each construct; release passes keep the semantics, which the fuzzer checks (`debug == release == #run`).
 - **A value of SSA is 8 bytes; an aggregate lives in a slot.** The IR already gives each aggregate a `Slot` and moves it with loads, stores and copies, so the interpreter needs no aggregate value: a slot is a range of the frame's part of the memory of the run.
 
