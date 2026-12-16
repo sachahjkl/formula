@@ -578,3 +578,11 @@ In six alternating pairs on CPU 4, median user instructions fell from 10,403,792
 Median user cycles increased from 5.876 to 6.028 billion. At 16 workers, discard 20 warm-up pairs.
 The next 80 pairs took 408.20 and 395.75 ms at the median. The candidate won 43 pairs and saved 6.85 ms per pair at the median.
 The last 24 medians were 361.25 and 359.65 ms. All outputs matched. Only the instruction reduction is established.
+
+### Combined validation at 7c85b79b
+
+The integration combines `2ba74222`, `master` at `1893ef8e` and the consumer changes through `dce4ceb1`.
+Run `nix develop --offline --command ./build/formulatool test` from that revision.
+All 43 steps passed in 4:17 on workhorse, including 922 test files, nine language files and the 16 determinism steps.
+The site produced 167 modules. The patched Modus input built 199 modules in each mode.
+The optional Trame desktop demo was outside this run. The suite does not measure the throughput target.
