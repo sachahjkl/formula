@@ -5,6 +5,32 @@ Keep `finish_work` outside this boundary: it waits for the worker during shutdow
 The Linux monotonic clock reads `CLOCK_MONOTONIC` with the `clock_gettime` syscall.
 This keeps the frame's clock read independent of the mutable Linux import table.
 
+Use the first toolbar as the Windows title bar. Keep an empty drag target
+between commands and window controls. The Formula mark identifies both
+the application and its executable. Keep every page accessible at narrow
+widths through the overflow menu. User zoom applies to the whole interface,
+including charts, and persists independently of the monitor DPI. Reserve
+Ctrl+wheel for interface zoom. Chart zoom has its own controls.
+Use 20 logical pixels for Material Symbols. Their paths include padding,
+so a 16-pixel box makes the visible marks smaller than the adjacent text.
+
+Search ranks exact names before prefixes, substrings and qualifier hits.
+Only then show fuzzy subsequences. Keep ranking and filtering off the UI
+thread. Use the same matcher for highlights and ranking, with byte ranges
+on UTF-8 boundaries. Keep match positions only for visible results. Filter
+by destination or restrict matching to contiguous text without rebuilding
+the corpus. A new query invalidates the previous selection and results.
+Use orange behind matched graphemes to distinguish them from blue
+navigation and row selection. Keep the text dark on bright orange and
+white on burnt orange.
+
+A single letter can select almost the entire report. Sort numeric keys
+with the standard radix sort instead of comparing records. Put the input
+index in the low bits so equal scores keep report order. Reuse the key
+and scratch buffers across queries.
+Keep each destination alongside its prepared strings. This avoids a
+second table of borrowed names and a cross-table index invariant.
+
 ## Following a symbol
 
 Use the procedure index within one report for all navigation. Keep back and

@@ -5,6 +5,17 @@ The checker can then reject a known blocking call several helpers away. The cont
 bound CPU work or prove that unmarked foreign calls return promptly. A modal event loop
 can wait for input. Mark its drawing callback, not the procedure that opens the loop.
 
+The host combines monitor scale and user zoom once. Use that scale for both
+physical rendering and pointer conversion. Keep the physical window size
+when zoom changes. Give the hovered control its cursor each frame. Capture
+keeps the drag cursor until release. Let native window borders take priority.
+
+On Windows an opt-in client title bar keeps the native resize frame and
+system commands. Hit-test only the drag region and caption buttons as
+non-client space. Keep the maximize hit target for the system snap menu.
+Tab overflow uses the same measured widths for drawing and hit testing.
+Reserve the selected tab and the overflow button before filling the row.
+
 A form, debug menu or inspector needs a keyboard contract more than a scene graph.
 Keep application values in ordinary variables. A frame describes the visible controls in tab order.
 Drop focus and capture before a fully clipped control can consume input. Use the same
@@ -110,7 +121,10 @@ The paths use a 24-unit square and quadratic curves. Share the signed-area raste
 and symbols use the same coverage convention. A path is data, not an SVG document: do not
 interpret styles, scripts, references or external resources.
 
-Prepare coverage at the requested size before painting. Keep the standard set in a separate
+Keep icon layout in logical units. Rasterize named symbols at the physical
+size and share the window's glyph cache across rows. The atlas supplies
+the default physical size directly. A custom mask already has pixel dimensions.
+Keep the standard set in a separate
 module so applications can choose individual paths or supply a different collection.
 An icon button uses the same focus, activation and clipping rules as a text button.
 Use icons for actions and disclosure state, not as decoration next to titles.
