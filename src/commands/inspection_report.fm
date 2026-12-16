@@ -1,0 +1,232 @@
+#module commands
+
+#import "std:memory"
+#import "../checker"
+
+@(private = "file")
+inspection_write :: proc(parts: ..string) {
+	for part in parts do checker.sys_write_fd(STDOUT_FD, part)
+}
+
+@(private = "file")
+inspection_coverage :: proc(snapshot: Inspection) -> bool {
+	if snapshot.generation do inspection_write("coverage: incomplete (project execution disabled: #run, #load, #insert or #modify)\n")
+	if snapshot.indirect do inspection_write("coverage: incomplete (indirect or unresolved calls)\n")
+	if snapshot.generic do inspection_write("coverage: incomplete (generic instances)\n")
+	if snapshot.aliases do inspection_write("coverage: incomplete (procedure aliases resolve to their targets)\n")
+	return snapshot.generation || snapshot.indirect || snapshot.generic || snapshot.aliases
+}
+
+// The sorted reverse lists break ties between paths of equal length.
+@(private = "file")
+inspection_paths :: proc(root: ^Inspection_Row, queue: []^Inspection_Row, prefix: string) {
+	queue[0] = root
+	root.via = root
+	count   := 1
+
+	for cursor := 0; cursor < count; cursor += 1 {
+		row := queue[cursor]
+
+		for user in row.users.data[:row.users.count] {
+			if user.via != nil do continue
+			user.via     = row
+			queue[count] = user
+			count       += 1
+			inspection_write(prefix, "direct: " if row == root else "transitive: ", user.name)
+
+			for step := row; step != root; step = step.via do inspection_write(" via ", step.name)
+
+			inspection_write("\n")
+		}
+	}
+
+	for row in queue[:count] do row.via = nil
+
+	if count == 1 && prefix == "" do inspection_write("no known references\n")
+}
+
+impact :: proc(options: Impact_Options, streams: Streams) -> Inspection_Result {
+	arena := command_arena_reserve() or { return { exit_code = arena_failed(streams) } }
+	defer command_arena_release(&arena)
+	allocator := memory.arena_allocator(&arena)
+	snapshot  := inspection_check(options.root, options.schedule, streams, allocator) or { return { exit_code = 1 } }
+	selected: ^Inspection_Row
+
+	for row in snapshot.rows {
+		if row.name != options.declaration do continue
+		if selected != nil {
+			checker.sys_write_fd(STDERR_FD, "error: ambiguous declaration: ")
+			checker.sys_write_fd(STDERR_FD, options.declaration)
+			checker.sys_write_fd(STDERR_FD, "\n")
+			return {exit_code = 1}
+		}
+		selected = row
+	}
+
+	if selected == nil {
+		checker.sys_write_fd(STDERR_FD, "error: declaration not found: ")
+		checker.sys_write_fd(STDERR_FD, options.declaration)
+		checker.sys_write_fd(STDERR_FD, "\n")
+		_ = inspection_coverage(snapshot)
+		return {exit_code = 1}
+	}
+	queue := memory.make_slice(^Inspection_Row, len(snapshot.rows), allocator) or { return { exit_code = arena_failed(streams) } }
+	inspection_paths(selected, queue, "")
+	_ = inspection_coverage(snapshot)
+	return {}
+}
+
+@(private = "file")
+inspection_bindings :: proc(before, after: ^Inspection_Row) -> bool {
+	left    := before.references.data[:before.references.count]
+	right   := after.references.data[:after.references.count]
+	changed := false
+
+	for index in 0..<max(len(left), len(right)) {
+		old_name := "(none)"
+		new_name := "(none)"
+		if index < len(left) do old_name = left[index].target.name
+		if index < len(right) do new_name = right[index].target.name
+		if index < len(left) && index < len(right) {
+			old     := left[index]
+			current := right[index]
+			if old.role == current.role && old.target.peer == current.target do continue
+			if old_name == new_name {
+				changed = true
+				inspection_write(after.name, ": binding changed: ", old.target.module_path, "/", old.target.file, ":", old_name,
+					" -> ", current.target.module_path, "/", current.target.file, ":", new_name, "\n")
+				continue
+			}
+		}
+		inspection_write(after.name, ": binding changed: ", old_name, " -> ", new_name, "\n")
+		changed = true
+	}
+
+	return changed
+}
+
+@(private = "file")
+inspection_compare :: proc(before, after: ^Inspection_Row, queue: []^Inspection_Row) -> bool {
+	signature := before.signature != after.signature || before.public != after.public
+	layout    := before.layout != after.layout
+	contracts := before.contracts != after.contracts
+	body      := before.body != after.body
+	moved     := before.file != after.file
+	location  := before.location != after.location
+	value     := before.value != after.value
+	if signature || value {
+		category := "signature"
+		if after.kind == .Const do category = "constant"
+		if after.kind == .Global do category = "global declaration or initializer"
+		inspection_write(after.name, ": ", category, " changed\n")
+	}
+	if layout do inspection_write(after.name, ": layout changed\n")
+	if contracts do inspection_write(after.name, ": contracts changed\n")
+	if body do inspection_write(after.name, ": body changed\n")
+	if moved do inspection_write(after.name, ": location changed: ", before.file, " -> ", after.file, "\n")
+	if location do inspection_write(after.name, ": location-dependent input changed\n")
+	bindings := inspection_bindings(before, after)
+	if signature || value || layout || contracts || body || location || bindings {
+		inspection_paths(before, queue, "  old ")
+		inspection_paths(after, queue, "  new ")
+	}
+	return (signature || value || layout || contracts) && (before.public || after.public)
+}
+
+// A name can denote several file-private declarations. Never pair them by slice position.
+@(private = "file")
+inspection_candidate :: proc(rows: []^Inspection_Row, key: ^Inspection_Row, pass: int) -> ^Inspection_Row {
+	candidate: ^Inspection_Row
+
+	for row in rows {
+		if row.peer != nil do continue
+		if pass == 0 && row.file != key.file do continue
+		if pass < 2 && row.signature != key.signature do continue
+		if candidate != nil do return nil
+		candidate = row
+	}
+
+	return candidate
+}
+
+@(private = "file")
+inspection_match :: proc(before, after: []^Inspection_Row) {
+	left  := before
+	right := after
+
+	for len(left) > 0 && len(right) > 0 {
+		if inspection_key_less(left[0], right[0]) {
+			left = left[1:]
+			continue
+		}
+		if inspection_key_less(right[0], left[0]) {
+			right = right[1:]
+			continue
+		}
+		old_count := 1
+		new_count := 1
+
+		for old_count < len(left) && !inspection_key_less(left[0], left[old_count]) do old_count += 1
+
+		for new_count < len(right) && !inspection_key_less(right[0], right[new_count]) do new_count += 1
+
+		for pass in 0..<3 {
+			for row in left[:old_count] {
+				if row.peer != nil do continue
+				match := inspection_candidate(right[:new_count], row, pass)
+				if match == nil || inspection_candidate(left[:old_count], match, pass) != row do continue
+				row.peer   = match
+				match.peer = row
+			}
+		}
+
+		left  = left[old_count:]
+		right = right[new_count:]
+	}
+}
+
+diff :: proc(options: Diff_Options, streams: Streams) -> Inspection_Result {
+	arena := command_arena_reserve() or { return { exit_code = arena_failed(streams) } }
+	defer command_arena_release(&arena)
+	allocator      := memory.arena_allocator(&arena)
+	before, old_ok := inspection_check(options.before, options.schedule, streams, allocator)
+	after, new_ok  := inspection_check(options.after, options.schedule, streams, allocator)
+	if !old_ok || !new_ok do return { exit_code = 1 }
+	if before.pins != after.pins do inspection_write("inputs: pins.lex changed\n")
+	if before.collections_key != after.collections_key do inspection_write("inputs: collections changed\n")
+	partial := inspection_coverage(Inspection {
+			generation = before.generation || after.generation,
+			indirect   = before.indirect || after.indirect,
+			generic    = before.generic || after.generic,
+			aliases    = before.aliases || after.aliases,
+		})
+	left  := before.rows
+	right := after.rows
+	queue := memory.make_slice(^Inspection_Row, max(len(left), len(right)), allocator) or { return { exit_code = arena_failed(streams) } }
+	public_changed := false
+	inspection_match(left, right)
+
+	for len(left) > 0 || len(right) > 0 {
+		if len(right) > 0 && right[0].peer != nil {
+			right = right[1:]
+			continue
+		}
+		if len(left) > 0 && left[0].peer != nil && (len(right) == 0 || !inspection_key_less(right[0], left[0])) {
+			if inspection_compare(left[0], left[0].peer, queue) do public_changed = true
+			left = left[1:]
+		} else if len(right) == 0 || len(left) > 0 && !inspection_key_less(right[0], left[0]) {
+			inspection_write(left[0].name, ": removed\n")
+			inspection_paths(left[0], queue, "  old ")
+			public_changed = public_changed || left[0].public
+			left = left[1:]
+		} else {
+			inspection_write(right[0].name, ": added\n")
+			inspection_paths(right[0], queue, "  new ")
+			public_changed = public_changed || right[0].public
+			right = right[1:]
+		}
+	}
+
+	inspection_write("public signatures: ", "changed" if public_changed else "unchanged", " (partial)\n" if partial else "\n")
+	return {}
+}

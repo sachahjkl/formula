@@ -23,6 +23,13 @@ Left for step 3, and done there: `formula test` printed `N of M test files pass`
 
 ## Decisions
 
+- **Checked comparisons.** `formula diff old/root new/root` checks each explicit root in a separate arena.
+  Keep only declaration summaries and resolved edges between checks. Compare logical module paths relative to each root.
+  Report pin changes first. Both checks use the same host target and features.
+  `formula impact root module.name` walks reverse edges in breadth-first order. A direct reference wins over a longer path.
+  Both commands disable project execution and analyzers. Report missing evidence separately from changes.
+  A failed check gives no comparison. See [comparison identity](../infrastructure/program_properties.md#8-diff-and-impact-identity-across-programs).
+
 ### The commands
 
 - **`formula:commands`** holds one procedure for each command:

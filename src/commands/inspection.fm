@@ -1,0 +1,352 @@
+#module commands
+
+#import "std:collections"
+#import "std:hash/blake3"
+#import "std:lang/lexer"
+#import "std:lang/parser"
+#import "std:memory"
+#import "std:slice"
+#import "std:strings"
+#import "../checker"
+
+Inspection_Result :: struct {
+	exit_code: int,
+}
+
+Inspection :: struct {
+	rows: []^Inspection_Row,
+	pins: blake3.Digest,
+	collections_key: blake3.Digest,
+	generation:      bool,
+	indirect:        bool,
+	aliases:         bool,
+	generic:         bool,
+}
+
+Inspection_Row :: struct {
+	name:        string,
+	module_path: string,
+	file:        string,
+	start:       u32,
+	end:         u32,
+	kind:        checker.Symbol_Kind,
+	public:      bool,
+	signature:   blake3.Digest,
+	body:        blake3.Digest,
+	layout:      blake3.Digest,
+	contracts:   u64,
+	location:    blake3.Digest,
+	value:       blake3.Digest,
+	generic:     bool,
+	references:  collections.Array(Inspection_Reference),
+	users:       collections.Array(^Inspection_Row),
+	via:         ^Inspection_Row,
+	peer:        ^Inspection_Row,
+}
+
+Inspection_Reference :: struct {
+	target:   ^Inspection_Row,
+	position: u32,
+	role:     string,
+}
+
+@(private)
+inspection_key_less :: proc(left, right: ^Inspection_Row) -> bool {
+	if left.module_path != right.module_path do return left.module_path < right.module_path
+	if left.name != right.name do return left.name < right.name
+	return left.kind < right.kind
+}
+
+@(private = "file")
+inspection_less :: proc(left, right: ^Inspection_Row) -> bool {
+	if inspection_key_less(left, right) do return true
+	if inspection_key_less(right, left) do return false
+	if left.file != right.file do return left.file < right.file
+	return left.start < right.start
+}
+
+@(private = "file")
+inspection_number :: proc(hash: ^blake3.Hasher, value: u64) {
+	bytes := transmute([8]u8) value
+	blake3.update(hash, bytes)
+}
+
+@(private = "file")
+inspection_text :: proc(hash: ^blake3.Hasher, text: string) {
+	inspection_number(hash, u64(len(text)))
+	blake3.update(hash, transmute([]u8) text)
+}
+
+@(private = "file")
+inspection_layout :: proc(program: ^checker.Program, type: checker.Type_Id) -> blake3.Digest {
+	hash := blake3.init()
+	info := &program.types[type]
+	inspection_number(&hash, u64(info.kind))
+	inspection_number(&hash, u64(info.size))
+	inspection_number(&hash, u64(info.align))
+	if info.kind == .Enum {
+		for member in program.enum_values[info.first_field:info.first_field + info.field_count] {
+			inspection_text(&hash, member.name)
+			inspection_number(&hash, u64(member.value))
+			inspection_number(&hash, member.value_hi)
+		}
+	} else if info.kind == .Struct || info.kind == .Union || info.kind == .Proc {
+		for field in program.fields[info.first_field:info.first_field + info.field_count] {
+			inspection_text(&hash, field.name)
+			inspection_number(&hash, u64(field.offset))
+			child := &program.types[field.type_id]
+			inspection_number(&hash, u64(child.kind))
+			inspection_number(&hash, u64(child.size))
+			inspection_number(&hash, u64(child.align))
+			inspection_text(&hash, checker.type_declaration_name(child))
+		}
+
+		if info.kind == .Proc {
+			result := &program.types[info.kind_data.procedure_returns.type_id]
+			inspection_number(&hash, u64(result.size))
+			inspection_number(&hash, u64(result.align))
+		}
+	}
+	return blake3.final(&hash)
+}
+
+@(private = "file")
+inspection_tokens :: proc(row: ^Inspection_Row, program: ^checker.Program, file: checker.File_Id, declaration: parser.Ast_Node) {
+	tree  := &program.files[file].ast
+	start := declaration.token
+
+	for start > 0 && tree.tokens[start - 1].start >= row.start do start -= 1
+
+	body_start := row.end
+	if declaration.kind == .Decl_Proc && declaration.c != parser.NO_NODE {
+		body_start = tree.tokens[tree.nodes[declaration.c].token].start
+	}
+	signature := blake3.init()
+	body      := blake3.init()
+	location  := blake3.init()
+
+	for token in tree.tokens[start:] {
+		if token.start >= row.end do break
+		text := lexer.token_text(tree.source, token)
+		if token.kind == .Directive && (text == "#file" || text == "#line" || text == "#caller_location") {
+			place := checker.file_location_of(program, file, token.start)
+			inspection_text(&location, row.file)
+			inspection_number(&location, u64(place.line))
+			inspection_number(&location, u64(place.column))
+		}
+		hash := &body if token.start >= body_start else &signature
+		inspection_number(hash, u64(token.kind))
+		inspection_text(hash, text)
+	}
+
+	row.signature = blake3.final(&signature)
+	row.body      = blake3.final(&body)
+	row.location  = blake3.final(&location)
+}
+
+@(private = "file")
+inspection_owner :: proc(rows: []^Inspection_Row, position: u32) -> ^Inspection_Row {
+	low  := 0
+	high := len(rows)
+
+	for low < high {
+		middle := (low + high) / 2
+		if rows[middle].start <= position do low = middle + 1
+		else do high = middle
+	}
+
+	if low == 0 || rows[low - 1].end <= position do return nil
+	return rows[low - 1]
+}
+
+@(private = "file")
+inspection_export :: proc(program: ^checker.Program, allocator: Allocator) -> (Inspection, bool) {
+	snapshot  := Inspection {pins = blake3.hash_bytes(program.pins_raw_bytes)}
+	work      := memory.arena_allocator(program.arena)
+	by_symbol := memory.make_slice(^Inspection_Row, int(program.symbol_count), work) or { return {}, false }
+	by_type   := memory.make_slice(^Inspection_Row, int(program.type_count), work) or { return {}, false }
+	files     := memory.make_slice(collections.Array(^Inspection_Row), int(program.file_count), work) or { return {}, false }
+	rows      := collections.array_make(^Inspection_Row, 0, allocator)
+	base      := checker.path_folder(program.files[0].path)
+	collection_hash := blake3.init()
+
+	for entry in program.collections[:program.collection_count] {
+		if entry.origin != .Directive do continue
+		inspection_text(&collection_hash, entry.name)
+		relative := checker.path_relative(program.arena, base, entry.path) or { return {}, false }
+		inspection_text(&collection_hash, relative)
+	}
+
+	snapshot.collections_key = blake3.final(&collection_hash)
+
+	for index in u32(1)..<program.symbol_count {
+		entry := &program.symbols[index]
+		if entry.removed || u32(entry.file_index) >= program.file_count || entry.decl_node == parser.NO_NODE do continue
+		// Resolved procedure aliases point at the target's syntax, not the alias declaration.
+		if entry.alias_target != 0 && entry.kind == .Proc {
+			snapshot.aliases = true
+			continue
+		}
+		source := &program.files[entry.file_index]
+		if source.origin_file != entry.file_index || entry.decl_node >= source.ast.node_count do continue
+		declaration := source.ast.nodes[entry.decl_node]
+		if declaration.span_end <= declaration.span_start || entry.kind == .Module || entry.kind == .None do continue
+		module := &program.modules[source.module_index]
+		if module.implicit || module.collection == "base" || entry.name != lexer.token_text(source.ast.source, source.ast.tokens[declaration.token]) do continue
+		view := checker.semantic_view(program, entry.file_index)
+		fact := checker.semantic_declaration(view, entry.decl_node)
+		if fact.file_index == checker.NO_FILE do fact = checker.semantic_symbol_info(view, index)
+		// Only the compact row and its edges survive destruction of this program.
+		owned   := memory.make_slice(Inspection_Row, 1, allocator) or { return {}, false }
+		row     := &owned[0]
+		row.name = strings.concatenate({ module.name, ".", fact.name }, allocator) or { return {}, false }
+		path    := module.output_path
+		if source.module_index == 0 do path = ""
+		else if module.collection == "" do path = checker.path_relative(program.arena, base, module.path) or { return {}, false }
+		row.module_path = strings.clone(path, allocator) or { return {}, false }
+		row.file        = strings.clone(checker.path_file_name(source.path), allocator) or { return {}, false }
+		row.start       = declaration.span_start
+		row.end         = declaration.span_end
+		row.kind        = fact.kind
+		row.public      = !entry.is_private && !entry.is_private_file
+		row.contracts   = declaration.flags
+		row.layout      = inspection_layout(program, fact.type_id)
+		row.references  = collections.array_make(Inspection_Reference, 0, allocator)
+		row.users       = collections.array_make(^Inspection_Row, 0, allocator)
+		inspection_tokens(row, program, entry.file_index, declaration)
+		if entry.kind == .Const && entry.const_evaluated && !entry.const_is_load && !entry.const_is_procedure &&
+		!entry.const_is_array && !entry.const_is_code {
+			constant := entry.kind_data.constant
+			value    := blake3.init()
+			if entry.const_is_string {
+				inspection_text(&value, constant.extra.text)
+			} else if constant.comptime_id == 0 {
+				inspection_number(&value, u64(constant.value))
+				if entry.const_wide do inspection_number(&value, constant.extra.high)
+			}
+			row.value = blake3.final(&value)
+		}
+		row.generic = entry.is_polymorphic
+		if entry.is_polymorphic do snapshot.generic = true
+		if collections.array_append(&rows, row) != .None do return {}, false
+		list := &files[entry.file_index]
+		if list.count == 0 do list^ = collections.array_make(^Inspection_Row, 0, work)
+		if collections.array_append(list, row) != .None do return {}, false
+		by_symbol[index] = row
+		if entry.kind == .Type && u32(entry.type_id) < program.type_count do by_type[entry.type_id] = row
+	}
+
+	for entry, index in program.symbols[:program.symbol_count] {
+		if entry.alias_target != 0 && entry.kind == .Proc do by_symbol[index] = by_symbol[entry.alias_target]
+	}
+
+	for instance in program.poly_instances[:program.poly_instance_count] {
+		if instance.template_sym >= program.symbol_count do continue
+		if instance.is_proc && instance.result_id < program.symbol_count {
+			by_symbol[instance.result_id] = by_symbol[instance.template_sym]
+		} else if !instance.is_proc && instance.result_id < program.type_count {
+			by_type[instance.result_id] = by_symbol[instance.template_sym]
+		}
+	}
+
+	snapshot.rows = rows.data[:rows.count]
+	slice.sort_by(snapshot.rows, inspection_less)
+
+	for list, file_index in files {
+		source := &program.files[file_index]
+		if int(source.origin_file) != file_index do continue
+		if program.modules[source.module_index].collection == "base" do continue
+		local := list.data[:list.count]
+		slice.sort_by(local, proc(left, right: ^Inspection_Row) -> bool { return left.start < right.start })
+		view := checker.semantic_view(program, checker.File_Id(file_index))
+
+		for token in source.ast.tokens {
+			if token.kind != .Directive do continue
+			text := lexer.token_text(source.ast.source, token)
+			if text == "#run" || text == "#load" || text == "#insert" || text == "#modify" do snapshot.generation = true
+		}
+
+		callees := memory.make_slice(bool, int(source.ast.node_count), work) or { return {}, false }
+
+		for node in source.ast.nodes[:source.ast.node_count] {
+			if node.kind == .Expr_Call do callees[node.a] = true
+		}
+
+		for node, index in source.ast.nodes[:source.ast.node_count] {
+			if node.kind != .Expr_Call && node.kind != .Expr_Ident && node.kind != .Expr_Selector && node.kind != .Type_Named do continue
+			position := source.ast.tokens[node.token].start
+			owner    := inspection_owner(local, position)
+			if owner == nil do continue
+			symbol := checker.semantic_symbol(view, u32(index))
+			// The checker can fold a constant or resolve a type without retaining a node symbol.
+			if symbol == 0 && (node.kind == .Type_Named || node.kind == .Expr_Ident &&
+				(owner.kind == .Const || owner.kind == .Proc_Group || owner.kind == .Global)) {
+				name := checker.semantic_token_text(view, node.token)
+				if node.kind == .Type_Named && node.a != 0 {
+					module, found := checker.lookup_import(program, checker.File_Id(file_index), checker.semantic_token_text(view, node.a), false)
+					if found do symbol = checker.lookup_module_symbol(program, module, name)
+				} else {
+					symbol = checker.semantic_module_symbol(view, name)
+				}
+			}
+			role := "read"
+			if node.kind == .Expr_Call {
+				role = "call"
+				if symbol == 0 do symbol = checker.semantic_symbol(view, node.a)
+			}
+			target: ^Inspection_Row
+			if checker.node_sym_is_type(symbol) {
+				type := checker.node_sym_type_id(symbol)
+				if u32(type) < program.type_count do target = by_type[type]
+			} else if symbol > 0 && symbol < program.symbol_count {
+				target = by_symbol[symbol]
+			}
+			if target == nil {
+				if node.kind == .Expr_Call && (symbol == 0 || symbol >= checker.LOCAL_SYMBOL_BASE) do snapshot.indirect = true
+				continue
+			}
+			if callees[index] && target.kind == .Proc do continue
+			if role == "call" && target.generic do role = "generic instance"
+			if target.kind == .Type do role = "type"
+			else if target.kind == .Const do role = "constant"
+			else if owner.kind == .Global do role = "initializer"
+			if collections.array_append(&owner.references, { .target, .position, .role }) != .None do return {}, false
+		}
+	}
+
+	for row in snapshot.rows {
+		references := row.references.data[:row.references.count]
+		slice.sort_by(references, proc(left, right: Inspection_Reference) -> bool {
+				if left.position != right.position do return left.position < right.position
+				if left.role != right.role do return left.role < right.role
+				return inspection_less(left.target, right.target)
+			})
+
+		for reference in references {
+			users := &reference.target.users
+			if users.count > 0 && users.data[users.count - 1] == row do continue
+			if collections.array_append(users, row) != .None do return {}, false
+		}
+	}
+
+	return snapshot, true
+}
+
+@(private)
+inspection_check :: proc(root: string, schedule: Schedule_Options, streams: Streams, allocator: Allocator) -> (Inspection, bool) {
+	arena := command_arena_reserve() or { return {}, false }
+	defer command_arena_release(&arena)
+	settings := settings_make(&arena, Target_Options { target = default_target() }, {}, {}, schedule, streams, true) or { return {}, false }
+	program  := checker.program_create(&arena) or { return {}, false }
+	defer checker.program_destroy(&program)
+	apply_cli_options(&program, &settings)
+	program.no_project_execution = true
+	if !checker.load_program(&program, root) || !checker.check_program(&program) || program.error_count > 0 {
+		checker.sys_write_fd(STDERR_FD, "coverage: incomplete; cannot check root: ")
+		checker.sys_write_fd(STDERR_FD, root)
+		checker.sys_write_fd(STDERR_FD, "\n")
+		_, _, _ = report_errors(streams, &program, report_command(&arena, &settings, root))
+		return {}, false
+	}
+	return inspection_export(&program, allocator)
+}
