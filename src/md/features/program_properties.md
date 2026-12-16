@@ -1,6 +1,9 @@
 # Checked program properties
 
-**Proposal for review.** These eight decisions are independent. Examples describe behavior, not new syntax.
+**Proposal for review.** Each section gives a source example or command and an expected result.
+**Current Formula** marks existing syntax. **Target** fixes a candidate interface for review, not a shipped feature.
+**Deferred** records an alternative, not an implementation request. Diagnostics and command output are illustrative.
+If a target changes during review, update its example and deciding case together.
 The [two reviews](program_properties_review.md) record counterexamples and open questions.
 
 Start with two independent experiments. Explain a known blocking path using existing contracts.
@@ -41,6 +44,43 @@ Skip the new work when no observer needs it. Compare collecting edges during che
 **Deciding case.** A frame calls a recursive helper under a replaced context. Only one branch reads a file.
 Reject the frame and identify that branch. Replace the read with a path join and accept it. Replace it with an opaque callback and report missing evidence.
 
+### Source and diagnostic
+
+**Current Formula.** These three procedures belong to module `app` in `app/render.fm`.
+The stub stands in for a trusted host declaration. The name `read_file` alone implies no effect.
+
+```formula
+@(blocking)
+read_file :: proc() -> int { return 1 }
+
+load_icon :: proc() -> int { return read_file() }
+frame :: proc() -> int { return load_icon() }
+```
+
+**Target, pending coverage of implicit calls.** Attach `@(filesystem)` to the primitive and `@(no_filesystem)` to the entry.
+Keep the existing `@(blocking)` independent. Only the two declarations change:
+
+```formula
+@(blocking, filesystem)
+read_file :: proc() -> int { return 1 }
+
+@(no_filesystem)
+frame :: proc() -> int { return load_icon() }
+```
+
+```text
+error: frame forbids filesystem access
+  frame → load_icon → read_file
+  note: read_file declares filesystem access
+```
+
+For an opaque call, report `cannot prove that frame avoids filesystem access` at that call instead.
+A helper needs no annotation. Combining `filesystem` and `no_filesystem` on one declaration is an error.
+Do not parse these notes as enforced contracts until the checker can verify them.
+
+**Earlier alternative, deferred.** `@(effects = {.Memory, .Graphics})` on `render_frame` was a closed allowlist.
+Adding a new effect then changes the meaning of every old list. Try the single negative contract first.
+
 ## 2. Property queries
 
 **Decision: explain one existing effect first.** A developer needs the reason a call blocks, not a list of all inferred flags.
@@ -59,6 +99,23 @@ A known path remains useful even if another branch is unresolved. A negative ans
 
 **Deciding case.** Give two paths equal length and reverse worker order. Require identical paths with one and sixteen threads.
 Hide the only callee behind skipped generation. Expect unknown. Compare editor and command only under matching policies.
+
+### Command and hover
+
+**Target.** Use the root, qualified procedure and property in that order. `app` names the source root here.
+Use the unmodified example from section 1. Adding `@(nonblocking)` to `frame` instead makes this a contract violation.
+
+```text
+$ formula explain app app.frame blocking
+app.frame: blocking (inferred)
+  frame → load_icon → read_file
+  read_file: blocking (declared)
+```
+
+Hover on `frame` shows `blocking · via load_icon → read_file`. The evidence links point to the two calls and the declaration.
+For skipped generation, show `blocking: unknown (generated body unavailable)`. For complete negative evidence, show `blocking: absent`.
+A known path with incomplete coverage still proves presence. Do not silently choose among overloads. List candidates if the name is ambiguous.
+No new source syntax or LPF transport is required for the first hover.
 
 ## 3. Integer and slice contracts
 
@@ -81,6 +138,55 @@ Feed the fact to the existing bounds pass in `src/ir/opt_loops.fm`. Do not clone
 **Deciding case.** For a non-inlined decoder, keep one entry guard and remove repeated checks for indices 0 through 15 in release.
 Exercise lengths 15 and 16 through direct and indirect calls. After replacing the slice, retain the check for index 15.
 
+### Source and expected lowering
+
+**Current Formula.** This is the first experiment. The branch must still return `false` for three bytes.
+The input `01 02 03 04` must give `0x04030201, true`. Inspect the four index operations before inlining and after phase C.
+
+```formula
+decode_word :: proc(data: []u8) -> (u32, bool) {
+	if len(data) < 4 do return 0, false
+	return u32(data[0]) | (u32(data[1]) << 8) | (u32(data[2]) << 16) | (u32(data[3]) << 24), true
+}
+```
+
+**Target, only if the existing guard cannot carry the fact across a call.** Place `requires` after the results and before the body.
+The parameter names are in scope. `16` is a nonnegative integer constant. Evaluate this predicate once at entry.
+
+```formula
+decode_header :: proc(data: []u8) -> Header
+	requires len(data) >= 16
+{
+	return Header {
+		version = read(data[0:], u32le),
+		flags   = read(data[4:], u32le),
+		size    = read(data[8:], u64le),
+	}
+}
+```
+
+Here `Header` has two `u32le` fields and one `u64le` field. On a direct or indirect call with a short slice,
+the proposed failure is `decode_header requires len(data) >= 16; got 15`. A fallible parser still checks first.
+A literal short call in ordinary code must not become a release-only compilation error.
+
+**Earlier alternatives, deferred.** Preserve these sketches as questions about the language, not syntax for the first experiment:
+
+```formula
+Port :: distinct u16 where value > 0
+Percentage :: distinct int where 0 <= value <= 100
+Positive :: distinct int where value > 0
+
+pixel :: proc(image: Image, x, y: int) -> Color
+	requires 0 <= x < image.width
+	requires 0 <= y < image.height
+{
+	return image.pixels[y * image.width + x]
+}
+```
+
+`set_opacity(120)` for a `Percentage` parameter was the intended rejection. Conversion and assignment rules remain open.
+The `pixel` sketch needs chained comparisons, a storage invariant and overflow proofs. Neither axis bound alone proves the final index.
+
 ## 4. Static service substitution
 
 **Decision: try ordinary parameters before adding language support.** A retry loop must stop exactly at its deadline.
@@ -99,6 +205,55 @@ If callbacks must escape, pass an explicit provider with a lifetime that covers 
 **Deciding case.** Script ticks just before, at and after the deadline. The last tick must remain unread.
 Compare results against the runtime provider. Inspect reachability and machine code for the test root alone.
 Measure specialization count, text size and build time. If an ordinary value solves the case, stop there.
+
+### Source and observable calls
+
+**Current Formula.** The state belongs to the caller. Bind the reader with `#bake_arguments`, not a new provider keyword.
+
+```formula
+Clock :: struct {
+	ticks: [3]int,
+	next:  int,
+}
+
+scripted_now :: proc(clock: ^Clock) -> int {
+	assert(clock.next < len(clock.ticks))
+	tick := clock.ticks[clock.next]
+	clock.next += 1
+	return tick
+}
+
+expired :: proc(clock: ^Clock, now: proc(^Clock) -> int, deadline: int) -> bool {
+	return now(clock) >= deadline
+}
+
+scripted_expired :: #bake_arguments(expired, now = scripted_now)
+
+check_clock :: proc() {
+	clock := Clock {ticks = {9, 10, 11}}
+	assert(!scripted_expired(&clock, 10))
+	assert(scripted_expired(&clock, 10))
+	assert(clock.next == 2)
+}
+```
+
+The first call returns `false`, the second `true`. A third read is a failure of this example even though the array permits it.
+The bound procedure takes `(^Clock, int)` and returns `bool`. Check the read order as well as the results. Inspect release code separately for an indirect call.
+
+**Earlier alternative, deferred.** The proposed block-local substitution looked like this:
+
+```formula
+@(test)
+save_note_test :: proc(t: ^testing.T) {
+	provide filesystem = Memory_Filesystem
+	provide clock = Fixed_Clock
+	save_note("note.txt", "Hello") or { assert(false); return }
+	assert(filesystem.exists("note.txt"))
+}
+```
+
+This was a sketch for replacing both services in transitive calls. `provide` is not part of the selected experiment.
+The clock example does not solve filesystem substitution. Revisit scoped syntax only with a caller that needs it and a rule for escaping callbacks.
 
 ## 5. Reuse of test results
 
@@ -120,6 +275,24 @@ A hit can save execution only. Compare the cost of producing the key with the ti
 Change a loaded fixture without touching source. Require a miss. Run the same suite with reuse disabled as the reference.
 Keep compiler qualification and determinism checks independent of reuse.
 
+### Command and accounting
+
+**Target, report only.** Use ordinary `@(test)` procedures. The unit displayed is the runner image, not the procedure.
+For this example, `arithmetic.fm` contains one closed integer test. `counter.fm` contains two tests sharing a global counter.
+
+```text
+$ formula test tests --explain-reuse
+arithmetic.fm: candidate (closed integer image)
+counter.fm: ineligible (shared mutable state: counter)
+3 tests passed · 3 executed · 0 reused
+```
+
+`candidate` is a measurement opportunity, never permission to skip. Unknown runner behavior gives `ineligible (runner not classified)`.
+The flag must not read or publish saved results. Preserve the normal exit status on a failing test.
+
+**Deferred output.** A future verified hit for the first image gives `3 tests passed · 2 executed · 1 reused`.
+The earlier `4,218 tests passed` example was fictional. Do not add a cache flag or a test purity annotation in the report experiment.
+
 ## 6. Arena lifetimes
 
 **Decision: begin with a local diagnostic, not a memory safety guarantee.** A parser keeps a header, marks its arena,
@@ -138,6 +311,35 @@ Keep [resource ownership](resource_contracts.md) distinct: an owner can remain l
 
 **Deciding case.** Keep one view before a mark and one after it. Reset, allocate at the same address and read all three.
 Only the old scratch view fails. Repeat with an outer reset and a copied subslice. Measure tracking cost on parser bodies.
+
+### Source and diagnostic
+
+**Current Formula, proposed diagnostic.** Import `std:memory`. Type-check this negative example without executing it.
+
+```formula
+read_scratch :: proc() -> u8 {
+	storage: [64]u8
+	arena := memory.arena_make(storage[:])
+	header, ok := memory.arena_allocate_bytes(&arena, 8)
+	assert(ok)
+	mark := memory.arena_mark(&arena)
+	scratch, allocated := memory.arena_allocate_bytes(&arena, 8)
+	assert(allocated)
+	view := scratch[1:]
+	memory.arena_reset(&arena, mark)
+	return header[0] + view[0]
+}
+```
+
+```text
+warning: view[0] uses storage released by arena_reset
+  origin: scratch from arena_allocate_bytes
+  borrow: view from scratch[1:]
+  end: arena_reset(&arena, mark)
+```
+
+Replace the return with `return header[0]` for the passing case. A fresh allocation after the reset must not revive `view`.
+Use the existing APIs. No lifetime parameter, ownership transfer or `@(unique)` on the slice is proposed.
 
 ## 7. Error sets
 
@@ -158,6 +360,40 @@ Clients rely on that ceiling, not the current implementation's narrower set.
 **Deciding case.** Map a read error to a configuration error at one call and propagate it unchanged at another.
 Both must appear. Remove the second call and check that the original disappears. Repeat through recursion and an unknown callback.
 
+### Source, query and optional public ceiling
+
+**Current Formula.** Both procedures return the same enum. No inference changes the result type.
+
+```formula
+Config_Error :: enum u8 { None, Denied, Invalid }
+
+read_config :: proc(allowed: bool) -> (int, Config_Error) {
+	if !allowed do return 0, .Denied
+	return 1, .None
+}
+
+load_config :: proc(allowed: bool) -> (int, Config_Error) {
+	value := read_config(allowed) or_return
+	if value == 0 do return 0, .Invalid
+	return value, .None
+}
+```
+
+**Target.** Use the same query as in section 2. Report a conservative summary, not an assertion that each variant has a witness.
+In this example a path-insensitive analysis can include `.Invalid` even though `read_config` returns `1` on success.
+
+```text
+$ formula explain app app.load_config errors
+app.load_config: Config_Error (possible failures)
+  .Denied via read_config → or_return
+  .Invalid via return
+```
+
+**Deferred.** The candidate spelling for an explicit ceiling is `@(fails = {.Denied, .Invalid})` on `load_config`.
+Resolve variants against the last result enum. Do not list `.None`. With `@(fails = {.Invalid})`, the proposed error is
+`load_config can return .Denied through read_config`. This is a contract on results, not a second return channel.
+Do not implement enforcement as part of the query.
+
 ## 8. Semantic diff and impact
 
 **Decision: compare checked roots on demand.** Show a reviewer's evidence for an edit. Do not use the report to skip tests.
@@ -176,6 +412,34 @@ Sort results by stable source keys. Do not persist a graph for future invalidati
 
 **Deciding case.** Delete an overload so an unchanged caller selects another. Report the changed binding using both snapshots.
 Move two identical wrappers at once and refuse a guessed pairing. Measure time and peak memory outside the build.
+
+### Command, comparison and impact
+
+**Target.** Use two explicit root paths, old first. Both roots in this example declare module `app`.
+Use the three procedures from section 1 for the new root. In the old root, replace only the body of `load_icon`:
+
+```diff
+-load_icon :: proc() -> int { return 1 }
++load_icon :: proc() -> int { return read_file() }
+```
+
+The diff example has complete coverage. For the impact example, add an unresolved generated declaration to the new root.
+
+```text
+$ formula diff before/app after/app
+app.load_icon: body changed; blocking added
+app.frame: blocking added via load_icon
+public signatures: unchanged
+
+$ formula impact after/app app.read_file
+direct: app.load_icon
+transitive: app.frame via app.load_icon
+coverage: incomplete (generated body unavailable: app.generated_icons)
+```
+
+`impact` takes one root and a qualified declaration. List direct callers once. Exclude them from the transitive count.
+If `app.generated_icons` is missing on either side of `diff`, show the same coverage warning and qualify the signature summary as partial.
+The earlier `formula diff master` and bare `formula impact` sketches leave checkout selection implicit. Do not infer a Git revision or modify the working tree.
 
 ## Can a proof pay for itself twice?
 
