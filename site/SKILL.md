@@ -140,6 +140,8 @@ EditorConfig and `-W` cannot disable mandatory errors.
 ### Configure analysis rules
 
 Run `formula check --list-rules` to see the IDs, names and defaults.
+With `--format json`, read one `rule` or `error_entry` event per catalog entry.
+An invalid option gives a `command_error` event and exit code 2.
 In a matching `.editorconfig` section, set `formula_diagnostic.<ID>.severity`:
 
 | Value | Compiler and editor behavior |
@@ -219,6 +221,8 @@ Groups override EditorConfig. Individual switches override groups. The last choi
 | A3010 | `prefer-do` | none |
 | A3011 | `prefer-range-loop` | none |
 | A3012 | `prefer-element-loop` | none |
+| A3013 | `prefer-conditional-initializer` | none |
+| A3014 | `prefer-block-initializer` | none |
 
 `formula check` reports suggestions without editing files.
 For tools, `formula --format json check src` includes `rule_id`, byte `offset`, `place.length` and, for fixes, `help[].replace`.
@@ -818,7 +822,7 @@ A result exposes `declarations`, `inputs`, `modifications`, `procedures`, `forei
 - **Explicit conversions**: no implicit narrowing or mixed-sign conversions. Use `int(x)`, `u32(x)`, `f64(x)`, or `transmute(T)x`.
 - **Zero-initialization**: uninitialized variables `x: T` start at all-zero bytes.
 - **Read-only `context`**: never assign `context.field = v`; open a `push_context(field = v) { ... }` block.
-- **Explicit errors**: procedures return `(value, ok)` or `(value, err)` and propagate with `or_return`. There are no exceptions.
+- **Explicit errors**: return `(value, ok)` or `(value, err)` and propagate with `or_return`. Mark the error enum with `@(error)` and give success a named zero. Use `_` to discard an error explicitly.
 - **Memory**: no hidden GC or implicit heap allocations. Use stack buffers, slices, `Allocator = context.allocator`, or explicit arenas (`std:memory` `Growing_Arena` and fixed `Arena`).
 - **Bounds checks**: array and slice indexing traps on out-of-bounds access unless wrapped in `#no_bounds_check`.
 - **Naming**: use complete English words in Formula procedures, parameters, fields, and locals (`descriptor`, `buffer`, `timestamp`, `memory`) instead of terse abbreviations (`fd`, `buf`, `ts`, `mem`); keep foreign ABI names only in platform binding modules.

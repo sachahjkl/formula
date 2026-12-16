@@ -39,10 +39,10 @@ The first review attacks the initial design. The second attacks its replacement.
    Adding an entry guard changes observable behavior on short input. Never infer a new precondition from the first access.
    Compare traces on short input. If existing guards suffice, reject new syntax for this use case.
 4. **Services — challenge the local example.** Binding a reader to one procedure does not exercise transitive replacement.
-   Test `run_application → save_draft → save_note` with both host services replaced. See [scoped substitution](program_properties.md#4-scoped-service-substitution).
+   Test `run_application → save_draft → save_note` with both host services replaced. See [scoped substitution](program_properties.md#4-scoped-static-replacement).
    A saved callback can outlive the borrowed clock. Reject its escape. Test nested bindings, early return and deferred cleanup.
    Compare two states of one provider and an unrelated binding. Neither must duplicate a clock-only body.
-   Keep the scripted deadline test for read order. It cannot decide whether to adopt `provide`.
+   Keep the scripted deadline test for read order. It cannot evaluate transitive replacement.
 5. **Test reuse — no hits yet.** The same arithmetic test can observe a different rounding mode or target instruction set.
    Start with integer-only operations and a controlled runner. Include the harness, not only the test body, in the proof.
    If a closed image is cheaper to run than to certify, abandon this cache. Never use an impact report as a substitute.
@@ -59,7 +59,7 @@ The first review attacks the initial design. The second attacks its replacement.
 ## Follow-up review of transitive service binding
 
 The local clock experiment checked read order only. It gave no evidence for or against substitution through an unchanged caller.
-These cases challenge the revised `provide` design. They are acceptance criteria, not passing compiler tests.
+These cases record the review of the earlier service prototype. The current design uses static procedure replacement.
 
 | Counterexample | Required outcome |
 |---|---|

@@ -336,6 +336,7 @@ infer_const_explicit_type :: proc(p: ^Program, file_index: File_Id, node: u32) -
 	if node == parser.NO_NODE do return TYPE_INVALID
 	f := &p.files[file_index]
 	n := &f.ast.nodes[node]
+	if n.kind == .Expr_Block && f.ast.nodes[n.a].a == parser.NO_NODE do return infer_const_explicit_type(p, file_index, n.b)
 	if n.kind != .Expr_Unary && n.kind != .Expr_Binary && n.kind != .Expr_Ternary do return infer_const_leaf_type(p, file_index, node)
 	if p.constant_depth >= CHECK_RECURSION_DEPTH do return infer_const_chain_type(p, file_index, node)
 	p.constant_depth += 1
@@ -610,6 +611,10 @@ eval_const_string_in :: proc(arena: ^memory.Arena, p: ^Program, file_index: File
 		}
 	}
 	n := f.ast.nodes[node]
+	if n.kind == .Expr_Block {
+		if f.ast.nodes[n.a].a != parser.NO_NODE do return "", false
+		return eval_const_string_in(arena, p, file_index, n.b)
+	}
 	if n.kind == .Expr_String {
 		return lexer.unescape_string(node_tok_text(p, file_index, n.token), memory.arena_allocator(arena))
 	}
@@ -1446,6 +1451,9 @@ eval_const_typed :: proc(p: ^Program, file_index: File_Id, node: u32, want_type:
 			}
 			p.constant_depth -= 1
 		}
+	case .Expr_Block:
+		if f.ast.nodes[n.a].a == parser.NO_NODE do return eval_const_typed(p, file_index, n.b, want_type)
+		return {}
 	case .Expr_Ternary:
 		// The condition takes a boolean (src/md/features/language.md, "A condition takes a boolean").
 		condition := eval_const_typed(p, file_index, n.a, true)
@@ -1707,7 +1715,7 @@ eval_const_int :: proc(p: ^Program, file_index: File_Id, node: u32) -> (value: i
 			return result.value, result.ok
 		}
 	}
-	if n.kind == .Expr_Ternary || n.kind == .Expr_Branch_Hint {
+	if n.kind == .Expr_Block || n.kind == .Expr_Ternary || n.kind == .Expr_Branch_Hint {
 		result := eval_const_typed(p, file_index, node, false)
 		return result.value, result.ok
 	}
@@ -3404,6 +3412,20 @@ check_const_initializer :: proc(p: ^Program, owner: u32, fi: File_Id, node: u32)
 		if current == parser.NO_NODE do continue
 		n := &f.ast.nodes[current]
 		if n.kind == .Expr_Run || n.kind == .Expr_Code do continue
+		if n.kind == .Expr_Block {
+			if f.ast.nodes[n.a].a != parser.NO_NODE {
+				program_error(p, fi, n.token, "a value block with statements in a constant initializer needs `#run`", "E4192")
+				if owner != 0 && owner < p.symbol_count do p.symbols[owner].type_id = TYPE_INVALID
+				break
+			}
+			if n.b == parser.NO_NODE {
+				program_error(p, fi, n.token, "a value block must end with a value expression", "E4191")
+				if owner != 0 && owner < p.symbol_count do p.symbols[owner].type_id = TYPE_INVALID
+				break
+			}
+			walk_push(&stack, n.b)
+			continue
+		}
 		// The default of `#config` is a value, and its first argument names a define, no declaration.
 		if n.kind == .Expr_Directive {
 			if node_tok_text(p, fi, n.token) == "#config" do walk_push(&stack, n.b)
@@ -3539,6 +3561,15 @@ eval_const_float :: proc(p: ^Program, file_index: File_Id, node: u32) -> (value:
 		}
 	}
 	n := f.ast.nodes[node]
+	if n.kind == .Expr_Block {
+		if f.ast.nodes[n.a].a != parser.NO_NODE do return f64(0), false
+		return eval_const_float(p, file_index, n.b)
+	}
+	if n.kind == .Expr_Ternary {
+		condition, condition_ok := const_condition_eval(p, file_index, .If, n.a)
+		if !condition_ok do return f64(0), false
+		return eval_const_float(p, file_index, n.b if condition != 0 else n.c)
+	}
 	if n.kind == .Expr_Run {
 		if int(node) < len(f.node_symbols) && f.node_symbols[node] == UNEVALUATED_RUN_SYMBOL do return f64(0), false
 		if p.parallel_mode {
@@ -4067,6 +4098,18 @@ constant_value_fold :: proc(ev: ^Comptime_Eval, file_index: File_Id, node: u32, 
 	if node == parser.NO_NODE || depth >= parser.EXPRESSION_NEST_LIMIT do return {}, false
 	f := &p.files[file_index]
 	n := f.ast.nodes[node]
+	if n.kind == .Expr_Block {
+		// Folding the last expression alone would discard assignments and cleanup.
+		if f.ast.nodes[n.a].a != parser.NO_NODE {
+			if ev.constant_value do comptime_fail(ev, file_index, n.token, "a value block with statements in a constant initializer needs `#run`", "E4192")
+			return {}, false
+		}
+		if n.b == parser.NO_NODE {
+			if ev.constant_value do comptime_fail(ev, file_index, n.token, "a value block must end with a value expression", "E4191")
+			return {}, false
+		}
+		return constant_value_fold(ev, file_index, n.b, expected, depth + 1)
+	}
 	if p.computed_binding != nil {
 		if bound, found := computed_binding_value(p, file_index, node); found {
 			return constant_wrap_union(ev, file_index, n.token, bound, expected)
@@ -5067,11 +5110,10 @@ const_symbol_evaluate :: proc(p: ^Program, sym_id: u32) -> (value: i64, ok: bool
 		val, cok = lookup_enum_member(p, type_unwrap_distinct(p, explicit_type), node_tok_text(p, fi, vn.token))
 	} else {
 		// The whole constant, with the high half of an untyped integer that does not fit in 64 signed bits.
-		whole: Constant_Int
-		if vn.kind == .Expr_Compound && vn.a == parser.NO_NODE && explicit_kind == .Bit_Set {
-			whole = const_set_literal(p, fi, val_node, explicit_type, {})
+		whole: Constant_Int = if vn.kind == .Expr_Compound && vn.a == parser.NO_NODE && explicit_kind == .Bit_Set {
+			const_set_literal(p, fi, val_node, explicit_type, {})
 		} else {
-			whole = eval_const_typed(p, fi, val_node, false)
+			eval_const_typed(p, fi, val_node, false)
 		}
 		val, cok = whole.value, whole.ok
 		if cok && whole.wide {

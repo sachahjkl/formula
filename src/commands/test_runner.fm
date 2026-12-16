@@ -5,6 +5,7 @@
 // runs it with its output in a file, gives the test programs the compiler in FORMULA_TEST_BIN, and records the run and
 // each file as spans of the trace (src/trace).
 
+#import "std:collections"
 #import "std:devenv/editorconfig"
 #import "std:memory"
 #import "std:os"
@@ -99,10 +100,14 @@ run_single_test_file :: proc(arena: ^memory.Arena, file_path: string, run: ^Test
 
 // Checks and emits the harness before the worker gives its compiler pages back.
 build_test_harness :: proc(arena: ^memory.Arena, file_path, harness_src, output: string, run: ^Test_Run) -> bool {
-	prog2 := checker.program_create(arena) or_return
+	prog2, ok2 := checker.program_create(arena)
+	if !ok2 {
+		test_write(run, file_path)
+		test_write(run, ": failed to initialize compiler tables for test harness\n")
+		return false
+	}
 	defer checker.program_destroy(&prog2)
 	apply_cli_options(&prog2, &run.settings)
-	prog2.color_errors = false
 	// The harness checks and builds what its entry reaches, as a build does: with every body of every imported module
 	// it touched 1.3 GB and spent most of the time of a test file.
 	prog2.demand_driven = true
@@ -113,19 +118,23 @@ build_test_harness :: proc(arena: ^memory.Arena, file_path, harness_src, output:
 	if !checker.load_program(&prog2, file_path, harness_src) || !checker.check_program(&prog2) {
 		test_write(run, file_path)
 		test_write(run, ": the harness does not check\n")
-		test_write(run, checker.program_error_text(&prog2, false))
+		_, _, _ = report_errors(run.streams, &prog2, report_command(arena, &run.settings, file_path))
 		test_write(run, harness_src)
 		return false
 	}
 	entry_sym := checker.lookup_module_symbol(&prog2, 0, "__fm_test_main")
-	if entry_sym == 0 do return false
+	if entry_sym == 0 {
+		test_write(run, file_path)
+		test_write(run, ": failed to locate synthetic test entry\n")
+		return false
+	}
 	prog2.entry_symbol = entry_sym
 
 	if !test_prepare_image(arena, &prog2, run, file_path, harness_src, output) {
 		_ = os.remove(output)
 		test_write(run, file_path)
 		test_write(run, ": the code generation failed\n")
-		test_write(run, checker.program_error_text(&prog2, false))
+		_, _, _ = report_errors(run.streams, &prog2, report_command(arena, &run.settings, file_path))
 		return false
 	}
 	if run.explain_reuse do explain_test_image(run, &prog2)
@@ -184,6 +193,40 @@ Test_Job :: struct {
 	result:   trace.Mode_Result,
 	checks:   int,
 	reasons:  string, // of a known fault, one a line
+	explanation_memory: memory.Growing_Arena,
+	explanations: collections.Array(trace.Explanation),
+}
+
+@(private = "file")
+Test_Job_Trace :: struct {
+	run: ^Test_Run,
+	job: ^Test_Job,
+}
+
+// Keep explanations past the reset of the job arena. Only the main thread sends them to the caller.
+@(private = "file")
+test_job_trace_receive :: proc(data: rawptr, record: ^trace.Record) {
+	job_trace := (^Test_Job_Trace)(data)
+	switch trace.Kind(record.kind) {
+	case .Diagnostic:
+		diagnostic := (^trace.Diagnostic)(record.fields)
+		if diagnostic.severity != .Silent do trace.diagnostic_text(&job_trace.run.output, diagnostic, false)
+	case .Internal_Error:
+		trace.internal_error_text(&job_trace.run.output, (^trace.Internal_Error)(record.fields))
+	case .Explanation:
+		explanation := (^trace.Explanation)(record.fields)^
+		explanations := &job_trace.job.explanations
+		allocator := explanations.allocator
+		procedure, procedure_error := strings.clone(explanation.procedure, allocator)
+		path, path_error := strings.clone(explanation.path, allocator)
+		architecture, architecture_error := strings.clone(explanation.target_arch, allocator)
+		if procedure_error != .None || path_error != .None || architecture_error != .None do return
+		explanation.procedure = procedure
+		explanation.path = path
+		explanation.target_arch = architecture
+		_ = collections.array_append(explanations, explanation)
+	case:
+	}
 }
 
 // One entry of the dispatch order: index into `Test_Pool.jobs` and its estimated cost (heavier first).
@@ -287,6 +330,20 @@ test_worker_entry :: proc "contextless" (raw: rawptr) {
 @(private = "file")
 test_job_run :: proc(arena: ^memory.Arena, run: ^Test_Run, path: string, source: string, job: ^Test_Job, sequence: int) {
 	run.settings.release = job.mode == .Release
+	log := trace.trace_make()
+	job_trace := Test_Job_Trace {.run, .job}
+	kinds := trace.kind_bit(.Diagnostic) | trace.kind_bit(.Internal_Error)
+	caller_trace := run.streams.trace
+	if trace.reads(caller_trace, .Explanation) {
+		kinds |= trace.kind_bit(.Explanation)
+		job.explanation_memory = memory.growing_arena_make(os.page_allocator())
+		job.explanations = collections.array_make(trace.Explanation, allocator = memory.growing_arena_allocator(&job.explanation_memory))
+	}
+	_ = trace.add_sink(&log, {.kinds, receive = test_job_trace_receive, data = &job_trace})
+	run.streams.trace = &log
+	run.settings.explanation_trace = &log
+	defer run.streams.trace = caller_trace
+	defer run.settings.explanation_trace = nil
 	strings.clear(&run.output)
 	strings.clear(&run.reasons)
 	run.checks        = 0
@@ -344,8 +401,7 @@ command_test :: proc(arena: ^memory.Arena, named_path: string, run: ^Test_Run) -
 	run.compiler_variable = test_compiler_variable(arena)
 	if run.cache == .Always || run.cache == .Verify {
 		if !test_cache_start(arena, run) && run.cache == .Verify {
-			write_error_prefix(streams)
-			checker.sys_write_fd(STDERR_FD, "--cache verify needs a cache folder and compiler identity\n")
+			command_error(streams, {problem = .Operation, detail = "--cache verify needs a cache folder and compiler identity"})
 			return {exit_code = 1}
 		}
 	}
@@ -376,8 +432,7 @@ command_test :: proc(arena: ^memory.Arena, named_path: string, run: ^Test_Run) -
 	} else {
 		fm_names, list_ok := checker.sys_list_fm_files(arena, root_path)
 		if !list_ok || len(fm_names) == 0 {
-			write_error_prefix(streams)
-			checker.sys_write_fd(STDERR_FD, "cannot list test directory or no .fm files found\n")
+			command_error(streams, {problem = .Operation, detail = "cannot list test directory or no .fm files found: ", subject = root_path})
 			result.exit_code = 1
 			return result
 		}
@@ -507,6 +562,15 @@ command_test :: proc(arena: ^memory.Arena, named_path: string, run: ^Test_Run) -
 	}
 
 	for &worker in workers[:spawned] do _ = threads.thread_join(&worker.thread)
+
+	if trace.reads(streams.trace, .Explanation) {
+		for &job in jobs {
+			for &explanation in collections.array_to_slice(&job.explanations) {
+				trace.event(streams.trace, .Explanation, &explanation)
+			}
+			memory.growing_arena_destroy(&job.explanation_memory)
+		}
+	}
 
 	result.files   = len(names)
 	result_of_run := trace.Test_Run_Result {root = root_path, .files}

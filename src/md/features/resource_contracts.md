@@ -28,6 +28,9 @@ unconditional acquisition. An error-only defer does not discharge normal exits.
 A return needs cleanup for all live owners. Fallthrough needs cleanup for the owners that leave the block.
 Check each branch from the same incoming state. Only paths that reach the join contribute to later obligations.
 A release on one path cannot discharge the obligation on another.
+An expression block owns its local obligations. Check the last expression before cleanup and remember
+the origin of temporary text before dropping local bindings. Conditional arms start from the same
+incoming owners. A release in one arm is not a second release in the other.
 
 A direct `@(temporary)` call supplies the origin for temporary text. Track that origin through local bindings.
 Reject it in a literal or field write of a `@(retained)` struct. An unmarked producer promises an independent result.

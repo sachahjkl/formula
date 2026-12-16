@@ -42,13 +42,16 @@ Display :: struct {
 	form:         Form,
 	quiet:        bool, // no line for a success
 	capabilities: style.Capabilities, // of the output of the terminal form, or of JSON
+	output_capabilities: style.Capabilities,
 	theme:        widgets.Theme,
 	// A test gives a writer, which takes every line, and draws the region with `tick`.
 	writer:      io.Writer,
+	output_failed: bool,
 	manual:      bool,
 	lock:        sync.Mutex, // the state below, which the thread of the region reads
 	region:      term.Region,
 	region_live: bool,
+	upgrade: trace.Upgrade,
 	frames:      int, // the diagnostics and the boxes written, for the empty line between two of them
 	build:       trace.Build,
 	measuring:   bool, // the build is a measure, whose table the measure sink draws
@@ -82,7 +85,7 @@ display_make :: proc(form: Form, capabilities: style.Capabilities, quiet: bool) 
 // Makes a display of form that writes every line to writer, with capabilities; the terminal form draws its region only
 // when the test calls `tick`. The JSON form is the recorder of the tests of the compiler.
 display_make_for_writer :: proc(form: Form, capabilities: style.Capabilities, writer: io.Writer) -> Display {
-	return Display {.form, .capabilities, theme = widgets.THEME, .writer, manual = true, line = strings.builder_make(0, os.heap_allocator())}
+	return Display {.form, .capabilities, output_capabilities = capabilities, theme = widgets.THEME, .writer, manual = true, line = strings.builder_make(0, os.heap_allocator())}
 }
 
 // The kinds that each form reads. Only the terminal form draws the counts of a phase while it runs and the lines of the
@@ -91,6 +94,9 @@ display_make_for_writer :: proc(form: Form, capabilities: style.Capabilities, wr
 display_kinds :: proc(form: Form) -> u64 {
 	kinds := trace.kind_bit(.Build) | trace.kind_bit(.Phase) | trace.kind_bit(.Diagnostic) | trace.kind_bit(.Internal_Error)
 	kinds |= trace.kind_bit(.Test_Run) | trace.kind_bit(.Test_File) | trace.kind_bit(.Reduction)
+	kinds |= trace.kind_bit(.Command_Error) | trace.kind_bit(.Rule) | trace.kind_bit(.Error_Entry) | trace.kind_bit(.Artifact)
+	kinds |= trace.kind_bit(.Explanation) | trace.kind_bit(.Command_Result)
+	kinds |= trace.kind_bit(.Upgrade) | trace.kind_bit(.Lookup)
 	if form == .Terminal do kinds |= trace.kind_bit(.Counter) | trace.kind_bit(.Lines) | trace.kind_bit(.Reduction_Try)
 	if form == .Json do kinds |= trace.kind_bit(.Procedure_Cache)
 	return kinds
@@ -105,6 +111,10 @@ display_sink :: proc(display: ^Display) -> trace.Sink {
 @(private)
 display_receive :: proc(data: rawptr, record: ^trace.Record) {
 	display := (^Display)(data)
+	if trace.Kind(record.kind) == .Artifact {
+		output_emit(display, (^trace.Artifact)(record.fields).text)
+		return
+	}
 	if trace.Kind(record.kind) == .Diagnostic && (^trace.Diagnostic)(record.fields).severity == .Silent do return
 	if display.form == .Json {
 		if trace.Kind(record.kind) == .Test_Run && record.phase == .Begin do tests_files_make(display, (^trace.Test_Run)(record.fields)^)
@@ -119,6 +129,20 @@ display_receive :: proc(data: rawptr, record: ^trace.Record) {
 	begins := record.phase == .Begin
 	ends   := record.phase == .End
 	switch trace.Kind(record.kind) {
+	case .Command_Error:
+		command_error_write(display, (^trace.Command_Error)(record.fields)^)
+	case .Explanation:
+		explanation_write(display, (^trace.Explanation)(record.fields))
+	case .Upgrade:
+		upgrade_write(display, (^trace.Upgrade)(record.fields))
+	case .Lookup:
+		lookup_write(display, (^trace.Lookup)(record.fields))
+	case .Command_Result:
+		if !display.quiet do command_result_write(display, (^trace.Command_Result)(record.fields)^)
+	case .Rule:
+		rule_write(display, (^trace.Rule)(record.fields)^)
+	case .Error_Entry:
+		error_entry_write(display, (^trace.Error_Entry)(record.fields)^)
 	case .Build:
 		if begins do build_start(display, (^trace.Build)(record.fields)^)
 		if ends do build_end(display, (^trace.Build_Result)(record.fields)^, i64(record.duration))
@@ -144,7 +168,7 @@ display_receive :: proc(data: rawptr, record: ^trace.Record) {
 		if ends do reduction_end(display, (^trace.Reduction_Result)(record.fields)^, i64(record.duration))
 	case .Reduction_Try:
 		reduction_progress(display, (^trace.Reduction_Try)(record.fields)^)
-	case .Check_Pass, .Procedure, .Procedure_Part, .Procedure_Cache:
+	case .Check_Pass, .Procedure, .Procedure_Part, .Procedure_Cache, .Artifact:
 	}
 }
 
@@ -168,6 +192,7 @@ display_finish :: proc(display: ^Display) {
 Stream :: enum u8 {
 	Output = 0,
 	Error  = 1,
+	Catalog = 2,
 }
 
 // The capabilities of the text of a form: the plain form has no color and no width.
@@ -188,6 +213,10 @@ line_begin :: proc(display: ^Display) -> style.Output {
 line_emit :: proc(display: ^Display, stream: Stream) {
 	text := strings.to_string(&display.line)
 	if len(text) == 0 do return
+	if stream == .Catalog {
+		output_emit(display, text)
+		return
+	}
 	if display.region_live {
 		term.region_print(&display.region, text)
 		return
@@ -204,14 +233,29 @@ line_emit :: proc(display: ^Display, stream: Stream) {
 	}
 }
 
+// Writes requested output outside the live region. A failed write can leave a partial record.
+@(private)
+output_emit :: proc(display: ^Display, text: string) {
+	if display.output_failed || len(text) == 0 do return
+	if io.Stream(display.writer).procedure != nil {
+		_, failure := io.write_string(display.writer, text)
+		display.output_failed = failure != .None
+	} else {
+		display.output_failed = !os.write_standard_output(text)
+	}
+}
+
 // Starts the live region of the terminal form with the procedure that draws it.
 @(private)
 region_begin :: proc(display: ^Display, render: term.Region_Render) {
 	if display.form != .Terminal || display.region_live do return
-	options := term.Region_Options {.render, user_data = rawptr(display), manual = display.manual}
-	if io.Stream(display.writer).procedure != nil {
-		options.writer       = display.writer
-		options.capabilities = display.capabilities
+	options := term.Region_Options {
+		.render,
+		user_data = rawptr(display),
+		manual = display.manual,
+		writer = display.writer,
+		capabilities = display.capabilities,
+		use_provided_capabilities = true,
 	}
 	term.region_start(&display.region, options, os.heap_allocator())
 	display.region_live = true

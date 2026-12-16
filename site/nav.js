@@ -159,7 +159,58 @@
 		window.addEventListener("scroll", onScroll, { passive: true });
 	}
 
-	// Copyable "For agents" prompt on the home page.
+	// Keep the in-page links usable when this script is absent.
+	for (const browser of document.querySelectorAll("[data-example-browser]")) {
+		const tabList = browser.querySelector(".example-tabs");
+		const tabs = Array.from(tabList.querySelectorAll("a"));
+		const panels = tabs.map((tab) => document.getElementById(tab.hash.slice(1)));
+		tabList.setAttribute("role", "tablist");
+
+		const select = (index, focus = false) => {
+			tabs.forEach((tab, current) => {
+				const active = current === index;
+				tab.setAttribute("aria-selected", String(active));
+				tab.tabIndex = active ? 0 : -1;
+				panels[current].hidden = !active;
+			});
+			if (focus) tabs[index].focus();
+		};
+
+		tabs.forEach((tab, index) => {
+			const panel = panels[index];
+			tab.setAttribute("role", "tab");
+			tab.setAttribute("aria-controls", panel.id);
+			panel.setAttribute("role", "tabpanel");
+			panel.setAttribute("aria-labelledby", tab.id);
+			tab.addEventListener("click", (event) => {
+				if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+				event.preventDefault();
+				select(index, true);
+			});
+			tab.addEventListener("keydown", (event) => {
+				if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+				let next = index;
+				switch (event.key) {
+					case "ArrowLeft": next = (index + tabs.length - 1) % tabs.length; break;
+					case "ArrowRight": next = (index + 1) % tabs.length; break;
+					case "Home": next = 0; break;
+					case "End": next = tabs.length - 1; break;
+					case " ": break;
+					default: return;
+				}
+				event.preventDefault();
+				select(next, true);
+			});
+		});
+
+		const selectedHash = () => tabs.findIndex((tab) => tab.hash === location.hash);
+		select(Math.max(0, selectedHash()));
+		window.addEventListener("hashchange", () => {
+			const index = selectedHash();
+			if (index >= 0) select(index);
+		});
+	}
+
 	const copyText = async (text) => {
 		if (navigator.clipboard && navigator.clipboard.writeText) {
 			try {
@@ -169,34 +220,43 @@
 				// Fall through to execCommand fallback.
 			}
 		}
+		const active = document.activeElement;
+		const area = document.createElement("textarea");
 		try {
-			const area = document.createElement("textarea");
 			area.value = text;
 			area.setAttribute("readonly", "");
 			area.style.position = "fixed";
 			area.style.left = "-9999px";
 			document.body.append(area);
 			area.select();
-			const ok = document.execCommand("copy");
-			area.remove();
-			return ok;
+			return document.execCommand("copy");
 		} catch (_) {
 			return false;
+		} finally {
+			area.remove();
+			active?.focus({ preventScroll: true });
 		}
 	};
 
-	for (const btn of document.querySelectorAll(".agent-copy[data-copy-target]")) {
+	for (const btn of document.querySelectorAll("[data-copy-target]")) {
 		const label = btn.querySelector(".agent-copy-label");
+		const status = btn.parentElement.querySelector("[role='status']");
 		const original = label ? label.textContent : btn.textContent;
+		const isExample = btn.classList.contains("example-copy");
+		btn.hidden = false;
 		let resetTimer = 0;
 		btn.addEventListener("click", async () => {
 			const target = document.getElementById(btn.dataset.copyTarget);
 			if (!target) return;
-			const ok = await copyText(target.textContent.trim());
-			if (!ok) return;
-			if (label) label.textContent = "Copied";
-			else btn.textContent = "Copied";
-			btn.dataset.copied = "true";
+			if (status) status.textContent = "";
+			const ok = await copyText(isExample ? target.textContent : target.textContent.trim());
+			if (status) status.textContent = ok ? "Code copied." : "Copy failed. Download the file instead.";
+			if (!ok && !status) return;
+			const feedback = ok ? "Copied" : "Copy failed";
+			if (label) label.textContent = feedback;
+			else btn.textContent = feedback;
+			if (ok) btn.dataset.copied = "true";
+			else delete btn.dataset.copied;
 			if (resetTimer) clearTimeout(resetTimer);
 			resetTimer = setTimeout(() => {
 				if (label) label.textContent = original;
