@@ -71,6 +71,7 @@ The primary compiler in `src/` is written in pure Formula, targets x86-64 (Linux
 - [features/field_metadata.md](features/field_metadata.md): field locations and typed notes during a compile
 - [features/metaprogramming.md](features/metaprogramming.md): `#run`, `#insert`, the build program, its messages, the waves, the place of generated code, the modification mode, determinism and the interpreter
 - [features/visualiser.md](features/visualiser.md): the graphical compilation visualiser driven by `message_next`, `std:media/canvas`, pure-Formula X11 and Win32 hosts, slow mode, and headless verification
+- [features/build_view.md](features/build_view.md): the interactive self-build and its workspace results
 - [features/render.md](features/render.md): caller-owned offscreen frames, software blending and BGRA8 output
 - [features/render_tiles.md](features/render_tiles.md): parallel software replay and tile ownership
 - [features/ui.md](features/ui.md): immediate controls, focus, editing and CPU drawing for small tools

@@ -107,7 +107,7 @@ Run `formula vendor check` to verify the local copies against `lexicon.lex` and 
 ## What the compiler does
 
 - **Memory.** Pass an allocator to a procedure or set it in the implicit context. Use slices to borrow contiguous data.
-- **Compile-time execution.** Use `#run` to compute values and `#insert` to generate source. A [build program](tools/formulatool/build.fm) can compile another module.
+- **Compile-time execution.** Use `#run` to compute values and `#insert` to generate source. A [build program](tools/formulatool/build.fm) can compile another module and inspect its [build result](https://formula.modus.systems/ref/base/compiler/).
 - **Code generation.** The [checker](src/checker/) and [SSA optimizer](src/ir/) feed the [backends](src/backend/). The compiler emits Linux ELF, Windows PE, Modus modules and freestanding WebAssembly. See [target support](src/md/infrastructure/backends.md).
 - **Reproducibility.** The test suite compares compiler output across worker counts. The bootstrap checks that two successive builds of the compiler produce identical bytes in each mode.
 
@@ -136,6 +136,16 @@ To measure the cost of loading many files, run these commands after building fro
 The tool generates the sources before timing starts. Add `--scaling` to `--many-files` to compare worker counts.
 
 ## Building from Source
+
+To inspect a self-build, run this command from the repository root with the current compiler:
+
+```sh
+./build/formula run build.fm --define GUI=true
+```
+
+Select **Start** or press **Ctrl+R**. The window shows the time spent loading, checking and generating code for `src/driver`.
+Inspect the declarations, diagnostics, procedures, inputs, imports, modifications and output in their tabs.
+For headless captures, add `--define HEADLESS=true`. The images go to `build/build-view*.png`.
 
 Build the self-hosted compiler directly with Nix:
 

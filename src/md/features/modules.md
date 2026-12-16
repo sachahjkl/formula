@@ -57,7 +57,7 @@ One mechanism: the pin of modus. A project names each source module that it does
   - `--pins <pins.lex>` activates pin verification for `build`, `check`, `run`, `test`, `code`, `ir`, `docs`, and `measure`. Before compiling any module imported from an external collection (`--collection` or `#collection`, excluding built-in `base`, `std`, and `tests`), the loader verifies that the collection name exists in `pins.lex` and that the canonical tree hash of the collection folder equals `pin.tree`. A missing pin or hash mismatch stops the build with a diagnostic naming the collection, folder path, expected hash, and actual hash.
   - `formula pins hash <folder>` prints the canonical `blake3:<64 hex>` tree hash of `<folder>`.
   - `formula pins check <pins.lex> [--collection <name>=<folder> ...]` validates that `<pins.lex>` is in byte-for-byte canonical Modus form and verifies every mapped collection folder against its pin.
-  - `base:compiler` exposes `workspace_set_pins(w, path)` and `workspace_add_collection(w, name, folder)` (called before `workspace_begin` or `workspace_compile`), and child workspaces inherit `--pins` from the parent compiler.
+  - A build program gives each workspace its import mappings in `Workspace_Options.collections`. Child workspaces inherit the collections of the parent compiler.
   - When `--cache` is active alongside `--pins`, the cache manifest records `pins.lex` and every verified collection tree hash and re-verifies them before accepting a warm hit, so tampering with any file in a pinned tree never returns a stale cached artifact.
 - **The build reads no network.** An update is a new pin, and the copy when there is one: the diff shows each changed line to a reader.
 

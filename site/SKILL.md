@@ -694,7 +694,7 @@ Use `typeid_of(fn)` for the type of a procedure. `typeid_of(expression)` reads t
 - Type metadata: `compiler.type_name(T)`, `compiler.type_note_count(T)`, `compiler.type_has_note(T, Note_Type)`, `compiler.type_note(T, Note_Type) -> (Note_Type, bool)`, `compiler.type_source_span(T) -> (file, start, end)`.
 - Struct fields and procedure parameters: `fields := type_info(T).fields`, `field := fields[i]`, `field.name`, `field.type`, `type_info(field.type).name`, `field.location`, `field.notes`, `value, found := field_note(field, Note_Type)`.
 - Enum variants: `compiler.enum_variant_count(E)`, `compiler.enum_variant_name(E, i)`, `compiler.enum_variant_value(E, i)`, `compiler.enum_variant_note_count(E, i)`, `compiler.enum_variant_has_note(E, i, Note_Type)`, `compiler.enum_variant_note(E, i, Note_Type) -> (Note_Type, bool)`.
-- Workspace declarations: `compiler.declaration_note_count(w, i)`, `compiler.declaration_source_span(w, i) -> (file, start, end)`.
+- Workspace declarations: use `compiler.declaration_note_count(declaration)` for the note count and `declaration.span` for the file and byte range.
 
 Runtime field descriptors keep note type IDs. Only the interpreter fills `field.location` and `field.note_values`.
 Pass `field.location` to `compiler.error` to report an invalid annotation at its declaration.
@@ -798,16 +798,19 @@ main :: proc() {
 
 Formula builds executables, objects, and OS modules through Formula programs run with `formula build build.fm`:
 
-1. Create a workspace: `w := compiler.workspace_create()`.
-2. Compile directly with `compiler.workspace_compile(w, "program.fm")`, or run an interactive message loop with `compiler.workspace_begin(w, "program.fm")`, `compiler.message_next(w)` (`.Typechecked`, `.Phase`, `.Complete`), and `compiler.code_add(w, text)`.
-3. Emit the target binary with no external assembler or linker:
+1. Create a workspace with `w := compiler.workspace_create()`. Pass `{system = .Freestanding, mode = .Modify, collections = {{name = "x", folder = "y"}}}` to set its options.
+2. Use `result := compiler.workspace_compile(w, "program.fm")` to compile the source. Use `workspace_check` if you only need typechecking. Read `result.ok` and `result.diagnostics` to check the outcome.
+3. To add or edit code during compilation, start with `compiler.workspace_begin(w, "program.fm")`. If it returns `true`, call `compiler.message_next(w)` until `message.kind == .Complete`. Read `message.declaration` on `.Parsed` and `.Typechecked`, and read `message.phase` on `.Phase`. Use `compiler.code_add(w, source)` to add code. On `.Complete`, read `message.result`.
+4. After a successful compile, emit the target binary with no external assembler or linker:
    - **Linux static ELF64**: `elf.write(w, "main", "out")` (`std:binary/elf`).
    - **Linux dynamic ELF64**: `elf.write_dynamic(w, "main", "out", libs, interpreter, rpath)` (`std:binary/elf`, `procedures = nil` auto-discovers referenced foreign symbols).
    - **Linux relocatable ELF64 object (`.o`)**: `elf.write_object(w, "out.o", "main")` (omit `entry` or pass `""` for library mode).
    - **Windows PE32+ executable (`.exe`)**: `pe.write_windows(w, "main", pe.SUBSYSTEM_WINDOWS_CUI, nil, "app.exe")` (`std:binary/pe`, from a build run with `--target windows`): each foreign procedure comes from the DLL that its `#foreign` block names. A last argument `pe.Program_Identity{name = "app", title = "App", version = {1, 0, 0, 0}, icon = images[:]}` writes the icon (PNG images or an `.ico` file), the version strings and the manifest; `pe.resources_layout(identity)` gives the error of a bad icon.
    - **Windows relocatable COFF object (`.obj`)**: `pe.write_object(w, "app.obj", "main")` (or `pe.file_object(w, entry)`; omit `entry` for library mode, linkable with `lld-link` or MSVC `link.exe`; a last argument `identity` adds `.rsrc$01` and `.rsrc$02`).
-   - **UEFI PE32+ application (`.efi`)**: `pe.write(w, "efi_main", bindings, "out.efi")` (`std:binary/pe`).
+   - **UEFI PE32+ application (`.efi`)**: `pe.write(w, "efi_main", bindings, "out.efi")` (`std:binary/pe`). Create the workspace with `{system = .Freestanding}`.
    - **Modus `.module` image**: `module_image.write(w, "entry", "Description.")` (`std:binary/module_image`) and optional host Linux wrapper `elf_wrapper.write(w, file, "out")` (`std:binary/elf_wrapper`).
+
+A result exposes `declarations`, `inputs`, `modifications`, `procedures`, `foreign_imports`, and `output`. Diagnostics include related notes. Use `compiler.has_attribute(declaration, name)` to test an attribute and `compiler.fields(declaration.type)` to inspect fields of a checked type. In `.Modify` mode, pass the current declaration to `compiler.declaration_remove` or `compiler.declaration_replace` on `.Parsed`. Use `compiler.body_replace` on `.Parsed` or `.Typechecked`. If an edit fails, read `compiler.modification_refusal(w)`.
 
 ## Rules and Common Pitfalls
 

@@ -1,0 +1,162 @@
+#module build_view
+
+#import "../build_report"
+#import "std:format"
+#import "std:memory"
+#import "std:os"
+#import "std:sync"
+#import "std:temporal"
+#import "std:threads"
+#import "std:ui/window"
+
+HEADLESS :: #config(HEADLESS, false)
+WIDTH :: 1160
+HEIGHT :: 720
+LARGEST_COUNT :: 16
+
+Request :: enum u32 { Wait, Compile, Close }
+
+Build_Worker :: struct {
+	request:       sync.Futex,
+	completed:     sync.Futex,
+	result:        ^build_report.Report,
+	largest:       [LARGEST_COUNT]Ranked_Procedure,
+	largest_count: int,
+	size_buckets:  [8]int,
+	declaration_kinds: [4]int,
+}
+
+Ranked_Procedure :: struct {
+	index:     int,
+	module:    string,
+	ambiguous: bool,
+}
+
+worker: Build_Worker
+
+rank_procedures :: proc(job: ^Build_Worker) {
+	job.largest_count     = 0
+	job.size_buckets      = {}
+	job.declaration_kinds = {}
+	report := job.result
+	if report == nil do return
+
+	for procedure, index in report.procedures {
+		if procedure.is_foreign || procedure.size <= 0 do continue
+		bucket, threshold := 0, 64
+
+		for bucket + 1 < len(job.size_buckets) && procedure.size >= threshold {
+			bucket    += 1
+			threshold *= 2
+		}
+
+		job.size_buckets[bucket] += 1
+		position := job.largest_count
+
+		for position > 0 && report.procedures[job.largest[position - 1].index].size < procedure.size {
+			if position < len(job.largest) do job.largest[position] = job.largest[position - 1]
+			position -= 1
+		}
+
+		if position >= len(job.largest) do continue
+		job.largest[position] = {.index}
+		job.largest_count     = min(len(job.largest), job.largest_count + 1)
+	}
+
+	for declaration in report.declarations {
+		job.declaration_kinds[int(declaration.kind)] += 1
+		if declaration.kind != .Procedure do continue
+
+		for position in 0..<job.largest_count {
+			row := &job.largest[position]
+			if row.ambiguous || report.procedures[row.index].name != declaration.name do continue
+			if row.module != "" && row.module != declaration.module {
+				row.module    = ""
+				row.ambiguous = true
+			} else {
+				row.module = declaration.module
+			}
+		}
+	}
+}
+
+compile_loop :: proc(data: rawptr) {
+	job := (^Build_Worker)(data)
+	defer if job.result != nil do build_report.destroy(job.result)
+
+	for {
+		switch Request(job.request.load(.Acquire)) {
+		case .Wait:
+			sync.futex_wait(&job.request, u32(Request.Wait))
+		case .Compile:
+			// A rebuild retires the view before handing the result back to its owner.
+			if job.result != nil do build_report.destroy(job.result)
+			job.result = build_report.compile()
+			rank_procedures(job)
+			_, publish := job.request.compare_exchange(u32(Request.Compile), u32(Request.Wait), .Acq_Rel, .Acquire)
+			if !publish do return
+			job.completed.store(1, .Release)
+			sync.futex_signal(&job.completed)
+		case .Close:
+			return
+		}
+	}
+}
+
+request_build :: proc() {
+	dashboard.report  = nil
+	dashboard.failed  = false
+	dashboard.running = true
+	dashboard.started = os.monotonic_nanoseconds()
+	dashboard.tab     = 0
+	reset_navigation()
+	worker.completed.store(0, .Relaxed)
+	worker.request.store(u32(Request.Compile), .Release)
+	sync.futex_signal(&worker.request)
+}
+
+receive_build :: proc() {
+	if !dashboard.running || worker.completed.load(.Acquire) == 0 do return
+	dashboard.running = false
+	dashboard.report  = worker.result
+	dashboard.failed  = dashboard.report == nil
+}
+
+main :: proc() -> int {
+	defer memory.free_string(dashboard.copied, os.heap_allocator())
+	thread := threads.create_and_start_with_data(&worker, compile_loop, name = "formula-build")
+	if thread == nil {
+		format.eprintln("Formula Build: cannot start the build worker.")
+		return 1
+	}
+	defer {
+		worker.request.store(u32(Request.Close), .Release)
+		sync.futex_signal(&worker.request)
+		threads.destroy(thread)
+	}
+	#if HEADLESS {
+		if !start_headless() {
+			format.eprintln("Formula Build: Ctrl+R did not start the build.")
+			return 1
+		}
+		deadline := os.monotonic_nanoseconds() + 180_000_000_000
+
+		for worker.completed.load(.Acquire) == 0 {
+			remaining := deadline - os.monotonic_nanoseconds()
+			if remaining <= 0 {
+				format.eprintln("Formula Build: the build did not finish in 180 seconds.")
+				os.exit(1)
+			}
+			_ = sync.futex_wait_with_timeout(&worker.completed, 0, temporal.Duration(remaining))
+		}
+
+		receive_build()
+		return 0 if capture() && dashboard.report != nil && dashboard.report.ok else 1
+	} else {
+		if !window.run("Formula Build", WIDTH, HEIGHT, draw, refresh_milliseconds = 100) {
+			format.eprintln("Formula Build: cannot open the native window.")
+			return 1
+		}
+		return 0
+	}
+}

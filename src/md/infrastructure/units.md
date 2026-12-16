@@ -44,7 +44,7 @@ The typecheck by units of [compiler_architecture.md](compiler_architecture.md), 
 - **The wake of a round**: a unit is ready when each of its waits is a name that the scope of its file has now, or a unit that is ready, until no unit becomes ready. A ready declaration returns to unresolved, a ready body to not done; then the round resolves the declarations that are unresolved, checks the statements that woke and the new ones, and checks the bodies that are not done, in the order of the first check, on one thread.
 - **What a unit that checks again keeps**: a record keeps its type, because a unit read it while it waited; a procedure literal takes back the procedure that its first check registered (`procedure_register` while `rechecking`), so no copy of a procedure stays. Its entities, constants and the types of its first check stay unused.
 - **The speculation**: a missing name or a read of a waiting declaration fails the speculation of a body, as a diagnostic does; the body then checks on one thread, where it waits. A body whose declaration waits does not speculate.
-- **The test**: `tests/messages_wait.fm` reads `message_checked`: the first round checks 15 units (the module and its prelude), the second 2 (the added `MISSING` and the body that waited on it).
+- **The test**: `tests/messages_wait.fm` reads `message.checked`: the first round checks 15 units (the module and its prelude), the second 2 (the added `MISSING` and the body that waited on it).
 - **With no addition**, the waiting units check again with no waits, so the diagnostics are the ones of a plain compile of the same sources.
 
 ## The state of layer 2 in pure Formula

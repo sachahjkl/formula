@@ -113,7 +113,7 @@ The boot program of modus is an EFI application: a PE32+ file that the firmware 
 
   ```
   build.fm:15:9: error: an EFI application needs a workspace compiled for `Freestanding`, and this one is compiled for `Linux`
-      help: call `compiler.workspace_set_system(workspace, .Freestanding)` before `compiler.workspace_compile`
+      help: call `compiler.workspace_create({system = .Freestanding})` before `compiler.workspace_compile`
   ```
 
   Reason: the firmware has no system calls. A workspace of Linux holds the handler of the system of Linux, which calls `write` of Linux where a check fails ([../features/context.md](../features/context.md), "The handler of the system"), and its other procedures may call the system too.
