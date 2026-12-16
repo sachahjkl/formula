@@ -1,6 +1,7 @@
 # Challenges to the eight proposals
 
-These are design counterexamples, not results from an implementation. Numbers refer to the [proposals](program_properties.md).
+The first two reviews give design counterexamples. The repository trials below record implementation results.
+Numbers refer to the [proposals](program_properties.md).
 The first review attacks the initial design. The second attacks its replacement.
 
 ## First review: where the original guarantee fails
@@ -97,6 +98,43 @@ The [implementation design](../infrastructure/program_properties.md) addresses t
 | Arena and ownership | A valid owner survives a mark reset | Only the invalid suffix view receives the diagnostic |
 | Errors and cleanup | A deferred write changes the last result | No narrow promise or branch removal based on the earlier return |
 | Diff and editor | A generated declaration is absent only under restricted execution | Report the policy gap, not a deletion or a complete negative result |
+
+## Repository trials on the development branch
+
+1. **Blocking.** In Build View, inserting `os.stat` into `receive_build` made `draw` fail with E5416.
+   The Windows check also found an existing wait: signaling a futex acquired a bucket lock.
+   The eight diagnostics described one cause. Native address waits removed the lock from the wake path.
+   At `20a65aca`, annotating `draw` added 35,773 bytes across the same 4,887 text symbols in a release build.
+   Do not remove guards based only on address use. A default argument can invoke a procedure outside the explicit call graph.
+   A contextless callback still has no dynamic scope to check. A zero-timeout poll still inherits the general wait effect.
+2. **Queries.** A positive path is useful only if it names the actual source call.
+   A restricted check of the compiler reached an assertion over the generated Unicode width table.
+   A query that needs a build with execution enabled cannot stand in for the editor result.
+3. **Lengths.** On 71 selected procedures, exact length guards removed 41 of 641 final element checks before consumer edits.
+   The 7z method decoder went from 21 to zero. The ELF reader kept 13 slice checks.
+   Lex now iterates over bytes without disabling bounds checks. Its three remaining checks protect slices, not each byte.
+4. **Services.** Keep the clock on each `std:trace.Trace`. Production chooses a clock per object.
+   A lexical override no longer applies when a stored callback runs. Passing the bound operation as a value now fails with E5608.
+   The full span path also uses default arguments and a sink callback. None of the examined clock substitutions simplified a real test.
+   Do not replace event-driven process tests with a clock override. It cannot deliver a process event.
+5. **Test dependencies.** The first report marked all 2,240 test bodies with both unknown operations and unknown calls.
+   At `c5bc8122`, the debug run of `tests/` counted 896 files, 646 images and 2,245 executed tests.
+   The generated table contained 2,245 roots. The other 250 files had no runtime image.
+   The report found file reads in 86 images and process operations in 106. These are reachable sites, not runtime traces.
+   All 646 images had indirect calls. The depth limit of eight stopped at least one path in 600 images.
+   Keep the dependency report for investigation. It cannot justify skipping an image.
+6. **Arena views.** The fixed-buffer rule missed all three injected faults in copies of real code.
+   Following typed allocations from growing arenas caught a read in `actions.fm` and a write in `common.fm`.
+   It missed a view returned through `read_file_bytes` in `bench_cmd.fm`. A clean run cannot establish lifetime safety.
+7. **Errors.** Twelve unchanged error returns in `std:net/address` became `or_return`.
+   The five affected symbols grew from 6,540 to 7,207 bytes in a release object.
+   Reusing zeroed fields for untouched named results reduced the total to 6,511 bytes.
+   Two procedures still grew by 8 and 5 bytes. This is a size comparison, not an execution-time result.
+   Keep explicit mappings such as invalid IP to invalid CIDR.
+8. **Diff and impact.** Field indices and declaration IDs share storage. Treating them alike invented a reference from
+   `memory.tracking_bad_free` to `os.platform_file_read`. Checking the import and identity left `os.read` as the sole direct caller.
+   On the CPU clock change in `std:os`, removing repeated transitive paths and spurious location changes cut 98,688 lines to nine.
+   Use `impact` for the transitive paths. Fewer lines alone do not prove that all changes were found.
 
 ## Decisions for the owner
 
