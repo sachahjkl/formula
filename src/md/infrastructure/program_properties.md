@@ -6,7 +6,7 @@
   A witness proves presence, not full coverage. Report the limits of the source walk even on early success.
   Keep the call that selects a default and the expression that runs in its place as two source locations.
   Attach the selection to the edge so the extra location cannot change the shortest path.
-  [LPF](../features/lpf.md) adds short positive paths in the current document only. It visits at most 256 body nodes.
+  [LPF](../features/lpf.md) adds bounded positive source paths across the checked imports. It visits at most 256 body nodes.
 - `formula explain root module.name errors` follows a final enum result with a named zero.
   An unresolved return widens the result to all named failures. No inferred result changes the public signature.
 - The phase C proof uses dominating guards on the same SSA operands for element and slice checks.
@@ -144,18 +144,16 @@ This one-edge example uses a direct call, unlike the two-edge source fixture. Co
 A known violation is a successful query. Use exit 0 for an answer including an explicit unknown, 1 for a failed check or unresolved subject,
 and 2 for invalid command arguments. Keep compiler diagnostics on the existing reporter. Never turn a failed check into an absent property.
 
-**LPF.** `src/commands/lpf.fm:lpf_handle_hover` calls `lpf_ensure_checked`, opens a scratch mark, calls `lpf_lookup` and encodes `wire.Hover_Input`.
-Preserve existing local and module lookup. For a procedure, prefer the checked binding at the cursor. Skip ambiguous text-only matches.
-Append a short explanation to `hover.doc` without changing signature, definition target or existing documentation.
-The initial wire payload carries text, not a clickable list of additional targets. Keep full spans in the CLI result.
-If the summary cannot fit, keep the original hover. Do not fail the whole reply.
+**LPF.** Queue the latest hover on the provider. Prepare its snapshot after draining document messages.
+Use the restricted checker without rule callbacks. Include the open Formula buffers in the source overrides.
+The provider owns one checked program at a time. Root, target and execution policy belong to that program.
+Include the synchronized source generation and document revision in its cache identity.
 
-Never start a whole-program traversal in the hover handler. Use existing evidence if available.
-Otherwise return the ordinary hover and schedule bounded work on a worker with an owned snapshot.
-If the provider cannot retain one safely, defer enrichment to the next checked snapshot instead of sharing its arena.
-Key the result by root, source generation including imported overlays, target, settings, execution policy, instance and property.
-Before publication recheck document revision, generation and `lpf_query_is_superseded`. A late answer cannot mutate a new program.
-Test a sibling edit with the same active document revision and cancellation during a rebuild.
+Resolve the exact procedure binding at the cursor. Preserve local and module lookup when no procedure binding exists.
+Append bounded evidence to `hover.doc` with source coordinates. Keep the original hover on output overflow.
+Keep search data in request scratch storage. Copy the answer into the wire payload before resetting that storage.
+Before publication, check the request slot, document revision and overlay revisions again, including while waiting for ring space.
+Test an imported edit with the same active document revision, cancellation and a revision published ahead of its document message.
 
 ## 3. Lengths: establish the proof before moving it earlier
 

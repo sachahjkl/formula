@@ -1,0 +1,159 @@
+#module commands
+
+#import "std:devenv/lpf/transport"
+#import "std:devenv/lpf/wire"
+#import "std:format"
+#import "std:lang/lexer"
+#import "std:memory"
+#import "std:strings"
+#import "../checker"
+
+@(private)
+LPF_HOVER_OVERLAY_LIMIT :: 64
+
+@(private)
+Lpf_Hover_Request :: struct {
+	pending:    bool,
+	header:     wire.Msg_Header,
+	offset:     u32,
+	generation: u64,
+}
+
+@(private)
+Lpf_Hover_Document :: struct {
+	id:       u32,
+	revision: u64,
+}
+
+@(private)
+lpf_hover_current :: proc "contextless" (server: ^Lpf_Server, header: wire.Msg_Header) -> bool {
+	return !lpf_query_is_superseded(server, .Hover, header) && lpf_hover_snapshot_current(server)
+}
+
+@(private)
+lpf_hover_snapshot_current :: proc "contextless" (server: ^Lpf_Server) -> bool {
+	if !server.checked_valid || !server.checked_hover || server.hover_generation != server.source_generation do return false
+
+	for document in server.hover_documents[:server.hover_document_count] {
+		if wire.doc_is_stale(server.ch.ctrl, document.id, document.revision) do return false
+	}
+
+	return true
+}
+
+@(private)
+lpf_hover_overlays :: proc(server: ^Lpf_Server, active: ^transport.Document) -> ([]checker.Source_Override, bool) {
+	TEXT_LIMIT :: 8 * 1024 * 1024
+	server.hover_document_count = 0
+	remaining := TEXT_LIMIT
+	overrides, failure := memory.make_slice(checker.Source_Override, LPF_HOVER_OVERLAY_LIMIT, memory.arena_allocator(server.check_arena))
+	if failure != .None do return nil, false
+	count := 0
+
+	for &document in server.store.docs {
+		if !document.active || document.doc_id == active.doc_id || document.lang != active.lang ||
+		!strings.has_suffix(document.path, ".fm") do continue
+		if server.hover_document_count == LPF_HOVER_OVERLAY_LIMIT do return nil, false
+		server.hover_documents[server.hover_document_count] = {id = document.doc_id, revision = document.rev}
+		server.hover_document_count += 1
+		if !document.complete do return nil, false
+		path := checker.path_normalize(server.check_arena, document.path)
+		if path == server.document_path do return nil, false
+
+		for previous in overrides[:count] {
+			if previous.path == path do return nil, false
+		}
+
+		text := transport.store_text(&document)
+		if path == "" || len(text) > remaining do return nil, false
+		source := lpf_copy_string(server.check_arena, string(text))
+		if len(source) != len(text) do return nil, false
+		overrides[count] = {.path, .source}
+		count += 1
+		remaining -= len(text)
+	}
+
+	return overrides[:count], true
+}
+
+@(private)
+lpf_hover_subject :: proc(server: ^Lpf_Server, offset: u32) -> u32 {
+	program := &server.checked_program
+	view    := checker.semantic_view(program, server.checked_target)
+	count   := checker.semantic_node_count(view)
+	if program.error_count != 0 || program.table_full || count > 4096 do return 0
+	subject := u32(0)
+
+	for index in u32(1)..<count {
+		node := checker.semantic_node(view, index)
+		target, token := u32(0), node.token
+		#partial switch node.kind {
+		case .Decl_Proc:
+			target = checker.semantic_symbol(view, index)
+			if target == 0 || target >= program.symbol_count do continue
+			symbol := &program.symbols[target]
+			if symbol.kind != .Proc || symbol.file_index != server.checked_target || symbol.decl_node != index || symbol.removed do continue
+		case .Expr_Call:
+			callee := checker.semantic_node(view, node.a)
+			if callee.kind != .Expr_Ident && callee.kind != .Expr_Selector do continue
+			token  = callee.token
+			target = property_target(program, view, index)
+		case:
+			continue
+		}
+
+		place := checker.semantic_token(view, token)
+		if offset < place.start || offset >= place.start + place.length do continue
+		if target == 0 || (subject != 0 && target != subject) do return 0
+		subject = target
+	}
+
+	return subject
+}
+
+@(private = "file")
+lpf_write_blocking_step :: proc(builder: ^strings.Builder, program: ^checker.Program, step: Property_Step) -> bool {
+	if step.path == "" || step.start >= step.end || u32(step.file) >= program.file_count do return false
+	file := &program.files[step.file]
+	if step.end > len(file.ast.source) do return false
+	symbol := &program.symbols[step.target]
+	kind   := "Declaration" if step.role == "declared" else "Call"
+	module := program.modules[symbol.module_index].name
+	if len(file.line_offsets) == 0 && step.start > 64 * 1024 {
+		_, failure := format.write_builder(builder, "\n{} {}.{} — {} (byte {})", kind, module, step.name, step.path, step.start)
+		return failure == .None
+	}
+	place := lexer.location_of_lines(file.line_offsets, step.start) if len(file.line_offsets) != 0 else lexer.location_of(file.ast.source, step.start)
+	_, failure := format.write_builder(builder, "\n{} {}.{} — {}:{}:{}", kind, module, step.name, step.path, place.line, place.column)
+	return failure == .None
+}
+
+@(private)
+lpf_blocking_note :: proc(server: ^Lpf_Server, hover: wire.Hover_Input, subject: u32) -> string {
+	if subject == 0 || !server.hover_overlays_valid || hover.symbol_kind != .Function || !hover.has_def do return ""
+	program := &server.checked_program
+	query := Property_Query {.program, hover = true, remaining = 256}
+	if !property_query(&query, subject, false) {
+		return "blocking: unknown (hover search limit)" if query.gap == "hover search limit" else ""
+	}
+	if !query.present do return "blocking: unknown (no known source path)"
+	buffer, allocated := memory.arena_allocate_bytes(server.check_arena, 4096, 1)
+	if !allocated do return ""
+	note  := strings.builder_from_bytes(buffer)
+	calls := query.evidence.count - 1
+	_, failure := strings.builder_write_string(&note, "blocking (declared)" if calls == 0 else "blocking (known source path)")
+	if failure != .None do return ""
+
+	for index in u32(0)..<min(calls, u32(3)) {
+		if !lpf_write_blocking_step(&note, program, query.evidence.items[index]) do return ""
+	}
+
+	if calls > 3 {
+		remaining := calls - 3
+		label := "call" if remaining == 1 else "calls"
+		_, omitted := format.write_builder(&note, "\n… {} more {}", remaining, label)
+		if omitted != .None do return ""
+	}
+	if !lpf_write_blocking_step(&note, program, query.evidence.items[calls]) do return ""
+	return strings.to_string(&note)
+}

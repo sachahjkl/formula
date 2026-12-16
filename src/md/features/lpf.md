@@ -1,8 +1,20 @@
 # LPF bindings
 
-Only add blocking evidence from the current checked snapshot. Bind the exact declaration or call before adding a note.
-Limit the lookup to a small document and a bounded number of syntax nodes. Keep the original card on overflow.
-Do not cache evidence across edits. A missing path does not prove that the procedure cannot block.
+## Blocking evidence
+
+The provider prepares a restricted snapshot before rendering a hover. The hover reads checked bindings only.
+Preparation applies synchronized Formula buffers over matching loader paths. A document mutation or save invalidates the snapshot.
+If the overlay set is ambiguous, incomplete or over its budget, keep the card without evidence.
+The provider owns the snapshot. It discards superseded requests and replies whose document or overlay revisions changed.
+Rendering neither loads source files nor runs project code.
+
+Bind the exact declaration or direct call before adding evidence. Follow resolved calls across checked modules.
+Search at most 256 body nodes. Skip generated code and defaults in hover. A missing path is unknown.
+A known source path can coexist with unchecked or indirect calls. Label a blocking annotation as a declaration.
+Include the path, line and column of each visible call site and of the blocking declaration.
+If computing line coordinates exceeds the display budget, use the byte offset.
+Show at most three calls and say when more exist. Keep the original card if the explanation does not fit.
+The existing wire carries these locations as text. It has no additional definition targets.
 
 Install the language association with the compiler. Editors discover it through LPF without knowing the compiler's name or extensions.
 
