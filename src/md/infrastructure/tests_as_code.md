@@ -156,8 +156,12 @@ Count listed rows from the table and executed tests from the runner summary.
 
 Walk checked bodies in breadth-first order. Count each concrete procedure once per root, including recursive procedures.
 Retain the first incoming call edge to show a shortest witness path. Abbreviate long paths and print a shared witness once per image.
-Bound work by procedure and node counts, rather than call depth. Report each limit that cuts the walk.
-Bound report details per image in bytes. When details reach the limit, keep the listed and executed counts.
+Each fact or gap count records observations in that root's walk, including repeated sites reached through different default omissions.
+Source paths show one witness per category and root. Sharing a witness across roots does not reduce their counts.
+Bound work per graph and per image. Charge local callback proof, default lookup and scalar proof against the traversal budgets.
+Report syntax nodes visited and the total work charged separately. A cut callback proof supplies no local bindings.
+Build detail sections in a fixed byte buffer. If a section does not fit, omit it and all later details.
+Keep the init, table and runner counts. Use a byte offset when a source has no line index.
 Report explicit state access, verified host APIs and foreign, assembly or syscall boundaries as facts.
 An API fact describes a reachable call site, not a call that ran or an input that it consumed.
 Keep gaps separate from facts. Use the checked effect resolver to follow direct calls and proven indirect calls.
@@ -165,6 +169,7 @@ A mutable procedure slot does not prove a call target, even with a known initial
 Resolve arguments and omitted defaults from the checked call signature. A proven target can have a different signature.
 Walk each omitted default in the file that declares it.
 Skip immediate literal defaults in the dependency report.
+Count each remaining default field once per first omission site in each checked body.
 Distinguish referenced globals without a source initializer, literal scalar initializers and direct procedure relocations.
 The absence of a source initializer does not establish the bytes in the image.
 Other initial data remains unclassified. Compile-time inputs and the relocated image are outside this source walk.

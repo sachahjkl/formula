@@ -2,6 +2,7 @@
 
 #import "std:collections"
 #import "std:format"
+#import "std:lang/lexer"
 #import "std:lang/parser"
 #import "std:memory"
 #import "std:strings"
@@ -20,15 +21,15 @@ explain_test_summary :: proc(run: ^Test_Run, tests: int, failed: int, summary: b
 }
 
 REUSE_PROCEDURE_LIMIT :: 512
-REUSE_NODE_LIMIT :: 100_000
-REUSE_IMAGE_NODE_LIMIT :: 1_000_000
+REUSE_WORK_LIMIT :: 100_000
+REUSE_IMAGE_WORK_LIMIT :: 1_000_000
 REUSE_DETAIL_LIMIT :: 16 * 1024
 
 Reuse_Kind :: enum {
 	Global_Read, Global_Write, Global_Address, Reference_Write, Context,
 	Environment_Read, Environment_Write, Clock, File_Read, Process, Exit, Foreign, Assembly, Syscall,
 	Static_Indirect_Call, Default_Value, No_Source_Initializer, Scalar_Data, Procedure_Relocation,
-	Indirect_Call, Implicit_Trap, Data_Initializer, Unavailable_Body, Generated_Code, Procedure_Limit, Node_Limit, Image_Limit, Allocation,
+	Indirect_Call, Implicit_Trap, Data_Initializer, Unavailable_Body, Generated_Code, Procedure_Limit, Work_Limit, Image_Limit, Allocation,
 }
 
 Reuse_Access :: enum { Read, Write, Read_Write, Address }
@@ -75,14 +76,14 @@ Reuse_Witness :: struct {
 Reuse_Walk :: struct {
 	program: ^checker.Program,
 	queue: collections.Stack(Reuse_Procedure),
-	queued: []bool,
+	queued: collections.Map(u32, bool),
 	evidence: [Reuse_Kind]Reuse_Evidence,
 	bodies: int,
 	direct_sites: int,
 	nodes: int,
-	remaining_nodes: ^int,
+	work_remaining: int,
+	image_remaining: int,
 	defaults: collections.Stack(checker.Effect_Node),
-	seen_defaults: collections.Map(checker.Effect_Default, bool),
 	witnesses: collections.Map(Reuse_Witness, bool),
 }
 
@@ -90,6 +91,28 @@ reuse_note :: proc(walk: ^Reuse_Walk, kind: Reuse_Kind, source: Reuse_Source) {
 	evidence := &walk.evidence[kind]
 	if evidence.count == 0 do evidence.source = source
 	evidence.count += 1
+}
+
+reuse_work_limit :: proc(walk: ^Reuse_Walk) -> Reuse_Kind {
+	return .Image_Limit if walk.image_remaining <= REUSE_WORK_LIMIT else .Work_Limit
+}
+
+reuse_reset_graph :: proc(walk: ^Reuse_Walk) {
+	walk.evidence = {}
+	walk.bodies = 0
+	walk.direct_sites = 0
+	walk.nodes = 0
+	walk.work_remaining = min(walk.image_remaining, REUSE_WORK_LIMIT)
+}
+
+reuse_work_used :: proc(walk: ^Reuse_Walk) -> int {
+	return min(walk.image_remaining, REUSE_WORK_LIMIT) - max(0, walk.work_remaining)
+}
+
+reuse_finish_graph :: proc(walk: ^Reuse_Walk) {
+	walk.image_remaining -= reuse_work_used(walk)
+	collections.map_clear(&walk.queued)
+	walk.queue.count = 0
 }
 
 reuse_body :: proc(program: ^checker.Program, symbol: u32) -> (file: checker.File_Id, body: u32) {
@@ -148,14 +171,18 @@ reuse_global :: proc(program: ^checker.Program, file: checker.File_Id, index: u3
 }
 
 reuse_enqueue :: proc(walk: ^Reuse_Walk, symbol: u32, source: Reuse_Source) {
-	if len(walk.queued) == 0 || walk.queued[symbol] do return
+	if _, queued := collections.map_get(&walk.queued, symbol); queued do return
 	if walk.queue.count >= REUSE_PROCEDURE_LIMIT {
 		reuse_note(walk, .Procedure_Limit, source)
-	} else if collections.stack_push(&walk.queue, {symbol, source.procedure, source.file, source.node}) {
-		walk.queued[symbol] = true
-	} else {
-		reuse_note(walk, .Allocation, source)
+		return
 	}
+	if collections.map_set(&walk.queued, symbol, true) != .None {
+		reuse_note(walk, .Allocation, source)
+		return
+	}
+	if collections.stack_push(&walk.queue, {symbol, source.procedure, source.file, source.node}) do return
+	_ = collections.map_remove(&walk.queued, symbol)
+	reuse_note(walk, .Allocation, source)
 }
 
 reuse_follow_call :: proc(walk: ^Reuse_Walk, source: Reuse_Source) {
@@ -218,8 +245,9 @@ reuse_scan :: proc(walk: ^Reuse_Walk, procedure: u32, pending: ^collections.Stac
 	walk.bodies += 1
 	bindings: checker.Effect_Bindings
 	checked_bindings := false
-	defer memory.free(bindings.locals, context.temp_allocator)
-	if walk.seen_defaults.count != 0 do collections.map_clear(&walk.seen_defaults)
+	defer memory.free(bindings.locals, context.allocator)
+	seen_defaults := collections.map_make(checker.Effect_Default, bool, allocator = context.allocator)
+	defer collections.map_destroy(&seen_defaults)
 	pending.count = 0
 	if !reuse_push(walk, pending, {index = body, file = file_index}, place) do return
 
@@ -231,15 +259,10 @@ reuse_scan :: proc(walk: ^Reuse_Walk, procedure: u32, pending: ^collections.Stac
 		place.file = work.file
 		place.node = work.index
 		place.target = 0
-		if walk.nodes >= REUSE_NODE_LIMIT {
-			reuse_note(walk, .Node_Limit, place)
+		if !checker.effect_spend_work(&walk.work_remaining) {
+			reuse_note(walk, reuse_work_limit(walk), place)
 			return
 		}
-		if walk.remaining_nodes^ <= 0 {
-			reuse_note(walk, .Image_Limit, place)
-			return
-		}
-		walk.remaining_nodes^ -= 1
 		walk.nodes += 1
 		if work.siblings && !reuse_push(walk, pending, {index = node.next, access = work.access, siblings = true,
 			type_cases = work.type_cases, file = work.file, default_site = work.default_site}, place) do return
@@ -283,8 +306,12 @@ reuse_scan :: proc(walk: ^Reuse_Walk, procedure: u32, pending: ^collections.Stac
 				resolution := checker.effect_call_target(program, call_place, bindings)
 				if resolution.indirect && resolution.symbol == 0 && !checked_bindings {
 					failure: memory.Allocator_Error
-					bindings, failure = checker.effect_bindings(program, symbol, context.temp_allocator,
-						min(REUSE_NODE_LIMIT, walk.remaining_nodes^))
+					bindings, failure = checker.effect_bindings(program, symbol, context.allocator, &walk.work_remaining)
+					if walk.work_remaining < 0 {
+						reuse_note(walk, .Indirect_Call, place)
+						reuse_note(walk, reuse_work_limit(walk), place)
+						return
+					}
 					if failure != .None do reuse_note(walk, .Allocation, place)
 					checked_bindings = true
 					resolution = checker.effect_call_target(program, call_place, bindings)
@@ -304,8 +331,8 @@ reuse_scan :: proc(walk: ^Reuse_Walk, procedure: u32, pending: ^collections.Stac
 
 				// The call signature supplies defaults even when the target is indirect or unknown.
 				walk.defaults.count = 0
-				if !checker.effect_call_defaults(program, {work.file, work.index, work.default_site}, &walk.defaults, &walk.seen_defaults) {
-					reuse_note(walk, .Allocation, place)
+				if !checker.effect_call_defaults(program, {work.file, work.index, work.default_site}, &walk.defaults, &seen_defaults, &walk.work_remaining) {
+					reuse_note(walk, reuse_work_limit(walk) if walk.work_remaining < 0 else .Allocation, place)
 					return
 				}
 				for remaining := walk.defaults.count; remaining > 0; remaining -= 1 {
@@ -406,7 +433,8 @@ reuse_harness_edge :: proc(program: ^checker.Program, symbol: u32, entry: bool) 
 reuse_write_symbol :: proc(output: ^strings.Builder, program: ^checker.Program, symbol: u32) {
 	declaration := &program.symbols[symbol]
 	checker.append_declaration_scope(program, output, declaration.module_index, declaration.file_index, declaration.is_private_file)
-	_, _ = format.write_builder(output, ".{}", declaration.name)
+	_ = strings.builder_write_byte(output, '.')
+	_, _ = strings.builder_write_string(output, declaration.name)
 }
 
 reuse_write_place :: proc(output: ^strings.Builder, program: ^checker.Program, source_file: checker.File_Id, source_token: u32) {
@@ -418,8 +446,15 @@ reuse_write_place :: proc(output: ^strings.Builder, program: ^checker.Program, s
 		token = origin_token
 	}
 	source := &program.files[file]
-	location := checker.file_location_of(program, file, source.ast.tokens[token].start)
-	_, _ = format.write_builder(output, "{}:{}:{}", source.output_path, location.line, location.column)
+	_, failure := strings.builder_write_string(output, source.output_path)
+	if failure != .None do return
+	offset := source.ast.tokens[token].start
+	if len(source.line_offsets) == 0 {
+		_, _ = format.write_builder(output, ":byte {}", offset)
+		return
+	}
+	location := lexer.location_of_lines(source.line_offsets, int(offset))
+	_, _ = format.write_builder(output, ":{}:{}", location.line, location.column)
 }
 
 reuse_write_declaration :: proc(output: ^strings.Builder, program: ^checker.Program, symbol: u32) {
@@ -435,19 +470,20 @@ reuse_write_evidence :: proc(output: ^strings.Builder, walk: ^Reuse_Walk, first,
 		"environment read", "environment write", "clock", "file read", "process", "exit", "foreign", "assembly", "syscall",
 		"static indirect call", "evaluated default", "no source initializer", "scalar data", "procedure relocation",
 		"indirect call", "implicit trap handler", "unclassified initial data", "unavailable body", "generated code",
-		"procedure limit", "node limit", "image node limit", "allocation",
+		"procedure limit", "graph work limit", "image work limit", "allocation",
 	}
 	_, _ = format.write_builder(output, "    {}:", heading)
 	found := false
 	for index in int(first)..=int(last) {
+		if output.length == len(output.buffer) do return
 		evidence := &walk.evidence[Reuse_Kind(index)]
 		if evidence.count == 0 do continue
 		kind := Reuse_Kind(index)
 		_, _ = format.write_builder(output, "\n      {}", labels[kind])
 		#partial switch kind {
 		case .Procedure_Limit: _, _ = format.write_builder(output, " ({})", REUSE_PROCEDURE_LIMIT)
-		case .Node_Limit: _, _ = format.write_builder(output, " ({})", REUSE_NODE_LIMIT)
-		case .Image_Limit: _, _ = format.write_builder(output, " ({})", REUSE_IMAGE_NODE_LIMIT)
+		case .Work_Limit: _, _ = format.write_builder(output, " ({})", REUSE_WORK_LIMIT)
+		case .Image_Limit: _, _ = format.write_builder(output, " ({})", REUSE_IMAGE_WORK_LIMIT)
 		}
 		_, _ = format.write_builder(output, "={}", evidence.count)
 		found = true
@@ -467,7 +503,8 @@ reuse_write_evidence :: proc(output: ^strings.Builder, walk: ^Reuse_Walk, first,
 			reuse_write_witness(output, walk.program, source.global, source.file, source.node)
 			if kind == .Scalar_Data {
 				node := walk.program.files[source.file].ast.nodes[source.node]
-				_, _ = format.write_builder(output, " = {}", checker.node_tok_text(walk.program, source.file, node.token))
+				_, _ = strings.builder_write_string(output, " = ")
+				_, _ = strings.builder_write_string(output, checker.node_tok_text(walk.program, source.file, node.token))
 			}
 		}
 		if source.target != 0 && source.target != source.global {
@@ -476,7 +513,10 @@ reuse_write_evidence :: proc(output: ^strings.Builder, walk: ^Reuse_Walk, first,
 			if (kind == .Environment_Read || kind == .Environment_Write) && source.node != 0 {
 				nodes := walk.program.files[source.file].ast.nodes
 				key := nodes[nodes[source.node].b]
-				if key.kind == .Expr_String do _, _ = format.write_builder(output, " {}", checker.node_tok_text(walk.program, source.file, key.token))
+				if key.kind == .Expr_String {
+					_ = strings.builder_write_byte(output, ' ')
+					_, _ = strings.builder_write_string(output, checker.node_tok_text(walk.program, source.file, key.token))
+				}
 			}
 		}
 		_ = strings.builder_write_byte(output, ')')
@@ -517,56 +557,55 @@ reuse_write_witness :: proc(output: ^strings.Builder, program: ^checker.Program,
 }
 
 reuse_report_graph :: proc(output: ^strings.Builder, walk: ^Reuse_Walk, pending: ^collections.Stack(Reuse_Node), symbol: u32) {
-	walk.evidence = {}
-	walk.bodies = 0
-	walk.direct_sites = 0
-	walk.nodes = 0
-	if len(walk.queued) == 0 do reuse_note(walk, .Allocation, {})
+	if output.length == len(output.buffer) do return
+	reuse_reset_graph(walk)
+	defer reuse_finish_graph(walk)
 	reuse_enqueue(walk, symbol, {})
 	for index := u32(0); index < walk.queue.count; index += 1 {
 		reuse_scan(walk, index + 1, pending)
-		if walk.evidence[Reuse_Kind.Node_Limit].count != 0 || walk.evidence[Reuse_Kind.Image_Limit].count != 0 do break
+		if walk.work_remaining < 0 do break
 	}
-	_, _ = format.writeln_builder(output, "    graph: bodies={} direct sites={} nodes={}", walk.bodies, walk.direct_sites, walk.nodes)
+	_, _ = format.writeln_builder(output, "    graph: bodies={} direct sites={} nodes={} work={}", walk.bodies, walk.direct_sites, walk.nodes, reuse_work_used(walk))
 	reuse_write_evidence(output, walk, .Global_Read, .Procedure_Relocation, "facts")
 	reuse_write_evidence(output, walk, .Indirect_Call, .Allocation, "coverage gaps")
-	for index in 0..<walk.queue.count do walk.queued[walk.queue.items[index].symbol] = false
-	walk.queue.count = 0
+}
+
+// Keep a sentinel byte so an exact fit is distinguishable from a truncated section.
+reuse_flush_detail :: proc(output, detail: ^strings.Builder) -> bool {
+	if detail.length == len(detail.buffer) do return false
+	_, failure := strings.builder_write_bytes(output, detail.buffer[:detail.length])
+	detail.buffer = detail.buffer[detail.length:]
+	detail.length = 0
+	return failure == .None
 }
 
 // Read the generated table, not a second enumeration of the source declarations.
 explain_test_image :: proc(run: ^Test_Run, program: ^checker.Program) {
 	output := &run.reuse
 	_, _ = format.writeln_builder(output, "{}: dependency report", target_name(&run.settings))
-	detail_limit := output.length + REUSE_DETAIL_LIMIT
+	buffer: [REUSE_DETAIL_LIMIT + 1]u8 = ---
+	detail := strings.builder_from_bytes(buffer)
 	details_omitted := false
-	pending := collections.stack_make([]Reuse_Node {}, context.temp_allocator)
+	pending := collections.stack_make([]Reuse_Node {}, context.allocator)
 	defer collections.stack_release(&pending)
-	queued, failure := memory.make_slice(bool, int(program.symbol_count), context.temp_allocator)
-	defer memory.free(queued, context.temp_allocator)
-	remaining_nodes := REUSE_IMAGE_NODE_LIMIT
-	walk := Reuse_Walk {.program, remaining_nodes = &remaining_nodes}
-	if failure == .None do walk.queued = queued
-	walk.queue = collections.stack_make([]Reuse_Procedure {}, context.temp_allocator)
+	walk := Reuse_Walk {.program, image_remaining = REUSE_IMAGE_WORK_LIMIT}
+	walk.queued = collections.map_make(u32, bool, allocator = context.allocator)
+	defer collections.map_destroy(&walk.queued)
+	walk.queue = collections.stack_make([]Reuse_Procedure {}, context.allocator)
 	defer collections.stack_release(&walk.queue)
-	walk.defaults = collections.stack_make([]checker.Effect_Node {}, context.temp_allocator)
+	walk.defaults = collections.stack_make([]checker.Effect_Node {}, context.allocator)
 	defer collections.stack_release(&walk.defaults)
-	walk.seen_defaults = collections.map_make(checker.Effect_Default, bool, allocator = context.temp_allocator)
-	defer collections.map_destroy(&walk.seen_defaults)
-	walk.witnesses = collections.map_make(Reuse_Witness, bool, allocator = context.temp_allocator)
+	walk.witnesses = collections.map_make(Reuse_Witness, bool, allocator = context.allocator)
 	defer collections.map_destroy(&walk.witnesses)
 	entry := reuse_harness_edge(program, program.entry_symbol, true)
 	_, _ = strings.builder_write_string(output, "  image closure: unproved (native startup, implicit operations and relocated image outside proof)\n")
+	_, _ = strings.builder_write_string(output, "  fact and gap counts: observations in each graph's visited portion; only witnesses are shared\n")
 	if reuse_library_symbol(program, entry.target, "std:testing", "run_tests") {
-		checkpoint := output.length
-		_, _ = strings.builder_write_string(output, "  harness: ")
-		reuse_write_declaration(output, program, entry.target)
-		_, _ = strings.builder_write_string(output, "\n")
-		reuse_report_graph(output, &walk, &pending, entry.target)
-		if output.length > detail_limit {
-			output.length = checkpoint
-			details_omitted = true
-		}
+		_, _ = strings.builder_write_string(&detail, "  harness: ")
+		reuse_write_declaration(&detail, program, entry.target)
+		_, _ = strings.builder_write_string(&detail, "\n")
+		reuse_report_graph(&detail, &walk, &pending, entry.target)
+		details_omitted = !reuse_flush_detail(output, &detail)
 	} else {
 		_, _ = strings.builder_write_string(output, "  harness: runner unresolved\n")
 	}
@@ -577,15 +616,11 @@ explain_test_image :: proc(run: ^Test_Run, program: ^checker.Program) {
 			declaration.removed || declaration.is_polymorphic || declaration.alias_target != 0 do continue
 		init_count += 1
 		if details_omitted do continue
-		checkpoint := output.length
-		_, _ = strings.builder_write_string(output, "  init declaration: ")
-		reuse_write_declaration(output, program, symbol)
-		_, _ = strings.builder_write_string(output, "\n")
-		reuse_report_graph(output, &walk, &pending, symbol)
-		if output.length > detail_limit {
-			output.length = checkpoint
-			details_omitted = true
-		}
+		_, _ = strings.builder_write_string(&detail, "  init declaration: ")
+		reuse_write_declaration(&detail, program, symbol)
+		_, _ = strings.builder_write_string(&detail, "\n")
+		reuse_report_graph(&detail, &walk, &pending, symbol)
+		details_omitted = !reuse_flush_detail(output, &detail)
 	}
 	_, _ = format.writeln_builder(output, "  init declarations: {} (startup order unproved)", init_count)
 	table := checker.lookup_module_symbol(program, 0, "__fm_tests")
@@ -599,7 +634,6 @@ explain_test_image :: proc(run: ^Test_Run, program: ^checker.Program) {
 		for row := nodes[array].b; row != 0; row = nodes[row].next {
 			row_number += 1
 			if details_omitted do continue
-			checkpoint := output.length
 			target := u32(0)
 			for field := nodes[row].b; field != 0; field = nodes[field].next {
 				if nodes[field].kind != .Field_Init || checker.node_tok_text(program, global.file_index, nodes[field].token) != "run" do continue
@@ -612,22 +646,19 @@ explain_test_image :: proc(run: ^Test_Run, program: ^checker.Program) {
 				target = reuse_harness_edge(program, target, false).target
 			}
 			if target == 0 || target >= program.symbol_count || !program.symbols[target].is_test || program.symbols[target].module_index != 0 {
-				_, _ = format.writeln_builder(output, "  listed test row {}: unresolved", row_number)
+				_, _ = format.writeln_builder(&detail, "  listed test row {}: unresolved", row_number)
 			} else {
-				_, _ = format.write_builder(output, "  listed test row {}: ", row_number)
+				_, _ = format.write_builder(&detail, "  listed test row {}: ", row_number)
 				if wrapper != 0 {
-					reuse_write_declaration(output, program, wrapper)
-					_, _ = strings.builder_write_string(output, " -> ")
+					reuse_write_declaration(&detail, program, wrapper)
+					_, _ = strings.builder_write_string(&detail, " -> ")
 				}
-				reuse_write_declaration(output, program, target)
-				_, _ = strings.builder_write_string(output, "\n")
-				reuse_report_graph(output, &walk, &pending, target)
-				reuse_report_scalar(output, &walk, &pending, target, entry.target)
+				reuse_write_declaration(&detail, program, target)
+				_, _ = strings.builder_write_string(&detail, "\n")
+				reuse_report_graph(&detail, &walk, &pending, target)
+				reuse_report_scalar(&detail, &walk, &pending, target, entry.target)
 			}
-			if output.length > detail_limit {
-				output.length = checkpoint
-				details_omitted = true
-			}
+			details_omitted = !reuse_flush_detail(output, &detail)
 		}
 		_, _ = format.writeln_builder(output, "  tests listed: {}", row_number)
 	} else {

@@ -386,7 +386,8 @@ Report `not applicable` for that file. Keep its checks and failures in normal to
    Classify test-body evidence separately from harness evidence. A literal arithmetic test inside an unclassified harness is still ineligible.
 2. Keep the resolved table rows separate from the runner and the dependencies of each test root.
    The rows resolve a dispatch set for the normal runner. They do not prove which tests run or resolve other callbacks.
-   Use traversal budgets, with no depth cutoff. Bound the detail volume separately without losing dispatch and runner counts.
+   Charge auxiliary proof walks to the traversal budgets, with no depth cutoff. Do not retain local bindings from a cut proof.
+   Bound rendering before copying source text. Preserve dispatch and runner counts even when the detail buffer fills.
    Distinguish a procedure relocation from a proven call target and an initializer declaration from startup order.
    For a positive scalar result, accept only checked operations in the proven subset. An expectation boundary proves only its value expressions.
    Continue to report all known dependencies below that boundary. Neither a positive scalar result nor an empty graph establishes image reuse.
