@@ -27,9 +27,12 @@ Threads shows wall time by scheduler slot, not CPU utilization. Slot zero is
 the calling thread. Partition its phase scopes at check passes, image finalization,
 jobs and joins. A more specific interval replaces its parent for that time.
 Keep the original procedure spans for cost and coverage. A join measures the
-call, including cleanup, not time asleep. Once a worker returns, its slot has
-no task until the join barrier ends. The OS thread can already have exited.
-Do not extend this observation to the next wave. Leave other gaps unobserved.
+call, including cleanup, not time asleep. From callback return to that slot's
+join completion, the slot has no task. The OS thread can already have exited.
+Between a successful join and the next spawn request the slot has no worker.
+Include the leading and trailing absence of each slot used by the build.
+These are scheduler slots, not a census of auxiliary threads. Keep startup
+and gaps inside generation unobserved unless a more precise record exists.
 Only the caller publishes trace records, after joining the worker that wrote them.
 
 Use recorded edges to explain direct calls and reachability. Keep address
