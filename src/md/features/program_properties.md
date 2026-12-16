@@ -191,6 +191,7 @@ The `pixel` sketch needs chained comparisons, a storage invariant and overflow p
 ## 4. Scoped static replacement
 
 A `replace` statement selects the implementation of a statically resolved call for the rest of its block and its transitive callees. It works in any runtime procedure.
+In a block expression, the selection also applies to the final expression.
 
 ```formula
 replace os.now = fake_now(&clock)
@@ -206,6 +207,7 @@ An inner block can shadow any target. A duplicate target in the same block is an
 A direct call to the original procedure from its replacement reaches the original body. The original and its callees keep the other replacements, including the other group members. Ordinary recursive helpers retain their normal behavior. An indirect call or procedure value must not lose a replacement that can affect it.
 
 Select calls before checking transitive effects. A replacement that calls the real operation carries its effects. The compiler specializes bodies and passes state as ordinary arguments. It adds no runtime lookup, allocation or public ABI parameter.
+
 ### Local comparison: binding a procedure argument
 
 **Current Formula.** This example verifies read order for one explicit argument. It cannot replace `clock.now()` inside `save_note`.
