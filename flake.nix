@@ -105,7 +105,7 @@
       # have shells of their own (below). util-linux gives taskset and setarch,
       # which the bench of matmul in self_tool runs.
       # wabt validates and runs the modules of the WASM target (tests/wasm_*.fm).
-      packages = preCommitCheck.enabledPackages ++ [pkgs.raylib pkgs.util-linux pkgs.wabt];
+      packages = preCommitCheck.enabledPackages ++ [pkgs.raylib pkgs.util-linux pkgs.wabt pkgs.gitMinimal];
       # The native Formula source of modus for integration tests and examples.
       MODUS_SOURCE = pkgs.applyPatches {
         name = "modus-formula-errors";
@@ -161,7 +161,8 @@
       # Raylib, and docs/site suite. `pkgs.raylib` and `pkgs.stdenv.cc` are
       # included only for the Raylib and `--emit obj` C-linking integration tests;
       # `pkgs.util-linux` gives setarch to the bench of matmul in self_tool.
-      project = pkgs.runCommand "formula-project" {nativeBuildInputs = [pkgs.raylib pkgs.stdenv.cc pkgs.util-linux pkgs.wabt];} ''
+      # The init and vendor tests create local Git worktrees.
+      project = pkgs.runCommand "formula-project" {nativeBuildInputs = [pkgs.raylib pkgs.stdenv.cc pkgs.util-linux pkgs.wabt pkgs.gitMinimal];} ''
         export HOME=$TMPDIR
         export MODUS_SOURCE=${shellArguments.MODUS_SOURCE}
         export FORMULA_LINUX_INTERPRETER=${linuxInterpreter}
