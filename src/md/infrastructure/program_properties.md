@@ -415,7 +415,9 @@ That is not a proof of one arena region. Do not overload `Resource_Local.tempora
 Use module and declaration identity plus verified argument and result positions. Resolve aliases; ignore unrelated procedures with the same name.
 Recognize fixed and growing arena operations. Treat the checked `std:os.read_entire_file` declaration as an allocator-backed source.
 Its success result can be empty, so a plain return of that view does not prove a stale storage escape.
-An empty path cannot succeed. Carry a proven empty path through local copies and direct arguments.
+An empty path fails before it touches the allocator. Carry a proven empty path through local copies, including those before the first arena operation.
+Bind positional and named arguments to the file reader's path and allocator slots.
+Keep existing region facts after a certain failure. If its handler exits, stop following that path.
 For other direct calls, bind explicit arguments to checked parameter slots and inspect the callee body.
 Seed only the arena pointers and allocators with known provenance. A callee cannot mutate the caller's analysis state.
 Require a proven origin for the first successful result. Map it back to the caller's region at the call site.
@@ -445,7 +447,9 @@ Use a scratch arena per checked body. Do not attach lifetime state to all compil
 | Read or write an element of an ended view | Warn at that use, with the original allocation and the first ending operation. |
 
 Treat `assert(ok)` as success on the continuation only if it resolves to the builtin assertion with a terminating failure path.
-Also recognize `if !ok do return ...`. Reassignment or an unchecked acquisition loses that correlation.
+The assertion can reject a direct helper's failure before its failure effects enter the continuation.
+Also recognize `if !ok do return ...`. Once a guard proves success, skip later tests of the same failure status.
+Reassignment or an unchecked acquisition loses that correlation.
 Reading a slice length uses its header. If the header itself is behind an ended pointer, warn at the length read.
 Fixed array and SIMD lengths do not evaluate their operands. Treat a copied header overwritten with a new slice independently of its old origin.
 Use region records shared by all derived views. Reset touches popped regions, not every local. An outer reset must not overwrite an earlier ending site.
@@ -453,6 +457,8 @@ Use region records shared by all derived views. Reset touches popped regions, no
 For the first warning, follow straight-line code with a recognized rejecting guard. Drop facts at unsupported joins and loops.
 Process unconditional deferred releases in reverse registration order after return values are evaluated.
 If a returned view then ends, cite the return. Include nonempty constant subslices and explicitly initialized record fields.
+On the continuation after a checked subslice, two known bounds give its exact length even if the source length is unknown.
+Report a shared origin once when several fields in a returned record carry the same stale view.
 Do not assume conditional cleanup fires. Do not claim that absence of a warning proves a borrow safe.
 A parser with a valid prefix, a reset suffix, an inner mark, a repeated reset and a fresh allocation at the old address exercises all five transitions.
 
