@@ -3,9 +3,13 @@
 ## Blocking evidence
 
 Hover, definition, completion and diagnostics for the same document share a checked snapshot.
-Apply synchronized Formula buffers over disk sources. Match exact paths and canonical paths of existing files.
-A document mutation or save invalidates the snapshot. If the overlay set is ambiguous, incomplete
-or over its budget, do not report cross-file definitions or blocking evidence.
+Apply synchronized Formula buffers over disk sources. Use the active document's logical path for relative imports
+and project configuration. Use canonical paths of existing files only to match buffer identities.
+A document mutation or save invalidates the snapshot. Queue diagnostics again for complete open documents.
+A dependency can change the result without a revision change in its importer, and the provider keeps no reverse import index.
+If the host publishes a revision before the edit arrives, keep diagnostics pending until the mirror catches up or the document closes.
+A save also invalidates the disk AST cache. Reset the cache after its worker and checked program release it.
+If the overlay set is ambiguous, incomplete or over its budget, omit cross-file locations and blocking evidence.
 In the default provider, one worker loads and checks copies of the document sources.
 The provider continues to receive editor messages while the worker runs.
 On Linux, open seekable inputs with `O_NONBLOCK`. Otherwise a named pipe with a source suffix can wait
@@ -14,9 +18,10 @@ An input change cancels the build at a checker boundary.
 Approved native packs run serially with actions because their callbacks can share process state.
 Cancelling a request drops its reply. It can leave the shared build available for other queries.
 Keep one checked document per provider. Changing the active document can require another check.
-Drain editor messages before publishing hover or definition. If the response ring is full,
+Drain editor messages before publishing a checked query response. If the response ring is full,
 keep the encoded reply until the next publication attempt. Check its request and source generation again.
-Return the open document ID when the definition uses its buffer. Do not report fragment offsets as document offsets.
+Return the open document ID and logical path when a definition or reference uses its buffer.
+Do not report fragment offsets as document offsets.
 Rendering neither loads source files nor runs project code.
 The loader still discovers module members on disk. A buffer can replace an existing member by path.
 Hard links do not share an overlay. Changes on disk require an editor notification to invalidate a cached check.

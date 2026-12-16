@@ -21,7 +21,6 @@
 @(private = "file") LPF_PROVIDER_NAME :: "formula-lpf"
 @(private = "file") LPF_PROVIDER_CAPS :: wire.CAP_DIAGNOSTICS | wire.CAP_TOKENS | wire.CAP_HOVER | wire.CAP_DEFINITION | wire.CAP_COMPLETION | wire.CAP_SIGNATURE | wire.CAP_SYMBOLS | wire.CAP_REFERENCES
 
-@(private = "file") LPF_MAX_DIRTY :: 64
 @(private = "file") LPF_MAX_DIAGS :: 128
 @(private = "file") LPF_MAX_COMPS :: 64
 @(private = "file") LPF_MAX_SYMS :: 256
@@ -39,7 +38,7 @@ Lpf_Server :: struct {
 	tx_scratch: []u8,
 	alloc:      Allocator,
 
-	dirty_docs:         [LPF_MAX_DIRTY]u32,
+	dirty_docs:         [wire.MAX_DOCS]u32,
 	dirty_count:        int,
 	shutdown_requested: bool,
 	workspace_root:     string,
@@ -62,8 +61,9 @@ Lpf_Server :: struct {
 
 	// Persistent cross-edit AST cache for imported files (64 MiB demand-paged arena).
 	ast_cache_arena: memory.Arena,
+	ast_cache_mark:  memory.Arena_Mark,
 	ast_cache:       checker.File_Ast_Cache,
-	ast_cache_ready: bool,
+	ast_cache_invalid: bool,
 	library_started: bool,
 	library_arena:   memory.Arena,
 	library:         ^checker.Program,
@@ -95,6 +95,7 @@ Lpf_Server :: struct {
 @(private)
 lpf_send :: proc "contextless" (s: ^Lpf_Server, hdr: wire.Msg_Header, payload: []u8, action_request: ^wire.Msg_Header = nil, stale_reply := false, workspace_reply := false) -> bool {
 	for _ in 0..<2000 {
+		if hdr.kind == .Tokens_Result && lpf_query_is_superseded(s, .Tokens, hdr) do return false
 		if action_request != nil {
 			if lpf_action_cancelled(s, action_request^) do return false
 			if !stale_reply && wire.doc_is_stale(s.ch.ctrl, hdr.doc_id, hdr.rev) do return false
@@ -126,13 +127,25 @@ lpf_query_is_superseded :: proc "contextless" (s: ^Lpf_Server, slot: wire.Query_
 
 @(private = "file")
 lpf_mark_dirty :: proc(s: ^Lpf_Server, doc_id: u32) {
+	slot := wire.doc_id_slot(doc_id)
 	for i in 0..<s.dirty_count {
-		if s.dirty_docs[i] == doc_id do return
+		if wire.doc_id_slot(s.dirty_docs[i]) == slot {
+			s.dirty_docs[i] = doc_id
+			return
+		}
 	}
 
-	if s.dirty_count < LPF_MAX_DIRTY {
+	if s.dirty_count < len(s.dirty_docs) {
 		s.dirty_docs[s.dirty_count] = doc_id
 		s.dirty_count += 1
+	}
+}
+
+@(private = "file")
+lpf_mark_open_documents_dirty :: proc(s: ^Lpf_Server) {
+	// Each check can use the whole overlay set, including indirect imports.
+	for &document in s.store.docs {
+		if document.active && document.complete do lpf_mark_dirty(s, document.doc_id)
 	}
 }
 
@@ -337,28 +350,22 @@ lpf_diagnostic_receive :: proc(data: rawptr, record: ^trace.Record) {
 }
 
 @(private = "file")
-lpf_publish_diagnostics :: proc(s: ^Lpf_Server, doc_id: u32) {
-	doc := transport.store_get(&s.store, doc_id)
-	if doc == nil || !doc.complete do return
-	if wire.doc_is_stale(s.ch.ctrl, doc_id, doc.rev) do return
-
+lpf_publish_diagnostics :: proc(s: ^Lpf_Server, doc: ^transport.Document) -> bool {
 	mark := memory.arena_mark(s.check_arena)
 	defer memory.arena_reset(s.check_arena, mark)
 	lpf_collect_diagnostics(s)
-	if wire.doc_is_stale(s.ch.ctrl, doc_id, doc.rev) do return
-
 	buffer := s.tx_scratch[:min(len(s.tx_scratch), int(wire.ring_max_payload(s.ch.prov_ring)))]
 	payload, enc_ok := wire.encode_diagnostics(buffer, s.diags[:s.diag_count])
 	if !enc_ok {
 		payload, enc_ok = wire.encode_diagnostics(buffer, nil)
-		if !enc_ok do return
+		if !enc_ok do return true
 	}
-	_ = lpf_send(s, wire.Msg_Header {
-			kind = .Diagnostics,
-			.doc_id,
-			req_id = 0,
-			rev    = doc.rev,
-		}, payload)
+	if !lpf_snapshot_current(s) || wire.ring_has_data(s.ch.ed_ring) do return false
+	return transport.provider_push(&s.ch, wire.Msg_Header {
+		kind   = .Diagnostics,
+		doc_id = doc.doc_id,
+		rev    = doc.rev,
+	}, payload) != .Full
 }
 
 // ---- Word & symbol lookup helpers ----
@@ -1227,7 +1234,9 @@ lpf_complete :: proc(server: ^Lpf_Server, source, prefix, alias: string, start, 
 		if !ok do return 0
 		recovered     = temporary
 		query.program = &recovered
-		query.file    = lpf_load_checked(server, &recovered, server.document_path, probe, .Completion_Probe, overrides[1:], overrides[0].canonical_path)
+		settings := server.settings
+		settings.collections = lpf_resolve_collections(server, server.document_path)
+		query.file = lpf_check_sources(&recovered, &settings, server.document_path, probe, .Completion_Probe, overrides[1:], overrides[0].canonical_path)
 	}
 	defer checker.program_destroy(&recovered)
 	if query.file == checker.NO_FILE do return 0
@@ -1279,12 +1288,9 @@ lpf_complete :: proc(server: ^Lpf_Server, source, prefix, alias: string, start, 
 }
 
 @(private = "file")
-lpf_handle_completion :: proc(s: ^Lpf_Server, hdr: wire.Msg_Header, payload: []u8) {
-	if lpf_query_is_superseded(s, .Completion, hdr) do return
+lpf_encode_completion :: proc(s: ^Lpf_Server, doc: ^transport.Document, payload, buffer: []u8) -> ([]u8, bool) {
 	q, qok := wire.decode_query_completion(payload)
-	if !qok do return
-	doc := transport.store_get(&s.store, hdr.doc_id)
-	if doc == nil || !doc.complete do return
+	if !qok do return nil, false
 
 	query_mark := memory.arena_mark(s.check_arena)
 	defer memory.arena_reset(s.check_arena, query_mark)
@@ -1292,30 +1298,19 @@ lpf_handle_completion :: proc(s: ^Lpf_Server, hdr: wire.Msg_Header, payload: []u
 	prefix, rep_start, rep_len, dot_mod := lpf_prefix_before(src, q.byte_offset)
 
 	comp_count := 0
-	if s.checked_valid && hdr.rev == doc.rev && int(q.byte_offset) <= len(src) {
+	if int(q.byte_offset) <= len(src) {
 		comp_count = lpf_complete(s, src, prefix, dot_mod, rep_start, rep_len, q.reserved & wire.QUERY_COMPLETION_PLANS != 0)
 	}
 
-	out_pay, enc_ok := wire.encode_completions(s.tx_scratch, rep_start, rep_len, s.comp_buf[:comp_count])
-	if !enc_ok {
-		out_pay, enc_ok = wire.encode_completions(s.tx_scratch, rep_start, rep_len, nil)
-		if !enc_ok do return
-	}
-	_ = lpf_send(s, wire.Msg_Header {
-			kind   = .Completion_Result,
-			doc_id = hdr.doc_id,
-			req_id = hdr.req_id,
-			rev    = doc.rev,
-		}, out_pay)
+	reply, encoded := wire.encode_completions(buffer, rep_start, rep_len, s.comp_buf[:comp_count])
+	if !encoded do return wire.encode_completions(buffer, rep_start, rep_len, nil)
+	return reply, true
 }
 
 @(private = "file")
-lpf_handle_signature :: proc(s: ^Lpf_Server, hdr: wire.Msg_Header, payload: []u8) {
-	if lpf_query_is_superseded(s, .Signature, hdr) do return
+lpf_encode_signature :: proc(s: ^Lpf_Server, doc: ^transport.Document, payload, buffer: []u8) -> ([]u8, bool) {
 	q, qok := wire.decode_query_pos(payload)
-	if !qok do return
-	doc := transport.store_get(&s.store, hdr.doc_id)
-	if doc == nil || !doc.complete do return
+	if !qok do return nil, false
 
 	query_mark := memory.arena_mark(s.check_arena)
 	defer memory.arena_reset(s.check_arena, query_mark)
@@ -1417,28 +1412,17 @@ lpf_handle_signature :: proc(s: ^Lpf_Server, hdr: wire.Msg_Header, payload: []u8
 		}
 	}
 
-	out_pay, enc_ok := wire.encode_signature(s.tx_scratch, sig_in)
-	if !enc_ok do return
-	_ = lpf_send(s, wire.Msg_Header {
-			kind   = .Signature_Result,
-			doc_id = hdr.doc_id,
-			req_id = hdr.req_id,
-			rev    = doc.rev,
-		}, out_pay)
+	return wire.encode_signature(buffer, sig_in)
 }
 
 @(private = "file")
-lpf_handle_symbols :: proc(s: ^Lpf_Server, hdr: wire.Msg_Header, payload: []u8) {
-	if lpf_query_is_superseded(s, .Symbols, hdr) do return
+lpf_encode_symbols :: proc(s: ^Lpf_Server, payload, buffer: []u8) -> ([]u8, bool) {
 	query := ""
 	if len(payload) > 0 {
 		qstr, qok := wire.decode_query_symbols(payload)
-		if !qok do return
+		if !qok do return nil, false
 		query = qstr
 	}
-	doc := transport.store_get(&s.store, hdr.doc_id)
-	if doc == nil || !doc.complete do return
-
 	query_mark := memory.arena_mark(s.check_arena)
 	defer memory.arena_reset(s.check_arena, query_mark)
 	sym_count := 0
@@ -1467,26 +1451,15 @@ lpf_handle_symbols :: proc(s: ^Lpf_Server, hdr: wire.Msg_Header, payload: []u8) 
 		}
 	}
 
-	out_pay, enc_ok := wire.encode_symbols(s.tx_scratch, s.sym_buf[:sym_count])
-	if !enc_ok {
-		out_pay, enc_ok = wire.encode_symbols(s.tx_scratch, nil)
-		if !enc_ok do return
-	}
-	_ = lpf_send(s, wire.Msg_Header {
-			kind   = .Symbols_Result,
-			doc_id = hdr.doc_id,
-			req_id = hdr.req_id,
-			rev    = doc.rev,
-		}, out_pay)
+	reply, encoded := wire.encode_symbols(buffer, s.sym_buf[:sym_count])
+	if !encoded do return wire.encode_symbols(buffer, nil)
+	return reply, true
 }
 
 @(private = "file")
-lpf_handle_references :: proc(s: ^Lpf_Server, hdr: wire.Msg_Header, payload: []u8) {
-	if lpf_query_is_superseded(s, .References, hdr) do return
+lpf_encode_references :: proc(s: ^Lpf_Server, doc: ^transport.Document, payload, buffer: []u8) -> ([]u8, bool) {
 	q, qok := wire.decode_query_pos(payload)
-	if !qok do return
-	doc := transport.store_get(&s.store, hdr.doc_id)
-	if doc == nil || !doc.complete do return
+	if !qok do return nil, false
 
 	query_mark := memory.arena_mark(s.check_arena)
 	defer memory.arena_reset(s.check_arena, query_mark)
@@ -1517,14 +1490,9 @@ lpf_handle_references :: proc(s: ^Lpf_Server, hdr: wire.Msg_Header, payload: []u
 			if f.module_index != 0 || f.origin_file != checker.File_Id(fi) do continue
 			fsrc := f.ast.source
 
-			is_active := false
-			if len(s.document_path) > 0 && f.path == s.document_path {
-				is_active = true
-			} else if f.path == doc.path {
-				is_active = true
-			}
-			loc_doc_id := u32(0)
-			if is_active do loc_doc_id = hdr.doc_id
+			loc_doc_id := lpf_definition_document(s, checker.File_Id(fi))
+			if loc_doc_id != s.checked_doc_id && !s.overlays_valid do continue
+			path := lpf_definition_path(s, loc_doc_id, f.path)
 
 			for tok in f.ast.tokens {
 				if tok.kind == .End_Of_File do break
@@ -1538,24 +1506,16 @@ lpf_handle_references :: proc(s: ^Lpf_Server, hdr: wire.Msg_Header, payload: []u
 					doc_id = loc_doc_id,
 					start  = tok.start,
 					len    = tok.length,
-					path   = f.path,
+					.path,
 				}
 				ref_count += 1
 			}
 		}
 	}
 
-	out_pay, enc_ok := wire.encode_locations(s.tx_scratch, s.ref_buf[:ref_count])
-	if !enc_ok {
-		out_pay, enc_ok = wire.encode_locations(s.tx_scratch, nil)
-		if !enc_ok do return
-	}
-	_ = lpf_send(s, wire.Msg_Header {
-			kind   = .Locations_Result,
-			doc_id = hdr.doc_id,
-			req_id = hdr.req_id,
-			rev    = doc.rev,
-		}, out_pay)
+	reply, encoded := wire.encode_locations(buffer, s.ref_buf[:ref_count])
+	if !encoded do return wire.encode_locations(buffer, nil)
+	return reply, true
 }
 
 @(private = "file")
@@ -1614,7 +1574,10 @@ lpf_handle_message :: proc(s: ^Lpf_Server, hdr: wire.Msg_Header, payload: []u8) 
 			}
 			if s.checked_doc_id == hdr.doc_id do s.checked_valid = false
 			lpf_document_source_changed(s)
-			if ok && complete do lpf_mark_dirty(s, hdr.doc_id)
+			if ok && complete {
+				lpf_mark_dirty(s, hdr.doc_id)
+				lpf_mark_open_documents_dirty(s)
+			}
 		}
 	case .Doc_Edit:
 		s.discovery = {}
@@ -1623,12 +1586,15 @@ lpf_handle_message :: proc(s: ^Lpf_Server, hdr: wire.Msg_Header, payload: []u8) 
 				s.action_list = {}
 				lpf_document_source_changed(s)
 				lpf_mark_dirty(s, hdr.doc_id)
+				lpf_mark_open_documents_dirty(s)
 			}
 		}
 	case .Doc_Close:
+		if transport.store_get(&s.store, hdr.doc_id) == nil do return
 		lpf_document_source_changed(s)
 		s.discovery = {}
 		transport.store_close(&s.store, hdr.doc_id)
+		lpf_mark_open_documents_dirty(s)
 		s.action_list = {}
 		if s.checked_valid && s.checked_doc_id == hdr.doc_id {
 			s.checked_valid = false
@@ -1640,6 +1606,8 @@ lpf_handle_message :: proc(s: ^Lpf_Server, hdr: wire.Msg_Header, payload: []u8) 
 		s.collections_dir = ""
 		s.action_list     = {}
 		s.checked_valid   = false
+		s.ast_cache_invalid = s.document_check.ast_cache != nil
+		lpf_mark_open_documents_dirty(s)
 	case .Cancel:
 		if hdr.req_id != 0 {
 			for &request in s.position_queries {
@@ -1648,7 +1616,7 @@ lpf_handle_message :: proc(s: ^Lpf_Server, hdr: wire.Msg_Header, payload: []u8) 
 			for &request in s.semantic_queries {
 				if request.header.req_id != hdr.req_id do continue
 				memory.free(request.payload, s.alloc)
-				request = {}
+				request = {buffer = request.buffer}
 			}
 		}
 		if hdr.req_id == s.discovery.request.req_id || wire.req_is_cancelled(s.ch.ctrl, s.discovery.request.req_id) do s.discovery = {}
@@ -1697,6 +1665,8 @@ Lpf_Semantic_Request :: struct {
 	header: wire.Msg_Header,
 	generation: u64,
 	payload: []u8,
+	buffer: []u8,
+	reply: []u8,
 }
 
 @(private = "file")
@@ -1719,32 +1689,45 @@ lpf_queue_semantic :: proc(s: ^Lpf_Server, kind: Lpf_Semantic_Query, header: wir
 	if failure != .None do return
 	copy(copied, payload)
 	memory.free(request.payload, s.alloc)
-	request^ = { .header, generation = s.source_generation, payload = copied }
+	request^ = { .header, generation = s.source_generation, payload = copied, buffer = request.buffer }
 }
 
 @(private = "file")
-lpf_publish_semantic :: proc(s: ^Lpf_Server, kind: Lpf_Semantic_Query) {
-	request := s.semantic_queries[kind]
+lpf_publish_semantic :: proc(s: ^Lpf_Server, kind: Lpf_Semantic_Query) -> bool {
+	request := &s.semantic_queries[kind]
 	header  := request.header
-	if header.req_id == 0 do return
+	if header.req_id == 0 do return false
 	retain := false
 	defer if !retain {
 		memory.free(request.payload, s.alloc)
-		s.semantic_queries[kind] = {}
+		request^ = {buffer = request.buffer}
 	}
-	if request.generation != s.source_generation || lpf_query_is_superseded(s, lpf_semantic_slot(kind), header) do return
-	document := transport.store_get(&s.store, header.doc_id)
-	if document == nil || !document.complete || document.rev != header.rev do return
-	status := lpf_document_check(s, document)
-	retain = status == .Pending
-	if status != .Ready do return
-	payload := request.payload
+	slot := lpf_semantic_slot(kind)
+	if request.generation != s.source_generation || lpf_query_is_superseded(s, slot, header) do return false
 	switch kind {
-	case .Completion: lpf_handle_completion(s, header, payload)
-	case .Signature: lpf_handle_signature(s, header, payload)
-	case .Symbols: lpf_handle_symbols(s, header, payload)
-	case .References: lpf_handle_references(s, header, payload)
+	case .Completion: header.kind = .Completion_Result
+	case .Signature: header.kind = .Signature_Result
+	case .Symbols: header.kind = .Symbols_Result
+	case .References: header.kind = .Locations_Result
 	}
+	if request.reply == nil {
+		document := transport.store_get(&s.store, header.doc_id)
+		if document == nil || !document.complete || document.rev != header.rev do return false
+		status := lpf_document_check(s, document)
+		retain = status == .Pending
+		if status != .Ready do return false
+		encoded: bool
+		switch kind {
+		case .Completion: request.reply, encoded = lpf_encode_completion(s, document, request.payload, request.buffer)
+		case .Signature: request.reply, encoded = lpf_encode_signature(s, document, request.payload, request.buffer)
+		case .Symbols: request.reply, encoded = lpf_encode_symbols(s, request.payload, request.buffer)
+		case .References: request.reply, encoded = lpf_encode_references(s, document, request.payload, request.buffer)
+		}
+		if !encoded do return false
+	}
+	if lpf_query_is_superseded(s, slot, header) || !lpf_document_revisions_current(s) do return false
+	retain = wire.ring_has_data(s.ch.ed_ring) || transport.provider_push(&s.ch, header, request.reply) == .Full
+	return retain
 }
 
 lpf_parse_u64 :: proc "contextless" (s: string) -> (val: u64, ok: bool) {
@@ -1796,12 +1779,18 @@ command_lpf :: proc(arena: ^memory.Arena, fd: i32, shm_size: u64, settings: ^Com
 	defer transport.store_destroy(&srv.store)
 	srv.rx_scratch = rx
 	srv.tx_scratch = tx
-	replies, reply_error := memory.make_slice(u8, 2 * scratch_size, alloc)
+	position_count := len(srv.position_queries)
+	reply_count    := position_count + len(srv.semantic_queries)
+	replies, reply_error := memory.make_slice(u8, reply_count * scratch_size, alloc)
 	if reply_error != .None do return 5
 	defer memory.free(replies, alloc)
 	reply_size := min(scratch_size, int(wire.ring_max_payload(ch.prov_ring)))
 	srv.position_queries[.Hover].buffer = replies[:reply_size]
 	srv.position_queries[.Definition].buffer = replies[scratch_size:scratch_size + reply_size]
+	for &request, index in srv.semantic_queries {
+		start := (position_count + int(index)) * scratch_size
+		request.buffer = replies[start:start + reply_size]
+	}
 	srv.alloc      = alloc
 	srv.collections_arena = memory.arena_make(col_slab)
 	srv.collections_mark  = memory.arena_mark(&srv.collections_arena)
@@ -1811,7 +1800,10 @@ command_lpf :: proc(arena: ^memory.Arena, fd: i32, shm_size: u64, settings: ^Com
 
 	if ast_cache_arena, ast_cache_ok := os.arena_reserve(LPF_AST_CACHE_ARENA_BYTES); ast_cache_ok {
 		srv.ast_cache_arena = ast_cache_arena
-		srv.ast_cache, srv.ast_cache_ready = checker.file_ast_cache_init(&srv.ast_cache_arena)
+		srv.ast_cache_mark = memory.arena_mark(&srv.ast_cache_arena)
+		cache, initialized := checker.file_ast_cache_init(&srv.ast_cache_arena)
+		srv.ast_cache = cache
+		if initialized do srv.document_check.ast_cache = &srv.ast_cache
 	}
 	defer os.arena_release(srv.ast_cache_arena)
 	defer os.arena_release(srv.library_arena)
@@ -1823,7 +1815,6 @@ command_lpf :: proc(arena: ^memory.Arena, fd: i32, shm_size: u64, settings: ^Com
 	defer for request in srv.semantic_queries do memory.free(request.payload, alloc)
 	srv.document_check.arena = &worker_arena
 	srv.document_check.mark = memory.arena_mark(&worker_arena)
-	if srv.ast_cache_ready do srv.document_check.ast_cache = &srv.ast_cache
 	defer lpf_stop_document_check(&srv.document_check)
 
 	transport.set_parent_death_signal()
@@ -1855,7 +1846,7 @@ command_lpf :: proc(arena: ^memory.Arena, fd: i32, shm_size: u64, settings: ^Com
 		pending_reply := srv.position_queries[.Hover].reply != nil || srv.position_queries[.Definition].reply != nil
 		for kind in Lpf_Semantic_Query {
 			if pending_reply || wire.ring_has_data(srv.ch.ed_ring) do break
-			lpf_publish_semantic(srv, kind)
+			pending_reply = lpf_publish_semantic(srv, kind)
 		}
 		// Publish diagnostics for dirty documents when Ring_A is quiet.
 		for !pending_reply && srv.dirty_count > 0 && !wire.ring_has_data(srv.ch.ed_ring) {
@@ -1864,13 +1855,13 @@ command_lpf :: proc(arena: ^memory.Arena, fd: i32, shm_size: u64, settings: ^Com
 			status := Lpf_Check_Status.Unavailable
 			if document != nil && document.complete do status = lpf_document_check(srv, document)
 			if status == .Pending do break
+			if status == .Ready && !lpf_publish_diagnostics(srv, document) do break
 
 			for k in 1..<srv.dirty_count {
 				srv.dirty_docs[k - 1] = srv.dirty_docs[k]
 			}
 
 			srv.dirty_count -= 1
-			if status == .Ready do lpf_publish_diagnostics(srv, doc_id)
 		}
 
 		hs := wire.Host_State(srv.ch.ctrl.host_state.load(.Acquire))
