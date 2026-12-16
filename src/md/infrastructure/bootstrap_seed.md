@@ -107,6 +107,7 @@ An unresolved bound must fail. Treating it as zero reserves no storage and skips
 - **Role**: Formula-2 compiler written in Formula-1 and compiled by `bridge` + `hex2`. Implements `#import` / `std:*` / `base:*` loading, `struct`, `enum`, `union`, `bit_set`, `distinct`, `switch`, `defer`, `#if`, `using`, `or_return`/`or_else`/`or_break`, multi-return, `proc{...}` overloading, and direct ELF64 / PE32+ emission without requiring any external linker.
 
 The single-argument forms of `min` and `max` name integer limits or enum endpoints. Fold them in the seed before binary comparison lowering.
+Compare enum members using the signedness of the base type. The signed storage slot preserves the bits of a high `u64` member, not its order.
 The descriptor writer checks its allocation against `max(u32)`. Comparing against a missing second operand rejects valid tables.
 
 ### Bootstrap Compiler & Self-Hosted Fixed Points: `bootstrap -> build/formula-debug -> build/formula`
