@@ -213,12 +213,17 @@ The source check limits warnings to the root. The harness check rejects the help
 The trial omitted that error because it reused the source check and checked only the new declarations.
 
 Keep the two checks until a shared pipeline preserves both diagnostic policies, import discovery and compile-time execution.
-A ban on `#run` in the test file alone does not establish that property: `std:testing` reaches the CRC table builders in `std:hash`.
+A test can reach `#run` through an import such as the CRC table builders in `std:hash`.
+`std:testing` now reaches only `std:hash/fnv` through collections.
 
-The two checks can share syntax for files in the same job. The source check records successful parses before checking.
-The harness reads each file again. It uses the parse only when the path and every byte match, even if the file metadata did not change.
-Each check owns its syntax nodes, annotations, and decisions. The cache owns the read-only source and tokens until the harness finishes.
+All jobs of one command can share syntax in a bounded cache. A loader reads each file before looking in the cache.
+It uses the parse only when the path and every byte match, even if the file metadata did not change.
+Each check owns its syntax nodes, annotations, and decisions. The cache keeps read-only snapshots and outlives the workers.
+On a miss, the loader parses normally and publishes a copy of the successful parse before checking.
+Publishing holds the cache lock. Parsing and copying nodes on a hit run outside the lock.
+If the file changes or the cache fills, the loader can parse without adding a snapshot.
 The harness still discovers its own imports, checks its own build tags, and checks diagnostics with the build policy.
+The worker gives the compiler pages back after emission, before it starts the test program.
 
 ## Subtleties
 
