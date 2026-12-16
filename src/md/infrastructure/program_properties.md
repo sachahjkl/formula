@@ -10,7 +10,7 @@
 - [Scoped services](../features/context.md#scoped-services-direct-call-experiment) specialize direct calls from tests or `main`.
   The prototype accepts two active modules with one operation each. Message-driven workspaces reject bindings.
 - [Test reuse](tests_as_code.md) reports exclusions for each image. The runner still executes every test.
-- [A2012](../features/analyzers.md) checks local views of fixed arenas on request. It gives no lifetime guarantee across calls.
+- [A2012](../features/analyzers.md) checks local views of fixed and growing arenas on request. It gives no lifetime guarantee across calls.
 - [Diff and impact](../features/command_line.md) use checked declarations and references.
   Indirect calls, generic instances, aliases and generated code can make coverage partial. Diff does not compare inferred effects.
 

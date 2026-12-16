@@ -105,11 +105,15 @@ The [implementation design](../infrastructure/program_properties.md) addresses t
    The Windows check also found an existing wait: signaling a futex acquired a bucket lock.
    The eight diagnostics described one cause. Native address waits removed the lock from the wake path.
    At `20a65aca`, annotating `draw` added 35,773 bytes across the same 4,887 text symbols in a release build.
-   Do not remove guards based only on address use. A default argument can invoke a procedure outside the explicit call graph.
+   Do not remove guards based only on address use. A default argument exposed a missing edge.
+   At `9581f00d`, only callers that omit the argument inherit the effect of its default. Synthetic adapters still need guards.
    A contextless callback still has no dynamic scope to check. A zero-timeout poll still inherits the general wait effect.
 2. **Queries.** A positive path is useful only if it names the actual source call.
    A restricted check of the compiler reached an assertion over the generated Unicode width table.
-   A query that needs a build with execution enabled cannot stand in for the editor result.
+   At `4a6566d8`, the checker reports incomplete coverage when it cannot verify that assertion.
+   The UTF benchmark now prepares a short sample outside the timed loop instead of computing a type layout with `#run`.
+   The checksum stayed at 1,137,276,230. The three inspection commands now accept `src/driver` and `tools/formulatool/src`.
+   A false assertion still fails with E6058. An unavailable array length still stops the inspection with E6075.
 3. **Lengths.** On 71 selected procedures, exact length guards removed 41 of 641 final element checks before consumer edits.
    The 7z method decoder went from 21 to zero. The ELF reader kept 13 slice checks.
    Lex now iterates over bytes without disabling bounds checks. Its three remaining checks protect slices, not each byte.
@@ -130,15 +134,19 @@ The [implementation design](../infrastructure/program_properties.md) addresses t
    The five affected symbols grew from 6,540 to 7,207 bytes in a release object.
    Reusing zeroed fields for untouched named results reduced the total to 6,511 bytes.
    Two procedures still grew by 8 and 5 bytes. This is a size comparison, not an execution-time result.
-   Keep explicit mappings such as invalid IP to invalid CIDR.
+   Keep explicit mappings such as invalid IP to invalid CIDR. Keep simple guards readable without a rewrite.
+   On the original sources at `20a65aca`, the adjacent-guard experiment compared 148 of 166 candidate procedures.
+   It recovered complete summaries for 40 of them. Of these, 38 had a smaller set of possible failures.
+   In `std:strings`, the 15 candidates still reach indirect allocator calls. A clearer path does not close that gap.
 8. **Diff and impact.** Field indices and declaration IDs share storage. Treating them alike invented a reference from
    `memory.tracking_bad_free` to `os.platform_file_read`. Checking the import and identity left `os.read` as the sole direct caller.
    On the CPU clock change in `std:os`, removing repeated transitive paths and spurious location changes cut 98,688 lines to nine.
    Use `impact` for the transitive paths. Fewer lines alone do not prove that all changes were found.
 
-## Decisions for the owner
+## Decisions after the trials
 
-- **First experiment:** extend the existing guard proof in phase C. Compare earlier elimination only if the compiler still spends time on redundant checks.
-- **First user-facing result:** explain a known blocking path on demand. Decide whether strict filesystem contracts must cover failure handlers before promising absence.
-- **Next evidence:** test transitive `provide`, a local arena diagnostic, error summaries and a two-root diff independently.
-  Require a concrete workload before combining their data structures. Keep persistent test reuse on hold.
+- **Keep the length proofs.** They remove checks from existing code without new syntax.
+- **Keep queries advisory.** A known path can explain a decision. A partial graph cannot prove a negative contract.
+- **Keep the diagnostic local.** A2012 needs allocation provenance before it can follow a view returned by a helper.
+- **Do not ship scoped services yet.** Require a real consumer that gets simpler while preserving callback ownership.
+- **Do not cache test results.** The current reports identify dependencies but never establish a closed execution.
