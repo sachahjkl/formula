@@ -625,3 +625,7 @@ Run `nix develop --offline --command ./build/formulatool test` from that revisio
 All 43 steps passed in 4:17 on workhorse, including 922 test files, nine language files and the 16 determinism steps.
 The site produced 167 modules. The patched Modus input built 199 modules in each mode.
 The optional Trame desktop demo was outside this run. The suite does not measure the throughput target.
+
+At `c552790f`, the Nix sandbox included Git for the init and vendor tests.
+An independent `nix flake check` on a Git archive of that revision passed all 43 steps in 2:49.
+Headless Build View captures reached Compare in both debug and release.
