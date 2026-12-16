@@ -201,6 +201,8 @@ growing exactly to the current count copies the entire index each time.
 - **One SSA form**, from the lowering to the selection of instructions.
 - **Built in SSA directly** by the algorithm of Braun et al. (2013, "Simple and Efficient Construction of Static Single Assignment Form"), with no pass over dominance frontiers (`lower_write_variable`, `lower_read_variable`, `lower_seal_block`, `lower_try_remove_trivial_phi` in `ir/lower.fm`). Each phi keeps the list of the phis that use it, so the removal of a trivial phi visits its own users only.
 - **The layout** (`Ir_Function`): for each value, an operation (`Ir_Op`, `u8`), a type (`Ir_Type`, `u8`), flags (`u8`), three operands (`u32`), a 64-bit constant, its block and its replacement. A call and a phi keep their other operands in `extra`, as a count and then the items. A block is a list of values with a list of predecessors.
+- **Reserve the value columns together.** Lowering estimates the initial capacity from the source span without rounding to a power of two. Later growth doubles the capacity, or takes a larger request directly. Growth and copies share the column layout and copy only live entries into the new slab.
+- **Reserve copied block lists together.** Each list gets its own range sized from its count. A change to one block can grow its list without moving the others.
 - **The types are machine types**: integers of 8 to 64 bits, signed or unsigned, `Float_32`, `Float_64`, `Vector_128`, `Vector_256` and `Vector_512`. An `i128` is two 64-bit values.
 - **A constant is a value**, with its bits in `constants`.
 - **A pass replaces a value through `replacements`**: `ir_resolve_operands` forwards the operands, and `ir_compact` makes the arrays dense before the allocation.
@@ -209,13 +211,17 @@ growing exactly to the current count copies the entire index each time.
 - **One analysis of the control flow**: `ir_cfg_compute` (`ir/cfg.fm`) gives the reverse postorder, the dominators by the algorithm of Cooper, Harvey and Kennedy, and the natural loops with their depths. The passes and the allocator share it.
   The depth-first walk records when a block has no successor left. It can then finish that block without reading its terminator again.
   When every block is reachable, the reverse postorder assigns every block index. Only a function with unreachable blocks needs the missing-index sentinel.
+  The walk fills the reverse postorder from the end and records each block index as it finishes.
+  Only a function with unreachable blocks shifts that order to the start and adjusts the block indices.
+  A natural loop header is the target of an edge to an active depth-first frame. Only these targets need the dominance test.
+  A block with a single predecessor uses that predecessor as soon as its dominator is known. It does not scan the predecessor list.
   The walk reuses the most recent switch successor list when it returns to that switch.
 - **Records do not live in values.** A local record is a `Slot`. `sroa_promote` moves its fields into values when its address does not escape ("The optimisations").
 - **SROA resolves addresses on demand.** The walk returns a slot and displacement, with `NO_VALUE` for an address it cannot peel. It calls `ir_resolve` only for `Nop` values.
 - **SROA analyzes escapes before promotion.** The analysis skips field registration after a slot becomes ineligible. A store still checks whether the stored value makes another slot escape.
 - **Escape analysis reads operands in place.** It checks the operand mask and resolves only operands that can name a slot. The analysis does not need an operand buffer.
 - **Escape analysis remembers which slots an add can name.** A load, store or zero skips the address walk for a direct slot or an add with no tracked slot. The rewrite uses the map only for slot IDs because replacements can change an add.
-- **SROA records the field of each load and store during escape analysis.** Classification uses these indices once reachability is known. Promotion reuses an index only for direct slot addresses. It resolves other addresses again because replacements can change them.
+- **SROA records the field of each load and store during escape analysis.** Classification uses these indices once reachability is known. Promotion reuses an index only for direct slot addresses. It resolves other addresses again because replacements can change them. Keep memory operations in block order during escape analysis. Classification and promotion then skip unrelated instructions without reordering accesses.
 - **SROA records the field size when it registers the field.** The overlap check then reads each registered field's size directly.
 - **Every field of a promoted slot in a one-block acyclic function is local.** A load or store in that block registered the field. The pass needs no second scan to classify it.
 - **Move a block once when inserting several values** (`ir_block_open_front`). SROA allocates only the phis still needed at a join. Their consecutive value IDs give the exact prefix length. Insert them in reverse field order, in one move.
@@ -242,11 +248,20 @@ A small set, chosen for the code that modus is: many small procedures, records p
 
 If only the dead-code sweep changes a round, the next round starts with CFG cleanup. The sweep removes no input of a live fold. It can expose a jump trampoline or make an arm short enough for if-conversion.
 After a commutative swap, only subtraction and identical operands can simplify without a constant on the right.
+The swap updates the cached operand opcodes. Folding uses those opcodes for the remaining constant checks.
+
+A branch with identical targets needs no condition. A bounds check with a variable index needs no length lookup.
+Branches and bounds checks inspect each required operand once unless they must follow a replacement.
+
+A one-block function skips CFG cleanup. Comparison-chain merging and if-conversion need at least three blocks.
 
 CFG cleanup reuses reachability marks across rounds. Merging and threading clear the marks of blocks they empty. A branch fold that removes an edge or if-conversion invalidates the marks. Comparison-chain merging runs before the first cleanup.
 
 The dead-code root scan reads effects and retention from the same opcode table. Only operations with conditional
 effects call `ir_has_effect`. The sweep reads the marks.
+Values outside block lists have no inputs. Their default mark keeps them out of the queue.
+Each live instruction enters the queue once, except roots without inputs. Count those roots separately.
+If the two counts cover every listed instruction, no dead instruction or no-op needs removal.
 
 After unrolling, CFG cleanup follows replacement chains itself. Resolve operands once after the first cleanup.
 The final dead-code sweep resolves replacements from the second fold. The IR trace resolves them before printing its
