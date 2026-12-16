@@ -226,6 +226,24 @@ At `10ba0f84`, duplicating both guards in each caller removed the phi but retain
 Expressing the helper as a short-circuit conjunction also retained all eight checks. In release, it produced a conjunction of comparisons instead of the phi.
 Keep the shared guard. These source forms give no reduction in slice checks.
 
+**Finite choices against a constant limit.** Phase C sees merge values after inlining and load forwarding.
+For a 64-bit index or slice endpoint, follow both arms of a select and all inputs of a phi.
+Each leaf must be a 64-bit constant below the actual exclusive limit in the unsigned comparison.
+Use the limit as encoded in the check. In particular, a wrapped slice limit of zero cannot prove any endpoint safe.
+Use a shared visit budget per check so wide joins, repeated inputs and loop cycles cannot grow the work without a bound.
+Keep the check if any input is unknown or out of bounds. Leave the choice, its inputs and their effects to ordinary cleanup.
+
+| Procedure, final allocated release IR | Checks before | Checks after |
+|---|---:|---:|
+| `std:binary/elf.object_file` | 78 | 75 |
+| `std:binary/pe.resources_write` | 18 | 17 |
+| `std:encoding/json.unescape_string_into` | 19 | 18 |
+| `std:encoding/json.write_key` | 7 | 6 |
+
+Both compilers emitted code from the same `d899b015` sources and library, with four workers and the cache disabled for executable builds.
+The four procedures together used 272 fewer machine-code bytes in the Linux AMD64 compiler image.
+Two million of four million JSON unescapes reached the modified UTF-16 path. The workload retired six million fewer user-mode instructions.
+
 **Measured separately on workhorse.** Compare release compilers at `c4d9ae80` and `c104dfa4` with the same library.
 The fixture cycles through `12:34:56`, `23:59:59.125`, `09:10:11` and `00:00:00` for four million calls to `parse_plain_time`.
 Check every success and the sum of seconds and nanoseconds (125,000,126,000,000).
