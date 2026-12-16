@@ -13,8 +13,9 @@ thread. Use the same matcher for highlights and ranking, with byte ranges
 on UTF-8 boundaries. Keep match positions only for visible results. Filter
 by destination or restrict matching to contiguous text without rebuilding
 the corpus. A new query invalidates the previous selection and results.
-Use the theme's accent background and contrasting text on each matched
-grapheme. Keep row selection visible in the space around each match.
+Use orange behind matched graphemes to distinguish them from blue
+navigation and row selection. Keep the text dark on bright orange and
+white on burnt orange.
 
 ## Following a symbol
 
