@@ -1,0 +1,153 @@
+#module commands
+
+#import "std:collections"
+#import "std:format"
+#import "std:lang/parser"
+#import "std:strings"
+#import "../checker"
+
+reuse_scalar_type :: proc(program: ^checker.Program, type: checker.Type_Id) -> bool {
+	return checker.type_is_integer(program, type) || checker.type_is_boolean(program, type)
+}
+
+reuse_private_scalar :: proc(program: ^checker.Program, binding: u32) -> bool {
+	if binding < checker.LOCAL_SYMBOL_BASE || binding - checker.LOCAL_SYMBOL_BASE >= program.local_count do return false
+	local := &program.locals[binding - checker.LOCAL_SYMBOL_BASE]
+	return local.static_symbol == 0 && !local.is_ref && !local.is_soa_ref && reuse_scalar_type(program, local.type_id)
+}
+
+// Verify the concrete instance, the exact state argument and the call shape.
+// The proof stops before std:testing can update state, report failure or call back.
+reuse_scalar_expectation :: proc(program: ^checker.Program, file: ^checker.Source_File, root, target, template, argument: u32) -> bool {
+	if template == 0 || argument == 0 || file.ast.nodes[argument].kind != .Expr_Ident do return false
+	state := checker.LOCAL_SYMBOL_BASE + program.symbols[root].kind_data.procedure.first_local
+	if program.types[program.symbols[root].type_id].field_count != 1 || file.node_symbols[argument] != state do return false
+	actual := file.ast.nodes[argument].next
+	if actual == 0 do return false
+	expected := file.ast.nodes[actual].next
+	if expected == 0 || file.ast.nodes[expected].next != 0 do return false
+	signature := &program.types[program.symbols[target].type_id]
+	if signature.field_count != 4 || .Caller_Location not_in program.fields[signature.first_field + 3].flags do return false
+	value := program.fields[signature.first_field + 1].type_id
+	if !reuse_scalar_type(program, value) do return false
+	types := [value]
+	instance, found := checker.poly_cache_lookup(program, template, true, types)
+	return found && instance == target
+}
+
+reuse_scalar_signature :: proc(program: ^checker.Program, signature: ^checker.Type_Info, skip_state := false) -> bool {
+	if signature.kind != .Proc || (signature.calling_convention != .Formula && signature.calling_convention != .Contextless) do return false
+	first := u32(1) if skip_state && signature.field_count == 1 else u32(0)
+	for index in first..<signature.field_count {
+		field := &program.fields[signature.first_field + index]
+		if .Variadic in field.flags || !reuse_scalar_type(program, field.type_id) do return false
+	}
+	result := signature.kind_data.procedure_returns.type_id
+	return result == checker.TYPE_VOID || reuse_scalar_type(program, result)
+}
+
+reuse_scalar_scan :: proc(walk: ^Reuse_Walk, procedure, root, template: u32, pending: ^collections.Stack(Reuse_Node),
+	boundaries: ^int) -> (source: Reuse_Source, reason: string) {
+	program := walk.program
+	symbol := walk.queue.items[procedure - 1].symbol
+	file_index, body := reuse_body(program, symbol)
+	source = {.procedure, file = file_index}
+	if body == 0 || checker.contract_flags(program, symbol) != 0 do return source, "body unavailable or has a contract"
+	signature := &program.types[program.symbols[symbol].type_id]
+	if !reuse_scalar_signature(program, signature, symbol == root) do return source, "signature outside scalar subset"
+	file := &program.files[file_index]
+	pending.count = 0
+	if !reuse_push(walk, pending, {index = body}, source) do return source, "allocation limit"
+	for pending.count > 0 {
+		pending.count -= 1
+		work := pending.items[pending.count]
+		if walk.remaining_nodes^ <= 0 || walk.nodes >= REUSE_NODE_LIMIT do return source, "node limit"
+		walk.remaining_nodes^ -= 1
+		walk.nodes += 1
+		source.node = work.index
+		node := file.ast.nodes[work.index]
+		if work.siblings && !reuse_push(walk, pending, {index = node.next, siblings = true}, source) do return source, "allocation limit"
+		mask := parser.node_child_mask(node.kind)
+		argument := node.b
+		token := file.ast.tokens[node.token].kind
+		recognized := true
+		#partial switch node.kind {
+		case .Stmt_Block, .Stmt_Expr, .Stmt_Return, .Stmt_If, .If_Clause:
+		case .Stmt_Var_Decl:
+			recognized = node.c != 0
+			for local := node.a; local != 0; local = file.ast.nodes[local].next {
+				recognized = recognized && reuse_private_scalar(program, file.node_symbols[local])
+			}
+			mask = parser.AST_CHILD_C
+		case .Expr_Ident:
+			recognized = reuse_private_scalar(program, file.node_symbols[work.index])
+		case .Expr_Int, .Expr_Bool, .Expr_Ternary:
+		case .Expr_Unary:
+			recognized = token == .Plus || token == .Minus || token == .Tilde || token == .Bang
+		case .Expr_Binary:
+			#partial switch token {
+			case .Plus, .Minus, .Star, .Plus_Pipe, .Minus_Pipe, .Star_Pipe,
+				.Ampersand, .Pipe, .Tilde, .Ampersand_Tilde, .Shift_Left, .Shift_Right,
+				.Equal_Equal, .Bang_Equal, .Less, .Less_Equal, .Greater, .Greater_Equal, .Logical_And, .Logical_Or:
+			case: recognized = false
+			}
+		case .Expr_Call:
+			target := reuse_direct_target(program, file, work.index)
+			mask = parser.AST_CHILD_B
+			if symbol == root && target != 0 && reuse_scalar_expectation(program, file, root, target, template, argument) {
+				argument = file.ast.nodes[argument].next
+				boundaries^ += 1
+			} else if target != 0 {
+				call_signature := &program.types[file.node_types[node.a]]
+				arity := u32(0)
+				for value := argument; value != 0; value = file.ast.nodes[value].next do arity += 1
+				recognized = reuse_scalar_signature(program, call_signature) && arity == call_signature.field_count &&
+					program.symbols[target].comptime_arg_mask == 0
+				if recognized {
+					call := source
+					call.target = target
+					reuse_enqueue(walk, target, call)
+				}
+			} else {
+				recognized = checker.node_sym_is_type(file.node_symbols[work.index]) && reuse_scalar_type(program, file.node_types[work.index])
+			}
+		case: recognized = false
+		}
+		if !recognized do return source, "operation outside scalar subset"
+		children := [4]u32 {node.a, argument, node.c, node.d}
+		for position := 3; position >= 0; position -= 1 {
+			if mask & (parser.AST_CHILD_A << u32(position)) == 0 do continue
+			if !reuse_push(walk, pending, {index = children[position], siblings = true}, source) do return source, "allocation limit"
+		}
+	}
+	return {}, ""
+}
+
+reuse_report_scalar :: proc(output: ^strings.Builder, walk: ^Reuse_Walk, pending: ^collections.Stack(Reuse_Node), root, runner: u32) {
+	if len(walk.queued) == 0 do return
+	program := walk.program
+	walk.evidence = {}
+	walk.nodes = 0
+	reuse_enqueue(walk, root, {})
+	template := u32(0)
+	if runner != 0 && reuse_library_symbol(program, runner, "std:testing", "run_tests") {
+		template = checker.lookup_module_symbol(program, program.symbols[runner].module_index, "expect_value")
+	}
+	boundaries := 0
+	source: Reuse_Source
+	reason := ""
+	for index := u32(0); index < walk.queue.count && len(reason) == 0; index += 1 {
+		source, reason = reuse_scalar_scan(walk, index + 1, root, template, pending, &boundaries)
+	}
+	if len(reason) > 0 {
+		_, _ = format.write_builder(output, "    scalar proof: {} (", reason)
+		reuse_write_path(output, walk, source)
+		_, _ = strings.builder_write_string(output, ")\n")
+	} else if walk.evidence[Reuse_Kind.Allocation].count != 0 || walk.evidence[Reuse_Kind.Procedure_Limit].count != 0 {
+		_, _ = strings.builder_write_string(output, "    scalar proof: incomplete graph\n")
+	} else {
+		_, _ = format.writeln_builder(output, "    scalar proof: closed scalar operations; expectation boundaries={}", boundaries)
+	}
+	for index in 0..<walk.queue.count do walk.queued[walk.queue.items[index].symbol] = false
+	walk.queue.count = 0
+}

@@ -148,21 +148,26 @@ procedure :: proc(...) {
 
 `formula test --explain-reuse` reports each file and mode in folder order. It always runs the same jobs.
 Read the checked entry and test table from the generated program. Resolve the runner and wrappers through checked call targets.
-Report the runner and cleanup separately from the tests. The runner reads the environment and dispatches tests and cleanup callbacks indirectly.
-Host startup and global initializers are outside the walk. Report invocation counts only from the runner summary.
+Report three parts: the harness graph, resolved table rows and a dependency graph for each resolved test root.
+The table proves which procedures the normal runner dispatch can select. It does not resolve cleanup or trap child callbacks.
+List checked `@(init)` roots apart from the runner and tests. The native entry stub and implicit operations remain outside the proof.
+Report invocation counts only from the runner summary.
 
-Walk checked test bodies and their direct callees in breadth-first order. Start with the test table order.
-Count each checked procedure once per image, including shared callees and recursive procedures.
-Stop beyond eight direct edges, 512 queued procedures or 100,000 syntax nodes. Report each limit that cuts the walk.
-Report facts for explicit state access, verified host APIs and foreign, assembly or syscall boundaries.
+Walk checked bodies in breadth-first order. Count each concrete procedure once per root, including recursive procedures.
+Retain the first incoming call edge to show a shortest witness path. The same shared helper can give a reason for several roots.
+Bound work by procedure and node counts, rather than call depth. Report each limit that cuts the walk.
+Report explicit state access, verified host APIs and foreign, assembly or syscall boundaries as facts.
 An API fact describes a reachable call site, not a call that ran or an input that it consumed.
-Report counts per kind and one source witness with its test root and declaring procedure.
-Keep coverage gaps separate: indirect calls, unavailable bodies, generated syntax outside the walk, and traversal limits.
-The walk does not model aliases, implicit operations, omitted default arguments or runtime branch outcomes.
-Use the call node's checked target for direct edges. Never interpret a record selector's field index as a declaration.
-Treat conversions separately from procedure calls. Walk assertions like other code, including state updates and unresolved callbacks.
+Keep gaps separate from facts. A directly invoked plain procedure literal has a checked target.
+A mutable procedure slot does not prove a call target, even with a known initial value.
+Follow an omitted default from a proven positional binding in its declaration file. Report complex binding shapes as gaps when a default can run.
+Bound the static data claims to referenced globals. Distinguish zero storage, literal scalar data and direct procedure relocations.
+Other initial data remains unclassified. Compile-time inputs and the relocated image are outside this source walk.
 
-Do not rank or certify tests for reuse from this report. An empty set of facts only describes the scope of the walk.
+A separate scalar proof covers a restricted set of checked integer and boolean operations with private locals.
+For a resolved scalar `testing.expect_value` instance, prove the two values and identify the call as an expectation boundary.
+The test state and the reporting code remain outside that proof.
+The dependency graph still follows the actual expectation body. No root classification grants permission to skip an image.
 Write the evidence outside the program arena before the worker resets it. Copy the report into the mode result before the next job.
 A missing summary leaves the invocation count unknown. A job without an image has no result to reuse.
 See [the storage gate](program_properties.md#5-test-reuse-explain-eligibility-without-suppressing-a-run).

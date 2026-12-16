@@ -365,9 +365,11 @@ Report `not applicable` for that file. Keep its checks and failures in normal to
 
 1. Start with `unknown runner`. Inspect the actual reachable startup, wrapper, test and teardown code.
    Classify test-body evidence separately from harness evidence. A literal arithmetic test inside an unclassified harness is still ineligible.
-2. Accept as a body candidate only integer operations with defined behavior over closed inputs and private initialized locals.
-   Track reads and writes to mutable globals, context, external operations, address observations, unknown calls and task creation as exclusions.
-   A known host read disqualifies even when the same value was observed twice. Unrecognized operations disqualify rather than disappearing.
+2. Keep the resolved table rows separate from the runner and the dependencies of each test root.
+   The rows resolve a dispatch set for the normal runner. They do not prove which tests run or resolve other callbacks.
+   Use traversal budgets, with no depth cutoff. Report paths and distinguish a procedure relocation from a proven call target.
+   For a positive scalar result, accept only checked operations in the proven subset. An expectation boundary proves only its value expressions.
+   Continue to report all known dependencies below that boundary. Neither a positive scalar result nor an empty graph establishes image reuse.
 3. Isolate runner-owned reporting only after a separate audit proves its observable output and status are replayable.
    Today's generated wrappers and `std:testing` calls are not automatically trusted. If all real images remain ineligible, report that result.
 4. Sort reasons by execution stage and stable location. Keep a primary reason plus counts. Copy them into the ordered job result.

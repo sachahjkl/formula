@@ -382,17 +382,23 @@ Keep compiler qualification and determinism checks independent of reuse.
 
 ### Command and accounting
 
-**Target, report only.** Use ordinary `@(test)` procedures. The unit displayed is the runner image, not the procedure.
-For this example, `arithmetic.fm` contains one closed integer test. `counter.fm` contains two tests sharing a global counter.
+**Report only.** The unit of reuse is still the runner image. The report lists each selected test-table row under that image.
+For example, the shift checks in `tests/arithmetic.fm` pass closed scalar values to `testing.expect_value`.
+The divide checks remain outside the scalar subset because division can trap.
 
 ```text
-$ formula test tests --mode debug --explain-reuse
-arithmetic.fm [debug]: ineligible (runner not classified; body: closed integer candidate)
-counter.fm [debug]: ineligible (shared mutable state: counter)
-3 tests passed · 3 executed · 0 reused
+$ formula test tests/arithmetic.fm --mode debug --explain-reuse
+...
+  image closure: unproved (native startup, implicit operations and relocated image outside proof)
+...
+  dispatch row 4: t.test_shifts@tests/arithmetic.fm:37:1
+...
+    scalar proof: closed scalar operations; expectation boundaries=3
+...
+  runner: executed=16 failed=0
 ```
 
-`candidate` is a measurement opportunity, never permission to skip. Unknown runner behavior gives `ineligible (runner not classified)`.
+The scalar proof covers the inputs to the expectations. It does not cover test state, output, termination or the whole image.
 The flag must not read or publish saved results. Preserve the normal exit status on a failing test.
 
 **Deferred output.** A future verified hit for the first image gives `3 tests passed · 2 executed · 1 reused`.
