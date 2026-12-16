@@ -144,6 +144,16 @@ procedure :: proc(...) {
 - **A negative test checks each error.** Until 2026-12-09 the old `// error:` passed on the first error of any kind, and 50 of the 80 negative tests no longer produced their error. A test that the compiler fails for a reason of the compiler is a fault, which its marks keep visible, not a stale text to accept.
 - **A known fault stays in `tests/`.** A test that does not run is forgotten; a file with `fault` and `missing` marks runs each time and says when its fault is gone.
 
+## Reusing an executable
+
+Only an explicit `formula test --cache always` can skip emission. Both checks, annotations and IR comparisons still run.
+Key the executable after checking the generated harness. Include its exact source, the file root, compiler identity,
+target, mode, options and the checked program content. Never use a build manifest to skip reading the current inputs.
+Skip programs with compile-time execution, resources, vendor pins, workspaces or diagnostics. Do not publish linked images.
+Keep qualification runs independent. Check the stored image digest before restoring it to the normal job path.
+With `--cache verify`, emit and compare before running. The cache holds compiler output, never a pass or captured output.
+The child still sees the current environment, filter and files. A failed test can reuse the same code and fail again.
+
 ## Explaining test reuse
 
 `formula test --explain-reuse` reports each file and mode in folder order. It always runs the same jobs.
