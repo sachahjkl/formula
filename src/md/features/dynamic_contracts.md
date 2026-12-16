@@ -5,6 +5,13 @@ Check the selected procedure at entry, before its body. A wrapper inherits the e
 This puts the name and declaration of the actual callback in the trap report, even after inlining.
 An address table at each indirect call would keep unused procedures alive and grow with the number of possible targets.
 
+An omitted argument runs its default expression in the caller, even when the procedure is declared in another file.
+Use the checked call signature to find omitted arguments. A supplied value suppresses its default.
+An expansion already binds its omitted arguments to expressions in the expansion file.
+Report a contract violation at the call that omitted the argument. Use the declaration file to resolve calls inside the default.
+Visit each default once per omission site, so recursive defaults and repeated paths do not grow the walk.
+The blocking query uses the same default expressions and shows their source locations as evidence.
+
 The incoming [context](context.md) carries two bits. A blocking callback fails inside a nonblocking scope.
 A callback that requires active state fails outside an active scope. Both checks run in debug and release.
 The scope starts after the entry checks. A nested scope adds its bits to those of the caller.
