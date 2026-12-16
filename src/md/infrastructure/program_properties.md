@@ -539,6 +539,8 @@ The source file is part of a file-private declaration's identity.
 
 - Compare parameter order, types, calling convention, result layout, defaults and declared contracts independently of body text.
   Use nominal type keys for recursive references, not recursive expansion. Compare field order, offsets, size, alignment and enum values for layout.
+- Fingerprint non-contract attribute entries in source order. Ignore list separators and contract entries so adding a contract leaves the attribute fingerprint unchanged.
+  Compare that fingerprint and the checked contracts independently. A declaration can report both changes.
 - Fingerprint ordered tokens excluding trivia for body edits. Compare referenced declaration keys separately.
   Use tagged, length-delimited data with existing BLAKE3 support. Confirm candidate identity against actual keys.
   Identical bytes are not proof of semantic equivalence. `#line`, `#file`, caller locations, generated inputs and configuration can make a move observable.
