@@ -48,6 +48,7 @@ The pinned revision predates error enums. Apply the status declarations in
 `nix/modus-error-enums.patch` to the integration source. Each enum already names zero
 as success. The second patch records explicit discards from `migrate --rule E5087`.
 Generic bodies need explicit discards for `system.call` and two deferred calls to `memory_unmap`.
+Include the font adapter in `modus:trame_host`. Only a run with `TRAME_SOURCE` checks its six collection writes.
 Check both patches against the pinned tree. Remove them when the pin contains the edits.
 
 - **One checkout supplies both hashes and the reader.** `lexicon.lex` names `sachahjkl/modus`. `formulatool pin-modus <full-git-revision>` checks the revision that Nix returns before it updates `pins.lex`. It keeps the explicit fields and replaces only the commit, Nix archive hash and tree hash. It hashes the Nix store path with `std:vendor` so Formula needs no vendored copy of Modus.
