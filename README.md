@@ -145,6 +145,9 @@ To inspect a self-build, run this command from the repository root with the curr
 
 Select **Start** or press **Ctrl+R**. The window shows the time spent loading, checking and generating code for `src/driver`.
 Inspect the declarations, diagnostics, procedures, inputs, imports, modifications and output in their tabs.
+Open **Binary** to inspect the executable in memory. Select an ELF section or load segment, or a PE section or resource.
+The view starts in dark mode. Use the toolbar to switch themes without rebuilding.
+To inspect a Windows build on Linux, add `--define BUILD_WINDOWS=true`. For a Linux build on Windows, use `--define BUILD_WINDOWS=false`.
 For headless captures, add `--define HEADLESS=true`. The images go to `build/build-view*.png`.
 
 Build the self-hosted compiler directly with Nix:
