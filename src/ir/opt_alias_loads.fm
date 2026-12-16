@@ -3,6 +3,7 @@
 // Base-pointer and slot escape/alias analysis, dominator load/store
 // forwarding, and loop-invariant code motion (LICM).
 
+#import "std:math"
 #import "std:memory"
 #import "../checker"
 
@@ -133,7 +134,7 @@ opt_alias_analyze :: proc(function: ^Ir_Function, cfg: ^Ir_Cfg, arena: ^memory.A
 			if has_soa_cols && (op == .Store || op == .Vector_Store || op == .Call || op == .Copy || op == .Move_Memory || op == .Zero || op == .Fill_Zero) {
 				cur_soa_base = NO_VALUE
 			}
-			if op == .Load && Value_Id(function.operand_c[v]) == NO_VALUE {
+			if (has_no_alias || has_soa_cols) && op == .Load && Value_Id(function.operand_c[v]) == NO_VALUE {
 				base := ir_operand(function, Value_Id(function.operand_a[v]))
 				if has_no_alias && function.constants[v] == 0 && u32(base) < vcount && param_gid[base] != 0 {
 					nag[v] = param_gid[base]
@@ -470,8 +471,8 @@ opt_accesses_may_alias :: proc(function: #no_alias ^Ir_Function, alias: #no_alia
 	// A root that the facts never saw has no slot and no group, so it can address any memory.
 	if u32(a.root) >= alias.value_count || u32(b.root) >= alias.value_count do return true
 	vcount := function.value_count
-	slot_a := alias.slot_root[a.root] if (alias.has_slots && u32(a.root) < alias.value_count) else NO_VALUE
-	slot_b := alias.slot_root[b.root] if (alias.has_slots && u32(b.root) < alias.value_count) else NO_VALUE
+	slot_a := alias.slot_root[a.root] if alias.has_slots else NO_VALUE
+	slot_b := alias.slot_root[b.root] if alias.has_slots else NO_VALUE
 
 	// Two distinct stack slots never alias, even if escaped.
 	if slot_a != NO_VALUE && slot_b != NO_VALUE && slot_a != slot_b do return false
@@ -480,7 +481,7 @@ opt_accesses_may_alias :: proc(function: #no_alias ^Ir_Function, alias: #no_alia
 	if slot_b != NO_VALUE && alias.slot_escaped[slot_b] == 0 && slot_a != slot_b do return false
 
 	// #no_alias parameter bases belong to mutually disjoint alias groups.
-	if alias.has_no_alias && u32(a.root) < alias.value_count && u32(b.root) < alias.value_count {
+	if alias.has_no_alias {
 		ga := alias.no_alias_group[a.root]
 		gb := alias.no_alias_group[b.root]
 		if ga != gb {
@@ -503,7 +504,7 @@ opt_accesses_may_alias :: proc(function: #no_alias ^Ir_Function, alias: #no_alia
 	}
 
 	// Distinct field columns loaded from the same #soa slice snapshot never alias.
-	if alias.has_soa_cols && u32(a.root) < alias.value_count && u32(b.root) < alias.value_count {
+	if alias.has_soa_cols {
 		sga := alias.soa_group[a.root]
 		sgb := alias.soa_group[b.root]
 		if sga != 0 && sga == sgb && alias.soa_col[a.root] != alias.soa_col[b.root] do return false
@@ -549,7 +550,14 @@ Load_Fwd_Entry :: struct {
 	access: Opt_Access,
 	value:  Value_Id,
 	block:  Block_Id,
-	valid:  bool,
+}
+
+@(private = "file")
+Load_Fwd_Block :: struct {
+	first_load: u32,
+	load_end:   u32,
+	has_write:  bool,
+	visited:    bool,
 }
 
 opt_root_is_readonly :: proc(function: ^Ir_Function, program: ^checker.Program, root: Value_Id) -> bool #no_bounds_check {
@@ -573,20 +581,25 @@ opt_loads_forward_block :: proc(
 	program: ^checker.Program,
 	alias: ^Opt_Alias_Info,
 	blk: Block_Id,
-	visited: [^]u8,
+	blocks: [^]Load_Fwd_Block,
 	entries: ^[LOAD_FWD_MAX]Load_Fwd_Entry,
 	in_count: u32,
+	in_live: u64,
 	depth: u32,
 ) -> bool #no_bounds_check {
-	visited[blk] = 1
-	ecount      := in_count
+	blocks[blk].visited = true
+	ecount := in_count
+	live   := in_live
 
-	changed := false
-	ops     := function.ops
-	flags   := function.flags
-	list    := &function.block_instructions[blk]
-	items   := list.items
-	count   := list.count
+	changed    := false
+	ops        := function.ops
+	flags      := function.flags
+	list       := &function.block_instructions[blk]
+	items      := list.items
+	count      := list.count
+	first_load := count
+	load_end   := u32(0)
+	has_write  := false
 
 	for k in u32(0)..<count {
 		v  := items[k]
@@ -597,8 +610,9 @@ opt_loads_forward_block :: proc(
 			acc     := opt_access_of(function, v)
 			matched := NO_VALUE
 
-			for ei in u32(0)..<ecount {
-				if entries[ei].valid && opt_access_same(&entries[ei].access, &acc) {
+			for pending := live; pending != 0; pending &= pending - 1 {
+				ei := math.trailing_zeros(pending)
+				if opt_access_same(&entries[ei].access, &acc) {
 					matched = entries[ei].value
 					break
 				}
@@ -607,15 +621,22 @@ opt_loads_forward_block :: proc(
 			if matched != NO_VALUE {
 				ir_replace_with(function, v, matched)
 				changed = true
-			} else if ecount < LOAD_FWD_MAX {
-				entries[ecount] = Load_Fwd_Entry {access = acc, value = v, block = blk, valid = true}
-				ecount         += 1
+			} else {
+				first_load = min(first_load, k)
+				load_end   = k + 1
+				if ecount < LOAD_FWD_MAX {
+					entries[ecount] = Load_Fwd_Entry {access = acc, value = v, block = blk}
+					live   |= u64(1) << ecount
+					ecount += 1
+				}
 			}
 		case .Store:
+			has_write = true
 			if (flags[v] & FLAG_VOLATILE) != 0 {
-				for ei in u32(0)..<ecount {
-					if entries[ei].valid && !opt_root_is_readonly(function, program, entries[ei].access.root) {
-						entries[ei].valid = false
+				for pending := live; pending != 0; pending &= pending - 1 {
+					ei := math.trailing_zeros(pending)
+					if !opt_root_is_readonly(function, program, entries[ei].access.root) {
+						live &= ~(u64(1) << ei)
 					}
 				}
 
@@ -623,58 +644,70 @@ opt_loads_forward_block :: proc(
 			}
 			acc    := opt_access_of(function, v)
 			stored := ir_operand(function, Value_Id(function.operand_b[v]))
-			insertion_index := ecount
 
-			for ei in u32(0)..<ecount {
-				if entries[ei].valid && !opt_accesses_may_alias(function, alias, &entries[ei].access, &acc) do continue
-				entries[ei].valid = false
-				insertion_index   = min(insertion_index, ei)
+			for pending := live; pending != 0; pending &= pending - 1 {
+				ei := math.trailing_zeros(pending)
+				if opt_accesses_may_alias(function, alias, &entries[ei].access, &acc) {
+					live &= ~(u64(1) << ei)
+				}
 			}
 
+			insertion_index := u32(math.trailing_zeros(~live))
 			if insertion_index < LOAD_FWD_MAX {
-				entries[insertion_index] = Load_Fwd_Entry {access = acc, value = stored, block = blk, valid = true}
+				entries[insertion_index] = Load_Fwd_Entry {access = acc, value = stored, block = blk}
+				live |= u64(1) << insertion_index
 				if insertion_index == ecount do ecount += 1
 			}
 		case .Vector_Store:
-			if ecount == 0 do continue
+			if live == 0 do continue
 			acc := opt_access_of(function, v)
 
-			for ei in u32(0)..<ecount {
-				if entries[ei].valid && opt_accesses_may_alias(function, alias, &entries[ei].access, &acc) {
-					entries[ei].valid = false
+			for pending := live; pending != 0; pending &= pending - 1 {
+				ei := math.trailing_zeros(pending)
+				if opt_accesses_may_alias(function, alias, &entries[ei].access, &acc) {
+					live &= ~(u64(1) << ei)
 				}
 			}
 		case .Copy, .Zero:
-			if ecount == 0 do continue
+			has_write = true
+			if live == 0 do continue
 			dst_base := ir_operand(function, Value_Id(function.operand_a[v]))
 			dst_acc  := opt_peel_addr(function, dst_base, NO_VALUE, 0, 0, i64(function.operand_c[v]), .Void)
 
-			for ei in u32(0)..<ecount {
-				if entries[ei].valid && !opt_root_is_readonly(function, program, entries[ei].access.root) {
+			for pending := live; pending != 0; pending &= pending - 1 {
+				ei := math.trailing_zeros(pending)
+				if !opt_root_is_readonly(function, program, entries[ei].access.root) {
 					if opt_accesses_may_alias(function, alias, &entries[ei].access, &dst_acc) {
-						entries[ei].valid = false
+						live &= ~(u64(1) << ei)
 					}
 				}
 			}
 		case .Call, .Intrinsic:
-			if ecount == 0 || (op == .Call && (flags[v] & FLAG_CALL_PURE) != 0) do continue
+			if op == .Call && (flags[v] & FLAG_CALL_PURE) != 0 do continue
+			has_write = true
+			if live == 0 do continue
 
 			// Calls cannot modify readonly memory or non-escaped stack slots.
-			for ei in u32(0)..<ecount {
-				if !entries[ei].valid do continue
+			for pending := live; pending != 0; pending &= pending - 1 {
+				ei   := math.trailing_zeros(pending)
 				root := entries[ei].access.root
 				if opt_root_is_readonly(function, program, root) do continue
 				if opt_root_is_nonescaped_slot(function, alias, root) do continue
-				entries[ei].valid = false
+				live &= ~(u64(1) << ei)
 			}
 		case .Move_Memory, .Fill_Zero:
-			for ei in u32(0)..<ecount {
-				if entries[ei].valid && !opt_root_is_readonly(function, program, entries[ei].access.root) {
-					entries[ei].valid = false
+			has_write = true
+
+			for pending := live; pending != 0; pending &= pending - 1 {
+				ei := math.trailing_zeros(pending)
+				if !opt_root_is_readonly(function, program, entries[ei].access.root) {
+					live &= ~(u64(1) << ei)
 				}
 			}
 		}
 	}
+
+	blocks[blk] = Load_Fwd_Block {.first_load, .load_end, .has_write, visited = true}
 
 	// Propagate live load/store state into single-predecessor successors (bounded depth, zero copy for 1-succ Jump!).
 	if depth < LOAD_FWD_MAX_DEPTH && ecount > 0 {
@@ -683,33 +716,36 @@ opt_loads_forward_block :: proc(
 			top := ops[term]
 			if top == .Jump {
 				s := Block_Id(function.operand_a[term])
-				if u32(s) < function.block_count && s != blk && visited[s] == 0 && function.block_predecessors[s].count == 1 {
-					if opt_loads_forward_block(function, program, alias, s, visited, entries, ecount, depth + 1) {
+				if u32(s) < function.block_count && s != blk && !blocks[s].visited && function.block_predecessors[s].count == 1 {
+					if opt_loads_forward_block(function, program, alias, s, blocks, entries, ecount, live, depth + 1) {
 						changed = true
 					}
 				}
 			} else if top == .Branch {
 				tb   := Block_Id(function.operand_b[term])
 				fb   := Block_Id(function.operand_c[term])
-				t_go := u32(tb) < function.block_count && tb != blk && visited[tb] == 0 && function.block_predecessors[tb].count == 1
-				f_go := u32(fb) < function.block_count && fb != blk && fb != tb && visited[fb] == 0 && function.block_predecessors[fb].count == 1
+				t_go := u32(tb) < function.block_count && tb != blk && !blocks[tb].visited && function.block_predecessors[tb].count == 1
+				f_go := u32(fb) < function.block_count && fb != blk && fb != tb && !blocks[fb].visited && function.block_predecessors[fb].count == 1
 				if t_go && f_go {
 					saved: [LOAD_FWD_MAX]Load_Fwd_Entry = ---
 
-					for ei in u32(0)..<ecount do saved[ei] = entries[ei]
+					for pending := live; pending != 0; pending &= pending - 1 {
+						ei       := math.trailing_zeros(pending)
+						saved[ei] = entries[ei]
+					}
 
-					if opt_loads_forward_block(function, program, alias, tb, visited, entries, ecount, depth + 1) {
+					if opt_loads_forward_block(function, program, alias, tb, blocks, entries, ecount, live, depth + 1) {
 						changed = true
 					}
-					if opt_loads_forward_block(function, program, alias, fb, visited, &saved, ecount, depth + 1) {
+					if opt_loads_forward_block(function, program, alias, fb, blocks, &saved, ecount, live, depth + 1) {
 						changed = true
 					}
 				} else if t_go {
-					if opt_loads_forward_block(function, program, alias, tb, visited, entries, ecount, depth + 1) {
+					if opt_loads_forward_block(function, program, alias, tb, blocks, entries, ecount, live, depth + 1) {
 						changed = true
 					}
 				} else if f_go {
-					if opt_loads_forward_block(function, program, alias, fb, visited, entries, ecount, depth + 1) {
+					if opt_loads_forward_block(function, program, alias, fb, blocks, entries, ecount, live, depth + 1) {
 						changed = true
 					}
 				}
@@ -765,35 +801,8 @@ opt_block_range_clobbers :: proc(function: ^Ir_Function, program: ^checker.Progr
 // Forwards non-volatile loads from dominating blocks into multi-predecessor merge blocks when every
 // path from the dominating load to the merge block is proven alias-free (e.g. `knucleotide` `e.count`).
 @(private = "file")
-opt_loads_forward_dominators :: proc(function: ^Ir_Function, program: ^checker.Program, cfg: ^Ir_Cfg, alias: ^Opt_Alias_Info) -> bool #no_bounds_check {
+opt_loads_forward_dominators :: proc(function: ^Ir_Function, program: ^checker.Program, cfg: ^Ir_Cfg, alias: ^Opt_Alias_Info, blocks: [^]Load_Fwd_Block) -> bool #no_bounds_check {
 	if function.block_count < 3 do return false
-	raw_flags      := memory.arena_allocate_bytes(function.arena, int(function.block_count) * 2, 1) or_return
-	has_load       := raw_data(raw_flags)
-	has_write      := ([^]u8)(uintptr(raw_data(raw_flags)) + uintptr(function.block_count))
-	any_merge_load := false
-
-	for r in u32(0)..<cfg.reachable_count {
-		blk  := cfg.order[r]
-		list := &function.block_instructions[blk]
-		ld   := u8(0)
-		wr   := u8(0)
-
-		for k in u32(0)..<list.count {
-			v  := list.items[k]
-			op := function.ops[v]
-			if op == .Load && (function.flags[v] & FLAG_VOLATILE) == 0 {
-				ld = 1
-			} else if op == .Store || op == .Copy || op == .Zero || op == .Move_Memory || op == .Fill_Zero || (ir_op_is_call(op) && !(op == .Call && (function.flags[v] & FLAG_CALL_PURE) != 0)) {
-				wr = 1
-			}
-		}
-
-		has_load[blk]  = ld
-		has_write[blk] = wr
-		if ld != 0 && function.block_predecessors[blk].count >= 2 do any_merge_load = true
-	}
-
-	if !any_merge_load do return false
 
 	changed := false
 	bfs_queue: [16]Block_Id = ---
@@ -801,10 +810,10 @@ opt_loads_forward_dominators :: proc(function: ^Ir_Function, program: ^checker.P
 
 	for r in u32(0)..<cfg.reachable_count {
 		blk := cfg.order[r]
-		if has_load[blk] == 0 || function.block_predecessors[blk].count < 2 do continue
+		if blocks[blk].load_end == 0 || function.block_predecessors[blk].count < 2 do continue
 		list := &function.block_instructions[blk]
 
-		for k in u32(0)..<list.count {
+		for k in blocks[blk].first_load..<blocks[blk].load_end {
 			v := list.items[k]
 			if function.ops[v] != .Load || (function.flags[v] & FLAG_VOLATILE) != 0 do continue
 			v_kind  := function.types[v]
@@ -822,12 +831,12 @@ opt_loads_forward_dominators :: proc(function: ^Ir_Function, program: ^checker.P
 
 			for _ in 0..<4 {
 				if dom == NO_BLOCK || dom == blk do break
-				if has_load[dom] != 0 {
+				if blocks[dom].load_end != 0 {
 					dlist     := &function.block_instructions[dom]
 					match_val := NO_VALUE
 					match_idx := u32(0)
 
-					for dk := int(dlist.count) - 1; dk >= 0; dk -= 1 {
+					for dk := int(blocks[dom].load_end) - 1; dk >= int(blocks[dom].first_load); dk -= 1 {
 						dv := dlist.items[dk]
 						if function.ops[dv] == .Load && function.types[dv] == v_kind && function.constants[dv] == v_disp && function.flags[dv] == v_flags &&
 						ir_operand(function, Value_Id(function.operand_a[dv])) == v_a {
@@ -849,11 +858,11 @@ opt_loads_forward_dominators :: proc(function: ^Ir_Function, program: ^checker.P
 						}
 						if !blk_clobber_checked {
 							blk_clobber_checked = true
-							if has_write[blk] != 0 && opt_block_range_clobbers(function, program, alias, blk, 0, k, acc) do break
+							if blocks[blk].has_write && opt_block_range_clobbers(function, program, alias, blk, 0, k, acc) do break
 						}
 						// Verify no clobber in `dom` after `match_val`, nor in any block strictly between `dom` and `blk`.
 						clean := true
-						if has_write[dom] != 0 && opt_block_range_clobbers(function, program, alias, dom, match_idx + 1, dlist.count, acc) {
+						if blocks[dom].has_write && opt_block_range_clobbers(function, program, alias, dom, match_idx + 1, dlist.count, acc) {
 							clean = false
 						}
 						if clean {
@@ -882,7 +891,7 @@ opt_loads_forward_dominators :: proc(function: ^Ir_Function, program: ^checker.P
 							for clean && q_head < q_tail {
 								mid    := bfs_queue[q_head]
 								q_head += 1
-								if has_write[mid] != 0 && opt_block_range_clobbers(function, program, alias, mid, 0, function.block_instructions[mid].count, acc) {
+								if blocks[mid].has_write && opt_block_range_clobbers(function, program, alias, mid, 0, function.block_instructions[mid].count, acc) {
 									clean = false
 									break
 								}
@@ -955,7 +964,7 @@ opt_loads_forward :: proc(function: ^Ir_Function, program: ^checker.Program, cfg
 				ir_replace_with(function, v, matched)
 				changed = true
 			} else if ro_count < LOAD_FWD_MAX {
-				ro_entries[ro_count] = Load_Fwd_Entry {access = acc, value = v, block = blk, valid = true}
+				ro_entries[ro_count] = Load_Fwd_Entry {access = acc, value = v, block = blk}
 				ro_count += 1
 			}
 		}
@@ -971,25 +980,24 @@ opt_loads_forward :: proc(function: ^Ir_Function, program: ^checker.Program, cfg
 		local_alias, alias_ok = opt_alias_analyze(function, cfg, function.arena)
 		alias = &local_alias
 	}
-	raw_vis, vis_ok := memory.arena_allocate_bytes(function.arena, int(function.block_count + 1), 1)
-	if alias_ok && vis_ok {
-		visited := raw_data(raw_vis)
+	raw_blocks, blocks_ok := memory.arena_allocate_bytes(function.arena, int(function.block_count) * size_of(Load_Fwd_Block), align_of(Load_Fwd_Block))
+	if alias_ok && blocks_ok {
+		blocks := ([^]Load_Fwd_Block)(raw_data(raw_blocks))
 		work_entries: [LOAD_FWD_MAX]Load_Fwd_Entry = ---
 
 		for r in u32(0)..<cfg.reachable_count {
 			blk := cfg.order[r]
-			if visited[blk] != 0 do continue
-			if opt_loads_forward_block(function, program, alias, blk, visited, &work_entries, 0, 0) {
+			if blocks[blk].visited do continue
+			if opt_loads_forward_block(function, program, alias, blk, blocks, &work_entries, 0, 0, 0) {
 				changed = true
 			}
 		}
 
-		if opt_loads_forward_dominators(function, program, cfg, alias) {
+		if opt_loads_forward_dominators(function, program, cfg, alias, blocks) {
 			changed = true
 		}
 	}
 
-	if changed do ir_resolve_operands(function)
 	return changed
 }
 

@@ -189,17 +189,19 @@ sroa_analyze_escapes :: proc(function: ^Ir_Function, slot_map: [^]u8, slot_infos
 		for k in u32(0)..<count {
 			v  := items[k]
 			op := ops[v]
-			if op == .Load || op == .Store || op == .Zero || op == .Slot_End {
+			if op == .Slot_End {
 				accesses[used] = v
 				used += 1
+				continue
 			}
-			if op == .Nop || op == .Slot_End do continue
+			if op == .Nop do continue
 			if op == .Load || op == .Store {
 				if op == .Store {
 					// The stored value can make another slot escape.
 					sroa_escape_operand(function, op_b[v], slot_map, slot_infos)
 				}
-				s, disp := sroa_candidate_address(function, Value_Id(op_a[v]), slot_map)
+				address := Value_Id(op_a[v])
+				s, disp := sroa_candidate_address(function, address, slot_map)
 				if s != NO_VALUE && slot_map[s] != 0 {
 					si := &slot_infos[slot_map[s] - 1]
 					if !si.eligible do continue
@@ -216,14 +218,26 @@ sroa_analyze_escapes :: proc(function: ^Ir_Function, slot_map: [^]u8, slot_infos
 							si.eligible = false
 						} else {
 							field_accesses[v] = Sroa_Field_Access {slot_map[s], u8(field)}
+							accesses[used]    = v
+							used += 1
 						}
 					}
 					continue
+				}
+				if s == NO_VALUE && u32(address) < function.value_count {
+					address_op := ops[address]
+					// An earlier promoted load can change an unresolved address.
+					if address_op == .Add || address_op == .Load || address_op == .Nop {
+						accesses[used] = v
+						used += 1
+					}
 				}
 				// Only the index remains: the base and stored value were checked above.
 				sroa_escape_operand(function, op_c[v], slot_map, slot_infos)
 				continue
 			} else if op == .Zero {
+				accesses[used] = v
+				used    += 1
 				s, disp := sroa_candidate_address(function, Value_Id(op_a[v]), slot_map)
 				if s != NO_VALUE && slot_map[s] != 0 {
 					// A volatile zeroing (`#secure`) must reach memory, so its slot stays in memory. No run test sees this
@@ -263,6 +277,15 @@ sroa_analyze_escapes :: proc(function: ^Ir_Function, slot_map: [^]u8, slot_infos
 	}
 
 	starts[function.block_count] = used
+}
+
+@(private = "file")
+sroa_write_definition :: proc(row: ^[^]Value_Id, own_row: [^]Value_Id, row_size: int, field: u32, definition: Value_Id) #expand {
+	if row^ != own_row {
+		_    = memory.bytes_copy(([^]u8)(own_row)[:row_size], ([^]u8)(row^)[:row_size])
+		row^ = own_row
+	}
+	row^[field] = definition
 }
 
 sroa_promote :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
@@ -427,10 +450,12 @@ sroa_promote :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
 		if needs_phi do phis_in_block += 1
 	}
 
-	// Allocate per-(block, phi_var) table ONLY for variables that actually need phis across blocks.
+	// Reserve rows only for variables that need phis across blocks.
 	defs: [^]Value_Id
+	block_defs: [^][^]Value_Id
 	phi_var_slot: [^]u32
 	phi_vars: [^]u32
+	row_size       := int(phis_in_block) * size_of(Value_Id)
 	sroa_phi_count := u32(0)
 	if phis_in_block > 0 {
 		operand_words := u64(0)
@@ -446,15 +471,18 @@ sroa_promote :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
 		if required > 0xffff_ffff do return false
 		if required > u64(function.extra.capacity) && !u32_list_grow(arena, &function.extra, u32(required)) do return false
 		ir_values_grow(function, sroa_phi_count + total_vars)
-		defs_raw, ok2   := memory.arena_allocate_bytes_uninitialized(arena, int(blocks * phis_in_block) * 4, 4)
+		defs_raw, ok2   := memory.arena_allocate_bytes_uninitialized(arena, (int(blocks) + 1) * row_size, align_of(Value_Id))
+		rows, ok_rows   := memory.arena_allocate_slice_uninitialized(arena, [^]Value_Id, int(blocks))
 		pvs_raw, ok_pvs := memory.arena_allocate_bytes_uninitialized(arena, int(total_vars) * 4, 4)
 		pv_raw, ok_pv   := memory.arena_allocate_bytes_uninitialized(arena, int(phis_in_block) * 4, 4)
-		if !ok2 || !ok_pvs || !ok_pv do return false
-		defs = ([^]Value_Id)(raw_data(defs_raw))
+		if !ok2 || !ok_rows || !ok_pvs || !ok_pv do return false
+		defs       = ([^]Value_Id)(raw_data(defs_raw))
+		block_defs = raw_data(rows)
+		missing   := ([^]Value_Id)(&defs[int(blocks) * int(phis_in_block)])
 
-		for i in u32(0)..<blocks * phis_in_block {
-			defs[i] = NO_VALUE
-		}
+		for slot in u32(0)..<phis_in_block do missing[slot] = NO_VALUE
+
+		for block in u32(0)..<blocks do block_defs[block] = missing
 
 		phi_var_slot = ([^]u32)(raw_data(pvs_raw))
 		phi_vars     = ([^]u32)(raw_data(pv_raw))
@@ -475,19 +503,21 @@ sroa_promote :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
 	sroa_phi_count = 0
 
 	for r in u32(0)..<cfg.reachable_count {
-		blk   := cfg.order[r]
-		preds := &function.block_predecessors[blk]
+		blk     := cfg.order[r]
+		preds   := &function.block_predecessors[blk]
+		own_row := ([^]Value_Id)(&defs[int(blk) * int(phis_in_block)])
+		row     := own_row
+
 		if preds.count >= 2 {
 			if phis_in_block > 0 {
-				first      := function.value_count
-				blk_base   := u32(blk) * phis_in_block
-				first_base := u32(preds.items[0]) * phis_in_block
+				first     := function.value_count
+				first_row := block_defs[preds.items[0]]
 
 				for slot in u32(0)..<phis_in_block {
-					value := defs[first_base + slot]
+					value := first_row[slot]
 
 					for index := u32(1); index < preds.count && value != NO_VALUE; index += 1 {
-						if defs[u32(preds.items[index]) * phis_in_block + slot] != value do value = NO_VALUE
+						if block_defs[preds.items[index]][slot] != value do value = NO_VALUE
 					}
 
 					if value == NO_VALUE {
@@ -497,7 +527,7 @@ sroa_promote :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
 						// Keep the field index until back edges have definitions.
 						function.extra.items[plist + 1] = slot
 					}
-					defs[blk_base + slot] = value
+					row[slot] = value
 				}
 
 				count := function.value_count - first
@@ -511,20 +541,14 @@ sroa_promote :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
 			}
 		} else if preds.count == 1 {
 			if phis_in_block > 0 {
-				pred      := preds.items[0]
-				blk_base  := u32(blk) * phis_in_block
-				pred_base := u32(pred) * phis_in_block
-
-				for pvi in u32(0)..<phis_in_block {
-					defs[blk_base + pvi] = defs[pred_base + pvi]
-				}
+				row = block_defs[preds.items[0]]
 			}
 		} else {
 			for vi in u32(0)..<total_vars {
 				if !var_is_local[vi] {
 					z := ir_constant_new(function, var_types[vi], 0)
 					if var_needs_phi[vi] {
-						defs[u32(blk) * phis_in_block + phi_var_slot[vi]] = z
+						row[phi_var_slot[vi]] = z
 					} else {
 						single_defs[vi] = z
 					}
@@ -537,14 +561,11 @@ sroa_promote :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
 			v  := accesses[k]
 			op := function.ops[v]
 			if op == .Load || op == .Store {
-				addr := Value_Id(function.operand_a[v])
-				if u32(addr) >= function.value_count do continue
-				address_op := function.ops[addr]
-				access: Sroa_Field_Access
-				if address_op == .Slot {
-					// Promotion does not replace a Slot, so its field index stays valid.
-					access = field_accesses[v]
-				} else if address_op == .Add || address_op == .Nop {
+				access := field_accesses[v]
+				if access.slot == 0 {
+					addr       := Value_Id(function.operand_a[v])
+					address_op := function.ops[addr]
+					if address_op != .Add && address_op != .Nop do continue
 					slot, displacement := sroa_slot_addr(function, addr)
 					if u32(slot) >= vcount || slot_map[slot] == 0 do continue
 					slot_index := slot_map[slot]
@@ -553,18 +574,17 @@ sroa_promote :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
 					if field == IR_NO_INDEX do continue
 					access = Sroa_Field_Access {slot_index, u8(field)}
 				}
-				if access.slot == 0 do continue
 				base := field_base[access.slot - 1]
 				if base == IR_NO_INDEX do continue
 				vi := base + u32(access.field)
 				if op == .Load {
-					cur := defs[u32(blk) * phis_in_block + phi_var_slot[vi]] if var_needs_phi[vi] else single_defs[vi]
+					cur := row[phi_var_slot[vi]] if var_needs_phi[vi] else single_defs[vi]
 					if cur == NO_VALUE do cur = ir_constant_new(function, var_types[vi], 0)
 					ir_replace_with(function, v, cur)
 				} else {
 					stored := ir_operand(function, Value_Id(function.operand_b[v]))
 					if var_needs_phi[vi] {
-						defs[u32(blk) * phis_in_block + phi_var_slot[vi]] = stored
+						sroa_write_definition(&row, own_row, row_size, phi_var_slot[vi], stored)
 					} else {
 						single_defs[vi] = stored
 					}
@@ -584,7 +604,7 @@ sroa_promote :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
 									vi := field_base[si] + fi
 									z  := ir_constant_new(function, var_types[vi], 0)
 									if var_needs_phi[vi] {
-										defs[u32(blk) * phis_in_block + phi_var_slot[vi]] = z
+										sroa_write_definition(&row, own_row, row_size, phi_var_slot[vi], z)
 									} else {
 										single_defs[vi] = z
 									}
@@ -603,6 +623,8 @@ sroa_promote :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
 				}
 			}
 		}
+
+		if phis_in_block > 0 do block_defs[blk] = row
 	}
 
 	// Back edges now have definitions. The block prefix holds the phis in reverse field order.
@@ -620,7 +642,7 @@ sroa_promote :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
 				slot  := function.extra.items[start]
 
 				for index in u32(0)..<preds.count {
-					value := defs[u32(preds.items[index]) * phis_in_block + slot]
+					value := block_defs[preds.items[index]][slot]
 					if value == NO_VALUE do value = ir_constant_new(function, var_types[phi_vars[slot]], 0)
 					function.extra.items[start + index] = u32(value)
 				}
@@ -630,7 +652,7 @@ sroa_promote :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
 
 	function.skipped_phis += possible_phis - sroa_phi_count
 	sroa_remove_trivial_phis(function, arena, sroa_phi_count)
-	ir_resolve_operands(function)
+	ir_nops_remove(function)
 	return true
 }
 
