@@ -149,7 +149,9 @@ procedure :: proc(...) {
 Only an explicit `formula test --cache always` can skip emission. Both checks, annotations and IR comparisons still run.
 Key the executable after checking the generated harness. Include its exact source, the file root, compiler identity,
 target, mode, options and the checked program content. Never use a build manifest to skip reading the current inputs.
-Skip programs with compile-time execution, resources, vendor pins, workspaces or diagnostics. Do not publish linked images.
+Skip programs with compile-time execution or generation directives, resources, used vendor pins, workspaces or diagnostics.
+Only the loader knows which files are source inputs. A leading angle bracket can be part of a real file name.
+Do not publish linked images. An unreadable entry fails verification. Only an absent entry can initialize the cache.
 Keep qualification runs independent. Check the stored image digest before restoring it to the normal job path.
 With `--cache verify`, emit and compare before running. The cache holds compiler output, never a pass or captured output.
 The child still sees the current environment, filter and files. A failed test can reuse the same code and fail again.
