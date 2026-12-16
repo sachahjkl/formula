@@ -216,6 +216,7 @@ growing exactly to the current count copies the entire index each time.
 - **A constant is a value**, with its bits in `constants`.
 - **A replaced value keeps its successor in `operand_a`.** Only `.Nop` uses this field as a replacement link. A discarded value stores `NO_VALUE`. No live instruction needs a separate link column. `ir_resolve_operands` forwards the operands before `ir_compact` makes the arrays dense.
   Compaction writes one byte per live value and block. Count those marks with `std:simd.count_byte` before allocating the maps. A dense function needs neither map.
+  Move the live values while assigning their IDs. Remap operands in the same order once both maps are complete.
 - **One table of operations**: `IR_OP_INFOS` gives the field kinds and the flags of each operation (effect, result, terminator, call), and `ir_op_info` reads it.
 - **One analysis of the control flow**: `ir_cfg_compute` (`ir/cfg.fm`) gives the reverse postorder, the dominators by the algorithm of Cooper, Harvey and Kennedy, and the natural loops with their depths. The passes and the allocator share it.
   The depth-first walk records when a block has no successor left. It can then finish that block without reading its terminator again.
