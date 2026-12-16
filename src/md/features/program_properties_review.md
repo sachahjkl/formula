@@ -326,3 +326,39 @@ The separate Linux Build View check found three E5418 diagnostics on paths to th
 - **Errors.** A switch that lists every named member can still fall through for an unnamed enum value.
   An inner loop exit does not prove that the outer loop returns.
 - **Impact.** A target resolved from a local copy differs from its syntactic binding. That difference alone does not identify a default argument.
+
+### Second implementation review
+
+- **Effects.** Direct page allocation on Linux removed an opaque call edge. It still allocates.
+  Keep the primitive effect separate from the dispatch mechanism. Test a real page round trip under `@(nonblocking)`.
+  A local boxed as `any` can share storage. Its initializer no longer proves the target of later calls.
+- **Queries.** A full response ring separates computing a result from publishing it.
+  Check the request and its source revisions again before publishing. The path used to identify a buffer
+  and the path used to resolve its relative imports can differ.
+- **Slices.** A successful `data[:2]` has length two even if the original length is unknown.
+  The optimizer must still check that the original slice contains two elements.
+- **Services.** The isolated Trame trial at `eb777901` kept the public signatures.
+  The rename failure left the old profile visible. The directory sync failure left the new profile visible.
+  Both paths reported failure and removed temporary files. This distinction needs the real file operations between the two injection points.
+  The trial alone did not exercise a provider that returns from a nonreturning operation or a hidden state name that matches a public parameter.
+- **Tests.** On a generated case with 22,000 statements and a 4 MiB environment key, a fixed detail buffer reduced median peak memory
+  from 61,372 to 56,508 KiB over five debug runs. Both medians were 0.11 s.
+  A small report does not imply a small graph. Charge target resolution and argument matching to the same budget.
+- **Arenas.** Keep facts about empty paths before the first mark. After a successful acquisition, skip a repeated failure branch.
+  A reset can invalidate the bytes behind a view even if the procedure returns a copy of the view.
+- **Errors.** A discriminant can wrap to zero in its storage type. Interpret a return using its stored value before classifying it.
+  Compare the coverage of both summaries independently of the declaration graph.
+- **Impact.** Nested expansions need the outer invocation site. Multiple additions and removals at that site do not identify pairs.
+  Report the two sets separately unless one old and one new target remain.
+
+### Integration cases for the third cycle
+
+The second suite at `ff35a0cc` built 194 of 199 Modus modules in each mode. All five failures used the same
+contextless comparator in `trust_store`. A generic comparator constrained by `where #run` built the five modules
+but stopped inspection of the driver with E6107. Reject that design: inspection must work without executing project code.
+The guide's driver and IP parser queries now run in `tests/explain_cli.fm`.
+
+The last graph review found 11 direct and three transitive references to `qr.encode` in Trame.
+One and 16 threads produced identical JSON. A self-comparison produced no change events, with incomplete coverage.
+The 16 KiB test report showed four of 11 changelog tests and six of 21 archive tests. All tests ran in both cases.
+These results support targeted dependency inspection. They do not establish that a previous test result is reusable.
