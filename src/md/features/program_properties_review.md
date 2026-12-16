@@ -483,3 +483,68 @@ The median residual per block of ten quadruplets ranged from 1.30 to 1.39 CPU eq
 
 The candidate won 77/80 common-input pairs with a median paired saving of 16.25 ms.
 The self-build cleared the floor by 1.522 ms at the median. Neither series establishes a per-build guarantee.
+
+### IR and test runner follow-up at e066dba5
+
+The release profile on workhorse put folding, dead-code removal and escape analysis among the largest individual costs.
+Use `d899b015` as the input for both compilers. Pin one worker to CPU 4. Disable the build cache.
+The IR walks and fold change through `aa9fb516` reduced median user instructions from 10,355,462,413 to 10,278,656,009 over four runs.
+Each build matched the reference bytes. Reject two trials: counting listed values before compaction added 2.15 million instructions.
+Expanding the replacement check at each read added 54.68 million. Neither change improved the work count.
+
+The [choice proof](../infrastructure/program_properties.md) then removed six checks out of 1,126 across nine modules.
+In four million JSON unescapes it saved 0.26% of user instructions. Cycles did not show a stable improvement.
+This proof changes the generated image. Compare each compiler with its own single-thread output for determinism.
+
+#### Test memory
+
+Compare the baseline with its syntax cache disabled, the unmodified baseline, and the shared-cache change alone on that baseline.
+Use release compilers with `--threads N test build/ast-profile/corpus --mode debug --cache never`.
+Pin one worker to CPU 4 or 16 workers to CPUs 0–15. Use GNU time `%M` and `perf stat -e instructions:u`.
+The table gives medians of three runs. Peak RSS does not sum simultaneous child processes.
+
+| Syntax cache | 1 worker, MiB | 1 worker, billion instructions | 16 workers, MiB | 16 workers, billion instructions |
+|---|---:|---:|---:|---:|
+| Off | 90.7 | 39.92 | 250.8 | 40.01 |
+| Per job | 132.6 | 33.69 | 370.3 | 33.70 |
+| Shared, 24 MiB | 110.4 | 29.00 | 210.0 | 29.00 |
+
+Sharing saves memory over the per-job cache at both worker counts. With one worker it still costs 19.7 MiB over no cache.
+At 16 workers the shared variant also returns compilation pages before executing each harness.
+All 63 verdicts and the bytes of all 27 cacheable executables matched across variants.
+
+To reconstruct the corpus from `tests/` at `d899b015`, include `build_tags/`, `data/`, `fixtures/` and `imports/`.
+Select top-level `.fm` files by these prefixes:
+
+```text
+context simd_ stdlib_memory stdlib_utf stdlib_sort stdlib_testing stdlib_json slice
+warning_ polymorph union intrinsics defer error_assert error_map
+```
+
+Add these exact stems:
+
+```text
+arithmetic comparison_chain_growth division_checks error_config_default error_union_equality
+explicit_file_windows inline_asm ir_rules_without_run regalloc_reordered_call_args release_loops
+stdlib_strings testing_annotations
+```
+
+All 43 steps passed in 2:57, including 914 test files, nine language files and 199 Modus modules per mode.
+An isolated combination with `1893ef8e` and `8cecac08` passed both fixed points, Build View Compare in both modes,
+the Windows cross-build of Build View, seven Lex files and the 53 config and 30 fsx tests of Trame in both modes.
+
+#### Contended self-build
+
+The host did not sustain 88% idle CPU for 15 consecutive seconds in five minutes.
+Run 40 warm-up triples and 80 timed triples without the idle gate. Reverse the order on alternate triples.
+Use 16 workers, release mode and no cache. Compare each output with its reference using `cmp`.
+The one-minute load average ranged from 28.06 to 59.36 on 16 hardware threads.
+
+| Compiler | Sources | Median, ms | Last 24, ms |
+|---|---|---:|---:|
+| `d899b015` | `d899b015` | 1,140.85 | 870.45 |
+| `e066dba5` | `d899b015` | 1,123.20 | 879.70 |
+| `e066dba5` | own | 1,076.60 | 813.50 |
+
+The candidate won 32 of 80 common-input pairs. The median paired difference was 36 ms slower.
+The self-build reached 225,759 lines/s. No sample reached the floor. This run establishes no elapsed-time gain.
