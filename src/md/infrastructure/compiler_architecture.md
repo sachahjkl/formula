@@ -255,6 +255,18 @@ growing exactly to the current count copies the entire index each time.
 - **The lowering of a procedure depends only on its symbol and the `Program`.** The inliner and the code of the procedure lower it the same way ([one_ir.md](one_ir.md), "Subtleties").
 - **`formula ir <file> [proc]`** prints the IR, and with `--release` the IR after each phase of `optimize_release` ([one_ir.md](one_ir.md), "The measure").
 
+### Named results on `or_return` failure
+
+`or_return` zeros the return tuple before it writes the current named results and the failure value.
+If the body prescan finds no write or address use for a named result, its entry value is still zero.
+With no active defer, leave that field zero in the return tuple instead of copying the local.
+The address check covers indirect writes through an alias.
+Record implicit borrows in the same prescan: `raw_data` on arrays, by-reference zip bindings and lvalues boxed into `any`.
+Visit both bounds of a switch range because a bound can call a procedure with an alias to the result.
+
+Keep the local initialization for reads in the body and for bare returns.
+Keep the existing copy path when there is an active defer or when lowering an expansion.
+
 ## The optimisations
 
 - **The last fold after unrolling can remove edges.** Forwarded loads can make a switch constant. Remove unreachable blocks before allocation so a loop without an entry cannot leave a use of its own induction value.
