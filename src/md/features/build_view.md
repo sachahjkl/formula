@@ -17,6 +17,12 @@ module. Attribute retries to the symbol that consumed the time. Preserve
 worker intervals for zoom. A pipeline path follows observed dependencies,
 not the sum of overlapping spans. Only count compile-time work that ran.
 
+The flame graph groups measured generation work by module, source file and
+procedure. These are ownership levels, not sampled call stacks. Width encodes
+worker time. Warm colors separate adjacent frames. Keep wall time on a separate
+axis. Index cumulative boundaries on the worker so zoom and drawing can skip
+subpixel frames without scanning the report.
+
 Use recorded edges to explain direct calls and reachability. Keep address
 references separate from calls. Missing edges, indirect calls and roots must
 not become invented callers. Attribute specializations to their source generic.
