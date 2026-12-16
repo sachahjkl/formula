@@ -1,6 +1,7 @@
 # Implementing checked properties
 
-**Proposed, not implemented.** Use the [source examples](../features/program_properties.md) as the interface.
+**Development branch.** The workspace contract fix and the phase C length proof are implemented. The other sections describe target behavior.
+Use the [source examples](../features/program_properties.md) as the interface.
 The [review cases](../features/program_properties_review.md) constrain the design. This file records where each decision belongs and why.
 Paths start at the repository root. Existing procedures have file references. Record layouts below describe proposed data, not existing APIs.
 
@@ -38,8 +39,9 @@ Only the service experiment needs new source syntax. It has a separate bootstrap
 ### Publication across checker paths
 
 `src/checker/pass4.fm` runs `check_contracts` after deferred layout and before `check_context_closure`.
-`src/checker/workspace_results.fm` also calls `check_program`. In contrast, the incremental path in `src/checker/workspace.fm`
-rechecks waiting bodies and calls `check_context_closure(sub)` directly. Adding logic only to `check_program` misses that path.
+`src/checker/workspace_results.fm` also calls `check_program`. The message path in `src/checker/workspace.fm`
+rechecks waiting bodies separately. Before `f6614316` it skipped contract checks. The regression in `tests/workspace_contracts.fm`
+requires E5416 on both the original blocking call and a replacement through a helper. An empty replacement clears the error.
 
 Use one finalization operation at the two closure sites, once per completed body generation. Do not call it on every message.
 Finish pending symbols, resolve provider bindings when present, check contracts, then compute context closure and import guards.
@@ -134,7 +136,7 @@ Test a sibling edit with the same active document revision and cancellation duri
 
 ## 3. Lengths: establish the proof before moving it earlier
 
-**Observed counterexample.** The release IR of the section 3 `decode_word` fixture reloads the same length for every index.
+**Baseline counterexample.** The release IR of the section 3 `decode_word` fixture reloads the same length for every index.
 The guard uses `v2`, while the initial bounds use `v14`, `v21`, `v31` and `v41`. A check for equal IDs during lowering misses all four.
 Phase C has already forwarded the loads before `opt_bounds_eliminate` runs. All four checks then refer to `v2`, yet survive allocation.
 The existing dominating guard rule looks for the index itself on the left. The normalized false edge of `len(data) < 4` has `4` there.
@@ -146,7 +148,7 @@ For normalized `K <= length`, remove the check only if `index < K`. For `K < len
 Use comparison, not `K + 1`. Never turn a slice endpoint into an element check. Do not infer descriptor equivalence from matching source text.
 Use the existing removal and cleanup. No additional pass, traversal, graph or source syntax is needed.
 
-| Input to `formula ir ... --release` | Final `Bounds` before | Target after |
+| Input to `formula ir ... --release` | Final `Bounds` before | Observed at `c104dfa4` |
 |---|---:|---:|
 | `decode_word`, return if length < 4 | 4 | 0 |
 | Same accesses, return if length < 3 | 4 | 1, index 3 |
@@ -157,6 +159,22 @@ Use the existing removal and cleanup. No additional pass, traversal, graph or so
 Baseline: `build/formula` SHA-256 `311ed26b846e1549c8033c19093b450b62c506b70252668db983506fa9a188cc`.
 These counts concern the final allocated IR. They do not measure assembly speed or compiler throughput.
 Keep an unguarded path at a merge, an unrelated length and a changed descriptor as negative tests.
+
+**Measured separately on workhorse.** Compare release compilers at `c4d9ae80` and `c104dfa4` with the same library.
+The fixture cycles through `12:34:56`, `23:59:59.125`, `09:10:11` and `00:00:00` for four million calls to `parse_plain_time`.
+Check every success and the sum of seconds and nanoseconds (125,000,126,000,000).
+On CPU 4, after two warm-up pairs, 24 alternating pairs gave these medians with user-mode hardware counters:
+
+| Metric | Baseline | Candidate |
+|---|---:|---:|
+| Instructions | 1,020,000,112 | 995,000,111 |
+| Branches | 212,000,057 | 203,000,056 |
+| Cycles | 210,857,383 | 197,065,234 |
+| CPU time | 45.33 ms | 43.23 ms |
+
+On the same CPU, six alternating pairs compiled the same `c104dfa4` driver sources in release mode with one thread and no cache.
+The median instruction count changed from 9,678,035,259 to 9,678,299,224. This gives no evidence of a faster compile.
+The candidate's one-thread output matched its 16-thread release fixed point. This comparison does not replace the 16-thread speed gate.
 
 **Optional earlier experiment.** Only pursue this if measured work remains before phase C and length identity can be established cheaply.
 In `src/ir/lower_stmt.fm:lower_if_chain`, recognize only `if len(s) < K do return ...`

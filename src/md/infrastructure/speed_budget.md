@@ -12,12 +12,14 @@ The floor is **1,000,000 physical source lines per second** for a complete relea
 Use a release compiler built from the same revision. Run from the repository root with a distinct output path.
 
 ```sh
+./build/formula measure src/driver --release --threads 16 --format json -q
 ./build/formula build src/driver --release --threads 16 --cache never \
   --format json -q -o build/formula-rebuilt
 cmp build/formula build/formula-rebuilt
 ```
 
-Use the elapsed time reported by the compiler and the count from `source_line_count` in `src/commands/report.fm`.
+Take `lines` from the separate `measure` result and `ms` from the `build` result. Do not time `measure` instead of the full build.
+The line count comes from `source_line_count` in `src/commands/report.fm`.
 That count includes blank lines and comments in loaded original files. The limit in milliseconds is the count divided by 1,000.
 Report absolute time on unchanged inputs too. Adding source lines cannot demonstrate a speedup.
 
