@@ -3,6 +3,9 @@
 **Development branch.** Each section describes a target. The following limits apply to the first implementation:
 
 - `formula explain root module.name blocking` reports a shortest known path. A missing path gives `unknown`.
+  A witness proves presence, not full coverage. Report the limits of the source walk even on early success.
+  Keep the call that selects a default and the expression that runs in its place as two source locations.
+  Attach the selection to the edge so the extra location cannot change the shortest path.
   [LPF](../features/lpf.md) adds short positive paths in the current document only. It visits at most 256 body nodes.
 - `formula explain root module.name errors` follows a final enum result with a named zero.
   An unresolved return widens the result to all named failures. No inferred result changes the public signature.
