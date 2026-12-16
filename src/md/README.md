@@ -55,6 +55,7 @@ The primary compiler in `src/` is written in pure Formula, targets x86-64 (Linux
 - [features/type_data.md](features/type_data.md): collection literals, implicit iteration, type descriptors and source migration
 - [features/simplify.md](features/simplify.md): checked, opt-in rewrites of current source idioms
 - [features/yield_blocks.md](features/yield_blocks.md): local computation of one element in a computed array
+- [features/value_blocks.md](features/value_blocks.md): block values, conditional expressions and migration boundaries
 - [features/inferred_array_literals.md](features/inferred_array_literals.md): inferred array lengths and the boundary between parsing and migration.
 - [features/inferred_literals.md](features/inferred_literals.md): element types of arrays without a destination
 - [features/collection_yield.md](features/collection_yield.md): computed arrays over fixed collections
