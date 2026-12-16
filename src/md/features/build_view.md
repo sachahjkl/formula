@@ -23,7 +23,7 @@ worker time. Warm colors separate adjacent frames. Keep wall time on a separate
 axis. Index cumulative boundaries on the worker so zoom and drawing can skip
 subpixel frames without scanning the report.
 
-Threads shows wall time by scheduler slot, not CPU utilization. Slot zero is
+Threads shows wall time by scheduler slot. Slot zero is
 the calling thread. Partition its phase scopes at check passes, image finalization,
 jobs and joins. A more specific interval replaces its parent for that time.
 Keep the original procedure spans for cost and coverage. A join measures the
@@ -34,6 +34,27 @@ Include the leading and trailing absence of each slot used by the build.
 These are scheduler slots, not a census of auxiliary threads. Keep startup
 and gaps inside generation unobserved unless a more precise record exists.
 Only the caller publishes trace records, after joining the worker that wrote them.
+
+Use the same ordered check steps for the measure trace and the native view.
+Record boundaries once, including separate contracts, context, imports, runs
+and warning checks. Do not reconstruct timestamps from accumulated totals.
+Show the full step duration when the selected segment excludes nested jobs.
+Report CPU time separately from wall time. Sample the calling thread at the
+edges of the build and each worker inside its callback. These samples exclude
+thread startup and teardown. A missing sample is not zero. Neither clock
+identifies why a thread stopped running. The Linux helper that prepares
+declaration pages can overlap a full registration wave, so give it a separate
+lane outside the numbered slots.
+
+The workspace inherits the command's decision to parallelize only built-in
+analysis. Run that wave on the compiler slots with the caller taking slot
+zero, like body checking. Otherwise the view profiles a serial workload
+that the same command runs in parallel. Keep diagnostic order by file.
+
+Keep the hot interval array fixed-width. Store two nanosecond timestamps and
+the prefix maximum used for overlapping lookups, a signed procedure index,
+one byte each for slot, kind, scope and flags. A scope refers to a phase,
+check step or finalization in the report. Never repeat strings per procedure.
 
 Use recorded edges to explain direct calls and reachability. Keep address
 references separate from calls. Missing edges, indirect calls and roots must

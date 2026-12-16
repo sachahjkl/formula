@@ -34,6 +34,16 @@ Timing_Band :: struct {
 Timing_Lane :: struct {
 	slot:      int,
 	intervals: []build_profile.Cost_Interval,
+	cpu_nanoseconds: i64,
+	pages: bool,
+}
+
+FINALIZE_SCOPE :: u8(trace.PHASE_COUNT + checker.CHECK_STEP_COUNT)
+
+timing_scope :: proc(timing: ^Timing, scope: u8) -> Timing_Band {
+	if scope == FINALIZE_SCOPE do return timing.finalization
+	if scope < trace.PHASE_COUNT do return timing.phases[scope]
+	return timing.check_passes[int(scope) - trace.PHASE_COUNT]
 }
 
 Timing :: struct {
@@ -41,8 +51,9 @@ Timing :: struct {
 	duration: i64,
 	sequential_nanoseconds: i64,
 	phases:       [trace.PHASE_COUNT]Timing_Band,
-	check_passes: [5]Timing_Band,
+	check_passes: [checker.CHECK_STEP_COUNT]Timing_Band,
 	check_pass_count: int,
+	finalization:     Timing_Band,
 	total_procedure_nanoseconds: i64,
 	procedure_nanoseconds:       []i64,
 	hotspots: []build_profile.Cost_Rank,
@@ -52,12 +63,13 @@ Timing :: struct {
 	longest_lane_slot:        int,
 	assembly_nanoseconds:     i64,
 	part_nanoseconds:         [4]i64,
-	lanes:      [checker.MAX_COMPILER_THREADS]Timing_Lane,
+	lanes:      [checker.PROFILE_SLOT_COUNT]Timing_Lane,
 	lane_count: int,
 	memory_samples: []checker.Profile_Memory,
 	memory_used_scale, memory_capacity_scale: i64,
 	incomplete: bool,
 	@(private) origin: i64,
+	@(private) cpu_origin: i64,
 	@(private) arena: memory.Arena,
 	@(private) log: trace.Trace,
 	@(private) recorder: checker.Native_Profile,
@@ -80,7 +92,8 @@ receive_timing :: proc(data: rawptr, record: ^trace.Record) {
 	timing   := (^Timing)(data)
 	start    := i64(record.start) - timing.origin
 	duration := i64(record.duration)
-	if record.phase != .Complete || duration <= 0 do return
+	if record.phase != .Complete || duration < 0 do return
+	if duration == 0 && trace.Kind(record.kind) != .Check_Pass do return
 	end      := start + duration
 	kind     := build_profile.Timing_Kind.Unobserved
 	interval := build_profile.Cost_Interval {procedure = -1}
@@ -94,12 +107,14 @@ receive_timing :: proc(data: rawptr, record: ^trace.Record) {
 		if kind == .Unobserved do return
 		if record.thread == 0 {
 			timing.phases[int(phase)] = {name, start, end, kind}
+			// The workspace collects the report after the last phase on this same thread.
+			timing.recorder.workers[0].cpu_nanoseconds = max(-1, os.thread_cpu_nanoseconds() - timing.cpu_origin) if timing.cpu_origin >= 0 else -1
 			if timing.progress != nil {
 				timing.progress.durations[int(phase)] = duration
 				if phase != .Generate do advance(timing.progress, int(phase) + 1, timing.origin + end)
 			}
 			kind = .Sequential
-			interval.label = name
+			interval.scope = u8(phase)
 		} else {
 			switch fields.activity {
 			case .Work:
@@ -108,14 +123,15 @@ receive_timing :: proc(data: rawptr, record: ^trace.Record) {
 			case .No_Worker: kind = .No_Worker
 			case .Finalize:
 				kind = .Sequential
-				interval.label = "Finalize generated image"
+				interval.scope      = FINALIZE_SCOPE
+				timing.finalization = {"Finalize generated image", start, end, kind}
 			}
 		}
 	case .Check_Pass:
 		kind = .Sequential
-		interval.label = (^trace.Check_Pass)(record.fields).name
+		interval.scope = u8(trace.PHASE_COUNT + timing.check_pass_count)
 		if timing.check_pass_count < len(timing.check_passes) {
-			timing.check_passes[timing.check_pass_count] = {interval.label, start, end, .Check}
+			timing.check_passes[timing.check_pass_count] = {(^trace.Check_Pass)(record.fields).name, start, end, .Check}
 			timing.check_pass_count += 1
 			if timing.progress != nil do timing.progress.checks.store(u32(timing.check_pass_count), .Release)
 		}
@@ -123,9 +139,9 @@ receive_timing :: proc(data: rawptr, record: ^trace.Record) {
 		procedure := (^trace.Procedure)(record.fields)
 		timing.total_procedure_nanoseconds += duration
 		if procedure.assembly do timing.assembly_nanoseconds += duration
-		interval.procedure = int(procedure.symbol)
-		interval.assembly  = procedure.assembly
-		interval.retried   = procedure.retried
+		interval.procedure = i32(procedure.symbol)
+		if procedure.assembly do interval.flags += { .Assembly }
+		if procedure.retried do interval.flags += { .Retried }
 		kind = .Generate
 	case .Procedure_Part:
 		part := (^trace.Procedure_Part)(record.fields).part
@@ -135,9 +151,9 @@ receive_timing :: proc(data: rawptr, record: ^trace.Record) {
 		return
 	}
 
-	if record.thread <= checker.MAX_COMPILER_THREADS && !timing.incomplete {
-		interval.span = {start, end, kind}
-		interval.slot = max(0, int(record.thread) - 1)
+	if duration > 0 && record.thread <= checker.PROFILE_SLOT_COUNT && !timing.incomplete {
+		interval.start, interval.end, interval.kind = start, end, kind
+		interval.slot = u8(max(0, int(record.thread) - 1))
 		failure      := collections.array_append(&timing.activity, interval)
 		timing.incomplete = failure != .None
 	}
@@ -154,6 +170,7 @@ start_timing :: proc(report: ^Report, parent: ^checker.Program) {
 	_     = trace.add_sink(&timing.log, {kinds = mask, receive = receive_timing, data = timing})
 	parent.timing_clock = os.monotonic_nanoseconds
 	timing.origin       = i64(trace.now(&timing.log))
+	timing.cpu_origin   = os.thread_cpu_nanoseconds()
 	timing.recorder     = {log = &timing.log, arena = &timing.arena, origin = timing.origin}
 }
 
@@ -198,7 +215,7 @@ prepare_costs :: proc(report: ^Report) {
 	if times_ok do timing.procedure_nanoseconds = nanoseconds
 	if len(recorded) == 0 do return
 
-	segments, allocated := memory.arena_allocate_slice(storage, build_profile.Cost_Interval, 2 * len(recorded) + int(checker.MAX_COMPILER_THREADS))
+	segments, allocated := memory.arena_allocate_slice(storage, build_profile.Cost_Interval, 2 * len(recorded) + len(timing.lanes))
 	if !allocated {
 		timing.incomplete = true
 		return
@@ -208,8 +225,9 @@ prepare_costs :: proc(report: ^Report) {
 	timing.incomplete = timing.incomplete || !times_ok || !ranks_ok || !edges_ok
 
 	for &interval in recorded {
-		procedure         := procedure_index(report, interval.procedure)
-		interval.procedure = procedure
+		if interval.procedure < 0 do continue
+		procedure         := procedure_index(report, int(interval.procedure))
+		interval.procedure = i32(procedure)
 		if procedure < 0 do continue
 		duration := interval.end - interval.start
 		if times_ok do nanoseconds[procedure] += duration
@@ -234,17 +252,17 @@ prepare_costs :: proc(report: ^Report) {
 	first, edge_count: int
 
 	for first < len(recorded) {
-		slot := recorded[first].slot
+		slot := int(recorded[first].slot)
 		end  := first + 1
 
-		for end < len(recorded) && recorded[end].slot == slot do end += 1
+		for end < len(recorded) && int(recorded[end].slot) == slot do end += 1
 
 		lane := recorded[first:end]
 		// At most a phase, a pass and a job or join overlap on one slot.
 		stack: [3]int
 		partition, valid := build_profile.cost_partition(lane, timing.duration, segments, stack)
 		if valid {
-			timing.lanes[timing.lane_count] = {slot, partition}
+			timing.lanes[timing.lane_count] = {.slot, intervals = partition, cpu_nanoseconds = timing.recorder.workers[slot].cpu_nanoseconds, pages = slot == checker.PAGE_WORKER_SLOT}
 			timing.lane_count += 1
 			segments = segments[len(partition):]
 		} else {
