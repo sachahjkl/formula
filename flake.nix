@@ -107,7 +107,14 @@
       # wabt validates and runs the modules of the WASM target (tests/wasm_*.fm).
       packages = preCommitCheck.enabledPackages ++ [pkgs.raylib pkgs.util-linux pkgs.wabt];
       # The native Formula source of modus for integration tests and examples.
-      MODUS_SOURCE = modus;
+      MODUS_SOURCE = pkgs.applyPatches {
+        name = "modus-formula-errors";
+        src = modus;
+        patches = [
+          ./nix/modus-error-enums.patch
+          ./nix/modus-explicit-discards.patch
+        ];
+      };
       FORMULA_LINUX_INTERPRETER = linuxInterpreter;
       FORMULA_LINUX_LIBRARY_PATH = linuxLibraryPath;
       # Library directory of the raylib of nixpkgs for examples/raylib, whose
@@ -154,8 +161,9 @@
       # Raylib, and docs/site suite. `pkgs.raylib` and `pkgs.stdenv.cc` are
       # included only for the Raylib and `--emit obj` C-linking integration tests;
       # `pkgs.util-linux` gives setarch to the bench of matmul in self_tool.
-      project = pkgs.runCommand "formula-project" {nativeBuildInputs = [pkgs.raylib pkgs.stdenv.cc pkgs.util-linux];} ''
+      project = pkgs.runCommand "formula-project" {nativeBuildInputs = [pkgs.raylib pkgs.stdenv.cc pkgs.util-linux pkgs.wabt];} ''
         export HOME=$TMPDIR
+        export MODUS_SOURCE=${shellArguments.MODUS_SOURCE}
         export FORMULA_LINUX_INTERPRETER=${linuxInterpreter}
         export FORMULA_LINUX_LIBRARY_PATH=${linuxLibraryPath}
         cp -r ${./.} $TMPDIR/source

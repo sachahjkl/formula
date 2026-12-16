@@ -29,6 +29,8 @@ The bootstrap installs a small text sink because the seed cannot compile the ter
 Missing subscriptions never give permission to write to the process streams.
 
 Artifacts, catalogs and JSON share the display's standard output writer.
+Use the system write operation directly on Windows. The general file writer also
+links operations for reading, seeking and flushing files into output-only programs.
 The writer retries a partial write while it makes progress. After a write failure, the display stops writing to this writer.
 If the command returns zero and the display could not write its output, the driver returns 1.
 The driver preserves a nonzero command status. Commands and other trace sinks keep their own status.

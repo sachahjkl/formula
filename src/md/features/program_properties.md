@@ -482,7 +482,7 @@ If the smaller body now crosses an inlining threshold, check whether *more* copi
 | 1. Effects | Record resolved calls once instead of rediscovering them in a second syntax walk | A separate proof of no memory writes can preserve a load across a call | More writes on the hot checking path; a callback can mutate memory without blocking |
 | 2. Queries | Reconstruct paths only when asked | None expected | Retaining all snapshots costs more than a new query |
 | 3. Lengths | Avoid creating checks and their inline copies | Drop comparisons still left after phase C | A duplicate entry check slows the common path |
-| 4. Services | Share instances across states and irrelevant bindings | Direct calls to selected providers can expose constants | Cloning and hidden state arguments can outweigh dispatch savings |
+| 4. Replacements | Share instances across states and irrelevant bindings | Direct calls can expose constants | Cloning and extra state arguments can outweigh dispatch savings |
 | 5. Tests | Reuse syntax and optionally skip emission | None in the delivered program | Hashing and reading the image cost more than emission |
 | 6. Arenas | Local diagnostics alone save no compiler work | No initial optimization | Two live views can overlap even when both lifetimes are valid |
 | 7. Errors | Avoid constructing impossible branches only from a complete, stable proof | Remove an impossible failure branch without inlining | A widened set or a replaced body invalidates the proof |
