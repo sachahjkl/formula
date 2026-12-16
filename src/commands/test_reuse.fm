@@ -1,0 +1,211 @@
+#module commands
+
+#import "std:collections"
+#import "std:format"
+#import "std:lang/parser"
+#import "std:strings"
+#import "../checker"
+
+explain_no_test_image :: proc(run: ^Test_Run) {
+	_, _ = format.writeln_builder(&run.reuse, "{}: not applicable (no runtime image)", target_name(&run.settings))
+}
+
+explain_test_summary :: proc(run: ^Test_Run, tests: int, failed: int, summary: bool) {
+	if summary {
+		_, _ = format.writeln_builder(&run.reuse, "  runner: executed={} failed={}", tests, failed)
+	} else {
+		_, _ = strings.builder_write_string(&run.reuse, "  incomplete: no runner summary\n")
+	}
+}
+
+Reuse_Reason :: enum {
+	Global_Read,
+	Global_Write,
+	Context,
+	Address,
+	Call,
+	External,
+	Environment,
+	Task,
+	Unknown,
+}
+
+Reuse_Node :: struct {
+	index: u32,
+	write: bool,
+}
+
+Reuse_Evidence :: struct {
+	count:  int,
+	offset: u32,
+	name:   string,
+}
+
+// Only a closed integer expression over initialized private storage can pass.
+// Calls remain boundaries even when the checker knows their targets.
+reuse_operation :: proc(program: ^checker.Program, file: ^checker.Source_File, work: Reuse_Node) -> (reason: Reuse_Reason, name: string, excluded: bool) {
+	index  := work.index
+	node   := file.ast.nodes[index]
+	target := file.node_symbols[index]
+	#partial switch node.kind {
+	case .Stmt_Block, .Stmt_Return, .Expr_Int:
+		return {}, "", false
+	case .Stmt_Var_Decl:
+		if node.c != 0 && node.b == 0 && file.ast.nodes[node.a].next == 0 do return {}, "", false
+	case .Stmt_Assign:
+		if file.ast.tokens[node.token].kind == .Assign do return {}, "", false
+	case .Expr_Binary:
+		operator := file.ast.tokens[node.token].kind
+		if (operator == .Plus || operator == .Minus || operator == .Star) && checker.type_is_integer(program, file.node_types[index]) do return {}, "", false
+	case .Expr_Unary:
+		if file.ast.tokens[node.token].kind == .Ampersand do return .Address, "", true
+	case .Expr_Deref, .Expr_Transmute:
+		return .Address, "", true
+	case .Expr_Context, .Stmt_Push_Context:
+		return .Context, "", true
+	case .Expr_Call:
+		if target > 0 && target < program.symbol_count {
+			callee := &program.symbols[target]
+			if callee.is_foreign || callee.is_asm do return .External, callee.name, true
+			path := program.modules[callee.module_index].output_path
+			if path == "std:threads" || path == "std:tasks" do return .Task, callee.name, true
+			if path == "std:os" && callee.name == "lookup_env" do return .Environment, callee.name, true
+			if path == "std:os" do return .External, callee.name, true
+			return .Call, callee.name, true
+		}
+		return .Call, "unresolved", true
+	case .Expr_Ident, .Expr_Selector, .Field:
+		// Record selectors store a field index in the same slot as an imported symbol.
+		if node.kind == .Expr_Selector && (node.a == 0 || file.ast.nodes[node.a].kind != .Expr_Ident || file.node_types[node.a] != checker.TYPE_INVALID) do return .Unknown, "", true
+		access := Reuse_Reason.Global_Write if work.write else Reuse_Reason.Global_Read
+		if target > 0 && target < program.symbol_count && program.symbols[target].kind == .Global do return access, program.symbols[target].name, true
+		if target >= checker.LOCAL_SYMBOL_BASE && target - checker.LOCAL_SYMBOL_BASE < program.local_count {
+			local := &program.locals[target - checker.LOCAL_SYMBOL_BASE]
+			if local.static_symbol != 0 do return access, local.name, true
+			if !local.is_param && !local.is_ref && checker.type_is_integer(program, local.type_id) do return {}, "", false
+		}
+	}
+	return .Unknown, "", true
+}
+
+// Return the resolved runner, cleanup or wrapped test called by this stage.
+// Keep the first source offset per reason, independent of the stack order.
+reuse_stage :: proc(output: ^strings.Builder, program: ^checker.Program, stage: string, symbol: u32) -> u32 {
+	if symbol == 0 || symbol >= program.symbol_count {
+		_, _ = format.writeln_builder(output, "  {}: unknown target", stage)
+		return 0
+	}
+	procedure := &program.symbols[symbol]
+	_, _       = format.write_builder(output, "  {} {}:", stage, procedure.name)
+	if procedure.kind != .Proc || !procedure.checked || procedure.is_foreign || procedure.is_asm || procedure.decl_node == 0 {
+		_, _ = strings.builder_write_string(output, " unknown body\n")
+		return 0
+	}
+	file    := &program.files[procedure.file_index]
+	body    := file.ast.nodes[procedure.decl_node].c
+	pending := collections.stack_make([]Reuse_Node {}, context.temp_allocator)
+	defer collections.stack_release(&pending)
+	complete := body != 0 && collections.stack_push(&pending, Reuse_Node {index = body})
+	next     := u32(0)
+	evidence: [Reuse_Reason]Reuse_Evidence
+
+	for complete && pending.count > 0 {
+		pending.count -= 1
+		work  := pending.items[pending.count]
+		index := work.index
+		node  := file.ast.nodes[index]
+		reason, name, excluded := reuse_operation(program, file, work)
+		if excluded {
+			item   := &evidence[reason]
+			offset := file.ast.tokens[node.token].start
+			if item.count == 0 || offset < item.offset {
+				item.offset = offset
+				item.name   = name
+			}
+			item.count += 1
+		}
+		if node.kind == .Expr_Call {
+			target := file.node_symbols[index]
+			if target > 0 && target < program.symbol_count {
+				callee := &program.symbols[target]
+				if stage == "wrapper" && callee.is_test do next = target
+				if stage == "entry" && callee.name == "run_tests" do next = target
+				if stage == "runner" && callee.name == "run_cleanups" do next = target
+			}
+		}
+		if node.kind == .Expr_Proc_Lit || node.kind == .Expr_Run do continue
+		mask     := parser.node_child_mask(node.kind)
+		children := [4]u32 {node.a, node.b, node.c, node.d}
+
+		for position in u32(0)..<4 {
+			if mask & (parser.AST_CHILD_A << position) == 0 do continue
+
+			for child := children[position]; child != 0; child = file.ast.nodes[child].next {
+				write := position == 0 && node.kind == .Stmt_Assign
+				if !collections.stack_push(&pending, Reuse_Node { child, write }) do complete = false
+			}
+		}
+	}
+
+	labels     := [Reuse_Reason]string {"global read", "global write", "context", "address", "unknown call", "external", "environment", "task", "unknown operation"}
+	any_reason := false
+
+	for {
+		first := Reuse_Reason.Global_Read
+		found := false
+
+		for item, reason in evidence {
+			if item.count == 0 || (found && item.offset >= evidence[first].offset) do continue
+			first = Reuse_Reason(reason)
+			found = true
+		}
+
+		if !found do break
+		any_reason = true
+		item      := &evidence[first]
+		_, _       = format.write_builder(output, " {}={}@{}", labels[first], item.count, item.offset)
+		if len(item.name) > 0 do _, _ = format.write_builder(output, "({})", item.name)
+		item.count = 0
+	}
+
+	if !complete {
+		_, _ = strings.builder_write_string(output, " incomplete analysis")
+	} else if !any_reason && stage == "body" {
+		_, _ = strings.builder_write_string(output, " closed integer candidate")
+	}
+	_ = strings.builder_write_byte(output, '\n')
+	return next
+}
+
+// Read the generated table, not a second enumeration of the source declarations.
+explain_test_image :: proc(run: ^Test_Run, program: ^checker.Program) {
+	output := &run.reuse
+	_, _    = format.writeln_builder(output, "{}: ineligible (unknown runner)", target_name(&run.settings))
+	_, _    = strings.builder_write_string(output, "  startup: unaudited host entry and global initializers\n")
+
+	for symbol in u32(1)..<program.symbol_count {
+		if program.symbols[symbol].is_init && program.symbols[symbol].checked do _ = reuse_stage(output, program, "startup", symbol)
+	}
+
+	runner  := reuse_stage(output, program, "entry", program.entry_symbol)
+	cleanup := reuse_stage(output, program, "runner", runner)
+	table   := checker.lookup_module_symbol(program, 0, "__fm_tests")
+	if table != 0 {
+		global := &program.symbols[table]
+		file   := &program.files[global.file_index]
+		nodes  := file.ast.nodes
+		array  := nodes[global.decl_node].b
+
+		for row := nodes[array].b; row != 0; row = nodes[row].next {
+			for field := nodes[row].b; field != 0; field = nodes[field].next {
+				if checker.node_tok_text(program, global.file_index, nodes[field].token) != "run" do continue
+				target := file.node_symbols[nodes[field].a]
+				if target > 0 && target < program.symbol_count && !program.symbols[target].is_test {
+					target = reuse_stage(output, program, "wrapper", target)
+				}
+				_ = reuse_stage(output, program, "body", target)
+			}
+		}
+	}
+	_ = reuse_stage(output, program, "teardown", cleanup)
+}

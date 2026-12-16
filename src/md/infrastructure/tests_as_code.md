@@ -144,6 +144,21 @@ procedure :: proc(...) {
 - **A negative test checks each error.** Until 2026-12-09 the old `// error:` passed on the first error of any kind, and 50 of the 80 negative tests no longer produced their error. A test that the compiler fails for a reason of the compiler is a fault, which its marks keep visible, not a stale text to accept.
 - **A known fault stays in `tests/`.** A test that does not run is forgotten; a file with `fault` and `missing` marks runs each time and says when its fault is gone.
 
+## Explaining test reuse
+
+`formula test --explain-reuse` reports each file and mode in folder order. It always runs the same jobs.
+The first check can disappear before the executable builds. Read the second program's checked entry and test table instead.
+Keep the table order and distinguish wrappers from direct calls. Write the evidence outside the program arena before the worker resets it.
+Copy the report into the mode result before the worker takes its next job.
+Each reason gives its occurrence count and the first byte offset in the procedure's source file.
+Stop at calls without a replay contract. A selector of a record holds a field index, which can coincide with a global symbol number.
+
+The report treats the runner as unknown. Its environment reads, indirect calls and cleanup have no replay contract.
+Only a closed subset of integer operations can qualify a test body as a candidate. An unknown operation excludes the body.
+The body verdict never certifies the executable. Use the runner summary for invocation counts, independently of the file's check count.
+A missing summary leaves the invocation count unknown. A job without an image has no result to reuse.
+See [the storage gate](program_properties.md#5-test-reuse-explain-eligibility-without-suppressing-a-run).
+
 ## Subtleties
 
 - **A test imports `std:os` through `std:testing`.** To exercise hosted defaults without `std:os`, `tests/context_without_allocator.fm` compiles and runs `tests/data/allocation_without_os.fm` separately.
