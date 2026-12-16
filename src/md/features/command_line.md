@@ -30,6 +30,8 @@ Left for step 3, and done there: `formula test` printed `N of M test files pass`
   Collect module references from checked bindings. Field indexes and enum values do not identify declarations.
   Diff compares bindings at unchanged source sites. An edited declaration reports its source change instead of pairing unrelated references.
   Diff reports declared contract changes and evidence for blocking, allocation and active-state requirements.
+  With `--errors module.name`, keep both result summaries even if the public signature and the summaries match.
+  Report a gap from either summary in the overall coverage and name the affected side.
   Checked implicit calls include omitted defaults and expansions. Some references inside generated bodies remain unavailable.
   A default `#caller_location` uses the caller's location. Moving the declaration does not change this default.
   Diff shows direct references to changed declarations. Impact shows one predecessor per declaration on a shortest path.

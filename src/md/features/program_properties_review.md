@@ -253,7 +253,8 @@ The difference between the two medians was 18.30 ms. The two statistics answer d
 - **Keep the length proofs.** They remove checks from existing code without new syntax.
 - **Keep queries advisory.** A known path can explain a decision. A partial graph cannot prove a negative contract.
 - **Keep the diagnostic local.** A2012 needs allocation provenance before it can follow a view returned by a helper.
-- **Do not ship scoped services yet.** Require a real consumer that gets simpler while preserving callback ownership.
+- **Keep scoped services for synchronous calls.** The Trame trial below kept the public signatures.
+  Use an explicit owner for callbacks that outlive the scope.
 - **Do not cache test results.** The current reports identify dependencies but never establish a closed execution.
 
 ## Consumer challenges for the next implementation
@@ -362,3 +363,8 @@ The last graph review found 11 direct and three transitive references to `qr.enc
 One and 16 threads produced identical JSON. A self-comparison produced no change events, with incomplete coverage.
 The 16 KiB test report showed four of 11 changelog tests and six of 21 archive tests. All tests ran in both cases.
 These results support targeted dependency inspection. They do not establish that a previous test result is reusable.
+With `FORMULA_TEST_FILTER`, the report showed row 11 of 11 and row 21 of 21 respectively. Each run executed one test.
+
+The final service review checked the two directions of the nonreturning contract and the hidden state name.
+Trame at `14124d13` also returned `EINTR` from the first directory sync. The real retry loop called the provider
+again. The second call synced the actual directory and the save succeeded. The two permanent failures still returned false.
