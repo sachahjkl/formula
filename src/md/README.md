@@ -10,8 +10,7 @@ The primary compiler in `src/` is written in pure Formula, targets x86-64 (Linux
 
 ## The numbers that drive the design
 
-- **Debug mode**: goal 1,000,000 lines per second, floor 300,000, on a Xeon E-2388G with 16 threads ([infrastructure/speed_budget.md](infrastructure/speed_budget.md)).
-- **Release mode**: goal 300,000 lines per second, with code at most 1.5 times the time of LLVM on the measure runs of modus.
+- **Release self-build**: at least 1,000,000 lines per second at the median on `workhorse` with 16 threads and no compiler cache. See the [speed budget](infrastructure/speed_budget.md).
 - **The first user**: the `src` of modus, originally 606,617 lines of Odin converted by the now-retired translator and now 100% native Formula ([infrastructure/translator.md](infrastructure/translator.md), "Retirement").
 
 ## The important subtleties
@@ -28,6 +27,9 @@ The primary compiler in `src/` is written in pure Formula, targets x86-64 (Linux
 - **A seed in plain-text hexadecimal, the primary compiler in `src/`.** The seed of `bootstrap/` starts the chain from zero with no C compiler (`hex0 -> hex2 -> m0 -> proto -> bridge -> seed -> bootstrap`) and builds `build/bootstrap/stages/bootstrap` from `src/bootstrap/`, which compiles `src/driver/` to byte-for-byte fixed points (`debug-1 == debug-2` -> `build/formula-debug` and `release-1 == release-2` -> `build/formula`) ([infrastructure/bootstrap_seed.md](infrastructure/bootstrap_seed.md), [infrastructure/bootstrap.md](infrastructure/bootstrap.md), [infrastructure/selfhost.md](infrastructure/selfhost.md)).
 
 ## File Index
+
+- [features/program_properties.md](features/program_properties.md): eight proposals for review and experiments on compilation and execution speed.
+- [features/program_properties_review.md](features/program_properties_review.md): two rounds of counterexamples and decisions for the proposals.
 
 - [infrastructure/duplicate_procedures.md](infrastructure/duplicate_procedures.md): one procedure index across source folders and the scope of repository rules
 - [features/lpf_completion_plan.md](features/lpf_completion_plan.md): negotiated completion edits and Tab order.

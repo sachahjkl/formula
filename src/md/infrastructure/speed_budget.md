@@ -2,25 +2,40 @@
 
 ## Purpose
 
-This file gives the plan values of the time of each phase, so that each layer of the compiler is measured against a number. A plan value is replaced by a measure when the code of its phase exists.
+Use the release self-build to decide whether a change meets the speed target.
+Keep historical estimates separate from measured results.
 
-## The machine
+## Release self-build gate
 
-The development machine: Intel Xeon E-2388G, 8 cores and 16 threads, 3.2 GHz base, up to 5.1 GHz on one core, AVX-512. The plan takes 4.5 GHz on all cores, and 9 effective cores for 16 threads (8 cores and a gain of the second thread of each core of about 12%; to measure).
+The reference is `workhorse`: Linux, Intel Xeon E-2388G, eight cores and 16 hardware threads.
+The floor is **1,000,000 physical source lines per second** for a complete release self-build with the compiler cache disabled.
+Use a release compiler built from the same revision. Run from the repository root with a distinct output path.
 
-## Two modes, two targets
+```sh
+./build/formula build src/driver --release --threads 16 --cache never \
+  --format json -q -o build/formula-rebuilt
+cmp build/formula build/formula-rebuilt
+```
 
-One compiler, one pipeline and one IR give two modes ([compiler_architecture.md](compiler_architecture.md), "The two modes"). Each mode has its own target, because one build cannot reach both: the speed of the compile and the speed of the code pull the budget in opposite directions.
+Use the elapsed time reported by the compiler and the count from `source_line_count` in `src/commands/report.fm`.
+That count includes blank lines and comments in loaded original files. The limit in milliseconds is the count divided by 1,000.
+Report absolute time on unchanged inputs too. Adding source lines cannot demonstrate a speedup.
 
-| Mode | What it is for | Goal | Floor |
-|---|---|---|---|
-| Debug | Each build of a developer, the tests | 1,000,000 lines per second | 300,000 lines per second |
-| Release | The image that ships, the measure runs | 300,000 lines per second, code at most 1.5 times the time of LLVM | Code at most 1.5 times the time of LLVM on each measure run, and no missed frame budget |
+Follow the [release measurement](../../../site/notes/speed-release.html) for comparisons.
+Use a quiet machine, warm the system with 120 builds and alternate order across 80 pairs.
+Compare both compilers on identical inputs against their respective reference outputs.
+Check each compiler against its own source separately. Report the full median, last 24 median and count meeting the floor.
+The full median decides the gate. Report sustained drift separately. A noisy result needs another controlled comparison before claiming a gain.
 
-- **The wall time** goes from the reading of the sources to the written outputs, with debug information.
-- **A line** is a line of the source that is not empty and not only a comment. The measure gives both counts.
-- **The corpus of the targets** is the `src` of modus, 606,617 lines (2026-11-30): about 0.6 s in debug at the goal, about 2 s in release.
-- **Why 1,000,000 lines per second is a debug target.** The figure of Jai is the figure of its own backend, which does not optimise. Optimising compilers run at about 10,000 to 100,000 lines per second on one core: LLVM `-O2` at the low end, the Go compiler at the high end. The release mode of formula aims at the high end of that range, not past it.
+On 2026-12-16, 231,860 lines took 229 ms at the median. Only 57 of 80 builds met the floor.
+The last 24 took 234.8 ms at the median. This is a historical result, not a budget for extra work.
+Keep the Modus code quality goal: at most 1.5 times LLVM's execution time on the comparison workloads.
+
+## Historical planning assumptions
+
+The original Modus plan used 4.5 GHz on all cores and nine effective cores.
+It targeted 1,000,000 nonblank, non-comment lines per second in debug and 300,000 in release.
+The following estimates describe that plan. They do not predict the current self-build.
 
 ## The budget per line
 
