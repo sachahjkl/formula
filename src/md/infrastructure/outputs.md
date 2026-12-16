@@ -81,6 +81,10 @@ The tests of the backend run its code with no file. The test harness of the comp
 
 ## The first executable
 
+- **The static Linux release build can give the ELF writer its image buffer.** It reserves room before the image for
+  the ELF header and entry stub. If the buffer also fits the symbol tables, the writer consumes it, applies the
+  rebases in place and clears the file bytes outside the image. If the code buffer grew or the file does not fit,
+  the writer allocates the file and copies the image. Build programs that retain their image use the copy path.
 - **A build program writes it.** `library/binary/elf/elf.fm` is formula code: it takes the image of a workspace from `base:compiler`, applies its rebases at the fixed address `0x401000`, and writes a static executable of Linux with three segments (code, constant data, data) and a stub. The stub aligns the stack, puts the address of the default context in `r15`, calls the entry and exits with its result. Trailing zero bytes in `.data` (beyond the last non-zero byte and last `.data` rebase) are omitted from the file and mapped as `.bss` (`p_memsz > p_filesz` in static/dynamic ELF and `elf_wrapper`, `VirtualSize > SizeOfRawData` in PE32+, `SHT_NOBITS` `.bss` for zero-only `.data` in `ET_REL`, and trimmed segment payloads in Modus `.module`). `examples/hello` is the test: the debug and `--release` builds write the same bytes, and the program prints its line.
 - **It is not the ELF wrapper of a module.** It writes the image itself, with no module file. The system calls come through `intrinsics.syscall`.
 
