@@ -1,6 +1,19 @@
 # Implementing checked properties
 
-**Development branch.** The workspace contract fix and the phase C length proof are implemented. The other sections describe target behavior.
+**Development branch.** Each section describes a target. The following limits apply to the first implementation:
+
+- `formula explain root module.name blocking` reports a shortest known path. A missing path gives `unknown`.
+  [LPF](../features/lpf.md) adds short positive paths in the current document only. It visits at most 256 body nodes.
+- `formula explain root module.name errors` follows a final enum result with a named zero.
+  An unresolved return widens the result to all named failures. No inferred result changes the public signature.
+- The phase C proof uses dominating guards on the same SSA length. It excludes slice checks.
+- [Scoped services](../features/context.md#scoped-services-direct-call-experiment) specialize direct calls from tests or `main`.
+  The prototype accepts two active modules with one operation each. Message-driven workspaces reject bindings.
+- [Test reuse](tests_as_code.md) reports exclusions for each image. The runner still executes every test.
+- [A2012](../features/analyzers.md) checks local views of fixed arenas on request. It gives no lifetime guarantee across calls.
+- [Diff and impact](../features/command_line.md) use checked declarations and references.
+  Indirect calls, generic instances, aliases and generated code can make coverage partial. Diff does not compare inferred effects.
+
 Use the [source examples](../features/program_properties.md) as the interface.
 The [review cases](../features/program_properties_review.md) constrain the design. This file records where each decision belongs and why.
 Paths start at the repository root. Existing procedures have file references. Record layouts below describe proposed data, not existing APIs.
