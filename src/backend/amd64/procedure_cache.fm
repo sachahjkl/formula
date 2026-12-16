@@ -1,0 +1,116 @@
+#module amd64
+
+encoder :: #import "std:arch/amd64"
+#import "../../backend"
+#import "../../buildcache"
+#import "../../checker"
+#import "../../ir"
+
+@(private = "file")
+PROCEDURE_VALUE_LIMIT :: 128
+
+// Built-in scalar types have fixed identities. User-defined types and pointers need more than their machine width.
+@(private = "file")
+procedure_scalar_type :: proc(type_id: checker.Type_Id) -> bool {
+	return type_id == checker.TYPE_INT || type_id == checker.TYPE_UINT ||
+	type_id == checker.TYPE_I64 || type_id == checker.TYPE_U64
+}
+
+// The lowered block must contain every input to the optimizer and selector except the fixed machine and scalar ABI.
+// In particular, an integer-width value does not suffice: an address can have the same IR type.
+@(private = "file")
+procedure_key :: proc(cg: ^backend.Codegen, function: ^ir.Ir_Function, abi: Abi_Descriptor) -> (key: buildcache.Cache_Hash, ok: bool) {
+	program := cg.program
+	symbol  := &program.symbols[function.symbol_id]
+	if cg.is_entry_main || cg.machine != program.machine || cg.stack_frames != nil ||
+	symbol.simd_bytes != 0 || symbol.is_export || symbol.is_init || symbol.is_test || symbol.is_cold ||
+	symbol.uses_context || symbol.has_push_context || symbol.calls_indirect_ctx ||
+	symbol.kind_data.procedure.closure_info_id != 0 || checker.contract_flags(program, function.symbol_id) != 0 do return {}, false
+
+	if function.block_count != 1 || function.value_count == 0 || function.value_count > PROCEDURE_VALUE_LIMIT ||
+	function.return_slot != ir.NO_VALUE || function.extra.count != 0 || function.string_count != 0 ||
+	function.vector_place_count != 0 || function.vectorized_loops != 0 || function.vector_bytes != 0 ||
+	function.skipped_phis != 0 || function.longest_list != 0 || function.operand_buffer_limit != 0 ||
+	function.has_replacements || function.has_nops ||
+	function.uses_context || function.sets_context || function.debug_checks_use_context do return {}, false
+
+	if function.proc_type != symbol.type_id do return {}, false
+	procedure  := &program.types[function.proc_type]
+	convention := procedure.calling_convention
+	returns    := procedure.kind_data.procedure_returns
+	if (convention != .Formula && convention != .Contextless) || procedure.is_c_vararg || procedure.is_noreturn ||
+	returns.count != 1 || !procedure_scalar_type(returns.type_id) ||
+	procedure.field_count > u32(abi.integer_argument_count) ||
+	!checker.abi_descriptor_equal(abi, abi_descriptor_for(convention, .Linux)) do return {}, false
+	if program.fields[returns.first_field].flags != {} do return {}, false
+
+	key = cg.procedure_cache.key
+	buildcache.cache_hash_u64(&key, u64(convention))
+	buildcache.cache_hash_u64(&key, u64(procedure.is_pure) | (u64(symbol.is_pure) << 1))
+	buildcache.cache_hash_u64(&key, u64(returns.type_id))
+	buildcache.cache_hash_u64(&key, u64(cg.has_ctx_runtime))
+	buildcache.cache_hash_u64(&key, u64(procedure.field_count))
+
+	for index in u32(0)..<procedure.field_count {
+		field := &program.fields[procedure.first_field + index]
+		if !procedure_scalar_type(field.type_id) || field.flags != {} do return {}, false
+		buildcache.cache_hash_u64(&key, u64(field.type_id))
+	}
+
+	block := &function.block_instructions[0]
+	if block.count == 0 || block.count > function.value_count || function.block_predecessors[0].count != 0 do return {}, false
+	last := block.items[block.count - 1]
+	if u32(last) >= function.value_count || function.ops[last] != .Return do return {}, false
+	buildcache.cache_hash_u64(&key, u64(function.value_count))
+	buildcache.cache_hash_u64(&key, u64(function.epoch))
+
+	for value in u32(0)..<function.value_count {
+		operation := function.ops[value]
+		kind      := function.types[value]
+		flags     := function.flags[value]
+		left      := function.operand_a[value]
+		right     := function.operand_b[value]
+		third     := function.operand_c[value]
+		constant  := function.constants[value]
+		if function.replacements[value] != ir.NO_VALUE || flags != 0 || third != u32(ir.NO_VALUE) do return {}, false
+		if kind != .Integer_64 && operation != .Return do return {}, false
+		switch operation {
+		case .Constant:
+			if function.blocks[value] != ir.NO_BLOCK || left != u32(ir.NO_VALUE) || right != u32(ir.NO_VALUE) do return {}, false
+		case .Parameter:
+			if left >= procedure.field_count || right != u32(ir.NO_VALUE) do return {}, false
+		case .Add, .Subtract, .Multiply, .Bit_And, .Bit_Or, .Bit_Xor:
+			if left >= value || right >= value do return {}, false
+		case .Negate, .Bit_Not:
+			if left >= value || right != u32(ir.NO_VALUE) do return {}, false
+		case .Return:
+			if kind != .Void || ir.Value_Id(value) != last || left >= value || right != u32(ir.NO_VALUE) do return {}, false
+		case:
+			return {}, false
+		}
+		if operation != .Constant && (function.blocks[value] != ir.Block_Id(0) || constant != 0) do return {}, false
+		buildcache.cache_hash_u64(&key, u64(operation) | (u64(kind) << 8) | (u64(flags) << 16))
+		buildcache.cache_hash_u64(&key, u64(left) | (u64(right) << 32))
+		buildcache.cache_hash_u64(&key, u64(third))
+		buildcache.cache_hash_u64(&key, u64(constant))
+	}
+
+	buildcache.cache_hash_u64(&key, u64(block.count))
+
+	for index in u32(0)..<block.count do buildcache.cache_hash_u64(&key, u64(block.items[index]))
+
+	return key, true
+}
+
+// A hit must fit the current worker buffer. A miss can still use the regular growth and retry path.
+procedure_cache_restore :: proc(cg: ^backend.Codegen, function: ^ir.Ir_Function, abi: Abi_Descriptor) -> (eligible: bool, restored: bool) {
+	key, valid := procedure_key(cg, function, abi)
+	if !valid do return false, false
+	cg.procedure_result.key = key
+	code := buildcache.procedure_cache_lookup(cg.procedure_cache.table, key)
+	if len(code) == 0 || len(code) > int(cg.code.capacity - cg.code.length) do return true, false
+	encoder.buffer_append_bytes(&cg.code, code)
+	cg.procedure_result.valid  = true
+	cg.procedure_result.reused = true
+	return true, true
+}

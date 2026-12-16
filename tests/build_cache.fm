@@ -6,6 +6,7 @@
 // A change to a source, an option or a diagnostic policy causes a miss. A replaced compiler also misses when it
 // keeps the inode, size and time of modification of the old one. A program with `#run` is never stored.
 
+#import "std:format"
 #import "std:os"
 #import "std:strings"
 #import "std:temporal"
@@ -55,7 +56,7 @@ build :: proc(t: ^testing.T, compiler: string, folder: Folder, output: string, c
 	return run_compiler(t, command[:count], environment[:], expected_error, checked_hit)
 }
 
-run_compiler :: proc(t: ^testing.T, command: []string, environment: []string = nil, expected_error: string = "", checked_hit: bool = false) -> (cached: bool, ok: bool) {
+run_compiler :: proc(t: ^testing.T, command: []string, environment: []string = nil, expected_error: string = "", checked_hit: bool = false, procedure_hit: bool = false) -> (cached: bool, ok: bool) {
 	result, error := os.process_run(os.Process_Desc {command = command, env = environment})
 	if !testing.expect_value(t, error, os.Error.None) do return false, false
 	defer os.process_output_destroy(result)
@@ -67,6 +68,8 @@ run_compiler :: proc(t: ^testing.T, command: []string, environment: []string = n
 		return false, testing.expectf(t, failed, "expected {} to fail with {}: {}{}", command[1], expected_error, stdout, stderr)
 	}
 	if !testing.expectf(t, result.exit_code == 0, "{} fails: {}{}", command[1], stdout, stderr) do return false, false
+	procedure_reused := strings.contains(stdout, `"event":"procedure_cache","reused":`) && !strings.contains(stdout, `"reused":0}`)
+	if !testing.expectf(t, procedure_reused == procedure_hit, "expected procedure reuse {}: {}", procedure_hit, stdout) do return false, false
 	if checked_hit {
 		if !testing.expect(t, strings.contains(stdout, `"event":"phase","name":"check"`), "the build checks the program") do return false, false
 		if !testing.expect(t, !strings.contains(stdout, `"event":"phase","name":"generate"`), "the build skips generation") do return false, false
@@ -93,18 +96,21 @@ cache_entries :: proc(folder: Folder, prefix: string) -> int {
 	return count
 }
 
-remove_manifest :: proc(t: ^testing.T, folder: Folder) -> bool {
+cache_entry_path :: proc(t: ^testing.T, folder: Folder, prefix: string) -> string {
 	entries, error := os.read_directory(folder.cache)
-	if !testing.expect_value(t, error, os.Error.None) do return false
+	if !testing.expect_value(t, error, os.Error.None) do return ""
 
 	for entry in entries {
-		if strings.has_prefix(entry.name, "inv_") {
-			path := strings.concatenate({folder.cache, "/", entry.name}) or_else ""
-			return testing.expect_value(t, os.remove(path), os.Error.None)
-		}
+		if strings.has_prefix(entry.name, prefix) do return strings.concatenate({ folder.cache, "/", entry.name }) or_else ""
 	}
 
-	return testing.expect(t, false, "the invocation has a manifest")
+	testing.expectf(t, false, "missing cache entry with prefix {}", prefix)
+	return ""
+}
+
+remove_manifest :: proc(t: ^testing.T, folder: Folder) -> bool {
+	path := cache_entry_path(t, folder, "inv_")
+	return path != "" && testing.expect_value(t, os.remove(path), os.Error.None)
 }
 
 compiler_of_tests :: proc(t: ^testing.T) -> (compiler: string, ok: bool) {
@@ -132,6 +138,77 @@ test_warm_hit_gives_the_bytes_of_a_build :: proc(t: ^testing.T) {
 	if !ok do return
 	testing.expect(t, string(file_bytes(second)) == string(file_bytes(first)), "the hit gives the bytes of the first build")
 	testing.expect(t, string(file_bytes(second)) == string(file_bytes(fresh)), "the hit gives the bytes of a build with no cache")
+}
+
+// The procedure source stays the same. Only an imported constant changes, so a key of the source text is insufficient.
+@(test)
+test_procedure_reuse_after_dependency_edit :: proc(t: ^testing.T) {
+	compiler, found := compiler_of_tests(t)
+	if !found do return
+	source := strings.builder_make(0, context.allocator)
+	defer strings.destroy(&source)
+	_, _ = strings.builder_write_string(&source, `#module main
+#import "dependency"
+@(force_no_inline)
+changed :: proc(x: int) -> int { return x * 3 + dependency.VALUE }
+main :: proc() -> int {
+	total := changed(2)
+`)
+
+	for index in 0..<64 do _, _ = format.writeln_builder(&source, "\ttotal += leaf_{}(2)", index)
+
+	_, _ = strings.builder_write_string(&source, "\treturn total % 127\n}\n")
+
+	for index in 0..<64 {
+		_, _ = format.writeln_builder(&source, "@(force_no_inline)\nleaf_{} :: proc(x: int) -> int {{ return x * 3 + {} }}", index, index)
+	}
+
+	folder, made := folder_make(t, strings.to_string(&source))
+	if !made do return
+	defer _ = os.remove_all(folder.path)
+	dependency := join(folder.path, "/dependency")
+	if !testing.expect_value(t, os.make_directory(dependency), os.Error.None) do return
+	path        := join(dependency, "/value.fm")
+	environment := [1]string {join("FORMULA_CACHE_DIR=", folder.cache)}
+	first       := join(folder.path, "/first")
+	edited      := join(folder.path, "/edited")
+	fresh       := join(folder.path, "/fresh")
+	verified    := join(folder.path, "/verified")
+	recovered   := join(folder.path, "/recovered")
+	cases := [5]struct { output: string, mode: string, reuse: bool } {
+		{first, "always", false},
+		{edited, "always", true},
+		{fresh, "never", false},
+		{verified, "verify", false},
+		{recovered, "always", false},
+	}
+
+	for item, index in cases {
+		if index < 2 {
+			text := "#module dependency\nVALUE :: 1\n" if index == 0 else "#module dependency\nVALUE :: 99999\n"
+			if !testing.expect_value(t, os.write_entire_file(path, transmute([]u8) text), os.Error.None) do return
+		}
+		if item.output == recovered {
+			// A corrupt record must never enter the output. A comment changes the source key but preserves the IR.
+			record := cache_entry_path(t, folder, "procs_")
+			if record == "" do return
+			data := file_bytes(record)
+			if !testing.expect(t, len(data) > 0) do return
+			data[len(data) - 1] ~= 1
+			if !testing.expect_value(t, os.write_entire_file(record, data), os.Error.None) do return
+			commented :: "#module dependency\nVALUE :: 99999 // same value\n"
+			if !testing.expect_value(t, os.write_entire_file(path, transmute([]u8) commented), os.Error.None) do return
+		}
+		command    := [12]string {compiler, "--threads", "16", "build", folder.source, "-o", item.output, "--cache", item.mode, "--release", "--format", "json"}
+		cached, ok := run_compiler(t, command[:], environment[:], procedure_hit = item.reuse)
+		if !ok || !testing.expect(t, !cached, "each build runs generation") do return
+	}
+
+	expected := string(file_bytes(fresh))
+	testing.expect(t, len(expected) > 0 && expected != string(file_bytes(first)), "the edit changes the output")
+	testing.expect(t, expected == string(file_bytes(edited)), "reused procedures give the bytes of a fresh build")
+	testing.expect(t, expected == string(file_bytes(verified)), "verification regenerates the same bytes")
+	testing.expect(t, expected == string(file_bytes(recovered)), "discarding the corrupt record preserves the output")
 }
 
 @(test)

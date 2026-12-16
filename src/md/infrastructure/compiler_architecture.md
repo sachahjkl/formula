@@ -452,13 +452,33 @@ initializers, parameter defaults, literal divisor evaluation and constant reloca
 - **Pending types.** When the program can see type numbers ("Interning"), a worker makes each new structural type in its own range of `Program.types` and `Program.fields`. The join interns it in symbol order and rewrites the types of the nodes of that body only. The numbers are then the ones of a check on one thread.
 - **The measures and the layers** are in [units.md](units.md).
 
+## Procedure reuse between builds
+
+A CLI build can miss the whole-output cache after a source edit and still reuse machine code for unchanged integer leaves.
+The build checks and lowers the current sources. The amd64 worker looks up an eligible procedure before legalization and optimization.
+This keeps cache validity independent of declaration identities, source positions and a graph of edits.
+
+The first path covers parallel Linux amd64 executable builds in release mode. It accepts a single block with 64-bit integer
+parameters, constants, addition, subtraction, multiplication, negation, bitwise operations and one integer result.
+It accepts the default Formula and contextless conventions with arguments passed in registers. It refuses references, calls, context
+operations, special conventions, per-procedure machine overrides and additional IR data. The key starts with the build
+options and the running compiler's identity. It then identifies the scalar ABI and every value and instruction position
+in the lowered block.
+
+The existing build cache keeps one procedure file of at most 4 MiB per invocation. Each body is at most 512 bytes.
+Workers read the validated table and append a hit to their current code buffer.
+After the workers finish, one pass over their tasks selects successful results with no patches or read-only data.
+It counts restored procedures and sizes the output from the selected records. If none contains new code, it allocates no output.
+The regular merge copies the selected records in symbol order. The command replaces the file atomically after a successful build without diagnostics.
+A missing, invalid or full cache leaves the ordinary code path available. Cache verification always generates code from the current input.
+
 ## Refused forms
 
 - **An IR for each level** (an AST IR, a high IR, a low IR). Each IR is a translation and a set of passes to keep. One SSA form, then machine instructions.
 - **A tree of pointers for the syntax.** Each node then costs pointers and a call of an allocator; the flat array of nodes costs one record for each node, linked by indexes.
 - **Graph colouring for the registers.** Better allocation on some procedures, at many times the cost. The bound of the code is 1.5 times LLVM, not equality.
 - **One workspace for each module.** Each workspace parses and typechecks its imports again: `modus:system` 188 times. The workspaces of Jai are isolated in this way; a build of a whole system needs the sharing.
-- **Incremental compilation** (a cache of the results of each declaration, invalidated by the changes). A cache of a compiler is a second state to keep true, and each fault of its invalidation gives a build that the source does not explain. Jai has none either. The cache of modules by key is not incremental ([../features/modules.md](../features/modules.md)).
+- **Invalidation by declaration graph.** A cache that follows changes and invalidates dependent declarations adds a second state to keep true. Procedure reuse uses exact keys after lowering.
 - **One mode for both targets.** An optimising build at 1,000,000 lines per second is past what any optimising compiler measures; a build with no optimisation misses 1.5 times LLVM. Two modes of one pipeline keep both targets.
 - **A second backend for debug** (as the backend of Jai beside LLVM). Two backends drift apart, and a fault of one is not a fault of the other. The debug mode is the release pipeline with no pass. The AST backend of x86-64 was such a second backend, kept as a fallback until step 4 of [one_ir.md](one_ir.md) removed it.
 - **Text of an assembler as the output of the backend.** It costs a print and a parse of each instruction, and the in-memory runner of the tests needs the bytes, not a text ([outputs.md](outputs.md)).
