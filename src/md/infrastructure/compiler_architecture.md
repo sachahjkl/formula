@@ -45,6 +45,12 @@
   - After each wave, direct references use their existing symbol. Only alias references walk the alias chain.
 - **The build cache** (`src/commands/cache.fm`) skips the whole pipeline on a hit by key ([../features/modules.md](../features/modules.md)).
 
+## Call expressions
+
+- **A call identifies the callee before checking arguments.** A type conversion, a builtin and a procedure call each check their own arguments. Keep direct procedure lookup and builtin dispatch in their existing order.
+- **The expression checker owns the common finish.** A call reports whether to continue there. A failed check can leave the call type untouched. Expansions and compile-time note calls write their own type. `compiles` uses the expression finish without the check for a call that gives no value.
+- **Check procedure effects after binding arguments.** An expansion returns before those checks. Keep the parser's expression depth limit and split call rules so unrelated argument checks do not share one stack frame.
+
 ## Memory
 
 - **Arenas only.** An arena reserves a range of address space (`os.arena_reserve`) and gets its pages as it grows: Linux backs a page when it is first touched, and Windows commits the next 1 MiB when an allocation passes the committed end, from the first allocation. So the compiler reserves for its worst case (4 GiB for the driver, 2 GiB for a workspace) on any machine, and a machine with a small commit limit pays only for what a compile uses. A phase resets an arena; it never frees one object.
