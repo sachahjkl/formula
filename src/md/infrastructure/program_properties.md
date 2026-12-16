@@ -13,7 +13,7 @@
   An unresolved return widens the result to all named failures. No inferred result changes the public signature.
 - The phase C proof uses dominating guards on the same SSA operands for element and slice checks.
 - [Scoped services](../features/context.md#scoped-services-direct-call-experiment) specialize direct calls from tests or `main`.
-  The prototype accepts two active modules with one operation each. Message-driven workspaces reject bindings.
+  Bindings replace all marked operations of a module. Message-driven workspaces reject bindings.
 - [Test reuse](tests_as_code.md) reports exclusions for each image. The runner still executes every test.
 - [A2012](../features/analyzers.md) checks local views of fixed and growing arenas on request. It gives no lifetime guarantee across calls.
 - [Diff and impact](../features/command_line.md) use checked declarations and references.
@@ -319,6 +319,33 @@ Test a clean bootstrap before using the syntax in the compiler or its required l
 
 **Stop conditions.** Wrong cleanup order, provider state shared between tests, a reachable host operation on the substituted path,
 or an instance count that grows with unrelated bindings blocks adoption. Compare explicit arguments and a runtime context on the same fixture.
+
+### Consumer gate: atomic preference saves
+
+Trame at `095a775f` can test two distinct Linux save failures. In `src/config/config.fm`,
+`save_user` calls `write_user_file`, which calls `fsx.write_atomic`. In `src/fsx/fsx_unix.fm`,
+`write_over` closes the temporary file before calling `replace`. A failed rename leaves the old file.
+A failed `sync_dir` after a successful rename leaves the new file and reports failure.
+The callback trial passes two operations through nine declarations to reach these cases.
+
+A service module for rename and directory sync can replace both operations with one local probe.
+Keep the default disk operations available. The sync-failure provider must still perform a real rename
+through an unmarked procedure. Calling the marked rename from its own provider creates a dispatch cycle.
+The current compiler requires both operations in the provider and checks scalar state access.
+The trial's probes also read the file and call testing procedures. Those calls need the same dispatch rules.
+
+The current pass can keep an ordinary direct helper when its checked body needs no selected operation.
+It still rejects an unsupported call before proving that the call is unrelated. The first obstacle on this path is
+the default caller location on `save_user`. The path also uses named arguments, generic formatting, contextless and
+foreign calls, including the POSIX operations that must still execute.
+The next experiment must follow caller defaults and selected generic bodies, and preserve proven independent calls.
+An unresolved callback can still reach a marked operation. Require evidence before treating it as independent.
+
+The static Trame trial instead binds two single-operation modules, so the sync test can keep the default rename.
+Its minimal reproduction calls `observe(path)` and assigns the result to a state field. The checked call
+receives no state address, and `len` cannot dispatch to a marked operation. The reproduction checks and runs.
+Checking the entire `src/config` module still reports E5608 at the bound `save_user` call in
+`save_user_linux_test.fm:38`, before it reaches any disk operation.
 
 ## 5. Test reuse: explain eligibility without suppressing a run
 

@@ -164,15 +164,24 @@ The instance key uses the helper and required operations, never the addresses of
 An address of a named local has no side effects. Passing it at each call also gives a
 deferred call the state selected at registration.
 
-Limit this experiment to two simultaneous modules, one marked operation per module,
-acyclic helpers and leaf providers. Require direct field access on the provider state.
-Reject indirect calls and unsupported paths instead of assuming they cannot reach a service.
-In an active binding, reject a reference to the bound operation as a procedure value.
-That value uses the public ABI. It has no slot for borrowed state and can leave the block.
+Match every marked operation before accepting a provider. Import aliases share one
+binding identity. Select calls in provider bodies using the same scope as calls in helpers.
+Ordinary recursive helpers share the selected state. Reject recursive service dispatch
+through one or more replacements.
+
+The provider can access scalar fields of its state. It cannot take their address,
+forward the state pointer or derive a borrowed view from the state. The checker inspects call
+arguments as well as assignments. A direct helper that receives only values can run unchanged
+when its checked call path does not reach a selected operation. The built-in `len` is a leaf.
+
+Reject indirect calls and unsupported paths when a scope is active. Reject references
+to bound operations or helpers that require their state as procedure values.
+Procedure values use the public ABI. They have no slot for borrowed state and can leave the block.
 For example, passing a bound `std:trace.cycle_clock` to `trace_make` would store the
 ordinary clock and read it later, outside the binding.
 Treat checked type conversions as expressions. Inspect their operands for service calls.
-Only the root can bind or shadow a service. See [the intended extension](program_properties.md#4-scoped-service-substitution).
+Only a runtime test or `main` can bind or shadow a service.
+See [the intended extension](program_properties.md#4-scoped-service-substitution).
 
 ## Subtle points
 
