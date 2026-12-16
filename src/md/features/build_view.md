@@ -17,6 +17,13 @@ Use orange behind matched graphemes to distinguish them from blue
 navigation and row selection. Keep the text dark on bright orange and
 white on burnt orange.
 
+A single letter can select almost the entire report. Sort numeric keys
+with the standard radix sort instead of comparing records. Put the input
+index in the low bits so equal scores keep report order. Reuse the key
+and scratch buffers across queries.
+Keep each destination alongside its prepared strings. This avoids a
+second table of borrowed names and a cross-table index invariant.
+
 ## Following a symbol
 
 Use the procedure index within one report for all navigation. Keep back and
