@@ -240,6 +240,9 @@ growing exactly to the current count copies the entire index each time.
 - **SROA analyzes escapes before promotion.** The analysis skips field registration after a slot becomes ineligible. A store still checks whether the stored value makes another slot escape.
 - **Escape analysis reads operands in place.** It checks the operand mask and resolves only operands that can name a slot. The analysis does not need an operand buffer.
 - **Escape analysis peels an unmapped operand outside the instruction loop.** It reuses recorded slot indices and checks the opcode only when the map cannot answer.
+- **Phase C uses a dominating length guard for constant element indices.** Its bounded walk uses the same SSA length after load forwarding.
+  The edge that establishes an exact nonnegative length is also a lower bound. The other edge gives no lower bound.
+  An element index must be smaller than the exact length. Slice endpoint checks and variable indices do not use equality facts.
 - **Escape analysis writes directly to the access arrays.** The caller reserves one entry per value and one start per block, plus the final count.
 - **Escape analysis remembers which slots an add can name.** A load, store or zero skips the address walk for a direct slot or an add with no tracked slot. The rewrite uses the map only for slot IDs because replacements can change an add.
 - **SROA records the field of each load and store during escape analysis.** A registered address uses only slots, adds, constants and fixed replacements. Promotion reuses its field index because it cannot change these values. Keep registered accesses and unresolved addresses that a replacement can change, in block order.
