@@ -368,3 +368,30 @@ With `FORMULA_TEST_FILTER`, the report showed row 11 of 11 and row 21 of 21 resp
 The final service review checked the two directions of the nonreturning contract and the hidden state name.
 Trame at `14124d13` also returned `EINTR` from the first directory sync. The real retry loop called the provider
 again. The second call synced the actual directory and the save succeeded. The two permanent failures still returned false.
+
+### Third-cycle measurement on workhorse
+
+The 43 test steps passed at `ed86b619`. This includes 912 test files, nine language files and 199 Modus modules
+in both build modes. Lex at `feb15ad` passed seven files. Trame passed 53 configuration and 30 file system tests in each mode.
+The next commit, `9aa469fb`, changed only prose. A release build with one thread and list walks matched the 16-thread image.
+
+E5419 prevents building the unmodified reference tree with the new compiler. Use two ordinary Formula adapters
+in a separate checkout of `c4d9ae80` for the paired comparison. In `src/commands/measure.fm`, wrap the call to
+`os.monotonic_nanoseconds`. In `library/devenv/editorconfig/resolver.fm`, wrap the call to `strings.compare`.
+Keep both wrappers on their original lines. Both compilers use the same source and library in this checkout.
+Each self-build still uses its own unmodified tree.
+
+After 120 warm-up builds, alternate the order of these four cases and its reverse for 80 rounds.
+Use 16 threads, release mode and `--cache never`. Compare each image with its own reference using `cmp`.
+
+| Compiler | Sources | Lines | Median, ms | Last 24, ms | At floor or faster | Lines/s |
+|---|---|---:|---:|---:|---:|---:|
+| `c4d9ae80` | own | 232,120 | 234.25 | 236.95 | 33/80 | 990,907 |
+| `c4d9ae80` | common | 232,120 | 235.35 | 238.00 | 37/80 | 986,276 |
+| `9aa469fb` | common | 232,120 | 218.95 | 223.95 | 75/80 | 1,060,151 |
+| `9aa469fb` | own | 242,599 | 239.90 | 241.85 | 56/80 | 1,011,251 |
+
+On the common tree, the candidate won 77 of 80 pairs. The median paired saving was 16.00 ms.
+On CPU 4 with one thread, alternate eight pairs and discard the first two pairs.
+Median user instructions fell from 9,680,569,973 to 9,538,943,828 (1.46%).
+The self-build passed by 2.699 ms at the median. It took 5.65 ms longer than the old compiler building its own tree.
