@@ -231,6 +231,8 @@ growing exactly to the current count copies the entire index each time.
 - **SROA resolves addresses on demand.** The walk returns a slot and displacement, with `NO_VALUE` for an address it cannot peel. It calls `ir_resolve` only for `Nop` values.
 - **SROA analyzes escapes before promotion.** The analysis skips field registration after a slot becomes ineligible. A store still checks whether the stored value makes another slot escape.
 - **Escape analysis reads operands in place.** It checks the operand mask and resolves only operands that can name a slot. The analysis does not need an operand buffer.
+- **Escape analysis peels an unmapped operand outside the instruction loop.** It reuses recorded slot indices and checks the opcode only when the map cannot answer.
+- **Escape analysis writes directly to the access arrays.** The caller reserves one entry per value and one start per block, plus the final count.
 - **Escape analysis remembers which slots an add can name.** A load, store or zero skips the address walk for a direct slot or an add with no tracked slot. The rewrite uses the map only for slot IDs because replacements can change an add.
 - **SROA records the field of each load and store during escape analysis.** A registered address uses only slots, adds, constants and fixed replacements. Promotion reuses its field index because it cannot change these values. Keep registered accesses and unresolved addresses that a replacement can change, in block order.
 - **SROA records the field size when it registers the field.** The overlap check then reads each registered field's size directly.
@@ -261,6 +263,8 @@ A small set, chosen for the code that modus is: many small procedures, records p
 If only the dead-code sweep changes a round, the next round starts with CFG cleanup. The sweep removes no input of a live fold. It can expose a jump trampoline or make an arm short enough for if-conversion.
 After a commutative swap, only subtraction and identical operands can simplify without a constant on the right.
 The swap updates the cached operand opcodes. Folding uses those opcodes for the remaining constant checks.
+The instruction scan advances a cursor over the block list.
+Only a fold that inserts instructions needs the current list index or must reload the cursor and list end.
 
 A branch with identical targets needs no condition. A bounds check with a variable index needs no length lookup.
 Branches and bounds checks inspect each required operand once unless they must follow a replacement.
@@ -282,6 +286,8 @@ If the two counts cover every listed instruction, no dead instruction or no-op n
 After unrolling, CFG cleanup follows replacement chains itself. Resolve operands once after the first cleanup.
 After slot promotion, remove no-ops before counting instructions in a branch. Folding follows replacement chains, and the dead-code walk already resolves every live input.
 After the last inlining round, retry slot promotion. If it leaves the IR intact and folding reached a fixed point, only if-conversion can start another round. Keep the full pass after a round limit.
+Folding with if-conversion disabled neither creates slots nor adds small copies. Prepare the slots and split small copies once for both promotion attempts.
+Before the retry, exclude slots passed directly to surviving calls. Only a scalar load or store can register a field. Skip the analysis if all remaining addresses are outside the candidate slots.
 After inlining, slot analysis follows replacements in addresses, stored values and escaping operands. Remove dead list entries without rewriting every input before promotion.
 Value numbering follows forwarded loads through replacements. Resolve both sets of operands once before loop passes. The later dead-code sweep resolves its own inputs.
 The final dead-code sweep resolves replacements from the second fold. The IR trace resolves them before printing its

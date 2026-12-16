@@ -143,14 +143,19 @@ opt_split_small_copies :: proc(function: ^Ir_Function) #no_bounds_check {
 }
 
 @(private = "file")
+sroa_escape_unmapped_slot :: proc(function: ^Ir_Function, operand: u32, slot_map: [^]u8) -> u8 #no_bounds_check {
+	if slot, _ := sroa_slot_addr(function, Value_Id(operand)); slot != NO_VALUE do return slot_map[slot]
+	return 0
+}
+
+@(private = "file")
 sroa_escape_operand :: proc(function: ^Ir_Function, operand: u32, slot_map: [^]u8, slot_infos: [^]Sroa_Slot_Info) #expand {
 	if operand < function.value_count {
-		op         := function.ops[operand]
 		slot_index := slot_map[operand]
-		if slot_index == 0 && (op == .Add || (op == .Nop && function.has_replacements)) {
-			if slot, _ := sroa_slot_addr(function, Value_Id(operand)); slot != NO_VALUE {
-				slot_index = slot_map[slot]
-			}
+		if slot_index == 0 {
+			op := function.ops[operand]
+			if op != .Add && !(op == .Nop && function.has_replacements) do return
+			slot_index = sroa_escape_unmapped_slot(function, operand, slot_map)
 		}
 		if slot_index != 0 && slot_index != SROA_NO_TRACKED_SLOT do slot_infos[slot_index - 1].eligible = false
 	}
@@ -169,7 +174,9 @@ sroa_candidate_address :: proc(function: ^Ir_Function, address: Value_Id, slot_m
 }
 
 @(private = "file")
-sroa_analyze_escapes :: proc(function: ^Ir_Function, slot_map: [^]u8, slot_infos: [^]Sroa_Slot_Info, field_accesses: [^]Sroa_Field_Access, starts: []u32, accesses: []Value_Id) #no_bounds_check {
+sroa_analyze_escapes :: proc(function: ^Ir_Function, slot_map: [^]u8, slot_infos: [^]Sroa_Slot_Info, field_accesses: [^]Sroa_Field_Access, block_starts: []u32, block_accesses: []Value_Id) #no_bounds_check {
+	starts      := raw_data(block_starts)
+	accesses    := raw_data(block_accesses)
 	ops         := function.ops
 	has_repl    := function.has_replacements
 	op_a        := function.operand_a
@@ -287,20 +294,55 @@ sroa_write_definition :: proc(row: ^[^]Value_Id, own_row: [^]Value_Id, row_size:
 	row^[field] = definition
 }
 
-sroa_promote :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
-	opt_split_small_copies(function)
-	vcount := function.value_count
-	if vcount == 0 do return false
+sroa_promote :: proc(function: ^Ir_Function) -> bool {
+	storage: [SROA_MAX_SLOTS]Value_Id = ---
+	return sroa_promote_slots(function, sroa_prepare_slots(function, &storage))
+}
 
-	slot_ids: [SROA_MAX_SLOTS]Value_Id = ---
-	slot_count := u32(0)
+sroa_prepare_slots :: proc(function: ^Ir_Function, storage: ^[SROA_MAX_SLOTS]Value_Id) -> []Value_Id {
+	opt_split_small_copies(function)
+	count := u32(0)
 
 	for slot := ir_next_operation(function, .Slot); slot < function.value_count; slot = ir_next_operation(function, .Slot, slot + 1) {
-		slot_ids[slot_count] = Value_Id(slot)
-		slot_count += 1
-		if slot_count == SROA_MAX_SLOTS do break
+		storage[count] = Value_Id(slot)
+		count         += 1
+		if count == SROA_MAX_SLOTS do break
 	}
 
+	return storage[:count]
+}
+
+@(private = "file")
+sroa_retry_has_access :: proc(function: ^Ir_Function, slot_map: [^]u8) -> bool #no_bounds_check {
+	count := function.value_count
+	storage: [IR_MAX_OPERANDS]Value_Id = ---
+	operands := ir_operand_buffer(function, &storage)
+	defer ir_operand_buffer_end(function)
+
+	// A call in a discarded block cannot make a slot escape.
+	for call := ir_next_operation(function, .Call); call < count; call = ir_next_operation(function, .Call, call + 1) {
+		block := function.blocks[call]
+		if u32(block) >= function.block_count || function.block_instructions[block].count == 0 do continue
+		size := ir_value_operands(function, Value_Id(call), operands)
+
+		for index in u32(0)..<size do slot_map[operands[index]] = 0
+	}
+
+	ops       := function.ops
+	addresses := function.operand_a
+
+	for v in 0..<int(count) {
+		if ops[v] != .Load && ops[v] != .Store do continue
+		slot, _ := sroa_candidate_address(function, Value_Id(addresses[v]), slot_map)
+		if slot != NO_VALUE && slot_map[slot] != 0 do return true
+	}
+
+	return false
+}
+
+sroa_promote_slots :: proc(function: ^Ir_Function, slot_ids: []Value_Id, retry := false) -> bool #no_bounds_check {
+	slot_count := u32(len(slot_ids))
+	vcount     := function.value_count
 	if slot_count == 0 do return false
 
 	arena     := function.arena
@@ -320,6 +362,15 @@ sroa_promote :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
 		slot_map[slot_ids[s_idx]]     = u8(s_idx + 1)
 		slot_infos[s_idx].eligible    = true
 		slot_infos[s_idx].field_count = 0
+	}
+
+	if retry {
+		if !sroa_retry_has_access(function, slot_map) {
+			memory.arena_reset(arena, scan_mark)
+			return false
+		}
+
+		for index in u32(0)..<slot_count do slot_map[slot_ids[index]] = u8(index + 1)
 	}
 
 	starts, starts_ok     := memory.arena_allocate_slice_uninitialized(arena, u32, int(function.block_count) + 1)
