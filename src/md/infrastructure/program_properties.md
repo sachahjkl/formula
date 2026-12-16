@@ -207,8 +207,24 @@ Keep each unproved check in its original order, with its source place. No call r
 | `library/binary/git_pack` `read` | 15 | 13 |
 | `library/binary/elf` `parse_program_header`, `parse_section_header`, `program_header_bytes`, `section_header_bytes` | 2 each | 2 each |
 
-The four remaining ELF paths use `elf_range_within`. Its inlined boolean result joins multiple edges.
-Proving those ranges needs facts about unsigned subtraction and the successful inputs to that join.
+**Unsigned range guards.** The four remaining ELF paths receive a boolean phi after inlining `elf_range_within`.
+The successful branch selects the only true input. Both comparisons hold on the path to that input.
+A proof needs to keep the phi inputs tied to their predecessor edges. Ordinary block dominance over the join loses those facts.
+
+On the same unsigned 64-bit SSA values, first prove `offset <= total`. This makes `total - offset` exact.
+Then prove `size <= total - offset`. Both facts imply that `end = offset + size` is exact and `offset <= end <= total`.
+This applies to the SSA offset used by the guard and slice, irrespective of how it was computed.
+The conversions between `int` and `u64` preserve the 64 bits. The proof uses unsigned comparisons, including on values above `I64_MAX`.
+
+The high check still needs `total < U64_MAX` because its exclusive limit is `total + 1`.
+For example, `total = U64_MAX`, `offset = 0` and `size = 0` pass the guards but fail the high check.
+A bare slice length load gives no evidence that excludes this bit pattern. See `guarded_wrapping_limit` in `tests/slice_bounds_guards.fm`.
+If the exact high check passes first, it excludes `end = U64_MAX`. Then the proven endpoint order also suffices for the low check.
+Without that check, prove that `end < U64_MAX` separately or derive it from a proven upper limit below `U64_MAX`.
+
+At `10ba0f84`, duplicating both guards in each caller removed the phi but retained two final release slice checks per caller (8 to 8).
+Expressing the helper as a short-circuit conjunction also retained all eight checks. In release, it produced a conjunction of comparisons instead of the phi.
+Keep the shared guard. These source forms give no reduction in slice checks.
 
 **Measured separately on workhorse.** Compare release compilers at `c4d9ae80` and `c104dfa4` with the same library.
 The fixture cycles through `12:34:56`, `23:59:59.125`, `09:10:11` and `00:00:00` for four million calls to `parse_plain_time`.
