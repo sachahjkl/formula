@@ -154,56 +154,12 @@ Decided by the owner on 2026-12-11. Before, a program with no `#context_default 
 - **`assert` and `panic` keep their stores.** They call the handler in the IR, with the place as a value on the stack, as each call that takes a `Source_Place` does. `src/` holds 17 of them.
 - **The runner gives each call a copy of the default context**, as the entry of a thread will.
 
-## Scoped services: direct-call experiment
+## Static replacement
 
-Keep borrowed service state out of the context. A context copy can outlive a test.
-Instead, specialize checked direct calls in a test or the main procedure. Recheck a private
-copy of each affected helper with leading pointer parameters. Rewrite only the selected
-calls, before contracts and context closure. The normal call ABI then carries the pointers.
-The instance key uses the helper and required operations, never the addresses of locals.
-An address of a named local has no side effects. Passing it at each call also gives a
-deferred call the state selected at registration.
+Static replacement passes selected state as ordinary arguments. It adds no field to `Context`.
+A context copy cannot capture a selection, and a context change cannot reset one.
 
-Match every marked operation before accepting a provider. The provider and the operation
-must agree on whether they return. Hidden state parameters have no public argument name.
-Import aliases share one
-binding identity. Select calls in provider bodies using the same scope as calls in helpers.
-Ordinary recursive helpers share the selected state. Reject recursive service dispatch
-through one or more replacements.
-
-The provider can access scalar fields of its state. It cannot take their address,
-forward the state pointer or derive a borrowed view from the state. The checker inspects call
-arguments as well as assignments. A direct helper that receives only values can run unchanged
-when its checked call path does not reach a selected operation. The built-in `len` is a leaf.
-A copied string can still refer to bytes outside the record. The borrow check protects
-the storage of the state record.
-
-Follow resolved calls before deciding whether their signatures need specialization.
-An unchanged local copy of a procedure can supply the target of a specialized call.
-Use its checked call signature, including names and defaults. Reject a use of the copy
-as a value if the procedure needs the selected state.
-A checked field or literal index of an immutable aggregate can also supply the target.
-Keep ordinary arguments and defaults on the original call interface. A specialized
-body reports its original procedure name in source places, including caller locations.
-An omitted default can call other procedures. Inspect it without changing its shared
-expression, and reject it if it needs the selected state.
-Use checked target evidence for procedure values. When the target is unknown, check
-the compatible concrete procedures in the loaded program. Reject the call if any
-candidate can use a selected operation. This assumes a procedure value uses its
-declared callback signature, including when it comes from untyped storage.
-Reject unsupported paths that require selected state. Reject references to bound
-operations or helpers that require their state as procedure values.
-Procedure values use the public ABI. They have no slot for borrowed state and can leave the block.
-For example, passing a bound `std:trace.cycle_clock` to `trace_make` would store the
-ordinary clock and read it later, outside the binding.
-Treat checked type conversions as expressions. Inspect their operands for service calls.
-A completed runtime expression `#run` keeps its compile-time result in a specialized body.
-Compile-time execution cannot enter a service binding. Reject a `#run` with no recorded
-result or a procedure literal in a body that requires specialization. Independent plain
-procedure literals and concrete generic instances can run unchanged. A direct call to a
-capture-free literal can specialize the literal at a runtime root.
-Only a runtime test or `main` can bind or shadow a service.
-See [the intended extension](program_properties.md#4-scoped-service-substitution).
+See [scoped static replacement](program_properties.md#4-scoped-static-replacement) for the selection rules.
 
 ## Subtle points
 

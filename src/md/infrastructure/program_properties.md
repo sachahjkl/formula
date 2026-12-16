@@ -12,8 +12,7 @@
 - `formula explain root module.name errors` follows a final enum result with a named zero.
   An unresolved return widens the result to all named failures. No inferred result changes the public signature.
 - The phase C proof uses dominating guards on the same SSA operands for element and slice checks.
-- [Scoped services](../features/context.md#scoped-services-direct-call-experiment) specialize direct calls from tests or `main`.
-  Bindings replace all marked operations of a module. Message-driven workspaces reject bindings.
+- [Static replacement](../features/program_properties.md#4-scoped-static-replacement) specializes selected calls in runtime blocks.
 - [Test reuse](tests_as_code.md) reports exclusions for each image. The runner still executes every test.
 - [A2012](../features/analyzers.md) checks local views of fixed and growing arenas on request. It follows proven origins through direct calls.
 - [Diff and impact](../features/command_line.md) use checked declarations and references.
@@ -272,100 +271,17 @@ Lower one semantic entry check after parameter materialization and before the us
 Use one failure location and message across native execution and the interpreter. Reject unsupported targets explicitly until their entry path agrees.
 A `requires` violation is never a substitute for returning a parser error. Do not add general `where` refinements as part of this step.
 
-## 4. Services: resolving a binding into code
+## 4. Static replacement: resolving a binding into code
 
-Read the [source fixture](../features/program_properties.md#4-scoped-service-substitution) before selecting a lowering.
-The goal is transitive substitution without a dynamically searched global stack. It is not ambient interception of all host calls.
+Resolve each binding to concrete procedure symbols before replaying the call graph. Expand a procedure group into one entry per member. Match groups exhaustively by declaration name and compare checked signatures. Evaluate an explicit state expression once into a lexical slot. Its type must match the leading parameter of each replacement.
 
-### Parse and check
+Replay lexical statements in source order. Specialize a concrete body only for selections that can change its calls. The instance key uses stable original and replacement identities and the state parameter shape. It excludes state values. Requirements propagate to a fixed point across calls, with locally shadowed bindings excluded. Direct calls to the original from its selected replacement omit that replacement on the edge into the original. Keep all other replacements, and keep the full selection for the replacement's other calls.
 
-1. In `library/lang/parser/parser.fm:parse_statement`, recognize a contextual `provide` followed by a module identifier, `=`,
-   a provider module identifier and one parenthesized expression. Keep `provide := x` and `provide(x)` ordinary code.
-   Give the statement its own node. Record child traversal, source span, formatting, cloning and name references as for other statements.
-   Treat `@(service)` as declaration metadata. Reject it on unsupported declarations rather than silently ignoring the promise.
-2. In `src/checker/stmt.fm:check_stmt`, resolve both module imports in the file scope. Follow aliases to module identity.
-   Check the argument before entering the new scope. Accept only the direct address of an already initialized local record in the first prototype.
-   Match every marked operation against an accessible procedure in the provider. Compare calling form, state pointer, ordered parameter types,
-   results and flags. Reject variadics, generic operations, defaults and unsupported ABI forms. Diagnose the binding and point to both declarations.
-3. Record the lexical environment as a parent index plus one replacement. Save the parent at block entry, restore it at every exit.
-   Record the environment at each direct call and `defer` registration. A statement in an unselected compile-time branch creates no binding.
-   Provider operations must become body-check roots even when no source call names them directly. Update the demand walk in `src/checker/pass4.fm`
-   before assuming their bodies exist. Check imports and `#if` selection under the current target.
-4. Keep default operation declarations as the public interface. Preserve the resolved original symbol for queries and diagnostics.
-   Mark the selected target separately. Never rewrite a shared AST call to whichever provider one worker saw first.
+Rewrite private copies and preserve the ordinary public signatures. Pass only the state operands needed by selected bodies. Perform this pass before context closure, effects and output reachability. Refuse ambiguous indirect calls if a compatible target depends on the active selection. With no replacement statements, skip the pass and retain the ordinary code path.
 
-### Resolve reachable instances
+The existing AST clone can recheck concrete type bindings from the procedure cache. It rejects a dependent path if it cannot recover its bindings. The walker also rejects dependent calls in shared default expressions and expansion bodies, which have no private call site to rewrite.
 
-Start at ordinary entry points with an empty selection. For a body and incoming selection, replay lexical changes at each call site.
-Resolve a marked operation in the active selection. With no replacement, call its ordinary body.
-With a replacement, select the provider operation and prepend its borrowed state. Pass the current selection on to its internal calls.
-A production entry and a test entry can therefore reach different bodies in one build.
-
-Use a work queue over reachable pairs, not all combinations of imported providers. Intern a provisional pair before following recursive calls.
-A provider cycle through the operation it supplies is an error. Check cycles in the selected operation graph, including ordinary helper paths.
-An ordinary recursive helper that does not reenter a supplied operation is legal.
-For each pair compute incoming state requirements by union: include each consumed provider not bound locally at that site.
-Propagate until stable, subtracting local shadows at each edge. Merge equivalent pairs by original concrete symbol and the ordered required provider identities.
-Never merge distinct provider implementations because their signatures match. Never key by state address.
-Do not materialize machine bodies before merging. Measure the provisional count too. A large provisional product is a reason to reject this algorithm.
-
-For a call with two states, order hidden arguments by canonical service identity. Map each argument to the nearest lexical state slot or the caller's incoming slot.
-Changing only `&time` to `&other_time` changes a call operand, not the code key.
-An outer service shadowed for the whole body requires no incoming slot. A defer registered before that shadow can still require one.
-
-### Lower and expose
-
-Represent selected internal instances as compiler-owned procedure identities with distinct call targets and explicit internal parameter layouts.
-Do not append provider pointers to exported signatures, procedure values or the shared `Context` layout.
-Resolve instances before context closure, effect checking and `src/codegen/reachability.fm:compute_reachable_procs`.
-Use the same selected targets for all three and for calls in `src/ir/lower_expr.fm`.
-Materialize state pointers in `src/ir/lower.fm` and use the registered environment in `lower_emit_single_defer`.
-Check hidden parameter placement as an ordinary internal call, including register exhaustion. An exported entry can bind locally but cannot demand a hidden incoming state.
-
-Restrict the prototype to synchronous native Formula calls. Refuse an unresolved service-dependent indirect call, unknown state escape,
-cross-thread transfer, suspension or compile-time entry. Preserve source positions in diagnostics after specialization.
-The provider may access its state fields. Reject storing the state address, returning it, capturing it, converting it to a raw pointer or
-passing it to another procedure without a checked non-escape summary. This restriction applies to aliases as well.
-Do not infer safety from `@(unique)`. No compile-time proof depends on release inlining.
-
-Key reuse must include selected targets, state parameter layout and emitted relocations. Until verified, exclude affected instances from
-`src/backend/amd64/procedure_cache.fm` reuse, including callers whose calls are remapped. Test a warm provider swap with identical signatures.
-The module cache must observe provider source and options. A cache miss is preferable to a stale binding.
-Before broadening the prototype, settle interpreter, alternate backend and bootstrap support. Keep the compiler's own sources readable by the seed.
-Test a clean bootstrap before using the syntax in the compiler or its required library subset.
-
-**Stop conditions.** Wrong cleanup order, provider state shared between tests, a reachable host operation on the substituted path,
-or an instance count that grows with unrelated bindings blocks adoption. Compare explicit arguments and a runtime context on the same fixture.
-
-### Consumer gate: atomic preference saves
-
-Trame at `095a775f` can test two distinct Linux save failures. In `src/config/config.fm`,
-`save_user` calls `write_user_file`, which calls `fsx.write_atomic`. In `src/fsx/fsx_unix.fm`,
-`write_over` closes the temporary file before calling `replace`. A failed rename leaves the old file.
-A failed `sync_dir` after a successful rename leaves the new file and reports failure.
-The callback trial passes two operations through nine declarations to reach these cases.
-
-A service module for rename and directory sync can replace both operations with one local probe.
-Keep the default disk operations available. The sync-failure provider must still perform a real rename
-through an unmarked procedure. Calling the marked rename from its own provider creates a dispatch cycle.
-The current compiler requires both operations in the provider and checks scalar state access.
-The trial's probes also read the file and call testing procedures. Those calls need the same dispatch rules.
-
-The static Trame trial binds two single-operation modules. The sync-failure test keeps the real rename.
-Both failure providers read the real file to check the order of the operations.
-The compiler follows checked calls through defaults, expansion bodies and concrete generic instances.
-It preserves the original named arguments and defaults when it adds state parameters.
-An unresolved callback can still reach a marked operation. Check compatible Formula targets before keeping the call unchanged.
-
-The Linux debug test image of `src/config` passes all 53 tests, including the two failure paths.
-Its service pass visits 1,002 provisional pairs, including the test root. It checks 66 unresolved call sites across 15 callback signatures.
-The compiler emits 11 specialized procedures. Five have two extra parameters, and six have one extra parameter.
-`save_user` keeps its ordinary three-parameter signature. Its two instances take four and five parameters.
-No allocator, formatter or POSIX import receives a specialized signature.
-
-A generic body that itself needs state still cannot be cloned. A shared default or expansion that reaches
-the selection is rejected because it has no private copy to rewrite.
-Candidate matching assumes a valid typed callback target. It does not model arbitrary addresses from foreign code.
+Compile-time execution rejects replacement statements. The native and WebAssembly paths use the same selected calls in SSA IR. The bootstrap seed does not need the syntax until its own sources use a replacement.
 
 ## 5. Test reuse: explain eligibility without suppressing a run
 
