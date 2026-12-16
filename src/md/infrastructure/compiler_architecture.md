@@ -454,22 +454,22 @@ initializers, parameter defaults, literal divisor evaluation and constant reloca
 
 ## Procedure reuse between builds
 
-A CLI build can miss the whole-output cache after a source edit and still reuse machine code for unchanged integer leaves.
+A CLI build can miss the whole-output cache after a source edit and still reuse machine code for eligible integer procedures.
 The build checks and lowers the current sources. The amd64 worker looks up an eligible procedure before legalization and optimization.
 This keeps cache validity independent of declaration identities, source positions and a graph of edits.
 
-The first path covers parallel Linux amd64 executable builds in release mode. It accepts a single block with 64-bit integer
-parameters, constants, addition, subtraction, multiplication, negation, bitwise operations and one integer result.
-It accepts the default Formula and contextless conventions with arguments passed in registers. It refuses references, calls, context
-operations, special conventions, per-procedure machine overrides and additional IR data. The key starts with the build
+The cache covers parallel Linux amd64 executable builds in release mode. It accepts a single block with 64-bit integer
+parameters, constants, addition, subtraction, multiplication, negation, bitwise operations, eligible direct calls and one integer result.
+It accepts the default Formula and contextless conventions with arguments passed in registers. The [call rules](../features/modules.md#the-procedure-snapshot) exclude calls that can depend on the target body.
+The cache rejects data references, context operations, special conventions and per-procedure machine overrides. The key starts with the build
 options and the running compiler's identity. It then identifies the scalar ABI and every value and instruction position
 in the lowered block.
 
-The existing build cache keeps one procedure file of at most 4 MiB per invocation. Each body is at most 512 bytes.
-Workers read the validated table and append a hit to their current code buffer.
-After the workers finish, one pass over their tasks selects successful results with no patches or read-only data.
+The existing build cache keeps one procedure file of at most 4 MiB per invocation. Each body has at most 512 bytes of code and 64 direct calls.
+Workers append a hit to their code buffer and recreate its call patches with the current targets.
+After the workers finish, one pass over their tasks rejects failed tasks, read-only data and unexpected patches.
 The merge writes code in symbol order. If the [snapshot policy](../features/modules.md#the-procedure-snapshot) calls for a replacement,
-the writer records offsets into that code. It sorts and deduplicates the keys before copying each distinct body once.
+the writer sorts and deduplicates keys with temporary task indices. It then copies each distinct body and its relative patch offsets from the worker.
 The command publishes the resulting buffer atomically after a successful build without diagnostics.
 A missing, invalid or full cache leaves the ordinary code path available. Cache verification always generates code from the current input.
 

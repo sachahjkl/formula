@@ -105,11 +105,15 @@ A module is a function of its key. The cache keeps modules by key, so a build th
 
 ### The procedure snapshot
 
-When the output misses, the backend can reuse complete machine code for eligible procedures without relocations. It computes the key from the current lowered procedure before each lookup. A missing key follows the normal code generation path.
+When the output misses, the Linux amd64 release backend can reuse complete machine code for a bounded, single-block scalar procedure. It computes the key from the current lowered procedure before each lookup. A missing key follows the normal code generation path.
+
+Each eligible direct call names an internal, checked Formula procedure that explicitly forbids inlining. The caller and target use the canonical Linux ABI with only built-in 64-bit integer arguments and one result. Calls with flags, context, contracts, specializations, foreign targets or recursion to the caller are outside this subset. The inliner refuses the target before reading its body. The other passes use the call operands and signature, so changing only the target body does not invalidate the caller.
+
+The key includes each call's argument values, signature and order. Each call site has its own local slot, even when several sites call the same target. Only a matching sequence of direct relative call patches is saved. The payload stores each patch offset relative to the body, in slot order. On a hit, the backend checks the offsets against the code, binds each slot to its current target and adds the patches to the regular merge.
 
 An invocation keeps one bounded snapshot. Keep a valid snapshot when all eligible results hit. Also keep it when at least 16 eligible results hit and misses account for at most 1/16 of eligible result bytes. Count the record and machine code for each result before applying the snapshot's file and record count limits. This avoids publishing after small edits at the cost of compiling the changed procedures again on later output misses. Otherwise publish a bounded replacement atomically when there are eligible results.
 
-The writer sorts fixed-size records by key and stores the code once after the records. The reader checks the version, size, checksum, record order and code spans. Binary search uses the records in the file buffer, with no separate index allocation or code copy.
+The version 3 writer sorts fixed-size records by key. Each payload contains the code followed by its patch offsets. A leaf has zero patch offsets. The reader checks the version, size, checksum, record order and payload spans. Binary search uses the records in the file buffer, with no separate index allocation or code copy.
 
 ## Refused forms
 
