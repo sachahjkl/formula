@@ -185,6 +185,28 @@ Moving constant folding into a separate procedure added 1.4 million instructions
 The 16-thread trial at `ca029cbc` took 366.35 ms at the median. The reference took 346.55 ms under concurrent load.
 None of the 80 self-builds met the 237.441 ms limit. Fewer instructions do not establish the required elapsed time.
 
+### Serial work and final comparison
+
+The main-thread profile identified three more repeated walks. The loader now builds an output path only for the first import.
+Descriptor collection reads node types before syntax. Demand checking filters references before reading candidate declarations.
+All 43 test steps passed at `a2b485c5`.
+
+On the same 237,500 lines at `a2b485c5`, the seven changes since `45fd5e7c` reduced median user instructions from
+10,131,473,673 to 9,902,018,162 (2.26%). The CPU 3 protocol above produced identical binaries in every pair.
+
+On workhorse, 120 warm-up builds preceded 80 alternating triples with 16 threads and no compiler cache.
+Each build matched its reference binary. The host was 91% idle at the start. This does not establish isolation during the run.
+
+| Compiler | Sources | Median, ms | Last 24, ms | Lines/s |
+|---|---|---:|---:|---:|
+| `c4d9ae80` | `c4d9ae80` | 259.80 | 269.55 | 893,457 |
+| `a2b485c5` | `c4d9ae80` | 256.60 | 264.65 | 904,599 |
+| `a2b485c5` | `a2b485c5` | 271.20 | 279.75 | 875,737 |
+
+The branch took 3.2 ms less on unchanged inputs in this run. Its own self-build missed the 237.50 ms limit by 33.70 ms.
+None of the 80 builds in any row reached the floor. The fastest branch self-build took 245 ms.
+Keep the release gate open. Do not infer the cost of the new language features from the difference between the two self-builds.
+
 ## Decisions after the trials
 
 - **Keep the length proofs.** They remove checks from existing code without new syntax.
