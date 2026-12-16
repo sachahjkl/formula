@@ -67,10 +67,28 @@ node, token and type tables in the process. Do not copy the tree across LPF.
 Resolve policy by file. Exclude dependencies and skip disabled rules before building any
 index of syntax. Dispatch in batches, never through an indirect call per node. A callback
 must treat all borrowed data as read-only. Scratch storage dies after the file.
+Rules with the same trigger borrow one list of node indices. The first enabled rule
+owns the list. Each callback keeps its own severity and reporter, in policy order.
+Clearing a growing arena keeps only its first chunk. Size that chunk for a batch
+of enabled rules so workers reuse the same pages across files. Larger files can
+still grow the arena. Findings use separate storage and survive the reset.
 Most calls contain no slice argument. For A1004, inspect argument syntax before
 querying overloads and parameter types. Include named arguments in this filter.
+A3008 requires an explicit selector where the context supplies an enum type.
+Use syntax and checked bindings to reject other expressions before looking up
+the expected type. For calls, scan positional arguments for a candidate before
+resolving the callee. Preserve the parameter mapping checks through each
+candidate, including tuple forwarding. Use checked type and name facts for the
+qualifier so aliases remain valid. Keep the token and gap checks before reporting
+an edit.
 Only a typed match needs the closing token of a group. Reuse the parser's group scan
 on that span. A complete table of edit slots belongs to migration, where edits interact.
+For A3001–A3004, match adjacent statements on the block's existing sibling list.
+Reuse the node used for traversal to inspect each guard. Skip declarations that
+the parser marks as polymorphic or expanding, and skip signatures without results
+for A3001. A single-statement guard with the requested action gates procedure
+lookup and group scans. Keep each rule's walk and reporter separate so policy
+subsets keep the same scope and report order.
 Keep findings in source order. Copy their messages and edits into program storage.
 The compiler identity covers the native rule code. The cache also needs the effective
 severity of each rule. A rule cannot depend on the clock, the network or other files.
