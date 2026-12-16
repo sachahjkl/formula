@@ -488,6 +488,9 @@ load_config :: proc(allowed: bool) -> (int, Config_Error) {
 
 **Target.** Use the same query as in section 2. Report a conservative summary, not an assertion that each variant has a witness.
 In this example a path-insensitive analysis can include `.Invalid` even though `read_config` returns `1` on success.
+If coverage is incomplete, JSON `variants` still gives the conservative bound.
+The `known_variants` and `known_may_succeed` fields give the contributions found in checked exits.
+These contributions do not prove that the program can reach an exit.
 
 ```text
 $ formula explain app app.load_config errors

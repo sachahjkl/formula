@@ -1,0 +1,391 @@
+#module commands
+
+#import "std:collections"
+#import "std:lang/lexer"
+#import "std:lang/parser"
+#import "../checker"
+
+@(private)
+Property_Error_Summary :: struct {
+	status_type: checker.Type_Id,
+	known_variants: []bool,
+	known_may_succeed, may_succeed, complete: bool,
+	gap: string,
+}
+
+// The slice indexes the checked enum's declarations. Its storage belongs to the program arena.
+@(private)
+property_error_summary :: proc(query: ^Property_Query) -> Property_Error_Summary {
+	unverified := query.program.unverified_assertions
+	return {
+		status_type = query.status_type,
+		known_variants = query.variants,
+		known_may_succeed = query.may_succeed,
+		may_succeed = query.may_succeed || query.error_success_unknown || unverified,
+		complete = query.gap == "" && !unverified,
+		gap = query.gap,
+	}
+}
+
+@(private = "file")
+Error_Node :: struct {
+	place: checker.Effect_Node,
+	nonzero_binding: u32,
+	deferred: bool,
+}
+
+@(private = "file")
+Error_Local :: struct {
+	initial: u32,
+	file: checker.File_Id,
+	written, addressed, handler: bool,
+}
+
+@(private = "file")
+Error_Body :: struct {
+	query: ^Property_Query,
+	visit: Property_Visit,
+	pending, exits: collections.Stack(Error_Node),
+	defaults: collections.Stack(checker.Effect_Node),
+	seen_defaults: collections.Map(checker.Effect_Default, bool),
+	locals: collections.Map(u32, Error_Local),
+	named_status: u32,
+	remaining_values: int,
+	generated, has_defer, writes_after_return: bool,
+	has_unconditional_loop, has_loop_exit: bool,
+}
+
+@(private = "file")
+error_gap :: proc(body: ^Error_Body, reason: string, failures_only := false) {
+	query := body.query
+	if query.gap == "" do query.gap = reason
+	if !body.visit.failures_only && !failures_only do query.error_success_unknown = true
+}
+
+@(private = "file")
+error_enum_member :: proc(p: ^checker.Program, view: checker.Semantic_View, index: u32, status_type: checker.Type_Id) -> ^checker.Enum_Value {
+	node := checker.semantic_node(view, index)
+	if node.kind != .Expr_Selector || node.flags != 0 || checker.semantic_type(view, index) != status_type do return nil
+	if node.a != parser.NO_NODE {
+		qualifier := checker.semantic_symbol(view, node.a)
+		if qualifier != checker.node_sym_encode_type(status_type) &&
+			(qualifier != 0 || checker.semantic_type(view, node.a) != checker.TYPE_INVALID ||
+				!checker.semantic_names_enum(view, node.a, status_type)) do return nil
+	}
+	return checker.enum_member_by_name(p, status_type, checker.semantic_token_text(view, node.token))
+}
+
+@(private = "file")
+error_binding :: proc(view: checker.Semantic_View, index: u32, status_type: checker.Type_Id) -> u32 {
+	node := checker.semantic_node(view, index)
+	if node.kind != .Expr_Ident || node.b != parser.NO_NODE || checker.semantic_type(view, index) != status_type do return 0
+	binding := checker.semantic_symbol(view, index)
+	return binding if binding >= checker.LOCAL_SYMBOL_BASE else 0
+}
+
+@(private = "file")
+error_branch_binding :: proc(p: ^checker.Program, view: checker.Semantic_View, index: u32, status_type: checker.Type_Id, on_true: bool) -> u32 {
+	node := checker.semantic_node(view, index)
+	if node.kind != .Expr_Binary do return 0
+	expected: lexer.Token_Kind = .Bang_Equal if on_true else .Equal_Equal
+	if checker.semantic_token_kind(view, node.token) != expected do return 0
+	member := node.b
+	binding := error_binding(view, node.a, status_type)
+	if binding == 0 {
+		binding = error_binding(view, node.b, status_type)
+		member = node.a
+	}
+	if binding == 0 do return 0
+	zero := error_enum_member(p, view, member, status_type)
+	if zero != nil && zero.value == 0 && zero.value_hi == 0 do return binding
+	return 0
+}
+
+@(private = "file")
+error_last :: proc(view: checker.Semantic_View, index: u32) -> u32 {
+	last := index
+	for last != parser.NO_NODE && checker.semantic_node(view, last).next != parser.NO_NODE {
+		last = checker.semantic_node(view, last).next
+	}
+	return last
+}
+
+@(private = "file")
+error_local_write :: proc(body: ^Error_Body, binding: u32, addressed, deferred: bool) -> bool {
+	if binding == 0 do return true
+	if deferred && binding == body.named_status do body.writes_after_return = true
+	local, _ := collections.map_get(&body.locals, binding)
+	local.addressed = local.addressed || addressed
+	local.written = true
+	return collections.map_set(&body.locals, binding, local) == .None
+}
+
+@(private = "file")
+error_closure_captures :: proc(body: ^Error_Body, view: checker.Semantic_View, item: Error_Node) -> bool {
+	p := body.query.program
+	symbol := checker.semantic_symbol(view, item.place.node)
+	if symbol == 0 || symbol >= p.symbol_count || p.symbols[symbol].kind != .Proc do return true
+	closure := p.symbols[symbol].kind_data.procedure.closure_info_id
+	if closure == 0 do return true
+	info := p.closures[closure - 1]
+	for capture in p.closure_captures[info.first_capture:info.first_capture + info.capture_count] {
+		if capture.is_by_ref && capture.type_id == body.query.status_type &&
+			!error_local_write(body, checker.LOCAL_SYMBOL_BASE + capture.outer_local_id, true, item.deferred) do return false
+	}
+	return true
+}
+
+@(private = "file")
+error_scan :: proc(body: ^Error_Body) -> bool {
+	q := body.query
+	p := q.program
+
+	for body.pending.count != 0 {
+		body.pending.count -= 1
+		item := body.pending.items[body.pending.count]
+		place := item.place
+		view := checker.semantic_view(p, place.file)
+		node := checker.semantic_node(view, place.node)
+		#partial switch node.kind {
+		case .Decl_Proc, .Type_Proc, .Expr_Run, .Expr_Code:
+			continue
+		case .Expr_Proc_Lit:
+			if !error_closure_captures(body, view, item) do return false
+			continue
+		case .Stmt_Insert, .Expr_Insert, .Stmt_Comptime_For:
+			body.generated = true
+			error_gap(body, "generated body unavailable")
+			continue
+		case .Stmt_When:
+			taken := checker.semantic_symbol(view, place.node)
+			item.place.node = node.b if taken == 1 else node.c
+			if taken == 0 do error_gap(body, "compile-time branch unavailable")
+			if taken != 0 && item.place.node != parser.NO_NODE && !collections.stack_push(&body.pending, item) do return false
+			continue
+		case .Stmt_Defer:
+			body.has_defer = true
+			item.deferred = true
+		case .Stmt_For:
+			body.has_unconditional_loop = body.has_unconditional_loop || node.b == parser.NO_NODE
+		case .Stmt_Break, .Expr_Or_Break:
+			body.has_loop_exit = true
+		case .Stmt_Var_Decl:
+			local := error_last(view, node.a)
+			binding := checker.semantic_symbol(view, local)
+			initial := error_last(view, node.c)
+			if binding >= checker.LOCAL_SYMBOL_BASE && checker.semantic_type(view, local) == q.status_type &&
+				node.flags == 0 && initial != parser.NO_NODE {
+				previous, found := collections.map_get(&body.locals, binding)
+				if found && (previous.initial != initial || previous.file != place.file) do previous.written = true
+				previous.initial = initial
+				previous.file = place.file
+				if collections.map_set(&body.locals, binding, previous) != .None do return false
+			}
+		case .Stmt_Assign:
+			for left := node.a; left != parser.NO_NODE; left = checker.semantic_node(view, left).next {
+				if !error_local_write(body, error_binding(view, left, q.status_type), false, item.deferred) do return false
+			}
+		case .Expr_Unary:
+			if checker.semantic_token_kind(view, node.token) == .Ampersand &&
+				!error_local_write(body, error_binding(view, node.a, q.status_type), true, item.deferred) do return false
+		case .Expr_Ident:
+			if checker.semantic_boxes_any(view, place.node) &&
+				!error_local_write(body, error_binding(view, place.node, q.status_type), true, item.deferred) do return false
+		case .Stmt_Return, .Expr_Or_Return:
+			if item.deferred {
+				error_gap(body, "control flow in cleanup unavailable")
+			} else if !collections.stack_push(&body.exits, item) do return false
+		case .Expr_Or_Block:
+			binding := checker.semantic_symbol(view, place.node)
+			if binding >= checker.LOCAL_SYMBOL_BASE && p.locals[binding - checker.LOCAL_SYMBOL_BASE].type_id == q.status_type {
+				local, _ := collections.map_get(&body.locals, binding)
+				local.initial = node.a
+				local.file = place.file
+				local.handler = true
+				if collections.map_set(&body.locals, binding, local) != .None do return false
+			}
+		case .Expr_Call:
+			binding := checker.semantic_symbol(view, place.node)
+			if binding == checker.BUILTIN_SYMBOL_BASE + checker.BUILTIN_TYPEID_OF do continue
+			if binding >= checker.EXPAND_SYMBOL_BASE && binding - checker.EXPAND_SYMBOL_BASE < p.expand_instance_count {
+				body.generated = true
+				error_gap(body, "expanded return not tracked")
+			}
+			body.defaults.count = 0
+			if !checker.effect_call_defaults(p, place, &body.defaults, &body.seen_defaults) do return false
+
+			for argument in body.defaults.items[:body.defaults.count] {
+				if !collections.stack_push(&body.pending, Error_Node {argument, item.nonzero_binding, item.deferred}) do return false
+			}
+		}
+
+		mask := parser.node_child_mask(node.kind)
+		children := [4]u32 {node.a, node.b, node.c, node.d}
+		for slot in u32(0)..<4 {
+			if mask & (parser.AST_CHILD_A << slot) == 0 do continue
+			child := item
+			if (node.kind == .Stmt_If || node.kind == .If_Clause || node.kind == .Expr_Ternary) && (slot == 1 || slot == 2) {
+				binding := error_branch_binding(p, view, node.a, q.status_type, slot == 1)
+				if binding != 0 do child.nonzero_binding = binding
+			}
+			for index := children[slot]; index != parser.NO_NODE; index = checker.semantic_node(view, index).next {
+				child.place.node = index
+				if !collections.stack_push(&body.pending, child) do return false
+			}
+		}
+	}
+	return true
+}
+
+@(private = "file")
+error_loop_can_reach_end :: proc(body: ^Error_Body, view: checker.Semantic_View, block: u32) -> bool {
+	if !body.has_unconditional_loop || !body.has_loop_exit do return false
+	// The checker accepts an unconditional loop as a terminating statement even when it contains a break.
+	// If execution reaches the end, lowering returns zero. An ordinary top-level return prevents that path.
+	for index := checker.semantic_node(view, block).a; index != parser.NO_NODE; index = checker.semantic_node(view, index).next {
+		if checker.semantic_node_kind(view, index) == .Stmt_Return do return false
+	}
+	return true
+}
+
+@(private = "file")
+error_value_type :: proc(p: ^checker.Program, view: checker.Semantic_View, index: u32) -> checker.Type_Id {
+	type := checker.semantic_type(view, index)
+	info := &p.types[type]
+	if info.kind == .Tuple && info.field_count > 0 do return p.fields[info.first_field + info.field_count - 1].type_id
+	return type
+}
+
+@(private = "file")
+error_value :: proc(body: ^Error_Body, exit: Error_Node, index, evidence: u32, role: string, failures_only: bool, depth: int) -> bool {
+	q := body.query
+	p := q.program
+	file := exit.place.file
+	view := checker.semantic_view(p, file)
+	if depth == 0 || body.remaining_values == 0 {
+		error_gap(body, "return analysis limit reached", failures_only)
+		return true
+	}
+	body.remaining_values -= 1
+	if error_value_type(p, view, index) != q.status_type {
+		error_gap(body, "dynamic or unsupported return", failures_only)
+		return true
+	}
+	node := checker.semantic_node(view, index)
+	if node.kind == .Expr_Ternary {
+		first, second := exit, exit
+		if binding := error_branch_binding(p, view, node.a, q.status_type, true); binding != 0 do first.nonzero_binding = binding
+		if binding := error_branch_binding(p, view, node.a, q.status_type, false); binding != 0 do second.nonzero_binding = binding
+		return error_value(body, first, node.b, node.b, role, failures_only, depth - 1) &&
+			error_value(body, second, node.c, node.c, role, failures_only, depth - 1)
+	}
+	binding := error_binding(view, index, q.status_type)
+	if binding != 0 {
+		local, found := collections.map_get(&body.locals, binding)
+		info := &p.locals[binding - checker.LOCAL_SYMBOL_BASE]
+		if found && !local.written && !info.is_ref && info.static_symbol == 0 && !body.generated && local.file == file {
+			guarded := binding == exit.nonzero_binding
+			next_role := role
+			if role == "forward" {
+				next_role = "handler_return" if local.handler else "guarded_return" if guarded else role
+			}
+			return error_value(body, exit, local.initial, evidence, next_role, failures_only || guarded || local.handler, depth - 1)
+		}
+	}
+	member := error_enum_member(p, view, index, q.status_type)
+	if member != nil {
+		if member.value == 0 && member.value_hi == 0 {
+			if !failures_only && !body.visit.failures_only do q.may_succeed = true
+			return true
+		}
+		domain := &p.types[q.status_type]
+		found := false
+		for ordinal in u32(0)..<domain.field_count {
+			alias := p.enum_values[domain.first_field + ordinal]
+			if alias.value != member.value || alias.value_hi != member.value_hi do continue
+			found = found || q.variants[ordinal]
+			q.variants[ordinal] = true
+		}
+		if found do return true
+		step := property_step(q, body.visit.step.target, 0, file, evidence, "return")
+		step.name = member.name
+		return collections.stack_push(&q.outgoing, step)
+	}
+	target := property_target(p, view, index)
+	if target != 0 && property_result(p, target).type_id == q.status_type {
+		step := property_step(q, body.visit.step.target, target, file, evidence, role, failures_only)
+		return collections.stack_push(&q.outgoing, step)
+	}
+	error_gap(body, "indirect status call" if node.kind == .Expr_Call && target == 0 else "dynamic or unsupported return", failures_only)
+	return true
+}
+
+@(private)
+property_error_body :: proc(q: ^Property_Query, visit: Property_Visit) -> bool {
+	p := q.program
+	symbol := &p.symbols[visit.step.target]
+	body := Error_Body {query = q, .visit, remaining_values = 16_384}
+	if !symbol.checked || symbol.is_foreign || symbol.is_asm || symbol.is_polymorphic || symbol.is_expand ||
+		symbol.decl_node == parser.NO_NODE || u32(symbol.file_index) >= p.file_count {
+		error_gap(&body, "body unavailable")
+		return true
+	}
+	view := checker.semantic_view(p, symbol.file_index)
+	block := checker.semantic_node(view, symbol.decl_node).c
+	if block == parser.NO_NODE {
+		error_gap(&body, "body unavailable")
+		return true
+	}
+
+	allocator := context.temp_allocator
+	body.pending = collections.stack_make([]Error_Node {}, allocator)
+	body.exits = collections.stack_make([]Error_Node {}, allocator)
+	body.defaults = collections.stack_make([]checker.Effect_Node {}, allocator)
+	body.seen_defaults = collections.map_make(checker.Effect_Default, bool, allocator = allocator)
+	body.locals = collections.map_make(u32, Error_Local, allocator = allocator)
+	defer collections.stack_release(&body.pending)
+	defer collections.stack_release(&body.exits)
+	defer collections.stack_release(&body.defaults)
+	defer collections.map_destroy(&body.seen_defaults)
+	defer collections.map_destroy(&body.locals)
+
+	signature := &p.types[symbol.type_id]
+	named := u32(0)
+	first, count := checker.semantic_procedure_results(view, symbol.type_id)
+	for result in p.fields[first:first + count] {
+		if result.name != "" do named += 1
+	}
+	if property_result(p, visit.step.target).name != "" {
+		body.named_status = checker.LOCAL_SYMBOL_BASE + symbol.kind_data.procedure.first_local + signature.field_count + named - 1
+	}
+	if !collections.stack_push(&body.pending, Error_Node { place = { file = symbol.file_index, node = block } }) ||
+		!error_scan(&body) do return false
+
+	if body.writes_after_return || (body.named_status != 0 && body.has_defer && body.generated) {
+		error_gap(&body, "defer can change the named error result before exit")
+		return true
+	}
+	named_status, _ := collections.map_get(&body.locals, body.named_status)
+	if named_status.addressed {
+		error_gap(&body, "named error result can be written through an alias")
+		return true
+	}
+	if !visit.failures_only && error_loop_can_reach_end(&body, view, block) do q.may_succeed = true
+	for item in body.exits.items[:body.exits.count] {
+		exit_view := checker.semantic_view(p, item.place.file)
+		node := checker.semantic_node(exit_view, item.place.node)
+		if node.kind == .Expr_Or_Return {
+			if !error_value(&body, item, node.a, node.a, "or_return", true, 64) do return false
+		} else if node.a == parser.NO_NODE {
+			if named_status.written || body.generated {
+				error_gap(&body, "bare return uses the current named results")
+			} else if !visit.failures_only {
+				q.may_succeed = true
+			}
+		} else {
+			last := error_last(exit_view, node.a)
+			if !error_value(&body, item, last, last, "forward", false, 64) do return false
+		}
+	}
+	return true
+}

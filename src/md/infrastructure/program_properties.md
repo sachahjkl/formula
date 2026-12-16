@@ -438,29 +438,34 @@ Do not infer an error API from a bare enum used as data. Run only on an explicit
 Do not index by the raw discriminant. Use a word for small enums and a scratch bit set or top for larger sets.
 A summary contains `may_succeed`, possible nonzero variants, reasons for widening and a source exit for each reported contribution.
 Top means any variant plus possible success, not proven failure. A non-returning cycle cannot justify assuming success.
+Keep the contributions found in checked code separate from that bound. They are path-insensitive candidates, not witnesses.
+The CLI and semantic diff can use the same summary. A diff cannot claim that a variant was added or removed from an incomplete summary.
 
 | Exit form | Contribution |
 |---|---|
 | Literal last result | One enum value, or success for zero |
+| End of a checked procedure after leaving an unconditional loop | Include the implicit zero result when a loop exit can reach the end. |
 | Direct return forwarding the same last-result type | Include the callee summary, including possible success |
 | `or_return` with unchanged enum | Add the callee's failures at the implicit return. Continue analyzing the success path separately. |
-| Explicit guard immediately after a fresh call declaration | Add the callee's failures at the guarded return. Keep the explicit return's source role. |
+| Read of a local with one checked initializer and no reachable write or alias | Follow the initializer. On the nonzero branch of an enum test, forward only its failures. |
+| Conditional expression | Join contributions from its two value branches. |
 | `or_else`, `or_break`, `or_continue` | Do not propagate the caught failure automatically. Analyze reachable enclosing exits. |
-| `or err { ... }` | Follow the handler's actual returns. A mapping contributes its replacement, not the original. |
+| `or err { ... }` | Forward only failures if the handler returns the bound status. A mapping contributes its replacement. |
 | Named return or assignment through an alias | Use a known final value only if cleanup and intervening writes cannot change it. Otherwise widen. |
 | Different enum, dynamic status, unchecked body or unsupported conversion | Widen in the caller's result domain. Never merge by member name. |
 
-Recognize the explicit guard so existing code does not need to use `or_return` to get an error summary.
-Require adjacent statements in an ordinary block or switch case. The declaration binds a single direct call's last result to a fresh local.
-The guard compares the local with a proven zero member using `!=` and returns that same binding as its last result.
-Require identical checked enum types for the call, binding, comparison and caller's last result.
-Accept only literal zeros in the other return results. This excludes calls, handlers and alias writes before the status read.
-If any part of the proof fails, analyze the actual branch normally. A replacement status remains a separate contribution.
+Recognize explicit guards so existing code does not need to use `or_return` to get an error summary.
+Use checked binding identity and nominal enum identity. Scope a nonzero test to the branch where it holds.
+Reject local provenance if a write, address escape or generated code can change the binding.
+An ignored cleanup call does not propagate the cleanup's errors. A cleanup that can write the named status widens that procedure's exits.
+A handler or mapping can contribute a replacement without propagating its input enum.
 
-Compute local contributions once for the requested subgraph. Store forwarding edges separately from ordinary calls.
-Propagate additions with a work queue. For recursive groups, stop when no set grows. If a work limit is hit, widen pending groups and dependents.
+Store forwarding edges separately from ordinary calls.
+Visit each procedure at most once per mode: include success, or propagate only failures.
+Use a work queue to stop recursion once both modes are covered. If a work limit is hit, widen the affected result.
+Bound expression tracing per procedure and retain the contributions collected before that limit.
 Use the checked control-flow meaning of cleanup in `src/ir/lower_stmt.fm:lower_sync_named_returns_before_defer` as a reference.
-Do not lower machine code to answer the query. If the checker cannot establish the last write, report the full set with its reason.
+Do not lower machine code to answer the query. If the checker cannot establish the last write, report the full bound and the retained contributions.
 
 **Case that distinguishes the designs.** Map `.Denied` to `.Invalid` in one handler, then propagate a second call with `or_return`.
 The result contains both variants. Replace the second call with success and only `.Invalid` remains.
