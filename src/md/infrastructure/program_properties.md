@@ -376,7 +376,7 @@ An eligibility record from the first program cannot describe the second. Its nod
 
 Add `explain_reuse` to `Test_Options`, not to global compiler options. Carry it with the test job.
 When requested, inspect the checked harness after resolving `__fm_test_main` and copy the result before `prog2` is destroyed.
-Keep one record per file, target and actual execution mode. Include harness wrapper selection and test order.
+Keep one record per file, target and actual execution mode. Include harness wrappers and test-table order.
 Never let a result from debug certify release. A file with only compiler diagnostics or IR patterns has no runtime image.
 Report `not applicable` for that file. Keep its checks and failures in normal totals.
 
@@ -386,7 +386,8 @@ Report `not applicable` for that file. Keep its checks and failures in normal to
    Classify test-body evidence separately from harness evidence. A literal arithmetic test inside an unclassified harness is still ineligible.
 2. Keep the resolved table rows separate from the runner and the dependencies of each test root.
    The rows resolve a dispatch set for the normal runner. They do not prove which tests run or resolve other callbacks.
-   Use traversal budgets, with no depth cutoff. Report paths and distinguish a procedure relocation from a proven call target.
+   Use traversal budgets, with no depth cutoff. Bound the detail volume separately without losing dispatch and runner counts.
+   Distinguish a procedure relocation from a proven call target and an initializer declaration from startup order.
    For a positive scalar result, accept only checked operations in the proven subset. An expectation boundary proves only its value expressions.
    Continue to report all known dependencies below that boundary. Neither a positive scalar result nor an empty graph establishes image reuse.
 3. Isolate runner-owned reporting only after a separate audit proves its observable output and status are replayable.

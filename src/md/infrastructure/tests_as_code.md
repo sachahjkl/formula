@@ -150,22 +150,28 @@ procedure :: proc(...) {
 Read the checked entry and test table from the generated program. Resolve the runner and wrappers through checked call targets.
 Report three parts: the harness graph, resolved table rows and a dependency graph for each resolved test root.
 The table proves which procedures the normal runner dispatch can select. It does not resolve cleanup or trap child callbacks.
-List checked `@(init)` roots apart from the runner and tests. The native entry stub and implicit operations remain outside the proof.
-Report invocation counts only from the runner summary.
+List checked `@(init)` declarations apart from the runner and tests. Declaration order does not establish startup order.
+The native entry stub and implicit operations remain outside the proof.
+Count listed rows from the table and executed tests from the runner summary.
 
 Walk checked bodies in breadth-first order. Count each concrete procedure once per root, including recursive procedures.
-Retain the first incoming call edge to show a shortest witness path. The same shared helper can give a reason for several roots.
+Retain the first incoming call edge to show a shortest witness path. Abbreviate long paths and print a shared witness once per image.
 Bound work by procedure and node counts, rather than call depth. Report each limit that cuts the walk.
+Bound report details per image in bytes. When details reach the limit, keep the listed and executed counts.
 Report explicit state access, verified host APIs and foreign, assembly or syscall boundaries as facts.
 An API fact describes a reachable call site, not a call that ran or an input that it consumed.
-Keep gaps separate from facts. A directly invoked plain procedure literal has a checked target.
+Keep gaps separate from facts. Use the checked effect resolver to follow direct calls and proven indirect calls.
 A mutable procedure slot does not prove a call target, even with a known initial value.
-Follow an omitted default from a proven positional binding in its declaration file. Report complex binding shapes as gaps when a default can run.
-Bound the static data claims to referenced globals. Distinguish zero storage, literal scalar data and direct procedure relocations.
+Resolve arguments and omitted defaults from the checked call signature. A proven target can have a different signature.
+Walk each omitted default in the file that declares it.
+Skip immediate literal defaults in the dependency report.
+Distinguish referenced globals without a source initializer, literal scalar initializers and direct procedure relocations.
+The absence of a source initializer does not establish the bytes in the image.
 Other initial data remains unclassified. Compile-time inputs and the relocated image are outside this source walk.
 
 A separate scalar proof covers a restricted set of checked integer and boolean operations with private locals.
-For a resolved scalar `testing.expect_value` instance, prove the two values and identify the call as an expectation boundary.
+Accept a resolved scalar `testing.expect_value` as an expectation boundary only as a stand-alone statement that discards its result.
+Prove both value arguments in the scalar subset.
 The test state and the reporting code remain outside that proof.
 The dependency graph still follows the actual expectation body. No root classification grants permission to skip an image.
 Write the evidence outside the program arena before the worker resets it. Copy the report into the mode result before the next job.

@@ -382,7 +382,7 @@ Keep compiler qualification and determinism checks independent of reuse.
 
 ### Command and accounting
 
-**Report only.** The unit of reuse is still the runner image. The report lists each selected test-table row under that image.
+**Report only.** The unit of reuse is still the runner image. The report counts table rows separately from executed tests.
 For example, the shift checks in `tests/arithmetic.fm` pass closed scalar values to `testing.expect_value`.
 The divide checks remain outside the scalar subset because division can trap.
 
@@ -391,10 +391,11 @@ $ formula test tests/arithmetic.fm --mode debug --explain-reuse
 ...
   image closure: unproved (native startup, implicit operations and relocated image outside proof)
 ...
-  dispatch row 4: t.test_shifts@tests/arithmetic.fm:37:1
+  listed test row 4: t.test_shifts@tests/arithmetic.fm:37:1
 ...
     scalar proof: closed scalar operations; expectation boundaries=3
 ...
+  tests listed: 16
   runner: executed=16 failed=0
 ```
 
