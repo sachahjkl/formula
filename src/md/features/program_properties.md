@@ -465,6 +465,7 @@ Compute a conservative upper bound for each exit. A literal contributes its vari
 A handler that returns a replacement contributes the replacement at that exit. A handler that continues contributes no return there.
 Join exits by union. For a dynamic return, opaque callback or untracked mutation, use the whole eligible enum and mark the loss of precision.
 Include deferred writes to named results. Treat success separately from the set of failures.
+When no normal exit from a direct callee can return success, omit unreachable exits after its `or_return`. This proof does not require the callee to terminate.
 Do not infer a narrow set from a body that was never checked.
 
 For recursive groups, propagate growing sets to a fixed point. Bound memory by widening to the full enum when needed.

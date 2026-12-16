@@ -514,9 +514,15 @@ Match a local break to its enclosing loop or switch. Use the checker's non-retur
 Use the same fallthrough analysis to find the implicit exit and stop scanning unreachable sibling statements.
 Use the status's backing integer type to recognize constants.
 Apply the proof to `or_return` as a standalone statement, a sole initializer or a sole expression in a discard assignment.
-Also recognize a direct parameterless call with a checked body that contains only a return with a constant last result.
-Inspect at most 64 results for that proof. Require literal expressions for all preceding results.
-Do not follow another call for this proof. Leave calls with arguments, defaults or cleanup to the existing conservative analysis.
+For a direct call, use a query-local proof that no normal exit returns zero. This proof does not imply that the call terminates.
+Reuse the exit walk, checked status constants and same-enum forwarding. Inspect every possible explicit or implicit exit, including transfers during result evaluation.
+Analyze the callee independently of its arguments. Keep transfers during argument evaluation, even when the call cannot return zero.
+An unresolved target, unsupported status value or implicit exit prevents the proof. Do not follow locals or bare named results in this proof.
+Treat a pending recursive dependency as unknown. Do not infer success from the absence of a proof.
+Cache the result by checked procedure for the duration of one query. Do not reuse the cache across targets, source roots or queries.
+Allow at most 12 active procedure proofs and 65,536 work units per query. Charge visits, list iterations, default matching and enum lookups.
+If the proof cannot continue within these limits, retain the continuation in the error summary. The proof does not reduce coverage by itself.
+Disable the procedure proof if a compile-time assertion is unverified.
 Widen when an unsupported transfer can affect the implicit exit. The walk does not evaluate arbitrary branch conditions.
 Inspect up to 16 levels of guard expressions and 64 levels of flow and value expressions.
 Trace at most 16,384 return values per procedure visit. Retain the contributions collected before that limit.
