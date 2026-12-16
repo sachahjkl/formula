@@ -18,6 +18,8 @@ to standard output even on a terminal. Their capabilities come from that stream,
 live progress region on standard error. JSON uses one object per event.
 The generated analyzer driver only supplies packs. Combine them after the driver installs
 the display so registry failures follow the same route as validation failures.
+Capture the child compiler's diagnostics when it builds the driver. Attach them to the
+failure so a JSON client never receives a second, unstructured error stream.
 
 An artifact is the requested data: a completion script, a source preview, an IR dump or a
 protocol document. Send its bytes to the artifact reader without annotations or escape codes.
