@@ -167,6 +167,23 @@ Write the evidence outside the program arena before the worker resets it. Copy t
 A missing summary leaves the invocation count unknown. A job without an image has no result to reuse.
 See [the storage gate](program_properties.md#5-test-reuse-explain-eligibility-without-suppressing-a-run).
 
+## Why the harness has a separate check
+
+The source check owns the annotations, the IR and assembly patterns, and the ordered list of checked tests.
+The harness check adds the generated declarations and runs with the policy of a build.
+If a test does not import `std:testing`, the harness adds its module and dependencies.
+
+Adding the harness before the source check changes name resolution. A source reference to `__fm_test_main` can lose its undeclared-name error.
+Reading only the source declarations also misses tests from an active `#if` branch or from `#insert`.
+
+A trial registered and checked the generated declarations after the source check. It ran the selected tests but accepted an invalid import.
+To reproduce the difference, import a local helper with an unread variable and set `formula_diagnostic.all.severity = error` for the helper.
+The source check limits warnings to the root. The harness check rejects the helper with `A0001`.
+The trial omitted that error because it reused the source check and checked only the new declarations.
+
+Keep the two checks until a shared pipeline preserves both diagnostic policies, import discovery and compile-time execution.
+A ban on `#run` in the test file alone does not establish that property: `std:testing` reaches the CRC table builders in `std:hash`.
+
 ## Subtleties
 
 - **A test imports `std:os` through `std:testing`.** To exercise hosted defaults without `std:os`, `tests/context_without_allocator.fm` compiles and runs `tests/data/allocation_without_os.fm` separately.
