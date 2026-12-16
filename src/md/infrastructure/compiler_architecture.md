@@ -282,6 +282,9 @@ A small set, chosen for the code that modus is: many small procedures, records p
 | E | `opt_dead_remove` after a rewrite, `opt_slot_stores_sink` after inlining, `ir_compact`, `opt_compares_sink` | Live inputs resolved, dead values removed, the stores of each argument at its call, dense arrays for the allocator, each comparison next to the select that reads it |
 
 Phase C uses the [length proof](program_properties.md) after load forwarding and value numbering.
+For two accesses with the same known root, compare the offsets and strides directly.
+Slot identity, escape groups and distinct columns can only separate different roots.
+Keep the epoch and root range checks first. A new root has no alias facts.
 The existing dominator walk follows a branch outcome only through a single-predecessor successor.
 For an element check on the same resolved length, `K <= length` proves `index < K` safe.
 With `K < length`, equality with `K` is safe too. Both constants must be nonnegative.
