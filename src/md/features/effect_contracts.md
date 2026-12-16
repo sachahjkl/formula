@@ -37,6 +37,14 @@ do not invalidate its storage. A write, address escape or reference capture does
 A field brought into scope by `using` has the same unknown target as an explicit record selector.
 Both forms evaluate the defaults of the field signature. An omitted argument can have a known effect even when the target is unknown.
 Boxing a local into `any` can expose its address. Treat a direct lvalue box as an address escape.
-Page allocation has an allocation effect regardless of the dispatch mechanism. It does not imply a blocking operation.
+On Linux and Windows, allocating pages, reserving virtual address space, and committing a
+reservation have an allocation effect. Mark primitives so direct calls and wrappers report
+the same effect. Linux uses `mprotect` to commit reserved pages, so mark the commit operation
+at that boundary. The same system call also removes access during decommit.
+Releasing or decommitting a region has no allocation effect of its own.
+On Linux, virtual memory release and decommit still go through mutable syscall slots.
+The checker cannot prove those indirect calls allocation-free. The page allocator's
+`memory_free` uses the kernel directly and has no such restriction.
+The allocation effect does not imply a blocking operation.
 Only unresolved calls that can lose the current nonblocking scope need an extra dynamic guard.
 See [dynamic callback contracts](dynamic_contracts.md) for the boundary and its limits.
