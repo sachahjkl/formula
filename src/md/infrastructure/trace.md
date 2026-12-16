@@ -26,6 +26,11 @@ interleave progress with these bytes. A failure before an artifact exists still 
 The bootstrap installs a small text sink because the seed cannot compile the terminal widgets.
 Missing subscriptions never give permission to write to the process streams.
 
+Artifacts, catalogs and JSON share the display's standard output writer.
+The writer retries a partial write while it makes progress. After a write failure, the display stops writing to this writer.
+If the command returns zero and the display could not write its output, the driver returns 1.
+The driver preserves a nonzero command status. Commands and other trace sinks keep their own status.
+
 The backend records optimization explanations where it merges worker results. Preserve this
 order across worker counts. Cache eligibility depends on the request, not the presence of a sink.
 The upgrade command publishes progress and results. The display owns the region and its cursor.
