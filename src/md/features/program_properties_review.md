@@ -185,7 +185,7 @@ Moving constant folding into a separate procedure added 1.4 million instructions
 The 16-thread trial at `ca029cbc` took 366.35 ms at the median. The reference took 346.55 ms under concurrent load.
 None of the 80 self-builds met the 237.441 ms limit. Fewer instructions do not establish the required elapsed time.
 
-### Serial work and final comparison
+### Serial work and comparison at a2b485c5
 
 The main-thread profile identified three more repeated walks. The loader now builds an output path only for the first import.
 Descriptor collection reads node types before syntax. Demand checking filters references before reading candidate declarations.
@@ -206,6 +206,26 @@ Each build matched its reference binary. The host was 91% idle at the start. Thi
 The branch took 3.2 ms less on unchanged inputs in this run. Its own self-build missed the 237.50 ms limit by 33.70 ms.
 None of the 80 builds in any row reached the floor. The fastest branch self-build took 245 ms.
 Keep the release gate open. Do not infer the cost of the new language features from the difference between the two self-builds.
+
+### Waiting between compiler phases
+
+The next trials changed scheduling and ownership. Each pair below used the same inputs.
+Do not add the differences. Some work overlaps, and CPU time is not elapsed time.
+
+- **Reachability.** The compiler ran 15 batches. In ten alternating pairs, keeping workers between batches cut median walk time from 11.55 to 8.90 ms.
+  A default argument used to exclude the whole procedure from a batch. Process defaults before committing the body marks.
+  If a default can mutate the program, discard the marks. In eight more pairs, the median fell from 8.95 to 6.39 ms.
+  The number of committed worker results rose from 5,155 to 6,097. The output stayed identical.
+- **Load.** Scheduling large files first reduced one paired median from 24.8 to 20.9 ms.
+  Another run under load did not reproduce the gain. The extra file status calls are part of the cost.
+  A 37-file input with two errors kept the same first diagnostic.
+- **Checking.** A field shorthand forced a serial retry in 222 cases in the second wave.
+  Workers now undo their edits before a retry. The instruction count for the 16-thread check fell by 1.57%.
+- **Warnings.** Run the private procedure index alongside the other built-in rules. Publish its marks after the join.
+  The candidate won 12 of 14 pairs under load. All 2,198 diagnostics in the comparison matched.
+- **Static ELF.** Reserving space before the image removed a 7.7 MiB copy.
+  The writer took 4.55 then 0.60 ms of main-thread CPU time in seven pairs.
+  The median elapsed time from the last procedure to the end of generation changed from 20.0 to 19.6 ms in nine separate pairs.
 
 ## Decisions after the trials
 
