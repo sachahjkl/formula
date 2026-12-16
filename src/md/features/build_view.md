@@ -83,6 +83,10 @@ bounded byte preview and visible rows depend on the selection.
 
 The window owns navigation and selection. A worker compiles and publishes one
 immutable report and prepares the profile counts and procedure ranking.
+During a build, publish only atomic phase boundaries and the completed check
+pass count. Draw elapsed work on the overview timeline. Its right edge is
+the present, not a prediction. Report indexing follows compiler work and
+must not contribute to compiler throughput.
 Each procedure carries its module qualifier, even when names repeat.
 Rebuilding retires the previous report on the worker. A frame draws only the
 visible rows; the report stays valid while a frame uses it.
