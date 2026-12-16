@@ -163,6 +163,28 @@ Neither series isolates the elapsed cost of the changes. Repeat on an idle host 
 On the same reference sources, CPU 4 and one thread, the median user instruction count rose from 9,680,568,193 to 9,698,257,164 (+0.18%).
 This comparison used six alternating pairs after two warm-up pairs. The runtime gain in the time parser does not demonstrate a compiler speedup.
 
+### Removing repeated work
+
+The 43 test steps also passed at `ca029cbc`. On its 237,441 lines, compare the release compilers from `45fd5e7c` and `ca029cbc`.
+On CPU 3, six alternating pairs after two warm-up pairs gave these medians for an uncached one-thread release build:
+
+| User counter | Before | After |
+|---|---:|---:|
+| Instructions | 10,127,008,109 | 9,944,513,537 |
+| Branches | 1,591,701,330 | 1,560,868,378 |
+
+Every binary matched. The 1.80% instruction reduction combines four changes:
+
+- Compare offsets first when alias roots match. Remove the current load from the live mask without a variable shift.
+- Test the current token kind before checking for contextual `or` or scanning for a newline before a postfix conditional.
+- Read individual fields in analyzer walks and defer the parallel-loop scan until a scratch commit needs it.
+- Select the IR compaction walk once per procedure and share the replacement traversal.
+
+Expanding every `peek_kind` call saved work on unchanged inputs but increased the cost of compiling the parser itself.
+Moving constant folding into a separate procedure added 1.4 million instructions. Reject both changes.
+The 16-thread trial at `ca029cbc` took 366.35 ms at the median. The reference took 346.55 ms under concurrent load.
+None of the 80 self-builds met the 237.441 ms limit. Fewer instructions do not establish the required elapsed time.
+
 ## Decisions after the trials
 
 - **Keep the length proofs.** They remove checks from existing code without new syntax.
