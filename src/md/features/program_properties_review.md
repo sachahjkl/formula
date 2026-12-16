@@ -283,3 +283,18 @@ separately on `tests/stdlib_utf8.fm`. Compare a targeted run with the same file 
 Treat the harness executable as a possible reusable artifact. Run it again for each invocation.
 Changing `FORMULA_TEST_FILTER` can change which tests run without changing any executable byte.
 Keep qualification builds independent: `--list-walks` must exercise its own compiler path.
+
+Nine alternating runs per file used an optimized compiler with one thread pinned to one core.
+Both checks include loading. Emission includes the file write. Execution includes process startup and output collection.
+Each column gives a separate median in milliseconds.
+
+| Test file | Mode | First check | Harness check | Emission | Execution | Total |
+|---|---|---:|---:|---:|---:|---:|
+| `stdlib_utf8.fm` | debug | 26.5 | 19.9 | 8.2 | 10.0 | 66.2 |
+| `stdlib_utf8.fm` | release | 26.9 | 19.9 | 21.9 | 7.9 | 78.1 |
+| `stdlib_crypto_rsa_sign.fm` | debug | 26.5 | 19.6 | 9.8 | 473.2 | 530.4 |
+| `stdlib_crypto_rsa_sign.fm` | release | 26.4 | 19.3 | 24.5 | 245.3 | 316.9 |
+
+With both checks retained, a free cache hit saves at most 21% on UTF-8 and 4% on RSA across both modes.
+Avoiding the harness check as well raises those estimates to 48% and 9%. These are estimates, not measured cache gains.
+First test whether one invocation can share checked declarations without hiding diagnostics or changing compile-time execution.
