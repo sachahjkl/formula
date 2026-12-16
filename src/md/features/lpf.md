@@ -21,7 +21,9 @@ Hard links do not share an overlay. Changes on disk require an editor notificati
 The two rings do not publish lifecycle messages and replies atomically.
 
 Bind the exact declaration or direct call before adding evidence. Follow resolved calls across checked modules.
-Search at most 256 body nodes. Skip generated code and defaults in hover. A missing path is unknown.
+Share 256 work units between body nodes and default argument matching. Skip generated code in hover.
+For an omitted argument, show the call that selects the default and the call within the default.
+A missing path is unknown.
 A known source path can coexist with unchecked or indirect calls. Label a blocking annotation as a declaration.
 Include the path, line and column of each visible call site and of the blocking declaration.
 If computing line coordinates exceeds the display budget, use the byte offset.
