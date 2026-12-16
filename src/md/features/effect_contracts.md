@@ -33,5 +33,8 @@ The same walk follows a checked procedure constant through local copies and clos
 Comparing a local to nil, copying it in a grouped declaration and capturing it by value
 do not invalidate its storage. A write, address escape or reference capture does.
 A field brought into scope by `using` has the same unknown target as an explicit record selector.
+Both forms evaluate the defaults of the field signature. An omitted argument can have a known effect even when the target is unknown.
+Boxing a local into `any` can expose its address. Treat a direct lvalue box as an address escape.
+Page allocation has an allocation effect regardless of the dispatch mechanism. It does not imply a blocking operation.
 Only unresolved calls that can lose the current nonblocking scope need an extra dynamic guard.
 See [dynamic callback contracts](dynamic_contracts.md) for the boundary and its limits.
