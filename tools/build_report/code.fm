@@ -1,0 +1,120 @@
+#module build_report
+
+#import "../../src/checker"
+#import "../../src/commands"
+#import "std:arch/amd64"
+#import "std:devenv/build_profile"
+#import "std:lang/lexer"
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+
+Code :: struct {
+	source, ir, assembly: Code_Text,
+	source_line:      int,
+	binary_available: bool,
+}
+
+Code_Text :: struct {
+	using text: build_profile.Code_Text,
+	message:    string,
+}
+
+// Both the disassembler and the binary view use the file extent of the emitted code.
+procedure_binary_extent :: proc(report: ^Report, index, region_index: int) -> (file_offset: int, ok: bool) {
+	if report == nil || index < 0 || index >= len(report.procedures) do return 0, false
+	if region_index < 0 || region_index >= len(report.binary.regions) do return 0, false
+	item   := &report.procedures[index]
+	region := &report.binary.regions[region_index]
+	if region.name != ".text" || region.kind != "Section" || item.is_foreign || item.size <= 0 do return 0, false
+	if item.start < 0 || item.start > report.output.code_size || item.size > report.output.code_size - item.start do return 0, false
+	if item.start > region.size || item.size > region.size - item.start do return 0, false
+	size := len(report.binary.bytes)
+	if region.offset < 0 || region.offset > size || region.size > size - region.offset do return 0, false
+	return region.offset + item.start, true
+}
+
+@(private = "file")
+index_code_text :: proc(source: string, allocator: Allocator) -> Code_Text {
+	text, error := build_profile.code_text_index(source, allocator)
+	if error != .None do return { message = "Cannot allocate code text." }
+	return {.text}
+}
+
+@(private = "file")
+inspect_ir :: proc(program: ^checker.Program, symbol_index: u32, allocator, scratch: Allocator) -> Code_Text {
+	symbol := &program.symbols[symbol_index]
+	if symbol.is_asm do return { message = "This procedure is written in assembly." }
+	if symbol.is_foreign do return { message = "This procedure has no Formula body." }
+	if program.machine == nil do return { message = "No code generation target." }
+
+	arena, reserved := os.arena_reserve(commands.IR_DUMP_WORK_SIZE)
+	if !reserved do return { message = "Cannot reserve IR work memory." }
+	defer os.arena_release(arena)
+	view, allocated := memory.arena_allocate(&arena, checker.Program)
+	if !allocated do return { message = "Cannot allocate the IR view." }
+
+	// Lowering can adjust the program header. Keep it private and share only checked tables.
+	// Parallel mode prevents a speculative constant lookup from checking new declarations.
+	view^      = program^
+	view.arena = &arena
+	view.in_codegen     = true
+	view.parallel_mode  = true
+	view.parallel_abort = false
+	view.allow_parallel_type_lock = false
+	view.pending_type_limit       = 0
+	view.no_project_execution     = true
+	view.lines_shared = true
+	// A speculative fold must not append to the report's constant tables.
+	view.comptime_values  = program.comptime_values[:program.comptime_value_count]
+	view.constant_objects = program.constant_objects[:program.constant_object_count]
+	view.constant_typeids = program.constant_typeids[:program.constant_typeid_count]
+	builder := strings.builder_make(0, scratch)
+	if _, refused := commands.procedure_ir_text(view, symbol_index, view.release_mode, &builder); refused || view.parallel_abort {
+		return {message = "IR is unavailable for this procedure."}
+	}
+	return index_code_text(strings.to_string(&builder), allocator)
+}
+
+// Build a standalone code view on the worker. The caller can retire the report
+// after this returns. The allocator owns every line and its horizontal index.
+inspect_code :: proc(report: ^Report, index: int, allocator: Allocator) -> Code {
+	if report == nil || index < 0 || index >= len(report.procedures) do return {}
+	scratch_arena := memory.growing_arena_make(os.heap_allocator())
+	defer memory.growing_arena_destroy(&scratch_arena)
+	scratch := memory.growing_arena_allocator(&scratch_arena)
+	item    := &report.procedures[index]
+	program := report.workspace.sub
+	result := Code {
+		source   = {message = "No source span."},
+		ir       = {message = "No checked procedure."},
+		assembly = {message = "No emitted code in the executable."},
+	}
+
+	if program != nil && item.symbol > 0 && item.symbol < int(program.symbol_count) {
+		symbol := &program.symbols[item.symbol]
+		if u32(symbol.file_index) < program.file_count {
+			file := &program.files[symbol.file_index]
+			text := file.ast.source
+			span := item.span
+			if file.path == span.file && span.start >= 0 && span.start < span.end && span.end <= len(text) {
+				location := lexer.location_of_lines(file.line_offsets, span.start) if len(file.line_offsets) > 0 else lexer.location_of(text, span.start)
+				result.source_line = location.line
+				result.source      = index_code_text(text[span.start:span.end], allocator)
+			}
+		}
+		result.ir = inspect_ir(program, u32(item.symbol), allocator, scratch)
+	}
+
+	offset, available      := procedure_binary_extent(report, index, report.text_region)
+	result.binary_available = available
+	if available {
+		builder        := strings.builder_make(0, scratch)
+		complete       := amd64.disassemble(report.binary.bytes[offset:offset + item.size], &builder)
+		result.assembly = index_code_text(strings.to_string(&builder), allocator)
+		if !complete && len(result.assembly.lines) > 0 {
+			result.assembly.message = "Undecoded bytes appear at the end."
+		}
+	}
+	return result
+}

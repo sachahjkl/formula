@@ -1,0 +1,181 @@
+#module build_report
+
+#import "../../src/checker"
+#import "../../src/trace"
+#import "std:collections"
+#import "std:devenv/build_profile"
+#import "std:memory"
+#import "std:os"
+
+TIMING_BINS :: 384
+
+Timing_Band :: struct {
+	name:       string,
+	start, end: i64,
+	kind:       build_profile.Timing_Kind,
+}
+
+Timing_Run :: struct {
+	first, end: int,
+	kind:       build_profile.Timing_Kind,
+}
+
+Timing_Lane :: struct {
+	slot:      int,
+	runs:      [TIMING_BINS]Timing_Run,
+	run_count: int,
+}
+
+Timing_Activity :: struct {
+	span: build_profile.Timing_Span,
+	slot: u32,
+}
+
+Timing :: struct {
+	duration:     i64,
+	phases:       [trace.PHASE_COUNT]Timing_Band,
+	check_passes: [5]Timing_Band,
+	check_pass_count:      int,
+	procedure_nanoseconds: i64,
+	assembly_nanoseconds:  i64,
+	part_nanoseconds:      [4]i64,
+	lanes:      [checker.MAX_COMPILER_THREADS]Timing_Lane,
+	lane_count: int,
+	memory_samples: []checker.Profile_Memory,
+	memory_used_scale, memory_capacity_scale: i64,
+	incomplete: bool,
+	@(private) origin: i64,
+	@(private) arena: memory.Arena,
+	@(private) log: trace.Trace,
+	@(private) recorder: checker.Native_Profile,
+	@(private) activity: collections.Array(Timing_Activity),
+}
+
+@(private = "file")
+timing_phase :: proc(phase: trace.Phase) -> (string, build_profile.Timing_Kind) {
+	switch phase {
+	case .Load: return "Load", .Load
+	case .Check: return "Check", .Check
+	case .Generate: return "Generate", .Generate
+	case .Init: return "", .Unobserved
+	}
+	return "", .Unobserved
+}
+
+@(private = "file")
+receive_timing :: proc(data: rawptr, record: ^trace.Record) {
+	timing   := (^Timing)(data)
+	start    := i64(record.start) - timing.origin
+	duration := i64(record.duration)
+	if record.phase != .Complete || duration <= 0 do return
+	end  := start + duration
+	kind := build_profile.Timing_Kind.Unobserved
+
+	switch trace.Kind(record.kind) {
+	case .Phase:
+		phase := (^trace.Phase_Result)(record.fields).phase
+		name: string
+		name, kind = timing_phase(phase)
+		if kind == .Unobserved do return
+		if record.thread == 0 {
+			timing.phases[int(phase)] = {name, start, end, kind}
+			return
+		}
+	case .Check_Pass:
+		if timing.check_pass_count < len(timing.check_passes) {
+			name := (^trace.Check_Pass)(record.fields).name
+			timing.check_passes[timing.check_pass_count] = {name, start, end, .Check}
+			timing.check_pass_count += 1
+		}
+		return
+	case .Procedure:
+		timing.procedure_nanoseconds += duration
+		if (^trace.Procedure)(record.fields).assembly do timing.assembly_nanoseconds += duration
+		kind = .Generate
+	case .Procedure_Part:
+		part := (^trace.Procedure_Part)(record.fields).part
+		timing.part_nanoseconds[int(part)] += duration
+		return
+	case:
+		return
+	}
+
+	if record.thread > 0 && record.thread <= checker.MAX_COMPILER_THREADS && !timing.incomplete {
+		failure := collections.array_append(&timing.activity, {span = {start, end, kind}, slot = record.thread - 1})
+		timing.incomplete = failure != .None
+	}
+}
+
+start_timing :: proc(report: ^Report, parent: ^checker.Program) {
+	timing := &report.timing
+	reserved: bool
+	timing.arena, reserved = os.arena_reserve(64 * 1024 * 1024)
+	if !reserved do return
+	timing.activity = collections.array_make(Timing_Activity, 0, memory.arena_allocator(&timing.arena))
+	timing.log      = trace.trace_make()
+	mask := trace.kind_bit(.Phase) | trace.kind_bit(.Check_Pass) | trace.kind_bit(.Procedure) | trace.kind_bit(.Procedure_Part)
+	_     = trace.add_sink(&timing.log, {kinds = mask, receive = receive_timing, data = timing})
+	timing.recorder     = {log = &timing.log, arena = &timing.arena}
+	parent.timing_clock = os.monotonic_nanoseconds
+	timing.origin       = i64(trace.now(&timing.log))
+}
+
+profile_of :: proc(report: ^Report) -> ^checker.Native_Profile {
+	return &report.timing.recorder if report.timing.recorder.log != nil else nil
+}
+
+finish_timing :: proc(report: ^Report) {
+	timing := &report.timing
+	if timing.recorder.log == nil do return
+	timing.recorder.log = nil
+	if report.workspace.sub != nil {
+		report.workspace.sub.native_profile = nil
+		report.workspace.sub.timing_clock   = nil
+	}
+	timing.memory_samples = timing.recorder.memory_samples[:timing.recorder.memory_count]
+
+	// Stop the axis at the last compiler phase. Report collection follows it.
+	for phase in timing.phases do timing.duration = max(timing.duration, phase.end)
+
+	for sample in timing.memory_samples {
+		timing.memory_used_scale     = max(timing.memory_used_scale, sample.workspace.used + sample.workers.used)
+		timing.memory_capacity_scale = max(timing.memory_capacity_scale, sample.workspace.capacity + sample.workers.capacity)
+	}
+
+	bins: [checker.MAX_COMPILER_THREADS][TIMING_BINS]build_profile.Timing_Bin
+
+	for activity in collections.array_to_slice(&timing.activity) {
+		build_profile.timing_add_span(bins[activity.slot][:], timing.duration, activity.span)
+	}
+
+	for slot in 0..<len(bins) {
+		row   := &timing.lanes[timing.lane_count]
+		index := 0
+
+		for index < TIMING_BINS {
+			kind  := bins[slot][index].kind
+			first := index
+			index += 1
+
+			for index < TIMING_BINS && bins[slot][index].kind == kind do index += 1
+
+			if kind == .Unobserved do continue
+			row.runs[row.run_count] = {first, index, kind}
+			row.run_count += 1
+		}
+
+		if row.run_count != 0 {
+			row.slot = slot
+			timing.lane_count += 1
+		}
+	}
+
+	os.arena_release(timing.arena)
+	timing.arena    = {}
+	timing.activity = {}
+}
+
+destroy_timing :: proc(report: ^Report) {
+	os.arena_release(report.timing.arena)
+	report.timing.arena = {}
+}

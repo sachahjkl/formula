@@ -90,6 +90,11 @@ build :: proc() {
 
 ## Workspace data in a build program
 
+The public snapshot carries deterministic type sizes, alignment, procedure
+ownership, source spans and resolved imports. A type without a finished layout
+does not force layout during a parsed message. Native profiling and inspection
+use the same symbol indices; timing never changes a build result.
+
 The same build program can check several roots. Creation takes optional settings for the system, mode and collections.
 Keep the short call for the default configuration. A check or compilation returns a Build_Result. Its ok flag reports
 success. Diagnostics survive failure. A build program reads typed records, never the rendering for a terminal or JSON.

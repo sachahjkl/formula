@@ -115,7 +115,7 @@ Run `formula vendor check` to verify the local copies against `lexicon.lex` and 
 
 <!-- formulatool readme -->
 
-The [standard library](https://formula.modus.systems/ref/) contains **148 modules**.
+The [standard library](https://formula.modus.systems/ref/) contains **149 modules**.
 
 On 2026-12-12, Formula 0.16.0 (`9262229`) used **1.052×** the user CPU cycles of C across **32 programs**.
 This is the geometric mean of the per-program ratios, using the best of 5 runs on Intel(R) Xeon(R) E-2388G CPU @ 3.20GHz with clang version 18.1.8.
@@ -144,8 +144,17 @@ To inspect a self-build, run this command from the repository root with the curr
 ```
 
 Select **Start** or press **Ctrl+R**. The window shows the time spent loading, checking and generating code for `src/driver`.
-Inspect the declarations, diagnostics, procedures, inputs, imports, modifications and output in their tabs.
-Open **Binary** to inspect the executable in memory. Select an ELF section or load segment, or a PE section or resource.
+Press **Ctrl+P** to find a procedure, declaration, input, diagnostic or binary region.
+
+- **Build**: Open **Treemap**. Select a module, then a procedure. Rebuild to compare procedure sizes with the previous successful build. **History** keeps the last 16 successful builds in this session.
+- **Inspect**: Browse the typed build result. Open **Binary** to inspect ELF sections and segments or PE sections and resources.
+- **Explore**: Compare source, IR and assembly. Select **Show in binary** to see the emitted bytes. Inspect structure padding and module dependencies.
+- **Trace**: Inspect phase durations, recorded worker activity and arena use. Memory samples show usage at each measurement point, not peak usage.
+
+For analysis without a window, import [`std:devenv/build_profile`](library/devenv/build_profile/).
+For example, pass `result.procedures` from `base:compiler` to `build_profile.procedure_summary` to get size counts and the largest procedures.
+The [tests](tests/build_profile_sizes.fm) show how to compare snapshots and build a treemap.
+
 The view starts in dark mode. Use the toolbar to switch themes without rebuilding.
 To inspect a Windows build on Linux, add `--define BUILD_WINDOWS=true`. For a Linux build on Windows, use `--define BUILD_WINDOWS=false`.
 For headless captures, add `--define HEADLESS=true`. The images go to `build/build-view*.png`.
