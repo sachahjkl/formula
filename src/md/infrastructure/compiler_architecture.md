@@ -197,10 +197,13 @@ growing exactly to the current count copies the entire index each time.
 - **The types are machine types**: integers of 8 to 64 bits, signed or unsigned, `Float_32`, `Float_64`, `Vector_128`, `Vector_256` and `Vector_512`. An `i128` is two 64-bit values.
 - **A constant is a value**, with its bits in `constants`.
 - **A pass replaces a value through `replacements`**: `ir_resolve_operands` forwards the operands, and `ir_compact` makes the arrays dense before the allocation.
+  Compaction writes one byte per live value and block. Count those marks with `std:simd.count_byte` before allocating the maps. A dense function needs neither map.
 - **One table of operations**: `IR_OP_INFOS` gives the field kinds and the flags of each operation (effect, result, terminator, call), and `ir_op_info` reads it.
 - **One analysis of the control flow**: `ir_cfg_compute` (`ir/cfg.fm`) gives the reverse postorder, the dominators by the algorithm of Cooper, Harvey and Kennedy, and the natural loops with their depths. The passes and the allocator share it.
 - **Records do not live in values.** A local record is a `Slot`. `sroa_promote` moves its fields into values when its address does not escape ("The optimisations").
 - **SROA resolves addresses on demand.** The address walk calls `ir_resolve` only for `Nop` values. A rewrite can change an address, so the walk retains no result between visits.
+- **SROA analyzes escapes before promotion.** The analysis skips field registration after a slot becomes ineligible. A store still checks whether the stored value makes another slot escape.
+- **SROA records the field of each load and store during escape analysis.** Classification uses these indices once reachability is known. Promotion reuses an index only for direct slot addresses. It resolves other addresses again because replacements can change them.
 - **Every field of a promoted slot in a one-block acyclic function is local.** A load or store in that block registered the field. The pass needs no second scan to classify it.
 - **Move a block once when inserting several values** (`ir_block_open_front`). SROA allocates only the phis still needed at a join. Their consecutive value IDs give the exact prefix length. Insert them in reverse field order, in one move.
 - **Vectors** have their own design ([ir_vectors.md](ir_vectors.md)), and so do the places of the slots in the frame ([ir_stack_slots.md](ir_stack_slots.md)).
