@@ -2327,6 +2327,23 @@ check_compound_resume :: proc(bc: ^Body_Checker, level: Check_Level, value_type:
 	}
 	return parser.NO_NODE, TYPE_INVALID, false, TYPE_INVALID
 }
+
+index_container_type :: proc(p: ^Program, base: Type_Id) -> Type_Id {
+	if base == TYPE_INVALID do return TYPE_INVALID
+	container := &p.types[base]
+	if container.kind != .Pointer || container.is_multi do return base
+	element := type_unwrap_distinct(p, container.element_type)
+	kind    := p.types[element].kind
+	if kind == .Array || kind == .Slice || kind == .String do return element
+	return base
+}
+
+check_slice_bound :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> bool {
+	if node == parser.NO_NODE do return true
+	bound := check_expr(bc, node, expected)
+	return check_index_type(bc, node, bound, SLICE_BOUND_TYPES, "E4176")
+}
+
 // True when `index_type`, the type of the index or the bound of a slice at `node`, is an integer or an enumeration, which
 // the lowering converts to `int`; else an error that names the type, then `after`. A record, a float or a string there
 // passed the check and stopped the lowering (`formulatool fuzz`, seed 475000305: `array[soa:1]` of a `#soa` array).
@@ -2334,7 +2351,9 @@ SLICE_BOUND_TYPES :: " is no bound of a slice: a bound is an integer or a member
 
 check_index_type :: proc(bc: ^Body_Checker, node: u32, index_type: Type_Id, after: string, id: string) -> bool {
 	p := bc.program
-	if index_type == TYPE_INVALID || type_is_integer(p, index_type) || p.types[type_unwrap_distinct(p, index_type)].kind == .Enum do return true
+	if index_type == TYPE_INVALID do return true
+	kind := p.types[type_unwrap_distinct(p, index_type)].kind
+	if kind == .Int || kind == .Untyped_Int || kind == .Enum do return true
 	program_error_typed(p, bc.file_index, error_place_node(node), "", index_type, after, id)
 	return false
 }
@@ -2961,9 +2980,77 @@ closure_literal_kept :: proc(bc: ^Body_Checker, node: u32) -> Type_Id {
 	return TYPE_INVALID
 }
 
+binary_is_comparison :: proc(tk: lexer.Token_Kind) -> bool #force_inline {
+	return tk == .Equal_Equal || tk == .Bang_Equal || tk == .Less || tk == .Less_Equal || tk == .Greater || tk == .Greater_Equal
+}
+
+check_comparison :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, tk: lexer.Token_Kind) -> Type_Id {
+	p     := bc.program
+	f     := &p.files[bc.file_index]
+	n     := &f.ast.nodes[node]
+	left  := TYPE_INVALID
+	right := TYPE_INVALID
+	if (f.ast.nodes[n.a].kind == .Expr_Compound && f.ast.nodes[n.a].a == parser.NO_NODE) || (f.ast.nodes[n.a].kind == .Expr_Selector && f.ast.nodes[n.a].a == parser.NO_NODE) {
+		right = check_expr(bc, n.b, TYPE_INVALID)
+		left  = check_expr(bc, n.a, right)
+	} else {
+		left  = check_expr(bc, n.a, TYPE_INVALID)
+		right = check_expr(bc, n.b, left)
+	}
+	if (left == TYPE_UNTYPED_INT || left == TYPE_UNTYPED_FLOAT) && right != TYPE_INVALID && right != TYPE_UNTYPED_INT && right != TYPE_UNTYPED_FLOAT {
+		left = check_expr(bc, n.a, right)
+	} else if (left == TYPE_UNTYPED_INT && right == TYPE_UNTYPED_FLOAT) || (left == TYPE_UNTYPED_FLOAT && right == TYPE_UNTYPED_INT) {
+		left  = check_expr(bc, n.a, TYPE_F64)
+		right = check_expr(bc, n.b, TYPE_F64)
+	}
+	if left != TYPE_INVALID && right != TYPE_INVALID && (p.types[left].kind == .Distinct || p.types[right].kind == .Distinct) {
+		if !types_assignable(p, left, right) && !types_assignable(p, right, left) {
+			program_error(p, bc.file_index, error_place_node(node), "cannot compare incompatible distinct types", "E4102")
+			return TYPE_INVALID
+		}
+	} else if left != TYPE_INVALID && right != TYPE_INVALID && left != right {
+		left_kind        := p.types[type_unwrap_distinct(p, left)].kind
+		right_kind       := p.types[type_unwrap_distinct(p, right)].kind
+		different_shapes := (left_kind == .Simd || left_kind == .Array) != (right_kind == .Simd || right_kind == .Array)
+		if different_shapes || (!types_assignable(p, left, right) && !types_assignable(p, right, left)) {
+			// A comparison takes operands of one type, or a value and `nil`, a variant and its union, a pointer and
+			// `rawptr`: one side assigns to the other. A scalar never compares directly with an array or `#simd` vector.
+			program_error_typed_two(p, bc.file_index, error_place_node(node), "mismatched types ", left, " and ", right, ": convert one of them", "E4102")
+			return TYPE_INVALID
+		}
+	}
+	// Verify operand comparability (structural equality for unions/structs/arrays; reject ordered ops on unions/structs/arrays/slices).
+	compared := left
+	if compared == TYPE_NIL || compared == TYPE_INVALID do compared = right
+	if compared != TYPE_INVALID {
+		underlying  := &p.types[type_unwrap_distinct(p, compared)]
+		ordered     := tk != .Equal_Equal && tk != .Bang_Equal
+		is_nil_side := left == TYPE_NIL || right == TYPE_NIL || f.ast.nodes[n.a].kind == .Expr_Nil || f.ast.nodes[n.b].kind == .Expr_Nil
+		unsupported := false
+		if ordered {
+			if underlying.kind == .Union || underlying.kind == .Struct || underlying.kind == .Array || underlying.kind == .Slice || underlying.kind == .Rel_Slice || underlying.kind == .Any || underlying.kind == .Closure || underlying.is_big_endian {
+				unsupported = true
+			}
+		} else {
+			union_nil := underlying.kind == .Union && !underlying.is_no_nil && is_nil_side
+			slice_nil := (underlying.kind == .Slice || underlying.kind == .Rel_Slice || underlying.kind == .Any || underlying.kind == .Closure) && is_nil_side
+			if !union_nil && !slice_nil && !type_is_equality_comparable(p, compared) {
+				unsupported = true
+			}
+		}
+		if unsupported {
+			program_error_named_typed(p, bc.file_index, error_place_node(node), node_tok_text(p, bc.file_index, n.token), " does not compare values of the type ", compared, "E4103")
+			return TYPE_INVALID
+		}
+	}
+	result := TYPE_BOOL
+	if left != TYPE_INVALID && p.types[left].kind == .Simd do result = type_simd(p, TYPE_BOOL, p.types[left].array_length)
+	return check_expr_finish(bc, node, expected, result)
+}
+
 // True for the arithmetic and bitwise binary operators, which `check_expr_chain` holds as levels with `&&` and `||`.
 binary_is_arithmetic :: proc(tk: lexer.Token_Kind) -> bool {
-	return !(tk == .Logical_And || tk == .Logical_Or || tk == .Keyword_In || tk == .Keyword_Not_In || tk == .Equal_Equal || tk == .Bang_Equal || tk == .Less || tk == .Less_Equal || tk == .Greater || tk == .Greater_Equal || tk == .Shift_Left || tk == .Shift_Right || tk == .Plus_Question || tk == .Minus_Question || tk == .Star_Question)
+	return !(tk == .Logical_And || tk == .Logical_Or || tk == .Keyword_In || tk == .Keyword_Not_In || binary_is_comparison(tk) || tk == .Shift_Left || tk == .Shift_Right || tk == .Plus_Question || tk == .Minus_Question || tk == .Star_Question)
 }
 
 check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
@@ -3826,11 +3913,7 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 			// The same parts as a level of `check_expr_chain`, with the left operand checked by recursion.
 			if bc.chain_depth >= CHECK_RECURSION_DEPTH do return check_expr_chain(bc, node, expected)
 			left_type := check_operand(bc, n.a, TYPE_BOOL)
-			// `check_logical_leave`, in place: this path runs for each `&&` and `||` of a shallow chain.
-			operator := "&&" if tk == .Logical_And else "||"
-			if left_type != TYPE_BOOL do condition_check(bc, operator, n.a, left_type)
-			if right_type := check_expr(bc, n.b, TYPE_BOOL); right_type != TYPE_BOOL do condition_check(bc, operator, n.b, right_type)
-			result = TYPE_BOOL
+			result     = check_logical_leave(bc, node, left_type)
 		} else if tk == .Keyword_In || tk == .Keyword_Not_In {
 			rt := check_expr(bc, n.b, TYPE_INVALID)
 			if rt == TYPE_INVALID do return TYPE_INVALID
@@ -3840,70 +3923,8 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 			}
 			_      = check_expr(bc, n.a, p.types[rt].element_type)
 			result = TYPE_BOOL
-		} else if tk == .Equal_Equal || tk == .Bang_Equal || tk == .Less || tk == .Less_Equal || tk == .Greater || tk == .Greater_Equal {
-			lt := TYPE_INVALID
-			rt := TYPE_INVALID
-			if (f.ast.nodes[n.a].kind == .Expr_Compound && f.ast.nodes[n.a].a == parser.NO_NODE) || (f.ast.nodes[n.a].kind == .Expr_Selector && f.ast.nodes[n.a].a == parser.NO_NODE) {
-				rt = check_expr(bc, n.b, TYPE_INVALID)
-				lt = check_expr(bc, n.a, rt)
-			} else {
-				lt = check_expr(bc, n.a, TYPE_INVALID)
-				rt = check_expr(bc, n.b, lt)
-			}
-			if (lt == TYPE_UNTYPED_INT || lt == TYPE_UNTYPED_FLOAT) && rt != TYPE_INVALID && rt != TYPE_UNTYPED_INT && rt != TYPE_UNTYPED_FLOAT {
-				lt = check_expr(bc, n.a, rt)
-			} else if lt == TYPE_UNTYPED_INT && rt == TYPE_UNTYPED_FLOAT {
-				lt = check_expr(bc, n.a, TYPE_F64)
-				rt = check_expr(bc, n.b, TYPE_F64)
-			} else if lt == TYPE_UNTYPED_FLOAT && rt == TYPE_UNTYPED_INT {
-				lt = check_expr(bc, n.a, TYPE_F64)
-				rt = check_expr(bc, n.b, TYPE_F64)
-			}
-			if lt != TYPE_INVALID && rt != TYPE_INVALID && (p.types[lt].kind == .Distinct || p.types[rt].kind == .Distinct) {
-				if !types_assignable(p, lt, rt) && !types_assignable(p, rt, lt) {
-					program_error(p, bc.file_index, error_place_node(node), "cannot compare incompatible distinct types", "E4102")
-					return TYPE_INVALID
-				}
-			} else if lt != TYPE_INVALID && rt != TYPE_INVALID && lt != rt {
-				lt_u := p.types[type_unwrap_distinct(p, lt)].kind
-				rt_u := p.types[type_unwrap_distinct(p, rt)].kind
-				vec_or_arr_mismatch := (lt_u == .Simd || lt_u == .Array) != (rt_u == .Simd || rt_u == .Array)
-				if vec_or_arr_mismatch || (!types_assignable(p, lt, rt) && !types_assignable(p, rt, lt)) {
-					// A comparison takes operands of one type, or a value and `nil`, a variant and its union, a pointer and
-					// `rawptr`: one side assigns to the other. A scalar never compares directly with an array or `#simd` vector.
-					program_error_typed_two(p, bc.file_index, error_place_node(node), "mismatched types ", lt, " and ", rt, ": convert one of them", "E4102")
-					return TYPE_INVALID
-				}
-			}
-			// Verify operand comparability (structural equality for unions/structs/arrays; reject ordered ops on unions/structs/arrays/slices).
-			cmp_t := lt
-			if cmp_t == TYPE_NIL || cmp_t == TYPE_INVALID do cmp_t = rt
-			if cmp_t != TYPE_INVALID {
-				cu      := p.types[type_unwrap_distinct(p, cmp_t)]
-				ordered := tk == .Less || tk == .Less_Equal || tk == .Greater || tk == .Greater_Equal
-				is_nil_side := lt == TYPE_NIL || rt == TYPE_NIL || f.ast.nodes[n.a].kind == .Expr_Nil || f.ast.nodes[n.b].kind == .Expr_Nil
-				bad_cmp     := false
-				if ordered {
-					if cu.kind == .Union || cu.kind == .Struct || cu.kind == .Array || cu.kind == .Slice || cu.kind == .Rel_Slice || cu.kind == .Any || cu.kind == .Closure || cu.is_big_endian {
-						bad_cmp = true
-					}
-				} else {
-					union_nil := cu.kind == .Union && !cu.is_no_nil && is_nil_side
-					slice_nil := (cu.kind == .Slice || cu.kind == .Rel_Slice || cu.kind == .Any || cu.kind == .Closure) && is_nil_side
-					if !union_nil && !slice_nil && !type_is_equality_comparable(p, cmp_t) {
-						bad_cmp = true
-					}
-				}
-				if bad_cmp {
-					program_error_named_typed(p, bc.file_index, error_place_node(node), node_tok_text(p, bc.file_index, n.token), " does not compare values of the type ", cmp_t, "E4103")
-					return TYPE_INVALID
-				}
-			}
-			if (tk == .Equal_Equal || tk == .Bang_Equal || tk == .Less || tk == .Less_Equal || tk == .Greater || tk == .Greater_Equal) && lt != TYPE_INVALID && p.types[lt].kind == .Simd {
-				result = type_simd(p, TYPE_BOOL, p.types[lt].array_length)
-			} else {
-				result = TYPE_BOOL
-			}
+		} else if binary_is_comparison(tk) {
+			return check_comparison(bc, node, expected, tk)
 		} else if tk == .Shift_Left || tk == .Shift_Right {
 			if expected != TYPE_INVALID && ((type_is_integer(p, expected) && p.types[type_unwrap_distinct(p, expected)].size <= 8) || type_is_float(p, expected)) && expr_is_untyped_const_int(bc, node) {
 				_        = check_expr(bc, n.a, TYPE_INVALID)
@@ -4082,101 +4103,53 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 	case .Expr_Switch:
 		result = switch_expr_check(bc, node, expected)
 	case .Expr_Index:
-		tt      := check_expr(bc, n.a, TYPE_INVALID)
-		idx_exp := TYPE_INT
-		typed_slice_key := TYPE_INVALID
-		if tt != TYPE_INVALID {
-			t0 := &p.types[type_unwrap_distinct(p, tt)]
-			if t0.kind == .Array && t0.index_enum != 0 {
-				idx_exp = t0.index_enum
-			} else if t0.kind == .Slice && t0.index_enum != 0 {
-				idx_exp         = t0.index_enum
-				typed_slice_key = t0.index_enum
-			} else if t0.kind == .Pointer && !t0.is_multi {
-				pt0 := &p.types[type_unwrap_distinct(p, t0.element_type)]
-				if pt0.kind == .Array && pt0.index_enum != 0 {
-					idx_exp = pt0.index_enum
-				} else if pt0.kind == .Slice && pt0.index_enum != 0 {
-					idx_exp         = pt0.index_enum
-					typed_slice_key = pt0.index_enum
-				}
-			}
-		}
-		idx_t := check_expr(bc, n.b, idx_exp)
-		if p.types[idx_t].kind != .Int && p.types[idx_t].kind != .Untyped_Int && !check_index_type(bc, n.b, idx_t, " is no index: an index is an integer or a member of an enumeration", "E4048") do return TYPE_INVALID
-		if tt == TYPE_INVALID do return TYPE_INVALID
-		if typed_slice_key != TYPE_INVALID && idx_t != TYPE_INVALID && idx_t != typed_slice_key && idx_t != TYPE_UNTYPED_INT {
+		source    := check_expr(bc, n.a, TYPE_INVALID)
+		base      := type_unwrap_distinct(p, source)
+		container := &p.types[index_container_type(p, base)]
+		key       := TYPE_INT
+		if (container.kind == .Array || container.kind == .Slice) && container.index_enum != 0 do key = container.index_enum
+		index := check_expr(bc, n.b, key)
+		if !check_index_type(bc, n.b, index, " is no index: an index is an integer or a member of an enumeration", "E4048") do return TYPE_INVALID
+		if source == TYPE_INVALID do return TYPE_INVALID
+		if container.kind == .Slice && container.index_enum != 0 && index != TYPE_INVALID && index != key && index != TYPE_UNTYPED_INT {
 			program_error(p, bc.file_index, f.ast.nodes[n.b].token, "slice index must match typed key", "E4111")
 		}
-		t := &p.types[type_unwrap_distinct(p, tt)]
-		if t.kind == .Slice || t.kind == .Column || t.kind == .Rel_Slice || t.kind == .Array || t.kind == .Simd {
-			if t.kind == .Array && t.index_enum == 0 {
-				iv, iok := eval_const_int(p, bc.file_index, n.b)
-				if iok && (iv < 0 || iv >= i64(t.array_length)) {
-					program_error_value_typed(p, bc.file_index, f.ast.nodes[n.b].token, "the index ", iv, " is past the end of ", tt, "", "E4112")
+		#partial switch container.kind {
+		case .Array, .Slice, .Column, .Rel_Slice, .Simd, .Pointer:
+			if p.types[base].kind == .Array && container.index_enum == 0 {
+				value, known := eval_const_int(p, bc.file_index, n.b)
+				if known && (value < 0 || value >= i64(container.array_length)) {
+					program_error_value_typed(p, bc.file_index, f.ast.nodes[n.b].token, "the index ", value, " is past the end of ", source, "", "E4112")
 				}
 			}
-			result = t.element_type
-		} else if t.kind == .Pointer {
-			pt_elem := &p.types[type_unwrap_distinct(p, t.element_type)]
-			if !t.is_multi && (pt_elem.kind == .Array || pt_elem.kind == .Slice) {
-				result = pt_elem.element_type
-			} else if !t.is_multi && pt_elem.kind == .String {
-				result = TYPE_U8
-			} else {
-				result = t.element_type
-			}
-		} else if t.kind == .String {
+			result = container.element_type
+		case .String:
 			result = TYPE_U8
-		} else {
-			program_error_typed(p, bc.file_index, error_place_node(node), "cannot index a value of the type ", tt, "", "E4113")
+		case:
+			program_error_typed(p, bc.file_index, error_place_node(node), "cannot index a value of the type ", source, "", "E4113")
 			return TYPE_INVALID
 		}
 	case .Expr_Slice:
-		tt := check_expr(bc, n.a, TYPE_INVALID)
-		slice_idx_exp := TYPE_INT
-		if tt != TYPE_INVALID {
-			t0 := &p.types[type_unwrap_distinct(p, tt)]
-			if t0.kind == .Slice && t0.index_enum != 0 {
-				slice_idx_exp = t0.index_enum
-			} else if t0.kind == .Pointer && !t0.is_multi {
-				pt0 := &p.types[type_unwrap_distinct(p, t0.element_type)]
-				if pt0.kind == .Slice && pt0.index_enum != 0 do slice_idx_exp = pt0.index_enum
-			}
-		}
-		bounds_valid := true
-		if n.b != parser.NO_NODE {
-			low_type := check_expr(bc, n.b, slice_idx_exp)
-			if p.types[low_type].kind != .Int && p.types[low_type].kind != .Untyped_Int && !check_index_type(bc, n.b, low_type, SLICE_BOUND_TYPES, "E4176") do bounds_valid = false
-		}
-		if n.c != parser.NO_NODE {
-			high_type := check_expr(bc, n.c, slice_idx_exp)
-			if p.types[high_type].kind != .Int && p.types[high_type].kind != .Untyped_Int && !check_index_type(bc, n.c, high_type, SLICE_BOUND_TYPES, "E4176") do bounds_valid = false
-		}
-		if tt == TYPE_INVALID || !bounds_valid do return TYPE_INVALID
-		t := &p.types[type_unwrap_distinct(p, tt)]
-		if t.kind == .String {
+		source    := check_expr(bc, n.a, TYPE_INVALID)
+		container := &p.types[index_container_type(p, type_unwrap_distinct(p, source))]
+		key       := TYPE_INT
+		if container.kind == .Slice && container.index_enum != 0 do key = container.index_enum
+		low_valid  := check_slice_bound(bc, n.b, key)
+		high_valid := check_slice_bound(bc, n.c, key)
+		if source == TYPE_INVALID || !low_valid || !high_valid do return TYPE_INVALID
+		#partial switch container.kind {
+		case .String:
 			result = TYPE_STRING
-		} else if t.kind == .Slice || t.kind == .Rel_Slice || t.kind == .Array {
-			if t.is_soa do result = type_soa_slice(p, t.element_type)
-			else if t.kind == .Slice && t.index_enum != 0 do result = type_slice_typed(p, t.element_type, t.index_enum)
-			else do result = type_slice(p, t.element_type)
-		} else if t.kind == .Pointer {
-			pt_elem := &p.types[type_unwrap_distinct(p, t.element_type)]
-			if !t.is_multi && (pt_elem.kind == .Array || pt_elem.kind == .Slice) {
-				if pt_elem.is_soa do result = type_soa_slice(p, pt_elem.element_type)
-				else if pt_elem.kind == .Slice && pt_elem.index_enum != 0 do result = type_slice_typed(p, pt_elem.element_type, pt_elem.index_enum)
-				else do result = type_slice(p, pt_elem.element_type)
-			} else if !t.is_multi && pt_elem.kind == .String {
-				result = TYPE_STRING
-			} else if t.is_multi && n.c == parser.NO_NODE {
-				// `p[low:]` on a multi-pointer offsets the multi-pointer and yields `[^]T`.
-				result = tt
-			} else {
-				result = type_slice(p, t.element_type)
-			}
-		} else {
-			program_error_typed(p, bc.file_index, error_place_node(node), "cannot slice a value of the type ", tt, "", "E4114")
+		case .Slice, .Rel_Slice, .Array:
+			if container.is_soa do result = type_soa_slice(p, container.element_type)
+			else if container.kind == .Slice && container.index_enum != 0 do result = type_slice_typed(p, container.element_type, container.index_enum)
+			else do result = type_slice(p, container.element_type)
+		case .Pointer:
+			// A multi-pointer without an upper bound is offset, not converted to a slice.
+			if container.is_multi && n.c == parser.NO_NODE do result = source
+			else do result = type_slice(p, container.element_type)
+		case:
+			program_error_typed(p, bc.file_index, error_place_node(node), "cannot slice a value of the type ", source, "", "E4114")
 			return TYPE_INVALID
 		}
 	case .Expr_Cast:
@@ -5639,11 +5612,7 @@ check_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
 		result = TYPE_INVALID
 	}
 
-	if expected >= TYPE_FIRST_USER && result != TYPE_INVALID && expected != result {
-		maybe_register_closure_coercion(p, expected, result, bc.file_index, node, bc.module_index)
-	}
-	f.node_types[node] = result
-	return result
+	return check_expr_finish(bc, node, expected, result)
 }
 
 // The count of the arguments of the x86 kernel intrinsic `name`, which the lowering reads (`lower_kernel_intrinsic`); -1
