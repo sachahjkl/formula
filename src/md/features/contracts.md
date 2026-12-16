@@ -16,6 +16,17 @@ Contracts belong to declarations, not structural procedure types. An indirect ca
 the call site. Runtime checks need the selected procedure and its effects. A procedure that supplies active
 state is a boundary for callers, not evidence that every procedure has that state.
 
+Blocking describes whether a synchronous call can wait for external progress.
+A wait can park the calling thread or spin until another actor changes state.
+A procedure can declare this effect without an implicit context. Direct calls
+propagate the effect across a `contextless` procedure without changing its ABI.
+An indirect call to that procedure has no runtime entry check without a context.
+The contracts that set or require runtime state still need a context.
+
+Declare blocking where an implementation introduces a wait, including
+synchronous filesystem and process operations. Let direct callers inherit it.
+Do not declare it on a stub or a probe that cannot wait for progress.
+
 Workspaces driven by `workspace_begin` and `message_next` must check contracts on the final bodies.
 A replacement can introduce or remove a blocking call.
 Wait until the last wave has resolved waiting declarations. Check contracts before context closure so callback entry checks
