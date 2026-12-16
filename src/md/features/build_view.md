@@ -1,5 +1,8 @@
 # Build View
 
+The nonblocking boundary is `draw`. A tick reads the completion flag and submits work.
+Keep `finish_work` outside this boundary: it waits for the worker during shutdown.
+
 ## Following a symbol
 
 Use the procedure index within one report for all navigation. Keep back and

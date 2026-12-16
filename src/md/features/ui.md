@@ -1,5 +1,10 @@
 # Small graphical tools
 
+Put the nonblocking contract on a frame callback, not every drawing helper.
+The checker can then reject a known blocking call several helpers away. The contract does not
+bound CPU work or prove that unmarked foreign calls return promptly. A modal event loop
+can wait for input. Mark its drawing callback, not the procedure that opens the loop.
+
 A form, debug menu or inspector needs a keyboard contract more than a scene graph.
 Keep application values in ordinary variables. A frame describes the visible controls in tab order.
 Drop focus and capture before a fully clipped control can consume input. Use the same
