@@ -213,6 +213,11 @@ The trial omitted that error because it reused the source check and checked only
 Keep the two checks until a shared pipeline preserves both diagnostic policies, import discovery and compile-time execution.
 A ban on `#run` in the test file alone does not establish that property: `std:testing` reaches the CRC table builders in `std:hash`.
 
+The two checks can share syntax for files in the same job. The source check records successful parses before checking.
+The harness reads each file again. It uses the parse only when the path and every byte match, even if the file metadata did not change.
+Each check owns its syntax nodes, annotations, and decisions. The cache owns the read-only source and tokens until the harness finishes.
+The harness still discovers its own imports, checks its own build tags, and checks diagnostics with the build policy.
+
 ## Subtleties
 
 - **A test imports `std:os` through `std:testing`.** To exercise hosted defaults without `std:os`, `tests/context_without_allocator.fm` compiles and runs `tests/data/allocation_without_os.fm` separately.

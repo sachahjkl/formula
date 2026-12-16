@@ -304,6 +304,19 @@ The [single-check trial](../infrastructure/tests_as_code.md#why-the-harness-has-
 UTF-8 fell from 77.3 to 51.9 ms in debug and from 94.9 to 65.2 ms in release.
 Reject that implementation. The harness missed an imported warning that the build policy turns into error A0001.
 
+The [exact syntax trial](../infrastructure/tests_as_code.md#why-the-harness-has-a-separate-check) retains both checks.
+It reuses the parse when the harness reads the same bytes. It still reports the imported A0001 error.
+
+Eleven alternating pairs used an optimized compiler pinned to one core with one worker. Every test ran in both variants.
+The table gives median paired differences in compiler CPU time. It excludes CPU time in the test executable.
+
+| Test file | Debug saved | Release saved |
+|---|---:|---:|
+| `stdlib_utf8.fm` | 3.3 ms | −0.3 ms |
+| `stdlib_crypto_rsa_sign.fm` | 6.2 ms | −3.7 ms |
+
+Keep the syntax reuse for the measured debug gains. Release differences varied across runs.
+
 ### First implementation review at 8345ed28
 
 The full suite passed 40 of 43 steps. Two failures came from the same runtime check:
