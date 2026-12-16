@@ -223,6 +223,8 @@ growing exactly to the current count copies the entire index each time.
   The walk fills the reverse postorder from the end and records each block index as it finishes.
   Only a function with unreachable blocks shifts that order to the start and adjusts the block indices.
   A natural loop header is the target of an edge to an active depth-first frame. Only these targets need the dominance test.
+  After the first pass, only back-edge targets can see a new predecessor until a dominator changes. From that point, reconsider all later joins in reverse postorder.
+  Finished frames release the top of the DFS stack. Store back-edge targets there in reverse postorder for dominator retries and loop discovery.
   A block with a single predecessor uses that predecessor as soon as its dominator is known. It does not scan the predecessor list.
   The walk reuses the most recent switch successor list when it returns to that switch.
 - **Records do not live in values.** A local record is a `Slot`. `sroa_promote` moves its fields into values when its address does not escape ("The optimisations").
@@ -262,6 +264,10 @@ The swap updates the cached operand opcodes. Folding uses those opcodes for the 
 
 A branch with identical targets needs no condition. A bounds check with a variable index needs no length lookup.
 Branches and bounds checks inspect each required operand once unless they must follow a replacement.
+Constant division and remainder share one strength-reduction path outside the instruction loop.
+The loop skips instructions inserted before the current instruction until the next round.
+Successful folds set a shared change flag. The loop needs its value only at the end of the scan.
+The quotient and remainder allocate their values before inserting them, in the order they appear in the block.
 
 A one-block function skips CFG cleanup. Comparison-chain merging and if-conversion need at least three blocks.
 
@@ -295,8 +301,9 @@ The fold reuses each binary operand's opcode for replacement and constant checks
 - **Inlining prepares each callee once for a build** (`Inline_Cache`, `ir/opt_inline.fm`). A callee has two forms. The base form is lowered with 512 values at most, legalized for the machine, with its debug checks removed, then SROA, folding and devirtualization: depth 1 inlines it. The deep form is the base form with one level of inlining in it, then SROA and folding: depth 0 inlines it. Before, each caller lowered and optimized each of its callees again: that was 29% of the instructions of a release build of `src/driver`, of which 21% was the inlining inside the callee.
 - **A form is a function of its callee alone.** Its IR depends on the `Program` and on the symbol of the callee, not on the caller, the depth or the budget of the caller. The caller only decides if it inlines the form: a result buffer for a callee that returns through one, and `INLINE_MAX_CALLER_INSTS`. There is one exception: the inlining inside a callee skips each call to its caller, so recursion is never inlined. A deep form is made with no caller to skip, and keeps the callees whose calls its inlining met (`Inline_Form.met`). If that list holds the caller, the form of that caller would differ, so the caller prepares the callee itself, with itself skipped (43 times in a release build of `src/driver`). Else the inlining met no call to the caller, and made each decision that it makes for that caller: the output has the bytes of a preparation for each caller.
 - **An inline split gives the continuation the tail of the caller's instruction list.** The two lists have disjoint capacities, and only the moved values need new block IDs. Callee block IDs form a contiguous range in the caller, and the caller's value budget bounds the temporary value map.
-- **Deep preparation reads the base form until it finds a call to inline.** Only a rewrite needs a private copy. If no call qualifies, the deep form shares the base IR and still records the callees it met.
+- **Deep preparation reads the base form until it finds a call to inline.** A caller that prepares its own form also delays the copy until the first rewrite. If no call qualifies, the prepared form shares the base IR. The deep form still records the callees it met.
 - **The inliner stops the fit scan as soon as a block exceeds the budget.**
+- **Call discovery searches the dense opcode column.** Use the same byte search for calls, slots, selects, bitwise operations, copies and phis. Visit each block once, including appended continuations and callee blocks. The caller budget can only shrink. Folding and promotion do not introduce new direct calls. Only devirtualization starts another walk.
 - **Cloning grows the caller's value arrays only for values it creates.** Callee value IDs still count against the budget, even when the clone skips them.
 - **The workers share the forms with no lock and no wait.** A worker that finds no form prepares it in its own arena, then publishes its address in a table with one `Atomic(u64)` for each symbol (`compare_exchange`). If two workers prepare the same form, both use the one published first: it is the same IR. The code generation makes the tables before its workers start. A form lives in the cache arena of the `Codegen` that made it, released with its arena of procedures at the end of the code generation of the module, after the merge and the retries on the main thread. Its peak, for `src/driver`: 16 MB with 1 thread, 15.9 MB for all the workers with 16 threads.
 - **A deep form that does not fit keeps no IR**: no caller inlines it. These forms were 76 MB of the cache. A base form that does not fit keeps its IR, because its deep form and the callers that the deep form met start from it.
