@@ -13,6 +13,8 @@ keep empty, positional and named literals. Use a contextual literal with a dot t
 In expression position, prefix `if` requires braced arms and an `else`. Its arms are value blocks even for
 a single expression. Reuse the conditional expression node, branch type rules and lazy evaluation.
 Keep ordinary statement `if` and postfix conditionals. A block never changes the target of `return`.
+For an error summary, collect explicit exits from the prefix and follow the final value on fallthrough.
+Keep its source location, so the two arms of a conditional have distinct evidence.
 
 Offer a migration only when all paths initialize one fresh local exactly once and the new expression preserves
 its type, evaluation order, scope and cleanup. Keep comments and skip uncertain edits. The CLI and editor

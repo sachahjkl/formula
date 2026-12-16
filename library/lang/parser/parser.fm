@@ -1695,13 +1695,18 @@ starts_array_literal :: proc(p: ^Parser, offset: u32 = 0) -> bool #no_bounds_che
 }
 
 @(private = "file")
-starts_yield_block :: proc(p: ^Parser) -> bool #no_bounds_check {
+starts_braced_expression_block :: proc(p: ^Parser, yield_block: bool) -> bool #no_bounds_check {
 	if peek_kind(p) != .Left_Brace do return false
 	#partial switch peek_at(p, 1) {
 	case .Keyword_Return, .Keyword_Break, .Keyword_Continue, .Keyword_Fallthrough,
-		.Keyword_Defer, .Keyword_If, .Keyword_For, .Keyword_Do,
+		.Keyword_Defer, .Keyword_For, .Keyword_Do,
 		.Keyword_Using, .Keyword_Push_Context:
 		return true
+	case .Keyword_If:
+		// In an ordinary literal, a prefix conditional can be an element.
+		if yield_block do return true
+	case .At:
+		if !yield_block do return true
 	case .Identifier:
 		if peek_at(p, 2) == .Colon do return true
 	}
@@ -1741,22 +1746,49 @@ parse_yield_block :: proc(p: ^Parser) -> u32 #no_bounds_check {
 	opening := p.cursor
 	block   := parse_block(p)
 	if p.had_error || block == NO_NODE do return NO_NODE
-	result := node_new(p, .Expr_Yield_Block, opening)
-	p.nodes[result].a = block
-	last := &p.nodes[block].a
-
-	for last^ != NO_NODE {
-		statement := &p.nodes[last^]
-		if statement.next == NO_NODE && statement.kind == .Stmt_Expr {
-			p.nodes[result].b = statement.a
-			last^ = NO_NODE
-			break
-		}
-		last = &statement.next
-	}
-
+	result := split_braced_expression(p, block, .Expr_Yield_Block)
 	node_span_set(p, result, opening)
 	return result
+}
+
+@(private = "file")
+split_braced_expression :: proc(p: ^Parser, block: u32, kind: Node_Kind) -> u32 #no_bounds_check {
+	body := &p.nodes[block]
+	result := node_new(p, kind, body.token)
+	p.nodes[result].a = block
+	p.nodes[result].span_start = body.span_start
+	p.nodes[result].span_end = body.span_end
+	last := &body.a
+
+	if last^ == NO_NODE do return result
+	for p.nodes[last^].next != NO_NODE {
+		last = &p.nodes[last^].next
+	}
+
+	statement := &p.nodes[last^]
+	value := NO_NODE
+	if statement.kind == .Stmt_Expr {
+		value = statement.a
+	} else if kind == .Expr_Block && statement.kind == .Stmt_If {
+		value = if_as_expression(p, last^)
+	}
+	if value != NO_NODE {
+		p.nodes[result].b = value
+		last^ = NO_NODE
+	}
+	return result
+}
+
+@(private = "file")
+parse_value_block :: proc(p: ^Parser) -> u32 #no_bounds_check {
+	if !value_expression_nest_enter(p) do return NO_NODE
+	defer p.nested_machine_depth -= 1
+	// The last statement becomes part of the enclosing expression's height check.
+	statement_nodes := p.statement_nodes
+	defer p.statement_nodes = statement_nodes
+	block := parse_block(p)
+	if p.had_error || block == NO_NODE do return NO_NODE
+	return split_braced_expression(p, block, .Expr_Block)
 }
 
 // Unlike a brace, `.[` cannot open a statement block. It also works in a loop or condition header.
@@ -1799,7 +1831,7 @@ open_array_literal :: proc(p: ^Parser, element: u32, opened: ^bool) -> u32 #no_b
 		binding := node_new(p, .Expr_Ident, name)
 		p.nodes[literal].d = binding
 		if index != NO_NODE do p.nodes[binding].next = node_new(p, .Expr_Ident, index)
-		p.nodes[literal].b = parse_yield_block(p) if starts_yield_block(p) else parse_expression(p, true)
+		p.nodes[literal].b = parse_yield_block(p) if starts_braced_expression_block(p, true) else parse_expression(p, true)
 		expect_compound_end(p, literal)
 		node_span_set(p, literal, bracket)
 		return literal
@@ -1845,6 +1877,7 @@ parse_primary :: proc(p: ^Parser, allow_compound: bool, opened: ^bool = nil) -> 
 		_ = advance(p)
 		return node_new(p, .Expr_Context, tok)
 	}
+	if kind == .Keyword_If do return parse_if_expression(p)
 	if kind == .Keyword_Switch {
 		_ = advance(p)
 		return parse_switch_expression(p, tok)
@@ -2180,6 +2213,7 @@ parse_primary :: proc(p: ^Parser, allow_compound: bool, opened: ^bool = nil) -> 
 		return ty
 	}
 	if kind == .Left_Brace {
+		if starts_braced_expression_block(p, false) do return parse_value_block(p)
 		brace := advance(p)
 		return open_compound_literal(p, NO_NODE, brace, opened)
 	}
@@ -3071,6 +3105,7 @@ parse_block :: proc(p: ^Parser) -> u32 #no_bounds_check {
 	}
 
 	_ = expect(p, .Right_Brace, "expected `}`", "E3303")
+	if p.record_spans do node_span_set(p, block, open_tok)
 	p.nodes[block].a   = head
 	p.nodes[block].b   = p.node_count - block
 	p.statement_depth -= 1
@@ -3097,7 +3132,7 @@ If_Clause_Frame :: struct {
 IF_CLAUSES_INLINE :: 32
 
 @(private = "file")
-parse_if :: proc(p: ^Parser) -> u32 #no_bounds_check {
+parse_if :: proc(p: ^Parser, expression := false) -> u32 #no_bounds_check {
 	inline_frames: [IF_CLAUSES_INLINE]If_Clause_Frame = ---
 	stack := collections.stack_make(inline_frames[:], p.allocator)
 	else_statement := NO_NODE
@@ -3106,27 +3141,36 @@ parse_if :: proc(p: ^Parser) -> u32 #no_bounds_check {
 		token     := advance(p)
 		init      := NO_NODE
 		condition := NO_NODE
-		first_statement := parse_simple_statement(p, false)
-		if peek_kind(p) == .Semicolon {
-			init      = first_statement
-			_         = advance(p)
+		if expression {
 			condition = parse_expression(p, false)
-		} else if first_statement != NO_NODE && p.nodes[first_statement].kind == .Stmt_Expr {
-			condition = p.nodes[first_statement].a
 		} else {
-			parser_fail(p, "expected `;` after if initializer", "E3305")
+			first_statement := parse_simple_statement(p, false)
+			if peek_kind(p) == .Semicolon {
+				init      = first_statement
+				_         = advance(p)
+				condition = parse_expression(p, false)
+			} else if first_statement != NO_NODE && p.nodes[first_statement].kind == .Stmt_Expr {
+				condition = p.nodes[first_statement].a
+			} else {
+				parser_fail(p, "expected `;` after if initializer", "E3305")
+			}
 		}
-		frame := If_Clause_Frame {token = token, init = init, condition = condition, then_statement = parse_do_or_block(p)}
+		then_statement := parse_block(p) if expression else parse_do_or_block(p)
+		frame := If_Clause_Frame {token = token, init = init, condition = condition, then_statement = then_statement}
 		if stack.count < stack.capacity {
 			stack.items[stack.count] = frame
 			stack.count += 1
 		} else {
 			frame_push(p, &stack, frame)
 		}
-		if p.had_error || peek_kind(p) != .Keyword_Else do break
+		if p.had_error do break
+		if peek_kind(p) != .Keyword_Else {
+			if expression do parser_fail(p, "expected `else` in conditional expression", "E3302")
+			break
+		}
 		_ = advance(p)
 		if peek_kind(p) != .Keyword_If {
-			else_statement = parse_do_or_block(p)
+			else_statement = parse_block(p) if expression else parse_do_or_block(p)
 			break
 		}
 	}
@@ -3154,6 +3198,66 @@ parse_if :: proc(p: ^Parser) -> u32 #no_bounds_check {
 	p.nodes[node].d = first.init
 	collections.stack_release(&stack)
 	return node
+}
+
+@(private = "file")
+parse_if_expression :: proc(p: ^Parser) -> u32 #no_bounds_check {
+	if !value_expression_nest_enter(p) do return NO_NODE
+	defer p.nested_machine_depth -= 1
+	statement_nodes := p.statement_nodes
+	defer p.statement_nodes = statement_nodes
+	statement := parse_if(p, true)
+	if p.had_error do return NO_NODE
+	return if_as_expression(p, statement)
+}
+
+// These expressions start a new expression machine through their statements.
+@(private = "file")
+value_expression_nest_enter :: proc(p: ^Parser) -> bool {
+	if p.nested_machine_depth >= PARSE_RECURSION_DEPTH {
+		parser_fail(p, "value blocks and conditional expressions nest too deeply", "E3178")
+		return false
+	}
+	p.nested_machine_depth += 1
+	return true
+}
+
+// Keep a trailing statement `if` in the prefix unless every clause can be a value arm.
+@(private = "file")
+if_as_expression :: proc(p: ^Parser, first: u32) -> u32 #no_bounds_check {
+	next := p.nodes[first].c
+	clause := first
+	for {
+		if p.nodes[clause].d != NO_NODE || !is_value_arm(p, p.nodes[clause].b) do return NO_NODE
+		if p.nodes[next].kind != .If_Clause do break
+		clause = next
+		next = p.nodes[clause].next
+	}
+	if !is_value_arm(p, next) do return NO_NODE
+
+	clause = first
+	next = p.nodes[first].c
+	for {
+		node := &p.nodes[clause]
+		node.kind = .Expr_Ternary
+		node.next = NO_NODE
+		node.b = split_braced_expression(p, node.b, .Expr_Block)
+		if p.nodes[next].kind != .If_Clause {
+			node.c = split_braced_expression(p, next, .Expr_Block)
+			break
+		}
+		node.c = next
+		clause = next
+		next = p.nodes[clause].next
+	}
+	return first
+}
+
+@(private = "file")
+is_value_arm :: proc(p: ^Parser, arm: u32) -> bool #no_bounds_check {
+	if arm == NO_NODE || p.nodes[arm].kind != .Stmt_Block do return false
+	token := p.nodes[arm].token
+	return p.tokens[token].kind == .Left_Brace && (token == 0 || p.tokens[token - 1].kind != .Keyword_Do)
 }
 
 @(private = "file")

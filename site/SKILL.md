@@ -219,6 +219,8 @@ Groups override EditorConfig. Individual switches override groups. The last choi
 | A3010 | `prefer-do` | none |
 | A3011 | `prefer-range-loop` | none |
 | A3012 | `prefer-element-loop` | none |
+| A3013 | `prefer-conditional-initializer` | none |
+| A3014 | `prefer-block-initializer` | none |
 
 `formula check` reports suggestions without editing files.
 For tools, `formula --format json check src` includes `rule_id`, byte `offset`, `place.length` and, for fixes, `help[].replace`.
