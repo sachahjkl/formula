@@ -642,3 +642,38 @@ gave 280.55 ms against 276.05 ms for the reference. Do not compare these separat
 
 The zero-C seed needs the score array bound at module scope. Moving the constants in `c8501373`
 added two source lines and reproduced the measured release compiler byte for byte.
+
+## Final qualification on 250,594 compiler lines
+
+Fuzz seed 128876 exposed an invalid write to a procedure declaration, also reproducible with the reference compiler.
+Revision `a854d508` rejects it with E5011. Across two 80-pair series on its own sources,
+that revision had a median of 251.65 ms (995,772 lines/s) and met the release target in 56 of 160 builds.
+
+Revision `b3c613b4` uses the empty symbol for noncandidate A2007 references and separates the selector check.
+On the same sources, `check src/driver --release --threads 1` on CPU 4 used 0.17% more instructions
+but 1.10% fewer cycles in the paired median. All nine pairs favored the new code in cycles.
+
+Compare `a854d508` with `b3c613b4` on the latter's sources using the protocol above.
+The first 16-thread release series gave 240.75 ms versus 241.60 ms, 49 wins and 74 builds at the target.
+Its last 24 builds had a median of 241.50 ms. The second series gave 250.60 ms versus 251.35 ms,
+53 wins and 39 builds at the target. Its last 24 builds had a median of 251.70 ms.
+The second series alone gave 999,976 lines/s. The timer reports tenths of a millisecond.
+Pool both series for the release row below. The paired median saving was 1.10 ms.
+The median met the target, but 47 of 160 samples missed it.
+
+| Input | Mode | Threads | Pairs | Reference (ms) | Candidate (ms) | Lines/s | Candidate wins |
+|---|---|---:|---:|---:|---:|---:|---:|
+| driver | debug | 1 | 7 | 685.50 | 677.40 | 369,935 | 4 |
+| driver | debug | 16 | 80 | 184.55 | 184.30 | 1,359,707 | 44 |
+| driver | release | 1 | 7 | 1272.80 | 1202.30 | 208,429 | 6 |
+| driver | release | 16 | 160 | 242.65 | 241.55 | 1,037,442 | 102 |
+| corpus | debug | 1 | 7 | 969.40 | 973.40 | 1,027,327 | 2 |
+| corpus | debug | 16 | 7 | 297.20 | 297.40 | 3,362,475 | 4 |
+| corpus | release | 1 | 7 | 1091.00 | 1098.90 | 910,001 | 0 |
+| corpus | release | 16 | 7 | 312.40 | 312.10 | 3,204,101 | 4 |
+
+All 43 Linux steps passed, including the zero-C bootstrap. The differential fuzzer found no faults
+in seeds 127700 through 129699. The release compiler reproduced itself with 1 and 16 threads.
+Its SHA-256 is `8c202a2da2666e80bd28f8c14e90c84a44ac6e85bedd125fb81122ac79bd842e`.
+All 32 benchmark executables match those of the integrated comparison at `476ce103` byte for byte.
+The Clang comparison above therefore applies to this revision.
