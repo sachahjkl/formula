@@ -18,6 +18,63 @@ Bytes are the sum of text symbol sizes. The reference has 5,938 bytes.
 | Prefer the input register | 21 | −2.30% | −2.61% | 5,929 | +1.38% | +0.0002% |
 
 Keep only the register hint. It removes three copies and wins 17 of 21 cycle pairs.
+Another 23 pairs gave −0.74% cycles and 17 wins, with 5.50% more cycles than Clang 18 at -O2.
+
+Use a separate phi limit for rotating a counted loop. Rotation moves the exit to
+the latch and makes the exit use the incoming values of the next iteration.
+This shortens the header phi intervals so that the allocator can share homes.
+Rotation does not copy the loop body. Keep the lower phi limit for unrolling.
+Pass only that prefix of the phi tables to the existing clone procedure, so
+callers with smaller tables can use the same signature.
+
+Try rotation in a smaller body when the trip count is too high for full
+unrolling and the phi count is too high for partial unrolling.
+
+### Loop pressure measurements at 61d0d2d8
+
+Run on CPU 4 of the Xeon E-2388G, at baseline amd64. Disable ASLR and alternate
+the order over stack positions spaced by 16 bytes. Report median paired changes
+in user cycles and user instructions. The sizes are the ELF symbol sizes of the
+two kernels. The executable sizes stay at 21,816 and 22,144 bytes, respectively.
+
+| Program and change | Positions | Cycles | Instructions | Kernel bytes | Cycle wins |
+|---|---:|---:|---:|---:|---:|
+| `regpressure`, wider rotation | 13 | −4.95% | −22.39% | 4,151 → 3,797 | 12 |
+| `regpressure`, rotation series repeated | 21 | −5.59% | −22.39% | 4,151 → 3,797 | 21 |
+| `sha256`, smaller-body rotation | 21 | −0.54% | −0.28% | 1,263 → 1,227 | 15 |
+
+Wider rotation alone leaves the SHA-256 binary unchanged. Both programs keep
+their reference outputs. In seven no-cache builds of the compiler sources,
+with two threads pinned to CPU 4, rotation changed paired build cycles by +0.32%
+and instructions by −0.006%. The compilers in this series were built with
+the reference compiler.
+
+The `nqueens` and `sort` executables are byte-identical with and without
+rotation, both at `61d0d2d8` and at integration revision `0f21d806`.
+
+Pairing adjacent loaded terms within an addition chain kept the SHA-256 kernel
+size and instruction count. Its median paired cycle change was −0.57%, with nine
+wins in 13 positions. It added 0.53% build cycles and 0.096% build instructions
+over wider rotation in five no-cache builds. Keep the original addition order.
+Folding adjacent word loads into additions after smaller-body rotation saved
+3.52% of SHA-256 instructions and 22 kernel bytes. It added 3.85% cycles over 13
+positions and 0.062% build instructions over five no-cache pairs, with −0.03%
+build cycles. Keep the separate loads.
+
+Allowing the spill-slot pairing to see the latch in another block alone did not
+change either executable. The header phi still serves the exit edge. Giving
+more weight to the register of an established cyclic partner after rotation did
+not change either executable either.
+
+The discarded context-register prototype reduced `regpressure` cycles by
+another 0.52% and instructions by 1.90%, with 18 wins in 21 positions. The kernel
+shrank from 3,797 to 3,773 bytes, and the SHA-256 binary did not change.
+Together with rotation, it reduced `regpressure` cycles by 6.15% and instructions
+by 23.86% against the reference. For SHA-256 the combined changes were −0.52%
+cycles and −0.28% instructions. The prototype added 0.14% build cycles and
+0.031% build instructions over rotation alone. In seven separate pairs, the
+self-hosted prototype used 0.74% fewer build instructions and 0.33% more build
+cycles than the reference. Its compiler image shrank from 9,396,192 to 9,383,904 bytes.
 
 Treat multiway joins that carry several values as dispatch points for allocation.
 The branch arms have mutually exclusive lifetimes even when linear intervals overlap.
