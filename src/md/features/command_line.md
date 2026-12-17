@@ -36,6 +36,9 @@ Left for step 3, and done there: `formula test` printed `N of M test files pass`
   A default `#caller_location` uses the caller's location. Moving the declaration does not change this default.
   Diff walks from all changed declarations once per revision. Preserve deleted callers on the old side and new callers on the new side.
   Both commands show one predecessor on a shortest path. Distinguish selecting a replacement from calling a specialized helper.
+  Follow synchronous callback arguments back through checked wrappers. Record each target at the call that supplies it.
+  An edge on the shared wrapper would attribute one caller's effects to unrelated callers.
+  Keep known alternatives when a branch, a parameter or a work limit leaves the set open. Report the gap separately.
   Both commands disable project execution and analyzers. Report missing evidence separately from changes.
   A well-typed assertion can remain unverified when its value needs project execution.
   A false assertion still fails the check. A required array length with no known value prevents inspection.
@@ -45,7 +48,8 @@ Left for step 3, and done there: `formula test` printed `N of M test files pass`
   A blocking path proves a declared effect is reachable through checked calls. An unknown result gives no proof of absence.
   For an unresolved indirect call, keep its source range in `gap_location`. A gap is not a step in a proven blocking path.
   Error evidence traces explicit returns and `or_return`, including for named results.
-  Follow a local procedure alias when the checker proves its target. Keep the continuation unless a separate proof excludes success.
+  Follow proven callback targets through local aliases and procedure parameters, including calls that forward a callback.
+  Keep known failures when some targets are unknown. Skip the continuation after `or_return` only if all targets exclude success.
   Use a conservative bound for bare returns, a named error result with a possible alias, or a deferred statement that can change it.
   If a return cannot be resolved, the enum gives the failure bound. The bound does not establish that each failure can occur.
 

@@ -504,7 +504,11 @@ Forward the target's summary only if its last result has the same nominal error 
 If a write, capture by reference, escape or unavailable body prevents resolution, keep the call unknown.
 Build the bindings on demand, once per procedure visit, with 65,536 work units shared by the error query.
 Keep the checker's limit on chains of copies. If the binding walk reaches its limit, report that gap.
-This resolution contributes to the error summary. It does not prove that an indirect `or_return` makes its continuation unreachable.
+Carry proven callback targets by parameter position across forwarding calls. Keep an unknown alternative beside known targets.
+Intern these bindings within the query. Include their identity in both the visit key and the success proof.
+Otherwise one call can suppress a different callback's evidence or remove a reachable success path.
+A call stops the continuation only when every possible target has a proof and the set is complete.
+Keep the checked target for replacement bodies. Use the source name only for display.
 
 An ignored cleanup call does not propagate the cleanup's errors. A return captures its results before exit cleanup runs.
 An assignment deferred directly in the procedure body cannot change that captured named result.
@@ -523,10 +527,10 @@ Use the status's backing integer type to recognize constants.
 Apply the proof to `or_return` as a standalone statement, a sole initializer or a sole expression in a discard assignment.
 For a direct call, use a query-local proof that no normal exit returns zero. This proof does not imply that the call terminates.
 Reuse the exit walk, checked status constants and same-enum forwarding. Inspect every possible explicit or implicit exit, including transfers during result evaluation.
-Analyze the callee independently of its arguments. Keep transfers during argument evaluation, even when the call cannot return zero.
+Ignore ordinary argument values. Keep transfers during argument evaluation, even when the call cannot return zero.
 An unresolved target, unsupported status value or implicit exit prevents the proof. Do not follow locals or bare named results in this proof.
 Treat a pending recursive dependency as unknown. Do not infer success from the absence of a proof.
-Cache the result by checked procedure for the duration of one query. Do not reuse the cache across targets, source roots or queries.
+Cache the result by checked procedure and callback bindings for one query.
 Allow at most 12 active procedure proofs and 65,536 work units per query. Charge visits, list iterations, default matching and enum lookups.
 If the proof cannot continue within these limits, retain the continuation in the error summary. The proof does not reduce coverage by itself.
 Disable the procedure proof if a compile-time assertion is unverified.

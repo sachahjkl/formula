@@ -18,7 +18,9 @@ Property_Error_Summary :: struct {
 
 @(private)
 Error_Success_Proof :: struct {
-	cannot_succeed: collections.Map(u32, bool),
+	cannot_succeed: collections.Map(u64, bool),
+	arguments: collections.Stack(Error_Argument),
+	argument_ids: collections.Map(Error_Argument, u32),
 	remaining_work, active_procedures: int,
 }
 
@@ -61,7 +63,7 @@ Error_Local :: struct {
 	written, handler: bool,
 }
 
-@(private = "file")
+@(private)
 Error_Body :: struct {
 	query: ^Property_Query,
 	visit: Property_Visit,
@@ -336,13 +338,13 @@ error_scan :: proc(body: ^Error_Body) -> bool {
 					if statement.kind == .Stmt_Return || statement.kind == .Stmt_Break ||
 						statement.kind == .Stmt_Continue || statement.kind == .Stmt_Continue_Switch ||
 						statement.kind == .Stmt_Fallthrough do break
-					flow := error_flow(q, view, index, 64, body.proof_work)
+					flow := error_flow(body, view, index, 64, body.proof_work)
 					if !flow.next && !flow.unknown do break
 					if body.proof_work == nil && statement.kind == .Stmt_If && statement.c == parser.NO_NODE {
 						filtered := child
 						error_branch_filter(p, view, statement.a, q.status_type, false, &filtered)
 						if child != filtered {
-							branch := error_flow(q, view, statement.b, 64)
+							branch := error_flow(body, view, statement.b, 64)
 							if !branch.next && !branch.unknown do child = filtered
 						}
 					}
@@ -409,51 +411,49 @@ error_checked_block :: proc(p: ^checker.Program, symbol: ^checker.Symbol_Info) -
 }
 
 @(private = "file")
-error_direct_call_target :: proc(p: ^checker.Program, view: checker.Semantic_View, index: u32, status_type: checker.Type_Id) -> u32 {
-	target := property_target(p, view, index)
-	return target if target != 0 && property_result(p, target).type_id == status_type else 0
-}
-
-@(private = "file")
-error_call_uses_local :: proc(body: ^Error_Body, view: checker.Semantic_View, callee: u32) -> bool {
-	if checker.semantic_node_kind(view, callee) != .Expr_Ident do return false
-	p := body.query.program
-	procedure := &p.symbols[body.visit.step.target].kind_data.procedure
-	first := checker.LOCAL_SYMBOL_BASE + procedure.first_local
-	binding := checker.semantic_symbol(view, callee)
-	if binding < first || binding - first >= procedure.local_count do return false
-	local := &p.locals[binding - checker.LOCAL_SYMBOL_BASE]
-	return !local.is_param && !local.is_ref && local.static_symbol == 0
-}
-
-@(private = "file")
-error_prove_no_success :: proc(q: ^Property_Query, target: u32, status_type: checker.Type_Id) -> bool {
+error_prove_no_success :: proc(q: ^Property_Query, target, callbacks: u32, status_type: checker.Type_Id) -> bool {
 	proof := q.error_proof
-	if proof == nil || q.program.unverified_assertions do return false
-	proven, found := collections.map_get(&proof.cannot_succeed, target)
+	key := u64(target) << 32 | u64(callbacks)
+	proven, found := collections.map_get(&proof.cannot_succeed, key)
 	if found do return proven
 	if proof.active_procedures == 12 || !checker.effect_spend_work(&proof.remaining_work) do return false
 	// A pending proof is unknown. A recursive dependency cannot use its own conclusion.
-	if collections.map_set(&proof.cannot_succeed, target, false) != .None do return false
+	if collections.map_set(&proof.cannot_succeed, key, false) != .None do return false
 	proof.active_procedures += 1
 	defer proof.active_procedures -= 1
 
 	callee := Property_Query {program = q.program, .status_type, error_proof = proof}
-	if !property_error_body(&callee, {step = { .target }}, &proof.remaining_work) ||
+	if !property_error_body(&callee, {step = { .target, .callbacks }}, &proof.remaining_work) ||
 		proof.remaining_work < 0 || callee.may_succeed || callee.error_success_unknown do return false
-	return collections.map_set(&proof.cannot_succeed, target, true) == .None
+	return collections.map_set(&proof.cannot_succeed, key, true) == .None
+}
+
+@(private = "file")
+error_call_stops :: proc(body: ^Error_Body, call: checker.Effect_Place, status_type: checker.Type_Id) -> bool {
+	q := body.query
+	if q.error_proof == nil || q.program.unverified_assertions do return false
+	work := &q.error_proof.remaining_work
+	if !checker.effect_spend_work(work) do return false
+	targets, resolved := error_call_targets(body, call, work)
+	if !resolved || targets.incomplete || targets.count == 0 do return false
+	for target in targets.symbols[:targets.count] {
+		if property_result(q.program, target).type_id != status_type do return false
+		callbacks, ok := error_call_arguments(body, call, target, work)
+		if !ok || work^ < 0 || !error_prove_no_success(q, target, callbacks, status_type) do return false
+	}
+	return true
 }
 
 @(private)
-error_or_return_stops :: proc(q: ^Property_Query, view: checker.Semantic_View, index: u32, work: ^int) -> bool {
+error_or_return_stops :: proc(body: ^Error_Body, view: checker.Semantic_View, index: u32, work: ^int) -> bool {
+	q := body.query
 	expression := checker.semantic_node(view, index)
 	if expression.kind != .Expr_Or_Return || expression.next != parser.NO_NODE do return false
 	p := q.program
 	operand := expression.a
 	status_type := error_value_type(p, view, operand)
 	if p.types[status_type].kind != .Enum do return false
-	target := error_direct_call_target(p, view, operand, status_type)
-	if target != 0 do return error_prove_no_success(q, target, status_type)
+	if error_call_stops(body, {checker.semantic_file(view), operand}, status_type) do return true
 	value, known := error_status_constant(p, view, operand, status_type, work)
 	return known && (value[0] != 0 || value[1] != 0)
 }
@@ -482,7 +482,7 @@ error_value :: proc(body: ^Error_Body, exit: Error_Node, index, evidence: u32, r
 	if body.proof_work != nil && failures_only do return true
 	node := checker.semantic_node(view, index)
 	if node.kind == .Expr_Block {
-		prefix := error_flow(q, view, node.a, depth - 1, body.proof_work)
+		prefix := error_flow(body, view, node.a, depth - 1, body.proof_work)
 		if !prefix.next && !prefix.unknown do return true
 		return error_value(body, exit, node.b, node.b, role, failures_only, depth - 1, excluded)
 	}
@@ -538,34 +538,29 @@ error_value :: proc(body: ^Error_Body, exit: Error_Node, index, evidence: u32, r
 		step.name = name
 		return collections.stack_push(&q.outgoing, step)
 	}
-	target := error_direct_call_target(p, view, index, q.status_type)
-	binding_limit := false
-	if target == 0 && body.proof_work == nil && node.kind == .Expr_Call && error_call_uses_local(body, view, node.a) {
-		if !body.call_bindings_checked {
-			bindings, failure := checker.effect_bindings(p, body.visit.step.target, context.temp_allocator, &q.error_binding_work)
-			if failure != .None do return false
-			body.call_bindings = bindings
-			body.call_bindings_checked = true
-		}
-		binding_limit = q.error_binding_work < 0
-		resolution := checker.effect_call_target(p, {file, index}, body.call_bindings)
-		if resolution.indirect && resolution.symbol != 0 && property_result(p, resolution.symbol).type_id == q.status_type {
-			target = resolution.symbol
-		}
-	}
-	if target != 0 {
-		if body.proof_work != nil {
-			q.error_success_unknown |= !error_prove_no_success(q, target, q.status_type)
-			return true
-		}
-		step := property_step(q, body.visit.step.target, target, file, evidence, role, failures_only)
-		step.excluded = excluded
-		return collections.stack_push(&q.outgoing, step)
-	}
 	conversion := node.kind == .Expr_Call && checker.node_sym_is_type(checker.semantic_symbol(view, index))
 	reason := "dynamic or unsupported return"
 	if node.kind == .Expr_Call && !conversion {
-		reason = "local status call analysis limit reached" if binding_limit else "indirect status call"
+		call := checker.Effect_Place {file, index}
+		if body.proof_work != nil {
+			q.error_success_unknown |= !error_call_stops(body, call, q.status_type)
+			return true
+		}
+		work := &q.error_binding_work
+		targets := error_call_targets(body, call, work) or_return
+		for target in targets.symbols[:targets.count] {
+			if property_result(p, target).type_id != q.status_type {
+				targets.incomplete = true
+				continue
+			}
+			callbacks := error_call_arguments(body, call, target, work) or_return
+			step := property_step(q, body.visit.step.target, target, file, evidence, role, failures_only)
+			step.excluded = excluded
+			step.callbacks = callbacks
+			if !collections.stack_push(&q.outgoing, step) do return false
+		}
+		if targets.count != 0 && !targets.incomplete do return true
+		reason = "local status call analysis limit reached" if work^ < 0 else "indirect status call"
 	}
 	error_gap(body, reason, failures_only, excluded)
 	return true
@@ -609,7 +604,7 @@ property_error_body :: proc(q: ^Property_Query, visit: Property_Visit, proof_wor
 		!error_scan(&body) do return false
 
 	named_status, _ := collections.map_get(&body.locals, body.named_status)
-	flow := error_flow(q, view, block, 64, body.proof_work)
+	flow := error_flow(&body, view, block, 64, body.proof_work)
 	if flow.unknown || (proof_work != nil && (flow.breaks || flow.continues)) {
 		error_gap(&body, "implicit exit control flow unavailable")
 	} else if !visit.failures_only && flow.next {
