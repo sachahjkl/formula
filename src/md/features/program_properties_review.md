@@ -534,6 +534,15 @@ The full test suite compiled to objects for both targets. The Linux executable l
 The `address_bar` filter triggered an assertion in `instant_now`. The full suite has no passing execution result at this revision.
 With Trame `36787c04`, all 200 Modus modules, including the desktop demo, compiled in both debug and release.
 
+GDB traced the assertion to `urlbar_index_ready`, which called `unix_ms_now` during `build_ui`.
+At Wren `6f00e3015`, the full Linux test package rebuilt with `--test -D TOOLKIT_BLOCKING_CHECK=true`.
+All six `address_bar` tests passed. The `chrome_` filter passed 19 tests. The browser suite again passed 325 tests.
+The migration checks passed on Linux and Windows. The fixtures still emitted `fsx` warnings.
+The review found that `shell_actions_run` still runs on the UI thread.
+The passing filters do not establish that the first suggestion arrives without scanning the full history on that thread.
+
+Separately, all six `testhost` tests passed on Linux. The Windows object compiled, but the direct link lacked the native symbol `wb_url_parse`.
+
 ### Third-cycle measurement on workhorse
 
 The 43 test steps passed at `ed86b619`. This includes 912 test files, nine language files and 199 Modus modules
