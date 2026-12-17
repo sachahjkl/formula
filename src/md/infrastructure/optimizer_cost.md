@@ -285,6 +285,45 @@ are user-mode medians, in millions. Ratios compare paired runs.
 Instruction counts fell from 353.41 to 264.00 million on the interpreter and from
 747.34 to 596.48 million on the DFA. Clang used 370.94 and 584.31 million.
 
+## Bounded byte-pattern counts
+
+Count sixteen consecutive starts in parallel when the scalar loop tests a chain of
+constant bytes and increments its only other loop value on a full match.
+The first byte load must run at every start. Every other load must read that same
+address plus a proven constant offset. The chain cannot contain a check, an effect,
+or an exit other than the common latch.
+
+End the vector loop before any lane or offset needs a byte outside the mandatory
+first loads. Keep the scalar loop for the remaining starts. This proof uses neither
+allocation padding nor a read that is conditional in the scalar loop.
+Count all matching lanes, including overlapping matches.
+
+The dispatch allocator can color integer intervals when a procedure also has
+vector intervals. Leave the vector homes in the linear scan. Compare only integer
+spill costs and keep the scan when it has split an interval.
+
+On CPU 1, compare with `61d0d2d8` on baseline amd64. Rotate the run order across
+13 stack positions, spaced by 16 bytes with ASLR off. All outputs match.
+The table gives paired median changes from the reference.
+
+| `words` | User cycles | User instructions | `main` bytes | Cycle wins |
+|---|---:|---:|---:|---:|
+| Reference | — | — | 2,151 | — |
+| Vector count | −9.11% | +12.29% | 2,580 | 12/13 |
+| Vector count with integer coloring | −17.26% | −8.92% | 2,456 | 13/13 |
+
+With vector counting alone, the tokenizer spills two integer values.
+Preserving integer coloring reduces cycles by a further 8.88% in paired runs.
+The common-prefix loop in `lz` can exit at the first mismatch. Its limit alone
+does not prove that both memory ranges are readable. The `lz` executable is identical.
+
+On the same CPU, compile with two threads and no cache. Over five paired release
+builds of the same compiler sources, user instructions rise by 0.13% with vector
+counting and 0.29% with integer coloring. Paired user cycles rise by 3.35% and
+3.04%, respectively. An earlier series found changes of −0.78% and +0.68%.
+Over 13 paired builds of `words`, the respective changes are −0.98% and +0.50%
+in user cycles, and −0.82% and +2.67% in user instructions.
+
 ## Byte interval branches on amd64
 
 The lexer in `words` reads each byte once but uses two comparisons to classify it.
