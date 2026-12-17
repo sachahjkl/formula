@@ -441,7 +441,7 @@ Nine applications reported 852 passing headless Linux tests.
 | Classeur | `83d551743` | 257 |
 | Plume | `98627fb2b` | 161 |
 | Socle | `a6b19604a` | 23 |
-| Inspecteur | Pending confirmation | 71 |
+| Inspecteur | `700298fa4` | 71 |
 | Papier | `67d786ddf` | 42 |
 | Atelier | `c6dd7bf16` | 40 |
 | Cliché | `091cdfc3f` | 186 |
