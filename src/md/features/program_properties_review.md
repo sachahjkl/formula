@@ -4,6 +4,26 @@ The first two reviews give design counterexamples. The repository trials below r
 Numbers refer to the [proposals](program_properties.md).
 The first review attacks the initial design. The second attacks its replacement.
 
+## Integration results at 242958bb
+
+The [cached reader](../../../tests/data/replacements/preview/main.fm) calls a blocking procedure through a local alias.
+The unmodified helper reports `.Offline` and `.Short`. The nonblocking caller selects the cached reader and reports `.Missing` and `.Short`.
+The terminal and JSON traces name the same source procedures. The compiler checks the contract against the selected body.
+The blocking query still reports incomplete coverage of implicit calls.
+
+Change the empty-cache result from `.Missing` to `.Short` in a second checkout.
+With `diff --errors preview.cached_word`, both graphs identify the selection in `cached_word` and the indirect dependency in `main`.
+The inferred failure set shrinks to `.Short` without changing the public signature.
+
+The final release IR of `tests/slice_bounds_guards.fm` keeps zero checks for `guarded_range`, one without the length sign proof,
+and two when a branch bypasses the offset guard. The original compiler kept two in each procedure.
+
+The arena fixture produced 43 byte-identical JSON diagnostics before and after the release-site filter.
+Neither compiler reported A2012 on any of the 13 Linux application roots with the rule enabled.
+The filter preserved all 52 Linux and Windows objects for the applications and their project tools.
+Inspecteur `894018a` with Trame `335092d0` observes the published theme serial instead of the deleted busy flag.
+Its two process reader fixtures run on workers. All 71 headless tests passed without toolkit warnings.
+
 ## First review: where the original guarantee fails
 
 1. **Effects.** A procedure calls a function pointer under `push_context`. A graph of direct calls misses the target.

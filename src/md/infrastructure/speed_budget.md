@@ -33,6 +33,56 @@ On 2026-12-16, 231,860 lines took 229 ms at the median. Only 57 of 80 builds met
 The last 24 took 234.8 ms at the median. This is a historical result, not a budget for extra work.
 Keep the Modus code quality goal: at most 1.5 times LLVM's execution time on the comparison workloads.
 
+## Property integration at 242958bb
+
+Compare `fe90b2c2` and `242958bb` on workhorse. Use the same candidate sources and library, with `--cache never`.
+The release image has SHA-256 `82d7b245231eb9862e1362b3f5c6a6f70eb8985a9029a525e716380aeb0634e2`.
+The zero-C bootstrap, both fixed points, documentation checks and all 43 test steps passed.
+All 32 release benchmark binaries matched the reference byte for byte. All 32 outputs matched C.
+This comparison establishes no change in generated benchmark code.
+
+### Cost of the arena analysis
+
+The repository enables A2012 through `.editorconfig`. Omitting the flag does not disable the rule on `src/driver`.
+Use `perf stat -e instructions:u` on CPU 4 with `check --threads 1 -q src/driver`.
+Alternate compiler order across four runs per configuration. Compare the medians in millions of user instructions.
+
+| Compiler | `-Wno-arena-use-after-reset` | `-Warena-use-after-reset` | Difference |
+|---|---:|---:|---:|
+| Reference | 2245.73 | 2274.20 | 28.47 |
+| Branch analysis at `5c14063a` | 2242.10 | 2298.63 | 56.53 |
+| With release-site filter | 2242.10 | 2255.27 | 13.17 |
+
+Branch analysis copied facts even when no statement could release storage.
+A bounded scan now checks for an eligible release before tracking views.
+The filter reduced the incremental cost by 76.7% and the whole check by 1.89% relative to the unfiltered branch analysis.
+The arena test produced the same 43 JSON diagnostics, including all locations.
+
+### Full builds
+
+Use two warm-up pairs and eight measured pairs per row, except for the release self-build with 16 threads.
+For that row, warm up with 120 builds and keep 80 alternating pairs. Pin one-thread runs to CPU 4.
+Compare each compiler image with that compiler's single-thread output. Compare corpus objects with the earlier reference for each mode.
+A first pass overlapped GUI tests and builds. Its release self-build medians were 307.50 and 298.90 ms.
+The repeat started before the other builds resumed. The release self-build passed the median gate.
+The last 24 builds show rising contention. The other rows also include concurrent builds and do not establish a speedup.
+
+| Input | Mode | Threads | Reference (ms) | Candidate (ms) | Faster pairs |
+|---|---|---:|---:|---:|---:|
+| Compiler | debug | 1 | 1815.15 | 2032.65 | 4/8 |
+| Compiler | release | 1 | 1557.95 | 1984.35 | 4/8 |
+| Compiler | debug | 16 | 186.60 | 190.35 | 4/8 |
+| Compiler | release | 16 | 237.20 | 237.90 | 46/80 |
+| Single file | debug | 1 | 1059.40 | 1041.30 | 5/8 |
+| Single file | release | 1 | 2331.85 | 1844.20 | 5/8 |
+| Single file | debug | 16 | 368.80 | 362.75 | 5/8 |
+| Single file | release | 16 | 418.55 | 442.95 | 4/8 |
+
+All 280 release builds with 16 threads matched their respective single-thread images.
+On 245,851 lines the candidate reached **1,033,422 lines/s**. Of 80 builds, 58 met the 245.851 ms limit.
+The last 24 took 245.00 ms at the median. The median paired saving was 0.80 ms.
+All 80 single-file objects matched their respective references.
+
 ## Compiler and runtime comparison at eaf694c6
 
 On 2026-12-17, compare the release compiler at `435d0614` with `eaf694c6` on workhorse.
