@@ -30,6 +30,8 @@ The `std:` collection (`library/`) gives Formula programs a self-contained, deep
 
 ## Folder hierarchy
 
+The AMD64 assembler reads a subset of NASM syntax and writes ELF64 objects. It shares the instruction encoder with the compiler. External names and the base of a relocated data block come from the source. The assembler knows no module entry or interrupt convention. The assembler and the modus linker use a caller-supplied scratch allocator for the entire build, including the result.
+
 `library/` uses a flat core plus domain namespaces with no compatibility shims:
 
 - **Core primitives in `library/`:** `bytes`, `collections`, `command_line`, `crypto`, `format`, `geometry`, `handles`, `hash`, `io`, `log`, `math`, `memory`, `os`, `path`, `random`, `reflect`, `simd`, `slice`, `sort`, `strings`, `sync`, `temporal`, `testing`, `threads`.
