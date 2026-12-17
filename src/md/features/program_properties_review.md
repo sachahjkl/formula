@@ -756,6 +756,32 @@ The reference rejected `wrapper` at line 6, column 1. The candidate accepted bot
 Object builds still reported `E5006` on both targets. With a contextual leaf, the wrapper diagnostic moved from column 1 to 45.
 Preserve the effects that other checks observe, including diagnostic locations. Exclude these timings from the accepted throughput result.
 
+### Independent review of the corrected effect frontier
+
+The corrected compiler (`e6b7ed30`, SHA-256 prefix) keeps the full graph when purity or code generation contracts can observe a guard.
+Compare it with `aa270fa8` on the program above and seven separate variants. Keep the unrelated nonblocking boundary in each.
+
+| Change from the example | Expected `E5006` declarations, in order |
+| --- | --- |
+| None | `wrapper` |
+| Remove `"contextless"` from the leaf | `leaf`, `wrapper` |
+| Insert a pure `inner` between the wrapper and the leaf | `inner`, `wrapper` |
+| Remove the call to the wrapper from `main` | `wrapper` |
+| Call `value()` in the wrapper, with `value :: proc #pure(n: int = leaf()) -> int { return n }` | `wrapper` |
+| Bind `local := leaf` and call `local()` | `wrapper` |
+| Replace the leaf call with `#insert("leaf()")` | `wrapper` |
+| Give the wrapper a parameter `value: $Value`, return `leaf() + int(value)` and call `wrapper(0)` | `wrapper` |
+
+For each source, run `check`, debug `build` and release `build` for Linux and Windows with one and 16 threads.
+Disable the build cache. Compare exit status, error and warning counts, and all ordered JSON diagnostic events, including offsets and spans.
+Both compilers rejected all 96 cases with 120 matching errors and no warnings. Every span starts at column 1 and covers the declaration name.
+
+For a separate Linux amd64 release check, keep the same call graph but use void procedures without `#pure`.
+Apply one contract at a time to `wrapper`. With `@(stack_bytes = 32)`, both compilers reported `E7003` on `wrapper -> trap_failed`.
+The rejected compiler had accepted this program. With `#assert_vectorized(amd64)`, both reported `E7001` for the missing vectorized loop.
+With `#explain`, the JSON explanation and executable matched the reference (image SHA-256 prefix `dedebd75`).
+Without those contracts, the corrected compiler still produced the smaller candidate's image (`6f1f1aad`).
+
 ### Third-cycle measurement on workhorse
 
 The 43 test steps passed at `ed86b619`. This includes 912 test files, nine language files and 199 Modus modules
