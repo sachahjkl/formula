@@ -230,11 +230,21 @@ Then prove `size <= total - offset`. Both facts imply that `end = offset + size`
 This applies to the SSA offset used by the guard and slice, irrespective of how it was computed.
 The conversions between `int` and `u64` preserve the 64 bits. The proof uses unsigned comparisons, including on values above `I64_MAX`.
 
+The first implementation matches the two direct guard edges in `std:archive/sevenz.sevenz_open`.
+In the existing bounded walk, find the size guard and then the earlier offset guard.
+Each edge must enter a single-predecessor block. A strict unsigned guard also implies the corresponding inclusive inequality.
+Match the exact length, offset and size in the subtraction, addition and checks. Do not recover facts from a boolean phi or from signed range guards.
+
 The high check still needs `total < U64_MAX` because its exclusive limit is `total + 1`.
 For example, `total = U64_MAX`, `offset = 0` and `size = 0` pass the guards but fail the high check.
 A bare slice length load gives no evidence that excludes this bit pattern. See `guarded_wrapping_limit` in `tests/slice_bounds_guards.fm`.
-If the exact high check passes first, it excludes `end = U64_MAX`. Then the proven endpoint order also suffices for the low check.
-Without that check, prove that `end < U64_MAX` separately or derive it from a proven upper limit below `U64_MAX`.
+Use the existing nonnegativity proof on the exact length to discharge the high check.
+Otherwise retain the high check. Success excludes `end = U64_MAX` because no unsigned exclusive limit exceeds that value.
+In both cases, the next bounds check in the same block can use this proof if it checks the exact offset against `end + 1`.
+Do not carry this fact across blocks or other bounds checks.
+
+At `fe90b2c2`, the final allocated release IR of `sevenz_open` contains eight `Bounds` instructions.
+The direct guard proof removes both next-header slice checks, leaving six.
 
 At `10ba0f84`, duplicating both guards in each caller removed the phi but retained two final release slice checks per caller (8 to 8).
 Expressing the helper as a short-circuit conjunction also retained all eight checks. In release, it produced a conjunction of comparisons instead of the phi.
