@@ -294,6 +294,8 @@ Keep the existing copy path when there is an active defer or when lowering an ex
 ## The optimisations
 
 - **The last fold after unrolling can remove edges.** Forwarded loads can make a switch constant. Remove unreachable blocks before allocation so a loop without an entry cannot leave a use of its own induction value.
+  Clearing the block list alone leaves its instructions in the value table. When a loop loses its entry, its phi can resolve to its own increment.
+  Retire the dead instructions before discarding the list. Stack slot analysis follows addresses through the whole value table, including forward references.
 
 A small set, chosen for the code that modus is: many small procedures, records passed by address, explicit vectors. Release runs these phases on each procedure, after the legalization of its machine ([backends.md](backends.md), "The legalization"); debug runs none.
 
