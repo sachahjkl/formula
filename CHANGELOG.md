@@ -4,6 +4,370 @@ All notable changes to this project are in this file.
 
 The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and the project uses [semantic versioning](https://semver.org/spec/v2.0.0.html). Each change waits as a fragment in [changelog.d](changelog.d/README.md) until a release.
 
+## [0.22.0] - 2026-12-17
+
+### Added
+
+- **Mozilla trust roots.** `tls.trust_store_from_nss` reads server authentication roots and their distrust dates from NSS certdata.txt. Roots with unsupported keys cannot validate a path.
+- **Streaming HTTP responses**: use `std:net/http` to parse a response head before the body arrives. Decode chunked bodies from successive input slices with caller-provided line storage. The buffered decoder and streaming client now reject malformed chunk extensions, malformed trailers and trailer fields named `Content-Length`, `Transfer-Encoding` or `Host`.
+- **Git protocol v2**: `std:net/git` now reads server capabilities, filters references by prefix and extracts a depth-one pack. The caller supplies the transport and response limits.
+- **Read Git packs**: `std:binary/git_pack` reads self-contained SHA-1 packs of version 2 in caller buffers. `std:compress/zlib` reports the number of bytes in one compressed stream.
+- **Git commit and tree readers**: `std:binary/git_tree` reads the root tree of a SHA-1 commit and checks tree entries in Git order without allocation.
+- **AES-128 key unwrap**: `unwrap_128` in `std:crypto/aes` unwraps RFC 3394 key data and wipes the output if the integrity check fails.
+- **Build small graphical tools with `std:ui`.** Run `formula init my_app --template ui` for an offline form. Use the keyboard or pointer to navigate controls and edit text.
+- **Use Selawik, Cascadia Mono and Literata offline.** Load the TrueType files from `std:media/font/bundled`. Set the height of lowercase x and the line height independently with `ui.typeface`.
+- **Build interactive inspectors.** Arrange panels with grids and splitters. Use scrolling tables, trees, numeric fields, color pickers, dialogs, tooltips and context menus.
+- **Show another process's frames in a panel.** Use `ui.blit` or `render.blit` to scale and clip BGRA8 images. The Linux frame viewer demonstrates shared memory and periodic updates.
+- **Use 96 vector icons offline.** Draw Material Symbols Filled with `ui.icon` and `ui.icon_button`. Prepare other sizes or your own filled SVG paths with `std:media/icons` and `std:media/vector`.
+- **Open native modal windows.** Use `window.modal` on Wayland, X11 and Windows. Each dialog has its own controls and returns focus to its owner on dismissal.
+- **Enter decimal values.** Use signed or unsigned integers, `f32` or `f64` with `ui.number_field`. Floating-point fields accept a point, a comma and scientific notation.
+- **Budget undo and redo per field.** Set `history_limit_bytes` or supply a dedicated `history_allocator`. When space runs out, the editor keeps the newest complete changes.
+- **Choose a typeface for each window.** Set `state.face` to use proportional text in controls and dialogs. The editor follows glyph widths for selection, scrolling and caret placement.
+- **Choose a render driver for each window.** Draw rectangles, gradients, text masks and BGRA images with software, Vulkan or Direct3D 12. Use the same drawing calls for offscreen frames.
+- **Draw gradients with `ui.gradient`.** Gradients respect clips, menus and display scaling. The same call works during input and painting.
+- **Parallel software rendering.** Use `std:render/tiles` to draw a frame with a fixed worker budget and read back BGRA8 pixels.
+- **SIMD variants in one executable.** On amd64, use `@(simd_bytes = width)` to compile procedures for 16, 32 or 64 bytes. Call `simd.host_isa()` to select a variant that the processor and operating system support.
+- **Identify the benchmark host without procfs.** The benchmark reads the processor model with `processor.brand` and the Linux kernel release with `linux.uname`.
+- **Connect to Unix sockets with `linux.unix_stream_connect`.** Pass a path or its parts. The call rejects embedded NUL bytes and overlong paths before opening the socket. Use `linux.socket_read_exact` and `linux.socket_write_all` for blocking streams. These functions moved from `std:windowing/x11`.
+- **Locate startup data in a compiled workspace.** Use `compiler.output_arguments_place` and `compiler.output_environment_place` to find the argument initializer and environment slot. Each function returns -1 when its target is absent.
+- **Write integers at a byte cursor.** `strconv.write_u64_at` formats an unsigned integer in bases 2 through 36. It advances the cursor only on success.
+- **Find copied procedure bodies.** `formulatool check` reports both source locations even when the procedure names or formatting differ.
+- **Read and write little-endian 24-bit fields.** Use `bytes.unchecked_get_u24_le` and `bytes.unchecked_put_u24_le` on buffers of at least three bytes.
+- **Test the XY bounds of a box.** `math.bounds_contain_xy` and `math.bounds_intersect_xy` accept both single and double precision boxes. They include shared edges.
+- **Select the terminal color policy.** Pass `.Auto`, `.Always` or `.Never` to `term.detect`. The default is `.Auto`.
+- **Keep the caller's allocation location when writing to a builder.** Pass a `strings.Builder_Writer` to `strings.builder_writer` to retain that location through the stream.
+- **Reuse the library's codec helpers.** Archive writers share buffer growth through `std:archive/storage`. The P-256 and P-384 verifiers share signature decoding through `std:crypto/ecdsa`.
+- **Fixed array literals**: Write `int.[10, 20, 30]` to create a `[3]int`. The compiler infers the length from the elements and their indices.
+- **Implicit collection loops**: `for table { use(it, it_index) }` evaluates the collection once. Each nested collection loop has its own value and index.
+- **Specialize a loop over a constant collection.** `#for` accepts arrays, slices, `type_info(T).fields` and `type_info(T).variants`. Omit the loop names to use `it` and `it_index`.
+- **Preview source migrations with `formula migrate`.** Use `--check` to detect old array literals and reflection directives. Use `--apply` to update files in place.
+- **Inspect types with the same code at compile time and runtime.** `type_info(T)` returns a descriptor with the layout, fields, variants and element type. A query in `#run` alone adds no runtime table.
+- **Filter fields before specialization.** Return an array or slice of `Field_Info` from `#run` to select and reorder fields. Each `#for` iteration retains typed access through `value.(field)`.
+- **Bind fixed array elements by name.** Use `x, y := point` for two elements. Use `x, y, ..rest := point` to copy the remaining elements into a fixed array. The source runs once.
+- **Array literals take their element type from the destination.** Write `[.{x = 1}, .{x = 2}]` for an array or slice of points, including in calls. Fixed arrays require the exact number of elements.
+- **Iterate over arrays and slices together without naming each element.** In `for positions, velocities { it.0 += it.1 * dt }`, writes update the original elements. The loop stops at the shortest input. `it_index` gives the shared index.
+- **Check allocation at compile time.** Use `#no_alloc` to reject calls that can allocate, including calls through recursive helpers and unresolved callbacks.
+- **Check an expression without running it.** Use `#assert(!compiles(expr))` to test that the compiler rejects an expression.
+- **Physical quantities.** Use SI units from `std:math` in expressions such as `12 * math.metre / math.second`. The compiler checks dimensions and stores only an `f64` magnitude.
+- **Compute fixed arrays from a range.** `int.[for i in 0..<16 yield i*i]` builds a `[16]int`. The bounds must be constant. The body can use runtime values and runs once per element in order.
+- **Column views**: `players[:].health` lets you index and iterate over a field without copying the rows. Writes through the view update the original records.
+- **Bulk slice assignment**: `dst[:] = a[:] * scale + b[:]` evaluates each operand once and writes the result in one loop without a temporary array. Unequal lengths and partial overlap trap before the first write.
+- **Return quoted code from a generator.** Use `#insert derive_decoder(Packet)` to select a `#code` block at compile time. Diagnostics point to the quoted source.
+- **Inverse indexes**: `std:collections.index_by` maps integer or string keys to row positions at compile time and at runtime. It reports both positions of a duplicate key.
+- **Reversible reads**: `std:io` can try typed alternatives from the same byte position. A cut stops retries on failure, and the cursor retains the furthest diagnostic.
+- **Migrate records with `std:reflect`.** `reflect.migrate` copies matching fields and keeps defaults for new fields. Use typed notes to rename, convert or drop fields. The compiler rejects duplicate matches and undeclared data loss.
+- **Check properties on generated records.** `std:testing.expect_property` filters inputs, reduces failures and reports the seed, case and record literal.
+- **Keyed changes**: `std:collections` can stream added, removed and changed rows from two sorted slices without copying rows. `diff_sorted` rejects duplicate or descending keys before iteration.
+- **Incremental results**: `std:collections` caches results in caller-owned nodes, reports cycles and records which dependency changed first in declaration order. Equal results stop invalidation.
+- **Replay typed observations.** `std:trace` can record clock samples, inputs and external results in caller-owned storage. Replay reports the first missing, extra or mismatched request without calling the live provider.
+- **Transfer a unique value to a procedure with `@(consume)`.** The compiler rejects reuse of the old state after a transition, including across branches and loop iterations.
+- **Search arrays and slices.** `find &p in players where p.id == id` returns a pointer to the first match or nil. `std:slice` adds `first`, `last`, `count`, `argmin` and `argmax`. Copied results include a presence flag.
+- **Update scalars and numeric slices together.** Write one `next target = value` per assignment, then `commit`. Use `commit using scratch[:]` for shifted reads. The group checks lengths, overlapping destinations and scratch space before it writes.
+- **Bounded wire records.** `std:encoding/wire` reads, writes and measures records with explicit byte order, magic values and counted arrays. Errors identify the field, element and byte position.
+- **Structured tasks**: `std:threads.task_group_run` joins all submitted tasks, requests cancellation on failure and keeps errors in submission order in caller storage.
+- **Check stack budgets.** On amd64, `@(stack_bytes = 256, no_alloc, nonblocking)` limits the longest live call chain and forbids allocation and blocking. A build reports the call path if the stack limit fails or cannot be proved.
+- **Explain loop vectorization.** Add `#explain` to a procedure to see vector width, scalar tails, bounds checks and copies. Use `#assert_vectorized(amd64)` or `#assert_vectorized(arm64)` to require a vectorized loop on that architecture.
+- **Scoped resource cleanup.** Use `with file := open(path) or_return { ... }` to release a unique owner on every exit after success. The compiler rejects borrowed views that escape through returns, stores or captures.
+- **Find duplicate procedures across folders**: `formulatool duplicates src tools` reports both file paths and line numbers for each match.
+- **Pin Modus by commit**: `formulatool pin-modus <full-git-revision>` updates the Modus hashes in `pins.lex` and copies the Nix reader from that commit.
+- **Compare Formula sources in memory**: `std:lang/duplicates` finds repeated procedure bodies across files and reports both declaration locations.
+- **Migrate compiler field queries.** `formula migrate --rule fields` rewrites direct field queries to descriptor access and `field_note`. It reports calls that need manual review.
+- **Type identifiers from values**: Pass a value expression or a procedure to `typeid_of` to get its static type identifier without evaluating the expression.
+- **Pass fixed arrays directly to slice parameters.** Write `sum(values)` instead of `sum(values[:])`. The procedure borrows the array without copying its elements. Writes update the original array.
+- **Fixed arrays as commit scratch**: Write `commit using scratch` with a fixed array variable. The commit uses the array in place and applies the same checks as `commit using scratch[:]`.
+- **Computed arrays from fixed arrays**: Use `int.[for row in rows yield row.x]` to build an array with the same length as `rows`. The loop reads each element when it reaches it, like an ordinary `for` loop. Add a second binding to use the element index.
+- **Inferred bracket literals.** Write `[1, 2, 3]` without a destination type to create a `[3]int`. Each literal infers one element type, including when its elements are arrays. A bare `for` can iterate over the literal directly.
+- **Field shorthand**: In a record literal, write `.x` for `x = x`. Shorthand entries follow field names and can appear with explicit named entries.
+- **Simplify checked source with `formula migrate --rule simplify`.** Preview changes to a module, apply them with `--apply`, or check for pending edits with `--check`. The compiler checks the result before writing the files.
+- **Yield blocks in computed arrays**: Use local declarations and statements before the final expression of each element. Yield blocks work with ranges and fixed arrays, including inside `#run`.
+- **Formatter directives.** Use `// fmt:skip` to preserve the next line, or `// fmt:off` and `// fmt:on` to preserve a region with its original line endings.
+- **Use EditorConfig for Formula files.** `formula fmt` reads indentation, line endings, trailing whitespace and final newline settings per file. `std:devenv/editorconfig` parses configurations, matches sections and resolves inherited settings.
+- **Configure analysis rules by ID.** Run `formula check --list-rules` to see the seven rules. Set their severities in `.editorconfig`. Enable suggestions for field shorthand, value type IDs and inferred arrays to get exact replacements in diagnostic help.
+- **Run project rules in the compiler and editor.** Build a project driver with `checker.Rule` callbacks. LPF now carries exact edits for built-in and project rules.
+- **Select warnings during compilation.** Use `-Wall`, `-Wextra`, `-Wsimplify`, `-Weverything` and `-Werror` with `build` and `check`. Select individual rules by ID or name. EditorConfig also accepts `silent` and `suggestion`.
+- **Apply the same fixes as the editor.** Select typed fixes with repeated `formula migrate --rule ID` options or use `--enabled` for the project policy. The compiler now offers 14 simplifications and seven optional quality checks.
+- **Look up compiler errors by stable ID.** Run `formula check --list-errors` to list mandatory errors. Run `formula check --explain E6008` to read the cause and the correction. The [error catalogue](https://formula.modus.systems/errors/) contains the same entries. JSON and LPF carry the ID.
+- **Find the end of a parsed group.** Use `parser.group_close` to locate the closing token without a file-wide table. Formula uses this operation for array and type query suggestions.
+- **Share action parameters between tools.** Use `std:devenv/actions` to validate text, identifiers, choices and booleans. An explicit empty string overrides a text default. Use `actions.error_message` to display a validation error beside its field.
+- **Load project analyzers without a build program.** Use `lexicon.lex` or `--analyzer` with `build`, `check` and `migrate`. Use `--no-analyzers` to keep only built-in rules.
+- **Preview a code action.** Use `formula migrate --list-actions` and select a fix or refactoring by owner and action ID. Repeat eligible fixes with `--fix-all`.
+- **Resolve editor actions on demand.** LPF clients can request actions for a selection and preview checked edits for one document.
+- **Inspect native analyzers before enabling them in an editor.** `formula lpf --inspect-project` identifies the compiler and project inputs. A changed input invalidates approval.
+- **Validate text edits on contiguous or segmented documents.** `std:devenv/edits` checks UTF-8 boundaries and conflicts and removes duplicate edits.
+- **Preview edits across open documents.** LPF checks the proposed sources together. If a target is stale or unavailable, the provider rejects the entire plan.
+- **Suggest idiomatic syntax.** Use `-Wstyle` for twelve suggestions about failure handling, expressions, declarations and loops. Preview the edits with `formula migrate --rule style src`.
+- **Set a project policy with local exceptions.** Set `formula_diagnostic.all.severity = error` to enforce all analyzers. Use `@(allow("A2006", reason = "callback signature"))` to exempt one declaration or parameter.
+- **Look up analyzer rules on the site.** Search by ID or rule name to compare examples, configure severity and preview available fixes. Open Documentation for the guide, reference, compiler errors and analyzers.
+- **Find skipped cleanup, redundant copies and stale exceptions.** Use `-Wextra` to check these cases and public procedure names. Use `-Wsimplify` to remove neutral boolean operands.
+- **Measure compilation across 2,048 files.** Run `formulatool measure --many-files` to distribute the million-line corpus across 32 modules. Add `--scaling` to compare worker counts in debug and release modes.
+- **Measure Unicode throughput.** Run `formulatool bench-utf` to measure UTF-8 validation and conversion between UTF-8 and UTF-16 on five input types.
+- **Rename a procedure across files.** Editors with LPF action targets can rename a procedure and its references in the selected entry's import graph, including files without tabs.
+- **Reuse of integer leaf procedures**: a parallel Linux amd64 release build can reuse machine code for unchanged integer leaves after a source edit. JSON output reports how many procedures it restored.
+- **Reuse callers in release builds**: The Linux amd64 procedure cache can reuse eligible callers of internal integer procedures marked `@(force_no_inline)`, even after the target body changes.
+- **Inspect a self-build in Formula Build.** Run `formula run build.fm --define GUI=true` from the repository root. Compare phase durations and procedure sizes. Inspect diagnostics, declarations, inputs, imports, modifications and output.
+- **Explore the executable after a self-build.** Inspect ELF sections and load segments, or PE sections and resources. Compare file offsets, mapped sizes and permissions. Preview the bytes of a selected region. Formula Build starts in dark mode and can switch to light mode without rebuilding.
+- **Inspect the layout of a Windows executable.** Pass `layout = &layout` to `pe.windows_file` to get the sections and resource entries. The root build now embeds the version and application manifest in `formula.exe`.
+- **Explore compiler builds.** Use Ctrl+P to find a procedure, compare its source, IR and assembly, and jump to its executable bytes. Inspect code size, build history, structure padding, module dependencies, phase timings, worker activity and arena use. Build programs can read type layouts, resolved imports and procedure origins through `base:compiler`. Use `std:devenv/build_profile` to analyze the data without a window.
+- **Follow a procedure through compilation.** Compare builds against a selected baseline. Explore generation costs, calls, reachability, generic instances, strings, compiler passes and register allocation. Inspect `#run` activity and the build pipeline. Navigate by address, simulate field layouts and trace import paths. Use Ctrl+P to open a view and Alt+Left or Alt+Right to revisit a selection. The analysis routines in `std:devenv/build_profile` also work without a window.
+- **Watch a build in progress.** Formula Build shows elapsed phase times, completed check passes and report preparation while the worker runs.
+- **Measure CPU time on the calling thread.** Use `os.thread_cpu_nanoseconds` on Linux and Windows. It returns -1 if the clock is unavailable.
+- **Explain test dependencies.** `formula test --explain-reuse` follows checked direct calls and reports dependency facts with source locations. It lists coverage gaps and runner behavior separately. It always runs the tests.
+- **Detect stale arena views.** Enable `-WA2012` to report accesses and returns after a fixed or growing arena releases their storage. The rule follows typed allocations through a known growing arena allocator and checks deferred resets.
+- **Compare checked programs.** Use `formula diff old/root new/root` to review declarations and bindings. Use `formula impact root module.name` to trace references without running project code.
+- **Explain procedure properties.** Use `formula explain root module.name blocking` to find a blocking call path. Use `errors` to list possible enum failures. LPF shows short blocking paths within the current document.
+- **Blocking calls in the standard library**: Nonblocking procedures diagnose direct and transitive waits in file, process, polling, thread and synchronization operations.
+- **Contextual cursors.** Windows and Linux show distinct pointers for buttons, text fields, disabled controls and splitters. A splitter keeps its resize cursor during a drag.
+- **Formula Build navigation.** Narrow windows keep the selected tab visible and put other tabs in an overflow menu. Windows shows the Formula icon and an integrated title bar. Use Ctrl+wheel or Ctrl+plus/minus to zoom. Ctrl+0 resets the saved zoom.
+- **Ranked search.** Formula Build highlights matches in orange and filters results by destination and match type. Use Ctrl+P for all results or Ctrl+F to filter by destination. Applications can use `std:text/fuzzy` to rank prepared text without allocating memory per match.
+- **Compare inferred effects**: `formula diff` reports contract changes and new or lost evidence for blocking, allocation and active-state requirements. `formula impact` follows resolved calls in omitted defaults and expansions and identifies checked procedure aliases.
+- **Blocking paths across imports**: Formula hover shows where resolved calls lead to a blocking declaration, including synchronized edits in imported files.
+- **Follow known callbacks.** Blocking explanations in the CLI and editor now follow procedure values when the checker can prove their target.
+- **Explain omitted arguments in the editor.** The blocking path shows where a call selects a default and where that default calls another procedure.
+- **Standalone FNV-1a hashing**: Import `std:hash/fnv` for 64-bit FNV-1a without loading the CRC table generators. The existing FNV-1a names remain available in `std:hash`.
+- **Reuse checked test executables.** Run `formula test --cache always` to reuse eligible binaries after both source checks. Use `--cache verify` to compare a fresh build. Each invocation still runs the selected tests.
+- **Compute a value in a block or an if expression.** The final expression supplies the value before deferred cleanup. Only the selected branch runs. A return still leaves the enclosing procedure.
+- **Initialize a local from a conditional or a block.** A3013 and A3014 offer edits in the editor and through `formula migrate` when a separate declaration and its assignments can become one initializer.
+- **Runnable language examples on the home page**: Explore, copy, or download programs that show value blocks, scoped replacement, error propagation, arrays, and typed reflection.
+- **Make existing error discards explicit.** Run `formula migrate --rule E5087` or select the diagnostic fix in the editor. The edit inserts one blank assignment target per discarded result.
+- **Static procedure replacement.** Use `replace` in a runtime block to substitute a procedure or a procedure group across direct calls. Bind state explicitly when the replacement needs it.
+- **Allocation-free tokenization**: `std:lang/lexer.tokenize_into` writes tokens and EOF into storage that the caller provides. Call it from `@(nonblocking)` procedures.
+
+### Changed
+
+- **TLS version selection.** Set `Client_State.versions` to `.Tls_1_3_Only`, `.Tls_1_2_Only` or `.Both` before sending the first ClientHello. It replaces `max_version`.
+- **Distinguish selected tabs from keyboard focus.** Title bars have a one-pixel outline on all four sides. Tabs keep their outline when focus moves to another control.
+- **Open native Wayland windows on Linux.** Choose Wayland or X11 explicitly or let the display environment select the protocol. Import X11 from `std:windowing/x11`. Use fractional zoom on Linux and Windows.
+- **Use modifier sets for shortcuts.** Write `ui.shortcut(state, .S, {.Ctrl, .Shift})` for Ctrl+Shift+S. Edit multiple lines with `ui.text_area` and prepare extra glyphs before drawing.
+- **Edit text without fixed buffer sizes.** Text, undo history, clipboard transfers, glyph caches, Tab order and nested clips grow as needed. Release field storage with `ui.text_field_destroy` or `ui.number_field_destroy`.
+- **Distinguish modal dialogs from their owners.** A two-pixel frame surrounds every dialog, even when the window manager hides decorations. Set `theme.modal_border` to change its color.
+- **Reduce work while typing and painting.** The editor reuses measured text before the visible area. The renderer fills opaque rectangles without blending.
+- **Build Linux programs without a system linker.** On native Linux x86-64, Formula resolves system imports and writes dynamic executables directly. Programs that use `std:sys/dynlib` or Vulkan no longer require `ld` or C startup objects.
+- **Software rendering processes pixels in batches.** Clears, solid rectangles, masks and BGRA8 output use SIMD on supported processors. The pixel format and rounding stay the same.
+- **Linux arguments and environment.** Programs can read their arguments and inherited environment without a mounted procfs.
+- **Inspect fields with `type_info(T).fields`.** During compilation, use `field_note(field, N)` to read a typed note. Pass `field.location` to `compiler.error` to identify a field or procedure parameter.
+- **Inspect types with `type_info(id)`.** Formatting and reflection now use the same descriptors. Read field tags with `reflect.struct_tag_lookup(field.struct_tag, key)`. The manual type registry and `reflect.Type_Info` are gone.
+- **Declare a foreign library and its calling convention once.** Write `#foreign "libc.so.6" "c" { puts :: proc(text: cstring) -> i32 }`. Each procedure inherits the block convention unless it specifies its own.
+- **Group related lines with `formula fmt`.** The formatter aligns assignment signs and struct field types. It separates procedures and loops with blank lines and adds a space before the opening brace of a named literal.
+- **Format several files in parallel.** `formula fmt` uses the worker count from `--threads` and keeps the output in input order. It reads the tokens of an unchanged file only once.
+- **Distinguish compiler errors from configurable checks.** Use `A0001` instead of `FM0001` in EditorConfig, warning flags and migration commands. A promoted warning keeps its ID, for example `error[A0001]`. Project rules use their own letter prefix and at least four digits.
+- **Check editor buffers without running project code.** The default LPF provider skips project analyzers, build programs, `#run`, `#modify` and `#load`. Generated declarations can be unavailable.
+- **Register rules and refactorings independently.** Export `pack` instead of `rules`. Query a borrowed semantic view and return one edit plan per action. Select repetition scopes independently of the files an action can change.
+- **Compile without optional analysis.** Use `--no-analyzers` with `build` or `check` to skip all optional rules. To keep built-in rules and skip project packs, use `--no-analyzer-packs`.
+- **Check procedure signatures faster.** Parallel checks now reuse the calling conventions that the compiler resolves for the target.
+- **Compile large files with many procedures faster.** The compiler prepares declaration names in parallel and checks reachable procedures with fewer passes over the source.
+- **Check large modules faster.** The compiler skips redundant scans of procedure bodies and uses large memory pages for dense tables when Linux provides them.
+- **Check procedure signatures faster.** The compiler skips a second read of declarations when the procedure and its parameters have no notes.
+- **Compile projects with many source files faster.** Parallel file loading now prepares procedure names for the checker. Large builds also repeat less work when few threads share the check.
+- **Find the valid UTF-8 prefix faster in multilingual text.** On SIMD targets, `utf8.validate_prefix` now checks multibyte sequences in blocks and still reports the start of the first invalid sequence.
+- **Use less memory when parsing large sources.** Each syntax node now occupies 64 bytes instead of 80. In `std:lang/parser`, use `attribute_tokens(nodes, node.attribute_metadata)` to read the link name, link prefix, stack budget and SIMD width.
+- **Run built-in analyzers on several files at once.** Large projects can use multiple threads for analysis. Diagnostics and suggested edits keep their source order. Project rules still run serially.
+- **Scan long JSON strings faster.** On SIMD targets, `std:encoding/json` now checks 16 bytes at once for quotes, escapes and control characters.
+- **Speed up map lookups with integer keys.** Collections now read 2-, 4- and 8-byte keys with bytewise equality in one load. Hash values stay the same.
+- **Find missing 64-bit integer keys faster.** `std:collections.Map` checks eight fingerprints at a time after a collision. These maps allocate one extra byte per slot and seven bytes for wraparound.
+- **Check large groups of procedures faster.** The compiler skips redundant declaration scans and stops searching for callees once it has found every body.
+- **Generate executables faster in projects with many modules.** The compiler groups initializers in two passes and checks inlining eligibility only for called procedures.
+- **Resolve procedure signatures faster.** The compiler writes each new procedure type directly into its reserved slot.
+- **Load large source files faster on Linux.** The compiler requests large pages for file buffers of at least 4 MiB.
+- **Spend less time looking up source lines.** Code generation reuses line numbers from the checker. When it runs on one thread, it indexes only files that need a source location.
+- **Use less memory for large symbol tables.** The compiler now stores 224 bytes per symbol instead of 232.
+- **Register large groups of procedures faster.** The compiler reserves their symbol identifiers together and checks duplicate names in source order.
+- **Use less memory for procedure signatures.** Each ordinary parameter or result now takes 64 bytes instead of 96. The compiler allocates extra storage only for notes, tags and indirect `using` paths.
+- **Fewer reloads under register pressure.** Optimized amd64 code can reuse an integer after saving it to the stack, even across independent arithmetic.
+- **Release builds use less temporary storage.** The compiler reuses the control-flow graph and block instructions when it promotes local fields to registers.
+- **Use less memory for declarations.** Each symbol now takes 192 bytes instead of 224. Only foreign declarations and declarations with explicit link names need a separate link record.
+- **Check large groups of procedure signatures faster.** The compiler distributes consecutive declarations to workers without reading each symbol twice.
+- **Check arithmetic with local variables faster.** The compiler reuses the result of a local variable lookup when it checks for untyped integer constants.
+- **Register large groups of declarations faster.** The compiler reserves less space for module names and uses the same growth limit for individual declarations and groups.
+- **Check large groups of procedure signatures faster.** The compiler prepares memory for parameters and results in one operation before workers check the signatures.
+- **Check procedure bodies faster in parallel.** The compiler skips empty results and avoids scanning all procedures when workers have no work left for the main thread.
+- **Check large groups of signatures faster.** The compiler keeps procedure attributes with each result and uses less memory to collect the results.
+- **Check large groups of procedures faster.** The compiler skips ordinary procedures when checking unrelated declarations and reporting context errors.
+- **Smaller read-only data.** Repeated strings in constant records and type descriptions now share storage with matching literals, even in large programs.
+- **Schedule procedure bodies faster.** The compiler groups bodies by size without rereading every declaration when larger bodies occupy only part of the list.
+- **Shorter integer reads on amd64.** In release builds, a right shift that extracts the high byte, word or double word can use a single load.
+- **Smaller calls on amd64.** With SIMD enabled, calls can copy small records to the stack in 16-byte steps.
+- **Check large groups of procedures faster on Linux.** The compiler prepares memory for symbols and signatures while it registers declarations.
+- **Use less memory when checking types.** Each type now takes 160 bytes instead of 192. Large programs with many procedure signatures benefit most.
+- **Use less memory when parsing source files.** Syntax nodes take 48 bytes instead of 64. In `std:lang/parser`, use the `attribute_*` procedures with `attribute_metadata` to read notes, contracts, ABI expressions and modification blocks.
+- **Use less memory for declarations.** Each symbol now takes 160 bytes instead of 192. Constants, procedures and overload groups share space for their kind-specific data.
+- **Use less memory for signatures and structures.** Each field now takes 48 bytes instead of 64. Bit fields keep their width and offset without a separate allocation.
+- **Use less memory for local variables.** Each local variable or parameter now takes 40 bytes instead of 48 during type checking.
+- **Less work at control-flow joins.** Release builds reuse an existing field value when all incoming paths already agree.
+- **Start checking procedure bodies sooner.** For consecutive small procedures in project modules, the compiler now reuses the range it found while registering declarations.
+- **Register independent modules in parallel.** Projects with several modules of ordinary procedures can now use multiple threads to register their names.
+- **Use less memory for procedure signatures.** Each type now takes 96 bytes instead of 160. Only types with declaration data need a separate record.
+- **Reduce memory traffic when checking signatures.** The compiler now writes the type, calling convention identifier and note status together in each symbol.
+- **Fewer passes in release builds.** The compiler resolves inputs while it removes dead code. It skips the final cleanup when no later rewrite needs it.
+- **Faster release builds for large branch joins.** The compiler filters each reachable join once when several unreachable blocks lead to it.
+- **Reuse earlier builds with `#load`.** When the latest cache manifest no longer matches, the compiler can restore an earlier output after it checks the program and confirms its inputs.
+- **Less work in register allocation.** The compiler reuses the control-flow order when it can and skips stack-slot analysis in procedures without stack slots.
+- **Check procedure bodies faster.** The compiler processes type annotations in contiguous memory when it joins parallel checks or prepares a procedure for retry.
+- **Faster checks for long call chains.** The compiler revisits only calls affected by a change in context use.
+- **Faster builds of large programs**: The compiler finds which procedures to emit in parallel when enough bodies are ready. On the compiler's own sources at 16 threads, this phase takes about 7 ms less in debug builds.
+- **Faster line offset tables.** A single-threaded debug build of the compiler uses 0.72% fewer user-mode instructions. Single-byte string counts also give exact results when they use the integer fallback.
+- **Procedure cache after small edits.** Builds keep the existing procedure snapshot when it still covers nearly all eligible code, avoiding a rewrite for small edits.
+- **Less work during compilation.** The checker uses smaller stack frames for statements. Register allocation skips instructions without value operands. Release builds avoid repeated checks during constant folding and promotion of local records.
+- **Lower peak memory during parallel builds**: merging generated code uses less memory. Building the compiler with 16 threads and no cache used 8% less peak memory in debug and 9% less in release.
+- **Less work for repeated specializations.** The checker counts the syntax nodes of each generic procedure once, even when several types use it.
+- **Faster single-threaded code generation.** A debug build of the compiler with one thread and no cache uses 0.20% fewer user-space instructions.
+- **Faster demand-driven checking**: the compiler does less work when it searches for procedure bodies to check.
+- **Parallel startup compilation.** Large builds can compile the entry procedure and its initialization code alongside other procedures.
+- **Faster checks before IR compaction.** Release builds count live values and blocks in batches.
+- **Faster release builds**: dead-code elimination runs fewer instructions. A single-threaded release build of `src/driver` uses about 0.1% fewer instructions and produces identical bytes.
+- **Faster release builds.** The compiler reuses stack-slot field indices during scalar replacement. A single-threaded release build of the compiler uses 0.69% fewer user-space instructions.
+- **Lower peak memory in parallel builds.** Larger initial buffers avoid keeping several copies of each worker’s code and relocation tables until the merge.
+- **Less work in release optimization.** The compiler reuses control-flow reachability and skips folding after a round that only removes dead code.
+- **Faster control-flow analysis**: A single-threaded release build of the compiler uses 0.44% fewer user-space instructions. The generated binary is identical.
+- **Less work in release builds**: Load forwarding reads cached addresses in place and updates its table in one pass per store. A single-thread release build of `src/driver` executes 0.86% fewer user-space instructions and produces the same binary.
+- **Faster release builds**: The compiler spends less time identifying live IR values and resolving operands after loop unrolling.
+- **Less work to reserve IR storage**: the compiler uses fewer instructions and less peak memory when building itself in release mode.
+- **Faster compile-time loops.** `#run` resolves instruction inputs once per procedure instead of following replacements at each iteration.
+- **Faster reachability analysis**: The compiler skips expression visits that cannot add code or data to the output.
+- **Parallel source locations.** File workers build line tables during parsing so code generation can use them immediately.
+- **Faster expression checking**: checking the compiler sources on one thread uses 2.2% fewer user-mode instructions.
+- **Parallel dependency discovery.** Large builds now scan independent procedure bodies in parallel before checking them in symbol order.
+- **Faster release builds**: Stack slot promotion does less work on memory operands. A single-threaded release build of `src/driver` executes 1.26% fewer user-mode instructions and produces the same binary.
+- **Faster release inlining**: A single-threaded release build of `src/driver` executes 0.4% fewer compiler instructions and produces the same executable.
+- **Faster release builds.** The compiler skips arithmetic simplifications when neither operand permits a rewrite.
+- **Faster control-flow analysis**: Release builds execute fewer compiler instructions to order blocks, find loop headers, and compute dominators.
+- **Faster release builds.** The compiler skips dead code removal when every instruction survives.
+- **Faster local variable optimization.** Release builds now revisit only memory operations when replacing local storage with values.
+- **Faster release builds**: A single-threaded release build of the compiler uses 0.14% fewer user-mode instructions and produces the same binary.
+- **Faster image assembly.** The compiler reuses the code buffer when it can hold the complete image.
+- **Faster code generation startup**: On a 16-thread build of the compiler sources, the median time before the first IR procedure fell from 12.51 ms to 11.05 ms.
+- **Less memory for parallel code generation**: the compiler uses less memory when it merges worker results. It emits the same binary.
+- **Reduce release build work for load forwarding.** Reuse block summaries and skip empty forwarding entries.
+- **Faster stack slot promotion**: A single-threaded release build of the compiler uses 1.7% fewer CPU instructions and produces the same binary.
+- **Reduce release build time after inlining.** Skip redundant folding passes and resolve replaced values when an optimization reads them.
+- **Faster release builds**: After a folding scan makes no changes, a linear block merge that preserves all operands skips the next scan.
+- **Faster release builds**: Folding constant divisions and remainders uses fewer instructions during compilation.
+- **Reduce build work for loops.** The compiler revisits loop entries before it checks whether other blocks need new dominators.
+- **Reduce the cost of inlining.** Release builds scan each caller once per set of direct calls and copy shared code only when needed.
+- **Faster dead-code elimination**: A single-threaded release build of the compiler executes 0.14% fewer instructions.
+- **Use less memory during compilation.** Each IR value now needs 27 bytes instead of 31 in the value tables.
+- **Reuse known stack addresses.** Release builds now skip address resolution when escape analysis already knows the stack slot.
+- **Reduce work during constant folding.** Release builds now track the next instruction across a block and reset the cursor after insertions.
+- **Reduce work after inlining.** The compiler reuses the list of stack slots and skips a second escape analysis when no field can move to a register.
+- **Skip redundant checks after merging blocks.** Release builds now reuse the previous live instructions when a merge removes only a jump.
+- **Skip a repeated scan after branch conversion.** Release builds reuse the previous dead-code scan when folding leaves the inputs unchanged.
+- **Skip a scan after inlining.** The compiler no longer searches the caller for instructions that the split already removed.
+- **Inspect a build from Formula.** Set options when you create a workspace. Read diagnostics, declarations, inputs, modifications and output records from a build result. Each message now carries its own data. Use `.ok` to test the result of a check or compilation.
+- **Less work during IR compaction.** A 16-thread release build of the compiler uses about 35 million fewer user-mode instructions and produces identical output.
+- **Read build results on a darker background.** Formula Build highlights successful builds in green, measurements in cyan and addresses in magenta. Phase labels and values match the bars in the timeline.
+- **Default allocators on Linux and Windows.** Programs can use the heap and temporary arena without importing `std:os`. A `#context_default` declaration replaces only the selected allocator.
+- **Recognize build views by their icons.** Formula Build pairs toolbar actions and views with built-in symbols. Search results use the same symbols as their destination tabs.
+- **Explore generation time in Flame.** Zoom into a module or file and open a procedure from the flame graph. The width of each frame shows measured worker time.
+- **Smaller release builds.** The compiler limits inlining around procedures with several callers. Explicit `#force_inline` requests keep the previous limits.
+- **Compiler benchmark results**: The benchmarks page shows fresh throughput, phase timings, and thread scaling for a fixed compiler snapshot.
+- **Inspect gaps in the Threads timeline.** Select main thread work, check passes, image finalization and worker joins. The timeline distinguishes slots that finished a task from time with no observation.
+- **See when a slot has no worker.** The Threads timeline distinguishes time outside a worker's lifetime from time with no recorded activity.
+- **Inspect 15 check steps.** Formula Build and `formula measure --trace` show the same steps. Threads shows CPU time per slot and the helper that prepares declaration pages when it runs.
+- **Faster analysis**: The compiler reuses temporary storage between files and shares syntax matches between rules. The `or_*` and implicit enum suggestions need fewer checks.
+- **Fewer bounds checks in release builds.** A length comparison can now prove that several constant indices are safe.
+- **Exact length guards.** Release builds can omit checks for constant element indices in branches that establish an exact length.
+- **Error summaries follow explicit guards**: `formula explain … errors` follows a fresh call result returned unchanged after a check against the enum's zero member.
+- **Less work during release builds.** The compiler resolves fewer operand references during compaction. On the same compiler sources, this change cut user instructions by 0.46% with one thread and no cache.
+- **Faster runtime type root collection**: Release self-build uses about 0.3% fewer user-mode instructions with one thread and the build cache disabled.
+- **Faster search in Formula Build.** Broad queries use less CPU time to rank results. The search index stores each prepared name and its destination together.
+- **Faster import path resolution**: the compiler resolves output paths only for newly loaded modules and skips component normalization for plain paths.
+- **Faster checks for field shorthand**: The compiler checks more bodies with field shorthand in parallel.
+- **Fewer thread starts during compilation.** Large builds reuse workers when finding reachable procedures. Procedures with default arguments can now join the parallel walk.
+- **Faster source loading**: Large files start earlier when a build loads many source files in parallel.
+- **Faster static Linux release builds.** The ELF writer can reuse the compiled image instead of copying it into a new buffer.
+- **Parallel warning checks.** On large builds, the compiler now checks uses of private procedures while other workers run the built-in rules. Diagnostics keep their original order.
+- **Trace test dependencies per root.** `formula test --explain-reuse` separates the runner, startup procedures and test dispatch. It shows call paths beyond eight calls and identifies closed scalar operations in supported test bodies. It still runs every test.
+- **Fewer slice bounds checks.** Release builds remove slice bounds checks that an existing guard proves, including the fixed-width reads of the ELF header parser.
+- **Error explanations**: `formula explain … errors` follows unmodified local status values through branches and recognizes cleanup that leaves the status unchanged. It includes implicit success after a loop exit and preserves the failures found when coverage is incomplete.
+- **Arena lifetime warnings follow helper returns.** A2012 traces views returned by direct calls, including whole-file reads, back to their arena. It also follows allocator and view copies stored in local record fields.
+- **Faster test compilation.** The test harness reuses syntax for files that match byte for byte. It still checks and runs each test.
+- **Fewer bounds checks in release builds**: the compiler removes a check against a constant limit when every possible index or slice endpoint fits. This removes six checks across the ELF, PE and JSON standard library modules.
+- **Lower memory use in parallel tests.** `formula test` shares parsed syntax across workers and releases compiler memory before it runs each test executable.
+- **Declare error enums explicitly.** Use `@(error)` on an enum with a named zero for success. Handle or explicitly discard error results. Error queries infer possible failures for these enums.
+- **Capture compiler output without redirecting the process.** Subscribe to trace events for artifacts, optimization explanations, lookups, upgrades and command failures. Pass an array of packs to `driver.run`.
+- **Faster nonblocking checks**: For a closed executable with known callees, the compiler checks the call paths from nonblocking procedures without walking unrelated bodies.
+- **Faster arithmetic with constant `u32` operands on AMD64**: The compiler encodes all 32-bit constants directly in arithmetic instructions and can add an offset to a separate register in one instruction.
+- **Faster library object builds.** The compiler reuses declaration information when it schedules small procedures and selects public symbols.
+- **Faster counted loops under register pressure**: release builds can shorten the live ranges of loop variables when a large loop is known to run.
+- **Faster scans in release builds.** A loop that stops at a delimiter or a bound can retest the bound once at the exit instead of saving a boolean on each iteration.
+- **Read inspection reports in the terminal.** `diff` explains changes in behavior. `impact` names the callers to review. `explain` shows how a call can block or return an error. `migrate` explains the proposed edits before you apply them. Pipes and colorless terminals keep the plain output.
+
+### Removed
+
+- **Use type descriptors in static loops.** Replace `#fields(T)` with `type_info(T).fields` and `#variants(T)` with `type_info(T).variants`. Run `formula migrate --apply src` to update source files.
+- **Inferred array literals now use `T.[...]` only.** Replace `[?]int{1, 2}` with `int.[1, 2]`. Run `formula migrate <root>` to preview edits.
+
+### Fixed
+
+- **Tar archive validation.** The reader rejects unsupported sparse entries, malformed numbers and local extensions without a following member. Use `Tar_Reader.end_blocks` to check for both trailer blocks.
+- **Deflate and zlib decoding**: Deflate rejects incomplete Huffman tables outside the single-symbol and empty-distance exceptions. Both whole-stream zlib decoders enforce the declared window and reject trailing bytes.
+- **Git reference filters and symbolic targets.** Git v2 accepts partial prefixes such as `refs/tags/v1.`. It rejects symbolic cycles and conflicting object identifiers even when a branch links to another branch.
+- **Read the GitHub version 2 advertisement.** The Git client accepts the upload-pack service line and flush before the version line.
+- **Faster Vulkan frame readback.** Offscreen images, Wayland windows and scaled windows now use CPU-cached memory when the device provides it.
+- **Sharper Wayland windows.** Formula requests a title bar from the compositor and draws text at the display scale. Fixed-size windows keep their proportions.
+- **Keep keyboard and pointer input consistent.** Hidden controls lose focus. Clicks select the tab at its drawn edge. Windows shortcuts no longer insert text.
+- **Check the full CPU level.** `--cpu native` and `formulatool fuzz` now check the same processor features and register state as `std:simd.host_isa()`.
+- **X11 connections**: applications now read display settings and authentication cookies beyond the first 32 KiB of the environment and the Xauthority file.
+- **Keep compile-time data addresses valid on wasm64p32.** A pointer cast in `#run` no longer truncates the address of embedded data.
+- **Constant arrays use their declared keys.** Local lookup tables now accept values larger than the array length. Enum keys and ranges select the correct elements.
+- **Keep a space before a procedure body after `-> !`.** `formula fmt` now writes `-> ! {` for a procedure that never returns.
+- **Reject keys in bit set and SIMD vector literals.** Formula now reports `E4190` during type checking instead of stopping with an internal error during code generation.
+- **Keep optional analysis off during generated builds.** With `--no-analyzers`, the test harness and native compile-time calls now use the same mode as the initial build.
+- **Load large source files in parallel.** The compiler now splits a large file across threads even when it also loads small implicit dependencies.
+- **Keep large source files on multiple threads.** The lexer no longer falls back to one thread when a large chunk exceeds its estimated token storage.
+- **Keep signatures independent of earlier body checks.** In large workspaces, a new procedure type no longer inherits flags from a temporary type.
+- **Embed a large resource only once.** Repeated uses of the same `#load` no longer add copies to the executable, even after inlining.
+- **Keep string literals intact when a compiler worker runs out of code space.** A pending branch patch sometimes overwrote the next allocation before the compiler retried the procedure.
+- **Report invalid scalar operands during type checking.** A multiplication such as `2 * text` in a numeric loop bound now reports a type error at the expression.
+- **Invalid conversions to 128-bit integers**: The compiler reports a type error when a conversion takes an array or another unsupported value.
+- **Calls to typed procedure constants**: Calls use the parameter names and default values of the declared type, even when the implementation uses different names or defaults.
+- **Workspace global addresses.** `compiler.global_place` returns `-1` for globals absent from the output. Module writers no longer request imports for discarded globals.
+- **Resize Formula Build on Windows.** Drag a window edge or maximize the window. Text and controls render at the current monitor's pixel density, including after a move between displays.
+- **Run built-in checks in parallel in workspaces.** Workspaces now use the same analysis setting as the command that created them. Diagnostics stay in file order.
+- **Workspace contracts.** Workspaces driven by `workspace_begin` and `message_next` now check procedure contracts after the last body replacement, just like direct builds.
+- **Smaller code for `or_return`**: failure paths reuse the zeroed return buffer for named results that stay at their initial value.
+- **Windows futex wakeups**: Build View can wake its worker from the nonblocking render callback without taking a futex lock.
+- **Restricted source inspection.** `explain`, `diff`, and `impact` report assertions that need project execution as unverified. A false assertion still fails the check. Relative and absolute roots identify the same source module.
+- **Effects of omitted arguments**: The compiler checks the effect contracts of calls in default arguments when the caller omits them. The blocking query also reports these calls.
+- **Larger Formula Build icons.** Toolbar, tab and search icons now scale with the text when you change the zoom or move between monitors.
+- **Correct test reuse evidence.** The report follows checked call targets and omitted defaults, including defaults in imports. It distinguishes listed tests from executed tests and bounds the detail per image.
+- **Checked inspection references**: `formula diff` and `formula impact` distinguish resolved local calls, omitted defaults and expansions. Diff also preserves file-private identities and reports declaration and binding changes as JSON events.
+- **Trace omitted arguments.** `formula explain` now shows both the call that selects a default and the blocking call in that default. A known blocking path no longer implies complete coverage.
+- **Callback effect checks**: Follow a known callback through local copies and closure adapters. Reject unresolved contextless callbacks that bypass the nonblocking scope check.
+- **Consistent editor queries.** Hover, definition and completion use unsaved imports, and pending hover and definition replies expire when open documents change.
+- **Effect checks through procedure conversions.** Conversions to contextual callback types preserve a static closure adapter or report an error. A nonblocking caller can no longer reach a contextless procedure through a conversion that loses its effect checks.
+- **Arena lifetime warnings**: A2012 follows file views through early failure returns and checks their use in SHA-256. It skips fixed array length operands and reads with a known empty path, and flags length reads through released slice headers.
+- **Error summaries follow control flow.** Reports account for unmatched enum values, loop exits and deferred writes. Use `diff --errors module.name` to see the summary for each source root.
+- **Callback effect checks**: Check calls through fields opened by `using` and preserve known callback targets through nil comparisons, grouped copies and value captures. Linux Build View and the page allocator can run inside nonblocking scopes.
+- **Keep effects visible through indirect operations.** The checker tracks omitted arguments on fields imported with `using`, treats boxed callback storage as shared and rejects page allocation under `#no_alloc`.
+- **Attribute nested expansions to their callers.** Diff keeps separate expansion sites and reports ambiguous binding changes as removals and additions. JSON includes public visibility and the fingerprints that explain declaration changes.
+- **Bound test reuse reports.** Charge callback proof to the report's work limits and cap detail buffers while writing. Keep the listed and executed test counts when details are omitted.
+- **Procedure conversion checks**: The compiler rejects changes to the implicit context of nested callbacks and reports incompatible forwarded results during type checking. Explicit casts that build a static closure adapter retain the callback's allocation proof.
+- **Arena reset warnings**: A2012 follows named file arguments, success guards, fixed-size array literals and constant slice bounds. It skips unreachable uses and reports a shared stale view once per returned record.
+- **Contextless sort callbacks.** `std:sort` accepts Formula and contextless callbacks for sorting, searching and partitioning.
+- **Error summaries use stored enum values and reachable exits.** `formula explain` now recognizes enum aliases created by truncation, skips returns after a terminating statement, and distinguishes exit cleanup from cleanup that runs before a bare return. `formula diff --errors` includes incomplete error summaries in its overall coverage.
+- **Focus test dependency reports.** Set `FORMULA_TEST_FILTER` to focus `--explain-reuse` on matching test names when the detail limit hides a row. The report keeps the full table count and the actual runner count.
+- **LPF buffer updates**: diagnostics refresh when an imported buffer changes or closes, and saves refresh cached disk sources. Files opened through symbolic links resolve imports from their editor paths. References to open sibling files use their buffer locations, and queued semantic replies are discarded when they become stale.
+- **Diff reports attributes and contracts separately.** When both change on one declaration, `formula diff` reports both. A contract-only change produces no attribute change.
+- **Reject named pipes as source files on Linux.** The compiler and editor report a read error without waiting for a writer.
+- **Linked modules and blocking hover**: Opening a symlink outside a collection keeps the linked file's module declarations and resolves relative imports from the editor path. Calls without default arguments leave more of the hover budget for finding blocking paths.
+- **Constant `or_return` failures**: Error summaries omit later returns when a literal status or a direct constant-returning call always fails.
+- **More precise error summaries.** Explain and diff omit unreachable exits after `or_return` when a direct call cannot return success. This includes calls with parameters and procedures that forward results.
+- **Page allocation contracts.** On Linux and Windows, `#no_alloc` rejects allocating, reserving, and committing pages through the standard library. Freeing pages with `os.memory_free` remains allowed.
+- **Empty arena slices**: A2012 no longer reports a storage read after reset when both slice bounds read the same local value.
+- **Build View comparisons**: Compare can track distinct generic instances that take different procedures with the same signature.
+- **Include real imports in cache keys regardless of their names.** Rebuild after an edit to a file whose name starts with an angle bracket. Test verification now reports unreadable entries.
+- **AMD64 preserves floating-point values where branches meet.** In some programs, an integer overwrote a floating-point value before the program read it. This made some buttons in Tower collapse to zero width.
+- **Declared workspace inputs on Windows.** Workspaces can use the default Windows allocators without declaring the built-in standard library's export lists.
+- **Read analyzer options and catalogs through the compiler trace.** The terminal styles option errors and catalog entries. With `--format json`, each error or entry is one JSON object. Embedded callers can capture these events without redirecting process streams.
+- **Keep terminal styling out of data streams.** JSON pipes contain no color codes. The progress display respects `--color never`. Download progress uses one unit for both byte counts.
+- **Output write failures**: Formula returns exit status 1 if it cannot write all of an artifact, catalog or JSON output from a successful command.
+- **Keep analyzer build failures in the selected output format.** In JSON mode, read the child compiler diagnostic in the `cause` field of `command_error`.
+- **Move Formula Build from the title bar.** On Windows, drag the logo, project path, build status or any free space between controls. Narrow windows keep a clear drag area.
+- **Nested generic procedures**: A specialization can call procedures visible at the literal's declaration, including when an expected callback type selects the specialization.
+- **Correct branch results in release builds**: The compiler checks the current control flow before it removes a repeated branch. A redirect can no longer make it skip a branch on a new path.
+- **Reproducible type descriptors.** Generic constraints no longer add the last trial type to the executable's reflection table.
+- **Windows bootstrap**: The seed compiler evaluates type comparisons in compile-time branches, so the bootstrap compiler sorts rebases before writing Windows executables.
+
 ## [0.21.0] - 2026-12-14
 
 ### Added
@@ -1143,6 +1507,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - **A system call in the release mode**: a value that lives across `intrinsics.syscall` no longer stays in a register that the arguments of the call overwrite, so code that makes two system calls gives the right result.
 - **Repeated live recompiles on one workspace and worker start-epoch synchronization**: `workspace_begin`, `workspace_compile`, and `workspace_check` now reclaim the previous compile's arenas (`w->arena`, `source`, `rodata`, `data`) instead of exhausting the 64 GiB workspace arena after ~11 live recompiles, and worker threads initialize their seen epoch from the current batch epoch when started lazily.
 
+[0.22.0]: https://github.com/sachahjkl/formula/releases/tag/v0.22.0
 [0.21.0]: https://github.com/sachahjkl/formula/releases/tag/v0.21.0
 [0.20.0]: https://github.com/sachahjkl/formula/releases/tag/v0.20.0
 [0.19.3]: https://github.com/sachahjkl/formula/releases/tag/v0.19.3

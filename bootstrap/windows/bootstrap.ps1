@@ -142,7 +142,7 @@ if ($Test) {
         $posCount += 1
     }
 
-    foreach ($name in @("seed_load", "seed_constants", "seed_slice_borrow", "seed_or_forms", "seed_generic_bindings")) {
+    foreach ($name in @("seed_load", "seed_constants", "seed_slice_borrow", "seed_or_forms", "seed_generic_bindings", "seed_windows_imports")) {
         $bin = Join-Path $VerifyOut "$name.exe"
         $prevEap = $ErrorActionPreference
         $ErrorActionPreference = "Continue"

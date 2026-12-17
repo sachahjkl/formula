@@ -165,6 +165,13 @@ if [ "$RUN_TESTS" -eq 1 ]; then
 		pos_count=$((pos_count + 1))
 	done
 
+	"$SEED_OUT/seed" --target windows build "$BOOT_DIR/tests/seed_windows_imports" -o "$VERIFY_OUT/seed_windows_imports.exe" > "$VERIFY_OUT/seed_windows_imports.log" 2>&1 || {
+		echo "bootstrap: FAIL: seed failed to build seed_windows_imports:" >&2
+		cat "$VERIFY_OUT/seed_windows_imports.log" >&2
+		exit 1
+	}
+	pos_count=$((pos_count + 1))
+
 	# Negative seed tests: output is captured and only shown if seed unexpectedly succeeds
 	for case_dir in "$BOOT_DIR"/tests/seed_constants_refused/*/; do
 		case_name=$(basename "$case_dir")
