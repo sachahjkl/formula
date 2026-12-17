@@ -649,6 +649,19 @@ The Windows JavaScript image measured 14,512 KiB.
 The native Windows build produced the Wren application, browser tests and end-to-end tests with text, accessibility, `WREN_SHIPPED_CODE` and Agility enabled.
 The application returned status zero for `--version`.
 
+### Native Windows suites and idle frames
+
+Wren passed 363 of 363 tests and Plume passed 154 of 154 on the Windows 11 VM.
+Tower passed 915 of 933 on its first run without WebP. Early clipboard reads and geometry differences need further investigation.
+The runs also reported fixture warnings.
+
+SSH session 0 did not allow swapchain creation. In the VM's graphical session, Wren used a hidden window.
+The `chrome_` filter passed 20 tests, `urlbar` passed two and `nav_trust` passed one.
+The separate `address_bar` run first passed five of six tests: four cursor blinks produced six frames.
+Trame `b128c5c28` and `1b99bfa6` skip worker notifications when `themes_file_poll` finds the same file timestamp.
+The native `address_bar` repeat passed all six tests.
+On Linux, both Trame revisions passed 118 `prefs_page` tests, 28 `post` tests, debug and release effect checks and repository hygiene checks.
+
 ### Third-cycle measurement on workhorse
 
 The 43 test steps passed at `ed86b619`. This includes 912 test files, nine language files and 199 Modus modules
