@@ -898,3 +898,78 @@ For each column, remove its three lowest ratios to calculate the trimmed geometr
 | Wins | 11 | 12 | 11 | 11 |
 | Trimmed geometric mean | 1.03255 | 1.02683 | 1.03920 | 1.04434 |
 | Over 5% behind | 12 | 12 | 13 | 14 |
+
+## Integrated cycles at 61d0d2d8
+
+Use the same protocol and the same four Clang binaries as for f96d2fb0.
+All 1,600 outputs matched. Concurrent experiments make this a screening run.
+The raw log `gstage5-cycles.txt` has SHA-256 `54756cfe3e4c20483eb4a49014baac5f0ebc2544b003ff45844d115bf7967614`.
+The diagnostic fix at cb7a8465 leaves all 32 executables identical.
+
+| Program | 18 -O2 | 18 -O3 | 21 -O2 | 21 -O3 |
+|---|---:|---:|---:|---:|
+| aosoa_particles | 1.01598 | 0.65074 | 1.01672 | 0.64417 |
+| bfs | 0.97284 | 0.96715 | 0.98155 | 0.97283 |
+| bigint_mul | 0.93813 | 0.93912 | 0.92966 | 0.93243 |
+| bitfield_packet | 1.06270 | 1.06350 | 1.06052 | 1.06335 |
+| bitpack | 0.98539 | 0.98955 | 1.00295 | 1.00248 |
+| cfg_dfa | 0.99142 | 0.99132 | 0.98339 | 0.98680 |
+| chacha20 | 1.10521 | 1.11072 | 1.11046 | 1.11325 |
+| ecs_soa | 1.08496 | 1.08432 | 1.07509 | 1.08008 |
+| expr_vm | 0.89982 | 0.89924 | 0.93621 | 0.92993 |
+| fannkuch | 0.94481 | 0.95245 | 0.96372 | 0.97018 |
+| graph_dijkstra | 0.91687 | 0.92245 | 0.92216 | 0.92805 |
+| hash | 1.03254 | 1.05140 | 1.02178 | 1.05993 |
+| interp | 1.02980 | 1.02881 | 1.03565 | 1.03402 |
+| json_scan | 0.94651 | 0.93917 | 0.93795 | 0.93335 |
+| knucleotide | 0.99517 | 1.00064 | 1.06046 | 1.04605 |
+| lz | 1.08866 | 1.09811 | 1.09234 | 1.09262 |
+| mandelbrot | 1.01492 | 1.01867 | 1.01967 | 1.01969 |
+| matmul | 0.98642 | 0.98593 | 0.98702 | 0.98576 |
+| nbody | 1.01978 | 1.01300 | 1.01758 | 1.44676 |
+| nqueens | 0.88783 | 0.88898 | 0.86141 | 0.86248 |
+| ray_bvh | 1.04865 | 1.05624 | 1.04486 | 1.05102 |
+| regpressure | 1.06196 | 1.06385 | 1.05433 | 1.05111 |
+| rel_tree_walk | 0.69097 | 0.68270 | 0.70489 | 0.70212 |
+| sha256 | 1.10488 | 1.05734 | 1.15120 | 1.12365 |
+| simd_scan | 0.35025 | 0.35277 | 0.34933 | 0.35099 |
+| slice_simd_saxpy | 1.00032 | 1.00005 | 0.99776 | 0.99741 |
+| sort | 1.02338 | 1.02715 | 1.01889 | 1.02684 |
+| spectral | 1.01018 | 1.00967 | 1.00790 | 1.01151 |
+| sroa_alias | 1.08966 | 1.08871 | 1.09081 | 1.09219 |
+| threaded_vm | 0.88106 | 0.88294 | 0.88194 | 0.88163 |
+| trees | 0.68449 | 0.69320 | 0.65772 | 0.69046 |
+| words | 1.06781 | 1.07015 | 1.07045 | 1.07226 |
+| Geometric mean | 0.94976 | 0.93717 | 0.95267 | 0.95168 |
+| Wins | 15 | 15 | 14 | 15 |
+| Trimmed geometric mean | 1.00513 | 0.99233 | 1.00931 | 1.00944 |
+| Over 5% behind | 8 | 10 | 9 | 11 |
+
+Replacing each loss with a tie gives a primary mean of 0.92540.
+Reaching 0.90 requires gains beyond closing those gaps.
+
+Sum the sizes of text symbols with `nm -S` to exclude page padding.
+The other 18 files match f96d2fb0 byte for byte. The SSA pass at 031f9ab8 changed no benchmark binary.
+
+| Program | f96d2fb0 | c5943db3 | 04462dda | 5125bffd | 61d0d2d8 |
+|---|---:|---:|---:|---:|---:|
+| bigint_mul | 7824 | 7753 | 7753 | 7753 | 7753 |
+| bitpack | 7869 | 7869 | 7869 | 7720 | 7720 |
+| ecs_soa | 8523 | 8280 | 8280 | 8280 | 8280 |
+| graph_dijkstra | 8304 | 8304 | 8233 | 8233 | 8233 |
+| hash | 5629 | 5629 | 5603 | 5603 | 5603 |
+| json_scan | 11162 | 11162 | 11146 | 11146 | 11146 |
+| mandelbrot | 5260 | 5206 | 5206 | 5206 | 5206 |
+| matmul | 6496 | 6482 | 6482 | 6482 | 6482 |
+| nbody | 8417 | 8240 | 8208 | 8208 | 8208 |
+| ray_bvh | 8571 | 8426 | 8426 | 8426 | 8312 |
+| rel_tree_walk | 6888 | 6839 | 6839 | 6839 | 6839 |
+| slice_simd_saxpy | 10705 | 10705 | 10705 | 10705 | 10705 |
+| spectral | 9092 | 9048 | 9016 | 9016 | 9016 |
+| words | 7165 | 7165 | 7165 | 7024 | 7024 |
+
+All 43 Linux steps passed. The release bootstrap matched the independently built compiler.
+Fuzz seeds 129700 through 131699 exposed one failure, seed 131549.
+The checker accepted an invalid constant slice and passed an untyped call to lowering.
+Both f96d2fb0 and 61d0d2d8 failed at one and 16 threads.
+At cb7a8465 the original and reduced inputs report E7082 in both modes at both thread counts.
