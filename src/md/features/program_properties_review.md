@@ -501,7 +501,15 @@ The message pump returned before the worker released the clipboard. The test the
 At `9ad8e20b`, 19 clipboard tests, six paste tests and two window station tests passed under Wine.
 The eleven applications above produced Windows objects with the updated Trame revisions.
 The E4193 and E5087 migration checks proposed no changes on that target.
-Native Windows execution remains unverified.
+
+On Windows 11 build 10.0.26300.9457, the first native run stopped before contention in SSH session 0.
+With a null station name, `CreateWindowStationW` returned null and `GetLastError` returned 5 (`ERROR_ACCESS_DENIED`).
+Trame `087fcf53` and `25713f62` changed only the tests and their intent.
+The test now creates `TrameClipboard-<pid>-contention` with `CWF_CREATE_ONLY`, a private desktop and a hidden window.
+Both revisions passed both station tests on native Windows and under Wine.
+The isolated native contention test also passed on each revision.
+The window thread could not open the clipboard while the worker held it. The message pump returned before release.
+The test then read back `queued` and `<b>queued</b>`.
 
 The shared build failed to overwrite `build/formula` with `IO_Error`.
 The repeat used an isolated Git archive of Formula `932c1f8d` and a copy of the compiler with the same SHA-256 digest as `aa270fa8`.
