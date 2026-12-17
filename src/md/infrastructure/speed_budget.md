@@ -33,6 +33,59 @@ On 2026-12-16, 231,860 lines took 229 ms at the median. Only 57 of 80 builds met
 The last 24 took 234.8 ms at the median. This is a historical result, not a budget for extra work.
 Keep the Modus code quality goal: at most 1.5 times LLVM's execution time on the comparison workloads.
 
+## Property integration at 1e31835c
+
+Compare the Linux amd64 release compilers at `749b764b` and `1e31835c` on workhorse.
+The reference predates the filesystem attributes. Use its source and library for the common input.
+Use each compiler's own library for its self-build. Disable the compilation cache.
+The Linux release image has SHA-256 `369e37ffe4fc54b03ea081a9ff714ea5de51d501c4981f65056244fdff9a5902`.
+The native Windows release fixed point has SHA-256 `904504edd147b7b96186090f06efbb4f09142f7564423e6b342b6efe30f77193`.
+
+### Instructions on identical inputs
+
+Pin one thread to CPU 4. Count user instructions with `perf stat`.
+Build the 1,000,308-line single file with `--emit obj` to include all 230,769 procedures.
+The following counts are millions of instructions from a single pair per row. They do not measure elapsed time.
+
+| Input | Mode | Reference | Candidate | Change |
+|---|---|---:|---:|---:|
+| Compiler | debug | 6159.15 | 6145.01 | -0.23% |
+| Compiler | release | 10289.44 | 10279.60 | -0.10% |
+| Single file | debug | 10626.86 | 10502.63 | -1.17% |
+| Single file | release | 11814.67 | 11690.89 | -1.05% |
+
+Both single-file objects and the debug compiler matched byte for byte.
+The release compiler differed. It rebuilt the original release fixed point on the next pass.
+All 32 release benchmark binaries matched the reference. All 32 outputs matched C.
+
+The single-file profile attributed 5.54% of sampled cycles to `register_allocate`.
+Most procedures need no floating-point register mask. Skip both mask walks when no interval uses this register class.
+Combining the two walks removed 116.31 million instructions in the isolated release comparison.
+
+For A2012, alternate four pairs of checks with and without `-Warena-use-after-reset`.
+The reference medians were 2244.47 million instructions disabled and 2272.82 million enabled.
+The candidate medians were 2241.63 and 2255.04 million respectively.
+The incremental cost fell from 28.35 to 13.41 million instructions. The total enabled cost fell by 0.78%.
+All 31 JSON diagnostics from the reference arena fixture matched, including their locations.
+
+### Rejected instruction selection at 7e79a805
+
+Two amd64 folds removed instructions. One compared a byte directly in memory. The other reused a dead register for a rotation.
+All 32 results matched C. Only the BFS and ChaCha20 binaries changed.
+An initial five pairs showed no cycle reduction. Repeat on CPU 15 with 13 stack offsets, from 0 to 192 bytes in steps of 16.
+Use the benchmark tool's empty environment and disabled address randomization. Reverse program order on alternate rounds.
+The table gives median user instructions and cycles in millions. Compare with `749b764b`.
+
+| Program | Instructions before | Instructions after | Cycles before | Cycles after | C cycles | Faster pairs |
+|---|---:|---:|---:|---:|---:|---:|
+| BFS | 1356.23 | 1310.09 | 1223.75 | 1233.96 | 1018.48 | 5/13 |
+| ChaCha20 | 1808.81 | 1735.41 | 666.03 | 669.58 | 547.42 | 3/13 |
+| JSON scan | 566.20 | 566.20 | 195.75 | 194.79 | 157.27 | 9/13 |
+
+The unchanged JSON binary illustrates the variation in cycles alone.
+Neither fold demonstrated a cycle saving. Keep the semantic tests and remove both folds.
+An independent attempt to share the JSON delimiter mask caused a spill and raised the instruction count by 0.22%.
+
 ## Property integration at 242958bb
 
 Compare `fe90b2c2` and `242958bb` on workhorse. Use the same candidate sources and library, with `--cache never`.
