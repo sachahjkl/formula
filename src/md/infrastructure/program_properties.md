@@ -427,6 +427,8 @@ Follow each arm of a checked `if`, including the implicit fallthrough and the li
 Refine simple local boolean conditions and recognized allocation statuses on each arm. Skip an arm whose condition is known false.
 Region and origin identities are immutable. Each arm keeps its own release sites and status proof so a reset or assertion cannot affect a sibling.
 All branches share one counter for region and origin keys. Independent counters can make unrelated allocations match at a join.
+Only a release statement in the current body can end a region. Scan blocks, conditional arms and deferred statements before copying facts.
+Use the same resolved operation as the full walk. If the scan reaches its depth limit, run the full walk.
 At the join, exclude paths that return. Keep a view only if all remaining paths agree on its origin. Keep each projection and length fact only if it agrees.
 Keep an ended region only if every remaining path ended it. If release sites differ, cite one example and say that all paths to the use release the storage.
 Keep the common live prefix of each arena. If the suffixes differ, start a new abstract suffix for subsequent allocations.
