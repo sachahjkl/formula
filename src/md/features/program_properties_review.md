@@ -499,7 +499,13 @@ The test uses a hidden Win32 window on a private window station.
 While the worker held the clipboard, `OpenClipboard` failed on the window thread.
 The message pump returned before the worker released the clipboard. The test then verified the published text and HTML.
 At `9ad8e20b`, 19 clipboard tests, six paste tests and two window station tests passed under Wine.
+The eleven applications above produced Windows objects with the updated Trame revisions.
+The E4193 and E5087 migration checks proposed no changes on that target.
 Native Windows execution remains unverified.
+
+The shared build failed to overwrite `build/formula` with `IO_Error`.
+The repeat used an isolated Git archive of Formula `932c1f8d` and a copy of the compiler with the same SHA-256 digest as `aa270fa8`.
+With Trame `9ad8e20b`, all 200 Modus modules, including the desktop demo, compiled in debug and release in 15.4 seconds.
 
 ### Third-cycle measurement on workhorse
 
