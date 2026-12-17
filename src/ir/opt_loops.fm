@@ -1395,12 +1395,13 @@ opt_bounds_eliminate :: proc(function: ^Ir_Function, cfg: ^Ir_Cfg) -> bool #no_b
 }
 
 // ============================================================================
-// 9d. Scalar Inner Loop Unrolling (Full, Divisible 2x/4x/8x, Runtime 2x/4x)
+// 9d. Inner Loop Unrolling (Full, Divisible 2x/4x, Runtime 2x/4x)
 // ============================================================================
 
 UNROLL_MAX_PHIS :: 24
 UNROLL_MAX_BODY :: 72
 LOOP_ROTATION_MAX_ATTEMPTS :: 2
+UNROLL_EXTENDED_MAX_ATTEMPTS :: 2
 UNROLL_FULL_MAX_TRIPS :: u64(16)
 UNROLL_FULL_MAX_OPS :: u64(96)
 UNROLL_DIV_MAX_PHIS :: u32(5)
@@ -1456,6 +1457,7 @@ opt_unroll_clone_body :: proc(
 		nv    := ir_value_new(function, op, kind, dst_blk)
 		function.flags[nv]     = function.flags[old_v]
 		function.constants[nv] = function.constants[old_v]
+		if function.source_places != nil do function.source_places[nv] = function.source_places[old_v]
 		info := ir_op_info(op)
 		if info.field_a == .Value && Value_Id(function.operand_a[old_v]) != NO_VALUE {
 			oa := ir_operand(function, Value_Id(function.operand_a[old_v]))
@@ -1495,9 +1497,30 @@ opt_unroll_clone_body :: proc(
 	}
 }
 
-// Check the resolved operands and reserve copies before changing any instruction.
+// Fold only indices exposed by cloning a vector access, after operands are resolved.
+opt_fold_cloned_vector_indices :: proc(function: ^Ir_Function, first_clone: u32) #no_bounds_check {
+	for value in first_clone..<function.value_count {
+		op := function.ops[value]
+		if op != .Vector_Load && op != .Vector_Store do continue
+		index := Value_Id(function.operand_c[value])
+		if !ir_is_constant(function, index) || function.types[index] != .Integer_64 do continue
+
+		// Check both inputs before scaling and adding so the displacement does not wrap.
+		offset       := function.constants[index]
+		displacement := function.constants[value]
+		if offset < -IR_MAX_DISP || offset > IR_MAX_DISP || displacement < -IR_MAX_DISP || displacement > IR_MAX_DISP do continue
+		scale        := (function.flags[value] >> ADDRESS_SCALE_SHIFT) & ADDRESS_SCALE_MASK
+		displacement += offset << scale
+		if displacement < -IR_MAX_DISP || displacement > IR_MAX_DISP do continue
+		function.constants[value] = displacement
+		function.operand_c[value] = u32(NO_VALUE)
+		function.flags[value]    &= ~(ADDRESS_SCALE_MASK << ADDRESS_SCALE_SHIFT)
+	}
+}
+
+// Check the resolved operands before removing the comparison. Rotation also needs copies of exit lists.
 @(private = "file")
-opt_rotation_reserve_exit_lists :: proc(function: ^Ir_Function, header, body: Block_Id, compare: Value_Id) -> bool #no_bounds_check {
+opt_loop_check_compare_uses :: proc(function: ^Ir_Function, header, body: Block_Id, compare, branch: Value_Id, reserve_exit_lists: bool) -> bool #no_bounds_check {
 	storage: [IR_MAX_OPERANDS]Value_Id = ---
 	operands := ir_operand_buffer(function, &storage)
 	defer ir_operand_buffer_end(function)
@@ -1505,18 +1528,18 @@ opt_rotation_reserve_exit_lists :: proc(function: ^Ir_Function, header, body: Bl
 
 	for block_index in u32(0)..<function.block_count {
 		block := Block_Id(block_index)
-		if block == header do continue
-		list := &function.block_instructions[block]
+		list  := &function.block_instructions[block]
 
 		for instruction_index in u32(0)..<list.count {
 			instruction := list.items[instruction_index]
-			count       := ir_value_operands(function, instruction, operands)
+			if instruction == branch do continue
+			count := ir_value_operands(function, instruction, operands)
 			copies_exit_list := false
 
 			for index in u32(0)..<count {
 				operand := operands[index]
 				if operand == compare do return false
-				if block != body && u32(operand) < function.value_count &&
+				if reserve_exit_lists && block != header && block != body && u32(operand) < function.value_count &&
 				function.blocks[operand] == header && function.ops[operand] == .Phi {
 					copies_exit_list = true
 				}
@@ -1543,11 +1566,7 @@ opt_counted_loop_rotate :: proc(
 	exit_predecessors := &function.block_predecessors[exit]
 	if function.blocks[compare] != header || exit_predecessors.count != 1 || exit_predecessors.items[0] != header do return false
 
-	for value in back_values {
-		if value == compare do return false
-	}
-
-	if !opt_rotation_reserve_exit_lists(function, header, body, compare) do return false
+	if !opt_loop_check_compare_uses(function, header, body, compare, header_branch, reserve_exit_lists = true) do return false
 
 	// Rewrite exit uses without changing the operands of the next iteration.
 	for block_index in u32(0)..<function.block_count {
@@ -1627,6 +1646,7 @@ opt_loops_unroll :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
 	if orig_blocks < 3 do return false
 	changed := false
 	rotation_attempts := 0
+	extended_attempts := 0
 
 	// Structural 2-block innermost counted loop scan (zero CFG computation required!).
 	for header_i in u32(1)..<orig_blocks {
@@ -1702,30 +1722,38 @@ opt_loops_unroll :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
 		iv_start := orig_init_vals[iv_phi_slot]
 		if u32(iv_start) < function.value_count && (function.blocks[iv_start] == header || function.blocks[iv_start] == body) do continue
 		iv_nb, iv_step := bce_peel_add_const(function, orig_back_vals[iv_phi_slot])
-		if iv_nb != iv || iv_step != 1 do continue
+		if iv_nb != iv || iv_step <= 0 do continue
 		is_const_trip := ir_is_constant(function, iv_start) && ir_is_constant(function, limit)
-		can_rotate    := rotation_attempts < LOOP_ROTATION_MAX_ATTEMPTS && is_const_trip && phi_count > UNROLL_DIV_MAX_PHIS
+		if iv_step != 1 && !is_const_trip do continue
+		can_rotate := iv_step == 1 && rotation_attempts < LOOP_ROTATION_MAX_ATTEMPTS && is_const_trip && phi_count > UNROLL_DIV_MAX_PHIS
 
-		// Snapshot and validate body instructions (no calls, branches, vector ops, or bulk ops).
+		// Vector operations qualify only for bounded full unrolling.
 		orig_body: [UNROLL_MAX_BODY]Value_Id
 		orig_body_count := u32(0)
 		body_ok         := true
+		has_vector      := false
 		blist := &function.block_instructions[body]
 
 		for k in u32(0)..<blist.count {
 			v  := blist.items[k]
 			op := function.ops[v]
 			if op == .Nop || v == bterm do continue
-			if orig_body_count == UNROLL_MAX_BODY && !can_rotate {
+			if orig_body_count >= UNROLL_MAX_BODY && (!can_rotate || has_vector) {
 				body_ok = false
 				break
 			}
 			if ir_op_is_call(op) || ir_is_terminator(op) || op == .Phi || op == .Slot ||
-			op == .Vector_Load || op == .Vector_Store || op == .Vector_Value || op == .Vector_Broadcast || op == .Vector_Pair || op == .Vector_Extract ||
 			op == .Fma || op == .And_Not ||
 			op == .Copy || op == .Zero || op == .Move_Memory || op == .Fill_Zero {
 				body_ok = false
 				break
+			}
+			if ir_type_is_vector(function.types[v]) || op == .Vector_Store || op == .Vector_Extract || op == .Vector_Mask {
+				if !is_const_trip {
+					body_ok = false
+					break
+				}
+				has_vector = true
 			}
 			// Reject ops with extra lists (none of the allowed scalar ops have .List, safety check).
 			if ir_op_info(op).field_c == .List || ir_op_info(op).field_c == .Block_List {
@@ -1737,6 +1765,14 @@ opt_loops_unroll :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
 		}
 
 		if !body_ok || orig_body_count < 2 do continue
+		if iv_step != 1 {
+			if !has_vector do continue
+			next  := orig_back_vals[iv_phi_slot]
+			left  := ir_operand(function, Value_Id(function.operand_a[next]))
+			right := ir_operand(function, Value_Id(function.operand_b[next]))
+			if function.types[iv_start] != .Integer_64 || function.types[limit] != .Integer_64 ||
+			function.types[next] != .Integer_64 || function.types[left] != .Integer_64 || function.types[right] != .Integer_64 do continue
+		}
 
 		cmp_signed := (function.flags[cmp] & FLAG_SIGNED) != 0
 		trip_count := u64(0)
@@ -1747,11 +1783,17 @@ opt_loops_unroll :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
 				if u64(function.constants[limit]) <= u64(function.constants[iv_start]) do continue
 			}
 			trip_count = u64(function.constants[limit]) - u64(function.constants[iv_start])
+			if iv_step != 1 {
+				// An exact final step reaches a representable endpoint without wrapping.
+				if trip_count % u64(iv_step) != 0 do continue
+				trip_count /= u64(iv_step)
+			}
 			if trip_count <= 1 do continue
 		}
 
 		// A latch test can shorten carried live ranges when unrolling would copy too much code.
 		if orig_body_count > UNROLL_MAX_BODY {
+			if has_vector do continue
 			// A refused attempt can still scan every use in the procedure.
 			rotation_attempts += 1
 			if opt_counted_loop_rotate(function, header, body, exit_blk, hterm, bterm, cmp,
@@ -1774,6 +1816,11 @@ opt_loops_unroll :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
 			}
 
 			if !pre_in_exit && hdr_in_exit != IR_NO_INDEX {
+				if has_vector {
+					if extended_attempts == UNROLL_EXTENDED_MAX_ATTEMPTS do continue
+					extended_attempts += 1
+					if !opt_loop_check_compare_uses(function, header, body, cmp, hterm, reserve_exit_lists = false) do continue
+				}
 				cur_phi_vals: [UNROLL_MAX_PHIS]Value_Id
 
 				for p in u32(0)..<phi_count do cur_phi_vals[p] = orig_init_vals[p]
@@ -1796,6 +1843,7 @@ opt_loops_unroll :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
 				continue
 			}
 		}
+		if has_vector do continue
 
 		// Mode 1b: Divisible constant-trip-count partial unroll (zero epilogue, zero new blocks!).
 		// Cap `phi_count` so linear-scan RA does not double live-out Phi register pressure.

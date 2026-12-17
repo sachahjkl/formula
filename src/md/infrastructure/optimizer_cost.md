@@ -115,3 +115,23 @@ The paired median favored the reference by 0.65 ms. The two independent medians 
 On identical inputs, both compilers reproduced the reference binary.
 Two single-thread runs each on CPU 4 used 10,450,877,449–10,450,882,327 user instructions for the reference
 and 10,450,864,145–10,450,869,907 for the candidate. Keep the report opt-in. The throughput gate remains open.
+
+## Full unrolling of short SIMD loops
+
+The baseline AoSoA tile loop runs two four-lane iterations. Clang emits one straight-line body per tile.
+Use the existing full-unroll budget for straight-line SIMD bodies with constant bounds and a positive constant step.
+For a step greater than one, require 64-bit induction arithmetic and an exact final step to the limit.
+Compute the distance in unsigned arithmetic after checking the endpoint order in the comparison's signedness.
+Each iteration then stays in range, even when a signed induction crosses zero. Leave narrower inductions as loops.
+Keep the existing step-one rule for scalar unrolling and rotation. Bound whole-procedure checks of compare uses.
+
+Clone each iteration in order. This removes loop control without moving loads, stores or traps across iterations.
+The optimization does not need disjoint addresses or different floating-point rules.
+After constant folding, fold the constant index of a cloned vector access into its displacement when it fits.
+Leave scalar and pre-existing vector addresses to the existing address fold. A global constant-index fold also changes
+unrelated scalar code, such as the array loads in BFS.
+
+Keep a vector broadcast in a nested loop's entry block when the enclosing loop contains a non-pure call.
+Hoisting it across the enclosing back edge can extend its lifetime across a call on an unrelated path.
+In the AoSoA integrator, that change trades one broadcast per tick for reloads in every tile.
+The entry block keeps the broadcast outside the nested loop, where repeated use matters most.
