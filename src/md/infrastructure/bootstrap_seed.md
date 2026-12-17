@@ -91,6 +91,11 @@ hex0.hex  ──► hex0     ──► hex2     ──► m0       ──► pro
 
 ### Stage 5: `seed`
 
+Resolve named types and inferred type bindings in compile-time equality comparisons.
+Compare their type identities. The radix sort uses these comparisons to select an
+insertion sort for small buckets. If the seed drops those branches, the bootstrap
+compiler passes unsorted rebases to the PE writer, which rejects the image.
+
 The seed uses raw integer offsets for array indices. It accepts an enum as an array bound only when its least value is zero.
 The greatest value plus one gives the length, including gaps. Both declaration and body checking use this rule.
 An unresolved bound must fail. Treating it as zero reserves no storage and skips the prefix sum over `[checker.Type_Kind]u32` in the runtime descriptor writer.

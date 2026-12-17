@@ -366,6 +366,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - **Nested generic procedures**: A specialization can call procedures visible at the literal's declaration, including when an expected callback type selects the specialization.
 - **Correct branch results in release builds**: The compiler checks the current control flow before it removes a repeated branch. A redirect can no longer make it skip a branch on a new path.
 - **Reproducible type descriptors.** Generic constraints no longer add the last trial type to the executable's reflection table.
+- **Windows bootstrap**: The seed compiler evaluates type comparisons in compile-time branches, so the bootstrap compiler sorts rebases before writing Windows executables.
 
 ## [0.21.0] - 2026-12-14
 
