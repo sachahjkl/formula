@@ -37,7 +37,7 @@ patch_all_relocs :: proc(cg: ^Codegen, text_vaddr: u64, rodata_vaddr: u64, data_
 		} else if r.kind == .Lea_Data {
 			target_va = data_vaddr + u64(r.target)
 		} else if r.kind == .Win_IAT {
-			target_va = iat_vaddr + u64(r.target) * 8
+			target_va = iat_vaddr + u64(cg.win_imports[r.target].slot) * 8
 		}
 		disp := i32(i64(target_va) - i64(next_rip))
 		buf_put_u32_at(&cg.code, int(r.patch_off), u32(disp))
@@ -152,6 +152,44 @@ pe_write_sec_hdr :: proc(buf: [^]u8, at: int, name: string, vsize: u32, rva: u32
 	put_u32_le(buf, at + 36, u64(flags))
 }
 
+find_foreign_import :: proc(c: ^Compiler, file_id: u32, head: u32, alias: string) -> u32 {
+	for current := head; current != NO_NODE; current = c.nodes[current].next {
+		node := c.nodes[current]
+		if node.kind == .Decl_Foreign_Import && tok_text(c, file_id, node.tok) == alias do return node.a
+		if node.kind == .Decl_When {
+			token := find_foreign_import(c, file_id, node.extra, alias)
+			if token != 0 do return token
+		}
+	}
+
+	return 0
+}
+
+windows_import_library :: proc(c: ^Compiler, symbol: ^Symbol) -> Windows_Library {
+	token := symbol.foreign_library_token
+	if token == 0 do return .Kernel32
+	file_id := symbol.file_id
+	if c.tokens[token].kind != .String {
+		head := c.nodes[c.files[file_id].root_node].a
+		token = find_foreign_import(c, file_id, head, tok_text(c, file_id, token))
+		if token == 0 do return .Unsupported
+	}
+	path := unquote_string(&c.arena, tok_text(c, file_id, token))
+	lowercase: [19]u8
+	if len(path) > len(lowercase) do return .Unsupported
+
+	for index := 0; index < len(path); index += 1 {
+		byte := raw_data(path)[index]
+		if byte >= 'A' && byte <= 'Z' do byte += 'a' - 'A'
+		lowercase[index] = byte
+	}
+
+	library_path := transmute(string)(lowercase[:len(path)])
+	if library_path == "system:kernel32.lib" do return .Kernel32
+	if library_path == "system:ntdll.lib" do return .Ntdll
+	return .Unsupported
+}
+
 write_pe32plus :: proc(cg: ^Codegen) -> bool {
 	c := cg.c
 	PE_BASE :: u64(0x140000000)
@@ -161,34 +199,59 @@ write_pe32plus :: proc(cg: ^Codegen) -> bool {
 	PE_TEXT_RVA :: u32(0x1000)
 	PE_STUB_SZ :: u32(0x20)
 
-	// Ensure ExitProcess is in win_imports
-	cg.win_exit_idx = cg_add_win_import(cg, "ExitProcess")
+	exit_import := cg_add_win_import(cg, .Kernel32, "ExitProcess")
 
 	// Build import tables inside .rdata right after cg.rodata!
 	buf_align(&cg.rodata, 16)
-	imp_base_off := u32(cg.rodata.len)
-	imp_n        := int(cg.win_imp_count)
-	// Layout inside .rdata starting at imp_base_off:
-	//   IDT: 2 * 20 = 40 bytes (1 descriptor + 1 null terminator)
-	//   ILT: (imp_n + 1) * 8 bytes (aligned to 8)
-	//   IAT: (imp_n + 1) * 8 bytes
-	//   "kernel32.dll\0"
-	//   Hint/Name entries (2-byte hint + name + NUL, aligned to 2)
-	idt_off  := imp_base_off
-	ilt_off  := u32(align_up(int(idt_off) + 40, 8))
-	iat_off  := ilt_off + u32((imp_n + 1) * 8)
-	dll_off  := iat_off + u32((imp_n + 1) * 8)
-	dll_name := "kernel32.dll"
-	hn_start := u32(align_up(int(dll_off) + len(dll_name) + 1, 2))
-	hn_offs: [256]u32
-	cur_hn := hn_start
+	import_count  := int(cg.win_imp_count)
+	library_count := 1
 
-	for i := 0; i < imp_n; i += 1 {
-		hn_offs[i] = cur_hn
-		cur_hn     = u32(align_up(int(cur_hn) + 2 + len(cg.win_imports[i]) + 1, 2))
+	for index := 0; index < import_count; index += 1 {
+		if cg.win_imports[index].library == .Ntdll do library_count = 2
 	}
 
-	rdata_total := int(cur_hn)
+	// Each DLL has a separate null-terminated range in both tables.
+	first_slot: [2]u32
+	slot_count := u32(0)
+
+	for library := 0; library < library_count; library += 1 {
+		first_slot[library] = slot_count
+
+		for index := 0; index < import_count; index += 1 {
+			if cg.win_imports[index].library == Windows_Library(library) {
+				cg.win_imports[index].slot = slot_count
+				slot_count += 1
+			}
+		}
+
+		slot_count += 1
+	}
+
+	idt_off  := u32(cg.rodata.len)
+	idt_size := (library_count + 1) * 20
+	ilt_off  := u32(align_up(int(idt_off) + idt_size, 8))
+	iat_size := slot_count * 8
+	iat_off  := ilt_off + iat_size
+	dll_names: [2]string
+	dll_names[0] = "kernel32.dll"
+	dll_names[1] = "ntdll.dll"
+	dll_offsets: [2]u32
+	dll_end := iat_off + iat_size
+
+	for library := 0; library < library_count; library += 1 {
+		dll_offsets[library] = dll_end
+		dll_end += u32(len(dll_names[library]) + 1)
+	}
+
+	hint_name_offsets: [WINDOWS_IMPORT_CAPACITY]u32
+	hint_name_end := u32(align_up(int(dll_end), 2))
+
+	for index := 0; index < import_count; index += 1 {
+		hint_name_offsets[index] = hint_name_end
+		hint_name_end = u32(align_up(int(hint_name_end) + 2 + len(cg.win_imports[index].name) + 1, 2))
+	}
+
+	rdata_total := int(hint_name_end)
 
 	// Section RVAs
 	text_vsize  := PE_STUB_SZ + u32(cg.code.len)
@@ -259,10 +322,10 @@ write_pe32plus :: proc(cg: ^Codegen) -> bool {
 
 	// Data Directory 1: Import Directory Table
 	put_u32_le(file, opt + 112 + 8 * 1, u64(rdata_rva + idt_off))
-	put_u32_le(file, opt + 112 + 8 * 1 + 4, 40)
+	put_u32_le(file, opt + 112 + 8 * 1 + 4, u64(idt_size))
 	// Data Directory 12: Import Address Table
 	put_u32_le(file, opt + 112 + 8 * 12, u64(iat_rva))
-	put_u32_le(file, opt + 112 + 8 * 12 + 4, u64((imp_n + 1) * 8))
+	put_u32_le(file, opt + 112 + 8 * 12 + 4, u64(iat_size))
 
 	// 5. Section Table (3 * 40 = 120 bytes) at 328 (328 + 120 = 448 <= 512)
 	sec := opt + 240
@@ -282,7 +345,7 @@ write_pe32plus :: proc(cg: ^Codegen) -> bool {
 	put_u32_le(file, st + 15, u64(u32(i32(main_rva) - i32(PE_TEXT_RVA + 19))))
 	file[st + 19] = 0x89; file[st + 20] = 0xC1 // mov ecx, eax
 	file[st + 21] = 0xFF; file[st + 22] = 0x15 // call [rip + iat_ExitProcess]
-	exit_iat_rva := iat_rva + cg.win_exit_idx * 8
+	exit_iat_rva := iat_rva + cg.win_imports[exit_import].slot * 8
 	put_u32_le(file, st + 23, u64(u32(i32(exit_iat_rva) - i32(PE_TEXT_RVA + 27))))
 	file[st + 27] = 0x0F; file[st + 28] = 0x0B // ud2
 
@@ -296,27 +359,27 @@ write_pe32plus :: proc(cg: ^Codegen) -> bool {
 	if cg.rodata.len > 0 {
 		mem_copy(([^]u8)(uintptr(file) + uintptr(rd)), cg.rodata.data, cg.rodata.len)
 	}
-	// IDT descriptor 0
-	put_u32_le(file, rd + int(idt_off) + 0, u64(rdata_rva + ilt_off))
-	put_u32_le(file, rd + int(idt_off) + 12, u64(rdata_rva + dll_off))
-	put_u32_le(file, rd + int(idt_off) + 16, u64(rdata_rva + iat_off))
 
-	// ILT & IAT entries
-	for i := 0; i < imp_n; i += 1 {
-		rva_hn := u64(rdata_rva + hn_offs[i])
-		put_u64_le(file, rd + int(ilt_off) + i * 8, rva_hn)
-		put_u64_le(file, rd + int(iat_off) + i * 8, rva_hn)
+	for library := 0; library < library_count; library += 1 {
+		descriptor   := rd + int(idt_off) + library * 20
+		table_offset := first_slot[library] * 8
+		dll_offset   := dll_offsets[library]
+		put_u32_le(file, descriptor, u64(rdata_rva + ilt_off + table_offset))
+		put_u32_le(file, descriptor + 12, u64(rdata_rva + dll_offset))
+		put_u32_le(file, descriptor + 16, u64(iat_rva + table_offset))
+		dll_name := dll_names[library]
+		mem_copy(([^]u8)(uintptr(file) + uintptr(rd + int(dll_offset))), raw_data(dll_name), len(dll_name))
 	}
 
-	// DLL name
-	mem_copy(([^]u8)(uintptr(file) + uintptr(rd + int(dll_off))), raw_data(dll_name), len(dll_name))
-
-	// Hint/Name entries
-	for i := 0; i < imp_n; i += 1 {
-		nm := cg.win_imports[i]
-		ho := rd + int(hn_offs[i])
-		put_u16_le(file, ho, 0)
-		mem_copy(([^]u8)(uintptr(file) + uintptr(ho + 2)), raw_data(nm), len(nm))
+	// ILT, IAT, and Hint/Name entries. The zero-filled image supplies the terminators.
+	for index := 0; index < import_count; index += 1 {
+		hint_name_rva := u64(rdata_rva + hint_name_offsets[index])
+		slot_offset   := int(cg.win_imports[index].slot) * 8
+		put_u64_le(file, rd + int(ilt_off) + slot_offset, hint_name_rva)
+		put_u64_le(file, rd + int(iat_off) + slot_offset, hint_name_rva)
+		name        := cg.win_imports[index].name
+		name_offset := rd + int(hint_name_offsets[index]) + 2
+		mem_copy(([^]u8)(uintptr(file) + uintptr(name_offset)), raw_data(name), len(name))
 	}
 
 	return os_write_file(c.out_path, file, total_file_size, false, &c.arena)
@@ -357,15 +420,14 @@ codegen_and_write :: proc(c: ^Compiler) -> bool {
 			dn := c.nodes[s.decl_node]
 			write_const_to_rodata(cg, s.file_id, s.type_id, dn.b, s.rodata_off)
 		} else if s.kind == .Proc && s.is_foreign && c.target == .Windows {
-			// seed writes one import descriptor, kernel32.dll: a procedure of another DLL there would make Windows
-			// refuse the program at its start (src/md/infrastructure/bootstrap_seed.md).
-			if s.foreign_library {
-				err_unsupported(c, s.file_id, c.nodes[s.decl_node].tok, "imports only from kernel32.dll, and the block of this procedure names another library")
+			library := windows_import_library(c, s)
+			if library == .Unsupported {
+				err_unsupported(c, s.file_id, c.nodes[s.decl_node].tok, "imports only from kernel32.dll and ntdll.dll, and the block of this procedure does not name a supported library")
 				continue
 			}
 			nm := s.name
 			if len(s.link_name) > 0 do nm = s.link_name
-			s.iat_idx = cg_add_win_import(cg, nm)
+			s.win_import_index = cg_add_win_import(cg, library, nm)
 		}
 	}
 

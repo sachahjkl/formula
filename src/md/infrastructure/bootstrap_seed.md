@@ -97,6 +97,17 @@ An unresolved bound must fail. Treating it as zero reserves no storage and skips
 
 - **Sources**: `seed/os_linux.fm` (or `seed/os_windows.fm`) plus 11 shared compiler modules (`ast.fm`, `lexer.fm`, `parser.fm`, `loader.fm`, `checker.fm`, `checker_body.fm`, `x64.fm`, `codegen.fm`, `codegen_expr.fm`, `output.fm`, `main.fm`).
 - **CLI**: `seed [--target linux|windows] build <root> -o <out>`.
+- **Windows imports**: the seed links `kernel32.dll` and `ntdll.dll`. The latter
+  provides the address wait and wake procedures used by `std:sync`. An unqualified
+  foreign block uses `kernel32.dll`. Resolve a named block through its
+  `#foreign` declaration in the same file. The seed accepts the system import
+  library names `system:kernel32.lib` and `system:ntdll.lib` regardless of case.
+  A reached procedure from another library remains an error.
+  Deduplicate names within each DLL. Give each used DLL its
+  own descriptor and terminated lookup and address tables. Keep `kernel32.dll`
+  first, including the entry stub's `ExitProcess`. With no `ntdll.dll` imports,
+  keep the single-descriptor layout byte for byte. The seed runners build
+  `bootstrap/tests/seed_windows_imports` on both hosts and run it on Windows.
 - **Conditional initializers**: the compiler uses braced `if` expressions with one expression per arm.
   Parse that subset as the existing ternary. Require the closing brace immediately after the value.
   The seed must reject a statement prefix rather than drop its effects.
@@ -131,7 +142,7 @@ The descriptor writer checks its allocation against `max(u32)`. Comparing agains
 - Standard `ImageBase = 0x140000000`, `SectionAlignment = 0x1000`, `FileAlignment = 0x200`, `SizeOfHeaders = 0x200`, `Subsystem = 3` (Windows CUI), `DllCharacteristics = 0x0120` (`HIGH_ENTROPY_VA | NX_COMPAT`).
 - Two sections only:
   - `.text` (`0x60000020`: `CNT_CODE | MEM_EXECUTE | MEM_READ`)
-  - `.rdata` (`0x40000040`: `CNT_INITIALIZED_DATA | MEM_READ`, containing IDT, ILT, IAT, Hint/Name entries, and `"kernel32.dll"`). Data Directory 1 points to the IDT and Data Directory 12 points to the IAT so the Windows loader resolves imports and keeps the IAT read-only afterward.
+  - `.rdata` (`0x40000040`: `CNT_INITIALIZED_DATA | MEM_READ`, containing IDT, ILT, IAT, Hint/Name entries, and DLL names). Data Directory 1 points to the IDT and Data Directory 12 points to the IAT so the Windows loader resolves imports and keeps the IAT read-only afterward.
 - Zero RWX sections. All code uses RIP-relative calls (`FF 15 <disp32>`) to IAT slots and preserves Win64 16-byte stack alignment plus 32-byte shadow space.
 - Minimum mathematical size for a 2-section PE32+ with `FileAlignment = 0x200` is 3 sectors (`0x200` headers + `0x200` `.text` + `0x200` `.rdata` = 1,536 bytes).
 
