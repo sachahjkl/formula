@@ -625,6 +625,22 @@ The full browser run stopped at Wine's unimplemented `SystemTimeToTzSpecificLoca
 The initial headless configuration lacked a D3D12 device for graphical scenarios.
 These runs do not establish native Windows behavior and do not increase the Linux test totals.
 
+The first full Tower run under Wine passed 921 of 933 tests without the sources or WebP.
+Plume stopped at `formula fmt` because `formula.exe` was missing.
+
+### Targeted native Windows checks
+
+The test VM ran Windows 11 build 10.0.26300.9457 with WARP 1.0.22 and Agility 1.620.2.
+Tower passed all three `markdown_artifact_link` tests.
+With a local `formula.exe`, Plume passed `a_file_opens_edits_saves_and_reopens` and `format_document`.
+Wren passed 34 host, 24 profile, 18 HTTP cache and six testhost tests on Windows.
+
+Wren `ea23c89e1` made one discarded result explicit in the Agility license list and 26 in the JavaScript image tool.
+On Linux, `jsengine precompile -packed` produced identical bytes before and after the change.
+The Windows JavaScript image measured 14,512 KiB.
+The native Windows build produced the Wren application, browser tests and end-to-end tests with text, accessibility, `WREN_SHIPPED_CODE` and Agility enabled.
+The application returned status zero for `--version`.
+
 ### Third-cycle measurement on workhorse
 
 The 43 test steps passed at `ed86b619`. This includes 912 test files, nine language files and 199 Modus modules
