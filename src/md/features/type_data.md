@@ -33,6 +33,11 @@ recursive types by identity. Publish a descriptor only after layout is known.
 Keep target sizes independent of the host. A compile-time query alone must
 not make the executable carry reflection tables. Emit only reachable data.
 
+Collect descriptors from checked type expressions and stored type IDs, not the spelling of an unchecked call.
+A generic constraint can evaluate the same operand for several trial bindings.
+Its last annotation names one trial, not a type that the program selected.
+Constants, including aggregate fields, keep the IDs of their materialized values.
+
 Use ordinary loops to inspect homogeneous descriptors. Use `#for` to specialize
 a body per constant element before type checking. Keep typed field access
 `value.(field)`, including writes and address-taking. Discard dead `#if`
