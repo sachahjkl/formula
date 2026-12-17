@@ -76,6 +76,34 @@ cycles and −0.28% instructions. The prototype added 0.14% build cycles and
 self-hosted prototype used 0.74% fewer build instructions and 0.33% more build
 cycles than the reference. Its compiler image shrank from 9,396,192 to 9,383,904 bytes.
 
+Pack four parallel unsigned word recurrences when their pure expressions are isomorphic.
+Group equal back-edge shapes, then match ordered operands down to the loop phis.
+A shape hash only finds candidates. Exact matching checks operations, rotate counts, and each lane's SSA value.
+Each value belongs to one pack. When a later pack needs those values in a new order, permute the existing pack.
+Apply the same rule to the back-edge inputs so their lanes reach the correct header phis.
+Choose each pack's physical lane order across its uses. A lane-wise operation can share a permutation across its operands.
+Change an order only when the change removes more shuffles from its edges than it adds.
+
+Start with a single-block body, a dedicated entry edge and an exclusive exit.
+The branch can precede the body or follow it. Extract the header state when the loop can skip its body.
+Keep the branch, induction and effects in their original order. Reject scalar consumers inside the loop.
+Pack the initial values on entry and extract only the live scalar results on exit.
+Reuse loop-invariant motion to move entry packs out of an enclosing loop when their inputs permit it.
+Place an extraction at its first use when all its uses are in the exit block.
+Bound expression depth, region size and pack count. Require native register operations and keep the scalar form with `--no-simd`.
+On baseline amd64, rotate each lane with complementary logical shifts and an OR.
+
+On the Xeon E-2388G, compare against `61d0d2d8` on CPU 0 with baseline amd64.
+Disable ASLR, alternate run order and move the stack by 16 bytes across 21 positions.
+The ChaCha20 checksums match. The paired median drops by 6.49% in user cycles and 44.87% in user instructions.
+The candidate wins all cycle pairs. The measured procedure shrinks from 1,128 to 1,047 bytes.
+The executable stays at 17,872 bytes.
+
+Seven two-thread release build pairs use the same inputs and `--cache never`.
+The ChaCha20 build uses 0.10% fewer user cycles and 2.03% fewer user instructions.
+The driver build uses 0.02% more user cycles and 0.03% more user instructions.
+The median driver build takes 1.405 seconds for both compilers.
+
 Treat multiway joins that carry several values as dispatch points for allocation.
 The branch arms have mutually exclusive lifetimes even when linear intervals overlap.
 Require at least three predecessors and three leading phis. Including two-way joins increased
