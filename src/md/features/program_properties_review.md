@@ -527,6 +527,13 @@ The 325 browser tests brought the application total to 2,174. This excludes the 
 All 52 E4193 and E5087 migration checks passed: 13 tools and 13 applications on Linux and Windows.
 Those checks did not cover Wren's separate `src/tools/e2e` suite, which reported 370 E5087 diagnostics at this revision.
 
+At Wren `522e73f67`, the E5087 migration changed 920 lines across 51 files.
+Trame `36787c04` and `606dc71f` each changed 12 lines in `tools/uia`. The edits only made discarded results explicit.
+The E4193 and E5087 checks passed on the end-to-end test roots for Linux and Windows.
+The full test suite compiled to objects for both targets. The Linux executable linked and passed `nav_trust_end_to_end`.
+The `address_bar` filter triggered an assertion in `instant_now`. The full suite has no passing execution result at this revision.
+With Trame `36787c04`, all 200 Modus modules, including the desktop demo, compiled in both debug and release.
+
 ### Third-cycle measurement on workhorse
 
 The 43 test steps passed at `ed86b619`. This includes 912 test files, nine language files and 199 Modus modules
