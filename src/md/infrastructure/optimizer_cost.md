@@ -552,3 +552,62 @@ The `words` executables match, and the `nqueens` instruction counts match within
 
 The pressure test in `tests/opt_regalloc_pressure.fm` compares all 18 values against `#run`.
 The release allocation puts the three permuted phis in distinct stack slots and copies them in a cycle.
+
+## Integrated comparison at 476ce103
+
+The release compiler has SHA-256 `b26ce07972a3da14166b1d9f1791811bb7dbdf5a8fe672d29dbc5ec6683c0df5`.
+Formatting the flag in `de132100` reproduced the same binary.
+Use the earlier Clang protocol with eleven stack positions instead of nine.
+The two compilers produced the expected output in all 704 executions.
+The geometric mean of the paired median ratios was 0.97939. Formula won 11 programs and 129 of 352 pairs.
+The median program ratio was 1.01815. Excluding `simd_scan` gives a geometric mean of 1.01347.
+The suite therefore meets the aggregate target but does not show a general lead over Clang.
+
+As a sensitivity check, compute one geometric mean per stack position across the programs.
+All eleven means fall between 0.97717 and 0.99070. Without `simd_scan`, all eleven fall between 1.01118 and 1.02545.
+The change of direction follows the workload mix at every tested stack position.
+
+| Program | Formula (M cycles) | Clang (M cycles) | Formula / Clang | Pairs won out of 11 |
+|---|---:|---:|---:|---:|
+| aosoa_particles | 113.73 | 112.87 | 1.0061 | 3 |
+| bfs | 981.06 | 1015.05 | 0.9656 | 9 |
+| bigint_mul | 123.77 | 114.96 | 1.0765 | 0 |
+| bitfield_packet | 114.97 | 108.02 | 1.0649 | 0 |
+| bitpack | 208.72 | 203.91 | 1.0248 | 0 |
+| cfg_dfa | 442.19 | 445.36 | 0.9926 | 11 |
+| chacha20 | 606.20 | 547.21 | 1.1070 | 0 |
+| ecs_soa | 271.87 | 227.53 | 1.1943 | 0 |
+| expr_vm | 117.88 | 131.97 | 0.8933 | 11 |
+| fannkuch | 676.54 | 710.63 | 0.9508 | 11 |
+| graph_dijkstra | 508.55 | 466.32 | 1.0916 | 0 |
+| hash | 524.95 | 480.88 | 1.0843 | 0 |
+| interp | 1524.35 | 1475.62 | 1.0340 | 0 |
+| json_scan | 152.44 | 157.35 | 0.9693 | 11 |
+| knucleotide | 947.39 | 946.56 | 1.0027 | 4 |
+| lz | 744.05 | 681.82 | 1.0963 | 0 |
+| mandelbrot | 773.85 | 755.28 | 1.0246 | 0 |
+| matmul | 131.43 | 132.97 | 0.9888 | 10 |
+| nbody | 1003.59 | 1002.09 | 1.0042 | 3 |
+| nqueens | 664.25 | 744.87 | 0.8902 | 11 |
+| ray_bvh | 757.04 | 689.53 | 1.0965 | 0 |
+| regpressure | 717.15 | 674.00 | 1.0640 | 0 |
+| rel_tree_walk | 1144.65 | 1135.02 | 1.0084 | 3 |
+| sha256 | 1169.04 | 1058.50 | 1.1038 | 0 |
+| simd_scan | 271.08 | 798.28 | 0.3392 | 11 |
+| slice_simd_saxpy | 273.65 | 274.24 | 0.9980 | 8 |
+| sort | 1418.63 | 1385.21 | 1.0243 | 0 |
+| spectral | 653.31 | 645.66 | 1.0120 | 1 |
+| sroa_alias | 127.58 | 117.23 | 1.0880 | 0 |
+| threaded_vm | 114.11 | 129.12 | 0.8842 | 11 |
+| trees | 142.80 | 209.29 | 0.6812 | 11 |
+| words | 549.58 | 479.84 | 1.1445 | 0 |
+
+The partial coloring kept the improved dispatch code in `threaded_vm` and `cfg_dfa` and recovered the JSON gain.
+One level of recursion reduced cycles on `trees` at all thirteen positions against the previous Formula build.
+The restricted register exchange and spill reuse also reduced ChaCha20 cycles at all thirteen positions.
+The result still trails Clang by 10.70%. Fewer stack accesses did not eliminate that gap.
+
+Reject the short literal experiment. Two overlapping word comparisons cost 1.15% more cycles in `words`.
+Canceling a common base in two slice offsets removed the length check but did not reduce cycles.
+On Mandelbrot, 28% fewer instructions gave only a 0.14% cycle reduction. Keep the existing code.
+A separate prefilter for both recursion passes did not reduce self-compilation instructions.
