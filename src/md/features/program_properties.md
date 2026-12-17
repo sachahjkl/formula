@@ -1,10 +1,8 @@
 # Checked program properties
 
-**Proposal for review.** Each section gives a source example or command and an expected result.
-**Current Formula** marks existing syntax. **Target** fixes a candidate interface for review, not a shipped feature.
-**Deferred** records an alternative, not an implementation request. Diagnostics and command output are illustrative.
-If a target changes during review, update its example and deciding case together.
-The [two reviews](program_properties_review.md) record counterexamples and open questions.
+Each section gives a source example or command and an expected result.
+**Deferred** records an alternative. Diagnostics and command output are illustrative.
+The [implementation reviews](program_properties_review.md) record counterexamples and open questions.
 The [implementation design](../infrastructure/program_properties.md) gives the compiler integration, algorithms and limits for each numbered proposal.
 
 Start with two independent experiments. Explain a known blocking path using existing contracts.
@@ -116,7 +114,7 @@ Hide the only callee behind skipped generation. Expect unknown. Compare editor a
 
 ### Command and hover
 
-**Target.** Use the root, qualified procedure and property in that order. `app` names the source root here.
+Use the root, qualified procedure and property in that order. `app` names the source root here.
 Use the unmodified example from section 1. Adding `@(nonblocking)` to `frame` instead makes this a contract violation.
 
 ```text
@@ -221,6 +219,9 @@ A direct call to the original procedure from its replacement reaches the origina
 
 An alias initialized directly from a procedure can follow the selection at each synchronous call.
 Copying, capturing or returning the alias loses that guarantee. See the [cached reader](../../../tests/data/replacements/preview/main.fm).
+The [forwarded reader](../../../tests/data/replacements/forwarded_preview/main.fm) passes the selected reader through a procedure parameter.
+The checker verifies every use of that parameter before specializing the wrapper.
+For delayed work, [store the state with the callback](../../../tests/deferred_replacement.fm). No lexical binding survives its block.
 
 Select calls before checking transitive effects. A replacement that calls the real operation carries its effects. The compiler specializes bodies and passes state as ordinary arguments. It adds no runtime lookup, allocation or public ABI parameter.
 
@@ -420,7 +421,7 @@ load_config :: proc(allowed: bool) -> (int, Config_Error) {
 }
 ```
 
-**Target.** Use the same query as in section 2. Report a conservative summary, not an assertion that each variant has a witness.
+Use the same query as in section 2. A conservative summary does not require a witness for every variant.
 In this example a path-insensitive analysis can include `.Invalid` even though `read_config` returns `1` on success.
 If coverage is incomplete, JSON `variants` still gives the conservative bound.
 The `known_variants` and `known_may_succeed` fields give the contributions found in checked exits.
@@ -463,7 +464,7 @@ Move two identical wrappers at once and refuse a guessed pairing. Measure time a
 
 ### Command, comparison and impact
 
-**Target.** Use two explicit root paths, old first. Both roots in this example declare module `app`.
+Use two explicit root paths, old first. Both roots in this example declare module `app`.
 Use the three procedures from section 1 for the new root. In the old root, replace only the body of `load_icon`:
 
 ```diff

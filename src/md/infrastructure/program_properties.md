@@ -8,7 +8,7 @@ Name the caller and the operation. Separate a change in evidence from a change i
 An indirect dependency is a reason to review a caller, not proof that its behavior changed.
 Show unchanged callers once when both lists identify the same uses.
 
-**Development branch.** Each section describes a target. The following limits apply to the first implementation:
+**Development branch.** These are the current proof boundaries:
 
 - `formula explain root module.name blocking` and `filesystem` report a shortest known path to the requested declaration.
   Follow the selected procedure after replacement. Use the source name of a clone, but never merge its outgoing calls with the original.
@@ -28,7 +28,7 @@ Show unchanged callers once when both lists identify the same uses.
   An unresolved return widens the result to all named failures. No inferred result changes the public signature.
 - The phase C proof uses dominating guards on the same SSA operands for element and slice checks.
 - [Static replacement](../features/program_properties.md#4-scoped-static-replacement) specializes selected calls in runtime blocks.
-- [Test reuse](tests_as_code.md) reports exclusions for each image. The runner still executes every test.
+- [Test reuse](tests_as_code.md) reports exclusions for each image. Only the opt-in closed runner can reuse a whole execution.
 - [A2012](../features/analyzers.md) checks local views of fixed and growing arenas on request. It follows proven origins through direct calls.
 - [Diff and impact](../features/command_line.md) use checked declarations and references.
   Indirect calls, generic instances, aliases and generated code can make coverage partial.
@@ -39,6 +39,8 @@ The [review cases](../features/program_properties_review.md) constrain the desig
 Paths start at the repository root. Existing procedures have file references. Record layouts below describe proposed data, not existing APIs.
 
 ## Scope of the first implementation
+
+These were the initial stopping points. The numbered sections below record the extensions and their evidence.
 
 | Area | Smallest useful result | Stop before |
 |---|---|---|
@@ -351,7 +353,7 @@ The existing AST clone can recheck concrete type bindings from the procedure cac
 
 Compile-time execution rejects replacement statements. The native and WebAssembly paths use the same selected calls in SSA IR. The bootstrap seed does not need the syntax until its own sources use a replacement.
 
-## 5. Test reuse: explain eligibility without suppressing a run
+## 5. Test reuse: separate the report from the closed runner
 
 **Actual unit.** `src/commands/test_runner.fm:run_single_test_file` calls `src/commands/test_code.fm:code_test_file_status`.
 The latter generates a harness with `src/commands/test_harness.fm:test_harness_source`, destroys the first checked program and can reset its arena.
@@ -685,5 +687,5 @@ Do not add a silent alternate language or accept a contract that the active targ
 5. For each candidate, compare identical inputs, debug and release behavior, one and sixteen workers, cold and warm cache results and fixed points.
    Run the relevant focused tests, documentation checks when affected, and the full project suite before integration.
 
-**Open questions:** whether to ship `requires`, negative filesystem contracts or persistent storage for test images.
+**Open question:** whether any important range proof still requires explicit `requires` syntax after inlining.
 No current design authorizes optimizing from a partial editor graph, a warning, an inferred error list or a diff.
