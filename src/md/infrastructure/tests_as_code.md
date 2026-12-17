@@ -190,6 +190,8 @@ The absence of a source initializer does not establish the bytes in the image.
 Other initial data remains unclassified. Compile-time inputs and the relocated image are outside this source walk.
 
 A separate scalar proof covers a restricted set of checked integer and boolean operations with private locals.
+Assignments to these locals do not imply shared state. Check both operands of compound assignments.
+Keep writes through references outside this proof. A successful scalar proof does not close the test image.
 Accept a resolved scalar `testing.expect_value` as an expectation boundary only as a stand-alone statement that discards its result.
 Prove both value arguments in the scalar subset.
 The test state and the reporting code remain outside that proof.

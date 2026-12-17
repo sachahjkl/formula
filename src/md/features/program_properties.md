@@ -206,6 +206,9 @@ An inner block can shadow any target. A duplicate target in the same block is an
 
 A direct call to the original procedure from its replacement reaches the original body. The original and its callees keep the other replacements, including the other group members. Ordinary recursive helpers retain their normal behavior. An indirect call or procedure value must not lose a replacement that can affect it.
 
+An alias initialized directly from a procedure can follow the selection at each synchronous call.
+Copying, capturing or returning the alias loses that guarantee. See the [cached reader](../../../tests/data/replacements/preview/main.fm).
+
 Select calls before checking transitive effects. A replacement that calls the real operation carries its effects. The compiler specializes bodies and passes state as ordinary arguments. It adds no runtime lookup, allocation or public ABI parameter.
 
 ### Local comparison: binding a procedure argument

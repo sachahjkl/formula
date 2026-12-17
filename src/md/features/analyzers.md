@@ -306,7 +306,12 @@ Two plain reads of the same checked local binding give an empty subslice,
 even if the bound is unknown. Exclude reference bindings and static locals.
 Do not treat matching expressions as equal bounds.
 
-Follow at most 128 straight-line statements per proof and 128 expression
+At an `if` join, retain a release only if every arm that reaches the use ends the same region.
+If the release sites differ, cite one example. A returning arm contributes no facts to the continuation.
+Run deferred releases at the end of their scope, before joining the arms.
+Stop following a branch after eight nested levels. Share the statement budget across the arms.
+
+Follow at most 128 statements per proof and 128 expression
 nodes per statement. Analyze at most four nested helper calls and 128 helper
 statements per procedure. Map positional and named arguments to checked helper
 parameters. For omitted arguments, accept only boolean, integer, string and

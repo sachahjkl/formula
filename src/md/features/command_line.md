@@ -34,7 +34,8 @@ Left for step 3, and done there: `formula test` printed `N of M test files pass`
   Report a gap from either summary in the overall coverage and name the affected side.
   Checked implicit calls include omitted defaults and expansions. Some references inside generated bodies remain unavailable.
   A default `#caller_location` uses the caller's location. Moving the declaration does not change this default.
-  Diff shows direct references to changed declarations. Impact shows one predecessor per declaration on a shortest path.
+  Diff walks from all changed declarations once per revision. Preserve deleted callers on the old side and new callers on the new side.
+  Both commands show one predecessor on a shortest path. Distinguish selecting a replacement from calling a specialized helper.
   Both commands disable project execution and analyzers. Report missing evidence separately from changes.
   A well-typed assertion can remain unverified when its value needs project execution.
   A false assertion still fails the check. A required array length with no known value prevents inspection.
@@ -42,7 +43,9 @@ Left for step 3, and done there: `formula test` printed `N of M test files pass`
   See [comparison identity](../infrastructure/program_properties.md#8-diff-and-impact-identity-across-programs).
 - **Property explanations.** `formula explain` uses the same non-executing check.
   A blocking path proves a declared effect is reachable through checked calls. An unknown result gives no proof of absence.
+  For an unresolved indirect call, keep its source range in `gap_location`. A gap is not a step in a proven blocking path.
   Error evidence traces explicit returns and `or_return`, including for named results.
+  Follow a local procedure alias when the checker proves its target. Keep the continuation unless a separate proof excludes success.
   Use a conservative bound for bare returns, a named error result with a possible alias, or a deferred statement that can change it.
   If a return cannot be resolved, the enum gives the failure bound. The bound does not establish that each failure can occur.
 
