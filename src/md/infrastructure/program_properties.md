@@ -149,6 +149,13 @@ Use a breadth-first queue, a visited bit per concrete instance and a predecessor
 If two edges share a span, order by qualified target and canonical instance arguments. Never order by IDs across builds.
 Bound the editor search independently of the CLI. A cut search returns incomplete. Do not truncate before deciding the CLI result.
 
+If the blocking search finishes without a witness, report one unresolved indirect call when the search found one.
+Choose the first procedure in the breadth-first search, then the first callee token in source order within that procedure's walk.
+Keep its caller and source span separate from the evidence. In JSON, put them in `gap_location` beside the `indirect call` gap.
+The call target was not established within this search. The call does not prove that the procedure can block.
+Use the same location in the CLI and hover. If hover reaches its search limit, report the limit instead.
+If the search finds a blocking witness, report the witness path without the unresolved call location.
+
 **Target JSON payload** inside the usual command output. Byte ranges are zero-based, end exclusive. Paths are root relative.
 
 ```json
