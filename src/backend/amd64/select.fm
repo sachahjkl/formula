@@ -1191,20 +1191,28 @@ Byte_Interval_Branch :: struct {
 	lower:        i32,
 	width:        u8,
 	intermediate: ir.Block_Id,
+	success:      ir.Block_Id,
 }
 
 @(private = "file")
 ssa_byte_interval_branch :: proc(em: ^Ssa_Emitter, block: ir.Block_Id, branch, lower_compare: ir.Value_Id) -> (interval: Byte_Interval_Branch, ok: bool) #no_bounds_check {
 	function := em.function
-	if lower_compare == ir.NO_VALUE || function.ops[lower_compare] != .Greater_Equal do return
-	intermediate := ir.Block_Id(function.operand_b[branch])
+	if lower_compare == ir.NO_VALUE do return
+	lower_op := function.ops[lower_compare]
+	if lower_op != .Greater_Equal && lower_op != .Less do return
+	inside       := lower_op == .Greater_Equal
+	intermediate := ir.Block_Id(function.operand_b[branch] if inside else function.operand_c[branch])
+	failure      := function.operand_c[branch] if inside else function.operand_b[branch]
 	predecessors := function.block_predecessors[intermediate]
 	instructions := function.block_instructions[intermediate]
 	if predecessors.count != 1 || predecessors.items[0] != block || instructions.count != 2 do return
 	upper_compare := em.fused_compares[intermediate]
-	if upper_compare == ir.NO_VALUE || function.ops[upper_compare] != .Less_Equal do return
-	upper_branch := instructions.items[1]
-	if function.operand_c[upper_branch] != function.operand_c[branch] do return
+	if upper_compare == ir.NO_VALUE do return
+	upper_op := function.ops[upper_compare]
+	if upper_op != .Less_Equal && upper_op != .Greater do return
+	upper_branch  := instructions.items[1]
+	upper_failure := function.operand_c[upper_branch] if upper_op == .Less_Equal else function.operand_b[upper_branch]
+	if upper_failure != failure do return
 
 	value := ir.ir_operand(function, ir.Value_Id(function.operand_a[lower_compare]))
 	if function.types[value] != .Unsigned_8 || em.folded[value] do return
@@ -1218,9 +1226,9 @@ ssa_byte_interval_branch :: proc(em: ^Ssa_Emitter, block: ir.Block_Id, branch, l
 	if lower_bound <= 0 || lower_bound >= upper_bound || upper_bound > 255 do return
 
 	// The range comparison sets different flags from the upper comparison.
-	success := ir.Block_Id(function.operand_b[upper_branch])
+	success := ir.Block_Id(function.operand_b[upper_branch] if upper_op == .Less_Equal else function.operand_c[upper_branch])
 	if ssa_flags_kept(function, em.folded, em.fused_compares, success) do return
-	return {value, i32(lower_bound), u8(upper_bound - lower_bound), intermediate}, true
+	return {value, i32(lower_bound), u8(upper_bound - lower_bound), intermediate, success}, true
 }
 
 // Emits `cmp` or `ucomisd`/`ucomiss` for comparison `cmp_v`, returning `(cc, is_float_eq, is_float_ne)`.
@@ -4400,28 +4408,29 @@ ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: ir.Block_Id, v: ir.Value_Id,
 		t_blk := ir.Block_Id(fn.operand_b[v])
 		f_blk := ir.Block_Id(fn.operand_c[v])
 		if skip_cmp_v != ir.NO_VALUE && cond == skip_cmp_v {
-			if cg.release && fn.ops[cond] == .Greater_Equal {
+			if cg.release && (fn.ops[cond] == .Greater_Equal || fn.ops[cond] == .Less) {
 				if interval, ok := ssa_byte_interval_branch(em, blk, v, cond); ok {
 					value_register := ssa_use_gpr(em, interval.value, encoder.RAX)
 					encoder.emit_lea(&cg.code, encoder.RAX, value_register, -interval.lower, false)
 					encoder.emit_u8(&cg.code, encoder.OPCODE_ALU_RM8_IMM8)
 					encoder.emit_modrm(&cg.code, 3, encoder.ALU_EXTENSION_CMP, encoder.RAX)
 					encoder.emit_u8(&cg.code, interval.width)
-					if f_blk == next_blk {
-						ssa_emit_jcc_to(em, encoder.CC_BE, t_blk)
+					failure := f_blk if t_blk == interval.intermediate else t_blk
+					if failure == next_blk {
+						ssa_emit_jcc_to(em, encoder.CC_BE, interval.intermediate)
 					} else {
-						ssa_emit_jcc_to(em, encoder.CC_A, f_blk)
-						if t_blk != next_blk do ssa_emit_jump_to(em, t_blk)
+						ssa_emit_jcc_to(em, encoder.CC_A, failure)
+						if interval.intermediate != next_blk do ssa_emit_jump_to(em, interval.intermediate)
 					}
 					return
 				}
 			}
-			if cg.release && fn.ops[cond] == .Less_Equal && fn.block_predecessors[blk].count == 1 {
-				predecessor := fn.block_predecessors[blk].items[0]
+			if cg.release && (fn.ops[cond] == .Less_Equal || fn.ops[cond] == .Greater) && fn.block_predecessors[blk].count == 1 {
+				predecessor  := fn.block_predecessors[blk].items[0]
 				instructions := fn.block_instructions[predecessor]
-				branch := instructions.items[instructions.count - 1]
+				branch       := instructions.items[instructions.count - 1]
 				if interval, ok := ssa_byte_interval_branch(em, predecessor, branch, em.fused_compares[predecessor]); ok && interval.intermediate == blk {
-					if t_blk != next_blk do ssa_emit_jump_to(em, t_blk)
+					if interval.success != next_blk do ssa_emit_jump_to(em, interval.success)
 					return
 				}
 			}
@@ -4480,14 +4489,17 @@ ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: ir.Block_Id, v: ir.Value_Id,
 		tlist   := fn.operand_c[v]
 		tcount  := fn.extra.items[tlist]
 		// A canonical index of 64 bits compares in its register.
-		ri := encoder.RAX
-		if ir.ir_type_size(fn.types[idx_v]) < 8 {
+		ri         := encoder.RAX
+		byte_table := cg.release && fn.types[idx_v] == .Unsigned_8 && tcount == 256
+		if byte_table && fn.ops[idx_v] == .Load {
+			ri = ssa_use_gpr(em, idx_v, encoder.RAX)
+		} else if ir.ir_type_size(fn.types[idx_v]) < 8 {
 			ssa_materialize_gpr(em, idx_v, encoder.RAX)
 			encoder.emit_extend(&cg.code, encoder.RAX, ir.ir_type_size(fn.types[idx_v]), false)
 		} else {
 			ri = ssa_use_gpr(em, idx_v, encoder.RAX)
 		}
-		in_range := false
+		in_range := byte_table
 		if cg.release && fn.types[idx_v] == .Integer_64 && tcount > 0 {
 			proof: Switch_Range_Proof = ---
 			proof.remaining = SWITCH_RANGE_BUDGET

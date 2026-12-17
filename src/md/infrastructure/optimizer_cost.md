@@ -68,6 +68,20 @@ Use one conditional branch in release when the upper comparison is the only work
 Both failure edges must lead to the same block. Preserve the success edge and its allocation.
 Keep the original comparisons if the success block reuses their flags.
 
+The same selection applies to two branches that exit on a byte below or above the interval.
+Normalize the in-range edge before choosing a fall-through. Keep the existing blocks and phi inputs.
+
+## Byte classification with multiple destinations
+
+A long comparison tree can classify one byte with a table instead of walking several conditional branches.
+Use the existing switch representation when the tree covers enough distinct destinations.
+Enumerate the complete byte domain so no guard or arithmetic offset is necessary.
+Use the register of a zero-extending byte load directly as the table index.
+Merge blocks with a single predecessor. Move at most one nontrapping addition or subtraction before the dispatch.
+This keeps speculation bounded when comparison groups carry different scalar loop state.
+Preserve comparisons with other uses.
+Leave switch targets with phis to the existing chain rules.
+
 An alternative for the text generator replaced `rep movsb` for one to sixteen bytes with two scalar loads and stores.
 The three size tests added about 3.5 million branch misses per run. Do not select this alternative for dynamic lengths.
 
