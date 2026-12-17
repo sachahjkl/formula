@@ -258,3 +258,19 @@ Disable the cache, discard 60 warm-up pairs, and check each binary against its o
 On 248,883 lines, the median fell from 250.65 to 249.35 ms (48/80 wins, paired median saving 0.50 ms).
 The final 24 median was 247.90 ms. Only 37 of 80 builds reached one million lines/s.
 The full median reached 998,127 lines/s and missed the gate by 0.467 ms.
+
+## Private name filter at 935ce5e7
+
+Use the release compiler to build the same 248,886 lines at `935ce5e7` with 16 threads and no cache.
+Compare the compiler at `11af47c7` against the new fixed point. Alternate the order and discard 60 warm-up pairs.
+For each mode both compilers produced the same bytes as the single-thread reference.
+
+| Output | Reference (ms) | Candidate (ms) | Wins | Final 24 (ms) | At floor | Lines/s |
+|---|---:|---:|---:|---:|---:|---:|
+| Debug | 183.60 | 183.55 | 36/80 | 183.45 | 80/80 | 1,355,958 |
+| Release | 239.75 | 238.10 | 58/80 | 248.10 | 66/80 | 1,045,300 |
+
+The release paired median saving was 1.45 ms. The debug series shows no clear improvement.
+Both release compilers reached the floor in this series. Do not attribute the difference between sessions to the filter.
+All 43 Linux steps passed. The differential fuzzer reported no findings for seeds 125700 through 127699.
+The 32 benchmark executables matched those at `11af47c7` byte for byte.
