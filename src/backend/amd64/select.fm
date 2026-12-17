@@ -114,7 +114,9 @@ Ssa_Emitter :: struct {
 	area_patch_count: u32,
 	area_patch_cap:   u32,
 	// Value use counts (for fused compare+branch)
-	use_counts: []u32,
+	use_counts:         []u32,
+	select_flags:       u8,
+	select_flags_valid: bool,
 	// The compare that the branch at the end of each block reads, when the selection fuses the two into `cmp` and
 	// `jcc`: the compare is the instruction before the branch, and the branch is its only use. `NO_VALUE` for none.
 	fused_compares: []ir.Value_Id,
@@ -993,6 +995,10 @@ ssa_invert_cc :: proc(cc: u8) -> u8 {
 	return cc ~ 1
 }
 
+// Bit 31 marks adjacent operands of an add or two selects that share a comparison.
+SSA_PAIR_MARK :: u64(1) << 31
+SSA_PAIR_VALUE_MASK :: u32(SSA_PAIR_MARK - 1)
+
 // Counts the uses of each value of the blocks of the allocation. In release, also writes into `pairs` each comparison
 // just after a load or a bitwise and, each select just after a comparison, scalar arithmetic just after its right
 // operand load, and each bitwise and just after a shift to the right, as `user << 32 | value`. The uses decide which values their user writes
@@ -1041,7 +1047,7 @@ ssa_count_uses :: proc(fn: ^ir.Ir_Function, alloc: ^backend.Register_Allocation,
 					operand := operands[j]
 					if fn.ops[operand] != .Multiply && fn.ops[operand] != .Shift_Left do continue
 					next := k > 0 && list.items[k - 1] == operand
-					pairs[pair_count] = u64(v) << 32 | u64(operand) | (u64(1) << 31 if next else 0)
+					pairs[pair_count] = u64(v) << 32 | u64(operand) | (SSA_PAIR_MARK if next else 0)
 					pair_count       += 1
 				}
 
@@ -1065,7 +1071,11 @@ ssa_count_uses :: proc(fn: ^ir.Ir_Function, alloc: ^backend.Register_Allocation,
 				case: pair = previous_op == .Load || previous_op == .Bit_And
 				}
 				if pair {
-					pairs[pair_count] = u64(v) << 32 | u64(list.items[k - 1])
+					previous     := list.items[k - 1]
+					shares_flags := op == .Select && k + 1 < list.count && fn.ops[list.items[k + 1]] == .Select &&
+					ir.ir_operand(fn, ir.Value_Id(fn.operand_a[list.items[k + 1]])) == previous &&
+					!ir.ir_type_in_float_register(fn.types[list.items[k + 1]])
+					pairs[pair_count] = u64(v) << 32 | u64(previous) | (SSA_PAIR_MARK if shares_flags else 0)
 					pair_count       += 1
 				}
 			}
@@ -1110,10 +1120,10 @@ ssa_shift_folds :: proc(fn: ^ir.Ir_Function, use_counts: []u32, and: ir.Value_Id
 }
 
 // True when the comparison `compare`, just before the select `select` that it is the condition of, is written by
-// the select: `cmp`, then `cmovcc`. The select is its only use, and both are integers: a comparison of floats needs
+// the select: `cmp`, then `cmovcc`. Both are integers: a comparison of floats needs
 // two flags.
-ssa_compare_folds :: proc(fn: ^ir.Ir_Function, use_counts: []u32, select: ir.Value_Id, compare: ir.Value_Id) -> bool #no_bounds_check {
-	if use_counts[compare] != 1 || ir.ir_operand(fn, ir.Value_Id(fn.operand_a[select])) != compare do return false
+ssa_compare_folds :: proc(fn: ^ir.Ir_Function, select: ir.Value_Id, compare: ir.Value_Id) -> bool #no_bounds_check {
+	if ir.ir_operand(fn, ir.Value_Id(fn.operand_a[select])) != compare do return false
 	kind         := fn.types[select]
 	operand_kind := fn.types[ir.ir_operand(fn, ir.Value_Id(fn.operand_a[compare]))]
 	return kind != .Void && !ir.ir_type_is_float(kind) && !ir.ir_type_is_vector(kind) && !ir.ir_type_is_float(operand_kind)
@@ -3757,11 +3767,20 @@ ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: ir.Block_Id, v: ir.Value_Id,
 		if em.folded[cond] {
 			// The comparison just before writes the flags that `cmovcc` reads (`ssa_compare_folds`): it comes first,
 			// while its operands still hold their values, then the operands of the select, with no write of the flags.
-			cc, _, _ := ssa_emit_compare_flags(em, cond)
-			tv_home  := ssa_register_home(em, tv)
+			cc := em.select_flags
+			if em.select_flags_valid {
+				em.select_flags_valid = false
+			} else {
+				cc, _, _ = ssa_emit_compare_flags(em, cond)
+				if em.use_counts[cond] == 2 {
+					em.select_flags       = cc
+					em.select_flags_valid = true
+				}
+			}
+			tv_home := ssa_register_home(em, tv)
 			// A predicted branch can let the index load run before the condition is known.
 			// If neither input already holds the result register, keep the conditional move.
-			if v == em.dispatch_select && dst != encoder.RAX {
+			if v == em.dispatch_select && dst != encoder.RAX && em.use_counts[cond] == 1 {
 				fv_home := ssa_register_home(em, fv)
 				if dst == tv_home || dst == fv_home {
 					keep_true := dst == tv_home
@@ -5044,15 +5063,15 @@ ssa_emit_procedure :: proc(cg: ^backend.Codegen, sym_id: u32) -> bool #no_bounds
 		user := ir.Value_Id(load_compare_pairs[index] >> 32)
 		op   := fn.ops[user]
 		kind := fn.types[user]
-		// Integer addition pairs can carry the adjacency bit instead of a plain value ID.
 		if op == .Bit_And || (op == .Add && kind == .Integer_64) do continue
-		value := ir.Value_Id(u32(load_compare_pairs[index]))
+		value := ir.Value_Id(u32(load_compare_pairs[index]) & SSA_PAIR_VALUE_MASK)
 		if (op == .Add || op == .Subtract || op == .Multiply) && ir.ir_type_is_float(kind) {
 			if use_counts[value] == 1 && (fn.flags[value] & ir.FLAG_VOLATILE) == 0 do folded[value] = true
 			continue
 		}
 		if op == .Select {
-			if ssa_compare_folds(&fn, use_counts, user, value) do folded[value] = true
+			share := u32((load_compare_pairs[index] & SSA_PAIR_MARK) != 0)
+			if use_counts[value] == 1 + share && ssa_compare_folds(&fn, user, value) do folded[value] = true
 			continue
 		}
 		a := ir.ir_operand(&fn, ir.Value_Id(fn.operand_a[user]))
@@ -5071,7 +5090,7 @@ ssa_emit_procedure :: proc(cg: ^backend.Codegen, sym_id: u32) -> bool #no_bounds
 	for index in 0..<pair_count {
 		user := ir.Value_Id(load_compare_pairs[index] >> 32)
 		if fn.ops[user] != .Bit_And || !folded[user] do continue
-		value := ir.Value_Id(u32(load_compare_pairs[index]))
+		value := ir.Value_Id(u32(load_compare_pairs[index]) & SSA_PAIR_VALUE_MASK)
 		if ssa_shift_folds(&fn, use_counts, user, value) do folded[value] = true
 	}
 
@@ -5087,8 +5106,8 @@ ssa_emit_procedure :: proc(cg: ^backend.Codegen, sym_id: u32) -> bool #no_bounds
 		for index in 0..<pair_count {
 			user := ir.Value_Id(load_compare_pairs[index] >> 32)
 			if fn.ops[user] != .Add || fn.types[user] != .Integer_64 do continue
-			value := ir.Value_Id(u32(load_compare_pairs[index]) & 0x7FFF_FFFF)
-			next  := (load_compare_pairs[index] & (u64(1) << 31)) != 0
+			value := ir.Value_Id(u32(load_compare_pairs[index]) & SSA_PAIR_VALUE_MASK)
+			next  := (load_compare_pairs[index] & SSA_PAIR_MARK) != 0
 			if !ssa_scaled_add(&fn, &alloc, use_counts, user, value) || folded[value] || scaled[value] > 0 do continue
 			// One operand of the add gives its scale: the selection computes the other one in a register.
 			other := ir.ir_operand(&fn, ir.Value_Id(fn.operand_b[user]))

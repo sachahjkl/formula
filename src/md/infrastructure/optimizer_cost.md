@@ -101,6 +101,52 @@ Never speculate a trap, a volatile access or an effect. Evaluate cache locality 
 A future optional profile needs stable identities and a source fingerprint. Reject stale records.
 Keep profiling and expensive schedule exploration out of the default release budget.
 
+When a guarded comparison reads two indexed cells and chooses one index, carry the chosen value as well.
+Match both reads to the first read at the join. Keep their order and the original guard.
+On the edge that skips the comparison, execute the original read after the guard.
+Convert the index choice to a select only when its two paths contain no work.
+Do not use a volatile or atomic read. Limit the rewrite to one index phi and one scalar read.
+Check the entire join for additional phis. Keep the guard distinct from the join.
+Check dominance after resolving replacements. Require each same-block definition to precede its new use.
+Keep the original form when a memory operation or another effect separates the compared reads from the branch.
+On amd64, let two adjacent integer selects share the flags of their sole comparison.
+Each select must preserve flags while preparing its operands and moving its result.
+When both reads use one base and one scaled index with distinct constant offsets, share the scale operation.
+Encode each offset in its memory displacement. Use only full-width wrapping address arithmetic.
+
+When a join selects between an unchanged value and one wrapping addition, inspect the condition's incoming edges.
+If each edge supplies a constant condition and only one edge needs the add, compute it on that edge.
+Translate operands from local phis to their incoming values. Keep other join work in place.
+Require direct jumps to the join and a single use of the add. This avoids copying work or adding blocks.
+
+### Measurements at f96d2fb0
+
+Compare with the release compiler at `f96d2fb0` on CPU 3 of the Xeon E-2388G. Use baseline amd64 and two compiler threads.
+Disable the compiler cache and ASLR. Alternate the order and move the stack by 16 bytes.
+Each row reports changes from the same reference. The experiments are cumulative except for the rejected value numbering sweep.
+The entries give paired median changes in user cycles, user instructions and no-cache build cycles.
+The code sizes are the bytes of `dijkstra` and `main` in the two programs, excluding section padding.
+
+| Candidate | Positions | `graph_dijkstra`: cycles / instructions / build cycles | Bytes | `hash`: cycles / instructions / build cycles | Bytes |
+|---|---:|---:|---:|---:|---:|
+| Reference | — | — | 1,270 | — | 788 |
+| Affine pair before the latch | 13 | +0.76% / 0.00% / +0.36% | 1,270 | −0.67% / 0.00% / −0.13% | 788 |
+| Second value numbering sweep | 13 | +0.43% / 0.00% / −0.27% | 1,270 | −0.14% / 0.00% / +0.32% | 788 |
+| Carry the chosen load | 13 | +13.31% / +14.47% / +0.36% | 1,302 | −0.37% / 0.00% / +0.54% | 788 |
+| Share the comparison flags | 13 | −11.70% / −3.25% / +0.98% | 1,213 | −0.10% / 0.00% / +1.20% | 788 |
+| Move the additions to the edges | 13 | −9.05% / −3.25% / −0.34% | 1,213 | −4.95% / −13.38% / +1.04% | 762 |
+| Share the scaled address | 21 | −20.60% / −14.22% / +0.61% | 1,197 | −4.94% / −13.38% / +0.20% | 762 |
+
+The final candidate wins 21 and 16 of the 21 cycle pairs, respectively. All outputs match the reference.
+The final no-cache program builds use 0.38% and 0.75% more user instructions.
+On the compiler sources, seven no-cache release build pairs use 0.24% fewer user instructions and 0.33% fewer paired user cycles.
+Four pairs favor the candidate in cycles. This series does not establish a compilation speed change.
+
+Carrying the load alone produced two Boolean tests and additional register moves.
+Sharing the flags removed both tests. Sharing the address then replaced two scaled address calculations with one.
+The second value numbering sweep changed neither benchmark relative to the affine candidate.
+The affine pair shortened the arithmetic dependency but did not show a clear cycle gain in isolation.
+
 ### Work between indirect jumps
 
 A jump table can target a phi copy block instead of the case body. A reload in that block
@@ -238,6 +284,7 @@ When a loop applies the same wrapping multiply and add twice, express the next l
 `(x * a + b) * a + b = x * (a * a) + (b * a + b)` modulo the word width.
 Keep intermediate results with other uses. The two updates then run independently when both results are needed.
 Only rewrite a same-block pair that feeds the header phi and whose second product has one use.
+The pair can execute before the back-edge block. Its operands already dominate the rewritten instructions.
 
 ## Bit operation measurements at bec7caf3
 
