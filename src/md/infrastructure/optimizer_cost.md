@@ -2,6 +2,9 @@
 
 ## Decision
 
+A2007 reserves symbol zero as a permanent noncandidate. Map out-of-range encodings to this entry
+before the candidate lookup. The hot scan then branches only on a candidate hit.
+
 Start with an opt-in `formula ir <file> <procedure> --release --cost` report on actual compiler IR.
 Keep cost walks and allocations out of normal builds. Report the stage, scope, units, limits and reason for each decision.
 A score never establishes legality. An SSA dependence chain is not a machine schedule.
