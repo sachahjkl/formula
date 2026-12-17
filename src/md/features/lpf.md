@@ -8,6 +8,8 @@ Report a declaration or one ordered witness. Include the selection of a default 
 If a search stops at a known call, retain its location as a frontier, not a witness.
 Do not label an ordinary procedure unknown just because implicit calls are outside the search.
 Only a complete negative proof permits Absent. Drop an oversized proof as a unit and report the limit.
+After a semantic error, trust only an unambiguous binding to a written declaration for its explicit contracts.
+Do not traverse partially checked bodies. Return Unchecked instead of carrying a path over from an older revision.
 Keep the 256-node search budget and at most 32 source steps. Never reopen a file for a location.
 
 Hover, definition, completion and diagnostics for the same document share a checked snapshot.
