@@ -508,3 +508,47 @@ The cycle columns give independent medians in millions. The last column gives th
 | threaded_vm | 114.13 | 129.17 | 0.8839 |
 | trees | 180.20 | 210.07 | 0.8582 |
 | words | 563.33 | 487.23 | 1.1477 |
+
+## Interval exchange under loop pressure
+
+A linear scan can evict a value for one temporary even when several disjoint values fit better in that register.
+After the release scans, revisit a nested loop whose header defines a phi and its back-edge operand.
+At least one must spill. Only exchange intervals in integer procedures without interval splits.
+Keep allocations outside that block fixed. A procedure-wide exchange can spill one whole loop to benefit another.
+For each register, compare the resident intervals with the spilled intervals that can use it.
+Use weighted interval scheduling to select a compatible sequence for the entire register.
+Keep the existing sequence on a tie. Use fixed bounds for the procedure size and the number of sweeps.
+
+A loop header and its back-edge operand can share a location when their live intervals do not overlap.
+The back-edge copy runs every iteration. Count it separately from transfers at loop entry and exit.
+For a spilled pair, reserve the earlier interval's slot at the later interval's start.
+The gap remains available to other spills that end before the reservation.
+
+Only exchange registers in the allocator's ordinary pool. The selector keeps its scratch registers.
+An opcode alone does not determine which scratch registers an instruction writes.
+A reload, a rematerialized operand or a folded instruction can write another scratch register.
+Reuse a cached spill only when the other operand already has a register and the ALU operation can use either operand as its destination.
+
+The discarded scratch-loan prototype reduced median paired ChaCha20 cycles by 8.21% against `bec7caf3`.
+Measurements ran on CPU 1 of the Xeon E-2388G.
+The candidate won all 13 pairs. The independent medians were 659.13 million for the reference,
+605.08 million for the candidate and 547.54 million for Clang 18.1.8 at `-O2 -march=x86-64`.
+The candidate lost all 13 pairs against Clang. Each execution produced the same checksum.
+The disassembly has 27 stack references between the first and last rotations for the reference,
+17 for the candidate and 8 for Clang.
+
+Reject exchanging intervals across the whole procedure. That form took 10.10% fewer cycles in ChaCha20
+but increased the user instruction count in `bigint_mul` from 530 million to 1,556 million.
+With the exchange confined to the loop header, `bigint_mul` and `regpressure` keep their reference executables.
+On the same compiler sources, a single-threaded release build uses 0.085% more user instructions
+at the median of three pairs.
+
+Without the loans and the new cache rule, the ChaCha20 executable matches `bec7caf3` byte for byte.
+With the restricted cache rule, ChaCha20 has 19 stack references and uses 2.79% fewer paired cycles.
+The median cycle counts were 897.11 million for the reference, 873.86 million for the candidate
+and 722.59 million for Clang. Use 13 execution sets on CPU 1, with ASLR off and 16 bytes between stack positions.
+The paired changes for `nqueens` and `words` were +0.17% and +0.79%.
+The `words` executables match, and the `nqueens` instruction counts match within a few instructions.
+
+The pressure test in `tests/opt_regalloc_pressure.fm` compares all 18 values against `#run`.
+The release allocation puts the three permuted phis in distinct stack slots and copies them in a cycle.

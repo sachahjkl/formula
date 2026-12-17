@@ -1219,6 +1219,7 @@ Ra_Interval :: struct {
 	no_call:        bool, // crosses a Call
 	no_wide_result: bool, // crosses a Divide/Remainder
 	no_block:       bool, // crosses a Copy/Zero/Move_Memory/Fill_Zero that uses the block registers, or a call
+	cyclic_partner: u16, // interval index plus one; zero means no paired back-edge operand
 	weight:         u64,
 	used_in_loops:  u64, // bitmask of hot loops (0..63) where this value is defined or used
 	pass_through_loops: u64, // bitmask of hot loops (0..63) spanned with zero uses inside
@@ -2086,6 +2087,153 @@ ra_linear_scan_pass :: proc(
 }
 
 @(private = "file")
+ra_interval_forbidden :: proc(cfg: ^Ra_Scan_Config, interval: ^Ra_Interval) -> u32 {
+	forbidden := interval.call_general if interval.no_call else u32(0)
+	if interval.no_block do forbidden |= cfg.block_registers
+	if interval.no_wide_result do forbidden |= cfg.wide_result_registers
+	return forbidden
+}
+
+// Each sweep can exchange several disjoint intervals for one resident interval.
+@(private = "file", cold)
+ra_exchange_intervals :: proc(
+	cfg: ^Ra_Scan_Config, registers: []u8, function: ^ir.Ir_Function, graph: ^ir.Ir_Cfg,
+	val_to_iv: [^]u32, value_blocks: [^]ir.Block_Id, loop_mask: [^]u64,
+) -> u32 #no_bounds_check {
+	LIMIT :: 512
+	PINNED_PRIORITY :: u64(1) << 54
+	count := cfg.iv_count^
+	if count > LIMIT || function.value_count > LIMIT * 2 do return 0
+
+	hot_spill := false
+
+	for index in u32(0)..<count {
+		interval := &cfg.ivs[index]
+		if !interval.is_float && registers[interval.value] == SPILLED && (interval.used_in_loops & cfg.nested_loops) != 0 {
+			hot_spill = true
+			break
+		}
+	}
+
+	if !hot_spill do return 0
+
+	successor: [LIMIT]u32 = ---
+	score: [LIMIT + 1]u64 = ---
+	take: [LIMIT]bool     = ---
+	partner: [LIMIT]u32   = ---
+	partner_weight: [LIMIT]u64 = ---
+	region := ir.NO_BLOCK
+
+	for index in u32(0)..<count do partner[index] = RA_NO_INTERVAL
+
+	for index in u32(0)..<count {
+		interval := &cfg.ivs[index]
+		value    := interval.value
+		block    := value_blocks[value]
+		if interval.is_float || (loop_mask[block] & cfg.nested_loops) == 0 do continue
+		if function.ops[value] != .Phi || partner[index] != RA_NO_INTERVAL do continue
+		list := function.operand_c[value]
+		if list == u32(ir.NO_VALUE) do continue
+		preds := &function.block_predecessors[block]
+		if function.extra.items[list] != preds.count do continue
+
+		for edge in u32(0)..<preds.count {
+			pred := preds.items[edge]
+			if (loop_mask[pred] & loop_mask[block] & cfg.nested_loops) == 0 do continue
+			if !ir.ir_cfg_dominates(graph, block, pred) do continue
+			arg := ir.ir_operand(function, ir.Value_Id(function.extra.items[list + 1 + edge]))
+			if u32(arg) >= cfg.vcount do continue
+			other := val_to_iv[arg]
+			if other >= count || partner[other] != RA_NO_INTERVAL do continue
+			reaching := &cfg.ivs[other]
+			if reaching.is_float || interval.end > reaching.start || value_blocks[arg] != block do continue
+			partner[index], partner[other] = other, index
+			weight := ra_depth_weight(graph.block_depths[pred])
+			partner_weight[index], partner_weight[other] = weight, weight
+			if region == ir.NO_BLOCK && (registers[value] == SPILLED || registers[arg] == SPILLED) do region = block
+			break
+		}
+	}
+
+	if region == ir.NO_BLOCK do return 0
+
+	for index in u32(0)..<count {
+		interval := &cfg.ivs[index]
+		if value_blocks[interval.value] != region {
+			partner[index] = RA_NO_INTERVAL
+		} else if partner[index] != RA_NO_INTERVAL {
+			interval.cyclic_partner = u16(partner[index] + 1)
+		}
+	}
+
+	for index in u32(0)..<count {
+		end       := cfg.ivs[cfg.sorted[index]].end
+		low, high := index + 1, count
+
+		for low < high {
+			middle := (low + high) / 2
+			if cfg.ivs[cfg.sorted[middle]].start < end do low = middle + 1
+			else do high = middle
+		}
+
+		successor[index] = low
+	}
+
+	used := u32(0)
+
+	for _ in 0..<3 {
+		for pool_index in u32(0)..<cfg.gpr_count {
+			register    := cfg.gpr_pool[pool_index]
+			bit         := u32(1) << register
+			score[count] = 0
+
+			for cursor := count; cursor > 0; cursor -= 1 {
+				index := cursor - 1
+				interval_index := cfg.sorted[index]
+				interval       := &cfg.ivs[interval_index]
+				home        := registers[interval.value]
+				score[index] = score[cursor]
+				take[index]  = false
+				if interval.is_float || (home != register && home != SPILLED) do continue
+				pinned := value_blocks[interval.value] != region
+				if pinned && home != register do continue
+				forbidden := ra_interval_forbidden(cfg, interval)
+				if (forbidden & bit) != 0 do continue
+				weight := interval.weight
+				other  := partner[interval_index]
+				if other != RA_NO_INTERVAL && registers[cfg.ivs[other].value] == register {
+					weight += partner_weight[interval_index]
+				}
+				kept := score[successor[index]] + weight * (LIMIT + 1) + u64(home == register)
+				if pinned do kept += PINNED_PRIORITY
+				if kept > score[index] {
+					score[index] = kept
+					take[index]  = true
+				}
+			}
+
+			next := u32(0)
+
+			for index in u32(0)..<count {
+				interval := &cfg.ivs[cfg.sorted[index]]
+				if interval.is_float do continue
+				home := registers[interval.value]
+				if index == next && take[index] {
+					next  = successor[index]
+					used |= bit
+					registers[interval.value] = register
+				} else {
+					if index == next do next += 1
+					if home == register do registers[interval.value] = SPILLED
+				}
+			}
+		}
+	}
+
+	return used
+}
+
+@(private = "file")
 ra_assign_spill_slots :: proc(
 	function: ^ir.Ir_Function,
 	ivs: [^]Ra_Interval,
@@ -2097,9 +2245,11 @@ ra_assign_spill_slots :: proc(
 	frame_used_in: u32,
 ) -> u32 #no_bounds_check {
 	Spill_Slot :: struct {
-		offset: i32,
-		end:    u32,
-		size:   u32,
+		offset:     i32,
+		end:        u32,
+		size:       u32,
+		next_start: u32,
+		next_value: ir.Value_Id,
 	}
 	frame_used := frame_used_in
 	spill_slots: [RA_MAX_SPILL_SLOTS]Spill_Slot = ---
@@ -2113,16 +2263,35 @@ ra_assign_spill_slots :: proc(
 			batch_end += 1
 		}
 
-		// Pass 1: let intervals with a spilled hint or spilled Phi incoming operand claim that slot first (zero stack-to-stack copies!).
+		// Claim reservations before any hint or ordinary reuse.
+		for bi := si; bi < batch_end; bi += 1 {
+			iv := &ivs[sorted[bi]]
+			if iv.cyclic_partner == 0 || vreg[iv.value] != SPILLED || vslot[iv.value] != 0 do continue
+			partner := &ivs[iv.cyclic_partner - 1]
+			if partner.start >= iv.start || vslot[partner.value] == 0 do continue
+
+			for spi in u32(0)..<spill_count {
+				slot := &spill_slots[spi]
+				if slot.next_start == 0 || slot.next_value != iv.value do continue
+				vslot[iv.value] = slot.offset
+				slot.end        = iv.end
+				slot.next_start = 0
+				break
+			}
+		}
+
+		// Pass 1: let intervals with a spilled hint or spilled Phi incoming operand claim that slot first.
 		for bi := si; bi < batch_end; bi += 1 {
 			iv := &ivs[sorted[bi]]
 			if vreg[iv.value] != SPILLED || vslot[iv.value] != 0 do continue
+			if iv.cyclic_partner != 0 && vreg[ivs[iv.cyclic_partner - 1].value] == SPILLED do continue
 			sz := u32(64) if function.types[iv.value] == .Vector_512 else (u32(32) if function.types[iv.value] == .Vector_256 else (u32(16) if function.types[iv.value] == .Vector_128 else u32(8)))
 			if iv.hint != ir.NO_VALUE && u32(iv.hint) < vcount && vreg[iv.hint] == SPILLED && vslot[iv.hint] != 0 {
 				hoff := vslot[iv.hint]
 
 				for spi in u32(0)..<spill_count {
-					if spill_slots[spi].offset == hoff && spill_slots[spi].size == sz && spill_slots[spi].end <= iv.start {
+					if spill_slots[spi].offset == hoff && spill_slots[spi].size == sz && spill_slots[spi].end <= iv.start &&
+					(spill_slots[spi].next_start == 0 || iv.end <= spill_slots[spi].next_start) {
 						vslot[iv.value]      = hoff
 						spill_slots[spi].end = iv.end
 						break
@@ -2140,7 +2309,8 @@ ra_assign_spill_slots :: proc(
 							hoff := vslot[arg]
 
 							for spi in u32(0)..<spill_count {
-								if spill_slots[spi].offset == hoff && spill_slots[spi].size == sz && spill_slots[spi].end <= iv.start {
+								if spill_slots[spi].offset == hoff && spill_slots[spi].size == sz && spill_slots[spi].end <= iv.start &&
+								(spill_slots[spi].next_start == 0 || iv.end <= spill_slots[spi].next_start) {
 									vslot[iv.value]      = hoff
 									spill_slots[spi].end = iv.end
 									break
@@ -2160,11 +2330,22 @@ ra_assign_spill_slots :: proc(
 			if vreg[iv.value] != SPILLED || vslot[iv.value] != 0 do continue
 			sz     := u32(64) if function.types[iv.value] == .Vector_512 else (u32(32) if function.types[iv.value] == .Vector_256 else (u32(16) if function.types[iv.value] == .Vector_128 else u32(8)))
 			reused := false
+			reserve_start := u32(0)
+			reserve_value := ir.NO_VALUE
+			if iv.cyclic_partner != 0 {
+				partner := &ivs[iv.cyclic_partner - 1]
+				if partner.start > iv.start && vreg[partner.value] == SPILLED {
+					reserve_start, reserve_value = partner.start, partner.value
+				}
+			}
 
 			for spi in u32(0)..<spill_count {
-				if spill_slots[spi].size == sz && spill_slots[spi].end <= iv.start {
-					vslot[iv.value]      = spill_slots[spi].offset
-					spill_slots[spi].end = iv.end
+				slot := &spill_slots[spi]
+				if slot.size == sz && slot.end <= iv.start &&
+				(slot.next_start == 0 || (reserve_start == 0 && iv.end <= slot.next_start)) {
+					vslot[iv.value] = slot.offset
+					slot.end        = iv.end
+					if reserve_start != 0 do slot.next_start, slot.next_value = reserve_start, reserve_value
 					reused = true
 					break
 				}
@@ -2176,7 +2357,7 @@ ra_assign_spill_slots :: proc(
 				off       := -i32(frame_used)
 				vslot[iv.value] = off
 				if spill_count < RA_MAX_SPILL_SLOTS {
-					spill_slots[spill_count] = Spill_Slot {offset = off, end = iv.end, size = sz}
+					spill_slots[spill_count] = Spill_Slot {offset = off, end = iv.end, size = sz, next_start = reserve_start, next_value = reserve_value}
 					spill_count += 1
 				}
 			}
@@ -2694,6 +2875,8 @@ register_allocate :: proc(function: ^ir.Ir_Function, arena: ^memory.Arena, conve
 
 		used_gpr_mask = dispatch.used_registers
 		any_spilled   = dispatch.spill_cost != 0
+	} else if release && any_spilled && !has_float_interval && nested_loops != 0 && (!split || split_state.count == 0) {
+		used_gpr_mask |= ra_exchange_intervals(&scan_cfg, vreg, function, &cfg, val_to_iv, vblock, block_loop_mask)
 	}
 
 	// Lay out stack frame:
