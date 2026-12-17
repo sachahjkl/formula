@@ -153,7 +153,8 @@ Skip programs with compile-time execution or generation directives, resources, u
 Only the loader knows which files are source inputs. A leading angle bracket can be part of a real file name.
 Do not publish linked images. An unreadable entry fails verification. Only an absent entry can initialize the cache.
 Keep qualification runs independent. Check the stored image digest before restoring it to the normal job path.
-With `--cache verify`, emit and compare before running. The cache holds compiler output, never a pass or captured output.
+With `--cache verify`, emit and compare before running. The executable record holds compiler output only.
+Only the separate [closed suite experiment](program_properties.md#5-test-reuse-explain-eligibility-without-suppressing-a-run) can record a complete success.
 The child still sees the current environment, filter and files. A failed test can reuse the same code and fail again.
 
 ## Explaining test reuse

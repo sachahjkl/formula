@@ -394,7 +394,34 @@ If a process dies before the summary, mark that image incomplete. Never invent p
 **Gate for reusing a verdict.** Time eligibility, image hashing and execution separately. If no eligible group saves time, stop.
 Before reusing a verdict, require a deterministic runner, an exact identity for the image and all observations, complete output semantics,
 and a forced replay comparison. Include target features, runtime policy and ordered tests. Filesystem failures and interrupted runs forbid publication.
-An image hit cannot bypass `code_test_file_status`, negative diagnostics or IR assertions. No persistent verdict format is approved.
+An image hit cannot bypass `code_test_file_status`, negative diagnostics or IR assertions.
+
+**Closed runner experiment.** On native Linux, admit one checked file of nullary tests and direct integer helpers.
+Use the scalar proof on checked nodes and bindings. The report can stop at an expectation boundary.
+The runner instead requires intrinsic assertions and checks every argument, assignment and helper body.
+Only initialized private integer slots and integer parameters can supply local values.
+Reject default arguments, implicit callbacks, contracts, unresolved targets, indirect storage and non-procedure declarations.
+Expand each direct call with its parent index. A repeated ancestor is a cycle. Bound call depth, expanded calls and node visits.
+Any incomplete proof selects the ordinary runner. Reject filters, known faults, trap children and imports.
+Generate direct calls in table order and a completion exit code.
+The static ELF startup sets up the process and calls the entry. No test can observe that state.
+Only private scalar locals exist. There are no callbacks, initializers or cleanup registrations.
+The loader injects the failure handler. Match its two sources byte for byte with the compiler's copies.
+Only a failed assertion calls it. The prelude type table is inaccessible without reflection.
+Success has empty output. A signal, timeout, other status or output cannot establish completion.
+Recheck the source identity and test list in the second program. Match each checked runner call to the selected symbol in order.
+Keep the failure handler's message, source location and procedure in the output. Never infer closure from the scalar report.
+
+Bind a disposable success marker to the executable cache key and all final static ELF bytes, including applied relocations.
+Require an intact executable record for a hit. Verify mode forces execution. Never use a marker for a subset.
+Keep the marker outside the compiler qualification path. Count executed and reused tests per mode.
+Measure proof, marker lookup and execution separately.
+
+On Linux amd64, the debug compiler ran the two invoice tests from `tests/build_cache.fm:closed_suite_reuse`.
+Eleven rounds alternated verify, always and never with `--threads 2 --mode debug --reuse-results --format json`.
+Median per-file times were 2.9 ms, 1.4 ms and 2.7 ms respectively. A hit spent 28 µs on proof
+and 264 µs on key calculation and marker lookup. Median uncached child execution took 1,269 µs.
+These times exclude compiler startup. They measure this small suite only.
 
 ## 6. Arena diagnostics: ordering, not addresses
 

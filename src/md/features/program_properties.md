@@ -250,7 +250,7 @@ The bound procedure takes `(^Clock, int)` and returns `bool`. Check the read ord
 
 ## 5. Reuse of test results
 
-**Decision: reuse compilation work, never a verdict.** A passing test is an observation about an execution.
+**Decision: experiment with whole closed suites only.** A passing test is an observation about an execution.
 A procedure cache hit proves neither isolation nor repeatability. Absence of named effects is insufficient.
 
 Use one independently initialized test image as the candidate unit, including startup, ordered tests and teardown.
@@ -259,7 +259,7 @@ Begin with a closed integer arithmetic fixture including its runner. Require kno
 Reject host observations, address-dependent results, shared mutable state, threads, unknown calls and uncontrolled initialization.
 Until those conditions are enforceable, always execute. An opt-in annotation alone is not evidence.
 
-For a later experiment, hash the full pre-execution image and relocation description, runner and compiler identities, target features,
+For this experiment, hash the full pre-execution image and relocation description, runner and compiler identities, target features,
 mode, selected tests in order, and all declared and observed inputs. Use exact keys as in [module caching](modules.md).
 A missing input, unstable image or incomplete dependency list is a miss. Never publish failed, interrupted or partial runs.
 A hit can save execution only. Compare the cost of producing the key with the time saved before adding storage.
@@ -271,8 +271,31 @@ Keep compiler qualification and determinism checks independent of reuse.
 ### Command and accounting
 
 **Executable reuse.** With `--cache always`, the runner can restore the executable after both checks.
-With `--cache verify`, it rebuilds and compares a stored image. Both modes run the selected tests.
+With `--cache verify`, it rebuilds and compares a stored image. By default both modes run the selected tests.
 See [test inputs and exclusions](../infrastructure/tests_as_code.md#reusing-an-executable).
+
+**Whole-suite experiment.** Run `formula test file.fm --reuse-results --cache always` on Linux amd64.
+Write tests without parameters. Check results with `assert`. Each test can initialize and update several private integers.
+Direct helpers in the same file can take integers and return an integer. The compiler checks every reachable body.
+For example:
+
+```formula
+#module invoice
+line_total :: proc(price, quantity: int) -> int { return price * quantity }
+@(test)
+invoice_total :: proc() {
+	subtotal := line_total(125, 4)
+	delivery := 75
+	subtotal += line_total(50, 2)
+	assert(subtotal + delivery == 675)
+}
+```
+
+Imports, shared state, indirect memory access, recursion and unknown operations select the ordinary runner.
+On a hit, the runner skips the complete process after both checks. A filter or `--explain-reuse` selects the ordinary runner.
+Use `--cache never` for an uncached reference. Use `--cache verify` to compare the executable and force a replay.
+The terminal shows executed and reused counts per mode. JSON gives `tests_executed`, `tests_reused`,
+`proof_ns`, `key_ns` and `execution_ns`. An incomplete process has no confirmed count.
 
 **Verdict report.** The report counts table rows separately from executed tests.
 For example, the shift checks in `tests/arithmetic.fm` pass closed scalar values to `testing.expect_value`.
