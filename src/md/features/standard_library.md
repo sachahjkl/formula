@@ -71,6 +71,12 @@ For a positive limit and a nonempty separator, `split_n` stops searching after t
 
 Parent traversal stops at a root. A drive root keeps its separator because `C:` alone refers to the current directory on that drive. Only a letter followed by a colon introduces a drive.
 
+### Lexer storage
+
+The scanner writes into a token slice. Each token consumes at least one source byte, so one slot per byte plus one for EOF suffices. The scanner needs no capacity check in the token loop.
+
+`tokenize_into` checks this bound before scanning. On success, the token list borrows the used prefix of the caller's storage. On a scan error, the caller can reuse the storage, which can contain partial writes. The allocating entry points use the same scanner and own allocation, cleanup and shrink. If a shrink keeps the same address, keep the typed slice so `#run` retains its provenance.
+
 ## Layered architecture
 
 ### Layer 1: Freestanding core (zero OS imports)
