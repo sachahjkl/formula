@@ -33,6 +33,46 @@ On 2026-12-16, 231,860 lines took 229 ms at the median. Only 57 of 80 builds met
 The last 24 took 234.8 ms at the median. This is a historical result, not a budget for extra work.
 Keep the Modus code quality goal: at most 1.5 times LLVM's execution time on the comparison workloads.
 
+## Call-site hover at 91c30ffc
+
+Compare with `749b764b` on workhorse. The zero-C bootstrap, both Linux fixed points, documentation and all 43 test steps passed.
+The release image has SHA-256 `6813bdccffefc227ddee24321bc88d72757625733da43f16b9cef5a4ca303986`.
+The common input uses the reference source and library, which both compilers understand.
+Both compilers use their matching library for their own self-build. Disable the compiler cache for every build.
+
+### Elapsed time
+
+Alternate compiler order. Use CPU 4 for one thread. Use all hardware threads for 16.
+Discard two warm-up pairs per row. For each 16-thread release compiler row, discard 60 warm-up pairs instead.
+Compare every compiler output with its own single-thread reference and every single-file object with the original reference.
+The common compiler rows use the same source. Self-build rows include the difference in source size.
+
+| Input | Mode | Threads | Reference (ms) | Candidate (ms) | Faster pairs |
+|---|---|---:|---:|---:|---:|
+| Self-build | release | 16 | 235.00 | 237.75 | 17/80 |
+| Common compiler | release | 16 | 245.05 | 244.65 | 43/80 |
+| Self-build | debug | 1 | 651.85 | 658.70 | 2/8 |
+| Self-build | release | 1 | 1159.70 | 1179.30 | 1/8 |
+| Self-build | debug | 16 | 184.90 | 185.80 | 3/8 |
+| Single file | debug | 1 | 1016.75 | 987.65 | 8/8 |
+| Single file | release | 1 | 1121.55 | 1109.80 | 6/8 |
+| Single file | debug | 16 | 303.85 | 301.45 | 6/8 |
+| Single file | release | 16 | 319.55 | 317.75 | 4/8 |
+
+The candidate compiled 248,198 lines in 237.75 ms at the median: **1,043,945 lines/s**.
+Of 80 builds, 63 met the 248.198 ms limit. The last 24 took 246.65 ms at the median.
+The reference compiled 245,593 lines in 235.00 ms at the median.
+On identical compiler sources the median paired difference was 0.65 ms in favor of the candidate.
+The single-file debug and release builds improved at one thread. At 16 threads neither row establishes a consistent gain.
+Every measured and warm-up output matched its reference, including 80 single-file objects.
+A previous series at `c52d654a` overlapped application suites. Both compiler medians exceeded one second.
+Use the isolated series above for the gate.
+
+The CFG and SROA changes at `c52d654a` reduced instructions from 10,466,853,884 to 10,449,872,532 in one comparison with `1e31835c`.
+Both built the same source on CPU 4 in release mode. The outputs were identical.
+The first back edge supplies a dominance proof for loop construction. The member list also serves as the work queue.
+SROA rejects slots passed directly to calls before scanning the other instructions.
+
 ## Property integration at 1e31835c
 
 Compare the Linux amd64 release compilers at `749b764b` and `1e31835c` on workhorse.
