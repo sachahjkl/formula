@@ -242,3 +242,19 @@ The common input reached 1,005,272 lines/s on 248,654 lines (55/80 at the floor;
 The self-build reached 989,533 lines/s on 248,818 lines (19/80 at the floor; final 24 median 251.25 ms).
 The self-build missed the release gate by 2.632 ms. The common-input result does not replace that gate.
 The single-file debug improvement was most consistent with one thread. The other short series do not establish stable gains.
+
+## Qualification at 11af47c7
+
+The release compiler passed the zero-C bootstrap, all 43 Linux steps and differential seeds 123700 through 125699.
+All 32 baseline programs matched Clang. Relative to `6b23dfb6`, only `words` changed its executable.
+The release checksum was `d0ab388545e1938868adffcc7bd732b110c28b291191ce8b850c7bbe167bac38` (SHA-256).
+
+The shared syntax copy cursor and cached macro sizes reduced median paired cycles for single-threaded
+`check src/driver --release` by 2.68% (15 of 21 pairs). This is a phase result.
+The intermediate self-build at `092636bf` took 253.90 ms against 253.55 ms at `6b23dfb6`.
+
+After adding byte interval selection, alternate 16-thread release self-builds with `6b23dfb6` on workhorse.
+Disable the cache, discard 60 warm-up pairs, and check each binary against its own single-thread build.
+On 248,883 lines, the median fell from 250.65 to 249.35 ms (48/80 wins, paired median saving 0.50 ms).
+The final 24 median was 247.90 ms. Only 37 of 80 builds reached one million lines/s.
+The full median reached 998,127 lines/s and missed the gate by 0.467 ms.
