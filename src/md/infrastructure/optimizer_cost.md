@@ -678,6 +678,61 @@ The median user instruction count falls from 2.681 to 2.301 billion.
 `ecs_soa` and `matmul` keep the reference binaries. The first loop has indirect reads across position updates.
 The second already uses packed multiplication and addition.
 
+## Full unrolling of short dependent loop nests
+
+Give a leaf call a separate 160-instruction inline budget when it receives a stack slot and a constant.
+Inlining exposes constant arguments and fixed slice lengths without adding a procedure.
+Keep the ordinary budget at all other call sites. Do not extend the budget on targets that contract multiply-add.
+
+For a short counted natural loop containing another loop, plan a straight-line trace from its preheader.
+Use incoming phi values and constant integer arithmetic to decide each branch. Apply phi assignments in parallel.
+Require one entry, one exit, no call and no use of a loop definition outside the region.
+Bound both the number of instructions visited and the number of values emitted.
+Finish the proof before changing an edge. Copy loads, stores, checks and floating-point operations in order.
+
+Run the trace after SLP so short loop bodies keep their vector operations. Avoid a new round of load forwarding:
+forwarded stores can keep unrelated values live across many copies of a body. Skip the trace on targets that
+contract multiply-add, where moving definitions into one block can expose new fusions.
+
+### Measurements at 61d0d2d8
+
+Use CPU 5 of the Xeon E-2388G, baseline amd64 and two compiler threads. Disable ASLR and alternate
+the order over five stack positions, spaced by 16 bytes. Compare user cycles and instructions in pairs.
+All outputs match. The percentages below are medians of the five paired changes.
+
+| Program and change | Cycles | Instructions | Cycle wins |
+|---|---:|---:|---:|
+| `nbody`, call-site inlining alone | −5.38% | −3.45% | 5/5 |
+| `nbody`, early trace with load forwarding | +3.02% | −3.75% | 1/5 |
+| `nbody`, late trace and call-site inlining | −18.59% | −21.92% | 5/5 |
+| `spectral`, extract the high lane first | +0.33% | −3.48% | 1/5 |
+| `spectral`, also hoist an integer offset | −6.25% | −6.95% | 3/5 |
+
+In an earlier, faster series, the late trace reduced `nbody` cycles by 6.58% and won all five pairs.
+Keep the late trace. Its `main` grows from 2,196 to 5,060 bytes. The executable stays at 21,752 bytes.
+Hoisting the SLP pair alone and folding its scalar inputs into a packed load showed no stable gain between series.
+
+In the earlier series, the offset form of `spectral` won three of five pairs with a 0.21% cycle reduction.
+Keep the existing divider and extraction order. The final `spectral` executable is identical to the reference.
+The packed divider still computes two quotients per instruction. No alternative changes division precision.
+
+Measure the corresponding release program builds with `--cache never`. Use the same CPU and pairing order.
+The early trace and SLP trials for `nbody` use a separate set of five pairs.
+
+| Program and change | Build cycles | Build instructions |
+|---|---:|---:|
+| `nbody`, call-site inlining alone | +7.77% | +10.62% |
+| `nbody`, early trace with load forwarding | +27.85% | +45.18% |
+| `nbody`, hoist an SLP pair | −2.61% | +0.47% |
+| `nbody`, load the SLP pair directly | −7.59% | +0.10% |
+| `nbody`, late trace and call-site inlining | +15.17% | +24.13% |
+| `spectral`, extract the high lane first | +4.51% | +11.02% |
+| `spectral`, also hoist an integer offset | +8.56% | +11.77% |
+
+The median `nbody` build uses 14.99 million cycles for the reference, 16.06 for inlining and 17.49 for both changes.
+On the identical release compiler sources, the paired instruction change is +0.003% for the inline budget
+and +0.080% for both changes. Concurrent load varied, so the compiler build cycle counts do not establish a speed change.
+
 ## Measured code generation at f57a9e82
 
 Compare the release compilers at `81d87b0d` and `f57a9e82`. Use the original 32 benchmark sources.

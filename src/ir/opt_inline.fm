@@ -9,6 +9,7 @@
 #import "../backend"
 
 INLINE_MAX_CALLEE_INSTS :: 128
+INLINE_MAX_SPECIALIZED_INSTS :: 160
 INLINE_MAX_NONLEAF_INSTS :: 64
 INLINE_MAX_CALLER_INSTS :: 4096
 INLINE_LOWER_MAX_VALUES :: u32(512)
@@ -30,7 +31,7 @@ INLINE_CACHE_NEVER :: u8(1)
 // One form of a callee, prepared once and kept in the arena of the cache.
 Inline_Form :: struct {
 	refused:  bool, // the lowering or the legalization refused the callee
-	fits:     bool, // the limits of the inliner take it (`inline_form_fits`)
+	size:     Inline_Size,
 	function: Ir_Function, // the IR, when not refused
 	met:      []u32, // the deep form: each callee whose call the inlining inside it met
 }
@@ -65,7 +66,7 @@ inline_cache_tables_make :: proc(cache: ^Inline_Cache, arena: ^memory.Arena, sym
 // A callee that one caller prepared itself.
 Inline_Own :: struct {
 	symbol:   u32,
-	fits:     bool,
+	size:     Inline_Size,
 	function: Ir_Function,
 }
 
@@ -79,7 +80,10 @@ inline_refuse :: proc(cache: ^Inline_Cache, symbol: u32) #no_bounds_check {
 
 // True when the limits of the inliner take `function`: its instructions, with a lower limit when it calls, and its
 // returns.
-inline_form_fits :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
+@(private = "file")
+Inline_Size :: enum { Refused, Normal, Specialized }
+
+inline_form_size :: proc(function: ^Ir_Function) -> Inline_Size #no_bounds_check {
 	// A `Slot_End` emits no code.
 	instruction_count := u32(0)
 	return_count      := u32(0)
@@ -97,11 +101,12 @@ inline_form_fits :: proc(function: ^Ir_Function) -> bool #no_bounds_check {
 			if op == .Return do return_count += 1
 		}
 
-		limit := u32(INLINE_MAX_CALLEE_INSTS) if !has_call else u32(INLINE_MAX_NONLEAF_INSTS)
-		if instruction_count > limit || return_count > INLINE_MAX_RETURNS do return false
+		limit := u32(INLINE_MAX_SPECIALIZED_INSTS) if !has_call else u32(INLINE_MAX_NONLEAF_INSTS)
+		if instruction_count > limit || return_count > INLINE_MAX_RETURNS do return .Refused
 	}
 
-	return return_count > 0
+	if return_count == 0 do return .Refused
+	return .Normal if instruction_count <= INLINE_MAX_CALLEE_INSTS else .Specialized
 }
 
 // Lowers `symbol` into `arena` for the inliner, legalizes it for the machine (the callee joins IR that the legalization
@@ -147,8 +152,8 @@ inline_form :: proc(cache: ^Inline_Cache, program: ^checker.Program, symbol: u32
 		form.refused = base.refused
 		if base.refused do return inline_form_publish(slot, form)
 		if !inline_has_direct_call(&base.function) {
-			form.fits = base.fits
-			if base.fits do form.function = base.function
+			form.size = base.size
+			if base.size != .Refused do form.function = base.function
 			return inline_form_publish(slot, form)
 		}
 	}
@@ -168,18 +173,18 @@ inline_form :: proc(cache: ^Inline_Cache, program: ^checker.Program, symbol: u32
 			form.met = ([^]u32)(raw_data(raw_met))[:met.count]
 		}
 		if !deepened {
-			form.fits = base.fits
-			if base.fits do form.function = base.function
+			form.size = base.size
+			if base.size != .Refused do form.function = base.function
 			return inline_form_publish(slot, form)
 		}
 	} else {
 		callee, form.refused = inline_prepare_base(scratch, program, symbol)
 		if form.refused do return inline_form_publish(slot, form)
 	}
-	form.fits = inline_form_fits(&callee)
+	form.size = inline_form_size(&callee)
 	// No caller inlines a deep form that does not fit, so it keeps no IR. A base form that does not fit keeps it: its
 	// deep form, and a caller that the deep form met, start from it.
-	if form.fits || !deep {
+	if form.size != .Refused || !deep {
 		copied, ok_copy := ir_function_copy(&cache.arena, &callee, true)
 		if !ok_copy do return nil
 		form.function = copied
@@ -328,8 +333,12 @@ inline_callee_budget :: proc(program: ^checker.Program, cache: ^Inline_Cache, ob
 }
 
 @(private = "file")
-inline_call_fits :: proc(function: ^Ir_Function, value: Value_Id, callee: u32, callee_ir: ^Ir_Function, callee_fits: bool, budget: Inline_Budget, observer: ^Optimize_Observer) -> bool #no_bounds_check #force_inline {
-	if !callee_fits || (budget == .Shared && callee_ir.block_count > 1 && ir_value_work(callee_ir) > INLINE_SHARED_MAX_VALUES) {
+inline_call_fits :: proc(function: ^Ir_Function, value: Value_Id, callee: u32, callee_ir: ^Ir_Function, size: Inline_Size, budget: Inline_Budget, observer: ^Optimize_Observer) -> bool #no_bounds_check #force_inline {
+	if size == .Refused || (budget == .Shared && callee_ir.block_count > 1 && ir_value_work(callee_ir) > INLINE_SHARED_MAX_VALUES) {
+		observe_inline(observer, value, callee, .Callee_Budget)
+		return false
+	}
+	if size == .Specialized && (budget != .Normal || !inline_specialized_arguments(function, value)) {
 		observe_inline(observer, value, callee, .Callee_Budget)
 		return false
 	}
@@ -342,6 +351,22 @@ inline_call_fits :: proc(function: ^Ir_Function, value: Value_Id, callee: u32, c
 		return false
 	}
 	return true
+}
+
+@(private = "file")
+inline_specialized_arguments :: proc(function: ^Ir_Function, call: Value_Id) -> bool #no_bounds_check {
+	arguments := function.operand_c[call]
+	if arguments == u32(NO_VALUE) do return false
+	has_constant, has_slot := false, false
+
+	for index in u32(0)..<function.extra.items[arguments] {
+		argument := ir_operand(function, Value_Id(function.extra.items[arguments + 1 + index]))
+		if argument == NO_VALUE do continue
+		has_constant ||= function.ops[argument] == .Constant
+		has_slot     ||= function.ops[argument] == .Slot
+	}
+
+	return has_constant && has_slot
 }
 
 // Inlines the small callees of `function`. At depth 0 it takes the deep form of each callee from `cache`; at depth 1,
@@ -380,7 +405,7 @@ opt_inline_calls :: proc(function: ^Ir_Function, program: ^checker.Program, cach
 			budget := inline_callee_budget(program, cache, observer, v, callee_sym, function.symbol_id, parent_sym, self_form != nil)
 			if budget == .Refused do continue
 			callee_ir: ^Ir_Function
-			callee_fits := false
+			callee_size := Inline_Size.Refused
 			form        := inline_form(cache, program, callee_sym, depth == 0, function.arena) if self_form == nil else nil
 			if form != nil && form.refused {
 				observe_inline(observer, v, callee_sym, .Preparation_Failed)
@@ -389,17 +414,17 @@ opt_inline_calls :: proc(function: ^Ir_Function, program: ^checker.Program, cach
 			}
 			if self_form != nil {
 				callee_ir   = self_form
-				callee_fits = true
+				callee_size = .Normal
 			} else if form != nil && !(depth == 0 && inline_met_holds(form.met, function.symbol_id)) {
 				callee_ir   = &form.function
-				callee_fits = form.fits
+				callee_size = form.size
 			} else {
 				found := false
 
 				for index in u32(0)..<own_count {
 					if own[index].symbol == callee_sym {
 						callee_ir   = &own[index].function
-						callee_fits = own[index].fits
+						callee_size = own[index].size
 						found       = true
 						break
 					}
@@ -435,10 +460,10 @@ opt_inline_calls :: proc(function: ^Ir_Function, program: ^checker.Program, cach
 							continue
 						}
 					}
-					callee_fits = inline_form_fits(&prepared)
-					if !callee_fits do memory.arena_reset(function.arena, callee_mark)
+					callee_size = inline_form_size(&prepared)
+					if callee_size == .Refused do memory.arena_reset(function.arena, callee_mark)
 					if own_count < INLINE_MAX_OWN {
-						own[own_count] = Inline_Own {symbol = callee_sym, fits = callee_fits, function = prepared}
+						own[own_count] = Inline_Own {symbol = callee_sym, size = callee_size, function = prepared}
 						callee_ir      = &own[own_count].function
 						own_count     += 1
 					} else {
@@ -447,7 +472,8 @@ opt_inline_calls :: proc(function: ^Ir_Function, program: ^checker.Program, cach
 					}
 				}
 			}
-			if !inline_call_fits(function, v, callee_sym, callee_ir, callee_fits, budget, observer) do continue
+			if callee_size == .Specialized && .Fused_Multiply_Add in program.machine.operations do callee_size = .Refused
+			if !inline_call_fits(function, v, callee_sym, callee_ir, callee_size, budget, observer) do continue
 			if shared_arrays {
 				copied, ok := ir_function_copy(function.arena, function, false, extra_values = copy_extra_values)
 				function^   = copied
@@ -720,7 +746,7 @@ opt_inline_self_calls :: proc(function: ^Ir_Function, program: ^checker.Program,
 		if call_count > INLINE_SELF_MAX_SITES do return false
 	}
 
-	if call_count == 0 || function.block_predecessors[0].count != 0 || !inline_form_fits(function) do return false
+	if call_count == 0 || function.block_predecessors[0].count != 0 || inline_form_size(function) != .Normal do return false
 	parameter_count := 0
 
 	for parameter := ir_next_operation(function, .Parameter); parameter < function.value_count; parameter = ir_next_operation(function, .Parameter, parameter + 1) {
