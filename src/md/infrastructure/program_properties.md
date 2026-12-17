@@ -425,6 +425,14 @@ Export the same summary to `diff --errors module.name`. Copy the names out of ea
 Show the two summaries side by side. Include either summary's coverage gaps in the overall diff coverage.
 Do not infer errors from every enum API in a diff.
 
+**Status migration across files.** A procedure often lives apart from its module's error enum.
+Keep the editor diagnostic at the propagation site when the declaration is in another document.
+Point the help at that declaration. A document edit cannot address a second file.
+Only a migration can target the other file, and only inside the same owned module.
+Require original, non-generated sources on both sides, a compatible destination and a named zero.
+Coalesce edits by declaration and check the whole edited root before writing.
+An incompatible propagation needs both status types and a local mapping, not a change to the enum.
+
 | Exit form | Contribution |
 |---|---|
 | Literal last result | One enum value, or success for zero |
