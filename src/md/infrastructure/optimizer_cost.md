@@ -2,6 +2,15 @@
 
 ## Decision
 
+When two arms load from different fields and apply identical operations, select the offset before the load.
+Check that all incoming values of the join agree under the same instruction mapping.
+Preserve the single read and refuse volatile memory. Do not speculate either address dereference.
+
+On 13 stack positions, `rel_tree_walk` used 24.04% fewer cycles and 5.54% more instructions.
+The median paired ratio to Clang 18 -O2 was 0.82812. The query procedure shrank from 175 to 150 bytes.
+No other benchmark binary changed. Three release self-build pairs added 0.07% instructions.
+Median cycles changed from 5.858 to 5.828 billion. Both files occupied 9,350,520 bytes.
+
 When the high result reuses a low input register, consume both low inputs first.
 Use the flag-preserving materializer between ADD and ADC, including for a zero high input.
 If the low sum supplies the high input, read it only after ADD.
