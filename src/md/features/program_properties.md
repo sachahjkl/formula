@@ -58,7 +58,7 @@ load_icon :: proc() -> int { return read_file() }
 frame :: proc() -> int { return load_icon() }
 ```
 
-**Target, pending coverage of implicit calls.** Attach `@(filesystem)` to the primitive and `@(no_filesystem)` to the entry.
+Attach `@(filesystem)` to the primitive and `@(no_filesystem)` to the entry.
 Keep the existing `@(blocking)` independent. Only the two declarations change:
 
 ```formula
@@ -77,7 +77,10 @@ error: frame forbids filesystem access
 
 For an opaque call, report `cannot prove that frame avoids filesystem access` at that call instead.
 A helper needs no annotation. Combining `filesystem` and `no_filesystem` on one declaration is an error.
-Do not parse these notes as enforced contracts until the checker can verify them.
+Check the selected bodies after replacement. Only a negative contract or an explicit query requests the strict graph.
+Keep unknown edges separate from dynamic context checks. A failure hook can run user code through the current context.
+Treat an unresolved hook as an unknown call, even when optimization can remove its guard.
+Prefer a path to a declared operation over a path to an unknown call. Neither result implies blocking or allocation.
 
 **Earlier alternative, deferred.** `@(effects = {.Memory, .Graphics})` on `render_frame` was a closed allowlist.
 Adding a new effect then changes the meaning of every old list. Try the single negative contract first.

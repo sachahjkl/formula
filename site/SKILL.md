@@ -774,6 +774,9 @@ main :: proc() -> int {
   These local checks do not track pointer aliases or infer temporary results through unmarked wrappers.
 - Mark blocking operations with `@(blocking)`. A `@(nonblocking)` procedure cannot call them through helpers.
   The standard library marks `os.stat` and `os.lstat`. Other operations need explicit contracts.
+- Mark file operations with `@(filesystem)`. Mark an entry that forbids file access with `@(no_filesystem)`.
+  The checker rejects calls to file operations and calls whose effects it cannot verify.
+  An unresolved callback or a bounds failure handler can prevent verification. Blocking is independent of file access.
 - Mark a state provider with `@(active)` and its users with `@(requires_active)`. The provider must establish the actual state.
   The compiler checks the call chain. At runtime, it checks the selected Formula callback on entry.
 

@@ -10,7 +10,11 @@ Show unchanged callers once when both lists identify the same uses.
 
 **Development branch.** Each section describes a target. The following limits apply to the first implementation:
 
-- `formula explain root module.name blocking` reports a shortest known path. A missing path gives `unknown`.
+- `formula explain root module.name blocking` and `filesystem` report a shortest known path to the requested declaration.
+  Follow the selected procedure after replacement. Use the source name of a clone, but never merge its outgoing calls with the original.
+  Only a successfully checked concrete `@(no_filesystem)` body proves absence for the queried procedure.
+  A missing path otherwise gives `unknown`. An implicit call can leave a gap without establishing a filesystem effect.
+  Attribute an implicit slice disjointness check to the procedure declaration. It runs before the first body statement.
   A witness proves presence, not full coverage. Report the limits of the source walk even on early success.
   Keep the call that selects a default and the expression that runs in its place as two source locations.
   Attach the selection to the edge so the extra location cannot change the shortest path.
@@ -25,7 +29,7 @@ Show unchanged callers once when both lists identify the same uses.
 - [A2012](../features/analyzers.md) checks local views of fixed and growing arenas on request. It follows proven origins through direct calls.
 - [Diff and impact](../features/command_line.md) use checked declarations and references.
   Indirect calls, generic instances, aliases and generated code can make coverage partial.
-  Diff compares declared contracts and positive evidence for blocking, allocation and active-state requirements.
+  Diff compares declared contracts and positive evidence for blocking, allocation, active-state requirements and filesystem access.
 
 Use the [source examples](../features/program_properties.md) as the interface.
 The [review cases](../features/program_properties_review.md) constrain the design. This file records where each decision belongs and why.
@@ -149,12 +153,13 @@ Use a breadth-first queue, a visited bit per concrete instance and a predecessor
 If two edges share a span, order by qualified target and canonical instance arguments. Never order by IDs across builds.
 Bound the editor search independently of the CLI. A cut search returns incomplete. Do not truncate before deciding the CLI result.
 
-If the blocking search finishes without a witness, report one unresolved indirect call when the search found one.
+If the effect search finishes without a witness, report one unresolved indirect call when the search found one.
 Choose the first procedure in the breadth-first search, then the first callee token in source order within that procedure's walk.
 Keep its caller and source span separate from the evidence. In JSON, put them in `gap_location` beside the `indirect call` gap.
 The call target was not established within this search. The call does not prove that the procedure can block.
 Use the same location in the CLI and hover. If hover reaches its search limit, report the limit instead.
-If the search finds a blocking witness, report the witness path without the unresolved call location.
+If the search finds a witness, report the witness path without the unresolved call location.
+Keep filesystem-only gaps separate so they cannot affect the other properties.
 
 **Target JSON payload** inside the usual command output. Byte ranges are zero-based, end exclusive. Paths are root relative.
 
