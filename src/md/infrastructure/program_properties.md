@@ -522,6 +522,7 @@ An incompatible propagation needs both status types and a local mapping, not a c
 | Exit form | Contribution |
 |---|---|
 | Literal last result | One enum value, or success for zero |
+| Checked return with an omitted status | Count success unless the caller collects failures only. The last written value is data, even when it has the status type. |
 | End of a checked procedure | Include the implicit zero result if control can reach the end. A switch without a default can miss unnamed enum values. |
 | Direct return forwarding the same last-result type | Include the callee summary, including possible success |
 | `or_return` with unchanged enum | Add failures at the implicit return. Omit the continuation when a bounded check proves the status nonzero. |

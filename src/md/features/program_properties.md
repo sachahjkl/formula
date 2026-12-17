@@ -439,7 +439,9 @@ app.load_config: Config_Error (possible failures)
 Offer migration only when checked propagation uses an ordinary enum as an error status.
 A named zero alone does not distinguish an error enum from any other enum.
 Share the diagnostic edit with the language provider and the CLI.
-Limit the edit to an owned source file that contains the declaration and a propagation with a matching destination.
+For E4193, require a named zero and a matching propagation destination.
+The editor can edit only the current document. The CLI can edit a declaration in another file of the same owned module.
+Require original, non-generated source for both the declaration and the propagation.
 Recheck the edited program before the CLI writes files.
 
 ## 8. Semantic diff and impact

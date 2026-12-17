@@ -32,6 +32,8 @@ Left for step 3, and done there: `formula test` printed `N of M test files pass`
   Diff reports declared contract changes and evidence for blocking, allocation and active-state requirements.
   With `--errors module.name`, keep both result summaries even if the public signature and the summaries match.
   Report a gap from either summary in the overall coverage and name the affected side.
+  In redirected text, use `success possible` for a checked success exit, including an omitted status after A1016.
+  Use `success not ruled out` only when a coverage gap alone admits success. Apply this rule to each side independently.
   Checked implicit calls include omitted defaults and expansions. Some references inside generated bodies remain unavailable.
   A default `#caller_location` uses the caller's location. Moving the declaration does not change this default.
   Diff walks from all changed declarations once per revision. Preserve deleted callers on the old side and new callers on the new side.
