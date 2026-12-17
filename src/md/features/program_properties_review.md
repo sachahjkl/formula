@@ -669,7 +669,9 @@ Server discovery had replaced the sidebar fixture's simulated transport with HTT
 Tower `3fc8658d` passed 934 of 934 Linux tests with Trame `b33ee141`. The fixture logs still reported warnings.
 The same revisions passed all 933 native Windows 11 tests with WebP and `TOOLKIT_BLOCKING_CHECK=true`.
 The Windows log contained 29 toolkit warnings. Three named `src/download.fm`: `fsx.create_unique` at line 452, `fsx.writer_commit` at 462 and `fsx.delete_file` at 463.
-The log alone does not distinguish a test calling these procedures directly from a call during an interactive download.
+The test calls `download_commit_unique` directly at `src/download_test.fm:831` and `:857`. It sets `wf.failed` at line 856 to exercise deletion.
+The only application call is inside `download_run` at `src/download.fm:374`. Line 253 submits that procedure to the worker pool.
+The three warnings match the direct test calls. They do not establish blocking during an interactive download.
 DirectWrite changed the measured zoom width from 98.208 to 118.8 pixels.
 The dialog now accounts for pending measurements and the previous bar's epoch. The idle check includes outstanding font jobs.
 Trame `b33ee141` and `6ac26c5d` each passed 18 session tests on Linux and Windows.
