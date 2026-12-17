@@ -303,6 +303,10 @@ Resolve each binding to concrete procedure symbols before replaying the call gra
 
 Replay lexical statements in source order. Specialize a concrete body only for selections that can change its calls. The instance key uses stable original and replacement identities and the state parameter shape. It excludes state values. Requirements propagate to a fixed point across calls, with locally shadowed bindings excluded. Direct calls to the original from its selected replacement omit that replacement on the edge into the original. Keep all other replacements, and keep the full selection for the replacement's other calls.
 
+A single local declaration can name a concrete procedure under an active selection. Its initializer must be a procedure name or a qualified procedure name. The alias denotes the original declaration, so each call uses the selection at that call and passes its explicit state. The same rule applies to calls to the original from its replacement and to calls that need transitive specialization.
+
+The local use scan must prove that every runtime use of this alias is a synchronous call in the same private body. A copy, argument, address, capture, return, write or storage use invalidates the proof. Calls in generated or shared code also invalidate it. If the proof fails, the initializer follows the ordinary rules for procedure values.
+
 Rewrite private copies and preserve the ordinary public signatures. Pass only the state operands needed by selected bodies. Perform this pass before context closure, effects and output reachability. Refuse ambiguous indirect calls if a compatible target depends on the active selection. With no replacement statements, skip the pass and retain the ordinary code path.
 
 The existing AST clone can recheck concrete type bindings from the procedure cache. It rejects a dependent path if it cannot recover its bindings. The walker also rejects dependent calls in shared default expressions and expansion bodies, which have no private call site to rewrite.
