@@ -449,6 +449,14 @@ Recognize explicit guards so existing code does not need to use `or_return` to g
 Use checked binding identity and nominal enum identity. Scope a comparison to its branch and to the statements after a terminating branch.
 Carry excluded values along the forwarding edge. A join keeps a value excluded only if every incoming edge excludes it.
 Reject local provenance if a write, address escape or generated code can change the binding.
+
+When a status call uses a local procedure alias, reuse the checker's effect bindings to establish the target.
+Forward the target's summary only if its last result has the same nominal error type.
+If a write, capture by reference, escape or unavailable body prevents resolution, keep the call unknown.
+Build the bindings on demand, once per procedure visit, with 65,536 work units shared by the error query.
+Keep the checker's limit on chains of copies. If the binding walk reaches its limit, report that gap.
+This resolution contributes to the error summary. It does not prove that an indirect `or_return` makes its continuation unreachable.
+
 An ignored cleanup call does not propagate the cleanup's errors. A return captures its results before exit cleanup runs.
 An assignment deferred directly in the procedure body cannot change that captured named result.
 A cleanup in a scope that ends earlier can change the named status read by a later bare return.
