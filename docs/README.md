@@ -136,7 +136,8 @@ formula check src -Weverything
 
 `-Wall` enables the default warnings. `-Wextra` enables the quality checks.
 `-Wsimplify` enables typed simplifications. `-Weverything` enables all rules, including project rules.
-Use `-W<ID>` to enable a warning and `-Wno-<ID>` to disable it. A unique name also works.
+Use `-Wstyle` for suggestions. Preview the changes with `formula migrate --rule style src`.
+Use `-W<ID>` to enable a rule and `-Wno-<ID>` to disable it. A unique name also works.
 Groups override EditorConfig. Individual switches override groups. The last choice at the same level wins.
 
 `-Werror` promotes warnings to errors before code generation. `-Werror=<ID>` enables and promotes one rule.
@@ -162,6 +163,8 @@ Groups override EditorConfig. Individual switches override groups. The last choi
 | A1012 | Omit an explicit zero initializer | none |
 | A1013 | Use a compound assignment | none |
 | A1014 | Remove `else` after an unconditional return | none |
+| A1015 | Remove a neutral boolean operand | none |
+| A1016 | Omit a final success member of an `@(error)` enum | none |
 | A2001 | Self-assignment | none |
 | A2002 | Identical branches | none |
 | A2003 | Repeated condition | none |
@@ -169,6 +172,25 @@ Groups override EditorConfig. Individual switches override groups. The last choi
 | A2005 | Local declaration hides an outer binding | none |
 | A2006 | Unused parameter | none |
 | A2007 | Unused private procedure | none |
+| A2008 | Copy of a slice onto itself | none |
+| A2009 | Early exit that skips cleanup | none |
+| A2010 | Public procedure name outside snake case | none |
+| A2011 | Unused analyzer exception | none |
+| A2012 | Use of arena storage after a reset | none |
+| A3001 | `prefer-or-return` | none |
+| A3002 | `prefer-or-else` | none |
+| A3003 | `prefer-or-break` | none |
+| A3004 | `prefer-or-continue` | none |
+| A3005 | `prefer-if-expression` | none |
+| A3006 | `prefer-direct-return` | none |
+| A3007 | `prefer-min-max` | none |
+| A3008 | `prefer-implicit-enum` | none |
+| A3009 | `prefer-inferred-type` | none |
+| A3010 | `prefer-do` | none |
+| A3011 | `prefer-range-loop` | none |
+| A3012 | `prefer-element-loop` | none |
+| A3013 | `prefer-conditional-initializer` | none |
+| A3014 | `prefer-block-initializer` | none |
 
 `formula check` reports suggestions without editing files.
 For tools, `formula --format json check src` includes `rule_id`, byte `offset`, `place.length` and, for fixes, `help[].replace`.

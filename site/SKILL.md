@@ -210,6 +210,7 @@ Groups override EditorConfig. Individual switches override groups. The last choi
 | A2009 | Early exit that skips cleanup | none |
 | A2010 | Public procedure name outside snake case | none |
 | A2011 | Unused analyzer exception | none |
+| A2012 | Use of arena storage after a reset | none |
 | A3001 | `prefer-or-return` | none |
 | A3002 | `prefer-or-else` | none |
 | A3003 | `prefer-or-break` | none |
