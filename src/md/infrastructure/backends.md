@@ -28,6 +28,9 @@ Measured on the merge of the fallback branches (`fb-merge`, 2026-12-09):
 
 - A constant right shift can select the high byte, word or double word of an integer load. On little-endian amd64, load that part directly at the original instruction. Require a single use, adjacency, matching widths and an ordinary nonvolatile load. The shift selects sign or zero extension. Keep the original operation when a different fold already owns either value.
 
+- In release mode, three adjacent instructions can update memory directly: an integer load, an arithmetic or bitwise operation, and a store to the same address. Require one use of each intermediate result, one access width, and ordinary nonvolatile accesses. The loaded value must be the left operand of subtraction. Fuse only if the base or index is in a spill slot, so the update avoids a reload. A local slot address that the selection can encode relative to the frame pointer does not count as a spill.
+  The other operand must be in a register that address preparation preserves. Narrow instructions read and write only the low bits of the specified width. No extended result is needed because only the store uses the result.
+
 - A spill store leaves its value in the scratch register. Reuse it only at the recorded code offset in the same block. Emitting any bytes ends that proof, except for an integer operation that reads two frame slots and writes only its allocated register. This avoids a store-to-load dependency on a path of arithmetic operations.
 
 ### The `Machine` table
