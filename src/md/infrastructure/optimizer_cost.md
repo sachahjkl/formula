@@ -59,6 +59,23 @@ Never speculate a trap, a volatile access or an effect. Evaluate cache locality 
 A future optional profile needs stable identities and a source fingerprint. Reject stale records.
 Keep profiling and expensive schedule exploration out of the default release budget.
 
+## Byte interval branches on amd64
+
+The lexer in `words` reads each byte once but uses two comparisons to classify it.
+For an unsigned byte and ordered constant bounds, subtract the lower bound and compare the low byte with the interval width.
+Unsigned underflow puts all bytes below the lower bound above the interval width.
+Use one conditional branch in release when the upper comparison is the only work on the second edge.
+Both failure edges must lead to the same block. Preserve the success edge and its allocation.
+Keep the original comparisons if the success block reuses their flags.
+
+An alternative for the text generator replaced `rep movsb` for one to sixteen bytes with two scalar loads and stores.
+The three size tests added about 3.5 million branch misses per run. Do not select this alternative for dynamic lengths.
+
+On the Xeon E-2388G, the interval branch reduced paired median user cycles by 4.14% over 13 stack positions.
+The candidate won 11 pairs. The separate medians were 592.73 million for the baseline, 566.97 million for
+the candidate, and 497.38 million for Clang 18.1.8 at `-O2 -march=x86-64`. All results matched.
+The emitted tokenizer still reloads spilled loop state. The interval rule does not change allocation.
+
 ## First experiment and acceptance
 
 Use bounded, iterative analysis. Identify local estimates explicitly. On a cycle, unsupported input or exhausted budget,
