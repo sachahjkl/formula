@@ -651,9 +651,10 @@ The application returned status zero for `--version`.
 
 ### Native Windows suites and idle frames
 
-Wren passed 363 of 363 tests and Plume passed 154 of 154 on the Windows 11 VM.
-Tower passed 915 of 933 on its first run without WebP. Early clipboard reads and geometry differences need further investigation.
-The runs also reported fixture warnings.
+On the Windows 11 VM, Wren passed all 363 tests at both `ea23c89e1` and `7a1de9076`.
+The second run reported no Trame warnings. Two Win32 recovery tests moved fixture work to a worker and exercised a rejected save and retry through the profile pool.
+Plume `98627fb2b` passed all 154 tests. The log identified 12 instrumented call sites.
+Tower `21430149c` passed 915 of 933 on its first run without WebP. Early clipboard reads and geometry differences need further investigation.
 
 SSH session 0 did not allow swapchain creation. In the VM's graphical session, Wren used a hidden window.
 The `chrome_` filter passed 20 tests, `urlbar` passed two and `nav_trust` passed one.
