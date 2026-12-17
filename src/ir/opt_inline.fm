@@ -20,6 +20,8 @@ INLINE_MAX_RETURNS :: 16
 INLINE_MAX_CALLEE_LOCALS :: u32(1024)
 INLINE_SHARED_MAX_LOCALS :: 4
 INLINE_SHARED_MAX_VALUES :: 16
+INLINE_SELF_MAX_PARAMETERS :: 2
+INLINE_SELF_MAX_SITES :: 2
 
 // `Inline_Cache.refused`: the inliner never takes the symbol: a static rule, or its lowering or its legalization
 // refuses it.
@@ -273,8 +275,8 @@ observe_inline :: proc(observer: ^Optimize_Observer, value: Value_Id, callee: u3
 Inline_Budget :: enum { Refused, Normal, Shared }
 
 @(private = "file")
-inline_callee_budget :: proc(program: ^checker.Program, cache: ^Inline_Cache, observer: ^Optimize_Observer, value: Value_Id, callee: u32, caller: u32, parent: u32) -> Inline_Budget #no_bounds_check #force_inline {
-	if callee == caller || (parent != 0 && callee == parent) {
+inline_callee_budget :: proc(program: ^checker.Program, cache: ^Inline_Cache, observer: ^Optimize_Observer, value: Value_Id, callee: u32, caller: u32, parent: u32, allow_self: bool = false) -> Inline_Budget #no_bounds_check #force_inline {
+	if (!allow_self && callee == caller) || (parent != 0 && callee == parent) {
 		observe_inline(observer, value, callee, .Recursive)
 		return .Refused
 	}
@@ -343,15 +345,17 @@ inline_call_fits :: proc(function: ^Ir_Function, value: Value_Id, callee: u32, c
 }
 
 // Inlines the small callees of `function`. At depth 0 it takes the deep form of each callee from `cache`; at depth 1,
-// inside a deep form, the base form. The inlining inside a callee skips its caller (`parent_sym`), so recursion is
-// never inlined: a caller that the deep form of a callee met prepares that callee itself, with itself skipped.
+// inside a deep form, the base form. Ordinary inlining skips calls to the current function and its parent.
+// A caller that the deep form met prepares that callee itself, with itself skipped.
 // A nonzero `copy_extra_values` means the function holds shared arrays. A failed copy clears the function.
-// The deep form sets `met` after it finds a direct call in the base form.
-opt_inline_calls :: proc(function: ^Ir_Function, program: ^checker.Program, cache: ^Inline_Cache, depth: u32 = 0, parent_sym: u32 = 0, met: ^U32_List = nil, copy_extra_values: u32 = 0, observer: ^Optimize_Observer = nil) -> bool #no_bounds_check {
+// The deep form sets `met` after it finds a direct call in the base form. With `self_form`, only original self calls
+// take the snapshot, so cloned calls cannot consume another level.
+opt_inline_calls :: proc(function: ^Ir_Function, program: ^checker.Program, cache: ^Inline_Cache, depth: u32 = 0, parent_sym: u32 = 0, met: ^U32_List = nil, copy_extra_values: u32 = 0, observer: ^Optimize_Observer = nil, self_form: ^Ir_Function = nil) -> bool #no_bounds_check {
 	if program.symbols[function.symbol_id].simd_bytes != 0 do return false
 	if ir_value_work(function) >= INLINE_MAX_CALLER_INSTS || (met == nil && !inline_has_direct_call(function)) do return false
 
-	had_nops      := function.has_nops
+	had_nops := function.has_nops
+	original_value_count := function.value_count
 	any_inlined   := false
 	shared_arrays := copy_extra_values != 0
 	own: [INLINE_MAX_OWN]Inline_Own = ---
@@ -370,19 +374,23 @@ opt_inline_calls :: proc(function: ^Ir_Function, program: ^checker.Program, cach
 			v := function.block_instructions[blk].items[k]
 			if function.ops[v] != .Call || function.flags[v] != 0 do continue
 			callee_sym := function.operand_a[v]
+			if self_form != nil && (callee_sym != function.symbol_id || u32(v) >= original_value_count) do continue
 			// Each call that a deep form meets, before any rule skips it: a caller among them would be skipped here.
 			if met != nil do inline_met_add(function.arena, met, callee_sym)
-			budget := inline_callee_budget(program, cache, observer, v, callee_sym, function.symbol_id, parent_sym)
+			budget := inline_callee_budget(program, cache, observer, v, callee_sym, function.symbol_id, parent_sym, self_form != nil)
 			if budget == .Refused do continue
 			callee_ir: ^Ir_Function
 			callee_fits := false
-			form        := inline_form(cache, program, callee_sym, depth == 0, function.arena)
+			form        := inline_form(cache, program, callee_sym, depth == 0, function.arena) if self_form == nil else nil
 			if form != nil && form.refused {
 				observe_inline(observer, v, callee_sym, .Preparation_Failed)
 				inline_refuse(cache, callee_sym)
 				continue
 			}
-			if form != nil && !(depth == 0 && inline_met_holds(form.met, function.symbol_id)) {
+			if self_form != nil {
+				callee_ir   = self_form
+				callee_fits = true
+			} else if form != nil && !(depth == 0 && inline_met_holds(form.met, function.symbol_id)) {
 				callee_ir   = &form.function
 				callee_fits = form.fits
 			} else {
@@ -700,4 +708,27 @@ opt_inline_calls :: proc(function: ^Ir_Function, program: ^checker.Program, cach
 		opt_convert_folded_branches(function)
 	}
 	return true
+}
+
+opt_inline_self_calls :: proc(function: ^Ir_Function, program: ^checker.Program, observer: ^Optimize_Observer) -> bool #no_bounds_check {
+	if function.value_count > INLINE_LOWER_MAX_VALUES || function.return_slot != NO_VALUE do return false
+	call_count := 0
+
+	for call := ir_next_operation(function, .Call); call < function.value_count; call = ir_next_operation(function, .Call, call + 1) {
+		if function.flags[call] != 0 || function.operand_a[call] != function.symbol_id do continue
+		call_count += 1
+		if call_count > INLINE_SELF_MAX_SITES do return false
+	}
+
+	if call_count == 0 || function.block_predecessors[0].count != 0 || !inline_form_fits(function) do return false
+	parameter_count := 0
+
+	for parameter := ir_next_operation(function, .Parameter); parameter < function.value_count; parameter = ir_next_operation(function, .Parameter, parameter + 1) {
+		if (function.flags[parameter] & FLAG_PARAM_IN_MEMORY) != 0 do return false
+		parameter_count += 1
+		if parameter_count > INLINE_SELF_MAX_PARAMETERS do return false
+	}
+
+	snapshot := ir_function_copy(function.arena, function, false) or_return
+	return opt_inline_calls(function, program, nil, observer = observer, self_form = &snapshot)
 }

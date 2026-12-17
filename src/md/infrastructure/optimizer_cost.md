@@ -32,6 +32,25 @@ Bound the input tables and charge graph visits to a shared budget. Discard incom
 Assembly and expansion declarations lack standalone SSA. Report that boundary and continue with the other procedures.
 An actual lowering failure still fails the command. Do not mask it as a missing cost estimate.
 
+## One level of self-inlining
+
+Run tail recursion elimination first. A back edge costs less than a copy of the body.
+After that pass, test one level of self-inlining for small procedures with direct recursive calls.
+Copy the current SSA once and use it for all eligible call sites in the original body.
+Calls inside the copy still reach the original procedure. Never expand them again.
+Use the ordinary eligibility and non-leaf size limits. Limit the body to two recursive sites and two scalar parameters.
+This keeps observable effects in order. The parameter limit bounds the extra values that a recursive copy can keep live.
+The limit is a conservative filter. It does not predict spills.
+
+The four-parameter search in `nqueens` gained no speed from full or partial self-inlining.
+Its main procedure already contains nested copies from ordinary inlining and accounts for all sampled cycles.
+Refusing ordinary inlining of self-recursive callees reduced code size but slowed this search.
+In `sort`, partition and insertion account for about 95% of sampled cycles. The frame and recursive call sites account for about 2%.
+
+Against `bec7caf3`, `trees` used 20.8% fewer user instructions and 28.2% fewer paired median user cycles on CPU 6.
+It won at all 21 stack positions, spaced by 16 bytes with ASLR off. Other jobs shared the machine during timing.
+The two expanded procedures grew from 232 to 491 bytes in total. The `nqueens` and `sort` binaries were unchanged.
+
 ## Five connected analyses
 
 1. **Transformation cost.** Compare the existing form and a legal alternative on the same region.
