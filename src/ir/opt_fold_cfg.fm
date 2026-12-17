@@ -1544,56 +1544,54 @@ opt_cond_relation :: proc(function: ^Ir_Function, a: Value_Id, b: Value_Id) -> i
 	return 0
 }
 
-// Returns +1 if `cond` is proven true on edge `pred -> blk`, -1 if proven false, or 0 if unknown.
+// Returns the outcome of `condition` proved by the branch edge from `source` to `target`.
 @(private = "file")
-opt_edge_condition_known :: proc(function: ^Ir_Function, cfg: ^Ir_Cfg, pred: Block_Id, blk: Block_Id, cond: Value_Id) -> i32 #no_bounds_check {
-	pterm := ir_terminator(function, pred)
-	if pterm != NO_VALUE && function.ops[pterm] == .Branch {
-		pc  := ir_operand(function, Value_Id(function.operand_a[pterm]))
-		rel := opt_cond_relation(function, pc, cond)
-		if rel != 0 {
-			pt := Block_Id(function.operand_b[pterm])
-			pf := Block_Id(function.operand_c[pterm])
-			if pt == blk && pf != blk do return rel
-			if pf == blk && pt != blk do return -rel
-		}
-	}
-	cur := pred
+opt_branch_edge_condition :: proc(function: ^Ir_Function, source: Block_Id, target: Block_Id, condition: Value_Id) -> i32 #no_bounds_check {
+	branch := ir_terminator(function, source)
+	if branch == NO_VALUE || function.ops[branch] != .Branch do return 0
+	true_target  := Block_Id(function.operand_b[branch])
+	false_target := Block_Id(function.operand_c[branch])
+	if true_target == false_target do return 0
+	branch_condition := ir_operand(function, Value_Id(function.operand_a[branch]))
+	relation := opt_cond_relation(function, branch_condition, condition)
+	if target == true_target do return relation
+	if target == false_target do return -relation
+	return 0
+}
+
+// A proof survives redirects only if it follows the current graph. A join can
+// admit a path that bypasses an earlier test, including a loop back edge.
+@(private = "file")
+opt_edge_condition_known :: proc(function: ^Ir_Function, pred: Block_Id, block: Block_Id, condition: Value_Id) -> i32 #no_bounds_check {
+	known := opt_branch_edge_condition(function, pred, block, condition)
+	if known != 0 do return known
+	current := pred
 
 	for _ in 0..<8 {
-		if cur == NO_BLOCK || u32(cur) >= function.block_count do break
-		d := cfg.idom[cur]
-		if d == NO_BLOCK || d == cur do break
-		if function.block_predecessors[cur].count == 1 {
-			dterm := ir_terminator(function, d)
-			if dterm != NO_VALUE && function.ops[dterm] == .Branch {
-				dc  := ir_operand(function, Value_Id(function.operand_a[dterm]))
-				rel := opt_cond_relation(function, dc, cond)
-				if rel != 0 {
-					dt := Block_Id(function.operand_b[dterm])
-					df := Block_Id(function.operand_c[dterm])
-					if dt != df {
-						if dt == cur do return rel
-						if df == cur do return -rel
-					}
-				}
-			}
-		}
-		cur = d
+		if current == 0 do break
+		predecessors := &function.block_predecessors[current]
+		if predecessors.count != 1 do break
+		previous := predecessors.items[0]
+		if previous == block || previous == current || u32(previous) >= function.block_count do break
+		known = opt_branch_edge_condition(function, previous, current, condition)
+		if known != 0 do return known
+		current = previous
 	}
 
 	return 0
 }
 
-// Returns true if `val` is referenced by any live instruction outside block `own_blk`.
+// Count up to two uses. Threading copies only existing phi inputs, so a
+// comparison whose sole use is a branch cannot gain a phi use.
 @(private = "file")
-opt_value_used_outside_block :: proc(function: ^Ir_Function, val: Value_Id, own_blk: Block_Id) -> bool #no_bounds_check {
-	ops_buf: [IR_MAX_OPERANDS]Value_Id = ---
-	operands := ir_operand_buffer(function, &ops_buf)
+opt_branch_threading_uses :: proc(function: ^Ir_Function) -> []u8 #no_bounds_check {
+	uses, allocated := memory.arena_allocate_bytes(function.arena, int(function.value_count), 1)
+	if !allocated do return nil
+	operand_storage: [IR_MAX_OPERANDS]Value_Id = ---
+	operands := ir_operand_buffer(function, &operand_storage)
 	defer ir_operand_buffer_end(function)
 
 	for bi in u32(0)..<function.block_count {
-		if Block_Id(bi) == own_blk do continue
 		list := &function.block_instructions[bi]
 
 		for k in u32(0)..<list.count {
@@ -1602,12 +1600,13 @@ opt_value_used_outside_block :: proc(function: ^Ir_Function, val: Value_Id, own_
 			oc := ir_value_operands(function, v, operands)
 
 			for oi in u32(0)..<oc {
-				if operands[oi] == val do return true
+				operand := operands[oi]
+				if u32(operand) < function.value_count && uses[operand] < 2 do uses[operand] += 1
 			}
 		}
 	}
 
-	return false
+	return uses
 }
 
 // Threads incoming edges across branch-only blocks (`Nop* ; [local_cmp] ; Branch(cond, T, F)` with 0 phis and
@@ -1617,12 +1616,13 @@ opt_thread_known_branches :: proc(function: ^Ir_Function, cfg: ^Ir_Cfg) -> bool 
 	if function.block_count < 3 do return false
 	arena   := function.arena
 	changed := false
+	uses: []u8
 
 	for r in u32(0)..<cfg.reachable_count {
 		b := cfg.order[r]
 		if b == 0 do continue
 		bpreds := &function.block_predecessors[b]
-		if bpreds.count < 2 do continue
+		if bpreds.count < 2 || bpreds.count > CFG_THREAD_MAX_PREDS do continue
 		blist := &function.block_instructions[b]
 		if blist.count == 0 do continue
 		term := blist.items[blist.count - 1]
@@ -1650,20 +1650,6 @@ opt_thread_known_branches :: proc(function: ^Ir_Function, cfg: ^Ir_Cfg) -> bool 
 		}
 
 		if !branch_only do continue
-		// Only check external uses of `local_cond` if at least one incoming edge can actually thread!
-		any_threadable := false
-
-		for pi in u32(0)..<bpreds.count {
-			pred := bpreds.items[pi]
-			if pred != b && u32(pred) < function.block_count && opt_edge_condition_known(function, cfg, pred, b, cond) != 0 {
-				any_threadable = true
-				break
-			}
-		}
-
-		if !any_threadable do continue
-		if local_cond && opt_value_used_outside_block(function, cond, b) do continue
-
 		// Thread each predecessor edge whose outcome for `cond` is known.
 		for pi := int(bpreds.count) - 1; pi >= 0; pi -= 1 {
 			pred := bpreds.items[pi]
@@ -1679,12 +1665,13 @@ opt_thread_known_branches :: proc(function: ^Ir_Function, cfg: ^Ir_Cfg) -> bool 
 
 			if pred_occ != 1 do continue
 
-			known := opt_edge_condition_known(function, cfg, pred, b, cond)
+			known := opt_edge_condition_known(function, pred, b, cond)
 			if known == 0 do continue
 			target := t_blk if known > 0 else f_blk
 
 			// Ensure `b` appears exactly once in `target`'s predecessors and `pred` is not already a predecessor of `target`.
 			tpreds       := &function.block_predecessors[target]
+			if tpreds.count >= CFG_THREAD_MAX_JOIN_PREDS do continue
 			b_in_t       := IR_NO_INDEX
 			b_in_t_count := u32(0)
 			pred_in_t    := false
@@ -1698,6 +1685,13 @@ opt_thread_known_branches :: proc(function: ^Ir_Function, cfg: ^Ir_Cfg) -> bool 
 			}
 
 			if b_in_t_count != 1 || pred_in_t do continue
+			if local_cond {
+				if uses == nil {
+					uses = opt_branch_threading_uses(function)
+					if uses == nil do return changed
+				}
+				if uses[cond] != 1 do break
+			}
 
 			// Append `pred` to `target`'s predecessors and duplicate `b`'s column in every `Phi` of `target`.
 			old_tcount := tpreds.count
