@@ -1,5 +1,13 @@
 # Implementing checked properties
 
+The driver enables styled reports only for text on a color terminal. Commands render from
+the evidence before it loses its structure. They use the stdout capabilities and the shared
+terminal theme. Pipes, colorless terminals and JSON keep their original byte streams.
+Coverage gaps stay visible beside the result, even when a witness exists.
+Name the caller and the operation. Separate a change in evidence from a change in behavior.
+An indirect dependency is a reason to review a caller, not proof that its behavior changed.
+Show unchanged callers once when both lists identify the same uses.
+
 **Development branch.** Each section describes a target. The following limits apply to the first implementation:
 
 - `formula explain root module.name blocking` reports a shortest known path. A missing path gives `unknown`.
