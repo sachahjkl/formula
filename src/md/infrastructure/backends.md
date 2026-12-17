@@ -45,6 +45,8 @@ Measured on the merge of the fallback branches (`fb-merge`, 2026-12-09):
 
 ### What is shared and what belongs to an architecture
 
+The allocator builds the floating-point register masks only if an interval needs that register class. This includes vector intervals. Splitting an interval preserves its register class, so the initial intervals suffice.
+
 - **A library of `formula:backend` for the register machines**: the liveness, the stack slots (`x64_slots.fm` becomes `stack_slots.fm`) and the linear scan (`x64_ra.fm` becomes `register_allocate.fm`). The amd64 and arm64 backends call it; it is no stage that each backend passes through. WASM is a stack machine: it allocates no register, and its locals are the locals of WASM.
 - **Shared by each backend**: the patches with neutral kinds (`Relative_32`, not `Proc_Rip32`), and the helpers of legalization (the lane forms of a vector operation).
 - **For each architecture**, in `formula:backend/amd64`, `formula:backend/arm64` and `formula:backend/wasm`: the legalization, the selection and the data of its `Machine`.
