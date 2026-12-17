@@ -800,6 +800,12 @@ Discard 20 warm-ups. Median time was 233.25 ms (1,047,854 lines/s), including a 
 The last 24 builds had a median of 233.35 ms. The 80 samples ranged from 229.80 to 252.60 ms.
 Of those 80, 71 met the 244.412 ms limit. Median residual load was 1.34 CPU equivalents.
 
+An independent repeat on an isolated checkout of `435d0614` used the same release command without the initial idle condition.
+All 100 images matched the one-thread build and the compiler itself (8,915,504 bytes).
+After 20 warm-ups, the median was 233.50 ms (1,046,732 lines/s). The median check time was 81.70 ms.
+Of 80 builds, 68 met the limit. Times ranged from 230.50 to 306.60 ms. The last 24 had a median of 232.90 ms.
+With `TRAME_SOURCE` at `d736ad4a`, `./build/formulatool modus-modules` built all 200 modules in debug and release, including the desktop demo.
+
 ### Third-cycle measurement on workhorse
 
 The 43 test steps passed at `ed86b619`. This includes 912 test files, nine language files and 199 Modus modules
