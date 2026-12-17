@@ -7,6 +7,8 @@ No allocation in the compiler depends on a host context or outlives the synchron
 
 On modus a reservation consumes the process budget even before the first write. The caller can limit each scratch arena of a worker or interpreter. A nested workspace with borrowed inputs reserves the same space as the outer program. Hosts with sparse reservations keep the default address range for large procedures.
 
+Use the full reservation for a nested workspace. On Windows the buffer length counts only the pages committed so far.
+
 Build programs write to the output procedure of the caller. The procedure sees the file name and borrows the bytes only for the call. It can refuse an unexpected name or size. The caller publishes the results only after the entire build succeeds.
 
 The native compiler receives a closed table of borrowed files. The caller keeps the paths and bytes alive through code generation. Paths use the same normalized spelling as imports. Strict byte order rejects duplicate names and gives each folder the order of a host build. An absent path stays absent. Project discovery, disk caches and editor overrides cannot supply a missing input. Nested workspaces inherit the table. The caller binds collections explicitly and receives the same module bytes that the command line writes.
