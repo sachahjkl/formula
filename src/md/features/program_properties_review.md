@@ -667,6 +667,9 @@ Tower `70324f0d` with Trame `3c98a172`, WebP and clipboard waits passed 926 of 9
 Twelve earlier failures disappeared and one new failure appeared. The seven failures passed in later targeted runs.
 Server discovery had replaced the sidebar fixture's simulated transport with HTTP. The fixture now checks that it keeps its transport.
 Tower `3fc8658d` passed 934 of 934 Linux tests with Trame `b33ee141`. The fixture logs still reported warnings.
+The same revisions passed all 933 native Windows 11 tests with WebP and `TOOLKIT_BLOCKING_CHECK=true`.
+The Windows log contained 29 toolkit warnings. Three named `src/download.fm`: `fsx.create_unique` at line 452, `fsx.writer_commit` at 462 and `fsx.delete_file` at 463.
+The log alone does not distinguish a test calling these procedures directly from a call during an interactive download.
 DirectWrite changed the measured zoom width from 98.208 to 118.8 pixels.
 The dialog now accounts for pending measurements and the previous bar's epoch. The idle check includes outstanding font jobs.
 Trame `b33ee141` and `6ac26c5d` each passed 18 session tests on Linux and Windows.
