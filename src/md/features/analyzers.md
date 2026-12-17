@@ -202,6 +202,8 @@ record queries.
 The compiler can run its own read-only callbacks on different files in parallel.
 The main thread builds the A2007 private-use index while workers run the other
 built-in callbacks. Those callbacks do not depend on the index.
+The token scan first checks the length and initial byte against the existing demand filter.
+A missing bit rules out the name. A match still needs both hashes and symbol resolution.
 Keep scratch storage and reports local to each worker. For A2007, retain its
 batch and the place of its findings among the other callbacks for that file.
 Publish the private-use marks after the join so workers only read symbol marks.
