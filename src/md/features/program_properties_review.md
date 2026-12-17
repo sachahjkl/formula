@@ -517,6 +517,16 @@ The application total reached 1,849 passing tests, excluding Ivoire's uncounted 
 The 30 auxiliary tests (one for `update` and 29 for `towertool`) ran separately on Linux and under Wine.
 The E4193 and E5087 migration checks covered 50 of the 52 tool and application targets.
 
+### Wren and the migration checks
+
+Wren `767d5a6a6` passed 325 browser tests and 34 host tests on headless Linux.
+The isolated repeat of `nav_trust_end_to_end` also passed.
+The application and tests produced Linux and Windows objects. The Linux executable linked and printed its version.
+
+The 325 browser tests brought the application total to 2,174. This excludes the 34 host tests and Ivoire's uncounted run.
+All 52 E4193 and E5087 migration checks passed: 13 tools and 13 applications on Linux and Windows.
+Those checks did not cover Wren's separate `src/tools/e2e` suite, which reported 370 E5087 diagnostics at this revision.
+
 ### Third-cycle measurement on workhorse
 
 The 43 test steps passed at `ed86b619`. This includes 912 test files, nine language files and 199 Modus modules
