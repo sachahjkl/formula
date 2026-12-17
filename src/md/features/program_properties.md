@@ -87,6 +87,8 @@ Discharge it separately at each direct call, after replacement. For example, `re
 `relay(file_read)` fails in another caller. Never infer a contract on `relay` from its observed callers.
 Keep the ordinary edge to the helper: its other operations still count.
 Share the argument walk with inspection, but require a closed, synchronous forwarding chain for verification.
+Track visits with and without active state separately for each caller and parameter.
+Use two bits per parameter in its caller's frame. The seed compiler cannot hash a padded record key field by field.
 An escape, a write, a cycle, an unsupported argument or an exhausted work budget keeps an unknown edge.
 An inferred callback edge has no argument frame of its own. If its target needs one, keep the gap.
 
