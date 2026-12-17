@@ -463,6 +463,17 @@ Under headless Sway, each revision passed eight `process_start` tests, seven `pr
 Only this review changed between Formula `aa270fa8` and `6d5f7e93`. The rebuilt compiler had the same SHA-256 digest.
 With `TRAME_SOURCE` at `655ba780`, all 200 Modus modules compiled in both debug and release in 16.0 seconds.
 
+### Font publication and annotation drawing
+
+Under load, Inspecteur passed 70 of 71 tests. A font result arrived after the test's three setup frames and triggered another frame.
+At `675f9723`, the test waits for font publication with a timeout before taking the sample.
+It still requires exactly one frame after the sample. All 71 tests and 12 repeats of the affected test passed.
+
+Tower exposed a lock in Trame's shared annotation drawing code.
+Trame `66272f06` and `9e76778d` prepare annotation text before drawing.
+Both revisions passed all 23 `mark_editor` tests and the effect and migration checks.
+Formula `1d442517` retained the same compiler digest. With Trame `66272f06`, all 200 Modus modules compiled in both modes in 19.3 seconds.
+
 ### Third-cycle measurement on workhorse
 
 The 43 test steps passed at `ed86b619`. This includes 912 test files, nine language files and 199 Modus modules
