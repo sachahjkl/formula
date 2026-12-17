@@ -777,6 +777,8 @@ main :: proc() -> int {
 - Mark file operations with `@(filesystem)`. Mark an entry that forbids file access with `@(no_filesystem)`.
   The checker rejects calls to file operations and calls whose effects it cannot verify.
   An unresolved callback or a bounds failure handler can prevent verification. Blocking is independent of file access.
+  The checker verifies a synchronous callback at each direct call. If `relay` calls its parameter,
+  `relay(cached)` can pass while `relay(read_file)` fails. These calls do not prove a contract on `relay` itself.
 - Mark a state provider with `@(active)` and its users with `@(requires_active)`. The provider must establish the actual state.
   The compiler checks the call chain. At runtime, it checks the selected Formula callback on entry.
 

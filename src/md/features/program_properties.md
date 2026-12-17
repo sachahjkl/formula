@@ -82,6 +82,14 @@ Keep unknown edges separate from dynamic context checks. A failure hook can run 
 Treat an unresolved hook as an unknown call, even when optimization can remove its guard.
 Prefer a path to a declared operation over a path to an unknown call. Neither result implies blocking or allocation.
 
+A helper that calls a procedure parameter leaves a requirement on that parameter.
+Discharge it separately at each direct call, after replacement. For example, `relay(pure)` can pass while
+`relay(file_read)` fails in another caller. Never infer a contract on `relay` from its observed callers.
+Keep the ordinary edge to the helper: its other operations still count.
+Share the argument walk with inspection, but require a closed, synchronous forwarding chain for verification.
+An escape, a write, a cycle, an unsupported argument or an exhausted work budget keeps an unknown edge.
+An inferred callback edge has no argument frame of its own. If its target needs one, keep the gap.
+
 **Earlier alternative, deferred.** `@(effects = {.Memory, .Graphics})` on `render_frame` was a closed allowlist.
 Adding a new effect then changes the meaning of every old list. Try the single negative contract first.
 
