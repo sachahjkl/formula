@@ -9,6 +9,7 @@ Each step adds one capability to a compiler that works, and has the measures tha
 
 ## Next
 
+- **Check vector widths against tile size.** Use the [eight-element column](src/md/infrastructure/optimizer_cost.md#eight-element-column-and-explicit-vector-width) to test a diagnostic before a raw vector access exceeds a known extent. Keep v4 out of AoSoA timing until the benchmark satisfies the precondition.
 - **The native chain on Modus**: run the Formula compiler directly as a native Modus module built by the pure-Formula compiler; the Modus image it builds equals the image built on Linux ([src/md/infrastructure/bootstrap.md](src/md/infrastructure/bootstrap.md)).
 
 ## Later

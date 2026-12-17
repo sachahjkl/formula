@@ -135,3 +135,57 @@ Keep a vector broadcast in a nested loop's entry block when the enclosing loop c
 Hoisting it across the enclosing back edge can extend its lifetime across a call on an unrelated path.
 In the AoSoA integrator, that change trades one broadcast per tick for reloads in every tile.
 The entry block keeps the broadcast outside the nested loop, where repeated use matters most.
+
+## Measured code generation at f57a9e82
+
+Compare the release compilers at `81d87b0d` and `f57a9e82`. Use the original 32 benchmark sources.
+Build C with Clang 18.1.8, `-O2 -march=x86-64 -lm`. Build Formula with `--release --cache never` on baseline amd64.
+Check each output against C. For each changed program, measure user cycles on CPU 15 with ASLR off.
+Alternate the order and move the stack by 16 bytes at each of 13 positions.
+The integrated executables match the separately measured candidates byte for byte.
+Report independent medians in millions of cycles. The change is the median of paired ratios.
+
+| Program | Reference | Candidate | Clang | Change | Wins |
+|---|---:|---:|---:|---:|---:|
+| `aosoa_particles` | 124.74 | 115.72 | 113.66 | -7.54% | 11/13 |
+| `cfg_dfa` | 528.27 | 517.66 | 444.77 | -2.12% | 12/13 |
+| `bigint_mul` | 123.93 | 123.78 | 114.98 | -0.11% | 10/13 |
+| `chacha20` | 666.69 | 659.48 | 547.66 | -1.09% | 11/13 |
+| `sha256` | 1201.16 | 1198.18 | 1062.52 | -0.08% | 8/13 |
+
+All 32 results matched C. The other 27 Formula executables were identical to the reference.
+Treat the small changes for bigint multiplication and SHA-256 as inconclusive.
+A second run under concurrent load had large variations, including on the C controls.
+
+- Short SIMD loops benefit from full unrolling and folding the cloned vector indices.
+- A jump table needs no guard when all incoming indices fit. An unknown first iteration still needs the guard.
+- A memory update pays when it avoids reloading a spilled address. The broader rule slowed `hash` by 0.31%.
+  Restricting the rule restored the original binary for `hash`.
+- Reject the shared digit offset in `json_scan`. It reduced instructions by 2.65% but increased paired cycles by 1.09% over 21 positions.
+- Keep the scheduling experiment at `af457088` separate. It eliminated a spill in the dedicated test but changed none of the 32 executables.
+  A single compiler build used 0.75% more instructions. A lower block peak alone does not justify a full liveness walk.
+
+The five changed programs also matched C at x86-64-v3. The particle benchmark assumes at most eight lanes per tile.
+At x86-64-v4 its explicit loads and stores use 16 lanes for eight-element columns.
+Both compilers return the same incorrect checksum on that input. Exclude that CPU level from particle timing.
+
+### Eight-element column and explicit vector width
+
+The AoSoA timing above uses **baseline x86-64, SSE2, four f32 lanes**. It says nothing about v4.
+The tile has eight entries. The raw pointer cast checks the starting element, not the extent of the vector.
+
+Reproduce with a 16-element backing array initialized to zero. Pass its first eight elements as a slice to a non-inlined procedure.
+Use a full backing array so the probe can inspect the next eight elements without leaving the allocation.
+
+```formula
+Vector :: #simd[auto]f32
+write_first :: #force_no_inline proc(column: []f32) {
+    intrinsics.unaligned_store((^Vector)(&column[0]), Vector(f32(1)))
+}
+```
+
+With bounds checks enabled, the store writes 4, 8 and 16 elements on baseline, v3 and v4 respectively.
+Both compilers gave those counts in debug and release. Replace the first line of the body with
+`window := column[:len(Vector {})]` and apply the store to `&window[0]`.
+Both compilers then trap before the v4 store: `slice bound 16 is out of the bounds 0..=8`.
+The original benchmark violates the vector width precondition. The checked slice keeps its guard.
