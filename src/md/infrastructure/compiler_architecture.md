@@ -329,6 +329,12 @@ A one-block function skips CFG cleanup. Comparison-chain merging and if-conversi
 
 CFG cleanup reuses reachability marks across rounds. Merging and threading clear the marks of blocks they empty. A branch fold that removes an edge or if-conversion invalidates the marks. Comparison-chain merging runs before the first cleanup.
 
+Known-branch threading uses the CFG order only to visit blocks. Each proof uses the current terminators and predecessor lists.
+A distinct branch edge proves its outcome. Follow at most eight preceding single-predecessor edges to find another proof.
+Stop at a join, the entry or the block under test. A loop header cannot pass a fact from one predecessor to another.
+Each redirect updates the source terminator, the predecessor lists and the destination phi inputs before the next proof.
+Use bounded predecessor lists and count instruction uses once, on demand, so a series of redirects does not rescan the procedure.
+
 The dead-code root scan derives initial marks from the opcode table. Only operations with conditional effects call
 `ir_has_effect`. Each mark carries the operand mask so the queue walk does not read the opcode again.
 Only listed instructions get initial marks. Unlisted values keep their default mark and stay out of the queue.
