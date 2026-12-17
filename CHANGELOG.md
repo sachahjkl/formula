@@ -4,6 +4,81 @@ All notable changes to this project are in this file.
 
 The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and the project uses [semantic versioning](https://semver.org/spec/v2.0.0.html). Each change waits as a fragment in [changelog.d](changelog.d/README.md) until a release.
 
+## [0.23.0] - 2026-12-17
+
+### Added
+
+- **Compile from borrowed files.** A program that uses Formula as a library can supply all sources in memory. Missing files stay absent even when the host has a copy.
+- **AMD64 assembly and linking.** Use `std:arch/amd64/assembler` to assemble a subset of NASM syntax into ELF64 objects. Use `std:binary/modus/linker` to link them into a modus module.
+- **Callable compiler for modus.** The modus driver exports `compile_module`. A caller supplies the source table and the output buffer. A short buffer returns the required size without changing its contents.
+- **Build programs on modus.** The callable compiler can now run a build program with explicit collections, defines and one named output. It returns the bytes only after the program succeeds.
+- **Inspect checked build outputs.** A native builder can read a named output and its procedure ranges before Formula releases the workspaces.
+- **Local procedure aliases in replacement scopes.** A local alias initialized with a procedure name can use the selection at each call if it is only called in the same procedure body.
+- **Transitive impact in `formula diff`.** See direct and transitive users before and after a change, with one shortest reference path per affected declaration.
+- **Arena release analysis across branches**: The opt-in arena analyzer follows `if` branches, early returns, and deferred releases. At a join, it warns only if every path that reaches the use proves the view stale.
+- **Check filesystem access.** Mark a procedure with `@(no_filesystem)` to reject calls to `@(filesystem)` operations and calls with unknown effects. The diagnostic shows a call path. This check is independent of `@(nonblocking)`.
+- **Trace filesystem access.** Run `formula explain root module.name filesystem` or hover over a procedure to see a known call path, a verified `@(no_filesystem)` contract or an unresolved call. `formula diff` reports changes to filesystem contracts and effects.
+- **Reuse complete arithmetic test runs.** On Linux amd64, use `formula test --reuse-results --cache always` for closed integer suites. Tests can update private integers and call arithmetic helpers directly. A filter or an unproved call forces execution. Both checks still run. The terminal and JSON report executed and reused tests per mode. Use `--cache verify` to force execution.
+- **Fixed arena allocator**: Pass `memory.fixed_arena_allocator(&arena)` to a parser or renderer in a nonblocking scope. Allocation and resize stop at the current buffer, and A2012 tracks views across arena resets.
+- **Structured hover evidence.** Editors can request declared contracts and follow blocking and filesystem calls to their source locations. The hover keeps the original documentation separate.
+- **Synchronous callbacks in replacement scopes.** Pass a procedure or a local alias through wrappers that only call or forward it. The compiler selects direct calls and rejects callbacks that can carry the selection out of scope.
+- **Inspect SSA costs.** Run `formula ir <file> <procedure> --release --cost` to see operand paths, live values and loop dependencies. The report favors a swap only if it lowers the peak number of live integer values across the entire block. It never changes the program.
+- **Implicit success.** If the last result is an `@(error)` enum, return the other values to report success. Use `formula migrate --rule A1016 --apply` to remove explicit success members.
+
+### Changed
+
+- **Locate unresolved indirect calls**: If Formula finds no blocking path but cannot resolve an indirect call, `formula explain` and editor hover can show where the call occurs.
+- **Recognize private scalar updates in test reuse reports.** `formula test --explain-reuse` can prove local scalar updates, including in statically selected replacements with scalar state passed by value. Tests still run.
+- **Fewer bounds checks for guarded slices**: Release builds reuse unsigned offset and size guards to remove redundant slice checks. This removes two checks in the 7z archive reader.
+- **Error propagation across files.** The E4193 migration can mark an enum in another source file of the same module. An incompatible `or_return` now names both types.
+- **Remove redundant slice checks after inlining range helpers.** In release builds, four ELF readers now check only the upper bound after validating a byte range.
+- **Error summaries follow callbacks.** `formula explain` and `formula diff --errors` follow callbacks through wrappers and report known failures even when some targets remain unknown.
+- **Arena views returned by helpers**: A2012 follows subslices through direct calls and reports uses after reset when all successful returns share a region. It also checks fixed arena parameters and views that escape a deferred reset.
+- **Accept guarded reads in file-free procedures.** A length guard before a return can prove that a constant slice index cannot call the assertion hook.
+- **Fewer reloads for integer updates in memory**: Release builds for amd64 can read, update and write the same integer in one instruction when the address base or index is spilled.
+- **Faster short SIMD loops.** Release builds can remove loop control from small fixed-step SIMD loops and avoid repeated stack reloads in nested loops.
+- **Faster dense switches on amd64.** Release builds skip the dispatch range check when the compiler proves that the index always fits in the jump table.
+- **Pack parallel word recurrences.** Release builds can keep groups of four unsigned 32-bit loop values in vector registers, including lane permutations and constant rotations.
+- **Faster bounded byte-pattern counts.** Release builds can count sixteen candidate starts at once, with scalar code for the remaining starts.
+- **Faster byte interval checks on amd64**: Release builds can check both constant bounds of an unsigned byte with one conditional branch.
+- **Faster floating-point sums.** Release builds can use SIMD for pairs of terms with divisions while keeping each addition in its original order.
+- **Faster byte processing.** Release builds can load four adjacent bytes as a big-endian word and count disjoint SIMD byte comparisons with one mask.
+- **Faster short append loops**: Release builds can eliminate a private temporary array when a loop consumes its appended elements in order.
+- **Faster byte classification.** Release builds can replace long chains of byte comparisons with one table lookup.
+- **Faster dense switches on amd64.** Release builds can keep switch state in registers and skip empty dispatch blocks. Fixed-address Linux executables can jump through the table directly.
+- **Fewer stack accesses in loops under register pressure.** Release builds can reuse disjoint register intervals and share a stack slot across a loop back edge.
+- **Faster dispatch loops under register pressure**: Release builds can keep a better register assignment when some values still need stack slots.
+- **Shorter bit extraction and loop dependencies.** Release builds can reuse inserted fields and combine repeated affine loop updates. Baseline amd64 counts leading and trailing zeros without branches.
+- **Faster small recursive procedures.** Release builds can inline one level of direct self-calls after tail recursion elimination.
+- **Shorter scalar float arithmetic on baseline amd64.** Release builds can use a load or a read-only 64-bit literal directly as the right operand of scalar addition, subtraction or multiplication.
+- **Faster guarded indexed loads**: Release builds can reuse the values read by a guarded index choice and move conditional integer additions onto the paths that need them.
+- **Choose a field before reading it.** Release builds can replace a branch between two matching field reads with a single read at the selected offset.
+- **Faster floating-point minimum and maximum on amd64.** Release builds can pack independent chains while preserving the choice of operand on ties and unordered comparisons.
+- **Keep more values in registers at multiway joins.** Release builds can reuse registers across mutually exclusive paths that update several values.
+- **Faster periodic loops.** Release builds can group aligned iterations and remove a recurring guard while keeping calls and memory accesses in order.
+- **Unroll short nested loops in release builds.** An inner loop can use the outer loop index to set its bounds. The compiler preserves the order of updates and floating-point operations.
+- **Faster jump-table dispatch in release loops.** Small loops can dispatch directly from their return edges.
+- **Reduce copies for byte swaps.** Release builds can reverse the bytes of a value in its register after its last use.
+- **Faster counted loops under register pressure**: Release builds can move the loop test after the body when unrolling exceeds its limits. On the Xeon E-2388G, this reduced user cycles by 5.59% in the register-pressure benchmark.
+
+### Fixed
+
+- **Build EFI programs with large embedded images.** The compiler now sizes its workspace and temporary storage from the largest file in the closed source table.
+- **Follow local procedure aliases in error summaries**: Error summaries include failures from a call through a local alias when Formula can establish the target.
+- **Inspect static replacements.** `impact` and `diff` now link a selection to both procedures and to specialized helpers. Explanations use source names instead of internal clone names.
+- **Trace callbacks through synchronous wrappers.** `formula diff` and `formula impact` report the targets supplied by each caller. They keep known alternatives when another target remains unresolved.
+- **Trace callbacks through wrappers.** `formula explain` and editor hover now show which call supplied a blocking or filesystem callback. Separate calls to the same wrapper keep their own paths.
+- **Check callback arguments separately for each caller.** A procedure with `@(no_filesystem)` can pass a known safe callback to a synchronous helper. Another caller can pass a file operation to the same helper without affecting the first check.
+- **Keep declared contracts visible after a semantic error.** Editors can still show explicit blocking and filesystem declarations. Calls remain unverified. A `no_filesystem` annotation alone does not prove absence.
+- **Windows executable size**: A build program no longer includes an unused trap reporter for contextless callbacks. Its output matches the bytes of `formula build`.
+- **Hover follows the callback at each call.** Hover over a wrapper name to see blocking and filesystem paths for the callback passed there. Other calls to the same wrapper no longer obscure the result.
+- **Assignment to a procedure name.** The checker now reports the invalid assignment instead of an internal compiler error.
+- **Correct wide additions with a shared sum.** On amd64, release builds sometimes used the wrong high half when both halves added the same operands.
+- **Invalid bounds in constant string slices.** Formula reports the invalid bound when it evaluates a module constant such as `WORD[22:5]`.
+- **Signed bit fields**: In release builds, reading a signed field just after writing it now returns the stored value even when the compiler grows its operand storage.
+- **Redirected error summaries distinguish uncertain success.** `formula diff --errors` now prints `success not ruled out` when only a coverage gap allows success.
+- **Consistent call diagnostics**: the checker no longer mistakes a reference to a builtin or polymorphic procedure for a call target. It also reports calls used as values when they return nothing.
+
 ## [0.22.0] - 2026-12-17
 
 ### Added
@@ -1507,6 +1582,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - **A system call in the release mode**: a value that lives across `intrinsics.syscall` no longer stays in a register that the arguments of the call overwrite, so code that makes two system calls gives the right result.
 - **Repeated live recompiles on one workspace and worker start-epoch synchronization**: `workspace_begin`, `workspace_compile`, and `workspace_check` now reclaim the previous compile's arenas (`w->arena`, `source`, `rodata`, `data`) instead of exhausting the 64 GiB workspace arena after ~11 live recompiles, and worker threads initialize their seen epoch from the current batch epoch when started lazily.
 
+[0.23.0]: https://github.com/sachahjkl/formula/releases/tag/v0.23.0
 [0.22.0]: https://github.com/sachahjkl/formula/releases/tag/v0.22.0
 [0.21.0]: https://github.com/sachahjkl/formula/releases/tag/v0.21.0
 [0.20.0]: https://github.com/sachahjkl/formula/releases/tag/v0.20.0
