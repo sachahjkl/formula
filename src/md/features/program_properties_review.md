@@ -568,6 +568,22 @@ The filters `urlbar`, `address_bar` and `chrome_` passed 2, 6 and 19 tests respe
 System warnings outside callbacks remain. The Linux executable linked and printed its version. The Wren migration checks passed.
 The application, browser tests, end-to-end tests and profile tests compiled to Windows objects. No native Windows run was reported.
 
+### Wren file access at 6427839bd
+
+GDB identified 22 call sites in the browser suite and 16 in the `address_bar` run at `81788f69a`.
+Wren moved profile, cache and shutdown file access to workers. Startup and shutdown join their workers outside the active event loop.
+
+With `TOOLKIT_BLOCKING_CHECK=true` on headless Linux, all 325 browser tests passed without Trame warnings.
+The full end-to-end binary ran four filters: `address_bar` (6), `urlbar` (2), `chrome_` (19) and `nav_trust_end_to_end` (1).
+Each filtered run passed without Trame warnings.
+In `src/tools/e2e/urlbar.fm`, `urlbar_suggestions` compared `toolkit.blocking_count_here()` before startup and after `e2e.stop`.
+The count on the test thread did not change. This covers calls that Trame instruments, not direct calls to `std:os` outside that instrumentation.
+
+Three recovery checks used real processes with the status bar visible. The private profile was removed after `SIGTERM`.
+Separate suites passed 34 host tests, 18 HTTP cache tests and 24 profile tests.
+The application linked on Linux. The application and tests, including the end-to-end suite, compiled to Windows objects.
+The migration checks passed.
+
 ### Third-cycle measurement on workhorse
 
 The 43 test steps passed at `ed86b619`. This includes 912 test files, nine language files and 199 Modus modules
