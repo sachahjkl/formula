@@ -34,6 +34,13 @@ This keeps the guards on callbacks and their wrappers elsewhere in the program.
 Startup and external contextless entry start a separate scope. The backend can
 call the prelude failure reporters with the current scope, so walk them too.
 The reporters' contextless hook does not receive the scope.
+
+Keep `trap_failed` for an entry guard only where lowering emits that guard.
+A contextless procedure can carry inferred effects without checking them itself.
+Its static adapter checks them if the adapter receives a context. Otherwise,
+full discovery in a workspace can add an unused reporter to a Windows image
+that closed discovery omits from the same executable.
+
 Objects, modules, and workspace images can expose procedures to callers outside the
 checked executable. Keep full graph discovery for those images, and whenever
 a procedure requires active state or forbids allocation. Supplying active state
