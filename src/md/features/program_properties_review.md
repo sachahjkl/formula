@@ -726,6 +726,36 @@ In an isolated experiment, removing only the `nonblocking` attribute from `token
 The attribute activates a whole-program call graph walk. A single-thread check profile attributed 11.62% of sampled cycles to `effect_calls`.
 Keep the contract. The target for optimization is the graph walk.
 
+### Rejected effect frontier: a missed purity diagnostic
+
+The first candidate limited call discovery to procedures reachable from nonblocking boundaries in a closed executable.
+The release compiler shrank from 8,976,056 bytes (`aa270fa8`, SHA-256 prefix `5c31bd8b`) to 8,915,504 bytes (`e05acaf1`).
+On the same 244,316 lines, discard six warm-up pairs and alternate 24 pairs with 16 threads and no cache.
+The median fell from 280.95 to 237.35 ms. The candidate won all 24 pairs, saving 43.40 ms at the median paired difference.
+The two compilers produced different images.
+
+On its own 244,406 lines, the candidate took 234.15 ms at the median (1,043,801 lines/s), including 82.1 ms for checking.
+After 20 warm-ups, 61 of 80 uncached release builds met the target. Times ranged from 229.0 to 293.1 ms.
+The last 24 builds also had a median of 234.15 ms. Median residual load was 1.346 CPUs.
+All 16-thread images matched the candidate's one-thread image. The suite passed 43 of 43 steps in 2:11.
+
+Independent review found a missed `E5006` despite those passes. The wrapper below is outside the nonblocking call tree.
+Its inferred blocking guard sets `uses_context`, which the later purity check reads.
+
+```formula
+#module program
+@(nonblocking)
+boundary :: proc() -> int { return 1 }
+@(blocking)
+leaf :: proc "contextless" #pure() -> int { return 0 }
+wrapper :: proc #pure() -> int { return leaf() }
+main :: proc() -> int { return boundary() + wrapper() }
+```
+
+The reference rejected `wrapper` at line 6, column 1. The candidate accepted both `check` and release executable builds for Linux and Windows.
+Object builds still reported `E5006` on both targets. With a contextual leaf, the wrapper diagnostic moved from column 1 to 45.
+Preserve the effects that other checks observe, including diagnostic locations. Exclude these timings from the accepted throughput result.
+
 ### Third-cycle measurement on workhorse
 
 The 43 test steps passed at `ed86b619`. This includes 912 test files, nine language files and 199 Modus modules
