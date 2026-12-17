@@ -10,10 +10,19 @@
 @(private = "file")
 Arena_Region :: struct {
 	parent: ^Arena_Region,
-	end:    u32,
+	height: int,
 	// A helper uses its own region. Only its origin points back to the caller.
 	source: u32,
 }
+
+@(private = "file")
+Arena_End :: struct {
+	site:     u32,
+	multiple: bool,
+}
+
+@(private = "file")
+Arena_Outcome :: enum u8 { Unknown, Success, Failure }
 
 @(private = "file")
 Arena_Origin :: struct {
@@ -57,6 +66,7 @@ Arena_Field :: struct {
 @(private = "file")
 Arena_Release :: struct {
 	call:     u32,
+	nesting:  int,
 	previous: ^Arena_Release,
 }
 
@@ -64,8 +74,10 @@ Arena_Release :: struct {
 Arena_Walk :: struct {
 	batch:           ^Batch,
 	facts:           collections.Map(u32, Arena_Fact),
+	ended:           collections.Map(^Arena_Region, Arena_End),
+	outcomes:        collections.Map(^Arena_Origin, Arena_Outcome),
 	deferred:        ^Arena_Release,
-	steps:           int,
+	steps:           ^int,
 	expressions:     int,
 	call_budget:     ^int,
 	depth:           int,
@@ -73,6 +85,12 @@ Arena_Walk :: struct {
 	unreachable:     bool,
 	failure_effects: bool,
 	pending_guard:   ^Arena_Origin,
+}
+
+@(private = "file")
+arena_walk :: proc(batch: ^Batch, steps, call_budget: ^int) -> Arena_Walk {
+	return {.batch, facts = {allocator = batch.scratch}, ended = {allocator = batch.scratch},
+		outcomes = {allocator = batch.scratch}, .steps, .call_budget}
 }
 
 @(private = "file")
@@ -102,23 +120,27 @@ quality_arena_use :: proc(batch: ^Batch) {
 		body := ast.nodes[index].c
 		memory.growing_arena_clear(&scratch)
 		call_budget := 128
-		walk := Arena_Walk {batch = &local, facts = {allocator = local.scratch}, call_budget = &call_budget}
+		steps := 128
+		walk := arena_walk(&local, &steps, &call_budget)
 
 		for statement := semantic_node(batch.view, body).a; statement != parser.NO_NODE; {
 			node := &ast.nodes[statement]
 			statement = node.next
-			if walk.facts.count == 0 && node.kind != .Stmt_Var_Decl && node.kind != .Stmt_Assign do continue
-			if walk.steps >= 128 {
+			if walk.facts.count == 0 && node.kind != .Stmt_Var_Decl && node.kind != .Stmt_Assign &&
+			node.kind != .Stmt_If && node.kind != .Stmt_Block && node.kind != .Stmt_Return do continue
+			if steps == 0 {
 				memory.growing_arena_clear(&scratch)
-				walk = Arena_Walk {batch = &local, facts = {allocator = local.scratch}, call_budget = &call_budget}
+				steps = 128
+				walk  = arena_walk(&local, &steps, &call_budget)
 			}
-			walk.steps      += 1
+			steps            -= 1
 			walk.expressions = 128
 			valid := arena_statement(&walk, node^)
 			if walk.unreachable || node.kind == .Stmt_Return do break
-			if !valid && walk.facts.count != 0 {
+			if !valid {
 				memory.growing_arena_clear(&scratch)
-				walk = Arena_Walk {batch = &local, facts = {allocator = local.scratch}, call_budget = &call_budget}
+				steps = 128
+				walk  = arena_walk(&local, &steps, &call_budget)
 			}
 		}
 	}
@@ -175,10 +197,12 @@ arena_operation :: proc(view: Semantic_View, index: u32) -> string {
 @(private = "file")
 arena_report :: proc(walk: ^Arena_Walk, fact: Arena_Fact, use: u32, returned: bool = false) {
 	origin := fact.view
-	if origin == nil || !origin.success || origin.empty || origin.region.end == parser.NO_NODE do return
+	if origin == nil || origin.empty || arena_outcome(walk, origin) != .Success do return
+	ending, found := collections.map_get(&walk.ended, origin.region)
+	if !found do return
 	if returned && !fact.nonempty do return
 	view       := walk.batch.view
-	end        := origin.region.end
+	end        := ending.site
 	allocation := semantic_token(view, semantic_node(view, origin.site).token)
 	release    := semantic_token(view, semantic_node(view, end).token)
 	first      := file_location_of(semantic_program(view), semantic_file(view), allocation.start)
@@ -197,10 +221,17 @@ arena_report :: proc(walk: ^Arena_Walk, fact: Arena_Fact, use: u32, returned: bo
 	callee := arena_callee(view, origin.site)
 	name := arena_operation(view, origin.site)
 	if name == "" && callee != nil do name = callee.name
+	path_example := " (example release; every path to this use releases the storage)" if ending.multiple else ""
 	message := strings.concatenate({"this view uses storage from ", name, " on line ", first_line,
-			" released by ", arena_operation(view, end), " on line ", last_line, projection}, walk.batch.scratch) or_else ""
+			" released by ", arena_operation(view, end), " on line ", last_line, path_example, projection}, walk.batch.scratch) or_else ""
 	offset, length := semantic_node_span(view, use)
 	report(walk.batch, offset, length, message, use)
+}
+
+@(private = "file")
+arena_suffix :: proc(walk: ^Arena_Walk, parent: ^Arena_Region) -> ^Arena_Region {
+	height := parent.height + 1 if parent != nil else 0
+	return memory.new_clone(Arena_Region {.parent, .height}, walk.batch.scratch) or_else nil
 }
 
 // A mark names the retained prefix. A new suffix never reuses an ended region.
@@ -211,11 +242,11 @@ arena_rewind :: proc(walk: ^Arena_Walk, owner, call: u32, prefix: ^Arena_Region)
 
 	for fact.current != prefix {
 		if fact.current == nil do return false
-		fact.current.end = call
-		fact.current     = fact.current.parent
+		if collections.map_set(&walk.ended, fact.current, Arena_End {site = call}) != .None do return false
+		fact.current = fact.current.parent
 	}
 
-	fact.current = memory.new_clone(Arena_Region {parent = prefix}, walk.batch.scratch) or_else nil
+	fact.current = arena_suffix(walk, prefix)
 	return fact.current != nil && collections.map_set(&walk.facts, owner, fact) == .None
 }
 
@@ -463,7 +494,7 @@ arena_initializer :: proc(walk: ^Arena_Walk, index, destination, status: u32, gu
 	if first.next != parser.NO_NODE do return false
 	if marking {
 		mark         := Arena_Fact {.owner, mark = arena.current}
-		arena.current = memory.new_clone(Arena_Region {parent = arena.current}, batch.scratch) or_else nil
+		arena.current = arena_suffix(walk, arena.current)
 		return arena.current != nil && collections.map_set(&walk.facts, owner, arena) == .None &&
 		collections.map_set(&walk.facts, destination, mark) == .None
 	}
@@ -471,7 +502,7 @@ arena_initializer :: proc(walk: ^Arena_Walk, index, destination, status: u32, gu
 }
 
 @(private = "file")
-arena_release :: proc(walk: ^Arena_Walk, index: u32, schedule: bool) -> bool {
+arena_release :: proc(walk: ^Arena_Walk, index: u32, schedule: bool, nesting: int = 0) -> bool {
 	if walk.depth != 0 do return false
 	view      := walk.batch.view
 	operation := arena_operation(view, index)
@@ -487,13 +518,13 @@ arena_release :: proc(walk: ^Arena_Walk, index: u32, schedule: bool) -> bool {
 	if reset {
 		mark := arena_fact(walk, next)
 		if semantic_node_next(view, next) != parser.NO_NODE || mark.owner != owner || mark.mark == nil do return false
-		if !schedule && mark.mark.end != parser.NO_NODE do return false
+		if !schedule && collections.map_has(&walk.ended, mark.mark) do return false
 		prefix = mark.mark
 	} else {
 		if next != parser.NO_NODE do return false
 	}
 	if !schedule do return arena_rewind(walk, owner, index, prefix)
-	walk.deferred = memory.new_clone(Arena_Release {call = index, previous = walk.deferred}, walk.batch.scratch) or_else nil
+	walk.deferred = memory.new_clone(Arena_Release {call = index, .nesting, previous = walk.deferred}, walk.batch.scratch) or_else nil
 	return walk.deferred != nil
 }
 
@@ -654,6 +685,14 @@ arena_success :: proc(walk: ^Arena_Walk, index: u32, failure: bool) -> ^Arena_Or
 }
 
 @(private = "file")
+arena_outcome :: proc(walk: ^Arena_Walk, origin: ^Arena_Origin) -> Arena_Outcome {
+	if origin.always_fails do return .Failure
+	if origin.success do return .Success
+	outcome, _ := collections.map_get(&walk.outcomes, origin)
+	return outcome
+}
+
+@(private = "file")
 arena_failure_return :: proc(view: Semantic_View, node: parser.Ast_Node) -> bool {
 	if node.kind != .Stmt_Return || semantic_node_kind(view, node.a) != .Expr_Nil do return false
 	status := semantic_node(view, semantic_node_next(view, node.a))
@@ -666,12 +705,11 @@ arena_failure_exit :: proc(walk: ^Arena_Walk, node: parser.Ast_Node) -> bool {
 	origin := arena_success(walk, node.a, true)
 	if origin == nil do return false
 	if walk.pending_guard != nil && origin != walk.pending_guard do return false
-	if origin.success do return true
+	if arena_outcome(walk, origin) == .Success do return true
 	if !arena_failure_handler(walk, node.b) do return false
 	walk.pending_guard = nil
-	walk.unreachable   = origin.always_fails
-	origin.success     = !origin.always_fails
-	return true
+	walk.unreachable   = arena_outcome(walk, origin) == .Failure
+	return walk.unreachable || collections.map_set(&walk.outcomes, origin, .Success) == .None
 }
 
 @(private = "file")
@@ -730,8 +768,9 @@ arena_helper :: proc(walk: ^Arena_Walk, index: u32) -> Arena_Call_Result {
 
 	batch     := walk.batch^
 	batch.view = callee_view
-	local := Arena_Walk {batch = &batch, facts = {allocator = batch.scratch},
-		call_budget = walk.call_budget, depth = walk.depth + 1, started = true}
+	local := arena_walk(&batch, nil, walk.call_budget)
+	local.depth   = walk.depth + 1
+	local.started = true
 	arguments: [24]u32
 
 	for &argument in arguments do argument = parser.NO_NODE
@@ -857,7 +896,7 @@ arena_helper_return :: proc(walk: ^Arena_Walk, node: parser.Ast_Node, result_typ
 		return { .has_status, .enum_status, always_fails = true } if status_matches else Arena_Call_Result {}
 	}
 	if fact.view.region.source == 0 do return {}
-	success := fact.view.success
+	success := arena_outcome(walk, fact.view) == .Success
 	if has_status {
 		status := semantic_node(view, last)
 		if status_matches {
@@ -902,12 +941,243 @@ arena_return_fact :: proc(walk: ^Arena_Walk, index: u32) -> (Arena_Fact, bool) {
 }
 
 @(private = "file")
-arena_statement :: proc(walk: ^Arena_Walk, node: parser.Ast_Node) -> bool {
+arena_apply_defers :: proc(walk: ^Arena_Walk, min_nesting: int) -> bool {
+	// Losing proof can discard every earlier registration at any nesting level.
+	for walk.deferred != nil && walk.deferred.nesting >= min_nesting {
+		if !arena_release(walk, walk.deferred.call, false) do return false
+		walk.deferred = walk.deferred.previous
+	}
+	return true
+}
+
+@(private = "file")
+arena_forget :: proc(walk: ^Arena_Walk) {
+	empty := arena_walk(walk.batch, walk.steps, walk.call_budget)
+	empty.started = walk.started
+	walk^ = empty
+}
+
+@(private = "file")
+arena_branch :: proc(walk: ^Arena_Walk, branch: parser.Ast_Node, nesting: int) -> bool {
+	if nesting >= 8 do return false
+	child_nesting := nesting + 1
+	statement := semantic_node(walk.batch.view, branch.a) if branch.kind == .Stmt_Block else branch
+	pending := branch.kind != .Stmt_Block || branch.a != parser.NO_NODE
+	valid := true
+
+	for pending {
+		if walk.steps^ == 0 do return false
+		walk.steps^     -= 1
+		walk.expressions = 128
+		if valid do valid = arena_statement(walk, statement, child_nesting)
+		// Even an unsupported return expression has no continuation.
+		if walk.unreachable || statement.kind == .Stmt_Return {
+			walk.unreachable = true
+			return true
+		}
+		pending   = branch.kind == .Stmt_Block && statement.next != parser.NO_NODE
+		statement = semantic_node(walk.batch.view, statement.next)
+	}
+
+	if !valid || !arena_apply_defers(walk, child_nesting) do arena_forget(walk)
+	return true
+}
+
+@(private = "file")
+arena_copy_map :: proc(original: ^collections.Map($Key, $Value), copy: ^collections.Map(Key, Value)) -> bool {
+	for &entry in original.entries {
+		if entry.state == .Occupied && collections.map_set(copy, entry.key, entry.value) != .None do return false
+	}
+	return true
+}
+
+@(private = "file")
+arena_fork :: proc(original, copy: ^Arena_Walk) -> bool {
+	copy^ = original^
+	copy.facts    = {allocator = original.batch.scratch}
+	copy.ended    = {allocator = original.batch.scratch}
+	copy.outcomes = {allocator = original.batch.scratch}
+	return arena_copy_map(&original.facts, &copy.facts) &&
+		arena_copy_map(&original.ended, &copy.ended) && arena_copy_map(&original.outcomes, &copy.outcomes)
+}
+
+@(private = "file")
+arena_join_binding :: proc(walk: ^Arena_Walk, left, right: Arena_Fact) -> Arena_Fact {
+	fact: Arena_Fact
+	if left.current != nil && right.current != nil && left.growing == right.growing {
+		fact.current = left.current
+		fact.growing = left.growing
+		if left.current != right.current {
+			first, second := left.current, right.current
+			for first != second && first != nil && second != nil {
+				if first.height > second.height {
+					first = first.parent
+				} else if second.height > first.height {
+					second = second.parent
+				} else {
+					first, second = first.parent, second.parent
+				}
+			}
+			fact.current = arena_suffix(walk, first if first == second else nil)
+		}
+	}
+	if left.mark == right.mark && left.owner == right.owner do fact.mark, fact.owner = left.mark, left.owner
+	if left.pointer == right.pointer do fact.pointer = left.pointer
+	if left.allocator == right.allocator do fact.allocator = left.allocator
+	if left.status == right.status do fact.status = left.status
+	if left.view != nil && left.view == right.view {
+		fact.view     = left.view
+		fact.nonempty = left.nonempty && right.nonempty
+		if left.projection == right.projection do fact.projection = left.projection
+		if left.known_length && right.known_length && left.length == right.length do fact.length, fact.known_length = left.length, true
+	}
+	if left.known_count && right.known_count && left.count == right.count do fact.count, fact.known_count = left.count, true
+	if left.known_bool && right.known_bool && left.boolean == right.boolean do fact.boolean, fact.known_bool = left.boolean, true
+	fact.empty_text = left.empty_text && right.empty_text
+	return fact
+}
+
+@(private = "file")
+arena_join_fact :: proc(walk: ^Arena_Walk, left, right: Arena_Fact) -> Arena_Fact {
+	fact := arena_join_binding(walk, left, right)
+	if left.fields == right.fields {
+		fact.fields = left.fields
+	} else {
+		for first := left.fields; first != nil; first = first.next {
+			for second := right.fields; second != nil; second = second.next {
+				if first.field != second.field do continue
+				field := arena_join_binding(walk, first.fact, second.fact)
+				if field.view == nil && field.allocator == 0 do break
+				joined := memory.new_clone(Arena_Field {
+					field = first.field, fact = field, next = fact.fields,
+				}, walk.batch.scratch) or_else nil
+				if joined == nil do return {}
+				fact.fields = joined
+				break
+			}
+		}
+	}
+	return fact
+}
+
+@(private = "file")
+arena_join :: proc(joined, next: ^Arena_Walk) {
+	if next.unreachable do return
+	if joined.unreachable {
+		joined^ = next^
+		return
+	}
+	joined.started = joined.started || next.started
+	if joined.deferred != next.deferred || joined.pending_guard != next.pending_guard {
+		arena_forget(joined)
+		return
+	}
+	// Removal leaves a tombstone without moving other entries.
+	for &entry in joined.facts.entries {
+		if entry.state != .Occupied do continue
+		right, found := collections.map_get(&next.facts, entry.key)
+		if found do entry.value = arena_join_fact(joined, entry.value, right)
+		else do _ = collections.map_remove(&joined.facts, entry.key)
+	}
+	for &entry in joined.ended.entries {
+		if entry.state != .Occupied do continue
+		right, found := collections.map_get(&next.ended, entry.key)
+		if found do entry.value.multiple = entry.value.multiple || right.multiple || entry.value.site != right.site
+		else do _ = collections.map_remove(&joined.ended, entry.key)
+	}
+	for &entry in joined.outcomes.entries {
+		if entry.state != .Occupied do continue
+		right, found := collections.map_get(&next.outcomes, entry.key)
+		if !found || entry.value != right do _ = collections.map_remove(&joined.outcomes, entry.key)
+	}
+}
+
+@(private = "file")
+arena_assume :: proc(walk: ^Arena_Walk, condition: u32, taken: bool, origin: ^Arena_Origin, taken_outcome: Arena_Outcome) -> bool {
+	if origin != nil {
+		outcome := taken_outcome
+		if !taken do outcome = .Failure if taken_outcome == .Success else .Success
+		if collections.map_set(&walk.outcomes, origin, outcome) != .None do return false
+	}
+	view  := walk.batch.view
+	index := condition
+	node  := semantic_node(view, index)
+	negated := node.kind == .Expr_Unary && semantic_token_kind(view, node.token) == .Bang
+	if negated {
+		index = node.a
+		node  = semantic_node(view, index)
+	}
+	if node.kind != .Expr_Ident || semantic_type(view, index) != TYPE_BOOL do return true
+	binding := semantic_symbol(view, index)
+	if !quality_release_local(walk.batch, binding) do return true
+	fact, _ := collections.map_get(&walk.facts, binding)
+	fact.boolean, fact.known_bool = taken != negated, true
+	return collections.map_set(&walk.facts, binding, fact) == .None
+}
+
+@(private = "file")
+arena_if :: proc(walk: ^Arena_Walk, first: parser.Ast_Node, nesting: int) -> bool {
+	if nesting >= 8 do return false
+	joined := walk^
+	joined.unreachable = true
+	clause := first
+	rest   := first.c
+
+	for {
+		if clause.d != parser.NO_NODE || !arena_expression(walk, clause.a, 24) {
+			arena_forget(walk)
+			break
+		}
+		condition, known := arena_boolean(walk, clause.a)
+		origin := arena_success(walk, clause.a, false)
+		taken_outcome := Arena_Outcome.Success
+		if origin == nil {
+			origin = arena_success(walk, clause.a, true)
+			taken_outcome = .Failure
+		}
+		if origin != nil {
+			outcome := arena_outcome(walk, origin)
+			if outcome != .Unknown do condition, known = outcome == taken_outcome, true
+		}
+		branch := semantic_node(walk.batch.view, clause.b)
+		if known && condition {
+			if !arena_branch(walk, branch, nesting) do return false
+			break
+		}
+		if !known {
+			taken: Arena_Walk
+			if !arena_fork(walk, &taken) || !arena_assume(&taken, clause.a, true, origin, taken_outcome) ||
+			!arena_assume(walk, clause.a, false, origin, taken_outcome) ||
+			!arena_branch(&taken, branch, nesting) do return false
+			arena_join(&joined, &taken)
+		}
+		if rest == parser.NO_NODE do break
+		clause = semantic_node(walk.batch.view, rest)
+		if clause.kind != .If_Clause {
+			if !arena_branch(walk, clause, nesting) do return false
+			break
+		}
+		if walk.steps^ == 0 do return false
+		walk.steps^     -= 1
+		walk.expressions = 128
+		rest = clause.next
+	}
+
+	arena_join(&joined, walk)
+	walk^ = joined
+	return true
+}
+
+@(private = "file")
+arena_statement :: proc(walk: ^Arena_Walk, node: parser.Ast_Node, nesting: int = 0) -> bool {
 	view := walk.batch.view
 	if walk.pending_guard != nil && node.kind != .Stmt_If && node.kind != .Stmt_Expr do return false
 	#partial switch node.kind {
 	case .Stmt_If:
-		return arena_failure_exit(walk, node)
+		if walk.pending_guard != nil do return arena_failure_exit(walk, node)
+		return arena_if(walk, node, nesting)
+	case .Stmt_Block:
+		return walk.depth == 0 && arena_branch(walk, node, nesting)
 	case .Stmt_Return:
 		returned: [24]Arena_Fact
 		count := 0
@@ -921,9 +1191,7 @@ arena_statement :: proc(walk: ^Arena_Walk, node: parser.Ast_Node) -> bool {
 			count += 1
 		}
 
-		for release := walk.deferred; release != nil; release = release.previous {
-			if !arena_release(walk, release.call, false) do return false
-		}
+		if !arena_apply_defers(walk, 0) do return false
 
 		result := node.a
 
@@ -945,10 +1213,11 @@ arena_statement :: proc(walk: ^Arena_Walk, node: parser.Ast_Node) -> bool {
 			result = semantic_node_next(view, result)
 		}
 
-		return false
+		walk.unreachable = true
+		return true
 	case .Stmt_Defer:
 		statement := semantic_node(view, node.a)
-		return node.flags == 0 && statement.kind == .Stmt_Expr && arena_release(walk, statement.a, true)
+		return node.flags == 0 && statement.kind == .Stmt_Expr && arena_release(walk, statement.a, true, nesting)
 	case .Stmt_Expr:
 		call := semantic_node(view, node.a)
 		if call.kind != .Expr_Call do return false
@@ -957,13 +1226,16 @@ arena_statement :: proc(walk: ^Arena_Walk, node: parser.Ast_Node) -> bool {
 			if walk.pending_guard != nil && status != walk.pending_guard do return false
 			if !arena_expression(walk, call.b, 24) do return false
 			if status != nil {
-				if status.always_fails {
+				if arena_outcome(walk, status) == .Failure {
 					if walk.depth != 0 do return false
 					walk.unreachable = true
 					return true
 				}
-				status.success = true
+				if collections.map_set(&walk.outcomes, status, .Success) != .None do return false
 				walk.pending_guard = nil
+			} else {
+				condition, known := arena_boolean(walk, call.b)
+				if known && !condition && walk.depth == 0 do walk.unreachable = true
 			}
 			return true
 		}
