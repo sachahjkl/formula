@@ -394,3 +394,50 @@ The sign bits of a byte equality already encode the mask of its normalized Boole
 If several comparisons test the same vector against distinct bytes, no lane can match twice.
 Combine their full masks before counting bits. Preserve repeated comparisons and other inputs.
 Bound the proof by the number of comparisons and the size of the block.
+
+## First comparison below one on the full suite
+
+At `4ead986d`, the geometric mean of the 32 paired cycle ratios was 0.99606.
+The earlier run at `bec7caf3` gave 1.04064. These are separate comparisons to Clang, not paired compiler revisions.
+Formula had the lower median ratio in 11 programs. Without `simd_scan`, the geometric mean was 1.03003.
+The overall result depends on the workload mix. Do not treat differences near one as a reliable lead.
+
+Use the Xeon E-2388G, CPU 15, and the unchanged sources. Compare baseline amd64 Formula release
+with Clang 18.1.8 at `-O2 -march=x86-64 -lm`. Disable ASLR, clear the environment and vary stack padding
+by 16 bytes across nine pairs per program. Alternate execution order. Check every output against the C result.
+The cycle columns give independent medians in millions. The last column gives the median of the nine ratios.
+
+| Program | Formula | Clang | Formula / Clang |
+|---|---:|---:|---:|
+| aosoa_particles | 114.04 | 113.68 | 0.9985 |
+| bfs | 984.98 | 1016.54 | 0.9710 |
+| bigint_mul | 123.73 | 115.07 | 1.0756 |
+| bitfield_packet | 124.03 | 108.17 | 1.1463 |
+| bitpack | 221.59 | 205.39 | 1.0792 |
+| cfg_dfa | 441.83 | 445.36 | 0.9929 |
+| chacha20 | 660.43 | 547.82 | 1.2031 |
+| ecs_soa | 272.06 | 228.07 | 1.1940 |
+| expr_vm | 118.11 | 130.72 | 0.9025 |
+| fannkuch | 676.01 | 709.73 | 0.9522 |
+| graph_dijkstra | 509.46 | 464.63 | 1.0893 |
+| hash | 513.46 | 474.91 | 1.0834 |
+| interp | 1526.63 | 1476.43 | 1.0337 |
+| json_scan | 164.68 | 158.50 | 1.0419 |
+| knucleotide | 1003.55 | 1012.87 | 0.9965 |
+| lz | 748.01 | 688.24 | 1.0921 |
+| mandelbrot | 775.43 | 755.92 | 1.0258 |
+| matmul | 131.47 | 132.96 | 0.9890 |
+| nbody | 1009.80 | 1000.65 | 1.0123 |
+| nqueens | 662.55 | 745.86 | 0.8875 |
+| ray_bvh | 758.71 | 692.83 | 1.0969 |
+| regpressure | 715.28 | 674.94 | 1.0605 |
+| rel_tree_walk | 1149.32 | 1147.55 | 1.0090 |
+| sha256 | 1169.61 | 1060.15 | 1.1034 |
+| simd_scan | 282.04 | 799.25 | 0.3522 |
+| slice_simd_saxpy | 273.78 | 274.15 | 1.0001 |
+| sort | 1423.04 | 1395.17 | 1.0207 |
+| spectral | 664.72 | 658.89 | 1.0033 |
+| sroa_alias | 127.83 | 117.51 | 1.0868 |
+| threaded_vm | 114.13 | 129.17 | 0.8839 |
+| trees | 180.20 | 210.07 | 0.8582 |
+| words | 563.33 | 487.23 | 1.1477 |
