@@ -2,6 +2,18 @@
 
 ## Decision
 
+Treat multiway joins that carry several values as dispatch points for allocation.
+The branch arms have mutually exclusive lifetimes even when linear intervals overlap.
+Require at least three predecessors and three leading phis. Including two-way joins increased
+cycles in `regpressure` by 24.99% across nine paired positions.
+
+On 11 stack positions, `words` and `bitpack` won all pairs against c5943db3.
+Cycles fell by 6.33% and 4.41%, and instructions by 20.93% and 7.89%.
+The `words` main procedure shrank from 2,292 to 2,151 bytes. In `bitpack`, the main procedure
+and round trip together shrank by 149 bytes. The other 30 executables did not change.
+Five single-thread self-build pairs used 0.44% more instructions. Median cycles changed from
+9.041 to 8.528 billion under varying load. The compiler image shrank by 16,384 bytes.
+
 When two arms load from different fields and apply identical operations, select the offset before the load.
 Check that all incoming values of the join agree under the same instruction mapping.
 Preserve the single read and refuse volatile memory. Do not speculate either address dereference.
