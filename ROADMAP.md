@@ -4,6 +4,7 @@ Each step adds one capability to a compiler that works, and has the measures tha
 
 ## Now
 
+- **Choose optimizations by measured cost.** Compare legal alternatives using [dependency, register and loop costs](src/md/infrastructure/optimizer_cost.md). Keep the release self-build above one million lines per second at the median.
 - **Share the native library with Modus.** Move the native compiler and its pinned toolkit to the same [type descriptors](src/md/features/type_data.md) as the host compiler.
 
 ## Next
