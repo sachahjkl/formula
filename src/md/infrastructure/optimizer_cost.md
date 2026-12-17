@@ -231,6 +231,7 @@ Check every output against the corresponding single-thread image. Compare the si
 The common input reached 1,005,272 lines/s on 248,654 lines (55/80 at the floor; final 24 median 248.20 ms).
 The self-build reached 989,533 lines/s on 248,818 lines (19/80 at the floor; final 24 median 251.25 ms).
 The self-build missed the release gate by 2.632 ms. The common-input result does not replace that gate.
+The single-file debug improvement was most consistent with one thread. The other short series do not establish stable gains.
 
 ## Repeated scalar float constants in a loop
 
@@ -261,4 +262,3 @@ The preheader variant saved 83.9 million instructions but increased median branc
 973 thousand in its trial. Its paired cycles rose 4.68%. Local reuse also changes branch addresses and keeps
 more float values live inside the block. On CPU 5, branch misses increased from 28 thousand to 125 thousand.
 Measure cycles again before extending the rule.
-The single-file debug improvement was most consistent with one thread. The other short series do not establish stable gains.
