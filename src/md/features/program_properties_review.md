@@ -507,6 +507,16 @@ The shared build failed to overwrite `build/formula` with `IO_Error`.
 The repeat used an isolated Git archive of Formula `932c1f8d` and a copy of the compiler with the same SHA-256 digest as `aa270fa8`.
 With Trame `9ad8e20b`, all 200 Modus modules, including the desktop demo, compiled in debug and release in 15.4 seconds.
 
+### Tower application checks
+
+Tower `e66b37c81` passed all 934 headless Linux tests with `TOOLKIT_BLOCKING_CHECK=true`, an isolated profile and short XDG paths.
+The application and tests produced Linux and Windows objects. Tower linked on Linux and rendered three frames under Xvfb.
+The Windows link lacked the native archives.
+
+The application total reached 1,849 passing tests, excluding Ivoire's uncounted run.
+The 30 auxiliary tests (one for `update` and 29 for `towertool`) ran separately on Linux and under Wine.
+The E4193 and E5087 migration checks covered 50 of the 52 tool and application targets.
+
 ### Third-cycle measurement on workhorse
 
 The 43 test steps passed at `ed86b619`. This includes 912 test files, nine language files and 199 Modus modules
