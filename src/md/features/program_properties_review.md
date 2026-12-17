@@ -453,6 +453,16 @@ Ivoire `a423b0e1d` exited with status zero under `--test` without reporting a co
 The 1 MiB X11 INCR transfer passed on Xvfb with `TRAME_TEST_DISPLAY` set to the value of `DISPLAY`.
 The thread detector also reported calls outside frame callbacks, including during startup and tests.
 
+### Trame setup and Modus checks with Formula 6d5f7e93
+
+Trame `655ba780` (from `a630c0d4`) and `a2df11ea` (from `521c41e5`) skip disk monitoring when the caller supplies the setup facts.
+Both revisions passed the effect checks in debug and release.
+On each revision, all 30 setup tests passed on Linux and the setup suite compiled to a Windows object.
+Under headless Sway, each revision passed eight `process_start` tests, seven `process_tree` tests, one `subpixel_system` test and three `no_graphics` tests.
+
+Only this review changed between Formula `aa270fa8` and `6d5f7e93`. The rebuilt compiler had the same SHA-256 digest.
+With `TRAME_SOURCE` at `655ba780`, all 200 Modus modules compiled in both debug and release in 16.0 seconds.
+
 ### Third-cycle measurement on workhorse
 
 The 43 test steps passed at `ed86b619`. This includes 912 test files, nine language files and 199 Modus modules
