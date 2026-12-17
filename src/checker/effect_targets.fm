@@ -14,6 +14,8 @@ Effect_Target :: struct {
 Effect_Local :: struct {
 	initializer: Effect_Place,
 	unproven:    bool,
+	// Replacement keeps a stronger proof than effect analysis needs.
+	single_initializer, non_call_use: bool,
 }
 
 Effect_Bindings :: struct {
@@ -24,6 +26,7 @@ Effect_Bindings :: struct {
 Effect_Binding_Node :: struct {
 	place: Effect_Place,
 	read:  bool,
+	direct_call, shared: bool,
 }
 
 @(private = "file")
@@ -34,7 +37,7 @@ effect_callable_type :: proc(p: ^Program, declared: Type_Id) -> Type_Id {
 	return type_id if kind == .Proc || kind == .Closure else TYPE_INVALID
 }
 
-@(private = "file")
+@(private)
 effect_local_index :: proc(bindings: Effect_Bindings, symbol: u32) -> (int, bool) {
 	first := LOCAL_SYMBOL_BASE + bindings.first
 	if symbol < first || symbol - first >= u32(len(bindings.locals)) do return 0, false
@@ -243,7 +246,7 @@ effect_binding_walk :: proc(p: ^Program, symbol: ^Symbol_Info, bindings: Effect_
 	body := p.files[symbol.file_index].ast.nodes[symbol.decl_node].c
 	pending := collections.stack_make([]Effect_Binding_Node {}, allocator)
 	defer collections.stack_release(&pending)
-	if !collections.stack_push(&pending, Effect_Binding_Node {{symbol.file_index, body}, false}) do return false, .Out_Of_Memory
+	if !collections.stack_push(&pending, Effect_Binding_Node {place = {symbol.file_index, body}}) do return false, .Out_Of_Memory
 	for pending.count != 0 {
 		if !effect_spend_work(remaining) do return false, .None
 		pending.count -= 1
@@ -252,14 +255,16 @@ effect_binding_walk :: proc(p: ^Program, symbol: ^Symbol_Info, bindings: Effect_
 		node := file.ast.nodes[item.place.node]
 		binding := file.node_symbols[item.place.node]
 		safe_child := parser.NO_NODE
+		call_child := parser.NO_NODE
 
 		// A use that can expose or write procedure storage forfeits the proof.
 		// This includes writes in generated blocks and captures by reference.
 		#partial switch node.kind {
 		case .Expr_Ident:
 			boxed := int(item.place.node) < len(file.any_temp_locals) && file.any_temp_locals[item.place.node] == ANY_TEMP_DIRECT_LVALUE
-			if !item.read || boxed {
-				if index, found := effect_local_index(bindings, binding); found do bindings.locals[index].unproven = true
+			if index, found := effect_local_index(bindings, binding); found {
+				bindings.locals[index].unproven |= !item.read || boxed
+				bindings.locals[index].non_call_use |= track_value_uses && (!item.direct_call || boxed)
 			}
 			continue
 		case .Expr_Proc_Lit:
@@ -269,8 +274,10 @@ effect_binding_walk :: proc(p: ^Program, symbol: ^Symbol_Info, bindings: Effect_
 					info := &p.closures[closure - 1]
 					for capture in p.closure_captures[info.first_capture:info.first_capture + info.capture_count] {
 						if !effect_spend_work(remaining) do return false, .None
-						if !capture.is_by_ref do continue
-						if index, found := effect_local_index(bindings, LOCAL_SYMBOL_BASE + capture.outer_local_id); found do bindings.locals[index].unproven = true
+						if index, found := effect_local_index(bindings, LOCAL_SYMBOL_BASE + capture.outer_local_id); found {
+							bindings.locals[index].unproven |= capture.is_by_ref
+							bindings.locals[index].non_call_use |= track_value_uses
+						}
 					}
 				}
 			}
@@ -279,7 +286,8 @@ effect_binding_walk :: proc(p: ^Program, symbol: ^Symbol_Info, bindings: Effect_
 			continue
 		case .Stmt_When:
 			branch := node.b if binding == 1 else node.c
-			if binding != 0 && branch != parser.NO_NODE && !collections.stack_push(&pending, Effect_Binding_Node {{item.place.file, branch}, false}) do return false, .Out_Of_Memory
+			if binding != 0 && branch != parser.NO_NODE &&
+				!collections.stack_push(&pending, Effect_Binding_Node {place = {item.place.file, branch}, shared = item.shared}) do return false, .Out_Of_Memory
 			continue
 		case .Stmt_Insert, .Stmt_Comptime_For, .Expr_Insert:
 			generated := effect_generated_nodes(p, binding)
@@ -289,7 +297,7 @@ effect_binding_walk :: proc(p: ^Program, symbol: ^Symbol_Info, bindings: Effect_
 					remaining^ = -1
 					return false, .None
 				}
-				if !collections.stack_push(&pending, Effect_Binding_Node {{generated.file, child}, false}) do return false, .Out_Of_Memory
+				if !collections.stack_push(&pending, Effect_Binding_Node {place = {generated.file, child}, shared = true}) do return false, .Out_Of_Memory
 			}
 			continue
 		case .Stmt_Var_Decl:
@@ -303,6 +311,8 @@ effect_binding_walk :: proc(p: ^Program, symbol: ^Symbol_Info, bindings: Effect_
 					local := &p.locals[bindings.first + u32(index)]
 					if !local.is_ref && !local.is_param && local.static_symbol == 0 && effect_callable_type(p, local.type_id) != TYPE_INVALID {
 						bindings.locals[index].initializer = {item.place.file, value}
+						bindings.locals[index].single_initializer = track_value_uses && !item.shared &&
+							file.ast.nodes[node.a].next == parser.NO_NODE && file.ast.nodes[node.c].next == parser.NO_NODE
 					}
 				}
 				name = file.ast.nodes[name].next
@@ -317,9 +327,10 @@ effect_binding_walk :: proc(p: ^Program, symbol: ^Symbol_Info, bindings: Effect_
 			if binding == BUILTIN_SYMBOL_BASE + BUILTIN_TYPEID_OF do continue
 			if binding >= EXPAND_SYMBOL_BASE && binding - EXPAND_SYMBOL_BASE < p.expand_instance_count {
 				instance := &p.expand_instances[binding - EXPAND_SYMBOL_BASE]
-				if !collections.stack_push(&pending, Effect_Binding_Node {{instance.body_file, instance.body_node}, false}) do return false, .Out_Of_Memory
+				if !collections.stack_push(&pending, Effect_Binding_Node {place = {instance.body_file, instance.body_node}, shared = true}) do return false, .Out_Of_Memory
 			} else if !node_sym_is_type(binding) && effect_callable_type(p, file.node_types[node.a]) != TYPE_INVALID {
 				safe_child = node.a
+				if track_value_uses && !item.shared do call_child = node.a
 			}
 		}
 
@@ -339,7 +350,10 @@ effect_binding_walk :: proc(p: ^Program, symbol: ^Symbol_Info, bindings: Effect_
 					remaining^ = -1
 					return false, .None
 				}
-				if !collections.stack_push(&pending, Effect_Binding_Node {{item.place.file, child}, initializer || value_use || child == safe_child}) do return false, .Out_Of_Memory
+				if !collections.stack_push(&pending, Effect_Binding_Node {
+					place = {item.place.file, child}, read = initializer || value_use || child == safe_child,
+					direct_call = child == call_child, shared = item.shared,
+				}) do return false, .Out_Of_Memory
 			}
 		}
 	}
