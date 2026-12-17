@@ -76,6 +76,16 @@ The candidate won 11 pairs. The separate medians were 592.73 million for the bas
 the candidate, and 497.38 million for Clang 18.1.8 at `-O2 -march=x86-64`. All results matched.
 The emitted tokenizer still reloads spilled loop state. The interval rule does not change allocation.
 
+A second run over 21 stack positions confirmed a 3.84% paired reduction for `words` (20 wins).
+The reference, candidate and Clang medians were 570.91, 548.91 and 480.00 million cycles.
+
+## Rejected loop constant sharing
+
+The local float constant reuse at `fa09a106` removed 6.8% of the instructions in `ecs_soa`.
+Fixed-stack runs on two cores reduced paired cycles by 1.63% and 2.01%.
+Across 21 stack positions the integrated candidate increased paired cycles by 9.07% (10 wins).
+Its executable matched the isolated candidate byte for byte. Keep this experiment off the release path.
+
 ## First experiment and acceptance
 
 Use bounded, iterative analysis. Identify local estimates explicitly. On a cycle, unsupported input or exhausted budget,
@@ -232,33 +242,3 @@ The common input reached 1,005,272 lines/s on 248,654 lines (55/80 at the floor;
 The self-build reached 989,533 lines/s on 248,818 lines (19/80 at the floor; final 24 median 251.25 ms).
 The self-build missed the release gate by 2.632 ms. The common-input result does not replace that gate.
 The single-file debug improvement was most consistent with one thread. The other short series do not establish stable gains.
-
-## Repeated scalar float constants in a loop
-
-On amd64, a nonzero scalar float constant takes an integer immediate and a register transfer at each use.
-Share up to two repeated constants within a block of a small loop with no calls.
-Count only uses in one block that dominates every back edge. This avoids spending registers on constants
-from alternative branches. Skip nested and multiple loops to bound the number of new live ranges.
-
-Materialize the exact bits with an integer constant and a bitcast just before the first use.
-Keep the new live range inside the block.
-Use that value in the chosen block without moving the operations that read it.
-The bitcast cannot fault or inspect memory.
-Loads, stores, checks, and arithmetic keep their original order. No alias proof is needed.
-
-On the Xeon E-2388G, the local form removes four immediate materialization instructions per entity in
-`ecs_soa`. Register allocation also removes one float register copy. The release executable retires 719.0 million
-user instructions against 771.4 million at `6b23dfb6` and 508.1 million with Clang 18.1.8
-(`-O2 -march=x86-64 -lm`). All three print the same checksum.
-
-| CPU | Formula reference | Local reuse | Clang | Paired cycle change | Wins |
-|---|---:|---:|---:|---:|---:|
-| 5 | 242.6 M | 237.2 M | 207.2 M | -2.01% | 15/15 |
-| 15 | 272.3 M | 267.8 M | 228.0 M | -1.63% | 14/15 |
-
-Use user cycles, pin each run, disable ASLR, and rotate the order of the three executables.
-The first three columns are independent medians. The paired change compares local reuse with Formula reference.
-The preheader variant saved 83.9 million instructions but increased median branch misses from 31 thousand to
-973 thousand in its trial. Its paired cycles rose 4.68%. Local reuse also changes branch addresses and keeps
-more float values live inside the block. On CPU 5, branch misses increased from 28 thousand to 125 thousand.
-Measure cycles again before extending the rule.
