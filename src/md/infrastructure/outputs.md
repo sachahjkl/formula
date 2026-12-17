@@ -50,6 +50,10 @@ lack the C library's thread control block.
 
 ## One writer of the module format
 
+The Modus driver exports a synchronous build. The caller lends sorted files and a buffer. A short buffer receives no writes. The result gives the required size.
+
+A named build must emit exactly one nonempty file with the requested name and no executable flag. Stage it until all checks pass. The consumer can inspect the bytes and workspace symbols before the compiler releases the arenas. A refusal discards the result.
+
 The design of modus refuses a second writer of the module format: "Two writers drift apart" (`src/md/features/first_compiler.md` of modus).
 
 - **Formula's writer is the one implementation, and modus uses it** (decided by the owner on 2026-12-10). `std:binary/modus` is the one tested writer of the format, the union of what `src/codegen/modus.fm` and the writer of modus (`modus:contract/module_file_writer`) did: version 9, RELR rebases, exports, the debug data. `formula build --target modus` writes through it, and modus imports the same writer. **A change of the format lands in formula first**, with its tests, then in modus through the pin. Step 5 of [backends.md](backends.md), landing 7, builds it. It stands alone: the compiler builds with no collection `modus:`, so `std:binary/modus` holds its own types of the format and imports nothing of modus (decided by the owner on 2026-12-10, after the measure of [backends.md](backends.md): the writer calls `module.validate` and about 15 checks of the contract, most of the 8,119 lines of `modus:contract/module` and parts of 11 other packages). It ports the whole writer of modus, each table, with the checks of the parts that it makes itself; the check of the written file by `module.validate` and the checks of the readers become tests, which the steps `modus_direct`, `module_run` and `modus-modules` run with the readers of modus. Refused: porting the readers too, a second copy of them in formula.
@@ -108,6 +112,8 @@ The open points of this first layer:
 - **The imports on Linux**: the stub binds no import slot. A module that uses the system needs the procedures of Linux system calls in its import slots, and `module_run` needs the modules that it imports.
 
 ## An EFI application
+
+A closed build can embed an entire system image. The desktop input occupies 67,084,352 bytes. Its EFI build exhausted a 256 MiB workspace and a 128 MiB interpreter arena independently. The same build passed with 512 MiB and 256 MiB. Keep the small build budgets as a floor. Allow eight times the largest file for the workspace and four times for interpreter storage, rounded up to whole MiB. The input table determines these reservations even when the caller first asks for the output size.
 
 The boot program of modus is an EFI application: a PE32+ file that the firmware loads, not a module. `library/binary/pe` writes it from the image of a workspace, in formula, as `library/binary/elf` writes a Linux executable.
 
