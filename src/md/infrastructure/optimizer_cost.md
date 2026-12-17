@@ -274,3 +274,17 @@ The release paired median saving was 1.45 ms. The debug series shows no clear im
 Both release compilers reached the floor in this series. Do not attribute the difference between sessions to the filter.
 All 43 Linux steps passed. The differential fuzzer reported no findings for seeds 125700 through 127699.
 The 32 benchmark executables matched those at `11af47c7` byte for byte.
+
+## Load adjacent bytes as one word
+
+When four unsigned bytes form a big-endian word, load exactly those bytes and reverse the word.
+Require the same base, index and scale, consecutive offsets, zero extension and shifts of 24, 16, 8 and 0.
+Check the instruction order in one block. Do not cross a store, a call, a check or a volatile read.
+Preserve any other uses of the original values. Limit the search and insertion cost to small blocks.
+
+## Count disjoint byte comparisons
+
+The sign bits of a byte equality already encode the mask of its normalized Boolean lanes.
+If several comparisons test the same vector against distinct bytes, no lane can match twice.
+Combine their full masks before counting bits. Preserve repeated comparisons and other inputs.
+Bound the proof by the number of comparisons and the size of the block.
