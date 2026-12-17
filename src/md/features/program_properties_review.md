@@ -474,6 +474,13 @@ Trame `66272f06` and `9e76778d` prepare annotation text before drawing.
 Both revisions passed all 23 `mark_editor` tests and the effect and migration checks.
 Formula `1d442517` retained the same compiler digest. With Trame `66272f06`, all 200 Modus modules compiled in both modes in 19.3 seconds.
 
+On these two Trame revisions, the ten applications from the earlier run used the same revisions except for Inspecteur (`675f9723e`).
+All ten applications and all 13 project tools produced Linux and Windows objects and linked on Linux.
+The E4193 and E5087 migration checks proposed no changes in these 46 target builds.
+All 852 headless tests passed, including 39 Galerie tests with JPEG and WebP. Ivoire again exited with status zero without a count.
+The Trame toolbox passed 92 tests at `66272f06` and 91 at `9e76778d`.
+Separately, Tower started under Xvfb and rendered three frames with 194 boxes.
+
 ### Third-cycle measurement on workhorse
 
 The 43 test steps passed at `ed86b619`. This includes 912 test files, nine language files and 199 Modus modules
