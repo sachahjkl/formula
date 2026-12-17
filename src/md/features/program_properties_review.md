@@ -428,6 +428,31 @@ At Formula `aa270fa8`, set `TRAME_SOURCE` to Trame `18c522a1` and run `./build/f
 All 200 Modus modules, including the Trame desktop demo, compiled in both debug and release in 15.5 seconds.
 The rebuilt compiler had SHA-256 `5c31bd8b7cfa69b2c5a651576c6a66a11ef972e2f3b8b8d398645ab93e1b6085`.
 
+### Application checks with Formula aa270fa8
+
+With Trame `18c522a1` and `a4322b50`, all 13 applications produced Linux and Windows objects.
+All 13 linked on Linux. Wren linked its application object separately with `libwren_native.a`, `liblexbor.a`, Fontconfig, Opus and ALSA.
+On both targets, the E4193 and E5087 migration checks proposed no changes in either Trame checkout's `src/ui`.
+
+Nine applications reported 852 passing headless Linux tests.
+
+| Application | Revision | Tests |
+|---|---|---:|
+| Classeur | `83d551743` | 257 |
+| Plume | `98627fb2b` | 161 |
+| Socle | `a6b19604a` | 23 |
+| Inspecteur | Pending confirmation | 71 |
+| Papier | `67d786ddf` | 42 |
+| Atelier | `c6dd7bf16` | 40 |
+| Cliché | `091cdfc3f` | 186 |
+| Feuille | `f00d68828` | 33 |
+| Galerie | `a5f05dd16` | 39 |
+
+Galerie passed the same 39 tests with and without WebP. The total counts them once.
+Ivoire `a423b0e1d` exited with status zero under `--test` without reporting a count.
+The 1 MiB X11 INCR transfer passed on Xvfb with `TRAME_TEST_DISPLAY` set to the value of `DISPLAY`.
+The thread detector also reported calls outside frame callbacks, including during startup and tests.
+
 ### Third-cycle measurement on workhorse
 
 The 43 test steps passed at `ed86b619`. This includes 912 test files, nine language files and 199 Modus modules
