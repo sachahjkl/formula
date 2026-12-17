@@ -297,6 +297,15 @@ If each edge supplies a constant condition and only one edge needs the add, comp
 Translate operands from local phis to their incoming values. Keep other join work in place.
 Require direct jumps to the join and a single use of the add. This avoids copying work or adding blocks.
 
+### Dispatch copies at 61d0d2d8
+
+On CPU 3 of the Xeon E-2388G, dispatch copies reduced median paired user cycles in
+`interp` by 10.13% and user instructions by 5.99%. The candidate won all 13 pairs.
+Alternate the order and move the stack by 16 bytes with ASLR off.
+The main procedure grew from 1,964 to 2,792 bytes. The executable size did not change.
+Five paired driver builds with two threads and no cache used 0.03% more user instructions
+and 0.15% more user cycles.
+
 ### Measurements at f96d2fb0
 
 Compare with the release compiler at `f96d2fb0` on CPU 3 of the Xeon E-2388G. Use baseline amd64 and two compiler threads.
@@ -364,6 +373,16 @@ Extending an integer load directly to the signedness of its sole same-width user
 instructions in the interpreter. It did not save cycles, so keep the original selection.
 Compare a branch and conditional move when a select feeds the address of the table
 index load. A predicted branch can let the load start before the comparison resolves.
+
+Give a small loop's jump-table dispatch more than one machine branch address.
+Copy the dispatch after its back-edge phi moves. This lets the indirect predictor
+learn the next target separately for each predecessor. Keep one table and limit
+the number of copies per procedure.
+After the phi moves, reload spills from their allocated homes. Clear the scratch
+cache at the start of the copy. Replay the header's folded instructions and its
+adjacent load-and-shift selection so the original allocation remains valid.
+Count table address patches separately from tables. Each emitted dispatch adds
+one patch, including when it reuses an existing table.
 
 The original interpreter stored its next address before dispatch and often loaded it in a
 separate edge block. Scheduling the index load first lets the address update share the

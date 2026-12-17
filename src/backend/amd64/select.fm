@@ -107,9 +107,10 @@ Ssa_Emitter :: struct {
 	jtab_count: u32,
 	jtab_cap:   u32,
 	jtab_area_size:   u32, // the bytes of the jump tables so far
+	dispatch_copies:  u32,
 	shift_stubs:      []Ssa_Shift_Stub,
 	shift_stub_count: u32,
-	// The patches of the `lea` of the area at each dispatch, which the end of the procedure fills.
+	// Each dispatch site needs a patch, even when several sites share a table.
 	area_patches:     []u32,
 	area_patch_count: u32,
 	area_patch_cap:   u32,
@@ -866,6 +867,7 @@ ssa_load_integer :: proc(em: ^Ssa_Emitter, load, result: ir.Value_Id, size: u32,
 @(private = "file")
 ssa_load_high_part :: proc(em: ^Ssa_Emitter, load, shift: ir.Value_Id) -> bool #no_bounds_check {
 	fn := em.function
+	if em.use_counts[load] != 1 do return false
 	if em.folded[load] || em.folded[shift] || (fn.flags[load] & ir.FLAG_VOLATILE) != 0 do return false
 	if fn.types[load] != fn.types[shift] || ir.ir_operand(fn, ir.Value_Id(fn.operand_a[shift])) != load do return false
 	count := ir.ir_operand(fn, ir.Value_Id(fn.operand_b[shift]))
@@ -2882,20 +2884,24 @@ ssa_switch_index_in_range :: proc(function: ^ir.Ir_Function, input: ir.Value_Id,
 // The most instructions that a loop header holds besides its phis, its compare and its branch, for a jump back to it
 // to run a copy of it.
 HEADER_COPY_LIMIT :: 4
+DISPATCH_COPY_INSTRUCTION_LIMIT :: 6
+DISPATCH_COPY_LIMIT :: 12
 
-// True when a jump back to the loop header `header` runs a copy of the header (`ssa_emit_header_copy`), in release:
-// the header ends with a compare and a branch that the selection fuses, and holds at most `HEADER_COPY_LIMIT` other
-// instructions, each of one register or one load. Its phis take their values from the copies of the jump, so the copy
-// starts from the registers that the header starts from, and each value of the copy goes to the register of its value.
-// Debug keeps one place for each line of source, and its compile writes no copy.
+// Copy small release headers that end in a fused branch or shared dispatch.
+// The phi moves give a copy the same entry state as the original header.
 ssa_header_rotates :: proc(em: ^Ssa_Emitter, header: ir.Block_Id) -> bool #no_bounds_check {
 	fn := em.function
 	if !em.cg.release || !em.alloc.is_loop_header[header] do return false
-	if em.fused_compares[header] == ir.NO_VALUE do return false
-	list   := &fn.block_instructions[header]
+	list := &fn.block_instructions[header]
+	if list.count == 0 do return false
+	terminator := list.items[list.count - 1]
+	dispatch   := fn.ops[terminator] == .Switch
+	if dispatch {
+		if em.dispatch_copies >= DISPATCH_COPY_LIMIT || fn.block_predecessors[header].count < 4 do return false
+	} else if em.fused_compares[header] == ir.NO_VALUE do return false
 	others := 0
 
-	for k in u32(0)..<list.count - 2 {
+	for k in u32(0)..<list.count - (1 if dispatch else 2) {
 		#partial switch fn.ops[list.items[k]] {
 		case .Phi, .Nop, .Constant:
 		case .Add, .Subtract, .Multiply, .Bit_And, .Bit_Or, .Bit_Xor, .Shift_Left, .Shift_Right, .Negate, .Bit_Not, .Convert, .Load, .Equal, .Not_Equal, .Less, .Less_Equal, .Greater, .Greater_Equal:
@@ -2905,7 +2911,7 @@ ssa_header_rotates :: proc(em: ^Ssa_Emitter, header: ir.Block_Id) -> bool #no_bo
 		}
 	}
 
-	return others <= HEADER_COPY_LIMIT
+	return others <= (DISPATCH_COPY_INSTRUCTION_LIMIT if dispatch else HEADER_COPY_LIMIT)
 }
 
 // Non-emitting IR ops skipped before entering `ssa_emit_instruction` (all have enum value < 64).
@@ -2920,23 +2926,35 @@ SSA_NO_EMIT_OP_MASK :: u64(
 	(u64(1) << u64(ir.Ir_Op.Slot_End)),
 )
 
-// Writes the instructions of the loop header `header` after the phi copies of a jump back to it, then its fused
-// compare and branch: the branch goes back into the loop, or out of it, and `next_block` follows.
+// Copy the header after the jump's phi moves so its branch runs at the back edge.
 ssa_emit_header_copy :: proc(em: ^Ssa_Emitter, header: ir.Block_Id, next_block: ir.Block_Id) #no_bounds_check {
-	fn      := em.function
-	ops     := fn.ops
-	compare := em.fused_compares[header]
-	list    := &fn.block_instructions[header]
+	fn       := em.function
+	ops      := fn.ops
+	compare  := em.fused_compares[header]
+	list     := &fn.block_instructions[header]
+	dispatch := ops[list.items[list.count - 1]] == .Switch
+	if dispatch {
+		em.dispatch_copies += 1
+		em.spill_end        = 0
+	}
 
-	for k in u32(0)..<list.count {
+	for k := u32(0); k < list.count; k += 1 {
 		v  := list.items[k]
 		op := ops[v]
 		if v == compare || (u64(op) < 64 && ((SSA_NO_EMIT_OP_MASK >> u64(op)) & 1) != 0) do continue
-		ssa_emit_instruction(em, header, v, next_block, compare)
+		// The whitelist excludes the other instruction pairs that the block walk combines.
+		if dispatch && op == .Load && k + 1 < list.count {
+			shift := list.items[k + 1]
+			if ops[shift] == .Shift_Right && ssa_load_high_part(em, v, shift) {
+				k += 1
+				continue
+			}
+		}
+		ssa_emit_instruction(em, header, v, next_block, compare, shared_switch = dispatch)
 	}
 }
 
-ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: ir.Block_Id, v: ir.Value_Id, next_blk: ir.Block_Id, skip_cmp_v: ir.Value_Id) #no_bounds_check {
+ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: ir.Block_Id, v: ir.Value_Id, next_blk: ir.Block_Id, skip_cmp_v: ir.Value_Id, shared_switch := false) #no_bounds_check {
 	cg := em.cg
 	fn := em.function
 	op := fn.ops[v]
@@ -4532,8 +4550,7 @@ ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: ir.Block_Id, v: ir.Value_Id,
 		target := ir.Block_Id(fn.operand_a[v])
 		ssa_emit_phi_copies(em, blk, target)
 		if target != next_blk && em.block_emitted[target] && ssa_header_rotates(em, target) {
-			// A jump back to a small loop header runs a copy of the header instead: the loop then ends with its
-			// test and one conditional jump, not a jump to the test.
+			// A copied header removes a jump to the test or dispatch.
 			ssa_emit_header_copy(em, target, next_blk)
 		} else {
 			// A table can bypass a jump that performs no work, including no phi copies.
@@ -4651,17 +4668,28 @@ ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: ir.Block_Id, v: ir.Value_Id,
 		}
 		// Relative entries reuse the table base to reconstruct the target. An address kept across dispatches
 		// cost more registers and cycles than a local lea.
+		offset := em.jtab_area_size
+		if shared_switch {
+			for table in em.jtabs[:em.jtab_count] {
+				if table.tlist == tlist {
+					offset = table.offset
+					break
+				}
+			}
+		}
 		emit_addr_patchable(cg, encoder.RCX, .Rodata, 0)
 		ssa_add_area_patch(em, cg.patch_count - 1)
 		if absolute {
-			encoder.emit_jmp_indexed(&cg.code, encoder.RCX, ri, i32(em.jtab_area_size))
+			encoder.emit_jmp_indexed(&cg.code, encoder.RCX, ri, i32(offset))
 		} else {
-			encoder.emit_load_indexed(&cg.code, encoder.RAX, encoder.RCX, ri, 2, i32(em.jtab_area_size), 4, true)
+			encoder.emit_load_indexed(&cg.code, encoder.RAX, encoder.RCX, ri, 2, i32(offset), 4, true)
 			encoder.emit_alu(&cg.code, encoder.ALU_ADD, encoder.RAX, encoder.RCX)
 			encoder.emit_jmp_register(&cg.code, encoder.RAX)
 		}
-		ssa_add_jtab(em, Ssa_Jtab {offset = em.jtab_area_size, .tlist, .tcount})
-		em.jtab_area_size += tcount * (8 if absolute else 4)
+		if offset == em.jtab_area_size {
+			ssa_add_jtab(em, Ssa_Jtab {.offset, .tlist, .tcount})
+			em.jtab_area_size += tcount * (8 if absolute else 4)
+		}
 
 	case .Return:
 		ret_v := ir.Value_Id(fn.operand_a[v])
