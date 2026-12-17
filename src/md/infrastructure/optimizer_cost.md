@@ -70,6 +70,17 @@ interference inside each block. Prefer a shared register for a phi and its incom
 when their live ranges do not meet. Account for register clobbers and parallel phi copies.
 Any additional allocation work must have a fixed bound.
 
+An uncolored value needs a stack home. It does not invalidate the other register assignments.
+Keep a spill-free coloring immediately. If coloring spills, compare its weighted spill cost
+with linear scan on the same intervals. Keep linear scan if it has split an interval, since the
+coloring describes the original graph. On a tie, keep linear scan.
+
+On CPU 3 of the Xeon E-2388G, the partial coloring removed three loop-carried stack homes
+from `json_scan` compared with `4ead986d`. User instructions fell from 459.24 to 362.18 million.
+In 21 rounds under concurrent load, the paired median cycle saving was 8.14%.
+The older coloring and the partial coloring had similar paired cycle counts in that series.
+The `cfg_dfa` and `threaded_vm` executables match `4ead986d` byte for byte.
+
 When a table index reads through the old address, put that load before a pure increment
 that produces the address for the outgoing edges. This lets both addresses share a register.
 Do not move the load or change the order of effects.
