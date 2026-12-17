@@ -780,7 +780,25 @@ For a separate Linux amd64 release check, keep the same call graph but use void 
 Apply one contract at a time to `wrapper`. With `@(stack_bytes = 32)`, both compilers reported `E7003` on `wrapper -> trap_failed`.
 The rejected compiler had accepted this program. With `#assert_vectorized(amd64)`, both reported `E7001` for the missing vectorized loop.
 With `#explain`, the JSON explanation and executable matched the reference (image SHA-256 prefix `dedebd75`).
-Without those contracts, the corrected compiler still produced the smaller candidate's image (`6f1f1aad`).
+Without those contracts, the corrected compiler still produced the first candidate's image (`6f1f1aad`).
+Both control images were 13,256 bytes long.
+
+### Verified effect frontier at 1bc735c8
+
+The corrected compiler passed all 43 steps in 2:04 with `nix develop --offline --command ./build/formulatool test`.
+The integration at `435d0614` differs from the tested tree only in this review.
+The release compiler's SHA-256 was `e6b7ed30a847d69ce3b4f3f41f45f29b44f3f49aca3cd42ffba04b037504fd83`.
+
+On the same 244,316 lines from `aa270fa8`, alternate the reference and corrected compilers with 16 threads and no cache.
+Discard six warm-up pairs. The corrected compiler won all 24 remaining pairs.
+Median time fell from 275.70 to 233.60 ms. The median paired saving was 42.40 ms.
+Each compiler matched its own one-thread output. The reference produced 8,976,056 bytes and the corrected compiler produced 8,898,232 bytes.
+
+For the self-build, use the command under “Integrated self-build at c552790f” on the corrected compiler's 244,412 lines.
+Workhorse met the initial 15-second idle condition. All 100 images matched the single-thread reference.
+Discard 20 warm-ups. Median time was 233.25 ms (1,047,854 lines/s), including a median check time of 81.45 ms.
+The last 24 builds had a median of 233.35 ms. The 80 samples ranged from 229.80 to 252.60 ms.
+Of those 80, 71 met the 244.412 ms limit. Median residual load was 1.34 CPU equivalents.
 
 ### Third-cycle measurement on workhorse
 
