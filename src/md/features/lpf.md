@@ -45,6 +45,11 @@ Bind the exact declaration or direct call before adding evidence. Follow resolve
 Share 256 work units between body nodes and default argument matching. Skip matching for signatures without executable defaults.
 Share a second budget of 256 units between local binding checks and callback frames.
 Keep the call site that supplied the callback in the path. Do not combine arguments from separate calls to one wrapper.
+When the cursor names a direct call, seed the first visit with that call's checked callback arguments.
+Use the same frame in the visited key. The hover range already identifies the supplying call.
+Start without enclosing local bindings: a caller parameter or an unproven local stays unresolved.
+At a declaration there is no supplying call. A resolved callback without a witness does not prove absence.
+Only seed frames after a successful semantic check.
 Search for blocking and filesystem declarations in the same queue. Keep each first witness even if the other search reaches the limit.
 Show a checked filesystem exclusion as a proof. Never infer one from a missing path.
 Skip generated code in hover.
