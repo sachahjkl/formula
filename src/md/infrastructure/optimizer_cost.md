@@ -1452,3 +1452,34 @@ For the reduced case, truncate 1858323565 to 19 signed bits and 0x1905CDD4E064F3
 Starting at 0xCBF29CE484222325, mix 246893, 13088, six zeros, 1727553890, three zeros, 1727553890 and two zeros.
 For each value, XOR, multiply by 0x100000001B3 modulo 2^64 and XOR with the product shifted right by 29.
 Independent integer evaluation gives `5cb14f487092d381`. The faulty release gives `ac816ca037de0d29`.
+
+### Correction and qualification at 38e9795b
+
+The left shift kept 17 instead of 45 when a new constant moved the operand columns.
+Reuse the right shift count. Create other new constants before indexing their destination columns.
+The regression test fills the columns to capacity. All three inputs matched in debug, at compile time,
+and in release on baseline amd64, v3 and v4 with one and 16 threads.
+
+All 43 Linux steps passed. The zero-C release fixed point matched the independent compiler:
+`83f853656b90766edfdea9f272b5d38bf4d8a9a75d451ffa1891993fa4847fbe`.
+Seeds 131700 through 133699 produced no findings. All 32 measured programs matched c77d8163 byte for byte.
+The four Clang comparisons therefore apply to the corrected executables.
+
+Repeat the no-cache protocol with f96d2fb0 on the same 252,774 lines.
+The release log for 16 threads has SHA-256 `1303c8cad94b267d253659591331a31628a032d9bfc756793925b3c9d2955b76`.
+
+| Input | Mode | Threads | Pairs | f96d2fb0 ms | 38e9795b ms | Lines/s | Wins |
+|---|---|---:|---:|---:|---:|---:|---:|
+| driver | debug | 1 | 7 | 686.00 | 678.60 | 372,493 | 6 |
+| driver | debug | 16 | 80 | 195.15 | 192.90 | 1,310,389 | 64 |
+| driver | release | 1 | 7 | 1776.30 | 1769.60 | 142,842 | 6 |
+| driver | release | 16 | 80 | 263.15 | 260.90 | 968,854 | 58 |
+| corpus | debug | 1 | 7 | 967.80 | 959.10 | 1,042,644 | 7 |
+| corpus | debug | 16 | 7 | 297.30 | 297.80 | 3,357,958 | 4 |
+| corpus | release | 1 | 7 | 1097.80 | 1080.80 | 925,241 | 4 |
+| corpus | release | 16 | 7 | 313.90 | 310.60 | 3,219,575 | 4 |
+
+At 16 threads, the paired median release difference was −1.85 ms. The last 24 builds took 262.65 ms at the median.
+Only 20 of 80 met the million-line floor. The fastest build took 247.4 ms against a budget of 210.65 ms.
+Loading, checking and generation took 17.9, 91.7 and 150.85 ms at the median.
+The single-thread release time increased for both compilers. Compare only within the same series.
