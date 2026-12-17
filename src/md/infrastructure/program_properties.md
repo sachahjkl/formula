@@ -423,12 +423,20 @@ Reading a slice length uses its header. If the header itself is behind an ended 
 Fixed array and SIMD lengths do not evaluate their operands. Treat a copied header overwritten with a new slice independently of its old origin.
 Use region records shared by all derived views. Reset touches popped regions, not every local. An outer reset must not overwrite an earlier ending site.
 
-For the first warning, follow straight-line code with a recognized rejecting guard. Drop facts at unsupported joins and loops.
-Process unconditional deferred releases in reverse registration order after return values are evaluated.
+Follow each arm of a checked `if`, including the implicit fallthrough and the list of `else if` clauses.
+Refine simple local boolean conditions and recognized allocation statuses on each arm. Skip an arm whose condition is known false.
+Region and origin identities are immutable. Each arm keeps its own release sites and status proof so a reset or assertion cannot affect a sibling.
+At the join, exclude paths that return. Keep a view only if all remaining paths agree on its origin. Keep each projection and length fact only if it agrees.
+Keep an ended region only if every remaining path ended it. If release sites differ, cite one example and say that all paths to the use release the storage.
+Keep the common live prefix of each arena. If the suffixes differ, start a new abstract suffix for subsequent allocations.
+Discard incompatible owner, mark, pointer and allocator facts. Drop proof at unsupported flow, including loops.
+Share the statement budget across arms and bound nesting. Do not enumerate combinations of paths across successive joins.
+Process deferred releases in reverse registration order at the end of their scope. On return, evaluate the values before the releases.
+Track scope by nesting level so losing proof also drops old deferred releases without affecting the scope of later registrations.
 If a returned view then ends, cite the return. Include nonempty constant subslices and explicitly initialized record fields.
 On the continuation after a checked subslice, two known bounds give its exact length even if the source length is unknown.
 Report a shared origin once when several fields in a returned record carry the same stale view.
-Do not assume conditional cleanup fires. Do not claim that absence of a warning proves a borrow safe.
+Conditional cleanup affects only the arm that registers it. Do not claim that absence of a warning proves a borrow safe.
 A parser with a valid prefix, a reset suffix, an inner mark, a repeated reset and a fresh allocation at the old address exercises all five transitions.
 
 ## 7. Error summaries: exit contributions
