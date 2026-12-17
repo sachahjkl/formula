@@ -424,6 +424,10 @@ At `b7ba6534`, all 43 steps passed in an isolated worktree in 3:08, including 92
 A separate Trame copy with `rich_run_of` local to `rich_layout_mode` built UI objects for Linux and Windows.
 The Markdown renderer can use `lexer.tokenize_into` to avoid calling an allocator from its callback.
 
+At Formula `aa270fa8`, set `TRAME_SOURCE` to Trame `18c522a1` and run `./build/formulatool modus-modules` in the Nix shell.
+All 200 Modus modules, including the Trame desktop demo, compiled in both debug and release in 15.5 seconds.
+The rebuilt compiler had SHA-256 `5c31bd8b7cfa69b2c5a651576c6a66a11ef972e2f3b8b8d398645ab93e1b6085`.
+
 ### Third-cycle measurement on workhorse
 
 The 43 test steps passed at `ed86b619`. This includes 912 test files, nine language files and 199 Modus modules
