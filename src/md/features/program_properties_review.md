@@ -486,7 +486,20 @@ It linked on Linux and produced Windows objects for the application and tests.
 This brought the total to 915 passing tests and 48 clean migration checks.
 
 The Tower review found that the Windows event loop can wait for a rich clipboard copy outside the frame callbacks.
-The frame contracts do not cover that wait. This run did not establish native Windows behavior.
+The frame contracts do not cover that wait.
+
+### Windows clipboard contention under Wine
+
+Trame `9ad8e20b` and `62cf57d0` serialize rich clipboard writes and paste requests on the Windows worker.
+Both passed the debug and release effect checks, documentation checks and repository hygiene checks.
+Both passed `tests/clipboard_station/contention_windows.fm` under Wine 11.21 on Xvfb.
+Enable the test with `-D TRAME_CLIPBOARD_CONTENTION=true` and `FORMULA_TEST_FILTER=rich_copy_while_the_clipboard_is_busy`.
+
+The test uses a hidden Win32 window on a private window station.
+While the worker held the clipboard, `OpenClipboard` failed on the window thread.
+The message pump returned before the worker released the clipboard. The test then verified the published text and HTML.
+At `9ad8e20b`, 19 clipboard tests, six paste tests and two window station tests passed under Wine.
+Native Windows execution remains unverified.
 
 ### Third-cycle measurement on workhorse
 
