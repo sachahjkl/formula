@@ -603,6 +603,18 @@ In a diagnostic Tower build, Wine failed to obtain a GL context and `CreateDXGIF
 After explicit configuration of Mesa 26.3.2 (EGL, DRI and Lavapipe), the instrumented test passed.
 The original `tower-test.exe` then passed all three `markdown_artifact_link` tests under Xvfb.
 
+The following settings worked together on a private 1280×1024×24 Xvfb display with Wine 11.21.
+The run did not test which settings were necessary. Set `mesa` and `vulkan` to the Mesa 26.3.2 and Vulkan loader 1.4.363.0 package roots.
+
+```sh
+export __EGL_VENDOR_LIBRARY_FILENAMES="$mesa/share/glvnd/egl_vendor.d/50_mesa.json"
+export LD_LIBRARY_PATH="$mesa/lib:$vulkan/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export LIBGL_DRIVERS_PATH="$mesa/lib/dri" LIBGL_ALWAYS_SOFTWARE=1
+export VK_DRIVER_FILES="$mesa/share/vulkan/icd.d/lvp_icd.x86_64.json"
+export WINEDLLOVERRIDES="winedbg.exe=d;mscoree,mshtml=" WINEDEBUG=-all
+FORMULA_TEST_FILTER=markdown_artifact_link wine tower-test.exe
+```
+
 Wren passed six testhost, 34 host, 24 profile and 18 HTTP cache tests.
 Wine lacked `SensApi.dll`. Only a diagnostic build with `/delayload:SensApi.dll` ran Wren's `--version` and eight selected browser tests successfully.
 The full browser run stopped at Wine's unimplemented `SystemTimeToTzSpecificLocalTimeEx`.
