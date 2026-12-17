@@ -14,7 +14,7 @@ PAIR_STORES_MOST :: 256
 PAIR_NO_NODE :: IR_NO_INDEX
 PAIR_ROOT_DROP :: u8(1)
 PAIR_ROOT_STORE :: u8(2)
-PAIR_ROOT_SUM :: u8(3)
+PAIR_ROOT_REDUCE :: u8(3)
 
 Pair_Kind :: enum u8 {
 	Op        = 0,
@@ -24,8 +24,8 @@ Pair_Kind :: enum u8 {
 }
 
 Pair_Root_Kind :: enum u8 {
-	Store = 0,
-	Sum   = 1,
+	Store  = 0,
+	Reduce = 1,
 }
 
 Pair_Node :: struct {
@@ -89,14 +89,18 @@ pair_movable :: proc(p: ^Pairing, access: Value_Id, from: u32, to: u32) -> bool 
 	return true
 }
 
-// True when `op` pairs: one of the four float operations, which the machine computes on two `f64` lanes.
-pair_like_op :: proc(p: ^Pairing, op: Ir_Op) -> bool {
-	if op != .Add && op != .Subtract && op != .Multiply && op != .Divide do return false
-	return backend.machine_vector_native(p.machine, pair_vector_operation(op), .Float_64, .Vector_128)
-}
-
-pair_vector_operation :: proc(op: Ir_Op) -> Vector_Op {
-	return .Add if op == .Add else (.Subtract if op == .Subtract else (.Multiply if op == .Multiply else .Divide))
+pair_vector_operation :: proc(p: ^Pairing, op: Ir_Op) -> (operation: Vector_Op, native: bool) {
+	#partial switch op {
+	case .Add: operation = .Add
+	case .Subtract: operation = .Subtract
+	case .Multiply: operation = .Multiply
+	case .Divide: operation = .Divide
+	case .Float_Min, .Float_Max:
+		if .Fused_Multiply_Add in p.machine.operations do return .Add, false
+		operation = .Float_Min if op == .Float_Min else .Float_Max
+	case: return .Add, false
+	}
+	return operation, backend.machine_vector_native(p.machine, operation, .Float_64, .Vector_128)
 }
 
 pair_node_build :: proc(p: ^Pairing, v0: Value_Id, v1: Value_Id, depth: u32) -> u32 #no_bounds_check {
@@ -135,13 +139,15 @@ pair_node_build :: proc(p: ^Pairing, v0: Value_Id, v1: Value_Id, depth: u32) -> 
 		if adj && pair_movable(p, late, p.position[late] - 1, p.position[early] - 1) {
 			n.kind = .Load
 		}
-	} else if inside && pair_like_op(p, op) && function.ops[v1] == op && depth < PAIR_DEPTH_MOST {
+	} else if inside && function.ops[v1] == op && depth < PAIR_DEPTH_MOST {
+		operation, native := pair_vector_operation(p, op)
+		if !native do return res
 		a := pair_node_build(p, ir_operand(function, Value_Id(function.operand_a[v0])), ir_operand(function, Value_Id(function.operand_a[v1])), depth + 1)
 		b := PAIR_NO_NODE if a == PAIR_NO_NODE else pair_node_build(p, ir_operand(function, Value_Id(function.operand_b[v0])), ir_operand(function, Value_Id(function.operand_b[v1])), depth + 1)
 		n  = &p.nodes[res]
 		if a != PAIR_NO_NODE && b != PAIR_NO_NODE {
 			n.kind        = .Op
-			n.operation   = pair_vector_operation(op)
+			n.operation   = operation
 			n.children[0] = a
 			n.children[1] = b
 		}
@@ -175,10 +181,10 @@ pair_cover :: proc(p: ^Pairing, node: u32) #no_bounds_check {
 pair_settle :: proc(p: ^Pairing) #no_bounds_check {
 	function        := p.function
 	raw_owners, ok1 := memory.arena_allocate_bytes(function.arena, int(p.count + 1) * 4, 4)
-	raw_sum, ok2    := memory.arena_allocate_bytes(function.arena, int(p.count + 1), 1)
+	raw_reductions, ok2 := memory.arena_allocate_bytes(function.arena, int(p.count + 1), 1)
 	if !ok1 || !ok2 do return
 	op_owners := ([^]u32)(raw_data(raw_owners))
-	sum_root  := raw_data(raw_sum)
+	reduction := raw_data(raw_reductions)
 
 	changed := true
 
@@ -197,7 +203,7 @@ pair_settle :: proc(p: ^Pairing) #no_bounds_check {
 		}
 
 		for r in u32(0)..<p.root_count {
-			if p.roots[r].kind == .Sum do sum_root[p.roots[r].first] = 0
+			if p.roots[r].kind == .Reduce do reduction[p.roots[r].first] = 0
 		}
 
 		for r in u32(0)..<p.root_count {
@@ -208,7 +214,7 @@ pair_settle :: proc(p: ^Pairing) #no_bounds_check {
 				changed      = true
 			}
 			if !root.dropped {
-				if root.kind == .Sum do sum_root[root.first] = 1
+				if root.kind == .Reduce do reduction[root.first] = 1
 				pair_reach(p, root.child)
 				pair_cover(p, root.child)
 			}
@@ -234,7 +240,7 @@ pair_settle :: proc(p: ^Pairing) #no_bounds_check {
 			l0       := n.lanes[0]
 			l1       := n.lanes[1]
 			whole    := p.covered[l0] == p.uses[l0] && p.covered[l1] == p.uses[l1]
-			conflict := l0 == l1 || p.scalar_used[l0] != 0 || p.scalar_used[l1] != 0 || op_owners[l0] > 1 || op_owners[l1] > 1 || sum_root[l0] != 0 || sum_root[l1] != 0
+			conflict := l0 == l1 || p.scalar_used[l0] != 0 || p.scalar_used[l1] != 0 || op_owners[l0] > 1 || op_owners[l1] > 1 || reduction[l0] != 0 || reduction[l1] != 0
 			if !whole || conflict {
 				n.demoted = true
 				changed   = true
@@ -294,6 +300,7 @@ pair_settle :: proc(p: ^Pairing) #no_bounds_check {
 
 pair_profit :: proc(p: ^Pairing) -> i32 #no_bounds_check {
 	result := i32(0)
+	minmax := false
 
 	for i in u32(0)..<p.node_count {
 		n := &p.nodes[i]
@@ -308,9 +315,13 @@ pair_profit :: proc(p: ^Pairing) -> i32 #no_bounds_check {
 
 	for r in u32(0)..<p.root_count {
 		if p.roots[r].dropped do continue
+		op := p.function.ops[p.roots[r].first]
+		if op == .Float_Min || op == .Float_Max do minmax = true
 		result += 1 if p.roots[r].kind == .Store else -2
 	}
 
+	// A low lane extract is a copy and can reuse the packed register.
+	if minmax do result += 1
 	return result
 }
 
@@ -389,16 +400,18 @@ pair_roots_find :: proc(p: ^Pairing) #no_bounds_check {
 				root.child      = child
 				rooted = true
 			}
-		} else if function.ops[v] == .Add && function.types[v] == .Float_64 {
+		} else if function.types[v] == .Float_64 && (function.ops[v] == .Add || function.ops[v] == .Float_Min || function.ops[v] == .Float_Max) {
 			x0   := ir_operand(function, Value_Id(function.operand_a[v]))
 			x1   := ir_operand(function, Value_Id(function.operand_b[v]))
-			like := x0 != x1 && u32(x0) < p.count && u32(x1) < p.count && p.position[x0] != 0 && p.position[x1] != 0 && pair_like_op(p, function.ops[x0]) && function.ops[x1] == function.ops[x0]
+			like := x0 != x1 && u32(x0) < p.count && u32(x1) < p.count && p.position[x0] != 0 && p.position[x1] != 0 && function.ops[x1] == function.ops[x0]
 			if like {
+				if function.ops[v] != .Add && function.ops[x0] != .Float_Min && function.ops[x0] != .Float_Max do continue
+				if _, native := pair_vector_operation(p, function.ops[x0]); !native do continue
 				child := pair_node_build(p, x0, x1, 0)
 				if child != PAIR_NO_NODE && p.root_count < PAIR_ROOTS_MOST {
 					root         := &p.roots[p.root_count]
 					p.root_count += 1
-					root.kind     = .Sum
+					root.kind     = .Reduce
 					root.dropped  = false
 					root.first    = v
 					root.second   = NO_VALUE
@@ -462,7 +475,7 @@ pair_block :: proc(p: ^Pairing) #no_bounds_check {
 						root_of[root.second]    = PAIR_ROOT_STORE
 						root_index[root.second] = r
 					} else {
-						root_of[root.first]    = PAIR_ROOT_SUM
+						root_of[root.first]    = PAIR_ROOT_REDUCE
 						root_index[root.first] = r
 					}
 				}
@@ -498,11 +511,11 @@ pair_block :: proc(p: ^Pairing) #no_bounds_check {
 						ir_nop(function, v)
 						continue
 					}
-					if root_of[v] == PAIR_ROOT_SUM {
+					if root_of[v] == PAIR_ROOT_REDUCE {
 						root := &p.roots[root_index[v]]
 						vec  := pair_emit(p, &out, root.child)
-						low  := pair_emit_value(function, &out, p.block, .Vector_Extract, .Float_64, u32(vec), u32(NO_VALUE), 0, 0)
 						high := pair_emit_value(function, &out, p.block, .Vector_Extract, .Float_64, u32(vec), u32(NO_VALUE), 1, 0)
+						low  := pair_emit_value(function, &out, p.block, .Vector_Extract, .Float_64, u32(vec), u32(NO_VALUE), 0, 0)
 						function.operand_a[v] = u32(low)
 						function.operand_b[v] = u32(high)
 					}

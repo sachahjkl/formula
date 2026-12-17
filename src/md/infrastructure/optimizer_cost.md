@@ -451,6 +451,42 @@ Hoisting it across the enclosing back edge can extend its lifetime across a call
 In the AoSoA integrator, that change trades one broadcast per tick for reloads in every tile.
 The entry block keeps the broadcast outside the nested loop, where repeated use matters most.
 
+## Packed minimum and maximum
+
+Use the existing f64 SLP pass to group independent minimum and maximum chains.
+Start a min/max reduction only from like min/max inputs. Other roots can compete
+for the arithmetic that the two chains share.
+
+Keep the second operand on a tie or an unordered comparison in each lane.
+Keep the scalar reduction in its original operand order. Keep min/max pairing
+off on targets that contract multiply-add, where packing can change fusion.
+Use the same operand rule in the interpreter and in scalar legalization.
+
+Extract the high lane first so the low lane can reuse the packed register.
+Write the full register when the high lane has a distinct destination.
+A partial write can depend on the unused high half from the previous iteration.
+
+Compare release output with `c5943db3` on CPU 5 of the Xeon E-2388G. Rotate the
+run order over 13 positions with ASLR off and 16 bytes between stack positions.
+Report median paired changes and the sum of ELF function sizes.
+
+| Program and change | User cycles | User instructions | Function bytes | Cycle wins |
+|---|---:|---:|---:|---:|
+| `ray_bvh`, min/max packing alone | +1.61% | +5.13% | 8,426 → 8,366 | 6/13 |
+| `ray_bvh`, extraction changes after packing | −4.67% | −9.77% | 8,366 → 8,312 | 9/13 |
+| `ray_bvh`, combined | −3.06% | −5.14% | 8,426 → 8,312 | 11/13 |
+| `nbody`, extraction changes | +0.06% | 0.00% | 8,240 → 8,240 | 3/13 |
+
+The `mandelbrot` executable is unchanged. Baseline, v3 and v4 builds keep
+the reference outputs. The native and interpreted tests preserve the second
+operand's bits on signed-zero ties and unordered inputs.
+
+Compile the same release driver with two threads pinned to CPU 5 and
+`--cache never`. Over seven rounds, min/max packing changes paired compiler
+instructions by −0.002%. The extraction changes reduce them by a further
+0.055%. The integrated candidate changes paired elapsed time by +0.30%,
+user cycles by −0.43%, and user instructions by −0.05%.
+
 ## Packed terms in an ordered sum
 
 After scalar unrolling, pair adjacent terms of the form `(numerator / denominator) * element`.
