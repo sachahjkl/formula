@@ -1,6 +1,16 @@
 # LPF bindings
 
-## Blocking evidence
+## Effect evidence
+
+Negotiate CAP_HOVER_EFFECTS to keep source comments separate from checked evidence.
+Send the original blocking record unless the client also negotiates CAP_HOVER_FILESYSTEM.
+Then append a filesystem record from the same search. Never repeat the search for the second effect.
+Keep the legacy note for clients without structured evidence.
+Report a declaration or one ordered witness. Include the selection of a default and a resolved binding when available.
+If a search stops at a known call, retain its location as a frontier, not a witness.
+Do not label an ordinary procedure unknown just because implicit calls are outside the search.
+Only a complete negative proof permits Absent. Drop an oversized proof as a unit and report the limit.
+Keep the 256-node search budget and at most 32 source steps. Never reopen a file for a location.
 
 Hover, definition, completion and diagnostics for the same document share a checked snapshot.
 Apply synchronized Formula buffers over disk sources. Use the active document's logical path for relative imports
@@ -39,8 +49,8 @@ A missing path is unknown.
 A known source path can coexist with unchecked or indirect calls. Label a blocking annotation as a declaration.
 Include the path, line and column of each visible call site and of the blocking declaration.
 If computing line coordinates exceeds the display budget, use the byte offset.
-Show at most three calls and say when more exist. Keep the original card if the explanation does not fit.
-The existing wire carries these locations as text. It has no additional definition targets.
+For legacy clients, show at most three calls as text and say when more exist.
+Keep the original card if the explanation does not fit.
 
 Install the language association with the compiler. Editors discover it through LPF without knowing the compiler's name or extensions.
 
