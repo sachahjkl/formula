@@ -245,6 +245,7 @@ Only a candidate postfix ternary needs a scan for a newline.
   Search the opcode column for slots. Only flags on parameters and column loads can start the other alias groups.
   Forwarding replaces only scalar loads. Without one, no store or dominator walk can change the function.
 - **One analysis of the control flow**: `ir_cfg_compute` (`ir/cfg.fm`) gives the reverse postorder, the dominators by the algorithm of Cooper, Harvey and Kennedy, and the natural loops with their depths. The passes and the allocator share it.
+  Header discovery records the first predecessor that proves a natural back edge. Loop construction reuses that proof because neither predecessors nor dominators change. The member list doubles as a queue. Only the membership set affects the result.
   The depth-first walk records when a block has no successor left. It can then finish that block without reading its terminator again.
   When every block is reachable, the reverse postorder assigns every block index. Only a function with unreachable blocks needs the missing-index sentinel.
   The walk fills the reverse postorder from the end and records each block index as it finishes.
@@ -256,7 +257,7 @@ Only a candidate postfix ternary needs a scan for a newline.
   The walk reuses the most recent switch successor list when it returns to that switch.
 - **Records do not live in values.** A local record is a `Slot`. `sroa_promote` moves its fields into values when its address does not escape ("The optimisations").
 - **SROA resolves addresses on demand.** The walk returns a slot and displacement, with `NO_VALUE` for an address it cannot peel. It calls `ir_resolve` only for `Nop` values.
-- **SROA analyzes escapes before promotion.** The analysis skips field registration after a slot becomes ineligible. A store still checks whether the stored value makes another slot escape.
+- **SROA analyzes escapes before promotion.** The analysis skips field registration after a slot becomes ineligible. A store still checks whether the stored value makes another slot escape. Check calls first. If every tracked slot reaches a call directly, neither pass needs to walk the other instructions. Ignore calls in discarded blocks.
 - **Escape analysis reads operands in place.** It checks the operand mask and resolves only operands that can name a slot. The analysis does not need an operand buffer.
 - **Escape analysis peels an unmapped operand outside the instruction loop.** It reuses recorded slot indices and checks the opcode only when the map cannot answer.
 - **Phase C uses a dominating length guard for constant element indices.** Its bounded walk uses the same SSA length after load forwarding.
