@@ -679,7 +679,7 @@ The GUI executable's SHA-256 was `7c242dabfac87f564070af5f458dd27b495d40aedcc347
 
 ### Windows blocking warnings by source location
 
-The final Tower log (`geometry-final.err`) has 29 reports. Plume (`plume.err`) has 12.
+The initial Tower log (`geometry-final.err`) has 29 reports. Plume (`plume.err`) has 12.
 Trame marks a thread when it builds an interface. It counts every guarded call on that thread but prints each location once per process.
 The mark survives the frame. A test can inherit it from an earlier test on the same thread.
 These logs identify sites, not call stacks, elapsed waits or the number of affected frames.
@@ -708,6 +708,18 @@ Tests also call `parse_place` directly.
 **Remaining synchronous reads.** Both logs include `trame:store/store.fm:86`. Tower's `store.open_queued` queues writes but calls `open` for the initial read.
 Plume calls `memory_open` before `host_open` in `src/app.fm`. The shared location does not identify which store triggered either report.
 The suites passed with these reports. A clean interactive trace requires recording the caller and frame for each guarded call.
+
+### Follow-up on the 41 Windows warnings
+
+Tower `e119d8f` with Trame `6ac556a6` passed 934 of 934 Linux tests and 933 of 933 native Windows 11 tests.
+Both runs enabled `TOOLKIT_BLOCKING_CHECK` and produced no toolkit warnings.
+The first Windows build omitted `IMAGE_WEBP=true` and failed the image byte comparison.
+With WebP enabled, the same test passed alone and in the full suite.
+The Windows executable had SHA-256 `12a1978eff7682c0892878ef6fe58bfdd3b645b3561b9d9b261a4ad779830a2c`.
+
+Plume `d13dab8` passed 154 of 154 native Windows tests after moving state loading before host startup and disk fixtures to workers.
+Trame `e35ebbea` and `ad8648ee` each passed two busy clipboard tests and one offscreen test.
+All six Windows logs had empty standard error. These runs cover the tested paths, not every interactive frame.
 
 ### Cost of the lexer boundary at aa270fa8
 
