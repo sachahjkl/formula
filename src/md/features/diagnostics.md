@@ -108,6 +108,13 @@ failures.fm:34:16: error: index 5 is out of the bounds 0..<1
 - **No line of the source and no caret.** The handler reads no file: the program can run far from its sources, and a failed check is no time to open one.
 - **No `help:`.** The reader is often a user of the program, who cannot change it; the author of the program needs the place and the message.
 - **Plain text, with the backticks of plain text and no color.** The handler does not know whether the standard error is a terminal.
+
+## Assigning a procedure value
+
+An assignment can change a variable that holds a procedure. A procedure declaration has no writable storage.
+Reject that target during checking, including in a list of targets. Use the resolved symbol, not the procedure type.
+Fuzz seed 128876 removed `replace` and exposed a write that previously reached address lowering.
+
 ## Warnings
 
 Each analysis rule has a stable ID independent of its text and source location.
