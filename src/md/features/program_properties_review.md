@@ -481,6 +481,13 @@ All 852 headless tests passed, including 39 Galerie tests with JPEG and WebP. Iv
 The Trame toolbox passed 92 tests at `66272f06` and 91 at `9e76778d`.
 Separately, Tower started under Xvfb and rendered three frames with 194 boxes.
 
+Ardoise `9dbcafb` passed 63 headless tests with Rex and `TOOLKIT_BLOCKING_CHECK` on Trame `9e76778d`.
+It linked on Linux and produced Windows objects for the application and tests.
+This brought the total to 915 passing tests and 48 clean migration checks.
+
+The Tower review found that the Windows event loop can wait for a rich clipboard copy outside the frame callbacks.
+The frame contracts do not cover that wait. This run did not establish native Windows behavior.
+
 ### Third-cycle measurement on workhorse
 
 The 43 test steps passed at `ed86b619`. This includes 912 test files, nine language files and 199 Modus modules
