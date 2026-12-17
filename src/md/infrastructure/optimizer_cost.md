@@ -114,6 +114,61 @@ The two expanded procedures grew from 232 to 491 bytes in total. The `nqueens` a
    Distinguish instruction latency, reciprocal throughput, micro-operations, execution ports, fusion and encoded bytes.
    Calibrate scheduling separately from the ISA allowed by `--cpu`. Tuning must never authorize a new instruction.
 
+## Periodic memory loops
+
+Treat a periodic guard as a partition of the induction domain. Require a fixed,
+aligned interval with an exact number of periods. Keep the original iteration
+for the active phase. Clone only the path that skips the guarded arm for the
+other phases. Preserve the order of memory operations and calls. Update the
+header phis after the full group. Separate sweeps would change what later loads
+observe when an indirect store in the guarded arm writes a later element.
+Bound both the number of copies and the work of checking uses.
+
+Reject body phis and any latch input that would refer to a phi omitted from
+the copy. Check that each copied definition appears once and precedes its
+copied uses. Compute all next phi inputs from the same previous state so that
+two phis can exchange values. Leave volatile accesses in the original loop
+if they would need to be copied. An access in the active arm stays in place.
+
+### Disjoint address proofs
+
+Represent each ordinary memory access by its base, byte width and index
+expression, with the control edge that establishes its bounds. Compare only
+pairs that a proposed schedule reorders. A proof for different columns gives
+no proof for two indices into the same column.
+
+In the entity loop, iteration zero can update a position that iteration one
+then reads through its target handle. This dependence exists even if every
+column occupies a separate allocation. A safe batch can stage targets and
+generation tests only if the writes cannot change those inputs. Before reading
+positions in a batch, also prove that no valid target in the batch can name an
+earlier element of that batch. A self-target or a target from a finished batch
+does not create that dependence. Leave uncertain batches in source order.
+
+If a transformation needs a runtime proof, bound each relevant byte range
+without wrapping. On the success edge, record which pairs the range checks
+prove disjoint. On the failure edge, run the scalar loop with its original
+guards. The range checks do not authorize a new dereference. The experiment
+does not add this versioning path.
+
+### Measurements at 61d0d2d8
+
+Compare baseline amd64 release executables on CPU 2. Disable ASLR and alternate
+the order over 21 stack positions, spaced by 16 bytes. Check each checksum.
+The changes are paired medians. Code size is the ELF symbol size.
+
+| Program | User cycles | User instructions | Hot procedure bytes | Cycle wins |
+|---|---:|---:|---:|---:|
+| `sroa_alias` | −11.34% | −13.33% | `main`: 1,941 → 3,173 | 21/21 |
+| `ecs_soa` | +0.16% | 0.00% | `step_physics`: 833 → 833 | 7/21 |
+
+The entity executable matches the reference byte for byte. The periodic group
+changes the record loop and keeps the ordinary unroll pass for other loops.
+Seven paired release self-builds on the same sources, with two threads pinned
+to CPU 2 and no cache, use 0.005% fewer user cycles and 0.045% more user
+instructions. The cycle pairs split four to three. Both compilers produce the
+same image, also with one thread.
+
 ## Branches and profiles
 
 Keep edge frequency separate from predictability. Alternating and random outcomes can have the same frequency.
