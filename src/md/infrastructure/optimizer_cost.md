@@ -23,6 +23,15 @@ The median paired ratio to Clang 18 -O2 was 0.82812. The query procedure shrank 
 No other benchmark binary changed. Three release self-build pairs added 0.07% instructions.
 Median cycles changed from 5.858 to 5.828 billion. Both files occupied 9,350,520 bytes.
 
+Visit DCE roots and their preceding definitions in the reverse instruction walk.
+Queue a definition only if a live operand reaches it after the walk passed it.
+Drain that queue before removing instructions so a back edge can keep its definitions live.
+Resolve replacements when marking live operands. Keep the final sweep in the original order.
+Keep the common non-replacement operand read in the caller, with the chain walk out of line.
+Read alias facts for load forwarding only if a scalar load remains. Share them with the loop passes in the same epoch.
+Seed CFG cleanup from the dominator walk when phase C kept its edges.
+If folding removed an edge, compute reachability again before deleting blocks and phi inputs.
+
 When the high result reuses a low input register, consume both low inputs first.
 Use the flag-preserving materializer between ADD and ADC, including for a zero high input.
 If the low sum supplies the high input, read it only after ADD.
