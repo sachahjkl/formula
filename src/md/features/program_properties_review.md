@@ -663,6 +663,36 @@ Trame `b128c5c28` and `1b99bfa6` skip worker notifications when `themes_file_pol
 The native `address_bar` repeat passed all six tests.
 On Linux, both Trame revisions passed 118 `prefs_page` tests, 28 `post` tests, debug and release effect checks and repository hygiene checks.
 
+Tower `70324f0d` with Trame `3c98a172`, WebP and clipboard waits passed 926 of 933 native tests.
+Twelve earlier failures disappeared and one new failure appeared. The seven failures passed in later targeted runs.
+Server discovery had replaced the sidebar fixture's simulated transport with HTTP. The fixture now checks that it keeps its transport.
+Tower `3fc8658d` passed 934 of 934 Linux tests with Trame `b33ee141`. The fixture logs still reported warnings.
+DirectWrite changed the measured zoom width from 98.208 to 118.8 pixels.
+The dialog now accounts for pending measurements and the previous bar's epoch. The idle check includes outstanding font jobs.
+Trame `b33ee141` and `6ac26c5d` each passed 18 session tests on Linux and Windows.
+
+Wren's final Windows filters passed: `address_bar` (6), `chrome_` (20), `urlbar` (2) and `nav_trust_end_to_end` (1).
+Both the console and GUI executables passed three recovery scenarios with `--headless`:
+two consecutive crashes, a crash after stabilization and a second instance during a live session.
+The GUI executable's SHA-256 was `7c242dabfac87f564070af5f458dd27b495d40aedcc347abe983ee5a77ef5a0b`.
+
+### Cost of the lexer boundary at aa270fa8
+
+The uncached release self-build on workhorse used 16 threads and 244,316 lines.
+The host did not sustain 88% idle for 15 seconds before the run.
+After 20 warm-ups, none of 80 builds met the 244.316 ms limit.
+The median was 279.40 ms (874,431 lines/s), with a median residual load of 1.27 CPUs.
+Every image matched the single-thread reference.
+
+On the same sources, alternate `c552790f` and `aa270fa8` for 50 pairs. Discard the first ten pairs.
+Median times were 278.00 and 278.55 ms. The candidate won 20 pairs and took 0.10 ms longer at the median paired difference.
+Four pairs on CPU 4 with one thread used 10.707 and 10.771 billion user instructions at the median. All images matched.
+
+The checker took about 83 ms on `c696a9d2` and 124 ms on `d7122c2d` with the same compiler.
+In an isolated experiment, removing only the `nonblocking` attribute from `tokenize_into` restored the lower cost.
+The attribute activates a whole-program call graph walk. A single-thread check profile attributed 11.62% of sampled cycles to `effect_calls`.
+Keep the contract. The target for optimization is the graph walk.
+
 ### Third-cycle measurement on workhorse
 
 The 43 test steps passed at `ed86b619`. This includes 912 test files, nine language files and 199 Modus modules
