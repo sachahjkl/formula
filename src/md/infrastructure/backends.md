@@ -22,6 +22,12 @@ Measured on the merge of the fallback branches (`fb-merge`, 2026-12-09):
 
 ## Decisions
 
+- On baseline amd64, rotate a register in place before spilling the result if the preceding value has only this use.
+  Require the definition in the same block. A single use inside a loop can read an outer definition on every iteration.
+  BMI2 already writes the result to a separate register with `rorx`.
+
+- On amd64, a branch can compare a byte in memory directly with zero. Require an adjacent, single-use, nonvolatile byte load. Adjacency keeps the address registers valid after allocation. A wider read must keep its full access width.
+
 - Both call layouts stage stack aggregates after scalar arguments. Share small copies with ordinary copies when SIMD is enabled.
   Keep scalar reads for local slots. A wide load after separate field stores increased blocked store forwarding by 29% during self-compilation.
   Use the reserved XMM scratch register and never read beyond the argument.
