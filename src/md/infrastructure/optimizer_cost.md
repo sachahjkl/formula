@@ -688,3 +688,53 @@ in seeds 127700 through 129699. The release compiler reproduced itself with 1 an
 Its SHA-256 is `8c202a2da2666e80bd28f8c14e90c84a44ac6e85bedd125fb81122ac79bd842e`.
 All 32 benchmark executables match those of the integrated comparison at `476ce103` byte for byte.
 The Clang comparison above therefore applies to this revision.
+
+## Four Clang references for f96d2fb0
+
+Compare Formula release with Clang 18.1.8 and 21.1.8 at both optimization levels.
+Use baseline amd64, CPU 15, disabled ASLR and ten stack offsets in 16-byte steps.
+Rotate the five binaries through all positions, then reverse the order for the next five rounds.
+All 1,600 executions matched the reference output. Concurrent prototype work makes these screening results.
+The raw cycle and instruction log has SHA-256 `3bb25543b43b740bd6a2e2d407e08af9f48bea6e2eeb31fc274b3cfb68a22a56`.
+
+Each cell gives the median paired ratio of Formula cycles to Clang cycles. Lower is better.
+For each column, remove its three lowest ratios to calculate the trimmed geometric mean.
+
+| Program | 18 -O2 | 18 -O3 | 21 -O2 | 21 -O3 |
+|---|---:|---:|---:|---:|
+| aosoa_particles | 1.00911 | 0.65031 | 1.01753 | 0.65127 |
+| bfs | 0.96990 | 0.96402 | 0.97012 | 0.96039 |
+| bigint_mul | 1.07717 | 1.07707 | 1.07701 | 1.07594 |
+| bitfield_packet | 1.06409 | 1.06536 | 1.06447 | 1.06244 |
+| bitpack | 1.02271 | 1.02210 | 1.03599 | 1.03822 |
+| cfg_dfa | 0.98987 | 0.99255 | 0.98240 | 0.98251 |
+| chacha20 | 1.11096 | 1.11268 | 1.10946 | 1.10972 |
+| ecs_soa | 1.21120 | 1.20241 | 1.21283 | 1.20455 |
+| expr_vm | 0.90061 | 0.89679 | 0.93862 | 0.93980 |
+| fannkuch | 0.94454 | 0.95079 | 0.96932 | 0.96656 |
+| graph_dijkstra | 1.09019 | 1.09021 | 1.10038 | 1.09929 |
+| hash | 1.07900 | 1.08890 | 1.08325 | 1.08695 |
+| interp | 1.03401 | 1.03551 | 1.03530 | 1.03557 |
+| json_scan | 0.96285 | 0.95801 | 0.96454 | 0.94799 |
+| knucleotide | 0.98015 | 1.00483 | 1.06234 | 1.06719 |
+| lz | 1.09982 | 1.09148 | 1.09145 | 1.08800 |
+| mandelbrot | 1.02572 | 1.03097 | 1.03204 | 1.03319 |
+| matmul | 0.98685 | 0.98662 | 0.98279 | 0.98749 |
+| nbody | 1.00451 | 1.00287 | 1.00987 | 1.43558 |
+| nqueens | 0.88910 | 0.88908 | 0.86465 | 0.86405 |
+| ray_bvh | 1.10712 | 1.10237 | 1.08866 | 1.09418 |
+| regpressure | 1.06533 | 1.06247 | 1.05354 | 1.05445 |
+| rel_tree_walk | 1.01382 | 1.01287 | 1.01584 | 1.01315 |
+| sha256 | 1.10844 | 1.06065 | 1.15194 | 1.12119 |
+| simd_scan | 0.34426 | 0.34473 | 0.34402 | 0.34356 |
+| slice_simd_saxpy | 1.00064 | 0.99904 | 0.99993 | 1.00090 |
+| sort | 1.02392 | 1.02571 | 1.02246 | 1.03047 |
+| spectral | 1.00647 | 1.01081 | 1.01096 | 1.01022 |
+| sroa_alias | 1.09363 | 1.09256 | 1.09312 | 1.09269 |
+| threaded_vm | 0.88230 | 0.88252 | 0.88281 | 0.88199 |
+| trees | 0.68121 | 0.69331 | 0.65712 | 0.69281 |
+| words | 1.14166 | 1.14349 | 1.14303 | 1.14092 |
+| Geometric mean | 0.98000 | 0.96640 | 0.98397 | 0.98124 |
+| Wins | 11 | 12 | 11 | 11 |
+| Trimmed geometric mean | 1.03255 | 1.02683 | 1.03920 | 1.04434 |
+| Over 5% behind | 12 | 12 | 13 | 14 |
