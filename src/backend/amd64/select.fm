@@ -994,11 +994,11 @@ ssa_invert_cc :: proc(cc: u8) -> u8 {
 }
 
 // Counts the uses of each value of the blocks of the allocation. In release, also writes into `pairs` each comparison
-// just after a load or a bitwise and, each select just after a comparison, and each bitwise and just after a shift to
-// the right, as `user << 32 | value`, and returns their count: the uses then decide which values their user writes
+// just after a load or a bitwise and, each select just after a comparison, scalar arithmetic just after its right
+// operand load, and each bitwise and just after a shift to the right, as `user << 32 | value`. The uses decide which values their user writes
 // (`Ssa_Emitter.folded`). Debug has a loop of its own: a test of the mode for each of its
 // many instructions cost 0.2% of a debug build of `src/driver`.
-ssa_count_uses :: proc(fn: ^ir.Ir_Function, alloc: ^backend.Register_Allocation, release: bool, use_counts: []u32, pairs: []u64) -> int #no_bounds_check {
+ssa_count_uses :: proc(fn: ^ir.Ir_Function, alloc: ^backend.Register_Allocation, release, legacy_scalar_float: bool, use_counts: []u32, pairs: []u64) -> int #no_bounds_check {
 	operand_storage: [ir.IR_MAX_OPERANDS]ir.Value_Id = ---
 	operands := ir.ir_operand_buffer(fn, &operand_storage)
 	defer ir.ir_operand_buffer_end(fn)
@@ -1045,6 +1045,15 @@ ssa_count_uses :: proc(fn: ^ir.Ir_Function, alloc: ^backend.Register_Allocation,
 					pair_count       += 1
 				}
 
+				continue
+			}
+			if k > 0 && legacy_scalar_float && (op == .Subtract || op == .Add || op == .Multiply) && ir.ir_type_is_float(fn.types[v]) {
+				load := list.items[k - 1]
+				if fn.ops[load] == .Load && fn.types[load] == fn.types[v] &&
+				load == ir.ir_operand(fn, ir.Value_Id(fn.operand_b[v])) {
+					pairs[pair_count] = u64(v) << 32 | u64(load)
+					pair_count       += 1
+				}
 				continue
 			}
 			if k > 0 && ((op >= .Equal && op <= .Greater_Equal) || op == .Select || op == .Bit_And) {
@@ -3135,6 +3144,29 @@ ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: ir.Block_Id, v: ir.Value_Id,
 			if op == .Subtract do opc = encoder.SSE_SUB
 			else if op == .Multiply do opc = encoder.SSE_MUL
 			dst_x := em.alloc.value_reg[v] if em.alloc.value_reg[v] != backend.SPILLED else encoder.XMM0
+			if em.folded[b] {
+				ssa_materialize_xmm(em, a, dst_x)
+				base, indexed, index, scale, displacement := ssa_prepare_mem_addr(em, b, encoder.RAX, encoder.RCX)
+				if !indexed do index = encoder.NO_REGISTER
+				encoder.emit_sse_scalar_memory(&cg.code, is_f64, opc, dst_x, base, index, scale, displacement)
+				ssa_store_xmm(em, v, dst_x)
+				return
+			}
+			if cg.release && is_f64 && !level_v3(cg.machine) && fn.ops[b] == .Constant {
+				bits := fn.constants[b]
+				// A conversion can overlap the immediate materialization.
+				integer_conversion := fn.ops[a] == .Convert &&
+				!ir.ir_type_is_float(fn.types[ir.ir_operand(fn, ir.Value_Id(fn.operand_a[a]))])
+				if !integer_conversion && (bits < i64(min(i32)) || bits > i64(max(u32))) {
+					literal := checker.Comptime_Value {kind = .Float, float_val = transmute(f64) bits}
+					place   := backend.rodata_emit_comptime_value_aligned(cg, checker.TYPE_F64, literal)
+					ssa_materialize_xmm(em, a, dst_x)
+					displacement := encoder.emit_sse_scalar_rip(&cg.code, opc, dst_x)
+					backend.add_patch(cg, .Relative_32, .Rodata, displacement, place)
+					ssa_store_xmm(em, v, dst_x)
+					return
+				}
+			}
 			if level_v3(cg.machine) {
 				xa := ssa_use_xmm(em, a, encoder.XMM0)
 				xb := ssa_use_xmm(em, b, encoder.XMM1)
@@ -4987,7 +5019,7 @@ ssa_emit_procedure :: proc(cg: ^backend.Codegen, sym_id: u32) -> bool #no_bounds
 
 	use_counts         := ([^]u32)(raw_data(raw_uses))[:fn.value_count + 1]
 	load_compare_pairs := ([^]u64)(raw_data(raw_pairs))[:2 * (fn.value_count + 1)]
-	pair_count         := ssa_count_uses(&fn, &alloc, cg.release, use_counts, load_compare_pairs)
+	pair_count         := ssa_count_uses(&fn, &alloc, cg.release, !level_v3(cg.machine), use_counts, load_compare_pairs)
 	fused_compares     := ([^]ir.Value_Id)(raw_data(raw_fused))[:fn.block_count + 1]
 
 	for b in u32(0)..<fn.block_count + 1 do fused_compares[b] = ir.NO_VALUE
@@ -5009,10 +5041,17 @@ ssa_emit_procedure :: proc(cg: ^backend.Codegen, sym_id: u32) -> bool #no_bounds
 	folded := ([^]bool)(raw_data(raw_folded))[:fn.value_count + 1]
 
 	for index in 0..<pair_count {
-		user  := ir.Value_Id(load_compare_pairs[index] >> 32)
+		user := ir.Value_Id(load_compare_pairs[index] >> 32)
+		op   := fn.ops[user]
+		kind := fn.types[user]
+		// Integer addition pairs can carry the adjacency bit instead of a plain value ID.
+		if op == .Bit_And || (op == .Add && kind == .Integer_64) do continue
 		value := ir.Value_Id(u32(load_compare_pairs[index]))
-		if fn.ops[user] == .Bit_And || fn.ops[user] == .Add do continue
-		if fn.ops[user] == .Select {
+		if (op == .Add || op == .Subtract || op == .Multiply) && ir.ir_type_is_float(kind) {
+			if use_counts[value] == 1 && (fn.flags[value] & ir.FLAG_VOLATILE) == 0 do folded[value] = true
+			continue
+		}
+		if op == .Select {
 			if ssa_compare_folds(&fn, use_counts, user, value) do folded[value] = true
 			continue
 		}
@@ -5030,9 +5069,10 @@ ssa_emit_procedure :: proc(cg: ^backend.Codegen, sym_id: u32) -> bool #no_bounds
 	// A shift that only the bitwise and of a test reads is the `bt` of that test (`ssa_shift_folds`): the and is
 	// folded by then.
 	for index in 0..<pair_count {
-		user  := ir.Value_Id(load_compare_pairs[index] >> 32)
+		user := ir.Value_Id(load_compare_pairs[index] >> 32)
+		if fn.ops[user] != .Bit_And || !folded[user] do continue
 		value := ir.Value_Id(u32(load_compare_pairs[index]))
-		if fn.ops[user] == .Bit_And && folded[user] && ssa_shift_folds(&fn, use_counts, user, value) do folded[value] = true
+		if ssa_shift_folds(&fn, use_counts, user, value) do folded[value] = true
 	}
 
 	// A product by a constant or a left shift that only an add reads gives that add its scale (`ssa_scaled_add`): next
@@ -5046,7 +5086,7 @@ ssa_emit_procedure :: proc(cg: ^backend.Codegen, sym_id: u32) -> bool #no_bounds
 
 		for index in 0..<pair_count {
 			user := ir.Value_Id(load_compare_pairs[index] >> 32)
-			if fn.ops[user] != .Add do continue
+			if fn.ops[user] != .Add || fn.types[user] != .Integer_64 do continue
 			value := ir.Value_Id(u32(load_compare_pairs[index]) & 0x7FFF_FFFF)
 			next  := (load_compare_pairs[index] & (u64(1) << 31)) != 0
 			if !ssa_scaled_add(&fn, &alloc, use_counts, user, value) || folded[value] || scaled[value] > 0 do continue

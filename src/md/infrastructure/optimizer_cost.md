@@ -117,6 +117,10 @@ Keep a spill-free coloring immediately. If coloring spills, compare its weighted
 with linear scan on the same intervals. Keep linear scan if it has split an interval, since the
 coloring describes the original graph. On a tie, keep linear scan.
 
+A trial also compared bounded interference coloring after linear scan on integer procedures
+with nested loops, calls and spills. It left the `sroa_alias` executable byte for byte unchanged.
+Keep the existing gate.
+
 On CPU 3 of the Xeon E-2388G, the partial coloring removed three loop-carried stack homes
 from `json_scan` compared with `4ead986d`. User instructions fell from 459.24 to 362.18 million.
 In 21 rounds under concurrent load, the paired median cycle saving was 8.14%.
@@ -251,6 +255,49 @@ Its decode loop still guards variable shifts and reloads the checksum from the f
 `bitfield_packet` used 3.30% fewer instructions. It won 11 of 21 pairs against Clang, with a paired change of -0.68%.
 The independent medians favor Clang. A preliminary series also favored Clang, so the results do not establish an advantage.
 A shift-and-subtract selection for constant multiplication gave no clear incremental cycle gain. Keep `imul` for that form.
+
+## Scalar floating-point memory operands
+
+Scalar floating-point arithmetic can use an adjacent ordinary load as a memory operand on baseline amd64.
+Require that the loaded value is the right operand and has one use. Keep the operand order, access width,
+and volatile loads. An adjacent load needs no alias proof or speculation, and its address registers still
+hold the same values. Materialize the left operand in the result register before executing the operation.
+Classify candidate pairs by operation before using their value IDs. Integer scaled additions encode
+adjacency in bit 31. A floating-point select still needs the ordinary comparison that supplies its condition.
+
+For an f64 right operand that needs a full 64-bit immediate, use an instruction-relative reference
+to its exact bits in read-only data. Keep each literal local to its use and keep the original operand order.
+The literal does not need a register or change the lifetime of any value.
+Keep the immediate form after an integer-to-float conversion. The immediate can enter a register
+while the conversion runs. In the measured dispatch loop, the memory form changed only this case
+and shifted the following handlers. The cycle measurements do not separate these two effects.
+
+On the Xeon E-2388G, run the unchanged programs on CPU 1 against `f96d2fb0` and Clang 18.1.8
+(`-O2 -march=x86-64`). Rotate the order across 21 stack positions, spaced by 16 bytes with ASLR off.
+All checksums match. The cycle and instruction columns are user-mode medians, in millions.
+
+| `ecs_soa` | Cycles | Instructions | `step_physics` bytes | Change from previous form | Wins |
+|---|---:|---:|---:|---:|---:|
+| Reference | 264.61 | 771.42 | 956 | | |
+| Adjacent loads | 257.09 | 743.89 | 943 | −1.89% | 17/21 |
+| Adjacent loads and unrestricted literals | 247.87 | 637.93 | 817 | −4.00% | 19/21 |
+| Clang | 219.86 | 508.11 | | | |
+
+The combined change reduced paired median cycles by 6.48% against the reference.
+It still took 11.62% more cycles than Clang in the paired comparison.
+The `sroa_alias` executable is identical to the reference.
+Its hot loop already promotes the aggregate fields and uses a pointer recurrence for the record stride.
+
+With the conversion restriction, `expr_vm` reproduces the reference binary.
+In the `ecs_soa` ELF object, `step_physics` uses 833 bytes. The entire object has 224 fewer text bytes,
+160 more read-only bytes and 20 more PC-relative relocation entries. The object is 416 bytes larger.
+The linked executable still uses 22,136 bytes and prints the reference checksum.
+The whole-build cache reproduces the same executable. The procedure cache excludes floating-point IR
+and only saves patches that target procedures.
+
+Nine paired single-thread release builds of the compiler used the same sources and `--cache never`.
+The unrestricted change used 0.05% more user instructions. The paired median used 2.57% fewer cycles,
+but concurrent load varied across runs. These results do not establish a compilation speedup.
 
 ## Rejected loop constant sharing
 
