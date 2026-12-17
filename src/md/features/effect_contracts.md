@@ -21,6 +21,32 @@ that case, since importing `std:os` already brings in blocking procedures.
 A procedure cannot both forbid and declare blocking. Supplying active state
 and requiring the caller to supply it are mutually exclusive contracts.
 
+For a closed executable with only nonblocking observers, start discovery at every
+checked nonblocking procedure. Visit each concrete callee once with the same walk
+as the full graph, including generated calls and omitted arguments. A successful
+walk proves that every call that can observe the nonblocking bit has a known body.
+Run propagation in the full graph's symbol and call order to keep diagnostic evidence stable.
+
+An unresolved callback can carry the scope beyond the known callees.
+Use the full graph in that case, or when a reachable call can transfer control through
+foreign code, assembly, an opaque intrinsic, or a body that the checker cannot walk.
+This keeps the guards on callbacks and their wrappers elsewhere in the program.
+Startup and external contextless entry start a separate scope. The backend can
+call the prelude failure reporters with the current scope, so walk them too.
+The reporters' contextless hook does not receive the scope.
+Objects, modules, and workspace images can expose procedures to callers outside the
+checked executable. Keep full graph discovery for those images, and whenever
+a procedure requires active state or forbids allocation. Supplying active state
+does not add an observer.
+
+A guard makes its procedure use the context. Keep the full graph when a
+`#pure` procedure exists, even if nothing calls it. Context closure uses the
+inferred effects to reject that procedure and to choose its diagnostic location.
+Calls without a context already check the callee's ABI before context closure.
+An effect guard can only add a context use to a procedure whose ABI has one.
+Keep the full graph for stack budgets, vectorization assertions and optimization
+reports. They observe the lowered code, which includes the guards.
+
 `#no_alloc` is a static boundary. Mark allocation primitives with
 `#allocates`, including arena paths that never call an allocator callback.
 Propagate possible allocation along the same reverse edges as blocking.
