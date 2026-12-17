@@ -571,6 +571,12 @@ Pair a removed target with an added target only when one of each remains at that
 For an ambiguous set, report each removal and addition separately.
 Retain references used to compute bit-field widths regardless of whether a field value is supplied.
 Link a procedure alias only where the checked target and visible alias agree. Preserve the resolved call independently of the alias spelling.
+Record both sides of each checked replacement before lowering the statement to a state local or an empty block.
+The state argument looks like a call in the parser, but selecting the procedure does not execute it.
+Attach selection references to the declaring scope, including the individual members of a group.
+Map specialized helper calls to their source declarations for navigation and display.
+Do not merge the specialized body's effects into the original helper. Two callers can select different implementations.
+Keep the concrete symbol in each query until presentation so error propagation follows the selected body.
 Give relocated declarations a location change, not a new identity, unless location-dependent semantics differ.
 A suggested rename never suppresses a removal. Sort rows by logical module, name, kind and span.
 Report a failed root independently. A failed parse is not a tree of deletions.
