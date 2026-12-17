@@ -411,6 +411,19 @@ Reading catalogue metadata through `trame:i18n` keeps the tool independent of wi
 These checks do not cover the graphical applications. In both original checkouts,
 `ui.build_overlays` reaches blocking operations through font caches, task submission and native window calls.
 
+### Trame frame checks after the tool migrations
+
+Trame moved text preparation and desktop operations outside the nonblocking frame callbacks.
+Both revisions kept the contracts on the main frame and `ui.build_overlays`.
+The effect checks passed in debug and release on `18c522a1` (from `a630c0d4`) and `a4322b50` (from `521c41e5`).
+Both revisions passed the project and catalogue checks.
+
+The Formula checker previously lost sibling procedures when it specialized a local procedure.
+With a matching file declaration, a callback returned 103 instead of 5 without a diagnostic.
+At `b7ba6534`, all 43 steps passed in an isolated worktree in 3:08, including 924 test files and nine language files.
+A separate Trame copy with `rich_run_of` local to `rich_layout_mode` built UI objects for Linux and Windows.
+The Markdown renderer can use `lexer.tokenize_into` to avoid calling an allocator from its callback.
+
 ### Third-cycle measurement on workhorse
 
 The 43 test steps passed at `ed86b619`. This includes 912 test files, nine language files and 199 Modus modules
