@@ -598,11 +598,15 @@ Under Wine on Xvfb, Plume and Tower returned status zero for `--version`.
 Eight targeted Plume tests passed. Nine targeted Tower tests passed and one failed.
 The Tower filter `markdown_artifact_link` passed two of three tests.
 In `markdown_artifact_link_uses_the_authenticated_bundle`, `render.init_offscreen` returned false at `src/bench_test.fm:177`.
-The trace did not identify the cause. Only Plume reported `DXGI gives no factory`.
+The original trace did not identify the cause. Only Plume reported `DXGI gives no factory`.
+In a diagnostic Tower build, Wine failed to obtain a GL context and `CreateDXGIFactory2` returned `DXGI_ERROR_UNSUPPORTED` (`0x887a0004`).
+After explicit configuration of Mesa 26.3.2 (EGL, DRI and Lavapipe), the instrumented test passed.
+The original `tower-test.exe` then passed all three `markdown_artifact_link` tests under Xvfb.
+
 Wren passed six testhost, 34 host, 24 profile and 18 HTTP cache tests.
 Wine lacked `SensApi.dll`. Only a diagnostic build with `/delayload:SensApi.dll` ran Wren's `--version` and eight selected browser tests successfully.
 The full browser run stopped at Wine's unimplemented `SystemTimeToTzSpecificLocalTimeEx`.
-The headless environment lacked a D3D12 device for graphical scenarios.
+The initial headless configuration lacked a D3D12 device for graphical scenarios.
 These runs do not establish native Windows behavior and do not increase the Linux test totals.
 
 ### Third-cycle measurement on workhorse
