@@ -611,3 +611,31 @@ Reject the short literal experiment. Two overlapping word comparisons cost 1.15%
 Canceling a common base in two slice offsets removed the length check but did not reduce cycles.
 On Mandelbrot, 28% fewer instructions gave only a 0.14% cycle reduction. Keep the existing code.
 A separate prefilter for both recursion passes did not reduce self-compilation instructions.
+
+## Throughput on 250,580 compiler lines
+
+Compare the release compilers from `bec7caf3` and `476ce103` on identical sources.
+Use `build src/driver --cache never` for the compiler and `build build/corpus.fm --emit obj --cache never`
+for the single file of 1,000,000 lines. Select the optimization mode of the output, not of the compiler.
+Pin single-thread runs to CPU 4. Alternate compiler order. Compare every output with its compiler's single-thread reference.
+For the 16-thread driver runs, discard 60 warm-up pairs before the 80 measured pairs.
+The other rows use seven pairs each. Time columns give independent medians in milliseconds.
+
+| Input | Mode | Threads | Pairs | Reference | Candidate | Lines/s | Candidate wins | At least 1M lines/s |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| driver | debug | 1 | 7 | 665.30 | 668.60 | 374,783 | 0 | 0 |
+| driver | debug | 16 | 80 | 184.80 | 185.25 | 1,352,659 | 39 | 80 |
+| driver | release | 1 | 7 | 1222.90 | 1209.60 | 207,159 | 3 | 0 |
+| driver | release | 16 | 80 | 241.90 | 241.75 | 1,036,525 | 37 | 68 |
+| corpus | debug | 1 | 7 | 966.30 | 971.80 | 1,029,018 | 2 | 7 |
+| corpus | debug | 16 | 7 | 295.00 | 298.20 | 3,353,454 | 2 | 7 |
+| corpus | release | 1 | 7 | 1078.70 | 1101.30 | 908,018 | 3 | 0 |
+| corpus | release | 16 | 7 | 309.20 | 312.30 | 3,202,049 | 2 | 7 |
+
+The last 24 driver samples at 16 threads had medians of 185.50 ms in debug and 241.80 ms in release.
+The paired median release difference was 0.40 ms slower than the reference. The data do not establish a compilation speedup.
+The median met the release target. Twelve runs missed it. The earlier series under concurrent load at `4ead986d`
+gave 280.55 ms against 276.05 ms for the reference. Do not compare these separate series as a compiler improvement.
+
+The zero-C seed needs the score array bound at module scope. Moving the constants in `c8501373`
+added two source lines and reproduced the measured release compiler byte for byte.
