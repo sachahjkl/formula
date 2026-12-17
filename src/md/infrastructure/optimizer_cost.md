@@ -1246,3 +1246,209 @@ Fuzz seeds 129700 through 131699 exposed one failure, seed 131549.
 The checker accepted an invalid constant slice and passed an untyped call to lowering.
 Both f96d2fb0 and 61d0d2d8 failed at one and 16 threads.
 At cb7a8465 the original and reduced inputs report E7082 in both modes at both thread counts.
+
+## Integrated optimizer at c77d8163
+
+Use the release compiler with SHA-256 `bbf01c5ed7c798a8416cc0d766fcfb152894e4ed139e9099924ea65a3eadee7c`.
+The 32 benchmark sources match 749b764b. Twenty executables differ from f96d2fb0.
+Nine differ from 61d0d2d8. Across all 32 programs, the sum of text symbol sizes
+increased from 280,242 to 287,216 bytes since 61d0d2d8.
+
+| Program | 61d0d2d8 bytes | c77d8163 bytes |
+|---|---:|---:|
+| bitfield_packet | 5938 | 5929 |
+| chacha20 | 6689 | 6608 |
+| interp | 6685 | 8005 |
+| nbody | 8208 | 11072 |
+| regpressure | 8894 | 8540 |
+| sha256 | 8483 | 8447 |
+| slice_simd_saxpy | 10705 | 12438 |
+| sroa_alias | 6873 | 8105 |
+| words | 7024 | 7329 |
+
+Each row below compares the changed executable with the previous version on CPU 15.
+Use baseline amd64, alternate execution order and move the stack in 16-byte steps with ASLR off.
+The column for cycles gives the median of paired ratios. Check byte identity after integration
+before carrying a result over from an isolated branch.
+
+| Change | Program | Pairs | Cycles | Instructions | Cycle wins |
+|---|---|---:|---:|---:|---:|
+| Periodic grouping | sroa_alias | 15 | −11.53% | −13.36% | 14 |
+| Bounded vector count and integer coloring | words | 15 | −16.61% | −8.92% | 15 |
+| Register hint | bitfield_packet | 23 | −0.74% | −2.61% | 17 |
+| Loop rotation | regpressure | 13 | −4.47% | −22.39% | 13 |
+| Loop rotation | sha256 | 13 | −0.49% | −0.28% | 12 |
+| Specialization and loop trace | nbody | 13 | −6.01% | −21.92% | 13 |
+| Specialization and loop trace | slice_simd_saxpy | 13 | +0.09% | −0.11% | 5 |
+| Packed recurrences | chacha20 | 13 | −6.68% | −44.87% | 13 |
+| Dispatch copies | interp | 15 | −10.15% | −5.99% | 15 |
+
+The recurrence pass saves far more instructions than cycles. SSE2 needs two shifts and
+a bitwise OR per packed rotation. It also needs lane permutations between groups.
+The 13 pairs used 29.04% fewer instructions than Clang 18 at -O2 but 3.51% more cycles.
+For `slice_simd_saxpy`, the larger function showed no measurable benefit.
+
+### Failed throughput experiments
+
+Under concurrent load, 80 pairs after 60 warm-up pairs gave 288.65 ms for f96d2fb0
+and 283.95 ms for cb7a8465 on the same 251,218 lines. The candidate won 39 pairs.
+Its paired median was 0.10 ms slower. Its last 24 builds took 277.55 ms at the median.
+None met the million-line floor. Keep this series separate from the final measurement.
+
+A pass 4 cache reused 1,601 syntax copies for 824 KB. The first and second waves
+still deferred 429 and 378 procedures for polymorphic calls. The serial join replayed
+624 bodies and built 1,373 instances. Eight no-cache pairs at 16 threads reduced
+instructions by 0.19% but raised the median from 242.05 to 245.20 ms on eabe52b1.
+Preparing syntax on workers cannot eliminate serial type binding and instance checking.
+
+The source loader saved 6.1 ms with two threads but only 0.8 and 0 ms in two series
+with 16 threads. Batch merging of worker patches saved 1.2 ms between the worker join
+and the end of image generation with two threads. Neither result closes the throughput gap.
+
+### Four Clang references
+
+Use the protocol for f96d2fb0 on CPU 15. All 1,600 executions matched the reference outputs.
+The SHA-256 of `gstage13-cycles.txt` is `d6eb02b012a75f565fa49dd6a3ed4441c6b67e5990aca98f5c5d63f2fb276559`.
+
+| Program | 18 -O2 | 18 -O3 | 21 -O2 | 21 -O3 |
+|---|---:|---:|---:|---:|
+| aosoa_particles | 1.01583 | 0.64712 | 1.00512 | 0.65015 |
+| bfs | 0.96879 | 0.96212 | 0.97036 | 0.96190 |
+| bigint_mul | 0.92652 | 0.92680 | 0.92498 | 0.92494 |
+| bitfield_packet | 1.05539 | 1.05571 | 1.05585 | 1.05743 |
+| bitpack | 0.98067 | 0.98433 | 0.99604 | 0.99769 |
+| cfg_dfa | 0.99319 | 0.99204 | 0.98441 | 0.98429 |
+| chacha20 | 1.03179 | 1.03459 | 1.03756 | 1.03457 |
+| ecs_soa | 1.08476 | 1.08631 | 1.08435 | 1.08494 |
+| expr_vm | 0.90305 | 0.90470 | 0.93550 | 0.93571 |
+| fannkuch | 0.94979 | 0.94966 | 0.97186 | 0.96985 |
+| graph_dijkstra | 0.90339 | 0.90085 | 0.90954 | 0.91373 |
+| hash | 1.02920 | 1.04791 | 1.03492 | 1.04172 |
+| interp | 0.92960 | 0.92962 | 0.92846 | 0.92865 |
+| json_scan | 0.94593 | 0.93494 | 0.94209 | 0.93095 |
+| knucleotide | 1.00732 | 1.00776 | 1.07280 | 1.06971 |
+| lz | 1.08761 | 1.08968 | 1.08459 | 1.08790 |
+| mandelbrot | 1.01239 | 1.01761 | 1.01946 | 1.02021 |
+| matmul | 0.98642 | 0.98641 | 0.98689 | 0.98608 |
+| nbody | 0.94051 | 0.93899 | 0.94132 | 1.33874 |
+| nqueens | 0.89046 | 0.88992 | 0.86418 | 0.86285 |
+| ray_bvh | 1.04911 | 1.05125 | 1.04108 | 1.03927 |
+| regpressure | 1.01176 | 1.01174 | 1.00036 | 0.99966 |
+| rel_tree_walk | 0.70448 | 0.70065 | 0.70630 | 0.70065 |
+| sha256 | 1.09678 | 1.05259 | 1.14782 | 1.11653 |
+| simd_scan | 0.34038 | 0.34000 | 0.33995 | 0.33923 |
+| slice_simd_saxpy | 0.99797 | 0.99795 | 0.99809 | 0.99944 |
+| sort | 1.02308 | 1.02620 | 1.02326 | 1.02758 |
+| spectral | 1.01090 | 1.01207 | 1.01167 | 1.01219 |
+| sroa_alias | 0.96100 | 0.96148 | 0.95844 | 0.96114 |
+| threaded_vm | 0.88325 | 0.88430 | 0.88393 | 0.88402 |
+| trees | 0.68197 | 0.69169 | 0.65482 | 0.68785 |
+| words | 0.89075 | 0.89220 | 0.89002 | 0.89176 |
+| Geometric mean | 0.93061 | 0.91721 | 0.93326 | 0.93106 |
+| Wins | 19 | 20 | 19 | 20 |
+| Trimmed geometric mean | 0.98323 | 0.97002 | 0.98766 | 0.98631 |
+| Over 5% behind | 4 | 5 | 5 | 6 |
+
+Against Clang 18 at -O2, the ten individual stack positions gave geometric means
+from 0.92065 to 0.94460 and 18 to 22 wins. Removing each position's best three
+gave means from 0.97166 to 0.99903. No position reached 0.90 or 24 wins.
+
+Replacing the four losses above 5% with ties gives 0.92159. Replacing all losses
+with ties gives 0.91618. If only those four programs improve, their cycle counts
+must fall by 23.48% in geometric mean to reach 0.90. Even four wins leave one win missing.
+
+| Program | Formula M cycles | Clang M cycles | Instruction ratio | Cycle wins out of 10 |
+|---|---:|---:|---:|---:|
+| bitfield_packet | 114.21 | 108.25 | 0.99736 | 0 |
+| ecs_soa | 247.66 | 228.91 | 1.25680 | 0 |
+| lz | 747.03 | 688.68 | 1.37227 | 0 |
+| sha256 | 1163.23 | 1060.27 | 1.06060 | 1 |
+
+The following observations come from the measured binaries. They identify work to remove,
+but do not assign a cycle cost to individual instructions.
+
+- In `bitfield_packet`, the processing loop reloads and stores the accumulator on the stack.
+  The low field is extracted again after the insertion chain. Reading it earlier extended live ranges
+  and spilled the loop counter. The register hint removed three copies but did not remove the dependency.
+- In `ecs_soa`, Formula reloads a column base from the frame and materializes floating constants inside the loop.
+  An indirect neighbor can refer to an earlier write. Disjoint column ranges alone cannot justify reordering iterations.
+- In `lz`, the prefix comparison takes 11 instructions per matching byte at 0x4014e9.
+  Clang takes six at 0x1480. Formula forms two addresses with separate additions.
+  The scalar exit at the first mismatch does not prove a full vector is readable.
+- In `sha256`, the round has 52 instructions at 0x401410 versus 48 at 0x1480 in Clang.
+  Formula rebuilds a table base and moves eight state values before the back edge.
+  Folding word loads into additions saved instructions but increased cycles by 3.85% in the isolated trial.
+
+### No-cache throughput
+
+Compare f96d2fb0 and c77d8163 on the same 252,770 driver lines. Build the million-line
+single file with `--emit obj`. Alternate the order. Pin single-thread builds to CPU 4.
+For 16-thread driver builds, discard 60 warm-up pairs before measuring 80 pairs.
+Compare every output byte with the corresponding single-thread reference.
+The candidate reproduced its own release binary.
+The SHA-256 of `driver-formula-release-16.jsonl` is `43b5ff75efc7b29d54f5439caff9f1adc329391a4a814ae00f480eba0541c749`.
+
+| Input | Mode | Threads | Pairs | f96d2fb0 ms | c77d8163 ms | Lines/s | Wins |
+|---|---|---:|---:|---:|---:|---:|---:|
+| driver | debug | 1 | 7 | 717.80 | 717.20 | 352,440 | 5 |
+| driver | debug | 16 | 80 | 195.60 | 193.00 | 1,309,689 | 59 |
+| driver | release | 1 | 7 | 1246.90 | 1240.70 | 203,732 | 5 |
+| driver | release | 16 | 80 | 262.30 | 260.40 | 970,699 | 58 |
+| corpus | debug | 1 | 7 | 970.90 | 965.50 | 1,035,733 | 6 |
+| corpus | debug | 16 | 7 | 297.00 | 296.40 | 3,373,819 | 4 |
+| corpus | release | 1 | 7 | 1095.90 | 1077.70 | 927,902 | 6 |
+| corpus | release | 16 | 7 | 311.20 | 314.90 | 3,175,611 | 2 |
+
+The paired median difference for 16-thread release builds was −1.75 ms.
+The last 24 builds took 260.85 ms at the median. The best build took 248.90 ms.
+At 1.2 million lines/s, the budget is 210.64 ms. The median must fall by 49.76 ms (19.11%).
+Only 24 of 80 builds met the 252.77 ms floor. The 76th fastest took 273.30 ms.
+To reach 95%, that build time must fall by 20.53 ms.
+
+Median phase times were 17.9 ms to load, 91.2 ms to check and 150.4 ms to generate code.
+These independent medians do not sum to the median build time. Even removing all loading
+cannot close the gap. If only generation changes, it must lose about a third of its time.
+
+Nine separate traces of `measure` put 59.61 ms in procedure checking and 15.81 ms in declarations.
+Generation took 137.25 ms at the median. It spent 7.80 ms before the first procedure,
+110.82 ms in the worker interval and 18.96 ms after the last procedure.
+The sum of procedure durations divided by the worker interval was 15.89 on 16 threads.
+Perfectly balancing those 6,959 procedures at the same total cost saves less than 1 ms.
+Reducing work per procedure and moving serial checks off the critical path are separate requirements.
+
+### Cost of the compiler stages
+
+Build the driver from 2b2fda1a with each compiler, one thread on CPU 6, release, cache disabled.
+Rotate order and reverse direction over 11 rounds. The last two rows use a separate series
+with 2d5de8d5 as the common reference. Report median counters and output file sizes.
+The last column compares paired cycles with the preceding stage within each series.
+Some rows group changes. Small differences include scheduling and frequency variation.
+
+| Through revision | M instructions | M cycles | Output bytes | Median ms | Paired cycle change |
+|---|---:|---:|---:|---:|---:|
+| f96d2fb0 | 10788.64 | 6005.53 | 9442208 | 1292.2 | Reference |
+| c5943db3 | 10804.48 | 5964.41 | 9438112 | 1279.9 | -0.094% |
+| 04462dda | 10821.33 | 5972.20 | 9438112 | 1258.8 | 0.177% |
+| 5125bffd | 10866.65 | 6016.06 | 9417632 | 1281.6 | 0.884% |
+| 031f9ab8 | 10654.09 | 5976.47 | 9417632 | 1252.0 | -0.670% |
+| 61d0d2d8 | 10639.81 | 6010.14 | 9417632 | 1300.0 | 0.727% |
+| cb7a8465 | 10640.05 | 5951.14 | 9417632 | 1234.4 | -0.321% |
+| fecabfe1 | 10645.90 | 5969.11 | 9417632 | 1254.2 | 0.319% |
+| 0f21d806 | 10676.79 | 5973.74 | 9413536 | 1255.3 | 0.006% |
+| 59e6ab14 | 10676.79 | 5989.39 | 9413536 | 1269.9 | 0.300% |
+| 2d5de8d5 | 10684.02 | 5968.83 | 9413536 | 1281.0 | -0.104% |
+| 3869a613 | 10688.24 | 5976.08 | 9413536 | 1250.8 | 0.131% |
+| c77d8163 | 10691.42 | 5971.41 | 9413536 | 1237.5 | 0.110% |
+
+### Seed 133509
+
+All 43 Linux steps passed at c77d8163. The next 2,000 seeds, starting at 131700,
+found one wrong result on baseline amd64, v3 and v4. This blocks integration.
+Both the original and the reduced case first fail between 57067b02 and 3ee1937b.
+The original gives `f6f267e9bbdcf8c8` in debug and at compile time but `c9ab6ffebe61e389` in release.
+The published 749b764b gives the first result in all three modes.
+
+For the reduced case, truncate 1858323565 to 19 signed bits and 0x1905CDD4E064F320 to 14 unsigned bits.
+Starting at 0xCBF29CE484222325, mix 246893, 13088, six zeros, 1727553890, three zeros, 1727553890 and two zeros.
+For each value, XOR, multiply by 0x100000001B3 modulo 2^64 and XOR with the product shifted right by 29.
+Independent integer evaluation gives `5cb14f487092d381`. The faulty release gives `ac816ca037de0d29`.
