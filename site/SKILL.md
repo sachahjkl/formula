@@ -75,7 +75,7 @@ Subcommands:
 | `formula build <root> [-o <path>] [--target ...]` | Compile an executable or Modus `.module`, or run a `build.fm` build program with top-level `#run`. |
 | `formula test <file\|dir> [--mode both\|debug\|release] [--write-ir]` | Run one `.fm` test file or every `.fm` test file in a directory, in debug and in release (`--mode` picks one): `@(test)` procedures, `// expected-error:` annotations, `// ir:` patterns (`--write-ir` writes the current IR into them). |
 | `formula docs <target> [--private]` | Emit JSON API documentation for a module directory or `base:` package. |
-| `formula ir <file> [proc]` | Print SSA IR per procedure (debug or `--release`). |
+| `formula ir <file> [proc]` | Print SSA IR per procedure. Use `--release --cost` for local operand paths, live values and loop dependencies instead. |
 | `formula measure <file> [--trace <file.json>]` | Print compile time per compiler phase; `--trace` writes a Perfetto trace of the phases and of each procedure. |
 | `formula fmt <path...> [--check] [-w]` | Format source files. |
 | `formula find <words...> [--scope std\|project\|all]` | Search names, signatures and comments. |

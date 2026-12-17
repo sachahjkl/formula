@@ -12,6 +12,22 @@ Reusing a dead rotation input removed 4.06% of ChaCha20 instructions.
 Median cycles rose by 0.83% and 0.53% across 13 stack positions. Neither change survived.
 Sharing a JSON delimiter mask caused a spill. See the [measurements](speed_budget.md#rejected-instruction-selection-at-7e79a805).
 
+## First observation
+
+Read the final release SSA before register allocation. Use the same lowering and optimization as the dump.
+Count explicit operations and follow the longest local operand path. Parameters, phis and external values are inputs.
+Trace a natural back edge from its phi argument to the same header phi. Stop at other header phis.
+This tests structural dependence only. It cannot prove that a path executes or that two addresses are independent.
+
+Propagate each use backwards to its definition. A phi uses each argument on its own incoming edge.
+Use the allocator's home predicate and register classes. Count the union at exits and scan instruction boundaries backwards.
+Compare two adjacent, independent, nontrapping integer operations in either order. The outer live sets are identical.
+Only the middle set changes. Prefer the smaller local peak, with a tie in favor of the original order.
+This avoids a target timing assumption. Never apply the exchange. Decline a comparison without a legal pair.
+Bound the input tables and charge graph visits to a shared budget. Discard incomplete results.
+Assembly and expansion declarations lack standalone SSA. Report that boundary and continue with the other procedures.
+An actual lowering failure still fails the command. Do not mask it as a missing cost estimate.
+
 ## Five connected analyses
 
 1. **Transformation cost.** Compare the existing form and a legal alternative on the same region.

@@ -49,6 +49,20 @@ Put flags after the command name. Run `formula <command> --help` for the full li
 - `--define NAME=value` (or `-D NAME=value`): defines a `#config(NAME, default)` constant.
 - `-o <path>` (or `--out <path>`): sets the output file or build output directory.
 
+## Inspect SSA costs
+
+Run `formula ir tests/arithmetic.fm divide --release --cost` to replace the dump with a report before register allocation.
+Omit the procedure to inspect all procedures. Add `--root-only` to restrict the report to the root module.
+
+- `work` counts static computation, memory, call and check operations in each reachable block. It excludes inputs, storage declarations, lifetime markers and control transfers.
+- `depth` counts operations on the longest explicit operand path inside the block. The path starts at the consumer. Parameters and phi results are inputs.
+- `peak` gives separate maxima of live integer and floating-point/vector values at instruction boundaries. The exit set includes phi inputs on outgoing edges.
+- A recurrence links a back-edge input to its own header phi through explicit operands. A missing link does not prove independence.
+
+The report compares the local integer peak for two orders of independent adjacent operations.
+It keeps the original order on a tie. If no pair qualifies or analysis reaches a limit, the report gives the reason.
+The comparison never changes the program. These counts do not predict execution time or spills.
+
 ## Format source files
 
 Preview with `formula fmt src`. Write the result with `formula fmt -w src`.
