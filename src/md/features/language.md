@@ -10,6 +10,28 @@ formula is a low-level, data-oriented language for code that must be fast and mu
 - **One pass of the compiler reads each line once.** The grammar needs no symbol table to parse, and a declaration can come after its use.
 - **No hidden cost.** The compiler inserts no allocation, no exception path, no hidden copy of a large value and no call that the source does not show, except the checks of "Semantics" below.
 
+## Expression checking costs
+
+The Build View can replay checking in a fresh workspace on its worker. Reuse
+the build settings and skip output generation. Keep the replay separate from
+the original build timeline: the sources can have changed, and clock reads
+change the cost. Compile the expression hooks only with `GUI=true`. The
+inspector reads the expression clock only in a replay. Run
+`formula test tests/checker_typing_profile.fm --define GUI=true` to test recorded
+counts and exclusive costs with a deterministic clock.
+
+Count visits to the expression checker by syntax family. A repeated check,
+including an aborted parallel attempt, is another visit. A call can resolve
+its target without a separate identifier or selector visit. Put this work in
+Calls. The table covers expression checking, not the entire Check phase.
+
+Attribute elapsed time to the innermost active family on each worker. Charge
+the parts of an iterative expression level to that same level, without a
+second visit when the level resumes. Sum the workers after they join. This is
+elapsed worker time, which can include pauses and can exceed wall time. Report
+it as an instrumented cost with rounded units, without estimates for the
+unmeasured parts of checking.
+
 ## The shape
 
 A reader of Odin reads formula with no new rule for the common code:

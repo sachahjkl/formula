@@ -1,0 +1,218 @@
+#module build_report
+
+#import "formula:backend/amd64"
+#import "formula:checker"
+#import "formula:codegen"
+#import "formula:commands"
+#import "formula:ir"
+#import "std:collections"
+#import "std:format"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:sort"
+#import "std:strings"
+
+EMBEDDED_PATH_LIMIT :: 1024
+EMBEDDED_PREVIEW :: 64
+EMBEDDED_FILES :: 16_384
+EMBEDDED_BYTES :: 64 << 20
+EMBEDDED_LIBRARY :: ".formula-build-std"
+
+Embedded_Request :: struct {
+	root, entry: [EMBEDDED_PATH_LIMIT]u8,
+	root_length, entry_length: int,
+}
+
+Embedded_Output :: struct {
+	name:       string,
+	size:       int,
+	executable: bool,
+	preview:    [EMBEDDED_PREVIEW]u8,
+}
+
+Embedded_Procedure :: struct {
+	name, file, workspace, system: string,
+	workspace_number, line, column, start, size: int,
+	preview: [EMBEDDED_PREVIEW]u8,
+}
+
+Embedded_Report :: struct {
+	root, entry, library, failure: string,
+	ok: bool,
+	file_count, byte_count, workspace_count: int,
+	output_bytes: i64,
+	outputs:      []Embedded_Output,
+	procedures:   []Embedded_Procedure,
+	diagnostics:  []string,
+}
+
+Embedded_Inputs :: struct {
+	files: collections.Array(checker.Source_Override),
+	bytes: int,
+}
+
+embedded_stage :: proc(inputs: ^Embedded_Inputs, folder, virtual: string, depth: int) -> string {
+	if depth > 64 do return format.to_string("Input folders are nested too deeply: {}", folder)
+	entries, failure := os.read_directory(folder)
+	if failure != .None do return format.to_string("Cannot read {} ({}).", folder, failure)
+
+	for entry in entries {
+		if entry.name == ".git" || (virtual == "" && entry.name == "build") do continue
+		if virtual == "" && entry.name == EMBEDDED_LIBRARY do return format.to_string("Reserved input folder: {}.", entry.fullpath)
+		if entry.type != .Regular && entry.type != .Directory do continue
+		logical := path.join(virtual, entry.name)
+		if logical == "" do return "Cannot allocate an input path."
+		if entry.type == .Directory {
+			problem := embedded_stage(inputs, entry.fullpath, logical, depth + 1)
+			if problem != "" do return problem
+			continue
+		}
+		if inputs.files.count >= EMBEDDED_FILES || entry.size > i64(EMBEDDED_BYTES - inputs.bytes) {
+			return "Input table exceeds 16,384 files or 64 MiB."
+		}
+		bytes, read_error := os.read_entire_file(entry.fullpath)
+		if read_error != .None do return format.to_string("Cannot read {} ({}).", entry.fullpath, read_error)
+		if len(bytes) > EMBEDDED_BYTES - inputs.bytes do return "Input table exceeds 64 MiB."
+		if collections.append(&inputs.files, checker.Source_Override { path = logical, source = transmute(string) bytes }) != .None {
+			return "Cannot grow the input table."
+		}
+		inputs.bytes += len(bytes)
+	}
+
+	return ""
+}
+
+Embedded_Capture :: struct {
+	outputs: collections.Array(Embedded_Output),
+	bytes:   i64,
+}
+
+embedded_capture_output :: proc(data: rawptr, name: string, bytes: []u8, executable: bool) -> bool {
+	result         := (^Embedded_Capture)(data)
+	owned, failure := strings.clone(name, result.outputs.allocator)
+	if failure != .None do return false
+	row := Embedded_Output {name = owned, size = len(bytes), .executable}
+	copy(row.preview[:], bytes[:min(len(bytes), EMBEDDED_PREVIEW)])
+	if collections.append(&result.outputs, row) != .None do return false
+	result.bytes += i64(len(bytes))
+	return true
+}
+
+embedded_procedures :: proc(report: ^Embedded_Report, program: ^checker.Program) -> bool {
+	rows := collections.array_make(Embedded_Procedure, 0)
+	report.workspace_count = int(program.workspace_count)
+
+	for index in 0..<report.workspace_count {
+		workspace := &program.workspaces[index]
+		if workspace.sub == nil || !workspace.has_output do continue
+		output := &workspace.output
+		workspace_path, path_error := strings.clone(workspace.root_path)
+		system, system_error       := strings.clone(workspace.sub.target_os)
+		if path_error != .None || system_error != .None do return false
+
+		for name, procedure in workspace.procedure_names {
+			symbol      := &workspace.sub.symbols[output.proc_syms[procedure]]
+			start, size := int(symbol.code_offset), int(symbol.code_size)
+			if start < 0 || size <= 0 || start > int(output.code_size) - size || start > len(output.image) - size do continue
+			owned_name, name_error := strings.clone(name)
+			if name_error != .None do return false
+			row := Embedded_Procedure {
+				name = owned_name, workspace = workspace_path, .system,
+				workspace_number = index + 1, .start, .size,
+			}
+			if u32(symbol.file_index) < workspace.sub.file_count {
+				file, file_error := strings.clone(workspace.sub.files[symbol.file_index].path)
+				if file_error != .None do return false
+				row.file  = file
+				location := checker.file_location_of(workspace.sub, symbol.file_index, symbol.span_start)
+				row.line, row.column = location.line, location.column
+			}
+			copy(row.preview[:], output.image[start:start + min(size, EMBEDDED_PREVIEW)])
+			if collections.append(&rows, row) != .None do return false
+		}
+	}
+
+	report.procedures = collections.to_slice(&rows)
+	return true
+}
+
+compile_embedded :: proc(request: ^Embedded_Request, allocator: Allocator) -> Embedded_Report {
+	report: Embedded_Report
+	push_context (allocator = allocator) {
+		report.root  = strings.clone(string(request.root[:request.root_length])) or { report.failure = "Cannot copy the project path."; return report }
+		report.entry = strings.clone(string(request.entry[:request.entry_length])) or { report.failure = "Cannot copy the entry path."; return report }
+		if report.root == "" || !strings.has_suffix(report.entry, ".fm") || path.is_absolute(report.entry) {
+			report.failure = "Enter a project folder and a relative .fm build program."
+			return report
+		}
+
+		staging := os.arena_reserve(128 << 20) or { report.failure = "Cannot reserve input storage."; return report }
+		defer os.arena_release(staging)
+		report.library = strings.clone(commands.resolve_formula_library_path(&staging)) or { report.failure = "Cannot copy the library path."; return report }
+		if report.library == "" { report.failure = "Cannot locate the Formula library."; return report }
+		table: checker.Source_Table
+		push_context (allocator = memory.arena_allocator(&staging)) {
+			inputs  := Embedded_Inputs {files = collections.array_make(checker.Source_Override, 0)}
+			problem := embedded_stage(&inputs, report.root, "", 0)
+			if problem == "" do problem = embedded_stage(&inputs, report.library, EMBEDDED_LIBRARY, 0)
+			if problem != "" {
+				report.failure = strings.clone(problem, allocator) or { return report }
+				return report
+			}
+			files := collections.to_slice(&inputs.files)
+			less :: proc(left, right: checker.Source_Override) -> bool { return strings.compare(left.path, right.path) < 0 }
+			sort.intro_sort(files, less)
+			table.files = files
+			report.file_count, report.byte_count = len(files), inputs.bytes
+		}
+
+		arena := os.arena_reserve(checker.WS_ARENA_SIZE) or { report.failure = "Cannot reserve compiler storage."; return report }
+		defer os.arena_release(arena)
+		compiler_allocator := memory.arena_allocator(&arena)
+		push_context (allocator = compiler_allocator, temp_allocator = compiler_allocator) {
+			program := checker.program_create(&arena) or { report.failure = "Cannot initialize the compiler."; return report }
+			defer checker.program_destroy(&program)
+			entry := checker.path_normalize(&arena, report.entry)
+			index := checker.source_lower_bound(table.files, entry)
+			if strings.has_prefix(entry, "../") || strings.has_prefix(entry, EMBEDDED_LIBRARY + "/") ||
+			index == len(table.files) || table.files[index].path != entry {
+				report.failure = "The build program is absent from the project input table."
+				return report
+			}
+			if !checker.source_table_bind(&program, &table) {
+				report.failure = "The input table contains invalid or duplicate paths."
+				return report
+			}
+
+			previous_run, previous_modify := checker.run_on_ir, checker.run_modify_on_ir
+			defer checker.run_on_ir, checker.run_modify_on_ir = previous_run, previous_modify
+			checker.run_on_ir, checker.run_modify_on_ir = ir.interpret_run, ir.interpret_run_modify
+			machine        := amd64.machine_make(.X86_64)
+			program.machine = &machine
+			program.workspace_emit_hook = codegen.compile_workspace_image
+			program.target_os     = "Windows" if BUILD_WINDOWS else "Linux"
+			program.thread_count  = 1
+			program.demand_driven = true
+			program.scratch_limit = 256 << 20
+			checker.program_add_collection(&program, "std", EMBEDDED_LIBRARY)
+
+			capture := Embedded_Capture {outputs = collections.array_make(Embedded_Output, 0, allocator)}
+			program.output_data, program.output_write = rawptr(&capture), embedded_capture_output
+			report.ok = checker.load_program(&program, entry) && checker.check_program(&program)
+			report.outputs, report.output_bytes = collections.to_slice(&capture.outputs), capture.bytes
+			push_context (allocator = allocator) {
+				if !embedded_procedures(&report, &program) {
+					report.ok, report.failure = false, "Cannot copy procedure details."
+				}
+				text, text_error     := strings.clone(checker.program_error_text(&program, false))
+				report.diagnostics, _ = strings.split_lines(text)
+				if text_error != .None || (text != "" && len(report.diagnostics) == 0) {
+					report.ok, report.failure = false, "Cannot copy compiler diagnostics."
+				}
+			}
+			if !report.ok && len(report.diagnostics) == 0 && report.failure == "" do report.failure = "The compiler stopped without a diagnostic."
+		}
+	}
+	return report
+}

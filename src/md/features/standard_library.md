@@ -10,6 +10,18 @@ files perform the system calls; shared code owns common results and cleanup.
 The compiler also uses these primitives. Verify the cold seed before relying on a
 new import or builtin.
 
+Binary names come in two forms. A string table requires a terminating NUL inside the
+supplied slice. A fixed-width name can occupy the whole field without a terminator.
+Keep the bounded lookup in `std:bytes` and trim padding only for fixed-width fields.
+
+`std:os/process_batch` keeps each result in the job that supplied the command.
+Workers claim jobs as they finish, and open log files only for active jobs.
+The caller sets the command order and interprets each exit code. Launch and
+I/O errors stay separate from child exit codes.
+
+`std:crypto/sha256.hash_reader` reads fixed-size blocks through `std:io`.
+The caller owns the stream. A read error must not produce a digest of a prefix.
+
 On Linux, the page allocator maps and unmaps memory through direct kernel calls.
 It can run under a nonblocking scope without dispatching through mutable module slots.
 

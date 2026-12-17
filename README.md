@@ -115,7 +115,7 @@ Run `formula vendor check` to verify the local copies against `lexicon.lex` and 
 
 <!-- formulatool readme -->
 
-The [standard library](https://formula.modus.systems/ref/) contains **154 modules**.
+The [standard library](https://formula.modus.systems/ref/) contains **157 modules**.
 
 On 2026-12-16, Formula 0.21.0 (`2a5cff8`) used **1.050×** the user CPU cycles of C across **32 programs**.
 This is the geometric mean of the per-program ratios, using the best of 5 runs on Intel(R) Xeon(R) E-2388G CPU @ 3.20GHz with clang version 18.1.8.
@@ -137,6 +137,21 @@ The tool generates the sources before timing starts. Add `--scaling` to `--many-
 
 ## Building from Source
 
+To inspect a project, add `--gui` to its build command. The first invocation builds the native viewer.
+Use `--cache never` to see all phases even when the output is already cached.
+
+```sh
+formula build src --gui
+formula build src --gui --release
+formula build src --gui --target windows
+formula build src --gui-capture overview.png
+```
+
+The viewer starts the build immediately. Press **Ctrl+R** to repeat the same command.
+Use `std:devenv/build_view.run` to open a build from a native program.
+For a report without a window, call `std:devenv/build_report.compile`. Release the report with `build_report.destroy`.
+Both modules require the matching `formula:` sources. For expression timing, compile the viewer with `--define GUI=true`.
+
 To inspect a self-build, run this command from the repository root with the current compiler:
 
 ```sh
@@ -148,11 +163,11 @@ Press **Ctrl+P** to find a view, procedure, declaration, input, diagnostic or bi
 Right-click a procedure in the ranking or procedure list to choose a destination.
 Use **Alt+Left** and **Alt+Right** to revisit views and procedures within the current build.
 
-- **Build**: Select a baseline in **Compare**. Follow a size change from a module to a procedure in **Treemap**. **History** keeps the last 16 successful builds in this session.
+- **Build**: Select a baseline in **Compare**. Follow a size change from a module to a procedure in **Treemap**. **History** keeps the last 16 successful builds in this session. Use **In memory** to run a pure build program against a closed file table and inspect its outputs.
 - **Inspect**: Open **Binary**. Enter a virtual address (RVA for PE), or prefix a file offset with `+`. Select a section or resource to inspect its bytes.
 - **Explore**: Compare source, IR and assembly. Follow calls, paths from entry points, generic instances and string references. Try a different field order in **Structures** without changing the source. Use **Dependencies** to find importers and shortest paths.
-- **Trace**: Rank procedures by generation time. Zoom into worker activity. Inspect compiler phases, compile-time execution and arena use. The arena samples show usage at each measurement point.
-- **Passes**: Inspect inline decisions, IR changes and register allocation for the selected procedure. A release replay shows a separate optimization run. **Code** shows assembly from the original executable.
+- **Trace**: Rank procedures by generation time. Zoom into worker activity. Inspect compiler phases, compile-time execution and arena use. The arena samples show usage at each measurement point. Select **Typing → Replay check** to measure exclusive worker time by expression family.
+- **Passes**: Inspect inline decisions, IR changes and register allocation for the selected procedure. A release replay shows a separate optimization run. **Code** shows assembly from the original executable. Use **Phi copies** to follow read dependencies, scratch saves and emission order on AMD64.
 
 For analysis without a window, import [`std:devenv/build_profile`](library/devenv/build_profile/).
 For example, pass `result.procedures` from `base:compiler` to `build_profile.procedure_summary` to get size counts and the largest procedures.

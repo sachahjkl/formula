@@ -91,9 +91,15 @@ Left for step 3, and done there: `formula test` printed `N of M test files pass`
 
 ### The output
 
+- **A graphical build uses the same command options and build pipeline.** `--gui` opens the build view.
+  `--gui-capture <png>` selects the view and writes a capture without opening a window.
+  The compiler uses the native analyzer driver cache to link the build view on demand, even without packs.
+  The linked driver parses the original arguments in the caller's working directory and passes the build options and streams to the view.
+  The compiler's normal executable has no dependency on the view.
+
 - **Each scene of [recordings.md](recordings.md) is a requirement.** The bullets below state them; the text of each scene there is the exact form.
 - **`formula --help`** lists the commands in four groups (Build, Test, Inspect, Tools), then only the global flags, each with its default, then the line `Run formula <command> --help for the flags of a command.`
-- **`formula <command> --help`** lists the flags of that command only, in groups (for `build`: Output, Target, Optimization, Modules), each with its default; then an Examples section. The groups come from the `group` of the notes; the examples from a note on the record of the command.
+- **`formula <command> --help`** lists the flags of that command only, in groups (for `build`: Output, Display, Target, Optimization, Modules), each with its default; then an Examples section. The groups come from the `group` of the notes; the examples from a note on the record of the command.
 - **The closest name** answers an unknown command, an unknown flag of a command and an unknown value of a flag: `help: did you mean …?`. An unknown flag adds `note: formula <command> --help lists each flag`; an unknown value adds a note that lists the values.
 - **A name in a message is data, not text between backticks.** A message holds its names, flags and values as marked parts. A terminal shows each part in its style (the accent, the flag style, the number style) with no backticks; plain text writes the same characters with no escape sequence; JSON writes the part between backticks, as Markdown. A test names a message in the form of JSON.
 - **The head of a diagnostic keeps its form** ([diagnostics.md](diagnostics.md)): `path:line:column: error: message`, on one line, which editors and `grep` read. On a terminal, the lines below it get colors, the lines of the source around the place with their numbers and a gutter, a label under the span, and the `help:` and `note:` lines. A warning has the same form with `warning:`.
