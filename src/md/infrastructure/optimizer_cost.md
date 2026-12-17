@@ -2,6 +2,17 @@
 
 ## Decision
 
+When the high result reuses a low input register, consume both low inputs first.
+Use the flag-preserving materializer between ADD and ADC, including for a zero high input.
+If the low sum supplies the high input, read it only after ADD.
+Otherwise the old register contents become the high half when both halves share a sum.
+
+On 13 paired stack positions, this reduced cycles by 15.71% and instructions by 11.02% for
+`bigint_mul`. The multiply procedure shrank from 542 to 531 bytes. All 13 runs beat Clang 18
+at -O2 (median ratio 0.92758). The other 31 executables did not change.
+Five single-thread self-build pairs used 10.58592 versus 10.58585 billion instructions.
+Median cycles were 5.979 versus 6.006 billion. Both outputs occupied 9,350,392 bytes.
+
 A2007 reserves symbol zero as a permanent noncandidate. Map out-of-range encodings to this entry
 before the candidate lookup. The hot scan then branches only on a candidate hit.
 
