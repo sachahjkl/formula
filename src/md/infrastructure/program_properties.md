@@ -219,7 +219,7 @@ Keep each unproved check in its original order, with its source place. No call r
 |---|---:|---:|
 | `library/binary/elf` `parse_header` | 13 | 0 |
 | `library/binary/git_pack` `read` | 15 | 13 |
-| `library/binary/elf` `parse_program_header`, `parse_section_header`, `program_header_bytes`, `section_header_bytes` | 2 each | 2 each |
+| `library/binary/elf` `parse_program_header`, `parse_section_header`, `program_header_bytes`, `section_header_bytes` | 2 each | 1 each |
 
 **Unsigned range guards.** The four remaining ELF paths receive a boolean phi after inlining `elf_range_within`.
 The successful branch selects the only true input. Both comparisons hold on the path to that input.
@@ -233,7 +233,13 @@ The conversions between `int` and `u64` preserve the 64 bits. The proof uses uns
 The first implementation matches the two direct guard edges in `std:archive/sevenz.sevenz_open`.
 In the existing bounded walk, find the size guard and then the earlier offset guard.
 Each edge must enter a single-predecessor block. A strict unsigned guard also implies the corresponding inclusive inequality.
-Match the exact length, offset and size in the subtraction, addition and checks. Do not recover facts from a boolean phi or from signed range guards.
+Match the exact length, offset and size in the subtraction, addition and checks. Reject signed range guards.
+
+After inlining, follow the true edge of a branch on a boolean phi in the same block.
+Require constant inputs and exactly one true input. Use its predecessor, not the join, to find the two guards.
+Walk only single-predecessor edges back to the split. Reject back edges, ambiguous successes and unknown results.
+This keeps the proof local to the selected path. An intervening write or unknown call can force a new load.
+Never equate two loads by address. Only the same SSA operands carry the proof.
 
 The high check still needs `total < U64_MAX` because its exclusive limit is `total + 1`.
 For example, `total = U64_MAX`, `offset = 0` and `size = 0` pass the guards but fail the high check.
@@ -242,13 +248,17 @@ Use the existing nonnegativity proof on the exact length to discharge the high c
 Otherwise retain the high check. Success excludes `end = U64_MAX` because no unsigned exclusive limit exceeds that value.
 In both cases, the next bounds check in the same block can use this proof if it checks the exact offset against `end + 1`.
 Do not carry this fact across blocks or other bounds checks.
+For constant sizes the optimizer can fold the second limit to `offset + (size + 1)`.
+Match this form modulo 64 bits only after proving the range and accounting for the high check.
 
 At `fe90b2c2`, the final allocated release IR of `sevenz_open` contains eight `Bounds` instructions.
 The direct guard proof removes both next-header slice checks, leaving six.
 
 At `10ba0f84`, duplicating both guards in each caller removed the phi but retained two final release slice checks per caller (8 to 8).
 Expressing the helper as a short-circuit conjunction also retained all eight checks. In release, it produced a conjunction of comparisons instead of the phi.
-Keep the shared guard. These source forms give no reduction in slice checks.
+Keep the shared guard. Following its successful return removes the four low checks.
+All four high checks remain because the readers do not exclude a length of `-1`.
+In `tests/slice_bounds_guards.fm`, `helper_range` excludes negative lengths and needs neither check.
 
 **Finite choices against a constant limit.** Phase C sees merge values after inlining and load forwarding.
 For a 64-bit index or slice endpoint, follow both arms of a select and all inputs of a phi.
