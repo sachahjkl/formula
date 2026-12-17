@@ -22,7 +22,11 @@ This tests structural dependence only. It cannot prove that a path executes or t
 Propagate each use backwards to its definition. A phi uses each argument on its own incoming edge.
 Use the allocator's home predicate and register classes. Count the union at exits and scan instruction boundaries backwards.
 Compare two adjacent, independent, nontrapping integer operations in either order. The outer live sets are identical.
-Only the middle set changes. Prefer the smaller local peak, with a tie in favor of the original order.
+Only the middle set changes. Prefer a swap only if it lowers the integer peak of the entire block.
+Count the exit once and each boundary before a non-Nop instruction once. Track the maximum, its multiplicity
+and the next smaller count in one backward scan. Only the pair at a unique maximum can improve the peak.
+Keep that candidate separately from the smallest swapped middle count. The latter gives a representative
+comparison when no exchange wins. Report both block peaks and keep the original order on a tie.
 This avoids a target timing assumption. Never apply the exchange. Decline a comparison without a legal pair.
 Bound the input tables and charge graph visits to a shared budget. Discard incomplete results.
 Assembly and expansion declarations lack standalone SSA. Report that boundary and continue with the other procedures.

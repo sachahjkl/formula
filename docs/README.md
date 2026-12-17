@@ -59,8 +59,9 @@ Omit the procedure to inspect all procedures. Add `--root-only` to restrict the 
 - `peak` gives separate maxima of live integer and floating-point/vector values at instruction boundaries. The exit set includes phi inputs on outgoing edges.
 - A recurrence links a back-edge input to its own header phi through explicit operands. A missing link does not prove independence.
 
-The report compares the local integer peak for two orders of independent adjacent operations.
-It keeps the original order on a tie. If no pair qualifies or analysis reaches a limit, the report gives the reason.
+The report compares the integer peak of the entire block for two orders of independent adjacent operations.
+Only the boundary between the operations changes. If another boundary reaches the same peak, the report keeps the original order.
+If no pair qualifies or analysis reaches a limit, the report gives the reason.
 The comparison never changes the program. These counts do not predict execution time or spills.
 
 ## Format source files
