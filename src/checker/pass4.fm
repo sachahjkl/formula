@@ -427,6 +427,94 @@ check_simd_bytes :: proc(p: ^Program, sid: u32, token: u32, instance: bool) {
 	symbol.simd_bytes = u8(width)
 }
 
+Saved_Nested_Scope :: struct {
+	active_body: ^Body_Checker,
+	poly_count: u32,
+	const_count: u32,
+	poly_bindings: [MAX_POLY_BINDINGS]Poly_Binding,
+	const_names: [MAX_PROGRAM_LOCAL_CONSTS]string,
+	const_values: [MAX_PROGRAM_LOCAL_CONSTS]i64,
+	const_ids: [MAX_PROGRAM_LOCAL_CONSTS]u32,
+}
+
+// The program tables also serve type and constant expressions that have no body checker.
+// Replace the caller's bindings so that even a cached instance depends only on its declaration.
+nested_scope_enter :: proc(p: ^Program, scope: ^Nested_Scope, saved: ^Saved_Nested_Scope) {
+	saved.active_body  = p.active_bc
+	saved.poly_count   = p.poly_binding_count
+	saved.const_count  = p.local_const_count
+	for index in 0..<saved.poly_count do saved.poly_bindings[index] = p.poly_bindings[index]
+	for index in 0..<saved.const_count {
+		saved.const_names[index]  = p.local_const_names[index]
+		saved.const_values[index] = p.local_const_vals[index]
+		saved.const_ids[index]    = p.local_const_comptime_ids[index]
+	}
+	p.active_bc          = nil
+	p.poly_binding_count = 0
+	p.local_const_count  = 0
+	if scope == nil do return
+
+	for binding in scope.poly_bindings {
+		p.poly_bindings[p.poly_binding_count] = binding
+		p.poly_binding_count += 1
+		if binding.is_value && int(p.local_const_count) < len(p.local_const_names) {
+			p.local_const_names[p.local_const_count]        = binding.name
+			p.local_const_vals[p.local_const_count]         = binding.const_val
+			p.local_const_comptime_ids[p.local_const_count] = poly_binding_comptime_id(p, binding)
+			p.local_const_count += 1
+		}
+	}
+	for constant in scope.local_consts {
+		if constant.comptime_id != 0 && constant.comptime_id < p.comptime_value_count && int(p.local_const_count) < len(p.local_const_names) {
+			p.local_const_names[p.local_const_count]        = constant.name
+			p.local_const_vals[p.local_const_count]         = p.comptime_values[constant.comptime_id].int_val
+			p.local_const_comptime_ids[p.local_const_count] = constant.comptime_id
+			p.local_const_count += 1
+		}
+	}
+}
+
+nested_scope_leave :: proc(p: ^Program, saved: ^Saved_Nested_Scope) {
+	for index in 0..<saved.poly_count do p.poly_bindings[index] = saved.poly_bindings[index]
+	for index in 0..<saved.const_count {
+		p.local_const_names[index]        = saved.const_names[index]
+		p.local_const_vals[index]         = saved.const_values[index]
+		p.local_const_comptime_ids[index] = saved.const_ids[index]
+	}
+	p.active_bc          = saved.active_body
+	p.poly_binding_count = saved.poly_count
+	p.local_const_count  = saved.const_count
+}
+
+nested_scope_bind_constants :: proc(bc: ^Body_Checker, scope: ^Nested_Scope) {
+	for constant in scope.local_consts {
+		bc.local_consts[bc.local_const_count] = Local_Const {
+			name        = constant.name,
+			comptime_id = constant.comptime_id,
+			type_id     = constant.type_id,
+			proc_sym    = constant.proc_sym,
+		}
+		bc.local_const_count += 1
+		if builtin_type_name(constant.name) do bc.local_builtin_type_name = true
+	}
+}
+
+// Add statics after parameters, named returns and explicit captures to preserve their local indices.
+nested_scope_bind_statics :: proc(bc: ^Body_Checker, scope: ^Nested_Scope) {
+	p := bc.program
+	parameters := bc.local_consts[len(scope.local_consts):bc.local_const_count]
+	statics: for index := len(scope.static_locals) - 1; index >= 0; index -= 1 {
+		static_local := scope.static_locals[index]
+		for parameter in parameters {
+			if parameter.name == static_local.name do continue statics
+		}
+		if _, exists := body_lookup_local(bc, static_local.name); !exists {
+			local_id := body_add_local(bc, static_local.name, static_local.type_id, false, 0)
+			p.locals[local_id].static_symbol = static_local.static_symbol
+		}
+	}
+}
+
 check_single_proc_body :: proc(p: ^Program, sid: u32) {
 	sym := &p.symbols[sid]
 	// A procedure that left the program (a closure of an earlier check, the literal of a `#modify` block after its run)
@@ -481,62 +569,17 @@ check_single_proc_body :: proc(p: ^Program, sid: u32) {
 	sym.body_checking = true
 	bc: Body_Checker  = ---
 	body_checker_init(&bc, p, sym.file_index, sym.module_index, sid, sym.type_id)
-	saved_poly_count := p.poly_binding_count
-	saved_lc_count   := p.local_const_count
-	saved_poly_bindings: [MAX_POLY_BINDINGS]Poly_Binding = ---
-	saved_lc_names: [MAX_PROGRAM_LOCAL_CONSTS]string     = ---
-	saved_lc_vals: [MAX_PROGRAM_LOCAL_CONSTS]i64         = ---
-	saved_lc_comptime_ids: [MAX_PROGRAM_LOCAL_CONSTS]u32 = ---
-	has_nested := sym.kind_data.procedure.nested_scope != nil
-	if has_nested {
-		saved_poly_bindings   = p.poly_bindings
-		saved_lc_names        = p.local_const_names
-		saved_lc_vals         = p.local_const_vals
-		saved_lc_comptime_ids = p.local_const_comptime_ids
-		ns := sym.kind_data.procedure.nested_scope
-
-		for pb in ns.poly_bindings {
-			if int(p.poly_binding_count) < len(p.poly_bindings) {
-				p.poly_bindings[p.poly_binding_count] = pb
-				p.poly_binding_count += 1
-			}
-			if pb.is_value && int(p.local_const_count) < len(p.local_const_names) {
-				p.local_const_names[p.local_const_count]        = pb.name
-				p.local_const_vals[p.local_const_count]         = pb.const_val
-				p.local_const_comptime_ids[p.local_const_count] = poly_binding_comptime_id(p, pb)
-				p.local_const_count += 1
-			}
-		}
-
-		for lc in ns.local_consts {
-			if int(bc.local_const_count) < len(bc.local_consts) {
-				bc.local_consts[bc.local_const_count] = Local_Const {
-					name        = lc.name,
-					comptime_id = lc.comptime_id,
-					type_id     = lc.type_id,
-					depth       = 0,
-					proc_sym    = lc.proc_sym,
-				}
-				bc.local_const_count += 1
-			}
-			if lc.comptime_id != 0 && lc.comptime_id < p.comptime_value_count && int(p.local_const_count) < len(p.local_const_names) {
-				p.local_const_names[p.local_const_count]        = lc.name
-				p.local_const_vals[p.local_const_count]         = p.comptime_values[lc.comptime_id].int_val
-				p.local_const_comptime_ids[p.local_const_count] = lc.comptime_id
-				p.local_const_count += 1
-			}
-		}
+	saved_const_count := p.local_const_count
+	saved_scope: Saved_Nested_Scope = ---
+	scope := sym.kind_data.procedure.nested_scope
+	if scope != nil {
+		nested_scope_enter(p, scope, &saved_scope)
+		nested_scope_bind_constants(&bc, scope)
 	}
 	defer {
 		p.symbols[sid].body_checking = false
-		if has_nested {
-			p.poly_bindings      = saved_poly_bindings
-			p.poly_binding_count = saved_poly_count
-			p.local_const_names  = saved_lc_names
-			p.local_const_vals   = saved_lc_vals
-			p.local_const_comptime_ids = saved_lc_comptime_ids
-		}
-		p.local_const_count = saved_lc_count
+		if scope != nil do nested_scope_leave(p, &saved_scope)
+		p.local_const_count = saved_const_count
 	}
 	sym.kind_data.procedure.first_local = p.local_count
 	errors_before := p.error_count
@@ -575,16 +618,7 @@ check_single_proc_body :: proc(p: ^Program, sid: u32) {
 			cap.inner_local_id = inner_lid
 		}
 	}
-	// Restore captured `@(static)` locals AFTER parameters and named returns so `sym.kind_data.procedure.first_local + pi`
-	// always addresses parameter `pi` (and parameters/named returns shadow outer static locals of the same name).
-	if sym.kind_data.procedure.nested_scope != nil {
-		for sl in sym.kind_data.procedure.nested_scope.static_locals {
-			if _, exists := body_lookup_local(&bc, sl.name); !exists {
-				slid := body_add_local(&bc, sl.name, sl.type_id, false, 0)
-				p.locals[slid].static_symbol = sl.static_symbol
-			}
-		}
-	}
+	if scope != nil do nested_scope_bind_statics(&bc, scope)
 	flow_storage: Flow_Storage = ---
 	if bc.warnings do flow_begin(&bc, &flow_storage)
 	check_stmt(&bc, n.c)
