@@ -332,7 +332,9 @@ Replay lexical statements in source order. Specialize a concrete body only for s
 
 A single local declaration can name a concrete procedure under an active selection. Its initializer must be a procedure name or a qualified procedure name. The alias denotes the original declaration, so each call uses the selection at that call and passes its explicit state. The same rule applies to calls to the original from its replacement and to calls that need transitive specialization.
 
-The local use scan must prove that every runtime use of this alias is a synchronous call in the same private body. A copy, argument, address, capture, return, write or storage use invalidates the proof. Calls in generated or shared code also invalidate it. If the proof fails, the initializer follows the ordinary rules for procedure values.
+The local use scan accepts direct calls and forwarding to a checked procedure parameter. Follow every forwarding edge, including cycles. A copy, address, capture, return, write, storage use or shared call invalidates the proof. If the proof fails, the argument follows the ordinary rules for procedure values.
+
+Key each wrapper instance by its concrete callback targets per parameter as well as its selections. Resolve the callback at the invocation, so a nested selection wins. Keep the original procedure as the argument. Only the private direct calls receive state. A deferred owner instead stores its own state and an explicit procedure. Its invocation creates a fresh lexical selection. No procedure value carries a hidden binding.
 
 Rewrite private copies and preserve the ordinary public signatures. Pass only the state operands needed by selected bodies. Perform this pass before context closure, effects and output reachability. Refuse ambiguous indirect calls if a compatible target depends on the active selection. With no replacement statements, skip the pass and retain the ordinary code path.
 

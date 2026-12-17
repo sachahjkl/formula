@@ -26,6 +26,7 @@ Replacement_Binding :: struct {
 
 Replacement_Instance :: struct {
 	original, selected, bypass: u32,
+	parameters: []u32,
 	incoming: []Replacement_Binding,
 	required: []bool,
 	uses: ^Replacement_Use,
@@ -44,12 +45,14 @@ Replacement_Use :: struct {
 	binding: int, // One plus the selected entry's index in bindings.
 	bindings: []Replacement_Binding,
 	value: bool,
-	rewriteable: bool,
+	rewriteable, parameter_call: bool,
 	next: ^Replacement_Use,
 }
 
 Replacement_Check :: struct {
 	program: ^Program,
+	proofs: ^Replacement_Proof,
+	visit: u32,
 	allocator: Allocator,
 	instances, pending: ^Replacement_Instance,
 	callbacks: ^Replacement_Callback,
@@ -72,6 +75,7 @@ Replacement_Callback :: struct {
 
 Replacement_Frame :: struct {
 	node, block, final_expression: u32,
+	arguments: []u32,
 	file: File_Id,
 	default_site: Effect_Place,
 	bindings: []Replacement_Binding,
@@ -357,7 +361,7 @@ replacement_call_type :: proc(check: ^Replacement_Check, call_type: Type_Id, tar
 }
 
 replacement_retarget :: proc(check: ^Replacement_Check, caller, node: u32, use: Replacement_Use, frame: Replacement_Frame, original: ^Replacement_Instance) {
-	if !use.rewriteable || (use.target.selected == use.target.original && use.binding == 0) do return
+	if !use.rewriteable || (use.target.selected == use.target.original && use.binding == 0 && !use.parameter_call) do return
 	p := check.program
 	target := use.target.selected
 	file := p.symbols[caller].file_index
@@ -459,6 +463,10 @@ replacement_clone :: proc(p: ^Program, instance: ^Replacement_Instance) -> u32 {
 	name := strings.builder_make(0, allocator)
 	_, _ = strings.builder_write_string(&name, source.name)
 	cursor := signature.first_field
+	for target in instance.parameters {
+		_, _ = strings.builder_write_string(&name, "$callback$")
+		_, _ = strings.builder_write_u64(&name, u64(target))
+	}
 	if instance.bypass != 0 {
 		_, _ = strings.builder_write_string(&name, "$original$")
 		_, _ = strings.builder_write_u64(&name, u64(instance.bypass))
@@ -509,10 +517,11 @@ replacement_same_selection :: proc(left, right: []Replacement_Binding, left_requ
 	}
 }
 
-replacement_instance :: proc(check: ^Replacement_Check, original: u32, bindings: []Replacement_Binding, root: ^Replacement_Root = nil, bypass: u32 = 0) -> ^Replacement_Instance {
+replacement_instance :: proc(check: ^Replacement_Check, original: u32, bindings: []Replacement_Binding, root: ^Replacement_Root = nil, bypass: u32 = 0, parameters: []u32 = nil) -> ^Replacement_Instance {
 	if root == nil {
 		for entry := check.instances; entry != nil; entry = entry.next {
-			if entry.root == nil && entry.original == original && entry.bypass == bypass && replacement_same_selection(entry.incoming, bindings) do return entry
+			if entry.root == nil && entry.original == original && entry.bypass == bypass &&
+				replacement_same_parameters(entry.parameters, parameters) && replacement_same_selection(entry.incoming, bindings) do return entry
 		}
 	}
 	entries, entry_error := memory.make_slice(Replacement_Instance, 1, check.allocator)
@@ -522,7 +531,7 @@ replacement_instance :: proc(check: ^Replacement_Check, original: u32, bindings:
 		return nil
 	}
 	entry := &entries[0]
-	entry^ = {.original, .bypass, incoming = bindings, .required, .root, next = check.instances, pending = check.pending}
+	entry^ = {.original, .bypass, .parameters, incoming = bindings, .required, .root, next = check.instances, pending = check.pending}
 	check.instances = entry
 	check.pending = entry
 	return entry
@@ -534,11 +543,13 @@ replacement_named_callee :: proc(f: ^Source_File, node: u32) -> bool {
 	       (callee.kind == .Expr_Selector && callee.a != parser.NO_NODE && f.node_types[callee.a] == TYPE_INVALID)
 }
 
-replacement_alias_target :: proc(p: ^Program, file: File_Id, symbol: u32, locals: Effect_Bindings) -> u32 {
+replacement_alias_target :: proc(check: ^Replacement_Check, file: File_Id, symbol: u32, locals: Effect_Bindings) -> u32 {
+	p := check.program
 	index, found := effect_local_index(locals, symbol)
 	if !found do return 0
 	local := locals.locals[index]
 	if local.unproven || local.non_call_use || !local.single_initializer || local.initializer.file != file do return 0
+	if !replacement_synchronous(check, local.forwarded) do return 0
 
 	f := &p.files[file]
 	initializer := local.initializer.node
@@ -549,7 +560,7 @@ replacement_alias_target :: proc(p: ^Program, file: File_Id, symbol: u32, locals
 	return effect_reference_symbol(p, reference)
 }
 
-replacement_call :: proc(check: ^Replacement_Check, file: File_Id, node: u32, bindings: []Replacement_Binding, locals: Effect_Bindings, bypass: u32) -> Replacement_Use {
+replacement_call :: proc(check: ^Replacement_Check, file: File_Id, node: u32, bindings: []Replacement_Binding, locals: Effect_Bindings, bypass, parameter: u32, parameters: []u32) -> Replacement_Use {
 	p := check.program
 	f := &p.files[file]
 	call := f.ast.nodes[node]
@@ -557,6 +568,7 @@ replacement_call :: proc(check: ^Replacement_Check, file: File_Id, node: u32, bi
 	if original >= BUILTIN_SYMBOL_BASE && original < PATTERN_TAG_SYMBOL_BASE || node_sym_is_type(original) do return {}
 	if original >= EXPAND_SYMBOL_BASE && original - EXPAND_SYMBOL_BASE < p.expand_instance_count do return {}
 	resolution := effect_call_target(p, {file, node}, locals)
+	if parameter != 0 do resolution = {symbol = parameter}
 	if resolution.symbol == 0 {
 		if resolution.indirect do return {signature = type_unwrap_distinct(p, f.node_types[call.a]), .file, token = call.token}
 		return {}
@@ -573,7 +585,7 @@ replacement_call :: proc(check: ^Replacement_Check, file: File_Id, node: u32, bi
 	for binding, index in bindings {
 		if binding.original != original do continue
 		if original == bypass && binding.incoming_index >= 0 && direct &&
-			(!resolution.indirect || replacement_alias_target(p, file, f.node_symbols[call.a], locals) == original) {
+			(!resolution.indirect || replacement_alias_target(check, file, f.node_symbols[call.a], locals) == original) {
 			// The original can recurse through other procedures. Keep this one selection out of its path.
 			remaining, failure := memory.make_slice(Replacement_Binding, len(bindings) - 1, check.allocator)
 			if failure != .None {
@@ -589,7 +601,7 @@ replacement_call :: proc(check: ^Replacement_Check, file: File_Id, node: u32, bi
 		return {.target, source_target = original, .file, token = call.token, binding = index + 1, .bindings, rewriteable = direct}
 	}
 	if s.is_foreign || s.is_asm do return {}
-	return {target = replacement_instance(check, original, bindings), source_target = original, .file, token = call.token, .bindings, rewriteable = direct}
+	return {target = replacement_instance(check, original, bindings, parameters = parameters), source_target = original, .file, token = call.token, .bindings, rewriteable = direct}
 }
 replacement_value_use :: proc(check: ^Replacement_Check, file: File_Id, node: u32, bindings: []Replacement_Binding, locals: Effect_Bindings) -> Replacement_Use {
 	p := check.program
@@ -614,7 +626,7 @@ replacement_walk :: proc(check: ^Replacement_Check, caller, first: u32, bindings
 	seen := collections.map_make(Effect_Default, bool, allocator = check.allocator)
 	defer collections.map_destroy(&seen)
 	environment, environment_error := memory.make_slice(Replacement_Binding, len(bindings), check.allocator)
-	locals, local_error := effect_bindings(p, caller, check.allocator, track_value_uses = true)
+	locals, local_error := effect_bindings(p, caller, check.allocator, track_value_uses = true, track_forwarding = true)
 	if environment_error != .None || local_error != .None {
 		p.table_full = true
 		return false
@@ -624,6 +636,7 @@ replacement_walk :: proc(check: ^Replacement_Check, caller, first: u32, bindings
 		environment[index].incoming_index = index
 	}
 	frame := Replacement_Frame {node = first, file = p.symbols[caller].file_index, bindings = environment}
+	hidden := p.types[p.symbols[caller].type_id].field_count - p.types[p.symbols[instance.original].type_id].field_count
 	for {
 		for frame.node == parser.NO_NODE {
 			if frame.final_expression != parser.NO_NODE {
@@ -642,6 +655,16 @@ replacement_walk :: proc(check: ^Replacement_Check, caller, first: u32, bindings
 		node := frame.node
 		n := f.ast.nodes[node]
 		frame.node = parser.NO_NODE if frame.single else n.next
+		forwarded := false
+		for argument in frame.arguments {
+			if argument == node || (n.kind == .Field_Init && argument != parser.NO_NODE && argument == n.a) do forwarded = true
+		}
+		if forwarded {
+			value := n.a if n.kind == .Field_Init else node
+			if !rewrite && instance.root == nil && f.ast.nodes[value].kind == .Expr_Proc_Lit do instance.uncloned_execution = {file, value}
+			continue
+		}
+		arguments: []u32
 		active := len(frame.bindings) != 0
 		mask := parser.node_child_mask(n.kind)
 		child_block := parser.NO_NODE
@@ -682,7 +705,7 @@ replacement_walk :: proc(check: ^Replacement_Check, caller, first: u32, bindings
 			if n.a != parser.NO_NODE && f.ast.nodes[n.a].kind == .Expr_Context do frame.local_context = true
 		case .Stmt_Var_Decl:
 			if active && !frame.shared && n.a != parser.NO_NODE && n.c != parser.NO_NODE &&
-				replacement_alias_target(p, file, f.node_symbols[n.a], locals) != 0 {
+				replacement_alias_target(check, file, f.node_symbols[n.a], locals) != 0 {
 				// The initializer names the original. Only the calls use the active selection.
 				mask &= ~parser.AST_CHILD_C
 			}
@@ -692,7 +715,15 @@ replacement_walk :: proc(check: ^Replacement_Check, caller, first: u32, bindings
 		case .Expr_Call:
 			if active {
 				if f.node_symbols[node] == BUILTIN_SYMBOL_BASE + BUILTIN_TYPEID_OF do continue
-				use = replacement_call(check, file, node, frame.bindings, locals, instance.bypass)
+				parameters: []u32
+				parameter := u32(0)
+				if f.ast.nodes[n.a].kind == .Expr_Ident do parameter = replacement_parameter(p, instance, locals, f.node_symbols[n.a], hidden)
+				if !frame.shared && parameter == 0 {
+					parameters, arguments = replacement_parameters(check, {file, node}, instance, locals, hidden)
+				}
+				use = replacement_call(check, file, node, frame.bindings, locals, instance.bypass, parameter, parameters)
+				use.parameter_call = parameter != 0
+				if use.target == nil || use.binding != 0 || !use.rewriteable || len(use.target.parameters) == 0 do arguments = nil
 				if !rewrite {
 					if instance.root == nil && !frame.shared && f.ast.nodes[n.a].kind == .Expr_Proc_Lit {
 						instance.uncloned_execution = {file, n.a}
@@ -713,6 +744,10 @@ replacement_walk :: proc(check: ^Replacement_Check, caller, first: u32, bindings
 				if node_sym_is_type(f.node_symbols[node]) || replacement_named_callee(f, n.a) || use.rewriteable do mask = parser.AST_CHILD_B
 			}
 		case .Expr_Ident:
+			if active && replacement_parameter(p, instance, locals, f.node_symbols[node], hidden) != 0 {
+				program_error(p, file, n.token, "the replacement callback needs a synchronous call", "E5608")
+				return false
+			}
 			if active do use = replacement_value_use(check, file, node, frame.bindings, locals)
 		case .Expr_Selector:
 			if active do use = replacement_value_use(check, file, node, frame.bindings, locals)
@@ -799,6 +834,7 @@ replacement_walk :: proc(check: ^Replacement_Check, caller, first: u32, bindings
 			}
 			local_context := parent_frame.local_context || (n.kind == .Stmt_Push_Context && index == 1)
 			frame = {node = child, block = child_block, final_expression = final, .file, default_site = parent_frame.default_site, bindings = parent_frame.bindings, shared = parent_frame.shared, .local_context}
+			if index == 1 do frame.arguments = arguments
 		}
 		for defaults.count != 0 {
 			defaults.count -= 1
@@ -920,6 +956,7 @@ check_replacements :: proc(p: ^Program) {
 		shared := false
 		for other := check.instances; other != entry; other = other.next {
 			if other.original != entry.original || other.bypass != entry.bypass ||
+			!replacement_same_parameters(other.parameters, entry.parameters) ||
 			!replacement_same_selection(entry.incoming, other.incoming, entry.required, other.required) do continue
 			entry.selected = other.selected
 			shared = true
