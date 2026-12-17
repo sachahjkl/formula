@@ -33,7 +33,7 @@ flowchart TD
 
 ## Selection and fixes
 
-Expose each typed simplification once. A1001–A1015 report a byte range and a replacement.
+Expose each typed simplification once. A1001–A1016 report a byte range and a replacement.
 The editor offers one edit. Migration selects rule IDs or the effective policy, batches
 non-overlapping edits, then checks the result in memory. An enclosing edit takes precedence.
 Recheck nested matches on the next pass. Reject an unstable result before writing.
@@ -270,7 +270,10 @@ Treat the note as compiler metadata, not a reflected application value.
 
 Keep these rules opt-in for other projects. The compiler and its tools enforce them.
 A1015 simplifies boolean identities only when the replacement keeps the type,
-precedence, evaluation and comments. A2008 reports a copy from a local slice to
+precedence, evaluation and comments. A1016 removes a named zero only from a
+complete return whose last declared result is an error enum. Check the expanded
+count first. An earlier error enum can be data in a return that already omits success.
+A2008 reports a copy from a local slice to
 itself only for the built-in operation. A2009 reports an exit that skips a matching
 release of a local resource. Use checked standard library identities, not spelling.
 Exclude ownership transfers and paths with deferred cleanup. A2010 checks public

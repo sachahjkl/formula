@@ -97,7 +97,7 @@ TABLE_OF_SQUARES :: #run squares_make(256) // computed by the compiler
 - **`#force_inline` and `#force_no_inline`** as Odin: 535 and 47 procedures of the `src` of modus keep their meaning. Before a call, as `#force_inline f(x)`, the call stays a call: it is a statement.
 - **A call with several results as the one argument of a call** gives its results to the first parameters, and the defaults take the rest: `answer_of(open(...))`. Each result has the type of its parameter. Odin also spreads such a call among other arguments; modus has no such call, so formula refuses it.
 - **A return takes calls with several results among its values**: `return nil, failed(outcome)` gives `nil` to the first result and the results of the call to the next ones, as in Odin.
-- **A return gives as many values as its procedure has results**, each call counted by its results: else one error at the `return`, `` `return` gives `2` values, and the procedure returns `int` ``, and no error of the type of a value, whose place is no fact then (`return_count_error`). Until 2026-12-11 a procedure of one result took `return value, true` and the lowering stopped with an internal error (`tests/error_return_counts.fm`).
+- **Count the values, not the expressions, in a return.** A call contributes all its results. Only a final success code can be implicit (see Errors). Report a wrong count at the return before guessing which position has a wrong type.
 - **A declaration with no body** (`name :: proc "c" (...) ---`) names a procedure that the build binds: an export of an imported module, or a procedure of the runtime.
 - **Declare a foreign procedure where its library is known.** In `#foreign "system:c" "c" { ... }`, the first string selects a library. The second selects a calling convention. A name can stand for a reused library or a list of libraries. Use `_` when the block names no library. The compiler keeps the library for the executable writer.
 - **A signature inside a foreign block names a symbol.** The block already excludes a local implementation. A trailing `---` adds no information. Outside the block, the same bare signature declares a procedure type. This decision belongs to the parser, before symbol collection. An explicit member convention or `#abi` overrides the block. Never infer a calling convention from the library filename: one library can expose multiple conventions.
@@ -338,6 +338,26 @@ These rules are fixed, so a program has no undefined behaviour from arithmetic:
 - **A float operation** uses the instructions of SSE and AVX, round to nearest. The compiler never contracts `a * b + c` into one fused instruction unless the source calls `fused_mul_add`: the result of a float expression is the same at each optimisation level and in the interpreter of compile-time code.
 
 ## Errors
+
+### Implicit success
+
+In a procedure with at least two results and a final `@(error)` enum, a nonempty
+return can give just the preceding values. Write zero to the last result before
+running deferred code. For example, in `(int, Count_Error)`, `return count * 2`
+means `return count * 2, .None` if the zero member is named `None`.
+The member name does not select the behavior. The error type defines success.
+
+Count results after expanding calls. A call returning the full result list
+forwards its error, including failures. Evaluate every expression once.
+A bare return still reads named results. A short explicit return overwrites a
+previously assigned named error. Both forms use the existing result layout.
+
+Do not infer missing data from an error alone. Do not extend the rule to
+Booleans, ordinary enums or nullable values. Those types have no uniform success
+value. Keep explicit success legal. Only remove an explicit zero member when
+its type is known and the edit preserves the other expressions and comments.
+
+### Error handling
 
 - **An error enum is an ordinary enum marked with `@(error)`.** Declare a named member with value zero for success. For example, use `None = 0`.
 - **Handle a returned error.** Check the result, propagate it with `or_return`, or discard it explicitly with `_`. Use `or_else` to supply a default.
