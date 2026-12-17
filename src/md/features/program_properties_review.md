@@ -537,9 +537,15 @@ With Trame `36787c04`, all 200 Modus modules, including the desktop demo, compil
 GDB traced the assertion to `urlbar_index_ready`, which called `unix_ms_now` during `build_ui`.
 At Wren `6f00e3015`, the full Linux test package rebuilt with `--test -D TOOLKIT_BLOCKING_CHECK=true`.
 All six `address_bar` tests passed. The `chrome_` filter passed 19 tests. The browser suite again passed 325 tests.
-The migration checks passed on Linux and Windows. The fixtures still emitted `fsx` warnings.
-The review found that `shell_actions_run` still runs on the UI thread.
-The passing filters do not establish that the first suggestion arrives without scanning the full history on that thread.
+The migration checks passed on Linux and Windows.
+The `address_bar` run reported file operations while loading preferences (`main.fm:1979` and `main.fm:1981`) and selecting the download directory (`app_make.fm:107`).
+Other reports involved the HTTP cache, crash handling, storage, `profile_file.fm:169` and fixture cleanup.
+The run did not isolate which operations occurred during a frame.
+
+At this revision, the callback checks `uv.open` before delivering suggestions.
+The list can still be closed while it waits for its first index, so the callback can discard the first result.
+Check the active request and its window instead. Reject stale replies after a query change or window closure.
+Since `shell_actions_run` runs on the UI thread, test first-result delivery with a large history and check where the scan runs.
 
 Separately, all six `testhost` tests passed on Linux. The Windows object compiled, but the direct link lacked the native symbol `wb_url_parse`.
 
