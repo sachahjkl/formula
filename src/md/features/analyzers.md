@@ -281,15 +281,20 @@ Use the findings before filtering. Keep the diagnostic out of forced migration.
 Never suppress a mandatory error or exempt an entire group.
 
 A2012 (`arena-use-after-reset`) follows successful byte, slice and pointer allocations
-from a local fixed or growing arena. A local mark on a growing arena parameter
-can also start a proof.
+from a local fixed or growing arena. A local mark on a fixed or growing arena
+parameter can also start a proof.
 An explicit allocator from that growing arena supplies the same region to
 known standard library allocation calls. Follow local copies of these views,
 marks and allocators by checked binding identity.
-Inspect checked direct calls when they pass a known arena pointer or allocator.
-For a supported helper, prove that its first result on success comes from
-that argument. Associate it with the region at the call site. The standard
-library's whole-file read supplies allocated bytes through its explicit
+Inspect checked direct calls with a known arena pointer, allocator or successful view.
+A fresh allocation belongs to the region at the call. A borrowed view keeps
+its argument's region, even across a newer mark. Share immutable regions
+between calls, but isolate bindings and outcomes. Summarize all reachable
+success returns in one call frame. Require the same region on every path.
+Keep length and nonempty evidence only when all paths agree. Reject cycles,
+unknown effects and releases inside helpers. Check deferred releases in the
+caller after resolving the returned view.
+The standard library's whole-file read supplies allocated bytes through its explicit
 allocator, including an empty result for an empty file.
 Follow an allocator returned directly from a known arena or copied from
 another proven allocator argument.
