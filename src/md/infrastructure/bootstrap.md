@@ -2,6 +2,9 @@
 
 ## Purpose
 
+The Modus entry point starts with an empty context. The build supplies both allocators from its own arena.
+No allocation in the compiler depends on a host context or outlives the synchronous call.
+
 On modus a reservation consumes the process budget even before the first write. The caller can limit each scratch arena of a worker or interpreter. A nested workspace with borrowed inputs reserves the same space as the outer program. Hosts with sparse reservations keep the default address range for large procedures.
 
 Build programs write to the output procedure of the caller. The procedure sees the file name and borrows the bytes only for the call. It can refuse an unexpected name or size. The caller publishes the results only after the entire build succeeds.
