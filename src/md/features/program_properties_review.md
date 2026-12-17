@@ -549,6 +549,25 @@ Since `shell_actions_run` runs on the UI thread, test first-result delivery with
 
 Separately, all six `testhost` tests passed on Linux. The Windows object compiled, but the direct link lacked the native symbol `wb_url_parse`.
 
+### Wren history and first suggestions at 81788f69a
+
+Both original `about:history` startup cases ran again. Starting at `about:blank` had hidden a crash.
+During `build_ui`, `history_ui.fm` and `history_tree.fm` now read `app.frame_wall_ms` instead of calling `instant_now`.
+
+The address field owns the request before the list opens. Each UI turn copies at most 128 entries.
+A worker builds the index and searches it. Delivery checks the request version and tab before publishing at most 30 rows.
+The large-history test started with 24,000 visits and added one after the first batch.
+The revision change restarted the cursor at 128 instead of advancing to 256.
+The index held 24,001 visits and found the new address. The first list showed eight sites.
+The test rejected an earlier reply that was already ready and verified that closing the window prevented publication.
+Continuous changes can delay capture. The test did not measure latency.
+
+On headless Linux with `TOOLKIT_BLOCKING_CHECK=true`, all 325 browser tests and 24 profile tests passed.
+The profile tests covered a visit saved while deletion was pending.
+The filters `urlbar`, `address_bar` and `chrome_` passed 2, 6 and 19 tests respectively. These counts do not increase the application total.
+System warnings outside callbacks remain. The Linux executable linked and printed its version. The Wren migration checks passed.
+The application, browser tests, end-to-end tests and profile tests compiled to Windows objects. No native Windows run was reported.
+
 ### Third-cycle measurement on workhorse
 
 The 43 test steps passed at `ed86b619`. This includes 912 test files, nine language files and 199 Modus modules
