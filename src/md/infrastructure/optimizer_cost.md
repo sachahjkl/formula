@@ -192,6 +192,43 @@ On CPU 2, the reference at `bec7caf3`, the candidate, and Clang 18.1.8 took medi
 The candidate reduced paired median cycles by 19.13% against the reference (15 wins) and by 2.40% against Clang (13 wins).
 Clang used `-O2 -march=x86-64`. Each set used the same stack padding for all executables, with ASLR off.
 
+## Extracting bits from a reconstructed word
+
+Follow the demanded bits of an extraction through masks and disjoint insertions. If they reach the matching
+insertion, cancel its left shift against the extraction. Keep the extraction's mask or sign extension.
+If the extraction reaches the original word, keep the existing policy for reads of the final reconstructed value.
+Forwarding such a read can extend the lifetime of the original word without removing any operation.
+
+## Baseline amd64 bit scans
+
+On baseline amd64, bit scans set the zero flag when the source is zero. Consume this flag with a conditional move
+before any flag-setting instruction. The zero result must equal the operand width, regardless of the undefined
+destination of a scan on zero.
+
+## Repeated affine loop updates
+
+When a loop applies the same wrapping multiply and add twice, express the next loop state from the header state:
+`(x * a + b) * a + b = x * (a * a) + (b * a + b)` modulo the word width.
+Keep intermediate results with other uses. The two updates then run independently when both results are needed.
+Only rewrite a same-block pair that feeds the header phi and whose second product has one use.
+
+## Bit operation measurements at bec7caf3
+
+Measure user cycles on the Xeon E-2388G, CPU 9. Disable ASLR and alternate the order over 21 stack positions, 16 bytes apart.
+Compile the original C sources with Clang 18.1.8 at `-O2 -march=x86-64`. Use release and two threads for Formula.
+Both programs print the same results. Report independent medians in millions of cycles and the median of paired ratios.
+
+| Program | Reference | Candidate | Clang | Paired change from reference | Wins |
+|---|---:|---:|---:|---:|---:|
+| `bitpack` | 462.74 | 453.98 | 412.63 | -1.76% | 12/21 |
+| `bitfield_packet` | 250.68 | 237.71 | 233.22 | -5.30% | 15/21 |
+
+`bitpack` used 2.56% fewer instructions and remained 11.32% above Clang in the paired cycle comparison.
+Its decode loop still guards variable shifts and reloads the checksum from the frame.
+`bitfield_packet` used 3.30% fewer instructions. It won 11 of 21 pairs against Clang, with a paired change of -0.68%.
+The independent medians favor Clang. A preliminary series also favored Clang, so the results do not establish an advantage.
+A shift-and-subtract selection for constant multiplication gave no clear incremental cycle gain. Keep `imul` for that form.
+
 ## Rejected loop constant sharing
 
 The local float constant reuse at `fa09a106` removed 6.8% of the instructions in `ecs_soa`.
