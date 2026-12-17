@@ -528,10 +528,17 @@ The source file is part of a file-private declaration's identity.
   A changed initializer can affect a root with no direct call. A skipped generator or unresolved dispatch contributes a gap.
   Unknown coverage on either side cannot become a claim of no change.
 
-**Impact paths.** Traverse reverse references from each changed declaration in its own snapshot.
-Use the old graph for removals and the new graph for additions. For changed bindings, report the old and new targets.
-Keep one shortest stable path per affected declaration. Store and print each predecessor once, even in a long chain.
-Collapse cycles by a visited set, and distinguish direct references from transitive references.
+**Impact paths.** In each snapshot, start one breadth-first walk from all declarations with local changes.
+Use the old graph for removals and the new graph for additions. A changed binding also reports its old and new targets.
+Report propagated effect changes separately, since using them as roots can hide the path from the declaration that caused them.
+For each other declaration, keep one shortest path to any root. Prefer removed or added roots on ties, then use declaration order.
+Visit sorted reverse references and mark each declaration on discovery. Cycles do not add visits.
+A root can also show one direct reference to a different root. This keeps evidence when an edit removes a caller's reference to a removed declaration.
+Do not enumerate paths between every pair of changes. Report each version separately, since its paths can differ after the first step.
+The walk takes time proportional to the declarations and reverse references in each snapshot.
+Show the predecessor of each affected declaration once per version and distinguish direct references from transitive references.
+In JSON, the subject is the root of the path. Follow predecessors in the same version until they reach that subject.
+The single-declaration `impact` command uses the same walk with one root.
 Reuse checked effect calls for runtime calls in omitted defaults and copied expansion bodies.
 Keep the checked expression and the first omission site separately, including for recursive defaults.
 Attribute omitted defaults to the omission site. Attribute each nested expansion and its calls to the caller's outer expansion site.
