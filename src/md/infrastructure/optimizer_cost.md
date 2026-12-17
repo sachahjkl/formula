@@ -2,6 +2,23 @@
 
 ## Decision
 
+Byte swaps destroy their input on amd64. Prefer its register when the input dies at the swap.
+The usual interval and clobber checks still decide whether the register is available.
+
+Only `bitfield_packet` changed in the 32-program suite against 0f21d806.
+Compare release on CPU 15 with 16-byte stack steps. Compare builds on CPU 6 without cache,
+one thread, ten rounds rotating all five compilers. Build cycle counts vary under load.
+Bytes are the sum of text symbol sizes. The reference has 5,938 bytes.
+
+| Variant | Run pairs | Cycles | Instructions | Bytes | Build cycles | Build instructions |
+|---|---:|---:|---:|---:|---:|---:|
+| Read low bits from the original word | 15 | +0.20% | +4.26% | 5,963 | +1.74% | +0.073% |
+| Delay swapped loads by at least 24 operations | 15 | +1.08% | +2.56% | 5,948 | +0.13% | +0.204% |
+| Delay swapped loads by at least 48 operations | 15 | +1.54% | +1.70% | 5,948 | +0.29% | +0.109% |
+| Prefer the input register | 21 | −2.30% | −2.61% | 5,929 | +1.38% | +0.0002% |
+
+Keep only the register hint. It removes three copies and wins 17 of 21 cycle pairs.
+
 Treat multiway joins that carry several values as dispatch points for allocation.
 The branch arms have mutually exclusive lifetimes even when linear intervals overlap.
 Require at least three predecessors and three leading phis. Including two-way joins increased
