@@ -19,7 +19,10 @@ Show unchanged callers once when both lists identify the same uses.
   Keep the call that selects a default and the expression that runs in its place as two source locations.
   Attach the selection to the edge so the extra location cannot change the shortest path.
   Resolve callback calls with the same evidence as the contract checker. A mutable local is not a fixed target.
-  Hover can spend one additional walk of at most 256 nodes on local bindings, shared across the query.
+  Give hover 256 additional work units for bindings and callback arguments across all visits.
+  Resolve callbacks in the frame of the call that supplied them. Two calls to the same wrapper
+  can have different effects. Share interned argument frames with the error walk, including its recursive proofs.
+  A specialized direct target takes precedence over the original argument. Never infer absence from an unclassified intrinsic.
   [LPF](../features/lpf.md) adds bounded positive source paths across the checked imports. It visits at most 256 body nodes.
 - `formula explain root module.name errors` follows a final `@(error)` enum result.
   An unresolved return widens the result to all named failures. No inferred result changes the public signature.
@@ -149,7 +152,8 @@ Canonicalize the source root before loading imports. Report evidence relative to
 
 Build the result from `src/checker/semantic_view.fm` bindings and the committed graph, not rendered diagnostics.
 Return subject, property, status, coverage, ordered evidence and gaps. Each evidence step has source path, byte span, caller, target and role.
-Use a breadth-first queue, a visited bit per concrete instance and a predecessor edge. Visit outgoing calls in stable source order.
+Use a breadth-first queue and a predecessor edge. Key each visit by concrete instance and callback frame.
+Visit outgoing calls in stable source order. Forwarding identical arguments in a cycle must revisit the same key.
 If two edges share a span, order by qualified target and canonical instance arguments. Never order by IDs across builds.
 Bound the editor search independently of the CLI. A cut search returns incomplete. Do not truncate before deciding the CLI result.
 
@@ -627,6 +631,19 @@ Include public visibility in declaration summaries. Include the relevant fingerp
 Then change only a default argument, reorder two fields, delete a selected overload, move a `#file` use and edit a skipped `#load` input.
 Require different categories, a path for the old caller and an explicit gap for missing execution.
 Time export, matching and traversal separately from ordinary compilation.
+
+## Cross-property acceptance case
+
+The preview reader has two callers of one synchronous helper. One reads the original source.
+The other binds a slice to a replacement before passing the reader through the helper.
+The helper can see both targets across the program. Neither caller can see both in a single invocation.
+Merging the targets at the helper loses this distinction. It can reject a valid frame or hide a real file access.
+
+Check the source path, error variants and file access for each caller in the same program.
+The cached path must accept an empty input, a short input and a complete word without consulting the original reader.
+An unresolved reader must prevent a negative file contract even when the known callers all use the cache.
+Keep that unknown in inspection output. A change to the cached reader must reach the selecting caller in both snapshots.
+Compare the executable with the inspection results to catch divergence between substitution and reporting.
 
 ## Delivery decisions
 

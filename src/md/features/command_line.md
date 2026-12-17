@@ -48,6 +48,8 @@ Left for step 3, and done there: `formula test` printed `N of M test files pass`
   Use `formula explain app app.frame filesystem` to trace filesystem access. Use `blocking` to trace blocking calls.
   A path proves a declared effect is reachable through checked calls. An unknown result gives no proof of absence.
   For `filesystem`, a checked `@(no_filesystem)` contract gives `absent` with the declaration as evidence.
+  When a wrapper invokes a procedure parameter, follow the callback supplied at that call site.
+  Querying the wrapper alone leaves the parameter unknown.
   For an unresolved indirect call, keep its source range in `gap_location`. A gap is not a step in a proven blocking path.
   Error evidence traces explicit returns and `or_return`, including for named results.
   Follow proven callback targets through local aliases and procedure parameters, including calls that forward a callback.
