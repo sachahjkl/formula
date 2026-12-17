@@ -108,6 +108,7 @@ growing exactly to the current count copies the entire index each time.
 
 The parser reads the same token kind several times before it advances.
 Keep the end check against the current token limit, including for a bounded subrange.
+Inline the current token read so callers can share the cursor and the limit without adding mutable parser state.
 Reuse the current kind to exclude contextual `or` and ternary suffixes.
 Only a candidate postfix ternary needs a scan for a newline.
 
