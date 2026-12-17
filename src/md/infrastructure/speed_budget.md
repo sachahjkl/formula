@@ -33,6 +33,73 @@ On 2026-12-16, 231,860 lines took 229 ms at the median. Only 57 of 80 builds met
 The last 24 took 234.8 ms at the median. This is a historical result, not a budget for extra work.
 Keep the Modus code quality goal: at most 1.5 times LLVM's execution time on the comparison workloads.
 
+## Compiler and runtime comparison at eaf694c6
+
+On 2026-12-17, compare the release compiler at `435d0614` with `eaf694c6` on workhorse.
+Only review text changed between the reference and the branch point at `fb28f216`.
+The candidate passed the debug and release fixed points, documentation checks and all 43 test steps.
+The release image has SHA-256 `43a0d76b2b50cbb54dd50e8ed7c7b0fccb6216e75f475195a9270ba4e68fcaf1`.
+
+Use the candidate source and library for both compilers. Pass `--cache never --format json -q`.
+Alternate the order of each pair. Use CPU 4 for one thread. Use all hardware threads for 16.
+Read the result event, not the process launch time. Compare each image with that compiler's single-thread output.
+For the 1,000,308-line single file, use `build build/corpus.fm --emit obj` to emit all 230,769 procedures.
+All 80 objects matched the original reference in their mode. A build from one entry point skips most procedures.
+
+The first run overlapped other builds. Times below are medians in milliseconds after two warm-up pairs and eight measured pairs.
+The last column counts pairs in which the candidate was faster.
+
+| Input | Mode | Threads | Reference | Candidate | Wins |
+|---|---|---:|---:|---:|---:|
+| Compiler | debug | 1 | 677.80 | 655.40 | 5/8 |
+| Compiler | release | 1 | 1188.15 | 1211.00 | 4/8 |
+| Compiler | debug | 16 | 190.85 | 184.55 | 6/8 |
+| Single file | debug | 1 | 1032.40 | 1005.35 | 6/8 |
+| Single file | release | 1 | 1190.55 | 1126.85 | 8/8 |
+| Single file | debug | 16 | 371.00 | 340.65 | 6/8 |
+| Single file | release | 16 | 406.45 | 340.85 | 7/8 |
+
+For the release compiler at 16 threads, discard 120 builds and keep 80 pairs.
+Under contention the reference took 315.45 ms and the candidate took 331.55 ms. No candidate build met the floor.
+The last 24 had a median of 362.70 ms. The candidate won 45 pairs.
+A repeat during Tower's Linux tests took 306.25 and 292.30 ms respectively. Again no candidate build met the floor.
+
+After Tower exited, repeat the same 280 builds on the same 244,556 lines.
+All 280 images matched their respective one-thread references. The candidate matched its own executable.
+The reference took 244.10 ms at the median. The candidate took **242.00 ms (1,010,562 lines/s)**.
+It won 56 of 80 pairs, with a median paired saving of 2.10 ms.
+The last 24 had a median of 242.05 ms. Of 80 builds, 60 met the 244.556 ms limit.
+
+### Generated code
+
+Run `nix develop --offline .#bench -c ./build/formulatool bench --cycles --runs 5` on each revision.
+All 32 results matched. The geometric mean of Formula cycles divided by Clang 18 cycles went from 1.0471 to 1.0512.
+The two runs do not establish an overall speedup. Formula instructions fell 0.69% on the geometric mean.
+Of 32 Formula binaries, 25 were byte-identical. Even the unchanged `simd_scan` took 59% more cycles, against 58% more for C.
+
+Repeat the seven changed binaries and two unchanged controls on CPU 15.
+Use nine rounds per program, reversing the reference, candidate and C order on alternate rounds.
+Use the same stack offsets as the tool, from 0 to 128 bytes in steps of 16. Check each result against C.
+These are median user cycles in millions. Changes refer to the reference Formula compiler.
+
+| Program | Reference | Candidate | Clang | Cycles | Instructions | Wins |
+|---|---:|---:|---:|---:|---:|---:|
+| `chacha20` | 703.15 | 666.96 | 547.91 | -5.15% | -10.34% | 9/9 |
+| `json_scan` | 198.52 | 195.33 | 157.59 | -1.60% | -7.46% | 8/9 |
+| `bfs` | 1236.65 | 1221.80 | 1014.30 | -1.20% | -4.08% | 8/9 |
+| `cfg_dfa` | 528.23 | 524.86 | 445.54 | -0.64% | -0.34% | 7/9 |
+| `ecs_soa` | 310.27 | 305.61 | 255.07 | -1.50% | -0.01% | 4/9 |
+| `knucleotide` | 951.19 | 957.83 | 960.67 | 0.70% | 1.65% | 1/9 |
+| `rel_tree_walk` | 1153.32 | 1165.68 | 1156.12 | 1.07% | -0.64% | 4/9 |
+| `hash` | 517.35 | 513.22 | 476.36 | -0.80% | 0.00% | 7/9 |
+| `sort` | 1419.48 | 1417.73 | 1386.01 | -0.12% | 0.00% | 8/9 |
+
+The largest remaining gaps in this subset are JSON scanning (23.95%), ChaCha20 (21.73%) and BFS (20.46%).
+The extra instructions in `knucleotide` are a regression. The two unchanged controls illustrate the variation in cycles alone.
+Building the same source with `032dba41` reproduced the old code.
+With `1c5a79d9`, it reproduced the candidate code. Keep the current-edge proof:
+the old proof returned wrong values after branch redirection and across a loop back edge.
+
 ## Historical planning assumptions
 
 The original Modus plan used 4.5 GHz on all cores and nine effective cores.
