@@ -426,6 +426,7 @@ Use region records shared by all derived views. Reset touches popped regions, no
 Follow each arm of a checked `if`, including the implicit fallthrough and the list of `else if` clauses.
 Refine simple local boolean conditions and recognized allocation statuses on each arm. Skip an arm whose condition is known false.
 Region and origin identities are immutable. Each arm keeps its own release sites and status proof so a reset or assertion cannot affect a sibling.
+All branches share one counter for region and origin keys. Independent counters can make unrelated allocations match at a join.
 At the join, exclude paths that return. Keep a view only if all remaining paths agree on its origin. Keep each projection and length fact only if it agrees.
 Keep an ended region only if every remaining path ended it. If release sites differ, cite one example and say that all paths to the use release the storage.
 Keep the common live prefix of each arena. If the suffixes differ, start a new abstract suffix for subsequent allocations.
