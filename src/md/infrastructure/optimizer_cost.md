@@ -378,6 +378,9 @@ Give a small loop's jump-table dispatch more than one machine branch address.
 Copy the dispatch after its back-edge phi moves. This lets the indirect predictor
 learn the next target separately for each predecessor. Keep one table and limit
 the number of copies per procedure.
+Require enough copies for at least half the incoming paths. With 40 predecessors and a budget of 12,
+`expr_vm` grew by 360 text bytes and took 0.81% more cycles in 15 pairs on CPU 15.
+With 14 predecessors, `interp` took 10.15% fewer cycles and won all 15 pairs.
 After the phi moves, reload spills from their allocated homes. Clear the scratch
 cache at the start of the copy. Replay the header's folded instructions and its
 adjacent load-and-shift selection so the original allocation remains valid.
