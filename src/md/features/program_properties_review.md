@@ -598,10 +598,14 @@ Under Wine on Xvfb, Plume and Tower returned status zero for `--version`.
 Eight targeted Plume tests passed. Nine targeted Tower tests passed and one failed.
 The Tower filter `markdown_artifact_link` passed two of three tests.
 In `markdown_artifact_link_uses_the_authenticated_bundle`, `render.init_offscreen` returned false at `src/bench_test.fm:177`.
-The original trace did not identify the cause. Only Plume reported `DXGI gives no factory`.
+The original Tower trace did not identify the cause. In that run, only Plume reported `DXGI gives no factory`.
 In a diagnostic Tower build, Wine failed to obtain a GL context and `CreateDXGIFactory2` returned `DXGI_ERROR_UNSUPPORTED` (`0x887a0004`).
 After explicit configuration of Mesa 26.3.2 (EGL, DRI and Lavapipe), the instrumented test passed.
 The original `tower-test.exe` then passed all three `markdown_artifact_link` tests under Xvfb.
+
+Tower `21430149c` changed only the test and its intent. The application executable still came from `e66b37c81`.
+With a fresh Wine prefix and no explicit Mesa settings, `bench_app` reported Trame's `DXGI gives no factory` and exited with status 1.
+All three tests passed with the Mesa settings below. All three also passed on Linux.
 
 The following settings worked together on a private 1280×1024×24 Xvfb display with Wine 11.21.
 The run did not test which settings were necessary. Set `mesa` and `vulkan` to the Mesa 26.3.2 and Vulkan loader 1.4.363.0 package roots.
