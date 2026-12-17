@@ -283,8 +283,9 @@ Never suppress a mandatory error or exempt an entire group.
 A2012 (`arena-use-after-reset`) follows successful byte, slice and pointer allocations
 from a local fixed or growing arena. A local mark on a fixed or growing arena
 parameter can also start a proof.
-An explicit allocator from that growing arena supplies the same region to
-known standard library allocation calls. Follow local copies of these views,
+An explicit `fixed_arena_allocator` or `growing_arena_allocator` supplies its
+arena's current region to known standard library allocation calls. The
+allocator does not capture the region at construction. Follow local copies of these views,
 marks and allocators by checked binding identity.
 Inspect checked direct calls with a known arena pointer, allocator or successful view.
 A fresh allocation belongs to the region at the call. A borrowed view keeps

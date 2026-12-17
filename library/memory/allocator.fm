@@ -223,72 +223,85 @@ arena_allocator_proc :: proc(
 	old_size: int,
 	location: Source_Place,
 ) -> (data: []u8, err: Allocator_Error) {
-	arena := (^Arena)(allocator_data)
+	return arena_allocator_request((^Arena)(allocator_data), mode, size, alignment, old_memory, old_size, true)
+}
+
+@(private, nonblocking)
+fixed_arena_allocator_proc :: proc(
+	allocator_data: rawptr,
+	mode: Allocator_Mode,
+	size: int,
+	alignment: int,
+	old_memory: rawptr,
+	old_size: int,
+	location: Source_Place,
+) -> (data: []u8, err: Allocator_Error) {
+	return arena_allocator_request((^Arena)(allocator_data), mode, size, alignment, old_memory, old_size, false)
+}
+
+// Specialize both resize paths. Even an untaken call to arena_grow requires a contextless callback guard.
+@(private)
+arena_allocator_request :: proc(
+	arena: ^Arena,
+	mode: Allocator_Mode,
+	size: int,
+	alignment: int,
+	old_memory: rawptr,
+	old_size: int,
+	$grow: bool,
+) -> (data: []u8, err: Allocator_Error) {
 	if arena == nil do return nil, .Invalid_Argument
 
 	switch mode {
-	case .Allocate:
+	case .Allocate, .Allocate_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
 		if size < 0 do return nil, .Invalid_Argument
-		if size == 0 do return nil, .None
-		if alignment < 0 || (alignment > 0 && !is_power_of_two(alignment)) do return nil, .Invalid_Argument
-		slice, allocated := arena_allocate_bytes(arena, size, alignment)
-		if !allocated do return nil, .Out_Of_Memory
-		return slice, .None
-	case .Allocate_Non_Zeroed:
-		if size < 0 do return nil, .Invalid_Argument
-		if size == 0 do return nil, .None
-		if alignment < 0 || (alignment > 0 && !is_power_of_two(alignment)) do return nil, .Invalid_Argument
-		slice, allocated := arena_allocate_bytes_uninitialized(arena, size, alignment)
-		if !allocated do return nil, .Out_Of_Memory
-		return slice, .None
-	case .Resize, .Resize_Non_Zeroed:
-		if size < 0 do return nil, .Invalid_Argument
+		resize := mode == .Resize || mode == .Resize_Non_Zeroed
+		has_old := resize && old_memory != nil && old_size > 0
+		base := uintptr(raw_data(arena.buffer))
+		address := uintptr(old_memory)
+		last := has_old && address >= base && address - base <= uintptr(arena.used) &&
+			old_size == arena.used - int(address - base)
 		if size == 0 {
-			if old_memory != nil && old_size > 0 {
-				base_address := uintptr(raw_data(arena.buffer))
-				old_address  := uintptr(old_memory)
-				if old_address >= base_address && old_address + uintptr(old_size) == base_address + uintptr(arena.used) {
-					arena.used = int(old_address - base_address)
-				}
-			}
+			if last do arena.used -= old_size
 			return nil, .None
 		}
-		if alignment < 0 || (alignment > 0 && !is_power_of_two(alignment)) do return nil, .Invalid_Argument
-		if old_memory == nil || old_size <= 0 {
-			if mode == .Resize {
-				slice, allocated := arena_allocate_bytes(arena, size, alignment)
-				if !allocated do return nil, .Out_Of_Memory
-				return slice, .None
-			}
-			slice, allocated := arena_allocate_bytes_uninitialized(arena, size, alignment)
-			if !allocated do return nil, .Out_Of_Memory
-			return slice, .None
-		}
-		base_address        := uintptr(raw_data(arena.buffer))
-		old_address         := uintptr(old_memory)
-		effective_alignment := alignment if alignment > 0 else 1
-		if old_address >= base_address && old_address + uintptr(old_size) == base_address + uintptr(arena.used) && (old_address & uintptr(effective_alignment - 1)) == 0 {
-			start_offset := int(old_address - base_address)
-			if size <= len(arena.buffer) - start_offset || (size <= arena.reserved - start_offset && arena_grow(arena, start_offset + size)) {
-				arena.used = start_offset + size
-				if arena.used > arena.touched do arena.touched = arena.used
-				grown := arena.buffer[start_offset:start_offset + size]
-				if mode == .Resize && size > old_size {
-					bytes_zero(grown[old_size:size])
+		effective_alignment := alignment if alignment != 0 else 1
+		if !is_power_of_two(effective_alignment) do return nil, .Invalid_Argument
+		zeroed := mode == .Allocate || mode == .Resize
+		if last && (address & uintptr(effective_alignment - 1)) == 0 {
+			start := arena.used - old_size
+			if size > len(arena.buffer) - start {
+				#if grow {
+					if size > arena.reserved - start || !arena_grow(arena, start + size) do return nil, .Out_Of_Memory
+				} else {
+					return nil, .Out_Of_Memory
 				}
-				return grown, .None
 			}
-			return nil, .Out_Of_Memory
+			arena.used = start + size
+			if arena.used > arena.touched do arena.touched = arena.used
+			grown := arena.buffer[start:arena.used]
+			if zeroed && size > old_size do bytes_zero(grown[old_size:])
+			return grown, .None
 		}
-		fresh, allocated := arena_allocate_bytes_uninitialized(arena, size, alignment)
-		if !allocated do return nil, .Out_Of_Memory
-		copy_count := old_size
-		if size < copy_count do copy_count = size
-		if copy_count > 0 {
+
+		from, touched := arena.used, arena.touched
+		fresh: []u8
+		if bytes := arena_allocate_short(arena, size, effective_alignment); bytes != nil {
+			fresh = bytes[:size]
+			if zeroed && !has_old do arena_zero_reused(arena, from, touched)
+		} else {
+			#if grow {
+				allocated: bool
+				fresh, allocated = arena_allocate_rest(arena, size, effective_alignment, zeroed && !has_old)
+				if !allocated do return nil, .Out_Of_Memory
+			} else {
+				return nil, .Out_Of_Memory
+			}
+		}
+		if has_old {
+			copy_count := old_size if old_size < size else size
 			_ = bytes_copy(fresh[:copy_count], ([^]u8)(old_memory)[:copy_count])
-		}
-		if mode == .Resize && size > copy_count {
-			bytes_zero(fresh[copy_count:size])
+			if zeroed && size > copy_count do bytes_zero(fresh[copy_count:])
 		}
 		return fresh, .None
 	case .Free:
@@ -312,6 +325,17 @@ arena_allocator_proc :: proc(
 		return nil, .Mode_Not_Implemented
 	}
 	return nil, .Mode_Not_Implemented
+}
+
+// Returns an Allocator that uses only the current buffer of arena. Allocation and resize
+// return .Out_Of_Memory instead of committing pages, even if arena.commit changes later.
+// Use it in a nonblocking scope. The allocator shares the cursor and marks of arena.
+fixed_arena_allocator :: proc(arena: ^Arena) -> Allocator {
+	if arena == nil do return Allocator {}
+	return Allocator {
+		procedure = transmute(rawptr) fixed_arena_allocator_proc,
+		data      = rawptr(arena),
+	}
 }
 
 // Wraps arena as a freestanding Allocator suitable for `context.allocator`,
