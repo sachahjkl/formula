@@ -185,6 +185,29 @@ Hoisting it across the enclosing back edge can extend its lifetime across a call
 In the AoSoA integrator, that change trades one broadcast per tick for reloads in every tile.
 The entry block keeps the broadcast outside the nested loop, where repeated use matters most.
 
+## Packed terms in an ordered sum
+
+After scalar unrolling, pair adjacent terms of the form `(numerator / denominator) * element`.
+Use two f64 lanes when the numerator is shared and the two elements are adjacent ordinary loads.
+The packed divider replaces two scalar divisions. Packing the denominators and extracting the second term cost shuffles.
+Keep both scalar additions in their original order. Do not start a second accumulator, contract or approximate any operation.
+
+Require single uses of the divisions, products, loads and intermediate sum.
+Reject effects or other memory reads between the paired operations. A bounds check, a call or a store keeps the scalar form.
+Require native packed division and multiplication. Leave targets with multiply-add contraction on the existing path.
+Reuse loop-invariant motion and value numbering for the new broadcasts, so each turn need not pack the same numerator again.
+In a block with paired terms, reuse an existing integer sum when a cloned instruction adds a constant lane offset.
+Limit that rewrite to 64-bit addition, where regrouping preserves the result modulo 2^64.
+
+On the Xeon E-2388G, compare with `bec7caf3` on CPU 5 across 21 stack positions, with ASLR off.
+Clang 18.1.8 uses `-O2 -march=x86-64`. Both Clang and the reference emit scalar divide in the inner loop.
+The candidate emits two packed divisions and four scalar additions per unrolled turn.
+All three executables print `1.274224152229`. The medians are 706.62, 652.63 and 645.25 million user cycles
+for the reference, candidate and Clang. The candidate wins all 21 pairs; the median paired reduction is 7.65%.
+The median user instruction count falls from 2.681 to 2.301 billion.
+`ecs_soa` and `matmul` keep the reference binaries. The first loop has indirect reads across position updates.
+The second already uses packed multiplication and addition.
+
 ## Measured code generation at f57a9e82
 
 Compare the release compilers at `81d87b0d` and `f57a9e82`. Use the original 32 benchmark sources.
