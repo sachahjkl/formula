@@ -73,3 +73,45 @@ At `91c30ffc`, 248,198 lines took 237.75 ms at the median (63/80 at the floor; l
 Check identical inputs separately so adding compiler source cannot buy a speedup.
 Before changing code generation, compare results with C and use paired user cycles at multiple stack positions.
 Keep instruction counts as diagnostic evidence. Reject a transformation that wins only on its own estimate.
+
+## Whole-block comparison at 1168ebf5
+
+The first rule compared the three boundaries around a pair. It recommended 82 swaps in the compiler.
+A peak elsewhere in the block can make the local improvement irrelevant.
+The whole-block rule recommended six swaps. In each case, the estimated integer peak fell by one.
+
+| Procedure | Block | Current | Swapped |
+|---|---:|---:|---:|
+| `eval_const_u128` | b37 | 6 | 5 |
+| `sys_list_fm_files` | b18 | 14 | 13 |
+| `ir_cfg_compute` | b8 | 14 | 13 |
+| `interpret_go_vectors` | b17 | 15 | 14 |
+| `linux_start` | b4 | 8 | 7 |
+| `dynamic_executable_file` | b86 | 51 | 50 |
+
+Run `formula ir src/driver -O --cost` to reproduce the report.
+Of 9,002 SSA inputs, 42 exceeded the analysis limits. One additional assembly declaration had no standalone SSA.
+The debug and release compilers printed identical reports. All 43 test steps passed.
+BFS, JSON scanning and ChaCha20 had no winning pair in the inspected procedures.
+Their ordinary release dumps and executables matched `91c30ffc` byte for byte.
+The six estimates do not establish fewer spills or faster execution.
+
+### Release throughput on workhorse
+
+Compare the Linux amd64 release fixed points at `91c30ffc` and `1168ebf5`.
+Use 16 threads and `--cache never`. Alternate the order and discard 60 warm-up pairs per row.
+Compare every output with its single-thread reference. The candidate builds 248,654 lines and the reference builds 248,198.
+
+| Input | Reference median (ms) | Candidate median (ms) | Candidate wins | Candidate at floor | Candidate last 24 (ms) |
+|---|---:|---:|---:|---:|---:|
+| Self-build, first series | 251.35 | 251.00 | 37/80 | 21/80 | 251.05 |
+| Reference sources and library | 262.50 | 260.70 | 40/80 | 16/80 | 250.60 |
+| Self-build during another compiler suite | 541.20 | 541.65 | 40/80 | 1/80 | 556.95 |
+| Self-build, reserved interval | 249.50 | 249.30 | 36/80 | 30/80 | 249.10 |
+
+In the reserved interval, the candidate reached **997,409 lines/s**. It missed the median limit by 0.646 ms.
+The reference also missed its limit, with 33 of 80 builds at the floor.
+The paired median favored the reference by 0.65 ms. The two independent medians do not establish a speedup.
+On identical inputs, both compilers reproduced the reference binary.
+Two single-thread runs each on CPU 4 used 10,450,877,449–10,450,882,327 user instructions for the reference
+and 10,450,864,145–10,450,869,907 for the candidate. Keep the report opt-in. The throughput gate remains open.
