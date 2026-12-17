@@ -13,6 +13,9 @@ keeps the drag cursor until release. Let native window borders take priority.
 On Windows an opt-in client title bar keeps the native resize frame and
 system commands. Hit-test only the drag region and caption buttons as
 non-client space. Keep the maximize hit target for the system snap menu.
+Register the caption before its controls. Exclude their painted bounds
+from dragging, including disabled controls and open menus. Keep those
+pixel bounds through input passes until the next paint.
 Tab overflow uses the same measured widths for drawing and hit testing.
 Reserve the selected tab and the overflow button before filling the row.
 
