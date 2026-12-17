@@ -189,3 +189,29 @@ Both compilers gave those counts in debug and release. Replace the first line of
 `window := column[:len(Vector {})]` and apply the store to `&window[0]`.
 Both compilers then trap before the v4 store: `slice bound 16 is out of the bounds 0..=8`.
 The original benchmark violates the vector width precondition. The checked slice keeps its guard.
+
+### Compiler qualification
+
+The zero-C bootstrap and all 43 Linux test steps passed. The Windows release fixed point matched with two threads and one.
+The five targeted Windows suites passed 49 checks. The differential fuzzer reported no findings for seeds 121700 through 123699.
+
+Compare `81d87b0d` with `f57a9e82` on workhorse, compiler cache disabled. Use the same alternating order as above.
+Keep 80 pairs after 60 warm-up pairs for the 16-thread release compiler rows. Keep eight pairs after two warm-ups elsewhere.
+Check every output against the corresponding single-thread image. Compare the single-file objects against the original corpus references.
+
+| Input | Mode | Threads | Reference (ms) | Candidate (ms) | Candidate wins |
+|---|---|---:|---:|---:|---:|
+| Self-build | release | 16 | 251.65 | 251.45 | 41/80 |
+| Reference sources and library | release | 16 | 249.00 | 247.35 | 55/80 |
+| Self-build | debug | 1 | 661.40 | 660.95 | 2/8 |
+| Self-build | release | 1 | 1247.30 | 1194.10 | 4/8 |
+| Self-build | debug | 16 | 183.45 | 184.80 | 4/8 |
+| Single file | debug | 1 | 991.55 | 959.65 | 7/8 |
+| Single file | release | 1 | 1107.45 | 1075.15 | 5/8 |
+| Single file | debug | 16 | 299.00 | 293.55 | 5/8 |
+| Single file | release | 16 | 312.75 | 307.10 | 5/8 |
+
+The common input reached 1,005,272 lines/s on 248,654 lines (55/80 at the floor; final 24 median 248.20 ms).
+The self-build reached 989,533 lines/s on 248,818 lines (19/80 at the floor; final 24 median 251.25 ms).
+The self-build missed the release gate by 2.632 ms. The common-input result does not replace that gate.
+The single-file debug improvement was most consistent with one thread. The other short series do not establish stable gains.
