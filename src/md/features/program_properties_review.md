@@ -654,7 +654,7 @@ The application returned status zero for `--version`.
 On the Windows 11 VM, Wren passed all 363 tests at both `ea23c89e1` and `7a1de9076`.
 The second run reported no Trame warnings. Two Win32 recovery tests moved fixture work to a worker and exercised a rejected save and retry through the profile pool.
 Plume `98627fb2b` passed all 154 tests. The log identified 12 instrumented call sites.
-Tower `21430149c` passed 915 of 933 on its first run without WebP. Early clipboard reads and geometry differences need further investigation.
+Tower `21430149c` passed 915 of 933 on its first run without WebP.
 
 SSH session 0 did not allow swapchain creation. In the VM's graphical session, Wren used a hidden window.
 The `chrome_` filter passed 20 tests, `urlbar` passed two and `nav_trust` passed one.
@@ -668,10 +668,6 @@ Twelve earlier failures disappeared and one new failure appeared. The seven fail
 Server discovery had replaced the sidebar fixture's simulated transport with HTTP. The fixture now checks that it keeps its transport.
 Tower `3fc8658d` passed 934 of 934 Linux tests with Trame `b33ee141`. The fixture logs still reported warnings.
 The same revisions passed all 933 native Windows 11 tests with WebP and `TOOLKIT_BLOCKING_CHECK=true`.
-The Windows log contained 29 toolkit warnings. Three named `src/download.fm`: `fsx.create_unique` at line 452, `fsx.writer_commit` at 462 and `fsx.delete_file` at 463.
-The test calls `download_commit_unique` directly at `src/download_test.fm:831` and `:857`. It sets `wf.failed` at line 856 to exercise deletion.
-The only application call is inside `download_run` at `src/download.fm:374`. Line 253 submits that procedure to the worker pool.
-The three warnings match the direct test calls. They do not establish blocking during an interactive download.
 DirectWrite changed the measured zoom width from 98.208 to 118.8 pixels.
 The dialog now accounts for pending measurements and the previous bar's epoch. The idle check includes outstanding font jobs.
 Trame `b33ee141` and `6ac26c5d` each passed 18 session tests on Linux and Windows.
@@ -680,6 +676,38 @@ Wren's final Windows filters passed: `address_bar` (6), `chrome_` (20), `urlbar`
 Both the console and GUI executables passed three recovery scenarios with `--headless`:
 two consecutive crashes, a crash after stabilization and a second instance during a live session.
 The GUI executable's SHA-256 was `7c242dabfac87f564070af5f458dd27b495d40aedcc347abe983ee5a77ef5a0b`.
+
+### Windows blocking warnings by source location
+
+The final Tower log (`geometry-final.err`) has 29 reports. Plume (`plume.err`) has 12.
+Trame marks a thread when it builds an interface. It counts every guarded call on that thread but prints each location once per process.
+The mark survives the frame. A test can inherit it from an earlier test on the same thread.
+These logs identify sites, not call stacks, elapsed waits or the number of affected frames.
+
+| Reported location | Tower | Plume |
+| --- | ---: | ---: |
+| Test source | 20 | 3 |
+| Application source | 3 | 7 |
+| Trame source | 6 | 2 |
+
+**Tower.** The 20 test sites cover two image reads, eight download operations, three pin reads and seven swarm fixture operations.
+The Windows image getter reports before checking for an offscreen clipboard (`clipboard_win32.fm:69–70`).
+The six Trame sites cover directory inspection, temporary file cleanup, a store read and three configuration write steps.
+
+The three application sites are `fsx.create_unique`, `fsx.writer_commit` and `fsx.delete_file` in `src/download.fm:452,462,463`.
+The test calls `download_commit_unique` directly at `src/download_test.fm:831` and `:857`. It sets `wf.failed` at line 856 to exercise deletion.
+The only application call is inside `download_run` at `src/download.fm:374`. Line 253 submits that procedure to the worker pool.
+
+**Plume.** The test sites run Git, create a directory and read a target. Trame reports process startup and a store read.
+Four application sites report LPF path resolution, loading, preparation and transition at procedure entry with `#location()`.
+Two more delete staged files and backups in `lpf_action_disk_close`. The disk tests call the LPF procedures directly.
+The editor resolves targets and prepares previews on the LPF worker. It submits transitions to `app.io` in `src/lpf_action_transaction.fm:50`.
+The last site, `open_path_kind`, handles command-line paths before the loop. Dropped paths and session restoration use I/O jobs.
+Tests also call `parse_place` directly.
+
+**Remaining synchronous reads.** Both logs include `trame:store/store.fm:86`. Tower's `store.open_queued` queues writes but calls `open` for the initial read.
+Plume calls `memory_open` before `host_open` in `src/app.fm`. The shared location does not identify which store triggered either report.
+The suites passed with these reports. A clean interactive trace requires recording the caller and frame for each guarded call.
 
 ### Cost of the lexer boundary at aa270fa8
 
