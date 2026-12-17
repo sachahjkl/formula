@@ -89,6 +89,8 @@ Ssa_Emitter :: struct {
 	sysv_params: []Ssa_Sysv_Param_Loc,
 	// Offsets into `cg.code` for every block and forward branch patches.
 	block_offsets:    []u32,
+	block_forward:    []u32, // Destination plus one for a block that only jumps.
+	dispatch_select:  ir.Value_Id,
 	spill_value:      ir.Value_Id,
 	spill_end:        u32,
 	block_emitted:    []bool,
@@ -3717,6 +3719,18 @@ ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: ir.Block_Id, v: ir.Value_Id,
 			// while its operands still hold their values, then the operands of the select, with no write of the flags.
 			cc, _, _ := ssa_emit_compare_flags(em, cond)
 			tv_home  := ssa_register_home(em, tv)
+			// A predicted branch can let the index load run before the condition is known.
+			// If neither input already holds the result register, keep the conditional move.
+			if v == em.dispatch_select && dst != encoder.RAX {
+				fv_home := ssa_register_home(em, fv)
+				if dst == tv_home || dst == fv_home {
+					keep_true := dst == tv_home
+					skip      := encoder.emit_jcc(&cg.code, cc if keep_true else ssa_invert_cc(cc))
+					ssa_materialize_gpr(em, fv if keep_true else tv, dst)
+					encoder.patch_rel32(&cg.code, skip, cg.code.length)
+					return
+				}
+			}
 			if dst == tv_home && dst != encoder.RAX {
 				// The destination already holds the true value: the false one comes in when the condition fails.
 				rf := ssa_register_home(em, fv)
@@ -4393,14 +4407,14 @@ ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: ir.Block_Id, v: ir.Value_Id,
 	case .Jump:
 		target := ir.Block_Id(fn.operand_a[v])
 		ssa_emit_phi_copies(em, blk, target)
-		if target != next_blk {
+		if target != next_blk && em.block_emitted[target] && ssa_header_rotates(em, target) {
 			// A jump back to a small loop header runs a copy of the header instead: the loop then ends with its
 			// test and one conditional jump, not a jump to the test.
-			if em.block_emitted[target] && ssa_header_rotates(em, target) {
-				ssa_emit_header_copy(em, target, next_blk)
-			} else {
-				ssa_emit_jump_to(em, target)
-			}
+			ssa_emit_header_copy(em, target, next_blk)
+		} else {
+			// A table can bypass a jump that performs no work, including no phi copies.
+			if cg.release && cg.code.length == em.block_offsets[blk] do em.block_forward[blk] = u32(target) + 1
+			if target != next_blk do ssa_emit_jump_to(em, target)
 		}
 
 	case .Branch:
@@ -4506,21 +4520,24 @@ ssa_emit_instruction :: proc(em: ^Ssa_Emitter, blk: ir.Block_Id, v: ir.Value_Id,
 			proof.phi_count = 0
 			in_range        = ssa_switch_index_in_range(fn, idx_v, u64(tcount), &proof)
 		}
+		absolute := cg.release && cg.fixed_image
 		if !in_range {
 			encoder.emit_alu_immediate(&cg.code, encoder.ALU_EXTENSION_CMP, ri, i32(tcount))
 			ssa_emit_jcc_to(em, encoder.CC_AE, def_blk)
 		}
-		// The entry is the distance from the start of the area of the tables to the target, so the address of the area
-		// serves for the load and for the target (`rodata_add_jump_tables`). The `lea` of the area stays at each
-		// dispatch: an address in a register for the procedure ran more cycles (src/md/infrastructure/
-		// compiler_architecture.md, "A dense switch is a table of jumps").
+		// Relative entries reuse the table base to reconstruct the target. An address kept across dispatches
+		// cost more registers and cycles than a local lea.
 		emit_addr_patchable(cg, encoder.RCX, .Rodata, 0)
 		ssa_add_area_patch(em, cg.patch_count - 1)
-		encoder.emit_load_indexed(&cg.code, encoder.RAX, encoder.RCX, ri, 2, i32(em.jtab_area_size), 4, true)
-		encoder.emit_alu(&cg.code, encoder.ALU_ADD, encoder.RAX, encoder.RCX)
-		encoder.emit_jmp_register(&cg.code, encoder.RAX)
+		if absolute {
+			encoder.emit_jmp_indexed(&cg.code, encoder.RCX, ri, i32(em.jtab_area_size))
+		} else {
+			encoder.emit_load_indexed(&cg.code, encoder.RAX, encoder.RCX, ri, 2, i32(em.jtab_area_size), 4, true)
+			encoder.emit_alu(&cg.code, encoder.ALU_ADD, encoder.RAX, encoder.RCX)
+			encoder.emit_jmp_register(&cg.code, encoder.RAX)
+		}
 		ssa_add_jtab(em, Ssa_Jtab {offset = em.jtab_area_size, .tlist, .tcount})
-		em.jtab_area_size += tcount * 4
+		em.jtab_area_size += tcount * (8 if absolute else 4)
 
 	case .Return:
 		ret_v := ir.Value_Id(fn.operand_a[v])
@@ -4948,7 +4965,7 @@ ssa_emit_procedure :: proc(cg: ^backend.Codegen, sym_id: u32) -> bool #no_bounds
 
 	// Compute value use counts early (needed both for fused compare+branch and SysV prologue param moves).
 	raw_uses, uok         := memory.arena_allocate_bytes(&cg.ssa_arena, int(fn.value_count + 1) * 4, 4)
-	raw_boff, bok1        := memory.arena_allocate_bytes(&cg.ssa_arena, int(fn.block_count + 1) * 4, 4)
+	raw_boff, bok1        := memory.arena_allocate_bytes(&cg.ssa_arena, int(fn.block_count + 1) * (8 if cg.release else 4), 4)
 	raw_bemit, bok2       := memory.arena_allocate_bytes(&cg.ssa_arena, int(fn.block_count + 1), 1)
 	raw_fused, fused_ok   := memory.arena_allocate_bytes_uninitialized(&cg.ssa_arena, int(fn.block_count + 1) * size_of(ir.Value_Id), align_of(ir.Value_Id))
 	raw_folded, folded_ok := memory.arena_allocate_bytes(&cg.ssa_arena, int(fn.value_count + 1), 1)
@@ -5171,6 +5188,7 @@ ssa_emit_procedure :: proc(cg: ^backend.Codegen, sym_id: u32) -> bool #no_bounds
 		.aggregate_return_buffer,
 		.sysv_params,
 		block_offsets = ([^]u32)(raw_data(raw_boff))[:fn.block_count + 1],
+		block_forward = ([^]u32)(raw_data(raw_boff))[fn.block_count + 1:(fn.block_count + 1) * 2] if cg.release else nil,
 		block_emitted = ([^]bool)(raw_data(raw_bemit))[:fn.block_count + 1],
 		.use_counts,
 		.fused_compares,
@@ -5330,10 +5348,12 @@ ssa_emit_procedure :: proc(cg: ^backend.Codegen, sym_id: u32) -> bool #no_bounds
 		}
 	}
 
-	// The area of the jump tables: each entry is the offset of its target in the procedure plus its own offset in the
-	// area, which the writers turn into the distance from the start of the area (`rodata_add_jump_tables`).
+	// Each entry starts with the offset of its target in the procedure. A relative entry also carries its
+	// own offset in the area so the writer can reconstruct the distance from the start of that area.
 	if em.jtab_count > 0 {
-		raw, rok := memory.arena_allocate_bytes_uninitialized(cg.arena, int(em.jtab_area_size), 4)
+		absolute := cg.release && cg.fixed_image
+		width    := u32(8) if absolute else u32(4)
+		raw, rok := memory.arena_allocate_bytes(cg.arena, int(em.jtab_area_size), int(width))
 		if !rok {
 			cg.failed = true
 		} else {
@@ -5342,8 +5362,14 @@ ssa_emit_procedure :: proc(cg: ^backend.Codegen, sym_id: u32) -> bool #no_bounds
 
 				for ti in u32(0)..<jt.tcount {
 					target := ir.Block_Id(fn.extra.items[jt.tlist + 1 + ti])
-					place  := jt.offset + ti * 4
-					entry  := place
+					if cg.release {
+						for _ in 0..<8 {
+							if u32(target) >= fn.block_count || em.block_forward[target] == 0 do break
+							target = ir.Block_Id(em.block_forward[target] - 1)
+						}
+					}
+					place := jt.offset + ti * width
+					entry := 0 if absolute else place
 					if u32(target) < fn.block_count && em.block_emitted[target] do entry += em.block_offsets[target] - sym.code_offset
 					raw[place + 0] = u8(entry & 0xFF)
 					raw[place + 1] = u8((entry >> 8) & 0xFF)
@@ -5352,7 +5378,7 @@ ssa_emit_procedure :: proc(cg: ^backend.Codegen, sym_id: u32) -> bool #no_bounds
 				}
 			}
 
-			area := backend.rodata_add_jump_tables(cg, transmute(string) raw, sym_id)
+			area := backend.rodata_add_jump_tables(cg, transmute(string) raw, sym_id, absolute)
 
 			for pi in u32(0)..<em.area_patch_count {
 				if em.area_patches[pi] < cg.patch_count do cg.patches[em.area_patches[pi]].target = area
@@ -5471,6 +5497,18 @@ ssa_emit_blocks :: proc(em: ^Ssa_Emitter, use_counts: []u32, $record_source_plac
 		list       := &fn.block_instructions[blk]
 		skip_cmp_v := em.fused_compares[blk]
 		ops        := fn.ops
+		em.dispatch_select = ir.NO_VALUE
+		if cg.release && list.count > 0 {
+			terminator := list.items[list.count - 1]
+			if ops[terminator] == .Switch {
+				value := ir.ir_operand(fn, ir.Value_Id(fn.operand_a[terminator]))
+				if ops[value] == .Convert do value = ir.ir_operand(fn, ir.Value_Id(fn.operand_a[value]))
+				if ops[value] == .Load {
+					address := ir.ir_operand(fn, ir.Value_Id(fn.operand_c[value]))
+					if address != ir.NO_VALUE && ops[address] == .Select do em.dispatch_select = address
+				}
+			}
+		}
 
 		k := u32(0)
 

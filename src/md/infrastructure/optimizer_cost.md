@@ -59,6 +59,53 @@ Never speculate a trap, a volatile access or an effect. Evaluate cache locality 
 A future optional profile needs stable identities and a source fingerprint. Reject stale records.
 Keep profiling and expensive schedule exploration out of the default release budget.
 
+### Work between indirect jumps
+
+A jump table can target a phi copy block instead of the case body. A reload in that block
+delays the first address calculation of the case. In a dispatch loop, spilling a loop phi
+also adds traffic to each back edge and each use of the phi. Count both costs separately.
+
+Compare allocation based on the full live interval with allocation that uses exact
+interference inside each block. Prefer a shared register for a phi and its incoming values
+when their live ranges do not meet. Account for register clobbers and parallel phi copies.
+Any additional allocation work must have a fixed bound.
+
+When a table index reads through the old address, put that load before a pure increment
+that produces the address for the outgoing edges. This lets both addresses share a register.
+Do not move the load or change the order of effects.
+
+For table selection, compare a relative entry plus an add with a direct pointer load.
+Keep relative entries when the output cannot represent a relocatable code pointer.
+For a byte index, compare a guard with filling the remaining entries with the default
+target. The full table ran slower in the interpreter and increased its executable by 32 KiB.
+
+Extending an integer load directly to the signedness of its sole same-width user saved
+instructions in the interpreter. It did not save cycles, so keep the original selection.
+Compare a branch and conditional move when a select feeds the address of the table
+index load. A predicted branch can let the load start before the comparison resolves.
+
+The original interpreter stored its next address before dispatch and often loaded it in a
+separate edge block. Scheduling the index load first lets the address update share the
+old register. The table then skips the empty edge block. A conditional move still put
+the selected address behind the comparison. A branch removes that dependency when
+one input already holds the result register.
+
+The original DFA spilled four of five outer-loop values. Exact interference placed all of
+them in registers. A table of pointers removed the load and add as separate instructions.
+
+On the Xeon E-2388G, compare the candidate with `bec7caf3` and Clang 18.1.8
+(`-O2 -march=x86-64`). Run on CPU 4 with ASLR off. Rotate the run order across
+21 stack positions, spaced by 16 bytes. All outputs match. Cycles and instructions
+are user-mode medians, in millions. Ratios compare paired runs.
+
+| Program | Reference cycles | Candidate cycles | Clang cycles | Candidate vs reference | Candidate vs Clang | Wins vs Clang |
+|---|---:|---:|---:|---:|---:|---:|
+| `threaded_vm` | 151.84 | 114.13 | 129.10 | −24.85% | −11.59% | 21/21 |
+| `cfg_dfa` | 515.63 | 442.15 | 446.75 | −14.31% | −0.86% | 20/21 |
+
+Instruction counts fell from 353.41 to 264.00 million on the interpreter and from
+747.34 to 596.48 million on the DFA. Clang used 370.94 and 584.31 million.
+
 ## Byte interval branches on amd64
 
 The lexer in `words` reads each byte once but uses two comparisons to classify it.
