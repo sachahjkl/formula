@@ -198,6 +198,7 @@ Groups override EditorConfig. Individual switches override groups. The last choi
 | A1013 | Use a compound assignment | none |
 | A1014 | Remove `else` after an unconditional return | none |
 | A1015 | Remove a neutral boolean operand | none |
+| A1016 | Omit a final success member of an `@(error)` enum | none |
 | A2001 | Self-assignment | none |
 | A2002 | Identical branches | none |
 | A2003 | Repeated condition | none |
@@ -822,7 +823,7 @@ A result exposes `declarations`, `inputs`, `modifications`, `procedures`, `forei
 - **Explicit conversions**: no implicit narrowing or mixed-sign conversions. Use `int(x)`, `u32(x)`, `f64(x)`, or `transmute(T)x`.
 - **Zero-initialization**: uninitialized variables `x: T` start at all-zero bytes.
 - **Read-only `context`**: never assign `context.field = v`; open a `push_context(field = v) { ... }` block.
-- **Explicit errors**: return `(value, ok)` or `(value, err)` and propagate with `or_return`. Mark the error enum with `@(error)` and give success a named zero. Use `_` to discard an error explicitly.
+- **Explicit errors**: mark the error enum with `@(error)` and give success a named zero. For `(int, Count_Error)`, use `return count` for success and `return 0, .Invalid` for failure. A call that supplies both results forwards its error. Use `or_return` to propagate a failure. For `(value, ok)`, always supply the Boolean. Use `_` to discard an error explicitly.
 - **Memory**: no hidden GC or implicit heap allocations. Use stack buffers, slices, `Allocator = context.allocator`, or explicit arenas (`std:memory` `Growing_Arena` and fixed `Arena`).
 - **Bounds checks**: array and slice indexing traps on out-of-bounds access unless wrapped in `#no_bounds_check`.
 - **Naming**: use complete English words in Formula procedures, parameters, fields, and locals (`descriptor`, `buffer`, `timestamp`, `memory`) instead of terse abbreviations (`fd`, `buf`, `ts`, `mem`); keep foreign ABI names only in platform binding modules.
