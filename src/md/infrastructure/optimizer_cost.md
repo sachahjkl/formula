@@ -79,6 +79,28 @@ The emitted tokenizer still reloads spilled loop state. The interval rule does n
 A second run over 21 stack positions confirmed a 3.84% paired reduction for `words` (20 wins).
 The reference, candidate and Clang medians were 570.91, 548.91 and 480.00 million cycles.
 
+## Fusion of a local append chain and its reader
+
+An append chain can build a short prefix of a private stack array. Each branch appends at most one element.
+When the next loop reads the prefix in order, place one copy of the loop body on each append edge.
+Keep the append conditions and the order of the consumer's memory effects. Remove the array and the loop index.
+
+Require a zero initial count, unit increments, and a chain of branches that skip or append one element.
+Require integer operations that cannot trap between appends. A later append cannot read memory that the consumer changes.
+Check the entire procedure for additional uses of the scratch slot and the count. Bound the number of copies and the body size.
+The capacity must cover all possible appends. The consumer must read each index once and must have no other entry or exit.
+Carry its accumulator through the same joins as the append chain. An empty prefix retains its initial accumulator.
+
+An experiment folded an adjacent nonvolatile byte load into its only branch.
+It saved 46 million instructions on BFS, but used 3.06% more user cycles than fusion alone. Keep the separate load.
+Fold a full-width address addition into a cloned byte load in the same block. This removes the address temporary
+when the load is its only use. Keep the width of the address arithmetic.
+
+On CPU 2, the reference at `bec7caf3`, the candidate, and Clang 18.1.8 took median user cycles of
+1,218.65, 987.47 and 1,009.47 million, respectively. All 15 runs per executable produced the same checksum.
+The candidate reduced paired median cycles by 19.13% against the reference (15 wins) and by 2.40% against Clang (13 wins).
+Clang used `-O2 -march=x86-64`. Each set used the same stack padding for all executables, with ASLR off.
+
 ## Rejected loop constant sharing
 
 The local float constant reuse at `fa09a106` removed 6.8% of the instructions in `ecs_soa`.
