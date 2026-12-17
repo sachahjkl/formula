@@ -587,13 +587,18 @@ The migration checks passed.
 ### Windows application links and Wine runs
 
 An isolated build linked three x86-64 PE32+ GUI executables with `lld-link` and the Windows SDK and CRT from xwin.
+It used Trame `36787c04`, Plume `98627fb2b`, Tower `e66b37c81` and Wren `6427839bd`.
+The compiler digest matched the one recorded for Formula `aa270fa8`.
 Plume produced 32,785,920 bytes, Tower 59,381,248 bytes and Wren 118,633,472 bytes.
 The build used Rust 1.99.1 with `cargo xwin --locked`, AVX2 for Tower's libwebp and SSE4.1 for Wren.
 It used pinned Lexbor with shims and a copy of Ghostty without the duplicate `compiler_rt.obj` supplied by Rust.
 These build adjustments were local to the experiment.
 
 Under Wine on Xvfb, Plume and Tower returned status zero for `--version`.
-Eight targeted Plume tests passed. Nine targeted Tower tests passed and one rendering test failed at `bench_test.fm:177`.
+Eight targeted Plume tests passed. Nine targeted Tower tests passed and one failed.
+The Tower filter `markdown_artifact_link` passed two of three tests.
+In `markdown_artifact_link_uses_the_authenticated_bundle`, `render.init_offscreen` returned false at `src/bench_test.fm:177`.
+The trace did not identify the cause. Only Plume reported `DXGI gives no factory`.
 Wren passed six testhost, 34 host, 24 profile and 18 HTTP cache tests.
 Wine lacked `SensApi.dll`. Only a diagnostic build with `/delayload:SensApi.dll` ran Wren's `--version` and eight selected browser tests successfully.
 The full browser run stopped at Wine's unimplemented `SystemTimeToTzSpecificLocalTimeEx`.
