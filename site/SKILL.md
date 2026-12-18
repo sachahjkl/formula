@@ -654,6 +654,7 @@ main :: proc() {
 - `#load("path")` embeds file bytes at compile time.
 - `#assert(cond)` checks a compile-time invariant.
 - `#config(NAME, default)` reads `--define NAME=value`.
+- `#config(FORMULA_BUILD_VERSION, "unknown")` gives the version and commit shown by `formula --version`. A define cannot override this string. Older compilers without this built-in key use the default when no define is set.
 - `#location()` is its own `Source_Place`; `#location(name)` or `#location(module.name)` is the place of a declaration (its file, the line and column of its name, the name of a procedure).
 
 ### Typed Compile-Time Notes (`@(...)`) and `base:compiler` Introspection
