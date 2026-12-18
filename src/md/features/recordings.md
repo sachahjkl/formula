@@ -84,6 +84,12 @@ Global flags
   --threads <N>                 Worker threads              all cores
   -q, --quiet   -v, --verbose
 
+Examples
+  $ formula init my_app
+  $ formula check my_app/src
+  $ formula run my_app/src
+  $ formula build my_app/src --release -o my_app/hello
+
 Run formula <command> --help for the flags of a command.
 ```
 
@@ -119,8 +125,8 @@ Modules
       --collection <name=dir>  Map an import collection
 
 Examples
-  $ formula build examples/hello/src/hello.fm
-  $ formula build src/driver -O -o build/formula
+  $ formula build my_app/src -o my_app/hello-debug
+  $ formula build my_app/src --release -o my_app/hello
 ```
 
 - The flags of the command only, in the groups Output, Target, Optimization and Modules, each with its default.
