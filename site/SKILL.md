@@ -828,11 +828,12 @@ A result exposes `declarations`, `inputs`, `modifications`, `procedures`, `forei
 
 - **Bitwise NOT on untyped constants**: `~3` is rejected because untyped constants have no width. Write `~int(3)` or `~u32(3)`.
 - **Explicit conversions**: no implicit narrowing or mixed-sign conversions. Use `int(x)`, `u32(x)`, `f64(x)`, or `transmute(T)x`.
-- **Zero-initialization**: uninitialized variables `x: T` start at all-zero bytes.
+- **Zero-initialization**: declarations such as `x: T` start at zero. If you use `x: T = ---`, write the value before reading it.
 - **Read-only `context`**: never assign `context.field = v`; open a `push_context(field = v) { ... }` block.
 - **Explicit errors**: mark the error enum with `@(error)` and give success a named zero. For `(int, Count_Error)`, use `return count` for success and `return 0, .Invalid` for failure. A call that supplies both results forwards its error. Use `or_return` to propagate a failure. For `(value, ok)`, always supply the Boolean. Use `_` to discard an error explicitly.
-- **Memory**: no hidden GC or implicit heap allocations. Use stack buffers, slices, `Allocator = context.allocator`, or explicit arenas (`std:memory` `Growing_Arena` and fixed `Arena`).
-- **Bounds checks**: array and slice indexing traps on out-of-bounds access unless wrapped in `#no_bounds_check`.
+- **Memory**: use stack buffers or explicit allocation calls. Copying a slice keeps shared storage. Keep that storage live, including across calls and until concurrent users finish.
+- **Bounds checks**: a direct constant index into a fixed array can be rejected at compile time. An out-of-range runtime array or slice index traps unless bounds checks are disabled. The check does not validate the backing address.
+- **Memory reference**: see the guide for [storage and lifetimes](https://formula.modus.systems/guide/#storage-and-lifetimes), [aliasing](https://formula.modus.systems/guide/#aliasing), [shared memory](https://formula.modus.systems/guide/#concurrency), and [failure kinds](https://formula.modus.systems/guide/#failure-kinds).
 - **Naming**: use complete English words in Formula procedures, parameters, fields, and locals (`descriptor`, `buffer`, `timestamp`, `memory`) instead of terse abbreviations (`fd`, `buf`, `ts`, `mem`); keep foreign ABI names only in platform binding modules.
 - **Compiler test files (`formula test`)**, tests as code:
   - `@(test) test_add :: proc(t: ^testing.T) { testing.expect_value(t, add(1, 2), 3) }` (`#import "std:testing"`; each mode runs it)

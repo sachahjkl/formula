@@ -592,6 +592,8 @@ Body_Checker :: struct {
 	quality_shadowed_local: bool,
 	// The walk of the writes of the body (src/checker/flow.fm).
 	flow: Body_Flow,
+	closure_branches: ^Closure_Branches,
+	closure_journal: collections.Stack(Closure_Change),
 	// The argument of `windows.available` is checked: a name of a weak import there is no use (`import_reference`).
 	in_import_available:  bool,
 	parallel_depth:       u32,
@@ -666,6 +668,8 @@ body_checker_init :: proc(bc: ^Body_Checker, program: ^Program, file_index: File
 	bc.check_levels.capacity     = 0
 	bc.check_levels.grown        = false
 	bc.check_levels.allocator    = stacks
+	bc.closure_branches          = nil
+	bc.closure_journal           = { allocator = stacks }
 	bc.compound_states.count     = 0
 	bc.compound_states.capacity  = 0
 	bc.compound_states.grown     = false
@@ -1671,22 +1675,47 @@ slice_assignment :: proc(p: ^Program, file: File_Id, node: u32) -> (element: Typ
 	return element_type, .Assign, f.ast.nodes[n.a].kind == .Expr_Slice || (right.kind == .Expr_Binary && slice_elemwise_op_valid(p, element_type, f.ast.tokens[right.token].kind))
 }
 
-expr_holds_local_closure :: proc(p: ^Program, file_index: File_Id, node: u32) -> bool {
-	if node == parser.NO_NODE do return false
+// For a value block or a conditional, reuse the closure bit of the procedure literal.
+NODE_FLAG_LOCAL_CLOSURE_VALUE :: parser.NODE_FLAG_CLOSURE
+
+record_local_closure_value :: proc(flags: ^u64, holds: bool) {
+	if ((flags^ & NODE_FLAG_LOCAL_CLOSURE_VALUE) != 0) != holds do flags^ ~= NODE_FLAG_LOCAL_CLOSURE_VALUE
+}
+
+expr_holds_local_closure :: proc(p: ^Program, file_index: File_Id, root: u32) -> bool {
+	if root == parser.NO_NODE do return false
 	f := &p.files[file_index]
-	n := f.ast.nodes[node]
-	if n.kind == .Expr_Proc_Lit && (n.flags & parser.NODE_FLAG_CLOSURE) != 0 {
-		nsym := f.node_symbols[node]
-		if nsym > 0 && nsym < p.symbol_count && p.symbols[nsym].kind == .Proc && p.symbols[nsym].kind_data.procedure.closure_info_id != 0 {
-			return p.closures[p.symbols[nsym].kind_data.procedure.closure_info_id - 1].capture_count > 0
-		}
-	} else if n.kind == .Expr_Ident {
-		nsym := f.node_symbols[node]
-		if nsym >= LOCAL_SYMBOL_BASE {
-			lid := nsym - LOCAL_SYMBOL_BASE
-			if lid < p.local_count do return p.locals[lid].holds_local_closure
+	value_kind := p.types[type_unwrap_distinct(p, f.node_types[root])].kind
+	if value_kind != .Closure && value_kind != .Any && value_kind != .Union do return false
+	node := root
+
+	for node != parser.NO_NODE && f.node_types[node] != TYPE_INVALID {
+		expression := f.ast.nodes[node]
+		symbol     := f.node_symbols[node]
+		switch expression.kind {
+		case .Expr_Proc_Lit:
+			if (expression.flags & parser.NODE_FLAG_CLOSURE) == 0 || symbol == 0 ||
+				symbol >= p.symbol_count || p.symbols[symbol].kind != .Proc do return false
+			closure := p.symbols[symbol].kind_data.procedure.closure_info_id
+			return closure != 0 && p.closures[closure - 1].capture_count > 0
+		case .Expr_Ident:
+			if symbol < LOCAL_SYMBOL_BASE do return false
+			local := symbol - LOCAL_SYMBOL_BASE
+			return local < p.local_count && p.locals[local].holds_local_closure
+		case .Expr_Block, .Expr_Ternary:
+			return (expression.flags & NODE_FLAG_LOCAL_CLOSURE_VALUE) != 0
+		case .Expr_Cast, .Expr_Call:
+			if expression.kind == .Expr_Call && !node_sym_is_type(symbol) do return false
+			target := p.types[type_unwrap_distinct(p, f.node_types[node])].kind
+			if target != .Closure && target != .Any && target != .Union do return false
+			node = expression.b
+		case .Expr_Transmute:
+			node = expression.b
+		case:
+			return false
 		}
 	}
+
 	return false
 }
 
@@ -1946,6 +1975,8 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 		// scope of each initializer stays open to the end of the chain.
 		scopes := 0
 		clause := node
+		closure_branches: Closure_Branches = ---
+		closure_begin_branches(bc, &closure_branches, n.token)
 		// The writes of each branch, which the path after the `if` joins (src/checker/flow.fm). A branch that writes
 		// nothing and goes on costs the comparisons here.
 		branches: Flow_Branches = ---
@@ -1966,6 +1997,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			if bc.flow.on {
 				branches.journal = bc.flow.journal.count
 			}
+			closure_start := bc.closure_journal.count
 			check_stmt(bc, cn.b)
 			if bc.flow.on {
 				if bc.flow.journal.count != branches.journal do flow_branch_end(bc, &branches)
@@ -1973,6 +2005,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 				else do bc.flow.reachable = branches.reachable
 			}
 			clause = cn.c if clause == node else cn.next
+			closure_next_arm(bc, closure_start)
 			if clause == parser.NO_NODE || bc.hit_polymorphic_call || p.parallel_abort do break
 			if f.ast.nodes[clause].kind != .If_Clause {
 				has_else = true
@@ -1999,6 +2032,8 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 				bc.flow.reachable = branches.quiet || (!has_else && branches.reachable)
 			}
 		}
+
+		closure_join_if(bc, &closure_branches, node)
 
 		for _ in 0..<scopes do body_pop_scope(bc)
 	case .Stmt_When:
@@ -2696,7 +2731,7 @@ check_statement_variable_declaration :: proc(bc: ^Body_Checker, node: u32) {
 		if is_static && bc.scope_count > 0 && body_bindings(bc)[bc.scope_count - 1].local_id == lid do body_bindings(bc)[bc.scope_count - 1].marks |= BINDING_UNTRACKED
 		if bc.flow.on && !is_static do flow_declare(bc, lid, n.a, n.c)
 		if n.c != parser.NO_NODE && expr_holds_local_closure(p, bc.file_index, n.c) {
-			p.locals[lid].holds_local_closure = true
+			closure_write(bc, lid, true)
 		}
 		if is_static {
 			if p.parallel_mode {
@@ -2757,6 +2792,7 @@ check_statement_variable_declaration :: proc(bc: ^Body_Checker, node: u32) {
 			}
 			lid := body_add_variable(bc, vname, vt)
 			if bc.flow.on do flow_declare(bc, lid, lhs_cur, rhs_cur)
+			closure_write(bc, lid, expr_holds_local_closure(p, bc.file_index, rhs_cur))
 			f.node_symbols[lhs_cur] = LOCAL_SYMBOL_BASE + lid
 			f.node_types[lhs_cur]   = p.locals[lid].type_id
 			lhs_cur = fn.next
@@ -2977,7 +3013,7 @@ check_statement_assignment :: proc(bc: ^Body_Checker, node: u32) {
 					if f.ast.nodes[n.a].kind == .Expr_Ident && f.node_symbols[n.a] >= LOCAL_SYMBOL_BASE {
 						alid := f.node_symbols[n.a] - LOCAL_SYMBOL_BASE
 						if alid < p.local_count {
-							p.locals[alid].holds_local_closure = expr_holds_local_closure(p, bc.file_index, n.b)
+							closure_write(bc, alid, expr_holds_local_closure(p, bc.file_index, n.b))
 						}
 					}
 				}
@@ -2990,6 +3026,13 @@ check_statement_assignment :: proc(bc: ^Body_Checker, node: u32) {
 		// Parallel multi-assignment `p, q = q, p`.
 		lhs_cur := n.a
 		rhs_cur := n.b
+		Closure_Write :: struct {
+			local: u32,
+			holds_local_closure: bool,
+		}
+		inline_writes: [4]Closure_Write = ---
+		closure_writes := collections.stack_make(inline_writes, memory.arena_allocator(p.arena))
+		defer collections.stack_release(&closure_writes)
 
 		for lhs_cur != parser.NO_NODE && rhs_cur != parser.NO_NODE {
 			lt := check_assignment_target(bc, lhs_cur, TYPE_INVALID)
@@ -2998,13 +3041,17 @@ check_statement_assignment :: proc(bc: ^Body_Checker, node: u32) {
 			rt := check_expr(bc, rhs_cur, lt)
 			if !bc.hit_polymorphic_call && lt != TYPE_INVALID && rt != TYPE_INVALID && !types_assignable(p, lt, rt) {
 				program_error_type(p, bc.file_index, error_place_node(rhs_cur), "value", rt, lt)
-			} else if !bc.hit_polymorphic_call {
+			} else if !bc.hit_polymorphic_call && lt != TYPE_INVALID && rt != TYPE_INVALID {
 				checker_record_any_coercion(bc, rhs_cur, lt, rt)
 				maybe_register_closure_coercion(p, lt, rt, bc.file_index, rhs_cur, bc.module_index)
 				if f.ast.nodes[lhs_cur].kind == .Expr_Ident && f.node_symbols[lhs_cur] >= LOCAL_SYMBOL_BASE {
 					alid := f.node_symbols[lhs_cur] - LOCAL_SYMBOL_BASE
 					if alid < p.local_count {
-						p.locals[alid].holds_local_closure = expr_holds_local_closure(p, bc.file_index, rhs_cur)
+						holds := expr_holds_local_closure(p, bc.file_index, rhs_cur)
+						if !collections.stack_push(&closure_writes, Closure_Write {local = alid, holds_local_closure = holds}) {
+							program_error(p, bc.file_index, n.token, "the arena of the checker is exhausted", "E5004")
+							return
+						}
 					}
 				}
 			}
@@ -3014,6 +3061,11 @@ check_statement_assignment :: proc(bc: ^Body_Checker, node: u32) {
 
 		if lhs_cur != parser.NO_NODE || rhs_cur != parser.NO_NODE {
 			program_error(p, bc.file_index, n.token, "multi-assignment count does not match rhs count", "E5034")
+			return
+		}
+		// Each source in a swap reads the state before any target changes.
+		for write in closure_writes.items[:closure_writes.count] {
+			closure_write(bc, write.local, write.holds_local_closure)
 		}
 	} else {
 		rhs_type := TYPE_INVALID

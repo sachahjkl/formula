@@ -1,0 +1,158 @@
+#module checker
+
+#import "std:collections"
+#import "std:lang/parser"
+#import "std:memory"
+
+Closure_Branches :: struct {
+	parent: ^Closure_Branches,
+	start:  u32,
+	arm:    u32,
+	token:  u32,
+}
+
+Closure_Change :: struct {
+	local:    u32,
+	arm:      u32,
+	previous: bool,
+}
+
+closure_begin_branches :: proc(bc: ^Body_Checker, branches: ^Closure_Branches, token: u32) {
+	branches^ = {parent = bc.closure_branches, start = bc.closure_journal.count, .token}
+	bc.closure_branches = branches
+}
+
+closure_write :: proc(bc: ^Body_Checker, local: u32, holds: bool) {
+	p        := bc.program
+	previous := p.locals[local].holds_local_closure
+	if previous == holds do return
+	if branches := bc.closure_branches; branches != nil {
+		journal := &bc.closure_journal
+		if !collections.stack_push(journal, Closure_Change { .local, arm = branches.arm, .previous }) {
+			program_error(p, bc.file_index, branches.token, "the arena of the checker is exhausted", "E5004")
+			return
+		}
+	}
+	p.locals[local].holds_local_closure = holds
+}
+
+// Keep the rollback in the journal: the next condition reads the restored bindings.
+closure_next_arm :: proc(bc: ^Body_Checker, start: u32) {
+	bc.closure_branches.arm += 1
+	journal := &bc.closure_journal
+
+	for index := journal.count; index > start; {
+		index -= 1
+		change := journal.items[index]
+		closure_write(bc, change.local, change.previous)
+	}
+}
+
+// Replace each arm number with the count of paths that already reached the join at that point.
+// Check fallthrough only when some provenance changed.
+closure_count_exits :: proc(bc: ^Body_Checker, start, node: u32) -> u32 {
+	p       := bc.program
+	f       := &p.files[bc.file_index]
+	journal := &bc.closure_journal
+	clause  := node
+	arm     := u32(0)
+	exits   := u32(0)
+	index   := start
+
+	for clause != parser.NO_NODE && (clause == node || f.ast.nodes[clause].kind == .If_Clause) {
+		for index < journal.count && journal.items[index].arm == arm {
+			journal.items[index].arm = exits
+			index += 1
+		}
+
+		current := &f.ast.nodes[clause]
+		if stmt_can_fallthrough(p, bc.file_index, current.b) do exits += 1
+		clause = current.c if clause == node else current.next
+		arm += 1
+	}
+	// The remaining changes belong to the final else or its implicit empty arm.
+	for index < journal.count {
+		journal.items[index].arm = exits
+		index += 1
+	}
+	if stmt_can_fallthrough(p, bc.file_index, clause) do exits += 1
+	return exits
+}
+
+closure_join_if :: proc(bc: ^Body_Checker, branches: ^Closure_Branches, node: u32) {
+	bc.closure_branches = branches.parent
+	if bc.closure_journal.count == branches.start do return
+	exits := u32(0)
+	if !bc.program.parallel_abort && !bc.hit_polymorphic_call do exits = closure_count_exits(bc, branches.start, node)
+	closure_merge_branches(bc, branches, exits)
+}
+
+closure_value_reaches_join :: proc(p: ^Program, file: File_Id, node: u32) -> bool {
+	expression := &p.files[file].ast.nodes[node]
+	if expression.kind == .Expr_Block do return stmt_can_fallthrough(p, file, expression.a)
+	return true
+}
+
+closure_join_ternary :: proc(bc: ^Body_Checker, branches: ^Closure_Branches, node: u32, needs_choice: bool) -> (value: i64, known: bool) {
+	bc.closure_branches = branches.parent
+	journal := &bc.closure_journal
+	changed := journal.count != branches.start
+	if !changed && !needs_choice do return 0, false
+	p := bc.program
+	if p.parallel_abort || bc.hit_polymorphic_call {
+		closure_merge_branches(bc, branches, 0)
+		return 0, false
+	}
+	expression := &p.files[bc.file_index].ast.nodes[node]
+	value, known = eval_const_int(p, bc.file_index, expression.a)
+	if changed {
+		first_reaches  := (!known || value != 0) && closure_value_reaches_join(p, bc.file_index, expression.b)
+		second_reaches := (!known || value == 0) && closure_value_reaches_join(p, bc.file_index, expression.c)
+		if !first_reaches {
+			for index in branches.start..<journal.count {
+				journal.items[index].arm = 0
+			}
+		}
+		closure_merge_branches(bc, branches, u32(first_reaches) + u32(second_reaches))
+	}
+	return value, known
+}
+
+Closure_Join :: struct {
+	next_exit: u32,
+	holds:     bool,
+}
+
+closure_merge_branches :: proc(bc: ^Body_Checker, branches: ^Closure_Branches, exits: u32) {
+	journal := &bc.closure_journal
+	p := bc.program
+	joined := collections.Map(u32, Closure_Join) { allocator = memory.arena_allocator(p.arena) }
+	defer collections.map_destroy(&joined)
+	failed := false
+
+	// Each bit covers the interval up to the next change of that local. It contributes
+	// only if a falling-through arm ended in that interval.
+	for journal.count > branches.start {
+		journal.count -= 1
+		change := journal.items[journal.count]
+		holds  := p.locals[change.local].holds_local_closure
+		p.locals[change.local].holds_local_closure = change.previous
+		if exits == 0 || failed do continue
+		join, found := collections.map_get(&joined, change.local)
+		if !found do join.next_exit = exits
+		join.holds     = join.holds || (holds && change.arm < join.next_exit)
+		join.next_exit = change.arm
+		if collections.map_set(&joined, change.local, join) != .None {
+			program_error(p, bc.file_index, branches.token, "the arena of the checker is exhausted", "E5004")
+			failed = true
+		}
+	}
+
+	if failed do return
+	for entry in joined.entries {
+		if entry.state != .Occupied do continue
+		join := entry.value
+		incoming := p.locals[entry.key].holds_local_closure
+		closure_write(bc, entry.key, join.holds || (join.next_exit != 0 && incoming))
+	}
+}
