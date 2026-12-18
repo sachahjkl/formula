@@ -24,6 +24,8 @@ The documentation system turns compiler facts and plain `//` comments into a sta
 - **Backticked symbol references.** Inside doc comments, `` `Name` `` or `` `mod.Name` `` resolves against the symbols of the current module and all documented modules. Resolved references render as clickable links with hover tooltips showing the target signature and first doc sentence.
 - **Runnable example blocks.** A fenced ```` ```formula ```` block inside a doc comment is a runnable example. Each example must compile and run under `formula` (returning `0` or passing `#assert` / `assert` checks). The project tool extracts and runs every example during verification so examples cannot drift from the language or libraries.
 
+The docs check extracts every Formula block from the guide HTML and decodes it with the site highlighter's decoder. It runs standalone programs, checks their exit status, and runs the test examples with `formula test`. It supplies local files for the build and module examples and selects the foreign library check for the host. A failed check gives the source location of the block.
+
 ## Compiler commands (`src/driver/docs.fm`)
 
 - **`formula docs [--private] <folder_or_file|base:builtin|base:intrinsics|base:compiler>`** runs the real front end (`Source`, `Program`, `Types`, with `check_only = true`) and writes deterministic JSON to stdout:
