@@ -1,0 +1,118 @@
+name: Differential fuzzing
+
+on:
+  schedule:
+    - cron: '17 0,6,12,18 * * *'
+  workflow_dispatch:
+    inputs:
+      cases_per_shard:
+        description: Cases per shard (1–1000)
+        type: number
+        default: 1000
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    name: Linux shard ${{ matrix.shard }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    defaults:
+      run:
+        shell: bash
+    env:
+      SHARD: ${{ matrix.shard }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Reserve the shard's seed range
+        id: reserve
+        env:
+          CASES: ${{ github.event_name == 'schedule' && '1000' || toJSON(inputs.cases_per_shard) }}
+        run: |
+          if [[ ! "$CASES" =~ ^[1-9][0-9]{0,3}$ ]] || (( CASES > 1000 )); then
+            echo '::error::cases_per_shard must be an integer from 1 to 1000'
+            exit 1
+          fi
+          if (( GITHUB_RUN_ATTEMPT > 100 )); then
+            echo '::error::Each run reserves at most 100 attempts'
+            exit 1
+          fi
+          first_seed=$((1000000000000 + ((GITHUB_RUN_NUMBER - 1) * 100 + GITHUB_RUN_ATTEMPT - 1) * 8000 + SHARD * 1000))
+          {
+            printf 'FIRST_SEED=%s\n' "$first_seed"
+            printf 'CASE_COUNT=%s\n' "$CASES"
+          } >> "$GITHUB_ENV"
+          mkdir -p build/campaign
+          touch build/campaign/fuzz.log
+      - uses: sachahjkl/deployment-actions/.github/actions/setup-nix@5bd383e49d4d0c8e0ee557821bfac0a71528a980
+      - name: Bootstrap formulatool and verify the compiler fixed points
+        run: |
+          nix develop -c bash -c '
+            set -euo pipefail
+            sh bootstrap/linux/bootstrap.sh build/bootstrap
+            ./build/bootstrap/stages/bootstrap --threads 1 build src/driver -o build/formula-debug
+            ./build/formula-debug build tools/formulatool/build.fm --release --out build
+            ./build/formulatool build
+          '
+      - name: Run the differential fuzzer
+        id: fuzz
+        timeout-minutes: 50
+        env:
+          WINEPREFIX: ${{ runner.temp }}/wineprefix
+          WINEDEBUG: '-all'
+        run: |
+          nix develop .#fuzz -c ./build/formulatool fuzz \
+            --seed "$FIRST_SEED" --count "$CASE_COUNT" --seconds 2400 2>&1 | tee build/campaign/fuzz.log
+      - name: Record completed cases
+        if: always() && steps.reserve.outcome == 'success'
+        env:
+          FUZZ_OUTCOME: ${{ steps.fuzz.outcome }}
+        run: |
+          log=build/campaign/fuzz.log
+          # A checkpoint counts only finished cases, even if the fuzzer never prints its final summary.
+          read -r completed final < <(awk '
+            /^fuzz: [0-9]+ cases, [0-9]+ findings$/ { completed = $2 }
+            /^fuzz: [0-9]+ cases in / { completed = $2; final = 1 }
+            END { print completed + 0, final ? "true" : "false" }
+          ' "$log")
+          if (( completed > CASE_COUNT )) ||
+            { (( completed > 0 )) && ! grep -Eq "^fuzz: seeds from $FIRST_SEED, builds: .*release --target windows$" "$log"; }; then
+            echo '::error::The fuzzer log does not match the assigned seeds or required oracles'
+            completed=0
+            final=false
+            FUZZ_OUTCOME=invalid
+          fi
+          # jq expands its own variables.
+          # shellcheck disable=SC2016
+          jq -n \
+            --arg revision "$GITHUB_SHA" --arg outcome "$FUZZ_OUTCOME" \
+            --argjson run "$GITHUB_RUN_NUMBER" --argjson attempt "$GITHUB_RUN_ATTEMPT" \
+            --argjson shard "$SHARD" --argjson first_seed "$FIRST_SEED" \
+            --argjson assigned "$CASE_COUNT" --argjson completed "$completed" --argjson final "$final" \
+            '{revision: $revision, run: $run, attempt: $attempt, shard: $shard,
+              first_seed: $first_seed, assigned: $assigned, completed: $completed,
+              next_seed: ($first_seed + $completed), final: $final, outcome: $outcome}' \
+            > build/campaign/report.json
+          printf 'Shard %s: **%s / %s** cases completed. First seed: %s. Outcome: **%s**.\n' \
+            "$SHARD" "$completed" "$CASE_COUNT" "$FIRST_SEED" "$FUZZ_OUTCOME" >> "$GITHUB_STEP_SUMMARY"
+          if [[ -d build/fuzz/findings ]]; then
+            cp -a build/fuzz/findings build/campaign/
+          fi
+          if [[ "$FUZZ_OUTCOME" == invalid ]] ||
+            { [[ "$FUZZ_OUTCOME" == success ]] && [[ "$final" != true || "$completed" != "$CASE_COUNT" ]]; }; then
+            echo '::error::The shard did not verify every assigned case'
+            exit 1
+          fi
+      - name: Upload the report, log, and findings
+        if: always() && steps.reserve.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-campaign-${{ github.run_number }}-${{ github.run_attempt }}-${{ matrix.shard }}
+          path: build/campaign/
+          if-no-files-found: error
+          retention-days: 90

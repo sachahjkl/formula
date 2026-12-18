@@ -55,6 +55,47 @@ The crash fuzzer stays in each case. It mutates the generated program or a file 
 
 The job `fuzz` of `.github/workflows/ci.yml` runs on Linux for `--seconds 240`, in the dev shell `.#fuzz`, which adds Wine, so the Windows output of each program runs too. Its first seed is `run_number * 1,000,000`: each run of CI explores new programs, and a run never reaches the seeds of the next one. On a finding it fails and uploads `build/fuzz/findings` as the artifact `fuzz-findings`. The job `fuzz-windows` runs the same command for 240 s on the Windows runner, from `run_number * 1,000,000 + 500,000`, with the compiler built for Windows and run there: a fault of the host shows there only, as the start module of 61ea1b4 did. The budget: on 2026-12-10 the job `linux` took 4 min 15 s and the job `windows` 6 min, and the bootstrap 25 s on Linux and 12 s on Windows; a fuzz job of 240 s ends before the job `windows`, so CI takes no longer when it finds nothing. A finding makes it longer by its reductions, about 90 s each on the machine of the owner and at most 300 s. Each fuzz job builds `formulatool` with `stage2` of the seed, then the chain through `formulatool build`, which writes the record of its sources, so `fuzz` takes that compiler with no second build ([selfhost.md](selfhost.md), "A compiler of build/selfhost records its sources").
 
+### Continuous campaign
+
+`.github/workflows/fuzz.yml` runs four times a day on the default branch. Run **Differential fuzzing** manually from the Actions tab to test a specific revision. Set `cases_per_shard` to a number from 1 to 1,000 for a shorter run.
+
+- Eight Linux shards use the same zero-C build and `.#fuzz` shell as CI. Each shard runs all oracles that its host supports, including Windows under Wine. The native Windows CI check still runs separately.
+- A shard reserves 1,000 seeds, even for a shorter run. The first seed is `10^12 + ((run_number - 1) * 100 + run_attempt - 1) * 8000 + shard * 1000`. Shards are numbered 0 to 7, and attempts 1 to 100. A rerun gets new seeds. The high offset keeps campaign seeds outside the CI ranges.
+- A shard stops starting cases after 40 minutes. A 50-minute step timeout limits an overrun. Shards continue when another shard fails. A finding fails its shard and retains the original case, the reduction if available, and the replay instructions if written.
+- Each shard uploads `report.json`, `fuzz.log`, and any files in `findings/`. The report records the revision, attempt, seed range, completed count, and step outcome. It takes the count from the final fuzzer summary or, if that line is absent, from the last 100-case checkpoint. It credits only the completed prefix, including cases with findings. If the runner stops before upload, no artifact is available and the tally gives the shard no credit.
+
+The target is 2,000,000 completed seeds across revisions. At 8,000 completed cases per run, it takes 250 runs, about 63 days at the full schedule. Missed schedules, failures, and short runs extend that time. The target measures cases that ran; it does not certify the current revision or count how many individual oracles passed.
+
+On a 16-thread Xeon E-2388G, a local sample with Wine ran 200 cases in 16.46 seconds, including one reduction. At that rate, 2,000,000 cases take about 46 runner-hours before bootstrap and setup. At 0.5 seconds per case, they take about 278 runner-hours. These estimates sum shard time. Runner speed, Wine startup, timeouts, and reductions determine the actual cost. Each scheduled run has a ceiling of eight runner-hours.
+
+Download each run's records before the 90-day artifact retention period ends. Keep the records from earlier runs if the campaign lasts longer. GitHub disables scheduled workflows in public repositories after 60 days without repository activity. From the repository, use the Actions run ID:
+
+```sh
+gh run download RUN_ID --pattern 'fuzz-campaign-*' --dir records
+jq -s '
+  unique_by(.first_seed) as $shards |
+  if any(range(1; $shards | length); . as $index |
+      $shards[$index - 1].next_seed > $shards[$index].first_seed)
+    then error("overlapping completed seed ranges") else . end |
+  ($shards | map(.completed) | add // 0) as $completed |
+  {
+    shards: ($shards | length),
+    completed: $completed,
+    target: 2000000,
+    remaining: ([2000000 - $completed, 0] | max)
+  }
+' records/*/report.json
+```
+
+For a local shard, use a separate checkout: the fuzzer replaces `build/fuzz/findings` on each invocation. Build the compiler and tool as in CI, then run:
+
+```sh
+WINEPREFIX="$PWD/build/wineprefix" nix develop .#fuzz -c \
+  ./build/formulatool fuzz --seed 1000000000000 --count 30 --seconds 60
+```
+
+Use the recorded revision and `--seed SEED --count 1` to replay a finding. Keep Wine and the same CPU features to reproduce the same set of oracles.
+
 ## Measures
 
 On the machine of the owner (16 threads, avx512f), with stage3_release:
