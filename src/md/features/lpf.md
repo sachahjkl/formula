@@ -64,6 +64,11 @@ Keep the original card if the explanation does not fit.
 Install the language association with the compiler. Editors discover it through LPF without knowing the compiler's name or extensions.
 
 An editor opens a file, but a collection import loads a module. Check the containing module for a file inside a collection.
+For a file outside registered collections, check its logical folder as an application module if its `collections.fm`
+contains a top-level `#collection` declaration, builds for the selected target and is at most 64 KiB.
+Read this file through the source overrides. A folder without this opt-in keeps standalone files isolated.
+Register the root module's collection directives before resolving its imports, regardless of the order of its files.
+Reject collection directives in imported modules.
 Keep the document override, diagnostics and import aliases tied to the exact file. Sibling declarations share the module scope.
 Prefer the logical path's collection. If only the canonical path belongs to a collection, load that folder once.
 Substitute the logical path at the canonical member's place in the load.

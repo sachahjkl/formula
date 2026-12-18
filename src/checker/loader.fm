@@ -24,6 +24,7 @@ LOAD_WORKER_MIN_REMAINING :: 1 * MIB
 LOAD_WAVE_INITIAL_CAP :: 64
 LOAD_PARALLEL_MIN_TASKS :: 4
 LOAD_SIZE_ORDER_MIN_TASKS :: 32
+EDITOR_COLLECTION_FILE_LIMIT :: 64 * 1024
 // Version of the `base:` compiler contract (`base:runtime.BASE_CONTRACT`, `library/base_contract.fm`).
 COMPILER_BASE_CONTRACT :: u64(1)
 TYPE_INFO_SOURCE :: #load("prelude/type_info.fm")
@@ -1346,10 +1347,33 @@ resolve_collection_import :: proc(program: ^Program, file: File_Id, token: u32, 
 	return collection_module_find_or_add(program, joined, name, rest, name), true
 }
 
+@(private = "file")
+register_root_collections :: proc(program: ^Program, module_folder, logical_source: string) {
+	root      := &program.modules[0]
+	allocator := memory.arena_allocator(program.arena)
+
+	for file_index in root.first_file..<root.first_file + root.file_count {
+		file := &program.files[file_index]
+		if !file.ast.has_imports do continue
+		base_folder := path_folder(logical_source) if logical_source != "" && file.path == logical_source else module_folder
+
+		for declaration := file.ast.nodes[file.ast.root].a; declaration != parser.NO_NODE; declaration = file.ast.nodes[declaration].next {
+			node := file.ast.nodes[declaration]
+			if node.kind != .Decl_Collection do continue
+			name     := lexer.token_text(file.ast.source, file.ast.tokens[node.a])
+			raw_path := lexer.token_text(file.ast.source, file.ast.tokens[node.token])
+			folder   := lexer.unescape_string(raw_path, allocator) or_continue
+			if !path_is_absolute(folder) do folder = path_normalize(program.arena, path_join(program.arena, base_folder, folder))
+			program_add_collection(program, name, folder, .Directive)
+		}
+	}
+}
+
 resolve_module_imports :: proc(program: ^Program, module_index: Module_Id, working_directory: string, logical_source := "") -> bool {
 	mod := &program.modules[module_index]
 	module_folder := mod.path
 	if strings.has_suffix(module_folder, ".fm") do module_folder = path_folder(module_folder)
+	if module_index == 0 do register_root_collections(program, module_folder, logical_source)
 	module_owner := private_collection_owner(program, module_folder, working_directory)
 
 	for fi := mod.first_file; fi < mod.first_file + mod.file_count; fi += 1 {
@@ -1368,15 +1392,9 @@ resolve_module_imports :: proc(program: ^Program, module_index: Module_Id, worki
 		for decl != parser.NO_NODE {
 			n := f.ast.nodes[decl]
 			if n.kind == .Decl_Collection {
-				cname     := lexer.token_text(f.ast.source, f.ast.tokens[n.a])
-				raw_path  := lexer.token_text(f.ast.source, f.ast.tokens[n.token])
-				cpath, ok := lexer.unescape_string(raw_path, memory.arena_allocator(program.arena))
-				if ok {
-					resolved := cpath
-					if !path_is_absolute(cpath) {
-						resolved = path_normalize(program.arena, path_join(program.arena, base_folder, cpath))
-					}
-					program_add_collection(program, cname, resolved, .Directive)
+				if module_index != 0 {
+					program_error(program, fid, n.token, "a #collection directive must be in the root module", "E3220")
+					return false
 				}
 			} else if n.kind == .Decl_Import {
 				raw_path     := lexer.token_text(f.ast.source, f.ast.tokens[n.token])
@@ -1463,6 +1481,30 @@ editor_collection_member :: proc(program: ^Program, path: string, canonical: boo
 	return "", ""
 }
 
+@(private = "file")
+editor_application_root :: proc(program: ^Program, folder: string, target: build_tags.Target) -> bool {
+	mark := memory.arena_mark(program.arena)
+	defer memory.arena_reset(program.arena, mark)
+	path := path_join(program.arena, folder, "collections.fm")
+	if !os.is_file(path) do return false
+
+	source, overridden := source_override(program, path)
+	if !overridden {
+		bytes := sys_read_file(program.arena, path, EDITOR_COLLECTION_FILE_LIMIT) or_return
+		source = transmute(string) bytes
+	}
+	if len(source) > EDITOR_COLLECTION_FILE_LIMIT || build_tags.lines_read(target, source).verdict != .Holds do return false
+	allocator := memory.arena_allocator(program.arena)
+	tokens    := lexer.tokenize(source, allocator) or_return
+	ast       := parser.parse_file(source, tokens, allocator) or_return
+
+	for declaration := ast.nodes[ast.root].a; declaration != parser.NO_NODE; declaration = ast.nodes[declaration].next {
+		if ast.nodes[declaration].kind == .Decl_Collection do return true
+	}
+
+	return false
+}
+
 // Loads root (a `.fm` file or module folder) and all transitively imported modules.
 // When `extra_source` is non-empty, appends it as a synthetic file in the root module (used by `run` and `test`).
 // An editor source can load its containing module while retaining the path of its open buffer.
@@ -1531,20 +1573,21 @@ load_program :: proc(program: ^Program, root_path: string, extra_source: string 
 			canonical := path_normalize(program.arena, editor_source.canonical_path)
 			if canonical != norm_root do member, collection = editor_collection_member(program, canonical, true)
 		}
-		if member != "" {
-			target       := build_target_of(program)
-			logical_tags := build_tags.name_tags(norm_root[path_last_sep(norm_root) + 1:])
-			member_tags  := build_tags.name_tags(member[path_last_sep(member) + 1:])
-			if logical_tags.fault == .None && member_tags.fault == .None &&
-			build_tags.name_tags_hold(target, logical_tags) && build_tags.name_tags_hold(target, member_tags) &&
-			build_tags.lines_read(target, editor_source.source).verdict != .Excluded && os.is_file(norm_root) {
-				if member != norm_root {
-					logical_source = norm_root
-					linked_member  = member
-				}
-				norm_root = path_folder(member)
-				program.root_collection = collection
+		candidate    := member if member != "" else norm_root
+		folder       := path_folder(candidate)
+		target       := build_target_of(program)
+		logical_tags := build_tags.name_tags(path_file_name(norm_root))
+		member_tags  := build_tags.name_tags(path_file_name(candidate))
+		if logical_tags.fault == .None && member_tags.fault == .None &&
+		build_tags.name_tags_hold(target, logical_tags) && build_tags.name_tags_hold(target, member_tags) &&
+		build_tags.lines_read(target, editor_source.source).verdict != .Excluded && os.is_file(norm_root) &&
+		(member != "" || editor_application_root(program, folder, target)) {
+			if candidate != norm_root {
+				logical_source = norm_root
+				linked_member  = candidate
 			}
+			norm_root = folder
+			program.root_collection = collection
 		}
 	}
 	root_output_path := program.root_output_path if len(program.root_output_path) > 0 else norm_root
