@@ -4,16 +4,26 @@ Each step adds one capability to a compiler that works, and has the measures tha
 
 ## Now
 
+- **0.24: freeze the language.** Document ownership, lifetimes, aliasing and concurrency in the [language reference](site/guide/index.html). Classify each disputed case as defined, target-specific, rejected or undefined and test each guarantee.
+- **0.24: make compiler failures reproducible.** Run [differential fuzzing](src/md/infrastructure/fuzzing.md) continuously and retain minimized regressions for every compiler fix. Require two million distinct completed seeds, stress tests for malformed and deeply nested inputs, and no open wrong-code or internal compiler errors.
+- **0.24: reproduce the compiler.** Compare debug and release [fixed points](src/md/infrastructure/selfhost.md) on two independent hosts for the same target and inputs. Compare program bytes and diagnostics across thread counts.
 - **Choose optimizations by measured cost.** Compare legal alternatives using [dependency, register and loop costs](src/md/infrastructure/optimizer_cost.md). Keep the release self-build above one million lines per second at the median.
 - **Share the native library with Modus.** Move the native compiler and its pinned toolkit to the same [type descriptors](src/md/features/type_data.md) as the host compiler.
 
 ## Next
 
+- **0.25: audit the standard library.** Review every public module for naming, ownership, failure cleanup, platform support, tested examples and input fuzzing. Resolve gaps that force applications to duplicate foundational operations.
+- **0.26: enforce performance budgets.** Automate comparisons of peak memory, throughput, generated code and incremental LPF latency against a pinned baseline. Track individual outliers on real consumers alongside the [benchmarks](benchmarks/README.md).
+- **0.27: verify developer tools.** Test diagnostics, formatting, refactoring, completion, navigation and signature help on real projects. Verify source breakpoints, stepping and local values on Linux and Windows.
 - **Check vector widths against tile size.** Use the [eight-element column](src/md/infrastructure/optimizer_cost.md#eight-element-column-and-explicit-vector-width) to test a diagnostic before a raw vector access exceeds a known extent. Keep v4 out of AoSoA timing until the benchmark satisfies the precondition.
 - **The native chain on Modus**: run the Formula compiler directly as a native Modus module built by the pure-Formula compiler; the Modus image it builds equals the image built on Linux ([src/md/infrastructure/bootstrap.md](src/md/infrastructure/bootstrap.md)).
 
 ## Later
 
+- **0.28: publish the reference and test onboarding.** Check all examples and search results against the shipped compiler. Have a new user create, build, debug and distribute an application with pinned dependencies from a clean checkout.
+- **0.29: qualify the ecosystem.** Record the exact compiler, dependencies, platforms and results for Formula, Modus, Trame and all Froment applications. Include Wren memory checks, Plume editing, Classeur asynchronous file operations and Ivoire audio.
+- **1.0 RC: qualify one immutable revision.** Require three consecutive releases without breaking language changes and a complete ecosystem pass on each candidate. Block promotion on missing evidence, open correctness defects or unresolved language rules.
+- **1.0: commit to compatibility.** Publish the source compatibility, platform support, deprecation, security reporting and maintenance policies before declaring stability. Additional backends and ARM64 are independent of this decision.
 - **Every nest at any depth**: a walk for each nest that keeps its pending work in a list, so blocks, statements, types and calls of `#run` code have no limit. It waits for a program that reaches a limit ([src/md/infrastructure/compiler_architecture.md](src/md/infrastructure/compiler_architecture.md), "The job system").
 
 ## Maybe

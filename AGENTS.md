@@ -43,6 +43,8 @@ The tests whose result depends on the scheduler of the machine are opt-in, in `t
 
 ## Language of the work
 
+- Freeze syntax and semantics during 1.0 qualification. For an exception, name a real consumer, show its failing case and explain why existing constructs cannot express it.
+- For each compiler fix, keep a regression that fails before the fix. Record the affected guarantee in the reference and intent when the rule needs clarification.
 - Talk to the owner in French. Write files, code, comments and commits in English.
 - The primary compiler in `src/` is pure Formula ([src/md/infrastructure/selfhost.md](src/md/infrastructure/selfhost.md)). The cold-start bootstrap chain in `bootstrap/` builds `build/bootstrap/stages/bootstrap[.exe]` directly from plain-text hexadecimal (`hex0 -> hex2 -> m0 -> proto -> bridge -> seed -> bootstrap`) with zero C compiler ([src/md/infrastructure/bootstrap_seed.md](src/md/infrastructure/bootstrap_seed.md)).
 - Platform code goes in files with a system suffix: `*_linux.fm`, `*_windows.fm`, `*_modus.fm`.
