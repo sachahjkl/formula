@@ -54,6 +54,21 @@ The Modus driver exports a synchronous build. The caller lends sorted files and 
 
 A named build must emit exactly one nonempty file with the requested name and no executable flag. Stage it until all checks pass. The consumer can inspect the bytes and workspace symbols before the compiler releases the arenas. A refusal discards the result.
 
+## Inspecting a closed build
+
+The Build window runs a pure build program from a user-selected project folder on request.
+The worker reads regular files into a sorted, closed input table before compilation. It
+adds the Formula standard library under a reserved virtual folder. Missing files stay
+missing. Skip symlinks, Git metadata and the root build folder. Collection paths must
+refer to supplied files. The closed loader does not discover vendor pins.
+
+Capture named writes through the compiler's output callback. Keep each write in order
+and retain only its size, flags and a bounded prefix. Report workspace procedure ranges
+in image coordinates. The callback has no workspace identity, so do not claim that a
+procedure range identifies bytes in a named output file. Mark writes collected before
+a failure. Copy the report before releasing compiler storage. The window reads only
+the published report and visits visible rows. A new request replaces the last report.
+
 The ELF64 linker takes an ordered list of objects and an entry symbol. It returns a module and can retain relocated copies for disassembly. It never changes the input objects. Section permissions and the relocation set belong to the module format. The caller chooses the sources and the entry.
 
 The design of modus refuses a second writer of the module format: "Two writers drift apart" (`src/md/features/first_compiler.md` of modus).

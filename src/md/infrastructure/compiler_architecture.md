@@ -294,6 +294,8 @@ Keep the existing copy path when there is an active defer or when lowering an ex
 ## The optimisations
 
 - **The last fold after unrolling can remove edges.** Forwarded loads can make a switch constant. Remove unreachable blocks before allocation so a loop without an entry cannot leave a use of its own induction value.
+  Clearing the block list alone leaves its instructions in the value table. When a loop loses its entry, its phi can resolve to its own increment.
+  Retire the dead instructions before discarding the list. Stack slot analysis follows addresses through the whole value table, including forward references.
 
 A small set, chosen for the code that modus is: many small procedures, records passed by address, explicit vectors. Release runs these phases on each procedure, after the legalization of its machine ([backends.md](backends.md), "The legalization"); debug runs none.
 
@@ -458,6 +460,7 @@ The fold reuses each binary operand's opcode for replacement and constant checks
 - **rdx is a register of the allocation and a scratch of the selection.** Outside a call or an intrinsic, the selection writes rdx only in a `Divide`, a `Remainder`, a `Mul_High` (and the `Multiply` fused before it, with the same operands) and a `Count_Ones` with no `popcnt`. The allocator records these positions, and a value live across one takes no rdx; an operand is read before the write and the result is written after it.
 - **The frame**: two spilled values whose intervals do not meet share one slot; two slots of any size that are never live at the same time share one place ([ir_stack_slots.md](ir_stack_slots.md)).
 - **AMD64 phi copies on one edge run in parallel** (`ssa_emit_phi_copies`). General and vector registers have separate identities. Spill slots of the same size can be reused across register classes, and different slots cannot overlap. A copy can write its destination only after the other copies have read its old contents. To break a cycle, save a source in a reserved scratch register of the source's type, then redirect its readers. `RCX` and `XMM1` keep that source while other copies use `RAX` and `XMM0`. This needs no extra slot in the frame.
+  Formula Build replays this resolver on the allocated jump edges in the build's mode. The inspection instance records the original copies, their read-before-write dependencies, and the operations in emission order. It uses the resolver's location identity test, so an integer and a float can depend on the same spill slot. Record a scratch save at the cycle break and show which later copies read scratch. Ordinary builds instantiate the resolver without observation. The worker groups the evidence by edge before the view draws visible rows.
 - **The selection** walks the blocks in the order of the allocation. The count of uses of each value decides the fusions, for example a comparison into its branch.
 - **AMD64 arithmetic on `u32` can encode every 32-bit constant directly.** The operation keeps the low 32 bits and clears the high half.
   When an addition needs a separate destination, use a 32-bit `lea` with the constant as its displacement.
@@ -671,3 +674,13 @@ A missing, invalid or full cache leaves the ordinary code path available. Cache 
 - **One mode for both targets.** An optimising build at 1,000,000 lines per second is past what any optimising compiler measures; a build with no optimisation misses 1.5 times LLVM. Two modes of one pipeline keep both targets.
 - **A second backend for debug** (as the backend of Jai beside LLVM). Two backends drift apart, and a fault of one is not a fault of the other. The debug mode is the release pipeline with no pass. The AST backend of x86-64 was such a second backend, kept as a fallback until step 4 of [one_ir.md](one_ir.md) removed it.
 - **Text of an assembler as the output of the backend.** It costs a print and a parse of each instruction, and the in-memory runner of the tests needs the bytes, not a text ([outputs.md](outputs.md)).
+
+## Observing a command-line build
+
+The build command can keep its program in a caller-owned workspace. The workspace holds the diagnostics and the image from the same compile that writes the output file.
+It measures the phases that run, including a phase that fails. The native profile records activity in those phases.
+
+An artifact cache hit keeps the normal cache behavior. A hit before load has no program to inspect. A later hit keeps the source and check results available at that point. A hit supplies no generated image or generation time.
+
+A native image comes from the same code generator call that feeds the output writer. The Windows executable writer also supplies its section and resource layout.
+An output that has no native image, such as an IR file, supplies its path and the facts of the phases that run.

@@ -1,6 +1,7 @@
 #module build_view
 
 #import "../build_report"
+#import "formula:commands"
 #import "std:devenv/build_profile"
 #import "std:format"
 #import "std:memory"
@@ -16,10 +17,13 @@
 HEADLESS :: #config(HEADLESS, false)
 WIDTH :: 1160
 HEIGHT :: 720
-Request :: enum u32 { Wait, Compile, Inspect, Passes, Compare, Search, Close }
+Request :: enum u32 { Wait, Compile, Inspect, Passes, Compare, Search, Embedded, Typing, Close }
 
 Build_Worker :: struct {
-	zoom: Atomic(u32),
+	root:    string,
+	options: ^commands.Build_Options,
+	streams: commands.Streams,
+	zoom:    Atomic(u32),
 	search_scratch: []u64,
 	search_filter:  build_profile.Search_Filter,
 	search_query:   fuzzy.Text,
@@ -33,7 +37,11 @@ Build_Worker :: struct {
 	code_memory:   memory.Growing_Arena,
 	pass_memory:   memory.Growing_Arena,
 	passes:        build_report.Passes,
-	baseline:      int,
+	typing:        build_report.Typing,
+	embedded_memory:  memory.Growing_Arena,
+	embedded_request: build_report.Embedded_Request,
+	embedded:         build_report.Embedded_Report,
+	baseline:         int,
 	code:         build_report.Code,
 	procedure:    int,
 	items:        []build_profile.Search_Item,
@@ -70,9 +78,11 @@ compile_loop :: proc(data: rawptr) {
 	_, _ = job.zoom.compare_exchange(0, initial, .Acq_Rel, .Acquire)
 	defer if job.zoom.load(.Acquire) != initial do save_zoom(job.zoom.load(.Acquire))
 	query_storage: [256]u8
-	job.report_memory = memory.growing_arena_make(os.heap_allocator())
-	job.code_memory   = memory.growing_arena_make(os.heap_allocator())
-	job.pass_memory   = memory.growing_arena_make(os.heap_allocator())
+	job.report_memory   = memory.growing_arena_make(os.heap_allocator())
+	job.code_memory     = memory.growing_arena_make(os.heap_allocator())
+	job.pass_memory     = memory.growing_arena_make(os.heap_allocator())
+	job.embedded_memory = memory.growing_arena_make(os.heap_allocator())
+	defer memory.growing_arena_destroy(&job.embedded_memory)
 	defer memory.growing_arena_destroy(&job.pass_memory)
 	defer memory.growing_arena_destroy(&job.report_memory)
 	defer memory.growing_arena_destroy(&job.code_memory)
@@ -90,7 +100,11 @@ compile_loop :: proc(data: rawptr) {
 			memory.growing_arena_clear(&job.code_memory)
 			memory.growing_arena_clear(&job.report_memory)
 			if job.result != nil do build_report.destroy(job.result)
-			job.result  = build_report.compile(&job.progress)
+			if job.options == nil {
+				job.result = build_report.compile_workspace(job.root, &job.progress)
+			} else {
+				job.result = build_report.compile(job.options^, job.streams, &job.progress)
+			}
 			job.binary  = {}
 			job.summary = {}
 			job.declaration_kinds  = {}
@@ -115,6 +129,8 @@ compile_loop :: proc(data: rawptr) {
 			job.passes = build_report.inspect_passes(job.result, job.procedure, memory.growing_arena_allocator(&job.pass_memory))
 		case .Compare:
 			prepare_comparison(job.baseline)
+		case .Typing:
+			job.typing = build_report.typing_replay(job.result)
 		case .Search:
 			query       := string(job.query[:job.query_length])
 			query_arena := memory.arena_make(query_storage)
@@ -124,6 +140,9 @@ compile_loop :: proc(data: rawptr) {
 				job.search_query = prepared
 				job.match_count  = len(build_profile.search(job.items, prepared, job.search_scratch, job.matches, job.search_filter))
 			}
+		case .Embedded:
+			memory.growing_arena_clear(&job.embedded_memory)
+			job.embedded = build_report.compile_embedded(&job.embedded_request, memory.growing_arena_allocator(&job.embedded_memory))
 		case .Close:
 			return
 		}
@@ -141,9 +160,16 @@ schedule_work :: proc() {
 	if dashboard.running {
 		worker.progress = {}
 		dashboard.work  = .Compile
+	} else if embedded.pending {
+		embedded.pending = false
+		dashboard.work   = .Embedded
 	} else if dashboard.comparing {
 		dashboard.work  = .Compare
 		worker.baseline = dashboard.baseline
+	} else if dashboard.report != nil && dashboard.typing_requested {
+		dashboard.typing_requested = false
+		dashboard.typing = nil
+		dashboard.work   = .Typing
 	} else if dashboard.report != nil && dashboard.search && dashboard.search_dirty && dashboard.query.length <= len(worker.query) {
 		dashboard.search_dirty = false
 		dashboard.work         = .Search
@@ -171,8 +197,10 @@ request_comparison :: proc(baseline: int) {
 
 request_build :: proc() {
 	clear_history()
-	dashboard.comparing    = false
-	dashboard.passes       = nil
+	dashboard.comparing = false
+	dashboard.passes    = nil
+	dashboard.typing    = nil
+	dashboard.typing_requested = false
 	dashboard.report       = nil
 	dashboard.code         = nil
 	dashboard.procedure    = -1
@@ -199,6 +227,7 @@ receive_build :: proc() {
 		dashboard.running = false
 		dashboard.report  = worker.result
 		dashboard.failed  = dashboard.report == nil
+		if worker.options != nil && dashboard.report != nil && dashboard.report.exit_code != 0 && len(dashboard.report.diagnostics) > 0 do select_tab(DIAGNOSTICS_TAB)
 	case .Inspect:
 		if !dashboard.running && dashboard.procedure == worker.procedure do dashboard.code = &worker.code
 	case .Passes:
@@ -206,8 +235,16 @@ receive_build :: proc() {
 	case .Compare:
 		dashboard.comparing = false
 		if !dashboard.running do reset_comparison()
+	case .Typing:
+		if !dashboard.running {
+			dashboard.typing = &worker.typing
+			reset_typing()
+		}
 	case .Search:
 		if dashboard.search && !dashboard.search_dirty do dashboard.matches = worker.matches[:worker.match_count]
+	case .Embedded:
+		embedded.report = &worker.embedded
+		if !worker.embedded.ok do embedded.tab = 2
 	case .Wait, .Close:
 	}
 	dashboard.work = .Wait
@@ -228,10 +265,23 @@ finish_work :: proc() {
 	}
 }
 
-main :: proc() -> int {
+// Runs one interactive build session. The options and streams remain valid until the window closes.
+run :: proc(options: commands.Build_Options, streams: commands.Streams) -> int {
+	invocation    := options
+	worker.options = &invocation
+	worker.streams = streams
+	defer worker.options = nil
+	return open_view(options.root)
+}
+
+// Opens an idle workspace inspector. Start the build with Ctrl+R.
+open_view :: proc(root: string) -> int {
+	worker.root = root
 	defer memory.free_string(dashboard.copied, os.heap_allocator())
 	defer ui.text_field_destroy(&dashboard.query)
 	defer ui.text_field_destroy(&address_view.query)
+	defer ui.text_field_destroy(&embedded.root)
+	defer ui.text_field_destroy(&embedded.entry)
 	thread := threads.create_and_start_with_data(&worker, compile_loop, name = "formula-build")
 	if thread == nil {
 		format.eprintln("Formula Build: cannot start the build worker.")
@@ -241,6 +291,14 @@ main :: proc() -> int {
 		worker.request.store(u32(Request.Close), .Release)
 		sync.futex_signal(&worker.request)
 		threads.destroy(thread)
+	}
+	if worker.options != nil {
+		request_build()
+		if worker.options.gui_capture != "" {
+			finish_work()
+			if !capture(worker.options.gui_capture) || dashboard.report == nil do return 1
+			return dashboard.report.exit_code
+		}
 	}
 	#if HEADLESS {
 		if !start_headless() {
@@ -253,6 +311,10 @@ main :: proc() -> int {
 		if !window.run("Formula Build", WIDTH, HEIGHT, draw, refresh_milliseconds = 100, title_bar = true, zoom = &worker.zoom) {
 			format.eprintln("Formula Build: cannot open the native window.")
 			return 1
+		}
+		if worker.options != nil {
+			if dashboard.report == nil do return 1
+			return dashboard.report.exit_code
 		}
 		return 0
 	}
