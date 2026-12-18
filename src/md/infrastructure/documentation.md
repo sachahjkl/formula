@@ -17,6 +17,7 @@ The documentation system turns compiler facts and plain `//` comments into a sta
 - **Trailing single-line comments.** When a `struct` field, `enum` member, or constant has no leading doc comment block, a trailing `//` comment on the same line attaches as its doc comment.
 - **Module doc comment.** Put a run of `//` lines or a Markdown block comment after `#module name`, before imports and declarations. The first paragraph supplies the summary. Prefer `doc.fm`, then the file named after the module. The CLI and the language provider use the same selection.
 - **Check the exported summary.** Each standard library module needs a nonempty summary in `formula docs`. Check the JSON in `docs-verify`: a source scan can see a comment that an earlier import hides from readers and from the example runner.
+- **Keep the module category from discovery.** An absolute `--root` changes the path in the JSON. It must not turn compiler implementation comments into public API references.
 - **No Javadoc tags.** Do not use `@param`, `@return`, or XML tags. Write plain technical prose and refer to parameters by name in backticks.
 
 ## Cross-references and runnable examples
