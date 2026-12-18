@@ -1,5 +1,28 @@
 # Build View
 
+## Inspecting a project
+
+Use the native driver that already links project analyzers. A graphical invocation adds the view to
+that driver. Ordinary compiler binaries need neither the window system nor a second copy of the
+compiler. Ship the complete inspector as `std:devenv/build_view` and `std:devenv/build_report`.
+Both import the matching compiler sources through `formula:`. Keep the reusable analysis in
+`std:devenv/build_profile` independent of compiler internals. The driver receives the original
+arguments and passes the parsed build options and streams to the worker. A rebuild uses the same
+invocation, including its working directory, target, definitions and output path.
+
+Observe the command that writes the artifact. Do not execute a build program twice to reconstruct a
+report. Keep the program and settings alive until the report retires. Inspect the bytes on disk with
+the layout from that emission. A cache hit is not a fast run of the optimizer: identify it as a hit
+and show only work that actually ran. The repository's standalone inspector can still profile
+its in-memory self-build without writing an executable over the compiler.
+
+Distinguish three kinds of evidence. Phi copies are an ordered replay for one procedure, including
+the source that must survive each write. Expression timings describe work in the checker, not
+the execution time of the checked program. A closed source build has its own inputs and outputs;
+its addresses and diagnostics never describe the original executable.
+
+## Window and worker
+
 The nonblocking boundary is `draw`. A tick reads the completion flag and submits work.
 Keep `finish_work` outside this boundary: it waits for the worker during shutdown.
 The Linux monotonic clock reads `CLOCK_MONOTONIC` with the `clock_gettime` syscall.

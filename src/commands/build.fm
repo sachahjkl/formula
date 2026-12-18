@@ -613,10 +613,10 @@ write_program_ir :: proc(arena: ^memory.Arena, program: ^checker.Program, path: 
 }
 
 // Writes the executable of program for the target of settings at path; on Modus, its module.
-emit_executable :: proc(arena: ^memory.Arena, program: ^checker.Program, settings: ^Compile_Settings, path: string, debug_info: bool, identity: pe.Program_Identity = {}, output: ^Executable_Output = nil) -> bool {
+emit_executable :: proc(arena: ^memory.Arena, program: ^checker.Program, settings: ^Compile_Settings, path: string, debug_info: bool, identity: pe.Program_Identity = {}, output: ^Executable_Output = nil, layout: ^pe.Windows_Layout = nil) -> bool {
 	switch settings.target {
 	case .Windows:
-		return codegen.emit_windows_pe(arena, program, path, settings.release, settings.no_simd, identity)
+		return codegen.emit_windows_pe(arena, program, path, settings.release, settings.no_simd, identity, layout = layout)
 	case .Modus:
 		return codegen.compile_to_modus(arena, program, path, settings.release, settings.no_simd, debug_info)
 	case .Wasm64p32:
@@ -662,7 +662,11 @@ build_refused :: proc(streams: Streams, plan: ^Build_Plan, phase: trace.Phase, s
 
 // Ends the span of a build that succeeded: the file that it wrote ("" for none) and its size, after the lines of the
 // program when a sink reads them.
-build_succeeded :: proc(streams: Streams, program: ^checker.Program, plan: ^Build_Plan, output: string, procedures: int, started: trace.Tick, progress: bool, cached: bool = false) -> int {
+build_succeeded :: proc(streams: Streams, program: ^checker.Program, plan: ^Build_Plan, output: string, procedures: int, started: trace.Tick, progress: bool, cached: bool = false, observation: ^Build_Observation = nil) -> int {
+	if observation != nil {
+		observation.result.output = output
+		observation.result.cached = cached
+	}
 	result := trace.Build_Result {succeeded = true, check_only = plan.check_only, .cached, root = plan.root, .output, .procedures}
 	// A program with warnings and no error: the warnings come before the end, and `--warnings error` fails the command.
 	if program != nil && program.diagnostic_count > 0 {
@@ -701,8 +705,43 @@ phase_end :: proc(streams: Streams, phase: trace.Phase, start: trace.Tick, count
 	trace.end(streams.trace, .Phase, start, &result)
 }
 
+Build_Observation :: struct {
+	workspace: ^checker.Workspace_State,
+	profile:   ^checker.Native_Profile,
+	result:    ^Build_Result,
+}
+
+@(private)
+observe_build_phase :: proc(observation: ^Build_Observation, phase: trace.Phase, start: i64) {
+	end       := os.monotonic_nanoseconds()
+	duration  := end - start
+	workspace := observation.workspace
+	label: string
+	switch phase {
+	case .Load:
+		workspace.load_nanoseconds = duration
+		label = "After load"
+	case .Check:
+		workspace.check_nanoseconds = duration
+		label = "After check"
+	case .Generate:
+		workspace.generate_nanoseconds = duration
+		label = "After generation"
+	case:
+		return
+	}
+	if observation.profile != nil do checker.workspace_profile_boundary(observation.profile, workspace, phase, start, end, label)
+}
+
+@(private)
+observe_build_program :: proc(observation: ^Build_Observation, program: ^checker.Program) {
+	observation.workspace.sub = program
+	program.native_profile    = observation.profile
+	if observation.profile != nil do program.timing_clock = os.monotonic_nanoseconds
+}
+
 // Orchestrates `build` and `check`, including the build cache, `--test`, and `--impure` build scripts.
-command_build_or_check :: proc(arena: ^memory.Arena, plan: ^Build_Plan, settings: ^Compile_Settings, streams: Streams) -> int {
+command_build_or_check :: proc(arena: ^memory.Arena, plan: ^Build_Plan, settings: ^Compile_Settings, streams: Streams, observation: ^Build_Observation = nil) -> int {
 	root_path := plan.root
 	plan.report_command = report_command(arena, settings, root_path)
 	// A build script (`--impure`) runs a program whose output is its own: it records only its failures.
@@ -748,18 +787,43 @@ command_build_or_check :: proc(arena: ^memory.Arena, plan: ^Build_Plan, settings
 				eff_out := default_output_path(arena, plan, settings)
 				hit     := false
 				hit, manifest_found = cache_try_warm_hit(arena, &cache, project_pins, eff_out, cache_exec)
-				if hit do return build_succeeded(streams, nil, plan, eff_out, 0, started, progress, true)
+				if hit do return build_succeeded(streams, nil, plan, eff_out, 0, started, progress, true, observation)
 			}
 		} else if plan.cache == .Verify {
 			return build_refused(streams, plan, .Load, started, progress, "--cache verify needs a writable cache folder")
 		}
 	}
 
-	build_mark  := memory.arena_mark(arena)
-	program, ok := checker.program_create(arena)
+	local_program: checker.Program
+	program := &local_program
+	if observation != nil {
+		storage, reserved := memory.arena_allocate_slice(arena, checker.Program, 1)
+		if !reserved do return build_refused(streams, plan, .Load, started, progress, "failed to reserve the observed program")
+		program = &storage[0]
+	}
+	build_mark := memory.arena_mark(arena)
+	ok: bool
+	program^, ok = checker.program_create(arena)
 	if !ok do return build_refused(streams, plan, .Load, started, progress, "failed to initialize compiler tables")
-	apply_cli_options(&program, settings)
-	apply_build_defines(&program, settings, plan.test, emit_obj)
+	generation_started: i64
+	defer if observation != nil {
+		if generation_started != 0 do observe_build_phase(observation, .Generate, generation_started)
+		workspace := observation.workspace
+		if workspace.sub != nil {
+			// The CLI counters and cache configuration live only until the build returns.
+			program.progress = nil
+			program.analysis_configuration = nil
+			program.procedure_cache        = nil
+			program.observed_image         = nil
+			program.explanation_trace      = nil
+			workspace.has_output = workspace.output.ok && checker.workspace_output_reported(workspace)
+			checker.workspace_collect_user_decls(workspace)
+			checker.workspace_collect_recorded_inputs(workspace)
+		}
+	}
+	if observation != nil do observe_build_program(observation, program)
+	apply_cli_options(program, settings)
+	apply_build_defines(program, settings, plan.test, emit_obj)
 	program.impure_mode = plan.impure
 	if analyzer_build do program.analysis_disabled = true
 	if !plan.check_only && !plan.test {
@@ -776,12 +840,15 @@ command_build_or_check :: proc(arena: ^memory.Arena, plan: ^Build_Plan, settings
 	if progress && trace.reads(streams.trace, .Counter) do program.progress = &counts
 	phase_started := trace.now(streams.trace)
 	if progress do phase_started = phase_begin(streams, .Load, 0, &counts.files_read, &counts.files_known)
-	if !checker.load_program(&program, root_path, project_anchor = project_anchor) do return build_failed(streams, &program, plan, .Load, started, progress)
-	if progress do phase_end(streams, .Load, phase_started, loaded_file_count(&program))
+	load_started := os.monotonic_nanoseconds() if observation != nil else 0
+	loaded       := checker.load_program(program, root_path, project_anchor = project_anchor)
+	if observation != nil do observe_build_phase(observation, .Load, load_started)
+	if !loaded do return build_failed(streams, program, plan, .Load, started, progress)
+	if progress do phase_end(streams, .Load, phase_started, loaded_file_count(program))
 
 	// If compile-time code can read untracked inputs, retire the manifest for this invocation.
 	driver_library := checker.path_normalize(arena, settings.library) if analyzer_build else ""
-	if use_build_cache && cache_program_has_run(&program, driver_library) {
+	if use_build_cache && cache_program_has_run(program, driver_library) {
 		if manifest_found do _ = os.remove(cache.manifest)
 		use_build_cache = false
 	}
@@ -790,28 +857,31 @@ command_build_or_check :: proc(arena: ^memory.Arena, plan: ^Build_Plan, settings
 
 	// A program with `#load` needs the checker to collect the resources before an object lookup.
 	lookup_cache := use_build_cache && plan.cache != .Verify
-	has_load     := lookup_cache && cache_program_has_load(&program)
+	has_load     := lookup_cache && cache_program_has_load(program)
 	if lookup_cache && !has_load {
-		checker.modules_mark_warnings(&program)
+		checker.modules_mark_warnings(program)
 		eff_out := default_output_path(arena, plan, settings)
-		if cache_try_program_hit(arena, &cache, &program, root_path, eff_out, cache_exec) {
-			return build_succeeded(streams, &program, plan, eff_out, 0, started, progress, true)
+		if cache_try_program_hit(arena, &cache, program, root_path, eff_out, cache_exec) {
+			return build_succeeded(streams, program, plan, eff_out, 0, started, progress, true, observation)
 		}
 	}
 
 	if progress do phase_started = phase_begin(streams, .Check, 0, &counts.procedures_checked, &counts.procedures_known)
 	closed_executable := plan.emit == .Exe && !plan.test && !plan.impure &&
 	(settings.target == .Linux || settings.target == .Windows)
-	if !checker.check_program(&program, closed_executable = closed_executable) do return build_failed(streams, &program, plan, .Check, started, progress)
+	check_started := os.monotonic_nanoseconds() if observation != nil else 0
+	checked       := checker.check_program(program, closed_executable = closed_executable)
+	if observation != nil do observe_build_phase(observation, .Check, check_started)
+	if !checked do return build_failed(streams, program, plan, .Check, started, progress)
 	procedures := 0
 	if progress {
-		procedures = checked_procedure_count(&program)
+		procedures = checked_procedure_count(program)
 		phase_end(streams, .Check, phase_started, procedures)
 	}
 
-	constant_identity, identity_ok := identity_of_program(arena, &program)
-	if !identity_ok do return build_failed(streams, &program, plan, .Check, started, progress)
-	if plan.check_only do return build_succeeded(streams, &program, plan, "", procedures, started, progress)
+	constant_identity, identity_ok := identity_of_program(arena, program)
+	if !identity_ok do return build_failed(streams, program, plan, .Check, started, progress)
+	if plan.check_only do return build_succeeded(streams, program, plan, "", procedures, started, progress)
 	if has_load && program.entry_symbol != 0 && program.diagnostic_count == 0 && !program.explanation_written &&
 	program.load_input_failed.load(.Relaxed) == 0 && program.workspace_count == 0 &&
 	!selection_missing(settings) && (plan.emit != .Module || settings.target == .Modus) &&
@@ -820,8 +890,8 @@ command_build_or_check :: proc(arena: ^memory.Arena, plan: ^Build_Plan, settings
 		identity, problem := program_identity(arena, constant_identity, plan.identity, eff_out)
 		// A Windows identity without an explicit name uses the output path, which the cache key omits.
 		if problem == "" && (settings.target != .Windows || constant_identity.name != "" || identity.name == "") &&
-		cache_try_program_hit(arena, &cache, &program, root_path, eff_out, cache_exec, checked = true) {
-			return build_succeeded(streams, &program, plan, eff_out, procedures, started, progress, true)
+		cache_try_program_hit(arena, &cache, program, root_path, eff_out, cache_exec, checked = true) {
+			return build_succeeded(streams, program, plan, eff_out, procedures, started, progress, true, observation)
 		}
 	}
 
@@ -833,10 +903,12 @@ command_build_or_check :: proc(arena: ^memory.Arena, plan: ^Build_Plan, settings
 	harness_slab: []u8
 	defer sys_free_temp(harness_slab)
 	if plan.test {
+		if observation != nil do generation_started = os.monotonic_nanoseconds()
 		mod_name := program.modules[0].name
 		if len(mod_name) == 0 do mod_name = "main"
-		harness_raw := test_harness_source(arena, &program, mod_name, false)
-		checker.program_destroy(&program)
+		harness_raw := test_harness_source(arena, program, mod_name, false)
+		checker.program_destroy(program)
+		if observation != nil do observation.workspace.sub = nil
 		harness_src := harness_raw
 		if len(harness_raw) > 0 {
 			if hslab, hok := sys_alloc_temp(len(harness_raw) + TEMP_HARNESS_SLACK_BYTES); hok {
@@ -844,33 +916,40 @@ command_build_or_check :: proc(arena: ^memory.Arena, plan: ^Build_Plan, settings
 				hslice      := hslab[:len(harness_raw)]
 				_ = memory.bytes_copy(hslice, transmute([]u8) harness_raw)
 				memory.arena_reset(arena, build_mark)
+				if observation != nil {
+					retained, allocated := memory.arena_allocate_bytes(arena, len(hslice), 1)
+					if !allocated do return build_refused(streams, plan, .Generate, started, progress, "failed to retain the test harness source")
+					_      = memory.bytes_copy(retained, hslice)
+					hslice = retained
+				}
 				harness_src = transmute(string) hslice
 			}
 		}
-		prog2, ok2 := checker.program_create(arena)
-		if !ok2 do return build_refused(streams, plan, .Generate, started, progress, "failed to initialize compiler tables for test harness")
-		apply_cli_options(&prog2, settings)
-		apply_build_defines(&prog2, settings, true, emit_obj)
+		program^, ok = checker.program_create(arena)
+		if !ok do return build_refused(streams, plan, .Generate, started, progress, "failed to initialize compiler tables for test harness")
+		if observation != nil do observe_build_program(observation, program)
+		apply_cli_options(program, settings)
+		apply_build_defines(program, settings, true, emit_obj)
 		// The harness checks and builds what its entry reaches, as a build does.
-		prog2.demand_driven = true
+		program.demand_driven = true
 		if len(plan.output) > 0 {
-			prog2.output_dir = plan.output
+			program.output_dir = plan.output
 		} else {
-			prog2.output_dir = "build/out"
+			program.output_dir = "build/out"
 		}
-		if !checker.load_program(&prog2, root_path, harness_src) || !checker.check_program(&prog2) {
-			return build_failed(streams, &prog2, plan, .Generate, started, progress)
+		if !checker.load_program(program, root_path, harness_src) || !checker.check_program(program) {
+			return build_failed(streams, program, plan, .Generate, started, progress)
 		}
-		entry_sym := checker.lookup_module_symbol(&prog2, 0, "__fm_test_main")
+		entry_sym := checker.lookup_module_symbol(program, 0, "__fm_test_main")
 		if entry_sym == 0 do return build_refused(streams, plan, .Generate, started, progress, "failed to locate synthetic test entry")
-		prog2.entry_symbol = entry_sym
-		program = prog2
+		program.entry_symbol = entry_sym
 	}
 
 	// Build-script mode (e.g. `build.fm` with top-level `#run` and no `main`).
 	if program.entry_symbol == 0 {
-		if root_has_top_level_run(&program) {
-			if !plan.impure do return build_succeeded(streams, &program, plan, "", procedures, started, progress)
+		if root_has_top_level_run(program) {
+			if !plan.impure do return build_succeeded(streams, program, plan, "", procedures, started, progress)
+			if observation != nil do generation_started = os.monotonic_nanoseconds()
 			mod_name := program.modules[0].name
 			if len(mod_name) == 0 do mod_name = "main"
 			ib  := strings.builder_make(0, memory.arena_allocator(arena))
@@ -907,27 +986,39 @@ command_build_or_check :: proc(arena: ^memory.Arena, plan: ^Build_Plan, settings
 
 			_, _        = strings.builder_write_string(&ib, "\treturn 0\n}\n")
 			impure_src := strings.to_string(&ib)
-			checker.program_destroy(&program)
-			prog2, ok2 := checker.program_create(arena)
-			if !ok2 {
+			checker.program_destroy(program)
+			if observation != nil do observation.workspace.sub = nil
+			program^, ok = checker.program_create(arena)
+			if !ok {
 				return build_refused(streams, plan, .Check, started, progress, "failed to initialize compiler tables for --impure run")
 			}
 			host := settings^
 			host.target, host.architecture = target_resolve(default_target())
-			apply_cli_options(&prog2, &host)
-			prog2.impure_mode = true
-			if !checker.load_program(&prog2, root_path, impure_src) || !checker.check_program(&prog2) {
-				return build_failed(streams, &prog2, plan, .Check, started, progress)
+			host_settings := &host
+			if observation != nil {
+				settings^     = host
+				host_settings = settings
+				observe_build_program(observation, program)
 			}
-			entry_sym := checker.lookup_module_symbol(&prog2, 0, "__fm_impure_entry")
+			apply_cli_options(program, host_settings)
+			program.impure_mode = true
+			if !checker.load_program(program, root_path, impure_src) || !checker.check_program(program) {
+				return build_failed(streams, program, plan, .Check, started, progress)
+			}
+			entry_sym := checker.lookup_module_symbol(program, 0, "__fm_impure_entry")
 			if entry_sym == 0 {
 				return build_refused(streams, plan, .Generate, started, progress, "failed to locate --impure entry procedure")
 			}
-			prog2.entry_symbol = entry_sym
+			program.entry_symbol = entry_sym
 			tmp_path := make_temp_bin_path(arena, "impure", 0)
-			if !emit_host_executable(arena, &prog2, tmp_path, settings.release, settings.no_simd) {
-				if program_failed(&prog2) do return build_failed(streams, &prog2, plan, .Generate, started, progress)
+			if observation != nil do program.observed_image = &observation.workspace.output
+			if !emit_host_executable(arena, program, tmp_path, settings.release, settings.no_simd) {
+				if program_failed(program) do return build_failed(streams, program, plan, .Generate, started, progress)
 				return build_refused(streams, plan, .Generate, started, progress, "failed to compile --impure executable")
+			}
+			if observation != nil {
+				observe_build_phase(observation, .Generate, generation_started)
+				generation_started = 0
 			}
 			rc, exec_ok := exec_and_unlink(arena, tmp_path, nil, process_environment(arena), 0)
 			if !exec_ok {
@@ -936,6 +1027,7 @@ command_build_or_check :: proc(arena: ^memory.Arena, plan: ^Build_Plan, settings
 			return rc
 		}
 	}
+	if observation != nil && generation_started == 0 do generation_started = os.monotonic_nanoseconds()
 
 	// A target with no selection of instructions runs the stages that it has on each procedure of the image of an
 	// executable or of an object, up to the verifier of the allocation, then stops with an exit code of its own
@@ -943,8 +1035,8 @@ command_build_or_check :: proc(arena: ^memory.Arena, plan: ^Build_Plan, settings
 	if selection_missing(settings) {
 		if plan.emit == .Exe || plan.emit == .Obj {
 			purpose: codegen.Image_Purpose = .Object if plan.emit == .Obj else .Executable
-			if image := codegen.compile_image(arena, &program, settings.release, settings.no_simd, purpose); !image.ok {
-				return build_failed(streams, &program, plan, .Generate, started, progress)
+			if image := codegen.compile_image(arena, program, settings.release, settings.no_simd, purpose); !image.ok {
+				return build_failed(streams, program, plan, .Generate, started, progress)
 			}
 		}
 		return build_refused(streams, plan, .Generate, started, progress, SELECTION_MISSING, EXIT_CODE_NOT_IMPLEMENTED)
@@ -967,15 +1059,20 @@ command_build_or_check :: proc(arena: ^memory.Arena, plan: ^Build_Plan, settings
 		}
 	}
 	output: Executable_Output
+	layout: ^pe.Windows_Layout
+	if observation != nil {
+		program.observed_image = &observation.workspace.output
+		if plan.emit == .Exe && settings.target == .Windows do layout = &observation.result.layout
+	}
 	emit_ok := false
 	switch plan.emit {
 	case .Ir:
-		emit_ok = write_program_ir(arena, &program, output_path)
+		emit_ok = write_program_ir(arena, program, output_path)
 	case .Obj:
 		if settings.target == .Linux {
-			emit_ok = codegen.compile_to_elf_object(arena, &program, output_path, release_mode, no_simd, plan.debug_info)
+			emit_ok = codegen.compile_to_elf_object(arena, program, output_path, release_mode, no_simd, plan.debug_info)
 		} else if settings.target == .Windows {
-			emit_ok = codegen.compile_to_coff_object(arena, &program, output_path, release_mode, no_simd, plan.debug_info, identity)
+			emit_ok = codegen.compile_to_coff_object(arena, program, output_path, release_mode, no_simd, plan.debug_info, identity)
 		} else {
 			return build_refused(streams, plan, .Generate, started, progress, "--emit obj supports --target linux and --target windows only", 2)
 		}
@@ -983,14 +1080,22 @@ command_build_or_check :: proc(arena: ^memory.Arena, plan: ^Build_Plan, settings
 		if settings.target != .Modus {
 			return build_refused(streams, plan, .Generate, started, progress, "--emit module writes a Modus module: it needs --target modus", 2)
 		}
-		emit_ok = codegen.compile_to_modus(arena, &program, output_path, release_mode, no_simd, plan.debug_info)
+		emit_ok = codegen.compile_to_modus(arena, program, output_path, release_mode, no_simd, plan.debug_info)
 	case .Exe:
-		emit_ok = emit_executable(arena, &program, settings, output_path, plan.debug_info, identity, &output)
+		emit_ok = emit_executable(arena, program, settings, output_path, plan.debug_info, identity, &output, layout)
+	}
+	if observation != nil {
+		observe_build_phase(observation, .Generate, generation_started)
+		generation_started = 0
+		if emit_ok {
+			observation.result.output = output_path
+			if layout != nil do observation.result.identity = identity
+		}
 	}
 	if !emit_ok {
 		// Each refusal of the code generator and of a writer is an error that names its reason (codegen.output_file_write,
 		// codegen.codegen_allocated): a refusal with none is a fault of formula, which `build_failed` names.
-		return build_failed(streams, &program, plan, .Generate, started, progress)
+		return build_failed(streams, program, plan, .Generate, started, progress)
 	}
 	if progress {
 		phase_end(streams, .Generate, phase_started, procedures)
@@ -1004,7 +1109,7 @@ command_build_or_check :: proc(arena: ^memory.Arena, plan: ^Build_Plan, settings
 	// The cache key does not cover the system loader or libraries.
 	if use_build_cache && !output.linked && !program.explanation_written && program.entry_symbol != 0 &&
 	program.diagnostic_count == 0 && program.load_input_failed.load(.Relaxed) == 0 &&
-	(!analyzer_build || program.workspace_count == 0) && cache_key_program(arena, &cache, &program) {
+	(!analyzer_build || program.workspace_count == 0) && cache_key_program(arena, &cache, program) {
 		if procedure_cache_path != "" && program.loaded_file_count == 0 && program.workspace_count == 0 {
 			data := procedure_cache.output
 			if len(data) > 0 do _ = cache_write_file_atomic(arena, procedure_cache_path, data)
@@ -1029,8 +1134,8 @@ command_build_or_check :: proc(arena: ^memory.Arena, plan: ^Build_Plan, settings
 				}
 			}
 			_ = cache_write_file_atomic(arena, cache.object_path, built_bytes)
-			cache_write_manifest(arena, cache.manifest, cache.key, root_path, &program)
+			cache_write_manifest(arena, cache.manifest, cache.key, root_path, program)
 		}
 	}
-	return build_succeeded(streams, &program, plan, output_path, procedures, started, progress)
+	return build_succeeded(streams, program, plan, output_path, procedures, started, progress)
 }
