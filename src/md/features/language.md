@@ -167,6 +167,8 @@ TABLE_OF_SQUARES :: #run squares_make(256) // computed by the compiler
 
   For a runtime `if`, each arm starts with the incoming closure bindings. After the statement, a local can refer to this frame if any arm that falls through leaves it so. A missing `else` also preserves the incoming path. A later unconditional assignment replaces this result. This check must work with warnings disabled: the optional warning analysis can stop before it visits the return.
 
+  A `switch` expression carries a local environment if any value arm carries one. Record the result before the next arm changes local bindings. Each statement case starts with the incoming bindings. An explicit `fallthrough` also supplies the previous case's bindings to the next case. Merge only exits that can reach the statement after the switch. Include the unchanged path when no case can match.
+
 ## Polymorphism
 
 - **`$T` in a parameter** makes a polymorphic procedure. `$N: int` takes a constant, and `$text: string` a constant string, a constant in the body: `len(text)` is a constant and a `#run` of the signature reads it ([string_value_parameters.md](string_value_parameters.md)). `where` clauses run at compile time on the types and constants.
