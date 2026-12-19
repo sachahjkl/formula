@@ -320,6 +320,8 @@ A module constant cannot read itself, directly or through other constants. This 
 
 An assignment with `=` or a compound operator cannot write to a type name. A mutable variable of type `typeid` can receive a new value.
 
+A multiple assignment evaluates the right-hand values once, from left to right. It then evaluates and writes each target from left to right. Each value must be assignable to its target's type, including a `bit_field` member.
+
 ### Types
 
 ```formula

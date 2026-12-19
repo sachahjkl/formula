@@ -106,6 +106,90 @@ lower_assign_rhs :: proc(lower: ^Lowerer, assign_tok: lexer.Token_Kind, lhs_tid:
 	return lower_convert(lower, lower_expr_scalar(lower, rhs_node), f.node_types[rhs_node], lhs_tid)
 }
 
+// The member has no address of its own. Its place is a field in a backing value.
+lower_bit_field_base :: proc(lower: ^Lowerer, target: u32) -> (backing: checker.Type_Id, through_pointer: bool) #no_bounds_check {
+	p := lower.program
+	f := &p.files[lower.file_index]
+	n := f.ast.nodes[target]
+	if n.kind != .Expr_Selector && (n.kind != .Expr_Type_Assert || (n.flags & parser.NODE_FLAG_CT_FIELD_ACCESS) == 0) do return checker.TYPE_INVALID, false
+	if n.a == parser.NO_NODE do return checker.TYPE_INVALID, false
+	backing = checker.type_unwrap_distinct(p, f.node_types[n.a])
+	kind   := p.types[backing].kind
+	through_pointer = kind == .Pointer || kind == .Rel_Pointer
+	if through_pointer do backing = checker.type_unwrap_distinct(p, p.types[backing].element_type)
+	if p.types[backing].kind != .Bit_Field do return checker.TYPE_INVALID, false
+	return backing, through_pointer
+}
+
+// A multiple assignment supplies a staged value. A single assignment evaluates its right side after the address.
+lower_assign_bit_field :: proc(lower: ^Lowerer, target: u32, backing: checker.Type_Id, through_pointer: bool, operator: lexer.Token_Kind, token: u32, right := parser.NO_NODE, staged := NO_VALUE, staged_high := NO_VALUE) #no_bounds_check {
+	p        := lower.program
+	f        := &p.files[lower.file_index]
+	base     := f.ast.nodes[target].a
+	field_id := f.node_symbols[target]
+	field    := &p.fields[field_id]
+	backing_type := &p.types[backing]
+	local_index  := lower.local_count
+	if !through_pointer && f.ast.nodes[base].kind == .Expr_Ident && f.node_symbols[base] >= checker.LOCAL_SYMBOL_BASE {
+		local := f.node_symbols[base] - checker.LOCAL_SYMBOL_BASE
+		index := local - lower.first_local
+		if index < lower.local_count && !lower.local_is_slot[index] && !p.locals[local].is_ref do local_index = index
+	}
+
+	address := NO_VALUE
+	if local_index == lower.local_count {
+		address = lower_expr_scalar(lower, base) if through_pointer else lower_address(lower, base)
+		if lower.failed do return
+	}
+	value, high := staged, staged_high
+	if right != parser.NO_NODE {
+		if operator == .Assign && type_is_int128(p, field.type_id) {
+			value, high = lower_expr_i128(lower, right, field.type_id)
+		} else {
+			value = lower_assign_rhs(lower, operator, field.type_id, right)
+		}
+	}
+	if lower.failed do return
+
+	// Read the backing now so the field update preserves writes by right-hand calls and earlier targets.
+	if backing_type.size == 16 && !backing_type.is_big_endian {
+		if operator != .Assign {
+			current := lower_wide_bit_field_read(lower, address, field_id)
+			value    = lower_assign_combine(lower, operator, field.type_id, current, value, token)
+		}
+		if !lower.failed do lower_wide_bit_field_write(lower, address, field_id, value, high)
+		return
+	}
+
+	kind, scalar := ir_type_from_checker(p, backing)
+	if !scalar { lower_reject(lower, target); return }
+	raw: Value_Id
+	if address == NO_VALUE {
+		raw = lower_read_variable(lower, local_index, lower.current_block)
+	} else {
+		raw = lower_load(lower, address, kind, 0)
+		if lower.volatile_writes && !lower.failed do lower_flag_add(lower, raw, FLAG_VOLATILE)
+	}
+	swap := backing_type.is_big_endian && backing_type.size > 1
+	bits := backing_type.size * 8
+	if swap do raw = lower_byte_swap(lower, raw, kind, bits)
+	offset := u16(field.bit_offset)
+	width  := u16(field.bit_width)
+	if operator != .Assign {
+		current := lower_bit_field_extract(lower, raw, kind, offset, width, field.type_id)
+		value    = lower_assign_combine(lower, operator, field.type_id, current, value, token)
+	}
+	if lower.failed do return
+	updated := lower_bit_field_insert(lower, raw, kind, offset, width, value, field.type_id)
+	if swap do updated = lower_byte_swap(lower, updated, kind, bits)
+	if lower.failed do return
+	if address == NO_VALUE {
+		lower_write_variable(lower, local_index, lower.current_block, updated)
+	} else {
+		lower_store(lower, address, updated, 0)
+	}
+}
+
 // `a op= b` on a vector whose operator has no vector operation in the IR: each lane through a slot, with the scalar rule
 // of its type, as the binary operator computes it. A shift takes a count, not a vector of lanes, and stays refused.
 lower_vector_lanes_combine :: proc(lower: ^Lowerer, assign_tok: lexer.Token_Kind, kind: Ir_Type, lane: Ir_Type, signed: bool, current: Value_Id, right: Value_Id, token: u32) -> Value_Id #no_bounds_check {
@@ -867,6 +951,21 @@ lower_stmt :: proc(lower: ^Lowerer, node: u32) #no_bounds_check {
 				fld     := &p.fields[tup.first_field + i]
 				faddr   := lower_add_offset(lower, slot, i64(fld.offset))
 				lhs_tid := f.node_types[lhs]
+				if backing, through_pointer := lower_bit_field_base(lower, lhs); backing != checker.TYPE_INVALID {
+					value: Value_Id
+					high := NO_VALUE
+					if type_is_int128(p, fld.type_id) {
+						value = lower_load(lower, faddr, .Integer_64, 0)
+						high  = lower_load(lower, faddr, .Integer_64, 8)
+					} else {
+						kind, scalar := ir_type_from_checker(p, fld.type_id)
+						if !scalar { lower_reject(lower, lhs); return }
+						value = lower_convert(lower, lower_load(lower, faddr, kind), fld.type_id, lhs_tid)
+					}
+					lower_assign_bit_field(lower, lhs, backing, through_pointer, .Assign, n.token, staged = value, staged_high = high)
+					if lower.failed do return
+					continue
+				}
 				if ln.kind == .Expr_Ident && f.node_symbols[lhs] >= checker.LOCAL_SYMBOL_BASE {
 					lid := f.node_symbols[lhs] - checker.LOCAL_SYMBOL_BASE
 					rel := lid - lower.first_local
@@ -895,88 +994,9 @@ lower_stmt :: proc(lower: ^Lowerer, node: u32) #no_bounds_check {
 		}
 		if lhs_count == 1 {
 			lhs := lhs_nodes[0]
-			ln  := f.ast.nodes[lhs]
-			if (ln.kind == .Expr_Selector || (ln.kind == .Expr_Type_Assert && (ln.flags & parser.NODE_FLAG_CT_FIELD_ACCESS) != 0)) && ln.a != parser.NO_NODE && f.node_types[ln.a] != checker.TYPE_INVALID {
-				raw_bt    := f.node_types[ln.a]
-				ubt       := checker.type_unwrap_distinct(p, raw_bt)
-				bf_is_ptr := false
-				if p.types[ubt].kind == .Pointer || p.types[ubt].kind == .Rel_Pointer {
-					bf_is_ptr = true
-					ubt       = checker.type_unwrap_distinct(p, p.types[ubt].element_type)
-				}
-				if p.types[ubt].kind == .Bit_Field && p.types[ubt].size == 16 && !p.types[ubt].is_big_endian {
-					// The address first, then the right side, then the read of the two words.
-					address := lower_expr_scalar(lower, ln.a) if bf_is_ptr else lower_address(lower, ln.a)
-					if lower.failed do return
-					field_id   := f.node_symbols[lhs]
-					field_type := p.fields[field_id].type_id
-					rhs        := rhs_nodes[0]
-					value: Value_Id
-					if tk == .Assign {
-						value = lower_convert(lower, lower_expr_scalar(lower, rhs), f.node_types[rhs], field_type)
-					} else {
-						right := lower_assign_rhs(lower, tk, field_type, rhs)
-						value  = lower_assign_combine(lower, tk, field_type, lower_wide_bit_field_read(lower, address, field_id), right, n.token)
-					}
-					if lower.failed do return
-					lower_wide_bit_field_write(lower, address, field_id, value)
-					return
-				}
-				if p.types[ubt].kind == .Bit_Field {
-					bt_kind, bkok := ir_type_from_checker(p, ubt)
-					if !bkok { lower_reject(lower, node); return }
-					bt_be   := p.types[ubt].is_big_endian && p.types[ubt].size > 1
-					bt_bits := p.types[ubt].size * 8
-					fid     := f.node_symbols[lhs]
-					fld     := &p.fields[fid]
-					rhs     := rhs_nodes[0]
-					if !bf_is_ptr && f.ast.nodes[ln.a].kind == .Expr_Ident && f.node_symbols[ln.a] >= checker.LOCAL_SYMBOL_BASE {
-						lid := f.node_symbols[ln.a] - checker.LOCAL_SYMBOL_BASE
-						rel := lid - lower.first_local
-						if rel < lower.local_count && !lower.local_is_slot[rel] {
-							old_raw := lower_read_variable(lower, rel, lower.current_block)
-							if bt_be do old_raw = lower_byte_swap(lower, old_raw, bt_kind, bt_bits)
-							new_fv: Value_Id
-							if tk == .Assign {
-								new_fv = lower_expr_scalar(lower, rhs)
-								if lower.failed do return
-								new_fv = lower_convert(lower, new_fv, f.node_types[rhs], fld.type_id)
-							} else {
-								cur_fv := lower_bit_field_extract(lower, old_raw, bt_kind, u16(fld.bit_offset), u16(fld.bit_width), fld.type_id)
-								new_fv  = lower_assign_scalar_op(lower, tk, fld.type_id, cur_fv, rhs, n.token)
-							}
-							if lower.failed do return
-							new_raw := lower_bit_field_insert(lower, old_raw, bt_kind, u16(fld.bit_offset), u16(fld.bit_width), new_fv, fld.type_id)
-							if bt_be do new_raw = lower_byte_swap(lower, new_raw, bt_kind, bt_bits)
-							if lower.failed do return
-							lower_write_variable(lower, rel, lower.current_block, new_raw)
-							return
-						}
-					}
-					addr := lower_expr_scalar(lower, ln.a) if bf_is_ptr else lower_address(lower, ln.a)
-					if lower.failed do return
-					// The right side runs before the read of the word of the field (`lower_assign_rhs`).
-					rhs_val: Value_Id = if tk == .Assign {
-						lower_convert(lower, lower_expr_scalar(lower, rhs), f.node_types[rhs], fld.type_id)
-					} else {
-						lower_assign_rhs(lower, tk, fld.type_id, rhs)
-					}
-					if lower.failed do return
-					old_raw := lower_load(lower, addr, bt_kind, 0)
-					if lower.volatile_writes && !lower.failed do lower_flag_add(lower, old_raw, FLAG_VOLATILE)
-					if bt_be do old_raw = lower_byte_swap(lower, old_raw, bt_kind, bt_bits)
-					new_fv := rhs_val
-					if tk != .Assign {
-						cur_fv := lower_bit_field_extract(lower, old_raw, bt_kind, u16(fld.bit_offset), u16(fld.bit_width), fld.type_id)
-						new_fv  = lower_assign_combine(lower, tk, fld.type_id, cur_fv, rhs_val, n.token)
-					}
-					if lower.failed do return
-					new_raw := lower_bit_field_insert(lower, old_raw, bt_kind, u16(fld.bit_offset), u16(fld.bit_width), new_fv, fld.type_id)
-					if bt_be do new_raw = lower_byte_swap(lower, new_raw, bt_kind, bt_bits)
-					if lower.failed do return
-					lower_store(lower, addr, new_raw, 0)
-					return
-				}
+			if backing, through_pointer := lower_bit_field_base(lower, lhs); backing != checker.TYPE_INVALID {
+				lower_assign_bit_field(lower, lhs, backing, through_pointer, tk, n.token, right = rhs_nodes[0])
+				return
 			}
 		}
 		if lhs_count == 1 && f.node_types[lhs_nodes[0]] != checker.TYPE_INVALID && p.types[checker.type_unwrap_distinct(p, f.node_types[lhs_nodes[0]])].kind == .Atomic {
@@ -1056,6 +1076,12 @@ lower_stmt :: proc(lower: ^Lowerer, node: u32) #no_bounds_check {
 				ln      := f.ast.nodes[lhs]
 				lhs_tid := f.node_types[lhs]
 				if ln.kind == .Expr_Ident && f.node_symbols[lhs] == 0 do continue
+				if backing, through_pointer := lower_bit_field_base(lower, lhs); backing != checker.TYPE_INVALID {
+					high := rhs_highs[i] if type_is_int128(p, lhs_tid) else NO_VALUE
+					lower_assign_bit_field(lower, lhs, backing, through_pointer, .Assign, n.token, staged = rhs_vals[i], staged_high = high)
+					if lower.failed do return
+					continue
+				}
 				if ln.kind == .Expr_Ident && f.node_symbols[lhs] >= checker.LOCAL_SYMBOL_BASE {
 					lid := f.node_symbols[lhs] - checker.LOCAL_SYMBOL_BASE
 					rel := lid - lower.first_local
