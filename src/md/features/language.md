@@ -206,6 +206,12 @@ An unresolved scalar constant can still have a valid expression type. A variable
 - **The debug mode keeps vectors in memory.** Each operator and each `simd_*` intrinsic works lane by lane with the scalar operations of the IR, so the interpreter runs them with no new instruction. The release mode maps them to SSE and AVX registers.
 - **No automatic vectorisation.** The program says where it uses vectors. Reason: the speed of the code does not depend on a heuristic of the compiler, and the compiler does not pay for the analysis.
 
+## Aliasing after conversion
+
+If a `^T` points to live storage aligned for a `T` stored there, converting it to `rawptr` and back to `^T` preserves the alias. For a nonempty ordinary slice of live, aligned elements, `raw_data(slice)` points to its first element in the same storage. Neither operation copies the value or extends the storage lifetime.
+
+A later read in the same thread sees a write to the same location through either alias, including across ordinary parameters. Keep that dependency when optimizing loads. This guarantee does not cover pointer conversions through integers or access through a different element type.
+
 ## Atomics and volatile access
 
 An acquire load can make another thread's writes visible. The IR also uses the volatile load flag for atomic loads. Until the IR distinguishes their orders, treat those loads as barriers for mutable reads. This applies both to reusing earlier values and to moving reads out of loops.
