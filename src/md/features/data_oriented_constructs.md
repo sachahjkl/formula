@@ -50,7 +50,8 @@ axpy :: proc(dst: #no_alias []f64, src: #no_alias []f64, s: f64)
 ```
 
 - **Semantics:** Promises that memory accessed through a `#no_alias` parameter does not overlap memory accessed through any other pointer or slice parameter for the duration of the call.
-- **Debug verification:** In non-release builds, the compiler emits slice-range overlap checks at procedure entry for pairs of `#no_alias` slices so aliasing bugs fail immediately instead of silently miscompiling.
+- **Scope:** A global or a pointer loaded from shared storage can refer to the same bytes as the parameter. The caller can supply that address before the procedure starts. Escape analysis inside the procedure cannot rule this out.
+- **Debug verification:** The compiler checks ordinary slice ranges on entry if either parameter has `#no_alias`. It does not check pointer parameters.
 - **Release codegen:** Feeds directly into `opt_alias_analyze` (`src/ir/opt_alias_loads.fm`) and `loops_vectorize` (`src/ir/vectorize.fm`), unlocking LICM, load forwarding, FMA accumulation, and overlap-check-free SSE2/AVX2 vector loops.
 
 ### 5. Multi-slice zip loops
