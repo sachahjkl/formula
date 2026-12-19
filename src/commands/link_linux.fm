@@ -35,10 +35,58 @@ linux_interpreter :: proc(allocator: Allocator) -> string {
 	return ""
 }
 
+LINUX_LIBC :: "libc.so.6"
+LINUX_SYSTEM_LIBRARIES :: [LINUX_LIBC, "libm.so.6", "libdl.so.2", "libpthread.so.0"]
+
+Linux_Import :: struct {
+	name:     string,
+	library:  string,
+	provider: string,
+}
+
+linux_import_accepts_library :: proc(request: Linux_Import, library: string, search_unscoped: bool) -> bool {
+	return len(request.provider) == 0 && (request.library == library || search_unscoped && len(request.library) == 0)
+}
+
+linux_soname_valid :: proc(name: string) -> bool {
+	if len(name) == 0 || name == "." || name == ".." do return false
+
+	for byte in transmute([]u8) name {
+		if byte >= 'a' && byte <= 'z' || byte >= 'A' && byte <= 'Z' || byte >= '0' && byte <= '9' do continue
+		if byte != '.' && byte != '_' && byte != '-' && byte != '+' do return false
+	}
+
+	return true
+}
+
+// Use the SONAME inside the file so a different library under the searched name cannot satisfy a declaration.
+linux_library_has_soname :: proc(file: []u8, header: elf.Header_64, library: string) -> bool {
+	for index in 0..<int(header.section_header_count) {
+		section := elf.parse_section_header(file, header, index) or_continue
+		if section.kind != 6 || section.entry_size != 16 do continue // SHT_DYNAMIC
+		table   := elf.parse_section_header(file, header, int(section.link)) or_continue
+		names   := elf.section_header_bytes(file, table) or_continue
+		entries := elf.section_header_bytes(file, section) or_continue
+
+		for offset := 0; offset + 16 <= len(entries); offset += 16 {
+			tag := bytes.unchecked_get_u64_le(entries[offset:offset + 8])
+			if tag == 0 do break // DT_NULL
+			if tag != 14 do continue // DT_SONAME
+			start := bytes.unchecked_get_u64_le(entries[offset + 8:offset + 16])
+			if start >= u64(len(names)) do return false
+			name := names[int(start):]
+			return len(name) > len(library) && name[len(library)] == 0 && string(name[:len(library)]) == library
+		}
+	}
+
+	return false
+}
+
 // Read exports instead of loading host code into the compiler. Only defined, visible functions can satisfy a call.
-linux_library_imports :: proc(file: []u8, requested: []string, selected: []string) -> int {
+linux_library_imports :: proc(file: []u8, library: string, search_unscoped: bool, requested: []Linux_Import, selected: []string) -> int {
 	header, error := elf.parse_header(file)
 	if error != .None || header.machine != elf.ELF_MACHINE_X86_64 || header.file_type != elf.ELF_TYPE_DYN do return 0
+	if !linux_library_has_soname(file, header, library) do return 0
 
 	for index in 0..<int(header.section_header_count) {
 		section, section_error := elf.parse_section_header(file, header, index)
@@ -64,11 +112,11 @@ linux_library_imports :: proc(file: []u8, requested: []string, selected: []strin
 			if length <= 0 do continue
 			name := string(names[start:start + length])
 
-			for request, position in requested {
-				if request != name do continue
-				selected[count] = request
+			for &request in requested {
+				if request.name != name || !linux_import_accepts_library(request, library, search_unscoped) do continue
+				request.provider = library
+				selected[count]  = request.name
 				count += 1
-				requested[position] = ""
 			}
 		}
 
@@ -91,46 +139,87 @@ link_linux_executable :: proc(arena: ^memory.Arena, program: ^checker.Program, o
 	search_path := runpath
 	if len(search_path) == 0 do search_path = "/lib/x86_64-linux-gnu:/usr/lib/x86_64-linux-gnu:/lib64:/usr/lib64:/lib:/usr/lib"
 
-	requested, requested_ok := memory.arena_allocate_slice(arena, string, len(record.foreign) + 1)
+	requested, requested_ok := memory.arena_allocate_slice(arena, Linux_Import, len(record.foreign) + 1)
 	selected, selected_ok   := memory.arena_allocate_slice(arena, string, len(record.foreign) + 1)
-	if !requested_ok || !selected_ok {
+	libraries, libraries_ok := memory.arena_allocate_slice(arena, elf.Import_Library, len(LINUX_SYSTEM_LIBRARIES) + len(record.foreign))
+	if !requested_ok || !selected_ok || !libraries_ok {
 		checker.program_error(program, checker.NO_FILE, 0, "cannot allocate the Linux import table", "E7059")
 		return false
 	}
-	requested[0] = "__libc_start_main"
+	requested[0]   = Linux_Import {name = "__libc_start_main", library = LINUX_LIBC}
+	library_count := len(LINUX_SYSTEM_LIBRARIES)
 
-	for symbol, index in record.foreign do requested[index + 1] = symbol.name
+	for name, index in LINUX_SYSTEM_LIBRARIES do libraries[index].library_name = name
 
-	libraries: [4]elf.Import_Library
-	count := 0
+	for symbol, index in record.foreign {
+		library := symbol.library
+		requested[index + 1] = Linux_Import {name = symbol.name, .library}
+		if len(library) == 0 && !symbol.library_specified do continue
+		if !linux_soname_valid(library) {
+			checker.codegen_error_message(program, checker.message_two("cannot link Linux imports: invalid SONAME ", checker.subject_name(library), " for ", checker.subject_name(symbol.name), ""), "E7060")
+			return false
+		}
+		known := false
 
-	for name in ([4]string { "libc.so.6", "libm.so.6", "libdl.so.2", "libpthread.so.0" }) {
+		for candidate in libraries[:library_count] do known = known || candidate.library_name == library
+
+		if !known {
+			libraries[library_count].library_name = library
+			library_count += 1
+		}
+	}
+
+	for index in 0..<library_count {
+		search_unscoped := index < len(LINUX_SYSTEM_LIBRARIES)
+		name   := libraries[index].library_name
+		needed := false
+
+		for request in requested {
+			if linux_import_accepts_library(request, name, search_unscoped) {
+				needed = true
+				break
+			}
+		}
+
+		if !needed do continue
 		directories := search_path
 
 		for {
 			directory := strings.split_by_byte_iterator(&directories, ':') or_break
 			if len(directory) == 0 do continue
-			filename := strings.concatenate({directory, "/", name}, allocator) or_else ""
+			mark := memory.arena_mark(arena)
+			defer memory.arena_reset(arena, mark)
+			filename := strings.concatenate({directory, "/", name}, allocator) or_continue
 			file     := os.read_entire_file(filename, allocator) or_continue
-			used     := linux_library_imports(file, requested, selected)
-			if used > 0 {
-				libraries[count] = elf.Import_Library {library_name = name, procedures = selected[:used]}
-				selected         = selected[used:]
-				count += 1
-			}
+			used     := linux_library_imports(file, name, search_unscoped, requested, selected)
+			libraries[index].procedures = selected[:used]
+			selected = selected[used:]
 			break
 		}
 
 		if len(selected) == 0 do break
 	}
 
-	for name in requested {
-		if len(name) == 0 do continue
-		checker.program_error_named(program, checker.NO_FILE, 0, "cannot link Linux imports: no system library exports ", name, "", "E7060")
-		return false
+	for request, index in requested {
+		symbol := checker.subject_name(request.name)
+		if len(request.provider) == 0 {
+			if len(request.library) == 0 {
+				checker.program_error_named(program, checker.NO_FILE, 0, "cannot link Linux imports: no system library exports ", request.name, "", "E7060")
+			} else {
+				checker.codegen_error_message(program, checker.message_two("cannot link Linux imports: ", checker.subject_name(request.library), " does not provide ", symbol, ""), "E7060")
+			}
+			return false
+		}
+
+		// The ELF writer and the loader bind unversioned imports by name.
+		for previous in requested[:index] {
+			if previous.name != request.name || previous.provider == request.provider do continue
+			checker.codegen_error_message(program, checker.message_three("cannot link Linux imports: ", symbol, " resolves to both ", checker.subject_name(previous.provider), " and ", checker.subject_name(request.provider), ""), "E7060")
+			return false
+		}
 	}
 
-	file := elf.dynamic_executable_file(record, record.entry, libraries[:count], interpreter, runpath, allocator)
+	file := elf.dynamic_executable_file(record, record.entry, libraries[:library_count], interpreter, runpath, allocator)
 	if len(file) == 0 {
 		checker.program_error(program, checker.NO_FILE, 0, "`elf.dynamic_executable_file` refused the image of the program", "E7061")
 		return false

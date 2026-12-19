@@ -24,6 +24,35 @@ amd64, resolve those procedures against the dynamic exports of the host system l
 Reject missing symbols before writing the file. The compiler and build programs share the
 dynamic ELF writer. Neither an external linker nor C startup objects are required.
 
+For a named import, check the export in the declared shared object. A global search
+let `cos` declared in libc bind to libm and hid incorrect bindings from the author.
+Only an unnamed import can search the default libraries. The C startup adapter
+requires `__libc_start_main` from libc independently of the user's imports.
+Checking an export at link time does not control ELF symbol interposition at run time.
+
+### Linux amd64 compatibility target
+
+Qualify glibc 2.28 separately from the Linux 4.18 kernel floor. Neither floor
+implies the other. Keep standalone executables free of a loader and shared objects.
+For hosted executables, expose the glibc floor to conditional compilation separately
+from `target.OS_MINIMUM`. This is a qualification target, not a current guarantee.
+
+The host's default symbol version can be too new. For example, on amd64 glibc 2.44
+exports `__libc_start_main` at both GLIBC_2.2.5 and GLIBC_2.34. The latter is the
+current default. A former default can have a different calling contract. Select
+the default for the target ABI by architecture, SONAME and symbol, including
+Formula's startup imports. Record that choice in the ELF version tables.
+Reject missing versions at link time. Do not patch a finished executable.
+
+On glibc 2.28, dynamic loading and POSIX threads need libdl and libpthread.
+Newer hosts can supply those symbols in libc and ship empty compatibility libraries.
+Checking only the current host cannot establish which library supplied an older ABI.
+Verify the loader path, search paths, required libraries, versioned imports and CPU
+requirements of the final ELF on both the minimum and a recent system.
+Check third-party objects and runtime-loaded drivers independently.
+
+### Native startup
+
 The loader owns the thread pointer. Describe Formula's zero-filled thread block with
 `PT_TLS`. Pass the same C entry adapter as an ELF object to `__libc_start_main` so libc
 initializes the environment before initializers, `getenv` and library loads. A workspace
