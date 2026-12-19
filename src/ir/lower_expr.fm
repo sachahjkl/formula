@@ -1839,6 +1839,9 @@ lower_expr_i128 :: proc(lower: ^Lowerer, node: u32, target_tid: checker.Type_Id)
 
 	case .Expr_Index, .Expr_Selector, .Expr_Deref, .Expr_Type_Assert, .Expr_Maybe_Unwrap:
 		if member_low, member_high, is_member := lower_wide_enum_member(lower, node, target_tid); is_member do return member_low, member_high
+		if backing, through_pointer := lower_bit_field_base(lower, node); backing != checker.TYPE_INVALID {
+			return lower_bit_field_read_128(lower, node, backing, through_pointer)
+		}
 		addr := lower_address(lower, node)
 		if lower.failed do return NO_VALUE, NO_VALUE
 		return lower_load(lower, addr, .Integer_64, 0), lower_load(lower, addr, .Integer_64, 8)
@@ -5450,6 +5453,50 @@ lower_bit_field_insert :: proc(lower: ^Lowerer, old_raw: Value_Id, bt_kind: Ir_T
 	return tr
 }
 
+// A 128-bit member uses two result words even when its stored width fits in one word.
+lower_bit_field_read_128 :: proc(lower: ^Lowerer, node: u32, backing: checker.Type_Id, through_pointer: bool) -> (low: Value_Id, high: Value_Id) #no_bounds_check {
+	p     := lower.program
+	f     := &p.files[lower.file_index]
+	base  := f.ast.nodes[node].a
+	field := &p.fields[f.node_symbols[node]]
+	info  := &p.types[backing]
+	offset, width := u16(field.bit_offset), u16(field.bit_width)
+	word_type     := checker.TYPE_I64 if checker.type_is_signed(p, field.type_id) else checker.TYPE_U64
+
+	if info.size <= 8 {
+		kind, scalar := ir_type_from_checker(p, backing)
+		if !scalar { lower_reject(lower, node); return NO_VALUE, NO_VALUE }
+		raw := lower_expr_scalar(lower, base)
+		if through_pointer do raw = lower_place_load(lower, node, raw, kind)
+		if lower.failed do return NO_VALUE, NO_VALUE
+		if info.is_big_endian && info.size > 1 do raw = lower_byte_swap(lower, raw, kind, info.size * 8)
+		return lower_i128_widen_scalar(lower, lower_bit_field_extract(lower, raw, kind, offset, width, word_type), word_type)
+	}
+
+	address := lower_expr_scalar(lower, base) if through_pointer else lower_value_address(lower, base, f.node_types[base])
+	if lower.failed do return NO_VALUE, NO_VALUE
+	if offset >= 64 {
+		raw := lower_place_load(lower, node, lower_add_offset(lower, address, 8), .Integer_64)
+		return lower_i128_widen_scalar(lower, lower_bit_field_extract(lower, raw, .Integer_64, offset - 64, width, word_type), word_type)
+	}
+
+	low = lower_place_load(lower, node, address, .Integer_64)
+	if offset + width <= 64 {
+		return lower_i128_widen_scalar(lower, lower_bit_field_extract(lower, low, .Integer_64, offset, width, word_type), word_type)
+	}
+	high = lower_place_load(lower, node, lower_add_offset(lower, address, 8), .Integer_64)
+	if offset != 0 {
+		shift := ir_constant_new(lower.function, .Integer_64, i64(offset))
+		carry := ir_constant_new(lower.function, .Integer_64, i64(64 - offset))
+		low = lower_binary(lower, .Bit_Or, .Integer_64,
+			lower_binary(lower, .Shift_Right, .Integer_64, low, shift, FLAG_SHIFT_IN_RANGE, 64),
+			lower_binary(lower, .Shift_Left, .Integer_64, high, carry, FLAG_SHIFT_IN_RANGE, 64))
+		high = lower_binary(lower, .Shift_Right, .Integer_64, high, shift, FLAG_SHIFT_IN_RANGE, 64)
+	}
+	if width <= 64 do return lower_i128_widen_scalar(lower, lower_bit_field_extract(lower, low, .Integer_64, 0, width, word_type), word_type)
+	return low, lower_bit_field_extract(lower, high, .Integer_64, 0, width - 64, word_type)
+}
+
 // A `bit_field` of 16 bytes is two words in memory. A field in one word is a field of
 // that word; a field that crosses from the first word to the second joins the two parts first.
 lower_wide_bit_field_read :: proc(lower: ^Lowerer, address: Value_Id, field_id: u32) -> Value_Id #no_bounds_check {
@@ -5472,25 +5519,36 @@ lower_wide_bit_field_read :: proc(lower: ^Lowerer, address: Value_Id, field_id: 
 }
 
 // Writes `value` (of the type of the field) into field `field_id` of the wide `bit_field` at `address`.
-lower_wide_bit_field_write :: proc(lower: ^Lowerer, address: Value_Id, field_id: u32, value: Value_Id) #no_bounds_check {
+lower_wide_bit_field_write :: proc(lower: ^Lowerer, address: Value_Id, field_id: u32, value: Value_Id, value_high: Value_Id) #no_bounds_check {
 	low  := lower_load(lower, address, .Integer_64, 0)
 	high := lower_load(lower, address, .Integer_64, 8)
-	new_low, new_high := lower_wide_bit_field_insert(lower, low, high, field_id, value)
+	if lower.volatile_writes && !lower.failed {
+		lower_flag_add(lower, low, FLAG_VOLATILE)
+		lower_flag_add(lower, high, FLAG_VOLATILE)
+	}
+	new_low, new_high := lower_wide_bit_field_insert(lower, low, high, field_id, value, value_high)
 	lower_store(lower, address, new_low, 0)
 	lower_store(lower, address, new_high, 8)
 }
 
-lower_wide_bit_field_insert :: proc(lower: ^Lowerer, low: Value_Id, high: Value_Id, field_id: u32, value: Value_Id) -> (new_low: Value_Id, new_high: Value_Id) #no_bounds_check {
+lower_wide_bit_field_insert :: proc(lower: ^Lowerer, low: Value_Id, high: Value_Id, field_id: u32, value: Value_Id, value_high := NO_VALUE) -> (new_low: Value_Id, new_high: Value_Id) #no_bounds_check {
 	field  := &lower.program.fields[field_id]
 	offset := u16(field.bit_offset)
 	width  := u16(field.bit_width)
 	if offset >= 64 do return low, lower_bit_field_insert(lower, high, .Integer_64, offset - 64, width, value, field.type_id)
 	if u32(offset) + u32(width) <= 64 do return lower_bit_field_insert(lower, low, .Integer_64, offset, width, value, field.type_id), high
-	bits      := lower_convert(lower, value, field.type_id, checker.TYPE_U64)
+	bits      := value if value_high != NO_VALUE else lower_convert(lower, value, field.type_id, checker.TYPE_U64)
 	low_width := 64 - offset
 	new_low    = lower_bit_field_insert(lower, low, .Integer_64, offset, low_width, bits, checker.TYPE_U64)
-	rest      := lower_binary(lower, .Shift_Right, .Integer_64, bits, ir_constant_new(lower.function, .Integer_64, i64(low_width)), FLAG_SHIFT_IN_RANGE, 64)
-	new_high   = lower_bit_field_insert(lower, high, .Integer_64, 0, width - low_width, rest, checker.TYPE_U64)
+	rest      := value_high
+	if offset != 0 {
+		rest = lower_binary(lower, .Shift_Right, .Integer_64, bits, ir_constant_new(lower.function, .Integer_64, i64(low_width)), FLAG_SHIFT_IN_RANGE, 64)
+		if value_high != NO_VALUE {
+			shifted := lower_binary(lower, .Shift_Left, .Integer_64, value_high, ir_constant_new(lower.function, .Integer_64, i64(offset)), FLAG_SHIFT_IN_RANGE, 64)
+			rest     = lower_binary(lower, .Bit_Or, .Integer_64, rest, shifted)
+		}
+	}
+	new_high = lower_bit_field_insert(lower, high, .Integer_64, 0, width - low_width, rest, checker.TYPE_U64)
 	return new_low, new_high
 }
 

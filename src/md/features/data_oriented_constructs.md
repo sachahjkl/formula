@@ -18,6 +18,7 @@ Node_Sym :: bit_field u32 {
 ```
 
 - **Semantics:** Backed by a single integer type (`u8`, `u16`, `u32`, `u64`, `u128`, or explicit-endian `u16le`..`u64be`). Fields pack LSB-first in declaration order; total width must not exceed the backing integer's bit width.
+- **Assignment:** A right-hand value must be assignable to the declared field type, including a result of a call. In a multiple assignment, the compiler stages the right-hand values before it writes any target. Each field write reads the current backing word so it preserves other fields, including fields written by earlier targets.
 - **Lowering:** Field reads and writes lower directly to shifts and masks in SSA IR, with zero runtime overhead and full SROA support.
 - **Why:** Replaces raw bit-mask magic constants in `src/checker/` (`node_symbols`), `src/ir/` (`Ir_Function.flags`), `src/codegen/encoder.fm` (ModR/M, REX, VEX), binary format headers (`pe.fm`, `elf_obj.fm`, `modus.fm`), and Modus hardware registers.
 
