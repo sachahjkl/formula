@@ -33,6 +33,9 @@ CRC_TABLE :: #run crc_table_make() // 1 KiB of constant data
 - **Any procedure** can run: with loops, pointers, records, arenas and the base library. The restrictions are on its inputs ("Determinism", below), not on its code.
 - **The value** is any type with no pointer, or a slice or a pointer to memory that the run allocated: the compiler copies that memory into the read-only data of the program.
 - **The order.** A `#run` needs the typecheck of the procedures that it calls, and their IR. The compiler typechecks and lowers them first, on demand ([../infrastructure/compiler_architecture.md](../infrastructure/compiler_architecture.md), "Typecheck").
+- **Constant dependencies.** A constant is busy while the compiler checks and runs its initializer. A read of that constant, including a field or an element, is a declaration cycle. A recursive procedure can run if it does not read a constant that is still busy.
+
+The interpreter only lowers a procedure after its body check succeeds. A later `#run` that calls a procedure with a failed body check stops at the same failure.
 
 ### `#insert`: generate code
 
