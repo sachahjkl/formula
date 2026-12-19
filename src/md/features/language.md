@@ -104,6 +104,8 @@ TABLE_OF_SQUARES :: #run squares_make(256) // computed by the compiler
 | Places | `#location()` (its own place), `#location(name)` and `#location(module.name)` (the place of a declaration, as in Odin: its file, the line and column of its name, and the name of a procedure), `#caller_location`, `#line`, `#file`, `#procedure` | A `Source_Place` value. `#location` of a local or an expression is an error. A test names the place of a check from its procedure: `testing.place_below(#location(divide), 1)` ([../infrastructure/tests_as_code.md](../infrastructure/tests_as_code.md)). A constant of a place (`LOC :: #location()`) is a record constant: `LOC.line` reads its field, also in `#assert`; the interpreter gives its value |
 | Context | `context`, `push_context`, `context = value` for the rest of a block, `#add_context` | [context.md](context.md) |
 
+An unresolved scalar constant can still have a valid expression type. A variable read in its initializer must fail at the declaration, before lowering needs the missing value. This applies even when the variable has a literal initializer or the constant has no uses.
+
 ## Procedures
 
 - **Nested procedure specialization.** A procedure literal keeps the constants, procedure names, static locals, and polymorphic bindings visible at its declaration. A specialization uses that scope for parameter types and its body, including when an expected procedure type selects it. Its own parameters can shadow those bindings. Specialization does not capture runtime locals or add names from the caller.
