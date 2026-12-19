@@ -2,6 +2,13 @@
 
 ## Inspecting a project
 
+The generated analyzer driver enters through `run` with parsed options and streams.
+The standalone inspector in `build.fm` enters through `open_view` with a source path.
+These are the only public operations. Both own the session until the worker stops.
+The dashboard, worker, capture routines and navigation share process-wide state.
+Keep them private to the module so a caller cannot bypass the worker's publication order.
+Consumers that need data without a window use `std:devenv/build_report`.
+
 Use the native driver that already links project analyzers. A graphical invocation adds the view to
 that driver. Ordinary compiler binaries need neither the window system nor a second copy of the
 compiler. Ship the complete inspector as `std:devenv/build_view` and `std:devenv/build_report`.
