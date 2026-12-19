@@ -8,8 +8,16 @@
 #import "std:os"
 #import "std:sync"
 
-// Each boundary is written once before its index is published. Only the next
-// build can reuse the storage, after the view receives the completed report.
+// Shared progress for one build. Zero-initialize it before the build and keep it alive until the build returns.
+//
+// - `stage` starts at zero and publishes 1 for load, 2 for check, 3 for generation and 4 for report collection.
+//   A build that stops early can skip stages. The build signals the futex after publishing each boundary.
+// - `starts` holds monotonic timestamps in nanoseconds for load, check, generation and report collection, in that order.
+// - `durations` holds elapsed nanoseconds for load, check and generation, in that order. Unrecorded durations stay zero.
+// - `checks` publishes the number of check passes recorded so far.
+//
+// Read `stage` with acquire ordering before reading a published start or an earlier phase duration.
+// Read `checks` atomically. Wait for the completed report before reusing this storage.
 Progress :: struct {
 	stage:     sync.Futex,
 	starts:    [4]i64,
@@ -25,12 +33,19 @@ advance :: proc(progress: ^Progress, index: int, start: i64) {
 	sync.futex_signal(&progress.stage)
 }
 
+// A named time range in the recording.
+// `name` labels the range. `start` is inclusive and `end` is exclusive, in nanoseconds from the recording origin.
+// `kind` classifies the activity. An unrecorded band is zero-initialized.
 Timing_Band :: struct {
 	name:       string,
 	start, end: i64,
 	kind:       build_profile.Timing_Kind,
 }
 
+// Profile of one compiler lane.
+// `slot` is the zero-based compiler slot. `pages` marks the slot for page preparation.
+// `intervals` partitions the recording range in time order and borrows the report's storage.
+// `cpu_nanoseconds` holds thread CPU time for the slot. A failed measurement uses -1.
 Timing_Lane :: struct {
 	slot:      int,
 	intervals: []build_profile.Cost_Interval,
@@ -38,14 +53,39 @@ Timing_Lane :: struct {
 	pages: bool,
 }
 
+// Scope index for image finalization, after the compiler phase and check pass slots.
 FINALIZE_SCOPE :: u8(trace.PHASE_COUNT + checker.CHECK_STEP_COUNT)
 
+// Returns the band for a phase, check pass or image finalization without allocating.
+// Pass non-null `timing` and a scope at or below `FINALIZE_SCOPE`.
+// The first indices select `phases`. The next select `check_passes` from index zero.
+// A slot without a recording returns a zero band. The returned name borrows its original storage.
 timing_scope :: proc(timing: ^Timing, scope: u8) -> Timing_Band {
 	if scope == FINALIZE_SCOPE do return timing.finalization
 	if scope < trace.PHASE_COUNT do return timing.phases[scope]
 	return timing.check_passes[int(scope) - trace.PHASE_COUNT]
 }
 
+// Timing and memory profile of one build. All times are in nanoseconds.
+//
+// - `duration` spans the recording origin to the last recorded compiler phase end. It excludes later report collection.
+// - `sequential_nanoseconds` counts elapsed time covered by the top-level phase bands, counting overlap once.
+// - `phases` contains load, check and generation bands in that order. Unrecorded bands are zero.
+// - `check_passes` holds recorded check bands in arrival order. Only its first `check_pass_count` entries are valid.
+// - `finalization` holds the generated image finalization band, or a zero band if absent.
+// - `total_procedure_nanoseconds` sums recorded generation attempts, including retries and overlap between slots.
+// - `procedure_nanoseconds` sums retained attempt durations by report procedure index, when storage is available.
+// - `hotspots` ranks procedures with positive retained generation time. `flame` groups their time by module, file and procedure.
+// - `generation_coverage` reports wall-clock time with at least one active generation slot, overlap and peak concurrency.
+// - `longest_lane_nanoseconds` is the largest merged generation duration on one slot. `longest_lane_slot` identifies that slot.
+//   If there is no measured generation work, both fields are zero.
+// - `assembly_nanoseconds` sums assembly generation attempts. `part_nanoseconds` sums lowering, optimization, allocation and selection.
+// - Only the first `lane_count` entries of `lanes` hold a partition.
+// - `memory_samples` holds phase boundary snapshots. `memory_used_scale` and `memory_capacity_scale` are maxima in bytes.
+//   Each maximum uses the sum of workspace and worker values in one snapshot.
+// - `incomplete` indicates that some detail was lost during collection or preparation. A zero profile can also mean unavailable timing.
+//
+// Published slices borrow storage from the report. Keep the report alive and at a stable address while reading them.
 Timing :: struct {
 	@(private) progress: ^Progress,
 	duration: i64,
@@ -159,6 +199,10 @@ receive_timing :: proc(data: rawptr, record: ^trace.Record) {
 	}
 }
 
+// Starts trace capture in a dedicated 64 MiB arena and sets the recording origins.
+// Pass a non-null report with zero-initialized timing and keep it at a stable address.
+// If the arena cannot be reserved, timing stays unavailable and `profile_of` returns nil.
+// End capture with `finish_timing`. Release the capture arena with `prepare_costs` or `destroy_timing`.
 start_timing :: proc(report: ^Report) {
 	timing := &report.timing
 	reserved: bool
@@ -174,10 +218,16 @@ start_timing :: proc(report: ^Report) {
 	timing.recorder   = {log = &timing.log, arena = &timing.arena, origin = timing.origin}
 }
 
+// Borrows the native profile from a non-null report without allocating.
+// Returns nil before capture starts, after setup fails or after `finish_timing`.
+// Keep the report at a stable address. Stop using the pointer before timing is finished or destroyed.
 profile_of :: proc(report: ^Report) -> ^checker.Native_Profile {
 	return &report.timing.recorder if report.timing.recorder.log != nil else nil
 }
 
+// Ends trace capture and publishes phase totals, memory samples and scales without allocating result storage.
+// Pass a non-null report after all compiler workers stop using its profile and after `finish_runs`.
+// Does nothing if no capture is active. Keeps the capture arena for `prepare_costs`.
 finish_timing :: proc(report: ^Report) {
 	timing := &report.timing
 	if timing.recorder.log == nil do return
@@ -204,7 +254,11 @@ finish_timing :: proc(report: ^Report) {
 
 }
 
-// Adapts the trace on the worker, after the workspace snapshot fixes the procedure indices.
+// Converts the recorded intervals to procedure totals, rankings, a flame graph and lane profiles.
+// Call once on the build worker, after `finish_timing` and after the snapshot fixes the procedure indices and symbol map.
+// Pass a non-null report with an initialized settings arena. The result uses that arena and borrows snapshot names.
+// Allocation or lane partition failure can leave partial results and set `incomplete`.
+// Releases the capture arena even if no intervals are available.
 prepare_costs :: proc(report: ^Report) {
 	timing := &report.timing
 	defer destroy_timing(report)
@@ -282,6 +336,10 @@ prepare_costs :: proc(report: ^Report) {
 	timing.generation_coverage = build_profile.cost_coverage(edges[:edge_count])
 }
 
+// Releases the capture arena and clears the raw interval buffer.
+// Pass a non-null report. Call only when no compiler code can use the profile or its arena.
+// This also permits cleanup of a failed build that stopped before finalization.
+// Repeated calls release nothing. Published results remain valid until the report is destroyed.
 destroy_timing :: proc(report: ^Report) {
 	os.arena_release(report.timing.arena)
 	report.timing.arena    = {}
