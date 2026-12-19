@@ -12,6 +12,8 @@ The documentation system turns compiler facts and plain `//` comments into a sta
 
 ## Doc comments
 
+The standard library audit uses the public JSON and the same example list that the verifier runs. Count top-level declarations, blank comments and runnable Formula blocks per import path. Exclude compiler modules and built-ins. Write the report after the examples pass. The counts identify review work. They do not measure the accuracy of a comment or the behavior an example covers.
+
 - **Declaration comments.** A doc comment is a contiguous run of `//` lines directly above a top-level declaration, a `struct` field, an `enum` member, or a `union` variant.
 - **Separation by blank line.** An empty line breaks the run, so copyright headers or section banners separated by a blank line do not attach to the declaration below.
 - **Trailing single-line comments.** When a `struct` field, `enum` member, or constant has no leading doc comment block, a trailing `//` comment on the same line attaches as its doc comment.
