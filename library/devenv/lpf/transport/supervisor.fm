@@ -1,8 +1,5 @@
 #module transport
 
-// Out-of-process child provider supervisor with instant crash detection,
-// bounded restart budget, and zero UI-thread blocking for LPF v1.0.
-
 #import "std:text/strconv"
 #import "std:os"
 #import "std:strings"
@@ -10,6 +7,17 @@
 #import "std:threads"
 wire :: #import "../wire"
 
+// Host-side lifecycle state. A child exit does not update this field by itself.
+// Use `supervisor_is_crashed` to check the monitor and the shared channel.
+//
+// - `.Stopped`: initialized or stopped with no active waiter or channel.
+// - `.Starting`: creating the channel and launching the child and waiter.
+// - `.Handshaking`: the child and waiter started. The host has not confirmed readiness.
+// - `.Ready`: the host observed provider readiness.
+// - `.Draining`: the host is attempting graceful shutdown.
+// - `.Crashed`: launch failed, readiness observed a terminal state, or a restart did not reach readiness.
+// - `.Recovering`: recovery accepted a restart attempt and is about to start a new child.
+// - `.Failed`: setup failed or recovery refused to restart.
 Session_State :: enum u8 {
 	Stopped     = 0,
 	Starting    = 1,
@@ -21,18 +29,41 @@ Session_State :: enum u8 {
 	Failed      = 7,
 }
 
+// Maximum restart attempts recorded in the crash window. Failed attempts also count.
 CRASH_BUDGET_MAX :: 3
+// Age in milliseconds at which a restart attempt still counts toward the budget.
+// Recovery discards timestamps strictly older than this limit.
 CRASH_WINDOW_MS :: i64(10_000)
 
-// Lightweight state shared between Supervisor and its child-waiter thread.
+// State shared by the supervisor and its child waiter. The waiter borrows this record until joined.
+// The waiter publishes the observed status and wakes the host. It does not release the process handle or mapping.
+//
+// - `proc_handle` is owned by the supervisor. The waiter waits on a copy.
+// - `ctrl` borrows the control header in the supervisor's channel mapping.
+// - `exit_code` is published before `exited`. The waiter does not report a separate wait error.
+// - `exited` is set to 1 after the wait returns, even if the wait fails.
+// - `expected` is set to 1 when the host initiates shutdown, including a forced stop.
 Child_Monitor :: struct {
 	proc_handle: os.Process,
 	ctrl:        ^wire.Control_Header,
 	exited:      Atomic(u32),
 	exit_code:   Atomic(i32),
-	expected:    Atomic(u32), // 1 if host initiated clean shutdown
+	expected:    Atomic(u32),
 }
 
+// Owns one child's process handle, shared-memory channel, and waiter thread.
+// Initialize before use. Serialize supervisor calls on a worker thread and treat fields as read-only.
+// Keep the supervisor at a stable address. Do not copy, move, or reinitialize it while the waiter is active.
+// Stop it before discarding it. Finish using channel borrows before stop or recovery.
+//
+// - `state` records the host lifecycle. Monitor status can change before it does.
+// - `binary_path` borrows the executable path across stop and recovery.
+// - `ed_cap` and `prov_cap` give the editor-to-provider and provider-to-editor ring capacities in bytes.
+// - `channel` owns the host mapping until stop or recovery.
+// - `monitor` is borrowed by the waiter. `waiter_thread` holds the owned thread handle.
+// - `waiter_active` stays true until the supervisor joins the waiter, even if the waiter has exited.
+// - `crash_times_ms` and `crash_count` record restart attempt timestamps in monotonic milliseconds and their count.
+// - `total_restarts` counts successful recoveries since initialization.
 Supervisor :: struct {
 	state:         Session_State,
 	binary_path:   string,
@@ -71,6 +102,10 @@ monitor_entry :: proc "contextless" (raw: rawptr) {
 	}
 }
 
+// Initializes a default provider in Stopped and resets the restart counters.
+// Pass a non-nil destination with no live resources. Initialization overwrites it without cleanup.
+// Borrows the executable path without allocating. Keep the path valid for every subsequent start or recovery.
+// Ring capacities default to `wire.DEFAULT_RING_CAP` and are checked at start.
 supervisor_init :: proc(sup: ^Supervisor, binary_path: string, ed_cap: u32 = wire.DEFAULT_RING_CAP, prov_cap: u32 = wire.DEFAULT_RING_CAP) {
 	sup^ = Supervisor {
 		state       = .Stopped,
@@ -80,8 +115,10 @@ supervisor_init :: proc(sup: ^Supervisor, binary_path: string, ed_cap: u32 = wir
 	}
 }
 
-// Borrows the compiler path, canonical project root and fingerprint until stop.
-// The compiler verifies the grant before it runs project code.
+// Initializes an approved provider with the same destination and path requirements as `supervisor_init`.
+// Borrows the canonical project root and approval fingerprint until stop. It does not allocate or verify the grant.
+// Pass nonempty root and fingerprint strings without NUL bytes. The child compiler verifies the grant before running project code.
+// Stop consumes the grant. Initialize again with a grant to start another approved child.
 supervisor_init_approved :: proc(sup: ^Supervisor, binary_path: string, project_root: string, fingerprint: string, ed_cap: u32 = wire.DEFAULT_RING_CAP, prov_cap: u32 = wire.DEFAULT_RING_CAP) {
 	supervisor_init(sup, binary_path, ed_cap, prov_cap)
 	sup.approved     = true
@@ -89,7 +126,19 @@ supervisor_init_approved :: proc(sup: ^Supervisor, binary_path: string, project_
 	sup.fingerprint  = fingerprint
 }
 
-// Spawns the out-of-process provider over a fresh shared-memory channel.
+// Allocates a shared-memory channel, starts the provider, and starts a waiter on Linux or Windows.
+// Call after initialization or cleanup, with no live channel or waiter. Do not start twice without cleanup.
+// The executable must accept `lpf --descriptor DESCRIPTOR --size SIZE` and attach the inherited mapping.
+// For an approved provider, it must also accept `--project-root ROOT --approval FINGERPRINT`.
+// Ring capacities must be powers of two and at least `wire.MIN_RING_CAPACITY` bytes.
+// The host closes its descriptor after the launch attempt and keeps its mapping on success.
+// Returns true in Handshaking. Call `supervisor_wait_ready` separately to confirm readiness.
+//
+// Returns false without changing state for a nil supervisor, empty path, or active approved waiter.
+// Invalid approval arguments, channel setup failure, or waiter creation failure set Failed.
+// Process launch failure destroys the new channel and sets Crashed.
+// If waiter creation fails, start requests termination, waits up to 500 ms, then closes the handle and unmaps.
+// Start runs synchronously. Its launch and cleanup have no overall deadline.
 supervisor_start :: proc(sup: ^Supervisor) -> bool {
 	if sup == nil || len(sup.binary_path) == 0 do return false
 	if sup.approved {
@@ -154,7 +203,13 @@ supervisor_start :: proc(sup: ^Supervisor) -> bool {
 	return true
 }
 
-// Waits for the child process to publish Provider_State.Ready (bounded timeout).
+// Waits synchronously for the shared provider state to become Ready. Does not perform a protocol handshake.
+// Returns true and sets the session to Ready on success. An approved provider also requires no observed exit.
+// Otherwise, a shared Crashed or Closed state, or an observed exit, returns false and sets Crashed.
+// Returns false without changing state if the supervisor or channel is absent, or the timeout expires.
+// The timeout is relative and monotonic, in milliseconds (default 2000). A nonpositive value checks once without waiting.
+// The outer loop requests waits of at most 50 ms. Readiness or exit is checked before the timeout.
+// This procedure does not release resources. Call stop or recover after a failed wait.
 supervisor_wait_ready :: proc(sup: ^Supervisor, timeout_ms: i64 = 2000) -> bool {
 	if sup == nil || sup.channel.ctrl == nil do return false
 	start := temporal.monotonic_now()
@@ -179,6 +234,9 @@ supervisor_wait_ready :: proc(sup: ^Supervisor, timeout_ms: i64 = 2000) -> bool 
 	}
 }
 
+// Checks for an unexpected observed exit, shared Crashed state, or session Crashed or Failed state.
+// A nil supervisor also returns true. An expected exit by itself does not count as a crash.
+// Does not wait, change state, or release resources.
 supervisor_is_crashed :: proc(sup: ^Supervisor) -> bool {
 	if sup == nil do return true
 	if sup.monitor.exited.load(.Acquire) != 0 && sup.monitor.expected.load(.Acquire) == 0 {
@@ -191,7 +249,11 @@ supervisor_is_crashed :: proc(sup: ^Supervisor) -> bool {
 	return sup.state == .Crashed || sup.state == .Failed
 }
 
-// Force-kills the child, including the process group for an approved provider.
+// Requests forced termination without waiting or reporting errors. Use on a started supervisor.
+// For an approved provider, targets the process group or Windows job even after the direct child exits.
+// For a default provider, skips the request if the waiter observed exit.
+// Does nothing for a nil supervisor or closed process handle.
+// Does not mark exit as expected, join the waiter, or release resources. Call stop for cleanup.
 supervisor_kill_child :: proc(sup: ^Supervisor) {
 	if sup == nil do return
 	if !sup.monitor.proc_handle.closed && (sup.approved || sup.monitor.exited.load(.Acquire) == 0) {
@@ -199,8 +261,12 @@ supervisor_kill_child :: proc(sup: ^Supervisor) {
 	}
 }
 
-// Stops the current child and destroys the channel. An approved child stops
-// immediately, even when graceful shutdown is requested.
+// Stops the child, joins the waiter, closes the process handle, and unmaps the channel.
+// Marks exit as expected and signals Closing if a channel exists. A nil supervisor is a no-op.
+// For a graceful default stop, tries to send Shutdown and gives the child about 250 ms before requesting termination.
+// Otherwise requests forced termination without a grace period, including for every approved stop.
+// The thread join and handle close can block without a deadline. Cleanup errors are not returned.
+// Ends in Stopped and clears the approval strings. Keeps the executable path, ring capacities, and restart counters.
 supervisor_stop :: proc(sup: ^Supervisor, graceful: bool = true) {
 	if sup == nil do return
 	drain := graceful && !sup.approved
@@ -242,8 +308,14 @@ supervisor_stop :: proc(sup: ^Supervisor, graceful: bool = true) {
 	sup.state        = .Stopped
 }
 
-// Stops the child after a crash or protocol fault. Only a default provider
-// restarts, subject to the crash budget.
+// Forces cleanup after a crash or protocol fault, then tries to restart a default provider.
+// Pass a timestamp in monotonic milliseconds from the same clock for each call.
+// Returns false for a nil supervisor. An approved provider consumes its grant, enters Failed, and does not restart.
+// If the window already contains the maximum number of attempts, enters Failed and returns false.
+// Records the attempt before starting, even if start or readiness fails.
+// A failed start returns false with its resulting state. A failed 2000 ms readiness wait stops the new child and sets Crashed.
+// Returns true in Ready and increments the successful restart count.
+// Recovery is synchronous. The readiness timeout does not bound cleanup or launch.
 supervisor_recover :: proc(sup: ^Supervisor, now_ms: i64) -> bool {
 	if sup == nil do return false
 	// Reap old child and tear down potentially corrupted shared memory.

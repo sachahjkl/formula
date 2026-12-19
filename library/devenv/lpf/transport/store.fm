@@ -1,15 +1,21 @@
 #module transport
 
-// Reference provider-side document text mirror for LPF v1.0.
-// Handles single-frame and multi-chunk Doc_Open/Doc_Sync transfers and applies
-// UTF-8 byte-range Doc_Edit batches cleanly with minimal reallocation.
-
 #import "std:collections"
 #import "std:memory"
 #import "std:os"
 #import "std:strings"
 wire :: #import "../wire"
 
+// A document slot owned by its store. Treat its fields as read-only.
+// The slot can hold a partial transfer. Check `complete` before using it as a synced document.
+//
+// - `active` marks an occupied slot, including during transfer.
+// - `complete` marks a final chunk that matched the declared byte count.
+// - `doc_id` is the full wire ID, including its generation.
+// - `rev` is the transfer revision or the revision of the last successful edit batch.
+// - `expected_bytes` and `received_bytes` count declared and appended transfer bytes. Edits do not change them.
+// - `lang` and `path` hold store-owned copies from the first chunk. Each is empty if absent or its copy failed.
+// - `buf` holds the store-owned text bytes. Use `store_text` to borrow them.
 Document :: struct {
 	active:   bool,
 	complete: bool,
@@ -17,20 +23,30 @@ Document :: struct {
 	rev:      u64,
 	expected_bytes: u32,
 	received_bytes: u32,
-	lang: string, // heap owned
-	path: string, // heap owned
+	lang: string,
+	path: string,
 	buf:  collections.Array(u8),
 }
 
+// Provider-side document mirror. Each wire slot holds at most one document generation.
+// Serialize access to the store and its borrows. Keep the initialized store at a stable address.
+// Do not copy a live store or modify its fields directly.
+//
+// `docs` is indexed by the slot portion of each document ID. `allocator` supplies storage for metadata and text.
 Store :: struct {
 	docs:      [wire.MAX_DOCS]Document,
 	allocator: Allocator,
 }
 
+// Initializes an empty store without allocating document storage.
+// Pass a non-nil destination with no live documents. This overwrites it without freeing its contents.
+// The allocator defaults to the OS heap. Keep it valid for allocation and release until destruction.
 store_init :: proc(s: ^Store, allocator: Allocator = os.heap_allocator()) {
 	s^ = Store {allocator = allocator}
 }
 
+// Clears all slots, including partial transfers, and releases their storage.
+// Invalidates every document borrow and keeps the configured allocator. A nil store is a no-op.
 store_destroy :: proc(s: ^Store, location := #caller_location) {
 	if s == nil do return
 
@@ -47,6 +63,9 @@ doc_clear :: proc(d: ^Document, alloc: Allocator, location: Source_Place) {
 	d^ = {}
 }
 
+// Borrows an active slot whose full ID matches, even if its transfer is incomplete.
+// Returns nil for a nil store, inactive slot, or ID mismatch.
+// The pointer refers to a slot, so stop using it if the slot is cleared or replaced.
 store_get :: proc(s: ^Store, doc_id: u32) -> ^Document {
 	if s == nil do return nil
 	slot := wire.doc_id_slot(doc_id)
@@ -55,11 +74,16 @@ store_get :: proc(s: ^Store, doc_id: u32) -> ^Document {
 	return d
 }
 
+// Borrows the current bytes without allocation. A document in transfer can expose only a prefix.
+// Returns nil for a nil document or empty text.
+// Treat the slice as read-only. Read it before the next transfer or edit of the slot, close, or store destruction.
 store_text :: proc(d: ^Document) -> []u8 {
 	if d == nil do return nil
 	return collections.to_slice(&d.buf)
 }
 
+// Clears and releases the active slot that matches the full ID, even during transfer.
+// Invalidates borrows from that slot. Does nothing for a nil store or an absent ID.
 store_close :: proc(s: ^Store, doc_id: u32, location := #caller_location) {
 	if s == nil do return
 	slot := wire.doc_id_slot(doc_id)
@@ -69,8 +93,19 @@ store_close :: proc(s: ^Store, doc_id: u32, location := #caller_location) {
 	}
 }
 
-// Applies a single-frame or chunked Doc_Open / Doc_Sync transfer.
-// Returns (complete, ok): complete is true when FLAG_FINAL finishes the document.
+// Applies one Doc_Open or Doc_Sync chunk. Pass a validated chunk, such as a successful `wire.decode_doc_transfer` result.
+// Keep the input bytes valid for the call and separate from the store's storage.
+// Offset zero replaces the slot, even for a different generation, and starts the supplied revision.
+// The store copies metadata on the first chunk and copies text bytes as they arrive.
+// Later chunks must match the full ID, revision, total size, and next byte offset.
+// Send `wire.FLAG_FINAL` only on the last chunk. The complete text must be valid UTF-8.
+// The store does not check UTF-8 or revision ordering.
+//
+// Returns (true, true) when a final chunk brings the byte count to the declared total.
+// Returns (false, true) for an accepted chunk without the final flag.
+// A nil store or a mismatched continuation returns (false, false) without changing the slot.
+// An append allocation failure clears the slot. A final size mismatch returns (false, false) after appending the chunk.
+// The initial capacity reservation and metadata copies do not report allocation errors.
 store_apply_transfer :: proc(
 	s: ^Store,
 	doc_id: u32,
@@ -123,7 +158,16 @@ store_apply_transfer :: proc(
 	return false, true
 }
 
-// Applies an ordered, non-overlapping batch of UTF-8 byte edits to a synced document.
+// Applies ordered, non-overlapping edits at byte offsets in the original text.
+// Validate the batch order and replacement ranges in the byte pool, as `wire.decode_doc_edits` does.
+// Use valid UTF-8 boundaries and replacement text.
+// The store does not check UTF-8. Keep the input valid for the call and separate from the store's storage.
+// The document must be complete, match the full ID and base revision, and have a lower revision than `new_rev`.
+//
+// On success, updates the revision even for an empty batch. One edit changes text in place if capacity suffices.
+// Multiple edits rebuild the text in a new buffer. Allocations use the store allocator.
+// Returns false for a missing or incomplete document, revision mismatch, out-of-range edit, or resize or append failure.
+// On false, the text and revision are unchanged.
 store_apply_edits :: proc(s: ^Store, doc_id: u32, new_rev: u64, decoded: wire.Decoded_Doc_Edits, location := #caller_location) -> bool {
 	d := store_get(s, doc_id)
 	if d == nil || !d.complete do return false

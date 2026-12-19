@@ -5,9 +5,13 @@
 // `std:devenv/lpf/transport` implements the host OS transport layer for Language
 // Provider Fabric (LPF) v1.0: heap and OS shared-memory channels (Linux `memfd_create`
 // with process-shared futexes, Windows inheritable pagefile-backed sections),
-// Dekker zero-syscall doorbells, chunked document transfers, an out-of-process
-// provider supervisor with crash recovery, a C-ABI in-process plugin interface,
-// and a provider-side UTF-8 document store.
+// doorbells that skip the wake operation when the peer is active, chunked
+// document transfers, a child-process supervisor with crash recovery, a C-ABI
+// in-process plugin interface, and a provider-side UTF-8 document store.
+//
+// Each ring has one producer and one consumer. Use at most one waiter per side.
+// Keep the backing region alive until all users of that region have stopped.
+// Pass a live channel to push, pop, wait, and document transfer procedures.
 //
 // ```formula
 // #module example
@@ -39,24 +43,42 @@
 #import "std:os"
 wire :: #import "../wire"
 
+// Identifies who owns the channel's backing region.
+//
+// - `.None`: No live channel.
+// - `.Heap`: Owns a region allocated from the OS heap.
+// - `.Shm`: Owns a shared-memory view and its descriptor or handle, if still open.
+// - `.Borrowed`: Borrows a region owned by the caller.
 Channel_Kind :: enum u8 {
 	None     = 0,
 	Heap     = 1,
 	Shm      = 2,
-	Borrowed = 3, // attached to externally owned memory (in-process plugin side)
+	Borrowed = 3,
 }
 
+// Holds local views of the control block and both rings.
+// A copy aliases the same backing region. Destroy an owning channel only once.
+//
+// - `kind` selects cleanup. `is_host` identifies the creator; I/O does not check it.
+// - `buf` is the backing region. `shm` owns the OS mapping for `.Shm`.
+// - `geom` is a local copy of the validated geometry. `ctrl` points into `buf`.
+// - `ed_ring` carries host-to-provider frames. `prov_ring` carries replies.
 Channel :: struct {
 	kind:      Channel_Kind,
 	is_host:   bool,
 	buf:       []u8,
 	shm:       Shm_Mapping,
-	geom:      wire.Control_Geometry, // private copy: never re-read from shared memory
+	geom:      wire.Control_Geometry,
 	ctrl:      ^wire.Control_Header,
 	ed_ring:   wire.Ring_View,
 	prov_ring: wire.Ring_View,
 }
 
+// Allocates one OS heap region for an in-process channel. Pass each ring capacity
+// in bytes as a power of two of at least 4096. Both default to 2 MiB.
+// Initializes the control block and publishes host state .Running.
+// Returns a zero channel and false on invalid capacities or allocation or
+// initialization failure. Use channel_destroy to free the region.
 channel_create_heap :: proc(ed_cap: u32 = wire.DEFAULT_RING_CAP, prov_cap: u32 = wire.DEFAULT_RING_CAP, location := #caller_location) -> (ch: Channel, ok: bool) {
 	req_size, size_ok := wire.region_required_size(ed_cap, prov_cap)
 	if !size_ok do return {}, false
@@ -85,6 +107,13 @@ channel_create_heap :: proc(ed_cap: u32 = wire.DEFAULT_RING_CAP, prov_cap: u32 =
 	}, true
 }
 
+// Creates one OS shared-memory region with an inheritable descriptor or handle.
+// Pass each ring capacity in bytes as a power of two of at least 4096.
+// Both default to 2 MiB. Initializes the control block and publishes .Running.
+// Returns a zero channel and false for invalid capacities, unsupported platforms,
+// or mapping or initialization failure. Use channel_destroy to release the mapping.
+// After the provider inherits the descriptor, shm_close_fd can close the local
+// descriptor or handle without invalidating the view.
 channel_create_shm :: proc(ed_cap: u32 = wire.DEFAULT_RING_CAP, prov_cap: u32 = wire.DEFAULT_RING_CAP) -> (ch: Channel, ok: bool) {
 	req_size, size_ok := wire.region_required_size(ed_cap, prov_cap)
 	if !size_ok do return {}, false
@@ -113,6 +142,12 @@ channel_create_shm :: proc(ed_cap: u32 = wire.DEFAULT_RING_CAP, prov_cap: u32 = 
 	}, true
 }
 
+// Maps an initialized channel for the provider. Pass the inherited descriptor
+// or handle and the backing region size in bytes. Keep the header geometry fixed.
+// Returns a zero channel and false on mapping or control header validation failure.
+// If mapping fails, the caller retains ownership of fd. Once mapping succeeds,
+// this call owns fd and closes it if header validation fails.
+// On success, use channel_destroy to release the local view and descriptor or handle.
 channel_attach_shm :: proc(fd: i32, size: u64) -> (ch: Channel, ok: bool) {
 	shm, shm_ok := shm_attach_fd(fd, size)
 	if !shm_ok do return {}, false
@@ -135,6 +170,11 @@ channel_attach_shm :: proc(fd: i32, size: u64) -> (ch: Channel, ok: bool) {
 	}, true
 }
 
+// Attaches provider-side views to an initialized LPF region. No memory is allocated.
+// Supply a writable buffer aligned for the control block and frame headers.
+// Keep the header geometry fixed.
+// Returns a zero channel and false if the control header fails validation.
+// Keep buf alive until all uses of the borrowed channel have ended.
 channel_attach_memory :: proc(buf: []u8) -> (ch: Channel, ok: bool) {
 	geom, att_ok := wire.control_attach(buf)
 	if !att_ok do return {}, false
@@ -151,6 +191,10 @@ channel_attach_memory :: proc(buf: []u8) -> (ch: Channel, ok: bool) {
 	}, true
 }
 
+// Frees a heap region or releases a shared mapping, then zeros ch.
+// A borrowed channel leaves its backing memory untouched. A nil ch is ignored.
+// Stop users of any views this call invalidates before destroying the channel.
+// This call does not publish a state change or wake the peer.
 channel_destroy :: proc(ch: ^Channel, location := #caller_location) {
 	if ch == nil do return
 	switch ch.kind {
@@ -167,12 +211,22 @@ channel_destroy :: proc(ch: ^Channel, location := #caller_location) {
 
 // ---- Host-side Dekker push / pop / wait ----
 
+// Increments the provider doorbell and requests a platform wake.
+// Use this after publishing a host state change that a waiting provider must see.
+// A nil ch or control pointer is ignored.
 host_wake_provider :: proc "contextless" (ch: ^Channel) {
 	if ch == nil || ch.ctrl == nil do return
 	_ = ch.ctrl.prov_doorbell.add(1, .Release)
 	doorbell_wake(&ch.ctrl.prov_doorbell)
 }
 
+// Copies one frame into the host-to-provider ring without waiting for space or
+// allocating. The ring sets the frame magic and payload length.
+// Only the ring's producer can call this procedure. The payload is reusable on return.
+// Returns .None on publication, .Too_Large for a payload above the wire limit,
+// .Corrupt_Cursor for invalid cursors, or .Full for insufficient ring space.
+// On error, no frame is published and no wake is requested.
+// On success, requests a wake only if the provider has marked itself as waiting.
 host_push :: proc "contextless" (ch: ^Channel, hdr: wire.Msg_Header, payload: []u8) -> wire.Ring_Error {
 	err := wire.ring_try_push(ch.ed_ring, hdr, payload)
 	if err != .None do return err
@@ -183,12 +237,24 @@ host_push :: proc "contextless" (ch: ^Channel, hdr: wire.Msg_Header, payload: []
 	return .None
 }
 
+// Copies one provider frame into scratch and consumes it on success.
+// Only the ring's consumer can call this procedure. It skips wrap padding.
+// Keep scratch separate from the backing region. The payload aliases scratch
+// until the caller reuses or frees it.
+// Returns .Empty if there is no frame, .Corrupt_Cursor for invalid cursors,
+// or .Corrupt_Frame for invalid framing. These errors return a zero header and nil payload.
+// If scratch is too small, returns .Buffer_Too_Small with the frame header and nil
+// payload, and leaves the frame available for retry. This call does not allocate or wait.
 host_pop :: proc "contextless" (ch: ^Channel, scratch: []u8) -> (hdr: wire.Msg_Header, payload: []u8, err: wire.Ring_Error) {
 	return wire.ring_try_pop_copy(ch.prov_ring, scratch)
 }
 
-// Waits until Ring_B has data, the provider crashes/closes, or timeout_ms expires.
-// Returns true if data is available or provider state changed, false on timeout.
+// Checks for incoming data or provider state .Crashed or .Closed before waiting.
+// Marks the host as waiting and repeats the checks to avoid missing a publication.
+// Returns true if either check succeeds or the doorbell wait reports a wake.
+// After a doorbell wait that returns false, checks the ring once more.
+// A true result is a hint. Check the ring and peer state again.
+// Use one host waiter. The interpretation of timeout_ms depends on doorbell_wait.
 host_wait_readable :: proc "contextless" (ch: ^Channel, timeout_ms: i64) -> bool {
 	if wire.ring_has_data(ch.prov_ring) do return true
 	pstate := wire.Provider_State(ch.ctrl.provider_state.load(.Acquire))
@@ -215,12 +281,18 @@ host_wait_readable :: proc "contextless" (ch: ^Channel, timeout_ms: i64) -> bool
 
 // ---- Provider-side Dekker push / pop / wait ----
 
+// Increments the host doorbell and requests a platform wake.
+// Use this after publishing a provider state change that a waiting host must see.
+// A nil ch or control pointer is ignored.
 provider_wake_host :: proc "contextless" (ch: ^Channel) {
 	if ch == nil || ch.ctrl == nil do return
 	_ = ch.ctrl.host_doorbell.add(1, .Release)
 	doorbell_wake(&ch.ctrl.host_doorbell)
 }
 
+// Publishes one frame in the provider-to-host ring. Uses the same copying and
+// error rules as host_push. Only the ring's producer can call this procedure.
+// On success, requests a wake only if the host has marked itself as waiting.
 provider_push :: proc "contextless" (ch: ^Channel, hdr: wire.Msg_Header, payload: []u8) -> wire.Ring_Error {
 	err := wire.ring_try_push(ch.prov_ring, hdr, payload)
 	if err != .None do return err
@@ -230,11 +302,16 @@ provider_push :: proc "contextless" (ch: ^Channel, hdr: wire.Msg_Header, payload
 	return .None
 }
 
+// Reads one host frame from the host-to-provider ring. Uses the same copying,
+// scratch lifetime, and error rules as host_pop. Only the consumer can call it.
 provider_pop :: proc "contextless" (ch: ^Channel, scratch: []u8) -> (hdr: wire.Msg_Header, payload: []u8, err: wire.Ring_Error) {
 	return wire.ring_try_pop_copy(ch.ed_ring, scratch)
 }
 
-// Waits until Ring_A has data, host closes/dies, or timeout_ms expires.
+// Checks for incoming data or host state .Closing, .Closed, or .Dead before waiting.
+// Marks the provider as waiting and repeats the checks to avoid missing a publication.
+// Uses the return rules of host_wait_readable. A true result is a hint.
+// Use one provider waiter. The interpretation of timeout_ms depends on doorbell_wait.
 provider_wait_readable :: proc "contextless" (ch: ^Channel, timeout_ms: i64) -> bool {
 	if wire.ring_has_data(ch.ed_ring) do return true
 	hstate := wire.Host_State(ch.ctrl.host_state.load(.Acquire))
@@ -260,8 +337,25 @@ provider_wait_readable :: proc "contextless" (ch: ^Channel, timeout_ms: i64) -> 
 
 // ---- Chunked Doc_Open / Doc_Sync helper ----
 
-// Streams any document size (from 0 bytes to tens of megabytes) across Ring_A
-// without requiring a separate large-payload pool.
+// Sends a .Doc_Open or .Doc_Sync transfer on the host-to-provider ring.
+// Use the host producer and serialize the entire transfer with other host writes.
+// Text length must fit in u32. Language and path appear only in the first frame.
+// Chunks contain at most 256 KiB of text. The final frame sets FLAG_FINAL,
+// including the single frame for an empty document.
+//
+// Uses caller-owned scratch without allocating. Keep scratch separate from the
+// input bytes. The ring payload limit and scratch length must each exceed the
+// transfer header plus language and path lengths by more than 64 bytes.
+// Insufficient space or encoding failure returns .Buffer_Too_Small.
+//
+// Tries at most max_wait_spins pushes per chunk (2000 by default). On .Full, checks provider state,
+// requests a wake and calls host_wait_readable with 2 ms before the next attempt.
+// This wait watches incoming data and the doorbell. It does not wait for free space directly.
+// The attempt limit does not set a transfer deadline. Returns .Full if the limit
+// is exhausted, or .Corrupt_Cursor if the provider is .Crashed or .Closed on .Full.
+// Other push errors pass through. Returns .None when all frames are published.
+// The revision is published before any frame checks. An error leaves that
+// revision and any frames already published in place.
 host_send_doc_transfer :: proc(
 	ch: ^Channel,
 	kind: wire.Msg_Kind,
