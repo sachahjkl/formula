@@ -316,6 +316,8 @@ main :: proc() {
 
 `::` declares a constant, procedure or type. `:=` infers the types of new variables from the results. Use `_` to discard a result. A declaration such as `total: int` starts at zero.
 
+An assignment with `=` or a compound operator cannot write to a type name. A mutable variable of type `typeid` can receive a new value.
+
 ### Types
 
 ```formula
