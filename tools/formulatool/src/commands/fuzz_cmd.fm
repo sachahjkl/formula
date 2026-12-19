@@ -119,7 +119,6 @@ Fuzz_Run :: struct {
 
 // The result of a process with a time bound.
 Fuzz_Result :: struct {
-	started:   bool,
 	timed_out: bool,
 	exit_code: int,
 	output:    string,
@@ -269,16 +268,25 @@ fuzz_case :: proc(run: ^Fuzz_Run, seed: u64) -> bool {
 
 	for index in 0..<run.oracle_count {
 		if run.oracles[index].mutant && index != mutant_oracle do continue
-		jobs[index] = fuzz_build_start(run, mutant if index == mutant_oracle else program, index, run.folder)
+		jobs[index] = fuzz_build_start(run, mutant if index == mutant_oracle else program, index, run.folder, deadline)
 	}
 
 	results: [FUZZ_MAXIMUM_ORACLES]Fuzz_Result
+	if !fuzz_collect(run, jobs[:run.oracle_count], results[:run.oracle_count]) do return false
+
+	executions: [FUZZ_MAXIMUM_ORACLES]Fuzz_Job
 
 	for index in 0..<run.oracle_count {
-		if run.oracles[index].mutant && index != mutant_oracle do continue
-		results[index] = fuzz_finish(run, &jobs[index], deadline)
-		if !results[index].started do return false
+		oracle := &run.oracles[index]
+		if oracle.mutant || oracle.same_bytes_as >= 0 do continue
+		if _, failed := fuzz_build_class(results[index]); !failed {
+			executions[index] = fuzz_execute_start(run, run.folder, index, FUZZ_MAXIMUM_ORACLES + index)
+		}
 	}
+
+	// Wine has the longer first-run limit and comes last, so oracle order is also deadline order.
+	execution_results: [FUZZ_MAXIMUM_ORACLES]Fuzz_Result
+	if !fuzz_collect(run, executions[:run.oracle_count], execution_results[:run.oracle_count]) do return false
 
 	// The signatures of the case: a fault that each build meets is one finding.
 	// The last reduced case of the program: a second finding of the case often shows on it, so its reduction starts
@@ -333,8 +341,7 @@ fuzz_case :: proc(run: ^Fuzz_Run, seed: u64) -> bool {
 			}
 			continue
 		}
-		ran := fuzz_execute(run, run.folder, index)
-		if !ran.started do return false
+		ran := execution_results[index]
 		checksum, well_formed := fuzz_checksum(ran)
 		if reference_oracle < 0 && well_formed {
 			reference        = checksum
@@ -385,7 +392,7 @@ fuzz_output_path :: proc(run: ^Fuzz_Run, folder: string, oracle: int) -> string 
 
 // Starts `formula build` of the file with the flags of the oracle, into folder.
 @(private = "file")
-fuzz_build_start :: proc(run: ^Fuzz_Run, file: string, oracle_index: int, folder: string) -> Fuzz_Job {
+fuzz_build_start :: proc(run: ^Fuzz_Run, file: string, oracle_index: int, folder: string, deadline: temporal.Monotonic_Instant) -> Fuzz_Job {
 	oracle  := &run.oracles[oracle_index]
 	command := collections.array_make(string, 0, memory.growing_arena_allocator(run.arena))
 	head    := [11]string {run.compiler, "--color", "never", "--threads", oracle.threads, "build", file, "-o", fuzz_output_path(run, folder, oracle_index), "--cache", "never"}
@@ -394,12 +401,14 @@ fuzz_build_start :: proc(run: ^Fuzz_Run, file: string, oracle_index: int, folder
 
 	for index in 0..<oracle.flag_count do _ = collections.append(&command, oracle.flags[index])
 
-	return fuzz_start(run, folder, collections.to_slice(&command), oracle_index)
+	job := fuzz_start(run, folder, collections.to_slice(&command), oracle_index)
+	job.deadline = deadline
+	return job
 }
 
-// Runs the output of the oracle: under Wine for Windows.
+// Starts the executable and sets its deadline from its own start.
 @(private = "file")
-fuzz_execute :: proc(run: ^Fuzz_Run, folder: string, oracle: int) -> Fuzz_Result {
+fuzz_execute_start :: proc(run: ^Fuzz_Run, folder: string, oracle: int, slot: int) -> Fuzz_Job {
 	output  := fuzz_output_path(run, folder, oracle)
 	seconds := FUZZ_RUN_SECONDS
 	job: Fuzz_Job
@@ -407,18 +416,32 @@ fuzz_execute :: proc(run: ^Fuzz_Run, folder: string, oracle: int) -> Fuzz_Result
 		if !run.wine_started do seconds = FUZZ_WINE_FIRST_SECONDS
 		run.wine_started = true
 		command         := [2]string {run.wine, output}
-		job = fuzz_start(run, folder, command, FUZZ_MAXIMUM_ORACLES)
+		job = fuzz_start(run, folder, command, slot)
 	} else {
 		command := [output]
-		job      = fuzz_start(run, folder, command, FUZZ_MAXIMUM_ORACLES)
+		job      = fuzz_start(run, folder, command, slot)
 	}
-	return fuzz_finish(run, &job, temporal.monotonic_advance(temporal.monotonic_now(), temporal.Duration(seconds) * temporal.Second))
+	job.deadline = temporal.monotonic_advance(temporal.monotonic_now(), temporal.Duration(seconds) * temporal.Second)
+	return job
+}
+
+// Reduction runs one executable at a time.
+@(private = "file")
+fuzz_execute :: proc(run: ^Fuzz_Run, folder: string, oracle: int) -> Fuzz_Result {
+	jobs := [fuzz_execute_start(run, folder, oracle, FUZZ_MAXIMUM_ORACLES)]
+	results: [1]Fuzz_Result
+	_ = fuzz_collect(run, jobs, results)
+	return results[0]
 }
 
 // A process that runs, with its outputs in the files of its slot.
 Fuzz_Job :: struct {
 	handle:      os.Process,
+	requested:   bool,
 	started:     bool,
+	command:     string,
+	start_error: os.Error,
+	deadline:    temporal.Monotonic_Instant,
 	output_file: os.File,
 	errors_file: os.File,
 	output_path: string,
@@ -429,7 +452,7 @@ Fuzz_Job :: struct {
 @(private = "file")
 fuzz_start :: proc(run: ^Fuzz_Run, folder: string, command: []string, slot: int) -> Fuzz_Job {
 	allocator := memory.growing_arena_allocator(run.arena)
-	job       := Fuzz_Job {}
+	job       := Fuzz_Job {requested = true, command = command[0]}
 	job.output_path, _ = join_path(run.arena, folder, format.to_string("stdout_{}.txt", slot, allocator = allocator))
 	job.errors_path, _ = join_path(run.arena, folder, format.to_string("stderr_{}.txt", slot, allocator = allocator))
 	output_error, errors_error: os.Error
@@ -440,23 +463,37 @@ fuzz_start :: proc(run: ^Fuzz_Run, folder: string, command: []string, slot: int)
 		_ = os.close(job.output_file)
 		return job
 	}
-	start_error: os.Error
-	job.handle, start_error = os.process_start(os.Process_Desc {.command, stdout = job.output_file, stderr = job.errors_file})
-	job.started = start_error == .None
+	job.handle, job.start_error = os.process_start(os.Process_Desc {.command, stdout = job.output_file, stderr = job.errors_file})
+	job.started = job.start_error == .None
 	if !job.started {
-		format.eprintln("formulatool: fuzz cannot start {}: {}", command[0], start_error)
 		_ = os.close(job.output_file)
 		_ = os.close(job.errors_file)
 	}
 	return job
 }
 
+// Drain every child before reporting a start error.
+@(private = "file")
+fuzz_collect :: proc(run: ^Fuzz_Run, jobs: []Fuzz_Job, results: []Fuzz_Result) -> bool {
+	for index in 0..<len(jobs) do results[index] = fuzz_finish(run, &jobs[index])
+
+	started := true
+
+	for &job in jobs {
+		if !job.requested || job.started do continue
+		if job.start_error != .None do format.eprintln("formulatool: fuzz cannot start {}: {}", job.command, job.start_error)
+		started = false
+	}
+
+	return started
+}
+
 // Waits for the job until deadline, kills it past deadline, and reads its outputs.
 @(private = "file")
-fuzz_finish :: proc(run: ^Fuzz_Run, job: ^Fuzz_Job, deadline: temporal.Monotonic_Instant) -> Fuzz_Result {
-	result := Fuzz_Result {started = job.started}
+fuzz_finish :: proc(run: ^Fuzz_Run, job: ^Fuzz_Job) -> Fuzz_Result {
+	result: Fuzz_Result
 	if !job.started do return result
-	remaining         := temporal.monotonic_diff(temporal.monotonic_now(), deadline)
+	remaining         := temporal.monotonic_diff(temporal.monotonic_now(), job.deadline)
 	state, wait_error := os.process_wait(&job.handle, max(remaining, 0))
 	if wait_error == .Timeout || !state.exited {
 		result.timed_out = true
@@ -712,12 +749,12 @@ fuzz_shows :: proc(state: ^Fuzz_Reduction, text: string) -> bool {
 	if keeps_tail && !finding.mutant && !strings.contains(fuzz_lines_of_text(run, text), fuzz_lines_of_text(run, fuzz.ENTRY_TAIL)) do return false
 	if !write_file_bytes(state.path, transmute([]u8) text) do return false
 	deadline  := temporal.monotonic_advance(temporal.monotonic_now(), temporal.Duration(FUZZ_BUILD_SECONDS) * temporal.Second)
-	first_job := fuzz_build_start(run, state.path, finding.first, state.folder)
-	second_job: Fuzz_Job
-	if finding.second >= 0 do second_job = fuzz_build_start(run, state.path, finding.second, state.folder)
-	first := fuzz_finish(run, &first_job, deadline)
-	second: Fuzz_Result
-	if finding.second >= 0 do second = fuzz_finish(run, &second_job, deadline)
+	jobs: [2]Fuzz_Job
+	jobs[0] = fuzz_build_start(run, state.path, finding.first, state.folder, deadline)
+	if finding.second >= 0 do jobs[1] = fuzz_build_start(run, state.path, finding.second, state.folder, deadline)
+	results: [2]Fuzz_Result
+	_ = fuzz_collect(run, jobs, results)
+	first, second := results[0], results[1]
 	first_class, first_failed := fuzz_build_class(first)
 	switch finding.class {
 	case .Crash, .Internal_Error, .Hang:

@@ -22,7 +22,11 @@ The design follows Csmith and YARPGen, which find miscompiles in GCC and LLVM wi
 
 ## The oracles
 
-Each case builds the program in each way that the host allows, all at the same time, then runs each output that prints a checksum:
+Only one seed is active at a time. Each case builds the program in each way that the host allows, all at the same time.
+
+After collecting every build, the fuzzer starts every successful checksum executable before waiting for any execution. Each execution has its own output files and an absolute deadline from its start. The Wine execution starts last and keeps its longer first-run limit.
+
+The fuzzer collects and closes all children in each phase, even when one fails to start. It then checks the results in oracle order and reduces the findings sequentially. The first valid checksum in oracle order is the reference.
 
 | Build | Must give |
 | --- | --- |
