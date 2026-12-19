@@ -24,6 +24,8 @@ The design follows Csmith and YARPGen, which find miscompiles in GCC and LLVM wi
 
 Only one seed is active at a time. Each case builds the program in each way that the host allows, all at the same time.
 
+The debug, `#run`, x86-64-v3, x86-64-v4 and Windows builds use one compiler thread each to limit contention between concurrent builds. The release reference and the list-walks build use 16 threads for the byte comparisons. The mutant also uses 16 threads.
+
 After collecting every build, the fuzzer starts every successful checksum executable before waiting for any execution. Each execution has its own output files and an absolute deadline from its start. The Wine execution starts last and keeps its longer first-run limit.
 
 The fuzzer collects and closes all children in each phase, even when one fails to start. It then checks the results in oracle order and reduces the findings sequentially. The first valid checksum in oracle order is the reference.
