@@ -390,8 +390,10 @@ executable_file :: proc(program: binary_image.Image, entry: int, allocator: Allo
 
 // One shared library and its imported procedure names for dynamic ELF linking.
 Import_Library :: struct {
-	library_name: string, // shared object SONAME or file name, for example "libraylib.so"
-	procedures:   []string, // exported symbol names to import and patch in `.text`
+	library_name:    string, // shared object SONAME or file name, for example "libraylib.so"
+	procedures:      []string, // exported symbol names to import and patch in `.text`
+	versions:        []string, // empty or parallel to procedures; an empty entry uses the global version index
+	startup_version: string, // version of the implicit __libc_start_main import from libc.so.6
 }
 
 // Internal resolved shared-library import entry during dynamic ELF emission.
@@ -399,12 +401,18 @@ Resolved_Import :: struct {
 	procedure_name: string,
 	name_offset:    int,
 	got_address:    int,
+	version_name:   string,
+	version_index:  int,
 }
 
 // Internal resolved shared-library entry during dynamic ELF emission.
 Resolved_Library :: struct {
-	library_name: string,
-	name_offset:  int,
+	library_name:  string,
+	name_offset:   int,
+	import_end:    int,
+	first_version: int,
+	last_version:  int,
+	version_count: int,
 }
 
 // Leave room for the TLS and stack headers before the interpreter.
@@ -554,10 +562,14 @@ dynamic_executable_file :: proc(program: binary_image.Image, main: int, librarie
 
 	for library in libraries {
 		if len(library.library_name) == 0 do ok = false
+		if len(library.versions) != 0 && len(library.versions) != len(library.procedures) do return nil
 		first := import_count
 		if hosted && start_index < 0 && library.library_name == "libc.so.6" {
 			start_index = import_count
-			resolved_imports[import_count].procedure_name = "__libc_start_main"
+			resolved_imports[import_count] = Resolved_Import {
+				procedure_name = "__libc_start_main",
+				version_name   = library.startup_version,
+			}
 			import_count += 1
 		}
 		if len(library.procedures) == 0 && len(libraries) == 1 {
@@ -579,7 +591,7 @@ dynamic_executable_file :: proc(program: binary_image.Image, main: int, librarie
 				import_count += 1
 			}
 		} else {
-			for procedure_name in library.procedures {
+			for procedure_name, procedure_index in library.procedures {
 				if len(procedure_name) == 0 || !foreign_referenced(program, procedure_name) do continue
 				duplicate := false
 
@@ -591,12 +603,16 @@ dynamic_executable_file :: proc(program: binary_image.Image, main: int, librarie
 				resolved_imports[import_count] = Resolved_Import {
 					procedure_name = procedure_name,
 				}
+				if len(library.versions) > 0 {
+					resolved_imports[import_count].version_name = library.versions[procedure_index]
+				}
 				import_count += 1
 			}
 		}
 		if import_count > first {
 			resolved_libraries[library_count] = Resolved_Library {
 				library_name = library.library_name,
+				import_end   = import_count,
 			}
 			library_count += 1
 		}
@@ -643,21 +659,31 @@ dynamic_executable_file :: proc(program: binary_image.Image, main: int, librarie
 		dynstr_cursor += len(resolved_imports[import_index].procedure_name) + 1
 	}
 
-	dynstr_size     := dynstr_cursor
-	rela_offset     := align_up(dynstr_offset + dynstr_size, 8)
-	rela_size       := import_count * 24
-	dynamic_ro_size := (rela_offset + rela_size) - dynamic_ro_offset
+	versions, version_library_count, versions_ok := resolve_import_versions(resolved_libraries[:library_count], resolved_imports[:import_count], &dynstr_cursor, allocator, location)
+	if !versions_ok do return nil
+	has_versions   := len(versions) > 0
+	dynstr_size    := dynstr_cursor
+	rela_offset    := align_up(dynstr_offset + dynstr_size, 8)
+	rela_size      := import_count * 24
+	dynamic_ro_end := rela_offset + rela_size
+	versym_offset  := align_up(dynamic_ro_end, 2)
+	versym_size    := (1 + import_count) * 2
+	verneed_offset := align_up(versym_offset + versym_size, 4)
+	verneed_size   := (version_library_count + len(versions)) * VERSION_RECORD_SIZE
+	if has_versions do dynamic_ro_end = verneed_offset + verneed_size
+	dynamic_ro_size := dynamic_ro_end - dynamic_ro_offset
 
 	// Layout dynamic read-write segment (page-aligned after dynamic RO segment):
 	// `.dynamic` followed by `.got`.
 	dynamic_rw_offset := align_up(dynamic_ro_offset + dynamic_ro_size, 0x1000)
 	dynamic_offset    := dynamic_rw_offset
 	// Entries: DT_NEEDED*L + optional DT_RUNPATH + HASH/STRTAB/SYMTAB/STRSZ/SYMENT
-	//          + optional RELA/RELASZ/RELAENT + BIND_NOW + FLAGS + NULL.
+	//          + optional RELA/RELASZ/RELAENT and VERSYM/VERNEED/VERNEEDNUM + BIND_NOW + FLAGS + NULL.
 	dynamic_entry_count := library_count + (1 if len(rpath) > 0 else 0) + 5 + (3 if import_count > 0 else 0) + 3
-	dynamic_size        := dynamic_entry_count * 16
-	got_offset := align_up(dynamic_offset + dynamic_size, 8)
-	got_size   := import_count * 8
+	if has_versions do dynamic_entry_count += 3
+	dynamic_size := dynamic_entry_count * 16
+	got_offset   := align_up(dynamic_offset + dynamic_size, 8)
+	got_size     := import_count * 8
 	if got_size == 0 do got_size = 8
 	dynamic_rw_size := (got_offset + got_size) - dynamic_rw_offset
 
@@ -687,8 +713,14 @@ dynamic_executable_file :: proc(program: binary_image.Image, main: int, librarie
 	symtab_size     := (1 + symbol_count) * 24
 	shstrtab_offset := symtab_offset + symtab_size
 	shstrtab        := DYNAMIC_SHSTRTAB
-	section_headers_offset := align8(shstrtab_offset + len(shstrtab))
-	total_size := section_headers_offset + 13 * 64
+	shstrtab_size   := len(shstrtab)
+	section_count   := 13
+	if has_versions {
+		shstrtab_size += len(VERSYM_SECTION_NAME) + len(VERNEED_SECTION_NAME) + 2
+		section_count += 2
+	}
+	section_headers_offset := align8(shstrtab_offset + shstrtab_size)
+	total_size := section_headers_offset + section_count * 64
 
 	if ok {
 		file, file_error := memory.make_slice(u8, total_size, allocator, location)
@@ -740,6 +772,10 @@ dynamic_executable_file :: proc(program: binary_image.Image, main: int, librarie
 
 		for import_index in 0..<import_count {
 			_ = put_cstring(result, dynstr_offset + resolved_imports[import_index].name_offset, resolved_imports[import_index].procedure_name)
+		}
+
+		if has_versions {
+			write_import_versions(result, dynstr_offset, versym_offset, verneed_offset, resolved_libraries[:library_count], resolved_imports[:import_count], versions, version_library_count)
 		}
 
 		// Write `.dynsym` and `.rela.dyn` (`R_X86_64_GLOB_DAT`), then patch every
@@ -818,6 +854,14 @@ dynamic_executable_file :: proc(program: binary_image.Image, main: int, librarie
 			dynamic_entry(result, dyn_cursor, DT_RELAENT, 24)
 			dyn_cursor += 16
 		}
+		if has_versions {
+			dynamic_entry(result, dyn_cursor, DT_VERSYM, BASE + versym_offset)
+			dyn_cursor += 16
+			dynamic_entry(result, dyn_cursor, DT_VERNEED, BASE + verneed_offset)
+			dyn_cursor += 16
+			dynamic_entry(result, dyn_cursor, DT_VERNEEDNUM, version_library_count)
+			dyn_cursor += 16
+		}
 		dynamic_entry(result, dyn_cursor, DT_BIND_NOW, 0)
 		dyn_cursor += 16
 		dynamic_entry(result, dyn_cursor, DT_FLAGS, DF_BIND_NOW)
@@ -888,10 +932,10 @@ dynamic_executable_file :: proc(program: binary_image.Image, main: int, librarie
 		put_u16(result, 54, 56)
 		put_u16(result, 56, phdr_index)
 		put_u16(result, 58, 64)
-		put_u16(result, 60, 13)
+		put_u16(result, 60, section_count)
 		put_u16(result, 62, 12)
 
-		// Write non-loaded `.strtab`, `.symtab`, `.shstrtab`, and 13 section headers.
+		// Write non-loaded `.strtab`, `.symtab`, `.shstrtab`, and section headers.
 		string_cursor := 1
 
 		for index in 0..<symbol_count {
@@ -929,7 +973,14 @@ dynamic_executable_file :: proc(program: binary_image.Image, main: int, librarie
 		section_header(result, section_headers_offset + 9 * 64, 62, 1, 3, BASE + got_offset, got_offset, got_size, 0, 0, 8, 8)
 		section_header(result, section_headers_offset + 10 * 64, 67, 3, 0, 0, strtab_offset, strtab_size, 0, 0, 1, 0)
 		section_header(result, section_headers_offset + 11 * 64, 75, 2, 0, 0, symtab_offset, symtab_size, 10, 1, 8, 24)
-		section_header(result, section_headers_offset + 12 * 64, 83, 3, 0, 0, shstrtab_offset, len(shstrtab), 0, 0, 1, 0)
+		section_header(result, section_headers_offset + 12 * 64, 83, 3, 0, 0, shstrtab_offset, shstrtab_size, 0, 0, 1, 0)
+		if has_versions {
+			versym_name  := len(shstrtab)
+			verneed_name := put_cstring(result, shstrtab_offset + versym_name, VERSYM_SECTION_NAME) - shstrtab_offset
+			_ = put_cstring(result, shstrtab_offset + verneed_name, VERNEED_SECTION_NAME)
+			section_header(result, section_headers_offset + 13 * 64, versym_name, SHT_GNU_VERSYM, 2, BASE + versym_offset, versym_offset, versym_size, 5, 0, 2, 2)
+			section_header(result, section_headers_offset + 14 * 64, verneed_name, SHT_GNU_VERNEED, 2, BASE + verneed_offset, verneed_offset, verneed_size, 6, version_library_count, 4, 0)
+		}
 	}
 	if !ok do result = nil
 	return result

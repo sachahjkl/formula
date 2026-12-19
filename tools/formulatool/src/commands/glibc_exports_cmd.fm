@@ -1,0 +1,240 @@
+#module commands
+
+#import "std:binary/elf"
+#import "std:bytes"
+#import "std:format"
+#import "std:memory"
+#import "std:slice"
+#import "std:strings"
+#import "std:text/strconv"
+
+@(private = "file")
+GLIBC_EXPORT_FOLDER :: "library/sys/linux/glibc/amd64/2.28"
+
+@(private = "file")
+Glibc_Reference :: struct {
+	soname:         string,
+	newest_version: string,
+}
+
+@(private = "file")
+GLIBC_REFERENCES :: Glibc_Reference.[
+	{"libc.so.6", "GLIBC_2.28"},
+	{"libm.so.6", "GLIBC_2.28"},
+	{"libdl.so.2", "GLIBC_2.3.4"},
+	{"libpthread.so.0", "GLIBC_2.28"},
+]
+
+@(private = "file")
+Glibc_Export :: struct {
+	name:    string,
+	version: string,
+}
+
+@(private = "file")
+GLIBC_PRIVATE :: "GLIBC_PRIVATE"
+
+@(private = "file")
+GLIBC_ABI_PREFIX :: "GLIBC_ABI_"
+
+@(private = "file")
+GNU_VERSION_HIDDEN :: u16(0x8000)
+
+@(private = "file")
+glibc_version_number :: proc "contextless" (name: string) -> (number: u64, ok: bool) {
+	prefix :: "GLIBC_"
+	if !strings.has_prefix(name, prefix) do return 0, false
+	major_text, rest, has_minor := strings.cut_byte(name[len(prefix):], '.')
+	if !has_minor do return 0, false
+	minor_text, patch_text, has_patch := strings.cut_byte(rest, '.')
+	parts := [3]string { major_text, minor_text, patch_text if has_patch else "0" }
+
+	for part in parts {
+		if len(part) > 1 && part[0] == '0' do return 0, false
+		value := strconv.parse_u64(part, 10) or { return 0, false }
+		if value > 0xFFFF do return 0, false
+		number = (number << 16) | value
+	}
+
+	return number, true
+}
+
+@(private = "file")
+glibc_read_version_definitions :: proc(
+	definitions, names: []u8, count: int, versions: []string, soname: string,
+) -> (newest: string, ok: bool) {
+	DEFINITION_SIZE :: 20
+	AUXILIARY_SIZE :: 8
+	VERSION_BASE :: 1
+	remaining := definitions
+	newest_number: u64
+
+	for entry_index in 0..<count {
+		if len(remaining) < DEFINITION_SIZE do return "", false
+		revision := bytes.unchecked_get_u16_le(remaining)
+		flags    := bytes.unchecked_get_u16_le(remaining[2:])
+		index    := int(bytes.unchecked_get_u16_le(remaining[4:]))
+		entries  := int(bytes.unchecked_get_u16_le(remaining[6:]))
+		first    := int(bytes.unchecked_get_u32_le(remaining[12:]))
+		next     := int(bytes.unchecked_get_u32_le(remaining[16:]))
+		if revision != 1 || index < 1 || index >= len(versions) || len(versions[index]) != 0 do return "", false
+		if (next == 0) != (entry_index == count - 1) do return "", false
+		size := len(remaining) if next == 0 else next
+		if size > len(remaining) || first < DEFINITION_SIZE || entries == 0 || first > size - entries * AUXILIARY_SIZE do return "", false
+		// The first auxiliary entry names the definition. Any others name its parents.
+		name := bytes.cstring_at(names, int(bytes.unchecked_get_u32_le(remaining[first:]))) or { return "", false }
+		if flags & VERSION_BASE != 0 {
+			if index != 1 || name != soname do return "", false
+		} else {
+			if index == 1 do return "", false
+			// Loader feature markers do not identify a public function version.
+			if name != GLIBC_PRIVATE && !strings.has_prefix(name, GLIBC_ABI_PREFIX) {
+				number := glibc_version_number(name) or { return "", false }
+				if len(newest) == 0 || number > newest_number {
+					newest        = name
+					newest_number = number
+				}
+			}
+		}
+		versions[index] = name
+		remaining       = remaining[size:]
+	}
+
+	return newest, versions[1] == soname && len(newest) > 0
+}
+
+@(private = "file")
+glibc_default_exports :: proc(
+	arena: ^memory.Growing_Arena, image: []u8, reference: Glibc_Reference, input_path: string,
+) -> (data: []u8, ok: bool) {
+	SHT_DYNSYM :: 11
+	SHT_GNU_VERDEF :: 0x6FFF_FFFD
+	SHT_GNU_VERSYM :: 0x6FFF_FFFF
+	SYMBOL_SIZE :: 24
+	VERSION_SIZE :: 2
+	STB_GLOBAL :: 1
+	STB_WEAK :: 2
+	STT_FUNC :: 2
+	STT_GNU_IFUNC :: 10
+	STV_DEFAULT :: 0
+	STV_PROTECTED :: 3
+
+	header, header_error := elf.parse_header(image)
+	if header_error != .None || header.file_type != elf.ELF_TYPE_DYN || header.machine != elf.ELF_MACHINE_X86_64 {
+		return nil, fail("glibc-exports: expected an amd64 ELF shared library: ", input_path)
+	}
+
+	version_symbols, version_definitions: elf.Section_Header_64
+
+	for index in 1..<int(header.section_header_count) {
+		section := elf.parse_section_header(image, header, index) or { return nil, fail("glibc-exports: invalid ELF section: ", input_path) }
+		switch section.kind {
+		case SHT_GNU_VERSYM:
+			if version_symbols.kind != 0 do return nil, fail("glibc-exports: repeated .gnu.version: ", input_path)
+			version_symbols = section
+		case SHT_GNU_VERDEF:
+			if version_definitions.kind != 0 do return nil, fail("glibc-exports: repeated .gnu.version_d: ", input_path)
+			version_definitions = section
+		}
+	}
+
+	if version_symbols.kind == 0 || version_definitions.kind == 0 {
+		return nil, fail("glibc-exports: missing .gnu.version or .gnu.version_d: ", input_path)
+	}
+
+	symbol_table, symbol_error := elf.parse_section_header(image, header, int(version_symbols.link))
+	if symbol_error != .None || symbol_table.kind != SHT_DYNSYM || symbol_table.link != version_definitions.link {
+		return nil, fail("glibc-exports: inconsistent GNU version section links: ", input_path)
+	}
+	names_table, names_error := elf.parse_section_header(image, header, int(symbol_table.link))
+	if names_error != .None || names_table.kind != elf.SHT_STRTAB {
+		return nil, fail("glibc-exports: missing dynamic string table: ", input_path)
+	}
+	symbols     := elf.section_header_bytes(image, symbol_table) or { return nil, fail("glibc-exports: invalid dynamic symbol table: ", input_path) }
+	indices     := elf.section_header_bytes(image, version_symbols) or { return nil, fail("glibc-exports: invalid .gnu.version: ", input_path) }
+	definitions := elf.section_header_bytes(image, version_definitions) or { return nil, fail("glibc-exports: invalid .gnu.version_d: ", input_path) }
+	names       := elf.section_header_bytes(image, names_table) or { return nil, fail("glibc-exports: invalid dynamic string table: ", input_path) }
+	count       := len(symbols) / SYMBOL_SIZE
+	if symbol_table.entry_size != SYMBOL_SIZE || len(symbols) % SYMBOL_SIZE != 0 ||
+	version_symbols.entry_size != VERSION_SIZE || len(indices) != count * VERSION_SIZE {
+		return nil, fail("glibc-exports: inconsistent dynamic symbol and version counts: ", input_path)
+	}
+
+	versions := memory.growing_arena_allocate_slice(arena, string, int(GNU_VERSION_HIDDEN)) or { return nil, out_of_memory() }
+	newest := glibc_read_version_definitions(definitions, names, int(version_definitions.info), versions, reference.soname) or {
+		return nil, fail("glibc-exports: invalid GNU version definitions or base SONAME: ", input_path)
+	}
+	if newest != reference.newest_version {
+		format.eprintln("formulatool: glibc-exports: {} defines {} as its newest public version; expected {}", input_path, newest, reference.newest_version)
+		return nil, false
+	}
+
+	exports := memory.growing_arena_allocate_slice(arena, Glibc_Export, count) or { return nil, out_of_memory() }
+	used    := 0
+
+	for index in 0..<count {
+		symbol        := symbols[index * SYMBOL_SIZE:]
+		binding, kind := symbol[4] >> 4, symbol[4] & 15
+		visibility    := symbol[5] & 3
+		if (binding != STB_GLOBAL && binding != STB_WEAK) || (kind != STT_FUNC && kind != STT_GNU_IFUNC) do continue
+		if visibility != STV_DEFAULT && visibility != STV_PROTECTED do continue
+		if bytes.unchecked_get_u16_le(symbol[6:]) == 0 do continue
+		version_index := bytes.unchecked_get_u16_le(indices[index * VERSION_SIZE:])
+		if version_index <= 1 || version_index & GNU_VERSION_HIDDEN != 0 do continue
+		version := versions[int(version_index)]
+		if version == GLIBC_PRIVATE || strings.has_prefix(version, GLIBC_ABI_PREFIX) do continue
+		if len(version) == 0 do return nil, fail("glibc-exports: undefined version index for an exported function: ", input_path)
+		name := bytes.cstring_at(names, int(bytes.unchecked_get_u32_le(symbol))) or { return nil, fail("glibc-exports: invalid function name: ", input_path) }
+		if len(name) == 0 do return nil, fail("glibc-exports: empty function name: ", input_path)
+
+		for character in transmute([]u8) name {
+			if character <= ' ' || character >= 127 || character == '@' do return nil, fail("glibc-exports: invalid function name: ", input_path)
+		}
+
+		exports[used] = Glibc_Export {name, version}
+		used         += 1
+	}
+
+	if used == 0 do return nil, fail("glibc-exports: no public default function exports: ", input_path)
+
+	slice.sort_by(exports[:used], proc(left, right: Glibc_Export) -> bool { return strings.compare(left.name, right.name) < 0 })
+	output   := strings.builder_make(0, memory.growing_arena_allocator(arena))
+	previous := ""
+
+	for entry in exports[:used] {
+		if entry.name == previous {
+			format.eprintln("formulatool: glibc-exports: multiple default versions of {} in {}", entry.name, input_path)
+			return nil, false
+		}
+		if !append_str(&output, entry.name) || !append_byte(&output, ' ') ||
+		!append_str(&output, entry.version) || !append_byte(&output, '\n') do return nil, false
+		previous = entry.name
+	}
+
+	return builder_bytes(&output), true
+}
+
+command_glibc_exports :: proc(arena: ^memory.Growing_Arena, folder, repo_root: string) -> int {
+	mark := memory.growing_arena_mark(arena)
+	defer memory.growing_arena_reset(arena, mark)
+
+	outputs: [len(GLIBC_REFERENCES)][]u8
+
+	// Validate the full reference set before replacing any list.
+	for reference, index in GLIBC_REFERENCES {
+		input_path    := join_path(arena, folder, reference.soname) or { return 1 }
+		image         := read_file_bytes(arena, input_path) or { return 1 }
+		outputs[index] = glibc_default_exports(arena, image, reference, input_path) or { return 1 }
+	}
+
+	output_folder := join_repo_path(arena, repo_root, GLIBC_EXPORT_FOLDER) or { return 1 }
+	if !make_directory_all(output_folder) do return 1
+
+	for reference, index in GLIBC_REFERENCES {
+		file_name   := strings.concatenate({ reference.soname, ".txt" }, memory.growing_arena_allocator(arena)) or { _ = out_of_memory(); return 1 }
+		output_path := join_path(arena, output_folder, file_name) or { return 1 }
+		if !write_file_bytes(output_path, outputs[index]) do return 1
+	}
+
+	return 0
+}

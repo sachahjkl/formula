@@ -20,7 +20,8 @@ The compiler gives facts: the image of the program (its bytes, rebases, referenc
 ## Native Linux programs with system imports
 
 Use the static writer unless the executable reaches a foreign procedure. For native Linux
-amd64, resolve those procedures against the dynamic exports of the host system libraries.
+amd64, resolve system procedures against the target glibc tables. Read third-party
+exports from the shared objects in the configured search path.
 Reject missing symbols before writing the file. The compiler and build programs share the
 dynamic ELF writer. Neither an external linker nor C startup objects are required.
 
@@ -50,6 +51,18 @@ Checking only the current host cannot establish which library supplied an older 
 Verify the loader path, search paths, required libraries, versioned imports and CPU
 requirements of the final ELF on both the minimum and a recent system.
 Check third-party objects and runtime-loaded drivers independently.
+
+Use the default function exports of the target distribution, indexed by architecture,
+SONAME and symbol. For amd64 the first reference is Debian 10 libc6 2.28-10+deb10u1.
+Only the defaults in that reference define the target contracts. Older non-default
+aliases, private exports and versions found only on the build host are not candidates.
+Keep the four system libraries separate. A modern loader can satisfy a versioned
+libdl or libpthread reference from libc even when the compatibility object has no code.
+
+The linker passes a version string for each selected procedure to the ELF writer.
+The writer also takes a separate version for the implicit libc startup procedure.
+It assigns version indices per library and version in first-use order. Unversioned
+third-party imports keep the global index. Static files need no version tables.
 
 ### Native startup
 

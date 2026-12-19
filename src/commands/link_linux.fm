@@ -38,6 +38,34 @@ linux_interpreter :: proc(allocator: Allocator) -> string {
 LINUX_LIBC :: "libc.so.6"
 LINUX_SYSTEM_LIBRARIES :: [LINUX_LIBC, "libm.so.6", "libdl.so.2", "libpthread.so.0"]
 
+// The target's default exports can differ from every version on the build host.
+glibc_exports :: proc(architecture: string, minimum: u64, library: string) -> string {
+	if architecture != "amd64" || minimum != checker.GLIBC_2_28 do return ""
+	switch library {
+	case LINUX_LIBC: return string(#load("../../library/sys/linux/glibc/amd64/2.28/libc.so.6.txt"))
+	case "libm.so.6": return string(#load("../../library/sys/linux/glibc/amd64/2.28/libm.so.6.txt"))
+	case "libdl.so.2": return string(#load("../../library/sys/linux/glibc/amd64/2.28/libdl.so.2.txt"))
+	case "libpthread.so.0": return string(#load("../../library/sys/linux/glibc/amd64/2.28/libpthread.so.0.txt"))
+	}
+	return ""
+}
+
+// The generated rows are sorted by symbol. Search them in place without allocating an index.
+glibc_symbol_version :: proc(exports, symbol: string) -> string {
+	rows := exports
+
+	for len(rows) > 0 {
+		start        := strings.last_index_byte(rows[:len(rows) / 2], '\n') + 1
+		row, rest, _ := strings.cut_byte(rows[start:], '\n')
+		name, version, _ := strings.cut_byte(row, ' ')
+		order := strings.compare(symbol, name)
+		if order == 0 do return version
+		rows = rows[:start] if order < 0 else rest
+	}
+
+	return ""
+}
+
 Linux_Import :: struct {
 	name:     string,
 	library:  string,
@@ -83,7 +111,7 @@ linux_library_has_soname :: proc(file: []u8, header: elf.Header_64, library: str
 }
 
 // Read exports instead of loading host code into the compiler. Only defined, visible functions can satisfy a call.
-linux_library_imports :: proc(file: []u8, library: string, search_unscoped: bool, requested: []Linux_Import, selected: []string) -> int {
+linux_library_imports :: proc(file: []u8, library: string, requested: []Linux_Import, selected: []string) -> int {
 	header, error := elf.parse_header(file)
 	if error != .None || header.machine != elf.ELF_MACHINE_X86_64 || header.file_type != elf.ELF_TYPE_DYN do return 0
 	if !linux_library_has_soname(file, header, library) do return 0
@@ -113,7 +141,7 @@ linux_library_imports :: proc(file: []u8, library: string, search_unscoped: bool
 			name := string(names[start:start + length])
 
 			for &request in requested {
-				if request.name != name || !linux_import_accepts_library(request, library, search_unscoped) do continue
+				if request.name != name || !linux_import_accepts_library(request, library, false) do continue
 				request.provider = library
 				selected[count]  = request.name
 				count += 1
@@ -141,8 +169,9 @@ link_linux_executable :: proc(arena: ^memory.Arena, program: ^checker.Program, o
 
 	requested, requested_ok := memory.arena_allocate_slice(arena, Linux_Import, len(record.foreign) + 1)
 	selected, selected_ok   := memory.arena_allocate_slice(arena, string, len(record.foreign) + 1)
+	versions, versions_ok   := memory.arena_allocate_slice(arena, string, len(record.foreign) + 1)
 	libraries, libraries_ok := memory.arena_allocate_slice(arena, elf.Import_Library, len(LINUX_SYSTEM_LIBRARIES) + len(record.foreign))
-	if !requested_ok || !selected_ok || !libraries_ok {
+	if !requested_ok || !selected_ok || !versions_ok || !libraries_ok {
 		checker.program_error(program, checker.NO_FILE, 0, "cannot allocate the Linux import table", "E7059")
 		return false
 	}
@@ -169,6 +198,8 @@ link_linux_executable :: proc(arena: ^memory.Arena, program: ^checker.Program, o
 		}
 	}
 
+	minimum := checker.program_glibc_minimum(program)
+
 	for index in 0..<library_count {
 		search_unscoped := index < len(LINUX_SYSTEM_LIBRARIES)
 		name   := libraries[index].library_name
@@ -182,6 +213,30 @@ link_linux_executable :: proc(arena: ^memory.Arena, program: ^checker.Program, o
 		}
 
 		if !needed do continue
+		if search_unscoped {
+			exports := glibc_exports(program.target_arch, minimum, name)
+			used    := 0
+
+			for &request, position in requested {
+				if !linux_import_accepts_library(request, name, true) do continue
+				version := glibc_symbol_version(exports, request.name)
+				if len(version) == 0 do continue
+				request.provider = name
+				if position == 0 {
+					libraries[index].startup_version = version
+					continue
+				}
+				selected[used] = request.name
+				versions[used] = version
+				used += 1
+			}
+
+			libraries[index].procedures = selected[:used]
+			libraries[index].versions   = versions[:used]
+			selected = selected[used:]
+			versions = versions[used:]
+			continue
+		}
 		directories := search_path
 
 		for {
@@ -191,13 +246,12 @@ link_linux_executable :: proc(arena: ^memory.Arena, program: ^checker.Program, o
 			defer memory.arena_reset(arena, mark)
 			filename := strings.concatenate({directory, "/", name}, allocator) or_continue
 			file     := os.read_entire_file(filename, allocator) or_continue
-			used     := linux_library_imports(file, name, search_unscoped, requested, selected)
+			used     := linux_library_imports(file, name, requested, selected)
 			libraries[index].procedures = selected[:used]
 			selected = selected[used:]
 			break
 		}
 
-		if len(selected) == 0 do break
 	}
 
 	for request, index in requested {
@@ -211,7 +265,7 @@ link_linux_executable :: proc(arena: ^memory.Arena, program: ^checker.Program, o
 			return false
 		}
 
-		// The ELF writer and the loader bind unversioned imports by name.
+		// The foreign stubs in the image are identified by symbol name.
 		for previous in requested[:index] {
 			if previous.name != request.name || previous.provider == request.provider do continue
 			checker.codegen_error_message(program, checker.message_three("cannot link Linux imports: ", symbol, " resolves to both ", checker.subject_name(previous.provider), " and ", checker.subject_name(request.provider), ""), "E7060")
