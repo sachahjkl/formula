@@ -2,6 +2,8 @@
 
 #import "std:devenv/lpf/transport"
 #import "std:devenv/lpf/wire"
+#import "std:memory"
+#import "std:os"
 #import "std:testing"
 
 @(test)
@@ -34,4 +36,172 @@ transfer_edit_and_reuse_slot :: proc(test: ^testing.T) {
 	transport.store_close(&store, first)
 	testing.expect_value(test, transport.store_get(&store, first) == nil, true)
 	testing.expect_value(test, transport.store_get(&store, second) != nil, true)
+}
+
+Allocation_Failure :: struct {
+	backing:  Allocator,
+	size:     int,
+	armed:    bool,
+	rejected: int,
+	attempts_after_failure: int,
+}
+
+fail_one_allocation :: proc(
+	data: rawptr,
+	mode: memory.Allocator_Mode,
+	size, alignment: int,
+	old_memory: rawptr,
+	old_size: int,
+	location: Source_Place,
+) -> ([]u8, memory.Allocator_Error) {
+	failure := (^Allocation_Failure)(data)
+	#partial switch mode {
+	case .Allocate, .Allocate_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		if failure.rejected > 0 do failure.attempts_after_failure += 1
+		if failure.armed && (failure.size == 0 || failure.size == size) {
+			// A later request can succeed, so an implicit retry cannot hide the failure.
+			failure.armed     = false
+			failure.rejected += 1
+			return nil, .Out_Of_Memory
+		}
+	}
+	callback := transmute(memory.Allocator_Proc) failure.backing.procedure
+	return callback(failure.backing.data, mode, size, alignment, old_memory, old_size, location)
+}
+
+destroy_tracked_store :: proc(test: ^testing.T, store: ^transport.Store, tracker: ^memory.Tracking_Allocator) {
+	transport.store_destroy(store)
+	testing.expect_value(test, tracker.live_count, 0)
+	testing.expect_value(test, tracker.live_bytes, 0)
+	testing.expect_value(test, tracker.bad_free_count, 0)
+	memory.tracking_allocator_destroy(tracker)
+}
+
+TRANSFER_LANGUAGE :: "formula"
+TRANSFER_PATH :: "/src/main.fm"
+TRANSFER_SIZE :: 32
+
+check_transfer_allocation_failure :: proc(test: ^testing.T, failure_size: int) {
+	heap    := os.heap_allocator()
+	tracker := memory.tracking_allocator_make(heap, heap)
+	failure := Allocation_Failure {backing = memory.tracking_allocator(&tracker), size = failure_size}
+	store: transport.Store
+	transport.store_init(&store, Allocator {procedure = transmute(rawptr) fail_one_allocation, data = rawptr(&failure)})
+	defer destroy_tracked_store(test, &store, &tracker)
+
+	previous_id := wire.doc_id_make(3, 1)
+	document_id := wire.doc_id_make(3, 2)
+	previous    := wire.Decoded_Doc_Transfer {total_bytes = 3, lang = "old", path = "/old.fm", chunk = transmute([]u8) "old"}
+	complete, accepted := transport.store_apply_transfer(&store, previous_id, 7, wire.FLAG_FINAL, previous)
+	if !testing.expect(test, complete && accepted, "previous generation did not open") do return
+
+	first := wire.Decoded_Doc_Transfer {
+		total_bytes = TRANSFER_SIZE,
+		lang        = TRANSFER_LANGUAGE,
+		path        = TRANSFER_PATH,
+		chunk       = transmute([]u8) "abc",
+	}
+	last := wire.Decoded_Doc_Transfer {
+		total_bytes  = TRANSFER_SIZE,
+		chunk_offset = 3,
+		chunk        = transmute([]u8) "defghijklmnopqrstuvwxyz012345",
+	}
+	failure.armed      = true
+	complete, accepted = transport.store_apply_transfer(&store, document_id, 8, 0, first)
+	testing.expect_value(test, failure.rejected, 1)
+	testing.expect(test, !accepted, "initial transfer accepted after allocation failure")
+	testing.expect_value(test, complete, false)
+	testing.expectf(test, failure.attempts_after_failure == 0,
+		"transfer made {} further allocation requests after failure", failure.attempts_after_failure)
+	testing.expect(test, transport.store_get(&store, previous_id) == nil, "previous generation survived replacement")
+	testing.expect(test, transport.store_get(&store, document_id) == nil, "failed transfer left an active slot")
+	testing.expectf(test, tracker.live_count == 0, "failed transfer left {} live allocations", tracker.live_count)
+	testing.expect_value(test, tracker.bad_free_count, 0)
+
+	_, accepted = transport.store_apply_transfer(&store, document_id, 8, wire.FLAG_FINAL, last)
+	testing.expect(test, !accepted, "continuation accepted without an initial transfer")
+	complete, accepted = transport.store_apply_transfer(&store, document_id, 8, 0, first)
+	testing.expect(test, !complete && accepted, "initial transfer could not be retried at the same revision")
+	complete, accepted = transport.store_apply_transfer(&store, document_id, 8, wire.FLAG_FINAL, last)
+	testing.expect(test, complete && accepted, "retried transfer did not complete")
+
+	document := transport.store_get(&store, document_id)
+	if !testing.expect(test, document != nil, "retried transfer left no document") do return
+	testing.expect_value(test, document.complete, true)
+	testing.expect_value(test, document.rev, u64(8))
+	testing.expect_value(test, document.lang, TRANSFER_LANGUAGE)
+	testing.expect_value(test, document.path, TRANSFER_PATH)
+	testing.expect_value(test, transmute(string) transport.store_text(document), "abcdefghijklmnopqrstuvwxyz012345")
+}
+
+@(test)
+reject_transfer_when_language_copy_fails :: proc(test: ^testing.T) {
+	check_transfer_allocation_failure(test, len(TRANSFER_LANGUAGE))
+}
+
+@(test)
+reject_transfer_when_path_copy_fails :: proc(test: ^testing.T) {
+	check_transfer_allocation_failure(test, len(TRANSFER_PATH))
+}
+
+@(test)
+reject_transfer_when_initial_text_reservation_fails :: proc(test: ^testing.T) {
+	check_transfer_allocation_failure(test, TRANSFER_SIZE)
+}
+
+check_edit_allocation_failure :: proc(test: ^testing.T, edits: []wire.Text_Edit, pool, expected_text: string) {
+	heap    := os.heap_allocator()
+	tracker := memory.tracking_allocator_make(heap, heap)
+	failure := Allocation_Failure {backing = memory.tracking_allocator(&tracker)}
+	store: transport.Store
+	transport.store_init(&store, Allocator {procedure = transmute(rawptr) fail_one_allocation, data = rawptr(&failure)})
+	defer destroy_tracked_store(test, &store, &tracker)
+
+	document_id := wire.doc_id_make(3, 1)
+	initial_text :: "abcdef"
+	open := wire.Decoded_Doc_Transfer {total_bytes = len(initial_text), chunk = transmute([]u8) initial_text}
+	complete, accepted := transport.store_apply_transfer(&store, document_id, 7, wire.FLAG_FINAL, open)
+	if !testing.expect(test, complete && accepted, "base revision did not open") do return
+	live_count, live_bytes := tracker.live_count, tracker.live_bytes
+
+	change       := wire.Decoded_Doc_Edits {base_rev = 7, edits = edits, pool = transmute([]u8) pool}
+	failure.armed = true
+	accepted      = transport.store_apply_edits(&store, document_id, 8, change)
+	testing.expect_value(test, failure.rejected, 1)
+	testing.expect(test, !accepted, "edit accepted after allocation failure")
+	testing.expectf(test, failure.attempts_after_failure == 0,
+		"edit retried with {} further allocation requests", failure.attempts_after_failure)
+	testing.expect_value(test, tracker.live_count, live_count)
+	testing.expect_value(test, tracker.live_bytes, live_bytes)
+	testing.expect_value(test, tracker.bad_free_count, 0)
+
+	document := transport.store_get(&store, document_id)
+	if testing.expect(test, document != nil, "failed edit removed the document") {
+		testing.expect_value(test, document.complete, true)
+		testing.expect_value(test, document.rev, u64(7))
+		testing.expect_value(test, transmute(string) transport.store_text(document), initial_text)
+	}
+
+	testing.expect(test, transport.store_apply_edits(&store, document_id, 8, change),
+		"edit could not be retried with the same revisions")
+	document = transport.store_get(&store, document_id)
+	if !testing.expect(test, document != nil, "retried edit left no document") do return
+	testing.expect_value(test, document.complete, true)
+	testing.expect_value(test, document.rev, u64(8))
+	testing.expect_value(test, transmute(string) transport.store_text(document), expected_text)
+}
+
+@(test)
+preserve_revision_when_batch_reservation_fails :: proc(test: ^testing.T) {
+	edits := [
+		wire.Text_Edit {start = 1, old_len = 1, new_len = 2},
+		wire.Text_Edit {start = 4, old_len = 1, new_off = 2, new_len = 1},
+	]
+	check_edit_allocation_failure(test, edits[:], "XYZ", "aXYcdZf")
+}
+
+@(test)
+preserve_revision_when_single_edit_growth_fails :: proc(test: ^testing.T) {
+	edits := [wire.Text_Edit {start = 1, old_len = 2, new_len = 10}]
+	check_edit_allocation_failure(test, edits[:], "0123456789", "a0123456789def")
 }

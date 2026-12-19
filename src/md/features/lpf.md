@@ -1,5 +1,15 @@
 # LPF bindings
 
+## Document allocation failures
+
+An initial transfer invalidates the previous generation before it allocates storage.
+Reject the transfer and clear the slot if either metadata copy or the text reservation fails.
+An empty path or language must mean the sender omitted it. A missing copy can change how the provider resolves imports.
+Do not retry a failed reservation through smaller appends. A provider must know immediately if it cannot hold the declared text.
+
+Edits have a different commit point. The provider still owns a complete revision until the edit succeeds.
+If growth or a batch reservation fails, keep that revision and its bytes so the host can retry.
+
 ## Effect evidence
 
 Negotiate CAP_HOVER_EFFECTS to keep source comments separate from checked evidence.
