@@ -61,20 +61,20 @@ The crash fuzzer stays in each case. It mutates the generated program or a file 
 
 The job `fuzz` of `.github/workflows/ci.yml` runs on Linux for `--seconds 240`, in the dev shell `.#fuzz`, which adds Wine, so the Windows output of each program runs too. Its first seed is `run_number * 1,000,000`: each run of CI explores new programs, and a run never reaches the seeds of the next one. On a finding it fails and uploads `build/fuzz/findings` as the artifact `fuzz-findings`. The job `fuzz-windows` runs the same command for 240 s on the Windows runner, from `run_number * 1,000,000 + 500,000`, with the compiler built for Windows and run there: a fault of the host shows there only, as the start module of 61ea1b4 did. The budget: on 2026-12-10 the job `linux` took 4 min 15 s and the job `windows` 6 min, and the bootstrap 25 s on Linux and 12 s on Windows; a fuzz job of 240 s ends before the job `windows`, so CI takes no longer when it finds nothing. A finding makes it longer by its reductions, about 90 s each on the machine of the owner and at most 300 s. Each fuzz job builds `formulatool` with `stage2` of the seed, then the chain through `formulatool build`, which writes the record of its sources, so `fuzz` takes that compiler with no second build ([selfhost.md](selfhost.md), "A compiler of build/selfhost records its sources").
 
-### Continuous campaign
+### Manual campaign
 
-`.github/workflows/fuzz.yml` runs four times a day on the default branch. Run **Differential fuzzing** manually from the Actions tab to test a specific revision. Set `cases_per_shard` to a number from 1 to 1,000 for a shorter run.
+Start **Differential fuzzing** manually from the Actions tab for a specific revision. Set `cases_per_shard` from 1 to 1,000. The separate CI smoke tests still run on pushes to master and pull requests.
 
 - Eight Linux shards use the same zero-C build and `.#fuzz` shell as CI. Each shard runs all oracles that its host supports, including Windows under Wine. The native Windows CI check still runs separately.
 - A shard reserves 1,000 seeds, even for a shorter run. The first seed is `10^12 + ((run_number - 1) * 100 + run_attempt - 1) * 8000 + shard * 1000`. Shards are numbered 0 to 7, and attempts 1 to 100. A rerun gets new seeds. The high offset keeps campaign seeds outside the CI ranges.
 - A shard stops starting cases after 40 minutes. A 50-minute step timeout limits an overrun. Shards continue when another shard fails. A finding fails its shard and retains the original case, the reduction if available, and the replay instructions if written.
 - Each shard uploads `report.json`, `fuzz.log`, and any files in `findings/`. The report records the revision, attempt, seed range, completed count, and step outcome. It takes the count from the final fuzzer summary or, if that line is absent, from the last 100-case checkpoint. It credits only the completed prefix, including cases with findings. If the runner stops before upload, no artifact is available and the tally gives the shard no credit.
 
-The target is 2,000,000 completed seeds across revisions. At 8,000 completed cases per run, it takes 250 runs, about 63 days at the full schedule. Missed schedules, failures, and short runs extend that time. The target measures cases that ran; it does not certify the current revision or count how many individual oracles passed.
+The target is 2,000,000 distinct completed seeds across revisions. Starting from zero, 250 full runs of 8,000 cases reach the target. Count only completed cases. This total does not certify the current revision.
 
-On a 16-thread Xeon E-2388G, a local sample with Wine ran 200 cases in 16.46 seconds, including one reduction. At that rate, 2,000,000 cases take about 46 runner-hours before bootstrap and setup. At 0.5 seconds per case, they take about 278 runner-hours. These estimates sum shard time. Runner speed, Wine startup, timeouts, and reductions determine the actual cost. Each scheduled run has a ceiling of eight runner-hours.
+On a 16-thread Xeon E-2388G, a local sample with Wine ran 200 cases in 16.46 seconds, including one reduction. At that rate, 2,000,000 cases take about 46 runner-hours before bootstrap and setup. At 0.5 seconds per case, they take about 278 runner-hours. These estimates sum shard time. Runner speed, Wine startup, timeouts, and reductions determine the actual cost. Each manual run has a ceiling of eight runner-hours.
 
-Download each run's records before the 90-day artifact retention period ends. Keep the records from earlier runs if the campaign lasts longer. GitHub disables scheduled workflows in public repositories after 60 days without repository activity. From the repository, use the Actions run ID:
+Download each run's records before the 90-day artifact retention period ends. Keep earlier records for longer campaigns. From the repository, use the Actions run ID:
 
 ```sh
 gh run download RUN_ID --pattern 'fuzz-campaign-*' --dir records
