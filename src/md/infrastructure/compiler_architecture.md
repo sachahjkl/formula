@@ -631,7 +631,12 @@ thread keeps later results if the serial walk did not call an evaluator that can
 discarded suffix in series to bound the number of worker launches when many bodies need constant evaluation.
 If two batches lose at least three quarters of their results, the rest of the traversal runs in series.
 The main thread skips a batch whose estimated tree size does not pay for worker startup. Global and constant
-initializers, parameter defaults, literal divisor evaluation and constant relocations stay on the main thread.
+initializers, literal divisor evaluation and constant relocations stay on the main thread.
+
+An omitted argument adds a reachability edge from its call to the default expression in the checked call signature.
+A typed callback can have different defaults from its target. The reachability walk uses the same argument mapping as
+effect checking. Explicit arguments add no edge to their defaults. The walk visits each selected default once for each
+bounds-check policy in a body, so nested defaults cannot cycle in reachability.
 
 The expression walk skips literal, context and compile-time directive expressions before it descends. On the recursive
 path it also skips identifiers whose annotations cannot name a runtime symbol. A direct call can also skip an

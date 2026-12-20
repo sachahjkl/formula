@@ -72,6 +72,10 @@ Comparing a local to nil, copying it in a grouped declaration and capturing it b
 do not invalidate its storage. A write, address escape or reference capture does.
 A field brought into scope by `using` has the same unknown target as an explicit record selector.
 Both forms evaluate the defaults of the field signature. An omitted argument can have a known effect even when the target is unknown.
+For a known procedure copied to a local, the signature supplies omitted
+arguments even if the target declares no defaults. Passing an explicit
+argument removes that default's effects. Apply the same rule to deferred
+calls, including cleanup that runs only on error.
 Boxing a local into `any` can expose its address. Treat a direct lvalue box as an address escape.
 On Linux and Windows, allocating pages, reserving virtual address space, and committing a
 reservation have an allocation effect. Mark primitives so direct calls and wrappers report
