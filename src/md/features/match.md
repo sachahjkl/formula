@@ -208,6 +208,7 @@ if shape is Circle && count > 0 { ... }
 - **Unions**: every variant must be covered. For a nullable union (without `#no_nil`), `nil` must also be covered by `case nil:`, `case:`, or an irrefutable catchall because every path must produce a value.
 - **Records, arrays, and open types**: pattern switches on records or fixed arrays must cover all values; open types (integers, floats, strings, pointers) and tagless condition switches must include a `case:` default (or irrefutable catchall).
 - **Control flow**: `fallthrough` is forbidden in a `switch` expression. `break` and `continue` inside an arm target the enclosing loop or enclosing `switch` statement, not the `switch` expression itself.
+  A jump skips the result store. Earlier writes by the guard remain visible. Run deferred statements for the scopes that the jump leaves. A loop update runs after `continue`, but a `break` that exits the loop skips it.
 
 ### Typing
 
