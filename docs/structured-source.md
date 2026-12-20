@@ -464,7 +464,22 @@ return result
 ```
 
 The compiler recreates both local variables and records both calls for context analysis.
-If a condition follows the declarations, the compiler resumes checking at the condition in the same scope.
+It can also reuse both arms of a runtime condition and the statements that follow:
+
+```fm
+result := seed
+if use_left {
+    result = left(seed)
+} else {
+    result = right(seed)
+}
+return result
+```
+
+The compiler validates both calls and both writes before restoring either arm. The running program still selects the result.
+If an arm contains an unsupported statement, the compiler resumes checking before the condition.
+The compiler can reuse simple comparisons, early returns and single assignments to primitive local variables.
+It checks loops, compound assignments and writes through pointers again.
 This reuse requires direct calls with positional arguments that name parameters or earlier local variables.
 Closures, implicit conversions, omitted arguments and indirect calls still require a statement walk.
 If a previously missing name appears, the compiler reevaluates the affected `#defined` condition.

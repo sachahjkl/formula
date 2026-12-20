@@ -668,16 +668,26 @@ For example, in `part := first(values); result := second(part); return result`, 
 current file before allocating either local. Verify the declaration identities, argument and result types,
 including the element of a generated slice or pointer. Never retain a numeric procedure type or symbol ID.
 If the second dependency fails, the ordinary walk owns the entire block. It must see no effects from the first call.
-If a branch or another unsupported statement follows the declarations, keep the prefix. Recreate its locals
+If an unsupported statement follows the declarations, keep the prefix. Recreate its locals
 inside the block scope and resume the ordinary walk there. Count these partial hits separately from complete bodies.
 On success, reconstruct local slots, syntax references and call edges in source order. The current callee body
-determines transitive context use. Defaults, conversions, overloads, indirect calls and branches require a full walk.
+determines transitive context use. Defaults, conversions, overloads and indirect calls require a full walk.
+
+For a runtime condition, visit both arms in source order. Never use a previous runtime value to select a path.
+In `result := seed; if choose { result = left(seed) } else { result = right(seed) }; return result`,
+verify the boolean condition, both signatures, both writes and the final read before restoring either call edge.
+Both writes refer to the same relative slot. The lowering still sees the original branch and chooses the value at runtime.
+A declaration inside an arm allocates a fresh slot. Close its scope before the other arm or the following statement.
+An unsupported arm stops reuse before the entire condition. A changed dependency rejects the saved sequence.
+Record each return separately, including early exits. Check each result against the current procedure signature.
+Do not replay flow diagnostics, closure state, writes through aliases or a statement with a compile-time branch.
 The output pack contains no answers. Compare against a fresh program with reuse disabled.
 
 The return query accepts primitive expectations from bool through string. It handles integer, boolean and string literals,
 binary expressions with two integer literals and the directives above. A condition accepts a direct `#defined` or
 `#config` with an optional logical negation. A stored answer never suppresses a failed check.
-The query table sorts by file and node at index publication. An answer borrows resource bytes from its own graph.
+At publication, sort key and position pairs by file and node. Leave the larger answers in capture order.
+Reserve the previous answer count when checking a child. An answer borrows resource bytes from its own graph.
 The checker copies definition values out of the scratch arena. The current program repeats coercion and return checks.
 
 ### Semantic comparison on the compiler
@@ -753,7 +763,7 @@ All five pairs matched the entry, scalar items, 90,200 resolved references and 1
 All ten merges matched the reference JSON and pack. Merge times overlap. No speedup is established.
 
 The fixture in `tests/structured_semantics.fm` passes a generated slice through `identity`, copies the local and calls `consume`.
-The caller `branch` uses a restored local in an ordinary condition. Check four restored calls, four locals and one partial block.
+At this revision, `branch` used a restored local in an ordinary condition. The fixture restored four calls, four locals and one partial block.
 Switching `consume` to an integer parameter must reproduce the clean argument diagnostic and the same number of call edges.
 Keeping the signature and disabling its context read must remove context use from `consume`, `pipeline`, `forward` and `branch`.
 The two executables must match for each configuration. Changing that configuration must change the executable.
@@ -762,6 +772,37 @@ Only direct calls with one result and all arguments present qualify. Each input 
 The retained operations describe primitive values and pointers or slices of primitive elements.
 The checker verifies each argument against the exact current parameter type. It resolves every callee again in the caller's file.
 No call executes during replay. The ordinary call effect check still enforces purity and context availability.
+
+### Runtime conditions and local writes
+
+Use the same 567-file graph, merged child, one thread and five alternating pairs.
+The child baseline disables all reuse. Compare the complete merge against the 286da250 driver.
+
+| Median | Baseline | With branch reuse |
+|---|---:|---:|
+| Child check | 160.85 ms | 162.48 ms |
+| Child check and index | 320.56 ms | 322.09 ms |
+| Child transaction arena through indexing | 42,308,264 bytes | 43,082,872 bytes |
+| Complete merge | 6.45 s | 6.44 s |
+| Merge peak RSS | 757,848 KiB | 757,840 KiB |
+
+`check_bytes` and `indexed_bytes` measure the change in the retained arena cursor since the start of the child check.
+They exclude the loaded graph, scratch arena and executable. The check retained 691,536 bytes before index publication.
+After publication, the incremental child retained 774,608 more bytes than the clean child. GNU time measures the entire merge process.
+
+Each child reused 15 complete bodies and 90 prefixes, up from 12 and 30. Replay restored 84 locals, 13 calls,
+40 runtime conditions and one local write. The remaining return expression queries had 4,869 hits.
+All five pairs matched the entry, scalar items, 90,200 resolved references and 11,614,608 ELF bytes.
+All ten merges matched the reference pack and JSON. The timings show no speedup.
+
+The fixture now checks four runtime conditions and three writes. In `choose`, both arms declare `item` and write `result`.
+Changing the second arm's callee to return a boolean must reproduce the assignment error with zero restored writes.
+In `resume`, an arm returns its local `item`. The ordinary walk must accept a new `item` after that arm.
+The fixture also checks the early return in `branch`. It restores five calls, eight locals and one partial block.
+
+The trace accepts up to eight nested runtime conditions without initializers. A comparison takes local names or integer
+and boolean literals. The trace rejects compound writes, parameter writes, aliases and writes to generated types.
+Warnings and flow analysis still use the ordinary checker. The limit only bounds trace capture.
 
 ### Replay measurements on the compiler
 
