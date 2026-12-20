@@ -39,7 +39,8 @@ Vector4 :: struct {
 
 ### 3. Caller-scoped `defer` inside `#expand`
 
-- **Semantics:** Inside an `#expand` macro body, `defer` statements execute when the *caller's* enclosing lexical block exits (in standard LIFO order alongside the caller's own defers).
+- **Semantics:** A top-level `defer` in an `#expand` body runs when the caller leaves its enclosing block. Inner blocks keep their own deferred actions. Run registered actions in reverse order alongside the caller's actions.
+- **Registration follows evaluation.** A skipped operand or unselected branch registers nothing. An early return before a registration also skips it. Each loop iteration starts with no registrations from the previous iteration. Never read an expansion's arguments on a path that skipped the call.
 - **Why:** Turns repetitive guard pairs (`mark := memory.arena_mark(s); defer memory.arena_reset(s, mark)`, mutex scopes, profiler zones, `push_context` helpers) into one-line library calls with zero new keywords.
 
 ## Wave B: Data-oriented runtime performance (implemented)

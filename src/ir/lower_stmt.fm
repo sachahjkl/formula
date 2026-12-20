@@ -340,9 +340,32 @@ lower_logical_assignment :: proc(lower: ^Lowerer, lhs: u32, rhs: u32, is_and: bo
 	lower.current_block = done
 }
 
-lower_push_defer :: proc(lower: ^Lowerer, entry: Lower_Defer) {
+// A scope entry gives late registrations a fresh value whenever control re-enters the scope.
+lower_scope_enter :: proc(lower: ^Lowerer) #no_bounds_check {
+	index := lower.scope_depth
+	lower.scope_depth += 1
+	if index < lower.scope_entries.count {
+		lower.scope_entries.items[index] = lower.current_block
+	} else {
+		_ = lower_push(lower, &lower.scope_entries, lower.current_block)
+	}
+}
+
+lower_push_defer :: proc(lower: ^Lowerer, entry: Lower_Defer) #no_bounds_check {
 	record         := entry
 	record.previous = lower.active_defer
+	// A top-level expanded defer can outlive the path that registered it.
+	if !record.restores_context && lower.expand_frames.count > 0 &&
+	lower.expand_frames.items[lower.expand_frames.count - 1].entry_scope_depth == lower.scope_depth {
+		scope_entry := Block_Id(0)
+		if lower.scope_depth > 0 do scope_entry = lower.scope_entries.items[lower.scope_depth - 1]
+		if lower.current_block != scope_entry {
+			registered := lower_scratch_variable(lower, .Unsigned_8)
+			lower_write_variable(lower, registered, scope_entry, ir_constant_new(lower.function, .Unsigned_8, 0))
+			lower_write_variable(lower, registered, lower.current_block, ir_constant_new(lower.function, .Unsigned_8, 1))
+			record.registration = registered + 1
+		}
+	}
 	if lower_push(lower, &lower.defers, record) do lower.active_defer = lower.defers.count
 }
 
@@ -451,7 +474,7 @@ lower_emit_single_defer :: proc(lower: ^Lowerer, entry: Lower_Defer) #no_bounds_
 	lower.active_defer = entry.previous
 	saved_file        := lower.file_index
 	lower.file_index   = entry.file_index
-	lower.scope_depth += 1
+	lower_scope_enter(lower)
 	lower_stmt(lower, entry.stmt_node)
 	if !lower.failed && !lower_block_terminated(lower, lower.current_block) {
 		lower_emit_defers_down_to(lower, lower.scope_depth, true)
@@ -473,24 +496,35 @@ lower_emit_defers_down_to :: proc(lower: ^Lowerer, min_depth: u32, pop_them: boo
 			lower_context_set(lower, entry.old_context)
 			continue
 		}
+		condition := NO_VALUE
 		if entry.on_error {
 			if error_state.mode == .No_Error do continue
-			if error_state.mode == .Dynamic {
-				run_block  := lower_block_new(lower)
-				skip_block := lower_block_new(lower)
-				lower_emit_branch(lower, error_state.is_error, run_block, skip_block)
-				lower_seal_block(lower, run_block)
-				lower.current_block = run_block
-				lower_emit_single_defer(lower, entry)
-				if !lower.failed && !lower_block_terminated(lower, lower.current_block) {
-					lower_emit_jump(lower, skip_block)
-				}
-				lower_seal_block(lower, skip_block)
-				lower.current_block = skip_block
-				continue
+			if error_state.mode == .Dynamic do condition = error_state.is_error
+		}
+		if entry.registration != 0 {
+			registered := lower_read_variable(lower, entry.registration - 1, lower.current_block)
+			if lower.failed do break
+			if lower.function.ops[registered] == .Constant {
+				if lower.function.constants[registered] == 0 do continue
+			} else if condition == NO_VALUE {
+				condition = registered
+			} else {
+				condition = lower_binary(lower, .Bit_And, .Unsigned_8, registered, condition)
 			}
 		}
+		if condition == NO_VALUE {
+			lower_emit_single_defer(lower, entry)
+			continue
+		}
+		run_block  := lower_block_new(lower)
+		skip_block := lower_block_new(lower)
+		lower_emit_branch(lower, condition, run_block, skip_block)
+		lower_seal_block(lower, run_block)
+		lower.current_block = run_block
 		lower_emit_single_defer(lower, entry)
+		lower_emit_jump(lower, skip_block)
+		lower_seal_block(lower, skip_block)
+		lower.current_block = skip_block
 	}
 
 	if pop_them {
@@ -562,7 +596,7 @@ lower_if_chain :: proc(lower: ^Lowerer, node: u32) #no_bounds_check {
 		if #unlikely(lower.function.record_source_places) && clause != node {
 			lower.source_place = lower_statement_place(f, lower.file_index, n)
 		}
-		lower.scope_depth += 1
+		lower_scope_enter(lower)
 		if n.d != parser.NO_NODE {
 			lower_stmt(lower, n.d)
 			if lower.failed || lower_block_terminated(lower, lower.current_block) {
@@ -596,7 +630,7 @@ lower_if_chain :: proc(lower: ^Lowerer, node: u32) #no_bounds_check {
 			break
 		}
 		if !lower_push(lower, &lower.if_joins, join_blk) do break
-		lower.scope_depth += 1
+		lower_scope_enter(lower)
 		clause = rest
 	}
 
@@ -604,7 +638,7 @@ lower_if_chain :: proc(lower: ^Lowerer, node: u32) #no_bounds_check {
 	for lower.if_joins.count > base {
 		lower.if_joins.count -= 1
 		join_blk := lower.if_joins.items[lower.if_joins.count]
-		lower_if_scope_end(lower)
+		lower_scope_end(lower)
 		lower_emit_jump(lower, join_blk)
 		lower_if_join(lower, join_blk)
 	}
@@ -612,14 +646,14 @@ lower_if_chain :: proc(lower: ^Lowerer, node: u32) #no_bounds_check {
 
 // A branch of an `if` in its own scope, then the jump to the join block of the `if`.
 lower_if_branch :: proc(lower: ^Lowerer, node: u32, join_blk: Block_Id) {
-	lower.scope_depth += 1
+	lower_scope_enter(lower)
 	lower_stmt(lower, node)
-	lower_if_scope_end(lower)
+	lower_scope_end(lower)
 	lower_emit_jump(lower, join_blk)
 }
 
-// The end of a scope of an `if`: its defers run when the block goes on, else they leave the list.
-lower_if_scope_end :: proc(lower: ^Lowerer) {
+// A fall-through exit runs the scope's defers. A jump has already run them.
+lower_scope_end :: proc(lower: ^Lowerer) {
 	if !lower.failed && !lower_block_terminated(lower, lower.current_block) {
 		lower_emit_defers_down_to(lower, lower.scope_depth, true)
 	} else {
@@ -684,7 +718,7 @@ lower_stmt :: proc(lower: ^Lowerer, node: u32) #no_bounds_check {
 			lower_next_group(lower, n.a)
 			return
 		}
-		lower.scope_depth += 1
+		lower_scope_enter(lower)
 		cur := n.a
 
 		for cur != parser.NO_NODE && !lower.failed {
@@ -714,7 +748,7 @@ lower_stmt :: proc(lower: ^Lowerer, node: u32) #no_bounds_check {
 		// each name that `using` brings to the field it names.
 
 	case .Stmt_Push_Context:
-		lower.scope_depth += 1
+		lower_scope_enter(lower)
 		lower_push_context(lower, n.a, (n.flags & parser.NODE_FLAG_KEYED_INIT) != 0)
 		if !lower.failed do lower_stmt(lower, n.b)
 		if !lower.failed && !lower_block_terminated(lower, lower.current_block) {
@@ -1202,7 +1236,7 @@ lower_stmt :: proc(lower: ^Lowerer, node: u32) #no_bounds_check {
 			lower_for_in(lower, node, my_label)
 			return
 		}
-		lower.scope_depth += 1
+		lower_scope_enter(lower)
 		if n.a != parser.NO_NODE {
 			lower_stmt(lower, n.a)
 			if lower.failed || lower_block_terminated(lower, lower.current_block) {
@@ -1218,49 +1252,49 @@ lower_stmt :: proc(lower: ^Lowerer, node: u32) #no_bounds_check {
 
 		lower_emit_jump(lower, header)
 		lower.current_block = header
+		before_condition   := lower.active_defer
+		lower_scope_enter(lower)
+		iter_depth := lower.scope_depth
 		if n.b != parser.NO_NODE {
 			lower_branch_cond(lower, n.b, body, exit)
 			if lower.failed {
-				lower_pop_defers_down_to(lower, lower.scope_depth)
-				lower.scope_depth -= 1
+				lower_pop_defers_down_to(lower, iter_depth - 1)
+				lower.scope_depth -= 2
 				return
+			}
+			// A false condition leaves the iteration. A body break has already run its defers.
+			if lower.active_defer != before_condition && lower.function.block_predecessors[exit].count > 0 {
+				loop_exit := lower_block_new(lower)
+				lower_seal_block(lower, exit)
+				lower.current_block = exit
+				lower_emit_defers_down_to(lower, iter_depth, false)
+				lower_emit_jump(lower, loop_exit)
+				exit = loop_exit
 			}
 		} else {
 			lower_emit_jump(lower, body)
 		}
 		lower_seal_block(lower, body)
 
-		iter_depth := lower.scope_depth + 1
 		if !lower_push(lower, &lower.loops, Loop_Target { break_block = exit, continue_block = post, defer_depth = iter_depth, is_switch = false, label = my_label }) do return
 
 		lower.current_block = body
-		lower.scope_depth   = iter_depth
 		lower_stmt(lower, n.d)
-		if !lower.failed && !lower_block_terminated(lower, lower.current_block) {
-			lower_emit_defers_down_to(lower, iter_depth, true)
-		} else {
-			lower_pop_defers_down_to(lower, iter_depth)
-		}
-		lower.scope_depth -= 1
+		lower_scope_end(lower)
 		lower_emit_jump(lower, post)
-
-		lower.loops.count -= 1
 
 		if n.c != parser.NO_NODE {
 			lower_seal_block(lower, post)
 			lower.current_block = post
+			// A continue from the post itself reaches the next condition.
+			lower.loops.items[lower.loops.count - 1].continue_block = header
+			lower_scope_enter(lower)
 			lower_stmt(lower, n.c)
+			lower_scope_end(lower)
 			lower_emit_jump(lower, header)
 		}
-		lower_seal_block(lower, header)
-		lower_seal_block(lower, exit)
-		lower.current_block = exit
-		if !lower.failed && lower.function.block_predecessors[exit].count > 0 {
-			lower_emit_defers_down_to(lower, lower.scope_depth, true)
-		} else {
-			lower_pop_defers_down_to(lower, lower.scope_depth)
-		}
-		lower.scope_depth -= 1
+		lower.loops.count -= 1
+		lower_loop_close(lower, header, exit)
 
 	case .Stmt_For_Range:
 		label := lower.pending_label
@@ -1384,8 +1418,8 @@ lower_stmt :: proc(lower: ^Lowerer, node: u32) #no_bounds_check {
 		lower_emit_branch(lower, cond, body, exit, FLAG_BRANCH_SIMD_LOOP if (n.flags & parser.NODE_FLAG_SIMD_FOR) != 0 else 0)
 		lower_seal_block(lower, body)
 
-		lower.scope_depth += 1
-		iter_depth        := lower.scope_depth + 1
+		lower_scope_enter(lower)
+		iter_depth := lower.scope_depth + 1
 		if !lower_push(lower, &lower.loops, Loop_Target { break_block = exit, continue_block = NO_BLOCK, continue_on_demand = true, defer_depth = iter_depth, is_switch = false, label = my_label }) do return
 
 		lower.current_block = body
@@ -1429,7 +1463,7 @@ lower_stmt :: proc(lower: ^Lowerer, node: u32) #no_bounds_check {
 			}
 		}
 
-		lower.scope_depth = iter_depth
+		lower_scope_enter(lower)
 		lower_stmt(lower, n.c)
 		if !lower.failed && !lower_block_terminated(lower, lower.current_block) {
 			lower_emit_defers_down_to(lower, iter_depth, true)
@@ -2005,8 +2039,8 @@ lower_stmt_for_soa :: proc(lower: ^Lowerer, node: u32, vlid: u32, ilid: u32, raw
 	lower_emit_branch(lower, cond, body, exit, FLAG_BRANCH_SIMD_LOOP if (n.flags & parser.NODE_FLAG_SIMD_FOR) != 0 else 0)
 	lower_seal_block(lower, body)
 
-	lower.scope_depth += 1
-	iter_depth        := lower.scope_depth + 1
+	lower_scope_enter(lower)
+	iter_depth := lower.scope_depth + 1
 	if !lower_push(lower, &lower.loops, Loop_Target { break_block = exit, continue_block = NO_BLOCK, continue_on_demand = true, defer_depth = iter_depth, is_switch = false, label = my_label }) do return
 
 	lower.current_block = body
@@ -2040,7 +2074,7 @@ lower_stmt_for_soa :: proc(lower: ^Lowerer, node: u32, vlid: u32, ilid: u32, raw
 		return
 	}
 
-	lower.scope_depth = iter_depth
+	lower_scope_enter(lower)
 	lower_stmt(lower, collection_body(n))
 	if vloc.is_soa_ref do lower.soa_refs.count -= 1
 	if !lower.failed && !lower_block_terminated(lower, lower.current_block) {
