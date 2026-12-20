@@ -360,8 +360,11 @@ Each graph revision stores a complete snapshot. Integer edits accept canonical d
 The checker rebuilds the reference index for the captured configuration. Inspect only trusted programs: checking can execute compile-time code.
 Renaming updates the declaration and its resolved uses. The command rejects a change to an indexed binding or the entry point.
 It preserves comments, strings and unrelated uses of the same spelling.
-The index covers module constants, ordinary checked procedures and non-generic module types declared with
-`struct`, `enum`, `union`, `bit_field` or `distinct`. It excludes type aliases and foreign, exported, generic and generated procedures.
+The index covers module constants, type aliases, named types and procedures, including generic declarations.
+For `A :: B` and `B :: C`, the dependency of `A` is `B`. Renaming `B` preserves the name of `C`.
+Calls with different type arguments refer to the same generic declaration. A token shared by several specializations
+has one occurrence ID. If the recorded targets disagree, the index omits that occurrence.
+Foreign, exported and generated procedures stay outside the index. Overload probes and uninstantiated bodies can lack recorded references.
 Unchecked branches and uses without a recorded binding stay outside the index. Check other configurations separately.
 Names that change lexer hints, including `typeid` and `context_default`, are reserved for these edits.
 The visual editor and transitive `trace` still require the compact profile.

@@ -574,6 +574,9 @@ Record the selected module symbol during type resolution, before reduction to a 
 Use the original identifier token for both qualified and unqualified names. Preserve qualifiers, fields and shadowing bindings.
 Include type declarations as reference owners. A recursive field can refer to its own declaration.
 Use the existing graph transaction and sibling replay for type names. Do not infer references from matching text.
-Limit the first index to non-polymorphic module types in the checked configuration.
+Index module type aliases separately from their targets. A chain of aliases records each immediate edge before alias compression.
+Use the generic declaration as the target of an application or a procedure value, before specialization.
+Several specializations can share a source token. Report a single occurrence only when their bindings agree.
+Keep generated instances outside the declaration index. Unchecked template bodies have no proven bindings.
 An occurrence identifies a token. A single named type node can hold both the enum qualifier and the member.
 Reserve bit 31 of the low word for token IDs. The graph size limit keeps both token and node indices below this bit.
