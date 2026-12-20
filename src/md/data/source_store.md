@@ -138,6 +138,9 @@ compiler.fms
 ```
 
 These are two containers for the same object encoding. The working store adds references, locks, caches and pending transactions.
+For the structured Linux distribution, package only directories that contain payload files.
+Empty directories left by a test are absent from a clean Git checkout. Normalize archive order, ownership, permissions and timestamps.
+Compare two complete archives from different worktrees, then rebuild the compiler from the extracted graph.
 The portable file contains the full closure of its selected program. Include additional revisions only when explicitly selected.
 One program root can travel without its branch history. A revision export must include the ancestry it promises.
 Never include transient locks, caches, personal paths or a hidden dependency on the original project.
