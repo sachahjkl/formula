@@ -58,7 +58,7 @@ The AMD64 assembler reads a subset of NASM syntax and writes ELF64 objects. It s
   - `render/`: [caller-owned offscreen software frames](render.md), clipped source-over rectangles and premultiplied BGRA8 output
   - `ui/`: [immediate controls](ui.md) and the optional `window` host
   - `arch/`: `amd64` (the encoder of machine code and the assembler of `#asm`, which the compiler uses)
-  - `binary/`: `elf`, `elf_wrapper`, `gpt`, `pe`, `module_image`
+  - `binary/`: `elf`, `elf_wrapper`, `git/pack`, `git/tree`, `gpt`, `pe`, `module_image`
   - `sys/`: `abi`, `c`, `dynlib`, `linux`, `modus`, `posix`, `windows`
   - `windowing/`: display protocols, including `x11` and `wayland`
   - `term/`: core (`term`, host), `style`, `widgets`, `screen`

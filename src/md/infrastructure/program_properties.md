@@ -229,7 +229,7 @@ Keep each unproved check in its original order, with its source place. No call r
 | Procedure, final allocated release IR | Slice checks before | Slice checks after |
 |---|---:|---:|
 | `library/binary/elf` `parse_header` | 13 | 0 |
-| `library/binary/git_pack` `read` | 15 | 13 |
+| `library/binary/git/pack` `read` | 15 | 13 |
 | `library/binary/elf` `parse_program_header`, `parse_section_header`, `program_header_bytes`, `section_header_bytes` | 2 each | 1 each |
 
 **Unsigned range guards.** The four remaining ELF paths receive a boolean phi after inlining `elf_range_within`.

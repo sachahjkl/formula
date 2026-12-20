@@ -1,5 +1,8 @@
 # Git commit and tree readers
 
+Use `std:binary/git/tree` for object contents and `std:binary/git/pack` for their container.
+Neither reader needs the network protocol or a repository.
+
 A null object name denotes absence in Git. It cannot identify a tree or a child.
 
 The caller supplies immutable Git object contents, without the object header.
