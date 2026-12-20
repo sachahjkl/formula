@@ -601,7 +601,7 @@ Use captured tokens for graph rows. Reuse the compiler's token categories. No ch
 Keep paths separate from displayed code. The symbol navigator follows source order and uses a sorted prefix index for search.
 Build that index on the worker. Draw only visible symbols and code rows. Navigation never creates a revision.
 Pair action icons with labels or keyboard hints. Keep the revision and the result of the check visible.
-Use neutral surfaces and muted syntax colors. Reserve the sage accent for actions and selection.
+Keep the toolbar mark and button colors independent of syntax highlighting and symbol icons.
 Show full digests on demand without taking permanent space away from code.
 Use the command line transaction and its binding check before publishing a graph checkpoint. Reject invalid drafts.
 Keep immutable graph bytes in session storage or in the revision store. Authenticate a resumed checkpoint by its address and digest.
