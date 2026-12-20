@@ -128,6 +128,11 @@ the call. The placeholder cannot own a resource until the next scope exit.
 
 A task group uses one thread per submitted slot and
 joins the submitted prefix even when the next submission fails.
+Cancellation requests a stop. A worker that observes it and returns zero
+still reports `.Succeeded` after a successful join. That status alone
+cannot distinguish a complete result from a partial one. The caller
+can keep a completion flag in the payload. Reusing the slots starts a
+new group with a fresh signal and clears the previous status and error codes.
 
 The stack check uses amd64 frame data after instruction selection. It counts
 the return address, saved registers and outgoing arguments on each path.
