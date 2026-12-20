@@ -6,6 +6,8 @@ Evaluate the collection once before the result loop, even when its length is zer
 
 For self-assignment, the ordinary assignment path holds the result in a temporary. It writes the destination after the loop so the result does not replace source elements during iteration.
 
+The same rule applies when different pointers name the same array. The body can observe its own writes to that array, including through references stored in copied elements. It cannot observe a partial result. A write to the index binding changes neither the destination slot nor the next iteration.
+
 Use the existing computed array loop and constant evaluator. The static result type needs the collection type, not its contents. A constant result still requires constant evaluation of the collection and the body.
 
 Keep the constant-bound range form. Reject collections with runtime length, enumerated or structure-of-arrays storage, and reference bindings. Apply the existing array size limit and the constant folder's limit of 65,536 elements. No implicit allocation or result element inference is needed.
