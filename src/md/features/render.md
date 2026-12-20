@@ -13,6 +13,10 @@ GPU draws append clipped quads in painter order. Copy borrowed masks and images 
 returning to the caller. A clear starts a new frame and discards earlier commands.
 Accumulate allocation failures and report them at submission, never submit a partial frame.
 
+Each successful Direct3D 12 device creation gives the driver one COM reference, even when
+two renderers share the same adapter. Release that reference after the child objects on
+both initialization failure and normal shutdown. Otherwise each open retains the device.
+
 One Bento source produces the Vulkan SPIR-V and Direct3D 12 DXIL entry points offline.
 Submit a single ordered draw with six vertices per quad, no vertex buffer, one packed
 storage buffer and premultiplied source-over blending. Keep resources until completion.
