@@ -71,6 +71,40 @@ Three pairs tied. All 280 outputs matched the one-thread reference.
 The 76 test binaries and four compiler objects with debug information matched across compilers and worker counts.
 The full build showed no throughput gain.
 
+## Ordered code merge at 77fe846c
+
+On workhorse, 20 instrumented release builds of `src/driver` with 16 threads produced the one-thread reference bytes.
+The ordered merge took 10.95 ms at the median. Timers inside the procedure loop add overhead.
+
+| Work | Median |
+| --- | ---: |
+| Append 8,011,394 bytes of worker code | 3.98 ms |
+| Replay deferred read-only data | 4.25 ms |
+| Translate worker patches | 1.64 ms |
+| Apply image relocations after the merge | 1.09 ms |
+
+With 2, 7 and 16 threads, 13,279 check locations produced 12,486 distinct records in a table of 32,768 slots.
+Workers also requested 22,740 strings. The merged string table held 12,068 entries in 16,384 slots.
+The read-only buffer grew from 40,984 to 1,042,880 used bytes during the merge.
+
+### First touch by workers
+
+The trial let each worker write one byte per page in a disjoint range of the unused code buffer before the join.
+Keep the original merge. In 12 runs per compiler, median peak resident memory rose from 242,670 to 249,160 KiB.
+
+Both uninstrumented compilers built the same 256,115 lines with 16 threads and no cache.
+After 120 warmups, 80 alternating pairs gave these results against the 256.115 ms limit.
+
+| First touch | Median | Last 24 median | Within limit | Faster in pair |
+| --- | ---: | ---: | ---: | ---: |
+| Ordered merge | 257.80 ms | 258.15 ms | 22/80 | 45/80 |
+| Workers | 258.00 ms | 258.70 ms | 19/80 | 34/80 |
+
+One pair tied. All 280 outputs matched the one-thread reference.
+With a 1,000,000-byte worker code budget and list walks, the 12 compiler objects matched at 2, 7 and 16 threads.
+These checks covered Linux and Windows, debug and release, with source lines.
+The Trame template objects for both systems and the EFI example also matched.
+
 ## Call-site hover at 91c30ffc
 
 Compare with `749b764b` on workhorse. The zero-C bootstrap, both Linux fixed points, documentation and all 43 test steps passed.
