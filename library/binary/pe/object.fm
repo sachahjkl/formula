@@ -12,6 +12,7 @@
 encoder :: #import "std:arch/amd64"
 #import "std:binary/image"
 #import "std:memory"
+#import "std:sort"
 
 // COFF section flag of zero data, which the file does not hold (`.bss`).
 IMAGE_SCN_CNT_UNINITIALIZED_DATA :: 0x00000080
@@ -58,7 +59,7 @@ CV_DEBUG_S_LINES :: 0xF2
 CV_DEBUG_S_STRINGTABLE :: 0xF3
 CV_DEBUG_S_FILECHKSMS :: 0xF4
 CV_SYM_S_GPROC32 :: 0x1110
-CV_SYM_S_PROC_ID_END :: 0x114F
+CV_SYM_S_END :: 0x0006
 CV_LINE_STATEMENT_BIT :: 0x80000000
 
 // The symbols that a relocation of the start names before the symbol table exists.
@@ -77,11 +78,12 @@ Coff_Fixup :: struct {
 	kind:   int,
 }
 
-// A relocation of `.debug$S`: a field that names a place of `.text`.
+// A relocation of `.debug$S`: a field that names a procedure in the COFF symbol table.
 @(private)
 Coff_Debug_Fixup :: struct {
-	place: int,
-	kind:  int,
+	place:  int,
+	symbol: int,
+	kind:   int,
 }
 
 // Maps a power-of-two alignment to its `IMAGE_SCN_ALIGN_*BYTES` flag, at least 16 bytes and at most 8192.
@@ -217,22 +219,22 @@ coff_start :: proc(program: image.Image, place: int, code: ^encoder.Byte_Buffer,
 	return start, fixup_count
 }
 
-// `.debug$S` of CodeView C13: the names of the files, their checksums (none), one `S_GPROC32` and one line for each
-// procedure, the line of its declaration. Each place of `.text` is a `SECREL` and a `SECTION` relocation.
+// `.debug$S` of CodeView C13: the file tables and each procedure's symbol and lines.
+// The start of each procedure uses a `SECREL` and a `SECTION` relocation against its COFF symbol.
 @(private)
-coff_codeview :: proc(program: image.Image, allocator: Allocator, location: Source_Place) -> (bytes: []u8, fixups: []Coff_Debug_Fixup, ok: bool) {
+coff_codeview :: proc(program: image.Image, procedure_symbols: []int, symbols: []Coff_Symbol, allocator: Allocator, location: Source_Place) -> (bytes: []u8, fixups: []Coff_Debug_Fixup, ok: bool) {
 	file_count := max(len(program.files), 1)
 	size       := 4 + 8 + 1 + 3 + 8 + file_count * 8
 
 	for file in program.files do size += len(file) + 1
 
 	if len(program.files) == 0 do size += len("module.fm") + 1
-	size        += 8 + 3
+	size        += 8 + 3 + len(program.lines) * (12 + 8) // at most one file block header for each row
 	fixup_count := 0
 
-	for procedure in program.procedures {
-		if procedure.foreign || procedure.size <= 0 do continue
-		size        += 4 + 4 * 7 + 4 + 2 + 1 + len(image.LOCAL_ENTRY_NAME) + len(procedure.name) + 1 + 3 + 4 + 40
+	for symbol in procedure_symbols {
+		if symbol == 0 do continue
+		size        += 4 + 4 * 7 + 4 + 2 + 1 + len(symbols[symbol].name) + 1 + 3 + 4 + 40
 		fixup_count += 4
 	}
 
@@ -286,10 +288,9 @@ coff_codeview :: proc(program: image.Image, allocator: Allocator, location: Sour
 	encoder.emit_u32(&buffer, 0)
 	symbols_start := buffer.length
 
-	for procedure in program.procedures {
-		if procedure.foreign || procedure.size <= 0 do continue
-		name := image.object_symbol_name(program, procedure)
-		if len(name) == 0 do continue
+	for procedure, index in program.procedures {
+		symbol := procedure_symbols[index]
+		if symbol == 0 do continue
 		record_start := buffer.length
 		encoder.emit_u16(&buffer, 0) // the length of the record, written below
 		encoder.emit_u16(&buffer, CV_SYM_S_GPROC32)
@@ -300,41 +301,72 @@ coff_codeview :: proc(program: image.Image, allocator: Allocator, location: Sour
 		encoder.emit_u32(&buffer, 0) // dbg_start
 		encoder.emit_u32(&buffer, u32(procedure.size)) // dbg_end
 		encoder.emit_u32(&buffer, 0) // type_index
-		fixups[fixup_count]     = Coff_Debug_Fixup {place = int(buffer.length), kind = IMAGE_REL_AMD64_SECREL}
-		fixups[fixup_count + 1] = Coff_Debug_Fixup {place = int(buffer.length) + 4, kind = IMAGE_REL_AMD64_SECTION}
+		fixups[fixup_count]     = Coff_Debug_Fixup {place = int(buffer.length), .symbol, kind = IMAGE_REL_AMD64_SECREL}
+		fixups[fixup_count + 1] = Coff_Debug_Fixup {place = int(buffer.length) + 4, .symbol, kind = IMAGE_REL_AMD64_SECTION}
 		fixup_count += 2
-		encoder.emit_u32(&buffer, u32(procedure.place))
+		encoder.emit_u32(&buffer, 0)
 		encoder.emit_u16(&buffer, 0)
 		encoder.emit_u8(&buffer, 0) // flags
-		append_cstring(&buffer, name)
+		append_cstring(&buffer, symbols[symbol].name)
 		align4(&buffer)
 		if buffer.overflowed do return nil, nil, false
 		record_length := buffer.length - (record_start + 2)
 		put_u16(buffer.data[:buffer.length], int(record_start), int(record_length))
 		encoder.emit_u16(&buffer, 2)
-		encoder.emit_u16(&buffer, CV_SYM_S_PROC_ID_END)
+		encoder.emit_u16(&buffer, CV_SYM_S_END)
 	}
 
 	if buffer.overflowed do return nil, nil, false
 	encoder.patch_u32(&buffer, symbols_length_at, buffer.length - symbols_start)
 	align4(&buffer)
 
-	for procedure in program.procedures {
-		if procedure.foreign || procedure.size <= 0 do continue
+	// Procedures need not be in code order. Search the ordered line table by each procedure's code range.
+	line_before :: proc "contextless" (left, right: image.Line) -> bool {
+		return left.place < right.place
+	}
+
+	for procedure, index in program.procedures {
+		symbol := procedure_symbols[index]
+		if symbol == 0 do continue
+		first       := sort.lower_bound(program.lines, image.Line {place = procedure.place}, line_before)
+		count       := sort.lower_bound(program.lines[first:], image.Line {place = procedure.place + procedure.size}, line_before)
+		rows        := program.lines[first:first + count]
+		declaration := [1]image.Line {{place = procedure.place, file = procedure.file, line = procedure.line}}
+		if len(rows) == 0 do rows = declaration[:]
+
 		encoder.emit_u32(&buffer, CV_DEBUG_S_LINES)
-		encoder.emit_u32(&buffer, 32) // the header, one block of a file and one line
-		fixups[fixup_count]     = Coff_Debug_Fixup {place = int(buffer.length), kind = IMAGE_REL_AMD64_SECREL}
-		fixups[fixup_count + 1] = Coff_Debug_Fixup {place = int(buffer.length) + 4, kind = IMAGE_REL_AMD64_SECTION}
+		length_at := buffer.length
+		encoder.emit_u32(&buffer, 0)
+		lines_start        := buffer.length
+		fixups[fixup_count] = Coff_Debug_Fixup {place = int(buffer.length), .symbol, kind = IMAGE_REL_AMD64_SECREL}
+		fixups[fixup_count + 1] = Coff_Debug_Fixup {place = int(buffer.length) + 4, .symbol, kind = IMAGE_REL_AMD64_SECTION}
 		fixup_count += 2
-		encoder.emit_u32(&buffer, u32(procedure.place))
+		encoder.emit_u32(&buffer, 0)
 		encoder.emit_u16(&buffer, 0)
 		encoder.emit_u16(&buffer, 0) // flags
 		encoder.emit_u32(&buffer, u32(procedure.size))
-		encoder.emit_u32(&buffer, u32(procedure.file * 8) if procedure.file >= 0 && procedure.file < file_count else 0)
-		encoder.emit_u32(&buffer, 1) // the count of lines
-		encoder.emit_u32(&buffer, 20) // the size of the block: 12 bytes and one line of 8
-		encoder.emit_u32(&buffer, 0) // the offset in the procedure
-		encoder.emit_u32(&buffer, u32((procedure.line & 0x00FFFFFF) | CV_LINE_STATEMENT_BIT))
+
+		for block_start := 0; block_start < len(rows); {
+			file      := rows[block_start].file
+			block_end := block_start + 1
+
+			for block_end < len(rows) && rows[block_end].file == file do block_end += 1
+
+			row_count := block_end - block_start
+			encoder.emit_u32(&buffer, u32(file * 8) if file >= 0 && file < file_count else 0)
+			encoder.emit_u32(&buffer, u32(row_count))
+			encoder.emit_u32(&buffer, u32(12 + row_count * 8))
+
+			for row in rows[block_start:block_end] {
+				encoder.emit_u32(&buffer, u32(row.place - procedure.place))
+				encoder.emit_u32(&buffer, u32((row.line & 0x00FFFFFF) | CV_LINE_STATEMENT_BIT))
+			}
+
+			block_start = block_end
+		}
+
+		if buffer.overflowed do return nil, nil, false
+		encoder.patch_u32(&buffer, length_at, buffer.length - lines_start)
 	}
 
 	if buffer.overflowed do return nil, nil, false
@@ -388,10 +420,12 @@ object_file :: proc(program: image.Image, identity: Program_Identity, allocator:
 	data_is_bss := data_size > 0 && image.data_initialized_size(bytes[:data_start + program.data_size], data_start, program.rebases) == 0
 	debug_bytes: []u8
 	debug_fixups: []Coff_Debug_Fixup
+	procedure_symbols: []int
 	if has_debug {
-		debug_ok: bool
-		debug_bytes, debug_fixups, debug_ok = coff_codeview(program, allocator, location)
-		if !debug_ok do return nil
+		// Symbol 0 is `.text`. A zero entry means the procedure has no symbol.
+		symbols_error: memory.Allocator_Error
+		procedure_symbols, symbols_error = memory.make_slice(int, len(program.procedures), allocator, location)
+		if symbols_error != .None do return nil
 	}
 
 	// The relocations of each section.
@@ -527,7 +561,8 @@ object_file :: proc(program: image.Image, identity: Program_Identity, allocator:
 		if procedure.foreign || procedure_external[index] || procedure.size <= 0 do continue
 		name := image.object_symbol_name(program, procedure)
 		if len(name) == 0 || name == "(literal)" do continue
-		add(symbols, &symbol_count, name, procedure.place, text_sec_num, IMAGE_SYM_DTYPE_FUNCTION, IMAGE_SYM_CLASS_STATIC)
+		symbol := add(symbols, &symbol_count, name, procedure.place, text_sec_num, IMAGE_SYM_DTYPE_FUNCTION, IMAGE_SYM_CLASS_STATIC)
+		if has_debug do procedure_symbols[index] = symbol
 	}
 
 	tls_start_sym, tls_end_sym := -1, -1
@@ -559,7 +594,14 @@ object_file :: proc(program: image.Image, identity: Program_Identity, allocator:
 
 	for procedure, index in program.procedures {
 		if !procedure_external[index] do continue
-		add(symbols, &symbol_count, procedure.link_name, procedure.place, text_sec_num, IMAGE_SYM_DTYPE_FUNCTION, IMAGE_SYM_CLASS_EXTERNAL)
+		symbol := add(symbols, &symbol_count, procedure.link_name, procedure.place, text_sec_num, IMAGE_SYM_DTYPE_FUNCTION, IMAGE_SYM_CLASS_EXTERNAL)
+		if has_debug do procedure_symbols[index] = symbol
+	}
+
+	if has_debug {
+		debug_ok: bool
+		debug_bytes, debug_fixups, debug_ok = coff_codeview(program, procedure_symbols, symbols[:symbol_count], allocator, location)
+		if !debug_ok do return nil
 	}
 
 	foreign_or_exit :: proc(symbols: []Coff_Symbol, count: ^int, table: []image.Symbol_Slot, name: string) -> int {
@@ -661,7 +703,7 @@ object_file :: proc(program: image.Image, identity: Program_Identity, allocator:
 		cursor_debug := coff_relocations_begin(result, reloc_debug_offset, len(debug_fixups))
 
 		for fixup in debug_fixups {
-			put_coff_reloc(result, cursor_debug, fixup.place, text_sym, fixup.kind)
+			put_coff_reloc(result, cursor_debug, fixup.place, fixup.symbol, fixup.kind)
 			cursor_debug += COFF_RELOCATION_SIZE
 		}
 	}
