@@ -166,6 +166,7 @@ if shape is Circle && count > 0 { ... }
 - **The scope of a binding is its case**: its guard and its body. It does not reach the next case.
 - **A binding by name is a copy** of the part, as `switch v in u` today.
 - **`&name` is a reference into the scrutinee**, as `switch &v in u` today. The scrutinee must be addressable. A write through the reference changes the scrutinee.
+  The choice of storage applies to the whole switch. A reference in a later case needs the original storage from the first test. If a guard writes to an array and returns false, that later case sees the updated elements. With only value bindings, later cases test the original array copy.
 - **The alternatives of one case bind the same names with the same types.** `case Circle{radius = r}, Square{side = r}:` is valid when both fields have one type.
 - **A binding that the case does not use is an error**, with a help that proposes the closest constant name. Reason: a misspelled constant becomes a binding that matches anything, and the unused binding is how the author learns it.
 - **`switch v in u`** keeps its meaning with patterns: `v` has the type of the variant of the case, and the patterns of the case add their own bindings.
