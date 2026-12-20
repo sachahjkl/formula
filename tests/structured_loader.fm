@@ -134,7 +134,7 @@ test_closed_project :: proc(test: ^testing.T) {
 		{path = "math.fm", module_name = "math", first = 2, count = 1, imports = math_imports[:]},
 		{path = "numbers.fm", module_name = "numbers", first = 3, count = 1},
 	}
-	document      := structured.Document {module_name = "application", declarations = declarations[:], units = units[:]}
+	document      := structured.Document {module_name = "application", declarations = declarations[:], units = units[:], mode = .Project}
 	data, encoded := structured.encode(document, memory.arena_allocator(&arena))
 	if !testing.expect(test, encoded, "Encode the closed project") do return
 	if !testing.expect_value(test, os.write_entire_file(root, data), .None) do return
@@ -181,4 +181,124 @@ test_closed_project :: proc(test: ^testing.T) {
 	if !testing.expect_value(test, program.diagnostic_count, u32(1)) do return
 	testing.expect_value(test, program.diagnostics[0].rule_id, "E3218")
 	testing.expect_value(test, program.file_count, u32(0))
+}
+
+expect_module_call :: proc(test: ^testing.T, program: ^checker.Program, caller, target: checker.File_Id, name: string, file_private: bool) {
+	file  := &program.files[caller]
+	calls := 0
+
+	for node, index in file.ast.nodes[:file.ast.node_count] {
+		if node.kind != .Expr_Call do continue
+		calls   += 1
+		binding := file.node_symbols[index]
+		if !testing.expect(test, binding > 0 && binding < program.symbol_count, "Resolve the call to a declaration") do return
+		symbol := &program.symbols[binding]
+		testing.expect_value(test, symbol.kind, .Proc)
+		testing.expect_value(test, symbol.file_index, target)
+		testing.expect_value(test, symbol.name, name)
+		testing.expect_value(test, symbol.is_private_file, file_private)
+		testing.expect_value(test, program.files[target].node_symbols[symbol.decl_node], binding)
+	}
+
+	testing.expect_value(test, calls, 1)
+}
+
+@(test)
+test_lossless_module_files :: proc(test: ^testing.T) {
+	folder, failure := os.make_directory_temp("", "formula_structured_module_*")
+	if !testing.expect_value(test, failure, .None) do return
+	defer _ = os.remove_all(folder)
+
+	arena, reserved := os.arena_reserve(1 << 30)
+	if !testing.expect(test, reserved, "Reserve the compiler arena") do return
+	defer os.arena_release(arena)
+	allocator := memory.arena_allocator(&arena)
+	root      := path.join(folder, "module.fms")
+	sources := [3]structured.Source_Unit {
+		{path = "third.fm", source = #load("private_files/third.fm", string)},
+		{path = "first.fm", source = #load("private_files/first.fm", string)},
+		{path = "second.fm", source = #load("private_files/second.fm", string)},
+	}
+	document, imported := structured.import_module(sources[:], allocator)
+	if !testing.expect(test, imported, "Import the three files as one module") do return
+	if !testing.expect(test, document.mode == .Module && len(document.units) == 3, "Keep three units in module mode") do return
+
+	// Import order differs from load order. Rename only the first file's grow.
+	expected := [3]structured.Source_Unit {sources[1], sources[2], sources[0]}
+	harness :: "harness :: proc() -> int { return grow(10) }\n"
+	collision :: "#module collision\n"
+	Mode :: enum { Text, In_Memory, Binary }
+
+	for renamed in bool.[false, true] {
+		first_name := "grow"
+		if renamed {
+			first_name = "grow_first"
+			first     := document.units[0].first
+			edited, changed := structured.edit(document, {id = document.declarations[first].id, kind = .Rename, name = first_name}, allocator)
+			if !testing.expect(test, changed, "Rename the first file's private grow") do return
+			document = edited
+			with_declaration, declaration_error := strings.replace_all(expected[0].source, "grow ::", "grow_first ::", allocator)
+			if !testing.expect_value(test, declaration_error, .None) do return
+			with_call, call_error := strings.replace_all(with_declaration, "grow(10)", "grow_first(10)", allocator)
+			if !testing.expect_value(test, call_error, .None) do return
+			expected[0].source = with_call
+		}
+
+		for unit in expected {
+			if !testing.expect_value(test, os.write_entire_file(path.join(folder, unit.path), transmute([]u8) unit.source), .None) do return
+		}
+
+		data, encoded := structured.encode(document, allocator)
+		if !testing.expect(test, encoded, "Encode the three-file module") do return
+		if !testing.expect_value(test, os.write_entire_file(root, data), .None) do return
+
+		for mode in Mode.[.Text, .In_Memory, .Binary] {
+			mark := memory.arena_mark(&arena)
+			defer memory.arena_reset(&arena, mark)
+			program, created := checker.program_create(&arena)
+			if !testing.expect(test, created, "Create the compiler program") do return
+			defer checker.program_destroy(&program)
+			program.thread_count = 16
+			loaded: bool
+			switch mode {
+			case .Text:
+				loaded = checker.load_program(&program, folder, harness)
+			case .In_Memory:
+				// Neither structured entry point can read the host files at the logical paths.
+				for unit in expected {
+					if !testing.expect_value(test, os.write_entire_file(path.join(folder, unit.path), transmute([]u8) collision), .None) do return
+				}
+
+				loaded = checker.load_document(&program, root, document)
+			case .Binary:
+				loaded = checker.load_program(&program, root, harness)
+			}
+			if !testing.expect(test, loaded, checker.program_error_text(&program, false)) do return
+			checked := checker.check_program(&program)
+			if !testing.expect(test, checked, checker.program_error_text(&program, false)) do return
+
+			module := &program.modules[0]
+			testing.expect_value(test, module.path, checker.path_normalize(&arena, folder))
+			testing.expect_value(test, module.name, "private_files")
+			with_harness   := mode != .In_Memory
+			expected_count := u32(4) if with_harness else u32(3)
+			if !testing.expect_value(test, module.file_count, expected_count) do return
+
+			for unit, index in expected {
+				file := &program.files[module.first_file + u32(index)]
+				testing.expect_value(test, file.path, checker.path_normalize(&arena, path.join(folder, unit.path)))
+				testing.expect_value(test, file.module_index, checker.Module_Id(0))
+				testing.expect_value(test, file.ast.source, unit.source)
+			}
+
+			first := checker.File_Id(module.first_file)
+			expect_module_call(test, &program, first, first, first_name, true)
+			expect_module_call(test, &program, first + 1, first + 1, "grow", false)
+			expect_module_call(test, &program, first + 2, first + 2, "grow", true)
+			if with_harness {
+				testing.expect_value(test, program.files[module.first_file + 3].path, "<harness>")
+				expect_module_call(test, &program, first + 3, first + 1, "grow", false)
+			}
+		}
+	}
 }

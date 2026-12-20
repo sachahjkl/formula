@@ -457,4 +457,31 @@ Use explicit project conversion so a folder of unrelated snapshots cannot accide
 Reject unexpected Formula files in the closed export. Preflight every target before replacing a generated file.
 Publish a new project directory by one exclusive rename. For an existing directory, preserve other files and replace only owned outputs.
 Updates require a single exporter. Use separate output directories for concurrent agents.
+
+## Lossless module experiment
+
+The three files of `tests/private_files` are one module. The unit is a logical file, not a namespace.
+Keep its relative name, module name, declaration range and trivia before each token, including EOF.
+The scope of a file-private declaration is its unit. Search that scope before the shared module scope.
+Use one document mode throughout import, storage, checking and export. File has no explicit units.
+Module groups sibling files into one scope. Project gives each unit its own module and follows imports from main.fm.
+Reject a mode that disagrees with the unit table. Never infer scope from the number of files.
+Reject a rename if the spelling would bind any existing call to another ID. Keep declaration and occurrence IDs independent of byte offsets.
+
+Use an explicit module mode for this experiment. Sort the files by literal basename. Require the same module header and no imports.
+Accept the integer procedure grammar, file-private procedures and named integer constants.
+Preserve comments and whitespace as gaps, never as a second editable copy of the program.
+Emit minimal parentheses for binary expressions according to precedence and associativity.
+Compare the materialized bytes with the original at import. Reject unsupported spellings rather than silently normalizing them.
+Check each gap before allowing it to separate tokens. A comment cannot conceal a following token.
+Keep the ordered gaps and visibility in the snapshot digest. Keep trivia out of the resolved body digest.
+Changing a name must leave all unrelated bytes unchanged. Refuse an edit that cannot preserve its trivia.
+
+## Whole-program differential reader
+
+For arbitrary Formula syntax, keep the parser-owned graph in memory. Capture it immediately after loading the text closure.
+Preserve the file order, module graph, imports, lexical tokens and source bytes. Never copy checked symbols or IR.
+Rebuild a fresh program from the frozen syntax and check it independently. Compare the output images before publishing either one.
+The second reader accepts only the graph produced by the current process. Its compiler-private nodes are not a persistent interchange format.
+This tests the whole compiler while keeping the on-disk reader restricted to syntax it can validate independently.
 Keep editor checkpoints in the revision store so a new session can recover a selected branch.

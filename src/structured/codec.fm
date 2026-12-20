@@ -4,22 +4,30 @@
 #import "std:hash/blake3"
 #import "std:memory"
 
-// FMS version 2 uses little-endian fields and byte-counted text.
-// The trailing digest covers the complete payload, including the version and editor IDs.
+// FMS version 3 uses little-endian fields. Names have one-byte lengths.
+// Each unit ends with a 32-bit gap count and that many 32-bit length-prefixed gaps, including EOF.
+// The trailing digest covers the version, editor IDs, flags and gaps.
 @(private = "file")
-SIGNATURE :: "FMS\x02"
+SIGNATURE :: "FMS\x03"
 @(private = "file")
-HEADER_BYTES :: 4 + 1 + 2 + 1
+HEADER_BYTES :: 4 + 1 + 2 + 1 + 1
 @(private = "file")
-DECLARATION_BYTES :: 8 + 1 + 1 + 4
+DECLARATION_BYTES :: 8 + 1 + 1 + 1 + 4
 @(private = "file")
 EXPRESSION_BYTES :: 8 + 1 + 8
 @(private = "file")
-UNIT_BYTES :: 1 + 1 + 2 + 2 + 1
+UNIT_BYTES :: 1 + 1 + 2 + 2 + 1 + 4
+@(private = "file")
+GAP_LENGTH_BYTES :: 4
+@(private = "file")
+FILE_PRIVATE_FLAG :: u8(1)
+@(private = "file")
+CONSTANT_FLAG :: u8(2)
 @(private = "file")
 MAX_UNIT_BYTES :: UNIT_BYTES + MAX_UNIT_PATH + MAX_NAME + (MAX_UNITS - 1) * (1 + MAX_UNIT_PATH)
 @(private = "file")
-MAX_PAYLOAD :: HEADER_BYTES + MAX_NAME + MAX_DECLARATIONS * (DECLARATION_BYTES + 2 * MAX_NAME) + MAX_EXPRESSIONS * EXPRESSION_BYTES + MAX_UNITS * MAX_UNIT_BYTES
+MAX_PAYLOAD :: HEADER_BYTES + MAX_NAME + MAX_DECLARATIONS * (DECLARATION_BYTES + 2 * MAX_NAME) +
+MAX_EXPRESSIONS * EXPRESSION_BYTES + MAX_UNITS * MAX_UNIT_BYTES + MAX_GAPS * GAP_LENGTH_BYTES + MAX_TEXT_BYTES
 MAX_SNAPSHOT_BYTES :: MAX_PAYLOAD + blake3.DIGEST_SIZE
 
 @(private = "file")
@@ -36,8 +44,19 @@ read_text :: proc(reader: ^bytes.Byte_Reader, limit: u8 = MAX_NAME) -> (text: st
 }
 
 encode :: proc(document: Document, allocator: Allocator) -> (data: []u8, ok: bool) {
-	if !validate(document, allocator) do return nil, false
+	if !validate_snapshot(document, allocator) do return nil, false
 	return encode_validated(document, allocator)
+}
+
+@(private = "file")
+validate_snapshot :: proc(document: Document, allocator: Allocator) -> bool {
+	if allocator.procedure == nil do return false
+	if document.mode != .Module do return validate(document, allocator)
+	// Materialization also rejects gaps that cannot separate the generated tokens.
+	scratch := memory.growing_arena_make(allocator)
+	defer memory.growing_arena_destroy(&scratch)
+	_, built := materialize_units(document, memory.growing_arena_allocator(&scratch))
+	return built
 }
 
 @(private)
@@ -52,6 +71,8 @@ encode_validated :: proc(document: Document, allocator: Allocator) -> (data: []u
 		size += UNIT_BYTES + len(unit.path) + len(unit.module_name)
 
 		for path in unit.imports do size += 1 + len(path)
+
+		for gap in unit.gaps do size += GAP_LENGTH_BYTES + len(gap)
 	}
 
 	output, allocation_error := memory.make_slice_non_zeroed(u8, size + blake3.DIGEST_SIZE, allocator)
@@ -61,11 +82,14 @@ encode_validated :: proc(document: Document, allocator: Allocator) -> (data: []u
 	write_text(&writer, document.module_name)
 	bytes.write_u16_le(&writer, u16(len(document.declarations)))
 	bytes.write_u8(&writer, u8(len(document.units)))
+	bytes.write_u8(&writer, u8(document.mode))
 
 	for declaration in document.declarations {
 		bytes.write_u64_le(&writer, declaration.id)
 		write_text(&writer, declaration.name)
 		write_text(&writer, declaration.parameter)
+		flags := u8(declaration.file_private) * FILE_PRIVATE_FLAG | u8(declaration.constant) * CONSTANT_FLAG
+		bytes.write_u8(&writer, flags)
 		bytes.write_u32_le(&writer, u32(len(declaration.body)))
 
 		for expression in declaration.body {
@@ -83,6 +107,13 @@ encode_validated :: proc(document: Document, allocator: Allocator) -> (data: []u
 		bytes.write_u8(&writer, u8(len(unit.imports)))
 
 		for path in unit.imports do write_text(&writer, path)
+
+		bytes.write_u32_le(&writer, u32(len(unit.gaps)))
+
+		for gap in unit.gaps {
+			bytes.write_u32_le(&writer, u32(len(gap)))
+			bytes.write_bytes(&writer, transmute([]u8) gap)
+		}
 	}
 
 	digest := blake3.hash_bytes(output[:size])
@@ -98,20 +129,26 @@ read_declarations :: proc(reader: ^bytes.Byte_Reader, declarations: []Declaratio
 		identity_bytes, has_identity := bytes.read_bytes(reader, 8)
 		name, has_name := read_text(reader)
 		parameter, has_parameter := read_text(reader)
+		flags, has_flags         := bytes.read_u8(reader)
 		count_bytes, has_count   := bytes.read_bytes(reader, 4)
-		if !has_identity || !has_name || !has_parameter || !has_count do return false
+		if !has_identity || !has_name || !has_parameter || !has_flags || !has_count do return false
+		if flags & ~(FILE_PRIVATE_FLAG | CONSTANT_FLAG) != 0 do return false
 		identity := bytes.unchecked_get_u64_le(identity_bytes)
 		count    := bytes.unchecked_get_u32_le(count_bytes)
 		if count == 0 || count > u32(remaining) || int(count) > bytes.reader_remaining(reader) / EXPRESSION_BYTES do return false
 		remaining -= int(count)
 		body, allocation_error := memory.make_slice_non_zeroed(Expression, int(count), allocator)
 		if allocation_error != .None do return false
-		declaration = Declaration {id = identity, .name, .parameter, .body}
+		declaration = Declaration {
+			id = identity, .name, .parameter, .body,
+			file_private = flags & FILE_PRIVATE_FLAG != 0,
+			constant     = flags & CONSTANT_FLAG != 0,
+		}
 
 		for &expression in body {
 			record := bytes.read_bytes(reader, EXPRESSION_BYTES) or_return
 			tag    := record[8]
-			if tag > u8(Kind.Call) do return false
+			if tag > u8(Kind.Constant) do return false
 			expression = Expression {
 				id    = bytes.unchecked_get_u64_le(record),
 				kind  = Kind(tag),
@@ -124,7 +161,10 @@ read_declarations :: proc(reader: ^bytes.Byte_Reader, declarations: []Declaratio
 }
 
 @(private = "file")
-read_units :: proc(reader: ^bytes.Byte_Reader, units: []Unit, allocator: Allocator) -> bool {
+read_units :: proc(reader: ^bytes.Byte_Reader, units: []Unit, mode: Document_Mode, allocator: Allocator) -> bool {
+	gaps_remaining := u32(MAX_GAPS)
+	text_remaining := u32(MAX_TEXT_BYTES)
+
 	for &unit in units {
 		path         := read_text(reader, MAX_UNIT_PATH) or_return
 		module_name  := read_text(reader) or_return
@@ -132,20 +172,43 @@ read_units :: proc(reader: ^bytes.Byte_Reader, units: []Unit, allocator: Allocat
 		first        := bytes.unchecked_get_u16_le(range_bytes)
 		count        := bytes.unchecked_get_u16_le(range_bytes[2:])
 		import_count := int(bytes.read_u8(reader) or_return)
-		if import_count >= len(units) || import_count > bytes.reader_remaining(reader) do return false
+		if import_count >= len(units) || import_count > bytes.reader_remaining(reader) ||
+		(mode == .Module && import_count > 0) do return false
 		unit = {.path, .module_name, first = int(first), count = int(count)}
-		if import_count == 0 do continue
-		imports, allocation_error := memory.make_slice_non_zeroed(string, import_count, allocator)
-		if allocation_error != .None do return false
-		unit.imports = imports
 
-		for &import_path in imports do import_path = read_text(reader, MAX_UNIT_PATH) or_return
+		if import_count > 0 {
+			imports, allocation_error := memory.make_slice_non_zeroed(string, import_count, allocator)
+			if allocation_error != .None do return false
+			unit.imports = imports
+
+			for &import_path in imports do import_path = read_text(reader, MAX_UNIT_PATH) or_return
+		}
+
+		gap_count_bytes := bytes.read_bytes(reader, GAP_LENGTH_BYTES) or_return
+		gap_count       := bytes.unchecked_get_u32_le(gap_count_bytes)
+		if (gap_count > 0) != (mode == .Module) || gap_count > gaps_remaining ||
+		int(gap_count) > bytes.reader_remaining(reader) / GAP_LENGTH_BYTES do return false
+		if gap_count == 0 do continue
+		gaps_remaining         -= gap_count
+		gaps, allocation_error := memory.make_slice_non_zeroed(string, int(gap_count), allocator)
+		if allocation_error != .None do return false
+		unit.gaps = gaps
+
+		for &gap, index in gaps {
+			length_bytes := bytes.read_bytes(reader, GAP_LENGTH_BYTES) or_return
+			length       := bytes.unchecked_get_u32_le(length_bytes)
+			if length > text_remaining do return false
+			text := bytes.read_bytes(reader, int(length)) or_return
+			gap   = transmute(string) text
+			if !valid_gap(gap, index == len(gaps) - 1) do return false
+			text_remaining -= length
+		}
 	}
 
 	return bytes.reader_remaining(reader) == 0
 }
 
-// Names borrow data. Keep the input alive and unchanged while the document is in use.
+// Names and gaps borrow data. Keep the input alive and unchanged while the document is in use.
 decode :: proc(data: []u8, allocator: Allocator) -> (document: Document, ok: bool) {
 	if allocator.procedure == nil do return {}, false
 	size := len(data) - blake3.DIGEST_SIZE
@@ -158,14 +221,17 @@ decode :: proc(data: []u8, allocator: Allocator) -> (document: Document, ok: boo
 	module_name, has_module    := read_text(&reader)
 	count_bytes, has_count     := bytes.read_bytes(&reader, 2)
 	unit_count, has_unit_count := bytes.read_u8(&reader)
-	if !has_module || !has_count || !has_unit_count do return {}, false
+	tag, has_mode := bytes.read_u8(&reader)
+	if !has_module || !has_count || !has_unit_count || !has_mode || tag > u8(Document_Mode.Project) do return {}, false
+	mode  := Document_Mode(tag)
 	count := bytes.unchecked_get_u16_le(count_bytes)
 	if count == 0 || count > MAX_DECLARATIONS || unit_count > MAX_UNITS || u16(unit_count) > count do return {}, false
+	if (mode == .File) != (unit_count == 0) do return {}, false
 	minimum := int(count) * (DECLARATION_BYTES + EXPRESSION_BYTES) + int(unit_count) * UNIT_BYTES
 	if minimum > bytes.reader_remaining(&reader) do return {}, false
 	declarations, allocation_error := memory.make_slice(Declaration, int(count), allocator)
 	if allocation_error != .None do return {}, false
-	result := Document {.module_name, .declarations}
+	result := Document {.module_name, .declarations, .mode}
 
 	defer if !ok {
 		for declaration in result.declarations {
@@ -174,6 +240,7 @@ decode :: proc(data: []u8, allocator: Allocator) -> (document: Document, ok: boo
 
 		for unit in result.units {
 			if len(unit.imports) > 0 do memory.free_slice(unit.imports, allocator)
+			if len(unit.gaps) > 0 do memory.free_slice(unit.gaps, allocator)
 		}
 
 		memory.free_slice(result.declarations, allocator)
@@ -185,7 +252,7 @@ decode :: proc(data: []u8, allocator: Allocator) -> (document: Document, ok: boo
 		if unit_error != .None do return {}, false
 		result.units = units
 	}
-	if !read_declarations(&reader, declarations, allocator) || !read_units(&reader, result.units, allocator) ||
-	!validate(result, allocator) do return {}, false
+	if !read_declarations(&reader, declarations, allocator) || !read_units(&reader, result.units, mode, allocator) ||
+	!validate_snapshot(result, allocator) do return {}, false
 	return result, true
 }

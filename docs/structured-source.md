@@ -195,15 +195,49 @@ A pre-commit hook can run the export command before staging generated files. CI 
 For a partial commit, use an isolated copy of the staged snapshot tree. The command reads the working tree and never changes the Git index.
 Choose a single authoritative input for each conversion. Reimporting exported text assigns IDs again.
 
+## Preserve one module
+
+Use `--module` for up to 64 sibling files with one module name and no imports.
+Each file must contain at least one declaration. The importer sorts files by basename.
+It preserves comments, whitespace and file-private scope. It also accepts integer literal constants and references to them.
+If the materialized bytes differ from the input, the import fails. Use minimal parentheses and decimal literals.
+
+```sh
+formula source import tests/private_files --module -o build/private.fms
+formula source show build/private.fms --format json
+formula run build/private.fms first
+formula source export build/private.fms --module -o build/private-out
+formula source export build/private.fms --module -o build/private-out --check
+```
+
+In this example, `first` returns 11. Two private procedures and one shared procedure have the name `grow`.
+Use the file and ID from `show` to select one. A rename keeps all IDs and changes only the bound occurrences.
+An edit fails if a reference changes its target. In a body with several operators, an edit must preserve operator precedence.
+
+## Compare a whole program
+
+```sh
+formula source verify src/driver -o build/verified
+formula source verify src/driver --release -o build/verified-release
+```
+
+Use a new output path. `verify` loads the text once and copies the unchecked syntax graph in memory.
+It checks the original and the copy separately, with one thread for reproducible local symbol numbers.
+It compares source bytes, node bindings and executable bytes before publishing the second executable.
+The JSON report gives the file count, bound node count and BLAKE3 digest of the executable.
+
+This test accepts executable programs outside the FMS grammar. It does not save their graphs to disk.
+Compile-time code runs twice. Keep external resources and workspaces stable during verification.
+
 ## Current limits
 
-- A project holds up to 64 modules and accepts up to 16 MiB of text. Without `--project`, directory conversion handles independent files.
+- A project holds up to 64 modules and accepts up to 16 MiB of text. Without `--project` or `--module`, directory conversion handles independent files.
 - Each procedure accepts zero or one `int` parameter and returns one `int` expression.
 - Expressions support nonnegative decimal integers through `9223372036854775807`, the parameter, calls within the document, parentheses and `+`, `-`, `*`.
-- The importer rejects unsupported constructs, including comments, external imports and attributes. It normalizes spacing and parentheses.
-- A document holds up to 1,024 procedures and 65,536 expression occurrences. Expression height is at most 64. Names occupy at most 96 bytes.
+- Outside `--module`, the importer rejects comments and attributes. It normalizes spacing and parentheses. All modes reject external imports.
+- A document holds up to 1,024 declarations and 65,536 expression occurrences. Expression height is at most 64. Names occupy at most 96 bytes.
 - Build with the default cache setting or `--cache never`. Explicit cache reuse, cache verification and input capture require a text export.
-- FMS version 2 replaces the original experimental format. Export version 1 snapshots with the previous compiler before updating.
+- FMS version 3 replaces the previous experimental formats. Export older snapshots with their original compiler before updating.
   Reimporting text creates a new history. Keep the old binary and store to revisit old revisions.
 
 See [the design and remaining work](../src/md/features/structured_source.md).
