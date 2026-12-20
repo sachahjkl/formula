@@ -170,6 +170,7 @@ An unresolved scalar constant can still have a valid expression type. A variable
 
   Reading a field of a record literal, dereferencing an immediate address and calling a direct identity procedure preserve the selected value's environment. Follow only the selected expression. Use the declaration syntax of the identity procedure so the result does not depend on body checking order. Do not infer the result from all arguments or fields.
   A local record copies the environment reference at the write. Track each callback field separately. A pointer to a callback names the local storage instead: read its current value and update it on a write through a unique target. Merge possible fields and targets at branches. For a procedure that returns one parameter directly, follow the corresponding argument only.
+  A field index identifies a declaration, so two fields of the same record type share their nested field indices. Track captured callbacks by byte offset within the owning record. A subrecord copy rebases those offsets. A write replaces only the destination range. Read the source before removing any destination offsets.
 
   For a runtime `if`, each arm starts with the incoming closure bindings. After the statement, a local can refer to this frame if any arm that falls through leaves it so. A missing `else` also preserves the incoming path. A later unconditional assignment replaces this result. This check must work with warnings disabled: the optional warning analysis can stop before it visits the return.
 
