@@ -655,7 +655,14 @@ For literal `#config` defaults compare definition presence and value. For a lite
 the current closed resource table and compare the bytes. This also registers the load in the new program.
 Never keep a pointer into the old program arena. Skip speculative checks, generated files and polymorphic contexts.
 Calls, project execution, complex operands and all failures go through the ordinary checker.
-Registration, signatures, body traversal, contracts and final diagnostics still run on the current program.
+Registration, signatures, parameter allocation, contracts and final diagnostics still run on the current program.
+For a block containing only one return, certify the body after the statement check succeeds without diagnostics.
+Repeat the observations before skipping the block. Reject named results, closures, warning analysis and nested scopes.
+For an identity procedure, require the current parameter and result to have the same type. A slice or pointer
+of a primitive uses the current signature's type and local slot. No allocated type number crosses the transaction.
+For a context read, resolve the direct field again. Restore its current index, the generated context type,
+the procedure's first use location and the program's context use before computing transitive effects.
+Other generated types, calls and bodies with more statements still require a complete walk.
 The output pack contains no answers. Compare against a fresh program with reuse disabled.
 
 The return query accepts primitive expectations from bool through string. It handles integer, boolean and string literals,
@@ -695,6 +702,29 @@ Every pair matched all 90,200 references and 11,614,608 executable bytes. All te
 The timing ranges overlap. These small queries give no measured speedup. Whole procedure bodies remain the next cost to isolate.
 The ordinary test in `tests/structured_semantics.fm` changes a missing name, a definition and a same-size resource.
 It compares diagnostics for the newly failing assertion and an invalid integer definition.
+
+### Single-return procedure comparison
+
+Repeat the same five pairs with the body counter enabled. The clean child disables both levels of reuse.
+For the merge comparison, use 9f551909 as the baseline. This isolates the change from expression reuse to body reuse.
+
+| Median | Baseline | With body reuse |
+|---|---:|---:|
+| Child check | 166.90 ms | 168.01 ms |
+| Child check and index | 329.59 ms | 333.58 ms |
+| Complete merge | 6.78 s | 6.63 s |
+| Merge peak RSS | 756,384 KiB | 757,584 KiB |
+
+Each child reused four complete identity procedures and 4,907 expression checks. It rejected 218 old answers.
+The body counter includes promoted expression hits, so do not sum these counters in general.
+No context reader qualified on this graph. All five checks matched 90,200 references and 11,614,608 ELF bytes.
+All ten merges matched the reference pack and JSON. These measurements establish no speedup.
+
+The small fixture checks six blocks, including a slice identity and a direct read of `context.depth`.
+Adding `padding` before `depth` in a sibling file changes the executable. The reused reader must select the new field.
+Compare its executable with a fresh check and verify the context use and token on the procedure.
+In separate runs, replace the loaded bytes, supply a definition, then supply an invalid integer.
+An observation change must force the ordinary return check even though the procedure file has the same digest.
 
 ### Replay measurements on the compiler
 
