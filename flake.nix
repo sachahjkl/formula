@@ -113,6 +113,7 @@
         patches = [
           ./nix/modus-error-enums.patch
           ./nix/modus-explicit-discards.patch
+          ./nix/modus-git-imports.patch
         ];
       };
       FORMULA_LINUX_INTERPRETER = linuxInterpreter;

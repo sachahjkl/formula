@@ -60,7 +60,9 @@ The pinned revision predates error enums. Apply the status declarations in
 as success. The second patch records explicit discards from `migrate --rule E5087`.
 Generic bodies need explicit discards for `system.call` and two deferred calls to `memory_unmap`.
 Include the font adapter in `modus:trame_host`. Only a run with `TRAME_SOURCE` checks its six collection writes.
-Check both patches against the pinned tree. Remove them when the pin contains the edits.
+The pinned Git source reader imports the former flat module names. Apply `nix/modus-git-imports.patch`
+to select the nested paths with explicit aliases. Keep the vendor snapshot and the pin unchanged.
+Check the patches against the pinned tree. Remove each patch when the pin contains its edits.
 
 - **One checkout supplies both hashes and the reader.** `lexicon.lex` names `sachahjkl/modus`. `formulatool pin-modus <full-git-revision>` checks the revision that Nix returns before it updates `pins.lex`. It keeps the explicit fields and replaces only the commit, Nix archive hash and tree hash. It hashes the Nix store path with `std:vendor` so Formula needs no vendored copy of Modus.
 - **The reader of the pins is a copy of `tools/modustool/pins/pins_reader.nix` of modus**, in `nix/pins_reader.nix`. Nobody edits the copy by hand. A flake check refuses it when it differs byte for byte from the reader in the pinned modus tree.
