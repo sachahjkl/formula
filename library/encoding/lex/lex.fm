@@ -39,6 +39,8 @@
 
 // Index into `Document.values`; 0 is reserved as invalid.
 Value_Id :: distinct u32
+
+// Sentinel for a missing value. A failed parse has this root. Child accessors return nil for this index.
 NO_VALUE :: Value_Id(0)
 
 // Maximum nesting depth of records, lists, and calls accepted by `parse`.
@@ -56,7 +58,7 @@ Value_Kind :: enum u8 {
 	Call,
 }
 
-// 1-based source position inside a Lex document.
+// Line and byte column, both starting at one. A line feed resets the column to one.
 Place :: struct {
 	line:   int,
 	column: int,
@@ -93,6 +95,8 @@ Value :: struct {
 }
 
 // Parsed Lex document with contiguous child pools for records, lists, and calls.
+// The document borrows the source bytes and path. Keep both unchanged and retain the parser's
+// allocation arena while using the document or any slices returned by the accessors.
 Document :: struct {
 	source_path: string,
 	root:        Value_Id,
@@ -149,7 +153,7 @@ format_blake3_hash :: proc(digest: blake3.Digest, allocator: Allocator = context
 	return strings.to_string(&builder)
 }
 
-// Formats a parse `Error` as `"<path>:<line>:<column>: <message>"`.
+// Formats a parse `Error` as `"<path>:<line>:<column>: <message>"`. An empty path displays as input.lex.
 format_error :: proc(err: Error, allocator: Allocator = context.allocator) -> string {
 	builder := strings.builder_make(0, allocator)
 	if len(err.path) > 0 {
@@ -174,7 +178,7 @@ record_fields :: proc "contextless" (doc: ^Document, id: Value_Id) -> []Field {
 	return doc.fields[v.first_child:v.first_child + v.child_count]
 }
 
-// Looks up field `name` inside record value `id`.
+// Looks up field `name` inside record value `id`. A failed lookup returns a zero field with value `NO_VALUE` and false.
 record_find :: proc "contextless" (doc: ^Document, id: Value_Id, name: string) -> (field: Field, found: bool) {
 	for entry in record_fields(doc, id) {
 		if entry.name == name do return entry, true
@@ -239,11 +243,8 @@ parser_fail :: proc(p: ^Parser, place: Place, message: string) {
 @(private = "file")
 parser_fail_named :: proc(p: ^Parser, place: Place, prefix: string, subject: string, suffix: string) {
 	if p.has_error do return
-	builder := strings.builder_make(0, p.allocator)
-	_, _     = strings.builder_write_string(&builder, prefix)
-	_, _     = strings.builder_write_string(&builder, subject)
-	_, _     = strings.builder_write_string(&builder, suffix)
-	parser_fail(p, place, strings.to_string(&builder))
+	message := strings.concatenate({prefix, subject, suffix}, p.allocator) or_else "out of memory while formatting Lex parse error"
+	parser_fail(p, place, message)
 }
 
 @(private = "file")
@@ -455,30 +456,34 @@ parser_parse_string :: proc(p: ^Parser) -> (id: Value_Id, ok: bool) {
 		if ch == '\\' {
 			if !had_escape {
 				had_escape = true
-				_, _       = strings.builder_write_string(&builder, p.source[raw_start:p.pos])
+				if _, error := strings.builder_write_string(&builder, p.source[raw_start:p.pos]); error != .None {
+					parser_fail(p, place, "out of memory while decoding Lex string")
+					return NO_VALUE, false
+				}
 			}
-			esc_place := parser_place(p)
+			escape_place := parser_place(p)
 			_ = parser_advance(p)
 			if p.pos >= len(p.bytes) {
 				parser_fail(p, place, "unterminated string literal")
 				return NO_VALUE, false
 			}
-			esc := parser_advance(p)
-			switch esc {
-			case '"': _ = strings.builder_write_byte(&builder, '"')
-			case '\\': _ = strings.builder_write_byte(&builder, '\\')
-			case 'n': _ = strings.builder_write_byte(&builder, '\n')
-			case 'r': _ = strings.builder_write_byte(&builder, '\r')
-			case 't': _ = strings.builder_write_byte(&builder, '\t')
-			case '$': _ = strings.builder_write_byte(&builder, '$')
+			escape := parser_advance(p)
+			switch escape {
+			case '"', '\\', '$': ch = escape
+			case 'n': ch = '\n'
+			case 'r': ch = '\r'
+			case 't': ch = '\t'
 			case:
-				parser_fail(p, esc_place, "unsupported escape sequence in string literal")
+				parser_fail(p, escape_place, "unsupported escape sequence in string literal")
 				return NO_VALUE, false
 			}
-			continue
+		} else {
+			_ = parser_advance(p)
 		}
-		if had_escape do _ = strings.builder_write_byte(&builder, ch)
-		_ = parser_advance(p)
+		if had_escape && strings.builder_write_byte(&builder, ch) != .None {
+			parser_fail(p, place, "out of memory while decoding Lex string")
+			return NO_VALUE, false
+		}
 	}
 
 	parser_fail(p, place, "unterminated string literal")
@@ -923,12 +928,15 @@ parse_lexicon_root :: proc(p: ^Parser) -> (id: Value_Id, ok: bool) {
 	return parser_parse_record(p, 0, true)
 }
 
-// Reads a dependency's static inputs without evaluating the Lex catalog. The result is not a writable manifest.
+// Reads a dependency's static inputs without evaluating the Lex catalog.
+// With leading let bindings, the root is a record containing only the inputs field.
+// Otherwise the result follows `parse`. Never write a partial document back to the manifest.
 parse_dependency :: proc(source: string, source_path: string, allocator: Allocator = context.allocator) -> (doc: Document, err: Error, ok: bool) {
 	return parse_document(source, source_path, allocator, true)
 }
 
-// Parses a Lex data document from `source`. Returns `(doc, err, ok)`.
+// Parses one complete Lex value. On failure, returns an empty document, the first error and false.
+// Use an arena for the value pools, decoded strings and diagnostics. Reset it only after the last use.
 parse :: proc(source: string, source_path := "", allocator: Allocator = context.allocator) -> (doc: Document, err: Error, ok: bool) {
 	return parse_document(source, source_path, allocator, false)
 }
@@ -945,7 +953,7 @@ parse_document :: proc(source, source_path: string, allocator: Allocator, depend
 		column      = 1,
 	}
 	// Reserve index 0 as `NO_VALUE`.
-	if _, rok := parser_push_value(&p, Value { kind = .Invalid }); !rok {
+	if _, reserved := parser_push_value(&p, Value { kind = .Invalid, place = parser_place(&p) }); !reserved {
 		return {}, p.err, false
 	}
 	root_id: Value_Id
