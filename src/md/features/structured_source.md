@@ -604,6 +604,7 @@ Semantic zoom connects source, declarations and modules. Keep one selected decla
 Animate from the current position when input reverses direction. Keep motion and menus local to the editor.
 Use the same visible rows for the expanding preview and the editor. Open space for details and fade them in as it grows.
 Keep a gap between moving cards for their connectors. Derive geometry and opacity from zoom progress in both directions.
+Resolve hover against the destination before enabling clicks. Keep outlines separate from fills so link colors remain visible while the grid expands.
 Build both directions of the dependency index on the worker from resolved references in the current projection.
 Group by module identity, not file or display name. Include isolated nodes. A folded declaration still contributes its edges.
 Bound each frame by the viewport. Never traverse the entire project to draw or hit-test the map.
