@@ -1,22 +1,26 @@
 #module threads
 
-// Portable host OS worker threads built over `std:sys/linux` (`clone` +
-// `futex`) and `std:sys/windows` (`CreateThread` + `WaitForSingleObject`) with
-// zero POSIX or Win32 type leaks. Small thread handles and argument boxes are
-// slab-allocated via `os.heap_allocator()`, sleep uses `temporal.Duration`,
-// and worker thread names are applied to the host OS (`prctl(PR_SET_NAME)` on
-// Linux, SetThreadDescription on Windows). The files follow the target:
-// `threads_linux.fm`, `threads_windows.fm`, and safe failure stubs in
-// `other.fm` on freestanding/Modus targets.
+// Run work on separate threads and wait for the results.
+//
+// Use `thread_spawn` and `thread_join` for a caller-owned handle.
+// Use `create`, `start`, `join` and `destroy` for a heap-owned worker.
+// Linux, Windows and Modus support native workers. Bare freestanding targets reject a spawn.
 //
 // ```formula
 // #module example
 //
 // #import "std:threads"
 //
+// publish :: proc "contextless" (data: rawptr) {
+// 	(^int)(data)^ = 42
+// }
+//
 // main :: proc() -> int {
-// 	empty: threads.Thread
-// 	assert(!threads.thread_join(&empty))
+// 	result := 0
+// 	worker, started := threads.thread_spawn(publish, &result)
+// 	if !started do return 1
+// 	if !threads.thread_join(&worker) do return 2
+// 	assert(result == 42)
 // 	return 0
 // }
 // ```
@@ -31,8 +35,10 @@ Thread_Entry :: #type proc "contextless" (user_data: rawptr)
 // Entry procedure executed on a high-level heap-allocated `Thread`.
 Thread_Proc :: #type proc(thread: ^Thread)
 
-// Portable handle to a joinable host OS worker thread.
-// The zero value represents an inactive or already-joined thread.
+// A worker handle has one owner. Do not copy an active handle.
+// Pair `thread_spawn` with `thread_join`. Pair `create` with `destroy`.
+// Set data and user_index before starting a managed worker. Keep borrowed data live until completion.
+// A worker with self_cleanup releases its own handle. Never access it after starting the worker.
 Thread :: struct {
 	handle:       rawptr, // OS thread handle on Windows, pthread id, or Linux control pointer
 	backing:      []u8, // owned OS stack backing on Linux clone (nil on Windows/pthread)
@@ -175,8 +181,20 @@ with_data_runner :: proc(thread: ^Thread) {
 	}
 }
 
-// Allocates a new suspended `Thread` from `os.heap_allocator()` configured to invoke procedure.
-// Call `start` to launch the thread and `destroy` to release it.
+// Wait for a worker from `thread_spawn`. A successful join publishes the worker's writes.
+// The call consumes the handle and resets the entire value, even if the native wait or cleanup fails.
+// Return false on failure, or for nil, inactive or heap-owned handles. Use `join` for a worker from `create`.
+// If the wait fails, confirm completion separately before releasing borrowed data.
+@(contract = "blocking")
+thread_join :: proc(thread: ^Thread) -> bool {
+	if thread == nil || thread.handle == nil || thread._heap_owned do return false
+	ok     := thread_join_native(thread)
+	thread^ = {}
+	return ok
+}
+
+// Allocate an inactive worker on the OS heap. Return nil for a nil procedure or allocation failure.
+// Call `start` to launch the worker and `destroy` to release it.
 create :: proc(procedure: Thread_Proc, name: string = "", location := #caller_location) -> ^Thread {
 	if procedure == nil do return nil
 	detached_reap_sweep()
@@ -188,16 +206,20 @@ create :: proc(procedure: Thread_Proc, name: string = "", location := #caller_lo
 	return thread
 }
 
-// Starts a `Thread` previously created with `create`.
+// Start a worker from `create`. A nil or already active worker has no effect.
+// This procedure does not report a start failure. Use `create_and_start` to check for failure.
 start :: proc(thread: ^Thread) {
 	_ = start_checked(thread)
 }
 
-// Blocks until high-level `Thread` has finished executing.
+// Wait for a managed worker. Repeated calls have no effect.
+// The caller still owns the worker and its boxed arguments until `destroy`.
 join :: proc(thread: ^Thread) {
 	if thread == nil || thread._joined do return
 	if thread.handle != nil {
-		_ = thread_join(thread)
+		_ = thread_join_native(thread)
+		thread.handle  = nil
+		thread.backing = nil
 	}
 	thread._joined = true
 }
@@ -219,13 +241,15 @@ destroy :: proc(thread: ^Thread, location := #caller_location) {
 	}
 }
 
-// Reports whether high-level `Thread` has finished executing its callback.
+// Return true for nil or after the managed callback returns. A true result publishes the callback's writes.
+// This check does not join the worker or release its resources.
 is_done :: proc(thread: ^Thread) -> bool {
 	if thread == nil do return true
 	return thread.done.load(.Acquire)
 }
 
-// Creates and immediately starts a worker thread running `procedure()`.
+// Start a worker running `procedure()`. Return nil if creation or startup fails.
+// Call `destroy` after use. If self_cleanup is true, only compare the result with nil.
 create_and_start :: proc(
 	procedure: proc(),
 	init_context: Maybe(Context) = nil,
@@ -246,7 +270,7 @@ create_and_start :: proc(
 	return thread
 }
 
-// Spawns a detached, self-cleaning worker thread running `procedure()`.
+// Start a detached worker running `procedure()`. This call reports neither failure nor completion.
 run :: proc(
 	procedure: proc(),
 	init_context: Maybe(Context) = nil,
@@ -256,7 +280,8 @@ run :: proc(
 	_ = create_and_start(procedure, init_context, self_cleanup = true, name = name, location = location)
 }
 
-// Creates and immediately starts a worker thread running `procedure(data)`.
+// Start a worker running `procedure(data)`. Return nil on failure. Keep the pointed-to storage live until completion.
+// Call `destroy` after use. If self_cleanup is true, only compare the result with nil.
 create_and_start_with_data :: proc(
 	data: rawptr,
 	procedure: proc(data: rawptr),
@@ -299,7 +324,8 @@ Poly_Data2_Box :: struct ($T1: typeid, $T2: typeid) {
 	procedure: proc(first: T1, second: T2),
 }
 
-// Creates and immediately starts a worker thread running `procedure(data)` with a copied value of type T.
+// Start a worker with a copy of data. Pointers and slices still borrow their original storage.
+// Return nil on failure. Call `destroy` after use. If self_cleanup is true, only compare the result with nil.
 create_and_start_with_poly_data :: proc(
 	data: $T,
 	procedure: proc(data: T),
@@ -335,7 +361,8 @@ create_and_start_with_poly_data :: proc(
 	return thread
 }
 
-// Creates and immediately starts a worker thread running `procedure(first, second)` with copied values of types T1 and T2.
+// Start a worker with copies of both arguments. Pointers and slices still borrow their original storage.
+// Return nil on failure. Call `destroy` after use. If self_cleanup is true, only compare the result with nil.
 create_and_start_with_poly_data2 :: proc(
 	first: $T1,
 	second: $T2,
