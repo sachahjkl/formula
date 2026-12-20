@@ -89,6 +89,27 @@ Check both patches against the pinned tree. Remove them when the pin contains th
   - The step found a SIGSEGV of `--release` in `drawing` and `text_rendering`, fixed the same day ([one_ir.md](one_ir.md), "A failed lowering reads no table at NO_VALUE").
 - **Time**: 22.5 s on 16 processors, alone, and 94 s of processor. The compiles of a mode run as many at once as the machine has processors, each on one thread. Each worker takes the next module, so a long compile holds one worker only. The first form, which waited for the oldest compile, took 36 s.
 
+## Candidate checks with Modus 75bb7574e
+
+The host compiler and the compiler inside Modus can come from different revisions.
+Setting `FORMULA_BIN` alone leaves the guest compiler and standard library at the revisions in the Modus tree.
+Likewise, `TRAME_SOURCE` selects the desktop demo's collections for `formulatool modus-modules` only.
+Keep the pinned integration check and test the candidate in a separate copy.
+
+On workhorse, Formula `2fc6eb36` passed 16 freestanding packages (255 procedures, 1,001,853 assertions) and 886 host suites.
+All 200 modules built in debug and release. The `trame_demo` objects with Trame `7af07dc3` matched at one and 16 threads.
+The boot, console and desktop scenarios passed with the original vendored dependencies.
+
+For the candidate desktop run, copy Formula's `library` to `vendor/std` in the isolated Modus tree.
+Copy Trame's `src` and `vendor` to `vendor/trame` and `vendor/trame_vendor`.
+The headless desktop presented the first Trame frame and completed ten application commands.
+
+For the compiler run, also copy Formula's `src` to `vendor/formula_compiler` and rebuild `modustool`.
+Check each copied tree against the source before running `modustool machine formula`.
+The guest reached the compiler fixed point and verified the signed image with 27 modules.
+QEMU booted the 64 MiB FAT32 volume written by Modus and shut down cleanly.
+The release `formula.module` SHA-256 was `fc41218498ae7b8c051eeead3f032059bad9d9107e8088a63e12a388add10516`.
+
 ## Refused forms
 
 - **Retaining a C11 bootstrap compiler after Phase 2 cutover**: keeping `bootstrap/*.c` duplicates maintenance across two compilers and preserves a C toolchain dependency that the zero-C seed eliminates.
