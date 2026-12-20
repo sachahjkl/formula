@@ -593,6 +593,8 @@ Body_Checker :: struct {
 	// The walk of the writes of the body (src/checker/flow.fm).
 	flow: Body_Flow,
 	closure_branches: ^Closure_Branches,
+	closure_loop:     ^Closure_Loop,
+	saw_capture:      bool,
 	closure_journal:  collections.Stack(Closure_Change),
 	// The argument of `windows.available` is checked: a name of a weak import there is no use (`import_reference`).
 	in_import_available:  bool,
@@ -669,8 +671,10 @@ body_checker_init :: proc(bc: ^Body_Checker, program: ^Program, file_index: File
 	bc.check_levels.grown     = false
 	bc.check_levels.allocator = stacks
 	bc.closure_branches       = nil
-	bc.closure_journal        = {allocator = stacks}
-	bc.compound_states.count  = 0
+	bc.closure_loop    = nil
+	bc.saw_capture     = false
+	bc.closure_journal = {allocator = stacks}
+	bc.compound_states.count     = 0
 	bc.compound_states.capacity  = 0
 	bc.compound_states.grown     = false
 	bc.compound_states.allocator = stacks
@@ -1043,6 +1047,7 @@ Jump_Label_Kind :: enum u8 {
 
 // A label of a statement in a body: `break` names a loop or a switch, `continue` a loop.
 Jump_Label :: struct {
+	node: u32,
 	name: string,
 	kind: Jump_Label_Kind,
 }
@@ -2195,7 +2200,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 		kind         := Jump_Label_Kind.Other
 		if target == .Stmt_For || target == .Stmt_For_Range || target == .Stmt_For_In || target == .Stmt_For_Zip do kind = .Loop
 		else if target == .Stmt_Switch do kind = .Switch
-		pushed := collections.stack_push(&bc.labels, Jump_Label {name = label, .kind})
+		pushed := collections.stack_push(&bc.labels, Jump_Label {node = n.a, name = label, .kind})
 		if !pushed do program_error(p, bc.file_index, n.token, "the arena of the checker is exhausted", "E5004")
 		check_stmt(bc, n.a)
 		if pushed do bc.labels.count -= 1
@@ -2207,6 +2212,7 @@ check_stmt :: proc(bc: ^Body_Checker, node: u32) {
 			program_error(p, bc.file_index, n.token, "break / continue must appear inside a loop", "E5068")
 		} else {
 			jump_target_check(bc, node)
+			closure_jump(bc, node)
 		}
 	case .Stmt_Fallthrough:
 		// The walk of the writes does not follow a case that runs into the next.
@@ -3022,6 +3028,7 @@ check_statement_assignment :: proc(bc: ^Body_Checker, node: u32) {
 					if f.ast.nodes[n.a].kind == .Expr_Ident && f.node_symbols[n.a] >= LOCAL_SYMBOL_BASE {
 						alid := f.node_symbols[n.a] - LOCAL_SYMBOL_BASE
 						if alid < p.local_count {
+							if bc.closure_loop != nil do closure_loop_access(bc, alid, 0)
 							closure_write(bc, alid, expr_holds_local_closure(p, bc.file_index, n.b))
 						}
 					}
@@ -3075,6 +3082,7 @@ check_statement_assignment :: proc(bc: ^Body_Checker, node: u32) {
 
 		// Each source in a swap reads the state before any target changes.
 		for write in closure_writes.items[:closure_writes.count] {
+			if bc.closure_loop != nil do closure_loop_access(bc, write.local, 0)
 			closure_write(bc, write.local, write.holds_local_closure)
 		}
 	} else {
@@ -3178,6 +3186,8 @@ check_statement_return :: proc(bc: ^Body_Checker, node: u32) {
 				maybe_register_closure_coercion(p, pt.kind_data.procedure_returns.type_id, rt, bc.file_index, n.a, bc.module_index)
 				if expr_holds_local_closure(p, bc.file_index, n.a) {
 					program_error(p, bc.file_index, f.ast.nodes[n.a].token, "cannot return closure that captures local variables", "E5051")
+				} else if bc.closure_loop != nil && f.ast.nodes[n.a].kind == .Expr_Ident && f.node_symbols[n.a] >= LOCAL_SYMBOL_BASE {
+					closure_loop_access(bc, f.node_symbols[n.a] - LOCAL_SYMBOL_BASE, f.ast.nodes[n.a].token)
 				}
 			}
 		}
@@ -3382,7 +3392,7 @@ check_statement_for_loop :: proc(bc: ^Body_Checker, node: u32) {
 		program_error(p, bc.file_index, n.token, "for #simd refuses branches", "E5053")
 	}
 	if t.kind == .Array && t.array_length > 0 {
-		check_stmt(bc, body)
+		check_loop_part(bc, node, body, .Required, t.array_length > 1)
 	} else {
 		check_loop_part(bc, node, body, .Optional)
 	}
@@ -3446,6 +3456,7 @@ check_statement_zip_loop :: proc(bc: ^Body_Checker, node: u32) {
 	shared_key_tid  := TYPE_INVALID
 	keys_consistent := true
 	nonempty_arrays := true
+	repeats         := true
 	all_ok := true
 
 	for i in u32(0)..<iter_count {
@@ -3466,6 +3477,7 @@ check_statement_zip_loop :: proc(bc: ^Body_Checker, node: u32) {
 		}
 		elem_types[i] = ti.element_type
 		if ti.kind != .Array || ti.array_length == 0 do nonempty_arrays = false
+		if ti.kind == .Array && ti.array_length <= 1 do repeats = false
 		if ti.kind == .Slice && ti.index_enum != 0 {
 			if i == 0 do shared_key_tid = ti.index_enum
 			else if shared_key_tid != ti.index_enum do keys_consistent = false
@@ -3535,9 +3547,9 @@ check_statement_zip_loop :: proc(bc: ^Body_Checker, node: u32) {
 	bc.loop_depth       += 1
 	if bc.flow.on do flow_target_begin(bc, node, .Loop)
 	if nonempty_arrays {
-		check_stmt(bc, n.c)
+		check_loop_part(bc, node, n.c, .Required, repeats)
 	} else {
-		check_loop_part(bc, node, n.c, .Optional)
+		check_loop_part(bc, node, n.c, .Optional, repeats)
 	}
 	if bc.flow.on do flow_loop_end(bc)
 	bc.loop_depth -= 1

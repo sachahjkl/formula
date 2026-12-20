@@ -173,6 +173,8 @@ An unresolved scalar constant can still have a valid expression type. A variable
   A `switch` expression carries a local environment if any value arm carries one. Record the result before the next arm changes local bindings. Each statement case starts with the incoming bindings. An explicit `fallthrough` also supplies the previous case's bindings to the next case. Merge only exits that can reach the statement after the switch. Include the unchanged path when no case can match.
 
   A loop can leave a binding untouched. Join the incoming closure with the body's final binding when the loop can run zero times. The initializer and first condition run before this choice. A post statement cannot erase the binding seen on the first iteration. Keep this local check independent of the warning pass. It does not compute a fixed point across iterations or track arbitrary stores through pointers.
+  A jump bypasses later assignments. Keep the captures visible at a break until the target loop exits. A continue can end the last iteration of a finite loop. Only bindings in scope at the target loop's entry can survive it. Resolve labels before merging these paths.
+  A direct return before the first assignment can read the previous iteration's value. Recheck that return against captures from a continue or the end of the body. A break alone cannot start another iteration.
 
 ## Polymorphism
 
