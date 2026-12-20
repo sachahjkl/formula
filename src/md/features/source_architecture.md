@@ -115,6 +115,36 @@ In `main`, let `helper.pair_make(19, 23)` have owner ID 10, occurrence ID 41 and
 These are illustrative IDs. A real request takes its ID from `source show`. A second use has its own occurrence.
 Another module can declare `pair_make` with a different target ID.
 
+For a reproducible case, run these commands from the repository root. The example uses `jq` to read command output.
+The host compiler at `39d1cf67` emitted the values below for a portable debug capture of [main](../../../tests/compiler/multi/main.fm)
+and [helper](../../../tests/compiler/multi/helper/helper.fm) on Linux amd64. Read the new IDs from each capture.
+Keep JSON IDs as decimal strings. Do not truncate a 64-bit ID to a floating-point number.
+
+```sh
+out=$(mktemp -d)
+pin=$(./build/formula source freeze tests/compiler/multi --portable -o "$out/base.fms")
+./build/formula source show "$out/base.fms" --syntax-digest "$pin" --format json > "$out/base.json"
+base=$(jq -er .snapshot "$out/base.json")
+target=$(jq -er '.declarations[] | select(.path == "tests/compiler/multi/helper/helper.fm" and .name == "pair_make").id' "$out/base.json")
+./build/formula source callers "$out/base.fms" --syntax-digest "$pin" --id "$target" --format json
+next=$(./build/formula source edit "$out/base.fms" --syntax-digest "$pin" --base "$base" --id "$target" --set make_pair -o "$out/renamed.fms")
+./build/formula source callers "$out/renamed.fms" --syntax-digest "$next" --id "$target" --format json
+```
+
+The example takes `snapshot` for `base` and the declaration ID of `helper.pair_make` for `target`.
+The digest printed by `freeze` authenticates the input bytes. The base guards the edit. Interchanging them must fail.
+
+| Meaning | Example in the sketch | Observed in the fixture |
+|---|---:|---:|
+| Owner: declaration of `main` | 10 | 4294967322 |
+| Occurrence: token in the call | 41 | 6442450960 |
+| Target: declaration of `pair_make` | 73 | 8589934614 |
+| First argument: integer literal `19` | — | 4294967306 |
+
+After renaming, compare all three reference IDs and the spelling of the target. An address or offset alone cannot establish identity.
+Changing only `19` to `20` still type-checks, but the fixture checks for a sum of 42 and returns 1.
+The merge example in [source storage](../data/source_store.md) deliberately separates successful validation from intended behavior.
+
 1. Select declaration 73 and request `make_pair` against the expected base. Reject a stale base. Never rename by spelling alone.
 2. The CLI and editor currently converge on `commands.check_graph_edit` in `src/commands/source_graph.fm`.
    Move this coordination into the workspace. Keep one transaction implementation.

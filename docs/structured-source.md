@@ -349,8 +349,10 @@ Other exported inputs must lie inside the working directory used for capture.
 
 Both profiles share edit transactions, the revision store and three-way conflict rules.
 In a complete graph, `show` lists integer literals under `expressions` and indexed procedures, constants and types under `declarations`.
-Each entry gives its file path and current byte offset. The ID uses the file slot and syntax node index.
-Changing the length of a name or number preserves the ID.
+Each entry gives its current file path and byte offset. The ID combines the original file number and a persistent local number.
+Renaming a declaration, changing a number or moving a statement preserves the IDs of surviving elements.
+Use `std:lang/source` to interpret a full graph ID. Look up the current location in the snapshot.
+The original file number can differ from the current file after a move.
 Keep IDs as strings. A new capture starts a new history.
 
 Run this example with `jq` after the compiler example, in the same temporary directory.
