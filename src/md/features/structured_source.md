@@ -528,6 +528,10 @@ Except where specified, value must be zero and name must be empty. Use this gram
 
 ## Frozen compiler closure
 
+The v5 reader can validate the extent of each fixed-size token or node record once.
+Read explicit little-endian fields within that bound. Keep semantic range checks and reject truncated records before reading a field.
+Do not cast input bytes to compiler structs. Compare the full `source show` result and a rebuilt executable against the scalar reader.
+
 The editable grammar cannot yet express the compiler. Freeze the full unchecked loader graph as a separate FMS profile.
 Capture after loading, before checking. Check the original once to collect its actual file loads.
 Store the selected files, source spellings, token and syntax tables, module and import bindings, configuration and loaded resource bytes.
