@@ -7,7 +7,10 @@
 - Computed arrays take their length from constant bounds or a [fixed array](collection_yield.md).
   Evaluate the body once per element, in order. Runtime values do not change the result type.
 - Decomposition: `x, y, ..rest := point` evaluates its source once.
-  For fixed arrays the tail is a fixed array. Reject excess bindings.
+  Bind fixed array elements in storage order, including gaps between enumeration keys.
+  The tail is a separate zero-based fixed array. Copies of pointers and slices still share their referents.
+  An ignored binding consumes its slot. Discarding a value or the tail still evaluates the entire source. Reject excess bindings.
+  Decomposition declares new bindings. Ordinary assignment still needs one result per destination.
   Preserve the existing rules for multiple procedure results.
 - Simultaneous iteration reuses the named zip loop, including its shortest
   length rule. For implicit zip loops, `it.0` and `it.1` identify the
