@@ -377,11 +377,12 @@ Foreign, exported and generated procedures stay outside the index. Overload prob
 Unchecked branches and uses without a recorded binding stay outside the index. Check other configurations separately.
 Names that change lexer hints, including `typeid` and `context_default`, are reserved for these edits.
 
-## Edit statement subtrees
+## Edit statement and expression subtrees
 
-Capture a new graph with this compiler. The previous experimental graph format lacks statement spans and persistent token IDs.
-Use `source show --syntax-digest "$pin" --format json` with the graph path. Read `snapshot` and `statements`.
-Each statement has an ID, a path, a byte offset and its text. Pass IDs as decimal strings.
+Capture a new graph with this compiler. The operation codes changed in the experimental graph format.
+Run `formula source show root.fms --syntax-digest "$pin" --format json`.
+Read `snapshot` for the base digest, `statements` for statement IDs and `values` for expression IDs.
+Each candidate has an ID, a path, a byte offset and its text. Pass IDs as decimal strings.
 
 ```sh
 formula source edit root.fms --syntax-digest "$pin" --base "$base" \
@@ -390,19 +391,27 @@ formula source edit root.fms --syntax-digest "$pin" --base "$base" \
   --splice "$anchor=replace:$donor" -o replaced.fms
 formula source edit root.fms --syntax-digest "$pin" --base "$base" \
   --splice "$anchor=delete" -o deleted.fms
+formula source edit root.fms --syntax-digest "$pin" --base "$base" \
+  --splice "$anchor=move:$donor" -o moved.fms
+formula source edit root.fms --syntax-digest "$pin" --base "$base" \
+  --splice "$target=expression:$value" --change "$integer=13" -o mixed.fms
 ```
 
 `after` inserts a copy after the anchor. `replace` substitutes a copy for the anchor. Both keep the donor.
-`delete` removes the entire anchor line. All three commands check the result before writing a new snapshot.
-Copies get new IDs. Surviving statements, literals and reference tokens keep theirs.
+`delete` removes the entire anchor line. `move` transfers the donor after the anchor and keeps its IDs.
+`expression` replaces the target with a copy of the value. The editor adds parentheses to preserve grouping.
+Copies get new IDs. Surviving statements, literals and reference tokens keep theirs. Each transaction checks the result before publication.
 
-Choose complete single-line assignments, calls, local declarations or returns in the same braced block.
-The list shows candidates. The command rejects unsupported subtrees, ambiguous line boundaries and some comments or attributes.
-The checker resolves names in the destination scope. Review the resulting bindings before accepting the change.
+Choose complete single-line assignments, calls, local declarations or returns. Copy statements within one braced block.
+Move statements between braced blocks of the same procedure. The original indentation travels with the line.
+Copy expressions within one file. Select a value in an initializer, assignment or return, or an operand of a unary, binary or ternary expression.
+The prototype accepts ordinary value trees of up to 128 nodes on one line. It excludes internal comments and directives.
+The checker rejects a change to an indexed binding, including capture by a local name. Review uninstantiated code separately.
 
 Repeat `--splice` up to 64 times. Each ID must exist in the base snapshot. Use each anchor once.
-Keep renames and integer edits in a separate transaction. Merge two sibling statement transactions with `source merge`.
-The merge rejects different changes to one anchor, removal of a donor and mixtures of scalar and statement transactions.
+Combine `--change` with `--splice` or merge sibling transactions with `source merge`.
+The compiler applies renames and integer changes first. A copy includes changes to its donor.
+The merge rejects overlapping cuts, a deleted donor, conflicting changes to one anchor and removal of an edited integer.
 
 ## Open a compiler graph
 
@@ -416,7 +425,9 @@ formula source open driver.fms --syntax-digest "$pin" --store history -o edited.
 The editor lists indexed declarations from different files in one view. Each heading shows the file path.
 Select **Focus** to show the selected declaration and its indexed dependencies. Select another declaration to change the root.
 Select **Whole graph** to restore the full view. These controls leave the revision unchanged.
-Use the command line for statement edits.
+Select **Show expressions** or **Show statements**. Select a donor row and click **Use as donor**.
+Select the destination. For an expression, click **Copy here**. For a statement, click **Insert after**, **Replace** or **Move after**.
+To remove the selected statement, click **Delete**. Use **Undo** to restore it.
 Select a heading to rename or fold a declaration. Select a decimal integer by occurrence to change its value.
 Select a **Called by** or **Used by** row to jump to the owner of the reference.
 The editor checks each change before recording it. If a check fails, the previous revision stays selected.

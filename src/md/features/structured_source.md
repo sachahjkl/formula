@@ -616,7 +616,16 @@ the pinned parent reproduces the child bytes. Reject overlapping writes and dele
 Check the combined graph before publication. Do not execute a stored child to infer its edits.
 Derive copy IDs from the parent node count, anchor, operation and donor. Use the same parent count across a batch.
 Keep retired token IDs alongside the graph. The node table retains retired slots. A collision cancels the transaction.
-Do not infer a scalar edit from a changed tree shape. Reject mixed sibling transactions until they can share a replay order.
+Replay scalar changes on the parent before structural edits. Reject edits of deleted or replaced literals.
+Recover the scalar delta from surviving IDs. Accept a child only when replay reproduces its exact bytes.
+
+## Expressions and moves
+
+Replace a value expression by copying another expression from the same file. Copy its nodes and tokens together.
+Preserve grouping when the destination changes precedence. Reject uncertain spans and overlapping trees.
+Move a complete statement after an anchor in another block of the same procedure. Transfer all node and token identities.
+Check the bindings of surviving names and copied occurrences against their original declarations. Reject capture by a local homonym.
+Keep the editor on the same checked transaction path as the CLI. A donor selection belongs to the displayed revision.
 
 ## Rooted graph views
 

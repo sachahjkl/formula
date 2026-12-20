@@ -7,6 +7,7 @@
 #import "std:encoding/json"
 #import "std:hash/blake3"
 #import "std:memory"
+#import "std:slice"
 #import "std:strings"
 #import "std:text/strconv"
 
@@ -76,11 +77,18 @@ show_graph :: proc(graph: ^checker.Frozen_Syntax, index: ^checker.Syntax_Index, 
 		if machine do _ = json.write_array_end(&writer)
 	}
 
-	if !filtered {
-		statements, available := checker.syntax_statements(graph, allocator)
-		if !available do return source_failure(streams, action, "cannot list statements for ")
+	for group in string.["statements", "values"] {
+		if filtered do break
+		statements: []checker.Syntax_Subtree
+		available: bool
+		if group == "statements" {
+			statements, available = checker.syntax_statements(graph, allocator)
+		} else {
+			statements, available = checker.syntax_values(graph, allocator)
+		}
+		if !available do return source_failure(streams, group, "cannot list syntax subtrees: ")
 		if machine {
-			_ = json.write_key(&writer, "statements")
+			_ = json.write_key(&writer, group)
 			_ = json.write_array_begin(&writer)
 		}
 
@@ -96,7 +104,9 @@ show_graph :: proc(graph: ^checker.Frozen_Syntax, index: ^checker.Syntax_Index, 
 				inspection_json_text(&writer, "text", statement.text)
 				_ = json.write_object_end(&writer)
 			} else {
-				for part in string.[id, "  ", statement.path, ":", position, "  statement ", statement.text, "\n"] {
+				label := "  statement " if group == "statements" else "  value "
+
+				for part in string.[id, "  ", statement.path, ":", position, label, statement.text, "\n"] {
 					if _, failure := strings.builder_write_string(&output, part); failure != .None do return { exit_code = arena_failed(streams) }
 				}
 			}
@@ -104,6 +114,7 @@ show_graph :: proc(graph: ^checker.Frozen_Syntax, index: ^checker.Syntax_Index, 
 
 		if machine do _ = json.write_array_end(&writer)
 	}
+
 	if filtered {
 		if machine {
 			_ = json.write_key(&writer, "references")
@@ -159,33 +170,45 @@ source_graph :: proc(options: Source_Options, id: u64, depth: int, streams: Stre
 	}
 	if options.action != "edit" do return show_graph(&graph, &index, string(snapshot[:]), options.action, id, streams, allocator)
 	if options.base != string(snapshot[:]) do return source_failure(streams, options.input, "snapshot changed; run formula source show again: ")
-	if len(options.splice) != 0 {
-		splices, parsed := graph_splices(options.splice, arena)
-		if !parsed do return source_failure(streams, options.input, "expected ID=after:ID, ID=replace:ID or ID=delete for ", 2)
-		return splice_graph(&graph, &index, splices, options.out, streams, arena)
+	splices, parsed := graph_splices(options.splice, arena)
+	if !parsed do return source_failure(streams, options.input, "invalid --splice operation or too many edits for ", 2)
+	candidate := index.items
+	if len(splices) == 0 || len(options.change) != 0 {
+		changes, valid := source_changes(options, id, arena)
+		if !valid do return source_failure(streams, options.input, "expected ID=value for ", 2)
+		edited: bool
+		candidate, edited = structured.edit_expressions(index.items, changes, allocator)
+		if !edited do return source_failure(streams, options.input, "invalid or conflicting changes for ")
 	}
-	changes, valid := source_changes(options, id, arena)
-	if !valid do return source_failure(streams, options.input, "expected ID=value for ", 2)
-	candidate, edited := structured.edit_expressions(index.items, changes, allocator)
-	if !edited do return source_failure(streams, options.input, "invalid or conflicting changes for ")
-	return checked_graph(&graph, &index, candidate, options.out, streams, arena)
+	return checked_graph(&graph, &index, candidate, splices, options.out, streams, arena)
 }
 
 @(private = "file")
-checked_graph :: proc(graph: ^checker.Frozen_Syntax, original: ^checker.Syntax_Index, items: []structured.Expression, output: string, streams: Streams, arena: ^memory.Arena) -> Source_Result {
-	data, _, valid := check_graph_edit(graph, original, items, output, streams, arena)
+checked_graph :: proc(graph: ^checker.Frozen_Syntax, original: ^checker.Syntax_Index, items: []structured.Expression, splices: []checker.Syntax_Splice, output: string, streams: Streams, arena: ^memory.Arena) -> Source_Result {
+	data, _, valid := check_graph_edit(graph, original, items, splices, output, streams, arena)
 	if !valid do return { exit_code = 1 }
 	return publish_graph(output, data, streams)
 }
 
 // Edit the caller's graph in place. Publish it only after this check succeeds.
-check_graph_edit :: proc(graph: ^checker.Frozen_Syntax, original: ^checker.Syntax_Index, items: []structured.Expression, output: string, streams: Streams, arena: ^memory.Arena) -> (data: []u8, checked: checker.Syntax_Index, ok: bool) {
-	renamed, applied := checker.apply_syntax_items(graph, original, items, arena)
-	if !applied {
-		_ = source_failure(streams, output, "cannot update syntax for ")
-		return nil, {}, false
+check_graph_edit :: proc(graph: ^checker.Frozen_Syntax, original: ^checker.Syntax_Index, items: []structured.Expression, splices: []checker.Syntax_Splice, output: string, streams: Streams, arena: ^memory.Arena) -> (data: []u8, checked: checker.Syntax_Index, ok: bool) {
+	renamed := false
+	if len(splices) == 0 || !slice.equal(original.items, items) {
+		applied: bool
+		renamed, applied = checker.apply_syntax_items(graph, original, items, arena)
+		if !applied {
+			_ = source_failure(streams, output, "cannot update syntax for ")
+			return
+		}
 	}
-	return validate_graph_edit(graph, original, items, renamed, output, streams, arena)
+	if renamed && len(splices) != 0 {
+		intermediate := graph_index(graph, output, streams, arena) or_return
+		if !checker.syntax_bindings_preserved(original, items, &intermediate) {
+			_ = source_failure(streams, output, "rename changes resolved bindings in ")
+			return
+		}
+	}
+	return validate_graph_edit(graph, original, items, renamed, splices, output, streams, arena)
 }
 
 @(private = "file")
@@ -201,24 +224,26 @@ graph_splices :: proc(arguments: []string, arena: ^memory.Arena) -> (changes: []
 		if value == "delete" do continue
 		operation, source := strings.cut_byte(value, ':') or_return
 		donor := strconv.parse_u64(source, 10) or_return
-		if donor == 0 || (operation != "after" && operation != "replace") do return
-		changes[slot].donor  = donor
-		changes[slot].insert = operation == "after"
+		if donor == 0 do return
+		changes[slot].donor = donor
+		switch operation {
+		case "after": changes[slot].kind = .After
+		case "replace": changes[slot].kind = .Replace
+		case "move": changes[slot].kind = .Move
+		case "expression": changes[slot].kind = .Expression
+		case: return
+		}
 	}
 
 	return changes, true
 }
 
 @(private = "file")
-splice_graph :: proc(graph: ^checker.Frozen_Syntax, original: ^checker.Syntax_Index, changes: []checker.Syntax_Splice, output: string, streams: Streams, arena: ^memory.Arena) -> Source_Result {
-	if !checker.apply_syntax_splices(graph, changes, arena) do return source_failure(streams, output, "invalid, unsupported or conflicting statement edits for ")
-	data, _, valid := validate_graph_edit(graph, original, nil, false, output, streams, arena)
-	if !valid do return { exit_code = 1 }
-	return publish_graph(output, data, streams)
-}
-
-@(private = "file")
-validate_graph_edit :: proc(graph: ^checker.Frozen_Syntax, original: ^checker.Syntax_Index, items: []structured.Expression, renamed: bool, output: string, streams: Streams, arena: ^memory.Arena) -> (data: []u8, checked: checker.Syntax_Index, ok: bool) {
+validate_graph_edit :: proc(graph: ^checker.Frozen_Syntax, original: ^checker.Syntax_Index, items: []structured.Expression, renamed: bool, splices: []checker.Syntax_Splice, output: string, streams: Streams, arena: ^memory.Arena) -> (data: []u8, checked: checker.Syntax_Index, ok: bool) {
+	if len(splices) != 0 && !checker.apply_syntax_splices(graph, splices, arena) {
+		_ = source_failure(streams, output, "invalid, unsupported or conflicting subtree edits for ")
+		return
+	}
 	files, portable := checker.frozen_files(graph, arena)
 	if !portable {
 		_ = source_failure(streams, output, "cannot export all edited inputs for ")
@@ -227,7 +252,21 @@ validate_graph_edit :: proc(graph: ^checker.Frozen_Syntax, original: ^checker.Sy
 	if !validate_graph_files(files, streams) do return nil, {}, false
 	checked, ok = graph_index(graph, output, streams, arena)
 	if !ok do return nil, {}, false
-	if renamed && !checker.syntax_bindings_preserved(original, items, &checked) {
+	if len(splices) != 0 {
+		if !checker.syntax_scopes_preserved(graph, original, &checked, arena) {
+			_ = source_failure(streams, output, "subtree edit changes a resolved binding in ")
+			return nil, {}, false
+		}
+
+		for item, slot in items {
+			if item == original.items[slot] do continue
+			position, found := structured.expression_index(checked.items, item.id)
+			if !found || checked.items[position] != item {
+				_ = source_failure(streams, output, "subtree edit removes a scalar edit in ")
+				return nil, {}, false
+			}
+		}
+	} else if renamed && !checker.syntax_bindings_preserved(original, items, &checked) {
 		_ = source_failure(streams, output, "rename changes resolved bindings in ")
 		return nil, {}, false
 	}
@@ -301,13 +340,14 @@ graph_branch :: proc(folder: string, address: blake3.Digest, parent: ^checker.Fr
 	defer memory.arena_reset(arena, mark)
 	graph  := checker.read_syntax_revision(data, address, revision.parent, allocator) or_return
 	replay := parent^
+	if !checker.syntax_child_items(&graph, index, items, allocator) do return
+	if len(graph.splices) == 0 || !slice.equal(index.items, items) {
+		_ = checker.apply_syntax_items(&replay, index, items, arena) or_return
+	}
 	if len(graph.splices) != 0 {
 		if !checker.apply_syntax_splices(&replay, graph.splices, arena) do return
 		splices = storage[:len(graph.splices)]
 		_       = copy(splices, graph.splices)
-	} else {
-		if !checker.syntax_child_items(&graph, index, items, allocator) do return
-		_ = checker.apply_syntax_items(&replay, index, items, arena) or_return
 	}
 	encoded := checker.encode_frozen_syntax(&replay, arena) or_return
 	return items, splices, bytes.equal(data, encoded)
@@ -330,31 +370,27 @@ source_graph_merge :: proc(options: Source_Options, left, right: blake3.Digest, 
 	if !valid_left do return source_failure(streams, options.revision, "incompatible graph revision: ")
 	second_items, second_splices, valid_right := graph_branch(options.input, right, &graph, &original, arena)
 	if !valid_right do return source_failure(streams, options.other, "incompatible graph revision: ")
-	if len(first_splices) + len(second_splices) != 0 {
-		if len(first_splices) == 0 || len(second_splices) == 0 do return source_failure(streams, options.input, "cannot merge statement edits with scalar edits in ")
-		combined: [checker.MAX_SYNTAX_SPLICES]checker.Syntax_Splice
-		count := copy(combined[:], first_splices)
+	combined: [checker.MAX_SYNTAX_SPLICES]checker.Syntax_Splice
+	count := copy(combined[:], first_splices)
 
-		for change in second_splices {
-			duplicate := false
+	for change in second_splices {
+		duplicate := false
 
-			for previous in first_splices {
-				if previous == change do duplicate = true
-			}
-
-			if duplicate do continue
-			if count == len(combined) do return source_failure(streams, options.input, "too many statement edits in ")
-			combined[count] = change
-			count += 1
+		for previous in first_splices {
+			if previous == change do duplicate = true
 		}
 
-		return splice_graph(&graph, &original, combined[:count], options.out, streams, arena)
+		if duplicate do continue
+		if count == len(combined) do return source_failure(streams, options.input, "too many statement edits in ")
+		combined[count] = change
+		count += 1
 	}
+
 	merged, conflict, valid := structured.merge_expressions(original.items, first_items, second_items, allocator)
 	if !valid {
 		buffer: [20]u8
 		id, _ := strconv.format_u64(buffer, conflict)
 		return source_failure(streams, id, "merge conflict at ID ")
 	}
-	return checked_graph(&graph, &original, merged, options.out, streams, arena)
+	return checked_graph(&graph, &original, merged, combined[:count], options.out, streams, arena)
 }

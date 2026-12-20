@@ -1,0 +1,239 @@
+#module checker
+
+#import "std:collections"
+#import "std:lang/parser"
+#import "std:memory"
+#import "std:os"
+#import "std:sort"
+
+@(private = "file")
+SYNTAX_VALUE_LIMIT :: 128
+
+@(private = "file")
+Syntax_Value_Link :: struct {
+	slot, owner: u32,
+	edge:        u8,
+	nested, visible: bool,
+}
+
+@(private = "file")
+SYNTAX_VALUE_NEXT :: u8(1 << 4)
+
+@(private = "file")
+syntax_value_root :: proc(node: parser.Ast_Node) -> (slot: u32, edge: u8) {
+	#partial switch node.kind {
+	case .Decl_Const, .Decl_Var, .Stmt_Const_Decl, .Stmt_Assign:
+		return node.b, parser.AST_CHILD_B
+	case .Stmt_Var_Decl:
+		return node.c, parser.AST_CHILD_C
+	case .Stmt_Return:
+		return node.a, parser.AST_CHILD_A
+	}
+	return
+}
+
+@(private = "file")
+syntax_value_kind :: proc(node: parser.Ast_Node) -> bool {
+	if node.flags != 0 || node.attribute_metadata != parser.NO_NODE do return false
+	#partial switch node.kind {
+	case .Expr_Ident:
+		return node.b == 0
+	case .Expr_Int, .Expr_Float, .Expr_String, .Expr_Char, .Expr_Bool, .Expr_Nil,
+		.Expr_Unary, .Expr_Binary, .Expr_Ternary, .Expr_Call, .Expr_Selector,
+		.Expr_Index, .Expr_Slice, .Expr_Deref, .Expr_Or_Else:
+		return true
+	}
+	return false
+}
+
+@(private = "file")
+syntax_value_tree :: proc(nodes: []parser.Ast_Node, root: Syntax_Value_Link, links: []Syntax_Value_Link) -> (count: int, ok: bool) {
+	links[0] = root
+	count    = 1
+
+	for cursor := 0; cursor < count; cursor += 1 {
+		link := links[cursor]
+		if int(link.slot) >= len(nodes) do return
+		node := nodes[link.slot]
+		if !syntax_value_kind(node) do return
+		mask := parser.node_child_mask(node.kind)
+		if cursor != 0 do mask |= SYNTAX_VALUE_NEXT
+
+		for slot, index in u32.[node.a, node.b, node.c, node.d, node.next] {
+			edge := u8(1 << uint(index))
+			if slot == parser.NO_NODE || mask & edge == 0 do continue
+			if count == len(links) do return
+			// Parentheses isolate ordinary operands. Other contexts can attach syntax to the value.
+			nested      := link.visible && (node.kind == .Expr_Unary || node.kind == .Expr_Binary || node.kind == .Expr_Ternary)
+			links[count] = {.slot, owner = link.slot, .edge, nested = true, visible = nested && edge != SYNTAX_VALUE_NEXT}
+			count       += 1
+		}
+	}
+
+	return count, true
+}
+
+@(private = "file")
+syntax_value_links :: proc(file: ^Source_File, allocator: Allocator) -> (values: []Syntax_Value_Link, ok: bool) {
+	ast := &file.ast
+	if int(ast.node_count) > len(ast.nodes) do return
+	nodes := ast.nodes[:ast.node_count]
+	failure: memory.Allocator_Error
+	values, failure = memory.make_slice(Syntax_Value_Link, len(nodes), allocator)
+	if failure != .None do return
+	if ast.had_error || len(file.analysis_allows) != 0 || len(file.analysis_allow_scopes) != 0 do return values, true
+	links: [SYNTAX_VALUE_LIMIT]Syntax_Value_Link = ---
+
+	for node, index in nodes {
+		slot, edge := syntax_value_root(node)
+		owner      := u32(index)
+		steps      := 0
+
+		for slot != parser.NO_NODE {
+			if int(slot) >= len(nodes) || steps >= len(nodes) do return
+			count, valid := syntax_value_tree(nodes, {.slot, .owner, .edge, visible = true}, links)
+			if valid {
+				for link in links[:count] {
+					if !link.visible do continue
+					_ = syntax_value_range(ast, nodes[link.slot]) or_continue
+					values[link.slot] = link
+				}
+			}
+			owner  = slot
+			slot   = nodes[slot].next
+			edge   = SYNTAX_VALUE_NEXT
+			steps += 1
+		}
+	}
+
+	return values, true
+}
+
+syntax_values :: proc(graph: ^Frozen_Syntax, allocator: Allocator) -> (items: []Syntax_Subtree, ok: bool) {
+	if graph == nil do return
+	list := collections.Array(Syntax_Subtree) {.allocator}
+
+	for &file, index in graph.snapshot.graph.files {
+		if !file.source_input do continue
+		values := syntax_value_links(&file, allocator) or_return
+		defer memory.free_slice(values, allocator)
+
+		for link in values {
+			if !link.visible do continue
+			node := file.ast.nodes[link.slot]
+			item := Syntax_Subtree {id = syntax_expression_id(index, syntax_node_id(&file, link.slot)), path = file.path,
+				text = file.ast.source[node.span_start:node.span_end], offset = node.span_start}
+			if collections.array_append(&list, item) != .None do return
+		}
+	}
+
+	items = list.data[:list.count]
+	sort.heap_sort(items, proc(a, b: Syntax_Subtree) -> bool { return a.id < b.id })
+	return items, true
+}
+
+@(private = "file")
+syntax_value_node_edges :: proc(node: ^parser.Ast_Node) -> [5]^u32 {
+	return {&node.a, &node.b, &node.c, &node.d, &node.next}
+}
+
+@(private = "file")
+syntax_clone_value :: proc(file: ^Source_File, target, donor: Syntax_Value_Link, seed: u32, positions: []u32, arena: ^memory.Arena) -> (ok: bool) {
+	count    := file.ast.node_count
+	original := file.ast.nodes[:count]
+	removed: [SYNTAX_VALUE_LIMIT]Syntax_Value_Link = ---
+	copies: [SYNTAX_VALUE_LIMIT]Syntax_Value_Link  = ---
+	removed_count := syntax_value_tree(original, target, removed) or_return
+	copy_count    := syntax_value_tree(original, donor, copies) or_return
+	new_count     := int(count) + copy_count
+	if new_count >= int(SYNTAX_TOKEN_ID) do return
+	nodes := memory.arena_allocate_slice_uninitialized(arena, parser.Ast_Node, new_count) or_return
+	ids   := memory.arena_allocate_slice_uninitialized(arena, u32, new_count) or_return
+	_      = copy(nodes, original)
+	removed_slot := u32(U32_MAX)
+
+	for link in removed[:removed_count] {
+		if positions[link.slot] != 0 do return
+		positions[link.slot] = removed_slot
+		nodes[link.slot]     = {}
+	}
+
+	for link, index in copies[:copy_count] {
+		if positions[link.slot] != 0 do return
+		positions[link.slot] = count + u32(index)
+	}
+
+	for &node, index in nodes[:count] {
+		ids[index] = syntax_node_id(file, u32(index))
+		if node.kind == .Invalid do continue
+		mask := parser.node_child_mask(node.kind) | SYNTAX_VALUE_NEXT
+
+		for field, bit in syntax_value_node_edges(&node) {
+			edge := u8(1 << uint(bit))
+			if mask & edge == 0 do continue
+			if field^ >= count do return
+			if positions[field^] != removed_slot do continue
+			if field^ != target.slot || u32(index) != target.owner || edge != target.edge do return
+			field^ = count
+		}
+
+		// Pass 4 uses a contiguous range for parsed blocks. A graft must use its syntax walk.
+		if node.kind == .Stmt_Block && u32(index) < target.slot && node.b > target.slot - u32(index) do node.b = 0
+	}
+
+	for link, index in copies[:copy_count] {
+		node := &nodes[int(count) + index]
+		node^ = original[link.slot]
+		mask := parser.node_child_mask(node.kind) | SYNTAX_VALUE_NEXT
+		if index == 0 {
+			node.next = original[target.slot].next
+			mask     &= ~SYNTAX_VALUE_NEXT
+		}
+
+		for field, bit in syntax_value_node_edges(node) {
+			if mask & u8(1 << uint(bit)) == 0 || field^ == parser.NO_NODE do continue
+			field^ = positions[field^]
+		}
+
+		ids[int(count) + index] = syntax_copy_id(seed, syntax_node_id(file, link.slot))
+	}
+
+	file.ast.nodes       = nodes
+	file.ast.node_count  = u32(new_count)
+	file.syntax_node_ids = ids
+	return true
+}
+
+@(private)
+syntax_replace_value :: proc(graph: ^Frozen_Syntax, change: Syntax_Splice, original_count: u32, arena: ^memory.Arena) -> (ok: bool) {
+	if change.id == change.donor || change.id >> 32 != change.donor >> 32 do return
+	file   := syntax_input_file(graph, change.id) or_return
+	target := syntax_node_slot(file, u32(change.id & U32_MASK)) or_return
+	donor  := syntax_node_slot(file, u32(change.donor & U32_MASK)) or_return
+	count  := file.ast.node_count
+	scratch, reserved := os.arena_reserve(int(count) * (size_of(Syntax_Value_Link) + size_of(u32)))
+	if !reserved do return
+	defer os.arena_release(scratch)
+	links := syntax_value_links(file, memory.arena_allocator(&scratch)) or_return
+	if !links[target].visible || !links[donor].visible do return
+	cut  := syntax_value_range(&file.ast, file.ast.nodes[target]) or_return
+	body := syntax_value_range(&file.ast, file.ast.nodes[donor]) or_return
+	if cut.start < body.end && body.start < cut.end do return
+	source := file.ast.source
+	left   := source[cut.start - 1]
+	right  := source[cut.end] if int(cut.end) < len(source) else u8(0)
+	// A group preserves precedence and stops lexical tokens from joining at either edge.
+	body.grouped = links[target].nested || (left != ' ' && left != '\t' && left != '\n' && left != '=' && left != ':') ||
+	(right != 0 && right != ' ' && right != '\t' && right != '\n' && right != '\r' &&
+		right != ',' && right != ';' && right != ')' && right != ']' && right != '}')
+	positions := memory.arena_allocate_slice(&scratch, u32, int(count)) or_return
+	key       := hash_mix_u64(hash_mix_u64(change.id, change.donor), (u64(original_count) << 2) | 3)
+	seed      := hash_finalize_u32(key)
+	if !syntax_clone_value(file, links[target], links[donor], seed, positions, arena) do return
+	if !syntax_splice_value_tokens(graph, file, cut, body, count, seed, arena) do return
+	if body.grouped {
+		file.ast.nodes[count].span_start = cut.start
+		file.ast.nodes[count].span_end   = cut.start + body.end - body.start + 2
+	}
+	return syntax_unique_ids(graph, file, change.id >> 32, arena)
+}

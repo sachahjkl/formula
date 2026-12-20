@@ -7,11 +7,12 @@
 #import "std:sort"
 #import "std:strings"
 
-@(private = "file")
+@(private)
 Syntax_Splice_Range :: struct {
 	start, end: u32,
 	first_token, end_token: u32,
 	first_line, end_line:   int,
+	grouped: bool,
 }
 
 @(private = "file")
@@ -92,23 +93,23 @@ syntax_splice_token :: proc(cut, donor: Syntax_Splice_Range, token: u32, cloned:
 	index := token - bias
 	if cloned {
 		if index < donor.first_token || index >= donor.end_token do return
-		return cut.first_token + (index - donor.first_token) + bias, true
+		return cut.first_token + u32(donor.grouped) + (index - donor.first_token) + bias, true
 	}
 	if index < cut.first_token do return token, true
 	if index < cut.end_token do return
-	return cut.first_token + (donor.end_token - donor.first_token) + (index - cut.end_token) + bias, true
+	return cut.first_token + (donor.end_token - donor.first_token) + 2 * u32(donor.grouped) + (index - cut.end_token) + bias, true
 }
 
 @(private = "file")
 syntax_splice_offset :: proc(cut, donor: Syntax_Splice_Range, offset: u32, cloned: bool, span_end := false) -> (mapped: u32, ok: bool) {
 	if cloned {
 		if offset < donor.start || offset > donor.end do return
-		return cut.start + (offset - donor.start), true
+		return cut.start + u32(donor.grouped) + (offset - donor.start), true
 	}
 	// A span end at an insertion point belongs to the text before the insertion.
 	if offset < cut.start || (span_end && offset == cut.start) do return offset, true
 	if offset < cut.end do return
-	return cut.start + (donor.end - donor.start) + (offset - cut.end), true
+	return cut.start + (donor.end - donor.start) + 2 * u32(donor.grouped) + (offset - cut.end), true
 }
 
 @(private = "file")
@@ -153,8 +154,11 @@ syntax_splice_node_positions :: proc(node: ^parser.Ast_Node, cut, donor: Syntax_
 	if !syntax_splice_node_tokens(node, cut, donor, cloned) do return
 	if node.kind == .Declaration_Attributes do return true
 	if node.span_start == 0 && node.span_end == 0 do return true
-	node.span_start = syntax_splice_offset(cut, donor, node.span_start, cloned) or_return
-	node.span_end   = syntax_splice_offset(cut, donor, node.span_end, cloned, true) or_return
+	// A surviving ancestor can start at the first byte of a replaced expression.
+	if cloned || node.span_start != cut.start || cut.start == cut.end || cut.first_line != cut.end_line {
+		node.span_start = syntax_splice_offset(cut, donor, node.span_start, cloned) or_return
+	}
+	node.span_end = syntax_splice_offset(cut, donor, node.span_end, cloned, true) or_return
 	return node.span_start <= node.span_end
 }
 
@@ -196,7 +200,7 @@ syntax_splice_lines :: proc(lines: []u32, cut, donor: Syntax_Splice_Range, arena
 }
 
 @(private)
-syntax_splice_tokens :: proc(file: ^Source_File, start, end, donor_start, donor_end, first_clone, seed: u32, arena: ^memory.Arena) -> (ok: bool) {
+syntax_splice_tokens :: proc(file: ^Source_File, start, end, donor_start, donor_end, first_clone, seed: u32, arena: ^memory.Arena, graph: ^Frozen_Syntax = nil) -> (ok: bool) {
 	ast := &file.ast
 	if len(file.line_offsets) == 0 do file.line_offsets = lexer.build_line_offsets(ast.source, memory.arena_allocator(arena))
 	if ast.had_error || first_clone > ast.node_count || int(ast.node_count) > len(ast.nodes) || len(ast.tokens) == 0 ||
@@ -216,15 +220,90 @@ syntax_splice_tokens :: proc(file: ^Source_File, start, end, donor_start, donor_
 		return
 	}
 
-	updated_length := len(ast.source) + int(donor.end - donor.start) - int(cut.end - cut.start)
+	// A move transfers the original IDs through both cuts without retiring them.
+	if graph != nil && !syntax_record_token_splice(graph, file, cut, donor, seed, arena) do return
+	return syntax_apply_token_splice(file, cut, donor, first_clone, seed, arena)
+}
+
+@(private)
+syntax_value_range :: proc(ast: ^parser.Ast, node: parser.Ast_Node) -> (range: Syntax_Splice_Range, ok: bool) {
+	start, end := node.span_start, node.span_end
+	if start == 0 || start >= end || int(end) > len(ast.source) || node.token == 0 || int(node.token) >= len(ast.tokens) do return
+	first := sort.lower_bound(ast.tokens, lexer.Token {.start}, syntax_splice_token_less)
+	after := sort.lower_bound(ast.tokens, lexer.Token {start = end}, syntax_splice_token_less)
+	if first == 0 || first >= after || after >= len(ast.tokens) || ast.tokens[first].start != start ||
+	ast.tokens[after - 1].start + ast.tokens[after - 1].length != end ||
+	int(node.token) < first || int(node.token) >= after do return
+
+	cursor := start
+
+	for token in ast.tokens[first:after] {
+		if token.kind == .Invalid || token.kind == .Directive do return
+
+		// Comments inside an expression belong to its original site.
+		for byte in transmute([]u8) ast.source[cursor:token.start] {
+			if byte != ' ' && byte != '\t' do return
+		}
+
+		cursor = token.start + token.length
+		if strings.index_any(ast.source[token.start:cursor], "\r\n") >= 0 do return
+	}
+
+	return {.start, .end, first_token = u32(first), end_token = u32(after)}, true
+}
+
+@(private)
+syntax_splice_value_tokens :: proc(graph: ^Frozen_Syntax, file: ^Source_File, cut, donor: Syntax_Splice_Range, first_clone, seed: u32, arena: ^memory.Arena) -> (ok: bool) {
+	cut, donor := cut, donor
+	ast        := &file.ast
+	if ast.had_error || first_clone >= ast.node_count ||
+	(file.syntax_token_ids != nil && len(file.syntax_token_ids) != len(ast.tokens)) ||
+	len(file.analysis_allows) != 0 || len(file.analysis_allow_scopes) != 0 do return
+	if len(file.line_offsets) == 0 do file.line_offsets = lexer.build_line_offsets(ast.source, memory.arena_allocator(arena))
+	cut.first_line = sort.upper_bound(file.line_offsets, cut.start, syntax_splice_offset_less)
+	cut.end_line   = cut.first_line
+	if !syntax_record_token_splice(graph, file, cut, donor, seed, arena) do return
+	return syntax_apply_token_splice(file, cut, donor, first_clone, seed, arena)
+}
+
+@(private = "file")
+syntax_record_token_splice :: proc(graph: ^Frozen_Syntax, file: ^Source_File, cut, donor: Syntax_Splice_Range, seed: u32, arena: ^memory.Arena) -> (ok: bool) {
+	ast := &file.ast
+	retired_count := len(graph.retired_tokens)
+	retired       := memory.arena_allocate_slice_uninitialized(arena, u64, retired_count + int(cut.end_token - cut.first_token)) or_return
+	_       = copy(retired, graph.retired_tokens)
+	prefix := graph.copy_group & ~U32_MASK
+
+	for &id, index in retired[retired_count:] {
+		id = prefix | u64(syntax_token_id(file, cut.first_token + u32(index)))
+	}
+
+	for token, index in ast.tokens[donor.first_token:donor.end_token] {
+		if token.kind != .Identifier do continue
+		original := syntax_token_id(file, donor.first_token + u32(index))
+		tag      := prefix | u64(SYNTAX_TOKEN_ID)
+		if !syntax_note_copy(graph, tag | u64(original), tag | u64(syntax_copy_id(seed, original)), arena) do return
+	}
+
+	graph.retired_tokens = retired
+	return true
+}
+
+@(private = "file")
+syntax_apply_token_splice :: proc(file: ^Source_File, cut, donor: Syntax_Splice_Range, first_clone, seed: u32, arena: ^memory.Arena) -> (ok: bool) {
+	ast   := &file.ast
+	extra := 2 * int(donor.grouped)
+	updated_length := len(ast.source) + int(donor.end - donor.start) - int(cut.end - cut.start) + extra
 	if updated_length > MAX_FROZEN_BYTES do return
 	allocator       := memory.arena_allocator(arena)
-	source, failure := strings.concatenate([]string {ast.source[:start], ast.source[donor.start:donor.end], ast.source[end:]}, allocator)
+	opening         := "(" if donor.grouped else ""
+	closing         := ")" if donor.grouped else ""
+	source, failure := strings.concatenate([]string {ast.source[:cut.start], opening, ast.source[donor.start:donor.end], closing, ast.source[cut.end:]}, allocator)
 	if failure != .None do return
 	lines       := syntax_splice_lines(file.line_offsets, cut, donor, arena) or_return
 	chunks      := syntax_splice_prepared(file, cut, donor, allocator) or_return
 	error_token := syntax_splice_token(cut, donor, ast.error_token, false) or_return
-	token_count := len(ast.tokens) + int(donor.end_token - donor.first_token) - int(cut.end_token - cut.first_token)
+	token_count := len(ast.tokens) + int(donor.end_token - donor.first_token) - int(cut.end_token - cut.first_token) + extra
 	tokens      := memory.arena_allocate_slice_uninitialized(arena, lexer.Token, token_count) or_return
 	ids         := memory.arena_allocate_slice_uninitialized(arena, u32, token_count) or_return
 	slot        := 0
@@ -235,10 +314,22 @@ syntax_splice_tokens :: proc(file: ^Source_File, start, end, donor_start, donor_
 		slot        += 1
 	}
 
+	if donor.grouped {
+		tokens[slot] = {kind = .Left_Paren, start = cut.start, length = 1}
+		ids[slot]    = syntax_copy_id(seed, SYNTAX_TOKEN_ID)
+		slot        += 1
+	}
+
 	for token, index in ast.tokens[donor.first_token:donor.end_token] {
 		token.start  = syntax_splice_offset(cut, donor, token.start, true) or_return
 		tokens[slot] = token
 		ids[slot]    = syntax_copy_id(seed, syntax_token_id(file, donor.first_token + u32(index)))
+		slot        += 1
+	}
+
+	if donor.grouped {
+		tokens[slot] = {kind = .Right_Paren, start = cut.start + donor.end - donor.start + 1, length = 1}
+		ids[slot]    = syntax_copy_id(seed, SYNTAX_TOKEN_ID + 1)
 		slot        += 1
 	}
 
