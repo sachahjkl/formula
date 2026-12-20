@@ -119,6 +119,10 @@ result carries the new state because a multi-binding associates its first
 name with the call. A failed transition still consumes its input. A retry
 must use the returned owner, even when it has the same type and value.
 Each error path must transfer or release that owner exactly once.
+In `request, ok = validate(request, available)`, the call consumes the old
+owner before the assignment installs its replacement. A retry through
+`continue` uses that replacement. If the loop never runs, the original
+owner still needs a release or transfer.
 When the first binding is `_`, report the discarded transition result at
 the call. The placeholder cannot own a resource until the next scope exit.
 
