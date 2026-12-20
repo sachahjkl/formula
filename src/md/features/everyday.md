@@ -93,6 +93,10 @@ The parser recognizes `find`, `next`, `commit` and `with` from context.
 Reserving these words breaks existing variable names. A search borrows
 an array or slice. The checker rejects temporary arrays and slice literals.
 The caller still owns the lifetime of storage behind a returned slice.
+The search saves the initial address and length, then visits the elements
+in order. Reassigning the slice variable cannot redirect a search in progress.
+A predicate can change a later element through an alias. The search reads
+that element when it reaches it and returns its address on a match.
 
 An update group accepts scalar numbers and booleans up to eight bytes.
 All numeric slices share one element type and length. Scratch capacity is
