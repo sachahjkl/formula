@@ -379,7 +379,7 @@ Names that change lexer hints, including `typeid` and `context_default`, are res
 
 ## Edit statement and expression subtrees
 
-Capture a new graph with this compiler. The operation codes changed in the experimental graph format.
+Capture a new graph with this compiler. The experimental graph format now records transfers between files.
 Run `formula source show root.fms --syntax-digest "$pin" --format json`.
 Read `snapshot` for the base digest, `statements` for statement IDs and `values` for expression IDs.
 Each candidate has an ID, a path, a byte offset and its text. Pass IDs as decimal strings.
@@ -402,10 +402,11 @@ formula source edit root.fms --syntax-digest "$pin" --base "$base" \
 `expression` replaces the target with a copy of the value. The editor adds parentheses to preserve grouping.
 Copies get new IDs. Surviving statements, literals and reference tokens keep theirs. Each transaction checks the result before publication.
 
-Choose complete single-line assignments, calls, local declarations or returns. Copy statements within one braced block.
-Move statements between braced blocks of the same procedure. The original indentation travels with the line.
-Copy expressions within one file. Select a value in an initializer, assignment or return, or an operand of a unary, binary or ternary expression.
-The prototype accepts ordinary value trees of up to 128 nodes on one line. It excludes internal comments and directives.
+Choose assignments, calls, local declarations or returns that occupy complete lines in braced blocks.
+Copy or move them between procedures and files in the graph. The original indentation travels with the statement.
+After a move, use the original IDs for further edits. Read the current path and offset from the new snapshot.
+Copy a value from an initializer, assignment or return, or an operand of a unary, binary or ternary expression.
+Both operations accept multiple lines and complete internal comments. The destination must resolve the names without new imports.
 The checker rejects a change to an indexed binding, including capture by a local name. Review uninstantiated code separately.
 
 Repeat `--splice` up to 64 times. Each ID must exist in the base snapshot. Use each anchor once.

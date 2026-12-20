@@ -605,7 +605,7 @@ Order rows by file and source span. Match integers to the single enclosing index
 
 ## Statement subtree transactions
 
-Start with complete statement lines in braced blocks. Use a statement ID as the anchor and a same-file statement ID as the donor.
+Use complete statement lines in braced blocks. Address the anchor and donor by their public statement IDs.
 Insert a copy after the anchor, replace the anchor, or delete it. Keep the donor intact. Reject ambiguous spans and unsupported syntax.
 Clone the syntax nodes and tokens directly. Update the source mirror and positions without invoking the lexer or parser.
 Keep existing node slots and retire removed nodes. Give copies deterministic identities derived from the edit and the donor.
@@ -621,11 +621,22 @@ Recover the scalar delta from surviving IDs. Accept a child only when replay rep
 
 ## Expressions and moves
 
-Replace a value expression by copying another expression from the same file. Copy its nodes and tokens together.
+Replace a value expression by copying another expression from the graph. Copy its nodes and tokens together.
 Preserve grouping when the destination changes precedence. Reject uncertain spans and overlapping trees.
-Move a complete statement after an anchor in another block of the same procedure. Transfer all node and token identities.
+Move a complete statement after an anchor in a braced block. Transfer all node and token identities.
 Check the bindings of surviving names and copied occurrences against their original declarations. Reject capture by a local homonym.
 Keep the editor on the same checked transaction path as the CLI. A donor selection belongs to the displayed revision.
+
+## Transfers across files
+
+The high word of a public ID identifies its origin. A move can change its current file.
+Keep the physical IDs used by the local AST private. Persist the mapping from moved IDs to current locations.
+Resolve both endpoints against the parent. Publish only public IDs to clients, scalar edits and binding checks.
+Do not expose a second usable ID for a transferred object. Retire the source slots and preserve every descendant and token ID.
+Copy from the donor's original AST and token stream. A move deletes the donor in the same transaction.
+Reject a changed binding even when both declarations have the same spelling and type.
+Use captured byte spans across line boundaries. Recompute line offsets from the updated bytes. Never tokenize the exported text.
+Use work storage sized by the AST, with iterative traversal for long expressions.
 
 ## Rooted graph views
 
