@@ -208,6 +208,8 @@ On resume, the first path supplies the logical location. The store supplies the 
 The editor scans up to 4,096 directory entries within 8 MiB for branch navigation.
 If the scan fails, open a revision by address. Undo still follows its parent.
 The store publishes each complete object before its revision. Concurrent writers can record the same revision.
+If an object already exists, the store compares its bytes with the candidate.
+If the bytes differ, the write fails and leaves the existing object intact.
 Keep an independent backup against disk failure or power loss.
 
 The store deduplicates whole snapshots. A revision address covers the parent and the snapshot.
