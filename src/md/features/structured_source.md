@@ -1,5 +1,9 @@
 # Structured source and content-addressed programs
 
+For the next implementation, follow [source architecture](source_architecture.md) and [persistent storage](../data/source_store.md).
+Those decisions supersede the open choice of profiles and the initial storage granularity below.
+Keep the experiments and their counterexamples as requirements for the replacement.
+
 **Design under implementation.** Keep one Formula language with two source representations: `.fm` text and a persistent syntax graph.
 Give a person and an agent the same operations on the same checked revision.
 Let either one open a program at a declaration, change it in isolation and bring the result back to the project.

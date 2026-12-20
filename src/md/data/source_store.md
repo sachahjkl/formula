@@ -1,0 +1,227 @@
+# Canonical source and immutable storage
+
+## Contract and scope
+
+This file records the proposed replacement for the two prototype encodings. It does not describe their bytes.
+Read [source architecture](../features/source_architecture.md) for consumers, the cutover gate and the division of responsibilities.
+Preserve the observations in [structured source](../features/structured_source.md), including the Modus counterexamples.
+
+Use native Formula and the existing standard library. No SQLite, C dependency, SQL interpreter, daemon or external database.
+Take immutable content addresses from Git, path copying from persistent trees and indexed reads from binary containers.
+Do not adopt the Git wire format. `std:binary/git/pack` reads Git pack v2 with SHA-1 and Git delta rules.
+`std:archive/storage` manages writer buffers. Neither module supplies the revision store.
+
+Start with these operations. The names describe responsibilities, not a second API to implement alongside the canonical one:
+
+| Consumer | Input | Result or failure |
+|---|---|---|
+| Object writer | Object kind, schema, canonical bytes | Immutable address. Repeated writes of identical content return the same address. |
+| Object reader | Address, expected kind, size limit, allocator | Verified bytes or a bounded error. Never return unchecked bytes as an object. |
+| Snapshot reader | Trusted root, configuration, selected IDs | A pinned snapshot and the required objects. Report unavailable children explicitly. |
+| Transaction | Expected branch head, selected IDs, edits | A checked candidate, conflicts or diagnostics. No published change on failure. |
+| Publisher | Expected head and durable candidate revision | Atomically advance the named branch or retain the candidate against the old base. |
+| History reader | Revision address and store | Parents, snapshot and change description. No implicit branch switch. |
+| Exporter | Pinned snapshot, destination, optional check-only mode | A complete deterministic source tree, or a portable archive with the same object bytes. |
+
+The generic store accepts opaque kind codes and bytes. Only the source codec knows the Formula vocabulary.
+Use `std:hash/blake3`, `std:encoding/wire` for supported fixed records, `std:bytes` for bounded payloads and `std:memory` for allocation.
+Check `std:collections`, `std:sort`, `std:slice`, `std:os`, `std:path` and the existing publication primitives before adding algorithms.
+Callers supply allocators. Return owned slices or explicitly pin borrowed storage. Never retain a worker's scratch memory.
+
+## Logical records
+
+The field lists below describe required relationships, not native struct layouts. A reference names immutable content.
+A persistent ID names one element in a lineage. A physical slot indexes a temporary table. Keep the three separate.
+
+```text
+Program        { modules: ModuleRef[], resources: ResourceRef[], configuration }
+Module         { id, name, units: UnitRef[], imports: Import[] }
+SourceUnit     { id, path, declarations: DeclarationRef[], trivia: Trivia[] }
+Declaration    { id, kind, name, syntax: SyntaxTree }
+SyntaxTree     { nodes: Node[], tokens: Token[], strings: StringTable }
+Node           { id, kind, children: ChildRange, tokens: TokenRange }
+Token          { id, kind, spelling: StringId }
+Configuration  { target OS, architecture, minimum OS, modes, defines, roots, collections, package selections }
+Resource       { virtual path, observation kind, exact bytes or observed absence }
+Revision       { ordered parents, snapshot, change set }
+ChangeSet      { expected base, operations, anchors, donors, identity decisions }
+```
+
+The program root is the snapshot. Its address depends on the referenced content, including the captured configuration.
+Keep original syntax for type annotations, literals, comments, whitespace, directives, build tags, aliases and foreign declarations.
+Keep unit-level gaps, import scope, private visibility and declaration order. Record which unit owns each import.
+Use relative positions within a declaration. Recompute absolute file offsets and line starts after assembly.
+Otherwise inserting one line in the first procedure changes every later object's address.
+Keep comments between declarations in one explicit owner. Round-trip a leading license, a trailing comment and an empty unit exactly.
+
+Capture the selected input closure for one build. Keep resources binary-safe. Preserve observed configuration and negative lookups.
+`source freeze --portable` maps staged roots to virtual paths. Preserve installed `library/` and `src/` selections.
+Reject external roots outside the permitted capture. Never select files by searching the current host during replay.
+Do not promise a different target from a single captured configuration.
+
+Exclude inferred types, symbol tables, resolved bindings, semantic dependency groups, diagnostics, display rows, folding state, search indexes, IR and machine code.
+Cache them separately by the relevant inputs and tool version. Deleting the entire cache must leave every published snapshot usable.
+Revalidate semantic bindings after a change. Recursive and mutually recursive references belong to the semantic graph.
+Never hash dependencies by recursively expanding the call graph. Syntax containment and revision ancestry must be acyclic.
+
+## Element identities
+
+The current full graph uses a public `u64`. Bits 63..32 contain the one-based origin file number.
+Bit 31 marks a token. Bits 30..0 contain the persistent local number. File number zero is invalid.
+Node number zero is absent. Token number zero is valid. For origin 1, node 1 is `0x0000000100000001`.
+Token 0 in that origin is `0x0000000180000000`. Reject overflow before combining fields.
+A physical location can change after a transfer. Resolve the map in `src/checker/syntax_relocations.fm` before locating the owner or editing a token.
+Never exchange the one-based number for a zero-based array slot without checking it.
+
+- Keep declaration and descendant IDs on rename or move, even across files. The current path follows the destination.
+- Give copied nodes and tokens fresh deterministic IDs. Check for collisions and exhaustion. Reserve retired IDs so a stale request cannot select a new node.
+- In `x + x`, preserve the two occurrences even if the spelling shares bytes. Store the occurrence map with the declaration.
+- Reject ambiguous identity choices on split or combine. Record an explicit continuation when needed.
+- Treat a new text import without an identity map as a new lineage. Neither equal text nor the same file path proves identity.
+
+## Object boundaries and sharing
+
+Start at one independently addressed object per top-level declaration. Pack small nodes with the declaration.
+Store framing, shared directives and inter-declaration trivia in the unit. An individual occurrence remains selectable by ID.
+Reject one physical file per token. Do not write a second complete snapshot for each keystroke.
+
+```mermaid
+flowchart TD
+    RA["Revision A"] --> PA["Program A"]
+    RB["Revision B"] --> PB["Program B"]
+    RB -. parent .-> RA
+    PA --> MA["Module A"]
+    PB --> MB["Module B"]
+    MA --> UA["Unit A"]
+    MB --> UB["Unit B"]
+    UA --> X["main()"]
+    UA --> Y["calculate()"]
+    UA --> Z["display()"]
+    UB --> X
+    UB --> YY["calculate() after edit"]
+    UB --> Z
+```
+
+An edit inside `calculate()` writes its declaration, changed unit, module, program root, change set and revision.
+It reuses the object addresses of `main()` and `display()`. A global rename also rewrites declarations that actually use the name.
+Count changed bytes, including ancestor tables. The write cost can grow with the number of siblings in a wide unit.
+Compare whole-declaration writes with subtree sharing on large bodies and repeated copies before paying for finer objects.
+A declaration's syntactic equality does not prove its compiled result reusable. An import or a negative lookup can change its meaning.
+
+## Working directory and transport
+
+```text
+project/.formula/
+    HEAD                    selected branch
+    refs/main               branch head
+    refs/experiment         independent head
+    objects/000001.pack     immutable object records
+    objects/000001.idx      address to offset and length
+    objects/000002.pack
+    objects/000002.idx
+    transactions/           unpublished candidates and recovery state
+    cache/bindings/         disposable
+    cache/dependencies/     disposable
+    cache/compilation/      disposable
+
+compiler.fms
+    container header
+    root reference
+    object table
+    object records, including resources
+    integrity metadata
+```
+
+These are two containers for the same object encoding. The working store adds references, locks, caches and pending transactions.
+The portable file contains the full closure of its selected program. Include additional revisions only when explicitly selected.
+One program root can travel without its branch history. A revision export must include the ancestry it promises.
+Never include transient locks, caches, personal paths or a hidden dependency on the original project.
+Use the address index to read a declaration without deserializing the entire project.
+A complete build requires the entire selected closure. Browsing an incomplete store must explicitly identify missing objects.
+
+## Proposed binary envelope
+
+This is a candidate byte contract for the new format, separate from the current `FMS` profile tags.
+The following offsets are relative to one object. Keep container and pack headers separate.
+
+| Offset | Bytes | Field |
+|---:|---:|---|
+| 0 | 4 | Magic |
+| 4 | 2 | Schema version |
+| 6 | 2 | Object kind |
+| 8 | 8 | Payload byte count |
+| 16 | 32 | Content digest |
+| 48 | N | Payload |
+
+| Code | Source object |
+|---|---|
+| `0x0001` | Program |
+| `0x0002` | Module |
+| `0x0003` | Source unit |
+| `0x0004` | Declaration |
+| `0x0005` | Resource |
+| `0x0006` | Configuration |
+| `0x0007` | Revision |
+| `0x0008` | Change set |
+
+Use fixed unsigned little-endian fields and explicit lengths. Preserve UTF-8 bytes without normalization. Keep arbitrary resource bytes distinct from strings.
+Define permanent wire numbers for node kinds, token kinds and field tags. Never serialize enum ordinals, pointers, compiler slots, allocator state or native padding.
+Preserve order where observable. Sort unordered entries by canonical byte keys. Reject duplicate keys and redundant encodings.
+Physical offsets, pack names, compression, thread scheduling, machine paths and compaction order must not affect an object address.
+
+Use a distinct BLAKE3 domain for the object contract. Cover schema, kind, payload length and canonical payload.
+Exclude the digest field itself. Never use an embedded digest alone to establish trust.
+Keep the external digest of a portable file separate from the snapshot root, element IDs and revision address.
+Today `src/structured/history.fm` uses `formula structured snapshot v1` and `formula structured revision v1`.
+The latter covers exactly one parent and the snapshot. Do not reinterpret those bytes as a multiple-parent record.
+
+Before committing the new codec, fix the exact magic, domain strings, nested layouts, count limits and container table order.
+Publish byte vectors for an empty unit, non-ASCII identifier, token zero, repeated occurrence, resource with a zero byte and a two-parent revision.
+Require a second decode and re-encode to produce identical bytes. Reject unsupported schema versions explicitly.
+Preserve the current 256 MiB snapshot limit until a measured replacement defines both per-object and aggregate limits.
+Validate bounds before allocation: arithmetic overflow, overlapping ranges, truncated tables, duplicate addresses, bad kinds, cycles, missing children and excessive nesting.
+If compression is introduced, bound expanded bytes and total work. The initial format needs no deltas or mandatory compression.
+
+## Publication and recovery
+
+1. Pin branch head A and its snapshot. Read the expected base from the request. Start a private candidate.
+2. Apply edits and check the candidate. A failed check publishes nothing. Keep an invalid editor draft separately.
+3. Write new objects and index data. Verify addresses, flush file data and persist directory changes in dependency order.
+4. Write revision B with its parent and snapshot. Make it durable before updating any reference.
+5. Under a branch publication lock, reread the head. If it differs from A, keep B as a proposal. Never overwrite the winner.
+6. Replace the reference atomically on the same filesystem. Synchronize its directory before reporting durable success.
+7. Release the lock. Publish the new view. Release reader pins only when no operation can access the old mapping.
+
+Specify host guarantees in platform files. Do not claim crash durability from a rename alone.
+On unsupported filesystems, report the missing guarantee. Test failed flushes and interrupted directory updates separately.
+A reader sees one complete root throughout its query, build or debug session. Writers can share immutable objects.
+When an object already exists, verify it before reuse. A named export never overwrites an unrelated existing file.
+
+Compaction replaces physical packs and indexes without changing addresses. Publish the new generation before retiring the old one.
+Retain branch heads, explicit pins, active readers, pending transactions and recoverable drafts.
+Do not prune before defining retention. An address alone cannot recover discarded content.
+Rebuild a missing index from verified object records. Refuse an inconsistent root. Never repair it with current host files.
+
+## Divergence and qualification
+
+Today A can have sibling revisions B and C. Reapply each transaction to A. Compare all encoded bytes against the trusted children.
+For example, B renames `pair_make` and C replaces `19` with `20`. The combined call is `make_pair(20, 23)`.
+Identical changes coalesce. Two different replacements of one ID conflict. A removed donor, overlapping cuts or captured name must fail.
+A successful sibling merge currently yields a snapshot. Do not describe that result as a stored two-parent revision.
+
+The target stores ordered parents. A root has none. A normal edit has one. A merge records both heads and its resolved changes.
+Find a common ancestor, preserve first-parent order and avoid implicit choices when several best bases exist.
+Until a policy for ambiguous bases is tested, require an explicit verified base or report ambiguity.
+Check the merged program again even if both children compiled. Keep declaration identity, content address and revision address separate.
+
+| Test | Required observation |
+|---|---|
+| Interrupt each publication step and reopen | Old or new complete root. No head refers to incomplete data. |
+| Two writers start at A | One writer advances the branch. The other retains a candidate based on A. |
+| Same content from different parents | One content object, distinct revision addresses. |
+| Reader spans compaction | Its bytes remain valid until the pin is released. |
+| Corrupt payload, index, parent or external pin | Bounded refusal before publication. No unrelated host lookup. |
+| Cache removed or compiler table layout changed | Old canonical fixture reads, re-encodes and builds without a format change. |
+| Rename, copy, move, undo and divergent redo | Stable surviving IDs, fresh copies and a recoverable original branch. |
+| Large history and repeated edits | Record objects touched, total bytes, memory and latency. Compare with full snapshots and clean analysis. |
+| Relocate the standalone archive | The pinned compiler rebuilds in an empty directory and matches its packaged executable. |

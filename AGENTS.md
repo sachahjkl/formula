@@ -54,6 +54,24 @@ The tests whose result depends on the scheduler of the machine are opt-in, in `t
 - The output of the compiler is a function of its inputs, byte for byte. A change that makes the output depend on the thread count, the schedule, a memory address or the host is a fault ([src/md/infrastructure/compiler_architecture.md](src/md/infrastructure/compiler_architecture.md), "Determinism").
 - **Formula naming (no terse abbreviations):** in Formula-authored code (procedures, parameters, struct fields, locals), write complete, descriptive English words (`descriptor`, `buffer`, `timestamp`, `requested`, `remaining`, `memory`, `directory_create`, `monotonic_nanoseconds`, `process_identifier`, `timeout_milliseconds`), not cryptic abbreviations (`fd`, `buf`, `ts`, `req`, `rem`, `mem`, `dir_create`, `monotonic_ns`, `pid`, `nfds`). Exception ("when in Rome"): foreign ABI symbols keep their exact canonical ABI names inside their dedicated binding module (for example Linux syscall slot fields `lseek`, `mmap`, `ioctl`, `fcntl` and Linux constants `O_CLOEXEC`, `POLLIN` inside `std:sys/linux`).
 
+## Module layout and ownership
+
+- When sibling modules repeat a domain prefix, make that domain their parent directory. Name each child for its role.
+  Use `std:binary/git/pack` and `std:binary/git/tree`, with `#module pack` and `#module tree`.
+  Group build tools under `std:devenv/build/{profile,report,view}`. Use `std:binary/elf/wrapper` for the ELF wrapper.
+  Use `src/source/{workspace,view}` in the compiler and `std:lang/source/{codec,edit,merge,query}` in the library.
+- Keep an indivisible concept such as `command_line` together. A shared spelling alone does not establish a domain.
+  Do not split files that must share module-private state. Preserve platform suffixes and foreign names.
+- Move the module, imports, qualified uses, build inputs, tests, examples, documentation and tooling together.
+  Check for local name collisions. Use explicit import aliases where needed. Leave no forwarding module or duplicate reader.
+  Preserve historical changelog entries. Change the source of generated references and regenerate them.
+- Put reusable primitives in `library/`. Put Formula syntax in `std:lang` and reusable development tools in `std:devenv`.
+  Keep compiler policy, semantic validation and application coordination in `src/`. Require a real consumer and independent tests.
+  Do not introduce a dependency from the standard library on compiler internals. Remove existing dependencies during extraction.
+  Keep storage independent of Formula syntax. Keep the persistent model independent of storage, the checker and the UI.
+  Use caller allocators. Keep disk access and work proportional to the project size off the UI thread.
+- Follow [the source architecture](src/md/features/source_architecture.md) for boundaries, existing exceptions and acceptance tests.
+
 ## Changelog
 
 - `CHANGELOG.md` uses the format of [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) and semantic versioning.
