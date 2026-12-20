@@ -97,8 +97,11 @@ The caller still owns the lifetime of storage behind a returned slice.
 An update group accepts scalar numbers and booleans up to eight bytes.
 All numeric slices share one element type and length. Scratch capacity is
 the row count times the number of slice destinations. Check it by division
-before computing byte offsets. The group stages assignments, not arbitrary
-side effects from procedures called by their expressions.
+before computing byte offsets. Each assignment captures its destination
+and scalar operands when evaluated. Slice operands retain their address
+and length. The row loop reads their elements after operand evaluation.
+A later call can therefore change an element that the loop will read.
+Rebinding the slice variable cannot redirect a previously captured view.
 
 `with` resolves one release procedure in the owner's module. A deferred
 release reserves the owner, so a consuming call cannot also take it.
