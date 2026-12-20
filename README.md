@@ -151,8 +151,8 @@ formula build src --gui-capture overview.png
 ```
 
 The viewer starts the build immediately. Press **Ctrl+R** to repeat the same command.
-Use `std:devenv/build_view.run` to open a build from a native program.
-For a report without a window, call `std:devenv/build_report.compile`. Release the report with `build_report.destroy`.
+Use `std:devenv/build/view.run` to open a build from a native program.
+For a report without a window, call `std:devenv/build/report.compile`. Release the report with `report.destroy`.
 Both modules require the matching `formula:` sources. For expression timing, compile the viewer with `--define GUI=true`.
 
 To inspect a self-build, run this command from the repository root with the current compiler:
@@ -172,8 +172,8 @@ Use **Alt+Left** and **Alt+Right** to revisit views and procedures within the cu
 - **Trace**: Rank procedures by generation time. Zoom into worker activity. Inspect compiler phases, compile-time execution and arena use. The arena samples show usage at each measurement point. Select **Typing → Replay check** to measure exclusive worker time by expression family.
 - **Passes**: Inspect inline decisions, IR changes and register allocation for the selected procedure. A release replay shows a separate optimization run. **Code** shows assembly from the original executable. Use **Phi copies** to follow read dependencies, scratch saves and emission order on AMD64.
 
-For analysis without a window, import [`std:devenv/build_profile`](library/devenv/build_profile/).
-For example, pass `result.procedures` from `base:compiler` to `build_profile.procedure_summary` to get size counts and the largest procedures.
+For analysis without a window, import [`std:devenv/build/profile`](library/devenv/build/profile/).
+For example, pass `result.procedures` from `base:compiler` to `profile.procedure_summary` to get size counts and the largest procedures.
 The [tests](tests/build_profile_sizes.fm) show how to compare snapshots and build a treemap.
 
 The view starts in dark mode. Use the toolbar to switch themes without rebuilding.

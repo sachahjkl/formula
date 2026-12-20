@@ -1,0 +1,873 @@
+#module view
+
+build_report :: #import "../report"
+#import "std:collections"
+#import "std:devenv/build/profile"
+#import "std:format"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:temporal"
+#import "std:term/widgets"
+#import "std:ui"
+
+@(private) SIZE_HISTORY_LIMIT :: 16
+@(private) SIZE_SNAPSHOT_BYTES :: 8 * 1024 * 1024
+@(private) TREEMAP_ROOT :: 1300
+@(private) TREEMAP_PARENT :: 1301
+@(private) TREEMAP_COMPARE :: 1302
+@(private) TREEMAP_TABLE :: 1303
+@(private) TREEMAP_TILE :: 1310
+@(private) COMPARE_BASELINE :: 1380
+@(private) COMPARE_ROOT :: 1381
+@(private) COMPARE_MAP :: 1382
+@(private) COMPARE_TABLE :: 1383
+@(private) COMPARE_HISTORY :: 1385
+@(private) HISTORY_COMPARE :: 1388
+@(private) HISTORY_BUILD :: 1389
+@(private) HISTORY_TIME :: 1460
+@(private) HISTORY_BYTES :: 1480
+
+@(private = "file")
+Size_Snapshot :: struct {
+	build:      int,
+	memory:     memory.Growing_Arena,
+	procedures: []profile.Size_Procedure,
+	available:  bool,
+}
+
+@(private = "file")
+Size_Map_Page :: struct {
+	first: int,
+	tiles: []profile.Size_Tile,
+}
+
+@(private) Size_State :: struct {
+	@(private = "file") initialized, ready, has_comparison, comparison_valid: bool,
+	@(private = "file") view_memory, comparison_memory: memory.Growing_Arena,
+	@(private = "file") sorted, procedures: []profile.Size_Procedure,
+	@(private = "file") modules: []profile.Size_Module,
+	@(private = "file") module_pages: []Size_Map_Page,
+	@(private = "file") procedure_pages: [][]Size_Map_Page,
+	@(private = "file") procedure_positions: []int,
+	@(private = "file") module_index: collections.Map(string, int),
+	@(private = "file") changes: []profile.Size_Change,
+	@(private = "file") module_changes: []profile.Size_Module_Change,
+	@(private = "file") map_to_compare, compare_to_map: []int,
+	@(private = "file") module_deltas, procedure_deltas: []i64,
+	@(private = "file") change_counts: [4]int,
+	@(private = "file") net_delta, largest_module_delta: i64,
+	@(private = "file") history_storage: [SIZE_HISTORY_LIMIT]profile.Size_Sample,
+	@(private = "file") history: profile.Size_History,
+	@(private = "file") snapshots: [SIZE_HISTORY_LIMIT]Size_Snapshot,
+	@(private = "file") baseline, current_build: int,
+}
+
+@(private) sizes: Size_State
+
+@(private = "file")
+Size_Selection :: struct {
+	module, zoom, sample, compare_module: int,
+	treemap, compare: ui.Table,
+}
+
+@(private = "file")
+size_selection: Size_Selection
+
+// The UI owns selection. The worker publishes the size data with the report.
+@(private) reset_sizes :: proc() {
+	size_selection = {module = -1, sample = -1, treemap = {selected = -1}}
+	reset_comparison()
+}
+
+@(private) reset_comparison :: proc() {
+	size_selection.compare_module = -1
+	size_selection.compare        = {selected = -1}
+}
+
+@(private) destroy_sizes :: proc() {
+	memory.growing_arena_destroy(&sizes.view_memory)
+	memory.growing_arena_destroy(&sizes.comparison_memory)
+
+	for &snapshot in sizes.snapshots do memory.growing_arena_destroy(&snapshot.memory)
+
+	sizes = {}
+}
+
+@(private) prepare_sizes :: proc(report: ^build_report.Report) {
+	if !sizes.initialized {
+		sizes.view_memory       = memory.growing_arena_make(os.heap_allocator())
+		sizes.comparison_memory = memory.growing_arena_make(os.heap_allocator())
+		sizes.history     = profile.size_history_make(sizes.history_storage)
+		sizes.initialized = true
+	}
+	memory.growing_arena_clear(&sizes.view_memory)
+	clear_size_comparison()
+	sizes.ready  = false
+	sizes.sorted = nil
+	sizes.procedures, sizes.modules = nil, nil
+	sizes.module_pages, sizes.procedure_pages = nil, nil
+	if report == nil || !report.ok || !report.output.available do return
+	profile.size_history_push(&sizes.history, {report.elapsed_nanoseconds, i64(report.output.code_size)})
+	sizes.current_build += 1
+	slot := &sizes.snapshots[(sizes.current_build - 1) % SIZE_HISTORY_LIMIT]
+	memory.growing_arena_destroy(&slot.memory)
+	slot^ = {build = sizes.current_build, memory = memory.growing_arena_make(os.heap_allocator())}
+
+	allocator       := memory.growing_arena_allocator(&sizes.view_memory)
+	procedures, err := memory.make_slice(profile.Size_Procedure, len(report.procedures), allocator)
+	if err != .None do return
+	count := 0
+
+	for procedure, index in report.procedures {
+		if procedure.is_foreign || procedure.size <= 0 do continue
+		procedures[count] = {procedure.module, procedure.output_name, i64(procedure.size), index}
+		count += 1
+	}
+
+	sizes.procedures    = procedures[:count]
+	sorted, sort_error := memory.make_slice_non_zeroed(profile.Size_Procedure, count, allocator)
+	if sort_error != .None do return
+	_ = copy(sorted, sizes.procedures)
+	profile.size_sort_snapshot(sorted)
+	sizes.sorted = sorted
+	slot.procedures, slot.available = profile.size_snapshot_clone(sorted, SIZE_SNAPSHOT_BYTES, memory.growing_arena_allocator(&slot.memory))
+	if !slot.available do memory.growing_arena_destroy(&slot.memory)
+
+	module_storage, module_error := memory.make_slice(profile.Size_Module, count, allocator)
+	if module_error != .None do return
+	sizes.modules      = profile.size_group_modules(sizes.procedures, module_storage)
+	sizes.module_index = collections.map_make(string, int, len(sizes.modules), allocator)
+	positions, position_error := memory.make_slice_non_zeroed(int, len(report.procedures), allocator)
+	if position_error != .None do return
+
+	for procedure, position in sizes.procedures do positions[procedure.index] = position
+
+	sizes.procedure_positions = positions
+	total: i64
+
+	for module, index in sizes.modules {
+		if collections.map_set(&sizes.module_index, module.name, index) != .None do return
+		total += module.bytes
+	}
+
+	module_pages, pages_ok := prepare_size_pages(sizes.modules, proc(item: ^profile.Size_Module) -> i64 { return item.bytes }, total, allocator)
+	if !pages_ok do return
+	sizes.module_pages = module_pages
+	drilldowns, drilldown_error := memory.make_slice([]Size_Map_Page, len(sizes.modules), allocator)
+	if drilldown_error != .None do return
+	sizes.procedure_pages = drilldowns
+
+	for module, index in sizes.modules {
+		items     := sizes.procedures[module.first:module.end]
+		pages, ok := prepare_size_pages(items, proc(item: ^profile.Size_Procedure) -> i64 { return item.bytes }, module.bytes, allocator)
+		if !ok do return
+		drilldowns[index] = pages
+	}
+
+	sizes.ready = true
+	prepare_comparison(sizes.current_build - 1)
+}
+
+@(private = "file")
+prepare_size_pages :: proc(items: [] $Item, bytes: proc(item: ^Item) -> i64, total: i64, allocator: Allocator) -> (pages: []Size_Map_Page, ok: bool) {
+	storage := collections.array_make(Size_Map_Page, allocator = allocator)
+	first, remaining := 0, total
+	scratch: [profile.SIZE_TILE_LIMIT]profile.Size_Tile
+
+	for first < len(items) {
+		page := profile.size_treemap_total(items[first:], bytes, remaining, scratch[:])
+		if len(page) == 0 do return nil, false
+		tiles, err := memory.make_slice_non_zeroed(profile.Size_Tile, len(page), allocator)
+		if err != .None do return nil, false
+		_ = copy(tiles, page)
+		if collections.array_append(&storage, { first, tiles }) != .None do return nil, false
+		tail := page[len(page) - 1]
+		if tail.end == tail.first + 1 do break
+		first    += tail.first
+		remaining = tail.bytes
+	}
+
+	return collections.array_to_slice(&storage), true
+}
+
+@(private = "file")
+clear_size_comparison :: proc() {
+	memory.growing_arena_clear(&sizes.comparison_memory)
+	sizes.baseline = 0
+	sizes.has_comparison, sizes.comparison_valid = false, false
+	sizes.changes, sizes.module_changes         = nil, nil
+	sizes.map_to_compare, sizes.compare_to_map  = nil, nil
+	sizes.module_deltas, sizes.procedure_deltas = nil, nil
+	sizes.change_counts = {}
+	sizes.net_delta, sizes.largest_module_delta = 0, 0
+}
+
+// Baselines are build numbers. A new success compares with the preceding success.
+@(private) prepare_comparison :: proc(baseline: int) {
+	clear_size_comparison()
+	sizes.baseline = baseline
+	if !sizes.ready || baseline <= 0 || baseline >= sizes.current_build do return
+	snapshot := &sizes.snapshots[(baseline - 1) % SIZE_HISTORY_LIMIT]
+	if snapshot.build != baseline || !snapshot.available do return
+	sizes.has_comparison = true
+	cursor, valid       := profile.size_compare(snapshot.procedures, sizes.sorted)
+	if !valid do return
+
+	allocator    := memory.growing_arena_allocator(&sizes.comparison_memory)
+	rows         := collections.array_make(profile.Size_Change, allocator = allocator)
+	module_count := 0
+	last_module  := ""
+
+	for {
+		kind, before, after := collections.diff_next(&cursor)
+		if kind == .Done do break
+		row := profile.Size_Change {.kind}
+		if before != nil do row.before = before.bytes
+		if after != nil {
+			row.procedure, row.after = after^, after.bytes
+		} else {
+			row.procedure = before^
+		}
+		row.delta = row.after - row.before
+		if rows.count == 0 || last_module != row.procedure.module {
+			module_count += 1
+			last_module   = row.procedure.module
+		}
+		if collections.array_append(&rows, row) != .None do return
+		sizes.change_counts[int(kind)] += 1
+		sizes.net_delta += row.delta
+	}
+
+	module_storage, err := memory.make_slice_non_zeroed(profile.Size_Module_Change, module_count, allocator)
+	if err != .None do return
+	changes     := collections.array_to_slice(&rows)
+	modules, ok := profile.size_group_changes(changes, sizes.sorted, module_storage)
+	if !ok do return
+	if !prepare_size_links(modules, changes, allocator) do return
+	sizes.changes, sizes.module_changes = changes, modules
+	sizes.comparison_valid = true
+}
+
+@(private = "file")
+prepare_size_links :: proc(modules: []profile.Size_Module_Change, changes: []profile.Size_Change, allocator: Allocator) -> bool {
+	map_to_compare, map_error         := memory.make_slice(int, len(sizes.modules), allocator)
+	compare_to_map, compare_error     := memory.make_slice(int, len(modules), allocator)
+	module_deltas, module_error       := memory.make_slice(i64, len(sizes.modules) + 1, allocator)
+	procedure_deltas, procedure_error := memory.make_slice(i64, len(sizes.procedures) + 1, allocator)
+	if map_error != .None || compare_error != .None || module_error != .None || procedure_error != .None do return false
+
+	for row in changes {
+		if row.procedure.index < 0 do continue
+		position := sizes.procedure_positions[row.procedure.index]
+		procedure_deltas[position + 1] = row.delta
+	}
+
+	for index in 1..<len(procedure_deltas) do procedure_deltas[index] += procedure_deltas[index - 1]
+
+	for &index in map_to_compare do index = -1
+
+	for module, index in modules {
+		sizes.largest_module_delta = max(sizes.largest_module_delta, abs(module.delta))
+		target, found        := collections.map_get(&sizes.module_index, module.name)
+		compare_to_map[index] = target if found else -1
+		if found {
+			map_to_compare[target]    = index
+			module_deltas[target + 1] = module.delta
+		}
+	}
+
+	for index in 1..<len(module_deltas) do module_deltas[index] += module_deltas[index - 1]
+
+	sizes.map_to_compare, sizes.compare_to_map  = map_to_compare, compare_to_map
+	sizes.module_deltas, sizes.procedure_deltas = module_deltas, procedure_deltas
+	return true
+}
+
+@(private = "file")
+treemap_select_module :: proc(index: int) {
+	size_selection.module = index
+	treemap_select_page(0)
+}
+
+@(private = "file")
+treemap_select_page :: proc(index: int) {
+	size_selection.zoom    = index
+	size_selection.treemap = {selected = -1}
+}
+
+@(private = "file")
+compare_select_module :: proc(index: int) {
+	size_selection.compare_module = index
+	size_selection.compare        = {selected = -1}
+}
+
+@(private = "file")
+size_delta_ink :: proc(state: ^ui.Context, delta: i64) -> ui.Color {
+	if delta > 0 do return address_ink()
+	if delta < 0 do return success_ink()
+	return state.theme.muted
+}
+
+@(private = "file")
+size_map_color :: proc(index: int, delta: i64, comparing: bool) -> ui.Color {
+	if comparing {
+		if delta > 0 do return ui.rgb(0xf7deed if dashboard.light else 0x4c243a)
+		if delta < 0 do return ui.rgb(0xd8f2e7 if dashboard.light else 0x173b34)
+		return ui.rgb(0xe9eff7 if dashboard.light else 0x25354b)
+	}
+	light := u32.[0xdbeafe, 0xd8f2e7, 0xf1e4fa, 0xe9eff7, 0xf8ead7]
+	dark  := u32.[0x19394f, 0x173b34, 0x342546, 0x25354b, 0x392c22]
+	shade := index % len(light)
+	return ui.rgb(light[shade] if dashboard.light else dark[shade])
+}
+
+@(private) chart_button :: proc(state: ^ui.Context, id: int, area: ui.Rect) -> bool {
+	renderer      := state.renderer
+	state.renderer = nil
+	clicked       := ui.button(state, id, area, "")
+	state.renderer = renderer
+	return clicked
+}
+
+@(private = "file")
+size_row_activate :: proc(state: ^ui.Context, view: ui.Table_View, id: int) -> bool {
+	if view.selected < 0 || state.focus != id do return false
+	if ui.shortcut(state, .Enter) do return true
+	return state.event.kind == .Release && state.active == id && view.over && state.consumed
+}
+
+@(private) draw_treemap :: proc(state: ^ui.Context, body: ui.Rect, report: ^build_report.Report) {
+	left, top, right := body.left + 12, body.top + 8, body.right - 12
+	if !sizes.ready || len(sizes.modules) == 0 {
+		letter(state, left, top, right, "No generated procedure sizes available.", state.theme.muted)
+		return
+	}
+	module_index := size_selection.module
+	is_module    := module_index >= 0
+	comparing    := sizes.comparison_valid && sizes.has_comparison
+	title_left, title_right := left, right
+	header_bottom := top + 33
+	if comparing {
+		legend_left, legend_top := right - 245, top + 4
+		if right - left < 625 {
+			legend_left, legend_top = left, top + 29
+			header_bottom += 19
+		} else {
+			title_right = legend_left - 8
+		}
+		legend := format.to_string("vs #{}", sizes.baseline)
+		letter(state, legend_left, legend_top, legend_left + 72, legend, state.theme.muted)
+		draw_delta_legend(state, legend_left + 74, legend_top, right)
+	}
+	title := "Generated code by module"
+	pages := sizes.module_pages
+	procedure_first := 0
+	deltas := sizes.module_deltas
+	procedures: []profile.Size_Procedure
+	if is_module {
+		module         := sizes.modules[module_index]
+		procedures      = sizes.procedures[module.first:module.end]
+		procedure_first = module.first
+		pages  = sizes.procedure_pages[module_index]
+		deltas = sizes.procedure_deltas
+		title  = module.name
+	}
+	zoom := size_selection.zoom
+	if is_module || zoom > 0 {
+		if ui.button(state, TREEMAP_ROOT, { left, top, left + 106, top + 26 }, "All modules") {
+			treemap_select_module(-1)
+			return
+		}
+		title_left += 116
+	}
+	if zoom > 0 {
+		if ui.button(state, TREEMAP_PARENT, { title_left, top, title_left + 66, top + 26 }, "Parent") {
+			treemap_select_page(zoom - 1)
+			return
+		}
+		title_left += 76
+		title       = format.to_string("{} / Other {}", title, zoom)
+	}
+	if is_module && comparing && sizes.map_to_compare[module_index] >= 0 {
+		if ui.button(state, TREEMAP_COMPARE, { title_right - 93, top, title_right - 5, top + 26 }, "Compare") {
+			compare_select_module(sizes.map_to_compare[module_index])
+			select_tab(COMPARE_TAB)
+			return
+		}
+		title_right -= 101
+	}
+	letter(state, title_left, top + 4, title_right, title, state.theme.text)
+	rule(state, left, right, header_bottom)
+
+	page         := pages[zoom]
+	first        := page.first
+	count        := len(procedures) if is_module else len(sizes.modules)
+	width        := right - left
+	stacked      := width < 700
+	chart_right  := right if stacked else left + width * 61 / 100
+	chart_top    := header_bottom + (1 if stacked else 9)
+	remainder    := body.bottom - chart_top
+	footer_top   := body.bottom - 24
+	chart_height := footer_top - chart_top - 5
+	if stacked do chart_height = min((chart_right - left) / 2, min(remainder * 52 / 100, chart_height - 49))
+	if chart_height < 25 do return
+	chart := ui.Rect {left, chart_top, chart_right, chart_top + chart_height}
+	hovered, focused := -1, -1
+
+	for tile, index in page.tiles {
+		area := ui.Rect {
+			chart.left + int(tile.left * f64(chart.right - chart.left)),
+			chart.top + int(tile.top * f64(chart.bottom - chart.top)),
+			chart.left + int(tile.right * f64(chart.right - chart.left)),
+			chart.top + int(tile.bottom * f64(chart.bottom - chart.top)),
+		}
+		if area.right <= area.left || area.bottom <= area.top do continue
+		single := tile.end == tile.first + 1
+		item   := first + tile.first
+		label  := "Other"
+		if single {
+			label = report.procedures[procedures[item].index].name if is_module else sizes.modules[item].name
+		}
+		hover   := ui.hovered(state, area)
+		id      := TREEMAP_TILE + index
+		clicked := chart_button(state, id, area)
+		if hover do hovered = index
+		if state.focus == id do focused = index
+		delta := treemap_delta(deltas, procedure_first + item, procedure_first + first + tile.end)
+		fill  := size_map_color(item, delta, comparing)
+		if !single && !comparing do fill = state.theme.pressed
+		border := state.theme.accent if hover || state.focus == id else state.theme.border
+		ui.box(state, area, fill, border)
+		if state.renderer != nil do draw_size_tile_label(state, area, label, tile.bytes)
+		if clicked {
+			if !single {
+				treemap_select_page(zoom + 1)
+				state.focus = TREEMAP_TABLE
+				return
+			} else if is_module {
+				open_procedure(procedures[item].index)
+				return
+			} else {
+				treemap_select_module(item)
+				state.focus = TREEMAP_ROOT
+				return
+			}
+		}
+	}
+
+	table := ui.Rect { left, chart.bottom + 3, right, footer_top - 3 } if stacked else
+	ui.Rect {chart_right + 12, chart_top, right, footer_top - 3}
+	draw_treemap_rows(state, table, report, procedures, is_module, first, count)
+
+	rule(state, left, right, footer_top)
+	tile_index := hovered if hovered >= 0 else focused
+	selection  := first + size_selection.treemap.selected
+	if size_selection.treemap.selected < 0 do selection = -1
+	label, bytes := "", i64(0)
+	delta: i64
+	if tile_index >= 0 {
+		tile := page.tiles[tile_index]
+		bytes = tile.bytes
+		delta = treemap_delta(deltas, procedure_first + first + tile.first, procedure_first + first + tile.end)
+		if tile.end > tile.first + 1 {
+			selection = -1
+			label     = format.to_string("Other · {} {}", tile.end - tile.first, "procedures" if is_module else "modules")
+		} else {
+			selection = first + tile.first
+		}
+	}
+	if selection >= 0 {
+		delta = treemap_delta(deltas, procedure_first + selection, procedure_first + selection + 1)
+		if is_module && selection < len(procedures) {
+			item        := procedures[selection]
+			label, bytes = item.identity, item.bytes
+		} else if !is_module && selection < len(sizes.modules) {
+			module      := sizes.modules[selection]
+			label, bytes = module.name, module.bytes
+		}
+	}
+	if label == "" {
+		prompt := "Select a procedure to open its code." if is_module else "Select a module to see its procedures."
+		letter(state, left, footer_top + 3, right, prompt, state.theme.muted)
+	} else {
+		buffer, delta_buffer: [32]u8
+		value       := format.to_string("{} bytes", widgets.format_count(buffer, bytes))
+		value_left  := right - ui.text_width(value, &ui.mono)
+		label_right := value_left - 10
+		if comparing {
+			change      := format.to_string("Change: {}", size_delta_label(delta_buffer, delta))
+			change_left := label_right - ui.text_width(change, &ui.mono)
+			letter(state, change_left, footer_top + 3, label_right, change, size_delta_ink(state, delta), &ui.mono)
+			label_right = change_left - 10
+		}
+		letter(state, left, footer_top + 3, label_right, label, state.theme.text)
+		letter(state, value_left, footer_top + 3, right, value, state.theme.accent, &ui.mono)
+	}
+}
+
+@(private = "file")
+draw_delta_legend :: proc(state: ^ui.Context, left, top, right: int) {
+	names := ["Grew", "Shrank", "Same"]
+
+	for name, index in names {
+		x     := left + index * 55
+		delta := i64(1 - index * 2) if index < 2 else i64(0)
+		ui.box(state, {x, top + 4, x + 10, top + 14}, size_map_color(0, delta, true), state.theme.border)
+		letter(state, x + 14, top, min(right, x + 55), name, size_delta_ink(state, delta))
+	}
+}
+
+@(private = "file")
+treemap_delta :: proc(prefix: []i64, first, end: int) -> i64 {
+	return prefix[end] - prefix[first] if end < len(prefix) else 0
+}
+
+@(private = "file")
+draw_size_tile_label :: proc(state: ^ui.Context, area: ui.Rect, name: string, bytes: i64) {
+	left, top, right := area.left + 6, area.top + 3, area.right - 5
+	width := right - left
+	if width <= 0 do return
+	label := name
+	if ui.text_width(label) > width do label = path.base_name(label)
+	if ui.text_width(label) <= width && top + ui.line_height() <= area.bottom - 2 {
+		letter(state, left, top, right, label, state.theme.text)
+		top += ui.line_height()
+	}
+	buffer: [32]u8
+	value := widgets.format_size(buffer, bytes)
+	if ui.text_width(value, &ui.mono) <= width && top + ui.line_height(&ui.mono) <= area.bottom - 2 {
+		letter(state, left, top, right, value, state.theme.muted, &ui.mono)
+	}
+}
+
+@(private = "file")
+draw_treemap_rows :: proc(state: ^ui.Context, bounds: ui.Rect, report: ^build_report.Report,
+	procedures: []profile.Size_Procedure, is_module: bool, first, count: int) {
+	view := scroll_table(state, bounds, count - first, &size_selection.treemap, TREEMAP_TABLE, 23)
+	left, right, top := bounds.left + 6, bounds.right - 9, bounds.top
+	if view.body.right > 0 do right = view.body.right - 6
+	byte_column := right - 83
+	ui.fill(state, {bounds.left, top, bounds.right, top + 23}, state.theme.pressed)
+	letter(state, left, top + 2, byte_column - 6, "Procedure" if is_module else "Module", state.theme.muted)
+	letter(state, byte_column, top + 2, right, "Bytes", state.theme.muted)
+	if state.renderer != nil {
+		for index in view.first..<view.end {
+			ui.table_row(state, view, index, nil)
+			y := view.body.top + (index - view.first) * view.row_height + 2
+			name, bytes := "", i64(0)
+			if is_module {
+				item       := procedures[first + index]
+				name, bytes = report.procedures[item.index].name, item.bytes
+			} else {
+				item       := sizes.modules[first + index]
+				name, bytes = item.name, item.bytes
+			}
+			buffer: [32]u8
+			letter(state, left, y, byte_column - 5, name, state.theme.text, &ui.mono)
+			value := widgets.format_count(buffer, bytes)
+			letter(state, right - len(value) * ui.CELL_WIDTH, y, right, value, state.theme.accent, &ui.mono)
+		}
+	}
+	if size_row_activate(state, view, TREEMAP_TABLE) {
+		if is_module {
+			open_procedure(procedures[first + view.selected].index)
+		} else {
+			treemap_select_module(first + view.selected)
+		}
+	}
+}
+
+@(private = "file")
+size_delta_label :: proc(buffer: []u8, value: i64) -> string {
+	text := widgets.format_count(buffer, value)
+	return format.to_string("+{}", text) if value > 0 else text
+}
+
+@(private = "file")
+size_duration_delta :: proc(buffer: []u8, nanoseconds: i64) -> string {
+	sign := "+" if nanoseconds > 0 else ("−" if nanoseconds < 0 else "")
+	return format.to_string("{}{}", sign, widgets.format_duration(buffer, temporal.Duration(abs(nanoseconds))))
+}
+
+@(private = "file")
+draw_size_measurements :: proc(state: ^ui.Context, bounds: ui.Rect, before, after: profile.Size_Measurement, before_title: string = "Previous") {
+	left, top, right := bounds.left, bounds.top, bounds.right
+	column_width     := (right - left) / 4
+	previous, current, delta := left + column_width, left + 2 * column_width, left + 3 * column_width
+	ui.fill(state, {left, top, right, top + 70}, state.theme.pressed)
+	letter(state, previous + 5, top + 2, current, before_title, state.theme.muted)
+	letter(state, current + 5, top + 2, delta, "Current", state.theme.muted)
+	letter(state, delta + 5, top + 2, right, "Change", state.theme.muted)
+	rule(state, left, right, top + 23)
+
+	before_time, after_time, time_delta_buffer: [32]u8
+	before_size, after_size, size_delta_buffer: [32]u8
+	time_delta := after.nanoseconds - before.nanoseconds
+	size_delta := after.code_bytes - before.code_bytes
+	letter(state, left + 5, top + 25, previous, "Build time", state.theme.accent)
+	letter(state, previous + 5, top + 25, current, widgets.format_duration(before_time, temporal.Duration(before.nanoseconds)), state.theme.text, &ui.mono)
+	letter(state, current + 5, top + 25, delta, widgets.format_duration(after_time, temporal.Duration(after.nanoseconds)), state.theme.text, &ui.mono)
+	time_ink := address_ink() if time_delta > 0 else (success_ink() if time_delta < 0 else state.theme.text)
+	letter(state, delta + 5, top + 25, right, size_duration_delta(time_delta_buffer, time_delta), time_ink, &ui.mono)
+
+	letter(state, left + 5, top + 48, previous, "Code bytes", address_ink())
+	letter(state, previous + 5, top + 48, current, widgets.format_count(before_size, before.code_bytes), state.theme.text, &ui.mono)
+	letter(state, current + 5, top + 48, delta, widgets.format_count(after_size, after.code_bytes), state.theme.text, &ui.mono)
+	size_ink := address_ink() if size_delta > 0 else (success_ink() if size_delta < 0 else state.theme.text)
+	letter(state, delta + 5, top + 48, right, size_delta_label(size_delta_buffer, size_delta), size_ink, &ui.mono)
+}
+
+@(private) draw_compare :: proc(state: ^ui.Context, body: ui.Rect, report: ^build_report.Report) {
+	left, top, right := body.left + 12, body.top + 8, body.right - 12
+	count := profile.size_history_count(&sizes.history)
+	if report == nil || !report.ok || !report.output.available {
+		letter(state, left, top, right, "No successful build to compare.", state.theme.muted)
+		return
+	}
+	if count < 2 {
+		letter(state, left, top, right, "Run another successful build to compare results.", state.theme.muted)
+		return
+	}
+	oldest, _      := profile.size_history_at(&sizes.history, 0)
+	baseline_index := sizes.baseline - int(oldest.build)
+	if baseline_index < 0 || baseline_index >= count - 1 do baseline_index = count - 2
+	baseline, _ := profile.size_history_at(&sizes.history, baseline_index)
+	current, _  := profile.size_history_at(&sizes.history, count - 1)
+	label       := format.to_string("Compare with build {}", current.build)
+	letter(state, left, top + 4, right - 218, label, state.theme.text)
+	if ui.button(state, COMPARE_HISTORY, { right - 202, top, right - 124, top + 24 }, "History") {
+		size_selection.sample = baseline_index
+		select_tab(HISTORY_TAB)
+		return
+	}
+	defer draw_size_baseline(state, { right - 116, top, right, top + 24 }, baseline_index, count - 1)
+	draw_size_measurements(state, {left, top + 26, right, top + 96}, baseline.value, current.value, "Baseline")
+
+	message := ""
+	if !sizes.ready || !sizes.comparison_valid || !sizes.has_comparison {
+		message = "No procedure comparison available."
+	} else if len(sizes.changes) == 0 {
+		message = "No procedure size changes."
+	}
+	if message != "" {
+		letter(state, left, top + 110, right, message, state.theme.muted)
+		return
+	}
+	module_index := size_selection.compare_module
+	is_module    := module_index >= 0
+	rows         := sizes.changes[:0]
+	row_count    := len(sizes.module_changes)
+	largest      := sizes.largest_module_delta
+	if is_module {
+		module   := sizes.module_changes[module_index]
+		rows      = sizes.changes[module.first:module.end]
+		row_count = len(rows)
+		largest   = abs(rows[0].delta)
+		if ui.button(state, COMPARE_ROOT, { left, top + 102, left + 106, top + 127 }, "All modules") {
+			compare_select_module(-1)
+			return
+		}
+		title_right := right
+		if sizes.compare_to_map[module_index] >= 0 {
+			title_right -= 94
+			if ui.button(state, COMPARE_MAP, { right - 88, top + 102, right, top + 127 }, "Treemap") {
+				treemap_select_module(sizes.compare_to_map[module_index])
+				select_tab(TREEMAP_TAB)
+				return
+			}
+		}
+		letter(state, left + 116, top + 106, title_right, module.name, state.theme.text)
+	} else {
+		buffer: [32]u8
+		summary := format.to_string("{} added · {} removed · {} resized · {} bytes net",
+			sizes.change_counts[int(collections.Diff_Kind.Added)], sizes.change_counts[int(collections.Diff_Kind.Removed)],
+			sizes.change_counts[int(collections.Diff_Kind.Changed)], size_delta_label(buffer, sizes.net_delta))
+		letter(state, left, top + 110, right, summary, state.theme.muted)
+	}
+
+	width        := right - left
+	show_bars    := width >= 660
+	before       := left + width * (49 if show_bars else 40) / 100
+	number_width := (width * (35 if show_bars else 60) / 100) / 3
+	after, delta := before + number_width, before + 2 * number_width
+	chart        := before + 3 * number_width
+	bounds       := ui.Rect {body.left, top + 135, body.right, body.bottom - 5}
+	view         := scroll_table(state, bounds, row_count, &size_selection.compare, COMPARE_TABLE, 23)
+	if view.body.right > 0 do right = view.body.right - 6
+	ui.fill(state, {bounds.left, bounds.top, bounds.right, bounds.top + 23}, state.theme.pressed)
+	letter(state, left, bounds.top + 2, before - 4, "Procedure" if is_module else "Module", state.theme.muted)
+	letter(state, before, bounds.top + 2, after - 4, "Baseline", state.theme.muted)
+	letter(state, after, bounds.top + 2, delta - 4, "Current", state.theme.muted)
+	letter(state, delta, bounds.top + 2, min(right, chart - 4), "Change", state.theme.muted)
+	if state.renderer != nil {
+		for index in view.first..<view.end {
+			ui.table_row(state, view, index, nil)
+			y := view.body.top + (index - view.first) * view.row_height + 2
+			name: string
+			old_bytes, new_bytes, byte_delta: i64
+			if is_module {
+				row := rows[index]
+				name = row.procedure.identity
+				old_bytes, new_bytes, byte_delta = row.before, row.after, row.delta
+			} else {
+				row := sizes.module_changes[index]
+				name = row.name
+				old_bytes, new_bytes, byte_delta = row.before, row.after, row.delta
+			}
+			old_buffer, new_buffer, delta_buffer: [32]u8
+			old_text   := "—" if old_bytes == 0 else widgets.format_count(old_buffer, old_bytes)
+			new_text   := "—" if new_bytes == 0 else widgets.format_count(new_buffer, new_bytes)
+			delta_text := size_delta_label(delta_buffer, byte_delta)
+			ink        := size_delta_ink(state, byte_delta)
+			letter(state, left, y, before - 5, name, state.theme.muted if new_bytes == 0 else state.theme.text, &ui.mono)
+			letter(state, before, y, after - 3, old_text, state.theme.muted, &ui.mono)
+			letter(state, after, y, delta - 3, new_text, state.theme.muted, &ui.mono)
+			letter(state, delta, y, min(right, chart - 3), delta_text, ink, &ui.mono)
+			if show_bars {
+				middle := (chart + right) / 2
+				ui.fill(state, {middle, y - 2, middle + 1, y + 21}, state.theme.border)
+				if byte_delta != 0 && largest > 0 {
+					span  := max(1, int(i128(right - middle) * i128(abs(byte_delta)) / i128(largest)))
+					start := middle if byte_delta > 0 else middle - span
+					ui.fill(state, {start, y + 6, start + span, y + 13}, ink)
+				}
+			}
+		}
+	}
+	if size_row_activate(state, view, COMPARE_TABLE) {
+		if is_module {
+			index := rows[view.selected].procedure.index
+			if index >= 0 do open_procedure(index)
+		} else {
+			compare_select_module(view.selected)
+		}
+	}
+}
+
+@(private = "file")
+draw_size_baseline :: proc(state: ^ui.Context, bounds: ui.Rect, baseline_index, count: int) {
+	selected := baseline_index
+	if size_build_dropdown(state, COMPARE_BASELINE, bounds, count, &selected, "Base #") {
+		sample, _ := profile.size_history_at(&sizes.history, selected)
+		request_comparison(int(sample.build))
+	}
+}
+
+@(private = "file")
+size_build_dropdown :: proc(state: ^ui.Context, id: int, bounds: ui.Rect, count: int, selected: ^int, prefix: string) -> bool {
+	labels: [SIZE_HISTORY_LIMIT]string
+
+	for index in 0..<count {
+		sample, _    := profile.size_history_at(&sizes.history, index)
+		labels[index] = format.to_string("{}{}", prefix, sample.build)
+	}
+
+	return ui.dropdown(state, id, bounds, labels[:count], selected)
+}
+
+@(private) draw_history :: proc(state: ^ui.Context, body: ui.Rect, _: ^build_report.Report) {
+	left, top, right := body.left + 12, body.top + 8, body.right - 12
+	count        := profile.size_history_count(&sizes.history)
+	chart_top    := top + 33
+	chart_height := (body.bottom - chart_top - 112) / 2
+	show_charts  := chart_height >= 46
+	title_right  := right
+	if !show_charts && count > 0 do title_right -= 124
+	letter(state, left, top, title_right, "Successful builds this session", state.theme.text)
+	if count == 0 {
+		letter(state, left, top + 28, right, "No build measurements recorded.", state.theme.muted)
+		return
+	}
+
+	// This pass is bounded by the fixed history capacity, independent of the report.
+	maximum: profile.Size_Measurement
+
+	for index in 0..<count {
+		sample, _ := profile.size_history_at(&sizes.history, index)
+		maximum.nanoseconds = max(maximum.nanoseconds, sample.value.nanoseconds)
+		maximum.code_bytes  = max(maximum.code_bytes, sample.value.code_bytes)
+	}
+
+	selected := size_selection.sample
+	if selected < 0 do selected = count - 1
+	if show_charts {
+		duration := ui.Rect {left, chart_top, right, chart_top + chart_height}
+		bytes    := ui.Rect {left, duration.bottom + 5, right, duration.bottom + 5 + chart_height}
+		selected  = draw_size_history_chart(state, duration, count, selected, maximum.nanoseconds, true)
+		selected  = draw_size_history_chart(state, bytes, count, selected, maximum.code_bytes, false)
+		chart_top = bytes.bottom + 8
+	}
+
+	sample, _ := profile.size_history_at(&sizes.history, selected)
+	title     := format.to_string("Build {}", sample.build)
+	letter(state, left, chart_top, right - 155, title, state.theme.text)
+	if selected < count - 1 && sizes.ready && ui.button(state, HISTORY_COMPARE, { right - 149, chart_top - 3, right, chart_top + 20 }, "Compare with latest") {
+		select_tab(COMPARE_TAB)
+		if sizes.baseline == int(sample.build) {
+			reset_comparison()
+		} else {
+			request_comparison(int(sample.build))
+		}
+		return
+	}
+	if sample.has_delta {
+		previous := profile.Size_Measurement {
+			sample.value.nanoseconds - sample.delta.nanoseconds,
+			sample.value.code_bytes - sample.delta.code_bytes,
+		}
+		draw_size_measurements(state, {left, chart_top + 22, right, body.bottom}, previous, sample.value)
+	} else {
+		time_buffer, size_buffer: [32]u8
+		time  := widgets.format_duration(time_buffer, temporal.Duration(sample.value.nanoseconds))
+		bytes := widgets.format_count(size_buffer, sample.value.code_bytes)
+		letter(state, left, chart_top + 21, right, format.to_string("{} · {} code bytes", time, bytes), state.theme.muted)
+	}
+	if !show_charts && size_build_dropdown(state, HISTORY_BUILD, { right - 116, top, right, top + 24 }, count, &selected, "Build #") {
+		size_selection.sample = selected
+	}
+}
+
+@(private = "file")
+draw_size_history_chart :: proc(state: ^ui.Context, bounds: ui.Rect, count, selection: int, maximum: i64, duration: bool) -> int {
+	selected  := selection
+	ink       := state.theme.accent if duration else address_ink()
+	label     := "Build time" if duration else "Output code bytes"
+	graph_top := bounds.top + 22
+	baseline  := bounds.bottom - (1 if duration else 21)
+	maximum_buffer: [32]u8
+	maximum_label := widgets.format_duration(maximum_buffer, temporal.Duration(maximum)) if duration else
+	widgets.format_count(maximum_buffer, maximum)
+	letter(state, bounds.left, bounds.top, bounds.right - 110, label, ink)
+	letter(state, bounds.right - 104, bounds.top, bounds.right, maximum_label, state.theme.muted, &ui.mono)
+	rule(state, bounds.left, bounds.right, graph_top)
+	rule(state, bounds.left, bounds.right, baseline)
+	width   := bounds.right - bounds.left
+	id_base := HISTORY_TIME if duration else HISTORY_BYTES
+
+	for index in 0..<count {
+		left, right := bounds.left + width * index / count, bounds.left + width * (index + 1) / count
+		area        := ui.Rect {left, graph_top + 1, right, baseline}
+		id := id_base + index
+		if chart_button(state, id, area) {
+			selected = index
+			size_selection.sample = index
+		}
+		if selected == index || ui.hovered(state, area) do ui.fill(state, area, state.theme.selection)
+		if state.focus == id do ui.box(state, area, state.theme.selection, ink)
+		sample, _ := profile.size_history_at(&sizes.history, index)
+		value     := sample.value.nanoseconds if duration else sample.value.code_bytes
+		height    := int(i128(baseline - graph_top - 1) * i128(value) / i128(max(1, maximum)))
+		margin    := max((right - left - 72) / 2, min(9, (right - left) / 4))
+		ui.fill(state, {left + margin, baseline - height, right - margin, baseline}, ink)
+		if !duration {
+			build       := format.to_string("{}", sample.build)
+			label_width := ui.text_width(build, &ui.mono)
+			if label_width + 4 <= right - left {
+				letter(state, (left + right - label_width) / 2, baseline + 2, right, build, state.theme.muted, &ui.mono)
+			}
+		}
+	}
+
+	return selected
+}

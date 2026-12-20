@@ -1,5 +1,10 @@
 # Build View
 
+Group the inspector under `std:devenv/build/{profile,report,view}`. The shared parent names the domain.
+The profile module accepts plain records. Keep it independent of the compiler.
+Treat `library/devenv/build` as source in Git, module discovery and maintenance tools. Keep generated build directories out of those walks.
+The report and view modules still use compiler adapters. Track the existing imports explicitly until those adapters move to the compiler.
+
 ## Inspecting a project
 
 The generated analyzer driver enters through `run` with parsed options and streams.
@@ -7,13 +12,13 @@ The standalone inspector in `build.fm` enters through `open_view` with a source 
 These are the only public operations. Both own the session until the worker stops.
 The dashboard, worker, capture routines and navigation share process-wide state.
 Keep them private to the module so a caller cannot bypass the worker's publication order.
-Consumers that need data without a window use `std:devenv/build_report`.
+Consumers that need data without a window use `std:devenv/build/report`.
 
 Use the native driver that already links project analyzers. A graphical invocation adds the view to
 that driver. Ordinary compiler binaries need neither the window system nor a second copy of the
-compiler. Ship the complete inspector as `std:devenv/build_view` and `std:devenv/build_report`.
+compiler. Ship the complete inspector as `std:devenv/build/view` and `std:devenv/build/report`.
 Both import the matching compiler sources through `formula:`. Keep the reusable analysis in
-`std:devenv/build_profile` independent of compiler internals. The driver receives the original
+`std:devenv/build/profile` independent of compiler internals. The driver receives the original
 arguments and passes the parsed build options and streams to the worker. A rebuild uses the same
 invocation, including its working directory, target, definitions and output path.
 
@@ -71,7 +76,7 @@ Only qualified output identities can cross the boundary between two builds.
 Retain bounded compact snapshots rather than workspaces. Prepare comparisons
 on the worker when the baseline changes.
 
-Expose reusable analysis in std:devenv/build_profile. The inspector adapts
+Expose reusable analysis in std:devenv/build/profile. The inspector adapts
 compiler data to plain records. Keep graph traversal, ranking, address lookup
 and layout experiments usable without the compiler or a display.
 
@@ -140,7 +145,7 @@ work. Use the existing UI splitters, tooltips and menus.
 
 ## Profiles and navigation
 
-Keep the reusable calculations in `std:devenv/build_profile`. Accept plain records
+Keep the reusable calculations in `std:devenv/build/profile`. Accept plain records
 and caller storage. Neither the compiler nor the window is a dependency of that
 module. A native report borrows from its workspace until the worker retires it.
 Keep only compact history samples and a copy of the previous procedure keys and

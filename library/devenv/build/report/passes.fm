@@ -1,0 +1,257 @@
+#module report
+
+#import "formula:backend"
+#import "formula:checker"
+#import "formula:commands"
+#import "formula:ir"
+#import "std:arch/amd64"
+#import "std:collections"
+#import "std:devenv/build/profile"
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+
+// Inspection of one procedure. A nonempty `message` explains why IR inspection could not start or finish.
+// `release_build` reflects the build mode. `emitted` means the report has an output image and the procedure has code bytes.
+// Read only the first `snapshot_count` snapshots. `overall_change` compares the first and last when at least two exist.
+// `inlined` counts recorded successful attempts. `inline_incomplete` means recording stopped after an append failure.
+// Register and phi data have separate availability flags and can be missing even when snapshots exist.
+// Result storage uses the inspection allocator. Callee names and module names borrow the report.
+Passes :: struct {
+	message: string,
+	release_build, emitted: bool,
+	inline_attempts:        []Inline_Attempt,
+	inlined: int,
+	inline_incomplete: bool,
+	snapshots:         [7]Pass_Snapshot,
+	snapshot_count:    int,
+	overall_change:    profile.Pass_Change,
+	registers:         Register_Passes,
+	phi_copies:        Phi_Copies,
+}
+
+// Indexed IR after legalization or an observed optimizer phase.
+// `instructions` counts non-Nop instructions. `blocks` includes the entry block and excludes other empty blocks without predecessors.
+// `change` compares indexed line text with the previous snapshot. It is unavailable for the first snapshot or if either text has no lines.
+// If text indexing fails, `text.message` holds the error and the counts still describe the phase.
+Pass_Snapshot :: struct {
+	label:  string,
+	text:   Code_Text,
+	change: profile.Pass_Change,
+	instructions, blocks: int,
+}
+
+// One inlining decision from the release optimization replay, in observation order.
+// `call` is the IR value ID at the time of the decision. It need not match IDs after later passes or in allocation data.
+// `callee` is a compiler symbol index. `procedure` is a zero-based `Report.procedures` index, or -1 if absent.
+// Names can be empty when symbol or module data is unavailable. Nonempty names borrow the report.
+Inline_Attempt :: struct {
+	call, callee: u32,
+	procedure:    int,
+	name, module, decision: string,
+	inlined: bool,
+}
+
+// Register allocation replay in the original build mode. Read the data only when `available` is true.
+// `extent` is the largest live-range end in scan positions, or zero when there are no ranges.
+// `frame_bytes` is the aligned local frame size below the frame pointer, including any reserved result address.
+// `spilled` counts ranges assigned to spill slots. `split_slots` lists the slots the allocator introduced for interval splitting.
+Register_Passes :: struct {
+	available:   bool,
+	ranges:      []Register_Range,
+	split_slots: []Register_Slot,
+	extent, frame_bytes: u32,
+	spilled: int,
+}
+
+// Live range of one IR value in the allocation replay. `value` is its IR value ID and `kind` is its IR type name.
+// `range` has an inclusive start and an exclusive end in allocator scan positions.
+// For spills, `register` is empty and `spill_offset` is a signed byte offset from the frame pointer.
+// For registers, `register` contains the name or, when `numbered` is true, the vector prefix.
+// In the latter case, append the decimal `register_number` to the prefix to form the register name.
+Register_Range :: struct {
+	range: profile.Register_Range,
+	value: u32,
+	kind, register:  string,
+	register_number: u8,
+	numbered:        bool,
+	spill_offset:    i32,
+}
+
+// Stack slot introduced by interval splitting. `value` is the IR slot ID in the allocation replay.
+// `offset` is a signed byte offset from the frame pointer. `bytes` is the slot size in bytes.
+Register_Slot :: struct {
+	value:  u32,
+	offset: i32,
+	bytes:  u32,
+}
+
+@(private = "file")
+Pass_Recorder :: struct {
+	result:    ^Passes,
+	allocator: Allocator,
+	builder:   strings.Builder,
+	program:   ^checker.Program,
+	attempts:  collections.Array(Inline_Attempt),
+}
+
+@(private = "file")
+record_pass_snapshot :: proc(data: rawptr, function: ^ir.Ir_Function, label: string) {
+	record := (^Pass_Recorder)(data)
+	result := record.result
+	index  := result.snapshot_count
+	if index >= len(result.snapshots) do return
+	result.snapshot_count += 1
+	snapshot       := &result.snapshots[index]
+	snapshot.label  = label
+	snapshot.change = .Unavailable
+
+	for block in u32(0)..<function.block_count {
+		list := &function.block_instructions[block]
+		if block != 0 && list.count == 0 && function.block_predecessors[block].count == 0 do continue
+		snapshot.blocks += 1
+
+		for value in list.items[:list.count] {
+			if function.ops[value] != .Nop do snapshot.instructions += 1
+		}
+	}
+
+	record.builder.length = 0
+	ir.ir_print(&record.builder, function)
+	snapshot.text = index_code_text(strings.to_string(&record.builder), record.allocator, .Ir)
+	if index > 0 {
+		snapshot.change = profile.compare_pass_ir(result.snapshots[index - 1].text.text, snapshot.text.text)
+	}
+}
+
+@(private = "file")
+inline_label :: proc(decision: ir.Inline_Decision) -> string {
+	switch decision {
+	case .Inlined: return "Inlined"
+	case .Recursive: return "Recursive call"
+	case .Invalid_Callee: return "Invalid callee"
+	case .Cached_Refusal: return "Cached callee refusal"
+	case .Ineligible: return "Callee fails eligibility checks"
+	case .Simd_Variant: return "SIMD variant"
+	case .Cold: return "Cold procedure"
+	case .No_Body: return "No body"
+	case .Inline_Disabled: return "Inlining disabled on declaration"
+	case .Preparation_Failed: return "Callee preparation failed"
+	case .Callee_Budget: return "Callee exceeds size or shape limits"
+	case .Missing_Result_Slot: return "Missing result slot"
+	case .Caller_Budget: return "Caller exceeds inlining budget"
+	case .No_Work_Memory: return "Cannot allocate inline blocks"
+	}
+	return ""
+}
+
+@(private = "file")
+record_inline_attempt :: proc(data: rawptr, call: ir.Value_Id, callee: u32, decision: ir.Inline_Decision) {
+	record := (^Pass_Recorder)(data)
+	if record.result.inline_incomplete do return
+	item := Inline_Attempt {call = u32(call), .callee, procedure = -1, decision = inline_label(decision), inlined = decision == .Inlined}
+	if callee != 0 && callee < record.program.symbol_count {
+		symbol   := &record.program.symbols[callee]
+		item.name = symbol.name
+		if u32(symbol.module_index) < record.program.module_count {
+			item.module = checker.module_output_name(record.program, symbol.module_index)
+		}
+	}
+	error := collections.array_append(&record.attempts, item)
+	if error != .None {
+		record.result.inline_incomplete = true
+	} else if item.inlined {
+		record.result.inlined += 1
+	}
+}
+
+@(private = "file")
+record_register_ranges :: proc(data: rawptr, function: ^ir.Ir_Function, allocation: ^backend.Register_Allocation, intervals: []backend.Ra_Interval, split_slots: []ir.Value_Id) {
+	record := (^Pass_Recorder)(data)
+	result := &record.result.registers
+	ranges, range_error := memory.make_slice(Register_Range, len(intervals), record.allocator)
+	if range_error != .None do return
+	slots, slot_error := memory.make_slice(Register_Slot, len(split_slots), record.allocator)
+	if slot_error != .None do return
+
+	for interval, index in intervals {
+		kind     := function.types[interval.value]
+		register := allocation.value_reg[interval.value]
+		item := Register_Range {
+			range = {interval.start, interval.end},
+			value = u32(interval.value), kind = ir.ir_type_name(kind),
+			register_number = register,
+		}
+		if register == backend.SPILLED {
+			item.spill_offset = allocation.value_slot[interval.value]
+			result.spilled   += 1
+		} else if interval.is_float {
+			item.numbered = true
+			item.register = "zmm" if kind == .Vector_512 else ("ymm" if kind == .Vector_256 else "xmm")
+		} else {
+			item.register = amd64.general_register_name(register, 8)
+		}
+		ranges[index] = item
+		result.extent = max(result.extent, interval.end)
+	}
+
+	for slot, index in split_slots {
+		slots[index] = {value = u32(slot), offset = allocation.value_slot[slot], bytes = function.operand_a[slot]}
+	}
+
+	result.available   = true
+	result.ranges      = ranges
+	result.split_slots = slots
+	result.frame_bytes = allocation.local_frame_bytes
+}
+
+// Replays a procedure selected by zero-based index in `Report.procedures`.
+// Supply a live report that retains a checked Formula body for AMD64.
+// Records legalized IR and release optimization phases even for a debug build.
+// Replays allocation in the build mode. For debug, allocation uses separately regenerated IR with no release optimization.
+// Invalid selections, unsupported procedures or targets, and IR regeneration failures return a diagnostic in `message`.
+// Later failures appear in snapshot text messages, `inline_incomplete`, or the register and phi availability flags.
+// Uses `allocator` for result storage. Use an arena to reclaim partial allocations as well as successful results.
+// Keep the report alive while using the borrowed callee names and module names.
+inspect_passes :: proc(report: ^Report, index: int, allocator: Allocator) -> Passes {
+	if report == nil || index < 0 || index >= len(report.procedures) do return { message = "Select a procedure." }
+	item    := &report.procedures[index]
+	program := report.workspace.sub
+	if program == nil || item.symbol <= 0 || item.symbol >= int(program.symbol_count) do return { message = "No checked procedure." }
+	symbol := &program.symbols[item.symbol]
+	if symbol.is_asm do return { message = "This procedure is written in assembly." }
+	if symbol.is_foreign do return { message = "This procedure has no Formula body." }
+	if program.machine == nil || program.machine.architecture != .amd64 do return { message = "No supported register allocation target." }
+	arena, reserved := os.arena_reserve(commands.IR_DUMP_WORK_SIZE)
+	if !reserved do return { message = "Cannot reserve IR work memory." }
+	defer os.arena_release(arena)
+	view := checker.code_program_view(program, &arena)
+	if view == nil do return { message = "Cannot allocate the IR view." }
+	temporary := memory.growing_arena_make(os.heap_allocator())
+	defer memory.growing_arena_destroy(&temporary)
+	scratch := memory.growing_arena_allocator(&temporary)
+	result  := Passes {release_build = program.release_mode, emitted = report.workspace.has_output && item.size > 0}
+	recorder := Pass_Recorder {
+		result   = &result, .allocator, .program,
+		builder  = strings.builder_make(0, scratch),
+		attempts = collections.array_make(Inline_Attempt, 0, allocator),
+	}
+	optimize     := ir.Optimize_Observer {data = &recorder, phase = record_pass_snapshot, inline_decision = record_inline_attempt}
+	registers    := backend.Register_Observer {data = &recorder, finish = record_register_ranges}
+	phi_record   := phi_recorder(allocator)
+	phi_observer := phi_copy_observer(&phi_record)
+	target       := report.settings.target
+	status       := commands.selected_procedure_passes(view, u32(item.symbol), target, report.workspace.output.reachable, &optimize, &registers, &phi_observer)
+	if status == .IR_Unavailable do return { message = "Cannot regenerate IR for this procedure." }
+	result.phi_copies      = finish_phi_recording(&phi_record, status == .Ready)
+	result.inline_attempts = collections.array_to_slice(&recorder.attempts)
+
+	for &attempt in result.inline_attempts {
+		attempt.procedure = procedure_index(report, int(attempt.callee))
+	}
+
+	if result.snapshot_count > 1 {
+		result.overall_change = profile.compare_pass_ir(result.snapshots[0].text.text, result.snapshots[result.snapshot_count - 1].text.text)
+	}
+	return result
+}
