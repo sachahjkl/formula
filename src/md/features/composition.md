@@ -6,6 +6,9 @@
   Without a destination, [infer the element type](inferred_literals.md) or specify it with `Point.[...]`.
 - Scalar fill evaluates the source once before writing any element, even for an empty array.
   Nested arrays reuse that value at every leaf. Reading the scalar from the destination uses its original value.
+- Element-wise arithmetic captures the left array before evaluating the right operand.
+  Compound assignment selects the destination first and reads its elements after the right operand finishes.
+  Rewriting one form as the other can change the result when a call writes through an alias.
 - Computed arrays take their length from constant bounds or a [fixed array](collection_yield.md).
   Evaluate the body once per element, in order. Runtime values do not change the result type.
 - Decomposition: `x, y, ..rest := point` evaluates its source once.
