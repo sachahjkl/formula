@@ -35,6 +35,24 @@ On 2026-12-16, 231,860 lines took 229 ms at the median. Only 57 of 80 builds met
 The last 24 took 234.8 ms at the median. This is a historical result, not a budget for extra work.
 Keep the Modus code quality goal: at most 1.5 times LLVM's execution time on the comparison workloads.
 
+## Scalar double search at 2a47b6dc
+
+Keep the scalar scan before `values_pair`. The trial searched the byte-sized type tags with `strings.index_byte` and skipped removed values.
+On workhorse, five single-thread pairs pinned to CPU 3 reduced median user instructions from 11,044,639,479 to 11,032,413,288.
+Median cycles rose from 6,154,401,267 to 6,155,845,920.
+
+Both compilers built the same 256,115 lines of `src/driver` in release mode with 16 threads and no cache.
+After 120 warmups, 80 alternating pairs gave these times. The limit was 256.115 ms.
+
+| Search | Median | Last 24 median | Within limit | Faster in pair |
+| --- | ---: | ---: | ---: | ---: |
+| Scalar | 258.45 ms | 258.60 ms | 9/80 | 40/80 |
+| Byte search | 258.40 ms | 258.50 ms | 11/80 | 37/80 |
+
+Three pairs tied. All 280 outputs matched the one-thread reference.
+The 32 benchmarks and ten test binaries also matched byte for byte.
+The instruction reduction did not establish a throughput gain.
+
 ## Call-site hover at 91c30ffc
 
 Compare with `749b764b` on workhorse. The zero-C bootstrap, both Linux fixed points, documentation and all 43 test steps passed.
