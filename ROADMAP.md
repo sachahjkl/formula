@@ -14,7 +14,6 @@ Each step adds one capability to a compiler that works, and has the measures tha
 
 - **Qualify Linux amd64 executables.** Build on a recent host and test on Linux 4.18 with glibc 2.28. Verify [hosted imports and standalone binaries](src/md/infrastructure/outputs.md#linux-amd64-compatibility-target) separately.
 - **0.25: audit the standard library.** Review every public module for naming, ownership, failure cleanup, platform support, tested examples and input fuzzing. Resolve gaps that force applications to duplicate foundational operations.
-- **0.25: audit child workspace targets.** Check that child workspaces can inherit the parent target without relying on enum ordinals.
 - **0.26: enforce performance budgets.** Automate comparisons of peak memory, throughput, generated code and incremental LPF latency against a pinned baseline. Track individual outliers on real consumers alongside the [benchmarks](benchmarks/README.md).
 - **0.27: verify developer tools.** Test diagnostics, formatting, refactoring, completion, navigation and signature help on real projects. Verify source breakpoints, stepping and local values on Linux and Windows.
 - **Check vector widths against tile size.** Use the [eight-element column](src/md/infrastructure/optimizer_cost.md#eight-element-column-and-explicit-vector-width) to test a diagnostic before a raw vector access exceeds a known extent. Keep v4 out of AoSoA timing until the benchmark satisfies the precondition.
