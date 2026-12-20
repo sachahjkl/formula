@@ -37,6 +37,8 @@ Decided by the owner on 2026-12-11.
 
 ## The full suite (`formulatool test`)
 
+The `self_tool` step builds the command module as one test program in debug and release. A file-by-file test cannot resolve the shared command helpers. Run the statistics and archive checks on fixtures so the suite needs neither a quiet host nor a campaign archive.
+
 Decided on 2026-12-10: the suite took 7 min 14 s with 11 min of CPU on 16 threads, one step after another.
 
 - **The seed chain runs first, then every step at once.** Each step needs `stage3_release`, and the seed chain (hex0 to the release fixed point) takes 4 s, so the seed chain is the step `seed`, first in the list, and each other step needs it. Each step runs as a child process of the tool, `formulatool --root <root> test-step <name>`, with its output in `build/test_steps/<name>.log`; a thread waits for each child. A step starts when the steps that it names have passed: `module_run` needs `examples` and `selfhost`, `elf_symbols` needs `examples`, the steps that read `build/modus` need `modus_stage`. A step whose need did not pass does not run.
