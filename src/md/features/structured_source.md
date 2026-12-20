@@ -521,3 +521,19 @@ Except where specified, value must be zero and name must be empty. Use this gram
 - Preserve minimal parentheses and every gap, including EOF. Reject byte mismatch on import.
   Reject ill-formed postfix, hidden names, duplicate bindings and unrepresentable source before publication.
   The normal checker verifies types. Keep semantic indexes and parser memory layouts out of persistent storage.
+
+## Frozen compiler closure
+
+The editable grammar cannot yet express the compiler. Freeze the full unchecked loader graph as a separate FMS profile.
+Capture after loading, before checking. Check the original once to collect its actual file loads.
+Store the selected files, source spellings, token and syntax tables, module and import bindings, configuration and loaded resource bytes.
+Use explicit little-endian fields and a schema tag. Never save pointers, native struct padding, semantic symbols, IR or machine code.
+Invalidate this experimental profile when the compiler changes its syntax schema. Keep the editable profile independent.
+
+The compiler cannot validate arbitrary parser graphs as editable syntax. Treat this profile like a trusted build artifact.
+Require the BLAKE3 digest from a trusted freeze operation, supplied separately, before decoding any graph fields.
+A checksum inside the input cannot establish provenance. Never infer the pin from the file or a sibling.
+Reject missing resources during replay. Do not let a host copy select another module or satisfy a missing load.
+Keep the original logical paths for checking. Export only portable paths into a new directory.
+Use workspace-relative names. Map an external built-in standard library to library/ so independent programs can export their complete inputs.
+The first qualification case is the native driver in debug and release, each with its own closed configuration.

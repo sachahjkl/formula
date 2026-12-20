@@ -1,0 +1,148 @@
+#module commands
+
+#import "../checker"
+#import "../publication"
+#import "../source_files"
+#import "base:target"
+#import "std:bytes"
+#import "std:sort"
+#import "std:io"
+#import "std:os"
+#import "std:path"
+#import "std:strings"
+#import "std:text/ascii"
+
+@(private = "file")
+frozen_export_error :: proc(streams: Streams, subject, detail: string) -> bool {
+	command_error(streams, {problem = .Operation, .detail, .subject})
+	return false
+}
+
+@(private = "file")
+frozen_export_path :: proc(name: string) -> bool {
+	remaining := name
+
+	for {
+		component, next, nested := strings.cut_byte(remaining, '/')
+		if component == "" || strings.trim_right(component, " .") != component ||
+		ascii.index_any_byte(component, "\\:<>\"|?*", below = 32) >= 0 do return false
+
+		// Windows reserves device names even with an extension.
+		stem, _, _ := strings.cut_byte(component, '.')
+		stem        = strings.trim_right(stem, " ")
+
+		for device in string.["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"] {
+			if strings.ascii_equal_fold(stem, device) do return false
+		}
+
+		if len(stem) > 3 && (strings.ascii_equal_fold(stem[:3], "COM") || strings.ascii_equal_fold(stem[:3], "LPT")) {
+			number := stem[3:]
+			if (len(number) == 1 && number[0] >= '0' && number[0] <= '9') ||
+			number == "¹" || number == "²" || number == "³" do return false
+		}
+		if !nested do return true
+		remaining = next
+	}
+}
+
+// Inspect the original parents before normalization can hide a link followed by "..".
+@(private = "file")
+frozen_export_parents :: proc(name: string, allow_missing: bool) -> bool {
+	current := path.parent(name)
+
+	for {
+		info, status := os.lstat(current, Allocator {})
+		if !(status == .Not_Found && allow_missing) && (status != .None || info.type != .Directory) do return false
+		parent := path.parent(current)
+		if parent == current do return true
+		current = parent
+	}
+}
+
+@(private = "file")
+frozen_export_matches :: proc(destination: string, expected: []u8) -> bool {
+	info, status := os.lstat(destination, Allocator {})
+	if status != .None || info.type != .Regular || info.size != i64(len(expected)) do return false
+	file, opened := os.open(destination, {.Read, .Non_Blocking})
+	if opened != .None do return false
+	defer _ = os.close(file)
+	opened_info, stat_error := os.fstat(file, Allocator {})
+	if stat_error != .None || opened_info.type != .Regular do return false
+	reader := os.file_to_reader(&file)
+	buffer: [8192]u8
+
+	for offset := 0; offset < len(expected); {
+		length := min(len(buffer), len(expected) - offset)
+		count, read_error := io.read_exact(reader, buffer[:length])
+		if read_error != .None || count != length || !bytes.equal(buffer[:length], expected[offset:offset + length]) do return false
+		offset += length
+	}
+
+	count, read_error := os.read(file, buffer[:1])
+	return count == 0 && read_error == .EOF
+}
+
+@(private = "file")
+frozen_path_less :: proc(left, right: checker.Frozen_File) -> bool {
+	return strings.compare(left.path, right.path) < 0
+}
+
+@(private)
+source_frozen_export :: proc(files: []checker.Frozen_File, output: string, check: bool, streams: Streams, allocator: Allocator) -> bool {
+	if output == "" || strings.index_byte(output, 0) >= 0 do return frozen_export_error(streams, output, "invalid export path: ")
+	#if target.OS != .Windows {
+		if strings.contains(output, "\\") || (len(output) >= 2 && output[1] == ':') {
+			return frozen_export_error(streams, output, "invalid export path: ")
+		}
+	}
+	root, output_error := os.absolute_path(output, allocator)
+	if output_error != .None || !frozen_export_parents(output, !check) || !frozen_export_parents(root, !check) {
+		return frozen_export_error(streams, output, "unsafe export path: ")
+	}
+	info, status := os.lstat(root, Allocator {})
+	if check {
+		if status != .None || info.type != .Directory do return frozen_export_error(streams, output, "expected an export directory: ")
+	} else if status != .Not_Found {
+		return frozen_export_error(streams, output, "expected a new export directory: ")
+	}
+
+	sort.heap_sort(files, frozen_path_less)
+
+	for file, index in files {
+		if !frozen_export_path(file.path) do return frozen_export_error(streams, file.path, "unsafe captured path: ")
+		if index > 0 && file.path == files[index - 1].path && !bytes.equal(file.data, files[index - 1].data) {
+			return frozen_export_error(streams, file.path, "conflicting captured file: ")
+		}
+	}
+
+	stage     := root
+	published := false
+	defer if !check && !published && stage != root do _ = os.remove_all(stage)
+	if !check {
+		parent := path.parent(root)
+		if os.make_directory_all(parent) != .None || !frozen_export_parents(root, false) {
+			return frozen_export_error(streams, parent, "cannot prepare export parent: ")
+		}
+		temporary, stage_error := os.make_directory_temp(parent, ".formula-frozen-*", allocator)
+		if stage_error != .None do return frozen_export_error(streams, parent, "cannot stage export in ")
+		stage = temporary
+	}
+
+	for file, index in files {
+		if index > 0 && file.path == files[index - 1].path do continue
+		name := path.join(stage, file.path, allocator = allocator)
+		if name == "" do return frozen_export_error(streams, file.path, "cannot allocate export path: ")
+		if check {
+			if !frozen_export_parents(name, false) || !frozen_export_matches(name, file.data) {
+				return frozen_export_error(streams, name, "export file mismatch: ")
+			}
+		} else if os.make_directory_all(path.parent(name)) != .None || !source_files.write_new(name, file.data) {
+			return frozen_export_error(streams, file.path, "cannot stage captured file: ")
+		}
+	}
+
+	if check do return true
+	published = frozen_export_parents(root, false) && publication.rename_new(stage, root, allocator) == .None
+	if !published do return frozen_export_error(streams, output, "cannot publish new export: ")
+	return true
+}

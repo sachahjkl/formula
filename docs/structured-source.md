@@ -1,8 +1,12 @@
 # Structured source
 
-`formula source` works on experimental binary snapshots (`.fms`).
-`formula check`, `formula build` and `formula run` accept a snapshot directly.
-Only import reads Formula text. The structured reader validates its input and builds the syntax tree without parsing a text export.
+`formula source` works on experimental binary snapshots (`.fms`). Choose a profile for your task:
+
+- To edit declarations by ID, use `source import`. `check`, `build` and `run` accept editable FMS v4 snapshots.
+- To rebuild a complete executable such as Formula itself, use [source freeze](#freeze-and-rebuild-the-compiler).
+  Frozen FMS v5 stores the syntax for one build configuration. It supports `build` and `source export`.
+
+Both readers pass syntax directly to the checker without parsing a text export.
 
 ## Try a complete edit
 
@@ -257,10 +261,51 @@ It checks the original and the copy separately, with one thread for reproducible
 It compares source bytes, node bindings and executable bytes before publishing the second executable.
 The JSON report gives the file count, bound node count and BLAKE3 digest of the executable.
 
-This test accepts executable programs outside the FMS grammar. It does not save their graphs to disk.
+This test accepts executable programs outside the editable grammar. It does not save their graphs to disk.
 Compile-time code runs twice. Keep external resources and workspaces stable during verification.
 
-## Current limits
+## Freeze and rebuild the compiler
+
+Run `source freeze` with a trusted executable project. The command parses the selected sources once.
+It captures the unchecked syntax, checks the program and adds the actual resources read by `#load`.
+The resulting file contains source bytes, tokens, syntax nodes, imports, collections and build settings.
+Each build checks the syntax again and generates new machine code.
+
+**Trust requirement:** keep the BLAKE3 digest printed by your trusted compiler.
+Use that value for `--syntax-digest`. Do not take a digest from an untrusted file or its sender.
+The digest checks equality with the trusted artifact. The reader does not establish that arbitrary syntax graphs are safe.
+Treat these snapshots as sensitive: they contain source, original paths and resource contents.
+
+From the repository root, copy the compiler, sources and library to a temporary directory.
+The example removes only these copies. It checks every exported input against the original before removing the copies.
+
+```sh
+set -eu
+work=$(mktemp -d)
+cp build/formula "$work/compiler"
+cp -r src library "$work/"
+cd "$work"
+export FORMULA_ROOT=.
+./compiler build src/driver --cache never -o text
+pin=$(./compiler source freeze src/driver -o driver.fms)
+./compiler source export driver.fms --syntax-digest "$pin" -o . --check
+rm -r -- src library
+./compiler build driver.fms --syntax-digest "$pin" -o first
+./first build driver.fms --syntax-digest "$pin" -o second
+cmp text first
+cmp first second
+./second source export driver.fms --syntax-digest "$pin" -o restored
+./second source export driver.fms --syntax-digest "$pin" -o restored --check
+```
+
+For an optimized build, repeat the example in a fresh directory. Add `--release` to `source freeze` and each `build`.
+Use the compiler revision that wrote the graph. The graph schema depends on compiler syntax kinds.
+The size limit is 256 MiB. The profile targets native executables with default collections and no nested workspaces.
+It preserves the selected build inputs only. It excludes unused files, other targets and project history.
+Use a new directory for export. The exporter maps an external built-in standard library to `library/`.
+Other exported inputs must lie inside the working directory used for capture.
+
+## Editable snapshot limits
 
 - A project holds up to 64 modules and accepts up to 16 MiB of text. Without `--project` or `--module`, directory conversion handles independent files.
 - For independent files and `--module`, procedures take at most one `int` and return one `int` expression.

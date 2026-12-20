@@ -1,0 +1,139 @@
+#module checker
+
+#import "std:bytes"
+#import "std:hash/blake3"
+#import "std:memory"
+#import "std:strings"
+
+Frozen_File :: struct {
+	path: string,
+	data: []u8,
+}
+
+MAX_FROZEN_BYTES :: 256 * 1024 * 1024
+
+@(private = "file")
+FROZEN_HEADER :: "FMS\x05GRAPH\x01"
+
+@(private)
+frozen_read_u32 :: proc(reader: ^bytes.Byte_Reader) -> (value: u32, ok: bool) {
+	data := bytes.read_bytes(reader, 4) or_return
+	return bytes.unchecked_get_u32_le(data), true
+}
+
+@(private)
+frozen_read_u64 :: proc(reader: ^bytes.Byte_Reader) -> (value: u64, ok: bool) {
+	data := bytes.read_bytes(reader, 8) or_return
+	return bytes.unchecked_get_u64_le(data), true
+}
+
+@(private)
+frozen_write_bool :: proc(writer: ^bytes.Byte_Writer, value: bool) -> bool {
+	return bytes.write_u8(writer, u8(value))
+}
+
+@(private)
+frozen_read_bool :: proc(reader: ^bytes.Byte_Reader) -> (value: bool, ok: bool) {
+	raw := bytes.read_u8(reader) or_return
+	return raw == 1, raw <= 1
+}
+
+@(private)
+frozen_write_text :: proc(writer: ^bytes.Byte_Writer, text: string) -> bool {
+	return len(text) <= MAX_FROZEN_BYTES && bytes.write_u32_le(writer, u32(len(text))) &&
+	bytes.write_bytes(writer, transmute([]u8) text)
+}
+
+@(private)
+frozen_read_text :: proc(reader: ^bytes.Byte_Reader) -> (text: string, ok: bool) {
+	count := frozen_read_u32(reader) or_return
+	data  := bytes.read_bytes(reader, int(count)) or_return
+	return string(data), true
+}
+
+// Keep the checked program alive while writing the resources discovered by #load.
+freeze_syntax :: proc(snapshot: ^Syntax_Snapshot, checked: ^Program, folder: string) -> (data: []u8, ok: bool) {
+	if checked.error_count != 0 || checked.entry_symbol == 0 || checked.workspace_count != 0 ||
+	checked.load_input_failed.load(.Relaxed) != 0 || !path_is_absolute(folder) do return nil, false
+	storage := memory.arena_allocate_bytes_uninitialized(checked.arena, MAX_FROZEN_BYTES) or_return
+	writer  := bytes.writer_make(storage)
+	if !bytes.write_bytes(&writer, transmute([]u8) FROZEN_HEADER) || !frozen_write_text(&writer, folder) ||
+	!frozen_write_graph(&writer, &snapshot.graph) || !bytes.write_u32_le(&writer, checked.loaded_file_count) do return nil, false
+
+	for file in checked.loaded_files[:checked.loaded_file_count] {
+		if !frozen_write_text(&writer, file.path) || !frozen_write_text(&writer, string(file.bytes)) do return nil, false
+	}
+
+	return storage[:writer.position], true
+}
+
+// The external pin must come from a trusted builder. The wire fields borrow the pinned bytes.
+Frozen_Syntax :: struct {
+	@(private = "file") snapshot: Syntax_Snapshot,
+	@(private = "file") resources: []Loaded_File,
+	@(private = "file") folder: string,
+}
+
+read_frozen_syntax :: proc(data: []u8, pin: string, allocator: Allocator) -> (result: Frozen_Syntax, ok: bool) {
+	if len(data) > MAX_FROZEN_BYTES || len(pin) != 2 * blake3.DIGEST_SIZE || !strings.has_prefix(string(data), FROZEN_HEADER) do return {}, false
+	actual := blake3.digest_hex(blake3.hash_bytes(data))
+	if pin != string(actual[:]) do return {}, false
+	reader := bytes.reader_make(data[len(FROZEN_HEADER):])
+	folder := frozen_read_text(&reader) or_return
+	if !path_is_absolute(folder) do return {}, false
+	graph     := frozen_read_graph(&reader, allocator) or_return
+	resources := frozen_graph_table(Loaded_File, &reader, allocator, 8) or_return
+
+	for &resource in resources {
+		resource       = {}
+		resource.path  = frozen_read_text(&reader) or_return
+		contents      := frozen_read_text(&reader) or_return
+		resource.bytes = transmute([]u8) contents
+	}
+
+	if bytes.reader_remaining(&reader) != 0 do return {}, false
+	return {snapshot = {.graph}, .resources, .folder}, true
+}
+
+load_frozen_syntax :: proc(program: ^Program, frozen: ^Frozen_Syntax) -> bool {
+	graph := &frozen.snapshot.graph
+	if program.target_os != graph.target_os || program.target_arch != graph.target_arch ||
+	program.os_minimum != graph.os_minimum || program.release_mode != graph.release_mode ||
+	program.no_simd || program.define_count != 0 || program.impure_mode do return false
+	return load_syntax_snapshot(program, &frozen.snapshot) && frozen_bind_resources(program, frozen.resources)
+}
+
+// Synthetic prelude units are already in the compiler. Export physical inputs only.
+frozen_files :: proc(frozen: ^Frozen_Syntax, arena: ^memory.Arena) -> (files: []Frozen_File, ok: bool) {
+	sources := frozen.snapshot.graph.files
+	result  := memory.arena_allocate_slice(arena, Frozen_File, len(sources) + len(frozen.resources)) or_return
+	count   := 0
+
+	for file in sources {
+		if !file.source_input do continue
+		result[count] = {path = file.path, data = transmute([]u8) file.ast.source}
+		count        += 1
+	}
+
+	for resource in frozen.resources {
+		result[count] = {path = resource.path, data = resource.bytes}
+		count        += 1
+	}
+
+	for &file in result[:count] {
+		if path_is_absolute(file.path) {
+			relative := path_relative(arena, frozen.folder, file.path) or_return
+			if strings.has_prefix(relative, "../") {
+				for collection in frozen.snapshot.graph.collections {
+					if collection.origin != .Builtin || collection.name != "std" || !path_is_absolute(collection.path) do continue
+					member := path_relative(arena, path_normalize(arena, collection.path), file.path) or_return
+					if !strings.has_prefix(member, "../") && member != ".." do relative = path_join(arena, "library", member)
+				}
+			}
+			file.path = relative
+		}
+		if file.path == "" || file.path == ".." || strings.has_prefix(file.path, "../") do return nil, false
+	}
+
+	return result[:count], true
+}
