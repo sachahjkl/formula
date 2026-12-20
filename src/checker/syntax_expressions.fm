@@ -20,7 +20,7 @@ syntax_integer :: proc(ast: ^parser.Ast, node: parser.Ast_Node) -> (value: u64, 
 	return value, ok && value <= u64(I64_MAX)
 }
 
-@(private = "file")
+@(private)
 syntax_expression_id :: proc(file_slot: int, node_index: u32) -> u64 {
 	return (u64(file_slot + 1) << 32) | u64(node_index)
 }
@@ -56,22 +56,97 @@ syntax_expressions :: proc(frozen: ^Frozen_Syntax, allocator: Allocator) -> (ite
 	return result, true
 }
 
-syntax_location :: proc(frozen: ^Frozen_Syntax, id: u64) -> (path: string, offset: u32) {
+@(private = "file")
+syntax_node_token :: proc(file: ^Source_File, node_index: u32) -> (token: lexer.Token, ok: bool) {
+	if node_index == parser.NO_NODE || node_index >= file.ast.node_count do return
+	node := file.ast.nodes[node_index]
+	if node.kind == .Invalid || int(node.token) >= len(file.ast.tokens) do return
+	return file.ast.tokens[node.token], true
+}
+
+@(private = "file")
+syntax_input_file :: proc(frozen: ^Frozen_Syntax, id: u64) -> (file: ^Source_File, ok: bool) {
 	if frozen == nil do return
 	files       := frozen.snapshot.graph.files
 	file_number := int(id >> 32)
 	if file_number == 0 || file_number > len(files) do return
-	file       := &files[file_number - 1]
-	node_index := u32(id & U32_MASK)
-	if !file.source_input || node_index == parser.NO_NODE || node_index >= file.ast.node_count do return
-	node        := file.ast.nodes[node_index]
-	_, eligible := syntax_integer(&file.ast, node)
-	if !eligible do return
-	return file.path, file.ast.tokens[node.token].start
+	file = &files[file_number - 1]
+	return file, file.source_input
+}
+
+// Returns the path and token offset of a node in a captured source file.
+syntax_location :: proc(frozen: ^Frozen_Syntax, id: u64) -> (path: string, offset: u32) {
+	file, found := syntax_input_file(frozen, id)
+	if !found do return
+	token, valid := syntax_node_token(file, u32(id & U32_MASK))
+	if !valid do return
+	return file.path, token.start
+}
+
+// Returns the identifier spelling of the node's token.
+syntax_name_at :: proc(frozen: ^Frozen_Syntax, id: u64) -> (name: string, ok: bool) {
+	file  := syntax_input_file(frozen, id) or_return
+	token := syntax_node_token(file, u32(id & U32_MASK)) or_return
+	if token.kind != .Identifier do return
+	return lexer.token_text(file.ast.source, token), true
+}
+
+apply_syntax_expressions :: proc(frozen: ^Frozen_Syntax, items: []structured.Expression, allocator: Allocator) -> bool {
+	return syntax_apply_replacements(frozen, items, false, allocator)
+}
+
+// Replaces identifier tokens at the given node IDs. The IDs must be in strictly ascending order.
+apply_syntax_names :: proc(frozen: ^Frozen_Syntax, replacements: []structured.Expression, allocator: Allocator) -> bool {
+	return syntax_apply_replacements(frozen, replacements, true, allocator)
+}
+
+@(private = "file")
+syntax_match_integers :: proc(file: ^Source_File, file_slot: int, items: []structured.Expression) -> (count: int, changed, ok: bool) {
+	for node_index in 1..<file.ast.node_count {
+		value := syntax_integer(&file.ast, file.ast.nodes[node_index]) or_continue
+		if count == len(items) do return
+		item := items[count]
+		if item.id != syntax_expression_id(file_slot, node_index) || item.kind != .Integer ||
+		item.name != "" || item.value > u64(I64_MAX) do return
+		changed = changed || item.value != value
+		count  += 1
+	}
+
+	return count, changed, true
+}
+
+@(private = "file")
+syntax_match_names :: proc(file: ^Source_File, file_slot: int, items: []structured.Expression) -> (count: int, changed, ok: bool) {
+	for item, index in items {
+		if item.id >> 32 != u64(file_slot + 1) do break
+		if index > 0 && item.id <= items[index - 1].id do return
+		node_index := u32(item.id & U32_MASK)
+		token      := syntax_node_token(file, node_index) or_return
+		if token.kind != .Identifier || file.ast.nodes[node_index].kind == .File ||
+		len(item.name) > MAX_FROZEN_BYTES || !lexer.valid_identifier(item.name) do return
+		previous := lexer.token_text(file.ast.source, token)
+		if previous != item.name {
+			// These identifiers affect the loader's context and type information hints.
+			for spelling in string.[previous, item.name] {
+				switch spelling {
+				case "context_default", "any", "typeid_of", "type_info", "typeid": return
+				case:
+				}
+			}
+
+			// A name touching a number can become its exponent or base prefix.
+			if token.start != 0 && file.ast.source[token.start - 1] >= '0' && file.ast.source[token.start - 1] <= '9' do return
+			changed = true
+		}
+		count += 1
+	}
+
+	return count, changed, true
 }
 
 // Keep unchanged tables shared. Publish the new file table only after every edit succeeds.
-apply_syntax_expressions :: proc(frozen: ^Frozen_Syntax, items: []structured.Expression, allocator: Allocator) -> bool {
+@(private = "file")
+syntax_apply_replacements :: proc(frozen: ^Frozen_Syntax, items: []structured.Expression, names: bool, allocator: Allocator) -> bool {
 	if frozen == nil do return false
 	files := frozen.snapshot.graph.files
 	updated_files: []Source_File
@@ -79,26 +154,23 @@ apply_syntax_expressions :: proc(frozen: ^Frozen_Syntax, items: []structured.Exp
 
 	for &file, file_slot in files {
 		if !file.source_input do continue
-		first   := index
-		changed := false
-
-		for node_index in 1..<file.ast.node_count {
-			value := syntax_integer(&file.ast, file.ast.nodes[node_index]) or_continue
-			if index == len(items) do return false
-			item := items[index]
-			if item.id != syntax_expression_id(file_slot, node_index) || item.kind != .Integer ||
-			item.name != "" || item.value > u64(I64_MAX) do return false
-			changed = changed || item.value != value
-			index  += 1
+		first := index
+		count: int
+		changed, matched: bool
+		if names {
+			count, changed, matched = syntax_match_names(&file, file_slot, items[index:])
+		} else {
+			count, changed, matched = syntax_match_integers(&file, file_slot, items[index:])
 		}
-
+		if !matched do return false
+		index += count
 		if !changed do continue
 		if updated_files == nil {
 			copied, failure := slice.clone(files, allocator)
 			if failure != .None do return false
 			updated_files = copied
 		}
-		if !syntax_update_file(&updated_files[file_slot], items[first:index], allocator) do return false
+		if !syntax_update_file(&updated_files[file_slot], items[first:index], names, allocator) do return false
 	}
 
 	if index != len(items) do return false
@@ -110,6 +182,7 @@ apply_syntax_expressions :: proc(frozen: ^Frozen_Syntax, items: []structured.Exp
 Syntax_Replacement :: struct {
 	token_index, old_end, new_length: u32,
 	value: u64,
+	name:  string,
 	shift: int,
 }
 
@@ -125,22 +198,32 @@ syntax_replacement_end_less :: proc(left, right: Syntax_Replacement) -> bool {
 
 @(private = "file")
 syntax_shift_offset :: proc(replacements: []Syntax_Replacement, offset: u32) -> u32 {
-	// No syntax span boundary lies inside an integer token.
+	// No syntax span boundary lies inside an edited token.
 	index := sort.upper_bound(replacements, Syntax_Replacement {old_end = offset}, syntax_replacement_end_less)
 	if index == 0 do return offset
 	return u32(int(offset) + replacements[index - 1].shift)
 }
 
 @(private = "file")
-syntax_update_file :: proc(file: ^Source_File, items: []structured.Expression, allocator: Allocator) -> (ok: bool) {
+syntax_replacement_text :: proc(replacement: Syntax_Replacement, buffer: []u8) -> (text: string, ok: bool) {
+	if replacement.name != "" do return replacement.name, true
+	return strconv.format_u64(buffer, replacement.value)
+}
+
+@(private = "file")
+syntax_update_file :: proc(file: ^Source_File, items: []structured.Expression, names: bool, allocator: Allocator) -> (ok: bool) {
 	original := file.ast
 	replacements, failure := memory.make_slice_non_zeroed(Syntax_Replacement, len(items), allocator)
 	if failure != .None do return
 	defer memory.free_slice(replacements, allocator)
 
 	for item, index in items {
-		node_index         := u32(item.id & U32_MASK)
-		replacements[index] = {token_index = original.nodes[node_index].token, value = item.value}
+		node_index := u32(item.id & U32_MASK)
+		replacements[index] = {
+			token_index = original.nodes[node_index].token,
+			value       = 0 if names else item.value,
+			name        = item.name,
+		}
 	}
 
 	sort.heap_sort(replacements, syntax_replacement_token_less)
@@ -150,14 +233,15 @@ syntax_update_file :: proc(file: ^Source_File, items: []structured.Expression, a
 
 	for replacement, index in replacements {
 		if index > 0 && replacement.token_index == replacements[index - 1].token_index {
-			if replacement.value != replacements[index - 1].value do return
+			previous := replacements[index - 1]
+			if replacement.value != previous.value || replacement.name != previous.name do return
 			continue
 		}
 		token := original.tokens[replacement.token_index]
-		text  := strconv.format_u64(buffer, replacement.value) or_return
+		text  := syntax_replacement_text(replacement, buffer) or_return
 		if text == lexer.token_text(original.source, token) do continue
 		end := token.start + token.length
-		if replacement.value == 0 && int(end) < len(original.source) {
+		if !names && replacement.value == 0 && int(end) < len(original.source) {
 			// A zero next to a base marker changes the token kind or its boundaries.
 			switch original.source[end] {
 			case 'x', 'X', 'b', 'B', 'o', 'O', 'h', 'H': return
@@ -172,6 +256,7 @@ syntax_update_file :: proc(file: ^Source_File, items: []structured.Expression, a
 		count += 1
 	}
 
+	if count == 0 do return true
 	updated_length := len(original.source) + shift
 	if updated_length > MAX_FROZEN_BYTES do return
 	updated, source_error := memory.make_slice_non_zeroed(u8, updated_length, allocator)
@@ -187,7 +272,7 @@ syntax_update_file :: proc(file: ^Source_File, items: []structured.Expression, a
 		if replacement_index == count || int(replacements[replacement_index].token_index) != token_index do continue
 		replacement := replacements[replacement_index]
 		new_cursor  += copy(updated[new_cursor:], original_bytes[old_cursor:start])
-		text        := strconv.format_u64(buffer, replacement.value) or_return
+		text        := syntax_replacement_text(replacement, buffer) or_return
 		new_cursor  += copy(updated[new_cursor:], transmute([]u8) text)
 		old_cursor   = int(replacement.old_end)
 		token.length = replacement.new_length
@@ -225,6 +310,11 @@ syntax_shift_file_spans :: proc(file: ^Source_File, replacements: []Syntax_Repla
 			record.name_start = syntax_shift_offset(replacements, record.name_start)
 			record.span_start = syntax_shift_offset(replacements, record.span_start)
 			record.span_end   = syntax_shift_offset(replacements, record.span_end)
+			index := sort.lower_bound(replacements, Syntax_Replacement {token_index = record.token}, syntax_replacement_token_less)
+			if index < len(replacements) && replacements[index].token_index == record.token && replacements[index].name != "" {
+				record.name_length = replacements[index].new_length
+				record.name_hash   = symbol_name_hash(replacements[index].name)
+			}
 		}
 
 		chunk = records

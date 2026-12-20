@@ -1,0 +1,183 @@
+#module checker
+
+#import "../structured"
+#import "std:collections"
+#import "std:lang/lexer"
+#import "std:lang/parser"
+#import "std:memory"
+#import "std:slice"
+#import "std:sort"
+
+Syntax_Reference :: struct {
+	id, owner, target: u64,
+}
+
+Syntax_Bindings :: struct {
+	declarations: []structured.Expression,
+	references:   []Syntax_Reference,
+}
+
+@(private)
+SYNTAX_AMBIGUOUS_NODE :: 0xFFFF_FFFF
+
+@(private = "file")
+Syntax_Binding_Token :: struct {
+	owner, reference, symbol: u32,
+}
+
+@(private = "file")
+syntax_declaration_kind :: proc(symbol: ^Symbol_Info, node: parser.Ast_Node) -> (kind: structured.Kind, allowed: bool) {
+	if symbol.removed || symbol.alias_target != 0 || symbol.name == "_" do return
+	if node.kind == .Decl_Const && symbol.kind == .Const do return .Constant, true
+	if node.kind != .Decl_Proc || symbol.kind != .Proc || node.c == parser.NO_NODE ||
+	!symbol.checked || symbol.is_polymorphic || symbol.is_expand || symbol.is_foreign ||
+	symbol.is_asm || symbol.is_export || symbol.is_init || symbol.is_test ||
+	symbol_has_link_name(symbol) do return
+	return .Procedure, true
+}
+
+@(private = "file")
+syntax_binding_spells :: proc(ast: ^parser.Ast, token_index: u32, name: string) -> bool {
+	if int(token_index) >= len(ast.tokens) do return false
+	token := ast.tokens[token_index]
+	return token.kind == .Identifier && lexer.token_text(ast.source, token) == name
+}
+
+@(private = "file")
+syntax_binding_owner :: proc(ast: ^parser.Ast, node_index: u32, tokens: []Syntax_Binding_Token) {
+	node := ast.nodes[node_index]
+	first := sort.lower_bound(ast.tokens, lexer.Token { start = node.span_start }, proc(left, right: lexer.Token) -> bool {
+			return left.start < right.start
+		})
+
+	for token_index in first..<len(tokens) {
+		if ast.tokens[token_index].start >= node.span_end do break
+		token      := &tokens[token_index]
+		token.owner = node_index if token.owner == parser.NO_NODE else SYNTAX_AMBIGUOUS_NODE
+	}
+}
+
+@(private = "file")
+syntax_binding_reference :: proc(program: ^Program, file: File_Id, ast: ^parser.Ast, node: parser.Ast_Node, symbol: ^Symbol_Info) -> bool {
+	if !syntax_binding_spells(ast, node.token, symbol.name) do return false
+	source := &program.files[file]
+	if node.kind == .Expr_Ident do return symbol.module_index == source.module_index
+	// A field index and a module symbol can have the same number in node_symbols.
+	if node.a == parser.NO_NODE || ast.nodes[node.a].kind != .Expr_Ident ||
+	source.node_types[node.a] != TYPE_INVALID do return false
+	alias         := lexer.token_text(ast.source, ast.tokens[ast.nodes[node.a].token])
+	module, found := lookup_import(program, file, alias, mark_used = false)
+	return found && module == symbol.module_index
+}
+
+@(private = "file")
+syntax_binding_references :: proc(program: ^Program, file_slot: int, ast: ^parser.Ast,
+	targets: []u64, items: ^collections.Array(Syntax_Reference), allocator: Allocator) -> bool {
+	file   := File_Id(file_slot)
+	source := &program.files[file]
+	tokens, failure := memory.make_slice(Syntax_Binding_Token, len(ast.tokens), allocator)
+	if failure != .None do return false
+
+	for node_index in u32(1)..<ast.node_count {
+		node     := ast.nodes[node_index]
+		symbol   := source.node_symbols[node_index]
+		checked  := source.ast.nodes[node_index]
+		recorded := false
+		if file_slot < len(program.syntax_uses) {
+			binding := program.syntax_uses[file_slot][node_index]
+			if binding == SYNTAX_AMBIGUOUS_NODE {
+				tokens[node.token].reference = SYNTAX_AMBIGUOUS_NODE
+				continue
+			}
+			if binding != 0 && (symbol == 0 || node_sym_is_comptime(symbol)) {
+				symbol   = binding
+				recorded = true
+			}
+		}
+		if checked.kind == .Field_Init && (checked.flags & parser.NODE_FLAG_FIELD_SHORTHAND) != 0 {
+			// The same token also names the field, so it cannot be a standalone reference.
+			tokens[node.token].reference = SYNTAX_AMBIGUOUS_NODE
+		}
+		if symbol == 0 || int(symbol) >= len(targets) || targets[symbol] == 0 do continue
+		if targets[symbol] == syntax_expression_id(file_slot, node_index) {
+			syntax_binding_owner(ast, node_index, tokens)
+			tokens[node.token].reference = SYNTAX_AMBIGUOUS_NODE
+			continue
+		}
+		if node.kind != .Expr_Ident && node.kind != .Expr_Selector && !(recorded && node.kind == .Type_Named) do continue
+		if checked.kind != node.kind || checked.token != node.token do continue
+		if recorded {
+			if !syntax_binding_spells(ast, node.token, program.symbols[symbol].name) do continue
+		} else if !syntax_binding_reference(program, file, ast, node, &program.symbols[symbol]) do continue
+		token := &tokens[node.token]
+		if token.reference == parser.NO_NODE {
+			token.reference = node_index
+			token.symbol    = symbol
+		} else if token.symbol != symbol {
+			token.reference = SYNTAX_AMBIGUOUS_NODE
+		}
+	}
+
+	for node_index in u32(1)..<ast.node_count {
+		token := tokens[ast.nodes[node_index].token]
+		if token.reference != node_index do continue
+		owner := u64(0)
+		if token.owner != parser.NO_NODE && token.owner != SYNTAX_AMBIGUOUS_NODE {
+			owner = syntax_expression_id(file_slot, token.owner)
+		}
+		item := Syntax_Reference {id = syntax_expression_id(file_slot, node_index), .owner, target = targets[token.symbol]}
+		if collections.array_append(items, item) != .None do return false
+	}
+
+	return true
+}
+
+// The caller checks this graph with one thread and keeps the frozen name spellings alive.
+syntax_bindings :: proc(frozen: ^Frozen_Syntax, program: ^Program, allocator: Allocator) -> (bindings: Syntax_Bindings, ok: bool) {
+	if frozen == nil || program == nil || program.error_count != 0 || program.table_full do return
+	files := frozen.snapshot.graph.files
+	if len(files) != int(program.syntax_file_count) || len(files) > int(program.file_count) do return
+
+	temporary := memory.arena_allocator(program.arena)
+	targets, target_error := memory.make_slice(u64, int(program.symbol_count), temporary)
+	if target_error != .None do return
+	declarations := collections.Array(structured.Expression) {allocator = temporary}
+
+	for &file, file_slot in files {
+		if !file.source_input do continue
+		source := &program.files[file_slot]
+		if !source.source_input || source.origin_file != File_Id(file_slot) || source.path != file.path ||
+		source.ast.source != file.ast.source || source.ast.node_count < file.ast.node_count ||
+		len(source.node_symbols) < int(file.ast.node_count) || len(source.node_types) < int(file.ast.node_count) do return
+
+		for node_index in u32(1)..<file.ast.node_count {
+			node := file.ast.nodes[node_index]
+			if node.kind != .Decl_Proc && node.kind != .Decl_Const do continue
+			symbol := source.node_symbols[node_index]
+			if symbol == 0 || symbol >= program.symbol_count do continue
+			entry := &program.symbols[symbol]
+			if entry.file_index != File_Id(file_slot) || entry.decl_node != node_index ||
+			entry.module_index != source.module_index || !syntax_binding_spells(&file.ast, node.token, entry.name) do continue
+			kind := syntax_declaration_kind(entry, node) or_continue
+			id   := syntax_expression_id(file_slot, node_index)
+			name := lexer.token_text(file.ast.source, file.ast.tokens[node.token])
+			item := structured.Expression {.id, .kind, .name}
+			if collections.array_append(&declarations, item) != .None do return
+			targets[symbol] = id
+		}
+	}
+
+	references := collections.Array(Syntax_Reference) {allocator = temporary}
+
+	for &file, file_slot in files {
+		if !file.source_input do continue
+		if !syntax_binding_references(program, file_slot, &file.ast, targets, &references, temporary) do return
+	}
+
+	result_declarations, declaration_error := slice.clone(declarations.data[:declarations.count], allocator)
+	if declaration_error != .None do return
+	defer if !ok do memory.free_slice(result_declarations, allocator)
+	result_references, reference_error := slice.clone(references.data[:references.count], allocator)
+	if reference_error != .None do return
+	return {declarations = result_declarations, references = result_references}, true
+}

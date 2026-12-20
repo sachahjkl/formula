@@ -4,7 +4,7 @@
 
 - To edit declarations by ID, use `source import`. `check`, `build` and `run` accept editable FMS v4 snapshots.
 - To rebuild a complete executable such as Formula itself, use [source freeze](#freeze-and-rebuild-the-compiler).
-  FMS v5 stores the syntax for one build configuration. You can [edit integer literals and merge revisions](#edit-a-compiler-graph).
+  FMS v5 stores the syntax for one build configuration. You can [rename declarations, edit integers and merge revisions](#edit-a-compiler-graph).
 
 Both readers pass syntax directly to the checker without parsing a text export.
 
@@ -307,9 +307,10 @@ Other exported inputs must lie inside the working directory used for capture.
 
 ## Edit a compiler graph
 
-Both profiles use the same expression IDs within a history, edit transactions, revision store and three-way conflict rules.
-In a complete graph, `show` lists editable decimal integer literals. Each entry gives the file path and current byte offset.
-An ID uses the file slot and syntax node index. Changing the number of digits preserves the ID.
+Both profiles share edit transactions, the revision store and three-way conflict rules.
+In a complete graph, `show` lists integer literals under `expressions` and indexed procedures and constants under `declarations`.
+Each entry gives its file path and current byte offset. The ID uses the file slot and syntax node index.
+Changing the length of a name or number preserves the ID.
 Keep IDs as strings. A new capture starts a new history.
 
 Run this example with `jq` after the compiler example, in the same temporary directory.
@@ -319,21 +320,25 @@ Use the trusted digest of the common parent for `merge`. For `checkout`, use the
 ```sh
 ./compiler source show driver.fms --syntax-digest "$pin" --format json > graph.json
 base=$(jq -r .snapshot graph.json)
-jq '.expressions[] | select(.path == "src/structured/document.fm")' graph.json
+publish=$(jq -er '.declarations[] | select(.path == "src/commands/source_graph.fm" and .name == "publish_graph").id' graph.json)
+units=$(jq -er '.declarations[] | select(.path == "src/structured/document.fm" and .name == "MAX_UNITS").id' graph.json)
+./compiler source callers driver.fms --syntax-digest "$pin" --id "$publish" --format json
+./compiler source dependencies driver.fms --syntax-digest "$pin" --id "$publish" --format json
 parent=$(./compiler source record driver.fms --syntax-digest "$pin" -o history)
 ```
 
-In this revision, the first `64` in that file sets the unit limit. The `96` sets the name limit.
-Change them in two independent copies. These lower limits apply only to the demonstration compiler.
+`callers` lists incoming references. `dependencies` lists outgoing references.
+Each reference has an occurrence ID, an owner ID and a target ID. Owner `0` means the enclosing declaration is outside the index.
+The `name` field identifies the other end of the reference when known.
+The following commands rename a procedure and a constant in separate revisions of the compiler.
 
 ```sh
-units=$(jq -r '[.expressions[] | select(.path == "src/structured/document.fm" and .value == "64")][0].id' graph.json)
-names=$(jq -r '[.expressions[] | select(.path == "src/structured/document.fm" and .value == "96")][0].id' graph.json)
-left=$(./compiler source edit driver.fms --syntax-digest "$pin" --base "$base" --id "$units" --set 9 -o left.fms)
-right=$(./compiler source edit driver.fms --syntax-digest "$pin" --base "$base" --id "$names" --set 95 -o right.fms)
+left=$(./compiler source edit driver.fms --syntax-digest "$pin" --base "$base" --id "$publish" --set publish_syntax_graph -o left.fms)
+right=$(./compiler source edit driver.fms --syntax-digest "$pin" --base "$base" --id "$units" --set MAX_PROJECT_UNITS -o right.fms)
 a=$(./compiler source record left.fms --syntax-digest "$left" --revision "$parent" -o history)
 b=$(./compiler source record right.fms --syntax-digest "$right" --revision "$parent" -o history)
 merged=$(./compiler source merge history --syntax-digest "$pin" --revision "$a" --other "$b" -o merged.fms)
+./compiler source callers merged.fms --syntax-digest "$merged" --id "$units" --format json
 ./compiler build merged.fms --syntax-digest "$merged" -o edited
 ./edited build merged.fms --syntax-digest "$merged" -o repeated
 cmp edited repeated
@@ -341,8 +346,15 @@ cmp edited repeated
 
 `edit` also accepts repeated `--change ID=value` flags. The checker verifies the complete program before publication.
 The merge replays each child on the parent and compares all encoded bytes. Two different replacements at one ID conflict.
-Each graph revision stores a complete snapshot. Only the canonical decimal literals from `0` through `9223372036854775807` are editable.
-The graph reader preserves all other syntax. Declaration renames, the visual editor and dependency queries still require the compact profile.
+Each graph revision stores a complete snapshot. Integer edits accept canonical decimal literals from `0` through `9223372036854775807`.
+
+The checker rebuilds the reference index for the captured configuration. Inspect only trusted programs: checking can execute compile-time code.
+Renaming updates the declaration and its resolved uses. The command rejects a change to an indexed binding or the entry point.
+It preserves comments, strings and unrelated uses of the same spelling.
+The index covers module constants and ordinary checked procedures. It excludes foreign, exported, generic and generated procedures.
+Unchecked branches and uses without a recorded binding stay outside the index. Check other configurations separately.
+Names that change lexer hints, including `typeid` and `context_default`, are reserved for these edits.
+The visual editor and transitive `trace` still require the compact profile.
 
 ## Compact snapshot limits
 

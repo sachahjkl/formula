@@ -551,3 +551,18 @@ Require a trusted syntax digest for a graph input. For stored graphs use the tru
 Each binds the parent and the snapshot. Verify both before decoding. Never trust a digest read solely from the store.
 To merge siblings, replay their expression values on the parent and require the exact child bytes.
 This rejects unrelated changes to syntax, configuration, layout and resources, even when all editable IDs match.
+
+## Resolved graph declarations
+
+Give a module declaration the ID of its original syntax node. Give each reference its own node ID.
+Rebuild the index from the closed checker run, using the unchecked syntax for token locations.
+Keep transient symbol numbers out of the graph. Use a single checking thread when comparing bindings.
+Start with named procedures and constants. Preserve the declaration slot across a rename and across sibling merges.
+Only rewrite a token when the checker bound that occurrence to the selected declaration.
+Leave strings, comments and homonyms alone. Expose references in both directions, including their owning declaration when known.
+Keep this index specific to the captured configuration. Unchecked branches have no proven bindings.
+Reject a rename when rechecking fails or a resolved occurrence changes target.
+Replay declaration names and integer values together on the parent before accepting a child.
+Keep spelling, prepared name hashes and all spans consistent with a fresh capture.
+During indexing only, record integer constant lookups in a separate table. A folded value in the normal
+node table can hide the declaration used by an array length or another constant. Do not change evaluation results.
