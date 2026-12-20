@@ -19,6 +19,11 @@ Each compiler module directory contains a `doc.fm` file with a `/* ... */` Markd
 
 ## Bootstrap verification (zero-C seed + debug and release fixed points)
 
+For native Windows qualification, dispatch `ci.yml` with `windows_only` on the candidate branch.
+Run the same Windows job as a full build, including the seed chain, both fixed points and the linker test.
+Keep the release objects from the worker retry step for byte comparisons with Linux hosts.
+This dispatch skips the Linux job and both fuzz jobs so it consumes no campaign seeds.
+
 1. **Zero-C Seed -> Bootstrap**: `bootstrap/` (`hex0 -> hex2 -> m0 -> proto -> bridge -> seed`) compiles `src/bootstrap` into `build/bootstrap/stages/bootstrap[.exe]` with zero C compiler, assembler, or linker.
 2. **Debug Fixed Point**: `bootstrap --threads 1` compiles `src/driver` into `debug-1`, and `debug-1` compiles `src/driver` into `debug-2`. `debug-1` and `debug-2` MUST be identical byte for byte, then copied to `build/formula-debug[.exe]`.
 3. **Release Fixed Point**: `debug-1 build --release` compiles `src/driver` into `release-1`, and `release-1 build --release` compiles `src/driver` into `release-2`. `release-1` and `release-2` MUST be identical byte for byte, then copied to `build/formula[.exe]`. Their size is no check: debug selects the IR with no pass, and release inlines, unrolls and vectorises, so its code can be larger than the debug code.
