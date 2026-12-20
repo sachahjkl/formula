@@ -187,8 +187,8 @@ Physical offsets, pack names, compression, thread scheduling, machine paths and 
 Use a distinct BLAKE3 domain for the object contract. Cover schema, kind, payload length and canonical payload.
 Exclude the digest field itself. Never use an embedded digest alone to establish trust.
 Keep the external digest of a portable file separate from the snapshot root, element IDs and revision address.
-Today `src/structured/history.fm` uses `formula structured snapshot v1` and `formula structured revision v1`.
-The latter covers exactly one parent and the snapshot. Do not reinterpret those bytes as a multiple-parent record.
+Keep `formula structured snapshot v1` for snapshots. Replace the former 64-byte revision with the schema 1 revision object below.
+Never reinterpret an old revision as a multiple-parent record.
 
 Before committing the new codec, fix the exact magic, domain strings, nested layouts, count limits and container table order.
 Publish byte vectors for an empty unit, non-ASCII identifier, token zero, repeated occurrence, resource with a zero byte and a two-parent revision.
@@ -214,7 +214,9 @@ An address has 32 raw bytes. Zero is reserved. All integer fields use little-end
   Validate the virtual path before applying host export restrictions such as Windows device names.
   Absence requires zero bytes. A present empty file differs from an observed absence.
   The two examples use `a.bin`. The present resource contains `41 00 42`.
-- Revision: `u32` parent count, ordered distinct parent addresses, program address, change set address.
+- Revision: `u32` parent count (0, 1 or 2), ordered distinct nonzero parent addresses, snapshot address, change set address.
+  The snapshot digest covers the complete portable pack or editable document. Zero denotes an absent external change set.
+  Current writers store the resolved state in the snapshot. Readers of the history reject unresolved external change sets.
   The example uses repeated bytes 11, 22, 33 and 44 in hex. These are stand-in addresses for a record test.
   A closure reader must reject the example without its referenced objects.
 
@@ -617,14 +619,18 @@ The earlier 1.54 s result used the smaller FMS v5 input. This change does not cl
 
 ## Divergence and qualification
 
-Today A can have sibling revisions B and C. Reapply each transaction to A. Compare all encoded bytes against the trusted children.
+For heads B and C, find their unique best common ancestor A. Reapply each graph transaction to A.
+Compare all encoded bytes against the trusted children. Refuse changes that cannot be replayed exactly.
 For example, B renames `pair_make` and C replaces `19` with `20`. The combined call is `make_pair(20, 23)`.
 Identical changes coalesce. Two different replacements of one ID conflict. A removed donor, overlapping cuts or captured name must fail.
-A successful sibling merge currently yields a snapshot. Do not describe that result as a stored two-parent revision.
-
-The target stores ordered parents. A root has none. A normal edit has one. A merge records both heads and its resolved changes.
-Find a common ancestor, preserve first-parent order and avoid implicit choices when several best bases exist.
-Until a policy for ambiguous bases is tested, require an explicit verified base or report ambiguity.
+Store the checked result as a two-parent revision. Preserve command order: Undo follows the first parent.
+Both parents participate in ancestor discovery. A root has no parents. A normal edit has one.
+Use the immutable revision address as the visited key. Read only reachable metadata and bound the walk to 65,536 distinct revisions.
+Propagate reachability from both heads in child-before-parent order. A common ancestor is best if no descendant is also common.
+Reject missing or corrupt metadata, cycles, unrelated roots, duplicate heads and multiple best bases.
+The graph pin must match the selected base before checking or running any compile-time code.
+Publish immutable data before the revision. A checkout verifies the requested revision and its own snapshot independently.
+Deleting an ancestor record must prevent further merges through it but must not prevent checkout of an intact descendant.
 Check the merged program again even if both children compiled. Keep declaration identity, content address and revision address separate.
 
 | Test | Required observation |

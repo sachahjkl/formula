@@ -26,7 +26,7 @@ Each step adds one capability to a compiler that works, and has the measures tha
 
 ## Later
 
-- **Reuse analysis across edits.** Qualify merges with multiple parents and incremental queries against full replay. Measure large histories and changed declarations before selecting finer storage units. See [qualification gates](src/md/features/source_architecture.md).
+- **Reuse analysis across edits.** Compare incremental queries against full replay. Measure large histories and changed declarations before selecting finer storage units. See [qualification gates](src/md/features/source_architecture.md).
 
 - **0.28: publish the reference and test onboarding.** Check all examples and search results against the shipped compiler. Have a new user create, build, debug and distribute an application with pinned dependencies from a clean checkout.
 - **0.29: qualify the ecosystem.** Record the exact compiler, dependencies, platforms and results for Formula, Modus, Trame and all Froment applications. Include Wren memory checks, Plume editing, Classeur asynchronous file operations and Ivoire audio.

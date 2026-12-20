@@ -241,7 +241,7 @@ Coordinate changes to shared checker files with the Formula qualification sessio
 4. Retire v4 after the pack covers file, module, project, comments, drafts, portable graph, resources, edits, branches and CLI examples.
    Remove obsolete tests only after their guarantees have equivalent coverage. Refresh the guide, package and hook together.
 5. Share declarations across revisions. Add packs, branch publication, recovery and compaction. Run the failure matrix in [source storage](../data/source_store.md).
-6. Generalize sibling merge to a revision DAG. Qualify many-parent histories, concurrent writers, long chains, divergent branches and recovery.
+6. Follow both ordered parents in the revision DAG. Qualify concurrent writers, long chains, divergent branches and recovery.
 7. Add incremental invalidation after measuring full checks. Compare every reused answer with a clean check. Include negative lookups, load observations, target, definitions and compiler revision.
    Measure changed objects, bytes written, peak memory, latency and query work on the compiler, large procedures and repeated copies. Keep timing opt-in.
 

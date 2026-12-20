@@ -24,7 +24,7 @@ Source_Options :: struct {
 	project: bool,
 	@(command_line.Flag {help = "Preserve the files, comments and private scopes of one module"})
 	module: bool,
-	@(command_line.Flag {value_name = "digest", help = "Trusted graph digest (parent digest for merge)"})
+	@(command_line.Flag {value_name = "digest", help = "Trusted graph digest (common ancestor digest for merge)"})
 	syntax_digest: string,
 	@(command_line.Flag {help = "Freeze a self-contained tree without the build directory in loader paths"})
 	portable: bool,
@@ -50,7 +50,7 @@ Source_Options :: struct {
 	base: string,
 	@(command_line.Flag {value_name = "address", help = "Revision to check out, or optional parent for record"})
 	revision: string,
-	@(command_line.Flag {value_name = "address", help = "Sibling revision to merge with --revision"})
+	@(command_line.Flag {value_name = "address", help = "Second revision to merge with --revision"})
 	other: string,
 }
 
@@ -228,15 +228,21 @@ source_merge :: proc(options: Source_Options, streams: Streams, arena: ^memory.A
 	options.check || options.id != "" || options.base != "" || options.set != "" {
 		return source_failure(streams, options.action, "expected store --revision <address> --other <address> -o <snapshot.fms> for ", 2)
 	}
-	if options.syntax_digest != "" do return source_graph_merge(options, left, right, streams, arena)
-	original, first_document, second_document: structured.Document
-	first, _, first_ok   := source_files.read_revision(options.input, left, allocator, &first_document)
-	second, _, second_ok := source_files.read_revision(options.input, right, allocator, &second_document)
-	zero: blake3.Digest
-	if !first_ok || !second_ok || first.parent == zero || first.parent != second.parent {
-		return source_failure(streams, options.input, "expected two stored revisions with a common direct parent in ")
+	base, failure := source_files.common_ancestor(options.input, left, right, allocator)
+	if failure != .None {
+		message := "missing or corrupt revision in "
+		if failure == .Ambiguous do message = "multiple best common ancestors in "
+		if failure == .Unrelated do message = "no common ancestor in "
+		if failure == .Same_Head do message = "expected distinct merge heads in "
+		if failure == .Limit do message = "revision traversal limit exceeded in "
+		return source_failure(streams, options.input, message)
 	}
-	_, _, found := source_files.read_revision(options.input, first.parent, allocator, &original)
+	if options.syntax_digest != "" do return source_graph_merge(options, left, right, base, streams, arena)
+	original, first_document, second_document: structured.Document
+	_, _, first_ok  := source_files.read_revision(options.input, left, allocator, &first_document)
+	_, _, second_ok := source_files.read_revision(options.input, right, allocator, &second_document)
+	if !first_ok || !second_ok do return source_failure(streams, options.input, "invalid merge head in ")
+	_, _, found := source_files.read_revision(options.input, base, allocator, &original)
 	if !found do return source_failure(streams, options.input, "missing or corrupt parent in ")
 	merged, conflict, ok := structured.merge(original, first_document, second_document, allocator)
 	if !ok {
@@ -245,11 +251,11 @@ source_merge :: proc(options: Source_Options, streams: Streams, arena: ^memory.A
 		id, _ := strconv.format_u64(buffer, conflict)
 		return source_failure(streams, id, "merge conflict at ID ")
 	}
-	return source_checked_output(merged, options.out, streams, arena)
+	return source_checked_output(merged, options.out, streams, arena, options.input, left, right)
 }
 
 @(private = "file")
-source_checked_output :: proc(document: structured.Document, destination: string, streams: Streams, arena: ^memory.Arena) -> Source_Result {
+source_checked_output :: proc(document: structured.Document, destination: string, streams: Streams, arena: ^memory.Arena, store: string = "", left, right: blake3.Digest = {}) -> Source_Result {
 	program, created := checker.program_create(arena)
 	if !created do return { exit_code = arena_failed(streams) }
 	defer checker.program_destroy(&program)
@@ -259,7 +265,15 @@ source_checked_output :: proc(document: structured.Document, destination: string
 	}
 	allocator       := memory.arena_allocator(arena)
 	output, encoded := structured.encode(document, allocator)
-	if !encoded || !objects.write_new(destination, output, allocator) do return source_failure(streams, destination, "cannot create new snapshot: ")
+	if !encoded do return source_failure(streams, destination, "cannot encode snapshot: ")
+	revision: structured.Revision
+	if store != "" {
+		stored: bool
+		revision, stored = source_files.store_revision(store, output, left, allocator, right)
+		if !stored do return source_failure(streams, store, "cannot store merge in ")
+	}
+	if !objects.write_new(destination, output, allocator) do return source_failure(streams, destination, "cannot create new snapshot: ")
+	if store != "" do return report_revision(revision, streams, allocator)
 	return {}
 }
 
@@ -297,6 +311,10 @@ source_revision :: proc(options: Source_Options, streams: Streams, allocator: Al
 		revision, stored = source_files.store_revision(options.out, data, address, allocator)
 		if !stored do return source_failure(streams, options.out, "cannot store revision; check the parent and store: ")
 	}
+	return report_revision(revision, streams, allocator)
+}
+
+report_revision :: proc(revision: structured.Revision, streams: Streams, allocator: Allocator, pin: string = "") -> Source_Result {
 	digest := blake3.digest_hex(revision.address)
 	if streams.format == .Text {
 		artifact(streams, string(digest[:]))
@@ -304,11 +322,16 @@ source_revision :: proc(options: Source_Options, streams: Streams, allocator: Al
 	} else {
 		parent   := blake3.digest_hex(revision.parent)
 		snapshot := blake3.digest_hex(revision.snapshot)
-		output   := strings.builder_make(256, allocator)
+		output   := strings.builder_make(512, allocator)
 		writer   := json.writer_make_builder(&output)
 		_         = json.write_object_begin(&writer)
 		inspection_json_text(&writer, "revision", string(digest[:]))
 		inspection_json_text(&writer, "parent", string(parent[:]))
+		if revision.second_parent != (blake3.Digest {}) {
+			second := blake3.digest_hex(revision.second_parent)
+			inspection_json_text(&writer, "second_parent", string(second[:]))
+		}
+		if pin != "" do inspection_json_text(&writer, "blake3", pin)
 		inspection_json_text(&writer, "snapshot", string(snapshot[:]))
 		if json.write_object_end(&writer) != .None || strings.builder_write_byte(&output, '\n') != .None do return { exit_code = arena_failed(streams) }
 		artifact(streams, strings.to_string(&output))

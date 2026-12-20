@@ -231,7 +231,8 @@ If an object already exists, the store compares its bytes with the candidate.
 If the bytes differ, the write fails and leaves the existing object intact.
 Keep an independent backup against disk failure or power loss.
 
-For compact documents, the store deduplicates whole snapshots. A revision address covers the parent and the snapshot.
+For compact documents, the store deduplicates whole snapshots. A revision address covers the ordered parents and the snapshot.
+The new history format rejects old 64-byte revision records. Keep exported snapshots before replacing an older compiler.
 A snapshot address covers the encoded document, including its IDs. Use this address for `edit --base`.
 The content digest ignores editor IDs. A resolved digest compares a procedure body and its selected callees, including recursive groups.
 The resolved digest excludes procedure names. Do not use it to identify an exported symbol or authorize build reuse.
@@ -248,9 +249,16 @@ formula run merged.fms
 ```
 
 The result is 58: `square(7) + 9`. Reversing the inputs produces identical bytes.
-Both revisions must have the same direct parent and preserve the original IDs, order, signatures and call targets.
+Both revisions must preserve the original IDs, order, signatures and call targets.
+The command follows both parents and selects the common ancestor that has no other common descendant.
+If the heads coincide, have unrelated roots or have several best common ancestors, the command stops.
+The walk checks up to 65,536 distinct revision records. A missing ancestor stops the merge.
+You can still check out an intact descendant without that ancestor.
 If both edits change one ID differently, the command reports the ID and writes nothing.
-The compiler checks the combined document before saving a new snapshot. The command leaves the revision store unchanged.
+The compiler checks the combined document and stores a revision before writing the output file.
+If the output file already exists, retry with a new filename. The same inputs produce the same revision.
+For compact documents, the command prints the revision address. Undo follows the first parent (`--revision`).
+Reversing the parents changes the address even when the merged bytes match.
 
 ## Export a tree for other tools
 
@@ -378,7 +386,7 @@ Keep IDs as strings. A new capture starts a new history.
 
 Run this example with `jq` after the compiler example, in the same temporary directory.
 Keep the revision addresses from your own `record` commands. They authenticate the two children during merge.
-Use the trusted digest of the common parent for `merge`. For `checkout`, use the digest of the selected snapshot.
+Use the trusted digest of the best common ancestor for `merge`. For `checkout`, use the digest of the selected snapshot.
 
 ```sh
 ./compiler source show driver.fms --syntax-digest "$pin" --format json > graph.json
@@ -426,7 +434,20 @@ cmp edited repeated
 ```
 
 `edit` also accepts repeated `--change ID=value` flags. The checker verifies the complete program before publication.
-The merge replays each child on the parent and compares all encoded bytes. Two different replacements at one ID conflict.
+The merge replays each head on the selected ancestor and compares all encoded bytes. Two different replacements at one ID conflict.
+If several edits cannot replay as one transaction, the merge stops. This includes some sequences of statement moves.
+For graphs, the command prints the graph digest. Use JSON to capture both the graph digest and the stored revision:
+
+```sh
+./compiler source merge history --syntax-digest "$pin" --revision "$a" --other "$b" -o replay.fms --format json > merge.json
+revision=$(jq -er .revision merge.json)
+digest=$(jq -er .blake3 merge.json)
+./compiler source checkout history --revision "$revision" --syntax-digest "$digest" -o restored.fms
+cmp merged.fms restored.fms
+```
+
+The JSON fields `parent` and `second_parent` identify the heads in command order.
+The `snapshot` field uses a separate digest domain. Use `blake3` for `--syntax-digest`.
 Graph revisions share unchanged declarations, source units, syntax records and metadata.
 The store keeps build configuration, modules, imports, captured resources and edit operations in five separate records.
 It groups file keys in source order, with up to 64 keys per group.
@@ -545,7 +566,7 @@ To resume, pass the trusted address and digest of the selected revision. The ori
 formula source open driver.fms --store history --revision "$address" --syntax-digest "$selected_pin" -o next.fms
 ```
 
-Undo can follow authenticated parents. Redo only visits children opened or created in this session.
+Undo follows the first authenticated parent. Redo only visits children opened or created in this session.
 To visit another stored branch, reopen it with its own address and digest.
 Use the digest of the saved copy with `formula build edited.fms --syntax-digest "$selected_pin"`.
 If the graph was captured with `--release`, add `--release` to the build command.
