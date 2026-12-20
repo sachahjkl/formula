@@ -452,10 +452,21 @@ The `snapshot` field uses a separate digest domain. Use `blake3` for `--syntax-d
 During a rename, the compiler rebuilds the file that declares the name and each file where a bound use changes.
 It reuses verified records for unchanged files during the same command. An integer edit affects its own file.
 A statement splice rebuilds all file records because imports and identities can move across files.
-The compiler checks each selected procedure's signature. It can skip a block with one return after validating its dependencies.
+The compiler checks each selected procedure's signature. It can skip a block after validating its dependencies.
 Supported returns include closed primitive expressions, a single parameter of the result type and direct context fields.
 The compiler resolves the parameter or context field in the current program. It records context use again for callers.
-Calls, closures and blocks with several statements still require a statement walk.
+For example, the compiler can reuse this sequence if both calls still resolve to the same declarations with compatible signatures:
+
+```fm
+part := first(values)
+result := second(part)
+return result
+```
+
+The compiler recreates both local variables and records both calls for context analysis.
+If a condition follows the declarations, the compiler resumes checking at the condition in the same scope.
+This reuse requires direct calls with positional arguments that name parameters or earlier local variables.
+Closures, implicit conversions, omitted arguments and indirect calls still require a statement walk.
 If a previously missing name appears, the compiler reevaluates the affected `#defined` condition.
 It checks current `#config` values and `#load` bytes before reuse. The history contains no cached analysis.
 Graph revisions share unchanged declarations, source units, syntax records and metadata.

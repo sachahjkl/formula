@@ -1,0 +1,271 @@
+#module checker
+
+#import "std:lang/parser"
+#import "std:lang/source"
+#import "std:memory"
+#import "std:slice"
+
+@(private)
+Semantic_Operation_Kind :: enum u8 { Read, Call, Declare }
+
+// An operation contains only syntax positions, a relative local slot or a declaration identity.
+// Keep all program-owned identifiers in the current check's scratch arena.
+@(private)
+Semantic_Operation :: struct {
+	kind:        Semantic_Operation_Kind,
+	value:       Semantic_Value,
+	node, slot:  u32,
+	declaration: u64,
+}
+
+@(private = "file")
+Resolved_Operation :: struct {
+	type_id: Type_Id,
+	symbol:  u32,
+}
+
+@(private = "file")
+Semantic_Value :: struct {
+	primitive: Type_Id,
+	kind:      Type_Kind,
+	multi, volatile: bool,
+}
+
+@(private = "file")
+semantic_value :: proc(p: ^Program, type: Type_Id) -> Semantic_Value {
+	if type >= TYPE_FIRST_USER {
+		info := &p.types[type]
+		if info.kind != .Pointer && info.kind != .Slice do return {}
+		if info.element_type < TYPE_BOOL || info.element_type > TYPE_STRING do return {}
+		return {primitive = info.element_type, kind = info.kind, multi = info.is_multi, volatile = info.is_volatile}
+	}
+	if type < TYPE_BOOL || type > TYPE_STRING do return {}
+	return {primitive = type}
+}
+
+// Each argument is one read. Stop before a call that can rewrite its own syntax.
+@(private = "file")
+statement_operations :: proc(body: ^Body_Checker, current: u32) -> int {
+	p         := body.program
+	file      := &p.files[body.file_index]
+	nodes     := file.ast.nodes
+	count     := 0
+	statement := nodes[current]
+	if statement.flags != 0 do return 0
+	value := statement.a
+	if statement.kind == .Stmt_Var_Decl {
+		if statement.b != parser.NO_NODE || nodes[statement.a].next != parser.NO_NODE do return 0
+		value  = statement.c
+		count += 1
+	} else if statement.kind != .Stmt_Return || statement.next != parser.NO_NODE do return 0
+	if value == parser.NO_NODE || nodes[value].next != parser.NO_NODE do return 0
+	expression := nodes[value]
+	if expression.kind == .Expr_Call {
+		if expression.flags != 0 || nodes[expression.a].kind != .Expr_Ident do return 0
+		name := node_tok_text(p, body.file_index, nodes[expression.a].token)
+		if name == "compiles" || primitive_type_lookup(name) != TYPE_INVALID do return 0
+		symbol := lookup_module_symbol_in_file(p, body.module_index, body.file_index, name)
+		if symbol == 0 || p.symbols[symbol].kind != .Proc || p.symbols[symbol].is_expand || p.symbols[symbol].is_polymorphic do return 0
+
+		for argument := expression.b; argument != parser.NO_NODE; argument = nodes[argument].next {
+			if nodes[argument].kind != .Expr_Ident || nodes[argument].flags != 0 do return 0
+			count += 1
+		}
+	} else if expression.kind != .Expr_Ident do return 0
+	return count + 1
+}
+
+@(private = "file")
+capture_operations :: proc(body: ^Body_Checker, first, stop: u32, operations: []Semantic_Operation) -> bool {
+	p        := body.program
+	file     := &p.files[body.file_index]
+	nodes    := file.ast.nodes
+	base     := p.symbols[body.proc_symbol].kind_data.procedure.first_local
+	position := 0
+
+	for current := first; current != stop; current = nodes[current].next {
+		if current == parser.NO_NODE do return false
+		size := statement_operations(body, current)
+		if size == 0 || position + size > len(operations) do return false
+		statement  := nodes[current]
+		value      := statement.c if statement.kind == .Stmt_Var_Decl else statement.a
+		expression := nodes[value]
+		read       := expression.b if expression.kind == .Expr_Call else value
+
+		for read != parser.NO_NODE {
+			binding := file.node_symbols[read]
+			if binding < LOCAL_SYMBOL_BASE + base || binding - LOCAL_SYMBOL_BASE >= p.local_count do return false
+			operations[position] = {kind = .Read, node = read, slot = binding - LOCAL_SYMBOL_BASE - base, value = semantic_value(p, file.node_types[read])}
+			position += 1
+			read      = nodes[read].next
+		}
+
+		if expression.kind == .Expr_Call {
+			symbol := file.node_symbols[value]
+			if symbol == 0 || symbol >= p.symbol_count || symbol != file.node_symbols[expression.a] do return false
+			target := &p.symbols[symbol]
+			if target.kind != .Proc || u32(target.file_index) >= p.syntax_file_count do return false
+			operations[position] = {kind = .Call, node = value, declaration = source.node_identity(u32(target.file_index) + 1, target.decl_node), value = semantic_value(p, file.node_types[value])}
+			position += 1
+		}
+		if statement.kind == .Stmt_Var_Decl {
+			operations[position] = {kind = .Declare, node = current, slot = file.node_symbols[statement.a] - LOCAL_SYMBOL_BASE - base}
+			position += 1
+		}
+	}
+
+	return position == len(operations)
+}
+
+// Resolve the complete block before publishing even its first binding. A miss can still use check_stmt.
+@(private = "file")
+resolve_operations :: proc(body: ^Body_Checker, operations: []Semantic_Operation, base, parameters: u32, expected: Type_Id) -> (resolved: []Resolved_Operation, ok: bool) {
+	p       := body.program
+	file    := &p.files[body.file_index]
+	resolved = memory.arena_allocate_slice(p.arena, Resolved_Operation, len(operations)) or_return
+	locals  := memory.arena_allocate_slice(p.arena, Type_Id, len(operations)) or_return
+	count   := parameters
+
+	for operation, index in operations {
+		node := &file.ast.nodes[operation.node]
+		switch operation.kind {
+		case .Read:
+			if operation.slot >= count do return
+			type := p.locals[base + operation.slot].type_id if operation.slot < parameters else locals[operation.slot - parameters]
+			if operation.value.primitive == TYPE_INVALID || operation.value != semantic_value(p, type) do return
+			resolved[index] = {type_id = type, symbol = LOCAL_SYMBOL_BASE + base + operation.slot}
+		case .Call:
+			name := node_tok_text(p, body.file_index, file.ast.nodes[node.a].token)
+			if name == "compiles" || primitive_type_lookup(name) != TYPE_INVALID do return
+			symbol := lookup_module_symbol_in_file(p, body.module_index, body.file_index, name)
+			if symbol == 0 do return
+			target := &p.symbols[symbol]
+			if target.kind != .Proc || target.is_polymorphic || target.is_expand || target.alias_target != 0 ||
+			target.removed || target.type_id == TYPE_INVALID || target.marks & SYMBOL_MARK_WEAK_IMPORT != 0 ||
+			source.node_identity(u32(target.file_index) + 1, target.decl_node) != operation.declaration do return
+			signature := &p.types[target.type_id]
+			if signature.kind != .Proc || signature.is_c_vararg || signature.is_noreturn ||
+			signature.kind_data.procedure_returns.count != 1 do return
+			result := signature.kind_data.procedure_returns.type_id
+			if operation.value.primitive == TYPE_INVALID || operation.value != semantic_value(p, result) do return
+			argument := node.b
+			if int(signature.field_count) > index do return
+
+			for offset in 0..<signature.field_count {
+				if argument == parser.NO_NODE do return
+				field := p.fields[signature.first_field + offset]
+				input := index - int(signature.field_count - offset)
+				if operations[input].node != argument || resolved[input].type_id != field.type_id || .Variadic in field.flags do return
+				argument = file.ast.nodes[argument].next
+			}
+
+			if argument != parser.NO_NODE do return
+			resolved[index] = {type_id = result, .symbol}
+		case .Declare:
+			if operation.slot != count do return
+			locals[count - parameters] = resolved[index - 1].type_id
+			count += 1
+		}
+	}
+
+	return resolved, operations[len(operations) - 1].kind == .Declare || resolved[len(resolved) - 1].type_id == expected
+}
+
+@(private = "file")
+apply_operations :: proc(body: ^Body_Checker, operations: []Semantic_Operation, resolved: []Resolved_Operation) {
+	p    := body.program
+	file := &p.files[body.file_index]
+
+	for operation, index in operations {
+		node  := &file.ast.nodes[operation.node]
+		value := resolved[index]
+		switch operation.kind {
+		case .Read:
+			file.node_symbols[operation.node] = value.symbol
+			file.node_types[operation.node]   = value.type_id
+		case .Call:
+			syntax_record_use(p, body.file_index, node.a, value.symbol)
+			signature := p.symbols[value.symbol].type_id
+			file.node_symbols[node.a] = value.symbol
+			file.node_types[node.a]   = signature
+			file.node_symbols[operation.node] = value.symbol
+			file.node_types[operation.node]   = value.type_id
+			if !p.types[value.type_id].layout_done do ensure_type_layout(p, value.type_id)
+			check_call_effects(body, operation.node, node, value.symbol, signature)
+			p.semantic_queries.stats.calls += 1
+		case .Declare:
+			program_set_place(p, body.file_index, node.token)
+			name  := node_tok_text(p, body.file_index, file.ast.nodes[node.a].token)
+			type  := resolved[index - 1].type_id
+			local := body_add_variable(body, name, type)
+			file.node_symbols[node.a]       = LOCAL_SYMBOL_BASE + local
+			file.node_types[node.a]         = type
+			file.node_types[operation.node] = type
+			p.semantic_queries.stats.locals += 1
+		}
+	}
+}
+
+@(private)
+semantic_call_block :: proc(body: ^Body_Checker, block: u32) -> bool {
+	p    := body.program
+	file := &p.files[body.file_index]
+	if !semantic_query_allowed(p, body.file_index, block) || body.using_count != 0 || body.local_const_count != 0 do return false
+	signature := &p.types[body.proc_type]
+	results   := signature.kind_data.procedure_returns
+	if results.count > 1 || (results.count == 1 && len(p.fields[results.first_field].name) != 0) do return false
+	base       := p.symbols[body.proc_symbol].kind_data.procedure.first_local
+	parameters := signature.field_count
+	if p.local_count != base + parameters do return false
+	first       := file.ast.nodes[block].a
+	key         := u64(body.file_index) << 32 | u64(block)
+	queries     := p.semantic_queries
+	diagnostics := p.diagnostic_count
+	cycles      := p.cycle_count
+	operations: []Semantic_Operation
+	if saved, found := semantic_find(p, body.file_index, key); found && len(saved.operations) != 0 {
+		if p.previous_queries.files[body.file_index] == queries.files[body.file_index] && saved.value == i64(parameters) {
+			if resolved, valid := resolve_operations(body, saved.operations, base, parameters, results.type_id); valid {
+				body_push_scope(body)
+				apply_operations(body, saved.operations, resolved)
+				operations = saved.operations
+				last      := operations[len(operations) - 1]
+				if last.kind == .Declare {
+					queries.stats.prefixes += 1
+					check_statement_list(body, file.ast.nodes[last.node].next)
+				} else {
+					queries.stats.bodies += 1
+				}
+				body_pop_scope(body)
+				queries.stats.reused += 1
+			}
+		}
+		if len(operations) == 0 do queries.stats.invalidated += 1
+	}
+	if len(operations) == 0 {
+		count := 0
+		stop  := first
+
+		for stop != parser.NO_NODE {
+			size := statement_operations(body, stop)
+			if size == 0 do break
+			count += size
+			stop   = file.ast.nodes[stop].next
+		}
+
+		if count == 0 do return false
+		check_stmt(body, block)
+		if p.error_count != 0 || body.hit_polymorphic_call || p.table_full do return true
+		allocated: bool
+		operations, allocated = memory.arena_allocate_slice(p.arena, Semantic_Operation, count)
+		if !allocated do return true
+		if !capture_operations(body, first, stop, operations) do return true
+		if _, valid := resolve_operations(body, operations, base, parameters, results.type_id); !valid do return true
+	}
+	if p.error_count == 0 && p.diagnostic_count == diagnostics && p.cycle_count == cycles && !p.table_full {
+		retained, failure := slice.clone(operations, memory.arena_allocator(queries.arena))
+		if failure != .None do return true
+		semantic_save(p, key, {body = true, operations = retained, value = i64(parameters)})
+	}
+	return true
+}

@@ -662,7 +662,16 @@ For an identity procedure, require the current parameter and result to have the 
 of a primitive uses the current signature's type and local slot. No allocated type number crosses the transaction.
 For a context read, resolve the direct field again. Restore its current index, the generated context type,
 the procedure's first use location and the program's context use before computing transitive effects.
-Other generated types, calls and bodies with more statements still require a complete walk.
+For a straight-line block, retain the checked local slots relative to the first parameter. Each inferred declaration
+copies a local or takes the result of a direct call. The final return reads a local or makes a direct call.
+For example, in `part := first(values); result := second(part); return result`, resolve both names in the
+current file before allocating either local. Verify the declaration identities, argument and result types,
+including the element of a generated slice or pointer. Never retain a numeric procedure type or symbol ID.
+If the second dependency fails, the ordinary walk owns the entire block. It must see no effects from the first call.
+If a branch or another unsupported statement follows the declarations, keep the prefix. Recreate its locals
+inside the block scope and resume the ordinary walk there. Count these partial hits separately from complete bodies.
+On success, reconstruct local slots, syntax references and call edges in source order. The current callee body
+determines transitive context use. Defaults, conversions, overloads, indirect calls and branches require a full walk.
 The output pack contains no answers. Compare against a fresh program with reuse disabled.
 
 The return query accepts primitive expectations from bool through string. It handles integer, boolean and string literals,
@@ -725,6 +734,34 @@ Adding `padding` before `depth` in a sibling file changes the executable. The re
 Compare its executable with a fresh check and verify the context use and token on the procedure.
 In separate runs, replace the loaded bytes, supply a definition, then supply an invalid integer.
 An observation change must force the ordinary return check even though the procedure file has the same digest.
+
+### Direct calls and local declarations
+
+Use the same 567-file base, merged child and five alternating pairs as above.
+The child comparison disables all reuse on the clean side. The merge comparison uses 320c6816 for the baseline.
+
+| Median | Baseline | With direct calls and locals |
+|---|---:|---:|
+| Child check | 166.83 ms | 168.97 ms |
+| Child check and index | 329.76 ms | 333.21 ms |
+| Complete merge | 6.91 s | 6.80 s |
+| Merge peak RSS | 754,244 KiB | 755,540 KiB |
+
+Each child reused 12 complete bodies, up from four, and the initial declarations of 30 other procedures.
+The replay restored 31 local slots and 12 direct calls. The 4,907 expression hits and 218 rejected answers remained unchanged.
+All five pairs matched the entry, scalar items, 90,200 resolved references and 11,614,608 ELF bytes.
+All ten merges matched the reference JSON and pack. Merge times overlap. No speedup is established.
+
+The fixture in `tests/structured_semantics.fm` passes a generated slice through `identity`, copies the local and calls `consume`.
+The caller `branch` uses a restored local in an ordinary condition. Check four restored calls, four locals and one partial block.
+Switching `consume` to an integer parameter must reproduce the clean argument diagnostic and the same number of call edges.
+Keeping the signature and disabling its context read must remove context use from `consume`, `pipeline`, `forward` and `branch`.
+The two executables must match for each configuration. Changing that configuration must change the executable.
+
+Only direct calls with one result and all arguments present qualify. Each input must name a parameter or a preceding local.
+The retained operations describe primitive values and pointers or slices of primitive elements.
+The checker verifies each argument against the exact current parameter type. It resolves every callee again in the caller's file.
+No call executes during replay. The ordinary call effect check still enforces purity and context availability.
 
 ### Replay measurements on the compiler
 
