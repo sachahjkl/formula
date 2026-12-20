@@ -452,7 +452,9 @@ The `snapshot` field uses a separate digest domain. Use `blake3` for `--syntax-d
 During a rename, the compiler rebuilds the file that declares the name and each file where a bound use changes.
 It reuses verified records for unchanged files during the same command. An integer edit affects its own file.
 A statement splice rebuilds all file records because imports and identities can move across files.
-The compiler still checks the entire merged program. The history contains no cached analysis.
+The compiler still visits every procedure selected for checking. It can reuse primitive return expression types and simple static conditions.
+If a previously missing name appears, the compiler reevaluates the affected `#defined` condition.
+It checks current `#config` values and `#load` bytes before reuse. The history contains no cached analysis.
 Graph revisions share unchanged declarations, source units, syntax records and metadata.
 The store keeps build configuration, modules, imports, captured resources and edit operations in five separate records.
 It groups file keys in source order, with up to 64 keys per group.

@@ -1,0 +1,229 @@
+#module checker
+
+#import "std:collections"
+#import "std:hash/blake3"
+#import "std:lang/parser"
+#import "std:memory"
+#import "std:sort"
+
+Semantic_Query_Stats :: struct {
+	reused, invalidated, conditions, returns: int,
+}
+
+@(private)
+Semantic_Observation :: struct {
+	defined, present, resource: bool,
+	text: string,
+}
+
+@(private)
+Semantic_Answer :: struct {
+	key:         u64,
+	observation: Semantic_Observation,
+	expected, result, left, right: Type_Id,
+	value: i64,
+}
+
+@(private)
+Semantic_File :: struct {
+	key:   blake3.Digest,
+	nodes: u32,
+}
+
+@(private)
+Semantic_Queries :: struct {
+	files:   []Semantic_File,
+	answers: collections.Array(Semantic_Answer),
+	stats:   Semantic_Query_Stats,
+	arena:   ^memory.Arena,
+}
+
+// Keep the answers in the index arena. The program and its loaded resources die before the next check.
+track_semantic_queries :: proc(program: ^Program, graph: ^Frozen_Syntax, previous: ^Syntax_Index, arena: ^memory.Arena) -> bool {
+	if !program.syntax_loaded || program.thread_count != 1 || program.semantic_queries != nil do return false
+	if len(graph.file_records) == 0 do return true
+	if len(graph.file_records) != int(program.syntax_file_count) do return false
+	queries      := memory.arena_allocate(arena, Semantic_Queries) or_return
+	queries.arena = arena
+	queries.answers.allocator = memory.arena_allocator(arena)
+	queries.files = memory.arena_allocate_slice(arena, Semantic_File, len(graph.file_records)) or_return
+
+	for entries, slot in graph.file_records {
+		if len(entries) == 0 do continue
+		file := &graph.snapshot.graph.files[slot]
+		if file.source_input do queries.files[slot] = { key = entries[len(entries) - 1].key, nodes = file.ast.node_count }
+	}
+
+	program.semantic_queries = queries
+	if previous != nil && previous.queries != nil {
+		before := &previous.scope.graph.snapshot.graph
+		if before.target_os == program.target_os && before.target_arch == program.target_arch &&
+		before.release_mode == program.release_mode && before.os_minimum == program.os_minimum {
+			program.previous_queries = previous.queries
+		}
+	}
+	return true
+}
+
+semantic_query_stats :: proc(program: ^Program) -> Semantic_Query_Stats {
+	if program.semantic_queries == nil do return {}
+	return program.semantic_queries.stats
+}
+
+@(private = "file")
+semantic_query_allowed :: proc(p: ^Program, file: File_Id, node: u32) -> bool {
+	if p.parallel_mode || p.in_codegen || p.waiting_mode || p.checking_probe || p.suppress_errors ||
+	p.computed_binding != nil || p.poly_binding_count != 0 || p.no_project_execution || p.active_profile_run != nil ||
+	p.error_count != 0 || p.table_full || node == parser.NO_NODE || u32(file) >= p.syntax_file_count do return false
+	source := &p.files[file]
+	// No question about an inserted or specialized node belongs to the original file.
+	return source.source_input && source.origin_file == file && !source.has_decl_insert &&
+	node < p.semantic_queries.files[file].nodes && source.node_symbols[node] == 0
+}
+
+@(private = "file")
+semantic_answer_less :: proc(left, right: Semantic_Answer) -> bool {
+	return left.key < right.key
+}
+
+@(private)
+finish_semantic_queries :: proc(program: ^Program) -> ^Semantic_Queries {
+	queries := program.semantic_queries
+	if queries != nil {
+		sort.sort_slice(collections.array_to_slice(&queries.answers), semantic_answer_less)
+		program.semantic_queries = nil
+		program.previous_queries = nil
+	}
+	return queries
+}
+
+@(private = "file")
+semantic_previous :: proc(p: ^Program, file: File_Id, key: u64, expected: Type_Id, observation: Semantic_Observation) -> (answer: Semantic_Answer, ok: bool) {
+	previous := p.previous_queries
+	if previous == nil || int(file) >= len(previous.files) do return
+	answers  := collections.array_to_slice(&previous.answers)
+	position := sort.lower_bound(answers, Semantic_Answer {.key}, semantic_answer_less)
+	if position == len(answers) || answers[position].key != key do return
+	saved := answers[position]
+	if previous.files[file] != p.semantic_queries.files[file] || saved.expected != expected || saved.observation != observation {
+		p.semantic_queries.stats.invalidated += 1
+		return
+	}
+	p.semantic_queries.stats.reused += 1
+	return saved, true
+}
+
+@(private = "file")
+semantic_save :: proc(p: ^Program, key: u64, answer: Semantic_Answer) {
+	queries := p.semantic_queries
+	stored  := answer
+	if !answer.observation.resource && len(answer.observation.text) != 0 {
+		copy, ok := memory.arena_clone_string(queries.arena, answer.observation.text)
+		if !ok do return
+		stored.observation.text = copy
+	}
+	stored.key = key
+	_ = collections.array_append(&queries.answers, stored)
+}
+
+// A miss is an observation too. Recheck visibility after registration, including file-private names.
+@(private = "file")
+semantic_directive :: proc(p: ^Program, file: File_Id, node: u32) -> (observed: Semantic_Observation, ok: bool) {
+	source     := &p.files[file]
+	expression := source.ast.nodes[node]
+	if expression.kind != .Expr_Directive || expression.a == parser.NO_NODE || source.node_symbols[node] != 0 do return
+	directive := node_tok_text(p, file, expression.token)
+	if directive != "#defined" && directive != "#config" do return
+	name := node_tok_text(p, file, source.ast.nodes[expression.a].token)
+	observed.text, observed.present = lookup_define(p, name)
+	if directive == "#defined" {
+		observed.defined = observed.present || lookup_module_symbol_in_file(p, source.module_index, file, name) != 0
+	} else {
+		if expression.b == parser.NO_NODE || source.node_symbols[expression.b] != 0 do return
+		kind := source.ast.nodes[expression.b].kind
+		if kind != .Expr_Bool && kind != .Expr_Int do return
+	}
+	return observed, true
+}
+
+@(private)
+semantic_condition :: proc(p: ^Program, file: File_Id, check: Operand_Check, node: u32) -> (value: i64, ok: bool) {
+	if !semantic_query_allowed(p, file, node) do return evaluate_condition(p, file, check, node)
+	source     := &p.files[file]
+	expression := source.ast.nodes[node]
+	operand    := node
+	if expression.kind == .Expr_Unary && node_tok_text(p, file, expression.token) == "!" do operand = expression.a
+	observed, supported := semantic_directive(p, file, operand)
+	if !supported do return evaluate_condition(p, file, check, node)
+	key         := u64(file) << 32 | u64(node) | (u64(1) << 63)
+	diagnostics := p.diagnostic_count
+	if saved, hit := semantic_previous(p, file, key, TYPE_BOOL, observed); hit {
+		p.semantic_queries.stats.conditions += 1
+		value, ok = saved.value, true
+	} else {
+		value, ok = evaluate_condition(p, file, check, node)
+	}
+	if ok && p.error_count == 0 && p.diagnostic_count == diagnostics {
+		semantic_save(p, key, {observation = observed, expected = TYPE_BOOL, .value})
+	}
+	return
+}
+
+// Only closed primitive expressions have no symbol bindings, coercion records or caller-owned types to restore.
+@(private)
+semantic_return :: proc(body: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
+	p    := body.program
+	file := body.file_index
+	if expected < TYPE_BOOL || expected > TYPE_STRING || !semantic_query_allowed(p, file, node) do return check_expr(body, node, expected)
+	source     := &p.files[file]
+	expression := source.ast.nodes[node]
+	observed: Semantic_Observation
+	left, right: u32
+	#partial switch expression.kind {
+	case .Expr_Int, .Expr_Bool, .Expr_String:
+	case .Expr_Binary:
+		left, right = expression.a, expression.b
+		if source.ast.nodes[left].kind != .Expr_Int || source.ast.nodes[right].kind != .Expr_Int ||
+		source.node_symbols[left] != 0 || source.node_symbols[right] != 0 do return check_expr(body, node, expected)
+	case .Expr_Directive:
+		if node_tok_text(p, file, expression.token) == "#load" {
+			if expected != TYPE_STRING || expression.b != parser.NO_NODE || source.ast.nodes[expression.a].kind != .Expr_String do return check_expr(body, node, expected)
+			// Even a hit must register the current resource with the program.
+			text, loaded := eval_const_string(p, file, node)
+			if !loaded do return check_expr(body, node, expected)
+			// Borrow immutable graph bytes. The program's writable copy dies at the end of this check.
+			identifier := program_loaded_file_id(p, text)
+			if identifier == 0 || p.frozen_resources == nil do return check_expr(body, node, expected)
+			data, found := frozen_resource_bytes(p.frozen_resources, p.loaded_files[identifier - 1].path)
+			if !found || string(data) != text do return check_expr(body, node, expected)
+			observed = {resource = true, text = string(data)}
+		} else {
+			input, supported := semantic_directive(p, file, node)
+			if !supported do return check_expr(body, node, expected)
+			observed = input
+			right    = expression.b
+		}
+	case:
+		return check_expr(body, node, expected)
+	}
+	key := u64(file) << 32 | u64(node)
+	if saved, hit := semantic_previous(p, file, key, expected, observed); hit {
+		p.semantic_queries.stats.returns += 1
+		source.node_types[node] = saved.result
+		if left != 0 do source.node_types[left] = saved.left
+		if right != 0 do source.node_types[right] = saved.right
+		saved.observation = observed
+		semantic_save(p, key, saved)
+		return saved.result
+	}
+	diagnostics := p.diagnostic_count
+	result      := check_expr(body, node, expected)
+	if p.error_count != 0 || p.diagnostic_count != diagnostics || p.table_full ||
+	result == TYPE_INVALID || result >= TYPE_FIRST_USER || source.node_types[node] != result || source.node_symbols[node] != 0 do return result
+	answer := Semantic_Answer {observation = observed, .expected, .result}
+	if left != 0 do answer.left = source.node_types[left]
+	if right != 0 do answer.right = source.node_types[right]
+	if answer.left < TYPE_FIRST_USER && answer.right < TYPE_FIRST_USER &&
+	(left == 0 || source.node_symbols[left] == 0) && (right == 0 || source.node_symbols[right] == 0) do semantic_save(p, key, answer)
+	return result
+}

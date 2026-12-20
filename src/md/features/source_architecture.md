@@ -242,7 +242,7 @@ Coordinate changes to shared checker files with the Formula qualification sessio
    Remove obsolete tests only after their guarantees have equivalent coverage. Refresh the guide, package and hook together.
 5. Share declarations across revisions. Add packs, branch publication, recovery and compaction. Run the failure matrix in [source storage](../data/source_store.md).
 6. Follow both ordered parents in the revision DAG. Qualify concurrent writers, long chains, divergent branches and recovery.
-7. Add incremental invalidation after measuring full checks. Compare every reused answer with a clean check. Include negative lookups, load observations, target, definitions and compiler revision.
+7. Extend [semantic queries](../data/source_store.md#semantic-queries-during-a-transaction) to complete bodies only after accounting for generated types, bindings, diagnostics and effects. Compare against a clean check.
    Measure changed objects, bytes written, peak memory, latency and query work on the compiler, large procedures and repeated copies. Keep timing opt-in.
 
 Run targeted tests first: `tests/structured_*.fm`, new standalone library tests, `formulatool check` and `docs-verify` for public examples.

@@ -641,6 +641,61 @@ An operation table change prevents sharing across relocation maps, even when the
 Always check the combined program again. A reference index alone cannot
 prove that a negative lookup, compile-time observation or overload selection stayed unchanged.
 
+### Semantic queries during a transaction
+
+Retain successful, diagnostic-free checks for closed return expressions and static boolean conditions.
+Scope the answers to one checker binary, target, OS floor and release mode. Use the verified physical file record
+at the same ordinal, the original node slot, the question and its expected primitive type. No symbol number or
+user type from a previous program can enter a new program. Restore checked primitive node types on a hit.
+An independent decode of the same file can reuse the result. A changed file or a splice cannot.
+
+The absence of a declaration is an input. For `#defined`, repeat the definition and file-visible symbol lookup
+at the point of use, including a previous miss. A declaration in a sibling file can change that answer.
+For literal `#config` defaults compare definition presence and value. For a literal `#load` path, read through
+the current closed resource table and compare the bytes. This also registers the load in the new program.
+Never keep a pointer into the old program arena. Skip speculative checks, generated files and polymorphic contexts.
+Calls, project execution, complex operands and all failures go through the ordinary checker.
+Registration, signatures, body traversal, contracts and final diagnostics still run on the current program.
+The output pack contains no answers. Compare against a fresh program with reuse disabled.
+
+The return query accepts primitive expectations from bool through string. It handles integer, boolean and string literals,
+binary expressions with two integer literals and the directives above. A condition accepts a direct `#defined` or
+`#config` with an optional logical negation. A stored answer never suppresses a failed check.
+The query table sorts by file and node at index publication. An answer borrows resource bytes from its own graph.
+The checker copies definition values out of the scratch arena. The current program repeats coercion and return checks.
+
+### Semantic comparison on the compiler
+
+Use the 567-file graph and merge below. Build the opt-in comparison with the current compiler:
+
+```sh
+./build/formula build tests/structured_semantics.fm --release -D MEASURE_SEMANTICS=true -o build/measure-semantics
+./build/measure-semantics driver.fms "$pin" merged.fms "$merged" clean-first
+./build/measure-semantics driver.fms "$pin" merged.fms "$merged" reuse-first
+```
+
+Supply trusted pins. The original merged graph has pin `8cf9b283bab75a6d13d525f163864bbe4c27b2e68790c2f873f4095f1235d0b0`.
+The first line of each run measures capture on the base. The other lines measure the child in the requested order.
+The timer starts after loading and enabling binding tracking. It includes query setup. The second time includes indexing.
+The Linux amd64 executable comes directly from each checked program. No pack reload or second check intervenes.
+Compare all scalar items, the entry, resolved references and the entire executable before exiting.
+
+Alternate the order on workhorse for five pairs with one thread. Separately repeat the JSON merge below
+with the de4a629e driver and the new driver. Measure process peak RSS for each merge with GNU time.
+
+| Median | Clean semantic check | With query reuse |
+|---|---:|---:|
+| Child check | 159.25 ms | 160.97 ms |
+| Child check and index | 319.01 ms | 319.85 ms |
+| Complete merge | 6.47 s | 6.48 s |
+| Merge peak RSS | 757,820 KiB | 758,104 KiB |
+
+Each child reused 4,907 return checks and rejected 218 old answers. No static condition hit on this corpus.
+Every pair matched all 90,200 references and 11,614,608 executable bytes. All ten merges matched the stored pack and JSON.
+The timing ranges overlap. These small queries give no measured speedup. Whole procedure bodies remain the next cost to isolate.
+The ordinary test in `tests/structured_semantics.fm` changes a missing name, a definition and a same-size resource.
+It compares diagnostics for the newly failing assertion and an invalid integer definition.
+
 ### Replay measurements on the compiler
 
 Use the portable graph from fe4504f1 on workhorse (567 files, 139,313,856 bytes).

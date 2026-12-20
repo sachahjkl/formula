@@ -1,0 +1,317 @@
+#module structured_semantics
+
+#import "formula:checker"
+#import "formula:backend/amd64"
+#import "formula:codegen"
+#import "formula:ir"
+#import "std:binary/elf"
+#import "std:format"
+#import "std:storage/objects"
+#import "std:bytes"
+#import "std:hash/blake3"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:slice"
+#import "std:strings"
+#import "std:testing"
+
+SEMANTIC_MAIN :: `#module application
+
+#assert(!#defined(MISSING))
+
+answer :: proc() -> int { return 42 }
+sum :: proc() -> int { return 20 + 22 }
+configured :: proc() -> int { return #config(AMOUNT, 3) }
+resource :: proc() -> string { return #load("resource.txt") }
+main :: proc() -> int { return answer() + sum() + configured() + len(resource()) }
+`
+
+SEMANTIC_SIBLING :: `#module application
+
+PRESENT :: 7
+`
+
+Semantic_Replay :: struct {
+	image:       []u8,
+	index:       checker.Syntax_Index,
+	diagnostics: string,
+	reused, invalidated, conditions, returns: int,
+	checked: bool,
+}
+
+@(test)
+semantic_queries_replay :: proc(test: ^testing.T) {
+	arena, reserved := os.arena_reserve(1 << 30)
+	if !testing.expect(test, reserved, "Reserve the retained graph arena") do return
+	defer os.arena_release(arena)
+	allocator := memory.arena_allocator(&arena)
+
+	folder, folder_error := os.make_directory_temp("", "formula-semantic-replay-*")
+	if !testing.expect_value(test, folder_error, .None) do return
+	defer _ = os.remove_all(folder)
+
+	main_path     := path.join(folder, "main.fm")
+	sibling_path  := path.join(folder, "sibling.fm")
+	resource_path := path.join(folder, "resource.txt")
+	if !testing.expect_value(test, os.write_entire_file(main_path, transmute([]u8) string(SEMANTIC_MAIN)), .None) do return
+	if !testing.expect_value(test, os.write_entire_file(sibling_path, transmute([]u8) string(SEMANTIC_SIBLING)), .None) do return
+	if !testing.expect_value(test, os.write_entire_file(resource_path, transmute([]u8) string("old")), .None) do return
+	data, built := freeze_semantic_fixture(test, folder, &arena)
+	if !built do return
+	if !testing.expect_value(test, os.write_entire_file(resource_path, transmute([]u8) string("new")), .None) do return
+	changed_data, changed_built := freeze_semantic_fixture(test, folder, &arena)
+	if !changed_built do return
+	configured_data, configured_ok := freeze_semantic_fixture(test, folder, &arena, true)
+	if !configured_ok do return
+	if !testing.expect_value(test, os.remove_all(folder), .None) do return
+
+	base, opened := read_semantic_graph(test, data, allocator)
+	if !opened do return
+	initial, captured := check_semantic_graph(test, &base, &arena, "old", true)
+	if !captured || !testing.expect(test, initial.checked, initial.diagnostics) do return
+	independent, decoded := read_semantic_graph(test, data, allocator)
+	if !decoded do return
+	replayed, replayed_ok := check_semantic_graph(test, &independent, &arena, "old", true, &initial.index)
+	clean, clean_ok       := check_semantic_graph(test, &independent, &arena, "old", false)
+	if !replayed_ok || !clean_ok do return
+	expect_semantic_match(test, &clean, &replayed)
+	testing.expect(test, replayed.conditions > 0, "Reuse the assertion with a missing name")
+	testing.expect(test, replayed.returns >= 4, "Reuse literal, binary, configuration and resource returns")
+	testing.expect(test, replayed.reused >= replayed.conditions + replayed.returns)
+
+	changed, changed_read := read_semantic_graph(test, changed_data, allocator)
+	if !changed_read do return
+	fresh_resource, fresh_ok       := check_semantic_graph(test, &changed, &arena, "new", false)
+	replayed_resource, resource_ok := check_semantic_graph(test, &changed, &arena, "new", true, &initial.index)
+	if !fresh_ok || !resource_ok do return
+	expect_semantic_match(test, &fresh_resource, &replayed_resource)
+	testing.expect(test, replayed_resource.conditions > 0, "Reuse the assertion after a resource change")
+	testing.expect_value(test, replayed_resource.returns, replayed.returns - 1)
+	testing.expect(test, replayed_resource.invalidated > 0, "Invalidate the return that reads the changed resource")
+	configured, configured_read := read_semantic_graph(test, configured_data, allocator)
+	if !configured_read do return
+	fresh_define, define_ok        := check_semantic_graph(test, &configured, &arena, "new", false)
+	replayed_define, reused_define := check_semantic_graph(test, &configured, &arena, "new", true, &replayed_resource.index)
+	if !define_ok || !reused_define do return
+	expect_semantic_match(test, &fresh_define, &replayed_define)
+	testing.expect(test, replayed_define.invalidated > 0, "Invalidate the previous default after AMOUNT appears")
+	testing.expect(test, !bytes.equal(fresh_define.image, fresh_resource.image), "Changing AMOUNT must change the executable")
+	testing.expect(test, !bytes.equal(fresh_resource.image, clean.image), "Changing the resource must change the executable")
+
+	bad, bad_ok := check_semantic_graph(test, &independent, &arena, "old", false, nil, true)
+	rejected, rejected_ok := check_semantic_graph(test, &independent, &arena, "old", true, &initial.index, true)
+	if !bad_ok || !rejected_ok do return
+	testing.expect(test, !bad.checked && !rejected.checked && strings.contains(bad.diagnostics, "AMOUNT"), bad.diagnostics)
+	testing.expect_value(test, rejected.diagnostics, bad.diagnostics)
+	testing.expect(test, rejected.invalidated > 0, "A cached integer default cannot hide a malformed definition")
+
+	items, copied := slice.clone(initial.index.items, allocator)
+	if !testing.expect_value(test, copied, .None) do return
+	renamed_constant := false
+
+	for &item in items {
+		if item.name != "PRESENT" do continue
+		item.name        = "MISSING"
+		renamed_constant = true
+	}
+
+	if !testing.expect(test, renamed_constant, "Find the constant in the sibling file") do return
+	branch := base
+	renamed, applied := checker.apply_syntax_items(&branch, &initial.index, items, &arena)
+	if !testing.expect(test, renamed && applied, "Add MISSING in the sibling file") do return
+	testing.expect_value(test, checker.reusable_file_count(&branch), checker.reusable_file_count(&base) - 1)
+	edited_data, written := checker.encode_frozen_syntax(&branch, &arena, true)
+	if !testing.expect(test, written, "Encode the graph with the renamed constant") do return
+	edited, edited_read := read_semantic_graph(test, edited_data, allocator)
+	if !edited_read do return
+	fresh_failure, fresh_failure_ok := check_semantic_graph(test, &edited, &arena, "old", false)
+	replayed_failure, failure_ok    := check_semantic_graph(test, &edited, &arena, "old", true, &initial.index)
+	if !fresh_failure_ok || !failure_ok do return
+	testing.expect(test, !fresh_failure.checked && !replayed_failure.checked, "Reject the assertion in both programs")
+	testing.expect(test, strings.contains(fresh_failure.diagnostics, "#assert condition failed"), fresh_failure.diagnostics)
+	testing.expect_value(test, replayed_failure.diagnostics, fresh_failure.diagnostics)
+	testing.expect_value(test, replayed_failure.conditions, 0)
+	testing.expect(test, replayed_failure.invalidated > 0, "Invalidate the previous miss for MISSING")
+}
+
+freeze_semantic_fixture :: proc(test: ^testing.T, folder: string, arena: ^memory.Arena, configured := false) -> (data: []u8, ok: bool) {
+	scratch, reserved := os.arena_reserve(1 << 30)
+	if !testing.expect(test, reserved, "Reserve the fixture compiler arena") do return
+	defer os.arena_release(scratch)
+	program, created := checker.program_create(&scratch)
+	if !testing.expect(test, created, "Create the fixture program") do return
+	defer checker.program_destroy(&program)
+	program.analysis_disabled = true
+	program.capture_spans     = true
+	program.target_os         = "Linux"
+	if configured do checker.program_add_define(&program, "AMOUNT", "7")
+	program.thread_count = 1
+	if !testing.expect(test, checker.load_program(&program, folder), checker.program_error_text(&program, false)) do return
+	snapshot, captured := checker.capture_syntax_snapshot(&program, memory.arena_allocator(&scratch))
+	if !testing.expect(test, captured, "Capture the unchecked fixture") do return
+	if !testing.expect(test, checker.check_program(&program, closed_executable = true), checker.program_error_text(&program, false)) do return
+	frozen, frozen_ok := checker.freeze_syntax(&snapshot, &program, folder)
+	if !testing.expect(test, frozen_ok, "Freeze the fixture") do return
+	cloned, failure := bytes.clone(frozen, memory.arena_allocator(arena))
+	return cloned, testing.expect_value(test, failure, .None)
+}
+
+read_semantic_graph :: proc(test: ^testing.T, data: []u8, allocator: Allocator) -> (graph: checker.Frozen_Syntax, ok: bool) {
+	pin      := blake3.digest_hex(blake3.hash_bytes(data))
+	graph, ok = checker.read_frozen_syntax(data, string(pin[:]), allocator, true)
+	ok        = testing.expect(test, ok, "Read the graph with verified file records")
+	return
+}
+
+check_semantic_graph :: proc(test: ^testing.T, graph: ^checker.Frozen_Syntax, arena: ^memory.Arena, resource: string, track: bool, previous: ^checker.Syntax_Index = nil, invalid_define := false) -> (replay: Semantic_Replay, ok: bool) {
+	scratch, reserved := os.arena_reserve(1 << 30)
+	if !testing.expect(test, reserved, "Reserve a fresh checker arena") do return
+	defer os.arena_release(scratch)
+	program, created := checker.program_create(&scratch)
+	if !testing.expect(test, created, "Create a fresh checker program") do return
+	defer checker.program_destroy(&program)
+	machine        := amd64.machine_make(.X86_64)
+	program.machine = &machine
+	program.target_os         = "Linux"
+	program.analysis_disabled = true
+	program.thread_count      = 1
+	if !testing.expect(test, checker.load_frozen_syntax(&program, graph), "Load the graph without its source files") do return
+	// A failed check cannot produce a frozen fixture. Inject the invalid definition into both fresh programs.
+	if invalid_define do checker.program_add_define(&program, "AMOUNT", "invalid")
+	if !testing.expect(test, checker.track_syntax_uses(&program), "Track checked bindings") do return
+	if track && !testing.expect(test, checker.track_semantic_queries(&program, graph, previous, arena), "Track semantic queries") do return
+	replay.checked        = checker.check_program(&program, closed_executable = true)
+	diagnostics, failure := bytes.clone(transmute([]u8) checker.program_error_text(&program, false), memory.arena_allocator(arena))
+	if !testing.expect_value(test, failure, .None) do return
+	replay.diagnostics = transmute(string) diagnostics
+	if track {
+		stats        := checker.semantic_query_stats(&program)
+		replay.reused = stats.reused
+		replay.invalidated = stats.invalidated
+		replay.conditions  = stats.conditions
+		replay.returns     = stats.returns
+	}
+	if !replay.checked do return replay, true
+
+	// Check the recorded load before evaluating the expression again.
+	if !testing.expect_value(test, program.loaded_file_count, u32(1)) do return
+	testing.expect_value(test, checker.path_file_name(program.loaded_files[0].path), "resource.txt")
+	testing.expect_value(test, transmute(string) program.loaded_files[0].bytes, resource)
+
+	for name in string.["answer", "resource"] {
+		symbol, found := checker.lookup_module_symbol(&program, checker.Module_Id(0), name), false
+		if !testing.expect(test, symbol != 0, name) do return
+		declaration := program.symbols[symbol]
+		file        := &program.files[declaration.file_index]
+		body        := file.ast.nodes[declaration.decl_node].c
+		statement   := file.ast.nodes[body].a
+		expression  := file.ast.nodes[statement].a
+		if name == "answer" {
+			testing.expect_value(test, file.node_types[expression], checker.TYPE_INT)
+			value, evaluated := checker.eval_const_int(&program, declaration.file_index, expression)
+			found = evaluated && value == 42
+		} else {
+			testing.expect_value(test, file.node_types[expression], checker.TYPE_STRING)
+			value, evaluated := checker.eval_const_string(&program, declaration.file_index, expression)
+			found = evaluated && value == resource
+		}
+		testing.expect(test, found, name)
+	}
+
+	replay.index, ok = checker.syntax_index(graph, &program, arena)
+	ok = testing.expect(test, ok, "Index the checked bindings")
+	if ok {
+		storage: []u8
+		image, compiled := codegen.compile_elf_image(&scratch, &program, false, false, false, true, &storage)
+		if !testing.expect(test, compiled, checker.program_error_text(&program, false)) do return {}, false
+		output := elf.executable_file(image, int(program.symbols[program.entry_symbol].code_offset), memory.arena_allocator(&scratch), owned_file_storage = storage)
+		replay.image, failure = bytes.clone(output, memory.arena_allocator(arena))
+		ok = testing.expect(test, failure == .None && len(replay.image) != 0, "Keep the complete executable")
+	}
+	return
+}
+
+expect_semantic_match :: proc(test: ^testing.T, clean, replayed: ^Semantic_Replay) {
+	if !testing.expect(test, clean.checked, clean.diagnostics) do return
+	if !testing.expect(test, replayed.checked, replayed.diagnostics) do return
+	testing.expect_value(test, replayed.diagnostics, clean.diagnostics)
+	testing.expect(test, len(clean.image) > 0 && bytes.equal(replayed.image, clean.image), "Emit identical executable bytes directly from both programs")
+	testing.expect(test, checker.syntax_bindings_preserved(&clean.index, clean.index.items, &replayed.index), "Match the clean bindings and syntax items")
+	answer := u64(0)
+
+	for item in clean.index.bindings.declarations do if item.name == "answer" do answer = item.id
+
+	if !testing.expect(test, answer != 0, "Index the answer declaration") do return
+	uses := 0
+
+	for reference in clean.index.bindings.references do if reference.target == answer do uses += 1
+
+	testing.expect_value(test, uses, 1)
+}
+
+#if #config(MEASURE_SEMANTICS, false) {
+	// Run both checks in fresh programs. Keep decoding and machine code generation outside the timer.
+	measure_check :: proc(graph: ^checker.Frozen_Syntax, previous: ^checker.Syntax_Index, track: bool, arena: ^memory.Arena) -> (result: Semantic_Replay, ok: bool) {
+		scratch := os.arena_reserve(4 << 30) or_return
+		defer os.arena_release(scratch)
+		program := checker.program_create(&scratch) or_return
+		defer checker.program_destroy(&program)
+		machine        := amd64.machine_make(.X86_64)
+		program.machine = &machine
+		program.target_os     = "Linux"
+		program.release_mode  = checker.frozen_release(graph)
+		program.thread_count  = 1
+		program.demand_driven = true
+		if !checker.load_frozen_syntax(&program, graph) || !checker.track_syntax_uses(&program) do return
+		start := os.monotonic_nanoseconds()
+		if track && !checker.track_semantic_queries(&program, graph, previous, arena) do return
+		if !checker.check_program(&program, closed_executable = true) {
+			format.eprintln("{}", checker.program_error_text(&program, false))
+			return
+		}
+		stats       := checker.semantic_query_stats(&program)
+		elapsed     := os.monotonic_nanoseconds() - start
+		result.index = checker.syntax_index(graph, &program, arena) or_return
+		indexed     := os.monotonic_nanoseconds() - start
+		format.println("check_ns={} indexed_ns={} reused={} conditions={} returns={} invalidated={}", elapsed, indexed, stats.reused, stats.conditions, stats.returns, stats.invalidated)
+		if track && previous == nil do return result, true
+		storage: []u8
+		image       := codegen.compile_elf_image(&scratch, &program, program.release_mode, false, false, true, &storage) or_return
+		output      := elf.executable_file(image, int(program.symbols[program.entry_symbol].code_offset), memory.arena_allocator(&scratch), owned_file_storage = storage)
+		result.image = memory.arena_clone_bytes(arena, output) or_return
+		return result, len(output) != 0
+	}
+
+	main :: proc() -> int {
+		args := os.command_line_arguments() or { return 1 }
+		if len(args) != 6 || (args[5] != "clean-first" && args[5] != "reuse-first") {
+			format.eprintln("Expected base.fms base-pin child.fms child-pin clean-first|reuse-first")
+			return 2
+		}
+		arena := os.arena_reserve(4 << 30) or { return 1 }
+		defer os.arena_release(arena)
+		allocator        := memory.arena_allocator(&arena)
+		checker.run_on_ir = ir.interpret_run
+		checker.run_modify_on_ir = ir.interpret_run_modify
+		base, valid := checker.read_frozen_syntax(objects.read_bounded(args[1], checker.MAX_FROZEN_BYTES, allocator), args[2], allocator, true)
+		if !valid do return 1
+		child, decoded := checker.read_frozen_syntax(objects.read_bounded(args[3], checker.MAX_FROZEN_BYTES, allocator), args[4], allocator, true)
+		if !decoded do return 1
+		initial, captured := measure_check(&base, nil, true, &arena)
+		if !captured do return 1
+		results: [2]Semantic_Replay
+
+		for &result, index in results {
+			reuse := (index == 0) == (args[5] == "reuse-first")
+			checked: bool
+			result, checked = measure_check(&child, &initial.index, reuse, &arena)
+			if !checked do return 1
+		}
+
+		if !checker.syntax_bindings_preserved(&results[0].index, results[0].index.items, &results[1].index) ||
+		!bytes.equal(results[0].image, results[1].image) do return 1
+		format.println("equal bindings={} executable_bytes={}", len(results[0].index.bindings.references), len(results[0].image))
+		return 0
+	}
+}
