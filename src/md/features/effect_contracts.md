@@ -76,6 +76,9 @@ For a known procedure copied to a local, the signature supplies omitted
 arguments even if the target declares no defaults. Passing an explicit
 argument removes that default's effects. Apply the same rule to deferred
 calls, including cleanup that runs only on error.
+Two signatures can name the same target and supply different defaults.
+Resolve named arguments against the signature at each call. A named
+argument replaces only its own default, even when it appears out of order.
 Boxing a local into `any` can expose its address. Treat a direct lvalue box as an address escape.
 On Linux and Windows, allocating pages, reserving virtual address space, and committing a
 reservation have an allocation effect. Mark primitives so direct calls and wrappers report
