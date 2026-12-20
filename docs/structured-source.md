@@ -4,7 +4,7 @@
 
 - To edit declarations by ID, use `source import`. `check`, `build` and `run` accept editable FMS v4 snapshots.
 - To rebuild a complete executable such as Formula itself, use [source freeze](#freeze-and-rebuild-the-compiler).
-  Frozen FMS v5 stores the syntax for one build configuration. It supports `build` and `source export`.
+  FMS v5 stores the syntax for one build configuration. You can [edit integer literals and merge revisions](#edit-a-compiler-graph).
 
 Both readers pass syntax directly to the checker without parsing a text export.
 
@@ -305,7 +305,46 @@ It preserves the selected build inputs only. It excludes unused files, other tar
 Use a new directory for export. The exporter maps an external built-in standard library to `library/`.
 Other exported inputs must lie inside the working directory used for capture.
 
-## Editable snapshot limits
+## Edit a compiler graph
+
+Both profiles use the same expression IDs within a history, edit transactions, revision store and three-way conflict rules.
+In a complete graph, `show` lists editable decimal integer literals. Each entry gives the file path and current byte offset.
+An ID uses the file slot and syntax node index. Changing the number of digits preserves the ID.
+Keep IDs as strings. A new capture starts a new history.
+
+Run this example with `jq` after the compiler example, in the same temporary directory.
+Keep the revision addresses from your own `record` commands. They authenticate the two children during merge.
+Use the trusted digest of the common parent for `merge`. For `checkout`, use the digest of the selected snapshot.
+
+```sh
+./compiler source show driver.fms --syntax-digest "$pin" --format json > graph.json
+base=$(jq -r .snapshot graph.json)
+jq '.expressions[] | select(.path == "src/structured/document.fm")' graph.json
+parent=$(./compiler source record driver.fms --syntax-digest "$pin" -o history)
+```
+
+In this revision, the first `64` in that file sets the unit limit. The `96` sets the name limit.
+Change them in two independent copies. These lower limits apply only to the demonstration compiler.
+
+```sh
+units=$(jq -r '[.expressions[] | select(.path == "src/structured/document.fm" and .value == "64")][0].id' graph.json)
+names=$(jq -r '[.expressions[] | select(.path == "src/structured/document.fm" and .value == "96")][0].id' graph.json)
+left=$(./compiler source edit driver.fms --syntax-digest "$pin" --base "$base" --id "$units" --set 9 -o left.fms)
+right=$(./compiler source edit driver.fms --syntax-digest "$pin" --base "$base" --id "$names" --set 95 -o right.fms)
+a=$(./compiler source record left.fms --syntax-digest "$left" --revision "$parent" -o history)
+b=$(./compiler source record right.fms --syntax-digest "$right" --revision "$parent" -o history)
+merged=$(./compiler source merge history --syntax-digest "$pin" --revision "$a" --other "$b" -o merged.fms)
+./compiler build merged.fms --syntax-digest "$merged" -o edited
+./edited build merged.fms --syntax-digest "$merged" -o repeated
+cmp edited repeated
+```
+
+`edit` also accepts repeated `--change ID=value` flags. The checker verifies the complete program before publication.
+The merge replays each child on the parent and compares all encoded bytes. Two different replacements at one ID conflict.
+Each graph revision stores a complete snapshot. Only the canonical decimal literals from `0` through `9223372036854775807` are editable.
+The graph reader preserves all other syntax. Declaration renames, the visual editor and dependency queries still require the compact profile.
+
+## Compact snapshot limits
 
 - A project holds up to 64 modules and accepts up to 16 MiB of text. Without `--project` or `--module`, directory conversion handles independent files.
 - For independent files and `--module`, procedures take at most one `int` and return one `int` expression.

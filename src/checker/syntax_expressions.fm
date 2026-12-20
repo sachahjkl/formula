@@ -1,0 +1,237 @@
+#module checker
+
+#import "std:lang/lexer"
+#import "std:lang/parser"
+#import "std:memory"
+#import "std:slice"
+#import "std:sort"
+#import "std:text/strconv"
+
+#import "../structured"
+
+@(private = "file")
+syntax_integer :: proc(ast: ^parser.Ast, node: parser.Ast_Node) -> (value: u64, ok: bool) {
+	if node.kind != .Expr_Int do return
+	token := ast.tokens[node.token]
+	if token.kind != .Integer || token.length == 0 || token.length > 19 do return
+	text := lexer.token_text(ast.source, token)
+	if len(text) > 1 && text[0] == '0' do return
+	value, ok = strconv.parse_u64(text, 10)
+	return value, ok && value <= u64(I64_MAX)
+}
+
+@(private = "file")
+syntax_expression_id :: proc(file_slot: int, node_index: u32) -> u64 {
+	return (u64(file_slot + 1) << 32) | u64(node_index)
+}
+
+syntax_expressions :: proc(frozen: ^Frozen_Syntax, allocator: Allocator) -> (items: []structured.Expression, ok: bool) {
+	if frozen == nil do return
+	files := frozen.snapshot.graph.files
+	count := 0
+
+	for &file in files {
+		if !file.source_input do continue
+
+		for node in file.ast.nodes[1:file.ast.node_count] {
+			_, eligible := syntax_integer(&file.ast, node)
+			if eligible do count += 1
+		}
+	}
+
+	result, failure := memory.make_slice_non_zeroed(structured.Expression, count, allocator)
+	if failure != .None do return
+	index := 0
+
+	for &file, file_slot in files {
+		if !file.source_input do continue
+
+		for node_index in 1..<file.ast.node_count {
+			value        := syntax_integer(&file.ast, file.ast.nodes[node_index]) or_continue
+			result[index] = {id = syntax_expression_id(file_slot, node_index), kind = .Integer, .value}
+			index        += 1
+		}
+	}
+
+	return result, true
+}
+
+syntax_location :: proc(frozen: ^Frozen_Syntax, id: u64) -> (path: string, offset: u32) {
+	if frozen == nil do return
+	files       := frozen.snapshot.graph.files
+	file_number := int(id >> 32)
+	if file_number == 0 || file_number > len(files) do return
+	file       := &files[file_number - 1]
+	node_index := u32(id & U32_MASK)
+	if !file.source_input || node_index == parser.NO_NODE || node_index >= file.ast.node_count do return
+	node        := file.ast.nodes[node_index]
+	_, eligible := syntax_integer(&file.ast, node)
+	if !eligible do return
+	return file.path, file.ast.tokens[node.token].start
+}
+
+// Keep unchanged tables shared. Publish the new file table only after every edit succeeds.
+apply_syntax_expressions :: proc(frozen: ^Frozen_Syntax, items: []structured.Expression, allocator: Allocator) -> bool {
+	if frozen == nil do return false
+	files := frozen.snapshot.graph.files
+	updated_files: []Source_File
+	index := 0
+
+	for &file, file_slot in files {
+		if !file.source_input do continue
+		first   := index
+		changed := false
+
+		for node_index in 1..<file.ast.node_count {
+			value := syntax_integer(&file.ast, file.ast.nodes[node_index]) or_continue
+			if index == len(items) do return false
+			item := items[index]
+			if item.id != syntax_expression_id(file_slot, node_index) || item.kind != .Integer ||
+			item.name != "" || item.value > u64(I64_MAX) do return false
+			changed = changed || item.value != value
+			index  += 1
+		}
+
+		if !changed do continue
+		if updated_files == nil {
+			copied, failure := slice.clone(files, allocator)
+			if failure != .None do return false
+			updated_files = copied
+		}
+		if !syntax_update_file(&updated_files[file_slot], items[first:index], allocator) do return false
+	}
+
+	if index != len(items) do return false
+	if updated_files != nil do frozen.snapshot.graph.files = updated_files
+	return true
+}
+
+@(private = "file")
+Syntax_Replacement :: struct {
+	token_index, old_end, new_length: u32,
+	value: u64,
+	shift: int,
+}
+
+@(private = "file")
+syntax_replacement_token_less :: proc(left, right: Syntax_Replacement) -> bool {
+	return left.token_index < right.token_index
+}
+
+@(private = "file")
+syntax_replacement_end_less :: proc(left, right: Syntax_Replacement) -> bool {
+	return left.old_end < right.old_end
+}
+
+@(private = "file")
+syntax_shift_offset :: proc(replacements: []Syntax_Replacement, offset: u32) -> u32 {
+	// No syntax span boundary lies inside an integer token.
+	index := sort.upper_bound(replacements, Syntax_Replacement {old_end = offset}, syntax_replacement_end_less)
+	if index == 0 do return offset
+	return u32(int(offset) + replacements[index - 1].shift)
+}
+
+@(private = "file")
+syntax_update_file :: proc(file: ^Source_File, items: []structured.Expression, allocator: Allocator) -> (ok: bool) {
+	original := file.ast
+	replacements, failure := memory.make_slice_non_zeroed(Syntax_Replacement, len(items), allocator)
+	if failure != .None do return
+	defer memory.free_slice(replacements, allocator)
+
+	for item, index in items {
+		node_index         := u32(item.id & U32_MASK)
+		replacements[index] = {token_index = original.nodes[node_index].token, value = item.value}
+	}
+
+	sort.heap_sort(replacements, syntax_replacement_token_less)
+
+	count, shift := 0, 0
+	buffer: [19]u8
+
+	for replacement, index in replacements {
+		if index > 0 && replacement.token_index == replacements[index - 1].token_index {
+			if replacement.value != replacements[index - 1].value do return
+			continue
+		}
+		token := original.tokens[replacement.token_index]
+		text  := strconv.format_u64(buffer, replacement.value) or_return
+		if text == lexer.token_text(original.source, token) do continue
+		end := token.start + token.length
+		if replacement.value == 0 && int(end) < len(original.source) {
+			// A zero next to a base marker changes the token kind or its boundaries.
+			switch original.source[end] {
+			case 'x', 'X', 'b', 'B', 'o', 'O', 'h', 'H': return
+			case:
+			}
+		}
+		shift += len(text) - int(token.length)
+		replacement.old_end    = end
+		replacement.new_length = u32(len(text))
+		replacement.shift      = shift
+		replacements[count]    = replacement
+		count += 1
+	}
+
+	updated_length := len(original.source) + shift
+	if updated_length > MAX_FROZEN_BYTES do return
+	updated, source_error := memory.make_slice_non_zeroed(u8, updated_length, allocator)
+	if source_error != .None do return
+	tokens, token_error := slice.clone(original.tokens, allocator)
+	if token_error != .None do return
+	old_cursor, new_cursor, replacement_index, token_shift := 0, 0, 0, 0
+	original_bytes := transmute([]u8) original.source
+
+	for &token, token_index in tokens {
+		start      := int(token.start)
+		token.start = u32(start + token_shift)
+		if replacement_index == count || int(replacements[replacement_index].token_index) != token_index do continue
+		replacement := replacements[replacement_index]
+		new_cursor  += copy(updated[new_cursor:], original_bytes[old_cursor:start])
+		text        := strconv.format_u64(buffer, replacement.value) or_return
+		new_cursor  += copy(updated[new_cursor:], transmute([]u8) text)
+		old_cursor   = int(replacement.old_end)
+		token.length = replacement.new_length
+		token_shift  = replacement.shift
+		replacement_index += 1
+	}
+
+	_ = copy(updated[new_cursor:], original_bytes[old_cursor:])
+	file.ast.source = string(updated)
+	file.ast.tokens = tokens
+	return syntax_shift_file_spans(file, replacements[:count], allocator) == .None
+}
+
+@(private = "file")
+syntax_shift_file_spans :: proc(file: ^Source_File, replacements: []Syntax_Replacement, allocator: Allocator) -> (failure: memory.Allocator_Error) {
+	nodes := slice.clone(file.ast.nodes, allocator) or_return
+
+	for &node in nodes {
+		// Attribute metadata uses these fields as token indexes.
+		if node.kind == .Declaration_Attributes do continue
+		node.span_start = syntax_shift_offset(replacements, node.span_start)
+		node.span_end   = syntax_shift_offset(replacements, node.span_end)
+	}
+
+	lines := slice.clone(file.line_offsets, allocator) or_return
+
+	for &offset in lines do offset = syntax_shift_offset(replacements, offset)
+
+	chunks := slice.clone(file.prepared_procedures, allocator) or_return
+
+	for &chunk in chunks {
+		records := slice.clone(chunk, allocator) or_return
+
+		for &record in records {
+			record.name_start = syntax_shift_offset(replacements, record.name_start)
+			record.span_start = syntax_shift_offset(replacements, record.span_start)
+			record.span_end   = syntax_shift_offset(replacements, record.span_end)
+		}
+
+		chunk = records
+	}
+
+	file.ast.nodes    = nodes
+	file.line_offsets = lines
+	file.prepared_procedures = chunks
+	return
+}

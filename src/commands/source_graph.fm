@@ -1,0 +1,170 @@
+#module commands
+
+#import "../checker"
+#import "../source_files"
+#import "../structured"
+#import "std:bytes"
+#import "std:encoding/json"
+#import "std:hash/blake3"
+#import "std:memory"
+#import "std:strings"
+#import "std:text/strconv"
+
+@(private)
+publish_graph :: proc(output: string, data: []u8, streams: Streams) -> Source_Result {
+	if !source_files.write_new(output, data) do return source_failure(streams, output, "cannot create syntax graph: ")
+	pin := blake3.digest_hex(blake3.hash_bytes(data))
+	if streams.format == .Json do artifact(streams, "{\"blake3\":\"")
+	artifact(streams, string(pin[:]))
+	if streams.format == .Json do artifact(streams, "\"}")
+	artifact(streams, "\n")
+	return {}
+}
+
+@(private = "file")
+show_graph :: proc(graph: ^checker.Frozen_Syntax, items: []structured.Expression, snapshot: string, streams: Streams, allocator: Allocator) -> Source_Result {
+	output  := strings.builder_make(0, allocator)
+	writer  := json.writer_make_builder(&output)
+	machine := streams.format == .Json
+	if machine {
+		_ = json.write_object_begin(&writer)
+		inspection_json_text(&writer, "snapshot", snapshot)
+		_ = json.write_key(&writer, "expressions")
+		_ = json.write_array_begin(&writer)
+	} else {
+		artifact(streams, "Snapshot ")
+		artifact(streams, snapshot)
+		artifact(streams, "\n")
+	}
+
+	for item in items {
+		path, offset := checker.syntax_location(graph, item.id)
+		id_buffer, offset_buffer, value_buffer: [20]u8
+		id, _       := strconv.format_u64(id_buffer, item.id)
+		position, _ := strconv.format_u64(offset_buffer, u64(offset))
+		value, _    := strconv.format_u64(value_buffer, item.value)
+		if machine {
+			_ = json.write_object_begin(&writer)
+			inspection_json_text(&writer, "id", id)
+			inspection_json_text(&writer, "path", path)
+			inspection_json_text(&writer, "offset", position)
+			inspection_json_text(&writer, "kind", source_kind(item.kind))
+			inspection_json_text(&writer, "value", value)
+			_ = json.write_object_end(&writer)
+		} else {
+			for part in string.[id, "  ", path, ":", position, "  integer ", value, "\n"] {
+				if _, failure := strings.builder_write_string(&output, part); failure != .None do return { exit_code = arena_failed(streams) }
+			}
+		}
+	}
+
+	if machine {
+		_ = json.write_array_end(&writer)
+		if json.write_object_end(&writer) != .None || strings.builder_write_byte(&output, '\n') != .None do return { exit_code = arena_failed(streams) }
+	}
+	artifact(streams, strings.to_string(&output))
+	return {}
+}
+
+@(private)
+source_graph :: proc(options: Source_Options, id: u64, streams: Streams, arena: ^memory.Arena) -> Source_Result {
+	allocator := memory.arena_allocator(arena)
+	data      := source_files.read_bounded(options.input, checker.MAX_FROZEN_BYTES, allocator)
+	graph, trusted := checker.read_frozen_syntax(data, options.syntax_digest, allocator)
+	if !trusted do return source_failure(streams, options.input, "invalid syntax graph or incorrect trusted digest: ")
+	snapshot     := blake3.digest_hex(structured.snapshot_digest(data))
+	items, found := checker.syntax_expressions(&graph, allocator)
+	if !found do return source_failure(streams, options.input, "cannot index expressions in ")
+	if options.action == "show" do return show_graph(&graph, items, string(snapshot[:]), streams, allocator)
+	if options.base != string(snapshot[:]) do return source_failure(streams, options.input, "snapshot changed; run formula source show again: ")
+	changes, valid := source_changes(options, id, arena)
+	if !valid do return source_failure(streams, options.input, "expected ID=value for ", 2)
+	candidate, edited := structured.edit_expressions(items, changes, allocator)
+	if !edited do return source_failure(streams, options.input, "invalid or conflicting changes for ")
+	return checked_graph(&graph, candidate, options.out, streams, arena)
+}
+
+@(private = "file")
+checked_graph :: proc(graph: ^checker.Frozen_Syntax, items: []structured.Expression, output: string, streams: Streams, arena: ^memory.Arena) -> Source_Result {
+	if !checker.apply_syntax_expressions(graph, items, memory.arena_allocator(arena)) do return source_failure(streams, output, "cannot update syntax for ")
+	files, portable := checker.frozen_files(graph, arena)
+	if !portable do return source_failure(streams, output, "cannot export all edited inputs for ")
+	if !validate_graph_files(files, streams) do return { exit_code = 1 }
+	settings, configured := host_settings_make(arena, {}, {release = checker.frozen_release(graph)}, {}, {}, streams)
+	if !configured do return { exit_code = 1 }
+	settings.threads  = 1
+	program, created := checker.program_create(arena)
+	if !created do return { exit_code = arena_failed(streams) }
+	defer checker.program_destroy(&program)
+	apply_cli_options(&program, &settings)
+	apply_build_defines(&program, &settings, false, false)
+	program.demand_driven = true
+	program.output_dir    = output
+	if !checker.load_frozen_syntax(&program, graph) do return source_failure(streams, output, "cannot load edited syntax for ")
+	if !checker.check_program(&program, closed_executable = true) do return source_failure(streams, checker.program_error_text(&program, false), "edited program failed: ")
+	data, encoded := checker.encode_frozen_syntax(graph, arena)
+	if !encoded do return source_failure(streams, output, "cannot encode edited syntax for ")
+	return publish_graph(output, data, streams)
+}
+
+@(private)
+graph_revision :: proc(options: Source_Options, address: blake3.Digest, checkout: bool, allocator: Allocator) -> (revision: structured.Revision, ok: bool) {
+	data: []u8
+	if checkout {
+		revision, data = source_files.read_object(options.input, address, checker.MAX_FROZEN_BYTES, allocator) or_return
+	} else {
+		data = source_files.read_bounded(options.input, checker.MAX_FROZEN_BYTES, allocator)
+	}
+	_ = checker.read_frozen_syntax(data, options.syntax_digest, allocator) or_return
+	if checkout do return revision, source_files.write_new(options.out, data)
+	zero: blake3.Digest
+	if address != zero {
+		parent, contents := source_files.read_object(options.out, address, checker.MAX_FROZEN_BYTES, allocator) or_return
+		_ = checker.read_syntax_revision(contents, address, parent.parent, allocator) or_return
+	}
+	return source_files.store_object(options.out, data, address, allocator)
+}
+
+// Only the expression values survive the scratch reset. Reproduce every child byte from the parent.
+@(private = "file")
+graph_branch :: proc(folder: string, address: blake3.Digest, parent: ^checker.Frozen_Syntax, count: int, arena: ^memory.Arena) -> (items: []structured.Expression, ok: bool) {
+	items = memory.arena_allocate_slice(arena, structured.Expression, count) or_return
+	mark := memory.arena_mark(arena)
+	defer memory.arena_reset(arena, mark)
+	allocator      := memory.arena_allocator(arena)
+	revision, data := source_files.read_object(folder, address, checker.MAX_FROZEN_BYTES, allocator) or_return
+	graph  := checker.read_syntax_revision(data, address, revision.parent, allocator) or_return
+	child  := checker.syntax_expressions(&graph, allocator) or_return
+	replay := parent^
+	if len(child) != count || !checker.apply_syntax_expressions(&replay, child, allocator) do return nil, false
+	encoded := checker.encode_frozen_syntax(&replay, arena) or_return
+	if !bytes.equal(data, encoded) do return nil, false
+	_ = copy(items, child)
+	return items, true
+}
+
+@(private)
+source_graph_merge :: proc(options: Source_Options, left, right: blake3.Digest, streams: Streams, arena: ^memory.Arena) -> Source_Result {
+	allocator        := memory.arena_allocator(arena)
+	first, has_first := source_files.read_revision_metadata(options.input, left, allocator)
+	second, has_second := source_files.read_revision_metadata(options.input, right, allocator)
+	zero: blake3.Digest
+	if !has_first || !has_second || first.parent == zero || first.parent != second.parent do return source_failure(streams, options.input, "expected two revisions with a common direct parent in ")
+	_, data, found := source_files.read_object(options.input, first.parent, checker.MAX_FROZEN_BYTES, allocator)
+	if !found do return source_failure(streams, options.input, "missing or corrupt parent in ")
+	graph, trusted := checker.read_frozen_syntax(data, options.syntax_digest, allocator)
+	if !trusted do return source_failure(streams, options.input, "invalid parent or incorrect trusted digest in ")
+	original, indexed := checker.syntax_expressions(&graph, allocator)
+	if !indexed do return source_failure(streams, options.input, "cannot index parent in ")
+	first_items, valid_left := graph_branch(options.input, left, &graph, len(original), arena)
+	if !valid_left do return source_failure(streams, options.revision, "incompatible graph revision: ")
+	second_items, valid_right := graph_branch(options.input, right, &graph, len(original), arena)
+	if !valid_right do return source_failure(streams, options.other, "incompatible graph revision: ")
+	merged, conflict, valid := structured.merge_expressions(original, first_items, second_items, allocator)
+	if !valid {
+		buffer: [20]u8
+		id, _ := strconv.format_u64(buffer, conflict)
+		return source_failure(streams, id, "merge conflict at ID ")
+	}
+	return checked_graph(&graph, merged, options.out, streams, arena)
+}

@@ -537,3 +537,17 @@ Reject missing resources during replay. Do not let a host copy select another mo
 Keep the original logical paths for checking. Export only portable paths into a new directory.
 Use workspace-relative names. Map an external built-in standard library to library/ so independent programs can export their complete inputs.
 The first qualification case is the native driver in debug and release, each with its own closed configuration.
+
+## Shared structural transactions
+
+Use the same Expression, Edit, three-way conflict rule and content-addressed revision store for both syntax profiles.
+Expose canonical decimal integer literals of physical graph files as editable expressions.
+Pack the one-based file slot and the AST node index into a 64-bit ID. Neither changes in a shape-preserving transaction.
+IDs belong to a lineage. A new text capture starts another lineage. Never derive IDs from byte offsets.
+Update spelling, token offsets, line offsets and prepared procedure spans together, without parsing.
+Reject unsupported nodes. Recheck the closed executable before publishing an edit or a merge.
+
+Require a trusted syntax digest for a graph input. For stored graphs use the trusted revision addresses from record.
+Each binds the parent and the snapshot. Verify both before decoding. Never trust a digest read solely from the store.
+To merge siblings, replay their expression values on the parent and require the exact child bytes.
+This rejects unrelated changes to syntax, configuration, layout and resources, even when all editable IDs match.
