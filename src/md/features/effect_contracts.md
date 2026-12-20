@@ -85,6 +85,10 @@ for later parameters still apply unless the caller supplies them.
 At a variadic parameter, the remaining positional values belong to
 that parameter. A spread slice has the same effect, even when empty.
 Only named arguments suppress defaults after the variadic parameter.
+The compiler supplies `#caller_location` from the call expression.
+This default adds no call to the effect graph. Copying a callback or
+deferring its invocation preserves the source location of the invocation.
+An explicit place passes through unchanged.
 Boxing a local into `any` can expose its address. Treat a direct lvalue box as an address escape.
 On Linux and Windows, allocating pages, reserving virtual address space, and committing a
 reservation have an allocation effect. Mark primitives so direct calls and wrappers report
