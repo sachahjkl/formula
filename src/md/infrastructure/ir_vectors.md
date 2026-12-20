@@ -40,7 +40,9 @@ Status: **Decided on 2026-12-09 (the recommendation that the owner approved), im
 - **A vector literal** writes each lane into a zeroed slot and loads the vector (`lower_vector_literal`); `{}` and `---` give a broadcast of zero (`lower_vector_zero`).
 - **A vector constant** is an aggregate constant in read-only data: one `Vector_Load` at its `Global_Address`.
 - **`transmute` of a 16-byte aggregate to a vector** goes through a slot.
-- **`[N]T = scalar`** fills each element when `N` is at most 64 (`ARRAY_FILL_MOST_ELEMENTS`).
+- **`[N]T = scalar`** evaluates the scalar once. Count all leaves of nested arrays.
+  Emit individual stores through 64 leaves (`ARRAY_FILL_MOST_ELEMENTS`) and a loop above that limit.
+  For a 128-bit integer, both loops use the two words captured before the first store.
 - **An operator with no vector operation in the IR** (an integer division with the check of each lane, a shift, a saturating operator) is a lane form of the lowering ([ir_expressions.md](ir_expressions.md), "Subtleties"). A product of any lane width is one `Vector_Value`, which the legalization expands where the machine has no instruction for it.
 
 ## Vectors with no IR type
