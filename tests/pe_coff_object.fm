@@ -5,11 +5,16 @@
 // `.rdata`, `.data`), 10-byte `IMAGE_RELOCATION` tables (`IMAGE_REL_AMD64_ADDR64`
 // and `IMAGE_REL_AMD64_REL32` with verified in-place addends), 18-byte COFF
 // symbol table, COFF string table for >8-byte names, exact 8-byte inline names,
-// the start of a Windows program (`main`, `WinMain`, `__formula_crt_startup`), library mode (`entry = ""`), and byte-identical
-// determinism.
+// the start of a Windows program (`main`, `WinMain`, `__formula_crt_startup`), and library mode (`entry = ""`).
+// The CLI tests check object symbols, TLS fallbacks, and stack probes.
 
 #import "base:compiler"
+#import "std:binary/image"
 #import "std:binary/pe"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:strings"
 #import "std:testing"
 
 get_u16 :: proc "contextless" (bytes: []u8, at: int) -> int {
@@ -361,4 +366,349 @@ result :: proc() -> int {
 @(test)
 test_result :: proc(t: ^testing.T) {
 	testing.expect_value(t, result(), 0)
+}
+
+@(test)
+test_relocation_overflow :: proc(t: ^testing.T) {
+	maximum_count :: 70000
+	bytes, bytes_error     := memory.make_slice(u8, 8 + 8 * maximum_count, context.allocator)
+	rebases, rebases_error := memory.make_slice(u32, maximum_count, context.allocator)
+	if !testing.expect_value(t, bytes_error, memory.Allocator_Error.None) do return
+	if !testing.expect_value(t, rebases_error, memory.Allocator_Error.None) do return
+	bytes[0] = 0xC3
+
+	for index in 0..<len(rebases) do rebases[index] = u32(8 + 8 * index)
+
+	for count in int.[0xFFFE, 0xFFFF, maximum_count] {
+		object := pe.object_file(image.Image {
+				bytes        = bytes[:8 + 8 * count],
+				code_size    = 1,
+				rodata_start = 8,
+				rodata_size  = 8 * count,
+				data_start   = 8 + 8 * count,
+				rebases      = rebases[:count],
+				entry        = -1,
+			}, {}, context.allocator)
+		if !testing.expect(t, len(object) > 0, "the writer emits an object at the overflow boundary") do return
+		header := section_header(object, ".rdata")
+		if !testing.expect(t, header >= 0, "the object has .rdata") do return
+		overflow := count >= 0xFFFF
+		flags    := pe.COFF_RDATA_FLAGS | (pe.IMAGE_SCN_LNK_NRELOC_OVFL if overflow else 0)
+		testing.expect_value(t, get_u16(object, header + 32), min(count, 0xFFFF))
+		testing.expect_value(t, get_u32(object, header + 36), flags)
+		first := get_u32(object, header + 24)
+		if overflow {
+			testing.expect_value(t, get_u32(object, first), count + 1)
+			testing.expect_value(t, get_u32(object, first + 4), 0)
+			testing.expect_value(t, get_u16(object, first + 8), 0)
+			first += pe.COFF_RELOCATION_SIZE
+		}
+		last := first + (count - 1) * pe.COFF_RELOCATION_SIZE
+		testing.expect_value(t, get_u32(object, first), 0)
+		testing.expect_value(t, get_u32(object, last), 8 * (count - 1))
+		testing.expect_value(t, get_u16(object, last + 8), pe.IMAGE_REL_AMD64_ADDR64)
+	}
+}
+
+section_header :: proc(object: []u8, name: string) -> int {
+	for index in 0..<get_u16(object, 2) {
+		at := pe.COFF_HEADER_SIZE + index * pe.COFF_SECTION_HEADER_SIZE
+		if short_name_equals(object, at, name) do return at
+	}
+
+	return -1
+}
+
+section_bytes :: proc(object: []u8, header: int) -> []u8 {
+	start := get_u32(object, header + 20)
+	return object[start:start + get_u32(object, header + 16)]
+}
+
+symbol_index :: proc(object: []u8, name: string) -> int {
+	table      := get_u32(object, 8)
+	count      := get_u32(object, 12)
+	strings_at := table + count * pe.COFF_SYMBOL_SIZE
+	return find_coff_symbol(object, table, count, strings_at, get_u32(object, strings_at), name)
+}
+
+symbol_offset :: proc(object: []u8, index: int) -> int {
+	return get_u32(object, 8) + index * pe.COFF_SYMBOL_SIZE
+}
+
+expect_symbol :: proc(t: ^testing.T, object: []u8, name: string, storage_class, section: int, loc := #caller_location) -> int {
+	index := symbol_index(object, name)
+	if !testing.expectf(t, index >= 0, "the symbol table contains {}", name, loc = loc) do return -1
+	at := symbol_offset(object, index)
+	testing.expect_value(t, int(object[at + 16]), storage_class, loc)
+	testing.expect_value(t, get_u16(object, at + 12), section, loc)
+	return index
+}
+
+has_relocation :: proc(object: []u8, section, symbol, kind: int, place := -1) -> bool {
+	if symbol < 0 do return false
+	start := get_u32(object, section + 24)
+
+	for index in 0..<get_u16(object, section + 32) {
+		at := start + index * pe.COFF_RELOCATION_SIZE
+		if get_u32(object, at + 4) == symbol && get_u16(object, at + 8) == kind &&
+		(place < 0 || get_u32(object, at) == place) do return true
+	}
+
+	return false
+}
+
+build_object :: proc(t: ^testing.T, source: string, release := false) -> []u8 {
+	compiler, found := os.lookup_env("FORMULA_TEST_BIN")
+	if !testing.expect(t, found && len(compiler) > 0, "FORMULA_TEST_BIN names the compiler") do return nil
+	folder, folder_error := os.make_directory_temp("", "formula_coff_*")
+	if !testing.expect_value(t, folder_error, os.Error.None) do return nil
+	defer _ = os.remove_all(folder)
+	program := path.join(folder, "program.fm")
+	output  := path.join(folder, "program.obj")
+	if !testing.expect_value(t, os.write_entire_file(program, transmute([]u8) source), os.Error.None) do return nil
+	command := [12]string {compiler, "build", program, "--target", "windows", "--emit", "obj", "-o", output, "--cache", "never", "--release"}
+	result, run_error := os.process_run(os.Process_Desc { command = command[:12 if release else 11] })
+	if !testing.expect_value(t, run_error, os.Error.None) do return nil
+	defer os.process_output_destroy(result)
+	if !testing.expectf(t, result.exit_code == 0, "the compiler emits COFF: {}", transmute(string) result.stderr_bytes) do return nil
+	object, read_error := os.read_entire_file(output, context.allocator)
+	if !testing.expect_value(t, read_error, os.Error.None) do return nil
+	if !testing.expect(t, len(object) >= pe.COFF_HEADER_SIZE, "the object has a COFF header") do return nil
+	return object
+}
+
+EXECUTABLE_OBJECT :: `#module program
+
+#foreign _ "win64" {
+	@(link_name = "RenamedWinApi")
+	aliased_api :: proc() -> int ---
+	ExitProcess :: proc(code: u32) ---
+	UnusedForeign :: proc() ---
+}
+
+@(link_prefix = "gt_")
+#foreign _ "win64" {
+	draw_rect :: proc() -> int ---
+}
+
+LABELS :: [2]string {"coff-alpha", "coff-beta"}
+counter: int
+
+@(init)
+init_state :: proc() { counter = 5 }
+
+@(export)
+exported_compute :: proc "win64" () -> int { return 7 }
+
+@(export, link_name = "custom_export_name")
+internal_export_impl :: proc "win64" () -> int { return 9 }
+
+main :: proc() -> int {
+	if counter == 9999 do ExitProcess(1)
+	return counter + int(LABELS[aliased_api() & 1][0]) + draw_rect()
+}
+`
+
+@(test)
+test_executable_object_symbols :: proc(t: ^testing.T) {
+	object := build_object(t, EXECUTABLE_OBJECT)
+	if len(object) == 0 do return
+
+	for name in string.["main", "WinMain", "__formula_crt_startup", "exported_compute", "custom_export_name"] {
+		_ = expect_symbol(t, object, name, pe.IMAGE_SYM_CLASS_EXTERNAL, 1)
+	}
+
+	_ = expect_symbol(t, object, "__formula_main", pe.IMAGE_SYM_CLASS_STATIC, 1)
+	_ = expect_symbol(t, object, "program.init_state", pe.IMAGE_SYM_CLASS_STATIC, 1)
+
+	for name in string.["RenamedWinApi", "gt_draw_rect", "ExitProcess"] {
+		_ = expect_symbol(t, object, name, pe.IMAGE_SYM_CLASS_EXTERNAL, pe.IMAGE_SYM_UNDEFINED)
+	}
+
+	for name in string.["UnusedForeign", "mainCRTStartup", "WinMainCRTStartup"] {
+		testing.expectf(t, symbol_index(object, name) < 0, "the symbol table omits {}", name)
+	}
+
+	table      := get_u32(object, 8)
+	count      := get_u32(object, 12)
+	strings_at := table + count * pe.COFF_SYMBOL_SIZE
+	exits      := 0
+
+	for index in 0..<count {
+		if coff_symbol_name_equals(object, symbol_offset(object, index), strings_at, get_u32(object, strings_at), "ExitProcess") do exits += 1
+	}
+
+	testing.expect_value(t, exits, 1)
+
+	bss := section_header(object, ".bss")
+	if !testing.expect(t, bss >= 0, "the executable object has .bss") do return
+	testing.expect_value(t, get_u32(object, bss + 36), pe.COFF_BSS_FLAGS)
+	testing.expect_value(t, get_u32(object, bss + 20), 0)
+	testing.expect(t, has_relocation(object, section_header(object, ".text"), symbol_index(object, ".bss"), pe.IMAGE_REL_AMD64_REL32), "code references .bss")
+	rdata := section_header(object, ".rdata")
+	if !testing.expect(t, rdata >= 0, "the executable object has .rdata") do return
+	testing.expect_value(t, get_u16(object, rdata + 32), 2)
+	testing.expect(t, has_relocation(object, rdata, symbol_index(object, ".rdata"), pe.IMAGE_REL_AMD64_ADDR64), "the label table points into .rdata")
+	directives := section_header(object, ".drectve")
+	if !testing.expect(t, directives >= 0, "the executable object has linker directives") do return
+	testing.expect_value(t, get_u32(object, directives + 36), pe.COFF_DRECTVE_FLAGS)
+	text := transmute(string) section_bytes(object, directives)
+	testing.expect(t, strings.contains(text, "/ALTERNATENAME:mainCRTStartup=__formula_crt_startup"))
+	testing.expect(t, strings.contains(text, "/ALTERNATENAME:WinMainCRTStartup=__formula_crt_startup"))
+	testing.expect(t, !strings.contains(text, "_tls_index"))
+}
+
+LIBRARY_OBJECT :: `#module program
+
+@(thread_local) tls_counter: i64
+@(thread_local) tls_tag: u32
+@(thread_local) tls_unused: i64
+
+banner: string = "coff library"
+function: proc "win64" () -> i64 = library_entry
+
+@(private, no_inline)
+library_helper :: proc "contextless" (value: i64) -> i64 { return value * 3 }
+
+@(export)
+library_entry :: proc "win64" () -> i64 {
+	tls_counter += 7
+	tls_tag += 1
+	return library_helper(tls_counter) + i64(tls_tag)
+}
+`
+
+@(test)
+test_library_object_symbols :: proc(t: ^testing.T) {
+	object := build_object(t, LIBRARY_OBJECT)
+	if len(object) == 0 do return
+	_ = expect_symbol(t, object, "library_entry", pe.IMAGE_SYM_CLASS_EXTERNAL, 1)
+	_ = expect_symbol(t, object, "program.library_helper", pe.IMAGE_SYM_CLASS_STATIC, 1)
+
+	for name in string.["main", "WinMain", "__formula_crt_startup", "ExitProcess"] {
+		testing.expectf(t, symbol_index(object, name) < 0, "the library object omits {}", name)
+	}
+
+	data := section_header(object, ".data")
+	if !testing.expect(t, data >= 0, "the library object has .data") do return
+	testing.expect_value(t, get_u32(object, data + 36), pe.COFF_DATA_FLAGS)
+	testing.expect_value(t, get_u16(object, data + 32), 2)
+	testing.expect(t, has_relocation(object, data, symbol_index(object, ".text"), pe.IMAGE_REL_AMD64_ADDR64))
+	testing.expect(t, has_relocation(object, data, symbol_index(object, ".rdata"), pe.IMAGE_REL_AMD64_ADDR64))
+}
+
+@(test)
+test_thread_local_object :: proc(t: ^testing.T) {
+	main_source :: "\nmain :: proc() -> int { return int(library_entry()) }\n"
+
+	for release in bool.[false, true] {
+		for executable in bool.[false, true] {
+			source := (LIBRARY_OBJECT + main_source) if executable else LIBRARY_OBJECT
+			object := build_object(t, source, release)
+			if len(object) == 0 do return
+			if executable {
+				repeated := build_object(t, source, release)
+				testing.expect(t, transmute(string) object == transmute(string) repeated, "TLS object emission is deterministic")
+			}
+			tls := section_header(object, ".tls$M")
+			if !testing.expect(t, tls >= 0, "the object has a TLS template") do return
+			testing.expect_value(t, get_u32(object, tls + 36), pe.COFF_DATA_FLAGS)
+			template := section_bytes(object, tls)
+			testing.expect_value(t, len(template), 12 if executable else 24)
+
+			for byte in template do testing.expect_value(t, byte, u8(0))
+
+			tls_section := 1 + (tls - pe.COFF_HEADER_SIZE) / pe.COFF_SECTION_HEADER_SIZE
+			index       := expect_symbol(t, object, "_tls_index", pe.IMAGE_SYM_CLASS_EXTERNAL, pe.IMAGE_SYM_UNDEFINED)
+			if index < 0 do return
+			testing.expect_value(t, object[symbol_offset(object, index) + 17], u8(0))
+			text := section_header(object, ".text")
+			testing.expect(t, has_relocation(object, text, index, pe.IMAGE_REL_AMD64_REL32))
+
+			for name in string.["tls_counter", "tls_tag"] {
+				symbol := expect_symbol(t, object, name, pe.IMAGE_SYM_CLASS_STATIC, tls_section)
+				testing.expectf(t, has_relocation(object, text, symbol, pe.IMAGE_REL_AMD64_SECREL), "code references {}", name)
+			}
+
+			code      := section_bytes(object, text)
+			loads_tls := false
+
+			for at in 0..<len(code) - 8 {
+				if code[at] == 0x65 && (code[at + 1] & 0xFB) == 0x48 && code[at + 2] == 0x8B &&
+				code[at + 4] == 0x25 && get_u32(code, at + 5) == 0x58 do loads_tls = true
+			}
+
+			testing.expect(t, loads_tls, "code loads the TLS vector from gs:[0x58]")
+			if executable do testing.expect(t, symbol_index(object, "tls_unused") < 0)
+			testing.expect(t, symbol_index(object, "_tls_used") < 0)
+
+			directives := section_header(object, ".drectve")
+			if !executable {
+				testing.expect(t, directives < 0, "the library object does not select TLS fallbacks")
+				testing.expect(t, symbol_index(object, "__formula_tls_index") < 0)
+				testing.expect(t, symbol_index(object, "__formula_tls_used") < 0)
+				continue
+			}
+			if !testing.expect(t, directives >= 0, "the executable object selects TLS fallbacks") do return
+			options := transmute(string) section_bytes(object, directives)
+			testing.expect(t, strings.contains(options, "/ALTERNATENAME:_tls_index=__formula_tls_index"))
+			testing.expect(t, strings.contains(options, "/ALTERNATENAME:_tls_used=__formula_tls_used"))
+			testing.expect(t, strings.contains(options, "/INCLUDE:_tls_used"))
+
+			data  := section_header(object, ".bss")
+			rdata := section_header(object, ".rdata")
+			if !testing.expect(t, data >= 0 && rdata >= 0, "the object defines TLS fallback storage") do return
+			_ = expect_symbol(t, object, "__formula_tls_index", pe.IMAGE_SYM_CLASS_EXTERNAL, 1 + (data - pe.COFF_HEADER_SIZE) / pe.COFF_SECTION_HEADER_SIZE)
+			directory := expect_symbol(t, object, "__formula_tls_used", pe.IMAGE_SYM_CLASS_EXTERNAL, 1 + (rdata - pe.COFF_HEADER_SIZE) / pe.COFF_SECTION_HEADER_SIZE)
+			if directory < 0 do return
+			start := expect_symbol(t, object, "__formula_tls_start", pe.IMAGE_SYM_CLASS_STATIC, tls_section)
+			end   := expect_symbol(t, object, "__formula_tls_end", pe.IMAGE_SYM_CLASS_STATIC, tls_section)
+			place := get_u32(object, symbol_offset(object, directory) + 8)
+
+			for symbol, field in int.[start, end, index] {
+				testing.expect(t, has_relocation(object, rdata, symbol, pe.IMAGE_REL_AMD64_ADDR64, place + 8 * field), "the TLS directory relocates its start, end and index")
+			}
+		}
+	}
+}
+
+STACK_OBJECT :: `#module program
+
+#foreign _ "win64" {
+	touch :: proc(buffer: ^u8) ---
+}
+
+@(export)
+probe_16k :: proc "win64" () {
+	buffer: [16384]u8
+	touch(&buffer[0])
+}
+
+@(export)
+probe_64k :: proc "win64" () {
+	buffer: [65536]u8
+	touch(&buffer[0])
+}
+`
+
+@(test)
+test_stack_page_probes :: proc(t: ^testing.T) {
+	for release in bool.[false, true] {
+		object := build_object(t, STACK_OBJECT, release)
+		if len(object) == 0 do return
+		small := expect_symbol(t, object, "probe_16k", pe.IMAGE_SYM_CLASS_EXTERNAL, 1)
+		large := expect_symbol(t, object, "probe_64k", pe.IMAGE_SYM_CLASS_EXTERNAL, 1)
+		if small < 0 || large < 0 do return
+		code        := transmute(string) section_bytes(object, section_header(object, ".text"))
+		small_start := get_u32(object, symbol_offset(object, small) + 8)
+		large_start := get_u32(object, symbol_offset(object, large) + 8)
+		// `sub rsp, 4096; test byte ptr [rsp], 0` touches the next guard page.
+		probe :: "\x48\x81\xEC\x00\x10\x00\x00\xF6\x04\x24\x00"
+		testing.expect(t, strings.count(code[small_start:large_start], probe) >= 4, "16 KiB frame probes pages inline")
+		large_code := code[large_start:]
+		// The backward branch returns to the page probe. The fall-through touches the remaining stack.
+		loop :: probe + "\x49\x81\xEB\x00\x10\x00\x00\x49\x81\xFB\x00\x10\x00\x00\x73\xE5"
+		testing.expect(t, strings.contains(large_code, loop), "64 KiB frame probes pages in a loop")
+		testing.expect(t, strings.count(large_code, "\xF6\x04\x24\x00") >= 2, "64 KiB frame also probes the tail")
+	}
 }
