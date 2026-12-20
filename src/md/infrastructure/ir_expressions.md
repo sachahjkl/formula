@@ -38,5 +38,7 @@ Status: **Implemented on 2026-12-09.** Part of step 2 of [one_ir.md](one_ir.md):
 
 ## Subtleties
 
+- **Equality captures the left value before evaluating the right operand.** An address alone is insufficient when the right operand can change that storage. Preserve the array elements, record fields or union tag and payload together. Copy a string descriptor without copying its bytes. Keep direct comparisons for operands known to leave the left storage unchanged.
+
 - **The lane forms of vectors and the element-wise operators of arrays share one procedure** (`lower_elementwise_into`): the operands go to slots in the type of the result, a scalar fills each element, and each element follows the scalar rule of its type (`lower_arithmetic`).
 - **An operation that the lowering emits takes operands that are already emitted.** A release pass can hide an operand emitted after its user; debug selects the IR as lowered and fails.
