@@ -617,6 +617,53 @@ The SIMD experiment expanded shifts into scalar lane operations and took 4.3 s t
 Read full blocks with one unaligned aggregate load. Retain the original streaming boundaries and padding rules.
 The earlier 1.54 s result used the smaller FMS v5 input. This change does not close that gap.
 
+## Incremental replay within one edit
+
+The verified base owns an immutable pack for the whole transaction. Retain the ordered record range of each physical file.
+One range includes its declarations, unit, syntax and file metadata. Keep this table outside the persistent format.
+The ordinary build reader needs no table. Never retain an arena from a completed branch.
+
+On a scalar edit, expand a renamed declaration through the checked reference index first.
+Invalidate each physical file that receives a changed token, including uses in other modules.
+Copy the table on the first write so a failed edit or a second branch cannot invalidate the base.
+Rebuild the program tables and file key groups. A splice can affect imports, locations and identities outside the edited span.
+Discard the table for any splice. Keep a clean encoder as the byte comparison oracle.
+
+For branch replay, verify the revision, snapshot and pack first. Reuse a decoded file only at the same ordinal,
+with identical program tables and exactly matching record keys and payloads throughout its range.
+Checking just the file key misses a modified descendant under a stale key in a newly pinned pack.
+Even on a hit, validate the root links, graph ranges and relocation targets. Compare the entire replay with the child.
+When recording a merge, apply the same comparison to the first parent before taking records from its packs.
+The history can change between replay and publication. Reopen the packs and verify their current bytes.
+An unchanged file shares its verified record slice with the base. Keep its scalar answers from the original index.
+Only scan integer nodes in files without that shared range. Independent decodes never share ranges.
+An operation table change prevents sharing across relocation maps, even when the source bytes match.
+Always check the combined program again. A reference index alone cannot
+prove that a negative lookup, compile-time observation or overload selection stayed unchanged.
+
+### Replay measurements on the compiler
+
+Use the portable graph from fe4504f1 on workhorse (567 files, 139,313,856 bytes).
+The external pin is `a33240a6dac3b370cd7f67f900f2b4d95eefdea6c4170d8a05925f5bf526dd94`.
+Follow the [merge example](../../../docs/structured-source.md) without the source tree.
+Rename `publish_graph` to `publish_syntax_graph` on the left and `MAX_UNITS` to `MAX_PROJECT_UNITS` on the right.
+Time the right edit alone. Then time the merge of the stored heads with JSON output.
+The history already contains the merge, so this measures repeat publication, including verification of existing objects.
+Use release drivers, one thread and a new output file per run. Alternate order across five pairs for each command.
+Measure elapsed time and peak RSS with GNU time. The baseline driver matches the original executable byte for byte.
+
+| Median | Full replay | Incremental | Full RSS (KiB) | Incremental RSS (KiB) |
+|---|---:|---:|---:|---:|
+| Rename MAX_UNITS | 2.05 s | 1.71 s | 526,460 | 528,436 |
+| Merge both renames | 8.68 s | 6.50 s | 859,352 | 759,956 |
+
+The retained record table costs space during a single edit. Sharing decoded files reduces the peak during merge.
+Compare each edit with the original right pack. Compare each merged pack and JSON report with the original merge.
+The ten merges reproduce revision `c179da4d575de5021d6adb495d08935d703088ed23575b02548fe43f239ccfb0`.
+With the build cache disabled, one and sixteen threads reproduce the original edited compiler:
+SHA-256 `171cacc5055b3e85b3533c5aaaafafafa17c5f929a411b1614a6e4eed21b68e7`.
+See `tests/structured_incremental.fm` for direct comparisons with clean encoding and indexing, including a repinned corrupt child.
+
 ## Divergence and qualification
 
 For heads B and C, find their unique best common ancestor A. Reapply each graph transaction to A.

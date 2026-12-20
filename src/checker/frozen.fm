@@ -170,7 +170,7 @@ finish_record :: proc(builder: ^pack.Builder, kind: codec.Metadata, writer, root
 	return bytes.write_bytes(root, key)
 }
 
-encode_frozen_syntax :: proc(frozen: ^Frozen_Syntax, arena: ^memory.Arena) -> (data: []u8, ok: bool) {
+encode_frozen_syntax :: proc(frozen: ^Frozen_Syntax, arena: ^memory.Arena, reuse := false) -> (data: []u8, ok: bool) {
 	storage := memory.arena_allocate_bytes_uninitialized(arena, MAX_FROZEN_BYTES) or_return
 	scratch := os.arena_reserve(1 << 30) or_return
 	defer os.arena_release(scratch)
@@ -184,6 +184,14 @@ encode_frozen_syntax :: proc(frozen: ^Frozen_Syntax, arena: ^memory.Arena) -> (d
 
 	for &key, index in keys {
 		memory.arena_scope(&scratch)
+		if reuse && len(frozen.file_records) == count && len(frozen.file_records[index]) != 0 {
+			for record in frozen.file_records[index] {
+				_   = pack.append(&builder, record.key, record.data) or_return
+				key = record.key
+			}
+
+			continue
+		}
 		key = write_file_records(&builder, frozen, index, buffer, &scratch) or_return
 	}
 
@@ -238,6 +246,8 @@ encode_frozen_syntax :: proc(frozen: ^Frozen_Syntax, arena: ^memory.Arena) -> (d
 
 // The external pin must come from a trusted builder. The wire fields borrow the pinned bytes.
 Frozen_Syntax :: struct {
+	@(private) file_records: [][]pack.Entry,
+	@(private = "file") table_keys: []u8,
 	splices: []Syntax_Splice,
 	@(private) copies: collections.Array(Syntax_Copy),
 	@(private) copy_group: u64,
@@ -253,16 +263,38 @@ frozen_release :: proc(frozen: ^Frozen_Syntax) -> bool {
 	return frozen.snapshot.graph.release_mode
 }
 
-read_frozen_syntax :: proc(data: []u8, pin: string, allocator: Allocator) -> (result: Frozen_Syntax, ok: bool) {
-	return decode_frozen(data, pin, allocator)
+reusable_file_count :: proc(frozen: ^Frozen_Syntax) -> int {
+	count := 0
+
+	for records in frozen.file_records do if len(records) != 0 do count += 1
+
+	return count
 }
 
-read_syntax_revision :: proc(data: []u8, revision: structured.Revision, allocator: Allocator) -> (result: Frozen_Syntax, ok: bool) {
+read_frozen_syntax :: proc(data: []u8, pin: string, allocator: Allocator, retain_records := false) -> (result: Frozen_Syntax, ok: bool) {
+	return decode_frozen(data, pin, allocator, retain_records, nil)
+}
+
+// A branch can borrow unchanged files from the verified base until the end of replay.
+read_syntax_revision :: proc(data: []u8, revision: structured.Revision, allocator: Allocator, base: ^Frozen_Syntax = nil, retain_records := false) -> (result: Frozen_Syntax, ok: bool) {
 	if len(data) > MAX_FROZEN_BYTES || revision.address == (blake3.Digest {}) ||
 	structured.revision_digest(revision.parent, revision.snapshot, revision.second_parent) != revision.address ||
 	structured.snapshot_digest(data) != revision.snapshot do return
 	pin := blake3.digest_hex(blake3.hash_bytes(data))
-	return decode_frozen(data, string(pin[:]), allocator)
+	return decode_frozen(data, string(pin[:]), allocator, retain_records, base)
+}
+
+@(private = "file")
+matching_records :: proc(records, expected: []pack.Entry) -> bool {
+	if len(expected) == 0 || len(records) < len(expected) do return false
+	tail := records[len(records) - len(expected):]
+
+	// A repinned pack can contain a modified descendant under its old key.
+	for index := len(expected) - 1; index >= 0; index -= 1 {
+		if tail[index].key != expected[index].key || !bytes.equal(tail[index].data, expected[index].data) do return false
+	}
+
+	return true
 }
 
 // Each root key selects the next physical record of a fixed role.
@@ -274,7 +306,7 @@ metadata_payload :: proc(entry: pack.Entry, key: []u8, kind: codec.Metadata) -> 
 }
 
 @(private = "file")
-decode_frozen :: proc(data: []u8, pin: string, allocator: Allocator) -> (result: Frozen_Syntax, ok: bool) {
+decode_frozen :: proc(data: []u8, pin: string, allocator: Allocator, retain_records: bool, base: ^Frozen_Syntax) -> (result: Frozen_Syntax, ok: bool) {
 	if len(data) > MAX_FROZEN_BYTES do return
 	scratch := os.arena_reserve(1 << 30) or_return
 	defer os.arena_release(scratch)
@@ -356,19 +388,39 @@ decode_frozen :: proc(data: []u8, pin: string, allocator: Allocator) -> (result:
 	table, accepted := source_ids.relocation_table_take(relocations, allocator)
 	if !accepted do return {}, false
 	result.relocations = table
+	reuse := base != nil && len(base.file_records) == count && bytes.equal(base.table_keys, table_keys)
+	if retain_records || reuse {
+		ranges, range_error := memory.make_slice([]pack.Entry, count, allocator)
+		if range_error != .None do return {}, false
+		result.file_records = ranges
+		result.table_keys   = table_keys
+	}
+	if retain_records {
+		retained, clone_error := slice.clone(records, allocator)
+		if clone_error != .None do return {}, false
+		records = retained
+	}
 
 	for remaining := len(graph.files); remaining > 0; remaining -= 1 {
 		memory.arena_scope(&scratch)
 		index := remaining - 1
 		if len(records) == 0 do return {}, false
-		entry  := records[len(records) - 1]
-		records = records[:len(records) - 1]
+		pending := records
+		entry   := records[len(records) - 1]
 		if !bytes.equal(entry.key, keys[index * blake3.DIGEST_SIZE:remaining * blake3.DIGEST_SIZE]) do return {}, false
+		if reuse && matching_records(records, base.file_records[index]) {
+			graph.files[index] = base.snapshot.graph.files[index]
+			records = records[:len(records) - len(base.file_records[index])]
+			result.file_records[index] = base.file_records[index]
+			continue
+		}
+		records        = records[:len(records) - 1]
 		fields, error := codec.decode_metadata(.File, entry.data, entry.key)
 		if error != .None do return {}, false
 		file_reader       := bytes.reader_make(fields)
 		graph.files[index] = frozen_read_file(&file_reader, &records, &result, u32(remaining), allocator, &scratch) or_return
 		if bytes.reader_remaining(&file_reader) != 0 do return {}, false
+		if retain_records do result.file_records[index] = pending[len(records):]
 	}
 
 	if len(records) != 0 || !frozen_graph_ranges_valid(&graph) || !syntax_relocation_files_present(&result, relocations) do return {}, false
