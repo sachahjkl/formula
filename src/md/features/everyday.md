@@ -116,7 +116,13 @@ its error cleanup and its release in reverse registration order.
 The checker follows local aliases and direct transitions. Indirect callees
 remain responsible for keeping borrowed pointers within scope. The first
 result carries the new state because a multi-binding associates its first
-name with the call. A task group uses one thread per submitted slot and
+name with the call. A failed transition still consumes its input. A retry
+must use the returned owner, even when it has the same type and value.
+Each error path must transfer or release that owner exactly once.
+When the first binding is `_`, report the discarded transition result at
+the call. The placeholder cannot own a resource until the next scope exit.
+
+A task group uses one thread per submitted slot and
 joins the submitted prefix even when the next submission fails.
 
 The stack check uses amd64 frame data after instruction selection. It counts
