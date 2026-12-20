@@ -21,6 +21,10 @@ DXGI exposes adapter capabilities as masks. Formula bit sets name the bit positi
 so the SDK mask 0x04 maps to position 2. Check each mask against the SDK separately:
 a round trip through the same declaration hides a shifted capability.
 
+Use the Windows LPCWSTR type for optional shared resource names in DXGI and Direct3D.
+A pointer to a signed integer has the same width but rejects the UTF-16 strings that
+the Windows bindings supply. Check the call signature as well as the method offset.
+
 One Bento source produces the Vulkan SPIR-V and Direct3D 12 DXIL entry points offline.
 Submit a single ordered draw with six vertices per quad, no vertex buffer, one packed
 storage buffer and premultiplied source-over blending. Keep resources until completion.
