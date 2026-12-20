@@ -686,7 +686,15 @@ The output pack contains no answers. Compare against a fresh program with reuse 
 The return query accepts primitive expectations from bool through string. It handles integer, boolean and string literals,
 binary expressions with two integer literals and the directives above. A condition accepts a direct `#defined` or
 `#config` with an optional logical negation. A stored answer never suppresses a failed check.
-At publication, sort key and position pairs by file and node. Leave the larger answers in capture order.
+Sort compact answers by file and node at publication. Each entry holds the primitive types and a body flag.
+Compare the file digest and node count once per child. Limit ordinary lookups to that file's sorted range.
+Tagged condition and binding keys occupy a separate tail of the same array.
+Only answers with observations, a condition value or block operations need a separate record.
+Never put an arena pointer from a parent into the child index. Rebuild the record in the child's arena.
+Index scope targets by the public token's origin file and local ID. Reserve one slot per token of each input file.
+An edit can move a token to another file or leave a gap in its original numbering. Keep outlying IDs in a map.
+Never allocate up to an ID from the pack. Zero means absent. Conflicting bindings keep the unknown sentinel.
+Compare both directions across a splice. A token can change storage class without changing its identity or target.
 Reserve the previous answer count when checking a child. An answer borrows resource bytes from its own graph.
 The checker copies definition values out of the scratch arena. The current program repeats coercion and return checks.
 
@@ -803,6 +811,42 @@ The fixture also checks the early return in `branch`. It restores five calls, ei
 The trace accepts up to eight nested runtime conditions without initializers. A comparison takes local names or integer
 and boolean literals. The trace rejects compound writes, parameter writes, aliases and writes to generated types.
 Warnings and flow analysis still use the ordinary checker. The limit only bounds trace capture.
+
+### Query storage and scope lookup costs
+
+Compare adf88903 with the compact query and scope tables on the same base and merged child.
+Build both release drivers and both comparison programs in `nix develop .#bench` with `--cache never`.
+Use one thread on workhorse. Prefix each command with `taskset -c 6`. Run five pairs.
+Alternate the two revisions. Inside each comparison program, alternate `clean-first` and `reuse-first` with the pair number.
+Each run compares the checked child with an independent clean check. The new comparison also verifies local scope targets.
+The scope comparison runs outside both timers. Use fresh output names for the ten merges.
+
+Sample the comparison program with `perf record -e cycles:u -c 50000`. Inspect `perf report --stdio --no-children`.
+The original u64 scope map insertion accounted for 1.72% of samples across loading, checks, indexing and code generation.
+Token lookup by declaration offset accounted for 1.03% in the lower bound search. The return query alone accounted for 0.02%.
+Use `perf stat -e instructions:u` and GNU time on the complete merge. The instruction counts include the whole driver.
+
+| Median | adf88903 | Compact tables |
+|---|---:|---:|
+| Clean child check | 167.52 ms | 166.87 ms |
+| Incremental child check | 169.11 ms | 166.54 ms |
+| Clean child check and index | 332.89 ms | 297.89 ms |
+| Incremental child check and index | 336.37 ms | 295.66 ms |
+| Clean child arena through indexing | 42,308,264 bytes | 23,419,352 bytes |
+| Incremental child arena through indexing | 43,082,872 bytes | 23,666,480 bytes |
+| Additional retained bytes for reuse | 774,608 | 247,128 |
+| Merge peak RSS | 760,152 KiB | 718,960 KiB |
+| Merge user instructions | 80,880,866,282 | 80,509,769,569 |
+| Complete merge | 6.67 s | 6.64 s |
+
+The incremental check and index took less time in all five pairs against adf88903. Its median fell by 12.1%.
+The shared scope table benefits both modes. Within the new revision, reuse lost four of five pairs against a clean check.
+The median paired check overhead was 2.25 ms. The two separate check medians hide that cost.
+Merge times overlap. The new merge used 0.46% fewer instructions and 5.4% less peak RSS.
+
+All ten child comparisons matched the entry, scalar items, 90,200 resolved references and 11,614,608 ELF bytes.
+Each incremental run reused 4,974 answers and rejected 218. Coverage remained 15 complete bodies, 90 prefixes,
+40 runtime conditions, one write, 84 local slots and 13 calls. All ten merges matched the reference pack and JSON.
 
 ### Replay measurements on the compiler
 

@@ -24,7 +24,6 @@ Semantic_Observation :: struct {
 Semantic_Answer :: struct {
 	operations:  []Semantic_Operation,
 	body:        bool,
-	key:         u64,
 	observation: Semantic_Observation,
 	expected, result, left, right: Type_Id,
 	value: i64,
@@ -32,23 +31,28 @@ Semantic_Answer :: struct {
 
 @(private)
 Semantic_File :: struct {
-	key:   blake3.Digest,
-	nodes: u32,
+	first, end: u32,
+	unchanged:  bool,
+	key:        blake3.Digest,
+	nodes:      u32,
 }
 
 @(private)
-Semantic_Position :: struct {
-	key:   u64,
-	index: int,
+Semantic_Entry :: struct {
+	key:     u64,
+	details: ^Semantic_Answer,
+	expected, result, left, right: u8,
+	body: bool,
 }
+
+#assert(TYPE_FIRST_USER <= 256)
 
 @(private)
 Semantic_Queries :: struct {
-	positions: []Semantic_Position,
-	files:     []Semantic_File,
-	answers:   collections.Array(Semantic_Answer),
-	stats:     Semantic_Query_Stats,
-	arena:     ^memory.Arena,
+	files:   []Semantic_File,
+	answers: collections.Array(Semantic_Entry),
+	stats:   Semantic_Query_Stats,
+	arena:   ^memory.Arena,
 }
 
 // Keep the answers in the index arena. The program and its loaded resources die before the next check.
@@ -73,6 +77,13 @@ track_semantic_queries :: proc(program: ^Program, graph: ^Frozen_Syntax, previou
 		if before.target_os == program.target_os && before.target_arch == program.target_arch &&
 		before.release_mode == program.release_mode && before.os_minimum == program.os_minimum {
 			program.previous_queries = previous.queries
+
+			for &file, index in queries.files {
+				if index >= len(previous.queries.files) do break
+				prior         := &previous.queries.files[index]
+				file.unchanged = file.nodes != 0 && file.nodes == prior.nodes && file.key == prior.key
+			}
+
 			_ = collections.array_reserve(&queries.answers, previous.queries.answers.count)
 		}
 	}
@@ -96,7 +107,7 @@ semantic_query_allowed :: proc(p: ^Program, file: File_Id, node: u32) -> bool {
 }
 
 @(private = "file")
-semantic_position_less :: proc(left, right: Semantic_Position) -> bool {
+semantic_entry_less :: proc(left, right: Semantic_Entry) -> bool {
 	return left.key < right.key
 }
 
@@ -106,33 +117,41 @@ finish_semantic_queries :: proc(program: ^Program) -> ^Semantic_Queries {
 	if queries != nil {
 		program.semantic_queries = nil
 		program.previous_queries = nil
-		positions, allocated    := memory.arena_allocate_slice_uninitialized(queries.arena, Semantic_Position, queries.answers.count)
-		if !allocated do return nil
+		entries := collections.array_to_slice(&queries.answers)
+		sort.sort_slice(entries, semantic_entry_less)
 
-		for &position, index in positions do position = { key = queries.answers.data[index].key, .index }
-
-		sort.sort_slice(positions, semantic_position_less)
-		queries.positions = positions
+		// Tagged keys sort after all ordinary file and node pairs.
+		for entry, index in entries {
+			slot := entry.key >> 32
+			if slot >= u64(len(queries.files)) do break
+			file := &queries.files[slot]
+			if file.end == 0 do file.first = u32(index)
+			file.end = u32(index + 1)
+		}
 	}
 	return queries
 }
 
 @(private)
-semantic_find :: proc(p: ^Program, file: File_Id, key: u64) -> (answer: Semantic_Answer, ok: bool) {
+semantic_find :: proc(p: ^Program, file: File_Id, key: u64) -> (entry: ^Semantic_Entry, ok: bool) {
 	previous := p.previous_queries
 	if previous == nil || int(file) >= len(previous.files) do return
-	positions := previous.positions
-	position  := sort.lower_bound(positions, Semantic_Position {.key}, semantic_position_less)
-	if position == len(positions) || positions[position].key != key do return
-	return previous.answers.data[positions[position].index], true
+	entries := collections.array_to_slice(&previous.answers)
+	if key >> 32 == u64(file) {
+		range  := &previous.files[file]
+		entries = entries[range.first:range.end]
+	}
+	position := sort.lower_bound(entries, Semantic_Entry {.key}, semantic_entry_less)
+	if position == len(entries) || entries[position].key != key do return
+	return &entries[position], true
 }
 
 @(private = "file")
-semantic_previous :: proc(p: ^Program, file: File_Id, key: u64, expected: Type_Id, observation: Semantic_Observation, body := false) -> (answer: Semantic_Answer, ok: bool) {
-	saved    := semantic_find(p, file, key) or_return
-	previous := p.previous_queries
+semantic_previous :: proc(p: ^Program, file: File_Id, key: u64, expected: Type_Id, observation: Semantic_Observation, body := false) -> (entry: ^Semantic_Entry, ok: bool) {
+	saved := semantic_find(p, file, key) or_return
 	if body && !saved.body do return
-	if previous.files[file] != p.semantic_queries.files[file] || saved.expected != expected || saved.observation != observation {
+	prior := saved.details.observation if saved.details != nil else Semantic_Observation {}
+	if !p.semantic_queries.files[file].unchanged || Type_Id(saved.expected) != expected || prior != observation {
 		if !body || key & (u64(1) << 62) != 0 do p.semantic_queries.stats.invalidated += 1
 		return
 	}
@@ -143,13 +162,18 @@ semantic_previous :: proc(p: ^Program, file: File_Id, key: u64, expected: Type_I
 @(private)
 semantic_save :: proc(p: ^Program, key: u64, answer: Semantic_Answer) {
 	queries := p.semantic_queries
-	stored  := answer
-	if !answer.observation.resource && len(answer.observation.text) != 0 {
-		copy, ok := memory.arena_clone_string(queries.arena, answer.observation.text)
-		if !ok do return
-		stored.observation.text = copy
+	stored  := Semantic_Entry {.key, body = answer.body, expected = u8(answer.expected), result = u8(answer.result), left = u8(answer.left), right = u8(answer.right)}
+	if len(answer.operations) != 0 || answer.value != 0 || answer.observation != (Semantic_Observation {}) {
+		details, allocated := memory.arena_allocate(queries.arena, Semantic_Answer)
+		if !allocated do return
+		details^ = answer
+		if !answer.observation.resource && len(answer.observation.text) != 0 {
+			copy, ok := memory.arena_clone_string(queries.arena, answer.observation.text)
+			if !ok do return
+			details.observation.text = copy
+		}
+		stored.details = details
 	}
-	stored.key = key
 	_ = collections.array_append(&queries.answers, stored)
 }
 
@@ -186,7 +210,8 @@ semantic_condition :: proc(p: ^Program, file: File_Id, check: Operand_Check, nod
 	diagnostics := p.diagnostic_count
 	if saved, hit := semantic_previous(p, file, key, TYPE_BOOL, observed); hit {
 		p.semantic_queries.stats.conditions += 1
-		value, ok = saved.value, true
+		value = saved.details.value if saved.details != nil else 0
+		ok    = true
 	} else {
 		value, ok = evaluate_condition(p, file, check, node)
 	}
@@ -244,12 +269,19 @@ semantic_return_query :: proc(body: ^Body_Checker, node: u32, expected: Type_Id,
 	key := u64(file) << 32 | u64(node)
 	if saved, hit := semantic_previous(p, file, key, expected, observed, replay_body); hit {
 		p.semantic_queries.stats.returns += 1
-		source.node_types[node] = saved.result
-		if left != 0 do source.node_types[left] = saved.left
-		if right != 0 do source.node_types[right] = saved.right
-		saved.observation = observed
-		semantic_save(p, key, saved)
-		return saved.result
+		source.node_types[node] = Type_Id(saved.result)
+		if left != 0 do source.node_types[left] = Type_Id(saved.left)
+		if right != 0 do source.node_types[right] = Type_Id(saved.right)
+		if saved.details == nil {
+			_ = collections.array_append(&p.semantic_queries.answers, saved^)
+		} else {
+			// A resource belongs to the current graph, even when its bytes match.
+			answer := saved.details^
+			answer.observation = observed
+			answer.body        = saved.body
+			semantic_save(p, key, answer)
+		}
+		return Type_Id(saved.result)
 	}
 	if replay_body do return TYPE_INVALID
 	checked^     = true
@@ -332,7 +364,7 @@ semantic_body :: proc(body: ^Body_Checker, block: u32) -> bool {
 	}
 	// The binding and generated types come from this program. The old answer proves only the return rule.
 	answer := Semantic_Answer {body = true, expected = primitive, observation = {result_kind = u32(p.types[expected].kind)}}
-	if saved, hit := semantic_previous(p, file, key, primitive, answer.observation, true); hit {
+	if _, hit := semantic_previous(p, file, key, primitive, answer.observation, true); hit {
 		source.node_types[node]   = expected
 		source.node_symbols[node] = binding
 		if context_read {
@@ -343,7 +375,7 @@ semantic_body :: proc(body: ^Body_Checker, block: u32) -> bool {
 			queries.stats.parameters += 1
 		}
 		queries.stats.bodies += 1
-		semantic_save(p, key, saved)
+		semantic_save(p, key, answer)
 		return true
 	}
 	check_stmt(body, block)
