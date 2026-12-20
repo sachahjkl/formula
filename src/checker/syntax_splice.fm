@@ -1,0 +1,187 @@
+#module checker
+
+#import "std:collections"
+#import "std:memory"
+#import "std:slice"
+#import "std:sort"
+#import "std:strings"
+
+MAX_SYNTAX_SPLICES :: 64
+
+Syntax_Splice :: struct {
+	id, donor: u64,
+	insert:    bool,
+}
+
+@(private)
+syntax_copy_id :: proc(seed, original: u32) -> u32 {
+	return (hash_finalize_u32(hash_mix_u64(u64(seed), u64(original))) & 0x3fff_ffff) | 0x4000_0000
+}
+
+Syntax_Statement :: struct {
+	id:         u64,
+	path, text: string,
+	offset:     u32,
+}
+
+@(private = "file")
+statement_line :: proc(file: ^Source_File, slot: u32) -> (start, end: u32, ok: bool) {
+	node   := file.ast.nodes[slot]
+	source := file.ast.source
+	if !syntax_splice_statement_kind(node.kind) || node.span_start >= node.span_end || int(node.span_end) > len(source) do return
+	if strings.index_any(source[node.span_start:node.span_end], "\r\n") >= 0 do return
+	start = node.span_start
+
+	for start > 0 && source[start - 1] != '\n' {
+		start -= 1
+		if source[start] != ' ' && source[start] != '\t' do return
+	}
+
+	end = node.span_end
+
+	for int(end) < len(source) && source[end] != '\n' {
+		if source[end] != ' ' && source[end] != '\t' && source[end] != '\r' do return
+		end += 1
+	}
+
+	return start, end + 1, int(end) < len(source)
+}
+
+syntax_statements :: proc(graph: ^Frozen_Syntax, allocator: Allocator) -> (items: []Syntax_Statement, ok: bool) {
+	list := collections.Array(Syntax_Statement) {.allocator}
+
+	for &file, index in graph.snapshot.graph.files {
+		if !file.source_input do continue
+
+		for block in file.ast.nodes {
+			if block.kind != .Stmt_Block do continue
+			steps := 0
+
+			for slot := block.a; slot != 0; slot = file.ast.nodes[slot].next {
+				steps += 1
+				if slot >= file.ast.node_count || steps >= len(file.ast.nodes) do return
+				_, _  = statement_line(&file, slot) or_continue
+				node := file.ast.nodes[slot]
+				item := Syntax_Statement {id = syntax_expression_id(index, syntax_node_id(&file, slot)), path = file.path,
+					text = file.ast.source[node.span_start:node.span_end], offset = node.span_start}
+				if collections.array_append(&list, item) != .None do return
+			}
+		}
+	}
+
+	items = list.data[:list.count]
+	sort.heap_sort(items, proc(a, b: Syntax_Statement) -> bool { return a.id < b.id })
+	return items, true
+}
+
+@(private = "file")
+statement_parent :: proc(file: ^Source_File, anchor, donor: u32) -> (block, previous: u32, ok: bool) {
+	for node, index in file.ast.nodes {
+		if node.kind != .Stmt_Block do continue
+		steps := 0
+		last  := u32(0)
+		found, available := false, donor == 0
+
+		for slot := node.a; slot != 0; slot = file.ast.nodes[slot].next {
+			steps += 1
+			if slot >= file.ast.node_count || steps >= len(file.ast.nodes) do return
+			if slot == anchor {
+				previous = last
+				found    = true
+			}
+			if slot == donor do available = true
+			last = slot
+		}
+
+		if found do return u32(index), previous, available
+	}
+
+	return
+}
+
+@(private = "file")
+splice_one :: proc(graph: ^Frozen_Syntax, change: Syntax_Splice, original_count: u32, arena: ^memory.Arena) -> (ok: bool) {
+	file       := syntax_input_file(graph, change.id) or_return
+	anchor     := syntax_node_slot(file, u32(change.id & U32_MASK)) or_return
+	start, end := statement_line(file, anchor) or_return
+	donor, first, last: u32
+	if change.donor != 0 {
+		if change.id >> 32 != change.donor >> 32 || (change.id == change.donor && !change.insert) do return
+		donor       = syntax_node_slot(file, u32(change.donor & U32_MASK)) or_return
+		first, last = statement_line(file, donor) or_return
+	} else if change.insert do return
+	block, previous := statement_parent(file, anchor, donor) or_return
+	if change.insert do start = end
+	count := file.ast.node_count
+	// All siblings use the parent count, independent of transaction order.
+	key  := hash_mix_u64(hash_mix_u64(change.id, change.donor), (u64(original_count) << 1) | u64(change.insert))
+	seed := hash_finalize_u32(key)
+	if !change.insert {
+		retired := collections.Array(u64) {allocator = memory.arena_allocator(arena)}
+
+		for id in graph.retired_tokens {
+			if collections.array_append(&retired, id) != .None do return
+		}
+
+		for token, index in file.ast.tokens {
+			if token.start >= start && token.start < end {
+				id := syntax_expression_id(int(change.id >> 32) - 1, syntax_token_id(file, u32(index)))
+				if collections.array_append(&retired, id) != .None do return
+			}
+		}
+
+		graph.retired_tokens = retired.data[:retired.count]
+	}
+	if !syntax_splice_nodes(file, block, previous, anchor, donor, change.insert, seed, arena) do return
+	if !syntax_splice_tokens(file, start, end, first, last, count, seed, arena) do return
+	mark := memory.arena_mark(arena)
+	defer memory.arena_reset(arena, mark)
+
+	for ids, group in ([2][]u32 { file.syntax_node_ids, file.syntax_token_ids }) {
+		sorted, failure := slice.clone(ids, memory.arena_allocator(arena))
+		if failure != .None do return
+		slice.sort(sorted)
+
+		for index in 1..<len(sorted) {
+			if sorted[index] == sorted[index - 1] do return
+		}
+
+		if group == 1 {
+			for id in graph.retired_tokens {
+				if id >> 32 != change.id >> 32 do continue
+				if _, exists := slice.binary_search(sorted, u32(id & U32_MASK)); exists do return
+			}
+		}
+	}
+
+	return true
+}
+
+apply_syntax_splices :: proc(graph: ^Frozen_Syntax, changes: []Syntax_Splice, arena: ^memory.Arena) -> (ok: bool) {
+	if len(changes) == 0 || len(changes) > MAX_SYNTAX_SPLICES do return
+	candidate := graph^
+	files     := graph.snapshot.graph.files
+	copied, failure := slice.clone(files, memory.arena_allocator(arena))
+	if failure != .None do return
+	candidate.snapshot.graph.files = copied
+	ordered, allocation := slice.clone(changes, memory.arena_allocator(arena))
+	if allocation != .None do return
+	sort.heap_sort(ordered, proc(a, b: Syntax_Splice) -> bool { return a.id < b.id })
+
+	for change, index in ordered {
+		if index > 0 && ordered[index - 1].id == change.id do return
+
+		for other in ordered {
+			if !change.insert && change.id == other.donor do return
+		}
+
+		original := syntax_input_file(graph, change.id) or_return
+		_         = syntax_node_slot(original, u32(change.id & U32_MASK)) or_return
+		if change.donor != 0 do _ = syntax_node_slot(original, u32(change.donor & U32_MASK)) or_return
+		if !splice_one(&candidate, change, original.ast.node_count, arena) do return
+	}
+
+	candidate.splices = ordered
+	graph^ = candidate
+	return true
+}

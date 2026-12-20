@@ -542,7 +542,7 @@ The first qualification case is the native driver in debug and release, each wit
 
 Use the same Expression, Edit, three-way conflict rule and content-addressed revision store for both syntax profiles.
 Expose canonical decimal integer literals of physical graph files as editable expressions.
-Pack the one-based file slot and the AST node index into a 64-bit ID. Neither changes in a shape-preserving transaction.
+Pack the one-based file slot and a persistent node number into a 64-bit ID. Initial numbers match AST slots.
 IDs belong to a lineage. A new text capture starts another lineage. Never derive IDs from byte offsets.
 Update spelling, token offsets, line offsets and prepared procedure spans together, without parsing.
 Reject unsupported nodes. Recheck the closed executable before publishing an edit or a merge.
@@ -602,3 +602,25 @@ An authenticated revision commits to its ancestors. A directory listing cannot a
 Allow Redo only for branches authenticated in the session. Reopen other branches by explicit address and trusted digest.
 The native editor bypasses driver startup. Install the same IR interpreter during checks so that \`#run\` can consume captured resources.
 Order rows by file and source span. Match integers to the single enclosing indexed span, independent of syntax node allocation order.
+
+## Statement subtree transactions
+
+Start with complete statement lines in braced blocks. Use a statement ID as the anchor and a same-file statement ID as the donor.
+Insert a copy after the anchor, replace the anchor, or delete it. Keep the donor intact. Reject ambiguous spans and unsupported syntax.
+Clone the syntax nodes and tokens directly. Update the source mirror and positions without invoking the lexer or parser.
+Keep existing node slots and retire removed nodes. Give copies deterministic identities derived from the edit and the donor.
+The physical token order can change. Preserve occurrence IDs through explicit token and node identity tables in edited files.
+Check for identity collisions. Never redirect a stale ID to an unrelated node.
+Store the structural operations of the last transaction for sibling replay. Treat the operations as untrusted until replay from
+the pinned parent reproduces the child bytes. Reject overlapping writes and deletion of a donor used by another operation.
+Check the combined graph before publication. Do not execute a stored child to infer its edits.
+Derive copy IDs from the parent node count, anchor, operation and donor. Use the same parent count across a batch.
+Keep retired token IDs alongside the graph. The node table retains retired slots. A collision cancels the transaction.
+Do not infer a scalar edit from a changed tree shape. Reject mixed sibling transactions until they can share a replay order.
+
+## Rooted graph views
+
+The root is a declaration ID, independent of the current selection and its position in the table.
+Compute its dependency closure on the worker. Keep the original slots for visible rows and hide links to excluded callers.
+Changing the root, returning to the whole graph and folding rows do not create revisions.
+Recompute membership after each edit or history change.

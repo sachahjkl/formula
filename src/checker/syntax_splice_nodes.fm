@@ -1,0 +1,145 @@
+#module checker
+
+#import "std:lang/parser"
+#import "std:memory"
+#import "std:os"
+
+@(private)
+syntax_splice_statement_kind :: proc(kind: parser.Node_Kind) -> bool {
+	#partial switch kind {
+	case .Stmt_Assign, .Stmt_Expr, .Stmt_Return, .Stmt_Var_Decl, .Stmt_Const_Decl:
+		return true
+	}
+	return false
+}
+
+@(private = "file")
+syntax_splice_child_kind :: proc(kind: parser.Node_Kind) -> bool {
+	#partial switch kind {
+	case .Expr_Proc_Lit, .Expr_Code, .Expr_Insert, .Expr_Switch, .Expr_Or_Block, .Expr_Yield_Block, .Expr_Block:
+		return false
+	}
+	return kind == .Field || kind == .Switch_Range ||
+	(kind >= .Type_Named && kind <= .Type_Of) ||
+	(kind >= .Expr_Ident && kind <= .Expr_Block)
+}
+
+@(private = "file")
+syntax_splice_collect :: proc(original: []parser.Ast_Node, order, positions: []u32, first: u32, root: u32) -> (end: u32, ok: bool) {
+	if positions[root] != 0 || !syntax_splice_statement_kind(original[root].kind) do return
+	order[first]    = root
+	positions[root] = first + 1
+	end     = first + 1
+	cursor := first
+
+	for cursor < end {
+		index := order[cursor]
+		node  := original[index]
+		if node.attribute_metadata != parser.NO_NODE do return
+		if cursor == first {
+			// The root's next link belongs to the enclosing block.
+			node.next = parser.NO_NODE
+		} else if !syntax_splice_child_kind(node.kind) {
+			return
+		}
+		mask := parser.node_child_mask(node.kind)
+
+		for child, field in u32.[node.a, node.b, node.c, node.d, node.next] {
+			if child == parser.NO_NODE || (field < 4 && (mask & (u8(1) << uint(field))) == 0) do continue
+			if int(child) >= len(original) do return
+			if position := positions[child]; position != 0 {
+				// Grouped fields can share a type. The removed and copied subtrees cannot share nodes.
+				if position <= first || child == root do return
+				continue
+			}
+			order[end]       = child
+			positions[child] = end + 1
+			end += 1
+		}
+
+		cursor += 1
+	}
+
+	return end, true
+}
+
+@(private)
+syntax_splice_nodes :: proc(file: ^Source_File, block, previous, anchor, donor: u32, insert: bool, seed: u32, arena: ^memory.Arena) -> (ok: bool) {
+	count := file.ast.node_count
+	if block == parser.NO_NODE || anchor == parser.NO_NODE || block >= count || anchor >= count ||
+	previous >= count || donor >= count || int(count) > len(file.ast.nodes) do return
+	original := file.ast.nodes[:count]
+	if original[block].kind != .Stmt_Block || !syntax_splice_statement_kind(original[anchor].kind) do return
+	if (original[block].a if previous == parser.NO_NODE else original[previous].next) != anchor do return
+	inserting := insert && donor != parser.NO_NODE
+	ids       := file.syntax_node_ids
+	if ids != nil && len(ids) != int(count) do return
+
+	scratch, reserved := os.arena_reserve(2 * int(count) * size_of(u32))
+	if !reserved do return
+	defer os.arena_release(scratch)
+	order        := memory.arena_allocate_slice_uninitialized(&scratch, u32, int(count)) or_return
+	positions    := memory.arena_allocate_slice(&scratch, u32, int(count)) or_return
+	removed, end := u32(0), u32(0)
+	if !inserting do removed = syntax_splice_collect(original, order, positions, 0, anchor) or_return
+	end = removed
+	if donor != parser.NO_NODE do end = syntax_splice_collect(original, order, positions, removed, donor) or_return
+	new_count := int(count) + int(end - removed)
+	if new_count >= int(SYNTAX_TOKEN_ID) do return
+
+	mark := memory.arena_mark(arena)
+	defer if !ok do memory.arena_reset(arena, mark)
+	nodes := memory.arena_allocate_slice_uninitialized(arena, parser.Ast_Node, new_count) or_return
+	_      = copy(nodes, original)
+	if donor != parser.NO_NODE {
+		ids = memory.arena_allocate_slice_uninitialized(arena, u32, new_count) or_return
+		if file.syntax_node_ids != nil {
+			_ = copy(ids, file.syntax_node_ids)
+		} else {
+			for index in 0..<count do ids[index] = index
+		}
+	}
+
+	for index in order[:removed] {
+		node        := original[index]
+		nodes[index] = {token = node.token, span_start = node.span_start, span_end = node.span_end}
+	}
+
+	for index, offset in order[removed:end] {
+		copy_index := count + u32(offset)
+		node       := original[index]
+		mask       := parser.node_child_mask(node.kind)
+		if (mask & parser.AST_CHILD_A) != 0 && node.a != parser.NO_NODE do node.a = count + (positions[node.a] - removed - 1)
+		if (mask & parser.AST_CHILD_B) != 0 && node.b != parser.NO_NODE do node.b = count + (positions[node.b] - removed - 1)
+		if (mask & parser.AST_CHILD_C) != 0 && node.c != parser.NO_NODE do node.c = count + (positions[node.c] - removed - 1)
+		if (mask & parser.AST_CHILD_D) != 0 && node.d != parser.NO_NODE do node.d = count + (positions[node.d] - removed - 1)
+		if node.next != parser.NO_NODE && index != donor do node.next = count + (positions[node.next] - removed - 1)
+		nodes[copy_index] = node
+		ids[copy_index]   = syntax_copy_id(seed, index)
+	}
+
+	successor := original[anchor].next
+	if donor != parser.NO_NODE {
+		nodes[count].next = successor
+		successor         = count
+	}
+	if inserting {
+		nodes[anchor].next = successor
+	} else if previous != parser.NO_NODE {
+		nodes[previous].next = successor
+	} else {
+		nodes[block].a = successor
+	}
+
+	// Pass 4 uses b as a contiguous physical range. A graft must use its syntax walk.
+	for &node, index in nodes[:block] {
+		if node.kind == .Stmt_Block && node.b > block - u32(index) do node.b = 0
+	}
+
+	nodes[block].b       = 0
+	file.ast.nodes       = nodes
+	file.ast.node_count  = u32(new_count)
+	file.syntax_node_ids = ids
+	ok = true
+	return
+}
