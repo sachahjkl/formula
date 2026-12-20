@@ -65,6 +65,9 @@ One mechanism: the pin of modus. A project names each source module that it does
 
 ## The cache of modules
 
+The target, output kind and debug information option select separate entries, even when two outputs happen to match.
+Worker count does not affect the bytes. A warm build must reproduce a one-thread uncached build with the same options.
+
 A module is a function of its key. The cache keeps modules by key, so a build that finds the key of an output does not build it again.
 
 **The key** is the BLAKE3 hash of:
