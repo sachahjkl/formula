@@ -1,0 +1,123 @@
+#module commands
+
+#import "std:encoding/base"
+#import "std:format"
+#import "std:hash/blake3"
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+
+@(private = "file")
+PACKAGE_GRAPH :: "compiler.fms"
+@(private = "file")
+PACKAGE_GRAPH_PIN :: PACKAGE_GRAPH + ".blake3"
+@(private = "file")
+PACKAGE_GRAPH_REVISION :: "compiler.revision"
+@(private = "file")
+PACKAGE_GRAPH_HISTORY :: "history"
+
+@(private = "file")
+package_graph_command :: proc(arena: ^memory.Growing_Arena, folder, executable: string, arguments: ..string) -> (output: string, ok: bool) {
+	allocator := memory.growing_arena_allocator(arena)
+	command   := memory.growing_arena_allocate_slice(arena, string, len(arguments) + 1) or { return "", out_of_memory() }
+	command[0] = os.absolute_path(executable, allocator) or { return "", fail("cannot resolve ", executable) }
+	_ = copy(command[1:], arguments)
+
+	result, error := os.process_run({
+			.command,
+			working_dir = folder,
+			env         = {"FORMULA_ROOT=."},
+		}, allocator)
+	if error != .None || result.exit_code != 0 {
+		format.eprintln("formulatool: {} {} failed ({}, exit {})\n{}{}", executable, arguments[0],
+			error, result.exit_code, string(result.stdout_bytes), string(result.stderr_bytes))
+		return "", false
+	}
+	return string(result.stdout_bytes), true
+}
+
+@(private = "file")
+package_graph_address :: proc(line: string) -> (address: string, ok: bool) {
+	digest: blake3.Digest
+	if len(line) != 2 * len(digest) + 1 || line[len(line) - 1] != '\n' do return "", false
+	address    = line[:len(line) - 1]
+	_, error  := base.hex_decode_into(digest[:], address)
+	canonical := blake3.digest_hex(digest)
+	return address, error == .None && address == string(canonical[:])
+}
+
+@(private = "file")
+package_graph_artifact :: proc(arena: ^memory.Growing_Arena, folder, filename: string) -> (data: []u8, ok: bool) {
+	location    := join_path(arena, folder, filename) or { return nil, false }
+	data, error := os.read_entire_file(location, memory.growing_arena_allocator(arena))
+	return data, error == .None || fail("cannot read ", location)
+}
+
+@(private)
+package_stage_structured :: proc(arena: ^memory.Growing_Arena, repo_root, stage, executable, commit: string) -> bool {
+	mark := memory.growing_arena_mark(arena)
+	defer memory.growing_arena_reset(arena, mark)
+	allocator := memory.growing_arena_allocator(arena)
+
+	// Anchor project discovery in the bundle rather than in a parent directory.
+	for filename in ["lexicon.lex", "pins.lex"] {
+		source      := join_repo_path(arena, repo_root, filename) or_return
+		destination := join_path(arena, stage, filename) or_return
+		if !copy_file_mode(source, destination, false) do return false
+	}
+
+	pin_line: string
+	if commit == "" {
+		pin_line = package_graph_command(arena, stage, executable, "source", "freeze", "src/driver", "--release", "--portable", "-o", PACKAGE_GRAPH) or_return
+	} else {
+		define  := strings.concatenate({ "FORMULA_COMMIT=", commit }, allocator) or { return out_of_memory() }
+		pin_line = package_graph_command(arena, stage, executable, "source", "freeze", "src/driver", "--release", "--portable", "--define", define, "-o", PACKAGE_GRAPH) or_return
+	}
+	pin := package_graph_address(pin_line) or { return fail("expected a BLAKE3 pin from source freeze") }
+
+	graph := package_graph_artifact(arena, stage, PACKAGE_GRAPH) or_return
+
+	for folder in [stage, repo_root] {
+		absolute       := os.canonical_path(folder, allocator) or { return fail("cannot resolve ", folder) }
+		slashes, error := strings.replace_all(absolute, "\\", "/", allocator)
+		if error != .None do return out_of_memory()
+		if strings.contains(string(graph), absolute) || strings.contains(string(graph), slashes) {
+			return fail("compiler graph contains a build host folder: ", absolute)
+		}
+	}
+
+	revision_line := package_graph_command(arena, stage, executable, "source", "record", PACKAGE_GRAPH, "--syntax-digest", pin, "-o", PACKAGE_GRAPH_HISTORY) or_return
+	_         = package_graph_address(revision_line) or { return fail("expected a revision address from source record") }
+	pin_file := join_path(arena, stage, PACKAGE_GRAPH_PIN) or_return
+	revision_file := join_path(arena, stage, PACKAGE_GRAPH_REVISION) or_return
+	return write_file_bytes(pin_file, transmute([]u8) pin_line) && write_file_bytes(revision_file, transmute([]u8) revision_line)
+}
+
+@(private)
+package_smoke_structured :: proc(arena: ^memory.Growing_Arena, extracted: string) -> bool {
+	mark := memory.growing_arena_mark(arena)
+	defer memory.growing_arena_reset(arena, mark)
+	pin_line      := package_graph_artifact(arena, extracted, PACKAGE_GRAPH_PIN) or_return
+	revision_line := package_graph_artifact(arena, extracted, PACKAGE_GRAPH_REVISION) or_return
+	pin      := package_graph_address(string(pin_line)) or { return fail("invalid extracted BLAKE3 pin") }
+	revision := package_graph_address(string(revision_line)) or { return fail("invalid extracted revision address") }
+
+	graph  := package_graph_artifact(arena, extracted, PACKAGE_GRAPH) or_return
+	digest := blake3.digest_hex(blake3.hash_bytes(graph))
+	if pin != string(digest[:]) do return fail("extracted compiler graph does not match its BLAKE3 pin")
+
+	executable := join_path(arena, extracted, compiler_binary_name()) or_return
+	checked_out :: "checked-out.fms"
+	_ = package_graph_command(arena, extracted, executable, "source", "checkout", PACKAGE_GRAPH_HISTORY,
+		"--revision", revision, "--syntax-digest", pin, "-o", checked_out) or_return
+
+	rebuilt_name := strings.concatenate({ "rebuilt-", compiler_binary_name() }, memory.growing_arena_allocator(arena)) or { return out_of_memory() }
+	_ = package_graph_command(arena, extracted, executable, "build", checked_out, "--release", "--syntax-digest", pin,
+		"--cache", "never", "-o", rebuilt_name) or_return
+	rebuilt      := join_path(arena, extracted, rebuilt_name) or_return
+	original     := package_graph_artifact(arena, extracted, compiler_binary_name()) or_return
+	reproduction := package_graph_artifact(arena, extracted, rebuilt_name) or_return
+	if !memory.bytes_equal(original, reproduction) do return fail("compiler graph does not reproduce the packaged compiler: ", rebuilt)
+	version := package_graph_command(arena, extracted, rebuilt, "--version") or_return
+	return version_line_valid(version) || fail("rebuilt compiler returned an invalid version: ", version)
+}

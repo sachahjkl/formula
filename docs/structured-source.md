@@ -1,12 +1,39 @@
 # Structured source
 
-`formula source` works on experimental binary snapshots (`.fms`). Choose a profile for your task:
+`formula source` works on binary snapshots (`.fms`). Choose a profile for your task:
 
 - To edit declarations by ID, use `source import`. `check`, `build` and `run` accept editable FMS v4 snapshots.
 - To rebuild a complete executable such as Formula itself, use [source freeze](#freeze-and-rebuild-the-compiler).
   FMS v5 stores the syntax for one build configuration. You can [rename declarations, edit integers and merge revisions](#edit-a-compiler-graph).
 
 Both readers pass syntax directly to the checker without parsing a text export.
+
+## Use the structured source archive
+
+Verify the archive against the SHA-256 digest from a trusted release channel before extraction.
+Use the compiler included with the graph. The graph format is specific to the compiler revision.
+From the extracted directory, run:
+
+```sh
+pin=$(cat compiler.fms.blake3)
+address=$(cat compiler.revision)
+./formula build compiler.fms --release --syntax-digest "$pin" -o rebuilt
+cmp formula rebuilt
+./rebuilt --version
+./formula source open compiler.fms --syntax-digest "$pin" --store history --revision "$address" -o edited.fms
+```
+
+The archive includes the initial revision in `history/`. Keep this directory writable during editing.
+If you lose the initial snapshot, recover it from the store:
+
+```sh
+./formula source checkout history --revision "$address" --syntax-digest "$pin" -o recovered.fms
+```
+
+After an edit, record the new address and digest. Use them together to resume that revision.
+If a destination exists, choose another name. A failed save leaves the existing file intact.
+To build the archive from a checkout, run `./build/formulatool package --structured`.
+The command writes the archive and its checksum to `build/dist-structured/`.
 
 ## Try a complete edit
 
@@ -277,7 +304,7 @@ The digest checks equality with the trusted artifact. The reader does not establ
 Treat these snapshots as sensitive: they contain source, original paths and resource contents.
 
 From the repository root, copy the compiler, sources and library to a temporary directory.
-The example removes only these copies. It checks every exported input against the original before removing the copies.
+The example removes only these copies. It checks the exported tree after the two builds.
 
 ```sh
 set -eu
@@ -287,8 +314,7 @@ cp -r src library "$work/"
 cd "$work"
 export FORMULA_ROOT=.
 ./compiler build src/driver --cache never -o text
-pin=$(./compiler source freeze src/driver -o driver.fms)
-./compiler source export driver.fms --syntax-digest "$pin" -o . --check
+pin=$(./compiler source freeze src/driver --portable -o driver.fms)
 rm -r -- src library
 ./compiler build driver.fms --syntax-digest "$pin" -o first
 ./first build driver.fms --syntax-digest "$pin" -o second
@@ -297,6 +323,20 @@ cmp first second
 ./second source export driver.fms --syntax-digest "$pin" -o restored
 ./second source export driver.fms --syntax-digest "$pin" -o restored --check
 ```
+
+`--portable` replaces the capture directory in loader paths with `/formula`.
+It maps the installed standard library to `library/` and compiler modules to `src/` on export.
+Keep the project and its other inputs under the working directory. The compiler checks the relocated graph before publishing it.
+This option preserves literal strings, source text and resource bytes. Inspect those contents before distribution.
+
+If a project uses `#config`, pass each setting to `source freeze` with `--define NAME=value`.
+The graph stores these settings. Omit them when building the graph. Repeat them when compiling exported text.
+For a package built with `--commit`, use `--define FORMULA_COMMIT=<commit>` when compiling the exported driver.
+
+Use an empty destination path for each new export. For a graph, `--check` requires an exact directory tree.
+It rejects extra files, extra directories, missing inputs, links and edited bytes. It never removes stale files.
+For a pre-commit check, run the command on a temporary checkout of the staged snapshot and its generated directory.
+Keep the snapshot, its trusted digest and build products outside the generated directory.
 
 For an optimized build, repeat the example in a fresh directory. Add `--release` to `source freeze` and each `build`.
 Use the compiler revision that wrote the graph. The graph schema depends on compiler syntax kinds.
@@ -406,7 +446,9 @@ Choose assignments, calls, local declarations or returns that occupy complete li
 Copy or move them between procedures and files in the graph. The original indentation travels with the statement.
 After a move, use the original IDs for further edits. Read the current path and offset from the new snapshot.
 Copy a value from an initializer, assignment or return, or an operand of a unary, binary or ternary expression.
-Both operations accept multiple lines and complete internal comments. The destination must resolve the names without new imports.
+Both operations accept multiple lines and complete internal comments.
+Between files of the same module, the editor transfers required explicit imports and reuses matching aliases.
+If an alias names a different module, the transaction fails. Across modules the destination must already resolve the names.
 The checker rejects a change to an indexed binding, including capture by a local name. Review uninstantiated code separately.
 
 Repeat `--splice` up to 64 times. Each ID must exist in the base snapshot. Use each anchor once.
@@ -434,7 +476,7 @@ Select a **Called by** or **Used by** row to jump to the owner of the reference.
 The editor checks each change before recording it. If a check fails, the previous revision stays selected.
 
 Use **Undo** and edit again to create a branch. At the parent, use **Next branch** and **Redo** to select a child.
-Without \`--store\`, the editor keeps each complete snapshot in memory until the session ends.
+Without `--store`, the editor keeps each complete snapshot in memory until the session ends.
 Use **Save copy** to write the selected snapshot once. The session then becomes read-only.
 Keep the displayed **BLAKE3** digest for that snapshot. With a store, also keep its **Address**.
 
@@ -446,7 +488,8 @@ formula source open driver.fms --store history --revision "$address" --syntax-di
 
 Undo can follow authenticated parents. Redo only visits children opened or created in this session.
 To visit another stored branch, reopen it with its own address and digest.
-Use the digest of the saved copy with \`formula build edited.fms --syntax-digest "$selected_pin"\`.
+Use the digest of the saved copy with `formula build edited.fms --syntax-digest "$selected_pin"`.
+If the graph was captured with `--release`, add `--release` to the build command.
 
 ## Compact snapshot limits
 

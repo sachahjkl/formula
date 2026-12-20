@@ -1,0 +1,204 @@
+#module structured_publication
+
+#import "formula:structured"
+#import "std:bytes"
+#import "std:hash/blake3"
+#import "std:os"
+#import "std:path"
+#import "std:strings"
+#import "std:temporal"
+#import "std:testing"
+
+PROGRAM :: "#module app\nmain :: proc() -> int { return 42 }\n"
+OTHER_PROGRAM :: "#module app\nmain :: proc() -> int { return 43 }\n"
+WRITER_COUNT :: 4
+
+Writer_Result :: struct {
+	exit_code: int,
+	report:    string,
+}
+
+run_writers :: proc(test: ^testing.T, folder: string, results: []Writer_Result, words: ..string) -> bool {
+	compiler, found := os.lookup_env("FORMULA_TEST_BIN")
+	if !testing.expect(test, found && path.is_absolute(compiler)) do return false
+	logs, log_error := os.make_directory_temp(folder, "writers-*")
+	if !testing.expect_value(test, log_error, os.Error.None) do return false
+	defer _ = os.remove_all(logs)
+
+	storage: [16]string
+	command   := storage[:len(words) + 1]
+	command[0] = compiler
+	_ = copy(command[1:], words)
+	outputs: [WRITER_COUNT]os.File
+	processes: [WRITER_COUNT]os.Process
+	names: [WRITER_COUNT]string
+	defer {
+		for output in outputs do _ = os.close(output)
+	}
+	defer {
+		for &process in processes {
+			if process.pid != 0 do _ = os.process_close(&process)
+		}
+	}
+
+	for _, index in results {
+		name := path.join(logs, string.["first", "second", "third", "fourth"][index])
+		output, error := os.open(name, {.Create, .Excl, .Write})
+		if !testing.expect_value(test, error, os.Error.None) do return false
+		outputs[index] = output
+		names[index]   = name
+	}
+
+	// Launch all CLI writers before waiting for any writer to finish.
+	for _, index in results {
+		output := outputs[index]
+		process, error := os.process_start({
+				command     = command,
+				working_dir = folder,
+				stdin       = os.null_file,
+				stdout      = output,
+				stderr      = output,
+				kill_tree   = true,
+			})
+		if !testing.expect_value(test, error, os.Error.None) do return false
+		processes[index] = process
+	}
+
+	for &result, index in results {
+		state, error := os.process_wait(&processes[index], 30 * temporal.Second)
+		if !testing.expect_value(test, error, os.Error.None) do return false
+		report, read_error := os.read_entire_file(names[index])
+		if !testing.expect_value(test, read_error, os.Error.None) do return false
+		result = {state.exit_code, strings.trim_space(string(report))}
+	}
+
+	return true
+}
+
+invoke :: proc(test: ^testing.T, folder: string, expected: int, words: ..string) -> string {
+	results: [1]Writer_Result
+	if !run_writers(test, folder, results, ..words) do return ""
+	result := results[0]
+	if !testing.expect(test, result.exit_code == expected, result.report) do return ""
+	return result.report
+}
+
+read_file :: proc(test: ^testing.T, folder, name: string) -> []u8 {
+	data, error := os.read_entire_file(path.join(folder, name))
+	testing.expect_value(test, error, os.Error.None)
+	return data
+}
+
+@(test)
+concurrent_publication :: proc(test: ^testing.T) {
+	folder, error := os.make_directory_temp("", "formula-publication-*")
+	if !testing.expect_value(test, error, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	if !testing.expect_value(test, os.write_entire_file(path.join(folder, "main.fm"), transmute([]u8) PROGRAM), os.Error.None) do return
+
+	writers: [WRITER_COUNT]Writer_Result
+	if !run_writers(test, folder, writers, "source", "freeze", "main.fm", "-o", "shared.fms") do return
+	winners := 0
+	pin: string
+
+	for writer in writers {
+		if writer.exit_code == 0 {
+			winners += 1
+			pin      = writer.report
+		} else {
+			testing.expect(test, writer.exit_code == 1 && strings.contains(writer.report, "cannot create syntax graph"), writer.report)
+		}
+	}
+
+	if !testing.expect_value(test, winners, 1) || !testing.expect_value(test, len(pin), 64) do return
+	original := read_file(test, folder, "shared.fms")
+	digest   := blake3.digest_hex(blake3.hash_bytes(original))
+	testing.expect_value(test, string(digest[:]), pin)
+
+	if !testing.expect_value(test, os.write_entire_file(path.join(folder, "main.fm"), transmute([]u8) OTHER_PROGRAM), os.Error.None) do return
+	other_pin := invoke(test, folder, 0, "source", "freeze", "main.fm", "-o", "other.fms")
+	if !testing.expect(test, len(other_pin) == 64 && other_pin != pin) do return
+	conflict := invoke(test, folder, 1, "source", "freeze", "main.fm", "-o", "shared.fms")
+	testing.expect(test, strings.contains(conflict, "cannot create syntax graph"), conflict)
+	testing.expect(test, bytes.equal(read_file(test, folder, "shared.fms"), original), "Preserve the published snapshot on conflict")
+
+	if !run_writers(test, folder, writers, "source", "record", "shared.fms", "--syntax-digest", pin, "-o", "store") do return
+	address  := blake3.digest_hex(structured.revision_digest({}, structured.snapshot_digest(original)))
+	revision := string(address[:])
+
+	for writer in writers {
+		testing.expect(test, writer.exit_code == 0 && writer.report == revision, writer.report)
+	}
+
+	for directory in string.["store/objects", "store/revisions"] {
+		entries, list_error := os.read_directory(path.join(folder, directory))
+		testing.expect(test, list_error == .None && len(entries) == 1, directory)
+	}
+
+	_ = invoke(test, folder, 0, "source", "checkout", "store", "--revision", revision, "--syntax-digest", pin, "-o", "resumed.fms")
+	testing.expect(test, bytes.equal(read_file(test, folder, "resumed.fms"), original), "Resume the exact published snapshot")
+	_      = invoke(test, folder, 1, "source", "checkout", "store", "--revision", revision, "--syntax-digest", pin, "-o", "other.fms")
+	other := read_file(test, folder, "other.fms")
+	other_digest := blake3.digest_hex(blake3.hash_bytes(other))
+	testing.expect_value(test, string(other_digest[:]), other_pin)
+}
+
+@(test)
+recover_revision_object :: proc(test: ^testing.T) {
+	folder, error := os.make_directory_temp("", "formula-publication-recovery-*")
+	if !testing.expect_value(test, error, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	main_path := path.join(folder, "main.fm")
+	if !testing.expect_value(test, os.write_entire_file(main_path, transmute([]u8) PROGRAM), os.Error.None) do return
+	parent_pin := invoke(test, folder, 0, "source", "freeze", "main.fm", "-o", "parent.fms")
+	parent     := invoke(test, folder, 0, "source", "record", "parent.fms", "--syntax-digest", parent_pin, "-o", "store")
+	if !testing.expect_value(test, len(parent), 64) do return
+
+	if !testing.expect_value(test, os.write_entire_file(main_path, transmute([]u8) OTHER_PROGRAM), os.Error.None) do return
+	pin      := invoke(test, folder, 0, "source", "freeze", "main.fm", "-o", "child.fms")
+	revision := invoke(test, folder, 0, "source", "record", "child.fms", "--syntax-digest", pin, "--revision", parent, "-o", "store")
+	if !testing.expect(test, len(revision) == 64 && revision != parent) do return
+	original := read_file(test, folder, "child.fms")
+	if !testing.expect(test, len(original) > 4) do return
+	digest      := blake3.digest_hex(structured.snapshot_digest(original))
+	object_name := strings.concatenate({string(digest[:]), ".fms"}) or_else ""
+	object      := path.join(folder, "store/objects", object_name)
+	record_name := path.join("store/revisions", revision)
+	record      := read_file(test, folder, record_name)
+	if !testing.expect_value(test, len(record), 2 * blake3.DIGEST_SIZE) do return
+
+	partial := original[:4]
+
+	for directory in string.["store/objects", "store/revisions"] {
+		stage := path.join(folder, directory, ".formula-write-stale")
+		if !testing.expect_value(test, os.make_directory(stage), os.Error.None) do return
+		if !testing.expect_value(test, os.write_entire_file(path.join(stage, "new"), partial), os.Error.None) do return
+	}
+
+	// A partial object cannot be checked out or replaced by another writer.
+	if !testing.expect_value(test, os.write_entire_file(object, partial), os.Error.None) do return
+	_ = invoke(test, folder, 1, "source", "checkout", "store", "--revision", revision, "--syntax-digest", pin, "-o", "resumed.fms")
+	_ = invoke(test, folder, 1, "source", "record", "child.fms", "--syntax-digest", pin, "--revision", parent, "-o", "store")
+	data, read_error := os.read_entire_file(object)
+	testing.expect(test, read_error == .None && bytes.equal(data, partial), "Preserve the conflicting object")
+	testing.expect(test, bytes.equal(read_file(test, folder, record_name), record), "Preserve the revision metadata")
+	testing.expect(test, !os.exists(path.join(folder, "resumed.fms")), "Publish no checkout from a truncated object")
+
+	if !testing.expect_value(test, os.remove(object), os.Error.None) do return
+	_ = invoke(test, folder, 1, "source", "checkout", "store", "--revision", revision, "--syntax-digest", pin, "-o", "resumed.fms")
+	testing.expect(test, !os.exists(path.join(folder, "resumed.fms")), "Publish no checkout from a missing object")
+	_ = invoke(test, folder, 0, "source", "checkout", "store", "--revision", parent, "--syntax-digest", parent_pin, "-o", "parent-resumed.fms")
+	testing.expect(test, bytes.equal(read_file(test, folder, "parent-resumed.fms"), read_file(test, folder, "parent.fms")), "Keep the earlier revision readable")
+
+	restored := invoke(test, folder, 0, "source", "record", "child.fms", "--syntax-digest", pin, "--revision", parent, "-o", "store")
+	testing.expect_value(test, restored, revision)
+	_ = invoke(test, folder, 0, "source", "checkout", "store", "--revision", revision, "--syntax-digest", pin, "-o", "resumed.fms")
+	testing.expect(test, bytes.equal(read_file(test, folder, "resumed.fms"), original), "Resume after restoring the missing object")
+
+	for directory in string.["store/objects", "store/revisions"] {
+		entries, list_error := os.read_directory(path.join(folder, directory))
+		testing.expect(test, list_error == .None && len(entries) == 3, directory)
+		stage := path.join(directory, ".formula-write-stale", "new")
+		testing.expect(test, bytes.equal(read_file(test, folder, stage), partial), "Leave unrelated staging bytes alone")
+	}
+}

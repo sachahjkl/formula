@@ -638,6 +638,22 @@ Reject a changed binding even when both declarations have the same spelling and 
 Use captured byte spans across line boundaries. Recompute line offsets from the updated bytes. Never tokenize the exported text.
 Use work storage sized by the AST, with iterative traversal for long expressions.
 
+## Delivery and recovery
+
+The deliverable includes the installed compiler, editor modules, a pinned compiler graph and an independent revision store.
+Publish it as a separate archive. Freeze the release driver from its staged source tree.
+Map absolute loader paths under the staging root to a fixed virtual root. Leave source bytes and relative paths intact.
+Map installed standard library and compiler collections to `library/` and `src/`. Reject other external paths.
+Replay the relocated graph before publishing it.
+Test the installed tools from an empty directory. Rebuild the graph without the captured inputs, then compare the executable with a fresh export.
+Capture the build definitions with the graph. The packaged compiler must reproduce its own bytes, including its commit identifier.
+Never replace an existing snapshot. Concurrent writers can share immutable objects. A failed write must leave previously published revisions readable.
+Check the entire dedicated export tree before staging it. Extra inputs can change a later text build even when every expected byte matches.
+
+For transfers between files of a module, carry required explicit imports from the captured graph.
+Reuse an existing binding to the same module. Reject conflicting aliases. Never search the host or invent a dependency.
+Track references to mutable globals for scope checks even when the editor cannot rename the declaration.
+
 ## Rooted graph views
 
 The root is a declaration ID, independent of the current selection and its position in the table.
