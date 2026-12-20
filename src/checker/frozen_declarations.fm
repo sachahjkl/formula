@@ -1,0 +1,185 @@
+#module checker
+
+#import "std:lang/parser"
+#import "std:lang/source"
+#import "std:memory"
+#import "std:path"
+
+Frozen_Unit :: struct {
+	origin:       u32,
+	path:         string,
+	text:         string,
+	declarations: []source.Declaration,
+}
+
+frozen_unit_count :: proc(graph: ^Frozen_Syntax) -> int {
+	if graph == nil do return 0
+	count := 0
+
+	for &file in graph.snapshot.graph.files {
+		if file.source_input && file.ast.source != "" do count += 1
+	}
+
+	return count
+}
+
+// Start the cursor at zero. The graph owns the text and spellings.
+// Reset the allocator after consuming this unit.
+frozen_next_unit :: proc(graph: ^Frozen_Syntax, cursor: ^int, allocator: Allocator) -> (unit: Frozen_Unit, ok: bool) {
+	if graph == nil || cursor == nil || cursor^ < 0 do return
+	files := graph.snapshot.graph.files
+
+	for slot in cursor^..<len(files) {
+		file := &files[slot]
+		if !file.source_input || file.ast.source == "" do continue
+		origin       := u32(slot + 1)
+		name         := frozen_unit_path(graph, file, allocator) or_return
+		declarations := frozen_declarations(graph, file, origin, allocator) or_return
+		cursor^       = slot + 1
+		return {.origin, path = name, text = file.ast.source, .declarations}, true
+	}
+
+	cursor^ = len(files)
+	return
+}
+
+@(private = "file")
+frozen_unit_member :: proc(name, folder: string, allocator: Allocator) -> string {
+	if folder == "" do return ""
+	root := path.normalize(folder, allocator)
+	if root == "" || name == root || !path_matches_input_folder(name, root) do return ""
+	start := len(root)
+	if name[start] == '/' do start += 1
+	relative := name[start:]
+	return relative if source.resource_path_valid(relative) else ""
+}
+
+@(private = "file")
+frozen_unit_path :: proc(graph: ^Frozen_Syntax, file: ^Source_File, allocator: Allocator) -> (relative: string, ok: bool) {
+	name := file.path
+	if source.resource_path_valid(name) do return name, true
+	normalized := path.normalize(name, allocator)
+	if !path.is_absolute(normalized) do return normalized, source.resource_path_valid(normalized)
+	syntax := &graph.snapshot.graph
+
+	for root in string.[graph.folder, syntax.project_root] {
+		if member := frozen_unit_member(normalized, root, allocator); member != "" do return member, true
+	}
+
+	// Match the most specific external collection. Keep the portable names for built-in roots.
+	longest := 0
+	prefix, member: string
+
+	for &collection in syntax.collections {
+		root := collection.dependency.root if collection.dependency.root != "" else collection.path
+		if len(root) <= longest do continue
+		local := frozen_unit_member(normalized, root, allocator)
+		if local == "" do continue
+		longest = len(root)
+		member  = local
+		prefix  = collection.name
+		if collection.origin == .Builtin {
+			if prefix == "std" do prefix = "library"
+			if prefix == "formula" do prefix = "src"
+		}
+	}
+
+	if member != "" {
+		relative = path.join(prefix, member, allocator = allocator)
+		return relative, source.resource_path_valid(relative)
+	}
+
+	// A direct import can leave the project without going through a collection.
+	if int(file.module_index) >= len(syntax.modules) do return
+	module_path := path.normalize(syntax.modules[file.module_index].path, allocator)
+	if module_path == normalized {
+		relative = path.base_name(normalized)
+		return relative, source.resource_path_valid(relative)
+	}
+	member = frozen_unit_member(normalized, module_path, allocator)
+	if member == "" do return
+	if file.module_index == 0 do return member, true
+	relative = path.join(path.base_name(module_path), member, allocator = allocator)
+	return relative, source.resource_path_valid(relative)
+}
+
+@(private = "file")
+frozen_declaration_counts :: proc(ast: ^parser.Ast) -> (groups, roots: int, ok: bool) {
+	if ast.root == parser.NO_NODE || ast.root >= ast.node_count || int(ast.node_count) > len(ast.nodes) do return
+	previous_start, previous_end: u32
+
+	for slot := ast.nodes[ast.root].a; slot != parser.NO_NODE; slot = ast.nodes[slot].next {
+		if slot >= ast.node_count || roots >= int(ast.node_count) do return
+		node := ast.nodes[slot]
+		if node.kind < .Decl_Import || node.kind > .Decl_When ||
+		node.span_start >= node.span_end || int(node.span_end) > len(ast.source) do return
+		if node.span_start != previous_start || node.span_end != previous_end {
+			if node.span_start < previous_end do return
+			groups += 1
+			previous_start, previous_end = node.span_start, node.span_end
+		}
+		roots += 1
+	}
+
+	return groups, roots, true
+}
+
+@(private = "file")
+frozen_declarations :: proc(graph: ^Frozen_Syntax, file: ^Source_File, origin: u32, allocator: Allocator) -> (declarations: []source.Declaration, ok: bool) {
+	ast := &file.ast
+	group_count, root_count := frozen_declaration_counts(ast) or_return
+	if group_count == 0 do return nil, true
+	groups, group_error := memory.make_slice_non_zeroed(source.Declaration, group_count, allocator)
+	if group_error != .None do return
+	roots, root_error := memory.make_slice_non_zeroed(u64, root_count, allocator)
+	if root_error != .None do return
+	slot := ast.nodes[ast.root].a
+	root_index, token_index: int
+
+	for &group in groups {
+		start, end := ast.nodes[slot].span_start, ast.nodes[slot].span_end
+		first_root := root_index
+
+		for slot != parser.NO_NODE && ast.nodes[slot].span_start == start && ast.nodes[slot].span_end == end {
+			physical         := source.node_identity(origin, syntax_node_id(file, slot))
+			roots[root_index] = source.relocation_public_id(graph.relocations, physical)
+			root_index       += 1
+			slot = ast.nodes[slot].next
+		}
+
+		occurrences := frozen_declaration_tokens(graph, file, origin, start, end, &token_index, allocator) or_return
+		group        = {roots = roots[first_root:root_index], spelling = ast.source[start:end], tokens = occurrences}
+	}
+
+	return groups, true
+}
+
+@(private = "file")
+frozen_declaration_tokens :: proc(graph: ^Frozen_Syntax, file: ^Source_File, origin, start, end: u32,
+	index: ^int, allocator: Allocator) -> (occurrences: []source.Occurrence, ok: bool) {
+	tokens := file.ast.tokens
+
+	for index^ < len(tokens) && tokens[index^].start < start {
+		index^ += 1
+	}
+
+	first := index^
+
+	for index^ < len(tokens) && tokens[index^].start < end {
+		index^ += 1
+	}
+
+	if first == index^ || tokens[first].start != start do return
+	result, failure := memory.make_slice_non_zeroed(source.Occurrence, index^ - first, allocator)
+	if failure != .None do return
+	previous_end := start
+
+	for token, offset in tokens[first:index^] {
+		if token.start < previous_end || token.length == 0 || token.length > end - token.start do return
+		physical      := source.token_identity(origin, syntax_token_id(file, u32(first + offset)))
+		result[offset] = {identity = source.relocation_public_id(graph.relocations, physical), start = token.start - start, length = token.length}
+		previous_end   = token.start + token.length
+	}
+
+	return result, previous_end == end
+}

@@ -1,0 +1,139 @@
+#module codec
+
+#import "std:bytes"
+#import "std:hash/blake3"
+#import "std:lang/source"
+#import "std:memory"
+
+@(private = "file")
+DECLARATION_KIND :: u16(4)
+@(private = "file")
+DECLARATION_FIELDS_SIZE :: 2 * size_of(u32) + STRING_COUNT_SIZE
+@(private = "file")
+OCCURRENCE_SIZE :: size_of(u64) + 2 * size_of(u32)
+
+// Encodes one declaration. The caller owns the encoded bytes in allocator.
+encode_declaration :: proc(value: source.Declaration, allocator: Allocator) -> (encoded: []u8, digest: blake3.Digest, error: Error) {
+	available := MAX_OBJECT_SIZE - HEADER_SIZE - DECLARATION_FIELDS_SIZE
+	if len(value.roots) > available / size_of(u64) do return nil, {}, .Invalid_Size
+	root_size := len(value.roots) * size_of(u64)
+	available -= root_size
+	if len(value.tokens) > available / OCCURRENCE_SIZE do return nil, {}, .Invalid_Size
+	token_size := len(value.tokens) * OCCURRENCE_SIZE
+	if len(value.spelling) > available - token_size do return nil, {}, .Invalid_Size
+	if allocator.procedure == nil do return nil, {}, .Allocation_Failed
+	if validation_error := validate_declaration(value); validation_error != .None do return nil, {}, validation_error
+	if duplicate_error := declaration_unique(value, allocator); duplicate_error != .None do return nil, {}, duplicate_error
+
+	payload_length := DECLARATION_FIELDS_SIZE + root_size + len(value.spelling) + token_size
+	result, allocation_error := allocate_object(DECLARATION_KIND, payload_length, allocator)
+	if allocation_error != .None do return nil, {}, allocation_error
+	writer := bytes.writer_make(result[HEADER_SIZE:])
+	_       = bytes.write_u32_le(&writer, u32(len(value.roots)))
+
+	for root in value.roots do _ = bytes.write_u64_le(&writer, root)
+
+	write_string(&writer, value.spelling)
+	_ = bytes.write_u32_le(&writer, u32(len(value.tokens)))
+
+	for token in value.tokens {
+		_ = bytes.write_u64_le(&writer, token.identity)
+		_ = bytes.write_u32_le(&writer, token.start)
+		_ = bytes.write_u32_le(&writer, token.length)
+	}
+
+	return result, seal_object(result), .None
+}
+
+// Verifies the encoded declaration against an external digest and copies it into allocator.
+// On success, destroy the result with destroy_declaration. On failure, returns a zero value.
+decode_declaration :: proc(encoded: []u8, expected_digest: blake3.Digest, allocator: Allocator) -> (value: source.Declaration, error: Error) {
+	payload, envelope_error := object_payload(encoded, expected_digest, DECLARATION_KIND, DECLARATION_FIELDS_SIZE)
+	if envelope_error != .None do return {}, envelope_error
+	reader        := bytes.reader_make(payload)
+	root_count, _ := bytes.read_u32_le(&reader)
+	if root_count == 0 ||
+	u64(root_count) > u64(bytes.reader_remaining(&reader) - 2 * size_of(u32)) / size_of(u64) do return {}, .Invalid_Size
+	root_data, _ := bytes.read_bytes(&reader, int(root_count) * size_of(u64))
+	spelling, spelling_ok       := read_string(&reader)
+	token_count, token_count_ok := bytes.read_u32_le(&reader)
+	if !spelling_ok || !token_count_ok || token_count == 0 ||
+	u64(token_count) * OCCURRENCE_SIZE != u64(bytes.reader_remaining(&reader)) do return {}, .Invalid_Size
+	if object_digest(encoded) != expected_digest do return {}, .Invalid_Digest
+	if allocator.procedure == nil do return {}, .Allocation_Failed
+
+	result: source.Declaration
+	complete := false
+	defer if !complete do destroy_declaration(&result, allocator)
+	allocation_error: memory.Allocator_Error
+	result.roots, allocation_error = memory.make_slice_non_zeroed(u64, int(root_count), allocator)
+	if allocation_error != .None do return {}, .Allocation_Failed
+	result.tokens, allocation_error = memory.make_slice_non_zeroed(source.Occurrence, int(token_count), allocator)
+	if allocation_error != .None do return {}, .Allocation_Failed
+	root_reader := bytes.reader_make(root_data)
+
+	for index in 0..<len(result.roots) do result.roots[index], _ = bytes.read_u64_le(&root_reader)
+
+	for &token in result.tokens {
+		token.identity, _ = bytes.read_u64_le(&reader)
+		token.start, _    = bytes.read_u32_le(&reader)
+		token.length, _   = bytes.read_u32_le(&reader)
+	}
+
+	view := source.Declaration {roots = result.roots, spelling = spelling, tokens = result.tokens}
+	if validation_error := validate_declaration(view); validation_error != .None do return {}, validation_error
+	if duplicate_error := declaration_unique(view, allocator); duplicate_error != .None do return {}, duplicate_error
+	result.spelling, error = copy_string(spelling, allocator)
+	if error != .None do return {}, error
+	complete = true
+	return result, .None
+}
+
+// Frees a decoded declaration and clears its fields.
+destroy_declaration :: proc(value: ^source.Declaration, allocator: Allocator) {
+	memory.free_string(value.spelling, allocator)
+	memory.free_slice(value.tokens, allocator)
+	memory.free_slice(value.roots, allocator)
+	value^ = {}
+}
+
+@(private = "file")
+validate_declaration :: proc(value: source.Declaration) -> Error {
+	if len(value.roots) == 0 || len(value.tokens) == 0 do return .Invalid_Size
+
+	for root in value.roots {
+		if !source.identity_is_valid(root) || source.identity_is_token(root) do return .Invalid_Identity
+	}
+
+	if len(value.spelling) == 0 || !valid_text(value.spelling) do return .Invalid_Text
+	spelling := transmute([]u8) value.spelling
+	previous_end: u64
+
+	for token in value.tokens {
+		if !source.identity_is_valid(token.identity) || !source.identity_is_token(token.identity) do return .Invalid_Identity
+		start := u64(token.start)
+		end   := start + u64(token.length)
+		if token.length == 0 || start < previous_end || end > u64(len(spelling)) do return .Invalid_Range
+		if spelling[start] & 0xc0 == 0x80 || (end < u64(len(spelling)) && spelling[end] & 0xc0 == 0x80) do return .Invalid_Range
+		previous_end = end
+	}
+
+	if value.tokens[0].start != 0 || previous_end != u64(len(spelling)) do return .Invalid_Range
+	return .None
+}
+
+@(private = "file")
+declaration_unique :: proc(value: source.Declaration, allocator: Allocator) -> Error {
+	root_error := unique_keys(value.roots, u64, root_key, identity_less, .Duplicate_Identity, allocator)
+	if root_error != .None do return root_error
+	return unique_keys(value.tokens, u64, occurrence_key, identity_less, .Duplicate_Identity, allocator)
+}
+
+@(private = "file")
+root_key :: proc "contextless" (value: u64) -> u64 { return value }
+
+@(private = "file")
+occurrence_key :: proc "contextless" (value: source.Occurrence) -> u64 { return value.identity }
+
+@(private = "file")
+identity_less :: proc "contextless" (left, right: u64) -> bool { return left < right }

@@ -231,7 +231,7 @@ If an object already exists, the store compares its bytes with the candidate.
 If the bytes differ, the write fails and leaves the existing object intact.
 Keep an independent backup against disk failure or power loss.
 
-The store deduplicates whole snapshots. A revision address covers the parent and the snapshot.
+For compact documents, the store deduplicates whole snapshots. A revision address covers the parent and the snapshot.
 A snapshot address covers the encoded document, including its IDs. Use this address for `edit --base`.
 The content digest ignores editor IDs. A resolved digest compares a procedure body and its selected callees, including recursive groups.
 The resolved digest excludes procedure names. Do not use it to identify an exported symbol or authorize build reuse.
@@ -427,7 +427,14 @@ cmp edited repeated
 
 `edit` also accepts repeated `--change ID=value` flags. The checker verifies the complete program before publication.
 The merge replays each child on the parent and compares all encoded bytes. Two different replacements at one ID conflict.
-Each graph revision stores a complete snapshot. Integer edits accept canonical decimal literals from `0` through `9223372036854775807`.
+Graph revisions share unchanged declarations, source units and binary ranges. Each revision references a recipe in `objects/`.
+Keep `declarations/`, `units/`, `ranges/`, `objects/` and `revisions/` together.
+The first record writes many small files. Allow extra time and disk space for large projects.
+If you have a graph history from before this change, use its original compiler to check out the graphs.
+Record them in a new directory with this compiler. Supply each parent address when you record its children.
+Checkout verifies the reconstructed graph against the revision and the supplied syntax digest. It needs no original sources.
+
+Integer edits accept canonical decimal literals from `0` through `9223372036854775807`.
 
 The checker rebuilds the reference index for the captured configuration. Inspect only trusted programs: checking can execute compile-time code.
 Renaming updates the declaration and its resolved uses. The command rejects a change to an indexed binding or the entry point.

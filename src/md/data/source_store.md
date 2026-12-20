@@ -256,6 +256,59 @@ This tests representation only. The lexer determines which names a program can u
 00002b0200008001000000010002000000c3a9
 ```
 
+### Declaration and unit capture
+
+A declaration (kind 4) owns one top-level spelling. Store a nonzero u32 root count, that many distinct nonzero u64 node identities,
+a nonempty UTF-8 string of exact source bytes, then a nonzero u32 token count.
+Each token has a u64 public token identity, u32 start and u32 length. Offsets are bytes relative to this spelling.
+Reject zero lengths, overlapping or out-of-range tokens, duplicate identities and invalid identity classes.
+The first token starts at zero. The last ends at the spelling length. The intervening bytes preserve internal trivia.
+A group that declares several names in one source span owns one spelling and all its root IDs in source order.
+The unit (kind 3) owns everything between spellings, including module framing, comments and separators.
+Do not trim, normalize line endings, or convert IDs from current slots after a move.
+The unit origin is one-based. Unit paths are virtual relative paths. Declaration addresses within a unit must be distinct.
+Validate counts against remaining bytes before allocating. Limit each envelope to 256 MiB.
+
+Independent example: node 7 in origin 1, spelling `x :: 1`, token numbers 0, 1, 2.
+The unit `a.fm` prefixes it with `#module a\r\n// note\r\n` and ends with ` // end` without a newline.
+
+Declaration:
+
+```text
+464d534f010004004a00000000000000b29039625ee214b915d00ebd9bb974d4
+0232722bbad42d0a381c11e71b3c366901000000070000000100000006000000
+78203a3a20310300000000000080010000000000000001000000010000800100
+0000020000000200000002000080010000000500000001000000
+```
+
+Source unit:
+
+```text
+464d534f01000300530000000000000030e66ff6fdeec223b58d23f96200a183
+afc3ce06a6e63e472e58d85ae7f0fa310100000004000000612e666d01000000
+14000000236d6f64756c6520610d0a2f2f206e6f74650d0ab29039625ee214b9
+15d00ebd9bb974d40232722bbad42d0a381c11e71b3c366907000000202f2f20
+656e64
+```
+
+During qualification, the graph store factors the verified FMS v5 byte stream into a recipe.
+Alternate opaque compiler graph ranges and unit addresses. Split at borrowed source ranges in frozen file order.
+Store the opaque ranges separately by digest. Never save a second full graph alongside the recipe.
+Reassemble each source from the ordered gaps and declaration objects. Reinsert it between the original graph ranges.
+Verify the exact snapshot digest before handing the result to the existing pinned graph reader.
+Replay consumes the captured syntax tables directly. No text parsing or host lookup occurs.
+The compiler ranges still own descendant nodes, token kinds and compiler-specific tables.
+This intermediate store does not yet make those tables independent of compiler layout.
+Keep compact snapshots separate until all syntax has a canonical representation.
+
+The recipe at `objects/<snapshot>.recipe` starts with bytes `46 4d 52 01`, then two little-endian u32 values:
+the reconstructed byte length and the number N of nonempty source inputs. Exactly 2N + 1 entries follow.
+Each holds a nonzero reconstructed length (u32) and 32 address bytes. Even entries starting at zero name raw BLAKE3 ranges.
+Odd entries name schema 1 units. A unit names its declarations in source order. All address filenames use lowercase hexadecimal.
+Limit the output to 256 MiB and the cumulative unit and declaration reads to 1 GiB.
+The revision authenticates the reconstructed snapshot. Only the syntax tables in that snapshot authorize compiler decisions.
+The auxiliary paths and identity arrays in the recipe's objects cannot authorize a binding or an export.
+
 ## Publication and recovery
 
 The first consumer of `std:storage/objects` is the snapshot and revision store.
@@ -316,9 +369,28 @@ Both release builds used the Nix shell and `--cache never`. Each run returned re
 Use `strace -f -e trace=write,fsync,renameat2` for the first three rows. Exclude the address printed on standard output.
 GNU time reported maximum RSS for three runs per compiler. Use five alternating pairs with `perf stat -e instructions:u`.
 The 8 KiB comparison buffer saves 88,024 KiB of peak memory here. The repeated command executes 0.12% more user instructions.
-The measurement covers identical snapshots only. Two distinct edits still store two complete snapshots.
+The measurement covers identical snapshots only. At that revision two distinct edits still stored two complete snapshots.
 For example, the guide at `8aad90d4` stored 90,468,746, 90,468,767 and 90,468,866 bytes for the parent and two sibling renames.
 The three metadata files added 64 bytes each. Use this case to measure sharing between declarations.
+
+### A longer literal in one declaration
+
+Use the portable compiler graph from `034807a5`, 91,047,305 bytes, with pin
+`27579d87342cf1396c1c033a661724152cce6964617471079b61d8cdf7422b0a`.
+Record it in an empty store. Use its snapshot from `source show --format json` as the edit base.
+Set integer ID `1430224109603` in `src/structured/document.fm` from 64 to 128. Record the result with the first revision as parent.
+Check out both revisions and compare the files byte for byte. Count each new file once by address.
+
+| Record | Shared | New | New bytes |
+|---|---:|---:|---:|
+| Declaration | 16,778 | 1 | 132 |
+| Unit | 543 | 1 | 1,093 |
+| Binary range | 543 | 2 | 56,385 |
+| Recipe | 0 | 1 | 39,216 |
+| Revision | 0 | 1 | 64 |
+
+The parent occupies 123,902,628 logical bytes, up from 91,047,369. The child adds 96,890 bytes, down from 91,047,370.
+These counts exclude file system allocation and directory metadata. Each loose object still needs a separate sync on first publication.
 
 ## Divergence and qualification
 

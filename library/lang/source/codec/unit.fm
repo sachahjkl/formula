@@ -1,0 +1,150 @@
+#module codec
+
+#import "std:bytes"
+#import "std:hash/blake3"
+#import "std:lang/source"
+#import "std:memory"
+
+@(private = "file")
+UNIT_KIND :: u16(3)
+@(private = "file")
+UNIT_FIELDS_SIZE :: 2 * size_of(u32) + 2 * STRING_COUNT_SIZE
+@(private = "file")
+REFERENCE_FIELDS_SIZE :: STRING_COUNT_SIZE + blake3.DIGEST_SIZE
+
+// Encodes one unit. The caller owns the encoded bytes in allocator.
+encode_unit :: proc(value: source.Unit, allocator: Allocator) -> (encoded: []u8, digest: blake3.Digest, error: Error) {
+	available := MAX_OBJECT_SIZE - HEADER_SIZE - UNIT_FIELDS_SIZE
+	if len(value.declarations) > available / REFERENCE_FIELDS_SIZE do return nil, {}, .Invalid_Size
+	available -= len(value.declarations) * REFERENCE_FIELDS_SIZE
+	if len(value.path) > available || len(value.final_gap) > available - len(value.path) do return nil, {}, .Invalid_Size
+	available -= len(value.path) + len(value.final_gap)
+	if value.origin == 0 do return nil, {}, .Invalid_Identity
+	if !source.resource_path_valid(value.path) do return nil, {}, .Invalid_Path
+	if !valid_text(value.final_gap) do return nil, {}, .Invalid_Text
+
+	for reference in value.declarations {
+		if len(reference.gap) > available do return nil, {}, .Invalid_Size
+		available -= len(reference.gap)
+		if !valid_text(reference.gap) do return nil, {}, .Invalid_Text
+		if reference.address == (blake3.Digest {}) do return nil, {}, .Invalid_Digest
+	}
+
+	if allocator.procedure == nil do return nil, {}, .Allocation_Failed
+	if duplicate_error := unit_unique(value.declarations, allocator); duplicate_error != .None do return nil, {}, duplicate_error
+
+	payload_length := MAX_OBJECT_SIZE - HEADER_SIZE - available
+	result, allocation_error := allocate_object(UNIT_KIND, payload_length, allocator)
+	if allocation_error != .None do return nil, {}, allocation_error
+	writer := bytes.writer_make(result[HEADER_SIZE:])
+	_       = bytes.write_u32_le(&writer, value.origin)
+	write_string(&writer, value.path)
+	_ = bytes.write_u32_le(&writer, u32(len(value.declarations)))
+
+	for reference in value.declarations {
+		write_string(&writer, reference.gap)
+		_ = bytes.write_bytes(&writer, reference.address[:])
+	}
+
+	write_string(&writer, value.final_gap)
+	return result, seal_object(result), .None
+}
+
+// Verifies the encoded unit against an external digest and copies it into allocator.
+// On success, destroy the result with destroy_unit. On failure, returns a zero value.
+decode_unit :: proc(encoded: []u8, expected_digest: blake3.Digest, allocator: Allocator) -> (value: source.Unit, error: Error) {
+	payload, envelope_error := object_payload(encoded, expected_digest, UNIT_KIND, UNIT_FIELDS_SIZE)
+	if envelope_error != .None do return {}, envelope_error
+	reader        := bytes.reader_make(payload)
+	origin, _     := bytes.read_u32_le(&reader)
+	path, path_ok := read_string(&reader)
+	count, count_ok := bytes.read_u32_le(&reader)
+	remaining       := bytes.reader_remaining(&reader)
+	if !path_ok || !count_ok || remaining < STRING_COUNT_SIZE ||
+	u64(count) > u64(remaining - STRING_COUNT_SIZE) / REFERENCE_FIELDS_SIZE do return {}, .Invalid_Size
+	if origin == 0 do return {}, .Invalid_Identity
+	if !source.resource_path_valid(path) do return {}, .Invalid_Path
+
+	reference_reader := reader
+
+	for _ in 0..<int(count) {
+		reference, reference_ok := read_reference(&reader)
+		if !reference_ok do return {}, .Invalid_Size
+		if !valid_text(reference.gap) do return {}, .Invalid_Text
+		if reference.address == (blake3.Digest {}) do return {}, .Invalid_Digest
+	}
+
+	final_gap, final_gap_ok := read_string(&reader)
+	if !final_gap_ok || bytes.reader_remaining(&reader) != 0 do return {}, .Invalid_Size
+	if !valid_text(final_gap) do return {}, .Invalid_Text
+	if object_digest(encoded) != expected_digest do return {}, .Invalid_Digest
+	if allocator.procedure == nil do return {}, .Allocation_Failed
+
+	references, allocation_error := memory.make_slice_non_zeroed(source.Declaration_Reference, int(count), allocator)
+	if allocation_error != .None do return {}, .Allocation_Failed
+
+	for index in 0..<len(references) do references[index], _ = read_reference(&reference_reader)
+
+	result      := source.Unit {origin = origin, declarations = references}
+	copied_gaps := 0
+	complete    := false
+	defer if !complete {
+		// Uncopied gaps still refer to the encoded bytes.
+		for index in copied_gaps..<len(references) do references[index].gap = ""
+
+		destroy_unit(&result, allocator)
+	}
+	if duplicate_error := unit_unique(references, allocator); duplicate_error != .None do return {}, duplicate_error
+	result.path, error = copy_string(path, allocator)
+	if error != .None do return {}, error
+
+	for &reference in references {
+		gap, copy_error := copy_string(reference.gap, allocator)
+		if copy_error != .None do return {}, copy_error
+		reference.gap = gap
+		copied_gaps  += 1
+	}
+
+	result.final_gap, error = copy_string(final_gap, allocator)
+	if error != .None do return {}, error
+	complete = true
+	return result, .None
+}
+
+// Frees a decoded unit and clears its fields.
+destroy_unit :: proc(value: ^source.Unit, allocator: Allocator) {
+	memory.free_string(value.final_gap, allocator)
+
+	for index := len(value.declarations) - 1; index >= 0; index -= 1 {
+		memory.free_string(value.declarations[index].gap, allocator)
+	}
+
+	memory.free_string(value.path, allocator)
+	memory.free_slice(value.declarations, allocator)
+	value^ = {}
+}
+
+@(private = "file")
+read_reference :: proc "contextless" (reader: ^bytes.Byte_Reader) -> (source.Declaration_Reference, bool) {
+	gap, gap_ok := read_string(reader)
+	address_data, address_ok := bytes.read_bytes(reader, blake3.DIGEST_SIZE)
+	if !gap_ok || !address_ok do return {}, false
+	reference := source.Declaration_Reference {gap = gap}
+	_ = memory.bytes_copy(reference.address[:], address_data)
+	return reference, true
+}
+
+@(private = "file")
+unit_unique :: proc(references: []source.Declaration_Reference, allocator: Allocator) -> Error {
+	return unique_keys(references, blake3.Digest, address_key, address_less, .Duplicate_Address, allocator)
+}
+
+@(private = "file")
+address_key :: proc "contextless" (reference: source.Declaration_Reference) -> blake3.Digest {
+	return reference.address
+}
+
+@(private = "file")
+address_less :: proc "contextless" (left, right: blake3.Digest) -> bool {
+	return memory.bytes_compare(left[:], right[:]) < 0
+}

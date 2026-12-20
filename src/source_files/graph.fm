@@ -1,0 +1,165 @@
+#module source_files
+
+#import "../checker"
+#import "../structured"
+#import "std:bytes"
+#import "std:hash/blake3"
+#import "std:lang/source"
+#import "std:lang/source/codec"
+#import "std:memory"
+#import "std:os"
+#import "std:storage/objects"
+#import "std:strings"
+
+// A recipe alternates compiler ranges and canonical units. It ends with a compiler range.
+// Every part has its reconstructed byte length followed by its content address.
+@(private)
+RECIPE_MAGIC :: "FMR\x01"
+@(private)
+PART_BYTES :: 4 + blake3.DIGEST_SIZE
+@(private)
+RECIPE_HEADER :: len(RECIPE_MAGIC) + 8
+@(private)
+MAX_RECIPE_BYTES :: RECIPE_HEADER + (2 * checker.CAP_FILES + 1) * PART_BYTES
+
+@(private)
+part_path :: proc(folder, category: string, address: blake3.Digest, allocator: Allocator) -> string {
+	hex := blake3.digest_hex(address)
+	return strings.concatenate({folder, "/", category, "/", string(hex[:])}, allocator) or_else ""
+}
+
+@(private)
+write_part :: proc(writer: ^bytes.Byte_Writer, length: int, address: blake3.Digest) -> bool {
+	return bytes.write_u32_le(writer, u32(length)) && bytes.write_bytes(writer, address)
+}
+
+@(private)
+store_range :: proc(folder: string, data: []u8, writer: ^bytes.Byte_Writer, allocator: Allocator) -> bool {
+	if len(data) == 0 do return false
+	address := blake3.hash_bytes(data)
+	return objects.put(part_path(folder, "ranges", address, allocator), data, allocator) &&
+	write_part(writer, len(data), address)
+}
+
+// Offsets are meaningful only for borrowed slices of this exact capture.
+@(private)
+capture_offset :: proc(data: []u8, text: string) -> (offset: int, ok: bool) {
+	if len(text) == 0 || len(text) > len(data) do return
+	start   := uintptr(raw_data(data))
+	address := uintptr(raw_data(text))
+	if address < start || address - start > uintptr(len(data) - len(text)) do return
+	return int(address - start), true
+}
+
+@(private)
+store_unit :: proc(folder: string, file: checker.Frozen_Unit, writer: ^bytes.Byte_Writer, scratch: ^memory.Arena) -> bool {
+	allocator  := memory.arena_allocator(scratch)
+	references := memory.arena_allocate_slice_uninitialized(scratch, source.Declaration_Reference, len(file.declarations)) or_return
+	cursor     := 0
+
+	for declaration, slot in file.declarations {
+		memory.arena_scope(scratch)
+		start := capture_offset(transmute([]u8) file.text, declaration.spelling) or_return
+		if start < cursor do return false
+		encoded, address, failure := codec.encode_declaration(declaration, allocator)
+		if failure != .None || !objects.put(part_path(folder, "declarations", address, allocator), encoded, allocator) do return false
+		references[slot] = {gap = file.text[cursor:start], .address}
+		cursor = start + len(declaration.spelling)
+	}
+
+	unit := source.Unit {origin = file.origin, path = file.path, declarations = references, final_gap = file.text[cursor:]}
+	encoded, address, failure := codec.encode_unit(unit, allocator)
+	return failure == .None && objects.put(part_path(folder, "units", address, allocator), encoded, allocator) &&
+	write_part(writer, len(file.text), address)
+}
+
+// The caller supplies the graph decoded from these authenticated bytes.
+store_graph :: proc(folder: string, data: []u8, graph: ^checker.Frozen_Syntax, parent: blake3.Digest, allocator: Allocator) -> (revision: structured.Revision, ok: bool) {
+	if folder == "" || allocator.procedure == nil || graph == nil || len(data) == 0 || len(data) > checker.MAX_FROZEN_BYTES do return
+	count := checker.frozen_unit_count(graph)
+	if count <= 0 || count > checker.CAP_FILES do return
+	scratch := os.arena_reserve(1 << 30) or_return
+	defer os.arena_release(scratch)
+	storage := memory.arena_allocate_bytes_uninitialized(&scratch, RECIPE_HEADER + (2 * count + 1) * PART_BYTES) or_return
+	writer  := bytes.writer_make(storage)
+	if !bytes.write_bytes(&writer, transmute([]u8) RECIPE_MAGIC) || !bytes.write_u32_le(&writer, u32(len(data))) ||
+	!bytes.write_u32_le(&writer, u32(count)) do return
+	work   := memory.arena_allocator(&scratch)
+	cursor := 0
+
+	file_cursor := 0
+
+	for _ in 0..<count {
+		memory.arena_scope(&scratch)
+		file  := checker.frozen_next_unit(graph, &file_cursor, work) or_return
+		start := capture_offset(data, file.text) or_return
+		if start <= cursor || !store_range(folder, data[cursor:start], &writer, work) ||
+		!store_unit(folder, file, &writer, &scratch) do return
+		cursor = start + len(file.text)
+	}
+
+	if !store_range(folder, data[cursor:], &writer, work) || writer.position != len(storage) do return
+	return publish_revision(folder, .Recipe, storage, structured.snapshot_digest(data), parent, allocator)
+}
+
+@(private)
+restore_unit :: proc(folder: string, address: blake3.Digest, destination: []u8, budget: ^int, scratch: ^memory.Arena) -> bool {
+	allocator := memory.arena_allocator(scratch)
+	data      := objects.read_bounded(part_path(folder, "units", address, allocator), min(budget^, checker.MAX_FROZEN_BYTES), allocator)
+	budget^   -= len(data)
+	unit, failure := codec.decode_unit(data, address, allocator)
+	if failure != .None do return false
+	writer := bytes.writer_make(destination)
+
+	for reference in unit.declarations {
+		memory.arena_scope(scratch)
+		name    := part_path(folder, "declarations", reference.address, allocator)
+		encoded := objects.read_bounded(name, min(budget^, checker.MAX_FROZEN_BYTES), allocator)
+		budget^ -= len(encoded)
+		declaration, error := codec.decode_declaration(encoded, reference.address, allocator)
+		if error != .None || !bytes.write_bytes(&writer, transmute([]u8) reference.gap) ||
+		!bytes.write_bytes(&writer, transmute([]u8) declaration.spelling) do return false
+	}
+
+	return bytes.write_bytes(&writer, transmute([]u8) unit.final_gap) && writer.position == len(destination)
+}
+
+// Only the fully reconstructed, authenticated graph can reach the compiler.
+read_graph :: proc(folder: string, address: blake3.Digest, limit: int, allocator: Allocator) -> (revision: structured.Revision, data: []u8, ok: bool) {
+	if limit <= 0 do return
+	scratch := os.arena_reserve(1 << 30) or_return
+	defer os.arena_release(scratch)
+	work := memory.arena_allocator(&scratch)
+	stored, recipe := read_root(folder, address, .Recipe, MAX_RECIPE_BYTES, work) or_return
+	if !strings.has_prefix(string(recipe), RECIPE_MAGIC) do return
+	reader := bytes.reader_make(recipe[len(RECIPE_MAGIC):])
+	length := int(bytes.read_u32_le(&reader) or_return)
+	count  := int(bytes.read_u32_le(&reader) or_return)
+	if length <= 0 || length > min(limit, checker.MAX_FROZEN_BYTES) || count <= 0 || count > checker.CAP_FILES ||
+	bytes.reader_remaining(&reader) != (2 * count + 1) * PART_BYTES do return
+	output, failure := memory.allocate_bytes_non_zeroed(length, 1, allocator)
+	if failure != .None do return
+	defer if !ok do memory.free_slice(output, allocator)
+	cursor := 0
+	// Token occurrences and declaration envelopes also consume space in the source store.
+	budget := 4 * checker.MAX_FROZEN_BYTES
+
+	for index in 0..<2 * count + 1 {
+		memory.arena_scope(&scratch)
+		size := int(bytes.read_u32_le(&reader) or_return)
+		if size <= 0 || size > length - cursor do return
+		raw := bytes.read_bytes(&reader, blake3.DIGEST_SIZE) or_return
+		digest: blake3.Digest
+		_ = memory.bytes_copy(digest, raw)
+		destination := output[cursor:cursor + size]
+		if index % 2 == 0 {
+			part := objects.read_bounded(part_path(folder, "ranges", digest, work), size, work)
+			if len(part) != size || blake3.hash_bytes(part) != digest do return
+			_ = memory.bytes_copy(destination, part)
+		} else if !restore_unit(folder, digest, destination, &budget, &scratch) do return
+		cursor += size
+	}
+
+	if cursor != length || structured.snapshot_digest(output) != stored.snapshot do return
+	return stored, output, true
+}

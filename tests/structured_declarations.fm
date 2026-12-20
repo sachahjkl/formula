@@ -1,0 +1,186 @@
+#module structured_declarations
+
+#import "formula:checker"
+#import "std:bytes"
+#import "std:hash/blake3"
+#import "std:lang/parser"
+#import "std:lang/source"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:testing"
+
+MAIN_TEXT :: "#module fixture\r\n" +
+"#import \"base:target\"\r\n" +
+"#collection external \"../external\"\r\n" +
+"dependency :: #import \"external:util\"\r\n" +
+"direct :: #import \"../direct\"\r\n" +
+"// Group comment.\r\n" +
+"left, right : int : 2, /* inner */ 3; extra :: 7\r\n" +
+"#if true { nested :: 5 } else { nested :: 6 }\r\n" +
+"@(cold)\r\n" +
+"main :: proc() -> int { return left + right + dependency.value + direct.value + nested + extra } // Final comment."
+
+@(test)
+capture_frozen_declarations :: proc(test: ^testing.T) {
+	folder, failure := os.make_directory_temp("", "formula-frozen-declarations-*")
+	if !testing.expect_value(test, failure, .None) do return
+	defer _ = os.remove_all(folder)
+	project  := path.join(folder, "project")
+	external := path.join(folder, "external/util")
+	direct   := path.join(folder, "direct")
+	if !testing.expect_value(test, os.make_directory_all(project), .None) ||
+	!testing.expect_value(test, os.make_directory_all(external), .None) ||
+	!testing.expect_value(test, os.make_directory_all(direct), .None) do return
+	main_path := path.join(project, "main.fm")
+	if !testing.expect_value(test, os.write_entire_file(main_path, transmute([]u8) string(MAIN_TEXT)), .None) ||
+	!testing.expect_value(test, os.write_entire_file(path.join(external, "value.fm"), transmute([]u8) string("#module util\nvalue :: 11")), .None) ||
+	!testing.expect_value(test, os.write_entire_file(path.join(external, "empty.fm"), transmute([]u8) string("#module util\n// No declarations.")), .None) ||
+	!testing.expect_value(test, os.write_entire_file(path.join(direct, "value.fm"), transmute([]u8) string("#module direct\nvalue :: 12")), .None) do return
+
+	arena, reserved := os.arena_reserve(1 << 30)
+	if !testing.expect(test, reserved, "Reserve the compiler arena") do return
+	defer os.arena_release(arena)
+	allocator        := memory.arena_allocator(&arena)
+	program, created := checker.program_create(&arena)
+	if !testing.expect(test, created, "Create the compiler program") do return
+	defer checker.program_destroy(&program)
+	program.analysis_disabled = true
+	program.capture_spans     = true
+	if !testing.expect(test, checker.load_program(&program, main_path), checker.program_error_text(&program, false)) do return
+	snapshot, captured := checker.capture_syntax_snapshot(&program, allocator)
+	if !testing.expect(test, captured, "Capture the unchecked program") do return
+	ast := program.files[0].ast
+	if !testing.expect(test, checker.check_program(&program, closed_executable = true), checker.program_error_text(&program, false)) do return
+
+	for portable in bool.[false, true] {
+		root         := folder if portable else project
+		data, frozen := checker.freeze_syntax(&snapshot, &program, root, portable)
+		if !testing.expect(test, frozen, "Freeze the portable fixture" if portable else "Freeze the non-portable fixture") do return
+		verify_declaration_units(test, data, ast, portable, &arena)
+	}
+}
+
+verify_declaration_units :: proc(test: ^testing.T, data: []u8, ast: parser.Ast, portable: bool, arena: ^memory.Arena) {
+	allocator   := memory.arena_allocator(arena)
+	pin         := blake3.digest_hex(blake3.hash_bytes(data))
+	graph, read := checker.read_frozen_syntax(data, string(pin[:]), allocator)
+	if !testing.expect(test, read, "Read the frozen fixture") do return
+	count := checker.frozen_unit_count(&graph)
+	if !testing.expect_value(test, count, 4) do return
+	cursor := 0
+	previous_origin := u32(0)
+	base := uintptr(raw_data(data))
+
+	for index in 0..<count {
+		mark := memory.arena_mark(arena)
+		defer memory.arena_reset(arena, mark)
+		unit, found := checker.frozen_next_unit(&graph, &cursor, allocator)
+		if !testing.expect(test, found, "Capture each source input") do return
+		testing.expect_value(test, cursor, int(unit.origin))
+		position := uintptr(raw_data(unit.text))
+		testing.expect(test, position >= base && position + uintptr(len(unit.text)) <= base + uintptr(len(data)), "Borrow the pinned source bytes")
+		testing.expect(test, source.resource_path_valid(unit.path) && unit.origin > previous_origin)
+		previous_origin = unit.origin
+		switch index {
+		case 0:
+			testing.expect_value(test, unit.path, "project/main.fm" if portable else "main.fm")
+			testing.expect_value(test, unit.text, string(MAIN_TEXT))
+			verify_declaration_spelling(test, unit, ast)
+		case 1:
+			testing.expect_value(test, unit.path, "external/util/empty.fm")
+			testing.expect_value(test, len(unit.declarations), 0)
+		case 2:
+			testing.expect_value(test, unit.path, "external/util/value.fm")
+			if !testing.expect_value(test, len(unit.declarations), 1) do return
+			testing.expect_value(test, unit.declarations[0].spelling, "value :: 11")
+		case 3:
+			testing.expect_value(test, unit.path, "direct/value.fm")
+			if !testing.expect_value(test, len(unit.declarations), 1) do return
+			testing.expect_value(test, unit.declarations[0].spelling, "value :: 12")
+		}
+	}
+
+	_, beyond := checker.frozen_next_unit(&graph, &cursor, allocator)
+	testing.expect_value(test, beyond, false)
+	if !portable do verify_relocated_occurrences(test, data, &graph, previous_origin, allocator)
+}
+
+verify_relocated_occurrences :: proc(test: ^testing.T, data: []u8, graph: ^checker.Frozen_Syntax, donor: u32, allocator: Allocator) {
+	cursor      := 0
+	unit, found := checker.frozen_next_unit(graph, &cursor, allocator)
+	if !testing.expect(test, found) do return
+	first := unit.declarations[0]
+	node  := source.node_identity(donor, source.MAX_LOCAL_ID)
+	token := source.token_identity(donor, source.MAX_LOCAL_ID)
+	if !testing.expect_value(test, bytes.unchecked_get_u32_le(data[len(data) - 4:]), u32(0)) do return
+	changed, failure := memory.make_slice_non_zeroed(u8, len(data) + 32, allocator)
+	if !testing.expect_value(test, failure, .None) do return
+	cut    := len(data) - 4
+	_       = copy(changed[:cut], data[:cut])
+	writer := bytes.writer_make(changed[cut:])
+	if !testing.expect(test, bytes.write_u32_le(&writer, 2) &&
+		bytes.write_u64_le(&writer, node) && bytes.write_u64_le(&writer, first.roots[0]) &&
+		bytes.write_u64_le(&writer, token) && bytes.write_u64_le(&writer, first.tokens[0].identity)) do return
+	pin := blake3.digest_hex(blake3.hash_bytes(changed))
+	relocated, read := checker.read_frozen_syntax(changed, string(pin[:]), allocator)
+	if !testing.expect(test, read, "Read the graph with relocated occurrences") do return
+	cursor = 0
+	result, captured := checker.frozen_next_unit(&relocated, &cursor, allocator)
+	if !testing.expect(test, captured) do return
+	testing.expect_value(test, result.origin, unit.origin)
+	testing.expect_value(test, result.declarations[0].roots[0], node)
+	testing.expect_value(test, result.declarations[0].tokens[0].identity, token)
+}
+
+verify_declaration_spelling :: proc(test: ^testing.T, unit: checker.Frozen_Unit, ast: parser.Ast) {
+	expected := string.[
+		"#import \"base:target\"",
+		"#collection external \"../external\"",
+		"dependency :: #import \"external:util\"",
+		"direct :: #import \"../direct\"",
+		"left, right : int : 2, /* inner */ 3",
+		"extra :: 7",
+		"#if true { nested :: 5 } else { nested :: 6 }",
+		"@(cold)\r\nmain :: proc() -> int { return left + right + dependency.value + direct.value + nested + extra }",
+	]
+	if !testing.expect_value(test, len(unit.declarations), len(expected)) do return
+	base := uintptr(raw_data(unit.text))
+	slot := ast.nodes[ast.root].a
+	token_index, previous_end: int
+
+	for declaration, index in unit.declarations {
+		if !testing.expect_value(test, declaration.spelling, expected[index]) do return
+		start := int(uintptr(raw_data(declaration.spelling)) - base)
+		end   := start + len(declaration.spelling)
+		if !testing.expect(test, start >= previous_end && end <= len(unit.text), "Borrow ordered, disjoint spellings") do return
+		if index == 0 do testing.expect_value(test, unit.text[:start], "#module fixture\r\n")
+		if index == 5 do testing.expect_value(test, unit.text[previous_end:start], "; ")
+		previous_end = end
+		if !testing.expect_value(test, len(declaration.roots), 2 if index == 4 else 1) do return
+
+		for identity in declaration.roots {
+			testing.expect_value(test, identity, source.node_identity(unit.origin, slot))
+			slot = ast.nodes[slot].next
+		}
+
+		for ast.tokens[token_index].start < u32(start) do token_index += 1
+
+		token_end := token_index
+
+		for ast.tokens[token_end].start < u32(end) do token_end += 1
+
+		if !testing.expect_value(test, len(declaration.tokens), token_end - token_index) do return
+
+		for occurrence in declaration.tokens {
+			token := ast.tokens[token_index]
+			testing.expect_value(test, occurrence.identity, source.token_identity(unit.origin, u32(token_index)))
+			testing.expect_value(test, occurrence.start, token.start - u32(start))
+			testing.expect_value(test, occurrence.length, token.length)
+			token_index += 1
+		}
+	}
+
+	testing.expect_value(test, slot, parser.NO_NODE)
+	testing.expect_value(test, unit.text[previous_end:], " // Final comment.")
+}
