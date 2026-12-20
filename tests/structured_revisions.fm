@@ -8,7 +8,10 @@
 #import "std:os"
 #import "std:path"
 #import "std:strings"
+#import "std:sync"
+#import "std:temporal"
 #import "std:testing"
+#import "std:threads"
 
 @(test)
 test_revisions :: proc(test: ^testing.T) {
@@ -68,10 +71,14 @@ test_revisions :: proc(test: ^testing.T) {
 	if !testing.expect(test, ready, "Encode a third snapshot") do return
 	third_hex := blake3.digest_hex(structured.snapshot_digest(third))
 	partial   := strings.concatenate({objects, "/", string(third_hex[:]), ".fms"}, allocator) or_else ""
-	if !testing.expect(test, source_files.write_new(partial, third[:4]), "Simulate an unfinished object write") do return
+	if !testing.expect(test, source_files.write_new(partial, third[:4]), "Install a truncated object") do return
 	_, premature      := source_files.store_revision(folder, third, root.address, allocator)
 	after, list_error := os.read_directory(revisions, allocator)
-	testing.expect(test, !premature && list_error == .None && len(after) == 3, "Publish no revision for an incomplete object")
+	truncated_data, truncated_error := os.read_entire_file(partial, allocator)
+	objects_after, objects_error    := os.read_directory(objects, allocator)
+	testing.expect(test, !premature && list_error == .None && len(after) == 3, "Publish no revision for a truncated object")
+	testing.expect(test, truncated_error == .None && bytes.equal(truncated_data, third[:4]), "Preserve the existing object bytes")
+	testing.expect(test, objects_error == .None && len(objects_after) == 3, "Remove staging files after a conflict")
 
 	left_hex   := blake3.digest_hex(left.address)
 	right_hex  := blake3.digest_hex(right.address)
@@ -90,4 +97,69 @@ test_revisions :: proc(test: ^testing.T) {
 	_, repaired   := source_files.store_revision(folder, first, {}, allocator)
 	_, extended   := source_files.store_revision(folder, second, root.address, allocator)
 	testing.expect(test, !corrupt && !repaired && !extended, "Reject corrupt objects and parents without replacing them")
+}
+
+@(private)
+Revision_Writer :: struct {
+	folder:   string,
+	data:     []u8,
+	start:    ^sync.Sema,
+	ready:    ^sync.Sema,
+	revision: structured.Revision,
+	stored:   bool,
+}
+
+@(private)
+store_concurrent_revision :: proc(data: rawptr) {
+	writer := (^Revision_Writer)(data)
+	arena  := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&arena)
+	sync.sema_post(writer.ready)
+	if !sync.sema_wait_with_timeout(writer.start, 10 * temporal.Second) do return
+	writer.revision, writer.stored = source_files.store_revision(writer.folder, writer.data, {}, memory.growing_arena_allocator(&arena))
+}
+
+@(test)
+test_concurrent_revisions :: proc(test: ^testing.T) {
+	arena := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&arena)
+	allocator     := memory.growing_arena_allocator(&arena)
+	folder, error := os.make_directory_temp("", "formula-revisions-*", allocator)
+	if !testing.expect(test, error == .None, "Create an isolated store") do return
+	defer _ = os.remove_all(folder)
+
+	body         := [1]structured.Expression {{id = 2, kind = .Integer, value = 7}}
+	declarations := [1]structured.Declaration {{id = 1, name = "number", body = body[:]}}
+	data, encoded := structured.encode({module_name = "example", declarations = declarations[:]}, allocator)
+	if !testing.expect(test, encoded, "Encode a shared snapshot") do return
+
+	start, ready: sync.Sema
+	writers: [4]Revision_Writer
+	workers: [len(writers)]^threads.Thread
+
+	for index in 0..<len(writers) {
+		writers[index] = {.folder, .data, start = &start, ready = &ready}
+		workers[index] = threads.create_and_start_with_data(&writers[index], store_concurrent_revision)
+	}
+
+	for worker in workers {
+		if testing.expect(test, worker != nil, "Start a revision writer") {
+			testing.expect(test, sync.sema_wait_with_timeout(&ready, 10 * temporal.Second), "Wait for a revision writer to reach the barrier")
+		}
+	}
+
+	sync.sema_post(&start, len(workers))
+	expected := structured.revision_digest({}, structured.snapshot_digest(data))
+
+	for worker, index in workers {
+		if worker == nil do continue
+		threads.destroy(worker)
+		testing.expect(test, writers[index].stored && writers[index].revision.address == expected, "Deduplicate a concurrent write")
+	}
+
+	objects, object_error   := os.read_directory(path.join(folder, "objects", allocator = allocator), allocator)
+	records, revision_error := os.read_directory(path.join(folder, "revisions", allocator = allocator), allocator)
+	testing.expect(test, object_error == .None && len(objects) == 1 && revision_error == .None && len(records) == 1, "Keep one object and one revision")
+	_, contents, found := source_files.read_revision(folder, expected, allocator)
+	testing.expect(test, found && bytes.equal(contents, data), "Reopen the shared revision")
 }

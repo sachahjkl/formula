@@ -76,8 +76,8 @@ The first line of output is `0: 9`.
 For an existing codebase, preview edits with `formula migrate src`.
 Read the [upgrade guide](https://formula.modus.systems/guide/#upgrade) before you apply them.
 
-The experimental [structured source commands](docs/structured-source.md) edit and compile integer procedures directly from a snapshot.
-They can also export a tree of `.fm` files and check it without writing.
+The experimental [structured source commands](docs/structured-source.md) edit and compile integer procedures across modules in one snapshot.
+Trace calls, merge revisions and check a generated `.fm` tree without writing.
 
 ## Start a project
 

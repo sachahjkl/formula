@@ -7,6 +7,7 @@
 #import "std:os"
 #import "std:path"
 #import "std:strings"
+#import "../publication"
 #import "../source_files"
 #import "../structured"
 
@@ -28,6 +29,7 @@ Source_Tree :: struct {
 	work:      ^memory.Arena,
 	source_suffix, target_suffix: string,
 	importing, check: bool,
+	create_project:   bool,
 	files:  int,
 	writes: collections.Array(Source_Write),
 }
@@ -91,21 +93,26 @@ source_existing :: proc(name: string, allocator: Allocator) -> (contents: string
 	info, error := os.lstat(name, allocator)
 	if error == .Not_Found do return "", true, true
 	// Both representations fit the importer's text limit. Bound reads of unrelated files too.
-	if error != .None || info.type != .Regular || info.size > 8 * 1024 * 1024 do return "", false, false
+	if error != .None || info.type != .Regular || info.size > structured.MAX_TEXT_BYTES do return "", false, false
 	data, read_error := os.read_entire_file(name, allocator)
 	return string(data), false, read_error == .None
 }
 
 @(private = "file")
 source_plan :: proc(tree: ^Source_Tree, input, output: string) -> bool {
-	allocator := tree.allocator
-	mark      := memory.arena_mark(tree.work)
+	mark := memory.arena_mark(tree.work)
 	defer memory.arena_reset(tree.work, mark)
 	work := memory.arena_allocator(tree.work)
 	data, absent, read_ok := source_existing(input, work)
 	if !read_ok || absent do return source_tree_error(tree, "cannot read source: ", input)
 	projection, converted := source_convert(transmute([]u8) data, tree.importing, work)
 	if !converted do return source_tree_error(tree, "invalid or unsupported source: ", input)
+	return source_plan_output(tree, output, projection)
+}
+
+@(private = "file")
+source_plan_output :: proc(tree: ^Source_Tree, output, projection: string) -> bool {
+	allocator  := tree.allocator
 	tree.files += 1
 
 	receipt := strings.concatenate({output, SOURCE_RECEIPT}, allocator) or_else ""
@@ -202,20 +209,104 @@ source_publish :: proc(write: Source_Write, tree: ^Source_Tree) -> bool {
 	if !source_parents(write.destination, allocator) do return false
 	parent := path.parent(write.destination)
 	if os.make_directory_all(parent) != .None do return false
+	if write.create do return source_files.write_new(write.destination, transmute([]u8) write.contents)
 	temporary, error := os.make_directory_temp(parent, ".formula-source-*", allocator)
 	if error != .None do return false
 	defer _ = os.remove_all(temporary)
 	file := path.join(temporary, "new", allocator = allocator)
 	if !source_files.write_new(file, transmute([]u8) write.contents) do return false
-	if write.create {
-		return init_publish(tree.work, file, write.destination) == .None
-	}
 	current, missing, ok := source_existing(write.destination, allocator)
 	if !ok || missing || current != write.expected do return false
 	return os.rename(file, write.destination) == .None
 }
 
-source_tree :: proc(input, output: string, importing, check: bool, streams: Streams, allocator: Allocator) -> bool {
+@(private = "file")
+source_project_import :: proc(tree: ^Source_Tree, root, output: string) -> bool {
+	if !strings.has_suffix(output, ".fms") || source_contains(root, output) do return source_tree_error(tree, "expected a .fms file outside the source directory: ", output)
+	work := memory.arena_allocator(tree.work)
+	entries, error := os.read_directory(root, work)
+	if error != .None do return source_tree_error(tree, "cannot read project directory: ", root)
+	sources: [structured.MAX_UNITS]structured.Source_Unit
+	count := 0
+	total := 0
+
+	for entry in entries {
+		if entry.type == .Symlink || entry.type == .Directory do return source_tree_error(tree, "expected a flat project with no links: ", entry.fullpath)
+		if !strings.has_suffix(entry.name, ".fm") do continue
+		if count == len(sources) do return source_tree_error(tree, "too many project modules: ", root)
+		data, missing, ok := source_existing(entry.fullpath, work)
+		if !ok || missing do return source_tree_error(tree, "cannot read module: ", entry.fullpath)
+		total += len(data)
+		if total > structured.MAX_TEXT_BYTES do return source_tree_error(tree, "project exceeds the text limit: ", root)
+		sources[count] = {path = entry.name, source = data}
+		count         += 1
+	}
+
+	document, imported := structured.import_project(sources[:count], work)
+	if !imported do return source_tree_error(tree, "expected main.fm and its supported sibling modules in ", root)
+	encoded, valid := structured.encode(document, work)
+	if !valid do return source_tree_error(tree, "cannot encode project: ", root)
+	return source_plan_output(tree, output, string(encoded))
+}
+
+@(private = "file")
+source_project_export :: proc(tree: ^Source_Tree, input, output: string) -> bool {
+	if !strings.has_suffix(input, ".fms") || source_contains(output, input) do return source_tree_error(tree, "expected a .fms file outside the export directory: ", input)
+	work := memory.arena_allocator(tree.work)
+	data := source_files.read_snapshot(input, work)
+	document, valid := structured.decode(data, work)
+	if !valid || len(document.units) == 0 do return source_tree_error(tree, "expected a structured project: ", input)
+	info, status       := os.lstat(output, work)
+	tree.create_project = status == .Not_Found
+	if status != .Not_Found {
+		if status != .None || info.type != .Directory do return source_tree_error(tree, "unsafe project destination: ", output)
+		entries, error := os.read_directory(output, work)
+		if error != .None do return source_tree_error(tree, "cannot inspect destination: ", output)
+
+		for entry in entries {
+			name := strings.trim_suffix(entry.name, SOURCE_RECEIPT)
+			if entry.type != .Regular || (strings.has_suffix(name, ".fm") && structured.unit_by_path(document, name) < 0) {
+				return source_tree_error(tree, "unexpected project output: ", entry.fullpath)
+			}
+		}
+	}
+	trees, built := structured.materialize_units(document, work)
+	if !built do return source_tree_error(tree, "cannot materialize project: ", input)
+
+	for unit, index in document.units {
+		name := path.join(output, unit.path, allocator = tree.allocator)
+		if name == "" || !source_plan_output(tree, name, trees[index].source) do return false
+	}
+
+	if tree.create_project && tree.writes.count != 2 * len(document.units) {
+		return source_tree_error(tree, "project destination changed during export: ", output)
+	}
+	return true
+}
+
+// A new project must become visible with all its modules and receipts together.
+@(private = "file")
+publish_project :: proc(tree: ^Source_Tree, output: string) -> bool {
+	parent := path.parent(output)
+	if os.make_directory_all(parent) != .None do return source_tree_error(tree, "cannot create parent: ", parent)
+	stage, error := os.make_directory_temp(parent, ".formula-project-*", tree.allocator)
+	if error != .None do return source_tree_error(tree, "cannot stage project in ", parent)
+	published := false
+	defer if !published do _ = os.remove_all(stage)
+
+	for write in collections.to_slice(&tree.writes) {
+		name := path.join(stage, path.base_name(write.destination), allocator = tree.allocator)
+		if !write.create || !source_files.write_new(name, transmute([]u8) write.contents) {
+			return source_tree_error(tree, "cannot stage project file: ", write.destination)
+		}
+	}
+
+	published = publication.rename_new(stage, output, tree.allocator) == .None
+	if !published do return source_tree_error(tree, "cannot publish new project: ", output)
+	return true
+}
+
+source_tree :: proc(input, output: string, importing, check: bool, streams: Streams, allocator: Allocator, project: bool) -> bool {
 	work, reserved := command_arena_reserve()
 	if !reserved {
 		_ = arena_failed(streams)
@@ -239,7 +330,15 @@ source_tree :: proc(input, output: string, importing, check: bool, streams: Stre
 	}
 	info, error := os.lstat(root, allocator)
 	if error != .None do return source_tree_error(&tree, "cannot inspect source: ", input)
-	if info.type == .Directory {
+	if project {
+		if importing {
+			if info.type != .Directory do return source_tree_error(&tree, "expected a project directory: ", input)
+			if !source_project_import(&tree, root, target_path) do return false
+		} else {
+			if info.type != .Regular do return source_tree_error(&tree, "expected a project snapshot: ", input)
+			if !source_project_export(&tree, root, target_path) do return false
+		}
+	} else if info.type == .Directory {
 		if source_contains(root, target_path) || source_contains(target_path, root) {
 			return source_tree_error(&tree, "source and output directories overlap: ", output)
 		}
@@ -257,6 +356,9 @@ source_tree :: proc(input, output: string, importing, check: bool, streams: Stre
 		if !strings.has_suffix(target_path, tree.target_suffix) do return source_tree_error(&tree, "invalid output extension: ", output)
 		if !source_plan(&tree, root, target_path) do return false
 	}
+
+	if check do return true
+	if tree.create_project do return publish_project(&tree, target_path)
 
 	for write in collections.to_slice(&tree.writes) {
 		if !source_publish(write, &tree) do return source_tree_error(&tree, "cannot publish source output: ", write.destination)

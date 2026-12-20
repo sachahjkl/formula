@@ -51,7 +51,7 @@ Use **Undo** and edit again to create a sibling revision. At their parent, use *
 Select a procedure heading to rename it. Select an operator to replace it.
 The editor checks each new revision and shows diagnostics above the declarations.
 Use **Save copy** to keep the selected snapshot. The session then becomes read-only.
-The application keeps unsaved branches in memory only.
+Without `--store`, closing the editor discards unsaved branches.
 
 For the same edit from a shell, copy the `Snapshot` digest from `show` into `BASE`.
 With `jq` installed, these commands also read the digest automatically:
@@ -65,7 +65,63 @@ formula run changed.fms
 The result is 55. The second `6` stays unchanged.
 For a declaration ID, `--set` renames the procedure. For a binary operator ID, use `+`, `-` or `'*'`.
 Quote `*` to prevent shell expansion. A stale base, an incompatible node kind or an existing output prevents the edit.
-Check an edited program before publishing it. A structurally valid document can still contain language errors.
+`edit` checks the combined document before writing it. The editor can retain a draft with compiler errors.
+
+## Work across modules
+
+Create a directory named `project`. Save these two files in it.
+
+`main.fm`:
+
+```formula
+#module app
+
+#import "math.fm"
+
+main :: proc() -> int { return math.square(6) + 6 }
+```
+
+`math.fm`:
+
+```formula
+#module math
+
+square :: proc(x: int) -> int { return x * x }
+```
+
+```sh
+formula source import project --project -o app.fms
+formula source show app.fms
+formula source trace app.fms --id 1 --depth 3 --format json
+formula source trace app.fms --id 2 --reverse
+formula build app.fms -o app
+```
+
+The snapshot contains both modules. The checker resolves each project import inside the snapshot, even if a different `math.fm` exists beside it.
+`trace` follows calls from a declaration. `--reverse` follows callers. The JSON result gives a shortest path and the call occurrence at each step.
+The default depth is 8. Use a depth from 0 to 64. If a reachable declaration lies beyond the limit, `truncated` is true.
+
+Edit both modules in one transaction:
+
+```sh
+PROJECT_BASE=$(formula source show app.fms --format json | jq -r .snapshot)
+formula source edit app.fms --base "$PROJECT_BASE" --change 2=squared --change 3=7 --change 5=9 -o next.fms
+formula source export next.fms --project -o generated-project
+formula source export next.fms --project -o generated-project --check
+formula run next.fms
+```
+
+The result is 58. `main` now calls `math.squared(7)` and adds 9.
+Each ID can occur once per transaction. All edits refer to the same initial snapshot.
+The command checks names after all changes, so two procedures can exchange names without changing call targets.
+If any change fails, the command creates no snapshot.
+
+Use one directory for the project and a separate directory for its export.
+The root is `main.fm`. Each imported module has a sibling file named after the module.
+Use literal imports such as `#import "math.fm"`. Use qualified calls for imported procedures.
+The converter rejects subdirectories, links, extra `.fm` files, aliases, build tags and platform-specific names.
+It publishes a new export directory in one rename. For an existing directory, run one exporter at a time.
+Use a different output directory for each concurrent writer.
 
 ## Keep alternative revisions
 
@@ -78,6 +134,19 @@ CHILD=$(formula source record changed.fms -o history --revision "$PARENT")
 formula source checkout history --revision "$PARENT" -o restored.fms
 formula source checkout history --revision "$CHILD" -o experiment.fms
 ```
+
+To keep drafts, start the editor with a store. To reopen a draft, pass the address displayed in the editor as `--revision`.
+
+```sh
+formula source open initial.fms --store history -o selection-from-store.fms
+formula source open initial.fms --store history --revision "$CHILD" -o resumed.fms
+```
+
+On resume, the first path supplies the logical location. The store supplies the program, even if the original snapshot is gone.
+The editor scans up to 4,096 directory entries within 8 MiB for branch navigation.
+If the scan fails, open a revision by address. Undo still follows its parent.
+The store publishes each complete object before its revision. Concurrent writers can record the same revision.
+Keep an independent backup against disk failure or power loss.
 
 The store deduplicates whole snapshots. A revision address covers the parent and the snapshot.
 A snapshot address covers the encoded document, including its IDs. Use this address for `edit --base`.
@@ -128,12 +197,13 @@ Choose a single authoritative input for each conversion. Reimporting exported te
 
 ## Current limits
 
-- Each `.fms` file contains one module. Pass an individual snapshot to the compiler. Directory conversion does not link snapshots together.
+- A project holds up to 64 modules and accepts up to 16 MiB of text. Without `--project`, directory conversion handles independent files.
 - Each procedure accepts zero or one `int` parameter and returns one `int` expression.
 - Expressions support nonnegative decimal integers through `9223372036854775807`, the parameter, calls within the document, parentheses and `+`, `-`, `*`.
-- The importer rejects unsupported constructs, including comments, imports and attributes. It normalizes spacing and parentheses.
+- The importer rejects unsupported constructs, including comments, external imports and attributes. It normalizes spacing and parentheses.
 - A document holds up to 1,024 procedures and 65,536 expression occurrences. Expression height is at most 64. Names occupy at most 96 bytes.
 - Build with the default cache setting or `--cache never`. Explicit cache reuse, cache verification and input capture require a text export.
-- The binary format can change. Keep an independent backup and a text export before updating the compiler.
+- FMS version 2 replaces the original experimental format. Export version 1 snapshots with the previous compiler before updating.
+  Reimporting text creates a new history. Keep the old binary and store to revisit old revisions.
 
 See [the design and remaining work](../src/md/features/structured_source.md).

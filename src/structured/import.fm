@@ -8,8 +8,8 @@
 
 // The parser discards comments and some directives. Check gaps through EOF and
 // exclude tokens with no representation before building the syntax tree.
-@(private)
-import_tokens :: proc(source: string, tokens: []lexer.Token) -> bool {
+@(private = "file")
+import_tokens :: proc(source: string, tokens: []lexer.Token, project: bool) -> bool {
 	end     := 0
 	nesting := 0
 
@@ -21,7 +21,13 @@ import_tokens :: proc(source: string, tokens: []lexer.Token) -> bool {
 		end = int(token.start + token.length)
 		switch token.kind {
 		case .Directive:
-			if index != 0 || lexer.token_text(source, token) != "#module" do return false
+			directive := lexer.token_text(source, token)
+			if index == 0 && directive == "#module" do continue
+			if !project || directive != "#import" || tokens[index + 1].kind != .String_Literal do return false
+		case .String_Literal:
+			if !project || index == 0 || lexer.token_text(source, tokens[index - 1]) != "#import" do return false
+		case .Dot:
+			if !project do return false
 		case .Left_Paren:
 			nesting += 1
 			// A call such as size_of((x)) uses two pairs at one tree level.
@@ -41,7 +47,7 @@ import_tokens :: proc(source: string, tokens: []lexer.Token) -> bool {
 	return end == len(source) && nesting == 0
 }
 
-@(private)
+@(private = "file")
 import_integer_field :: proc(tree: ^parser.Ast, index: u32, flags: u64) -> bool {
 	field := tree.nodes[index]
 	if field.kind != .Field || field.next != 0 || field.flags != flags || field.b != 0 do return false
@@ -49,15 +55,41 @@ import_integer_field :: proc(tree: ^parser.Ast, index: u32, flags: u64) -> bool 
 	return named.kind == .Type_Named && named.a == 0 && lexer.token_text(tree.source, tree.tokens[named.token]) == "int"
 }
 
-@(private)
+@(private = "file")
 Source_Import :: struct {
 	tree:        ^parser.Ast,
 	targets:     ^Declaration_Index,
+	units:       []Unit,
+	unit:        int,
+	imported:    []int,
 	expressions: []Expression,
 	count:       int,
 }
 
-@(private)
+@(private = "file")
+import_callee :: proc(state: ^Source_Import, parameter: string, index: u32) -> ^Declaration {
+	tree   := state.tree
+	callee := tree.nodes[index]
+	if callee.flags != 0 || callee.b != 0 do return nil
+	name := lexer.token_text(tree.source, tree.tokens[callee.token])
+	if callee.kind == .Expr_Ident {
+		if name == parameter do return nil
+		return declaration_in_unit(state.targets, state.unit, name)
+	}
+	if callee.kind != .Expr_Selector || callee.a == 0 do return nil
+	qualifier := tree.nodes[callee.a]
+	if qualifier.kind != .Expr_Ident || qualifier.b != 0 do return nil
+	module_name := lexer.token_text(tree.source, tree.tokens[qualifier.token])
+	if module_name == parameter do return nil
+
+	for unit in state.imported {
+		if state.units[unit].module_name == module_name do return declaration_in_unit(state.targets, unit, name)
+	}
+
+	return nil
+}
+
+@(private = "file")
 import_expression :: proc(state: ^Source_Import, parameter: string, index: u32, depth: int) -> bool {
 	if depth > MAX_DEPTH do return false
 	tree := state.tree
@@ -72,14 +104,10 @@ import_expression :: proc(state: ^Source_Import, parameter: string, index: u32, 
 		expression.kind  = .Integer
 		expression.value = value
 	case .Expr_Ident:
-		if lexer.token_text(tree.source, token) != parameter do return false
+		if node.b != 0 || lexer.token_text(tree.source, token) != parameter do return false
 		expression.kind = .Parameter
 	case .Expr_Call:
-		callee := tree.nodes[node.a]
-		if callee.kind != .Expr_Ident do return false
-		name := lexer.token_text(tree.source, tree.tokens[callee.token])
-		if name == parameter do return false
-		target := declaration_by_name(state.targets, name)
+		target := import_callee(state, parameter, node.a)
 		if target == nil || (target.parameter == "") != (node.b == 0) do return false
 		expression.kind  = .Call
 		expression.value = target.id
@@ -103,70 +131,228 @@ import_expression :: proc(state: ^Source_Import, parameter: string, index: u32, 
 	return true
 }
 
-import_source :: proc(source: string, allocator: Allocator) -> (document: Document, ok: bool) {
-	// Limit lexer and parser allocations even when no declaration survives.
-	if len(source) > 8 * 1024 * 1024 do return {}, false
-	tokens, scanned := lexer.tokenize(source, allocator)
-	if !scanned do return {}, false
-	defer memory.free_slice(tokens.tokens, allocator)
-	if tokens.count > 8 * MAX_EXPRESSIONS || !import_tokens(source, tokens.tokens) do return {}, false
-	tree, parsed := parser.parse_file(source, tokens, allocator)
-	defer memory.free_slice(tree.nodes, allocator)
-	if !parsed do return {}, false
-
-	first := tree.nodes[tree.root].a
-	count := 0
-
-	for current := first; current != 0; current = tree.nodes[current].next {
-		count += 1
-		if count > MAX_DECLARATIONS || tree.nodes[current].kind != .Decl_Proc do return {}, false
+@(private = "file")
+source_slot :: proc(sources: []Source_Unit, path: string) -> int {
+	for source, slot in sources {
+		if source.path == path do return slot
 	}
 
-	if count == 0 do return {}, false
-	module_name, module_error := strings.clone(tree.module_name, allocator)
-	if module_error != .None do return {}, false
-	declarations, declaration_error := memory.make_slice(Declaration, count, allocator)
-	if declaration_error != .None do return {}, false
+	return -1
+}
 
-	current := first
+@(private = "file")
+Import_Order :: struct {
+	sources: []Source_Unit,
+	units:   []Unit,
+	queue:   [MAX_UNITS]int,
+	slots:   [MAX_UNITS]int,
+	count:   int,
+}
 
-	for index in 0..<count {
+@(private = "file")
+enqueue_import :: proc(order: ^Import_Order, source: int, allocator: Allocator) -> bool {
+	path, path_error := strings.clone(order.sources[source].path, allocator)
+	if path_error != .None do return false
+	order.units[order.count].path = path
+	order.queue[order.count]      = source
+	order.count        += 1
+	order.slots[source] = order.count
+	return true
+}
+
+@(private = "file")
+import_dependencies :: proc(order: ^Import_Order, unit: ^Unit, tree: ^parser.Ast, count: int, allocator: Allocator) -> bool {
+	if count > len(order.units) do return false
+	if count == 0 do return true
+	imports, allocation_error := memory.make_slice_non_zeroed(string, count, allocator)
+	if allocation_error != .None do return false
+	unit.imports = imports
+	position    := 0
+
+	for current := tree.nodes[tree.root].a; current != 0; current = tree.nodes[current].next {
 		node := tree.nodes[current]
-		if node.flags != 0 || node.attribute_metadata != 0 || node.d != 0 do return {}, false
-		if !import_integer_field(&tree, node.b, 0) do return {}, false
-		name, name_error := strings.clone(lexer.token_text(source, tree.tokens[node.token]), allocator)
-		if name_error != .None do return {}, false
-		declarations[index] = {id = u64(index + 1), .name}
-		if node.a != 0 {
-			if !import_integer_field(&tree, node.a, parser.NODE_FLAG_NAMED_RETURN) do return {}, false
-			parameter, parameter_error := strings.clone(lexer.token_text(source, tree.tokens[tree.nodes[node.a].token]), allocator)
-			if parameter_error != .None do return {}, false
-			declarations[index].parameter = parameter
-		}
-		current = node.next
+		if node.kind != .Decl_Import do continue
+		if node.a != 0 || node.flags != 0 || node.attribute_metadata != 0 do return false
+		literal := lexer.token_text(tree.source, tree.tokens[node.token])
+		if len(literal) < 2 || literal[0] != '"' || literal[len(literal) - 1] != '"' do return false
+		path   := literal[1:len(literal) - 1]
+		source := source_slot(order.sources, path)
+		if source < 0 do return false
+		if order.slots[source] == 0 && !enqueue_import(order, source, allocator) do return false
+		imports[position] = order.units[order.slots[source] - 1].path
+		position         += 1
 	}
 
-	result := Document {.module_name, .declarations}
+	return true
+}
+
+@(private = "file")
+import_signature :: proc(tree: ^parser.Ast, node: parser.Ast_Node, declaration: ^Declaration, allocator: Allocator) -> bool {
+	if node.flags != 0 || node.attribute_metadata != 0 || node.d != 0 do return false
+	if !import_integer_field(tree, node.b, 0) do return false
+	name, name_error := strings.clone(lexer.token_text(tree.source, tree.tokens[node.token]), allocator)
+	if name_error != .None do return false
+	declaration.name = name
+	if node.a != 0 {
+		if !import_integer_field(tree, node.a, parser.NODE_FLAG_NAMED_RETURN) do return false
+		parameter, parameter_error := strings.clone(lexer.token_text(tree.source, tree.tokens[tree.nodes[node.a].token]), allocator)
+		if parameter_error != .None do return false
+		declaration.parameter = parameter
+	}
+
+	return true
+}
+
+@(private = "file")
+import_units :: proc(sources: []Source_Unit, root: int, project: bool, allocator: Allocator) -> (document: Document, ok: bool) {
+	if allocator.procedure == nil do return {}, false
+	scratch := memory.growing_arena_make(allocator)
+	defer memory.growing_arena_destroy(&scratch)
+	temporary := memory.growing_arena_allocator(&scratch)
+	implicit: [1]Unit
+	order := Import_Order {.sources, units = implicit[:], count = 1}
+	if project {
+		units, allocation_error := memory.make_slice(Unit, len(sources), allocator)
+		if allocation_error != .None do return {}, false
+		order.units = units
+		order.count = 0
+	}
+	defer if !ok {
+		for unit in order.units {
+			memory.free(unit.module_name, allocator)
+			memory.free(unit.path, allocator)
+			memory.free_slice(unit.imports, allocator)
+		}
+
+		if project do memory.free_slice(order.units, allocator)
+	}
+	if project && !enqueue_import(&order, root, allocator) do return {}, false
+
+	// Discovery order fixes the unit order and the range of declaration IDs in each unit.
+	trees: [MAX_UNITS]parser.Ast
+	declaration_count   := 0
+	token_budget        := 8 * MAX_EXPRESSIONS
+	expression_capacity := 0
+
+	for index := 0; index < order.count; index += 1 {
+		source := sources[order.queue[index]].source
+		tokens, scanned := lexer.tokenize(source, temporary)
+		if !scanned || tokens.count > token_budget || !import_tokens(source, tokens.tokens, project) do return {}, false
+		token_budget -= tokens.count
+		tree, parsed := parser.parse_file(source, tokens, temporary)
+		if !parsed do return {}, false
+		trees[index]        = tree
+		expression_capacity = min(expression_capacity + int(tree.node_count), MAX_EXPRESSIONS)
+		unit      := &order.units[index]
+		unit.first = declaration_count
+		module_name, module_error := strings.clone(tree.module_name, allocator)
+		if module_error != .None do return {}, false
+		unit.module_name = module_name
+		import_count    := 0
+
+		for current := tree.nodes[tree.root].a; current != 0; current = tree.nodes[current].next {
+			switch tree.nodes[current].kind {
+			case .Decl_Proc:
+				declaration_count += 1
+				if declaration_count > MAX_DECLARATIONS do return {}, false
+			case .Decl_Import:
+				if !project do return {}, false
+				import_count += 1
+			case:
+				return {}, false
+			}
+		}
+
+		unit.count = declaration_count - unit.first
+		if unit.count == 0 do return {}, false
+		if !import_dependencies(&order, unit, &tree, import_count, allocator) do return {}, false
+	}
+
+	if order.count != len(sources) do return {}, false
+	declarations, declaration_error := memory.make_slice(Declaration, declaration_count, allocator)
+	if declaration_error != .None do return {}, false
+	defer if !ok {
+		for declaration in declarations {
+			memory.free(declaration.name, allocator)
+			memory.free(declaration.parameter, allocator)
+		}
+
+		memory.free_slice(declarations, allocator)
+	}
+	result := Document {module_name = order.units[0].module_name, .declarations}
+	if project do result.units = order.units
+
+	for unit, index in order.units {
+		tree := &trees[index]
+		slot := unit.first
+
+		for current := tree.nodes[tree.root].a; current != 0; current = tree.nodes[current].next {
+			node := tree.nodes[current]
+			if node.kind != .Decl_Proc do continue
+			declarations[slot].id = u64(slot + 1)
+			if !import_signature(tree, node, &declarations[slot], allocator) do return {}, false
+			slot += 1
+		}
+	}
+
 	targets: Declaration_Index
 	defer destroy_index(&targets, allocator)
 	if !index_declarations(&targets, result, allocator) do return {}, false
-
-	expressions, expression_error := memory.make_slice_non_zeroed(Expression, min(int(tree.node_count), MAX_EXPRESSIONS), allocator)
+	expressions, expression_error := memory.make_slice_non_zeroed(Expression, expression_capacity, allocator)
 	if expression_error != .None do return {}, false
-	state  := Source_Import {tree = &tree, targets = &targets, .expressions}
-	current = first
+	defer if !ok do memory.free_slice(expressions, allocator)
+	state := Source_Import {targets = &targets, units = result.units, .expressions}
+	imported: [MAX_UNITS]int
 
-	for index in 0..<count {
-		block := tree.nodes[tree.nodes[current].c]
-		if block.kind != .Stmt_Block do return {}, false
-		statement := tree.nodes[block.a]
-		if statement.kind != .Stmt_Return || statement.next != 0 || statement.a == 0 do return {}, false
-		start := state.count
-		if !import_expression(&state, declarations[index].parameter, statement.a, 1) do return {}, false
-		declarations[index].body = expressions[start:state.count]
-		current = tree.nodes[current].next
+	for unit, index in order.units {
+		tree      := &trees[index]
+		state.tree = tree
+		state.unit = index
+		state.imported = imported[:len(unit.imports)]
+
+		for path, position in unit.imports {
+			state.imported[position] = unit_by_path(result, path)
+		}
+
+		slot := unit.first
+
+		for current := tree.nodes[tree.root].a; current != 0; current = tree.nodes[current].next {
+			node := tree.nodes[current]
+			if node.kind != .Decl_Proc do continue
+			block := tree.nodes[node.c]
+			if block.kind != .Stmt_Block do return {}, false
+			statement := tree.nodes[block.a]
+			if statement.kind != .Stmt_Return || statement.next != 0 || statement.a == 0 do return {}, false
+			start := state.count
+			if !import_expression(&state, declarations[slot].parameter, statement.a, 1) do return {}, false
+			declarations[slot].body = expressions[start:state.count]
+			slot += 1
+		}
 	}
 
 	if !validate_bodies(&targets, allocator) do return {}, false
 	return result, true
+}
+
+import_source :: proc(source: string, allocator: Allocator) -> (document: Document, ok: bool) {
+	if len(source) > MAX_TEXT_BYTES do return {}, false
+	sources := Source_Unit.[{.source}]
+	return import_units(sources, 0, false, allocator)
+}
+
+// Imports the exact sibling closure of main.fm. Source order does not affect the document.
+import_project :: proc(sources: []Source_Unit, allocator: Allocator) -> (document: Document, ok: bool) {
+	if len(sources) == 0 || len(sources) > MAX_UNITS do return {}, false
+	root := source_slot(sources, "main.fm")
+	if root < 0 do return {}, false
+	// Limit lexer and parser allocations before discovering any declaration.
+	remaining := MAX_TEXT_BYTES
+
+	for source, slot in sources {
+		if !valid_unit_path(source.path) || source_slot(sources[:slot], source.path) >= 0 do return {}, false
+		if len(source.source) > remaining do return {}, false
+		remaining -= len(source.source)
+	}
+
+	return import_units(sources, root, true, allocator)
 }

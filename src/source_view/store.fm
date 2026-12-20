@@ -1,0 +1,104 @@
+#module source_view
+
+#import "../source_files"
+#import "../structured"
+#import "std:collections"
+#import "std:hash/blake3"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+
+@(private)
+MAX_STORE_ENTRIES :: 4096
+
+@(private)
+STORE_SCAN_BYTES :: 8 * 1024 * 1024
+
+@(private)
+register_checkpoint :: proc(job: ^Worker, revision: structured.Revision) -> ^Checkpoint {
+	existing, found := collections.map_get(&job.checkpoints, revision.address)
+	if found do return existing
+	allocator := job.session.history.allocator
+	job.checkpoints.allocator = allocator
+	number         := job.session.count + 1
+	entry, failure := memory.new_clone(Checkpoint {.revision, .number}, allocator)
+	if failure != .None do return nil
+	if collections.map_set(&job.checkpoints, revision.address, entry) != .None do return nil
+	job.session.count = number
+	return entry
+}
+
+@(private)
+attach_checkpoint :: proc(parent, child: ^Checkpoint) {
+	if parent == nil || child.parent != nil do return
+	child.parent  = parent
+	child.sibling = parent.first
+	parent.first  = child
+	if parent.preferred == nil do parent.preferred = child
+}
+
+// Keep only metadata in the index. Load and check a snapshot when it is selected.
+@(private)
+discover_checkpoints :: proc(job: ^Worker) -> bool {
+	scan, reserved := os.arena_reserve(STORE_SCAN_BYTES)
+	if !reserved do return false
+	defer os.arena_release(scan)
+	allocator    := memory.arena_allocator(&scan)
+	directory    := path.join(job.store, "revisions", allocator = allocator)
+	files, error := os.read_directory(directory, allocator)
+	if error != .None || len(files) > MAX_STORE_ENTRIES do return false
+	entries := collections.array_make(^Checkpoint, len(files), allocator)
+
+	for file in files {
+		if file.type != .Regular do continue
+		address, parsed := source_files.revision_address(file.name)
+		if !parsed do continue
+		hex := blake3.digest_hex(address)
+		if file.name != string(hex[:]) do continue
+		revision: structured.Revision
+		found: bool
+		{
+			memory.arena_scope(&scan)
+			revision, found = source_files.read_revision_metadata(job.store, address, allocator)
+		}
+		if !found do continue
+		entry := register_checkpoint(job, revision)
+		if entry == nil || collections.array_append(&entries, entry) != .None do return false
+	}
+
+	for index := entries.count - 1; index >= 0; index -= 1 {
+		entry     := entries.data[index]
+		parent, _ := collections.map_get(&job.checkpoints, entry.revision.parent)
+		attach_checkpoint(parent, entry)
+	}
+
+	return true
+}
+
+@(private)
+load_checkpoint :: proc(job: ^Worker, address: blake3.Digest, scratch: Allocator) -> (entry: ^Checkpoint, document: structured.Document) {
+	revision, _, found := source_files.read_revision(job.store, address, scratch, &document)
+	if !found do return nil, {}
+	return register_checkpoint(job, revision), document
+}
+
+@(private)
+store_checkpoint :: proc(job: ^Worker, document: structured.Document, bytes: []u8, scratch: Allocator) -> bool {
+	parent := job.session.current
+	address: blake3.Digest
+	if parent != nil do address = parent.revision.address
+	data := bytes
+	if data == nil {
+		encoded: bool
+		data, encoded = structured.encode(document, scratch)
+		if !encoded do return false
+	}
+	revision, stored := source_files.store_revision(job.store, data, address, scratch)
+	if !stored do return false
+	entry := register_checkpoint(job, revision)
+	if entry == nil do return false
+	attach_checkpoint(parent, entry)
+	if parent != nil do parent.preferred = entry
+	job.session.current = entry
+	return true
+}
