@@ -1,0 +1,266 @@
+#module commands
+
+#import "base:target"
+#import "std:collections"
+#import "std:hash/blake3"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:strings"
+#import "../source_files"
+#import "../structured"
+
+@(private = "file")
+SOURCE_RECEIPT :: ".formula-source"
+
+@(private = "file")
+Source_Write :: struct {
+	destination: string,
+	expected:    string,
+	contents:    string,
+	create:      bool,
+}
+
+@(private = "file")
+Source_Tree :: struct {
+	streams:   Streams,
+	allocator: Allocator,
+	work:      ^memory.Arena,
+	source_suffix, target_suffix: string,
+	importing, check: bool,
+	files:  int,
+	writes: collections.Array(Source_Write),
+}
+
+@(private = "file")
+source_tree_error :: proc(tree: ^Source_Tree, detail, subject: string) -> bool {
+	command_error(tree.streams, {problem = .Operation, .detail, .subject})
+	return false
+}
+
+// Check each component before normalization can hide a link followed by "..".
+@(private = "file")
+source_parents :: proc(name: string, allocator: Allocator) -> bool {
+	#if target.OS != .Windows {
+		if strings.contains(name, "\\") || (len(name) >= 2 && name[1] == ':') do return false
+	}
+	current := path.parent(name)
+
+	for {
+		info, error := os.lstat(current, allocator)
+		if error != .Not_Found && (error != .None || info.type != .Directory) do return false
+		parent := path.parent(current)
+		if parent == current do return true
+		current = parent
+	}
+}
+
+@(private = "file")
+source_contains :: proc(parent, child: string) -> bool {
+	if len(child) < len(parent) do return false
+	if len(child) > len(parent) && parent[len(parent) - 1] != '/' && child[len(parent)] != '/' do return false
+	#if target.OS == .Windows {
+		return strings.equal_fold(parent, child[:len(parent)])
+	} else {
+		return parent == child[:len(parent)]
+	}
+}
+
+@(private = "file")
+source_convert :: proc(data: []u8, importing: bool, allocator: Allocator) -> (string, bool) {
+	if importing {
+		document, imported := structured.import_source(string(data), allocator)
+		if !imported do return "", false
+		encoded, ok := structured.encode(document, allocator)
+		return string(encoded), ok
+	}
+	document, decoded := structured.decode(data, allocator)
+	if !decoded do return "", false
+	tree, ok := structured.materialize(document, allocator)
+	return tree.source, ok
+}
+
+@(private = "file")
+source_receipt :: proc(contents: string, allocator: Allocator) -> string {
+	digest := blake3.digest_hex(blake3.hash_string(contents))
+	return strings.concatenate({"formula source v1 blake3:", string(digest[:]), "\n"}, allocator) or_else ""
+}
+
+@(private = "file")
+source_existing :: proc(name: string, allocator: Allocator) -> (contents: string, missing, ok: bool) {
+	info, error := os.lstat(name, allocator)
+	if error == .Not_Found do return "", true, true
+	// Both representations fit the importer's text limit. Bound reads of unrelated files too.
+	if error != .None || info.type != .Regular || info.size > 8 * 1024 * 1024 do return "", false, false
+	data, read_error := os.read_entire_file(name, allocator)
+	return string(data), false, read_error == .None
+}
+
+@(private = "file")
+source_plan :: proc(tree: ^Source_Tree, input, output: string) -> bool {
+	allocator := tree.allocator
+	mark      := memory.arena_mark(tree.work)
+	defer memory.arena_reset(tree.work, mark)
+	work := memory.arena_allocator(tree.work)
+	data, absent, read_ok := source_existing(input, work)
+	if !read_ok || absent do return source_tree_error(tree, "cannot read source: ", input)
+	projection, converted := source_convert(transmute([]u8) data, tree.importing, work)
+	if !converted do return source_tree_error(tree, "invalid or unsupported source: ", input)
+	tree.files += 1
+
+	receipt := strings.concatenate({output, SOURCE_RECEIPT}, allocator) or_else ""
+	if receipt == "" do return source_tree_error(tree, "cannot allocate receipt path: ", output)
+	old, missing, readable := source_existing(output, allocator)
+	record, unowned, valid := source_existing(receipt, allocator)
+	if !readable do return source_tree_error(tree, "unsafe or unreadable output: ", output)
+	if !valid do return source_tree_error(tree, "unsafe or unreadable receipt: ", receipt)
+	if !missing {
+		if unowned || record == "" || record != source_receipt(old, allocator) {
+			return source_tree_error(tree, "refusing to overwrite an edited or unowned file: ", output)
+		}
+		if old == projection do return true
+	} else if !unowned && (record == "" || record != source_receipt(projection, allocator)) {
+		return source_tree_error(tree, "receipt has no output file: ", receipt)
+	}
+	if tree.check do return source_tree_error(tree, "missing or outdated output: ", output)
+	contents, clone_error := strings.clone(projection, allocator)
+	if clone_error != .None do return source_tree_error(tree, "cannot retain output: ", output)
+	next := source_receipt(contents, allocator)
+	if next == "" ||
+	collections.append(&tree.writes, Source_Write {destination = output, expected = old, .contents, create = missing}) != .None ||
+	(record != next && collections.append(&tree.writes, Source_Write {destination = receipt, expected = record, contents = next, create = unowned}) != .None) {
+		return source_tree_error(tree, "cannot allocate output plan: ", output)
+	}
+	return true
+}
+
+// The reverse walk reports stale receipts. Never infer ownership from a file extension alone.
+@(private = "file")
+source_walk :: proc(tree: ^Source_Tree, root, mirror: string, reverse: bool, depth: int) -> bool {
+	if depth > 128 do return source_tree_error(tree, "source tree is too deep: ", root)
+	allocator      := tree.allocator
+	entries, error := os.read_directory(root, allocator)
+	if error != .None do return source_tree_error(tree, "cannot read directory: ", root)
+
+	for entry in entries {
+		if entry.type == .Symlink || strings.contains(entry.name, "\\") {
+			return source_tree_error(tree, "unsafe source tree entry: ", entry.fullpath)
+		}
+		if entry.type == .Directory {
+			child := path.join(mirror, entry.name, allocator = allocator)
+			if child == "" do return source_tree_error(tree, "cannot allocate path: ", entry.fullpath)
+			if !reverse {
+				info, status := os.lstat(child, allocator)
+				if status != .Not_Found && (status != .None || info.type != .Directory) {
+					return source_tree_error(tree, "unsafe output directory: ", child)
+				}
+			}
+			if !source_walk(tree, entry.fullpath, child, reverse, depth + 1) do return false
+			continue
+		}
+
+		name := entry.name
+		if reverse {
+			if !strings.has_suffix(name, SOURCE_RECEIPT) do continue
+			name = name[:len(name) - len(SOURCE_RECEIPT)]
+		}
+		suffix := tree.target_suffix if reverse else tree.source_suffix
+		if !strings.has_suffix(name, suffix) do continue
+		if entry.type != .Regular do return source_tree_error(tree, "expected a regular file: ", entry.fullpath)
+		replacement := tree.source_suffix if reverse else tree.target_suffix
+		base        := strings.concatenate({name[:len(name) - len(suffix)], replacement}, allocator) or_else ""
+		child       := path.join(mirror, base, allocator = allocator)
+		if base == "" || child == "" do return source_tree_error(tree, "cannot allocate path: ", entry.fullpath)
+		if reverse {
+			info, status := os.lstat(child, allocator)
+			if status != .None || info.type != .Regular {
+				return source_tree_error(tree, "output receipt has no source: ", entry.fullpath)
+			}
+		} else {
+			// A sibling directory can require this same output path as a parent.
+			sibling := path.join(root, base, allocator = allocator)
+			sidecar := strings.concatenate({sibling, SOURCE_RECEIPT}, allocator) or_else ""
+
+			for candidate in string.[sibling, sidecar] {
+				info, status := os.lstat(candidate, allocator)
+				if status != .Not_Found && (status != .None || info.type != .Regular) {
+					return source_tree_error(tree, "output conflicts with a directory or link: ", child)
+				}
+			}
+
+			if !source_plan(tree, entry.fullpath, child) do return false
+		}
+	}
+
+	return true
+}
+
+// Replace an owned file by rename so a hard link never changes another file's bytes.
+@(private = "file")
+source_publish :: proc(write: Source_Write, tree: ^Source_Tree) -> bool {
+	allocator := tree.allocator
+	if !source_parents(write.destination, allocator) do return false
+	parent := path.parent(write.destination)
+	if os.make_directory_all(parent) != .None do return false
+	temporary, error := os.make_directory_temp(parent, ".formula-source-*", allocator)
+	if error != .None do return false
+	defer _ = os.remove_all(temporary)
+	file := path.join(temporary, "new", allocator = allocator)
+	if !source_files.write_new(file, transmute([]u8) write.contents) do return false
+	if write.create {
+		return init_publish(tree.work, file, write.destination) == .None
+	}
+	current, missing, ok := source_existing(write.destination, allocator)
+	if !ok || missing || current != write.expected do return false
+	return os.rename(file, write.destination) == .None
+}
+
+source_tree :: proc(input, output: string, importing, check: bool, streams: Streams, allocator: Allocator) -> bool {
+	work, reserved := command_arena_reserve()
+	if !reserved {
+		_ = arena_failed(streams)
+		return false
+	}
+	defer command_arena_release(&work)
+	tree := Source_Tree {
+		work = &work,
+		.streams, .allocator, .importing, .check,
+		source_suffix = ".fm" if importing else ".fms",
+		target_suffix = ".fms" if importing else ".fm",
+		writes        = collections.array_make(Source_Write, 8, allocator),
+	}
+	root, input_error         := os.absolute_path(input, allocator)
+	target_path, output_error := os.absolute_path(output, allocator)
+	if input_error != .None || !source_parents(input, allocator) || !source_parents(root, allocator) {
+		return source_tree_error(&tree, "unsafe input path: ", input)
+	}
+	if output_error != .None || !source_parents(output, allocator) || !source_parents(target_path, allocator) {
+		return source_tree_error(&tree, "unsafe output path: ", output)
+	}
+	info, error := os.lstat(root, allocator)
+	if error != .None do return source_tree_error(&tree, "cannot inspect source: ", input)
+	if info.type == .Directory {
+		if source_contains(root, target_path) || source_contains(target_path, root) {
+			return source_tree_error(&tree, "source and output directories overlap: ", output)
+		}
+		destination, status := os.lstat(target_path, allocator)
+		if status != .Not_Found && (status != .None || destination.type != .Directory) {
+			return source_tree_error(&tree, "unsafe output directory: ", output)
+		}
+		if !source_walk(&tree, root, target_path, false, 0) do return false
+		if status == .None && !source_walk(&tree, target_path, root, true, 0) do return false
+		if tree.files == 0 do return source_tree_error(&tree, "no source files in directory: ", input)
+	} else {
+		if info.type != .Regular || !strings.has_suffix(root, tree.source_suffix) {
+			return source_tree_error(&tree, "invalid source file: ", input)
+		}
+		if !strings.has_suffix(target_path, tree.target_suffix) do return source_tree_error(&tree, "invalid output extension: ", output)
+		if !source_plan(&tree, root, target_path) do return false
+	}
+
+	for write in collections.to_slice(&tree.writes) {
+		if !source_publish(write, &tree) do return source_tree_error(&tree, "cannot publish source output: ", write.destination)
+	}
+
+	return true
+}

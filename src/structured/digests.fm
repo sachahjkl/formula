@@ -1,0 +1,164 @@
+#module structured
+
+#import "std:bytes"
+#import "std:hash/blake3"
+#import "std:memory"
+#import "std:sort"
+
+// Normalize every occurrence before encoding. One-based declaration slots
+// make forward calls and recursive calls independent of editor identities.
+@(private)
+canonical_document :: proc(document: Document, allocator: Allocator) -> (canonical: Document, ok: bool) {
+	targets: Declaration_Index
+	defer destroy_index(&targets, allocator)
+	if !index_declarations(&targets, document, allocator) || !validate_bodies(&targets, allocator) do return {}, false
+
+	canonical, ok = copy_document(document, allocator)
+	if !ok do return {}, false
+	occurrence := u64(len(document.declarations))
+
+	for declaration, index in canonical.declarations {
+		canonical.declarations[index].id = u64(index + 1)
+
+		for expression, position in declaration.body {
+			occurrence += 1
+			declaration.body[position].id = occurrence
+			if expression.kind != .Call do continue
+			slot := slot_by_id(&targets, expression.value)
+			if slot < 0 do return {}, false
+			declaration.body[position].value = u64(slot + 1)
+		}
+	}
+
+	return canonical, true
+}
+
+content_digest :: proc(document: Document, allocator: Allocator) -> (digest: blake3.Digest, ok: bool) {
+	canonical, copied := canonical_document(document, allocator)
+	if !copied do return {}, false
+	data, encoded := encode_validated(canonical, allocator)
+	if !encoded do return {}, false
+	return blake3.derive_key("formula structured content v1", data), true
+}
+
+@(private)
+Visit :: struct {
+	order:  int,
+	low:    int,
+	next:   int,
+	parent: int,
+	active: bool,
+	slot:   u64,
+}
+
+@(private)
+hash_number :: proc(hasher: ^blake3.Hasher, value: u64) {
+	buffer: [8]u8
+	bytes.unchecked_put_u64_le(buffer, value)
+	blake3.update(hasher, buffer)
+}
+
+// All active targets of a completed component belong to that component.
+// Every other target already has a digest of its group and member slot.
+@(private)
+hash_component :: proc(members: []u64, declarations: []Declaration, visits: []Visit, digests: []blake3.Digest) {
+	if len(members) > 1 do sort.american_flag_sort_u64(members)
+
+	for member, slot in members do visits[member].slot = u64(slot)
+
+	group := blake3.init_derive_key("formula structured group v1")
+	hash_number(&group, u64(len(members)))
+
+	for member in members {
+		declaration := declarations[member]
+		hash_number(&group, u64(declaration.parameter != ""))
+		hash_number(&group, u64(len(declaration.body)))
+
+		for expression in declaration.body {
+			hash_number(&group, u64(expression.kind))
+			if expression.kind != .Call {
+				// A parameter reference always selects lexical slot zero.
+				hash_number(&group, expression.value)
+				continue
+			}
+			target := int(expression.value) - 1
+			hash_number(&group, u64(visits[target].active))
+			if visits[target].active {
+				hash_number(&group, visits[target].slot)
+			} else {
+				blake3.update(&group, digests[target])
+			}
+		}
+	}
+
+	digest := blake3.final(&group)
+
+	for member in members {
+		hasher := blake3.init_derive_key("formula structured member v1")
+		blake3.update(&hasher, digest)
+		hash_number(&hasher, visits[member].slot)
+		digests[member]       = blake3.final(&hasher)
+		visits[member].active = false
+	}
+}
+
+// Compare bodies in declaration order. The subset has only positional calls.
+// Source names remain in content_digest. Use an arena for scratch and results.
+resolved_digests :: proc(document: Document, allocator: Allocator) -> (digests: []blake3.Digest, ok: bool) {
+	canonical, copied := canonical_document(document, allocator)
+	if !copied do return nil, false
+	declarations         := canonical.declarations
+	result, result_error := memory.make_slice(blake3.Digest, len(declarations), allocator)
+	if result_error != .None do return nil, false
+	visits, visit_error := memory.make_slice(Visit, len(declarations), allocator)
+	if visit_error != .None do return nil, false
+
+	// Iterative Tarjan traversal. Parent links retain unfinished walks.
+	// The active stack retains members until their component root finishes.
+	active: [MAX_DECLARATIONS]u64
+	count, order := 0, 0
+
+	for _, root in declarations {
+		if visits[root].order != 0 do continue
+		visits[root].parent = -1
+		current := root
+
+		for current >= 0 {
+			visit := &visits[current]
+			if visit.order == 0 {
+				order        += 1
+				visit.order   = order
+				visit.low     = order
+				visit.active  = true
+				active[count] = u64(current)
+				count        += 1
+			}
+			body := declarations[current].body
+			if visit.next < len(body) {
+				expression := body[visit.next]
+				visit.next += 1
+				if expression.kind != .Call do continue
+				target := int(expression.value) - 1
+				if visits[target].order == 0 {
+					visits[target].parent = current
+					current = target
+				} else if visits[target].active {
+					visit.low = min(visit.low, visits[target].order)
+				}
+				continue
+			}
+			if visit.low == visit.order {
+				end   := count
+				count -= 1
+
+				for active[count] != u64(current) do count -= 1
+
+				hash_component(active[count:end], declarations, visits, result)
+			}
+			current = visit.parent
+			if current >= 0 do visits[current].low = min(visits[current].low, visit.low)
+		}
+	}
+
+	return result, true
+}

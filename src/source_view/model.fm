@@ -1,0 +1,185 @@
+#module source_view
+
+#import "../structured"
+#import "std:collections"
+#import "std:format"
+#import "std:memory"
+#import "std:text/utf8"
+
+Row_Kind :: enum { Other, Name, Integer, Operator }
+
+Row :: struct {
+	kind:        Row_Kind,
+	initial:     string,
+	label, text: string,
+	declaration: int,
+	occurrence, value: u64,
+	caller: int,
+}
+
+Projection :: struct {
+	rows:        []Row,
+	headings:    [structured.MAX_DECLARATIONS]int,
+	selected:    int,
+	module_name: string,
+}
+
+@(private)
+Caller :: struct {
+	index: int,
+	next:  ^Caller,
+}
+
+// The projection borrows the arena until the interface releases this revision.
+@(private)
+project :: proc(document: structured.Document, analysis: Analysis, folded: []bool, selected: int, occurrence: u64, allocator: Allocator) -> (view: Projection, ok: bool) {
+	lines := analysis.lines
+	if len(lines) == 0 {
+		// A compiler allocation or load failure must not hide a valid draft.
+		tree, built := structured.materialize(document, allocator)
+		if !built do return {}, false
+		lines = procedure_lines(tree, len(document.declarations), allocator)
+		if len(lines) == 0 do return {}, false
+	}
+	view.module_name = document.module_name
+	callers: [structured.MAX_DECLARATIONS]^Caller
+	slots: collections.Map(u64, int)
+	slots.allocator = allocator
+
+	for declaration, index in document.declarations {
+		if collections.map_set(&slots, declaration.id, index) != .None do return {}, false
+	}
+
+	for index := len(document.declarations) - 1; index >= 0; index -= 1 {
+		for expression in document.declarations[index].body {
+			if expression.kind != .Call do continue
+			target, found := collections.map_get(&slots, expression.value)
+			if !found do return {}, false
+			if callers[target] != nil && callers[target].index == index do continue
+			link, failure := memory.new_clone(Caller {.index, next = callers[target]}, allocator)
+			if failure != .None do return {}, false
+			callers[target] = link
+		}
+	}
+
+	rows := collections.array_make(Row, len(document.declarations), allocator)
+
+	for declaration, index in document.declarations {
+		view.headings[index] = rows.count
+		if index == selected do view.selected = rows.count
+		line := lines[index]
+		if folded[index] do line = declaration.name
+		first := true
+
+		for len(line) > 0 {
+			stop := min(len(line), 76)
+
+			for stop < len(line) && !utf8.rune_start(line[stop]) do stop -= 1
+
+			row := Row {text = line[:stop], declaration = index}
+			if first {
+				row.label      = "+  Procedure" if folded[index] else "-  Procedure"
+				row.kind       = .Name
+				row.initial    = declaration.name
+				row.occurrence = declaration.id
+			}
+			if collections.array_append(&rows, row) != .None do return {}, false
+			first = false
+			line  = line[stop:]
+		}
+
+		if folded[index] do continue
+		// Postfix leaves retain source order, including repeated identical integers.
+		ordinal := 0
+
+		for expression in declaration.body {
+			row := Row {declaration = index, occurrence = expression.id, kind = .Operator, label = "Operator"}
+			switch expression.kind {
+			case .Integer:
+				ordinal    += 1
+				row.kind    = .Integer
+				row.label   = format.to_string("Integer {}", ordinal, allocator = allocator)
+				row.initial = format.to_string("{}", expression.value, allocator = allocator)
+				row.value   = expression.value
+			case .Add: row.initial = "+"
+			case .Subtract: row.initial = "-"
+			case .Multiply: row.initial = "*"
+			case .Call, .Parameter: continue
+			}
+			if occurrence == expression.id do view.selected = rows.count
+			row.text = format.to_string("{}     (occurrence {})", row.initial, expression.id, allocator = allocator)
+			if collections.array_append(&rows, row) != .None do return {}, false
+		}
+
+		for link := callers[index]; link != nil; link = link.next {
+			row := Row {label = "Called by", text = document.declarations[link.index].name, declaration = index, caller = link.index + 1}
+			if collections.array_append(&rows, row) != .None do return {}, false
+		}
+	}
+
+	view.rows = rows.data[:rows.count]
+	return view, true
+}
+
+Checkpoint :: struct {
+	analysis: Analysis,
+	revision: structured.Revision,
+	parent, first, sibling, preferred: ^Checkpoint,
+	number: int,
+}
+
+Session :: struct {
+	history: structured.History,
+	current: ^Checkpoint,
+	count:   int,
+	folded:  [structured.MAX_DECLARATIONS]bool,
+}
+
+// A preferred child controls Redo. An edit after Undo adds a sibling.
+record :: proc(session: ^Session, path: string, document: structured.Document, scratch: Allocator) -> bool {
+	parent := session.current
+	base: structured.Revision
+	if parent != nil do base = parent.revision
+	revision := structured.record(&session.history, base.address, document, scratch) or_return
+	if parent != nil {
+		for child := parent.first; child != nil; child = child.sibling {
+			if child.revision.address != revision.address do continue
+			parent.preferred = child
+			session.current  = child
+			return true
+		}
+	}
+	entry, failure := memory.new_clone(Checkpoint {.revision, .parent, number = session.count + 1}, session.history.allocator)
+	if failure != .None do return false
+	entry.analysis = check_revision(path, document, session.history.allocator)
+	if parent != nil {
+		entry.sibling    = parent.first
+		parent.first     = entry
+		parent.preferred = entry
+	}
+	session.count  += 1
+	session.current = entry
+	return true
+}
+
+Action :: enum u32 { Idle, Load, Fold, Replace, Rename, Operator, Undo, Redo, Branch, Save }
+
+navigate :: proc(session: ^Session, action: Action) -> bool {
+	current := session.current
+	if current == nil do return false
+	if action == .Undo && current.parent != nil {
+		current.parent.preferred = current
+		session.current = current.parent
+		return true
+	}
+	if action == .Redo && current.preferred != nil {
+		session.current = current.preferred
+		return true
+	}
+	if action == .Branch && current.preferred != nil {
+		next := current.preferred.sibling
+		current.preferred = next if next != nil else current.first
+		return true
+	}
+	return false
+}

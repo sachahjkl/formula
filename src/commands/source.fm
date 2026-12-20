@@ -1,0 +1,272 @@
+#module commands
+
+#import "std:command_line"
+#import "std:encoding/base"
+#import "std:encoding/json"
+#import "std:hash/blake3"
+#import "std:memory"
+#import "std:strings"
+#import "std:text/strconv"
+#import "../source_files"
+#import "../structured"
+
+Source_Options :: struct {
+	@(command_line.Argument {value_name = "action", help = "import, export, show, callers, dependencies, edit, open, record or checkout"})
+	action: string,
+	@(command_line.Argument {value_name = "input", help = "A .fms snapshot, a .fm file for import, or a tree for conversion"})
+	input: string,
+	@(command_line.Flag {short = 'o', value_name = "path", help = "Conversion target, new .fms snapshot or store for record"})
+	out: string,
+	@(command_line.Flag {help = "Check a conversion target without writing files"})
+	check: bool,
+	@(command_line.Flag {value_name = "id", help = "Declaration or occurrence ID from show"})
+	id: string,
+	@(command_line.Flag {value_name = "value", help = "New name, decimal integer or operator (+, - or *)"})
+	set: string,
+	@(command_line.Flag {value_name = "snapshot", help = "Expected snapshot digest from show, required for edit"})
+	base: string,
+	@(command_line.Flag {value_name = "address", help = "Revision to check out, or optional parent for record"})
+	revision: string,
+}
+
+Source_Result :: struct {
+	exit_code: int,
+}
+
+@(private = "file")
+source_failure :: proc(streams: Streams, subject, detail: string, code := 1) -> Source_Result {
+	command_error(streams, {problem = .Operation, .detail, .subject})
+	return {exit_code = code}
+}
+
+@(private = "file")
+source_change :: proc(id: u64, value: string) -> structured.Edit {
+	switch value {
+	case "+": return {.id, kind = .Add}
+	case "-": return {.id, kind = .Subtract}
+	case "*": return {.id, kind = .Multiply}
+	case:
+		number, decimal := strconv.parse_u64(value, 10)
+		if decimal do return { .id, kind = .Integer, value = number }
+		return {.id, kind = .Rename, name = value}
+	}
+}
+
+// A standalone driver keeps window dependencies out of the command-line compiler.
+@(private = "file")
+SOURCE_VIEW_DRIVER :: `#module source_editor
+#import "std:os"
+#import "formula:source_view"
+main :: proc() -> int {
+	if len(os.args) != 3 do return 2
+	push_context (allocator = os.heap_allocator(), temp_allocator = os.temp_allocator()) {
+		return source_view.run(os.args[1], os.args[2])
+	}
+}
+`
+
+source_command :: proc(options: Source_Options, streams: Streams) -> Source_Result {
+	arena, reserved := command_arena_reserve()
+	if !reserved do return { exit_code = arena_failed(streams) }
+	defer command_arena_release(&arena)
+	allocator := memory.arena_allocator(&arena)
+	action    := options.action
+	if action == "record" || action == "checkout" do return source_revision(options, streams, allocator)
+	converting := action == "import" || action == "export"
+	editing    := action == "edit"
+	related    := action == "callers" || action == "dependencies"
+	opening    := action == "open"
+	if !converting && !editing && !related && !opening && action != "show" {
+		return source_failure(streams, action, "unknown source action: ", 2)
+	}
+	if options.input == "" || options.revision != "" || (options.check && !converting) ||
+	(options.out != "") != (converting || editing || opening) ||
+	(options.set != "") != editing || (options.base != "") != editing ||
+	(options.id != "") != (editing || related) {
+		return source_failure(streams, action, "invalid options; see formula source --help for ", 2)
+	}
+	if converting {
+		if !source_tree(options.input, options.out, action == "import", options.check, streams, allocator) do return { exit_code = 1 }
+		return {}
+	}
+	if !strings.has_suffix(options.input, ".fms") do return source_failure(streams, options.input, "expected a .fms snapshot: ", 2)
+	if editing || opening {
+		if options.input == options.out || !strings.has_suffix(options.out, ".fms") {
+			return source_failure(streams, options.out, "expected a new .fms path: ", 2)
+		}
+	}
+	if opening {
+		key    := blake3.digest_hex(blake3.hash_string(SOURCE_VIEW_DRIVER))
+		status := native_driver_run(&arena, {options.input, options.out}, streams, transmute([]u8) SOURCE_VIEW_DRIVER, string(key[:]), true)
+		if status != 0 do return source_failure(streams, options.input, "cannot complete the editor session for ")
+		return {}
+	}
+	id, parsed := strconv.parse_u64(options.id, 10)
+	if (editing || related) && (!parsed || id == 0) do return source_failure(streams, options.id, "invalid source ID: ", 2)
+	data := source_files.read_snapshot(options.input, allocator)
+	if data == nil do return source_failure(streams, options.input, "cannot read snapshot: ")
+	document, decoded := structured.decode(data, allocator)
+	if !decoded do return source_failure(streams, options.input, "invalid structured source: ")
+	snapshot := blake3.digest_hex(structured.snapshot_digest(data))
+	if editing {
+		if options.base != string(snapshot[:]) do return source_failure(streams, options.input, "snapshot changed; run formula source show again: ")
+		candidate, edited := structured.edit(document, source_change(id, options.set), allocator)
+		if !edited do return source_failure(streams, options.id, "invalid change for source ID: ")
+		encoded, ok := structured.encode(candidate, allocator)
+		if !ok || !source_files.write_new(options.out, encoded) do return source_failure(streams, options.out, "cannot create new snapshot: ")
+		return {}
+	}
+	selection: []u64
+	if related {
+		ids, found := structured.related(document, id, .Callers if action == "callers" else .Dependencies, allocator)
+		if !found do return source_failure(streams, options.id, "unknown declaration ID: ")
+		selection = ids
+	}
+	content, hashed := structured.content_digest(document, allocator)
+	if !hashed do return { exit_code = arena_failed(streams) }
+	digests, resolved := structured.resolved_digests(document, allocator)
+	if !resolved do return { exit_code = arena_failed(streams) }
+	content_hex := blake3.digest_hex(content)
+	if !source_report(streams, document, string(snapshot[:]), string(content_hex[:]), digests, related, selection, allocator) {
+		return {exit_code = arena_failed(streams)}
+	}
+	return {}
+}
+
+@(private = "file")
+source_revision :: proc(options: Source_Options, streams: Streams, allocator: Allocator) -> Source_Result {
+	checkout := options.action == "checkout"
+	file     := options.out if checkout else options.input
+	if options.input == "" || options.out == "" || !strings.has_suffix(file, ".fms") ||
+	options.check || options.id != "" || options.base != "" || options.set != "" || (checkout && options.revision == "") {
+		return source_failure(streams, options.action, "invalid options; see formula source --help for ", 2)
+	}
+	address: blake3.Digest
+	if options.revision != "" {
+		bytes, error := base.hex_decode_into(address, options.revision)
+		zero: blake3.Digest
+		if error != .None || len(bytes) != len(address) || address == zero {
+			return source_failure(streams, options.revision, "invalid revision address: ", 2)
+		}
+	}
+	revision: structured.Revision
+	if checkout {
+		data: []u8
+		found: bool
+		revision, data, found = source_files.read_revision(options.input, address, allocator)
+		if !found do return source_failure(streams, options.revision, "missing or corrupt revision: ")
+		if !source_files.write_new(file, data) do return source_failure(streams, file, "cannot create new snapshot: ")
+	} else {
+		data := source_files.read_snapshot(file, allocator)
+		if data == nil do return source_failure(streams, file, "cannot read snapshot: ")
+		stored: bool
+		revision, stored = source_files.store_revision(options.out, data, address, allocator)
+		if !stored do return source_failure(streams, options.out, "cannot store revision; check the parent and store: ")
+	}
+	digest := blake3.digest_hex(revision.address)
+	if streams.format == .Text {
+		artifact(streams, string(digest[:]))
+		artifact(streams, "\n")
+	} else {
+		parent   := blake3.digest_hex(revision.parent)
+		snapshot := blake3.digest_hex(revision.snapshot)
+		output   := strings.builder_make(256, allocator)
+		writer   := json.writer_make_builder(&output)
+		_         = json.write_object_begin(&writer)
+		inspection_json_text(&writer, "revision", string(digest[:]))
+		inspection_json_text(&writer, "parent", string(parent[:]))
+		inspection_json_text(&writer, "snapshot", string(snapshot[:]))
+		if json.write_object_end(&writer) != .None || strings.builder_write_byte(&output, '\n') != .None do return { exit_code = arena_failed(streams) }
+		artifact(streams, strings.to_string(&output))
+	}
+	return {}
+}
+
+@(private = "file")
+source_kind :: proc(kind: structured.Kind) -> string {
+	switch kind {
+	case .Integer: return "integer"
+	case .Parameter: return "parameter"
+	case .Add: return "+"
+	case .Subtract: return "-"
+	case .Multiply: return "*"
+	case .Call: return "call"
+	}
+}
+
+@(private = "file")
+source_report :: proc(streams: Streams, document: structured.Document, snapshot, content: string, digests: []blake3.Digest, filtered: bool, selection: []u64, allocator: Allocator) -> bool {
+	builder := strings.builder_make(0, allocator)
+	writer  := json.writer_make_builder(&builder)
+	machine := streams.format == .Json
+	if machine {
+		_ = json.write_object_begin(&writer)
+		inspection_json_text(&writer, "module", document.module_name)
+		inspection_json_text(&writer, "snapshot", snapshot)
+		inspection_json_text(&writer, "content", content)
+		_ = json.write_key(&writer, "declarations")
+		_ = json.write_array_begin(&writer)
+	} else {
+		for part in ([7]string { "Module ", document.module_name, "\nSnapshot ", snapshot, "\nContent  ", content, "\n" }) {
+			if _, err := strings.builder_write_string(&builder, part); err != .None do return false
+		}
+	}
+	next := 0
+
+	for declaration, index in document.declarations {
+		if filtered {
+			if next >= len(selection) do break
+			if declaration.id != selection[next] do continue
+			next += 1
+		}
+		digest := blake3.digest_hex(digests[index])
+		buffer: [32]u8
+		identifier, _ := strconv.format_u64(buffer, declaration.id)
+		if machine {
+			_ = json.write_object_begin(&writer)
+			inspection_json_text(&writer, "id", identifier)
+			inspection_json_text(&writer, "name", declaration.name)
+			inspection_json_text(&writer, "parameter", declaration.parameter)
+			inspection_json_text(&writer, "resolved", string(digest[:]))
+			_ = json.write_key(&writer, "body")
+			_ = json.write_array_begin(&writer)
+		} else {
+			for part in ([9]string { "\n", identifier, "  ", declaration.name, "(", declaration.parameter, ")  ", string(digest[:]), "\n" }) {
+				if _, err := strings.builder_write_string(&builder, part); err != .None do return false
+			}
+		}
+
+		for expression in declaration.body {
+			occurrence, _ := strconv.format_u64(buffer, expression.id)
+			kind := source_kind(expression.kind)
+			value_buffer: [32]u8
+			value := ""
+			if expression.kind == .Call || expression.kind == .Integer {
+				value, _ = strconv.format_u64(value_buffer, expression.value)
+			}
+			if machine {
+				_ = json.write_object_begin(&writer)
+				inspection_json_text(&writer, "id", occurrence)
+				inspection_json_text(&writer, "kind", kind)
+				if value != "" do inspection_json_text(&writer, "target" if expression.kind == .Call else "value", value)
+				_ = json.write_object_end(&writer)
+			} else {
+				for part in ([7]string { "    ", occurrence, "  ", kind, " " if value != "" else "", value, "\n" }) {
+					if _, err := strings.builder_write_string(&builder, part); err != .None do return false
+				}
+			}
+		}
+
+		if machine {
+			_ = json.write_array_end(&writer)
+			_ = json.write_object_end(&writer)
+		}
+	}
+
+	if machine {
+		_ = json.write_array_end(&writer)
+		if json.write_object_end(&writer) != .None || strings.builder_write_byte(&builder, '\n') != .None do return false
+	}
+	artifact(streams, strings.to_string(&builder))
+	return true
+}

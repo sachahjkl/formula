@@ -76,6 +76,9 @@ The first line of output is `0: 9`.
 For an existing codebase, preview edits with `formula migrate src`.
 Read the [upgrade guide](https://formula.modus.systems/guide/#upgrade) before you apply them.
 
+The experimental [structured source commands](docs/structured-source.md) edit and compile integer procedures directly from a snapshot.
+They can also export a tree of `.fm` files and check it without writing.
+
 ## Start a project
 
 For a minimal program, run `formula init hello`, then `formula run hello/src`. Both commands work offline.

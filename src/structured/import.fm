@@ -1,0 +1,172 @@
+#module structured
+
+#import "std:lang/lexer"
+#import "std:lang/parser"
+#import "std:memory"
+#import "std:strings"
+#import "std:text/strconv"
+
+// The parser discards comments and some directives. Check gaps through EOF and
+// exclude tokens with no representation before building the syntax tree.
+@(private)
+import_tokens :: proc(source: string, tokens: []lexer.Token) -> bool {
+	end     := 0
+	nesting := 0
+
+	for token, index in tokens {
+		for byte in transmute([]u8) source[end:int(token.start)] {
+			if byte != ' ' && byte != '\t' && byte != '\r' && byte != '\n' do return false
+		}
+
+		end = int(token.start + token.length)
+		switch token.kind {
+		case .Directive:
+			if index != 0 || lexer.token_text(source, token) != "#module" do return false
+		case .Left_Paren:
+			nesting += 1
+			// A call such as size_of((x)) uses two pairs at one tree level.
+			if nesting > 2 * MAX_DEPTH do return false
+		case .Right_Paren:
+			nesting -= 1
+			if nesting < 0 do return false
+		case .Identifier:
+			if token.length > MAX_NAME do return false
+		case .Keyword_Proc, .Keyword_Return, .Left_Brace, .Right_Brace, .Colon, .Colon_Colon,
+			.Comma, .Semicolon, .Arrow, .Integer, .Plus, .Minus, .Star, .End_Of_File:
+		case:
+			return false
+		}
+	}
+
+	return end == len(source) && nesting == 0
+}
+
+@(private)
+import_integer_field :: proc(tree: ^parser.Ast, index: u32, flags: u64) -> bool {
+	field := tree.nodes[index]
+	if field.kind != .Field || field.next != 0 || field.flags != flags || field.b != 0 do return false
+	named := tree.nodes[field.a]
+	return named.kind == .Type_Named && named.a == 0 && lexer.token_text(tree.source, tree.tokens[named.token]) == "int"
+}
+
+@(private)
+Source_Import :: struct {
+	tree:        ^parser.Ast,
+	targets:     ^Declaration_Index,
+	expressions: []Expression,
+	count:       int,
+}
+
+@(private)
+import_expression :: proc(state: ^Source_Import, parameter: string, index: u32, depth: int) -> bool {
+	if depth > MAX_DEPTH do return false
+	tree := state.tree
+	node := tree.nodes[index]
+	if node.next != 0 || node.flags != 0 do return false
+	token := tree.tokens[node.token]
+	expression: Expression
+	switch node.kind {
+	case .Expr_Int:
+		value, ok := strconv.parse_u64(lexer.token_text(tree.source, token), 10)
+		if !ok || value > 9223372036854775807 do return false
+		expression.kind  = .Integer
+		expression.value = value
+	case .Expr_Ident:
+		if lexer.token_text(tree.source, token) != parameter do return false
+		expression.kind = .Parameter
+	case .Expr_Call:
+		callee := tree.nodes[node.a]
+		if callee.kind != .Expr_Ident do return false
+		name := lexer.token_text(tree.source, tree.tokens[callee.token])
+		if name == parameter do return false
+		target := declaration_by_name(state.targets, name)
+		if target == nil || (target.parameter == "") != (node.b == 0) do return false
+		expression.kind  = .Call
+		expression.value = target.id
+		if node.b != 0 && !import_expression(state, parameter, node.b, depth + 1) do return false
+	case .Expr_Binary:
+		switch token.kind {
+		case .Plus: expression.kind = .Add
+		case .Minus: expression.kind = .Subtract
+		case .Star: expression.kind = .Multiply
+		case: return false
+		}
+		if !import_expression(state, parameter, node.a, depth + 1) do return false
+		if !import_expression(state, parameter, node.b, depth + 1) do return false
+	case:
+		return false
+	}
+	if state.count >= len(state.expressions) do return false
+	expression.id = u64(len(state.targets.declarations) + state.count + 1)
+	state.expressions[state.count] = expression
+	state.count += 1
+	return true
+}
+
+import_source :: proc(source: string, allocator: Allocator) -> (document: Document, ok: bool) {
+	// Limit lexer and parser allocations even when no declaration survives.
+	if len(source) > 8 * 1024 * 1024 do return {}, false
+	tokens, scanned := lexer.tokenize(source, allocator)
+	if !scanned do return {}, false
+	defer memory.free_slice(tokens.tokens, allocator)
+	if tokens.count > 8 * MAX_EXPRESSIONS || !import_tokens(source, tokens.tokens) do return {}, false
+	tree, parsed := parser.parse_file(source, tokens, allocator)
+	defer memory.free_slice(tree.nodes, allocator)
+	if !parsed do return {}, false
+
+	first := tree.nodes[tree.root].a
+	count := 0
+
+	for current := first; current != 0; current = tree.nodes[current].next {
+		count += 1
+		if count > MAX_DECLARATIONS || tree.nodes[current].kind != .Decl_Proc do return {}, false
+	}
+
+	if count == 0 do return {}, false
+	module_name, module_error := strings.clone(tree.module_name, allocator)
+	if module_error != .None do return {}, false
+	declarations, declaration_error := memory.make_slice(Declaration, count, allocator)
+	if declaration_error != .None do return {}, false
+
+	current := first
+
+	for index in 0..<count {
+		node := tree.nodes[current]
+		if node.flags != 0 || node.attribute_metadata != 0 || node.d != 0 do return {}, false
+		if !import_integer_field(&tree, node.b, 0) do return {}, false
+		name, name_error := strings.clone(lexer.token_text(source, tree.tokens[node.token]), allocator)
+		if name_error != .None do return {}, false
+		declarations[index] = {id = u64(index + 1), .name}
+		if node.a != 0 {
+			if !import_integer_field(&tree, node.a, parser.NODE_FLAG_NAMED_RETURN) do return {}, false
+			parameter, parameter_error := strings.clone(lexer.token_text(source, tree.tokens[tree.nodes[node.a].token]), allocator)
+			if parameter_error != .None do return {}, false
+			declarations[index].parameter = parameter
+		}
+		current = node.next
+	}
+
+	result := Document {.module_name, .declarations}
+	targets: Declaration_Index
+	defer destroy_index(&targets, allocator)
+	if !index_declarations(&targets, result, allocator) do return {}, false
+
+	expressions, expression_error := memory.make_slice_non_zeroed(Expression, min(int(tree.node_count), MAX_EXPRESSIONS), allocator)
+	if expression_error != .None do return {}, false
+	state  := Source_Import {tree = &tree, targets = &targets, .expressions}
+	current = first
+
+	for index in 0..<count {
+		block := tree.nodes[tree.nodes[current].c]
+		if block.kind != .Stmt_Block do return {}, false
+		statement := tree.nodes[block.a]
+		if statement.kind != .Stmt_Return || statement.next != 0 || statement.a == 0 do return {}, false
+		start := state.count
+		if !import_expression(&state, declarations[index].parameter, statement.a, 1) do return {}, false
+		declarations[index].body = expressions[start:state.count]
+		current = tree.nodes[current].next
+	}
+
+	if !validate_bodies(&targets, allocator) do return {}, false
+	return result, true
+}

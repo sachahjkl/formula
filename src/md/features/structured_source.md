@@ -1,11 +1,12 @@
 # Structured source and content-addressed programs
 
-**Proposal.** Keep one Formula language with two source representations: `.fm` text and a persistent syntax graph.
+**Design under implementation.** Keep one Formula language with two source representations: `.fm` text and a persistent syntax graph.
 Give a person and an agent the same operations on the same checked revision.
 Let either one open a program at a declaration, change it in isolation and bring the result back to the project.
 
-This is an investigation under the [language freeze](../../../ROADMAP.md). No new syntax, command, storage format or compatibility promise follows from this design.
-The examples below describe proposed behavior. The first experiment can run entirely outside the release compiler.
+This is an experiment under the [language freeze](../../../ROADMAP.md). It adds no language syntax and makes no format compatibility promise.
+The [first executable slice](#first-executable-slice) describes the implementation. Other examples describe the longer-term design.
+See the [command guide](../../../docs/structured-source.md) for a runnable example.
 
 ## The case that decides the design
 
@@ -191,7 +192,7 @@ source objects -> validate -> materialize -> canonical source unit
 Keep the common boundary before semantic checking. A structured input must never supply trusted type IDs, symbol indexes, layout decisions or prechecked IR.
 
 [The loader](../../checker/loader.fm) already has `load_synthetic_file` for in-memory text and `commit_source_file` for a parsed file.
-Use a canonical text projection as the first differential oracle. Exercise the normal module discovery, tag selection and input accounting.
+Use a canonical text projection only as a differential oracle and for source consumers. Exercise normal module discovery, tag selection and input accounting.
 A synthetic file alone does not model all of these. Keep the text reader as a permanent independent reference.
 
 For direct ingestion, construct the same logical unit after validating the structured syntax. Materialize token spellings, spans and node ranges where a consumer needs them.
@@ -255,6 +256,11 @@ A separate optional identity map can accompany a round trip. Plain text alone ca
 For external edits, compare the export base, the new text and the current snapshot. Reconcile unambiguous changes and show competing matches.
 A project can keep Git as its publishing history. A native store can exchange missing immutable objects from selected roots.
 Preview the reachable private definitions and resources before exporting a slice. Sharing a root can disclose more than the displayed declaration.
+
+Treat the entire .fm tree as a build target. A pre-commit hook can invoke the same export command as a developer or CI.
+Keep relative paths and module boundaries. A check-only mode reports drift without writes. Protect unrelated paths and external edits.
+Do not silently stage files or read a moving branch during export. A hook for a partial commit must export the staged snapshot.
+Compilation from the structured source never depends on the presence or freshness of this target.
 
 ## Editing a program through views
 
@@ -387,7 +393,38 @@ A structural reader that bypasses a language check, changes source-visible behav
 - **Pinned dependencies.** Keep exact selections in snapshots. Investigate simultaneous versions only with a real consumer and an explicit account of nominal types, globals and foreign symbols.
 - **Canonicalization.** Begin with conservative equality. Require counterexamples and differential tests before excluding an observable field from an address used for reuse.
 - **Distribution.** Compare an optional identity map in Git with native object exchange. Require a plain source escape path in either case.
-- **Compiler boundary.** If direct decoding adds more validation cost or maintenance risk than it saves, retain the graph and compile its canonical projection.
-  The editor, history, agent transactions and semantic queries still work.
+- **Compiler boundary.** Structured inputs and edits must reach the checker directly. Never reparse an emitted source projection to compile them.
+  If a construct cannot yet be validated and materialized, reject it explicitly. Keep the text path independent.
+
+## First executable slice
+
+Start with one module and procedures over machine integers. Support a single return expression, zero or one parameter, calls and arithmetic.
+This covers the square example, repeated occurrences, renaming, independent revisions and recursive calls without accepting an unchecked dump of compiler memory.
+An ordered list of postfix expression trees has implicit child edges. Calls use stable declaration IDs. Every expression occurrence has its own ID.
+IDs are local to the document. Preserve them on edits and keep them out of generated symbols.
+Validate the entire document before following references. Build parser nodes and matching token metadata together.
+The spelling buffer serves existing source spans and diagnostics. No lexer or parser consumes that buffer on the structured path.
+
+Use the experimental `.fms` input for this subset. Refuse unrepresentable source during import, including trivia that cannot survive a round trip.
+Keep the original file untouched. Text import can parse once. Binary reads and subsequent structured edits cannot.
+Separate the digest of a stored snapshot, which includes editor IDs, from the digest of the program content.
+Keep alternative revisions as immutable snapshots. Expose the same edit operations to the headless client and the graphical editor.
+This slice does not stabilize the encoding, introduce new Formula semantics or qualify the complete language.
+
+The [codec](../../structured/codec.fm) accepts a bounded, versioned stream. It validates lexical names, declaration targets, occurrence IDs,
+operand counts, tree height and the final digest. The [materializer](../../structured/materialize.fm) constructs tokens and nodes directly.
+The [loader](../../checker/loader.fm) passes them to the normal checker. An in-memory caller uses `load_document`.
+Only the selected unit bypasses parsing. Other compiler inputs can still be text.
+The build cache and input capture assume that the source buffer equals the input file. Refuse explicit cache reuse and capture until they model both representations.
+
+The [resolved digests](../../structured/digests.fm) use declaration order inside recursive groups. They compare positional integer bodies in this subset.
+They never authorize machine-code reuse. The [revision store](../../source_files/revisions.fm) addresses entire snapshots and single-parent revisions.
+Publishing a child does not change a mutable branch head on disk. Two children can share the same parent.
+The graphical editor keeps its own session history and saves an explicit copy. A store address survives restart; unsaved editor branches do not.
+
+The [tree converter](../../commands/source_tree.fm) handles a directory as independent units with relative paths. It plans all files before writing.
+An adjacent receipt identifies the last generated bytes. It refuses to delete orphaned output or replace a file whose ownership is unclear.
+Publication is per file. A crash between publishing a file and its receipt needs explicit reconciliation.
+The converter does not read a Git index or freeze a directory against concurrent writers. Export an isolated snapshot for a partial commit.
 
 Before 1.0, identify which existing language observations require preservation. A working structured editor, a public binary format and a new version-control protocol are separate release decisions.

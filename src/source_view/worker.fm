@@ -1,0 +1,165 @@
+#module source_view
+
+#import "../structured"
+#import "std:format"
+#import "../source_files"
+#import "std:memory"
+#import "std:os"
+#import "std:sync"
+#import "std:temporal"
+#import "std:text/strconv"
+
+Request :: struct {
+	action:      Action,
+	declaration: int,
+	occurrence:  u64,
+	// The editor freezes this buffer until the worker returns the projection.
+	text: string,
+}
+
+Worker :: struct {
+	input, output: string,
+	signal:        sync.Futex,
+	closing:       Atomic(u32),
+	request:       Request,
+	session:       Session,
+	view: Projection,
+	status, revision, redo: string,
+	saved:  ^Checkpoint,
+	failed: bool,
+}
+
+@(private)
+update :: proc(job: ^Worker, scratch: Allocator) -> string {
+	session := &job.session
+	request := job.request
+	document: structured.Document
+	ok: bool
+	if request.action == .Load {
+		data := source_files.read_snapshot(job.input, scratch)
+		if data == nil do return "Cannot read the input file."
+		document, ok = structured.decode(data, scratch)
+		if !ok do return "Invalid structured source."
+	} else {
+		if session.current == nil do return "Open a document first."
+		if request.action == .Undo || request.action == .Redo || request.action == .Branch {
+			if !navigate(session, request.action) do return "Revision unavailable."
+		}
+		document, ok = structured.checkout(&session.history, session.current.revision.address, scratch)
+		if !ok do return "Cannot retrieve the revision."
+	}
+	if request.declaration >= len(document.declarations) do return "Select a procedure."
+	if request.action == .Save {
+		if job.saved != nil do return "This session already saved a copy."
+		data, encoded := structured.encode(document, scratch)
+		if !encoded || !source_files.write_new(job.output, data) do return "Cannot create the output. Check the path and use a new file name."
+		job.saved  = session.current
+		job.status = "Copy saved. This session is now read-only."
+		return ""
+	}
+	changed := request.action == .Load
+	if request.action == .Replace || request.action == .Rename || request.action == .Operator {
+		if job.saved != nil do return "Copy saved. This session is now read-only."
+		change := structured.Edit {id = request.occurrence}
+		reason := "Select a valid operator."
+		switch request.action {
+		case .Rename:
+			change.kind = .Rename
+			change.name = request.text
+			reason      = "Enter a unique procedure name that does not shadow a call."
+		case .Replace:
+			change.kind      = .Integer
+			change.value, ok = strconv.parse_u64(request.text, 10)
+			if !ok do return "Enter a decimal integer."
+			reason = "Enter an integer from 0 to 9223372036854775807."
+		case .Operator:
+			switch request.text {
+			case "+": change.kind = .Add
+			case "-": change.kind = .Subtract
+			case "*": change.kind = .Multiply
+			case: return reason
+			}
+		case: return "Unknown edit."
+		}
+		candidate, applied := structured.edit(document, change, scratch)
+		if !applied do return reason
+		previous := document.declarations[request.declaration]
+		updated  := candidate.declarations[request.declaration]
+		found    := previous.id == request.occurrence
+		changed   = previous.name != updated.name
+
+		for expression, position in previous.body {
+			if expression.id != request.occurrence do continue
+			found   = true
+			changed = expression.kind != updated.body[position].kind || expression.value != updated.body[position].value
+			break
+		}
+
+		if !found do return "Select an occurrence in this procedure."
+		document = candidate
+	}
+	if request.action == .Fold do session.folded[request.declaration] = !session.folded[request.declaration]
+	if changed && !record(session, job.input, document, scratch) do return "Cannot store the revision."
+	view, prepared := project(document, session.current.analysis, session.folded, request.declaration, request.occurrence, scratch)
+	if !prepared do return "Cannot display this revision."
+	job.view     = view
+	current     := session.current
+	job.revision = format.to_string("{}   /   Revision {}", view.module_name, current.number, allocator = scratch)
+	job.redo     = "Redo"
+	if current.preferred != nil do job.redo = format.to_string("Redo {}", current.preferred.number, allocator = scratch)
+	job.status = "Select a procedure, integer or operator to edit it."
+	if job.saved == current do job.status = "Copy saved. This session is now read-only."
+	else if job.saved != nil do job.status = format.to_string("Read-only. The output contains revision {}.", job.saved.number, allocator = scratch)
+	else if current.parent != nil do job.status = "Unsaved revision."
+	return ""
+}
+
+// The frame posts one request after its last read. A failed operation retains
+// the previous projection. Only the worker allocates or retires projections.
+process :: proc(job: ^Worker, scratch: Allocator) -> bool {
+	index := job.request.declaration
+	if index < 0 || index >= structured.MAX_DECLARATIONS {
+		job.failed = true
+		job.status = "Select a procedure."
+		return false
+	}
+	previous  := job.session.current
+	folded    := job.session.folded[job.request.declaration]
+	message   := update(job, scratch)
+	job.failed = message != ""
+	if job.failed {
+		job.session.current = previous
+		job.session.folded[job.request.declaration] = folded
+		job.status = message
+		return false
+	}
+	return job.request.action != .Save
+}
+
+@(private)
+work :: proc(data: rawptr) {
+	job     := (^Worker)(data)
+	storage := memory.growing_arena_make(os.heap_allocator())
+	defer memory.growing_arena_destroy(&storage)
+	job.session.history.allocator = memory.growing_arena_allocator(&storage)
+	buffers: [2]memory.Growing_Arena
+
+	for index in 0..<2 do buffers[index] = memory.growing_arena_make(os.heap_allocator())
+
+	defer {
+		for index in 0..<2 do memory.growing_arena_destroy(&buffers[index])
+	}
+	next := 0
+
+	for {
+		if job.signal.load(.Acquire) == 0 {
+			if job.closing.load(.Acquire) != 0 && job.signal.load(.Acquire) == 0 do return
+			// A bounded wait keeps the requesting frame free of wake syscalls.
+			_ = sync.futex_wait_with_timeout(&job.signal, 0, temporal.Duration(25_000_000))
+			continue
+		}
+		memory.growing_arena_clear(&buffers[next])
+		if process(job, memory.growing_arena_allocator(&buffers[next])) do next = 1 - next
+		job.signal.store(0, .Release)
+	}
+}
