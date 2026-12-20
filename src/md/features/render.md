@@ -17,6 +17,10 @@ Each successful Direct3D 12 device creation gives the driver one COM reference, 
 two renderers share the same adapter. Release that reference after the child objects on
 both initialization failure and normal shutdown. Otherwise each open retains the device.
 
+DXGI exposes adapter capabilities as masks. Formula bit sets name the bit positions,
+so the SDK mask 0x04 maps to position 2. Check each mask against the SDK separately:
+a round trip through the same declaration hides a shifted capability.
+
 One Bento source produces the Vulkan SPIR-V and Direct3D 12 DXIL entry points offline.
 Submit a single ordered draw with six vertices per quad, no vertex buffer, one packed
 storage buffer and premultiplied source-over blending. Keep resources until completion.
