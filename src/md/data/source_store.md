@@ -258,6 +258,9 @@ This tests representation only. The lexer determines which names a program can u
 The first consumer of `std:storage/objects` is the snapshot and revision store.
 The library publishes opaque bytes at a caller-selected path. It owns bounded regular-file reads and staging.
 An exclusive write fails on collision. An immutable put accepts an existing entry only after a byte-for-byte comparison.
+Compare an existing entry in bounded blocks before staging. Reuse the same comparison for export checks.
+Only a missing entry needs a write. If another writer wins publication, compare the winner before reporting success.
+An early existence check never authorizes replacement. Keep the final exclusive rename even after a miss.
 The caller supplies the allocator and owns the read result. The source adapter supplies names, size limits and digest checks.
 Keep the existing snapshot and revision bytes unchanged until the canonical codec passes the gates below.
 
@@ -285,6 +288,34 @@ Compaction replaces physical packs and indexes without changing addresses. Publi
 Retain branch heads, explicit pins, active readers, pending transactions and recoverable drafts.
 Do not prune before defining retention. An address alone cannot recover discarded content.
 Rebuild a missing index from verified object records. Refuse an inconsistent root. Never repair it with current host files.
+
+### Cost of recording an existing snapshot
+
+The compiler at `24f77e86` wrote the entire candidate before discovering that another file already held the same bytes.
+Use the [reader benchmark corpus](../features/source_architecture.md#first-extraction-measured-baseline) and an initially empty store.
+Record the graph once. Repeat the command with the same store and external pin:
+
+```sh
+taskset -c 3 "$compiler" --threads 1 source record "$graph" --syntax-digest "$pin" -o "$store"
+```
+
+Both release builds used the Nix shell and `--cache never`. Each run returned revision
+`b898d948281d9d6d3b2a3615ea9f701e9dfeaefc235cb8a46b5f2e705489342d`.
+
+| Repeat on Linux amd64 | Stage before comparison | Compare first |
+|---|---:|---:|
+| Bytes written to staged files | 90,456,547 | 0 |
+| File synchronization calls | 2 | 0 |
+| Exclusive rename attempts | 2 | 0 |
+| Median maximum RSS, KiB | 267,720 | 179,696 |
+| Median user instructions | 4,244,525,800 | 4,249,797,562 |
+
+Use `strace -f -e trace=write,fsync,renameat2` for the first three rows. Exclude the address printed on standard output.
+GNU time reported maximum RSS for three runs per compiler. Use five alternating pairs with `perf stat -e instructions:u`.
+The 8 KiB comparison buffer saves 88,024 KiB of peak memory here. The repeated command executes 0.12% more user instructions.
+The measurement covers identical snapshots only. Two distinct edits still store two complete snapshots.
+For example, the guide at `8aad90d4` stored 90,468,746, 90,468,767 and 90,468,866 bytes for the parent and two sibling renames.
+The three metadata files added 64 bytes each. Use this case to measure sharing between declarations.
 
 ## Divergence and qualification
 
