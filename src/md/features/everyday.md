@@ -109,6 +109,10 @@ Rebinding the slice variable cannot redirect a previously captured view.
 
 `with` resolves one release procedure in the owner's module. A deferred
 release reserves the owner, so a consuming call cannot also take it.
+Each successful acquisition registers its release before the body runs.
+On exit, later defers run before that release. A failed inner acquisition
+registers no release. If it returns an error, the outer scope still runs
+its error cleanup and its release in reverse registration order.
 The checker follows local aliases and direct transitions. Indirect callees
 remain responsible for keeping borrowed pointers within scope. The first
 result carries the new state because a multi-binding associates its first
