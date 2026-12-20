@@ -80,6 +80,10 @@ The allocator builds the floating-point register masks only if an interval needs
 
 ### File names and build tags
 
+- Keep file name validation separate from target matching. A reversed pair can match both target fields and still be invalid.
+  The loader reports the fault. Tools that select files must check it before matching the tags.
+- Keep the first unknown term even if an earlier line already excludes the file.
+  Its half-open byte range includes a leading `!` so a diagnostic can quote the original source without copying it.
 - **The loader reads up to two tags at the end of a file name, and both must hold** (`std:lang/build_tags`, `name_tags`). `_linux_amd64.fm` builds only for Linux on amd64, and `_modus_amd64.fm` only for the kernel of modus on amd64. The first part that is not a known tag ends the scan.
 - **The order is the system, then the architecture, with at most one of each**, as in Go and Odin. Any other pair is a loader error that names the file. Before step 2, `_amd64_linux.fm` built, and `_linux_windows.fm` or `_amd64_arm64.fm` never built, with no message.
 - **A name joins its tags with AND only.** An OR goes in `#+build`, where a comma is OR and a space is AND: `#+build linux amd64, windows amd64`. When the code fits each system, `_amd64.fm` alone is enough.
