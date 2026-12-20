@@ -1,0 +1,216 @@
+#module source_codec
+
+#import "std:bytes"
+#import "std:encoding/base"
+#import "std:hash/blake3"
+#import "std:lang/source"
+#import "std:lang/source/codec"
+#import "std:memory"
+#import "std:os"
+#import "std:testing"
+
+PRESENT_FIXTURE :: "464d534f010005001500000000000000806296d025a6843f107c7e349b7615e979ae37b7d4d94fddd4380f2b534d0c3805000000612e62696e010300000000000000410042"
+ABSENT_FIXTURE :: "464d534f010005001200000000000000a0a9ce4ba74be2fa05f5151de27e9ef98b718809b12e27f73b8179a061bfe46f05000000612e62696e000000000000000000"
+
+@(test)
+schema_one_resources :: proc(test: ^testing.T) {
+	binary := u8.[65, 0, 66]
+	check_fixture(test, PRESENT_FIXTURE, "806296d025a6843f107c7e349b7615e979ae37b7d4d94fddd4380f2b534d0c38",
+		source.Resource {path = "a.bin", present = true, data = binary[:]})
+	check_fixture(test, ABSENT_FIXTURE, "a0a9ce4ba74be2fa05f5151de27e9ef98b718809b12e27f73b8179a061bfe46f",
+		source.Resource {path = "a.bin"})
+}
+
+check_fixture :: proc(test: ^testing.T, fixture_hex, digest_hex: string, original: source.Resource) {
+	fixture_backing: [96]u8
+	fixture, fixture_error := base.hex_decode_into(fixture_backing[:], fixture_hex)
+	pin: blake3.Digest
+	_, pin_error := base.hex_decode_into(pin[:], digest_hex)
+	if !testing.expect(test, fixture_error == .None && pin_error == .None) do return
+
+	backing: [256]u8
+	arena     := memory.arena_make(backing[:])
+	allocator := memory.arena_allocator(&arena)
+	encoded, digest, error := codec.encode_resource(original, allocator)
+	if !testing.expect_value(test, error, codec.Error.None) do return
+	testing.expect(test, bytes.equal(encoded, fixture))
+	testing.expect(test, digest == pin)
+
+	for iteration in 0..<2 {
+		decoded, decode_error := codec.decode_resource(fixture, pin)
+		if !testing.expectf(test, decode_error == .None, "decode {} failed: {}", iteration, decode_error) do return
+		testing.expect_value(test, decoded.path, original.path)
+		testing.expect_value(test, decoded.present, original.present)
+		testing.expect(test, bytes.equal(decoded.data, original.data))
+		testing.expect(test, raw_data(decoded.path) == raw_data(fixture[52:]))
+		if original.present {
+			testing.expect(test, raw_data(decoded.data) == raw_data(fixture[66:]))
+		} else {
+			testing.expect(test, decoded.data == nil)
+		}
+		again, again_digest, again_error := codec.encode_resource(decoded, allocator)
+		if !testing.expect_value(test, again_error, codec.Error.None) do return
+		testing.expect(test, bytes.equal(again, fixture) && again_digest == pin)
+		fixture = again
+	}
+}
+
+@(test)
+present_empty_is_not_absent :: proc(test: ^testing.T) {
+	backing: [256]u8
+	arena     := memory.arena_make(backing[:])
+	allocator := memory.arena_allocator(&arena)
+	path      := "données/é.bin"
+	empty, empty_digest, empty_error    := codec.encode_resource({path = path, present = true}, allocator)
+	absent, absent_digest, absent_error := codec.encode_resource({path = path}, allocator)
+	if !testing.expect(test, empty_error == .None && absent_error == .None) do return
+	testing.expect(test, empty_digest != absent_digest && !bytes.equal(empty, absent))
+	resource, decode_error := codec.decode_resource(empty, empty_digest)
+	testing.expect(test, decode_error == .None && resource.path == path && resource.present && len(resource.data) == 0)
+	expect_refusal(test, empty, absent_digest, .Invalid_Digest)
+}
+
+@(test)
+reject_noncanonical_envelopes :: proc(test: ^testing.T) {
+	backing: [96]u8
+	encoded, hex_error := base.hex_decode_into(backing[:], PRESENT_FIXTURE)
+	if !testing.expect_value(test, hex_error, base.Encoding_Error.None) do return
+	pin := repin(encoded)
+
+	for length in 0..<len(encoded) {
+		truncated := encoded[:length]
+		if length >= 48 do pin = repin(truncated)
+		expect_refusal(test, truncated, pin, .Invalid_Size)
+	}
+
+	extended := backing[:len(encoded) + 1]
+	expect_refusal(test, extended, repin(extended), .Invalid_Size)
+	bytes.unchecked_put_u64_le(extended[8:], u64(len(extended) - 48))
+	expect_refusal(test, extended, repin(extended), .Invalid_Size)
+	bytes.unchecked_put_u64_le(encoded[8:], 0xffff_ffff_ffff_ffff)
+	expect_refusal(test, encoded, repin(encoded), .Invalid_Size)
+	bytes.unchecked_put_u64_le(encoded[8:], u64(len(encoded) - 48))
+
+	Mutation :: struct {
+		offset: int,
+		value:  u8,
+		error:  codec.Error,
+	}
+	mutations := Mutation.[
+		{0, 'X', .Invalid_Magic},
+		{4, 2, .Unsupported_Schema},
+		{6, 3, .Unsupported_Kind},
+		{57, 2, .Invalid_Presence},
+		{57, 0, .Invalid_Presence},
+	]
+
+	for entry in mutations {
+		saved := encoded[entry.offset]
+		encoded[entry.offset] = entry.value
+		expect_refusal(test, encoded, repin(encoded), entry.error)
+		encoded[entry.offset] = saved
+	}
+
+	bytes.unchecked_put_u32_le(encoded[48:], 0xffff_ffff)
+	expect_refusal(test, encoded, repin(encoded), .Invalid_Size)
+	bytes.unchecked_put_u32_le(encoded[48:], 5)
+	bytes.unchecked_put_u64_le(encoded[58:], 0xffff_ffff_ffff_ffff)
+	expect_refusal(test, encoded, repin(encoded), .Invalid_Size)
+}
+
+@(test)
+reject_unverified_digests :: proc(test: ^testing.T) {
+	backing: [96]u8
+	encoded, hex_error := base.hex_decode_into(backing[:], PRESENT_FIXTURE)
+	if !testing.expect_value(test, hex_error, base.Encoding_Error.None) do return
+	pin := repin(encoded)
+	expect_refusal(test, encoded, {}, .Invalid_Digest)
+
+	forged    := pin
+	forged[0] ~= 0xff
+	expect_refusal(test, encoded, forged, .Invalid_Digest)
+	_ = memory.bytes_copy(encoded[16:48], forged[:])
+	expect_refusal(test, encoded, pin, .Invalid_Digest)
+	expect_refusal(test, encoded, forged, .Invalid_Digest)
+	memory.bytes_zero(encoded[16:48])
+	expect_refusal(test, encoded, {}, .Invalid_Digest)
+
+	_ = repin(encoded)
+	encoded[68] = 'C'
+	expect_refusal(test, encoded, pin, .Invalid_Digest)
+}
+
+@(test)
+reject_noncanonical_resource_paths :: proc(test: ^testing.T) {
+	backing: [128]u8
+	arena     := memory.arena_make(backing[:])
+	allocator := memory.arena_allocator(&arena)
+	paths := string.[
+		"", ".", "..", "a//b", "a/./b", "a/../b", "a/", "/a", "//a", "C:/a", "c:a",
+		"a\\b", "\\a", "a\x00b", "a/\xc0\xaf", "a/\xed\xa0\x80",
+	]
+
+	for path in paths {
+		testing.expectf(test, !source.resource_path_valid(path), "accepted path of length {}", len(path))
+		encoded, digest, error := codec.encode_resource({path = path}, allocator)
+		testing.expect_value(test, error, codec.Error.Invalid_Path)
+		testing.expect(test, encoded == nil && digest == (blake3.Digest {}))
+
+		// Write invalid path bytes directly so the decoder gets a matching external digest.
+		fixture: [96]u8
+		repacked         := fixture[:48 + 13 + len(path)]
+		_, fixture_error := base.hex_decode_into(fixture[:], ABSENT_FIXTURE)
+		if !testing.expect_value(test, fixture_error, base.Encoding_Error.None) do return
+		bytes.unchecked_put_u64_le(repacked[8:], u64(len(repacked) - 48))
+		bytes.unchecked_put_u32_le(repacked[48:], u32(len(path)))
+		_ = memory.bytes_copy(repacked[52:], transmute([]u8) path)
+		memory.bytes_zero(repacked[52 + len(path):])
+		expect_refusal(test, repacked, repin(repacked), .Invalid_Path)
+	}
+}
+
+@(test)
+reject_encode_errors_and_oversize :: proc(test: ^testing.T) {
+	backing: [128]u8
+	arena     := memory.arena_make(backing[:])
+	allocator := memory.arena_allocator(&arena)
+	data      := u8.[1]
+	_, _, presence_error := codec.encode_resource({path = "a", data = data[:]}, allocator)
+	testing.expect_value(test, presence_error, codec.Error.Invalid_Presence)
+	_, _, allocation_error := codec.encode_resource({path = "a"}, {})
+	testing.expect_value(test, allocation_error, codec.Error.Allocation_Failed)
+
+	// Inaccessible memory proves oversized inputs are rejected before any bytes are read.
+	oversized, reserve_error := os.vmem_reserve(uint(codec.MAX_RESOURCE_SIZE + 1))
+	if !testing.expect_value(test, reserve_error, os.Error.None) do return
+	defer os.vmem_release(raw_data(oversized), uint(len(oversized)))
+	expect_refusal(test, oversized, {}, .Invalid_Size)
+	data_limit := 256 * 1024 * 1024 - 48 - 13 - 1
+	_, _, boundary_error := codec.encode_resource({path = "a", present = true, data = oversized[:data_limit]}, {})
+	testing.expect_value(test, boundary_error, codec.Error.Allocation_Failed)
+	_, _, data_error := codec.encode_resource({path = "a", present = true, data = oversized[:data_limit + 1]}, allocator)
+	testing.expect_value(test, data_error, codec.Error.Invalid_Size)
+	_, _, path_error := codec.encode_resource({path = transmute(string) oversized}, allocator)
+	testing.expect_value(test, path_error, codec.Error.Invalid_Size)
+	testing.expect(test, arena.used == 0)
+}
+
+expect_refusal :: proc(test: ^testing.T, encoded: []u8, pin: blake3.Digest, expected: codec.Error, location := #caller_location) {
+	resource, error := codec.decode_resource(encoded, pin)
+	testing.expect_value(test, error, expected, loc = location)
+	testing.expect(test, resource.path == "" && !resource.present && resource.data == nil, loc = location)
+}
+
+// Use a contiguous preimage independent of the codec's incremental hashing.
+repin :: proc(encoded: []u8) -> blake3.Digest {
+	domain :: "formula source object v1\x00"
+	preimage: [128]u8
+	prefix_end := len(domain) + 16
+	total      := prefix_end + len(encoded) - 48
+	_    = memory.bytes_copy(preimage[:len(domain)], transmute([]u8) domain)
+	_    = memory.bytes_copy(preimage[len(domain):prefix_end], encoded[:16])
+	_    = memory.bytes_copy(preimage[prefix_end:total], encoded[48:])
+	pin := blake3.hash(preimage[:total])
+	_    = memory.bytes_copy(encoded[16:48], pin[:])
+	return pin
+}

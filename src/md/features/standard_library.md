@@ -59,11 +59,13 @@ The AMD64 assembler reads a subset of NASM syntax and writes ELF64 objects. It s
   - `ui/`: [immediate controls](ui.md) and the optional `window` host
   - `arch/`: `amd64` (the encoder of machine code and the assembler of `#asm`, which the compiler uses)
   - `binary/`: `elf`, `elf/wrapper`, `git/pack`, `git/tree`, `gpt`, `pe`, `module_image`
+  - `devenv/build/`: `profile` (analysis of plain records), `report` (capture) and `view` (inspector)
+  - `storage/`: `objects` (bounded reads, exclusive publication and immutable writes)
   - `sys/`: `abi`, `c`, `dynlib`, `linux`, `modus`, `posix`, `windows`
   - `windowing/`: display protocols, including `x11` and `wayland`
   - `term/`: core (`term`, host), `style`, `widgets`, `screen`
   - `text/`: `glob`, `output`, `strconv`, `unicode`, `utf8`, `utf16`
-  - `lang/`: `lexer`, `parser`, `source` (persistent node and token identities), `build_tags` (the tags of a file name and the `#+build` lines, which the compiler and its tools share)
+  - `lang/`: `lexer`, `parser`, `source` (persistent identities, relocations and resources), `source/codec` (canonical resource records), `build_tags` (the tags of a file name and the `#+build` lines, which the compiler and its tools share)
 
 The built-in `base:` packages (`base:builtin`, `base:compiler`, `base:intrinsics`, `base:runtime`, `base:target`) remain under `base:`.
 
