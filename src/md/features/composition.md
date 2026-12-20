@@ -20,8 +20,10 @@
   A zip loop keeps the stride and starting row of each column separately.
   The shared index belongs to the paired range, even when the row types differ.
 - Bulk assignment: `dst[:] = a[:] * scale + b[:]` evaluates operands once.
-  Require equal lengths before writing. Permit exact self-aliasing. Reject
-  partial overlap before writing instead of allocating a hidden temporary.
+  Require equal lengths before writing. Read-only inputs can overlap each other.
+  Each input that overlaps the destination must cover exactly the same range.
+  Read every occurrence of the old element before storing its replacement.
+  Reject partial overlap with the destination before writing to avoid a hidden temporary.
   Keep the resulting loop visible to the vectorizer.
 
 ## Compile-time code
