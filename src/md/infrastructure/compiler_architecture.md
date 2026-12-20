@@ -595,6 +595,11 @@ The output is a function of the inputs. The rules:
 
 10. **The tests.** `formulatool test` compares the code of each `tests/*.fm` at `--threads 1` and `--threads 16`, in debug and in release. `--schedule-seed N` shuffles the order of the claims of passes 2 and 4. The fixed points `debug-1 == debug-2` and `release-1 == release-2` compare two builds of the compiler by itself ([selfhost.md](selfhost.md)). [../features/metaprogramming.md](../features/metaprogramming.md), "Determinism and `--impure`", gives what compile-time code can read.
 
+The worker retry test disables the build cache on both sides. A cache hit can skip the merge entirely.
+Compare the native executable first. Also compare Linux and Windows objects with source lines in debug and release.
+For objects, combine the small worker budget with list walks. Compare each result with the normal one-thread build.
+The comparison covers section contents and relocation records, including the references from debug sections.
+
 ## The state machines
 
 The unit, the workspace, the wave, the windows of modification, a run of the interpreter and the arenas each follow a table of transitions: [state_machines.md](state_machines.md). That file gives the design, not the code of today ("Typecheck").
