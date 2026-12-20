@@ -301,13 +301,37 @@ The compiler ranges still own descendant nodes, token kinds and compiler-specifi
 This intermediate store does not yet make those tables independent of compiler layout.
 Keep compact snapshots separate until all syntax has a canonical representation.
 
-The recipe at `objects/<snapshot>.recipe` starts with bytes `46 4d 52 01`, then two little-endian u32 values:
+The recipe at `objects/<revision>.recipe` starts with bytes `46 4d 52 02`, then two little-endian u32 values:
 the reconstructed byte length and the number N of nonempty source inputs. Exactly 2N + 1 entries follow.
 Each holds a nonzero reconstructed length (u32) and 32 address bytes. Even entries starting at zero name raw BLAKE3 ranges.
 Odd entries name schema 1 units. A unit names its declarations in source order. All address filenames use lowercase hexadecimal.
+End with a u32 count from 1 through 32 and that many distinct 32-byte pack addresses. Reject trailing bytes.
+Each file at `packs/<address>` contains at most 1 GiB. Read at most 2 GiB of pack data per recipe.
+If the parent names 32 packs or exceeds 1 GiB, put all selected objects into a fresh pack.
+Retain the old packs for earlier revisions. A checkout verifies and opens each listed pack in memory.
 Limit the output to 256 MiB and the cumulative unit and declaration reads to 1 GiB.
 The revision authenticates the reconstructed snapshot. Only the syntax tables in that snapshot authorize compiler decisions.
 The auxiliary paths and identity arrays in the recipe's objects cannot authorize a binding or an export.
+
+### Indexed publication
+
+On Btrfs, a cold record of the 034807a5 graph took 104.00 s with loose files versus 0.36 s with a whole snapshot.
+The child took 1.33 s versus 0.62 s. Checkout took 0.68 s versus 0.33 s.
+These are individual release runs on workhorse, pinned to CPU 3 with one compiler thread.
+Replace per-object synchronization with one immutable pack per nonempty batch. Never skip the sync before publication.
+
+The generic pack contains opaque bytes and caller-supplied 32-byte keys. Its header is ASCII FMPK, u32 version 1 and u32 count.
+Each record has a key, a u32 payload size and nonempty bytes. A trailing sorted index contains one u32 record offset per key.
+Use little-endian fields. Reject duplicate keys, missing or repeated offsets, interior offsets, empty packs, truncation and trailing bytes.
+Verify the external BLAKE3 of the entire pack before using its index. Keys need not equal raw payload hashes.
+An index lookup borrows the bytes. A reader can rebuild the index by walking the records.
+
+The graph adapter assigns pack ownership to revisions. A recipe names the packs that supply its objects.
+Use revision addresses for recipe filenames because the same snapshot can have different parents.
+Keep the previous order of referenced packs. Drop unused packs and append at most one pack containing the new objects.
+Never scan unrelated histories. Do not follow parent links during checkout. Check existing bytes before reuse.
+The recipe lists only pack addresses. Bound the total bytes and pack count before constructing a lookup table.
+Keep addresses of declarations, units, snapshots and revisions independent of the packing order.
 
 ## Publication and recovery
 
@@ -389,8 +413,23 @@ Check out both revisions and compare the files byte for byte. Count each new fil
 | Recipe | 0 | 1 | 39,216 |
 | Revision | 0 | 1 | 64 |
 
-The parent occupies 123,902,628 logical bytes, up from 91,047,369. The child adds 96,890 bytes, down from 91,047,370.
+These loose files at `4ecd89a4` occupy 123,902,628 logical bytes for the parent, up from 91,047,369.
+The child adds 96,890 bytes, down from 91,047,370.
 These counts exclude file system allocation and directory metadata. Each loose object still needs a separate sync on first publication.
+
+The indexed parent uses 124,617,396 bytes. Its pack holds 17,868 objects.
+The child adds 97,130 bytes: a 57,782-byte pack with four new objects, a 39,284-byte recipe and 64 bytes of revision metadata.
+Compare three pairs of release runs on workhorse. Alternate the order, pin to CPU 3, use one compiler thread and start each pair with empty stores.
+Measure elapsed time and maximum RSS with GNU time. The table gives medians. Compare each checkout with its original graph.
+
+| Operation | Whole snapshot at 034807a5 | Indexed packs | Whole RSS (KiB) | Packed RSS (KiB) |
+|---|---:|---:|---:|---:|
+| Record parent | 0.36 s | 0.91 s | 177,068 | 352,108 |
+| Record child | 0.65 s | 1.38 s | 351,280 | 476,192 |
+| Check out child | 0.34 s | 0.86 s | 177,196 | 218,000 |
+
+The smaller edit saves storage. Reading full packs, verifying their indexes and rebuilding the snapshot still cost time and memory.
+The 33-revision test changes one distinct declaration per step. It checks the transition from 32 referenced packs to one.
 
 ## Divergence and qualification
 

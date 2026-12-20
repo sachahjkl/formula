@@ -428,8 +428,10 @@ cmp edited repeated
 `edit` also accepts repeated `--change ID=value` flags. The checker verifies the complete program before publication.
 The merge replays each child on the parent and compares all encoded bytes. Two different replacements at one ID conflict.
 Graph revisions share unchanged declarations, source units and binary ranges. Each revision references a recipe in `objects/`.
-Keep `declarations/`, `units/`, `ranges/`, `objects/` and `revisions/` together.
-The first record writes many small files. Allow extra time and disk space for large projects.
+Keep `packs/`, `objects/` and `revisions/` together. A pack can supply several revisions.
+If you remove a pack, all revisions that reference it become unreadable.
+When a parent uses 32 packs or more than 1 GiB of packs, the next record writes the selected graph into a new pack.
+Earlier revisions keep their packs. Allow space for both copies.
 If you have a graph history from before this change, use its original compiler to check out the graphs.
 Record them in a new directory with this compiler. Supply each parent address when you record its children.
 Checkout verifies the reconstructed graph against the revision and the supplied syntax digest. It needs no original sources.

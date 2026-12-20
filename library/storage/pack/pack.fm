@@ -1,0 +1,165 @@
+#module pack
+
+// Encodes and verifies immutable packs of opaque records with caller-supplied keys.
+
+#import "std:bytes"
+#import "std:hash/blake3"
+#import "std:memory"
+#import "std:sort"
+
+// A caller-supplied key and its nonempty payload.
+Entry :: struct {
+	key:  blake3.Digest,
+	data: []u8,
+}
+
+// An owned table of entries in lexicographic key order. The payloads borrow the pack.
+View :: struct {
+	entries: []Entry,
+}
+
+@(private)
+MAGIC :: "FMPK"
+@(private)
+VERSION :: u32(1)
+@(private)
+HEADER_SIZE :: len(MAGIC) + 2 * size_of(u32)
+@(private)
+KEY_SIZE :: blake3.DIGEST_SIZE
+@(private)
+RECORD_HEADER_SIZE :: KEY_SIZE + size_of(u32)
+@(private)
+INDEX_ENTRY_SIZE :: size_of(u32)
+@(private)
+MINIMUM_ENTRY_SIZE :: RECORD_HEADER_SIZE + 1 + INDEX_ENTRY_SIZE
+@(private)
+MAXIMUM_SIZE :: 1024 * 1024 * 1024
+
+@(private)
+Index_Entry :: struct {
+	key:    blake3.Digest,
+	offset: u32,
+}
+
+@(private)
+index_entry_less :: proc "contextless" (left, right: Index_Entry) -> bool {
+	return memory.bytes_compare(left.key[:], right.key[:]) < 0
+}
+
+@(private)
+compare_entries :: proc "contextless" (left, right: Entry) -> int {
+	return memory.bytes_compare(left.key[:], right.key[:])
+}
+
+@(private)
+entry_less :: proc "contextless" (left, right: Entry) -> bool {
+	return compare_entries(left, right) < 0
+}
+
+// Writes records in the supplied order and the index in lexicographic key order.
+// The caller owns the returned bytes. Failure returns nil.
+encode :: proc(entries: []Entry, allocator: Allocator) -> (data: []u8, ok: bool) {
+	count := len(entries)
+	if allocator.procedure == nil || count == 0 || count > (MAXIMUM_SIZE - HEADER_SIZE) / MINIMUM_ENTRY_SIZE do return nil, false
+	size := HEADER_SIZE + count * (RECORD_HEADER_SIZE + INDEX_ENTRY_SIZE)
+
+	for entry in entries {
+		if len(entry.data) == 0 || len(entry.data) > MAXIMUM_SIZE - size do return nil, false
+		size += len(entry.data)
+	}
+
+	result, result_error := memory.make_slice_non_zeroed(u8, size, allocator)
+	if result_error != .None do return nil, false
+	complete := false
+	defer if !complete do memory.free_slice(result, allocator)
+	index, index_error := memory.make_slice_non_zeroed(Index_Entry, count, allocator)
+	if index_error != .None do return nil, false
+	defer memory.free_slice(index, allocator)
+
+	offset := HEADER_SIZE
+
+	for entry, position in entries {
+		index[position] = {key = entry.key, offset = u32(offset)}
+		offset         += RECORD_HEADER_SIZE + len(entry.data)
+	}
+
+	sort.sort_slice(index, index_entry_less)
+
+	for position in 1..<count {
+		if index[position - 1].key == index[position].key do return nil, false
+	}
+
+	writer := bytes.writer_make(result)
+	_       = bytes.write_bytes(&writer, transmute([]u8) MAGIC)
+	_       = bytes.write_u32_le(&writer, VERSION)
+	_       = bytes.write_u32_le(&writer, u32(count))
+
+	for entry in entries {
+		_ = bytes.write_bytes(&writer, entry.key[:])
+		_ = bytes.write_u32_le(&writer, u32(len(entry.data)))
+		_ = bytes.write_bytes(&writer, entry.data)
+	}
+
+	for item in index do _ = bytes.write_u32_le(&writer, item.offset)
+
+	complete = true
+	return result, true
+}
+
+// Verifies the complete pack against an external digest and checks the record index.
+// Keep data alive and unchanged while the view is in use. Destroy the view with allocator.
+// Failure returns an empty view.
+open :: proc(data: []u8, expected: blake3.Digest, allocator: Allocator) -> (view: View, ok: bool) {
+	if allocator.procedure == nil || len(data) < HEADER_SIZE + MINIMUM_ENTRY_SIZE || len(data) > MAXIMUM_SIZE do return {}, false
+	if string(data[:len(MAGIC)]) != MAGIC || bytes.unchecked_get_u32_le(data[len(MAGIC):]) != VERSION do return {}, false
+	record_count := bytes.unchecked_get_u32_le(data[len(MAGIC) + size_of(u32):])
+	if record_count == 0 || record_count > u32((len(data) - HEADER_SIZE) / MINIMUM_ENTRY_SIZE) do return {}, false
+	if blake3.hash_bytes(data) != expected do return {}, false
+
+	count       := int(record_count)
+	index_start := len(data) - count * INDEX_ENTRY_SIZE
+	index       := data[index_start:]
+	reader      := bytes.reader_make(data[HEADER_SIZE:index_start])
+	entries, allocation_error := memory.make_slice_non_zeroed(Entry, count, allocator)
+	if allocation_error != .None do return {}, false
+	complete := false
+	defer if !complete do memory.free_slice(entries, allocator)
+
+	// Derive record boundaries from the records. The on-disk index cannot authorize a boundary.
+	for &entry in entries {
+		key, key_ok   := bytes.read_bytes(&reader, KEY_SIZE)
+		size, size_ok := bytes.read_u32_le(&reader)
+		if !key_ok || !size_ok || size == 0 || size > u32(bytes.reader_remaining(&reader)) do return {}, false
+		payload, payload_ok := bytes.read_bytes(&reader, int(size))
+		if !payload_ok do return {}, false
+		_ = memory.bytes_copy(entry.key[:], key)
+		entry.data = payload
+	}
+
+	if bytes.reader_remaining(&reader) != 0 do return {}, false
+
+	sort.sort_slice(entries, entry_less)
+	first_byte := uintptr(raw_data(data))
+
+	for entry, position in entries {
+		if position > 0 && entries[position - 1].key == entry.key do return {}, false
+		record_offset := uintptr(raw_data(entry.data)) - first_byte - RECORD_HEADER_SIZE
+		if record_offset != uintptr(bytes.unchecked_get_u32_le(index[position * INDEX_ENTRY_SIZE:])) do return {}, false
+	}
+
+	complete = true
+	return View {entries = entries}, true
+}
+
+// Returns the borrowed payload for key, or nil if the key is absent.
+lookup :: proc(view: View, key: blake3.Digest) -> []u8 {
+	position, found := sort.binary_search(view.entries, Entry {key = key}, compare_entries)
+	if !found do return nil
+	return view.entries[position].data
+}
+
+// Frees the entry table and clears the view. The pack bytes remain owned by the caller.
+destroy :: proc(view: ^View, allocator: Allocator) {
+	memory.free_slice(view.entries, allocator)
+	view^ = {}
+}

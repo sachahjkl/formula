@@ -1,6 +1,5 @@
 #module structured_sharing
 
-#import "formula:structured"
 #import "std:bytes"
 #import "std:encoding/base"
 #import "std:encoding/json"
@@ -8,15 +7,19 @@
 #import "std:lang/source/codec"
 #import "std:os"
 #import "std:path"
+#import "std:storage/pack"
 #import "std:strings"
 #import "std:temporal"
 #import "std:testing"
+#import "std:text/strconv"
 
 PREFIX :: "#module app\r\n\r\n// Leading comment\r\n"
 HELPER :: "offset :: 3"
 SUFFIX :: "\r\n\r\n// Between declarations\r\n" + HELPER + "\r\nmain :: proc() -> int { return first() + offset } // Trailing comment"
 PARENT_SOURCE :: PREFIX + "first :: proc() -> int { return 7 }" + SUFFIX
 CHILD_SOURCE :: PREFIX + "first :: proc() -> int { return 123 }" + SUFFIX
+PACK_DIRECTORY :: "store/packs"
+PART_SIZE :: size_of(u32) + blake3.DIGEST_SIZE
 
 run_command :: proc(test: ^testing.T, folder: string, expected: int, command: []string) -> (report: string, ok: bool) {
 	log := path.join(folder, "command-output")
@@ -78,20 +81,69 @@ store_entries :: proc(test: ^testing.T, folder, directory: string) -> (entries: 
 	return list, true
 }
 
-unit_declarations :: proc(test: ^testing.T, folder, name: string) -> (addresses: [3]blake3.Digest, ok: bool) {
-	digest: blake3.Digest
-	if _, error := base.hex_decode_into(digest, name); !testing.expect(test, error == .None, name) do return
-	encoded, read_error := os.read_entire_file(path.join(folder, "store/units", name))
-	if !testing.expect_value(test, read_error, os.Error.None) do return
-	unit, decode_error := codec.decode_unit(encoded, digest, context.allocator)
-	if !testing.expect(test, decode_error == .None, name) do return
-	defer codec.destroy_unit(&unit, context.allocator)
-	if unit.path != "main.fm" do return
-	if !testing.expect_value(test, len(unit.declarations), len(addresses)) do return
+Recipe :: struct {
+	parts: []u8,
+	packs: [32]blake3.Digest,
+}
 
-	for declaration, index in unit.declarations do addresses[index] = declaration.address
+read_recipe :: proc(test: ^testing.T, folder, revision: string, snapshot_size, pack_count: int) -> (recipe: Recipe, ok: bool) {
+	name        := strings.concatenate({revision, ".recipe"}) or_else ""
+	data, error := os.read_entire_file(path.join(folder, "store/objects", name))
+	if !testing.expect_value(test, error, os.Error.None) do return
+	if !testing.expect(test, len(data) >= 12 && len(data) < snapshot_size && string(data[:4]) == "FMR\x02",
+		"Store a short pack recipe instead of the full snapshot") do return
+	if !testing.expect_value(test, int(bytes.unchecked_get_u32_le(data[4:])), snapshot_size) do return
+	unit_count := int(bytes.unchecked_get_u32_le(data[8:]))
+	parts_end  := 12 + (2 * unit_count + 1) * PART_SIZE
+	if !testing.expect(test, unit_count > 0 && len(data) == parts_end + size_of(u32) + pack_count * blake3.DIGEST_SIZE,
+		"Store exactly the recipe parts and pack addresses") do return
+	if !testing.expect_value(test, int(bytes.unchecked_get_u32_le(data[parts_end:])), pack_count) do return
+	recipe.parts = data[12:parts_end]
+	pack_data   := data[parts_end + size_of(u32):]
 
-	return addresses, true
+	for index in 0..<pack_count {
+		offset := index * blake3.DIGEST_SIZE
+		_       = copy(recipe.packs[index][:], pack_data[offset:offset + blake3.DIGEST_SIZE])
+	}
+
+	return recipe, true
+}
+
+main_unit :: proc(test: ^testing.T, recipe: Recipe, view: pack.View, expected_count: int) -> (address: blake3.Digest, declarations: [3]blake3.Digest, ok: bool) {
+	found := false
+	count := 0
+
+	for offset := PART_SIZE; offset < len(recipe.parts); offset += 2 * PART_SIZE {
+		key: blake3.Digest
+		_        = copy(key[:], recipe.parts[offset + size_of(u32):offset + PART_SIZE])
+		encoded := pack.lookup(view, key)
+		if len(encoded) == 0 do continue
+		count       += 1
+		unit, error := codec.decode_unit(encoded, key, context.allocator)
+		if !testing.expect_value(test, error, codec.Error.None) do return
+		defer codec.destroy_unit(&unit, context.allocator)
+		if unit.path != "main.fm" do continue
+		if !testing.expect(test, !found, "Find only one main.fm in the pack") do return
+		if !testing.expect_value(test, len(unit.declarations), len(declarations)) do return
+		found   = true
+		address = key
+
+		for declaration, index in unit.declarations do declarations[index] = declaration.address
+	}
+
+	ok = testing.expect(test, found, "Find main.fm in the pack") && testing.expect_value(test, count, expected_count)
+	return
+}
+
+contains_range :: proc(recipe: Recipe, entry: pack.Entry) -> bool {
+	for offset := 0; offset < len(recipe.parts); offset += 2 * PART_SIZE {
+		part := recipe.parts[offset:offset + PART_SIZE]
+		if bytes.equal(part[size_of(u32):], entry.key[:]) {
+			return int(bytes.unchecked_get_u32_le(part)) == len(entry.data) && blake3.hash_bytes(entry.data) == entry.key
+		}
+	}
+
+	return false
 }
 
 @(test)
@@ -127,65 +179,78 @@ record_shares_unchanged_declarations :: proc(test: ^testing.T) {
 
 	parent, recorded := invoke(test, folder, 0, "source", "record", "parent.fms", "--syntax-digest", parent_pin, "-o", "store")
 	if !recorded || !testing.expect(test, address_name(parent), parent) do return
-	declaration_directory :: "store/declarations"
-	unit_directory :: "store/units"
-	parent_declarations, declarations_listed := store_entries(test, folder, declaration_directory)
-	parent_units, units_listed := store_entries(test, folder, unit_directory)
-	if !declarations_listed || !units_listed do return
-	// The compiler also captures its built-in modules.
-	parent_unit := ""
-
-	for entry in parent_units {
-		if _, selected := unit_declarations(test, folder, entry.name); selected do parent_unit = entry.name
-	}
-
-	if !testing.expect(test, parent_unit != "", "Find the captured main.fm") do return
+	parent_packs, parent_listed := store_entries(test, folder, PACK_DIRECTORY)
+	if !parent_listed || !testing.expect_value(test, len(parent_packs), 1) do return
 
 	child, child_recorded := invoke(test, folder, 0, "source", "record", "child.fms", "--syntax-digest", child_pin,
 		"--revision", parent, "-o", "store")
 	if !child_recorded || !testing.expect(test, address_name(child) && child != parent, child) do return
-	all_declarations, both_listed := store_entries(test, folder, declaration_directory)
-	all_units, both_units_listed  := store_entries(test, folder, unit_directory)
-	if !both_listed || !both_units_listed do return
-	if !testing.expect_value(test, len(all_declarations), len(parent_declarations) + 1) do return
-	if !testing.expect_value(test, len(all_units), len(parent_units) + 1) do return
-	child_unit := ""
-
-	for entry in all_units {
-		if entry.name == parent_unit do continue
-		if _, selected := unit_declarations(test, folder, entry.name); selected do child_unit = entry.name
-	}
-
-	if !testing.expect(test, child_unit != "", "Find the new main.fm") do return
-	parent_addresses, parent_decoded := unit_declarations(test, folder, parent_unit)
-	child_addresses, child_decoded   := unit_declarations(test, folder, child_unit)
-	if !parent_decoded || !child_decoded do return
-	if !testing.expect(test, parent_addresses[0] != child_addresses[0], "Store the edited declaration separately") do return
-	if !testing.expect(test, parent_addresses[1] == child_addresses[1] && parent_addresses[2] == child_addresses[2],
-		"Share the two unchanged declaration addresses") do return
-	shared_name := blake3.digest_hex(parent_addresses[1])
-	shared_path := path.join(folder, declaration_directory, string(shared_name[:]))
-	if !testing.expect_value(test, os.remove(input), os.Error.None) do return
+	all_packs, all_listed := store_entries(test, folder, PACK_DIRECTORY)
+	if !all_listed || !testing.expect_value(test, len(all_packs), 2) do return
+	objects, list_error := os.read_directory(path.join(folder, "store/objects"))
+	if !testing.expect_value(test, list_error, os.Error.None) ||
+	!testing.expect_value(test, len(objects), 2) do return
 
 	originals: [2][]u8
+	revisions := string.[parent, child]
+	pins      := string.[parent_pin, child_pin]
 
 	for file, index in string.["parent.fms", "child.fms"] {
 		name := path.join(folder, file)
 		data, read_error := os.read_entire_file(name)
 		if !testing.expect_value(test, read_error, os.Error.None) do return
 		originals[index] = data
-		address         := blake3.digest_hex(structured.snapshot_digest(data))
-		full_name       := strings.concatenate({string(address[:]), ".fms"}) or_else ""
-		if !testing.expect(test, full_name != "" && !os.exists(path.join(folder, "store/objects", full_name)), "Do not retain a full snapshot") do return
-		object_name := strings.concatenate({string(address[:]), ".recipe"}) or_else ""
-		recipe, recipe_error := os.read_entire_file(path.join(folder, "store/objects", object_name))
-		if !testing.expect_value(test, recipe_error, os.Error.None) do return
-		if !testing.expect(test, len(recipe) == 12 + (2 * len(parent_units) + 1) * 36 && len(recipe) < len(data), "Store a short recipe instead of the full snapshot") do return
 		if !testing.expect_value(test, os.remove(name), os.Error.None) do return
 	}
 
-	revisions := string.[parent, child]
-	pins      := string.[parent_pin, child_pin]
+	parent_recipe, parent_read := read_recipe(test, folder, parent, len(originals[0]), 1)
+	child_recipe, child_read   := read_recipe(test, folder, child, len(originals[1]), 2)
+	if !parent_read || !child_read do return
+	if !testing.expect_value(test, len(child_recipe.parts), len(parent_recipe.parts)) do return
+	if !testing.expect(test, child_recipe.packs[0] == parent_recipe.packs[0] && child_recipe.packs[1] != parent_recipe.packs[0],
+		"Keep the parent's pack first and append one new pack") do return
+	parent_name := blake3.digest_hex(parent_recipe.packs[0])
+	child_name  := blake3.digest_hex(child_recipe.packs[1])
+	if !testing.expect_value(test, parent_packs[0].name, string(parent_name[:])) do return
+	parent_path := path.join(folder, PACK_DIRECTORY, string(parent_name[:]))
+	parent_data, parent_error := os.read_entire_file(parent_path)
+	child_data, child_error   := os.read_entire_file(path.join(folder, PACK_DIRECTORY, string(child_name[:])))
+	if !testing.expect_value(test, parent_error, os.Error.None) || !testing.expect_value(test, child_error, os.Error.None) do return
+	parent_pack, parent_open := pack.open(parent_data, parent_recipe.packs[0], context.allocator)
+	if !testing.expect(test, parent_open, "Verify the parent pack") do return
+	defer pack.destroy(&parent_pack, context.allocator)
+	child_pack, child_open := pack.open(child_data, child_recipe.packs[1], context.allocator)
+	if !testing.expect(test, child_open, "Verify the added pack") do return
+	defer pack.destroy(&child_pack, context.allocator)
+	// The parent pack also contains the compiler's built-in units.
+	parent_count := (len(parent_recipe.parts) / PART_SIZE - 1) / 2
+	parent_unit, parent_addresses, parent_decoded := main_unit(test, parent_recipe, parent_pack, parent_count)
+	child_unit, child_addresses, child_decoded    := main_unit(test, child_recipe, child_pack, 1)
+	if !parent_decoded || !child_decoded do return
+	if !testing.expect(test, parent_unit != child_unit && parent_addresses[0] != child_addresses[0],
+		"Store the edited unit and declaration separately") do return
+	if !testing.expect(test, parent_addresses[1] == child_addresses[1] && parent_addresses[2] == child_addresses[2],
+		"Share the two unchanged declaration addresses") do return
+
+	for address in parent_addresses {
+		if !testing.expect(test, len(pack.lookup(parent_pack, address)) > 0, "Store every parent declaration in the first pack") do return
+	}
+
+	changed := pack.lookup(child_pack, child_addresses[0])
+	declaration, decode_error := codec.decode_declaration(changed, child_addresses[0], context.allocator)
+	if !testing.expect_value(test, decode_error, codec.Error.None) do return
+	defer codec.destroy_declaration(&declaration, context.allocator)
+	ranges := 0
+
+	for entry in child_pack.entries {
+		if !testing.expect(test, len(pack.lookup(parent_pack, entry.key)) == 0, "Do not repeat any object from the parent pack") do return
+		if entry.key == child_unit || entry.key == child_addresses[0] do continue
+		if !testing.expect(test, contains_range(child_recipe, entry), "Store only referenced ranges alongside the edited unit and declaration") do return
+		ranges += 1
+	}
+
+	if !testing.expect(test, ranges > 0, "Store the changed ranges in the added pack") do return
+	if !testing.expect_value(test, os.remove(input), os.Error.None) do return
 
 	for checkout, index in string.["parent-checkout.fms", "child-checkout.fms"] {
 		pin         := pins[index]
@@ -211,16 +276,73 @@ record_shares_unchanged_declarations :: proc(test: ^testing.T) {
 		testing.expect_value(test, string(source), string.[PARENT_SOURCE, CHILD_SOURCE][index])
 	}
 
-	data, read_error := os.read_entire_file(shared_path)
-	if !testing.expect_value(test, read_error, os.Error.None) do return
-	position := strings.index(string(data), HELPER)
-	if !testing.expect(test, position >= 0, "Find the shared spelling in the object") do return
+	shared   := pack.lookup(parent_pack, parent_addresses[1])
+	position := strings.index(string(shared), HELPER)
+	if !testing.expect(test, position >= 0, "Find the shared spelling in the parent pack") do return
 	// Change the spelling without changing its size or removing the object.
-	data[position + len(HELPER) - 1] = '4'
-	if !testing.expect_value(test, os.write_entire_file(shared_path, data), os.Error.None) do return
+	shared[position + len(HELPER) - 1] = '4'
+	if !testing.expect_value(test, os.write_entire_file(parent_path, parent_data), os.Error.None) do return
 
 	for revision, index in revisions {
 		_ = invoke(test, folder, 1, "source", "checkout", "store", "--revision", revision, "--syntax-digest", pins[index], "-o", "refused.fms")
 		testing.expect(test, !os.exists(path.join(folder, "refused.fms")), "Publish no checkout from the corrupt declaration")
 	}
+
+	shared[position + len(HELPER) - 1] = '3'
+	if !testing.expect_value(test, os.write_entire_file(parent_path, parent_data), os.Error.None) do return
+
+	for checkout, index in string.["parent-restored.fms", "child-restored.fms"] {
+		_, restored := invoke(test, folder, 0, "source", "checkout", "store", "--revision", revisions[index], "--syntax-digest", pins[index], "-o", checkout)
+		if !restored do return
+		data, read_error := os.read_entire_file(path.join(folder, checkout))
+		if !testing.expect_value(test, read_error, os.Error.None) do return
+		testing.expect(test, bytes.equal(data, originals[index]), "Restore the exact snapshot after repairing the shared pack")
+	}
+}
+
+// Each edit changes a different declaration, so every earlier pack still contributes.
+@(test)
+compact_graph_packs :: proc(test: ^testing.T) {
+	folder, error := os.make_directory_temp("", "formula-pack-compact-*")
+	if !testing.expect_value(test, error, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	input := path.join(folder, "main.fm")
+	graph := path.join(folder, "step.fms")
+	parent, pin: string
+
+	for step in 0..<33 {
+		text := PREFIX
+
+		for index in 0..<32 {
+			buffer: [16]u8
+			number, _ := strconv.format_int(buffer[:], index)
+			literal   := "1" if index < step else "0"
+			text       = strings.concatenate({text, "item_", number, " :: ", literal, "\n"}) or_else ""
+		}
+
+		text = strings.concatenate({text, "main :: proc() -> int { return item_31 }"}) or_else ""
+		if !testing.expect_value(test, os.write_entire_file(input, transmute([]u8) text), os.Error.None) do return
+		if step > 0 && !testing.expect_value(test, os.remove(graph), os.Error.None) do return
+		valid: bool
+		pin, valid = invoke(test, folder, 0, "source", "freeze", "main.fm", "--portable", "-o", "step.fms")
+		if !valid do return
+		if step == 0 {
+			parent, valid = invoke(test, folder, 0, "source", "record", "step.fms", "--syntax-digest", pin, "-o", "store")
+		} else {
+			parent, valid = invoke(test, folder, 0, "source", "record", "step.fms", "--syntax-digest", pin, "--revision", parent, "-o", "store")
+		}
+		if !valid do return
+		if step < 31 do continue
+		original, read_error := os.read_entire_file(graph)
+		if !testing.expect_value(test, read_error, os.Error.None) do return
+		count := 32 if step == 31 else 1
+		if _, ok := read_recipe(test, folder, parent, len(original), count); !ok do return
+	}
+
+	if !testing.expect_value(test, os.remove(input), os.Error.None) do return
+	_, restored := invoke(test, folder, 0, "source", "checkout", "store", "--revision", parent, "--syntax-digest", pin, "-o", "restored.fms")
+	if !restored do return
+	original, first_error := os.read_entire_file(graph)
+	result, second_error  := os.read_entire_file(path.join(folder, "restored.fms"))
+	testing.expect(test, first_error == .None && second_error == .None && bytes.equal(original, result), "Compact without changing the graph")
 }

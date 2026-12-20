@@ -1,0 +1,136 @@
+#module source_files
+
+#import "../checker"
+#import "std:bytes"
+#import "std:collections"
+#import "std:hash/blake3"
+#import "std:memory"
+#import "std:storage/objects"
+#import "std:storage/pack"
+#import "std:strings"
+
+// A bounded list keeps lookup independent of the depth of the revision history.
+@(private)
+PACK_LIMIT :: 32
+@(private)
+PACK_LIST_BYTES :: 4 + PACK_LIMIT * blake3.DIGEST_SIZE
+
+@(private)
+Graph_Pack :: struct {
+	address: blake3.Digest,
+	view:    pack.View,
+	used:    bool,
+}
+
+@(private)
+Graph_Batch :: struct {
+	packs:   [PACK_LIMIT]Graph_Pack,
+	count:   int,
+	total:   int,
+	pending: collections.Array(pack.Entry),
+	keys:    collections.Map(blake3.Digest, []u8),
+}
+
+@(private)
+pack_path :: proc(folder: string, address: blake3.Digest, allocator: Allocator) -> string {
+	hex := blake3.digest_hex(address)
+	return strings.concatenate({folder, "/packs/", string(hex[:])}, allocator) or_else ""
+}
+
+@(private)
+open_packs :: proc(batch: ^Graph_Batch, folder: string, recipe: []u8, allocator: Allocator) -> bool {
+	if len(recipe) < RECIPE_HEADER || !strings.has_prefix(string(recipe), RECIPE_MAGIC) do return false
+	reader := bytes.reader_make(recipe[RECIPE_HEADER - 4:])
+	count  := int(bytes.read_u32_le(&reader) or_return)
+	if count <= 0 || count > checker.CAP_FILES do return false
+	_      = bytes.read_bytes(&reader, (2 * count + 1) * PART_BYTES) or_return
+	total := int(bytes.read_u32_le(&reader) or_return)
+	if total <= 0 || total > PACK_LIMIT || bytes.reader_remaining(&reader) != total * blake3.DIGEST_SIZE do return false
+
+	for index in 0..<total {
+		entry := &batch.packs[index]
+		raw   := bytes.read_bytes(&reader, blake3.DIGEST_SIZE) or_return
+		_      = memory.bytes_copy(entry.address, raw)
+
+		for previous in batch.packs[:index] {
+			if previous.address == entry.address do return false
+		}
+
+		name        := pack_path(folder, entry.address, allocator)
+		data        := objects.read_bounded(name, min(1 << 30, (2 << 30) - batch.total), allocator)
+		entry.view   = pack.open(data, entry.address, allocator) or_return
+		batch.total += len(data)
+	}
+
+	batch.count = total
+	return true
+}
+
+@(private)
+packed_object :: proc(batch: ^Graph_Batch, address: blake3.Digest) -> []u8 {
+	for &entry in batch.packs[:batch.count] {
+		if data := pack.lookup(entry.view, address); data != nil {
+			entry.used = true
+			return data
+		}
+	}
+
+	return nil
+}
+
+@(private)
+begin_batch :: proc(batch: ^Graph_Batch, folder: string, parent: blake3.Digest, allocator: Allocator, scratch: ^memory.Arena) -> bool {
+	batch.pending = collections.array_make(pack.Entry, allocator = allocator)
+	batch.keys    = collections.map_make(blake3.Digest, []u8, allocator = allocator)
+	zero: blake3.Digest
+	if parent == zero do return true
+	stored, recipe := read_root(folder, parent, .Recipe, MAX_RECIPE_BYTES, allocator) or_return
+	if !open_packs(batch, folder, recipe, allocator) do return false
+	// Validate the parent and reuse the exact packs that supplied its bytes.
+	memory.arena_scope(scratch)
+	work     := memory.arena_allocator(scratch)
+	contents := restore_graph(batch, recipe, stored.snapshot, checker.MAX_FROZEN_BYTES, work) or_return
+	_         = checker.read_syntax_revision(contents, parent, stored.parent, work) or_return
+
+	for &entry in batch.packs[:batch.count] do entry.used = false
+
+	// Compact into a fresh pack before either limit can exclude the next edit.
+	if batch.count == PACK_LIMIT || batch.total > 1 << 30 do batch.count = 0
+	return true
+}
+
+@(private)
+stage_object :: proc(batch: ^Graph_Batch, address: blake3.Digest, data: []u8, borrow := false) -> bool {
+	if existing := packed_object(batch, address); existing != nil do return bytes.equal(existing, data)
+	if existing, found := collections.map_get(&batch.keys, address); found do return bytes.equal(existing, data)
+	payload := data
+	if !borrow {
+		copy_data, failure := bytes.clone(data, batch.pending.allocator)
+		if failure != .None do return false
+		payload = copy_data
+	}
+	return collections.map_set(&batch.keys, address, payload) == .None &&
+	collections.array_append(&batch.pending, {key = address, data = payload}) == .None
+}
+
+@(private)
+publish_packs :: proc(batch: ^Graph_Batch, folder: string, writer: ^bytes.Byte_Writer) -> bool {
+	count := 0
+
+	for entry in batch.packs[:batch.count] {
+		if entry.used do count += 1
+	}
+
+	if batch.pending.count != 0 do count += 1
+	if !bytes.write_u32_le(writer, u32(count)) do return false
+
+	for entry in batch.packs[:batch.count] {
+		if entry.used && !bytes.write_bytes(writer, entry.address) do return false
+	}
+
+	if batch.pending.count == 0 do return true
+	allocator := batch.pending.allocator
+	data      := pack.encode(batch.pending.data[:batch.pending.count], allocator) or_return
+	address   := blake3.hash_bytes(data)
+	return objects.put(pack_path(folder, address, allocator), data, allocator) && bytes.write_bytes(writer, address)
+}
