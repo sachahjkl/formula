@@ -8,6 +8,25 @@
 
 Both readers pass syntax directly to the checker without parsing a text export.
 
+## Work with individual resources
+
+Use `std:lang/source/codec` to encode one resource independently of the compiler.
+This API handles schema 1 resource objects. The CLI still reads the two snapshot profiles above.
+An individual object cannot replace the program passed to `formula build`.
+
+1. Construct a `source.Resource` with a relative UTF-8 path such as `assets/a.bin`.
+   Set `present = true` for an empty file. Set `present = false` for an observed absence. Only present files can carry bytes.
+2. Call `codec.encode_resource(resource, allocator)`. Check the error before using the encoded bytes and the BLAKE3 address.
+   The size limit is 256 MiB including the header, path and length fields.
+3. Keep the address with the trusted parent record. Use `objects.put` from `std:storage/objects` to publish the encoded bytes.
+   The caller chooses the file name. The store treats the contents as opaque bytes.
+4. Read the object with `objects.read_bounded(path, codec.MAX_RESOURCE_SIZE, allocator)`.
+   Call `codec.decode_resource(bytes, expected_digest)` with the address from the trusted parent.
+   Keep the input buffer alive and unchanged while using the decoded path or data.
+
+See the [resource fixtures](../tests/source_codec.fm) and [round trip with captured inputs](../tests/structured_snapshot.fm).
+For the exact byte layout, see the [schema 1 vectors](../src/md/data/source_store.md#schema-1-fixtures).
+
 ## Use the structured source archive
 
 Verify the archive against the SHA-256 digest from a trusted release channel before extraction.
