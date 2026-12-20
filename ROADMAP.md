@@ -5,7 +5,7 @@ Each step adds one capability to a compiler that works, and has the measures tha
 ## Now
 
 - **Separate source data from compiler state.** Give editors and tools one structural model in the standard library. Keep the text reader and direct compilation through the same checker. See [source architecture](src/md/features/source_architecture.md).
-- **Group build tools by domain.** Move the build tools with their consumers. Check library boundaries in `formulatool check` and remove the build inspector's compiler imports. See [module ownership](src/md/features/source_architecture.md).
+- **Isolate build inspection from compiler internals.** Move capture adapters into the compiler. Let external programs read reports with standard library imports alone. See [module ownership](src/md/features/source_architecture.md).
 
 - **0.24: freeze the language.** Document ownership, lifetimes, aliasing and concurrency in the [language reference](site/guide/index.html). Classify each disputed case as defined, target-specific, rejected or undefined and test each guarantee.
 - **0.24: make compiler failures reproducible.** Run [differential fuzzing](src/md/infrastructure/fuzzing.md) continuously and retain minimized regressions for every compiler fix. Require two million distinct completed seeds, stress tests for malformed and deeply nested inputs, and no open wrong-code or internal compiler errors.

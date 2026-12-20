@@ -82,9 +82,10 @@ Use `Allocator` arguments, explicit lifetimes, deterministic iteration and indep
 At the baseline, `library/devenv/build_report/binary.fm` imports `formula:checker`, `formula:codegen` and `formula:commands`.
 `build_view` also imports compiler code. Renaming directories alone cannot remove those dependencies.
 Separate immutable report data and producer callbacks from compiler adapters. Exercise the report reader without the `formula:` collection.
-Extend `tools/formulatool/src/commands/check.fm` beside the existing boundary checks.
-Inspect actual imports, aliases and relative paths. Ignore comments and string examples. Exercise an embedded driver separately.
-Reject new library-to-compiler edges. Ratchet the measured existing edges down to zero. Do not exempt a directory indefinitely.
+`tools/formulatool/src/commands/stdlib_boundary.fm` uses the token stream from `check.fm` for direct, aliased and relative imports.
+It ignores comments and string examples. Exercise an embedded driver separately.
+The initial list allows 34 file-target pairs in 14 files after the build module move. Each pair permits a single import.
+Remove each entry with its import. Do not exempt a directory. Test the rule in `tests/formulatool_stdlib_boundary.fm`.
 
 Other extraction candidates require evidence:
 

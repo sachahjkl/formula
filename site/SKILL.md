@@ -327,7 +327,7 @@ Use `reflect.migrate` only for converting record **values**.
 Compiled from `tools/formulatool/`. `--help` lists each command, `<command> --help` its flags, and `--root <folder>` names the repository (`.` by default):
 
 - `duplicates src tools`: Compare procedure bodies across both folders. The report names both locations. Bodies shorter than 32 tokens are excluded.
-- `check`: Validate `CHANGELOG.md`, `changelog.d/` fragments, `ROADMAP.md`, `library/` `Allocator` API rules (`stdlib_api_check`), and repository hygiene (`repo_hygiene_check`).
+- `check`: Validate `CHANGELOG.md`, `changelog.d/` fragments, `ROADMAP.md`, `library/` allocator and compiler import rules (`stdlib_check`), and repository hygiene (`repo_hygiene_check`).
 - `duplicates <folders...>`: Report matching procedure bodies with both source locations.
 - `build [--release]`: Bootstrap the zero-C seed and pure-Formula fixed points (`build/formula-debug` and `build/formula`).
 - `test [--release]`: Run all `tests/*.fm` and `tests/language/*.fm` files, examples, self-hosting fixed points, `self_tool`, docs, and static site verification on self-hosted `build/formula`.
