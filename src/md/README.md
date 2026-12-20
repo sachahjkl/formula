@@ -55,6 +55,7 @@ The primary compiler in `src/` is written in pure Formula, targets x86-64 (Linux
 - [features/formatting.md](features/formatting.md): assignment groups and spacing around loops and procedures
 - [features/type_data.md](features/type_data.md): collection literals, implicit iteration, type descriptors and source migration
 - [features/simplify.md](features/simplify.md): checked, opt-in rewrites of current source idioms
+- [features/structured_source.md](features/structured_source.md): proposed structured input, content-addressed definitions, divergent history, virtual views and checked edits for people and agents.
 - [features/yield_blocks.md](features/yield_blocks.md): local computation of one element in a computed array
 - [features/value_blocks.md](features/value_blocks.md): block values, conditional expressions and migration boundaries
 - [features/inferred_array_literals.md](features/inferred_array_literals.md): inferred array lengths and the boundary between parsing and migration.

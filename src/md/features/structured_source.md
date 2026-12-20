@@ -1,0 +1,393 @@
+# Structured source and content-addressed programs
+
+**Proposal.** Keep one Formula language with two source representations: `.fm` text and a persistent syntax graph.
+Give a person and an agent the same operations on the same checked revision.
+Let either one open a program at a declaration, change it in isolation and bring the result back to the project.
+
+This is an investigation under the [language freeze](../../../ROADMAP.md). No new syntax, command, storage format or compatibility promise follows from this design.
+The examples below describe proposed behavior. The first experiment can run entirely outside the release compiler.
+
+## The case that decides the design
+
+A developer opens `layout_compute` and expands the procedures it calls, across three modules.
+An agent tries a different allocator in that slice. Another agent renames a helper and moves it to a new module.
+The developer keeps reading the first revision. All three can build their own revision.
+
+When the results arrive, the developer wants answers to four questions:
+
+1. Which declaration moved? Which calls now reach a different implementation?
+2. Can I keep the move and only one of the allocator changes?
+3. What else must change to build that combination on Linux and Windows?
+4. Can I run the old program again after both branches have advanced?
+
+Today a file path and a byte range lose their meaning after the move. A qualified name can fail even before the move.
+A content hash can recover the old bytes, but cannot tell us which of two identical helpers moved.
+We need separate answers for identity, content, binding and history.
+
+A small counterexample already lives in [the file privacy test](../../../tests/private_file.fm).
+In one module, [first.fm](../../../tests/private_files/first.fm) has a private `grow` that adds one.
+[second.fm](../../../tests/private_files/second.fm) defines the module's `grow` that doubles its argument.
+[third.fm](../../../tests/private_files/third.fm) has a private `grow` that subtracts one.
+The three calls to `grow(10)` return 11, 20 and 9. `formula impact tests/private_file.fm private_files.grow` reports an ambiguous declaration.
+
+A continuous view must show all three definitions. Selecting any call must identify exactly one of them.
+Moving `first` into the scope of `second` can silently change the result from 11 to 20. Both versions type-check.
+**A successful type check alone cannot certify a move.** Compare bindings before and after the edit.
+
+## Evidence from Modus
+
+The following observations refer to Modus revision `75bb7574e`. Its [original intent](https://github.com/sachahjkl/modus/blob/75bb7574e7a5c22d072b4c7adbafe9ed5a13e127/src/md/features/codebase_ast.md) describes the earlier editor.
+Two different formats survive in the source.
+
+- [`modus:ast_codebase`](https://github.com/sachahjkl/modus/tree/75bb7574e7a5c22d072b4c7adbafe9ed5a13e127/src/library/modus/ast_codebase) stores `MODASTCB`.
+  A `Node_Id` indexes a local pool. A definition has a BLAKE3 digest. A separate table associates names with definitions.
+  The hash walk assigns lexical slots to local bindings. `Def_Ref` carries the digest of the referenced definition.
+  Editing a body propagates new hashes to callers. The editor supports typed holes and projects the tree into editable tokens.
+  The language has 13 node kinds. Its emitters target C and Lex. The pool index does not survive arbitrary edits as a durable identity.
+- [The Formula application `code`](https://github.com/sachahjkl/modus/tree/75bb7574e7a5c22d072b4c7adbafe9ed5a13e127/src/modules/applications/code) stores `MODFMAST`.
+  `formula_ast.fm` models procedures, structures, enumerations and constants. Expressions, type annotations and some bodies still contain text.
+  `decl_recompute_hash` reads those strings. Changing a parameter spelling in an expression can change its hash.
+  `main.fm` writes a whole module object and emits source for language analysis. Calls do not select immutable definitions by digest.
+  `formula_editor.fm` projects a whole module, folds declarations, navigates to definitions and keeps up to 32 undo snapshots.
+  An edit after undo truncates the redo sequence. Storage generations can preserve older module bytes independently.
+- [Modus workspace storage](https://github.com/sachahjkl/modus/blob/75bb7574e7a5c22d072b4c7adbafe9ed5a13e127/src/md/features/workspace_storage.md) separates mutable workspaces from immutable `MODTREEC` snapshots.
+  It provides a useful host for objects. It has no knowledge of Formula binding, scope or merge conflicts.
+
+Keep the first model's separation of content and names, the second editor's direct manipulation and the store's distinction between drafts and snapshots.
+Neither binary format can express a complete Formula project. Neither editor records a persistent graph of alternative declaration revisions.
+
+[Unison](https://www.unison-lang.org/docs/the-big-idea/) shows what immutable references buy: old callers survive a replacement and upgrades can proceed in stages.
+Its [treatment of recursive groups](https://www.unison-lang.org/docs/language-reference/hashes) avoids circular hash definitions.
+Formula also has named types, mutable global storage, foreign linkage and compile-time observation of source.
+Those facts limit which names and identities we can erase.
+
+## What an address means
+
+A declaration is the usual unit of selection, exchange and history. A module remains the unit of shared scope.
+A source unit carries the rules that currently belong to one file. A view chooses what to display.
+
+| Question | Representation | Lifetime |
+| --- | --- | --- |
+| Which declaration did I edit? | Persistent declaration ID within a project lineage | Across moves, renames and revisions |
+| Which occurrence did I select? | Declaration ID, occurrence ID and base snapshot | Across edits that preserve that occurrence |
+| What exact source did I receive? | Digest of a lossless source object | Immutable |
+| What does this name denote here? | Checked binding in a specific snapshot and configuration | Until an input changes |
+| Which implementation and dependencies did I select? | Digest of a resolved definition or recursive group, plus member slot | Immutable within the encoding version |
+| Which project did I build? | Project snapshot digest and build inputs | Independent of branch names |
+| How did the project get here? | Revision with a snapshot and zero or more parent revisions | Immutable |
+
+A branch is a mutable reference to a revision. Two commits with different parents can select the same snapshot.
+Keep author, time, branch names and editor layout out of source content. Opening, sorting or folding a view creates no program revision.
+
+### Identity under editing
+
+Allocate IDs outside the compiler's temporary arenas. Never derive them from paths, names, source offsets or a traversal number.
+Keep occurrence IDs in a separate map so identical syntax can share storage.
+Two uses of `x` in `x + x` need two selectable occurrences even if they share one immutable leaf.
+
+- Move or rename: retain the declaration ID. Preserve the IDs of subtrees moved with it.
+- Copy: allocate fresh identities. A subsequent edit of the copy cannot edit the original.
+- Replace: retain the enclosing declaration when the operation identifies it. Retire deleted occurrences. Refuse edits to retired IDs.
+- Split or combine: record the old and new IDs in the operation. Ask which declaration continues the old identity if that choice affects clients.
+- Import plain text: use an existing identity map when available. Otherwise establish a new lineage. A similar body is evidence for a suggested match only.
+
+An immutable snapshot maps identities to exact objects. A request for an old revision follows that map, never the current branch.
+Keep random IDs out of code generation order, mangling, runtime type numbers and debug paths.
+Independently importing the same `.fm` tree can produce different editor IDs. Its source digests and compiler output must still agree.
+
+### Content addressing at two levels
+
+**Source objects** retain the syntax that people can edit. Preserve literal spelling, comments, documentation, attributes, directives, inactive arms and their order.
+Preserve enough trivia to reproduce untouched files byte for byte. Attach comments to explicit token boundaries.
+A change to a comment changes the source digest. It does not automatically invalidate all machine code.
+
+**Resolved objects** describe a checked selection. For eligible definitions, encode local references by lexical binding and external references by the selected target.
+Keep an ordered mapping from each use to its target, including the selected overload. A set of dependencies loses information: `f(g(x))` differs from `g(f(x))`.
+
+Consider these definitions:
+
+```formula
+square :: proc(x: int) -> int { return x * x }
+fourth_power :: proc(x: int) -> int { return square(square(x)) }
+```
+
+In a configuration where the names have no other observable role, the resolved objects can look like this.
+The labels stand for digests. The notation is explanatory.
+
+```text
+A = procedure(int -> int, multiply(parameter 0, parameter 0))
+B = procedure(int -> int, call(A, call(A, parameter 0)))
+
+snapshot S0: square ID -> A, fourth_power ID -> B
+snapshot S1: square ID -> C, fourth_power ID -> D = ... call(C, call(C, ...))
+```
+
+An edit to `square` can leave the source object for `fourth_power` intact. Its resolved object changes because its calls select `C`.
+A pinned reader of `S0` still reaches `A`. This avoids rewriting every caller's source on each edit.
+Within a normal Formula build, re-resolve by the existing language rules. Never silently keep an old callee when the text binds a new one.
+Selecting two versions of one dependency inside a program requires an explicit, representable module arrangement.
+
+Start with an exact conservative encoding. Elide a name only after proving which observers cannot see it.
+Parameter names can participate in named arguments. Field names, reflection, linkage, `#location`, procedure names and generated source can expose spelling.
+Alpha normalization is useful for comparisons even when it cannot justify reuse.
+Equality of encoded trees makes no claim about the equivalence of arbitrary programs.
+
+**Sharing bytes never merges language identities.** Named `Position` and `Velocity` records remain distinct even with identical fields.
+Two equal global initializers can allocate different storage. Two procedures can have observable addresses.
+Record nominal references, storage ownership and exported identities in the checked context.
+If a dependency cannot be described completely, retain its source and require a fresh check.
+
+### Recursion and incomplete knowledge
+
+Compute strongly connected components of the resolved dependency graph. Hash components in dependency order.
+Encode internal edges by member slot and external edges by component digest and slot.
+Start with deterministic member order from canonical source units and declaration order.
+Reordering members can then change a group digest. Accept that missed sharing before attempting a canonical graph labeling algorithm.
+A change to one member invalidates the group. Reject illegal cycles with the ordinary checker.
+
+Keep source references, checked uses, compile-time inputs and possible runtime calls distinguishable.
+An indirect call can have unknown targets. An inactive branch has syntax without a checked target in this configuration.
+A draft can have unresolved names. Expose incomplete coverage to queries. Never turn a missing edge into proof of independence.
+
+## What survives when physical files disappear
+
+Preserve the [language rules](language.md) and [module model](modules.md) in both inputs.
+A user can hide source units in a continuous view. The build still needs their meaning.
+
+| Existing observation | Representation in the structured input |
+| --- | --- |
+| `@(private = "file")` and local import aliases | Retain a logical source unit with its own bindings and visibility. Preserve shadowing. |
+| Module membership and relative imports | Keep the collection, module path, unit path and import spelling. Resolve against the selected project tree. |
+| Target suffixes, build tags and `#if` | Keep all alternatives. Apply the same selection rules as the text loader for each target. |
+| Declaration order, startup, teardown and compile-time insertion | Record canonical unit and declaration order. A move that changes this order is a program edit. |
+| `#file`, `#line`, `#location`, `#caller_location` | Use the canonical source projection and logical paths. A view maps those places back to its visible occurrences. |
+| `#load`, build inputs and resources | Record the declared path, bytes and provenance. Retain non-Formula objects with the project. |
+| `#code`, `#insert`, `#run`, `#config` | Preserve original syntax. Track expansion sites, generators, configuration and observed inputs separately. |
+| Foreign names, exports, reflection and debugging | Preserve observable names, calling conventions, layouts and source maps. Check the public surface after a rewrite. |
+
+A virtual view can show one declaration twice and a declaration can appear in no view.
+Neither choice changes `#line`. A real insertion above a declaration in its canonical unit can change `#line` and therefore program output.
+Formatting is an edit when a program observes its locations.
+
+For generated code, retain both the expansion location and the producing expression. Direct an edit to the generator or its input.
+A generated occurrence without a writable origin is read-only. Running a generator requires the same authority as running it from text.
+See [metaprogramming](metaprogramming.md). A query that promises no execution must report absent generated facts.
+
+The first implementation keeps logical file scopes. Removing them, introducing pinned calls in the language, or changing name lookup requires a separate language decision.
+The three `grow` declarations show why flattening a module into a single string fails.
+
+## Two readers, one compiler
+
+```text
+.fm bytes -> lexer -> parser ----------------------+
+                                                   v
+source objects -> validate -> materialize -> canonical source unit
+                                                   |
+                                 ordinary checks and instantiation
+                                                   |
+                                 IR, code generation and linking
+```
+
+Keep the common boundary before semantic checking. A structured input must never supply trusted type IDs, symbol indexes, layout decisions or prechecked IR.
+
+[The loader](../../checker/loader.fm) already has `load_synthetic_file` for in-memory text and `commit_source_file` for a parsed file.
+Use a canonical text projection as the first differential oracle. Exercise the normal module discovery, tag selection and input accounting.
+A synthetic file alone does not model all of these. Keep the text reader as a permanent independent reference.
+
+For direct ingestion, construct the same logical unit after validating the structured syntax. Materialize token spellings, spans and node ranges where a consumer needs them.
+[The parser](../../../library/lang/parser/parser.fm) stores source, tokens and nodes together. `Ast_Node` has a 48-byte layout with kind-specific field meanings.
+Existing checks and [rename](../../checker/rename.fm) read token positions and source slices. Inventory those reads before changing the boundary.
+A binary dump of these structs freezes arena indexes, compiler layout and incidental parsing decisions.
+
+Derive all parser summaries again, including imports and possible compile-time work. Validate child roles, source spans, list order and declaration attributes.
+A payload that presents one source spelling and a different tree must fail. Derive both from one authoritative lossless representation.
+Compare direct ingestion against reparsing its projection before trusting the reader on a new syntax kind.
+Keep large identity maps, history and indexes out of the hot compiler records. Ordinary text builds must require no database or editor process.
+
+### Reuse must account for observations
+
+Separate a source digest, a checked dependency summary and a build cache key.
+A correct build key also covers the compiler, target, CPU, ABI, options, collection resolution, configuration, libraries and observed build inputs.
+Include the selected revision of every consumed fact. An untracked external observation prevents reuse of the affected result.
+
+A body edit can affect callers through inlining, polymorphic instances, constants, inferred effects and compile-time evaluation.
+A type layout change can reach code that never names the type directly. A comment can change a recorded source place.
+Start by checking the whole affected project. Narrow invalidation only against clean rebuilds and the [existing evidence for program properties](../infrastructure/program_properties.md).
+
+## Storage and recovery
+
+Use a portable object model that works in a host directory, in an archive and over the Modus store.
+Start with the project's BLAKE3 implementation for object addresses. Specify a distinct domain, schema version and object kind for each encoding.
+Use explicit lengths, integer widths, byte order and canonical ordering. Preserve order where the language observes it.
+Publish test vectors before another implementation writes the format. A digest identifies bytes; it grants no access or execution rights.
+
+```text
+branch -> revision { parents, snapshot, change description }
+           snapshot -> modules, unit order, declaration map, inputs, package selections
+             module -> source units -> declarations -> syntax objects
+             inputs -> assets, declared data and build definitions
+checked result (snapshot, configuration) -> bindings, dependency groups, diagnostics
+local state -> drafts, selections, view queries, indexes, caches
+```
+
+Store small nodes together. Start with one independently addressable source object per declaration and separate unit framing for shared trivia and directives.
+A nested occurrence remains selectable without a separate disk object. Compare whole-declaration writes with subtree sharing on real edit traces.
+Avoid one file per node. A pack index can move bytes during compaction without changing their address.
+
+**Publish the root last.** Write and verify new objects, make them durable, then replace the branch head only if it still names the expected parent.
+A crash before publication leaves the old head usable. A competing writer leaves a proposal against the old base.
+A reader pins its snapshot for the duration of a query, build or debug session.
+
+Keep a recoverable draft separately from accepted revisions. Coalesce keystrokes without discarding explicit checkpoints.
+Retain branch heads, user pins, active readers, pending transactions and recoverable drafts during collection.
+State the retention policy before pruning unreachable objects. An old address cannot recover bytes that no store retains.
+
+Treat imported objects as untrusted input. Bound sizes, nesting, decompression and total traversal work. Refuse unknown versions, missing children and malformed indexes.
+Syntax containment must be acyclic. Recursion belongs to the binding graph. Verify the requested digest before exposing an object.
+A partial checkout can browse available declarations. A build must identify missing inputs instead of consulting an unrelated working tree.
+
+### Interchange with Git and plain text
+
+One representation owns a given working revision. Avoid two independently writable mirrors with implicit last-writer-wins synchronization.
+Export deterministic `.fm` files with real module boundaries, aliases, build tags, assets and canonical paths. A stock compiler must build the export.
+A separate optional identity map can accompany a round trip. Plain text alone cannot recover every edit lineage.
+
+For external edits, compare the export base, the new text and the current snapshot. Reconcile unambiguous changes and show competing matches.
+A project can keep Git as its publishing history. A native store can exchange missing immutable objects from selected roots.
+Preview the reachable private definitions and resources before exporting a slice. Sharing a root can disclose more than the displayed declaration.
+
+## Editing a program through views
+
+The editor belongs in the Formula distribution, alongside the build inspector. The graph and operations must also work in a headless client.
+The compiler owns language meaning. A workspace service owns objects, revisions, queries and transactions.
+An editor owns the projection, selection and navigation history. The kernel of the compiler needs no window or branch manager.
+
+A continuous document is an ordered query over a pinned snapshot. It can contain:
+
+- every module, with folded declarations and a visible scope boundary;
+- a type, its constructors, readers, writers and tests across modules;
+- a call path expanded inline, with links back to a previously visited recursive component;
+- a feature rooted at several procedures, with incoming users at the boundary;
+- the changed signatures, affected callers and diagnostics between two snapshots;
+- a saved query such as public procedures taking an allocator with a possible filesystem write.
+
+Each visible span maps to its origin, occurrence and revision. A repeated occurrence can have several screen positions.
+A heading, an ellipsis and a synthesized qualifier have no editable source span. Show which scope receives a new declaration.
+Dragging a row to sort a personal view changes only the view. Moving a declaration across a scope boundary requests a checked edit.
+
+Support ordinary typing, paste and structural operations together. A typed hole carries an expected syntactic role and, when available, an expected type.
+An incomplete paste can stay as a recoverable text fragment. Never discard input to keep a tree well formed.
+A draft can show the last checked bindings with their revision and a visible stale state.
+An unresolved hole cannot become a default value in an executable. Preserve the last successful build separately.
+
+Keep cursor anchors on occurrences. If an edit removes the selected node, move to its nearest surviving enclosing node and explain the invalidation.
+Freeze the visible order during an edit that changes query membership. Refresh the results at the edit boundary.
+Otherwise a procedure can disappear under the cursor as soon as the user fixes the error that selected it.
+
+Workers read storage, update indexes, analyze revisions and prepare projections. The interface renders visible rows from immutable results.
+Discard a late result for another revision. Use the existing [LPF revision and edit rules](lpf.md) for text clients.
+A projected document needs an origin map before it can accept range edits. A selection across disjoint origins cannot become one contiguous text replacement.
+
+## Operations for people and agents
+
+Start with the questions behind `find`, `impact`, `diff`, `explain` and rename.
+Return structured data from a shared implementation. A human picks a row; an agent passes the same handle.
+A handle includes the project, snapshot, declaration, optional occurrence and configuration. A digest alone does not grant permission to edit.
+
+| Operation | Useful result |
+| --- | --- |
+| Find by name, type, signature, effect or source pattern | Stable candidates with scope and evidence. Give all candidates for ambiguous names. |
+| Inspect a declaration | Source, signature, visibility, origins, version history and selected dependencies. |
+| Trace uses | Reads, writes, calls, type uses and compile-time observations, with direct edges and paths distinguished. |
+| Re-root a view | A slice with chosen roots, direction, edge kinds, depth, cut points and unexplored edges. |
+| Plan a change | Expected old bindings, edits, new requirements, public changes, affected tests and unresolved choices. |
+| Compare revisions | Moves, copies, insertion order, body changes and changed bindings, including unchanged source with a new target. |
+
+Bound each query by work and output size. Tie continuations to a snapshot. A frontier cut by a limit differs from an empty result.
+Return the evidence path for a reported effect. Keep unknown calls and excluded configurations visible.
+An agent can fetch signatures first and individual bodies on demand. The context cost then follows the question instead of the size of the containing files.
+
+### Re-rooting has three different meanings
+
+1. **Explore.** Start at `layout_compute` and follow outgoing calls. Switch direction to see its callers. No program changes.
+2. **Build a slice.** Select roots for a test, demonstration or benchmark. Include required types, data, initialization, resources and compile-time inputs.
+   Report missing host services, foreign libraries and runtime dispatch. A reachable call graph alone does not define a runnable program.
+3. **Extract a module.** Move ownership of a selected set. Preserve behavior at the boundary or present the semantic changes for a decision.
+
+For example, extract `layout_measure` and `layout_compute`. Both use a private helper. The renderer also calls that helper.
+Compute the incoming and outgoing edges of the proposed set. Keep mutually recursive members together unless an explicit new boundary breaks the cycle.
+Classify each dependency as owned, shared, external, generated or unresolved.
+Offer choices for the shared helper: keep it in its original scope with an accessible interface, move its other users, or introduce a shared module.
+Do not silently widen visibility, duplicate mutable state or create an import cycle.
+
+Re-resolve the candidate. Compare old and new targets for every retained use, including implicit selections and named arguments.
+Show changes to exported names, initialization, observable source locations, layouts and effects.
+When evidence is incomplete, mark the operation as an unverified proposal. Preserve the old root.
+
+## Divergence, review and publication
+
+An experiment on one declaration is a branch of a coherent project snapshot. Unchanged objects remain shared.
+This gives a procedure its own visible history without asking the compiler to assemble a moving collection of independent heads.
+
+```text
+base P0: measure M0, compute C0, draw D0
+     |-- P1: measure M0, compute C1, draw D0    allocator experiment
+     |-- P2: measure M0, compute C2, draw D0    SIMD experiment
+     +-- P3: measure M1, compute C0, draw D0    new measurement API
+
+candidate P4, parents P1 and P3: measure M1, compute C1, draw D0
+```
+
+The same `C1` source can require a different resolved object under `M1`. The candidate can also fail to type-check.
+Keep both parents available. An author can transplant one edit into a new candidate and leave the other proposal open.
+Undo followed by a new edit preserves the abandoned checkpoint as a sibling until the retention policy releases it.
+
+A transaction progresses from a pinned base through a draft, a reviewed plan, a checked candidate and a conditional publication.
+Cancellation or a failed check leaves the published head intact. Store failed experiments under explicit draft references.
+Separate read, edit, execute and publish permissions. A search or a proposed move must never implicitly execute project code.
+
+Use a three-way merge against the common base. Match declarations by persistent identity and operations by origin.
+A rename and a body edit can combine. Two independent insertions at the same ordered position can conflict.
+Delete versus edit, two moves to different owners and different choices of callee need explicit resolution.
+A textually disjoint edit can add an overload that changes an existing call. Recheck the combined snapshot even after a clean structural merge.
+
+A plan records the facts it read as well as the objects it writes. If the head changes, recompute affected facts on the new base.
+A newly introduced shadowing declaration can invalidate a plan without touching any selected node.
+Never apply a stale byte range or choose an arbitrary winner. Report the changed precondition and retain the original proposal.
+Publish only the snapshot that passed the selected checks. Attach results to that exact snapshot, target and compiler revision.
+
+## Experiments and rejection criteria
+
+Run the experiments in increasing order of commitment. Each one has a useful result even if the next one fails.
+
+1. **Virtual views over text.** Use the three `grow` declarations as the first fixture. Select each call, trace its uses and rename one private procedure.
+   Verify that only its references change. Reject the silent rebinding move. Exercise [location reporting](../../../tests/location_of_declaration.fm) and [rename](../../../tests/checker_rename.fm).
+2. **Lossless snapshot.** Import real modules with comments, inactive branches, file-local names, resources and generated declarations.
+   Recover untouched bytes exactly. Copy one of two identical helpers, move the other and verify their independent histories.
+   Interrupt each publication step and open the last durable head. Recover a draft after restart.
+3. **Two compiler inputs.** Compare checked bindings, diagnostics and source spans for valid and invalid programs.
+   Compare executable bytes with identical paths and options in debug and release, with one and sixteen threads.
+   Repeat with different storage order, pack layout, editor IDs and view order. Reject any difference caused by those details.
+4. **Agent transactions.** Reproduce the allocator, SIMD and measurement branches. Include a stale plan, a delete versus edit, a hidden rebinding and a recursive group.
+   Restore the base after merging. Verify that every retained branch builds or reproduces its original diagnostics.
+5. **Whole projects.** Import the Formula compiler, export plain source and verify self-hosting through both readers.
+   Exercise Trame and Modus with their real build inputs. Compare target selection on Linux and Windows.
+   Rebuild a retained snapshot on a second machine without the original working directory.
+6. **Costs.** Compare against text on the same revision and hardware. Measure cold open, first visible declaration, edit to diagnostics, query latency, peak memory,
+   bytes written per edit, retained bytes per revision and garbage collection under active readers. Report median and tail latency.
+   Compare an isolated body edit, a shared type change and a configuration change. Use [the compiler speed budget](../infrastructure/speed_budget.md) for ordinary builds.
+
+Keep a minimized regression for every divergence. Include malformed encodings, duplicate IDs, cycles, torn writes, missing objects and large valid inputs.
+A structural reader that bypasses a language check, changes source-visible behavior or makes normal text builds depend on a store cannot ship.
+
+## Decisions to leave open
+
+- **Granularity.** Measure a per-declaration object with an occurrence map against persistent subtrees. Use edits to large procedures and repeated copies to expose the costs.
+- **Scope.** Keep logical source units until real programs demonstrate an operation they cannot express. A continuous editor does not require abolishing file privacy.
+- **Pinned dependencies.** Keep exact selections in snapshots. Investigate simultaneous versions only with a real consumer and an explicit account of nominal types, globals and foreign symbols.
+- **Canonicalization.** Begin with conservative equality. Require counterexamples and differential tests before excluding an observable field from an address used for reuse.
+- **Distribution.** Compare an optional identity map in Git with native object exchange. Require a plain source escape path in either case.
+- **Compiler boundary.** If direct decoding adds more validation cost or maintenance risk than it saves, retain the graph and compile its canonical projection.
+  The editor, history, agent transactions and semantic queries still work.
+
+Before 1.0, identify which existing language observations require preservation. A working structured editor, a public binary format and a new version-control protocol are separate release decisions.
