@@ -2,12 +2,15 @@
 
 #import "formula:checker"
 #import "std:bytes"
-#import "std:encoding/base"
 #import "std:hash/blake3"
+#import "std:lang/lexer"
+#import "std:lang/parser"
 #import "std:lang/source"
+#import "std:lang/source/codec"
 #import "std:memory"
 #import "std:os"
 #import "std:path"
+#import "std:storage/pack"
 #import "std:testing"
 
 @(test)
@@ -51,107 +54,160 @@ main :: proc() -> int { return 7 if target.DEBUG else 8 }
 	graph, read := checker.read_frozen_syntax(data, string(pin[:]), allocator)
 	if !testing.expect(test, read, "Read the frozen fixture") do return
 
-	count := checker.frozen_table_count(&graph)
-	replay, initialized := checker.replay_begin(count, allocator)
-	if !testing.expect(test, initialized) do return
-	rebuilt, copy_error := bytes.clone(data, allocator)
-	if !testing.expect_value(test, copy_error, .None) do return
-	physical, synthetic: int
+	count := checker.frozen_file_count(&graph)
+	entries, opened := pack.open_ordered(data, blake3.hash_bytes(data), allocator)
+	if !testing.expect(test, opened, "Read the pack in file order") do return
+	cursor, file_count, physical, synthetic, foreign_blocks: int
 
-	for index in 0..<count {
-		expected, has_unit, found := checker.frozen_table(&graph, index)
-		if !testing.expect(test, found, "Find the original wire tables") do return
+	for index in 1..<len(entries) - 1 {
+		file := entries[index]
+		if bytes.unchecked_get_u16_le(file.data[6:]) != u16(codec.Metadata.File) do continue
+		metadata, metadata_failure := codec.decode_metadata(.File, file.data, file.key)
+		if !testing.expect_value(test, metadata_failure, .None) do return
+		expected      := entries[index - 1]
+		syntax_offset := bytes.index(metadata, expected.key[:])
+		if !testing.expect(test, syntax_offset >= blake3.DIGEST_SIZE, "Link the preceding syntax record") do return
+		unit_key := metadata[syntax_offset - blake3.DIGEST_SIZE:syntax_offset]
+		empty_key: blake3.Digest
+		has_unit   := !bytes.equal(unit_key, empty_key[:])
+		file_count += 1
+		captured, accepted := checker.capture_syntax(&graph, u32(file_count), allocator)
+		if !testing.expect(test, accepted, "Capture each frozen origin") do return
+		encoded, digest, failure := codec.encode_syntax(captured, allocator)
+		if !testing.expect_value(test, failure, .None) do return
+		testing.expect_value(test, digest, expected.key)
+		testing.expect(test, bytes.equal(encoded, expected.data), "Capture preserves the canonical syntax bytes")
+		retained: checker.Source_File
+		if !testing.expect(test, checker.replay_syntax(captured, &retained, allocator), "Replay the captured syntax into native tables") do return
+
+		for node, slot in captured.nodes {
+			if node.category != .Decl_Foreign do continue
+			foreign_blocks += 1
+			testing.expect_value(test, source.child_mask(node.category), u8(1))
+			testing.expect(test, node.operands[1] > 0 && int(node.operands[1]) < len(captured.tokens), "Keep the library token ordinal")
+			testing.expect_value(test, retained.ast.nodes[slot].kind, parser.Node_Kind.Decl_Foreign)
+			testing.expect_value(test, retained.ast.nodes[slot].b, node.operands[1])
+		}
+
 		if has_unit {
-			physical += 1
+			physical    += 1
+			unit, found := checker.frozen_next_unit(&graph, &cursor, allocator)
+			if !testing.expect(test, found) do return
+			testing.expect_value(test, unit.origin, captured.origin)
+			if physical == 1 do capture_sparse_tables(test, captured, &retained.ast, allocator)
 		} else {
 			synthetic += 1
+			if synthetic == 1 do expect_sparse_graph(test, entries, index, captured, &arena)
 		}
-		captured, accepted := checker.capture_syntax(&graph, u32(index + 1), allocator)
-		if !testing.expect(test, accepted, "Capture each frozen origin") do return
-
-		for node in captured.nodes {
-			if node.category == .Decl_Foreign {
-				testing.expect_value(test, source.child_mask(node.category), u8(1))
-				testing.expect(test, node.operands[1] > 0 && int(node.operands[1]) < len(captured.tokens), "Keep the library token ordinal")
-			}
-		}
-
-		start       := int(uintptr(raw_data(expected)) - uintptr(raw_data(data)))
-		destination := rebuilt[start:start + len(expected)]
-
-		for &item in destination do item = 0xff
-
-		if !testing.expect(test, checker.replay_file(&replay, captured, destination, allocator), "Replay the captured tables") do return
-		testing.expect(test, bytes.equal(destination, expected), "Replay preserves the original frozen bytes")
-		if has_unit && physical == 1 do capture_sparse_tables(test, data, expected, captured, allocator)
 	}
 
+	testing.expect_value(test, file_count, count)
 	testing.expect(test, physical > 0 && synthetic > 0, "Cover physical and synthetic origins")
-	direct, loaded := checker.read_frozen_syntax(rebuilt, string(pin[:]), allocator, replay)
-	if !testing.expect(test, loaded, "Adopt nodes generated from canonical records") do return
-	encoded, written := checker.encode_frozen_syntax(&direct, &arena)
+	testing.expect_value(test, foreign_blocks, 1)
+	encoded, written := checker.encode_frozen_syntax(&graph, &arena)
 	testing.expect(test, written && bytes.equal(encoded, data), "Re-encode the replayed graph without changing any input")
-	_, unrelated := checker.read_frozen_syntax(data, string(pin[:]), allocator, replay)
-	testing.expect(test, !unrelated, "Reject retained tables from a different buffer even when both digests match")
 	_, zero     := checker.capture_syntax(&graph, 0, allocator)
 	_, past_end := checker.capture_syntax(&graph, u32(count + 1), allocator)
 	testing.expect(test, !zero && !past_end, "Reject origins outside the graph")
 }
 
-capture_sparse_tables :: proc(test: ^testing.T, data, tables: []u8, original: source.Syntax, allocator: Allocator) {
+capture_sparse_tables :: proc(test: ^testing.T, original: source.Syntax, dense: ^parser.Ast, allocator: Allocator) {
 	if !testing.expect_value(test, original.options & (source.EXPLICIT_NODE_IDS | source.EXPLICIT_TOKEN_IDS), u32(0)) do return
-	// Keep the native table slots and replace the two empty maps with descending IDs.
-	end := int(uintptr(raw_data(tables)) - uintptr(raw_data(data))) + len(tables)
-	buffer, failure := memory.make_slice_non_zeroed(u8, len(data) + 4 * (len(original.nodes) + len(original.tokens)), allocator)
-	if !testing.expect_value(test, failure, .None) do return
-	writer := bytes.writer_make(buffer)
-	_       = bytes.write_bytes(&writer, data[:end - 8])
-	_       = bytes.write_u32_le(&writer, u32(len(original.nodes)))
+	sparse := sparse_syntax(original)
 
-	for slot in 0..<len(original.nodes) {
-		id := source.MAX_LOCAL_ID - u32(slot) if slot != 0 else u32(0)
-		_   = bytes.write_u32_le(&writer, id)
+	encoded, digest, failure := codec.encode_syntax(sparse, allocator)
+	if !testing.expect_value(test, failure, .None) do return
+	captured, decode_failure := codec.decode_syntax(encoded, digest, allocator)
+	if !testing.expect_value(test, decode_failure, .None) do return
+	testing.expect_value(test, captured.root, sparse.root)
+	testing.expect_value(test, captured.error_token, sparse.error_token)
+	testing.expect_value(test, captured.nodes[0].identity, u32(0))
+	testing.expect_value(test, captured.nodes[0].token, sparse.nodes[0].token)
+	retained: checker.Source_File
+	if !testing.expect(test, checker.replay_syntax(captured, &retained, allocator), "Replay the sparse captured syntax") do return
+	testing.expect_value(test, retained.ast.root, dense.root)
+	testing.expect_value(test, retained.ast.error_token, dense.error_token)
+	if !testing.expect_value(test, len(retained.ast.nodes), len(dense.nodes)) ||
+	!testing.expect_value(test, len(retained.ast.tokens), len(dense.tokens)) do return
+	expect_identity_maps(test, captured, &retained)
+
+	for node, slot in dense.nodes do testing.expect_value(test, retained.ast.nodes[slot], node)
+
+	for token, slot in dense.tokens do testing.expect_value(test, retained.ast.tokens[slot], token)
+}
+
+expect_sparse_graph :: proc(test: ^testing.T, entries: []pack.Entry, file_index: int, original: source.Syntax, arena: ^memory.Arena) {
+	allocator := memory.arena_allocator(arena)
+	sparse    := sparse_syntax(original)
+	encoded, digest, failure := codec.encode_syntax(sparse, allocator)
+	if !testing.expect_value(test, failure, .None) do return
+	changed, copy_failure := memory.make_slice_non_zeroed(pack.Entry, len(entries), allocator)
+	if !testing.expect_value(test, copy_failure, .None) do return
+	_ = copy(changed, entries)
+	program_index := len(entries) - 1
+	changed[file_index - 1] = {key = digest, data = encoded}
+	changed[file_index]     = replace_sparse_key(test, .File, entries[file_index], entries[file_index - 1].key, digest, allocator)
+	changed[program_index]  = replace_sparse_key(test, .Program, entries[program_index], entries[file_index].key, changed[file_index].key, allocator)
+	packed, packed_ok      := pack.encode(changed, allocator)
+	if !testing.expect(test, packed_ok) do return
+	pin         := blake3.digest_hex(blake3.hash_bytes(packed))
+	graph, read := checker.read_frozen_syntax(packed, string(pin[:]), allocator)
+	if !testing.expect(test, read, "Read a graph with explicit sparse syntax IDs") do return
+	captured, accepted := checker.capture_syntax(&graph, sparse.origin, allocator)
+	if !testing.expect(test, accepted, "Capture the sparse IDs from the graph") do return
+	recaptured, actual, capture_failure := codec.encode_syntax(captured, allocator)
+	if !testing.expect_value(test, capture_failure, .None) do return
+	testing.expect_value(test, actual, digest)
+	testing.expect(test, bytes.equal(recaptured, encoded), "Capture preserves every sparse ID")
+	roundtrip, written := checker.encode_frozen_syntax(&graph, arena)
+	testing.expect(test, written && bytes.equal(roundtrip, packed), "Re-encode the sparse graph without changing any input")
+}
+
+replace_sparse_key :: proc(test: ^testing.T, kind: codec.Metadata, entry: pack.Entry, previous, current: blake3.Digest, allocator: Allocator) -> pack.Entry {
+	payload, failure := codec.decode_metadata(kind, entry.data, entry.key)
+	if !testing.expect_value(test, failure, .None) do return {}
+	offset := bytes.index(payload, previous[:])
+	if !testing.expect(test, offset >= 0, "Find the addressed child record") do return {}
+	changed, copy_failure := bytes.clone(payload, allocator)
+	if !testing.expect_value(test, copy_failure, .None) do return {}
+	_ = copy(changed[offset:], current[:])
+	encoded, digest, encode_failure := codec.encode_metadata(kind, changed, allocator)
+	if !testing.expect_value(test, encode_failure, .None) do return {}
+	return {key = digest, data = encoded}
+}
+
+// Use descending IDs without changing any native slot or numeric operand.
+sparse_syntax :: proc(original: source.Syntax) -> source.Syntax {
+	sparse         := original
+	sparse.options |= source.EXPLICIT_NODE_IDS | source.EXPLICIT_TOKEN_IDS
+	sparse.root     = sparse_node_id(original.root)
+	sparse.analysis = sparse_node_id(original.analysis)
+	sparse.error_token = source.MAX_LOCAL_ID - original.error_token
+
+	for &token in sparse.tokens do token.identity = source.MAX_LOCAL_ID - token.identity
+
+	for &node in sparse.nodes {
+		node.identity   = sparse_node_id(node.identity)
+		node.token      = source.MAX_LOCAL_ID - node.token
+		node.next       = sparse_node_id(node.next)
+		node.attributes = sparse_node_id(node.attributes)
+		mask := source.child_mask(node.category)
+
+		for &operand, index in node.operands {
+			if mask & (u8(1) << u32(index)) != 0 do operand = sparse_node_id(operand)
+		}
 	}
 
-	_ = bytes.write_u32_le(&writer, u32(len(original.tokens)))
+	return sparse
+}
 
-	for slot in 0..<len(original.tokens) do _ = bytes.write_u32_le(&writer, source.MAX_LOCAL_ID - u32(slot))
-
-	_ = bytes.write_bytes(&writer, data[end:])
-	if !testing.expect_value(test, writer.position, len(buffer)) do return
-	pin         := blake3.digest_hex(blake3.hash_bytes(buffer))
-	graph, read := checker.read_frozen_syntax(buffer, string(pin[:]), allocator)
-	if !testing.expect(test, read, "Read a graph with sparse native ID tables") do return
-	captured, accepted := checker.capture_syntax(&graph, original.origin, allocator)
-	if !testing.expect(test, accepted, "Capture the sparse maps and references") do return
-	testing.expect_value(test, captured.root, source.MAX_LOCAL_ID - original.root)
-	testing.expect_value(test, captured.error_token, source.MAX_LOCAL_ID - original.error_token)
-	testing.expect_value(test, captured.nodes[0].identity, u32(0))
-	testing.expect_value(test, captured.nodes[0].token, source.MAX_LOCAL_ID - original.nodes[0].token)
-	expected, _, found := checker.frozen_table(&graph, int(original.origin) - 1)
-	if !testing.expect(test, found, "Find the sparse wire tables") do return
-	replayed, replay_failure := memory.make_slice_non_zeroed(u8, len(expected), allocator)
-	if !testing.expect_value(test, replay_failure, .None) do return
-	writer = bytes.writer_make(replayed)
-	if !testing.expect(test, checker.replay_syntax(captured, &writer, allocator), "Replay the sparse captured tables") do return
-	testing.expect(test, bytes.equal(replayed[:writer.position], expected), "Replay preserves the sparse wire bytes")
+sparse_node_id :: proc(slot: u32) -> u32 {
+	return source.MAX_LOCAL_ID - slot if slot != 0 else u32(0)
 }
 
 @(test)
 replay_local_syntax_ids :: proc(test: ^testing.T) {
 	allocator := os.page_allocator()
-	// These are legacy wire bytes from the root to the end of the last node.
-	prefix :: "0100000004000000010000000101010103000000" +
-	"020000000000010000000300010000000100000000000200000000000000" +
-	"05000000" +
-	"00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000" +
-	"00000000000000000100000000000200000000000000000000000000000000000000000000000200000000000000" +
-	"00200000000000000600010000000400000000000000000000000000000004000000000000000200000003000000" +
-	"00000000000000001900020000000400000000000000000000000200000000000000010000000200000000000000" +
-	"00000000000000001a0002000000020000000000000000000000ab89674500000000000000000200000000000000"
-	sparse_maps :: "0500000000000000f0ffff7f0c000000ffffff7f0200000003000000ffffff7f0000000011000000"
-	dense_maps :: "05000000000000000100000002000000030000000400000003000000000000000100000002000000"
-	no_maps :: "0000000000000000"
 	tokens := source.Syntax_Token.[
 		{identity = source.MAX_LOCAL_ID, category = .Identifier, start = 0, length = 1},
 		{identity = 0, category = .Integer, start = 1, length = 1},
@@ -168,15 +224,14 @@ replay_local_syntax_ids :: proc(test: ^testing.T) {
 		origin = 1, source_length = 2, root = nodes[1].identity, analysis = nodes[4].identity, error_token = tokens[1].identity,
 		options = 15 | source.EXPLICIT_NODE_IDS | source.EXPLICIT_TOKEN_IDS, tokens = tokens[:], nodes = nodes[:],
 	}
-	expect_table_bytes(test, value, prefix + sparse_maps, allocator)
+	expect_native_tables(test, value, allocator)
 
-	buffer: [512]u8
-	writer       := bytes.writer_make(buffer[:])
+	retained: checker.Source_File
 	nodes[2].next = 1
-	testing.expect(test, !checker.replay_syntax(value, &writer, allocator), "Reject a missing sparse node ID")
+	testing.expect(test, !checker.replay_syntax(value, &retained, allocator), "Reject a missing sparse node ID")
 	nodes[2].next      = 2
 	tokens[2].identity = tokens[1].identity
-	testing.expect(test, !checker.replay_syntax(value, &writer, allocator), "Reject duplicate sparse token IDs")
+	testing.expect(test, !checker.replay_syntax(value, &retained, allocator), "Reject duplicate sparse token IDs")
 
 	for &token, slot in tokens do token.identity = u32(slot)
 
@@ -187,25 +242,52 @@ replay_local_syntax_ids :: proc(test: ^testing.T) {
 	nodes[1].operands[0] = 2
 	nodes[2].operands[0], nodes[2].next, nodes[2].attributes = 4, 4, 3
 	nodes[3].operands[0] = 4
-	expect_table_bytes(test, value, prefix + dense_maps, allocator)
+	expect_native_tables(test, value, allocator)
 	value.options = 15
-	expect_table_bytes(test, value, prefix + no_maps, allocator)
+	expect_native_tables(test, value, allocator)
 }
 
-expect_table_bytes :: proc(test: ^testing.T, value: source.Syntax, hexadecimal: string, allocator: Allocator) {
-	buffer, reference: [512]u8
-	expected, failure := base.hex_decode_into(reference[:], hexadecimal)
-	if !testing.expect_value(test, failure, .None) do return
-	writer := bytes.writer_make(buffer[:])
+expect_native_tables :: proc(test: ^testing.T, value: source.Syntax, allocator: Allocator) {
 	retained: checker.Source_File
-	if !testing.expect(test, checker.replay_syntax(value, &writer, allocator, &retained), "Replay the local ID fixture") do return
+	if !testing.expect(test, checker.replay_syntax(value, &retained, allocator), "Replay the local ID fixture") do return
 	defer memory.free_slice(retained.syntax_node_ids, allocator)
 	defer memory.free_slice(retained.syntax_token_ids, allocator)
 	defer memory.free_slice(retained.ast.tokens, allocator)
 	defer memory.free_slice(retained.ast.nodes, allocator)
-	testing.expect(test, bytes.equal(buffer[:writer.position], expected), "Preserve the slots, numeric operands and explicit ID tables")
-	testing.expect_value(test, retained.ast.root, u32(1))
-	testing.expect_value(test, retained.ast.error_token, u32(1))
-	testing.expect_value(test, len(retained.syntax_node_ids), len(value.nodes) if value.options & source.EXPLICIT_NODE_IDS != 0 else 0)
-	testing.expect_value(test, len(retained.syntax_token_ids), len(value.tokens) if value.options & source.EXPLICIT_TOKEN_IDS != 0 else 0)
+	ast := &retained.ast
+	testing.expect_value(test, ast.root, u32(1))
+	testing.expect_value(test, ast.analysis_allows, u32(4))
+	testing.expect_value(test, ast.error_token, u32(1))
+	testing.expect(test, ast.has_imports && ast.has_typeid_or_run && ast.may_read_context && ast.had_error)
+	expected_tokens := lexer.Token.[
+		{kind = .Identifier, start = 0, length = 1},
+		{kind = .Integer, start = 1, length = 1},
+		{kind = .End_Of_File, start = 2},
+	]
+	expected_nodes := parser.Ast_Node.[
+		{},
+		{kind = .File, a = 2, span_end = 2},
+		{kind = .Decl_Proc, flags = 0x2000, token = 1, a = 4, next = 4, span_end = 2, attribute_metadata = 3},
+		{kind = .Declaration_Attributes, token = 2, a = 4, d = 2, span_start = 1, span_end = 2},
+		{kind = .Type_Named, token = 2, a = 2, d = 0x4567_89ab, span_end = 2},
+	]
+	if !testing.expect_value(test, len(ast.tokens), len(expected_tokens)) ||
+	!testing.expect_value(test, len(ast.nodes), len(expected_nodes)) do return
+
+	for token, slot in expected_tokens do testing.expect_value(test, ast.tokens[slot], token)
+
+	for node, slot in expected_nodes do testing.expect_value(test, ast.nodes[slot], node)
+
+	expect_identity_maps(test, value, &retained)
+}
+
+expect_identity_maps :: proc(test: ^testing.T, value: source.Syntax, retained: ^checker.Source_File) {
+	node_count  := len(value.nodes) if value.options & source.EXPLICIT_NODE_IDS != 0 else 0
+	token_count := len(value.tokens) if value.options & source.EXPLICIT_TOKEN_IDS != 0 else 0
+	if !testing.expect_value(test, len(retained.syntax_node_ids), node_count) ||
+	!testing.expect_value(test, len(retained.syntax_token_ids), token_count) do return
+
+	for id, slot in retained.syntax_node_ids do testing.expect_value(test, id, value.nodes[slot].identity)
+
+	for id, slot in retained.syntax_token_ids do testing.expect_value(test, id, value.tokens[slot].identity)
 }

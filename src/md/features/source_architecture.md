@@ -13,8 +13,8 @@ The baseline is `39d1cf67`. The paths below describe that baseline or explicitly
 Read [the experiments and counterexamples](structured_source.md) and [the store design](../data/source_store.md) together with this file.
 [The current command guide](../../../docs/structured-source.md) describes the working prototype. The roadmap tracks unfinished work.
 
-Today `src/structured` handles an editable subset (FMS v4). `src/checker/frozen*.fm` captures the unchecked loader graph for one build (FMS v5).
-Both avoid parsing a text export. The v5 encoder writes explicit fields, but its schema follows internal compiler tables.
+Today `src/structured` handles an editable subset (FMS v4). `src/checker/frozen*.fm` captures one build in a portable FMPK pack.
+Both avoid parsing a text export. The pack contains canonical syntax and declarations. The checker still owns the file and program metadata.
 A change to `checker.Source_File` or parser node layout must not dictate a persistent schema change.
 Keep both prototype paths working until the replacement passes the consumers below. Then delete both readers and writers together.
 Do not ship a permanent second profile, compatibility alias, fallback parser or migration layer. Regenerate test captures from their sources before the cut.
@@ -238,7 +238,7 @@ Coordinate changes to shared checker files with the Formula qualification sessio
 2. Extract canonical syntax and the codec. Publish exact byte vectors and import/export fixtures. Run the same queries and transactions through both entry points.
 3. Rebuild Formula from structured source without its original files. Change a compiler-only table layout. Read the previous fixture and re-encode identical bytes.
    Require semantic equivalence, stable diagnostics and identical output for the same compiler, configuration and inputs.
-4. Replace v4 and v5 in one cut after coverage of file, module, project, comments, drafts, portable graph, resources, edits, branches and CLI examples.
+4. Retire v4 after the pack covers file, module, project, comments, drafts, portable graph, resources, edits, branches and CLI examples.
    Remove obsolete tests only after their guarantees have equivalent coverage. Refresh the guide, package and hook together.
 5. Share declarations across revisions. Add packs, branch publication, recovery and compaction. Run the failure matrix in [source storage](../data/source_store.md).
 6. Generalize sibling merge to a revision DAG. Qualify many-parent histories, concurrent writers, long chains, divergent branches and recovery.

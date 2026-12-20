@@ -60,11 +60,6 @@ compare_entries :: proc "contextless" (left, right: Entry) -> int {
 	return memory.bytes_compare(left.key[:], right.key[:])
 }
 
-@(private)
-entry_less :: proc "contextless" (left, right: Entry) -> bool {
-	return compare_entries(left, right) < 0
-}
-
 // Uses up to MAXIMUM_SIZE bytes of storage without reading or clearing it. The allocator backs the index.
 builder_make :: proc(storage: []u8, allocator: Allocator) -> Builder {
 	bounded := storage[:MAXIMUM_SIZE] if len(storage) > MAXIMUM_SIZE else storage
@@ -164,45 +159,107 @@ encode :: proc(entries: []Entry, allocator: Allocator) -> (data: []u8, ok: bool)
 // Keep data alive and unchanged while the view is in use. Destroy the view with allocator.
 // Failure returns an empty view.
 open :: proc(data: []u8, expected: blake3.Digest, allocator: Allocator) -> (view: View, ok: bool) {
-	if allocator.procedure == nil || len(data) < HEADER_SIZE + MINIMUM_ENTRY_SIZE || len(data) > MAXIMUM_SIZE do return {}, false
-	if string(data[:len(MAGIC)]) != MAGIC || bytes.unchecked_get_u32_le(data[len(MAGIC):]) != VERSION do return {}, false
+	entries, verified := open_entries(data, expected, allocator, false)
+	return View {entries = entries}, verified
+}
+
+// Verifies the pinned pack and returns its entries in physical record order.
+// Free the entry table with memory.free_slice. Keep data alive and unchanged while the payloads are in use.
+// Failure returns nil.
+open_ordered :: proc(data: []u8, expected: blake3.Digest, allocator: Allocator) -> (entries: []Entry, ok: bool) {
+	return open_entries(data, expected, allocator, true)
+}
+
+// Accept the lowercase hexadecimal form of the external pin. Ownership matches open_ordered.
+open_ordered_hex :: proc(data: []u8, pin: string, allocator: Allocator) -> (entries: []Entry, ok: bool) {
+	if len(pin) != 2 * blake3.DIGEST_SIZE || len(data) > MAXIMUM_SIZE do return
+	actual := blake3.digest_hex(blake3.hash_bytes(data))
+	if pin != string(actual[:]) do return
+	return verified_entries(data, allocator, true)
+}
+
+@(private)
+open_entries :: proc(data: []u8, expected: blake3.Digest, allocator: Allocator, physical_order: bool) -> (entries: []Entry, ok: bool) {
+	if len(data) > MAXIMUM_SIZE || blake3.hash_bytes(data) != expected do return nil, false
+	return verified_entries(data, allocator, physical_order)
+}
+
+@(private)
+verified_entries :: proc(data: []u8, allocator: Allocator, physical_order: bool) -> (entries: []Entry, ok: bool) {
+	if allocator.procedure == nil || len(data) < HEADER_SIZE + MINIMUM_ENTRY_SIZE do return nil, false
+	if string(data[:len(MAGIC)]) != MAGIC || bytes.unchecked_get_u32_le(data[len(MAGIC):]) != VERSION do return nil, false
 	record_count := bytes.unchecked_get_u32_le(data[len(MAGIC) + size_of(u32):])
-	if record_count == 0 || record_count > u32((len(data) - HEADER_SIZE) / MINIMUM_ENTRY_SIZE) do return {}, false
-	if blake3.hash_bytes(data) != expected do return {}, false
+	if record_count == 0 || record_count > u32((len(data) - HEADER_SIZE) / MINIMUM_ENTRY_SIZE) do return nil, false
 
 	count       := int(record_count)
 	index_start := len(data) - count * INDEX_ENTRY_SIZE
 	index       := data[index_start:]
 	reader      := bytes.reader_make(data[HEADER_SIZE:index_start])
-	entries, allocation_error := memory.make_slice_non_zeroed(Entry, count, allocator)
-	if allocation_error != .None do return {}, false
+	result, result_error := memory.make_slice_non_zeroed(Entry, count, allocator)
+	if result_error != .None do return nil, false
 	complete := false
-	defer if !complete do memory.free_slice(entries, allocator)
+	defer if !complete do memory.free_slice(result, allocator)
 
-	// Derive record boundaries from the records. The on-disk index cannot authorize a boundary.
-	for &entry in entries {
+	permutation, permutation_error := memory.make_slice_non_zeroed(u64, count, allocator)
+	if permutation_error != .None do return nil, false
+	defer memory.free_slice(permutation, allocator)
+
+	// Keep the index position with each offset so both output orders need only one record walk.
+	for &record, position in permutation {
+		offset := bytes.unchecked_get_u32_le(index[position * INDEX_ENTRY_SIZE:])
+		record  = (u64(offset) << 32) | u64(position)
+	}
+
+	sort.american_flag_sort_u64(permutation)
+
+	// The records establish the boundaries. Accept each index offset only at its matching boundary.
+	for record, position in permutation {
+		if record >> 32 != u64(HEADER_SIZE + reader.position) do return nil, false
 		key, key_ok   := bytes.read_bytes(&reader, KEY_SIZE)
 		size, size_ok := bytes.read_u32_le(&reader)
-		if !key_ok || !size_ok || size == 0 || size > u32(bytes.reader_remaining(&reader)) do return {}, false
+		if !key_ok || !size_ok || size == 0 || size > u32(bytes.reader_remaining(&reader)) do return nil, false
 		payload, payload_ok := bytes.read_bytes(&reader, int(size))
-		if !payload_ok do return {}, false
-		_ = memory.bytes_copy(entry.key[:], key)
+		if !payload_ok do return nil, false
+		target := position if physical_order else int(u32(record))
+		entry  := &result[target]
+		_       = memory.bytes_copy(entry.key[:], key)
 		entry.data = payload
 	}
 
-	if bytes.reader_remaining(&reader) != 0 do return {}, false
+	if bytes.reader_remaining(&reader) != 0 do return nil, false
 
-	sort.sort_slice(entries, entry_less)
-	first_byte := uintptr(raw_data(data))
+	// Every indexed offset is now a verified boundary. Strict key order also excludes duplicate keys.
+	first_offset := int(bytes.unchecked_get_u32_le(index))
+	previous     := data[first_offset:first_offset + KEY_SIZE]
 
-	for entry, position in entries {
-		if position > 0 && entries[position - 1].key == entry.key do return {}, false
-		record_offset := uintptr(raw_data(entry.data)) - first_byte - RECORD_HEADER_SIZE
-		if record_offset != uintptr(bytes.unchecked_get_u32_le(index[position * INDEX_ENTRY_SIZE:])) do return {}, false
+	for position in 1..<count {
+		offset := int(bytes.unchecked_get_u32_le(index[position * INDEX_ENTRY_SIZE:]))
+		key    := data[offset:offset + KEY_SIZE]
+		if memory.bytes_compare(previous, key) >= 0 do return nil, false
+		previous = key
 	}
 
 	complete = true
-	return View {entries = entries}, true
+	return result, true
+}
+
+@(private)
+physical_entry_less :: proc "contextless" (left, right: Entry) -> bool {
+	return uintptr(raw_data(left.data)) < uintptr(raw_data(right.data))
+}
+
+// Copies the entries of a view returned by open into physical record order.
+// Free the entry table with memory.free_slice. The payloads still borrow the original pack.
+// Failure returns nil.
+ordered :: proc(view: View, allocator: Allocator) -> (entries: []Entry, ok: bool) {
+	if allocator.procedure == nil || len(view.entries) == 0 do return nil, false
+	result, allocation_error := memory.make_slice_non_zeroed(Entry, len(view.entries), allocator)
+	if allocation_error != .None do return nil, false
+
+	for entry, position in view.entries do result[position] = entry
+
+	sort.sort_slice(result, physical_entry_less)
+	return result, true
 }
 
 // Returns the borrowed payload for key, or nil if the key is absent.

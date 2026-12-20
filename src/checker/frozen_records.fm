@@ -1,0 +1,129 @@
+#module checker
+
+#import "std:bytes"
+#import "std:hash/blake3"
+#import "std:lang/source"
+#import "std:lang/source/codec"
+#import "std:memory"
+#import "std:storage/pack"
+
+@(private)
+append_metadata :: proc(builder: ^pack.Builder, kind: codec.Metadata, fields: []u8, allocator: Allocator) -> (key: blake3.Digest, ok: bool) {
+	data, address, error := codec.encode_metadata(kind, fields, allocator)
+	if error != .None do return
+	_ = pack.append(builder, address, data) or_return
+	return address, true
+}
+
+@(private)
+write_file_records :: proc(builder: ^pack.Builder, frozen: ^Frozen_Syntax, index: int, buffer: []u8, scratch: ^memory.Arena) -> (key: blake3.Digest, ok: bool) {
+	file   := &frozen.snapshot.graph.files[index]
+	work   := memory.arena_allocator(scratch)
+	origin := u32(index + 1)
+	unit: blake3.Digest
+	if file.source_input && file.ast.source != "" {
+		memory.arena_scope(scratch)
+		cursor     := index
+		input      := frozen_next_unit(frozen, &cursor, work) or_return
+		references := memory.arena_allocate_slice_uninitialized(scratch, source.Declaration_Reference, len(input.declarations)) or_return
+		end        := 0
+
+		for declaration, slot in input.declarations {
+			memory.arena_scope(scratch)
+			// Each spelling borrows the exact span of this source.
+			start := int(uintptr(raw_data(declaration.spelling)) - uintptr(raw_data(input.text)))
+			if start < end || start > len(input.text) - len(declaration.spelling) do return
+			data, address, failure := codec.encode_declaration(declaration, work)
+			if failure != .None do return
+			_ = pack.append(builder, address, data) or_return
+			references[slot] = {gap = input.text[end:start], .address}
+			end = start + len(declaration.spelling)
+		}
+
+		data, address, failure := codec.encode_unit({.origin, path = input.path, declarations = references, final_gap = input.text[end:]}, work)
+		if failure != .None do return
+		_    = pack.append(builder, address, data) or_return
+		unit = address
+	}
+	value := capture_syntax(frozen, origin, work) or_return
+	data, syntax, failure := codec.encode_syntax(value, work)
+	if failure != .None do return
+	_       = pack.append(builder, syntax, data) or_return
+	writer := bytes.writer_make(buffer)
+	if !frozen_write_file(&writer, file, unit, syntax) do return
+	return append_metadata(builder, .File, buffer[:writer.position], work)
+}
+
+// Parents follow their children. Consume each record once, starting at its parent.
+@(private = "file")
+take_record :: proc(records: ^[]pack.Entry, key: blake3.Digest) -> (data: []u8, ok: bool) {
+	count := len(records^)
+	if count == 0 || records^[count - 1].key != key do return
+	data     = records^[count - 1].data
+	records^ = records^[:count - 1]
+	return data, true
+}
+
+@(private)
+read_file_records :: proc(records: ^[]pack.Entry, graph: ^Frozen_Syntax, origin: u32, file: ^Source_File,
+	unit_key, syntax_key: blake3.Digest, reader: ^bytes.Byte_Reader, allocator: Allocator, scratch: ^memory.Arena) -> bool {
+	work := memory.arena_allocator(scratch)
+	data := take_record(records, syntax_key) or_return
+	value, failure := codec.decode_syntax(data, syntax_key, work)
+	if failure != .None || value.origin != origin || len(value.tokens) > int(value.source_length) + 1 ||
+	!replay_syntax(value, file, allocator) do return false
+	length := int(value.source_length)
+	if unit_key == (blake3.Digest {}) {
+		file.ast.source = frozen_read_text(reader) or_return
+		return len(file.ast.source) == length && (!file.source_input || length == 0)
+	}
+	if !file.source_input || length == 0 do return false
+	encoded     := take_record(records, unit_key) or_return
+	unit, error := codec.decode_unit(encoded, unit_key, work)
+	if error != .None || unit.origin != origin || len(unit.declarations) > len(records^) do return false
+	path := frozen_unit_path(graph, file, work) or_return
+	if path != unit.path do return false
+	declarations := memory.arena_allocate_slice_uninitialized(scratch, source.Declaration, len(unit.declarations)) or_return
+	total        := len(unit.final_gap)
+
+	for remaining := len(declarations); remaining > 0; remaining -= 1 {
+		index     := remaining - 1
+		reference := unit.declarations[index]
+		payload   := take_record(records, reference.address) or_return
+		declaration, invalid := codec.decode_declaration(payload, reference.address, work)
+		if invalid != .None do return false
+		declarations[index] = declaration
+		total += len(reference.gap) + len(declaration.spelling)
+	}
+
+	if total != length do return false
+	text, allocation := memory.allocate_bytes_non_zeroed(length, 1, allocator)
+	if allocation != .None do return false
+	writer := bytes.writer_make(text)
+
+	for declaration, index in declarations {
+		if !bytes.write_bytes(&writer, transmute([]u8) unit.declarations[index].gap) ||
+		!bytes.write_bytes(&writer, transmute([]u8) declaration.spelling) do return false
+	}
+
+	if !bytes.write_bytes(&writer, transmute([]u8) unit.final_gap) do return false
+	file.ast.source = string(text)
+	expected       := frozen_declarations(graph, file, origin, work) or_return
+	if len(expected) != len(declarations) do return false
+	cursor := 0
+
+	for group, index in expected {
+		declared := declarations[index]
+		cursor   += len(unit.declarations[index].gap)
+		if raw_data(group.spelling) != raw_data(text[cursor:]) || len(group.spelling) != len(declared.spelling) ||
+		len(group.roots) != len(declared.roots) || len(group.tokens) != len(declared.tokens) do return false
+
+		for root, slot in group.roots do if root != declared.roots[slot] do return false
+
+		for token, slot in group.tokens do if token != declared.tokens[slot] do return false
+
+		cursor += len(group.spelling)
+	}
+
+	return true
+}

@@ -5,8 +5,11 @@
 #import "std:collections"
 #import "std:hash/blake3"
 source_ids :: #import "std:lang/source"
+#import "std:lang/source/codec"
 #import "std:memory"
+#import "std:os"
 #import "std:slice"
+#import "std:storage/pack"
 #import "std:strings"
 
 Frozen_File :: struct {
@@ -15,9 +18,6 @@ Frozen_File :: struct {
 }
 
 MAX_FROZEN_BYTES :: 256 * 1024 * 1024
-
-@(private = "file")
-FROZEN_HEADER :: "FMS\x05GRAPH\x04"
 
 @(private)
 frozen_read_u32 :: proc(reader: ^bytes.Byte_Reader) -> (value: u32, ok: bool) {
@@ -155,9 +155,22 @@ frozen_make_portable :: proc(frozen: ^Frozen_Syntax, arena: ^memory.Arena) -> (o
 
 encode_frozen_syntax :: proc(frozen: ^Frozen_Syntax, arena: ^memory.Arena) -> (data: []u8, ok: bool) {
 	storage := memory.arena_allocate_bytes_uninitialized(arena, MAX_FROZEN_BYTES) or_return
-	writer  := bytes.writer_make(storage)
-	if !bytes.write_bytes(&writer, transmute([]u8) FROZEN_HEADER) || !frozen_write_text(&writer, frozen.folder) ||
-	!frozen_write_graph(&writer, &frozen.snapshot.graph) || !bytes.write_u32_le(&writer, u32(len(frozen.resources))) do return nil, false
+	scratch := os.arena_reserve(1 << 30) or_return
+	defer os.arena_release(scratch)
+	work    := memory.arena_allocator(&scratch)
+	builder := pack.builder_make(storage, memory.arena_allocator(arena))
+	defer pack.destroy_builder(&builder)
+	keys   := memory.arena_allocate_slice_uninitialized(&scratch, blake3.Digest, frozen_file_count(frozen)) or_return
+	buffer := memory.arena_allocate_bytes_uninitialized(&scratch, MAX_FROZEN_BYTES) or_return
+
+	for &key, index in keys {
+		memory.arena_scope(&scratch)
+		key = write_file_records(&builder, frozen, index, buffer, &scratch) or_return
+	}
+
+	writer := bytes.writer_make(buffer)
+	if !frozen_write_text(&writer, frozen.folder) ||
+	!frozen_write_graph(&writer, &frozen.snapshot.graph, keys) || !bytes.write_u32_le(&writer, u32(len(frozen.resources))) do return nil, false
 
 	for file in frozen.resources {
 		if !frozen_write_text(&writer, file.path) || !frozen_write_text(&writer, string(file.bytes)) do return nil, false
@@ -182,7 +195,8 @@ encode_frozen_syntax :: proc(frozen: ^Frozen_Syntax, arena: ^memory.Arena) -> (d
 		if !bytes.write_u64_le(&writer, entry.identity) || !bytes.write_u64_le(&writer, entry.location) do return nil, false
 	}
 
-	return storage[:writer.position], true
+	_ = append_metadata(&builder, .Program, buffer[:writer.position], work) or_return
+	return pack.finish(&builder)
 }
 
 // The external pin must come from a trusted builder. The wire fields borrow the pinned bytes.
@@ -194,8 +208,6 @@ Frozen_Syntax :: struct {
 	@(private) relocations: source_ids.Relocation_Table,
 	@(private) transfers: collections.Array(source_ids.Relocation_Move),
 	@(private) snapshot: Syntax_Snapshot,
-	// Borrowed input spans delimit the tables to replace during capture.
-	@(private) tables: [][]u8,
 	@(private = "file") resources: []Loaded_File,
 	@(private) folder: string,
 }
@@ -204,27 +216,31 @@ frozen_release :: proc(frozen: ^Frozen_Syntax) -> bool {
 	return frozen.snapshot.graph.release_mode
 }
 
-read_frozen_syntax :: proc(data: []u8, pin: string, allocator: Allocator, replay: Syntax_Replay = {}) -> (result: Frozen_Syntax, ok: bool) {
-	if len(data) > MAX_FROZEN_BYTES || len(pin) != 2 * blake3.DIGEST_SIZE || !strings.has_prefix(string(data), FROZEN_HEADER) do return {}, false
-	actual := blake3.digest_hex(blake3.hash_bytes(data))
-	if pin != string(actual[:]) do return {}, false
-	return decode_frozen(data, allocator, replay)
+read_frozen_syntax :: proc(data: []u8, pin: string, allocator: Allocator) -> (result: Frozen_Syntax, ok: bool) {
+	return decode_frozen(data, pin, allocator)
 }
 
-// The trusted revision binds both the parent and the domain-separated snapshot digest.
-read_syntax_revision :: proc(data: []u8, address, parent: blake3.Digest, allocator: Allocator, replay: Syntax_Replay = {}) -> (result: Frozen_Syntax, ok: bool) {
-	if len(data) > MAX_FROZEN_BYTES || !strings.has_prefix(string(data), FROZEN_HEADER) ||
-	structured.revision_digest(parent, structured.snapshot_digest(data)) != address do return {}, false
-	return decode_frozen(data, allocator, replay)
+read_syntax_revision :: proc(data: []u8, address, parent: blake3.Digest, allocator: Allocator) -> (result: Frozen_Syntax, ok: bool) {
+	if len(data) > MAX_FROZEN_BYTES || structured.revision_digest(parent, structured.snapshot_digest(data)) != address do return
+	pin := blake3.digest_hex(blake3.hash_bytes(data))
+	return decode_frozen(data, string(pin[:]), allocator)
 }
 
 @(private = "file")
-decode_frozen :: proc(data: []u8, allocator: Allocator, replay: Syntax_Replay) -> (result: Frozen_Syntax, ok: bool) {
-	reader := bytes.reader_make(data[len(FROZEN_HEADER):])
+decode_frozen :: proc(data: []u8, pin: string, allocator: Allocator) -> (result: Frozen_Syntax, ok: bool) {
+	if len(data) > MAX_FROZEN_BYTES do return
+	scratch := os.arena_reserve(1 << 30) or_return
+	defer os.arena_release(scratch)
+	records := pack.open_ordered_hex(data, pin, memory.arena_allocator(&scratch)) or_return
+	program := records[len(records) - 1]
+	payload, failure := codec.decode_metadata(.Program, program.data, program.key)
+	if failure != .None do return
+	records = records[:len(records) - 1]
+	reader := bytes.reader_make(payload)
 	folder := frozen_read_text(&reader) or_return
 	if !path_is_absolute(folder) do return {}, false
-	tables: [][]u8
-	graph     := frozen_read_graph(&reader, allocator, &tables, replay) or_return
+	keys: []u8
+	graph     := frozen_read_graph(&reader, allocator, &keys) or_return
 	resources := frozen_graph_table(Loaded_File, &reader, allocator, 8) or_return
 
 	for &resource in resources {
@@ -257,11 +273,26 @@ decode_frozen :: proc(data: []u8, allocator: Allocator, replay: Syntax_Replay) -
 	}
 
 	if bytes.reader_remaining(&reader) != 0 do return {}, false
-	result = {snapshot = {.graph}, .tables, .resources, .folder, .splices, .retired_tokens}
-	if !syntax_relocation_files_present(&result, relocations) do return {}, false
+	result = {snapshot = {.graph}, .resources, .folder, .splices, .retired_tokens}
 	table, accepted := source_ids.relocation_table_take(relocations, allocator)
 	if !accepted do return {}, false
 	result.relocations = table
+
+	for remaining := len(graph.files); remaining > 0; remaining -= 1 {
+		memory.arena_scope(&scratch)
+		index := remaining - 1
+		if len(records) == 0 do return {}, false
+		entry  := records[len(records) - 1]
+		records = records[:len(records) - 1]
+		if !bytes.equal(entry.key, keys[index * blake3.DIGEST_SIZE:remaining * blake3.DIGEST_SIZE]) do return {}, false
+		fields, error := codec.decode_metadata(.File, entry.data, entry.key)
+		if error != .None do return {}, false
+		file_reader       := bytes.reader_make(fields)
+		graph.files[index] = frozen_read_file(&file_reader, &records, &result, u32(remaining), allocator, &scratch) or_return
+		if bytes.reader_remaining(&file_reader) != 0 do return {}, false
+	}
+
+	if len(records) != 0 || !frozen_graph_ranges_valid(&graph) || !syntax_relocation_files_present(&result, relocations) do return {}, false
 	return result, true
 }
 

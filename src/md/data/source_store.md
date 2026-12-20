@@ -172,6 +172,7 @@ The following offsets are relative to one object. Keep container and pack header
 | `0x0007` | Revision |
 | `0x0008` | Change set |
 | `0x0009` | File syntax |
+| `0x000a` | File metadata |
 
 Use fixed unsigned little-endian fields and explicit lengths. Preserve UTF-8 bytes without normalization. Keep arbitrary resource bytes distinct from strings.
 Define permanent wire numbers for node kinds, token kinds and field tags. Never serialize enum ordinals, pointers, compiler slots, allocator state or native padding.
@@ -257,6 +258,28 @@ This tests representation only. The lexer determines which names a program can u
 00002b0200008001000000010002000000c3a9
 ```
 
+### Direct portable graph
+
+Replace the complete FMS v5 stream with one FMPK v1 pack. Do not retain a v5 reader or writer.
+The small editable document profile remains separate. The trusted external pin is BLAKE3 of the entire container.
+Check it before reading metadata. The pack index verifies boundaries and unique keys.
+Records use encounter order. For each file in origin order emit its declarations, optional unit, syntax, then file metadata.
+Emit the program metadata last. Require every reference to consume its exact record in order.
+Reject surplus records, missing records, aliases, wrong origins, incompatible schemas and trailing bytes.
+A source file with nonempty text has a unit. Synthetic and empty files store their text in their metadata.
+The program owns module, import, configuration, resource and operation metadata. Its file array contains only 32-byte file keys.
+A file metadata record owns its path, flags, import span, module name, diagnostic text, prepared procedures and line index.
+It links the syntax and optional unit by key. Both metadata records use FMSO schema 1 with kinds 1 (program) and 10 (file).
+Keep explicit field widths and the byte limit of 256 MiB. Never load a missing object from the host.
+Rebuild the source once from gaps and spellings. Construct the parser arrays directly from syntax records.
+No text parser, v5 transport buffer, native table serializer or second decode is part of replay.
+Validate declaration identities and token spans against the syntax and relocation map. Use per-file scratch space.
+
+A revision recipe FMR version 4 selects runs in physical record order from its bounded list of immutable packs.
+Each run specifies the pack, first record and record count. Preserve the discovery order of reused packs and append at most one new pack.
+A checkout assembles the canonical pack directly. With one complete pack use the original bytes.
+Verify its snapshot digest before handing the result to the loader. Never use a filesystem enumeration as the object order.
+
 ### Declaration and unit capture
 
 A declaration (kind 4) owns one top-level spelling. Store a nonzero u32 root count, that many distinct nonzero u64 node identities,
@@ -292,33 +315,23 @@ afc3ce06a6e63e472e58d85ae7f0fa310100000004000000612e666d01000000
 656e64
 ```
 
-During qualification, the graph store factors the verified FMS v5 byte stream into a recipe.
-Alternate opaque compiler graph ranges and unit addresses. Split at borrowed source ranges in frozen file order.
-Store the opaque ranges separately by digest. Never save a second full graph alongside the recipe.
-Reassemble each source from the ordered gaps and declaration objects. Reinsert it between the original graph ranges.
-Verify the exact snapshot digest before handing the result to the existing pinned graph reader.
-Replay consumes the captured syntax tables directly. No text parsing or host lookup occurs.
-Compiler ranges retain paths, module metadata, prepared procedures, line indexes and resource bytes.
-Capture records the exact span from the root through both identity tables. No range includes these bytes.
-Replay builds nodes from canonical records and emits the transport fields for the existing snapshot verifier.
-Retain the constructed AST in the request arena. Bind it to the precise byte span written by the adapter.
-The loader checks the snapshot pin or revision first. It checks file order, source length and span identity before adopting each AST.
-Skip the transport tables on this path. Only standalone FMS inputs need the original table decoder.
-Keep compact snapshots separate until all syntax has a canonical representation.
-
-The recipe at `objects/<revision>.recipe` starts with bytes `46 4d 52 03`, then two little-endian u32 values:
-the reconstructed byte length and the number N of units plus syntax records. Exactly 2N + 1 entries follow.
-Each holds a nonzero reconstructed length (u32) and 32 address bytes. Even entries starting at zero name raw BLAKE3 ranges.
-Odd entries name schema 1 units or syntax records. Bit 31 of the length selects syntax. Clear that bit before measuring bytes.
-Each file contributes an optional unit then one syntax record. Its origin must match file order.
-A unit names its declarations in source order. All address filenames use lowercase hexadecimal.
-End with a u32 count from 1 through 32 and that many distinct 32-byte pack addresses. Reject trailing bytes.
+The recipe at `objects/<revision>.recipe` starts with bytes `46 4d 52 04`.
+Three little-endian u32 values give the portable byte length, run count and pack count.
+The next 32 bytes per pack are its raw BLAKE3 address. Each run has three little-endian u32 fields:
+zero-based pack index, zero-based physical record index and nonzero count. Merge adjacent contiguous runs in one pack.
+Reject missing, duplicate or unused packs, out-of-bounds runs, inconsistent lengths and trailing bytes.
+For example, one complete pack of N records uses one run (0, 0, N). Its recipe occupies 60 bytes.
 Each file at `packs/<address>` contains at most 1 GiB. Read at most 2 GiB of pack data per recipe.
 If the parent names 32 packs or exceeds 1 GiB, put all selected objects into a fresh pack.
-Retain the old packs for earlier revisions. A checkout verifies and opens each listed pack in memory.
-Limit the output to 256 MiB and the cumulative unit and declaration reads to 1 GiB.
-The revision authenticates the reconstructed snapshot. Only the syntax tables in that snapshot authorize compiler decisions.
-The auxiliary paths and identity arrays in the recipe's objects cannot authorize a binding or an export.
+Retain the old packs for earlier revisions. A checkout verifies the pack addresses and the domain-separated snapshot digest.
+These digests differ even when the revision selects one complete pack.
+
+The reader starts with the final program record. It visits file keys in reverse order.
+The file key must match the preceding record. Read the syntax record, optional unit and declarations in reverse order too.
+Sum actual gap and spelling lengths before allocating the source buffer. Copy them in source order.
+Compare the reconstructed declaration spans, public roots and token occurrences with the syntax after applying relocations.
+The reader releases its scratch space after each file. Names in a branch can point into the reconstructed source.
+Copy changed names before releasing the branch arena. Reuse unchanged names from the common parent.
 
 ### Descendant syntax records
 
@@ -341,8 +354,7 @@ Pin the flag meanings to the Formula syntax flags at 47defd28. Changing flag mea
 Use named category translations in both directions. Assign the initial node vocabulary 0x100..0x16b and tokens 0x200..0x268.
 The permanent named tables live in `library/lang/source/categories.fm`. Never derive the wire code from a native enum ordinal.
 The earlier isolated spelling example uses its own two labels.
-The transport codes of FMS v5 equal the schema category minus its base (0x100 or 0x200).
-Apply the mapping at both transport boundaries. Swapping two native enum values must preserve the snapshot digest.
+Swapping two native enum values must preserve the snapshot digest. The pack carries the full schema codes.
 
 Independent record fixture for source byte `7`: origin 1, root File 1 with child Expr_Int 2, Integer token zero and EOF 1.
 This exercises representation only, without imposing top-level grammar on the codec.
@@ -381,7 +393,7 @@ The graph adapter assigns pack ownership to revisions. A recipe names the packs 
 Use revision addresses for recipe filenames because the same snapshot can have different parents.
 Keep the previous order of referenced packs. Drop unused packs and append at most one pack containing the new objects.
 Never scan unrelated histories. Do not follow parent links during checkout. Check existing bytes before reuse.
-The recipe lists only pack addresses. Bound the total bytes and pack count before constructing a lookup table.
+Bound the total bytes and pack count before constructing a lookup table.
 Keep addresses of declarations, units, snapshots and revisions independent of the packing order.
 
 ## Publication and recovery
@@ -505,6 +517,24 @@ Rebuild the reader. Check out the existing revision with its original pin. Compa
 The compiler reproduced SHA-256 `6a3e35a9214b2f41fcbc7b84426b494b08853ef693f9b56513943d4064f0a017`.
 That pack held 558 syntax records with 1,951,690 tokens and 1,328,207 node records including sentinels.
 The remaining 676 unique binary ranges occupied 375,145 bytes.
+
+### Portable pack comparison
+
+Freeze the same clean 1bb9525a tree with each release compiler and `source freeze src/driver --release --portable`.
+Use workhorse, CPU 3, one thread and GNU time. Alternate readers for three runs. Disable the build cache.
+Record a new root in a fresh directory, then check it out to a new file. Compare each checkout with its input.
+Compare each release executable with the build from text. All produced SHA-256
+`4eca4e2afa485698277f560679e2cca918b72ac65415105f31647a4093b7d4a1`.
+
+| Median | FMS v5 | FMPK | FMS v5 RSS (KiB) | FMPK RSS (KiB) |
+|---|---:|---:|---:|---:|
+| Build | 1.54 s | 2.11 s | 384,852 | 436,292 |
+| Record root | 1.03 s | 1.10 s | 327,980 | 243,540 |
+| Check out root | 1.04 s | 1.17 s | 320,100 | 243,672 |
+
+The portable input grew from 91,913,562 to 139,103,080 bytes. Median loader time grew from 193 to 714 ms.
+The loader holds the pack, native arrays and reconstructed file text. It verifies both the pack and its objects.
+History now stores the first pack directly. These measurements cover a complete root, not a multi-pack child.
 
 ## Divergence and qualification
 

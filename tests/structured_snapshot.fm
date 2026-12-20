@@ -9,6 +9,7 @@
 #import "std:os"
 #import "std:path"
 #import "std:storage/objects"
+#import "std:storage/pack"
 #import "std:testing"
 
 @(test)
@@ -55,6 +56,7 @@ second :: proc() -> int { return grow(10) }
 	if !testing.expect(test, snapshot_reserved, "Reserve the snapshot arena") do return
 	defer os.arena_release(snapshot_arena)
 	snapshot: checker.Syntax_Snapshot
+	frozen_graph: checker.Frozen_Syntax
 
 	{
 		arena, reserved := os.arena_reserve(1 << 30)
@@ -77,6 +79,12 @@ second :: proc() -> int { return grow(10) }
 		frozen, frozen_ok := checker.freeze_syntax(&snapshot, &program, folder)
 		if !testing.expect(test, frozen_ok, "Freeze the checked program") do return
 		expect_truncated_frozen_tables(test, frozen, memory.arena_allocator(&arena))
+		snapshot_allocator   := memory.arena_allocator(&snapshot_arena)
+		packed, copy_failure := bytes.clone(frozen, snapshot_allocator)
+		if !testing.expect_value(test, copy_failure, .None) do return
+		pin := blake3.digest_hex(blake3.hash_bytes(packed))
+		frozen_graph, frozen_ok = checker.read_frozen_syntax(packed, string(pin[:]), snapshot_allocator)
+		if !testing.expect(test, frozen_ok, "Read the packed snapshot") do return
 		if !testing.expect_value(test, program.loaded_file_count, u32(2)) do return
 
 		for loaded in program.loaded_files[:program.loaded_file_count] {
@@ -106,12 +114,14 @@ second :: proc() -> int { return grow(10) }
 	if !testing.expect(test, reserved, "Reserve the replay arena") do return
 	defer os.arena_release(arena)
 
-	for _ in 0..<2 {
+	for packed in bool.[false, false, true] {
+		if packed && !testing.expect_value(test, os.remove(resource_path), .None) do return
 		program, created := checker.program_create(&arena)
 		if !testing.expect(test, created, "Create a fresh replay program") do return
 		defer checker.program_destroy(&program)
 		program.analysis_disabled = true
-		if !testing.expect(test, checker.load_syntax_snapshot(&program, &snapshot), "Load the snapshot without its source files") do return
+		loaded := checker.load_frozen_syntax(&program, &frozen_graph) if packed else checker.load_syntax_snapshot(&program, &snapshot)
+		if !testing.expect(test, loaded, "Load the snapshot without its source files") do return
 		testing.expect_value(test, program.symbol_count, u32(1))
 		testing.expect_value(test, program.loaded_file_count, u32(0))
 		root := &program.files[0]
@@ -137,66 +147,66 @@ second :: proc() -> int { return grow(10) }
 }
 
 expect_truncated_frozen_tables :: proc(test: ^testing.T, data: []u8, allocator: Allocator) {
-	pin      := blake3.digest_hex(blake3.hash_bytes(data))
-	_, valid := checker.read_frozen_syntax(data, string(pin[:]), allocator)
-	if !testing.expect(test, valid, "Read the complete frozen program") do return
+	digest := blake3.hash_bytes(data)
+	entries, opened := pack.open_ordered(data, digest, allocator)
+	if !testing.expect(test, opened, "Read the complete pack in file order") do return
+	truncated_pack := data[:len(data) - 1]
+	pin := blake3.digest_hex(blake3.hash_bytes(truncated_pack))
+	_, wrong_pin := checker.read_frozen_syntax(data, string(pin[:]), allocator)
+	testing.expect(test, !wrong_pin, "Reject complete bytes under a different pin")
+	_, accepted := checker.read_frozen_syntax(truncated_pack, string(pin[:]), allocator)
+	testing.expect(test, !accepted, "Reject a truncated pack with a fresh pin")
 
-	tokens, nodes, found := frozen_truncated_tables(data)
-	if !testing.expect(test, found, "Locate the token and node tables in the first frozen file") do return
+	program_index := len(entries) - 1
+	file_index    := 0
 
-	truncated_tables: [2][]u8 = {tokens, nodes}
+	for file_index < program_index && bytes.unchecked_get_u16_le(entries[file_index].data[6:]) != u16(codec.Metadata.File) {
+		file_index += 1
+	}
 
-	for truncated, index in truncated_tables {
-		pin = blake3.digest_hex(blake3.hash_bytes(truncated))
-		_, accepted := checker.read_frozen_syntax(truncated, string(pin[:]), allocator)
+	if !testing.expect(test, file_index > 0 && file_index < program_index, "Find the first file metadata") do return
+	syntax_index := file_index - 1
+	syntax       := entries[syntax_index]
+	captured, syntax_failure := codec.decode_syntax(syntax.data, syntax.key, allocator)
+	if !testing.expect_value(test, syntax_failure, .None) do return
+	OBJECT_HEADER :: 16 + blake3.DIGEST_SIZE
+	SYNTAX_HEADER :: 8 * size_of(u32)
+	TOKEN_SIZE :: 3 * size_of(u32) + size_of(u16)
+	cuts    := int.[OBJECT_HEADER + SYNTAX_HEADER + len(captured.tokens) * TOKEN_SIZE - 1, len(syntax.data) - 1]
+	file    := entries[file_index]
+	program := entries[program_index]
+
+	for cut, index in cuts {
+		// Renew every address so rejection depends on the truncated syntax payload.
+		shortened, failure := bytes.clone(syntax.data[:cut], allocator)
+		if !testing.expect_value(test, failure, .None) do return
+		bytes.unchecked_put_u64_le(shortened[8:], u64(cut - OBJECT_HEADER))
+		hasher := blake3.init()
+		blake3.update(&hasher, transmute([]u8) "formula source object v1\x00")
+		blake3.update(&hasher, shortened[:16])
+		blake3.update(&hasher, shortened[OBJECT_HEADER:])
+		short_key := blake3.final(&hasher)
+		_ = copy(shortened[16:OBJECT_HEADER], short_key[:])
+		entries[syntax_index]  = {key = short_key, data = shortened}
+		entries[file_index]    = replace_metadata_key(test, .File, file, syntax.key, short_key, allocator)
+		entries[program_index] = replace_metadata_key(test, .Program, program, file.key, entries[file_index].key, allocator)
+		packed, encoded       := pack.encode(entries, allocator)
+		if !testing.expect(test, encoded, "Pack the truncated syntax with fresh addresses") do return
+		pin         = blake3.digest_hex(blake3.hash_bytes(packed))
+		_, accepted = checker.read_frozen_syntax(packed, string(pin[:]), allocator)
 		testing.expect(test, !accepted, "Reject a truncated frozen token record" if index == 0 else "Reject a truncated frozen node record")
 	}
 }
 
-frozen_skip_text :: proc(reader: ^bytes.Byte_Reader) -> (ok: bool) {
-	size       := bytes.read_u32_le(reader) or_return
-	_, read_ok := bytes.read_bytes(reader, int(size))
-	return read_ok
-}
-
-frozen_truncated_tables :: proc(data: []u8) -> (tokens, nodes: []u8, ok: bool) {
-	FROZEN_HEADER :: "FMS\x05GRAPH\x04"
-	reader := bytes.reader_make(data)
-	_       = bytes.read_bytes(&reader, len(FROZEN_HEADER)) or_return
-	if !frozen_skip_text(&reader) do return // Folder.
-	_ = bytes.read_bytes(&reader, 4) or_return // Prelude module.
-
-	for _ in 0..<5 {
-		if !frozen_skip_text(&reader) do return // Graph paths and target.
-	}
-
-	_ = bytes.read_bytes(&reader, 8 + 3) or_return // OS floor and graph flags.
-	module_count := bytes.read_u32_le(&reader) or_return
-
-	for _ in 0..<module_count {
-		for _ in 0..<6 {
-			if !frozen_skip_text(&reader) do return // Module paths and names.
-		}
-
-		_ = bytes.read_bytes(&reader, 3 + 2 * 4) or_return // Module flags and file range.
-	}
-
-	file_count := bytes.read_u32_le(&reader) or_return
-	if file_count == 0 || !frozen_skip_text(&reader) || !frozen_skip_text(&reader) do return // File paths.
-	_ = bytes.read_bytes(&reader, 4 + 2 + 2 * 4) or_return // File module, flags and imports.
-
-	for _ in 0..<4 {
-		if !frozen_skip_text(&reader) do return // AST source, module name and errors.
-	}
-
-	_ = bytes.read_bytes(&reader, 3 * 4 + 4) or_return // AST indexes and flags.
-	token_count := bytes.read_u32_le(&reader) or_return
-	if token_count == 0 do return
-	_      = bytes.read_bytes(&reader, int(token_count) * (2 + 2 * 4)) or_return
-	tokens = data[:reader.position - 1]
-
-	node_count := bytes.read_u32_le(&reader) or_return
-	if node_count == 0 do return
-	_ = bytes.read_bytes(&reader, int(node_count) * (8 + 2 + 9 * 4)) or_return
-	return tokens, data[:reader.position - 1], true
+replace_metadata_key :: proc(test: ^testing.T, kind: codec.Metadata, entry: pack.Entry, old, updated: blake3.Digest, allocator: Allocator) -> pack.Entry {
+	payload, failure := codec.decode_metadata(kind, entry.data, entry.key)
+	if !testing.expect_value(test, failure, .None) do return {}
+	offset := bytes.index(payload, old[:])
+	if !testing.expect(test, offset >= 0, "Find the addressed child record") do return {}
+	changed, copy_failure := bytes.clone(payload, allocator)
+	if !testing.expect_value(test, copy_failure, .None) do return {}
+	_ = copy(changed[offset:], updated[:])
+	encoded, digest, encode_failure := codec.encode_metadata(kind, changed, allocator)
+	if !testing.expect_value(test, encode_failure, .None) do return {}
+	return {key = digest, data = encoded}
 }

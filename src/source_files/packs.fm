@@ -1,10 +1,12 @@
 #module source_files
 
 #import "../checker"
+#import "../structured"
 #import "std:bytes"
-#import "std:collections"
 #import "std:hash/blake3"
 #import "std:memory"
+#import "std:os"
+#import "std:sort"
 #import "std:storage/objects"
 #import "std:storage/pack"
 #import "std:strings"
@@ -13,22 +15,22 @@
 @(private)
 PACK_LIMIT :: 32
 @(private)
-PACK_LIST_BYTES :: 4 + PACK_LIMIT * blake3.DIGEST_SIZE
+TOTAL_PACK_BYTES :: 2 * pack.MAXIMUM_SIZE
 
 @(private)
 Graph_Pack :: struct {
 	address: blake3.Digest,
+	data:    []u8,
+	entries: []pack.Entry,
 	view:    pack.View,
 	used:    bool,
 }
 
 @(private)
 Graph_Batch :: struct {
-	packs:   [PACK_LIMIT]Graph_Pack,
-	count:   int,
-	total:   int,
-	pending: pack.Builder,
-	keys:    collections.Map(blake3.Digest, []u8),
+	packs: [PACK_LIMIT]Graph_Pack,
+	count: int,
+	total: int,
 }
 
 @(private)
@@ -38,93 +40,108 @@ pack_path :: proc(folder: string, address: blake3.Digest, allocator: Allocator) 
 }
 
 @(private)
-open_packs :: proc(batch: ^Graph_Batch, folder: string, recipe: []u8, allocator: Allocator) -> bool {
-	if len(recipe) < RECIPE_HEADER || !strings.has_prefix(string(recipe), RECIPE_MAGIC) do return false
-	reader := bytes.reader_make(recipe[RECIPE_HEADER - 4:])
-	count  := int(bytes.read_u32_le(&reader) or_return)
-	if count <= 0 || count > 2 * checker.CAP_FILES do return false
-	_      = bytes.read_bytes(&reader, (2 * count + 1) * PART_BYTES) or_return
-	total := int(bytes.read_u32_le(&reader) or_return)
-	if total <= 0 || total > PACK_LIMIT || bytes.reader_remaining(&reader) != total * blake3.DIGEST_SIZE do return false
+put_graph_pack :: proc(folder: string, address: blake3.Digest, data: []u8, allocator: Allocator) -> bool {
+	return objects.put(pack_path(folder, address, allocator), data, allocator)
+}
 
-	for index in 0..<total {
-		entry := &batch.packs[index]
-		raw   := bytes.read_bytes(&reader, blake3.DIGEST_SIZE) or_return
-		_      = memory.bytes_copy(entry.address, raw)
+@(private)
+single_run :: proc(recipe: Graph_Recipe) -> bool {
+	return len(recipe.addresses) == blake3.DIGEST_SIZE && len(recipe.runs) == RUN_BYTES &&
+	recipe_run(recipe.runs).first == 0
+}
+
+@(private)
+complete_records :: proc(recipe: Graph_Recipe, data: []u8, count: int) -> bool {
+	run := recipe_run(recipe.runs)
+	return run.first == 0 && int(run.count) == count && recipe.length == len(data)
+}
+
+@(private)
+read_complete_pack :: proc(folder: string, recipe: Graph_Recipe, snapshot: blake3.Digest, allocator, work: Allocator) -> (data: []u8, found, ok: bool) {
+	address: blake3.Digest
+	_       = memory.bytes_copy(address, recipe.addresses)
+	output := objects.read_bounded(pack_path(folder, address, work), recipe.length, allocator)
+	// A single run can also refer to the first records of a larger pack.
+	if output == nil do return nil, false, true
+	defer if !ok do memory.free_slice(output, allocator)
+	entries := pack.open_ordered(output, address, work) or_return
+	if !complete_records(recipe, output, len(entries)) || structured.snapshot_digest(output) != snapshot do return
+	return output, true, true
+}
+
+@(private)
+open_packs :: proc(batch: ^Graph_Batch, folder: string, addresses: []u8, allocator: Allocator, lookup: bool) -> bool {
+	count := len(addresses) / blake3.DIGEST_SIZE
+
+	for index in 0..<count {
+		stored := &batch.packs[index]
+		offset := index * blake3.DIGEST_SIZE
+		_       = memory.bytes_copy(stored.address, addresses[offset:offset + blake3.DIGEST_SIZE])
 
 		for previous in batch.packs[:index] {
-			if previous.address == entry.address do return false
+			if previous.address == stored.address do return false
 		}
-
-		name        := pack_path(folder, entry.address, allocator)
-		data        := objects.read_bounded(name, min(1 << 30, (2 << 30) - batch.total), allocator)
-		entry.view   = pack.open(data, entry.address, allocator) or_return
-		batch.total += len(data)
 	}
 
-	batch.count = total
+	for &stored in batch.packs[:count] {
+		name       := pack_path(folder, stored.address, allocator)
+		stored.data = objects.read_bounded(name, min(pack.MAXIMUM_SIZE, TOTAL_PACK_BYTES - batch.total), allocator)
+		if lookup {
+			stored.view    = pack.open(stored.data, stored.address, allocator) or_return
+			stored.entries = pack.ordered(stored.view, allocator) or_return
+		} else {
+			stored.entries = pack.open_ordered(stored.data, stored.address, allocator) or_return
+		}
+		batch.total += len(stored.data)
+	}
+
+	batch.count = count
 	return true
 }
 
 @(private)
-packed_object :: proc(batch: ^Graph_Batch, address: blake3.Digest) -> []u8 {
-	for &entry in batch.packs[:batch.count] {
-		if data := pack.lookup(entry.view, address); data != nil {
-			entry.used = true
-			return data
-		}
-	}
-
-	return nil
-}
-
-@(private)
-begin_batch :: proc(batch: ^Graph_Batch, folder: string, parent: blake3.Digest, allocator: Allocator, scratch: ^memory.Arena) -> bool {
-	batch.keys = collections.map_make(blake3.Digest, []u8, allocator = allocator)
+begin_batch :: proc(batch: ^Graph_Batch, folder: string, parent: blake3.Digest, work: Allocator) -> bool {
 	zero: blake3.Digest
 	if parent == zero do return true
-	stored, recipe := read_root(folder, parent, .Recipe, MAX_RECIPE_BYTES, allocator) or_return
-	if !open_packs(batch, folder, recipe, allocator) do return false
-	// Validate the parent and reuse the exact packs that supplied its bytes.
-	memory.arena_scope(scratch)
-	work := memory.arena_allocator(scratch)
-	replay: checker.Syntax_Replay
-	contents := restore_graph(batch, recipe, stored.snapshot, checker.MAX_FROZEN_BYTES, work, &replay) or_return
-	_         = checker.read_syntax_revision(contents, parent, stored.parent, work, replay) or_return
-
-	for &entry in batch.packs[:batch.count] do entry.used = false
+	stored, raw := read_root(folder, parent, .Recipe, MAX_RECIPE_BYTES, work) or_return
+	recipe      := read_recipe(raw, checker.MAX_FROZEN_BYTES) or_return
+	if !open_packs(batch, folder, recipe.addresses, work, true) do return false
+	// Verify the parent's graph before its packs can supply records to the child.
+	validation := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&validation)
+	scratch  := memory.growing_arena_allocator(&validation)
+	first    := batch.packs[0]
+	contents := first.data
+	if !single_run(recipe) || !complete_records(recipe, contents, len(first.entries)) {
+		contents = restore_graph(batch, recipe, stored.snapshot, scratch, scratch) or_return
+	}
+	_ = checker.read_syntax_revision(contents, parent, stored.parent, scratch) or_return
 
 	// Compact into a fresh pack before either limit can exclude the next edit.
-	if batch.count == PACK_LIMIT || batch.total > 1 << 30 do batch.count = 0
+	if batch.count == PACK_LIMIT || batch.total > pack.MAXIMUM_SIZE do batch.count = 0
 	return true
 }
 
 @(private)
-stage_object :: proc(batch: ^Graph_Batch, address: blake3.Digest, data: []u8) -> bool {
-	if existing := packed_object(batch, address); existing != nil do return bytes.equal(existing, data)
-	if existing, found := collections.map_get(&batch.keys, address); found do return bytes.equal(existing, data)
-	payload := pack.append(&batch.pending, address, data) or_return
-	return collections.map_set(&batch.keys, address, payload) == .None
+compare_record_offsets :: proc "contextless" (left, right: pack.Entry) -> int {
+	first  := uintptr(raw_data(left.data))
+	second := uintptr(raw_data(right.data))
+	if first < second do return -1
+	if first > second do return 1
+	return 0
 }
 
 @(private)
-publish_packs :: proc(batch: ^Graph_Batch, folder: string, writer: ^bytes.Byte_Writer) -> bool {
-	count := 0
-
-	for entry in batch.packs[:batch.count] {
-		if entry.used do count += 1
+find_record :: proc(batch: ^Graph_Batch, entry: pack.Entry) -> (pack_index, first: u32, found, ok: bool) {
+	for &stored, index in batch.packs[:batch.count] {
+		existing := pack.lookup(stored.view, entry.key)
+		if existing == nil do continue
+		if !bytes.equal(existing, entry.data) do return
+		position, present := sort.binary_search(stored.entries, pack.Entry {data = existing}, compare_record_offsets)
+		if !present do return
+		stored.used = true
+		return u32(index), u32(position), true, true
 	}
 
-	if batch.keys.count != 0 do count += 1
-	if !bytes.write_u32_le(writer, u32(count)) do return false
-
-	for entry in batch.packs[:batch.count] {
-		if entry.used && !bytes.write_bytes(writer, entry.address) do return false
-	}
-
-	if batch.keys.count == 0 do return true
-	allocator := batch.keys.allocator
-	data      := pack.finish(&batch.pending) or_return
-	address   := blake3.hash_bytes(data)
-	return objects.put(pack_path(folder, address, allocator), data, allocator) && bytes.write_bytes(writer, address)
+	return 0, 0, false, true
 }

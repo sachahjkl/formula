@@ -4,7 +4,7 @@
 
 - To edit declarations by ID, use `source import`. `check`, `build` and `run` accept editable FMS v4 snapshots.
 - To rebuild a complete executable such as Formula itself, use [source freeze](#freeze-and-rebuild-the-compiler).
-  FMS v5 stores the syntax for one build configuration. You can [rename declarations, edit integers and merge revisions](#edit-a-compiler-graph).
+  The portable pack stores the syntax for one build configuration. You can [rename declarations, edit integers and merge revisions](#edit-a-compiler-graph).
 
 Both readers pass syntax directly to the checker without parsing a text export.
 
@@ -427,17 +427,18 @@ cmp edited repeated
 
 `edit` also accepts repeated `--change ID=value` flags. The checker verifies the complete program before publication.
 The merge replays each child on the parent and compares all encoded bytes. Two different replacements at one ID conflict.
-Graph revisions share unchanged declarations, source units, syntax records and binary ranges.
+Graph revisions share unchanged declarations, source units, syntax records and metadata.
 Each file has one syntax record. It contains the file's tokens, declaration roots and descendants, including their local IDs.
 An edit replaces that record and the affected declarations. Other files keep their syntax records.
-When the editor resumes a revision, it uses the stored nodes directly. Checkout also rebuilds the exact FMS bytes for standalone use.
+The compiler and editor read the same FMPK records directly. Checkout restores the exact portable pack for standalone use.
 Each revision references a recipe in `objects/`.
 Keep `packs/`, `objects/` and `revisions/` together. A pack can supply several revisions.
 If you remove a pack, all revisions that reference it become unreadable.
 When a parent uses 32 packs or more than 1 GiB of packs, the next record writes the selected graph into a new pack.
 Earlier revisions keep their packs. Allow space for both copies.
-If you have a graph history with recipe version 1 or 2, use its original compiler to check out the graphs.
-Record them in a new directory with this compiler. Supply each parent address when you record its children.
+For FMS v5 graphs or histories with recipe versions 1 to 3, keep the original compiler.
+Use it to check out each graph and export the files. Freeze the exported files with the new compiler in a new history.
+This procedure preserves the files. It assigns new revision addresses and can change syntax IDs.
 Checkout verifies the reconstructed graph against the revision and the supplied syntax digest. It needs no original sources.
 
 Integer edits accept canonical decimal literals from `0` through `9223372036854775807`.

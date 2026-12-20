@@ -5,9 +5,11 @@
 #import "std:hash/blake3"
 #import "std:lang/parser"
 #import "std:lang/source"
+#import "std:lang/source/codec"
 #import "std:memory"
 #import "std:os"
 #import "std:path"
+#import "std:storage/pack"
 #import "std:testing"
 
 MAIN_TEXT :: "#module fixture\r\n" +
@@ -70,7 +72,8 @@ verify_declaration_units :: proc(test: ^testing.T, data: []u8, ast: parser.Ast, 
 	if !testing.expect_value(test, count, 4) do return
 	cursor := 0
 	previous_origin := u32(0)
-	base := uintptr(raw_data(data))
+	pack_start      := uintptr(raw_data(data))
+	pack_end        := pack_start + uintptr(len(data))
 
 	for index in 0..<count {
 		mark := memory.arena_mark(arena)
@@ -78,8 +81,8 @@ verify_declaration_units :: proc(test: ^testing.T, data: []u8, ast: parser.Ast, 
 		unit, found := checker.frozen_next_unit(&graph, &cursor, allocator)
 		if !testing.expect(test, found, "Capture each source input") do return
 		testing.expect_value(test, cursor, int(unit.origin))
-		position := uintptr(raw_data(unit.text))
-		testing.expect(test, position >= base && position + uintptr(len(unit.text)) <= base + uintptr(len(data)), "Borrow the pinned source bytes")
+		text_start := uintptr(raw_data(unit.text))
+		testing.expect(test, text_start < pack_start || text_start >= pack_end, "Rebuild the source outside the pack")
 		testing.expect(test, source.resource_path_valid(unit.path) && unit.origin > previous_origin)
 		previous_origin = unit.origin
 		switch index {
@@ -113,17 +116,66 @@ verify_relocated_occurrences :: proc(test: ^testing.T, data: []u8, graph: ^check
 	first := unit.declarations[0]
 	node  := source.node_identity(donor, source.MAX_LOCAL_ID)
 	token := source.token_identity(donor, source.MAX_LOCAL_ID)
-	if !testing.expect_value(test, bytes.unchecked_get_u32_le(data[len(data) - 4:]), u32(0)) do return
-	changed, failure := memory.make_slice_non_zeroed(u8, len(data) + 32, allocator)
+	entries, opened := pack.open_ordered(data, blake3.hash_bytes(data), allocator)
+	if !testing.expect(test, opened) do return
+	unit_index    := len(unit.declarations)
+	file_index    := unit_index + 2
+	program_index := len(entries) - 1
+	if !testing.expect(test, file_index < program_index) do return
+
+	// The declarations and relocation table must name the same public identities.
+	root_location  := first.roots[0]
+	token_location := first.tokens[0].identity
+	roots := u64.[node]
+	occurrences, copy_failure := memory.make_slice_non_zeroed(source.Occurrence, len(first.tokens), allocator)
+	if !testing.expect_value(test, copy_failure, .None) do return
+	_ = copy(occurrences, first.tokens)
+	occurrences[0].identity = token
+	declaration_data, declaration_key, declaration_failure := codec.encode_declaration(
+		{roots = roots[:], spelling = first.spelling, tokens = occurrences}, allocator)
+	if !testing.expect_value(test, declaration_failure, .None) do return
+	stored_unit, unit_failure := codec.decode_unit(entries[unit_index].data, entries[unit_index].key, allocator)
+	if !testing.expect_value(test, unit_failure, .None) do return
+	testing.expect_value(test, stored_unit.declarations[0].address, entries[0].key)
+	stored_unit.declarations[0].address       = declaration_key
+	unit_data, unit_key, unit_encode_failure := codec.encode_unit(stored_unit, allocator)
+	if !testing.expect_value(test, unit_encode_failure, .None) do return
+
+	stored_file_payload, file_failure := codec.decode_metadata(.File, entries[file_index].data, entries[file_index].key)
+	if !testing.expect_value(test, file_failure, .None) do return
+	file_payload, file_copy_failure := bytes.clone(stored_file_payload, allocator)
+	if !testing.expect_value(test, file_copy_failure, .None) do return
+	unit_offset := bytes.index(file_payload, entries[unit_index].key[:])
+	if !testing.expect(test, unit_offset >= 0) do return
+	_ = copy(file_payload[unit_offset:], unit_key[:])
+	file_data, file_key, file_encode_failure := codec.encode_metadata(.File, file_payload, allocator)
+	if !testing.expect_value(test, file_encode_failure, .None) do return
+
+	program_entry := entries[program_index]
+	program_payload, program_failure := codec.decode_metadata(.Program, program_entry.data, program_entry.key)
+	if !testing.expect_value(test, program_failure, .None) do return
+	cut := len(program_payload) - size_of(u32)
+	if !testing.expect_value(test, bytes.unchecked_get_u32_le(program_payload[cut:]), u32(0)) do return
+	changed, failure := memory.make_slice_non_zeroed(u8, len(program_payload) + 4 * size_of(u64), allocator)
 	if !testing.expect_value(test, failure, .None) do return
-	cut    := len(data) - 4
-	_       = copy(changed[:cut], data[:cut])
+	_ = copy(changed[:cut], program_payload[:cut])
+	file_offset := bytes.index(changed[:cut], entries[file_index].key[:])
+	if !testing.expect(test, file_offset >= 0) do return
+	_       = copy(changed[file_offset:], file_key[:])
 	writer := bytes.writer_make(changed[cut:])
 	if !testing.expect(test, bytes.write_u32_le(&writer, 2) &&
-		bytes.write_u64_le(&writer, node) && bytes.write_u64_le(&writer, first.roots[0]) &&
-		bytes.write_u64_le(&writer, token) && bytes.write_u64_le(&writer, first.tokens[0].identity)) do return
-	pin := blake3.digest_hex(blake3.hash_bytes(changed))
-	relocated, read := checker.read_frozen_syntax(changed, string(pin[:]), allocator)
+		bytes.write_u64_le(&writer, node) && bytes.write_u64_le(&writer, root_location) &&
+		bytes.write_u64_le(&writer, token) && bytes.write_u64_le(&writer, token_location)) do return
+	program_data, program_key, program_encode_failure := codec.encode_metadata(.Program, changed, allocator)
+	if !testing.expect_value(test, program_encode_failure, .None) do return
+	entries[0] = {key = declaration_key, data = declaration_data}
+	entries[unit_index]    = {key = unit_key, data = unit_data}
+	entries[file_index]    = {key = file_key, data = file_data}
+	entries[program_index] = {key = program_key, data = program_data}
+	packed, encoded       := pack.encode(entries, allocator)
+	if !testing.expect(test, encoded) do return
+	pin := blake3.digest_hex(blake3.hash_bytes(packed))
+	relocated, read := checker.read_frozen_syntax(packed, string(pin[:]), allocator)
 	if !testing.expect(test, read, "Read the graph with relocated occurrences") do return
 	cursor = 0
 	result, captured := checker.frozen_next_unit(&relocated, &cursor, allocator)
