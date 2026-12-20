@@ -172,6 +172,8 @@ An unresolved scalar constant can still have a valid expression type. A variable
 
   A `switch` expression carries a local environment if any value arm carries one. Record the result before the next arm changes local bindings. Each statement case starts with the incoming bindings. An explicit `fallthrough` also supplies the previous case's bindings to the next case. Merge only exits that can reach the statement after the switch. Include the unchanged path when no case can match.
 
+  A loop can leave a binding untouched. Join the incoming closure with the body's final binding when the loop can run zero times. The initializer and first condition run before this choice. A post statement cannot erase the binding seen on the first iteration. Keep this local check independent of the warning pass. It does not compute a fixed point across iterations or track arbitrary stores through pointers.
+
 ## Polymorphism
 
 - **`$T` in a parameter** makes a polymorphic procedure. `$N: int` takes a constant, and `$text: string` a constant string, a constant in the body: `len(text)` is a constant and a `#run` of the signature reads it ([string_value_parameters.md](string_value_parameters.md)). `where` clauses run at compile time on the types and constants.
@@ -211,7 +213,9 @@ An unresolved scalar constant can still have a valid expression type. A variable
 
 If a `^T` points to live storage aligned for a `T` stored there, converting it to `rawptr` and back to `^T` preserves the alias. For a nonempty ordinary slice of live, aligned elements, `raw_data(slice)` points to its first element in the same storage. Neither operation copies the value or extends the storage lifetime.
 
-A later read in the same thread sees a write to the same location through either alias, including across ordinary parameters. Keep that dependency when optimizing loads. This guarantee does not cover pointer conversions through integers or access through a different element type.
+A later read in the same thread sees a write to the same location through either alias, including across ordinary parameters. Keep that dependency when optimizing loads.
+
+On native amd64, a pointer converted to `uintptr` and restored from the unchanged integer retains the same address. The integer can pass through an ordinary call. It does not own the allocation or renew its lifetime. Restrict this guarantee to the original live object and element type. An integer with the same width need not represent a valid address. Do not infer disjoint storage from the conversion.
 
 ## Atomics and volatile access
 
