@@ -12,8 +12,13 @@
 - Simultaneous iteration reuses the named zip loop, including its shortest
   length rule. For implicit zip loops, `it.0` and `it.1` identify the
   elements. Share one index. Keep explicit names for mutable references.
+  Zip loops run forward. Reject `#reverse` during checking, before lowering.
+  For reverse traversal, use a reverse range over the shorter length and
+  index both inputs. This makes the paired range explicit.
 - Column views: `players[:].health` retains the source lifetime and stride.
   Indexing aliases the field. Never pass a strided view as a contiguous slice.
+  A zip loop keeps the stride and starting row of each column separately.
+  The shared index belongs to the paired range, even when the row types differ.
 - Bulk assignment: `dst[:] = a[:] * scale + b[:]` evaluates operands once.
   Require equal lengths before writing. Permit exact self-aliasing. Reject
   partial overlap before writing instead of allocating a hidden temporary.
