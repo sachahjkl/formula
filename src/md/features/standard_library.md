@@ -151,10 +151,16 @@ Every Layer 1 module depends only on `base:builtin`, `base:intrinsics`, and lowe
 - **`std:media/canvas`** (`library/media/canvas/`): freestanding 32-bit BGRA pixel framebuffer (`Surface`, `Color`, `Rect`), filled/stroked geometry, alpha blending, and embedded 8x8 bitmap font rendering shared across Linux X11 and Windows GDI.
 - **`std:simd`** (`library/simd/`): portable `#simd` lane utilities built on `base:intrinsics` (`HAS_HARDWARE_SIMD`) for 128-bit (`Vector_U8_16`, `u8x16`, `i8x16`, `u16x8`, `i16x8`, `u32x4`, `i32x4`, `f32x4`, `u64x2`, `i64x2`, `f64x2`) and 256-bit (`u8x32`, `i8x32`, `u16x16`, `i16x16`, `u32x8`, `i32x8`, `f32x8`, `u64x4`, `i64x4`, `f64x4`) vectors: `splat`, unaligned loads/stores, bitmask extraction (`mask_u8` over both `#simd[16]u8` and `#simd[16]bool`, `extract_lsbs`, `equal_mask_u8`), SIMD byte search (`first_matching_byte`, `find_byte`, `find_any_byte_2`, `find_any_byte_4`), horizontal reductions (`sum`, `min`, `max`, `any_true`, `all_true`), branchless `clamp`, `select_lanes`, and polymorphic `select`, and scalar/vector byte-swap helpers.
 - **`std:text/fuzzy`**: share Trame's subsequence scoring without its UI or cache.
-   Borrow unchanged ASCII strings. Allocate folded copies with the caller's
-   allocator only when folding can change the input. Scoring must not allocate
-   per candidate. Return ranges in original UTF-8 bytes for visible highlights.
+   Share the input when it contains only ASCII without uppercase letters.
+   For other inputs, allocate one buffer of the original byte length before folding.
+   This avoids a second Unicode pass to predict whether any rune changes.
+   Skip lowercase mappings that change byte width. Highlight offsets then index the original text directly.
+   Scoring must not allocate per candidate. A short output buffer keeps the earliest ranges.
+   It cannot change the score or the total number of ranges.
    Rank exact, prefix and substring matches ahead of any subsequence score.
+   Prefer the first substring at a word or case boundary over an earlier interior occurrence.
+   For subsequences, find the earliest end and walk backwards to close gaps.
+   This makes selection deterministic without trying every alignment.
 - **`std:text/ascii`** (`library/text/ascii/`): freestanding ASCII case folding (`lower_byte`, `upper_byte`, `lower`, `upper`, `equal_fold`, `has_prefix_fold`, `has_suffix_fold`, `contains_fold`, `compare_fold`), natural display ordering (`compare_natural`, `compare_natural_latin`), and `#simd[16]u8` byte scanning (`lower_run`, `index_any_byte`).
   Protocol identifiers need byte equality after ASCII folding. Display sorting needs a stable order even when two names fold to the same bytes.
   Keep the raw byte tie-break in comparisons. Only the Latin display comparator decodes UTF-8.
