@@ -143,6 +143,27 @@ The ELF interval excludes disk I/O. These instrumented runs do not measure the t
 The largest increase with thread count was the release of SSA arenas.
 The inline caches have a longer lifetime: a procedure retried on the main thread can still read them during the merge.
 
+### Release SSA arenas on their workers at 85bcdbdc
+
+Each worker released its SSA arena after its last procedure. Worker 0 did so before the join.
+Inline caches and output arenas stayed alive through the merge. Each worker saved its memory counters before release.
+
+On workhorse, alternate the two release compilers on the same 256,115 lines at 16 threads without the cache.
+Discard 60 warmup pairs. Compare each output with the single-thread reference.
+
+| Release point | Median | Last 24 median | Within limit | Faster in pair |
+| --- | ---: | ---: | ---: | ---: |
+| After the join | 258.75 ms | 258.20 ms | 7/80 | 42/80 |
+| On each worker | 259.75 ms | 260.35 ms | 7/80 | 37/80 |
+
+One pair tied. Median generation time was 142.80 ms after the join and 143.55 ms with worker cleanup.
+All 280 outputs matched. Eight debug and release executables and objects with line information also matched for Linux and Windows.
+Those comparisons used one thread against 16 with `--worker-code-bytes 1000000 --list-walks`.
+
+Separate self-build runs passed on each compiler's own sources after 120 warmups each.
+The baseline took 253.00 ms (66/80 within limit). The trial took 251.95 ms on 256,114 lines (80/80).
+Both separate runs were faster than the paired series. Keep release after the join: the paired comparison showed no gain.
+
 ## Call-site hover at 91c30ffc
 
 Compare with `749b764b` on workhorse. The zero-C bootstrap, both Linux fixed points, documentation and all 43 test steps passed.
