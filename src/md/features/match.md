@@ -145,6 +145,7 @@ if shape is Circle && count > 0 { ... }
 - **The first case whose pattern matches and whose guard is true runs.** The order of the cases is the order of the source.
 - **A pattern reads fields and tags only.** It calls no procedure, follows no pointer, and has no effect. So the compiler can test the places in any order, and the result is the same.
 - **A guard runs only after its pattern matched**, at most once, in the order of the cases. Its bindings exist when it runs.
+  When alternatives overlap, the first match supplies the bindings. A false guard advances to the next case. A record returned by value keeps its scalar fields, but a copied slice still refers to the same elements.
 - **`==` of the field type** compares a field with a constant. A float uses the `==` of floats: `NaN` matches no constant, and `-0.0` matches `0.0`. A string compares its bytes. A record or an array in a constant position compares with the `==` of its type, which must exist.
 
 ### Completeness
