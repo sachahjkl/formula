@@ -217,6 +217,10 @@ An unresolved scalar constant can still have a valid expression type. A variable
 - **The debug mode keeps vectors in memory.** Each operator and each `simd_*` intrinsic works lane by lane with the scalar operations of the IR, so the interpreter runs them with no new instruction. The release mode maps them to SSE and AVX registers.
 - **No automatic vectorisation.** The program says where it uses vectors. Reason: the speed of the code does not depend on a heuristic of the compiler, and the compiler does not pay for the analysis.
 
+## Conditional evaluation
+
+For scalar booleans, evaluate the left operand first. A false left operand of `&&` or a true left operand of `||` determines the result. Skip the right operand in these cases. In `a if condition else b`, evaluate the condition before the selected branch. A skipped expression has no effects, including error propagation through `or_return`.
+
 ## Compound assignment to a scalar in memory
 
 Select the target once before evaluating the right operand. Keep its address even if the right operand changes the index or pointer. Read the stored value after the right operand finishes. For a bit field, retain the backing address and read the backing value after the call so that writes to adjacent fields survive.
