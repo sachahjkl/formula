@@ -91,7 +91,7 @@ Other extraction candidates require evidence:
 
 - Reuse `std:collections` for queues, maps, interning and differences. Extract `graph` traversal or `persistent` collections only after a second concrete use.
 - Evaluate `src/buildcache` as another object-store consumer. Keep cache invalidation policy in the compiler.
-- Check `src/publication` against `std:os` for durable writes and replacement. Keep host-specific behavior in platform files.
+- Use `std:os.rename_new` to publish a staged path without replacement. Check directory synchronization separately before promising durability.
 - Compare `src/trace` with `std:trace`. Assess generic diagnostic records from `src/diagnostics` for `std:devenv`. Keep compiler messages and event consumers in `src/`.
 - Keep `src/ir`, `src/backend` and `src/codegen` together for now. A public IR library needs an independent consumer and an explicit contract.
 

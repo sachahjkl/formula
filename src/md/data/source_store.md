@@ -70,7 +70,12 @@ The current full graph uses a public `u64`. Bits 63..32 contain the one-based or
 Bit 31 marks a token. Bits 30..0 contain the persistent local number. File number zero is invalid.
 Node number zero is absent. Token number zero is valid. For origin 1, node 1 is `0x0000000100000001`.
 Token 0 in that origin is `0x0000000180000000`. Reject overflow before combining fields.
-A physical location can change after a transfer. Resolve the map in `src/checker/syntax_relocations.fm` before locating the owner or editing a token.
+A physical location can change after a transfer. Resolve the map in `std:lang/source` before locating the owner or editing a token.
+The map contains only moved elements. Its canonical order is ascending public ID. Derive a second index by physical location on load.
+Reject duplicate keys, shared destinations, identity mappings, chains, cycles and changes between node and token.
+A private destination cannot serve as a public ID. Unmapped IDs pass through. The checker verifies membership in the captured files.
+Apply moves against one immutable parent. Moving the same element twice across revisions replaces the first destination directly.
+Retain the parent map if any update fails. Never serialize the derived index.
 Never exchange the one-based number for a zero-based array slot without checking it.
 
 - Keep declaration and descendant IDs on rename or move, even across files. The current path follows the destination.
@@ -182,7 +187,79 @@ Preserve the current 256 MiB snapshot limit until a measured replacement defines
 Validate bounds before allocation: arithmetic overflow, overlapping ranges, truncated tables, duplicate addresses, bad kinds, cycles, missing children and excessive nesting.
 If compression is introduced, bound expanded bytes and total work. The initial format needs no deltas or mandatory compression.
 
+### Schema 1 fixtures
+
+Use ASCII `FMSO` for magic and 1 for the unsigned schema number.
+The digest is unkeyed BLAKE3 of ASCII `formula source object v1`, one zero byte, bytes 0 through 15, then the payload.
+The payload length excludes all 48 header bytes. The first four hex blocks each contain one complete object.
+The fixtures fix the listed records only. They do not assign wire numbers to the entire parser vocabulary.
+
+A string has a `u32` byte count followed by that many UTF-8 bytes. Counts exclude their own fields.
+An address has 32 raw bytes. Zero is reserved. All integer fields use little-endian order.
+
+- Unit: nonzero `u32` origin, path string, `u32` declaration count, then pairs of preceding gap string and declaration address.
+  End with the final gap string. The empty unit has origin 1, path `a.fm`, no declarations and no final gap.
+- Resource: path string, `u8` presence (0 or 1), `u64` byte count and raw bytes.
+  Keep the path relative and UTF-8. Reject empty, dot and parent components, backslashes, drive roots and embedded zero bytes.
+  Validate the virtual path before applying host export restrictions such as Windows device names.
+  Absence requires zero bytes. A present empty file differs from an observed absence.
+  The two examples use `a.bin`. The present resource contains `41 00 42`.
+- Revision: `u32` parent count, ordered distinct parent addresses, program address, change set address.
+  The example uses repeated bytes 11, 22, 33 and 44 in hex. These are stand-in addresses for a record test.
+  A closure reader must reject the example without its referenced objects.
+
+Empty unit:
+
+```text
+464d534f0100030014000000000000002ba7eb43d1d3282b764db41ac343547a
+e72529c35a5031c6987dedfc197ce0320100000004000000612e666d00000000
+00000000
+```
+
+Present binary resource:
+
+```text
+464d534f010005001500000000000000806296d025a6843f107c7e349b7615e9
+79ae37b7d4d94fddd4380f2b534d0c3805000000612e62696e01030000000000
+0000410042
+```
+
+Absent resource:
+
+```text
+464d534f010005001200000000000000a0a9ce4ba74be2fa05f5151de27e9ef9
+8b718809b12e27f73b8179a061bfe46f05000000612e62696e00000000000000
+0000
+```
+
+Two parents:
+
+```text
+464d534f010007008400000000000000becefd3305d9c8eaa95e840c0b9d39d8
+63cd282190fd635771c0c2a9f9390d7102000000111111111111111111111111
+1111111111111111111111111111111111111111222222222222222222222222
+2222222222222222222222222222222222222222333333333333333333333333
+3333333333333333333333333333333333333333444444444444444444444444
+4444444444444444444444444444444444444444
+```
+
+A nested token fixture exercises UTF-8, local token zero and repeated occurrences independently of a declaration envelope.
+Read the `u32` count, then three records of `u64` identity, `u16` kind and spelling string.
+In this fixture 1 denotes an identifier and 2 denotes plus. The two spellings of `é` use the same bytes and different IDs.
+This tests representation only. The lexer determines which names a program can use.
+
+```text
+030000000000008001000000010002000000c3a9010000800100000002000100
+00002b0200008001000000010002000000c3a9
+```
+
 ## Publication and recovery
+
+The first consumer of `std:storage/objects` is the snapshot and revision store.
+The library publishes opaque bytes at a caller-selected path. It owns bounded regular-file reads and staging.
+An exclusive write fails on collision. An immutable put accepts an existing entry only after a byte-for-byte comparison.
+The caller supplies the allocator and owns the read result. The source adapter supplies names, size limits and digest checks.
+Keep the existing snapshot and revision bytes unchanged until the canonical codec passes the gates below.
 
 The first reusable primitive is `std:os.rename_new`. A staged file and its destination must be on the same filesystem.
 Use Linux `renameat2` with `NOREPLACE` or the Windows move without the replacement flag.
