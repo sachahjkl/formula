@@ -184,6 +184,13 @@ If compression is introduced, bound expanded bytes and total work. The initial f
 
 ## Publication and recovery
 
+The first reusable primitive is `std:os.rename_new`. A staged file and its destination must be on the same filesystem.
+Use Linux `renameat2` with `NOREPLACE` or the Windows move without the replacement flag.
+Share path conversion and error mapping with `os.rename`. Never emulate exclusion with an existence test followed by replacement.
+On collision preserve the winning entry and leave the losing stage for its caller. Reject embedded NULs before the system call.
+Use it for files and directories in project creation, snapshot export and object publication.
+This only guarantees visibility and exclusion. A branch update still requires synchronization and an expected-parent comparison.
+
 1. Pin branch head A and its snapshot. Read the expected base from the request. Start a private candidate.
 2. Apply edits and check the candidate. A failed check publishes nothing. Keep an invalid editor draft separately.
 3. Write new objects and index data. Verify addresses, flush file data and persist directory changes in dependency order.
