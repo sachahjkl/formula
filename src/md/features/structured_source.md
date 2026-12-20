@@ -580,3 +580,12 @@ Several specializations can share a source token. Report a single occurrence onl
 Keep generated instances outside the declaration index. Unchecked template bodies have no proven bindings.
 An occurrence identifies a token. A single named type node can hold both the enum qualifier and the member.
 Reserve bit 31 of the low word for token IDs. The graph size limit keeps both token and node indices below this bit.
+
+## Transitive queries on captured graphs
+
+Both profiles use one breadth-first traversal. Preserve source order to break ties between shortest paths.
+Visit the root once and omit it from the list of results, including when a cycle leads back to it.
+Keep the occurrence ID for every step. Reverse queries follow the same occurrences in the opposite direction.
+Skip edges with no indexed owner. They remain visible to direct reference queries.
+Size traversal storage from the actual declaration count. A compiler graph exceeds the compact document limit.
+Report truncation only when a reachable declaration lies beyond the requested depth.

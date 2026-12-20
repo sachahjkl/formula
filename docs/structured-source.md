@@ -324,12 +324,21 @@ publish=$(jq -er '.declarations[] | select(.path == "src/commands/source_graph.f
 units=$(jq -er '.declarations[] | select(.path == "src/structured/document.fm" and .name == "MAX_UNITS").id' graph.json)
 ./compiler source callers driver.fms --syntax-digest "$pin" --id "$publish" --format json
 ./compiler source dependencies driver.fms --syntax-digest "$pin" --id "$publish" --format json
+./compiler source trace driver.fms --syntax-digest "$pin" --id "$publish" --depth 3 --format json
+./compiler source trace driver.fms --syntax-digest "$pin" --id "$units" --reverse --depth 4
 parent=$(./compiler source record driver.fms --syntax-digest "$pin" -o history)
 ```
 
 `callers` lists incoming references. `dependencies` lists outgoing references.
 Each reference has an occurrence ID, an owner ID and a target ID. Owner `0` means the enclosing declaration is outside the index.
 An occurrence ID identifies a token. Use the target declaration ID for a rename.
+
+`trace` follows references between indexed declarations. Use `--reverse` to find their callers and other users.
+The root appears once, even in a cycle. Each result gives a shortest `path` of declaration IDs.
+`occurrences` lists the reference ID for each step. Equal-length paths follow source order.
+The default depth is 8. Use 0 through 64. `truncated` is true only if the limit hides a reachable declaration.
+Direct queries can report owner `0`. A trace stops at this boundary because there is no indexed owner to visit.
+
 To find a type, select entries with `kind == "type"` under `declarations`. For example:
 
 ```sh
@@ -367,7 +376,7 @@ has one occurrence ID. If the recorded targets disagree, the index omits that oc
 Foreign, exported and generated procedures stay outside the index. Overload probes and uninstantiated bodies can lack recorded references.
 Unchecked branches and uses without a recorded binding stay outside the index. Check other configurations separately.
 Names that change lexer hints, including `typeid` and `context_default`, are reserved for these edits.
-The visual editor and transitive `trace` still require the compact profile.
+The visual editor still requires the compact profile.
 
 ## Compact snapshot limits
 
