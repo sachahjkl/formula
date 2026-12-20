@@ -1,0 +1,216 @@
+#module structured_graph_view
+
+#import "formula:source_view"
+
+#import "std:hash/blake3"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:strings"
+#import "std:testing"
+
+MAIN :: `#module app
+#import "helper.fm"
+main :: proc() -> int { return helper.total() }
+`
+
+HELPER :: `#module helper
+total :: proc() -> int { return 7 + 7 }
+`
+
+invoke :: proc(test: ^testing.T, folder: string, words: ..string) -> string {
+	compiler, found := os.lookup_env("FORMULA_TEST_BIN")
+	if !testing.expect(test, found && path.is_absolute(compiler)) do return ""
+	storage: [12]string
+	command   := storage[:len(words) + 1]
+	command[0] = compiler
+	_ = copy(command[1:], words)
+	output, failure := os.process_run({.command, working_dir = folder})
+	if !testing.expect_value(test, failure, os.Error.None) do return ""
+	testing.expect(test, output.exit_code == 0, string(output.stderr_bytes))
+	return string(output.stdout_bytes)
+}
+
+@(test)
+graph_compile_time_resource :: proc(test: ^testing.T) {
+	arena := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&arena)
+	allocator       := memory.growing_arena_allocator(&arena)
+	folder, failure := os.make_directory_temp("", "formula-view-resource-*")
+	if !testing.expect_value(test, failure, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	// The width table uses #run over a captured #load resource.
+	source := `#module app
+#import "std:term/style"
+main :: proc() -> int { return style.display_width("abc") }
+`
+	file := path.join(folder, "main.fm")
+	if !testing.expect_value(test, os.write_entire_file(file, transmute([]u8) source), os.Error.None) do return
+	pin := strings.trim_space(invoke(test, folder, "source", "freeze", "main.fm", "-o", "root.fms"))
+	if !testing.expect_value(test, len(pin), 64) do return
+	if !testing.expect_value(test, os.remove(file), os.Error.None) do return
+	job := source_view.Worker {input = path.join(folder, "root.fms"), output = path.join(folder, "copy.fms"), syntax_digest = pin, request = {action = .Load}}
+	job.session.history.allocator = allocator
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	if !testing.expect_value(test, os.remove(job.input), os.Error.None) do return
+	job.request = {action = .Save}
+	_ = source_view.process(&job, allocator)
+	if !testing.expect(test, !job.failed && job.saved == job.session.current, job.status) do return
+	data, read_error := os.read_entire_file(job.output, allocator)
+	if !testing.expect_value(test, read_error, os.Error.None) do return
+	actual := blake3.digest_hex(blake3.hash_bytes(data))
+	testing.expect_value(test, string(actual[:]), pin)
+}
+
+@(test)
+edit_frozen_graph :: proc(test: ^testing.T) {
+	arena := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&arena)
+	allocator       := memory.growing_arena_allocator(&arena)
+	folder, failure := os.make_directory_temp("", "formula-graph-view-")
+	if !testing.expect_value(test, failure, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+
+	project := path.join(folder, "input")
+	if !testing.expect_value(test, os.make_directory(project), os.Error.None) do return
+	files   := string.["main.fm", "helper.fm"]
+	sources := string.[MAIN, HELPER]
+
+	for name, index in files {
+		if !testing.expect_value(test, os.write_entire_file(path.join(project, name), transmute([]u8) sources[index]), os.Error.None) do return
+	}
+
+	pin := strings.trim_space(invoke(test, folder, "source", "freeze", "input/main.fm", "-o", "root.fms"))
+	if !testing.expect_value(test, len(pin), 2 * blake3.DIGEST_SIZE) do return
+	if !testing.expect_value(test, os.remove_all(project), os.Error.None) do return
+
+	input  := path.join(folder, "root.fms")
+	output := path.join(folder, "saved.fms")
+	store  := path.join(folder, "revisions")
+	job    := source_view.Worker {.input, .output, .store, syntax_digest = pin, request = {action = .Load}}
+	job.session.history.allocator = allocator
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	testing.expect_value(test, job.session.current.analysis.status, "Check passed")
+	root := job.session.current.revision.address
+
+	main, helper := -1, -1
+
+	for row in job.view.rows {
+		testing.expect(test, strings.index_any(row.text, "\r\n") < 0, row.text)
+		if row.kind != .Name do continue
+		if row.initial == "main" do main = row.declaration
+		if row.initial == "total" do helper = row.declaration
+	}
+
+	if !testing.expect(test, main >= 0 && helper >= 0 && main != helper, "Show declarations from both files") do return
+	heading := job.view.rows[job.view.headings[helper]]
+	testing.expect(test, strings.contains(heading.text, "helper.fm"), heading.text)
+
+	literals: [2]u64
+	count, caller := 0, 0
+
+	for row in job.view.rows {
+		if row.declaration != helper do continue
+		if row.label == "Called by" {
+			testing.expect(test, strings.has_suffix(row.text, "main"), row.text)
+			caller = row.caller
+		}
+		if row.kind != .Integer do continue
+		if !testing.expect(test, count < len(literals), "Show only the two integer occurrences") do return
+		testing.expect_value(test, row.value, u64(7))
+		literals[count] = row.occurrence
+		count += 1
+	}
+
+	if !testing.expect(test, count == 2 && literals[0] != literals[1], "Give the equal literals distinct IDs") do return
+	if !testing.expect_value(test, caller, main + 1) do return
+	destination := job.view.rows[job.view.headings[caller - 1]]
+	testing.expect(test, destination.initial == "main" && strings.contains(destination.text, "main.fm"), destination.text)
+
+	rows       := len(job.view.rows)
+	job.request = {action = .Fold, declaration = helper}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	testing.expect(test, len(job.view.rows) < rows && job.view.selected == job.view.headings[helper])
+	testing.expect(test, job.session.current.revision.address == root, "Fold without recording a revision")
+	job.request = {action = .Fold, declaration = helper}
+	if !testing.expect(test, source_view.process(&job, allocator) && len(job.view.rows) == rows, job.status) do return
+
+	job.request = {action = .Rename, declaration = helper, occurrence = heading.occurrence, text = "sum"}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	renamed := job.session.current.revision.address
+	testing.expect(test, renamed != root && job.view.rows[job.view.headings[helper]].initial == "sum")
+
+	job.request = {action = .Replace, declaration = helper, occurrence = literals[1], text = "17"}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	first    := job.session.current.revision.address
+	selected := &job.view.rows[job.view.selected]
+	testing.expect(test, first != renamed && selected.occurrence == literals[1] && selected.value == 17)
+
+	for row in job.view.rows {
+		if row.occurrence == literals[0] do testing.expect_value(test, row.value, u64(7))
+	}
+
+	count       = job.session.count
+	job.request = {action = .Replace, declaration = helper, occurrence = literals[1], text = "9223372036854775807"}
+	testing.expect(test, !source_view.process(&job, allocator) && job.failed, "Reject a sum that overflows int")
+	testing.expect(test, job.session.current.revision.address == first && job.session.count == count && &job.view.rows[job.view.selected] == selected,
+		"Retain the revision and selected occurrence after a failed edit")
+
+	job.request = {action = .Undo, declaration = helper, occurrence = literals[1]}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	testing.expect(test, job.session.current.revision.address == renamed && job.view.rows[job.view.selected].value == 7)
+	job.request = {action = .Replace, declaration = helper, occurrence = literals[1], text = "42"}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	second := job.session.current.revision.address
+	testing.expect(test, second != first && second != renamed && job.view.rows[job.view.selected].value == 42)
+	job.request = {action = .Undo, declaration = helper}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	job.request = {action = .Redo, declaration = helper, occurrence = literals[1]}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	testing.expect(test, job.session.current.revision.address == second && job.view.rows[job.view.selected].value == 42)
+	job.request = {action = .Undo, declaration = helper}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	job.request = {action = .Branch, declaration = helper}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	job.request = {action = .Redo, declaration = helper, occurrence = literals[1]}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	testing.expect(test, job.session.current.revision.address == first && job.view.rows[job.view.selected].value == 17)
+
+	job.request = {action = .Save}
+	_ = source_view.process(&job, allocator)
+	if !testing.expect(test, !job.failed && job.saved == job.session.current, job.status) do return
+	data, read_failure := os.read_entire_file(output, allocator)
+	if !testing.expect_value(test, read_failure, os.Error.None) do return
+	digest  := blake3.digest_hex(blake3.hash_bytes(data))
+	address := blake3.digest_hex(first)
+	if !testing.expect_value(test, os.remove(input), os.Error.None) do return
+
+	reopened := source_view.Worker {.input, .output, .store, syntax_digest = string(digest[:]), resume = string(address[:]), request = {action = .Load}}
+	reopened.session.history.allocator = allocator
+	if !testing.expect(test, source_view.process(&reopened, allocator), reopened.status) do return
+	testing.expect(test, reopened.session.current.revision.address == first && reopened.session.current.analysis.status == "Check passed")
+	reopened.request = {action = .Undo, declaration = helper, occurrence = literals[1]}
+	if !testing.expect(test, source_view.process(&reopened, allocator), reopened.status) do return
+	testing.expect(test, reopened.session.current.revision.address == renamed && reopened.view.rows[reopened.view.selected].value == 7)
+	reopened.request = {action = .Branch, declaration = helper}
+	_ = source_view.process(&reopened, allocator)
+	reopened.request = {action = .Redo, declaration = helper, occurrence = literals[1]}
+	if !testing.expect(test, source_view.process(&reopened, allocator), reopened.status) do return
+	testing.expect(test, reopened.session.current.revision.address == first && reopened.view.rows[reopened.view.selected].value == 17,
+		"Redo only the branch authenticated in the reopened session")
+
+	rejected := source_view.Worker {.input, .output, .store, syntax_digest = pin, resume = string(address[:]), request = {action = .Load}}
+	rejected.session.history.allocator = allocator
+	testing.expect(test, !source_view.process(&rejected, allocator) && rejected.failed && rejected.session.current == nil && len(rejected.view.rows) == 0,
+		"Reject a saved revision opened with the root snapshot digest")
+
+	_ = invoke(test, folder, "source", "export", "saved.fms", "--syntax-digest", string(digest[:]), "-o", "out")
+	main_text, main_failure := os.read_entire_file(path.join(folder, "out/input/main.fm"), allocator)
+	testing.expect_value(test, main_failure, os.Error.None)
+	testing.expect(test, strings.contains(string(main_text), "return helper.sum()"), string(main_text))
+	helper_text, helper_failure := os.read_entire_file(path.join(folder, "out/input/helper.fm"), allocator)
+	testing.expect_value(test, helper_failure, os.Error.None)
+	testing.expect(test, strings.contains(string(helper_text), "sum :: proc() -> int { return 7 + 17 }"), string(helper_text))
+	_ = invoke(test, folder, "build", "saved.fms", "--syntax-digest", string(digest[:]), "-o", "app.exe")
+	testing.expect(test, os.exists(path.join(folder, "app.exe")), "Compile the saved graph without the original source files")
+}

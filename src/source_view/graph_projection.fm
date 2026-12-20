@@ -1,0 +1,182 @@
+#module source_view
+
+#import "../checker"
+#import "../structured"
+#import "std:collections"
+#import "std:format"
+#import "std:memory"
+#import "std:os"
+#import "std:sort"
+#import "std:strings"
+
+@(private = "file")
+Graph_Heading :: struct {
+	path, source:  string,
+	first_literal: int,
+}
+
+@(private = "file")
+// Reverse traversal sees a literal at an endpoint before the span changes.
+Graph_Position_Kind :: enum { End, Start, Integer }
+
+@(private = "file")
+Graph_Position :: struct {
+	position: u64,
+	kind:     Graph_Position_Kind,
+	slot, next_literal: int,
+}
+
+@(private = "file")
+graph_position_less :: proc(left, right: Graph_Position) -> bool {
+	if left.position != right.position do return left.position < right.position
+	if left.kind != right.kind do return int(left.kind) < int(right.kind)
+	return left.slot < right.slot
+}
+
+@(private = "file")
+graph_positions :: proc(graph: ^checker.Frozen_Syntax, index: ^checker.Syntax_Index, headings: []Graph_Heading, allocator: Allocator) -> (positions: []Graph_Position, ok: bool) {
+	storage, failure := memory.make_slice_non_zeroed(Graph_Position, 2 * len(headings) + len(index.items), allocator)
+	if failure != .None do return
+	positions = storage
+
+	for declaration, slot in index.bindings.declarations {
+		path, text, start, end := checker.syntax_declaration_span(graph, declaration.id) or_return
+		headings[slot] = {.path, source = text, first_literal = -1}
+		file := declaration.id & ~checker.U32_MASK
+		positions[2 * slot]     = {position = file | u64(start), kind = .Start, .slot}
+		positions[2 * slot + 1] = {position = file | u64(end), kind = .End, .slot}
+	}
+
+	count := 2 * len(headings)
+
+	for item, slot in index.items {
+		if item.kind != .Integer do continue
+		path, start := checker.syntax_location(graph, item.id)
+		if path == "" do return
+		positions[count] = {position = (item.id & ~checker.U32_MASK) | u64(start), kind = .Integer, .slot}
+		count += 1
+	}
+
+	positions = positions[:count]
+	sort.heap_sort(positions, graph_position_less)
+	// Match the binding index: a token has an owner only inside one declaration span.
+	// Walk backwards so each owner's linked list starts at its first literal.
+	active, active_slots := 0, 0
+
+	for slot := len(positions) - 1; slot >= 0; slot -= 1 {
+		position := &positions[slot]
+		switch position.kind {
+		case .End:
+			active       += 1
+			active_slots ~= position.slot
+		case .Start:
+			active       -= 1
+			active_slots ~= position.slot
+		case .Integer:
+			if active != 1 do continue
+			// With one active span, the exclusive OR gives its slot.
+			owner := active_slots
+			position.next_literal         = headings[owner].first_literal
+			headings[owner].first_literal = slot
+		}
+	}
+
+	return positions, true
+}
+
+@(private = "file")
+Graph_Caller :: struct {
+	target, owner: int,
+}
+
+@(private = "file")
+graph_caller_less :: proc(left, right: Graph_Caller) -> bool {
+	if left.target != right.target do return left.target < right.target
+	return left.owner < right.owner
+}
+
+@(private = "file")
+graph_callers :: proc(bindings: checker.Syntax_Bindings, allocator: Allocator) -> (result: []Graph_Caller, ok: bool) {
+	callers := collections.Array(Graph_Caller) {.allocator}
+
+	for reference in bindings.references {
+		if reference.owner == 0 do continue
+		owner  := structured.expression_index(bindings.declarations, reference.owner) or_return
+		target := structured.expression_index(bindings.declarations, reference.target) or_return
+		if collections.array_append(&callers, Graph_Caller { .target, .owner }) != .None do return
+	}
+
+	result = callers.data[:callers.count]
+	sort.heap_sort(result, graph_caller_less)
+	return result, true
+}
+
+// Declaration slots match the binding index even when syntax nodes are not in source order.
+// The published rows own their display data in allocator.
+project_graph :: proc(graph: ^checker.Frozen_Syntax, index: ^checker.Syntax_Index, folded: []bool, selected: int, occurrence: u64, allocator: Allocator) -> (view: Projection, ok: bool) {
+	if graph == nil || index == nil || len(index.bindings.declarations) == 0 do return
+	declarations := index.bindings.declarations
+	scratch      := memory.growing_arena_make(os.heap_allocator())
+	defer memory.growing_arena_destroy(&scratch)
+	temporary := memory.growing_arena_allocator(&scratch)
+	headings, headings_error := memory.make_slice_non_zeroed(Graph_Heading, len(declarations), temporary)
+	if headings_error != .None do return
+	positions := graph_positions(graph, index, headings, temporary) or_return
+	callers   := graph_callers(index.bindings, temporary) or_return
+	rows      := collections.array_make(Row, len(declarations), allocator)
+	rows_by_slot, slots_error := memory.make_slice_non_zeroed(int, len(declarations), allocator)
+	if slots_error != .None do return
+	view.headings = rows_by_slot
+	module, _    := checker.syntax_origin(graph, declarations[0].id)
+	module_name, module_error := strings.clone(module, allocator)
+	if module_error != .None do return
+	view.module_name = module_name
+
+	for position in positions {
+		if position.kind != .Start do continue
+		slot        := position.slot
+		declaration := declarations[slot]
+		heading     := headings[slot]
+		closed      := slot < len(folded) && folded[slot]
+		view.headings[slot] = rows.count
+		if selected == slot do view.selected = rows.count
+
+		label := "+  Procedure" if closed else "-  Procedure"
+		switch declaration.kind {
+		case .Constant: label = "+  Constant" if closed else "-  Constant"
+		case .Type: label = "+  Type" if closed else "-  Type"
+		case .Procedure:
+		case: return {}, false
+		}
+
+		name, name_error := strings.clone(declaration.name, allocator)
+		if name_error != .None do return
+		line := format.to_string("{}  |  {}", heading.path, name if closed else heading.source, allocator = allocator)
+		row  := Row {kind = .Name, .label, initial = name, declaration = slot, occurrence = declaration.id}
+		if line == "" || !append_source_rows(&rows, line, row) do return {}, false
+		if closed do continue
+
+		ordinal := 0
+
+		for link := heading.first_literal; link != -1; link = positions[link].next_literal {
+			ordinal += 1
+			literal := integer_row(slot, index.items[positions[link].slot], ordinal, allocator) or_return
+			if !append_occurrence_row(&rows, literal, occurrence, &view.selected) do return {}, false
+		}
+
+		first    := sort.lower_bound(callers, Graph_Caller {target = slot}, graph_caller_less)
+		previous := -1
+
+		for caller in callers[first:] {
+			if caller.target != slot do break
+			if caller.owner == previous do continue
+			previous = caller.owner
+			text    := format.to_string("{}:{}", headings[caller.owner].path, declarations[caller.owner].name, allocator = allocator)
+			link    := Row { label = "Called by" if declaration.kind == .Procedure else "Used by", .text, declaration = slot, caller = caller.owner + 1 }
+			if text == "" || collections.array_append(&rows, link) != .None do return {}, false
+		}
+	}
+
+	view.rows = rows.data[:rows.count]
+	return view, true
+}

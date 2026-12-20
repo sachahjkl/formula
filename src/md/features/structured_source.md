@@ -589,3 +589,16 @@ Keep the occurrence ID for every step. Reverse queries follow the same occurrenc
 Skip edges with no indexed owner. They remain visible to direct reference queries.
 Size traversal storage from the actual declaration count. A compiler graph exceeds the compact document limit.
 Report truncation only when a reachable declaration lies beyond the requested depth.
+
+## Editing a captured graph
+
+Use the same window, worker protocol, row selection and branch navigation for both profiles.
+The worker checks the pinned graph and projects declaration spans directly from the captured syntax.
+Combine files in one list. Keep selection and edits tied to IDs, including repeated identical integers.
+Keep the graph and checker workspace off the interface thread. Copy only display data into the published view.
+Use the command line transaction and its binding check before publishing a graph checkpoint. Reject invalid drafts.
+Keep immutable graph bytes in session storage or in the revision store. Authenticate a resumed checkpoint by its address and digest.
+An authenticated revision commits to its ancestors. A directory listing cannot authorize execution of arbitrary children.
+Allow Redo only for branches authenticated in the session. Reopen other branches by explicit address and trusted digest.
+The native editor bypasses driver startup. Install the same IR interpreter during checks so that \`#run\` can consume captured resources.
+Order rows by file and source span. Match integers to the single enclosing indexed span, independent of syntax node allocation order.

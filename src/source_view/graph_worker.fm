@@ -1,0 +1,183 @@
+#module source_view
+
+#import "../checker"
+#import "../commands"
+#import "../ir"
+#import "../source_files"
+#import "../structured"
+#import "../trace"
+#import "std:bytes"
+#import "std:hash/blake3"
+#import "std:memory"
+#import "std:strings"
+#import "std:text/strconv"
+
+@(private = "file")
+Graph_Error :: struct {
+	allocator: Allocator,
+	message:   string,
+}
+
+@(private = "file")
+graph_error :: proc(data: rawptr, record: ^trace.Record) {
+	failure := (^Graph_Error)(data)
+	error   := (^trace.Command_Error)(record.fields)
+	// The checker releases the diagnostic text with its own arena.
+	line := error.subject
+	if end := strings.index_any(line, "\r\n"); end >= 0 do line = line[:end]
+	failure.message = strings.concatenate({error.detail, line}, failure.allocator) or_else "Graph check failed."
+}
+
+@(private = "file")
+graph_checkpoint :: proc(job: ^Worker, data: []u8, allocator: Allocator) -> ^Checkpoint {
+	parent := job.session.current
+	address: blake3.Digest
+	if parent != nil do address = parent.revision.address
+	revision: structured.Revision
+	if job.store != "" {
+		stored, ok := source_files.store_object(job.store, data, address, allocator)
+		if !ok do return nil
+		revision = stored
+	} else {
+		snapshot := structured.snapshot_digest(data)
+		revision  = {address = structured.revision_digest(address, snapshot), parent = address, .snapshot}
+	}
+	entry := register_checkpoint(job, revision)
+	if entry == nil do return nil
+	if job.store == "" && entry.data == nil {
+		copy_data, failure := bytes.clone(data, job.session.history.allocator)
+		if failure != .None do return nil
+		entry.data = copy_data
+	}
+	attach_checkpoint(parent, entry)
+	if parent != nil do parent.preferred = entry
+	return entry
+}
+
+// Only an explicit resume or an authenticated parent can introduce a stored revision.
+// Directory entries alone cannot authorize execution of compile-time code.
+@(private = "file")
+graph_input :: proc(job: ^Worker, allocator: Allocator) -> (entry: ^Checkpoint, data: []u8, ok: bool) {
+	request := job.request
+	current := job.session.current
+	address: blake3.Digest
+	if request.action == .Load {
+		if current != nil do return
+		if job.resume == "" {
+			data = source_files.read_bounded(job.input, checker.MAX_FROZEN_BYTES, allocator)
+			return nil, data, len(data) > 0
+		}
+		if job.store == "" do return
+		address = source_files.revision_address(job.resume) or_return
+	} else {
+		if current == nil do return
+		entry = current
+		switch request.action {
+		case .Undo:
+			address = current.revision.parent
+			entry   = current.parent
+		case .Redo:
+			entry = current.preferred
+			if entry == nil do return
+			address = entry.revision.address
+		case .Branch:
+			if current.preferred == nil do return
+			address = current.revision.address
+		case:
+			address = current.revision.address
+		}
+		if job.store == "" {
+			if entry == nil do return
+			return entry, entry.data, len(entry.data) > 0
+		}
+	}
+	revision, stored := source_files.read_object(job.store, address, checker.MAX_FROZEN_BYTES, allocator) or_return
+	entry = register_checkpoint(job, revision)
+	return entry, stored, entry != nil
+}
+
+@(private = "file")
+graph_change :: proc(view: Projection, request: Request) -> (change: structured.Edit, ok: bool) {
+	slot := request.declaration
+
+	for row in view.rows[view.headings[slot]:] {
+		if row.declaration != slot do break
+		if row.occurrence != request.occurrence do continue
+		if request.action == .Rename && row.kind == .Name && request.text != row.initial {
+			return {id = row.occurrence, kind = .Rename, name = request.text}, true
+		}
+		if request.action == .Replace && row.kind == .Integer {
+			value := strconv.parse_u64(request.text, 10) or_return
+			return {id = row.occurrence, kind = .Integer, .value}, value != row.value
+		}
+	}
+
+	return
+}
+
+@(private)
+update_graph :: proc(job: ^Worker, scratch: Allocator) -> string {
+	request := job.request
+	editing := request.action == .Rename || request.action == .Replace
+	if request.action == .Operator || request.action == .Idle do return "Unsupported graph action."
+	if job.saved != nil && (editing || request.action == .Save) do return "Copy saved. This session is now read-only."
+	arena, reserved := commands.command_arena_reserve()
+	if !reserved do return "Cannot reserve graph workspace."
+	defer commands.command_arena_release(&arena)
+	allocator := memory.arena_allocator(&arena)
+	entry, data, loaded := graph_input(job, allocator)
+	if !loaded do return "Revision unavailable or corrupt."
+	graph: checker.Frozen_Syntax
+	valid: bool
+	if request.action == .Load {
+		graph, valid = checker.read_frozen_syntax(data, job.syntax_digest, allocator)
+	} else {
+		graph, valid = checker.read_syntax_revision(data, entry.revision.address, entry.revision.parent, allocator)
+	}
+	if !valid do return "Invalid graph or incorrect trusted digest."
+	if request.action == .Save {
+		if !source_files.write_new(job.output, data) do return "Cannot create the output. Use a new file name."
+		job.saved  = entry
+		job.status = "Copy saved. This session is now read-only."
+		return ""
+	}
+	failure := Graph_Error {allocator = scratch, message = "Cannot check this graph."}
+	log     := trace.trace_make()
+	_        = trace.add_sink(&log, {kinds = trace.kind_bit(.Command_Error), receive = graph_error, data = &failure})
+	streams := commands.Streams {trace = &log}
+	// The native editor has its own entry point, outside the compiler driver's startup.
+	previous_run    := checker.run_on_ir
+	previous_modify := checker.run_modify_on_ir
+	defer checker.run_on_ir = previous_run
+	defer checker.run_modify_on_ir = previous_modify
+	checker.run_on_ir        = ir.interpret_run
+	checker.run_modify_on_ir = ir.interpret_run_modify
+	index, checked := commands.graph_index(&graph, job.output, streams, &arena)
+	if !checked do return failure.message
+	if editing {
+		change, selected := graph_change(job.view, request)
+		if !selected do return "Select a declaration or integer and enter a different value."
+		items, edited := structured.edit_expressions(index.items, {change}, allocator)
+		if !edited do return "Invalid declaration name or integer."
+		data, index, checked = commands.check_graph_edit(&graph, &index, items, job.output, streams, &arena)
+		if !checked do return failure.message
+	}
+	count := len(index.bindings.declarations)
+	if count == 0 do return "No indexed declarations in this graph."
+	if !prepare_folds(job, count) do return "Cannot allocate fold state."
+	view, prepared := project_graph(&graph, &index, job.session.folded, min(request.declaration, count - 1), request.occurrence, scratch)
+	if !prepared do return "Cannot display this graph."
+	if entry == nil || editing {
+		entry = graph_checkpoint(job, data, allocator)
+		if entry == nil do return "Cannot store the graph revision."
+	} else if request.action == .Undo {
+		attach_checkpoint(entry, job.session.current)
+		entry.preferred = job.session.current
+	} else if request.action == .Branch {
+		if !navigate(&job.session, .Branch) do return "Revision unavailable."
+	}
+	entry.analysis.status = "Check passed"
+	job.session.current   = entry
+	job.digest = blake3.digest_hex(blake3.hash_bytes(data))
+	return publish_view(job, view, scratch)
+}

@@ -376,7 +376,35 @@ has one occurrence ID. If the recorded targets disagree, the index omits that oc
 Foreign, exported and generated procedures stay outside the index. Overload probes and uninstantiated bodies can lack recorded references.
 Unchecked branches and uses without a recorded binding stay outside the index. Check other configurations separately.
 Names that change lexer hints, including `typeid` and `context_default`, are reserved for these edits.
-The visual editor still requires the compact profile.
+
+## Open a compiler graph
+
+Use the installed Formula compiler and its editor modules. The captured project's original files can be absent.
+Only open trusted programs. The editor runs compile-time code when it checks the graph.
+
+```sh
+formula source open driver.fms --syntax-digest "$pin" --store history -o edited.fms
+```
+
+The editor lists indexed declarations from different files in one view. Each heading shows the file path.
+Select a heading to rename or fold a declaration. Select a decimal integer by occurrence to change its value.
+Select a **Called by** or **Used by** row to jump to the owner of the reference.
+The editor checks each change before recording it. If a check fails, the previous revision stays selected.
+
+Use **Undo** and edit again to create a branch. At the parent, use **Next branch** and **Redo** to select a child.
+Without \`--store\`, the editor keeps each complete snapshot in memory until the session ends.
+Use **Save copy** to write the selected snapshot once. The session then becomes read-only.
+Keep the displayed **BLAKE3** digest for that snapshot. With a store, also keep its **Address**.
+
+To resume, pass the trusted address and digest of the selected revision. The original input path can be absent.
+
+```sh
+formula source open driver.fms --store history --revision "$address" --syntax-digest "$selected_pin" -o next.fms
+```
+
+Undo can follow authenticated parents. Redo only visits children opened or created in this session.
+To visit another stored branch, reopen it with its own address and digest.
+Use the digest of the saved copy with \`formula build edited.fms --syntax-digest "$selected_pin"\`.
 
 ## Compact snapshot limits
 
