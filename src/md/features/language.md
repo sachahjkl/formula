@@ -217,6 +217,10 @@ An unresolved scalar constant can still have a valid expression type. A variable
 - **The debug mode keeps vectors in memory.** Each operator and each `simd_*` intrinsic works lane by lane with the scalar operations of the IR, so the interpreter runs them with no new instruction. The release mode maps them to SSE and AVX registers.
 - **No automatic vectorisation.** The program says where it uses vectors. Reason: the speed of the code does not depend on a heuristic of the compiler, and the compiler does not pay for the analysis.
 
+## Results and deferred writes
+
+A return or a value block captures its result before cleanup. Apply ordinary value semantics to each field. A fixed array needs a copy of its elements. A slice needs a copy of its address and length. Rebinding the source slice during cleanup cannot change the captured descriptor. Writes to its live elements remain visible through both aliases.
+
 ## Aliasing after conversion
 
 If a `^T` points to live storage aligned for a `T` stored there, converting it to `rawptr` and back to `^T` preserves the alias. For a nonempty ordinary slice of live, aligned elements, `raw_data(slice)` points to its first element in the same storage. Neither operation copies the value or extends the storage lifetime.
