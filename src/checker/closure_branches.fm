@@ -15,6 +15,7 @@ Closure_Change :: struct {
 	local:    u32,
 	arm:      u32,
 	previous: bool,
+	previous_depth: u8,
 }
 
 closure_begin_branches :: proc(bc: ^Body_Checker, branches: ^Closure_Branches, token: u32) {
@@ -23,18 +24,32 @@ closure_begin_branches :: proc(bc: ^Body_Checker, branches: ^Closure_Branches, t
 }
 
 closure_write :: proc(bc: ^Body_Checker, local: u32, holds: bool) {
+	depth := u8(0)
+	if frame := bc.closure_loop; frame != nil && local < frame.local_limit {
+		p := bc.program
+		if p.types[type_unwrap_distinct(p, p.locals[local].type_id)].kind == .Closure {
+			// Saturation can only weaken the proof of a definite write.
+			depth = u8(min(frame.depth, 255))
+		}
+	}
+	closure_set(bc, local, holds, depth)
+}
+
+closure_set :: proc(bc: ^Body_Checker, local: u32, holds: bool, depth: u8) {
 	p        := bc.program
 	previous := p.locals[local].holds_local_closure
-	if previous == holds do return
+	previous_depth := p.locals[local].closure_write_depth
+	if previous == holds && previous_depth == depth do return
 	if holds do bc.saw_capture = true
 	if branches := bc.closure_branches; branches != nil {
 		journal := &bc.closure_journal
-		if !collections.stack_push(journal, Closure_Change { .local, arm = branches.arm, .previous }) {
+		if !collections.stack_push(journal, Closure_Change { .local, arm = branches.arm, .previous, .previous_depth }) {
 			program_error(p, bc.file_index, branches.token, "the arena of the checker is exhausted", "E5004")
 			return
 		}
 	}
 	p.locals[local].holds_local_closure = holds
+	p.locals[local].closure_write_depth = depth
 }
 
 // Keep the rollback in the journal: the next condition reads the restored bindings.
@@ -45,7 +60,7 @@ closure_next_arm :: proc(bc: ^Body_Checker, start: u32) {
 	for index := journal.count; index > start; {
 		index  -= 1
 		change := journal.items[index]
-		closure_write(bc, change.local, change.previous)
+		closure_set(bc, change.local, change.previous, change.previous_depth)
 	}
 }
 
@@ -59,6 +74,8 @@ closure_count_exits :: proc(bc: ^Body_Checker, start, node: u32) -> u32 {
 	arm     := u32(0)
 	exits   := u32(0)
 	index   := start
+	// A break inside a nested switch does not leave the loop.
+	stop_at_jump := bc.closure_loop != nil && bc.closure_loop.depth == bc.loop_depth
 
 	for clause != parser.NO_NODE && (clause == node || f.ast.nodes[clause].kind == .If_Clause) {
 		for index < journal.count && journal.items[index].arm == arm {
@@ -67,7 +84,7 @@ closure_count_exits :: proc(bc: ^Body_Checker, start, node: u32) -> u32 {
 		}
 
 		current := &f.ast.nodes[clause]
-		if stmt_can_fallthrough(p, bc.file_index, current.b) do exits += 1
+		if stmt_can_fallthrough(p, bc.file_index, current.b, stop_at_jump) do exits += 1
 		clause = current.c if clause == node else current.next
 		arm   += 1
 	}
@@ -78,7 +95,7 @@ closure_count_exits :: proc(bc: ^Body_Checker, start, node: u32) -> u32 {
 		index += 1
 	}
 
-	if stmt_can_fallthrough(p, bc.file_index, clause) do exits += 1
+	if stmt_can_fallthrough(p, bc.file_index, clause, stop_at_jump) do exits += 1
 	return exits
 }
 
@@ -160,22 +177,23 @@ closure_case_end :: proc(bc: ^Body_Checker, start: ^u32, arm: u32, expression: b
 			bc.closure_journal.count -= 1
 			change := bc.closure_journal.items[bc.closure_journal.count]
 			p.locals[change.local].holds_local_closure = change.previous
+			p.locals[change.local].closure_write_depth = change.previous_depth
 		}
 	}
 	start^ = bc.closure_journal.count
 }
 
 Closure_Loop :: struct {
-	parent:      ^Closure_Loop,
-	node:        u32,
-	depth:       u32,
-	scope_count: u32,
-	local_limit: u32,
-	locals:      collections.Map(u32, Closure_Loop_Local),
+	parent:       ^Closure_Loop,
+	node:         u32,
+	depth:        u32,
+	scope_count:  u32,
+	local_limit:  u32,
+	has_continue: bool,
+	locals:       collections.Map(u32, Closure_Loop_Local),
 }
 
 Closure_Loop_Local :: struct {
-	written:      bool,
 	return_token: u32,
 	on_break:     bool,
 	on_continue:  bool,
@@ -189,16 +207,15 @@ closure_loop_save :: proc(bc: ^Body_Checker, frame: ^Closure_Loop, local: u32, s
 }
 
 // A return before the first write can read a value from the preceding iteration.
-closure_loop_access :: proc(bc: ^Body_Checker, local, return_token: u32) {
+closure_loop_return :: proc(bc: ^Body_Checker, local, return_token: u32) {
 	p := bc.program
 	if local >= p.local_count || p.types[type_unwrap_distinct(p, p.locals[local].type_id)].kind != .Closure do return
 
 	for frame := bc.closure_loop; frame != nil; frame = frame.parent {
-		if local >= frame.local_limit do break
+		if local >= frame.local_limit || u32(p.locals[local].closure_write_depth) >= frame.depth do break
 		state, _ := collections.map_get(&frame.locals, local)
-		if state.written || state.return_token != 0 do continue
+		if state.return_token != 0 do continue
 		state.return_token = return_token
-		state.written      = return_token == 0
 		closure_loop_save(bc, frame, local, state)
 	}
 }
@@ -206,7 +223,7 @@ closure_loop_access :: proc(bc: ^Body_Checker, local, return_token: u32) {
 // Save the jump before the enclosing branch restores its incoming bindings.
 closure_jump :: proc(bc: ^Body_Checker, node: u32) {
 	frame := bc.closure_loop
-	if frame == nil || !bc.saw_capture do return
+	if frame == nil do return
 	p    := bc.program
 	f    := &p.files[bc.file_index]
 	jump := f.ast.nodes[node]
@@ -229,6 +246,8 @@ closure_jump :: proc(bc: ^Body_Checker, node: u32) {
 		// An unlabelled break inside a switch leaves the switch.
 		return
 	}
+	if jump.kind == .Stmt_Continue do frame.has_continue = true
+	if !bc.saw_capture do return
 	bindings := body_bindings(bc)
 
 	for index in 0..<frame.scope_count {
@@ -246,7 +265,6 @@ Closure_Loop_Part :: enum u8 {
 	Optional,
 	Condition_Body,
 	Range_Body,
-	Post,
 }
 
 // A skipped body preserves its input. The first iteration also skips the post statement.
@@ -257,8 +275,20 @@ check_loop_part :: proc(bc: ^Body_Checker, node, statement: u32, part: Closure_L
 	closure_begin_branches(bc, &branches, loop.token)
 	frame := Closure_Loop {parent = bc.closure_loop, .node, depth = bc.loop_depth, scope_count = bc.scope_count,
 		local_limit = p.local_count, locals = {allocator = memory.arena_allocator(p.arena)}}
-	if part != .Post do bc.closure_loop = &frame
+	bc.closure_loop = &frame
 	check_stmt(bc, statement)
+
+	// A continue reaches the post statement with the bindings at the jump.
+	for entry in frame.locals.entries {
+		if entry.state == .Occupied && entry.value.on_continue do closure_write(bc, entry.key, true)
+	}
+
+	post_start := bc.closure_journal.count
+	if part == .Condition_Body && loop.c != parser.NO_NODE && !p.parallel_abort && !bc.hit_polymorphic_call {
+		bc.flow.skip_writes += 1
+		check_stmt(bc, loop.c)
+		bc.flow.skip_writes -= 1
+	}
 	bc.closure_loop     = frame.parent
 	bc.closure_branches = branches.parent
 	if bc.closure_journal.count == branches.start && frame.locals.count == 0 do return
@@ -273,12 +303,12 @@ check_loop_part :: proc(bc: ^Body_Checker, node, statement: u32, part: Closure_L
 	switch part {
 	case .Required:
 		skip = false
-	case .Condition_Body, .Post:
+	case .Condition_Body:
 		if loop.b == parser.NO_NODE {
-			skip = part == .Post
+			skip = false
 		} else if value, known := eval_const_int(p, bc.file_index, loop.b); known {
 			enter = value != 0
-			skip  = !enter || part == .Post
+			skip  = !enter
 		}
 	case .Range_Body:
 		first, first_known := eval_const_int(p, bc.file_index, loop.a)
@@ -299,6 +329,11 @@ check_loop_part :: proc(bc: ^Body_Checker, node, statement: u32, part: Closure_L
 		closure_merge_branches(bc, &branches, 0)
 		return
 	}
+	reaches_post := frame.has_continue || stmt_can_fallthrough(p, bc.file_index, statement, true)
+	if !reaches_post && bc.closure_journal.count > post_start {
+		post := Closure_Branches {start = post_start, token = loop.token}
+		closure_merge_branches(bc, &post, 0)
+	}
 	// Arm zero is empty when the loop can skip this statement.
 	if skip {
 		for index in branches.start..<bc.closure_journal.count do bc.closure_journal.items[index].arm = 1
@@ -308,11 +343,11 @@ check_loop_part :: proc(bc: ^Body_Checker, node, statement: u32, part: Closure_L
 	for entry in frame.locals.entries {
 		if entry.state != .Occupied do continue
 		state   := entry.value
-		carried := state.on_continue || (!state.on_break && p.locals[entry.key].holds_local_closure)
+		carried := reaches_post && p.locals[entry.key].holds_local_closure
 		if repeats && state.return_token != 0 && carried {
 			program_error(p, bc.file_index, state.return_token, "cannot return closure that captures local variables", "E5051")
 		}
-		if state.on_break || (state.on_continue && !(part == .Condition_Body && loop.b == parser.NO_NODE)) {
+		if state.on_break {
 			closure_write(bc, entry.key, true)
 		}
 	}
@@ -329,6 +364,7 @@ closure_join_switch :: proc(bc: ^Body_Checker, branches: ^Closure_Branches, exha
 Closure_Join :: struct {
 	next_exit: u32,
 	holds:     bool,
+	depth:     u8,
 }
 
 closure_merge_branches :: proc(bc: ^Body_Checker, branches: ^Closure_Branches, exits: u32) {
@@ -344,10 +380,17 @@ closure_merge_branches :: proc(bc: ^Body_Checker, branches: ^Closure_Branches, e
 		journal.count -= 1
 		change        := journal.items[journal.count]
 		holds         := p.locals[change.local].holds_local_closure
+		depth         := p.locals[change.local].closure_write_depth
 		p.locals[change.local].holds_local_closure = change.previous
+		p.locals[change.local].closure_write_depth = change.previous_depth
 		if exits == 0 || failed do continue
 		join, found := collections.map_get(&joined, change.local)
-		if !found do join.next_exit = exits
+		if !found {
+			join.next_exit = exits
+			join.depth     = 255
+		}
+		// Only a write common to all reaching arms replaces the previous iteration's value.
+		if change.arm < join.next_exit do join.depth = min(join.depth, depth)
 		join.holds     = join.holds || (holds && change.arm < join.next_exit)
 		join.next_exit = change.arm
 		if collections.map_set(&joined, change.local, join) != .None {
@@ -362,6 +405,9 @@ closure_merge_branches :: proc(bc: ^Body_Checker, branches: ^Closure_Branches, e
 		if entry.state != .Occupied do continue
 		join     := entry.value
 		incoming := p.locals[entry.key].holds_local_closure
-		closure_write(bc, entry.key, join.holds || (join.next_exit != 0 && incoming))
+		if join.next_exit != 0 do join.depth = min(join.depth, p.locals[entry.key].closure_write_depth)
+		if bc.closure_loop == nil do join.depth = 0
+		else do join.depth = u8(min(u32(join.depth), bc.closure_loop.depth))
+		closure_set(bc, entry.key, join.holds || (join.next_exit != 0 && incoming), join.depth)
 	}
 }

@@ -174,7 +174,7 @@ An unresolved scalar constant can still have a valid expression type. A variable
 
   A loop can leave a binding untouched. Join the incoming closure with the body's final binding when the loop can run zero times. The initializer and first condition run before this choice. A post statement cannot erase the binding seen on the first iteration. Keep this local check independent of the warning pass. It does not compute a fixed point across iterations or track arbitrary stores through pointers.
   A jump bypasses later assignments. Keep the captures visible at a break until the target loop exits. A continue can end the last iteration of a finite loop. Only bindings in scope at the target loop's entry can survive it. Resolve labels before merging these paths.
-  A direct return before the first assignment can read the previous iteration's value. Recheck that return against captures from a continue or the end of the body. A break alone cannot start another iteration.
+  A direct return can read the previous iteration's value until every path to it overwrites the binding. Join captures by union and definite writes by intersection. Apply the post statement to normal and continue paths, before the next condition. A break skips the post statement. A skipped loop preserves the incoming binding.
 
 ## Polymorphism
 
