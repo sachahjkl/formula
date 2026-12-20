@@ -54,7 +54,14 @@ Measured on 2026-12-09 over `tests/` and `tests/language/`: 1,292 `// run:` line
 - **`place_below(declaration, lines) -> Source_Place`**: the place `lines` lines below `declaration`, with its file and procedure and no column.
 - **`Test_Case` and `run_tests(tests, quiet)`** (`library/testing/runner.fm`): the loop of a test executable. It installs the heap allocator, the temporary allocator and a handler that prints a failed check, applies `FORMULA_TEST_FILTER` (a test runs when its name holds the text), runs each test with a fresh `T`, and prints `FAIL name: message (file:line)` for each failure and `PASS p FAIL f TOTAL t` unless `quiet`.
 - **`T` holds the name of its test and counts the calls of `expect_trap`.** A child process gets `FORMULA_TEST_FILTER=<name>` and `FORMULA_TEST_TRAP=<n>`: it runs only the test of that exact name, from its start, and the call number `n` of `expect_trap` installs the handler and runs the body. The calls before `n` return at once; they ran in children of their own.
-- **The report of a child is on its standard output**: `\nformula-trap <message bytes> <file bytes> <procedure bytes> <line> <column>\n` then the three strings, `\nformula-trap-none\n` when the body returns, `\nformula-trap-missing\n` when the child never reaches its call. The parent reads the last marker, so text that the body writes before it does not count. No report means a trap with no call of the handler: the parent writes the standard error of the child and fails.
+- **Put the trap report after the payload.** The child writes the message, file and procedure bytes to standard output.
+  It ends with `\nformula-trap <message bytes> <file bytes> <procedure bytes> <line> <column>\n`.
+  Read the lengths backwards from the last marker. Earlier output and marker text inside an assertion cannot change the result.
+  The child writes only `\nformula-trap-none\n` if the body returns or `\nformula-trap-missing\n` if it never reaches the call.
+  Require the matching exit code as well as a complete report. Without both, show the child's standard error and fail the check.
+- **Count a test after its cleanups.** Pop each callback before invoking it so a callback can register another one.
+  A newly registered callback runs before older pending entries. A failed check during cleanup contributes to the same test.
+  The runner invokes callbacks after a normal return, so their data must outlive the test procedure's stack frame.
 
 ### The harness
 
