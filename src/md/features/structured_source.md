@@ -434,10 +434,10 @@ Before 1.0, identify which existing language observations require preservation. 
 
 ## Closed project prototype
 
-Keep the integer grammar for this experiment. Test module boundaries before adding more grammar.
+The [project grammar](#persistent-project-syntax) extends the initial integer experiment.
 One project snapshot owns the ordered declarations of all its units. An ID is unique across that snapshot.
 Each unit owns a contiguous range and a list of imports. A bare document has one implicit unit.
-The first explicit unit is main.fm. Other units are sibling files named after their modules.
+The first project unit is main.fm. Other units are sibling files or files in module directories.
 Use literal imports such as `#import "math.fm"` and qualified calls such as `math.square(6)`.
 Refuse aliases, ambiguous bindings, duplicate paths, path traversal, platform selectors and unreachable units.
 Keep the root first and dependencies in deterministic discovery order. Import order remains visible.
@@ -485,3 +485,39 @@ Rebuild a fresh program from the frozen syntax and check it independently. Compa
 The second reader accepts only the graph produced by the current process. Its compiler-private nodes are not a persistent interchange format.
 This tests the whole compiler while keeping the on-disk reader restricted to syntax it can validate independently.
 Keep editor checkpoints in the revision store so a new session can recover a selected branch.
+
+## Persistent project syntax
+
+Use the existing project document and ID space. Keep one FMS codec, one validation boundary and one editor.
+The reference project is tests/compiler/multi. Copy it to a disposable directory and delete that copy after import.
+A new process must build the snapshot without reopening either source. Compare its executable and every exported byte.
+Test a record rename and a cross-module procedure rename. Check all occurrence IDs after another decode.
+
+A project can import a sibling file or a directory with one source file. Store the literal import in Unit.imports
+and the portable relative file path in Unit.path. Resolve "helper" to "helper/helper.fm" by its first component.
+Require a unique module per directory with the directory name as module name. Reject links and ambiguous names.
+Keep directory and module identity separate from the path used for diagnostics.
+
+Import every project with gaps for every file and explicit postfix syntax for each declaration.
+The choice of a file or a directory for a module must not change its grammar.
+Project always uses typed nodes. Gaps affect the spelling only. Reject a project with an implicit integer signature.
+Only a root-level file can import a sibling. A nested source cannot import another file in this experiment.
+A declaration with a final Record or Procedure node has no shorthand parameter or constant flag.
+Each node is an Expression with an ID, a Kind, a u64 value and an optional name. The program stores no parser indexes.
+Except where specified, value must be zero and name must be empty. Use this grammar in source order:
+
+- Record: one or more Field(name) nodes, then Record. Fields have type int.
+- Procedure: zero or more Argument(name) nodes, one Result, zero or more statements, a final return, then Procedure.
+  Argument and Result use value 0 for int, otherwise the ID of a local Record declaration.
+  Pointer_Argument(name) requires a local Record ID. Limit fields, arguments and statements to 32 each.
+- Statement: expression then Local(name) for an inferred binding; or condition, returned expression, Guard for if ... do return ... .
+  The final return is expression then Return. References to arguments and earlier locals use Variable(name).
+- Expressions: Integer, Variable(name), binary Add/Subtract/Multiply/Not_Equal, unary Address,
+  Select(name) after its base, Call(declaration ID) after the arguments in declaration order,
+  Construct(local Record ID) after field values in field order. Emit field labels from that record.
+  Only Call, Construct, Argument, Pointer_Argument and Result can reference declarations here, and zero means no reference.
+  Distinct records with identical fields are still different nominal types. Include their canonical declaration slots in resolved digests.
+  Allow only directly imported calls or local calls. Qualify imported calls with the module name.
+- Preserve minimal parentheses and every gap, including EOF. Reject byte mismatch on import.
+  Reject ill-formed postfix, hidden names, duplicate bindings and unrepresentable source before publication.
+  The normal checker verifies types. Keep semantic indexes and parser memory layouts out of persistent storage.

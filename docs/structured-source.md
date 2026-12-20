@@ -63,7 +63,7 @@ formula run changed.fms
 ```
 
 The result is 55. The second `6` stays unchanged.
-For a declaration ID, `--set` renames the procedure. For a binary operator ID, use `+`, `-` or `'*'`.
+For a declaration ID, `--set` renames the declaration. For an arithmetic operator ID, use `+`, `-` or `'*'`.
 Quote `*` to prevent shell expansion. A stale base, an incompatible node kind or an existing output prevents the edit.
 `edit` checks the combined document before writing it. The editor can retain a draft with compiler errors.
 
@@ -98,14 +98,15 @@ formula build app.fms -o app
 ```
 
 The snapshot contains both modules. The checker resolves each project import inside the snapshot, even if a different `math.fm` exists beside it.
-`trace` follows calls from a declaration. `--reverse` follows callers. The JSON result gives a shortest path and the call occurrence at each step.
+`trace` follows calls and type references. `--reverse` finds the declarations that use a given declaration.
+The JSON result gives a shortest path and the reference at each step.
 The default depth is 8. Use a depth from 0 to 64. If a reachable declaration lies beyond the limit, `truncated` is true.
 
 Edit both modules in one transaction:
 
 ```sh
 PROJECT_BASE=$(formula source show app.fms --format json | jq -r .snapshot)
-formula source edit app.fms --base "$PROJECT_BASE" --change 2=squared --change 3=7 --change 5=9 -o next.fms
+formula source edit app.fms --base "$PROJECT_BASE" --change 2=squared --change 4=7 --change 6=9 -o next.fms
 formula source export next.fms --project -o generated-project
 formula source export next.fms --project -o generated-project --check
 formula run next.fms
@@ -117,11 +118,41 @@ The command checks names after all changes, so two procedures can exchange names
 If any change fails, the command creates no snapshot.
 
 Use one directory for the project and a separate directory for its export.
-The root is `main.fm`. Each imported module has a sibling file named after the module.
+The root is `main.fm`. Each imported module has a sibling file or a directory named after the module.
 Use literal imports such as `#import "math.fm"`. Use qualified calls for imported procedures.
-The converter rejects subdirectories, links, extra `.fm` files, aliases, build tags and platform-specific names.
+The converter rejects links, extra `.fm` files, aliases, build tags and platform-specific names.
 It publishes a new export directory in one rename. For an existing directory, run one exporter at a time.
 Use a different output directory for each concurrent writer.
+
+## Compile a project with a record
+
+The repository includes `tests/compiler/multi`. Its root imports `helper`, which declares `Pair`, `pair_make` and `pair_sum`.
+The following example deletes only a temporary copy. Use the repository root as the working directory.
+
+```sh
+work=$(mktemp -d)
+cp -r tests/compiler/multi "$work/input"
+formula build "$work/input/main.fm" --cache never -o "$work/text"
+formula source import "$work/input" --project -o "$work/app.fms"
+rm -r -- "$work/input"
+formula build "$work/app.fms" --cache never -o "$work/direct"
+cmp "$work/text" "$work/direct"
+formula source export "$work/app.fms" --project -o "$work/out"
+cmp tests/compiler/multi/main.fm "$work/out/main.fm"
+cmp tests/compiler/multi/helper/helper.fm "$work/out/helper/helper.fm"
+```
+
+Inspect the users of `Pair` (ID 2). Rename the record and its constructor in one edit.
+
+```sh
+formula source trace "$work/app.fms" --id 2 --reverse
+base=$(formula source show "$work/app.fms" --format json | jq -r .snapshot)
+formula source edit "$work/app.fms" --base "$base" --change 2=Numbers --change 3=make_numbers -o "$work/edited.fms"
+formula run "$work/edited.fms"
+```
+
+The program exits with status 0. The return type, record literal and pointer parameter still reference ID 2.
+The call in `main` still references ID 3. Whitespace and comments remain attached to the same tokens.
 
 ## Keep alternative revisions
 
@@ -232,12 +263,16 @@ Compile-time code runs twice. Keep external resources and workspaces stable duri
 ## Current limits
 
 - A project holds up to 64 modules and accepts up to 16 MiB of text. Without `--project` or `--module`, directory conversion handles independent files.
-- Each procedure accepts zero or one `int` parameter and returns one `int` expression.
-- Expressions support nonnegative decimal integers through `9223372036854775807`, the parameter, calls within the document, parentheses and `+`, `-`, `*`.
-- Outside `--module`, the importer rejects comments and attributes. It normalizes spacing and parentheses. All modes reject external imports.
+- For independent files and `--module`, procedures take at most one `int` and return one `int` expression.
+- All modes accept nonnegative decimal integers through `9223372036854775807`, calls and arithmetic with `+`, `-`, `*`.
+- `--project` also accepts records with `int` fields, local record types, pointer parameters, field selection, address expressions and named record literals in field order.
+  Procedures can bind locals with `:=`, use `!=` and `if ... do return`, and must end with a return.
+  Each list of fields, parameters or statements has a limit of 32.
+- A module directory contains one source file and has no imports. Only root-level files can import other modules. All modes reject external imports.
+- `--project` and `--module` reject any input they cannot reproduce byte for byte. Independent files normalize spacing and parentheses and reject comments.
 - A document holds up to 1,024 declarations and 65,536 expression occurrences. Expression height is at most 64. Names occupy at most 96 bytes.
 - Build with the default cache setting or `--cache never`. Explicit cache reuse, cache verification and input capture require a text export.
-- FMS version 3 replaces the previous experimental formats. Export older snapshots with their original compiler before updating.
+- FMS version 4 replaces the previous experimental formats. Export older snapshots with their original compiler before updating.
   Reimporting text creates a new history. Keep the old binary and store to revisit old revisions.
 
 See [the design and remaining work](../src/md/features/structured_source.md).
