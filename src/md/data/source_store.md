@@ -282,6 +282,11 @@ Next emit file keys (15) in consecutive groups of 64 files. Each payload concate
 Only the final group can be short. A group costs at most 2,048 payload bytes for a one-file edit.
 The program (1) contains the five metadata keys in emission order, a little-endian u32 file count, then one key per group.
 Derive the exact group count from the bounded file count. Require exact payload sizes and physical order.
+Verify both levels of integrity even on the hot path. The pin authenticates the entire pack;
+each object digest binds its role and fields to the key that another revision can reuse.
+For fixed-width syntax records, check both counts and the exact combined byte length before reading any field by offset.
+Validate all identities, links, spans and operand roles after decoding. Never size a table by the largest sparse identity.
+Strictly increasing occurrence identities prove uniqueness in one pass. Sort a copy only when the order changes.
 Never infer the role from an arbitrary record or accept an unreferenced record. The previous monolithic program layout is obsolete.
 For a literal edit, only a declaration, its unit, syntax, file metadata, one group and the program change.
 Separating the five records also lets a change to a resource reuse the module and import tables.
@@ -583,6 +588,32 @@ Each pair added exactly 364,269 and 17,123 bytes. The timing ranges overlap.
 Compare checkout with the edited pack byte for byte. Build from checkout with 16 threads and from independently edited text with one thread.
 Disable the cache and use release mode. Both outputs and the previous two readers produced SHA-256
 `d2e2838081c409f24facd0ece162cc7f29dba5662d19eb9fca2b5cdb536b6afe`.
+
+### Canonical decoding profile
+
+Compare f223b128 with the optimized reader. Build both drivers with the same release options in the Nix bench shell.
+Use the 563-file portable graph from 1bb9525a, with external pin
+`0d2dec08cce13fb7cd30f5b9022e8b4f5f78bced0271ba472e444ad5f944ace6`.
+Use the same MAX_UNITS edit as above. Run on workhorse, CPU 3, one thread, with the build cache disabled.
+Alternate the order of the two readers over five pairs. Start each history in a fresh directory.
+Check every executable and checkout with cmp. The ten revisions each added 17,123 bytes.
+
+| Median | f223b128 | Optimized | Before RSS (KiB) | After RSS (KiB) |
+|---|---:|---:|---:|---:|
+| Load inside build | 709 ms | 584 ms | — | — |
+| Complete build | 2.09 s | 1.96 s | 442,372 | 442,188 |
+| Record original | 1.18 s | 0.95 s | 246,120 | 245,868 |
+| Record edit | 2.72 s | 2.33 s | 480,452 | 480,192 |
+| Check out edit | 1.24 s | 1.02 s | 279,776 | 279,520 |
+
+The optimized reader won all five pairs for each operation. Peak memory stayed within run-to-run variation.
+Three separate perf stat pairs gave median user instruction counts of 20,423,380,711 and 18,547,085,318 for the complete build.
+The initial perf record sample attributed 16.98% of user cycles to BLAKE3 compression, 2.85% to update,
+2.17% to full block conversion and 1.74% to reading little-endian u32 fields.
+The final sample still attributed 18.01% to compression. Percentages describe shares of different totals.
+The SIMD experiment expanded shifts into scalar lane operations and took 4.3 s to load. Keep the scalar rounds.
+Read full blocks with one unaligned aggregate load. Retain the original streaming boundaries and padding rules.
+The earlier 1.54 s result used the smaller FMS v5 input. This change does not close that gap.
 
 ## Divergence and qualification
 
