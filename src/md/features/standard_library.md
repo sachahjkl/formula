@@ -236,6 +236,12 @@ Pure-Formula binary emitters and wrappers driven from build programs (`formula b
 - **`std:binary/elf`** (`library/binary/elf/`): direct x86-64 Linux ELF64 executable writer with `.symtab`/`.strtab` symbol tables (`elf.fm`) and freestanding zero-heap ELF64 header/program-header/section-header parser (`reader.fm`: `parse_header`, `parse_program_header`, `parse_section_header`, `program_header_bytes`, `section_header_bytes`).
 - **`std:binary/elf_wrapper`** (`library/binary/elf_wrapper/`): position-independent Linux ELF host wrapper around Modus `.module` images with RELR relocations and `std:sys/linux` syscall shims.
 - **`std:binary/gpt`** (`library/binary/gpt/`): freestanding zero-heap UEFI GUID Partition Table (GPT) layout planner, Protective MBR + Primary/Backup GPT encoder, and fail-closed IEEE CRC32 validator (`plan_layout`, `write_table_regions`, `write_tables`, `validate_regions`, `validate`, `guid_make`).
+  - Check the EFI System Partition type against the UEFI value in [EDK II](https://github.com/tianocore/edk2/blob/master/MdePkg/Include/Guid/Gpt.h).
+    A round trip through our own writer and validator cannot detect a wrong type GUID. Both arrays can have valid CRCs.
+  - Align partition starts to 1 MiB. Keep fixed lengths exact. A flexible partition takes the largest contiguous range that leaves room for later partitions.
+    Work backwards from the first backup sector to find the latest aligned start of each fixed partition after it.
+    Rounding lengths alone loses the gap between the last aligned boundary and the backup table.
+    Check the space before subtracting or rounding so a large sector count cannot wrap into a smaller layout.
 - **`std:binary/pe`** (`library/binary/pe/`): Windows x86-64 PE32+ executable writer (`.idata` DLL imports, CUI/GUI subsystems, resources) and UEFI PE32+ application emitter.
 - **`std:binary/module_image`** (`library/binary/module_image/`): the parts of a module of modus from an image (`parts` of a workspace, `module_file` of an `image.Image`), its module file through `std:binary/modus`, and the debug annex `FMDB` (`debug_file`).
 - **`std:binary/modus`** (`library/binary/modus/`): the one writer of the module format of modus, version 9, with each table of the format (`file_size_needed`, `write`, `Module_Parts`); `formula build --target modus` and `std:binary/module_image` write through it, and it imports nothing of modus (src/md/infrastructure/backends.md, "Step 5: the writers as planned").
