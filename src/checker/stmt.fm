@@ -597,6 +597,7 @@ Body_Checker :: struct {
 	closure_loop:     ^Closure_Loop,
 	saw_capture:      bool,
 	closure_journal:  collections.Stack(Closure_Change),
+	closure_storage:  collections.Map(u32, ^Closure_Copy),
 	// The argument of `windows.available` is checked: a name of a weak import there is no use (`import_reference`).
 	in_import_available:  bool,
 	parallel_depth:       u32,
@@ -675,6 +676,7 @@ body_checker_init :: proc(bc: ^Body_Checker, program: ^Program, file_index: File
 	bc.closure_loop    = nil
 	bc.saw_capture     = false
 	bc.closure_journal = {allocator = stacks}
+	bc.closure_storage = {allocator = stacks}
 	bc.compound_states.count     = 0
 	bc.compound_states.capacity  = 0
 	bc.compound_states.grown     = false
@@ -1695,16 +1697,16 @@ record_local_closure_value :: proc(flags: ^u64, holds: bool) {
 }
 
 // Read only the declaration. Another worker can still be checking its body.
-closure_identity_argument :: proc(p: ^Program, file_index: File_Id, node: u32) -> u32 {
+closure_returned_argument :: proc(p: ^Program, file_index: File_Id, node: u32) -> u32 {
 	f    := &p.files[file_index]
 	call := f.ast.nodes[node]
-	if call.b == parser.NO_NODE || f.ast.nodes[call.b].next != parser.NO_NODE do return parser.NO_NODE
+	if call.b == parser.NO_NODE do return parser.NO_NODE
 	symbol := f.node_symbols[node]
 	if symbol == 0 || symbol >= p.symbol_count do return parser.NO_NODE
 	callee := &p.symbols[symbol]
 	if callee.kind != .Proc || callee.is_foreign || callee.is_asm || callee.decl_node == parser.NO_NODE do return parser.NO_NODE
 	signature := &p.types[callee.type_id]
-	if signature.kind != .Proc || signature.field_count != 1 do return parser.NO_NODE
+	if signature.kind != .Proc || signature.field_count == 0 do return parser.NO_NODE
 	source := &p.files[callee.file_index]
 	body   := source.ast.nodes[callee.decl_node].c
 	if body == parser.NO_NODE || source.ast.nodes[body].kind != .Stmt_Block do return parser.NO_NODE
@@ -1714,9 +1716,20 @@ closure_identity_argument :: proc(p: ^Program, file_index: File_Id, node: u32) -
 	if statement.kind != .Stmt_Return || statement.next != parser.NO_NODE || statement.a == parser.NO_NODE do return parser.NO_NODE
 	result := source.ast.nodes[statement.a]
 	if result.kind != .Expr_Ident || result.next != parser.NO_NODE do return parser.NO_NODE
-	if node_tok_text(p, callee.file_index, result.token) != p.fields[signature.first_field].name do return parser.NO_NODE
-	if f.ast.nodes[call.b].kind == .Field_Init do return f.ast.nodes[call.b].a
-	return call.b
+	name     := node_tok_text(p, callee.file_index, result.token)
+	position := u32(0)
+
+	for argument := call.b; argument != parser.NO_NODE; argument = f.ast.nodes[argument].next {
+		item := f.ast.nodes[argument]
+		if item.kind == .Field_Init {
+			if node_tok_text(p, file_index, item.token) == name do return item.a
+		} else if position < signature.field_count && p.fields[signature.first_field + position].name == name {
+			return argument
+		}
+		position += 1
+	}
+
+	return parser.NO_NODE
 }
 
 // Follow only projections that select one expression without reading mutable storage.
@@ -1759,7 +1772,7 @@ closure_projection :: proc(p: ^Program, file_index: File_Id, root: u32) -> u32 {
 			if selected == parser.NO_NODE do return node
 			node = selected
 		case .Expr_Call:
-			argument := closure_identity_argument(p, file_index, node)
+			argument := closure_returned_argument(p, file_index, node)
 			if argument == parser.NO_NODE do return node
 			node = argument
 		case:
@@ -1770,7 +1783,9 @@ closure_projection :: proc(p: ^Program, file_index: File_Id, root: u32) -> u32 {
 	return node
 }
 
-expr_holds_local_closure :: proc(p: ^Program, file_index: File_Id, root: u32) -> bool {
+expr_holds_local_closure :: proc(bc: ^Body_Checker, root: u32) -> bool {
+	p := bc.program
+	file_index := bc.file_index
 	if root == parser.NO_NODE do return false
 	f := &p.files[file_index]
 	value_kind := p.types[type_unwrap_distinct(p, f.node_types[root])].kind
@@ -1783,6 +1798,17 @@ expr_holds_local_closure :: proc(p: ^Program, file_index: File_Id, root: u32) ->
 		expression := f.ast.nodes[node]
 		symbol     := f.node_symbols[node]
 		switch expression.kind {
+		case .Expr_Deref, .Expr_Selector:
+			if expression.a == parser.NO_NODE || f.ast.nodes[expression.a].kind != .Expr_Ident do return false
+			storage := closure_storage_read(bc, expression.a)
+
+			for item := storage; item != nil; item = item.next {
+				if expression.kind == .Expr_Selector {
+					if item.local == symbol do return true
+				} else if item.local < p.local_count && p.locals[item.local].holds_local_closure do return true
+			}
+
+			return false
 		case .Expr_Proc_Lit:
 			if (expression.flags & parser.NODE_FLAG_CLOSURE) == 0 || symbol == 0 ||
 			symbol >= p.symbol_count || p.symbols[symbol].kind != .Proc do return false
@@ -2822,8 +2848,9 @@ check_statement_variable_declaration :: proc(bc: ^Body_Checker, node: u32) {
 		if is_static && bc.scope_count > 0 && body_bindings(bc)[bc.scope_count - 1].local_id == lid do body_bindings(bc)[bc.scope_count - 1].marks |= BINDING_UNTRACKED
 		if bc.flow.on && !is_static do flow_declare(bc, lid, n.a, n.c)
 		if n.c != parser.NO_NODE {
-			holds := expr_holds_local_closure(p, bc.file_index, n.c)
-			if holds || bc.closure_loop != nil do closure_write(bc, lid, holds, closure_sources(bc, n.c))
+			holds   := expr_holds_local_closure(bc, n.c)
+			storage := closure_storage_read(bc, n.c)
+			if holds || storage != nil || bc.closure_loop != nil do closure_write(bc, lid, holds, closure_sources(bc, n.c), storage)
 		}
 		if is_static {
 			if p.parallel_mode {
@@ -2884,7 +2911,7 @@ check_statement_variable_declaration :: proc(bc: ^Body_Checker, node: u32) {
 			}
 			lid := body_add_variable(bc, vname, vt)
 			if bc.flow.on do flow_declare(bc, lid, lhs_cur, rhs_cur)
-			closure_write(bc, lid, expr_holds_local_closure(p, bc.file_index, rhs_cur), closure_sources(bc, rhs_cur))
+			closure_write(bc, lid, expr_holds_local_closure(bc, rhs_cur), closure_sources(bc, rhs_cur), closure_storage_read(bc, rhs_cur))
 			f.node_symbols[lhs_cur] = LOCAL_SYMBOL_BASE + lid
 			f.node_types[lhs_cur]   = p.locals[lid].type_id
 			lhs_cur = fn.next
@@ -3108,8 +3135,10 @@ check_statement_assignment :: proc(bc: ^Body_Checker, node: u32) {
 					if f.ast.nodes[n.a].kind == .Expr_Ident && f.node_symbols[n.a] >= LOCAL_SYMBOL_BASE {
 						alid := f.node_symbols[n.a] - LOCAL_SYMBOL_BASE
 						if alid < p.local_count {
-							closure_write(bc, alid, expr_holds_local_closure(p, bc.file_index, n.b), closure_sources(bc, n.b))
+							closure_write(bc, alid, expr_holds_local_closure(bc, n.b), closure_sources(bc, n.b), closure_storage_read(bc, n.b))
 						}
+					} else {
+						closure_storage_write(bc, n.a, n.b)
 					}
 				}
 			}
@@ -3125,6 +3154,7 @@ check_statement_assignment :: proc(bc: ^Body_Checker, node: u32) {
 			local: u32,
 			holds_local_closure: bool,
 			sources: ^Closure_Copy,
+			storage: ^Closure_Copy,
 		}
 		inline_writes: [4]Closure_Write = ---
 		closure_writes := collections.stack_make(inline_writes, memory.arena_allocator(p.arena))
@@ -3143,9 +3173,10 @@ check_statement_assignment :: proc(bc: ^Body_Checker, node: u32) {
 				if f.ast.nodes[lhs_cur].kind == .Expr_Ident && f.node_symbols[lhs_cur] >= LOCAL_SYMBOL_BASE {
 					alid := f.node_symbols[lhs_cur] - LOCAL_SYMBOL_BASE
 					if alid < p.local_count {
-						holds   := expr_holds_local_closure(p, bc.file_index, rhs_cur)
+						holds   := expr_holds_local_closure(bc, rhs_cur)
 						sources := closure_sources(bc, rhs_cur)
-						if !collections.stack_push(&closure_writes, Closure_Write { local = alid, holds_local_closure = holds, .sources }) {
+						storage := closure_storage_read(bc, rhs_cur)
+						if !collections.stack_push(&closure_writes, Closure_Write { local = alid, holds_local_closure = holds, .sources, .storage }) {
 							program_error(p, bc.file_index, n.token, "the arena of the checker is exhausted", "E5004")
 							return
 						}
@@ -3163,7 +3194,7 @@ check_statement_assignment :: proc(bc: ^Body_Checker, node: u32) {
 
 		// Each source in a swap reads the state before any target changes.
 		for write in closure_writes.items[:closure_writes.count] {
-			closure_write(bc, write.local, write.holds_local_closure, write.sources)
+			closure_write(bc, write.local, write.holds_local_closure, write.sources, write.storage)
 		}
 	} else {
 		rhs_type := TYPE_INVALID
@@ -3264,7 +3295,7 @@ check_statement_return :: proc(bc: ^Body_Checker, node: u32) {
 			} else if !bc.hit_polymorphic_call {
 				checker_record_any_coercion(bc, n.a, pt.kind_data.procedure_returns.type_id, rt)
 				maybe_register_closure_coercion(p, pt.kind_data.procedure_returns.type_id, rt, bc.file_index, n.a, bc.module_index)
-				if expr_holds_local_closure(p, bc.file_index, n.a) {
+				if expr_holds_local_closure(bc, n.a) {
 					program_error(p, bc.file_index, f.ast.nodes[n.a].token, "cannot return closure that captures local variables", "E5051")
 				} else if bc.closure_loop != nil {
 					closure_save_exit(bc, {token = f.ast.nodes[n.a].token, sources = closure_sources(bc, n.a)})
@@ -3327,7 +3358,7 @@ check_statement_return :: proc(bc: ^Body_Checker, node: u32) {
 				} else if !bc.hit_polymorphic_call {
 					checker_record_any_coercion(bc, cur, et, rt)
 					maybe_register_closure_coercion(p, et, rt, bc.file_index, cur, bc.module_index)
-					if expr_holds_local_closure(p, bc.file_index, cur) {
+					if expr_holds_local_closure(bc, cur) {
 						program_error(p, bc.file_index, error_place_node(cur), "cannot return closure that captures local variables", "E5051")
 					}
 				}

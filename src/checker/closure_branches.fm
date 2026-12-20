@@ -17,6 +17,7 @@ Closure_Change :: struct {
 	previous: bool,
 	previous_depth:   u8,
 	previous_sources: ^Closure_Copy,
+	previous_storage: ^Closure_Copy,
 }
 
 closure_begin_branches :: proc(bc: ^Body_Checker, branches: ^Closure_Branches, token: u32) {
@@ -24,7 +25,7 @@ closure_begin_branches :: proc(bc: ^Body_Checker, branches: ^Closure_Branches, t
 	bc.closure_branches = branches
 }
 
-closure_write :: proc(bc: ^Body_Checker, local: u32, holds: bool, sources: ^Closure_Copy = nil) {
+closure_write :: proc(bc: ^Body_Checker, local: u32, holds: bool, sources: ^Closure_Copy = nil, storage: ^Closure_Copy = nil) {
 	depth := u8(0)
 	if frame := bc.closure_loop; frame != nil && local < frame.local_limit {
 		p := bc.program
@@ -33,19 +34,20 @@ closure_write :: proc(bc: ^Body_Checker, local: u32, holds: bool, sources: ^Clos
 			depth = u8(min(frame.depth, 255))
 		}
 	}
-	closure_set(bc, local, holds, depth, sources)
+	closure_set(bc, local, holds, depth, sources, storage)
 }
 
-closure_set :: proc(bc: ^Body_Checker, local: u32, holds: bool, depth: u8, sources: ^Closure_Copy) {
+closure_set :: proc(bc: ^Body_Checker, local: u32, holds: bool, depth: u8, sources, storage: ^Closure_Copy) {
 	p        := bc.program
 	previous := p.locals[local].holds_local_closure
 	previous_depth   := p.locals[local].closure_write_depth
 	previous_sources := closure_replace_sources(bc, local, sources)
-	if previous == holds && previous_depth == depth && previous_sources == sources do return
+	previous_storage := closure_storage_replace(bc, local, storage)
+	if previous == holds && previous_depth == depth && previous_sources == sources && previous_storage == storage do return
 	if holds do bc.saw_capture = true
 	if branches := bc.closure_branches; branches != nil {
 		journal := &bc.closure_journal
-		if !collections.stack_push(journal, Closure_Change { .local, arm = branches.arm, .previous, .previous_depth, .previous_sources }) {
+		if !collections.stack_push(journal, Closure_Change { .local, arm = branches.arm, .previous, .previous_depth, .previous_sources, .previous_storage }) {
 			program_error(p, bc.file_index, branches.token, "the arena of the checker is exhausted", "E5004")
 			return
 		}
@@ -62,7 +64,7 @@ closure_next_arm :: proc(bc: ^Body_Checker, start: u32) {
 	for index := journal.count; index > start; {
 		index  -= 1
 		change := journal.items[index]
-		closure_set(bc, change.local, change.previous, change.previous_depth, change.previous_sources)
+		closure_set(bc, change.local, change.previous, change.previous_depth, change.previous_sources, change.previous_storage)
 	}
 }
 
@@ -181,6 +183,7 @@ closure_case_end :: proc(bc: ^Body_Checker, start: ^u32, arm: u32, expression: b
 			p.locals[change.local].holds_local_closure = change.previous
 			p.locals[change.local].closure_write_depth = change.previous_depth
 			_ = closure_replace_sources(bc, change.local, change.previous_sources)
+			_ = closure_storage_replace(bc, change.local, change.previous_storage)
 		}
 	}
 	start^ = bc.closure_journal.count
@@ -216,6 +219,94 @@ closure_copy_union :: proc(bc: ^Body_Checker, left, right: ^Closure_Copy) -> ^Cl
 	}
 
 	return result
+}
+
+// Records snapshot captured fields. Pointers keep the local IDs and read
+// their current values. Both sets are immutable across copies and rollbacks.
+closure_storage_replace :: proc(bc: ^Body_Checker, local: u32, storage: ^Closure_Copy) -> ^Closure_Copy {
+	if storage == nil && bc.closure_storage.count == 0 do return nil
+	previous, _ := collections.map_get(&bc.closure_storage, local)
+	if previous == storage do return previous
+	if collections.map_set(&bc.closure_storage, local, storage) != .None {
+		program_error(bc.program, bc.file_index, 0, "the arena of the checker is exhausted", "E5004")
+	}
+	return previous
+}
+
+closure_storage_read :: proc(bc: ^Body_Checker, node: u32) -> ^Closure_Copy {
+	p := bc.program
+	f := &p.files[bc.file_index]
+	if node == parser.NO_NODE do return nil
+	expression := f.ast.nodes[node]
+	type_id    := type_unwrap_distinct(p, f.node_types[node])
+	layout     := &p.types[type_id]
+	if layout.kind != .Struct && layout.kind != .Pointer do return nil
+	if expression.kind == .Expr_Ident && f.node_symbols[node] >= LOCAL_SYMBOL_BASE {
+		storage, _ := collections.map_get(&bc.closure_storage, f.node_symbols[node] - LOCAL_SYMBOL_BASE)
+		return storage
+	}
+	if layout.kind == .Pointer {
+		if expression.kind != .Expr_Unary || f.ast.tokens[expression.token].kind != .Ampersand do return nil
+		target := expression.a
+		if target == parser.NO_NODE || f.ast.nodes[target].kind != .Expr_Ident || f.node_symbols[target] < LOCAL_SYMBOL_BASE do return nil
+		if p.types[type_unwrap_distinct(p, f.node_types[target])].kind != .Closure do return nil
+		return closure_copy_add(bc, nil, f.node_symbols[target] - LOCAL_SYMBOL_BASE)
+	}
+	if expression.kind != .Expr_Compound do return nil
+	fields: ^Closure_Copy
+	position := layout.first_field
+
+	for entry := expression.b; entry != parser.NO_NODE; entry = f.ast.nodes[entry].next {
+		item     := f.ast.nodes[entry]
+		value    := item.a if item.kind == .Field_Init else entry
+		field    := position
+		position += 1
+		if value == parser.NO_NODE || p.types[type_unwrap_distinct(p, f.node_types[value])].kind != .Closure do continue
+		if !expr_holds_local_closure(bc, value) do continue
+		if item.kind == .Field_Init {
+			field = lookup_struct_field(p, type_id, node_tok_text(p, bc.file_index, item.token)) or_continue
+		}
+		fields = closure_copy_add(bc, fields, field)
+	}
+
+	return fields
+}
+
+closure_storage_write :: proc(bc: ^Body_Checker, target, value: u32) {
+	p := bc.program
+	f := &p.files[bc.file_index]
+	if p.types[type_unwrap_distinct(p, f.node_types[target])].kind != .Closure do return
+	expression := f.ast.nodes[target]
+	if expression.kind == .Expr_Deref {
+		targets := closure_storage_read(bc, expression.a)
+		holds   := expr_holds_local_closure(bc, value)
+		sources := closure_sources(bc, value)
+
+		for item := targets; item != nil; item = item.next {
+			if item.local >= p.local_count do continue
+			if targets.next == nil || holds do closure_write(bc, item.local, holds, sources)
+		}
+	} else if expression.kind == .Expr_Selector && expression.a != parser.NO_NODE {
+		base := expression.a
+		if f.ast.nodes[base].kind != .Expr_Ident || f.node_symbols[base] < LOCAL_SYMBOL_BASE do return
+		if p.types[type_unwrap_distinct(p, f.node_types[base])].kind != .Struct do return
+		local := f.node_symbols[base] - LOCAL_SYMBOL_BASE
+		if local >= p.local_count do return
+		field     := f.node_symbols[target]
+		fields, _ := collections.map_get(&bc.closure_storage, local)
+		if expr_holds_local_closure(bc, value) {
+			fields = closure_copy_add(bc, fields, field)
+		} else {
+			remaining: ^Closure_Copy
+
+			for item := fields; item != nil; item = item.next {
+				if item.local != field do remaining = closure_copy_add(bc, remaining, item.local)
+			}
+
+			fields = remaining
+		}
+		closure_write(bc, local, false, nil, fields)
+	}
 }
 
 closure_sources :: proc(bc: ^Body_Checker, node: u32) -> ^Closure_Copy {
@@ -565,10 +656,12 @@ closure_join_switch :: proc(bc: ^Body_Checker, branches: ^Closure_Branches, exha
 }
 
 Closure_Join :: struct {
-	sources:   ^Closure_Copy,
-	next_exit: u32,
-	holds:     bool,
-	depth:     u8,
+	storage:         ^Closure_Copy,
+	missing_storage: bool,
+	sources:         ^Closure_Copy,
+	next_exit:       u32,
+	holds: bool,
+	depth: u8,
 }
 
 // For a fixed number of iterations only the last write escapes. Follow
@@ -606,6 +699,7 @@ closure_merge_branches :: proc(bc: ^Body_Checker, branches: ^Closure_Branches, e
 		depth         := p.locals[change.local].closure_write_depth
 		p.locals[change.local].holds_local_closure = change.previous
 		p.locals[change.local].closure_write_depth = change.previous_depth
+		storage := closure_storage_replace(bc, change.local, change.previous_storage)
 		sources: ^Closure_Copy
 		if closing_loop == nil do sources = closure_replace_sources(bc, change.local, change.previous_sources)
 		if exits == 0 || failed do continue
@@ -618,6 +712,8 @@ closure_merge_branches :: proc(bc: ^Body_Checker, branches: ^Closure_Branches, e
 		if change.arm < join.next_exit {
 			join.depth   = min(join.depth, depth)
 			join.sources = closure_copy_union(bc, join.sources, sources)
+			join.storage = closure_copy_union(bc, join.storage, storage)
+			if storage == nil do join.missing_storage = true
 		}
 		join.holds     = join.holds || (holds && change.arm < join.next_exit)
 		join.next_exit = change.arm
@@ -652,6 +748,15 @@ closure_merge_branches :: proc(bc: ^Body_Checker, branches: ^Closure_Branches, e
 			state, _    := collections.map_get(&bc.closure_loop.locals, entry.key)
 			join.sources = closure_copy_union(bc, join.sources, state.sources)
 		}
-		closure_set(bc, entry.key, join.holds || (join.next_exit != 0 && incoming), join.depth, join.sources)
+		if join.next_exit != 0 {
+			storage, _  := collections.map_get(&bc.closure_storage, entry.key)
+			join.storage = closure_copy_union(bc, join.storage, storage)
+			if storage == nil do join.missing_storage = true
+		}
+		// An unknown pointer on one path prevents a definite overwrite on the others.
+		if join.missing_storage && join.storage != nil && p.types[type_unwrap_distinct(p, p.locals[entry.key].type_id)].kind == .Pointer {
+			join.storage = closure_copy_add(bc, join.storage, parser.NO_NODE)
+		}
+		closure_set(bc, entry.key, join.holds || (join.next_exit != 0 && incoming), join.depth, join.sources, join.storage)
 	}
 }
