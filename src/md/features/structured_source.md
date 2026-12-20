@@ -353,6 +353,9 @@ Cancellation or a failed check leaves the published head intact. Store failed ex
 Separate read, edit, execute and publish permissions. A search or a proposed move must never implicitly execute project code.
 
 Use a three-way merge against the common base. Match declarations by persistent identity and operations by origin.
+The first merge accepts two stored children of the same parent. Only renames, integer edits and operator edits preserve the required shape.
+Require matching IDs in the original order. Reject changes to call targets, signatures and tree shape even if only one child made them.
+Check the combined document before writing a fresh snapshot. Keep both inputs immutable. The result has no implicit parent.
 A rename and a body edit can combine. Two independent insertions at the same ordered position can conflict.
 Delete versus edit, two moves to different owners and different choices of callee need explicit resolution.
 A textually disjoint edit can add an overload that changes an existing call. Recheck the combined snapshot even after a clean structural merge.

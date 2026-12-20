@@ -84,6 +84,22 @@ A snapshot address covers the encoded document, including its IDs. Use this addr
 The content digest ignores editor IDs. A resolved digest compares a procedure body and its selected callees, including recursive groups.
 The resolved digest excludes procedure names. Do not use it to identify an exported symbol or authorize build reuse.
 
+## Merge two edits
+
+Start another edit from the same initial snapshot. Change the second `6` to `9`.
+
+```sh
+formula source edit initial.fms --base "$BASE" --id 8 --set 9 -o right.fms
+RIGHT=$(formula source record right.fms -o history --revision "$PARENT")
+formula source merge history --revision "$CHILD" --other "$RIGHT" -o merged.fms
+formula run merged.fms
+```
+
+The result is 58: `square(7) + 9`. Reversing the inputs produces identical bytes.
+Both revisions must have the same direct parent and preserve the original IDs, order, signatures and call targets.
+If both edits change one ID differently, the command reports the ID and writes nothing.
+The compiler checks the combined document before saving a new snapshot. The command leaves the revision store unchanged.
+
 ## Export a tree for other tools
 
 A file target produces one file. A directory target preserves relative paths and converts each supported input independently.
