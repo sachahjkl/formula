@@ -136,6 +136,9 @@ new group with a fresh signal and clears the previous status and error codes.
 
 The stack check uses amd64 frame data after instruction selection. It counts
 the return address, saved registers and outgoing arguments on each path.
+The caller stays live while a deferred procedure runs. Count cleanup calls
+on error exits too. Consecutive cleanups reuse the stack, so the bound
+includes the largest live call chain, not the sum of their frames.
 An error handler can introduce an unknown call. Assert vectorization only
 for an optimized target. The assertion counts transformed loops, not
 hand-written vector instructions or independent operations packed together.
