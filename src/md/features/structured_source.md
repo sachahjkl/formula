@@ -596,6 +596,12 @@ Use the same window, worker protocol, row selection and branch navigation for bo
 The worker checks the pinned graph and projects declaration spans directly from the captured syntax.
 Combine files in one list. Keep selection and edits tied to IDs, including repeated identical integers.
 Keep the graph and checker workspace off the interface thread. Copy only display data into the published view.
+The source surface uses a monospace face. Color runs belong to the immutable projection, including wrapped lines.
+Use captured tokens for graph rows. Reuse the compiler's token categories. No checker or lexer runs in a frame.
+Keep paths separate from displayed code. The symbol navigator follows source order and uses a sorted prefix index for search.
+Build that index on the worker. Draw only visible symbols and code rows. Navigation never creates a revision.
+Pair action icons with labels or keyboard hints. Keep the revision and the result of the check visible.
+Show full digests on demand without taking permanent space away from code.
 Use the command line transaction and its binding check before publishing a graph checkpoint. Reject invalid drafts.
 Keep immutable graph bytes in session storage or in the revision store. Authenticate a resumed checkpoint by its address and digest.
 An authenticated revision commits to its ancestors. A directory listing cannot authorize execution of arbitrary children.

@@ -1,0 +1,228 @@
+#module source_view
+
+#import "std:collections"
+#import "std:memory"
+#import "std:strings"
+
+Fold_Index :: struct {
+	spans: []Fold_Span,
+	nodes: []Fold_Node,
+}
+
+@(private = "file")
+Fold_Span :: struct {
+	close_row, stop: int,
+	closed: bool,
+}
+
+@(private = "file")
+Fold_Node :: struct {
+	// Ancestor covers can hide source rows, but never fixed rows.
+	fixed, visible, covers: int,
+}
+
+@(private = "file")
+Fold_Opener :: struct {
+	row:    int,
+	closer: u8,
+}
+
+@(private = "file")
+fold_fixed :: proc(row: Row) -> bool {
+	return row.kind != .Other || row.caller != 0
+}
+
+@(private = "file")
+fold_delimiter_scan :: proc(rows: []Row, spans: []Fold_Span, allocator: Allocator) -> (found, ok: bool) {
+	stack := collections.Array(Fold_Opener) {.allocator}
+	defer collections.array_destroy(&stack)
+	declaration   := -1
+	last_hideable := -1
+
+	for row, index in rows {
+		if row.declaration != declaration || row.kind == .Name {
+			declaration = row.declaration
+			stack.count = 0
+		}
+		if row.kind != .Name && fold_fixed(row) do continue
+
+		last_code := len(row.runs) - 1
+
+		for last_code >= 0 {
+			run := row.runs[last_code]
+			if run.kind != "cm" && strings.trim_space(run.text) != "" do break
+			last_code -= 1
+		}
+
+		for run, run_index in row.runs {
+			if run.kind != "punct" || len(run.text) != 1 do continue
+			closer: u8
+			switch run.text[0] {
+			case '{': closer = '}'
+			case '(': closer = ')'
+			case '[': closer = ']'
+			case '}', ')', ']':
+				if stack.count == 0 do continue
+				opener := stack.data[stack.count - 1]
+				if opener.closer != run.text[0] {
+					stack.count = 0
+					continue
+				}
+				stack.count -= 1
+
+				// A continuation or other suffix needs its closing row.
+				stop := index
+				if run_index == last_code && !fold_fixed(row) do stop += 1
+				if opener.row >= index do continue
+				if stop == index && last_hideable <= opener.row do continue
+				if stop < spans[opener.row].stop do continue
+				spans[opener.row] = {close_row = index, .stop}
+				found = true
+			case: continue
+			}
+			if closer != 0 && collections.array_append(&stack, { row = index, .closer }) != .None do return false, false
+		}
+
+		if !fold_fixed(row) do last_hideable = index
+	}
+
+	return found, true
+}
+
+@(private = "file")
+fold_build :: proc(nodes: []Fold_Node, rows: []Row, node: int) {
+	span := len(rows)
+	nodes[node].visible = span
+	if span == 1 {
+		nodes[node].fixed = 1 if fold_fixed(rows[0]) else 0
+		return
+	}
+	half := span / 2
+	// A subtree with half leaves takes 2 * half - 1 nodes.
+	left, right := node + 1, node + 2 * half
+	fold_build(nodes, rows[:half], left)
+	fold_build(nodes, rows[half:], right)
+	nodes[node].fixed = nodes[left].fixed + nodes[right].fixed
+}
+
+prepare_folds_index :: proc(view: ^Projection, allocator: Allocator) -> bool {
+	count := len(view.rows)
+	if count < 2 {
+		view.folds = {}
+		return true
+	}
+	spans, spans_error := memory.make_slice(Fold_Span, count, allocator)
+	if spans_error != .None do return false
+	found, ok := fold_delimiter_scan(view.rows, spans, allocator)
+	if !found || !ok {
+		memory.free_slice(spans, allocator)
+		if ok do view.folds = {}
+		return ok
+	}
+	nodes, nodes_error := memory.make_slice(Fold_Node, 2 * count - 1, allocator)
+	if nodes_error != .None {
+		memory.free_slice(spans, allocator)
+		return false
+	}
+	fold_build(nodes, view.rows, 0)
+	view.folds = {.spans, .nodes}
+	return true
+}
+
+@(private = "file")
+fold_cover :: proc(nodes: []Fold_Node, node, first, stop, from, to, delta: int) {
+	if from <= first && stop <= to {
+		nodes[node].covers += delta
+	} else {
+		middle := first + (stop - first) / 2
+		if from < middle do fold_cover(nodes, node + 1, first, middle, from, to, delta)
+		if to > middle do fold_cover(nodes, node + 2 * (middle - first), middle, stop, from, to, delta)
+	}
+
+	// Each fold covers the same nodes when it closes and opens.
+	// Keep child counts so an outer fold cannot erase a nested fold.
+	if nodes[node].covers > 0 {
+		nodes[node].visible = nodes[node].fixed
+	} else if stop - first == 1 {
+		nodes[node].visible = 1
+	} else {
+		nodes[node].visible = nodes[node + 1].visible + nodes[node + 2 * ((stop - first) / 2)].visible
+	}
+}
+
+fold_count :: proc(view: ^Projection) -> int {
+	if len(view.folds.nodes) == 0 do return len(view.rows)
+	return view.folds.nodes[0].visible
+}
+
+fold_row :: proc(view: ^Projection, visible: int) -> int {
+	if visible < 0 || visible >= fold_count(view) do return -1
+	nodes := view.folds.nodes
+	if len(nodes) == 0 do return visible
+	first, stop, node := 0, len(view.rows), 0
+	position := visible
+	covered  := false
+
+	for stop - first > 1 {
+		covered = covered || nodes[node].covers > 0
+		middle := first + (stop - first) / 2
+		left   := nodes[node + 1]
+		count  := left.fixed if covered else left.visible
+		if position < count {
+			stop  = middle
+			node += 1
+		} else {
+			position -= count
+			node     += 2 * (middle - first)
+			first     = middle
+		}
+	}
+
+	return first
+}
+
+fold_position :: proc(view: ^Projection, row: int) -> int {
+	if row < 0 || row >= len(view.rows) do return -1
+	nodes := view.folds.nodes
+	if len(nodes) == 0 do return row
+	first, stop, node := 0, len(view.rows), 0
+	position := 0
+	covered  := false
+
+	for stop - first > 1 {
+		covered = covered || nodes[node].covers > 0
+		middle := first + (stop - first) / 2
+		if row < middle {
+			stop  = middle
+			node += 1
+		} else {
+			left     := nodes[node + 1]
+			position += left.fixed if covered else left.visible
+			node     += 2 * (middle - first)
+			first     = middle
+		}
+	}
+
+	if (covered || nodes[node].covers > 0) && nodes[node].fixed == 0 do return -1
+	return position
+}
+
+// The closing row can remain visible if it contains a suffix.
+fold_end :: proc(view: ^Projection, row: int) -> int {
+	if row < 0 || row >= len(view.folds.spans) do return -1
+	span := view.folds.spans[row]
+	return span.close_row if span.stop != 0 else -1
+}
+
+fold_closed :: proc(view: ^Projection, row: int) -> bool {
+	return fold_end(view, row) >= 0 && view.folds.spans[row].closed
+}
+
+fold_toggle :: proc(view: ^Projection, row: int) -> bool {
+	if fold_end(view, row) < 0 do return false
+	span       := &view.folds.spans[row]
+	span.closed = !span.closed
+	delta      := 1 if span.closed else -1
+	fold_cover(view.folds.nodes, 0, 0, len(view.rows), row + 1, span.stop, delta)
+	return true
+}

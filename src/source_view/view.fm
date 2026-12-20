@@ -1,190 +1,242 @@
 #module source_view
 
+#import "std:format"
 #import "std:hash/blake3"
 #import "std:memory"
+#import "std:path"
 #import "../structured"
 #import "std:threads"
 #import "std:ui"
 #import "std:ui/window"
 
 Editor :: struct {
-	table:      ui.Table,
-	field:      ui.Text_Field,
-	buffer:     [structured.MAX_NAME]u8,
+	table, outline: ui.Table,
+	field, search:  ui.Text_Field,
+	buffer:         [structured.MAX_NAME]u8,
+	query:      [128]u8,
 	message:    int,
 	history:    [4096]u8,
 	arena:      memory.Arena,
 	occurrence: u64,
-	donor_row:  int,
-	waiting:    bool,
+	donor_row, first_row, last_row: int,
+	horizontal, active_symbol:      int,
+	reading: Reading,
+	waiting, initialized, hide_sidebar, settings, details: bool,
 }
 
 @(private) worker: Worker
 @(private) editor: Editor
 
-@(private)
-select_row :: proc(panel: ^Editor, index, visible: int) {
-	panel.table.selected = index
-	if index < panel.table.first || index >= panel.table.first + visible do panel.table.first = max(0, index - 2)
-	panel.occurrence = 0
+@(private = "file")
+toolbar :: proc(state: ^ui.Context, panel: ^Editor, job: ^Worker, pending: bool, action: ^Action) {
+	width   := state.viewport_width
+	theme   := state.theme
+	current := job.session.current
+	zero: blake3.Digest
+	ui.fill(state, {0, 0, width, 54}, theme.surface)
+	tile(state, {16, 11, 48, 43}, theme.accent)
+	state.icon_size = 24
+	mark(state, {16, 11, 48, 43}, .Code, theme.on_accent)
+	state.icon_size = 18
+	caption(state, {59, 0, 188, 54}, "Formula Source", theme.text)
+	ui.fill(state, {193, 15, 194, 39}, theme.border)
+	wide     := width >= 980
+	controls := width - (476 if wide else 320)
+	mark(state, {208, 0, 230, 54}, .File, theme.muted)
+	name := path.base_name(job.input)
+	caption(state, {237, 0, controls - 6, 54}, name, theme.text)
+	if wide {
+		left := 253 + ui.text_width(name)
+		if left + 110 < controls {
+			mark(state, {left, 0, left + 20, 54}, .Chevron_Right, theme.inactive_text)
+			buffer: [48]u8
+			revision := format.to_buffer(buffer, "Revision {}", current.number) or_else ""
+			caption(state, {left + 26, 0, controls, 54}, revision, theme.muted)
+		}
+	}
+	left := controls
+	step := 94 if wide else 40
+	keys := state.focus != 8 && state.focus != 31 && !pending
+	if tool(state, 1, { left, 10, left + step - 2, 44 }, .Undo, "Undo" if wide else "", current.revision.parent == zero || pending) ||
+	(keys && current.revision.parent != zero && ui.shortcut(state, .Z, {.Ctrl})) do action^ = .Undo
+	left += step
+	if tool(state, 2, { left, 10, left + step - 2, 44 }, .Redo, job.redo if wide else "", current.preferred == nil || pending) ||
+	(keys && current.preferred != nil && ui.shortcut(state, .Z, {.Ctrl, .Shift})) do action^ = .Redo
+	left += step
+	if tool(state, 3, { left, 10, width - 190, 44 }, .History, "Branch" if wide else "", pending || current.first == nil || current.first.sibling == nil) do action^ = .Branch
+	if tool(state, 24, { width - 184, 10, width - 146, 44 }, .Tune, "", false, .Active if panel.settings else .Quiet) {
+		panel.settings     = !panel.settings
+		panel.hide_sidebar = false
+	}
+	saved := job.saved != nil
+	if tool(state, 4, { width - 134, 10, width - 16, 44 }, .Check if saved else .Save, "Saved" if saved else "Save copy", saved || pending, .Primary) ||
+	(!pending && !saved && ui.shortcut(state, .S, {.Ctrl})) do action^ = .Save
+	ui.fill(state, {0, 53, width, 54}, theme.inactive_border)
 }
 
-// This pass only borrows the visible rows. The caller posts the result after drawing.
-frame :: proc(state: ^ui.Context, panel: ^Editor, job: ^Worker) -> Request {
-	width, height     := state.viewport_width, state.viewport_height
-	checkpoint_height := 24 if job.store != "" else 0
-	graph := job.syntax_digest != ""
-	if graph do checkpoint_height += 24
-	ui.fill(state, {0, 0, width, height}, state.theme.background)
-	ui.fill(state, {0, 0, width, 46}, state.theme.surface)
-	if panel.waiting {
-		if job.signal.load(.Acquire) != 0 {
-			ui.label(state, {12, 8, width, 38}, "Updating structured source...")
-			return {}
-		}
-		panel.waiting = false
-		if !job.failed && job.request.action != .Save {
-			panel.message   = 0
-			panel.donor_row = 0
-			splice_height  := 38 if job.session.splice_mode != .None && job.saved == nil else 0
-			select_row(panel, job.view.selected, (height - checkpoint_height - splice_height - 164) / 26)
-		}
-	}
-	if job.session.current == nil {
-		ui.label(state, {12, 8, width, 38}, job.status)
-		return {}
-	}
-	minimum_width := 720 if checkpoint_height != 0 else 600
-	mode := job.session.splice_mode
-	splice_height := 38 if mode != .None && job.saved == nil else 0
-	if width < minimum_width || height < 220 + checkpoint_height + splice_height {
-		ui.label(state, {12, 8, width, 38}, "Enlarge the window to edit this document.")
-		return {}
-	}
-	current := job.session.current
-	action  := Action.Idle
-	zero: blake3.Digest
-	ui.title(state, {12, 8, width - 423, 38}, job.revision)
-	if ui.button(state, 1, { width - 418, 8, width - 350, 38 }, "Undo", current.revision.parent == zero) do action = .Undo
-	if ui.button(state, 2, { width - 344, 8, width - 258, 38 }, job.redo, current.preferred == nil) do action = .Redo
-	if ui.button(state, 3, { width - 252, 8, width - 134, 38 }, "Next branch", current.first == nil || current.first.sibling == nil) do action = .Branch
-
-	view     := &job.view
-	bounds   := ui.Rect {8, 48, width - 8, height - checkpoint_height - splice_height - 90}
-	table    := ui.table(state, 5, bounds, nil, len(view.rows), &panel.table)
-	analysis := current.analysis
-	ui.label(state, {14, 48, 150, 74}, analysis.status)
-	if len(analysis.messages) == 0 {
-		right := width - (330 if graph else 12)
-		if view.root_name != "" {
-			ui.label(state, {156, 48, 202, 74}, "Root:")
-			ui.label(state, {204, 48, right, 74}, view.root_name)
-		} else {
-			ui.label(state, { 156, 48, right, 74 }, "Source" if job.session.graph_root == 0 else "Focus root unavailable")
-		}
-	} else {
-		if panel.message >= len(analysis.messages) do panel.message = 0
-		if len(analysis.messages) > 1 && ui.button(state, 14, { width - 100, 48, width - 10, 74 }, "Next issue") {
-			panel.message = (panel.message + 1) % len(analysis.messages)
-		}
-		ui.label(state, {156, 48, width - 104, 74}, analysis.messages[panel.message])
-	}
-	columns      := [2]ui.Table_Column {{"", 142}, {"", width}}
-	table.columns = columns[:]
-
-	for index in table.first..<table.end {
-		item := view.rows[index]
-		ui.table_row(state, table, index, []string { "Donor" if panel.donor_row == index + 1 else item.label, item.text })
-	}
-
-	selected := view.rows[panel.table.selected]
-	pending  := false
-	text     := ""
-	top      := height - checkpoint_height - splice_height - 86
+@(private = "file")
+context_bar :: proc(state: ^ui.Context, panel: ^Editor, job: ^Worker, selected: Row, top: int, table: ui.Table_View, request: ^Request) -> bool {
+	width := state.viewport_width
+	theme := state.theme
+	ui.fill(state, {0, top - 10, width, top + 44}, theme.surface)
+	ui.fill(state, {0, top - 10, width, top - 9}, theme.border)
 	expanded := !job.session.folded[selected.declaration]
-	if ui.button(state, 6, { 10, top, 114, top + 30 }, "Fold" if expanded else "Expand") do action = .Fold
+	if tool(state, 6, { 14, top, 122, top + 34 }, .Chevron_Up if expanded else .Chevron_Down, "Fold" if expanded else "Expand", false, .Raised) do request.action = .Fold
+	pending := false
 	if selected.caller != 0 {
-		if ui.button(state, 7, { 124, top, 272, top + 30 }, "Go to caller") || (table.focused && ui.shortcut(state, .Enter)) {
-			select_row(panel, view.headings[selected.caller - 1], table.end - table.first)
+		if tool(state, 7, { 138, top, 300, top + 34 }, .External_Link, "Go to caller", false, .Active) || (table.focused && ui.shortcut(state, .Enter)) {
+			select_row(panel, &job.view, job.view.headings[selected.caller - 1], table.end - table.first)
 		}
 	} else if job.saved == nil && selected.kind == .Operator {
-		ui.label(state, {128, top, 205, top + 30}, "Operator")
+		caption(state, {142, top, 215, top + 34}, "Operator", theme.muted)
 		symbols := ["+", "-", "*"]
 
 		for symbol, index in symbols {
-			left := 208 + 68 * index
-			if ui.button(state, 10 + index, { left, top, left + 60, top + 30 }, symbol, selected.initial == symbol) {
-				action = .Operator
-				text   = symbol
+			left := 220 + 66 * index
+			if ui.button(state, 10 + index, { left, top, left + 56, top + 34 }, symbol, selected.initial == symbol) {
+				request.action = .Operator
+				request.text   = symbol
 			}
 		}
 	} else if job.saved == nil && (selected.kind == .Integer || selected.kind == .Name) && len(selected.initial) <= len(panel.buffer) {
 		field := &panel.field
-		if panel.occurrence != selected.occurrence {
+		if panel.occurrence != selected.occurrence || field.buffer == nil {
 			panel.arena  = memory.arena_make(panel.history)
 			field^       = {buffer = panel.buffer[:], history_allocator = memory.arena_allocator(&panel.arena), history_limit_bytes = 1024}
 			field.length = memory.bytes_copy(panel.buffer, transmute([]u8) selected.initial)
 			field.caret  = field.length
 			panel.occurrence = selected.occurrence
 		}
+		if ui.shortcut(state, .F2) {
+			state.focus  = 8
+			field.anchor = 0
+			field.caret  = field.length
+		}
+		if state.focus == 8 && ui.shortcut(state, .Escape) {
+			panel.occurrence = 0
+			state.focus      = 5
+			return false
+		}
 		if state.focus == 8 && (state.event.kind == .Text || state.event.kind == .Paste) {
 			retained := field.length - (max(field.anchor, field.caret) - min(field.anchor, field.caret))
 			if len(state.event.text) > len(panel.buffer) - retained do state.consumed = true
 		}
 		rename := selected.kind == .Name
-		ui.label(state, { 128, top, 205, top + 30 }, "Name" if rename else "Value")
-		_       = ui.text_field(state, 8, {208, top, 438, top + 30}, field)
-		text    = ui.value(field)
-		pending = text != selected.initial
-		if ui.button(state, 9, { 446, top, 526, top + 30 }, "Apply", !pending) || (pending && state.focus == 8 && ui.shortcut(state, .Enter)) {
-			action = .Rename if rename else .Replace
+		right  := min(width - (362 if job.syntax_digest != "" else 124), 514)
+		caption(state, { 142, top, 204, top + 34 }, "Name" if rename else "Value", theme.muted)
+		_ = ui.text_field(state, 8, {204, top, right, top + 34}, field)
+		request.text = ui.value(field)
+		pending      = request.text != selected.initial
+		if tool(state, 9, { right + 8, top, right + 103, top + 34 }, .Check, "Apply", !pending, .Active) || (pending && state.focus == 8 && ui.shortcut(state, .Enter)) {
+			request.action = .Rename if rename else .Replace
+		}
+	} else {
+		heading       := job.view.rows[job.view.headings[selected.declaration]]
+		symbol, color := symbol_style(heading)
+		mark(state, {140, top, 166, top + 34}, symbol, color)
+		caption(state, {172, top, width - 245, top + 34}, heading.initial, theme.text, &ui.mono)
+	}
+	if selected.kind == .Name && table.focused && ui.shortcut(state, .Enter) do request.action = .Fold
+	if job.syntax_digest != "" {
+		heading := job.view.rows[job.view.headings[selected.declaration]]
+		if tool(state, 15, { width - 244, top, width - 146, top + 34 }, .Fullscreen, "Focus", pending || heading.occurrence == job.session.graph_root, .Raised) do request.action = .Focus
+		if tool(state, 16, { width - 138, top, width - 12, top + 34 }, .Grid, "Whole graph", pending || job.session.graph_root == 0) do request.action = .Whole_Graph
+	}
+	return pending
+}
+
+@(private = "file")
+splice_bar :: proc(state: ^ui.Context, panel: ^Editor, job: ^Worker, selected: Row, top: int, request: ^Request) {
+	width := state.viewport_width
+	ui.fill(state, {0, top - 3, width, top + 40}, state.theme.surface)
+	value  := job.session.splice_mode == .Expression
+	anchor := selected.kind == (.Expression if value else .Statement)
+	index  := fold_row(&job.view, panel.table.selected)
+	own    := panel.donor_row == index + 1
+	if tool(state, 18, { 14, top, 166, top + 32 }, .Close if own else .Copy, "Clear donor" if own else "Use as donor", !anchor, .Active) {
+		panel.donor_row = 0 if own else index + 1
+		own = !own
+	}
+	if panel.donor_row != 0 do request.donor = job.view.rows[panel.donor_row - 1].occurrence
+	missing := !anchor || request.donor == 0
+	if value {
+		if tool(state, 19, { 174, top, 308, top + 32 }, .Paste, "Copy here", missing || own, .Raised) do request.action = .Copy_Expression
+	} else {
+		if tool(state, 19, { 174, top, 310, top + 32 }, .Add, "Insert after", missing, .Raised) do request.action = .Insert_After
+		if tool(state, 20, { 318, top, 432, top + 32 }, .Paste, "Replace", missing || own, .Raised) do request.action = .Replace_Statement
+		if tool(state, 22, { 440, top, 570, top + 32 }, .Cut, "Move after", missing || own, .Raised) do request.action = .Move_After
+		if tool(state, 21, { 578, top, 678, top + 32 }, .Delete, "Delete", !anchor, .Danger) do request.action = .Delete_Statement
+	}
+	if request.donor != 0 && (panel.donor_row <= panel.first_row || panel.donor_row > panel.last_row + 1) {
+		caption(state, { 324 if value else 694, top, width - 12, top + 32 }, job.view.rows[panel.donor_row - 1].text, state.theme.accent, &ui.mono)
+	}
+}
+
+// A worker can retire both rows and indexes until its release store. Borrow neither while waiting.
+frame :: proc(state: ^ui.Context, panel: ^Editor, job: ^Worker) -> Request {
+	width, height  := state.viewport_width, state.viewport_height
+	state.theme     = editor_theme()
+	state.icon_size = 18
+	ui.fill(state, {0, 0, width, height}, state.theme.background)
+	if !panel.initialized {
+		panel.initialized   = true
+		panel.reading       = default_reading()
+		panel.search.buffer = panel.query[:]
+	}
+	if panel.waiting && job.signal.load(.Acquire) != 0 {
+		mark(state, {22, 16, 54, 52}, .Code, state.theme.accent)
+		caption(state, {64, 16, width, 52}, "Updating structured source...", state.theme.text)
+		return {}
+	}
+	if job.session.current == nil {
+		caption(state, {16, 10, width - 12, 46}, job.status, ui.rgb(0xff889c))
+		return {}
+	}
+	graph    := job.syntax_digest != ""
+	splicing := job.session.splice_mode != .None && job.saved == nil
+	extra    := 40 if splicing else 0
+	if panel.details do extra += 34 * (int(graph) + int(job.store != "") + 1)
+	bottom := height - 90 - extra
+	if width < (720 if graph else 600) || bottom < 144 {
+		panel.details = false
+		caption(state, {14, 8, width, 38}, "Enlarge the window to edit this document.", state.theme.text)
+		return {}
+	}
+	view    := &job.view
+	visible := (bottom - 104) / line_height(panel)
+	if panel.waiting {
+		panel.waiting = false
+		if !job.failed && job.request.action != .Save {
+			panel.message, panel.donor_row, panel.active_symbol = 0, 0, 0
+			select_row(panel, view, view.selected, visible)
 		}
 	}
-	if selected.kind == .Name && table.focused && ui.shortcut(state, .Enter) do action = .Fold
-	if graph {
-		heading := view.rows[view.headings[selected.declaration]]
-		if ui.button(state, 15, { width - 188, top, width - 116, top + 30 }, "Focus", pending || heading.occurrence == job.session.graph_root) do action = .Focus
-		if ui.button(state, 16, { width - 110, top, width - 10, top + 30 }, "Whole graph", pending || job.session.graph_root == 0) do action = .Whole_Graph
-		statement_label  := "Hide statements" if mode == .Statement else "Show statements"
-		expression_label := "Hide expressions" if mode == .Expression else "Show expressions"
-		if ui.button(state, 17, { width - 164, 48, width - 10, 74 }, statement_label, pending) do action = .Statements
-		if ui.button(state, 23, { width - 324, 48, width - 170, 74 }, expression_label, pending) do action = .Expressions
+	if ui.shortcut(state, .B, { .Ctrl }) {
+		panel.hide_sidebar = !panel.hide_sidebar
+		panel.settings     = false
 	}
-	donor := u64(0)
-	if splice_height != 0 {
-		start     := top + 36
-		anchor    := selected.kind == (.Expression if mode == .Expression else .Statement)
-		own_donor := panel.donor_row == panel.table.selected + 1
-		if ui.button(state, 18, { 10, start, 138, start + 30 }, "Clear donor" if own_donor else "Use as donor", !anchor) {
-			panel.donor_row = 0 if own_donor else panel.table.selected + 1
-			own_donor       = !own_donor
-		}
-		if panel.donor_row != 0 do donor = view.rows[panel.donor_row - 1].occurrence
-		if mode == .Expression {
-			if ui.button(state, 19, { 144, start, 252, start + 30 }, "Copy here", !anchor || donor == 0 || own_donor) do action = .Copy_Expression
-		} else {
-			if ui.button(state, 19, { 144, start, 252, start + 30 }, "Insert after", !anchor || donor == 0) do action = .Insert_After
-			if ui.button(state, 20, { 258, start, 344, start + 30 }, "Replace", !anchor || donor == 0 || own_donor) do action = .Replace_Statement
-			if ui.button(state, 21, { 350, start, 428, start + 30 }, "Delete", !anchor) do action = .Delete_Statement
-			if ui.button(state, 22, { 434, start, 538, start + 30 }, "Move after", !anchor || donor == 0 || own_donor) do action = .Move_After
-		}
-		if donor != 0 && (panel.donor_row <= table.first || panel.donor_row > table.end) {
-			left := 262 if mode == .Expression else 548
-			ui.label(state, {left, start, width - 10, start + 30}, view.rows[panel.donor_row - 1].text)
-		}
+	if ui.shortcut(state, .K, { .Ctrl }) {
+		panel.hide_sidebar, panel.settings = false, false
+		state.focus         = 31
+		panel.search.anchor = 0
+		panel.search.caret  = panel.search.length
 	}
-	if ui.button(state, 4, { width - 128, 8, width - 10, 38 }, "Copy saved" if job.saved != nil else "Save copy", job.saved != nil || pending) do action = .Save
-	ui.label(state, {12, height - checkpoint_height - 54, width - 12, height - checkpoint_height - 28}, job.status)
-	if graph {
-		ui.label(state, {12, height - checkpoint_height - 28, 94, height - checkpoint_height - 4}, "BLAKE3")
-		ui.label(state, {96, height - checkpoint_height - 28, width - 12, height - checkpoint_height - 4}, string(job.digest[:]))
+	side := 0
+	if !panel.hide_sidebar && (width >= 900 || panel.settings || state.focus == 31 || state.focus == 32) {
+		side = min(296, max(230, width / 5))
+		navigator(state, panel, job, side, bottom, visible)
 	}
-	if job.store != "" {
-		ui.label(state, {12, height - 52, 94, height - 28}, "Address")
-		ui.label(state, {96, height - 52, width - 12, height - 28}, string(job.address[:]))
-	}
-	ui.label(state, {12, height - 28, width - 12, height - 4}, job.output)
-	return {.action, declaration = selected.declaration, occurrence = selected.occurrence, .donor, .text}
+	request: Request
+	table    := code_table(state, panel, job, {side, 104, width, bottom}, &request.action)
+	selected := view.rows[fold_row(view, panel.table.selected)]
+	request.declaration = selected.declaration
+	request.occurrence  = selected.occurrence
+	pending := context_bar(state, panel, job, selected, bottom + 10, table, &request)
+	if splicing do splice_bar(state, panel, job, selected, bottom + 54, &request)
+	source_header(state, panel, job, side, pending, &request.action)
+	toolbar(state, panel, job, pending, &request.action)
+	status_bar(state, panel, job, bottom + 54 + (40 if splicing else 0))
+	return request
 }
 
 @(private)
@@ -203,10 +255,11 @@ run :: proc(input, output: string, store := "", revision := "", syntax_digest :=
 	worker = {.input, .output, .store, resume = revision, .syntax_digest, request = {action = .Load}}
 	editor = {waiting = true}
 	defer ui.text_field_destroy(&editor.field)
+	defer ui.text_field_destroy(&editor.search)
 	worker.signal.store(1, .Release)
 	thread := threads.create_and_start_with_data(&worker, work, name = "formula-source")
 	if thread == nil do return 1
-	opened := window.run("Formula Source", 1024, 720, draw, refresh_milliseconds = 50)
+	opened := window.run("Formula Source", 1200, 800, draw, refresh_milliseconds = 50)
 	worker.closing.store(1, .Release)
 	threads.destroy(thread)
 	if !opened || worker.failed do return 1

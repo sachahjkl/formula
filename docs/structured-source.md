@@ -80,7 +80,7 @@ formula source open initial.fms -o selection.fms
 Select the first integer in `main`. Enter `7`. Apply the change.
 Use **Undo** and edit again to create a sibling revision. At their parent, use **Next branch** to select a child, then **Redo**.
 Select a procedure heading to rename it. Select an operator to replace it.
-The editor checks each new revision and shows diagnostics above the declarations.
+The editor checks each new revision and shows diagnostics in the status bar.
 Use **Save copy** to keep the selected snapshot. The session then becomes read-only.
 Without `--store`, closing the editor discards unsaved branches.
 
@@ -465,10 +465,18 @@ Only open trusted programs. The editor runs compile-time code when it checks the
 formula source open driver.fms --syntax-digest "$pin" --store history -o edited.fms
 ```
 
-The editor lists indexed declarations from different files in one view. Each heading shows the file path.
+The editor lists indexed declarations from different files in one view. The header shows the selected file.
+Press **Ctrl K** and type the start of a symbol name. Press **Enter** to jump to the selected match.
+Press **Ctrl B** to toggle the sidebar. Use the sliders icon to adjust line height, guides, line numbers and colors.
+Click a gutter arrow to fold a multiline block. With the code selected, **Ctrl Shift F** toggles the fold on that row.
+Closing and reopening an outer block preserves inner folds. A new projection resets block folds.
+Use **Fold** to collapse an entire declaration. Neither action creates a revision.
+Use the left and right arrow keys to scroll long lines. Line numbers refer to the displayed projection.
+On a name or integer row, press **F2** to edit the value. Press **Enter** to apply it or **Escape** to cancel.
+Select **Details** for the output path, snapshot digest and stored revision address.
 Select **Focus** to show the selected declaration and its indexed dependencies. Select another declaration to change the root.
 Select **Whole graph** to restore the full view. These controls leave the revision unchanged.
-Select **Show expressions** or **Show statements**. Select a donor row and click **Use as donor**.
+Select **Expressions** or **Statements**. Select a donor row and click **Use as donor**.
 Select the destination. For an expression, click **Copy here**. For a statement, click **Insert after**, **Replace** or **Move after**.
 To remove the selected statement, click **Delete**. Use **Undo** to restore it.
 Select a heading to rename or fold a declaration. Select a decimal integer by occurrence to change its value.

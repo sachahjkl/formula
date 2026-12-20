@@ -1,0 +1,214 @@
+#module source_view
+
+#import "../commands"
+#import "std:collections"
+#import "std:lang/lexer"
+#import "std:memory"
+#import "std:simd"
+#import "std:strings"
+#import "std:text/utf8"
+
+@(private = "file")
+CODE_ROW_WIDTH :: 94
+
+Code_Run :: struct {
+	text, kind: string,
+	depth:      int,
+}
+
+@(private = "file")
+Highlight_Span :: struct {
+	end:   int,
+	kind:  string,
+	depth: int,
+}
+
+@(private = "file")
+Highlight :: struct {
+	spans:       collections.Array(Highlight_Span),
+	end:         int,
+	expand_tabs: bool,
+}
+
+@(private = "file")
+append_highlight :: proc(highlight: ^Highlight, text, kind: string, depth := 0) -> bool {
+	if text == "" do return true
+	highlight.end += len(text)
+	if highlight.expand_tabs do highlight.end += 3 * simd.count_byte(transmute([]u8) text, '\t')
+	return collections.array_append(&highlight.spans, Highlight_Span {end = highlight.end, .kind, .depth}) == .None
+}
+
+@(private = "file")
+highlight_gap :: proc(highlight: ^Highlight, gap: string) -> bool {
+	plain, cursor := 0, 0
+
+	for cursor + 1 < len(gap) {
+		if gap[cursor] != '/' || (gap[cursor + 1] != '/' && gap[cursor + 1] != '*') {
+			cursor += 1
+			continue
+		}
+		if !append_highlight(highlight, gap[plain:cursor], "") do return false
+		start  := cursor
+		cursor += 2
+		if gap[start + 1] == '/' {
+			line_end := strings.index_byte(gap[cursor:], '\n')
+			cursor    = len(gap) if line_end < 0 else cursor + line_end
+		} else {
+			depth := 1
+
+			for cursor < len(gap) && depth > 0 {
+				if cursor + 1 < len(gap) && gap[cursor:cursor + 2] == "/*" {
+					depth  += 1
+					cursor += 2
+				} else if cursor + 1 < len(gap) && gap[cursor:cursor + 2] == "*/" {
+					depth  -= 1
+					cursor += 2
+				} else {
+					cursor += 1
+				}
+			}
+		}
+		if !append_highlight(highlight, gap[start:cursor], "cm") do return false
+		plain = cursor
+	}
+
+	return append_highlight(highlight, gap[plain:], "")
+}
+
+@(private = "file")
+highlight_tokens :: proc(highlight: ^Highlight, source: string, start: u32, tokens: []lexer.Token) -> bool {
+	if len(tokens) == 0 do return append_highlight(highlight, source, "")
+	cursor, nesting := 0, 0
+
+	for token, index in tokens {
+		if token.kind == .End_Of_File || int(token.start - start) >= len(source) do break
+		if token.length == 0 do continue
+		token.start -= start
+		end         := int(token.start + token.length)
+		if !highlight_gap(highlight, source[cursor:token.start]) do return false
+		next  := tokens[index + 1].kind if index + 1 < len(tokens) else lexer.Token_Kind.End_Of_File
+		after := tokens[index + 2].kind if index + 2 < len(tokens) else lexer.Token_Kind.End_Of_File
+		kind  := commands.token_highlight_kind(token, source, next, after)
+		depth := 0
+		#partial switch token.kind {
+		case .Left_Paren, .Left_Bracket, .Left_Brace:
+			nesting += 1
+			depth    = nesting
+		case .Right_Paren, .Right_Bracket, .Right_Brace:
+			depth   = nesting
+			nesting = max(0, nesting - 1)
+		}
+		if !append_highlight(highlight, source[token.start:end], kind, depth) do return false
+		cursor = end
+	}
+
+	return highlight_gap(highlight, source[cursor:])
+}
+
+@(private)
+folded_source_tokens :: proc(source, name: string, tokens: []lexer.Token) -> (tail: []lexer.Token, start: u32) {
+	for token, index in tokens {
+		if token.kind == .Identifier && lexer.token_text(source, token) == name &&
+		index + 1 < len(tokens) && tokens[index + 1].kind == .Colon_Colon {
+			return tokens[index:], token.start
+		}
+	}
+
+	return
+}
+
+@(private = "file")
+source_row_end :: proc(line: string, indent, continuation: int) -> int {
+	stop, width := 0, 0
+
+	for stop < len(line) && line[stop] != '\r' && line[stop] != '\n' {
+		if utf8.rune_start(line[stop]) {
+			if width == CODE_ROW_WIDTH - continuation do break
+			width += 1
+		}
+		stop += 1
+	}
+
+	// Keep words together when a source line wraps.
+	if stop < len(line) && line[stop] != '\r' && line[stop] != '\n' {
+		space := strings.last_index_byte(line[:stop], ' ')
+		if space >= indent do stop = space + 1
+	}
+	return stop
+}
+
+@(private)
+append_source_rows :: proc(rows: ^collections.Array(Row), source: string, start: u32, tokens: []lexer.Token, heading: Row, number: ^int, scratch: Allocator) -> bool {
+	allocator        := rows.allocator
+	expand_tabs      := strings.index_byte(source, '\t') >= 0
+	display, failure := strings.replace_all(source, "\t", "    ", allocator) if expand_tabs else strings.clone(source, allocator)
+	if failure != .None do return false
+	row := heading
+	row.path, failure = strings.clone(row.path, allocator)
+	if failure != .None do return false
+	highlight := Highlight {.expand_tabs}
+	highlight.spans.allocator = scratch
+	if !highlight_tokens(&highlight, source, start, tokens) do return false
+	spans         := highlight.spans.data[:highlight.spans.count]
+	offset, first := 0, 0
+	continuation, nesting := 0, 0
+
+	for offset < len(display) {
+		line   := display[offset:]
+		indent := 0
+
+		for indent < min(CODE_ROW_WIDTH, len(line)) && line[indent] == ' ' do indent += 1
+
+		end := offset + source_row_end(line, indent, continuation)
+
+		for first < len(spans) && spans[first].end <= offset do first += 1
+
+		after := first
+		if offset < end {
+			for spans[after].end < end do after += 1
+
+			after += 1
+		}
+		runs, allocation_error := memory.make_slice_non_zeroed(Code_Run, after - first, allocator)
+		if allocation_error != .None do return false
+		cursor := offset
+
+		for span, index in spans[first:after] {
+			stop       := min(span.end, end)
+			runs[index] = {text = display[cursor:stop], kind = span.kind, depth = span.depth}
+			cursor      = stop
+		}
+
+		number^         += 1
+		row.runs         = runs
+		row.number       = number^
+		row.indent       = min(indent, end - offset)
+		row.continuation = continuation
+		if offset == end do row.indent = min(CODE_ROW_WIDTH, nesting * 4)
+
+		for run in runs {
+			if run.depth == 0 do continue
+			nesting = run.depth
+			if run.text == "}" || run.text == "]" || run.text == ")" do nesting -= 1
+		}
+
+		row.text = display[offset:end]
+		if row.path != "" {
+			row.text, failure = strings.concatenate({row.path, "  |  ", row.text}, allocator)
+			if failure != .None do return false
+		}
+		if collections.array_append(rows, row) != .None do return false
+		row    = {declaration = heading.declaration}
+		offset = end
+		if continuation == 0 do continuation = min(16, indent + 4)
+		if strings.has_prefix(display[offset:], "\r\n") {
+			continuation = 0
+			offset      += 2
+		} else if offset < len(display) && (display[offset] == '\r' || display[offset] == '\n') {
+			continuation = 0
+			offset      += 1
+		}
+	}
+
+	return true
+}
