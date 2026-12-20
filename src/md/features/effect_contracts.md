@@ -56,6 +56,9 @@ reports. They observe the lowered code, which includes the guards.
 
 `#no_alloc` is a static boundary. Mark allocation primitives with
 `#allocates`, including arena paths that never call an allocator callback.
+Deferred calls belong to the enclosing procedure's effect graph.
+An error-only cleanup can run before the procedure returns, so its
+allocation effects count even when the normal path allocates nothing.
 Propagate possible allocation along the same reverse edges as blocking.
 An unresolved procedure or closure call has no proof of allocation freedom.
 Treat it as a call to one unknown allocating target. A resolved constant
