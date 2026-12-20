@@ -53,6 +53,24 @@ Three pairs tied. All 280 outputs matched the one-thread reference.
 The 32 benchmarks and ten test binaries also matched byte for byte.
 The instruction reduction did not establish a throughput gain.
 
+## Type descriptor search at 2e020504
+
+Keep the scalar scan in `mark_descriptor_file`. The trial compared four node types at a time and visited matching nodes in order.
+In ten traces per compiler, the median interval from the last procedure to the end of generation fell from 19.34 to 18.36 ms.
+This interval includes other work. It does not isolate the search.
+
+On workhorse both compilers built the same 256,115 lines of `src/driver` in release mode with 16 threads and no cache.
+After 120 warmups, 80 alternating pairs gave these results against the 256.115 ms limit.
+
+| Search | Median | Last 24 median | Within limit | Faster in pair |
+| --- | ---: | ---: | ---: | ---: |
+| Scalar | 257.85 ms | 257.65 ms | 14/80 | 41/80 |
+| Four lanes | 257.90 ms | 257.70 ms | 13/80 | 36/80 |
+
+Three pairs tied. All 280 outputs matched the one-thread reference.
+The 76 test binaries and four compiler objects with debug information matched across compilers and worker counts.
+The full build showed no throughput gain.
+
 ## Call-site hover at 91c30ffc
 
 Compare with `749b764b` on workhorse. The zero-C bootstrap, both Linux fixed points, documentation and all 43 test steps passed.
