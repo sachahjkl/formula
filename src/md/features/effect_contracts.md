@@ -82,6 +82,9 @@ argument replaces only its own default, even when it appears out of order.
 Count the results of a positional call separately. A call returning two
 values supplies two parameters and suppresses both defaults. Defaults
 for later parameters still apply unless the caller supplies them.
+At a variadic parameter, the remaining positional values belong to
+that parameter. A spread slice has the same effect, even when empty.
+Only named arguments suppress defaults after the variadic parameter.
 Boxing a local into `any` can expose its address. Treat a direct lvalue box as an address escape.
 On Linux and Windows, allocating pages, reserving virtual address space, and committing a
 reservation have an allocation effect. Mark primitives so direct calls and wrappers report
