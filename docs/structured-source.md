@@ -308,7 +308,7 @@ Other exported inputs must lie inside the working directory used for capture.
 ## Edit a compiler graph
 
 Both profiles share edit transactions, the revision store and three-way conflict rules.
-In a complete graph, `show` lists integer literals under `expressions` and indexed procedures and constants under `declarations`.
+In a complete graph, `show` lists integer literals under `expressions` and indexed procedures, constants and types under `declarations`.
 Each entry gives its file path and current byte offset. The ID uses the file slot and syntax node index.
 Changing the length of a name or number preserves the ID.
 Keep IDs as strings. A new capture starts a new history.
@@ -329,6 +329,15 @@ parent=$(./compiler source record driver.fms --syntax-digest "$pin" -o history)
 
 `callers` lists incoming references. `dependencies` lists outgoing references.
 Each reference has an occurrence ID, an owner ID and a target ID. Owner `0` means the enclosing declaration is outside the index.
+An occurrence ID identifies a token. Use the target declaration ID for a rename.
+To find a type, select entries with `kind == "type"` under `declarations`. For example:
+
+```sh
+frozen=$(jq -er '.declarations[] | select(.kind == "type" and .name == "Frozen_Syntax").id' graph.json)
+./compiler source callers driver.fms --syntax-digest "$pin" --id "$frozen" --format json
+./compiler source edit driver.fms --syntax-digest "$pin" --base "$base" --id "$frozen" --set Captured_Syntax -o renamed.fms
+```
+
 The `name` field identifies the other end of the reference when known.
 The following commands rename a procedure and a constant in separate revisions of the compiler.
 
@@ -351,7 +360,8 @@ Each graph revision stores a complete snapshot. Integer edits accept canonical d
 The checker rebuilds the reference index for the captured configuration. Inspect only trusted programs: checking can execute compile-time code.
 Renaming updates the declaration and its resolved uses. The command rejects a change to an indexed binding or the entry point.
 It preserves comments, strings and unrelated uses of the same spelling.
-The index covers module constants and ordinary checked procedures. It excludes foreign, exported, generic and generated procedures.
+The index covers module constants, ordinary checked procedures and non-generic module types declared with
+`struct`, `enum`, `union`, `bit_field` or `distinct`. It excludes type aliases and foreign, exported, generic and generated procedures.
 Unchecked branches and uses without a recorded binding stay outside the index. Check other configurations separately.
 Names that change lexer hints, including `typeid` and `context_default`, are reserved for these edits.
 The visual editor and transitive `trace` still require the compact profile.

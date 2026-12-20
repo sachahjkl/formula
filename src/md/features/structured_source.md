@@ -566,3 +566,14 @@ Replay declaration names and integer values together on the parent before accept
 Keep spelling, prepared name hashes and all spans consistent with a fresh capture.
 During indexing only, record integer constant lookups in a separate table. A folded value in the normal
 node table can hide the declaration used by an array length or another constant. Do not change evaluation results.
+
+## Named type references
+
+Use the declaration node ID for a named type. Two declarations can have identical fields or resolve to the same underlying type.
+Record the selected module symbol during type resolution, before reduction to a Type_Id. Keep this table local to the indexing check.
+Use the original identifier token for both qualified and unqualified names. Preserve qualifiers, fields and shadowing bindings.
+Include type declarations as reference owners. A recursive field can refer to its own declaration.
+Use the existing graph transaction and sibling replay for type names. Do not infer references from matching text.
+Limit the first index to non-polymorphic module types in the checked configuration.
+An occurrence identifies a token. A single named type node can hold both the enum qualifier and the member.
+Reserve bit 31 of the low word for token IDs. The graph size limit keeps both token and node indices below this bit.
