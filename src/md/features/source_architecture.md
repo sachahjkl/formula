@@ -185,6 +185,43 @@ A physical row or a slot is local to one projection. Resolve persistent IDs agai
 
 ## Qualification gates
 
+### First extraction: measured baseline
+
+The public syntax ID contract lives in `library/lang/source/identity.fm`. Its independent fixture is `tests/source_identity.fm`.
+The checker still owns physical slot lookup, relocation, scope checks and the capture adapter.
+The first measurement compared the packaged compiler at `39d1cf67` with `f18fac65`, after the Git, ELF and identity changes.
+Seven alternating pairs gave medians of 11,540,992,506 and 11,563,333,386 user instructions (+0.19% total).
+This comparison includes all three changes. It does not isolate a single helper.
+
+A sample profile at `f18fac65` attributed 5.36% to `frozen_read_u32` and 5.33% to `std:bytes.read_bytes`.
+The table reader at `1bc2c7b2` checks the entire token or node table before reading fixed little-endian fields.
+The comparison below isolates that change. Each row gives the counts for a pair in execution order.
+
+| First compiler | First instructions | Second instructions |
+|---|---:|---:|
+| scalar | 11563333257 | 10128650232 |
+| table | 10128650183 | 11563333536 |
+| scalar | 11563333736 | 10128650415 |
+| table | 10128647835 | 11563333141 |
+| scalar | 11563333179 | 10128650207 |
+| table | 10128650530 | 11563333848 |
+| scalar | 11563333651 | 10128650122 |
+
+Median: 11,563,333,536 versus 10,128,650,207 user instructions (−12.41%, seven wins).
+This measures the entire command, including output formatting. Other jobs shared the host. Do not infer a wall-time improvement.
+
+- Host: workhorse, Linux amd64. Build each compiler in the Nix shell with `--release --cache never` and its own commit definition.
+- Corpus: the 90,456,483-byte portable compiler graph from `39d1cf67`. BLAKE3: `c052f739c9eef8e8978c0080465b155b24b19dc8e452806de6b6dd99ca936f21`.
+- First compare each full JSON output to the packaged reader. Then alternate order, with a warm filesystem and no compilation cache lookup.
+  Run `taskset -c 3 perf stat -e instructions:u "$compiler" --threads 1 source show "$graph" --syntax-digest "$pin" --format json >/dev/null`.
+- JSON: 32,878,599 bytes, 12,783 declarations, SHA-256 `29c1940b020ca768f4d1cdda3cd1fdf25b01a2c2a8c72f788fa37ec1d0407efd`.
+- Rebuilding the pinned graph in release mode at 1 and 16 threads reproduced the packaged executable.
+  All three SHA-256 values were `21c827887b8f96679ca719b00129ee6e8c52f1a81fe9ab87a6665b6daf7c783f`.
+- The two-module example produced byte-identical initial and renamed snapshots. A stale base left no output.
+  `tests/structured_snapshot.fm` also truncates a token and a node record and recomputes each external pin to exercise the reader.
+
+### Remaining work and release criteria
+
 Each step must leave a usable compiler. Record the baseline, affected tests and remaining gaps when handing off.
 Coordinate changes to shared checker files with the Formula qualification session. Keep syntax and semantics frozen.
 
