@@ -474,6 +474,17 @@ Use **Fold** to collapse an entire declaration. Neither action creates a revisio
 Use the left and right arrow keys to scroll long lines. Line numbers refer to the displayed projection.
 On a name or integer row, press **F2** to edit the value. Press **Enter** to apply it or **Escape** to cancel.
 Select **Details** for the output path, snapshot digest and stored revision address.
+
+Select **Map** or use **Ctrl + mouse wheel** to zoom out from code to symbols, modules and the project overview.
+Reverse the wheel to change direction during a transition. Zoom in over a node to follow it.
+The map uses resolved references between indexed declarations in the current view. An unused import adds no link.
+**Used by** lists incoming references. **Uses** lists outgoing references. Scroll either column to see more links.
+Click a neighbor to center it. Select a module member to inspect its dependencies. Click the symbol preview to open its code.
+In **Overview**, marker size shows the number of indexed symbols: 1–19, 20–99 or 100 and above.
+Hover over a module to highlight its links and show its path and exact symbol count. Click it to explore the module.
+Right-click a code row or node to navigate or copy its name. Press **Backspace** to retrace visits and **Escape** to open code.
+Apply or cancel an unfinished edit before zooming out. Navigation does not create revisions.
+
 Select **Focus** to show the selected declaration and its indexed dependencies. Select another declaration to change the root.
 Select **Whole graph** to restore the full view. These controls leave the revision unchanged.
 Select **Expressions** or **Statements**. Select a donor row and click **Use as donor**.

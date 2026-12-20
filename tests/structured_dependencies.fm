@@ -1,0 +1,177 @@
+#module structured_dependencies
+
+#import "formula:source_view"
+#import "formula:structured"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:slice"
+#import "std:strings"
+#import "std:testing"
+
+slot_named :: proc(view: ^source_view.Projection, name: string) -> int {
+	for heading, slot in view.headings {
+		if heading >= 0 && view.rows[heading].initial == name do return slot
+	}
+
+	return -1
+}
+
+expect_slots :: proc(test: ^testing.T, slots: []int, expected: ..int) {
+	testing.expect(test, slice.equal(slots, expected))
+}
+
+check_membership :: proc(test: ^testing.T, view: ^source_view.Projection) {
+	index := view.dependencies
+	if !testing.expect_value(test, len(index.declarations), len(view.headings)) do return
+
+	for module, module_slot in index.modules {
+		previous := -1
+
+		for member, position in module.members {
+			heading := view.headings[member]
+			testing.expect(test, heading > previous, "List module members in source order")
+			previous = heading
+			node    := index.declarations[member]
+			testing.expect_value(test, node.module, module_slot)
+			testing.expect_value(test, node.position, position)
+		}
+	}
+
+	for node, slot in index.declarations {
+		if view.headings[slot] < 0 {
+			testing.expect_value(test, node.module, -1)
+			testing.expect_value(test, node.position, -1)
+			testing.expect(test, len(node.uses) == 0 && len(node.users) == 0)
+			continue
+		}
+		if !testing.expect(test, node.module >= 0 && node.module < len(index.modules)) do return
+		testing.expect_value(test, index.modules[node.module].members[node.position], slot)
+	}
+}
+
+@(test)
+compact_module_dependencies :: proc(test: ^testing.T) {
+	arena := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&arena)
+	allocator       := memory.growing_arena_allocator(&arena)
+	folder, failure := os.make_directory_temp("", "formula-compact-dependencies-*", allocator)
+	if !testing.expect_value(test, failure, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	sources := structured.Source_Unit.[
+		{"main.fm", `#module app
+main :: proc() -> int { return helper() + helper() }
+orphan :: proc() -> int { return 0 }
+`},
+		{"helper.fm", `#module app
+helper :: proc() -> int { return main() + helper() }
+`},
+	]
+	document, imported := structured.import_module(sources, allocator)
+	if !testing.expect(test, imported, "Import a compact module with two files") do return
+	data, encoded := structured.encode(document, allocator)
+	if !testing.expect(test, encoded) do return
+	input := path.join(folder, "input.fms", allocator = allocator)
+	if !testing.expect_value(test, os.write_entire_file(input, data), os.Error.None) do return
+	job := source_view.Worker {.input, request = {action = .Load}}
+	job.session.history.allocator = allocator
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	main   := slot_named(&job.view, "main")
+	helper := slot_named(&job.view, "helper")
+	orphan := slot_named(&job.view, "orphan")
+	if !testing.expect(test, main >= 0 && helper >= 0 && orphan >= 0) do return
+	job.request = {action = .Fold, declaration = helper}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	check_membership(test, &job.view)
+	index := job.view.dependencies
+	if !testing.expect_value(test, len(index.modules), 1) do return
+	module := index.modules[0]
+	testing.expect_value(test, module.name, "app")
+	expect_slots(test, module.members, helper, main, orphan)
+	testing.expect(test, len(module.uses) == 0 && len(module.users) == 0)
+	expect_slots(test, index.declarations[main].uses, helper)
+	expect_slots(test, index.declarations[main].users, helper)
+	expect_slots(test, index.declarations[helper].uses, main)
+	expect_slots(test, index.declarations[helper].users, main)
+	testing.expect(test, len(index.declarations[orphan].uses) == 0 && len(index.declarations[orphan].users) == 0)
+}
+
+@(test)
+frozen_graph_dependencies :: proc(test: ^testing.T) {
+	arena := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&arena)
+	allocator       := memory.growing_arena_allocator(&arena)
+	folder, failure := os.make_directory_temp("", "formula-graph-dependencies-*", allocator)
+	if !testing.expect_value(test, failure, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	if !testing.expect_value(test, os.make_directory(path.join(folder, "left")), os.Error.None) do return
+	sources := structured.Source_Unit.[
+		{"main.fm", `#module app
+left :: #import "left"
+right :: #import "right.fm"
+main :: proc() -> int { return left.start() + left.start() + left.recurse() + right.remote() }
+`},
+		{"left/first.fm", `#module shared
+start :: proc() -> int { return recurse() + start() }
+`},
+		{"left/second.fm", `#module shared
+recurse :: proc() -> int { return start() }
+unused :: proc() -> int { return 7 }
+`},
+		{"right.fm", `#module shared
+remote :: proc() -> int { return 3 }
+`},
+	]
+
+	for source in sources {
+		if !testing.expect_value(test, os.write_entire_file(path.join(folder, source.path), transmute([]u8) source.source), os.Error.None) do return
+	}
+
+	compiler, found := os.lookup_env("FORMULA_TEST_BIN")
+	if !testing.expect(test, found && path.is_absolute(compiler)) do return
+	command := string.[compiler, "source", "freeze", "main.fm", "-o", "root.fms"]
+	output, execution := os.process_run({command = command[:], working_dir = folder})
+	if !testing.expect_value(test, execution, os.Error.None) do return
+	if !testing.expect(test, output.exit_code == 0, string(output.stderr_bytes)) do return
+	job := source_view.Worker {
+		input = path.join(folder, "root.fms"), syntax_digest = strings.trim_space(string(output.stdout_bytes)),
+		request = {action = .Load},
+	}
+	job.session.history.allocator = allocator
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	check_membership(test, &job.view)
+	main    := slot_named(&job.view, "main")
+	start   := slot_named(&job.view, "start")
+	recurse := slot_named(&job.view, "recurse")
+	unused  := slot_named(&job.view, "unused")
+	remote  := slot_named(&job.view, "remote")
+	if !testing.expect(test, main >= 0 && start >= 0 && recurse >= 0 && unused >= 0 && remote >= 0) do return
+	index := job.view.dependencies
+	app   := index.declarations[main].module
+	left  := index.declarations[start].module
+	right := index.declarations[remote].module
+	testing.expect(test, app != left && left != right && app != right)
+	testing.expect_value(test, index.modules[left].name, "shared")
+	testing.expect_value(test, index.modules[right].name, "shared")
+	testing.expect(test, index.modules[left].path != index.modules[right].path)
+	expect_slots(test, index.modules[left].members, start, recurse, unused)
+	expect_slots(test, index.modules[app].uses, min(left, right), max(left, right))
+	expect_slots(test, index.modules[left].users, app)
+	expect_slots(test, index.modules[right].users, app)
+	expect_slots(test, index.declarations[main].uses, recurse, start, remote)
+	testing.expect(test, len(index.declarations[unused].uses) == 0 && len(index.declarations[unused].users) == 0)
+
+	job.request = {action = .Focus, declaration = start}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	job.request = {action = .Fold, declaration = start}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	check_membership(test, &job.view)
+	index = job.view.dependencies
+	if !testing.expect_value(test, len(index.modules), 1) do return
+	expect_slots(test, index.modules[0].members, start, recurse)
+	testing.expect(test, len(index.modules[0].uses) == 0 && len(index.modules[0].users) == 0)
+	expect_slots(test, index.declarations[start].uses, recurse)
+	expect_slots(test, index.declarations[start].users, recurse)
+	expect_slots(test, index.declarations[recurse].uses, start)
+	expect_slots(test, index.declarations[recurse].users, start)
+}

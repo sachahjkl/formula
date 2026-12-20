@@ -6,6 +6,8 @@
 #import "std:lang/lexer"
 #import "std:memory"
 #import "std:os"
+#import "std:sort"
+#import "std:strings"
 
 Row_Kind :: enum { Other, Name, Integer, Operator, Statement, Expression }
 Splice_Mode :: enum { None, Statement, Expression }
@@ -23,19 +25,14 @@ Row :: struct {
 }
 
 Projection :: struct {
-	symbols:     Symbol_Index,
-	folds:       Fold_Index,
-	rows:        []Row,
-	headings:    []int,
-	selected:    int,
-	module_name: string,
-	root_name:   string,
-}
-
-@(private)
-Caller :: struct {
-	index: int,
-	next:  ^Caller,
+	dependencies: Dependency_Index,
+	symbols:      Symbol_Index,
+	folds:        Fold_Index,
+	rows:         []Row,
+	headings:     []int,
+	selected:     int,
+	module_name:  string,
+	root_name:    string,
 }
 
 @(private)
@@ -69,54 +66,67 @@ project :: proc(document: structured.Document, analysis: Analysis, folded: []boo
 	headings, headings_error := memory.make_slice_non_zeroed(int, len(document.declarations), allocator)
 	if headings_error != .None do return {}, false
 	view.headings = headings
-	callers: [structured.MAX_DECLARATIONS]^Caller
-	slots: collections.Map(u64, int)
-	slots.allocator = allocator
+	scratch      := memory.growing_arena_make(os.heap_allocator())
+	defer memory.growing_arena_destroy(&scratch)
+	temporary := memory.growing_arena_allocator(&scratch)
+	slots     := collections.Map(u64, int) {allocator = temporary}
+	callers   := collections.Array(Dependency_Edge) {allocator = temporary}
+	origins, origins_error := memory.make_slice_non_zeroed(Dependency_Origin, len(headings), temporary)
+	if origins_error != .None do return {}, false
 
 	for declaration, index in document.declarations {
 		if collections.map_set(&slots, declaration.id, index) != .None do return {}, false
 	}
 
-	for index := len(document.declarations) - 1; index >= 0; index -= 1 {
-		for expression in document.declarations[index].body {
+	seen: [structured.MAX_DECLARATIONS]int
+
+	for declaration, owner in document.declarations {
+		for expression in declaration.body {
 			if !structured.references_declaration(expression) do continue
 			target, found := collections.map_get(&slots, expression.value)
 			if !found do return {}, false
-			if callers[target] != nil && callers[target].index == index do continue
-			link, failure := memory.new_clone(Caller {.index, next = callers[target]}, allocator)
-			if failure != .None do return {}, false
-			callers[target] = link
+			if seen[target] == owner + 1 do continue
+			seen[target] = owner + 1
+			if collections.array_append(&callers, Dependency_Edge { .target, .owner }) != .None do return {}, false
 		}
 	}
 
-	rows    := collections.array_make(Row, len(document.declarations), allocator)
-	scratch := memory.growing_arena_make(os.heap_allocator())
-	defer memory.growing_arena_destroy(&scratch)
-	temporary := memory.growing_arena_allocator(&scratch)
-	number    := 0
+	edges := callers.data[:callers.count]
+	sort.sort_slice(edges, dependency_edge_less)
+	rows   := collections.array_make(Row, len(document.declarations), allocator)
+	number := 0
 
 	for declaration, index in document.declarations {
-		memory.growing_arena_clear(&scratch)
 		view.headings[index] = rows.count
 		if index == selected do view.selected = rows.count
-		closed    := index < len(folded) && folded[index]
-		line      := lines[index]
-		tokens, _ := lexer.tokenize(line, temporary)
-		start: u32
-		if closed {
-			tokens.tokens, start = folded_source_tokens(line, declaration.name, tokens.tokens)
-			line = declaration.name
-		}
+		closed := index < len(folded) && folded[index]
 		path: string
+		origin := Dependency_Origin {slot = index, name = document.module_name}
 		if len(document.units) != 0 {
-			unit := document.units[structured.unit_index(document, index)]
-			path  = unit.path if document.mode == .Module else unit.module_name
+			unit_index := structured.unit_index(document, index)
+			unit       := document.units[unit_index]
+			path        = unit.path if document.mode == .Module else unit.module_name
+			if document.mode == .Project {
+				directory, _, nested := strings.cut_byte(unit.path, '/')
+				origin = { slot = index, identity = unit_index, name = unit.module_name, path = directory if nested else unit.path }
+			}
 		}
-		label := "+  Procedure" if closed else "-  Procedure"
+		origins[index] = origin
+		label         := "+  Procedure" if closed else "-  Procedure"
 		if declaration.constant do label = "+  Constant" if closed else "-  Constant"
 		if structured.declaration_kind(declaration) == .Record do label = "+  Record" if closed else "-  Record"
 		heading := Row {.path, kind = .Name, .label, initial = declaration.name, declaration = index, occurrence = declaration.id}
-		if !append_source_rows(&rows, line, start, tokens.tokens, heading, &number, temporary) do return {}, false
+		{
+			memory.growing_arena_scope(&scratch)
+			line      := lines[index]
+			tokens, _ := lexer.tokenize(line, temporary)
+			start: u32
+			if closed {
+				tokens.tokens, start = folded_source_tokens(line, declaration.name, tokens.tokens)
+				line = declaration.name
+			}
+			if !append_source_rows(&rows, line, start, tokens.tokens, heading, &number, temporary) do return {}, false
+		}
 
 		if closed do continue
 		// Postfix leaves retain source order, including repeated identical integers.
@@ -136,19 +146,23 @@ project :: proc(document: structured.Document, analysis: Analysis, folded: []boo
 			if !append_occurrence_row(&rows, row, occurrence, &view.selected) do return {}, false
 		}
 
-		for link := callers[index]; link != nil; link = link.next {
-			caller := document.declarations[link.index].name
+		first := sort.lower_bound(edges, Dependency_Edge {target = index}, dependency_edge_less)
+
+		for edge in edges[first:] {
+			if edge.target != index do break
+			caller := document.declarations[edge.owner].name
 			if len(document.units) != 0 {
-				unit  := document.units[structured.unit_index(document, link.index)]
+				unit  := document.units[structured.unit_index(document, edge.owner)]
 				caller = format.to_string("{}:{}", unit.path, caller, allocator = allocator) if document.mode == .Module else format.to_string("{}.{}", unit.module_name, caller, allocator = allocator)
 			}
-			row := Row {label = "Called by", text = caller, declaration = index, caller = link.index + 1}
+			row := Row {label = "Called by", text = caller, declaration = index, caller = edge.owner + 1}
 			if structured.declaration_kind(declaration) != .Procedure do row.label = "Used by"
 			if collections.array_append(&rows, row) != .None do return {}, false
 		}
 	}
 
-	view.rows = rows.data[:rows.count]
+	view.rows         = rows.data[:rows.count]
+	view.dependencies = index_dependencies(&view, origins, edges, temporary, allocator) or_return
 	return view, true
 }
 

@@ -600,6 +600,12 @@ The source surface uses a monospace face. Color runs belong to the immutable pro
 Use captured tokens for graph rows. Reuse the compiler's token categories. No checker or lexer runs in a frame.
 Keep paths separate from displayed code. The symbol navigator follows source order and uses a sorted prefix index for search.
 Build that index on the worker. Draw only visible symbols and code rows. Navigation never creates a revision.
+Semantic zoom connects source, declarations and modules. Keep one selected declaration as the anchor through all levels.
+Animate from the current position when input reverses direction. Keep motion and menus local to the editor.
+Build both directions of the dependency index on the worker from resolved references in the current projection.
+Group by module identity, not file or display name. Include isolated nodes. A folded declaration still contributes its edges.
+Bound each frame by the viewport. Never traverse the entire project to draw or hit-test the map.
+Marker size represents indexed symbol count. Show the scale and the exact count separately from incoming and outgoing links.
 Pair action icons with labels or keyboard hints. Keep the revision and the result of the check visible.
 Use the site's dark Formula logo in the toolbar and loading view. Render docs/logo.svg with the site's 92% inversion before packaging.
 Keep the lavender control accent independent of syntax highlighting and symbol icons.
