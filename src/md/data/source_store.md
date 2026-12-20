@@ -173,6 +173,11 @@ The following offsets are relative to one object. Keep container and pack header
 | `0x0008` | Change set |
 | `0x0009` | File syntax |
 | `0x000a` | File metadata |
+| `0x000b` | Module table |
+| `0x000c` | Import table |
+| `0x000d` | Captured resource table |
+| `0x000e` | Edit operations |
+| `0x000f` | File keys |
 
 Use fixed unsigned little-endian fields and explicit lengths. Preserve UTF-8 bytes without normalization. Keep arbitrary resource bytes distinct from strings.
 Define permanent wire numbers for node kinds, token kinds and field tags. Never serialize enum ordinals, pointers, compiler slots, allocator state or native padding.
@@ -267,7 +272,19 @@ Records use encounter order. For each file in origin order emit its declarations
 Emit the program metadata last. Require every reference to consume its exact record in order.
 Reject surplus records, missing records, aliases, wrong origins, incompatible schemas and trailing bytes.
 A source file with nonempty text has a unit. Synthetic and empty files store their text in their metadata.
-The program owns module, import, configuration, resource and operation metadata. Its file array contains only 32-byte file keys.
+After the files, emit exactly one configuration (6), module table (11), import table (12),
+captured resource table (13) and edit operations record (14), in that order. Empty tables still encode a zero count.
+The configuration owns the folder, build options, collections and defines. Keep module and import order because file spans index those tables.
+Captured resources retain loader paths and bytes. They differ from standalone relative-path resource objects (5).
+Operations contain splices, retired tokens and relocations. Validate relocations before comparing file occurrences.
+
+Next emit file keys (15) in consecutive groups of 64 files. Each payload concatenates 32-byte file keys in origin order.
+Only the final group can be short. A group costs at most 2,048 payload bytes for a one-file edit.
+The program (1) contains the five metadata keys in emission order, a little-endian u32 file count, then one key per group.
+Derive the exact group count from the bounded file count. Require exact payload sizes and physical order.
+Never infer the role from an arbitrary record or accept an unreferenced record. The previous monolithic program layout is obsolete.
+For a literal edit, only a declaration, its unit, syntax, file metadata, one group and the program change.
+Separating the five records also lets a change to a resource reuse the module and import tables.
 A file metadata record owns its path, flags, import span, module name, diagnostic text, prepared procedures and line index.
 It links the syntax and optional unit by key. Both metadata records use FMSO schema 1 with kinds 1 (program) and 10 (file).
 Keep explicit field widths and the byte limit of 256 MiB. Never load a missing object from the host.
@@ -326,7 +343,8 @@ If the parent names 32 packs or exceeds 1 GiB, put all selected objects into a f
 Retain the old packs for earlier revisions. A checkout verifies the pack addresses and the domain-separated snapshot digest.
 These digests differ even when the revision selects one complete pack.
 
-The reader starts with the final program record. It visits file keys in reverse order.
+The reader starts with the final program record. It checks the metadata and file key groups in physical order.
+It then visits file keys in reverse order.
 The file key must match the preceding record. Read the syntax record, optional unit and declarations in reverse order too.
 Sum actual gap and spelling lengths before allocating the source buffer. Copy them in source order.
 Compare the reconstructed declaration spans, public roots and token occurrences with the syntax after applying relocations.
@@ -535,6 +553,36 @@ Compare each release executable with the build from text. All produced SHA-256
 The portable input grew from 91,913,562 to 139,103,080 bytes. Median loader time grew from 193 to 714 ms.
 The loader holds the pack, native arrays and reconstructed file text. It verifies both the pack and its objects.
 History now stores the first pack directly. These measurements cover a complete root, not a multi-pack child.
+
+### Sharing program metadata
+
+Use the same 563-file tree at 1bb9525a as in the portable pack comparison.
+Change `MAX_UNITS` from 64 to 128 in `src/structured/document.fm`.
+Select integer ID `1443109011491` at byte 557. The other 64 at byte 1465 belongs to `MAX_DEPTH`.
+Record the original pack. Use its revision as the parent of the edited pack.
+Count all additional file bytes under `packs/`, `objects/` and `revisions/`. Exclude filesystem block rounding.
+
+The original graph grows from 139,103,080 to 139,104,760 bytes. The next revision falls from 364,269 to 17,123 bytes.
+The new pack occupies 16,883 bytes. The recipe adds 176 bytes and the revision adds 64.
+The six records contain 132 bytes for the declaration, 1,093 for the unit, 12,620 for syntax,
+190 for file metadata, 2,096 for one group and 500 for the program. Pack framing and the index add 252 bytes.
+Eight of nine groups stay shared. All 16,991 other declarations and all five metadata records stay shared.
+The resource table alone accounts for 276,765 shared bytes.
+
+Alternate three runs per reader on CPU 3 of workhorse with one thread. Use a fresh store each time.
+Measure release builds without the cache. Use GNU time for elapsed time and peak resident memory.
+Each pair added exactly 364,269 and 17,123 bytes. The timing ranges overlap.
+
+| Median | One program record | Split metadata | Before RSS (KiB) | After RSS (KiB) |
+|---|---:|---:|---:|---:|
+| Build original | 2.02 s | 2.02 s | 440,288 | 440,528 |
+| Record original | 1.18 s | 1.12 s | 243,544 | 243,432 |
+| Record edit | 2.71 s | 2.71 s | 477,636 | 477,632 |
+| Check out edit | 1.25 s | 1.21 s | 278,204 | 277,852 |
+
+Compare checkout with the edited pack byte for byte. Build from checkout with 16 threads and from independently edited text with one thread.
+Disable the cache and use release mode. Both outputs and the previous two readers produced SHA-256
+`d2e2838081c409f24facd0ece162cc7f29dba5662d19eb9fca2b5cdb536b6afe`.
 
 ## Divergence and qualification
 
