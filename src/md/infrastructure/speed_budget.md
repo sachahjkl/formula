@@ -29,6 +29,8 @@ Compare both compilers on identical inputs against their respective reference ou
 Check each compiler against its own source separately. Report the full median, last 24 median and count meeting the floor.
 The full median decides the gate. Report sustained drift separately. A noisy result needs another controlled comparison before claiming a gain.
 
+Use the opt-in `formulatool measure --self-build` gate for a single revision on the reference host. This gate checks the throughput floor independently of paired comparisons. It uses 120 warmups and 80 measured builds. Compare every output with a one-thread release build and the installed compiler. Keep the samples, line count, full median, last 24 median and count meeting the floor. A byte mismatch, missing measurement or median below the floor fails the command. Ordinary tests exclude this host-dependent measurement.
+
 On 2026-12-16, 231,860 lines took 229 ms at the median. Only 57 of 80 builds met the floor.
 The last 24 took 234.8 ms at the median. This is a historical result, not a budget for extra work.
 Keep the Modus code quality goal: at most 1.5 times LLVM's execution time on the comparison workloads.
