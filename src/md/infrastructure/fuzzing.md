@@ -2,6 +2,8 @@
 
 ## Purpose
 
+Use `--programs-only` to compare valid programs across the same builds without mutation. Stop after the first seed with a difference. Record this coverage separately because it does not qualify the mutation checks.
+
 The fuzzer finds the faults of the compiler that the tests miss: a program that two builds compute differently, a crash, an internal error, a build that never ends, and output bytes that depend on the schedule. The faults that hurt before it came from real code (the modules of modus), the real platform (the Windows job of CI) and reviews; the fuzzer of before ran one fixed shape of program and found none in 2,000 cases. Run it with `./build/formulatool fuzz [--count N] [--seed S] [--seconds N]`.
 
 The design follows Csmith and YARPGen, which find miscompiles in GCC and LLVM with random programs free of undefined behaviour, compared across compilers and levels. formula has one compiler, so the fuzzer compares the ways that this compiler builds one program.
