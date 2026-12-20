@@ -436,6 +436,7 @@ its type is known and the edit preserves the other expressions and comments.
 
 - **An error enum is an ordinary enum marked with `@(error)`.** Declare a named member with value zero for success. For example, use `None = 0`.
 - **Handle a returned error.** Check the result, propagate it with `or_return`, or discard it explicitly with `_`. Use `or_else` to supply a default.
+- **Evaluate the fallback only on failure.** Evaluate the left operand of `or_else` once. On failure, evaluate the right operand once. A nested fallback stops at the first success. Keep the old assignment target available to the fallback until the result is ready.
 - **Propagate a supported status.** `or_return` propagates a Boolean failure, an error enum, or a nullable union. An ordinary enum, integer or pointer cannot act as an `or_return` status.
 - **Exit only the selected scopes.** Inside a switch in a loop, `or_break` exits the switch. `or_continue` exits the case and loop body before the loop post. Both run ordinary cleanup for the scopes they leave. A later `or_return` runs error cleanup only for scopes still active.
 - **Explain possible errors.** The checker follows the last result of a procedure when it is an error enum. The inferred set does not change the declared result type.
