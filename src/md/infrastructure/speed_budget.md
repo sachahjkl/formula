@@ -122,6 +122,27 @@ One pair tied. All 280 outputs, 80 test binaries, four compiler objects, the pro
 In 12 separate pairs, median peak resident memory rose from 242,686 to 243,054 KiB.
 Keep growth on demand. The trial did not establish a throughput or memory gain.
 
+## Work outside the ordered merge at 2fc6eb36
+
+On workhorse, time the following calls separately with a monotonic clock.
+Build the unmodified `src/driver` in release mode without the cache, 20 times per thread count.
+All 40 outputs matched the uninstrumented release compiler. Times are medians in milliseconds.
+
+| Work | 2 threads | 16 threads |
+| --- | ---: | ---: |
+| Release worker SSA arenas after the join | 0.555 | 2.988 |
+| Prepare the procedure merge | 0.024 | 0.028 |
+| Check stack budgets | <0.001 | <0.001 |
+| Release remaining worker storage after the merge | 1.762 | 1.819 |
+| Write type descriptors | 1.970 | 2.049 |
+| Serialize other static data | 0.724 | 0.746 |
+| Write the ELF executable in memory | 0.358 | 0.372 |
+
+Subtract the descriptor interval from static initialization in each sample before taking the median.
+The ELF interval excludes disk I/O. These instrumented runs do not measure the throughput gate.
+The largest increase with thread count was the release of SSA arenas.
+The inline caches have a longer lifetime: a procedure retried on the main thread can still read them during the merge.
+
 ## Call-site hover at 91c30ffc
 
 Compare with `749b764b` on workhorse. The zero-C bootstrap, both Linux fixed points, documentation and all 43 test steps passed.
