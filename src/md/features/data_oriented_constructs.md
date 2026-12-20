@@ -64,6 +64,7 @@ for &dst, a, b in out, xs, ys {
 ```
 
 - **Semantics:** Iterates multiple slices (or fixed arrays) in lockstep over `0 ..< min(len(s0), len(s1), ...)`, optionally with `&` for mutable element references and a trailing index variable.
+- **Overlapping inputs:** An ordinary sequential zip loop reads each row when it reaches that index. A write can change a later input. Both named and implicit loops preserve this dependency. The optimizer needs proof of independence before processing rows together.
 - **Lowering:** Computes the shared trip count once before the loop, proving every element access in bounds without `#no_bounds_check` and exposing a single canonical induction variable to `vectorize.fm`.
 
 ### 6. `@(cold)` procedures and `#unlikely` / `#likely` branch hints
