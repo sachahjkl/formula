@@ -221,6 +221,14 @@ This measures the entire command, including output formatting. Other jobs shared
 - The two-module example produced byte-identical initial and renamed snapshots. A stale base left no output.
   `tests/structured_snapshot.fm` also truncates a token and a node record and recomputes each external pin to exercise the reader.
 
+### Empty relocation table
+
+The compiler graph at `39d1cf67` has no moved occurrences. Resolve its IDs directly when the table is empty.
+The profile of `e3644daa` still contained binary searches in that case.
+With the same corpus and protocol, seven alternating pairs gave medians of 10,230,704,415 and 10,169,349,924 instructions.
+The direct return saved 0.60% of the entire command. Both JSON outputs matched the baseline byte for byte.
+Keep the nonempty case separate: the inverse index must still reject private destinations.
+
 ### Remaining work and release criteria
 
 Each step must leave a usable compiler. Record the baseline, affected tests and remaining gaps when handing off.
