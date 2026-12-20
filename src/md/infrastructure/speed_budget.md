@@ -105,6 +105,23 @@ With a 1,000,000-byte worker code budget and list walks, the 12 compiler objects
 These checks covered Linux and Windows, debug and release, with source lines.
 The Trame template objects for both systems and the EFI example also matched.
 
+### Reserve read-only data tables before the merge
+
+Over 20 instrumented builds, allocating and rebuilding both tables took a median of 0.284 ms in total.
+The trial counted worker requests and reserved space before replay. It excluded requests from retried procedures.
+The estimate counted all check locations and half the strings, with a 1 MiB limit per reservation.
+
+On the same sources and settings as the first-touch trial, 80 alternating pairs followed 120 warmups.
+
+| Allocation | Median | Last 24 median | Within limit | Faster in pair |
+| --- | ---: | ---: | ---: | ---: |
+| Grow on demand | 257.45 ms | 257.40 ms | 25/80 | 40/80 |
+| Reserve before replay | 257.25 ms | 257.20 ms | 25/80 | 39/80 |
+
+One pair tied. All 280 outputs, 80 test binaries, four compiler objects, the project tool and the EFI example matched their references.
+In 12 separate pairs, median peak resident memory rose from 242,686 to 243,054 KiB.
+Keep growth on demand. The trial did not establish a throughput or memory gain.
+
 ## Call-site hover at 91c30ffc
 
 Compare with `749b764b` on workhorse. The zero-C bootstrap, both Linux fixed points, documentation and all 43 test steps passed.
