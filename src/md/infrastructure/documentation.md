@@ -12,7 +12,11 @@ The documentation system turns compiler facts and plain `//` comments into a sta
 
 ## Doc comments
 
-The standard library audit uses the public JSON and the same example list that the verifier runs. Count top-level declarations, blank comments and runnable Formula blocks per import path. Exclude compiler modules and built-ins. Write the report after the examples pass. The counts identify review work. They do not measure the accuracy of a comment or the behavior an example covers.
+The standard library audit uses the public JSON and the same example list that the verifier runs. Count top-level declarations, blank comments and runnable Formula blocks per import path. Exclude compiler modules and built-ins. Write `build/test/docs/stdlib.tsv` before enforcing coverage limits so it is available when the check fails. The counts do not measure the accuracy of a comment or the behavior an example covers.
+
+Check each module separately so an improvement in one module cannot hide a regression in another. The default allows zero blank comments and requires at least one runnable example. Keep existing debt and example floors above one in the compact table in `tools/formulatool/src/commands/docs_coverage.fm`. Lower the blank limit when comments are added, and raise a zero example floor when the first example is added. Remove the row when both limits match the defaults.
+
+Reject duplicate rows and stale limits. A row for a module skipped by discovery because Modus is unavailable is still valid. Check that row when Modus is available. The Windows docs check runs the guide only and does not enforce these limits.
 
 - **Declaration comments.** A doc comment is a contiguous run of `//` lines directly above a top-level declaration, a `struct` field, an `enum` member, or a `union` variant.
 - **Separation by blank line.** An empty line breaks the run, so copyright headers or section banners separated by a blank line do not attach to the declaration below.
