@@ -25,6 +25,21 @@ Use the Windows LPCWSTR type for optional shared resource names in DXGI and Dire
 A pointer to a signed integer has the same width but rejects the UTF-16 strings that
 the Windows bindings supply. Check the call signature as well as the method offset.
 
+Check both forms of a Direct3D identifier against the SDK. A correct binary GUID can
+hide a truncated string because COM calls only use the binary representation.
+Each interface uses the same pair of names. The UUID suffix denotes a pointer for
+QueryInterface. The UUID_STRING suffix denotes the text used in diagnostics.
+
+Use the DirectX headers that define the byte-offset views to check the entire enclosing
+union. Both offset and size are 64-bit byte counts. A narrow size also moves the stride,
+counter and flags, even for small views. Root descriptors use SDK masks starting at bit
+one, independently of the adjacent descriptor range flags.
+
+Use the pinned DirectX-Headers revision for version-dependent enumeration limits.
+Old end markers can become real subobject or diagnostic identifiers. Do not infer
+runtime feature support from a numeric limit. Query wave matrix support through
+OPTIONS9 because the SDK assigns no feature query to slot 38.
+
 One Bento source produces the Vulkan SPIR-V and Direct3D 12 DXIL entry points offline.
 Submit a single ordered draw with six vertices per quad, no vertex buffer, one packed
 storage buffer and premultiplied source-over blending. Keep resources until completion.
