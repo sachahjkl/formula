@@ -171,6 +171,7 @@ The following offsets are relative to one object. Keep container and pack header
 | `0x0006` | Configuration |
 | `0x0007` | Revision |
 | `0x0008` | Change set |
+| `0x0009` | File syntax |
 
 Use fixed unsigned little-endian fields and explicit lengths. Preserve UTF-8 bytes without normalization. Keep arbitrary resource bytes distinct from strings.
 Define permanent wire numbers for node kinds, token kinds and field tags. Never serialize enum ordinals, pointers, compiler slots, allocator state or native padding.
@@ -297,14 +298,20 @@ Store the opaque ranges separately by digest. Never save a second full graph alo
 Reassemble each source from the ordered gaps and declaration objects. Reinsert it between the original graph ranges.
 Verify the exact snapshot digest before handing the result to the existing pinned graph reader.
 Replay consumes the captured syntax tables directly. No text parsing or host lookup occurs.
-The compiler ranges still own descendant nodes, token kinds and compiler-specific tables.
-This intermediate store does not yet make those tables independent of compiler layout.
+Compiler ranges retain paths, module metadata, prepared procedures, line indexes and resource bytes.
+Capture records the exact span from the root through both identity tables. No range includes these bytes.
+Replay builds nodes from canonical records and emits the transport fields for the existing snapshot verifier.
+Retain the constructed AST in the request arena. Bind it to the precise byte span written by the adapter.
+The loader checks the snapshot pin or revision first. It checks file order, source length and span identity before adopting each AST.
+Skip the transport tables on this path. Only standalone FMS inputs need the original table decoder.
 Keep compact snapshots separate until all syntax has a canonical representation.
 
-The recipe at `objects/<revision>.recipe` starts with bytes `46 4d 52 02`, then two little-endian u32 values:
-the reconstructed byte length and the number N of nonempty source inputs. Exactly 2N + 1 entries follow.
+The recipe at `objects/<revision>.recipe` starts with bytes `46 4d 52 03`, then two little-endian u32 values:
+the reconstructed byte length and the number N of units plus syntax records. Exactly 2N + 1 entries follow.
 Each holds a nonzero reconstructed length (u32) and 32 address bytes. Even entries starting at zero name raw BLAKE3 ranges.
-Odd entries name schema 1 units. A unit names its declarations in source order. All address filenames use lowercase hexadecimal.
+Odd entries name schema 1 units or syntax records. Bit 31 of the length selects syntax. Clear that bit before measuring bytes.
+Each file contributes an optional unit then one syntax record. Its origin must match file order.
+A unit names its declarations in source order. All address filenames use lowercase hexadecimal.
 End with a u32 count from 1 through 32 and that many distinct 32-byte pack addresses. Reject trailing bytes.
 Each file at `packs/<address>` contains at most 1 GiB. Read at most 2 GiB of pack data per recipe.
 If the parent names 32 packs or exceeds 1 GiB, put all selected objects into a fresh pack.
@@ -312,6 +319,45 @@ Retain the old packs for earlier revisions. A checkout verifies and opens each l
 Limit the output to 256 MiB and the cumulative unit and declaration reads to 1 GiB.
 The revision authenticates the reconstructed snapshot. Only the syntax tables in that snapshot authorize compiler decisions.
 The auxiliary paths and identity arrays in the recipe's objects cannot authorize a binding or an export.
+
+### Descendant syntax records
+
+Kind 9 owns the syntax of one file, including synthetic files. Never store the old token and node arrays alongside it.
+Keep one object per file for this measurement. A sibling edit can change the file object while leaving declaration spellings shared.
+The first eight little-endian u32 values are origin (one-based), source byte length, root, analysis list, error token,
+options, token count and node count. Options bits 0..5 denote imports, typeid or run, context read, parse error,
+explicit node IDs and explicit token IDs. Other bits are zero. Counts include token zero and the reserved node zero.
+Each token stores local ID u32, category u16, start and length as u32 byte counts.
+Each node stores local ID u32, category u16, flags u64, then nine u32 values: token, four operands,
+next sibling, start, end and attribute metadata. A node reference names a local node ID. Zero means absent.
+The main token names a local token ID, including zero. Resolve moved identities through the graph relocation map.
+Operand roles follow the frozen schema 1 child mask. Other operands retain category-specific numeric values,
+including lexical positions and optional token ordinals. Attribute spans hold token ordinals.
+For a foreign block only the first operand names a node. The second names a library token.
+In the Windows bindings this token can exceed the node count. A sparse node map must leave it untouched.
+Preserve encounter order independently of sparse IDs. Rebuild dense indexes on replay. Keep the sentinel at position zero.
+With implicit IDs use encounter numbers. Preserve explicit identity maps even when they happen to be dense.
+Pin the flag meanings to the Formula syntax flags at 47defd28. Changing flag meanings requires explicit translation.
+Use named category translations in both directions. Assign the initial node vocabulary 0x100..0x16b and tokens 0x200..0x268.
+The permanent named tables live in `library/lang/source/categories.fm`. Never derive the wire code from a native enum ordinal.
+The earlier isolated spelling example uses its own two labels.
+The transport codes of FMS v5 equal the schema category minus its base (0x100 or 0x200).
+Apply the mapping at both transport boundaries. Swapping two native enum values must preserve the snapshot digest.
+
+Independent record fixture for source byte `7`: origin 1, root File 1 with child Expr_Int 2, Integer token zero and EOF 1.
+This exercises representation only, without imposing top-level grammar on the codec.
+
+```text
+464d534f01000900d2000000000000004a3026e2f4b6eb3d781b3d99c0416686
+f448097b264101c2757f2724e2d0110001000000010000000100000000000000
+0000000000000000020000000300000000000000030200000000010000000100
+0000000201000000000000000000000000010000000000000000000000000000
+0000000000000000000000000000000000000000000000000000000000000100
+0000010100000000000000000000000002000000000000000000000000000000
+0000000000000000000000000000000002000000440100000000000000000000
+0000000000000000000000000000000000000000000000000000010000000000
+0000
+```
 
 ### Indexed publication
 
@@ -325,6 +371,11 @@ Each record has a key, a u32 payload size and nonempty bytes. A trailing sorted 
 Use little-endian fields. Reject duplicate keys, missing or repeated offsets, interior offsets, empty packs, truncation and trailing bytes.
 Verify the external BLAKE3 of the entire pack before using its index. Keys need not equal raw payload hashes.
 An index lookup borrows the bytes. A reader can rebuild the index by walking the records.
+
+Write records directly into a bounded caller buffer as each file leaves the scratch arena.
+Keep only offsets and keys for the sorted index. Finish the index and count before hashing or publishing.
+A failed append must leave the previous records intact. A failed finish never publishes a partial pack.
+Batch encoding and incremental writing must produce identical bytes in the same encounter order.
 
 The graph adapter assigns pack ownership to revisions. A recipe names the packs that supply its objects.
 Use revision addresses for recipe filenames because the same snapshot can have different parents.
@@ -430,6 +481,30 @@ Measure elapsed time and maximum RSS with GNU time. The table gives medians. Com
 
 The smaller edit saves storage. Reading full packs, verifying their indexes and rebuilding the snapshot still cost time and memory.
 The 33-revision test changes one distinct declaration per step. It checks the transition from 32 referenced packs to one.
+
+### Descendant replay qualification
+
+Use the same 034807a5 literal edit and the same CPU binding as above. The version 3 recipe adds 92,881 bytes.
+The new pack holds one declaration (132 bytes), one unit (1,093), one syntax record (12,620) and one 60-byte range.
+Of 548 file syntax records, 547 remain shared. Of 16,779 declaration spellings, 16,778 remain shared.
+The initial store grows from 124,617,396 to 137,758,188 bytes. The extra bytes include explicit IDs in every syntax record.
+
+| Median of three release runs | Version 2 | Version 3 | Version 2 RSS (KiB) | Version 3 RSS (KiB) |
+|---|---:|---:|---:|---:|
+| Record parent | 0.94 s | 1.07 s | 349,932 | 327,020 |
+| Record child | 1.39 s | 1.68 s | 474,108 | 492,932 |
+| Check out child | 0.86 s | 1.03 s | 216,428 | 321,032 |
+
+Before incremental pack writing, version 3 needed 461,900 KiB to record the parent.
+Checkout still holds the verified pack, reconstructed transport bytes and native nodes together.
+Measure this cost again when the portable container can use the records directly.
+
+To check category independence, capture the portable 47defd28 compiler in a version 3 store.
+In an isolated compiler checkout, exchange Expr_Int with Expr_Float and Integer with Float in the two native enums.
+Rebuild the reader. Check out the existing revision with its original pin. Compare the graph bytes and build with the cache disabled.
+The compiler reproduced SHA-256 `6a3e35a9214b2f41fcbc7b84426b494b08853ef693f9b56513943d4064f0a017`.
+That pack held 558 syntax records with 1,951,690 tokens and 1,328,207 node records including sentinels.
+The remaining 676 unique binary ranges occupied 375,145 bytes.
 
 ## Divergence and qualification
 

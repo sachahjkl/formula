@@ -8,17 +8,20 @@
 #import "std:lang/source/codec"
 #import "std:memory"
 #import "std:os"
+#import "std:storage/pack"
 
-// A recipe alternates compiler ranges and canonical units. It ends with a compiler range.
+// A recipe alternates compiler ranges and canonical objects. It ends with a compiler range.
 // Every part has its reconstructed byte length followed by its content address.
 @(private)
-RECIPE_MAGIC :: "FMR\x02"
+RECIPE_MAGIC :: "FMR\x03"
+@(private)
+SYNTAX_PART :: 1 << 31
 @(private)
 PART_BYTES :: 4 + blake3.DIGEST_SIZE
 @(private)
 RECIPE_HEADER :: len(RECIPE_MAGIC) + 8
 @(private)
-MAX_RECIPE_BYTES :: RECIPE_HEADER + (2 * checker.CAP_FILES + 1) * PART_BYTES + PACK_LIST_BYTES
+MAX_RECIPE_BYTES :: RECIPE_HEADER + (4 * checker.CAP_FILES + 1) * PART_BYTES + PACK_LIST_BYTES
 
 @(private)
 write_part :: proc(writer: ^bytes.Byte_Writer, length: int, address: blake3.Digest) -> bool {
@@ -29,7 +32,7 @@ write_part :: proc(writer: ^bytes.Byte_Writer, length: int, address: blake3.Dige
 store_range :: proc(batch: ^Graph_Batch, data: []u8, writer: ^bytes.Byte_Writer) -> bool {
 	if len(data) == 0 do return false
 	address := blake3.hash_bytes(data)
-	return stage_object(batch, address, data, borrow = true) &&
+	return stage_object(batch, address, data) &&
 	write_part(writer, len(data), address)
 }
 
@@ -68,14 +71,21 @@ store_unit :: proc(batch: ^Graph_Batch, file: checker.Frozen_Unit, writer: ^byte
 // The caller supplies the graph decoded from these authenticated bytes.
 store_graph :: proc(folder: string, data: []u8, graph: ^checker.Frozen_Syntax, parent: blake3.Digest, allocator: Allocator) -> (revision: structured.Revision, ok: bool) {
 	if folder == "" || allocator.procedure == nil || graph == nil || len(data) == 0 || len(data) > checker.MAX_FROZEN_BYTES do return
-	count := checker.frozen_unit_count(graph)
-	if count <= 0 || count > checker.CAP_FILES do return
+	files := checker.frozen_table_count(graph)
+	if files <= 0 || files > checker.CAP_FILES do return
+	count   := checker.frozen_unit_count(graph) + files
 	scratch := os.arena_reserve(1 << 30) or_return
 	defer os.arena_release(scratch)
 	staging := memory.growing_arena_make(os.page_allocator())
 	defer memory.growing_arena_destroy(&staging)
 	batch: Graph_Batch
 	if !begin_batch(&batch, folder, parent, memory.growing_arena_allocator(&staging), &scratch) do return
+	// Reserve address space once. Only pages for new objects need backing memory.
+	output := os.arena_reserve(pack.MAXIMUM_SIZE) or_return
+	defer os.arena_release(output)
+	buffer       := memory.arena_allocate_bytes_uninitialized(&output, pack.MAXIMUM_SIZE) or_return
+	batch.pending = pack.builder_make(buffer, batch.keys.allocator)
+	defer pack.destroy_builder(&batch.pending)
 	storage := memory.arena_allocate_bytes_uninitialized(&scratch, RECIPE_HEADER + (2 * count + 1) * PART_BYTES + PACK_LIST_BYTES) or_return
 	writer  := bytes.writer_make(storage)
 	if !bytes.write_bytes(&writer, transmute([]u8) RECIPE_MAGIC) || !bytes.write_u32_le(&writer, u32(len(data))) ||
@@ -83,15 +93,25 @@ store_graph :: proc(folder: string, data: []u8, graph: ^checker.Frozen_Syntax, p
 	work   := memory.arena_allocator(&scratch)
 	cursor := 0
 
-	file_cursor := 0
-
-	for _ in 0..<count {
+	for index in 0..<files {
 		memory.arena_scope(&scratch)
-		file  := checker.frozen_next_unit(graph, &file_cursor, work) or_return
-		start := capture_offset(data, file.text) or_return
-		if start <= cursor || !store_range(&batch, data[cursor:start], &writer) ||
-		!store_unit(&batch, file, &writer, &scratch) do return
-		cursor = start + len(file.text)
+		span, has_unit := checker.frozen_table(graph, index) or_return
+		if has_unit {
+			memory.arena_scope(&scratch)
+			file_cursor := index
+			file        := checker.frozen_next_unit(graph, &file_cursor, work) or_return
+			offset      := capture_offset(data, file.text) or_return
+			if file_cursor != index + 1 || offset <= cursor || !store_range(&batch, data[cursor:offset], &writer) ||
+			!store_unit(&batch, file, &writer, &scratch) do return
+			cursor = offset + len(file.text)
+		}
+		start := capture_offset(data, string(span)) or_return
+		if start <= cursor || !store_range(&batch, data[cursor:start], &writer) do return
+		syntax := checker.capture_syntax(graph, u32(index + 1), work) or_return
+		encoded, address, failure := codec.encode_syntax(syntax, work)
+		if failure != .None || !stage_object(&batch, address, encoded) ||
+		!write_part(&writer, len(span) | SYNTAX_PART, address) do return
+		cursor = start + len(span)
 	}
 
 	if !store_range(&batch, data[cursor:], &writer) || !publish_packs(&batch, folder, &writer) do return
@@ -99,13 +119,13 @@ store_graph :: proc(folder: string, data: []u8, graph: ^checker.Frozen_Syntax, p
 }
 
 @(private)
-restore_unit :: proc(batch: ^Graph_Batch, address: blake3.Digest, destination: []u8, budget: ^int, scratch: ^memory.Arena) -> bool {
+restore_unit :: proc(batch: ^Graph_Batch, address: blake3.Digest, origin: u32, destination: []u8, budget: ^int, scratch: ^memory.Arena) -> bool {
 	allocator := memory.arena_allocator(scratch)
 	data      := packed_object(batch, address)
 	if len(data) > budget^ do return false
 	budget^       -= len(data)
 	unit, failure := codec.decode_unit(data, address, allocator)
-	if failure != .None do return false
+	if failure != .None || unit.origin != origin do return false
 	writer := bytes.writer_make(destination)
 
 	for reference in unit.declarations {
@@ -122,7 +142,7 @@ restore_unit :: proc(batch: ^Graph_Batch, address: blake3.Digest, destination: [
 }
 
 // Only the fully reconstructed, authenticated graph can reach the compiler.
-read_graph :: proc(folder: string, address: blake3.Digest, limit: int, allocator: Allocator) -> (revision: structured.Revision, data: []u8, ok: bool) {
+read_graph :: proc(folder: string, address: blake3.Digest, limit: int, allocator: Allocator, replay: ^checker.Syntax_Replay) -> (revision: structured.Revision, data: []u8, ok: bool) {
 	if limit <= 0 do return
 	staging := memory.growing_arena_make(os.page_allocator())
 	defer memory.growing_arena_destroy(&staging)
@@ -130,41 +150,61 @@ read_graph :: proc(folder: string, address: blake3.Digest, limit: int, allocator
 	stored, recipe := read_root(folder, address, .Recipe, MAX_RECIPE_BYTES, work) or_return
 	batch: Graph_Batch
 	if !open_packs(&batch, folder, recipe, work) do return
-	data = restore_graph(&batch, recipe, stored.snapshot, limit, allocator) or_return
+	data = restore_graph(&batch, recipe, stored.snapshot, limit, allocator, replay) or_return
 	return stored, data, true
 }
 
 @(private)
-restore_graph :: proc(batch: ^Graph_Batch, recipe: []u8, snapshot: blake3.Digest, limit: int, allocator: Allocator) -> (data: []u8, ok: bool) {
+restore_graph :: proc(batch: ^Graph_Batch, recipe: []u8, snapshot: blake3.Digest, limit: int, allocator: Allocator, replay: ^checker.Syntax_Replay) -> (data: []u8, ok: bool) {
 	scratch := os.arena_reserve(1 << 30) or_return
 	defer os.arena_release(scratch)
 	reader := bytes.reader_make(recipe[len(RECIPE_MAGIC):])
 	length := int(bytes.read_u32_le(&reader) or_return)
 	count  := int(bytes.read_u32_le(&reader) or_return)
 	if length <= 0 || length > min(limit, checker.MAX_FROZEN_BYTES) do return
+	retained        := checker.replay_begin(count, allocator) or_return
 	output, failure := memory.allocate_bytes_non_zeroed(length, 1, allocator)
 	if failure != .None do return
 	defer if !ok do memory.free_slice(output, allocator)
 	cursor := 0
 	// Token occurrences and declaration envelopes also consume space in the source store.
-	budget := 4 * checker.MAX_FROZEN_BYTES
+	budget      := 4 * checker.MAX_FROZEN_BYTES
+	origin      := u32(1)
+	unit_length := 0
+	work        := memory.arena_allocator(&scratch)
 
 	for index in 0..<2 * count + 1 {
 		memory.arena_scope(&scratch)
-		size := int(bytes.read_u32_le(&reader) or_return)
+		tag  := int(bytes.read_u32_le(&reader) or_return)
+		size := tag &~ SYNTAX_PART
 		if size <= 0 || size > length - cursor do return
 		raw := bytes.read_bytes(&reader, blake3.DIGEST_SIZE) or_return
 		digest: blake3.Digest
 		_ = memory.bytes_copy(digest, raw)
 		destination := output[cursor:cursor + size]
 		if index % 2 == 0 {
+			if tag != size do return
 			part := packed_object(batch, digest)
 			if len(part) != size || blake3.hash_bytes(part) != digest do return
 			_ = memory.bytes_copy(destination, part)
-		} else if !restore_unit(batch, digest, destination, &budget, &scratch) do return
+		} else if tag != size {
+			encoded := packed_object(batch, digest)
+			if len(encoded) > budget || origin > checker.CAP_FILES do return
+			budget -= len(encoded)
+			syntax, decode_error := codec.decode_syntax(encoded, digest, work)
+			if decode_error != .None || syntax.origin != origin ||
+			(unit_length != 0 && int(syntax.source_length) != unit_length) do return
+			if !checker.replay_file(&retained, syntax, destination, allocator) do return
+			origin     += 1
+			unit_length = 0
+		} else {
+			if unit_length != 0 || !restore_unit(batch, digest, origin, destination, &budget, &scratch) do return
+			unit_length = size
+		}
 		cursor += size
 	}
 
-	if cursor != length || structured.snapshot_digest(output) != snapshot do return
+	if unit_length != 0 || origin == 1 || cursor != length || structured.snapshot_digest(output) != snapshot do return
+	replay^ = retained
 	return output, true
 }

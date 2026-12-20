@@ -3,6 +3,7 @@
 // Encodes and verifies immutable packs of opaque records with caller-supplied keys.
 
 #import "std:bytes"
+#import "std:collections"
 #import "std:hash/blake3"
 #import "std:memory"
 #import "std:sort"
@@ -16,6 +17,14 @@ Entry :: struct {
 // An owned table of entries in lexicographic key order. The payloads borrow the pack.
 View :: struct {
 	entries: []Entry,
+}
+
+// Writes a pack into caller-owned storage. Destroy the builder to release its index.
+Builder :: struct {
+	storage:  []u8,
+	index:    collections.Array(Index_Entry),
+	offset:   int,
+	finished: bool,
 }
 
 @(private)
@@ -32,7 +41,7 @@ RECORD_HEADER_SIZE :: KEY_SIZE + size_of(u32)
 INDEX_ENTRY_SIZE :: size_of(u32)
 @(private)
 MINIMUM_ENTRY_SIZE :: RECORD_HEADER_SIZE + 1 + INDEX_ENTRY_SIZE
-@(private)
+// Maximum encoded byte length, including the header and index.
 MAXIMUM_SIZE :: 1024 * 1024 * 1024
 
 @(private)
@@ -56,6 +65,66 @@ entry_less :: proc "contextless" (left, right: Entry) -> bool {
 	return compare_entries(left, right) < 0
 }
 
+// Uses up to MAXIMUM_SIZE bytes of storage without reading or clearing it. The allocator backs the index.
+builder_make :: proc(storage: []u8, allocator: Allocator) -> Builder {
+	bounded := storage[:MAXIMUM_SIZE] if len(storage) > MAXIMUM_SIZE else storage
+	return {storage = bounded, index = {allocator = allocator}, offset = HEADER_SIZE}
+}
+
+// Copies a nonempty payload and returns its slice in storage. Failure leaves storage and the builder unchanged.
+append :: proc(builder: ^Builder, key: blake3.Digest, data: []u8) -> (stored: []u8, ok: bool) {
+	if builder == nil || builder.finished || builder.index.allocator.procedure == nil do return nil, false
+	offset     := builder.offset
+	index_size := (builder.index.count + 1) * INDEX_ENTRY_SIZE
+	if len(data) == 0 || len(data) > len(builder.storage) - offset - RECORD_HEADER_SIZE - index_size do return nil, false
+	if collections.array_append(&builder.index, Index_Entry { key = key, offset = u32(offset) }) != .None do return nil, false
+
+	payload_start := offset + RECORD_HEADER_SIZE
+	payload_end   := payload_start + len(data)
+	payload       := builder.storage[payload_start:payload_end]
+	// Copy the payload first in case its source overlaps the record header.
+	_       = memory.bytes_copy(payload, data)
+	writer := bytes.writer_make(builder.storage[offset:payload_start])
+	_       = bytes.write_bytes(&writer, key[:])
+	_       = bytes.write_u32_le(&writer, u32(len(data)))
+	builder.offset = payload_end
+	return payload, true
+}
+
+// Writes the header and sorted index and seals the pack. Rejects empty packs and duplicate keys before writing either.
+// The returned bytes borrow storage and remain valid after destroying the builder.
+finish :: proc(builder: ^Builder) -> (data: []u8, ok: bool) {
+	if builder == nil || builder.index.count == 0 do return nil, false
+	index := collections.array_to_slice(&builder.index)
+	end   := builder.offset + len(index) * INDEX_ENTRY_SIZE
+	if builder.finished do return builder.storage[:end], true
+
+	sort.sort_slice(index, index_entry_less)
+
+	for position in 1..<len(index) {
+		if index[position - 1].key == index[position].key do return nil, false
+	}
+
+	header := bytes.writer_make(builder.storage[:HEADER_SIZE])
+	_       = bytes.write_bytes(&header, transmute([]u8) MAGIC)
+	_       = bytes.write_u32_le(&header, VERSION)
+	_       = bytes.write_u32_le(&header, u32(len(index)))
+
+	writer := bytes.writer_make(builder.storage[builder.offset:end])
+
+	for item in index do _ = bytes.write_u32_le(&writer, item.offset)
+
+	builder.finished = true
+	return builder.storage[:end], true
+}
+
+// Frees the index and clears the builder. The caller still owns storage.
+destroy_builder :: proc(builder: ^Builder) {
+	if builder == nil do return
+	collections.array_destroy(&builder.index)
+	builder^ = {}
+}
+
 // Writes records in the supplied order and the index in lexicographic key order.
 // The caller owns the returned bytes. Failure returns nil.
 encode :: proc(entries: []Entry, allocator: Allocator) -> (data: []u8, ok: bool) {
@@ -72,38 +141,23 @@ encode :: proc(entries: []Entry, allocator: Allocator) -> (data: []u8, ok: bool)
 	if result_error != .None do return nil, false
 	complete := false
 	defer if !complete do memory.free_slice(result, allocator)
+	builder := builder_make(result, allocator)
+	defer destroy_builder(&builder)
+
+	// Reserve the exact index size since the batch count is known.
 	index, index_error := memory.make_slice_non_zeroed(Index_Entry, count, allocator)
 	if index_error != .None do return nil, false
-	defer memory.free_slice(index, allocator)
-
-	offset := HEADER_SIZE
-
-	for entry, position in entries {
-		index[position] = {key = entry.key, offset = u32(offset)}
-		offset         += RECORD_HEADER_SIZE + len(entry.data)
-	}
-
-	sort.sort_slice(index, index_entry_less)
-
-	for position in 1..<count {
-		if index[position - 1].key == index[position].key do return nil, false
-	}
-
-	writer := bytes.writer_make(result)
-	_       = bytes.write_bytes(&writer, transmute([]u8) MAGIC)
-	_       = bytes.write_u32_le(&writer, VERSION)
-	_       = bytes.write_u32_le(&writer, u32(count))
+	builder.index.data     = raw_data(index)
+	builder.index.capacity = count
 
 	for entry in entries {
-		_ = bytes.write_bytes(&writer, entry.key[:])
-		_ = bytes.write_u32_le(&writer, u32(len(entry.data)))
-		_ = bytes.write_bytes(&writer, entry.data)
+		_, appended := append(&builder, entry.key, entry.data)
+		if !appended do return nil, false
 	}
 
-	for item in index do _ = bytes.write_u32_le(&writer, item.offset)
-
-	complete = true
-	return result, true
+	encoded, finished := finish(&builder)
+	complete = finished
+	return encoded, finished
 }
 
 // Verifies the complete pack against an external digest and checks the record index.

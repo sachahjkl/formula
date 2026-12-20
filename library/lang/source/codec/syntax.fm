@@ -1,0 +1,277 @@
+#module codec
+
+#import "base:intrinsics"
+#import "std:bytes"
+#import "std:hash/blake3"
+#import "std:lang/source"
+#import "std:memory"
+#import "std:sort"
+
+@(private = "file")
+SYNTAX_KIND :: u16(9)
+@(private = "file")
+SYNTAX_FIELDS_SIZE :: 8 * size_of(u32)
+@(private = "file")
+SYNTAX_TOKEN_SIZE :: 3 * size_of(u32) + size_of(u16)
+@(private = "file")
+SYNTAX_NODE_SIZE :: 10 * size_of(u32) + size_of(u16) + size_of(u64)
+@(private = "file")
+SYNTAX_OPTIONS_MASK :: u32(0x3f)
+
+// Encodes the syntax of one file in encounter order. The caller owns the bytes in allocator.
+encode_syntax :: proc(value: source.Syntax, allocator: Allocator) -> (encoded: []u8, digest: blake3.Digest, error: Error) {
+	if !syntax_counts_valid(u64(len(value.tokens)), u64(len(value.nodes))) do return nil, {}, .Invalid_Size
+	if allocator.procedure == nil do return nil, {}, .Allocation_Failed
+	if validation_error := validate_syntax(value, allocator); validation_error != .None do return nil, {}, validation_error
+
+	payload_length := SYNTAX_FIELDS_SIZE + len(value.tokens) * SYNTAX_TOKEN_SIZE + len(value.nodes) * SYNTAX_NODE_SIZE
+	result, allocation_error := allocate_object(SYNTAX_KIND, payload_length, allocator)
+	if allocation_error != .None do return nil, {}, allocation_error
+	writer := bytes.writer_make(result[HEADER_SIZE:])
+	_       = bytes.write_u32_le(&writer, value.origin)
+	_       = bytes.write_u32_le(&writer, value.source_length)
+	_       = bytes.write_u32_le(&writer, value.root)
+	_       = bytes.write_u32_le(&writer, value.analysis)
+	_       = bytes.write_u32_le(&writer, value.error_token)
+	_       = bytes.write_u32_le(&writer, value.options)
+	_       = bytes.write_u32_le(&writer, u32(len(value.tokens)))
+	_       = bytes.write_u32_le(&writer, u32(len(value.nodes)))
+
+	for token in value.tokens {
+		_ = bytes.write_u32_le(&writer, token.identity)
+		_ = bytes.write_u16_le(&writer, u16(token.category))
+		_ = bytes.write_u32_le(&writer, token.start)
+		_ = bytes.write_u32_le(&writer, token.length)
+	}
+
+	for node in value.nodes {
+		_ = bytes.write_u32_le(&writer, node.identity)
+		_ = bytes.write_u16_le(&writer, u16(node.category))
+		_ = bytes.write_u64_le(&writer, node.flags)
+		_ = bytes.write_u32_le(&writer, node.token)
+
+		for operand in node.operands do _ = bytes.write_u32_le(&writer, operand)
+
+		_ = bytes.write_u32_le(&writer, node.next)
+		_ = bytes.write_u32_le(&writer, node.start)
+		_ = bytes.write_u32_le(&writer, node.end)
+		_ = bytes.write_u32_le(&writer, node.attributes)
+	}
+
+	return result, seal_object(result), .None
+}
+
+// Verifies the external digest and copies the syntax into allocator.
+// Destroy a successful result with destroy_syntax. An error returns a zero value.
+decode_syntax :: proc(encoded: []u8, expected_digest: blake3.Digest, allocator: Allocator) -> (value: source.Syntax, error: Error) {
+	payload, envelope_error := object_payload(encoded, expected_digest, SYNTAX_KIND, SYNTAX_FIELDS_SIZE)
+	if envelope_error != .None do return {}, envelope_error
+	reader := bytes.reader_make(payload)
+	result: source.Syntax
+	result.origin, _        = bytes.read_u32_le(&reader)
+	result.source_length, _ = bytes.read_u32_le(&reader)
+	result.root, _        = bytes.read_u32_le(&reader)
+	result.analysis, _    = bytes.read_u32_le(&reader)
+	result.error_token, _ = bytes.read_u32_le(&reader)
+	result.options, _     = bytes.read_u32_le(&reader)
+	token_count, _       := bytes.read_u32_le(&reader)
+	node_count, _        := bytes.read_u32_le(&reader)
+	if !syntax_counts_valid(u64(token_count), u64(node_count)) ||
+	u64(token_count) * SYNTAX_TOKEN_SIZE + u64(node_count) * SYNTAX_NODE_SIZE != u64(bytes.reader_remaining(&reader)) do return {}, .Invalid_Size
+	if object_digest(encoded) != expected_digest do return {}, .Invalid_Digest
+	if allocator.procedure == nil do return {}, .Allocation_Failed
+
+	complete := false
+	defer if !complete do destroy_syntax(&result, allocator)
+	allocation_error: memory.Allocator_Error
+	result.tokens, allocation_error = memory.make_slice_non_zeroed(source.Syntax_Token, int(token_count), allocator)
+	if allocation_error != .None do return {}, .Allocation_Failed
+	result.nodes, allocation_error = memory.make_slice_non_zeroed(source.Syntax_Node, int(node_count), allocator)
+	if allocation_error != .None do return {}, .Allocation_Failed
+
+	for &token in result.tokens {
+		token.identity, _ = bytes.read_u32_le(&reader)
+		category, _      := bytes.read_u16_le(&reader)
+		token.category    = source.Token_Category(category)
+		token.start, _    = bytes.read_u32_le(&reader)
+		token.length, _   = bytes.read_u32_le(&reader)
+	}
+
+	for &node in result.nodes {
+		node.identity, _ = bytes.read_u32_le(&reader)
+		category, _     := bytes.read_u16_le(&reader)
+		node.category    = source.Node_Category(category)
+		node.flags, _    = bytes.read_u64_le(&reader)
+		node.token, _    = bytes.read_u32_le(&reader)
+
+		for &operand in node.operands do operand, _ = bytes.read_u32_le(&reader)
+
+		node.next, _       = bytes.read_u32_le(&reader)
+		node.start, _      = bytes.read_u32_le(&reader)
+		node.end, _        = bytes.read_u32_le(&reader)
+		node.attributes, _ = bytes.read_u32_le(&reader)
+	}
+
+	if validation_error := validate_syntax(result, allocator); validation_error != .None do return {}, validation_error
+	complete = true
+	return result, .None
+}
+
+// Frees decoded syntax and clears its fields.
+destroy_syntax :: proc(value: ^source.Syntax, allocator: Allocator) {
+	memory.free_slice(value.nodes, allocator)
+	memory.free_slice(value.tokens, allocator)
+	value^ = {}
+}
+
+@(private = "file")
+syntax_counts_valid :: proc "contextless" (tokens, nodes: u64) -> bool {
+	available :: u64(MAX_OBJECT_SIZE - HEADER_SIZE - SYNTAX_FIELDS_SIZE)
+	return tokens > 0 && nodes > 1 && tokens <= available / SYNTAX_TOKEN_SIZE &&
+	nodes <= (available - tokens * SYNTAX_TOKEN_SIZE) / SYNTAX_NODE_SIZE
+}
+
+@(private = "file")
+validate_syntax :: proc(value: source.Syntax, allocator: Allocator) -> Error {
+	if value.origin == 0 do return .Invalid_Identity
+	if value.options & ~SYNTAX_OPTIONS_MASK != 0 do return .Invalid_Range
+	dense_tokens := true
+	dense_nodes  := true
+
+	for token, slot in value.tokens {
+		if token.category < .End_Of_File || token.category > .Logical_Or_Assign do return .Invalid_Range
+		if token.start > value.source_length || token.length > value.source_length - token.start do return .Invalid_Range
+		if token.identity > source.MAX_LOCAL_ID do return .Invalid_Identity
+		dense_tokens = dense_tokens && token.identity == u32(slot)
+	}
+
+	for node, slot in value.nodes {
+		if node.category < .Invalid || node.category > .Expr_Block do return .Invalid_Range
+		if node.identity > source.MAX_LOCAL_ID || (node.identity == 0) != (slot == 0) do return .Invalid_Identity
+		dense_nodes = dense_nodes && node.identity == u32(slot)
+		if node.category == .Declaration_Attributes {
+			// The spans and fourth operand are token ordinals, independent of local IDs.
+			if u64(node.start) >= u64(len(value.tokens)) || u64(node.end) >= u64(len(value.tokens)) ||
+			u64(node.operands[3]) >= u64(len(value.tokens)) do return .Invalid_Range
+		} else if node.start > node.end || node.end > value.source_length {
+			return .Invalid_Range
+		}
+	}
+
+	if value.nodes[0].category != .Invalid do return .Invalid_Range
+	if !dense_tokens && value.options & source.EXPLICIT_TOKEN_IDS == 0 do return .Invalid_Identity
+	if !dense_nodes && value.options & source.EXPLICIT_NODE_IDS == 0 do return .Invalid_Identity
+
+	token_index, token_error := syntax_id_index(value.tokens, dense_tokens, allocator)
+	if token_error != .None do return token_error
+	defer memory.free_slice(token_index, allocator)
+	node_index, node_error := syntax_id_index(value.nodes, dense_nodes, allocator)
+	if node_error != .None do return node_error
+	defer memory.free_slice(node_index, allocator)
+
+	root := syntax_id_slot(node_index, len(value.nodes), value.root)
+	if root <= 0 do return .Invalid_Identity
+	if value.nodes[root].category != .File do return .Invalid_Range
+	if value.analysis != 0 {
+		analysis := syntax_id_slot(node_index, len(value.nodes), value.analysis)
+		if analysis < 0 do return .Invalid_Identity
+		if value.nodes[analysis].category != .Analysis_Allow do return .Invalid_Range
+	}
+	if syntax_id_slot(token_index, len(value.tokens), value.error_token) < 0 do return .Invalid_Identity
+
+	for node in value.nodes {
+		if syntax_id_slot(token_index, len(value.tokens), node.token) < 0 do return .Invalid_Identity
+	}
+
+	return validate_syntax_links(value.nodes, node_index, allocator)
+}
+
+// A sorted index bounds lookup work without changing encounter order or allocating by the largest ID.
+@(private = "file")
+syntax_id_index :: proc(items: [] $Item, dense: bool, allocator: Allocator) -> ([]u64, Error) {
+	if dense do return nil, .None
+	index, allocation_error := memory.make_slice_non_zeroed(u64, len(items), allocator)
+	if allocation_error != .None do return nil, .Allocation_Failed
+
+	for item, slot in items do index[slot] = (u64(item.identity) << 32) | u64(slot)
+
+	sort.heap_sort(index, syntax_key_less)
+
+	for slot in 1..<len(index) {
+		if index[slot - 1] >> 32 == index[slot] >> 32 {
+			memory.free_slice(index, allocator)
+			return nil, .Duplicate_Identity
+		}
+	}
+
+	return index, .None
+}
+
+@(private = "file")
+syntax_key_less :: proc "contextless" (left, right: u64) -> bool { return left < right }
+
+@(private = "file")
+syntax_id_slot :: proc(index: []u64, count: int, identity: u32) -> int {
+	if len(index) == 0 do return int(identity) if u64(identity) < u64(count) else -1
+	slot := sort.lower_bound(index, u64(identity) << 32, syntax_key_less)
+	if slot == len(index) || u32(index[slot] >> 32) != identity do return -1
+	return int(u32(index[slot]))
+}
+
+@(private = "file")
+Syntax_Visit :: struct {
+	parent:       u32,
+	pending:      u8,
+	active, done: bool,
+}
+
+// Check every component. Keep the parent and pending edges in a table so graph depth does not use stack space.
+@(private = "file")
+validate_syntax_links :: proc(nodes: []source.Syntax_Node, index: []u64, allocator: Allocator) -> Error {
+	local: [64]Syntax_Visit
+	visits: []Syntax_Visit
+	if len(nodes) <= len(local) {
+		visits = local[:len(nodes)]
+	} else {
+		allocation_error: memory.Allocator_Error
+		visits, allocation_error = memory.make_slice(Syntax_Visit, len(nodes), allocator)
+		if allocation_error != .None do return .Allocation_Failed
+	}
+	defer if len(nodes) > len(local) do memory.free_slice(visits, allocator)
+
+	for first in 0..<len(nodes) {
+		if visits[first].done do continue
+		slot        := first
+		visits[slot] = {active = true, pending = source.child_mask(nodes[slot].category) | 0x30}
+
+		for {
+			visit := &visits[slot]
+			if visit.pending == 0 {
+				visit.active = false
+				visit.done   = true
+				if slot == first do break
+				slot = int(visit.parent)
+				continue
+			}
+
+			node := &nodes[slot]
+			edge := intrinsics.count_trailing_zeros(visit.pending)
+			visit.pending &= visit.pending - 1
+			identity: u32
+			switch edge {
+			case 4: identity = node.next
+			case 5: identity = node.attributes
+			case: identity = node.operands[edge]
+			}
+			if identity == 0 do continue
+			target := syntax_id_slot(index, len(nodes), identity)
+			if target < 0 || visits[target].active do return .Invalid_Identity
+			if edge == 5 && nodes[target].category != .Declaration_Attributes do return .Invalid_Range
+			if visits[target].done do continue
+			visits[target] = {parent = u32(slot), active = true, pending = source.child_mask(nodes[target].category) | 0x30}
+			slot = target
+		}
+	}
+
+	return .None
+}

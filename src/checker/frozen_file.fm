@@ -23,9 +23,7 @@ frozen_write_file :: proc(writer: ^bytes.Byte_Writer, file: ^Source_File) -> boo
 	!bytes.write_u8(writer, file.file_private) ||
 	!bytes.write_u32_le(writer, file.first_import) ||
 	!bytes.write_u32_le(writer, file.import_count) ||
-	!frozen_write_ast(writer, &file.ast) ||
-	!frozen_write_syntax_ids(writer, file.syntax_node_ids, int(file.ast.node_count), true) ||
-	!frozen_write_syntax_ids(writer, file.syntax_token_ids, len(file.ast.tokens), false) ||
+	!frozen_write_ast(writer, &file.ast, file.syntax_node_ids, file.syntax_token_ids) ||
 	!frozen_write_file_count(writer, len(file.prepared_procedures)) do return false
 
 	for chunk in file.prepared_procedures {
@@ -98,13 +96,18 @@ frozen_read_syntax_ids :: proc(reader: ^bytes.Byte_Reader, count: int, nodes: bo
 }
 
 @(private = "file")
-frozen_write_ast :: proc(writer: ^bytes.Byte_Writer, ast: ^parser.Ast) -> bool {
+frozen_write_ast :: proc(writer: ^bytes.Byte_Writer, ast: ^parser.Ast, node_ids, token_ids: []u32) -> bool {
 	if int(ast.node_count) > len(ast.nodes) ||
 	!frozen_write_text(writer, ast.source) ||
 	!frozen_write_text(writer, ast.module_name) ||
 	!frozen_write_text(writer, ast.error_text) ||
-	!frozen_write_text(writer, ast.error_id) ||
-	!bytes.write_u32_le(writer, ast.root) ||
+	!frozen_write_text(writer, ast.error_id) do return false
+	return frozen_write_tables(writer, ast, node_ids, token_ids)
+}
+
+@(private)
+frozen_write_tables :: proc(writer: ^bytes.Byte_Writer, ast: ^parser.Ast, node_ids, token_ids: []u32) -> bool {
+	if !bytes.write_u32_le(writer, ast.root) ||
 	!bytes.write_u32_le(writer, ast.analysis_allows) ||
 	!bytes.write_u32_le(writer, ast.error_token) ||
 	!frozen_write_bool(writer, ast.has_imports) ||
@@ -114,7 +117,8 @@ frozen_write_ast :: proc(writer: ^bytes.Byte_Writer, ast: ^parser.Ast) -> bool {
 	!frozen_write_file_count(writer, len(ast.tokens)) do return false
 
 	for token in ast.tokens {
-		if !bytes.write_u16_le(writer, u16(token.kind)) ||
+		category := capture_token_category(token.kind) or_return
+		if !bytes.write_u16_le(writer, u16(int(category) - TOKEN_BASE)) ||
 		!bytes.write_u32_le(writer, token.start) ||
 		!bytes.write_u32_le(writer, token.length) do return false
 	}
@@ -122,8 +126,9 @@ frozen_write_ast :: proc(writer: ^bytes.Byte_Writer, ast: ^parser.Ast) -> bool {
 	if !bytes.write_u32_le(writer, ast.node_count) do return false
 
 	for node in ast.nodes[:ast.node_count] {
+		category := capture_node_category(node.kind) or_return
 		if !bytes.write_u64_le(writer, node.flags) ||
-		!bytes.write_u16_le(writer, u16(node.kind)) ||
+		!bytes.write_u16_le(writer, u16(int(category) - NODE_BASE)) ||
 		!bytes.write_u32_le(writer, node.token) ||
 		!bytes.write_u32_le(writer, node.a) ||
 		!bytes.write_u32_le(writer, node.b) ||
@@ -135,11 +140,43 @@ frozen_write_ast :: proc(writer: ^bytes.Byte_Writer, ast: ^parser.Ast) -> bool {
 		!bytes.write_u32_le(writer, node.attribute_metadata) do return false
 	}
 
+	return frozen_write_syntax_ids(writer, node_ids, int(ast.node_count), true) &&
+	frozen_write_syntax_ids(writer, token_ids, len(ast.tokens), false)
+}
+
+@(private)
+Replayed_File :: struct {
+	file:   Source_File,
+	span:   []u8,
+	length: u32,
+}
+
+// Each file borrows the exact transport span produced from its canonical nodes.
+Syntax_Replay :: struct {
+	@(private) files: []Replayed_File,
+	@(private) count: int,
+}
+
+replay_begin :: proc(limit: int, allocator: Allocator) -> (replay: Syntax_Replay, ok: bool) {
+	if limit <= 0 do return
+	files, failure := memory.make_slice(Replayed_File, min(limit, CAP_FILES), allocator)
+	if failure != .None do return
+	return {.files}, true
+}
+
+replay_file :: proc(replay: ^Syntax_Replay, syntax: source_ids.Syntax, destination: []u8, allocator: Allocator) -> bool {
+	if replay.count >= len(replay.files) || int(syntax.origin) != replay.count + 1 do return false
+	entry  := &replay.files[replay.count]
+	writer := bytes.writer_make(destination)
+	if !replay_syntax(syntax, &writer, allocator, &entry.file) || writer.position != len(destination) do return false
+	entry.span    = destination
+	entry.length  = syntax.source_length
+	replay.count += 1
 	return true
 }
 
 @(private)
-frozen_read_file :: proc(reader: ^bytes.Byte_Reader, allocator: Allocator) -> (file: Source_File, ok: bool) {
+frozen_read_file :: proc(reader: ^bytes.Byte_Reader, allocator: Allocator, tables: ^[]u8, retained: ^Replayed_File) -> (file: Source_File, ok: bool) {
 	file.path = frozen_read_text(reader) or_return
 	file.resolved_path = frozen_read_text(reader) or_return
 	module_index      := frozen_read_u32(reader) or_return
@@ -151,9 +188,27 @@ frozen_read_file :: proc(reader: ^bytes.Byte_Reader, allocator: Allocator) -> (f
 	if module_index >= CAP_MODULES || file.file_private > 2 ||
 	file.first_import > CAP_IMPORTS || file.import_count > CAP_IMPORTS - file.first_import do return
 
-	file.ast = frozen_read_ast(reader, allocator) or_return
-	file.syntax_node_ids     = frozen_read_syntax_ids(reader, int(file.ast.node_count), true, allocator) or_return
-	file.syntax_token_ids    = frozen_read_syntax_ids(reader, len(file.ast.tokens), false, allocator) or_return
+	text        := frozen_read_text(reader) or_return
+	module_name := frozen_read_text(reader) or_return
+	error_text  := frozen_read_text(reader) or_return
+	error_id    := frozen_read_text(reader) or_return
+	start       := reader.position
+	if retained != nil {
+		span := bytes.read_bytes(reader, len(retained.span)) or_return
+		if raw_data(span) != raw_data(retained.span) || len(text) != int(retained.length) do return
+		file.ast = retained.file.ast
+		file.syntax_node_ids  = retained.file.syntax_node_ids
+		file.syntax_token_ids = retained.file.syntax_token_ids
+	} else {
+		file.ast = frozen_read_tables(reader, allocator, len(text)) or_return
+		file.syntax_node_ids  = frozen_read_syntax_ids(reader, int(file.ast.node_count), true, allocator) or_return
+		file.syntax_token_ids = frozen_read_syntax_ids(reader, len(file.ast.tokens), false, allocator) or_return
+	}
+	file.ast.source      = text
+	file.ast.module_name = module_name
+	file.ast.error_text  = error_text
+	file.ast.error_id    = error_id
+	tables^ = reader.data[start:reader.position]
 	file.prepared_procedures = frozen_read_prepared(reader, &file.ast, allocator) or_return
 	file.line_offsets        = frozen_graph_table(u32, reader, allocator, 4, len(file.ast.source) + 1) or_return
 
@@ -173,12 +228,8 @@ frozen_read_file :: proc(reader: ^bytes.Byte_Reader, allocator: Allocator) -> (f
 }
 
 @(private = "file")
-frozen_read_ast :: proc(reader: ^bytes.Byte_Reader, allocator: Allocator) -> (ast: parser.Ast, ok: bool) {
-	ast.source      = frozen_read_text(reader) or_return
-	ast.module_name = frozen_read_text(reader) or_return
-	ast.error_text  = frozen_read_text(reader) or_return
-	ast.error_id    = frozen_read_text(reader) or_return
-	ast.root        = frozen_read_u32(reader) or_return
+frozen_read_tables :: proc(reader: ^bytes.Byte_Reader, allocator: Allocator, source_bytes: int) -> (ast: parser.Ast, ok: bool) {
+	ast.root = frozen_read_u32(reader) or_return
 	ast.analysis_allows   = frozen_read_u32(reader) or_return
 	ast.error_token       = frozen_read_u32(reader) or_return
 	ast.has_imports       = frozen_read_bool(reader) or_return
@@ -186,7 +237,6 @@ frozen_read_ast :: proc(reader: ^bytes.Byte_Reader, allocator: Allocator) -> (as
 	ast.may_read_context  = frozen_read_bool(reader) or_return
 	ast.had_error         = frozen_read_bool(reader) or_return
 
-	source_bytes := len(ast.source)
 	if source_bytes > 0xFFFF_FFFF do return
 	ast.tokens = frozen_graph_table(lexer.Token, reader, allocator, FROZEN_TOKEN_BYTES, min(source_bytes + 1, int(source_ids.MAX_LOCAL_ID) + 1)) or_return
 	if int(ast.error_token) >= len(ast.tokens) do return
@@ -200,9 +250,9 @@ frozen_read_ast :: proc(reader: ^bytes.Byte_Reader, allocator: Allocator) -> (as
 		kind        := bytes.unchecked_get_u16_le(record)
 		token.start  = bytes.unchecked_get_u32_le(record[2:])
 		token.length = bytes.unchecked_get_u32_le(record[6:])
-		if kind > u16(lexer.Token_Kind.Logical_Or_Assign) ||
+		if int(kind) >= len(TOKEN_REPLAY) ||
 		int(token.start) > source_bytes || int(token.length) > source_bytes - int(token.start) do return
-		token.kind = lexer.Token_Kind(kind)
+		token.kind = TOKEN_REPLAY[kind]
 	}
 
 	// The checker allocates tables with one extra slot beyond node_count.
@@ -226,9 +276,9 @@ frozen_read_ast :: proc(reader: ^bytes.Byte_Reader, allocator: Allocator) -> (as
 		node.span_start = bytes.unchecked_get_u32_le(record[34:])
 		node.span_end   = bytes.unchecked_get_u32_le(record[38:])
 		node.attribute_metadata = bytes.unchecked_get_u32_le(record[42:])
-		if kind > u16(parser.Node_Kind.Expr_Block) || int(node.token) >= len(ast.tokens) ||
+		if int(kind) >= len(NODE_REPLAY) || int(node.token) >= len(ast.tokens) ||
 		node.next >= ast.node_count || node.attribute_metadata >= ast.node_count do return
-		node.kind = parser.Node_Kind(kind)
+		node.kind = NODE_REPLAY[kind]
 		// In the attribute record, the span fields contain token indexes.
 		if node.kind == .Declaration_Attributes {
 			if int(node.span_start) >= len(ast.tokens) || int(node.span_end) >= len(ast.tokens) do return
