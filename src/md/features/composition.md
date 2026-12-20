@@ -57,3 +57,8 @@
 - In `12 * metre / second`, multiply and divide by adding and subtracting
   dimension exponents. Require equal dimensions for addition. Prefer
   generic library types with scalar storage and no runtime unit tags.
+- Keep the seven SI bases in the order length, mass, time, electric current,
+  temperature, amount of substance and luminous intensity. Each base has
+  magnitude one. A numeric check alone cannot detect swapped bases.
+  Check the intermediate types before cancellation and use exact binary
+  fractions to distinguish arithmetic errors from rounding.
