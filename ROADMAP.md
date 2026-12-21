@@ -26,7 +26,7 @@ Each step adds one capability to a compiler that works, and has the measures tha
 
 ## Later
 
-- **Measure repeated field access in local declarations.** Check whether resolving a receiver once helps procedures with several selectors. Include layout changes and full check costs in the [pointer field experiment](src/md/data/source_store.md#pointer-field-validation).
+- **Locate reusable declaration sequences.** Identify the first rejected operation for each of the 75 parameter groups with distinct fields. Check whether a shorter replay unit can recover their [local declarations](src/md/data/source_store.md#sharing-a-receiver-across-local-declarations).
 
 - **0.28: publish the reference and test onboarding.** Check all examples and search results against the shipped compiler. Have a new user create, build, debug and distribute an application with pinned dependencies from a clean checkout.
 - **0.29: qualify the ecosystem.** Record the exact compiler, dependencies, platforms and results for Formula, Modus, Trame and all Froment applications. Include Wren memory checks, Plume editing, Classeur asynchronous file operations and Ivoire audio.

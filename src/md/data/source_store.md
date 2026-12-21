@@ -1929,6 +1929,89 @@ The compiler's paired median rose by 456,168 ns. The fixture won 85/160 checks w
 Both campaigns matched fresh diagnostics, references, scope targets and executable bytes in 120 real and 320 fixture checks each.
 Keep the tests. Remove the prototype. The whole-check results give no evidence of a general speedup.
 
+### Sharing a receiver across local declarations
+
+Only share the resolved structure type within one validation pass. Key it by the current parameter slot.
+Resolve every selector name, primitive type and byte offset separately. A change can affect only the second field.
+Never reuse the first field binding for the second selector. Restore both reads and local declarations in order.
+The experimental path must reject the entire trace before publication if either field changes.
+
+#### Opportunities in local declarations
+
+Use c24ab407 and the same five frozen roots as the pointer field census. Count visits after check_statement_variable_declaration
+on the first tracked check. Restrict the sample to canonical files and inferred declarations with a single name.
+Require an unflagged selector on a named parameter, a single nonvolatile pointer to a structure and a direct primitive field.
+Verify that lookup_struct_field returns the checked field. Group by file, procedure and parameter slot within each root.
+Shared library procedures can contribute to multiple roots. These counts do not require a replayable procedure.
+
+| Root | Reads | Groups | Multiple reads | Distinct fields in group | Reads in distinct groups |
+|---|---:|---:|---:|---:|---:|
+| src/driver | 492 | 316 | 77 | 59 | 182 |
+| tools/formulatool/src | 119 | 73 | 19 | 10 | 38 |
+| tools/module_run/main.fm | 11 | 10 | 1 | 1 | 2 |
+| examples/term_demo | 10 | 8 | 1 | 1 | 3 |
+| examples/inspector | 30 | 26 | 4 | 4 | 8 |
+| Total | 662 | 433 | 102 | 75 | 233 |
+
+Pair each read with the preceding qualifying read of the same parameter in that procedure. The statements need not be adjacent.
+The probe kept the last sample for each of the first 256 slots. It found all 662 - 433 = 229 pairs.
+Time both validations immediately after checking the second declaration. Resolve the parameter twice in A and once in B.
+In both modes, read both names and check both field types and offsets. Alternate AB, BA, BA, AB twice for each pair.
+These are warm lookups. The timer excludes trace construction, binding publication and flow analysis.
+
+| Root | Pairs | Separate ticks | Shared ticks | Faster shared validations |
+|---|---:|---:|---:|---:|
+| src/driver | 176 | 169 | 157 | 775/1,408 |
+| tools/formulatool/src | 46 | 155 | 143 | 194/368 |
+| tools/module_run/main.fm | 1 | 185 | 186.5 | 5/8 |
+| examples/term_demo | 2 | 153 | 120 | 10/16 |
+| examples/inspector | 4 | 168.5 | 162.5 | 18/32 |
+| Total | 229 | 166.5 | 155 | 1,002/1,832 |
+
+The median paired delta was -14 counter ticks. Repeat with different field indices required within each pair.
+This second run covered 149 pairs. The median fell from 181 to 169.5 ticks with 677/1,192 wins.
+Neither run rejected a sampled pair. The small roots contain too few pairs to infer a project-wide gain.
+
+#### Second field invalidation
+
+In tests/structured_semantics.fm, read_pair initializes left and right from source and returns left - right.
+With 31 and 12, require 19. Exit 12 detects a wrong result. The sibling file defines Pair.
+MOVE_RIGHT inserts padding after left. Compare the changed executable with a fresh check and require different bytes from the parent.
+Check the next unchanged child against the same fresh result. MISSING_RIGHT removes the second name.
+WRONG_RIGHT changes only its type to bool. Require the missing selector diagnostic at right := source.right and the type error
+at return left - right. Compare all diagnostics. Forcing both lookups to use left and ignoring the offset broke these tests.
+
+The temporary checker admitted the selector only as a local initializer. It recorded the parameter slot, primitive type and offset.
+It resolved the member before the declaration. On a hit it restored the receiver use, selector binding and type before declaring the local.
+The shared variant kept the last validated slot and structure type on the stack of resolve_operations.
+It discarded both at the end of each pass. An invalidation can run validation again during capture.
+Count applied reads separately from attempts to share a receiver. With REBIND moving right, applied reads were 2/2/2/0/2.
+The six executables returned 53/53/49/53/53/57. The fixture compared 702 references and 18,984 executable bytes per child.
+
+#### Whole checks
+
+Use one release comparator without procedure timers. Pin one thread to core 6. Select the mode before base capture:
+A uses existing tracking, B resolves each receiver separately and C shares the last receiver.
+Repeat ABC, BCA, CAB, CBA, BAC, ACB twice per root and four times for the fixture.
+Alternate clean-first and reuse-first. Reverse the starting order every six rounds.
+Compare each real pack with itself. For the fixture, run the five successive edits from the pointer protocol.
+All 180 real and 360 fixture comparisons matched fresh diagnostics, references, scope targets and executable bytes.
+
+| Root | B minus A (ns) | C minus A (ns) | C minus B (ns) | C faster than A | C faster than B |
+|---|---:|---:|---:|---:|---:|
+| src/driver | 131,298 | 484,172.5 | 147,346.5 | 3/12 | 4/12 |
+| tools/formulatool/src | -144,778 | -71,043 | -64,349.5 | 10/12 | 9/12 |
+| tools/module_run/main.fm | 2,140 | -12,237.5 | -93,398 | 7/12 | 9/12 |
+| examples/term_demo | -27,847 | -50,064.5 | -34,308 | 9/12 | 8/12 |
+| examples/inspector | -209,843.5 | 468,456 | 890,085 | 6/12 | 5/12 |
+| Fixture | -1,342.5 | -2,394 | -2,310 | 61/120 | 68/120 |
+
+Each delta is a median of paired child times. The three medians need not add up.
+Only the compiler replayed a local field read, once per child. No real validation shared a receiver.
+The measured differences on real roots cannot establish a benefit from sharing. Including indexing, C beat A in 38/60 real checks
+and 66/120 fixture checks. The median paired change in indexed arena bytes was zero on each root.
+Keep the regression tests and remove the extension. Investigate capture boundaries before optimizing the lookup further.
+
 ### Replay measurements on the compiler
 
 Use the portable graph from fe4504f1 on workhorse (567 files, 139,313,856 bytes).
