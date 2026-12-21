@@ -9,6 +9,7 @@ source_ids :: #import "std:lang/source"
 #import "std:memory"
 #import "std:os"
 #import "std:slice"
+#import "std:storage/database"
 #import "std:storage/pack"
 #import "std:strings"
 
@@ -56,10 +57,10 @@ frozen_read_text :: proc(reader: ^bytes.Byte_Reader) -> (text: string, ok: bool)
 }
 
 // Keep the checked program alive while writing the resources discovered by #load.
-freeze_syntax :: proc(snapshot: ^Syntax_Snapshot, checked: ^Program, folder: string, portable := false) -> (data: []u8, ok: bool) {
+freeze_syntax :: proc(snapshot: ^Syntax_Snapshot, checked: ^Program, folder: string, portable := false, single_file := false) -> (data: []u8, ok: bool) {
 	if checked.error_count != 0 || checked.entry_symbol == 0 || checked.workspace_count != 0 ||
 	checked.load_input_failed.load(.Relaxed) != 0 || !path_is_absolute(folder) do return nil, false
-	frozen := Frozen_Syntax {snapshot = snapshot^, resources = checked.loaded_files[:checked.loaded_file_count], .folder}
+	frozen := Frozen_Syntax {snapshot = snapshot^, resources = checked.loaded_files[:checked.loaded_file_count], .folder, .single_file}
 	if portable && !frozen_make_portable(&frozen, checked.arena) do return
 	return encode_frozen_syntax(&frozen, checked.arena)
 }
@@ -164,19 +165,29 @@ PROGRAM_TABLES :: [FROZEN_TABLE_COUNT]codec.Metadata {.Configuration, .Modules, 
 
 // Keep the root small when only one file changes.
 @(private = "file")
-finish_record :: proc(builder: ^pack.Builder, kind: codec.Metadata, writer, root: ^bytes.Byte_Writer, work: Allocator) -> bool {
+finish_record :: proc(builder: ^Frozen_Writer, kind: codec.Metadata, writer, root: ^bytes.Byte_Writer, work: Allocator) -> bool {
 	key := append_metadata(builder, kind, writer.data[:writer.position], work) or_return
 	writer.position = 0
 	return bytes.write_bytes(root, key)
 }
 
 encode_frozen_syntax :: proc(frozen: ^Frozen_Syntax, arena: ^memory.Arena, reuse := false) -> (data: []u8, ok: bool) {
-	storage := memory.arena_allocate_bytes_uninitialized(arena, MAX_FROZEN_BYTES) or_return
 	scratch := os.arena_reserve(1 << 30) or_return
 	defer os.arena_release(scratch)
-	work    := memory.arena_allocator(&scratch)
-	builder := pack.builder_make(storage, memory.arena_allocator(arena))
-	defer pack.destroy_builder(&builder)
+	work := memory.arena_allocator(&scratch)
+	builder: Frozen_Writer
+	staging: memory.Arena
+	if frozen.single_file {
+		staging         = os.arena_reserve(1 << 30) or_return
+		builder.staging = &staging
+		builder.records.allocator = memory.arena_allocator(&staging)
+	} else {
+		storage := memory.arena_allocate_bytes_uninitialized(arena, MAX_FROZEN_BYTES) or_return
+		// The index survives each file's scratch reset.
+		builder.packed = pack.builder_make(storage, memory.arena_allocator(arena))
+	}
+	defer if frozen.single_file do os.arena_release(staging)
+	defer if !frozen.single_file do pack.destroy_builder(&builder.packed)
 	count := frozen_file_count(frozen)
 	if count == 0 || count > CAP_FILES do return
 	keys := memory.arena_allocate_slice_uninitialized(&scratch, blake3.Digest, count) or_return
@@ -185,7 +196,7 @@ encode_frozen_syntax :: proc(frozen: ^Frozen_Syntax, arena: ^memory.Arena, reuse
 		memory.arena_scope(&scratch)
 		if reuse && len(frozen.file_records) == count && len(frozen.file_records[index]) != 0 {
 			for record in frozen.file_records[index] {
-				_   = pack.append(&builder, record.key, record.data) or_return
+				_   = frozen_append(&builder, record.key, record.data, true) or_return
 				key = record.key
 			}
 
@@ -241,11 +252,14 @@ encode_frozen_syntax :: proc(frozen: ^Frozen_Syntax, arena: ^memory.Arena, reuse
 
 	if root.position != len(fields) do return
 	_ = append_metadata(&builder, .Program, fields, work) or_return
-	return pack.finish(&builder)
+	return frozen_finish(&builder, frozen.parent_data, string(frozen.parent_pin[:]), memory.arena_allocator(arena))
 }
 
 // The external pin must come from a trusted builder. The wire fields borrow the pinned bytes.
 Frozen_Syntax :: struct {
+	@(private = "file") single_file: bool,
+	@(private = "file") parent_data: []u8,
+	@(private = "file") parent_pin: [64]u8,
 	@(private) file_records: [][]pack.Entry,
 	@(private = "file") table_keys: []u8,
 	splices: []Syntax_Splice,
@@ -310,7 +324,7 @@ decode_frozen :: proc(data: []u8, pin: string, allocator: Allocator, retain_reco
 	if len(data) > MAX_FROZEN_BYTES do return
 	scratch := os.arena_reserve(1 << 30) or_return
 	defer os.arena_release(scratch)
-	records := pack.open_ordered_hex(data, pin, memory.arena_allocator(&scratch)) or_return
+	records := frozen_entries(data, pin, &scratch) or_return
 	program := records[len(records) - 1]
 	payload, failure := codec.decode_metadata(.Program, program.data, program.key)
 	if failure != .None do return
@@ -393,6 +407,12 @@ decode_frozen :: proc(data: []u8, pin: string, allocator: Allocator, retain_reco
 
 	if bytes.reader_remaining(&reader) != 0 do return {}, false
 	result = {snapshot = {.graph}, .resources, .folder, .splices, .retired_tokens}
+	if database.is_database(data) {
+		result.single_file = true
+		result.parent_data = data
+		if len(pin) != len(result.parent_pin) do return {}, false
+		_ = memory.bytes_copy(result.parent_pin, transmute([]u8) pin)
+	}
 	table, accepted := source_ids.relocation_table_take(relocations, allocator)
 	if !accepted do return {}, false
 	result.relocations = table

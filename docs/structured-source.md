@@ -8,6 +8,44 @@
 
 Both readers pass syntax directly to the checker without parsing a text export.
 
+## Keep a project and its history in one file
+
+Before upgrading, export any changes from older compiler graphs with the compiler that wrote them.
+The compact syntax reader rejects fixed-width syntax objects from earlier builds.
+
+For a trusted project, run these commands from its root. Keep the printed digest separately.
+Replace `src/driver` with the executable folder of your project.
+
+```sh
+pin=$(formula source freeze src/driver --portable --database --release -o project.fms)
+formula source inspect project.fms --syntax-digest "$pin"
+formula source show project.fms --syntax-digest "$pin" --format json
+formula build project.fms --syntax-digest "$pin" --release -o program
+```
+
+`inspect` counts records, files, tokens, nodes, declarations, binary expressions and returns without checking the program.
+Add `--format json` for machine-readable counts. The byte count includes history. Object counts describe the current generation.
+
+Use the snapshot and occurrence ID from `show` for an [edit](#edit-a-compiler-graph).
+For example, set `snapshot` and `id` to the snapshot and an integer occurrence. Then run:
+
+```sh
+child=$(formula source edit project.fms --syntax-digest "$pin" --base "$snapshot" --id "$id" --set 128 -o edited.fms)
+formula source previous edited.fms --syntax-digest "$child" -o parent.fms
+cmp project.fms parent.fms
+```
+
+The edit writes a new file containing both generations. Keep only the edited file if you no longer need a separate parent copy.
+The output includes earlier source and resource bytes, even after deletion. Treat the whole file as sensitive.
+If a copy stops after a complete generation, use its trusted digest to recover that prefix:
+
+```sh
+formula source recover partial.fms --syntax-digest "$pin" -o recovered.fms
+```
+
+The compiler limits the entire file to 256 MiB. This prototype supports linear history.
+Use the separate directory store and portable packs for branch merges.
+
 ## Work with individual resources
 
 Use `std:lang/source/codec` to encode one resource independently of the compiler.

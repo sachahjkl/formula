@@ -1,0 +1,152 @@
+#module stdlib_storage_database
+
+#import "std:bytes"
+#import "std:hash/blake3"
+#import "std:memory"
+#import "std:os"
+#import "std:storage/database"
+#import "std:testing"
+
+@(test)
+generations :: proc(test: ^testing.T) {
+	heap    := os.heap_allocator()
+	tracker := memory.tracking_allocator_make(heap, heap)
+	defer memory.tracking_allocator_destroy(&tracker)
+	allocator     := memory.tracking_allocator(&tracker)
+	first         := database.Entry {blake3.hash_string("one"), transmute([]u8) "first"}
+	second        := database.Entry {blake3.hash_string("two"), transmute([]u8) "second"}
+	original      := database.Entry.[first, second]
+	base, encoded := database.encode(original[:], allocator)
+	if !testing.expect(test, encoded && database.is_database(base)) do return
+	defer memory.free_slice(base, allocator)
+	base_pin      := blake3.digest_hex(blake3.hash_bytes(base))
+	_, has_parent := database.previous(base, string(base_pin[:]))
+	testing.expect(test, !has_parent)
+
+	// A matching key alone cannot justify reusing an old payload.
+	changed        := database.Entry.[second, {first.key, transmute([]u8) "other"}]
+	next, extended := database.extend(base, string(base_pin[:]), changed[:], allocator)
+	if !testing.expect(test, extended) do return
+	defer memory.free_slice(next, allocator)
+	testing.expect(test, bytes.equal(next[:len(base)], base))
+	next_pin := blake3.digest_hex(blake3.hash_bytes(next))
+
+	for length in len(base)..<len(next) {
+		recovered, found := database.recover(next[:length], string(base_pin[:]))
+		if !testing.expect(test, found && raw_data(recovered) == raw_data(next) && bytes.equal(recovered, base)) do return
+		if length > len(base) {
+			_, stale := database.open_ordered_hex(next[:length], string(base_pin[:]), allocator)
+			testing.expect(test, !stale)
+		}
+		_, partial := database.open_ordered_hex(next[:length], string(next_pin[:]), allocator)
+		testing.expect(test, !partial)
+	}
+
+	_, branched := database.extend(next, string(base_pin[:]), original[:], allocator)
+	testing.expect(test, !branched)
+	latest, opened := database.open_ordered_hex(next, string(next_pin[:]), allocator)
+	if !testing.expect(test, opened && len(latest) == 2) do return
+	defer memory.free_slice(latest, allocator)
+	testing.expect(test, latest[0].key == second.key && string(latest[0].data) == "second")
+	testing.expect(test, latest[1].key == first.key && string(latest[1].data) == "other")
+	testing.expect(test, raw_data(latest[0].data) == &next[20 + 36 + 5 + 36])
+	testing.expect(test, raw_data(latest[1].data) == &next[len(base) + 20 + 36])
+
+	last, repeated := database.extend(next, string(next_pin[:]), latest, allocator)
+	if !testing.expect(test, repeated) do return
+	defer memory.free_slice(last, allocator)
+	testing.expect_value(test, len(last) - len(next), 20 + 2 * 4)
+	last_pin := blake3.digest_hex(blake3.hash_bytes(last))
+	parent, previous_ok := database.previous(last, string(last_pin[:]))
+	testing.expect(test, previous_ok && raw_data(parent) == raw_data(last) && bytes.equal(parent, next))
+	_, stale_parent := database.previous(last, string(next_pin[:]))
+	_, stale_open   := database.open_ordered_hex(last, string(next_pin[:]), allocator)
+	testing.expect(test, !stale_parent && !stale_open)
+	root, root_ok := database.previous(parent, string(next_pin[:]))
+	testing.expect(test, root_ok && bytes.equal(root, base))
+	prefix, recovered := database.recover(last[:len(last) - 1], string(next_pin[:]))
+	testing.expect(test, recovered && bytes.equal(prefix, next))
+	testing.expect_value(test, tracker.live_count, 4)
+}
+
+@(test)
+invalid_database :: proc(test: ^testing.T) {
+	allocator    := os.heap_allocator()
+	entry        := database.Entry {blake3.hash_string("key"), transmute([]u8) "value"}
+	entries      := database.Entry.[entry, entry]
+	_, duplicate := database.encode(entries[:], allocator)
+	testing.expect(test, !duplicate)
+	entries[1].key = blake3.hash_string("another")
+	data, encoded := database.encode(entries[:], allocator)
+	if !testing.expect(test, encoded) do return
+	defer memory.free_slice(data, allocator)
+	pin := blake3.digest_hex(blake3.hash_bytes(data))
+
+	for length in 0..<len(data) {
+		_, partial := database.open_ordered_hex(data[:length], string(pin[:]), allocator)
+		testing.expect(test, !partial)
+	}
+
+	for position in 0..<len(data) {
+		saved         := data[position]
+		data[position] = ~saved
+		_, corrupt    := database.open_ordered_hex(data, string(pin[:]), allocator)
+		testing.expect(test, !corrupt)
+		data[position] = saved
+	}
+
+	// Recompute the pin to exercise structural checks independently of authentication.
+	offsets := int.[0, 4, 8, 12, 16, 20 + 32, len(data) - 4]
+
+	for offset in offsets {
+		saved := bytes.unchecked_get_u32_le(data[offset:])
+		bytes.unchecked_put_u32_le(data[offset:], 0xffff_ffff)
+		bad_pin      := blake3.digest_hex(blake3.hash_bytes(data))
+		_, invalid   := database.open_ordered_hex(data, string(bad_pin[:]), allocator)
+		_, recovered := database.recover(data, string(bad_pin[:]))
+		testing.expect(test, !invalid && !recovered)
+		bytes.unchecked_put_u32_le(data[offset:], saved)
+	}
+
+	bytes.unchecked_put_u32_le(data[len(data) - 4:], 0)
+	duplicate_pin := blake3.digest_hex(blake3.hash_bytes(data))
+	_, accepted   := database.open_ordered_hex(data, string(duplicate_pin[:]), allocator)
+	testing.expect(test, !accepted)
+}
+
+@(test)
+large_catalog :: proc(test: ^testing.T) {
+	allocator      := os.heap_allocator()
+	entries, error := memory.make_slice(database.Entry, 19000, allocator)
+	if !testing.expect(test, error == .None) do return
+	defer memory.free_slice(entries, allocator)
+	payload: [#config(DATABASE_TEST_BYTES, 16)]u8
+
+	for position in 0..<len(entries) {
+		bytes.unchecked_put_u32_le(entries[position].key[28:], u32(position))
+		entries[position].data = payload[:]
+	}
+
+	data, encoded := database.encode(entries, allocator)
+	if !testing.expect(test, encoded) do return
+	defer memory.free_slice(data, allocator)
+	pin := blake3.digest_hex(blake3.hash_bytes(data))
+
+	for position in 0..<len(entries) / 2 {
+		opposite := len(entries) - position - 1
+		entries[position], entries[opposite] = entries[opposite], entries[position]
+	}
+
+	next, extended := database.extend(data, string(pin[:]), entries, allocator)
+	if !testing.expect(test, extended) do return
+	defer memory.free_slice(next, allocator)
+	testing.expect_value(test, len(next) - len(data), 20 + 4 * len(entries))
+	next_pin      := blake3.digest_hex(blake3.hash_bytes(next))
+	opened, valid := database.open_ordered_hex(next, string(next_pin[:]), allocator)
+	if !testing.expect(test, valid && len(opened) == len(entries)) do return
+	defer memory.free_slice(opened, allocator)
+
+	for entry, position in opened {
+		if !testing.expect(test, entry.key == entries[position].key && len(entry.data) == len(payload)) do return
+	}
+}

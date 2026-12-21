@@ -1,5 +1,34 @@
 # Canonical source and immutable storage
 
+## Compact node experiment
+
+Use object role 16 for compact syntax. Keep the eight header fields and 14-byte token records.
+Each node starts with a little-endian u16 category and u16 mask.
+Bits 0 through 10 select identity, flags, token, four operands, next, start, end and attributes, in that order.
+The default identity equals the node slot. All other absent fields are zero. Flags always use u64 when present.
+Bit 11 selects u32 instead of u16 for all other present values if any exceeds 65535.
+Reject reserved bits, redundant fields, unnecessary wide records, truncation and trailing bytes.
+Keep the old expanded size limit before allocation. A short wire representation must not raise the memory limit.
+The shape depends only on the values. Reordering nodes with explicit identities must preserve every reference.
+
+Compare the fixed codec at ab586550 and the compact codec on an unchanged archive of those 573 compiler files.
+Freeze both with `--portable --release`. Alternate six pairs on Linux amd64 core 6, one thread and no build cache.
+Open the catalog before timing syntax. Re-encode each decoded object once and compare bytes and key, then time three decode passes.
+Use the median of those three passes per run and the median across the six runs.
+
+| Metric | Fixed | Compact |
+|---|---:|---:|
+| Pack bytes | 140,307,085 | 89,053,243 |
+| Node bytes | 67,292,850 | 16,031,388 |
+| Decode syntax (ms) | 162.576 | 115.610 |
+| Load program (ms) | 561.65 | 442.20 |
+| Build including load (ms) | 1,981.2 | 1,854.0 |
+
+An independent field comparison covered 1,978,922 tokens and 1,345,857 nodes.
+Every identity matched its slot on this corpus. The sparse fixture separately exercises explicit identities.
+157,743 nodes required wide fields. All twelve builds produced the same 10,864,136 executable bytes without diagnostics.
+These figures isolate the node codec. The database experiment uses a later, larger compiler.
+
 ## Contract and scope
 
 This file records the proposed replacement for the two prototype encodings. It does not describe their bytes.
@@ -171,7 +200,7 @@ The following offsets are relative to one object. Keep container and pack header
 | `0x0006` | Configuration |
 | `0x0007` | Revision |
 | `0x0008` | Change set |
-| `0x0009` | File syntax |
+| `0x0010` | Compact file syntax |
 | `0x000a` | File metadata |
 | `0x000b` | Module table |
 | `0x000c` | Import table |
@@ -360,14 +389,13 @@ Copy changed names before releasing the branch arena. Reuse unchanged names from
 
 ### Descendant syntax records
 
-Kind 9 owns the syntax of one file, including synthetic files. Never store the old token and node arrays alongside it.
+Kind 16 owns the syntax of one file, including synthetic files. It replaces the fixed records of kind 9.
 Keep one object per file for this measurement. A sibling edit can change the file object while leaving declaration spellings shared.
 The first eight little-endian u32 values are origin (one-based), source byte length, root, analysis list, error token,
 options, token count and node count. Options bits 0..5 denote imports, typeid or run, context read, parse error,
 explicit node IDs and explicit token IDs. Other bits are zero. Counts include token zero and the reserved node zero.
 Each token stores local ID u32, category u16, start and length as u32 byte counts.
-Each node stores local ID u32, category u16, flags u64, then nine u32 values: token, four operands,
-next sibling, start, end and attribute metadata. A node reference names a local node ID. Zero means absent.
+Each node uses the [compact mask](#compact-node-experiment). A node reference names a local node ID. Zero means absent.
 The main token names a local token ID, including zero. Resolve moved identities through the graph relocation map.
 Operand roles follow the frozen schema 1 child mask. Other operands retain category-specific numeric values,
 including lexical positions and optional token ordinals. Attribute spans hold token ordinals.
@@ -385,15 +413,10 @@ Independent record fixture for source byte `7`: origin 1, root File 1 with child
 This exercises representation only, without imposing top-level grammar on the codec.
 
 ```text
-464d534f01000900d2000000000000004a3026e2f4b6eb3d781b3d99c0416686
-f448097b264101c2757f2724e2d0110001000000010000000100000000000000
+464d534f010010004c0000000000000066377bc48fa5f103ae460e85f22a3916
+318e093bb19d759ae7c3c664f93ab19701000000010000000100000000000000
 0000000000000000020000000300000000000000030200000000010000000100
-0000000201000000000000000000000000010000000000000000000000000000
-0000000000000000000000000000000000000000000000000000000000000100
-0000010100000000000000000000000002000000000000000000000000000000
-0000000000000000000000000000000002000000440100000000000000000000
-0000000000000000000000000000000000000000000000000000010000000000
-0000
+00000002010000000000000000010000010108000200440100020100
 ```
 
 ### Indexed publication

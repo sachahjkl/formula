@@ -1,0 +1,266 @@
+#module database
+
+// Stores ordered generations of opaque records. All integers are little-endian u32.
+// Each generation starts with "FMDB", version 1, generation byte length (including
+// the header), new record count and catalog count. Each new record contains a
+// 32-byte caller key, payload length and nonempty payload. The final catalog
+// lists zero-based record numbers in caller order. Numbers span the whole file.
+// Only a complete generation boundary can match a trusted BLAKE3 pin.
+
+#import "std:bytes"
+#import "std:hash/blake3"
+#import "std:memory"
+#import "std:sort"
+
+// Keys are unique within a generation. The caller defines their meaning.
+Entry :: struct {
+	key:  blake3.Digest,
+	data: []u8,
+}
+
+@(private)
+MAGIC :: "FMDB"
+@(private)
+VERSION :: u32(1)
+@(private)
+HEADER :: 20
+@(private)
+RECORD :: blake3.DIGEST_SIZE + 4
+@(private)
+LIMIT :: 1024 * 1024 * 1024
+
+@(private)
+Generation :: struct {
+	start, end, catalog, count, records: int,
+}
+
+@(private)
+Index :: struct {
+	key:      blake3.Digest,
+	position: int,
+}
+
+@(private)
+less :: proc "contextless" (left, right: Index) -> bool {
+	return memory.bytes_compare(left.key[:], right.key[:]) < 0
+}
+
+// Identifies the file family. Use open_ordered_hex to verify a generation.
+is_database :: proc(data: []u8) -> bool {
+	return len(data) >= len(MAGIC) && string(data[:len(MAGIC)]) == MAGIC
+}
+
+@(private)
+generation :: proc(data: []u8, start, prior_records: int, offsets: []int = nil) -> (value: Generation, ok: bool) {
+	header := data[start:]
+	if len(header) < HEADER || !is_database(header) || bytes.unchecked_get_u32_le(header[4:]) != VERSION do return
+	size  := int(bytes.unchecked_get_u32_le(header[8:]))
+	added := int(bytes.unchecked_get_u32_le(header[12:]))
+	count := int(bytes.unchecked_get_u32_le(header[16:]))
+	if size < HEADER || size > len(header) || count == 0 || count > (size - HEADER) / 4 do return
+	catalog := start + size - 4 * count
+	if added > count || added > (catalog - start - HEADER) / (RECORD + 1) || count > prior_records + added do return
+	// Only record boundaries can become offsets. Recovery verifies them without allocating a table.
+	offset := start + HEADER
+
+	for number in prior_records..<prior_records + added {
+		if catalog - offset < RECORD do return
+		length := int(bytes.unchecked_get_u32_le(data[offset + blake3.DIGEST_SIZE:]))
+		if length == 0 || length > catalog - offset - RECORD do return
+		if len(offsets) != 0 do offsets[number] = offset
+		offset += RECORD + length
+	}
+
+	if offset != catalog do return
+	// Each new record occurs exactly once, in catalog order.
+	expected := prior_records
+
+	for position in 0..<count {
+		number := int(bytes.unchecked_get_u32_le(data[catalog + 4 * position:]))
+		if number < prior_records do continue
+		if number != expected do return
+		expected += 1
+	}
+
+	if expected != prior_records + added do return
+	return {start, start + size, catalog, count, prior_records + added}, true
+}
+
+@(private)
+pinned :: proc(data: []u8, pin: string) -> (value: Generation, ok: bool) {
+	if len(pin) != 2 * blake3.DIGEST_SIZE || len(data) > LIMIT || !is_database(data) do return
+	actual := blake3.digest_hex(blake3.hash_bytes(data))
+	if pin != string(actual[:]) do return
+	current: Generation
+
+	for current.end < len(data) {
+		next, valid := generation(data, current.end, current.records)
+		if !valid do return
+		current = next
+	}
+
+	return current, true
+}
+
+// After an interrupted append, borrow the complete prefix authenticated by the last published pin.
+recover :: proc(data: []u8, pin: string) -> (prefix: []u8, ok: bool) {
+	if len(pin) != 2 * blake3.DIGEST_SIZE || len(data) > LIMIT do return
+	hasher := blake3.init()
+	current: Generation
+
+	for current.end < len(data) {
+		next, valid := generation(data, current.end, current.records)
+		if !valid do return
+		// Finalizing a streaming hash leaves it ready for the next generation.
+		blake3.update(&hasher, data[next.start:next.end])
+		actual := blake3.digest_hex(blake3.final(&hasher))
+		if pin == string(actual[:]) do return data[:next.end], true
+		current = next
+	}
+
+	return
+}
+
+// Borrows the prefix immediately before the pinned generation. The first generation has no parent.
+previous :: proc(data: []u8, pin: string) -> (parent: []u8, ok: bool) {
+	current, valid := pinned(data, pin)
+	if !valid || current.start == 0 do return nil, false
+	return data[:current.start], true
+}
+
+@(private)
+unique :: proc(entries: []Entry, allocator: Allocator) -> bool {
+	index, error := memory.make_slice_non_zeroed(Index, len(entries), allocator)
+	if error != .None do return false
+	defer memory.free_slice(index, allocator)
+
+	for entry, position in entries do index[position] = { entry.key, position }
+
+	sort.sort_slice(index, less)
+
+	for position in 1..<len(index) {
+		if index[position - 1].key == index[position].key do return false
+	}
+
+	return true
+}
+
+// Free the entry table with memory.free_slice. Keep data unchanged while using the payloads.
+// The pin must authenticate the entire file, including its last generation.
+open_ordered_hex :: proc(data: []u8, pin: string, allocator: Allocator) -> (entries: []Entry, ok: bool) {
+	if allocator.procedure == nil do return
+	current, valid := pinned(data, pin)
+	if !valid do return
+	return load(data, current, allocator)
+}
+
+@(private)
+load :: proc(data: []u8, current: Generation, allocator: Allocator) -> (entries: []Entry, ok: bool) {
+	offsets, offset_error := memory.make_slice_non_zeroed(int, current.records, allocator)
+	if offset_error != .None do return
+	defer memory.free_slice(offsets, allocator)
+
+	// Build offsets only from record boundaries. A catalog cannot address a payload interior.
+	prior: Generation
+
+	for prior.end < current.end {
+		next, valid := generation(data, prior.end, prior.records, offsets)
+		if !valid do return
+		prior = next
+	}
+
+	result, error := memory.make_slice_non_zeroed(Entry, current.count, allocator)
+	if error != .None do return
+	complete := false
+	defer if !complete do memory.free_slice(result, allocator)
+
+	for position in 0..<current.count {
+		number := int(bytes.unchecked_get_u32_le(data[current.catalog + 4 * position:]))
+		if number >= current.records do return
+		offset := offsets[number]
+		size   := int(bytes.unchecked_get_u32_le(data[offset + blake3.DIGEST_SIZE:]))
+		_       = memory.bytes_copy(result[position].key[:], data[offset:offset + blake3.DIGEST_SIZE])
+		result[position].data = data[offset + RECORD:offset + RECORD + size]
+	}
+
+	if !unique(result, allocator) do return
+	complete = true
+	return result, true
+}
+
+// Writes the first catalog. The caller owns the returned bytes.
+encode :: proc(entries: []Entry, allocator: Allocator) -> (data: []u8, ok: bool) {
+	return publish(nil, {}, nil, entries, allocator)
+}
+
+// Requires the pin of the complete file. The returned allocation begins with an exact copy of data.
+extend :: proc(data: []u8, pin: string, entries: []Entry, allocator: Allocator) -> (result: []u8, ok: bool) {
+	if allocator.procedure == nil do return
+	current, valid := pinned(data, pin)
+	if !valid do return
+	parent, loaded := load(data, current, allocator)
+	if !loaded do return
+	defer memory.free_slice(parent, allocator)
+	return publish(data, current, parent, entries, allocator)
+}
+
+@(private)
+publish :: proc(data: []u8, current: Generation, parent, entries: []Entry, allocator: Allocator) -> (result: []u8, ok: bool) {
+	if allocator.procedure == nil || len(entries) == 0 || len(entries) > (LIMIT - len(data) - HEADER) / 4 do return
+	if !unique(entries, allocator) do return
+	index, index_error := memory.make_slice_non_zeroed(Index, len(parent), allocator)
+	if index_error != .None do return
+	defer memory.free_slice(index, allocator)
+
+	for entry, position in parent do index[position] = { entry.key, position }
+
+	sort.sort_slice(index, less)
+
+	numbers, number_error := memory.make_slice_non_zeroed(u32, len(entries), allocator)
+	if number_error != .None do return
+	defer memory.free_slice(numbers, allocator)
+	size  := len(data) + HEADER + 4 * len(entries)
+	added := 0
+
+	for entry, position in entries {
+		if len(entry.data) == 0 do return
+		match, found := sort.binary_search(index, Index {key = entry.key}, compare_index)
+		if found {
+			slot := index[match].position
+			if memory.bytes_equal(parent[slot].data, entry.data) {
+				numbers[position] = bytes.unchecked_get_u32_le(data[current.catalog + 4 * slot:])
+				continue
+			}
+		}
+		if len(entry.data) > LIMIT - size - RECORD do return
+		numbers[position] = u32(current.records + added)
+		added += 1
+		size  += RECORD + len(entry.data)
+	}
+
+	output, error := memory.make_slice_non_zeroed(u8, size, allocator)
+	if error != .None do return
+	writer := bytes.writer_make(output)
+	_       = bytes.write_bytes(&writer, data)
+	_       = bytes.write_bytes(&writer, transmute([]u8) MAGIC)
+	_       = bytes.write_u32_le(&writer, VERSION)
+	_       = bytes.write_u32_le(&writer, u32(size - len(data)))
+	_       = bytes.write_u32_le(&writer, u32(added))
+	_       = bytes.write_u32_le(&writer, u32(len(entries)))
+
+	for entry, position in entries {
+		if int(numbers[position]) < current.records do continue
+		_ = bytes.write_bytes(&writer, entry.key[:])
+		_ = bytes.write_u32_le(&writer, u32(len(entry.data)))
+		_ = bytes.write_bytes(&writer, entry.data)
+	}
+
+	for number in numbers do _ = bytes.write_u32_le(&writer, number)
+
+	return output, true
+}
+
+@(private)
+compare_index :: proc "contextless" (left, right: Index) -> int {
+	return memory.bytes_compare(left.key[:], right.key[:])
+}
