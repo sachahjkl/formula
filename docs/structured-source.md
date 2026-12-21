@@ -908,6 +908,8 @@ Compare stored and logical sizes, copy the digest or select **Open code** for a 
 Apply or cancel unfinished input before following a link.
 
 Press **Ctrl+P** for **Perf**. The editor confirms pending draft writes and compiles the checked working graph.
+If the editor still holds a verified index, Perf checks its dependencies and reuses eligible semantic results.
+Perf generates a new image each time. Its timings exclude opening the database for a graph already in memory.
 You can inspect an applied rename before Commit. Unapplied field text must first be applied or cancelled.
 Explore source, IR, assembly and compiler passes. Select **Code** or press **Escape** to return.
 If the selected declaration did not change, Data and Perf preserve the original code row.

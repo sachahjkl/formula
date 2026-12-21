@@ -409,6 +409,34 @@ On the compiler workload, the candidate beat the previous FMDB build in five of 
 In a separate six-order run on CPU 6, all 18 images matched.
 Median user instructions fell from 8.977 to 8.730 billion. User cycles fell from 4.184 to 4.089 billion.
 
+### Semantic reuse in Perf
+
+Build the runner for each thread count. Use the same portable compiler database and pin as above.
+
+```sh
+for n in 1 16; do
+  cpu=6
+  if [ "$n" = 16 ]; then cpu=0-15; fi
+  ./build/formula build tests/build_report_database.fm --release --cache never \
+    -D MEASURE_WORKSPACE=true -D BUILD_THREADS=$n -o build/work-$n
+  taskset -c "$cpu" ./build/work-$n "$database" "$pin" build/work-$n.elf
+done
+cmp build/work-1.elf build/work-16.elf
+```
+
+Open the 612-file graph and build its editor index once. Generate a reference with a full workspace check.
+Alternate the order of six pairs. Compare every workspace executable with the reference outside the timer.
+Total covers workspace load, check and generation. It excludes database opening, indexing and report inspection.
+The workspace and CLI use different reachability roots. Compare images within the same build mode.
+
+| Threads | Answers / complete bodies reused | Check ms: full / reuse | Total ms: full / reuse |
+| ---: | ---: | ---: | ---: |
+| 1 | 79 / 77 | 246.11 / 246.04 | 845.40 / 844.46 |
+| 16 | 14 / 14 | 182.01 / 182.13 | 331.63 / 332.11 |
+
+All 24 images matched. Both references had SHA-256 `64ee0e3f01f62e5812d048ddf5fa1a1856453f839ff9fd413311792c9b857790`.
+The medians show no clear speed gain. Parallel workers check their own bodies without replay.
+
 ### Moving a procedure between compiler modules
 
 Freeze `src/driver` on Linux amd64 with `--release --portable --database`. Use a separate copy for each trial.
