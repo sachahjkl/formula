@@ -778,10 +778,15 @@ formula source edit root.fms --syntax-digest "$pin" --base "$base" \
 Copies get new IDs. Surviving statements, literals and reference tokens keep theirs. Each transaction checks the result before publication.
 
 To move a whole procedure, take both IDs from `.declarations[]` in the JSON report.
-Use `--splice "$anchor=move:$donor"` with two top-level procedures in different files of the same module.
+Use `--splice "$anchor=move:$donor"` with two top-level procedures in different files.
 Both procedures need braced bodies and complete lines ending in a newline. The files must have matching visibility.
 The editor moves the signature, attributes and body after the destination procedure. Leading comments stay in the original file.
 The donor cannot be private to its file. A move fails if a reference resolves to a different declaration.
+To change modules, select a public procedure other than the entry point. Both modules must exist in the graph.
+The editor updates callers and references in the signature and body. It reuses imports by target and adjusts relative paths.
+For example, moving `add` from `calc` to `output` changes `calc.add(2)` to `result.add(2)` if `result` imports `output`.
+Calls inside `output` can now use `add(2)`. The declaration and the name at each call retain their IDs.
+If a required alias conflicts or a local name captures the call, the editor refuses the move.
 
 Choose assignments, calls, local declarations or returns that occupy complete lines in braced blocks.
 End the line with a newline. A trailing comment prevents selection. The compiler cannot splice a whole loop or conditional.
@@ -791,7 +796,7 @@ After a move, use the original IDs for further edits. Read the current path and 
 Copy a value from an initializer, assignment or return, or an operand of a unary, binary or ternary expression.
 Both operations accept multiple lines and complete internal comments.
 Between files of the same module, the editor transfers required explicit imports and reuses matching aliases.
-If an alias names a different module, the transaction fails. Across modules the destination must already resolve the names.
+If an alias names a different module, the transaction fails. For statement transfers across modules, the destination must already resolve the names.
 The checker rejects a change to an indexed binding, including capture by a local name. Review uninstantiated code separately.
 
 Repeat `--splice` for each operation in the transaction. Each ID must exist in the base snapshot. Use each anchor once.
@@ -870,7 +875,7 @@ To move a call into another file, select a statement in the destination procedur
 The selection follows the call. Check the **Called by** row under the callee to see the new caller.
 If you rename the callee again, the editor updates the call in its new file.
 To move a whole procedure, open **Statements**. Select its heading and click **Use as donor**.
-Select a procedure heading in another file of the same module. Click **Move after**.
+Select a procedure heading in another file. Click **Move after**.
 Check the file path above the code and the **Called by** rows under the moved heading.
 To remove the selected statement, click **Delete**. Use **Undo** to restore it.
 Select a heading to rename or fold a declaration. Select a decimal integer by occurrence to change its value.

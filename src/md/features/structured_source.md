@@ -910,12 +910,22 @@ Use captured byte spans across line boundaries. Recompute line offsets from the 
 Use work storage sized by the AST, with iterative traversal for long expressions.
 
 Two top-level procedure IDs in a move select a declaration transfer. Insert the donor after the anchor in
-another file of the same module. Keep the existing move journal so draft replay and merges use the same path.
+another file. Keep the existing move journal so draft replay and merges use the same path.
 Move the signature, body, attributes and their token identities together. Discard prepared registration ranges
 in both files because a range can straddle the changed declaration list. Recheck all bindings, including
 references to file-local helpers. A same-spelled helper in the destination is a different target.
 Keep the public declaration ID selected. Reject mixed statement and declaration endpoints, file-private donors,
 incompatible file visibility and non-top-level procedures. Do not expose deletion or copying through this path.
+
+For a transfer between modules, resolve both ends of each reference before and after relocation.
+Change the qualifier only where module ownership changed. Keep the referenced name token and its public ID.
+A call can become local, need an import or switch imports. The same rule applies to the moved body's dependencies.
+Reuse a destination import by target. Derive a missing path from the captured modules, never from the host.
+Reject moves of the entry point, module-private declarations and references that the new scope cannot preserve.
+Apply qualifier edits together per file before removing unused imports. Never mutate the parent snapshot.
+Index all checkable procedure bodies for graph edits. Demand-driven checking can visit different library
+bodies after a move changes the symbol order. A reference missing from one visit would look like a lost binding.
+Keep executable generation independent of this choice.
 
 ## Delivery and recovery
 

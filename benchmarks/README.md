@@ -270,6 +270,19 @@ Three alternating runs per mode gave these medians:
 | Debug | 2.41 | 258,416 |
 | Release | 2.42 | 258,412 |
 
+### Moving a procedure between compiler modules
+
+Freeze `src/driver` on Linux amd64 with `--release --portable --database`. Use a separate copy for each trial.
+Move `linux_soname_valid` from `commands/link_linux.fm` after `advise_huge_pages` in `checker/program_linux.fm`.
+Use `source edit --in-place` with a description, the original digest and the snapshot from `source show`.
+Time the complete command with GNU time. The three runs took 1.09, 1.08 and 1.08 seconds.
+Median peak RSS was 360,704 KiB. Publication added 39,465 bytes to the 15,905,901-byte database.
+
+Reopen the database. The declaration retained ID `837518623142` and its caller used `checker.linux_soname_valid`.
+Build the database with 16 threads and use that compiler to build the same database with one thread.
+Export the source and build `src/driver` from the export root with the exported collections.
+Use `--release --cache never` each time. All three images matched byte for byte (11,476,280 bytes each).
+
 ## Unicode throughput
 
 The tool measures its own copy of the standard library. Build both variants with the same compiler:
