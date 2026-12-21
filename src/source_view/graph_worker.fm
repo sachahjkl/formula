@@ -7,6 +7,7 @@
 #import "../structured"
 #import "../trace"
 #import "std:bytes"
+#import "std:devenv/history"
 #import "std:hash/blake3"
 #import "std:memory"
 #import "std:storage/objects"
@@ -32,8 +33,14 @@ graph_error :: proc(data: rawptr, record: ^trace.Record) {
 @(private = "file")
 graph_checkpoint :: proc(job: ^Worker, data: []u8, allocator: Allocator) -> ^Checkpoint {
 	parent := job.session.current
+	replacement: ^Checkpoint
 	address: blake3.Digest
 	if parent != nil do address = parent.revision.address
+	if job.request.action == .Amend {
+		replacement = parent
+		address     = replacement.revision.parent
+		parent      = replacement.parent
+	}
 	revision: structured.Revision
 	if job.store != "" {
 		stored, ok := source_files.store_graph(job.store, data, address, allocator)
@@ -43,12 +50,23 @@ graph_checkpoint :: proc(job: ^Worker, data: []u8, allocator: Allocator) -> ^Che
 		snapshot := structured.snapshot_digest(data)
 		revision  = {address = structured.revision_digest(address, snapshot), parent = address, .snapshot}
 	}
-	entry := register_checkpoint(job, revision)
-	if entry == nil do return nil
-	if job.store == "" && entry.data == nil {
-		copy_data, failure := bytes.clone(data, job.session.history.allocator)
-		if failure != .None do return nil
-		entry.data = copy_data
+	copy_data: []u8
+	if job.store == "" {
+		copy_data = bytes.clone(data, job.session.history.allocator) or_else nil
+		if len(copy_data) == 0 do return nil
+	}
+	entry := register_checkpoint(job, revision, replacement)
+	if entry == nil || entry == replacement do return entry
+	if job.store == "" do entry.data = copy_data
+	if replacement != nil && parent != nil {
+		// The old address remains retrievable, but must not appear as a second branch.
+		link := &parent.first
+
+		for link^ != nil && link^ != replacement do link = &link^.sibling
+
+		if link^ == replacement do link^ = replacement.sibling
+		replacement.parent  = nil
+		replacement.sibling = nil
 	}
 	attach_checkpoint(parent, entry)
 	if parent != nil do parent.preferred = entry
@@ -149,31 +167,51 @@ splice_change :: proc(view: Projection, request: Request) -> (change: checker.Sy
 	return change, true
 }
 
+// One arena owns the checked base and all local undo positions until publication or checkout.
+Checked_Graph :: struct {
+	graph: checker.Frozen_Syntax,
+	index: checker.Syntax_Index,
+}
+
+release_working_copy :: proc(job: ^Worker) {
+	if job.workspace != nil {
+		arena := job.workspace^
+		commands.command_arena_release(&arena)
+		job.workspace = nil
+		job.working   = {}
+	}
+	job.dirty      = false
+	job.draft_redo = false
+}
+
+@(private = "file")
+new_workspace :: proc() -> (owner: ^memory.Arena, ok: bool) {
+	arena := commands.command_arena_reserve() or_return
+	defer if !ok do commands.command_arena_release(&arena)
+	owner  = memory.arena_allocate(&arena, memory.Arena) or_return
+	owner^ = arena
+	return owner, true
+}
+
 @(private)
 update_graph :: proc(job: ^Worker, scratch: Allocator) -> string {
-	request  := job.request
-	splicing := splice_edit(request.action)
-	editing  := splicing || request.action == .Rename || request.action == .Replace
+	request   := job.request
+	splicing  := splice_edit(request.action)
+	editing   := splicing || request.action == .Rename || request.action == .Replace
+	recording := request.action == .Commit || request.action == .Amend
 	if request.action == .Operator || request.action == .Idle do return "Unsupported graph action."
-	if job.saved != nil && (editing || request.action == .Save) do return "Copy saved. This session is now read-only."
-	arena, reserved := commands.command_arena_reserve()
-	if !reserved do return "Cannot reserve graph workspace."
-	defer commands.command_arena_release(&arena)
-	allocator := memory.arena_allocator(&arena)
-	entry, data, loaded := graph_input(job, allocator)
-	if !loaded do return "Revision unavailable or corrupt."
-	graph: checker.Frozen_Syntax
-	valid: bool
-	if request.action == .Load {
-		graph, valid = checker.read_frozen_syntax(data, job.syntax_digest, allocator)
-	} else {
-		graph, valid = checker.read_syntax_revision(data, entry.revision, allocator, nil, editing && !splicing)
-	}
-	if !valid do return "Invalid graph or incorrect trusted digest."
+	if job.saved != nil && (editing || recording || request.action == .Save) do return "Copy saved. This session is now read-only."
+	if recording && !job.dirty do return "No pending changes."
+	if request.action == .Amend && !job.can_amend do return "Select a change without descendants to amend it."
+	if job.dirty && (request.action == .Branch || request.action == .Save) do return "Commit or undo the working changes first."
 	if request.action == .Save {
-		if !objects.write_new(job.output, data, allocator) do return "Cannot create the output. Use a new file name."
-		job.saved  = entry
-		job.status = "Copy saved. This session is now read-only."
+		entry, data, loaded := graph_input(job, scratch)
+		if !loaded do return "Revision unavailable or corrupt."
+		if !objects.write_new(job.output, data, scratch) do return "Cannot create the output. Use a new file name."
+		if job.workspace != nil do history.discard_redo(&job.working)
+		job.draft_redo = false
+		job.saved      = entry
+		job.status     = "Copy saved. This session is now read-only."
 		return ""
 	}
 	failure := Graph_Error {allocator = scratch, message = "Cannot check this graph."}
@@ -187,25 +225,78 @@ update_graph :: proc(job: ^Worker, scratch: Allocator) -> string {
 	defer checker.run_modify_on_ir = previous_modify
 	checker.run_on_ir        = ir.interpret_run
 	checker.run_modify_on_ir = ir.interpret_run_modify
-	index, checked := commands.graph_index(&graph, job.output, streams, &arena)
-	if !checked do return failure.message
+	draft    := job.working
+	entry    := job.session.current
+	checkout := request.action == .Load
+	if request.action == .Undo {
+		checkout = !history.undo(&draft)
+	} else if request.action == .Redo {
+		checkout = !history.redo(&draft)
+		if checkout && job.dirty do return "No working change to redo."
+	}
+	arena := job.workspace
+	fresh := checkout || arena == nil
+	if fresh {
+		reserved: bool
+		arena, reserved = new_workspace()
+		if !reserved do return "Cannot reserve graph workspace."
+	}
+	mark     := memory.arena_mark(arena)
+	accepted := false
+	defer {
+		if !accepted {
+			if fresh {
+				rejected := arena^
+				commands.command_arena_release(&rejected)
+			} else do memory.arena_reset(arena, mark)
+		}
+	}
+	allocator := memory.arena_allocator(arena)
+	data: []u8
+	state: ^Checked_Graph
+	checked: bool
+	if fresh {
+		state = memory.arena_allocate(arena, Checked_Graph) or_else nil
+		if state == nil do return "Cannot allocate the base graph."
+		entry, data, checked = graph_input(job, allocator)
+		if !checked do return "Revision unavailable or corrupt."
+		if request.action == .Load {
+			state.graph, checked = checker.read_frozen_syntax(data, job.syntax_digest, allocator, true)
+		} else {
+			state.graph, checked = checker.read_syntax_revision(data, entry.revision, allocator, nil, true)
+		}
+		if !checked do return "Invalid graph or incorrect trusted digest."
+		state.index, checked = commands.graph_index(&state.graph, job.output, streams, arena)
+		if !checked do return failure.message
+		draft, checked = history.open(state, allocator)
+		if !checked do return "Cannot allocate the working copy."
+	} else {
+		state = history.current(&draft)
+	}
+	original := &state.index
+	if editing {
+		candidate, allocated := memory.arena_allocate(arena, Checked_Graph)
+		if !allocated do return "Cannot allocate a working change."
+		candidate.graph = state.graph
+		state = candidate
+	}
 	if splicing {
 		change, selected := splice_change(job.view, request)
 		if !selected {
 			return "Select a donor expression and a destination expression." if request.action == .Copy_Expression else
 			"Select a statement and, for copy or move, a donor statement."
 		}
-		data, index, checked = commands.check_graph_edit(&graph, &index, index.items, {change}, job.output, streams, &arena)
+		state.index, checked = commands.apply_graph_edit(&state.graph, original, original.items, {change}, job.output, streams, arena)
 		if !checked do return failure.message
 	} else if editing {
 		change, selected := graph_change(job.view, request)
 		if !selected do return "Select a declaration or integer and enter a different value."
-		items, edited := structured.edit_expressions(index.items, {change}, allocator)
+		items, edited := structured.edit_expressions(original.items, {change}, allocator)
 		if !edited do return "Invalid declaration name or integer."
-		data, index, checked = commands.check_graph_edit(&graph, &index, items, nil, job.output, streams, &arena)
+		state.index, checked = commands.apply_graph_edit(&state.graph, original, items, nil, job.output, streams, arena)
 		if !checked do return failure.message
 	}
-	count := len(index.bindings.declarations)
+	count := len(state.index.bindings.declarations)
 	if count == 0 do return "No indexed declarations in this graph."
 	if !prepare_folds(job, count) do return "Cannot allocate fold state."
 	root := job.session.graph_root
@@ -227,28 +318,36 @@ update_graph :: proc(job: ^Worker, scratch: Allocator) -> string {
 	} else if request.action == .Move_After {
 		occurrence = request.donor
 	}
-	view, prepared := project_graph(&graph, &index, job.session.folded, root, selection, occurrence, mode, scratch)
+	view, prepared := project_graph(&state.graph, &state.index, job.session.folded, root, selection, occurrence, mode, scratch)
 	if !prepared do return "Cannot display this graph."
 	if preparation_error := prepare_view(&view, scratch); preparation_error != "" do return preparation_error
-	if entry == nil || editing {
-		// After an edit the in-memory graph can still borrow bytes from its parent.
-		if editing && job.store != "" {
-			pin         := blake3.digest_hex(blake3.hash_bytes(data))
-			graph, valid = checker.read_frozen_syntax(data, string(pin[:]), allocator)
-			if !valid do return "Cannot reopen the edited graph."
-		}
+	if recording {
+		data, checked = checker.encode_working_copy(&state.graph, request.action == .Amend, arena)
+		if !checked do return "Cannot encode the working copy."
+	}
+	if entry == nil || recording {
 		entry = graph_checkpoint(job, data, allocator)
 		if entry == nil do return "Cannot store the graph revision."
-	} else if request.action == .Undo {
+	} else if checkout && request.action == .Undo {
 		attach_checkpoint(entry, job.session.current)
 		entry.preferred = job.session.current
 	} else if request.action == .Branch {
 		if !navigate(&job.session, .Branch) do return "Revision unavailable."
+		history.discard_redo(&draft)
 	}
+	if editing && !history.apply(&draft, state) do return "Cannot retain the working change."
+	accepted = true
+	if fresh do release_working_copy(job)
+	job.workspace  = arena
+	job.working    = draft
+	job.dirty      = history.dirty(&draft)
+	job.draft_redo = history.can_redo(&draft)
+	job.can_amend  = entry.revision.parent != (blake3.Digest {}) && entry.revision.second_parent == (blake3.Digest {}) && entry.first == nil
+	if len(data) != 0 do job.digest = blake3.digest_hex(blake3.hash_bytes(data))
+	if recording do release_working_copy(job)
 	entry.analysis.status   = "Check passed"
 	job.session.current     = entry
 	job.session.graph_root  = root
 	job.session.splice_mode = mode
-	job.digest = blake3.digest_hex(blake3.hash_bytes(data))
 	return publish_view(job, view, scratch)
 }

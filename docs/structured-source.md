@@ -142,7 +142,7 @@ If you lose the initial snapshot, recover it from the store:
 ./formula source checkout history --revision "$address" --syntax-digest "$pin" -o recovered.fms
 ```
 
-After an edit, record the new address and digest. Use them together to resume that revision.
+After Commit or Amend, record the new address and digest. Use them together to resume that revision.
 If a destination exists, choose another name. A failed save leaves the existing file intact.
 To build the archive from a checkout, run `./build/formulatool package --structured`.
 The command writes the archive and its checksum to `build/dist-structured/`.
@@ -720,10 +720,23 @@ Select the destination. For an expression, click **Copy here**. For a statement,
 To remove the selected statement, click **Delete**. Use **Undo** to restore it.
 Select a heading to rename or fold a declaration. Select a decimal integer by occurrence to change its value.
 Select a **Called by** or **Used by** row to jump to the owner of the reference.
-The editor checks each change before recording it. If a check fails, the previous revision stays selected.
+**Apply** checks a gesture and updates the working copy in memory. A failed check keeps the last valid working copy.
+Use **Undo** and **Redo** for local edits. Applying another edit after Undo clears local Redo.
+The address and digest in **Details** identify the last recorded revision. Closing the editor discards uncommitted edits.
 
-Use **Undo** and edit again to create a branch. At the parent, use **Next branch** and **Redo** to select a child.
-Without `--store`, the editor keeps each complete snapshot in memory until the session ends.
+1. Apply as many edits as needed, including edits in different files.
+2. Select **Commit** or press **Ctrl Enter** to record them together as one child revision.
+3. To correct that change, apply more edits. Select **Amend** or press **Ctrl Shift Enter**.
+
+Amend replaces the selected change in this session. It preserves the parent and change number.
+It is unavailable for the initial revision, merges and revisions with visible children.
+With a store, retain the previous address and digest to reopen the superseded revision.
+After recording, **Undo** returns to the parent. Commit a different edit there to create a sibling.
+Use **Branch** at the parent to select a child, then **Redo** to open it.
+
+Use `--store` for portable packs. For a single-file database, omit `--store`.
+Without a store, Commit and Amend keep the history in memory. They leave the input file intact.
+Commit or undo pending changes before exporting. Closing without saving loses the in-memory history.
 Use **Save copy** to write the selected snapshot once. The session then becomes read-only.
 Keep the displayed **BLAKE3** digest for that snapshot. With a store, also keep its **Address**.
 

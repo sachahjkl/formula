@@ -119,7 +119,7 @@ Keep `*_linux.fm`, `*_windows.fm`, `*_modus.fm` and other platform suffixes. A s
 | `src/structured/reach.fm` | `std:lang/source/query`: callers, dependencies, trace and ownership over supplied references. |
 | `src/structured/history.fm`, `src/source_files/{files,revisions}.fm` | `std:storage/{objects,pack,index,revisions}`: generic bytes, object publication, recovery, parents and references. Move source validation to the codec. |
 | `src/source_view/{dependencies,symbols,folds}.fm` | Extract reusable indexes to `std:devenv/{dependencies,symbols,folding}`. Keep Formula-specific row construction in the workspace. |
-| `src/source_view/{worker,graph_worker,graph_projection,store,model}.fm` | `src/source/workspace`: selection by ID, validation, transaction coordination, query results, invalidation and immutable projections. Extract generic undo, redo and branch selection to `std:devenv/history` when shared. |
+| `src/source_view/{worker,graph_worker,graph_projection,store,model}.fm` | `src/source/workspace`: selection by ID, validation, transaction coordination, query results, invalidation and immutable projections. `std:devenv/history` owns local undo and redo. Published branch selection still lives in the editor. |
 | `src/source_view/{canvas,connection,map,zoom,panels,style,view}.fm` | `src/source/view`: application layout, commands, menus, theme and camera. Evaluate `std:ui/{graph,code}` for reusable rendering. Check Trame first for controls shared by Froment applications. |
 
 These are responsibility boundaries. Start with files in the parent when there is no independent API.

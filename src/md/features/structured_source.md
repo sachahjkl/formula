@@ -273,8 +273,17 @@ Acceptance: enter 100 characters, undo a gesture and restart after draft recover
 Record once, amend twice, then start a new change. The visible history must contain exactly two logical changes after A.
 Check that the superseded revisions remain recoverable and a concurrent reader still sees its original bytes.
 Do not count storage generations or editor checkpoints as logical changes.
-The current graph editor still creates a checkpoint on Apply. Ordered CLI steps preserve intermediate generations.
-Neither implements named amendments yet.
+The graph editor first separates checked working states from explicit Commit and Amend actions.
+Keep one checked graph and index per undo position in a worker arena. Share unchanged files with the preceding state.
+`std:devenv/history` owns the working copy cursor and redo path. It borrows immutable values from the caller.
+The worker previews navigation with a local cursor and accepts edits only after validation and projection succeed.
+Apply checks the candidate without encoding a snapshot. Failure keeps the previous projection and working state.
+Undo and Redo move within the draft before navigating published history. A new edit drops the draft redo path.
+Commit encodes once against the base. Amend replaces the current leaf using the same parent and visible change number.
+Reject amendment of a root, a merge or a change with visible descendants. Keep the old immutable bytes reachable by address.
+Save copy exports the committed state. Refuse it while a draft is pending.
+This first step uses session-local change numbers. Durable change names, invalid drafts and crash recovery remain separate work.
+The compact document editor and ordered CLI steps retain their existing checkpoint behavior.
 
 ### Interchange with Git and plain text
 
