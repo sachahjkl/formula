@@ -1,0 +1,100 @@
+#module source_view
+
+#import "../checker"
+#import "../source/workspace"
+#import "std:hash/blake3"
+#import "std:memory"
+#import "std:os"
+#import "std:storage/objects"
+#import "std:strings"
+#import "std:text/unicode"
+#import "std:text/utf8"
+
+@(private = "file")
+HISTORY_DESCRIPTION_GRAPHEMES :: 96
+@(private = "file")
+HISTORY_DESCRIPTION_BYTES :: 512
+
+@(private = "file")
+history_description :: proc(description: string, allocator: Allocator) -> (text: string, ok: bool) {
+	buffer: [HISTORY_DESCRIPTION_BYTES]u8
+	limit := min(len(description), len(buffer))
+	if limit < len(description) {
+		for limit > 0 && !utf8.rune_start(description[limit]) do limit -= 1
+	}
+	length   := 0
+	clusters := utf8.decode_grapheme_iterator_make(description[:limit])
+
+	for position in 0..<HISTORY_DESCRIPTION_GRAPHEMES {
+		cluster, _ := utf8.decode_grapheme_iterate(&clusters) or_break
+		// The last cluster of a clipped prefix has no verified end.
+		if clusters.byte_pos == limit && limit < len(description) {
+			length += copy(buffer[length:], transmute([]u8) "…")
+			break
+		}
+		code_point, _ := utf8.decode_rune(cluster)
+		if unicode.is_control(code_point) || code_point == 0x2028 || code_point == 0x2029 do cluster = " "
+		if len(cluster) > len(buffer) - length - len("…") ||
+		(position == HISTORY_DESCRIPTION_GRAPHEMES - 1 && clusters.byte_pos < len(description)) {
+			length += copy(buffer[length:], transmute([]u8) "…")
+			break
+		}
+		length += copy(buffer[length:], transmute([]u8) cluster)
+	}
+
+	text, error := strings.clone(string(buffer[:length]), allocator)
+	return text, error == .None
+}
+
+@(private)
+release_history :: proc(job: ^Worker) {
+	job.generations   = nil
+	job.history_error = ""
+	memory.growing_arena_destroy(&job.history_storage)
+}
+
+@(private)
+load_history :: proc(job: ^Worker) -> string {
+	release_history(job)
+	if !job.in_place || job.session.current == nil do return "Open a database in place to view its history."
+	temporary := os.heap_allocator()
+	data      := objects.read_bounded(job.input, checker.MAX_FROZEN_BYTES, temporary)
+	if len(data) == 0 do return "Cannot read the database history."
+	defer memory.free_slice(data, temporary)
+	history, verified := workspace.history(data, string(job.digest[:]), temporary)
+	if !verified do return "Cannot verify the database history with this session's digest."
+	defer memory.free_slice(history, temporary)
+
+	job.history_storage = memory.growing_arena_make(temporary)
+	retained := false
+	defer if !retained do release_history(job)
+	allocator   := memory.growing_arena_allocator(&job.history_storage)
+	rows, error := memory.make_slice_non_zeroed(Generation_Row, len(history), allocator)
+	if error != .None do return "Cannot allocate the database history."
+
+	for index in 0..<len(history) {
+		entry    := &history[index]
+		digest   := blake3.digest_hex(entry.digest)
+		revision := blake3.digest_hex(entry.head.address)
+		row      := Generation_Row {kind = entry.kind, generation = index + 1, draft_sequence = entry.head.draft.sequence}
+		if entry.kind == "commit" || entry.kind == "amend" {
+			copied: bool
+			row.description, copied = history_description(entry.head.change.description, allocator)
+			if !copied do return "Cannot allocate a history description."
+		}
+		row.digest   = strings.clone(string(digest[:]), allocator) or_else ""
+		row.revision = strings.clone(string(revision[:]), allocator) or_else ""
+		if row.digest == "" || row.revision == "" do return "Cannot allocate the history digests."
+		rows[index] = row
+	}
+
+	job.generations = rows
+	retained        = true
+	return ""
+}
+
+// Publish only history fields. An editor request can replace the signal during the read.
+process_history :: proc(job: ^Worker) {
+	job.history_error = load_history(job)
+	_, _ = job.signal.compare_exchange(HISTORY_SIGNAL, 0, .Release, .Relaxed)
+}

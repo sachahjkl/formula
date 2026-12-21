@@ -1,0 +1,202 @@
+#module structured_history_worker
+
+#import "formula:source_view"
+#import "std:hash/blake3"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:storage/database"
+#import "std:strings"
+#import "std:temporal"
+#import "std:testing"
+#import "std:text/utf8"
+
+INPUT :: "root.fms"
+
+source_command :: proc(test: ^testing.T, folder: string, allocator: Allocator, arguments: ..string, loc := #caller_location) -> (output: string, ok: bool) {
+	compiler, found := os.lookup_env("FORMULA_TEST_BIN")
+	if !testing.expect(test, found && path.is_absolute(compiler), loc = loc) do return
+	command, error := memory.make_slice_non_zeroed(string, len(arguments) + 2, allocator)
+	if !testing.expect_value(test, error, memory.Allocator_Error.None, loc) do return
+	command[0], command[1] = compiler, "source"
+	_    = copy(command[2:], arguments)
+	log := path.join(folder, "command-output")
+	file, open_error := os.open(log, {.Create, .Trunc, .Write})
+	if !testing.expect_value(test, open_error, os.Error.None, loc) do return
+	defer _ = os.close(file)
+	child, start_error := os.process_start({.command, working_dir = folder, stdin = os.null_file, stdout = file, stderr = file, kill_tree = true})
+	if !testing.expect_value(test, start_error, os.Error.None, loc) do return
+	defer _ = os.process_close(&child)
+	state, wait_error := os.process_wait(&child, 30 * temporal.Second)
+	if !testing.expect_value(test, wait_error, os.Error.None, loc) do return
+	data, read_error := os.read_entire_file(log, allocator)
+	if !testing.expect_value(test, read_error, os.Error.None, loc) do return
+	return strings.trim_space(string(data)), testing.expect(test, state.exit_code == 0, string(data), loc)
+}
+
+worker_request :: proc(test: ^testing.T, job: ^source_view.Worker, request: source_view.Request, allocator: Allocator, expected := true, loc := #caller_location) -> bool {
+	job.request = request
+	updated    := source_view.process(job, allocator)
+	return testing.expectf(test, updated == expected && job.failed != expected, "{}: {}", request.action, job.status, loc = loc)
+}
+
+expect_preserved_history_view :: proc(test: ^testing.T, job: ^source_view.Worker, expected := true, loc := #caller_location) -> bool {
+	selected    := job.view.selected
+	rows        := raw_data(job.view.rows)
+	workspace   := job.workspace
+	digest      := job.digest
+	description := job.restored_description
+	field       := job.restored_field
+	dirty, redo, saved     := job.dirty, job.draft_redo, job.draft_saved
+	action, status, failed := job.request.action, job.status, job.failed
+	job.signal.store(2, .Release)
+	source_view.process_history(job)
+	if !testing.expect(test, (job.history_error == "") == expected && job.signal.load(.Acquire) == 0, job.history_error, loc) do return false
+	if !testing.expect(test, job.request.action == action && job.status == status && job.failed == failed,
+		"Keep the previous editor result while reading history", loc) do return false
+	return testing.expect(test, job.view.selected == selected && raw_data(job.view.rows) == rows &&
+		job.workspace == workspace && job.digest == digest && job.restored_description == description &&
+		job.restored_field == field && job.dirty == dirty && job.draft_redo == redo && job.draft_saved == saved,
+		"Keep the current graph, selection and draft while reading history", loc)
+}
+
+@(test)
+read_worker_history :: proc(test: ^testing.T) {
+	storage := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&storage)
+	allocator     := memory.growing_arena_allocator(&storage)
+	folder, error := os.make_directory_temp("", "formula-worker-history-*")
+	if !testing.expect_value(test, error, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+
+	source := "#module app\nmain :: proc() -> int { return 7 }\n"
+	if !testing.expect_value(test, os.write_entire_file(path.join(folder, "main.fm"), transmute([]u8) source), os.Error.None) do return
+	pin, frozen := source_command(test, folder, allocator, "freeze", "main.fm", "--portable", "--database", "-o", INPUT)
+	if !frozen do return
+	input := path.join(folder, INPUT)
+	job   := source_view.Worker {.input, in_place = true, syntax_digest = pin}
+	job.session.history.allocator = allocator
+	defer source_view.release_working_copy(&job)
+
+	if !expect_preserved_history_view(test, &job, false) do return
+	copy_session := source_view.Worker {.input, output = path.join(folder, "copy.fms"), syntax_digest = pin}
+	copy_session.session.history.allocator = allocator
+	defer source_view.release_working_copy(&copy_session)
+	if !worker_request(test, &copy_session, { action = .Load }, allocator) ||
+	!expect_preserved_history_view(test, &copy_session, false) do return
+
+	if !worker_request(test, &job, { action = .Load }, allocator) do return
+	if !testing.expect_value(test, len(job.generations), 0) do return
+	bad_save := source_view.Request {action = .Save_Draft, pending = {target = 0xffffffffffffffff}}
+	if !worker_request(test, &job, bad_save, allocator, false) || !expect_preserved_history_view(test, &job) do return
+	if !testing.expect_value(test, len(job.generations), 1) do return
+	if !testing.expect_value(test, job.generations[0].digest, pin) do return
+	integer: source_view.Row
+
+	for row in job.view.rows {
+		if row.kind == .Integer && row.value == 7 do integer = row
+	}
+
+	if !testing.expect(test, integer.occurrence != 0, "Select the initial integer") do return
+	declaration := integer.declaration
+	replace     := source_view.Request {action = .Replace, .declaration, occurrence = integer.occurrence, text = "8"}
+	job.request  = replace
+	job.signal.store(1, .Release)
+	source_view.process_history(&job)
+	if !testing.expect(test, job.history_error == "" && job.signal.load(.Acquire) == 1 && job.request.action == .Replace && job.request.text == "8",
+		"Completing a history read keeps the newer editor request") do return
+	job.signal.store(0, .Release)
+	if !worker_request(test, &job, replace, allocator) do return
+	clusters, repeat_error := strings.repeat("e\u0301", 240, allocator)
+	if !testing.expect_value(test, repeat_error, memory.Allocator_Error.None) do return
+	description, join_error := strings.concatenate({"First\r\nline\t\u0085\u2028", clusters}, allocator)
+	if !testing.expect_value(test, join_error, memory.Allocator_Error.None) do return
+	if !worker_request(test, &job, { action = .Commit, .declaration, .description }, allocator) do return
+	if !testing.expect_value(test, len(job.generations), 0) || !expect_preserved_history_view(test, &job) do return
+	if !testing.expect_value(test, len(job.generations), 2) do return
+	commit_pin := job.digest
+
+	replace.text = "9"
+	if !worker_request(test, &job, replace, allocator) do return
+	replace.text = "10"
+	if !worker_request(test, &job, replace, allocator) do return
+	if !worker_request(test, &job, { action = .Undo, .declaration, occurrence = integer.occurrence }, allocator) do return
+	field := source_view.Pending_Field {target = integer.occurrence, text = "12x", anchor = 1, caret = 3}
+	save  := source_view.Request {action = .Save_Draft, .declaration, description = "Draft description", pending = field}
+	if !worker_request(test, &job, save, allocator) do return
+	if !testing.expect_value(test, len(job.generations), 0) || !expect_preserved_history_view(test, &job) do return
+	if !testing.expect(test, job.dirty && job.draft_redo && job.draft_saved, "Keep the saved draft and its Redo") do return
+	pending_pin := job.digest
+	source_view.release_working_copy(&job)
+	if !testing.expect_value(test, len(job.generations), 0) do return
+
+	saved_pin := string(pending_pin[:])
+	resumed   := source_view.Worker {.input, in_place = true, syntax_digest = saved_pin, resume_draft = true}
+	stale     := source_view.Worker {.input, in_place = true, syntax_digest = saved_pin, resume_draft = true}
+	resumed.session.history.allocator = allocator
+	stale.session.history.allocator   = allocator
+	defer source_view.release_working_copy(&resumed)
+	defer source_view.release_working_copy(&stale)
+	if !worker_request(test, &resumed, { action = .Load }, allocator) || !worker_request(test, &stale, { action = .Load }, allocator) do return
+	if !expect_preserved_history_view(test, &resumed) || !expect_preserved_history_view(test, &stale) do return
+	if !testing.expect(test, resumed.restored_field == field && resumed.restored_description == save.description &&
+		resumed.draft_redo && resumed.view.rows[resumed.view.selected].value == 9, "Keep the pending field, description and undo cursor") do return
+	redo := source_view.Request {action = .Redo, .declaration, occurrence = integer.occurrence}
+	if !worker_request(test, &resumed, redo, allocator) do return
+	if !testing.expect_value(test, resumed.view.rows[resumed.view.selected].value, u64(10)) do return
+	marks, marks_error := strings.repeat("\u0301", 600, allocator)
+	if !testing.expect_value(test, marks_error, memory.Allocator_Error.None) do return
+	amend_description, amend_error := strings.concatenate({"Review: e", marks, " done"}, allocator)
+	if !testing.expect_value(test, amend_error, memory.Allocator_Error.None) do return
+	if !worker_request(test, &resumed, { action = .Amend, .declaration, description = amend_description }, allocator) do return
+	if !testing.expect_value(test, len(resumed.generations), 0) do return
+	amend_pin := resumed.digest
+
+	if !expect_preserved_history_view(test, &stale, false) do return
+	if !testing.expect_value(test, len(stale.generations), 0) || !worker_request(test, &stale, redo, allocator) do return
+	if !testing.expect_value(test, stale.view.rows[stale.view.selected].value, u64(10)) do return
+
+	save.description = "Discard this draft"
+	if !worker_request(test, &resumed, save, allocator) do return
+	last_save_pin := resumed.digest
+	discard_pin, discarded := source_command(test, folder, allocator, "discard-draft", INPUT, "--in-place", "--syntax-digest", string(last_save_pin[:]))
+	if !discarded do return
+
+	final := source_view.Worker {.input, in_place = true, syntax_digest = discard_pin}
+	final.session.history.allocator = allocator
+	defer source_view.release_working_copy(&final)
+	if !worker_request(test, &final, { action = .Load }, allocator) || !expect_preserved_history_view(test, &final) do return
+	kinds     := ["initial", "commit", "save-draft", "amend", "save-draft", "discard-draft"]
+	pins      := [pin, string(commit_pin[:]), saved_pin, string(amend_pin[:]), string(last_save_pin[:]), discard_pin]
+	sequences := u64.[0, 0, 1, 0, 1, 0]
+	rows      := final.generations
+	if !testing.expect_value(test, len(rows), len(kinds)) do return
+	data, read_error := os.read_entire_file(input, allocator)
+	if !testing.expect_value(test, read_error, os.Error.None) do return
+
+	for row, index in rows {
+		if !testing.expect(test, row.generation == index + 1 && row.kind == kinds[index] && row.digest == pins[index] &&
+			row.draft_sequence == sequences[index] && len(row.revision) == 2 * blake3.DIGEST_SIZE, "List physical generations in verified order") do return
+		if _, restored := database.recover(data, row.digest); !testing.expect(test, restored, "Recover a prefix with the displayed digest") do return
+	}
+
+	testing.expect(test, rows[0].revision != rows[1].revision && rows[1].revision == rows[2].revision &&
+		rows[1].revision != rows[3].revision && rows[3].revision == rows[4].revision &&
+		rows[4].revision == rows[5].revision, "Keep logical revisions separate from physical generations")
+	testing.expect_value(test, rows[2].description, "")
+	testing.expect_value(test, rows[4].description, "")
+	testing.expect_value(test, rows[5].description, "")
+	testing.expect_value(test, rows[3].description, "Review: …")
+	visible     := rows[1].description
+	count, _, _ := utf8.grapheme_count(visible)
+	prefix      := "First line   "
+	testing.expect(test, strings.has_prefix(visible, prefix) && strings.has_suffix(visible, "…") && count <= 96,
+		"Replace control characters and limit the displayed graphemes")
+	if strings.has_prefix(visible, prefix) {
+		clusters := utf8.decode_grapheme_iterator_make(visible[len(prefix):])
+
+		for cluster in utf8.decode_grapheme_iterate(&clusters) {
+			testing.expect(test, cluster == "e\u0301" || cluster == "…", "Keep each grapheme whole")
+		}
+	}
+}

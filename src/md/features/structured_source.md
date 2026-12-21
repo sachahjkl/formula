@@ -400,6 +400,25 @@ The first save pays for preparing the next index. The second save can use it wit
 The second save took 75.1% less time at the median. Both runners reproduced the initial and renamed executables.
 The session retains one copy of each appended generation and two indexes. It releases both indexes and the file bytes on Commit or Amend.
 
+### Recover the compiler from history
+
+The database from the second comparison grew to 90,812,433 bytes after two draft saves and Commit.
+On Linux, `strace -e read,pread64` showed one read of those bytes and one end-of-file check for `source history`.
+Recover each of the four reported prefixes. Compare its size and bytes with the original prefix, then build it directly.
+The initial generation and both drafts reproduced the initial executable. The fourth reproduced the renamed compiler.
+The comparison used the same compiler binary for all four builds and disabled the build cache.
+
+On the same input and CPU 6, the release runner read and verified four generations in 152.429 ms at the median.
+The maximum was 246.896 ms over nine trials after two warmups. The timer excludes formatting and rendering.
+These measurements include checking every physical record length, even for retired records outside the selected catalog tails.
+Each trial compared all four prefix digests with the worker's saved digests.
+
+For a separate size check, commit one 8 MiB ASCII description and append 512 draft saves with the same published revision.
+The 8,638,630-byte database produced 514 JSON rows. Their descriptions totaled 8,388,608 bytes.
+GNU time reported 24,168 KiB peak resident memory for the release CLI on Linux. Only the commit row emitted the description.
+On Linux, inject ENOMEM during growth of the row buffer and its exact-size retry.
+Expect exit status 1 and a single JSON diagnostic. If all further allocations fail, even the diagnostic can be unavailable.
+
 ### Interchange with Git and plain text
 
 One representation owns a given working revision. Avoid two independently writable mirrors with implicit last-writer-wins synchronization.

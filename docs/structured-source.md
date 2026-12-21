@@ -101,6 +101,31 @@ To create a child, use an edit with `--description` alone. Each creation gets a 
 After the first named change, every edit requires one of these choices. Neither accepts `--step`.
 The `previous` command follows physical generations, including amendments. Use the returned digest to inspect the restored file.
 
+### Find and recover a generation
+
+Use the latest trusted digest to list generations from oldest to newest:
+
+```sh
+formula source history project.fms --syntax-digest "$updated"
+formula source history project.fms --syntax-digest "$updated" --format json
+```
+
+In the JSON output, select a row from `generations`. Copy its `blake3` value to `pin`.
+The `description` field contains the published description on `commit` and `amend` rows. Other rows leave it empty.
+Use the digest of the file prefix, not the revision key. Several draft saves can share one revision.
+
+```sh
+formula source recover project.fms --syntax-digest "$pin" -o selected.fms
+formula source inspect selected.fms --syntax-digest "$pin"
+```
+
+The copy contains all generations through the selected row. The original file stays unchanged.
+If the selected row contains a draft, use `--resume-draft` to edit it. Builds still use the published program.
+
+In the in-place editor, press Ctrl+H or click **History** in the Symbols sidebar.
+The newest generation appears first. Select a row and click **Copy digest** or press Ctrl+C.
+Press Escape to return to the code. Your pending input, selection and undo history stay in place.
+
 ### Publish from the editor
 
 On Linux or Windows, open a database with its current trusted digest:

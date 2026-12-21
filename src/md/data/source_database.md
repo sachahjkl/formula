@@ -56,6 +56,32 @@ Only a new integer can differ at that point. Reject a difference in a declaratio
 Validate these edits with the ordinary checker. Keep the splice journal across the scalar update.
 The directory merge path only represents scalar changes in its common ancestor. Keep its stricter replay check.
 
+### Generation history
+
+Use the same verified sequence for the editor and `source history INPUT --syntax-digest PIN`.
+List physical generations oldest first. Distinguish initial, edit, commit, amend, save-draft and discard-draft.
+Classify each row in the history verifier. Keep the revision and its logical parent separate from the previous workspace operation.
+An amendment that restores identical program bytes still has a physical generation. Never group rows by snapshot.
+Hash the successive byte ranges once. Finalize a copy of the running hash at each boundary.
+Verify the last digest against the trusted pin and validate the whole chain before exposing any row.
+Check every physical record length against the index, including records outside the catalog tails.
+Reuse the preceding verified program and change only for the same key, address and length in immutable input.
+An equal key at another address still needs verification. A separate copy can have damaged bytes.
+Format each row into a reusable buffer before emitting anything. Keep the largest capacity for the output pass.
+An allocation failure during formatting cannot leave an unfinished JSON array on standard output.
+Emit one verified row at a time. Include the published description only on commit and amend rows.
+Each row's digest works with `source recover`. A history read must not replay drafts, disclose pending input or decode syntax.
+Only the selected prefix needs a full syntax check when the user builds it.
+
+Open History on demand from the editor sidebar. Use the worker's current trusted digest.
+Keep only display rows after verification. Release the input bytes and temporary tables on the worker.
+Show the newest row first and draw only visible rows. Keep the selected code, pending field and undo cursor unchanged.
+Invalidate the rows on publication. Never show an old list as the history of a new digest.
+History owns a separate result and error. It cannot reset a diagnostic buffer or acknowledge an unsuccessful save.
+While its read runs, the worker can write only those history fields. Closing the panel returns input to the editor immediately.
+If an edit replaces a pending read, completing the read must not clear the edit request.
+Consume a close event inside the panel. Keep read errors visible there, including when opened from the dependency map.
+
 ### Description-only amendments
 
 Verify the whole-file pin, snapshot, current head and file directory under the same lock as a code edit.

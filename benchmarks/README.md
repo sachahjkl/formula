@@ -21,6 +21,8 @@ The release worker measures a batch of 80 deletions and a compiler rename withou
 It compares private and in-place publication. A separate trial saves two drafts, reopens the second and commits it.
 Each table reports nine trials in nanoseconds after two warmups. The last two rows give the median and maximum.
 The runner checks the initial, saved, resumed and exported programs by comparing executables.
+`history_ns` includes reading the file and verifying all four generations after Commit. It excludes formatting.
+The runner compares each generation digest with the digest that the worker reported at publication.
 See [worker measurements](../src/md/features/structured_source.md#worker-measurements) for timing boundaries and reference results.
 
 ## Unicode throughput

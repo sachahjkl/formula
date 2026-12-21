@@ -1,10 +1,204 @@
 #module structured_history
 
+#import "formula:source/workspace"
 #import "formula:structured"
+#import "std:bytes"
+#import "std:collections"
+#import "std:hash/blake3"
+#import "std:lang/source/codec"
 #import "std:memory"
 #import "std:os"
+#import "std:storage/database"
 #import "std:testing"
 #import "std:text/strconv"
+
+@(test)
+history_rejects_invalid_retired_length :: proc(test: ^testing.T) {
+	heap := os.heap_allocator()
+	payload, key, failure := codec.encode_metadata(.Program, transmute([]u8) "program", heap)
+	if !testing.expect_value(test, failure, .None) do return
+	defer memory.free_slice(payload, heap)
+	records: [workspace.TAIL_WIDTH + 1]database.Entry
+
+	for position in 0..<workspace.TAIL_WIDTH {
+		records[position] = {{u8(position + 1)}, transmute([]u8) "retired"}
+	}
+
+	records[workspace.TAIL_WIDTH] = {key, payload}
+	parent, encoded := database.encode(records[:], heap)
+	if !testing.expect(test, encoded) do return
+	defer memory.free_slice(parent, heap)
+	parent_pin     := blake3.digest_hex(blake3.hash_bytes(parent))
+	data, extended := database.extend(parent, string(parent_pin[:]), records[workspace.TAIL_WIDTH:], heap)
+	if !testing.expect(test, extended) do return
+	defer memory.free_slice(data, heap)
+	pin := blake3.digest_hex(blake3.hash_bytes(data))
+	{
+		rows, valid := workspace.history(data, string(pin[:]), heap)
+		defer memory.free_slice(rows, heap)
+		if !testing.expect(test, valid && len(rows) == 2) do return
+	}
+
+	// The first record follows the FMDB header. Neither tail selects it.
+	data[20 + blake3.DIGEST_SIZE] += 1
+
+	for end in int.[len(parent), len(data)] {
+		altered      := blake3.digest_hex(blake3.hash_bytes(data[:end]))
+		_, recovered := database.recover(data, string(altered[:]))
+		testing.expect(test, !recovered)
+		reject_history(test, data[:end], string(altered[:]), heap)
+	}
+}
+
+@(test)
+generation_history :: proc(test: ^testing.T) {
+	heap := os.heap_allocator()
+	storage, error := memory.make_slice(u8, 128 << 10, heap)
+	if !testing.expect_value(test, error, .None) do return
+	defer memory.free_slice(storage, heap)
+	arena     := memory.arena_make(storage)
+	allocator := memory.arena_allocator(&arena)
+	kinds     := string.["initial", "edit", "save-draft", "save-draft", "discard-draft", "commit", "amend", "save-draft", "commit"]
+	ends: [len(kinds)]int
+	data: []u8
+	records: []database.Entry
+	program: database.Entry
+	draft := codec.Draft {description = "draft description", target = 42, text = "private", caret = 3}
+	first_change: blake3.Digest
+
+	for kind, position in kinds {
+		if kind == "initial" || kind == "edit" {
+			payload, key, failure := codec.encode_metadata(.Program, transmute([]u8) kind, allocator)
+			if !testing.expect_value(test, failure, .None) do return
+			program = {key, payload}
+			records = (&program)[:1]
+		} else if kind == "save-draft" || kind == "discard-draft" {
+			value: ^codec.Draft
+			if kind == "save-draft" do value = &draft
+			staged, saved := workspace.draft_entries(records, value, &arena)
+			if !testing.expect(test, saved) do return
+			records = staged
+		} else {
+			_, head, opened := workspace.open_catalog(records)
+			if !testing.expect(test, opened) do return
+			publication, prepared := workspace.prepare(head, kind == "amend", kind)
+			if !testing.expect(test, prepared) do return
+			if position == 5 do first_change = publication.change.id
+			next := collections.array_make(database.Entry, workspace.TAIL_WIDTH, allocator)
+			if !testing.expect_value(test, collections.array_append(&next, program), .None) do return
+			if !testing.expect(test, workspace.append_head(&next, publication, &arena)) do return
+			records = next.data[:next.count]
+		}
+
+		if position == 0 {
+			initial, encoded := database.encode(records, allocator)
+			if !testing.expect(test, encoded) do return
+			data = initial
+		} else {
+			pin := blake3.digest_hex(blake3.hash_bytes(data))
+			next, extended := database.extend(data, string(pin[:]), records, allocator)
+			if !testing.expect(test, extended) do return
+			data = next
+		}
+		ends[position] = len(data)
+	}
+
+	tracker := memory.tracking_allocator_make(heap, heap)
+	defer memory.tracking_allocator_destroy(&tracker)
+	defer {
+		testing.expect_value(test, tracker.live_count, 0)
+		testing.expect_value(test, tracker.bad_free_count, 0)
+	}
+	tracked := memory.tracking_allocator(&tracker)
+	pin     := blake3.digest_hex(blake3.hash_bytes(data))
+	// A repeated key alone cannot authenticate a different physical copy.
+	{
+		tails, read := database.catalog_tails(data, workspace.TAIL_WIDTH, tracked)
+		if !testing.expect(test, read) do return
+		defer database.destroy_catalog_tails(tails, tracked)
+
+		for slot in 0..<2 {
+			entry    := &tails[7].entries[slot]
+			original := entry.data
+			duplicate, failure := bytes.clone(original, tracked)
+			if !testing.expect_value(test, failure, .None) do return
+			defer memory.free_slice(duplicate, tracked)
+			entry.data = duplicate
+			_, valid  := workspace.verify_history(tails, records[len(records) - 1].key, tracked)
+			if !testing.expect(test, valid) do return
+			duplicate[len(duplicate) - 1] = 0
+			_, accepted := workspace.verify_history(tails, records[len(records) - 1].key, tracked)
+			testing.expect(test, !accepted)
+			entry.data = original
+		}
+	}
+	{
+		rows, valid := workspace.history(data, string(pin[:]), tracked)
+		if !testing.expect(test, valid) do return
+		defer memory.free_slice(rows, tracked)
+		if !testing.expect_value(test, len(rows), len(kinds)) do return
+		testing.expect_value(test, tracker.live_count, 1)
+
+		for row, position in rows {
+			testing.expect_value(test, row.kind, kinds[position])
+			testing.expect_value(test, row.end, ends[position])
+			testing.expect_value(test, row.digest, blake3.hash_bytes(data[:ends[position]]))
+			prefix_pin        := blake3.digest_hex(row.digest)
+			prefix, recovered := database.recover(data, string(prefix_pin[:]))
+			testing.expect(test, recovered && len(prefix) == ends[position])
+			if position > 0 do testing.expect_value(test, row.head.previous, rows[position - 1].head.operation)
+			if row.kind == "save-draft" {
+				testing.expect_value(test, row.head.draft.description, draft.description)
+				testing.expect(test, row.head.draft.text == "" && row.head.draft.target == 0 && row.head.draft_record.data == nil)
+			}
+		}
+
+		testing.expect_value(test, rows[3].head.draft.sequence, u64(2))
+		testing.expect_value(test, rows[5].head.parent_end, ends[1])
+		testing.expect_value(test, rows[6].head.parent_end, ends[1])
+		testing.expect_value(test, rows[7].head.parent_end, ends[1])
+		testing.expect_value(test, rows[8].head.parent_end, ends[6])
+		testing.expect_value(test, rows[6].head.change.id, first_change)
+		testing.expect_value(test, rows[6].head.revision.snapshot, rows[5].head.revision.snapshot)
+		description := rows[6].head.change.description
+		testing.expect_value(test, description, "amend")
+		offset := uintptr(raw_data(description)) - uintptr(raw_data(data))
+		testing.expect(test, offset <= uintptr(len(data) - len(description)))
+	}
+
+	stale := blake3.digest_hex(blake3.hash_bytes(data[:ends[6]]))
+	reject_history(test, data, string(stale[:]), tracked)
+	reject_history(test, data, string(pin[:63]), tracked)
+	truncated := data[:len(data) - 1]
+	short_pin := blake3.digest_hex(blake3.hash_bytes(truncated))
+	reject_history(test, truncated, string(short_pin[:]), tracked)
+
+	// These generations have valid pins and catalogs but break the operation or revision chain.
+	_, head, opened := workspace.open_catalog(records)
+	if !testing.expect(test, opened) do return
+	publication, prepared := workspace.prepare(head, false, "invalid successor")
+	if !testing.expect(test, prepared) do return
+
+	for fault in 0..<3 {
+		invalid := publication
+		if fault == 0 do invalid.previous = head.previous
+		if fault == 1 do invalid.parent = head.revision.parent
+		if fault == 2 do invalid.change.id = first_change
+		next := collections.array_make(database.Entry, workspace.TAIL_WIDTH, allocator)
+		if !testing.expect_value(test, collections.array_append(&next, program), .None) do return
+		if !testing.expect(test, workspace.append_head(&next, invalid, &arena)) do return
+		broken, extended := database.extend(data, string(pin[:]), next.data[:next.count], allocator)
+		if !testing.expect(test, extended) do return
+		broken_pin := blake3.digest_hex(blake3.hash_bytes(broken))
+		reject_history(test, broken, string(broken_pin[:]), tracked)
+	}
+}
+
+reject_history :: proc(test: ^testing.T, data: []u8, pin: string, allocator: Allocator) {
+	rows, valid := workspace.history(data, pin, allocator)
+	defer memory.free_slice(rows, allocator)
+	testing.expect(test, !valid && rows == nil)
+}
 
 @(test)
 test_history :: proc(test: ^testing.T) {
