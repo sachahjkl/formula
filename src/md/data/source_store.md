@@ -1840,6 +1840,95 @@ Through indexing, the paired median rose by 6,889.5 ns with 14/32 wins.
 The individual hits do not justify adding this path to the checker. Keep the fixture and remove the temporary operations.
 Investigate the enclosing statements and pointer-based selectors before increasing the number of replay operations.
 
+### Pointer field validation
+
+Resolve each selector against the current parameter and record layout before publishing any binding.
+Two parameter slots can refer to the same object. Preserve both writes in source order and read the first field after both writes.
+Moving the field must use its new offset. Removing it or changing its type must produce the ordinary diagnostic.
+Keep this extension experimental until real procedures benefit.
+
+#### Capture barriers
+
+Start from 0228428f and the five packs used for the indirect assignment census. Count visits on the first tracked check.
+Filter pointer-based selectors successively by plain assignment, identifier bound to a parameter, primitive field and simple source.
+Simple sources are identifiers, integer literals and Boolean literals. The last column counts static stores restored on an identical child.
+That column measures the prototype independently of the census. The two counts can include shared library procedures in several roots.
+
+| Root | Pointer base | Plain | Parameter | Primitive | Simple | Restored |
+|---|---:|---:|---:|---:|---:|---:|
+| src/driver | 5,545 | 4,609 | 3,244 | 1,909 | 1,470 | 16 |
+| tools/formulatool/src | 1,120 | 830 | 702 | 456 | 365 | 9 |
+| tools/module_run/main.fm | 162 | 119 | 105 | 66 | 59 | 0 |
+| examples/term_demo | 103 | 81 | 60 | 34 | 25 | 0 |
+| examples/inspector | 578 | 523 | 432 | 323 | 199 | 4 |
+| Total | 7,508 | 6,162 | 4,543 | 2,788 | 2,118 | 29 |
+
+Record the first statement at dispatch. On entry into semantic_call_block mark the eligibility checks.
+If trace_statement fails, record the top-level stop before discarding the partial count. Attribute a stop only to its owning procedure.
+Check the file against syntax_file_count when the owner differs. Otherwise a generated procedure inherits an unrelated stop.
+These counts describe the enclosing body. A rejected condition can contain a rejected statement in either arm.
+
+| First barrier | All visits | Simple candidates |
+|---|---:|---:|
+| Outside the canonical file range | 1,434 | 565 |
+| Block eligibility before counting | 1,084 | 197 |
+| Local declaration | 2,171 | 496 |
+| Conditional | 1,865 | 534 |
+| Assignment at the target itself | 89 | 27 |
+| Another assignment | 442 | 147 |
+| Stmt_For | 176 | 81 |
+| Expression statement | 94 | 29 |
+| Other | 153 | 42 |
+
+Of the 496 declaration stops, 172 initializers were selectors, 130 calls and 73 unary expressions.
+Of the 534 conditional stops, 406 had binary conditions, 56 unary conditions and 51 selectors.
+Only 27 simple candidates were themselves the first barrier. Supporting the store alone leaves most bodies unreachable.
+
+#### Validation and alias tests
+
+For the isolated measurement, time check_assignment_target. Immediately afterwards resolve the parameter slot in the current procedure.
+Require a single nonvolatile pointer to a structure. Read the selector spelling again and look up the direct field.
+Compare its primitive type and byte offset. Across 2,788 visits, median target checking took 379 counter ticks.
+Validation took 139 ticks and won 2,783 pairs. The probe used a warm lookup after checking the target and preparing the expected offset.
+It omits capture, source validation, binding publication and flow analysis. Do not extrapolate it to a complete check.
+
+In the temporary release comparator, allow a selector assignment as the first statement and inside the existing trace grammar.
+Record a member operation with the parameter slot, primitive field type and offset. Use the selector node to recover the name.
+Record the source operand and a store. Accept the same member operation on return. Disable the primitive signature shortcut.
+Resolve every selector and source before applying the trace. Require the store operand to match the field type.
+Restore the current parameter symbol and pointer type, mark the parameter read, then restore the current field symbol and type.
+Never infer address inequality from slot inequality. No runtime alias test is necessary because the checker preserves statement order.
+
+In tests/structured_semantics.fm, write_fields stores 13 and 17 through distinct pointers. The first field must still contain 13.
+Passing the same address twice with 14 must leave 17. Exits 10 and 11 distinguish these failures.
+BAD_FIELD removes id. FIELD_TYPE changes it to u64. Compare both errors at first.id = value against a fresh check.
+MOVE_FIELD inserts padding before id without changing other declarations. Require different executable bytes and agreement with a fresh check.
+REBIND also moves id during the six-pack sequence. The prototype restored 2/2/2/0/2 stores. The executables returned 53/53/49/53/53/57.
+
+#### Paired measurements
+
+Pin a single release comparator to core 6. Switch the extension before base capture. Alternate AB, BA, BA, AB and clean-first or reuse-first.
+For each real root, pass the same pack twice for 12 rounds. Time dispatch through completion of each tracked child procedure.
+Match by root, file slot, block node and procedure name. Each row gives median counter ticks and paired wins.
+
+| Root and procedure | Ordinary tracking | Prototype | Faster |
+|---|---:|---:|---:|
+| Compiler: ir_operand_buffer_end | 1,280 | 4,050 | 0/12 |
+| Compiler: ra_split_constraints | 39,619.5 | 42,180.5 | 2/12 |
+| Compiler: fail | 932 | 1,149.5 | 0/12 |
+| Compiler: lzma_model_reset_state | 14,288 | 14,890.5 | 3/12 |
+| Compiler: ppmd_model_reset_root | 13,955 | 11,222 | 12/12 |
+| Tool: lzma_model_reset_state | 13,995.5 | 15,009.5 | 1/12 |
+| Tool: ppmd_model_reset_root | 11,229.5 | 11,006 | 7/12 |
+| Inspector: close_popup | 3,076 | 5,238 | 0/12 |
+
+The prototype won 25/96 procedure pairs. In 32 fixture rounds, stable write_fields checks fell from 5,206 to 2,166 ticks (128/128 wins).
+The layout change raised the median from 6,031.5 to 9,471.5 ticks (1/32 wins).
+Remove the procedure timers and repeat. The tracked check won 4/12, 7/12, 6/12, 5/12 and 6/12 pairs in root order.
+The compiler's paired median rose by 456,168 ns. The fixture won 85/160 checks with a paired median change of -1,009.5 ns.
+Both campaigns matched fresh diagnostics, references, scope targets and executable bytes in 120 real and 320 fixture checks each.
+Keep the tests. Remove the prototype. The whole-check results give no evidence of a general speedup.
+
 ### Replay measurements on the compiler
 
 Use the portable graph from fe4504f1 on workhorse (567 files, 139,313,856 bytes).
