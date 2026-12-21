@@ -293,6 +293,29 @@ For the table test it rose from 116,064 to 117,856 KiB.
 In a separate instrumented run, file decoding took 279 / 42 ms for the compiler and 176 / 25 ms for the tables (1 / 16 threads).
 Opening the catalog and verifying history still took 103 ms for the tables at 16 threads.
 
+### Catalog verification and graph ownership
+
+Repeat the two fixed workloads above against `22f8e387`. Use the same candidate for text and FMDB.
+Pin the single-thread runs to CPU 6 and the 16-thread runs to CPUs 0–15.
+Reverse the order of the three variants on alternate trials. Use the shell clock for total time, including process exit.
+Each cell gives the median of five debug builds with `--cache never`, in milliseconds.
+
+| Input | Threads | Load: text / old FMDB / new FMDB | Total: text / old FMDB / new FMDB |
+| --- | ---: | ---: | ---: |
+| Compiler | 1 | 85 / 319 / 305 | 805 / 996 / 1,023 |
+| Compiler | 16 | 18 / 103 / 50 | 231 / 318 / 266 |
+| Tables | 1 | 131 / 318 / 250 | 211 / 394 / 326 |
+| Tables | 16 | 91 / 170 / 60 | 165 / 242 / 134 |
+
+All 60 images matched their corpus reference. At 16 threads, median FMDB peak RSS fell from 345,996 to 246,908 KiB for the compiler.
+It fell from 117,848 to 89,188 KiB for the tables. Only the table workload at 16 threads beat text.
+The single-thread compiler build took longer overall despite the shorter load.
+
+Three instrumented runs at 16 threads isolated the catalog costs.
+For 19,583 entries, whole-file verification fell from 22.49 to 3.03 ms and key uniqueness from 5.36 to 0.14 ms.
+For 165,224 entries, verification fell from 41.71 to 5.25 ms and uniqueness from 52.61 to 1.56 ms.
+These phase measurements precede removal of the extra graph copy.
+
 ### Moving a procedure between compiler modules
 
 Freeze `src/driver` on Linux amd64 with `--release --portable --database`. Use a separate copy for each trial.

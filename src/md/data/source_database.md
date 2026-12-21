@@ -209,6 +209,10 @@ The catalog still names records by global number. No later generation duplicates
 Read the headers and indexes before selecting the current records. Never trust a count or extent before checking it.
 Keep opaque records ordered by the last catalog. Skip retired payloads in the working set.
 
+Expand each verified catalog run once. After resolving the last offset, reuse the offset table for one-based entry positions.
+Use the first key word to select a slot and compare all 32 bytes on a collision.
+If collisions exhaust a linear probe budget, sort all keys. Opaque keys can share an arbitrary prefix.
+
 The external pin still covers every byte, including history. Authenticate inactive records through a bounded buffer.
 Only active records need to stay resident. Compute the snapshot digest and the parent hash from the same byte stream.
 Reuse that verified hash state and the active index for the new generation.

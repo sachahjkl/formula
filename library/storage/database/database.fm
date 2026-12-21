@@ -11,6 +11,7 @@
 #import "std:bytes"
 #import "std:hash/blake3"
 #import "std:memory"
+#import "std:slice"
 #import "std:sort"
 
 // Keys are unique within a generation. The caller defines their meaning.
@@ -89,11 +90,15 @@ generation :: proc(data: []u8, start, prior_records: int, offsets: []int = nil) 
 }
 
 @(private)
-pinned :: proc(data: []u8, pin: string, stream: ^blake3.Hasher = nil) -> (value: Generation, ok: bool) {
+pinned :: proc(data: []u8, pin: string, stream: ^blake3.Hasher = nil, workers := 1, allocator: Allocator = {}) -> (value: Generation, ok: bool) {
 	if len(pin) != 2 * blake3.DIGEST_SIZE || !is_database(data) do return
 	digest: blake3.Digest
 	if stream == nil {
-		digest = blake3.hash_bytes(data)
+		if workers > 1 {
+			digest = parallel_digest(data, workers, allocator) or_else blake3.hash_bytes(data)
+		} else {
+			digest = blake3.hash_bytes(data)
+		}
 	} else {
 		stream^ = blake3.init()
 		blake3.update(stream, data)
@@ -160,11 +165,37 @@ unique_index :: proc(index: []Index) -> bool {
 	return true
 }
 
+// The position table is dead after the last catalog run. Reuse its bytes for
+// one-based slots. Limit the total probe work even for caller-defined keys.
+@(private = "file")
+unique_catalog :: proc(entries: []Entry, offsets: []int, allocator: Allocator) -> bool {
+	slots := slice.reinterpret(u32, offsets[:len(entries)])
+	memory.zero_slice(slots)
+	budget := len(slots)
+
+	for &entry, index in entries {
+		slot := int(u64(bytes.unchecked_get_u32_le(entry.key[:])) * u64(len(entries)) >> 31)
+
+		for slots[slot] != 0 {
+			if entries[slots[slot] - 1].key == entry.key do return false
+			if budget == 0 do return unique(entries, allocator)
+			budget -= 1
+			slot   += 1
+			if slot == len(slots) do slot = 0
+		}
+
+		slots[slot] = u32(index + 1)
+	}
+
+	return true
+}
+
 // Free the entry table with memory.free_slice. Keep data unchanged while using the payloads.
 // The pin must authenticate the entire file, including its last generation.
-open_ordered_hex :: proc(data: []u8, pin: string, allocator: Allocator) -> (entries: []Entry, ok: bool) {
+// With more than one worker, verify large inputs in parallel before reading any offsets.
+open_ordered_hex :: proc(data: []u8, pin: string, allocator: Allocator, workers := 1) -> (entries: []Entry, ok: bool) {
 	if allocator.procedure == nil do return
-	current, valid := pinned(data, pin)
+	current, valid := pinned(data, pin, workers = workers, allocator = allocator)
 	if !valid do return
 	return load(data, current, allocator)
 }
@@ -190,16 +221,22 @@ load :: proc(data: []u8, current: Generation, allocator: Allocator, directory: ^
 	complete := false
 	defer if !complete do memory.free_slice(result, allocator)
 
-	for position in 0..<current.count {
-		number := int(catalog_number(data[current.catalog:current.end], current.count, position))
-		if number >= current.records do return
-		offset := offsets[number]
-		size   := int(bytes.unchecked_get_u32_le(data[offset + blake3.DIGEST_SIZE:]))
-		_       = memory.bytes_copy(result[position].key[:], data[offset:offset + blake3.DIGEST_SIZE])
-		result[position].data = data[offset + RECORD:offset + RECORD + size]
+	catalog := data[current.catalog:current.end]
+	position, cursor := 0, 0
+
+	for position < current.count {
+		end, first := catalog_run(catalog, current.count, position, &cursor)
+
+		for number in first..<first + (end - position) {
+			offset := offsets[number]
+			size   := int(bytes.unchecked_get_u32_le(data[offset + blake3.DIGEST_SIZE:]))
+			_       = memory.bytes_copy(result[position].key[:], data[offset:offset + blake3.DIGEST_SIZE])
+			result[position].data = data[offset + RECORD:offset + RECORD + size]
+			position += 1
+		}
 	}
 
-	if !unique(result, allocator) do return
+	if !unique_catalog(result, offsets, allocator) do return
 	complete = true
 	return result, true
 }

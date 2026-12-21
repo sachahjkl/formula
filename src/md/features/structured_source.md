@@ -163,6 +163,8 @@ Each file reference ends a disjoint range. Reject gaps at the end, reversed boun
 A decoder must consume its entire range. It owns its scratch storage and writes only its original file slot.
 Use the compiler worker arenas so the files survive the join. Retry unfinished ranges in the main arena.
 Validate the combined graph after the join. A pack without ordinals still needs a reverse walk.
+A direct build owns the decoded graph and keeps the input bytes alive in the program arena.
+Transfer its mutable tables to the checker once. An editor or a repeated replay still needs an independent copy.
 A user can hide source units in a continuous view. The build still needs their meaning.
 
 | Existing observation | Representation in the structured input |
