@@ -1,6 +1,7 @@
 #module source_view
 
 source_edit :: #import "std:lang/source/edit"
+source_model :: #import "std:lang/source"
 #import "../checker"
 #import "../commands"
 #import "../ir"
@@ -14,6 +15,7 @@ source_edit :: #import "std:lang/source/edit"
 #import "std:lang/source/codec"
 #import "std:memory"
 #import "std:os"
+#import "std:slice"
 #import "std:storage/database"
 #import "std:storage/objects"
 #import "std:strings"
@@ -198,6 +200,7 @@ Checked_Graph :: struct {
 	end:     memory.Arena_Mark,
 	bytes:   int,
 	depth:   int,
+	matches_base_projection: bool,
 }
 
 // Each segment can borrow from older segments. Older graphs never borrow from their successors.
@@ -308,6 +311,48 @@ check_graph_index :: proc(entry: ^Graph_Index, state: ^Checked_Graph, output: st
 	return true
 }
 
+@(private = "file")
+same_scalar_layout :: proc(base, checked: []source_model.Scalar) -> bool {
+	if len(base) != len(checked) do return false
+
+	for item, slot in checked {
+		original := base[slot]
+		if item.id != original.id || item.kind != original.kind || item.type_alias != original.type_alias do return false
+	}
+
+	return true
+}
+
+@(private = "file")
+same_projection_layout :: proc(base, checked: ^checker.Syntax_Index) -> bool {
+	return base.entry == checked.entry &&
+	same_scalar_layout(base.items, checked.items) &&
+	same_scalar_layout(base.bindings.declarations, checked.bindings.declarations) &&
+	slice.equal(base.bindings.references, checked.bindings.references)
+}
+
+// Only projection reads this temporary index. It has no scope or semantic queries.
+@(private = "file")
+projection_index :: proc(state: ^Checked_Graph, base: ^checker.Syntax_Index, scratch: Allocator) -> (display: checker.Syntax_Index, ok: bool) {
+	items, failure := memory.make_slice_non_zeroed(source_model.Scalar, len(base.items), scratch)
+	if failure != .None || !checker.syntax_child_items(&state.graph, base, items, scratch) do return
+	declarations, allocation := memory.make_slice_non_zeroed(source_model.Scalar, len(base.bindings.declarations), scratch)
+	if allocation != .None do return
+	// Both lists use public ID order. The non-integer items are exactly the declarations.
+	next := 0
+
+	for item in items {
+		if item.kind == .Expr_Int do continue
+		declarations[next] = item
+		next += 1
+	}
+
+	display.items = items
+	display.bindings.declarations = declarations
+	display.bindings.references   = base.bindings.references
+	return display, true
+}
+
 // Live edits and resumed gestures must pass the same binding and syntax checks.
 @(private = "file")
 apply_gesture :: proc(previous: ^Checked_Graph, index: ^checker.Syntax_Index, gesture: codec.Draft_Gesture, output: string, streams: commands.Streams, storage: ^Graph_Storage, staged: ^Graph_Index, prepared: ^bool) -> (state: ^Checked_Graph, ok: bool) {
@@ -337,7 +382,8 @@ apply_gesture :: proc(previous: ^Checked_Graph, index: ^checker.Syntax_Index, ge
 }
 
 @(private = "file")
-stage_gesture :: proc(previous: ^Checked_Graph, index: ^checker.Syntax_Index, gesture: codec.Draft_Gesture, output: string, streams: commands.Streams, failure: ^Graph_Error, staged: ^Graph_Index, redo: ^Checked_Graph = nil) -> (state: ^Checked_Graph, ok: bool) {
+stage_gesture :: proc(previous: ^Checked_Graph, index, base: ^checker.Syntax_Index, gesture: codec.Draft_Gesture, output: string, streams: commands.Streams, failure: ^Graph_Error, staged: ^Graph_Index, redo: ^Checked_Graph = nil) -> (state: ^Checked_Graph, ok: bool) {
+	defer if ok && len(gesture.splices) == 0 do state.matches_base_projection = same_projection_layout(base, &staged.index)
 	initial := failure^
 	prepared: bool
 	if redo == nil {
@@ -563,7 +609,7 @@ update_graph :: proc(job: ^Worker, scratch: Allocator) -> string {
 			for gesture in restored.gestures {
 				previous      := state
 				index         := cached_graph_index(indexes, previous)
-				state, checked = stage_gesture(previous, index, gesture, job.output, streams, &failure, &staged)
+				state, checked = stage_gesture(previous, index, &indexes.base.index, gesture, job.output, streams, &failure, &staged)
 				if !checked do return "Cannot replay the saved draft."
 				tail = state.storage
 				if !history.apply(&draft, state) do return "Cannot replay the saved draft."
@@ -579,13 +625,15 @@ update_graph :: proc(job: ^Worker, scratch: Allocator) -> string {
 	} else {
 		state = history.current(&draft)
 	}
-	current := nil if fresh else history.current(&job.working)
-	index   := cached_graph_index(indexes, state)
-	if index == nil {
+	current  := nil if fresh else history.current(&job.working)
+	semantic := cached_graph_index(indexes, state)
+	rebuilt: Graph_Index
+	defer release_graph_index(&rebuilt)
+	if semantic == nil && (editing || recording || !state.matches_base_projection) {
 		previous := cached_graph_index(indexes, current)
 		if previous == nil do previous = &indexes.base.index
-		if !check_graph_index(&staged, state, job.output, streams, previous) do return failure.message
-		index = &staged.index
+		if !check_graph_index(&rebuilt, state, job.output, streams, previous) do return failure.message
+		semantic = &rebuilt.index
 	}
 	gesture: codec.Draft_Gesture
 	diverging := editing && history.can_redo(&draft)
@@ -604,7 +652,7 @@ update_graph :: proc(job: ^Worker, scratch: Allocator) -> string {
 		change, selected := graph_change(job.view, request)
 		if diagnostics && change.id != 0 {
 			if request.action == .Rename && (change.kind != .Identifier || !source_edit.valid_replacement(change)) do return "Enter a valid identifier."
-			if request.action == .Rename && change.id == index.entry do return "Cannot rename the entry point."
+			if request.action == .Rename && change.id == semantic.entry do return "Cannot rename the entry point."
 			if request.action == .Replace && (change.kind != .Integer || !source_edit.valid_replacement(change)) do return "Enter a decimal integer from 0 to 9223372036854775807."
 		}
 		if !selected do return "Select a declaration or integer and enter a different value."
@@ -617,12 +665,14 @@ update_graph :: proc(job: ^Worker, scratch: Allocator) -> string {
 			states, position := history.checkpoint(&draft)
 			redo = states[position + 1]
 		}
-		state, checked = stage_gesture(state, index, gesture, job.output, streams, &failure, &staged, redo)
+		state, checked = stage_gesture(state, semantic, &indexes.base.index, gesture, job.output, streams, &failure, &staged, redo)
 		if !checked do return failure.message
-		edited = state
-		index  = &staged.index
+		edited   = state
+		semantic = &staged.index
 	}
-	count := len(index.bindings.declarations)
+	// Selection only needs declaration IDs and their positions.
+	layout := semantic if semantic != nil else &indexes.base.index
+	count  := len(layout.bindings.declarations)
 	if count == 0 do return "No indexed declarations in this graph."
 	if !prepare_folds(job, count) do return "Cannot allocate fold state."
 	root := job.session.graph_root
@@ -631,7 +681,7 @@ update_graph :: proc(job: ^Worker, scratch: Allocator) -> string {
 	occurrence := request.occurrence
 	if request.action != .Load {
 		if heading := job.view.headings[request.declaration]; heading >= 0 do selection = job.view.rows[heading].occurrence
-		else if request.action == .Whole_Graph do selection = index.bindings.declarations[request.declaration].id
+		else if request.action == .Whole_Graph do selection = layout.bindings.declarations[request.declaration].id
 	}
 	if request.action == .Focus {
 		root       = selection
@@ -654,8 +704,17 @@ update_graph :: proc(job: ^Worker, scratch: Allocator) -> string {
 	code_mark: memory.Growing_Arena_Mark
 	defer if !accepted && code_storage != nil do memory.growing_arena_reset(code_storage, code_mark)
 	if reusable && slot.state == state && fold_count(&view) == len(view.rows) {
-		select_graph_occurrence(&view, index, root, selection, occurrence)
+		select_graph_occurrence(&view, layout, root, selection, occurrence)
 	} else {
+		index := semantic
+		projection: checker.Syntax_Index
+		temporary := memory.growing_arena_make(os.heap_allocator())
+		defer memory.growing_arena_destroy(&temporary)
+		if index == nil {
+			projection, checked = projection_index(state, &indexes.base.index, memory.growing_arena_allocator(&temporary))
+			if !checked do return "Cannot display this graph."
+			index = &projection
+		}
 		// Never overwrite the visible buffer if encoding or publication can still fail.
 		if recording {
 			target = 1 - job.displayed
@@ -745,6 +804,7 @@ update_graph :: proc(job: ^Worker, scratch: Allocator) -> string {
 	if diverging do discard_graph_redo(job, &job.working)
 	accepted = true
 	if fresh && job.workspace != nil do release_graphs(job)
+	retain_graph_index(indexes, &rebuilt, current)
 	retain_graph_index(indexes, &staged, current)
 	if fresh {
 		job.indexes    = fresh_indexes
