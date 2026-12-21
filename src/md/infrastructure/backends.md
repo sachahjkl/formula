@@ -249,6 +249,12 @@ Machine :: struct {
 - **`src/codegen/` is the amd64 backend of this step**, with the writers: the selection, the encoder, the opcodes and the classification of the calling conventions. Steps 4 and 5 split it, and the check then covers the shared parts.
 - **The x86 facts that step 3 leaves**, for step 6 and its register names: `ir_type_is_xmm` names a register class; `opt_addresses_fold` folds the addresses of x86 (`[base + index * scale + displacement]`, `IR_MAX_DISP`); an atomic load is a volatile `Load`, as x86 loads are acquire loads (`lower_expr.fm`); the comments of `Intrinsic_Kind` name its registers.
 
+## Scalar multiplication by a constant on amd64
+
+For scalar IMUL with an immediate, both operand widths sign-extend the short
+immediate. Choose opcode 6B for -128 through 127 and 69 otherwise. Testing the
+unsigned low byte alone changes the multiplier for 128 and -129.
+
 ## The product of 32-bit lanes on amd64
 
 Status: **Decided and implemented on 2026-12-10**, in the round of performance after step 3.
