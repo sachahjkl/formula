@@ -1,6 +1,10 @@
 #module report
 
-// Collects Formula build results for inspection.
+#import "std:devenv/build/profile/snapshot"
+#import "std:memory"
+#import "std:sort"
+
+// Reads build results for inspection.
 // Reports compiler timings, generated code, executable layout, and call and dependency graphs.
 //
 // This example indexes a source excerpt for display. A tab expands to four spaces.
@@ -26,15 +30,7 @@
 // }
 // ```
 
-#import "formula:checker"
-compiler :: #import "formula:checker/api"
-#import "formula:commands"
-#import "formula:ir"
-#import "std:memory"
-#import "std:os"
-#import "std:sort"
-
-// Owns the compiler workspace and the inspection data derived from it.
+// Contains build data for inspection. The host can attach storage for replay.
 // Keep the report at its original address. Finish all inspections before calling `destroy`.
 // Check `exit_code` for the build status and `ok` for the compiler snapshot.
 // Read `diagnostics` and `error` for details. A cache hit can restore the output without loading a program.
@@ -43,7 +39,7 @@ compiler :: #import "formula:checker/api"
 // After snapshot creation, `text_region` is the index of the first .text section or -1 if absent.
 // `elapsed_nanoseconds` sums loading, checking and generation. It excludes later inspection work.
 Report :: struct {
-	using result: compiler.Build_Result,
+	using result: snapshot.Build_Result,
 	binary:       Binary,
 	text_region:  int,
 	timing:       Timing,
@@ -60,11 +56,9 @@ Report :: struct {
 	root, target, artifact: string,
 	release, cached:        bool,
 	exit_code: int,
-	@(private) workspace: checker.Workspace_State,
-	@(private) settings: commands.Compile_Settings,
-	@(private) settings_arena: memory.Arena,
-	@(private) frozen_input: bool,
-	@(private) frozen: ^checker.Frozen_Syntax,
+	// The host keeps this storage valid until release_backend returns.
+	backend:         rawptr,
+	release_backend: proc(data: rawptr),
 	@(private) by_symbol: []int,
 	@(private) declaration_ids: []u64,
 	@(private) declaration_procedures: []Declaration_Procedure,
@@ -105,24 +99,29 @@ declaration_procedure_before :: proc(left, right: Declaration_Procedure) -> bool
 	return left.procedure < right.procedure
 }
 
-@(private = "file")
-index_declaration_procedures :: proc(report: ^Report, program: ^checker.Program) -> bool {
-	ids     := memory.arena_allocate_slice(&report.settings_arena, u64, len(report.procedures)) or_return
-	indices := memory.arena_allocate_slice_uninitialized(&report.settings_arena, Declaration_Procedure, len(ids)) or_return
+// Maps the snapshot's compiler symbols to procedure rows.
+index_symbols :: proc(report: ^Report, count: int, allocator: Allocator) -> bool {
+	if report == nil || count < 0 do return false
+	indices, failure := memory.make_slice(int, count, allocator)
+	if failure != .None do return false
 
-	for procedure, index in report.procedures {
-		symbol    := &program.symbols[procedure.symbol]
-		ids[index] = checker.syntax_procedure_identity(report.frozen, symbol.file_index, symbol.decl_node)
+	for item, index in report.procedures {
+		if item.symbol <= 0 || item.symbol >= count || indices[item.symbol] != 0 {
+			memory.free_slice(indices, allocator)
+			return false
+		}
+		indices[item.symbol] = index + 1
 	}
 
-	for instance in program.poly_instances[:program.poly_instance_count] {
-		if !instance.is_proc do continue
-		index := procedure_index(report, int(instance.result_id))
-		if index < 0 do continue
-		template  := &program.symbols[instance.template_sym]
-		ids[index] = checker.syntax_procedure_identity(report.frozen, template.file_index, template.decl_node)
-	}
+	report.by_symbol = indices
+	return true
+}
 
+// Indexes the first row for each procedure identity. Keep ids immutable until the report is destroyed.
+index_declarations :: proc(report: ^Report, ids: []u64, allocator: Allocator) -> bool {
+	if report == nil || len(ids) != len(report.procedures) do return false
+	indices, failure := memory.make_slice_non_zeroed(Declaration_Procedure, len(ids), allocator)
+	if failure != .None do return false
 	count := 0
 
 	for identity, index in ids {
@@ -137,189 +136,7 @@ index_declaration_procedures :: proc(report: ^Report, program: ^checker.Program)
 	return true
 }
 
-// Runs the requested build synchronously, including any requested output writes.
-// Keep data referenced by the options alive until `destroy`. Keep streams and optional progress storage valid during the call.
-// Serialize compilation and typing replay calls because they replace shared compiler hooks.
-// Returns nil if report allocation fails. Otherwise check the exit code and snapshot status separately.
-// Call `destroy` even after a failed build. Disable caching when inspection requires all compiler phases.
-compile :: proc(options: commands.Build_Options, streams: commands.Streams = {}, progress: ^Progress = nil) -> ^Report {
-	invocation := options
-	return compile_report(options.root, progress, &invocation, streams)
-}
-
-// Loads the source at `root` and builds a workspace synchronously without writing an executable.
-// Keep the root string alive until `destroy` and optional progress storage valid during the call.
-// Follow the same serialization and cleanup rules as `compile`.
-// Returns nil if report allocation fails. Otherwise check the exit code before inspecting the snapshot.
-compile_workspace :: proc(root: string, progress: ^Progress = nil) -> ^Report {
-	return compile_report(root, progress, nil, {})
-}
-
-// Compiles the generation authenticated by pin without writing an executable.
-// The report owns that generation. Typing replay does not reopen the database.
-// Keep path and pin valid during the call. Follow the serialization and cleanup rules of compile.
-compile_database :: proc(path, pin: string, progress: ^Progress = nil) -> ^Report {
-	input := Frozen_Input {.pin}
-	return compile_report(path, progress, nil, {}, &input)
-}
-
-// Compiles a decoded graph without reading source files or writing an executable.
-// Keep the graph and its backing storage immutable and alive until destroy.
-// Follow the serialization and cleanup rules of compile.
-compile_frozen :: proc(graph: ^checker.Frozen_Syntax, progress: ^Progress = nil) -> ^Report {
-	input := Frozen_Input {.graph, decoded = true}
-	return compile_report("", progress, nil, {}, &input)
-}
-
-@(private = "file")
-Frozen_Input :: struct {
-	graph:   ^checker.Frozen_Syntax,
-	pin:     string,
-	decoded: bool,
-}
-
-@(private = "file")
-compile_report :: proc(root: string, progress: ^Progress, options: ^commands.Build_Options, streams: commands.Streams, frozen: ^Frozen_Input = nil) -> ^Report {
-	report, allocation_error := memory.new(Report, os.heap_allocator())
-	if allocation_error != .None do return nil
-
-	report.exit_code    = 1
-	report.frozen_input = frozen != nil
-	if !report.frozen_input do report.root = root
-	reserved: bool
-	report.workspace.arena, reserved = os.arena_reserve(checker.WS_ARENA_SIZE)
-	if !reserved {
-		report.error = "Cannot reserve the workspace arena."
-		return report
-	}
-	report.settings_arena, reserved = os.arena_reserve(checker.WS_ARENA_SIZE)
-	if !reserved {
-		report.error = "Cannot reserve the compiler settings arena."
-		return report
-	}
-
-	previous_run, previous_modify := checker.run_on_ir, checker.run_modify_on_ir
-	defer checker.run_on_ir, checker.run_modify_on_ir = previous_run, previous_modify
-	checker.run_on_ir        = ir.interpret_run
-	checker.run_modify_on_ir = ir.interpret_run_modify
-	start_timing(report)
-	start_runs(report)
-	report.timing.progress = progress
-	load_started := os.monotonic_nanoseconds()
-	advance(progress, 0, load_started)
-	observed: commands.Build_Result
-	if frozen != nil {
-		report.error = compile_frozen_report(report, frozen, root, load_started)
-	} else if options != nil {
-		observed         = commands.build_observed(options^, streams, &report.workspace, &report.settings, profile_of(report))
-		report.artifact  = observed.output
-		report.cached    = observed.cached
-		report.exit_code = observed.exit_code
-	} else {
-		parent, created := checker.program_create(&report.settings_arena)
-		if !created {
-			report.error = "Cannot initialize the compiler tables."
-			return report
-		}
-		defer checker.program_destroy(&parent)
-
-		system := commands.Target.Windows if BUILD_WINDOWS else commands.Target.Linux
-		report.settings, created = commands.settings_make(&report.settings_arena, {target = system}, {}, {}, {threads = #config(BUILD_THREADS, 0)}, {})
-		if !created {
-			report.error = "Cannot initialize the compiler settings."
-			return report
-		}
-
-		commands.apply_cli_options(&parent, &report.settings)
-		parent.timing_clock = os.monotonic_nanoseconds
-
-		checker.workspace_build(&report.workspace, &parent, report.root, true, profile_of(report))
-	}
-	report.target  = commands.target_name(&report.settings)
-	report.release = report.settings.release
-	report.timing.progress = nil
-	advance(progress, 3, os.monotonic_nanoseconds())
-	finish_runs(report)
-	finish_timing(report)
-	report.load_nanoseconds     = report.workspace.load_nanoseconds
-	report.check_nanoseconds    = report.workspace.check_nanoseconds
-	report.generate_nanoseconds = report.workspace.generate_nanoseconds
-	report.elapsed_nanoseconds  = report.load_nanoseconds + report.check_nanoseconds + report.generate_nanoseconds
-	report.result      = checker.workspace_snapshot(&report.workspace, 1)
-	report.text_region = -1
-	if report.ok && report.output.available {
-		if options == nil {
-			report.binary = executable(&report.workspace)
-		} else if options.emit == .Exe && report.artifact != "" {
-			report.binary = emitted_binary(report, observed)
-		}
-
-		for region, index in report.binary.regions {
-			if region.kind == "Section" && region.name == ".text" {
-				report.text_region = index
-				break
-			}
-		}
-	}
-
-	program := report.workspace.sub
-	if program != nil && len(report.procedures) != 0 {
-		indices, allocated := memory.arena_allocate_slice(&report.settings_arena, int, int(program.symbol_count))
-		if allocated {
-			for item, index in report.procedures do indices[item.symbol] = index + 1
-
-			report.by_symbol = indices
-		} else {
-			report.timing.incomplete = true
-		}
-	}
-	prepare_costs(report)
-	if report.ok {
-		if report.frozen != nil && !index_declaration_procedures(report, program) {
-			report.error = "Cannot index the captured procedure declarations."
-		}
-		prepare_addresses(report)
-		prepare_calls(report)
-	}
-	if program != nil {
-		report.files = commands.loaded_file_count(program)
-		report.lines = commands.source_line_count(program)
-	}
-	if options == nil && report.ok do report.exit_code = 0
-	if report.cached && program == nil do report.error = "Output restored from cache. Use --cache never to inspect all phases."
-	if !report.ok && len(report.diagnostics) == 0 && report.error == "" do report.error = "No compiler snapshot. See the command output."
-	return report
-}
-
-@(private = "file")
-compile_frozen_report :: proc(report: ^Report, input: ^Frozen_Input, path: string, load_started: i64) -> (problem: string) {
-	graph := input.graph
-	if !input.decoded {
-		graph = memory.arena_allocate(&report.settings_arena, checker.Frozen_Syntax) or { return "Cannot allocate the database graph." }
-		verified: bool
-		graph^, verified = commands.read_source_database(path, input.pin, &report.settings_arena)
-		if !verified do return "Cannot read the pinned source database generation."
-	}
-	if graph == nil do return "No frozen graph to compile."
-
-	system := commands.Target.Windows if BUILD_WINDOWS else commands.Target.Linux
-	configured: bool
-	report.settings, configured = commands.settings_make(&report.settings_arena, {target = system},
-		{release = checker.frozen_release(graph)}, {}, {threads = #config(BUILD_THREADS, 0)}, {})
-	if !configured do return "Cannot initialize the frozen compiler settings."
-	report.frozen = graph
-	problem       = commands.build_frozen_workspace(&report.workspace, &report.settings, graph, true, profile_of(report), load_started)
-	report.root   = report.workspace.root_path
-	return problem
-}
-
-// Releases the report, its compiler program and its arenas. Accepts nil.
-// Call once for each non-nil report. All views into report storage become invalid.
+// Releases host-owned storage when a report has an attached release procedure.
 destroy :: proc(report: ^Report) {
-	if report == nil do return
-	destroy_timing(report)
-	if report.workspace.sub != nil do checker.program_destroy(report.workspace.sub)
-	os.arena_release(report.workspace.arena)
-	os.arena_release(report.settings_arena)
-	memory.free_ptr(report, os.heap_allocator())
+	if report != nil && report.release_backend != nil do report.release_backend(report.backend)
 }
