@@ -2012,6 +2012,184 @@ The measured differences on real roots cannot establish a benefit from sharing. 
 and 66/120 fixture checks. The median paired change in indexed arena bytes was zero on each root.
 Keep the regression tests and remove the extension. Investigate capture boundaries before optimizing the lookup further.
 
+### Replaying adjacent field declarations
+
+The unit of reuse is two adjacent inferred declarations in the same statement list.
+An unsupported statement before the pair must not hide a reusable pair. Resume ordinary checking immediately after it.
+Require the same visible parameter for both receivers. Check each local name and both fields before creating either binding.
+Recreate flow declarations in source order so later writes and reads still affect diagnostics.
+If either field changes, check both declarations normally in the original scope.
+Check the selector symbols directly. An incorrect second symbol can survive both executable and reference comparisons.
+
+#### First rejection for each parameter group
+
+Use the five frozen roots from the receiver experiment. Restore its temporary whole-body selector reader on ee126bf8.
+On the initial tracked check, record the dispatch, result check, counting walk, typed walk and resolution separately.
+At each trace_statement entry, record its node. Keep the last operand visited on the first failed walk.
+Join the 233 qualifying reads by root, file, procedure and zero-based parameter slot. Require at least two distinct fields.
+A second run with operand probes must agree on all 75 procedures, slots, stages and statement nodes.
+
+The syntax walk stopped 42 groups. Multiple results stopped 22 before the walk. Three started with an expression statement.
+The callee test rejected len in three groups. The typed field check rejected three. The loop signature rejected two.
+The table reports the first barrier for the body, even when it occurs outside the declarations of interest.
+A slash separates the outer expression shape from the last operand or operator examined.
+For a selector initializer the second shape can describe its receiver. These are observations of the failed path.
+They do not imply that every use of that operand kind fails.
+
+Compiler, Tool, Runner, Terminal and Inspector mean src/driver, tools/formulatool/src, tools/module_run/main.fm,
+examples/term_demo and examples/inspector. Locations use the file slot and statement node in the frozen root.
+Entry means signature rejection before any statement. Pairs counts successful non-overlapping replays on one unchanged child.
+
+| Root | Procedure | Slot | File:node | First barrier | Pairs |
+|---|---|---:|---|---|---:|
+| Compiler | arena_allocate_rest | 0 | 4:entry | Multiple results | 0 |
+| Compiler | eval_compiles | 0 | 21:entry | Multiple results | 7 |
+| Compiler | check_run_operand | 0 | 22:4154 | If: Selector | 1 |
+| Compiler | eval_comptime_run | 0 | 22:entry | Multiple results | 1 |
+| Compiler | eval_const_symbol_isolated | 0 | 24:entry | Multiple results | 0 |
+| Compiler | eval_const_symbol | 0 | 24:entry | Multiple results | 1 |
+| Compiler | const_symbol_evaluate | 0 | 24:entry | Multiple results | 2 |
+| Compiler | check_proc_defaults_early | 0 | 27:3282 | Assign: Selector | 0 |
+| Compiler | run_pass2_parallel_procs | 0 | 27:13652 | Callee lookup: len | 0 |
+| Compiler | load_program_root | 0 | 46:8122 | If: Selector | 0 |
+| Compiler | resolve_declarations | 0 | 49:245 | If: Binary / Selector | 1 |
+| Compiler | check_single_proc_body | 0 | 49:2515 | Var_Decl: Unary | 1 |
+| Compiler | run_pass4_parallel_wave | 0 | 49:5174 | Callee lookup: len | 0 |
+| Compiler | check_pass4_demand_driven | 0 | 49:9286 | Var_Decl: Binary / Call | 0 |
+| Compiler | instantiate_record | 0 | 51:3387 | Var_Decl: Index | 0 |
+| Compiler | eval_poly_modify_clause | 0 | 51:9142 | If: Selector | 0 |
+| Compiler | expand_macro_call | 0 | 51:14568 | If: Selector | 0 |
+| Compiler | resolve_bake_arguments | 0 | 51:entry | Multiple results | 0 |
+| Compiler | resource_loop | 0 | 55:490 | Defer | 1 |
+| Compiler | check_stmt | 0 | 76:10296 | If: Branch_Hint | 0 |
+| Compiler | check_statement_for_loop | 0 | 76:18741 | Var_Decl: Unary | 1 |
+| Compiler | check_statement_zip_loop | 0 | 76:19623 | Var_Decl: Unary | 1 |
+| Compiler | parallel_alloc_pending_tuple2 | 0 | 95:911 | If: Binary / logical OR | 0 |
+| Compiler | resolve_type_symbol_isolated | 0 | 95:18048 | Field check: poly_bindings | 0 |
+| Compiler | ensure_type_layout_isolated | 0 | 95:22743 | Field check: poly_bindings | 0 |
+| Compiler | ensure_type_layout_poly | 0 | 95:22811 | Var_Decl: Index / Selector | 0 |
+| Compiler | ensure_type_layout_body | 0 | 95:23156 | If: Unary | 0 |
+| Compiler | workspace_check_decls_and_bodies | 0 | 100:3932 | Var_Decl: Call / Int | 0 |
+| Compiler | command_code | 2 | 159:1708 | Multiple local names | 1 |
+| Compiler | command_run | 4 | 159:2195 | Var_Decl: String | 1 |
+| Compiler | command_build_or_check | 2 | 159:3808 | Assign: Selector | 1 |
+| Compiler | ir_compact | 0 | 227:6487 | If: Binary / logical AND | 1 |
+| Compiler | lower_stmt | 0 | 237:3679 | If: Binary / logical OR | 0 |
+| Compiler | opt_inline_calls | 0 | 247:1859 | If: Binary / Selector | 1 |
+| Compiler | optimize_release | 0 | 254:1551 | Assign: Ident / Bool | 0 |
+| Compiler | sroa_promote_slots | 0 | 257:1708 | Var_Decl: Call | 0 |
+| Compiler | values_pair | 0 | 260:3346 | Return | 0 |
+| Compiler | parse_type_arg_list | 0 | 281:4611 | Loop signature | 3 |
+| Compiler | parse_postfix_loop | 0 | 281:12092 | For | 6 |
+| Compiler | round_decimal_to_ieee_bits | 0 | 321:entry | Multiple results | 0 |
+| Compiler | allocation_verify | 0 | 323:entry | Multiple results | 1 |
+| Compiler | verify_liveness | 0 | 323:entry | Multiple results | 1 |
+| Compiler | split_call_free_loop_exits | 0 | 329:802 | If: Binary / Selector | 1 |
+| Compiler | ra_collect_uses | 0 | 329:entry | Multiple results | 1 |
+| Compiler | ra_mark_clobbers | 0 | 329:7101 | Field check: ops | 0 |
+| Compiler | ra_linear_scan_pass | 0 | 329:entry | Multiple results | 0 |
+| Compiler | register_allocate | 0 | 329:entry | Multiple results | 1 |
+| Compiler | final_xof | 0 | 351:4581 | If: Binary / logical OR | 0 |
+| Compiler | cache_hash_bytes | 0 | 379:178 | Callee lookup: len | 1 |
+| Compiler | line_next | 0 | 386:entry | Multiple results | 1 |
+| Compiler | style_or_scan | 1 | 414:256 | Var_Decl: Selector | 0 |
+| Compiler | style_or_candidate | 1 | 414:1576 | Var_Decl: Selector | 0 |
+| Compiler | ssa_emit_instruction | 0 | 443:17810 | Var_Decl: Index | 0 |
+| Compiler | parser_parse_call_args | 0 | 517:entry | Multiple results | 1 |
+| Compiler | deflate_emit_tokens_with_codes | 0 | 528:2613 | If: Selector | 1 |
+| Compiler | deflate_decode_huffman_block | 0 | 528:5773 | Var_Decl: Call / Selector | 1 |
+| Compiler | ppmd_encode_symbol | 1 | 532:2779 | Initial expression statement | 1 |
+| Compiler | ppmd_decode_symbol | 1 | 532:3233 | Initial expression statement | 1 |
+| Compiler | client_build_client_hello | 0 | 539:entry | Multiple results | 0 |
+| Tool | round_decimal_to_ieee_bits | 0 | 119:entry | Multiple results | 0 |
+| Tool | line_next | 0 | 130:entry | Multiple results | 1 |
+| Tool | final_xof | 0 | 148:4581 | If: Binary / logical OR | 0 |
+| Tool | parse_type_arg_list | 0 | 154:4611 | Loop signature | 3 |
+| Tool | parse_postfix_loop | 0 | 154:12092 | For | 6 |
+| Tool | block | 0 | 164:19 | Assign: Selector | 1 |
+| Tool | parser_parse_call_args | 0 | 221:entry | Multiple results | 1 |
+| Tool | deflate_emit_tokens_with_codes | 0 | 226:2613 | If: Selector | 1 |
+| Tool | lzma1_encode_window | 1 | 227:2611 | Explicit local type | 0 |
+| Tool | ppmd_encode_symbol | 1 | 228:2779 | Initial expression statement | 1 |
+| Runner | final_xof | 0 | 27:4581 | If: Binary / logical OR | 0 |
+| Terminal | line_next | 0 | 28:entry | Multiple results | 1 |
+| Inspector | write_bgra8 | 0 | 11:685 | If: Binary / logical OR | 1 |
+| Inspector | editor_paint | 1 | 15:2930 | Var_Decl: Call / Selector | 0 |
+| Inspector | round_decimal_to_ieee_bits | 0 | 37:entry | Multiple results | 0 |
+| Inspector | decode_grapheme_iterate | 0 | 39:entry | Multiple results | 1 |
+
+#### Pair capture and invalidation
+
+Run the second experiment without the whole-body selector extension. In check_statement_list, try a pair before checking
+a local declaration. Require two consecutive unflagged declarations with one inferred name each. Reject a discard,
+a repeated name, an already visible name, a using binding, a local constant or a yield block.
+Require both initializers to select directly from the same visible parameter. Check its slot against the current procedure.
+Require a single nonvolatile pointer to a structure. Apply semantic_query_allowed to both statements.
+
+On a miss, check both statements in order. Retain the two member and two declaration operations only after a clean check.
+Key the entry by file and first statement. A hit requires an unchanged canonical file, the same receiver slot and both selector nodes.
+Resolve each direct field by name in the current structure. Compare its primitive type and byte offset.
+Restore the receiver and field symbols, types, local bindings and flow declarations. Advance over both statements.
+As with other traces, share only in the same arena. Copy operations into an independent child arena.
+
+Match the two declaration nodes of each hit against the census. All 60 pairs used distinct fields.
+They reached 39 of the 75 groups: 29/59, 7/10, 0/1, 1/1 and 2/4 in root order.
+The counts of pairs were 43, 14, 0, 1 and 2. For example, eval_compiles recovered seven pairs despite multiple results.
+The two occurrences of parse_postfix_loop each recovered six pairs despite the earlier loop.
+
+In tests/structured_semantics.fm, read_middle starts with an explicitly typed bias of 3.
+It reads 31 and 12 through the pair, adds the bias to 31, then overwrites left = 97 with the second value.
+Require the unread-write diagnostic and a result of 22. Exit 13 signals a wrong result.
+Check both read_pair and read_middle against the current parameter symbol, pointer type, field symbols and selector types.
+The first field is left. The last is right, even when padding separates them.
+Giving the second selector the first symbol passed the earlier comparisons. The direct assertions caught the mutation:
+one layout expected field 25 and got 23. Remove the mutation before timing.
+
+The six executions returned 53/53/49/53/53/57. The five children restored 2/2/2/0/2 pairs.
+The layout change rejected both pairs. The next child restored both.
+Each child matched 704 references, 742 diagnostic bytes and 19,032 executable bytes.
+
+#### Time for a pair
+
+Build the release comparator with the build cache disabled. Use one thread on core 2.
+Collect the file and first node of each retained pair during base capture. Select the same sites before starting either timer.
+In A, run check_stmt twice. In B, include eligibility, lookup, validation, application and child retention.
+Stop the counter before printing. Match by root, round, file, procedure and both statement nodes.
+Alternate AB, BA, BA, AB twice. Reverse the clean and tracked order on alternate rounds.
+An earlier probe warmed both field lookups before timing A. Discard that comparison.
+
+| Root | Ordinary ticks | Pair ticks | Median paired delta | Faster pairs |
+|---|---:|---:|---:|---:|
+| Compiler | 1,402.5 | 2,518 | 1,170 | 6/344 |
+| Tool | 1,492 | 2,141 | 656.5 | 0/112 |
+| Terminal | 1,324 | 4,506.5 | 3,193.5 | 0/8 |
+| Inspector | 1,485 | 3,557.5 | 2,066 | 0/16 |
+| All real pairs | 1,425 | 2,510.5 | 1,077 | 6/480 |
+| Fixture, stable | 1,738 | 1,892 | 133.5 | 9/64 |
+| Fixture, layout change | 1,756.5 | 3,723 | 1,903.5 | 0/16 |
+
+#### Whole checks with pair replay
+
+Remove the pair timers and site list. Use the same frozen inputs and core 6. A is the ordinary tracking binary.
+B is the experimental binary with the extension disabled. C enables pair replay in that binary.
+Use all six orders twice for real roots and four times for the fixture. Reverse clean-first and reuse-first after each round.
+Reverse the starting order every six rounds. Require the exact pair counts for every child.
+The 180 real and 360 fixture comparisons matched fresh diagnostics, bindings, scope targets and executable bytes.
+Times below are medians of paired differences in nanoseconds. Bytes include base capture and all children through indexing.
+
+| Root | C minus A check | C minus B check | C minus A with index | C faster than A | Extra arena bytes over A |
+|---|---:|---:|---:|---:|---:|
+| Compiler | 2,488,173 | 1,490,694 | 2,836,582 | 1/12 | 15,512 |
+| Tool | 639,771 | 319,389 | 889,914 | 1/12 | 3,952 |
+| Runner | 71,006.5 | -715 | 112,844 | 4/12 | 0 |
+| Terminal | 2,408 | 62,531.5 | 20,959 | 6/12 | 200 |
+| Inspector | -4,482,121 | 89,248.5 | -4,259,013 | 12/12 | 400 |
+| Fixture | 14,187.5 | 3,053.5 | 30,555.5 | 39/120 | 800 |
+
+The inspector gain against A disappeared against B. It cannot be attributed to the two restored pairs.
+C won 24/60 real checks against A and 23/60 against B. Even the isolated successful hits usually cost more.
+Keep the regression tests. Remove the prototype and the probes. Two declarations do not amortize the extra checks.
+
 ### Replay measurements on the compiler
 
 Use the portable graph from fe4504f1 on workhorse (567 files, 139,313,856 bytes).
