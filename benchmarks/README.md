@@ -172,6 +172,27 @@ The extra call cases have no measurable effect on body time in this workload.
 The warning filters eliminate work only when required adjacent tokens are absent.
 The incremental check still exceeds the 50 ms target.
 
+### Complete procedure coverage
+
+On the same database, count entries to the statement check in `check_single_proc_body`.
+Count a complete hit only when the body counter advances. Count prefixes separately.
+With the binding rules enabled, each incremental check visits 6,711 bodies.
+At `8866d062`, the file policy excludes 4,169 bodies before the syntax check.
+Restoring parameter reads and tracing direct primitive and binary returns increases complete hits from 24 to 61.
+Both versions reuse one prefix. The new checker still checks 1,357 multiple-result bodies and
+4,090 bodies with a known unsupported trace. Other misses account for 1,202 bodies.
+
+Use the three paired trials above for latency. All 36 comparisons matched full verification.
+
+| Median time in milliseconds | `8866d062` | With binding rules during replay |
+| --- | ---: | ---: |
+| Worker with projection | 304.66 | 305.18 |
+| Previous index without projection | 271.23 | 271.74 |
+| Full check without projection | 325.74 | 327.42 |
+| Procedure bodies (thread CPU) | 128.19 | 128.21 |
+
+Coverage stays below one percent. The extra hits do not reduce median latency on this corpus.
+
 ## Unicode throughput
 
 The tool measures its own copy of the standard library. Build both variants with the same compiler:

@@ -710,7 +710,13 @@ Never keep a pointer into the old program arena. Skip speculative checks, genera
 Calls, project execution, complex operands and all failures go through the ordinary checker.
 Registration, signatures, parameter allocation, contracts and final diagnostics still run on the current program.
 For a block containing only one return, certify the body after the statement check succeeds without diagnostics.
-Repeat the observations before skipping the block. Reject named results, closures, quality rules and nested scopes.
+Repeat the observations before skipping the block. Reject named results, closures and nested scopes.
+The three binding rules depend on current bindings. A saved body must reproduce the reads of each parameter,
+including the receivers in field comparisons. Recreate local declarations through the ordinary scope operations
+so shadowing uses the current policy. Private procedure analysis reads the reconstructed symbol references.
+Never retain diagnostic marks from the previous check. A rule can be enabled between checks.
+Use the complete operation trace for a direct primitive parameter return or a supported binary expression.
+Check the current signature and any external constant before replay. Keep the smaller literal and field queries.
 For modules with warnings, replay straight-line declarations, reads, calls and returns through the current scope.
 Register each initializer with flow_declare. Mark each local read through body_binding_use before leaving the scope.
 The ordinary warning pass must see the same unread variables and pending writes as a fresh walk.
