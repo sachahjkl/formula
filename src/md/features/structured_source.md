@@ -306,7 +306,10 @@ Use the storage transaction to compare the original bytes under the lock and app
 Prepare every required allocation before publication. Leave the draft usable after a failed comparison or write.
 Keep only the active base in memory. Load the next base from the new trusted pin when the next edit needs it.
 An amendment after restart must find its logical parent through the verified operation chain.
-Invalid drafts and crash recovery remain separate work.
+Save draft records the checked gestures, cursor, description and incomplete field in the same file.
+On explicit resume, replay all gestures through the worker and return to the stored cursor.
+Preserve the visible projection during a save. A changed fold can otherwise move the edit field to a different occurrence.
+See [draft recovery](../data/source_database.md#draft-recovery) for the trust boundary and operation chain.
 The compact document editor and ordered CLI steps retain their existing checkpoint behavior.
 
 ### Compact project widths
@@ -366,6 +369,22 @@ Commit includes parent verification, the lock, the append and both synchronizati
 On the 592-file project the median was 188.04 ms and the maximum was 206.51 ms over nine trials on CPU 6.
 Compile the published file with the returned digest. Compare it with the in-memory change and its text export.
 The next edit reloads the published base. This benchmark stops at publication and excludes that reload.
+
+The draft case saves two descriptions and two incomplete names. A new worker must restore the second field and selection.
+Before Commit, compilation must match the initial executable. After Commit, it must match the in-memory rename and its export.
+Two release runners used byte-identical 593-file inputs (90,486,602 bytes, SHA-256 `2e1e58a8ef3c89d65ea11eefc0a689a035c7cde3cbad46a64a5661abca71431b`).
+Both used CPU 6, two warmups and nine trials. Times include the locked comparison and both syncs for each write.
+
+| Worker action | Rebuild index, median (ms) | Reuse opening index, median (ms) | Reuse, maximum (ms) |
+|---|---:|---:|---:|
+| Commit without saving | 188.614 | 55.492 | 58.058 |
+| Save first draft | 192.870 | 54.156 | 62.357 |
+| Save second draft | 190.610 | 190.714 | 197.184 |
+| Resume and replay | 1424.591 | 1421.843 | 1597.982 |
+| Commit after resume | 177.479 | 54.991 | 64.079 |
+
+Reusing the opening index avoids hashing the same parent again. The second save still reads and authenticates a newer physical parent.
+Resume includes loading, checking, replay and projection. These times exclude rendering and interaction with the window.
 
 ### Interchange with Git and plain text
 

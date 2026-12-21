@@ -19,11 +19,11 @@ require separate tests. The directory history remains in use until their guarant
 
 ## Named changes and draft recovery
 
-The CLI publishes named heads. The editor still records session checkpoints. Draft recovery is planned.
+The CLI and the in-place editor publish named heads. Copy sessions keep private checkpoints.
 
 Keep the FMDB envelope unaware of changes. A program catalog is a build input.
 A workspace catalog adds history records after the program. It ends in an authenticated workspace record.
-For a named head, the last four entries are the program, change (role 17), revision (role 7) and workspace (role 18).
+For a named head without a draft, the last four entries are the program, change (role 17), revision (role 7) and workspace (role 18).
 The change payload contains a nonzero 32-byte ID and the remaining UTF-8 description bytes. Reject NUL and empty descriptions.
 The workspace payload contains the program, head revision, previous workspace and draft keys in that order.
 The last two keys can be zero. Reject a nonzero draft until a draft object is present and verified.
@@ -31,7 +31,7 @@ The implicit base of an unnamed program is the revision of its program key with 
 The first named commit uses this base as its parent. A named head needs an explicit commit or amendment for further edits.
 Do not silently remove its metadata through the unnamed edit path.
 Never insert these records before the files. A metadata edit must preserve file slots and the program key.
-The selective reader follows the workspace key to the program key before reading a file group.
+The selective reader verifies the revision to locate the program before reading a file group.
 Verify both object roles and their keys. Reject a program slot outside the catalog or overlapping the history records.
 
 Use the program key as the snapshot in the existing FMSO revision. A revision cannot contain the digest of the file that contains it.
@@ -46,11 +46,15 @@ The revision path is C → B2 → A. The operation chain also reaches B. Retain 
 Amending by dropping the last generation would lose B. Appending B2 with parent B would count the amendment as another logical change.
 Use generation offsets only as lookup hints. Verify the referenced record address so compaction can move it.
 
-Read the last four catalog slots of each generation to check the linear chain. The first generation must be unnamed.
+Read up to five catalog slots per generation to check the linear chain. The first generation must be unnamed.
 An amendment keeps the previous change ID and logical parent. A new change names the previous revision as parent.
 Once a change exists, each generation must identify the preceding workspace. Reject missing links and resets.
 Keep the end offset of the logical parent for replay. A code amendment combines the old journal and the new gesture.
 Replay structural changes from the logical parent, then encode against the current physical database and compare the resulting suffix.
+For a named change, resolve the values of copied integers after replay creates their persistent IDs.
+Only a new integer can differ at that point. Reject a difference in a declaration or an existing scalar.
+Validate these edits with the ordinary checker. Keep the splice journal across the scalar update.
+The directory merge path only represents scalar changes in its common ancestor. Keep its stricter replay check.
 
 ### Description-only amendments
 
@@ -62,8 +66,28 @@ Both paths appended 77,262 bytes and produced identical files. The measurement i
 
 ### Draft recovery
 
-A draft refers to the pinned base revision, a draft identity, an increasing sequence number and the previous draft state.
-Keep incomplete input as bytes with its target ID and selection. Keep the last checked graph distinct from these bytes.
+A saved draft adds one record (role 19) between the revision and the workspace.
+If the base is unnamed, materialize its implicit revision without a change record.
+The catalog then ends with program, revision, draft and workspace. A named base also has its change before the revision.
+Read the revision at a known distance from the workspace. Its change key determines the position of the program.
+Require a valid workspace, revision, draft and base before offering to resume. Never infer a draft from trailing bytes.
+
+The draft stores its nonzero identity, base revision, previous draft key and positive sequence number.
+The first sequence is 1 and has no predecessor. A successor retains the ID and base, names the preceding draft and increments the sequence.
+Save a self-contained list of gestures and a cursor between gestures. An empty list can represent unfinished typing.
+Each gesture is either one scalar replacement spelling at a persistent ID or one simultaneous batch of ordered splices.
+Keep the original order. A scalar after a copy can address the new token. Flattening all scalars before all splices loses this edit.
+Keep the description and pending field separate from accepted gestures. Store the target occurrence, raw field bytes and selection offsets.
+An empty field with a target represents an incomplete deletion. A missing target means there is no pending field.
+Use byte offsets for the caret and anchor. The worker checks grapheme boundaries before saving or restoring the field.
+
+Save a draft explicitly without publishing code. Resume only on request, under the current trusted file digest.
+Restore the checked states through normal worker validation. Rebuild Redo and return to the saved cursor.
+Refuse ordinary CLI edits while a saved draft is active. Commit or Amend consumes the draft from its owning or resumed session.
+An explicit discard clears the draft and keeps the selected revision. A stale operation cannot clear another writer's draft.
+
+Reserve space for a discard before saving. Its catalog loses the draft slot and replaces only the fixed-size workspace record.
+Keep the last checked graph distinct from unfinished input.
 Do not execute the draft when opening, inspecting, compiling or exporting the published head.
 Autosave can advance the operation chain without changing the branch. A diagnostic result applies only to its exact draft and sequence.
 Save a new edit after Undo as a new successor. Retain abandoned redo states until an explicit retention decision.
@@ -90,6 +114,10 @@ Keep opaque records ordered by the last catalog. Skip retired payloads in the wo
 The external pin still covers every byte, including history. Authenticate inactive records through a bounded buffer.
 Only active records need to stay resident. Compute the snapshot digest and the parent hash from the same byte stream.
 Reuse that verified hash state and the active index for the new generation.
+For an in-memory editor, keep the index from opening with the checked base. Compare every parent byte under the lock.
+After a draft save, the checked states still refer to the same revision. Keep their original bytes alive.
+For the next write, load the newer physical parent with the saved pin. Verify the base revision and operation chain again.
+Release this temporary index after the write. A saved draft must never invalidate a pointer held by Undo.
 For an in-place command, take the nonblocking writer lock before reading and keep the same handle through both syncs.
 This trades a longer lock for one pass over the file. Other participating writers fail immediately.
 Do not treat the lock as protection against external tools that ignore it.

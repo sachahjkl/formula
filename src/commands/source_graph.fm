@@ -205,6 +205,7 @@ source_graph :: proc(options: Source_Options, id: u64, depth: int, streams: Stre
 		if !trusted do return source_failure(streams, options.input, "invalid source database or incorrect trusted digest: ")
 		parent_end, trusted = workspace.verify_indexed(file, &view, allocator)
 		if !trusted do return source_failure(streams, options.input, "invalid source history in ")
+		if options.action == "discard-draft" do return discard_draft(options.input, file, &view, streams, arena)
 		snapshot = blake3.digest_hex(blake3.final(&stream))
 		if options.amend && id == 0 && len(options.change) == 0 && len(options.splice) == 0 {
 			if options.base != string(snapshot[:]) do return source_failure(streams, options.input, "snapshot changed; run formula source show again: ")
@@ -218,8 +219,11 @@ source_graph :: proc(options: Source_Options, id: u64, depth: int, streams: Stre
 	}
 	if !trusted do return source_failure(streams, options.input, "invalid syntax graph or incorrect trusted digest: ")
 	if options.action == "edit" && options.base != string(snapshot[:]) do return source_failure(streams, options.input, "snapshot changed; run formula source show again: ")
-	named := graph.head.operation != (blake3.Digest {})
-	if options.action == "edit" && named && !options.amend && len(options.description) == 0 do return source_failure(streams, options.input, "use --description or --amend for named history in ", 2)
+	if options.action == "edit" && graph.head.operation != (blake3.Digest {}) {
+		if graph.head.draft.sequence != 0 do return source_failure(streams, options.input, "resume or discard the saved draft before editing ")
+		if graph.head.change.id == (blake3.Digest {}) && (options.amend || len(options.description) == 0) do return source_failure(streams, options.input, "use --description for the first named change in ", 2)
+		if !options.amend && len(options.description) == 0 do return source_failure(streams, options.input, "use --description or --amend for named history in ", 2)
+	}
 	record: workspace.Publication
 	publication: ^workspace.Publication
 	if options.amend || len(options.description) != 0 {
@@ -261,11 +265,24 @@ source_graph :: proc(options: Source_Options, id: u64, depth: int, streams: Stre
 }
 
 @(private = "file")
+discard_draft :: proc(path: string, file: os.File, view: ^database.Indexed, streams: Streams, arena: ^memory.Arena) -> Source_Result {
+	program, head, opened := workspace.open_catalog(view.entries)
+	if !opened || !checker.valid_file_directory(program) do return source_failure(streams, path, "invalid source database: ")
+	if head.draft.sequence == 0 do return source_failure(streams, path, "no saved draft to discard in ")
+	entries, staged := workspace.draft_entries(view.entries, nil, arena)
+	if !staged do return source_failure(streams, path, "cannot discard the saved draft in ")
+	suffix, digest, valid := database.append_indexed(view, entries, memory.arena_allocator(arena))
+	if !valid || len(suffix) > checker.MAX_FROZEN_BYTES - view.length do return source_failure(streams, path, "cannot append the workspace to ")
+	return commit_graph(path, file, view, suffix, digest, streams)
+}
+
+@(private = "file")
 amend_description :: proc(options: Source_Options, file: os.File, view: ^database.Indexed, streams: Streams, arena: ^memory.Arena) -> Source_Result {
 	path := options.input
 	program, head, opened := workspace.open_catalog(view.entries)
 	if !opened || !checker.valid_file_directory(program) do return source_failure(streams, path, "invalid source database: ")
-	if head.operation == (blake3.Digest {}) || head.revision.second_parent != (blake3.Digest {}) do return source_failure(streams, path, "expected a named single-parent change in ")
+	if head.draft.sequence != 0 do return source_failure(streams, path, "resume or discard the saved draft before editing ")
+	if head.change.id == (blake3.Digest {}) || head.revision.second_parent != (blake3.Digest {}) do return source_failure(streams, path, "expected a named single-parent change in ")
 	if options.description[0] == head.change.description do return source_failure(streams, path, "unchanged description in ")
 	publication := workspace.Publication {change = {id = head.change.id, description = options.description[0]}, parent = head.revision.parent, previous = head.operation}
 	allocator   := memory.arena_allocator(arena)
@@ -521,12 +538,40 @@ replay_amendment :: proc(file: os.File, parent_end: int, graph: ^checker.Frozen_
 	return replay_graph(&parent, &index, graph, items, suffix, streams, &work, publication)
 }
 
+// A copy has no scalar slot in the parent. Resolve its integer values only after the last splice.
+@(private = "file")
+replay_copied_integers :: proc(parent, checked: ^checker.Syntax_Index, replay, child: ^checker.Frozen_Syntax, streams: Streams, arena: ^memory.Arena) -> bool {
+	values := memory.arena_allocate_slice_uninitialized(arena, source_model.Scalar, len(checked.items)) or_return
+	if !checker.syntax_child_items(child, checked, values, memory.arena_allocator(arena)) do return false
+	changed := false
+
+	for value, slot in values {
+		if value == checked.items[slot] do continue
+		if value.kind != .Expr_Int do return false
+		_, existed := source_model.scalar_index(parent.items, value.id)
+		if existed do return false
+		changed = true
+	}
+
+	if !changed do return true
+	journal := replay.splices
+	_        = apply_graph_edit(replay, checked, values, nil, "copied integer", streams, arena) or_return
+	replay.splices = journal
+	return true
+}
+
 // Publication and merge must reconstruct the same bytes from the same parent.
 replay_graph :: proc(parent: ^checker.Frozen_Syntax, index: ^checker.Syntax_Index, graph: ^checker.Frozen_Syntax, items: []source_model.Scalar, data: []u8, streams: Streams, arena: ^memory.Arena, publication: ^workspace.Publication = nil) -> bool {
 	replay := parent^
 	if !checker.syntax_child_items(graph, index, items, memory.arena_allocator(arena)) do return false
-	_ = apply_graph_journal(&replay, index, items, graph.splices, "revision", streams, arena) or_return
+	checked := apply_graph_journal(&replay, index, items, graph.splices, "revision", streams, arena) or_return
 	if publication != nil {
+		for operation in graph.splices {
+			if operation.donor == 0 || operation.kind == .Move do continue
+			if !replay_copied_integers(index, &checked, &replay, graph, streams, arena) do return false
+			break
+		}
+
 		encoded := checker.encode_replayed_amendment(&replay, graph, publication, arena) or_return
 		return bytes.equal(data, encoded)
 	}

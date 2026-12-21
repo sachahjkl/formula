@@ -1,0 +1,249 @@
+#module structured_draft_catalog
+
+#import "formula:source/workspace"
+#import "std:collections"
+#import "std:hash/blake3"
+#import "std:lang/source/codec"
+#import "std:memory"
+#import "std:storage/database"
+#import "std:testing"
+
+Catalog :: struct {
+	data:    []u8,
+	records: []database.Entry,
+	head:    workspace.Head,
+}
+
+program_record :: proc(test: ^testing.T, payload: string, allocator: Allocator) -> (record: database.Entry, ok: bool) {
+	data, key, failure := codec.encode_metadata(.Program, transmute([]u8) payload, allocator)
+	return {key, data}, testing.expect_value(test, failure, .None)
+}
+
+reopen :: proc(test: ^testing.T, parent: []u8, records: []database.Entry, parent_end: int, allocator: Allocator, location := #caller_location) -> (catalog: Catalog, ok: bool) {
+	digest: blake3.Digest
+	if parent == nil {
+		data, encoded := database.encode(records, allocator)
+		if !testing.expect(test, encoded, "Encode the initial generation", location) do return
+		catalog.data = data
+		digest       = blake3.hash_bytes(data)
+	} else {
+		pin := blake3.digest_hex(blake3.hash_bytes(parent))
+		suffix, key, staged := database.append_generation(parent, string(pin[:]), records, allocator)
+		if !testing.expect(test, staged, "Stage a generation suffix", location) do return
+		data, failure := memory.make_slice_non_zeroed(u8, len(parent) + len(suffix), allocator)
+		if !testing.expect_value(test, failure, .None, location) do return
+		_ = copy(data, parent)
+		_ = copy(data[len(parent):], suffix)
+		catalog.data = data
+		digest       = key
+	}
+	pin := blake3.digest_hex(digest)
+	active, opened := database.open_ordered_hex(catalog.data, string(pin[:]), allocator)
+	if !testing.expect(test, opened, "Authenticate the new generation", location) do return
+	catalog.records       = active
+	program, head, valid := workspace.open_catalog(active)
+	if !testing.expect(test, valid, "Open the catalog tail", location) do return
+	if !testing.expect(test, workspace.verify_data(catalog.data, &head, allocator), "Verify the operation and revision paths", location) do return
+	if !testing.expect_value(test, head.parent_end, parent_end, location) do return
+	root := program[len(program) - 1]
+	if !testing.expect_value(test, root.key, head.revision.snapshot, location) do return
+	if head.operation != (blake3.Digest {}) {
+		last := active[len(active) - 1]
+		state, failure := codec.decode_workspace(last.data, last.key)
+		if !testing.expect_value(test, failure, .None, location) do return
+		slot, found := workspace.program_slot(len(active), state, head.revision)
+		if !testing.expect(test, found && slot == len(program) - 1, "Locate the program for selective inspection", location) do return
+		_, short := workspace.program_slot(len(active) - len(program), state, head.revision)
+		if !testing.expect(test, !short, "Reject a missing program slot", location) do return
+	}
+	catalog.head = head
+	return catalog, true
+}
+
+save :: proc(test: ^testing.T, parent: Catalog, value: ^codec.Draft, arena: ^memory.Arena, location := #caller_location) -> (catalog: Catalog, ok: bool) {
+	records, staged := workspace.draft_entries(parent.records, value, arena)
+	if !testing.expect(test, staged, "Stage the draft transition", location) do return
+	next := reopen(test, parent.data, records, parent.head.parent_end, memory.arena_allocator(arena), location) or_return
+	if !testing.expect(test, next.head.address == parent.head.address &&
+		next.head.revision == parent.head.revision && next.head.change == parent.head.change &&
+		next.head.previous == parent.head.operation, "Keep the exact selected revision and link its workspace", location) do return
+	return next, true
+}
+
+publish :: proc(test: ^testing.T, parent: Catalog, program: database.Entry, amend: bool, description: string, parent_end: int, arena: ^memory.Arena, location := #caller_location) -> (catalog: Catalog, ok: bool) {
+	publication, prepared := workspace.prepare(parent.head, amend, description)
+	if !testing.expect(test, prepared, "Prepare a named publication", location) do return
+	if !testing.expect_value(test, publication.previous, parent.head.operation, location) do return
+	allocator := memory.arena_allocator(arena)
+	records   := collections.array_make(database.Entry, workspace.TAIL_WIDTH, allocator)
+	if !testing.expect_value(test, collections.array_append(&records, program), .None, location) do return
+	if !testing.expect(test, workspace.append_head(&records, publication, arena), "Stage the named head", location) do return
+	next := reopen(test, parent.data, records.data[:records.count], parent_end, allocator, location) or_return
+	if !testing.expect_value(test, next.head.draft_record.key, blake3.Digest {}, location) do return
+	return next, true
+}
+
+@(test)
+save_and_discard_on_unnamed_base :: proc(test: ^testing.T) {
+	storage: [64 << 10]u8
+	arena     := memory.arena_make(storage[:])
+	allocator := memory.arena_allocator(&arena)
+	program   := program_record(test, "unnamed", allocator) or { return }
+	catalog   := database.Entry.[{{1}, transmute([]u8) "earlier program record"}, program]
+	initial   := reopen(test, nil, catalog[:], 0, allocator) or { return }
+	zero: blake3.Digest
+	_, amend := workspace.prepare(initial.head, true, "Cannot amend the implicit revision")
+	if !testing.expect(test, !amend && initial.head.operation == zero) do return
+	_, discard := workspace.draft_entries(initial.records, nil, &arena)
+	if !testing.expect(test, !discard) do return
+
+	gestures := codec.Draft_Gesture.[{id = 7, replacement = "12"}]
+	value := codec.Draft {
+		id = {17}, base = {18}, previous = {19}, sequence = 99,
+		gestures = gestures[:], cursor = 1, description = "Rename the value", target = 7, text = "ab", anchor = 2,
+	}
+	first := save(test, initial, &value, &arena) or { return }
+	if !testing.expect(test, value.id == (blake3.Digest { 17 }) && value.base == (blake3.Digest { 18 }) &&
+		value.previous == (blake3.Digest {19}) && value.sequence == 99 &&
+		gestures[0].replacement == "12" && len(initial.records) == 2 && initial.records[1].key == program.key,
+		"Do not alter borrowed inputs") do return
+	header := first.head.draft
+	if !testing.expect(test, len(first.records) == 5 && header.id != zero && header.base == initial.head.address &&
+		header.sequence == 1 && header.previous == zero && header.gestures == nil && header.cursor == 1 &&
+		header.description == value.description && header.target == 7 && header.text == "ab" && header.anchor == 2) do return
+	stored, failure := codec.decode_draft(first.head.draft_record.data, first.head.draft_record.key, allocator)
+	if !testing.expect(test, failure == .None && len(stored.gestures) == 1 && stored.gestures[0].replacement == "12") do return
+
+	value.cursor = 0
+	value.text   = ""
+	value.anchor = 0
+	second      := save(test, first, &value, &arena) or { return }
+	if !testing.expect(test, second.head.draft.id == header.id && second.head.draft.sequence == 2 &&
+		second.head.draft.previous == first.head.draft_record.key && second.head.draft.cursor == 0 &&
+		second.head.draft.target == 7 && second.head.draft.text == "") do return
+	cleared := save(test, second, nil, &arena) or { return }
+	_, amend = workspace.prepare(cleared.head, true, "Still unnamed")
+	if !testing.expect(test, !amend && len(cleared.records) == 4 && cleared.head.operation != zero &&
+		cleared.head.draft_record.key == zero && cleared.records[2].key == first.records[2].key) do return
+	restarted := save(test, cleared, &value, &arena) or { return }
+	if !testing.expect(test, restarted.head.draft.id != header.id && restarted.head.draft.sequence == 1 &&
+		restarted.head.draft.previous == zero) do return
+	next := publish(test, restarted, program, false, "Name the first change", len(initial.data), &arena) or { return }
+	testing.expect_value(test, next.head.revision.parent, initial.head.address)
+}
+
+@(test)
+discard_commit_and_amend_on_named_base :: proc(test: ^testing.T) {
+	storage: [64 << 10]u8
+	arena     := memory.arena_make(storage[:])
+	allocator := memory.arena_allocator(&arena)
+	original  := program_record(test, "original", allocator) or { return }
+	revised   := program_record(test, "revised", allocator) or { return }
+	amended   := program_record(test, "amended", allocator) or { return }
+	initial   := reopen(test, nil, { original }, 0, allocator) or { return }
+	first     := publish(test, initial, revised, false, "First change", len(initial.data), &arena) or { return }
+	draft     := codec.Draft {description = "Local draft", target = 7}
+	saved     := save(test, first, &draft, &arena) or { return }
+	if !testing.expect(test, len(saved.records) == workspace.TAIL_WIDTH && saved.records[1].key == first.records[1].key &&
+		saved.records[2].key == first.records[2].key) do return
+	cleared := save(test, saved, nil, &arena) or { return }
+	if !testing.expect(test, len(cleared.records) == 4 && cleared.head.draft_record.key == (blake3.Digest {})) do return
+	saved_again := save(test, cleared, &draft, &arena) or { return }
+	second      := publish(test, saved_again, amended, true, "", len(initial.data), &arena) or { return }
+	if !testing.expect(test, second.head.change == first.head.change && second.head.address != first.head.address &&
+		second.head.revision.parent == initial.head.address) do return
+	saved_amendment := save(test, second, &draft, &arena) or { return }
+	third := publish(test, saved_amendment, original, false, "Next change", len(second.data), &arena) or { return }
+	testing.expect(test, third.head.revision.parent == second.head.address && third.head.change.id != second.head.change.id)
+}
+
+@(test)
+reject_inconsistent_draft_links :: proc(test: ^testing.T) {
+	storage: [64 << 10]u8
+	arena     := memory.arena_make(storage[:])
+	allocator := memory.arena_allocator(&arena)
+	program   := program_record(test, "base", allocator) or { return }
+	other     := program_record(test, "other base", allocator) or { return }
+	initial   := reopen(test, nil, { program }, 0, allocator) or { return }
+	input     := codec.Draft {description = "Draft", target = 7, text = "a"}
+	first     := save(test, initial, &input, &arena) or { return }
+	second    := save(test, first, &input, &arena) or { return }
+	cleared   := save(test, first, nil, &arena) or { return }
+	zero: blake3.Digest
+
+	state_record   := first.records[3]
+	state, failure := codec.decode_workspace(state_record.data, state_record.key)
+	if !testing.expect_value(test, failure, .None) do return
+	revision := first.records[1]
+
+	for invalid in codec.Workspace.[
+		{program = other.key, head = state.head, draft = state.draft},
+		{program = state.program, head = other.key, draft = state.draft},
+		{program = state.program, head = state.head, draft = other.key},
+	] {
+		encoded, key, error := codec.encode_workspace(invalid, allocator)
+		if !testing.expect_value(test, error, .None) do return
+		_, _, opened := workspace.open_catalog({program, revision, first.head.draft_record, {key, encoded}})
+		testing.expect(test, !opened, "Refuse a mismatched program, revision or draft key")
+	}
+
+	_, _, opened := workspace.open_catalog({program, revision, state_record})
+	testing.expect(test, !opened, "Refuse a missing draft record")
+	damaged := first.head.draft_record
+	payload, allocation_error := memory.make_slice_non_zeroed(u8, len(damaged.data), allocator)
+	if !testing.expect_value(test, allocation_error, .None) do return
+	_ = copy(payload, damaged.data)
+	payload[len(payload) - 1] = 'b'
+	damaged.data = payload
+	_, _, opened = workspace.open_catalog({program, revision, damaged, state_record})
+	testing.expect(test, !opened, "Verify the draft payload against its key")
+
+	for changed in codec.Draft.[
+		{id = first.head.draft.id, base = state.head, sequence = 3, previous = first.head.draft_record.key},
+		{id = {99}, base = state.head, sequence = 2, previous = first.head.draft_record.key},
+		{id = first.head.draft.id, base = state.head, sequence = 2, previous = {99}},
+		{id = first.head.draft.id, base = other.key, sequence = 2, previous = first.head.draft_record.key},
+		{id = first.head.draft.id, base = state.head, sequence = 1},
+	] {
+		encoded, key, error := codec.encode_draft(changed, allocator)
+		if !testing.expect_value(test, error, .None) do return
+		operation, operation_key, operation_error := codec.encode_workspace({
+				program = state.program, head = state.head, draft = key, previous = first.head.operation,
+			}, allocator)
+		if !testing.expect_value(test, operation_error, .None) do return
+		records  := database.Entry.[program, revision, {key, encoded}, {operation_key, operation}]
+		tails    := database.Catalog_Tail.[{entries = initial.records, end = 1}, {entries = first.records, end = 2}, {entries = records[:], end = 3}]
+		_, valid := workspace.verify_history(tails[:], operation_key, allocator)
+		testing.expect(test, !valid, "Refuse an incorrect sequence, identity, predecessor, base or reset")
+	}
+
+	for wrong_previous in blake3.Digest.[zero, { 99 }] {
+		encoded, key, error := codec.encode_workspace({program = state.program, head = state.head, previous = wrong_previous}, allocator)
+		if !testing.expect_value(test, error, .None) do return
+		records  := database.Entry.[program, revision, {key, encoded}]
+		tails    := database.Catalog_Tail.[{entries = initial.records, end = 1}, {entries = first.records, end = 2}, {entries = records[:], end = 3}]
+		_, valid := workspace.verify_history(tails[:], key, allocator)
+		testing.expect(test, !valid, "Refuse a discard with an incorrect workspace link")
+	}
+
+	for present in []database.Entry.[second.records, cleared.records] {
+		// A successor and a discard both require the saved workspace they name.
+		tails    := database.Catalog_Tail.[{entries = initial.records, end = 1}, {entries = present, end = 2}]
+		_, valid := workspace.verify_history(tails[:], present[len(present) - 1].key, allocator)
+		testing.expect(test, !valid, "Refuse a missing workspace")
+	}
+
+	// Even a self-consistent catalog must preserve the preceding revision on save.
+	other_base  := reopen(test, nil, { other }, 0, allocator) or { return }
+	other_draft := save(test, other_base, &input, &arena) or { return }
+	encoded, key, error := codec.encode_workspace({
+			program = other.key, head = other_base.head.address, draft = other_draft.head.draft_record.key,
+		}, allocator)
+	if !testing.expect_value(test, error, .None) do return
+	records     := database.Entry.[other, other_draft.records[1], other_draft.head.draft_record, {key, encoded}]
+	_, _, opened = workspace.open_catalog(records[:])
+	if !testing.expect(test, opened, "The changed base is valid in isolation") do return
+	tails    := database.Catalog_Tail.[{entries = initial.records, end = 1}, {entries = records[:], end = 2}]
+	_, valid := workspace.verify_history(tails[:], key, allocator)
+	testing.expect(test, !valid, "Refuse a save that changes the selected base")
+}

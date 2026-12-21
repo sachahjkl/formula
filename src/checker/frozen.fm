@@ -12,6 +12,7 @@ source_ids :: #import "std:lang/source"
 #import "std:os"
 #import "std:slice"
 #import "std:storage/database"
+#import "std:storage/objects"
 #import "std:storage/pack"
 #import "std:strings"
 
@@ -309,6 +310,35 @@ commit_working_copy :: proc(current: ^Frozen_Syntax, path: string, suffix: []u8)
 	return database.commit(path, current.parent_data, suffix)
 }
 
+// Draft saves advance the physical parent without invalidating the checked undo states.
+// Refresh only the publication candidate. No undo state borrows the temporary catalog.
+working_candidate :: proc(current: ^Frozen_Syntax, path, pin: string, arena: ^memory.Arena) -> (candidate: Frozen_Syntax, ok: bool) {
+	candidate = current^
+	if len(pin) != len(candidate.parent_pin) || current.indexed == nil do return
+	if pin == string(current.parent_pin[:]) do return candidate, true
+	allocator := memory.arena_allocator(arena)
+	data      := objects.read_bounded(path, MAX_FROZEN_BYTES, allocator)
+	index     := memory.arena_allocate(arena, database.Indexed) or_return
+	index^     = database.open_indexed(data, pin, allocator) or_return
+	candidate.indexed = index
+	_, head := workspace.open_catalog(index.entries) or_return
+	if head.address != current.head.address || head.draft.sequence == 0 || !workspace.verify_data(data, &head, allocator) do return
+	candidate.head        = head
+	candidate.parent_data = data
+	_ = copy(candidate.parent_pin[:], transmute([]u8) pin)
+	return candidate, true
+}
+
+encode_saved_draft :: proc(current: ^Frozen_Syntax, value: ^codec.Draft, arena: ^memory.Arena) -> (suffix: []u8, digest: blake3.Digest, ok: bool) {
+	allocator := memory.arena_allocator(arena)
+	if current.indexed == nil do return
+	entries       := workspace.draft_entries(current.indexed.entries, value, arena) or_return
+	suffix, digest = database.append_indexed(current.indexed, entries, allocator) or_return
+	// Discard removes one slot and replaces only the fixed-width workspace.
+	discard := database.generation_size(len(entries) - 1, 1, len(entries[len(entries) - 1].data)) or_return
+	return suffix, digest, len(suffix) <= MAX_FROZEN_BYTES - len(current.parent_data) - discard
+}
+
 // The external pin must come from a trusted builder. The wire fields borrow the pinned bytes.
 Frozen_Syntax :: struct {
 	head: workspace.Head,
@@ -345,6 +375,19 @@ reusable_file_count :: proc(frozen: ^Frozen_Syntax) -> int {
 read_indexed_syntax :: proc(view: ^database.Indexed, allocator: Allocator) -> (result: Frozen_Syntax, ok: bool) {
 	if view.length > MAX_FROZEN_BYTES do return
 	return decode_frozen(nil, "", allocator, true, nil, view)
+}
+
+// Keep the verified catalog and hash state with the immutable bytes used for comparison under lock.
+read_working_copy :: proc(data: []u8, pin: string, arena: ^memory.Arena) -> (result: Frozen_Syntax, ok: bool) {
+	if len(data) > MAX_FROZEN_BYTES do return
+	allocator := memory.arena_allocator(arena)
+	index     := memory.arena_allocate(arena, database.Indexed) or_return
+	index^     = database.open_indexed(data, pin, allocator) or_return
+	result     = read_indexed_syntax(index, allocator) or_return
+	if !workspace.verify_data(data, &result.head, allocator) do return {}, false
+	result.parent_data = data
+	_ = copy(result.parent_pin[:], transmute([]u8) pin)
+	return result, true
 }
 
 read_frozen_syntax :: proc(data: []u8, pin: string, allocator: Allocator, retain_records := false) -> (result: Frozen_Syntax, ok: bool) {
@@ -457,9 +500,15 @@ selected_syntax :: proc(index: ^database.Selective, number: int, arena: ^memory.
 	if role_error != .None do return
 	if role == codec.WORKSPACE_KIND {
 		state, failure := codec.decode_workspace(program.data, program.key)
-		if failure != .None || total <= workspace.HISTORY_RECORDS do return
-		total  -= workspace.HISTORY_RECORDS
-		program = database.read_selected(index, total - 1, allocator) or_return
+		if failure != .None do return
+		revision_slot := total - 2 - int(state.draft != (blake3.Digest {}))
+		if revision_slot <= 0 do return
+		record := database.read_selected(index, revision_slot, allocator) or_return
+		if record.key != state.head do return
+		revision := codec.decode_revision(record.data, state.head) or_return
+		slot     := workspace.program_slot(total, state, revision) or_return
+		total     = slot + 1
+		program   = database.read_selected(index, total - 1, allocator) or_return
 		if program.key != state.program do return
 	}
 	_, groups, count, start := program_directory({program.key, program.data}, total) or_return

@@ -115,10 +115,40 @@ Leave the description empty to keep the current one.
 Each successful publication appends one generation. Keep the new digest from the terminal or **Details**.
 With `--format json`, each publication prints a JSON object with the `blake3` field on a separate line.
 Use it to reopen the database. **Undo** and **Redo** stop at the edge of the working copy.
-If another writer publishes first, the editor keeps your draft in memory. Closing the window discards pending edits.
+If another writer publishes first, the editor keeps your draft in memory. Closing the window discards unsaved edits.
 
 Use this mode for a database with named changes. To work on a copy, copy the file first.
 Open the copy with the same digest. Omit `-o` and `--store`.
+
+### Save and resume a draft
+
+Select **Save draft** or press **Ctrl S**. Save the new digest from **Details** or the terminal.
+The database now contains the checked edits, the Undo and Redo positions, the description and any unfinished field with its selection.
+Saving changes the file digest. Compilation and export still use the published program.
+For example, saving an integer field containing `12x` leaves the previous integer in the executable.
+
+Set `pin` to the digest from the last successful save. To check for a draft, look for `draft_id` and `draft_sequence`:
+
+```sh
+formula source inspect project.fms --syntax-digest "$pin"
+formula source open project.fms --in-place --resume-draft --syntax-digest "$pin"
+```
+
+Resume rechecks each gesture, including those available through Redo. Resume only a trusted draft.
+Correct the unfinished field and select **Apply**, or press **Escape** in the field to cancel it.
+**Commit** and **Amend** clear the saved draft when publication succeeds.
+While a saved draft exists, `source edit` refuses to change the database.
+
+To abandon the saved draft and keep the published program, close the editor and run:
+
+```sh
+pin=$(formula source discard-draft project.fms --in-place --syntax-digest "$pin")
+```
+
+Discard appends a generation. Earlier generations still contain the saved text.
+After a discard on an unnamed program, supply a description for the next change.
+
+### Record consecutive edits
 
 To keep a generation for each change, start from the original database and repeat `--step` in order:
 
@@ -770,7 +800,8 @@ Select a heading to rename or fold a declaration. Select a decimal integer by oc
 Select a **Called by** or **Used by** row to jump to the owner of the reference.
 **Apply** checks a gesture and updates the working copy in memory. A failed check keeps the last valid working copy.
 Use **Undo** and **Redo** for local edits. Applying another edit after Undo clears local Redo.
-The address and digest in **Details** identify the last recorded revision. Closing the editor discards uncommitted edits.
+In a copy session, **Details** identifies the selected revision. In place, it shows the latest file digest, including saved drafts.
+Before closing, [save the draft](#save-and-resume-a-draft) or record your changes.
 
 1. Apply as many edits as needed, including edits in different files.
 2. Select **Commit** or press **Ctrl Enter** to record them together as one child revision.
@@ -781,7 +812,9 @@ For a change with several gestures and at least one subtree edit, the editor ver
 Each gesture can use IDs created by earlier gestures. A batch resolves all its IDs against the same starting graph.
 You can merge a sequence of batches with an independent scalar edit. Two different subtree histories conflict if either contains several batches.
 If replay cannot reproduce the same bytes from the parent, the editor keeps the draft open. Undo the conflicting gesture before recording.
-It is unavailable for the initial revision, merges and revisions with visible children.
+In place, you can copy a statement and change an integer in the copy in one named commit.
+In a directory store, record the copy first. Then change the new integer in a separate commit.
+Amend is unavailable for the initial revision, merges and revisions with visible children.
 With a store, retain the previous address and digest to reopen the superseded revision.
 When using `-o`, **Undo** after recording returns to the parent. Commit a different edit there to create a sibling.
 Use **Branch** at the parent to select a child, then **Redo** to open it.

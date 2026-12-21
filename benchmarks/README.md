@@ -14,6 +14,15 @@ Thirty-two programs show where the code of the release mode of formula is slower
 
 Run it in the dev shell `.#bench`: `nix develop .#bench -c ./build/formulatool bench --cycles`. The shell gives clang 18, rustc, odin, perf, taskset and setarch. Out of the shell, a missing compiler removes its column, and `bench` names it on the standard error. `bench` stops when `setarch` or `env` is missing, and `--cycles` stops when perf or taskset is missing. `test` does not run `bench`.
 
+## Source editor
+
+Run `taskset -c 6 ./build/formulatool bench-source` on a host with CPU 6 available. Choose an available processor on other hosts.
+The release worker measures a batch of 80 deletions and a compiler rename without opening a window.
+It compares private and in-place publication. A separate trial saves two drafts, reopens the second and commits it.
+Each table reports nine trials in nanoseconds after two warmups. The last two rows give the median and maximum.
+The runner checks the initial, saved, resumed and exported programs by comparing executables.
+See [worker measurements](../src/md/features/structured_source.md#worker-measurements) for timing boundaries and reference results.
+
 ## Unicode throughput
 
 The tool measures its own copy of the standard library. Build both variants with the same compiler:

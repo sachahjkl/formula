@@ -11,6 +11,7 @@ source_edit :: #import "std:lang/source/edit"
 #import "std:collections"
 #import "std:devenv/history"
 #import "std:hash/blake3"
+#import "std:lang/source/codec"
 #import "std:memory"
 #import "std:os"
 #import "std:storage/database"
@@ -187,12 +188,45 @@ splice_change :: proc(view: Projection, request: Request, mode: Splice_Mode, scr
 
 // One arena owns the checked base and all local undo positions until publication or checkout.
 Checked_Graph :: struct {
-	graph: checker.Frozen_Syntax,
-	index: checker.Syntax_Index,
+	graph:   checker.Frozen_Syntax,
+	index:   checker.Syntax_Index,
+	gesture: codec.Draft_Gesture,
+}
+
+// Live edits and resumed gestures must pass the same binding and syntax checks.
+@(private = "file")
+apply_gesture :: proc(previous: ^Checked_Graph, gesture: codec.Draft_Gesture, output: string, streams: commands.Streams, arena: ^memory.Arena) -> (state: ^Checked_Graph, ok: bool) {
+	state       = memory.arena_allocate(arena, Checked_Graph) or_return
+	state.graph = previous.graph
+	items      := previous.index.items
+	if len(gesture.splices) == 0 {
+		state.gesture.id = gesture.id
+		state.gesture.replacement = memory.arena_clone_string(arena, gesture.replacement) or_return
+		change := source_edit.replacement(gesture.id, state.gesture.replacement)
+		items   = source_edit.apply(items, {change}, memory.arena_allocator(arena)) or_return
+	}
+	state.index = commands.apply_graph_edit(&state.graph, &previous.index, items, gesture.splices, output, streams, arena) or_return
+	state.gesture.splices = state.graph.splices
+	return state, true
+}
+
+@(private = "file")
+select_pending :: proc(view: ^Projection, target: u64) -> bool {
+	if target == 0 do return true
+
+	for row, position in view.rows {
+		if row.occurrence != target || (row.kind != .Name && row.kind != .Integer) do continue
+		view.selected = position
+		return true
+	}
+
+	return false
 }
 
 release_working_copy :: proc(job: ^Worker) {
 	release_graphs(job)
+	job.restored_description = ""
+	job.restored_field       = {}
 
 	for &slot in job.views do memory.growing_arena_destroy(&slot.storage)
 
@@ -225,13 +259,17 @@ new_workspace :: proc() -> (owner: ^memory.Arena, ok: bool) {
 
 @(private)
 update_graph :: proc(job: ^Worker, scratch: Allocator) -> string {
-	request   := job.request
-	splicing  := splice_edit(request.action)
-	editing   := splicing || request.action == .Rename || request.action == .Replace
-	recording := request.action == .Commit || request.action == .Amend
+	request    := job.request
+	splicing   := splice_edit(request.action)
+	editing    := splicing || request.action == .Rename || request.action == .Replace
+	recording  := request.action == .Commit || request.action == .Amend
+	saving     := request.action == .Save_Draft
+	publishing := recording || saving
+	restoring  := request.action == .Load && job.resume_draft
+	if restoring && !job.in_place do return "Open the database in place to resume a draft."
 	if job.in_place {
 		if request.action == .Load && job.session.current != nil do return "A database is already open."
-		if recording && job.publication_error != "" do return job.publication_error
+		if publishing && job.publication_error != "" do return job.publication_error
 		if job.store != "" || job.output != "" || job.resume != "" do return "Open the database without a store or an output path."
 		if request.action == .Save || request.action == .Branch do return "Use Commit or Amend to publish to the open database."
 		if request.action == .Commit && request.description == "" do return "Enter a change description."
@@ -292,6 +330,8 @@ update_graph :: proc(job: ^Worker, scratch: Allocator) -> string {
 	allocator := memory.arena_allocator(arena)
 	data: []u8
 	state: ^Checked_Graph
+	restored: codec.Draft
+	field := request.pending
 	checked: bool
 	if fresh {
 		state = memory.arena_allocate(arena, Checked_Graph) or_else nil
@@ -304,46 +344,60 @@ update_graph :: proc(job: ^Worker, scratch: Allocator) -> string {
 			entry, data, checked = graph_input(job, allocator)
 		}
 		if !checked do return "Revision unavailable or corrupt."
-		if request.action == .Load || job.in_place {
+		if job.in_place {
+			state.graph, checked = checker.read_working_copy(data, job.syntax_digest, arena)
+		} else if request.action == .Load {
 			state.graph, checked = checker.read_frozen_syntax(data, job.syntax_digest, allocator, true)
 		} else {
 			state.graph, checked = checker.read_syntax_revision(data, entry.revision, allocator, nil, true)
 		}
 		if !checked do return "Invalid graph or incorrect trusted digest."
+		if (state.graph.head.draft.sequence != 0) != restoring do return "Use --resume-draft only with a saved draft."
 		if !job.in_place && state.graph.head.operation != (blake3.Digest {}) do return "Open a named database with --in-place."
 		state.index, checked = commands.graph_index(&state.graph, job.output, streams, arena)
 		if !checked do return failure.message
 		draft, checked = history.open(state, allocator)
 		if !checked do return "Cannot allocate the working copy."
+		if restoring {
+			record := state.graph.head.draft_record
+			error: codec.Error
+			restored, error = codec.decode_draft(record.data, record.key, allocator)
+			field = {target = restored.target, text = restored.text, anchor = restored.anchor, caret = restored.caret}
+			if error != .None || !valid_field_selection(field) do return "Cannot restore the draft field."
+
+			for gesture in restored.gestures {
+				state, checked = apply_gesture(state, gesture, job.output, streams, arena)
+				if !checked || !history.apply(&draft, state) do return "Cannot replay the saved draft."
+			}
+
+			for position := len(restored.gestures); position > restored.cursor; position -= 1 {
+				if !history.undo(&draft) do return "Cannot restore the draft cursor."
+			}
+
+			state = history.current(&draft)
+		}
 	} else {
 		state = history.current(&draft)
 	}
-	original := &state.index
-	if editing {
-		candidate, allocated := memory.arena_allocate(arena, Checked_Graph)
-		if !allocated do return "Cannot allocate a working change."
-		candidate.graph = state.graph
-		state = candidate
-	}
+	gesture: codec.Draft_Gesture
 	if request.action == .Splice_Batch {
 		if len(request.splices) == 0 do return "Select at least one subtree."
 		if !visible_splices(job.view, request.declaration, job.session.splice_mode, request.splices, scratch) do return "Select visible subtrees in the active splice mode."
-		state.index, checked = commands.apply_graph_edit(&state.graph, original, original.items, request.splices, job.output, streams, arena)
-		if !checked do return failure.message
+		gesture.splices = request.splices
 	} else if splicing {
 		change, selected := splice_change(job.view, request, job.session.splice_mode, scratch)
 		if !selected {
 			return "Select a donor expression and a destination expression." if request.action == .Copy_Expression else
 			"Select a statement and, for copy or move, a donor statement."
 		}
-		state.index, checked = commands.apply_graph_edit(&state.graph, original, original.items, {change}, job.output, streams, arena)
-		if !checked do return failure.message
+		gesture.splices = {change}
 	} else if editing {
 		change, selected := graph_change(job.view, request)
 		if !selected do return "Select a declaration or integer and enter a different value."
-		items, edited := source_edit.apply(original.items, {change}, allocator)
-		if !edited do return "Invalid declaration name or integer."
-		state.index, checked = commands.apply_graph_edit(&state.graph, original, items, nil, job.output, streams, arena)
+		gesture = {id = change.id, replacement = request.text}
+	}
+	if editing {
+		state, checked = apply_gesture(state, gesture, job.output, streams, arena)
 		if !checked do return failure.message
 	}
 	count := len(state.index.bindings.declarations)
@@ -368,11 +422,14 @@ update_graph :: proc(job: ^Worker, scratch: Allocator) -> string {
 	} else if request.action == .Move_After {
 		occurrence = request.donor
 	}
-	target   := job.displayed if recording else 1 - job.displayed
+	target   := job.displayed if publishing else 1 - job.displayed
 	slot     := &job.views[target]
 	view     := slot.view
 	reusable := recording || request.action == .Undo || request.action == .Redo
-	if reusable && slot.state == state && fold_count(&view) == len(view.rows) {
+	if saving {
+		// The panel retains its visible row, local folds and text selection across a save.
+		view = job.view
+	} else if reusable && slot.state == state && fold_count(&view) == len(view.rows) {
 		select_graph_occurrence(&view, &state.index, root, selection, occurrence)
 	} else {
 		// Never overwrite the visible buffer if encoding or publication can still fail.
@@ -389,14 +446,32 @@ update_graph :: proc(job: ^Worker, scratch: Allocator) -> string {
 		if !prepared do return "Cannot display this graph."
 		if preparation_error := prepare_view(&view, display); preparation_error != "" do return preparation_error
 	}
+	if restoring && !select_pending(&view, restored.target) do return "The saved field has no editable target."
+	if saving && (!valid_field_selection(field) || !select_pending(&view, field.target)) do return "Invalid draft field or selection."
 	digest: blake3.Digest
+	candidate        := state.graph
+	publication_mark := memory.arena_mark(arena)
+	if publishing && job.in_place {
+		candidate, checked = checker.working_candidate(&state.graph, job.input, job.syntax_digest, arena)
+		if !checked do return "Cannot verify the current database. Check the file and retry."
+	}
 	if recording {
-		data, checked = encode_draft(job, history.applied(&draft), streams, arena, &digest if job.in_place else nil)
+		data, checked = encode_draft(job, history.applied(&draft), candidate, streams, arena, &digest if job.in_place else nil)
 		if !checked do return "Cannot replay the working changes as one revision. The draft is still open."
+	} else if saving {
+		states, cursor      := history.checkpoint(&draft)
+		gestures, allocated := memory.arena_allocate_slice_uninitialized(arena, codec.Draft_Gesture, len(states) - 1)
+		if !allocated do return "Cannot allocate the draft journal."
+
+		for item, index in states[1:] do gestures[index] = item.gesture
+
+		value := codec.Draft {.gestures, .cursor, description = request.description, target = field.target, text = field.text, anchor = field.anchor, caret = field.caret}
+		data, digest, checked = checker.encode_saved_draft(&candidate, &value, arena)
+		if !checked do return "Cannot encode the draft."
 	}
 	if job.in_place {
-		if recording {
-			switch checker.commit_working_copy(&state.graph, job.input, data) {
+		if publishing {
+			switch checker.commit_working_copy(&candidate, job.input, data) {
 			case .None:
 			case .Busy: return "Another writer holds the database lock. Retry the publication."
 			case .Changed:
@@ -409,8 +484,13 @@ update_graph :: proc(job: ^Worker, scratch: Allocator) -> string {
 			}
 			job.digest        = blake3.digest_hex(digest)
 			job.syntax_digest = string(job.digest[:])
+			job.draft_saved   = saving
+			if saving do memory.arena_reset(arena, publication_mark)
 			if request.action == .Commit do entry.number += 1
 		} else if request.action == .Load {
+			job.draft_saved = restoring
+			job.restored_description = restored.description
+			job.restored_field       = field
 			_ = copy(job.digest[:], transmute([]u8) job.syntax_digest)
 			entry.number = 1
 		}
@@ -437,9 +517,13 @@ update_graph :: proc(job: ^Worker, scratch: Allocator) -> string {
 	job.draft_redo = history.can_redo(&draft)
 	job.can_amend  = entry.revision.parent != (blake3.Digest {}) && entry.revision.second_parent == (blake3.Digest {}) && entry.first == nil
 	if job.in_place {
-		job.can_amend = recording || state.graph.head.operation != (blake3.Digest {})
+		job.can_amend = recording || state.graph.head.change.id != (blake3.Digest {})
 	} else if len(data) != 0 do job.digest = blake3.digest_hex(blake3.hash_bytes(data))
-	if recording do release_graphs(job)
+	if recording {
+		job.restored_description = ""
+		job.restored_field       = {}
+		release_graphs(job)
+	}
 	entry.analysis.status   = "Check passed"
 	job.session.current     = entry
 	job.session.graph_root  = root

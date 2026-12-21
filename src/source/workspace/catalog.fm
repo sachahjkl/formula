@@ -10,6 +10,9 @@
 Head :: struct {
 	change:   codec.Named_Change,
 	revision: codec.Revision,
+	// The draft header omits gestures. A zero record key marks an absent draft.
+	draft:        codec.Draft,
+	draft_record: database.Entry,
 	address, operation: blake3.Digest,
 	previous:   blake3.Digest,
 	parent_end: int,
@@ -20,15 +23,13 @@ Publication :: struct {
 	parent, previous: blake3.Digest,
 }
 
-// Each generation carries only its current head. Older records stay in earlier catalogs.
-HISTORY_RECORDS :: 3
-
 // Only a new logical change needs a fresh identity. Replaying a prepared publication is deterministic.
 prepare :: proc(head: Head, amend: bool, description: string) -> (record: Publication, ok: bool) {
-	if head.address == (blake3.Digest {}) do return
+	zero: blake3.Digest
+	if head.address == zero do return
 	record.previous = head.operation
 	if amend {
-		if head.operation == (blake3.Digest {}) || head.revision.second_parent != (blake3.Digest {}) do return
+		if head.operation == zero || head.change.id == zero || head.revision.second_parent != zero do return
 		record.parent = head.revision.parent
 		record.change = head.change
 	} else {
@@ -40,32 +41,105 @@ prepare :: proc(head: Head, amend: bool, description: string) -> (record: Public
 	return record, true
 }
 
-// Borrow descriptions from the authenticated input. The program reader verifies the program itself.
+// Locate the program after verifying the workspace and its revision.
+program_slot :: proc(total: int, state: codec.Workspace, revision: codec.Revision) -> (slot: int, ok: bool) {
+	zero: blake3.Digest
+	if state.program != revision.snapshot do return
+	named := revision.change_set != zero
+	if named != (revision.parent != zero) do return
+	history := 2 + int(named) + int(state.draft != zero)
+	if total <= history do return
+	return total - history - 1, true
+}
+
+// Borrow descriptions and the draft record from the authenticated input.
 open_catalog :: proc(records: []database.Entry) -> (program: []database.Entry, head: Head, ok: bool) {
 	if len(records) == 0 do return
+	zero: blake3.Digest
 	last := records[len(records) - 1]
 	role, failure := codec.object_kind(last.data, last.key)
 	if failure != .None do return
 	if role == u16(codec.Metadata.Program) {
+		_, failure = codec.decode_metadata(.Program, last.data, last.key)
+		if failure != .None do return
 		buffer: [codec.MAX_REVISION_BYTES]u8
 		head.revision.snapshot = last.key
 		_, head.address        = codec.encode_revision(head.revision, buffer) or_return
 		return records, head, true
 	}
-	if role != codec.WORKSPACE_KIND || len(records) <= HISTORY_RECORDS do return
+	if role != codec.WORKSPACE_KIND do return
 	state, state_error := codec.decode_workspace(last.data, last.key)
 	if state_error != .None || state.previous == last.key do return
-	start := len(records) - HISTORY_RECORDS
-	if state.program != records[start - 1].key || state.head != records[start + 1].key do return
-	head.revision = codec.decode_revision(records[start + 1].data, state.head) or_return
-	if head.revision.snapshot != state.program || head.revision.change_set != records[start].key ||
-	head.revision.parent == (blake3.Digest {}) do return
-	head.change, failure = codec.decode_change(records[start].data, head.revision.change_set)
+	revision_slot := len(records) - 2 - int(state.draft != zero)
+	if revision_slot <= 0 || state.head != records[revision_slot].key do return
+	head.revision = codec.decode_revision(records[revision_slot].data, state.head) or_return
+	slot         := program_slot(len(records), state, head.revision) or_return
+	root         := records[slot]
+	if root.key != state.program do return
+	_, failure = codec.decode_metadata(.Program, root.data, root.key)
 	if failure != .None do return
+	if head.revision.change_set != zero {
+		change := records[slot + 1]
+		if change.key != head.revision.change_set do return
+		head.change, failure = codec.decode_change(change.data, change.key)
+		if failure != .None do return
+	}
+	if state.draft != zero {
+		draft := records[revision_slot + 1]
+		if draft.key != state.draft do return
+		head.draft, failure = codec.decode_draft_header(draft.data, draft.key)
+		if failure != .None || head.draft.base != state.head do return
+		head.draft_record = draft
+	}
 	head.address   = state.head
 	head.operation = last.key
 	head.previous  = state.previous
-	return records[:start], head, true
+	return records[:slot + 1], head, true
+}
+
+// Stage a draft successor or discard without changing the selected revision.
+// The caller authenticates the active catalog. The result borrows unchanged payloads.
+draft_entries :: proc(records: []database.Entry, value: ^codec.Draft, arena: ^memory.Arena) -> (entries: []database.Entry, ok: bool) {
+	_, head := open_catalog(records) or_return
+	zero: blake3.Digest
+	saved := head.draft_record.key != zero
+	if value == nil && !saved do return
+	allocator   := memory.arena_allocator(arena)
+	base        := records
+	materialize := head.operation == zero
+	if !materialize do base = records[:len(records) - 1 - int(saved)]
+	result   := memory.arena_allocate_slice_uninitialized(arena, database.Entry, len(base) + int(materialize) + int(value != nil) + 1) or_return
+	_         = copy(result, base)
+	position := len(base)
+	if materialize {
+		buffer        := memory.arena_allocate_bytes_uninitialized(arena, codec.MAX_REVISION_BYTES) or_return
+		revision, key := codec.encode_revision(head.revision, buffer) or_return
+		result[position] = {key, revision}
+		position        += 1
+	}
+	state := codec.Workspace {program = head.revision.snapshot, head = head.address, previous = head.operation}
+	if value != nil {
+		draft         := value^
+		draft.base     = head.address
+		draft.previous = head.draft_record.key
+		draft.sequence = 1
+		if saved {
+			if head.draft.sequence == ~u64(0) do return
+			draft.id       = head.draft.id
+			draft.sequence = head.draft.sequence + 1
+		} else {
+			crypto.rand_bytes(draft.id)
+		}
+		encoded, key, failure := codec.encode_draft(draft, allocator)
+		if failure != .None do return
+		result[position] = {key, encoded}
+		position        += 1
+		state.draft      = key
+	}
+	encoded, key, failure := codec.encode_workspace(state, allocator)
+	if failure != .None || key == state.previous do return
+	result[position] = {key, encoded}
+	return result, true
 }
 
 // The caller discards the entire staging arena on failure.
