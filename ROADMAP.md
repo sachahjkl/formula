@@ -26,7 +26,7 @@ Each step adds one capability to a compiler that works, and has the measures tha
 
 ## Later
 
-- **Measure the cost of indirect writes.** Count writes through pointers in real procedures. Compare ordinary checks with the cost of validating aliases and restoring warnings before extending [block replay](src/md/data/source_store.md#conditional-loop-eligibility).
+- **Locate reusable writes to fields through pointers.** Identify the statements that prevent capture around these writes. Measure the cost of validating field identity and layout before extending [indirect assignment replay](src/md/data/source_store.md#indirect-assignment-experiment).
 
 - **0.28: publish the reference and test onboarding.** Check all examples and search results against the shipped compiler. Have a new user create, build, debug and distribute an application with pinned dependencies from a clean checkout.
 - **0.29: qualify the ecosystem.** Record the exact compiler, dependencies, platforms and results for Formula, Modus, Trame and all Froment applications. Include Wren memory checks, Plume editing, Classeur asynchronous file operations and Ivoire audio.

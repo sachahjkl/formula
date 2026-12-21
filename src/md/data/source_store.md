@@ -1753,6 +1753,93 @@ Loop hits stayed at 1/1/1 and 5/5/5/4/4 respectively. Use three separate clean-f
 The isolated decision is cheaper. Both incremental medians fell, but paired check overhead and sequence instruction counts rose.
 These results do not establish an overall speedup.
 
+### Indirect assignment experiment
+
+Separate a write through a pointer from rebinding the pointer. The target expression reads a local pointer.
+Its pointee can coincide with another parameter's pointee at runtime. Never retain an address or infer non-aliasing from different symbols.
+Check both alias arrangements against fresh diagnostics, bindings, scope targets and executable bytes.
+Changing the pointed-to type or the source type must reject the entire sequence before the first binding is restored.
+Keep the prototype outside the production checker until the measured shapes justify integration.
+
+#### Real programs
+
+Use the five unchanged packs from the loop census. Count visits on the initial tracked check only.
+In check_statement_assignment, count the single-target path immediately after check_assignment_target.
+This excludes multiple targets and special cases that return earlier. Shared library code can contribute to several roots.
+Classify by the outer target expression. A field with a pointer base is a subset of selectors.
+An index can designate an array, a slice or another indexable value. Do not count it as an explicit dereference.
+
+| Root | Visits | Explicit dereference | Of which compound | Selectors | Of which pointer base | Index |
+|---|---:|---:|---:|---:|---:|---:|
+| src/driver | 32,150 | 702 | 372 | 9,227 | 5,545 | 5,845 |
+| tools/formulatool/src | 9,365 | 248 | 166 | 2,262 | 1,120 | 1,232 |
+| tools/module_run/main.fm | 1,505 | 23 | 6 | 268 | 162 | 140 |
+| examples/term_demo | 679 | 26 | 4 | 137 | 103 | 84 |
+| examples/inspector | 2,093 | 50 | 3 | 823 | 578 | 240 |
+| Total | 45,792 | 1,049 | 551 | 12,717 | 7,508 | 7,541 |
+
+Of the 498 simple explicit assignments, 456 dereferenced an identifier. Of those, 211 named a local pointer to a primitive.
+Requiring an identifier or integer literal on the right left 69 visits: 57 in the compiler, nine in formulatool and three in inspector.
+On the initial check, mark entry into semantic_call_block, completion of counting and entry into typed capture.
+Six visits never entered the block path. Six stopped before counting completed. The prefix policy rejected the other 57.
+None reached typed capture. Comparing each pack with itself confirmed zero replayed stores in all five programs.
+
+#### What the temporary checker restored
+
+Use 45adb878 and the extended fixture in tests/structured_semantics.fm. Enable the prototype before checking the base.
+Admit a first Stmt_Assign with an Expr_Deref target in semantic_body. For a single unflagged assignment with the plain
+assignment operator, record the pointer identifier read, the dereference, the source operand and the store in order.
+Allow the same dereference on a return. Keep calls, compound stores, field targets and indexed targets outside this extension.
+
+Force full resolution for a trace with a dereference. The primitive signature shortcut cannot validate pointer attributes.
+Resolve the identifier in the current frame. Require a single nonvolatile pointer with the recorded primitive element type.
+Require the source operand type to equal the dereference type. Restore the dereference type and the ordinary identifier use.
+Do not call flow_write on the pointer binding for a store. The assignment changes the pointed-to value.
+Do not evaluate the store in the checker. The executable performs the writes in source order.
+
+- store_value takes ^Count and Store_Value. REBIND changes both from int to u64 in the sibling file.
+  BAD_STORE changes only Store_Value to bool. Require the same error at target^ = value on both paths.
+- store_alias copies left into destination. Its only use of destination is the store through that local.
+  After writing 3 through destination and 7 through right, distinct targets contain 3 and 7. Reading left returns 3.
+  With the same address for both arguments, the second store wins and the read returns 7.
+- store_warning overwrites pending = 93 before storing the replacement through target. Require the unread-write warning.
+  Suppressing identifier uses in store_alias introduced a false A0001 on destination := left. The first comparison failed.
+- store_branch writes the argument on one arm and 11 on the other. Execute both paths. Count both static stores during checking.
+
+Freeze the six revisions with the pointer protocol. Require 6/6/6/5/6 restored stores across the five children.
+Only store_value misses on REBIND. Each child matched 694 references, scope targets, diagnostics and 18,888 executable bytes.
+With warnings enabled, both checks produced 592 bytes of diagnostics. With analysis disabled they produced zero.
+Building and running the six packs returned 53, 53, 49, 53, 53 and 57. The fixture reserves exits 5 through 9 for failed store checks.
+
+#### Cost before integration
+
+Build one release comparator without the build cache. Pin one thread to core 6. Select ordinary tracking or the prototype
+before base capture. Alternate AB, BA, BA, AB for 32 rounds. Alternate clean-first and reuse-first.
+Time dispatch through completion with two counter reads in check_single_proc_body. Match by procedure, child and round.
+Keep the clean check without tracking as a separate reference. Delta is the median paired prototype cost minus tracked ordinary cost.
+Each warning mode passed 320 differential comparisons. The numbers below are median counter ticks.
+
+| Warnings | Body | Clean | Tracked ordinary | Prototype | Delta | Faster |
+|---|---|---:|---:|---:|---:|---:|
+| On | store_value, stable | 1,655 | 3,116 | 1,744 | -1,385 | 128/128 |
+| On | store_value, type change | 1,693 | 3,150 | 6,173 | 2,996.5 | 0/32 |
+| On | store_alias | 2,551 | 2,928 | 2,361 | -590.5 | 150/160 |
+| On | store_warning | 3,479 | 4,414 | 2,609 | -1,735.5 | 160/160 |
+| On | store_branch | 2,187 | 2,416 | 2,274 | -156 | 126/160 |
+| Off | store_value, stable | 1,485 | 2,687 | 1,567 | -1,222.5 | 125/128 |
+| Off | store_value, type change | 1,550 | 2,838.5 | 5,740.5 | 2,887 | 0/32 |
+| Off | store_alias | 2,475 | 2,802 | 1,989 | -830 | 155/160 |
+| Off | store_warning | 2,718 | 3,565 | 1,620 | -1,918.5 | 160/160 |
+| Off | store_branch | 2,054 | 2,386 | 1,829 | -541 | 159/160 |
+
+Remove the body timers. Repeat 32 rounds with warnings and the store count assertion. All 320 comparisons passed.
+Base capture added 3,552 arena bytes. Each child added a median of 768 bytes over ordinary tracking.
+The paired median child cost rose by 83.5 ns. The prototype won 80/160 pairs.
+Sum the base and five tracked checks within each round. The paired median rose by 14,894 ns with 15/32 wins.
+Through indexing, the paired median rose by 6,889.5 ns with 14/32 wins.
+The individual hits do not justify adding this path to the checker. Keep the fixture and remove the temporary operations.
+Investigate the enclosing statements and pointer-based selectors before increasing the number of replay operations.
+
 ### Replay measurements on the compiler
 
 Use the portable graph from fe4504f1 on workhorse (567 files, 139,313,856 bytes).
