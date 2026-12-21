@@ -699,6 +699,14 @@ Use the same file and dependency checks as an edit. Only the coordinator can rep
 Workers perform ordinary checks. A miss never records a new trace during compilation.
 Detach the index before generation. The workspace owns all generated code and current bindings.
 A cold build has no index. Never trust a projection index or serialize checker answers into FMDB.
+An edited file can lack physical records. The same live immutable file table proves that
+the editor indexed this exact graph. Never extend that proof to a different file table.
+
+Keep one private [procedure cache](../features/modules.md) per editor worker for Linux amd64 release builds.
+The current lowered block and ABI determine eligibility. Rebind calls to current targets.
+Keep the snapshot independent of the report arena and replace it only after successful compilation.
+Collect serial results from the final code buffer before linking. A restored body has no optimizer or selector work.
+Debug builds need source locations and always generate fresh code.
 
 Retain successful, diagnostic-free checks for single-return bodies and static boolean conditions.
 An isolated return inside a larger body never gets its own entry. Rechecking a literal there costs less

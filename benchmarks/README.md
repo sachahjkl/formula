@@ -437,6 +437,32 @@ The workspace and CLI use different reachability roots. Compare images within th
 All 24 images matched. Both references had SHA-256 `64ee0e3f01f62e5812d048ddf5fa1a1856453f839ff9fd413311792c9b857790`.
 The medians show no clear speed gain. Parallel workers check their own bodies without replay.
 
+### Reusing machine code after an edit
+
+Freeze `src/driver` from `2eb03275` with `--release --portable --database` (615 files, 15,943,802 bytes).
+Use the runner above with two more arguments after the output path: `analyzer_registry analyzer_registry_changed`.
+The runner populates the procedure cache on the original graph and destroys the report.
+It then renames the procedure, checks the edited graph and builds a fresh reference without either cache.
+Each pair compares a full build with a build using the edited index and the retained procedure cache.
+Only eligible Linux amd64 release procedures can hit. Both paths lower current code and link a new executable.
+
+| Threads | Semantic bodies / machine code hits | Check ms: full / reuse | Generate ms: full / reuse | Total ms: full / reuse |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 77 / 8 | 248.09 / 245.67 | 1211.55 / 1213.02 | 1486.06 / 1486.09 |
+| 16 | 14 / 8 | 183.96 / 182.92 | 160.54 / 160.51 | 373.56 / 372.28 |
+
+All 24 images matched both references (SHA-256 `9fa81f6b34adc671b7624cb90371a5d2c87ea06607895c2142e810fa278e2bdf`).
+The small differences do not establish a speed gain. Semantic and machine code hits can overlap.
+
+For the CLI, export the original database and run from the exported tree.
+Alternate six pairs with `--release --cache never` on the same CPUs. Measure wall time including process startup and output.
+The CLI has no retained editor state. All 24 executables matched SHA-256 `906946e717b1222ea8ec460d95ce906f90f75a7d068f12c969b8e8625af1d15d`.
+
+| Threads | Load ms: text / FMDB | Total ms: text / FMDB |
+| ---: | ---: | ---: |
+| 1 | 87 / 191 | 1549.5 / 1643.5 |
+| 16 | 18.5 / 32 | 301.5 / 318 |
+
 ### Moving a procedure between compiler modules
 
 Freeze `src/driver` on Linux amd64 with `--release --portable --database`. Use a separate copy for each trial.
