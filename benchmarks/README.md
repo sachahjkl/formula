@@ -152,6 +152,26 @@ The table gives the upper median of those 24 observations per phase in milliseco
 
 The worker still scans resolved references for each file. Procedure checks and warning rules still account for most of the time.
 
+### Direct calls and warning dependencies
+
+Repeat the preceding protocol with three pairs of release workers on CPU 6.
+All 36 incremental checks matched the full checks for scalars, declarations, references and scopes.
+The first worker edit builds the token pair table. The full check runs without that table.
+
+| Median time in milliseconds | `d60092c8` | With call and warning dependencies |
+| --- | ---: | ---: |
+| First worker edit | 333.61 | 336.57 |
+| Worker with projection | 308.98 | 305.21 |
+| Previous index without projection | 274.49 | 271.22 |
+| Full check without projection | 326.03 | 325.54 |
+| Procedure bodies (thread CPU) | 128.22 | 128.23 |
+| Warnings (thread CPU) | 45.65 | 42.48 |
+
+The first row uses the median of the three first edits. The CPU rows use 24 observations per version.
+The extra call cases have no measurable effect on body time in this workload.
+The warning filters eliminate work only when required adjacent tokens are absent.
+The incremental check still exceeds the 50 ms target.
+
 ## Unicode throughput
 
 The tool measures its own copy of the standard library. Build both variants with the same compiler:

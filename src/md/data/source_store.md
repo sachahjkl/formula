@@ -761,9 +761,17 @@ Include a body that only returns a direct call. A rename outside the procedure l
 Resolve the callee again and check its identity, arguments, result and effects in the current program.
 An unchanged spelling alone cannot prove that the call still has the same target.
 Ignore a change to the procedure's own declaration token when testing its span.
-If the body only returns a direct call, a change to the callee spelling can keep the answer.
-Exclude local capture before resolving the saved call dependency. Require the same declaration and signature.
+For a complete operation trace, match changed call names against the saved dependencies.
+Exclude local capture before resolving each saved call. Require the same declaration and signature.
+If any change lies outside the covered calls, check the body again.
 A recursive rename changes both the declaration and its call. Recheck that body.
+
+Warning rules can depend on necessary pairs of adjacent token kinds. For example, a comparison to
+true requires either `true ==` or `== true`. A pure rename preserves all token kinds, including in edited files.
+Retain pair membership across such edits and across identical file records. Rebuild it on other changes.
+Build the table on the first incremental check. A full check runs every enabled rule without building a table.
+Only absence can rule out a diagnostic. When a pair exists, resolve types, scopes, effects and fixes again.
+Never reuse a previous rule's severity, analyzer settings, diagnostic text or source offsets.
 
 For a direct rename without relocations, check the active declaration IDs before reusing the scalar order.
 The edit cannot move an integer token or change its value. Take declaration names from the new graph.

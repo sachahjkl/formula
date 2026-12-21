@@ -2,6 +2,7 @@
 
 source_edit :: #import "std:lang/source/edit"
 #import "formula:checker"
+#import "formula:migration"
 #import "formula:backend/amd64"
 #import "formula:codegen"
 #import "formula:ir"
@@ -444,6 +445,7 @@ Semantic_Replay :: struct {
 	image:       []u8,
 	index:       checker.Syntax_Index,
 	diagnostics: string,
+	skipped_rule_pairs: int,
 	reused, invalidated, conditions, returns: int,
 	checked: bool,
 }
@@ -477,6 +479,25 @@ semantic_queries_replay :: proc(test: ^testing.T) {
 	if !testing.expect_value(test, os.write_entire_file(main_path, transmute([]u8) edited_main), .None) do return
 	edited_data, edited_ok := freeze_semantic_fixture(test, folder, &arena)
 	if !edited_ok do return
+	comparison, comparison_error := strings.replace_all(SEMANTIC_MAIN, "if flag {", "if flag == false {", allocator)
+	if !testing.expect_value(test, comparison_error, .None) do return
+	if !testing.expect_value(test, os.write_entire_file(main_path, transmute([]u8) comparison), .None) do return
+	guards, guard_allocation := strings.concatenate({SEMANTIC_SIBLING, `
+ready :: proc() -> bool { return true }
+check_guards :: proc() {
+	for {
+		first := ready()
+		if !first { ; break }
+		second := ready()
+		if !second { ; continue }
+		return
+	}
+}
+`}, allocator)
+	if !testing.expect_value(test, guard_allocation, .None) do return
+	if !testing.expect_value(test, os.write_entire_file(sibling_path, transmute([]u8) guards), .None) do return
+	comparison_data, comparison_ok := freeze_semantic_fixture(test, folder, &arena)
+	if !comparison_ok do return
 	if !testing.expect_value(test, os.write_entire_file(main_path, transmute([]u8) string(SEMANTIC_MAIN)), .None) do return
 	expanded, expand_error := strings.replace_all(SEMANTIC_SIBLING, "other :: proc(seed: int) -> int {", "other :: proc(seed: int) -> int #expand {", allocator)
 	if !testing.expect_value(test, expand_error, .None) do return
@@ -523,6 +544,7 @@ main :: proc() -> int {
 	if !captured || !testing.expect(test, initial.checked, initial.diagnostics) do return
 	expect_rename_replay(test, base, initial.index, &arena)
 	expect_pipeline_rename(test, base, initial.index, &arena)
+	expect_pipeline_multi_rename(test, base, initial.index, &arena)
 	independent, decoded := read_semantic_graph(test, data, allocator)
 	if !decoded do return
 	replayed, replayed_ok := check_semantic_graph(test, &independent, &arena, "old", true, &initial.index)
@@ -592,6 +614,18 @@ main :: proc() -> int {
 	warn_clean, clean_warnings := check_semantic_graph(test, &independent, &arena, "old", false, warnings = true)
 	warn_child, child_warnings := check_semantic_graph(test, &independent, &arena, "old", true, &initial.index, warnings = true)
 	if !clean_warnings || !child_warnings do return
+	comparison_graph, opened_comparison := read_semantic_graph(test, comparison_data, allocator)
+	if !opened_comparison do return
+	full_rules, full_ok := check_semantic_graph(test, &comparison_graph, &arena, "new", false, warnings = true, style = true)
+	new_rules, new_ok   := check_semantic_graph(test, &comparison_graph, &arena, "new", true, &warn_child.index, warnings = true)
+	if !full_ok || !new_ok do return
+	testing.expect(test, strings.contains(new_rules.diagnostics, "A1009"), new_rules.diagnostics)
+	known_rules, known_ok := check_semantic_graph(test, &comparison_graph, &arena, "new", true, &new_rules.index, warnings = true, style = true)
+	if !known_ok do return
+	expect_semantic_match(test, &full_rules, &known_rules)
+	testing.expect(test, strings.contains(known_rules.diagnostics, "A1009"), known_rules.diagnostics)
+	testing.expect(test, strings.contains(full_rules.diagnostics, "A3003") && strings.contains(full_rules.diagnostics, "A3004"), "Check both guards with leading semicolons")
+	testing.expect(test, known_rules.skipped_rule_pairs > 0, "Exclude absent token pairs without losing the comparison warning")
 	expect_semantic_match(test, &warn_clean, &warn_child)
 	testing.expect(test, strings.contains(warn_child.diagnostics, "ignored"), warn_child.diagnostics)
 	testing.expect(test, strings.contains(warn_child.diagnostics, "A0002"), warn_child.diagnostics)
@@ -777,7 +811,7 @@ main :: proc() -> int {
 	testing.expect_value(test, guard_stable.bodies, guard_child.bodies)
 	testing.expect_value(test, guard_stable.parameters, 3)
 	testing.expect_value(test, guard_stable.prefixes, 2)
-	expect_recursive_rename(test, guarded_graph, &guard_stable, &arena)
+	expect_rename_trace_rejections(test, guarded_graph, &guard_stable, &arena)
 
 	broken, broken_ok := check_semantic_graph(test, &independent, &arena, "old", false, nil, "BAD_SIGNATURE")
 	rejected_call, rejected_call_ok := check_semantic_graph(test, &independent, &arena, "old", true, &initial.index, "BAD_SIGNATURE")
@@ -842,10 +876,66 @@ main :: proc() -> int {
 }
 
 @(private = "file")
-expect_recursive_rename :: proc(test: ^testing.T, graph: checker.Frozen_Syntax, parent: ^Semantic_Replay, arena: ^memory.Arena) {
+expect_pipeline_multi_rename :: proc(test: ^testing.T, base: checker.Frozen_Syntax, index: checker.Syntax_Index, arena: ^memory.Arena) {
+	pipeline, identity, consume: u64
+
+	for declaration in index.bindings.declarations {
+		switch declaration.name {
+		case "pipeline": pipeline = declaration.id
+		case "identity": identity = declaration.id
+		case "consume": consume = declaration.id
+		}
+	}
+
+	if !testing.expect(test, pipeline != 0 && identity != 0 && consume != 0, "Find the pipeline and both callees") do return
+	cases := [6]struct { first, second, define: string, valid: bool } {
+		{"identity_renamed", "consume_renamed", "", true},
+		{"part", "consume_renamed", "", true},
+		{"identity_renamed", "consume_renamed", "BAD_SIGNATURE", false},
+		{"identity_renamed", "part", "", false},
+		{"identity_renamed", "values", "", false},
+		{"identity_renamed", "compiles", "", false},
+	}
+
+	for candidate in cases {
+		changes := [3]source_edit.Change {
+			source_edit.replacement(pipeline, "pipeline_renamed"),
+			source_edit.replacement(identity, candidate.first),
+			source_edit.replacement(consume, candidate.second),
+		}
+		items, edited := source_edit.apply(index.items, changes[:], memory.arena_allocator(arena))
+		if !testing.expect(test, edited) do return
+		graph := base
+		renamed, applied := checker.apply_syntax_items(&graph, &index, items, arena)
+		if !testing.expect(test, renamed && applied) do return
+		fresh, checked := check_semantic_graph(test, &graph, arena, "old", false, define = candidate.define,
+			pipeline_name = "pipeline_renamed", identity_name = candidate.first, consume_name = candidate.second)
+		cached, replayed := check_semantic_graph(test, &graph, arena, "old", true, &index, define = candidate.define,
+			pipeline_name = "pipeline_renamed", identity_name = candidate.first, consume_name = candidate.second)
+		if !checked || !replayed do return
+		if !candidate.valid {
+			testing.expect(test, !fresh.checked && !cached.checked, fresh.diagnostics)
+			testing.expect_value(test, cached.diagnostics, fresh.diagnostics)
+			testing.expect(test, cached.invalidated > 0, "Invalidate the trace if any renamed call fails to resolve")
+			continue
+		}
+
+		expect_semantic_match(test, &fresh, &cached)
+		testing.expect(test, checker.syntax_bindings_preserved(&index, items, &cached.index), "Keep the targets of both renamed calls")
+		testing.expect(test, checker.syntax_scopes_preserved(&graph, &fresh.index, &cached.index, arena), "Match scope targets after both callee renames")
+		testing.expect_value(test, cached.calls, 5)
+	}
+}
+
+@(private = "file")
+expect_rename_trace_rejections :: proc(test: ^testing.T, graph: checker.Frozen_Syntax, parent: ^Semantic_Replay, arena: ^memory.Arena) {
+	checked_names := 0
+
 	for declaration in parent.index.bindings.declarations {
-		if declaration.name != "count_down" do continue
-		items, edited := source_edit.apply(parent.index.items, {source_edit.replacement(declaration.id, "descend")}, memory.arena_allocator(arena))
+		recursive := declaration.name == "count_down"
+		if !recursive && declaration.name != "guarded" do continue
+		name := "descend" if recursive else "guarded_renamed"
+		items, edited := source_edit.apply(parent.index.items, {source_edit.replacement(declaration.id, name)}, memory.arena_allocator(arena))
 		if !testing.expect(test, edited) do return
 		child := graph
 		renamed, applied := checker.apply_syntax_items(&child, &parent.index, items, arena)
@@ -854,11 +944,12 @@ expect_recursive_rename :: proc(test: ^testing.T, graph: checker.Frozen_Syntax, 
 		cached, replayed := check_semantic_graph(test, &child, arena, "new", true, &parent.index, "UNSIGNED", true)
 		if !checked || !replayed do return
 		expect_semantic_match(test, &fresh, &cached)
-		testing.expect_value(test, cached.calls, parent.calls - 1)
-		return
+		testing.expect_value(test, cached.calls, parent.calls - (1 if recursive else 0))
+		testing.expect_value(test, cached.prefixes, parent.prefixes - (0 if recursive else 1))
+		checked_names += 1
 	}
 
-	testing.expect(test, false, "Find count_down")
+	testing.expect_value(test, checked_names, 2)
 }
 
 @(private = "file")
@@ -966,7 +1057,7 @@ read_semantic_graph :: proc(test: ^testing.T, data: []u8, allocator: Allocator) 
 	return
 }
 
-check_semantic_graph :: proc(test: ^testing.T, graph: ^checker.Frozen_Syntax, arena: ^memory.Arena, resource: string, track: bool, previous: ^checker.Syntax_Index = nil, define := "", warnings := false, pipeline_name := "pipeline") -> (replay: Semantic_Replay, ok: bool) {
+check_semantic_graph :: proc(test: ^testing.T, graph: ^checker.Frozen_Syntax, arena: ^memory.Arena, resource: string, track: bool, previous: ^checker.Syntax_Index = nil, define := "", warnings := false, pipeline_name := "pipeline", identity_name := "identity", consume_name := "consume", style := false) -> (replay: Semantic_Replay, ok: bool) {
 	scratch, reserved := os.arena_reserve(1 << 30)
 	if !testing.expect(test, reserved, "Reserve a fresh checker arena") do return
 	defer os.arena_release(scratch)
@@ -977,7 +1068,19 @@ check_semantic_graph :: proc(test: ^testing.T, graph: ^checker.Frozen_Syntax, ar
 	program.machine = &machine
 	program.target_os         = "Linux"
 	program.analysis_disabled = !warnings
-	program.thread_count      = 1
+	if warnings {
+		expressions := migration.expression_rules()
+		guards      := migration.style_or_rules() if style else nil
+		rules, allocated := memory.arena_allocate_slice(&scratch, checker.Rule, len(expressions) + len(guards))
+		if !testing.expect(test, allocated) do return
+		copy(rules, expressions)
+		copy(rules[len(expressions):], guards)
+
+		for &rule in rules do rule.default_severity = .Warning
+
+		program.analysis_pack.rules = rules
+	}
+	program.thread_count = 1
 	if !testing.expect(test, checker.load_frozen_syntax(&program, graph), "Load the graph without its source files") do return
 	// A failed check cannot produce a frozen fixture. Inject the invalid definition into both fresh programs.
 	if define != "" do checker.program_add_define(&program, define, "invalid" if define == "AMOUNT" else "true")
@@ -989,6 +1092,7 @@ check_semantic_graph :: proc(test: ^testing.T, graph: ^checker.Frozen_Syntax, ar
 	replay.diagnostics = transmute(string) diagnostics
 	if track {
 		stats := checker.semantic_query_stats(&program)
+		replay.skipped_rule_pairs   = stats.skipped_rule_pairs
 		replay.reused_rename_bodies = stats.reused_rename_bodies
 		replay.reused        = stats.reused
 		replay.calls         = stats.calls
@@ -1046,7 +1150,7 @@ check_semantic_graph :: proc(test: ^testing.T, graph: ^checker.Frozen_Syntax, ar
 		}
 	}
 
-	for name in string.["identity", "relay", "pass_pointer", "pass_count"] {
+	for name in string.[identity_name, "relay", "pass_pointer", "pass_count"] {
 		symbol := checker.lookup_module_symbol(&program, checker.Module_Id(0), name)
 		if name == "relay" && symbol == 0 do continue
 		if !testing.expect(test, symbol != 0, name) do return
@@ -1066,7 +1170,7 @@ check_semantic_graph :: proc(test: ^testing.T, graph: ^checker.Frozen_Syntax, ar
 		if name == "relay" do testing.expect_value(test, file.node_types[value], checker.TYPE_U64 if define == "UNSIGNED" else checker.TYPE_INT)
 	}
 
-	for name in string.["consume", pipeline_name, "forward", "branch"] {
+	for name in string.[consume_name, pipeline_name, "forward", "branch"] {
 		symbol := checker.lookup_module_symbol(&program, checker.Module_Id(0), name)
 		if !testing.expect(test, symbol != 0, name) do return
 		testing.expect_value(test, program.symbols[symbol].uses_context, define != "SKIP_DEPTH")
