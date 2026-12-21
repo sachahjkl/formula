@@ -46,11 +46,25 @@ child=$(formula source edit project.fms --in-place --syntax-digest "$pin" --base
 ```
 
 The command locks the file before reading. It reads the whole file once to verify the digest.
-It keeps only current record payloads in memory. Other writers cannot append during validation.
+It loads the active record payloads. Other writers cannot append during validation.
 Keep the previous digest until the command succeeds. Then save the new digest from standard output.
 If another writer holds the lock or the parent has changed, the command refuses the edit.
 Get the current trusted digest and run `source show` again before retrying.
 Do not replace, rename or modify the database with another tool during publication.
+
+To keep a generation for each change, start from the original database and repeat `--step` in order:
+
+```sh
+final=$(formula source edit project.fms --in-place --syntax-digest "$pin" --base "$snapshot" \
+  --step "$id=128" --step "$id=64")
+formula source previous project.fms --syntax-digest "$final" -o intermediate.fms
+```
+
+The intermediate file contains the value 128. The final file contains 64 and both changes in its history.
+Each step sets one integer or renames one declaration. Every intermediate program must pass validation.
+If any step fails validation, the command writes nothing. It prints only the final digest on success.
+The command retains staged records and indexes until publication. Use short sequences to limit memory use and lock duration.
+For simultaneous changes in one generation, repeat `--change`. Use `--step` separately from `--change`, `--splice`, `--id` and `--set`.
 
 The output includes earlier source and resource bytes, even after deletion. Treat the whole file as sensitive.
 If an append stops before you receive the new digest, recover the last trusted generation to a new file:

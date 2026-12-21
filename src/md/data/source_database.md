@@ -33,6 +33,48 @@ For an in-place command, take the nonblocking writer lock before reading and kee
 This trades a longer lock for one pass over the file. Other participating writers fail immediately.
 Do not treat the lock as protection against external tools that ignore it.
 
+## Ordered edit steps
+
+Use repeated `--step ID=value` for scalar edits that must each pass validation and retain their own generation.
+Unlike simultaneous changes, a later step can target the same ID. Hold one writer lock across all steps.
+Authenticate the complete file once. Keep the verified catalog, payloads, streaming hash and checked graph in the command arena.
+After each check, encode a suffix and advance the view using only its indexed new records and catalog references.
+Verify the expected cumulative digest before exposing that view. Old records must come from the authenticated live catalog.
+Never reuse an arbitrary record number from retired history. Borrow payloads only while their immutable owner remains alive.
+Use the previous checked Syntax_Index as the next baseline. Recheck each candidate with the ordinary semantic query guards.
+Never skip a candidate check because a previous edit passed. Reuse ends when the command exits.
+Carry an integer into the next index only when both graphs share the same immutable file records.
+Rescan the edited files. Rebuild all literals if either graph has relocations: the origin ID can then name a different physical file.
+Always rebuild declaration bindings and scope information from the checked candidate.
+Stage every generation before writing. Publish only the final digest, with the old digest available for interrupted append recovery.
+The byte sequence must match independent edits. A validation failure must leave the parent unchanged.
+
+## Ordered edit measurements
+
+Use the 578-file version 2 input and snapshot from the indexed edit measurements below.
+Set occurrence 1498943586339 to 128 and back to 64. Use the same release compiler on Linux amd64 core 6.
+Alternate eight pairs. Compare two independent in-place commands with one command containing both steps.
+Supply the known intermediate digest and snapshot to the second independent command. Exclude input copies and result comparisons.
+Sum both process times for each independent run. Trace file operations separately with strace.
+
+| Metric | Independent | Ordered |
+|---|---:|---:|
+| Median elapsed time (ms) | 2,524.5 | 1,608 |
+| Database bytes read | 178,960,297 | 89,436,959 |
+| Database bytes written | 172,757 | 172,757 |
+| File synchronizations | 4 | 2 |
+
+Ordered edits won all eight pairs. Both paths produced identical files, including history, with final digest
+`a1d1675ce00c2aa35efa3aed79817b9b18c8f637bfa95ffb44a3ec623bc0b1ed`.
+The intermediate and final executables matched their text builds. Renaming MAX_UNITS to MAX_TEXT_BYTES at step two
+gave the same E6063 diagnostic and source location as an independent edit. The original database stayed intact.
+Injecting ENOSPC at the final write or EIO at the second sync restored the parent. After SIGKILL at the first sync,
+recovery with the original digest reproduced the parent exactly.
+
+The reduction combines one fewer startup, read, decode, baseline check and publication.
+It does not isolate a speedup from semantic query reuse. The first open still authenticates every byte.
+Each candidate still invokes the checker. The transaction arena retains intermediate indexes and changed payloads.
+
 ## In-place transactions
 
 Opt in with `source edit --in-place`. Prepare a generation suffix from the authenticated immutable parent.
