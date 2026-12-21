@@ -26,7 +26,7 @@ Each step adds one capability to a compiler that works, and has the measures tha
 
 ## Later
 
-- **Check the cost of bypassing the cache for identity procedures.** Compare direct parameter returns with the ordinary checker across edits to their types. See [parameter returns and primitive prefixes](src/md/data/source_store.md#parameter-returns-and-primitive-prefixes).
+- **Measure pointer returns and short traces.** Add pointer returns to the [direct return comparison](src/md/data/source_store.md#direct-return-policy). Check whether short traces save work across changes to their dependencies.
 
 - **0.28: publish the reference and test onboarding.** Check all examples and search results against the shipped compiler. Have a new user create, build, debug and distribute an application with pinned dependencies from a clean checkout.
 - **0.29: qualify the ecosystem.** Record the exact compiler, dependencies, platforms and results for Formula, Modus, Trame and all Froment applications. Include Wren memory checks, Plume editing, Classeur asynchronous file operations and Ivoire audio.

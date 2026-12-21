@@ -821,8 +821,9 @@ The two executables must match for each configuration. Changing that configurati
 Only direct calls with one result and all arguments present qualify. Each input must name a parameter or a preceding local.
 The retained operations describe primitive values and pointers or slices of primitive elements.
 Keep the field type or parameter type kind in the compact entry. These numbers fit beside the four primitive type slots.
-Use the ordinary file and expression key for a direct parameter or context return. In an unchanged file, an identifier
-or selector at the root of a return cannot also be a block or a scalar expression of another kind.
+For a single return of a primitive parameter, go straight to the ordinary checker. It already resolves the current binding.
+Keep the file and expression key for slice, pointer and context returns. A context read also records the current context dependency.
+Parameters inside a longer trace still use relative slots. A cache miss for the callee does not invalidate a direct call.
 For a trace with only primitive parameters, primitive locals and no external reads or calls, validate the signature once.
 The initial capture still validates every operation. A changed parameter or result invalidates the entire saved sequence.
 The checked operand types are then fixed by the same syntax and signature. Rebuild local symbols from the current base.
@@ -1423,6 +1424,49 @@ The compiler retained 40/39/40 whole bodies and one prefix. The fixture retained
 | User instructions per sequence | 75,242,653,370 | 75,242,564,131 | 1,410,411,926 | 1,410,353,658 |
 
 Both incremental medians fell. Neither workload consistently beats a clean check.
+
+### Direct return policy
+
+Compare three policies for single returns of an identifier. Cached is 3ac07091. Ordinary skips the cache for every such return.
+Mixed skips it for primitive results and keeps the existing slice and pointer checks. All three still track direct context reads.
+Use the declared result type before looking up the parameter. This also sends a primitive module identifier to the ordinary checker.
+The old parameter path already rejected that identifier after lookup.
+
+Measure from just before the semantic dispatch in check_single_proc_body through the end of replay or the ordinary check_stmt.
+Read the cycle counter twice per body. Match file and block keys within each child and round. Alternate the order over four rounds.
+The compiler returns are unsigned_key_u16, unsigned_key_u32, unsigned_key_u64 and root_key. The fixture returns a slice in identity.
+No pointer return qualified. Keep the existing pointer policy until a workload measures it.
+
+Each row comes from a separate comparison. Values are median counter ticks with tracking enabled.
+Compute the difference within each pair before taking its median. A negative difference favors the second policy.
+
+| Corpus | First | Second | First ticks | Second ticks | Paired difference | Second faster |
+|---|---|---|---:|---:|---:|---:|
+| Compiler | Cached | Ordinary | 1,144.5 | 661 | -317 | 40/48 |
+| Fixture | Cached | Ordinary | 807 | 2,220.5 | 1,452.5 | 0/20 |
+| Compiler | Cached | Mixed | 890 | 708 | -251.5 | 36/48 |
+| Fixture | Cached | Mixed | 816 | 1,013 | 218.5 | 1/20 |
+| Compiler | Ordinary | Mixed | 732 | 769 | -13.5 | 27/48 |
+| Fixture | Ordinary | Mixed | 2,356.5 | 995.5 | -1,328 | 20/20 |
+
+Keep mixed for the compiler workload. It avoids four entries per child and preserves reuse of the slice.
+The fixture still favors cached even though both policies replay its slice. These samples cover only five distinct procedures.
+The regression checks the actual local symbol and type for identity and relay. Changing Counter from int to u64 must
+invalidate the guarded prefix. On the next child the prefix returns, while relay still uses the ordinary checker.
+
+Remove the probes. Compare cached against each alternative for eight alternating rounds on core 6.
+Each campaign matched 48 compiler and 80 fixture checks, including diagnostics, scope targets, references and ELF bytes.
+Each row below gives medians from one campaign in milliseconds. Overhead is the paired difference from a clean check.
+
+| Corpus | Policies | Incremental check | Check overhead | Check and index overhead |
+|---|---|---:|---:|---:|
+| Compiler | Cached / ordinary | 162.601 / 163.357 | 0.511 / 0.461 | 0.493 / 0.550 |
+| Fixture | Cached / ordinary | 1.542 / 1.566 | 0.011 / 0.035 | 0.030 / -0.002 |
+| Compiler | Cached / mixed | 163.162 / 162.937 | 0.707 / 0.624 | 0.928 / 0.497 |
+| Fixture | Cached / mixed | 1.545 / 1.553 | 0.001 / 0.015 | 0.011 / 0.024 |
+
+Mixed reused 36/35/36 compiler bodies and 18/17/17/17/18 fixture bodies. The compiler still reused nine calls and one prefix.
+Mixed lost to clean checks in 17/24 compiler pairs and 21/40 fixture pairs. These results establish no general speedup.
 
 ### Replay measurements on the compiler
 
