@@ -15,11 +15,41 @@ Read [the experiments and counterexamples](structured_source.md) and [the store 
 
 Today `src/structured` handles an editable subset (FMS v4). `src/checker/frozen*.fm` captures one build in a portable FMPK pack.
 Both avoid parsing a text export. The pack contains canonical syntax and declarations.
-The standard library owns file metadata. The checker still owns program tables and the adapter to compiler files.
+The standard library owns file metadata and the module and import tables.
+The checker still maps compiler records and encodes configuration, resource references and edit operations.
 The file codec verifies local fields and ordered offsets before resolving other objects.
 Only the adapter knows compiler limits, node and token counts, and the length of the reconstructed spelling.
 An empty unit address selects inline spelling. A nonempty source input stores its spelling in a separate unit.
 The procedure records keep seven explicit integers. Never serialize the native layout or use a checker type in the codec.
+
+Module and import objects use roles 11 and 12. Each starts with a little-endian u32 count.
+The module record stores path, resolved folder, output path, collection, name and qualifier in that order.
+Three separate bytes mark intrinsics, library and implicit modules. Each byte must be zero or one.
+The first file and file count follow as u32 values. Module ranges partition the file list in order.
+An import stores the file index, token slot, alias and target module. All indices use u32.
+Keep the source order, including empty aliases. Reordering imports changes the ranges held by file objects.
+The codec checks count bounds before allocation and rejects trailing bytes. Strings borrow the authenticated object.
+Only the compiler knows the loaded file count, token bounds, prelude rules and module symbol tables.
+Keep those checks and the conversion to compiler IDs in the adapter.
+
+The adapter uses scratch memory for the two record arrays. The strings point into the pack.
+Discard each temporary array after converting its fields. Never persist symbol tables, warning policy or the atomic import usage flag.
+The independent test in `tests/source_tables.fm` uses the first module and import from the portable `tools/module_run/main.fm` pack at 5f78ce4a.
+Only the two counts change to one. The test seals each truncated payload again before decoding it.
+
+Compare 5f78ce4a and the extracted codecs on the same 573 files of `src/driver`.
+Use release builds on Linux amd64, one thread on core 6, six alternating pairs and no build cache.
+Each `source freeze --portable --release` produced the same 140,307,085 bytes.
+Each pack build reproduced the text executable. Two successive generations also built it without source files.
+The previous 571-file pack still reproduced its own executable.
+
+| Median time (ms) | 5f78ce4a | Extracted | Median paired change |
+|---|---:|---:|---:|
+| Freeze | 2179 | 2176.5 | -9 |
+| Load | 569.5 | 569 | 0 |
+| Build including load | 1973 | 1976 | +3 |
+
+Freeze and build use elapsed process time. Load uses the compiler timer. The measurements show no overall speedup.
 
 The strings returned by `codec.decode_file` borrow the authenticated object. Keep it alive while using the file.
 Call `codec.destroy_file` with the same allocator to release the procedure chunks and line offsets.
