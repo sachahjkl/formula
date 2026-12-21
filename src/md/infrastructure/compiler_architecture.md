@@ -646,6 +646,12 @@ serial walk can evaluate constants between visits.
 - **A wave** (`run_pass4_parallel_wave`, `checker/pass4.fm`) checks a list of bodies on the workers, the largest first. A worker writes its locals, its context calls and its pending types to its own ranges.
 - **A body leaves the wave** when it needs a write to shared state: a new polymorphic instance, an `#insert`, a `#run`, a nested scope or an `#asm` body. Its marks are cleared (`clear_ast_node_annotations`), and the join checks it on the main thread at its place.
 - **Count a procedure template once.** Both inference paths clone the same declaration after leaving the parallel wave. Only the clone receives instance-specific edits. Keep the node count on the template, never on a clone or on a temporary checker.
+  - The editor records the source file, declaration node and symbol of each template cloned during body checking.
+    These are scheduling hints, never type or binding proofs. Ignore changed files, shifted symbols, nested scopes and replacements.
+  - During replay the coordinator validates the current declaration and links private copy slots in request order.
+    Body workers prepare independent syntax trees in their program-owned arenas. No worker reads a sibling's output.
+    After the join only the serial checker can take a copy. It still resolves each call, validates its constraints and checks the instance cache.
+    Only a real request allocates a file identity and fresh annotations. Missing or unused copies cannot change publication order.
 - **Parsed body annotations use a range.** The parser records how many nodes it allocates for a braced block, including the block itself. Pass 4 clears annotations or remaps pending types over that range for an original procedure body. Each parse chunk allocates nodes at their final indexes. If a tree is relocated, the count stays unchanged because it is not a child index. Cloned bodies use the same syntax walk for both operations because cloning can change node indexes and omit nodes.
 - **Join in symbol order** (`check_bodies_list`). Commit each body's pending types and conversions to `any` at its original position.
   - Only a specialization miss can request a retry. Workers cannot publish an expansion. Leave those bodies for the serial join.

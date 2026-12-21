@@ -751,6 +751,39 @@ All 26 JSON diagnostic events matched across both revisions and thread counts.
 The separate 1,024-body test mixes direct specializations with expansions, context reads and conversions to `any`.
 It compares executable bytes, runs the program and checks two late diagnostics.
 
+### Parallel preparation of template copies
+
+Compare 91386af7 with the same fixed input, rename and six pairs above.
+The editor records requests for generic procedure instances and expansions.
+Perf uses the requests only for scheduling. Each worker prepares private nodes from the current template.
+The coordinator assigns file and symbol numbers only for actual calls.
+
+In separate instrumented builds, time each procedure cache miss, expansion and subtree clone.
+Subtract nested intervals from each enclosing interval. The clone interval includes file creation and fresh annotations.
+The following medians measure serial time. They exclude the work moved to the first worker wave.
+
+| Serial creation, median ms | Calls | 1 thread before / after | 16 threads before / after |
+| --- | ---: | ---: | ---: |
+| Procedure specialization | 2,462 | 26.46 / 26.56 | 26.61 / 26.29 |
+| Expansion | 2,068 | 4.69 / 4.71 | 4.73 / 4.81 |
+| Subtree clone and file creation | 4,530 | 9.00 / 9.47 | 9.13 / 2.31 |
+
+Each cached 16-thread run consumed 4,526 prepared copies. The first wave took 7.56 ms before and 8.56 ms after.
+Both versions checked 1,276 deferred bodies serially. The fresh candidate checked bodies in 85.06 ms at 16 threads.
+The following measurements exclude the per-call timing hooks.
+
+| Cached Perf, median ms | 1 thread before / after | 16 threads before / after |
+| --- | ---: | ---: |
+| Body pass | 129.50 / 130.21 | 84.81 / 79.28 |
+| All checks | 249.19 / 249.73 | 133.02 / 127.41 |
+| Load, check and generate | 1574.42 / 1577.67 | 320.19 / 314.40 |
+| Complete report | 1845.46 / 1849.10 | 593.11 / 587.36 |
+
+The CLI has no previous editor index. In six balanced rounds, the median text build changed from 1,429 to 1,481.5 ms at one thread.
+FMDB changed from 1,621.5 to 1,568 ms. At 16 threads text changed from 296 to 297 ms and FMDB from 310.5 to 310 ms.
+All 48 CLI builds and 48 measured Perf builds matched their respective executable references.
+All 26 JSON diagnostic events matched across both revisions and thread counts.
+
 ### Moving a procedure between compiler modules
 
 Freeze `src/driver` on Linux amd64 with `--release --portable --database`. Use a separate copy for each trial.
