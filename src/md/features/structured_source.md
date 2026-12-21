@@ -909,6 +909,14 @@ Check the result after reopening the database without either original source fil
 Use captured byte spans across line boundaries. Recompute line offsets from the updated bytes. Never tokenize the exported text.
 Use work storage sized by the AST, with iterative traversal for long expressions.
 
+Two top-level procedure IDs in a move select a declaration transfer. Insert the donor after the anchor in
+another file of the same module. Keep the existing move journal so draft replay and merges use the same path.
+Move the signature, body, attributes and their token identities together. Discard prepared registration ranges
+in both files because a range can straddle the changed declaration list. Recheck all bindings, including
+references to file-local helpers. A same-spelled helper in the destination is a different target.
+Keep the public declaration ID selected. Reject mixed statement and declaration endpoints, file-private donors,
+incompatible file visibility and non-top-level procedures. Do not expose deletion or copying through this path.
+
 ## Delivery and recovery
 
 The deliverable includes the installed compiler, editor modules, the compiler database and its pin.

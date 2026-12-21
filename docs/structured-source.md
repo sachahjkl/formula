@@ -777,6 +777,12 @@ formula source edit root.fms --syntax-digest "$pin" --base "$base" \
 `expression` replaces the target with a copy of the value. The editor adds parentheses to preserve grouping.
 Copies get new IDs. Surviving statements, literals and reference tokens keep theirs. Each transaction checks the result before publication.
 
+To move a whole procedure, take both IDs from `.declarations[]` in the JSON report.
+Use `--splice "$anchor=move:$donor"` with two top-level procedures in different files of the same module.
+Both procedures need braced bodies and complete lines ending in a newline. The files must have matching visibility.
+The editor moves the signature, attributes and body after the destination procedure. Leading comments stay in the original file.
+The donor cannot be private to its file. A move fails if a reference resolves to a different declaration.
+
 Choose assignments, calls, local declarations or returns that occupy complete lines in braced blocks.
 End the line with a newline. A trailing comment prevents selection. The compiler cannot splice a whole loop or conditional.
 Even a listed statement can fail if it contains an unsupported subtree, such as a procedure literal or block expression.
@@ -863,6 +869,9 @@ Select the destination. For an expression, click **Copy here**. For a statement,
 To move a call into another file, select a statement in the destination procedure and click **Move after**.
 The selection follows the call. Check the **Called by** row under the callee to see the new caller.
 If you rename the callee again, the editor updates the call in its new file.
+To move a whole procedure, open **Statements**. Select its heading and click **Use as donor**.
+Select a procedure heading in another file of the same module. Click **Move after**.
+Check the file path above the code and the **Called by** rows under the moved heading.
 To remove the selected statement, click **Delete**. Use **Undo** to restore it.
 Select a heading to rename or fold a declaration. Select a decimal integer by occurrence to change its value.
 Select a **Called by** or **Used by** row to jump to the owner of the reference.
