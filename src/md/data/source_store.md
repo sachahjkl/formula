@@ -761,7 +761,19 @@ Include a body that only returns a direct call. A rename outside the procedure l
 Resolve the callee again and check its identity, arguments, result and effects in the current program.
 An unchanged spelling alone cannot prove that the call still has the same target.
 Ignore a change to the procedure's own declaration token when testing its span.
-Any other edit in the span, including a recursive call, still invalidates the body.
+If the body only returns a direct call, a change to the callee spelling can keep the answer.
+Exclude local capture before resolving the saved call dependency. Require the same declaration and signature.
+A recursive rename changes both the declaration and its call. Recheck that body.
+
+For a direct rename without relocations, check the active declaration IDs before reusing the scalar order.
+The edit cannot move an integer token or change its value. Take declaration names from the new graph.
+An occurrence owner depends on the active declaration spans. A rename preserves their token boundaries.
+Check the ordered token and target IDs against the new resolution in each file, including unchanged files.
+If an occurrence disappears, appears or changes target, rebuild that file's owners.
+Recompute shorthand and scope-only bindings on each check. A previous local target is only a hint:
+verify the current declaration spelling's source offset before accepting it.
+Copy retained data into the new index so eviction of its parent cannot invalidate it.
+
 For example, in `part := first(values); result := second(part); return result`, resolve both names in the
 current file before allocating either local. Verify the declaration identities, argument and result types,
 including the element of a generated slice or pointer. Never retain a numeric procedure type or symbol ID.

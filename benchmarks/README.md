@@ -120,6 +120,38 @@ Each cell gives the median of three medians for the 12 distinct names, in millis
 Most of the difference between the two checks already existed before this change.
 Both checks still run the global passes and build the binding and scope indexes.
 
+### Rename dependencies
+
+Repeat the three pairs on CPU 6 with the same 596-file database and release workers.
+Each worker checks the graph on one thread. Alternate which worker starts each pair.
+Values are medians of the three trial medians in milliseconds.
+
+| Check | `9f9306d2` | With dependency checks |
+| --- | ---: | ---: |
+| Full check without projection | 337.37 | 325.47 |
+| Previous index without projection | 308.69 | 274.17 |
+| Worker with projection | 342.30 | 308.44 |
+
+All 36 comparisons matched the full check for scalars, declarations, references and scopes.
+The full check also benefits from walking the symbol table for declarations and sharing one temporary token buffer across files.
+
+For the breakdown, measure thread CPU time in a separate run with `Check_Steps` and probes in `syntax_index`.
+Each name runs twice with the previous index: once in the comparison and once in the worker.
+The table gives the upper median of those 24 observations per phase in milliseconds.
+
+| Phase | `9f9306d2` | With dependency checks |
+| --- | ---: | ---: |
+| Load syntax and prepare tracking | 10.99 | 11.05 |
+| Register declarations | 4.08 | 4.08 |
+| Resolve declarations | 20.91 | 20.97 |
+| Check procedure bodies | 127.75 | 128.28 |
+| Check warnings | 45.87 | 45.71 |
+| Build bindings | 46.28 | 34.34 |
+| Build scopes | 31.06 | 18.27 |
+| Collect scalars and finish semantic queries | 9.91 | 0.48 |
+
+The worker still scans resolved references for each file. Procedure checks and warning rules still account for most of the time.
+
 ## Unicode throughput
 
 The tool measures its own copy of the standard library. Build both variants with the same compiler:
