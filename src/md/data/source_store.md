@@ -2190,6 +2190,107 @@ The inspector gain against A disappeared against B. It cannot be attributed to t
 C won 24/60 real checks against A and 23/60 against B. Even the isolated successful hits usually cost more.
 Keep the regression tests. Remove the prototype and the probes. Two declarations do not amortize the extra checks.
 
+### Longer runs of field declarations
+
+Measure maximal runs within one statement list. A run ends when the next initializer changes the parameter or stops selecting a field.
+Use a single lookup for the parameter and validate all field names, types and offsets before restoring the first local.
+The last selector is the critical case. An invalid last field must leave no partial bindings in the current scope.
+
+#### Census and capture
+
+Use 55ff82da and the same five frozen roots as the pair experiment. Start from the 662 checked initializer reads.
+Within each file, procedure and parameter slot, link a declaration only to the node named by its next statement link.
+Start at declarations without an incoming link. Keep chains of at least three. Count shared library code once per root.
+The 17 runs contain 79 declarations. Every field within a run is distinct. Runner and Inspector have no qualifying run.
+Locations below name the frozen file slot and the first and last declaration nodes.
+
+| Root | Procedure | File:nodes | Length |
+|---|---|---|---:|
+| Compiler | eval_compiles | 21:225–233 | 3 |
+| Compiler | eval_compiles | 21:241–289 | 13 |
+| Compiler | resource_loop | 55:475–483 | 3 |
+| Compiler | parse_type_arg_list | 281:4494–4514 | 6 |
+| Compiler | parse_postfix_loop | 281:11331–11351 | 6 |
+| Compiler | parse_postfix_loop | 281:11440–11460 | 6 |
+| Compiler | line_next | 386:157–165 | 3 |
+| Compiler | parser_parse_call_args | 517:2902–2910 | 3 |
+| Compiler | deflate_emit_tokens_with_codes | 528:2627–2635 | 3 |
+| Compiler | deflate_decode_huffman_block | 528:5785–5793 | 3 |
+| Tool | line_next | 130:157–165 | 3 |
+| Tool | parse_type_arg_list | 154:4494–4514 | 6 |
+| Tool | parse_postfix_loop | 154:11331–11351 | 6 |
+| Tool | parse_postfix_loop | 154:11440–11460 | 6 |
+| Tool | parser_parse_call_args | 221:2902–2910 | 3 |
+| Tool | deflate_emit_tokens_with_codes | 226:2627–2635 | 3 |
+| Terminal | line_next | 28:157–165 | 3 |
+
+Use the pair experiment's scope and receiver checks. Resolve the visible parameter once.
+Require the same receiver spelling and check each new local name against the current scope.
+Check the primitive field type while collecting nodes. Keep the resolved field index in scratch space for this pass only.
+The first prototype collected selectors before checking their types. It lost both runs in eval_compiles.
+The active_bc selector at node 221 precedes the first run. The place_file selector at 237 separates the two runs.
+The poly_bindings selector at 293 follows the second. Stop at these unsupported types and leave the boundary statement to ordinary checking.
+
+The probe used 16 statement slots and 32 operation slots. The longest observed run used 13 and 26 respectively.
+On a miss, check the statements in order and capture one member and one declaration operation per statement.
+On a hit, require the same length and unchanged file. Compare each selector node, parameter slot, field type and offset.
+Publish the operations only after the last check. Advance to the statement after the last declaration.
+The compiler restored 49 declarations in ten runs. The tool restored 27 in six. Terminal restored three in one.
+
+#### Last field regression
+
+In tests/structured_semantics.fm, read_six reads left, top, width, height, depth and right.
+Require 31 - 2 + 5 - 11 + 17 - 12 = 28. Exit 14 identifies failure.
+Keep the earlier two-read procedures. Check each receiver and selector symbol and type directly in each successful program.
+The first five fields retain their positions. MOVE_RIGHT inserts padding immediately before right.
+MISSING_RIGHT and WRONG_RIGHT respectively remove the last name and change its type to bool.
+
+With the extension enabled, the stable local replay count rose from 28 to 34. MOVE_RIGHT restored 28, then 34 on the next child.
+Removing the offset comparison produced 34 instead of 28 on the changed child in both debug and release.
+These count assertions belong to the temporary prototype. The ordinary checker retains the symbol and executable comparisons.
+The six packs returned 53/53/49/53/53/57. The five children restored 6/6/6/0/6 declarations from the new run.
+Each child matched 706 references, 742 diagnostic bytes and 19,080 executable bytes.
+
+#### Time per run
+
+Use one release comparator pinned to core 6. Record the first node and length during base capture.
+Select identical sites outside both timers. Time ordinary check_stmt calls in A. In B, include eligibility, validation,
+application or fallback and child retention. Stop before printing. Match by root, round, file, first node, last node and length.
+Repeat AB, BA, BA, AB three times. Alternate clean-first and reuse-first. Verify the sites against the census.
+
+| Declarations | Ordinary ticks | Replay ticks | Paired delta | Faster runs |
+|---|---:|---:|---:|---:|
+| 3 | 2,103 | 4,058 | 1,879.5 | 0/120 |
+| 6 | 4,142.5 | 5,290 | 1,063 | 20/72 |
+| 13 | 7,890.5 | 9,361.5 | 1,500 | 0/12 |
+| All real runs | 2,280 | 4,600 | 1,582 | 20/204 |
+| Fixture, stable | 5,099.5 | 4,665 | -500.5 | 43/48 |
+| Fixture, last field moved | 5,305 | 9,330 | 4,105.5 | 0/12 |
+
+Values are medians. The twelve observations at length 13 all come from one site.
+The stable fixture advantage did not extend to most real runs of the same length.
+
+#### Whole checks with longer runs
+
+Remove the timers and site list. Use the same three modes, six orders, rounds and core as the whole checks with pair replay.
+A is the unmodified checker. B disables the extension in the experimental binary. C enables it.
+Verify declaration and run counts on every child. All 180 real and 360 fixture comparisons matched fresh diagnostics,
+bindings, scope targets and executable bytes. The table gives paired median differences in nanoseconds.
+Extra arena bytes include the base and all tracked children through indexing.
+
+| Root | C minus A check | C minus B check | C minus A with index | C faster than A | Extra bytes over A |
+|---|---:|---:|---:|---:|---:|
+| Compiler | 2,063,485.5 | 1,273,661.5 | 2,193,980.5 | 0/12 | 6,160 |
+| Tool | 594,587 | 381,377 | 665,024.5 | 1/12 | 3,312 |
+| Runner | 77,580 | -360 | 114,451 | 3/12 | 0 |
+| Terminal | 30,093.5 | -27,289 | 39,873.5 | 5/12 | 264 |
+| Inspector | -5,373,806.5 | 349,060.5 | -5,358,471 | 10/12 | 0 |
+| Fixture | 11,144 | 8,467 | 27,062 | 37/120 | 912 |
+
+C beat A in 19/60 real checks and B in 21/60. Inspector replayed no declarations.
+Its apparent gain against A disappeared against B. Neither the per-run nor the global results justify a length threshold.
+Keep the tests and remove the extension.
+
 ### Replay measurements on the compiler
 
 Use the portable graph from fe4504f1 on workhorse (567 files, 139,313,856 bytes).
