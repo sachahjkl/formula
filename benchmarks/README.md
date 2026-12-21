@@ -254,6 +254,22 @@ Each executable had 1,074,803,696 bytes. Within each mode, both inputs and both 
 (`--threads 1` and `--threads 16`) produced identical bytes. The FMDB build keeps the database
 alive while the checker makes a writable copy of each loaded resource.
 
+### Source table growth
+
+Run `./build/formula --threads 1 test tests/stress/structured_tables.fm --mode debug --cache never`.
+Repeat with `--mode release`. The test generates 515 modules, 32,834 files and 33,345 imports before
+the compiler adds runtime modules. At `73584cc0`, the text build stopped with `E3208`.
+
+The test builds the text with 16 threads and freezes a portable database with one thread.
+It deletes the sources, builds the database with one thread, compares both images and runs the database image.
+GNU time measured the entire test on Linux amd64 with the release compiler, including setup and cleanup.
+Three alternating runs per mode gave these medians:
+
+| Mode | Elapsed (s) | Peak RSS (KiB) |
+| --- | ---: | ---: |
+| Debug | 2.41 | 258,416 |
+| Release | 2.42 | 258,412 |
+
 ## Unicode throughput
 
 The tool measures its own copy of the standard library. Build both variants with the same compiler:

@@ -24,9 +24,9 @@ The standard library owns file metadata and the module and import tables.
 The checker still maps compiler records and encodes configuration, resource references and edit operations.
 The file codec verifies local fields and ordered offsets before resolving other objects.
 Only the adapter knows compiler limits, node and token counts, and the length of the reconstructed spelling.
-The adapter still applies the program table capacities in `src/checker/program.fm`: 512 modules,
-32,768 files and 16,384 imports. These implementation limits are independent of the stored integer widths.
-Keep the 31-bit local identity and 32-bit object length checks.
+Validate file ranges against the decoded module and import tables. Use the directory and record lengths
+to bound allocation before replay. The graph holds contiguous file values. Replay builds a separate index
+of stable file addresses for the checker. Keep the 31-bit local identity and 32-bit count and object length checks.
 
 The encoder and decoder grow temporary storage on demand. A resource table can exceed 1 GiB even
 when the syntax fits in one page. Keep the directory alive across files. Reset temporary allocations
