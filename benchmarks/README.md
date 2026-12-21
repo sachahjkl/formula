@@ -822,6 +822,56 @@ The CLI has no previous index. Six balanced rounds gave these median wall times:
 All 96 measured Perf builds and 48 CLI builds matched their respective executable references.
 All 26 JSON diagnostics matched at both thread counts across the two versions.
 
+### Conditional transfers and compile-time loops
+
+Profile af185071 on the same rename. In a separate build, time the preparation of each nonempty
+compile-time loop from the subtree count through the construction of the iteration list.
+Time each successful generic cache hit from the start of inference through argument binding.
+Sum the intervals per procedure name and run. Report the medians of six indexed runs.
+Nested procedures outside this list can contribute to the totals. Do not add these times to the body pass.
+
+| Procedure | Generated nodes | Iterations | Loop preparation, ms (1 / 16 threads) | Cache hits | Inference and binding, ms (1 / 16 threads) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `describe` | 65,096 | 313 | 1.24 / 1.21 | 194 | 0.21 / 0.21 |
+| `assign` | 58,559 | 252 | 1.09 / 1.09 | 59 | 0.10 / 0.10 |
+| `global_names_differ` | 15,459 | 721 | 0.40 / 0.39 | 38 | 0.03 / 0.03 |
+| `sorting_network_sort` | 0 | 0 | 0 / 0 | 1,862 | 1.68 / 1.53 |
+| `pdq_sort_range` | 0 | 0 | 0 / 0 | 483 | 0.76 / 0.75 |
+
+A transfer can now branch on a comparison of two elements. Replay checks the current comparator
+and applies its call effects. The outer sorting network still infers the types of its generic calls.
+Workers prepare only the leading loop. The checker consumed 656 prepared iterations in each indexed
+16-thread build and none at one thread. Nested loops still use ordinary unrolling.
+
+Each indexed candidate run reused 1,326 signature plans and 69 complete bodies.
+Run the candidate, baseline, baseline and candidate in that order. Each run has six pairs per thread count.
+Use the median of twelve indexed builds per version and thread count.
+
+| Indexed Perf, median ms | 1 thread before / after | 16 threads before / after |
+| --- | ---: | ---: |
+| Rebuild the editor index separately | 260.51 / 261.42 | 258.45 / 261.97 |
+| Body pass | 119.13 / 124.81 | 78.86 / 77.35 |
+| All checks | 227.33 / 238.76 | 126.91 / 125.89 |
+| Load, check and generate | 1465.56 / 1515.46 | 314.53 / 313.48 |
+| Complete report | 1720.35 / 1778.46 | 587.98 / 587.37 |
+
+The CLI has no previous index. Six balanced rounds gave these median wall times:
+
+| CLI, median ms | 1 thread before / after | 16 threads before / after |
+| --- | ---: | ---: |
+| Text | 1486 / 1532.5 | 298 / 298.5 |
+| FMDB | 1620.5 / 1623 | 312.5 / 312.5 |
+
+All 96 measured Perf builds and 48 CLI builds matched their respective executable references.
+All 26 JSON diagnostics matched at both thread counts across the two versions.
+
+The single-thread difference reversed in a separate run with user-mode hardware counters.
+Run the baseline, candidate, candidate and baseline on CPU 6. The median indexed check took
+248.08 ms before and 228.29 ms after. Each complete runner executed 295.447 billion instructions
+before and 295.462 to 295.464 billion after. Cycles ranged from 167.19 to 168.26 billion.
+These timings do not establish a single-thread speedup. The counters cover the whole runner,
+including fresh builds, cache setup, index construction and output comparisons.
+
 ### Moving a procedure between compiler modules
 
 Freeze `src/driver` on Linux amd64 with `--release --portable --database`. Use a separate copy for each trial.

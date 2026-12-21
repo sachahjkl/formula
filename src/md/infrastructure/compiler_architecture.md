@@ -657,10 +657,15 @@ serial walk can evaluate constants between visits.
     Publish fresh fields and procedure types through the ordinary signature checker. Never carry user type numbers between checks.
   - Replay a complete local trace with identical primitive parameters and result, or a sequence of element transfers.
     Transfers require one ordinary slice, integer indexes and no result. Every value must come from the same slice.
+    A final procedure parameter can compare two indexed elements. Validate its current parameter and result types.
+    Apply the ordinary call effect checks to the current comparator. Never retain its type number or an earlier effect decision.
     Resolve each access and temporary against the current element type before writing any annotations.
-    Exclude nested scopes, external reads, calls, compile-time values and partial traces. The request position alone proves no dependency.
+    Exclude nested scopes, external reads, other calls, compile-time values and partial traces. The request position alone proves no dependency.
     An edited template or an incompatible binding selects ordinary checking.
-- **Parsed body annotations use a range.** The parser records how many nodes it allocates for a braced block, including the block itself. Pass 4 clears annotations or remaps pending types over that range for an original procedure body. Each parse chunk allocates nodes at their final indexes. If a tree is relocated, the count stays unchanged because it is not a child index. Cloned bodies use the same syntax walk for both operations because cloning can change node indexes and omit nodes.
+  - A previous iteration count can schedule private copies for a leading compile-time loop in a specialization.
+    Build the copies from current syntax. Validate the loop identity and actual count before consuming them.
+    Recompute all field bindings, notes and conditions. Only the coordinator assigns the generated file number.
+    A changed count or missing copy uses the ordinary unrolling path.
 - **Join in symbol order** (`check_bodies_list`). Commit each body's pending types and conversions to `any` at its original position.
   - Only a specialization miss can request a retry. Workers cannot publish an expansion. Leave those bodies for the serial join.
   - Remember the first empty slot of the append-only instance table. If the slot remains empty, the key is still absent.
