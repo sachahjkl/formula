@@ -669,8 +669,14 @@ Use flow_branch_end to save reachable writes and undo the journal before the oth
 At the join, end the final path and call flow_branches_end. Without an else, include the path that skipped the first arm.
 Read the right operand before recording a write. A target alone does not read the preceding value.
 End the path after reading a return value. Each nested condition has its own frame, bounded by the trace depth limit.
+After a guard, a local initializer can combine integer parameters, earlier locals and integer literals.
+When an integer parameter and a module constant are siblings, use the same dependency check as a comparison.
+Visit the operands before the operator. Restore the checked type at each node, including each intermediate result.
+Never reuse the computed value. The current program still evaluates the expression with its current arguments.
+Require primitive integers throughout. Exclude shifts, short-circuit operators, casts, calls and implicit user-type conversions.
+Beyond eight nested binary operators, leave the statement to the ordinary expression walker.
 Never use an old flow journal. Check the suffix with the bindings and flow state built in the child.
-For a comparison such as `count < LIMIT`, classify the identifiers from the checked bindings, never from their spelling.
+For expressions such as `count < LIMIT` and `count - LIMIT`, classify the identifiers from the checked bindings, never from their spelling.
 Require an integer parameter and an evaluated integer constant of the current module. Either operand can name the constant.
 Resolve the name again from the caller file. Compare the public declaration identity, declared type, parameter type
 and integer value before restoring the checked operand type. Equal values cannot prove equal bindings. The same declaration
@@ -1040,7 +1046,7 @@ If validation fails, the ordinary walk starts without any restored writes.
 In the updated fixture, choose reads the initial result in one arm. The nested negative case writes result and returns it.
 The other case overwrites `result = 0` before reading it. A0002 must point to this write and identify the replacement.
 Both outer arms declare item. In resume, one arm returns its local item. The other assigns third.
-Only that assignment reaches the ordinary suffix `item := third + 1`. Its item must be a new local.
+Only that assignment reaches the ordinary suffix `item := int(third) + 1`. Its item must be a new local.
 The test captures without warnings, enables warnings, changes the resource, then defines AMOUNT.
 Each step checks diagnostic text, scope targets, bindings and ELF bytes against a fresh program.
 BAD_WRITE changes the other arm's callee to return a boolean. With either warning setting, the failed check restores zero writes.
@@ -1115,6 +1121,38 @@ All 80 fixture comparisons matched 664 references and 14,000 ELF bytes. All 48 c
 The compiler still reused 34, 33 and 34 whole bodies and one prefix per child. None read a module constant.
 In a separate experiment, removing the four-statement minimum restored six, five and six constant reads.
 That experiment retained 73,480 bytes during each child check. Keep the minimum. Neither workload establishes a speedup.
+
+### Integer expressions after early returns
+
+On the initial compiler pack, count the first rejected top-level statement after a prefix containing a return.
+Count only returns in completed statements. Ignore the four-statement minimum for this probe alone.
+In caad3065, 97 prefixes stopped during the syntax scan. Of these, 48 passed both typed capture and dependency validation.
+Among those 48, 22 stopped at a local declaration, 16 at another condition, six at a return, three at loops and one at an expression.
+Seven declarations had arithmetic at the root, including two with casts or shifts.
+With integer replay, 44 validated prefixes still stopped. These included 19 declarations and 15 conditions.
+The stopping point can move to another statement. These counts do not measure complete bodies.
+
+The padded fixture reproduces `mask := alignment - 1` followed by `return (value + mask) &~ mask`.
+The stored_size fixture divides a rounded size by 65535 and multiplies the block count by five.
+The margin fixture subtracts LIMIT from seed. A change to LIMIT invalidates both margin and bounded.
+The casts in resume and short_prefix keep the ordinary suffix reachable. Only resume meets the prefix minimum.
+
+Repeat the preceding compiler and six-pack fixture campaigns with caad3065 and the integer checker.
+Keep the four-statement minimum. Alternate the checker versions and the order of clean and incremental checks for eight rounds.
+All 48 compiler and 80 fixture comparisons matched diagnostics, bindings, scope targets and ELF bytes.
+The compiler had 90,200 references and the same three ELF sizes as before. Each fixture child had 667 references and 14,128 ELF bytes.
+
+| Median or count | Compiler before | Compiler after | Fixture before | Fixture after |
+|---|---:|---:|---:|---:|
+| Whole bodies in child order | 34, 33, 34 | 40, 39, 40 | 14, 14, 14, 14, 14 | 18, 17, 17, 17, 18 |
+| Conditions in child order | 16 each | 24 each | 20, 17, 17, 17, 20 | 24, 20, 20, 20, 24 |
+| Paired check overhead | 1.003 ms | 1.118 ms | 0.053 ms | 0.079 ms |
+| Paired check and index overhead | 1.030 ms | 1.254 ms | 0.029 ms | 0.126 ms |
+| Slower than clean | 18/24 | 21/24 | 21/40 | 21/40 |
+| Extra child bytes through indexing | 35,752 | 39,560 | 9,594 | 11,962 |
+
+Each compiler child now restores five locals and one module constant read. The fixture restores four constant reads on edits one and five.
+The three intervening edits restore none. Both workloads show more reuse and higher median overhead.
 
 ### Replay measurements on the compiler
 

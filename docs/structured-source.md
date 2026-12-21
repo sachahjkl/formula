@@ -491,6 +491,9 @@ The compiler can reuse simple comparisons, early returns and single assignments 
 For example, `if count < LIMIT do return count` can compare an integer parameter with an integer constant in the same module.
 The compiler looks up `LIMIT` from the caller file again. A different declaration invalidates the block even if the value is unchanged.
 A change to the constant's type or value also invalidates the block. The ordinary checker then checks both arms.
+After an early return, the compiler can also reuse the type checks for integer calculations such as `mask := alignment - 1`
+and `return (value + mask) &~ mask`. The program still computes the result from its arguments.
+For shifts, casts or more than eight nested binary operators, the ordinary checker checks the expression.
 It checks loops, compound assignments and writes through pointers again.
 This reuse requires direct calls with positional arguments that name parameters or earlier local variables.
 Closures, implicit conversions, omitted arguments and indirect calls still require a statement walk.

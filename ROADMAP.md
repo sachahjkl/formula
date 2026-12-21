@@ -26,7 +26,7 @@ Each step adds one capability to a compiler that works, and has the measures tha
 
 ## Later
 
-- **Extend reuse beyond early returns.** Identify the statements after short guards that prevent whole-body reuse. Compare their cost with ordinary checking across [constant edits](src/md/data/source_store.md#module-constants-in-comparisons).
+- **Reduce replay overhead.** Measure the cost of scanning rejected bodies separately from validating and restoring accepted bodies. Compare with [integer replay after early returns](src/md/data/source_store.md#integer-expressions-after-early-returns).
 
 - **0.28: publish the reference and test onboarding.** Check all examples and search results against the shipped compiler. Have a new user create, build, debug and distribute an application with pinned dependencies from a clean checkout.
 - **0.29: qualify the ecosystem.** Record the exact compiler, dependencies, platforms and results for Formula, Modus, Trame and all Froment applications. Include Wren memory checks, Plume editing, Classeur asynchronous file operations and Ivoire audio.
