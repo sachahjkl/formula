@@ -677,14 +677,16 @@ Require primitive integers throughout. Exclude shifts, short-circuit operators, 
 Beyond eight nested binary operators, leave the statement to the ordinary expression walker.
 Never use an old flow journal. Check the suffix with the bindings and flow state built in the child.
 Reject unsupported argument shapes before looking up a direct callee. The counting pass has no binding effects.
-Remember a short or empty prefix only when syntax prevents a longer trace. A failed symbol lookup, an expansion
+Remember a short or empty prefix when syntax prevents a longer trace or requires a fresh loop signature check. A failed symbol lookup, an expansion
 or a polymorphic callee can change in a sibling file. Never cache those failures or a failed typed capture.
 Use the previous file's rejection order as a hint. Require the exact block slot and unchanged canonical file before skipping.
 Consult that hint before reading the block and its first statement. Check query eligibility before consuming a match.
 The hint can only send a body to ordinary checking. A miss still needs the full signature and local checks before replay.
 A different visit order can lose a hit. It cannot suppress a new block. On a hit, still run the ordinary checker.
 Each child owns its rejection records. Reading the same parent from two children must not consume the parent's cursor.
-Use two 16-bit slots per record. Reserve zero for the end of a chain. If the block or record number exceeds 65535,
+Use two 16-bit slots per record. Reserve zero for the end of a chain. If the file contains at most 32768 nodes,
+the high block bit is free. Use it for the loop signature requirement. In larger files keep all 16 bits for block numbers
+and scan the conditional refusals normally. If the block or record number exceeds 65535,
 scan normally. Never truncate a slot. This bounds the live record payload to 256 KiB without limiting source size.
 An empty range excludes ordinary keys only. Tagged condition keys still need the search across files.
 For expressions such as `count < LIMIT` and `count - LIMIT`, classify the identifiers from the checked bindings, never from their spelling.
@@ -1609,7 +1611,10 @@ The repeated fixture hits do not establish how many real loops qualify. Measure 
 
 Only retain complete bodies for loop replay. A top-level conditional loop has an explicit block and a binary condition.
 Require a single int parameter and an int result. Recheck the whole signature before publishing any operation.
-Never save a type-based refusal in the syntax rejection list. A sibling file can change a type alias.
+Save only the syntax requirement: this block reaches a loop before it can form an independent prefix.
+Recheck the current parameter and result types at every matching visit. A sibling file can change a type alias.
+Consume the matching link even if the signature now qualifies. Resume normal capture without copying the old requirement.
+On a mismatch copy the requirement to the child and run the ordinary checker. Never retain a rejected type or a failed lookup.
 Check the signature before scanning the loop body. A rejected signature must not pay for counting the body at each revision.
 Reject external dependencies, nested loops, labels, post statements, iterators and indirect writes.
 An unlabelled jump must end its statement list inside the loop. Restore the loop scope and body scope separately.
@@ -1680,6 +1685,73 @@ scope targets and executable bytes. The fixture compared 683 references and 18,6
 
 Take instruction medians from three separate clean-first runs. The compiler instruction count rose slightly.
 Timing changes exceed the saving on a single loop. The comparison does not establish an overall acceleration.
+
+### Repeated loop signature checks
+
+The loop signature gate runs before scanning the body. Reaching it used to require another walk from the first statement
+through the declarations and conditions before the loop. The child now checks the signature directly on a matching block.
+The hint cannot authorize replay. It can only skip the search for a trace and go to check_stmt.
+Record the requirement only where the normal prefix policy already declines capture. A useful independent prefix still wins.
+Keep callee failures separate. Never infer a loop requirement from an unresolved callee.
+
+The key uses 0x8000 only if the canonical file has at most 32,768 nodes. Its largest valid node index is then at most 32,767.
+First compare the original key directly. On a miss, check the file size and compare the tagged key.
+Both paths require semantic_query_allowed before advancing the cursor. Copy the encoded key into a new child link on refusal.
+The parent remains immutable. The record still uses four bytes. A separate counter adds eight bytes to the tracked index.
+An earlier experiment capped all block numbers at 32,767. It lost 32 existing shortcuts on the compiler sequence.
+
+In tests/structured_semantics.fm, loop_digits first takes int. REBIND changes Count to u64 in the sibling.
+The first u64 child rejects the saved trace. The second skips the scan. Editing the same file at equal node count resets the hint.
+A second child of the unchanged parent still skips the scan. Switching back to int must capture the trace immediately.
+The next int child restores all five loops. Treating the hint as unconditional left only four hits in both debug and release.
+
+For the size check, prepend a padding array of N u8 literals to the fixture after the module line.
+Freeze with REBIND=true and compare the same pack twice. For N of 31,000, 33,000 and 66,000,
+the original skip counts were 18, 18 and 15. The new totals were 20, 19 and 16, including 2, 1 and 1 loop hints.
+The large main file fell back to ordinary scanning while the other files kept their hints.
+All six comparisons matched 683 references and 18,696 executable bytes.
+
+#### Cost of a repeated refusal
+
+Compare 18fa3d3a and the new checker on the five frozen roots from the preceding section.
+Build release comparators without a build cache. Pin one thread to core 6. Pass each path and digest twice.
+Alternate AB, BA, BA, AB twice and alternate clean-first with reuse-first. Measure only the tracked child.
+In check_single_proc_body, read the counter before dispatch, after semantic_body returns and after ordinary check_stmt.
+Emit the sample after the last read. Match by round, project, file slot, block node, procedure name and ordinary path.
+Require the new checker to use a loop hint for every repeated refusal. The rows count repeated visits across eight rounds.
+
+| Root | Pairs | Decision before | Decision after | Paired total delta | Faster including check_stmt |
+|---|---:|---:|---:|---:|---:|
+| src/driver | 320 | 1,254 | 299 | -759.5 | 241 |
+| tools/formulatool/src | 224 | 1,201 | 286 | -995.5 | 188 |
+| tools/module_run/main.fm | 56 | 1,014 | 264 | -739.5 | 42 |
+| examples/term_demo | 48 | 856.5 | 243 | -578.5 | 34 |
+| examples/inspector | 56 | 1,142 | 304.5 | -426 | 40 |
+| All | 704 | 1,155 | 290 | -781.5 | 545 |
+
+Values are median counter ticks. The decision alone won all 704 pairs. The median paired decision delta was -848.5 ticks.
+For tar_decimal_u64_length, the decision fell from 1,551.5 to 347 ticks. The total fell from 5,898 to 4,553 ticks.
+All eight pairs favored the shortcut. Each version still checked the body ordinarily.
+
+#### Full sequences without probes
+
+Repeat the two edit sequences for eight rounds. All 48 compiler and 80 fixture comparisons matched diagnostics, references,
+scope targets and executable bytes. Reuse stayed at 29/28/29 compiler bodies and 25/24/24/22/24 fixture bodies.
+The compiler skipped 39 additional scans per revision: 3,626/3,562/3,626 total. The fixture skipped 1/1/1/1/2 additional scans.
+Loop hits stayed at 1/1/1 and 5/5/5/4/4 respectively. Use three separate clean-first runs for user instruction medians.
+
+| Median or count | Compiler before | Compiler after | Fixture before | Fixture after |
+|---|---:|---:|---:|---:|
+| Clean check | 163.580 ms | 163.214 ms | 1.647 ms | 1.643 ms |
+| Incremental check | 164.140 ms | 163.811 ms | 1.658 ms | 1.642 ms |
+| Paired check overhead | 0.353 ms | 0.570 ms | -0.002 ms | 0.012 ms |
+| Paired check and index overhead | 0.420 ms | 0.599 ms | -0.002 ms | -0.015 ms |
+| Slower than clean | 15/24 | 17/24 | 20/40 | 21/40 |
+| Extra child bytes through indexing | 46,888 | 46,896 | 3,520 | 3,528 |
+| User instructions per sequence | 75,242,843,293 | 75,243,047,702 | 1,432,809,042 | 1,432,827,540 |
+
+The isolated decision is cheaper. Both incremental medians fell, but paired check overhead and sequence instruction counts rose.
+These results do not establish an overall speedup.
 
 ### Replay measurements on the compiler
 
