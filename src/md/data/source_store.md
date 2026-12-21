@@ -659,7 +659,16 @@ Never keep a pointer into the old program arena. Skip speculative checks, genera
 Calls, project execution, complex operands and all failures go through the ordinary checker.
 Registration, signatures, parameter allocation, contracts and final diagnostics still run on the current program.
 For a block containing only one return, certify the body after the statement check succeeds without diagnostics.
-Repeat the observations before skipping the block. Reject named results, closures, warning analysis and nested scopes.
+Repeat the observations before skipping the block. Reject named results, closures, quality rules and nested scopes.
+For modules with warnings, replay straight-line declarations, reads, calls and returns through the current scope.
+Register each initializer with flow_declare. Mark each local read through body_binding_use before leaving the scope.
+The ordinary warning pass must see the same unread variables and pending writes as a fresh walk.
+Stop before conditions and assignments. Reject either operation during validation too: the parent can have warnings disabled.
+Never use an old flow journal. Check the suffix with the bindings and flow state built in the child.
+For a comparison such as `left.id < right.id`, require two named parameters of the same concrete struct type.
+Resolve both bases and the direct field again before writing any node. Only compare the same primitive integer field.
+Store the field type as the observation. The struct, local numbers and field number belong to the current program.
+If the field disappears, changes type or needs promotion, return to the ordinary checker before restoring any binding.
 For an identity procedure, require the current parameter and result to have the same type. A slice or pointer
 of a primitive uses the current signature's type and local slot. No allocated type number crosses the transaction.
 For a context read, resolve the direct field again. Restore its current index, the generated context type,
@@ -953,6 +962,60 @@ The merge shows no speedup. The compiler retained 15 whole bodies and one prefix
 The ordinary checker now handles all local declarations and writes on this graph. The fixture still exercises both replay paths.
 All 48 comparisons matched scope targets, 90,200 resolved references and 11,614,608 ELF bytes.
 All ten merges matched the reference pack and JSON.
+
+### Warning analysis and successive edits
+
+On e16469f9, count the first gate in check_single_proc_body during capture of the 567-file compiler.
+Count visits to this gate, not symbols in the executable. Exclude assembly bodies and other earlier exits.
+Warnings alone excluded 4,065 visits. Nested scopes excluded 16 more, and five had both restrictions.
+The query context excluded six generated blocks. The remaining 2,399 reached the first statement test.
+Within that last group, 576 candidate blocks had multiple or named results. The syntax walk stopped at 554 conditions
+and 482 variable declarations. These counts describe successive filters and must not be added to the first gate.
+
+Removing the warning gate alone still gave 15 whole bodies on the merged child.
+Of the 4,065 newly eligible blocks, 2,049 started with a declaration, 1,118 with a condition and 282 with a return.
+Of those 282, 128 returned a binary expression. The 21 examples of direct field ordering included
+`left.id < right.id`, `left.token_index < right.token_index` and `a.id < b.id`.
+This is why the comparison rule checks the parameter names in declaration order and resolves the field in the current layout.
+
+The fixture starts with warnings disabled and enables them in the child. The old gate restored zero local variables.
+The new checker restores the three pipeline locals and the two locals in warning_case.
+Compare the full diagnostic text for the unread variable ignored (A0001) and the dead initialization of result (A0002).
+The sibling file moves Record.id after padding. The comparison must still match a clean executable.
+With BAD_FIELD defined, the sibling removes id. The ordinary and incremental checks must report the same error at left.id.
+
+Build the comparison program with MEASURE_SEMANTICS as above. Pass each pack followed by its external pin.
+The last argument is clean-first or reuse-first. Each step retains the incremental index for the next child.
+The comparator checks diagnostic text, syntax items, references, scope targets and every ELF byte before advancing.
+
+| Pack | Change from preceding pack | BLAKE3 |
+|---|---|---|
+| driver.fms | Original compiler | `a33240a6dac3b370cd7f67f900f2b4d95eefdea6c4170d8a05925f5bf526dd94` |
+| left.fms | Rename publish_graph to publish_syntax_graph | `5196f7a959c665f75c9c03494f4ad20c5a459d097de1b5fff29e3d95549159d8` |
+| merged.fms | Rename MAX_UNITS to MAX_PROJECT_UNITS | `8cf9b283bab75a6d13d525f163864bbe4c27b2e68790c2f873f4095f1235d0b0` |
+| right.fms | Undo only the procedure rename | `4a2155970cd5564cccaeca7fdfecad5380e463446f0dc9fc6ca499e481c30507` |
+
+Use the same sequence runner for e16469f9 and the new checker. Alternate revision order and child order for eight rounds on core 6.
+Each revision has 24 paired checks. Subtract the clean time within each pair. Average the two central values for each median.
+
+| Measure | e16469f9 | With warnings and field comparisons |
+|---|---:|---:|
+| Whole bodies in child order | 15, 15, 15 | 34, 33, 34 |
+| Field comparisons in child order | 0, 0, 0 | 19, 18, 19 |
+| Median clean check | 162.77 ms | 163.55 ms |
+| Median incremental check | 163.48 ms | 164.14 ms |
+| Median paired check overhead | 0.652 ms | 0.594 ms |
+| Median paired check and index overhead | 0.743 ms | 0.509 ms |
+| Incremental checks slower than clean | 20/24 | 18/24 |
+| Extra child arena bytes | 33,360–33,367 | 35,736–35,743 |
+| Median user instructions per sequence | 75,236,798,219 | 75,244,840,707 |
+| Median peak RSS per sequence | 1,406,952 KiB | 1,407,116 KiB |
+
+All 48 comparisons matched 90,200 references. The three executable sizes were 11,614,608, 11,614,608 and 11,614,600 bytes.
+Each child also reused one prefix. The second child invalidated one comparison. The third child reused the newly captured answer.
+Measure instructions and RSS in three separate clean-first runs with perf stat and GNU time over the full four-pack sequence.
+The runner keeps the graphs and both output images for each step in its arena. Its RSS differs from a single merge.
+The new queries cost 2,376 extra bytes per child. Coverage increased without a demonstrated speedup.
 
 ### Replay measurements on the compiler
 

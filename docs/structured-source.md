@@ -456,6 +456,10 @@ The compiler checks each selected procedure's signature. It can skip a block aft
 For a single-return body, the compiler can reuse a closed primitive expression, a parameter of the result type or a direct context field.
 In larger bodies, the compiler checks each return again unless it can reuse the enclosing block.
 The compiler resolves the parameter or context field in the current program. It records context use again for callers.
+It can also reuse a comparison such as `return left.id < right.id` for two parameters of the same struct type.
+Both operands must select the same direct integer field. The compiler looks up the field again after each edit.
+If the field moves, both operands use its new position. If the field disappears, the ordinary checker reports the error.
+
 For example, the compiler can reuse this sequence if both calls still resolve to the same declarations with compatible signatures:
 
 ```fm
@@ -465,7 +469,8 @@ return result
 ```
 
 The compiler recreates both local variables and records both calls for context analysis.
-It can also reuse both arms of a runtime condition and the statements that follow:
+With warnings enabled, the compiler tracks reads of the restored variables and checks conditions and assignments again.
+With warnings disabled, it can also reuse both arms of a runtime condition and the statements that follow:
 
 ```fm
 result := seed

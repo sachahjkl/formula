@@ -26,7 +26,7 @@ Each step adds one capability to a compiler that works, and has the measures tha
 
 ## Later
 
-- **Expand complete body reuse.** Measure which unsupported statements stop the most checks. Compare capture and replay costs across several successive edits. See [prefix measurements](src/md/data/source_store.md#prefix-length-and-validation-cost).
+- **Reuse branch flow analysis.** Rebuild pending writes and reachability for each arm before reusing conditions in modules with warnings. Compare diagnostics across [successive edits](src/md/data/source_store.md#warning-analysis-and-successive-edits).
 
 - **0.28: publish the reference and test onboarding.** Check all examples and search results against the shipped compiler. Have a new user create, build, debug and distribute an application with pinned dependencies from a clean checkout.
 - **0.29: qualify the ecosystem.** Record the exact compiler, dependencies, platforms and results for Formula, Modus, Trame and all Froment applications. Include Wren memory checks, Plume editing, Classeur asynchronous file operations and Ivoire audio.
