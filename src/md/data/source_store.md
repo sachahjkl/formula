@@ -1278,6 +1278,54 @@ Both versions retained the same coverage: 40/39/40 whole compiler bodies and 18/
 Instruction counts cover the complete sequence, including clean checks and emission. They cannot isolate the cost of a single walk.
 The paired overhead fell on the compiler and rose on the fixture. Neither workload shows a lower total incremental check time.
 
+### Fixed costs of semantic tracking
+
+Filter unsupported result lists at procedure dispatch. Both body paths require at most one unnamed result.
+Use the current procedure type before consulting the previous index. Never cache a refusal based on the resolved type.
+Keep zero-result procedures eligible for block replay. A single return expression still requires one result.
+
+On 6fea7165, profile the five unchanged packs from the loop census. Use nix develop, the matching library and
+the release MEASURE_SEMANTICS comparator with --cache never. Pin Linux amd64 to core 6 with one checker thread.
+Use perf record -e instructions:u -c 100003 to locate semantic_body. The profile includes decoding and ELF generation.
+For separate costs use temporary intrinsics.read_cycle_counter probes. Remove them for whole-check timing.
+
+Start body timing after the common quality, closure and scope guards in check_single_proc_body.
+Stop before ordinary check_stmt. Count a skipped syntax scan separately from a miss returning false.
+A consumed body includes work done by semantic_body and is not pure overhead.
+Measure setup in track_semantic_queries and finishing in finish_semantic_queries, including sorting.
+Subtract time inside evaluate_condition from semantic_condition per run. Do not charge full evaluation to cache lookup.
+Measure append_syntax_rejection inside skips. Its cost overlaps the skip interval.
+Adjacent counter reads cost 158,454 units in aggregate across the compiler body probes. Keep raw intervals separate.
+
+Use all six permutations of baseline, early result filtering and a trial writing directly to reserved rejection slots.
+Alternate full and tracked order. Each column gives a median in thousands of counter units per child.
+The first six cost columns use the baseline. The last column includes the new filter.
+
+| Root | Setup | Conditions excluding evaluation | Skips | Consumed bodies | Finish | Misses | Misses after |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| src/driver | 91 | 273 | 706 | 127 | 10 | 823 | 466 |
+| tools/formulatool/src | 36 | 120 | 215 | 53 | 3 | 285 | 164 |
+| tools/module_run/main.fm | 22 | 20 | 39 | 23 | 3 | 63 | 35 |
+| examples/term_demo | 19 | 17 | 39 | 13 | 3 | 58 | 35 |
+| examples/inspector | 20 | 25 | 79 | 12 | 3 | 104 | 70 |
+
+The unsupported result lists account for 1,330, 498, 101, 84 and 116 of 4,451 total misses.
+The filter reduced miss time in all 30 pairs. The compiler still skipped 3,675 scans and reused 31 answers.
+Direct writes reduced the compiler append interval from 287 to 237 thousand units after filtering.
+They beat the original whole check with tracking only 14 times in 30 pairs. Keep collections.array_append.
+
+Separate binaries won 22 of 30 tracked comparisons after filtering. Check for binary layout effects:
+run the full check, the old filter and the new filter in one executable against the same parent.
+Repeat each permutation twice per root. Timing includes query setup and check_program, before syntax_index.
+The early filter beat the old one in 28 of 60 checks and the full check in 18 of 60.
+On the final uninstrumented binary, replay beat the full check in 6 of 30 pairs.
+Keep the single result policy and the cheaper misses. These measurements establish no overall speedup.
+
+Compare diagnostics, bindings, scope targets and ELF bytes in every run.
+Repeat both orders on driver, left, merged and right, then on the six field revisions.
+In tests/structured_semantics.fm, admitting named_result raised the scalar replay count from four to five.
+Excluding no_result reduced the branch count from fifteen to fourteen. Both mutations failed in debug and release.
+
 ### Remembering syntax rejections
 
 The counting pass can stop at an unsupported statement or after looking up a callee.
