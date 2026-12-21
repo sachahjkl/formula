@@ -627,7 +627,10 @@ On a scalar edit, expand a renamed declaration through the checked reference ind
 Invalidate each physical file that receives a changed token, including uses in other modules.
 Copy the table on the first write so a failed edit or a second branch cannot invalidate the base.
 Rebuild the program tables and file key groups. A splice can affect imports, locations and identities outside the edited span.
-Discard the table for any splice. Keep a clean encoder as the byte comparison oracle.
+After a splice, retain only ranges whose physical syntax storage and import interval are unchanged.
+Check the final graph after import planning and identity transfers. Moving a subtree changes both physical files.
+Copying a subtree leaves the donor intact. An import insertion can shift the first import of a later file without changing its text.
+Keep a clean encoder as the byte comparison oracle. Compare a fresh decode of its output with the edited graph.
 
 For branch replay, verify the revision, snapshot and pack first. Reuse a decoded file only at the same ordinal,
 with identical program tables and exactly matching record keys and payloads throughout its range.
@@ -641,6 +644,56 @@ An operation table change prevents sharing across relocation maps, even when the
 Always check the combined program again. A reference index alone cannot
 prove that a negative lookup, compile-time observation or overload selection stayed unchanged.
 
+### Selective invalidation after splices
+
+Start from b6d89e72. The old apply_syntax_splices discarded all 569, 236, 111, 101 and 114 ranges respectively.
+The new path clones the retained range table only after the transaction succeeds. Preserve any holes left by earlier scalar edits.
+Compare the final file at each ordinal with its parent. All syntax edits replace node or token storage.
+This includes removing the donor of a cross-file move. The relocation table itself is program metadata.
+The storage comparison is valid only within this copy-on-write transaction. Never use addresses as persistent keys.
+
+The file record also stores first_import and import_count. Compare both, even for empty ranges.
+Two synthetic files in each measured graph start with an empty range at zero. Rebuilding the import table assigns the current cursor.
+Keeping their original zero would save two more records but changes the pack digest. Reject that optimization:
+graph_branch reconstructs historic edits and compares all bytes before merging. A trial changed the compiler edit digest
+from eb51000568901fc97e2c43cc845f1e8563ad365356e5b3b0214a37807500634f to 818cb2a66296cd31bb007b6d3d75523b09192a7bdec9b453bbadd8fc26246fe8.
+
+In tests/structured_incremental.fm compare the retained count against unchanged file keys in a complete rebuild.
+Exercise expression replacement, statement copy, deletion, same-file and cross-file moves, import addition and removal,
+an edited donor and conflicting anchors. Repeat each statement edit from a separate decode without retained ranges.
+Removing the first_import comparison retained four ranges instead of two in one case and changed the encoded bytes.
+Always verify that the parent still encodes to its original pack.
+
+Build the comparator and pass each frozen path and trusted digest from the loop census:
+
+```sh
+./build/formula build tests/structured_semantics.fm --release -D MEASURE_SEMANTICS=true --cache never -o build/measure-splice
+taskset -c 6 build/measure-splice "$pack" "$pin" splice-expression clean-first
+taskset -c 6 build/measure-splice "$pack" "$pin" splice-statement reuse-first
+```
+
+In expression mode, replace the first eligible 1 with a copy of 1 from another file. This exercises identity changes.
+In statement mode, replace the first eligible return false with a later return true from another file.
+Use six rounds. Alternate the modes and the encoding order. Time only encode_frozen_syntax on the same edited graph.
+Compare both packs byte for byte. Decode the full pack independently. Check diagnostics, bindings, scope targets and ELF bytes.
+Compare parent and child scopes with the edit ranges. Compare both child indexes without applying the splice a second time.
+The statement experiment compiles the modified programs but does not execute them.
+
+| Root | Retained | Expression full / reuse (ms) | Statement full / reuse (ms) |
+|---|---:|---:|---:|
+| src/driver | 566/569 | 422.38 / 74.51 | 423.26 / 75.13 |
+| tools/formulatool/src | 233/236 | 158.92 / 29.60 | 158.48 / 28.40 |
+| tools/module_run/main.fm | 108/111 | 58.93 / 11.70 | 58.95 / 11.67 |
+| examples/term_demo | 98/101 | 50.26 / 11.94 | 49.62 / 10.43 |
+| examples/inspector | 111/114 | 60.27 / 14.60 | 60.23 / 14.58 |
+
+All 60 pairs matched. Reuse won every encoding comparison. Values are medians, including the final pack assembly.
+Each operation retained 1,116 of 1,131 ranges across the roots. Other edits can shift more import ranges.
+For the compiler statement edit, use --splice 34359741358=replace:38654706643 and the base snapshot from source show.
+Pin source edit to core 6. Alternate the installed 45adb878 release and the new release for six pairs.
+The compiler sources were unchanged between 45adb878 and b6d89e72. Compare each new output with the original using cmp.
+All twelve files matched the original digest. Median wall time including cmp fell from 2.1225 s to 1.7695 s.
+
 ### Semantic queries during a transaction
 
 Retain successful, diagnostic-free checks for single-return bodies and static boolean conditions.
@@ -649,7 +702,7 @@ than looking it up, retaining the answer and sorting it again. A block trace can
 Scope the answers to one checker binary, target, OS floor and release mode. Use the verified physical file record
 at the same ordinal, the original node slot, the question and its expected primitive type. No symbol number or
 user type from a previous program can enter a new program. Restore checked primitive node types on a hit.
-An independent decode of the same file can reuse the result. A changed file or a splice cannot.
+An independent decode of the same file can reuse the result. A splice excludes each file whose record range it invalidates.
 
 The absence of a declaration is an input. For `#defined`, repeat the definition and file-visible symbol lookup
 at the point of use, including a previous miss. A declaration in a sibling file can change that answer.

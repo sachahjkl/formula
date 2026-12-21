@@ -451,7 +451,9 @@ The `snapshot` field uses a separate digest domain. Use `blake3` for `--syntax-d
 
 During a rename, the compiler rebuilds the file that declares the name and each file where a bound use changes.
 It reuses verified records for unchanged files during the same command. An integer edit affects its own file.
-A statement splice rebuilds all file records because imports and identities can move across files.
+A splice rebuilds the destination file. A move between files also rebuilds the donor file.
+If an import changes the position or number of imports for another file, the compiler rebuilds that file too.
+The compiler still rebuilds the program tables and checks the edited graph before publishing it.
 The compiler checks each selected procedure's signature. It can skip a block after validating its dependencies.
 For a single-return body, the compiler can reuse a closed primitive expression or a direct context field.
 For `return value`, it checks a primitive parameter again. It can reuse a slice or pointer parameter with a primitive element type
