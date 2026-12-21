@@ -872,6 +872,48 @@ before and 295.462 to 295.464 billion after. Cycles ranged from 167.19 to 168.26
 These timings do not establish a single-thread speedup. The counters cover the whole runner,
 including fresh builds, cache setup, index construction and output comparisons.
 
+### Repeated inference and nested compile-time loops
+
+Compare 61da5f08 with the candidate on the same rename. A body can reuse the most recent eligible
+generic inference in the current check. Each indexed run reused 2,235 calls at one thread and
+2,231 at 16 threads. The checker still binds the arguments and applies the effects at each call.
+At 16 threads, prepared iterations consumed per build increased from 656 to 1,374.
+At one thread the coordinator still builds all iterations. The number of serial checks after
+the worker waves remained 1,276 at 16 threads.
+
+Each indexed candidate run reused 1,326 signature plans and 69 complete bodies.
+Run the candidate, baseline, baseline and candidate in that order. Each run has six pairs per thread count.
+Use the median of twelve indexed builds per version and thread count.
+
+| Indexed Perf, median ms | 1 thread before / after | 16 threads before / after |
+| --- | ---: | ---: |
+| Rebuild the editor index separately | 261.65 / 260.64 | 261.41 / 259.17 |
+| Body pass | 119.88 / 124.54 | 77.52 / 77.01 |
+| All checks | 228.27 / 239.16 | 125.92 / 126.29 |
+| Load, check and generate | 1460.69 / 1519.12 | 312.58 / 314.20 |
+| Complete report | 1714.03 / 1783.13 | 587.30 / 588.59 |
+
+The CLI has no previous index. Six balanced rounds gave these median wall times:
+
+| CLI, median ms | 1 thread before / after | 16 threads before / after |
+| --- | ---: | ---: |
+| Text | 1532 / 1440.5 | 299.5 / 298.5 |
+| FMDB | 1621 / 1528.5 | 312 / 314 |
+
+All 96 measured Perf builds and 48 CLI builds matched their respective executable references.
+All 26 JSON diagnostics matched at both thread counts across the two versions.
+
+Repeat in the reverse version order with user-mode hardware counters for the whole runner.
+At 16 threads, both versions took 126.19 ms for the median indexed check. The single-thread
+difference reversed, from 239.90 to 228.09 ms in this run. Neither comparison establishes
+a reduction in overall latency. The counters include setup, index builds, fresh and indexed
+compilation, comparisons and output. Each row gives the mean of two runs per version.
+
+| Threads | Billion instructions before / after | Billion cycles before / after |
+| --- | ---: | ---: |
+| 1 | 295.464 / 295.245 | 167.185 / 167.712 |
+| 16 | 298.640 / 298.413 | 235.306 / 235.079 |
+
 ### Moving a procedure between compiler modules
 
 Freeze `src/driver` on Linux amd64 with `--release --portable --database`. Use a separate copy for each trial.

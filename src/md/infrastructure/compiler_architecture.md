@@ -666,6 +666,13 @@ serial walk can evaluate constants between visits.
     Build the copies from current syntax. Validate the loop identity and actual count before consuming them.
     Recompute all field bindings, notes and conditions. Only the coordinator assigns the generated file number.
     A changed count or missing copy uses the ordinary unrolling path.
+    Nested loops use the enclosing iteration and the loop node in its private copy to identify the request.
+    A mismatch discards that subtree. Never carry member descriptors or generated file numbers between checks.
+  - Consecutive generic calls in one body can reuse a successful inference from that check.
+    Require the same template and exact argument types in positional order. Exclude value parameters, defaults,
+    array borrowing, variadics, probes, nested scopes and modify clauses. Recheck each argument against the
+    concrete signature, including literal range checks. Keep diagnostics and call effects at the current call site.
+    The memo belongs to the current checker. A previous edit cannot supply a symbol or type number.
 - **Join in symbol order** (`check_bodies_list`). Commit each body's pending types and conversions to `any` at its original position.
   - Only a specialization miss can request a retry. Workers cannot publish an expansion. Leave those bodies for the serial join.
   - Remember the first empty slot of the append-only instance table. If the slot remains empty, the key is still absent.
