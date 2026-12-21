@@ -47,6 +47,12 @@ The standalone declaration codec keeps role 4 and its occurrence table because a
 
 On a full read, reconstruct the file from its declarations and gaps. Match each group of syntax roots to its spelling and public root IDs.
 Check that the syntax tokens stay ordered, fit inside their declaration and align with UTF-8 boundaries.
+The file unit fixes the order and count of declaration records. Consume that contiguous range in source order.
+Check each root against the current syntax chain and retain only spelling views in file scratch.
+A view borrows the raw object or its verified decompression buffer. The buffer must outlive the view.
+Allocate the final text only after the sum of verified gaps and spellings matches the syntax length.
+Copy each spelling once into that text. Check the token range while advancing the same token cursor.
+The reader needs neither an owned spelling per declaration nor a second table of expected groups.
 Check that the first and last token match the spelling edges. Reject a live token ID that aliases a relocated occurrence.
 When a caller needs standalone occurrences, derive their relative offsets and public IDs from the checked syntax. Do not lex the reconstructed text.
 Selective file inspection still reads file metadata and role 16 alone. It does not read the unit or declarations.

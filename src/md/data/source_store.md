@@ -390,6 +390,9 @@ For a foreign block only the first operand names a node. The second names a libr
 In the Windows bindings this token can exceed the node count. A sparse node map must leave it untouched.
 Preserve encounter order independently of sparse IDs. Rebuild dense indexes on replay. Keep the sentinel at position zero.
 With implicit IDs use encounter numbers. Preserve explicit identity maps even when they happen to be dense.
+In the dense reader, derive pending links from the validated shape. Every encoded delta must resolve to a nonzero value.
+Cache the key and pending links for single-byte shape numbers. Longer numbers use the same rules on demand.
+Keep checking each link target and each component for cycles, even when many nodes share a shape.
 Pin the flag meanings to the Formula syntax flags at 47defd28. Changing flag meanings requires explicit translation.
 Use named category translations in both directions. Assign the initial node vocabulary 0x100..0x16b and tokens 0x200..0x268.
 The permanent named tables live in `library/lang/source/categories.fm`. Never derive the wire code from a native enum ordinal.
@@ -709,10 +712,9 @@ and resolved integer constants. Include the current declaration flags, calling c
 result types, local slots, operand edges, token spellings, checked types and constant bindings and values.
 For direct scalar fields through ordinary structure pointers, include the receiver slot, record size and alignment,
 member name, offset and scalar type. Reject indirect fields, bit fields and special layouts.
-For a direct call, check the current non-inline target, signature and explicit argument count.
-Accept a single call site so its source binding maps to exactly one relative patch without inferring evaluation order.
-The first lowering must confirm the same target and patch order. On a hit, bind the patch to the current symbol.
-The callee body can change independently because the caller never incorporates it.
+For [direct calls](../features/checked_calls.md), verify the ordered sequence of current non-inline targets, signatures and explicit arguments.
+The first lowering must confirm the same targets and patch order. On a hit, bind each patch to the corresponding current symbol.
+Callee bodies can change independently because the caller never incorporates them.
 Only a successful lowering that passes the leaf or direct call checks can populate a checked key.
 The two block-count classes use separate keys so a hit can report its original class without rebuilding IR.
 Reject unrecognized syntax, bindings and types. For other eligible leaves, key the complete lowered graph,

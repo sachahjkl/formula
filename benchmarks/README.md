@@ -540,6 +540,81 @@ All 24 workspace images and 24 CLI images matched the respective references from
 In `tests/build_report_database.fm`, `reuse_field_and_call` swaps two equal-sized fields and changes a non-inline callee.
 Removing `@(force_no_inline)` then invalidates both the caller and callee while the callee body stays the same.
 
+### Dense syntax shapes and semantic accessors
+
+Compare release compilers built from e2835607 and this change on Linux amd64.
+A single-thread cycle profile of the fixed FMDB build attributed 3.95% to BLAKE3 compression and 3.26% to syntax table decoding.
+A separate `formula check src/driver --release` profile attributed 5.80% to expression checking and 4.57% to `semantic_node`.
+The reader now prepares outgoing links once per short shape. The checker expands node and token-kind accessors at their call sites.
+
+Use six rounds per thread count, with three rounds in each relative order for each pair of variants.
+Pin one thread to CPU 6 and 16 threads to CPUs 0–15. Use `--release --cache never` and compare each executable after timing.
+The first series uses the previous 615-file export and its pinned database.
+The second freezes the candidate's 615 files and builds the same sources with both compilers from the repository root.
+Each pair of medians below gives baseline / candidate. Wins count strictly faster candidate totals.
+
+| Corpus | Threads | Input | Load ms | Check ms | Total ms | Wins |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| Fixed | 1 | Text | 81.5 / 81 | 145.5 / 144 | 1454 / 1485 | 2/6 |
+| Fixed | 1 | FMDB | 191.5 / 175 | 155 / 143 | 1642.5 / 1524.5 | 5/6 |
+| Fixed | 16 | Text | 18 / 18 | 105 / 107.5 | 297.5 / 300.5 | 0/6 |
+| Fixed | 16 | FMDB | 31 / 30 | 108 / 107 | 317 / 315 | 5/6 |
+| Repository | 1 | Text | 86 / 83.5 | 209.5 / 187.5 | 1611.5 / 1500.5 | 6/6 |
+| Repository | 1 | FMDB | 187 / 175 | 201 / 188 | 1661.5 / 1590.5 | 5/6 |
+| Repository | 16 | Text | 19 / 19 | 120 / 119.5 | 315 / 315 | 2/6 |
+| Repository | 16 | FMDB | 32 / 31 | 120.5 / 119 | 331.5 / 330.5 | 3/6 |
+
+Single-thread totals varied by more than 100 ms within some variants. The median differences include that variation.
+In three separate counter pairs, the fixed FMDB build used 14.127 / 13.994 billion user instructions and 7.484 / 7.445 billion user cycles.
+Repository `formula check` used 2.613 / 2.527 billion user instructions, including loading.
+With `--no-analyzers` it used 2.128 / 2.128 billion. The fixed export check used 2.124 / 2.124 billion with default settings.
+Across both thread counts, both compilers emitted identical diagnostics for 26 warnings in four fixtures.
+
+Repeat the previous Perf rename separately. Full / reuse totals were 1596.61 / 1593.28 ms at one thread and 371.63 / 371.98 ms at 16 threads.
+With reuse, checking took 264.72 and 182.77 ms respectively. All 12 cached runs skipped lowering for 72 of 403 restored procedures.
+All 96 CLI images and 24 Perf images matched their respective references.
+
+### Integrated reader, analysis plans and call batches
+
+The preceding series measured the intermediate reader and expanded accessors.
+This series compares e2835607 with the integrated change, using the same six rounds and CPU sets.
+The reader borrows declaration spellings and validates their roots in file order.
+Analysis workers share a rule plan and fill contiguous batches. Perf tracks repeated and nested calls in evaluation order.
+The fixed input has 8,858 reachable procedures. The new repository snapshot has 8,877.
+Both have 615 files. The repository snapshot pin is `4ab7d9f6f90393dfd85bd9dba50de1b9c349c0842496fe517becb26c63bb067f`.
+
+| Corpus | Threads | Input | Load ms | Check ms | Total ms | Wins |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| Fixed | 1 | Text | 83 / 81.5 | 150 / 143.5 | 1481 / 1484 | 2/6 |
+| Fixed | 1 | FMDB | 192 / 169.5 | 155 / 152.5 | 1641.5 / 1570.5 | 5/6 |
+| Fixed | 16 | Text | 18.5 / 19 | 107 / 107.5 | 300 / 301 | 2/6 |
+| Fixed | 16 | FMDB | 31.5 / 28 | 107 / 108 | 315 / 313.5 | 6/6 |
+| Repository | 1 | Text | 81.5 / 86 | 192 / 199 | 1503.5 / 1602.5 | 4/6 |
+| Repository | 1 | FMDB | 188.5 / 164 | 201 / 185 | 1663.5 / 1586.5 | 6/6 |
+| Repository | 16 | Text | 19 / 19 | 121 / 119.5 | 316 / 315 | 5/6 |
+| Repository | 16 | FMDB | 31 / 29 | 120 / 119 | 331 / 328 | 6/6 |
+
+FMDB loaded faster than the baseline in all 24 pairs. Single-thread totals varied by over 100 ms.
+The repository text median moved in the opposite direction from the majority of its pairs.
+The fixed FMDB build still took longer than text at both thread counts.
+
+Three separate one-thread counter pairs gave these medians, in billions:
+
+| Work | User instructions | User cycles |
+| --- | ---: | ---: |
+| Fixed FMDB build | 14.127 / 13.896 | 7.483 / 7.393 |
+| Repository FMDB build | 14.841 / 14.482 | 7.833 / 7.703 |
+| Repository text check, default rules | 2.614 / 2.486 | 1.261 / 1.219 |
+| Repository text check, analyzers disabled | 2.129 / 2.129 | 1.013 / 1.016 |
+
+All 26 JSON diagnostic events matched across compilers and thread counts.
+The Perf runner now warms a new cache on the original graph before each pair, outside the timer.
+Earlier series retained the edited cache after the first pair. The current semantic index still describes the edited graph.
+Full / reuse medians were 1588.12 / 1586.45 ms at one thread and 372.54 / 372.62 ms at 16 threads.
+With reuse, checking took 258.71 and 182.20 ms. All runs with reuse skipped lowering for 72 of 403 restored bodies.
+The multiple-call regression restores six bodies, then five after swapping targets and two after allowing inlining.
+All 96 CLI and 24 Perf executables matched their respective references.
+
 ### Moving a procedure between compiler modules
 
 Freeze `src/driver` on Linux amd64 with `--release --portable --database`. Use a separate copy for each trial.

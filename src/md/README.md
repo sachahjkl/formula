@@ -57,6 +57,9 @@ The primary compiler in `src/` is written in pure Formula, targets x86-64 (Linux
 - [features/simplify.md](features/simplify.md): checked, opt-in rewrites of current source idioms
 - [features/structured_source.md](features/structured_source.md): proposed structured input, content-addressed definitions, divergent history, virtual views and checked edits for people and agents.
 - [features/source_architecture.md](features/source_architecture.md): target module boundaries, extraction order, worked transactions and qualification gates.
+- [features/analysis_batches.md](features/analysis_batches.md): shared rule plans and ordered per-file node batches.
+- [features/checked_calls.md](features/checked_calls.md): call evaluation order and machine code reuse before lowering.
+- [features/syntax_decode.md](features/syntax_decode.md): shape predictors, field order and validation during dense decoding.
 - [data/source_database.md](data/source_database.md): one project file, immutable records, generation catalogs and live code queries.
 - [data/source_store.md](data/source_store.md): canonical syntax, object encoding, packs, branch publication, recovery and portable snapshots.
 - [data/loop_refusals.md](data/loop_refusals.md): operation counts for complete nested loop bodies in five structured source packs.

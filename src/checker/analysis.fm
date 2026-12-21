@@ -98,6 +98,7 @@ analysis_group :: proc(id: string) -> string {
 }
 
 Analysis_Policy :: struct {
+	plan:      ^Analysis_Plan,
 	all:       Analysis_Severity,
 	style:     Analysis_Severity,
 	options:   []Warning_Option,
@@ -247,7 +248,6 @@ Rule_Selection :: struct {
 	rule_index: int,
 	owner:      int,
 	severity:   Analysis_Severity,
-	nodes:      collections.Array(u32),
 }
 
 @(private)
@@ -285,63 +285,136 @@ Deferred_Analysis :: struct {
 	finding_index: int,
 }
 
-// A false result means the file supplied no evidence that the enabled callbacks ran.
-analyze_rules :: proc(found: ^Found_Diagnostics, file_index: File_Id, policy: ^Analysis_Policy, scratch: Allocator, deferred: ^Deferred_Analysis = nil) -> bool {
-	program := found.program
-	file    := program.files[file_index]
-	ast     := &file.ast
-	if len(file.node_types) < int(ast.node_count) ||
-	len(file.node_symbols) < int(ast.node_count) do return false
+@(private)
+Analysis_Plan :: struct {
+	policy:     ^Analysis_Policy,
+	next:       ^Analysis_Plan,
+	selections: []Rule_Selection,
+	triggers:   Trigger_Index,
+	retained:   int,
+}
 
-	selections := collections.Array(Rule_Selection) {allocator = scratch}
-	triggers   := Trigger_Index {subscriptions = {allocator = scratch}}
+// The pack and command-line options are constant throughout prepare_analysis.
+@(private)
+prepare_analysis_plan :: proc(policy: ^Analysis_Policy, plans: ^^Analysis_Plan, allocator: Allocator) -> bool {
+	if len(policy.rules) == 0 do return true
+
+	for plan := plans^; plan != nil; plan = plan.next {
+		key := plan.policy
+		if key.all == policy.all && key.style == policy.style && slice.equal(key.severity, policy.severity) {
+			policy.plan = plan
+			return true
+		}
+	}
+
+	plan, failure := memory.new(Analysis_Plan, allocator)
+	if failure != .None do return false
+	plan.policy   = policy
+	plan.retained = -1
+	triggers     := &plan.triggers
+	triggers.subscriptions.allocator = allocator
+	selections, selection_error     := memory.make_slice_non_zeroed(Rule_Selection, len(policy.rules), allocator)
+	if selection_error != .None do return false
+	count := 0
 
 	for _, index in policy.rules {
+		rule := &policy.rules[index]
+		if rule.check == nil do continue
 		severity := analysis_severity(policy, ANALYSIS_RULE_COUNT + index)
-		rule     := &policy.rules[index]
-		if severity == .None || rule.check == nil do continue
-		if selections.count == 0 && analysis_generated(ast.source, ast.tokens) do return false
-
-		selection := selections.count
-		owner     := selection
+		if severity == .None do continue
+		owner := count
 		if len(rule.trigger.kinds) != 0 && int(rule.trigger.kinds[0]) < len(triggers.heads) {
 			for current := triggers.heads[int(rule.trigger.kinds[0])]; current != 0; current = triggers.subscriptions.data[current - 1].next {
 				prior := triggers.subscriptions.data[current - 1].owner
-				if slice.equal(policy.rules[selections.data[prior].rule_index].trigger.kinds, rule.trigger.kinds) {
+				if slice.equal(policy.rules[selections[prior].rule_index].trigger.kinds, rule.trigger.kinds) {
 					owner = prior
 					break
 				}
 			}
 		}
-		if collections.array_append(&selections, Rule_Selection { rule_index = index, .severity, .owner,
-				nodes = {allocator = scratch}}) != .None do return false
-		if owner == selection && !trigger_subscribe(&triggers, rule.trigger, selection) do return false
-		// Workers clear scratch before the main thread can run A2007.
-		if deferred != nil && rule.id == QUALITY_UNUSED_PRIVATE_ID {
-			selections.data[owner].nodes.allocator = found.items.allocator
+		selections[count] = {rule_index = index, .severity, .owner}
+		if owner == count && !trigger_subscribe(triggers, rule.trigger, owner) do return false
+		if rule.id == QUALITY_UNUSED_PRIVATE_ID do plan.retained = owner
+		count += 1
+	}
+
+	plan.selections = selections[:count]
+	plan.next       = plans^
+	plans^      = plan
+	policy.plan = plan
+	return true
+}
+
+@(private = "file")
+Node_Batch :: struct {
+	nodes: []u32,
+	count: int,
+}
+
+// A false result means the file supplied no evidence that the enabled callbacks ran.
+analyze_rules :: proc(found: ^Found_Diagnostics, file_index: File_Id, policy: ^Analysis_Policy, scratch: Allocator, deferred: ^Deferred_Analysis = nil) -> bool {
+	plan := policy.plan
+	if plan == nil || len(plan.selections) == 0 do return false
+	file := found.program.files[file_index]
+	ast  := &file.ast
+	if len(file.node_types) < int(ast.node_count) ||
+	len(file.node_symbols) < int(ast.node_count) || analysis_generated(ast.source, ast.tokens) do return false
+
+	batches, failure := memory.make_slice(Node_Batch, len(plan.selections), scratch)
+	if failure != .None do return false
+	triggers := &plan.triggers
+	counts: [ANALYSIS_KIND_COUNT]int
+
+	for node in u32(1)..<ast.node_count do counts[int(ast.nodes[node].kind)] += 1
+
+	for count, kind in counts {
+		if count == 0 do continue
+
+		for current := triggers.heads[kind]; current != 0; current = triggers.subscriptions.data[current - 1].next {
+			batches[triggers.subscriptions.data[current - 1].owner].count += count
 		}
 	}
 
-	if selections.count == 0 do return false
+	// Only the shared trigger of A2007 survives the worker's scratch reset.
+	if deferred != nil && plan.retained >= 0 {
+		batch := &batches[plan.retained]
+		batch.nodes, failure = memory.make_slice_non_zeroed(u32, batch.count, found.items.allocator)
+		if failure != .None do return false
+		batch.count = 0
+	}
 
-	// Visit syntax once so each rule gets only its kinds, in the original node order.
+	total := 0
+
+	for batch in batches do total += batch.count
+
+	storage, storage_error := memory.make_slice_non_zeroed(u32, total, scratch)
+	if storage_error != .None do return false
+
+	for index in 0..<len(batches) {
+		batch := &batches[index]
+		if batch.count == 0 do continue
+		batch.nodes = storage[:batch.count]
+		storage     = storage[batch.count:]
+		batch.count = 0
+	}
+
 	for node in u32(1)..<ast.node_count {
 		for current := triggers.heads[int(ast.nodes[node].kind)]; current != 0; current = triggers.subscriptions.data[current - 1].next {
-			selection := triggers.subscriptions.data[current - 1].owner
-			if collections.array_append(&selections.data[selection].nodes, node) != .None do return false
+			batch := &batches[triggers.subscriptions.data[current - 1].owner]
+			batch.nodes[batch.count] = node
+			batch.count += 1
 		}
 	}
 
-	for selection in selections.data[:selections.count] {
-		rule        := &policy.rules[selection.rule_index]
-		nodes       := &selections.data[selection.owner].nodes
-		batch_nodes := nodes.data[:nodes.count]
+	for selection in plan.selections {
+		rule  := &policy.rules[selection.rule_index]
+		nodes := batches[selection.owner].nodes
 		if deferred != nil && rule.id == QUALITY_UNUSED_PRIVATE_ID {
-			deferred^ = {nodes = batch_nodes, rule_index = selection.rule_index, severity = selection.severity,
+			deferred^ = {.nodes, rule_index = selection.rule_index, severity = selection.severity,
 				finding_index = found.items.count}
 			continue
 		}
-		analyze_rule(found, file_index, policy, selection.rule_index, selection.severity, batch_nodes, scratch)
+		analyze_rule(found, file_index, policy, selection.rule_index, selection.severity, nodes, scratch)
 	}
 
 	return true
