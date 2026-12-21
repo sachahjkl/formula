@@ -677,7 +677,13 @@ Require primitive integers throughout. Exclude shifts, short-circuit operators, 
 Beyond eight nested binary operators, leave the statement to the ordinary expression walker.
 Never use an old flow journal. Check the suffix with the bindings and flow state built in the child.
 Reject unsupported argument shapes before looking up a direct callee. The counting pass has no binding effects.
-Do not remember a rejected body as permanently ineligible. A declaration in a sibling file can change its eligibility.
+Remember a short or empty prefix only when syntax prevents a longer trace. A failed symbol lookup, an expansion
+or a polymorphic callee can change in a sibling file. Never cache those failures or a failed typed capture.
+Use the previous file's rejection order as a hint. Require the exact block slot and unchanged canonical file before skipping.
+A different visit order can lose a hit. It cannot suppress a new block. On a hit, still run the ordinary checker.
+Each child owns its rejection records. Reading the same parent from two children must not consume the parent's cursor.
+Use two 16-bit slots per record. Reserve zero for the end of a chain. If the block or record number exceeds 65535,
+scan normally. Never truncate a slot. This bounds the live record payload to 256 KiB without limiting source size.
 An empty range excludes ordinary keys only. Tagged return keys still need the search across files.
 For expressions such as `count < LIMIT` and `count - LIMIT`, classify the identifiers from the checked bindings, never from their spelling.
 Require an integer parameter and an evaluated integer constant of the current module. Either operand can name the constant.
@@ -1199,6 +1205,49 @@ Both versions retained the same coverage: 40/39/40 whole compiler bodies and 18/
 
 Instruction counts cover the complete sequence, including clean checks and emission. They cannot isolate the cost of a single walk.
 The paired overhead fell on the compiler and rose on the fixture. Neither workload shows a lower total incremental check time.
+
+### Remembering syntax rejections
+
+The counting pass can stop at an unsupported statement or after looking up a callee.
+Only the latter sets callee_rejected. A successful lookup before a later syntax rejection cannot make that prefix longer.
+The syntax limit applies to the whole condition, even if an earlier arm used a valid call.
+Do not mark a body when filling typed operations or validating a saved answer fails.
+
+Each file links its records in visit order within the child arena. The child reads one parent link at a time.
+If the next block differs, leave the cursor in place and use the normal lookup and capture path.
+When an earlier block disappears from the visit order, later hits in that file can be lost for one revision.
+The new records follow the new order. A matching record skips only the eligibility scan and query lookup.
+It returns control to check_stmt. It never restores a type, diagnostic or binding.
+
+In tests/structured_semantics.fm, the sibling first declares other with #expand. The next revision removes #expand.
+The unchanged choose procedure must become eligible again. The third check must reuse five calls and six writes in the fixture.
+Temporarily caching the failed callee lookup reduced these counts to four and one in debug and release.
+Another edit replaces int(second) + 1 with (second + 0) + 1 in short_prefix.
+The node counts stay equal. The file key changes, and the next stable check must restore one more body.
+Two children of the initial index also check that the first child leaves the parent's traversal state intact.
+
+Compare 281c3fbf and the new checker with the preceding four compiler packs and six fixture packs.
+Use the same release settings, core 6, eight alternating rounds and three separate counter runs.
+Read skipped_scans from each incremental check. The compiler skipped 3,800, 3,735 and 3,800 scans.
+Each fixture child skipped 21. The initial 32-bit links cost 79,184 extra child bytes through indexing on the compiler.
+The 16-bit layout kept the same hits. All 48 compiler and 80 fixture comparisons matched diagnostics, scopes, references and ELF bytes.
+The compiler compared 90,200 bindings per child. The fixture compared 668 and emitted 14,128 bytes per child.
+
+| Median or count | Compiler before | Compiler after | Fixture before | Fixture after |
+|---|---:|---:|---:|---:|
+| Whole bodies in child order | 40, 39, 40 | 40, 39, 40 | 18, 17, 17, 17, 18 | 18, 17, 17, 17, 18 |
+| Clean check | 162.412 ms | 162.330 ms | 1.580 ms | 1.598 ms |
+| Incremental check | 163.487 ms | 163.635 ms | 1.618 ms | 1.610 ms |
+| Paired check overhead | 1.246 ms | 0.773 ms | 0.074 ms | -0.016 ms |
+| Paired check and index overhead | 1.032 ms | 0.965 ms | 0.106 ms | 0.049 ms |
+| Slower than clean | 24/24 | 21/24 | 26/40 | 20/40 |
+| Extra child bytes through indexing | 39,560 | 58,264 | 11,966 | 12,214 |
+| User instructions per sequence | 75,246,735,292 | 75,243,494,287 | 1,410,561,789 | 1,410,527,233 |
+| Peak RSS per sequence | 1,406,668 KiB | 1,407,128 KiB | 44,436 KiB | 45,068 KiB |
+
+Compute each paired difference before taking the median. The difference of the two separate medians can have the opposite sign.
+Both instruction counts fell. The compiler's median incremental time rose slightly. The fixture split evenly between wins and losses.
+These results do not establish an overall speedup.
 
 ### Replay measurements on the compiler
 
