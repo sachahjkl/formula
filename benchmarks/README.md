@@ -34,7 +34,34 @@ The offscreen tests run 41 trials after two warmups per measurement. They use th
   The runner checks the new text and caret after the frame. It never applies the change.
 
 The timed frames do not call the project worker. No timing threshold determines the result.
+
+The working set trial records 12 edits, 12 Undo operations and 12 Redo operations for names and integers.
+It then undoes six edits and makes a different edit. Compare the total for those seven operations as well as the final edit alone.
+An evicted index can delay the final edit. The graph, index and projection columns measure allocations separately.
+
+The history trial checks 1,024 merges and 1,024 fast-forwards in memory. The compaction trial removes superseded draft saves.
+Compare database sizes only for the same source revision, target and build options.
 See [worker measurements](../src/md/features/structured_source.md#worker-measurements) for timing boundaries and reference results.
+
+### Compiler database example
+
+On CPU 6, the 608-file compiler at `9906cac8` produced a 15,852,357-byte database.
+LZ4 saved 8,816,661 bytes across 8,635 of 19,538 objects. The two saves added 700 and 565 bytes.
+Commit added 19,260 bytes. Compaction removed exactly the 1,265 bytes from the two saves.
+
+| Operation | Median |
+| --- | ---: |
+| Draw History with 256 revisions | 371 µs |
+| Draw History with 8,192 revisions | 371 µs |
+| Type one digit and draw the result | 528 µs |
+| Verify 1,024 merges and 1,024 fast-forwards | 14.8 ms |
+| Rename in place | 464 ms |
+| Publish the rename | 47 ms |
+
+Drawing excludes layout. Median layout took 5 µs for 256 revisions and 122 µs for 8,192 revisions.
+In the separate working set trial, six Undo operations took 839 ms after 12 renames.
+The next divergent rename took 791 ms, including reconstruction of the evicted semantic index.
+These last two values describe one sequence, not medians.
 
 ## Unicode throughput
 

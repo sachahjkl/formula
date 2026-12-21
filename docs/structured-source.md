@@ -23,7 +23,7 @@ formula build project.fms --syntax-digest "$pin" --release -o program
 
 **Use trusted inputs.** Obtain the pin from your own capture or a trusted release.
 A matching digest verifies the bytes. Checking a program can execute compile-time code, including during `show` and editing.
-The 256 MiB limit applies to the whole file. Earlier generations retain deleted source, resources and draft text.
+Earlier generations retain deleted source, resources and draft text.
 Protect the file and keep an independent backup.
 
 ### Distinguish operations from revisions
@@ -65,6 +65,8 @@ It cannot detect damage to unrelated payloads. After an append, obtain the new i
 
 Full `inspect` verifies the whole file against the pin without running the checker.
 It reports the active branch and both parent addresses for a merge.
+`compressed_objects` counts compressed objects. `active_bytes_saved` measures the space saved in the current catalog's payloads.
+These figures exclude old generations. Formula uses LZ4 only when the stored object shrinks.
 It counts objects, files, tokens, nodes, declarations, binary expressions and returns in the current generation.
 The byte count includes history.
 
@@ -93,6 +95,7 @@ next=$(formula source edit project.fms --in-place --syntax-digest "$pin" --base 
 The amendment keeps `change_id`, `parent` and, in this case, `program`. It changes `revision` and `workspace`.
 To amend code, combine `--amend` with an edit. Omit `--description` to keep the existing description.
 Only a named tip with one parent accepts an amendment. The superseded revision remains in the file.
+Other branches retain their original parents, even when they descend from the superseded revision.
 
 Switch back to `main`. Rename a constant independently, then merge `topic` into `main`:
 
@@ -139,32 +142,45 @@ formula source trace project.fms --syntax-digest "$pin" --id "$units" --reverse 
 ### Branch and merge limits
 
 - Use a unique, nonempty UTF-8 branch name without control characters. Names compare byte for byte.
-  `switch` requires an existing branch other than the active one. The CLI has no branch rename or delete action.
+  `switch` requires an existing branch other than the active one.
 - Only `source branch` accepts `--revision`. Use a nonzero, 64-digit hexadecimal `revision` from this database's history.
-- `merge` requires a description and two divergent tips in this file. It follows both parents to find a unique best common ancestor.
-  It rejects identical tips, unrelated roots, multiple best ancestors and either tip being an ancestor of the other. There is no fast-forward.
+- If the named branch descends from the active tip, `merge` advances the active branch without creating a revision.
+  This fast-forward needs no description. If the branches diverge, supply `--description` for the two-parent revision.
+  Formula rejects an already integrated tip, unrelated roots or multiple best common ancestors.
 - A different replacement of the same ID on each side causes a conflict. The command reports the ID.
   The compiler must reproduce both input programs and check the merged program. [Splice replay has additional limits](#edit-statement-and-expression-subtrees).
   A conflict leaves both tips and the file unchanged.
 
+To rename a branch, supply its current name and the new name. To delete it, first switch to a branch that contains its tip.
+For example, after the merge above, these optional commands rename and remove `topic`. They retain its revisions.
+
+```sh
+next=$(formula source branch-rename project.fms topic feature --in-place --syntax-digest "$pin") && pin=$next
+next=$(formula source branch-delete project.fms feature --in-place --syntax-digest "$pin") && pin=$next
+```
+
 ### Find and recover a generation
 
 `source history` verifies the file and lists generations from oldest to newest. The last row gives the active branch.
-The last row for each branch gives its tip. `workspace` and `previous` identify the operation and its predecessor.
+Replay branch events in order to track the current names and tips. `branch` names the active branch after each operation.
+For a rename, deletion or fast-forward, `source_branch` identifies the affected branch. A rename also supplies `new_branch`.
+`workspace` and `previous` identify the operation and its predecessor.
 `parent` and `second_parent` describe the selected revision. An all-zero address means that the link is absent.
 Only `commit`, `amend` and `merge` rows include a published description. Draft rows identify the draft and sequence without exposing pending input.
 
-Recover the amended `topic` generation from the example. Also extract the generation immediately before the merge:
+Recover the amended `topic` generation from the example. Extract the generation before the merge using the merge pin from `history.json`.
 
 ```sh
 selected=$(jq -er '[.generations[] | select(.branch == "topic" and .kind == "amend")][-1].blake3' history.json)
 formula source recover project.fms --syntax-digest "$selected" -o selected.fms
 formula source inspect selected.fms --syntax-digest "$selected"
-prior=$(formula source previous project.fms --syntax-digest "$pin" -o before-merge.fms)
+merge_pin=$(jq -er '.generations[-1].blake3' history.json)
+formula source recover project.fms --syntax-digest "$merge_pin" -o merged.fms
+prior=$(formula source previous merged.fms --syntax-digest "$merge_pin" -o before-merge.fms)
 formula source inspect before-merge.fms --syntax-digest "$prior"
 ```
 
-Both commands create a new file and leave the input unchanged. The copy includes all generations through the selected row.
+Each command creates a new file and leaves the input unchanged. The copy includes all generations through the selected row.
 `previous` follows physical order. For example, immediately after an amendment it returns the superseded generation.
 If publication stops before you receive a new pin, use `recover` with the last trusted pin and a new output path.
 Only the verified prefix is trusted.
@@ -189,7 +205,7 @@ formula source open project.fms --in-place --syntax-digest "$pin"
 [Edit the graph](#open-a-compiler-graph), enter a description and select **Commit** (**Ctrl+Enter**).
 To correct a named single-parent change, apply more edits and select **Amend** (**Ctrl+Shift+Enter**).
 Leave the description empty to keep the current one. **Undo** and **Redo** operate within the working copy.
-If another writer publishes first, the editor keeps your edits in memory. Closing the window discards unsaved work.
+If another writer publishes first, the editor keeps your edits in memory. Copy your input before choosing **Exit without saving**.
 
 Each successful publication appends a generation. Save the latest pin from **Details** or the terminal.
 With `--format json`, the editor prints one JSON object with `blake3` per publication.
@@ -206,6 +222,11 @@ Press **Ctrl+H** or select **History** in the Symbols sidebar:
 - In either tab, **Copy digest** (**Ctrl+C**) copies the displayed BLAKE3 pin for `source recover`.
   The separate **Revision** value identifies the node. Press **Escape** to return to the code with your input, selection and undo history intact.
 
+In **Revisions**, select a revision and press **Ctrl+N** to create a branch there.
+Use **Ctrl+B** to switch branches or **Ctrl+M** to merge a named branch into the active one.
+Open **Manage** to rename (**Ctrl+R**) or delete (**Ctrl+Delete**) a branch.
+If a branch operation fails, correct the fields or press **Escape** to cancel.
+
 ### Save and resume a draft
 
 In an in-place session, the editor saves your draft after 500 ms without input.
@@ -218,7 +239,7 @@ Select **Back to editor** to copy unfinished input.
 A draft includes the checked gestures, the Undo and Redo positions, the description and any unfinished field with its selection.
 Compilation and export still use the published program. For example, an unfinished integer field containing `12x` leaves the executable unchanged.
 
-While a saved draft exists, the CLI refuses `edit`, `branch`, `switch` and `merge`.
+While a saved draft exists, the CLI refuses `edit` and all branch operations.
 Check `draft_id` and `draft_sequence` with `inspect`. To resume a trusted draft, run:
 
 ```sh
@@ -227,7 +248,7 @@ formula source open project.fms --in-place --resume-draft --syntax-digest "$pin"
 ```
 
 Resume rechecks each gesture, including those available through Redo.
-Correct the unfinished field and select **Apply**, or press **Escape** in the field to cancel it.
+Correct the unfinished field and press **Enter**, or press **Escape** in the field to cancel it.
 A successful **Commit** or **Amend** clears the saved draft.
 
 To abandon a saved draft instead, close the editor and use the pin of the last save:
@@ -238,6 +259,19 @@ next=$(formula source discard-draft project.fms --in-place --syntax-digest "$pin
 
 Discard appends a generation. Earlier generations still contain the saved text.
 If the published program has no named change, supply a description for the next edit.
+
+### Compact a database
+
+Write a new file to remove obsolete draft saves. Keep the original file for recovery with older pins.
+
+```sh
+compact_pin=$(formula source compact project.fms --syntax-digest "$pin" -o compact.fms)
+formula source inspect compact.fms --syntax-digest "$compact_pin"
+```
+
+Compaction preserves revisions, branches, change IDs and the active draft, including Redo and unfinished text.
+The retained draft starts at sequence 1 when the history is rewritten. Physical generation numbers and pins can change.
+Use the returned pin for the new file. Obtain its index digest again before selective inspection.
 
 ## Use the structured source archive
 
@@ -265,7 +299,7 @@ Use `std:lang/source/codec` to encode one resource independently. A resource alo
 1. Construct a `source.Resource` with a relative UTF-8 path such as `assets/a.bin`.
    Set `present = true` for an empty file. Set `present = false` for an observed absence. Only present files can carry bytes.
 2. Call `codec.encode_resource(resource, allocator)`. Check the error before using the encoded bytes and BLAKE3 address.
-   The 256 MiB object limit includes the header, path and length fields.
+   The encoded object must fit in an unsigned 32-bit length, including the header, path and length fields.
 3. Call `codec.decode_resource(bytes, expected_digest)` with the trusted address.
    Keep the input buffer alive and unchanged while using the decoded path or data.
 
@@ -522,7 +556,7 @@ If a project uses `#config`, pass each setting to `source freeze` with `--define
 The graph stores these settings. Omit them when building the graph. Repeat them when compiling exported text.
 For a package built with `--commit`, use `--define FORMULA_COMMIT=<commit>` when compiling the exported driver.
 
-Use an empty destination path for each new export. For a graph, `--check` requires an exact directory tree.
+Use a new directory name for each initial export. For a graph, `--check` requires an exact directory tree.
 It rejects extra files, extra directories, missing inputs, links and edited bytes. It never removes stale files.
 For a pre-commit check, use a temporary copy of the staged snapshot and its generated directory.
 Keep the snapshot, its trusted digest and build products outside the generated directory.
@@ -530,6 +564,26 @@ Keep the snapshot, its trusted digest and build products outside the generated d
 For an optimized build, repeat the example in a fresh directory. Add `--release` to `source freeze` and each `build`.
 Use the same compiler for capture and replay. This profile targets native executables with default collections and no nested workspaces.
 Capture includes only the selected build inputs. It excludes unused files, other targets and version control history.
+
+### Regenerate files before a commit
+
+Keep the generated tree in a dedicated directory. Record the pin used for the last export.
+After publishing edits to the same database, pass both pins to the hook:
+
+```sh
+formula source export project.fms --syntax-digest "$pin" --update-from "$old_pin" -o generated
+formula source export project.fms --syntax-digest "$pin" -o generated --check
+```
+
+Run the first command in a pre-commit hook with filename passing disabled.
+If the hook changes files, review and stage them. Run the hook again. Keep the new pin for the next update.
+The hook reads the published program. An unfinished draft does not change the export.
+
+The old pin must identify a complete prefix of this database. Both generations must have the same paths.
+Formula refuses extra entries, missing files, symbolic links and bytes that match neither generation.
+It checks the tree before writing and skips files already at the new version.
+Each file replacement is atomic. Keep other writers out of the directory during the update.
+If interrupted, rerun with the same pins. If compaction removed the old prefix, export to a new directory and compare the trees.
 
 ## Edit a compiler graph
 
@@ -746,7 +800,9 @@ For a merge, publish the edits on named branches in the same database. Separate 
 - If a tip needs splices, the compiler follows a path from the common ancestor. It prefers the first parent.
   For a first-parent step, it uses the published journal. For a second-parent step, it reconstructs the other contribution.
   The compiler checks that reconstruction against the published journal before replay.
-- The compiler skips matching initial batches when combining the two histories. It checks both replay orders.
+- The compiler pairs shared operations by kind, anchor and donor, even when they occur in different batches.
+  If one branch copies twice and the other copies once, the merged result keeps two copies.
+  The compiler preserves the remaining batch boundaries and checks both replay orders.
   The resulting syntax, IDs and file locations must agree after layout normalization. Independent text changes alone do not guarantee this.
 - A missing donor, incompatible moves or removal of an integer edited on the other branch can prevent replay.
   The compiler refuses a merge that loses an edit or fails the checker.
@@ -778,7 +834,13 @@ Click a gutter arrow to fold a multiline block. With the code selected, **Ctrl S
 Closing and reopening an outer block preserves inner folds. A new projection resets block folds.
 Use **Fold** to collapse an entire declaration. Neither action creates a revision.
 Use the left and right arrow keys to scroll long lines. Line numbers refer to the displayed projection.
-On a name or integer row, press **F2** to edit the value. Press **Enter** to apply it or **Escape** to cancel.
+Double-click a declaration name or press **F2** on a name or integer row.
+Select the green check or press **Enter** to apply. Select the red cross or press **Escape** to cancel.
+The check dims when the field is unchanged, invalid or under review.
+In an in-place session, Formula checks spelling as you type. A name starts with an ASCII letter or underscore.
+Subsequent characters can also be digits. Keywords, `_` and `int` are unavailable.
+Enter a decimal integer from 0 through 9223372036854775807. The compiler checks the destination type when you apply the edit.
+If it rejects an edit, use **Copy error** to copy the diagnostic. Correcting the field clears the previous message.
 In an in-place session, **Details** shows the input path and latest file pin, including saved drafts.
 
 Select **Map** or use **Ctrl + mouse wheel** to zoom out from code to symbols, modules and the project overview.
@@ -799,7 +861,7 @@ Select the destination. For an expression, click **Copy here**. For a statement,
 To remove the selected statement, click **Delete**. Use **Undo** to restore it.
 Select a heading to rename or fold a declaration. Select a decimal integer by occurrence to change its value.
 Select a **Called by** or **Used by** row to jump to the owner of the reference.
-**Apply** checks a gesture and updates the working copy in memory. A failed check keeps the last valid working copy.
+The compiler checks each gesture before updating the working copy in memory. A failed check keeps the last valid working copy.
 Use **Undo** and **Redo** for local edits. Applying another edit after Undo clears local Redo.
 In a named change, you can copy a statement and then edit an integer in the copy.
 For a sequence that includes splices, the editor checks that replay from the logical parent reproduces the published bytes.
@@ -811,6 +873,18 @@ In this mode, **Commit** and **Amend** keep revisions in memory. **Undo** can re
 Edit there to create a sibling. Use **Branch** at the parent to select a child, then **Redo**.
 Commit or undo pending changes before selecting **Save copy**. This writes the selected snapshot once and makes the session read-only.
 Keep its BLAKE3 pin. Closing the window discards the rest of the session history.
+
+### Inspect stored data and compiler performance
+
+In an in-place session, press **Ctrl+D** for **Data**. The table shows the published catalog.
+Filter by role or file. Press **Ctrl+F** to enter a BLAKE3 prefix.
+Compare stored and logical sizes, copy the digest or select **Open code** for a linked declaration.
+Apply or cancel unfinished input before following a link.
+
+Press **Ctrl+P** for **Perf**. The editor confirms pending draft writes and compiles the checked working graph.
+You can inspect an applied rename before Commit. Unapplied field text must first be applied or cancelled.
+Explore source, IR, assembly and compiler passes. Select **Code** or press **Escape** to return.
+If the selected declaration did not change, Data and Perf preserve the original code row.
 
 ## Compact snapshot limits
 

@@ -150,8 +150,11 @@ At the baseline, `library/devenv/build_report/binary.fm` imports `formula:checke
 Separate immutable report data and producer callbacks from compiler adapters. Exercise the report reader without the `formula:` collection.
 `tools/formulatool/src/commands/stdlib_boundary.fm` uses the token stream from `check.fm` for direct, aliased and relative imports.
 It ignores comments and string examples. Exercise an embedded driver separately.
-The initial list allows 34 file-target pairs in 14 files after the build module move. Each pair permits a single import.
-Remove each entry with its import. Do not exempt a directory. Test the rule in `tests/formulatool_stdlib_boundary.fm`.
+The original 34 exceptions are gone. Test the boundary in `tests/formulatool_stdlib_boundary.fm`.
+`src/inspect` collects compiler data. `src/driver/inspect` starts the standalone inspector.
+`std:devenv/build/profile/snapshot` owns the shared value types. The checker API exposes aliases to those declarations.
+`std:devenv/build/report` owns reports and queries. The view requests optional inspections through `report.Inspections`.
+A host can display a report without compiler callbacks. Test this case in `tests/build_report_host.fm`.
 
 Other extraction candidates require evidence:
 

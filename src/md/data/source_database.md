@@ -95,8 +95,11 @@ Keep replaced revisions visible. Amend B to B2 on A: B and B2 both point to A.
 Saving a draft, discarding it or switching branches adds no revision. The selected node can precede newer nodes.
 An anonymous snapshot has no encoded parent. Do not invent ancestry from physical adjacency.
 
-Start with branch `main`. Store a branch event only on creation or switch, after the four workspace keys.
-The event is one byte (1 creates, 2 switches) followed by a nonempty UTF-8 name without control characters.
+Start with branch `main`. Store branch events after the four workspace keys.
+The event byte selects create (1), switch (2), rename (3), delete (4) or fast-forward (5).
+Each event carries a nonempty UTF-8 name without control characters. Rename also carries the new name.
+Rename keeps the tip and updates the active name when necessary. Delete requires an inactive tip reachable from the active tip.
+Fast-forward advances the active branch to the named descendant. It creates no change or revision.
 Ordinary workspaces end at the fourth key and advance the active branch. Branch names compare by exact bytes.
 Create selects the current revision or any verified earlier revision. Switch selects the recorded tip of an existing branch.
 Refuse duplicate names, unknown targets, redundant switches and branch operations during a saved draft.
@@ -109,7 +112,10 @@ After a switch, Amend must still load the first logical parent's verified prefix
 
 Merge the named branch into the active branch. Use the active tip as first parent and the other tip as second.
 Require distinct known parents and a unique best common ancestor. Reject unrelated histories, ambiguous bases and redundant merges.
-The parent walk in `std:devenv/history` takes verified revision addresses from the database log.
+Resolve addresses to verified revision indices once. `std:devenv/history` visits the highest pending index first.
+All children precede their parents in this walk. A common ancestor dominates all its own ancestors.
+Stop when only dominated entries remain. Reject a second undominated common ancestor.
+Reuse one work array across the log. Clear pending marks on every exit, including ambiguity.
 Build a dense node table in first-publication order. Resolve both parents before inserting a node.
 Group branch tips by node in branch creation order. The worker borrows names until it copies the display rows.
 Check edits against the ancestor by persistent identity. Reject changes that cannot be replayed without loss.
@@ -408,10 +414,9 @@ Two simultaneous edits of the same parent produced one success and one lock refu
 
 ## Compact syntax tokens
 
-The syntax record (role 16) encodes the tokens of one file in encounter order.
-The eight header fields and compact node records keep their layout.
-Bit 31 of the wire options identifies compact tokens. The decoder requires it and clears it in the public options.
-Do not read the former fixed-width token records.
+The syntax record (role 16) encodes the tokens and nodes of one file in encounter order.
+The eight header fields keep their layout. The options contain only the existing syntax flags.
+Use one representation without a format marker or a reader for earlier development bytes.
 
 The first token byte stores the category code minus 0x200 in bits 0 through 6.
 Bit 7 signals an identity delta. The expected local ID is zero for the first token and the previous local ID plus one after it.
@@ -424,6 +429,18 @@ A signed gap preserves overlapping or out-of-order spans. Append any identity de
 Reject overlong varints, redundant gap extensions and explicit zero identity deltas.
 Check the span and ID bounds before adding each delta. Keep the existing identity, reference and expanded size checks.
 One file provides all the state that a selective reader needs.
+
+For nodes, reference a local table of category and field-mask pairs in order of first appearance.
+On the 1,369,815-node corpus, direct packed category and mask values would use 4,091,777 bytes.
+The table and its references use 1,485,963 bytes, including the table count for each file.
+Use three bytes per pair so decoding a shape requires one indexed lookup.
+The mask depends only on the fields and their defaults. It does not duplicate the language's operand rules.
+
+Predict token, start and end from the last nonzero value of each field. Predict operands, next and attributes from the current slot.
+Store the signed deltas as ZigZag ULEB128. Store an explicit identity and nonzero flags as ULEB128.
+Check reconstructed values before applying the existing reference and graph checks.
+
+### Token measurements
 
 Freeze the same 596-file release compiler tree with each codec. Only the syntax codec differs between the two builders.
 Both use FMDB v2 catalogs.
@@ -461,7 +478,7 @@ then the root key. Full pins still cover every byte. Size publication from the a
 A reservation without physical numbers can only give a dense upper bound. Size a replacement from the retained prefix
 and its new record number so a saved draft leaves exactly enough space for discard.
 
-### Combined storage measurements
+### Storage measurements before compression
 
 Freeze the same release driver twice with `FORMULA_ROOT=.`. The original v2 pin was
 `074b8bfe7418d99eac340a96ba9f62a56b755aae57418525e67420a0029e8f54`.
@@ -485,3 +502,21 @@ Before the catalog change, the two codec changes alone reduced the database to 3
 On Linux amd64, build the release driver with `--threads 1 --cache never` on CPU 6.
 Alternate the two readers after one warm-up pair. Across nine pairs, the medians were 5,105 and 5,101 ms.
 Machine load varied too much to infer a time improvement. A separate pair retired 18,284,696,249 and 15,824,991,617 user instructions.
+
+## Compression and compaction
+
+Keep the address of the uncompressed FMSO. For roles 3, 16 and 20, encode each object as an independent LZ4 block.
+Keep the compressed form only when the complete stored record shrinks. Verify the stored block before allocating its output.
+Check the expanded length and canonical address before exposing the object. Selective reads need no preceding block.
+
+On the same 596 files, compact node shapes reduced the database from 34,296,189 to 24,410,602 bytes.
+LZ4 reduced it to 15,674,687 bytes. Of 19,295 objects, 8,531 shrank. All canonical addresses matched.
+Across nine paired runs, median creation rose from 1,366 to 1,462 ms and loading from 303 to 330 ms.
+In a separate nine-pair build comparison, medians were 1,807 and 1,802 ms. These timings do not establish a compilation speedup.
+
+Compaction writes a separate database. Preserve revisions, change IDs, branches and the active draft, including Redo.
+Drop superseded draft saves. Restart the retained draft sequence at one and rebuild physical links and catalog offsets.
+Compare output sizes with and without global deduplication. Reusing an old number can split a contiguous range.
+If there are no obsolete drafts and neither layout saves space, keep the input bytes.
+One compiler history fell from 21 to 9 generations and from 15,936,196 to 15,875,057 bytes.
+Repeating the operation produced identical bytes. Recovery pins for the original prefixes still require the original file.

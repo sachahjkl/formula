@@ -274,7 +274,15 @@ Record once, amend twice, then start a new change. The visible history must cont
 Check that the superseded revisions remain recoverable and a concurrent reader still sees its original bytes.
 Do not count storage generations or editor checkpoints as logical changes.
 The graph editor first separates checked working states from explicit Commit and Amend actions.
-Keep one checked graph and index per undo position in a worker arena. Share unchanged files with the preceding state.
+Keep one checked graph per undo position. Share unchanged files with the preceding state.
+An edit after Undo allocates a separate segment. Retire Redo only after the new projection and history entry succeed.
+Remove borrowed index and view pointers before releasing the discarded segments. Keep the history array outside these segments.
+
+Retain the base semantic index and two recent indexes. A scalar edit can use the base layout for later display
+only if its checked entry point, ordered scalar identities, kinds, type aliases and resolved references match.
+Reconstruct names and integer values from the selected graph. The temporary projection has no scope or semantic cache.
+Never use it to edit or publish. Recheck an evicted graph before either operation.
+This trades a second check on the first divergent edit for fewer checks during repeated Undo and Redo.
 `std:devenv/history` owns the working copy cursor and redo path. It borrows immutable values from the caller.
 The worker previews navigation with a local cursor and accepts edits only after validation and projection succeed.
 Keep the displayed projection and the previous projection in separate worker-owned arenas.
@@ -293,7 +301,9 @@ Replay each batch against its checked predecessor. Merge a sequence with indepen
 Reject competing structural sequences until the merge can establish independence across intermediate states.
 For a compound change with splices, replay from the publication parent before writing. Compare the encoded result byte for byte.
 If the gestures cannot form one transaction, keep the draft. A scalar edit must never erase the splice journal.
-Reject amendment of a root, a merge or a change with visible descendants. Keep the old immutable bytes reachable by address.
+Reject amendment of a root or a merge. In FMDB, replace only the active branch tip.
+Other branches keep their original ancestry, including any descendants of the replaced revision.
+For session-local checkpoints, require a leaf. Keep the old immutable bytes reachable by address.
 Save copy exports the committed state. Refuse it while a draft is pending.
 With an output path, keep session-local checkpoints and leave the input untouched.
 With `source open --in-place`, require an authenticated FMDB without an output path.
@@ -891,6 +901,10 @@ Test the installed tools from an empty directory. Rebuild the graph without the 
 Capture the build definitions with the graph. The packaged compiler must reproduce its own bytes, including its commit identifier.
 Never replace an existing snapshot. Concurrent writers can share immutable objects. A failed write must leave previously published revisions readable.
 Check the entire dedicated export tree before staging it. Extra inputs can change a later text build even when every expected byte matches.
+For an update, authenticate the previous prefix and current file from one read. Require identical path sets.
+Accept either generation's bytes at each path so an interrupted update can resume.
+Stage every changed file before replacing the first. Recheck each destination immediately before its rename.
+The directory requires an exclusive writer. The operating system only guarantees atomic replacement of one file.
 
 For transfers between files of a module, carry required explicit imports from the captured graph.
 Reuse an existing binding to the same module. Reject conflicting aliases. Never search the host or invent a dependency.
@@ -912,3 +926,19 @@ Process text, paste and local text history with the same control during the wait
 After the reply, match both the occurrence and its kind before restoring a scalar field. A fallback row can name another declaration.
 Keep edits made during the wait separate from the accepted gesture. On rejection, keep the corrected text available for another attempt.
 Escape cancels the pending field without reversing an accepted gesture. Closing flushes retained input without starting another action.
+
+Check the spelling on input and restoration with the same scalar rules as the worker.
+The green check and red cross distinguish acceptance from cancellation. Dim the check while submission is unavailable.
+Keep incomplete text in the draft. Only the worker can accept a semantic change.
+Reset the diagnostic sink on an allocation retry. Associate the first error with the submitted occurrence and input sequence.
+New typing invalidates that message. A successful draft save alone does not clear it.
+
+## Selection across views
+
+Use the declaration's public ID across projections. Keep the exact code row when Data or Perf returns to its owner.
+For another declaration, reveal its heading. If the heading is outside the focused graph, open the whole graph first.
+Resolve branch requests against the old projection before replacing it. Carry both the declaration and any selected occurrence.
+Data reads a verified published catalog. It cannot treat a working edit as a stored object.
+Perf borrows the last checked graph. Confirm pending draft writes before opening it.
+Serialize compilation and inspection with graph edits because they share compiler callbacks.
+Closing Perf cancels pending work. Release the report on the worker before replacing the borrowed graph.

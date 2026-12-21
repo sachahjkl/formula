@@ -2,14 +2,9 @@
 
 ## Compact node experiment
 
-Use object role 16 for compact syntax. The node experiment kept the eight header fields and the then-current 14-byte token records.
-Each node starts with a little-endian u16 category and u16 mask.
-Bits 0 through 10 select identity, flags, token, four operands, next, start, end and attributes, in that order.
-The default identity equals the node slot. All other absent fields are zero. Flags always use u64 when present.
-Bit 11 selects u32 instead of u16 for all other present values if any exceeds 65535.
-Reject reserved bits, redundant fields, unnecessary wide records, truncation and trailing bytes.
-Keep the old expanded size limit before allocation. A short wire representation must not raise the memory limit.
-The shape depends only on the values. Reordering nodes with explicit identities must preserve every reference.
+This earlier role 16 experiment kept the eight header fields and the 14-byte token records.
+Each node used a little-endian u16 category and u16 mask. The mask selected its nondefault fields.
+Flags used u64. Bit 11 selected u32 instead of u16 for the other fields if any value exceeded 65535.
 
 Compare the fixed codec at ab586550 and the compact codec on an unchanged archive of those 573 compiler files.
 Freeze both with `--portable --release`. Alternate six pairs on Linux amd64 core 6, one thread and no build cache.
@@ -206,9 +201,9 @@ Never reinterpret an old revision as a multiple-parent record.
 Before committing the new codec, fix the exact magic, domain strings, nested layouts, count limits and container table order.
 Publish byte vectors for an empty unit, non-ASCII identifier, token zero, repeated occurrence, resource with a zero byte and a two-parent revision.
 Require a second decode and re-encode to produce identical bytes. Reject unsupported schema versions explicitly.
-Preserve the current 256 MiB snapshot limit until a measured replacement defines both per-object and aggregate limits.
+Use checked absolute file positions. Object and generation lengths use separate 32-bit fields.
 Validate bounds before allocation: arithmetic overflow, overlapping ranges, truncated tables, duplicate addresses, bad kinds, cycles, missing children and excessive nesting.
-If compression is introduced, bound expanded bytes and total work. The initial format needs no deltas or mandatory compression.
+Check expanded lengths and work budgets before decoding [compressed records](source_database.md#compression-and-compaction).
 
 ### Schema 1 fixtures
 
@@ -307,7 +302,7 @@ For a literal edit, only a declaration, its unit, syntax, file metadata, one gro
 Separating the five records also lets a change to a resource reuse the module and import tables.
 A file metadata record owns its path, flags, import span, module name, diagnostic text, prepared procedures and line index.
 It links the syntax and optional unit by key. Both metadata records use FMSO schema 1 with kinds 1 (program) and 10 (file).
-Keep explicit field widths and the byte limit of 256 MiB. Never load a missing object from the host.
+Keep explicit field widths. Never load a missing object from the host.
 Rebuild the source once from gaps and spellings. Construct the parser arrays directly from syntax records.
 No text parser, v5 transport buffer, native table serializer or second decode is part of replay.
 Validate declaration identities and token spans against the syntax and relocation map. Use per-file scratch space.
@@ -325,7 +320,7 @@ A group that declares several names in one source span owns one spelling and all
 The unit (kind 3) owns everything between spellings, including module framing, comments and separators.
 Do not trim, normalize line endings, or convert IDs from current slots after a move.
 The unit origin is one-based. Unit paths are virtual relative paths. Declaration addresses within a unit must be distinct.
-Validate counts against remaining bytes before allocating. Limit each envelope to 256 MiB.
+Validate counts against remaining bytes before allocating. Each envelope must fit its unsigned 32-bit length.
 
 Independent example: node 7 in origin 1, spelling `x :: 1`, token numbers 0, 1, 2.
 The unit `a.fm` prefixes it with `#module a\r\n// note\r\n` and ends with ` // end` without a newline.
@@ -363,7 +358,7 @@ Kind 16 owns the syntax of one file, including synthetic files. It replaces the 
 Keep one object per file for this measurement. A sibling edit can change the file object while leaving declaration spellings shared.
 The first eight little-endian u32 values are origin (one-based), source byte length, root, analysis list, error token,
 options, token count and node count. Options bits 0..5 denote imports, typeid or run, context read, parse error,
-explicit node IDs and explicit token IDs. Bit 31 identifies compact token records. Other bits are zero.
+explicit node IDs and explicit token IDs. Other bits are zero.
 Counts include token zero and the reserved node zero.
 
 Each token starts with two bytes. Bits 0 through 6 of the first give the category code minus 0x200.
@@ -375,7 +370,19 @@ Write extensions in gap, length and ID order. Encode the signed gap and ID delta
 Encode the length minus 15 as ULEB128. Require the shortest varint and omit extensions that have an inline representation.
 An escaped gap can be negative. The decoder verifies each span and reconstructs the original token order and local IDs.
 
-Each node uses the [compact mask](#compact-node-experiment). A node reference names a local node ID. Zero means absent.
+After the tokens, write the local node shape count as ULEB128. Write the shapes in order of first appearance.
+Each shape is a three-byte little-endian value. The low 11 bits are the field mask. The remaining bits are the category code minus 0x100.
+Each node starts with the zero-based shape index as ULEB128. Mask bits 0 through 10 select identity, flags, token, four operands,
+next, start, end and attributes, in that order. Identity defaults to the node slot. The other fields default to zero.
+
+Write explicit identity and flags as ULEB128. Write the other selected fields as ZigZag ULEB128 deltas.
+The token, start and end fields each predict from their own last nonzero value, initially zero.
+All four operands, next and attributes predict from the current node slot, including for fields that do not name nodes.
+The mask depends on the reconstructed values. An absent field leaves its predictor unchanged.
+Reject duplicate or unused shapes, out-of-order first uses, overlong varints and selected default fields.
+Check the expanded size before allocation and each range before adding a delta. Reject truncation and trailing bytes.
+
+A node reference names a local node ID. Zero means absent.
 The main token names a local token ID, including zero. Resolve moved identities through the graph relocation map.
 Operand roles follow the frozen schema 1 child mask. Other operands retain category-specific numeric values,
 including lexical positions and optional token ordinals. Attribute spans hold token ordinals.
