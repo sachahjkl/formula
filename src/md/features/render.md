@@ -6,6 +6,11 @@ substitute a different backend for an explicit choice.
 
 ## Device boundary
 
+The Vulkan binding keeps C size_t unsigned in both structures and allocation callbacks.
+Layout checks alone miss signedness because int and size_t occupy the same space on amd64.
+Convert Formula slice lengths at the driver boundary. Keep shader stage masks separate
+from bit indices: VK_SHADER_STAGE_ALL covers bits 0 through 30 and excludes bit 31.
+
 Follow Trame's split between the frame and the driver. Import drivers explicitly so a
 software program needs neither a loader nor a GPU SDK. Select the driver once per renderer.
 Keep the software rasterizer immediate: it needs no command copy and callers can inspect pixels.
