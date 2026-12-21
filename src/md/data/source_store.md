@@ -1468,6 +1468,77 @@ Each row below gives medians from one campaign in milliseconds. Overhead is the 
 Mixed reused 36/35/36 compiler bodies and 18/17/17/17/18 fixture bodies. The compiler still reused nine calls and one prefix.
 Mixed lost to clean checks in 17/24 compiler pairs and 21/40 fixture pairs. These results establish no general speedup.
 
+### Pointer returns and short traces
+
+Measure a fixed pointer and a pointer whose element type changes in another file. Keep the caller syntax identical.
+Changing the element type must discard the previous binding proof. Rebuild the local symbol and pointer type in the current program.
+Compare one and two local copies with the direct call in forward. Count dispatch, validation, restoration and retention together.
+Send an isolated call return to the ordinary checker before looking up its callee. Keep calls inside larger traces.
+Keep pointer returns eligible. The fixed pointer favored reuse in the isolated comparison.
+
+Use the compiler sequence above without regenerating it. For the fixture, extract SEMANTIC_MAIN and SEMANTIC_SIBLING
+from tests/structured_semantics.fm into app/main.fm and app/sibling.fm. Start with the three bytes old in app/resource.txt.
+Run formula source freeze app --portable from its parent. Replace old with new. Freeze again after each cumulative edit:
+MAXIMUM=7, MAXIMUM=3, REBIND=true, AMOUNT=7. Use -D for each active definition. Keep the six path and digest pairs.
+REBIND now changes Count from int to u64 as well as replacing LIMIT. The main file stays unchanged.
+Check the current pointer element and local symbol. The three parameter hits must fall to two and return to three.
+Forcing the saved element to int produced three hits instead of two in debug and release.
+
+Use the previous two-read measurement around dispatch and check_stmt in a single release executable on core 6.
+Select the policy before checking the base. Alternate clean-first and reuse-first. Run policies in AB, BA, BA, AB order.
+Match by round, child and procedure. Use 32 rounds on the fixture and eight on the compiler.
+The table gives median tracked ticks. Delta is the median paired cost of bypass minus reuse.
+The clean checker runs separately in each pair and must produce the same diagnostics, references, scopes and executable.
+
+| Fixture procedure | Reuse | Bypass | Delta | Bypass faster |
+|---|---:|---:|---:|---:|
+| pass_pointer, fixed ^int | 733 | 752 | 25 | 60/160 |
+| pass_count, all children | 401 | 384 | -26 | 104/160 |
+| pass_count, unchanged type | 385 | 388 | -8.5 | 72/128 |
+| pass_count, changed type | 1,092 | 372 | -720 | 32/32 |
+| copy_once | 862 | 929 | 66.5 | 46/160 |
+| copy_twice | 1,070 | 1,270 | 209.5 | 6/160 |
+| forward | 1,380 | 4,321 | 3,009 | 0/160 |
+
+For the pointer comparison, skip pointer identifiers before semantic_query_allowed. Keep slice checks unchanged.
+The type change favors bypass because the old answer fails validation. A stable pointer gives no consistent reason to bypass.
+For the copy comparison, reject complete traces of at most six operations during counting, after excluding isolated call returns.
+Both local copies favor replay. For forward, vary only the dispatch of isolated call returns.
+
+The compiler has eight complete traces of at most six operations. All eight return a call.
+Match file and block keys as in the direct return experiment. In the first comparison, reject short traces during counting.
+In the second, bypass isolated calls before scanning the arguments and bypass pointer identifiers. No pointer return hit on this corpus.
+The first comparison favored bypass in 172/192 pairs. The table gives the second comparison.
+
+| Compiler procedure | Operations | Reuse | Bypass | Delta | Bypass faster |
+|---|---:|---:|---:|---:|---:|
+| getdents64 | 4 | 5,141 | 1,560 | -3,483.5 | 24/24 |
+| memory_free | 3 | 2,615 | 1,477 | -1,160.5 | 24/24 |
+| monotonic_nanoseconds | 2 | 1,405 | 949 | -406 | 22/24 |
+| pid | 2 | 6,126 | 1,273 | -4,822 | 24/24 |
+| processor_count | 2 | 1,748 | 1,402 | -388.5 | 21/24 |
+| thread_cpu_nanoseconds | 2 | 1,210 | 839 | -295 | 21/24 |
+| write_standard_error | 3 | 1,452 | 1,081 | -366.5 | 22/24 |
+| write_standard_output | 3 | 2,386 | 1,758 | -571.5 | 23/24 |
+
+Prefer the compiler result (181/192) despite the loss on forward. No argument count threshold separates all winners.
+Remove the probes. Compare 548384d9 and the isolated-call bypass on identical packs for eight rounds.
+All 48 compiler and 80 fixture pairs matched. The compiler compared 90,200 bindings and 11,614,608/11,614,608/11,614,600 ELF bytes.
+The fixture compared 675 bindings and 14,320 ELF bytes per child. Run three separate clean-first instruction counts per version.
+
+| Median or count | Compiler before | Compiler after | Fixture before | Fixture after |
+|---|---:|---:|---:|---:|
+| Clean check | 163.555 ms | 163.505 ms | 1.604 ms | 1.600 ms |
+| Incremental check | 164.415 ms | 164.169 ms | 1.633 ms | 1.609 ms |
+| Paired check overhead | 0.813 ms | 0.723 ms | 0.023 ms | -0.011 ms |
+| Paired check and index overhead | 0.840 ms | 0.631 ms | 0.073 ms | -0.047 ms |
+| Slower than clean | 17/24 | 16/24 | 21/40 | 19/40 |
+| Extra child bytes through indexing | 47,648 | 46,880 | 3,508 | 3,508 |
+| User instructions per sequence | 75,242,762,673 | 75,242,342,456 | 1,416,210,032 | 1,416,176,785 |
+
+The compiler retained 28/27/28 bodies and one prefix. The fixture retained 20/19/19/18/20 bodies and two prefixes.
+The counters cover entire sequences. Their small differences do not establish an overall speedup.
+
 ### Replay measurements on the compiler
 
 Use the portable graph from fe4504f1 on workhorse (567 files, 139,313,856 bytes).

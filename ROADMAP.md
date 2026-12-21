@@ -26,7 +26,7 @@ Each step adds one capability to a compiler that works, and has the measures tha
 
 ## Later
 
-- **Measure pointer returns and short traces.** Add pointer returns to the [direct return comparison](src/md/data/source_store.md#direct-return-policy). Check whether short traces save work across changes to their dependencies.
+- **Measure loop checks before extending replay.** Compare the cost of checking a loop with restoring its scopes, exits and pending writes. Use the [two replay workloads](src/md/data/source_store.md#pointer-returns-and-short-traces).
 
 - **0.28: publish the reference and test onboarding.** Check all examples and search results against the shipped compiler. Have a new user create, build, debug and distribute an application with pinned dependencies from a clean checkout.
 - **0.29: qualify the ecosystem.** Record the exact compiler, dependencies, platforms and results for Formula, Modus, Trame and all Froment applications. Include Wren memory checks, Plume editing, Classeur asynchronous file operations and Ivoire audio.

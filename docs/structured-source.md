@@ -497,7 +497,8 @@ After an early return, the compiler can also reuse the type checks for integer c
 and `return (value + mask) &~ mask`. The program still computes the result from its arguments.
 For shifts, casts or more than eight nested binary operators, the ordinary checker checks the expression.
 It checks loops, compound assignments and writes through pointers again.
-This reuse requires direct calls with positional arguments that name parameters or earlier local variables.
+For a body containing only `return target(value)`, the compiler checks the call again.
+Inside a larger block, reuse requires direct calls with positional arguments that name parameters or earlier local variables.
 Closures, implicit conversions, omitted arguments and indirect calls still require a statement walk.
 If a previously missing name appears, the compiler reevaluates the affected `#defined` condition.
 It checks current `#config` values and `#load` bytes before reuse. The history contains no cached analysis.
