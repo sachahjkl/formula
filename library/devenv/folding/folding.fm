@@ -1,0 +1,334 @@
+#module folding
+
+// Indexes visible rows for a caller-defined set of fold ranges.
+// Rows are numbered from zero. Fixed rows stay visible under any fold.
+// A builder can reuse unchanged blocks and keep closed folds with matching endpoints.
+
+#import "std:memory"
+#import "std:slice"
+
+// A fold in block-local coordinates. Closing a fold hides rows in [first + 1, stop).
+// The closing row can be inside or immediately after that range.
+Range :: struct {
+	first, closing, stop: int,
+}
+
+// An owned index. Copies share its storage; use reuse to start an independent revision.
+Index :: struct {
+	@(private) rows, range_count, closed_count: int,
+	@(private) spans: []Span,
+	@(private) nodes: []Node,
+}
+
+// Owns a revision until finish transfers the index to the caller.
+Builder :: struct {
+	@(private) index: Index,
+	@(private) allocator: Allocator,
+	@(private) written_stop: int,
+}
+
+@(private = "file")
+Span :: struct {
+	// Store offsets from the opening row so a block can move without rebasing its ranges.
+	closing, stop: int,
+	closed:        bool,
+}
+
+@(private = "file")
+Node :: struct {
+	fixed, visible, covers: int,
+}
+
+// Map all rows directly until a caller supplies fold ranges. The index borrows no storage.
+unfolded :: proc(rows: [] $Row) -> Index {
+	return {rows = len(rows)}
+}
+
+// Starts an index for row_count rows without allocating storage.
+begin :: proc(row_count: int, allocator: Allocator) -> (builder: Builder, error: memory.Allocator_Error) {
+	if row_count < 0 do return {}, .Invalid_Argument
+	return {index = {rows = row_count}, .allocator}, .None
+}
+
+// Starts an independent revision with the same row count and fixed rows as source.
+// Use this when the row layout stays unchanged.
+reuse :: proc(source: ^Index, allocator: Allocator) -> (builder: Builder, error: memory.Allocator_Error) {
+	if len(source.spans) != 0 && allocator.procedure == nil do return {}, .Invalid_Argument
+	spans, spans_error := slice.clone(source.spans, allocator)
+	if spans_error != .None do return {}, spans_error
+	nodes, nodes_error := slice.clone(source.nodes, allocator)
+	if nodes_error != .None {
+		memory.free_slice(spans, allocator)
+		return {}, nodes_error
+	}
+	index      := source^
+	index.spans = spans
+	index.nodes = nodes
+	return {.index, .allocator, written_stop = len(spans)}, .None
+}
+
+// Releases a builder, including after a failed operation. A finished builder is empty.
+cancel :: proc(builder: ^Builder) {
+	destroy(&builder.index, builder.allocator)
+	builder^ = {}
+}
+
+// Releases the index and resets it to zero rows. Pass the builder's allocator.
+destroy :: proc(index: ^Index, allocator: Allocator) {
+	memory.free_slice(index.nodes, allocator)
+	memory.free_slice(index.spans, allocator)
+	index^ = {}
+}
+
+@(private = "file")
+valid_block :: proc(index: ^Index, first, count: int) -> bool {
+	return first >= 0 && first <= index.rows && count >= 0 && count <= index.rows - first
+}
+
+@(private = "file")
+allocate_spans :: proc(builder: ^Builder) -> memory.Allocator_Error {
+	if len(builder.index.spans) != 0 do return .None
+	if builder.allocator.procedure == nil do return .Invalid_Argument
+	spans, error := memory.make_slice(Span, builder.index.rows, builder.allocator)
+	if error == .None do builder.index.spans = spans
+	return error
+}
+
+// Replaces ranges that start in a block. Pass ranges in strictly increasing first-row order.
+// With a previous block, keep a fold closed only if both local endpoints still match.
+// On error, the builder is unchanged.
+replace :: proc(builder: ^Builder, first, count: int, ranges: []Range, previous: ^Index = nil, previous_first := 0, previous_count := 0) -> memory.Allocator_Error {
+	index := &builder.index
+	if !valid_block(index, first, count) do return .Invalid_Argument
+	if previous != nil && !valid_block(previous, previous_first, previous_count) do return .Invalid_Argument
+	last := -1
+
+	for range in ranges {
+		if range.first <= last || range.closing <= range.first || range.stop < range.closing ||
+		range.stop > count || range.closing >= count || range.stop - range.closing > 1 ||
+		range.stop - range.first <= 1 do return .Invalid_Argument
+		last = range.first
+	}
+
+	if len(ranges) != 0 {
+		error := allocate_spans(builder)
+		if error != .None do return error
+	}
+	// A new layout fills blocks in order and has no older spans to clear there.
+	clear_stop   := min(first + count, builder.written_stop)
+	row_to_clear := first
+
+	for range in ranges {
+		row := first + range.first
+
+		for row_to_clear < min(row, clear_stop) {
+			set_span(index, row_to_clear, {})
+			row_to_clear += 1
+		}
+
+		span := Span {closing = range.closing - range.first, stop = range.stop - range.first}
+		if previous != nil && len(previous.spans) != 0 && range.first < previous_count {
+			old        := previous.spans[previous_first + range.first]
+			span.closed = old.closed && span.closing == old.closing && span.stop == old.stop &&
+			old.closing < previous_count - range.first
+		}
+		set_span(index, row, span)
+		row_to_clear         = row + 1
+		builder.written_stop = max(builder.written_stop, row_to_clear)
+	}
+
+	for row_to_clear < clear_stop {
+		set_span(index, row_to_clear, {})
+		row_to_clear += 1
+	}
+
+	return .None
+}
+
+// Replaces a destination block with ranges from a source block of the same size.
+// The source block must contain the closing row of every range that starts in it.
+// On error, the builder is unchanged.
+move :: proc(builder: ^Builder, first: int, source: ^Index, source_first, count: int) -> memory.Allocator_Error {
+	index := &builder.index
+	if !valid_block(index, first, count) || !valid_block(source, source_first, count) do return .Invalid_Argument
+	if len(source.spans) == 0 do return replace(builder, first, count, nil)
+	spans := source.spans[source_first:source_first + count]
+	last  := -1
+
+	for span, offset in spans {
+		if span.closing >= count - offset do return .Invalid_Argument
+		if span.stop != 0 do last = offset
+	}
+
+	if last < 0 do return replace(builder, first, count, nil)
+	error := allocate_spans(builder)
+	if error != .None do return error
+	stop := min(count, max(last + 1, builder.written_stop - first))
+
+	for span, offset in spans[:stop] do set_span(index, first + offset, span)
+
+	builder.written_stop = max(builder.written_stop, first + last + 1)
+	return .None
+}
+
+@(private = "file")
+set_span :: proc(index: ^Index, row: int, span: Span) {
+	old := index.spans[row]
+	if old == span do return
+	if old.stop != 0 do index.range_count -= 1
+	if span.stop != 0 do index.range_count += 1
+	if old.closed do change_cover(index, row, old.stop, -1)
+	if span.closed do change_cover(index, row, span.stop, 1)
+	index.spans[row] = span
+}
+
+@(private = "file")
+change_cover :: proc(index: ^Index, row, stop, delta: int) {
+	index.closed_count += delta
+	if len(index.nodes) != 0 do cover(index.nodes, 0, 0, index.rows, row + 1, row + stop, delta)
+}
+
+// Consumes the builder on success. Keep the builder for cancellation or retry on error.
+// Reads the fixed flag of each row only when it needs to build a new visibility tree.
+finish :: proc(builder: ^Builder, rows: [] $Row, fixed: proc(Row) -> bool) -> (index: Index, error: memory.Allocator_Error) {
+	index = builder.index
+	if len(rows) != index.rows do return {}, .Invalid_Argument
+	if index.range_count == 0 {
+		cancel(builder)
+		return {rows = len(rows)}, .None
+	}
+	if len(index.nodes) == 0 {
+		if fixed == nil do return {}, .Invalid_Argument
+		// Guard the node count before computing it or allocating the node slice.
+		if index.rows > int(0x7FFF_FFFF_FFFF_FFFF) / 2 do return {}, .Out_Of_Memory
+		index.nodes, error = memory.make_slice_non_zeroed(Node, 2 * index.rows - 1, builder.allocator)
+		if error != .None do return {}, error
+		build_nodes(index.nodes, rows, fixed, 0)
+		if index.closed_count != 0 {
+			for span, row in index.spans do if span.closed do cover(index.nodes, 0, 0, index.rows, row + 1, row + span.stop, 1)
+		}
+	}
+	builder^ = {}
+	return index, .None
+}
+
+@(private = "file")
+build_nodes :: proc(nodes: []Node, rows: [] $Row, fixed: proc(Row) -> bool, node: int) {
+	count := len(rows)
+	if count == 1 {
+		nodes[node] = { fixed = 1 if fixed(rows[0]) else 0, visible = 1 }
+		return
+	}
+	half := count / 2
+	// A subtree with half leaves takes 2 * half - 1 nodes.
+	left, right := node + 1, node + 2 * half
+	build_nodes(nodes, rows[:half], fixed, left)
+	build_nodes(nodes, rows[half:], fixed, right)
+	nodes[node] = {fixed = nodes[left].fixed + nodes[right].fixed, visible = count}
+}
+
+@(private = "file")
+cover :: proc(nodes: []Node, node, first, stop, from, to, delta: int) {
+	if from <= first && stop <= to {
+		nodes[node].covers += delta
+	} else {
+		middle := first + (stop - first) / 2
+		if from < middle do cover(nodes, node + 1, first, middle, from, to, delta)
+		if to > middle do cover(nodes, node + 2 * (middle - first), middle, stop, from, to, delta)
+	}
+
+	// An outer fold changes ancestor covers without clearing nested covers.
+	if nodes[node].covers > 0 {
+		nodes[node].visible = nodes[node].fixed
+	} else if stop - first == 1 {
+		nodes[node].visible = 1
+	} else {
+		nodes[node].visible = nodes[node + 1].visible + nodes[node + 2 * ((stop - first) / 2)].visible
+	}
+}
+
+// Returns the number of visible rows.
+visible_count :: proc(index: ^Index) -> int {
+	return index.rows if len(index.nodes) == 0 else index.nodes[0].visible
+}
+
+// Maps a visible position to a row. Returns -1 if the position is out of bounds.
+row_at :: proc(index: ^Index, position: int) -> int {
+	if position < 0 || position >= visible_count(index) do return -1
+	nodes := index.nodes
+	if len(nodes) == 0 do return position
+	first, stop, node := 0, index.rows, 0
+	remaining         := position
+	covered := false
+
+	for stop - first > 1 {
+		covered = covered || nodes[node].covers > 0
+		middle := first + (stop - first) / 2
+		left   := nodes[node + 1]
+		count  := left.fixed if covered else left.visible
+		if remaining < count {
+			stop  = middle
+			node += 1
+		} else {
+			remaining -= count
+			node      += 2 * (middle - first)
+			first      = middle
+		}
+	}
+
+	return first
+}
+
+// Maps a row to its visible position. Returns -1 if the row is hidden or out of bounds.
+position_of :: proc(index: ^Index, row: int) -> int {
+	if row < 0 || row >= index.rows do return -1
+	nodes := index.nodes
+	if len(nodes) == 0 do return row
+	first, stop, node := 0, index.rows, 0
+	position := 0
+	covered  := false
+
+	for stop - first > 1 {
+		covered = covered || nodes[node].covers > 0
+		middle := first + (stop - first) / 2
+		if row < middle {
+			stop  = middle
+			node += 1
+		} else {
+			left     := nodes[node + 1]
+			position += left.fixed if covered else left.visible
+			node     += 2 * (middle - first)
+			first     = middle
+		}
+	}
+
+	if (covered || nodes[node].covers > 0) && nodes[node].fixed == 0 do return -1
+	return position
+}
+
+// Returns the closing row of the fold at row, or -1 if there is no such fold.
+closing_row :: proc(index: ^Index, row: int) -> int {
+	if row < 0 || row >= len(index.spans) do return -1
+	span := index.spans[row]
+	return row + span.closing if span.stop != 0 else -1
+}
+
+// Count rows covered by this range, including fixed rows. Exclude the opening row.
+covered_rows :: proc(index: ^Index, row: int) -> int {
+	if row < 0 || row >= len(index.spans) do return 0
+	return max(0, index.spans[row].stop - 1)
+}
+
+// Reports whether a fold starts at row and is closed.
+closed :: proc(index: ^Index, row: int) -> bool {
+	return row >= 0 && row < len(index.spans) && index.spans[row].closed
+}
+
+// Changes the state of a fold in place. Returns false if no fold starts at row.
+toggle :: proc(index: ^Index, row: int) -> bool {
+	if closing_row(index, row) < 0 do return false
+	span       := &index.spans[row]
+	span.closed = !span.closed
+	change_cover(index, row, span.stop, 1 if span.closed else -1)
+	return true
+}

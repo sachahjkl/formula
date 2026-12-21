@@ -1,31 +1,14 @@
 #module source_view
 
 #import "std:collections"
-#import "std:memory"
-#import "std:slice"
+#import "std:devenv/folding"
+#import "std:os"
 #import "std:strings"
-
-Fold_Index :: struct {
-	spans: []Fold_Span,
-	nodes: []Fold_Node,
-}
-
-@(private = "file")
-Fold_Span :: struct {
-	close_row, stop: int,
-	closed: bool,
-}
-
-@(private = "file")
-Fold_Node :: struct {
-	// Ancestor covers can hide source rows, but never fixed rows.
-	fixed, visible, covers: int,
-}
 
 @(private = "file")
 Fold_Opener :: struct {
-	row:    int,
-	closer: u8,
+	range_index: int,
+	closer:      u8,
 }
 
 @(private = "file")
@@ -34,9 +17,8 @@ fold_fixed :: proc(row: Row) -> bool {
 }
 
 @(private = "file")
-fold_delimiter_scan :: proc(rows: []Row, spans: []Fold_Span, allocator: Allocator) -> (found, ok: bool) {
-	stack := collections.Array(Fold_Opener) {.allocator}
-	defer collections.array_destroy(&stack)
+fold_delimiter_scan :: proc(rows: []Row, ranges: ^collections.Array(folding.Range), stack: ^collections.Array(Fold_Opener)) -> bool {
+	ranges.count, stack.count = 0, 0
 	declaration   := -1
 	last_hideable := -1
 
@@ -45,7 +27,8 @@ fold_delimiter_scan :: proc(rows: []Row, spans: []Fold_Span, allocator: Allocato
 			declaration = row.declaration
 			stack.count = 0
 		}
-		if row.kind != .Name && fold_fixed(row) do continue
+		fixed := fold_fixed(row)
+		if row.kind != .Name && fixed do continue
 
 		last_code := len(row.runs) - 1
 
@@ -70,221 +53,117 @@ fold_delimiter_scan :: proc(rows: []Row, spans: []Fold_Span, allocator: Allocato
 					continue
 				}
 				stack.count -= 1
+				if opener.range_index < 0 do continue
 
 				// A continuation or other suffix needs its closing row.
 				stop := index
-				if run_index == last_code && !fold_fixed(row) do stop += 1
-				if opener.row >= index do continue
-				if stop == index && last_hideable <= opener.row do continue
-				if stop < spans[opener.row].stop do continue
-				spans[opener.row] = {close_row = index, .stop}
-				found = true
+				if run_index == last_code && !fixed do stop += 1
+				range := &ranges.data[opener.range_index]
+				if stop == index && last_hideable <= range.first do continue
+				if stop < range.stop do continue
+				range.closing, range.stop = index, stop
+				continue
 			case: continue
 			}
-			if closer != 0 && collections.array_append(&stack, { row = index, .closer }) != .None do return false, false
+			if collections.array_append(stack, { range_index = -1, .closer }) != .None do return false
 		}
 
-		if !fold_fixed(row) do last_hideable = index
+		// Record only openers that can match a delimiter on a later row.
+		if stack.count > 0 && stack.data[stack.count - 1].range_index < 0 {
+			range_index := ranges.count
+			if collections.array_append(ranges, { first = index }) != .None do return false
+
+			for position := stack.count - 1; position >= 0 && stack.data[position].range_index < 0; position -= 1 {
+				stack.data[position].range_index = range_index
+			}
+		}
+
+		if !fixed do last_hideable = index
 	}
 
-	return found, true
-}
+	// Remove unmatched openers while keeping the order of the opening rows.
+	count := 0
 
-@(private = "file")
-fold_build :: proc(nodes: []Fold_Node, rows: []Row, node: int) {
-	span := len(rows)
-	nodes[node].visible = span
-	if span == 1 {
-		nodes[node].fixed = 1 if fold_fixed(rows[0]) else 0
-		return
+	for range in ranges.data[:ranges.count] {
+		if range.stop == 0 do continue
+		ranges.data[count] = range
+		count += 1
 	}
-	half := span / 2
-	// A subtree with half leaves takes 2 * half - 1 nodes.
-	left, right := node + 1, node + 2 * half
-	fold_build(nodes, rows[:half], left)
-	fold_build(nodes, rows[half:], right)
-	nodes[node].fixed = nodes[left].fixed + nodes[right].fixed
+
+	ranges.count = count
+	return true
 }
 
 prepare_folds_index :: proc(view: ^Projection, allocator: Allocator) -> bool {
-	count := len(view.rows)
-	if count < 2 {
-		view.folds = {}
-		return true
+	builder, error := folding.begin(len(view.rows), allocator)
+	if error != .None do return false
+	defer folding.cancel(&builder)
+	if len(view.rows) >= 2 {
+		ranges := collections.Array(folding.Range) {allocator = os.heap_allocator()}
+		stack  := collections.Array(Fold_Opener) {allocator = os.heap_allocator()}
+		defer collections.array_destroy(&ranges)
+		defer collections.array_destroy(&stack)
+		if !fold_delimiter_scan(view.rows, &ranges, &stack) do return false
+		if folding.replace(&builder, 0, len(view.rows), ranges.data[:ranges.count]) != .None do return false
 	}
-	spans, spans_error := memory.make_slice(Fold_Span, count, allocator)
-	if spans_error != .None do return false
-	found, ok := fold_delimiter_scan(view.rows, spans, allocator)
-	if !found || !ok {
-		memory.free_slice(spans, allocator)
-		if ok do view.folds = {}
-		return ok
-	}
-	nodes, nodes_error := memory.make_slice(Fold_Node, 2 * count - 1, allocator)
-	if nodes_error != .None {
-		memory.free_slice(spans, allocator)
-		return false
-	}
-	fold_build(nodes, view.rows, 0)
-	view.folds = {.spans, .nodes}
+
+	index, finish_error := folding.finish(&builder, view.rows, fold_fixed)
+	if finish_error != .None do return false
+	view.folds = index
 	return true
 }
 
 @(private)
 rename_folds :: proc(before, view: ^Projection, old_code, new_code: []Graph_Code, changed: []bool, same_layout: bool, allocator: Allocator) -> bool {
-	old   := before.folds
-	count := len(view.rows)
-	spans, spans_error := memory.make_slice(Fold_Span, count, allocator)
-	if spans_error != .None do return false
-	found := len(old.spans) != 0
-	nodes: []Fold_Node
-	if same_layout && found {
-		_ = copy(spans, old.spans)
-		nodes, spans_error = slice.clone(old.nodes, allocator)
-		if spans_error != .None do return false
-	}
+	old := &before.folds
+	builder, error := folding.reuse(old, allocator) if same_layout else folding.begin(len(view.rows), allocator)
+	if error != .None do return false
+	defer folding.cancel(&builder)
+	ranges := collections.Array(folding.Range) {allocator = os.heap_allocator()}
+	stack  := collections.Array(Fold_Opener) {allocator = os.heap_allocator()}
+	defer collections.array_destroy(&ranges)
+	defer collections.array_destroy(&stack)
 
 	for first in before.symbols.rows {
-		slot    := before.rows[first].declaration
-		start   := view.headings[slot]
-		rebuild := changed == nil || changed[slot]
-		if !rebuild && (same_layout || len(old.spans) == 0) do continue
-		block := spans[start:start + new_code[slot].count]
-		if rebuild {
-			for &span in block do span = {}
+		slot  := before.rows[first].declaration
+		start := view.headings[slot]
+		count := new_code[slot].count
 
-			matched, ok := fold_delimiter_scan(view.rows[start:start + len(block)], block, allocator)
-			if !ok do return false
-			found = found || matched
-		} else {
-			_ = copy(block, old.spans[first:first + old_code[slot].count])
+		if changed == nil || changed[slot] {
+			if !fold_delimiter_scan(view.rows[start:start + count], &ranges, &stack) do return false
+			error = folding.replace(&builder, start, count, ranges.data[:ranges.count], old, first, old_code[slot].count)
+		} else if !same_layout {
+			error = folding.move(&builder, start, old, first, count)
 		}
-
-		for &span, offset in block {
-			previous := Fold_Span {}
-			if len(old.spans) != 0 && offset < old_code[slot].count do previous = old.spans[first + offset]
-			if span.stop != 0 {
-				if rebuild {
-					span.close_row += start
-					span.stop      += start
-					span.closed     = previous.closed && span.stop - start == previous.stop - first &&
-					span.close_row - start == previous.close_row - first
-				} else {
-					span.close_row += start - first
-					span.stop      += start - first
-				}
-			}
-			if len(nodes) != 0 && previous.closed && !span.closed do fold_cover(nodes, 0, 0, count, start + offset + 1, previous.stop, -1)
-		}
+		if error != .None do return false
 	}
 
-	view.folds = {}
-	if !found do return true
-	if len(nodes) == 0 {
-		nodes, spans_error = memory.make_slice(Fold_Node, 2 * count - 1, allocator)
-		if spans_error != .None do return false
-		fold_build(nodes, view.rows, 0)
-
-		for span, row in spans do if span.closed do fold_cover(nodes, 0, 0, count, row + 1, span.stop, 1)
-	}
-	view.folds = {.spans, .nodes}
+	index, finish_error := folding.finish(&builder, view.rows, fold_fixed)
+	if finish_error != .None do return false
+	view.folds = index
 	return true
-}
-
-@(private = "file")
-fold_cover :: proc(nodes: []Fold_Node, node, first, stop, from, to, delta: int) {
-	if from <= first && stop <= to {
-		nodes[node].covers += delta
-	} else {
-		middle := first + (stop - first) / 2
-		if from < middle do fold_cover(nodes, node + 1, first, middle, from, to, delta)
-		if to > middle do fold_cover(nodes, node + 2 * (middle - first), middle, stop, from, to, delta)
-	}
-
-	// Each fold covers the same nodes when it closes and opens.
-	// Keep child counts so an outer fold cannot erase a nested fold.
-	if nodes[node].covers > 0 {
-		nodes[node].visible = nodes[node].fixed
-	} else if stop - first == 1 {
-		nodes[node].visible = 1
-	} else {
-		nodes[node].visible = nodes[node + 1].visible + nodes[node + 2 * ((stop - first) / 2)].visible
-	}
 }
 
 fold_count :: proc(view: ^Projection) -> int {
-	if len(view.folds.nodes) == 0 do return len(view.rows)
-	return view.folds.nodes[0].visible
+	return folding.visible_count(&view.folds)
 }
 
 fold_row :: proc(view: ^Projection, visible: int) -> int {
-	if visible < 0 || visible >= fold_count(view) do return -1
-	nodes := view.folds.nodes
-	if len(nodes) == 0 do return visible
-	first, stop, node := 0, len(view.rows), 0
-	position := visible
-	covered  := false
-
-	for stop - first > 1 {
-		covered = covered || nodes[node].covers > 0
-		middle := first + (stop - first) / 2
-		left   := nodes[node + 1]
-		count  := left.fixed if covered else left.visible
-		if position < count {
-			stop  = middle
-			node += 1
-		} else {
-			position -= count
-			node     += 2 * (middle - first)
-			first     = middle
-		}
-	}
-
-	return first
+	return folding.row_at(&view.folds, visible)
 }
 
 fold_position :: proc(view: ^Projection, row: int) -> int {
-	if row < 0 || row >= len(view.rows) do return -1
-	nodes := view.folds.nodes
-	if len(nodes) == 0 do return row
-	first, stop, node := 0, len(view.rows), 0
-	position := 0
-	covered  := false
-
-	for stop - first > 1 {
-		covered = covered || nodes[node].covers > 0
-		middle := first + (stop - first) / 2
-		if row < middle {
-			stop  = middle
-			node += 1
-		} else {
-			left     := nodes[node + 1]
-			position += left.fixed if covered else left.visible
-			node     += 2 * (middle - first)
-			first     = middle
-		}
-	}
-
-	if (covered || nodes[node].covers > 0) && nodes[node].fixed == 0 do return -1
-	return position
+	return folding.position_of(&view.folds, row)
 }
 
-// The closing row can remain visible if it contains a suffix.
 fold_end :: proc(view: ^Projection, row: int) -> int {
-	if row < 0 || row >= len(view.folds.spans) do return -1
-	span := view.folds.spans[row]
-	return span.close_row if span.stop != 0 else -1
+	return folding.closing_row(&view.folds, row)
 }
 
 fold_closed :: proc(view: ^Projection, row: int) -> bool {
-	return fold_end(view, row) >= 0 && view.folds.spans[row].closed
+	return folding.closed(&view.folds, row)
 }
 
 fold_toggle :: proc(view: ^Projection, row: int) -> bool {
-	if fold_end(view, row) < 0 do return false
-	span       := &view.folds.spans[row]
-	span.closed = !span.closed
-	delta      := 1 if span.closed else -1
-	fold_cover(view.folds.nodes, 0, 0, len(view.rows), row + 1, span.stop, delta)
-	return true
+	return folding.toggle(&view.folds, row)
 }

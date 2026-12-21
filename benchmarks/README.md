@@ -40,7 +40,9 @@ The summaries include the first edit. For 12 samples, the median averages the si
 The nearest-rank p95 is the maximum. These operations share a working copy, unlike the independent publication trials.
 Alternating two names or integers measures exact inverses after the first edit. A separate trial uses 12 distinct names.
 It restores the original spelling only at the last step. Use this trial to measure renames without immediate reversal.
-It then undoes six edits and makes a different edit. Compare the total for those seven operations as well as the final edit alone.
+After the distinct names trial, the worker focuses on `analyzer_registry` and restores the whole graph nine times.
+Both times include projection and index construction. Each step checks the selected occurrence and the number of visible declarations.
+The alternating trials also undo six edits and make a different edit. Compare the total for those seven operations as well as the final edit alone.
 An evicted index can delay the final edit. The graph, index and projection columns measure allocations separately.
 
 The history trial checks 1,024 merges and 1,024 fast-forwards in memory. The compaction trial removes superseded draft saves.
@@ -84,6 +86,21 @@ For distinct names, the worker still checks the program and copies rows into a s
 On the alternating run including navigation, peak display allocations rose from 319,829,024 to 327,169,056 bytes.
 In a separate comparison after each edit, a fresh check matched 69,839 scalars, 13,308 declarations and 92,574 references.
 The exported inputs and the projection of 340,841 rows matched the previous worker at every step.
+
+### Editor indexes
+
+Compare the three standard library indexes against `636ad8d1` with the same navigation trial in both workers.
+Use the 596-file database and CPU 6 as above. Alternate the starting worker across three pairs.
+Each value is the median of three trial medians in milliseconds.
+
+| Worker operation | Previous | Standard library indexes |
+| --- | ---: | ---: |
+| Focus on 39 of 13,308 declarations | 39.75 | 38.38 |
+| Restore all declarations | 368.91 | 343.29 |
+| Rename with 12 distinct names | 340.52 | 341.51 |
+
+The return to the whole graph includes a reusable highlight buffer. The rename timings overlap across trials.
+Peak display allocations in the repeated rename trial fell from 327,169,056 to 325,071,904 bytes.
 
 ## Unicode throughput
 

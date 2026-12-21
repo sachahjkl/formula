@@ -118,6 +118,16 @@ The UI and command line call the workspace. A generated editor driver can still 
 
 ## Module ownership
 
+The three editor indexes operate on local slots and row numbers. They need no compiler or window state.
+The editor supplies names, origins and delimiter information. Keep syntax highlighting and row construction in the editor.
+Build and update indexes on the worker. Use caller storage. Preserve the active index until a replacement succeeds.
+An incremental rename must give the same order and visibility as a full rebuild with the same closed folds.
+Run each index test in a tree with only the standard library and the test source.
+Focus follows outgoing links from one declaration. Build temporary adjacency lists before filtering hidden declarations.
+Leave the input edges in place. The editor needs their target order for caller rows.
+Keep one highlight buffer per projection. Growing the origin table can fill the temporary arena's current chunk.
+Resetting to that point for each declaration then allocates and frees a new chunk for each highlight pass.
+
 Use one parent for repeated domain names. Import the leaf and name the module after that leaf.
 For example, `#import "std:binary/git/tree"` exposes `tree.commit_tree`. If a local `pack` shadows the import, use `git_pack :: #import "std:binary/git/pack"`.
 A prefix check can report candidates. A maintainer decides whether a shared concept exists.
@@ -136,7 +146,7 @@ Keep `*_linux.fm`, `*_windows.fm`, `*_modus.fm` and other platform suffixes. A s
 | `src/structured/merge.fm`, `src/commands/source_graph.fm` | `std:lang/source/merge`: three-way operations and conflict IDs. The workspace authenticates inputs, replays children and checks the result. |
 | `src/structured/reach.fm` | `std:lang/source/query`: callers, dependencies, trace and ownership over supplied references. |
 | `std:lang/source/workspace` | Verify branch transitions, project the revision DAG and compact draft history. `std:storage/database` owns the physical log. `std:devenv/history` finds the common ancestor. |
-| `src/source_view/{dependencies,symbols,folds}.fm` | Extract reusable indexes to `std:devenv/{dependencies,symbols,folding}`. Keep Formula-specific row construction in the workspace. |
+| `std:devenv/{dependencies,symbols,folding}` | Rank links, search symbol prefixes and map visible rows. Keep Formula-specific adapters in `src/source_view`. |
 | `src/source_view/{worker,graph_worker,graph_projection,model}.fm` | Coordinate selection by ID, validation, transactions, query results, invalidation and immutable projections. `std:devenv/history` owns local undo and redo. |
 | `src/source_view/{canvas,connection,map,zoom,panels,style,view}.fm` | `src/source/view`: application layout, commands, menus, theme and camera. Evaluate `std:ui/{graph,code}` for reusable rendering. Check Trame first for controls shared by Froment applications. |
 
