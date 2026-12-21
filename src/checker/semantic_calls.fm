@@ -40,6 +40,26 @@ Resolved_Operation :: struct {
 	symbol:  u32,
 }
 
+@(private)
+Primitive_Signature :: struct {
+	result:     u8,
+	parameters: [3]u8,
+}
+
+@(private = "file")
+primitive_signature :: proc(p: ^Program, base, parameters: u32, result: Type_Id) -> (signature: Primitive_Signature) {
+	if parameters > u32(len(signature.parameters)) || result < TYPE_BOOL || result > TYPE_STRING do return {}
+	signature.result = u8(result)
+
+	for slot in 0..<parameters {
+		type := p.locals[base + slot].type_id
+		if type < TYPE_BOOL || type > TYPE_STRING do return {}
+		signature.parameters[slot] = u8(type)
+	}
+
+	return
+}
+
 @(private = "file")
 Operation_Scratch :: struct {
 	resolved: [32]Resolved_Operation,
@@ -69,6 +89,7 @@ semantic_value :: proc(p: ^Program, type: Type_Id) -> Semantic_Value {
 // An incomplete condition never contributes a prefix of one of its arms.
 @(private = "file")
 Semantic_Trace :: struct {
+	external:        bool,
 	callee_rejected: bool,
 	body:       ^Body_Checker,
 	file:       ^Source_File,
@@ -90,6 +111,7 @@ trace_operation :: proc(trace: ^Semantic_Trace, kind: Semantic_Operation_Kind, n
 	trace.count   += 1
 	operation.kind = kind
 	operation.node = node
+	if kind == .Call || kind == .Constant do trace.external = true
 	#partial switch kind {
 	case .Read, .Write, .Declare:
 		target  := file.ast.nodes[node].a if kind == .Declare else node
@@ -246,8 +268,10 @@ trace_statement :: proc(trace: ^Semantic_Trace, current: u32, depth: int) -> boo
 
 // Resolve the complete block before publishing even its first binding. A miss can still use check_stmt.
 @(private = "file")
-resolve_operations :: proc(body: ^Body_Checker, operations: []Semantic_Operation, base, parameters: u32, expected: Type_Id, scratch: ^Operation_Scratch) -> (resolved: []Resolved_Operation, ok: bool) {
-	p    := body.program
+resolve_operations :: proc(body: ^Body_Checker, operations: []Semantic_Operation, base, parameters: u32, expected: Type_Id, scratch: ^Operation_Scratch, previous: Primitive_Signature) -> (resolved: []Resolved_Operation, ok: bool) {
+	p := body.program
+	// A nil result on success means that every type is already a primitive in the trace.
+	if previous.result != 0 do return nil, previous == primitive_signature(p, base, parameters, expected)
 	file := &p.files[body.file_index]
 	locals: []Type_Id
 	if len(operations) <= len(scratch.resolved) {
@@ -324,15 +348,14 @@ resolve_operations :: proc(body: ^Body_Checker, operations: []Semantic_Operation
 }
 
 @(private = "file")
-apply_operations :: proc(body: ^Body_Checker, operations: []Semantic_Operation, resolved: []Resolved_Operation) {
+apply_operations :: proc(body: ^Body_Checker, operations: []Semantic_Operation, resolved: []Resolved_Operation, base: u32) {
 	p    := body.program
 	file := &p.files[body.file_index]
 	branches: [TRACE_CONDITION_LIMIT]Flow_Branches = ---
 	depth := 0
 
 	for operation, index in operations {
-		node  := &file.ast.nodes[operation.node]
-		value := &resolved[index]
+		node := &file.ast.nodes[operation.node]
 		switch operation.kind {
 		case .Condition:
 			p.semantic_queries.stats.branches += 1
@@ -358,11 +381,19 @@ apply_operations :: proc(body: ^Body_Checker, operations: []Semantic_Operation, 
 		case .Return:
 			if body.warnings do body.flow.reachable = false
 		case .Constant:
+			value := &resolved[index]
 			syntax_record_use(p, body.file_index, operation.node, value.symbol)
 			file.node_symbols[operation.node]   = value.symbol
 			file.node_types[operation.node]     = value.type_id
 			p.semantic_queries.stats.constants += 1
 		case .Read, .Write, .Literal, .Binary:
+			value: Resolved_Operation
+			if resolved != nil {
+				value = resolved[index]
+			} else {
+				value.type_id = operation.data.typed.value.primitive
+				if operation.kind == .Read || operation.kind == .Write do value.symbol = LOCAL_SYMBOL_BASE + base + operation.data.typed.slot
+			}
 			if body.warnings && operation.kind == .Read {
 				slot := flow_binding_of(body, value.symbol)
 				if slot != FLOW_NO_BINDING do body_binding_use(body, &body_bindings(body)[slot])
@@ -371,6 +402,7 @@ apply_operations :: proc(body: ^Body_Checker, operations: []Semantic_Operation, 
 			file.node_symbols[operation.node] = value.symbol
 			file.node_types[operation.node]   = value.type_id
 		case .Call:
+			value := &resolved[index]
 			syntax_record_use(p, body.file_index, node.a, value.symbol)
 			signature := p.symbols[value.symbol].type_id
 			file.node_symbols[node.a] = value.symbol
@@ -383,7 +415,7 @@ apply_operations :: proc(body: ^Body_Checker, operations: []Semantic_Operation, 
 		case .Declare:
 			program_set_place(p, body.file_index, node.token)
 			name  := node_tok_text(p, body.file_index, file.ast.nodes[node.a].token)
-			type  := value.type_id
+			type  := resolved[index].type_id if resolved != nil else operation.data.typed.value.primitive
 			local := body_add_variable(body, name, type)
 			if body.flow.on do flow_declare(body, local, node.a, node.c)
 			file.node_symbols[node.a]       = LOCAL_SYMBOL_BASE + local
@@ -411,14 +443,16 @@ semantic_call_block :: proc(body: ^Body_Checker, block: u32) -> bool {
 	diagnostics := p.diagnostic_count
 	cycles      := p.cycle_count
 	operations: []Semantic_Operation
+	primitive: Primitive_Signature
 	shared: ^Semantic_Entry
 	scratch: Operation_Scratch = ---
 	if entry, found := semantic_find(p, body.file_index, key); found && entry.details != nil && len(entry.details.operations) != 0 {
 		saved := entry.details
 		if queries.files[body.file_index].unchanged && saved.value == i64(parameters) {
-			if resolved, valid := resolve_operations(body, saved.operations, base, parameters, results.type_id, &scratch); valid {
+			if resolved, valid := resolve_operations(body, saved.operations, base, parameters, results.type_id, &scratch, saved.signature); valid {
+				primitive = saved.signature
 				body_push_scope(body)
-				apply_operations(body, saved.operations, resolved)
+				apply_operations(body, saved.operations, resolved, base)
 				operations = saved.operations
 				last      := operations[len(operations) - 1]
 				if file.ast.nodes[last.node].next != parser.NO_NODE {
@@ -468,7 +502,8 @@ semantic_call_block :: proc(body: ^Body_Checker, block: u32) -> bool {
 		}
 
 		if trace.count != count do return true
-		if _, valid := resolve_operations(body, operations, base, parameters, results.type_id, &scratch); !valid do return true
+		if _, valid := resolve_operations(body, operations, base, parameters, results.type_id, &scratch, {}); !valid do return true
+		if !trace.external do primitive = primitive_signature(p, base, parameters, results.type_id)
 	}
 	if p.error_count == 0 && p.diagnostic_count == diagnostics && p.cycle_count == cycles && !p.table_full {
 		if shared != nil {
@@ -478,7 +513,7 @@ semantic_call_block :: proc(body: ^Body_Checker, block: u32) -> bool {
 		retained, allocated := memory.arena_allocate_slice(queries.arena, Semantic_Operation, len(operations))
 		if !allocated do return true
 		_ = copy(retained, operations)
-		semantic_save(p, key, {operations = retained, value = i64(parameters)})
+		semantic_save(p, key, {operations = retained, value = i64(parameters), signature = primitive})
 	}
 	return true
 }

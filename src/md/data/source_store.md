@@ -686,7 +686,7 @@ A different visit order can lose a hit. It cannot suppress a new block. On a hit
 Each child owns its rejection records. Reading the same parent from two children must not consume the parent's cursor.
 Use two 16-bit slots per record. Reserve zero for the end of a chain. If the block or record number exceeds 65535,
 scan normally. Never truncate a slot. This bounds the live record payload to 256 KiB without limiting source size.
-An empty range excludes ordinary keys only. Tagged return keys still need the search across files.
+An empty range excludes ordinary keys only. Tagged condition keys still need the search across files.
 For expressions such as `count < LIMIT` and `count - LIMIT`, classify the identifiers from the checked bindings, never from their spelling.
 Require an integer parameter and an evaluated integer constant of the current module. Either operand can name the constant.
 Resolve the name again from the caller file. Compare the public declaration identity, declared type, parameter type
@@ -730,7 +730,7 @@ binary expressions with two integer literals and the directives above. A conditi
 `#config` with an optional logical negation. A stored answer never suppresses a failed check.
 Sort compact answers by file and node at publication. Each entry holds the primitive types.
 Compare the file digest and node count once per child. Limit ordinary lookups to that file's sorted range.
-Tagged condition and binding keys occupy a separate tail of the same array.
+Tagged condition keys occupy a separate tail of the same array.
 Only answers with observations, a condition value or block operations need a separate record.
 Never put an arena pointer from a parent into the child index. Rebuild the record in the child's arena.
 Index scope targets by the public token's origin file and local ID. Reserve one slot per token of each input file.
@@ -821,6 +821,12 @@ The two executables must match for each configuration. Changing that configurati
 Only direct calls with one result and all arguments present qualify. Each input must name a parameter or a preceding local.
 The retained operations describe primitive values and pointers or slices of primitive elements.
 Keep the field type or parameter type kind in the compact entry. These numbers fit beside the four primitive type slots.
+Use the ordinary file and expression key for a direct parameter or context return. In an unchanged file, an identifier
+or selector at the root of a return cannot also be a block or a scalar expression of another kind.
+For a trace with only primitive parameters, primitive locals and no external reads or calls, validate the signature once.
+The initial capture still validates every operation. A changed parameter or result invalidates the entire saved sequence.
+The checked operand types are then fixed by the same syntax and signature. Rebuild local symbols from the current base.
+Use the same flow operations and ordinary suffix in both paths. Never store a program-local type or binding in the shortcut.
 Reserve a separate answer for variable observations, constant values and operation sequences.
 Resolve short sequences in caller-owned scratch space. A nested check must not overwrite an outer procedure's bindings.
 Keep the arena path for longer sequences. An operation trace contains no program or source pointers.
@@ -1365,6 +1371,58 @@ Whole-body coverage stayed at 40/39/40 and 18/17/17/17/18 respectively. Both ret
 
 The memory reduction applies to the child index. It does not measure total process memory.
 Paired overhead fell, but the separate incremental medians rose on both workloads. The results do not establish an overall speedup.
+
+### Parameter returns and primitive prefixes
+
+The compiler's only reused prefix is in heap_slab_class_for_bytes. Eleven guards compare required_bytes with integer thresholds.
+Each guard produced Read, Literal, Binary, Condition, Literal, Return and Join. All 77 operations depend on one parameter and one result.
+The ordinary suffix starts at the negative return. Resume in the fixture also declares locals and writes third before its ordinary suffix.
+
+On capture, resolve the whole sequence first. Store the result and up to three parameter types in four bytes.
+Zero in the result slot selects full resolution. Use it for other signatures and for traces containing a call or module constant.
+Check the parameter count independently. Compare all recorded types with current types before applying the first operation.
+On a match, read primitive types from the trace and add relative local slots to the current procedure's base.
+Use the ordinary flow journal for both paths. Preserve the signature when copying an answer between arenas.
+
+For a direct parameter return, search the file range instead of the full array. Check the current parameter's declared type and using flag.
+Compare the local name with the returned identifier. Verify the current local type, parameter flag and result kind.
+Only compact entries with a nonzero result kind omit the directive observation comparison.
+
+The regression defines Counter in a sibling file. Relay returns its Counter parameter. Guarded compares it with four integer literals.
+The suffix calls relay and adds one. Change Counter from int to u64 with UNSIGNED. The caller file stays identical.
+The first child must lose both hits. A second child with the same definition must recover both.
+Removing the signature comparison caused different ELF bytes and two prefix hits instead of one in both debug and release.
+
+Compare 02afa49c with this change using the preceding per-body protocol. The same 876 samples matched in each version.
+The table gives median counter ticks. Validation includes dispatch and lookup. Total replay includes the ordinary suffix for prefixes.
+
+| Corpus and path | Validation before | Validation after | Replay before | Replay after | Slower before | Slower after |
+|---|---:|---:|---:|---:|---:|---:|
+| Compiler, prefix | 4,785 | 707 | 7,912 | 3,773 | 12/12 | 0/12 |
+| Compiler, parameter | 1,298 | 1,073 | 1,421 | 1,295 | 46/48 | 45/48 |
+| Compiler, whole trace | 2,445 | 1,677 | 3,716 | 3,076 | 172/204 | 165/204 |
+| Fixture, prefix | 1,544 | 644 | 9,144 | 7,250 | 32/40 | 20/40 |
+| Fixture, parameter | 828 | 759 | 1,096 | 939 | 17/20 | 13/20 |
+| Fixture, whole trace | 1,178 | 943 | 2,177 | 1,938 | 100/216 | 105/216 |
+
+The compiler prefix won all twelve pairs, but these repeat one procedure across three revisions.
+The clean parameter return still took only 485 ticks on the compiler. Even the reduced validation cost exceeds that.
+
+Remove all probes. Repeat eight alternating rounds and three separate counter runs on core 6.
+All 48 compiler and 80 fixture comparisons matched diagnostics, scopes, references and ELF bytes.
+The compiler retained 40/39/40 whole bodies and one prefix. The fixture retained 18/17/17/17/18 whole bodies and two prefixes.
+
+| Median or count | Compiler before | Compiler after | Fixture before | Fixture after |
+|---|---:|---:|---:|---:|
+| Clean check | 163.008 ms | 162.703 ms | 1.577 ms | 1.557 ms |
+| Incremental check | 163.993 ms | 163.210 ms | 1.598 ms | 1.556 ms |
+| Paired check overhead | 0.726 ms | 0.573 ms | 0.066 ms | 0.002 ms |
+| Paired check and index overhead | 0.776 ms | 0.496 ms | 0.097 ms | 0.040 ms |
+| Slower than clean | 20/24 | 17/24 | 22/40 | 20/40 |
+| Extra child bytes through indexing | 47,648 | 47,648 | 3,474 | 3,506 |
+| User instructions per sequence | 75,242,653,370 | 75,242,564,131 | 1,410,411,926 | 1,410,353,658 |
+
+Both incremental medians fell. Neither workload consistently beats a clean check.
 
 ### Replay measurements on the compiler
 
