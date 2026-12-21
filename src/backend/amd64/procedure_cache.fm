@@ -2,6 +2,9 @@
 
 encoder :: #import "std:arch/amd64"
 #import "base:intrinsics"
+#import "std:collections"
+#import "std:lang/lexer"
+#import "std:memory"
 #import "std:lang/parser"
 #import "../../backend"
 #import "../../buildcache"
@@ -203,16 +206,150 @@ leaf_key :: proc(cg: ^backend.Codegen, function: ^ir.Ir_Function, procedure: ^ch
 	return key, true
 }
 
+@(private = "file")
+cache_candidate :: proc(cg: ^backend.Codegen, id: u32) -> bool {
+	program := cg.program
+	symbol  := &program.symbols[id]
+	return program.replacement_roots == nil && !cg.is_entry_main && cg.machine == program.machine && cg.stack_frames == nil &&
+	symbol.simd_bytes == 0 && !symbol.is_export && !symbol.is_init && !symbol.is_test && !symbol.is_cold &&
+	!symbol.uses_context && !symbol.has_push_context && !symbol.calls_indirect_ctx &&
+	symbol.kind_data.procedure.closure_info_id == 0 && checker.contract_flags(program, id) == 0
+}
+
+@(private = "file")
+checked_integer :: proc(type: checker.Type_Id) -> bool {
+	return type >= checker.TYPE_BOOL && type <= checker.TYPE_UINTPTR
+}
+
+// Use current local slots rather than the absolute indexes assigned by the checker workers.
+@(private = "file")
+checked_binding :: proc(key: ^buildcache.Cache_Hash, program: ^checker.Program, symbol: ^checker.Symbol_Info, binding: u32) -> bool {
+	if binding >= checker.LOCAL_SYMBOL_BASE {
+		local := binding - checker.LOCAL_SYMBOL_BASE
+		first := symbol.kind_data.procedure.first_local
+		if local < first || local - first >= symbol.kind_data.procedure.local_count do return false
+		buildcache.cache_hash_u64(key, u64(checker.LOCAL_SYMBOL_BASE + local - first))
+		return true
+	}
+	if binding == 0 || binding >= program.symbol_count do return false
+	target := &program.symbols[binding]
+	if target.kind != .Const || target.removed || target.alias_target != 0 || target.const_wide ||
+	!target.const_evaluated || target.const_is_load || target.marks & checker.SYMBOL_MARK_WEAK_IMPORT != 0 ||
+	(!checked_integer(target.type_id) && target.type_id != checker.TYPE_UNTYPED_INT) do return false
+	buildcache.cache_hash_u64(key, u64(target.type_id))
+	buildcache.cache_hash_u64(key, u64(target.file_index) | (u64(target.decl_node) << 32))
+	buildcache.cache_hash_u64(key, u64(target.kind_data.constant.value))
+	return true
+}
+
+@(private = "file")
+checked_body_key :: proc(cg: ^backend.Codegen, id: u32, abi: Abi_Descriptor) -> (key: buildcache.Cache_Hash, ok: bool) {
+	program := cg.program
+	if !cache_candidate(cg, id) || cg.source_places.allocator.procedure != nil do return
+	declaration := procedure_cache_declaration(program, id)
+	if declaration == nil do return
+	symbol := &program.symbols[id]
+	file   := program.files[symbol.file_index]
+	if !file.source_input || file.origin_file != symbol.file_index || file.has_decl_insert do return
+	procedure  := &program.types[symbol.type_id]
+	convention := procedure.calling_convention
+	returns    := procedure.kind_data.procedure_returns
+	if procedure.kind != .Proc || (convention != .Formula && convention != .Contextless) ||
+	procedure.is_c_vararg || procedure.is_noreturn || returns.count != 1 || !checked_integer(returns.type_id) ||
+	program.fields[returns.first_field].flags != {} || program.fields[returns.first_field].name != "" ||
+	!checker.abi_descriptor_equal(abi, abi_descriptor_for(convention, .Linux)) do return
+
+	key = cg.procedure_cache.key
+	buildcache.cache_hash_string(&key, "workspace checked body")
+	buildcache.cache_hash_u64(&key, declaration.flags)
+	buildcache.cache_hash_u64(&key, u64(convention) | (u64(returns.type_id) << 8) | (u64(procedure.is_pure) << 32) | (u64(cg.has_ctx_runtime) << 33))
+	locals := &symbol.kind_data.procedure
+	if locals.local_count < procedure.field_count do return
+	buildcache.cache_hash_u64(&key, u64(procedure.field_count) | (u64(locals.local_count) << 32))
+
+	for index in u32(0)..<locals.local_count {
+		local := &program.locals[locals.first_local + index]
+		if !checked_integer(local.type_id) || local.is_param != (index < procedure.field_count) ||
+		local.static_symbol != 0 || local.is_ref || local.is_soa_ref || local.holds_local_closure || local.zip_count != 0 do return
+		if local.is_param {
+			field := &program.fields[procedure.first_field + index]
+			if field.flags != {} || field.type_id != local.type_id || local.param_index != index do return
+		}
+		buildcache.cache_hash_u64(&key, u64(local.type_id) | (u64(.No_Alias in local.flags) << 32))
+	}
+
+	// Follow actual edges: edits can move nodes outside the parser's original allocation range.
+	pending := collections.Array(u32) {allocator = memory.arena_allocator(&cg.ssa_arena)}
+	if collections.array_append(&pending, declaration.c) != .None do return
+	remaining := file.ast.node_count
+
+	for pending.count > 0 {
+		slot, _ := collections.array_pop(&pending)
+		if remaining == 0 || slot >= file.ast.node_count do return
+		remaining -= 1
+		node      := &file.ast.nodes[slot]
+		type      := file.node_types[slot]
+		binding   := file.node_symbols[slot]
+		if node.attribute_metadata != 0 || (!checked_integer(type) && type != checker.TYPE_INVALID &&
+			type != checker.TYPE_VOID && type != checker.TYPE_UNTYPED_INT && type != checker.TYPE_UNTYPED_BOOL) do return
+		#partial switch node.kind {
+		case .Field, .Expr_Ident:
+			if !checked_binding(&key, program, symbol, binding) do return
+		case .Stmt_Block, .Stmt_Return, .Stmt_If, .If_Clause, .Stmt_For, .Stmt_Assign, .Stmt_Var_Decl,
+			.Expr_Int, .Expr_Bool, .Expr_Unary, .Expr_Binary:
+			if binding != 0 do return
+		case: return
+		}
+		token := file.ast.tokens[node.token]
+		buildcache.cache_hash_u64(&key, u64(node.kind) | (u64(type) << 16) | (u64(token.kind) << 32))
+		buildcache.cache_hash_u64(&key, node.flags)
+		buildcache.cache_hash_string(&key, lexer.token_text(file.ast.source, token))
+		mask := parser.node_child_mask(node.kind)
+
+		for child, position in u32.[node.a, node.b, node.c, node.d, node.next] {
+			if child == 0 || (position < 4 && mask & (u8(1) << u8(position)) == 0) do continue
+			if collections.array_append(&pending, child) != .None do return
+		}
+
+		buildcache.cache_hash_u64(&key, u64(node.a) | (u64(node.b) << 32))
+		buildcache.cache_hash_u64(&key, u64(node.c) | (u64(node.d) << 32))
+		buildcache.cache_hash_u64(&key, u64(slot) | (u64(node.next) << 32))
+	}
+
+	return key, true
+}
+
+// Only the normal leaf path can publish a checked key, after confirming the lowered graph and patches.
+@(private)
+restore_checked_body :: proc(cg: ^backend.Codegen, id: u32, abi: Abi_Descriptor) -> bool {
+	key    := checked_body_key(cg, id, abi) or_return
+	result := cg.procedure_result
+	result.checked = true
+	result.key     = key
+
+	for multiple in bool.[false, true] {
+		tagged := key
+		buildcache.cache_hash_u64(&tagged, u64(multiple))
+		code, patches := buildcache.procedure_cache_lookup(cg.procedure_cache.table, tagged)
+		if len(code) == 0 || len(patches) != 0 || len(code) > int(cg.code.capacity - cg.code.length) do continue
+		encoder.buffer_append_bytes(&cg.code, code)
+		result.key        = tagged
+		result.valid      = true
+		result.reused     = true
+		result.multiblock = multiple
+		return true
+	}
+
+	return false
+}
+
 // The lowered block must contain every input to the optimizer and selector except the fixed machine and scalar ABI.
 // In particular, an integer-width value does not suffice: an address can have the same IR type.
 @(private = "file")
 procedure_key :: proc(cg: ^backend.Codegen, function: ^ir.Ir_Function, abi: Abi_Descriptor, calls: ^Procedure_Calls) -> (key: buildcache.Cache_Hash, ok: bool) {
 	program := cg.program
 	symbol  := &program.symbols[function.symbol_id]
-	if program.replacement_roots != nil || cg.is_entry_main || cg.machine != program.machine || cg.stack_frames != nil ||
-	symbol.simd_bytes != 0 || symbol.is_export || symbol.is_init || symbol.is_test || symbol.is_cold ||
-	symbol.uses_context || symbol.has_push_context || symbol.calls_indirect_ctx ||
-	symbol.kind_data.procedure.closure_info_id != 0 || checker.contract_flags(program, function.symbol_id) != 0 do return {}, false
+	if !cache_candidate(cg, function.symbol_id) do return {}, false
 
 	if function.block_count == 0 || function.value_count == 0 ||
 	function.return_slot != ir.NO_VALUE || function.string_count != 0 ||
@@ -224,7 +361,14 @@ procedure_key :: proc(cg: ^backend.Codegen, function: ^ir.Ir_Function, abi: Abi_
 	procedure := &program.types[function.proc_type]
 
 	if cg.procedure_cache.workspace {
-		if leaf, accepted := leaf_key(cg, function, procedure, abi); accepted do return leaf, true
+		if leaf, accepted := leaf_key(cg, function, procedure, abi); accepted {
+			if cg.procedure_result.checked {
+				leaf = cg.procedure_result.key
+				buildcache.cache_hash_u64(&leaf, u64(function.block_count > 1))
+			}
+			return leaf, true
+		}
+		cg.procedure_result.checked = false
 	}
 	if function.block_count != 1 || function.value_count > PROCEDURE_VALUE_LIMIT ||
 	function.skipped_phis != 0 || function.has_replacements || function.has_nops do return {}, false
@@ -305,6 +449,8 @@ procedure_cache_restore :: proc(cg: ^backend.Codegen, function: ^ir.Ir_Function,
 	if !valid do return false, false
 	cg.procedure_result.key        = key
 	cg.procedure_result.multiblock = function.block_count > 1
+	// The checked key already missed before lowering. Save the new code after selection.
+	if cg.procedure_result.checked do return true, false
 	code, patches := buildcache.procedure_cache_lookup(cg.procedure_cache.table, key)
 	if len(code) == 0 || len(code) > int(cg.code.capacity - cg.code.length) || len(patches) != int(calls.count) do return true, false
 	minimum := 1

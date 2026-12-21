@@ -704,8 +704,13 @@ the editor indexed this exact graph. Never extend that proof to a different file
 
 Keep one private [procedure cache](../features/modules.md) per editor worker for Linux amd64 release builds.
 The editor can reuse scalar leaf procedures with branches, loops and memory operations.
-Key the complete lowered graph, including predecessor order, phi inputs, memory offsets, flags and scalar ABI.
-Lower again on every edit. A changed constant or field layout then changes the key even in an unchanged source file.
+Before lowering, try a separate key for checked integer and boolean bodies with local bindings
+and resolved integer constants. Include the current declaration flags, calling convention, parameter and
+result types, local slots, operand edges, token spellings, checked types and constant bindings and values.
+Only a successful lowering that passes the leaf checks and emits code without patches can populate this key.
+The two block-count classes use separate keys so a hit can report its original class without rebuilding IR.
+Reject unrecognized syntax, bindings and types. For other eligible leaves, key the complete lowered graph,
+including predecessor order, phi inputs, memory offsets, flags and scalar ABI.
 Only allow operations with no external symbol, literal pool, trap location or call dependency.
 Reject any result with relocations. Keep the existing direct call rules for single-block procedures.
 Semantic traces can compare integer subexpressions after validating each operand and its dependencies.

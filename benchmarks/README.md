@@ -490,6 +490,33 @@ All 24 workspace images and all 24 CLI images matched their respective reference
 The regression in `tests/build_report_database.fm` changes a sibling constant, then the loop bound.
 It checks both index generations and verifies that the dependent branch loses its cache hit.
 
+### Reusing checked bodies before lowering
+
+Repeat the six alternating release pairs on the same 615 files after the same rename.
+Each cached build restored 403 machine code bodies, including 294 with multiple blocks.
+Of those 403 bodies, 62 skipped lowering at both thread counts.
+The checker reused 80 complete bodies at one thread and 14 at 16 threads.
+
+| Threads | Check ms: full / reuse | Generate ms: full / reuse | Total ms: full / reuse |
+| ---: | ---: | ---: | ---: |
+| 1 | 272.13 / 268.93 | 1301.25 / 1299.10 | 1601.25 / 1596.83 |
+| 16 | 183.60 / 177.67 | 160.69 / 160.83 | 373.53 / 366.31 |
+
+The comparison includes semantic reuse and both machine code lookup paths.
+At 16 threads the median generation time increased by 0.14 ms.
+The total times do not isolate the effect of skipping lowering.
+
+The separate CLI runs disabled caching and used the original database and its export.
+
+| Threads | Load ms: text / FMDB | Total ms: text / FMDB |
+| ---: | ---: | ---: |
+| 1 | 85 / 190 | 1528 / 1637 |
+| 16 | 18 / 31 | 300.5 / 315.5 |
+
+All 24 workspace images and 24 CLI images matched their respective references byte for byte.
+In `tests/build_report_database.fm`, changing a constant and a literal return removes two hits before lowering.
+Changing only the loop bound in the next edit removes one hit.
+
 ### Moving a procedure between compiler modules
 
 Freeze `src/driver` on Linux amd64 with `--release --portable --database`. Use a separate copy for each trial.

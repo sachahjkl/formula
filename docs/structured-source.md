@@ -912,7 +912,9 @@ If the editor still holds a verified index, Perf checks its dependencies and reu
 For Linux amd64 release graphs, Perf retains machine code for eligible integer and pointer procedures.
 This includes branches, loops and memory operations in procedures that make no calls.
 A change to a constant in another file can invalidate the generated code even when the procedure text stays the same.
-It checks the current lowered instructions and calling convention before reuse. It resolves calls against the current program.
+For eligible integer and boolean procedures, Perf checks the syntax, local bindings, types and constant values before building IR.
+If they match the cached body and calling convention, Perf skips IR construction.
+For other procedures, Perf checks the lowered instructions and resolves calls against the current program.
 The cache lasts until the editor exits. Debug builds generate fresh code for source locations.
 Perf generates a new image each time. Its timings exclude opening the database for a graph already in memory.
 You can inspect an applied rename before Commit. Unapplied field text must first be applied or cancelled.
