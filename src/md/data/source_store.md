@@ -1739,6 +1739,55 @@ scope targets and executable bytes. The fixture compared 683 references and 18,6
 Take instruction medians from three separate clean-first runs. The compiler instruction count rose slightly.
 Timing changes exceed the saving on a single loop. The comparison does not establish an overall acceleration.
 
+### Nested loop experiment
+
+Use the five packs above at 64dec023. Instrument the initial tracked check in stmt.fm on one thread.
+Save the current Body_Checker, enclosing loop node and depth on entry to each for, range, iterator or zip loop.
+Start at zero when the checker changes. Restore all three on exit. Count visits, including generated bodies.
+Subtracting switch_depth from loop_depth gave invalid unsigned depths in nine visits. Use the explicit stack instead.
+Two runs agreed on every row. The largest depth was five (six loops including the outermost).
+
+| Root | Visits | Nested | For / range / iterator | Both conditions eligible | Nested in int → int |
+|---|---:|---:|---:|---:|---:|
+| src/driver | 6932 | 1866 | 814 / 756 / 296 | 228 | 0 |
+| tools/formulatool/src | 2111 | 514 | 292 / 112 / 110 | 131 | 0 |
+| tools/module_run/main.fm | 226 | 49 | 17 / 17 / 15 | 8 | 0 |
+| examples/term_demo | 166 | 33 | 18 / 13 / 2 | 3 | 0 |
+| examples/inspector | 361 | 100 | 47 / 47 / 6 | 11 | 0 |
+
+Of 2,562 nested visits, 381 had an immediate enclosing loop with the same eligible condition form.
+Require a binary boolean expression, an unflagged block and no initializer or post statement on both loops.
+Join the enclosing node by file, procedure and node number after checking the condition types.
+This upper bound ignores intervening branches and unsupported statements. No nested visit passed loop_signature_allowed.
+
+In trace_statement, temporarily accept depth == 1 && in_loop in addition to depth zero.
+Keep the signature guard and the complete-body requirement. Use the existing Loop, Loop_Body, Jump and Finish_Loop operations.
+The inner break and continue must target the inner loop. After its scopes close, break must target the outer loop.
+In tests/structured_semantics.fm, loop_nested(0), loop_nested(3) and loop_nested(5) return 0, 12 and 4.
+Each completed inner loop adds 1, then 2 before continue, then 3 before break. The outer loop stops at 1.
+The last input returns from inside the inner loop. Only the assignment total = 93 must warn among these three paths.
+Ignoring flow_jump at depth two passed the original test with bare jumps. Adding the two writes before the jumps
+made that mutation fail in debug and release. Compare warning text and scope targets with the full check.
+The prototype raised the fixture counts from 5 to 7 loops, 28 to 32 locals, 14 to 18 branches and 16 to 22 writes.
+
+Build the MEASURE_SEMANTICS comparator in release mode with and without the change. Pass the same pack and pin twice.
+Pin to core 6. Alternate clean-first and reuse-first. Run the two binaries in AB, BA, BA, AB order, then repeat.
+Use six pairs per real root and 24 pairs for the fixture with resource.txt containing old and a trailing newline.
+All 108 checks matched diagnostics, syntax items, bindings, scope targets and ELF bytes. Both fixture builds exited with 54.
+
+| Root | Full check (ms) | Current replay (ms) | Prototype (ms) | Prototype wins vs current |
+|---|---:|---:|---:|---:|
+| src/driver | 164.481 | 165.358 | 164.871 | 4/6 |
+| tools/formulatool/src | 59.617 | 59.880 | 59.893 | 4/6 |
+| tools/module_run/main.fm | 14.916 | 14.979 | 15.021 | 2/6 |
+| examples/term_demo | 12.632 | 12.747 | 12.716 | 4/6 |
+| examples/inspector | 517.675 | 517.707 | 520.163 | 1/6 |
+
+Report median check_ns before index construction. The full column uses the control binary.
+The prototype won 17 of 24 fixture pairs but added no real matches. Both binaries replayed one loop in the compiler and zero elsewhere.
+Current replay beat the full check in 9 of 30 real pairs. These unchanged revisions establish no overall checker speedup.
+Keep the regression and the ordinary checker for nested loops. Revisit the signature constraint before expanding loop syntax.
+
 ### Repeated loop signature checks
 
 The loop signature gate runs before scanning the body. Reaching it used to require another walk from the first statement
