@@ -1,0 +1,215 @@
+#module structured_pending_input
+
+autosave :: #import "structured_autosave.fm"
+named :: #import "structured_named_worker.fm"
+#import "formula:source_view"
+#import "std:collections"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:sync"
+#import "std:temporal"
+#import "std:testing"
+#import "std:threads"
+#import "std:ui"
+
+// Hold the acknowledgement until the test has delivered the input events.
+process_request :: proc(data: rawptr) {
+	job := (^source_view.Worker)(data)
+	if job.signal.load(.Acquire) != 0 do _ = source_view.process(job, job.session.history.allocator)
+}
+
+start_request :: proc(test: ^testing.T, editor: ^autosave.Editor_Test, action: source_view.Action) -> ^threads.Thread {
+	if !testing.expect(test, editor.panel.waiting && editor.job.request.action == action) do return nil
+	thread := threads.create_and_start_with_data(&editor.job, process_request)
+	_       = testing.expect(test, thread != nil)
+	return thread
+}
+
+finish :: proc(editor: ^autosave.Editor_Test, thread: ^threads.Thread) -> bool {
+	threads.destroy(thread)
+	editor.job.signal.store(0, .Release)
+	return autosave.step(editor)
+}
+
+select_integer :: proc(editor: ^autosave.Editor_Test, value: u64, exclude := u64(0)) -> u64 {
+	view := &editor.job.view
+
+	for row, index in view.rows {
+		if row.kind != .Integer || row.value != value || row.occurrence == exclude do continue
+		editor.panel.table.selected = source_view.fold_position(view, index)
+		_ = autosave.key(editor, .F2)
+		return row.occurrence
+	}
+
+	return 0
+}
+
+@(test)
+apply_while_typing_and_close :: proc(test: ^testing.T) {
+	arena := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&arena)
+	allocator       := memory.growing_arena_allocator(&arena)
+	folder, failure := os.make_directory_temp("", "formula-pending-apply-*")
+	if !testing.expect_value(test, failure, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	pin, frozen := named.freeze(test, folder, allocator)
+	if !frozen do return
+	input := path.join(folder, named.INPUT)
+	editor: autosave.Editor_Test
+	defer autosave.release(&editor)
+	defer collections.array_destroy(&editor.panel.pending_input.spelling)
+	editor.state.viewport_width, editor.state.viewport_height = 720, 400
+	editor.clock.pause = true
+	editor.job         = {.input, in_place = true, syntax_digest = pin, draft_clock = autosave.clock_now, draft_clock_data = &editor.clock}
+	thread := source_view.start_editor_worker(&editor.panel, &editor.job)
+	if !testing.expect(test, thread != nil) do return
+	defer {
+		editor.clock.resume.store(1, .Release)
+		sync.futex_signal(&editor.clock.resume)
+		editor.job.closing.store(1, .Release)
+		threads.destroy(thread)
+		editor.job = {}
+	}
+	deadline := os.monotonic_nanoseconds() + i64(5 * temporal.Second)
+
+	for editor.job.signal.load(.Acquire) != 0 && os.monotonic_nanoseconds() < deadline do threads.yield()
+
+	if !testing.expect(test, autosave.step(&editor) && !editor.panel.waiting && !editor.job.failed) do return
+	target := select_integer(&editor, 2)
+	if !testing.expect(test, target != 0) do return
+	_ = autosave.step(&editor, {kind = .Text, text = "15"})
+	if !testing.expect(test, sync.futex_wait_with_timeout(&editor.clock.entered, 0, 5 * temporal.Second)) do return
+	_ = autosave.key(&editor, .Enter)
+	if !testing.expect(test, editor.panel.waiting && editor.job.request.action == .Replace) do return
+	_        = autosave.key(&editor, .Left, {.Shift})
+	_        = autosave.step(&editor, {kind = .Text, text = "é"})
+	paste   := [3]u8 {'l', 'a', 'n'}
+	_        = autosave.step(&editor, {kind = .Paste, text = string(paste[:])})
+	paste[0] = 'X'
+	_        = autosave.key(&editor, .Home)
+	_        = autosave.key(&editor, .Right)
+	_        = autosave.key(&editor, .Right, {.Shift})
+	testing.expect_value(test, editor.state.focus, 8)
+	testing.expect_value(test, editor.job.request.text, "15")
+	testing.expect_value(test, ui.value(&editor.panel.field), "1élan")
+	testing.expect(test, !source_view.request_editor_close(&editor.panel, &editor.job))
+	_ = autosave.key(&editor, .Enter)
+	_ = autosave.step(&editor, {kind = .Paste, text = "after close"})
+	editor.clock.resume.store(1, .Release)
+	sync.futex_signal(&editor.clock.resume)
+	deadline = os.monotonic_nanoseconds() + i64(5 * temporal.Second)
+
+	for autosave.step(&editor, { kind = .Tick }) {
+		if !testing.expect(test, os.monotonic_nanoseconds() < deadline, "Flush the latest input and close") do return
+		threads.yield()
+	}
+
+	if !testing.expect(test, !editor.job.failed && !editor.panel.waiting) do return
+	testing.expect_value(test, named.find_integer(editor.job.view, 15).occurrence, target)
+	testing.expect_value(test, editor.job.signal.load(.Acquire), u32(0))
+	resumed: autosave.Editor_Test
+	defer autosave.release(&resumed)
+	if !autosave.open_editor(test, &resumed, input, string(editor.panel.draft.pin[:]), allocator, true) do return
+	testing.expect_value(test, resumed.job.restored_field, source_view.Pending_Field {target = target, text = "1élan", anchor = 1, caret = 3})
+	testing.expect_value(test, named.find_integer(resumed.job.view, 15).occurrence, target)
+}
+
+@(test)
+rejected_apply_and_cursor_changes :: proc(test: ^testing.T) {
+	arena := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&arena)
+	allocator       := memory.growing_arena_allocator(&arena)
+	folder, failure := os.make_directory_temp("", "formula-pending-cursor-*")
+	if !testing.expect_value(test, failure, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	pin, frozen := named.freeze(test, folder, allocator)
+	if !frozen do return
+	editor: autosave.Editor_Test
+	defer autosave.release(&editor)
+	if !autosave.open_editor(test, &editor, path.join(folder, named.INPUT), pin, allocator) do return
+	target := select_integer(&editor, 2)
+	if !testing.expect(test, target != 0) do return
+	_       = autosave.step(&editor, {kind = .Text, text = "5x"})
+	_       = autosave.click(&editor, 400, 335)
+	thread := start_request(test, &editor, .Replace)
+	if thread == nil do return
+	_ = autosave.key(&editor, .Backspace)
+	if !testing.expect(test, finish(&editor, thread) && editor.job.failed) do return
+	testing.expect_value(test, editor.state.focus, 8)
+	testing.expect_value(test, ui.value(&editor.panel.field), "5")
+	_      = autosave.key(&editor, .Enter)
+	thread = start_request(test, &editor, .Replace)
+	if thread == nil do return
+	_ = autosave.step(&editor, {kind = .Text, text = "6"})
+	_ = autosave.key(&editor, .Escape)
+	if !testing.expect(test, finish(&editor, thread) && !editor.job.failed) do return
+	testing.expect_value(test, ui.value(&editor.panel.field), "5")
+	testing.expect_value(test, editor.panel.draft.field.target, u64(0))
+
+	_      = autosave.key(&editor, .F2)
+	_      = autosave.click(&editor, 465, 26)
+	thread = start_request(test, &editor, .Undo)
+	if thread == nil do return
+	_ = autosave.step(&editor, {kind = .Paste, text = "éx"})
+	_ = autosave.key(&editor, .Home)
+	_ = autosave.key(&editor, .Right, {.Shift})
+	if !testing.expect(test, finish(&editor, thread) && editor.job.draft_redo && !editor.job.dirty) do return
+	testing.expect_value(test, editor.state.focus, 8)
+	testing.expect_value(test, editor.panel.draft.field.target, target)
+	testing.expect_value(test, editor.panel.field.anchor, 0)
+	testing.expect_value(test, editor.panel.field.caret, 2)
+	_ = autosave.step(&editor, {kind = .Text, text = "É"})
+	testing.expect_value(test, ui.value(&editor.panel.field), "Éx")
+	_      = autosave.key(&editor, .Escape)
+	_      = autosave.click(&editor, 150, 26)
+	_      = autosave.step(&editor, {kind = .Text, text = "début"})
+	_      = autosave.key(&editor, .A, {.Ctrl})
+	_      = autosave.click(&editor, 505, 26)
+	thread = start_request(test, &editor, .Redo)
+	if thread == nil do return
+	_ = autosave.step(&editor, {kind = .Paste, text = "fin"})
+	_ = autosave.key(&editor, .Z, {.Ctrl})
+	_ = autosave.key(&editor, .Z, {.Ctrl, .Shift})
+	if !testing.expect(test, finish(&editor, thread) && editor.job.dirty && !editor.job.draft_redo) do return
+	testing.expect_value(test, editor.state.focus, 28)
+	testing.expect_value(test, ui.value(&editor.panel.description), "fin")
+	testing.expect_value(test, named.find_integer(editor.job.view, 5).occurrence, target)
+}
+
+@(test)
+undo_removes_the_edit_target :: proc(test: ^testing.T) {
+	arena := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&arena)
+	allocator       := memory.growing_arena_allocator(&arena)
+	folder, failure := os.make_directory_temp("", "formula-pending-target-*")
+	if !testing.expect_value(test, failure, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	pin, frozen := named.freeze(test, folder, allocator)
+	if !frozen do return
+	editor: autosave.Editor_Test
+	defer autosave.release(&editor)
+	if !autosave.open_editor(test, &editor, path.join(folder, named.INPUT), pin, allocator) do return
+	original := named.find_integer(editor.job.view, 3)
+	if !autosave.finish_request(test, &editor, { action = .Statements, declaration = original.declaration }, allocator) do return
+	insert := source_view.Request {action = .Insert_After, declaration = original.declaration}
+
+	for row in editor.job.view.rows {
+		if row.kind != .Statement do continue
+		if row.text == "value += 3" do insert.donor = row.occurrence
+		if row.text == "value *= 4" do insert.occurrence = row.occurrence
+	}
+
+	if !autosave.finish_request(test, &editor, insert, allocator) do return
+	copied := select_integer(&editor, 3, original.occurrence)
+	if !testing.expect(test, copied != 0) do return
+	_       = autosave.click(&editor, 465, 26)
+	thread := start_request(test, &editor, .Undo)
+	if thread == nil do return
+	_ = autosave.step(&editor, {kind = .Text, text = "17"})
+	if !testing.expect(test, finish(&editor, thread) && !editor.job.failed) do return
+	testing.expect_value(test, editor.panel.draft.field.target, u64(0))
+	testing.expect_value(test, editor.state.focus, 5)
+	testing.expect(test, ui.value(&editor.panel.field) != "17")
+	testing.expect_value(test, named.find_integer(editor.job.view, 3).occurrence, original.occurrence)
+}

@@ -11,10 +11,10 @@ Building a captured program must reproduce the executable without the original s
 This is the target for `design/structured-source`, separate from `master` and Formula 1.0 qualification.
 The baseline is `39d1cf67`. The paths below describe that baseline or explicitly name their destination.
 Read [the experiments and counterexamples](structured_source.md) and [the store design](../data/source_store.md) together with this file.
-[The current command guide](../../../docs/structured-source.md) describes the working prototype. The roadmap tracks unfinished work.
+[The command guide](../../../docs/structured-source.md) covers the editor, direct compilation and branch operations.
 
-Today `src/structured` handles an editable subset (FMS v4). `src/checker/frozen*.fm` captures one build in a portable FMPK pack.
-Both avoid parsing a text export. The pack contains canonical syntax and declarations.
+`src/structured` handles a compact editable subset. `src/checker/frozen*.fm` captures the compiler graph.
+The [source database](../data/source_database.md) owns persistent history. The compiler reads its active catalog directly.
 Keep compact FMS wire tags private to the compact document module. Graph edits use the canonical node and token categories.
 An editable index borrows names and IDs from the graph. It carries no alternative expression grammar.
 Allocate transaction storage from the actual batch and branch lengths. Check encoded counts against available bytes before allocating.
@@ -26,6 +26,20 @@ The file codec verifies local fields and ordered offsets before resolving other 
 Only the adapter knows compiler limits, node and token counts, and the length of the reconstructed spelling.
 An empty unit address selects inline spelling. A nonempty source input stores its spelling in a separate unit.
 The procedure records keep seven explicit integers. Never serialize the native layout or use a checker type in the codec.
+
+### Declarations in a graph
+
+FMDB and FMPK use role 20 for a declaration's exact spelling and ordered root IDs. The unit keeps the gaps, as before.
+Root IDs distinguish identical spellings and let unchanged declarations share their objects across edits.
+Role 16 alone stores token IDs and byte spans. The relocation table maps physical IDs to public IDs after a transfer.
+Do not encode token counts or occurrences in role 20. The graph reader does not accept role 4 in a unit.
+The standalone declaration codec keeps role 4 and its occurrence table because an isolated declaration has no syntax object.
+
+On a full read, reconstruct the file from its declarations and gaps. Match each group of syntax roots to its spelling and public root IDs.
+Check that the syntax tokens stay ordered, fit inside their declaration and align with UTF-8 boundaries.
+Check that the first and last token match the spelling edges. Reject a live token ID that aliases a relocated occurrence.
+When a caller needs standalone occurrences, derive their relative offsets and public IDs from the checked syntax. Do not lex the reconstructed text.
+Selective file inspection still reads file metadata and role 16 alone. It does not read the unit or declarations.
 
 Module and import objects use roles 11 and 12. Each starts with a little-endian u32 count.
 The module record stores path, resolved folder, output path, collection, name and qualifier in that order.
@@ -122,9 +136,9 @@ Keep `*_linux.fm`, `*_windows.fm`, `*_modus.fm` and other platform suffixes. A s
 | `src/structured/edits.fm`, `src/checker/syntax_{splice*,move,transfer,imports,relocations}.fm` | `std:lang/source/edit` owns token replacements, splice ordering and conflict checks. Only the compact adapter translates operators to FMS wire tags. The checker resolves spans, checks scope and applies tree changes. |
 | `src/structured/merge.fm`, `src/commands/source_graph.fm` | `std:lang/source/merge`: three-way operations and conflict IDs. The workspace authenticates inputs, replays children and checks the result. |
 | `src/structured/reach.fm` | `std:lang/source/query`: callers, dependencies, trace and ownership over supplied references. |
-| `src/structured/history.fm`, `src/source_files/{files,revisions}.fm` | `std:storage/{objects,pack,index,revisions}`: generic bytes, object publication, recovery, parents and references. Move source validation to the codec. |
+| `src/source/workspace` | `std:storage/database` owns the physical log. `std:devenv/history` finds the common ancestor. The workspace verifies branch transitions and projects the revision DAG. |
 | `src/source_view/{dependencies,symbols,folds}.fm` | Extract reusable indexes to `std:devenv/{dependencies,symbols,folding}`. Keep Formula-specific row construction in the workspace. |
-| `src/source_view/{worker,graph_worker,graph_projection,store,model}.fm` | `src/source/workspace`: selection by ID, validation, transaction coordination, query results, invalidation and immutable projections. `std:devenv/history` owns local undo and redo. Published branch selection still lives in the editor. |
+| `src/source_view/{worker,graph_worker,graph_projection,model}.fm` | `src/source/workspace`: selection by ID, validation, transaction coordination, query results, invalidation and immutable projections. `std:devenv/history` owns local undo and redo. |
 | `src/source_view/{canvas,connection,map,zoom,panels,style,view}.fm` | `src/source/view`: application layout, commands, menus, theme and camera. Evaluate `std:ui/{graph,code}` for reusable rendering. Check Trame first for controls shared by Froment applications. |
 
 These are responsibility boundaries. Start with files in the parent when there is no independent API.
@@ -305,5 +319,5 @@ Coordinate changes to shared checker files with the Formula qualification sessio
 Run targeted tests first: `tests/structured_*.fm`, new standalone library tests, `formulatool check` and `docs-verify` for public examples.
 Before publishing the replacement, run the full suite, fixed points in debug and release, and determinism checks with one and sixteen threads.
 Use `formulatool package --structured --commit <revision>`. Extract into an empty directory.
-Check `compiler.fms`, its external pin, revision and store. Rebuild, compare bytes, save a copy, resume and repeat on an independent host.
+Check `compiler.fms` against its external pin. Rebuild, compare bytes, save a draft, resume and repeat on an independent host.
 See [delivery and recovery](structured_source.md#delivery-and-recovery) for virtual paths and package invariants.

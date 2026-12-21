@@ -1,6 +1,7 @@
 #module workspace
 
 #import "std:collections"
+ancestry :: #import "std:devenv/history"
 #import "std:hash/blake3"
 #import "std:memory"
 #import "std:os"
@@ -12,6 +13,7 @@ TAIL_WIDTH :: 5
 History_Row :: struct {
 	end:    int,
 	kind:   string,
+	branch: string,
 	digest: blake3.Digest,
 	head:   Head,
 }
@@ -42,6 +44,21 @@ history :: proc(data: []u8, pin: string, allocator: Allocator) -> (rows: []Histo
 	return result, true
 }
 
+// Authenticate once for branch publication. Rows omit recovery digests and borrow the immutable input.
+// Release the rows with memory.free_slice and the view with database.destroy_indexed.
+open_branches :: proc(data: []u8, pin: string, allocator: Allocator) -> (rows: []History_Row, view: database.Indexed, ok: bool) {
+	index := database.open_indexed(data, pin, allocator) or_return
+	defer if !ok do database.destroy_indexed(&index, allocator)
+	tails := database.catalog_tails(data, TAIL_WIDTH, allocator) or_return
+	defer database.destroy_catalog_tails(tails, allocator)
+	result, error := memory.make_slice(History_Row, len(tails), allocator)
+	if error != .None do return
+	defer if !ok do memory.free_slice(result, allocator)
+	_, valid := verify_generations(tails, nil, result, allocator)
+	if !valid do return
+	return result, index, true
+}
+
 // The physical predecessor of an amendment differs from its logical parent.
 // The caller authenticates the complete file before following these offsets.
 verify_history :: proc(tails: []database.Catalog_Tail, expected: blake3.Digest, allocator: Allocator) -> (parent_end: int, ok: bool) {
@@ -49,15 +66,48 @@ verify_history :: proc(tails: []database.Catalog_Tail, expected: blake3.Digest, 
 }
 
 @(private)
-verify_generations :: proc(tails: []database.Catalog_Tail, expected: ^blake3.Digest, rows: []History_Row, allocator: Allocator) -> (parent_end: int, ok: bool) {
+Verified_Revision :: struct {
+	parents:         [2]blake3.Digest,
+	end, parent_end: int,
+	tips: int,
+}
+
+@(private)
+Branch_Tip :: struct {
+	node, end, parent_end: int,
+}
+
+@(private)
+valid_merge :: proc(nodes: []Verified_Revision, revisions: ^collections.Map(blake3.Digest, int), first, second: blake3.Digest, allocator: Allocator) -> bool {
+	other, known := collections.map_get(revisions, second)
+	if !known || nodes[other].tips == 0 do return false
+	base, failure := ancestry.common_ancestor_from_parents(first, second, allocator,
+		proc [nodes, revisions](key: blake3.Digest, _: Allocator) -> ([2]blake3.Digest, ancestry.Ancestor_Error) {
+			index, found := collections.map_get(revisions, key)
+			if !found do return {}, .Invalid
+			return nodes[index].parents
+		})
+	return failure == .None && base != first && base != second
+}
+
+@(private)
+verify_generations :: proc(tails: []database.Catalog_Tail, expected: ^blake3.Digest, rows: []History_Row, allocator: Allocator, active_branch: ^string = nil) -> (parent_end: int, ok: bool) {
 	if len(tails) == 0 || rows != nil && len(rows) != len(tails) do return
 	zero: blake3.Digest
 	previous: Head
 	previous_end := 0
-	// Saving and discarding a draft do not select a revision.
-	selected_end := 0
-	changes      := collections.Map(blake3.Digest, bool) {.allocator}
-	drafts       := collections.Map(blake3.Digest, bool) {.allocator}
+	active       := "main"
+	selected: Branch_Tip
+	nodes, error := memory.make_slice(Verified_Revision, len(tails) + 1, allocator)
+	if error != .None do return
+	defer memory.free_slice(nodes, allocator)
+	count     := 0
+	revisions := collections.Map(blake3.Digest, int) {.allocator}
+	branches  := collections.Map(string, Branch_Tip) {.allocator}
+	defer collections.map_destroy(&revisions)
+	defer collections.map_destroy(&branches)
+	changes := collections.Map(blake3.Digest, bool) {.allocator}
+	drafts  := collections.Map(blake3.Digest, bool) {.allocator}
 	defer collections.map_destroy(&changes)
 	defer collections.map_destroy(&drafts)
 
@@ -67,12 +117,31 @@ verify_generations :: proc(tails: []database.Catalog_Tail, expected: ^blake3.Dig
 		_, head := open_verified_catalog(tail.entries, &verified) or_return
 		if tail.end <= previous_end || head.previous != previous.operation do return
 		kind: string
+		advance := false
 		if head.operation == zero {
 			kind = "edit"
 			if previous_end == 0 do kind = "initial"
-			selected_end = tail.end
-		} else if previous_end == 0 || head.revision.second_parent != zero {
+			advance = true
+		} else if previous_end == 0 {
 			return
+		} else if head.branch != "" {
+			if previous.draft_record.key != zero || head.draft_record.key != zero do return
+			target, known := collections.map_get(&revisions, head.address)
+			if !known do return
+			tip, exists := collections.map_get(&branches, head.branch)
+			if head.create_branch {
+				if exists do return
+				kind = "branch"
+				tip  = {target, nodes[target].end, nodes[target].parent_end}
+				if target == selected.node do tip = selected
+				if collections.map_set(&branches, head.branch, tip) != .None do return
+				nodes[target].tips += 1
+			} else {
+				if !exists || head.branch == active || tip.node != target do return
+				kind = "switch"
+			}
+			active   = head.branch
+			selected = tip
 		} else if head.draft_record.key != zero {
 			kind = "save-draft"
 			if head.address != previous.address do return
@@ -88,18 +157,37 @@ verify_generations :: proc(tails: []database.Catalog_Tail, expected: ^blake3.Dig
 			if head.change.id == zero do return
 			if head.change.id == previous.change.id {
 				kind = "amend"
-				if head.revision.parent != previous.revision.parent do return
+				if head.revision.parent != previous.revision.parent || previous.revision.second_parent != zero || head.revision.second_parent != zero do return
 			} else {
 				kind = "commit"
 				if head.revision.parent != previous.address do return
+				if head.revision.second_parent != zero {
+					if previous.draft_record.key != zero do return
+					if !valid_merge(nodes, &revisions, previous.address, head.revision.second_parent, allocator) do return
+					kind = "merge"
+				}
 				_, duplicate := collections.map_get(&changes, head.change.id)
 				if duplicate || collections.map_set(&changes, head.change.id, true) != .None do return
-				parent_end = selected_end
+				parent_end = selected.end
 			}
-			selected_end = tail.end
+			advance = true
 		} else {
 			kind = "discard-draft"
 		}
+		if advance {
+			node, known := collections.map_get(&revisions, head.address)
+			if !known {
+				count      += 1
+				node        = count
+				nodes[node] = {parents = {head.revision.parent, head.revision.second_parent}, end = tail.end, .parent_end}
+				if collections.map_set(&revisions, head.address, node) != .None do return
+			}
+			if selected.node != 0 do nodes[selected.node].tips -= 1
+			nodes[node].tips += 1
+			selected = {.node, end = tail.end, .parent_end}
+			if collections.map_set(&branches, active, selected) != .None do return
+		}
+		parent_end = selected.parent_end
 		if rows != nil {
 			head.parent_end = parent_end
 			// A history row exposes the draft identity and description, never pending input.
@@ -110,19 +198,22 @@ verify_generations :: proc(tails: []database.Catalog_Tail, expected: ^blake3.Dig
 			head.draft.caret       = 0
 			rows[position].end     = tail.end
 			rows[position].kind    = kind
+			rows[position].branch  = active
 			rows[position].head    = head
 		}
 		previous     = head
 		previous_end = tail.end
 	}
 
-	return parent_end, expected == nil || previous.operation == expected^
+	if expected != nil && previous.operation != expected^ do return
+	if active_branch != nil do active_branch^ = active
+	return parent_end, true
 }
 
-verify_data :: proc(data: []u8, head: ^Head, allocator: Allocator) -> (ok: bool) {
+verify_data :: proc(data: []u8, head: ^Head, allocator: Allocator, active_branch: ^string = nil) -> (ok: bool) {
 	tails := database.catalog_tails(data, TAIL_WIDTH, allocator) or_return
 	defer database.destroy_catalog_tails(tails, allocator)
-	head.parent_end = verify_history(tails, head.operation, allocator) or_return
+	head.parent_end = verify_generations(tails, &head.operation, nil, allocator, active_branch) or_return
 	return true
 }
 

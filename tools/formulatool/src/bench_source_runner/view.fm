@@ -1,0 +1,210 @@
+#module bench_source_runner
+
+#import "../../../../src/source_view"
+#import "std:collections"
+#import "std:format"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:render"
+#import "std:ui"
+
+VIEW_WIDTH :: 720
+VIEW_HEIGHT :: 400
+VIEW_TRIALS :: 41
+HISTORY_TRACKS :: 32
+HISTORY_SCROLL :: 128
+VISIBLE_TRACKS :: 9
+SHORT_HISTORY :: 256
+LONG_HISTORY :: 8192
+
+Offscreen_Editor :: struct {
+	state:    ui.Context,
+	editor:   source_view.Editor,
+	renderer: render.Renderer,
+}
+
+open_offscreen :: proc(panel: ^Offscreen_Editor, allocator: Allocator) -> bool {
+	pixels, failure := memory.make_slice_non_zeroed(ui.Color, VIEW_WIDTH * VIEW_HEIGHT, allocator)
+	if failure != .None do return false
+	renderer, render_error := render.init({backend = .Software, width = VIEW_WIDTH, height = VIEW_HEIGHT, .pixels}, allocator)
+	if render_error != .None do return false
+	panel.renderer = renderer
+	return true
+}
+
+close_offscreen :: proc(panel: ^Offscreen_Editor) {
+	collections.stack_release(&panel.editor.map.trail)
+	ui.text_field_destroy(&panel.editor.field)
+	ui.text_field_destroy(&panel.editor.description)
+	ui.text_field_destroy(&panel.editor.search)
+	ui.destroy(&panel.state)
+	render.destroy(&panel.renderer)
+}
+
+draw_frame :: proc(panel: ^Offscreen_Editor, job: ^source_view.Worker, event: ui.Event = {}) -> source_view.Request {
+	ui.begin(&panel.state, &panel.renderer, event)
+	request := source_view.frame(&panel.state, &panel.editor, job)
+	ui.end(&panel.state)
+	return request
+}
+
+elapsed_since :: proc(start: i64) -> (elapsed: i64, ok: bool) {
+	stop := os.monotonic_nanoseconds()
+	if start < 0 || stop < start do return
+	return stop - start, true
+}
+
+measure_history_layout :: proc(rows: []source_view.Revision_Row, samples: ^[VIEW_TRIALS]Times, arena: ^memory.Growing_Arena) -> (graph: source_view.Revision_Graph, ok: bool) {
+	allocator := memory.growing_arena_allocator(arena)
+	mark      := memory.growing_arena_mark(arena)
+
+	for iteration in 0..<WARMUPS + VIEW_TRIALS {
+		start := os.monotonic_nanoseconds()
+		result, laid_out := source_view.layout_revisions(rows, allocator, allocator)
+		elapsed := elapsed_since(start) or_return
+		if !laid_out || len(result.tracks) != HISTORY_TRACKS || result.current != len(rows) - 1 do return
+		if iteration >= WARMUPS do samples^[iteration - WARMUPS][.Layout] = elapsed
+		if iteration == WARMUPS + VIEW_TRIALS - 1 do return result, true
+		memory.growing_arena_reset(arena, mark)
+	}
+
+	return
+}
+
+history_pixels :: proc(panel: ^Offscreen_Editor) -> bool {
+	if !panel.editor.history.open || panel.editor.history.tab != 0 ||
+	panel.editor.history.revisions.first != HISTORY_SCROLL || panel.editor.history.first_track != HISTORY_TRACKS - VISIBLE_TRACKS do return false
+	pixels := panel.renderer.pixels
+	edge   := panel.state.theme.inactive_text
+
+	for lane in 0..<VISIBLE_TRACKS {
+		x := 22 + lane * 24
+		if pixels[106 * VIEW_WIDTH + x] != edge || pixels[275 * VIEW_WIDTH + x] != edge do return false
+	}
+
+	return pixels[106 * VIEW_WIDTH + 242] == panel.state.theme.background
+}
+
+measure_history_frames :: proc(graph: source_view.Revision_Graph, operations: []source_view.Generation_Row, samples: ^[VIEW_TRIALS]Times, allocator: Allocator) -> bool {
+	panel: Offscreen_Editor
+	if !open_offscreen(&panel, allocator) do return false
+	defer close_offscreen(&panel)
+	current: source_view.Checkpoint
+	job := source_view.Worker {in_place = true, syntax_digest = "trusted pin", session = {current = &current}, generations = operations, revisions = graph}
+	if draw_frame(&panel, &job, { kind = .Key_Down, key = .H, modifiers = { .Ctrl } }).action != .History do return false
+	_ = draw_frame(&panel, &job)
+	_ = draw_frame(&panel, &job, {kind = .Wheel, x = 340, y = 104, wheel = -HISTORY_SCROLL})
+
+	for _ in 0..<3 {
+		_ = draw_frame(&panel, &job, {kind = .Press, x = 690, y = 70})
+		_ = draw_frame(&panel, &job, {kind = .Release, x = 690, y = 70})
+	}
+
+	for iteration in 0..<WARMUPS + VIEW_TRIALS {
+		// Invalidate one stem pixel so a frame that does not paint cannot pass.
+		panel.renderer.pixels[106 * VIEW_WIDTH + 22] = {}
+		start   := os.monotonic_nanoseconds()
+		request := draw_frame(&panel, &job)
+		elapsed := elapsed_since(start) or_return
+		if request.action != .Idle || panel.state.error != .None || !history_pixels(&panel) do return false
+		if iteration >= WARMUPS do samples^[iteration - WARMUPS][.Render] = elapsed
+	}
+
+	return true
+}
+
+run_history_view :: proc(count: int) -> bool {
+	arena := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&arena)
+	allocator   := memory.growing_arena_allocator(&arena)
+	rows        := memory.make_slice(source_view.Revision_Row, count, allocator) or { return false }
+	operations  := memory.make_slice(source_view.Generation_Row, count, allocator) or { return false }
+	merge_start := count - HISTORY_TRACKS + 1
+
+	// Both viewports show the same captions and the same pending parents.
+	for &row, index in rows {
+		parent := 0 if index < HISTORY_TRACKS else index - 1
+		second := index - merge_start + 1 if index >= merge_start else -1
+		row     = {operation = index, parents = {parent, second}, current = index == count - 1}
+		operations[index] = {generation = LONG_HISTORY - count + index + 1, kind = "commit"}
+	}
+
+	rows[0].parents = {-1, -1}
+	samples: [VIEW_TRIALS]Times
+	graph, laid_out := measure_history_layout(rows, &samples, &arena)
+	if !laid_out {
+		format.eprintln("bench-source: layout failed for {} revisions.", count)
+		return false
+	}
+	if !measure_history_frames(graph, operations, &samples, allocator) {
+		format.eprintln("bench-source: offscreen history verification failed for {} revisions.", count)
+		return false
+	}
+	return print_samples(format.temp("Ctrl+H: {} revisions, {} tracks", count, HISTORY_TRACKS), samples, {{.Layout, "layout_ns"}, {.Render, "render_ns"}})
+}
+
+measure_typing :: proc(input, pin: string) -> bool {
+	arena := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&arena)
+	allocator := memory.growing_arena_allocator(&arena)
+	job       := source_view.Worker {.input, syntax_digest = pin, request = {action = .Load}}
+	job.session.history.allocator = allocator
+	defer source_view.release_working_copy(&job)
+	if !source_view.process(&job, allocator) {
+		format.eprintln("bench-source: cannot load the typing fixture: {}", job.status)
+		return false
+	}
+	constant := find_name(job.view, "VALUE") or_return
+	selected := -1
+
+	for row, index in job.view.rows {
+		if row.declaration == constant.declaration && row.kind == .Integer && row.initial == "17" {
+			selected = source_view.fold_position(&job.view, index)
+			break
+		}
+	}
+
+	if selected < 0 do return false
+	occurrence := job.view.rows[source_view.fold_row(&job.view, selected)].occurrence
+	panel: Offscreen_Editor
+	if !open_offscreen(&panel, allocator) do return false
+	defer close_offscreen(&panel)
+	panel.editor.table.selected = selected
+	samples: [VIEW_TRIALS]Times
+	checkpoint := job.session.current
+	key :: "4"
+
+	for iteration in 0..<WARMUPS + VIEW_TRIALS {
+		if draw_frame(&panel, &job, { kind = .Key_Down, key = .F2 }).action != .Idle do return false
+		field := &panel.editor.field
+		if ui.value(field) != "17" || field.anchor != 0 || field.caret != 2 || panel.editor.occurrence != occurrence do return false
+		start   := os.monotonic_nanoseconds()
+		request := draw_frame(&panel, &job, {kind = .Text, text = key})
+		elapsed := elapsed_since(start) or_return
+		if request.action != .Idle || request.occurrence != occurrence || request.text != key || ui.value(field) != key ||
+		field.anchor != len(key) || field.caret != len(key) || job.dirty || job.session.current != checkpoint || panel.state.error != .None do return false
+		if iteration >= WARMUPS do samples[iteration - WARMUPS][.Typing] = elapsed
+		if draw_frame(&panel, &job, { kind = .Key_Down, key = .Escape }).action != .Idle do return false
+	}
+
+	return print_samples("Replacement field for VALUE :: 17", samples, {{.Typing, "key_to_pixels_ns"}})
+}
+
+run_view_benchmarks :: proc(compiler, folder: string, allocator: Allocator) -> bool {
+	if !run_history_view(SHORT_HISTORY) || !run_history_view(LONG_HISTORY) do return false
+	source := path.join(folder, "typing.fm", allocator = allocator)
+	input  := path.join(folder, "typing.fms", allocator = allocator)
+	if source == "" || input == "" do return false
+	program :: "#module app\nVALUE :: 17\nmain :: proc() -> int { return VALUE }\n"
+	if failure := os.write_entire_file(source, transmute([]u8) program); failure != .None {
+		format.eprintln("bench-source: cannot write the typing fixture: {}", failure)
+		return false
+	}
+	pin := freeze(compiler, folder, "typing.fm", input, allocator) or_return
+	if !measure_typing(input, pin) {
+		format.eprintln("bench-source: offscreen replacement field verification failed.")
+		return false
+	}
+	return true
+}

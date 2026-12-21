@@ -296,7 +296,7 @@ If the gestures cannot form one transaction, keep the draft. A scalar edit must 
 Reject amendment of a root, a merge or a change with visible descendants. Keep the old immutable bytes reachable by address.
 Save copy exports the committed state. Refuse it while a draft is pending.
 With an output path, keep session-local checkpoints and leave the input untouched.
-With `source open --in-place`, require an authenticated FMDB without an output path or directory store.
+With `source open --in-place`, require an authenticated FMDB without an output path.
 Show a change description field while the working copy is dirty. Commit requires a description.
 Amend can retain the current description. Clear the field only after successful publication.
 Show the new whole-file pin in Details and print it on publication so the owner can reopen the database.
@@ -336,7 +336,7 @@ For the measurements below, use `taskset -c 6 ./build/formulatool bench-source` 
 Start each trial with a new worker and arena. Time synchronous calls to `source_view.process` with the monotonic clock.
 Load the 587-file compiler database (89,825,906 bytes). Rename `analyzer_registry` to `combined_analyzer_registry`.
 Check the draft flag and parent after each action. Save the last revision outside the timed interval.
-The table gives medians. It excludes rendering, keystrokes, the directory store and writing the saved file.
+The table gives medians. It excludes rendering, keystrokes and writing the saved file.
 
 | Action | Rebuild every view | Keep two views |
 | --- | ---: | ---: |
@@ -400,6 +400,29 @@ The first save pays for preparing the next index. The second save can use it wit
 The second save took 75.1% less time at the median. Both runners reproduced the initial and renamed executables.
 The session retains one copy of each appended generation and two indexes. It releases both indexes and the file bytes on Commit or Amend.
 
+### Visible editor frames
+
+Measure the worker projection and the visible frame separately. Keep the viewport, track count and visible labels fixed.
+Compare a short history with 8,192 revisions on 32 tracks. Scroll before timing and check the rendered pixels.
+Measure field input separately from the semantic check. Verify the resulting text after each trial.
+Report the median, 95th percentile and maximum for interactive samples. Do not enforce time limits in correctness tests.
+
+Run `taskset -c 6 ./build/formulatool bench-source` on Linux amd64. Use two warm-ups and 41 trials with the software renderer.
+The 720 by 400 window shows nine tracks. The 32-pixel rows use neutral paths and round nodes.
+
+| Operation | Median (µs) | p95 (µs) | Maximum (µs) |
+|---|---:|---:|---:|
+| Layout, 256 revisions | 6.729 | 8.792 | 13.279 |
+| Layout, 8,192 revisions | 131.345 | 141.096 | 147.339 |
+| Draw, 256 revisions | 366.374 | 389.401 | 403.996 |
+| Draw, 8,192 revisions | 365.349 | 380.913 | 413.129 |
+| Text event through drawing | 531.122 | 544.717 | 545.054 |
+
+These samples exclude native event delivery, display presentation and analysis.
+The separate in-place compiler rename took 738 ms at the median. It still rebuilds the projection.
+On a private X11 display, close the window immediately after typing `pending_close`. Resume with the printed pin.
+The field retained its exact text. A separate resize from 1,200 by 800 to 760 by 480 kept both parent controls visible.
+
 ### Recover the compiler from history
 
 The database from the second comparison grew to 90,812,433 bytes after two draft saves and Commit.
@@ -412,6 +435,33 @@ On the same input and CPU 6, the release runner read and verified four generatio
 The maximum was 246.896 ms over nine trials after two warmups. The timer excludes formatting and rendering.
 These measurements include checking every physical record length, even for retired records outside the selected catalog tails.
 Each trial compared all four prefix digests with the worker's saved digests.
+
+The DAG runner measured 142.822 ms median and 148.346 ms maximum for four operations on CPU 6.
+Projecting these operations into two revisions took 3.422 µs median and 3.947 µs maximum.
+These times exclude layout and drawing. The small graph does not measure large histories.
+
+### Switch branches in a compiler database
+
+Start with the 90,496,301-byte compiler database above. Create `topic` and set integer 1520418422821 to 17.
+Switch to `main` and set 1520418422881 to 65. Merge `topic`. These five operations added 401,650 bytes.
+Compile the merge, its text export with the exported library and a direct edit of both integers on the original input.
+All three debug executables matched byte for byte with the cache disabled.
+
+Use the same six-generation file for each switch. The measured input had 90,897,951 bytes.
+Its SHA-256 was `368e12733bf4aae2ddf96ce996b9a1a6e6dba0e59a78cadb8425acf7a179466d`.
+Fresh named changes generate random IDs. Compare readers on copies of one file.
+On Linux, alternate two release compilers on CPU 6. Time the entire switch to `topic`, excluding the initial copy.
+Discard one warmup pair. Over nine pairs the median fell from 733 ms to 493 ms.
+The first reader hashed the file for history, the current index and the selected prefix.
+The second authenticated the full input once and selected the earlier catalog under the same index.
+Both appended 77,226 bytes. Compare the resulting files after every pair. All ten pairs matched.
+One additional pair with `--threads 1` and `perf stat -e instructions:u` retired 10,806,157,703 and 7,100,642,963 user instructions.
+On the second reader, `perf record -e instructions:u -c 1500000` collected 4,733 samples.
+BLAKE3 compression accounted for 46.02% of the samples. Syntax replay accounted for 5.30%.
+
+The [branch example](../../../docs/structured-source.md#branch-and-merge-in-one-database) also ran on the 596-file compiler.
+It renamed a procedure and a constant on separate branches and amended the first description.
+The merged release executable reproduced itself. All seven recovered generations matched their exact file prefixes.
 
 For a separate size check, commit one 8 MiB ASCII description and append 512 draft saves with the same published revision.
 The 8,638,630-byte database produced 514 JSON rows. Their descriptions totaled 8,388,608 bytes.
@@ -593,9 +643,9 @@ Only the selected unit bypasses parsing. Other compiler inputs can still be text
 The build cache and input capture assume that the source buffer equals the input file. Refuse explicit cache reuse and capture until they model both representations.
 
 The [resolved digests](../../structured/digests.fm) use declaration order inside recursive groups. They compare positional integer bodies in this subset.
-They never authorize machine-code reuse. The [revision store](../../source_files/revisions.fm) addresses entire snapshots and single-parent revisions.
-Publishing a child does not change a mutable branch head on disk. Two children can share the same parent.
-The graphical editor keeps a session history and saves an explicit copy. An optional store retains drafts and branches across restarts.
+They never authorize machine-code reuse. The [workspace](../../source/workspace/history.fm) verifies both parents and reconstructs branch tips.
+Two children can share the same parent. A merge advances only the selected branch.
+The database retains published changes and saved drafts across restarts.
 
 The [tree converter](../../commands/source_tree.fm) handles a directory as independent units with relative paths. It plans all files before writing.
 An adjacent receipt identifies the last generated bytes. It refuses to delete orphaned output or replace a file whose ownership is unclear.
@@ -656,7 +706,7 @@ Preserve the file order, module graph, imports, lexical tokens and source bytes.
 Rebuild a fresh program from the frozen syntax and check it independently. Compare the output images before publishing either one.
 The second reader accepts only the graph produced by the current process. Its compiler-private nodes are not a persistent interchange format.
 This tests the whole compiler while keeping the on-disk reader restricted to syntax it can validate independently.
-Keep editor checkpoints in the revision store so a new session can recover a selected branch.
+Save a draft in the database to resume it on the active branch after a restart.
 
 ## Persistent project syntax
 
@@ -716,7 +766,7 @@ The first qualification case is the native driver in debug and release, each wit
 
 ## Shared structural transactions
 
-Use the same Expression, Edit, three-way conflict rule and content-addressed revision store for both syntax profiles.
+Keep local editing separate from persistence. Only the database records branch tips and merge parents.
 Expose canonical decimal integer literals of physical graph files as editable expressions.
 Pack the one-based file slot and a persistent node number into a 64-bit ID. Initial numbers match AST slots.
 IDs belong to a lineage. A new text capture starts another lineage. Never derive IDs from byte offsets.
@@ -790,9 +840,8 @@ Use the site's dark Formula logo in the toolbar and loading view. Render docs/lo
 Keep the lavender control accent independent of syntax highlighting and symbol icons.
 Show full digests on demand without taking permanent space away from code.
 Use the command line transaction and its binding check before publishing a graph checkpoint. Reject invalid drafts.
-Keep immutable graph bytes in session storage or in the revision store. Authenticate a resumed checkpoint by its address and digest.
-An authenticated revision commits to its ancestors. A directory listing cannot authorize execution of arbitrary children.
-Allow Redo only for branches authenticated in the session. Reopen other branches by explicit address and trusted digest.
+Keep private checkpoints in memory. Authenticate the database before restoring a saved draft.
+Undo and Redo move the draft cursor. Switching branches selects a verified revision and requires a clean workspace.
 The native editor bypasses driver startup. Install the same IR interpreter during checks so that \`#run\` can consume captured resources.
 Order rows by file and source span. Match integers to the single enclosing indexed span, independent of syntax node allocation order.
 
@@ -833,7 +882,7 @@ Use work storage sized by the AST, with iterative traversal for long expressions
 
 ## Delivery and recovery
 
-The deliverable includes the installed compiler, editor modules, a pinned compiler graph and an independent revision store.
+The deliverable includes the installed compiler, editor modules, the compiler database and its pin.
 Publish it as a separate archive. Freeze the release driver from its staged source tree.
 Map absolute loader paths under the staging root to a fixed virtual root. Leave source bytes and relative paths intact.
 Map installed standard library and compiler collections to `library/` and `src/`. Reject other external paths.
@@ -853,3 +902,13 @@ The root is a declaration ID, independent of the current selection and its posit
 Compute its dependency closure on the worker. Keep the original slots for visible rows and hide links to excluded callers.
 Changing the root, returning to the whole graph and folding rows do not create revisions.
 Recompute membership after each edit or history change.
+
+## Input during Apply, Undo and Redo
+
+The worker can replace the projection while the user continues editing. Keep the active text control and its selection on the editor thread.
+Give Apply an immutable spelling. Undo and Redo need only the selected identity. Never borrow a row while the worker owns the projection.
+Process text, paste and local text history with the same control during the wait. Clipboard bytes can expire when the event returns.
+
+After the reply, match both the occurrence and its kind before restoring a scalar field. A fallback row can name another declaration.
+Keep edits made during the wait separate from the accepted gesture. On rejection, keep the corrected text available for another attempt.
+Escape cancels the pending field without reversing an accepted gesture. Closing flushes retained input without starting another action.

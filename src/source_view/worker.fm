@@ -1,7 +1,6 @@
 #module source_view
 
 source_edit :: #import "std:lang/source/edit"
-#import "../source_files"
 #import "../structured"
 #import "std:collections"
 #import "std:devenv/history"
@@ -21,8 +20,9 @@ Pending_Field :: struct {
 }
 
 Request :: struct {
-	action:      Action,
-	declaration: int,
+	action:       Action,
+	input_number: u64,
+	declaration:  int,
 	occurrence, donor: u64,
 	// The editor keeps both inputs immutable until the worker returns the projection.
 	splices:     []source_edit.Splice,
@@ -32,10 +32,14 @@ Request :: struct {
 }
 
 Worker :: struct {
-	input, output, store, resume: string,
+	input, output: string,
 	syntax_digest: string,
 	in_place:      bool,
 	resume_draft, draft_saved: bool,
+	verified_base: bool,
+	draft:         Draft_Writer,
+	draft_clock:   proc(data: rawptr) -> i64,
+	draft_clock_data:     rawptr,
 	restored_field:       Pending_Field,
 	restored_description: string,
 	report_digest:        proc(digest: string),
@@ -50,17 +54,17 @@ Worker :: struct {
 	checkpoints: collections.Map(blake3.Digest, ^Checkpoint),
 	view:        Projection,
 	generations: []Generation_Row,
+	revisions:   Revision_Graph,
 	history_error:   string,
 	history_storage: memory.Growing_Arena,
 	status, revision, redo: string,
-	address:   [2 * blake3.DIGEST_SIZE]u8,
 	saved:     ^Checkpoint,
 	working:   history.Working_Copy(^Checked_Graph),
 	workspace: ^memory.Arena,
 	views:     [2]Graph_View,
 	displayed: int,
 	dirty, draft_redo, can_amend: bool,
-	failed, store_scan_failed:    bool,
+	failed: bool,
 }
 
 @(private) EDITOR_SIGNAL :: u32(1)
@@ -70,54 +74,20 @@ Worker :: struct {
 update :: proc(job: ^Worker, scratch: Allocator) -> string {
 	session := &job.session
 	request := job.request
-	previous_revision := session.current
 	document: structured.Document
-	input_data: []u8
 	ok: bool
 	if request.action == .Load {
-		if job.resume == "" {
-			input_data = source_files.read_snapshot(job.input, scratch)
-			if input_data == nil do return "Cannot read the input file."
-			document, ok = structured.decode(input_data, scratch)
-			if !ok do return "Invalid structured source."
-		} else {
-			if job.store == "" do return "A revision requires a store."
-			address, parsed := source_files.revision_address(job.resume)
-			if !parsed do return "Invalid revision address."
-			session.current, document = load_checkpoint(job, address, scratch)
-			if session.current == nil do return "The selected revision is missing or corrupt."
-		}
+		data := objects.read_bounded(job.input, structured.MAX_SNAPSHOT_BYTES, scratch)
+		if data == nil do return "Cannot read the input file."
+		document, ok = structured.decode(data, scratch)
+		if !ok do return "Invalid structured source."
 	} else {
 		if session.current == nil do return "Open a document first."
-		if job.store == "" {
-			if request.action == .Undo || request.action == .Redo || request.action == .Branch {
-				if !navigate(session, request.action) do return "Revision unavailable."
-			}
-			document, ok = structured.checkout(&session.history, session.current.revision.address, scratch)
-			if !ok do return "Cannot retrieve the revision."
-		} else {
-			entry   := session.current
-			address := entry.revision.address
-			switch request.action {
-			case .Undo:
-				address = entry.revision.parent
-				zero: blake3.Digest
-				if address == zero do return "Revision unavailable."
-			case .Redo:
-				if entry.preferred == nil do return "Revision unavailable."
-				address = entry.preferred.revision.address
-			case .Branch:
-				if entry.preferred == nil do return "Revision unavailable."
-			case:
-			}
-			loaded: ^Checkpoint
-			loaded, document = load_checkpoint(job, address, scratch)
-			if loaded == nil do return "The selected revision is missing or corrupt."
-			if request.action == .Branch {
-				if !navigate(session, .Branch) do return "Revision unavailable."
-			}
-			session.current = loaded
+		if request.action == .Undo || request.action == .Redo || request.action == .Branch {
+			if !navigate(session, request.action) do return "Revision unavailable."
 		}
+		document, ok = structured.checkout(&session.history, session.current.revision.address, scratch)
+		if !ok do return "Cannot retrieve the revision."
 	}
 	if request.action == .Undo || request.action == .Redo {
 		request.declaration = min(request.declaration, len(document.declarations) - 1)
@@ -131,7 +101,7 @@ update :: proc(job: ^Worker, scratch: Allocator) -> string {
 		job.status = "Copy saved. This session is now read-only."
 		return ""
 	}
-	changed := request.action == .Load && job.resume == ""
+	changed := request.action == .Load
 	if request.action == .Replace || request.action == .Rename || request.action == .Operator {
 		if job.saved != nil do return "Copy saved. This session is now read-only."
 		change := source_edit.replacement(request.occurrence, request.text)
@@ -167,18 +137,7 @@ update :: proc(job: ^Worker, scratch: Allocator) -> string {
 	view, prepared := project(document, analysis, session.folded, request.declaration, request.occurrence, scratch)
 	if !prepared do return "Cannot display this revision."
 	if failure := prepare_view(&view, scratch); failure != "" do return failure
-	if changed {
-		if job.store == "" {
-			if !record(session, job.input, document, scratch, analysis) do return "Cannot store the revision."
-		} else if !store_checkpoint(job, document, input_data, scratch) {
-			return "Cannot store the revision. Check the store and the parent revision."
-		}
-	}
-	if job.store != "" && request.action == .Undo {
-		attach_checkpoint(session.current, previous_revision)
-		session.current.preferred = previous_revision
-	}
-	if job.store != "" && request.action == .Load do job.store_scan_failed = !discover_checkpoints(job)
+	if changed && !record(session, job.input, document, scratch, analysis) do return "Cannot keep the revision."
 	current := session.current
 	if current.analysis.status == "" do current.analysis = analysis
 	return publish_view(job, view, scratch)
@@ -216,7 +175,6 @@ publish_view :: proc(job: ^Worker, view: Projection, scratch: Allocator) -> stri
 	job.revision = format.to_string("{}   /   Revision {}", view.module_name, current.number, allocator = scratch)
 	job.redo     = "Redo"
 	if current.preferred != nil do job.redo = format.to_string("Redo {}", current.preferred.number, allocator = scratch)
-	if job.store != "" do job.address = blake3.digest_hex(current.revision.address)
 	job.status = "Select a procedure, integer or operator to edit it."
 	if job.syntax_digest != "" do job.status = "Select a declaration or integer to edit it."
 	if job.in_place {
@@ -225,10 +183,7 @@ publish_view :: proc(job: ^Worker, view: Projection, scratch: Allocator) -> stri
 	} else if job.dirty do job.status = "Working copy. Commit the changes before saving a copy."
 	else if job.saved == current do job.status = "Copy saved. This session is now read-only."
 	else if job.saved != nil do job.status = format.to_string("Read-only. The output contains revision {}.", job.saved.number, allocator = scratch)
-	else if job.store != "" {
-		job.status = "Checkpoint stored."
-		if job.store_scan_failed do job.status = "Checkpoint stored. Branch scan unavailable."
-	} else if current.parent != nil do job.status = "Unsaved revision."
+	else if current.parent != nil do job.status = "Unsaved revision."
 	return ""
 }
 
@@ -239,6 +194,7 @@ process :: proc(job: ^Worker, scratch: Allocator) -> bool {
 	action := job.request.action
 	graph  := job.syntax_digest != ""
 	if action == .History do return false
+	sync_draft_publication(job)
 	if job.in_place && !graph {
 		job.failed = true
 		job.status = "A trusted database digest is required."
@@ -279,7 +235,7 @@ process :: proc(job: ^Worker, scratch: Allocator) -> bool {
 	}
 	folds     := job.session.folded
 	folded    := index < len(folds) && folds[index]
-	message   := update_graph(job, scratch) if job.syntax_digest != "" else update(job, scratch)
+	message   := save_requested_draft(job) if action == .Save_Draft else update_graph(job, scratch) if graph else update(job, scratch)
 	job.failed = message != ""
 	if job.failed {
 		job.session.current = previous
@@ -292,8 +248,22 @@ process :: proc(job: ^Worker, scratch: Allocator) -> bool {
 		job.status = message
 		return false
 	}
-	if job.in_place && job.report_digest != nil && (action == .Commit || action == .Amend || action == .Save_Draft) do job.report_digest(string(job.digest[:]))
+	if job.in_place {
+		if action == .Load {
+			job.verified_base = true
+			_ = reserve_draft_mailbox(&job.draft, 4096)
+		}
+		published := action == .Commit || action == .Amend
+		if changes_draft_cursor(action) || published do invalidate_draft(job, job.request.input_number)
+		if published do job.draft.timed = false
+		if job.report_digest != nil && (action == .Commit || action == .Amend || action == .Save_Draft) do job.report_digest(string(job.digest[:]))
+	}
 	return job.request.action != .Save
+}
+
+@(private)
+changes_draft_cursor :: proc(action: Action) -> bool {
+	return action == .Replace || action == .Rename || action == .Undo || action == .Redo || splice_edit(action)
 }
 
 @(private)
@@ -317,6 +287,7 @@ work :: proc(data: rawptr) {
 		signal  := job.signal.load(.Acquire)
 		if signal == 0 {
 			if closing do return
+			service_drafts(job)
 			// A bounded wait keeps the requesting frame free of wake syscalls.
 			_ = sync.futex_wait_with_timeout(&job.signal, 0, temporal.Duration(25_000_000))
 			continue

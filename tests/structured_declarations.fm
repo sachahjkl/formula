@@ -1,6 +1,7 @@
 #module structured_declarations
 
 #import "formula:checker"
+#import "formula:source/workspace"
 #import "std:bytes"
 #import "std:hash/blake3"
 #import "std:lang/parser"
@@ -9,6 +10,7 @@
 #import "std:memory"
 #import "std:os"
 #import "std:path"
+#import "std:storage/database"
 #import "std:storage/pack"
 #import "std:testing"
 
@@ -55,17 +57,27 @@ capture_frozen_declarations :: proc(test: ^testing.T) {
 	ast := program.files[0].ast
 	if !testing.expect(test, checker.check_program(&program, closed_executable = true), checker.program_error_text(&program, false)) do return
 
-	for portable in bool.[false, true] {
-		root         := folder if portable else project
-		data, frozen := checker.freeze_syntax(&snapshot, &program, root, portable)
-		if !testing.expect(test, frozen, "Freeze the portable fixture" if portable else "Freeze the non-portable fixture") do return
-		verify_declaration_units(test, data, ast, portable, &arena)
+	formats := [3]struct { portable, single_file: bool } { { false, false }, { true, false }, { true, true } }
+
+	for format in formats {
+		root         := folder if format.portable else project
+		data, frozen := checker.freeze_syntax(&snapshot, &program, root, format.portable, format.single_file)
+		if !testing.expect(test, frozen, "Freeze the fixture") do return
+		verify_declaration_units(test, data, ast, format.portable, &arena)
 	}
 }
 
 verify_declaration_units :: proc(test: ^testing.T, data: []u8, ast: parser.Ast, portable: bool, arena: ^memory.Arena) {
-	allocator   := memory.arena_allocator(arena)
-	pin         := blake3.digest_hex(blake3.hash_bytes(data))
+	allocator := memory.arena_allocator(arena)
+	pin       := blake3.digest_hex(blake3.hash_bytes(data))
+	if database.is_database(data) {
+		records, opened := database.open_ordered_hex(data, string(pin[:]), allocator)
+		if !testing.expect(test, opened, "Read the database catalog") do return
+		entries, head, catalog := workspace.open_catalog(records)
+		if !testing.expect(test, catalog, "Read the program catalog") do return
+		if !testing.expect(test, workspace.verify_data(data, &head, allocator), "Read the database generation") do return
+		if !testing.expect(test, checker.valid_file_directory(entries), "Validate graph declaration roles") do return
+	}
 	graph, read := checker.read_frozen_syntax(data, string(pin[:]), allocator)
 	if !testing.expect(test, read, "Read the frozen fixture") do return
 	count := checker.frozen_unit_count(&graph)
@@ -106,15 +118,18 @@ verify_declaration_units :: proc(test: ^testing.T, data: []u8, ast: parser.Ast, 
 
 	_, beyond := checker.frozen_next_unit(&graph, &cursor, allocator)
 	testing.expect_value(test, beyond, false)
-	if !portable do verify_relocated_occurrences(test, data, &graph, previous_origin, allocator)
+	if !portable {
+		verify_relocated_occurrences(test, data, &graph, previous_origin, allocator, true)
+		verify_relocated_occurrences(test, data, &graph, previous_origin, allocator, false)
+	}
 }
 
-verify_relocated_occurrences :: proc(test: ^testing.T, data: []u8, graph: ^checker.Frozen_Syntax, donor: u32, allocator: Allocator) {
+verify_relocated_occurrences :: proc(test: ^testing.T, data: []u8, graph: ^checker.Frozen_Syntax, donor: u32, allocator: Allocator, relocate_root: bool) {
 	cursor      := 0
 	unit, found := checker.frozen_next_unit(graph, &cursor, allocator)
 	if !testing.expect(test, found) do return
 	first := unit.declarations[0]
-	node  := source.node_identity(donor, source.MAX_LOCAL_ID)
+	node  := source.node_identity(donor, source.MAX_LOCAL_ID) if relocate_root else first.roots[0]
 	token := source.token_identity(donor, source.MAX_LOCAL_ID)
 	entries, opened := pack.open_ordered(data, blake3.hash_bytes(data), allocator)
 	if !testing.expect(test, opened) do return
@@ -125,17 +140,14 @@ verify_relocated_occurrences :: proc(test: ^testing.T, data: []u8, graph: ^check
 	operations_index := group_index - 1
 	if !testing.expect(test, file_index < operations_index) do return
 
-	// The declarations and relocation table must name the same public identities.
+	// Declaration roots and derived token occurrences use the same relocation table.
 	root_location  := first.roots[0]
 	token_location := first.tokens[0].identity
 	roots := u64.[node]
-	occurrences, copy_failure := memory.make_slice_non_zeroed(source.Occurrence, len(first.tokens), allocator)
-	if !testing.expect_value(test, copy_failure, .None) do return
-	_ = copy(occurrences, first.tokens)
-	occurrences[0].identity = token
-	declaration_data, declaration_key, declaration_failure := codec.encode_declaration(
-		{roots = roots[:], spelling = first.spelling, tokens = occurrences}, allocator)
+	declaration_data, declaration_key, declaration_failure := codec.encode_graph_declaration(
+		{roots = roots[:], spelling = first.spelling}, allocator)
 	if !testing.expect_value(test, declaration_failure, .None) do return
+	testing.expect_value(test, declaration_key != entries[0].key, relocate_root)
 	stored_unit, unit_failure := codec.decode_unit(entries[unit_index].data, entries[unit_index].key, allocator)
 	if !testing.expect_value(test, unit_failure, .None) do return
 	testing.expect_value(test, stored_unit.declarations[0].address, entries[0].key)
@@ -179,12 +191,13 @@ verify_relocated_occurrences :: proc(test: ^testing.T, data: []u8, graph: ^check
 	cut := len(operations_payload) - size_of(u32)
 	if !testing.expect(test, cut >= 0, "Find the relocation count") do return
 	if !testing.expect_value(test, bytes.unchecked_get_u32_le(operations_payload[cut:]), u32(0)) do return
-	changed, failure := memory.make_slice_non_zeroed(u8, len(operations_payload) + 4 * size_of(u64), allocator)
+	count := 2 if relocate_root else 1
+	changed, failure := memory.make_slice_non_zeroed(u8, len(operations_payload) + count * 2 * size_of(u64), allocator)
 	if !testing.expect_value(test, failure, .None) do return
 	_       = copy(changed[:cut], operations_payload[:cut])
 	writer := bytes.writer_make(changed[cut:])
-	if !testing.expect(test, bytes.write_u32_le(&writer, 2) &&
-		bytes.write_u64_le(&writer, node) && bytes.write_u64_le(&writer, root_location) &&
+	if !testing.expect(test, bytes.write_u32_le(&writer, u32(count)) &&
+		(!relocate_root || (bytes.write_u64_le(&writer, node) && bytes.write_u64_le(&writer, root_location))) &&
 		bytes.write_u64_le(&writer, token) && bytes.write_u64_le(&writer, token_location)) do return
 	operations_data, operations_key, operations_encode_failure := codec.encode_metadata(.Operations, changed, allocator)
 	if !testing.expect_value(test, operations_encode_failure, .None) do return

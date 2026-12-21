@@ -1,11 +1,11 @@
 #module database
 
 // Stores ordered generations of opaque records. All integers are little-endian u32.
-// Each generation starts with "FMDB", version 2, generation byte length (including
-// the header), new record count and catalog count. Each new record contains a
+// Each generation starts with "FMDB", version 3, generation byte length (including
+// the header), new record count and catalog encoding. Each new record contains a
 // 32-byte caller key, payload length and nonempty payload. An index lists the start
 // of each new record relative to the generation. The final catalog
-// lists zero-based record numbers in caller order. Numbers span the whole file.
+// lists zero-based record numbers in caller order, densely or in maximal ranges.
 // Only a complete generation boundary can match a trusted BLAKE3 pin.
 
 #import "std:bytes"
@@ -22,7 +22,7 @@ Entry :: struct {
 @(private)
 MAGIC :: "FMDB"
 @(private)
-VERSION :: u32(2)
+VERSION :: u32(3)
 @(private)
 HEADER :: 20
 @(private)
@@ -55,12 +55,13 @@ is_database :: proc(data: []u8) -> bool {
 generation :: proc(data: []u8, start, prior_records: int, offsets: []int = nil) -> (value: Generation, ok: bool) {
 	header := data[start:]
 	if len(header) < HEADER || !is_database(header) || bytes.unchecked_get_u32_le(header[4:]) != VERSION do return
-	size  := int(bytes.unchecked_get_u32_le(header[8:]))
-	added := int(bytes.unchecked_get_u32_le(header[12:]))
-	count := int(bytes.unchecked_get_u32_le(header[16:]))
-	if size < HEADER || size > len(header) || count == 0 || count > (size - HEADER) / 4 do return
-	catalog := start + size - 4 * count
-	if added > count || added > (catalog - start - HEADER) / (RECORD + 1 + 4) || count > prior_records + added do return
+	size   := int(bytes.unchecked_get_u32_le(header[8:]))
+	added  := int(bytes.unchecked_get_u32_le(header[12:]))
+	word   := bytes.unchecked_get_u32_le(header[16:])
+	length := catalog_bytes(word)
+	if size < HEADER || size > len(header) || length == 0 || length > size - HEADER do return
+	catalog := start + size - length
+	if added > (catalog - start - HEADER) / (RECORD + 1 + 4) do return
 	directory := catalog - added * 4
 	// Only record boundaries can become offsets. Recovery verifies them without allocating a table.
 	offset := start + HEADER
@@ -75,17 +76,7 @@ generation :: proc(data: []u8, start, prior_records: int, offsets: []int = nil) 
 	}
 
 	if offset != directory do return
-	// Each new record occurs exactly once, in catalog order.
-	expected := prior_records
-
-	for position in 0..<count {
-		number := int(bytes.unchecked_get_u32_le(data[catalog + 4 * position:]))
-		if number < prior_records do continue
-		if number != expected do return
-		expected += 1
-	}
-
-	if expected != prior_records + added do return
+	count := validate_catalog(data[catalog:start + size], word, prior_records, added) or_return
 	return {start, start + size, catalog, count, prior_records + added}, true
 }
 
@@ -192,7 +183,7 @@ load :: proc(data: []u8, current: Generation, allocator: Allocator, directory: ^
 	defer if !complete do memory.free_slice(result, allocator)
 
 	for position in 0..<current.count {
-		number := int(bytes.unchecked_get_u32_le(data[current.catalog + 4 * position:]))
+		number := int(catalog_number(data[current.catalog:current.end], current.count, position))
 		if number >= current.records do return
 		offset := offsets[number]
 		size   := int(bytes.unchecked_get_u32_le(data[offset + blake3.DIGEST_SIZE:]))
@@ -236,11 +227,17 @@ prepare :: proc(data: []u8, pin: string, entries: []Entry, allocator: Allocator,
 	return publish(prefix, current.end, current.records, data[current.catalog:], parent, entries, allocator)
 }
 
-// Reserve a future generation when the caller knows which payloads will change.
+// Reserve a dense upper bound when the future physical numbers are unknown.
 generation_size :: proc(count, added, payload_bytes: int) -> (size: int, ok: bool) {
 	if count <= 0 || count > (LIMIT - HEADER) / 4 || added < 0 || added > count do return
+	return encoded_size(u32(count), added, payload_bytes)
+}
+
+@(private)
+encoded_size :: proc(word: u32, added, payload_bytes: int) -> (size: int, ok: bool) {
 	if payload_bytes < added || (added == 0 && payload_bytes != 0) do return
-	catalog_end := HEADER + 4 * count
+	catalog_end := HEADER + catalog_bytes(word)
+	if catalog_end > LIMIT do return
 	if added > (LIMIT - catalog_end) / (RECORD + 4) do return
 	fixed := catalog_end + added * (RECORD + 4)
 	if payload_bytes > LIMIT - fixed do return
@@ -249,8 +246,8 @@ generation_size :: proc(count, added, payload_bytes: int) -> (size: int, ok: boo
 
 @(private)
 publish :: proc(prefix: []u8, parent_length, record_count: int, catalog: []u8, parent, entries: []Entry, allocator: Allocator) -> (result: []u8, ok: bool) {
-	if allocator.procedure == nil || len(entries) == 0 || len(entries) > (LIMIT - parent_length - HEADER) / 4 do return
-	if len(catalog) != 4 * len(parent) do return
+	if allocator.procedure == nil || len(entries) == 0 || len(entries) > LIMIT / (RECORD + 5) do return
+	if parent_length > LIMIT - HEADER || record_count < 0 || record_count > parent_length / (RECORD + 5) do return
 	if !unique(entries, allocator) do return
 	index, index_error := memory.make_slice_non_zeroed(Index, len(parent), allocator)
 	if index_error != .None do return
@@ -263,8 +260,8 @@ publish :: proc(prefix: []u8, parent_length, record_count: int, catalog: []u8, p
 	numbers, number_error := memory.make_slice_non_zeroed(u32, len(entries), allocator)
 	if number_error != .None do return
 	defer memory.free_slice(numbers, allocator)
-	size  := generation_size(len(entries), 0, 0) or_return
-	added := 0
+	payload := 0
+	added   := 0
 
 	for entry, position in entries {
 		if len(entry.data) == 0 do return
@@ -272,16 +269,25 @@ publish :: proc(prefix: []u8, parent_length, record_count: int, catalog: []u8, p
 		if found {
 			slot := index[match].position
 			if memory.bytes_equal(parent[slot].data, entry.data) {
-				numbers[position] = bytes.unchecked_get_u32_le(catalog[4 * slot:])
+				numbers[position] = catalog_number(catalog, len(parent), slot)
 				continue
 			}
 		}
-		if len(entry.data) > LIMIT - parent_length - size - RECORD - 4 do return
+		if len(entry.data) > LIMIT - parent_length - payload do return
 		numbers[position] = u32(record_count + added)
-		added += 1
-		size  += RECORD + len(entry.data) + 4
+		added   += 1
+		payload += len(entry.data)
 	}
 
+	ranges := 1
+
+	for position in 1..<len(numbers) {
+		if numbers[position] != numbers[position - 1] + 1 do ranges += 1
+	}
+
+	word := catalog_word(len(numbers), ranges)
+	size := encoded_size(word, added, payload) or_return
+	if size > LIMIT - parent_length do return
 	// Both publication modes use the complete file size for limits and identical generation bytes.
 	output_size   := len(prefix) + size
 	output, error := memory.make_slice_non_zeroed(u8, output_size, allocator)
@@ -292,9 +298,9 @@ publish :: proc(prefix: []u8, parent_length, record_count: int, catalog: []u8, p
 	_       = bytes.write_u32_le(&writer, VERSION)
 	_       = bytes.write_u32_le(&writer, u32(size))
 	_       = bytes.write_u32_le(&writer, u32(added))
-	_       = bytes.write_u32_le(&writer, u32(len(entries)))
+	_       = bytes.write_u32_le(&writer, word)
 
-	directory := size - 4 * (len(entries) + added)
+	directory := size - catalog_bytes(word) - 4 * added
 	offsets   := bytes.writer_make(writer.data[directory:directory + 4 * added])
 
 	for entry, position in entries {
@@ -307,7 +313,7 @@ publish :: proc(prefix: []u8, parent_length, record_count: int, catalog: []u8, p
 
 	writer.position += offsets.position
 
-	for number in numbers do _ = bytes.write_u32_le(&writer, number)
+	write_catalog(writer.data[writer.position:], numbers)
 
 	return output, true
 }

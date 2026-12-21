@@ -2,9 +2,7 @@
 
 source_model :: #import "std:lang/source"
 source_edit :: #import "std:lang/source/edit"
-source_merge :: #import "std:lang/source/merge"
 #import "../checker"
-#import "../source_files"
 #import "../source/workspace"
 #import "../structured"
 #import "std:bytes"
@@ -32,7 +30,7 @@ publish_graph :: proc(output: string, data: []u8, streams: Streams, allocator: A
 	return report_graph_digest(streams, blake3.hash_bytes(data), index_pin)
 }
 
-@(private = "file")
+@(private)
 report_graph_digest :: proc(streams: Streams, digest, index_digest: blake3.Digest) -> Source_Result {
 	pin := blake3.digest_hex(digest)
 	if streams.format == .Json do artifact(streams, "{\"blake3\":\"")
@@ -307,9 +305,8 @@ graph_steps :: proc(options: Source_Options, file: os.File, view: ^database.Inde
 	index     := initial
 	changes, parsed := source_changes({change = options.step}, 0, arena)
 	if !parsed do return source_failure(streams, options.input, "expected ID=value for ", 2)
-	storage, reserved := memory.arena_allocate_bytes_uninitialized(arena, checker.MAX_FROZEN_BYTES - parent.length)
+	parts, reserved := memory.arena_allocate_slice_uninitialized(arena, []u8, len(changes))
 	if !reserved do return { exit_code = arena_failed(streams) }
-	staged := bytes.writer_make(storage)
 	digest: blake3.Digest
 
 	for position in 0..<len(changes) {
@@ -317,7 +314,8 @@ graph_steps :: proc(options: Source_Options, file: os.File, view: ^database.Inde
 		if !edited do return source_failure(streams, options.input, "invalid or conflicting changes for ")
 		suffix, checked, valid := check_graph_edit(graph, &index, candidate, nil, options.input, streams, arena, &digest)
 		if !valid do return { exit_code = 1 }
-		if !bytes.write_bytes(&staged, suffix) do return source_failure(streams, options.input, "database size limit exceeded for ")
+		if len(suffix) > checker.MAX_FROZEN_BYTES - view.length do return source_failure(streams, options.input, "database size limit exceeded for ")
+		parts[position] = suffix
 		if position + 1 == len(changes) do break
 		next, verified := database.advance_indexed(view, suffix, digest, allocator)
 		if !verified do return source_failure(streams, options.input, "cannot authenticate staged generation for ")
@@ -325,7 +323,10 @@ graph_steps :: proc(options: Source_Options, file: os.File, view: ^database.Inde
 		index = checked
 	}
 
-	return commit_graph(options.input, file, &parent, storage[:staged.position], digest, streams)
+	if len(parts) == 1 do return commit_graph(options.input, file, &parent, parts[0], digest, streams)
+	staged, failure := bytes.concat(parts, allocator)
+	if failure != .None do return { exit_code = arena_failed(streams) }
+	return commit_graph(options.input, file, &parent, staged, digest, streams)
 }
 
 @(private = "file")
@@ -358,7 +359,7 @@ check_graph_edit :: proc(graph: ^checker.Frozen_Syntax, original: ^checker.Synta
 	return
 }
 
-@(private = "file")
+@(private)
 apply_graph_journal :: proc(graph: ^checker.Frozen_Syntax, original: ^checker.Syntax_Index, items: []source_model.Scalar, journal: []source_edit.Splice, output: string, streams: Streams, arena: ^memory.Arena) -> (checked: checker.Syntax_Index, ok: bool) {
 	first  := source_edit.batch_length(journal)
 	checked = apply_graph_edit(graph, original, items, journal[:first], output, streams, arena) or_return
@@ -506,19 +507,6 @@ graph_index :: proc(graph: ^checker.Frozen_Syntax, output: string, streams: Stre
 	return
 }
 
-@(private)
-graph_revision :: proc(options: Source_Options, address: blake3.Digest, checkout: bool, allocator: Allocator) -> (revision: structured.Revision, ok: bool) {
-	data: []u8
-	if checkout {
-		revision, data = source_files.read_graph(options.input, address, checker.MAX_FROZEN_BYTES, allocator) or_return
-	} else {
-		data = objects.read_bounded(options.input, checker.MAX_FROZEN_BYTES, allocator)
-	}
-	_ = checker.read_frozen_syntax(data, options.syntax_digest, allocator) or_return
-	if checkout do return revision, objects.write_new(options.out, data, allocator)
-	return source_files.store_graph(options.out, data, address, allocator)
-}
-
 // The parent revision supplies the syntax. The locked head supplies the physical record numbers.
 @(private = "file")
 replay_amendment :: proc(file: os.File, parent_end: int, graph: ^checker.Frozen_Syntax, publication: ^workspace.Publication, suffix: []u8, streams: Streams) -> bool {
@@ -539,7 +527,7 @@ replay_amendment :: proc(file: os.File, parent_end: int, graph: ^checker.Frozen_
 }
 
 // A copy has no scalar slot in the parent. Resolve its integer values only after the last splice.
-@(private = "file")
+@(private)
 replay_copied_integers :: proc(parent, checked: ^checker.Syntax_Index, replay, child: ^checker.Frozen_Syntax, streams: Streams, arena: ^memory.Arena) -> bool {
 	values := memory.arena_allocate_slice_uninitialized(arena, source_model.Scalar, len(checked.items)) or_return
 	if !checker.syntax_child_items(child, checked, values, memory.arena_allocator(arena)) do return false
@@ -560,7 +548,7 @@ replay_copied_integers :: proc(parent, checked: ^checker.Syntax_Index, replay, c
 	return true
 }
 
-// Publication and merge must reconstruct the same bytes from the same parent.
+// Replay must reconstruct the published bytes from the logical parent.
 replay_graph :: proc(parent: ^checker.Frozen_Syntax, index: ^checker.Syntax_Index, graph: ^checker.Frozen_Syntax, items: []source_model.Scalar, data: []u8, streams: Streams, arena: ^memory.Arena, publication: ^workspace.Publication = nil) -> bool {
 	replay := parent^
 	if !checker.syntax_child_items(graph, index, items, memory.arena_allocator(arena)) do return false
@@ -577,84 +565,6 @@ replay_graph :: proc(parent: ^checker.Frozen_Syntax, index: ^checker.Syntax_Inde
 	}
 	encoded := checker.encode_frozen_syntax(&replay, arena, true) or_return
 	return bytes.equal(data, encoded)
-}
-
-// Child names borrow reconstructed file text. Keep only the changed names after validation.
-@(private = "file")
-graph_branch :: proc(folder: string, address: blake3.Digest, parent: ^checker.Frozen_Syntax, index: ^checker.Syntax_Index, streams: Streams, arena: ^memory.Arena) -> (items: []source_model.Scalar, splices: []source_edit.Splice, ok: bool) {
-	items = memory.arena_allocate_slice(arena, source_model.Scalar, len(index.items)) or_return
-	work := os.arena_reserve(COMMAND_ARENA_RESERVE) or_return
-	defer os.arena_release(work)
-	allocator      := memory.arena_allocator(&work)
-	revision, data := source_files.read_graph(folder, address, checker.MAX_FROZEN_BYTES, allocator) or_return
-	graph := checker.read_syntax_revision(data, revision, allocator, parent) or_return
-	if !replay_graph(parent, index, &graph, items, data, streams, &work) do return
-	if len(graph.splices) != 0 {
-		splices = memory.arena_allocate_slice_uninitialized(arena, source_edit.Splice, len(graph.splices)) or_return
-		_       = copy(splices, graph.splices)
-	}
-
-	for &item, slot in items {
-		original := index.items[slot].name
-		if item.name == original {
-			item.name = original
-		} else {
-			item.name = memory.arena_clone_string(arena, item.name) or_return
-		}
-	}
-
-	return items, splices, true
-}
-
-@(private)
-source_graph_merge :: proc(options: Source_Options, left, right, base: blake3.Digest, streams: Streams, arena: ^memory.Arena) -> Source_Result {
-	allocator      := memory.arena_allocator(arena)
-	_, data, found := source_files.read_graph(options.input, base, checker.MAX_FROZEN_BYTES, allocator)
-	if !found do return source_failure(streams, options.input, "missing or corrupt parent in ")
-	graph, trusted := checker.read_frozen_syntax(data, options.syntax_digest, allocator, true)
-	if !trusted do return source_failure(streams, options.input, "invalid parent or incorrect trusted digest in ")
-	original, indexed := graph_index(&graph, options.input, streams, arena)
-	if !indexed do return { exit_code = 1 }
-	first_items, first_splices, valid_left := graph_branch(options.input, left, &graph, &original, streams, arena)
-	if !valid_left do return source_failure(streams, options.revision, "incompatible graph revision: ")
-	second_items, second_splices, valid_right := graph_branch(options.input, right, &graph, &original, streams, arena)
-	if !valid_right do return source_failure(streams, options.other, "incompatible graph revision: ")
-	if len(first_splices) != 0 && len(second_splices) != 0 &&
-	(source_edit.batch_length(first_splices) < len(first_splices) || source_edit.batch_length(second_splices) < len(second_splices)) {
-		if !slice.equal(first_splices, second_splices) do return source_failure(streams, options.other, "conflicting subtree sequences in ")
-		second_splices = nil
-	}
-	combined, allocated := memory.arena_allocate_slice_uninitialized(arena, source_edit.Splice, len(first_splices) + len(second_splices))
-	if !allocated do return { exit_code = arena_failed(streams) }
-	count    := copy(combined, first_splices)
-	previous := 0
-
-	for change in second_splices {
-		// Replay verified that both branches store their changes in anchor order.
-		for previous < len(first_splices) && first_splices[previous].id < change.id do previous += 1
-
-		if previous < len(first_splices) && first_splices[previous] == change do continue
-		combined[count] = change
-		count += 1
-	}
-
-	merged, conflict, valid := source_merge.scalars(original.items, first_items, second_items, allocator)
-	if !valid {
-		buffer: [20]u8
-		id, _ := strconv.format_u64(buffer, conflict)
-		return source_failure(streams, id, "merge conflict at ID ")
-	}
-	ancestor := graph
-	output, _, checked := check_graph_edit(&graph, &original, merged, combined[:count], options.out, streams, arena)
-	if !checked do return { exit_code = 1 }
-	// A collision at the destination must not leave a new revision in the store.
-	if !objects.write_new(options.out, output, allocator) do return source_failure(streams, options.out, "cannot create syntax graph: ")
-	revision, stored := source_files.store_graph(options.input, output, left, allocator, right, &ancestor)
-	if !stored do return source_failure(streams, options.input, "created the output but cannot store graph merge in ")
-	digest := blake3.hash_bytes(output)
-	if streams.format == .Text do return report_graph_digest(streams, digest, {})
-	pin := blake3.digest_hex(digest)
-	return report_revision(revision, streams, allocator, string(pin[:]))
 }
 
 @(private)

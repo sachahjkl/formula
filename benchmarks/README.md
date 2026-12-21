@@ -19,10 +19,21 @@ Run it in the dev shell `.#bench`: `nix develop .#bench -c ./build/formulatool b
 Run `taskset -c 6 ./build/formulatool bench-source` on a host with CPU 6 available. Choose an available processor on other hosts.
 The release worker measures a batch of 80 deletions and a compiler rename without opening a window.
 It compares private and in-place publication. A separate trial saves two drafts, reopens the second and commits it.
-Each table reports nine trials in nanoseconds after two warmups. The last two rows give the median and maximum.
+Each worker table reports nine trials in nanoseconds after two warmups. The last three rows give the median, p95 and maximum.
+The benchmark uses the nearest rank for p95.
 The runner checks the initial, saved, resumed and exported programs by comparing executables.
 `history_ns` includes reading the file and verifying all four generations after Commit. It excludes formatting.
 The runner compares each generation digest with the digest that the worker reported at publication.
+`revision_graph_ns` measures the projection of those four operations into two revisions. It excludes layout and drawing.
+
+The offscreen tests run 41 trials after two warmups per measurement. They use the source editor with a 720 × 400 software pixel buffer.
+
+- **Ctrl+H:** Compare 256 and 8192 revisions with 32 tracks. Both views start 128 rows below the newest revision, at track 23 (zero-based).
+  `layout_ns` measures layout of the prepared rows. `render_ns` measures one frame with the prepared layout. The runner checks pixels on the visible stems.
+- **Replacement field:** Select the original value `17` with F2. `key_to_pixels_ns` measures one `4` text event through software drawing.
+  The runner checks the new text and caret after the frame. It never applies the change.
+
+The timed frames do not call the project worker. No timing threshold determines the result.
 See [worker measurements](../src/md/features/structured_source.md#worker-measurements) for timing boundaries and reference results.
 
 ## Unicode throughput

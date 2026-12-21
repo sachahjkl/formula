@@ -2,6 +2,7 @@
 
 #import "../checker"
 #import "../source/workspace"
+#import "std:collections"
 #import "std:hash/blake3"
 #import "std:memory"
 #import "std:os"
@@ -49,8 +50,34 @@ history_description :: proc(description: string, allocator: Allocator) -> (text:
 @(private)
 release_history :: proc(job: ^Worker) {
 	job.generations   = nil
+	job.revisions     = {}
 	job.history_error = ""
 	memory.growing_arena_destroy(&job.history_storage)
+}
+
+@(private = "file")
+prepare_revisions :: proc(history: []workspace.History_Row, labels: ^collections.Map(string, string), allocator, scratch: Allocator) -> (graph: Revision_Graph, ok: bool) {
+	nodes := workspace.revision_graph(history, scratch) or_return
+	rows, row_error := memory.make_slice_non_zeroed(Revision_Row, len(nodes), allocator)
+	if row_error != .None do return
+	active_branch := history[len(history) - 1].branch
+
+	for node, index in nodes {
+		if node.row < 0 || node.row >= len(history) do return
+		branches, branch_error := memory.make_slice_non_zeroed(string, len(node.branches), allocator)
+		if branch_error != .None do return
+
+		for branch, position in node.branches {
+			branches[position] = collections.map_get(labels, branch) or_return
+			if node.current && branch == active_branch && position != 0 {
+				branches[0], branches[position] = branches[position], branches[0]
+			}
+		}
+
+		rows[index] = {operation = node.row, parents = node.parents, .branches, current = node.current}
+	}
+
+	return layout_revisions(rows, scratch, allocator)
 }
 
 @(private)
@@ -61,8 +88,8 @@ load_history :: proc(job: ^Worker) -> string {
 	data      := objects.read_bounded(job.input, checker.MAX_FROZEN_BYTES, temporary)
 	if len(data) == 0 do return "Cannot read the database history."
 	defer memory.free_slice(data, temporary)
-	history, verified := workspace.history(data, string(job.digest[:]), temporary)
-	if !verified do return "Cannot verify the database history with this session's digest."
+	history, verified := workspace.history(data, publication_pin(job), temporary)
+	if !verified || len(history) == 0 do return "Cannot verify the database history with this session's digest."
 	defer memory.free_slice(history, temporary)
 
 	job.history_storage = memory.growing_arena_make(temporary)
@@ -71,13 +98,28 @@ load_history :: proc(job: ^Worker) -> string {
 	allocator   := memory.growing_arena_allocator(&job.history_storage)
 	rows, error := memory.make_slice_non_zeroed(Generation_Row, len(history), allocator)
 	if error != .None do return "Cannot allocate the database history."
+	scratch_arena := memory.growing_arena_make(temporary)
+	defer memory.growing_arena_destroy(&scratch_arena)
+	scratch := memory.growing_arena_allocator(&scratch_arena)
+	// Keys borrow the verified bytes. Operations and revisions share one bounded label per branch.
+	labels := collections.Map(string, string) {allocator = scratch}
+	previous_branch, branch: string
 
 	for index in 0..<len(history) {
-		entry    := &history[index]
+		entry := &history[index]
+		if index == 0 || raw_data(entry.branch) != raw_data(previous_branch) || len(entry.branch) != len(previous_branch) {
+			label, found := collections.map_get(&labels, entry.branch)
+			if !found {
+				copied: bool
+				label, copied = history_description(entry.branch, allocator)
+				if !copied || collections.map_set(&labels, entry.branch, label) != .None do return "Cannot allocate the history branches."
+			}
+			previous_branch, branch = entry.branch, label
+		}
 		digest   := blake3.digest_hex(entry.digest)
 		revision := blake3.digest_hex(entry.head.address)
-		row      := Generation_Row {kind = entry.kind, generation = index + 1, draft_sequence = entry.head.draft.sequence}
-		if entry.kind == "commit" || entry.kind == "amend" {
+		row      := Generation_Row {kind = entry.kind, .branch, generation = index + 1, draft_sequence = entry.head.draft.sequence}
+		if entry.kind == "commit" || entry.kind == "amend" || entry.kind == "merge" {
 			copied: bool
 			row.description, copied = history_description(entry.head.change.description, allocator)
 			if !copied do return "Cannot allocate a history description."
@@ -88,7 +130,10 @@ load_history :: proc(job: ^Worker) -> string {
 		rows[index] = row
 	}
 
+	revisions, prepared := prepare_revisions(history, &labels, allocator, scratch)
+	if !prepared do return "Cannot prepare the revision graph."
 	job.generations = rows
+	job.revisions   = revisions
 	retained        = true
 	return ""
 }

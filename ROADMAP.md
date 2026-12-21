@@ -18,9 +18,7 @@ Each step adds one capability to a compiler that works, and has the measures tha
 ## Next
 
 - **Share unchanged declarations across revisions.** Store immutable objects, publish branch heads atomically and carry the same objects in a standalone file. See [source storage](src/md/data/source_store.md).
-- **Save drafts automatically.** Group keystrokes on the worker. Keep explicit checkpoints and report the last successful save. See [draft recovery](src/md/data/source_database.md#draft-recovery).
 - **Check unfinished edits asynchronously.** Attach each result to the draft identity and input sequence. Reject stale diagnostics. See [working copy](src/md/features/structured_source.md#working-copy-and-named-changes).
-- **Merge branches in one file.** Check the expected head before publication. Retain both branches on conflict. See [source storage](src/md/data/source_store.md).
 - **Compact a source database.** Preserve pinned readers, drafts and reachable revisions. Verify identical exports and executables after compaction. See [source database](src/md/data/source_database.md).
 
 - **Qualify Linux amd64 executables.** Build on a recent host and test on Linux 4.18 with glibc 2.28. Verify [hosted imports and standalone binaries](src/md/infrastructure/outputs.md#linux-amd64-compatibility-target) separately.

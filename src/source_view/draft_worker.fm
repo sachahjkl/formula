@@ -1,0 +1,252 @@
+#module source_view
+
+#import "../checker"
+#import "../commands"
+#import "../ir"
+#import "std:collections"
+#import "std:devenv/history"
+#import "std:hash/blake3"
+#import "std:lang/source/codec"
+#import "std:memory"
+#import "std:os"
+#import "std:storage/objects"
+
+@(private) DRAFT_QUIET :: i64(500_000_000)
+@(private) DRAFT_INTERVAL :: i64(5_000_000_000)
+@(private) DRAFT_CONFLICT :: "Database changed. This session still uses the previous version."
+@(private) DRAFT_INPUT :: u32(1)
+@(private) DRAFT_RESERVE :: u32(2)
+
+@(private)
+Draft_Input :: struct {
+	number:      u64,
+	description: string,
+	field:       Pending_Field,
+	immediate:   bool,
+}
+
+@(private)
+Draft_Result :: struct {
+	number:  u64,
+	pin:     [2 * blake3.DIGEST_SIZE]u8,
+	error:   string,
+	blocked: bool,
+}
+
+@(private)
+Draft_Writer :: struct {
+	// Each slot has one producer. A release store transfers access to its contents.
+	incoming, outgoing: Atomic(u32),
+	input:       Draft_Input,
+	requested:   int,
+	mailbox:     collections.Array(u8),
+	result:      Draft_Result,
+	pending:     Draft_Input,
+	storage:     collections.Array(u8),
+	first, last: i64,
+	timed:       bool,
+	floor, confirmed: u64,
+	pin:     [2 * blake3.DIGEST_SIZE]u8,
+	blocked: string,
+}
+
+@(private)
+publication_pin :: proc(job: ^Worker) -> string {
+	if job.draft.pin[0] != 0 do return string(job.draft.pin[:])
+	return string(job.digest[:])
+}
+
+@(private)
+copy_draft :: proc(bytes: []u8, input: Draft_Input) -> Draft_Input {
+	output := input
+	if len(bytes) == 0 do return output
+	split := copy(bytes, transmute([]u8) input.description)
+	_      = copy(bytes[split:], transmute([]u8) input.field.text)
+	output.description = string(bytes[:split])
+	output.field.text  = string(bytes[split:])
+	return output
+}
+
+@(private)
+reserve_draft_mailbox :: proc(draft: ^Draft_Writer, size: int) -> bool {
+	draft.mailbox.allocator = os.heap_allocator()
+	return size <= checker.MAX_FROZEN_BYTES && collections.array_reserve(&draft.mailbox, size) == .None
+}
+
+@(private)
+append_draft :: proc(job: ^Worker, input: Draft_Input, pin: string) -> (result: Draft_Result) {
+	result.number = input.number
+	result.error  = "Open a verified database in place to save a draft."
+	if !job.in_place || !job.verified_base do return
+	view        := job.view
+	field       := input.field
+	result.error = "Invalid draft field or selection."
+	if !valid_field_selection(field) || !select_pending(&view, field.target) do return
+	if job.workspace == nil {
+		result.error, result.blocked = open_draft_base(job, pin)
+		if result.error != "" do return
+	}
+	state := history.current(&job.working)
+	if state == nil do return
+	arena := job.workspace
+	mark  := memory.arena_mark(arena)
+	defer memory.arena_reset(arena, mark)
+	candidate, checked := checker.working_candidate(&state.graph, &job.publications, pin)
+	result.error        = "Cannot verify the current database. Check the file and retry."
+	if !checked do return
+	states, cursor      := history.checkpoint(&job.working)
+	gestures, allocated := memory.arena_allocate_slice_uninitialized(arena, codec.Draft_Gesture, len(states) - 1)
+	result.error         = "Cannot allocate the draft journal."
+	if !allocated do return
+
+	for item, index in states[1:] do gestures[index] = item.gesture
+
+	value := codec.Draft {.gestures, .cursor, description = input.description, target = field.target, text = field.text, anchor = field.anchor, caret = field.caret}
+	data, digest, encoded := checker.encode_saved_draft(&candidate, &value, arena)
+	result.error = "Cannot encode the draft."
+	if !encoded do return
+	result.error, result.blocked = publication_failure(job, state, data, digest, false)
+	if result.error == "" do result.pin = blake3.digest_hex(digest)
+	return
+}
+
+// A publication releases its undo states. Reopen its verified base on the next save.
+@(private = "file")
+open_draft_base :: proc(job: ^Worker, pin: string) -> (error: string, blocked: bool) {
+	arena, reserved := new_workspace()
+	if !reserved do return "Cannot reserve graph workspace.", false
+	defer if job.workspace == nil {
+		rejected := arena^
+		commands.command_arena_release(&rejected)
+	}
+	allocator := memory.arena_allocator(arena)
+	data      := objects.read_bounded(job.input, checker.MAX_FROZEN_BYTES, allocator)
+	if len(data) == 0 do return "Cannot read the database. Check the file and retry.", false
+	state, allocated := memory.arena_allocate(arena, Checked_Graph)
+	if !allocated do return "Cannot allocate the base graph.", false
+	checked: bool
+	state.graph, checked = checker.read_working_copy(data, pin, arena)
+	if !checked {
+		actual := blake3.digest_hex(blake3.hash_bytes(data))
+		if string(actual[:]) != pin do return DRAFT_CONFLICT, true
+		return "Cannot verify the current database. Check the file and retry.", false
+	}
+	previous_run, previous_modify := checker.run_on_ir, checker.run_modify_on_ir
+	defer checker.run_on_ir, checker.run_modify_on_ir = previous_run, previous_modify
+	checker.run_on_ir, checker.run_modify_on_ir = ir.interpret_run, ir.interpret_run_modify
+	state.index, checked = commands.graph_index(&state.graph, job.output, {}, arena)
+	if !checked do return "Cannot check this graph.", false
+	draft, opened := history.open(state, allocator)
+	if !opened do return "Cannot allocate the working copy.", false
+	job.workspace, job.working = arena, draft
+	return "", false
+}
+
+@(private)
+publication_failure :: proc(job: ^Worker, state: ^Checked_Graph, data: []u8, digest: blake3.Digest, final: bool) -> (error: string, blocked: bool) {
+	switch checker.commit_working_copy(&job.publications, &state.graph, job.input, data, digest, os.heap_allocator(), final) {
+	case .None: return "", false
+	case .Busy: return "Another writer holds the database lock. Retry the publication.", false
+	case .Changed: return DRAFT_CONFLICT, true
+	case .Recovery_Required: return "Run source recover with the last trusted digest.", true
+	case: return "Cannot publish the change. The draft is still open.", false
+	}
+}
+
+@(private)
+sync_draft_publication :: proc(job: ^Worker) {
+	// Only a projection request excludes reads of the editor's visible fields.
+	if job.draft.pin[0] != 0 {
+		job.digest        = job.draft.pin
+		job.syntax_digest = string(job.digest[:])
+		job.draft_saved   = true
+		job.draft.pin     = {}
+	}
+	if job.draft.blocked != "" do job.publication_error = job.draft.blocked
+}
+
+@(private)
+save_requested_draft :: proc(job: ^Worker) -> string {
+	if job.publication_error != "" do return job.publication_error
+	result := append_draft(job, {description = job.request.description, field = job.request.pending}, job.syntax_digest)
+	if result.blocked {
+		release_history(job)
+		job.draft.blocked     = result.error
+		job.publication_error = result.error
+	}
+	if result.error != "" do return result.error
+	release_history(job)
+	job.draft.pin = result.pin
+	sync_draft_publication(job)
+	return ""
+}
+
+@(private)
+invalidate_draft :: proc(job: ^Worker, number: u64) {
+	draft      := &job.draft
+	draft.floor = max(draft.floor, number)
+	if draft.pending.number <= draft.floor do draft.pending = {}
+}
+
+// Service the mailbox only on the writer thread, with no editor request in progress.
+service_drafts :: proc(job: ^Worker) {
+	draft := &job.draft
+	if draft.outgoing.load(.Acquire) != 0 do return
+	incoming := draft.incoming.load(.Acquire)
+	if incoming == 0 && draft.pending.number == 0 do return
+	first, changed: bool
+	if incoming == DRAFT_RESERVE {
+		if !reserve_draft_mailbox(draft, draft.requested) {
+			draft.pending = {}
+			draft.timed   = false
+			draft.result  = {number = draft.input.number, error = "Cannot allocate the draft input."}
+			draft.outgoing.store(1, .Release)
+		}
+		draft.incoming.store(0, .Release)
+		return
+	}
+	if incoming == DRAFT_INPUT {
+		input := draft.input
+		if input.number > draft.floor && input.number > draft.confirmed {
+			previous := draft.pending
+			draft.storage.allocator = os.heap_allocator()
+			size := len(input.description) + len(input.field.text)
+			if collections.array_reserve(&draft.storage, size) == .None {
+				first         = previous.number == 0
+				changed       = previous.number != input.number
+				draft.pending = copy_draft(draft.storage.data[:size], input)
+			} else {
+				draft.pending = {}
+				draft.timed   = false
+				draft.result  = {number = input.number, error = "Cannot allocate the draft input."}
+				draft.outgoing.store(1, .Release)
+			}
+		}
+		draft.incoming.store(0, .Release)
+	}
+	input := draft.pending
+	if input.number == 0 do return
+	now := job.draft_clock(job.draft_clock_data) if job.draft_clock != nil else os.monotonic_nanoseconds()
+	if first && !draft.timed {
+		draft.first = now
+		draft.timed = true
+	}
+	if changed do draft.last = now
+	if !input.immediate && draft.blocked == "" && now >= 0 && now - draft.last < DRAFT_QUIET && now - draft.first < DRAFT_INTERVAL do return
+	draft.pending = {}
+	draft.timed   = false
+	result       := Draft_Result {number = input.number}
+	if draft.blocked != "" {
+		result.error, result.blocked = draft.blocked, true
+	} else if job.draft_saved || draft.pin[0] != 0 || job.dirty || job.draft_redo || input.field.target != 0 || input.description != "" {
+		result = append_draft(job, input, publication_pin(job))
+		if result.blocked do draft.blocked = result.error
+		if result.error == "" {
+			draft.pin = result.pin
+			if job.report_digest != nil do job.report_digest(string(result.pin[:]))
+		}
+	}
+	if result.error == "" do draft.confirmed = input.number
+	draft.result = result
+	draft.outgoing.store(1, .Release)
+}

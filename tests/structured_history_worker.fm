@@ -187,6 +187,14 @@ read_worker_history :: proc(test: ^testing.T) {
 	testing.expect_value(test, rows[4].description, "")
 	testing.expect_value(test, rows[5].description, "")
 	testing.expect_value(test, rows[3].description, "Review: …")
+	revisions := final.revisions.rows
+	if !testing.expect_value(test, len(revisions), 3) do return
+	testing.expect_value(test, revisions[0].operation, 0)
+	testing.expect_value(test, revisions[1].operation, 1)
+	testing.expect_value(test, revisions[2].operation, 3)
+	testing.expect_value(test, revisions[1].parents, int.[0, -1])
+	testing.expect_value(test, revisions[2].parents, revisions[1].parents)
+	testing.expect_value(test, final.revisions.current, 2)
 	visible     := rows[1].description
 	count, _, _ := utf8.grapheme_count(visible)
 	prefix      := "First line   "
@@ -199,4 +207,106 @@ read_worker_history :: proc(test: ^testing.T) {
 			testing.expect(test, cluster == "e\u0301" || cluster == "…", "Keep each grapheme whole")
 		}
 	}
+}
+
+replace_value :: proc(test: ^testing.T, job: ^source_view.Worker, from: u64, text: string, allocator: Allocator) -> bool {
+	for row in job.view.rows {
+		if row.kind == .Integer && row.value == from {
+			return worker_request(test, job, {action = .Replace, declaration = row.declaration, occurrence = row.occurrence, .text}, allocator)
+		}
+	}
+
+	return testing.expect(test, false, "Find the integer in the current revision")
+}
+
+@(test)
+merge_head_cannot_be_amended_until_commit :: proc(test: ^testing.T) {
+	storage := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&storage)
+	allocator     := memory.growing_arena_allocator(&storage)
+	folder, error := os.make_directory_temp("", "formula-worker-merge-*")
+	if !testing.expect_value(test, error, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+
+	source := "#module app\nmain :: proc() -> int { return 2 + 3 + 5 }\n"
+	if !testing.expect_value(test, os.write_entire_file(path.join(folder, "main.fm"), transmute([]u8) source), os.Error.None) do return
+	initial, frozen := source_command(test, folder, allocator, "freeze", "main.fm", "--portable", "--database", "-o", INPUT)
+	if !frozen do return
+	topic_pin, created := source_command(test, folder, allocator, "branch", INPUT, "--branch", "topic", "--in-place", "--syntax-digest", initial)
+	if !created do return
+	input := path.join(folder, INPUT)
+	topic := source_view.Worker {.input, in_place = true, syntax_digest = topic_pin}
+	topic.session.history.allocator = allocator
+	defer source_view.release_working_copy(&topic)
+	if !worker_request(test, &topic, { action = .Load }, allocator) ||
+	!replace_value(test, &topic, 3, "4", allocator) ||
+	!worker_request(test, &topic, {action = .Commit, declaration = topic.request.declaration, description = "Topic"}, allocator) do return
+	main_pin, switched := source_command(test, folder, allocator, "switch", INPUT, "--branch", "main", "--in-place", "--syntax-digest", string(topic.digest[:]))
+	if !switched do return
+	main := source_view.Worker {.input, in_place = true, syntax_digest = main_pin}
+	main.session.history.allocator = allocator
+	defer source_view.release_working_copy(&main)
+	if !worker_request(test, &main, { action = .Load }, allocator) ||
+	!replace_value(test, &main, 2, "7", allocator) ||
+	!worker_request(test, &main, {action = .Commit, declaration = main.request.declaration, description = "Main"}, allocator) do return
+	merged, published := source_command(test, folder, allocator, "merge", INPUT, "--branch", "topic", "--in-place", "--description", "Merge topic",
+		"--syntax-digest", string(main.digest[:]))
+	if !published do return
+	job := source_view.Worker {.input, in_place = true, syntax_digest = merged}
+	job.session.history.allocator = allocator
+	defer source_view.release_working_copy(&job)
+	if !worker_request(test, &job, { action = .Load }, allocator) || !testing.expect(test, !job.can_amend, "A loaded merge has two parents") do return
+	if !expect_preserved_history_view(test, &job) || !testing.expect_value(test, len(job.revisions.rows), 4) do return
+	merge := job.revisions.rows[3]
+	testing.expect_value(test, merge.parents, int.[2, 1])
+	testing.expect_value(test, job.generations[merge.operation].description, "Merge topic")
+	testing.expect_value(test, job.revisions.rows[1].branches[0], "topic")
+	testing.expect_value(test, merge.branches[0], "main")
+	if !replace_value(test, &job, 5, "6", allocator) || !testing.expect(test, !job.can_amend && job.dirty) do return
+	declaration := job.request.declaration
+	if !worker_request(test, &job, { action = .Save_Draft, .declaration }, allocator) || !testing.expect(test, !job.can_amend) do return
+	if !worker_request(test, &job, { action = .Amend, .declaration }, allocator, false) || !testing.expect(test, !job.can_amend) do return
+	if !worker_request(test, &job, { action = .Commit, .declaration, description = "Child of the merge" }, allocator) do return
+	testing.expect(test, job.can_amend, "The published child has only one parent")
+	if !replace_value(test, &job, 6, "8", allocator) || !testing.expect(test, job.can_amend) do return
+	_ = worker_request(test, &job, {action = .Amend, declaration = job.request.declaration}, allocator)
+}
+
+@(test)
+history_shares_bounded_branch_labels :: proc(test: ^testing.T) {
+	storage := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&storage)
+	allocator     := memory.growing_arena_allocator(&storage)
+	folder, error := os.make_directory_temp("", "formula-worker-history-branches-*")
+	if !testing.expect_value(test, error, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+
+	source := "#module app\nmain :: proc() -> int { return 7 }\n"
+	if !testing.expect_value(test, os.write_entire_file(path.join(folder, "main.fm"), transmute([]u8) source), os.Error.None) do return
+	initial, frozen := source_command(test, folder, allocator, "freeze", "main.fm", "--portable", "--database", "-o", INPUT)
+	if !frozen do return
+	name, name_error := strings.repeat("topicé", 180, allocator)
+	if !testing.expect_value(test, name_error, memory.Allocator_Error.None) do return
+	topic, created := source_command(test, folder, allocator, "branch", INPUT, "--branch", name, "--in-place", "--syntax-digest", initial)
+	if !created do return
+	main, switched := source_command(test, folder, allocator, "switch", INPUT, "--branch", "main", "--in-place", "--syntax-digest", topic)
+	if !switched do return
+	pin, reopened := source_command(test, folder, allocator, "switch", INPUT, "--branch", name, "--in-place", "--syntax-digest", main)
+	if !reopened do return
+	input := path.join(folder, INPUT)
+	job   := source_view.Worker {.input, in_place = true, syntax_digest = pin}
+	job.session.history.allocator = allocator
+	defer source_view.release_working_copy(&job)
+	if !worker_request(test, &job, { action = .Load }, allocator) || !expect_preserved_history_view(test, &job) ||
+	!testing.expect_value(test, len(job.generations), 4) || !testing.expect_value(test, len(job.revisions.rows), 1) do return
+	tips := job.revisions.rows[0].branches
+	if !testing.expect_value(test, len(tips), 2) do return
+	label := job.generations[3].branch
+	testing.expect(test, len(label) <= 512 && utf8.is_valid(label) && strings.has_suffix(label, "…"), "Bound the branch label at a grapheme boundary")
+	testing.expect_value(test, job.generations[0].branch, "main")
+	testing.expect_value(test, job.generations[2].branch, "main")
+	testing.expect_value(test, tips[0], label)
+	testing.expect_value(test, tips[1], "main")
+	testing.expect(test, raw_data(label) == raw_data(job.generations[1].branch) && raw_data(label) == raw_data(tips[0]),
+		"Share the same bounded label after switching back to the branch")
 }

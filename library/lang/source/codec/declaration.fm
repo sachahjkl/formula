@@ -5,10 +5,14 @@
 #import "std:lang/source"
 #import "std:memory"
 
-// The FMSO role of a declaration.
+// The FMSO role of a declaration without a file syntax object.
 DECLARATION_KIND :: u16(4)
+// The FMSO role of a declaration backed by a file syntax object.
+GRAPH_DECLARATION_KIND :: u16(20)
 @(private = "file")
-DECLARATION_FIELDS_SIZE :: 2 * size_of(u32) + STRING_COUNT_SIZE
+DECLARATION_SPELLING_SIZE :: size_of(u32) + STRING_COUNT_SIZE
+@(private = "file")
+DECLARATION_FIELDS_SIZE :: DECLARATION_SPELLING_SIZE + size_of(u32)
 @(private = "file")
 OCCURRENCE_SIZE :: size_of(u64) + 2 * size_of(u32)
 
@@ -29,11 +33,7 @@ encode_declaration :: proc(value: source.Declaration, allocator: Allocator) -> (
 	result, allocation_error := allocate_object(DECLARATION_KIND, payload_length, allocator)
 	if allocation_error != .None do return nil, {}, allocation_error
 	writer := bytes.writer_make(result[HEADER_SIZE:])
-	_       = bytes.write_u32_le(&writer, u32(len(value.roots)))
-
-	for root in value.roots do _ = bytes.write_u64_le(&writer, root)
-
-	write_string(&writer, value.spelling)
+	write_declaration_spelling(&writer, value.roots, value.spelling)
 	_ = bytes.write_u32_le(&writer, u32(len(value.tokens)))
 
 	for token in value.tokens {
@@ -50,13 +50,9 @@ encode_declaration :: proc(value: source.Declaration, allocator: Allocator) -> (
 decode_declaration :: proc(encoded: []u8, expected_digest: blake3.Digest, allocator: Allocator) -> (value: source.Declaration, error: Error) {
 	payload, envelope_error := object_payload(encoded, expected_digest, DECLARATION_KIND, DECLARATION_FIELDS_SIZE)
 	if envelope_error != .None do return {}, envelope_error
-	reader        := bytes.reader_make(payload)
-	root_count, _ := bytes.read_u32_le(&reader)
-	if root_count == 0 ||
-	u64(root_count) > u64(bytes.reader_remaining(&reader) - 2 * size_of(u32)) / size_of(u64) do return {}, .Invalid_Size
-	root_data, _ := bytes.read_bytes(&reader, int(root_count) * size_of(u64))
-	spelling, spelling_ok       := read_string(&reader)
-	token_count, token_count_ok := bytes.read_u32_le(&reader)
+	reader := bytes.reader_make(payload)
+	root_data, spelling, spelling_ok := read_declaration_spelling(&reader)
+	token_count, token_count_ok      := bytes.read_u32_le(&reader)
 	if !spelling_ok || !token_count_ok || token_count == 0 ||
 	u64(token_count) * OCCURRENCE_SIZE != u64(bytes.reader_remaining(&reader)) do return {}, .Invalid_Size
 	if object_digest(encoded) != expected_digest do return {}, .Invalid_Digest
@@ -66,12 +62,10 @@ decode_declaration :: proc(encoded: []u8, expected_digest: blake3.Digest, alloca
 	complete := false
 	defer if !complete do destroy_declaration(&result, allocator)
 	allocation_error: memory.Allocator_Error
-	result.roots, allocation_error = memory.make_slice_non_zeroed(u64, int(root_count), allocator)
+	result.roots, allocation_error = copy_declaration_roots(root_data, allocator)
 	if allocation_error != .None do return {}, .Allocation_Failed
 	result.tokens, allocation_error = memory.make_slice_non_zeroed(source.Occurrence, int(token_count), allocator)
 	if allocation_error != .None do return {}, .Allocation_Failed
-
-	for &root, index in result.roots do root = bytes.unchecked_get_u64_le(root_data[index * size_of(u64):])
 
 	// The remaining payload contains exactly token_count complete occurrences.
 	offset := reader.position
@@ -93,6 +87,70 @@ decode_declaration :: proc(encoded: []u8, expected_digest: blake3.Digest, alloca
 	return result, .None
 }
 
+// Encodes a spelling and its roots. The file syntax owns every token occurrence.
+encode_graph_declaration :: proc(value: source.Graph_Declaration, allocator: Allocator) -> (encoded: []u8, digest: blake3.Digest, error: Error) {
+	available := MAX_OBJECT_SIZE - HEADER_SIZE - DECLARATION_SPELLING_SIZE
+	if len(value.roots) > available / size_of(u64) do return nil, {}, .Invalid_Size
+	root_size := len(value.roots) * size_of(u64)
+	if len(value.spelling) > available - root_size do return nil, {}, .Invalid_Size
+	if allocator.procedure == nil do return nil, {}, .Allocation_Failed
+	if invalid := validate_declaration_spelling(value.roots, value.spelling); invalid != .None do return nil, {}, invalid
+	if duplicate := declaration_roots_unique(value.roots, allocator); duplicate != .None do return nil, {}, duplicate
+	payload_length := DECLARATION_SPELLING_SIZE + root_size + len(value.spelling)
+	result, allocation_error := allocate_object(GRAPH_DECLARATION_KIND, payload_length, allocator)
+	if allocation_error != .None do return nil, {}, allocation_error
+	writer := bytes.writer_make(result[HEADER_SIZE:])
+	write_declaration_spelling(&writer, value.roots, value.spelling)
+	return result, seal_object(result), .None
+}
+
+// The spelling borrows the authenticated record. Free the roots with memory.free_slice.
+decode_graph_declaration :: proc(encoded: []u8, expected_digest: blake3.Digest, allocator: Allocator) -> (value: source.Graph_Declaration, error: Error) {
+	payload, envelope_error := object_payload(encoded, expected_digest, GRAPH_DECLARATION_KIND, DECLARATION_SPELLING_SIZE)
+	if envelope_error != .None do return {}, envelope_error
+	reader := bytes.reader_make(payload)
+	root_data, spelling, found := read_declaration_spelling(&reader)
+	if !found || bytes.reader_remaining(&reader) != 0 do return {}, .Invalid_Size
+	if object_digest(encoded) != expected_digest do return {}, .Invalid_Digest
+	if allocator.procedure == nil do return {}, .Allocation_Failed
+	roots, allocation_error := copy_declaration_roots(root_data, allocator)
+	if allocation_error != .None do return {}, .Allocation_Failed
+	defer if error != .None do memory.free_slice(roots, allocator)
+	if invalid := validate_declaration_spelling(roots, spelling); invalid != .None do return {}, invalid
+	if duplicate := declaration_roots_unique(roots, allocator); duplicate != .None do return {}, duplicate
+	return {.roots, .spelling}, .None
+}
+
+@(private = "file")
+write_declaration_spelling :: proc(writer: ^bytes.Byte_Writer, roots: []u64, spelling: string) {
+	_ = bytes.write_u32_le(writer, u32(len(roots)))
+
+	for root in roots do _ = bytes.write_u64_le(writer, root)
+
+	write_string(writer, spelling)
+}
+
+@(private = "file")
+read_declaration_spelling :: proc(reader: ^bytes.Byte_Reader) -> (roots: []u8, spelling: string, ok: bool) {
+	count     := bytes.read_u32_le(reader) or_return
+	remaining := bytes.reader_remaining(reader)
+	if count == 0 || remaining < STRING_COUNT_SIZE ||
+	u64(count) > u64(remaining - STRING_COUNT_SIZE) / size_of(u64) do return
+	roots    = bytes.read_bytes(reader, int(count) * size_of(u64)) or_return
+	spelling = read_string(reader) or_return
+	return roots, spelling, true
+}
+
+@(private = "file")
+copy_declaration_roots :: proc(data: []u8, allocator: Allocator) -> (roots: []u64, error: memory.Allocator_Error) {
+	roots, error = memory.make_slice_non_zeroed(u64, len(data) / size_of(u64), allocator)
+	if error != .None do return
+
+	for &root, index in roots do root = bytes.unchecked_get_u64_le(data[index * size_of(u64):])
+
+	return
+}
+
 // Frees a decoded declaration and clears its fields.
 destroy_declaration :: proc(value: ^source.Declaration, allocator: Allocator) {
 	memory.free_string(value.spelling, allocator)
@@ -103,13 +161,8 @@ destroy_declaration :: proc(value: ^source.Declaration, allocator: Allocator) {
 
 @(private = "file")
 validate_declaration :: proc(value: source.Declaration) -> Error {
-	if len(value.roots) == 0 || len(value.tokens) == 0 do return .Invalid_Size
-
-	for root in value.roots {
-		if !source.identity_is_valid(root) || source.identity_is_token(root) do return .Invalid_Identity
-	}
-
-	if len(value.spelling) == 0 || !valid_text(value.spelling) do return .Invalid_Text
+	if len(value.tokens) == 0 do return .Invalid_Size
+	if invalid := validate_declaration_spelling(value.roots, value.spelling); invalid != .None do return invalid
 	spelling := transmute([]u8) value.spelling
 	previous_end: u64
 
@@ -127,10 +180,27 @@ validate_declaration :: proc(value: source.Declaration) -> Error {
 }
 
 @(private = "file")
+validate_declaration_spelling :: proc(roots: []u64, spelling: string) -> Error {
+	if len(roots) == 0 do return .Invalid_Size
+
+	for root in roots {
+		if !source.identity_is_valid(root) || source.identity_is_token(root) do return .Invalid_Identity
+	}
+
+	if len(spelling) == 0 || !valid_text(spelling) do return .Invalid_Text
+	return .None
+}
+
+@(private = "file")
 declaration_unique :: proc(value: source.Declaration, allocator: Allocator) -> Error {
-	root_error := unique_keys(value.roots, u64, root_key, identity_less, .Duplicate_Identity, allocator)
+	root_error := declaration_roots_unique(value.roots, allocator)
 	if root_error != .None do return root_error
 	return unique_keys(value.tokens, u64, occurrence_key, identity_less, .Duplicate_Identity, allocator)
+}
+
+@(private = "file")
+declaration_roots_unique :: proc(roots: []u64, allocator: Allocator) -> Error {
+	return unique_keys(roots, u64, root_key, identity_less, .Duplicate_Identity, allocator)
 }
 
 @(private = "file")

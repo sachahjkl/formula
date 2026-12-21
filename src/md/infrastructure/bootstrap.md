@@ -38,6 +38,15 @@ The release workflow verifies two builds with the same commit input. It passes t
 of these builds. Asking it for a fresh compiler would replace the binary with an unmarked build.
 The extracted archive must report the requested commit before publication.
 
+With `formulatool package --structured`, freeze the staged compiler with `--release --portable --database`.
+For an unmarked local build, compile `src/driver` relative to the staging directory with the verified compiler.
+An absolute `--root` can otherwise embed host paths in the executable that the portable source cannot reproduce.
+Use the same commit definition as the packaged binary. Ship one FMDB file, `compiler.fms`, and its BLAKE3 pin, `compiler.fms.blake3`.
+The file contains the complete revision history. The pin authenticates every byte, including the catalog.
+After extraction, check that `source history` reports one initial generation with that pin.
+Build directly from `compiler.fms` without the cache. Compare the executable with the packaged binary byte for byte.
+Run `source recover` with the same pin and compare the recovered bytes with `compiler.fms`.
+
 ```text
 hex0.hex -> hex0 -> hex2 -> m0 -> proto -> bridge -> seed -> bootstrap -> debug-1 == debug-2 (build/formula-debug) -> release-1 == release-2 (build/formula)
 ```

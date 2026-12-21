@@ -2,7 +2,7 @@
 
 ## Compact node experiment
 
-Use object role 16 for compact syntax. Keep the eight header fields and 14-byte token records.
+Use object role 16 for compact syntax. The node experiment kept the eight header fields and the then-current 14-byte token records.
 Each node starts with a little-endian u16 category and u16 mask.
 Bits 0 through 10 select identity, flags, token, four operands, next, start, end and attributes, in that order.
 The default identity equals the node slot. All other absent fields are zero. Flags always use u64 when present.
@@ -114,7 +114,7 @@ Never exchange the one-based number for a zero-based array slot without checking
 
 - Keep declaration and descendant IDs on rename or move, even across files. The current path follows the destination.
 - Give copied nodes and tokens fresh deterministic IDs. Check for collisions and exhaustion. Reserve retired IDs so a stale request cannot select a new node.
-- In `x + x`, preserve the two occurrences even if the spelling shares bytes. Store the occurrence map with the declaration.
+- In `x + x`, preserve both occurrences. In a graph, derive their positions and IDs from the file syntax.
 - Reject ambiguous identity choices on split or combine. Record an explicit continuation when needed.
 - Treat a new text import without an identity map as a new lineage. Neither equal text nor the same file path proves identity.
 
@@ -147,31 +147,10 @@ Count changed bytes, including ancestor tables. The write cost can grow with the
 Compare whole-declaration writes with subtree sharing on large bodies and repeated copies before paying for finer objects.
 A declaration's syntactic equality does not prove its compiled result reusable. An import or a negative lookup can change its meaning.
 
-## Working directory and transport
+## Working file and transport
 
-```text
-project/.formula/
-    HEAD                    selected branch
-    refs/main               branch head
-    refs/experiment         independent head
-    objects/000001.pack     immutable object records
-    objects/000001.idx      address to offset and length
-    objects/000002.pack
-    objects/000002.idx
-    transactions/           unpublished candidates and recovery state
-    cache/bindings/         disposable
-    cache/dependencies/     disposable
-    cache/compilation/      disposable
-
-compiler.fms
-    container header
-    root reference
-    object table
-    object records, including resources
-    integrity metadata
-```
-
-These are two containers for the same object encoding. The working store adds references, locks, caches and pending transactions.
+The [source database](source_database.md) contains the project, resources, revisions, branch events and drafts.
+Transfer the verified file as a unit. The compiler package starts with a single generation.
 For the structured Linux distribution, package only directories that contain payload files.
 Empty directories left by a test are absent from a clean Git checkout. Normalize archive order, ownership, permissions and timestamps.
 Compare two complete archives from different worktrees, then rebuild the compiler from the extracted graph.
@@ -333,10 +312,7 @@ Rebuild the source once from gaps and spellings. Construct the parser arrays dir
 No text parser, v5 transport buffer, native table serializer or second decode is part of replay.
 Validate declaration identities and token spans against the syntax and relocation map. Use per-file scratch space.
 
-A revision recipe FMR version 4 selects runs in physical record order from its bounded list of immutable packs.
-Each run specifies the pack, first record and record count. Preserve the discovery order of reused packs and append at most one new pack.
-A checkout assembles the canonical pack directly. With one complete pack use the original bytes.
-Verify its snapshot digest before handing the result to the loader. Never use a filesystem enumeration as the object order.
+Each generation selects physical record numbers in catalog order. Recovery authenticates a complete file prefix.
 
 ### Declaration and unit capture
 
@@ -373,17 +349,6 @@ afc3ce06a6e63e472e58d85ae7f0fa310100000004000000612e666d01000000
 656e64
 ```
 
-The recipe at `objects/<revision>.recipe` starts with bytes `46 4d 52 04`.
-Three little-endian u32 values give the portable byte length, run count and pack count.
-The next 32 bytes per pack are its raw BLAKE3 address. Each run has three little-endian u32 fields:
-zero-based pack index, zero-based physical record index and nonzero count. Merge adjacent contiguous runs in one pack.
-Reject missing, duplicate or unused packs, out-of-bounds runs, inconsistent lengths and trailing bytes.
-For example, one complete pack of N records uses one run (0, 0, N). Its recipe occupies 60 bytes.
-Each file at `packs/<address>` contains at most 1 GiB. Read at most 2 GiB of pack data per recipe.
-If the parent names 32 packs or exceeds 1 GiB, put all selected objects into a fresh pack.
-Retain the old packs for earlier revisions. A checkout verifies the pack addresses and the domain-separated snapshot digest.
-These digests differ even when the revision selects one complete pack.
-
 The reader starts with the final program record. It checks the metadata and file key groups in physical order.
 It then visits file keys in reverse order.
 The file key must match the preceding record. Read the syntax record, optional unit and declarations in reverse order too.
@@ -398,8 +363,18 @@ Kind 16 owns the syntax of one file, including synthetic files. It replaces the 
 Keep one object per file for this measurement. A sibling edit can change the file object while leaving declaration spellings shared.
 The first eight little-endian u32 values are origin (one-based), source byte length, root, analysis list, error token,
 options, token count and node count. Options bits 0..5 denote imports, typeid or run, context read, parse error,
-explicit node IDs and explicit token IDs. Other bits are zero. Counts include token zero and the reserved node zero.
-Each token stores local ID u32, category u16, start and length as u32 byte counts.
+explicit node IDs and explicit token IDs. Bit 31 identifies compact token records. Other bits are zero.
+Counts include token zero and the reserved node zero.
+
+Each token starts with two bytes. Bits 0 through 6 of the first give the category code minus 0x200.
+Bit 7 signals a local ID delta from the previous local ID plus one. The first expected ID is zero.
+The low nibble of the second byte gives the gap in bytes from the previous token end.
+The first token measures its gap from byte zero. The high nibble gives the length in bytes.
+Values 0 through 14 fit directly. Nibble 15 signals an extension.
+Write extensions in gap, length and ID order. Encode the signed gap and ID delta as ZigZag ULEB128.
+Encode the length minus 15 as ULEB128. Require the shortest varint and omit extensions that have an inline representation.
+An escaped gap can be negative. The decoder verifies each span and reconstructs the original token order and local IDs.
+
 Each node uses the [compact mask](#compact-node-experiment). A node reference names a local node ID. Zero means absent.
 The main token names a local token ID, including zero. Resolve moved identities through the graph relocation map.
 Operand roles follow the frozen schema 1 child mask. Other operands retain category-specific numeric values,
@@ -412,16 +387,16 @@ Pin the flag meanings to the Formula syntax flags at 47defd28. Changing flag mea
 Use named category translations in both directions. Assign the initial node vocabulary 0x100..0x16b and tokens 0x200..0x268.
 The permanent named tables live in `library/lang/source/categories.fm`. Never derive the wire code from a native enum ordinal.
 The earlier isolated spelling example uses its own two labels.
-Swapping two native enum values must preserve the snapshot digest. The pack carries the full schema codes.
+Swapping two native enum values must preserve the snapshot digest. The pack uses the permanent schema codes.
 
 Independent record fixture for source byte `7`: origin 1, root File 1 with child Expr_Int 2, Integer token zero and EOF 1.
 This exercises representation only, without imposing top-level grammar on the codec.
 
 ```text
-464d534f010010004c0000000000000066377bc48fa5f103ae460e85f22a3916
-318e093bb19d759ae7c3c664f93ab19701000000010000000100000000000000
-0000000000000000020000000300000000000000030200000000010000000100
-00000002010000000000000000010000010108000200440100020100
+464d534f010010003400000000000000f48c9c44136f1ce2eb0f250b9d99
+ad7b3ef1b22aa1a54048c38483b1a4518ad7010000000100000001000000
+000000000000000000000080020000000300000003100000000100000101
+08000200440100020100
 ```
 
 ### Indexed publication
@@ -442,23 +417,18 @@ Keep only offsets and keys for the sorted index. Finish the index and count befo
 A failed append must leave the previous records intact. A failed finish never publishes a partial pack.
 Batch encoding and incremental writing must produce identical bytes in the same encounter order.
 
-The graph adapter assigns pack ownership to revisions. A recipe names the packs that supply its objects.
-Use revision addresses for recipe filenames because the same snapshot can have different parents.
-Keep the previous order of referenced packs. Drop unused packs and append at most one pack containing the new objects.
-Never scan unrelated histories. Do not follow parent links during checkout. Check existing bytes before reuse.
-Bound the total bytes and pack count before constructing a lookup table.
+The database writer reuses a physical record only after comparing its key and bytes.
 Keep addresses of declarations, units, snapshots and revisions independent of the packing order.
 
 ## Publication and recovery
 
-The first consumer of `std:storage/objects` is the snapshot and revision store.
+Snapshot export uses `std:storage/objects`.
 The library publishes opaque bytes at a caller-selected path. It owns bounded regular-file reads and staging.
 An exclusive write fails on collision. An immutable put accepts an existing entry only after a byte-for-byte comparison.
 Compare an existing entry in bounded blocks before staging. Reuse the same comparison for export checks.
 Only a missing entry needs a write. If another writer wins publication, compare the winner before reporting success.
 An early existence check never authorizes replacement. Keep the final exclusive rename even after a miss.
 The caller supplies the allocator and owns the read result. The source adapter supplies names, size limits and digest checks.
-Keep the existing snapshot and revision bytes unchanged until the canonical codec passes the gates below.
 
 The first reusable primitive is `std:os.rename_new`. A staged file and its destination must be on the same filesystem.
 Use Linux `renameat2` with `NOREPLACE` or the Windows move without the replacement flag.
@@ -467,33 +437,26 @@ On collision preserve the winning entry and leave the losing stage for its calle
 Use it for files and directories in project creation, snapshot export and object publication.
 This only guarantees visibility and exclusion. A branch update still requires synchronization and an expected-parent comparison.
 
-1. Pin branch head A and its snapshot. Read the expected base from the request. Start a private candidate.
-2. Apply edits and check the candidate. A failed check publishes nothing. Keep an invalid editor draft separately.
-3. Write new objects and index data. Verify addresses, flush file data and persist directory changes in dependency order.
-4. Write revision B with its parent and snapshot. Make it durable before updating any reference.
-5. Under a branch publication lock, reread the head. If it differs from A, keep B as a proposal. Never overwrite the winner.
-6. Replace the reference atomically on the same filesystem. Synchronize its directory before reporting durable success.
-7. Release the lock. Publish the new view. Release reader pins only when no operation can access the old mapping.
+1. Authenticate the database and read the selected branch. Build the candidate in private memory.
+2. Check the candidate. Keep unfinished edits in the draft.
+3. Under the file lock, compare the complete physical parent against the bytes read at the start.
+4. If the parent differs, reject publication. Keep the winning generation and the local edits.
+5. Append and synchronize the generation before writing its final marker. Synchronize again before reporting success.
 
-Specify host guarantees in platform files. Do not claim crash durability from a rename alone.
-On unsupported filesystems, report the missing guarantee. Test failed flushes and interrupted directory updates separately.
+Test failed synchronization, competing writers and recovery of a verified prefix after interruption.
 A reader sees one complete root throughout its query, build or debug session. Writers can share immutable objects.
 When an object already exists, verify it before reuse. A named export never overwrites an unrelated existing file.
 
-Compaction replaces physical packs and indexes without changing addresses. Publish the new generation before retiring the old one.
+Compaction must preserve logical addresses. Publish the new file before retiring the old one.
 Retain branch heads, explicit pins, active readers, pending transactions and recoverable drafts.
 Do not prune before defining retention. An address alone cannot recover discarded content.
 Rebuild a missing index from verified object records. Refuse an inconsistent root. Never repair it with current host files.
 
-### Cost of recording an existing snapshot
+### Historical baseline for identical snapshots
 
 The compiler at `24f77e86` wrote the entire candidate before discovering that another file already held the same bytes.
-Use the [reader benchmark corpus](../features/source_architecture.md#first-extraction-measured-baseline) and an initially empty store.
-Record the graph once. Repeat the command with the same store and external pin:
-
-```sh
-taskset -c 3 "$compiler" --threads 1 source record "$graph" --syntax-digest "$pin" -o "$store"
-```
+This experiment used the [reader benchmark corpus](../features/source_architecture.md#first-extraction-measured-baseline).
+The current [database](source_database.md) appends generations in one file.
 
 Both release builds used the Nix shell and `--cache never`. Each run returned revision
 `b898d948281d9d6d3b2a3615ea9f701e9dfeaefc235cb8a46b5f2e705489342d`.

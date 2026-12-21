@@ -41,14 +41,41 @@ open_indexed :: proc(data: []u8, pin: string, allocator: Allocator) -> (view: In
 		destroy_indexed(&result, allocator)
 		return
 	}
-	_ = copy(result.catalog, data[current.catalog:])
+	expand_catalog(result.catalog, data[current.catalog:])
 	return result, true
+}
+
+// Select an earlier catalog for the next append. Keep the physical stream and record count at the file end.
+// Pass the unchanged input and allocator of open_indexed. A successful selection consumes the opening.
+select_catalog :: proc(view: ^Indexed, data: []u8, end: int, allocator: Allocator) -> bool {
+	if view == nil || view.opening == nil || view.opening != raw_data(data) || view.length != len(data) ||
+	end <= 0 || end >= len(data) || allocator.procedure == nil do return false
+	prefix := data[:end]
+	current: Generation
+
+	for current.end < end {
+		current = generation(prefix, current.end, current.records) or_return
+	}
+
+	entries        := load(prefix, current, allocator) or_return
+	catalog, error := memory.make_slice_non_zeroed(u8, 4 * current.count, allocator)
+	if error != .None {
+		memory.free_slice(entries, allocator)
+		return false
+	}
+	expand_catalog(catalog, prefix[current.catalog:])
+	memory.free_slice(view.entries, allocator)
+	memory.free_slice(view.catalog, allocator)
+	view.entries = entries
+	view.catalog = catalog
+	view.opening = nil
+	return true
 }
 
 @(private)
 Metadata :: struct {
 	header: [HEADER]u8,
-	start, added, records, index_start: int,
+	start, added, records, index_start, count: int,
 	tail: []u8,
 }
 
@@ -86,14 +113,15 @@ read_metadata :: proc(file: os.File, length, prior: int, item: ^Metadata, alloca
 		return false
 	}
 	if !is_database(item.header[:]) || bytes.unchecked_get_u32_le(item.header[4:]) != VERSION do return false
-	size      := int(bytes.unchecked_get_u32_le(item.header[8:]))
-	item.added = int(bytes.unchecked_get_u32_le(item.header[12:]))
-	count     := int(bytes.unchecked_get_u32_le(item.header[16:]))
-	if size < HEADER || size > remaining || count == 0 || count > (size - HEADER) / 4 do return false
-	if item.added > count || count > prior + item.added do return false
-	if item.added > (size - HEADER - 4 * count) / (RECORD + 1 + 4) do return false
-	item.records     = prior + item.added
-	item.index_start = size - 4 * (item.added + count)
+	size         := int(bytes.unchecked_get_u32_le(item.header[8:]))
+	item.added    = int(bytes.unchecked_get_u32_le(item.header[12:]))
+	word         := bytes.unchecked_get_u32_le(item.header[16:])
+	size_catalog := catalog_bytes(word)
+	if size < HEADER || size > remaining || size_catalog == 0 || size_catalog > size - HEADER do return false
+	if item.added > (size - HEADER - size_catalog) / (RECORD + 1 + 4) do return false
+	item.records = prior + item.added
+	if size_catalog > 4 * item.records do return false
+	item.index_start = size - 4 * item.added - size_catalog
 	if item.added == 0 && item.index_start != HEADER do return false
 	if data != nil {
 		item.tail = data[item.start + item.index_start:item.start + size]
@@ -103,6 +131,7 @@ read_metadata :: proc(file: os.File, length, prior: int, item: ^Metadata, alloca
 		item.tail = tail
 		if !read_range(file, item.start + item.index_start, tail) do return false
 	}
+	item.count = validate_catalog(item.tail[4 * item.added:], word, prior, item.added) or_return
 	if item.added > 0 && record_start(item^, 0) != HEADER do return false
 	start := HEADER
 
@@ -115,27 +144,36 @@ read_metadata :: proc(file: os.File, length, prior: int, item: ^Metadata, alloca
 	return true
 }
 
-// Absolute catalog offsets identify repeated numbers within each generation.
-// Only offsets in the last catalog select resident payloads.
+// The last catalog maps physical numbers to one-based live slots. Prior
+// catalogs need only a uniqueness check, even when a range spans millions of slots.
 @(private)
-select_records :: proc(history: []Metadata, positions: []u32) -> bool {
-	prior := 0
+select_records :: proc(history: []Metadata, positions: []u32, tails_only: bool) -> bool {
+	for item, index in history {
+		catalog   := item.tail[4 * item.added:]
+		map_slots := !tails_only && index + 1 == len(history)
+		if !map_slots && len(catalog) < 4 * item.count {
+			if !disjoint_ranges(catalog, positions) do return false
+			continue
+		}
+		position := 0
+		offset   := 0
 
-	for item in history {
-		expected := prior
+		for position < item.count {
+			end, first := catalog_run(catalog, item.count, position, &offset)
 
-		for offset := 4 * item.added; offset < len(item.tail); offset += 4 {
-			number := int(bytes.unchecked_get_u32_le(item.tail[offset:]))
-			if number >= prior {
-				if number != expected || number >= item.records do return false
-				expected += 1
+			for number in first..<first + (end - position) {
+				if positions[number] != 0 do return false
+				position         += 1
+				positions[number] = u32(position)
 			}
-			if int(positions[number]) >= item.start + item.index_start do return false
-			positions[number] = u32(item.start + item.index_start + offset)
 		}
 
-		if expected != item.records do return false
-		prior = expected
+		if map_slots do break
+
+		for slot in 0..<item.count {
+			number := bytes.unchecked_get_u32_le(catalog[4 * slot:])
+			positions[number] = 0
+		}
 	}
 
 	return true
@@ -179,7 +217,6 @@ consume :: proc(reader: ^Record_Reader, size: int, destination: []u8) -> bool {
 
 @(private)
 read_records :: proc(reader: ^Record_Reader, history: []Metadata, positions: []u32, view: ^Indexed) -> bool {
-	catalog := view.length - len(view.catalog)
 	number  := 0
 	payload := 0
 
@@ -197,8 +234,8 @@ read_records :: proc(reader: ^Record_Reader, history: []Metadata, positions: []u
 			if int(bytes.unchecked_get_u32_le(header[blake3.DIGEST_SIZE:])) != size do return false
 			position := int(positions[number])
 			data: []u8
-			if position >= catalog {
-				entry := &view.entries[(position - catalog) / 4]
+			if position != 0 {
+				entry := &view.entries[position - 1]
 				_      = copy(entry.key[:], header[:blake3.DIGEST_SIZE])
 				data   = view.payloads[payload:payload + size]
 				entry.data = data
@@ -235,7 +272,7 @@ destroy_history :: proc(history: ^History, allocator: Allocator) {
 }
 
 @(private)
-read_history :: proc(file: os.File, length: int, allocator: Allocator, data: []u8 = nil) -> (history: History, ok: bool) {
+read_history :: proc(file: os.File, length: int, allocator: Allocator, data: []u8 = nil, tails_only: bool = false) -> (history: History, ok: bool) {
 	if allocator.procedure == nil || length < HEADER || length > LIMIT do return
 	if data == nil {
 		actual_length, size_error := os.file_size(file)
@@ -259,7 +296,7 @@ read_history :: proc(file: os.File, length: int, allocator: Allocator, data: []u
 	positions, error := memory.make_slice(u32, records, allocator)
 	if error != .None do return
 	result.positions = positions
-	if !select_records(items, positions) do return
+	if !select_records(items, positions, tails_only) do return
 	last := &items[len(items) - 1]
 	result.catalog = last.tail[4 * last.added:]
 	return result, true
@@ -272,7 +309,7 @@ read_indexed :: proc(file: os.File, length: int, pin: string, snapshot: ^blake3.
 	defer destroy_history(&history, allocator)
 	items     := history.items.data[:history.items.count]
 	positions := history.positions
-	catalog   := history.catalog
+	count     := items[len(items) - 1].count
 	result    := Indexed {length = length, records = len(positions)}
 	result.directory = index_stream()
 
@@ -283,10 +320,10 @@ read_indexed :: proc(file: os.File, length: int, pin: string, snapshot: ^blake3.
 
 	defer if !ok do destroy_indexed(&result, allocator)
 	error: memory.Allocator_Error
-	result.catalog, error = memory.make_slice_non_zeroed(u8, len(catalog), allocator)
+	result.catalog, error = memory.make_slice_non_zeroed(u8, 4 * count, allocator)
 	if error != .None do return
-	_ = copy(result.catalog, catalog)
-	result.entries, error = memory.make_slice_non_zeroed(Entry, len(catalog) / 4, allocator)
+	expand_catalog(result.catalog, history.catalog)
+	result.entries, error = memory.make_slice_non_zeroed(Entry, count, allocator)
 	if error != .None do return
 
 	// Allocate all active payloads together to avoid one allocation per record.
@@ -298,7 +335,7 @@ read_indexed :: proc(file: os.File, length: int, pin: string, snapshot: ^blake3.
 
 		for local in 0..<item.added {
 			end := record_end(item, local)
-			if int(positions[number]) >= length - len(catalog) do total += end - start - RECORD
+			if positions[number] != 0 do total += end - start - RECORD
 			start   = end
 			number += 1
 		}

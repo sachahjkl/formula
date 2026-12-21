@@ -12,7 +12,16 @@ SYNTAX_KIND :: u16(16)
 @(private = "file")
 SYNTAX_FIELDS_SIZE :: 8 * size_of(u32)
 @(private = "file")
-SYNTAX_TOKEN_SIZE :: 3 * size_of(u32) + size_of(u16)
+EXPANDED_TOKEN_SIZE :: 3 * size_of(u32) + size_of(u16)
+@(private = "file")
+TOKEN_HEADER_SIZE :: 2
+@(private = "file")
+TOKEN_CATEGORY_BASE :: u16(source.Token_Category.End_Of_File)
+@(private = "file")
+TOKEN_ID_DELTA :: u8(0x80)
+#assert(u16(source.Token_Category.Logical_Or_Assign) - TOKEN_CATEGORY_BASE < u16(TOKEN_ID_DELTA))
+@(private = "file")
+TOKEN_GEOMETRY_ESCAPE :: u8(15)
 @(private = "file")
 EXPANDED_NODE_SIZE :: 10 * size_of(u32) + size_of(u16) + size_of(u64)
 @(private = "file")
@@ -21,6 +30,19 @@ NODE_HEADER_SIZE :: 2 * size_of(u16)
 NODE_WIDE :: u16(0x800)
 @(private = "file")
 SYNTAX_OPTIONS_MASK :: u32(0x3f)
+@(private = "file")
+SYNTAX_COMPACT_TOKENS :: u32(0x8000_0000)
+
+@(private = "file")
+Syntax_Token_Position :: struct {
+	end, next_identity: u32,
+}
+
+@(private = "file")
+Syntax_Token_Layout :: struct {
+	category, geometry:  u8,
+	gap, identity_delta: i64,
+}
 
 // Encodes the syntax of one file in encounter order. The caller owns the bytes in allocator.
 encode_syntax :: proc(value: source.Syntax, allocator: Allocator) -> (encoded: []u8, digest: blake3.Digest, error: Error) {
@@ -28,7 +50,14 @@ encode_syntax :: proc(value: source.Syntax, allocator: Allocator) -> (encoded: [
 	if allocator.procedure == nil do return nil, {}, .Allocation_Failed
 	if validation_error := validate_syntax(value, allocator); validation_error != .None do return nil, {}, validation_error
 
-	payload_length := SYNTAX_FIELDS_SIZE + len(value.tokens) * SYNTAX_TOKEN_SIZE
+	payload_length := SYNTAX_FIELDS_SIZE
+	position: Syntax_Token_Position
+
+	for token in value.tokens {
+		layout         := syntax_token_layout(token, position)
+		payload_length += syntax_token_size(layout, token.length)
+		position        = {end = token.start + token.length, next_identity = token.identity + 1}
+	}
 
 	for &node, slot in value.nodes do payload_length += node_size(node_mask(&node, u32(slot)))
 
@@ -41,15 +70,15 @@ encode_syntax :: proc(value: source.Syntax, allocator: Allocator) -> (encoded: [
 	_       = bytes.write_u32_le(&writer, value.root)
 	_       = bytes.write_u32_le(&writer, value.analysis)
 	_       = bytes.write_u32_le(&writer, value.error_token)
-	_       = bytes.write_u32_le(&writer, value.options)
+	_       = bytes.write_u32_le(&writer, value.options | SYNTAX_COMPACT_TOKENS)
 	_       = bytes.write_u32_le(&writer, u32(len(value.tokens)))
 	_       = bytes.write_u32_le(&writer, u32(len(value.nodes)))
 
+	position = {}
+
 	for token in value.tokens {
-		_ = bytes.write_u32_le(&writer, token.identity)
-		_ = bytes.write_u16_le(&writer, u16(token.category))
-		_ = bytes.write_u32_le(&writer, token.start)
-		_ = bytes.write_u32_le(&writer, token.length)
+		write_syntax_token(&writer, syntax_token_layout(token, position), token.length)
+		position = {end = token.start + token.length, next_identity = token.identity + 1}
 	}
 
 	for &node, slot in value.nodes {
@@ -85,12 +114,14 @@ decode_syntax :: proc(encoded: []u8, expected_digest: blake3.Digest, allocator: 
 	result.root, _        = bytes.read_u32_le(&reader)
 	result.analysis, _    = bytes.read_u32_le(&reader)
 	result.error_token, _ = bytes.read_u32_le(&reader)
-	result.options, _     = bytes.read_u32_le(&reader)
+	wire_options, _      := bytes.read_u32_le(&reader)
 	token_count, _       := bytes.read_u32_le(&reader)
 	node_count, _        := bytes.read_u32_le(&reader)
 	if !syntax_counts_valid(u64(token_count), u64(node_count)) ||
-	u64(token_count) * SYNTAX_TOKEN_SIZE + u64(node_count) * NODE_HEADER_SIZE > u64(bytes.reader_remaining(&reader)) do return {}, .Invalid_Size
+	u64(token_count) * TOKEN_HEADER_SIZE + u64(node_count) * NODE_HEADER_SIZE > u64(bytes.reader_remaining(&reader)) do return {}, .Invalid_Size
 	if object_digest(encoded) != expected_digest do return {}, .Invalid_Digest
+	if wire_options & SYNTAX_COMPACT_TOKENS == 0 do return {}, .Unsupported_Schema
+	result.options = wire_options & ~SYNTAX_COMPACT_TOKENS
 	if allocator.procedure == nil do return {}, .Allocation_Failed
 
 	complete := false
@@ -101,17 +132,16 @@ decode_syntax :: proc(encoded: []u8, expected_digest: blake3.Digest, allocator: 
 	result.nodes, allocation_error = memory.make_slice_non_zeroed(source.Syntax_Node, int(node_count), allocator)
 	if allocation_error != .None do return {}, .Allocation_Failed
 
-	// The minimum payload size covers all fixed token records.
-	offset := SYNTAX_FIELDS_SIZE
+	position: Syntax_Token_Position
 
 	for &token in result.tokens {
-		record        := payload[offset:offset + SYNTAX_TOKEN_SIZE]
-		token.identity = bytes.unchecked_get_u32_le(record)
-		token.category = source.Token_Category(bytes.unchecked_get_u16_le(record[4:]))
-		token.start    = bytes.unchecked_get_u32_le(record[6:])
-		token.length   = bytes.unchecked_get_u32_le(record[10:])
-		offset        += SYNTAX_TOKEN_SIZE
+		decoded, failure := read_syntax_token(&reader, position, result.source_length)
+		if failure != .None do return {}, failure
+		token    = decoded
+		position = {end = token.start + token.length, next_identity = token.identity + 1}
 	}
+
+	offset := reader.position
 
 	for &node, slot in result.nodes {
 		if len(payload) - offset < NODE_HEADER_SIZE do return {}, .Invalid_Size
@@ -159,8 +189,86 @@ destroy_syntax :: proc(value: ^source.Syntax, allocator: Allocator) {
 @(private = "file")
 syntax_counts_valid :: proc "contextless" (tokens, nodes: u64) -> bool {
 	available :: u64(MAX_OBJECT_SIZE - HEADER_SIZE - SYNTAX_FIELDS_SIZE)
-	return tokens > 0 && nodes > 1 && tokens <= available / SYNTAX_TOKEN_SIZE &&
-	nodes <= (available - tokens * SYNTAX_TOKEN_SIZE) / EXPANDED_NODE_SIZE
+	return tokens > 0 && nodes > 1 && tokens <= available / EXPANDED_TOKEN_SIZE &&
+	nodes <= (available - tokens * EXPANDED_TOKEN_SIZE) / EXPANDED_NODE_SIZE
+}
+
+@(private = "file")
+syntax_token_layout :: proc "contextless" (token: source.Syntax_Token, position: Syntax_Token_Position) -> Syntax_Token_Layout {
+	gap := i64(token.start) - i64(position.end)
+	identity_delta := i64(token.identity) - i64(position.next_identity)
+	category       := u8(u16(token.category) - TOKEN_CATEGORY_BASE)
+	if identity_delta != 0 do category |= TOKEN_ID_DELTA
+	gap_field    := u8(gap) if gap >= 0 && gap < i64(TOKEN_GEOMETRY_ESCAPE) else TOKEN_GEOMETRY_ESCAPE
+	length_field := u8(min(token.length, u32(TOKEN_GEOMETRY_ESCAPE)))
+	return {.category, geometry = (length_field << 4) | gap_field, .gap, .identity_delta}
+}
+
+@(private = "file")
+syntax_token_size :: proc "contextless" (layout: Syntax_Token_Layout, length: u32) -> int {
+	size := TOKEN_HEADER_SIZE
+	if layout.geometry & TOKEN_GEOMETRY_ESCAPE == TOKEN_GEOMETRY_ESCAPE do size += bytes.zigzag_varint_encoded_length(layout.gap)
+	if layout.geometry >> 4 == TOKEN_GEOMETRY_ESCAPE do size += bytes.uleb128_encoded_length(u64(length - u32(TOKEN_GEOMETRY_ESCAPE)))
+	if layout.category & TOKEN_ID_DELTA != 0 do size += bytes.zigzag_varint_encoded_length(layout.identity_delta)
+	return size
+}
+
+@(private = "file")
+write_syntax_token :: proc "contextless" (writer: ^bytes.Byte_Writer, layout: Syntax_Token_Layout, length: u32) {
+	_ = bytes.write_u8(writer, layout.category)
+	_ = bytes.write_u8(writer, layout.geometry)
+	if layout.geometry & TOKEN_GEOMETRY_ESCAPE == TOKEN_GEOMETRY_ESCAPE do _ = bytes.write_zigzag_varint(writer, layout.gap)
+	if layout.geometry >> 4 == TOKEN_GEOMETRY_ESCAPE do _ = bytes.write_uleb128(writer, u64(length - u32(TOKEN_GEOMETRY_ESCAPE)))
+	if layout.category & TOKEN_ID_DELTA != 0 do _ = bytes.write_zigzag_varint(writer, layout.identity_delta)
+}
+
+@(private = "file")
+read_syntax_token_varint :: proc "contextless" (reader: ^bytes.Byte_Reader) -> (value: u64, error: Error) {
+	start         := reader.position
+	decoded, read := bytes.read_uleb128(reader)
+	if !read do return 0, .Invalid_Size
+	if reader.position - start != bytes.uleb128_encoded_length(decoded) do return 0, .Invalid_Range
+	return decoded, .None
+}
+
+@(private = "file")
+read_syntax_token :: proc "contextless" (reader: ^bytes.Byte_Reader, position: Syntax_Token_Position,
+	source_length: u32) -> (token: source.Syntax_Token, error: Error) {
+	header, read := bytes.read_bytes(reader, TOKEN_HEADER_SIZE)
+	if !read do return {}, .Invalid_Size
+	category := TOKEN_CATEGORY_BASE + u16(header[0] & ~TOKEN_ID_DELTA)
+	if category > u16(source.Token_Category.Logical_Or_Assign) do return {}, .Invalid_Range
+
+	gap := i64(header[1] & TOKEN_GEOMETRY_ESCAPE)
+	if gap == i64(TOKEN_GEOMETRY_ESCAPE) {
+		raw, failure := read_syntax_token_varint(reader)
+		if failure != .None do return {}, failure
+		gap = bytes.zigzag_decode(raw)
+		if gap >= 0 && gap < i64(TOKEN_GEOMETRY_ESCAPE) do return {}, .Invalid_Range
+	}
+	if gap < -i64(position.end) || gap > i64(source_length - position.end) do return {}, .Invalid_Range
+	start     := u32(i64(position.end) + gap)
+	available := u64(source_length - start)
+	length    := u64(header[1] >> 4)
+	if length == u64(TOKEN_GEOMETRY_ESCAPE) {
+		extra, failure := read_syntax_token_varint(reader)
+		if failure != .None do return {}, failure
+		if extra > available do return {}, .Invalid_Range
+		length += extra
+	}
+	if length > available do return {}, .Invalid_Range
+
+	identity := i64(position.next_identity)
+	if header[0] & TOKEN_ID_DELTA != 0 {
+		raw, failure := read_syntax_token_varint(reader)
+		if failure != .None do return {}, failure
+		delta := bytes.zigzag_decode(raw)
+		if delta == 0 || delta < -identity || delta > i64(source.MAX_LOCAL_ID) - identity do return {}, .Invalid_Identity
+		identity += delta
+	}
+	if identity > i64(source.MAX_LOCAL_ID) do return {}, .Invalid_Identity
+
+	return {identity = u32(identity), category = source.Token_Category(category), .start, length = u32(length)}, .None
 }
 
 @(private = "file")

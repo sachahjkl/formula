@@ -1,7 +1,7 @@
 # One project file
 
 Use the same file for work, inspection, compilation and transfer. A project can contain multiple generations.
-The first slice uses an ordered catalog of immutable records. Never wrap a complete FMPK inside a database row.
+Each generation uses an ordered catalog of immutable records. Never wrap a complete FMPK inside a database row.
 Each generation lists its own records in source order. Unchanged records retain their physical offsets.
 The compiler reads the current catalog. A reader can also open a previous generation without exporting source.
 The caller supplies the trusted digest. Check all offsets before borrowing bytes from the input.
@@ -14,8 +14,10 @@ Keep persistent source IDs separate from transient handles. A reused pool slot m
 An inspector can count records by role and report payload sizes without parsing a text export or checking a program.
 Physical layout, compiler tables and view state must evolve independently.
 
-The first catalog is a linear history. Branch publication, reclamation and a graphical inspector
-require separate tests. The directory history remains in use until their guarantees have equivalent coverage.
+Physical generations form a linear operation log. Revision parents form a directed acyclic graph.
+FMDB is the only persistent revision store.
+Keep local editing and undo independent of persistence. Read branch tips and ancestry from the authenticated file alone.
+Use the same file for the packaged compiler, branch operations, recovery and direct builds.
 
 ## Named changes and draft recovery
 
@@ -54,12 +56,11 @@ Replay structural changes from the logical parent, then encode against the curre
 For a named change, resolve the values of copied integers after replay creates their persistent IDs.
 Only a new integer can differ at that point. Reject a difference in a declaration or an existing scalar.
 Validate these edits with the ordinary checker. Keep the splice journal across the scalar update.
-The directory merge path only represents scalar changes in its common ancestor. Keep its stricter replay check.
 
 ### Generation history
 
 Use the same verified sequence for the editor and `source history INPUT --syntax-digest PIN`.
-List physical generations oldest first. Distinguish initial, edit, commit, amend, save-draft and discard-draft.
+List physical generations oldest first. Distinguish initial, edit, commit, amend, merge, branch, switch, save-draft and discard-draft.
 Classify each row in the history verifier. Keep the revision and its logical parent separate from the previous workspace operation.
 An amendment that restores identical program bytes still has a physical generation. Never group rows by snapshot.
 Hash the successive byte ranges once. Finalize a copy of the running hash at each boundary.
@@ -69,7 +70,7 @@ Reuse the preceding verified program and change only for the same key, address a
 An equal key at another address still needs verification. A separate copy can have damaged bytes.
 Format each row into a reusable buffer before emitting anything. Keep the largest capacity for the output pass.
 An allocation failure during formatting cannot leave an unfinished JSON array on standard output.
-Emit one verified row at a time. Include the published description only on commit and amend rows.
+Emit one verified row at a time. Include the published description only on commit, amend and merge rows.
 Each row's digest works with `source recover`. A history read must not replay drafts, disclose pending input or decode syntax.
 Only the selected prefix needs a full syntax check when the user builds it.
 
@@ -82,6 +83,50 @@ While its read runs, the worker can write only those history fields. Closing the
 If an edit replaces a pending read, completing the read must not clear the edit request.
 Consume a close event inside the panel. Keep read errors visible there, including when opened from the dependency map.
 
+### Revision DAG and branches
+
+Keep the physical log for recovery. Ctrl+H opens the revision DAG. Operations opens the log.
+Use neutral paths and round nodes. Keep each revision on a single line without a card or side border.
+Mark the active branch by name and a filled node. A double ring distinguishes a merge without relying on color.
+Use color only for a specific operation or status. Do not assign a persistent meaning to a reused track.
+Reserve horizontal space only for visible tracks. A compact window keeps keyboard navigation and a complete selected row.
+One node represents one revision address. Each parent edge points to an earlier node.
+Keep replaced revisions visible. Amend B to B2 on A: B and B2 both point to A.
+Saving a draft, discarding it or switching branches adds no revision. The selected node can precede newer nodes.
+An anonymous snapshot has no encoded parent. Do not invent ancestry from physical adjacency.
+
+Start with branch `main`. Store a branch event only on creation or switch, after the four workspace keys.
+The event is one byte (1 creates, 2 switches) followed by a nonempty UTF-8 name without control characters.
+Ordinary workspaces end at the fourth key and advance the active branch. Branch names compare by exact bytes.
+Create selects the current revision or any verified earlier revision. Switch selects the recorded tip of an existing branch.
+Refuse duplicate names, unknown targets, redundant switches and branch operations during a saved draft.
+Replay the events in order. Never infer a switch from a changed parent. Keep the active branch on each operation row.
+Full inspection reports the active branch from this replay and both parent addresses. A commit carries no branch event.
+Reuse the selected catalog's record numbers under the current physical stream and record count.
+Authenticate the full input once. Resolve branch selection against verified operations without computing individual recovery pins.
+Allow an earlier catalog only at a generation boundary in the same immutable allocation. Preserve the hash state of the complete file.
+After a switch, Amend must still load the first logical parent's verified prefix.
+
+Merge the named branch into the active branch. Use the active tip as first parent and the other tip as second.
+Require distinct known parents and a unique best common ancestor. Reject unrelated histories, ambiguous bases and redundant merges.
+The parent walk in `std:devenv/history` takes verified revision addresses from the database log.
+Build a dense node table in first-publication order. Resolve both parents before inserting a node.
+Group branch tips by node in branch creation order. The worker borrows names until it copies the display rows.
+Check edits against the ancestor by persistent identity. Reject changes that cannot be replayed without loss.
+Independent copies must commute. Derive new identities from the operation and persistent source and destination IDs.
+The physical node count changes when another branch adds a statement. It cannot identify a copy.
+Reserve retired IDs too. Repeating the same copy at the same anchor must allocate distinct IDs.
+When both sides contain the same copy, keep it once. Amending its description does not duplicate its effect.
+Example: if both parents return 23 after copying an addition of 3, a merge returning 26 is incorrect.
+The merge journal records the edits relative to the first parent. A later merge must replay only that contribution.
+Walking both histories and concatenating their edits would restore copies removed by deduplication.
+When the base is reachable only through the second parent, reconstruct both contributions and verify the first-parent journal.
+Plan dependencies in reverse order. Evaluate earlier journals first. A long sequence of merges must not grow the call stack.
+Check the merged program before publication. Keep the other branch at its tip. Reject amendment of a merge.
+Compare the trusted physical parent under the writer lock. On conflict publish nothing.
+Example: branch topic at A, commit B, switch to main, commit C, merge topic as M. M points to C and B.
+Reopen the file, check both edges and branch tips, build M and recover each input independently.
+
 ### Description-only amendments
 
 Verify the whole-file pin, snapshot, current head and file directory under the same lock as a code edit.
@@ -89,6 +134,27 @@ Reuse the program entries without decoding syntax. The command cannot change cod
 On a 590-file compiler database (90,273,442 bytes), five runs on CPU 6 used fresh copies of the same named head.
 With release compilers, median elapsed time fell from 592 to 301 ms. Maxima were 595 and 316 ms.
 Both paths appended 77,262 bytes and produced identical files. The measurement includes both syncs and excludes copying the input.
+
+### Automatic draft saves
+
+Only an in-place editor with a verified base can schedule a save. Opening or browsing a project must leave it untouched.
+Track input changes independently of the durable draft sequence. Include the description, pending field, selection and working cursor.
+After a gesture, Undo or Redo, save the new cursor with the complete gesture list. Preserve Redo after a restart.
+If the user clears the last pending field, save the cleared state when a previous save can restore obsolete input.
+
+Use one writer. Coalesce typing for 500 ms after the last edit. Under continuous input, checkpoint at least every five seconds when idle.
+Use monotonic time on the worker. Ctrl+S bypasses the delay. Never append unchanged automatic snapshots on ticks.
+Send an immutable snapshot. The worker must not borrow a mutable text field while the editor accepts input.
+An in-flight save must leave the projection, text, focus and selection usable. Keep result storage separate from visible buffers.
+Return the confirmed pin even if the user has typed again. Mark Saved only when the confirmed input number is still current.
+Example: save `12`, type `x` during the write. Acknowledge the first pin, keep `12x` dirty and save it next.
+
+Serialize Commit and Amend with saves. A successful publication invalidates pending requests for its old base.
+If the physical parent changes, keep the local input and stop automatic retries. Preserve the existing recovery diagnostic.
+On a native close request, flush the latest pending input. Keep the event loop responsive until the worker confirms publication.
+If the write fails, keep the window open and offer retry or explicit exit without saving. A forced process exit can lose unconfirmed input.
+Test deadlines with an injected clock. Hold a save in flight while typing, pasting and selecting a multibyte character.
+Check the recovered draft, the published executable and the operation log after each transition.
 
 ### Draft recovery
 
@@ -130,7 +196,7 @@ Check the entire revision and operation paths again after compaction.
 
 ## Persistent record index
 
-FMDB version 2 places one little-endian u32 offset per new record between the last payload and the catalog.
+FMDB places one little-endian u32 offset per new record between the last payload and the catalog.
 Offsets are relative to the generation start. The first is 20. The next offset or the index start bounds each record.
 Check every offset against the physical record boundary and each stored length against the indexed span.
 The catalog still names records by global number. No later generation duplicates the index of earlier records.
@@ -173,9 +239,8 @@ Do not load the draft payload for selective inspection. Verify every selected ob
 Check the physical origin. Keep the existing key-only group format for portable packs.
 Full database decoding must also check every recorded slot against the actual file boundary.
 An unrelated damaged payload is outside the selective guarantee. A changed index, wrong key or corrupt selected object fails.
-Regenerate older source databases with their previous compiler. The generic FMDB v2 envelope stays unchanged.
 
-The index stream starts with the ASCII bytes `FMDB v2 index` without a terminator. For each generation,
+The index stream starts with the ASCII bytes `FMDB v3 index` without a terminator. For each generation,
 hash the 20-byte header, then the offset table and catalog. Finally hash the 32-byte key in the last live catalog slot.
 All offsets are bounds-checked before use. The typed FMSO decoder recomputes the digest at each edge.
 The generic reader only checks record framing and the root key. It cannot authenticate opaque payloads by itself.
@@ -209,6 +274,10 @@ Separately, two successive builds from the new compiler's 583-file database matc
 ## Ordered edit steps
 
 Use repeated `--step ID=value` for scalar edits that must each pass validation and retain their own generation.
+Keep one slice per staged suffix. Check the remaining file size before each advance.
+Join the slices once at their exact total length. A single step can publish its suffix directly.
+Size the shared metadata buffer for the largest resource table, operation table or file key group.
+If the configuration needs more space, rewind scratch storage and grow the buffer. Keep one encoder for its variable fields.
 Unlike simultaneous changes, a later step can target the same ID. Hold one writer lock across all steps.
 Authenticate the complete file once. Keep the verified catalog, payloads, streaming hash and checked graph in the command arena.
 After each check, encode a suffix and advance the view using only its indexed new records and catalog references.
@@ -264,12 +333,12 @@ Normal opens never guess which prefix to trust. The protocol coordinates partici
 
 ## Layout and publication
 
-`std:storage/database` stores a sequence of FMDB generations. Each begins with magic, version 2,
-generation length, new record count and catalog length in entries. All integers use little-endian u32.
-Each new record contains a 32-byte key, byte count and payload. The catalog has one u32 record number per live object.
+`std:storage/database` stores a sequence of FMDB generations. Each begins with magic, version 3,
+generation length, new record count and a tagged catalog count. All integers use little-endian u32.
+Each new record contains a 32-byte key, byte count and payload. The catalog stores record numbers or contiguous ranges.
 Record numbers span all generations. An unchanged object borrows its parent's number only if both key and bytes match.
 For example, replacing one declaration can also replace its unit, syntax, file metadata, key group and program root.
-The other files retain their records. The current catalog still costs four bytes per live object.
+The other files retain their records. Their consecutive record numbers can share a single catalog range.
 
 With `-o`, the checked edit writes the entire parent prefix and the new generation to a new path.
 With `--in-place`, `database.append_indexed` allocates only the suffix for publication.
@@ -336,3 +405,83 @@ Inject EIO at each fsync separately and ENOSPC at the final write. Each failure 
 Inject a second EIO at ftruncate to force the recovery path. Kill the process at each fsync in separate runs.
 In all three cases, `source recover` reproduced the parent byte for byte. No failed command printed a new digest.
 Two simultaneous edits of the same parent produced one success and one lock refusal. The result matched one edit.
+
+## Compact syntax tokens
+
+The syntax record (role 16) encodes the tokens of one file in encounter order.
+The eight header fields and compact node records keep their layout.
+Bit 31 of the wire options identifies compact tokens. The decoder requires it and clears it in the public options.
+Do not read the former fixed-width token records.
+
+The first token byte stores the category code minus 0x200 in bits 0 through 6.
+Bit 7 signals an identity delta. The expected local ID is zero for the first token and the previous local ID plus one after it.
+Predict the next ID even after an explicit ID. A transfer can shift a run of sequential IDs away from their slots.
+
+The second byte stores the gap from the previous token end in the low nibble and the length in the high nibble.
+The first gap starts at byte zero. A nibble stores values 0 through 14 directly.
+Nibble 15 signals an extension. Store the signed gap as ZigZag ULEB128 and the length minus 15 as ULEB128.
+A signed gap preserves overlapping or out-of-order spans. Append any identity delta as ZigZag ULEB128 after the geometry extensions.
+Reject overlong varints, redundant gap extensions and explicit zero identity deltas.
+Check the span and ID bounds before adding each delta. Keep the existing identity, reference and expanded size checks.
+One file provides all the state that a selective reader needs.
+
+Freeze the same 596-file release compiler tree with each codec. Only the syntax codec differs between the two builders.
+Both use FMDB v2 catalogs.
+
+| Metric | Fixed tokens | Compact tokens |
+|---|---:|---:|
+| Token bytes | 28,215,684 | 4,128,351 |
+| Syntax record bytes | 44,554,734 | 20,467,401 |
+| Database bytes | 90,727,325 | 66,639,992 |
+
+Both files contain 2,015,406 tokens and 1,369,815 nodes. The average token record is 2.048 bytes.
+The database saves 24,087,333 bytes. Every other role keeps its previous size.
+An independent reader compared every token field and verified that the node streams are identical.
+Full inspection gives the same counts, and selective inspection of file 349 gives the same report.
+The release builds from the two databases are identical byte for byte.
+
+## Self-contained catalogs in FMDB v3
+
+Use a 20-byte header and relative record offsets.
+A save that changes two records must not repeat thousands of consecutive physical numbers.
+Keep each catalog independent so recovery and branch selection never need a chain of differences.
+
+The last header word selects one of two encodings. With bit 31 clear, it counts physical record numbers in caller order.
+With bit 31 set, the low 31 bits count pairs of little-endian u32 values.
+Each pair gives the exclusive logical end and the last physical number of one ascending contiguous range.
+For example, numbers 0, 1, 2, 8, 9 become (3, 2), (5, 9). The first logical start is zero.
+Logical ends must increase. Check both ends of each physical range against the records available at this generation.
+Each new record must occur once, in publication order. Reject split adjacent ranges.
+Use maximal ranges only when two words per range cost strictly less than the dense catalog. Ties stay dense.
+
+The final word still selects the root. The preceding logical end gives the expanded count for a range catalog.
+Locate any tail slot by its logical end. Validate prior catalogs without allocating their expanded copies.
+Keep the public in-memory catalog dense. Hash the exact header, offsets and encoded catalog in the `FMDB v3 index` domain,
+then the root key. Full pins still cover every byte. Size publication from the actual physical numbers before allocating.
+A reservation without physical numbers can only give a dense upper bound. Size a replacement from the retained prefix
+and its new record number so a saved draft leaves exactly enough space for discard.
+
+### Combined storage measurements
+
+Freeze the same release driver twice with `FORMULA_ROOT=.`. The original v2 pin was
+`074b8bfe7418d99eac340a96ba9f62a56b755aae57418525e67420a0029e8f54`.
+The 596 files contain 2,015,406 tokens and 1,369,815 nodes. The 615 exported files total 11,043,754 bytes.
+Use the [branch example](../../../docs/structured-source.md#branch-and-merge-in-one-database) through the merge.
+Before applying a rename, type `analyzer_registry_changed` in the first field. Wait for the first confirmed draft.
+
+| Bytes | Original v2 | Compact v3 |
+|---|---:|---:|
+| Initial database | 90,723,698 | 34,296,189 |
+| Declaration objects | 42,948,694 | 10,685,690 |
+| Syntax objects | 44,554,734 | 20,467,401 |
+| Database after the merge | 92,630,296 | 34,909,350 |
+| Additional bytes for the draft | 77,681 | 829 |
+
+The initial catalog shrank from 77,180 bytes to eight. The draft catalog used 344 bytes after the two independent renames.
+The exported files matched byte for byte. The original and merged release executables each matched their respective v2 builds.
+Recovery reproduced all seven prefixes through the merge.
+
+Before the catalog change, the two codec changes alone reduced the database to 34,373,361 bytes.
+On Linux amd64, build the release driver with `--threads 1 --cache never` on CPU 6.
+Alternate the two readers after one warm-up pair. Across nine pairs, the medians were 5,105 and 5,101 ms.
+Machine load varied too much to infer a time improvement. A separate pair retired 18,284,696,249 and 15,824,991,617 user instructions.

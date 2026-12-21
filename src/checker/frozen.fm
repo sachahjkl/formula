@@ -1,7 +1,6 @@
 #module checker
 
 source_edit :: #import "std:lang/source/edit"
-#import "../structured"
 #import "../source/workspace"
 #import "std:bytes"
 #import "std:collections"
@@ -11,6 +10,7 @@ source_ids :: #import "std:lang/source"
 #import "std:memory"
 #import "std:os"
 #import "std:slice"
+#import "std:sort"
 #import "std:storage/database"
 #import "std:storage/pack"
 #import "std:strings"
@@ -21,6 +21,9 @@ Frozen_File :: struct {
 }
 
 MAX_FROZEN_BYTES :: 256 * 1024 * 1024
+
+@(private = "file")
+FROZEN_OPERATIONS_SLOT :: 4
 
 @(private)
 frozen_read_u32 :: proc(reader: ^bytes.Byte_Reader) -> (value: u32, ok: bool) {
@@ -189,11 +192,17 @@ encode_working_copy :: proc(frozen: ^Frozen_Syntax, amend: bool, arena: ^memory.
 	return encode_frozen_syntax(&candidate, arena, true)
 }
 
-encode_frozen_syntax :: proc(frozen: ^Frozen_Syntax, arena: ^memory.Arena, reuse := false, append_digest: ^blake3.Digest = nil, publication: ^workspace.Publication = nil) -> (data: []u8, ok: bool) {
-	if append_digest == nil && frozen.indexed != nil do return
-	if append_digest != nil && frozen.indexed == nil && len(frozen.parent_data) == 0 do return
-	if publication != nil && !frozen.single_file do return
-	if publication == nil && frozen.head.operation != (blake3.Digest {}) do return
+encode_frozen_syntax :: proc(frozen: ^Frozen_Syntax, arena: ^memory.Arena, reuse := false, append_digest: ^blake3.Digest = nil,
+	publication: ^workspace.Publication = nil, program_key: ^blake3.Digest = nil, normalize_layout := false) -> (data: []u8, ok: bool) {
+	if normalize_layout && program_key == nil do return
+	if program_key != nil {
+		if !frozen.single_file do return
+	} else {
+		if append_digest == nil && frozen.indexed != nil do return
+		if append_digest != nil && frozen.indexed == nil && len(frozen.parent_data) == 0 do return
+		if publication != nil && !frozen.single_file do return
+		if publication == nil && frozen.head.operation != (blake3.Digest {}) do return
+	}
 	if !source_edit.valid_journal(frozen.splices) do return
 	scratch := os.arena_reserve(1 << 30) or_return
 	defer os.arena_release(scratch)
@@ -227,17 +236,19 @@ encode_frozen_syntax :: proc(frozen: ^Frozen_Syntax, arena: ^memory.Arena, reuse
 		} else {
 			key = write_file_records(&builder, frozen, index, &scratch) or_return
 		}
+		if normalize_layout && frozen.snapshot.graph.files[index].syntax_node_ids != nil {
+			key = normalize_frozen_file(&builder, frozen, index, work) or_return
+		}
 		if frozen.single_file do slots[index] = u32(builder.records.count - 1)
 	}
 
-	groups := (len(keys) + FILES_PER_GROUP - 1) / FILES_PER_GROUP
-	fields := memory.arena_allocate_bytes_uninitialized(&scratch, 4 + (len(PROGRAM_TABLES) + groups) * blake3.DIGEST_SIZE) or_return
-	root   := bytes.writer_make(fields)
-	buffer := memory.arena_allocate_bytes_uninitialized(&scratch, MAX_FROZEN_BYTES) or_return
-	writer := bytes.writer_make(buffer)
-	graph  := &frozen.snapshot.graph
-	if !frozen_write_text(&writer, frozen.folder) || !frozen_write_configuration(&writer, graph) ||
-	!finish_record(&builder, .Configuration, &writer, &root, work) ||
+	groups      := (len(keys) + FILES_PER_GROUP - 1) / FILES_PER_GROUP
+	fields      := memory.arena_allocate_bytes_uninitialized(&scratch, 4 + (len(PROGRAM_TABLES) + groups) * blake3.DIGEST_SIZE) or_return
+	root        := bytes.writer_make(fields)
+	relocations := source_ids.relocation_entries(frozen.relocations)
+	writer      := frozen_metadata_writer(frozen, count, len(relocations), &scratch) or_return
+	graph       := &frozen.snapshot.graph
+	if !finish_record(&builder, .Configuration, &writer, &root, work) ||
 	!frozen_write_modules(&builder, &root, graph, &scratch) ||
 	!frozen_write_imports(&builder, &root, graph, &scratch) ||
 	!bytes.write_u32_le(&writer, u32(len(frozen.resources))) do return
@@ -261,7 +272,6 @@ encode_frozen_syntax :: proc(frozen: ^Frozen_Syntax, arena: ^memory.Arena, reuse
 		if !bytes.write_u64_le(&writer, id) do return nil, false
 	}
 
-	relocations := source_ids.relocation_entries(frozen.relocations)
 	if !bytes.write_u32_le(&writer, u32(len(relocations))) do return nil, false
 
 	for entry in relocations {
@@ -279,9 +289,78 @@ encode_frozen_syntax :: proc(frozen: ^Frozen_Syntax, arena: ^memory.Arena, reuse
 	}
 
 	if root.position != len(fields) do return
-	_ = append_metadata(&builder, .Program, fields, work) or_return
+	key := append_metadata(&builder, .Program, fields, work) or_return
+	if program_key != nil {
+		program_key^ = key
+		return nil, true
+	}
 	if publication != nil && !workspace.append_head(&builder.records, publication^, &staging) do return
 	return frozen_finish(&builder, frozen.parent_data, string(frozen.parent_pin[:]), memory.arena_allocator(arena), append_digest, frozen.indexed)
+}
+
+@(private = "file")
+frozen_metadata_writer :: proc(frozen: ^Frozen_Syntax, files, relocations: int, scratch: ^memory.Arena) -> (writer: bytes.Byte_Writer, ok: bool) {
+	resources := 4
+
+	for file in frozen.resources {
+		resources += 8 + len(file.path) + len(file.bytes)
+		if resources > MAX_FROZEN_BYTES do return
+	}
+
+	operations := 12 + 17 * len(frozen.splices) + 8 * len(frozen.retired_tokens) + 16 * relocations
+	keys       := min(files, FILES_PER_GROUP) * FILE_REFERENCE_SIZE
+	size       := max(max(resources, operations), max(keys, 4 + len(frozen.folder)))
+	if size > MAX_FROZEN_BYTES do return
+	// Retry only the variable configuration. No record borrows the buffer before it fits.
+	mark := memory.arena_mark(scratch)
+
+	for {
+		buffer := memory.arena_allocate_bytes_uninitialized(scratch, size) or_return
+		writer  = bytes.writer_make(buffer)
+		if frozen_write_text(&writer, frozen.folder) && frozen_write_configuration(&writer, &frozen.snapshot.graph) do return writer, true
+		if size == MAX_FROZEN_BYTES do return {}, false
+		memory.arena_reset(scratch, mark)
+		size = min(2 * size, MAX_FROZEN_BYTES)
+	}
+}
+
+// Compare the layout by identity when two valid replays visit independent edits in different orders.
+frozen_program_key :: proc(frozen: ^Frozen_Syntax, arena: ^memory.Arena, normalize_layout := false) -> (key: blake3.Digest, ok: bool) {
+	memory.arena_scope(arena)
+	graph := frozen^
+	if normalize_layout && len(graph.retired_tokens) > 1 {
+		tokens, error := slice.clone(graph.retired_tokens, memory.arena_allocator(arena))
+		if error != .None do return
+		graph.retired_tokens = tokens
+		sort.heap_sort(graph.retired_tokens, proc(left, right: u64) -> bool { return left < right })
+	}
+	_ = encode_frozen_syntax(&graph, arena, true, program_key = &key, normalize_layout = normalize_layout) or_return
+	return key, true
+}
+
+@(private = "file")
+normalize_frozen_file :: proc(builder: ^Frozen_Writer, frozen: ^Frozen_Syntax, index: int, allocator: Allocator) -> (key: blake3.Digest, ok: bool) {
+	// Nodes use persistent IDs in the codec. Their physical slot order is not syntax.
+	value := capture_syntax(frozen, u32(index + 1), allocator) or_return
+
+	// Retired nodes retain their IDs but their source positions no longer identify syntax.
+	for &node in value.nodes {
+		if node.category == .Invalid do node.token, node.start, node.end = 0, 0, 0
+	}
+
+	sort.heap_sort(value.nodes[1:], proc(left, right: source_ids.Syntax_Node) -> bool { return left.identity < right.identity })
+	entry := builder.records.data[builder.records.count - 1]
+	fields, decoded := codec.decode_file(entry.data, entry.key, allocator)
+	if decoded != .None do return
+	encoded, syntax, error := codec.encode_syntax(value, allocator)
+	if error != .None do return
+	builder.records.count -= 2
+	_ = frozen_append(builder, syntax, encoded) or_return
+	fields.syntax = syntax
+	file, address, file_error := codec.encode_file(fields, allocator)
+	if file_error != .None do return
+	_ = frozen_append(builder, address, file) or_return
+	return address, true
 }
 
 // Replay starts at the logical parent, but the new records follow the current physical head.
@@ -332,7 +411,7 @@ encode_saved_draft :: proc(current: ^Frozen_Syntax, value: ^codec.Draft, arena: 
 	entries       := workspace.draft_entries(current.indexed.entries, value, arena) or_return
 	suffix, digest = database.append_indexed(current.indexed, entries, allocator) or_return
 	// Discard removes one slot and replaces only the fixed-width workspace.
-	discard := database.generation_size(len(entries) - 1, 1, len(entries[len(entries) - 1].data)) or_return
+	discard := database.replacement_size(suffix, len(entries) - 2, len(entries[len(entries) - 1].data)) or_return
 	return suffix, digest, len(suffix) <= MAX_FROZEN_BYTES - current.indexed.length - discard
 }
 
@@ -387,17 +466,9 @@ read_working_copy :: proc(data: []u8, pin: string, arena: ^memory.Arena) -> (res
 	return result, true
 }
 
-read_frozen_syntax :: proc(data: []u8, pin: string, allocator: Allocator, retain_records := false) -> (result: Frozen_Syntax, ok: bool) {
-	return decode_frozen(data, pin, allocator, retain_records, nil)
-}
-
-// A branch can borrow unchanged files from the verified base until the end of replay.
-read_syntax_revision :: proc(data: []u8, revision: structured.Revision, allocator: Allocator, base: ^Frozen_Syntax = nil, retain_records := false) -> (result: Frozen_Syntax, ok: bool) {
-	if len(data) > MAX_FROZEN_BYTES || revision.address == (blake3.Digest {}) ||
-	structured.revision_digest(revision.parent, revision.snapshot, revision.second_parent) != revision.address ||
-	structured.snapshot_digest(data) != revision.snapshot do return
-	pin := blake3.digest_hex(blake3.hash_bytes(data))
-	return decode_frozen(data, string(pin[:]), allocator, retain_records, base)
+// Borrow unchanged files from an authenticated base that outlives the result.
+read_frozen_syntax :: proc(data: []u8, pin: string, allocator: Allocator, retain_records := false, base: ^Frozen_Syntax = nil) -> (result: Frozen_Syntax, ok: bool) {
+	return decode_frozen(data, pin, allocator, retain_records, base)
 }
 
 @(private = "file")
@@ -442,7 +513,7 @@ valid_file_record_roles :: proc(records: []database.Entry) -> bool {
 	last := len(records) - 1
 
 	for entry, index in records {
-		expected := codec.DECLARATION_KIND
+		expected := codec.GRAPH_DECLARATION_KIND
 		switch last - index {
 		case 0: expected = u16(codec.Metadata.File)
 		case 1: expected = codec.SYNTAX_KIND
@@ -529,6 +600,39 @@ selected_syntax :: proc(index: ^database.Selective, number: int, arena: ^memory.
 	return metadata.path, value, true
 }
 
+// Read the journal without decoding source files. The caller verifies the workspace history.
+read_database_journal :: proc(data: []u8, pin: string, allocator: Allocator) -> (splices: []source_edit.Splice, ok: bool) {
+	records := database.open_ordered_hex(data, pin, allocator) or_return
+	defer memory.free_slice(records, allocator)
+	program, _ := workspace.open_catalog(records) or_return
+	root       := program[len(program) - 1]
+	keys, _, _, start := program_directory({root.key, root.data}, len(program)) or_return
+	entry  := program[start + FROZEN_OPERATIONS_SLOT]
+	key    := keys[FROZEN_OPERATIONS_SLOT * blake3.DIGEST_SIZE:][:blake3.DIGEST_SIZE]
+	fields := metadata_payload({entry.key, entry.data}, key, .Operations) or_return
+	reader := bytes.reader_make(fields)
+	return frozen_read_splices(&reader, allocator)
+}
+
+@(private = "file")
+frozen_read_splices :: proc(reader: ^bytes.Byte_Reader, allocator: Allocator) -> (splices: []source_edit.Splice, ok: bool) {
+	result := frozen_graph_table(source_edit.Splice, reader, allocator, 17) or_return
+	defer if !ok do memory.free_slice(result, allocator)
+
+	for &change in result {
+		change.id    = frozen_read_u64(reader) or_return
+		change.donor = frozen_read_u64(reader) or_return
+		kind        := bytes.read_u8(reader) or_return
+		change.starts_batch = kind & 0x80 != 0
+		kind &= 0x7f
+		if kind > u8(source_edit.Splice_Kind.Expression) do return
+		change.kind = source_edit.Splice_Kind(kind)
+	}
+
+	if !source_edit.valid_journal(result) do return
+	return result, true
+}
+
 @(private = "file")
 decode_frozen :: proc(data: []u8, pin: string, allocator: Allocator, retain_records: bool, base: ^Frozen_Syntax, indexed: ^database.Indexed = nil) -> (result: Frozen_Syntax, ok: bool) {
 	if len(data) > MAX_FROZEN_BYTES do return
@@ -586,20 +690,8 @@ decode_frozen :: proc(data: []u8, pin: string, allocator: Allocator, retain_reco
 	}
 
 	if bytes.reader_remaining(&reader) != 0 do return
-	reader   = tables[4]
-	splices := frozen_graph_table(source_edit.Splice, &reader, allocator, 17) or_return
-
-	for &change in splices {
-		change.id    = frozen_read_u64(&reader) or_return
-		change.donor = frozen_read_u64(&reader) or_return
-		kind        := bytes.read_u8(&reader) or_return
-		change.starts_batch = kind & 0x80 != 0
-		kind &= 0x7f
-		if kind > u8(source_edit.Splice_Kind.Expression) do return
-		change.kind = source_edit.Splice_Kind(kind)
-	}
-
-	if !source_edit.valid_journal(splices) do return
+	reader   = tables[FROZEN_OPERATIONS_SLOT]
+	splices := frozen_read_splices(&reader, allocator) or_return
 	retired_tokens := frozen_graph_table(u64, &reader, allocator, 8) or_return
 
 	for &id in retired_tokens do id = frozen_read_u64(&reader) or_return
