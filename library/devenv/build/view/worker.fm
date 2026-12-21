@@ -1,0 +1,186 @@
+#module view
+
+build_report :: #import "../report"
+#import "std:devenv/build/profile"
+#import "std:memory"
+#import "std:os"
+#import "std:sync"
+#import "std:text/fuzzy"
+
+// The worker takes ownership of the returned report. The callback can return nil.
+// The host keeps data valid until the worker stops.
+Compile_Callback :: #type proc(data: rawptr, progress: ^build_report.Progress) -> ^build_report.Report
+
+@(private) Request :: enum u32 { Wait, Compile, Inspect, Passes, Compare, Search, Embedded, Typing, Select, Close }
+
+@(private) Build_Worker :: struct {
+	root:    string,
+	zoom:    Atomic(u32),
+	compile: Compile_Callback,
+	data:    rawptr,
+	hosted:  bool,
+	generation, result_generation: u64,
+	retired_generation: Atomic(u64),
+	selection:      Selection_Request,
+	selected:       int,
+	query_storage:  [256]u8,
+	search_scratch: []u64,
+	search_filter:  profile.Search_Filter,
+	search_query:   fuzzy.Text,
+	progress:       build_report.Progress,
+	request, completed: sync.Futex,
+	result:  ^build_report.Report,
+	summary: profile.Procedure_Summary,
+	declaration_kinds: [4]int,
+	binary:        Binary_View,
+	report_memory: memory.Growing_Arena,
+	code_memory:   memory.Growing_Arena,
+	pass_memory:   memory.Growing_Arena,
+	passes:        build_report.Passes,
+	typing:        build_report.Typing,
+	embedded_memory:  memory.Growing_Arena,
+	embedded_request: build_report.Embedded_Request,
+	embedded:         build_report.Embedded_Report,
+	baseline:         int,
+	code:         build_report.Code,
+	procedure:    int,
+	items:        []profile.Search_Item,
+	matches:      []int,
+	query:        [256]u8,
+	query_length: int,
+	match_count:  int,
+}
+
+@(private) worker: Build_Worker
+
+@(private) initialize_worker_memory :: proc() {
+	allocator := os.heap_allocator()
+	worker.report_memory   = memory.growing_arena_make(allocator)
+	worker.code_memory     = memory.growing_arena_make(allocator)
+	worker.pass_memory     = memory.growing_arena_make(allocator)
+	worker.embedded_memory = memory.growing_arena_make(allocator)
+}
+
+// Call once before the UI opens the singleton dashboard and the worker serves requests.
+worker_initialize :: proc(compile: Compile_Callback, data: rawptr = nil) {
+	worker.compile = compile
+	worker.data    = data
+	worker.hosted  = true
+	initialize_worker_memory()
+}
+
+// Call after the host stops serving requests and stops drawing the dashboard.
+worker_destroy :: proc() {
+	build_report.destroy(worker.result)
+	destroy_sizes()
+	memory.growing_arena_destroy(&worker.embedded_memory)
+	memory.growing_arena_destroy(&worker.pass_memory)
+	memory.growing_arena_destroy(&worker.report_memory)
+	memory.growing_arena_destroy(&worker.code_memory)
+	memory.free_string(dashboard.copied, os.heap_allocator())
+	ui_destroy_fields()
+	dashboard = {}
+	embedded  = {}
+	worker    = {}
+}
+
+@(private) release_report :: proc(job: ^Build_Worker) {
+	build_report.destroy(job.result)
+	job.result = nil
+	memory.growing_arena_clear(&job.pass_memory)
+	memory.growing_arena_clear(&job.code_memory)
+	memory.growing_arena_clear(&job.report_memory)
+}
+
+// Call on the same worker as worker_execute, after the UI closes the dashboard.
+// If this returns true, the worker can mutate the graph before serving another request.
+// If a reopened dashboard already owns a newer report, returns false and keeps that report.
+worker_release_report :: proc() -> bool {
+	if worker.result == nil do return true
+	if worker.result_generation > worker.retired_generation.load(.Acquire) do return false
+	release_report(&worker)
+	return true
+}
+
+// Tests for work without waiting. After each frame, the host can use this to dispatch work.
+worker_requested :: proc() -> bool {
+	request := Request(worker.request.load(.Acquire))
+	return request != .Wait && request != .Close
+}
+
+// Executes at most one request on the host's worker. Call from one worker only.
+// Returns false if no request is pending.
+worker_execute :: proc() -> bool {
+	job     := &worker
+	request := Request(job.request.load(.Acquire))
+	if request == .Wait || request == .Close {
+		if job.hosted do _ = worker_release_report()
+		return false
+	}
+	if !job.hosted || job.generation > job.retired_generation.load(.Acquire) {
+		execute_request(job, request)
+	}
+	if job.hosted do _ = worker_release_report()
+	_, publish := job.request.compare_exchange(u32(request), u32(Request.Wait), .Acq_Rel, .Acquire)
+	if publish {
+		job.completed.store(1, .Release)
+		if !job.hosted do sync.futex_signal(&job.completed)
+	}
+	return true
+}
+
+@(private) execute_request :: proc(job: ^Build_Worker, request: Request) {
+	switch request {
+	case .Compile:
+		release_report(job)
+		job.result_generation = job.generation
+		if job.compile != nil {
+			job.result = job.compile(job.data, &job.progress)
+		} else if job.hosted {
+			job.result = nil
+		} else {
+			job.result = build_report.compile_workspace(job.root, &job.progress)
+		}
+		job.binary  = {}
+		job.summary = {}
+		job.declaration_kinds  = {}
+		job.items, job.matches = nil, nil
+		job.search_scratch     = nil
+		prepare_sizes(job.result)
+		if job.result != nil {
+			report     := job.result
+			job.summary = profile.procedure_summary(report.procedures)
+
+			for declaration in report.declarations do job.declaration_kinds[int(declaration.kind)] += 1
+
+			prepare_binary(&job.binary, &report.binary, &job.report_memory)
+			prepare_search(job, report)
+			prepare_layouts(report)
+		}
+	case .Inspect:
+		memory.growing_arena_clear(&job.code_memory)
+		job.code = build_report.inspect_code(job.result, job.procedure, memory.growing_arena_allocator(&job.code_memory))
+	case .Passes:
+		memory.growing_arena_clear(&job.pass_memory)
+		job.passes = build_report.inspect_passes(job.result, job.procedure, memory.growing_arena_allocator(&job.pass_memory))
+	case .Compare:
+		prepare_comparison(job.baseline)
+	case .Typing:
+		job.typing = build_report.typing_replay(job.result)
+	case .Search:
+		query       := string(job.query[:job.query_length])
+		query_arena := memory.arena_make(job.query_storage)
+		prepared, failure := fuzzy.prepare(query, memory.arena_allocator(&query_arena))
+		job.match_count    = 0
+		if failure == .None {
+			job.search_query = prepared
+			job.match_count  = len(profile.search(job.items, prepared, job.search_scratch, job.matches, job.search_filter))
+		}
+	case .Embedded:
+		memory.growing_arena_clear(&job.embedded_memory)
+		job.embedded = build_report.compile_embedded(&job.embedded_request, memory.growing_arena_allocator(&job.embedded_memory))
+	case .Select:
+		job.selected = build_report.declaration_procedure(job.result, job.selection.identity)
+	case .Wait, .Close:
+	}
+}

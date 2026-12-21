@@ -22,59 +22,17 @@
 // }
 // ```
 
-build_report :: #import "../report"
-#import "formula:commands"
-#import "std:devenv/build/profile"
 #import "std:format"
-#import "std:memory"
 #import "std:os"
 #import "std:sync"
 #import "std:temporal"
-#import "std:text/fuzzy"
 #import "std:text/strconv"
 #import "std:threads"
-#import "std:ui"
 #import "std:ui/window"
 
 @(private) HEADLESS :: #config(HEADLESS, false)
 @(private) WIDTH :: 1160
 @(private) HEIGHT :: 720
-@(private) Request :: enum u32 { Wait, Compile, Inspect, Passes, Compare, Search, Embedded, Typing, Close }
-
-@(private) Build_Worker :: struct {
-	root:    string,
-	options: ^commands.Build_Options,
-	streams: commands.Streams,
-	zoom:    Atomic(u32),
-	search_scratch: []u64,
-	search_filter:  profile.Search_Filter,
-	search_query:   fuzzy.Text,
-	progress:       build_report.Progress,
-	request, completed: sync.Futex,
-	result:  ^build_report.Report,
-	summary: profile.Procedure_Summary,
-	declaration_kinds: [4]int,
-	binary:        Binary_View,
-	report_memory: memory.Growing_Arena,
-	code_memory:   memory.Growing_Arena,
-	pass_memory:   memory.Growing_Arena,
-	passes:        build_report.Passes,
-	typing:        build_report.Typing,
-	embedded_memory:  memory.Growing_Arena,
-	embedded_request: build_report.Embedded_Request,
-	embedded:         build_report.Embedded_Report,
-	baseline:         int,
-	code:         build_report.Code,
-	procedure:    int,
-	items:        []profile.Search_Item,
-	matches:      []int,
-	query:        [256]u8,
-	query_length: int,
-	match_count:  int,
-}
-
-@(private) worker: Build_Worker
-
 @(private) ZOOM_FILE :: "build/formula-build.zoom"
 
 @(private) load_zoom :: proc() -> u32 {
@@ -99,86 +57,22 @@ build_report :: #import "../report"
 	// An early shortcut wins over a late read of the saved preference.
 	_, _ = job.zoom.compare_exchange(0, initial, .Acq_Rel, .Acquire)
 	defer if job.zoom.load(.Acquire) != initial do save_zoom(job.zoom.load(.Acquire))
-	query_storage: [256]u8
-	job.report_memory   = memory.growing_arena_make(os.heap_allocator())
-	job.code_memory     = memory.growing_arena_make(os.heap_allocator())
-	job.pass_memory     = memory.growing_arena_make(os.heap_allocator())
-	job.embedded_memory = memory.growing_arena_make(os.heap_allocator())
-	defer memory.growing_arena_destroy(&job.embedded_memory)
-	defer memory.growing_arena_destroy(&job.pass_memory)
-	defer memory.growing_arena_destroy(&job.report_memory)
-	defer memory.growing_arena_destroy(&job.code_memory)
-	defer if job.result != nil do build_report.destroy(job.result)
-	defer destroy_sizes()
 
 	for {
 		request := Request(job.request.load(.Acquire))
-		switch request {
-		case .Wait:
+		if request == .Close do return
+		if request == .Wait {
 			sync.futex_wait(&job.request, u32(Request.Wait))
-			continue
-		case .Compile:
-			memory.growing_arena_clear(&job.pass_memory)
-			memory.growing_arena_clear(&job.code_memory)
-			memory.growing_arena_clear(&job.report_memory)
-			if job.result != nil do build_report.destroy(job.result)
-			if job.options == nil {
-				job.result = build_report.compile_workspace(job.root, &job.progress)
-			} else {
-				job.result = build_report.compile(job.options^, job.streams, &job.progress)
-			}
-			job.binary  = {}
-			job.summary = {}
-			job.declaration_kinds  = {}
-			job.items, job.matches = nil, nil
-			job.search_scratch     = nil
-			prepare_sizes(job.result)
-			if job.result != nil {
-				report     := job.result
-				job.summary = profile.procedure_summary(report.procedures)
-
-				for declaration in report.declarations do job.declaration_kinds[int(declaration.kind)] += 1
-
-				prepare_binary(&job.binary, &report.binary, &job.report_memory)
-				prepare_search(job, report)
-				prepare_layouts(report)
-			}
-		case .Inspect:
-			memory.growing_arena_clear(&job.code_memory)
-			job.code = build_report.inspect_code(job.result, job.procedure, memory.growing_arena_allocator(&job.code_memory))
-		case .Passes:
-			memory.growing_arena_clear(&job.pass_memory)
-			job.passes = build_report.inspect_passes(job.result, job.procedure, memory.growing_arena_allocator(&job.pass_memory))
-		case .Compare:
-			prepare_comparison(job.baseline)
-		case .Typing:
-			job.typing = build_report.typing_replay(job.result)
-		case .Search:
-			query       := string(job.query[:job.query_length])
-			query_arena := memory.arena_make(query_storage)
-			prepared, failure := fuzzy.prepare(query, memory.arena_allocator(&query_arena))
-			job.match_count    = 0
-			if failure == .None {
-				job.search_query = prepared
-				job.match_count  = len(profile.search(job.items, prepared, job.search_scratch, job.matches, job.search_filter))
-			}
-		case .Embedded:
-			memory.growing_arena_clear(&job.embedded_memory)
-			job.embedded = build_report.compile_embedded(&job.embedded_request, memory.growing_arena_allocator(&job.embedded_memory))
-		case .Close:
-			return
+		} else {
+			_ = worker_execute()
 		}
-		_, publish := job.request.compare_exchange(u32(request), u32(Request.Wait), .Acq_Rel, .Acquire)
-		if !publish do return
-		job.completed.store(1, .Release)
-		sync.futex_signal(&job.completed)
 	}
 }
 
-// A rebuild supersedes a pending inspection. Keystrokes during a search only
-// replace the next query; the worker keeps its own copy until publication.
+// Only publish new work after the UI consumes the last completion.
+// Keep the request data stable until the worker has finished.
 @(private) schedule_work :: proc() {
-	if dashboard.work != .Wait do return
+	if dashboard.work != .Wait || (worker.hosted && !dashboard.open) do return
 	if dashboard.running {
 		worker.progress = {}
 		dashboard.work  = .Compile
@@ -188,6 +82,10 @@ build_report :: #import "../report"
 	} else if dashboard.comparing {
 		dashboard.work  = .Compare
 		worker.baseline = dashboard.baseline
+	} else if dashboard.report != nil && dashboard.selection_pending {
+		dashboard.selection_pending = false
+		dashboard.work   = .Select
+		worker.selection = dashboard.selection
 	} else if dashboard.report != nil && dashboard.typing_requested {
 		dashboard.typing_requested = false
 		dashboard.typing = nil
@@ -207,9 +105,10 @@ build_report :: #import "../report"
 	} else {
 		return
 	}
+	worker.generation = dashboard.generation
 	worker.completed.store(0, .Relaxed)
 	worker.request.store(u32(dashboard.work), .Release)
-	sync.futex_signal(&worker.request)
+	if !worker.hosted do sync.futex_signal(&worker.request)
 }
 
 @(private) request_comparison :: proc(baseline: int) {
@@ -218,10 +117,13 @@ build_report :: #import "../report"
 }
 
 @(private) request_build :: proc() {
+	embedded.pending = false
 	clear_history()
-	dashboard.comparing = false
-	dashboard.passes    = nil
-	dashboard.typing    = nil
+	dashboard.generation       += 1
+	dashboard.selection_pending = false
+	dashboard.comparing         = false
+	dashboard.passes = nil
+	dashboard.typing = nil
 	dashboard.typing_requested = false
 	dashboard.report       = nil
 	dashboard.code         = nil
@@ -244,12 +146,16 @@ build_report :: #import "../report"
 
 @(private) receive_build :: proc() {
 	if dashboard.work == .Wait || worker.completed.load(.Acquire) == 0 do return
-	switch dashboard.work {
+	work := dashboard.work
+	dashboard.work = .Wait
+	defer schedule_work()
+	if worker.generation != dashboard.generation do return
+	switch work {
 	case .Compile:
 		dashboard.running = false
 		dashboard.report  = worker.result
 		dashboard.failed  = dashboard.report == nil
-		if worker.options != nil && dashboard.report != nil && dashboard.report.exit_code != 0 && len(dashboard.report.diagnostics) > 0 do select_tab(DIAGNOSTICS_TAB)
+		if worker.compile != nil && dashboard.report != nil && dashboard.report.exit_code != 0 && len(dashboard.report.diagnostics) > 0 do select_tab(DIAGNOSTICS_TAB)
 	case .Inspect:
 		if !dashboard.running && dashboard.procedure == worker.procedure do dashboard.code = &worker.code
 	case .Passes:
@@ -267,10 +173,10 @@ build_report :: #import "../report"
 	case .Embedded:
 		embedded.report = &worker.embedded
 		if !worker.embedded.ok do embedded.tab = 2
+	case .Select:
+		if worker.selection.serial == dashboard.selection.serial && worker.selected >= 0 do open_procedure(worker.selected)
 	case .Wait, .Close:
 	}
-	dashboard.work = .Wait
-	schedule_work()
 }
 
 @(private) finish_work :: proc() {
@@ -287,31 +193,17 @@ build_report :: #import "../report"
 	}
 }
 
-// Starts the requested build immediately. Rebuilds reuse the same options and streams.
-// Keep their referenced data valid until the call returns.
-// If `options.gui_capture` names a file, writes a PNG without opening a window.
-// In interactive mode, waits for the window to close. Both paths return the reported build exit code.
-// Worker startup, window or capture failure returns 1. A missing report also returns 1.
-run :: proc(options: commands.Build_Options, streams: commands.Streams) -> int {
-	invocation    := options
-	worker.options = &invocation
-	worker.streams = streams
-	defer worker.options = nil
-	return open_view(options.root)
-}
-
 // Opens an idle workspace inspector. Press Ctrl+R to inspect the file or module at `root` without writing an executable.
 // Keep `root` valid until the call returns. Closing the window returns 0 regardless of the build result.
 // Worker or window startup failure returns 1.
 // With `HEADLESS=true`, the inspector simulates Ctrl+R and captures the views under `build/`.
 // This mode returns 0 only if capture succeeds and the compiler snapshot is valid.
-open_view :: proc(root: string) -> int {
-	worker.root = root
-	defer memory.free_string(dashboard.copied, os.heap_allocator())
-	defer ui.text_field_destroy(&dashboard.query)
-	defer ui.text_field_destroy(&address_view.query)
-	defer ui.text_field_destroy(&embedded.root)
-	defer ui.text_field_destroy(&embedded.entry)
+open_view :: proc(root: string, compile: Compile_Callback = nil, data: rawptr = nil, capture_path: string = "") -> int {
+	worker.root    = root
+	worker.compile = compile
+	worker.data    = data
+	initialize_worker_memory()
+	defer worker_destroy()
 	thread := threads.create_and_start_with_data(&worker, compile_loop, name = "formula-build")
 	if thread == nil {
 		format.eprintln("Formula Build: cannot start the build worker.")
@@ -322,11 +214,11 @@ open_view :: proc(root: string) -> int {
 		sync.futex_signal(&worker.request)
 		threads.destroy(thread)
 	}
-	if worker.options != nil {
+	if compile != nil {
 		request_build()
-		if worker.options.gui_capture != "" {
+		if capture_path != "" {
 			finish_work()
-			if !capture(worker.options.gui_capture) || dashboard.report == nil do return 1
+			if !capture(capture_path) || dashboard.report == nil do return 1
 			return dashboard.report.exit_code
 		}
 	}
@@ -342,7 +234,7 @@ open_view :: proc(root: string) -> int {
 			format.eprintln("Formula Build: cannot open the native window.")
 			return 1
 		}
-		if worker.options != nil {
+		if compile != nil {
 			if dashboard.report == nil do return 1
 			return dashboard.report.exit_code
 		}

@@ -1,0 +1,137 @@
+#module build_report_database
+
+#import "formula:checker"
+#import "formula:commands"
+#import "std:bytes"
+#import "std:devenv/build/report"
+source_edit :: #import "std:lang/source/edit"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:strings"
+#import "std:testing"
+
+SOURCE :: `#module app
+
+identity :: proc(value: $T) -> T { return value }
+
+read_input :: proc() -> int {
+	payload := #load("payload.txt")
+	return int(payload[0])
+}
+
+VALUE :: #run read_input()
+
+main :: proc() -> int {
+	assert(true)
+	return identity(int(VALUE)) + int(identity(u8(1)))
+}
+`
+
+@(test)
+profile_pinned_database_without_sources :: proc(test: ^testing.T) {
+	storage := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&storage)
+	allocator := memory.growing_arena_allocator(&storage)
+	folder, create_error := os.make_directory_temp(".", ".formula-report-database-*", allocator)
+	if !testing.expect_value(test, create_error, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+
+	source   := path.join(folder, "main.fm", allocator = allocator)
+	resource := path.join(folder, "payload.txt", allocator = allocator)
+	frozen   := path.join(folder, "app.fms", allocator = allocator)
+	if !testing.expect_value(test, os.write_entire_file(source, transmute([]u8) string(SOURCE)), os.Error.None) ||
+	!testing.expect_value(test, os.write_entire_file(resource, transmute([]u8) "e"), os.Error.None) do return
+	compiler, available := os.lookup_env("FORMULA_TEST_BIN")
+	if !testing.expect(test, available && path.is_absolute(compiler), "find the compiler for freezing the fixture") do return
+	output, freeze_error := os.process_run({
+			command = {compiler, "source", "freeze", source, "--portable", "--database", "-o", frozen},
+		}, allocator)
+	if !testing.expect_value(test, freeze_error, os.Error.None) ||
+	!testing.expect(test, output.exit_code == 0, string(output.stderr_bytes)) do return
+	pin := strings.trim_space(string(output.stdout_bytes))
+	if !testing.expect_value(test, len(pin), 64) do return
+	if !testing.expect_value(test, os.remove(source), os.Error.None) ||
+	!testing.expect_value(test, os.remove(resource), os.Error.None) do return
+
+	invalid := report.compile_database(frozen, "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")
+	defer report.destroy(invalid)
+	testing.expect(test, invalid != nil && !invalid.ok && invalid.exit_code != 0 && invalid.error != "", "reject a different generation pin")
+	#if checker.TYPING_PROFILE_ENABLED {
+		failed := report.typing_replay(invalid)
+		testing.expect_value(test, failed.error, "No pinned source graph to replay.")
+	}
+
+	progress: report.Progress
+	result := report.compile_database(frozen, pin, &progress)
+	defer report.destroy(result)
+	if !testing.expect(test, result != nil, "allocate the build report") do return
+	if !testing.expect(test, result.ok && result.exit_code == 0, result.error) do return
+	testing.expect(test, path.base_name(result.root) == "main.fm" && result.artifact == "", "use the captured root and keep the output in memory")
+	testing.expect(test, result.output.available && result.binary.error == "" && len(result.binary.bytes) > 0, result.binary.error)
+	testing.expect_value(test, progress.stage.load(.Acquire), u32(4))
+	testing.expect(test, result.timing.check_pass_count > 0 && len(result.runs.rows) > 0, "profile checking and compile-time execution")
+
+	graph_arena, reserved := os.arena_reserve(checker.WS_ARENA_SIZE)
+	if !testing.expect(test, reserved, "reserve the graph arena") do return
+	defer os.arena_release(graph_arena)
+	graph, verified := commands.read_source_database(frozen, pin, &graph_arena)
+	if !testing.expect(test, verified, "open a graph for the borrowed API") do return
+	if !testing.expect_value(test, os.remove(frozen), os.Error.None) do return
+
+	main_index := -1
+	generic_id: u64
+	generic_count := 0
+
+	for procedure, index in result.procedures {
+		if procedure.name == "main" do main_index = index
+		if !strings.has_prefix(procedure.name, "identity$") do continue
+		identity := report.procedure_declaration(result, index)
+		if generic_count == 0 do generic_id = identity
+		testing.expect(test, identity != 0 && identity == generic_id, "map each specialization to the same declaration")
+		generic_count += 1
+	}
+
+	testing.expect_value(test, generic_count, 2)
+	testing.expect(test, report.declaration_procedure(result, generic_id) >= 0, "find a specialization by declaration ID")
+	main_id := report.procedure_declaration(result, main_index)
+	if !testing.expect(test, main_id != 0 && report.declaration_procedure(result, main_id) == main_index, "round-trip the entry declaration ID") do return
+	_, spelling, _, _, found := checker.syntax_declaration_span(&graph, main_id)
+	testing.expect(test, found && strings.has_prefix(spelling, "main :: proc"), "use the persistent ID from the database")
+	code   := report.inspect_code(result, main_index, allocator)
+	passes := report.inspect_passes(result, main_index, allocator)
+	testing.expect(test, len(code.source.lines) > 0 && len(code.ir.lines) > 0, "inspect captured code without source files")
+	testing.expect(test, passes.message == "" && passes.snapshot_count > 0, passes.message)
+
+	borrowed := report.compile_frozen(&graph)
+	defer report.destroy(borrowed)
+	if !testing.expect(test, borrowed != nil && borrowed.ok, "compile the decoded graph after removing the database") do return
+	testing.expect(test, bytes.equal(result.binary.bytes, borrowed.binary.bytes), "generate the same in-memory executable through both APIs")
+	testing.expect_value(test, report.declaration_procedure(borrowed, main_id), main_index)
+	#if checker.TYPING_PROFILE_ENABLED {
+		first  := report.typing_replay(result)
+		second := report.typing_replay(borrowed)
+		testing.expect(test, first.error == "" && first.visits > 0, first.error)
+		testing.expect(test, second.error == "" && second.visits == first.visits, second.error)
+	}
+
+	statements, available := checker.syntax_statements(&graph, allocator)
+	if !testing.expect(test, available, "find the captured statements") do return
+	move := source_edit.Splice {kind = .Move}
+
+	for statement in statements {
+		if statement.text == "payload := #load(\"payload.txt\")" do move.id = statement.id
+		if statement.text == "assert(true)" do move.donor = statement.id
+	}
+
+	moved := graph
+	if !testing.expect(test, move.id != 0 && move.donor != 0, "find the donor and destination") ||
+	!testing.expect(test, checker.apply_syntax_splices(&moved, nil, {move}, &graph_arena), "move a statement before the entry declaration") do return
+	after := report.compile_frozen(&moved)
+	defer report.destroy(after)
+	if !testing.expect(test, after != nil && after.ok, "compile the moved graph") do return
+	position := report.declaration_procedure(after, main_id)
+	if !testing.expect(test, position >= 0 && report.procedure_declaration(after, position) == main_id, "keep the entry ID after moving source") do return
+	testing.expect(test, after.procedures[position].span.start > result.procedures[main_index].span.start,
+		"resolve the entry ID at its new byte offset")
+}
