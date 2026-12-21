@@ -445,6 +445,7 @@ Store the signed deltas as ZigZag ULEB128. Store an explicit identity and nonzer
 Check reconstructed values before applying the existing reference and graph checks.
 
 A present field must differ from its default. Check that when reading the field. Omitted fields already have their defaults.
+The decoder checks token bounds and categories while consuming the stream. Track identity density in that pass. Encoding still validates the caller’s arrays.
 For an authenticated and validated record with implicit identities, every link is already a checked array slot.
 Copy those slots directly into the compiler. Explicit identities still require a mapping. A caller supplying raw syntax must also pass the range checks.
 

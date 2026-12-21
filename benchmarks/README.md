@@ -330,6 +330,27 @@ The decoder checks each present field against its default while reading it.
 The compiler reuses validated dense references as array positions. Sparse references still need an index.
 At 16 threads, loading accounts for 21 ms of the remaining 25 ms difference.
 
+### Streaming verification and token decoding
+
+Compare with `e8e3f2a8` on both fixed inputs above, with the same CPU sets and `--cache never`.
+Check token spans, categories and identity density during decoding. Process consecutive full BLAKE3 blocks up to the chunk boundary.
+Verify the whole file, each compressed block and each canonical object as before.
+
+Run each of the six orders of text, old FMDB and new FMDB once. The table gives medians in milliseconds.
+The last column reports the first series of seven trials, which reversed the order on alternate runs.
+
+| Corpus | Threads | Load: text / old / new | Total: text / old / new | First series total: text / old / new |
+| --- | ---: | ---: | ---: | ---: |
+| Compiler | 1 | 83 / 227 / 209.5 | 804 / 895 / 879.5 | 805 / 900 / 942 |
+| Compiler | 16 | 19 / 40 / 37 | 231.5 / 256.5 / 253.5 | 233 / 257 / 255 |
+| Tables | 1 | 131 / 233 / 228.5 | 209 / 309.5 / 304.5 | 209 / 310 / 305 |
+| Tables | 16 | 91.5 / 59 / 58 | 164.5 / 132 / 131 | 165 / 133 / 132 |
+
+All 156 images matched their references. At one thread the compiler load fell in both series.
+Total time changed direction between series. In the first series, checking and generation together took about 48 ms longer with the candidate.
+Two additional pairs on CPU 6 with `perf stat -e cycles:u,instructions:u` gave 9.807 versus 9.467 billion user instructions per FMDB build.
+The hash loop alone saved about 17 million instructions. Its isolated wall time was inconclusive.
+
 ### Moving a procedure between compiler modules
 
 Freeze `src/driver` on Linux amd64 with `--release --portable --database`. Use a separate copy for each trial.
