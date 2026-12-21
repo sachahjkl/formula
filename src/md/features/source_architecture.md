@@ -24,6 +24,10 @@ The standard library owns file metadata and the module and import tables.
 The checker still maps compiler records and encodes configuration, resource references and edit operations.
 The file codec verifies local fields and ordered offsets before resolving other objects.
 Only the adapter knows compiler limits, node and token counts, and the length of the reconstructed spelling.
+The adapter still applies the program table capacities in `src/checker/program.fm`: 512 modules,
+32,768 files and 16,384 imports. The encoder and decoder in `src/checker/frozen.fm` each reserve
+1 GiB of scratch space. These implementation limits are independent of the stored integer widths.
+Keep the 31-bit local identity and 32-bit object length checks when removing the scratch limits.
 An empty unit address selects inline spelling. A nonempty source input stores its spelling in a separate unit.
 The procedure records keep seven explicit integers. Never serialize the native layout or use a checker type in the codec.
 

@@ -903,6 +903,9 @@ Resolve both endpoints against the parent. Publish only public IDs to clients, s
 Do not expose a second usable ID for a transferred object. Retire the source slots and preserve every descendant and token ID.
 Copy from the donor's original AST and token stream. A move deletes the donor in the same transaction.
 Reject a changed binding even when both declarations have the same spelling and type.
+Renaming a callee before and after a transfer must update the same occurrence in its current file.
+Undo, draft replay and branch merging must keep the original statement ID and the new owner.
+Check the result after reopening the database without either original source file.
 Use captured byte spans across line boundaries. Recompute line offsets from the updated bytes. Never tokenize the exported text.
 Use work storage sized by the AST, with iterative traversal for long expressions.
 

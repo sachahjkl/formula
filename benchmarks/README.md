@@ -193,6 +193,22 @@ Use the three paired trials above for latency. All 36 comparisons matched full v
 
 Coverage stays below one percent. The extra hits do not reduce median latency on this corpus.
 
+On the current compiler at `13bcd8a4`, run `taskset -c 6 ./build/formulatool bench-source`.
+The 12 distinct names took 274.07 ms with the previous index, 330.66 ms with a full check and
+308.33 ms with the worker projection at the median. This run uses different inputs from the paired trials.
+The field test measures software drawing only. The draft test edits the compiler in place.
+
+| Operation | Median (ms) | p95 (ms) |
+| --- | ---: | ---: |
+| Field input through drawing | 0.541 | 0.551 |
+| First draft save | 50.43 | 51.08 |
+| Second draft save | 39.70 | 39.95 |
+| Resume draft | 1,234.17 | 1,240.71 |
+| Publish | 47.27 | 47.46 |
+
+The database started at 15,877,361 bytes. The two saves added 700 and 565 bytes.
+Commit added 19,260 bytes. The in-memory graph, exported text and published graph produced identical executables.
+
 ## Unicode throughput
 
 The tool measures its own copy of the standard library. Build both variants with the same compiler:

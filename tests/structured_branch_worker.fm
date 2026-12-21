@@ -32,6 +32,122 @@ replace_integer :: proc(test: ^testing.T, job: ^source_view.Worker, previous: u6
 }
 
 @(test)
+rename_and_move_across_branches :: proc(test: ^testing.T) {
+	storage := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&storage)
+	allocator       := memory.growing_arena_allocator(&storage)
+	folder, failure := os.make_directory_temp("", "formula-rename-transfer-*")
+	if !testing.expect_value(test, failure, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	main_source :: `#module app
+total: int
+add :: proc() { total += 3 }
+double :: proc() { total *= 2 }
+main :: proc() -> int {
+	add()
+	double()
+	finish()
+	return total
+}
+`
+	other_source :: `#module app
+finish :: proc() {
+	total = total * 4 + 7
+}
+`
+	main_path  := path.join(folder, "main.fm")
+	other_path := path.join(folder, "other.fm")
+	if !testing.expect_value(test, os.write_entire_file(main_path, transmute([]u8) string(main_source)), os.Error.None) ||
+	!testing.expect_value(test, os.write_entire_file(other_path, transmute([]u8) string(other_source)), os.Error.None) do return
+	pin, frozen := named.invoke(test, folder, allocator, 0, "source", "freeze", ".", "--portable", "--database", "-o", named.INPUT)
+	if !frozen || !testing.expect_value(test, os.remove(main_path), os.Error.None) ||
+	!testing.expect_value(test, os.remove(other_path), os.Error.None) do return
+	input         := path.join(folder, named.INPUT)
+	initial, read := named.read_generation(test, input, pin, allocator)
+	if !read do return
+	address := blake3.digest_hex(initial.graph.head.address)
+	job     := source_view.Worker {.input, in_place = true, syntax_digest = pin}
+	job.session.history.allocator = allocator
+	defer source_view.release_working_copy(&job)
+	if !named.request(test, &job, { action = .Load }, allocator) ||
+	!named.request(test, &job, {action = .Create_Branch, branch = "transfer", revision = string(address[:])}, allocator) ||
+	!named.request(test, &job, {action = .Statements}, allocator) do return
+	name, donor, local, remote: source_view.Row
+
+	for row in job.view.rows {
+		if row.kind == .Name && row.initial == "add" do name = row
+		if row.kind != .Statement do continue
+		if row.text == "add()" do donor = row
+		if row.text == "double()" do local = row
+		if row.text == "total = total * 4 + 7" do remote = row
+	}
+
+	if !testing.expect(test, name.occurrence != 0 && donor.occurrence != 0 && local.occurrence != 0 && remote.occurrence != 0, "Find the declaration and both destinations") do return
+	rename := source_view.Request {action = .Rename, declaration = name.declaration, occurrence = name.occurrence, text = "increment"}
+	if !named.request(test, &job, rename, allocator) do return
+
+	for destination in source_view.Row.[local, remote] {
+		if !named.request(test, &job, { action = .Move_After, declaration = destination.declaration, occurrence = destination.occurrence, donor = donor.occurrence }, allocator) do return
+		selected := job.view.rows[job.view.selected]
+		if !testing.expect(test, selected.occurrence == donor.occurrence && selected.declaration == destination.declaration && selected.text == "increment()", "Follow the transferred call") do return
+	}
+
+	for action, index in source_view.Action.[.Undo, .Redo] {
+		if !named.request(test, &job, { .action }, allocator) do return
+		owner := local.declaration if index == 0 else remote.declaration
+		found := false
+
+		for row in job.view.rows {
+			if row.kind == .Statement && row.occurrence == donor.occurrence do found = row.declaration == owner && row.text == "increment()"
+		}
+
+		if !testing.expect(test, found, "Restore the call in the expected procedure") do return
+	}
+
+	rename.text = "double"
+	if !named.refuse(test, &job, rename, allocator) do return
+	rename.text = "increase"
+	if !named.request(test, &job, rename, allocator) ||
+	!named.request(test, &job, {action = .Save_Draft, description = "Move the increment"}, allocator) do return
+	saved   := job.digest
+	resumed := source_view.Worker {.input, in_place = true, syntax_digest = string(saved[:]), resume_draft = true}
+	resumed.session.history.allocator = allocator
+	defer source_view.release_working_copy(&resumed)
+	if !named.request(test, &resumed, { action = .Load }, allocator) ||
+	!named.request(test, &resumed, {action = .Commit, description = "Move the increment"}, allocator) do return
+	rename.text = "increase_total"
+	if !named.request(test, &resumed, rename, allocator) ||
+	!named.request(test, &resumed, {action = .Amend}, allocator) do return
+	topic, checked := named.read_generation(test, input, string(resumed.digest[:]), allocator)
+	if !checked || !named.request(test, &resumed, { action = .Switch_Branch, branch = "main" }, allocator) ||
+	!replace_integer(test, &resumed, 3, "5", allocator) ||
+	!named.request(test, &resumed, {action = .Commit, description = "Increase by five"}, allocator) ||
+	!named.request(test, &resumed, {action = .Merge_Branch, branch = "transfer", description = "Apply both changes"}, allocator) do return
+	merged, verified := named.read_generation(test, input, string(resumed.digest[:]), allocator)
+	if !verified || !testing.expect(test, merged.graph.head.revision.second_parent == topic.graph.head.address) do return
+	reopened := source_view.Worker {.input, in_place = true, syntax_digest = string(merged.pin[:])}
+	reopened.session.history.allocator = allocator
+	defer source_view.release_working_copy(&reopened)
+	if !named.request(test, &reopened, { action = .Load }, allocator) ||
+	!named.request(test, &reopened, {action = .Statements}, allocator) do return
+	found := false
+
+	for row in reopened.view.rows {
+		if row.kind == .Statement && row.occurrence == donor.occurrence do found = row.text == "increase_total()" && row.declaration == remote.declaration
+	}
+
+	testing.expect(test, found && named.count_statement(reopened.view, "increase_total()") == 1, "Preserve the moved statement and its new owner")
+	_, built := named.invoke(test, folder, allocator, 0, "build", named.INPUT, "--syntax-digest", string(merged.pin[:]), "-o", "merged.exe")
+	if !built do return
+	_, ran := named.run_command(test, folder, allocator, {path.join(folder, "merged.exe")}, 12)
+	if !ran do return
+	_, exported := named.invoke(test, folder, allocator, 0, "source", "export", named.INPUT, "--syntax-digest", string(merged.pin[:]), "-o", "exported")
+	if !exported do return
+	_, rebuilt := named.invoke(test, folder, allocator, 0, "build", "exported", "-o", "text.exe")
+	if rebuilt do _, _ = named.run_command(test, folder, allocator, { path.join(folder, "text.exe") }, 12)
+}
+
+@(test)
 publish_and_reopen_branches_in_the_worker :: proc(test: ^testing.T) {
 	storage := memory.growing_arena_make(os.page_allocator())
 	defer memory.growing_arena_destroy(&storage)
