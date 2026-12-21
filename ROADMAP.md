@@ -26,7 +26,7 @@ Each step adds one capability to a compiler that works, and has the measures tha
 
 ## Later
 
-- **Reduce replay overhead.** Measure the cost of scanning rejected bodies separately from validating and restoring accepted bodies. Compare with [integer replay after early returns](src/md/data/source_store.md#integer-expressions-after-early-returns).
+- **Avoid repeated syntax scans.** Identify unsupported syntax that remains ineligible across edits to other files. Preserve eligibility when a callee changes. Compare time and memory with the [cost of rejected blocks](src/md/data/source_store.md#cost-of-rejected-blocks).
 
 - **0.28: publish the reference and test onboarding.** Check all examples and search results against the shipped compiler. Have a new user create, build, debug and distribute an application with pinned dependencies from a clean checkout.
 - **0.29: qualify the ecosystem.** Record the exact compiler, dependencies, platforms and results for Formula, Modus, Trame and all Froment applications. Include Wren memory checks, Plume editing, Classeur asynchronous file operations and Ivoire audio.

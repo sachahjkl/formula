@@ -676,6 +676,9 @@ Never reuse the computed value. The current program still evaluates the expressi
 Require primitive integers throughout. Exclude shifts, short-circuit operators, casts, calls and implicit user-type conversions.
 Beyond eight nested binary operators, leave the statement to the ordinary expression walker.
 Never use an old flow journal. Check the suffix with the bindings and flow state built in the child.
+Reject unsupported argument shapes before looking up a direct callee. The counting pass has no binding effects.
+Do not remember a rejected body as permanently ineligible. A declaration in a sibling file can change its eligibility.
+An empty range excludes ordinary keys only. Tagged return keys still need the search across files.
 For expressions such as `count < LIMIT` and `count - LIMIT`, classify the identifiers from the checked bindings, never from their spelling.
 Require an integer parameter and an evaluated integer constant of the current module. Either operand can name the constant.
 Resolve the name again from the caller file. Compare the public declaration identity, declared type, parameter type
@@ -1046,7 +1049,7 @@ If validation fails, the ordinary walk starts without any restored writes.
 In the updated fixture, choose reads the initial result in one arm. The nested negative case writes result and returns it.
 The other case overwrites `result = 0` before reading it. A0002 must point to this write and identify the replacement.
 Both outer arms declare item. In resume, one arm returns its local item. The other assigns third.
-Only that assignment reaches the ordinary suffix `item := int(third) + 1`. Its item must be a new local.
+Only that assignment reaches the ordinary suffix `item := padded(third, 1)`. Its item must be a new local.
 The test captures without warnings, enables warnings, changes the resource, then defines AMOUNT.
 Each step checks diagnostic text, scope targets, bindings and ELF bytes against a fresh program.
 BAD_WRITE changes the other arm's callee to return a boolean. With either warning setting, the failed check restores zero writes.
@@ -1135,7 +1138,7 @@ The stopping point can move to another statement. These counts do not measure co
 The padded fixture reproduces `mask := alignment - 1` followed by `return (value + mask) &~ mask`.
 The stored_size fixture divides a rounded size by 65535 and multiplies the block count by five.
 The margin fixture subtracts LIMIT from seed. A change to LIMIT invalidates both margin and bounded.
-The casts in resume and short_prefix keep the ordinary suffix reachable. Only resume meets the prefix minimum.
+At this revision, casts in resume and short_prefix kept the ordinary suffix reachable. Only resume met the prefix minimum.
 
 Repeat the preceding compiler and six-pack fixture campaigns with caad3065 and the integer checker.
 Keep the four-statement minimum. Alternate the checker versions and the order of clean and incremental checks for eight rounds.
@@ -1153,6 +1156,49 @@ The compiler had 90,200 references and the same three ELF sizes as before. Each 
 
 Each compiler child now restores five locals and one module constant read. The fixture restores four constant reads on edits one and five.
 The three intervening edits restore none. Both workloads show more reuse and higher median overhead.
+
+### Cost of rejected blocks
+
+Compare 752f9882 with the same compiler and fixture sequences as above. In the new fixture, resume calls padded(third, 1).
+The first argument qualifies as a read. The literal second argument rejects the call.
+Reset the operation count to the start of the statement. The ordinary suffix must handle the whole call.
+The test checks the prefix count, warnings, local scopes, bindings and executable against an independent check.
+
+Use temporary monotonic clock probes in semantic_call_block. Sum each interval per incremental child.
+Time semantic_find, the counting walk through a zero or short prefix, resolve_operations on a saved trace,
+and body_push_scope through apply_operations separately. Exclude the ordinary suffix and new trace capture.
+Measure an adjacent clock interval after each lookup to estimate probe cost. The table gives raw medians in microseconds
+over three sequences on core 6 (nine compiler children and fifteen fixture children per version).
+
+| Interval | Compiler before | Compiler after | Fixture before | Fixture after |
+|---|---:|---:|---:|---:|
+| Adjacent clock readings | 429.844 | 428.987 | 3.953 | 3.931 |
+| Lookup | 556.115 | 525.041 | 5.706 | 5.660 |
+| Rejected syntax walk | 794.157 | 776.293 | 5.234 | 5.028 |
+| Validate saved operations | 14.404 | 14.957 | 8.232 | 8.381 |
+| Apply saved operations | 7.280 | 6.919 | 8.388 | 8.279 |
+
+The compiler medians were 3,916 lookups, 3,875 rejected walks, 18 validations and 18 applications.
+The fixture medians were 37, 23, 14 and 12. Clock cost depends on the interval count. Do not sum these medians.
+The compiler spends most of these measured costs on rejected syntax. The fixture spends more on validation and application.
+Read nodes by reference during the walk. Check argument shapes before callee lookup and skip searches in empty ordinary ranges.
+
+Remove all probes. Repeat eight alternating rounds with both release comparators and three separate instructions:u runs.
+All 48 compiler and 80 fixture comparisons matched. Each fixture child now has 668 references and 14,128 ELF bytes.
+Both versions retained the same coverage: 40/39/40 whole compiler bodies and 18/17/17/17/18 whole fixture bodies.
+
+| Median or count | Compiler before | Compiler after | Fixture before | Fixture after |
+|---|---:|---:|---:|---:|
+| Clean check | 161.105 ms | 161.869 ms | 1.583 ms | 1.593 ms |
+| Incremental check | 162.295 ms | 162.614 ms | 1.610 ms | 1.615 ms |
+| Paired check overhead | 1.036 ms | 0.951 ms | 0.014 ms | 0.021 ms |
+| Paired check and index overhead | 0.924 ms | 0.717 ms | -0.023 ms | 0.017 ms |
+| Slower than clean | 24/24 | 24/24 | 20/40 | 21/40 |
+| Extra child bytes through indexing | 39,560 | 39,560 | 11,966 | 11,966 |
+| User instructions per sequence | 75,248,555,260 | 75,246,847,254 | 1,410,576,435 | 1,410,561,778 |
+
+Instruction counts cover the complete sequence, including clean checks and emission. They cannot isolate the cost of a single walk.
+The paired overhead fell on the compiler and rose on the fixture. Neither workload shows a lower total incremental check time.
 
 ### Replay measurements on the compiler
 
