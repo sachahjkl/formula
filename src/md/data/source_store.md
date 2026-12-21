@@ -2008,6 +2008,75 @@ Counts follow the root order above. An empty result list denotes no result.
 
 </details>
 
+### Indexed loop replay experiment
+
+At bd44e81e the 381 candidate visits came from 202 bodies across the five packs.
+Measure each file and procedure symbol once per pack on the initial tracked check.
+Start at the outer block. Use the block node count bounded by the actual file size for generated specializations.
+Follow parser.node_child_mask and next from the root, visiting each node once. All child edges resolved.
+All 381 candidate nodes were reachable. A span filter misses identifiers with no span.
+A linear scan alone includes 3,283 extra Stmt_Expr refusals from parser scratch nodes.
+
+Run trace_expression independently on each expression, even after the first rejection.
+Probe each non-block statement with an empty Semantic_Trace, depth zero and in_loop true to allow jumps.
+Count only the syntax pass. A successful probe still needs the ordinary checks on types, bindings, nesting and dependencies.
+Overlapping refusals count separately. For example, an indexed operand can also reject its comparison and its enclosing loop.
+See the [complete refusal counts by procedure](loop_refusals.md) for all 65 combinations of node kind and operator.
+
+| Root | Bodies | Reachable nodes | Failed probes |
+|---|---:|---:|---:|
+| src/driver | 121 | 60924 | 27062 |
+| tools/formulatool/src | 66 | 23370 | 9312 |
+| tools/module_run/main.fm | 6 | 2302 | 939 |
+| examples/term_demo | 1 | 169 | 48 |
+| examples/inspector | 8 | 2111 | 726 |
+| Total | 202 | 88876 | 38087 |
+
+The smallest set belonged to wasm_cfg_intersect in src/backend/wasm/structure.fm.
+Its 13 failures comprise six indexed reads, two comparisons, two assignments and three loops.
+The two inner loops advance different block numbers through the same parent slice.
+The order slice selects which block to advance. Neither slice receives a write.
+
+Test two plain []u32 parameters, two u32 parameters and a u32 result. Exclude typed indices and structure-of-arrays slices.
+Allow one directly nested loop. Record only reads whose base and index are identifiers. Retain local slots and resolve them in the current body.
+Keep assignment targets local. Require the complete body and reject external dependencies.
+The first variant resolved every operation. The second compared the signature once and restored slice types from current locals.
+The third stored both slots on each Index and restored both reads, including warning analysis, in one operation.
+This removed twelve Read operations. Never retain a numeric user type from the earlier program.
+
+A separate probe at the full-body counter printed **complete 42 Stmt_Return** and then **complete 30 Stmt_Return** for the compact version.
+The compiler pack went from 30 to 31 complete bodies, one to four loops, seven to nine locals and two to four writes.
+All 90,742 references and 11,710,824 ELF bytes matched the full check. The other four projects gained no loops.
+
+Time the body dispatch in pass4.fm between flow_begin and the polymorphic-call check with intrinsics.read_cycle_counter.
+Run without the printing probe. Alternate full and incremental order on core 6. Interleave the first two binaries in AB, BA, BA, AB order.
+The last column counts wins over the full check in the same process. Report medians in counter units.
+
+| Variant | Initial capture | Full | Replay | Paired replay minus full | Wins |
+|---|---:|---:|---:|---:|---:|
+| Resolve each operation | 23729 | 8618.5 | 14391 | +5692 | 1/16 |
+| Compare signature once | 23579 | 8637.5 | 8712.5 | +145.5 | 7/16 |
+| Combine indexed reads | 18882 | 8489 | 8403 | -35.5 | 13/24 |
+
+For whole checks remove both probes. Use six pairs per project, with the same pack for parent and child.
+Alternate control and compact binaries as above. Report median check_ns in milliseconds before index construction.
+Compare compact replay to its own full check for each win.
+
+| Root | Control replay | Full | Compact replay | Wins |
+|---|---:|---:|---:|---:|
+| src/driver | 166.548 | 165.302 | 166.339 | 2/6 |
+| tools/formulatool/src | 59.847 | 59.486 | 60.101 | 1/6 |
+| tools/module_run/main.fm | 14.931 | 14.925 | 15.029 | 0/6 |
+| examples/term_demo | 12.685 | 12.570 | 12.692 | 1/6 |
+| examples/inspector | 530.891 | 521.295 | 522.370 | 1/6 |
+
+All 56 isolated and 60 whole-check comparisons matched diagnostics, bindings, scopes and executable bytes.
+The compact variant won 5 of 30 whole checks. The isolated difference does not establish a reliable gain.
+Remove the prototype. Keep the meet regression in tests/structured_semantics.fm.
+Check both traversal directions and equal inputs. Substituting the parent slice for the order slice changed ELF bytes in debug and release.
+The fixture matched 716 references and 19,312 debug or 23,408 release ELF bytes. Both executables returned 54.
+With the ordinary checker, the unchanged four-parameter body adds one cached signature refusal. Editing its file clears that refusal.
+
 ### Repeated loop signature checks
 
 The loop signature gate runs before scanning the body. Reaching it used to require another walk from the first statement
