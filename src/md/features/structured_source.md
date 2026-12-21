@@ -291,6 +291,20 @@ Local undo and redo reuse matching projections. Resolve selection by ID again. A
 Commit can reuse the displayed rows because they own their spelling. Clear graph pointers before releasing the checked states.
 The number of display buffers is independent of the number of undo positions.
 Apply checks the candidate without encoding a snapshot. Failure keeps the previous projection and working state.
+Treat a rename as a change to both spellings. A new spelling can capture a local in a caller.
+Prove that a reused declaration keeps its bindings before trusting its prior result. Otherwise run the complete check.
+Changes to line wrapping can shift rows beyond the edited declaration. Reuse must preserve the order of symbols,
+the rows of references and the positions of names, including callers in other files.
+Compare consecutive renames against a fresh check and projection, including a rejected edit between two successful edits.
+An exact inverse of the last scalar edit can use its checked parent while the index remains resident.
+Require identical ordered scalars apart from the edited value, the original entry point and identical resolved references.
+Record a new gesture even when the graph matches. Index ownership follows the original state in the retained prefix.
+Reuse the inactive projection only when it belongs to that parent and contains no closed delimiter folds.
+Keep the ordinary validation path for new names. Measure those separately from exact inverses.
+For a direct rename, retain the changed token offsets in the child graph's coordinate system.
+An unchanged procedure in a changed file can reuse an answer only after checking its current types and dependencies.
+Require the exact parent and child file tables. Invalidate this evidence after any other syntax rewrite.
+Keep this evidence in memory. An imported graph must establish its own answers.
 Undo and Redo move within the draft before navigating published history. A new edit drops the draft redo path.
 Commit publishes one revision against the base. Amend replaces the current leaf using the same parent and visible change number.
 Each checked state carries only the splices of its own gesture. Collect the active prefix when recording a change.

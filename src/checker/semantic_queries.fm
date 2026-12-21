@@ -7,7 +7,8 @@
 #import "std:sort"
 
 Semantic_Query_Stats :: struct {
-	skipped_loop_scans: int,
+	skipped_loop_scans:   int,
+	reused_rename_bodies: int,
 	loops:         int,
 	skipped_scans: int,
 	constants:     int,
@@ -36,9 +37,10 @@ Semantic_Answer :: struct {
 Semantic_File :: struct {
 	first, end: u32,
 	first_rejection, last_rejection, previous_rejection: u16,
-	unchanged: bool,
-	key:       blake3.Digest,
-	nodes:     u32,
+	unchanged:       bool,
+	renamed_offsets: []u32,
+	key:   blake3.Digest,
+	nodes: u32,
 }
 
 @(private)
@@ -82,11 +84,14 @@ track_semantic_queries :: proc(program: ^Program, graph: ^Frozen_Syntax, previou
 	queries.answers.allocator    = memory.arena_allocator(arena)
 	queries.rejections.allocator = memory.arena_allocator(arena)
 	queries.files = memory.arena_allocate_slice(arena, Semantic_File, len(graph.file_records)) or_return
+	rename       := previous != nil && previous.queries != nil && syntax_rename_child(graph, &previous.scope.graph)
 
 	for entries, slot in graph.file_records {
-		if len(entries) == 0 do continue
+		if len(entries) == 0 && !rename do continue
 		file := &graph.snapshot.graph.files[slot]
-		if file.source_input do queries.files[slot] = { key = entries[len(entries) - 1].key, nodes = file.ast.node_count }
+		if !file.source_input do continue
+		queries.files[slot].nodes = file.ast.node_count
+		if len(entries) != 0 do queries.files[slot].key = entries[len(entries) - 1].key
 	}
 
 	program.semantic_queries = queries
@@ -98,9 +103,14 @@ track_semantic_queries :: proc(program: ^Program, graph: ^Frozen_Syntax, previou
 
 			for &file, index in queries.files {
 				if index >= len(previous.queries.files) do break
-				prior         := &previous.queries.files[index]
-				file.unchanged = file.nodes != 0 && file.nodes == prior.nodes && file.key == prior.key
-				if file.unchanged do file.previous_rejection = prior.first_rejection
+				prior := &previous.queries.files[index]
+				if file.nodes == 0 || file.nodes != prior.nodes do continue
+				file.unchanged = file.key != (blake3.Digest {}) && file.key == prior.key
+				if rename {
+					file.renamed_offsets = graph.rename_delta.offsets[index]
+					file.unchanged       = len(file.renamed_offsets) == 0
+				}
+				if file.unchanged || rename do file.previous_rejection = prior.first_rejection
 			}
 
 			_ = collections.array_reserve(&queries.answers, previous.queries.answers.count)
@@ -174,6 +184,8 @@ finish_semantic_queries :: proc(program: ^Program) -> ^Semantic_Queries {
 			if file.end == 0 do file.first = u32(index)
 			file.end = u32(index + 1)
 		}
+
+		for &file in queries.files do file.renamed_offsets = nil
 	}
 	return queries
 }
@@ -195,9 +207,9 @@ semantic_find :: proc(p: ^Program, file: File_Id, key: u64) -> (entry: ^Semantic
 }
 
 @(private = "file")
-semantic_previous :: proc(p: ^Program, file: File_Id, key: u64, expected: Type_Id, observation: Semantic_Observation, result_kind := u32(0)) -> (entry: ^Semantic_Entry, ok: bool) {
+semantic_previous :: proc(p: ^Program, file: File_Id, key: u64, expected: Type_Id, observation: Semantic_Observation, result_kind := u32(0), rename_preserved := false) -> (entry: ^Semantic_Entry, ok: bool) {
 	saved := semantic_find(p, file, key) or_return
-	if !p.semantic_queries.files[file].unchanged || Type_Id(saved.expected) != expected || saved.result_kind != result_kind {
+	if (!p.semantic_queries.files[file].unchanged && !rename_preserved) || Type_Id(saved.expected) != expected || saved.result_kind != result_kind {
 		p.semantic_queries.stats.invalidated += 1
 		return
 	}
@@ -209,6 +221,7 @@ semantic_previous :: proc(p: ^Program, file: File_Id, key: u64, expected: Type_I
 		}
 	}
 	p.semantic_queries.stats.reused += 1
+	if rename_preserved do p.semantic_queries.stats.reused_rename_bodies += 1
 	return saved, true
 }
 
@@ -311,7 +324,7 @@ semantic_field_comparison :: proc(body: ^Body_Checker, block, node: u32) -> bool
 	type  := p.fields[field].type_id
 	if type >= TYPE_FIRST_USER || p.types[type].kind != .Int do return false
 	key := u64(file) << 32 | u64(node)
-	if saved, hit := semantic_previous(p, file, key, TYPE_BOOL, {}, u32(type)); hit {
+	if saved, hit := semantic_previous(p, file, key, TYPE_BOOL, {}, u32(type), semantic_rename_preserves_procedure(body, block)); hit {
 		for operand, index in operands {
 			receiver := nodes[operand].a
 			source.node_symbols[receiver] = LOCAL_SYMBOL_BASE + base + u32(index)
@@ -381,7 +394,7 @@ semantic_return_body :: proc(body: ^Body_Checker, block, node: u32, expected: Ty
 		return false
 	}
 	key := u64(file) << 32 | u64(node)
-	if saved, hit := semantic_previous(p, file, key, expected, observed); hit {
+	if saved, hit := semantic_previous(p, file, key, expected, observed, rename_preserved = semantic_rename_preserves_procedure(body, block)); hit {
 		p.semantic_queries.stats.returns += 1
 		p.semantic_queries.stats.bodies  += 1
 		source.node_types[node] = Type_Id(saved.result)
@@ -419,7 +432,7 @@ semantic_body :: proc(body: ^Body_Checker, block: u32) -> bool {
 	input   := &queries.files[file]
 	if input.previous_rejection != 0 {
 		prior := p.previous_queries.rejections.data[input.previous_rejection - 1]
-		// An unchanged file keeps the same block numbering and key encoding.
+		// A rename keeps the same block numbering. A negative answer only selects the ordinary check.
 		if u32(prior.block) == block {
 			if !semantic_query_allowed(p, file, block) do return false
 			input.previous_rejection = prior.next
@@ -489,7 +502,7 @@ semantic_body :: proc(body: ^Body_Checker, block: u32) -> bool {
 	}
 	// The binding and generated types come from this program. The old answer proves only the return rule.
 	result_kind := u32(p.types[expected].kind)
-	if saved, hit := semantic_previous(p, file, key, primitive, {}, result_kind); hit {
+	if saved, hit := semantic_previous(p, file, key, primitive, {}, result_kind, semantic_rename_preserves_procedure(body, block)); hit {
 		source.node_types[node]   = expected
 		source.node_symbols[node] = binding
 		if context_read {

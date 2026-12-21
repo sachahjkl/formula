@@ -36,6 +36,10 @@ The offscreen tests run 41 trials after two warmups per measurement. They use th
 The timed frames do not call the project worker. No timing threshold determines the result.
 
 The working set trial records 12 edits, 12 Undo operations and 12 Redo operations for names and integers.
+The summaries include the first edit. For 12 samples, the median averages the sixth and seventh sorted values.
+The nearest-rank p95 is the maximum. These operations share a working copy, unlike the independent publication trials.
+Alternating two names or integers measures exact inverses after the first edit. A separate trial uses 12 distinct names.
+It restores the original spelling only at the last step. Use this trial to measure renames without immediate reversal.
 It then undoes six edits and makes a different edit. Compare the total for those seven operations as well as the final edit alone.
 An evicted index can delay the final edit. The graph, index and projection columns measure allocations separately.
 
@@ -62,6 +66,24 @@ Drawing excludes layout. Median layout took 5 µs for 256 revisions and 122 µs 
 In the separate working set trial, six Undo operations took 839 ms after 12 renames.
 The next divergent rename took 791 ms, including reconstruction of the evicted semantic index.
 These last two values describe one sequence, not medians.
+
+### Rename latency
+
+Compare against `ca474ea0` on the same 596-file database, with a release worker on CPU 6.
+The database pin is `1082ca889141f3bc0175de010c5597b6d03a30370988e528abd94774818f1e38`.
+Run each sequence three times per worker. Alternate which worker starts. Each sequence starts with a fresh load.
+The table gives elapsed milliseconds for 36 edits per worker, excluding load, draft saves and publication.
+
+| Sequence | Previous median | New median | New p95 |
+| --- | ---: | ---: | ---: |
+| Alternate two names | 476.1 | 0.59 | 352.0 |
+| Use 12 distinct names | 476.7 | 339.9 | 360.0 |
+
+The first rename took 352–353 ms in the alternating sequence. The next 11 edits restored a checked parent.
+For distinct names, the worker still checks the program and copies rows into a separate display buffer.
+On the alternating run including navigation, peak display allocations rose from 319,829,024 to 327,169,056 bytes.
+In a separate comparison after each edit, a fresh check matched 69,839 scalars, 13,308 declarations and 92,574 references.
+The exported inputs and the projection of 340,841 rows matched the previous worker at every step.
 
 ## Unicode throughput
 
