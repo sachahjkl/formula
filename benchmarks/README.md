@@ -209,6 +209,30 @@ The field test measures software drawing only. The draft test edits the compiler
 The database started at 15,877,361 bytes. The two saves added 700 and 565 bytes.
 Commit added 19,260 bytes. The in-memory graph, exported text and published graph produced identical executables.
 
+### Frozen graph scratch memory
+
+Compare release compilers before (`dcd8394c`) and after the scratch allocation change on Linux amd64.
+Use the same input tree and `--threads 1`. Run three pairs, reversing the order in the middle pair.
+The table gives median elapsed time and peak resident memory from GNU time (`-f "%e %M"`).
+
+| Operation | Before (s) | After (s) | Before (KiB) | After (KiB) |
+| --- | ---: | ---: | ---: | ---: |
+| Freeze a 257 MiB zero-filled resource | 3.09 | 2.97 | 1,324,036 | 800,740 |
+| Freeze the 610 compiler files | 1.44 | 1.45 | 590,108 | 591,960 |
+| Build the compiler from the database | 1.78 | 1.82 | 332,208 | 333,664 |
+
+Use `source freeze main.fm --portable --database` for the resource. Use `src/driver --release` for the compiler.
+Build each database with its printed `--syntax-digest`. Add `--release` for the compiler.
+Both writers produced identical databases. All six compiler executables matched byte for byte.
+During export of the 257 MiB fixture, Linux `VmPeak` fell from 5,515,912 to 4,467,532 KiB.
+This measures virtual address space. The sampled resident peak rose from 268,192 to 270,620 KiB.
+
+Run `./build/formula --threads 1 test tests/stress/structured_resource.fm --cache never` separately.
+It writes a marker beyond 1 GiB and removes the original resource before export.
+The previous writer failed during capture. A separate 1,025 MiB zero-filled resource produced a
+1,074,810,229-byte database with a peak RSS of 3,159,960 KiB. The exported bytes matched the original.
+Building an executable with that resource still hit the code generator's memory limit (`E7006`) from both inputs.
+
 ## Unicode throughput
 
 The tool measures its own copy of the standard library. Build both variants with the same compiler:

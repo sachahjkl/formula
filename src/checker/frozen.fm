@@ -174,8 +174,8 @@ PROGRAM_TABLES :: [FROZEN_TABLE_COUNT]codec.Metadata {.Configuration, .Modules, 
 
 // Keep the root small when only one file changes.
 @(private = "file")
-finish_record :: proc(builder: ^Frozen_Writer, kind: codec.Metadata, writer, root: ^bytes.Byte_Writer, work: Allocator) -> bool {
-	key := append_metadata(builder, kind, writer.data[:writer.position], work) or_return
+finish_record :: proc(builder: ^Frozen_Writer, kind: codec.Metadata, writer, root: ^bytes.Byte_Writer) -> bool {
+	key := append_metadata(builder, kind, writer.data[:writer.position]) or_return
 	writer.position = 0
 	return bytes.write_bytes(root, key)
 }
@@ -193,6 +193,16 @@ encode_working_copy :: proc(frozen: ^Frozen_Syntax, amend: bool, arena: ^memory.
 	return encode_frozen_syntax(&candidate, arena, true)
 }
 
+@(private = "file")
+reset_file_scratch :: proc(scratch: ^memory.Growing_Arena) {
+	// Reuse a single chunk across files instead of mapping overflow pages for every file.
+	capacity := scratch.total_allocated
+	memory.clear(scratch)
+	if scratch.total_allocated == capacity do return
+	memory.destroy(scratch)
+	scratch^ = memory.growing_arena_make(os.page_allocator(), capacity)
+}
+
 encode_frozen_syntax :: proc(frozen: ^Frozen_Syntax, arena: ^memory.Arena, reuse := false, append_digest: ^blake3.Digest = nil,
 	publication: ^workspace.Publication = nil, program_key: ^blake3.Digest = nil, normalize_layout := false) -> (data: []u8, ok: bool) {
 	if normalize_layout && program_key == nil do return
@@ -205,42 +215,48 @@ encode_frozen_syntax :: proc(frozen: ^Frozen_Syntax, arena: ^memory.Arena, reuse
 		if publication == nil && frozen.head.operation != (blake3.Digest {}) do return
 	}
 	if !source_edit.valid_journal(frozen.splices) do return
-	scratch := os.arena_reserve(1 << 30) or_return
-	defer os.arena_release(scratch)
-	work    := memory.arena_allocator(&scratch)
+	scratch := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&scratch)
+	work    := memory.allocator(&scratch)
 	staging := memory.growing_arena_make(os.page_allocator())
 	defer memory.growing_arena_destroy(&staging)
 	builder := Frozen_Writer {staging = &staging}
 	builder.records.allocator = memory.growing_arena_allocator(&staging)
 	count := frozen_file_count(frozen)
 	if count == 0 || count > CAP_FILES do return
-	keys := memory.arena_allocate_slice_uninitialized(&scratch, blake3.Digest, count) or_return
+	keys := memory.growing_arena_allocate_slice(&scratch, blake3.Digest, count) or_return
 	slots: []u32
-	if frozen.single_file do slots = memory.arena_allocate_slice_uninitialized(&scratch, u32, count) or_return
+	if frozen.single_file do slots = memory.growing_arena_allocate_slice(&scratch, u32, count) or_return
 
-	for &key, index in keys {
-		memory.arena_scope(&scratch)
-		if reuse && len(frozen.file_records) == count && len(frozen.file_records[index]) != 0 {
-			for record in frozen.file_records[index] {
-				_   = frozen_append(&builder, record.key, record.data, true) or_return
-				key = record.key
+	{
+		file_scratch := memory.growing_arena_make(os.page_allocator())
+		defer memory.destroy(&file_scratch)
+
+		for &key, index in keys {
+			reset_file_scratch(&file_scratch)
+			if reuse && len(frozen.file_records) == count && len(frozen.file_records[index]) != 0 {
+				for record in frozen.file_records[index] {
+					_   = frozen_append(&builder, record.key, record.data, true) or_return
+					key = record.key
+				}
+			} else {
+				key = write_file_records(&builder, frozen, index, &file_scratch) or_return
 			}
-		} else {
-			key = write_file_records(&builder, frozen, index, &scratch) or_return
+			if normalize_layout && frozen.snapshot.graph.files[index].syntax_node_ids != nil {
+				key = normalize_frozen_file(&builder, frozen, index, memory.allocator(&file_scratch)) or_return
+			}
+			if frozen.single_file do slots[index] = u32(builder.records.count - 1)
 		}
-		if normalize_layout && frozen.snapshot.graph.files[index].syntax_node_ids != nil {
-			key = normalize_frozen_file(&builder, frozen, index, work) or_return
-		}
-		if frozen.single_file do slots[index] = u32(builder.records.count - 1)
 	}
 
 	groups      := (len(keys) + FILES_PER_GROUP - 1) / FILES_PER_GROUP
-	fields      := memory.arena_allocate_bytes_uninitialized(&scratch, 4 + (len(PROGRAM_TABLES) + groups) * blake3.DIGEST_SIZE) or_return
+	fields      := memory.growing_arena_allocate_bytes_uninitialized(&scratch, 4 + (len(PROGRAM_TABLES) + groups) * blake3.DIGEST_SIZE) or_return
 	root        := bytes.writer_make(fields)
 	relocations := source_ids.relocation_entries(frozen.relocations)
+	metadata    := memory.mark(&scratch)
 	writer      := frozen_metadata_writer(frozen, count, len(relocations), &scratch) or_return
 	graph       := &frozen.snapshot.graph
-	if !finish_record(&builder, .Configuration, &writer, &root, work) ||
+	if !finish_record(&builder, .Configuration, &writer, &root) ||
 	!frozen_write_modules(&builder, &root, graph, &scratch) ||
 	!frozen_write_imports(&builder, &root, graph, &scratch) ||
 	!bytes.write_u32_le(&writer, u32(len(frozen.resources))) do return
@@ -249,7 +265,7 @@ encode_frozen_syntax :: proc(frozen: ^Frozen_Syntax, arena: ^memory.Arena, reuse
 		if !frozen_write_text(&writer, file.path) || !frozen_write_text(&writer, string(file.bytes)) do return nil, false
 	}
 
-	if !finish_record(&builder, .Resources, &writer, &root, work) ||
+	if !finish_record(&builder, .Resources, &writer, &root) ||
 	!bytes.write_u32_le(&writer, u32(len(frozen.splices))) do return
 
 	for change in frozen.splices {
@@ -270,32 +286,33 @@ encode_frozen_syntax :: proc(frozen: ^Frozen_Syntax, arena: ^memory.Arena, reuse
 		if !bytes.write_u64_le(&writer, entry.identity) || !bytes.write_u64_le(&writer, entry.location) do return nil, false
 	}
 
-	if !finish_record(&builder, .Operations, &writer, &root, work) || !bytes.write_u32_le(&root, u32(len(keys))) do return
+	if !finish_record(&builder, .Operations, &writer, &root) || !bytes.write_u32_le(&root, u32(len(keys))) do return
 
 	for key, index in keys {
 		if !bytes.write_bytes(&writer, key) do return
 		if frozen.single_file && !bytes.write_u32_le(&writer, slots[index]) do return
 		if (index + 1) % FILES_PER_GROUP == 0 || index + 1 == len(keys) {
-			if !finish_record(&builder, .File_Keys, &writer, &root, work) do return
+			if !finish_record(&builder, .File_Keys, &writer, &root) do return
 		}
 	}
 
 	if root.position != len(fields) do return
-	key := append_metadata(&builder, .Program, fields, work) or_return
+	memory.reset(&scratch, metadata)
+	key := append_metadata(&builder, .Program, fields) or_return
 	if program_key != nil {
 		program_key^ = key
 		return nil, true
 	}
 	if !frozen.single_file {
-		entries := pack_entries(collections.array_to_slice(&builder.records), &scratch) or_return
+		entries := pack_entries(collections.array_to_slice(&builder.records), work) or_return
 		return pack.encode(entries, memory.arena_allocator(arena))
 	}
-	if publication != nil && !workspace.append_head(&builder.records, publication^, memory.arena_allocator(&scratch)) do return
+	if publication != nil && !workspace.append_head(&builder.records, publication^, work) do return
 	return frozen_finish(&builder, frozen.parent_data, string(frozen.parent_pin[:]), memory.arena_allocator(arena), append_digest, frozen.indexed)
 }
 
 @(private = "file")
-frozen_metadata_writer :: proc(frozen: ^Frozen_Syntax, files, relocations: int, scratch: ^memory.Arena) -> (writer: bytes.Byte_Writer, ok: bool) {
+frozen_metadata_writer :: proc(frozen: ^Frozen_Syntax, files, relocations: int, scratch: ^memory.Growing_Arena) -> (writer: bytes.Byte_Writer, ok: bool) {
 	resources := 4
 
 	for file in frozen.resources {
@@ -308,14 +325,14 @@ frozen_metadata_writer :: proc(frozen: ^Frozen_Syntax, files, relocations: int, 
 	size       := max(max(resources, operations), max(keys, 4 + len(frozen.folder)))
 	if size > codec.MAX_OBJECT_SIZE do return
 	// Retry only the variable configuration. No record borrows the buffer before it fits.
-	mark := memory.arena_mark(scratch)
+	mark := memory.mark(scratch)
 
 	for {
-		buffer := memory.arena_allocate_bytes_uninitialized(scratch, size) or_return
+		buffer := memory.growing_arena_allocate_bytes_uninitialized(scratch, size) or_return
 		writer  = bytes.writer_make(buffer)
 		if frozen_write_text(&writer, frozen.folder) && frozen_write_configuration(&writer, &frozen.snapshot.graph) do return writer, true
 		if size == codec.MAX_OBJECT_SIZE do return {}, false
-		memory.arena_reset(scratch, mark)
+		memory.reset(scratch, mark)
 		size = min(2 * size, codec.MAX_OBJECT_SIZE)
 	}
 }
@@ -632,10 +649,10 @@ frozen_read_splices :: proc(reader: ^bytes.Byte_Reader, allocator: Allocator) ->
 
 @(private = "file")
 decode_frozen :: proc(data: []u8, pin: string, allocator: Allocator, retain_records: bool, base: ^Frozen_Syntax, indexed: ^database.Indexed = nil) -> (result: Frozen_Syntax, ok: bool) {
-	scratch := os.arena_reserve(1 << 30) or_return
-	defer os.arena_release(scratch)
+	scratch := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&scratch)
 	head: workspace.Head
-	records := frozen_entries(data, pin, &scratch, &head, indexed) or_return
+	records := frozen_entries(data, pin, memory.allocator(&scratch), &head, indexed) or_return
 	table_keys, group_keys, count, start := program_directory(records[len(records) - 1], len(records)) or_return
 	records = records[:len(records) - 1]
 	tables: [FROZEN_TABLE_COUNT]bytes.Byte_Reader
@@ -655,7 +672,7 @@ decode_frozen :: proc(data: []u8, pin: string, allocator: Allocator, retain_reco
 
 	single_file := indexed != nil || database.is_database(data)
 	width       := FILE_REFERENCE_SIZE if single_file else blake3.DIGEST_SIZE
-	keys        := memory.arena_allocate_bytes_uninitialized(&scratch, count * width) or_return
+	keys        := memory.growing_arena_allocate_bytes_uninitialized(&scratch, count * width) or_return
 	cursor      := 0
 
 	for entry, group in records[start + len(PROGRAM_TABLES):] {
@@ -727,8 +744,10 @@ decode_frozen :: proc(data: []u8, pin: string, allocator: Allocator, retain_reco
 		records = retained
 	}
 
+	file_scratch := memory.growing_arena_make(os.page_allocator())
+	defer memory.destroy(&file_scratch)
+
 	for remaining := len(graph.files); remaining > 0; remaining -= 1 {
-		memory.arena_scope(&scratch)
 		index := remaining - 1
 		if len(records) == 0 do return {}, false
 		pending   := records
@@ -743,7 +762,8 @@ decode_frozen :: proc(data: []u8, pin: string, allocator: Allocator, retain_reco
 			continue
 		}
 		records = records[:len(records) - 1]
-		graph.files[index] = frozen_read_file(entry, &records, &result, u32(remaining), allocator, &scratch) or_return
+		reset_file_scratch(&file_scratch)
+		graph.files[index] = frozen_read_file(entry, &records, &result, u32(remaining), allocator, memory.allocator(&file_scratch)) or_return
 		if retain_records do result.file_records[index] = pending[len(records):]
 	}
 

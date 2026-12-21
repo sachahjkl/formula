@@ -25,9 +25,15 @@ The checker still maps compiler records and encodes configuration, resource refe
 The file codec verifies local fields and ordered offsets before resolving other objects.
 Only the adapter knows compiler limits, node and token counts, and the length of the reconstructed spelling.
 The adapter still applies the program table capacities in `src/checker/program.fm`: 512 modules,
-32,768 files and 16,384 imports. The encoder and decoder in `src/checker/frozen.fm` each reserve
-1 GiB of scratch space. These implementation limits are independent of the stored integer widths.
-Keep the 31-bit local identity and 32-bit object length checks when removing the scratch limits.
+32,768 files and 16,384 imports. These implementation limits are independent of the stored integer widths.
+Keep the 31-bit local identity and 32-bit object length checks.
+
+The encoder and decoder grow temporary storage on demand. A resource table can exceed 1 GiB even
+when the syntax fits in one page. Keep the directory alive across files. Reset temporary allocations
+after each file and declaration. Encode metadata directly into the writer's storage. Release the
+temporary resource buffer before assembling the database so it cannot overlap the final output.
+Keep file scratch separate from the directory. When a file needs several chunks, use their combined
+size as the next initial allocation. This avoids mapping the same overflow chunks for each file.
 An empty unit address selects inline spelling. A nonempty source input stores its spelling in a separate unit.
 The procedure records keep seven explicit integers. Never serialize the native layout or use a checker type in the codec.
 
