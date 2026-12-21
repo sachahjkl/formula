@@ -60,7 +60,7 @@ The tests whose result depends on the scheduler of the machine are opt-in, in `t
 - When sibling modules repeat a domain prefix, make that domain their parent directory. Name each child for its role.
   Use `std:binary/git/pack` and `std:binary/git/tree`, with `#module pack` and `#module tree`.
   Group build tools under `std:devenv/build/{profile,report,view}`. Use `std:binary/elf/wrapper` for the ELF wrapper.
-  Use `src/source/{workspace,view}` in the compiler and `std:lang/source/{codec,edit,merge,query}` in the library.
+  Use `std:lang/source/{codec,edit,merge,query,workspace}` for reusable source operations.
 - Keep an indivisible concept such as `command_line` together. A shared spelling alone does not establish a domain.
   Do not split files that must share module-private state. Preserve platform suffixes and foreign names.
 - Move the module, imports, qualified uses, build inputs, tests, examples, documentation and tooling together.

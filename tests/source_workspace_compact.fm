@@ -1,0 +1,189 @@
+#module source_workspace_compact
+
+#import "std:lang/source/workspace"
+#import "std:collections"
+#import "std:hash/blake3"
+#import "std:lang/source/codec"
+#import "std:memory"
+#import "std:os"
+#import "std:storage/database"
+#import "std:testing"
+
+OLD_DESCRIPTION :: "Obsolete draft description"
+DESCRIPTION :: "Retained draft description"
+
+fixture :: proc(test: ^testing.T, drafts: bool, allocator: Allocator) -> (data: []u8, ok: bool) {
+	program, key, failure := codec.encode_metadata(.Program, transmute([]u8) "base", allocator)
+	if !testing.expect_value(test, failure, .None) do return
+	entries := database.Entry.[{key, program}, {}, {}, {}]
+	initial, encoded := database.encode(entries[:1], allocator)
+	if !testing.expect(test, encoded) do return
+	if !drafts do return initial, true
+
+	buffer: [codec.MAX_REVISION_BYTES]u8
+	revision, address, valid := codec.encode_revision({snapshot = key}, buffer)
+	if !testing.expect(test, valid) do return
+	entries[1] = {address, revision}
+	state     := codec.Workspace {program = key, head = address}
+	gestures  := codec.Draft_Gesture.[{id = 1, replacement = "42"}]
+	draft     := codec.Draft {id = {1}, base = address, sequence = 1, description = OLD_DESCRIPTION}
+	data       = initial
+
+	for _ in 0..<2 {
+		payload, draft_key, draft_error := codec.encode_draft(draft, allocator)
+		if !testing.expect_value(test, draft_error, .None) do return
+		state.draft = draft_key
+		record, operation, state_error := codec.encode_workspace(state, allocator)
+		if !testing.expect_value(test, state_error, .None) do return
+		entries[2], entries[3] = {draft_key, payload}, {operation, record}
+		pin := blake3.digest_hex(blake3.hash_bytes(data))
+		next, extended := database.extend(data, string(pin[:]), entries[:], allocator)
+		if !testing.expect(test, extended) do return
+		data = next
+		state.previous    = operation
+		draft.previous    = draft_key
+		draft.sequence   += 1
+		draft.description = DESCRIPTION
+		draft.gestures    = gestures[:]
+		draft.cursor      = len(gestures)
+	}
+
+	return data, true
+}
+
+Allocation_Limit :: struct {
+	tracker: ^memory.Tracking_Allocator,
+	remaining, wrong_sizes: int,
+}
+
+limit_allocations :: proc(data: rawptr, mode: memory.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, location: Source_Place) -> ([]u8, memory.Allocator_Error) {
+	state  := (^Allocation_Limit)(data)
+	resize := mode == .Resize || mode == .Resize_Non_Zeroed
+	if mode == .Allocate || mode == .Allocate_Non_Zeroed || resize {
+		if state.remaining == 0 do return nil, .Out_Of_Memory
+		state.remaining -= 1
+	}
+	if old_memory != nil && (mode == .Free || resize) {
+		for slot in state.tracker.slots {
+			if slot.memory != old_memory do continue
+			if slot.size != old_size do state.wrong_sizes += 1
+			break
+		}
+	}
+	tracked  := memory.tracking_allocator(state.tracker)
+	callback := transmute(memory.Allocator_Proc) tracked.procedure
+	return callback(tracked.data, mode, size, alignment, old_memory, old_size, location)
+}
+
+check_result :: proc(test: ^testing.T, input, output: []u8, view: ^database.Indexed, rewritten: bool) {
+	testing.expect_value(test, view.length, len(output))
+	testing.expect_value(test, blake3.final(&view.stream), blake3.hash_bytes(output))
+	if !rewritten {
+		testing.expect(test, raw_data(output) == raw_data(input) && len(output) == len(input))
+		return
+	}
+
+	testing.expect(test, raw_data(output) != raw_data(input) && len(output) < len(input))
+	tails, read := database.catalog_tails(output, 5, context.allocator)
+	if !testing.expect(test, read) do return
+	defer database.destroy_catalog_tails(tails, context.allocator)
+	if !testing.expect_value(test, len(tails), 2) do return
+	_, head, opened := workspace.open_catalog(view.entries)
+	if !testing.expect(test, opened) do return
+	testing.expect(test, head.draft.id == (blake3.Digest {1}) && head.draft.sequence == 1 &&
+		head.draft.previous == (blake3.Digest {}) && head.draft.description == DESCRIPTION)
+	draft, failure := codec.decode_draft(head.draft_record.data, head.draft_record.key, context.allocator)
+	if !testing.expect_value(test, failure, .None) do return
+	defer codec.destroy_draft(&draft, context.allocator)
+	if !testing.expect_value(test, len(draft.gestures), 1) do return
+	testing.expect(test, draft.cursor == 1 && draft.gestures[0].id == 1 && draft.gestures[0].replacement == "42")
+}
+
+check_allocations :: proc(test: ^testing.T, rewritten: bool) {
+	storage: [16 << 10]u8
+	arena := memory.arena_make(storage[:])
+	input, encoded := fixture(test, rewritten, memory.arena_allocator(&arena))
+	if !encoded do return
+	pin     := blake3.digest_hex(blake3.hash_bytes(input))
+	heap    := os.heap_allocator()
+	tracker := memory.tracking_allocator_make(heap, heap)
+	defer memory.tracking_allocator_destroy(&tracker)
+	state     := Allocation_Limit {tracker = &tracker}
+	allocator := Allocator {procedure = transmute(rawptr) limit_allocations, data = &state}
+
+	for limit in 0..<256 {
+		state.remaining   = limit
+		output, view, ok := workspace.compact(input, string(pin[:]), allocator)
+		if ok {
+			check_result(test, input, output, &view, rewritten)
+			expected := size_of(database.Entry) * len(view.entries) + len(view.catalog)
+			if rewritten do expected += len(output)
+			testing.expect_value(test, tracker.live_bytes, expected)
+			testing.expect_value(test, tracker.live_count, 2 + int(rewritten))
+			database.destroy_indexed(&view, allocator)
+			if raw_data(output) != raw_data(input) do memory.free_slice(output, allocator)
+		} else {
+			testing.expect(test, output == nil && view.entries == nil && view.catalog == nil && view.length == 0)
+		}
+		if !testing.expectf(test, tracker.live_count == 0 && tracker.bad_free_count == 0 && state.wrong_sizes == 0,
+			"Allocation limit {}: {} live allocations, {} bad frees, {} wrong sizes",
+			limit, tracker.live_count, tracker.bad_free_count, state.wrong_sizes) do return
+		if ok do return
+	}
+
+	testing.expect(test, false, "Compaction did not finish within the allocation limit")
+}
+
+@(test)
+compact_borrows_unchanged_input :: proc(test: ^testing.T) {
+	check_allocations(test, false)
+}
+
+@(test)
+compact_owns_rewritten_output :: proc(test: ^testing.T) {
+	check_allocations(test, true)
+}
+
+@(test)
+catalog_allocations :: proc(test: ^testing.T) {
+	heap    := os.heap_allocator()
+	tracker := memory.tracking_allocator_make(heap, heap)
+	defer memory.tracking_allocator_destroy(&tracker)
+	state     := Allocation_Limit {tracker = &tracker}
+	allocator := Allocator {procedure = transmute(rawptr) limit_allocations, data = &state}
+	data, key, failure := codec.encode_metadata(.Program, transmute([]u8) "base", heap)
+	if !testing.expect_value(test, failure, .None) do return
+	defer memory.free_slice(data, heap)
+	base := database.Entry.[{key, data}]
+	_, head, opened := workspace.open_catalog(base[:])
+	if !testing.expect(test, opened) do return
+	publication := workspace.Publication {change = {id = {1}, description = "Publish"}, parent = head.address}
+	draft       := codec.Draft {description = "Pending"}
+
+	for limit in 0..<5 {
+		state.remaining = limit
+		saved, staged  := workspace.draft_entries(base[:], &draft, allocator)
+		if staged {
+			state.remaining  = 4
+			branch, created := workspace.branch_entries(saved, {}, "topic", .Create, allocator)
+			if testing.expect(test, created) do workspace.destroy_staged(branch, saved, allocator)
+			workspace.destroy_staged(saved, base[:], allocator)
+		}
+		if !testing.expect(test, staged == (limit == 4) && tracker.live_count == 0) do return
+
+		state.remaining = 1
+		buffer, error  := memory.make_slice(database.Entry, 1, allocator)
+		if !testing.expect_value(test, error, .None) do return
+		buffer[0]       = base[0]
+		records        := collections.Array(database.Entry) {data = raw_data(buffer), count = 1, capacity = 1, .allocator}
+		state.remaining = limit
+		// Force array growth to fail after encoding all three payloads.
+		published := workspace.append_head(&records, publication, allocator)
+		if !testing.expect(test, published == (limit == 4) && records.data[0].key == key) do return
+		if published {
+			for item in records.data[1:records.count] do memory.free_slice(item.data, allocator)
+		} else do testing.expect_value(test, records.count, 1)
+		collections.array_destroy(&records)
+		testing.expect(test, tracker.live_count == 0 && tracker.bad_free_count == 0 && state.wrong_sizes == 0)
+	}
+}

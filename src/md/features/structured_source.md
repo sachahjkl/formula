@@ -667,7 +667,9 @@ Only the selected unit bypasses parsing. Other compiler inputs can still be text
 The build cache and input capture assume that the source buffer equals the input file. Refuse explicit cache reuse and capture until they model both representations.
 
 The [resolved digests](../../structured/digests.fm) use declaration order inside recursive groups. They compare positional integer bodies in this subset.
-They never authorize machine-code reuse. The [workspace](../../source/workspace/history.fm) verifies both parents and reconstructs branch tips.
+They never authorize machine-code reuse. The [workspace](../../../library/lang/source/workspace/history.fm) verifies both parents and reconstructs branch tips.
+The workspace borrows the unchanged catalog prefix. A caller allocator owns the staged table and new payloads.
+Keep the original catalog alive until the staged table is released. Append a named head only after all three records are ready.
 Two children can share the same parent. A merge advances only the selected branch.
 The database retains published changes and saved drafts across restarts.
 

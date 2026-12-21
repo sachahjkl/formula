@@ -1,5 +1,8 @@
 #module workspace
 
+// Verifies source revisions and branches, stages drafts and named changes, and compacts draft history.
+
+#import "std:bytes"
 #import "std:collections"
 #import "std:crypto"
 #import "std:hash/blake3"
@@ -139,36 +142,57 @@ open_verified_catalog :: proc(records: []database.Entry, verified: ^Verified_Rec
 
 // Stage a draft successor or discard without changing the selected revision.
 // The caller authenticates the active catalog. The result borrows unchanged payloads.
-draft_entries :: proc(records: []database.Entry, value: ^codec.Draft, arena: ^memory.Arena) -> (entries: []database.Entry, ok: bool) {
+draft_entries :: proc(records: []database.Entry, value: ^codec.Draft, allocator: Allocator) -> (entries: []database.Entry, ok: bool) {
 	_, head := open_catalog(records) or_return
 	zero: blake3.Digest
 	saved := head.draft_record.key != zero
 	if value == nil && !saved do return
-	return stage_workspace(records, head, {previous = head.operation}, value, arena)
+	return stage_workspace(records, head, {previous = head.operation}, value, allocator)
 }
 
 // Select a verified target without carrying its draft or physical predecessor across branches.
-branch_entries :: proc(records: []database.Entry, previous: blake3.Digest, branch: string, event: codec.Branch_Event, arena: ^memory.Arena, new_branch: string = "") -> (entries: []database.Entry, ok: bool) {
+branch_entries :: proc(records: []database.Entry, previous: blake3.Digest, branch: string, event: codec.Branch_Event, allocator: Allocator, new_branch: string = "") -> (entries: []database.Entry, ok: bool) {
 	if !codec.valid_branch(branch) do return
 	_, head := open_catalog(records) or_return
-	return stage_workspace(records, head, {.previous, .branch, branch_event = event, .new_branch}, nil, arena)
+	return stage_workspace(records, head, {.previous, .branch, branch_event = event, .new_branch}, nil, allocator)
+}
+
+// Release a draft_entries or branch_entries result. Keep both catalogs unchanged until this call.
+destroy_staged :: proc(entries, original: []database.Entry, allocator: Allocator) {
+	for end := len(entries); end > 0; end -= 1 {
+		if end <= len(original) && same_record(entries[end - 1], original[end - 1]) do break
+		memory.free_slice(entries[end - 1].data, allocator)
+	}
+
+	memory.free_slice(entries, allocator)
+}
+
+@(private = "file")
+revision_entry :: proc(value: codec.Revision, allocator: Allocator) -> (entry: database.Entry, ok: bool) {
+	buffer: [codec.MAX_REVISION_BYTES]u8
+	encoded, key  := codec.encode_revision(value, buffer) or_return
+	data, failure := bytes.clone(encoded, allocator)
+	return {key, data}, failure == .None
 }
 
 @(private)
-stage_workspace :: proc(records: []database.Entry, head: Head, event: codec.Workspace, value: ^codec.Draft, arena: ^memory.Arena) -> (entries: []database.Entry, ok: bool) {
+stage_workspace :: proc(records: []database.Entry, head: Head, event: codec.Workspace, value: ^codec.Draft, allocator: Allocator) -> (entries: []database.Entry, ok: bool) {
 	zero: blake3.Digest
 	saved       := head.draft_record.key != zero
-	allocator   := memory.arena_allocator(arena)
 	base        := records
 	materialize := head.operation == zero
 	if !materialize do base = records[:len(records) - 1 - int(saved)]
-	result   := memory.arena_allocate_slice_uninitialized(arena, database.Entry, len(base) + int(materialize) + int(value != nil) + 1) or_return
+	result, error := memory.make_slice_non_zeroed(database.Entry, len(base) + int(materialize) + int(value != nil) + 1, allocator)
+	if error != .None do return
 	_         = copy(result, base)
 	position := len(base)
+	defer if !ok {
+		for record in result[len(base):position] do memory.free_slice(record.data, allocator)
+
+		memory.free_slice(result, allocator)
+	}
 	if materialize {
-		buffer        := memory.arena_allocate_bytes_uninitialized(arena, codec.MAX_REVISION_BYTES) or_return
-		revision, key := codec.encode_revision(head.revision, buffer) or_return
-		result[position] = {key, revision}
+		result[position] = revision_entry(head.revision, allocator) or_return
 		position        += 1
 	}
 	state        := event
@@ -193,23 +217,26 @@ stage_workspace :: proc(records: []database.Entry, head: Head, event: codec.Work
 		state.draft      = key
 	}
 	encoded, key, failure := codec.encode_workspace(state, allocator)
-	if failure != .None || key == state.previous do return
+	if failure != .None do return
 	result[position] = {key, encoded}
+	position        += 1
+	if key == state.previous do return
 	return result, true
 }
 
-// The caller discards the entire staging arena on failure.
-append_head :: proc(records: ^collections.Array(database.Entry), publication: Publication, arena: ^memory.Arena) -> (ok: bool) {
+// On success the caller owns the three appended payloads. Failure leaves records unchanged.
+append_head :: proc(records: ^collections.Array(database.Entry), publication: Publication, allocator: Allocator) -> (ok: bool) {
 	if records.count == 0 || publication.parent == (blake3.Digest {}) do return
-	allocator := memory.arena_allocator(arena)
-	program   := records.data[records.count - 1].key
+	program := records.data[records.count - 1].key
 	change, change_key, failure := codec.encode_change(publication.change, allocator)
 	if failure != .None do return
-	buffer         := memory.arena_allocate_bytes_uninitialized(arena, codec.MAX_REVISION_BYTES) or_return
-	revision, head := codec.encode_revision({parent = publication.parent, second_parent = publication.second_parent, snapshot = program, change_set = change_key}, buffer) or_return
-	state, key, state_error := codec.encode_workspace({.program, .head, previous = publication.previous}, allocator)
-	if state_error != .None || key == publication.previous do return
-	return collections.array_append(records, database.Entry {change_key, change}) == .None &&
-	collections.array_append(records, database.Entry {head, revision}) == .None &&
-	collections.array_append(records, database.Entry {key, state}) == .None
+	defer if !ok do memory.free_slice(change, allocator)
+	revision := revision_entry({parent = publication.parent, second_parent = publication.second_parent, snapshot = program, change_set = change_key}, allocator) or_return
+	defer if !ok do memory.free_slice(revision.data, allocator)
+	state, key, state_error := codec.encode_workspace({.program, head = revision.key, previous = publication.previous}, allocator)
+	if state_error != .None do return
+	defer if !ok do memory.free_slice(state, allocator)
+	if key == publication.previous do return
+	tail := database.Entry.[{change_key, change}, revision, {key, state}]
+	return collections.append_slice(records, tail[:]) == .None
 }

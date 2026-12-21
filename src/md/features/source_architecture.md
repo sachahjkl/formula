@@ -90,18 +90,17 @@ A text import without a saved identity map starts a new lineage. It cannot recov
 
 ```mermaid
 flowchart TB
-    UI["src/source/view"] --> W["src/source/workspace"]
-    CLI["src/commands"] --> W
+    UI["src/source_view"] --> W["src/commands"]
+    UI --> R
     W --> C["src/checker"]
     W --> E["std:lang/source/edit"]
     W --> Q["std:lang/source/query"]
     W --> M["std:lang/source/merge"]
     M --> E
-    W --> R["std:storage/revisions"]
-    W --> F["std:lang/source/codec"]
-    R --> O["std:storage/objects"]
-    O --> P["std:storage/pack"]
-    O --> I["std:storage/index"]
+    W --> R["std:lang/source/workspace"]
+    R --> F["std:lang/source/codec"]
+    R --> O["std:storage/database"]
+    R --> H["std:devenv/history"]
     E --> S["std:lang/source"]
     C --> S
     Q --> S
@@ -111,7 +110,7 @@ flowchart TB
     A --> L["std:lang/lexer"]
 ```
 
-Arrows denote imports, not execution order. Semantic facts enter queries as data from the workspace.
+Arrows denote imports. Compiler adapters supply semantic facts to queries.
 The store accepts bytes and digests. It never interprets a Formula declaration.
 The codec consumes the model. The model imports neither the codec nor the store.
 The checker can consume the model without knowing pack files, windows or revision directories.
@@ -136,9 +135,9 @@ Keep `*_linux.fm`, `*_windows.fm`, `*_modus.fm` and other platform suffixes. A s
 | `src/structured/edits.fm`, `src/checker/syntax_{splice*,move,transfer,imports,relocations}.fm` | `std:lang/source/edit` owns token replacements, splice ordering and conflict checks. Only the compact adapter translates operators to FMS wire tags. The checker resolves spans, checks scope and applies tree changes. |
 | `src/structured/merge.fm`, `src/commands/source_graph.fm` | `std:lang/source/merge`: three-way operations and conflict IDs. The workspace authenticates inputs, replays children and checks the result. |
 | `src/structured/reach.fm` | `std:lang/source/query`: callers, dependencies, trace and ownership over supplied references. |
-| `src/source/workspace` | `std:storage/database` owns the physical log. `std:devenv/history` finds the common ancestor. The workspace verifies branch transitions and projects the revision DAG. |
+| `std:lang/source/workspace` | Verify branch transitions, project the revision DAG and compact draft history. `std:storage/database` owns the physical log. `std:devenv/history` finds the common ancestor. |
 | `src/source_view/{dependencies,symbols,folds}.fm` | Extract reusable indexes to `std:devenv/{dependencies,symbols,folding}`. Keep Formula-specific row construction in the workspace. |
-| `src/source_view/{worker,graph_worker,graph_projection,model}.fm` | `src/source/workspace`: selection by ID, validation, transaction coordination, query results, invalidation and immutable projections. `std:devenv/history` owns local undo and redo. |
+| `src/source_view/{worker,graph_worker,graph_projection,model}.fm` | Coordinate selection by ID, validation, transactions, query results, invalidation and immutable projections. `std:devenv/history` owns local undo and redo. |
 | `src/source_view/{canvas,connection,map,zoom,panels,style,view}.fm` | `src/source/view`: application layout, commands, menus, theme and camera. Evaluate `std:ui/{graph,code}` for reusable rendering. Check Trame first for controls shared by Froment applications. |
 
 These are responsibility boundaries. Start with files in the parent when there is no independent API.
@@ -217,7 +216,7 @@ The merge example in [source storage](../data/source_store.md) deliberately sepa
 
 1. Select declaration 73 and request `make_pair` against the expected base. Reject a stale base. Never rename by spelling alone.
 2. The CLI and editor currently converge on `commands.check_graph_edit` in `src/commands/source_graph.fm`.
-   Move this coordination into the workspace. Keep one transaction implementation.
+   Keep semantic validation in the compiler. Both clients use the same transaction implementation.
 3. `checker.apply_syntax_items` changes the declaration and bound uses. Preserve 10, 41 and 73. Leave the unrelated declaration untouched.
 4. Rebuild the candidate index. `syntax_bindings_preserved` must still map occurrence 41 to 73.
    Reject capture by a local homonym even when both declarations have the same type.
