@@ -24,6 +24,9 @@ formula build project.fms --syntax-digest "$pin" --release -o program
 Use `formula --threads 16 build` to decode independent files in parallel in a direct FMDB build.
 With `--threads 1`, the compiler reads the same files in sequence.
 Parallel builds also verify large files in batches. Both paths check the same whole-file pin before decoding.
+For files with implicit identities, the decoder fills the compiler's token and node arrays directly.
+For files with explicit identities, it resolves references through the file's identity index.
+Both paths verify object digests and check the syntax graph before use.
 
 **Use trusted inputs.** Obtain the pin from your own capture or a trusted release.
 A matching digest verifies the bytes. Checking a program can execute compile-time code, including during `show` and editing.

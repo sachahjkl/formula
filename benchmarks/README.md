@@ -387,6 +387,28 @@ In a separate six-order run with `perf stat -e cycles:u,instructions:u`, all 18 
 Median single-thread FMDB user cycles fell from 4.233 to 4.179 billion. Instructions fell from 9.040 to 8.977 billion.
 The single-thread compiler build took longer overall in the uninstrumented run.
 
+### Direct syntax tables
+
+Compare with `8bbf62aa` on the same fixed databases. Each file with implicit identities supplies slots directly.
+The decoder fills the consumer's arrays and checks links there. Files with explicit identities retain the identity index.
+The independent three-node fixture needs just two allocations, one per output table.
+Compressed files still use temporary space for expansion. Large graphs also need space for visits.
+
+Use each of the six build orders once with the CPU sets and cache policy above. Report medians in milliseconds.
+All 72 images matched the references byte for byte.
+
+| Corpus | Threads | Load: text / old / new | Total: text / old / new |
+| --- | ---: | ---: | ---: |
+| Compiler | 1 | 83 / 210 / 189.5 | 805.5 / 929.5 / 910.5 |
+| Compiler | 16 | 18 / 35 / 32 | 231.5 / 251.5 / 247.5 |
+| Tables | 1 | 133 / 224.5 / 216 | 212 / 301 / 295 |
+| Tables | 16 | 94 / 58.5 / 57.5 | 168 / 132.5 / 133 |
+
+The one-thread FMDB compiler runs ranged from 874 to 938 ms before and 861 to 914 ms after.
+On the compiler workload, the candidate beat the previous FMDB build in five of six pairs at one thread and all six at 16 threads.
+In a separate six-order run on CPU 6, all 18 images matched.
+Median user instructions fell from 8.977 to 8.730 billion. User cycles fell from 4.184 to 4.089 billion.
+
 ### Moving a procedure between compiler modules
 
 Freeze `src/driver` on Linux amd64 with `--release --portable --database`. Use a separate copy for each trial.

@@ -190,6 +190,11 @@ Other extraction candidates require evidence:
 3. History answers what changed and from which parents. A revision references a snapshot. A view references a selection. A selection does not own the program.
 
 Text enters through lexer and parser. Structured input enters through checked decoding and a direct syntax adapter.
+The implicit-ID form of role 16 is a stream of slots. Decode it directly into the consumer's token and node arrays.
+The consumer supplies category tables. Only the adapter chooses native kinds. Never persist these kinds, padding or pointers.
+Keep the arrays private until the decoder has checked every field, ordinal, root, attribute target and graph component.
+Use the caller's scratch allocator for decompression and visits. Explicit IDs need the identity index, even for an edited file inside a dense project.
+Decode that file into persistent records and resolve its references once. Both paths use the same authenticated payload and field reader.
 Both feed the same checker, compile-time evaluator, lowering, SSA optimization, register allocation, backends, output writers and linker.
 Never perform AST → text → lexer → parser → AST on the structured path. Keep a spelling mirror for diagnostics and lossless export.
 A trusted capture includes observed resources and definitions. Reject a missing resource or mismatched configuration. Do not resolve it on the host.
