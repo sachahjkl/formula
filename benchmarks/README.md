@@ -517,6 +517,29 @@ All 24 workspace images and 24 CLI images matched their respective references by
 In `tests/build_report_database.fm`, changing a constant and a literal return removes two hits before lowering.
 Changing only the loop bound in the next edit removes one hit.
 
+### Structure fields and direct calls before lowering
+
+Repeat the same release rename on 615 files with six alternating pairs at each thread count.
+Every cached run skipped lowering for 72 of 403 restored procedures, up from 62.
+Of the 403 procedures, 294 had multiple blocks. Semantic reuse covered 80 bodies at one thread and 14 at 16 threads.
+
+| Threads | Check ms: full / reuse | Generate ms: full / reuse | Total ms: full / reuse |
+| ---: | ---: | ---: | ---: |
+| 1 | 272.34 / 269.10 | 1301.12 / 1298.90 | 1602.00 / 1597.03 |
+| 16 | 183.97 / 184.28 | 160.96 / 160.97 | 373.44 / 374.72 |
+
+These pairs compare full builds with all reuse enabled. They do not establish a speedup from the ten additional hits.
+The separate CLI pairs disabled caching on the original database and its export.
+
+| Threads | Load ms: text / FMDB | Total ms: text / FMDB |
+| ---: | ---: | ---: |
+| 1 | 85 / 191.5 | 1531 / 1640.5 |
+| 16 | 18 / 32 | 300.5 / 315.5 |
+
+All 24 workspace images and 24 CLI images matched the respective references from the previous series.
+In `tests/build_report_database.fm`, `reuse_field_and_call` swaps two equal-sized fields and changes a non-inline callee.
+Removing `@(force_no_inline)` then invalidates both the caller and callee while the callee body stays the same.
+
 ### Moving a procedure between compiler modules
 
 Freeze `src/driver` on Linux amd64 with `--release --portable --database`. Use a separate copy for each trial.

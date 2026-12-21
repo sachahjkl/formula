@@ -707,12 +707,17 @@ The editor can reuse scalar leaf procedures with branches, loops and memory oper
 Before lowering, try a separate key for checked integer and boolean bodies with local bindings
 and resolved integer constants. Include the current declaration flags, calling convention, parameter and
 result types, local slots, operand edges, token spellings, checked types and constant bindings and values.
-Only a successful lowering that passes the leaf checks and emits code without patches can populate this key.
+For direct scalar fields through ordinary structure pointers, include the receiver slot, record size and alignment,
+member name, offset and scalar type. Reject indirect fields, bit fields and special layouts.
+For a direct call, check the current non-inline target, signature and explicit argument count.
+Accept a single call site so its source binding maps to exactly one relative patch without inferring evaluation order.
+The first lowering must confirm the same target and patch order. On a hit, bind the patch to the current symbol.
+The callee body can change independently because the caller never incorporates it.
+Only a successful lowering that passes the leaf or direct call checks can populate a checked key.
 The two block-count classes use separate keys so a hit can report its original class without rebuilding IR.
 Reject unrecognized syntax, bindings and types. For other eligible leaves, key the complete lowered graph,
 including predecessor order, phi inputs, memory offsets, flags and scalar ABI.
-Only allow operations with no external symbol, literal pool, trap location or call dependency.
-Reject any result with relocations. Keep the existing direct call rules for single-block procedures.
+Reject relocations except for validated direct call patches.
 Semantic traces can compare integer subexpressions after validating each operand and its dependencies.
 Keep the snapshot independent of the report arena and replace it only after successful compilation.
 Collect serial results from the final code buffer before linking. A restored body has no optimizer or selector work.
