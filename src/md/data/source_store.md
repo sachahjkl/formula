@@ -663,7 +663,12 @@ Repeat the observations before skipping the block. Reject named results, closure
 For modules with warnings, replay straight-line declarations, reads, calls and returns through the current scope.
 Register each initializer with flow_declare. Mark each local read through body_binding_use before leaving the scope.
 The ordinary warning pass must see the same unread variables and pending writes as a fresh walk.
-Stop before conditions and assignments. Reject either operation during validation too: the parent can have warnings disabled.
+Begin each traced condition with the current reachability and journal position. Its operands can read but cannot assign.
+After the first arm, close its scope before ending its path. A separate boundary is necessary even for a single unbraced statement.
+Use flow_branch_end to save reachable writes and undo the journal before the other arm.
+At the join, end the final path and call flow_branches_end. Without an else, include the path that skipped the first arm.
+Read the right operand before recording a write. A target alone does not read the preceding value.
+End the path after reading a return value. Each nested condition has its own frame, bounded by the trace depth limit.
 Never use an old flow journal. Check the suffix with the bindings and flow state built in the child.
 For a comparison such as `left.id < right.id`, require two named parameters of the same concrete struct type.
 Resolve both bases and the direct field again before writing any node. Only compare the same primitive integer field.
@@ -823,7 +828,7 @@ The fixture also checks the early return in `branch`. It restores five calls, ei
 
 The trace accepts up to eight nested runtime conditions without initializers. A comparison takes local names or integer
 and boolean literals. The trace rejects compound writes, parameter writes, aliases and writes to generated types.
-Warnings and flow analysis still use the ordinary checker. The limit only bounds trace capture.
+At this revision, warnings and flow analysis still used the ordinary checker. The limit only bounds trace capture.
 
 ### Query storage and scope lookup costs
 
@@ -1016,6 +1021,50 @@ Each child also reused one prefix. The second child invalidated one comparison. 
 Measure instructions and RSS in three separate clean-first runs with perf stat and GNU time over the full four-pack sequence.
 The runner keeps the graphs and both output images for each step in its arena. Its RSS differs from a single merge.
 The new queries cost 2,376 extra bytes per child. Coverage increased without a demonstrated speedup.
+
+### Branch replay with warnings
+
+The trace records the boundary between the two arms separately from entering or leaving a lexical scope.
+An unbraced assignment has no scope of its own. A nested block can leave a scope without ending the outer arm.
+The branch frames use the same eight-level limit as capture. They contain only state from the current checker.
+Apply the write at End_Write, after the target and the right operand have their current bindings.
+If validation fails, the ordinary walk starts without any restored writes.
+
+In the updated fixture, choose reads the initial result in one arm. The nested negative case writes result and returns it.
+The other case overwrites `result = 0` before reading it. A0002 must point to this write and identify the replacement.
+Both outer arms declare item. In resume, one arm returns its local item. The other assigns third.
+Only that assignment reaches the ordinary suffix `item := third + 1`. Its item must be a new local.
+The test captures without warnings, enables warnings, changes the resource, then defines AMOUNT.
+Each step checks diagnostic text, scope targets, bindings and ELF bytes against a fresh program.
+BAD_WRITE changes the other arm's callee to return a boolean. With either warning setting, the failed check restores zero writes.
+
+Compare cb638b1c and the new checker with the four compiler packs and sequence protocol above.
+Also put SEMANTIC_MAIN and SEMANTIC_SIBLING from tests/structured_semantics.fm in main.fm and sibling.fm.
+Freeze that folder with one thread and resource.txt containing the three bytes `old`.
+Freeze again with `new`, then with `-D AMOUNT=7`, then with `-D AMOUNT=9`. Keep the resource unchanged after the first edit.
+Use those four packs in order with both release comparators. These CLI packs include library code.
+The fixture alone restores five conditions and six writes. The CLI comparison counts library procedures too.
+
+| Median or count | Compiler before | Compiler after | Fixture before | Fixture after |
+|---|---:|---:|---:|---:|
+| Whole bodies in child order | 34, 33, 34 | 34, 33, 34 | 11, 11, 11 | 13, 13, 13 |
+| Prefixes per child | 1 | 1 | 1 | 2 |
+| Conditions per child | 16 | 16 | 12 | 17 |
+| Local writes per child | 0 | 0 | 0 | 6 |
+| Clean check | 162.155 ms | 162.280 ms | 1.537 ms | 1.548 ms |
+| Incremental check | 163.078 ms | 162.982 ms | 1.566 ms | 1.570 ms |
+| Paired check overhead | 0.850 ms | 0.996 ms | 0.025 ms | 0.039 ms |
+| Paired check and index overhead | 0.777 ms | 0.906 ms | 0.040 ms | 0.052 ms |
+| Slower than clean | 22/24 | 21/24 | 12/24 | 13/24 |
+| Extra child bytes through indexing | 35,736 | 35,736 | 5,643 | 8,843 |
+| User instructions per sequence | 75,244,924,439 | 75,247,426,509 | 921,698,588 | 921,701,049 |
+| Peak RSS per sequence | 1,406,664 KiB | 1,407,244 KiB | 32,168 KiB | 32,784 KiB |
+
+All 96 comparisons matched. The compiler counts and executable sizes match the preceding campaign.
+The fixture had 661 resolved references and 13,952 ELF bytes at each step. Neither workload shows a speedup.
+In a separate capture probe, 919 warning-enabled compiler bodies starting with an if reached the syntax scan.
+Of these, 851 stopped at the first statement. The other 68 stopped after one to three statements.
+None reached the four-statement prefix threshold. A common rejected form tests a parameter against a module constant.
 
 ### Replay measurements on the compiler
 

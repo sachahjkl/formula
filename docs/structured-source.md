@@ -469,8 +469,7 @@ return result
 ```
 
 The compiler recreates both local variables and records both calls for context analysis.
-With warnings enabled, the compiler tracks reads of the restored variables and checks conditions and assignments again.
-With warnings disabled, it can also reuse both arms of a runtime condition and the statements that follow:
+With warnings enabled, the compiler tracks reads and writes in each branch. It can reuse both arms and the statements that follow:
 
 ```fm
 result := seed
@@ -483,6 +482,8 @@ return result
 ```
 
 The compiler validates both calls and both writes before restoring either arm. The running program still selects the result.
+In this example, both arms overwrite the initial value of `result`. The compiler can still warn about that unused value.
+If an arm returns early, its writes cannot reach a later read outside the condition.
 If an arm contains an unsupported statement, the compiler checks the entire condition again.
 It can reuse the preceding statements if at least four consecutive statements at the start of the body qualify.
 This minimum applies only to partial bodies. Each condition counts as one statement, including both arms.
