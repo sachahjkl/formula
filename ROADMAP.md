@@ -26,7 +26,7 @@ Each step adds one capability to a compiler that works, and has the measures tha
 
 ## Later
 
-- **Select profitable semantic queries.** Compare validation and recomputation per query kind. Keep differential coverage for every skipped block. See [query measurements](src/md/data/source_store.md#query-storage-and-scope-lookup-costs).
+- **Reduce block validation costs.** Measure how much work each prefix skips. Avoid tracing short prefixes that cost more to validate than to check again. See [query measurements](src/md/data/source_store.md#choosing-the-unit-of-reuse).
 
 - **0.28: publish the reference and test onboarding.** Check all examples and search results against the shipped compiler. Have a new user create, build, debug and distribute an application with pinned dependencies from a clean checkout.
 - **0.29: qualify the ecosystem.** Record the exact compiler, dependencies, platforms and results for Formula, Modus, Trame and all Froment applications. Include Wren memory checks, Plume editing, Classeur asynchronous file operations and Ivoire audio.

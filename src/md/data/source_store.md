@@ -643,7 +643,9 @@ prove that a negative lookup, compile-time observation or overload selection sta
 
 ### Semantic queries during a transaction
 
-Retain successful, diagnostic-free checks for closed return expressions and static boolean conditions.
+Retain successful, diagnostic-free checks for single-return bodies and static boolean conditions.
+An isolated return inside a larger body never gets its own entry. Rechecking a literal there costs less
+than looking it up, retaining the answer and sorting it again. A block trace can still cover that return.
 Scope the answers to one checker binary, target, OS floor and release mode. Use the verified physical file record
 at the same ordinal, the original node slot, the question and its expected primitive type. No symbol number or
 user type from a previous program can enter a new program. Restore checked primitive node types on a hit.
@@ -686,7 +688,7 @@ The output pack contains no answers. Compare against a fresh program with reuse 
 The return query accepts primitive expectations from bool through string. It handles integer, boolean and string literals,
 binary expressions with two integer literals and the directives above. A condition accepts a direct `#defined` or
 `#config` with an optional logical negation. A stored answer never suppresses a failed check.
-Sort compact answers by file and node at publication. Each entry holds the primitive types and a body flag.
+Sort compact answers by file and node at publication. Each entry holds the primitive types.
 Compare the file digest and node count once per child. Limit ordinary lookups to that file's sorted range.
 Tagged condition and binding keys occupy a separate tail of the same array.
 Only answers with observations, a condition value or block operations need a separate record.
@@ -847,6 +849,58 @@ Merge times overlap. The new merge used 0.46% fewer instructions and 5.4% less p
 All ten child comparisons matched the entry, scalar items, 90,200 resolved references and 11,614,608 ELF bytes.
 Each incremental run reused 4,974 answers and rejected 218. Coverage remained 15 complete bodies, 90 prefixes,
 40 runtime conditions, one write, 84 local slots and 13 calls. All ten merges matched the reference pack and JSON.
+
+### Choosing the unit of reuse
+
+On 429697b1, repeat the preceding experiment on core 6. Disable one family at a time in the comparison program.
+For literals or binary expressions, return TYPE_INVALID at the corresponding case in semantic_return_query.
+For blocks, return false instead of calling semantic_call_block. Keep the ordinary checker and the other families active.
+These are experimental builds. The compiler has no switches for these variants.
+
+Run five alternating clean and incremental pairs per variant. Reverse the order of the variants on alternate rounds.
+Count user instructions over the entire comparison program in three separate clean-first runs per variant.
+Each run includes capture, both child checks, indexing, code generation and comparison.
+The instruction differences include capture and publication. They do not measure a single lookup in isolation.
+
+| Disabled family | Hits | Extra child bytes | Median paired check overhead | Median user instructions |
+|---|---:|---:|---:|---:|
+| None | 4,974 | 247,128 | 1.37 ms | 31,806,327,523 |
+| Literal returns | 107 | 53,592 | 1.43 ms | 31,787,639,047 |
+| Binary returns | 4,972 | 247,128 | 0.48 ms | 31,806,239,688 |
+| Block traces | 4,911 | 224,272 | 1.52 ms | 31,803,886,104 |
+| Literal and binary returns | 105 | 53,592 | 1.98 ms | 31,787,567,046 |
+| All three | 4 | 27,856 | 0.87 ms | 31,785,316,855 |
+
+The 4,867 literal hits dominate the retained cost. Two binary hits give too little evidence for a separate policy.
+Disabling block traces exposes 38 additional returns. Keep the block dependency checks for their coverage.
+Their cost still exceeds the work saved on this graph. Four parameter bodies remain when all three families are disabled.
+The graph has no static condition hits. Use the independent fixture for conditions, context fields and resource changes.
+
+Remove the expression cache from ordinary return checking. Save a closed return only after checking its entire single-statement body.
+In the fixture, the unsupported addition in resume ends the trace. The following conditional return of 7 must get no separate entry.
+Only answer, sum, configured and resource contribute to the four closed return hits.
+
+Compare the unmodified 429697b1 binaries with the final implementation. Run two series of nine and fifteen pairs.
+Alternate revision order across all 24 pairs. Start each series with clean-first and alternate child order within it.
+Subtract the clean time from the incremental time in each run before taking the median.
+
+| Median | 429697b1 | Whole bodies and prefixes |
+|---|---:|---:|
+| Clean check | 164.31 ms | 164.10 ms |
+| Incremental check | 165.54 ms | 164.69 ms |
+| Paired check overhead | 1.75 ms | 0.58 ms |
+| Paired check and index overhead | 2.17 ms | 0.63 ms |
+| Incremental child arena through indexing | 23,666,480 bytes | 23,472,104 bytes |
+| Additional retained bytes | 247,128 | 52,752 |
+| Comparison program user instructions | 31,806,315,357 | 31,781,836,926 |
+| Merge user instructions | 80,509,765,341 | 80,485,733,974 |
+| Merge peak RSS | 719,644 KiB | 721,240 KiB |
+| Complete merge | 6.40 s | 6.41 s |
+
+The final incremental check lost 19 of 24 pairs against clean replay. The smaller cache saves 78.7% of the extra bytes.
+The five alternating merge pairs show no latency or RSS gain. All ten packs and JSON reports match the reference.
+All 48 child comparisons matched scope targets, 90,200 resolved references and 11,614,608 ELF bytes.
+The 105 remaining hits cover 15 whole bodies and 90 prefixes. They include 40 conditions, 84 locals, 13 calls and one write.
 
 ### Replay measurements on the compiler
 

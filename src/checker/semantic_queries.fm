@@ -23,7 +23,6 @@ Semantic_Observation :: struct {
 @(private)
 Semantic_Answer :: struct {
 	operations:  []Semantic_Operation,
-	body:        bool,
 	observation: Semantic_Observation,
 	expected, result, left, right: Type_Id,
 	value: i64,
@@ -42,7 +41,6 @@ Semantic_Entry :: struct {
 	key:     u64,
 	details: ^Semantic_Answer,
 	expected, result, left, right: u8,
-	body: bool,
 }
 
 #assert(TYPE_FIRST_USER <= 256)
@@ -147,12 +145,11 @@ semantic_find :: proc(p: ^Program, file: File_Id, key: u64) -> (entry: ^Semantic
 }
 
 @(private = "file")
-semantic_previous :: proc(p: ^Program, file: File_Id, key: u64, expected: Type_Id, observation: Semantic_Observation, body := false) -> (entry: ^Semantic_Entry, ok: bool) {
+semantic_previous :: proc(p: ^Program, file: File_Id, key: u64, expected: Type_Id, observation: Semantic_Observation) -> (entry: ^Semantic_Entry, ok: bool) {
 	saved := semantic_find(p, file, key) or_return
-	if body && !saved.body do return
 	prior := saved.details.observation if saved.details != nil else Semantic_Observation {}
 	if !p.semantic_queries.files[file].unchanged || Type_Id(saved.expected) != expected || prior != observation {
-		if !body || key & (u64(1) << 62) != 0 do p.semantic_queries.stats.invalidated += 1
+		p.semantic_queries.stats.invalidated += 1
 		return
 	}
 	p.semantic_queries.stats.reused += 1
@@ -162,7 +159,7 @@ semantic_previous :: proc(p: ^Program, file: File_Id, key: u64, expected: Type_I
 @(private)
 semantic_save :: proc(p: ^Program, key: u64, answer: Semantic_Answer) {
 	queries := p.semantic_queries
-	stored  := Semantic_Entry {.key, body = answer.body, expected = u8(answer.expected), result = u8(answer.result), left = u8(answer.left), right = u8(answer.right)}
+	stored  := Semantic_Entry {.key, expected = u8(answer.expected), result = u8(answer.result), left = u8(answer.left), right = u8(answer.right)}
 	if len(answer.operations) != 0 || answer.value != 0 || answer.observation != (Semantic_Observation {}) {
 		details, allocated := memory.arena_allocate(queries.arena, Semantic_Answer)
 		if !allocated do return
@@ -221,22 +218,14 @@ semantic_condition :: proc(p: ^Program, file: File_Id, check: Operand_Check, nod
 	return
 }
 
-// Only closed primitive expressions have no symbol bindings, coercion records or caller-owned types to restore.
-@(private)
-semantic_return :: proc(body: ^Body_Checker, node: u32, expected: Type_Id, replay_body := false) -> Type_Id {
-	checked := false
-	result  := semantic_return_query(body, node, expected, replay_body, &checked)
-	if replay_body || checked || result != TYPE_INVALID do return result
-	return check_expr(body, node, expected)
-}
-
 @(private = "file")
-semantic_return_query :: proc(body: ^Body_Checker, node: u32, expected: Type_Id, replay_body: bool, checked: ^bool) -> Type_Id {
-	p    := body.program
-	file := body.file_index
-	if expected < TYPE_BOOL || expected > TYPE_STRING || !semantic_query_allowed(p, file, node) do return TYPE_INVALID
-	source     := &p.files[file]
-	expression := source.ast.nodes[node]
+semantic_return_body :: proc(body: ^Body_Checker, block, node: u32, expected: Type_Id) -> bool {
+	p      := body.program
+	file   := body.file_index
+	source := &p.files[file]
+	expression  := source.ast.nodes[node]
+	diagnostics := p.diagnostic_count
+	cycles      := p.cycle_count
 	observed: Semantic_Observation
 	left, right: u32
 	#partial switch expression.kind {
@@ -244,31 +233,32 @@ semantic_return_query :: proc(body: ^Body_Checker, node: u32, expected: Type_Id,
 	case .Expr_Binary:
 		left, right = expression.a, expression.b
 		if source.ast.nodes[left].kind != .Expr_Int || source.ast.nodes[right].kind != .Expr_Int ||
-		source.node_symbols[left] != 0 || source.node_symbols[right] != 0 do return TYPE_INVALID
+		source.node_symbols[left] != 0 || source.node_symbols[right] != 0 do return false
 	case .Expr_Directive:
 		if node_tok_text(p, file, expression.token) == "#load" {
-			if expected != TYPE_STRING || expression.b != parser.NO_NODE || source.ast.nodes[expression.a].kind != .Expr_String do return TYPE_INVALID
+			if expected != TYPE_STRING || expression.b != parser.NO_NODE || source.ast.nodes[expression.a].kind != .Expr_String do return false
 			// Even a hit must register the current resource with the program.
 			text, loaded := eval_const_string(p, file, node)
-			if !loaded do return TYPE_INVALID
+			if !loaded do return false
 			// Borrow immutable graph bytes. The program's writable copy dies at the end of this check.
 			identifier := program_loaded_file_id(p, text)
-			if identifier == 0 || p.frozen_resources == nil do return TYPE_INVALID
+			if identifier == 0 || p.frozen_resources == nil do return false
 			data, found := frozen_resource_bytes(p.frozen_resources, p.loaded_files[identifier - 1].path)
-			if !found || string(data) != text do return TYPE_INVALID
+			if !found || string(data) != text do return false
 			observed = {resource = true, text = string(data)}
 		} else {
 			input, supported := semantic_directive(p, file, node)
-			if !supported do return TYPE_INVALID
+			if !supported do return false
 			observed = input
 			right    = expression.b
 		}
 	case:
-		return TYPE_INVALID
+		return false
 	}
 	key := u64(file) << 32 | u64(node)
-	if saved, hit := semantic_previous(p, file, key, expected, observed, replay_body); hit {
+	if saved, hit := semantic_previous(p, file, key, expected, observed); hit {
 		p.semantic_queries.stats.returns += 1
+		p.semantic_queries.stats.bodies  += 1
 		source.node_types[node] = Type_Id(saved.result)
 		if left != 0 do source.node_types[left] = Type_Id(saved.left)
 		if right != 0 do source.node_types[right] = Type_Id(saved.right)
@@ -278,23 +268,20 @@ semantic_return_query :: proc(body: ^Body_Checker, node: u32, expected: Type_Id,
 			// A resource belongs to the current graph, even when its bytes match.
 			answer := saved.details^
 			answer.observation = observed
-			answer.body        = saved.body
 			semantic_save(p, key, answer)
 		}
-		return Type_Id(saved.result)
+		return true
 	}
-	if replay_body do return TYPE_INVALID
-	checked^     = true
-	diagnostics := p.diagnostic_count
-	result      := check_expr(body, node, expected)
-	if p.error_count != 0 || p.diagnostic_count != diagnostics || p.table_full ||
-	result == TYPE_INVALID || result >= TYPE_FIRST_USER || source.node_types[node] != result || source.node_symbols[node] != 0 do return result
+	check_stmt(body, block)
+	result := source.node_types[node]
+	if p.error_count != 0 || p.diagnostic_count != diagnostics || p.table_full || p.cycle_count != cycles ||
+	body.hit_polymorphic_call || result == TYPE_INVALID || result >= TYPE_FIRST_USER || source.node_symbols[node] != 0 do return true
 	answer := Semantic_Answer {observation = observed, .expected, .result}
 	if left != 0 do answer.left = source.node_types[left]
 	if right != 0 do answer.right = source.node_types[right]
 	if answer.left < TYPE_FIRST_USER && answer.right < TYPE_FIRST_USER &&
 	(left == 0 || source.node_symbols[left] == 0) && (right == 0 || source.node_symbols[right] == 0) do semantic_save(p, key, answer)
-	return result
+	return true
 }
 
 // Return true only if this procedure has consumed the entire block, by replay or by an ordinary check.
@@ -324,18 +311,7 @@ semantic_body :: proc(body: ^Body_Checker, block: u32) -> bool {
 	cycles      := p.cycle_count
 	if expression.kind != .Expr_Ident && expression.kind != .Expr_Selector {
 		if expected < TYPE_BOOL || expected > TYPE_STRING do return false
-		if p.previous_queries != nil && semantic_return(body, node, expected, true) != TYPE_INVALID {
-			queries.stats.bodies += 1
-			return true
-		}
-		// Promote only the answer produced by this successful statement walk.
-		first := queries.answers.count
-		check_stmt(body, block)
-		if queries.answers.count == first + 1 && queries.answers.data[first].key == key &&
-		p.error_count == 0 && p.diagnostic_count == diagnostics && p.cycle_count == cycles && !body.hit_polymorphic_call {
-			queries.answers.data[first].body = true
-		}
-		return true
+		return semantic_return_body(body, block, node, expected)
 	}
 	key |= u64(1) << 62
 	binding: u32
@@ -363,8 +339,8 @@ semantic_body :: proc(body: ^Body_Checker, block: u32) -> bool {
 		if primitive < TYPE_BOOL || primitive > TYPE_STRING do return false
 	}
 	// The binding and generated types come from this program. The old answer proves only the return rule.
-	answer := Semantic_Answer {body = true, expected = primitive, observation = {result_kind = u32(p.types[expected].kind)}}
-	if _, hit := semantic_previous(p, file, key, primitive, answer.observation, true); hit {
+	answer := Semantic_Answer {expected = primitive, observation = {result_kind = u32(p.types[expected].kind)}}
+	if _, hit := semantic_previous(p, file, key, primitive, answer.observation); hit {
 		source.node_types[node]   = expected
 		source.node_symbols[node] = binding
 		if context_read {

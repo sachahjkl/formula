@@ -453,7 +453,8 @@ During a rename, the compiler rebuilds the file that declares the name and each 
 It reuses verified records for unchanged files during the same command. An integer edit affects its own file.
 A statement splice rebuilds all file records because imports and identities can move across files.
 The compiler checks each selected procedure's signature. It can skip a block after validating its dependencies.
-Supported returns include closed primitive expressions, a single parameter of the result type and direct context fields.
+For a single-return body, the compiler can reuse a closed primitive expression, a parameter of the result type or a direct context field.
+In larger bodies, the compiler checks each return again unless it can reuse the enclosing block.
 The compiler resolves the parameter or context field in the current program. It records context use again for callers.
 For example, the compiler can reuse this sequence if both calls still resolve to the same declarations with compatible signatures:
 
