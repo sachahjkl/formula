@@ -2,6 +2,7 @@
 
 source_edit :: #import "std:lang/source/edit"
 #import "../structured"
+#import "../source/workspace"
 #import "std:bytes"
 #import "std:collections"
 #import "std:hash/blake3"
@@ -187,8 +188,10 @@ encode_working_copy :: proc(frozen: ^Frozen_Syntax, amend: bool, arena: ^memory.
 	return encode_frozen_syntax(&candidate, arena, true)
 }
 
-encode_frozen_syntax :: proc(frozen: ^Frozen_Syntax, arena: ^memory.Arena, reuse := false, append_digest: ^blake3.Digest = nil) -> (data: []u8, ok: bool) {
+encode_frozen_syntax :: proc(frozen: ^Frozen_Syntax, arena: ^memory.Arena, reuse := false, append_digest: ^blake3.Digest = nil, publication: ^workspace.Publication = nil) -> (data: []u8, ok: bool) {
 	if (append_digest != nil) != (frozen.indexed != nil) do return
+	if publication != nil && !frozen.single_file do return
+	if publication == nil && frozen.head.operation != (blake3.Digest {}) do return
 	if !source_edit.valid_journal(frozen.splices) do return
 	scratch := os.arena_reserve(1 << 30) or_return
 	defer os.arena_release(scratch)
@@ -275,11 +278,22 @@ encode_frozen_syntax :: proc(frozen: ^Frozen_Syntax, arena: ^memory.Arena, reuse
 
 	if root.position != len(fields) do return
 	_ = append_metadata(&builder, .Program, fields, work) or_return
+	if publication != nil && !workspace.append_head(&builder.records, publication^, &staging) do return
 	return frozen_finish(&builder, frozen.parent_data, string(frozen.parent_pin[:]), memory.arena_allocator(arena), append_digest, frozen.indexed)
+}
+
+// Replay starts at the logical parent, but the new records follow the current physical head.
+encode_replayed_amendment :: proc(replay, current: ^Frozen_Syntax, publication: ^workspace.Publication, arena: ^memory.Arena) -> (data: []u8, ok: bool) {
+	if current.indexed == nil || publication == nil || replay.head.address != publication.parent do return
+	candidate        := replay^
+	candidate.indexed = current.indexed
+	digest: blake3.Digest
+	return encode_frozen_syntax(&candidate, arena, true, &digest, publication)
 }
 
 // The external pin must come from a trusted builder. The wire fields borrow the pinned bytes.
 Frozen_Syntax :: struct {
+	head: workspace.Head,
 	@(private = "file") single_file: bool,
 	@(private = "file") parent_data: []u8,
 	@(private = "file") indexed: ^database.Indexed,
@@ -364,12 +378,38 @@ program_directory :: proc(program: pack.Entry, total: int) -> (table_keys, group
 	return table_keys, group_keys, count, start, true
 }
 
-// Check the catalog slots before issuing a pin for an existing database.
-valid_file_directory :: proc(entries: []database.Entry, files: int) -> bool {
+// Check the order without loading file syntax or declaration payloads.
+@(private = "file")
+valid_file_record_roles :: proc(records: []database.Entry) -> bool {
+	last := len(records) - 1
+
+	for entry, index in records {
+		expected := codec.DECLARATION_KIND
+		switch last - index {
+		case 0: expected = u16(codec.Metadata.File)
+		case 1: expected = codec.SYNTAX_KIND
+		case 2: expected = codec.UNIT_KIND
+		}
+		kind, failure := codec.object_kind(entry.data, entry.key)
+		if failure != .None || kind != expected do return false
+	}
+
+	return true
+}
+
+// Check the catalog slots before reusing a program without loading it.
+valid_file_directory :: proc(entries: []database.Entry, files: int = -1) -> bool {
 	if len(entries) == 0 do return false
 	program := entries[len(entries) - 1]
-	_, groups, count, start := program_directory({program.key, program.data}, len(entries)) or_return
-	if count != files do return false
+	tables, groups, count, start := program_directory({program.key, program.data}, len(entries)) or_return
+	if files != -1 && count != files do return false
+
+	for kind, index in PROGRAM_TABLES {
+		entry := entries[start + index]
+		key   := tables[index * blake3.DIGEST_SIZE:][:blake3.DIGEST_SIZE]
+		_      = metadata_payload({entry.key, entry.data}, key, kind) or_return
+	}
+
 	previous := -1
 
 	for entry, group in entries[start + len(PROGRAM_TABLES):len(entries) - 1] {
@@ -380,6 +420,7 @@ valid_file_directory :: proc(entries: []database.Entry, files: int) -> bool {
 		for offset := 0; offset < len(fields); offset += FILE_REFERENCE_SIZE {
 			slot := int(bytes.unchecked_get_u32_le(fields[offset + blake3.DIGEST_SIZE:]))
 			if slot <= previous + 1 || slot >= start || !bytes.equal(entries[slot].key, fields[offset:offset + blake3.DIGEST_SIZE]) do return false
+			if !valid_file_record_roles(entries[previous + 1:slot + 1]) do return false
 			previous = slot
 		}
 	}
@@ -391,9 +432,19 @@ valid_file_directory :: proc(entries: []database.Entry, files: int) -> bool {
 // The path and syntax borrow the caller's arena.
 selected_syntax :: proc(index: ^database.Selective, number: int, arena: ^memory.Arena) -> (path: string, value: source_ids.Syntax, ok: bool) {
 	allocator := memory.arena_allocator(arena)
-	program   := database.read_selected(index, index.count - 1, allocator) or_return
+	total     := index.count
+	program   := database.read_selected(index, total - 1, allocator) or_return
 	if program.key != index.root do return
-	_, groups, count, start := program_directory({program.key, program.data}, index.count) or_return
+	role, role_error := codec.object_kind(program.data, program.key)
+	if role_error != .None do return
+	if role == codec.WORKSPACE_KIND {
+		state, failure := codec.decode_workspace(program.data, program.key)
+		if failure != .None || total <= workspace.HISTORY_RECORDS do return
+		total  -= workspace.HISTORY_RECORDS
+		program = database.read_selected(index, total - 1, allocator) or_return
+		if program.key != state.program do return
+	}
+	_, groups, count, start := program_directory({program.key, program.data}, total) or_return
 	if number < 1 || number > count do return
 	group  := (number - 1) / FILES_PER_GROUP
 	entry  := database.read_selected(index, start + len(PROGRAM_TABLES) + group, allocator) or_return
@@ -419,7 +470,8 @@ decode_frozen :: proc(data: []u8, pin: string, allocator: Allocator, retain_reco
 	if len(data) > MAX_FROZEN_BYTES do return
 	scratch := os.arena_reserve(1 << 30) or_return
 	defer os.arena_release(scratch)
-	records := frozen_entries(data, pin, &scratch, indexed) or_return
+	head: workspace.Head
+	records := frozen_entries(data, pin, &scratch, &head, indexed) or_return
 	table_keys, group_keys, count, start := program_directory(records[len(records) - 1], len(records)) or_return
 	records = records[:len(records) - 1]
 	tables: [FROZEN_TABLE_COUNT]bytes.Byte_Reader
@@ -497,7 +549,7 @@ decode_frozen :: proc(data: []u8, pin: string, allocator: Allocator, retain_reco
 	}
 
 	if bytes.reader_remaining(&reader) != 0 do return {}, false
-	result = {snapshot = {.graph}, .resources, .folder, .splices, .retired_tokens}
+	result = {snapshot = {.graph}, .resources, .folder, .splices, .retired_tokens, .head}
 	if indexed != nil {
 		result.single_file = true
 		result.indexed     = indexed

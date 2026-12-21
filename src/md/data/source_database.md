@@ -17,6 +17,67 @@ Physical layout, compiler tables and view state must evolve independently.
 The first catalog is a linear history. Branch publication, reclamation and a graphical inspector
 require separate tests. The directory history remains in use until their guarantees have equivalent coverage.
 
+## Named changes and draft recovery
+
+The CLI publishes named heads. The editor still records session checkpoints. Draft recovery is planned.
+
+Keep the FMDB envelope unaware of changes. A program catalog is a build input.
+A workspace catalog adds history records after the program. It ends in an authenticated workspace record.
+For a named head, the last four entries are the program, change (role 17), revision (role 7) and workspace (role 18).
+The change payload contains a nonzero 32-byte ID and the remaining UTF-8 description bytes. Reject NUL and empty descriptions.
+The workspace payload contains the program, head revision, previous workspace and draft keys in that order.
+The last two keys can be zero. Reject a nonzero draft until a draft object is present and verified.
+The implicit base of an unnamed program is the revision of its program key with no parents or change set.
+The first named commit uses this base as its parent. A named head needs an explicit commit or amendment for further edits.
+Do not silently remove its metadata through the unnamed edit path.
+Never insert these records before the files. A metadata edit must preserve file slots and the program key.
+The selective reader follows the workspace key to the program key before reading a file group.
+Verify both object roles and their keys. Reject a program slot outside the catalog or overlapping the history records.
+
+Use the program key as the snapshot in the existing FMSO revision. A revision cannot contain the digest of the file that contains it.
+The revision links its ordered parents and a change record through `change_set`. The change record holds a stable ID and a UTF-8 description.
+Do not derive the ID from the description, file position, branch name or current revision.
+Allocate the ID once at creation. Reuse it for each amendment. Two independent creations must have distinct IDs even if the programs match.
+Keep the caller's choice of identity outside compilation. A repeated build must never allocate a new identity.
+
+The workspace identifies the checked program, selected branch head, previous workspace operation and optional draft.
+Keep revision ancestry separate from the operation chain. Commit B on A, amend B to B2, then commit C.
+The revision path is C → B2 → A. The operation chain also reaches B. Retain the old generation and verify B after restart.
+Amending by dropping the last generation would lose B. Appending B2 with parent B would count the amendment as another logical change.
+Use generation offsets only as lookup hints. Verify the referenced record address so compaction can move it.
+
+Read the last four catalog slots of each generation to check the linear chain. The first generation must be unnamed.
+An amendment keeps the previous change ID and logical parent. A new change names the previous revision as parent.
+Once a change exists, each generation must identify the preceding workspace. Reject missing links and resets.
+Keep the end offset of the logical parent for replay. A code amendment combines the old journal and the new gesture.
+Replay structural changes from the logical parent, then encode against the current physical database and compare the resulting suffix.
+
+### Description-only amendments
+
+Verify the whole-file pin, snapshot, current head and file directory under the same lock as a code edit.
+Reuse the program entries without decoding syntax. The command cannot change code or establish semantic validity.
+On a 590-file compiler database (90,273,442 bytes), five runs on CPU 6 used fresh copies of the same named head.
+With release compilers, median elapsed time fell from 592 to 301 ms. Maxima were 595 and 316 ms.
+Both paths appended 77,262 bytes and produced identical files. The measurement includes both syncs and excludes copying the input.
+
+### Draft recovery
+
+A draft refers to the pinned base revision, a draft identity, an increasing sequence number and the previous draft state.
+Keep incomplete input as bytes with its target ID and selection. Keep the last checked graph distinct from these bytes.
+Do not execute the draft when opening, inspecting, compiling or exporting the published head.
+Autosave can advance the operation chain without changing the branch. A diagnostic result applies only to its exact draft and sequence.
+Save a new edit after Undo as a new successor. Retain abandoned redo states until an explicit retention decision.
+
+Under the writer lock, verify the expected head and draft sequence against the latest authenticated workspace.
+Reject a stale editor without replacing the winning head or clearing the local draft.
+Publish the records and catalog with the same two syncs as an ordinary edit. Report the new whole-file pin only after success.
+After a crash, an older trusted pin authenticates only its prefix. Never trust a newer suffix on the strength of its internal hashes.
+Offer newer draft bytes separately for inspection. Require explicit acceptance before checking or running recovered input.
+
+Acceptance requires restart after each transition, stale concurrent writers, interruption before each sync, and a reader pinned to B.
+Compare compilation and export before and after autosave. Repeat selective lookup after a description-only amendment.
+Check the entire revision and operation paths again after compaction.
+
 ## Persistent record index
 
 FMDB version 2 places one little-endian u32 offset per new record between the last payload and the catalog.

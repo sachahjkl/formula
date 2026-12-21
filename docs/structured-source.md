@@ -77,6 +77,31 @@ If another writer holds the lock or the parent has changed, the command refuses 
 Get the current trusted digest and run `source show` again before retrying.
 Do not replace, rename or modify the database with another tool during publication.
 
+To name a change, start from the original database. Supply a nonempty UTF-8 description:
+
+```sh
+child=$(formula source edit project.fms --in-place --syntax-digest "$pin" --base "$snapshot" \
+  --change "$id=128" --description "Increase the initial capacity")
+formula source inspect project.fms --syntax-digest "$child" --format json
+formula source show project.fms --syntax-digest "$child"
+```
+
+Set `snapshot` to the new snapshot from `show`. To revise the description alone, run:
+
+```sh
+updated=$(formula source edit project.fms --in-place --syntax-digest "$child" --base "$snapshot" \
+  --amend --description "Reserve 128 initial slots")
+formula source previous project.fms --syntax-digest "$updated" -o before-amend.fms
+```
+
+The amendment keeps `change_id` and `parent`. It changes `revision` and `workspace`.
+The `program` key stays the same when only the description changes.
+To amend code, combine `--amend` with an edit. Omit `--description` to keep the current description.
+To create a child, use an edit with `--description` alone. Each creation gets a new ID.
+After the first named change, every edit requires one of these choices. Neither accepts `--step`.
+The `previous` command follows physical generations, including amendments. Use the returned digest to inspect the restored file.
+These commands publish directly to the database. The graphical editor still keeps local checkpoints.
+
 To keep a generation for each change, start from the original database and repeat `--step` in order:
 
 ```sh

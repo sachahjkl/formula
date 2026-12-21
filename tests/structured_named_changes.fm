@@ -1,0 +1,392 @@
+#module structured_named_changes
+
+#import "formula:checker"
+#import "std:bytes"
+#import "std:encoding/base"
+#import "std:encoding/json"
+#import "std:hash/blake3"
+#import "std:lang/source/edit"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:strings"
+#import "std:temporal"
+#import "std:testing"
+#import "std:text/strconv"
+
+Named_Head :: struct {
+	change_id:   string,
+	description: string,
+	revision:    string,
+	parent:      string,
+	program:     string,
+	workspace:   string,
+	index:       string,
+}
+
+run_command :: proc(test: ^testing.T, folder: string, command: []string) -> (report: string, exit_code: int, ok: bool) {
+	log := path.join(folder, "command-output")
+	output, open_error := os.open(log, {.Create, .Trunc, .Write})
+	if !testing.expect_value(test, open_error, os.Error.None) do return
+	defer _ = os.close(output)
+	process, start_error := os.process_start({
+			command     = command,
+			working_dir = folder,
+			stdin       = os.null_file,
+			stdout      = output,
+			stderr      = output,
+			kill_tree   = true,
+		})
+	if !testing.expect_value(test, start_error, os.Error.None) do return
+	defer _ = os.process_close(&process)
+	state, wait_error := os.process_wait(&process, 30 * temporal.Second)
+	if !testing.expect_value(test, wait_error, os.Error.None) {
+		_ = os.process_kill(&process)
+		return
+	}
+	data, read_error := os.read_entire_file(log)
+	if !testing.expect_value(test, read_error, os.Error.None) do return
+	return strings.trim_space(string(data)), state.exit_code, true
+}
+
+invoke :: proc(test: ^testing.T, folder: string, expected: int, words: ..string) -> (report: string, ok: bool) {
+	compiler, found := os.lookup_env("FORMULA_TEST_BIN")
+	if !testing.expect(test, found && path.is_absolute(compiler)) do return
+	command, failure := memory.make_slice_non_zeroed(string, len(words) + 1)
+	if !testing.expect(test, failure == .None) do return
+	defer memory.free_slice(command)
+	command[0] = compiler
+	_ = copy(command[1:], words)
+	report, exit_code, ran := run_command(test, folder, command)
+	return report, ran && testing.expect(test, exit_code == expected, report)
+}
+
+address_name :: proc(name: string) -> bool {
+	digest: blake3.Digest
+	if len(name) != 2 * len(digest) do return false
+	_, error  := base.hex_decode_into(digest, name)
+	canonical := blake3.digest_hex(digest)
+	return error == .None && digest != (blake3.Digest {}) && name == string(canonical[:])
+}
+
+text_field :: proc(object: json.Value, key: string) -> string {
+	field, _ := json.get(object, key)
+	text, _  := json.as_string(field)
+	return text
+}
+
+inspect_head :: proc(test: ^testing.T, folder, file, pin: string) -> (head: Named_Head, ok: bool) {
+	report, inspected := invoke(test, folder, 0, "source", "inspect", file, "--syntax-digest", pin, "--format", "json")
+	if !inspected do return
+	object, parsed := json.parse(report)
+	if !testing.expect(test, parsed.kind == .None, report) do return
+	defer json.destroy(&object)
+
+	for field, position in string.["change_id", "description", "revision", "parent", "program", "workspace", "index_digest"] {
+		destination := [7]^string {&head.change_id, &head.description, &head.revision, &head.parent, &head.program, &head.workspace, &head.index} [position]
+		value       := text_field(object, field)
+		if !testing.expect(test, value != "" if field == "description" else address_name(value), report) do return
+		destination^ = strings.clone(value) or_else ""
+	}
+
+	return head, true
+}
+
+edit_target :: proc(test: ^testing.T, folder, file, pin, value: string, group := "expressions", key := "value") -> (snapshot, id: string, ok: bool) {
+	report, shown := invoke(test, folder, 0, "source", "show", file, "--syntax-digest", pin, "--format", "json")
+	if !shown do return
+	graph, parsed := json.parse(report)
+	if !testing.expect(test, parsed.kind == .None, report) do return
+	defer json.destroy(&graph)
+	snapshot  = strings.clone(text_field(graph, "snapshot")) or_else ""
+	field, _ := json.get(graph, group)
+	items, _ := json.as_array(field)
+
+	for item in items {
+		if text_field(item, key) != value || path.base_name(text_field(item, "path")) != "main.fm" do continue
+		if !testing.expect(test, id == "", "Select one occurrence in main.fm") do return
+		id = strings.clone(text_field(item, "id")) or_else ""
+	}
+
+	return snapshot, id, testing.expect(test, address_name(snapshot) && id != "", report)
+}
+
+replace :: proc(test: ^testing.T, folder, file, pin, snapshot, integer, value: string, expected: int, flags: ..string) -> (report: string, ok: bool) {
+	change := strings.concatenate({integer, "=", value}) or_else ""
+	prefix := ["source", "edit", file, "--in-place", "--syntax-digest", pin, "--base", snapshot, "--change", change]
+	arguments, failure := memory.make_slice_non_zeroed(string, len(prefix) + len(flags))
+	if !testing.expect(test, failure == .None) do return
+	defer memory.free_slice(arguments)
+	_ = copy(arguments, prefix[:])
+	_ = copy(arguments[len(prefix):], flags)
+	return invoke(test, folder, expected, ..arguments)
+}
+
+inspect_file :: proc(test: ^testing.T, folder, file, index: string) -> bool {
+	report, inspected := invoke(test, folder, 0, "source", "inspect", file, "--index-digest", index, "--file-number", "1", "--format", "json")
+	if !inspected do return false
+	object, parsed := json.parse(report)
+	if !testing.expect(test, parsed.kind == .None, report) do return false
+	defer json.destroy(&object)
+	number, _  := json.get(object, "file_number")
+	returns, _ := json.get(object, "returns")
+	return testing.expect(test, path.base_name(text_field(object, "path")) == "main.fm" &&
+		(json.as_i64(number) or_else 0) == 1 && (json.as_i64(returns) or_else 0) == 1, report)
+}
+
+expect_database_unchanged :: proc(test: ^testing.T, file: string, original: []u8) -> bool {
+	current, error := os.read_entire_file(file)
+	if !testing.expect_value(test, error, os.Error.None) do return false
+	defer memory.free_slice(current)
+	return testing.expect(test, bytes.equal(current, original), file)
+}
+
+@(test)
+reject_empty_and_duplicate_descriptions :: proc(test: ^testing.T) {
+	folder, error := os.make_directory_temp("", "formula-named-descriptions-*")
+	if !testing.expect_value(test, error, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+
+	INPUT :: "input.fms"
+	source_file := path.join(folder, "main.fm")
+	source      := "#module app\nmain :: proc() -> int { return 7 }\n"
+	if !testing.expect_value(test, os.write_entire_file(source_file, transmute([]u8) source), os.Error.None) do return
+	pin, frozen := invoke(test, folder, 0, "source", "freeze", "main.fm", "--portable", "--database", "-o", INPUT)
+	if !frozen || !testing.expect(test, address_name(pin), pin) do return
+	if !testing.expect_value(test, os.remove(source_file), os.Error.None) do return
+	snapshot, integer, selected := edit_target(test, folder, INPUT, pin, "7")
+	if !selected do return
+
+	input_file := path.join(folder, INPUT)
+	original, read_error := os.read_entire_file(input_file)
+	if !testing.expect_value(test, read_error, os.Error.None) do return
+	defer memory.free_slice(original)
+
+	// Each invalid command starts from the same unnamed generation.
+	cases := [3]struct { file: string, flags: []string } {
+		{"empty.fms", {"--description="}},
+		{"duplicate.fms", {"--description", "First", "--description", "Second"}},
+		{"empty-amend.fms", {"--amend", "--description="}},
+	}
+
+	for invalid in cases {
+		file := path.join(folder, invalid.file)
+		if !testing.expect_value(test, os.write_entire_file(file, original), os.Error.None) do return
+		report, refused := replace(test, folder, invalid.file, pin, snapshot, integer, "8", 2, ..invalid.flags)
+		if refused do testing.expect(test, strings.contains(report, "description"), report)
+		_ = expect_database_unchanged(test, file, original)
+	}
+
+	named, edited := replace(test, folder, INPUT, pin, snapshot, integer, "8", 0, "--description", "First change")
+	if !edited do return
+	named_base, named_integer, found := edit_target(test, folder, INPUT, named, "8")
+	if !found do return
+	before_amend, amend_error := os.read_entire_file(input_file)
+	if !testing.expect_value(test, amend_error, os.Error.None) do return
+	defer memory.free_slice(before_amend)
+	_, _ = replace(test, folder, INPUT, named, named_base, named_integer, "9", 2, "--amend", "--description=")
+	_    = expect_database_unchanged(test, input_file, before_amend)
+}
+
+@(test)
+named_database_changes :: proc(test: ^testing.T) {
+	folder, error := os.make_directory_temp("", "formula-named-changes-*")
+	if !testing.expect_value(test, error, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+
+	INPUT :: "input.fms"
+	FIRST_DESCRIPTION :: "Adjust \"limit\""
+	NEW_DESCRIPTION :: "Adjust limit after review"
+	source_file := path.join(folder, "main.fm")
+	source      := "#module app\nmain :: proc() -> int { return 7 }\n"
+	if !testing.expect_value(test, os.write_entire_file(source_file, transmute([]u8) source), os.Error.None) do return
+	variants := string.["7", "8", "9", "9", "10"]
+	files    := string.["initial.fms", "first.fms", "amended.fms", "renamed.fms", INPUT]
+	pins: [5]string
+	heads: [5]Named_Head
+
+	initial, frozen := invoke(test, folder, 0, "source", "freeze", "main.fm", "--portable", "--database", "-o", INPUT)
+	if !frozen || !testing.expect(test, address_name(initial), initial) do return
+	pins[0] = initial
+	if !testing.expect_value(test, os.remove(source_file), os.Error.None) do return
+
+	snapshot, integer, found := edit_target(test, folder, INPUT, initial, variants[0])
+	if !found do return
+	diagnostic, refused := replace(test, folder, INPUT, initial, snapshot, integer, variants[1], 1, "--amend")
+	if !refused || !testing.expect(test, strings.contains(diagnostic, "named single-parent change"), diagnostic) do return
+
+	for position in 1..<len(pins) {
+		previous := pins[position - 1]
+		base_snapshot, occurrence, selected := edit_target(test, folder, INPUT, previous, variants[position - 1])
+		if !selected || !testing.expect_value(test, occurrence, integer) do return
+
+		pin: string
+		edited: bool
+		switch position {
+		case 1:
+			pin, edited = replace(test, folder, INPUT, previous, base_snapshot, integer, variants[position], 0, "--description", FIRST_DESCRIPTION)
+		case 2:
+			pin, edited = replace(test, folder, INPUT, previous, base_snapshot, integer, variants[position], 0, "--amend")
+		case 3:
+			pin, edited = invoke(test, folder, 0, "source", "edit", INPUT, "--in-place", "--syntax-digest", previous,
+				"--base", base_snapshot, "--amend", "--description", NEW_DESCRIPTION)
+		case 4:
+			pin, edited = replace(test, folder, INPUT, previous, base_snapshot, integer, variants[position], 0, "--description", NEW_DESCRIPTION)
+		}
+		if !edited || !testing.expect(test, address_name(pin) && pin != previous, pin) do return
+		pins[position]   = pin
+		head, inspected := inspect_head(test, folder, INPUT, pin)
+		if !inspected do return
+		heads[position] = head
+
+		description := FIRST_DESCRIPTION if position <= 2 else NEW_DESCRIPTION
+		if !testing.expect_value(test, head.description, description) do return
+		if position >= 2 {
+			prior := heads[position - 1]
+			if !testing.expect(test, head.revision != prior.revision && head.workspace != prior.workspace &&
+				head.index != prior.index, "An edit creates new revision, workspace and index addresses") do return
+			if !testing.expect_value(test, head.program == prior.program, position == 3) do return
+		}
+		if position == 2 || position == 3 {
+			if !testing.expect_value(test, head.change_id, heads[1].change_id) || !testing.expect_value(test, head.parent, heads[1].parent) do return
+		}
+		if position == 4 {
+			if !testing.expect(test, head.change_id != heads[3].change_id, "A new change with the same description has a new ID") ||
+			!testing.expect_value(test, head.parent, heads[3].revision) do return
+		}
+		if !inspect_file(test, folder, INPUT, head.index) do return
+	}
+
+	current_snapshot, _, current := edit_target(test, folder, INPUT, pins[4], variants[4])
+	if !current do return
+	stale_error, stale_refused := replace(test, folder, INPUT, pins[3], current_snapshot, integer, "12", 1, "--amend")
+	if !stale_refused || !testing.expect(test, strings.contains(stale_error, "digest"), stale_error) do return
+	unnamed_error, unnamed_refused := replace(test, folder, INPUT, pins[4], current_snapshot, integer, "12", 2)
+	if !unnamed_refused || !testing.expect(test, strings.contains(unnamed_error, "description"), unnamed_error) do return
+	current_head, current_inspected := inspect_head(test, folder, INPUT, pins[4])
+	if !current_inspected || !testing.expect(test, current_head == heads[4], "Refused edits leave the authenticated head unchanged") do return
+
+	// Each previous operation restores the physical generation, including superseded revisions.
+	for position := len(pins) - 1; position > 0; position -= 1 {
+		restored, opened := invoke(test, folder, 0, "source", "previous", files[position], "--syntax-digest", pins[position], "-o", files[position - 1])
+		if !opened || !testing.expect_value(test, restored, pins[position - 1]) do return
+		if position > 1 {
+			head, inspected := inspect_head(test, folder, files[position - 1], restored)
+			if !inspected || !testing.expect(test, head == heads[position - 1], files[position - 1]) do return
+		}
+		_, _, selected := edit_target(test, folder, files[position - 1], restored, variants[position - 1])
+		if !selected do return
+	}
+
+	// Start from the same base with the same edit to detect IDs derived from the description or program.
+	independent, edited := replace(test, folder, files[0], initial, snapshot, integer, variants[1], 0, "--description", FIRST_DESCRIPTION)
+	if !edited do return
+	first, inspected := inspect_head(test, folder, files[0], independent)
+	if !inspected || !testing.expect_value(test, first.parent, heads[1].parent) ||
+	!testing.expect_value(test, first.program, heads[1].program) ||
+	!testing.expect(test, first.change_id != heads[1].change_id, "Independent creations have distinct change IDs") do return
+
+	_, exported := invoke(test, folder, 0, "source", "export", INPUT, "--syntax-digest", pins[4], "-o", "exported")
+	if !exported do return
+	text, read_error := os.read_entire_file(path.join(folder, "exported/main.fm"))
+	if !testing.expect_value(test, read_error, os.Error.None) ||
+	!testing.expect(test, bytes.contains(text, transmute([]u8) "return 10"), string(text)) do return
+
+	_, built := invoke(test, folder, 0, "build", INPUT, "--syntax-digest", pins[4], "-o", "named.exe")
+	if !built do return
+	report, result, ran := run_command(test, folder, {path.join(folder, "named.exe")})
+	if ran do testing.expect(test, result == 10, report)
+}
+
+expect_splice_journal :: proc(test: ^testing.T, file, pin: string, expected: []edit.Splice) -> bool {
+	data, error := os.read_entire_file(file)
+	if !testing.expect_value(test, error, os.Error.None) do return false
+	defer memory.free_slice(data)
+	arena, reserved := os.arena_reserve(64 << 20)
+	if !testing.expect(test, reserved, "Reserve the graph arena") do return false
+	defer os.arena_release(arena)
+	graph, opened := checker.read_frozen_syntax(data, pin, memory.arena_allocator(&arena))
+	if !testing.expect(test, opened, "Reopen the authenticated database generation") do return false
+	if !testing.expect_value(test, len(graph.splices), len(expected)) do return false
+
+	for splice, position in expected {
+		if !testing.expect_value(test, graph.splices[position], splice) do return false
+	}
+
+	return true
+}
+
+@(test)
+amend_named_splice_journal :: proc(test: ^testing.T) {
+	PROGRAM :: `#module app
+
+main :: proc() -> int {
+	value := 2
+	value += 3
+	value *= 4
+	return value
+}
+`
+	EXPORTED :: `#module app
+
+main :: proc() -> int {
+	value := 9
+	return value
+}
+`
+	INPUT :: "input.fms"
+	folder, error := os.make_directory_temp("", "formula-named-splices-*")
+	if !testing.expect_value(test, error, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+
+	source_file := path.join(folder, "main.fm")
+	input_file  := path.join(folder, INPUT)
+	if !testing.expect_value(test, os.write_entire_file(source_file, transmute([]u8) PROGRAM), os.Error.None) do return
+	initial, frozen := invoke(test, folder, 0, "source", "freeze", "main.fm", "--portable", "--database", "-o", INPUT)
+	if !frozen || !testing.expect(test, address_name(initial), initial) do return
+	if !testing.expect_value(test, os.remove(source_file), os.Error.None) do return
+
+	initial_base, first_anchor, first_found := edit_target(test, folder, INPUT, initial, "value *= 4", "statements", "text")
+	if !first_found do return
+	first_id, first_valid := strconv.parse_u64(first_anchor, 10)
+	if !testing.expect(test, first_valid && first_id != 0, first_anchor) do return
+	first_delete := strings.concatenate({first_anchor, "=delete"}) or_else ""
+	first, committed := invoke(test, folder, 0, "source", "edit", INPUT, "--in-place", "--syntax-digest", initial,
+		"--base", initial_base, "--description", "Remove redundant updates", "--splice", first_delete)
+	if !committed || !expect_splice_journal(test, input_file, first, { { id = first_id, kind = .Replace } }) do return
+
+	first_base, integer, integer_found := edit_target(test, folder, INPUT, first, "2")
+	if !integer_found do return
+	scalar, amended := replace(test, folder, INPUT, first, first_base, integer, "9", 0, "--amend")
+	if !amended do return
+	_ = expect_splice_journal(test, input_file, scalar, {{id = first_id, kind = .Replace}})
+
+	scalar_base, second_anchor, second_found := edit_target(test, folder, INPUT, scalar, "value += 3", "statements", "text")
+	if !second_found do return
+	second_id, second_valid := strconv.parse_u64(second_anchor, 10)
+	if !testing.expect(test, second_valid && second_id != 0, second_anchor) do return
+	second_delete := strings.concatenate({second_anchor, "=delete"}) or_else ""
+	final, deleted := invoke(test, folder, 0, "source", "edit", INPUT, "--in-place", "--syntax-digest", scalar,
+		"--base", scalar_base, "--amend", "--splice", second_delete)
+	if !deleted do return
+	_ = expect_splice_journal(test, input_file, final, {
+			{id = first_id, kind = .Replace},
+			{id = second_id, kind = .Replace, starts_batch = true},
+		})
+
+	_, exported := invoke(test, folder, 0, "source", "export", INPUT, "--syntax-digest", final, "-o", "exported")
+	if !exported do return
+	text, read_error := os.read_entire_file(path.join(folder, "exported/main.fm"))
+	if !testing.expect_value(test, read_error, os.Error.None) do return
+	defer memory.free_slice(text)
+	testing.expect_value(test, string(text), EXPORTED)
+
+	final_base, _, reopened := edit_target(test, folder, INPUT, final, "9")
+	if !reopened do return
+	original, original_error := os.read_entire_file(input_file)
+	if !testing.expect_value(test, original_error, os.Error.None) do return
+	defer memory.free_slice(original)
+	_, _ = invoke(test, folder, 1, "source", "edit", INPUT, "--in-place", "--syntax-digest", final,
+		"--base", final_base, "--amend", "--splice", first_delete)
+	_ = expect_database_unchanged(test, input_file, original)
+}

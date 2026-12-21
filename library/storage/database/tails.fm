@@ -1,0 +1,153 @@
+#module database
+
+#import "std:bytes"
+#import "std:collections"
+#import "std:hash/blake3"
+#import "std:memory"
+#import "std:os"
+#import "std:sort"
+
+// The last entries of a generation, in catalog order. end is the length of its complete prefix.
+Catalog_Tail :: struct {
+	entries: []Entry,
+	end:     int,
+	@(private) payloads: []u8,
+}
+
+// Release the complete result with the allocator passed to its reader.
+// The entry tables and payloads are read-only. Do not free individual entries or payloads.
+destroy_catalog_tails :: proc(tails: []Catalog_Tail, allocator: Allocator) {
+	for tail in tails {
+		memory.free_slice(tail.entries, allocator)
+		memory.free_slice(tail.payloads, allocator)
+	}
+
+	memory.free_slice(tails, allocator)
+}
+
+@(private)
+record_count_less :: proc "contextless" (left, right: Metadata) -> bool {
+	return left.records < right.records
+}
+
+@(private)
+catalog_record_span :: proc(items: []Metadata, number: int) -> Record_Span {
+	// A generation with no new records does not advance this exclusive bound.
+	position := sort.lower_bound(items, Metadata {records = number + 1}, record_count_less)
+	item     := items[position]
+	local    := number - (item.records - item.added)
+	start    := record_start(item, local)
+	return {item.start + start, record_end(item, local) - start - RECORD}
+}
+
+@(private)
+load_catalog_tails :: proc(
+	history: ^History,
+	file: os.File,
+	data: []u8,
+	width: int,
+	allocator: Allocator,
+) -> (tails: []Catalog_Tail, ok: bool) {
+	items := history.items.data[:history.items.count]
+	result, result_error := memory.make_slice(Catalog_Tail, len(items), allocator)
+	if result_error != .None do return
+	defer if !ok do destroy_catalog_tails(result, allocator)
+	// Catalog validation is complete. Reuse its position table for one-based cache slots.
+	slots := history.positions
+	if width > 0 {
+		for &slot in slots do slot = 0
+	}
+	loaded := collections.array_make(Entry, 0, allocator)
+	defer collections.array_destroy(&loaded)
+	pending := collections.array_make(Record_Span, 0, allocator)
+	defer collections.array_destroy(&pending)
+	keys := collections.array_make(Index, 0, allocator)
+	defer collections.array_destroy(&keys)
+
+	for item, generation in items {
+		tail     := &result[generation]
+		tail.end  = item.start + item.index_start + len(item.tail)
+		selected := min(width, len(item.tail) / 4 - item.added)
+		if selected == 0 do continue
+		suffix := item.tail[len(item.tail) - 4 * selected:]
+		if collections.array_reserve(&pending, selected) != .None do return
+		spans := pending.data[:selected]
+		error: memory.Allocator_Error
+		tail.entries, error = memory.make_slice_non_zeroed(Entry, selected, allocator)
+		if error != .None do return
+		total := 0
+
+		for position in 0..<selected {
+			number := int(bytes.unchecked_get_u32_le(suffix[4 * position:]))
+			slot   := int(slots[number])
+			if slot != 0 {
+				tail.entries[position] = loaded.data[slot - 1]
+				spans[position]        = {}
+				continue
+			}
+			span := catalog_record_span(items, number)
+			spans[position] = span
+			// Distinct indexed spans fit in the file, including the record headers.
+			total += RECORD + span.length
+		}
+
+		if data == nil {
+			tail.payloads, error = memory.make_slice_non_zeroed(u8, total, allocator)
+			if error != .None do return
+		}
+		offset := 0
+
+		for span, position in spans {
+			if span.length == 0 do continue
+			size := RECORD + span.length
+			record: []u8
+			if data != nil {
+				record = data[span.offset:span.offset + size]
+			} else {
+				record = tail.payloads[offset:offset + size]
+				if !read_range(file, span.offset, record) do return
+				offset += size
+			}
+			if int(bytes.unchecked_get_u32_le(record[blake3.DIGEST_SIZE:])) != span.length do return
+			entry := Entry {data = record[RECORD:]}
+			_      = copy(entry.key[:], record[:blake3.DIGEST_SIZE])
+			if collections.array_append(&loaded, entry) != .None do return
+			number       := int(bytes.unchecked_get_u32_le(suffix[4 * position:]))
+			slots[number] = u32(loaded.count)
+			tail.entries[position] = entry
+		}
+
+		if selected < 2 do continue
+		if collections.array_reserve(&keys, selected) != .None do return
+		index := keys.data[:selected]
+
+		for entry, position in tail.entries do index[position] = { entry.key, position }
+
+		if !unique_index(index) do return
+	}
+
+	return result, true
+}
+
+// Read the last min(width, count) entries per generation, oldest first, from authenticated data.
+// Check every index span and catalog number. Check record headers and key uniqueness only within each tail.
+// A zero width returns only the prefix lengths. A negative width is invalid.
+// Keep data alive and unchanged. The entries borrow its payloads. Release the tables with destroy_catalog_tails.
+catalog_tails :: proc(data: []u8, width: int, allocator: Allocator) -> (tails: []Catalog_Tail, ok: bool) {
+	if width < 0 do return
+	history := read_history({}, len(data), allocator, data) or_return
+	defer destroy_history(&history, allocator)
+	return load_catalog_tails(&history, {}, data, width, allocator)
+}
+
+// Read the last min(width, count) entries per generation, oldest first, from an authenticated file.
+// Check every index span and catalog number. Read and check record headers and keys only within each tail.
+// A zero width returns only the prefix lengths. A negative width is invalid.
+// Keep the handle locked until the read returns. length must match the complete file.
+// The result owns the payloads and shares each reused record across generations. Release it with destroy_catalog_tails.
+read_catalog_tails :: proc(file: os.File, length: int, width: int, allocator: Allocator) -> (tails: []Catalog_Tail, ok: bool) {
+	if width < 0 do return
+	history := read_history(file, length, allocator) or_return
+	defer destroy_history(&history, allocator)
+	return load_catalog_tails(&history, file, nil, width, allocator)
+}
