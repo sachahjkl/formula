@@ -680,6 +680,8 @@ Reject unsupported argument shapes before looking up a direct callee. The counti
 Remember a short or empty prefix only when syntax prevents a longer trace. A failed symbol lookup, an expansion
 or a polymorphic callee can change in a sibling file. Never cache those failures or a failed typed capture.
 Use the previous file's rejection order as a hint. Require the exact block slot and unchanged canonical file before skipping.
+Consult that hint before reading the block and its first statement. Check query eligibility before consuming a match.
+The hint can only send a body to ordinary checking. A miss still needs the full signature and local checks before replay.
 A different visit order can lose a hit. It cannot suppress a new block. On a hit, still run the ordinary checker.
 Each child owns its rejection records. Reading the same parent from two children must not consume the parent's cursor.
 Use two 16-bit slots per record. Reserve zero for the end of a chain. If the block or record number exceeds 65535,
@@ -1248,6 +1250,58 @@ The compiler compared 90,200 bindings per child. The fixture compared 668 and em
 Compute each paired difference before taking the median. The difference of the two separate medians can have the opposite sign.
 Both instruction counts fell. The compiler's median incremental time rose slightly. The fixture split evenly between wins and losses.
 These results do not establish an overall speedup.
+
+### Query costs outside block replay
+
+Compare ef8dff9c and the early rejection lookup on the same packs as above.
+Pin the release comparator to core 6. Alternate versions for three sequences per corpus.
+For each incremental child, sum temporary read_cycle_counter intervals in these locations:
+
+- Time track_semantic_queries and finish_semantic_queries separately. The latter runs during indexing.
+- Start at semantic_body. Stop before calling semantic_call_block, entering the single-return path or returning false.
+  Add the time from semantic_call_block entry to semantic_find or an earlier exit.
+  This combined interval includes the rejection lookup in both versions. It excludes trace capture, validation and application.
+- For a single return, start after the statement kind, flags and next link qualify.
+  Stop when semantic_body exits. Include any ordinary check that this path performs internally.
+- Time semantic_condition. Subtract the nested evaluate_condition intervals for that child before taking the median.
+  Only a directive or its logical negation can reach semantic_directive.
+
+The table gives median counter ticks over nine compiler children and fifteen fixture children per version.
+The comparator runs on one thread. Counter reads and instrumentation perturb short paths.
+Adjacent counter reads at semantic_body entry alone cost 139,043 ticks per compiler child before and 137,779 after.
+The early lookup avoids some instrumented calls too. Use these measurements to locate work, not to estimate elapsed savings.
+
+| Interval | Compiler before | Compiler after | Fixture before | Fixture after |
+|---|---:|---:|---:|---:|
+| Query setup | 85,742 | 86,212 | 4,671 | 5,089 |
+| Finalize queries | 11,099 | 10,448 | 2,569 | 2,878 |
+| Select body path and check block eligibility | 1,412,215 | 1,004,993 | 11,330 | 11,045 |
+| Single-return path | 145,011 | 134,207 | 22,553 | 21,890 |
+| Static conditions outside ordinary evaluation | 265,738 | 253,925 | 17,656 | 14,386 |
+
+The compiler visited 6,470 bodies, 371 single returns and 3,905 static conditions per child.
+The fixture visited 76, 10 and 167 respectively. The dominant compiler cost was selecting the body path.
+In ef8dff9c, a cached rejection still read the block, first statement, signature and local counts.
+Now semantic_body checks the file bounds and previous block slot first. A match still requires semantic_query_allowed.
+The single-return path reads the signature and expression by reference. Static conditions bypass directive lookup for unrelated expressions.
+
+Remove all probes. Repeat eight alternating rounds and three separate instructions:u runs as above.
+All 48 compiler and 80 fixture comparisons matched diagnostics, bindings, scope targets and ELF bytes.
+Compiler coverage stayed at 40, 39 and 40 whole bodies with 3,800, 3,735 and 3,800 skipped scans.
+Fixture coverage stayed at 18, 17, 17, 17 and 18 whole bodies with 21 skipped scans per child.
+
+| Median or count | Compiler before | Compiler after | Fixture before | Fixture after |
+|---|---:|---:|---:|---:|
+| Clean check | 162.066 ms | 162.058 ms | 1.544 ms | 1.558 ms |
+| Incremental check | 162.670 ms | 162.641 ms | 1.565 ms | 1.576 ms |
+| Paired check overhead | 0.848 ms | 0.664 ms | 0.028 ms | 0.030 ms |
+| Paired check and index overhead | 0.805 ms | 0.517 ms | 0.033 ms | 0.021 ms |
+| Slower than clean | 22/24 | 19/24 | 21/40 | 21/40 |
+| Extra child bytes through indexing | 58,264 | 58,264 | 12,214 | 12,214 |
+| User instructions per sequence | 75,243,463,161 | 75,242,645,770 | 1,410,527,225 | 1,410,456,009 |
+
+Both sequences executed fewer instructions. The compiler's paired overhead fell, while the fixture's check overhead rose slightly.
+Neither corpus shows a consistent advantage over a clean check.
 
 ### Replay measurements on the compiler
 
