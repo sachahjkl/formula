@@ -647,6 +647,50 @@ One edited return leaves 127 of 128 eligible bodies reusable. Two edits to the s
 Three reads of a constant in another file invalidate two answers. A subsequent overflowing sum must match the fresh diagnostic.
 These counts measure invalidation and replay. They give no timing for the edit itself.
 
+### Local rename, contract checks and the complete Perf report
+
+Compare 1428fb45 with the new checker on the fixed 615-file input above.
+Build both Perf runners with the 1428fb45 release compiler and the same timing output.
+Run the baseline first, then the candidate. Each runner alternates six pairs of fresh and cached builds.
+Use CPU 6 alone or CPUs 0 through 15. Rename `analyzer_registry` to `analyzer_registry_changed`.
+Read the check bands from the finished report. Also time the whole `inspect.compile_frozen` call with a monotonic clock.
+This includes report collection after code generation. It excludes opening FMDB, editing, indexing, comparing bytes and destroying the report.
+
+| Cached build, median ms | 1 thread before / after | 16 threads before / after |
+| --- | ---: | ---: |
+| Resolve declarations | 20.66 / 20.30 | 16.85 / 16.62 |
+| Check procedure bodies | 129.22 / 129.29 | 86.36 / 86.45 |
+| Check contracts | 61.84 / 52.17 | 61.06 / 14.13 |
+| Check warnings | 36.63 / 36.63 | 6.54 / 6.94 |
+| All checks | 259.20 / 249.17 | 182.00 / 135.23 |
+| Load, check and generate | 1585.78 / 1577.78 | 372.29 / 323.70 |
+| Complete report | 2043.17 / 1848.69 | 852.90 / 596.91 |
+
+The candidate's fresh checks took 251.70 and 134.55 ms. Cached runs restored 80 and 44 semantic bodies, respectively.
+The contract walk accounts for most of the check reduction. The cached 16-thread check remains above 50 ms.
+The two separate editor index builds took 272.90 and 271.97 ms before, 272.37 and 276.08 ms after.
+Each runner builds that index only once, outside the pairs. These samples do not demonstrate faster indexing.
+
+In separate 16-thread runs, sample user cycles at 499 Hz over the whole Perf runner.
+The old declaration collector accounted for 6.59% of samples. The new collector fell below the 0.01% report threshold.
+The effect walk took 1.58% and 1.61% of sampled cycles. Parallel discovery reduces elapsed time while workers still perform the walk.
+
+Repeat the six balanced CLI rounds with release builds and caching disabled.
+Each pair gives the baseline, then the candidate. Wins count lower candidate totals.
+
+| Threads | Input | Load ms | Check ms | Total ms | Wins |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1 | Text | 83.5 / 82.5 | 150 / 149 | 1493 / 1536.5 | 2/6 |
+| 1 | FMDB | 170.5 / 164 | 149 / 143 | 1567.5 / 1512.5 | 4/6 |
+| 16 | Text | 19 / 18 | 108 / 107 | 299.5 / 299 | 3/6 |
+| 16 | FMDB | 28.5 / 29 | 107 / 107.5 | 312.5 / 312.5 | 2/6 |
+
+Single-thread totals varied by over 100 ms. At 16 threads FMDB still trails text by 13.5 ms.
+The 48 CLI builds and 48 Perf builds matched their respective executable references.
+All 26 JSON diagnostic events matched across compilers and worker counts.
+Changing a shared alias invalidates two callers of the same procedure, including one with two calls.
+The next check reports no signature invalidations. Rebinding a constant with the same value invalidates two readers.
+
 ### Moving a procedure between compiler modules
 
 Freeze `src/driver` on Linux amd64 with `--release --portable --database`. Use a separate copy for each trial.

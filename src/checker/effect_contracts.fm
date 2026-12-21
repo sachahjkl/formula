@@ -4,6 +4,7 @@
 #import "std:lang/parser"
 #import "std:memory"
 #import "std:slice"
+#import "std:threads"
 
 Effect_Call :: struct {
 	caller:       u32,
@@ -31,13 +32,13 @@ Effect_Node :: struct {
 }
 
 @(private = "file")
-Effect_Walk_Result :: enum { Complete, Opaque, Out_Of_Memory }
+Effect_Walk_Result :: enum { Complete, Opaque, Retry, Out_Of_Memory }
 
 // A procedure literal has its own symbol. An expansion runs in the caller instead.
 @(private = "file")
 effect_body_calls :: proc(p: ^Program, caller: u32, calls: ^collections.Stack(Effect_Call),
 	pending: ^collections.Stack(Effect_Node), defaults: ^collections.Map(Effect_Default, bool),
-	check_allocation, check_nonblocking, require_closed: bool, check_filesystem := false) -> Effect_Walk_Result {
+	check_allocation, check_nonblocking, require_closed: bool, check_filesystem := false, direct_only := false) -> Effect_Walk_Result {
 	symbol := &p.symbols[caller]
 	if symbol.kind != .Proc || !symbol.checked || symbol.removed || symbol.is_foreign || symbol.is_asm || symbol.is_expand || symbol.is_polymorphic || symbol.alias_target != 0 do return .Opaque
 	failure_reporter := p.modules[symbol.module_index].path == "base:prelude" &&
@@ -91,6 +92,11 @@ effect_body_calls :: proc(p: ^Program, caller: u32, calls: ^collections.Stack(Ef
 				instance := &p.expand_instances[binding - EXPAND_SYMBOL_BASE]
 				if !collections.stack_push(pending, Effect_Node { instance.body_file, instance.body_node, item.default_site }) do return .Out_Of_Memory
 				resolution.symbol = instance.macro_sym
+			} else if direct_only {
+				// Value resolution can enter the constant evaluator. Replay that body after the join.
+				complete: bool
+				resolution.symbol, complete = effect_direct_call(p, binding, node.a)
+				if !complete do return .Retry
 			} else {
 				place     := Effect_Place {item.file, item.node}
 				resolution = effect_call_target(p, place, bindings)
@@ -135,6 +141,7 @@ effect_body_calls :: proc(p: ^Program, caller: u32, calls: ^collections.Stack(Ef
 			if mask & (parser.AST_CHILD_A << index) == 0 do continue
 
 			for child := children[index]; child != parser.NO_NODE; child = file.ast.nodes[child].next {
+				if !check_filesystem && parser.node_child_mask(file.ast.nodes[child].kind) == 0 do continue
 				if !collections.stack_push(pending, Effect_Node { item.file, child, item.default_site }) do return .Out_Of_Memory
 			}
 		}
@@ -193,6 +200,110 @@ effect_frontier_calls :: proc(p: ^Program, roots: []u32, effects: []u32,
 	return .Complete
 }
 
+@(private = "file")
+EFFECT_BATCH_SIZE :: u32(64)
+
+@(private = "file")
+Effect_Batch :: struct {
+	calls:    collections.Stack(Effect_Call),
+	complete: bool,
+}
+
+@(private = "file")
+Effect_Wave :: struct {
+	program: ^Program,
+	batches: []Effect_Batch,
+	next:    Atomic(u32),
+}
+
+@(private = "file")
+Effect_Worker :: struct {
+	wave:  ^Effect_Wave,
+	arena: ^memory.Arena,
+	mark:  memory.Arena_Mark,
+}
+
+@(private = "file")
+effect_worker :: proc "contextless" (data: rawptr) {
+	push_context () {
+		worker    := (^Effect_Worker)(data)
+		wave      := worker.wave
+		p         := wave.program
+		allocator := memory.arena_allocator(worker.arena)
+		pending   := collections.stack_make([]Effect_Node {}, allocator)
+		defaults  := collections.map_make(Effect_Default, bool, allocator = allocator)
+
+		for {
+			index := wave.next.add(1, .Relaxed)
+			if int(index) >= len(wave.batches) do return
+			batch      := &wave.batches[index]
+			batch.calls = collections.stack_make([]Effect_Call {}, allocator)
+			first      := 1 + index * EFFECT_BATCH_SIZE
+
+			for caller in first..<min(first + EFFECT_BATCH_SIZE, p.symbol_count) {
+				start  := batch.calls.count
+				status := effect_body_calls(p, caller, &batch.calls, &pending, &defaults, false, false, false, direct_only = true)
+				if status == .Out_Of_Memory do return
+				if status != .Retry do continue
+				pending.count     = 0
+				batch.calls.count = start
+				// Every real edge has a call node. A missing node reserves this caller's position.
+				if !collections.stack_push(&batch.calls, Effect_Call { .caller, node = parser.NO_NODE }) do return
+			}
+
+			batch.complete = true
+		}
+	}
+}
+
+@(private = "file")
+effect_parallel_calls :: proc(p: ^Program, calls: ^collections.Stack(Effect_Call), pending: ^collections.Stack(Effect_Node),
+	defaults: ^collections.Map(Effect_Default, bool), check_allocation, check_nonblocking: bool) -> Effect_Walk_Result {
+	count := int((p.symbol_count - 1 + EFFECT_BATCH_SIZE - 1) / EFFECT_BATCH_SIZE)
+	batches, failure := memory.make_slice(Effect_Batch, count, context.temp_allocator)
+	if failure != .None do return .Opaque
+	defer memory.free(batches, context.temp_allocator)
+	wave := Effect_Wave {program = p, .batches}
+	workers: [MAX_COMPILER_THREADS]Effect_Worker
+	handles: [MAX_COMPILER_THREADS]threads.Thread
+	worker_count := min(count, int(min(p.thread_count, MAX_COMPILER_THREADS)))
+
+	for index in 0..<worker_count {
+		arena, ready := program_worker_arena(p, index)
+		if !ready do return .Opaque
+		workers[index] = {&wave, arena, memory.arena_mark(arena)}
+	}
+
+	defer {
+		for worker in workers[:worker_count] do memory.arena_reset(worker.arena, worker.mark)
+	}
+	spawned := 0
+
+	for index in 1..<worker_count {
+		handle := profile_spawn(p.native_profile, spawned, index, effect_worker, rawptr(&workers[index])) or_break
+		handles[spawned] = handle
+		spawned         += 1
+	}
+
+	main_start := profile_time(p.native_profile)
+	effect_worker(rawptr(&workers[0]))
+	profile_join(p.native_profile, .Check, handles[:spawned], main_start)
+
+	// If scratch space ran out, retry serially before publishing any edges.
+	for batch in batches do if !batch.complete do return .Opaque
+
+	for batch in batches {
+		for call in batch.calls.items[:batch.calls.count] {
+			if call.node == parser.NO_NODE {
+				status := effect_body_calls(p, call.caller, calls, pending, defaults, check_allocation, check_nonblocking, false)
+				if status == .Out_Of_Memory do return status
+			} else if !collections.stack_push(calls, call) do return .Out_Of_Memory
+		}
+	}
+
+	return .Complete
+}
+
 effect_calls :: proc(p: ^Program, sources: []Effect_Source, calls: ^collections.Stack(Effect_Call),
 	check_allocation, check_nonblocking: bool, roots: []u32 = nil, effects: []u32 = nil, check_filesystem := false) -> bool {
 	pending := collections.stack_make([]Effect_Node {}, context.temp_allocator)
@@ -207,6 +318,12 @@ effect_calls :: proc(p: ^Program, sources: []Effect_Source, calls: ^collections.
 	if result == .Opaque {
 		calls.count   = first_call
 		pending.count = 0
+		if !check_filesystem && p.thread_count > 1 && p.symbol_count >= 1024 {
+			result = effect_parallel_calls(p, calls, &pending, &defaults, check_allocation, check_nonblocking)
+			if result == .Out_Of_Memory do return false
+		}
+	}
+	if result == .Opaque {
 
 		for caller in u32(1)..<p.symbol_count {
 			status := effect_body_calls(p, caller, calls, &pending, &defaults, check_allocation, check_nonblocking,
