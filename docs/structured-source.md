@@ -496,7 +496,25 @@ A change to the constant's type or value also invalidates the block. The ordinar
 After an early return, the compiler can also reuse the type checks for integer calculations such as `mask := alignment - 1`
 and `return (value + mask) &~ mask`. The program still computes the result from its arguments.
 For shifts, casts or more than eight nested binary operators, the ordinary checker checks the expression.
-It checks loops, compound assignments and writes through pointers again.
+For a complete body with one `int` parameter and one `int` result, the compiler can reuse a conditional loop:
+
+```formula
+digits :: proc(value: int) -> int {
+    remaining := value
+    count := 1
+    for remaining >= 10 {
+        remaining /= 10
+        count += 1
+    }
+    return count
+}
+```
+
+The loop must be at the top level, after a supported declaration or conditional. Its condition must be a binary expression.
+The compiler restores block scopes, unlabelled `break` and `continue`, early returns and pending writes.
+It can restore `+=` and `/=` on an integer local with an integer literal inside the loop.
+It checks the body again for nested loops, iterators, post statements, external calls, module constants or writes through pointers.
+If another file changes the parameter type, the compiler checks the signature again before restoring any binding.
 For a body containing only `return target(value)`, the compiler checks the call again.
 Inside a larger block, reuse requires direct calls with positional arguments that name parameters or earlier local variables.
 Closures, implicit conversions, omitted arguments and indirect calls still require a statement walk.

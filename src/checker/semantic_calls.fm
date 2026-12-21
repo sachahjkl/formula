@@ -6,7 +6,7 @@
 #import "std:memory"
 
 @(private)
-Semantic_Operation_Kind :: enum u8 { Read, Constant, Call, Declare, Literal, Binary, Condition, Enter, Leave, Else, Join, Write, End_Write, Return }
+Semantic_Operation_Kind :: enum u8 { Read, Constant, Call, Declare, Literal, Binary, Condition, Enter, Leave, Else, Join, Write, End_Write, Return, Loop, Loop_Body, Finish_Loop, Jump }
 
 @(private = "file")
 TRACE_CONDITION_LIMIT :: 8
@@ -89,8 +89,9 @@ semantic_value :: proc(p: ^Program, type: Type_Id) -> Semantic_Value {
 // An incomplete condition never contributes a prefix of one of its arms.
 @(private = "file")
 Semantic_Trace :: struct {
-	external:        bool,
-	callee_rejected: bool,
+	has_loop:         bool,
+	external:         bool,
+	binding_rejected: bool,
 	body:       ^Body_Checker,
 	file:       ^Source_File,
 	base:       u32,
@@ -221,7 +222,7 @@ trace_expression :: proc(trace: ^Semantic_Trace, value: u32) -> bool {
 	if name == "compiles" || primitive_type_lookup(name) != TYPE_INVALID do return false
 	symbol := lookup_module_symbol_in_file(p, body.module_index, body.file_index, name)
 	if symbol == 0 || p.symbols[symbol].kind != .Proc || p.symbols[symbol].is_expand || p.symbols[symbol].is_polymorphic {
-		trace.callee_rejected = true
+		trace.binding_rejected = true
 		return false
 	}
 
@@ -229,19 +230,48 @@ trace_expression :: proc(trace: ^Semantic_Trace, value: u32) -> bool {
 }
 
 @(private = "file")
-trace_statement :: proc(trace: ^Semantic_Trace, current: u32, depth: int) -> bool {
+trace_statement :: proc(trace: ^Semantic_Trace, current: u32, depth: int, in_loop := false) -> bool {
 	nodes     := trace.file.ast.nodes
 	statement := &nodes[current]
+	if statement.kind == .Stmt_For {
+		if depth != 0 || statement.flags != parser.NODE_FLAG_FOR_EXPRESSION ||
+		statement.a != parser.NO_NODE || statement.c != parser.NO_NODE || statement.b == parser.NO_NODE ||
+		nodes[statement.b].kind != .Expr_Binary || nodes[statement.d].kind != .Stmt_Block || nodes[statement.d].flags != 0 do return false
+		if len(trace.operations) == 0 {
+			p         := trace.body.program
+			signature := &p.types[trace.body.proc_type]
+			if signature.field_count != 1 || p.locals[trace.base].type_id != TYPE_INT || signature.kind_data.procedure_returns.type_id != TYPE_INT {
+				// A sibling file can change a type alias without changing this block.
+				trace.binding_rejected = true
+				return false
+			}
+		}
+		if !trace_operation(trace, .Loop, current) || !trace_expression(trace, statement.b) ||
+		!trace_operation(trace, .Loop_Body, current) do return false
+
+		for child := nodes[statement.d].a; child != parser.NO_NODE; child = nodes[child].next {
+			if !trace_statement(trace, child, depth + 1, true) do return false
+		}
+
+		trace.has_loop = true
+		return trace_operation(trace, .Finish_Loop, current)
+	}
 	if statement.flags != 0 do return false
 	#partial switch statement.kind {
+	case .Stmt_Break, .Stmt_Continue:
+		return in_loop && statement.a == 0 && statement.next == parser.NO_NODE && trace_operation(trace, .Jump, current)
 	case .Stmt_Var_Decl:
 		if statement.b != parser.NO_NODE || nodes[statement.a].next != parser.NO_NODE do return false
 		return trace_expression(trace, statement.c) && trace_operation(trace, .Declare, current)
 	case .Stmt_Return:
 		return statement.next == parser.NO_NODE && trace_expression(trace, statement.a) && trace_operation(trace, .Return, current)
 	case .Stmt_Assign:
-		if trace.file.ast.tokens[statement.token].kind != .Assign || nodes[statement.a].kind != .Expr_Ident ||
-		nodes[statement.a].next != parser.NO_NODE do return false
+		if nodes[statement.a].kind != .Expr_Ident || nodes[statement.a].next != parser.NO_NODE do return false
+		operator := trace.file.ast.tokens[statement.token].kind
+		if operator != .Assign {
+			if !in_loop || (operator != .Plus_Assign && operator != .Slash_Assign) || nodes[statement.b].kind != .Expr_Int do return false
+			if len(trace.operations) != 0 && !type_is_integer(trace.body.program, trace.file.node_types[statement.a]) do return false
+		}
 		return trace_expression(trace, statement.b) && trace_operation(trace, .Write, statement.a) && trace_operation(trace, .End_Write, current)
 	case .Stmt_If:
 		if depth >= TRACE_CONDITION_LIMIT || statement.d != parser.NO_NODE || !trace_expression(trace, statement.a) ||
@@ -254,11 +284,11 @@ trace_statement :: proc(trace: ^Semantic_Trace, current: u32, depth: int) -> boo
 				if nodes[arm].flags != 0 || !trace_operation(trace, .Enter, arm) do return false
 
 				for child := nodes[arm].a; child != parser.NO_NODE; child = nodes[child].next {
-					if !trace_statement(trace, child, depth + 1) do return false
+					if !trace_statement(trace, child, depth + 1, in_loop) do return false
 				}
 
 				if !trace_operation(trace, .Leave, arm) do return false
-			} else if !trace_statement(trace, arm, depth + 1) do return false
+			} else if !trace_statement(trace, arm, depth + 1, in_loop) do return false
 		}
 
 		return trace_operation(trace, .Join, current)
@@ -295,11 +325,11 @@ resolve_operations :: proc(body: ^Body_Checker, operations: []Semantic_Operation
 			saved  := operation.data.constant
 			if target.type_id != saved.declared || target.kind_data.constant.value != saved.integer do return
 			resolved[index] = {type_id = saved.checked, .symbol}
-		case .Condition:
+		case .Condition, .Loop_Body:
 			if resolved[index - 1].type_id != TYPE_BOOL do return
 		case .Return:
 			if resolved[index - 1].type_id != expected do return
-		case .Enter, .Leave, .Else, .Join, .End_Write:
+		case .Enter, .Leave, .Else, .Join, .End_Write, .Loop, .Jump, .Finish_Loop:
 		case .Read, .Write:
 			local := operation.data.typed
 			if local.slot >= count do return
@@ -357,6 +387,20 @@ apply_operations :: proc(body: ^Body_Checker, operations: []Semantic_Operation, 
 	for operation, index in operations {
 		node := &file.ast.nodes[operation.node]
 		switch operation.kind {
+		case .Loop:
+			p.semantic_queries.stats.loops += 1
+			body_push_scope(body)
+			if body.flow.on do flow_target_begin(body, operation.node, .Loop)
+		case .Loop_Body:
+			body.loop_depth += 1
+			body_push_scope(body)
+		case .Jump:
+			if body.flow.on do flow_jump(body, node.kind == .Stmt_Continue, node.a, true)
+		case .Finish_Loop:
+			body_pop_scope(body)
+			if body.flow.on do flow_loop_end(body)
+			body.loop_depth -= 1
+			body_pop_scope(body)
 		case .Condition:
 			p.semantic_queries.stats.branches += 1
 			if body.flow.on {
@@ -377,7 +421,11 @@ apply_operations :: proc(body: ^Body_Checker, operations: []Semantic_Operation, 
 				flow_branches_end(body, &branches[depth], node.c != parser.NO_NODE)
 			}
 		case .End_Write:
-			if body.flow.on do flow_write(body, flow_binding_of(body, file.node_symbols[node.a]), node.a)
+			if body.flow.on {
+				written: [4]u32 = ---
+				written[0]      = flow_binding_of(body, file.node_symbols[node.a])
+				flow_assignment(body, node.a, &written, 1, file.ast.tokens[node.token].kind != .Assign)
+			}
 		case .Return:
 			if body.warnings do body.flow.reachable = false
 		case .Constant:
@@ -485,8 +533,8 @@ semantic_call_block :: proc(body: ^Body_Checker, block: u32) -> bool {
 
 		count := trace.count
 		// Short prefixes cost more to validate than to check again. Keep complete bodies of any length.
-		if count == 0 || (stop != parser.NO_NODE && statements < 4) {
-			if !trace.callee_rejected do remember_syntax_rejection(queries, &queries.files[body.file_index], block)
+		if count == 0 || (stop != parser.NO_NODE && (statements < 4 || trace.has_loop)) {
+			if !trace.binding_rejected do remember_syntax_rejection(queries, &queries.files[body.file_index], block)
 			return false
 		}
 		check_stmt(body, block)
@@ -504,6 +552,7 @@ semantic_call_block :: proc(body: ^Body_Checker, block: u32) -> bool {
 		if trace.count != count do return true
 		if _, valid := resolve_operations(body, operations, base, parameters, results.type_id, &scratch, {}); !valid do return true
 		if !trace.external do primitive = primitive_signature(p, base, parameters, results.type_id)
+		if trace.has_loop && primitive.result == 0 do return true
 	}
 	if p.error_count == 0 && p.diagnostic_count == diagnostics && p.cycle_count == cycles && !p.table_full {
 		if shared != nil {

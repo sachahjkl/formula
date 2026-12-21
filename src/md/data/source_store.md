@@ -1605,6 +1605,82 @@ Keep the four cases in the differential corpus. Remove the experimental operatio
 Check both orders again with the production checker on both sequences. The compiler still compares 90,200 bindings per child.
 The repeated fixture hits do not establish how many real loops qualify. Measure that population before extending the checker.
 
+### Conditional loop eligibility
+
+Only retain complete bodies for loop replay. A top-level conditional loop has an explicit block and a binary condition.
+Require a single int parameter and an int result. Recheck the whole signature before publishing any operation.
+Never save a type-based refusal in the syntax rejection list. A sibling file can change a type alias.
+Check the signature before scanning the loop body. A rejected signature must not pay for counting the body at each revision.
+Reject external dependencies, nested loops, labels, post statements, iterators and indirect writes.
+An unlabelled jump must end its statement list inside the loop. Restore the loop scope and body scope separately.
+Use flow_assignment for compound updates to an integer local. It consumes the pending value before recording the new write.
+Allow += and /= only with integer literals. Reuse the ordinary read, write and end-of-write operations.
+On an unsupported arm, roll back the loop as a unit. An earlier independent prefix can still qualify.
+
+The first statement must enter the existing block path through a declaration or conditional.
+Only Stmt_For with NODE_FLAG_FOR_EXPRESSION and a boolean condition qualifies. The body must be an unflagged block.
+The loop opener pushes the outer scope and starts the flow target before the condition.
+Loop_Body increments loop_depth and opens the block scope. Jump uses flow_jump. Finish_Loop pops the block,
+calls flow_loop_end, restores the depth and pops the outer scope. No closure state can enter these primitive traces.
+The second capture pass rejects a call or module constant even if the first pass accepted its syntax.
+Only a nonzero primitive signature permits retention. A mismatch falls back to ordinary checking before any write.
+
+#### Real programs
+
+Freeze the following roots with source freeze --portable at 87aca431. Pass the same path and digest twice to
+the release comparator to maximize possible hits. Count visits to check_statement_for_loop for Stmt_For with
+NODE_FLAG_FOR_EXPRESSION before resolving the condition. This counts visits, including iterable expressions,
+and shared modules can occur in several programs. It does not count distinct source locations.
+
+| Root | Visits | Initial candidates | Retained loops | References | ELF bytes |
+|---|---:|---:|---:|---:|---:|
+| src/driver | 1,674 | 1 | 1 | 90,742 | 11,710,824 |
+| tools/formulatool/src | 804 | 1 | 0 | 27,050 | 4,271,208 |
+| tools/module_run/main.fm | 87 | 0 | 0 | 4,792 | 333,704 |
+| examples/term_demo | 67 | 0 | 0 | 4,110 | 224,040 |
+| examples/inspector | 120 | 0 | 0 | 5,185 | 2,390,792 |
+
+Both candidates count decimal digits with 18 operations. Neither qualified without compound assignments.
+Measure dispatch through completion with two counter reads, one thread on core 6, cache disabled for builds.
+Alternate the two policies and the order of the clean and tracked checks over twelve rounds.
+With primitive signatures enabled, digit_count in library/term/widgets/diagnostic.fm won 12/12 pairs.
+Its median tracked cost fell from 5,889 to 3,842 ticks. tar_decimal_u64_length in library/archive/tar/tar.fm
+won only 3/12 pairs. Its median rose from 4,157 to 4,302. Combining the literal and target into one operation
+gave 7/12 wins. Reading operations by reference gave 2/16. Keep the existing operation layout.
+
+Limit the first policy to the measured int signature. This sample cannot establish a general cost difference between integer widths.
+With the final gate, digit_count won 11/12 pairs. The tracked medians were 5,902 versus 3,972 ticks.
+For the excluded u64 procedure, checking the signature before counting the body reduced the median from 7,117 to 5,615
+across separate runs. Bypassing loop capture entirely took 4,464 ticks in the final run. All twelve refusals cost more.
+Do not treat one hit in 2,752 visits as evidence for a suite-wide speedup.
+
+#### Differential checks
+
+Add loop_digits to the fixture with Count as its input type. Add loop_post with an initializer and a post statement.
+Only the first can qualify. With warnings enabled, check the loop hit sequence 5, 4, 4, 4, 5:
+unchanged int, REBIND selecting u64, stable u64, restored int, stable int. Compare each child with its clean check.
+Ignoring the signature yielded five hits instead of four and different executable bytes. Replacing flow_loop_end
+with flow_stop lost the warning for the overwritten 91. Both mutations failed in debug and release.
+
+Rebuild the six packs as above. All executables returned 53, 53, 49, 53, 53 and 57 in order.
+The five children replayed 5/5/5/4/4 loops. The fixed compiler sequence replayed one loop in each child.
+Compare 87aca431 with the final checker without probes. Alternate the policies in AB, BA, BA, AB order twice.
+Alternate clean-first and reuse-first. All 48 compiler and 80 fixture comparisons matched diagnostics, references,
+scope targets and executable bytes. The fixture compared 683 references and 18,696 bytes per child.
+
+| Median or count | Compiler before | Compiler after | Fixture before | Fixture after |
+|---|---:|---:|---:|---:|
+| Clean check | 164.586 ms | 164.166 ms | 1.638 ms | 1.644 ms |
+| Incremental check | 165.232 ms | 164.725 ms | 1.644 ms | 1.659 ms |
+| Paired check overhead | 0.916 ms | 0.825 ms | 0.019 ms | 0.053 ms |
+| Paired check and index overhead | 1.446 ms | 0.467 ms | 0.014 ms | -0.001 ms |
+| Slower than clean | 15/24 | 13/24 | 20/40 | 22/40 |
+| Extra child bytes through indexing | 46,880 | 46,888 | 3,512 | 3,520 |
+| User instructions per sequence | 75,242,438,993 | 75,242,909,608 | 1,432,890,531 | 1,432,809,037 |
+
+Take instruction medians from three separate clean-first runs. The compiler instruction count rose slightly.
+Timing changes exceed the saving on a single loop. The comparison does not establish an overall acceleration.
+
 ### Replay measurements on the compiler
 
 Use the portable graph from fe4504f1 on workhorse (567 files, 139,313,856 bytes).
