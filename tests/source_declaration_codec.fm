@@ -1,6 +1,7 @@
 #module source_declaration_codec
 
 #import "std:bytes"
+#import "std:compress/lz4"
 #import "std:encoding/base"
 #import "std:hash/blake3"
 #import "std:lang/source"
@@ -62,9 +63,12 @@ graph_declaration_omits_occurrences :: proc(test: ^testing.T) {
 	testing.expect_value(test, len(standalone) - len(encoded), size_of(u32) + 3 * (size_of(u64) + 2 * size_of(u32)))
 	testing.expect_value(test, bytes.unchecked_get_u16_le(encoded[6:]), u16(20))
 	testing.expect(test, bytes.equal(encoded[48:], standalone[48:len(encoded)]), "Keep only roots and spelling")
+	size, size_error := codec.object_size(encoded, pin)
+	testing.expect(test, size_error == .None && size == len(encoded))
 	result, decoded := codec.decode_graph_declaration(encoded, pin, allocator)
 	if !testing.expect_value(test, decoded, codec.Error.None) do return
-	defer memory.free_slice(result.roots, allocator)
+	defer codec.destroy_graph_declaration(&result, allocator)
+	testing.expect(test, raw_data(result.spelling) != raw_data(encoded[64:]))
 	testing.expect_value(test, result.spelling, "x :: 1")
 	testing.expect(test, len(result.roots) == 1 && result.roots[0] == roots[0])
 
@@ -84,6 +88,108 @@ graph_declaration_omits_occurrences :: proc(test: ^testing.T) {
 	bytes.unchecked_put_u64_le(extra[8:], u64(len(extra) - 48))
 	_, extra_error := codec.decode_graph_declaration(extra, repin(extra), allocator)
 	testing.expect_value(test, extra_error, codec.Error.Invalid_Size)
+}
+
+@(test)
+graph_blocks :: proc(test: ^testing.T) {
+	heap    := os.heap_allocator()
+	tracker := memory.tracking_allocator_make(heap, heap)
+	defer memory.tracking_allocator_destroy(&tracker)
+	allocator := memory.tracking_allocator(&tracker)
+	state     := Allocation_Limit {backing = allocator}
+	limited   := Allocator {procedure = transmute(rawptr) limit_allocations, data = &state}
+	roots     := u64.[source.node_identity(1, 7)]
+	original  := source.Graph_Declaration {roots = roots[:], spelling = "word word word word word word word word word word word word"}
+	encoded, pin, failure := codec.encode_graph_declaration(original, allocator)
+	if !testing.expect_value(test, failure, codec.Error.None) do return
+	defer memory.free_slice(encoded, allocator)
+	size, size_error := codec.object_size(encoded, pin)
+	if !testing.expect(test, size_error == .None && size == 64 + len(original.spelling) && len(encoded) < size) do return
+	testing.expect(test, lz4.compress_bound(codec.MAX_OBJECT_SIZE - 48) > codec.MAX_OBJECT_SIZE)
+	end := len(encoded) - blake3.DIGEST_SIZE
+	storage: [256]u8
+	raw := storage[:size]
+	_    = copy(raw[:8], encoded[:8])
+	bytes.unchecked_put_u64_le(raw[8:], u64(size - 48))
+	written, valid := lz4.decompress_block(raw[48:], encoded[48:end])
+	if !testing.expect(test, valid && written == size - 48) do return
+	testing.expect(test, repin(raw) == pin && bytes.equal(encoded[16:48], pin[:]))
+	plain, raw_error := codec.decode_graph_declaration(raw, pin, heap)
+	if !testing.expect_value(test, raw_error, codec.Error.None) do return
+	defer codec.destroy_graph_declaration(&plain, heap)
+	testing.expect(test, plain.spelling == original.spelling && plain.roots[0] == roots[0])
+
+	arena_storage: [512]u8
+	arena := memory.arena_make(arena_storage[:])
+	saved, saved_pin, saved_error := codec.encode_graph_declaration(original, memory.arena_allocator(&arena))
+	testing.expect(test, saved_error == .None && saved_pin == pin && bytes.equal(saved, encoded))
+	testing.expect_value(test, arena.used, len(encoded))
+
+	for limit in 0..<3 {
+		state.remaining      = limit
+		data, digest, error := codec.encode_graph_declaration(original, limited)
+		testing.expect(test, error == .Allocation_Failed && data == nil && digest == (blake3.Digest {}))
+		state.remaining    = limit
+		declared, invalid := codec.decode_graph_declaration(encoded, pin, limited)
+		testing.expect(test, invalid == .Allocation_Failed && declared.roots == nil && declared.spelling == "")
+		testing.expect(test, tracker.live_count == 1 && tracker.bad_free_count == 0)
+	}
+
+	for length in 0..<len(encoded) {
+		_, invalid := codec.decode_graph_declaration(encoded[:length], pin, allocator)
+		testing.expect_value(test, invalid, codec.Error.Invalid_Size)
+	}
+
+	value, decoded := codec.decode_graph_declaration(encoded, pin, allocator)
+	if !testing.expect_value(test, decoded, codec.Error.None) do return
+	defer codec.destroy_graph_declaration(&value, allocator)
+	testing.expect(test, tracker.live_count == 3 && tracker.bad_free_count == 0)
+	stored := len(encoded) - 48
+
+	for length in int.[stored, (stored - blake3.DIGEST_SIZE) * 255 + 1, codec.MAX_OBJECT_SIZE] {
+		bytes.unchecked_put_u32_le(encoded[12:], u32(length))
+		_, invalid := codec.object_size(encoded, pin)
+		testing.expect_value(test, invalid, codec.Error.Invalid_Size)
+	}
+
+	bytes.unchecked_put_u32_le(encoded[12:], u32(size - 48 + 1))
+	_, size_damage := codec.decode_graph_declaration(encoded, pin, {})
+	testing.expect_value(test, size_damage, codec.Error.Invalid_Digest)
+	refresh_block_checksum(encoded)
+	_, mismatch := codec.decode_graph_declaration(encoded, pin, allocator)
+	testing.expect_value(test, mismatch, codec.Error.Invalid_Size)
+	bytes.unchecked_put_u32_le(encoded[12:], u32(size - 48))
+	refresh_block_checksum(encoded)
+	wrong       := pin
+	wrong[0]     = wrong[0] ~ 1
+	_, external := codec.decode_graph_declaration(encoded, wrong, {})
+	testing.expect_value(test, external, codec.Error.Invalid_Digest)
+	// The last literal changes the spelling without invalidating the LZ4 stream.
+	encoded[end - 1] = 'x'
+	_, damaged      := codec.decode_graph_declaration(encoded, pin, {})
+	testing.expect_value(test, damaged, codec.Error.Invalid_Digest)
+	refresh_block_checksum(encoded)
+	_, logical := codec.decode_graph_declaration(encoded, pin, allocator)
+	testing.expect_value(test, logical, codec.Error.Invalid_Digest)
+
+	for &byte in encoded[48:end] do byte = 0
+
+	refresh_block_checksum(encoded)
+	role, inspected := codec.object_kind(encoded, pin)
+	testing.expect(test, inspected == .None && role == codec.GRAPH_DECLARATION_KIND)
+	_, corrupt := codec.decode_graph_declaration(encoded, pin, allocator)
+	testing.expect_value(test, corrupt, codec.Error.Invalid_Size)
+	testing.expect(test, value.spelling == original.spelling && value.roots[0] == roots[0])
+	testing.expect(test, tracker.live_count == 3 && tracker.bad_free_count == 0)
+	bytes.unchecked_put_u16_le(encoded[6:], codec.DECLARATION_KIND)
+	_, forbidden := codec.object_kind(encoded, pin)
+	testing.expect_value(test, forbidden, codec.Error.Invalid_Size)
+}
+
+refresh_block_checksum :: proc(encoded: []u8) {
+	end      := len(encoded) - blake3.DIGEST_SIZE
+	checksum := blake3.hash_bytes(encoded[:end])
+	_         = copy(encoded[end:], checksum[:])
 }
 
 @(test)
@@ -308,8 +414,17 @@ reject_duplicate_addresses_in_wide_units :: proc(test: ^testing.T) {
 	references[32].address = references[0].address
 	_, _, duplicate_error := codec.encode_unit(value, allocator)
 	testing.expect_value(test, duplicate_error, codec.Error.Duplicate_Address)
-	encoded[len(encoded) - 4 - blake3.DIGEST_SIZE] = references[0].address[0]
-	_, duplicate_decode_error := codec.decode_unit(encoded, repin(encoded), allocator)
+	storage: [1536]u8
+	length := int(bytes.unchecked_get_u32_le(encoded[12:]))
+	if !testing.expect(test, length > 0) do return
+	raw := storage[:48 + length]
+	_    = copy(raw[:8], encoded[:8])
+	bytes.unchecked_put_u64_le(raw[8:], u64(length))
+	written, valid := lz4.decompress_block(raw[48:], encoded[48:len(encoded) - blake3.DIGEST_SIZE])
+	if !testing.expect(test, valid && written == length) do return
+	testing.expect(test, repin(raw) == pin)
+	raw[len(raw) - 4 - blake3.DIGEST_SIZE] = references[0].address[0]
+	_, duplicate_decode_error := codec.decode_unit(raw, repin(raw), allocator)
 	testing.expect_value(test, duplicate_decode_error, codec.Error.Duplicate_Address)
 	testing.expect(test, tracker.live_count == 1 && tracker.bad_free_count == 0)
 }
@@ -355,7 +470,7 @@ Allocation_Limit :: struct {
 
 limit_allocations :: proc(data: rawptr, mode: memory.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, location: Source_Place) -> ([]u8, memory.Allocator_Error) {
 	state := (^Allocation_Limit)(data)
-	if mode == .Allocate || mode == .Allocate_Non_Zeroed {
+	if mode == .Allocate || mode == .Allocate_Non_Zeroed || mode == .Resize_Non_Zeroed {
 		if state.remaining == 0 do return nil, .Out_Of_Memory
 		state.remaining -= 1
 	}

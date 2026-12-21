@@ -1,0 +1,125 @@
+#module structured_projection_reuse
+
+named :: #import "structured_named_worker.fm"
+#import "formula:source_view"
+#import "std:devenv/history"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:slice"
+#import "std:testing"
+
+SOURCE :: `#module app
+
+short :: proc() -> int { return 7 }
+
+stable :: proc() -> int {
+	// Première ligne colorée.
+	return (3 + 4)
+}
+
+caller :: proc() -> int { return short() + stable() }
+main :: proc() -> int { return caller() }
+`
+
+heading :: proc(view: source_view.Projection, name: string) -> source_view.Row {
+	for index in view.headings {
+		if index >= 0 && view.rows[index].initial == name do return view.rows[index]
+	}
+
+	return {}
+}
+
+same_rows :: proc(left, right: []source_view.Row) -> bool {
+	if len(left) != len(right) do return false
+
+	for one, index in left {
+		two := right[index]
+		if one.path != two.path || one.initial != two.initial || one.label != two.label || one.text != two.text ||
+		one.indent != two.indent || one.continuation != two.continuation || one.number != two.number ||
+		one.kind != two.kind || one.declaration != two.declaration || one.occurrence != two.occurrence ||
+		one.value != two.value || one.caller != two.caller || !slice.equal(one.runs, two.runs) do return false
+	}
+
+	return true
+}
+
+expect_full_projection :: proc(test: ^testing.T, job: ^source_view.Worker, loc := #caller_location) -> bool {
+	storage := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&storage)
+	allocator := memory.growing_arena_allocator(&storage)
+	state     := history.current(&job.working)
+	fresh, projected := source_view.project_graph(&state.graph, &state.index, job.session.folded, job.session.graph_root,
+		0, 0, job.session.splice_mode, allocator)
+	return testing.expect(test, projected && slice.equal(fresh.headings, job.view.headings) &&
+		same_rows(fresh.rows, job.view.rows) && fresh.root_name == job.view.root_name && fresh.module_name == job.view.module_name,
+		"Match the full projection without a reuse candidate", loc)
+}
+
+@(test)
+reuse_unchanged_rows_across_working_states :: proc(test: ^testing.T) {
+	storage := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&storage)
+	allocator       := memory.growing_arena_allocator(&storage)
+	folder, failure := os.make_directory_temp("", "formula-projection-reuse-*")
+	if !testing.expect_value(test, failure, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	if !testing.expect_value(test, os.write_entire_file(path.join(folder, "main.fm"), transmute([]u8) SOURCE), os.Error.None) do return
+	pin, frozen := named.invoke(test, folder, allocator, 0, "source", "freeze", "main.fm", "--portable", "--database", "-o", named.INPUT)
+	if !frozen do return
+	input := path.join(folder, named.INPUT)
+	job   := source_view.Worker {.input, syntax_digest = pin, in_place = true}
+	job.session.history.allocator = allocator
+	defer source_view.release_working_copy(&job)
+	if !named.request(test, &job, { action = .Load }, allocator) do return
+	stable := heading(job.view, "stable")
+	caller := heading(job.view, "caller")
+	short  := heading(job.view, "short")
+	if !testing.expect(test, stable.occurrence != 0 && short.occurrence != 0 && caller.occurrence != 0) do return
+
+	rename := source_view.Request {action = .Rename, declaration = short.declaration, occurrence = short.occurrence, text = "a_longer_name"}
+	if !named.request(test, &job, rename, allocator) || !expect_full_projection(test, &job) do return
+	testing.expect(test, raw_data(heading(job.view, "stable").runs) == raw_data(stable.runs), "Reuse the unchanged declaration after its byte offset moves")
+	testing.expect(test, raw_data(heading(job.view, "caller").runs) != raw_data(caller.runs), "Rebuild a call that spells the new name")
+
+	fold := source_view.Request {action = .Fold, declaration = stable.declaration}
+	if !named.request(test, &job, fold, allocator) || !expect_full_projection(test, &job) do return
+	folded := heading(job.view, "stable")
+	if !testing.expect(test, raw_data(folded.runs) != raw_data(stable.runs), "Rebuild the folded heading") do return
+	rename.text = "replacement"
+	if !named.request(test, &job, rename, allocator) || !expect_full_projection(test, &job) do return
+	testing.expect(test, raw_data(heading(job.view, "stable").runs) == raw_data(folded.runs), "Reuse the unchanged folded heading")
+
+	undo := source_view.Request {action = .Undo, declaration = short.declaration}
+	redo := source_view.Request {action = .Redo, declaration = short.declaration}
+	if !named.request(test, &job, undo, allocator) || !expect_full_projection(test, &job) ||
+	!named.request(test, &job, redo, allocator) || !expect_full_projection(test, &job) ||
+	!named.request(test, &job, undo, allocator) do return
+	rename.text = "new_branch"
+	if !named.request(test, &job, rename, allocator) || !expect_full_projection(test, &job) do return
+	if !testing.expect(test, !job.draft_redo, "Discard Redo when a new edit replaces it") do return
+	if !named.request(test, &job, fold, allocator) || !expect_full_projection(test, &job) do return
+
+	first_owner := job.views[job.displayed].code_owner
+	rotated     := false
+
+	for index in 0..<24 {
+		rename.text = "rollover_name_one" if index % 2 == 0 else "rollover_name_two"
+		if !named.request(test, &job, rename, allocator) || !expect_full_projection(test, &job) do return
+		rotated = rotated || first_owner != job.views[job.displayed].code_owner
+	}
+
+	testing.expect(test, rotated, "Rotate code arenas when retained display storage reaches its limit")
+	if !named.request(test, &job, { action = .Save_Draft, declaration = short.declaration }, allocator) do return
+
+	resumed := source_view.Worker {.input, syntax_digest = string(job.digest[:]), in_place = true, resume_draft = true}
+	resumed.session.history.allocator = allocator
+	defer source_view.release_working_copy(&resumed)
+	if !named.request(test, &resumed, { action = .Load }, allocator) || !expect_full_projection(test, &resumed) do return
+	if !testing.expect(test, same_rows(job.view.rows, resumed.view.rows), "Resume with equivalent display data in a new workspace") do return
+	before := resumed.view.rows
+	if !named.request(test, &resumed, { action = .Commit, declaration = short.declaration, description = "Rename the helper" }, allocator) do return
+	if !testing.expect(test, resumed.workspace == nil && same_rows(before, resumed.view.rows), "Keep Commit's rows after releasing the checked graph") do return
+	if !named.request(test, &resumed, { action = .Whole_Graph, declaration = short.declaration }, allocator) do return
+	_ = expect_full_projection(test, &resumed)
+}

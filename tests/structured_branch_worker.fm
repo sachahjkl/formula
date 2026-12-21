@@ -1,0 +1,302 @@
+#module structured_branch_worker
+
+named :: #import "structured_named_worker.fm"
+#import "formula:commands"
+#import "formula:source_view"
+#import "std:hash/blake3"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:storage/database"
+#import "std:strings"
+#import "std:testing"
+#import "base:target"
+
+@(private) reports: int
+@(private) reported: [2 * blake3.DIGEST_SIZE]u8
+
+report_digest :: proc(pin: string) {
+	reports += 1
+	_        = copy(reported[:], transmute([]u8) pin)
+}
+
+read_history :: proc(job: ^source_view.Worker) {
+	job.signal.store(2, .Release)
+	source_view.process_history(job)
+}
+
+replace_integer :: proc(test: ^testing.T, job: ^source_view.Worker, previous: u64, text: string, allocator: Allocator) -> bool {
+	row := named.find_integer(job.view, previous)
+	return testing.expect(test, row.occurrence != 0, "Find the integer in the selected branch") &&
+	named.request(test, job, {action = .Replace, declaration = row.declaration, occurrence = row.occurrence, .text}, allocator)
+}
+
+@(test)
+publish_and_reopen_branches_in_the_worker :: proc(test: ^testing.T) {
+	storage := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&storage)
+	allocator       := memory.growing_arena_allocator(&storage)
+	folder, failure := os.make_directory_temp("", "formula-worker-branch-*")
+	if !testing.expect_value(test, failure, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	pin, frozen := named.freeze(test, folder, allocator)
+	if !frozen do return
+	input         := path.join(folder, named.INPUT)
+	initial, read := named.read_generation(test, input, pin, allocator)
+	if !read do return
+	address := blake3.digest_hex(initial.graph.head.address)
+	reports  = 0
+	job     := source_view.Worker {.input, in_place = true, syntax_digest = pin, .report_digest}
+	job.session.history.allocator = allocator
+	defer source_view.release_working_copy(&job)
+	if !named.request(test, &job, { action = .Load }, allocator) ||
+	!named.request(test, &job, {action = .Focus}, allocator) ||
+	!named.request(test, &job, {action = .Statements}, allocator) ||
+	!named.request(test, &job, {action = .Fold}, allocator) do return
+	read_history(&job)
+	if !testing.expect(test, len(job.generations) == 1 && job.session.folded[0] &&
+		job.session.graph_root != 0 && job.session.splice_mode == .Statement) do return
+	job.draft.pending = {number = 1, description = "Obsolete"}
+	job.draft.timed   = true
+	job.draft.input   = {number = 1, description = "Obsolete", immediate = true}
+	job.draft.incoming.store(1, .Release)
+	if !named.request(test, &job, { action = .Create_Branch, branch = "topic", revision = string(address[:]), input_number = 1 }, allocator) do return
+	if !testing.expect(test, reports == 1 && reported == job.digest && job.digest != initial.pin &&
+		job.workspace != nil && !job.session.folded[0] && job.session.graph_root == 0 && job.session.splice_mode == .None &&
+		len(job.generations) == 0 && job.draft.pending.number == 0 && !job.draft.timed && job.draft.floor == 1 &&
+		job.draft.incoming.load(.Acquire) == 0, "Install the clean branch and retire its old view and draft requests") do return
+	source_view.service_drafts(&job)
+	created, checked := named.read_generation(test, input, string(job.digest[:]), allocator)
+	if !checked || !testing.expect(test, created.graph.head.address == initial.graph.head.address && created.graph.head.draft.sequence == 0) do return
+
+	if !replace_integer(test, &job, 2, "7", allocator) do return
+	job.draft.input = {number = 2, description = "Draft topic value", immediate = true}
+	job.draft.incoming.store(1, .Release)
+	source_view.service_drafts(&job)
+	autosaved := job.draft.result.pin
+	if !testing.expect(test, autosaved[0] != 0 && autosaved != job.digest && reported == autosaved &&
+		job.draft.outgoing.load(.Acquire) == 1, "Save a draft before publishing the branch change") do return
+	if !named.request(test, &job, { action = .Commit, description = "Change the topic value", input_number = 2 }, allocator) do return
+	topic, topic_read := named.read_generation(test, input, string(job.digest[:]), allocator)
+	if !topic_read || !named.request(test, &job, { action = .Switch_Branch, branch = "main", input_number = 2 }, allocator) do return
+	if !testing.expect(test, job.digest != autosaved && reported == job.digest && job.draft.pin[0] == 0 &&
+		job.draft.outgoing.load(.Acquire) == 0, "Replace the old autosave result with the confirmed branch pin") do return
+	if !testing.expect(test, named.find_integer(job.view, 2).occurrence != 0, "Restore main's program on switch") do return
+	if !replace_integer(test, &job, 3, "5", allocator) ||
+	!named.request(test, &job, {action = .Commit, description = "Change the main value"}, allocator) do return
+	main, main_read := named.read_generation(test, input, string(job.digest[:]), allocator)
+	if !main_read || !named.request(test, &job, { action = .Merge_Branch, branch = "topic", description = "Combine the values" }, allocator) do return
+	merged, merged_read := named.read_generation(test, input, string(job.digest[:]), allocator)
+	if !merged_read || !testing.expect(test, merged.graph.head.revision.parent == main.graph.head.address &&
+		merged.graph.head.revision.second_parent == topic.graph.head.address && merged.graph.head.change.description == "Combine the values" &&
+		!job.can_amend && !job.dirty && !job.draft_redo && reports == 6 && reported == job.digest, "Publish and report the two-parent merge") do return
+	read_history(&job)
+	rows := job.generations
+	if !testing.expect(test, len(rows) == 7 && rows[1].kind == "branch" && rows[1].branch == "topic" &&
+		rows[2].digest == string(autosaved[:]) && rows[2].kind == "save-draft" &&
+		rows[4].kind == "switch" && rows[4].branch == "main" && rows[6].kind == "merge" && rows[6].description == "Combine the values") do return
+
+	reopened := source_view.Worker {.input, in_place = true, syntax_digest = string(merged.pin[:])}
+	reopened.session.history.allocator = allocator
+	defer source_view.release_working_copy(&reopened)
+	if !named.request(test, &reopened, { action = .Load }, allocator) do return
+	if !testing.expect(test, named.find_integer(reopened.view, 7).occurrence != 0 && named.find_integer(reopened.view, 5).occurrence != 0 &&
+		!reopened.can_amend, "Reopen the merged program with its confirmed pin") do return
+	_, built := named.invoke(test, folder, allocator, 0, "build", named.INPUT, "--syntax-digest", string(merged.pin[:]), "-o", "merged.exe")
+	if !built do return
+	_, ran := named.run_command(test, folder, allocator, {path.join(folder, "merged.exe")}, 48)
+	if !ran || !named.request(test, &reopened, { action = .Create_Branch, branch = "initial-again", revision = string(address[:]) }, allocator) do return
+	older, opened := named.read_generation(test, input, string(reopened.digest[:]), allocator)
+	if !opened do return
+	testing.expect(test, older.graph.head.address == initial.graph.head.address && named.find_integer(reopened.view, 2).occurrence != 0,
+		"Create a branch at a historical revision instead of the current merge")
+}
+
+@(test)
+refuse_branch_actions_until_the_working_copy_is_clean :: proc(test: ^testing.T) {
+	storage := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&storage)
+	allocator       := memory.growing_arena_allocator(&storage)
+	folder, failure := os.make_directory_temp("", "formula-worker-branch-guards-*")
+	if !testing.expect_value(test, failure, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	pin, frozen := named.freeze(test, folder, allocator)
+	if !frozen do return
+	input         := path.join(folder, named.INPUT)
+	branch        := source_view.Request {action = .Create_Branch, branch = "topic"}
+	initial, read := named.read_database(test, input, allocator)
+	if !read do return
+	job := source_view.Worker {.input, in_place = true, syntax_digest = pin}
+	job.session.history.allocator = allocator
+	defer source_view.release_working_copy(&job)
+	if !named.refuse(test, &job, branch, allocator) || !testing.expect(test, strings.contains(job.status, "verified")) do return
+	if !named.request(test, &job, { action = .Load }, allocator) do return
+
+	job.in_place = false
+	refused     := named.refuse(test, &job, branch, allocator)
+	job.in_place = true
+	if !refused do return
+	job.saved = &job.database_head
+	refused   = named.refuse(test, &job, branch, allocator)
+	job.saved = nil
+	if !refused do return
+	unapplied        := branch
+	unapplied.pending = {target = 1, text = "Local input"}
+	if !named.refuse(test, &job, unapplied, allocator) do return
+	if !testing.expect_value(test, job.request.pending, unapplied.pending) do return
+
+	if !replace_integer(test, &job, 2, "8", allocator) do return
+	working := job.working.position
+	rows    := raw_data(job.view.rows)
+	if !named.refuse(test, &job, branch, allocator) ||
+	!testing.expect(test, job.dirty && job.working.position == working && raw_data(job.view.rows) == rows) do return
+	if !named.request(test, &job, { action = .Undo }, allocator) || !named.refuse(test, &job, branch, allocator) do return
+	if !testing.expect(test, job.draft_redo && strings.contains(job.status, "undone")) do return
+	if !named.expect_unchanged(test, &job, initial, allocator) do return
+
+	other := source_view.Worker {.input, in_place = true, syntax_digest = pin}
+	other.session.history.allocator = allocator
+	defer source_view.release_working_copy(&other)
+	if !named.request(test, &other, { action = .Load }, allocator) ||
+	!named.request(test, &other, {action = .Save_Draft, description = "Saved description"}, allocator) do return
+	draft, draft_read := named.read_database(test, input, allocator)
+	if !draft_read || !named.refuse(test, &other, branch, allocator) do return
+	if !testing.expect(test, other.draft_saved && !other.dirty && !other.draft_redo && strings.contains(other.status, "draft")) do return
+	_ = named.expect_unchanged(test, &other, draft, allocator)
+}
+
+@(test)
+retry_a_branch_after_a_locked_writer_restores_its_parent :: proc(test: ^testing.T) {
+	storage := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&storage)
+	allocator       := memory.growing_arena_allocator(&storage)
+	folder, failure := os.make_directory_temp("", "formula-worker-branch-rollback-*")
+	if !testing.expect_value(test, failure, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	pin, frozen := named.freeze(test, folder, allocator)
+	if !frozen do return
+	input := path.join(folder, named.INPUT)
+	job   := source_view.Worker {.input, in_place = true, syntax_digest = pin}
+	job.session.history.allocator = allocator
+	defer source_view.release_working_copy(&job)
+	if !named.request(test, &job, { action = .Load }, allocator) do return
+	arena, reserved := commands.command_arena_reserve()
+	if !testing.expect(test, reserved) do return
+	defer commands.command_arena_release(&arena)
+	update, prepared := commands.prepare_branch({action = .Create, path = input, .pin, branch = "interrupted"}, {}, &arena)
+	if !testing.expect(test, prepared && len(update.suffix) > 4) do return
+	request := source_view.Request {action = .Create_Branch, branch = "retry"}
+	{
+		writer, opened := os.open(input, {.Read, .Write})
+		if !testing.expect_value(test, opened, os.Error.None) do return
+		defer _ = os.close(writer)
+		if !testing.expect(test, os.try_lock_exclusive(writer)) do return
+		// Stop before the catalog length, then restore the file while still holding the lock.
+		partial        := update.suffix[:len(update.suffix) - 4]
+		count, written := os.write_at(writer, partial, i64(len(update.parent)))
+		if !testing.expect(test, written == .None && count == len(partial)) ||
+		!testing.expect_value(test, os.sync(writer), os.Error.None) do return
+		if !named.refuse(test, &job, request, allocator) do return
+		if !testing.expect(test, strings.contains(job.status, "holds the database lock") &&
+			job.publication_error == "" && job.draft.blocked == "" && job.syntax_digest == pin,
+			"Treat an incomplete write under lock as retryable") do return
+		if !testing.expect_value(test, os.truncate(writer, i64(len(update.parent))), os.Error.None) ||
+		!testing.expect_value(test, os.sync(writer), os.Error.None) do return
+		if !testing.expect_value(test, database.check_parent_pin(input, pin), database.Commit_Error.Busy) do return
+	}
+	if !testing.expect_value(test, database.check_parent_pin(input, pin), database.Commit_Error.None) do return
+	if !named.request(test, &job, request, allocator) do return
+	read_history(&job)
+	rows := job.generations
+	if !testing.expect_value(test, len(rows), 2) do return
+	testing.expect(test, rows[1].branch == "retry" && rows[1].kind == "branch" && rows[1].digest == string(job.digest[:]),
+		"Retry successfully without keeping the interrupted generation")
+}
+
+@(test)
+keep_the_previous_view_when_branch_publication_is_refused :: proc(test: ^testing.T) {
+	storage := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&storage)
+	allocator       := memory.growing_arena_allocator(&storage)
+	folder, failure := os.make_directory_temp("", "formula-worker-branch-conflict-*")
+	if !testing.expect_value(test, failure, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	pin, frozen := named.freeze(test, folder, allocator)
+	if !frozen do return
+	input := path.join(folder, named.INPUT)
+	job   := source_view.Worker {.input, in_place = true, syntax_digest = pin, .report_digest}
+	job.session.history.allocator = allocator
+	defer source_view.release_working_copy(&job)
+	reports = 0
+	if !named.request(test, &job, { action = .Load }, allocator) ||
+	!named.request(test, &job, {action = .Focus}, allocator) ||
+	!named.request(test, &job, {action = .Fold}, allocator) do return
+	read_history(&job)
+	rows        := raw_data(job.view.rows)
+	operations  := raw_data(job.generations)
+	arena, root := job.workspace, job.session.graph_root
+
+	if !named.refuse(test, &job, { action = .Switch_Branch, branch = "unknown" }, allocator) do return
+	if !testing.expect(test, strings.contains(job.status, "unknown branch") && job.publication_error == "") do return
+	#if target.OS == .Linux {
+		{
+			lock, opened := os.open(input, {.Read, .Write})
+			if !testing.expect_value(test, opened, os.Error.None) do return
+			defer _ = os.close(lock)
+			if !testing.expect(test, os.try_lock_exclusive(lock)) do return
+			if !named.refuse(test, &job, { action = .Create_Branch, branch = "busy" }, allocator) do return
+			if !testing.expect(test, strings.contains(job.status, "lock") && job.publication_error == "" &&
+				job.workspace == arena && raw_data(job.view.rows) == rows && raw_data(job.generations) == operations,
+				"Keep the old state when a staged branch cannot take the lock") do return
+		}
+	}
+
+	winner := source_view.Worker {.input, in_place = true, syntax_digest = pin}
+	winner.session.history.allocator = allocator
+	defer source_view.release_working_copy(&winner)
+	if !named.request(test, &winner, { action = .Load }, allocator) ||
+	!named.request(test, &winner, {action = .Create_Branch, branch = "winner"}, allocator) do return
+	durable, read := named.read_database(test, input, allocator)
+	if !read || !named.refuse(test, &job, { action = .Create_Branch, branch = "stale" }, allocator) do return
+	if !testing.expect(test, strings.has_prefix(job.status, "Database changed") && job.publication_error == job.status &&
+		job.draft.blocked == job.status && job.syntax_digest == pin && reports == 0 &&
+		job.workspace == arena && raw_data(job.view.rows) == rows && raw_data(job.generations) == operations &&
+		job.session.graph_root == root && job.session.folded[0], "Retain the previous verified state after a physical conflict") do return
+	_ = named.expect_unchanged(test, &job, durable, allocator)
+}
+
+@(test)
+reject_a_merge_that_changes_the_same_occurrence :: proc(test: ^testing.T) {
+	storage := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&storage)
+	allocator       := memory.growing_arena_allocator(&storage)
+	folder, failure := os.make_directory_temp("", "formula-worker-branch-merge-conflict-*")
+	if !testing.expect_value(test, failure, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	pin, frozen := named.freeze(test, folder, allocator)
+	if !frozen do return
+	input := path.join(folder, named.INPUT)
+	job   := source_view.Worker {.input, in_place = true, syntax_digest = pin, .report_digest}
+	job.session.history.allocator = allocator
+	defer source_view.release_working_copy(&job)
+	if !named.request(test, &job, { action = .Load }, allocator) ||
+	!named.request(test, &job, {action = .Create_Branch, branch = "topic"}, allocator) ||
+	!replace_integer(test, &job, 2, "7", allocator) ||
+	!named.request(test, &job, {action = .Commit, description = "Set the topic value"}, allocator) ||
+	!named.request(test, &job, {action = .Switch_Branch, branch = "main"}, allocator) ||
+	!replace_integer(test, &job, 2, "9", allocator) ||
+	!named.request(test, &job, {action = .Commit, description = "Set the main value"}, allocator) do return
+	read_history(&job)
+	rows, generations := raw_data(job.view.rows), raw_data(job.generations)
+	digest        := job.digest
+	durable, read := named.read_database(test, input, allocator)
+	if !read do return
+	reports = 0
+	description :: "Resolve the two values"
+	if !named.refuse(test, &job, { action = .Merge_Branch, branch = "topic", .description }, allocator) do return
+	if !testing.expect(test, strings.contains(job.status, "merge conflict") && job.publication_error == "" &&
+		job.request.description == description && job.digest == digest && reports == 0 &&
+		raw_data(job.view.rows) == rows && raw_data(job.generations) == generations &&
+		named.find_integer(job.view, 9).occurrence != 0, "Keep the program, history and merge input after a logical conflict") do return
+	_ = named.expect_unchanged(test, &job, durable, allocator)
+}

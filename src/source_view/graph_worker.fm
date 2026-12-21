@@ -17,13 +17,13 @@ source_edit :: #import "std:lang/source/edit"
 #import "std:storage/objects"
 #import "std:strings"
 
-@(private = "file")
+@(private)
 Graph_Error :: struct {
 	allocator: Allocator,
 	message:   string,
 }
 
-@(private = "file")
+@(private)
 graph_error :: proc(data: rawptr, record: ^trace.Record) {
 	failure := (^Graph_Error)(data)
 	error   := (^trace.Command_Error)(record.fields)
@@ -97,7 +97,7 @@ graph_input :: proc(job: ^Worker, allocator: Allocator) -> (entry: ^Checkpoint, 
 	current := job.session.current
 	if request.action == .Load {
 		if current != nil do return
-		data = objects.read_bounded(job.input, checker.MAX_FROZEN_BYTES, allocator)
+		data = objects.read_bounded(job.input, database.MAXIMUM_SIZE, allocator)
 		return nil, data, len(data) > 0
 	}
 	if current == nil do return
@@ -216,14 +216,22 @@ select_pending :: proc(view: ^Projection, target: u64) -> bool {
 }
 
 release_working_copy :: proc(job: ^Worker) {
-	release_graphs(job)
+	release_graph_views(job)
 	release_history(job)
 	collections.array_destroy(&job.draft.storage)
 	collections.array_destroy(&job.draft.mailbox)
 	job.restored_description = ""
 	job.restored_field       = {}
+}
 
-	for &slot in job.views do memory.growing_arena_destroy(&slot.storage)
+@(private)
+release_graph_views :: proc(job: ^Worker) {
+	release_graphs(job)
+
+	for &slot in job.views {
+		memory.growing_arena_destroy(&slot.storage)
+		memory.growing_arena_destroy(&slot.code_storage)
+	}
 
 	job.views = {}
 	job.view  = {}
@@ -231,7 +239,11 @@ release_working_copy :: proc(job: ^Worker) {
 
 @(private = "file")
 release_graphs :: proc(job: ^Worker) {
-	for &slot in job.views do slot.state = nil
+	for &slot in job.views {
+		slot.state        = nil
+		slot.code_entries = nil
+		slot.view         = {}
+	}
 
 	database.destroy_session(&job.publications, os.heap_allocator())
 
@@ -332,7 +344,7 @@ update_graph :: proc(job: ^Worker, scratch: Allocator) -> string {
 		state = memory.arena_allocate(arena, Checked_Graph) or_else nil
 		if state == nil do return "Cannot allocate the base graph."
 		if job.in_place {
-			data    = objects.read_bounded(job.input, checker.MAX_FROZEN_BYTES, allocator)
+			data    = objects.read_bounded(job.input, database.MAXIMUM_SIZE, allocator)
 			checked = database.is_database(data)
 			entry   = &job.database_head
 		} else {
@@ -421,6 +433,10 @@ update_graph :: proc(job: ^Worker, scratch: Allocator) -> string {
 	slot     := &job.views[target]
 	view     := slot.view
 	reusable := recording || request.action == .Undo || request.action == .Redo
+	code_entries, code_owner := slot.code_entries, slot.code_owner
+	code_storage: ^memory.Growing_Arena
+	code_mark: memory.Growing_Arena_Mark
+	defer if !accepted && code_storage != nil do memory.growing_arena_reset(code_storage, code_mark)
 	if reusable && slot.state == state && fold_count(&view) == len(view.rows) {
 		select_graph_occurrence(&view, &state.index, root, selection, occurrence)
 	} else {
@@ -429,14 +445,32 @@ update_graph :: proc(job: ^Worker, scratch: Allocator) -> string {
 			target = 1 - job.displayed
 			slot   = &job.views[target]
 		}
-		slot.state = nil
+		slot.state        = nil
+		slot.code_entries = nil
+		slot.view         = {}
 		if slot.storage.backing.procedure == nil do slot.storage = memory.growing_arena_make(os.heap_allocator())
 		memory.growing_arena_clear(&slot.storage)
-		display := memory.growing_arena_allocator(&slot.storage)
+		display    := memory.growing_arena_allocator(&slot.storage)
+		previous   := &job.views[job.displayed]
+		code_owner  = previous.code_owner
+		bank       := &job.views[code_owner]
+		reuse_code := !fresh && previous.state != nil && len(previous.code_entries) != 0 && bank.code_storage.total_allocated < bank.code_limit
+		if !reuse_code {
+			// The visible result cannot borrow from this arena.
+			code_owner = 1 - code_owner
+			bank       = &job.views[code_owner]
+			memory.growing_arena_clear(&bank.code_storage)
+		}
+		code_storage = &bank.code_storage
+		if code_storage.backing.procedure == nil do code_storage^ = memory.growing_arena_make(os.heap_allocator())
+		code_mark = memory.growing_arena_mark(code_storage)
+		code     := Graph_Code_Builder { allocator = memory.growing_arena_allocator(code_storage), previous = previous if reuse_code else nil }
 		prepared: bool
-		view, prepared = project_graph(&state.graph, &state.index, job.session.folded, root, selection, occurrence, mode, display)
+		view, prepared = project_graph(&state.graph, &state.index, job.session.folded, root, selection, occurrence, mode, display, &code)
 		if !prepared do return "Cannot display this graph."
 		if preparation_error := prepare_view(&view, display); preparation_error != "" do return preparation_error
+		code_entries = code.entries
+		if !reuse_code do bank.code_limit = 2 * code_storage.total_allocated
 	}
 	if restoring && !select_pending(&view, restored.target) do return "The saved field has no editable target."
 	digest: blake3.Digest
@@ -482,9 +516,14 @@ update_graph :: proc(job: ^Worker, scratch: Allocator) -> string {
 	if editing && !history.apply(&draft, state) do return "Cannot retain the working change."
 	accepted = true
 	if fresh && job.workspace != nil do release_graphs(job)
-	if request.action == .Fold || root != job.session.graph_root || mode != job.session.splice_mode do job.views[1 - target].state = nil
-	slot.state     = state
-	slot.view      = view
+	if request.action == .Fold || root != job.session.graph_root || mode != job.session.splice_mode {
+		alternate      := &job.views[1 - target]
+		alternate.state = nil
+		alternate.code_entries = nil
+	}
+	slot.state = state
+	slot.view  = view
+	slot.code_entries, slot.code_owner = code_entries, code_owner
 	job.displayed  = target
 	job.workspace  = arena
 	job.working    = draft

@@ -1,0 +1,156 @@
+#module source_view
+
+#import "../checker"
+#import "../commands"
+#import "../ir"
+#import "../trace"
+#import "std:devenv/history"
+#import "std:format"
+#import "std:hash/blake3"
+#import "std:memory"
+#import "std:os"
+#import "std:storage/database"
+
+@(private = "file")
+BRANCH_BUSY :: "Another writer holds the database lock. Retry the publication."
+
+@(private)
+database_branch_action :: proc(action: Action) -> (operation: commands.Branch_Action, ok: bool) {
+	#partial switch action {
+	case .Create_Branch: return .Create, true
+	case .Switch_Branch: return .Switch, true
+	case .Merge_Branch: return .Merge, true
+	}
+	return
+}
+
+@(private = "file")
+branch_conflict :: proc(job: ^Worker, message: string) -> string {
+	job.publication_error = message
+	job.draft.blocked     = message
+	return message
+}
+
+@(private)
+update_branch :: proc(job: ^Worker, operation: commands.Branch_Action, scratch: Allocator) -> string {
+	request := job.request
+	if !job.in_place || job.saved != nil || job.output != "" do return "Open the database in place to change branches."
+	if !job.verified_base || job.session.current == nil || job.syntax_digest == "" do return "Open a verified database before changing branches."
+	if job.publication_error != "" do return job.publication_error
+	if job.draft.blocked != "" do return job.draft.blocked
+	if job.draft_redo do return "Redo or discard the undone changes before changing branches."
+	if job.dirty || job.draft_saved || job.draft.pin[0] != 0 || request.pending != (Pending_Field {}) {
+		return "Commit or discard the draft before changing branches."
+	}
+
+	preparation, reserved := commands.command_arena_reserve()
+	if !reserved do return "Cannot reserve branch preparation storage."
+	defer commands.command_arena_release(&preparation)
+	failure := Graph_Error {allocator = scratch, message = "Cannot prepare the branch operation."}
+	log     := trace.trace_make()
+	_        = trace.add_sink(&log, {kinds = trace.kind_bit(.Command_Error), receive = graph_error, data = &failure})
+	streams := commands.Streams {trace = &log}
+	previous_run, previous_modify := checker.run_on_ir, checker.run_modify_on_ir
+	defer checker.run_on_ir, checker.run_modify_on_ir = previous_run, previous_modify
+	checker.run_on_ir, checker.run_modify_on_ir = ir.interpret_run, ir.interpret_run_modify
+	pin := job.syntax_digest
+	branch := commands.Branch_Request {
+		action = operation, path = job.input, .pin, branch = request.branch, revision = request.revision,
+		description = request.description if operation == .Merge else "",
+	}
+	update, ok := commands.prepare_branch(branch, streams, &preparation)
+	if !ok {
+		#partial switch database.check_parent_pin(job.input, pin) {
+		case .Busy: return BRANCH_BUSY
+		case .Changed: return branch_conflict(job, DRAFT_CONFLICT)
+		}
+		return failure.message
+	}
+
+	arena, opened := new_workspace()
+	if !opened do return "Cannot reserve the branch workspace."
+	next := Graph_View {
+		storage      = memory.growing_arena_make(os.heap_allocator()),
+		code_storage = memory.growing_arena_make(os.heap_allocator()),
+	}
+	installed := false
+	defer if !installed {
+		rejected := arena^
+		commands.command_arena_release(&rejected)
+		memory.growing_arena_destroy(&next.storage)
+		memory.growing_arena_destroy(&next.code_storage)
+	}
+	if len(update.suffix) == 0 || len(update.suffix) > database.MAXIMUM_SIZE - len(update.parent) do return "Invalid branch publication."
+	data, allocated := memory.arena_allocate_slice_uninitialized(arena, u8, len(update.parent) + len(update.suffix))
+	if !allocated do return "Cannot allocate the branch database."
+	split  := copy(data, update.parent)
+	_       = copy(data[split:], update.suffix)
+	digest := blake3.digest_hex(update.digest)
+	state, available := memory.arena_allocate(arena, Checked_Graph)
+	if !available do return "Cannot allocate the branch graph."
+	state.graph, ok = checker.read_working_copy(data, string(digest[:]), arena)
+	if !ok || state.graph.head.draft.sequence != 0 do return "Cannot verify the staged branch."
+	state.index, ok = commands.graph_index(&state.graph, job.input, streams, arena)
+	if !ok do return failure.message
+	working, kept := history.open(state, memory.arena_allocator(arena))
+	if !kept do return "Cannot allocate the branch working copy."
+	display      := memory.growing_arena_allocator(&next.storage)
+	code         := Graph_Code_Builder {allocator = memory.growing_arena_allocator(&next.code_storage)}
+	next.view, ok = project_graph(&state.graph, &state.index, nil, 0, 0, 0, .None, display, &code)
+	if !ok do return "Cannot display the selected branch."
+	if error := prepare_view(&next.view, display); error != "" do return error
+	next.state, next.code_entries = state, code.entries
+	next.code_limit = 2 * next.code_storage.total_allocated
+
+	number   := job.session.current.number + 1 if operation == .Merge else 1
+	revision := format.to_string("{}   /   Revision {}", next.view.module_name, number, allocator = scratch)
+	if revision == "" do return "Cannot allocate the branch revision label."
+	folds     := job.session.folded
+	new_folds := len(folds) < len(next.view.headings)
+	fold_allocator := job.session.history.allocator
+	if new_folds {
+		error: memory.Allocator_Error
+		folds, error = memory.make_slice(bool, len(next.view.headings), fold_allocator)
+		if error != .None do return "Cannot allocate branch fold state."
+	}
+	defer if !installed && new_folds do memory.free_slice(folds, fold_allocator)
+
+	switch database.commit(job.input, update.parent, update.suffix) {
+	case .None:
+	case .Busy: return BRANCH_BUSY
+	case .Changed: return branch_conflict(job, DRAFT_CONFLICT)
+	case .Recovery_Required: return branch_conflict(job, "Run source recover with the last trusted digest.")
+	case: return "Cannot publish the branch operation."
+	}
+
+	// No preparation step can fail after publication.
+	installed = true
+	release_graph_views(job)
+	release_history(job)
+	job.views[0]  = next
+	job.displayed = 0
+	job.workspace, job.working = arena, working
+	job.database_head   = {.number, analysis = {status = "Check passed"}}
+	job.session.current = &job.database_head
+	memory.zero_slice(folds)
+	job.session.folded = folds
+	job.session.graph_root, job.session.splice_mode = 0, .None
+	job.view, job.revision, job.redo = next.view, revision, "Redo"
+	job.status        = "Database up to date."
+	job.digest        = digest
+	job.syntax_digest = string(job.digest[:])
+	head         := &state.graph.head
+	job.can_amend = head.change.id != (blake3.Digest {}) && head.revision.second_parent == (blake3.Digest {})
+	job.draft_saved = false
+	job.restored_description, job.restored_field = "", {}
+	invalidate_draft(job, request.input_number)
+	job.draft.pending = {}
+	job.draft.timed   = false
+	job.draft.input   = {}
+	job.draft.incoming.store(0, .Release)
+	// The projection request excludes reads of results for the previous branch.
+	job.draft.result = {}
+	job.draft.outgoing.store(0, .Release)
+	if job.report_digest != nil do job.report_digest(string(job.digest[:]))
+	return ""
+}

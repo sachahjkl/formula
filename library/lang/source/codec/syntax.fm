@@ -2,6 +2,7 @@
 
 #import "base:intrinsics"
 #import "std:bytes"
+#import "std:collections"
 #import "std:hash/blake3"
 #import "std:lang/source"
 #import "std:memory"
@@ -12,8 +13,6 @@ SYNTAX_KIND :: u16(16)
 @(private = "file")
 SYNTAX_FIELDS_SIZE :: 8 * size_of(u32)
 @(private = "file")
-EXPANDED_TOKEN_SIZE :: 3 * size_of(u32) + size_of(u16)
-@(private = "file")
 TOKEN_HEADER_SIZE :: 2
 @(private = "file")
 TOKEN_CATEGORY_BASE :: u16(source.Token_Category.End_Of_File)
@@ -23,15 +22,20 @@ TOKEN_ID_DELTA :: u8(0x80)
 @(private = "file")
 TOKEN_GEOMETRY_ESCAPE :: u8(15)
 @(private = "file")
-EXPANDED_NODE_SIZE :: 10 * size_of(u32) + size_of(u16) + size_of(u64)
+NODE_SHAPE_WIDTH :: 3
 @(private = "file")
-NODE_HEADER_SIZE :: 2 * size_of(u16)
+NODE_MASK_BITS :: 11
 @(private = "file")
-NODE_WIDE :: u16(0x800)
+NODE_MASK :: u16((1 << NODE_MASK_BITS) - 1)
+@(private = "file")
+NODE_CATEGORY_BASE :: u16(source.Node_Category.Invalid)
+@(private = "file")
+NODE_SHAPE_DOMAIN :: (int(source.Node_Category.Expr_Block) - int(NODE_CATEGORY_BASE) + 1) << NODE_MASK_BITS
+#assert(NODE_SHAPE_DOMAIN <= 1 << (8 * NODE_SHAPE_WIDTH))
 @(private = "file")
 SYNTAX_OPTIONS_MASK :: u32(0x3f)
 @(private = "file")
-SYNTAX_COMPACT_TOKENS :: u32(0x8000_0000)
+INLINE_SYNTAX_VISITS :: 64
 
 @(private = "file")
 Syntax_Token_Position :: struct {
@@ -44,9 +48,20 @@ Syntax_Token_Layout :: struct {
 	gap, identity_delta: i64,
 }
 
+@(private = "file")
+Syntax_Node_Position :: struct {
+	token, start, end: u32,
+}
+
+@(private = "file")
+Syntax_Node_Codes :: struct {
+	values: [NODE_MASK_BITS]u64,
+	count:  int,
+}
+
 // Encodes the syntax of one file in encounter order. The caller owns the bytes in allocator.
 encode_syntax :: proc(value: source.Syntax, allocator: Allocator) -> (encoded: []u8, digest: blake3.Digest, error: Error) {
-	if !syntax_counts_valid(u64(len(value.tokens)), u64(len(value.nodes))) do return nil, {}, .Invalid_Size
+	if !syntax_counts_valid(u64(len(value.tokens)), u64(len(value.nodes)), value.options, SYNTAX_FIELDS_SIZE) do return nil, {}, .Invalid_Size
 	if allocator.procedure == nil do return nil, {}, .Allocation_Failed
 	if validation_error := validate_syntax(value, allocator); validation_error != .None do return nil, {}, validation_error
 
@@ -59,9 +74,30 @@ encode_syntax :: proc(value: source.Syntax, allocator: Allocator) -> (encoded: [
 		position        = {end = token.start + token.length, next_identity = token.identity + 1}
 	}
 
-	for &node, slot in value.nodes do payload_length += node_size(node_mask(&node, u32(slot)))
+	shapes := collections.Map(u32, u32) {.allocator}
+	defer collections.map_destroy(&shapes)
+	node_position: Syntax_Node_Position
 
-	if payload_length > MAX_OBJECT_SIZE - HEADER_SIZE do return nil, {}, .Invalid_Size
+	for &node, slot in value.nodes {
+		mask := node_mask(&node, u32(slot))
+		key  := node_shape_key(node.category, mask)
+		number, known := collections.map_get(&shapes, key)
+		if !known {
+			number = u32(shapes.count)
+			if collections.map_set(&shapes, key, number) != .None do return nil, {}, .Allocation_Failed
+		}
+		payload_length += bytes.uleb128_encoded_length(u64(number))
+		codes := syntax_node_codes(&node, mask, u32(slot), node_position)
+
+		for code in codes.values[:codes.count] do payload_length += bytes.uleb128_encoded_length(code)
+
+		advance_node_position(&node_position, &node)
+	}
+
+	shape_bytes    := shapes.count * NODE_SHAPE_WIDTH
+	payload_length += bytes.uleb128_encoded_length(u64(shapes.count)) + shape_bytes
+
+	if !syntax_counts_valid(u64(len(value.tokens)), u64(len(value.nodes)), value.options, payload_length) do return nil, {}, .Invalid_Size
 	result, allocation_error := allocate_object(SYNTAX_KIND, payload_length, allocator)
 	if allocation_error != .None do return nil, {}, allocation_error
 	writer := bytes.writer_make(result[HEADER_SIZE:])
@@ -70,7 +106,7 @@ encode_syntax :: proc(value: source.Syntax, allocator: Allocator) -> (encoded: [
 	_       = bytes.write_u32_le(&writer, value.root)
 	_       = bytes.write_u32_le(&writer, value.analysis)
 	_       = bytes.write_u32_le(&writer, value.error_token)
-	_       = bytes.write_u32_le(&writer, value.options | SYNTAX_COMPACT_TOKENS)
+	_       = bytes.write_u32_le(&writer, value.options)
 	_       = bytes.write_u32_le(&writer, u32(len(value.tokens)))
 	_       = bytes.write_u32_le(&writer, u32(len(value.nodes)))
 
@@ -81,32 +117,38 @@ encode_syntax :: proc(value: source.Syntax, allocator: Allocator) -> (encoded: [
 		position = {end = token.start + token.length, next_identity = token.identity + 1}
 	}
 
-	for &node, slot in value.nodes {
-		mask := node_mask(&node, u32(slot))
-		_     = bytes.write_u16_le(&writer, u16(node.category))
-		_     = bytes.write_u16_le(&writer, mask)
-		if mask & 1 != 0 do write_node_field(&writer, mask, node.identity)
-		if mask & 2 != 0 do _ = bytes.write_u64_le(&writer, node.flags)
-		if node.token != 0 do write_node_field(&writer, mask, node.token)
+	_      = bytes.write_uleb128(&writer, u64(shapes.count))
+	table := writer.data[writer.position:writer.position + shape_bytes]
 
-		for operand in node.operands {
-			if operand != 0 do write_node_field(&writer, mask, operand)
-		}
-
-		if node.next != 0 do write_node_field(&writer, mask, node.next)
-		if node.start != 0 do write_node_field(&writer, mask, node.start)
-		if node.end != 0 do write_node_field(&writer, mask, node.end)
-		if node.attributes != 0 do write_node_field(&writer, mask, node.attributes)
+	for shape in shapes.entries {
+		if shape.state != .Occupied do continue
+		bytes.unchecked_put_u24_le(table[int(shape.value) * NODE_SHAPE_WIDTH:], shape.key)
 	}
 
-	return result, seal_object(result), .None
+	writer.position += shape_bytes
+
+	node_position = {}
+
+	for &node, slot in value.nodes {
+		mask      := node_mask(&node, u32(slot))
+		number, _ := collections.map_get(&shapes, node_shape_key(node.category, mask))
+		_      = bytes.write_uleb128(&writer, u64(number))
+		codes := syntax_node_codes(&node, mask, u32(slot), node_position)
+
+		for code in codes.values[:codes.count] do _ = bytes.write_uleb128(&writer, code)
+
+		advance_node_position(&node_position, &node)
+	}
+
+	return seal_graph_object(result, allocator)
 }
 
 // Verifies the external digest and copies the syntax into allocator.
 // Destroy a successful result with destroy_syntax. An error returns a zero value.
 decode_syntax :: proc(encoded: []u8, expected_digest: blake3.Digest, allocator: Allocator) -> (value: source.Syntax, error: Error) {
-	payload, envelope_error := object_payload(encoded, expected_digest, SYNTAX_KIND, SYNTAX_FIELDS_SIZE)
+	payload, owned, envelope_error := graph_payload(encoded, expected_digest, SYNTAX_KIND, SYNTAX_FIELDS_SIZE, allocator)
 	if envelope_error != .None do return {}, envelope_error
+	defer if owned != nil do memory.free_slice(owned, allocator)
 	reader := bytes.reader_make(payload)
 	result: source.Syntax
 	result.origin, _        = bytes.read_u32_le(&reader)
@@ -114,14 +156,13 @@ decode_syntax :: proc(encoded: []u8, expected_digest: blake3.Digest, allocator: 
 	result.root, _        = bytes.read_u32_le(&reader)
 	result.analysis, _    = bytes.read_u32_le(&reader)
 	result.error_token, _ = bytes.read_u32_le(&reader)
-	wire_options, _      := bytes.read_u32_le(&reader)
+	result.options, _     = bytes.read_u32_le(&reader)
 	token_count, _       := bytes.read_u32_le(&reader)
 	node_count, _        := bytes.read_u32_le(&reader)
-	if !syntax_counts_valid(u64(token_count), u64(node_count)) ||
-	u64(token_count) * TOKEN_HEADER_SIZE + u64(node_count) * NODE_HEADER_SIZE > u64(bytes.reader_remaining(&reader)) do return {}, .Invalid_Size
-	if object_digest(encoded) != expected_digest do return {}, .Invalid_Digest
-	if wire_options & SYNTAX_COMPACT_TOKENS == 0 do return {}, .Unsupported_Schema
-	result.options = wire_options & ~SYNTAX_COMPACT_TOKENS
+	minimum := u64(token_count) * TOKEN_HEADER_SIZE + u64(node_count) + 1 + NODE_SHAPE_WIDTH
+	if !syntax_counts_valid(u64(token_count), u64(node_count), result.options, len(payload)) ||
+	minimum > u64(bytes.reader_remaining(&reader)) do return {}, .Invalid_Size
+	if owned == nil && object_digest(encoded) != expected_digest do return {}, .Invalid_Digest
 	if allocator.procedure == nil do return {}, .Allocation_Failed
 
 	complete := false
@@ -129,9 +170,6 @@ decode_syntax :: proc(encoded: []u8, expected_digest: blake3.Digest, allocator: 
 	allocation_error: memory.Allocator_Error
 	result.tokens, allocation_error = memory.make_slice_non_zeroed(source.Syntax_Token, int(token_count), allocator)
 	if allocation_error != .None do return {}, .Allocation_Failed
-	result.nodes, allocation_error = memory.make_slice_non_zeroed(source.Syntax_Node, int(node_count), allocator)
-	if allocation_error != .None do return {}, .Allocation_Failed
-
 	position: Syntax_Token_Position
 
 	for &token in result.tokens {
@@ -141,38 +179,28 @@ decode_syntax :: proc(encoded: []u8, expected_digest: blake3.Digest, allocator: 
 		position = {end = token.start + token.length, next_identity = token.identity + 1}
 	}
 
-	offset := reader.position
+	shapes, shape_error := read_syntax_node_shapes(&reader, node_count)
+	if shape_error != .None do return {}, shape_error
+	result.nodes, allocation_error = memory.make_slice_non_zeroed(source.Syntax_Node, int(node_count), allocator)
+	if allocation_error != .None do return {}, .Allocation_Failed
+	shape_count := u64(len(shapes) / NODE_SHAPE_WIDTH)
+	next_shape: u64
+	node_position: Syntax_Node_Position
 
 	for &node, slot in result.nodes {
-		if len(payload) - offset < NODE_HEADER_SIZE do return {}, .Invalid_Size
-		mask := bytes.unchecked_get_u16_le(payload[offset + 2:])
-		if mask & 0xf000 != 0 do return {}, .Invalid_Range
-		size := node_size(mask)
-		if size > len(payload) - offset do return {}, .Invalid_Size
-		record       := payload[offset:offset + size]
-		offset       += size
-		node.category = source.Node_Category(bytes.unchecked_get_u16_le(record))
-		cursor       := NODE_HEADER_SIZE
-		node.identity = u32(slot)
-		if mask & 1 != 0 do node.identity = read_node_field(record, &cursor, mask, 1)
-		node.flags = 0
-		if mask & 2 != 0 {
-			node.flags = bytes.unchecked_get_u64_le(record[cursor:])
-			cursor    += 8
-		}
-		node.token       = read_node_field(record, &cursor, mask, 4)
-		node.operands[0] = read_node_field(record, &cursor, mask, 8)
-		node.operands[1] = read_node_field(record, &cursor, mask, 16)
-		node.operands[2] = read_node_field(record, &cursor, mask, 32)
-		node.operands[3] = read_node_field(record, &cursor, mask, 64)
-		node.next        = read_node_field(record, &cursor, mask, 128)
-		node.start       = read_node_field(record, &cursor, mask, 256)
-		node.end         = read_node_field(record, &cursor, mask, 512)
-		node.attributes  = read_node_field(record, &cursor, mask, 1024)
-		if node_mask(&node, u32(slot)) != mask do return {}, .Invalid_Range
+		number, failure := read_syntax_varint(&reader)
+		if failure != .None do return {}, failure
+		if number >= shape_count || number > next_shape do return {}, .Invalid_Range
+		if number == next_shape do next_shape += 1
+		key := bytes.unchecked_get_u24_le(shapes[int(number) * NODE_SHAPE_WIDTH:])
+		decoded, node_error := read_syntax_node(&reader, key, u32(slot), node_position)
+		if node_error != .None do return {}, node_error
+		node = decoded
+		advance_node_position(&node_position, &node)
 	}
 
-	if offset != len(payload) do return {}, .Invalid_Size
+	if bytes.reader_remaining(&reader) != 0 do return {}, .Invalid_Size
+	if next_shape != shape_count do return {}, .Invalid_Range
 
 	if validation_error := validate_syntax(result, allocator); validation_error != .None do return {}, validation_error
 	complete = true
@@ -187,10 +215,18 @@ destroy_syntax :: proc(value: ^source.Syntax, allocator: Allocator) {
 }
 
 @(private = "file")
-syntax_counts_valid :: proc "contextless" (tokens, nodes: u64) -> bool {
-	available :: u64(MAX_OBJECT_SIZE - HEADER_SIZE - SYNTAX_FIELDS_SIZE)
-	return tokens > 0 && nodes > 1 && tokens <= available / EXPANDED_TOKEN_SIZE &&
-	nodes <= (available - tokens * EXPANDED_TOKEN_SIZE) / EXPANDED_NODE_SIZE
+syntax_counts_valid :: proc "contextless" (tokens, nodes: u64, options: u32, payload_length: int) -> bool {
+	// Reserve the expanded payload for either representation so both accept the same graph.
+	if payload_length > MAX_OBJECT_SIZE - HEADER_SIZE do return false
+	available   := u64(MAX_OBJECT_SIZE - HEADER_SIZE - payload_length)
+	token_bytes := u64(size_of(source.Syntax_Token))
+	node_bytes  := u64(size_of(source.Syntax_Node))
+	// Sparse IDs can require both indexes at once. The shape table borrows the input.
+	if options & source.EXPLICIT_TOKEN_IDS != 0 do token_bytes += size_of(u64)
+	if options & source.EXPLICIT_NODE_IDS != 0 do node_bytes += size_of(u64)
+	if nodes > INLINE_SYNTAX_VISITS do node_bytes += size_of(Syntax_Visit)
+	return tokens > 0 && nodes > 1 && tokens <= available / token_bytes &&
+	nodes <= (available - tokens * token_bytes) / node_bytes
 }
 
 @(private = "file")
@@ -223,11 +259,11 @@ write_syntax_token :: proc "contextless" (writer: ^bytes.Byte_Writer, layout: Sy
 }
 
 @(private = "file")
-read_syntax_token_varint :: proc "contextless" (reader: ^bytes.Byte_Reader) -> (value: u64, error: Error) {
+read_syntax_varint :: proc "contextless" (reader: ^bytes.Byte_Reader) -> (value: u64, error: Error) {
 	start         := reader.position
 	decoded, read := bytes.read_uleb128(reader)
 	if !read do return 0, .Invalid_Size
-	if reader.position - start != bytes.uleb128_encoded_length(decoded) do return 0, .Invalid_Range
+	if reader.position - start > 1 && reader.data[reader.position - 1] == 0 do return 0, .Invalid_Range
 	return decoded, .None
 }
 
@@ -241,7 +277,7 @@ read_syntax_token :: proc "contextless" (reader: ^bytes.Byte_Reader, position: S
 
 	gap := i64(header[1] & TOKEN_GEOMETRY_ESCAPE)
 	if gap == i64(TOKEN_GEOMETRY_ESCAPE) {
-		raw, failure := read_syntax_token_varint(reader)
+		raw, failure := read_syntax_varint(reader)
 		if failure != .None do return {}, failure
 		gap = bytes.zigzag_decode(raw)
 		if gap >= 0 && gap < i64(TOKEN_GEOMETRY_ESCAPE) do return {}, .Invalid_Range
@@ -251,7 +287,7 @@ read_syntax_token :: proc "contextless" (reader: ^bytes.Byte_Reader, position: S
 	available := u64(source_length - start)
 	length    := u64(header[1] >> 4)
 	if length == u64(TOKEN_GEOMETRY_ESCAPE) {
-		extra, failure := read_syntax_token_varint(reader)
+		extra, failure := read_syntax_varint(reader)
 		if failure != .None do return {}, failure
 		if extra > available do return {}, .Invalid_Range
 		length += extra
@@ -260,7 +296,7 @@ read_syntax_token :: proc "contextless" (reader: ^bytes.Byte_Reader, position: S
 
 	identity := i64(position.next_identity)
 	if header[0] & TOKEN_ID_DELTA != 0 {
-		raw, failure := read_syntax_token_varint(reader)
+		raw, failure := read_syntax_varint(reader)
 		if failure != .None do return {}, failure
 		delta := bytes.zigzag_decode(raw)
 		if delta == 0 || delta < -identity || delta > i64(source.MAX_LOCAL_ID) - identity do return {}, .Invalid_Identity
@@ -273,41 +309,102 @@ read_syntax_token :: proc "contextless" (reader: ^bytes.Byte_Reader, position: S
 
 @(private = "file")
 node_mask :: proc "contextless" (node: ^source.Syntax_Node, slot: u32) -> u16 {
-	combined := node.token | node.operands[0] | node.operands[1] | node.operands[2] | node.operands[3] |
-	node.next | node.start | node.end | node.attributes
-	if node.identity != slot do combined |= node.identity
 	return u16(node.identity != slot) | u16(node.flags != 0) << 1 | u16(node.token != 0) << 2 |
 	u16(node.operands[0] != 0) << 3 | u16(node.operands[1] != 0) << 4 |
 	u16(node.operands[2] != 0) << 5 | u16(node.operands[3] != 0) << 6 |
 	u16(node.next != 0) << 7 | u16(node.start != 0) << 8 | u16(node.end != 0) << 9 |
-	u16(node.attributes != 0) << 10 | u16(combined > 65535) * NODE_WIDE
+	u16(node.attributes != 0) << 10
 }
 
 @(private = "file")
-node_size :: proc "contextless" (mask: u16) -> int {
-	width := 4 if mask & NODE_WIDE != 0 else 2
-	return NODE_HEADER_SIZE + int(intrinsics.count_ones(mask & 0x7fd)) * width + int(mask & 2) * 4
+node_shape_key :: proc "contextless" (category: source.Node_Category, mask: u16) -> u32 {
+	return (u32(u16(category) - NODE_CATEGORY_BASE) << NODE_MASK_BITS) | u32(mask)
 }
 
 @(private = "file")
-write_node_field :: proc "contextless" (writer: ^bytes.Byte_Writer, mask: u16, value: u32) {
-	if mask & NODE_WIDE != 0 {
-		_ = bytes.write_u32_le(writer, value)
-	} else {
-		_ = bytes.write_u16_le(writer, u16(value))
+read_syntax_node_shapes :: proc "contextless" (reader: ^bytes.Byte_Reader, node_count: u32) -> (table: []u8, error: Error) {
+	count, failure := read_syntax_varint(reader)
+	if failure != .None do return nil, failure
+	if count == 0 || count > u64(node_count) || count > u64(NODE_SHAPE_DOMAIN) do return nil, .Invalid_Range
+	size := int(count) * NODE_SHAPE_WIDTH
+	if size > bytes.reader_remaining(reader) - int(node_count) do return nil, .Invalid_Size
+	shapes, _ := bytes.read_bytes(reader, size)
+
+	// The permanent category and mask widths bound the set independently of the input.
+	seen: [(NODE_SHAPE_DOMAIN + 63) / 64]u64
+
+	for offset := 0; offset < size; offset += NODE_SHAPE_WIDTH {
+		key := bytes.unchecked_get_u24_le(shapes[offset:])
+		if key >= u32(NODE_SHAPE_DOMAIN) do return nil, .Invalid_Range
+		word := &seen[key / 64]
+		bit  := u64(1) << (key % 64)
+		if word^ & bit != 0 do return nil, .Invalid_Range
+		word^ |= bit
+	}
+
+	return shapes, .None
+}
+
+@(private = "file")
+advance_node_position :: proc "contextless" (position: ^Syntax_Node_Position, node: ^source.Syntax_Node) {
+	if node.token != 0 do position.token = node.token
+	if node.start != 0 do position.start = node.start
+	if node.end != 0 do position.end = node.end
+}
+
+@(private = "file")
+syntax_node_field_base :: proc "contextless" (field: u16, slot: u32, position: Syntax_Node_Position) -> i64 {
+	switch field {
+	case 2: return i64(position.token)
+	case 8: return i64(position.start)
+	case 9: return i64(position.end)
+	case: return i64(slot)
 	}
 }
 
 @(private = "file")
-read_node_field :: proc "contextless" (record: []u8, cursor: ^int, mask, bit: u16) -> u32 {
-	if mask & bit == 0 do return 0
-	field := record[cursor^:]
-	if mask & NODE_WIDE != 0 {
-		cursor^ += 4
-		return bytes.unchecked_get_u32_le(field)
+syntax_node_codes :: proc "contextless" (node: ^source.Syntax_Node, mask: u16, slot: u32, position: Syntax_Node_Position) -> (codes: Syntax_Node_Codes) {
+	fields := u64.[u64(node.identity), node.flags, u64(node.token), u64(node.operands[0]), u64(node.operands[1]),
+		u64(node.operands[2]), u64(node.operands[3]), u64(node.next), u64(node.start), u64(node.end), u64(node.attributes)]
+
+	for pending := mask; pending != 0; pending &= pending - 1 {
+		field := intrinsics.count_trailing_zeros(pending)
+		value := fields[field]
+		if field >= 2 do value = bytes.zigzag_encode(i64(value) - syntax_node_field_base(field, slot, position))
+		codes.values[codes.count] = value
+		codes.count += 1
 	}
-	cursor^ += 2
-	return u32(bytes.unchecked_get_u16_le(field))
+
+	return codes
+}
+
+@(private = "file")
+read_syntax_node :: proc "contextless" (reader: ^bytes.Byte_Reader, key, slot: u32, position: Syntax_Node_Position) -> (node: source.Syntax_Node, error: Error) {
+	mask := u16(key) & NODE_MASK
+	fields: [NODE_MASK_BITS]u64
+	fields[0] = u64(slot)
+
+	for pending := mask; pending != 0; pending &= pending - 1 {
+		field        := intrinsics.count_trailing_zeros(pending)
+		raw, failure := read_syntax_varint(reader)
+		if failure != .None do return {}, failure
+		if field >= 2 {
+			base  := syntax_node_field_base(field, slot, position)
+			delta := bytes.zigzag_decode(raw)
+			if delta < -base || delta > i64(~u32(0)) - base do return {}, .Invalid_Range
+			raw = u64(base + delta)
+		}
+		fields[field] = raw
+	}
+
+	if fields[0] > u64(source.MAX_LOCAL_ID) do return {}, .Invalid_Identity
+	result := source.Syntax_Node {
+		identity = u32(fields[0]), category = source.Node_Category(NODE_CATEGORY_BASE + u16(key >> NODE_MASK_BITS)),
+		flags = fields[1], token = u32(fields[2]), operands = {u32(fields[3]), u32(fields[4]), u32(fields[5]), u32(fields[6])},
+		next = u32(fields[7]), start = u32(fields[8]), end = u32(fields[9]), attributes = u32(fields[10]),
+	}
+	if node_mask(&result, slot) != mask do return {}, .Invalid_Range
+	return result, .None
 }
 
 @(private = "file")
@@ -316,6 +413,7 @@ validate_syntax :: proc(value: source.Syntax, allocator: Allocator) -> Error {
 	if value.options & ~SYNTAX_OPTIONS_MASK != 0 do return .Invalid_Range
 	dense_tokens := true
 	dense_nodes  := true
+	token_count  := u32(len(value.tokens))
 
 	for token, slot in value.tokens {
 		if token.category < .End_Of_File || token.category > .Logical_Or_Assign do return .Invalid_Range
@@ -328,13 +426,8 @@ validate_syntax :: proc(value: source.Syntax, allocator: Allocator) -> Error {
 		if node.category < .Invalid || node.category > .Expr_Block do return .Invalid_Range
 		if node.identity > source.MAX_LOCAL_ID || (node.identity == 0) != (slot == 0) do return .Invalid_Identity
 		dense_nodes = dense_nodes && node.identity == u32(slot)
-		if node.category == .Declaration_Attributes {
-			// The spans and fourth operand are token ordinals, independent of local IDs.
-			if u64(node.start) >= u64(len(value.tokens)) || u64(node.end) >= u64(len(value.tokens)) ||
-			u64(node.operands[3]) >= u64(len(value.tokens)) do return .Invalid_Range
-		} else if node.start > node.end || node.end > value.source_length {
-			return .Invalid_Range
-		}
+		if !syntax_token_ordinals_valid(&node, token_count) do return .Invalid_Range
+		if node.category != .Declaration_Attributes && (node.start > node.end || node.end > value.source_length) do return .Invalid_Range
 	}
 
 	if value.nodes[0].category != .Invalid do return .Invalid_Range
@@ -363,6 +456,37 @@ validate_syntax :: proc(value: source.Syntax, allocator: Allocator) -> Error {
 	}
 
 	return validate_syntax_links(value.nodes, node_index, allocator)
+}
+
+// Ordinals address encounter slots even when token identities are sparse.
+// A field that stores the slot plus one uses zero for absence.
+@(private = "file")
+syntax_token_ordinals_valid :: proc "contextless" (node: ^source.Syntax_Node, count: u32) -> bool {
+	operands := &node.operands
+	switch node.category {
+	case .Decl_Import, .Type_Named, .Stmt_For_In, .Stmt_Comptime_For, .Stmt_Break, .Stmt_Continue:
+		return operands[0] <= count
+	case .Decl_Foreign:
+		return operands[1] <= count
+	case .Decl_Foreign_Import:
+		return operands[0] <= count && operands[1] < count
+	case .Decl_Collection, .Analysis_Allow:
+		return operands[0] < count
+	case .Decl_Asm_Body:
+		return operands[0] < count && operands[1] < count && operands[2] < count && operands[3] < count
+	case .Field:
+		return operands[2] < count && operands[3] <= count
+	case .Expr_Code:
+		return operands[0] < count && operands[1] < count
+	case .Expr_Ident:
+		return operands[1] < count
+	case .Expr_Or_Block:
+		return operands[2] <= count
+	case .Declaration_Attributes:
+		return operands[3] < count && node.start < count && node.end < count
+	case:
+		return true
+	}
 }
 
 // A sorted index bounds lookup work without changing encounter order or allocating by the largest ID.
@@ -407,7 +531,7 @@ Syntax_Visit :: struct {
 // Check every component. Keep the parent and pending edges in a table so graph depth does not use stack space.
 @(private = "file")
 validate_syntax_links :: proc(nodes: []source.Syntax_Node, index: []u64, allocator: Allocator) -> Error {
-	local: [64]Syntax_Visit
+	local: [INLINE_SYNTAX_VISITS]Syntax_Visit
 	visits: []Syntax_Visit
 	if len(nodes) <= len(local) {
 		visits = local[:len(nodes)]

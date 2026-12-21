@@ -41,8 +41,14 @@ RECORD_HEADER_SIZE :: KEY_SIZE + size_of(u32)
 INDEX_ENTRY_SIZE :: size_of(u32)
 @(private)
 MINIMUM_ENTRY_SIZE :: RECORD_HEADER_SIZE + 1 + INDEX_ENTRY_SIZE
-// Maximum encoded byte length, including the header and index.
-MAXIMUM_SIZE :: 1024 * 1024 * 1024
+// Payload lengths and record starts have separate u32 fields.
+MAXIMUM_PAYLOAD_SIZE :: 0xffff_ffff
+@(private)
+MAXIMUM_OFFSET :: 0xffff_ffff
+@(private)
+MAXIMUM_RECORDS :: 1 + (MAXIMUM_OFFSET - HEADER_SIZE) / (RECORD_HEADER_SIZE + 1)
+// The final record and index can extend beyond the largest record start.
+MAXIMUM_SIZE :: MAXIMUM_OFFSET + RECORD_HEADER_SIZE + MAXIMUM_PAYLOAD_SIZE + MAXIMUM_RECORDS * INDEX_ENTRY_SIZE
 
 @(private)
 Index_Entry :: struct {
@@ -69,7 +75,9 @@ builder_make :: proc(storage: []u8, allocator: Allocator) -> Builder {
 // Copies a nonempty payload and returns its slice in storage. Failure leaves storage and the builder unchanged.
 append :: proc(builder: ^Builder, key: blake3.Digest, data: []u8) -> (stored: []u8, ok: bool) {
 	if builder == nil || builder.finished || builder.index.allocator.procedure == nil do return nil, false
-	offset     := builder.offset
+	offset := builder.offset
+	if offset < HEADER_SIZE || offset > MAXIMUM_OFFSET || len(data) > MAXIMUM_PAYLOAD_SIZE do return nil, false
+	if builder.index.count < 0 || builder.index.count >= MAXIMUM_RECORDS do return nil, false
 	index_size := (builder.index.count + 1) * INDEX_ENTRY_SIZE
 	if len(data) == 0 || len(data) > len(builder.storage) - offset - RECORD_HEADER_SIZE - index_size do return nil, false
 	if collections.array_append(&builder.index, Index_Entry { key = key, offset = u32(offset) }) != .None do return nil, false
@@ -89,7 +97,8 @@ append :: proc(builder: ^Builder, key: blake3.Digest, data: []u8) -> (stored: []
 // Writes the header and sorted index and seals the pack. Rejects empty packs and duplicate keys before writing either.
 // The returned bytes borrow storage and remain valid after destroying the builder.
 finish :: proc(builder: ^Builder) -> (data: []u8, ok: bool) {
-	if builder == nil || builder.index.count == 0 do return nil, false
+	if builder == nil || builder.index.count <= 0 || builder.index.count > MAXIMUM_RECORDS do return nil, false
+	if builder.offset < HEADER_SIZE || builder.offset > len(builder.storage) - builder.index.count * INDEX_ENTRY_SIZE do return nil, false
 	index := collections.array_to_slice(&builder.index)
 	end   := builder.offset + len(index) * INDEX_ENTRY_SIZE
 	if builder.finished do return builder.storage[:end], true
@@ -124,13 +133,15 @@ destroy_builder :: proc(builder: ^Builder) {
 // The caller owns the returned bytes. Failure returns nil.
 encode :: proc(entries: []Entry, allocator: Allocator) -> (data: []u8, ok: bool) {
 	count := len(entries)
-	if allocator.procedure == nil || count == 0 || count > (MAXIMUM_SIZE - HEADER_SIZE) / MINIMUM_ENTRY_SIZE do return nil, false
-	size := HEADER_SIZE + count * (RECORD_HEADER_SIZE + INDEX_ENTRY_SIZE)
+	if allocator.procedure == nil || count == 0 || count > MAXIMUM_RECORDS do return nil, false
+	size := HEADER_SIZE
 
 	for entry in entries {
-		if len(entry.data) == 0 || len(entry.data) > MAXIMUM_SIZE - size do return nil, false
-		size += len(entry.data)
+		if size > MAXIMUM_OFFSET || len(entry.data) == 0 || len(entry.data) > MAXIMUM_PAYLOAD_SIZE do return nil, false
+		size += RECORD_HEADER_SIZE + len(entry.data)
 	}
+
+	size += count * INDEX_ENTRY_SIZE
 
 	result, result_error := memory.make_slice_non_zeroed(u8, size, allocator)
 	if result_error != .None do return nil, false
@@ -189,12 +200,13 @@ verified_entries :: proc(data: []u8, allocator: Allocator, physical_order: bool)
 	if allocator.procedure == nil || len(data) < HEADER_SIZE + MINIMUM_ENTRY_SIZE do return nil, false
 	if string(data[:len(MAGIC)]) != MAGIC || bytes.unchecked_get_u32_le(data[len(MAGIC):]) != VERSION do return nil, false
 	record_count := bytes.unchecked_get_u32_le(data[len(MAGIC) + size_of(u32):])
-	if record_count == 0 || record_count > u32((len(data) - HEADER_SIZE) / MINIMUM_ENTRY_SIZE) do return nil, false
+	if record_count == 0 || int(record_count) > MAXIMUM_RECORDS || int(record_count) > (len(data) - HEADER_SIZE) / MINIMUM_ENTRY_SIZE do return nil, false
 
 	count       := int(record_count)
 	index_start := len(data) - count * INDEX_ENTRY_SIZE
-	index       := data[index_start:]
-	reader      := bytes.reader_make(data[HEADER_SIZE:index_start])
+	if index_start > MAXIMUM_OFFSET + RECORD_HEADER_SIZE + MAXIMUM_PAYLOAD_SIZE do return nil, false
+	index  := data[index_start:]
+	reader := bytes.reader_make(data[HEADER_SIZE:index_start])
 	result, result_error := memory.make_slice_non_zeroed(Entry, count, allocator)
 	if result_error != .None do return nil, false
 	complete := false
@@ -217,7 +229,7 @@ verified_entries :: proc(data: []u8, allocator: Allocator, physical_order: bool)
 		if record >> 32 != u64(HEADER_SIZE + reader.position) do return nil, false
 		key, key_ok   := bytes.read_bytes(&reader, KEY_SIZE)
 		size, size_ok := bytes.read_u32_le(&reader)
-		if !key_ok || !size_ok || size == 0 || size > u32(bytes.reader_remaining(&reader)) do return nil, false
+		if !key_ok || !size_ok || size == 0 || int(size) > bytes.reader_remaining(&reader) do return nil, false
 		payload, payload_ok := bytes.read_bytes(&reader, int(size))
 		if !payload_ok do return nil, false
 		target := position if physical_order else int(u32(record))
@@ -252,7 +264,7 @@ physical_entry_less :: proc "contextless" (left, right: Entry) -> bool {
 // Free the entry table with memory.free_slice. The payloads still borrow the original pack.
 // Failure returns nil.
 ordered :: proc(view: View, allocator: Allocator) -> (entries: []Entry, ok: bool) {
-	if allocator.procedure == nil || len(view.entries) == 0 do return nil, false
+	if allocator.procedure == nil || len(view.entries) == 0 || len(view.entries) > MAXIMUM_RECORDS do return nil, false
 	result, allocation_error := memory.make_slice_non_zeroed(Entry, len(view.entries), allocator)
 	if allocation_error != .None do return nil, false
 
