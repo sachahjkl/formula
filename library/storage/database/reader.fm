@@ -1,0 +1,242 @@
+#module database
+
+#import "std:bytes"
+#import "std:collections"
+#import "std:hash/blake3"
+#import "std:memory"
+#import "std:os"
+
+// Entries borrow their data from payloads. The catalog holds only the current record numbers.
+Indexed :: struct {
+	entries:  []Entry,
+	catalog:  []u8,
+	records:  int,
+	length:   int,
+	stream:   blake3.Hasher,
+	payloads: []u8,
+}
+
+// Release all storage owned by view.
+destroy_indexed :: proc(view: ^Indexed, allocator: Allocator) {
+	memory.free_slice(view.payloads, allocator)
+	memory.free_slice(view.entries, allocator)
+	memory.free_slice(view.catalog, allocator)
+	view^ = {}
+}
+
+@(private)
+Metadata :: struct {
+	header: [HEADER]u8,
+	start, added, index_start: int,
+	tail: []u8,
+}
+
+@(private)
+read_range :: proc(file: os.File, offset: int, data: []u8) -> bool {
+	done := 0
+
+	for done < len(data) {
+		count, error := os.read_at(file, data[done:], i64(offset + done))
+		if error != .None || count <= 0 do return false
+		done += count
+	}
+
+	return true
+}
+
+@(private)
+record_end :: proc(item: Metadata, number: int) -> int {
+	if number + 1 == item.added do return item.index_start
+	return int(bytes.unchecked_get_u32_le(item.tail[4 * (number + 1):]))
+}
+
+@(private)
+read_metadata :: proc(file: os.File, length, prior: int, item: ^Metadata, allocator: Allocator) -> bool {
+	remaining := length - item.start
+	if remaining < HEADER || !read_range(file, item.start, item.header[:]) do return false
+	if !is_database(item.header[:]) || bytes.unchecked_get_u32_le(item.header[4:]) != VERSION do return false
+	size      := int(bytes.unchecked_get_u32_le(item.header[8:]))
+	item.added = int(bytes.unchecked_get_u32_le(item.header[12:]))
+	count     := int(bytes.unchecked_get_u32_le(item.header[16:]))
+	if size < HEADER || size > remaining || count == 0 || count > (size - HEADER) / 4 do return false
+	if item.added > count || count > prior + item.added do return false
+	if item.added > (size - HEADER - 4 * count) / (RECORD + 1 + 4) do return false
+	item.index_start = size - 4 * (item.added + count)
+	if item.added == 0 && item.index_start != HEADER do return false
+	tail, error := memory.make_slice_non_zeroed(u8, size - item.index_start, allocator)
+	if error != .None do return false
+	item.tail = tail
+	if !read_range(file, item.start + item.index_start, tail) do return false
+	if item.added > 0 && int(bytes.unchecked_get_u32_le(tail)) != HEADER do return false
+	start := HEADER
+
+	for number in 0..<item.added {
+		end := record_end(item^, number)
+		if end > item.index_start || end - start <= RECORD do return false
+		start = end
+	}
+
+	return true
+}
+
+// Absolute catalog offsets identify repeated numbers within each generation.
+// Only offsets in the last catalog select resident payloads.
+@(private)
+select_records :: proc(history: []Metadata, positions: []u32) -> bool {
+	prior := 0
+
+	for item in history {
+		expected := prior
+
+		for offset := 4 * item.added; offset < len(item.tail); offset += 4 {
+			number := int(bytes.unchecked_get_u32_le(item.tail[offset:]))
+			if number >= prior {
+				if number != expected || number >= prior + item.added do return false
+				expected += 1
+			}
+			if int(positions[number]) >= item.start + item.index_start do return false
+			positions[number] = u32(item.start + item.index_start + offset)
+		}
+
+		if expected != prior + item.added do return false
+		prior = expected
+	}
+
+	return true
+}
+
+@(private)
+Record_Reader :: struct {
+	file: os.File,
+	stream, snapshot: ^blake3.Hasher,
+	buffer, pending:  []u8,
+	offset, limit:    int,
+}
+
+@(private)
+hash_range :: proc(reader: ^Record_Reader, data: []u8) {
+	blake3.update(reader.stream, data)
+	if reader.snapshot != nil do blake3.update(reader.snapshot, data)
+}
+
+// Hash on refill so a single read can span many record boundaries.
+@(private)
+consume :: proc(reader: ^Record_Reader, size: int, destination: []u8) -> bool {
+	done := 0
+
+	for done < size {
+		if len(reader.pending) == 0 {
+			count := min(reader.limit - reader.offset, len(reader.buffer))
+			if count <= 0 || !read_range(reader.file, reader.offset, reader.buffer[:count]) do return false
+			reader.offset += count
+			reader.pending = reader.buffer[:count]
+			hash_range(reader, reader.pending)
+		}
+		count := min(size - done, len(reader.pending))
+		if len(destination) != 0 do _ = copy(destination[done:], reader.pending[:count])
+		reader.pending = reader.pending[count:]
+		done += count
+	}
+
+	return true
+}
+
+@(private)
+read_records :: proc(reader: ^Record_Reader, history: []Metadata, positions: []u32, view: ^Indexed) -> bool {
+	catalog := view.length - len(view.catalog)
+	number  := 0
+	payload := 0
+
+	for item in history {
+		hash_range(reader, item.header[:])
+		reader.offset = item.start + HEADER
+		reader.limit  = item.start + item.index_start
+		start        := HEADER
+
+		for local in 0..<item.added {
+			end  := record_end(item, local)
+			size := end - start - RECORD
+			header: [RECORD]u8
+			if !consume(reader, RECORD, header[:]) do return false
+			if int(bytes.unchecked_get_u32_le(header[blake3.DIGEST_SIZE:])) != size do return false
+			position := int(positions[number])
+			data: []u8
+			if position >= catalog {
+				entry := &view.entries[(position - catalog) / 4]
+				_      = copy(entry.key[:], header[:blake3.DIGEST_SIZE])
+				data   = view.payloads[payload:payload + size]
+				entry.data = data
+				payload   += size
+			}
+			if !consume(reader, size, data) do return false
+			number += 1
+			start   = end
+		}
+
+		hash_range(reader, item.tail)
+	}
+
+	return true
+}
+
+// Keep file locked throughout the read. On failure discard the caller's partial snapshot state.
+read_indexed :: proc(file: os.File, length: int, pin: string, snapshot: ^blake3.Hasher, allocator: Allocator) -> (view: Indexed, ok: bool) {
+	if allocator.procedure == nil || length < HEADER || length > LIMIT || len(pin) != 2 * blake3.DIGEST_SIZE do return
+	actual_length, size_error := os.file_size(file)
+	if size_error != .None || actual_length != i64(length) do return
+	history := collections.array_make(Metadata, 0, allocator)
+	defer collections.array_destroy(&history)
+	defer {
+		for item in history.data[:history.count] do memory.free_slice(item.tail, allocator)
+	}
+	result: Indexed
+	defer if !ok do destroy_indexed(&result, allocator)
+
+	for result.length < length {
+		if collections.array_append(&history, Metadata { start = result.length }) != .None do return
+		item := &history.data[history.count - 1]
+		if !read_metadata(file, length, result.records, item, allocator) do return
+		result.length  += item.index_start + len(item.tail)
+		result.records += item.added
+	}
+
+	items := history.data[:history.count]
+	positions, error := memory.make_slice(u32, result.records, allocator)
+	if error != .None do return
+	defer memory.free_slice(positions, allocator)
+	if !select_records(items, positions) do return
+	last    := &items[len(items) - 1]
+	catalog := last.tail[4 * last.added:]
+	result.catalog, error = memory.make_slice_non_zeroed(u8, len(catalog), allocator)
+	if error != .None do return
+	_ = copy(result.catalog, catalog)
+	result.entries, error = memory.make_slice_non_zeroed(Entry, len(catalog) / 4, allocator)
+	if error != .None do return
+
+	// Allocate all active payloads together to avoid one allocation per record.
+	total  := 0
+	number := 0
+
+	for item in items {
+		start := HEADER
+
+		for local in 0..<item.added {
+			end := record_end(item, local)
+			if int(positions[number]) >= length - len(catalog) do total += end - start - RECORD
+			start   = end
+			number += 1
+		}
+	}
+
+	result.payloads, error = memory.make_slice_non_zeroed(u8, total, allocator)
+	if error != .None do return
+	buffer, buffer_error := memory.make_slice_non_zeroed(u8, min(length, 65536), allocator)
+	if buffer_error != .None do return
+	defer memory.free_slice(buffer, allocator)
+	result.stream = blake3.init()
+	reader       := Record_Reader {file = file, stream = &result.stream, snapshot = snapshot, buffer = buffer}
+	if !read_records(&reader, items, positions, &result) do return
+	actual := blake3.digest_hex(blake3.final(&result.stream))
+	if string(actual[:]) != pin || !unique(result.entries, allocator) do return
+	return result, true
+}

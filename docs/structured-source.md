@@ -12,6 +12,9 @@ Both readers pass syntax directly to the checker without parsing a text export.
 
 Before upgrading, export any changes from older compiler graphs with the compiler that wrote them.
 The compact syntax reader rejects fixed-width syntax objects from earlier builds.
+FMDB version 2 adds an index to each generation. It cannot open version 1 databases.
+Use the previous compiler to export each revision you need. Freeze the exported sources with the new compiler.
+This creates separate databases and new digests. Keep the originals to preserve their history and identities.
 
 For a trusted project, run these commands from its root. Keep the printed digest separately.
 Replace `src/driver` with the executable folder of your project.
@@ -42,6 +45,8 @@ On Linux and Windows, use `--in-place` without `-o` to append the same edit to t
 child=$(formula source edit project.fms --in-place --syntax-digest "$pin" --base "$snapshot" --id "$id" --set 128)
 ```
 
+The command locks the file before reading. It reads the whole file once to verify the digest.
+It keeps only current record payloads in memory. Other writers cannot append during validation.
 Keep the previous digest until the command succeeds. Then save the new digest from standard output.
 If another writer holds the lock or the parent has changed, the command refuses the edit.
 Get the current trusted digest and run `source show` again before retrying.

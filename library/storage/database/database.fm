@@ -1,9 +1,10 @@
 #module database
 
 // Stores ordered generations of opaque records. All integers are little-endian u32.
-// Each generation starts with "FMDB", version 1, generation byte length (including
+// Each generation starts with "FMDB", version 2, generation byte length (including
 // the header), new record count and catalog count. Each new record contains a
-// 32-byte caller key, payload length and nonempty payload. The final catalog
+// 32-byte caller key, payload length and nonempty payload. An index lists the start
+// of each new record relative to the generation. The final catalog
 // lists zero-based record numbers in caller order. Numbers span the whole file.
 // Only a complete generation boundary can match a trusted BLAKE3 pin.
 
@@ -21,7 +22,7 @@ Entry :: struct {
 @(private)
 MAGIC :: "FMDB"
 @(private)
-VERSION :: u32(1)
+VERSION :: u32(2)
 @(private)
 HEADER :: 20
 @(private)
@@ -59,19 +60,21 @@ generation :: proc(data: []u8, start, prior_records: int, offsets: []int = nil) 
 	count := int(bytes.unchecked_get_u32_le(header[16:]))
 	if size < HEADER || size > len(header) || count == 0 || count > (size - HEADER) / 4 do return
 	catalog := start + size - 4 * count
-	if added > count || added > (catalog - start - HEADER) / (RECORD + 1) || count > prior_records + added do return
+	if added > count || added > (catalog - start - HEADER) / (RECORD + 1 + 4) || count > prior_records + added do return
+	directory := catalog - added * 4
 	// Only record boundaries can become offsets. Recovery verifies them without allocating a table.
 	offset := start + HEADER
 
 	for number in prior_records..<prior_records + added {
-		if catalog - offset < RECORD do return
+		indexed := bytes.unchecked_get_u32_le(data[directory + 4 * (number - prior_records):])
+		if int(indexed) != offset - start || directory - offset < RECORD do return
 		length := int(bytes.unchecked_get_u32_le(data[offset + blake3.DIGEST_SIZE:]))
-		if length == 0 || length > catalog - offset - RECORD do return
+		if length == 0 || length > directory - offset - RECORD do return
 		if len(offsets) != 0 do offsets[number] = offset
 		offset += RECORD + length
 	}
 
-	if offset != catalog do return
+	if offset != directory do return
 	// Each new record occurs exactly once, in catalog order.
 	expected := prior_records
 
@@ -198,7 +201,7 @@ load :: proc(data: []u8, current: Generation, allocator: Allocator) -> (entries:
 
 // Writes the first catalog. The caller owns the returned bytes.
 encode :: proc(entries: []Entry, allocator: Allocator) -> (data: []u8, ok: bool) {
-	return publish(nil, {}, nil, entries, allocator, false)
+	return publish(nil, 0, 0, nil, nil, entries, allocator)
 }
 
 // Requires the pin of the complete file. The returned allocation begins with an exact copy of data.
@@ -223,12 +226,14 @@ prepare :: proc(data: []u8, pin: string, entries: []Entry, allocator: Allocator,
 	parent, loaded := load(data, current, allocator)
 	if !loaded do return
 	defer memory.free_slice(parent, allocator)
-	return publish(data, current, parent, entries, allocator, stream != nil)
+	prefix := data if stream == nil else nil
+	return publish(prefix, current.end, current.records, data[current.catalog:], parent, entries, allocator)
 }
 
 @(private)
-publish :: proc(data: []u8, current: Generation, parent, entries: []Entry, allocator: Allocator, suffix_only: bool) -> (result: []u8, ok: bool) {
-	if allocator.procedure == nil || len(entries) == 0 || len(entries) > (LIMIT - len(data) - HEADER) / 4 do return
+publish :: proc(prefix: []u8, parent_length, record_count: int, catalog: []u8, parent, entries: []Entry, allocator: Allocator) -> (result: []u8, ok: bool) {
+	if allocator.procedure == nil || len(entries) == 0 || len(entries) > (LIMIT - parent_length - HEADER) / 4 do return
+	if len(catalog) != 4 * len(parent) do return
 	if !unique(entries, allocator) do return
 	index, index_error := memory.make_slice_non_zeroed(Index, len(parent), allocator)
 	if index_error != .None do return
@@ -241,7 +246,7 @@ publish :: proc(data: []u8, current: Generation, parent, entries: []Entry, alloc
 	numbers, number_error := memory.make_slice_non_zeroed(u32, len(entries), allocator)
 	if number_error != .None do return
 	defer memory.free_slice(numbers, allocator)
-	size  := len(data) + HEADER + 4 * len(entries)
+	size  := HEADER + 4 * len(entries)
 	added := 0
 
 	for entry, position in entries {
@@ -250,34 +255,40 @@ publish :: proc(data: []u8, current: Generation, parent, entries: []Entry, alloc
 		if found {
 			slot := index[match].position
 			if memory.bytes_equal(parent[slot].data, entry.data) {
-				numbers[position] = bytes.unchecked_get_u32_le(data[current.catalog + 4 * slot:])
+				numbers[position] = bytes.unchecked_get_u32_le(catalog[4 * slot:])
 				continue
 			}
 		}
-		if len(entry.data) > LIMIT - size - RECORD do return
-		numbers[position] = u32(current.records + added)
+		if len(entry.data) > LIMIT - parent_length - size - RECORD - 4 do return
+		numbers[position] = u32(record_count + added)
 		added += 1
-		size  += RECORD + len(entry.data)
+		size  += RECORD + len(entry.data) + 4
 	}
 
 	// Both publication modes use the complete file size for limits and identical generation bytes.
-	output_size   := size - len(data) if suffix_only else size
+	output_size   := len(prefix) + size
 	output, error := memory.make_slice_non_zeroed(u8, output_size, allocator)
 	if error != .None do return
-	writer := bytes.writer_make(output)
-	if !suffix_only do _ = bytes.write_bytes(&writer, data)
-	_ = bytes.write_bytes(&writer, transmute([]u8) MAGIC)
-	_ = bytes.write_u32_le(&writer, VERSION)
-	_ = bytes.write_u32_le(&writer, u32(size - len(data)))
-	_ = bytes.write_u32_le(&writer, u32(added))
-	_ = bytes.write_u32_le(&writer, u32(len(entries)))
+	_       = memory.bytes_copy(output, prefix)
+	writer := bytes.writer_make(output[len(prefix):])
+	_       = bytes.write_bytes(&writer, transmute([]u8) MAGIC)
+	_       = bytes.write_u32_le(&writer, VERSION)
+	_       = bytes.write_u32_le(&writer, u32(size))
+	_       = bytes.write_u32_le(&writer, u32(added))
+	_       = bytes.write_u32_le(&writer, u32(len(entries)))
+
+	directory := size - 4 * (len(entries) + added)
+	offsets   := bytes.writer_make(writer.data[directory:directory + 4 * added])
 
 	for entry, position in entries {
-		if int(numbers[position]) < current.records do continue
+		if int(numbers[position]) < record_count do continue
+		_ = bytes.write_u32_le(&offsets, u32(writer.position))
 		_ = bytes.write_bytes(&writer, entry.key[:])
 		_ = bytes.write_u32_le(&writer, u32(len(entry.data)))
 		_ = bytes.write_bytes(&writer, entry.data)
 	}
+
+	writer.position += offsets.position
 
 	for number in numbers do _ = bytes.write_u32_le(&writer, number)
 

@@ -17,12 +17,28 @@ Physical layout, compiler tables and view state must evolve independently.
 The first catalog is a linear history. Branch publication, reclamation and a graphical inspector
 require separate tests. The directory history remains in use until their guarantees have equivalent coverage.
 
+## Persistent record index
+
+FMDB version 2 places one little-endian u32 offset per new record between the last payload and the catalog.
+Offsets are relative to the generation start. The first is 20. The next offset or the index start bounds each record.
+Check every offset against the physical record boundary and each stored length against the indexed span.
+The catalog still names records by global number. No later generation duplicates the index of earlier records.
+Read the headers and indexes before selecting the current records. Never trust a count or extent before checking it.
+Keep opaque records ordered by the last catalog. Skip retired payloads in the working set.
+
+The external pin still covers every byte, including history. Authenticate inactive records through a bounded buffer.
+Only active records need to stay resident. Compute the snapshot digest and the parent hash from the same byte stream.
+Reuse that verified hash state and the active index for the new generation.
+For an in-place command, take the nonblocking writer lock before reading and keep the same handle through both syncs.
+This trades a longer lock for one pass over the file. Other participating writers fail immediately.
+Do not treat the lock as protection against external tools that ignore it.
+
 ## In-place transactions
 
 Opt in with `source edit --in-place`. Prepare a generation suffix from the authenticated immutable parent.
-Do semantic validation before taking the writer lock. No transaction writes to the original records.
-Take an exclusive nonblocking lock on the open database file. Keep the same handle until close.
-Compare its exact length and bytes to the parent under the lock. Refuse concurrent or stale edits before writing.
+Keep the file locked during semantic validation. No transaction writes to the original records.
+Check the actual length before reading so a stale length cannot authenticate a prefix.
+Check the length again before publication. Refuse concurrent or stale edits before writing.
 Write the suffix except its last catalog word. Sync before writing that word, then sync again.
 Only report the new digest after both barriers. The digest covers the old bytes followed by the suffix.
 Keep the streaming hash from parent verification during preparation. Finalization leaves that state intact.
@@ -33,7 +49,7 @@ Normal opens never guess which prefix to trust. The protocol coordinates partici
 
 ## Layout and publication
 
-`std:storage/database` stores a sequence of FMDB generations. Each begins with magic, version 1,
+`std:storage/database` stores a sequence of FMDB generations. Each begins with magic, version 2,
 generation length, new record count and catalog length in entries. All integers use little-endian u32.
 Each new record contains a 32-byte key, byte count and payload. The catalog has one u32 record number per live object.
 Record numbers span all generations. An unchanged object borrows its parent's number only if both key and bytes match.
@@ -41,14 +57,38 @@ For example, replacing one declaration can also replace its unit, syntax, file m
 The other files retain their records. The current catalog still costs four bytes per live object.
 
 With `-o`, the checked edit writes the entire parent prefix and the new generation to a new path.
-With `--in-place`, `database.append_generation` allocates only the suffix for publication.
-The source reader still loads the parent. Under lock, `database.commit` reads it again in 16 KiB chunks.
+With `--in-place`, `database.append_indexed` allocates only the suffix for publication.
+`database.commit_indexed` seeks to the end of the same locked file before writing.
 Linux uses advisory flock. Windows locks the full byte range with LockFileEx. Other targets refuse the operation.
 The normal reader verifies the complete file against an external digest. Only recovery accepts an authenticated prefix.
 Keep that digest outside the database. The source inspector checks object headers and decodes syntax, without resolving symbols.
 The generic catalog does not verify the semantics of its opaque payloads.
 
-## Measured compiler edit
+## Indexed edit measurements
+
+Freeze the release driver from 372c9413 in version 2. Compare two release compilers on this same input.
+The control uses the version 2 codec with the original full reader and byte comparison under lock.
+The indexed reader uses the same generation encoder. Both change occurrence 1498943586339 from 64 to 128.
+Use digest `012b8227ae363626f04449c105b30352699f2dad19ae8a57c636dfb9a21772e2` and snapshot
+`d6596aaa02701cab08530bd493233aa8f154d0523a5da8243f761dee4e3f082c`.
+
+Alternate order for eight pairs on Linux amd64 core 6. Copy the parent before timing the process.
+Compare each child byte for byte after timing. Trace file reads and writes separately with strace.
+
+| Metric | Full reader | Indexed reader |
+|---|---:|---:|
+| Bytes read from database | 178,873,918 | 89,436,959 |
+| Bytes written to database | 86,379 | 86,379 |
+| Median elapsed time (ms) | 1,334.5 | 1,292.5 |
+
+The indexed reader won all eight pairs. The median paired reduction was 42.5 ms.
+The index adds 75,892 bytes for 18,973 original records and 24 bytes for six new records.
+The edit still authenticates the complete history and checks the program. These counts measure system calls, not physical disk traffic.
+All 302,080 IDs across the four lists from `source show` retained their order.
+The edited executable matched the text build. A second edit restoring 64 produced identical third generations with both readers.
+The test in `tests/storage_database_index.fm` retires a payload larger than 4 MiB under a 128 KiB read budget.
+
+## Measured compiler edit (version 1)
 
 The first self-hosting database held 18,973 objects for 578 files in 89,361,067 bytes.
 Two generations of the compiler built from that database alone matched the text executable byte for byte.
@@ -56,7 +96,7 @@ Changing `MAX_UNITS` from 64 to 128 added six records and 86,355 bytes.
 The new generation contained a 20-byte header, 75,892 catalog bytes and 10,443 bytes of new records including their headers.
 The parent extracted from the child matched the original file. The child executable matched the build of the exported text.
 
-## Publication measurements
+## Publication measurements (version 1)
 
 Use the 578-file database from 372c9413. Its trusted digest is
 `522f38f8630e1cb7a6605afe5bc583450d351c2bd60e627e9ed107bea2d39a2e`.
