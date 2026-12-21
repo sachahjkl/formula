@@ -724,6 +724,33 @@ At 16 threads both revisions took 298 ms for text and 311 ms for FMDB.
 All 48 CLI builds and 48 measured Perf builds matched their respective references.
 All 26 JSON diagnostic events matched across both revisions and thread counts.
 
+### Retry only after a specialization lookup can change
+
+Compare 537219d3 and the revised scheduler with the same runner counters, fixed input, rename and six pairs above.
+At 16 threads both first waves deferred 1,454 of 8,367 bodies.
+The retry counters sum all retry waves. Subtract completed retries from first-wave deferrals to include all serial work after that wave.
+
+| 16 threads | Before | After |
+| --- | ---: | ---: |
+| Worker retry attempts | 1,438 | 257 |
+| Completed retries | 56 | 178 |
+| Failed retries | 1,382 | 79 |
+| Bodies checked serially after the first wave | 1,398 | 1,276 |
+
+| Cached Perf, median ms | 1 thread before / after | 16 threads before / after |
+| --- | ---: | ---: |
+| Body pass | 129.16 / 129.10 | 86.30 / 84.87 |
+| All checks | 248.68 / 248.33 | 134.60 / 133.44 |
+| Load, check and generate | 1573.44 / 1572.63 | 321.60 / 320.43 |
+
+In six balanced CLI rounds, the median text build changed from 1,483.5 to 1,535 ms at one thread.
+FMDB changed from 1,621.5 to 1,514 ms. The single-thread timings varied too much to establish parity.
+At 16 threads text changed from 298.5 to 297.5 ms and FMDB from 311 to 311.5 ms.
+The 48 CLI builds and 48 measured Perf builds matched their respective references.
+All 26 JSON diagnostic events matched across both revisions and thread counts.
+The separate 1,024-body test mixes direct specializations with expansions, context reads and conversions to `any`.
+It compares executable bytes, runs the program and checks two late diagnostics.
+
 ### Moving a procedure between compiler modules
 
 Freeze `src/driver` on Linux amd64 with `--release --portable --database`. Use a separate copy for each trial.

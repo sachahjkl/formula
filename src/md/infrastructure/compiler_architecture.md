@@ -647,7 +647,11 @@ serial walk can evaluate constants between visits.
 - **A body leaves the wave** when it needs a write to shared state: a new polymorphic instance, an `#insert`, a `#run`, a nested scope or an `#asm` body. Its marks are cleared (`clear_ast_node_annotations`), and the join checks it on the main thread at its place.
 - **Count a procedure template once.** Both inference paths clone the same declaration after leaving the parallel wave. Only the clone receives instance-specific edits. Keep the node count on the template, never on a clone or on a temporary checker.
 - **Parsed body annotations use a range.** The parser records how many nodes it allocates for a braced block, including the block itself. Pass 4 clears annotations or remaps pending types over that range for an original procedure body. Each parse chunk allocates nodes at their final indexes. If a tree is relocated, the count stays unchanged because it is not a child index. Cloned bodies use the same syntax walk for both operations because cloning can change node indexes and omit nodes.
-- **The join is on one thread, in symbol order** (`check_bodies_list`). It commits the pending types and the `any` coercions of each body, and checks each body that left the wave. When many bodies left on templates with no instance yet, the join checks a first part of them, then starts a second wave for the rest.
+- **Join in symbol order** (`check_bodies_list`). Commit each body's pending types and conversions to `any` at its original position.
+  - Only a specialization miss can request a retry. Workers cannot publish an expansion. Leave those bodies for the serial join.
+  - Remember the first empty slot of the append-only instance table. If the slot remains empty, the key is still absent.
+    An occupied slot only schedules work. A collision cannot supply a result because the worker repeats the full lookup.
+  - Join each range before reusing the second bank of pending types. Count all serial body checks, including the prefix.
 - **Pending types.** When the program can see type numbers ("Interning"), a worker makes each new structural type in its own range of `Program.types` and `Program.fields`. The join interns it in symbol order and rewrites the types of the nodes of that body only. The numbers are then the ones of a check on one thread.
 - **The measures and the layers** are in [units.md](units.md).
 

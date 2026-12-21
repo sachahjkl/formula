@@ -28,8 +28,6 @@ PASS4_MIN_WORKER_LOCALS :: u32(512)
 PASS4_CTX_CAP_DEFAULT :: 8192
 PASS4_CTX_CAP_LARGE_WAVE :: 32768
 PASS4_CTX_LARGE_WAVE_MIN :: 16384
-PASS4_WARM_DEFAULT_LIMIT :: 16
-PASS4_WARM_SPLIT_THRESHOLD :: 48
 PASS4_PENDING_TYPES_PER_WORKER :: u32(4096)
 PASS4_PENDING_FIELDS_PER_WORKER :: u32(1024)
 PASS4_ANY_RECORDS_PER_WORKER :: 1024
@@ -805,6 +803,7 @@ commit_pass4_proc_pending :: proc(p: ^Program, sid: u32, r: Pass4_Proc_Result, a
 
 Pass4_Proc_Result :: struct {
 	deferred:        bool,
+	instance_miss:   u32,
 	worker_idx:      u8,
 	wave_idx:        u8,
 	ctx_start:       u32,
@@ -825,7 +824,8 @@ Pass4_Ast_Edits :: struct {
 	first: u32,
 	end:   u32,
 	count: int,
-	log:   [64]Pass4_Ast_Edit,
+	instance_miss: u32,
+	log: [64]Pass4_Ast_Edit,
 }
 
 // Only the original parsed body has a known node range that this worker owns.
@@ -910,6 +910,7 @@ pass4_worker_run :: proc(w: ^Pass4_Worker_State) {
 			edits.first  = dn.c
 			edits.end    = parsed_body_range_end(f, sym.file_index, dn.c)
 			edits.count  = 0
+			edits.instance_miss = 0
 
 			saved_stats: Semantic_Query_Stats = ---
 			if wp.semantic_queries != nil do saved_stats = w.queries.stats
@@ -949,7 +950,7 @@ pass4_worker_run :: proc(w: ^Pass4_Worker_State) {
 					clear_ast_node_annotations(f, dn.c)
 				}
 				w.deferred_count += 1
-				w.results[idx]    = Pass4_Proc_Result {deferred = true, worker_idx = w.worker_idx, wave_idx = w.wave_idx}
+				w.results[idx]    = Pass4_Proc_Result {deferred = true, instance_miss = edits.instance_miss}
 			} else if w.wave_idx != 0 || wp.context_call_count != saved_ctx || wp.pending_type_cur != saved_pt || wp.pending_any_count != saved_any {
 				w.results[idx] = Pass4_Proc_Result {
 					deferred        = false,
@@ -1203,6 +1204,12 @@ record_body_size :: proc(sizes: ^Body_Sizes, index: int, symbol: ^Symbol_Info) #
 	}
 }
 
+// A collision can schedule a retry. Only the full lookup can select an instance.
+@(private = "file")
+instance_retry_ready :: proc(p: ^Program, result: Pass4_Proc_Result) -> bool {
+	return result.instance_miss != 0 && p.poly_hash_table[result.instance_miss - 1] != 0
+}
+
 check_bodies_list :: proc(p: ^Program, proc_sids: []u32, known_sizes: ^Body_Sizes = nil) {
 	count := len(proc_sids)
 	if count == 0 do return
@@ -1271,80 +1278,45 @@ check_bodies_list :: proc(p: ^Program, proc_sids: []u32, known_sizes: ^Body_Size
 		return
 	}
 
-	def_count := wave.deferred_count
-	if def_count == 0 && !wave.has_pending do return
+	if wave.deferred_count == 0 && !wave.has_pending do return
 
-	// Canonical serial join in ascending `sid` order:
-	// - commits pending structural types and `any` coercions at each procedure's exact canonical slot
-	// - executes deferred procedures in exact canonical order
-	// - if many procedures deferred on uncached polymorphic templates, warms a canonical prefix
-	//   and launches a second parallel wave on the remaining deferred procedures.
-	join_start := 0
-	if def_count >= PASS4_MIN_PARALLEL_NO_GIANT {
-		warm_limit := PASS4_WARM_DEFAULT_LIMIT
-		if def_count < PASS4_WARM_SPLIT_THRESHOLD do warm_limit = def_count / 3
-		warmed := 0
+	// Bound worker launches by the number of deferred bodies. A long run of
+	// available instances can finish in one wave, even with a small prefix.
+	budget := max(PASS4_MIN_PARALLEL_NO_GIANT, (wave.deferred_count + 3) / 4)
+	end    := 0
 
-		for idx in 0..<count {
-			r := results[idx]
-			if !r.deferred {
-				commit_pass4_proc_pending(p, proc_sids[idx], r, any_wave0)
-				results[idx].pending_t_count = 0
-				results[idx].any_count       = 0
-			} else {
-				results[idx].deferred = false
-				check_single_proc_body(p, proc_sids[idx])
-				warmed += 1
-				if warmed >= warm_limit {
-					join_start = idx + 1
-					break
+	for symbol_id, index in proc_sids {
+		result := results[index]
+		// Commit the entire previous range before reusing its pending types.
+		if index >= end && instance_retry_ready(p, result) {
+			end      = index
+			retries := 0
+			giants  := 0
+			unavailable := 0
+
+			for end < count && unavailable < budget {
+				candidate := end
+				end       += 1
+				if !results[candidate].deferred do continue
+				if !instance_retry_ready(p, results[candidate]) {
+					unavailable += 1
+					continue
 				}
-			}
-			join_start = idx + 1
-		}
-
-		rem_count := 0
-		rem_giant := 0
-
-		for idx := join_start; idx < count; idx += 1 {
-			if !results[idx].deferred do continue
-			s := &p.symbols[proc_sids[idx]]
-			if s.span_end - s.span_start >= PASS4_GIANT_SPAN_BYTES do rem_giant += 1
-			sched_idx[rem_count] = u32(idx)
-			rem_count += 1
-		}
-
-		if rem_count >= PASS4_MIN_WAVE_PROCS {
-			if rem_giant > 0 && rem_giant < rem_count {
-				rg := 0
-				ro := rem_giant
-
-				for idx := join_start; idx < count; idx += 1 {
-					if !results[idx].deferred do continue
-					s := &p.symbols[proc_sids[idx]]
-					if s.span_end - s.span_start >= PASS4_GIANT_SPAN_BYTES {
-						sched_idx[rg] = u32(idx)
-						rg += 1
-					} else {
-						sched_idx[ro] = u32(idx)
-						ro += 1
-					}
+				symbol := &p.symbols[proc_sids[candidate]]
+				sched_idx[retries] = u32(candidate)
+				if symbol.span_end - symbol.span_start >= PASS4_GIANT_SPAN_BYTES {
+					sched_idx[retries] = sched_idx[giants]
+					sched_idx[giants]  = u32(candidate)
+					giants += 1
 				}
+				retries += 1
 			}
 
-			_ = run_pass4_parallel_wave(p, proc_sids, sched_idx[:rem_count], rem_giant, results, true, 1, &any_wave1)
+			_      = run_pass4_parallel_wave(p, proc_sids, sched_idx[:retries], giants, results, true, 1, &any_wave1)
+			result = results[index]
 		}
-	}
-
-	// Final canonical join for all remaining procedures in `[join_start ..< count)`.
-	for idx := join_start; idx < count; idx += 1 {
-		r := results[idx]
-		if r.deferred {
-			check_single_proc_body(p, proc_sids[idx])
-		} else if r.pending_t_count > 0 || r.any_count > 0 {
-			wave_any := any_wave1 if r.wave_idx == 1 else any_wave0
-			commit_pass4_proc_pending(p, proc_sids[idx], r, wave_any)
-		}
+		if result.deferred do check_single_proc_body(p, symbol_id)
+		else do commit_pass4_proc_pending(p, symbol_id, result, any_wave1 if result.wave_idx == 1 else any_wave0)
 	}
 }
 
