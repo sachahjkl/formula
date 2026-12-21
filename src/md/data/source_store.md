@@ -1539,6 +1539,72 @@ The fixture compared 675 bindings and 14,320 ELF bytes per child. Run three sepa
 The compiler retained 28/27/28 bodies and one prefix. The fixture retained 20/19/19/18/20 bodies and two prefixes.
 The counters cover entire sequences. Their small differences do not establish an overall speedup.
 
+### Conditional loop experiment
+
+Measure the whole checked body before adding a persistent loop operation. Use a zero-trip path and an ordinary back edge.
+Include a loop-local declaration, a break after a write, a continue after a write and a return from inside the loop.
+Compare the current flow journal and scope targets through diagnostics, resolved references and emitted code.
+Keep the experiment separate from production replay. Primitive loops cannot establish the rules for closure capture,
+labelled exits, iterators, post statements or writes through pointers.
+
+Use the six packs from the pointer protocol with the extended SEMANTIC_MAIN. Keep the 567-file compiler sequence unchanged.
+The four new procedures take one int and return one int. Their only loop is a condition with a block, without init or post.
+
+- loop_count(0) skips the body. loop_count(3) reaches zero through a loop-local next.
+- loop_stop(4) writes 7 immediately before break. The return after the loop reads that write.
+- loop_skip(4) adds one before continue when remaining equals two. The other turns add three, one and zero. Expect five.
+- loop_exit(4) returns the loop-local next when it reaches two. Otherwise the assignment of 91 is overwritten before a read.
+  Require A0002 at that assignment. The initial result of the entire application is 53. Loop failures exit with 2 or 3.
+  Building and running all six packs gave 53, 53, 49, 53, 53 and 57 in order.
+
+The temporary comparator used the checker at 8c53bd78. It allowed only the four fixture procedures to record a loop.
+The ordinary mode kept the existing syntax rejection and checked the same procedures with tracking enabled.
+Both modes also ran a fresh check without tracking for every child. Require zero or four restored loops respectively.
+Never use the name filter as a production eligibility rule. The experiment assumes no closure state or labelled jumps.
+
+1. In trace_statement, count and then record a loop opener, its condition expression and a body opener.
+   Record the body statements in source order. Record a jump at each break or continue. Finish with a loop end.
+2. On capture, check the whole block first. Resolve the condition as bool and validate every local slot and write.
+   Use the existing primitive signature on a hit. Validate it before restoring the outer scope.
+3. In apply_operations, push a scope and call flow_target_begin with Loop before restoring the condition.
+   Increment loop_depth and push the inner block scope. Use the existing declaration, branch, write and return operations.
+   For a jump call flow_jump with the continue flag, label token and ends_path set to true.
+4. Pop the block scope. Call flow_loop_end before decrementing loop_depth and popping the outer scope.
+   Guard flow_target_begin, flow_jump and flow_loop_end with flow.on. Share immutable operations only in the same arena.
+
+Build the release comparator with MEASURE_SEMANTICS=true and --cache never. Use one thread on core 6.
+Select the mode before capturing the base. Alternate clean-first and reuse-first. Use AB, BA, BA, AB order for 32 rounds.
+Match by round, child and procedure. Two counter reads surround the dispatch in check_single_proc_body through the end of check_stmt or replay.
+The table gives median ticks. Delta is the median paired replay cost minus the tracked ordinary cost.
+Use 16 separate replay rounds for the three phase columns. End validation after resolve_operations and restoration after body_pop_scope.
+The final interval includes retaining the answer and returning from dispatch. Do not sum medians from different samples.
+
+| Warnings | Body | Clean | Tracked ordinary | Replay | Delta | Faster | Validate | Restore | Retain and exit |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| On | loop_count | 5,041 | 7,532 | 2,608 | -4,799 | 158/160 | 285 | 2,210 | 58 |
+| On | loop_stop | 5,154 | 5,611 | 2,626 | -2,983 | 160/160 | 265 | 2,251 | 59 |
+| On | loop_skip | 7,753 | 7,960 | 4,331 | -3,640 | 160/160 | 304 | 3,925 | 59 |
+| On | loop_exit | 4,936 | 5,138 | 2,857 | -2,284 | 159/160 | 549 | 2,207 | 58 |
+| Off | loop_count | 3,820 | 6,464 | 1,547 | -4,920 | 160/160 | 282 | 1,257 | 56 |
+| Off | loop_stop | 4,003 | 4,476 | 1,423 | -3,067 | 160/160 | 261 | 1,074 | 57 |
+| Off | loop_skip | 5,429 | 5,622 | 1,689 | -3,902 | 160/160 | 300 | 1,329 | 54 |
+| Off | loop_exit | 3,928 | 4,251 | 1,713 | -2,504 | 159/160 | 491 | 1,227 | 52 |
+
+Each child matched 680 references, scope targets, diagnostics and 18,600 ELF bytes.
+Disabling flow_write inside the replayed loops reduced the diagnostics from 433 to 266 bytes. The comparator failed on the first child.
+The warning for the overwritten 91 makes this difference visible even when the executable stays the same.
+
+Remove the body timers. Repeat 32 rounds with warnings and the hit assertion. All 320 child comparisons passed.
+The initial index used 625,928 instead of 622,280 arena bytes. The median paired capture cost rose by 4,195 ns.
+Child checks fell from 1.633 to 1.627 ms. The median paired saving was 2,796 ns, with 93 wins in 160 pairs.
+Through indexing, the paired saving was 2,028 ns with 88 wins. Both modes used a median of 612,840 bytes per child.
+Sum the base and five tracked checks within each round. Replay saved a paired median of 25,026 ns and won 20 of 32 sequences.
+Through indexing it saved 22,304 ns and won 19 sequences. These totals exclude decoding and code generation.
+
+Keep the four cases in the differential corpus. Remove the experimental operations and timers.
+Check both orders again with the production checker on both sequences. The compiler still compares 90,200 bindings per child.
+The repeated fixture hits do not establish how many real loops qualify. Measure that population before extending the checker.
+
 ### Replay measurements on the compiler
 
 Use the portable graph from fe4504f1 on workhorse (567 files, 139,313,856 bytes).
