@@ -383,8 +383,22 @@ Both used CPU 6, two warmups and nine trials. Times include the locked compariso
 | Resume and replay | 1424.591 | 1421.843 | 1597.982 |
 | Commit after resume | 177.479 | 54.991 | 64.079 |
 
-Reusing the opening index avoids hashing the same parent again. The second save still reads and authenticates a newer physical parent.
+Reusing only the opening index avoids hashing the same parent again. The second save still reads and authenticates a newer physical parent.
 Resume includes loading, checking, replay and projection. These times exclude rendering and interaction with the window.
+
+The next comparison uses the sources of 155bdccf for both runners (90,496,301 bytes, SHA-256 `7e35a7d6d0ba0d0c5edf274ff17e9836248cb749c0a4772ff6048a5aae9b3d6b`).
+Use the same protocol and CPU. Advance the index after each save and compare the retained segments under the lock.
+The first save pays for preparing the next index. The second save can use it without rereading the parent before locking.
+
+| Action | Opening index only, median (ms) | Advance index, median (ms) | Advance index, maximum (ms) |
+|---|---:|---:|---:|
+| First save | 54.026 | 59.175 | 68.379 |
+| Second save | 195.196 | 48.600 | 51.498 |
+| Resume | 1375.428 | 1334.930 | 1443.537 |
+| Commit after resume | 55.047 | 54.214 | 57.314 |
+
+The second save took 75.1% less time at the median. Both runners reproduced the initial and renamed executables.
+The session retains one copy of each appended generation and two indexes. It releases both indexes and the file bytes on Commit or Amend.
 
 ### Interchange with Git and plain text
 

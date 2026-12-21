@@ -116,8 +116,17 @@ Only active records need to stay resident. Compute the snapshot digest and the p
 Reuse that verified hash state and the active index for the new generation.
 For an in-memory editor, keep the index from opening with the checked base. Compare every parent byte under the lock.
 After a draft save, the checked states still refer to the same revision. Keep their original bytes alive.
-For the next write, load the newer physical parent with the saved pin. Verify the base revision and operation chain again.
-Release this temporary index after the write. A saved draft must never invalidate a pointer held by Undo.
+Keep the opening bytes and one immutable suffix per successful save. Their total size equals the current database size.
+For a draft, prepare the next index with `advance_indexed` before taking the writer lock.
+For Commit and Amend, check the generation and digest without retaining an index that the worker will immediately release.
+Compare the opening bytes and every saved suffix in order under the same lock. A same-length replacement must fail this check.
+Install the prepared index only after both syncs succeed. Retain the opening index and the latest index. Release intermediate indexes.
+An undo state borrows only the opening graph. For publication, substitute the latest physical index and operation.
+The logical parent prefix stays in the opening bytes: a draft cannot change the selected revision.
+Use a heap allocator that reclaims individual frees for the session. An arena can accumulate temporary indexes during retries.
+If a write fails, discard the staged suffix and index. After successful rollback, retry with the unchanged pin and working copy.
+On Linux, inject EIO separately into each fsync of the second save. Both trials restored the 137-byte parent with ftruncate and fsync.
+The installed index and file kept the first digest. Retrying the same suffix produced the expected second digest in both trials.
 For an in-place command, take the nonblocking writer lock before reading and keep the same handle through both syncs.
 This trades a longer lock for one pass over the file. Other participating writers fail immediately.
 Do not treat the lock as protection against external tools that ignore it.
@@ -133,7 +142,8 @@ and the new last key to issue the next index digest without reopening the file. 
 Check actual file length and all spans. Verify the root payload against that key before following any references.
 The program root authenticates a group of at most 64 file references. Each database reference stores the 32-byte
 file key and its zero-based u32 catalog slot. The file object authenticates the preceding syntax object.
-Read just the root, one group, one file and one syntax object. Verify every typed object before reporting counts.
+Read the program root, one group, one file and one syntax object. For workspace catalogs, also verify the workspace and revision.
+Do not load the draft payload for selective inspection. Verify every selected object before reporting counts.
 Check the physical origin. Keep the existing key-only group format for portable packs.
 Full database decoding must also check every recorded slot against the actual file boundary.
 An unrelated damaged payload is outside the selective guarantee. A changed index, wrong key or corrupt selected object fails.
