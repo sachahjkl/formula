@@ -654,8 +654,10 @@ If an import changes the position or number of imports for another file, the com
 The compiler still rebuilds the program tables and checks the edited graph before publishing it.
 The compiler checks each selected procedure's signature. It can skip a block after validating its dependencies.
 For a single-return body, the compiler can reuse a closed primitive expression or a direct context field.
-For `return value`, it checks a primitive parameter again. It can reuse a slice or pointer parameter with a primitive element type
-if the parameter type matches the result type.
+For `return value`, it can reuse a primitive parameter, or a slice or pointer whose elements have a primitive type.
+The parameter type must match the result type. A change to the signature can invalidate the saved result.
+For a return such as `return seed + 1`, it checks the parameter type before reusing the arithmetic operations.
+The compiler records parameter reads again so that enabling the unused-parameter warning cannot hide a diagnostic.
 In larger bodies, the compiler checks each return again unless it can reuse the enclosing block.
 The compiler resolves the parameter or context field in the current program. It updates context use for callers.
 It can also reuse a comparison such as `return left.id < right.id` for two parameters of the same struct type.
@@ -858,6 +860,9 @@ Select **Focus** to show the selected declaration and its indexed dependencies. 
 Select **Whole graph** to restore the full view. These controls leave the revision unchanged.
 Select **Expressions** or **Statements**. Select a donor row and click **Use as donor**.
 Select the destination. For an expression, click **Copy here**. For a statement, click **Insert after**, **Replace** or **Move after**.
+To move a call into another file, select a statement in the destination procedure and click **Move after**.
+The selection follows the call. Check the **Called by** row under the callee to see the new caller.
+If you rename the callee again, the editor updates the call in its new file.
 To remove the selected statement, click **Delete**. Use **Undo** to restore it.
 Select a heading to rename or fold a declaration. Select a decimal integer by occurrence to change its value.
 Select a **Called by** or **Used by** row to jump to the owner of the reference.
