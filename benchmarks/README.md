@@ -316,6 +316,20 @@ For 19,583 entries, whole-file verification fell from 22.49 to 3.03 ms and key u
 For 165,224 entries, verification fell from 41.71 to 5.25 ms and uniqueness from 52.61 to 1.56 ms.
 These phase measurements precede removal of the extra graph copy.
 
+### Syntax decoding and conversion
+
+Repeat the compiler workload above against `143a8cb7`. Keep the same CPU sets, cache policy and alternating order.
+Each time is the median of seven builds in milliseconds. All 42 images matched the same reference byte for byte.
+
+| Threads | Load: text / old FMDB / new FMDB | Total: text / old FMDB / new FMDB |
+| ---: | ---: | ---: |
+| 1 | 85 / 304 / 239 | 806 / 1,023 / 958 |
+| 16 | 18 / 50 / 39 | 231 / 266 / 256 |
+
+The decoder checks each present field against its default while reading it.
+The compiler reuses validated dense references as array positions. Sparse references still need an index.
+At 16 threads, loading accounts for 21 ms of the remaining 25 ms difference.
+
 ### Moving a procedure between compiler modules
 
 Freeze `src/driver` on Linux amd64 with `--release --portable --database`. Use a separate copy for each trial.

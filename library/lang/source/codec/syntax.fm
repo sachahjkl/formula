@@ -259,7 +259,17 @@ write_syntax_token :: proc "contextless" (writer: ^bytes.Byte_Writer, layout: Sy
 }
 
 @(private = "file")
-read_syntax_varint :: proc "contextless" (reader: ^bytes.Byte_Reader) -> (value: u64, error: Error) {
+read_syntax_varint :: proc "contextless" (reader: ^bytes.Byte_Reader) -> (value: u64, error: Error) #expand {
+	start := reader.position
+	if start < len(reader.data) && reader.data[start] < 128 {
+		reader.position = start + 1
+		return u64(reader.data[start]), .None
+	}
+	return read_syntax_extension(reader)
+}
+
+@(private = "file")
+read_syntax_extension :: proc "contextless" (reader: ^bytes.Byte_Reader) -> (value: u64, error: Error) {
 	start         := reader.position
 	decoded, read := bytes.read_uleb128(reader)
 	if !read do return 0, .Invalid_Size
@@ -353,7 +363,7 @@ advance_node_position :: proc "contextless" (position: ^Syntax_Node_Position, no
 }
 
 @(private = "file")
-syntax_node_field_base :: proc "contextless" (field: u16, slot: u32, position: Syntax_Node_Position) -> i64 {
+syntax_node_field_base :: proc "contextless" (field: u16, slot: u32, position: Syntax_Node_Position) -> i64 #expand {
 	switch field {
 	case 2: return i64(position.token)
 	case 8: return i64(position.start)
@@ -391,9 +401,11 @@ read_syntax_node :: proc "contextless" (reader: ^bytes.Byte_Reader, key, slot: u
 		if field >= 2 {
 			base  := syntax_node_field_base(field, slot, position)
 			delta := bytes.zigzag_decode(raw)
-			if delta < -base || delta > i64(~u32(0)) - base do return {}, .Invalid_Range
+			if delta <= -base || delta > i64(~u32(0)) - base do return {}, .Invalid_Range
 			raw = u64(base + delta)
-		}
+		} else if field == 0 {
+			if raw == u64(slot) do return {}, .Invalid_Range
+		} else if raw == 0 do return {}, .Invalid_Range
 		fields[field] = raw
 	}
 
@@ -403,7 +415,6 @@ read_syntax_node :: proc "contextless" (reader: ^bytes.Byte_Reader, key, slot: u
 		flags = fields[1], token = u32(fields[2]), operands = {u32(fields[3]), u32(fields[4]), u32(fields[5]), u32(fields[6])},
 		next = u32(fields[7]), start = u32(fields[8]), end = u32(fields[9]), attributes = u32(fields[10]),
 	}
-	if node_mask(&result, slot) != mask do return {}, .Invalid_Range
 	return result, .None
 }
 
@@ -422,10 +433,11 @@ validate_syntax :: proc(value: source.Syntax, allocator: Allocator) -> Error {
 		dense_tokens = dense_tokens && token.identity == u32(slot)
 	}
 
-	for node, slot in value.nodes {
+	for &node, slot in value.nodes {
 		if node.category < .Invalid || node.category > .Expr_Block do return .Invalid_Range
 		if node.identity > source.MAX_LOCAL_ID || (node.identity == 0) != (slot == 0) do return .Invalid_Identity
 		dense_nodes = dense_nodes && node.identity == u32(slot)
+		if dense_tokens && node.token >= token_count do return .Invalid_Identity
 		if !syntax_token_ordinals_valid(&node, token_count) do return .Invalid_Range
 		if node.category != .Declaration_Attributes && (node.start > node.end || node.end > value.source_length) do return .Invalid_Range
 	}
@@ -451,8 +463,10 @@ validate_syntax :: proc(value: source.Syntax, allocator: Allocator) -> Error {
 	}
 	if syntax_id_slot(token_index, len(value.tokens), value.error_token) < 0 do return .Invalid_Identity
 
-	for node in value.nodes {
-		if syntax_id_slot(token_index, len(value.tokens), node.token) < 0 do return .Invalid_Identity
+	if !dense_tokens {
+		for &node in value.nodes {
+			if syntax_id_slot(token_index, len(value.tokens), node.token) < 0 do return .Invalid_Identity
+		}
 	}
 
 	return validate_syntax_links(value.nodes, node_index, allocator)
@@ -528,6 +542,14 @@ Syntax_Visit :: struct {
 	active, done: bool,
 }
 
+// Numeric operands can be nonzero without naming another node.
+@(private = "file")
+syntax_edges :: proc "contextless" (node: ^source.Syntax_Node) -> u8 #expand {
+	present := u8(node.operands[0] != 0) | u8(node.operands[1] != 0) << 1 |
+	u8(node.operands[2] != 0) << 2 | u8(node.operands[3] != 0) << 3
+	return present & source.child_mask(node.category) | u8(node.next != 0) << 4 | u8(node.attributes != 0) << 5
+}
+
 // Check every component. Keep the parent and pending edges in a table so graph depth does not use stack space.
 @(private = "file")
 validate_syntax_links :: proc(nodes: []source.Syntax_Node, index: []u64, allocator: Allocator) -> Error {
@@ -545,7 +567,7 @@ validate_syntax_links :: proc(nodes: []source.Syntax_Node, index: []u64, allocat
 	for first in 0..<len(nodes) {
 		if visits[first].done do continue
 		slot        := first
-		visits[slot] = {active = true, pending = source.child_mask(nodes[slot].category) | 0x30}
+		visits[slot] = {active = true, pending = syntax_edges(&nodes[slot])}
 
 		for {
 			visit := &visits[slot]
@@ -566,12 +588,12 @@ validate_syntax_links :: proc(nodes: []source.Syntax_Node, index: []u64, allocat
 			case 5: identity = node.attributes
 			case: identity = node.operands[edge]
 			}
-			if identity == 0 do continue
-			target := syntax_id_slot(index, len(nodes), identity)
-			if target < 0 || visits[target].active do return .Invalid_Identity
+			target := int(identity)
+			if len(index) != 0 do target = syntax_id_slot(index, len(nodes), identity)
+			if target < 0 || target >= len(nodes) || visits[target].active do return .Invalid_Identity
 			if edge == 5 && nodes[target].category != .Declaration_Attributes do return .Invalid_Range
 			if visits[target].done do continue
-			visits[target] = {parent = u32(slot), active = true, pending = source.child_mask(nodes[target].category) | 0x30}
+			visits[target] = {parent = u32(slot), active = true, pending = syntax_edges(&nodes[target])}
 			slot = target
 		}
 	}

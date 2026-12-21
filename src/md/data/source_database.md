@@ -444,6 +444,10 @@ Predict token, start and end from the last nonzero value of each field. Predict 
 Store the signed deltas as ZigZag ULEB128. Store an explicit identity and nonzero flags as ULEB128.
 Check reconstructed values before applying the existing reference and graph checks.
 
+A present field must differ from its default. Check that when reading the field. Omitted fields already have their defaults.
+For an authenticated and validated record with implicit identities, every link is already a checked array slot.
+Copy those slots directly into the compiler. Explicit identities still require a mapping. A caller supplying raw syntax must also pass the range checks.
+
 ### Token measurements
 
 Freeze the same 596-file release compiler tree with each codec. Only the syntax codec differs between the two builders.
