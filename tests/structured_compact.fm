@@ -1,0 +1,334 @@
+#module structured_compact
+
+#import "formula:source/workspace"
+#import "formula:source_view"
+#import "formula:structured"
+#import "std:bytes"
+#import "std:encoding/json"
+#import "std:format"
+#import "std:hash/blake3"
+#import "std:lang/source/codec"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:storage/database"
+#import "std:strings"
+#import "std:testing"
+
+INPUT :: "root.fms"
+OUTPUT :: "compact.fms"
+OLD_TEXT :: "obsolete draft field"
+OLD_DESCRIPTION :: "obsolete draft description"
+DESCRIPTION :: "Review the new value"
+
+Session :: struct {
+	test: ^testing.T,
+	folder, compiler: string,
+	allocator:        Allocator,
+}
+
+invoke :: proc(session: Session, expected: int, words: ..string, location := #caller_location) -> string {
+	command, allocation := memory.make_slice_non_zeroed(string, len(words) + 2, session.allocator)
+	if !testing.expect_value(session.test, allocation, .None, location) do return ""
+	command[0] = session.compiler
+	command[1] = "source"
+	_ = copy(command[2:], words)
+	result, failure := os.process_run({.command, working_dir = session.folder}, session.allocator)
+	if !testing.expect_value(session.test, failure, os.Error.None, location) do return ""
+	if !testing.expect(session.test, result.exit_code == expected, string(result.stderr_bytes), location) do return ""
+	if expected != 0 do testing.expect_value(session.test, len(result.stdout_bytes), 0, location)
+	return strings.trim_space(string(result.stdout_bytes))
+}
+
+read :: proc(session: Session, file: string, location := #caller_location) -> []u8 {
+	data, error := os.read_entire_file(path.join(session.folder, file), session.allocator)
+	testing.expect_value(session.test, error, os.Error.None, location)
+	return data
+}
+
+request :: proc(session: Session, worker: ^source_view.Worker, action: source_view.Request, location := #caller_location) -> bool {
+	worker.request = action
+	return testing.expectf(session.test, source_view.process(worker, session.allocator) && !worker.failed, "{}: {}", action.action, worker.status, loc = location)
+}
+
+integer :: proc(worker: ^source_view.Worker, value: u64) -> source_view.Row {
+	for row in worker.view.rows {
+		if row.kind == .Integer && row.value == value do return row
+	}
+
+	return {}
+}
+
+field :: proc(object: json.Value, name: string) -> string {
+	value, _ := json.get(object, name)
+	return json.as_string(value) or_else ""
+}
+
+check_discard :: proc(session: Session, saved: string, occurrence: u64) {
+	test  := session.test
+	pin   := invoke(session, 0, "discard-draft", INPUT, "--in-place", "--syntax-digest", saved)
+	clean := invoke(session, 0, "compact", INPUT, "--syntax-digest", pin, "-o", "clean.fms")
+	data  := read(session, "clean.fms")
+	rows, verified := workspace.history(data, clean, session.allocator)
+	if !testing.expect(test, verified && len(rows) == 2 && rows[1].kind == "compact") do return
+	testing.expect(test, rows[1].head.address == rows[0].head.address && rows[1].head.operation != (blake3.Digest {}) &&
+		rows[1].head.draft.sequence == 0 && !strings.contains(string(data), OLD_TEXT) && !strings.contains(string(data), DESCRIPTION))
+	nodes, valid := workspace.revision_graph(rows, session.allocator)
+	testing.expect(test, valid && len(nodes) == 1 && nodes[0].current)
+	testing.expect_value(test, invoke(session, 0, "compact", "clean.fms", "--syntax-digest", clean, "-o", "again.fms"), clean)
+	snapshot := blake3.digest_hex(structured.snapshot_digest(data))
+	change   := format.to_string("{}=13", occurrence, allocator = session.allocator)
+	_         = invoke(session, 2, "edit", "clean.fms", "--in-place", "--syntax-digest", clean, "--base", string(snapshot[:]), "--change", change)
+	_         = invoke(session, 0, "edit", "clean.fms", "--in-place", "--syntax-digest", clean, "--base", string(snapshot[:]), "--change", change, "--description", "First change")
+}
+
+check_branches :: proc(session: Session, pin: string) {
+	test := session.test
+	before, opened := workspace.history(read(session, OUTPUT), pin, session.allocator)
+	if !testing.expect(test, opened && len(before) == 4 && before[2].kind == "commit" && before[3].kind == "amend") do return
+	replaced    := blake3.digest_hex(before[2].head.address)
+	topic       := invoke(session, 0, "branch", OUTPUT, "--in-place", "--branch", "topic", "--revision", string(replaced[:]), "--syntax-digest", pin)
+	back        := invoke(session, 0, "switch", OUTPUT, "--in-place", "--branch", "main", "--syntax-digest", topic)
+	compact     := invoke(session, 0, "compact", OUTPUT, "--syntax-digest", back, "-o", "branches.fms")
+	data        := read(session, "branches.fms")
+	rows, valid := workspace.history(data, compact, session.allocator)
+	if !testing.expect(test, valid && len(rows) == 5 && !strings.contains(string(data), DESCRIPTION)) do return
+
+	for kind, position in string.["initial", "commit", "amend", "branch", "switch"] {
+		testing.expect_value(test, rows[position].kind, kind)
+	}
+
+	for index in 1..<3 {
+		testing.expect(test, rows[index].head.address == before[index + 1].head.address &&
+			rows[index].head.change == before[index + 1].head.change && rows[index].head.revision == before[index + 1].head.revision)
+	}
+
+	testing.expect(test, rows[3].branch == "topic" && rows[3].head.address == before[2].head.address &&
+		rows[4].branch == "main" && rows[4].head.address == before[3].head.address)
+	testing.expect_value(test, invoke(session, 0, "compact", "branches.fms", "--syntax-digest", compact, "-o", "twice.fms"), compact)
+	testing.expect(test, bytes.equal(data, read(session, "twice.fms")))
+	job := source_view.Worker {input = path.join(session.folder, "branches.fms"), in_place = true, syntax_digest = compact}
+	job.session.history.allocator = session.allocator
+	defer source_view.release_working_copy(&job)
+	if !request(session, &job, { action = .Load }) do return
+	target := integer(&job, 10)
+	if !testing.expect(test, target.occurrence != 0) do return
+	if !request(session, &job, { action = .Save_Draft, declaration = target.declaration, description = OLD_DESCRIPTION,
+			pending = {target = target.occurrence, text = OLD_TEXT}}) do return
+	saved := job.digest
+	source_view.release_working_copy(&job)
+	discarded := invoke(session, 0, "discard-draft", "branches.fms", "--in-place", "--syntax-digest", string(saved[:]))
+	// A named workspace already enforces named edits. It needs no extra marker.
+	testing.expect_value(test, invoke(session, 0, "compact", "branches.fms", "--syntax-digest", discarded, "-o", "named.fms"), compact)
+	testing.expect(test, bytes.equal(data, read(session, "named.fms")))
+	_ = invoke(session, 0, "switch", "named.fms", "--branch", "topic", "--in-place", "--syntax-digest", compact)
+}
+
+@(test)
+materialize_only_the_implicit_head :: proc(test: ^testing.T) {
+	storage: [64 << 10]u8
+	arena     := memory.arena_make(storage[:])
+	allocator := memory.arena_allocator(&arena)
+	program, key, failure := codec.encode_metadata(.Program, transmute([]u8) "base", allocator)
+	if !testing.expect_value(test, failure, .None) do return
+	buffer: [codec.MAX_REVISION_BYTES]u8
+	revision, address, encoded := codec.encode_revision({snapshot = key}, buffer)
+	if !testing.expect(test, encoded) do return
+	state := codec.Workspace {program = key, head = address}
+	first, operation, error := codec.encode_workspace(state, allocator)
+	if !testing.expect_value(test, error, .None) do return
+	state.previous = operation
+	second, repeated, issue := codec.encode_workspace(state, allocator)
+	if !testing.expect_value(test, issue, .None) do return
+	base        := database.Entry.[{key, program}, {address, revision}, {operation, first}]
+	duplicate   := database.Entry.[base[0], base[1], {repeated, second}]
+	tails       := database.Catalog_Tail.[{entries = base[:1], end = 1}, {entries = base[:], end = 2}, {entries = duplicate[:], end = 3}]
+	_, valid    := workspace.verify_history(tails[:2], operation, allocator)
+	_, accepted := workspace.verify_history(tails[:], repeated, allocator)
+	testing.expect(test, valid && !accepted)
+	other, other_key, problem := codec.encode_metadata(.Program, transmute([]u8) "other", allocator)
+	if !testing.expect_value(test, problem, .None) do return
+	tails[0].entries = {{other_key, other}}
+	_, changed      := workspace.verify_history(tails[:2], operation, allocator)
+	testing.expect(test, !changed)
+}
+
+start_session :: proc(test: ^testing.T, allocator: Allocator) -> (session: Session, ok: bool) {
+	compiler, found := os.lookup_env("FORMULA_TEST_BIN")
+	if !testing.expect(test, found && path.is_absolute(compiler)) do return
+	folder, error := os.make_directory_temp("", "formula-compact-*", allocator)
+	if !testing.expect_value(test, error, os.Error.None) do return
+	defer if !ok do _ = os.remove_all(folder)
+	// Keep the portable capture independent of any project above the temporary folder.
+	if !testing.expect_value(test, os.write_entire_file(path.join(folder, "lexicon.lex"), transmute([]u8) "lexicon {}"), os.Error.None) do return
+	return {.test, .folder, .compiler, .allocator}, true
+}
+
+switch_branches :: proc(session: Session, start: string, count: int) -> (pin: string, ok: bool) {
+	pin = start
+
+	for _ in 0..<count {
+		for branch in string.["main", "topic"] {
+			pin = invoke(session, 0, "switch", INPUT, "--in-place", "--syntax-digest", pin, "--branch", branch)
+			if !testing.expect_value(session.test, len(pin), 64) do return
+		}
+	}
+
+	return pin, true
+}
+
+@(test)
+compact_repeated_branch_switches :: proc(test: ^testing.T) {
+	storage := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&storage)
+	allocator := memory.growing_arena_allocator(&storage)
+	session   := start_session(test, allocator) or { return }
+	folder    := session.folder
+	defer _ = os.remove_all(folder)
+	if !testing.expect_value(test, os.write_entire_file(path.join(folder, "arithmetic.fm"), #load("compiler/arithmetic.fm")), os.Error.None) do return
+	pin    := invoke(session, 0, "freeze", "arithmetic.fm", "--portable", "--database", "-o", INPUT)
+	report := invoke(session, 0, "show", INPUT, "--syntax-digest", pin, "--format", "json")
+	graph, parsed := json.parse(report)
+	if !testing.expect(test, parsed.kind == .None, report) do return
+	defer json.destroy(&graph)
+	expressions, _ := json.get(graph, "expressions")
+	items, _       := json.as_array(expressions)
+	identity: string
+
+	for item in items {
+		if path.base_name(field(item, "path")) == "arithmetic.fm" && field(item, "value") == "0" do identity = field(item, "id")
+	}
+
+	if !testing.expect(test, identity != "") do return
+	// Reusing the first description splits a contiguous range in every later catalog.
+	pin = invoke(session, 0, "edit", INPUT, "--in-place", "--syntax-digest", pin, "--base", field(graph, "snapshot"),
+		"--id", identity, "--set", "31", "--description", "A")
+	base := blake3.digest_hex(structured.snapshot_digest(read(session, INPUT)))
+	pin   = invoke(session, 0, "edit", INPUT, "--in-place", "--syntax-digest", pin, "--base", string(base[:]), "--amend", "--description", "B")
+	base  = blake3.digest_hex(structured.snapshot_digest(read(session, INPUT)))
+	pin = invoke(session, 0, "edit", INPUT, "--in-place", "--syntax-digest", pin, "--base", string(base[:]),
+		"--amend", "--id", identity, "--set", "32", "--description", "A")
+	pin       = invoke(session, 0, "branch", INPUT, "--in-place", "--syntax-digest", pin, "--branch", "topic")
+	pin       = switch_branches(session, pin, 5) or { return }
+	original := read(session, INPUT)
+	compact  := invoke(session, 0, "compact", INPUT, "--syntax-digest", pin, "-o", OUTPUT)
+	result   := read(session, OUTPUT)
+	if !testing.expectf(test, len(result) <= len(original), "Compaction grew the database from {} to {} bytes", len(original), len(result)) do return
+	if len(result) == len(original) {
+		testing.expect(test, bytes.equal(original, result))
+		testing.expect_value(test, compact, pin)
+	}
+	rows, verified := workspace.history(result, compact, allocator)
+	testing.expect(test, verified && len(rows) == 15 && rows[14].branch == "topic")
+	testing.expect_value(test, invoke(session, 0, "compact", OUTPUT, "--syntax-digest", compact, "-o", "again.fms"), compact)
+	testing.expect(test, bytes.equal(result, read(session, "again.fms")))
+
+	// The extra ranges now cost more than one obsolete save. The old text must still disappear.
+	pin  = switch_branches(session, pin, 20) or { return }
+	job := source_view.Worker {input = path.join(folder, INPUT), in_place = true, syntax_digest = pin}
+	job.session.history.allocator = allocator
+	defer source_view.release_working_copy(&job)
+	if !request(session, &job, { action = .Load }) do return
+	target := integer(&job, 32)
+	if !testing.expect(test, target.occurrence != 0) do return
+
+	for text in string.[OLD_TEXT, "32x"] {
+		if !request(session, &job, { action = .Save_Draft, declaration = target.declaration, description = DESCRIPTION,
+				pending = {target = target.occurrence, .text}}) do return
+	}
+
+	saved := job.digest
+	source_view.release_working_copy(&job)
+	original = read(session, INPUT)
+	if !testing.expect(test, strings.contains(string(original), OLD_TEXT)) do return
+	compact = invoke(session, 0, "compact", INPUT, "--syntax-digest", string(saved[:]), "-o", "draft.fms")
+	result  = read(session, "draft.fms")
+	testing.expect(test, !strings.contains(string(result), OLD_TEXT) && strings.contains(string(result), "32x"))
+	rows, verified = workspace.history(result, compact, allocator)
+	testing.expect(test, verified && len(rows) == 56 && rows[55].head.draft.sequence == 1)
+	testing.expectf(test, len(result) <= len(original), "Compaction with a draft grew the database from {} to {} bytes", len(original), len(result))
+	testing.expect_value(test, invoke(session, 0, "compact", "draft.fms", "--syntax-digest", compact, "-o", "draft-again.fms"), compact)
+	testing.expect(test, bytes.equal(result, read(session, "draft-again.fms")))
+}
+
+@(test)
+compact_draft_history :: proc(test: ^testing.T) {
+	storage := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&storage)
+	allocator := memory.growing_arena_allocator(&storage)
+	session   := start_session(test, allocator) or { return }
+	folder    := session.folder
+	defer _ = os.remove_all(folder)
+	source := "#module app\nmain :: proc() -> int { return 7 }\n"
+	if !testing.expect_value(test, os.write_entire_file(path.join(folder, "main.fm"), transmute([]u8) source), os.Error.None) do return
+	initial := invoke(session, 0, "freeze", "main.fm", "--portable", "--database", "-o", INPUT)
+	if !testing.expect_value(test, len(initial), 64) do return
+	job := source_view.Worker {input = path.join(folder, INPUT), in_place = true, syntax_digest = initial}
+	job.session.history.allocator = allocator
+	defer source_view.release_working_copy(&job)
+	if !request(session, &job, { action = .Load }) do return
+	target := integer(&job, 7)
+	if !testing.expect(test, target.occurrence != 0) do return
+	declaration := target.declaration
+	occurrence  := target.occurrence
+	if !request(session, &job, { action = .Replace, .declaration, .occurrence, text = "8" }) do return
+	if !request(session, &job, { action = .Save_Draft, .declaration, description = OLD_DESCRIPTION, pending = { target = occurrence, text = OLD_TEXT } }) do return
+	if !request(session, &job, { action = .Replace, .declaration, .occurrence, text = "9" }) do return
+	if !request(session, &job, { action = .Undo, .declaration }) do return
+	pending := source_view.Pending_Field {target = occurrence, text = "12x", anchor = 1, caret = 3}
+	if !request(session, &job, { action = .Save_Draft, .declaration, description = DESCRIPTION, .pending }) do return
+	saved := job.digest
+	source_view.release_working_copy(&job)
+	original         := read(session, INPUT)
+	before, verified := workspace.history(original, string(saved[:]), allocator)
+	if !testing.expect(test, verified && len(before) == 3 && before[2].head.draft.sequence == 2 && strings.contains(string(original), OLD_TEXT)) do return
+
+	_ = invoke(session, 2, "compact", INPUT, "-o", OUTPUT)
+	_ = invoke(session, 2, "compact", INPUT, "--syntax-digest", string(saved[:]), "-o", INPUT)
+	_ = invoke(session, 1, "compact", INPUT, "--syntax-digest", initial, "-o", OUTPUT)
+	// Authenticate even the draft that the rewrite will omit.
+	broken := read(session, INPUT)
+	offset := strings.index(string(broken), OLD_TEXT)
+	if !testing.expect(test, offset >= 0) do return
+	broken[offset] = 'X'
+	if !testing.expect_value(test, os.write_entire_file(path.join(folder, "broken.fms"), broken), os.Error.None) do return
+	broken_pin := blake3.digest_hex(blake3.hash_bytes(broken))
+	_       = invoke(session, 1, "compact", "broken.fms", "--syntax-digest", string(broken_pin[:]), "-o", OUTPUT)
+	report := invoke(session, 0, "compact", INPUT, "--syntax-digest", string(saved[:]), "-o", OUTPUT, "--format", "json")
+	object, parsed := json.parse(report)
+	if !testing.expect(test, parsed.kind == .None, report) do return
+	defer json.destroy(&object)
+	pin         := field(object, "blake3")
+	index       := field(object, "index_digest")
+	data        := read(session, OUTPUT)
+	rows, valid := workspace.history(data, pin, allocator)
+	if !testing.expect(test, valid && len(rows) == 2 && rows[1].kind == "save-draft") do return
+	testing.expect(test, len(data) < len(original) && !strings.contains(string(data), OLD_TEXT) && !strings.contains(string(data), OLD_DESCRIPTION))
+	draft := rows[1].head.draft
+	testing.expect(test, draft.id == before[2].head.draft.id && draft.base == before[2].head.draft.base && draft.sequence == 1 && draft.previous == (blake3.Digest {}))
+	old_index, authenticated := database.index_digest(original)
+	old_hex := blake3.digest_hex(old_index)
+	testing.expect(test, authenticated && index != string(old_hex[:]))
+	_ = invoke(session, 0, "inspect", OUTPUT, "--index-digest", index, "--file-number", "1")
+	_ = invoke(session, 1, "inspect", OUTPUT, "--index-digest", string(old_hex[:]), "--file-number", "1")
+	_ = invoke(session, 1, "compact", INPUT, "--syntax-digest", string(saved[:]), "-o", OUTPUT)
+	testing.expect(test, bytes.equal(original, read(session, INPUT)) && bytes.equal(data, read(session, OUTPUT)))
+	testing.expect_value(test, invoke(session, 0, "compact", OUTPUT, "--syntax-digest", pin, "-o", "repeat.fms"), pin)
+	testing.expect(test, bytes.equal(data, read(session, "repeat.fms")))
+	check_discard(session, string(saved[:]), occurrence)
+
+	resumed := source_view.Worker {input = path.join(folder, OUTPUT), in_place = true, resume_draft = true, syntax_digest = pin}
+	resumed.session.history.allocator = allocator
+	defer source_view.release_working_copy(&resumed)
+	if !request(session, &resumed, { action = .Load }) do return
+	testing.expect(test, resumed.draft_redo && resumed.restored_description == DESCRIPTION && resumed.restored_field == pending &&
+		integer(&resumed, 8).occurrence == occurrence)
+	if !request(session, &resumed, { action = .Redo, .declaration }) do return
+	testing.expect(test, !resumed.draft_redo && integer(&resumed, 9).occurrence == occurrence)
+	if !request(session, &resumed, { action = .Commit, .declaration, description = "Change the value" }) do return
+	if !request(session, &resumed, { action = .Replace, .declaration, .occurrence, text = "10" }) do return
+	if !request(session, &resumed, { action = .Amend, .declaration }) do return
+	amended := resumed.digest
+	source_view.release_working_copy(&resumed)
+	check_branches(session, string(amended[:]))
+}

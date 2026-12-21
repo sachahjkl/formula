@@ -1,0 +1,97 @@
+#module workspace
+
+#import "std:hash/blake3"
+#import "std:lang/source/codec"
+#import "std:memory"
+#import "std:storage/database"
+
+// A draft is self-contained. Its first save in the new file keeps the original identity.
+@(private = "file")
+compact_draft :: proc(record: database.Entry, allocator: Allocator) -> (entry: database.Entry, ok: bool) {
+	draft, failure := codec.decode_draft(record.data, record.key, allocator)
+	if failure != .None do return
+	defer codec.destroy_draft(&draft, allocator)
+	draft.previous = {}
+	draft.sequence = 1
+	entry.data, entry.key, failure = codec.encode_draft(draft, allocator)
+	return entry, failure == .None
+}
+
+@(private = "file")
+compact_edits :: proc(rows: []History_Row, entries: []database.Entry, arena: ^memory.Arena) -> (edits: []database.Catalog_Edit, removed_drafts, ok: bool) {
+	allocator := memory.arena_allocator(arena)
+	edits      = memory.arena_allocate_slice(arena, database.Catalog_Edit, len(rows)) or_return
+	previous: blake3.Digest
+
+	for row, index in rows {
+		head := &row.head
+		if head.operation == (blake3.Digest {}) do continue
+		edit  := &edits[index]
+		last  := index == len(rows) - 1
+		saved := row.kind == "save-draft"
+		// After a terminal discard the implicit base must still require a named edit.
+		if saved && !last || row.kind == "discard-draft" && (!last || previous != (blake3.Digest {})) {
+			edit.skip      = true
+			removed_drafts = true
+			continue
+		}
+
+		reset := saved && head.draft.sequence != 1
+		if !reset && head.previous == previous {
+			previous = head.operation
+			continue
+		}
+
+		state := codec.Workspace {program = head.revision.snapshot, head = head.address, .previous,
+			branch = head.branch, create_branch = head.create_branch, draft = head.draft_record.key}
+		edit.remove = 1 + int(reset)
+		edit.append = memory.arena_allocate_slice(arena, database.Entry, edit.remove) or_return
+		if reset {
+			// Only the last catalog can retain a draft. History rows omit its pending input and gestures.
+			edit.append[0] = compact_draft(entries[len(entries) - 2], allocator) or_return
+			state.draft    = edit.append[0].key
+		}
+		encoded, key, failure := codec.encode_workspace(state, allocator)
+		if failure != .None do return
+		edit.append[edit.remove - 1] = {key, encoded}
+		previous = key
+	}
+
+	return edits, removed_drafts, true
+}
+
+// Recheck the operation chain and compare every retained revision, including replaced heads.
+// Each workspace address also commits to its branch event and the exact retained draft.
+@(private = "file")
+same_compact_history :: proc(rows, retained: []History_Row, edits: []database.Catalog_Edit) -> bool {
+	position := 0
+
+	for edit, index in edits {
+		if edit.skip do continue
+		if position >= len(retained) do return false
+		before    := &rows[index]
+		after     := &retained[position]
+		operation := before.head.operation
+		if len(edit.append) != 0 do operation = edit.append[len(edit.append) - 1].key
+		if after.head.operation != operation || after.head.address != before.head.address || after.branch != before.branch ||
+		after.head.draft.id != before.head.draft.id || after.head.draft.sequence > 1 do return false
+		if after.kind != before.kind && !(before.kind == "discard-draft" && after.kind == "compact") do return false
+		position += 1
+	}
+
+	return position == len(retained)
+}
+
+// The result can borrow the original bytes. Keep them immutable until publication.
+compact :: proc(data: []u8, pin: string, arena: ^memory.Arena) -> (output: []u8, view: database.Indexed, ok: bool) {
+	allocator      := memory.arena_allocator(arena)
+	rows, original := open_branches(data, pin, allocator) or_return
+	edits, removed_drafts := compact_edits(rows, original.entries, arena) or_return
+	output = database.rewrite_catalogs(data, edits, allocator) or_return
+	// Shared records can split a range in every later catalog. Never restore obsolete draft text.
+	if !removed_drafts && len(output) >= len(data) do return data, original, true
+	index    := database.index_generated(output, allocator) or_return
+	retained := branch_rows(output, allocator) or_return
+	if !same_compact_history(rows, retained, edits) do return nil, {}, false
+	return output, index, true
+}
