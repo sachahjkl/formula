@@ -1,0 +1,104 @@
+#module structured_branch_discovery
+
+#import "base:target"
+#import "formula:source_files"
+#import "formula:source_view"
+#import "formula:structured"
+#import "std:collections"
+#import "std:hash/blake3"
+#import "std:lang/source/codec"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:strings"
+#import "std:testing"
+
+Allocation_Gate :: struct {
+	backing:     Allocator,
+	denied_size: int,
+	denials:     int,
+}
+
+gate_allocation :: proc(
+	data: rawptr, mode: memory.Allocator_Mode, size, alignment: int,
+	old_memory: rawptr, old_size: int, location: Source_Place,
+) -> ([]u8, memory.Allocator_Error) {
+	gate := (^Allocation_Gate)(data)
+	if (mode == .Allocate || mode == .Allocate_Non_Zeroed) && size == gate.denied_size {
+		gate.denials += 1
+		return nil, .Out_Of_Memory
+	}
+	allocate := transmute(memory.Allocator_Proc) gate.backing.procedure
+	return allocate(gate.backing.data, mode, size, alignment, old_memory, old_size, location)
+}
+
+@(test)
+test_large_branch_discovery :: proc(test: ^testing.T) {
+	arena := memory.growing_arena_make(os.heap_allocator())
+	defer memory.growing_arena_destroy(&arena)
+	allocator     := memory.growing_arena_allocator(&arena)
+	folder, error := os.make_directory_temp("", "formula-branch-discovery-*", allocator)
+	if !testing.expect(test, error == .None, "Create an isolated store") do return
+	defer _ = os.remove_all(folder)
+
+	Descendant_Count :: 4097
+	store := folder
+	#if target.OS == .Linux {
+		// The named entries alone exceed the old scan arena.
+		segment, allocation_error := strings.repeat("d", 220, allocator)
+		if !testing.expect(test, allocation_error == .None, "Allocate a directory name") do return
+
+		for _ in 0..<10 do store = path.join(store, segment, allocator = allocator)
+
+		if !testing.expect(test, len(store) * Descendant_Count > 8 * 1024 * 1024, "Exceed the old scan allocation") do return
+	}
+
+	body         := [1]structured.Expression {{id = 2, kind = .Integer, value = 7}}
+	declarations := [1]structured.Declaration {{id = 1, name = "main", body = body[:]}}
+	data, encoded := structured.encode({module_name = "sample", declarations = declarations[:]}, allocator)
+	if !testing.expect(test, encoded, "Encode the snapshot") do return
+	root, stored := source_files.store_revision(store, data, {}, allocator)
+	if !testing.expect(test, stored, "Store the root checkpoint") do return
+
+	revisions := path.join(store, "revisions", allocator = allocator)
+	parent    := root.address
+	first: blake3.Digest
+	buffer: [codec.MAX_REVISION_BYTES]u8
+
+	for index in 0..<Descendant_Count {
+		memory.growing_arena_scope(&arena)
+		metadata, address, valid := codec.encode_revision({.parent, snapshot = root.snapshot}, buffer)
+		if !valid {
+			testing.expect(test, false, "Encode each descendant")
+			return
+		}
+		hex  := blake3.digest_hex(address)
+		name := path.join(revisions, string(hex[:]), allocator = allocator)
+		if os.write_entire_file(name, metadata) != .None {
+			testing.expect(test, false, "Write each descendant")
+			return
+		}
+		if index == 0 do first = address
+		parent = address
+	}
+
+	corrupt := path.join(revisions, "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", allocator = allocator)
+	if !testing.expect(test, os.write_entire_file(corrupt, buffer[:1]) == .None, "Add an invalid record beside the descendants") do return
+	root_hex := blake3.digest_hex(root.address)
+	job      := source_view.Worker {input = "draft.fms", .store, resume = string(root_hex[:]), request = {action = .Load}}
+	gate     := Allocation_Gate {backing = allocator, denied_size = Descendant_Count * size_of(source_view.Checkpoint)}
+	job.session.history.allocator = {procedure = transmute(rawptr) gate_allocation, data = rawptr(&gate)}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	testing.expect(test, gate.denials == 1 && job.store_scan_failed, "Report the failed checkpoint allocation")
+	testing.expect(test, job.session.count == 1 && collections.map_len(&job.checkpoints) == 1 &&
+		job.session.current.first == nil && job.session.current.preferred == nil, "Leave the checkpoint index unchanged after the failed scan")
+
+	gate.denied_size = 0
+	if !testing.expect(test, source_view.process(&job, allocator) && !job.store_scan_failed, "Retry discovery after the allocation failure") do return
+	testing.expect_value(test, job.session.count, Descendant_Count + 1)
+	testing.expect_value(test, collections.map_len(&job.checkpoints), Descendant_Count + 1)
+	head, found := collections.map_get(&job.checkpoints, parent)
+	testing.expect(test, found && head.parent != nil, "Link the end of the discovered chain")
+	job.request = {action = .Redo}
+	testing.expect(test, source_view.process(&job, allocator) && job.session.current.revision.address == first, "Follow the discovered child")
+}

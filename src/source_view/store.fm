@@ -9,12 +9,6 @@
 #import "std:path"
 
 @(private)
-MAX_STORE_ENTRIES :: 4096
-
-@(private)
-STORE_SCAN_BYTES :: 8 * 1024 * 1024
-
-@(private)
 register_checkpoint :: proc(job: ^Worker, revision: structured.Revision, replacement: ^Checkpoint = nil) -> ^Checkpoint {
 	existing, found := collections.map_get(&job.checkpoints, revision.address)
 	if found {
@@ -44,34 +38,67 @@ attach_checkpoint :: proc(parent, child: ^Checkpoint) {
 // Keep only metadata in the index. Load and check a snapshot when it is selected.
 @(private)
 discover_checkpoints :: proc(job: ^Worker) -> bool {
-	scan, reserved := os.arena_reserve(STORE_SCAN_BYTES)
-	if !reserved do return false
-	defer os.arena_release(scan)
-	allocator    := memory.arena_allocator(&scan)
-	directory    := path.join(job.store, "revisions", allocator = allocator)
-	files, error := os.read_directory(directory, allocator)
-	if error != .None || len(files) > MAX_STORE_ENTRIES do return false
-	entries := collections.array_make(^Checkpoint, len(files), allocator)
+	Discovered_Checkpoint :: struct {
+		revision: structured.Revision,
+		entry:    ^Checkpoint,
+	}
+	scratch := os.heap_allocator()
+	entries := collections.Array(Discovered_Checkpoint) {allocator = scratch}
+	defer collections.array_destroy(&entries)
+	new_count := 0
+	{
+		directory := path.join(job.store, "revisions", allocator = scratch)
+		if directory == "" do return false
+		defer memory.free_string(directory, scratch)
+		files, error := os.read_directory(directory, scratch)
+		if error != .None do return false
+		defer os.file_info_slice_destroy(files, scratch)
 
-	for file in files {
-		if file.type != .Regular do continue
-		address, parsed := source_files.revision_address(file.name)
-		if !parsed do continue
-		hex := blake3.digest_hex(address)
-		if file.name != string(hex[:]) do continue
-		revision: structured.Revision
-		found: bool
-		{
-			memory.arena_scope(&scan)
-			revision, found = source_files.read_revision_metadata(job.store, address, allocator)
+		for file in files {
+			if file.type != .Regular do continue
+			address := source_files.revision_address(file.name) or_continue
+			hex     := blake3.digest_hex(address)
+			if file.name != string(hex[:]) do continue
+			revision, read_error := source_files.read_revision_metadata_with_status(job.store, address, scratch)
+			if read_error == .Out_Of_Memory do return false
+			if read_error != .None do continue
+			entry, _ := collections.map_get(&job.checkpoints, address)
+			if entry == nil do new_count += 1
+			if collections.array_append(&entries, { .revision, .entry }) != .None do return false
 		}
-		if !found do continue
-		entry := register_checkpoint(job, revision)
-		if entry == nil || collections.array_append(&entries, entry) != .None do return false
+	}
+
+	if new_count != 0 {
+		allocator := job.session.history.allocator
+		job.checkpoints.allocator = allocator
+		added, allocation_error  := memory.make_slice(Checkpoint, new_count, allocator)
+		if allocation_error != .None do return false
+		// Leave room below the insertion threshold for the last checkpoint.
+		if collections.map_reserve(&job.checkpoints, job.checkpoints.count + new_count + 1) != .None {
+			memory.free_slice(added, allocator)
+			return false
+		}
+		inserted := 0
+
+		for &item in collections.array_to_slice(&entries) {
+			if item.entry != nil do continue
+			entry := &added[inserted]
+			entry^ = {revision = item.revision, number = job.session.count + inserted + 1}
+			if collections.map_set(&job.checkpoints, entry.revision.address, entry) != .None {
+				for previous in added[:inserted] do _ = collections.map_remove(&job.checkpoints, previous.revision.address)
+
+				memory.free_slice(added, allocator)
+				return false
+			}
+			item.entry = entry
+			inserted  += 1
+		}
+
+		job.session.count += new_count
 	}
 
 	for index := entries.count - 1; index >= 0; index -= 1 {
-		entry     := entries.data[index]
+		entry     := entries.data[index].entry
 		parent, _ := collections.map_get(&job.checkpoints, entry.revision.parent)
 		attach_checkpoint(parent, entry)
 	}

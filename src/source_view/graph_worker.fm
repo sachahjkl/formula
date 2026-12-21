@@ -1,5 +1,6 @@
 #module source_view
 
+source_edit :: #import "std:lang/source/edit"
 #import "../checker"
 #import "../commands"
 #import "../ir"
@@ -7,12 +8,13 @@
 #import "../structured"
 #import "../trace"
 #import "std:bytes"
+#import "std:collections"
 #import "std:devenv/history"
 #import "std:hash/blake3"
 #import "std:memory"
+#import "std:os"
 #import "std:storage/objects"
 #import "std:strings"
-#import "std:text/strconv"
 
 @(private = "file")
 Graph_Error :: struct {
@@ -116,55 +118,70 @@ graph_input :: proc(job: ^Worker, allocator: Allocator) -> (entry: ^Checkpoint, 
 }
 
 @(private = "file")
-graph_change :: proc(view: Projection, request: Request) -> (change: structured.Edit, ok: bool) {
+graph_change :: proc(view: Projection, request: Request) -> (change: source_edit.Change, ok: bool) {
 	slot := request.declaration
 
 	for row in view.rows[view.headings[slot]:] {
 		if row.declaration != slot do break
 		if row.occurrence != request.occurrence do continue
-		if request.action == .Rename && row.kind == .Name && request.text != row.initial {
-			return {id = row.occurrence, kind = .Rename, name = request.text}, true
-		}
-		if request.action == .Replace && row.kind == .Integer {
-			value := strconv.parse_u64(request.text, 10) or_return
-			return {id = row.occurrence, kind = .Integer, .value}, value != row.value
-		}
+		change = source_edit.replacement(row.occurrence, request.text)
+		if request.action == .Rename && row.kind == .Name do return change, change.kind == .Identifier && request.text != row.initial
+		if request.action == .Replace && row.kind == .Integer do return change, change.kind == .Integer && change.value != row.value
 	}
 
 	return
 }
 
 @(private = "file")
-splice_change :: proc(view: Projection, request: Request) -> (change: checker.Syntax_Splice, ok: bool) {
-	kind := Row_Kind.Expression if request.action == .Copy_Expression else Row_Kind.Statement
+Splice_Site :: enum { Donor, Anchor }
 
-	for row in view.rows[view.headings[request.declaration]:] {
-		if row.declaration != request.declaration do break
-		if row.kind == kind && row.occurrence == request.occurrence {
-			change.id = row.occurrence
-			break
+@(private = "file")
+visible_splices :: proc(view: Projection, declaration: int, mode: Splice_Mode, changes: []source_edit.Splice, scratch: Allocator) -> bool {
+	if mode == .None do return false
+	kind  := Row_Kind.Expression if mode == .Expression else Row_Kind.Statement
+	sites := collections.Map(u64, Splice_Site) {allocator = scratch}
+	defer collections.map_destroy(&sites)
+
+	for change in changes {
+		if change.starts_batch || change.id == 0 || (change.donor == 0 && change.kind != .Replace) do return false
+		switch change.kind {
+		case .Expression:
+			if mode != .Expression do return false
+		case .Replace, .After, .Move:
+			if mode != .Statement do return false
+		case:
+			return false
+		}
+		if collections.map_set(&sites, change.id, .Anchor) != .None do return false
+		if change.donor != 0 && !collections.map_has(&sites, change.donor) {
+			if collections.map_set(&sites, change.donor, .Donor) != .None do return false
 		}
 	}
-
-	if change.id == 0 do return
-	if request.action == .Delete_Statement do return change, true
 
 	for row in view.rows {
-		if row.kind == kind && row.occurrence == request.donor {
-			change.donor = row.occurrence
-			break
-		}
+		if row.kind != kind do continue
+		site, requested := collections.map_get(&sites, row.occurrence)
+		if !requested || (site == .Anchor && row.declaration != declaration) do continue
+		_ = collections.map_remove(&sites, row.occurrence)
+		if sites.count == 0 do return true
 	}
 
-	if change.donor == 0 do return
+	return false
+}
+
+@(private = "file")
+splice_change :: proc(view: Projection, request: Request, mode: Splice_Mode, scratch: Allocator) -> (change: source_edit.Splice, ok: bool) {
+	change = {id = request.occurrence, donor = request.donor}
 	switch request.action {
+	case .Delete_Statement: change.donor = 0
 	case .Insert_After: change.kind = .After
 	case .Move_After: change.kind = .Move
-	case .Replace_Statement: change.kind = .Replace
+	case .Replace_Statement:
+		if change.donor == 0 do return
 	case .Copy_Expression: change.kind = .Expression
 	case: return
 	}
-	return change, true
+	return change, visible_splices(view, request.declaration, mode, {change}, scratch)
 }
 
 // One arena owns the checked base and all local undo positions until publication or checkout.
@@ -174,6 +191,18 @@ Checked_Graph :: struct {
 }
 
 release_working_copy :: proc(job: ^Worker) {
+	release_graphs(job)
+
+	for &slot in job.views do memory.growing_arena_destroy(&slot.storage)
+
+	job.views = {}
+	job.view  = {}
+}
+
+@(private = "file")
+release_graphs :: proc(job: ^Worker) {
+	for &slot in job.views do slot.state = nil
+
 	if job.workspace != nil {
 		arena := job.workspace^
 		commands.command_arena_release(&arena)
@@ -280,8 +309,13 @@ update_graph :: proc(job: ^Worker, scratch: Allocator) -> string {
 		candidate.graph = state.graph
 		state = candidate
 	}
-	if splicing {
-		change, selected := splice_change(job.view, request)
+	if request.action == .Splice_Batch {
+		if len(request.splices) == 0 do return "Select at least one subtree."
+		if !visible_splices(job.view, request.declaration, job.session.splice_mode, request.splices, scratch) do return "Select visible subtrees in the active splice mode."
+		state.index, checked = commands.apply_graph_edit(&state.graph, original, original.items, request.splices, job.output, streams, arena)
+		if !checked do return failure.message
+	} else if splicing {
+		change, selected := splice_change(job.view, request, job.session.splice_mode, scratch)
 		if !selected {
 			return "Select a donor expression and a destination expression." if request.action == .Copy_Expression else
 			"Select a statement and, for copy or move, a donor statement."
@@ -291,7 +325,7 @@ update_graph :: proc(job: ^Worker, scratch: Allocator) -> string {
 	} else if editing {
 		change, selected := graph_change(job.view, request)
 		if !selected do return "Select a declaration or integer and enter a different value."
-		items, edited := structured.edit_expressions(original.items, {change}, allocator)
+		items, edited := source_edit.apply(original.items, {change}, allocator)
 		if !edited do return "Invalid declaration name or integer."
 		state.index, checked = commands.apply_graph_edit(&state.graph, original, items, nil, job.output, streams, arena)
 		if !checked do return failure.message
@@ -318,12 +352,30 @@ update_graph :: proc(job: ^Worker, scratch: Allocator) -> string {
 	} else if request.action == .Move_After {
 		occurrence = request.donor
 	}
-	view, prepared := project_graph(&state.graph, &state.index, job.session.folded, root, selection, occurrence, mode, scratch)
-	if !prepared do return "Cannot display this graph."
-	if preparation_error := prepare_view(&view, scratch); preparation_error != "" do return preparation_error
+	target   := job.displayed if recording else 1 - job.displayed
+	slot     := &job.views[target]
+	view     := slot.view
+	reusable := recording || request.action == .Undo || request.action == .Redo
+	if reusable && slot.state == state && fold_count(&view) == len(view.rows) {
+		select_graph_occurrence(&view, &state.index, root, selection, occurrence)
+	} else {
+		// Never overwrite the visible buffer if encoding or publication can still fail.
+		if recording {
+			target = 1 - job.displayed
+			slot   = &job.views[target]
+		}
+		slot.state = nil
+		if slot.storage.backing.procedure == nil do slot.storage = memory.growing_arena_make(os.heap_allocator())
+		memory.growing_arena_clear(&slot.storage)
+		display := memory.growing_arena_allocator(&slot.storage)
+		prepared: bool
+		view, prepared = project_graph(&state.graph, &state.index, job.session.folded, root, selection, occurrence, mode, display)
+		if !prepared do return "Cannot display this graph."
+		if preparation_error := prepare_view(&view, display); preparation_error != "" do return preparation_error
+	}
 	if recording {
-		data, checked = checker.encode_working_copy(&state.graph, request.action == .Amend, arena)
-		if !checked do return "Cannot encode the working copy."
+		data, checked = encode_draft(job, history.applied(&draft), streams, arena)
+		if !checked do return "Cannot replay the working changes as one revision. The draft is still open."
 	}
 	if entry == nil || recording {
 		entry = graph_checkpoint(job, data, allocator)
@@ -337,14 +389,18 @@ update_graph :: proc(job: ^Worker, scratch: Allocator) -> string {
 	}
 	if editing && !history.apply(&draft, state) do return "Cannot retain the working change."
 	accepted = true
-	if fresh do release_working_copy(job)
+	if fresh do release_graphs(job)
+	if request.action == .Fold || root != job.session.graph_root || mode != job.session.splice_mode do job.views[1 - target].state = nil
+	slot.state     = state
+	slot.view      = view
+	job.displayed  = target
 	job.workspace  = arena
 	job.working    = draft
 	job.dirty      = history.dirty(&draft)
 	job.draft_redo = history.can_redo(&draft)
 	job.can_amend  = entry.revision.parent != (blake3.Digest {}) && entry.revision.second_parent == (blake3.Digest {}) && entry.first == nil
 	if len(data) != 0 do job.digest = blake3.digest_hex(blake3.hash_bytes(data))
-	if recording do release_working_copy(job)
+	if recording do release_graphs(job)
 	entry.analysis.status   = "Check passed"
 	job.session.current     = entry
 	job.session.graph_root  = root

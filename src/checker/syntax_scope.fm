@@ -4,6 +4,7 @@
 #import "std:lang/lexer"
 #import "std:lang/parser"
 source_ids :: #import "std:lang/source"
+source_edit :: #import "std:lang/source/edit"
 #import "std:memory"
 #import "std:sort"
 
@@ -224,50 +225,108 @@ syntax_scope_has_token :: proc(graph: ^Frozen_Syntax, identity: u64) -> bool {
 }
 
 @(private = "file")
-Syntax_Scope_Range :: struct {
-	file:       u32,
-	start, end: u32,
+Syntax_Scope_Ranges :: struct {
+	touched_files: []bool,
+	spans:         []source_edit.Span,
 }
 
 @(private = "file")
-syntax_scope_affected :: proc(graph: ^Frozen_Syntax, identity: u64) -> (range: Syntax_Scope_Range, ok: bool) {
-	id       := syntax_physical_id(graph, identity) or_return
-	file     := syntax_input_file(graph, id) or_return
-	number   := source_ids.identity_file_number(id)
-	anchor   := syntax_resolve_node(file, id) or_return
-	selected := file.ast.nodes[anchor]
-	range     = {file = number, start = selected.span_start, end = selected.span_end}
+Syntax_Scope_Selection :: struct {
+	span: source_edit.Span,
+	procedure, touched: bool,
+}
 
-	for node in file.ast.nodes[:file.ast.node_count] {
-		if node.kind != .Decl_Proc && node.kind != .Expr_Proc_Lit do continue
-		if node.span_start <= range.start && node.span_end >= range.end {
-			range.start = node.span_start
-			range.end   = node.span_end
+@(private = "file")
+syntax_scope_ranges :: proc(parent: ^Frozen_Syntax, splices: []source_edit.Splice, arena: ^memory.Arena) -> (ranges: Syntax_Scope_Ranges, ok: bool) {
+	if len(splices) == 0 do return {}, true
+	files     := parent.snapshot.graph.files
+	allocator := memory.arena_allocator(arena)
+	ranges.touched_files = memory.arena_allocate_slice(arena, bool, len(files)) or_return
+	selected_nodes      := collections.Map(u64, bool) {.allocator}
+
+	for change in splices {
+		identities := [2]u64 {change.id, change.donor}
+		count      := 2 if change.kind == .Move else 1
+
+		for identity in identities[:count] {
+			physical := syntax_physical_id(parent, identity) or_return
+			_         = syntax_input_file(parent, physical) or_return
+			if !source_ids.identity_is_valid(physical) || source_ids.identity_is_token(physical) do return
+			ranges.touched_files[source_ids.identity_file_number(physical) - 1] = true
+			if collections.map_set(&selected_nodes, physical, true) != .None do return
 		}
 	}
 
-	return range, true
-}
+	selections := collections.Array(Syntax_Scope_Selection) {.allocator}
+	resolved   := 0
 
-@(private = "file")
-syntax_scope_touched :: proc(graph: ^Frozen_Syntax, ranges: []Syntax_Scope_Range, identity: u64) -> bool {
-	id     := syntax_physical_id(graph, identity) or_return
-	files  := graph.snapshot.graph.files
-	number := source_ids.identity_file_number(id)
+	for &file, index in files {
+		if !ranges.touched_files[index] do continue
+		prefix := syntax_file_prefix(u32(index + 1))
 
-	for range in ranges {
-		if range.file != number do continue
-		file   := &files[number - 1]
-		slot   := syntax_token_slot(file, source_ids.identity_local_id(id)) or_return
-		offset := file.ast.tokens[slot].start
-		if offset >= range.start && offset < range.end do return true
+		// Resolve node IDs and collect procedure spans in the same pass.
+		for node, slot in file.ast.nodes[:file.ast.node_count] {
+			if node.kind == .Invalid do continue
+			identity    := prefix | u64(syntax_node_id(&file, u32(slot)))
+			_, selected := collections.map_get(&selected_nodes, identity)
+			procedure   := node.kind == .Decl_Proc || node.kind == .Expr_Proc_Lit
+			if !selected && !procedure do continue
+			span := source_edit.Span {prefix | u64(node.span_start), prefix | u64(node.span_end)}
+			if collections.array_append(&selections, Syntax_Scope_Selection { .span, .procedure, touched = selected }) != .None do return
+			resolved += int(selected)
+		}
 	}
 
-	return false
+	if resolved != selected_nodes.count do return
+	ordered := selections.data[:selections.count]
+	sort.sort_slice(ordered, proc(left, right: Syntax_Scope_Selection) -> bool {
+			if left.span.start != right.span.start do return left.span.start < right.span.start
+			return left.span.end > right.span.end
+		})
+	spans := memory.arena_allocate_slice_uninitialized(arena, source_edit.Span, resolved) or_return
+	count := 0
+	enclosing: ^Syntax_Scope_Selection
+
+	// Overlapping procedure spans nest. The farthest end gives the outermost procedure at this position.
+	for &selection in ordered {
+		if selection.procedure && (enclosing == nil || selection.span.end > enclosing.span.end) do enclosing = &selection
+		if !selection.touched || enclosing == nil || enclosing == &selection || enclosing.span.end < selection.span.end do continue
+		enclosing.touched = true
+		selection.touched = false
+	}
+
+	for selection in ordered {
+		if !selection.touched do continue
+		span := selection.span
+		if count != 0 && spans[count - 1].end >= span.start {
+			spans[count - 1].end = max(spans[count - 1].end, span.end)
+		} else {
+			spans[count] = span
+			count       += 1
+		}
+	}
+
+	ranges.spans = spans[:count]
+	return ranges, true
 }
 
 @(private = "file")
-syntax_scope_matches :: proc(scope, other: ^Syntax_Scope, ranges: []Syntax_Scope_Range, reverse: bool) -> bool {
+syntax_scope_touched :: proc(graph: ^Frozen_Syntax, ranges: Syntax_Scope_Ranges, identity: u64) -> bool {
+	id     := syntax_physical_id(graph, identity) or_return
+	number := source_ids.identity_file_number(id)
+	if number == 0 || int(number) > len(ranges.touched_files) || !ranges.touched_files[number - 1] do return false
+	file     := &graph.snapshot.graph.files[number - 1]
+	slot     := syntax_token_slot(file, source_ids.identity_local_id(id)) or_return
+	position := syntax_file_prefix(number) | u64(file.ast.tokens[slot].start)
+	index := sort.upper_bound(ranges.spans, source_edit.Span { end = position }, proc(left, right: source_edit.Span) -> bool {
+			return left.end < right.end
+		})
+
+	return index < len(ranges.spans) && ranges.spans[index].start <= position
+}
+
+@(private = "file")
+syntax_scope_matches :: proc(scope, other: ^Syntax_Scope, ranges: Syntax_Scope_Ranges, reverse: bool) -> bool {
 	for targets, index in scope.targets {
 		for target, local in targets {
 			if target == 0 do continue
@@ -284,7 +343,7 @@ syntax_scope_matches :: proc(scope, other: ^Syntax_Scope, ranges: []Syntax_Scope
 }
 
 @(private = "file")
-syntax_scope_match :: proc(scope, other: ^Syntax_Scope, ranges: []Syntax_Scope_Range, reverse: bool, reference, target: u64) -> bool {
+syntax_scope_match :: proc(scope, other: ^Syntax_Scope, ranges: Syntax_Scope_Ranges, reverse: bool, reference, target: u64) -> bool {
 	found := syntax_scope_target(other, reference)
 	if reverse {
 		if found != 0 do return true
@@ -296,23 +355,12 @@ syntax_scopes_preserved :: proc(graph: ^Frozen_Syntax, original, checked: ^Synta
 	before := &original.scope
 	after  := &checked.scope
 	copies := graph.copies.data[:graph.copies.count]
-	ranges: [2 * MAX_SYNTAX_SPLICES]Syntax_Scope_Range
-	if len(graph.splices) > MAX_SYNTAX_SPLICES do return false
-	count := 0
-
-	for change in graph.splices {
-		ranges[count] = syntax_scope_affected(&original.scope.graph, change.id) or_return
-		count        += 1
-		if change.kind == .Move {
-			ranges[count] = syntax_scope_affected(&original.scope.graph, change.donor) or_return
-			count        += 1
-		}
-	}
-
-	if !syntax_scope_matches(before, after, ranges[:count], false) || !syntax_scope_matches(after, before, nil, true) do return false
-
-	mark := memory.arena_mark(arena)
+	mark   := memory.arena_mark(arena)
 	defer memory.arena_reset(arena, mark)
+	ranges := syntax_scope_ranges(&before.graph, graph.splices, arena) or_return
+
+	if !syntax_scope_matches(before, after, ranges, false) || !syntax_scope_matches(after, before, {}, true) do return false
+
 	destinations := collections.Map([2]u64, u64) {allocator = memory.arena_allocator(arena)}
 
 	for item in copies {

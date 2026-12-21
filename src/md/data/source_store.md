@@ -2789,7 +2789,9 @@ For example, B renames `pair_make` and C replaces `19` with `20`. The combined c
 Identical changes coalesce. Two different replacements of one ID conflict. A removed donor, overlapping cuts or captured name must fail.
 Store the checked result as a two-parent revision. Preserve command order: Undo follows the first parent.
 Both parents participate in ancestor discovery. A root has no parents. A normal edit has one.
-Use the immutable revision address as the visited key. Read only reachable metadata and bound the walk to 65,536 distinct revisions.
+Use the immutable revision address as the visited key. Read only reachable metadata. Size the walk from the visited revisions.
+During branch discovery, retain verified metadata and release the temporary bytes of each record before reading the next.
+An allocation failure must stop discovery. Never present an incomplete history as a successful scan.
 Propagate reachability from both heads in child-before-parent order. A common ancestor is best if no descendant is also common.
 Reject missing or corrupt metadata, cycles, unrelated roots, duplicate heads and multiple best bases.
 The graph pin must match the selected base before checking or running any compile-time code.

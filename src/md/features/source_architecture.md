@@ -15,6 +15,11 @@ Read [the experiments and counterexamples](structured_source.md) and [the store 
 
 Today `src/structured` handles an editable subset (FMS v4). `src/checker/frozen*.fm` captures one build in a portable FMPK pack.
 Both avoid parsing a text export. The pack contains canonical syntax and declarations.
+Keep compact FMS wire tags private to the compact document module. Graph edits use the canonical node and token categories.
+An editable index borrows names and IDs from the graph. It carries no alternative expression grammar.
+Allocate transaction storage from the actual batch and branch lengths. Check encoded counts against available bytes before allocating.
+The same batch is one undo position, regardless of the number of selected nodes.
+Representation widths and resource budgets belong at the boundary that enforces them. Never use a scratch buffer size as a language rule.
 The standard library owns file metadata and the module and import tables.
 The checker still maps compiler records and encodes configuration, resource references and edit operations.
 The file codec verifies local fields and ordered offsets before resolving other objects.
@@ -114,7 +119,7 @@ Keep `*_linux.fm`, `*_windows.fm`, `*_modus.fm` and other platform suffixes. A s
 | `library/lang/parser` | Put shared syntax vocabulary in `std:lang/syntax` when the parser and the model need it. Keep tokenization and parsing in `std:lang/{lexer,parser}`. |
 | `src/structured/{document,units,trivia}.fm`, `src/checker/syntax_ids.fm` | `std:lang/source`: `model.fm`, `identity.fm`, `declaration.fm`. Own logical identities, units, declarations and source spelling. |
 | `src/structured/codec.fm`, `src/checker/frozen{,_file,_graph,_resources}.fm` | `std:lang/source/codec`: schema, encode, decode, structural validation. Leave loader observation and reconstruction of `checker.Program` in the compiler. |
-| `src/structured/edits.fm`, `src/checker/syntax_{splice*,move,transfer,imports,relocations}.fm` | `std:lang/source/edit`: rename, integer replacement, tree cuts, copies, moves, identity maps and import edits. Supply resolved targets and scope decisions from the checker. |
+| `src/structured/edits.fm`, `src/checker/syntax_{splice*,move,transfer,imports,relocations}.fm` | `std:lang/source/edit` owns token replacements, splice ordering and conflict checks. Only the compact adapter translates operators to FMS wire tags. The checker resolves spans, checks scope and applies tree changes. |
 | `src/structured/merge.fm`, `src/commands/source_graph.fm` | `std:lang/source/merge`: three-way operations and conflict IDs. The workspace authenticates inputs, replays children and checks the result. |
 | `src/structured/reach.fm` | `std:lang/source/query`: callers, dependencies, trace and ownership over supplied references. |
 | `src/structured/history.fm`, `src/source_files/{files,revisions}.fm` | `std:storage/{objects,pack,index,revisions}`: generic bytes, object publication, recovery, parents and references. Move source validation to the codec. |
@@ -204,7 +209,10 @@ The merge example in [source storage](../data/source_store.md) deliberately sepa
    Keep invalid drafts separate from publishable revisions. The compact prototype's invalid drafts are a usability case to retain.
 7. Publish the immutable revision, then the projection. The new line reads `helper.make_pair(19, 23)`. Undo selects the old revision.
 
-Use `Syntax_Splice` for `after`, `replace`, `delete`, `move` and expression replacement.
+Use `edit.Splice` from `std:lang/source/edit` for `after`, `replace`, `delete`, `move` and expression replacement.
+Call `edit.order_splices` before resolving anchors and donors against the original graph.
+Pass half-open ranges to `edit.independent`. Adjacent ranges can coexist. Two copies can read the same donor.
+A move writes its donor range. Reject it if another operation reads that range, even through a nested expression.
 An `after` or `replace` copies the donor. A move retains descendant and token IDs. Retire all deleted occurrences.
 Preserve expression precedence, indentation, token positions, line offsets and prepared spans. Reject ambiguous spans and overlapping cuts.
 For transfers between files of one module, reuse existing imports by resolved module identity. Reject conflicting aliases or missing external dependencies.
@@ -220,10 +228,12 @@ A physical row or a slot is local to one projection. Resolve persistent IDs agai
 - Build incoming `users` and outgoing `uses` from resolved occurrences. Collapse duplicate diagram links, retain occurrences for reference queries.
   Ignore self-links in the diagram. Keep isolated and folded declarations. Distinguish same-name modules by identity.
 - Trace shortest paths in source order. Keep the connecting occurrence at every step. Reverse traversal follows the same occurrences.
-  Omit the root even on cycles. Preserve the existing default depth 8, limit 64 and truncation indication.
+  Omit the root even on cycles. Keep the default depth 8 and report truncation only when the requested depth hides a declaration.
+  Size path storage from the deepest reached declaration. A large requested depth on a small graph must not cause a large allocation.
 - Focus follows the transitive closure of a root ID. Recompute it after changes. Exclude hidden callers.
   An unused import adds no link. Unchecked generic bodies, inactive branches and unbound uses do not establish checked dependencies.
 - Keep zoom 0 code, 1 symbols, 2 modules, 3 overview. Keep the current position and velocity on reversal.
+  Keep all visits until the next map session or projection change. If the history cannot grow, keep the current symbol.
   Resolve hover against the destination. Paint blue incoming and violet outgoing borders separately from the fill while the grid unfolds.
   Preserve the 1–19, 20–99 and 100+ symbol legend, the exact count on hover and the visible module path.
   Keep space for moving links. Expand detail rows between source lines. Test midpoint colors and links in both directions.

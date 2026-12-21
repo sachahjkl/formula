@@ -277,13 +277,78 @@ The graph editor first separates checked working states from explicit Commit and
 Keep one checked graph and index per undo position in a worker arena. Share unchanged files with the preceding state.
 `std:devenv/history` owns the working copy cursor and redo path. It borrows immutable values from the caller.
 The worker previews navigation with a local cursor and accepts edits only after validation and projection succeed.
+Keep the displayed projection and the previous projection in separate worker-owned arenas.
+An edit builds in the inactive arena. Failure can evict a cached view but cannot overwrite the displayed rows.
+Local undo and redo reuse matching projections. Resolve selection by ID again. A fold or focus change invalidates the other view.
+Commit can reuse the displayed rows because they own their spelling. Clear graph pointers before releasing the checked states.
+The number of display buffers is independent of the number of undo positions.
 Apply checks the candidate without encoding a snapshot. Failure keeps the previous projection and working state.
 Undo and Redo move within the draft before navigating published history. A new edit drops the draft redo path.
-Commit encodes once against the base. Amend replaces the current leaf using the same parent and visible change number.
+Commit publishes one revision against the base. Amend replaces the current leaf using the same parent and visible change number.
+Each checked state carries only the splices of its own gesture. Collect the active prefix when recording a change.
+Exclude undone gestures. Include the base revision's splices only for Amend.
+Bit 7 of the splice kind starts a subsequent batch. The first batch starts implicitly.
+Order anchors within a batch. Preserve batch order because later operations can target an earlier copy.
+Replay each batch against its checked predecessor. Merge a sequence with independent scalar edits.
+Reject competing structural sequences until the merge can establish independence across intermediate states.
+For a compound change with splices, replay from the publication parent before writing. Compare the encoded result byte for byte.
+If the gestures cannot form one transaction, keep the draft. A scalar edit must never erase the splice journal.
 Reject amendment of a root, a merge or a change with visible descendants. Keep the old immutable bytes reachable by address.
 Save copy exports the committed state. Refuse it while a draft is pending.
 This first step uses session-local change numbers. Durable change names, invalid drafts and crash recovery remain separate work.
 The compact document editor and ordered CLI steps retain their existing checkpoint behavior.
+
+### Compact project widths
+
+The project grammar does not impose a field, argument or local count per declaration.
+FMS v4 encodes the declaration count as a u16. Use the actual count for the declaration index,
+component stack and projection. Verify the minimum payload before allocating from an untrusted count.
+The unit count occupies one byte. A bit matrix sized from that count records direct imports.
+An import of unit 64 must never alias unit 0. Check the count before multiplying the dimensions.
+Each stored expression consumes at least one source byte. Each token except EOF does too.
+Use the text budget and the remaining encoded bytes to check counts before allocation.
+Expression names and gaps occupy disjoint parts of the reconstructed source. Count their bytes once in the maximum payload.
+Derive signature arity from the declaration body. Do not narrow the count to one byte.
+Size validation and emission scratch space from the input. Nested applications need disjoint ranges for their pending operands.
+Check duplicate bindings and field names without scanning every preceding name for each new entry.
+
+### Worker measurements
+
+Keep the benchmark opt-in under `formulatool bench-source`. Build a separate release runner to keep the project tool independent of editor imports.
+Report each trial in nanoseconds. Compare the saved graph with a build of its exported text outside the timed interval.
+
+Run `./build/formulatool bench-source` without a window. The runner inherits the caller's CPU affinity.
+For the measurements below, use `taskset -c 6 ./build/formulatool bench-source` on the same host. Run two warmups and nine measured trials.
+Start each trial with a new worker and arena. Time synchronous calls to `source_view.process` with the monotonic clock.
+Load the 587-file compiler database (89,825,906 bytes). Rename `analyzer_registry` to `combined_analyzer_registry`.
+Check the draft flag and parent after each action. Save the last revision outside the timed interval.
+The table gives medians. It excludes rendering, keystrokes, the directory store and writing the saved file.
+
+| Action | Rebuild every view | Keep two views |
+| --- | ---: | ---: |
+| Load | 1,409.665 ms | 1,411.988 ms |
+| Rename | 698.333 ms | 695.432 ms |
+| Undo | 412.365 ms | 4.005 µs |
+| Redo | 409.435 ms | 1.365 µs |
+| Commit | 866.824 ms | 461.883 ms |
+
+The slowest cached undo and redo took 4.313 and 1.538 µs. A cache miss still rebuilds a projection.
+One separate trial per binary used 36,106,675,007 and 26,650,852,316 user instructions (`perf stat -e instructions:u`).
+Peak resident memory in separate single trials fell from 1,836,760 to 1,042,108 KiB.
+Both workers saved identical bytes. Direct compilation and compilation of the exported text produced identical executables.
+Rename still prepares the whole projection. These measurements do not establish typing latency.
+
+In a separate single-file trial, focus on main, show statements and remove 80 calls to `noop()` in one batch.
+The median batch time fell from 1.723 to 0.386 ms. Group deletions by file and rebuild each affected file once.
+Local moves separate runs of deletions. Alternate two temporary arenas within each file. Retain the last state in the edit arena.
+Copies and transfers between files end a local run. Preserve journal order when checking token joins and recording retired IDs.
+Collect touched procedures in one walk per affected file. Test each affected reference against the merged procedure spans.
+The 4,096-deletion regression limits the edit arena to 1 MiB. It excludes the input graph and temporary planning storage.
+The mixed regression alternates 1,024 deletions and 1,024 local moves in a 1.5 MiB edit arena.
+
+The integrated command on the later 588-file corpus measured 0.417 ms median for the batch (0.441 ms maximum).
+The rename took 747.858 ms median and 750.661 ms maximum. Undo took 3.924 µs and redo took 1.306 µs at the median.
+Commit took 467.179 ms at the median. Compare revisions on the same frozen input before attributing a difference to the worker.
 
 ### Interchange with Git and plain text
 
@@ -547,7 +612,7 @@ Except where specified, value must be zero and name must be empty. Use this gram
 - Record: one or more Field(name) nodes, then Record. Fields have type int.
 - Procedure: zero or more Argument(name) nodes, one Result, zero or more statements, a final return, then Procedure.
   Argument and Result use value 0 for int, otherwise the ID of a local Record declaration.
-  Pointer_Argument(name) requires a local Record ID. Limit fields, arguments and statements to 32 each.
+Pointer_Argument(name) requires a local Record ID. Derive field, argument and statement counts from the body.
 - Statement: expression then Local(name) for an inferred binding; or condition, returned expression, Guard for if ... do return ... .
   The final return is expression then Return. References to arguments and earlier locals use Variable(name).
 - Expressions: Integer, Variable(name), binary Add/Subtract/Multiply/Not_Equal, unary Address,

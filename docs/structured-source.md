@@ -243,7 +243,7 @@ formula build app.fms -o app
 The snapshot contains both modules. The checker resolves each project import inside the snapshot, even if a different `math.fm` exists beside it.
 `trace` follows calls and type references. `--reverse` finds the declarations that use a given declaration.
 The JSON result gives a shortest path and the reference at each step.
-The default depth is 8. Use a depth from 0 to 64. If a reachable declaration lies beyond the limit, `truncated` is true.
+The default depth is 8. Use a nonnegative depth. If a reachable declaration lies beyond the limit, `truncated` is true.
 
 Edit both modules in one transaction:
 
@@ -317,7 +317,7 @@ formula source open initial.fms --store history --revision "$CHILD" -o resumed.f
 ```
 
 On resume, the first path supplies the logical location. The store supplies the program, even if the original snapshot is gone.
-The editor scans up to 4,096 directory entries within 8 MiB for branch navigation.
+The editor scans revision metadata for branch navigation. It loads a snapshot when you select its revision.
 If the scan fails, open a revision by address. Undo still follows its parent.
 The store publishes each complete object before its revision. Concurrent writers can record the same revision.
 If an object already exists, the store compares its bytes with the candidate.
@@ -345,7 +345,7 @@ The result is 58: `square(7) + 9`. Reversing the inputs produces identical bytes
 Both revisions must preserve the original IDs, order, signatures and call targets.
 The command follows both parents and selects the common ancestor that has no other common descendant.
 If the heads coincide, have unrelated roots or have several best common ancestors, the command stops.
-The walk checks up to 65,536 distinct revision records. A missing ancestor stops the merge.
+The walk checks each reachable revision once. A missing ancestor stops the merge.
 You can still check out an intact descendant without that ancestor.
 If both edits change one ID differently, the command reports the ID and writes nothing.
 The compiler checks the combined document and stores a revision before writing the output file.
@@ -381,7 +381,7 @@ Choose a single authoritative input for each conversion. Reimporting exported te
 
 ## Preserve one module
 
-Use `--module` for up to 64 sibling files with one module name and no imports.
+Use `--module` for up to 255 sibling files with one module name and no imports.
 Each file must contain at least one declaration. The importer sorts files by basename.
 It preserves comments, whitespace and file-private scope. It also accepts integer literal constants and references to them.
 If the materialized bytes differ from the input, the import fails. Use minimal parentheses and decimal literals.
@@ -480,6 +480,8 @@ Keep IDs as strings. A new capture starts a new history.
 Run this example with `jq` after the compiler example, in the same temporary directory.
 Keep the revision addresses from your own `record` commands. They authenticate the two children during merge.
 Use the trusted digest of the best common ancestor for `merge`. For `checkout`, use the digest of the selected snapshot.
+Use a new output path. A collision stops the merge before the store records a revision.
+The output file and the directory store have separate publication steps. If the store fails, the command reports the error and keeps the exported file.
 
 ```sh
 ./compiler source show driver.fms --syntax-digest "$pin" --format json > graph.json
@@ -500,7 +502,7 @@ An occurrence ID identifies a token. Use the target declaration ID for a rename.
 `trace` follows references between indexed declarations. Use `--reverse` to find their callers and other users.
 The root appears once, even in a cycle. Each result gives a shortest `path` of declaration IDs.
 `occurrences` lists the reference ID for each step. Equal-length paths follow source order.
-The default depth is 8. Use 0 through 64. `truncated` is true only if the limit hides a reachable declaration.
+The default depth is 8. Use a nonnegative depth. `truncated` is true only if the limit hides a reachable declaration.
 Direct queries can report owner `0`. A trace stops at this boundary because there is no indexed owner to visit.
 
 To find a type, select entries with `kind == "type"` under `declarations`. For example:
@@ -679,7 +681,9 @@ Between files of the same module, the editor transfers required explicit imports
 If an alias names a different module, the transaction fails. Across modules the destination must already resolve the names.
 The checker rejects a change to an indexed binding, including capture by a local name. Review uninstantiated code separately.
 
-Repeat `--splice` up to 64 times. Each ID must exist in the base snapshot. Use each anchor once.
+Repeat `--splice` for each operation in the transaction. Each ID must exist in the base snapshot. Use each anchor once.
+The compiler sizes the transaction from its inputs. Two copies can read the same donor.
+If another operation reads a range that a move or deletion removes, the compiler rejects the entire transaction.
 Combine `--change` with `--splice` or merge sibling transactions with `source merge`.
 The compiler applies renames and integer changes first. A copy includes changes to its donor.
 The merge rejects overlapping cuts, a deleted donor, conflicting changes to one anchor and removal of an edited integer.
@@ -711,6 +715,7 @@ Click a neighbor to center it. Select a module member to inspect its dependencie
 In **Overview**, marker size shows the number of indexed symbols: 1–19, 20–99 or 100 and above.
 Hover over a module to highlight its links and show its path and exact symbol count. Click it to explore the module.
 Right-click a code row or node to navigate or copy its name. Press **Backspace** to retrace visits and **Escape** to open code.
+Opening the map from code starts a new visit history. A new projection clears the history.
 Apply or cancel an unfinished edit before zooming out. Navigation does not create revisions.
 
 Select **Focus** to show the selected declaration and its indexed dependencies. Select another declaration to change the root.
@@ -729,6 +734,10 @@ The address and digest in **Details** identify the last recorded revision. Closi
 3. To correct that change, apply more edits. Select **Amend** or press **Ctrl Shift Enter**.
 
 Amend replaces the selected change in this session. It preserves the parent and change number.
+For a change with several gestures and at least one subtree edit, the editor verifies replay before publication.
+Each gesture can use IDs created by earlier gestures. A batch resolves all its IDs against the same starting graph.
+You can merge a sequence of batches with an independent scalar edit. Two different subtree histories conflict if either contains several batches.
+If replay cannot reproduce the same bytes from the parent, the editor keeps the draft open. Undo the conflicting gesture before recording.
 It is unavailable for the initial revision, merges and revisions with visible children.
 With a store, retain the previous address and digest to reopen the superseded revision.
 After recording, **Undo** returns to the parent. Commit a different edit there to create a sibling.
@@ -753,15 +762,16 @@ If the graph was captured with `--release`, add `--release` to the build command
 
 ## Compact snapshot limits
 
-- A project holds up to 64 modules and accepts up to 16 MiB of text. Without `--project` or `--module`, directory conversion handles independent files.
+- A compact project holds up to 255 units and accepts up to 16 MiB of text. Without `--project` or `--module`, directory conversion handles independent files.
 - For independent files and `--module`, procedures take at most one `int` and return one `int` expression.
 - All modes accept nonnegative decimal integers through `9223372036854775807`, calls and arithmetic with `+`, `-`, `*`.
 - `--project` also accepts records with `int` fields, local record types, pointer parameters, field selection, address expressions and named record literals in field order.
   Procedures can bind locals with `:=`, use `!=` and `if ... do return`, and must end with a return.
-  Each list of fields, parameters or statements has a limit of 32.
 - A module directory contains one source file and has no imports. Only root-level files can import other modules. All modes reject external imports.
 - `--project` and `--module` reject any input they cannot reproduce byte for byte. Independent files normalize spacing and parentheses and reject comments.
-- A document holds up to 1,024 declarations and 65,536 expression occurrences. Expression height is at most 64. Names occupy at most 96 bytes.
+- A compact document stores the declaration count in two bytes and accepts up to 65,535 declarations. Expression height is at most 64.
+  The compact format stores each name and path length in one byte. It rejects strings longer than 255 bytes.
+  Compiler graphs use separate length fields and accept longer names.
 - Build with the default cache setting or `--cache never`. Explicit cache reuse, cache verification and input capture require a text export.
 - FMS version 4 replaces the previous experimental formats. Export older snapshots with their original compiler before updating.
   Reimporting text creates a new history. Keep the old binary and store to revisit old revisions.
