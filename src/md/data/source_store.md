@@ -820,6 +820,14 @@ The two executables must match for each configuration. Changing that configurati
 
 Only direct calls with one result and all arguments present qualify. Each input must name a parameter or a preceding local.
 The retained operations describe primitive values and pointers or slices of primitive elements.
+Keep the field type or parameter type kind in the compact entry. These numbers fit beside the four primitive type slots.
+Reserve a separate answer for variable observations, constant values and operation sequences.
+Resolve short sequences in caller-owned scratch space. A nested check must not overwrite an outer procedure's bindings.
+Keep the arena path for longer sequences. An operation trace contains no program or source pointers.
+After validation and a successful replay, share its immutable answer only within the same arena backing store.
+Compare the saved start of the buffer. A caller can reuse an arena descriptor for a different buffer.
+Across arenas, copy both operations and metadata. The parent arena can disappear before the next edit.
+Resource observations still require the current graph's bytes. Never apply the trace sharing rule to those answers.
 The checker verifies each argument against the exact current parameter type. It resolves every callee again in the caller's file.
 No call executes during replay. The ordinary call effect check still enforces purity and context availability.
 
@@ -1302,6 +1310,61 @@ Fixture coverage stayed at 18, 17, 17, 17 and 18 whole bodies with 21 skipped sc
 
 Both sequences executed fewer instructions. The compiler's paired overhead fell, while the fixture's check overhead rose slightly.
 Neither corpus shows a consistent advantage over a clean check.
+
+### Cost per reused body
+
+Compare 815bf5e3 against the compact entries and shared immutable traces on the two preceding sequences.
+Use temporary read_cycle_counter probes in the release comparator, one thread on core 6, four alternating rounds.
+Clear the sample table before each child pair. Match the procedure slot, file slot and block node within the pair.
+Reject missing or different keys. Keep only successful hits. Both versions matched the same 876 samples per version.
+
+- In check_single_proc_body, measure the clean check_stmt after parameter and flow setup.
+- Start the replay interval at the corresponding dispatch. End validation after semantic_previous or resolve_operations succeeds.
+- End restoration after the binding and flow updates. For a prefix, include the ordinary suffix and scope exit.
+- End retention after the entry reaches the child array. Include allocation and copying when necessary.
+
+The table gives median counter ticks for the candidate. Compute the total within each sample before taking its median.
+The last two columns count pairs in which replay cost more than the clean check, before and after the change.
+Adjacent reads typically cost 18 to 20 ticks. The extra clock reads affect short paths. Treat small differences with caution.
+
+| Corpus and path | Clean | Validate | Restore | Retain | Replay | Slower before | Slower after |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Compiler, whole trace | 1,700 | 2,146 | 935 | 199 | 3,599 | 195/204 | 176/204 |
+| Compiler, field comparison | 1,489 | 1,608 | 105 | 93 | 1,801 | 163/224 | 139/224 |
+| Compiler, parameter | 493 | 1,086 | 62 | 50 | 1,270 | 47/48 | 46/48 |
+| Compiler, prefix | 5,940 | 4,796 | 3,104 | 120 | 7,895 | 12/12 | 12/12 |
+| Fixture, whole trace | 2,882 | 1,175 | 952 | 57 | 2,204 | 150/216 | 106/216 |
+| Fixture, field comparison | 1,539 | 1,284 | 197 | 84 | 1,642 | 11/20 | 15/20 |
+| Fixture, parameter | 953 | 867 | 74 | 105 | 1,042 | 20/20 | 15/20 |
+| Fixture, prefix | 6,518 | 1,549 | 6,125 | 56 | 8,946 | 40/40 | 32/40 |
+| Fixture, scalar | 3,522 | 1,474 | 60 | 119 | 1,651 | 15/72 | 19/72 |
+| Fixture, context | 1,328 | 796 | 154 | 34 | 993 | 0/20 | 0/20 |
+
+Compiler whole traces previously took 2,764 ticks to validate and 880 to retain. The compiler prefix took 4,544 to retain.
+The prefix still lost every pair. Its validation rose from 1,840 to 4,796 ticks. Only one compiler prefix qualified per child.
+Keep the suffix tests and distinguish this small sample from the full bodies.
+
+The comparator keeps successive indexes in one arena. Only this case benefits from sharing immutable operation storage.
+The first 32 operations fit in local scratch space. Longer traces still use the program arena.
+The fixture exercises both sizes. A separate test checks a child after releasing its parent's independent arena.
+Another test changes the sibling field from int to u64. The comparison must miss, change the executable and hit on the next revision.
+
+Remove the probes. Repeat eight alternating rounds and three counter runs.
+All 48 compiler and 80 fixture comparisons matched diagnostics, bindings, scope targets and ELF bytes.
+Whole-body coverage stayed at 40/39/40 and 18/17/17/17/18 respectively. Both retained one and two prefixes respectively.
+
+| Median or count | Compiler before | Compiler after | Fixture before | Fixture after |
+|---|---:|---:|---:|---:|
+| Clean check | 162.077 ms | 162.873 ms | 1.534 ms | 1.562 ms |
+| Incremental check | 162.740 ms | 163.392 ms | 1.559 ms | 1.564 ms |
+| Paired check overhead | 0.928 ms | 0.596 ms | 0.025 ms | -0.019 ms |
+| Paired check and index overhead | 0.992 ms | 0.512 ms | 0.020 ms | -0.056 ms |
+| Slower than clean | 19/24 | 19/24 | 21/40 | 19/40 |
+| Extra child bytes through indexing | 58,264 | 47,648 | 12,214 | 3,474 |
+| User instructions per sequence | 75,242,674,992 | 75,242,678,978 | 1,410,456,004 | 1,410,411,880 |
+
+The memory reduction applies to the child index. It does not measure total process memory.
+Paired overhead fell, but the separate incremental medians rose on both workloads. The results do not establish an overall speedup.
 
 ### Replay measurements on the compiler
 
