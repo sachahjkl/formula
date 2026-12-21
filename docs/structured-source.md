@@ -100,7 +100,25 @@ To amend code, combine `--amend` with an edit. Omit `--description` to keep the 
 To create a child, use an edit with `--description` alone. Each creation gets a new ID.
 After the first named change, every edit requires one of these choices. Neither accepts `--step`.
 The `previous` command follows physical generations, including amendments. Use the returned digest to inspect the restored file.
-These commands publish directly to the database. The graphical editor still keeps local checkpoints.
+
+### Publish from the editor
+
+On Linux or Windows, open a database with its current trusted digest:
+
+```sh
+formula source open project.fms --in-place --syntax-digest "$pin"
+```
+
+Apply one or more edits. Enter a description and select **Commit**.
+To revise the current change, apply more edits and select **Amend**.
+Leave the description empty to keep the current one.
+Each successful publication appends one generation. Keep the new digest from the terminal or **Details**.
+With `--format json`, each publication prints a JSON object with the `blake3` field on a separate line.
+Use it to reopen the database. **Undo** and **Redo** stop at the edge of the working copy.
+If another writer publishes first, the editor keeps your draft in memory. Closing the window discards pending edits.
+
+Use this mode for a database with named changes. To work on a copy, copy the file first.
+Open the copy with the same digest. Omit `-o` and `--store`.
 
 To keep a generation for each change, start from the original database and repeat `--step` in order:
 
@@ -765,11 +783,12 @@ You can merge a sequence of batches with an independent scalar edit. Two differe
 If replay cannot reproduce the same bytes from the parent, the editor keeps the draft open. Undo the conflicting gesture before recording.
 It is unavailable for the initial revision, merges and revisions with visible children.
 With a store, retain the previous address and digest to reopen the superseded revision.
-After recording, **Undo** returns to the parent. Commit a different edit there to create a sibling.
+When using `-o`, **Undo** after recording returns to the parent. Commit a different edit there to create a sibling.
 Use **Branch** at the parent to select a child, then **Redo** to open it.
 
 Use `--store` for portable packs. For a single-file database, omit `--store`.
-Without a store, Commit and Amend keep the history in memory. They leave the input file intact.
+With `-o` and no store, Commit and Amend keep the history in memory. They leave the input file intact.
+To publish directly, see [Publish from the editor](#publish-from-the-editor).
 Commit or undo pending changes before exporting. Closing without saving loses the in-memory history.
 Use **Save copy** to write the selected snapshot once. The session then becomes read-only.
 Keep the displayed **BLAKE3** digest for that snapshot. With a store, also keep its **Address**.

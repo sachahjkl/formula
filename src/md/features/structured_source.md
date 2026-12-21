@@ -295,7 +295,18 @@ For a compound change with splices, replay from the publication parent before wr
 If the gestures cannot form one transaction, keep the draft. A scalar edit must never erase the splice journal.
 Reject amendment of a root, a merge or a change with visible descendants. Keep the old immutable bytes reachable by address.
 Save copy exports the committed state. Refuse it while a draft is pending.
-This first step uses session-local change numbers. Durable change names, invalid drafts and crash recovery remain separate work.
+With an output path, keep session-local checkpoints and leave the input untouched.
+With `source open --in-place`, require an authenticated FMDB without an output path or directory store.
+Show a change description field while the working copy is dirty. Commit requires a description.
+Amend can retain the current description. Clear the field only after successful publication.
+Show the new whole-file pin in Details and print it on publication so the owner can reopen the database.
+Undo and Redo in this mode move only inside the draft. Never turn navigation into a database write.
+On the worker, prepare the complete suffix against the pinned bytes. Check the replay before taking the file lock.
+Use the storage transaction to compare the original bytes under the lock and append only that suffix.
+Prepare every required allocation before publication. Leave the draft usable after a failed comparison or write.
+Keep only the active base in memory. Load the next base from the new trusted pin when the next edit needs it.
+An amendment after restart must find its logical parent through the verified operation chain.
+Invalid drafts and crash recovery remain separate work.
 The compact document editor and ordered CLI steps retain their existing checkpoint behavior.
 
 ### Compact project widths
@@ -349,6 +360,12 @@ The mixed regression alternates 1,024 deletions and 1,024 local moves in a 1.5 M
 The integrated command on the later 588-file corpus measured 0.417 ms median for the batch (0.441 ms maximum).
 The rename took 747.858 ms median and 750.661 ms maximum. Undo took 3.924 µs and redo took 1.306 µs at the median.
 Commit took 467.179 ms at the median. Compare revisions on the same frozen input before attributing a difference to the worker.
+
+The in-place case starts each trial with a synchronized copy of the compiler database.
+Commit includes parent verification, the lock, the append and both synchronizations. It excludes preparation of the input copy.
+On the 592-file project the median was 188.04 ms and the maximum was 206.51 ms over nine trials on CPU 6.
+Compile the published file with the returned digest. Compare it with the in-memory change and its text export.
+The next edit reloads the published base. This benchmark stops at publication and excludes that reload.
 
 ### Interchange with Git and plain text
 

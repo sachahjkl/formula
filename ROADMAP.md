@@ -18,7 +18,6 @@ Each step adds one capability to a compiler that works, and has the measures tha
 ## Next
 
 - **Share unchanged declarations across revisions.** Store immutable objects, publish branch heads atomically and carry the same objects in a standalone file. See [source storage](src/md/data/source_store.md).
-- **Publish named changes from the editor.** Let Commit and Amend use the database transaction that `source edit` uses. Keep pending edits on conflict. See [working copy](src/md/features/structured_source.md#working-copy-and-named-changes).
 - **Recover unfinished edits.** Restore incomplete drafts after interruption without advancing the branch. Reject stale diagnostics. See [working copy](src/md/features/structured_source.md#working-copy-and-named-changes).
 - **Merge branches in one file.** Check the expected head before publication. Retain both branches on conflict. See [source storage](src/md/data/source_store.md).
 - **Compact a source database.** Preserve pinned readers, drafts and reachable revisions. Verify identical exports and executables after compaction. See [source database](src/md/data/source_database.md).
