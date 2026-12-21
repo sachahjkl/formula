@@ -1788,6 +1788,226 @@ The prototype won 17 of 24 fixture pairs but added no real matches. Both binarie
 Current replay beat the full check in 9 of 30 real pairs. These unchanged revisions establish no overall checker speedup.
 Keep the regression and the ordinary checker for nested loops. Revisit the signature constraint before expanding loop syntax.
 
+### Byte slice loop signatures
+
+At c0179126, repeat the nested census with append_program_type_name on every procedure parameter and result.
+Both runs matched the original 381 visits by file, symbol, node, depth and enclosing loop.
+There were 150 displayed signatures and 159 combinations of file, procedure and displayed signature.
+Type names are for grouping only. In particular, proc(...) hides the callback signature.
+Of these visits, 272 used a file ordinal below syntax_file_count. Generated visits still count in the census.
+
+The largest group, scan_tokens (32 visits), returns two results. semantic_call_block rejects multiple results before scanning.
+The 11 visits in lower_prescan_visit take four parameters and have no result. Test three frequent forms with one integer result:
+one byte slice, a byte slice and an integer, or three byte slices. They cover 29 visits in ten procedure checks.
+All ten passed the experimental signature check. None completed the outer loop.
+
+| Procedure | Visits | Complete statements before loop | First rejected child |
+|---|---:|---:|---|
+| rune_count_bytes | 15 | 3 | Stmt_When: #if compiler.HAS_SIMD |
+| deflate_rle_code_lengths | 8 | 3 | Stmt_Var_Decl: current := combined[index] |
+| validate_prefix_scalar | 6 | 2 | Stmt_If: if data[offset] < 0x80 |
+
+The prototype admitted a second loop directly inside the first for these signatures.
+It recorded a parameter read followed by Length for len(data). Capture required BUILTIN_LEN and an int result.
+Before replay, validate every parameter against the current program. Reject indexed and structure-of-arrays slices.
+Resolve the read against current locals and restore the builtin symbol on the call. Require a complete loop without external dependencies.
+The first rejected child discarded the loop. Each remaining prefix fell below the four-statement threshold.
+Do not infer a real match from the signature count. Keep the ordinary checker for these bodies.
+Before extending replay again, measure the full sequence of unsupported operations in each procedure.
+
+Use the same unchanged packs, core, ordering and comparator as the nested experiment.
+The full column uses the full check paired with the prototype. All columns show median check_ns in milliseconds.
+The last column counts paired wins over that full check, not comparisons between column medians.
+
+| Root | Full | Current replay | Prototype | Prototype wins |
+|---|---:|---:|---:|---:|
+| src/driver | 166.302 | 166.241 | 167.205 | 2/6 |
+| tools/formulatool/src | 59.722 | 59.977 | 59.995 | 0/6 |
+| tools/module_run/main.fm | 14.727 | 15.012 | 14.805 | 1/6 |
+| examples/term_demo | 12.447 | 12.644 | 12.536 | 2/6 |
+| examples/inspector | 510.479 | 519.343 | 511.177 | 3/6 |
+
+The prototype won 8 of 30 real comparisons. Both binaries replayed one loop in the compiler and zero in the other roots.
+The new fixture replayed 11 loops instead of 5, 41 locals instead of 28, 17 branches instead of 14 and 26 writes instead of 16.
+It won 12 of 24 pairs against current replay. The median paired cost increased by 1.67 microseconds.
+All 108 differential checks matched diagnostics, bindings, scope targets and ELF bytes.
+The fixture compared 713 references and 19,272 ELF bytes. Both debug and release packs produced programs that exited with 54.
+
+Keep byte_count, byte_offset and byte_groups in tests/structured_semantics.fm.
+Three bytes give 9 after three continue paths. Starting at the end returns 0. Starting at zero returns 1 inside the inner loop.
+Lengths 3, 3 and 2 give 12 through the inner break. The assignment total = 95 must warn.
+Ignoring jumps in the experimental byte loops changed diagnostics. Omitting the len symbol broke code generation.
+Both mutations failed in debug and release. Remove the prototype and retain the tests.
+
+<details>
+<summary>All candidate visits by procedure and displayed signature</summary>
+
+Counts follow the root order above. An empty result list denotes no result.
+
+| Visits | Per root | Procedure | Parameters -> results | File |
+|---:|---|---|---|---|
+| 32 | 16 / 16 / 0 / 0 / 0 | `scan_tokens` | `string,int,int,[]Token->Token_List,bool` | `library/lang/lexer/lexer.fm` |
+| 15 | 3 / 3 / 3 / 3 / 3 | `rune_count_bytes` | `[]u8->int` | `library/text/utf8/utf8.fm` |
+| 11 | 11 / 0 / 0 / 0 / 0 | `lower_prescan_visit` | `^Lowerer,u32,bool,bool->` | `src/ir/lower.fm` |
+| 8 | 4 / 4 / 0 / 0 / 0 | `deflate_rle_code_lengths` | `[]u8,[]u8,[]u8->int` | `library/compress/deflate/deflate.fm` |
+| 8 | 4 / 4 / 0 / 0 / 0 | `compress_into` | `[]u8,[]u8,Options,Allocator,Source_Place->int,Error` | `library/compress/deflate/deflate.fm` |
+| 6 | 6 / 0 / 0 / 0 / 0 | `find_top_level_chunks` | `string,int,[]int->int` | `library/lang/lexer/lexer.fm` |
+| 6 | 2 / 2 / 0 / 0 / 2 | `validate_prefix_scalar` | `[]u8,int->int` | `library/text/utf8/utf8.fm` |
+| 6 | 3 / 3 / 0 / 0 / 0 | `scanner_skip_whitespace` | `^Scanner->bool` | `library/encoding/json/json.fm` |
+| 4 | 4 / 0 / 0 / 0 / 0 | `check_statement_switch` | `^Body_Checker,u32->` | `src/checker/stmt.fm` |
+| 4 | 2 / 2 / 0 / 0 / 0 | `os_path_normalize_alloc` | `string,Allocator,Source_Place->string,Error` | `library/os/dir.fm` |
+| 4 | 2 / 2 / 0 / 0 / 0 | `pdq_partition_left$std:os.File_Info$proc(std:os.file_info_name_less)` | `[]File_Info,proc(...)->int` | `library/sort/sort.fm` |
+| 4 | 2 / 2 / 0 / 0 / 0 | `pdq_partition_right$std:os.File_Info$proc(std:os.file_info_name_less)` | `[]File_Info,proc(...)->int,bool` | `library/sort/sort.fm` |
+| 4 | 2 / 2 / 0 / 0 / 0 | `platform_read_directory` | `string,Allocator,Source_Place->[]File_Info,Error` | `library/os/dir_linux.fm` |
+| 4 | 1 / 1 / 1 / 0 / 1 | `index_string` | `string,string->int` | `library/strings/strings.fm` |
+| 4 | 4 / 0 / 0 / 0 / 0 | `format_source` | `^Arena,string,Fmt_Style->string,Fmt_Status` | `src/commands/fmt.fm` |
+| 4 | 2 / 2 / 0 / 0 / 0 | `parse_param_list` | `^Parser,Token_Kind,^bool->u32` | `library/lang/parser/parser.fm` |
+| 4 | 2 / 2 / 0 / 0 / 0 | `parse_bit_field_fields` | `^Parser,^bool->u32` | `library/lang/parser/parser.fm` |
+| 4 | 1 / 1 / 1 / 0 / 1 | `decimal_right_shift` | `^Decimal,int->` | `library/text/strconv/strconv_decimal.fm` |
+| 4 | 1 / 1 / 1 / 0 / 1 | `decimal_left_shift` | `^Decimal,int->` | `library/text/strconv/strconv_decimal.fm` |
+| 4 | 2 / 2 / 0 / 0 / 0 | `normalize` | `string,Allocator,Source_Place->string` | `library/path/path.fm` |
+| 4 | 2 / 2 / 0 / 0 / 0 | `encode_into` | `[^]u16,string->int` | `library/text/utf16/utf16.fm` |
+| 4 | 1 / 1 / 1 / 0 / 1 | `format_template_to_writer` | `Writer,string,[]any->int,Error` | `library/format/format.fm` |
+| 4 | 4 / 0 / 0 / 0 / 0 | `parse_resolv_conf_nameservers` | `string,[][4]u8->int` | `library/net/http/client.fm` |
+| 4 | 2 / 2 / 0 / 0 / 0 | `ppmd_encode_symbol` | `^Ppmd_Range_Encoder,^Ppmd_Model,int->i32,i32` | `library/compress/ppmd/ppmd.fm` |
+| 3 | 3 / 0 / 0 / 0 / 0 | `check_pattern_switch` | `^Body_Checker,u32,Type_Id,Type_Id->Type_Id` | `src/checker/pattern.fm` |
+| 3 | 3 / 0 / 0 / 0 / 0 | `win_parse_command_line` | `^Arena,string,int->[]string` | `src/commands/system.fm` |
+| 3 | 3 / 0 / 0 / 0 / 0 | `scan_chunk_balance` | `string,int,int->Chunk_Scan_Summary` | `library/lang/lexer/lexer.fm` |
+| 3 | 3 / 0 / 0 / 0 / 0 | `ra_split_try` | `^Ra_Split,u32,u32,u32->bool` | `src/backend/register_allocate.fm` |
+| 3 | 3 / 0 / 0 / 0 / 0 | `scan_file_collections` | `string,^[]string,^int,^[]string,^int,Allocator->bool` | `library/vendor/commands.fm` |
+| 3 | 3 / 0 / 0 / 0 / 0 | `valid_chunk_extensions` | `[]u8->bool` | `library/net/http/http.fm` |
+| 3 | 3 / 0 / 0 / 0 / 0 | `ppmd_decode_symbol` | `^Ppmd_Range_Decoder,^Ppmd_Model->int,i32,i32,bool` | `library/compress/ppmd/ppmd.fm` |
+| 2 | 2 / 0 / 0 / 0 / 0 | `pdq_partition_left$std:devenv/edits.Text_Edit$h751ae4b365cf312c` | `[]Text_Edit,proc(...)->int` | `library/sort/sort.fm` |
+| 2 | 2 / 0 / 0 / 0 / 0 | `pdq_partition_right$std:devenv/edits.Text_Edit$h751ae4b365cf312c` | `[]Text_Edit,proc(...)->int,bool` | `library/sort/sort.fm` |
+| 2 | 2 / 0 / 0 / 0 / 0 | `register_modules` | `^Program->` | `src/checker/registration.fm` |
+| 2 | 2 / 0 / 0 / 0 / 0 | `pdq_partition_left$../checker.Semantic_Entry$proc(../checker/semantic_queries.fm.semantic_entry_less)` | `[]Semantic_Entry,proc(...)->int` | `library/sort/sort.fm` |
+| 2 | 2 / 0 / 0 / 0 / 0 | `pdq_partition_right$../checker.Semantic_Entry$proc(../checker/semantic_queries.fm.semantic_entry_less)` | `[]Semantic_Entry,proc(...)->int,bool` | `library/sort/sort.fm` |
+| 2 | 2 / 0 / 0 / 0 / 0 | `switch_expr_check` | `^Body_Checker,u32,Type_Id->Type_Id` | `src/checker/stmt.fm` |
+| 2 | 2 / 0 / 0 / 0 / 0 | `pdq_partition_left$../structured.Expression$proc(../checker.syntax_expression_less)` | `[]Expression,proc(...)->int` | `library/sort/sort.fm` |
+| 2 | 2 / 0 / 0 / 0 / 0 | `pdq_partition_right$../structured.Expression$proc(../checker.syntax_expression_less)` | `[]Expression,proc(...)->int,bool` | `library/sort/sort.fm` |
+| 2 | 2 / 0 / 0 / 0 / 0 | `pdq_partition_left$../checker.Targeted_Edit$h0e3b190ef724d3b4` | `[]Targeted_Edit,proc(...)->int` | `library/sort/sort.fm` |
+| 2 | 2 / 0 / 0 / 0 / 0 | `pdq_partition_right$../checker.Targeted_Edit$h0e3b190ef724d3b4` | `[]Targeted_Edit,proc(...)->int,bool` | `library/sort/sort.fm` |
+| 2 | 1 / 1 / 0 / 0 / 0 | `make_directory_all` | `string,bit_set[Permission]->Error` | `library/os/dir.fm` |
+| 2 | 1 / 1 / 0 / 0 / 0 | `linux_remove_all_directory` | `string,int->Error` | `library/os/file_linux.fm` |
+| 2 | 2 / 0 / 0 / 0 / 0 | `pdq_partition_left$ptr_../commands.Inspection_Row$he1d5e9630cf8446c` | `[]^Inspection_Row,proc(...)->int` | `library/sort/sort.fm` |
+| 2 | 2 / 0 / 0 / 0 / 0 | `pdq_partition_right$ptr_../commands.Inspection_Row$he1d5e9630cf8446c` | `[]^Inspection_Row,proc(...)->int,bool` | `library/sort/sort.fm` |
+| 2 | 2 / 0 / 0 / 0 / 0 | `pdq_partition_left$../commands.Inspection_Reference$he05add04e010305c` | `[]Inspection_Reference,proc(...)->int` | `library/sort/sort.fm` |
+| 2 | 2 / 0 / 0 / 0 / 0 | `pdq_partition_right$../commands.Inspection_Reference$he05add04e010305c` | `[]Inspection_Reference,proc(...)->int,bool` | `library/sort/sort.fm` |
+| 2 | 2 / 0 / 0 / 0 / 0 | `lpf_encode_signature` | `^Lpf_Server,^Document,[]u8,[]u8->[]u8,bool` | `src/commands/lpf.fm` |
+| 2 | 2 / 0 / 0 / 0 / 0 | `pdq_partition_left$../commands/test_runner.fm.Test_Dispatch$proc(../commands/test_runner.fm.test_dispatch_less)` | `[]Test_Dispatch,proc(...)->int` | `library/sort/sort.fm` |
+| 2 | 2 / 0 / 0 / 0 / 0 | `pdq_partition_right$../commands/test_runner.fm.Test_Dispatch$proc(../commands/test_runner.fm.test_dispatch_less)` | `[]Test_Dispatch,proc(...)->int,bool` | `library/sort/sort.fm` |
+| 2 | 2 / 0 / 0 / 0 / 0 | `cfg_intersect` | `^Ir_Cfg,Block_Id,Block_Id->Block_Id` | `src/ir/cfg.fm` |
+| 2 | 1 / 1 / 0 / 0 / 0 | `parse_attributes_into` | `^Parser,^u64,^u32,^u32,^Attribute_Tokens,^u32,^u32,^u32->` | `library/lang/parser/parser.fm` |
+| 2 | 1 / 1 / 0 / 0 / 0 | `parse_statement_body` | `^Parser->u32` | `library/lang/parser/parser.fm` |
+| 2 | 1 / 1 / 0 / 0 / 0 | `build_line_offsets` | `string,Allocator,Source_Place->[]u32` | `library/lang/lexer/lexer.fm` |
+| 2 | 2 / 0 / 0 / 0 / 0 | `find_next_safe_boundary` | `string,int,int,int,int,int->int` | `library/lang/lexer/lexer.fm` |
+| 2 | 2 / 0 / 0 / 0 / 0 | `pdq_partition_left$../backend.Dispatch_Priority$proc(../backend.ra_allocate_dispatch$literal8106)` | `[]Dispatch_Priority,proc(...)->int` | `library/sort/sort.fm` |
+| 2 | 2 / 0 / 0 / 0 / 0 | `pdq_partition_right$../backend.Dispatch_Priority$proc(../backend.ra_allocate_dispatch$literal8106)` | `[]Dispatch_Priority,proc(...)->int,bool` | `library/sort/sort.fm` |
+| 2 | 2 / 0 / 0 / 0 / 0 | `write_const_expr_into` | `^Codegen,[]u8,^Data_Reloc_List,File_Id,Type_Id,u32,u32->` | `src/backend/state.fm` |
+| 2 | 2 / 0 / 0 / 0 / 0 | `pdq_partition_left$std:storage/pack.Index_Entry$proc(std:storage/pack.index_entry_less)` | `[]Index_Entry,proc(...)->int` | `library/sort/sort.fm` |
+| 2 | 2 / 0 / 0 / 0 / 0 | `pdq_partition_right$std:storage/pack.Index_Entry$proc(std:storage/pack.index_entry_less)` | `[]Index_Entry,proc(...)->int,bool` | `library/sort/sort.fm` |
+| 2 | 2 / 0 / 0 / 0 / 0 | `pdq_partition_left$std:storage/pack.Entry$proc(std:storage/pack.physical_entry_less)` | `[]Entry,proc(...)->int` | `library/sort/sort.fm` |
+| 2 | 2 / 0 / 0 / 0 / 0 | `pdq_partition_right$std:storage/pack.Entry$proc(std:storage/pack.physical_entry_less)` | `[]Entry,proc(...)->int,bool` | `library/sort/sort.fm` |
+| 2 | 1 / 1 / 0 / 0 / 0 | `decode_count` | `[]u16->int` | `library/text/utf16/utf16.fm` |
+| 2 | 1 / 1 / 0 / 0 / 0 | `decode_into` | `[^]u8,[]u16,Unpaired->int` | `library/text/utf16/utf16.fm` |
+| 2 | 2 / 0 / 0 / 0 / 0 | `pdq_partition_left$../buildcache.Procedure_Record$proc(../buildcache/procedures.fm.procedure_record_less)` | `[]Procedure_Record,proc(...)->int` | `library/sort/sort.fm` |
+| 2 | 2 / 0 / 0 / 0 / 0 | `pdq_partition_right$../buildcache.Procedure_Record$proc(../buildcache/procedures.fm.procedure_record_less)` | `[]Procedure_Record,proc(...)->int,bool` | `library/sort/sort.fm` |
+| 2 | 1 / 1 / 0 / 0 / 0 | `escape_into` | `^Builder,string,Source_Place->Marshal_Error` | `library/encoding/json/json.fm` |
+| 2 | 2 / 0 / 0 / 0 / 0 | `dce_visit_stmt` | `^Dce_Walk,u32->` | `src/codegen/reachability.fm` |
+| 2 | 2 / 0 / 0 / 0 / 0 | `emit_asm_procedure` | `^Codegen,u32->` | `src/backend/amd64/asm_procedure.fm` |
+| 2 | 2 / 0 / 0 / 0 / 0 | `wasm_cfg_intersect` | `[]u32,[]u32,u32,u32->u32` | `src/backend/wasm/structure.fm` |
+| 2 | 2 / 0 / 0 / 0 / 0 | `adler32_bytes` | `[]u8,u32->u32` | `library/hash/hash.fm` |
+| 2 | 1 / 1 / 0 / 0 / 0 | `reduce_expressions` | `^Reduction,int->bool` | `library/lang/reduce/reduce.fm` |
+| 2 | 1 / 1 / 0 / 0 / 0 | `parser_skip_ws` | `^Parser->` | `library/encoding/lex/lex.fm` |
+| 2 | 2 / 0 / 0 / 0 / 0 | `deflate_decode_huffman_block` | `^Deflate_Bit_Reader,[]u8,^int,^Deflate_Huffman_Table,^Deflate_Huffman_Table->Error` | `library/compress/deflate/deflate.fm` |
+| 2 | 1 / 1 / 0 / 0 / 0 | `bzip2_build_code_lengths` | `[]u8,[]u32,int,int->` | `library/compress/bzip2/bzip2.fm` |
+| 2 | 1 / 1 / 0 / 0 / 0 | `bzip2_encode_block` | `^Bzip2_Bit_Writer,[]u8,Allocator,Source_Place->u32,Error` | `library/compress/bzip2/bzip2.fm` |
+| 2 | 2 / 0 / 0 / 0 / 0 | `server_handle_client_hello` | `^Server_State,[]u8,[]u8->[]u8,Tls_Error` | `library/net/tls/tls.fm` |
+| 2 | 0 / 2 / 0 / 0 / 0 | `pdq_partition_left$./commands.Procedure_Source$h51c566f390498502` | `[]Procedure_Source,proc(...)->int` | `library/sort/sort.fm` |
+| 2 | 0 / 2 / 0 / 0 / 0 | `pdq_partition_right$./commands.Procedure_Source$h51c566f390498502` | `[]Procedure_Source,proc(...)->int,bool` | `library/sort/sort.fm` |
+| 2 | 0 / 2 / 0 / 0 / 0 | `pdq_partition_left$./commands/glibc_exports_cmd.fm.Glibc_Export$h853d28bd34822e6c` | `[]Glibc_Export,proc(...)->int` | `library/sort/sort.fm` |
+| 2 | 0 / 2 / 0 / 0 / 0 | `pdq_partition_right$./commands/glibc_exports_cmd.fm.Glibc_Export$h853d28bd34822e6c` | `[]Glibc_Export,proc(...)->int,bool` | `library/sort/sort.fm` |
+| 2 | 0 / 2 / 0 / 0 / 0 | `pdq_partition_left$string$proc(./commands.ir_dump_test$literal1584)` | `[]string,proc(...)->int` | `library/sort/sort.fm` |
+| 2 | 0 / 2 / 0 / 0 / 0 | `pdq_partition_right$string$proc(./commands.ir_dump_test$literal1584)` | `[]string,proc(...)->int,bool` | `library/sort/sort.fm` |
+| 2 | 0 / 2 / 0 / 0 / 0 | `pdq_partition_left$string$proc(./commands.ir_dump_test$literal1959)` | `[]string,proc(...)->int` | `library/sort/sort.fm` |
+| 2 | 0 / 2 / 0 / 0 / 0 | `pdq_partition_right$string$proc(./commands.ir_dump_test$literal1959)` | `[]string,proc(...)->int,bool` | `library/sort/sort.fm` |
+| 2 | 0 / 2 / 0 / 0 / 0 | `pdq_partition_left$string$proc(./commands.ir_dump_test$literal2528)` | `[]string,proc(...)->int` | `library/sort/sort.fm` |
+| 2 | 0 / 2 / 0 / 0 / 0 | `pdq_partition_right$string$proc(./commands.ir_dump_test$literal2528)` | `[]string,proc(...)->int,bool` | `library/sort/sort.fm` |
+| 2 | 0 / 2 / 0 / 0 / 0 | `pdq_partition_left$ptr_./commands/linux_syscalls_cmd.fm.Syscall_Table$h9ab85239e7e60cb0` | `[]^Syscall_Table,proc(...)->int` | `library/sort/sort.fm` |
+| 2 | 0 / 2 / 0 / 0 / 0 | `pdq_partition_right$ptr_./commands/linux_syscalls_cmd.fm.Syscall_Table$h9ab85239e7e60cb0` | `[]^Syscall_Table,proc(...)->int,bool` | `library/sort/sort.fm` |
+| 2 | 0 / 2 / 0 / 0 / 0 | `lex_record` | `^Lex_Cursor,^Modus_Module->bool` | `tools/formulatool/src/commands/modus_modules_cmd.fm` |
+| 2 | 0 / 2 / 0 / 0 / 0 | `pdq_partition_left$./commands.Modus_Module$proc(./commands/modus_modules_cmd.fm.modus_modules_select$literal11223)` | `[]Modus_Module,proc(...)->int` | `library/sort/sort.fm` |
+| 2 | 0 / 2 / 0 / 0 / 0 | `pdq_partition_right$./commands.Modus_Module$proc(./commands/modus_modules_cmd.fm.modus_modules_select$literal11223)` | `[]Modus_Module,proc(...)->int,bool` | `library/sort/sort.fm` |
+| 2 | 0 / 2 / 0 / 0 / 0 | `pdq_partition_left$./commands.Site_Module_Info$h496f0b90bc12d9da` | `[]Site_Module_Info,proc(...)->int` | `library/sort/sort.fm` |
+| 2 | 0 / 2 / 0 / 0 / 0 | `pdq_partition_right$./commands.Site_Module_Info$h496f0b90bc12d9da` | `[]Site_Module_Info,proc(...)->int,bool` | `library/sort/sort.fm` |
+| 2 | 0 / 2 / 0 / 0 / 0 | `append_formula_gap_html` | `^Builder,string->bool` | `tools/formulatool/src/commands/site_highlight.fm` |
+| 2 | 0 / 2 / 0 / 0 / 0 | `pdq_partition_left$./commands/windows_exports_cmd.fm.Windows_Reference$h3db16bce8c5b058e` | `[]Windows_Reference,proc(...)->int` | `library/sort/sort.fm` |
+| 2 | 0 / 2 / 0 / 0 / 0 | `pdq_partition_right$./commands/windows_exports_cmd.fm.Windows_Reference$h3db16bce8c5b058e` | `[]Windows_Reference,proc(...)->int,bool` | `library/sort/sort.fm` |
+| 2 | 0 / 2 / 0 / 0 / 0 | `migrate_strip_code_line` | `^Growing_Arena,string,int->string,int,bool` | `tools/formulatool/src/migrate/migrate.fm` |
+| 2 | 0 / 2 / 0 / 0 / 0 | `migrate_scan_struct_rules` | `^Growing_Arena,string,[]string,[]string,Migrate_Options,^Array$./migrate.Migrate_Finding->bool` | `tools/formulatool/src/migrate/migrate.fm` |
+| 2 | 0 / 2 / 0 / 0 / 0 | `pdq_partition_left$./migrate.Migrate_Finding$h72d5643dd67caaa4` | `[]Migrate_Finding,proc(...)->int` | `library/sort/sort.fm` |
+| 2 | 0 / 2 / 0 / 0 / 0 | `pdq_partition_right$./migrate.Migrate_Finding$h72d5643dd67caaa4` | `[]Migrate_Finding,proc(...)->int,bool` | `library/sort/sort.fm` |
+| 2 | 0 / 2 / 0 / 0 / 0 | `range_has_comment` | `string,int,int->bool` | `tools/formulatool/src/modernize/ast_helpers.fm` |
+| 2 | 0 / 2 / 0 / 0 / 0 | `pdq_partition_left$./modernize.Modernize_Finding$hcf6611c2b187d514` | `[]Modernize_Finding,proc(...)->int` | `library/sort/sort.fm` |
+| 2 | 0 / 2 / 0 / 0 / 0 | `pdq_partition_right$./modernize.Modernize_Finding$hcf6611c2b187d514` | `[]Modernize_Finding,proc(...)->int,bool` | `library/sort/sort.fm` |
+| 2 | 0 / 2 / 0 / 0 / 0 | `pdq_partition_left$./modernize.Text_Edit$h0722a803b2482646` | `[]Text_Edit,proc(...)->int` | `library/sort/sort.fm` |
+| 2 | 0 / 2 / 0 / 0 / 0 | `pdq_partition_right$./modernize.Text_Edit$h0722a803b2482646` | `[]Text_Edit,proc(...)->int,bool` | `library/sort/sort.fm` |
+| 2 | 0 / 2 / 0 / 0 / 0 | `scan_block_defer_on_error` | `^Scan_Context,u32->` | `tools/formulatool/src/modernize/rules.fm` |
+| 1 | 1 / 0 / 0 / 0 / 0 | `parse_arguments$../commands.Global_Options$../commands.Commands` | `^Global_Options,^Commands,[]string,Allocator,Source_Place->Result` | `library/command_line/command_line.fm` |
+| 1 | 1 / 0 / 0 / 0 / 0 | `closure_count_exits` | `^Body_Checker,u32,u32->u32` | `src/checker/closure_branches.fm` |
+| 1 | 1 / 0 / 0 / 0 / 0 | `module_sym_hash_rehash` | `^Program,^Module_Info,u32->` | `src/checker/decls.fm` |
+| 1 | 1 / 0 / 0 / 0 / 0 | `validate_asm_proc` | `^Program,u32->` | `src/checker/decls.fm` |
+| 1 | 1 / 0 / 0 / 0 / 0 | `register_decl_list` | `^Program,Module_Id,File_Id,u32,[][]Prepared_Procedure,^Module_Registration->` | `src/checker/decls.fm` |
+| 1 | 1 / 0 / 0 / 0 / 0 | `sys_list_fm_files` | `^Arena,string->[]string,bool` | `src/checker/host_fs.fm` |
+| 1 | 1 / 0 / 0 / 0 / 0 | `sys_list_dir_entries` | `^Arena,string->[]Dir_Entry,bool` | `src/checker/host_fs.fm` |
+| 1 | 1 / 0 / 0 / 0 / 0 | `switch_needs_pattern_engine` | `^Body_Checker,u32,Type_Id->bool` | `src/checker/pattern.fm` |
+| 1 | 1 / 0 / 0 / 0 / 0 | `stmt_can_fallthrough` | `^Program,File_Id,u32,bool->bool` | `src/checker/stmt.fm` |
+| 1 | 1 / 0 / 0 / 0 / 0 | `stmt_or_block_diverges` | `^Program,File_Id,u32,int,int,u32,[]string->bool` | `src/checker/stmt.fm` |
+| 1 | 1 / 0 / 0 / 0 / 0 | `body_lookup_local_in_scope` | `^Body_Checker,Scope_Id,string,bool->int,bool` | `src/checker/stmt.fm` |
+| 1 | 1 / 0 / 0 / 0 / 0 | `syntax_splice_gap` | `string,u32,u32,u32->bool` | `src/checker/syntax_splice_tokens.fm` |
+| 1 | 1 / 0 / 0 / 0 / 0 | `workspace_has_attribute` | `^Program,u32,string->bool` | `src/checker/workspace.fm` |
+| 1 | 1 / 0 / 0 / 0 / 0 | `plan_action_documents` | `^Program,[]Targeted_Edit,Allocator,Allocator,bool,bool->[]Document_Plan,bool` | `src/checker/workspace_actions.fm` |
+| 1 | 1 / 0 / 0 / 0 / 0 | `detect_module_name` | `string->string` | `src/commands/build.fm` |
+| 1 | 1 / 0 / 0 / 0 / 0 | `command_build_or_check` | `^Arena,^Build_Plan,^Compile_Settings,Streams,^Build_Observation->int` | `src/commands/build.fm` |
+| 1 | 1 / 0 / 0 / 0 / 0 | `write_decl_attributes_json` | `^Json_Writer,string,u32->` | `src/commands/docs.fm` |
+| 1 | 1 / 0 / 0 / 0 / 0 | `write_decl_where_json` | `^Json_Writer,string->` | `src/commands/docs.fm` |
+| 1 | 1 / 0 / 0 / 0 / 0 | `write_decl_refs_json` | `^Json_Writer,^Program,Symbol_Info,string->` | `src/commands/docs.fm` |
+| 1 | 1 / 0 / 0 / 0 / 0 | `fmt_find_protection` | `string,[]Token,Allocator->[]Fmt_Protected_Range,Fmt_Status` | `src/commands/fmt_directives.fm` |
+| 1 | 1 / 0 / 0 / 0 / 0 | `fmt_group_boundary` | `string,u32,u32->int` | `src/commands/fmt_groups.fm` |
+| 1 | 1 / 0 / 0 / 0 / 0 | `emit_comment_spans` | `^Json_Writer,[]u8,^u32,u32->` | `src/commands/tokens.fm` |
+| 1 | 1 / 0 / 0 / 0 / 0 | `upgrade_parse_trusted_comment` | `string->Trusted_Meta,bool` | `src/commands/upgrade.fm` |
+| 1 | 1 / 0 / 0 / 0 / 0 | `upgrade_sanitize_entry_path` | `string,string->string,bool,bool` | `src/commands/upgrade.fm` |
+| 1 | 1 / 0 / 0 / 0 / 0 | `json_colors` | `^Display,string,^Builder->` | `src/sinks/json.fm` |
+| 1 | 1 / 0 / 0 / 0 / 0 | `american_flag_pass$u64` | `[]u64,u32->` | `library/sort/radix.fm` |
+| 1 | 1 / 0 / 0 / 0 / 0 | `american_flag_pass$u32` | `[]u32,u32->` | `library/sort/radix.fm` |
+| 1 | 1 / 0 / 0 / 0 / 0 | `american_flag_pass$i32` | `[]i32,u32->` | `library/sort/radix.fm` |
+| 1 | 1 / 0 / 0 / 0 / 0 | `american_flag_pass$i64` | `[]i64,u32->` | `library/sort/radix.fm` |
+| 1 | 1 / 0 / 0 / 0 / 0 | `american_flag_pass$f32` | `[]f32,u32->` | `library/sort/radix.fm` |
+| 1 | 1 / 0 / 0 / 0 / 0 | `american_flag_pass$f64` | `[]f64,u32->` | `library/sort/radix.fm` |
+| 1 | 1 / 0 / 0 / 0 / 0 | `valid_gap` | `string,bool->bool` | `src/structured/trivia.fm` |
+| 1 | 1 / 0 / 0 / 0 / 0 | `writer_emit_escaped_string` | `^Writer,string->Marshal_Error` | `library/encoding/json/json.fm` |
+| 1 | 1 / 0 / 0 / 0 / 0 | `relocations_size` | `[]int->int` | `library/binary/pe/pe.fm` |
+| 1 | 1 / 0 / 0 / 0 / 0 | `relocations_write` | `[]u8,[]int->` | `library/binary/pe/pe.fm` |
+| 1 | 1 / 0 / 0 / 0 / 0 | `read_comments` | `^Expectations,string,string,bool,Allocator,Source_Place->` | `library/testing/annotations/annotations.fm` |
+| 1 | 1 / 0 / 0 / 0 / 0 | `resolve_host` | `string,i32->Ip_Address,Client_Error` | `library/net/http/client.fm` |
+| 1 | 1 / 0 / 0 / 0 / 0 | `resolve_host_os` | `string->Ip_Address,bool` | `library/net/http/resolve_linux.fm` |
+| 1 | 1 / 0 / 0 / 0 / 0 | `parse_semver_tag` | `string->u64,u64,u64,bool` | `library/net/git/git.fm` |
+| 1 | 1 / 0 / 0 / 0 / 0 | `bzip2_decode_block` | `^Bzip2_Bit_Reader,^Byte_Writer,int,int,Allocator,Source_Place->u32,Error` | `library/compress/bzip2/bzip2.fm` |
+| 1 | 1 / 0 / 0 / 0 / 0 | `parse_ip6` | `string->[16]u8,Net_Error` | `library/net/address/address.fm` |
+| 1 | 1 / 0 / 0 / 0 / 0 | `x509_parse_subject_cn` | `[]u8->string` | `library/net/tls/x509.fm` |
+| 1 | 1 / 0 / 0 / 0 / 0 | `x509_parse_extensions` | `^X509_Certificate,[]u8->` | `library/net/tls/x509.fm` |
+| 1 | 1 / 0 / 0 / 0 / 0 | `problem` | `string->Tag_Problem` | `library/binary/modus/text.fm` |
+| 1 | 0 / 1 / 0 / 0 / 0 | `parse_arguments$formulatool.Global_Options$formulatool.Commands` | `^Global_Options,^Commands,[]string,Allocator,Source_Place->Result` | `library/command_line/command_line.fm` |
+| 1 | 0 / 1 / 0 / 0 / 0 | `statement_diverges` | `^Ast,u32,int,int->bool` | `tools/formulatool/src/modernize/ast_helpers.fm` |
+| 1 | 0 / 1 / 0 / 0 / 0 | `scan_statement_list` | `^Scan_Context,u32,bool->` | `tools/formulatool/src/modernize/rules.fm` |
+| 1 | 0 / 1 / 0 / 0 / 0 | `extract_fenced_blocks` | `string,string,Allocator,Source_Place->[]Fenced_Block,Allocator_Error` | `library/devenv/project/project.fm` |
+| 1 | 0 / 1 / 0 / 0 / 0 | `lzma1_encode_window` | `^Byte_Writer,^Lzma_Model,[]u8,int,int,u32,bool,Allocator,Source_Place->Error` | `library/compress/lzma/lzma.fm` |
+| 1 | 0 / 0 / 1 / 0 / 0 | `parse_arguments$module_run.Global_Options$module_run.Commands` | `^Global_Options,^Commands,[]string,Allocator,Source_Place->Result` | `library/command_line/command_line.fm` |
+| 1 | 0 / 0 / 0 / 0 / 1 | `editor_pointer` | `^Text_Field,int,int,bool,bool->` | `library/ui/editor.fm` |
+| 1 | 0 / 0 / 0 / 0 / 1 | `key_token` | `^Keymap_Reader->string` | `library/windowing/wayland/keymap_linux.fm` |
+
+</details>
+
 ### Repeated loop signature checks
 
 The loop signature gate runs before scanning the body. Reaching it used to require another walk from the first statement
