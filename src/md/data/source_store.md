@@ -72,9 +72,14 @@ Node           { id, kind, children: ChildRange, tokens: TokenRange }
 Token          { id, kind, spelling: StringId }
 Configuration  { target OS, architecture, minimum OS, modes, defines, roots, collections, package selections }
 Resource       { virtual path, observation kind, exact bytes or observed absence }
-Revision       { ordered parents, snapshot, change set }
+Revision       { change ID, description, ordered parents, snapshot, change set }
 ChangeSet      { expected base, operations, anchors, donors, identity decisions }
 ```
+
+The [working copy](../features/structured_source.md#working-copy-and-named-changes) accumulates operations before publication.
+The change ID survives amendment. The revision address covers the immutable result, including the description.
+On amendment, compare the head with the revision being replaced and inherit its parents. Keep the replacement link in operation history.
+An undo step, a recovery write and a physical database generation are independent of this ancestry.
 
 The program root is the snapshot. Its address depends on the referenced content, including the captured configuration.
 Keep original syntax for type annotations, literals, comments, whitespace, directives, build tags, aliases and foreign declarations.

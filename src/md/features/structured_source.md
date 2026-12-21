@@ -227,7 +227,7 @@ Use explicit lengths, integer widths, byte order and canonical ordering. Preserv
 Publish test vectors before another implementation writes the format. A digest identifies bytes; it grants no access or execution rights.
 
 ```text
-branch -> revision { parents, snapshot, change description }
+branch -> revision { change ID, parents, snapshot, description }
            snapshot -> modules, unit order, declaration map, inputs, package selections
              module -> source units -> declarations -> syntax objects
              inputs -> assets, declared data and build definitions
@@ -250,6 +250,31 @@ State the retention policy before pruning unreachable objects. An old address ca
 Treat imported objects as untrusted input. Bound sizes, nesting, decompression and total traversal work. Refuse unknown versions, missing children and malformed indexes.
 Syntax containment must be acyclic. Recursion belongs to the binding graph. Verify the requested digest before exposing an object.
 A partial checkout can browse available declarations. A build must identify missing inputs instead of consulting an unrelated working tree.
+
+### Working copy and named changes
+
+Opening a project pins a base revision and starts a private working copy. A user can edit many files before recording one change.
+The working copy can contain incomplete syntax, missing references and inconsistent intermediate types.
+Keep text input, structural gestures and local undo responsive without waiting for a compiler check or file operation.
+Run diagnostics on a worker against a numbered draft. Discard results for superseded drafts.
+Recovery can save the draft in the background. Typing, Apply, undo, autosave and checking do not advance the branch.
+Never keep a database writer lock while a person edits. Take it only for publication and compare the expected head.
+
+Separate a logical change ID from the immutable revision address, its editable description and any branch name.
+For example, start from A. Rename a type, update callers in three files and add a test.
+Record one change called "Rename the request type". Its first revision B has parent A and change ID X.
+Correct a missed use and amend X. The new revision B2 still has parent A and ID X.
+The visible line is A → B2. Retain B in the operation history for undo and for readers that pinned it.
+An amendment can also change the description. Descriptions need not be unique.
+Start a new change to get ID Y with parent B2. A branch name separately selects a revision.
+If another writer moved the head, retain the draft and report the divergence. Never overwrite the winner.
+
+Acceptance: enter 100 characters, undo a gesture and restart after draft recovery. The branch must still point to A.
+Record once, amend twice, then start a new change. The visible history must contain exactly two logical changes after A.
+Check that the superseded revisions remain recoverable and a concurrent reader still sees its original bytes.
+Do not count storage generations or editor checkpoints as logical changes.
+The current graph editor still creates a checkpoint on Apply. Ordered CLI steps preserve intermediate generations.
+Neither implements named amendments yet.
 
 ### Interchange with Git and plain text
 
