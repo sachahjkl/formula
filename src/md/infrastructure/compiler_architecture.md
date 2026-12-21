@@ -652,6 +652,14 @@ serial walk can evaluate constants between visits.
     Body workers prepare independent syntax trees in their program-owned arenas. No worker reads a sibling's output.
     After the join only the serial checker can take a copy. It still resolves each call, validates its constraints and checks the instance cache.
     Only a real request allocates a file identity and fresh annotations. Missing or unused copies cannot change publication order.
+  - An unchanged template can also supply the field order and parameter flags of a previous specialization.
+    Require the same compile-time parameter mask. Resolve every dependent type against the current bindings.
+    Publish fresh fields and procedure types through the ordinary signature checker. Never carry user type numbers between checks.
+  - Replay a complete local trace with identical primitive parameters and result, or a sequence of element transfers.
+    Transfers require one ordinary slice, integer indexes and no result. Every value must come from the same slice.
+    Resolve each access and temporary against the current element type before writing any annotations.
+    Exclude nested scopes, external reads, calls, compile-time values and partial traces. The request position alone proves no dependency.
+    An edited template or an incompatible binding selects ordinary checking.
 - **Parsed body annotations use a range.** The parser records how many nodes it allocates for a braced block, including the block itself. Pass 4 clears annotations or remaps pending types over that range for an original procedure body. Each parse chunk allocates nodes at their final indexes. If a tree is relocated, the count stays unchanged because it is not a child index. Cloned bodies use the same syntax walk for both operations because cloning can change node indexes and omit nodes.
 - **Join in symbol order** (`check_bodies_list`). Commit each body's pending types and conversions to `any` at its original position.
   - Only a specialization miss can request a retry. Workers cannot publish an expansion. Leave those bodies for the serial join.

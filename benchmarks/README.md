@@ -784,6 +784,44 @@ FMDB changed from 1,621.5 to 1,568 ms. At 16 threads text changed from 296 to 29
 All 48 CLI builds and 48 measured Perf builds matched their respective executable references.
 All 26 JSON diagnostic events matched across both revisions and thread counts.
 
+### Reusing generic procedure signatures and bodies
+
+Compare b601850a and the candidate on the same fixed input and rename.
+A separate instrumented baseline splits the 2,462 specialization misses into exclusive intervals.
+Each interval excludes nested creations and cloning. The medians use six samples per thread count.
+
+| Serial work, median ms | 1 thread | 16 threads |
+| --- | ---: | ---: |
+| Resolve signatures | 1.90 | 2.02 |
+| Check statements | 19.01 | 20.67 |
+| Other specialization work | 4.56 | 4.87 |
+
+The signature plan preserves field order and flags. The checker resolves dependent types again.
+Body replay requires a complete local trace. A slice transfer derives all local types from the current slice.
+The following runs exclude the instrumentation.
+
+Each indexed candidate run reused 1,326 signature plans and 42 complete bodies.
+Run the candidate, baseline, baseline and candidate in that order. Each run has six pairs per thread count.
+Use the median of twelve indexed builds per version and thread count.
+
+| Indexed Perf, median ms | 1 thread before / after | 16 threads before / after |
+| --- | ---: | ---: |
+| Rebuild the editor index separately | 260.17 / 260.90 | 260.76 / 260.13 |
+| Body pass | 119.65 / 118.90 | 79.31 / 78.75 |
+| All checks | 229.77 / 227.17 | 128.00 / 126.96 |
+| Load, check and generate | 1469.03 / 1467.21 | 315.50 / 313.81 |
+| Complete report | 1722.76 / 1720.31 | 589.03 / 587.13 |
+
+The CLI has no previous index. Six balanced rounds gave these median wall times:
+
+| CLI, median ms | 1 thread before / after | 16 threads before / after |
+| --- | ---: | ---: |
+| Text | 1532 / 1490.5 | 298 / 298 |
+| FMDB | 1594.5 / 1623 | 311 / 311.5 |
+
+All 96 measured Perf builds and 48 CLI builds matched their respective executable references.
+All 26 JSON diagnostics matched at both thread counts across the two versions.
+
 ### Moving a procedure between compiler modules
 
 Freeze `src/driver` on Linux amd64 with `--release --portable --database`. Use a separate copy for each trial.
