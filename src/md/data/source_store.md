@@ -757,6 +757,11 @@ For a context read, resolve the direct field again. Restore its current index, t
 the procedure's first use location and the program's context use before computing transitive effects.
 For a straight-line block, retain the checked local slots relative to the first parameter. Each inferred declaration
 copies a local or takes the result of a direct call. The final return reads a local or makes a direct call.
+Include a body that only returns a direct call. A rename outside the procedure leaves its syntax intact.
+Resolve the callee again and check its identity, arguments, result and effects in the current program.
+An unchanged spelling alone cannot prove that the call still has the same target.
+Ignore a change to the procedure's own declaration token when testing its span.
+Any other edit in the span, including a recursive call, still invalidates the body.
 For example, in `part := first(values); result := second(part); return result`, resolve both names in the
 current file before allocating either local. Verify the declaration identities, argument and result types,
 including the element of a generated slice or pointer. Never retain a numeric procedure type or symbol ID.

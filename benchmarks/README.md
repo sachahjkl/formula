@@ -40,6 +40,10 @@ The summaries include the first edit. For 12 samples, the median averages the si
 The nearest-rank p95 is the maximum. These operations share a working copy, unlike the independent publication trials.
 Alternating two names or integers measures exact inverses after the first edit. A separate trial uses 12 distinct names.
 It restores the original spelling only at the last step. Use this trial to measure renames without immediate reversal.
+Before each edit, apply the same rename twice to the same parent. Alternate which check runs first.
+Both checks validate export and build an index. The full check gets no previous index.
+Compare scalars, declarations, references and scope targets in both directions outside the timed interval.
+The worker then applies the edit with projection. The three timings are independent.
 After the distinct names trial, the worker focuses on `analyzer_registry` and restores the whole graph nine times.
 Both times include projection and index construction. Each step checks the selected occurrence and the number of visible declarations.
 The alternating trials also undo six edits and make a different edit. Compare the total for those seven operations as well as the final edit alone.
@@ -101,6 +105,20 @@ Each value is the median of three trial medians in milliseconds.
 
 The return to the whole graph includes a reusable highlight buffer. The rename timings overlap across trials.
 Peak display allocations in the repeated rename trial fell from 327,169,056 to 325,071,904 bytes.
+
+### Direct calls during a rename
+
+Use the same database, CPU and three pairs as above. Run the same comparison code on both revisions.
+Each cell gives the median of three medians for the 12 distinct names, in milliseconds.
+
+| Check | `5fa7a805` | With direct return calls and declaration name reuse |
+| --- | ---: | ---: |
+| Full check without projection | 338.02 | 337.21 |
+| Previous index without projection | 309.00 | 308.59 |
+| Worker with projection | 343.61 | 341.83 |
+
+Most of the difference between the two checks already existed before this change.
+Both checks still run the global passes and build the binding and scope indexes.
 
 ## Unicode throughput
 
