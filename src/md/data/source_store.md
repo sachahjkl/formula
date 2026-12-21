@@ -703,7 +703,12 @@ An edited file can lack physical records. The same live immutable file table pro
 the editor indexed this exact graph. Never extend that proof to a different file table.
 
 Keep one private [procedure cache](../features/modules.md) per editor worker for Linux amd64 release builds.
-The current lowered block and ABI determine eligibility. Rebind calls to current targets.
+The editor can reuse scalar leaf procedures with branches, loops and memory operations.
+Key the complete lowered graph, including predecessor order, phi inputs, memory offsets, flags and scalar ABI.
+Lower again on every edit. A changed constant or field layout then changes the key even in an unchanged source file.
+Only allow operations with no external symbol, literal pool, trap location or call dependency.
+Reject any result with relocations. Keep the existing direct call rules for single-block procedures.
+Semantic traces can compare integer subexpressions after validating each operand and its dependencies.
 Keep the snapshot independent of the report arena and replace it only after successful compilation.
 Collect serial results from the final code buffer before linking. A restored body has no optimizer or selector work.
 Debug builds need source locations and always generate fresh code.

@@ -119,6 +119,90 @@ procedure_call_order :: proc(function: ^ir.Ir_Function, calls: ^Procedure_Calls)
 	return index == calls.count
 }
 
+// A leaf has no symbol patches. All layout decisions inside its body are already
+// present in the lowered operands. Only scalar ABI properties survive outside the IR.
+@(private = "file")
+leaf_scalar :: proc(key: ^buildcache.Cache_Hash, program: ^checker.Program, type: checker.Type_Id) -> bool {
+	if type == checker.TYPE_INVALID || !backend.is_scalar_type(program, type) do return false
+	base := checker.type_unwrap_distinct(program, type)
+	info := &program.types[base]
+	#partial switch info.kind {
+	case .Int, .Bool, .Enum, .Pointer, .Rawptr:
+	case: return false
+	}
+	buildcache.cache_hash_u64(key, u64(info.kind) | (u64(info.size) << 8) | (u64(info.align) << 16) |
+		(u64(backend.scalar_load_signed(program, type)) << 32))
+	return true
+}
+
+@(private = "file")
+leaf_key :: proc(cg: ^backend.Codegen, function: ^ir.Ir_Function, procedure: ^checker.Type_Info, abi: Abi_Descriptor) -> (key: buildcache.Cache_Hash, ok: bool) {
+	program    := cg.program
+	convention := procedure.calling_convention
+	returns    := procedure.kind_data.procedure_returns
+	if procedure.kind != .Proc || (convention != .Formula && convention != .Contextless) ||
+	procedure.is_c_vararg || procedure.is_noreturn || returns.count > 1 ||
+	function.record_source_places || function.has_byte_masks ||
+	!checker.abi_descriptor_equal(abi, abi_descriptor_for(convention, .Linux)) do return {}, false
+
+	// Exclude calls, external addresses and operations that emit source-dependent diagnostics.
+	for value in u32(0)..<function.value_count {
+		if function.types[value] > .Integer_64 do return {}, false
+		#partial switch function.ops[value] {
+		case .Nop, .Constant, .Parameter, .Phi, .Add, .Subtract, .Multiply, .Divide, .Remainder,
+			.Bit_And, .Bit_Or, .Bit_Xor, .Shift_Left, .Shift_Right, .Negate, .Bit_Not,
+			.Equal, .Not_Equal, .Less, .Less_Equal, .Greater, .Greater_Equal, .Convert, .Select,
+			.Slot, .Load, .Store, .Jump, .Branch, .Return, .Copy, .Zero, .Rotate, .Byte_Swap,
+			.Count_Leading_Zeros, .Count_Trailing_Zeros, .Bitcast, .Slot_End, .Count_Ones:
+		case: return {}, false
+		}
+	}
+
+	key = cg.procedure_cache.key
+	buildcache.cache_hash_string(&key, "workspace leaf")
+	buildcache.cache_hash_u64(&key, u64(convention))
+	buildcache.cache_hash_u64(&key, u64(procedure.is_pure) | (u64(program.symbols[function.symbol_id].is_pure) << 1))
+	buildcache.cache_hash_u64(&key, u64(cg.has_ctx_runtime))
+	buildcache.cache_hash_u64(&key, u64(returns.count))
+	if returns.count == 1 {
+		if program.fields[returns.first_field].flags != {} || !leaf_scalar(&key, program, returns.type_id) do return {}, false
+	} else if returns.type_id != checker.TYPE_VOID do return {}, false
+	buildcache.cache_hash_u64(&key, u64(procedure.field_count))
+
+	for index in u32(0)..<procedure.field_count {
+		field := &program.fields[procedure.first_field + index]
+		if field.flags != {} || !leaf_scalar(&key, program, field.type_id) do return {}, false
+	}
+
+	buildcache.cache_hash_u64(&key, u64(function.epoch) | (u64(function.skipped_phis) << 32))
+	buildcache.cache_hash_u64(&key, u64(function.has_replacements) | (u64(function.has_nops) << 1))
+	buildcache.cache_hash_u64(&key, u64(function.value_count) | (u64(function.block_count) << 32))
+
+	for value in u32(0)..<function.value_count {
+		buildcache.cache_hash_u64(&key, u64(function.ops[value]) | (u64(function.types[value]) << 8) |
+			(u64(function.flags[value]) << 16) | (u64(function.blocks[value]) << 32))
+		buildcache.cache_hash_u64(&key, u64(function.operand_a[value]) | (u64(function.operand_b[value]) << 32))
+		buildcache.cache_hash_u64(&key, u64(function.operand_c[value]))
+		buildcache.cache_hash_u64(&key, u64(function.constants[value]))
+	}
+
+	buildcache.cache_hash_u64(&key, u64(function.extra.count) | (u64(function.longest_list) << 32))
+
+	for index in u32(0)..<function.extra.count do buildcache.cache_hash_u64(&key, u64(function.extra.items[index]))
+
+	for block in u32(0)..<function.block_count {
+		instructions := &function.block_instructions[block]
+		predecessors := &function.block_predecessors[block]
+		buildcache.cache_hash_u64(&key, u64(instructions.count) | (u64(predecessors.count) << 32))
+
+		for index in u32(0)..<instructions.count do buildcache.cache_hash_u64(&key, u64(instructions.items[index]))
+
+		for index in u32(0)..<predecessors.count do buildcache.cache_hash_u64(&key, u64(predecessors.items[index]))
+	}
+
+	return key, true
+}
+
 // The lowered block must contain every input to the optimizer and selector except the fixed machine and scalar ABI.
 // In particular, an integer-width value does not suffice: an address can have the same IR type.
 @(private = "file")
@@ -130,16 +214,20 @@ procedure_key :: proc(cg: ^backend.Codegen, function: ^ir.Ir_Function, abi: Abi_
 	symbol.uses_context || symbol.has_push_context || symbol.calls_indirect_ctx ||
 	symbol.kind_data.procedure.closure_info_id != 0 || checker.contract_flags(program, function.symbol_id) != 0 do return {}, false
 
-	if function.block_count != 1 || function.value_count == 0 || function.value_count > PROCEDURE_VALUE_LIMIT ||
+	if function.block_count == 0 || function.value_count == 0 ||
 	function.return_slot != ir.NO_VALUE || function.string_count != 0 ||
 	function.vector_place_count != 0 || function.vectorized_loops != 0 || function.vector_bytes != 0 ||
-	function.skipped_phis != 0 || function.operand_buffer_limit != 0 ||
-	function.has_replacements || function.has_nops ||
+	function.operand_buffer_limit != 0 ||
 	function.uses_context || function.sets_context || function.debug_checks_use_context do return {}, false
 
 	if function.proc_type != symbol.type_id do return {}, false
 	procedure := &program.types[function.proc_type]
 
+	if cg.procedure_cache.workspace {
+		if leaf, accepted := leaf_key(cg, function, procedure, abi); accepted do return leaf, true
+	}
+	if function.block_count != 1 || function.value_count > PROCEDURE_VALUE_LIMIT ||
+	function.skipped_phis != 0 || function.has_replacements || function.has_nops do return {}, false
 	key = cg.procedure_cache.key
 	if !procedure_signature_key(&key, program, procedure, abi) do return {}, false
 	buildcache.cache_hash_u64(&key, u64(procedure.is_pure) | (u64(symbol.is_pure) << 1))
@@ -215,7 +303,8 @@ procedure_cache_restore :: proc(cg: ^backend.Codegen, function: ^ir.Ir_Function,
 	calls.count = 0
 	key, valid := procedure_key(cg, function, abi, calls)
 	if !valid do return false, false
-	cg.procedure_result.key = key
+	cg.procedure_result.key        = key
+	cg.procedure_result.multiblock = function.block_count > 1
 	code, patches := buildcache.procedure_cache_lookup(cg.procedure_cache.table, key)
 	if len(code) == 0 || len(code) > int(cg.code.capacity - cg.code.length) || len(patches) != int(calls.count) do return true, false
 	minimum := 1

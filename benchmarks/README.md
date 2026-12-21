@@ -463,6 +463,33 @@ The CLI has no retained editor state. All 24 executables matched SHA-256 `906946
 | 1 | 87 / 191 | 1549.5 / 1643.5 |
 | 16 | 18.5 / 32 | 301.5 / 318 |
 
+### Branches and loops in the Perf cache
+
+Repeat the previous release experiment on the same 615 files, with the same rename and six alternating pairs.
+The workspace now keys scalar leaf procedures by their complete lowered control flow.
+Each run restored 403 machine code bodies, including 294 with multiple blocks. The previous cache restored eight.
+The semantic checker reused 80 complete bodies at one thread and 14 at 16 threads.
+
+| Threads | Check ms: full / reuse | Generate ms: full / reuse | Total ms: full / reuse |
+| ---: | ---: | ---: | ---: |
+| 1 | 270.46 / 267.39 | 1300.67 / 1297.09 | 1599.15 / 1593.44 |
+| 16 | 182.29 / 182.70 | 160.98 / 160.41 | 372.04 / 372.32 |
+
+Reuse finished first in all six one-thread pairs. The median fell by 0.36%.
+At 16 threads, the median rose by 0.28 ms. Every build still lowers the current procedures.
+Compare within each series because processor frequency changes between runs.
+
+The separate CLI series used the original database and its export with the cache disabled.
+
+| Threads | Load ms: text / FMDB | Total ms: text / FMDB |
+| ---: | ---: | ---: |
+| 1 | 85 / 192.5 | 1532 / 1641.5 |
+| 16 | 18 / 32 | 300.5 / 316.5 |
+
+All 24 workspace images and all 24 CLI images matched their respective references from the previous experiment.
+The regression in `tests/build_report_database.fm` changes a sibling constant, then the loop bound.
+It checks both index generations and verifies that the dependent branch loses its cache hit.
+
 ### Moving a procedure between compiler modules
 
 Freeze `src/driver` on Linux amd64 with `--release --portable --database`. Use a separate copy for each trial.
