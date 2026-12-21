@@ -5,6 +5,7 @@ named :: #import "structured_named_worker.fm"
 #import "formula:source_view"
 #import "formula:structured"
 #import "std:devenv/history"
+#import "std:hash/blake3"
 #import "std:memory"
 #import "std:os"
 #import "std:path"
@@ -167,9 +168,15 @@ reuse_unchanged_rows_across_working_states :: proc(test: ^testing.T) {
 	for state in states {
 		name, found := checker.syntax_name_at(&state.graph, short.occurrence)
 		address     := uintptr(raw_data(name))
-		start       := uintptr(raw_data(job.workspace.buffer))
-		if !testing.expect(test, found && address >= start && address + uintptr(len(name)) <= start + uintptr(job.workspace.used),
-			"Keep syntax names in the working arena") do return
+		retained    := false
+
+		for part := state.storage; part != nil; part = part.previous {
+			start := uintptr(raw_data(part.arena.buffer))
+			end   := state.end.used if part == state.storage else part.arena.used
+			if address >= start && address + uintptr(len(name)) <= start + uintptr(end) do retained = true
+		}
+
+		if !testing.expect(test, found && retained, "Keep syntax names in the state's storage or its prefix") do return
 	}
 
 	if !named.request(test, &job, { action = .Save_Draft, declaration = short.declaration }, allocator) do return
@@ -189,6 +196,150 @@ reuse_unchanged_rows_across_working_states :: proc(test: ^testing.T) {
 		"Release every index after Commit") do return
 	if !named.request(test, &resumed, { action = .Whole_Graph, declaration = short.declaration }, allocator) do return
 	_ = expect_full_projection(test, &resumed)
+}
+
+Retained_Memory :: struct {
+	graph, total, touched, reserved: int,
+}
+
+retained_memory :: proc(job: ^source_view.Worker) -> (result: Retained_Memory) {
+	for part := job.graph_tail; part != nil; part = part.previous {
+		result.graph    += part.arena.used
+		result.touched  += part.arena.touched
+		result.reserved += part.arena.reserved
+	}
+
+	result.total = result.graph
+	indexes: [3]^memory.Arena = {job.indexes.base.arena, job.indexes.recent[0].arena, job.indexes.recent[1].arena}
+
+	for arena in indexes {
+		if arena == nil do continue
+		result.total    += arena.used
+		result.touched  += arena.touched
+		result.reserved += arena.reserved
+	}
+
+	for &view in job.views {
+		bytes        := view.storage.total_allocated + view.code_storage.total_allocated + view.rows.capacity * size_of(source_view.Row)
+		result.total += bytes
+		result.touched  += bytes
+		result.reserved += bytes
+	}
+
+	return
+}
+
+@(test)
+reclaim_divergent_redo_graphs :: proc(test: ^testing.T) {
+	storage := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&storage)
+	allocator       := memory.growing_arena_allocator(&storage)
+	folder, failure := os.make_directory_temp("", "formula-divergent-redo-*", allocator)
+	if !testing.expect_value(test, failure, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	main :: `#module app
+seed :: proc() -> int { return 7 }
+main :: proc() -> int { return seed() + value() }
+`
+	helper :: `#module app
+value :: proc() -> int { return 12 }
+`
+	if !testing.expect_value(test, os.write_entire_file(path.join(folder, "main.fm"), transmute([]u8) main), os.Error.None) ||
+	!testing.expect_value(test, os.write_entire_file(path.join(folder, "helper.fm"), transmute([]u8) helper), os.Error.None) do return
+	pin, frozen := named.invoke(test, folder, allocator, 0, "source", "freeze", ".", "--portable", "--database", "-o", named.INPUT)
+	if !frozen do return
+	input := path.join(folder, named.INPUT)
+	job   := source_view.Worker {.input, syntax_digest = pin, in_place = true}
+	job.session.history.allocator = allocator
+	defer source_view.release_working_copy(&job)
+	if !named.request(test, &job, { action = .Load }, allocator) do return
+	seed  := heading(job.view, "seed")
+	value := named.find_integer(job.view, 12)
+	if !testing.expect(test, seed.occurrence != 0 && value.occurrence != 0) do return
+	rename := source_view.Request {action = .Rename, declaration = seed.declaration, occurrence = seed.occurrence, text = "retained_seed"}
+	edit   := source_view.Request {action = .Replace, declaration = value.declaration, occurrence = value.occurrence, text = "13"}
+	undo   := source_view.Request {action = .Undo, declaration = value.declaration}
+	redo   := source_view.Request {action = .Redo, declaration = value.declaration}
+	if !named.request(test, &job, rename, allocator) || !named.request(test, &job, edit, allocator) ||
+	!named.request(test, &job, undo, allocator) do return
+	prefix       := history.current(&job.working)
+	shared, kept := checker.syntax_name_at(&prefix.graph, seed.occurrence)
+	if !testing.expect(test, kept) do return
+	before     := retained_memory(&job)
+	rename.text = "main"
+	if !named.refuse(test, &job, rename, allocator) ||
+	!testing.expect(test, job.draft_redo && retained_memory(&job) == before, "Preserve the Redo graph and its arenas after a refused edit") ||
+	!named.request(test, &job, redo, allocator) ||
+	!testing.expect(test, named.find_integer(job.view, 13).occurrence == value.occurrence, "Redo the refused branch") do return
+
+	if !named.request(test, &job, undo, allocator) do return
+	edit.text = "14"
+	if !named.request(test, &job, edit, allocator) do return
+	first_branch := job.graph_tail
+	edit.text     = "15"
+	if !named.request(test, &job, edit, allocator) ||
+	!testing.expect(test, job.graph_tail == first_branch, "Append without reserving another graph arena") ||
+	!named.request(test, &job, undo, allocator) do return
+	edit.text = "16"
+	if !named.request(test, &job, edit, allocator) ||
+	!testing.expect(test, job.graph_tail.previous == first_branch, "Keep the prefix of a nested divergence") ||
+	!named.request(test, &job, undo, allocator) || !named.request(test, &job, undo, allocator) do return
+	edit.text = "13"
+	if !named.request(test, &job, edit, allocator) ||
+	!testing.expect(test, job.graph_tail.previous == prefix.storage, "Discard both obsolete graph segments") do return
+
+	cycles :: #config(FMDB_REDO_CYCLES, 64)
+	warm: Retained_Memory
+
+	for cycle in 0..<cycles {
+		if !named.request(test, &job, undo, allocator) do return
+		edit.text = "14" if cycle % 2 == 0 else "13"
+		if !named.request(test, &job, edit, allocator) do return
+		states, cursor := history.checkpoint(&job.working)
+		state       := states[cursor]
+		name, found := checker.syntax_name_at(&state.graph, seed.occurrence)
+		if !testing.expect(test, cursor == 2 && len(states) == 3 && states[1] == prefix && !job.draft_redo &&
+			state.storage.previous == prefix.storage && prefix.storage.previous == nil &&
+			state.storage.arena.reserved < prefix.storage.arena.reserved &&
+			prefix.storage.arena.used == prefix.end.used && found && raw_data(name) == raw_data(shared),
+			"Keep only the shared prefix and the replacement branch") do return
+		current := retained_memory(&job)
+		if cycle < 4 {
+			warm.graph    = max(warm.graph, current.graph)
+			warm.total    = max(warm.total, current.total)
+			warm.touched  = max(warm.touched, current.touched)
+			warm.reserved = max(warm.reserved, current.reserved)
+		} else if !testing.expectf(test, current.graph <= warm.graph + 256 && current.total <= warm.total + 256 * 1024 &&
+			current.touched <= warm.touched + 256 * 1024 && current.reserved <= warm.reserved + 256 * 1024,
+			"Keep graph, index and projection storage bounded at cycle {}: {} against warm {}",
+			cycle, current, warm) do return
+	}
+
+	if !expect_full_projection(test, &job) || !named.request(test, &job, undo, allocator) ||
+	!named.refuse(test, &job, {action = .Switch_Branch, branch = "main"}, allocator) ||
+	!named.request(test, &job, {action = .Save_Draft, description = "Keep the prefix"}, allocator) do return
+	resumed := source_view.Worker {.input, syntax_digest = string(job.digest[:]), in_place = true, resume_draft = true}
+	resumed.session.history.allocator = allocator
+	defer source_view.release_working_copy(&resumed)
+	if !named.request(test, &resumed, { action = .Load }, allocator) ||
+	!testing.expect(test, resumed.draft_redo && resumed.restored_description == "Keep the prefix") ||
+	!named.request(test, &resumed, redo, allocator) ||
+	!testing.expect(test, named.find_integer(resumed.view, 13 if cycles % 2 == 0 else 14).occurrence == value.occurrence) ||
+	!named.request(test, &resumed, undo, allocator) do return
+	edit.text = "15"
+	if !named.request(test, &resumed, edit, allocator) || !expect_full_projection(test, &resumed) ||
+	!named.request(test, &resumed, {action = .Commit, description = "Publish the replacement branch"}, allocator) ||
+	!testing.expect(test, resumed.graph_tail == nil && resumed.workspace == nil &&
+		named.find_integer(resumed.view, 15).occurrence == value.occurrence && heading(resumed.view, "retained_seed").occurrence == seed.occurrence,
+		"Read the committed projection after releasing the graph segments") ||
+	!named.request(test, &resumed, {action = .Whole_Graph}, allocator) || !expect_full_projection(test, &resumed) do return
+	generation, read := named.read_generation(test, input, string(resumed.digest[:]), allocator)
+	if !read do return
+	address := blake3.digest_hex(generation.graph.head.address)
+	committed_storage := resumed.graph_tail
+	if !named.request(test, &resumed, { action = .Create_Branch, branch = "replacement", revision = string(address[:]) }, allocator) do return
+	_ = testing.expect(test, resumed.graph_tail != committed_storage && resumed.graph_tail.previous == nil &&
+		named.find_integer(resumed.view, 15).occurrence == value.occurrence, "Replace the graph storage on branch publication")
 }
 
 @(test)

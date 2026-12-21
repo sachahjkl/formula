@@ -8,6 +8,7 @@ source_edit :: #import "std:lang/source/edit"
 #import "../trace"
 #import "std:bytes"
 #import "std:collections"
+#import "std:format"
 #import "std:devenv/history"
 #import "std:hash/blake3"
 #import "std:lang/source/codec"
@@ -21,12 +22,24 @@ source_edit :: #import "std:lang/source/edit"
 Graph_Error :: struct {
 	allocator: Allocator,
 	message:   string,
+	reported:  bool,
 }
 
 @(private)
 graph_error :: proc(data: rawptr, record: ^trace.Record) {
 	failure := (^Graph_Error)(data)
-	error   := (^trace.Command_Error)(record.fields)
+	if failure.reported do return
+	if trace.Kind(record.kind) == .Diagnostic {
+		diagnostic := (^trace.Diagnostic)(record.fields)
+		if diagnostic.severity != .Error do return
+		message := diagnostic.message
+		if end := strings.index_any(message, "\r\n"); end >= 0 do message = message[:end]
+		failure.message  = format.to_string("{}  {}  {}:{}:{}", diagnostic.rule_id, message, diagnostic.path, diagnostic.line, diagnostic.column, allocator = failure.allocator)
+		failure.reported = true
+		return
+	}
+	failure.reported = true
+	error := (^trace.Command_Error)(record.fields)
 	// The checker releases the diagnostic text with its own arena.
 	line := error.subject
 	if end := strings.index_any(line, "\r\n"); end >= 0 do line = line[:end]
@@ -178,10 +191,65 @@ splice_change :: proc(view: Projection, request: Request, mode: Splice_Mode, scr
 	return change, visible_splices(view, request.declaration, mode, {change}, scratch)
 }
 
-// One arena owns the checked base and all local undo positions until publication or checkout.
 Checked_Graph :: struct {
 	graph:   checker.Frozen_Syntax,
 	gesture: codec.Draft_Gesture,
+	storage: ^Graph_Storage,
+	end:     memory.Arena_Mark,
+	bytes:   int,
+	depth:   int,
+}
+
+// Each segment can borrow from older segments. Older graphs never borrow from their successors.
+Graph_Storage :: struct {
+	arena:    memory.Arena,
+	previous: ^Graph_Storage,
+}
+
+@(private)
+new_graph_storage :: proc(previous: ^Graph_Storage = nil, size := commands.COMMAND_ARENA_RESERVE) -> (storage: ^Graph_Storage, ok: bool) {
+	arena: memory.Arena
+	if size == commands.COMMAND_ARENA_RESERVE do arena = commands.command_arena_reserve() or_return
+	else do arena = os.arena_reserve(size) or_return
+	defer if !ok do os.arena_release(arena)
+	storage  = memory.arena_allocate(&arena, Graph_Storage) or_return
+	storage^ = {.arena, .previous}
+	return storage, true
+}
+
+@(private)
+release_graph_storage :: proc(storage, keep: ^Graph_Storage = nil) {
+	part := storage
+
+	for part != keep {
+		previous := part.previous
+		os.arena_release(part.arena)
+		part = previous
+	}
+}
+
+@(private = "file")
+discard_graph_redo :: proc(job: ^Worker, draft: ^history.Working_Copy(^Checked_Graph)) {
+	if !history.can_redo(draft) do return
+	current := history.current(draft)
+
+	for &slot in job.views {
+		if slot.state == nil || slot.state.depth <= current.depth do continue
+		slot.state, slot.code_entries, slot.view = nil, nil, {}
+	}
+
+	for &index in job.indexes.recent {
+		if index.state != nil && index.state.depth > current.depth do release_graph_index(&index)
+	}
+
+	history.discard_redo(draft)
+	release_graph_storage(job.graph_tail, current.storage)
+	job.graph_tail = current.storage
+	arena         := &current.storage.arena
+	if arena.used != current.end.used {
+		memory.arena_reset(arena, current.end)
+		arena^ = os.arena_discard(arena^)
+	}
 }
 
 Graph_Index :: struct {
@@ -242,7 +310,10 @@ check_graph_index :: proc(entry: ^Graph_Index, state: ^Checked_Graph, output: st
 
 // Live edits and resumed gestures must pass the same binding and syntax checks.
 @(private = "file")
-apply_gesture :: proc(previous: ^Checked_Graph, index: ^checker.Syntax_Index, gesture: codec.Draft_Gesture, output: string, streams: commands.Streams, arena: ^memory.Arena, staged: ^Graph_Index) -> (state: ^Checked_Graph, ok: bool) {
+apply_gesture :: proc(previous: ^Checked_Graph, index: ^checker.Syntax_Index, gesture: codec.Draft_Gesture, output: string, streams: commands.Streams, storage: ^Graph_Storage, staged: ^Graph_Index, prepared: ^bool) -> (state: ^Checked_Graph, ok: bool) {
+	arena := &storage.arena
+	start := memory.arena_mark(arena)
+	defer if !ok do memory.arena_reset(arena, start)
 	state       = memory.arena_allocate(arena, Checked_Graph) or_return
 	state.graph = previous.graph
 	items      := index.items
@@ -254,11 +325,41 @@ apply_gesture :: proc(previous: ^Checked_Graph, index: ^checker.Syntax_Index, ge
 		change := source_edit.replacement(gesture.id, state.gesture.replacement)
 		items   = source_edit.apply(items, {change}, temporary) or_return
 	}
-	staged.arena = new_graph_arena() or_return
-	staged.index = commands.apply_graph_edit(&state.graph, index, items, gesture.splices, output, streams, arena, staged.arena) or_return
+	if staged.arena == nil do staged.arena = new_graph_arena() or_return
+	staged.index = commands.apply_graph_edit(&state.graph, index, items, gesture.splices, output, streams, arena, staged.arena, prepared) or_return
 	staged.state = state
 	state.gesture.splices = state.graph.splices
+	state.storage         = storage
+	state.end   = memory.arena_mark(arena)
+	state.bytes = state.end.used - start.used
+	state.depth = previous.depth + 1
 	return state, true
+}
+
+@(private = "file")
+stage_gesture :: proc(previous: ^Checked_Graph, index: ^checker.Syntax_Index, gesture: codec.Draft_Gesture, output: string, streams: commands.Streams, staged: ^Graph_Index, redo: ^Checked_Graph = nil) -> (state: ^Checked_Graph, ok: bool) {
+	prepared: bool
+	if redo == nil {
+		arena    := &previous.storage.arena
+		touched  := arena.touched
+		state, ok = apply_gesture(previous, index, gesture, output, streams, previous.storage, staged, &prepared)
+		if !ok && arena.touched > touched do arena^ = os.arena_discard(arena^)
+		if ok || prepared do return
+	}
+	estimated := previous.bytes
+	if redo != nil do estimated = max(estimated, redo.bytes)
+	limit := commands.COMMAND_ARENA_RESERVE
+	size  := min(limit, max(64 * 1024, 4 * estimated))
+
+	for {
+		storage  := new_graph_storage(previous.storage, size) or_return
+		state, ok = apply_gesture(previous, index, gesture, output, streams, storage, staged, &prepared)
+		if ok do return
+		release_graph_storage(storage, previous.storage)
+		if prepared || size == limit do return
+		// A new gesture can be larger than any gesture used to size this segment.
+		size = limit
+	}
 }
 
 @(private)
@@ -309,12 +410,9 @@ release_graphs :: proc(job: ^Worker) {
 	database.destroy_session(&job.publications, os.heap_allocator())
 	release_graph_indexes(&job.indexes)
 
-	if job.workspace != nil {
-		arena := job.workspace^
-		commands.command_arena_release(&arena)
-		job.workspace = nil
-		job.working   = {}
-	}
+	history.close(&job.working)
+	release_graph_storage(job.graph_tail)
+	job.workspace, job.graph_tail = nil, nil
 	job.dirty      = false
 	job.draft_redo = false
 }
@@ -352,20 +450,17 @@ update_graph :: proc(job: ^Worker, scratch: Allocator) -> string {
 		entry, data, loaded := graph_input(job, scratch)
 		if !loaded do return "Revision unavailable or corrupt."
 		if !objects.write_new(job.output, data, scratch) do return "Cannot create the output. Use a new file name."
-		if job.workspace != nil {
-			history.discard_redo(&job.working)
-
-			for &recent in job.indexes.recent do release_graph_index(&recent)
-		}
+		discard_graph_redo(job, &job.working)
 		job.draft_redo = false
 		job.saved      = entry
 		job.status     = "Copy saved. This session is now read-only."
 		return ""
 	}
-	failure := Graph_Error {allocator = scratch, message = "Cannot check this graph."}
-	log     := trace.trace_make()
-	_        = trace.add_sink(&log, {kinds = trace.kind_bit(.Command_Error), receive = graph_error, data = &failure})
-	streams := commands.Streams {trace = &log}
+	failure     := Graph_Error {allocator = scratch, message = "Cannot check this graph."}
+	log         := trace.trace_make()
+	diagnostics := job.in_place && (request.action == .Rename || request.action == .Replace)
+	_        = trace.add_sink(&log, {kinds = trace.kind_bit(.Command_Error) | trace.kind_bit(.Diagnostic), receive = graph_error, data = &failure})
+	streams := commands.Streams {trace = &log, graph_diagnostics = diagnostics}
 	// The native editor has its own entry point, outside the compiler driver's startup.
 	previous_run    := checker.run_on_ir
 	previous_modify := checker.run_modify_on_ir
@@ -385,19 +480,30 @@ update_graph :: proc(job: ^Worker, scratch: Allocator) -> string {
 	if job.in_place && checkout && request.action != .Load do return "No more working changes in this direction."
 	arena := job.workspace
 	fresh := checkout || arena == nil
+	tail: ^Graph_Storage
 	if fresh {
 		reserved: bool
-		arena, reserved = new_graph_arena()
+		tail, reserved = new_graph_storage()
 		if !reserved do return "Cannot reserve graph workspace."
+		arena = &tail.arena
+		draft = {}
 	}
-	mark     := memory.arena_mark(arena)
 	accepted := false
+	editing_base, edited: ^Checked_Graph
 	defer {
 		if !accepted {
+			if edited != nil {
+				if edited.storage != editing_base.storage do release_graph_storage(edited.storage, editing_base.storage)
+				else {
+					storage := &edited.storage.arena
+					memory.arena_reset(storage, editing_base.end)
+					storage^ = os.arena_discard(storage^)
+				}
+			}
 			if fresh {
-				rejected := arena^
-				commands.command_arena_release(&rejected)
-			} else do memory.arena_reset(arena, mark)
+				history.close(&draft)
+				release_graph_storage(tail)
+			}
 		}
 	}
 	allocator := memory.arena_allocator(arena)
@@ -433,20 +539,31 @@ update_graph :: proc(job: ^Worker, scratch: Allocator) -> string {
 		if (state.graph.head.draft.sequence != 0) != restoring do return "Use --resume-draft only with a saved draft."
 		if !job.in_place && state.graph.head.operation != (blake3.Digest {}) do return "Open a named database with --in-place."
 		if !check_graph_index(&indexes.base, state, job.output, streams) do return failure.message
-		draft, checked = history.open(state, allocator)
+		state.storage  = tail
+		state.end      = memory.arena_mark(arena)
+		draft, checked = history.open(state, os.heap_allocator())
 		if !checked do return "Cannot allocate the working copy."
 		if restoring {
+			decoded := memory.growing_arena_make(os.heap_allocator())
+			defer memory.growing_arena_destroy(&decoded)
 			record := state.graph.head.draft_record
 			error: codec.Error
-			restored, error = codec.decode_draft(record.data, record.key, allocator)
+			restored, error = codec.decode_draft(record.data, record.key, memory.growing_arena_allocator(&decoded))
 			field = {target = restored.target, text = restored.text, anchor = restored.anchor, caret = restored.caret}
 			if error != .None || !valid_field_selection(field) do return "Cannot restore the draft field."
+			description, description_kept := memory.arena_clone_string(arena, restored.description)
+			text, text_kept := memory.arena_clone_string(arena, field.text)
+			if !description_kept || !text_kept do return "Cannot retain the draft field."
+			restored.description, field.text = description, text
+			state.end = memory.arena_mark(arena)
 
 			for gesture in restored.gestures {
 				previous      := state
 				index         := cached_graph_index(indexes, previous)
-				state, checked = apply_gesture(previous, index, gesture, job.output, streams, arena, &staged)
-				if !checked || !history.apply(&draft, state) do return "Cannot replay the saved draft."
+				state, checked = stage_gesture(previous, index, gesture, job.output, streams, &staged)
+				if !checked do return "Cannot replay the saved draft."
+				tail = state.storage
+				if !history.apply(&draft, state) do return "Cannot replay the saved draft."
 				retain_graph_index(indexes, &staged, previous)
 			}
 
@@ -468,6 +585,7 @@ update_graph :: proc(job: ^Worker, scratch: Allocator) -> string {
 		index = &staged.index
 	}
 	gesture: codec.Draft_Gesture
+	diverging := editing && history.can_redo(&draft)
 	if request.action == .Splice_Batch {
 		if len(request.splices) == 0 do return "Select at least one subtree."
 		if !visible_splices(job.view, request.declaration, job.session.splice_mode, request.splices, scratch) do return "Select visible subtrees in the active splice mode."
@@ -481,13 +599,25 @@ update_graph :: proc(job: ^Worker, scratch: Allocator) -> string {
 		gesture.splices = {change}
 	} else if editing {
 		change, selected := graph_change(job.view, request)
+		if diagnostics && change.id != 0 {
+			if request.action == .Rename && (change.kind != .Identifier || !source_edit.valid_replacement(change)) do return "Enter a valid identifier."
+			if request.action == .Rename && change.id == index.entry do return "Cannot rename the entry point."
+			if request.action == .Replace && (change.kind != .Integer || !source_edit.valid_replacement(change)) do return "Enter a decimal integer from 0 to 9223372036854775807."
+		}
 		if !selected do return "Select a declaration or integer and enter a different value."
 		gesture = {id = change.id, replacement = request.text}
 	}
 	if editing {
-		state, checked = apply_gesture(state, index, gesture, job.output, streams, arena, &staged)
+		editing_base = state
+		redo: ^Checked_Graph
+		if diverging {
+			states, position := history.checkpoint(&draft)
+			redo = states[position + 1]
+		}
+		state, checked = stage_gesture(state, index, gesture, job.output, streams, &staged, redo)
 		if !checked do return failure.message
-		index = &staged.index
+		edited = state
+		index  = &staged.index
 	}
 	count := len(index.bindings.declarations)
 	if count == 0 do return "No indexed declarations in this graph."
@@ -565,12 +695,16 @@ update_graph :: proc(job: ^Worker, scratch: Allocator) -> string {
 	if restoring && !select_pending(&view, restored.target) do return "The saved field has no editable target."
 	digest: blake3.Digest
 	candidate := state.graph
+	publication: memory.Arena
+	defer commands.command_arena_release(&publication)
 	if recording && job.in_place {
 		candidate, checked = checker.working_candidate(&state.graph, &job.publications, job.syntax_digest)
 		if !checked do return "Cannot verify the current database. Check the file and retry."
 	}
 	if recording {
-		data, checked = encode_draft(job, history.applied(&draft), &indexes.base.index, candidate, streams, arena, &digest if job.in_place else nil)
+		publication, checked = commands.command_arena_reserve()
+		if !checked do return "Cannot reserve publication storage."
+		data, checked = encode_draft(job, history.applied(&draft), &indexes.base.index, candidate, streams, &publication, &digest if job.in_place else nil)
 		if !checked do return "Cannot replay the working changes as one revision. The draft is still open."
 	}
 	if job.in_place {
@@ -601,19 +735,20 @@ update_graph :: proc(job: ^Worker, scratch: Allocator) -> string {
 		entry.preferred = job.session.current
 	} else if request.action == .Branch {
 		if !navigate(&job.session, .Branch) do return "Revision unavailable."
-		history.discard_redo(&draft)
+		discard_graph_redo(job, &draft)
 	}
 	if editing && !history.apply(&draft, state) do return "Cannot retain the working change."
+	// The old cursor still names the shared prefix, even after its first Redo slot is replaced.
+	if diverging do discard_graph_redo(job, &job.working)
 	accepted = true
 	if fresh && job.workspace != nil do release_graphs(job)
-	if (editing && current == indexes.base.state && job.draft_redo) || request.action == .Branch {
-		for &recent in indexes.recent do release_graph_index(&recent)
-	}
 	retain_graph_index(indexes, &staged, current)
 	if fresh {
-		job.indexes   = fresh_indexes
-		fresh_indexes = {}
+		job.indexes    = fresh_indexes
+		fresh_indexes  = {}
+		job.graph_tail = tail
 	}
+	if editing do job.graph_tail = state.storage
 	if request.action == .Fold || root != job.session.graph_root || mode != job.session.splice_mode {
 		alternate      := &job.views[1 - target]
 		alternate.state = nil
