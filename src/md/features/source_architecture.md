@@ -102,6 +102,17 @@ Keep both prototype paths working until the replacement passes the consumers bel
 Do not ship a permanent second profile, compatibility alias, fallback parser or migration layer. Regenerate test captures from their sources before the cut.
 A text import without a saved identity map starts a new lineage. It cannot recover old IDs or divergent history.
 
+## Measuring a local edit
+
+Separate the editor index from the Perf build. The editor visits every eligible body and records bindings on one thread.
+Time setup through the first check boundary, each existing check pass, then index construction and scratch release.
+Repeat on the same parent and child. Drop the previous temporary index before the next sample.
+In a profiled Perf build, count body attempts and deferrals per wave on the coordinator after workers join.
+Wave time is elapsed time, not summed worker CPU time. The rest of the body pass includes serial checks and demand traversal.
+
+A checked identifier or selector already proves the spelling of its symbol. Check the spelling again only if the use table supplies another symbol.
+Reserve space from the previous reference counts, but rebuild scope references from the current checker.
+
 ## Dependency direction
 
 ```mermaid

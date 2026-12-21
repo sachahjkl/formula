@@ -691,6 +691,39 @@ All 26 JSON diagnostic events matched across compilers and worker counts.
 Changing a shared alias invalidates two callers of the same procedure, including one with two calls.
 The next check reports no signature invalidations. Rebinding a constant with the same value invalidates two readers.
 
+### Body retries and local scope indexing
+
+Compare bb01d359 with the same timing instrumentation against the extended worker replay.
+Use the fixed input, rename and six pairs above. Both runners use the bb01d359 release compiler.
+For each runner, rebuild the editor index six times on one thread from the same parent and child.
+Reset the result arena between samples. Pool the twelve samples per revision.
+
+| Median ms | Before | After |
+| --- | ---: | ---: |
+| Editor index | 268.54 | 260.15 |
+| Setup through the first check boundary | 11.46 | 11.41 |
+| Procedure bodies in the editor | 124.76 | 123.90 |
+| Warnings in the editor | 41.46 | 41.28 |
+| Index tables and scratch release | 59.32 | 51.69 |
+
+| Cached Perf, median | 1 thread before / after | 16 threads before / after |
+| --- | ---: | ---: |
+| Replayed bodies | 80 / 80 | 44 / 68 |
+| Body pass, ms | 130.26 / 129.63 | 87.21 / 86.67 |
+| All checks, ms | 251.01 / 248.78 | 136.34 / 135.19 |
+| Load, check and generate, ms | 1577.69 / 1577.84 | 324.30 / 322.88 |
+| Complete report, ms | 1850.93 / 1849.46 | 597.98 / 596.01 |
+
+At 16 threads, the first wave deferred 1,454 of 8,367 attempts in 7.56 ms.
+After 16 serial checks, the second wave deferred 1,382 of 1,438 attempts in 1.84 ms.
+A separate instrumented build counted first aborts. Uncached polymorphic instances and macro expansions led both waves.
+The fresh 16-thread check took 134.52 ms. More replay did not establish a speed advantage over a fresh check.
+
+In six balanced CLI rounds, text and FMDB took 1,479 and 1,509 ms at one thread.
+At 16 threads both revisions took 298 ms for text and 311 ms for FMDB.
+All 48 CLI builds and 48 measured Perf builds matched their respective references.
+All 26 JSON diagnostic events matched across both revisions and thread counts.
+
 ### Moving a procedure between compiler modules
 
 Freeze `src/driver` on Linux amd64 with `--release --portable --database`. Use a separate copy for each trial.

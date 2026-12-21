@@ -19,6 +19,7 @@ Syntax_Scope :: struct {
 	graph:    Frozen_Syntax,
 	targets:  [][]u64,
 	outliers: collections.Map(u64, u64),
+	local_use_count: int,
 }
 
 @(private)
@@ -64,9 +65,14 @@ syntax_scope_target :: proc(scope: ^Syntax_Scope, reference: u64) -> u64 {
 }
 
 @(private = "file")
+syntax_scope_merge :: proc(previous, target: u64) -> u64 {
+	return SYNTAX_SCOPE_UNKNOWN if previous != 0 && previous != target else target
+}
+
+@(private = "file")
 syntax_scope_add :: proc(scope: ^Syntax_Scope, reference, target: u64) -> bool {
 	if slot := syntax_scope_slot(scope, reference); slot != nil {
-		slot^ = SYNTAX_SCOPE_UNKNOWN if slot^ != 0 && slot^ != target else target
+		slot^ = syntax_scope_merge(slot^, target)
 		return true
 	}
 	previous, found := collections.map_get(&scope.outliers, reference)
@@ -117,10 +123,24 @@ syntax_scope_origin :: proc(scope: ^Syntax_Scope, program: ^Program, file: ^Sour
 }
 
 @(private = "file")
-syntax_scope_implicit :: proc(file, original: ^Source_File, declarations: []u64) {
+Syntax_Local_Use :: struct {
+	token, local: u32,
+}
+
+@(private = "file")
+syntax_scope_collect :: proc(file, original: ^Source_File, declarations: []u64, uses: ^collections.Array(Syntax_Local_Use)) -> bool {
 	for symbol, index in file.node_symbols[:file.ast.node_count] {
-		if symbol < LOCAL_SYMBOL_BASE do continue
+		if symbol < USING_FIELD_SYMBOL_BASE do continue
 		node := &file.ast.nodes[index]
+		if node.kind == .Expr_Ident {
+			using_field := symbol < LOCAL_SYMBOL_BASE
+			if using_field && node.a == 0 do continue
+			local := node.a - 1 if using_field else symbol - LOCAL_SYMBOL_BASE
+			if local >= u32(len(declarations)) || int(node.token) >= len(original.ast.tokens) do continue
+			if collections.array_append(uses, Syntax_Local_Use { node.token, local }) != .None do return false
+			continue
+		}
+		if symbol < LOCAL_SYMBOL_BASE do continue
 		if node.kind != .Stmt_For && node.kind != .Stmt_For_Zip do continue
 		local := symbol - LOCAL_SYMBOL_BASE
 		if local >= u32(len(declarations)) || int(node.token) >= len(original.ast.tokens) do continue
@@ -137,25 +157,22 @@ syntax_scope_implicit :: proc(file, original: ^Source_File, declarations: []u64)
 
 		for &declaration in declarations[local:local + count] do declaration = id
 	}
+
+	return true
 }
 
 @(private = "file")
-syntax_scope_locals :: proc(scope: ^Syntax_Scope, program: ^Program, file, original: ^Source_File, declarations, hints: []u64, relocated: bool) -> bool {
+syntax_scope_locals :: proc(scope: ^Syntax_Scope, program: ^Program, file, original: ^Source_File, uses: []Syntax_Local_Use, declarations, hints: []u64, relocated: bool) -> bool {
 	file_slot   := int(file.origin_file)
 	file_number := u32(file.origin_file) + 1
+	targets     := scope.targets[file_slot]
 
-	for checked, index in file.node_symbols[:file.ast.node_count] {
-		if checked < USING_FIELD_SYMBOL_BASE do continue
-		node := &file.ast.nodes[index]
-		if node.kind != .Expr_Ident || int(node.token) >= len(original.ast.tokens) do continue
-		using_field := checked < LOCAL_SYMBOL_BASE
-		if using_field && node.a == 0 do continue
-		local := node.a - 1 if using_field else checked - LOCAL_SYMBOL_BASE
-		if local >= u32(len(declarations)) do continue
-		target := declarations[local]
+	for use in uses {
+		local    := use.local
+		identity := syntax_token_id(original, use.token)
+		target   := declarations[local]
 		if target == 0 {
-			hint     := node.token
-			identity := syntax_token_id(original, node.token)
+			hint := use.token
 			if int(identity) < len(hints) {
 				previous := hints[identity]
 				// The current local's spelling must still come from this token.
@@ -169,8 +186,12 @@ syntax_scope_locals :: proc(scope: ^Syntax_Scope, program: ^Program, file, origi
 				target = SYNTAX_SCOPE_UNKNOWN
 			}
 		}
-		reference := syntax_scope_token(original, file_slot, node.token)
+		reference := source_ids.token_identity(file_number, identity)
 		if reference == target do continue
+		if !relocated && int(identity) < len(targets) {
+			targets[identity] = syntax_scope_merge(targets[identity], target)
+			continue
+		}
 		if relocated {
 			reference = source_ids.relocation_public_id(scope.graph.relocations, reference)
 			target    = source_ids.relocation_public_id(scope.graph.relocations, target)
@@ -192,18 +213,6 @@ syntax_scope_index :: proc(frozen: ^Frozen_Syntax, program: ^Program, bindings: 
 		if file.source_input do scope.targets[index] = memory.arena_allocate_slice(arena, u64, len(file.ast.tokens)) or_return
 	}
 
-	bindings_seen := program.syntax_local_bindings
-	declarations: []u64
-	if program.local_count != 0 {
-		declarations = memory.arena_allocate_slice(program.arena, u64, int(program.local_count)) or_return
-
-		for file in program.files[:program.file_count] {
-			original := syntax_scope_origin(&scope, program, file)
-			if original == nil || len(file.node_symbols) < int(file.ast.node_count) do continue
-			syntax_scope_implicit(file, original, declarations)
-		}
-	}
-
 	for reference in bindings.references {
 		if !syntax_scope_add(&scope, reference.id, reference.target) do return
 	}
@@ -211,6 +220,8 @@ syntax_scope_index :: proc(frozen: ^Frozen_Syntax, program: ^Program, bindings: 
 	for reference in bindings.scope_references {
 		if !syntax_scope_add(&scope, reference.id, reference.target) do return
 	}
+
+	bindings_seen := program.syntax_local_bindings
 
 	for entry in bindings_seen.data[:bindings_seen.count] {
 		reference := syntax_scope_public(files, entry.reference)
@@ -224,13 +235,35 @@ syntax_scope_index :: proc(frozen: ^Frozen_Syntax, program: ^Program, bindings: 
 
 	if program.local_count == 0 do return scope, true
 
-	for file in program.files[:program.file_count] {
+	// Sparse references can allocate outliers in the result arena during resolution.
+	mark := memory.arena_mark(program.arena)
+	defer if program.arena != arena do memory.arena_reset(program.arena, mark)
+	declarations := memory.arena_allocate_slice(program.arena, u64, int(program.local_count)) or_return
+	ends         := memory.arena_allocate_slice_uninitialized(program.arena, int, int(program.file_count)) or_return
+	uses         := collections.Array(Syntax_Local_Use) {allocator = memory.arena_allocator(program.arena)}
+	if renamed != nil && collections.array_reserve(&uses, renamed.scope.local_use_count) != .None do return
+
+	// A loop can follow its uses in node order. Collect all loop targets first.
+	for file, index in program.files[:program.file_count] {
 		original := syntax_scope_origin(&scope, program, file)
-		if original == nil || len(file.node_symbols) < int(file.ast.node_count) do continue
+		if original != nil && len(file.node_symbols) >= int(file.ast.node_count) {
+			if !syntax_scope_collect(file, original, declarations, &uses) do return
+		}
+		ends[index] = uses.count
+	}
+
+	scope.local_use_count = uses.count
+
+	start := 0
+
+	for file, index in program.files[:program.file_count] {
+		if start == ends[index] do continue
+		original := &files[file.origin_file]
 		hints: []u64
 		// A sparse target ID can miss its slot. The source offset check rejects a stale hint.
 		if renamed != nil && int(file.origin_file) < len(renamed.scope.targets) do hints = renamed.scope.targets[file.origin_file]
-		if !syntax_scope_locals(&scope, program, file, original, declarations, hints, relocated) do return
+		if !syntax_scope_locals(&scope, program, file, original, uses.data[start:ends[index]], declarations, hints, relocated) do return
+		start = ends[index]
 	}
 
 	return scope, true
