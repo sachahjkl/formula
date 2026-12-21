@@ -615,6 +615,38 @@ With reuse, checking took 258.71 and 182.20 ms. All runs with reuse skipped lowe
 The multiple-call regression restores six bodies, then five after swapping targets and two after allowing inlining.
 All 96 CLI and 24 Perf executables matched their respective references.
 
+### Reverse integer dependencies and parallel replay
+
+Compare 61015f2b with the new checker on the same fixed input and CPU sets.
+Use six balanced rounds, the release target and no compiler cache.
+Times below are medians in milliseconds. Each pair gives the baseline, then the new checker.
+
+| Threads | Input | Load | Check | Total |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | Text | 86 / 83.5 | 156.5 / 149.5 | 1533.5 / 1532 |
+| 1 | FMDB | 163 / 171 | 143.5 / 150 | 1514.5 / 1569.5 |
+| 16 | Text | 19 / 19 | 108 / 108 | 301 / 300 |
+| 16 | FMDB | 28 / 29 | 107 / 107.5 | 312.5 / 313.5 |
+
+Cold CLI builds have no previous semantic index. Single-thread totals varied by more than 100 ms.
+All 48 CLI builds matched the fixed reference.
+
+Repeat the six Perf pairs after renaming `analyzer_registry`. Warm the machine cache from the original graph before each pair.
+Compare full and cached builds of the edited graph. Exclude the edit and index construction from the timer.
+
+| Threads | Bodies reused before / after | Check full / cached (ms) | Total full / cached (ms) |
+| ---: | ---: | ---: | ---: |
+| 1 | 80 / 80 | 260.46 / 258.60 | 1588.88 / 1583.65 |
+| 16 | 14 / 44 | 182.40 / 182.56 | 372.53 / 372.27 |
+
+All 24 Perf images matched the previous reference. Cached builds restored 403 machine bodies and skipped lowering for 72.
+The extra worker hits produced no measurable checking speedup at 16 threads.
+
+Test integer edits separately with `tests/semantic_workers.fm` and `tests/structured_semantics.fm`.
+One edited return leaves 127 of 128 eligible bodies reusable. Two edits to the same sum invalidate one answer.
+Three reads of a constant in another file invalidate two answers. A subsequent overflowing sum must match the fresh diagnostic.
+These counts measure invalidation and replay. They give no timing for the edit itself.
+
 ### Moving a procedure between compiler modules
 
 Freeze `src/driver` on Linux amd64 with `--release --portable --database`. Use a separate copy for each trial.

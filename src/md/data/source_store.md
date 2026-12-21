@@ -698,8 +698,9 @@ All twelve files matched the original digest. Median wall time including cmp fel
 ### Semantic queries during a transaction
 
 A frozen workspace build can borrow the editor's last verified index during checking.
-Use the same file and dependency checks as an edit. Only the coordinator can replay answers.
-Workers perform ordinary checks. A miss never records a new trace during compilation.
+Use the same file and dependency checks as an edit. [Reverse dependencies](../features/semantic_dependencies.md) identify integer edits that affect each answer.
+[Body workers](../features/semantic_workers.md) can replay primitive traces and literal returns with private counters.
+A miss never records a new trace during compilation.
 Detach the index before generation. The workspace owns all generated code and current bindings.
 A cold build has no index. Never trust a projection index or serialize checker answers into FMDB.
 An edited file can lack physical records. The same live immutable file table proves that
