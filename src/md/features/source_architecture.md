@@ -14,7 +14,24 @@ Read [the experiments and counterexamples](structured_source.md) and [the store 
 [The current command guide](../../../docs/structured-source.md) describes the working prototype. The roadmap tracks unfinished work.
 
 Today `src/structured` handles an editable subset (FMS v4). `src/checker/frozen*.fm` captures one build in a portable FMPK pack.
-Both avoid parsing a text export. The pack contains canonical syntax and declarations. The checker still owns the file and program metadata.
+Both avoid parsing a text export. The pack contains canonical syntax and declarations.
+The standard library owns file metadata. The checker still owns program tables and the adapter to compiler files.
+The file codec verifies local fields and ordered offsets before resolving other objects.
+Only the adapter knows compiler limits, node and token counts, and the length of the reconstructed spelling.
+An empty unit address selects inline spelling. A nonempty source input stores its spelling in a separate unit.
+The procedure records keep seven explicit integers. Never serialize the native layout or use a checker type in the codec.
+
+The strings returned by `codec.decode_file` borrow the authenticated object. Keep it alive while using the file.
+Call `codec.destroy_file` with the same allocator to release the procedure chunks and line offsets.
+The compiler allocates those tables in the snapshot arena. The pack provides the string storage.
+The independent test in `tests/source_file_codec.fm` fixes the 168 bytes of the old `src/ir/ir.fm` object.
+It also checks two procedure chunks, inline spelling and every nonempty truncated payload with a new digest.
+
+Compare the release compiler at f5fe45e3 with the extracted codec on the same 571 files.
+Pin one thread to core 6. Alternate order for six pairs. Compare every portable pack and executable byte for byte.
+Median freeze time went from 2.028 to 2.038 s. Median load time went from 569 to 568.5 ms.
+Median build time with the cache disabled went from 1.9715 to 1.9695 s. These results establish no speedup.
+Two generations built from the pack alone matched the text build. The prior 569-file pack reproduced its original executable.
 A change to `checker.Source_File` or parser node layout must not dictate a persistent schema change.
 Keep both prototype paths working until the replacement passes the consumers below. Then delete both readers and writers together.
 Do not ship a permanent second profile, compatibility alias, fallback parser or migration layer. Regenerate test captures from their sources before the cut.

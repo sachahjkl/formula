@@ -1,0 +1,175 @@
+#module codec
+
+#import "std:bytes"
+#import "std:hash/blake3"
+#import "std:lang/source"
+#import "std:memory"
+
+@(private = "file")
+PROCEDURE_BYTES :: 7 * 4
+
+@(private = "file")
+file_ranges_valid :: proc(value: ^source.File_Metadata) -> bool {
+	if value.file_private > 2 || value.import_count > 0xffff_ffff - value.first_import do return false
+	if value.syntax == (blake3.Digest {}) do return false
+	if value.unit == (blake3.Digest {}) {
+		if value.source_input && value.inline_source != "" do return false
+	} else if !value.source_input || value.inline_source != "" do return false
+
+	for chunk in value.prepared_procedures {
+		if len(chunk) == 0 do return false
+
+		for record in chunk {
+			if record.declaration == 0 || record.span_start > record.span_end ||
+			record.name_length > 0xffff_ffff - record.name_start do return false
+		}
+	}
+
+	previous: u32
+
+	for offset, index in value.line_offsets {
+		if index == 0 {
+			if offset != 0 do return false
+		} else if offset <= previous do return false
+		previous = offset
+	}
+
+	return true
+}
+
+// Encodes the schema-one file object. The caller owns the returned bytes.
+encode_file :: proc(value: source.File_Metadata, allocator: Allocator) -> (encoded: []u8, digest: blake3.Digest, error: Error) {
+	// Five strings, three ordinals or counts, two flags, two addresses and two table counts.
+	limit :: MAX_OBJECT_SIZE - HEADER_SIZE
+	length := 5 * STRING_COUNT_SIZE + 3 * 4 + 2 + 2 * blake3.DIGEST_SIZE + 2 * 4
+	if value.unit == (blake3.Digest {}) do length += STRING_COUNT_SIZE
+
+	for text in string.[value.path, value.resolved_path, value.inline_source, value.module_name, value.error_text, value.error_id] {
+		if len(text) > limit - length do return nil, {}, .Invalid_Size
+		length += len(text)
+	}
+
+	for chunk in value.prepared_procedures {
+		if limit - length < 4 || len(chunk) > (limit - length - 4) / PROCEDURE_BYTES do return nil, {}, .Invalid_Size
+		length += 4 + len(chunk) * PROCEDURE_BYTES
+	}
+
+	if len(value.line_offsets) > (limit - length) / 4 do return nil, {}, .Invalid_Size
+	length += 4 * len(value.line_offsets)
+	if !file_ranges_valid(&value) do return nil, {}, .Invalid_Range
+	data, failure := allocate_object(u16(Metadata.File), length, allocator)
+	if failure != .None do return nil, {}, failure
+	writer := bytes.writer_make(data[HEADER_SIZE:])
+	write_string(&writer, value.path)
+	write_string(&writer, value.resolved_path)
+	_ = bytes.write_u32_le(&writer, value.module_index)
+	_ = bytes.write_u8(&writer, u8(value.source_input))
+	_ = bytes.write_u8(&writer, value.file_private)
+	_ = bytes.write_u32_le(&writer, value.first_import)
+	_ = bytes.write_u32_le(&writer, value.import_count)
+	_ = bytes.write_bytes(&writer, value.unit)
+	_ = bytes.write_bytes(&writer, value.syntax)
+	if value.unit == (blake3.Digest {}) do write_string(&writer, value.inline_source)
+	write_string(&writer, value.module_name)
+	write_string(&writer, value.error_text)
+	write_string(&writer, value.error_id)
+	_ = bytes.write_u32_le(&writer, u32(len(value.prepared_procedures)))
+
+	for chunk in value.prepared_procedures {
+		_ = bytes.write_u32_le(&writer, u32(len(chunk)))
+
+		for record in chunk {
+			_ = bytes.write_u32_le(&writer, record.declaration)
+			_ = bytes.write_u32_le(&writer, record.token)
+			_ = bytes.write_u32_le(&writer, record.name_start)
+			_ = bytes.write_u32_le(&writer, record.name_length)
+			_ = bytes.write_u32_le(&writer, record.name_hash)
+			_ = bytes.write_u32_le(&writer, record.span_start)
+			_ = bytes.write_u32_le(&writer, record.span_end)
+		}
+	}
+
+	_ = bytes.write_u32_le(&writer, u32(len(value.line_offsets)))
+
+	for offset in value.line_offsets do _ = bytes.write_u32_le(&writer, offset)
+
+	return data, seal_object(data), .None
+}
+
+@(private = "file")
+read_file_header :: proc(reader: ^bytes.Byte_Reader, result: ^source.File_Metadata) -> (input: u8, ok: bool) {
+	result.path = read_string(reader) or_return
+	result.resolved_path = read_string(reader) or_return
+	result.module_index  = bytes.read_u32_le(reader) or_return
+	input = bytes.read_u8(reader) or_return
+	result.file_private = bytes.read_u8(reader) or_return
+	result.first_import = bytes.read_u32_le(reader) or_return
+	result.import_count = bytes.read_u32_le(reader) or_return
+	_ = memory.bytes_copy(result.unit, bytes.read_bytes(reader, blake3.DIGEST_SIZE) or_return)
+	_ = memory.bytes_copy(result.syntax, bytes.read_bytes(reader, blake3.DIGEST_SIZE) or_return)
+	if result.unit == (blake3.Digest {}) do result.inline_source = read_string(reader) or_return
+	result.module_name = read_string(reader) or_return
+	result.error_text  = read_string(reader) or_return
+	result.error_id    = read_string(reader) or_return
+	return input, true
+}
+
+// Strings borrow encoded. Destroy the allocated tables with destroy_file.
+// The caller checks references against the loaded syntax, spelling and program tables.
+decode_file :: proc(encoded: []u8, expected: blake3.Digest, allocator: Allocator, maximum_chunks := MAX_OBJECT_SIZE) -> (value: source.File_Metadata, error: Error) {
+	fields, failure := decode_metadata(.File, encoded, expected)
+	if failure != .None do return {}, failure
+	reader := bytes.reader_make(fields)
+	result: source.File_Metadata
+	input, valid := read_file_header(&reader, &result)
+	if !valid do return {}, .Invalid_Size
+	if input > 1 do return {}, .Invalid_Presence
+	result.source_input = input != 0
+	count, present     := bytes.read_u32_le(&reader)
+	if !present || int(count) > maximum_chunks || int(count) > bytes.reader_remaining(&reader) / (4 + PROCEDURE_BYTES) do return {}, .Invalid_Size
+	if allocator.procedure == nil do return {}, .Allocation_Failed
+	complete := false
+	defer if !complete do destroy_file(&result, allocator)
+	allocation: memory.Allocator_Error
+	result.prepared_procedures, allocation = memory.make_slice([]source.Procedure_Record, int(count), allocator)
+	if allocation != .None do return {}, .Allocation_Failed
+
+	for index in 0..<len(result.prepared_procedures) {
+		size, size_ok := bytes.read_u32_le(&reader)
+		if !size_ok || size == 0 || int(size) > bytes.reader_remaining(&reader) / PROCEDURE_BYTES do return {}, .Invalid_Size
+		chunk: []source.Procedure_Record
+		chunk, allocation = memory.make_slice_non_zeroed(source.Procedure_Record, int(size), allocator)
+		if allocation != .None do return {}, .Allocation_Failed
+		result.prepared_procedures[index] = chunk
+
+		for &record in chunk {
+			record.declaration, _ = bytes.read_u32_le(&reader)
+			record.token, _       = bytes.read_u32_le(&reader)
+			record.name_start, _  = bytes.read_u32_le(&reader)
+			record.name_length, _ = bytes.read_u32_le(&reader)
+			record.name_hash, _   = bytes.read_u32_le(&reader)
+			record.span_start, _  = bytes.read_u32_le(&reader)
+			record.span_end, _    = bytes.read_u32_le(&reader)
+		}
+	}
+
+	lines, lines_ok := bytes.read_u32_le(&reader)
+	if !lines_ok || u64(lines) * 4 != u64(bytes.reader_remaining(&reader)) do return {}, .Invalid_Size
+	result.line_offsets, allocation = memory.make_slice_non_zeroed(u32, int(lines), allocator)
+	if allocation != .None do return {}, .Allocation_Failed
+
+	for &offset in result.line_offsets do offset, _ = bytes.read_u32_le(&reader)
+
+	if !file_ranges_valid(&result) do return {}, .Invalid_Range
+	complete = true
+	return result, .None
+}
+
+// Releases the two tables and clears the borrowed strings.
+destroy_file :: proc(value: ^source.File_Metadata, allocator: Allocator) {
+	for chunk in value.prepared_procedures do memory.free_slice(chunk, allocator)
+
+	memory.free_slice(value.prepared_procedures, allocator)
+	memory.free_slice(value.line_offsets, allocator)
+	value^ = {}
+}
