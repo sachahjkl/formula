@@ -478,7 +478,9 @@ return result
 ```
 
 The compiler validates both calls and both writes before restoring either arm. The running program still selects the result.
-If an arm contains an unsupported statement, the compiler resumes checking before the condition.
+If an arm contains an unsupported statement, the compiler checks the entire condition again.
+It can reuse the preceding statements if at least four consecutive statements at the start of the body qualify.
+This minimum applies only to partial bodies. Each condition counts as one statement, including both arms.
 The compiler can reuse simple comparisons, early returns and single assignments to primitive local variables.
 It checks loops, compound assignments and writes through pointers again.
 This reuse requires direct calls with positional arguments that name parameters or earlier local variables.

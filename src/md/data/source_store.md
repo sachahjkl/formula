@@ -670,8 +670,10 @@ For example, in `part := first(values); result := second(part); return result`, 
 current file before allocating either local. Verify the declaration identities, argument and result types,
 including the element of a generated slice or pointer. Never retain a numeric procedure type or symbol ID.
 If the second dependency fails, the ordinary walk owns the entire block. It must see no effects from the first call.
-If an unsupported statement follows the declarations, keep the prefix. Recreate its locals
+If an unsupported statement follows at least four supported top-level statements, keep the prefix. Recreate its locals
 inside the block scope and resume the ordinary walk there. Count these partial hits separately from complete bodies.
+Count an entire condition as one statement. Decide after the syntax scan and before allocating operations.
+Shorter prefixes use the ordinary checker. A complete block has no minimum length.
 On success, reconstruct local slots, syntax references and call edges in source order. The current callee body
 determines transitive context use. Defaults, conversions, overloads and indirect calls require a full walk.
 
@@ -901,6 +903,56 @@ The final incremental check lost 19 of 24 pairs against clean replay. The smalle
 The five alternating merge pairs show no latency or RSS gain. All ten packs and JSON reports match the reference.
 All 48 child comparisons matched scope targets, 90,200 resolved references and 11,614,608 ELF bytes.
 The 105 remaining hits cover 15 whole bodies and 90 prefixes. They include 40 conditions, 84 locals, 13 calls and one write.
+
+### Prefix length and validation cost
+
+Measure b7c9adb0 on the same 567-file graph. Use two temporary release builds of the comparison program.
+In semantic_call_block, identify a prefix by the file and block key. Stop before the successor of the last saved statement.
+Count top-level statements from the first statement to that stop. Do not count nested statements separately.
+In both builds, enter the same scope and leave the suffix to check_statement_list.
+
+In one build, time resolve_operations and apply_operations together. In the other, time check_stmt for each statement up to the stop.
+Measure lookup separately, from semantic_find through the file and parameter checks and identification of the suffix.
+For capture, add the initial scan and the second pass through resolve_operations. Exclude the ordinary check and final clone.
+Use os.monotonic_nanoseconds. Print the key and durations outside the timed regions.
+Alternate both builds for eight pairs on core 6. Take the upper median per key and then the median across keys of each length.
+These short intervals include clock overhead. The ordinary path also benefits from the lookup warming the same syntax.
+
+| Statements | Prefixes | Capture (ns) | Ordinary check (ns) | Validate and apply (ns) | Lookup (ns) |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 73 | 918 | 389 | 548 | 319 |
+| 2 | 13 | 1,007 | 565 | 675 | 343 |
+| 3 | 3 | 958 | 577 | 785 | 384 |
+| 11 | 1 | 3,470 | 2,111 | 1,225 | 547 |
+
+Reject the three short groups before allocating the operation array. The initial scan still distinguishes prefixes from complete bodies.
+The only longer prefix had 77 operations. Its hit saved time, but one hit did not recover its capture cost.
+No sample covers four through ten statements. Four is the first length outside the rejected groups, not a measured optimum.
+In the fixture, short_prefix has two declarations and one condition. Its nested local and return must not qualify it.
+In resume, three declarations and a condition qualify. The ordinary suffix reads third and redeclares item outside the arm.
+The old checker restored two prefixes, 14 locals and five conditions. The new checker restores one, 11 and four respectively.
+
+Remove the probes. Compare release builds with the same pins, affinity and cache settings as above.
+Alternate revisions and child order for 24 pairs. Use three clean-first instruction counts and five pairs of complete merges.
+
+| Median | b7c9adb0 | Minimum of four statements |
+|---|---:|---:|
+| Clean check | 163.16 ms | 163.03 ms |
+| Incremental check | 163.69 ms | 163.47 ms |
+| Paired check overhead | 0.553 ms | 0.340 ms |
+| Paired check and index overhead | 0.501 ms | 0.024 ms |
+| Extra child arena bytes | 52,752 | 33,360 |
+| Incremental child arena through indexing | 23,472,104 bytes | 23,452,712 bytes |
+| Comparison program user instructions | 31,781,735,485 | 31,781,339,151 |
+| Merge user instructions | 80,485,733,910 | 80,485,237,034 |
+| Merge peak RSS | 720,984 KiB | 719,900 KiB |
+| Complete merge | 6.37 s | 6.39 s |
+
+The incremental check lost 18 of 24 pairs against clean replay, down from 21. The extra arena space fell by 36.8%.
+The merge shows no speedup. The compiler retained 15 whole bodies and one prefix, with eight calls and 16 conditions.
+The ordinary checker now handles all local declarations and writes on this graph. The fixture still exercises both replay paths.
+All 48 comparisons matched scope targets, 90,200 resolved references and 11,614,608 ELF bytes.
+All ten merges matched the reference pack and JSON.
 
 ### Replay measurements on the compiler
 
