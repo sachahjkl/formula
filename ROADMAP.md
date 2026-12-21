@@ -26,7 +26,7 @@ Each step adds one capability to a compiler that works, and has the measures tha
 
 ## Later
 
-- **Check dependencies of early returns.** Measure conditions that compare parameters with module constants. Recheck the binding and value across edits before reusing either arm. See [branch replay measurements](src/md/data/source_store.md#branch-replay-with-warnings).
+- **Extend reuse beyond early returns.** Identify the statements after short guards that prevent whole-body reuse. Compare their cost with ordinary checking across [constant edits](src/md/data/source_store.md#module-constants-in-comparisons).
 
 - **0.28: publish the reference and test onboarding.** Check all examples and search results against the shipped compiler. Have a new user create, build, debug and distribute an application with pinned dependencies from a clean checkout.
 - **0.29: qualify the ecosystem.** Record the exact compiler, dependencies, platforms and results for Formula, Modus, Trame and all Froment applications. Include Wren memory checks, Plume editing, Classeur asynchronous file operations and Ivoire audio.

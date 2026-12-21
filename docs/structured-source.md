@@ -488,6 +488,9 @@ If an arm contains an unsupported statement, the compiler checks the entire cond
 It can reuse the preceding statements if at least four consecutive statements at the start of the body qualify.
 This minimum applies only to partial bodies. Each condition counts as one statement, including both arms.
 The compiler can reuse simple comparisons, early returns and single assignments to primitive local variables.
+For example, `if count < LIMIT do return count` can compare an integer parameter with an integer constant in the same module.
+The compiler looks up `LIMIT` from the caller file again. A different declaration invalidates the block even if the value is unchanged.
+A change to the constant's type or value also invalidates the block. The ordinary checker then checks both arms.
 It checks loops, compound assignments and writes through pointers again.
 This reuse requires direct calls with positional arguments that name parameters or earlier local variables.
 Closures, implicit conversions, omitted arguments and indirect calls still require a statement walk.

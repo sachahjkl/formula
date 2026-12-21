@@ -670,6 +670,13 @@ At the join, end the final path and call flow_branches_end. Without an else, inc
 Read the right operand before recording a write. A target alone does not read the preceding value.
 End the path after reading a return value. Each nested condition has its own frame, bounded by the trace depth limit.
 Never use an old flow journal. Check the suffix with the bindings and flow state built in the child.
+For a comparison such as `count < LIMIT`, classify the identifiers from the checked bindings, never from their spelling.
+Require an integer parameter and an evaluated integer constant of the current module. Either operand can name the constant.
+Resolve the name again from the caller file. Compare the public declaration identity, declared type, parameter type
+and integer value before restoring the checked operand type. Equal values cannot prove equal bindings. The same declaration
+can also change value through a configuration edit without any change to the caller file.
+On a hit, publish the current symbol to the reference index. Never evaluate an unresolved constant during validation.
+Aliases, weak imports and generated declarations require the ordinary checker.
 For a comparison such as `left.id < right.id`, require two named parameters of the same concrete struct type.
 Resolve both bases and the direct field again before writing any node. Only compare the same primitive integer field.
 Store the field type as the observation. The struct, local numbers and field number belong to the current program.
@@ -1065,6 +1072,49 @@ The fixture had 661 resolved references and 13,952 ELF bytes at each step. Neith
 In a separate capture probe, 919 warning-enabled compiler bodies starting with an if reached the syntax scan.
 Of these, 851 stopped at the first statement. The other 68 stopped after one to three statements.
 None reached the four-statement prefix threshold. A common rejected form tests a parameter against a module constant.
+
+### Module constants in comparisons
+
+The constant operation stores the integer and two primitive types in the space used by other operations for local slots and types.
+The declared type distinguishes a typed constant from an untyped one. The checked type records the conversion at this operand.
+Reject wide values that need a second word. Translate the declaration slot through the frozen node table and relocation table.
+Clear the borrowed graph pointer before publishing the query index. Only the public identity survives in the trace.
+
+The fixture's bounded procedure tests `seed == ZERO`, `seed < LIMIT` and `LIMIT == seed` in order.
+ZERO is an untyped constant in the caller file. LIMIT is a typed constant in the sibling file.
+If either LIMIT observation fails, even the earlier ZERO read must stay unpublished.
+The test checks both LIMIT references against the current declaration. BAD_LIMIT selects a string and must reproduce the clean error.
+
+Compare a28605ec and the new checker on the compiler sequence above. Also freeze six packs from the updated fixture.
+Use one thread, the same source directory, the default debug target and the following cumulative edits.
+Pass the six pack and pin pairs to the release comparator in order. Alternate revisions and child order for eight rounds on core 6.
+
+| Pack | Change | Restored constant reads | Restored conditions |
+|---|---|---:|---:|
+| 0 | resource.txt contains old, no definitions | Capture | Capture |
+| 1 | Replace old with new | 3 | 20 |
+| 2 | Define MAXIMUM=7 | 0 | 17 |
+| 3 | Set MAXIMUM=3 | 0 | 17 |
+| 4 | Add REBIND=true to select a different LIMIT with value 3 | 0 | 17 |
+| 5 | Add AMOUNT=7 without changing LIMIT | 3 | 20 |
+
+Build each pack independently with its pin and --cache never. Pack 2 changes the executable.
+Packs 1, 3 and 4 produce the same bytes. Only the reference index can distinguish the binding change in pack 4.
+Each run compares the diagnostic text, scope targets, resolved references and complete executable with clean replay.
+All 80 fixture comparisons matched 664 references and 14,000 ELF bytes. All 48 compiler comparisons matched the preceding corpus counts.
+
+| Median or count | Compiler before | Compiler after | Fixture before | Fixture after |
+|---|---:|---:|---:|---:|
+| Paired check overhead | 1.197 ms | 0.978 ms | 0.023 ms | 0.020 ms |
+| Paired check and index overhead | 1.058 ms | 1.156 ms | 0.031 ms | 0.003 ms |
+| Slower than clean | 20/24 | 22/24 | 22/40 | 20/40 |
+| Extra child bytes through indexing | 35,736 | 35,752 | 8,777 | 9,593 |
+| User instructions per sequence | 75,247,338,458 | 75,247,879,604 | 1,404,466,604 | 1,404,506,888 |
+| Peak RSS per sequence | 1,407,044 KiB | 1,407,244 KiB | 44,644 KiB | 44,952 KiB |
+
+The compiler still reused 34, 33 and 34 whole bodies and one prefix per child. None read a module constant.
+In a separate experiment, removing the four-statement minimum restored six, five and six constant reads.
+That experiment retained 73,480 bytes during each child check. Keep the minimum. Neither workload establishes a speedup.
 
 ### Replay measurements on the compiler
 
