@@ -35,12 +35,23 @@ formula source previous edited.fms --syntax-digest "$child" -o parent.fms
 cmp project.fms parent.fms
 ```
 
-The edit writes a new file containing both generations. Keep only the edited file if you no longer need a separate parent copy.
-The output includes earlier source and resource bytes, even after deletion. Treat the whole file as sensitive.
-If a copy stops after a complete generation, use its trusted digest to recover that prefix:
+With `-o`, the edit writes a new file containing both generations.
+On Linux and Windows, use `--in-place` without `-o` to append the same edit to the original database:
 
 ```sh
-formula source recover partial.fms --syntax-digest "$pin" -o recovered.fms
+child=$(formula source edit project.fms --in-place --syntax-digest "$pin" --base "$snapshot" --id "$id" --set 128)
+```
+
+Keep the previous digest until the command succeeds. Then save the new digest from standard output.
+If another writer holds the lock or the parent has changed, the command refuses the edit.
+Get the current trusted digest and run `source show` again before retrying.
+Do not replace, rename or modify the database with another tool during publication.
+
+The output includes earlier source and resource bytes, even after deletion. Treat the whole file as sensitive.
+If an append stops before you receive the new digest, recover the last trusted generation to a new file:
+
+```sh
+formula source recover project.fms --syntax-digest "$pin" -o recovered.fms
 ```
 
 The compiler limits the entire file to 256 MiB. This prototype supports linear history.
