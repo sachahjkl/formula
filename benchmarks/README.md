@@ -351,6 +351,42 @@ Total time changed direction between series. In the first series, checking and g
 Two additional pairs on CPU 6 with `perf stat -e cycles:u,instructions:u` gave 9.807 versus 9.467 billion user instructions per FMDB build.
 The hash loop alone saved about 17 million instructions. Its isolated wall time was inconclusive.
 
+### Node decoding and graph validation
+
+Compare with `4bfec0dd`. On CPU 6, use separate instrumented compilers for five direct builds of the fixed compiler.
+Measure elapsed time around each operation with `os.monotonic_nanoseconds`. Report medians in milliseconds.
+The timers add overhead. The rows exclude file I/O, declaration assembly and some allocations.
+
+| Phase | Before | After |
+| --- | ---: | ---: |
+| Catalog and file pin | 24.63 | 23.61 |
+| Compressed block checksums | 19.60 | 18.54 |
+| Canonical object digests | 37.59 | 35.25 |
+| LZ4 expansion | 11.81 | 11.16 |
+| Token decoding | 10.01 | 9.04 |
+| Node decoding | 43.94 | 34.08 |
+| Node and link validation | 30.45 | 24.89 |
+| Conversion to compiler arrays | 20.53 | 19.30 |
+
+Only node decoding and validation changed. Use the other rows to gauge timing variation.
+The decoder fills each node directly and prepares its edge mask during validation.
+A four-lane BLAKE3 experiment took over 600 ms to load the compiler. The generated code shifted each lane separately.
+Discard that experiment and retain all three levels of verification.
+
+Repeat all six orders without instrumentation under the same conditions as above. All 72 images matched their references.
+Times are medians in milliseconds.
+
+| Corpus | Threads | Load: text / old / new | Total: text / old / new |
+| --- | ---: | ---: | ---: |
+| Compiler | 1 | 81 / 215.5 / 210 | 753.5 / 914 / 929 |
+| Compiler | 16 | 18 / 36 / 35.5 | 232 / 252.5 / 252 |
+| Tables | 1 | 131 / 228.5 / 225.5 | 210 / 304 / 303.5 |
+| Tables | 16 | 92 / 59 / 58 | 166 / 131 / 132 |
+
+In a separate six-order run with `perf stat -e cycles:u,instructions:u`, all 18 compiler images matched.
+Median single-thread FMDB user cycles fell from 4.233 to 4.179 billion. Instructions fell from 9.040 to 8.977 billion.
+The single-thread compiler build took longer overall in the uninstrumented run.
+
 ### Moving a procedure between compiler modules
 
 Freeze `src/driver` on Linux amd64 with `--release --portable --database`. Use a separate copy for each trial.

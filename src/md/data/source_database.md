@@ -446,6 +446,9 @@ Check reconstructed values before applying the existing reference and graph chec
 
 A present field must differ from its default. Check that when reading the field. Omitted fields already have their defaults.
 The decoder checks token bounds and categories while consuming the stream. Track identity density in that pass. Encoding still validates the caller’s arrays.
+Decode fields directly into the node. Omitted fields keep their defaults without building a second array of widened values.
+Prepare the outgoing edge mask while checking each node. A leaf requires no traversal.
+Check every incoming attribute link against the target category even if the traversal already finished that target.
 For an authenticated and validated record with implicit identities, every link is already a checked array slot.
 Copy those slots directly into the compiler. Explicit identities still require a mapping. A caller supplying raw syntax must also pass the range checks.
 
