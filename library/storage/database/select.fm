@@ -1,0 +1,128 @@
+#module database
+
+#import "std:bytes"
+#import "std:hash/blake3"
+#import "std:memory"
+#import "std:os"
+
+@(private)
+Record_Span :: struct {
+	offset, length: int,
+}
+
+// The caller keeps the file open. The authenticated snapshot remains valid across appends.
+Selective :: struct {
+	count: int,
+	root:  blake3.Digest,
+	file:  os.File,
+	spans: []Record_Span,
+}
+
+@(private)
+index_stream :: proc() -> blake3.Hasher {
+	stream := blake3.init()
+	blake3.update(&stream, transmute([]u8) "FMDB v2 index")
+	return stream
+}
+
+// Supply the complete verified file or just the prepared suffix and its verified parent.
+index_digest :: proc(data: []u8, parent: ^Indexed = nil) -> (digest: blake3.Digest, ok: bool) {
+	if len(data) < HEADER || len(data) > LIMIT do return
+	stream := index_stream()
+	// The last catalog word identifies the root even when later generations reuse it.
+	number := int(bytes.unchecked_get_u32_le(data[len(data) - 4:]))
+	root: []u8
+	current: Generation
+	if parent != nil {
+		if parent.length <= 0 || parent.length > LIMIT - len(data) || len(parent.catalog) != 4 * len(parent.entries) do return
+		current.records = parent.records
+		stream = parent.directory
+		if number < parent.records {
+			for position in 0..<len(parent.entries) {
+				if int(bytes.unchecked_get_u32_le(parent.catalog[4 * position:])) != number do continue
+				root = parent.entries[position].key[:]
+				break
+			}
+		}
+	}
+
+	for current.end < len(data) {
+		next, valid := generation(data, current.end, current.records)
+		if !valid do return
+		directory := next.catalog - 4 * (next.records - current.records)
+		blake3.update(&stream, data[next.start:next.start + HEADER])
+		blake3.update(&stream, data[directory:next.end])
+		if number >= current.records && number < next.records {
+			position := directory + 4 * (number - current.records)
+			offset   := next.start + int(bytes.unchecked_get_u32_le(data[position:]))
+			root      = data[offset:offset + blake3.DIGEST_SIZE]
+		}
+		current = next
+	}
+
+	if len(root) == 0 do return
+	blake3.update(&stream, root)
+	return blake3.final(&stream), true
+}
+
+// Release the slot table. The caller owns the file and all previously read entries.
+destroy_selective :: proc(index: ^Selective, allocator: Allocator) {
+	memory.free_slice(index.spans, allocator)
+	index^ = {}
+}
+
+// Authenticate the index and the last catalog key without reading payloads.
+open_selective :: proc(file: os.File, length: int, pin: string, allocator: Allocator) -> (index: Selective, ok: bool) {
+	if len(pin) != 2 * blake3.DIGEST_SIZE do return
+	history := read_history(file, length, allocator) or_return
+	defer destroy_history(&history, allocator)
+	count        := len(history.catalog) / 4
+	spans, error := memory.make_slice_non_zeroed(Record_Span, count, allocator)
+	if error != .None do return
+	defer if !ok do memory.free_slice(spans, allocator)
+	stream  := index_stream()
+	catalog := length - len(history.catalog)
+	number  := 0
+
+	for item in history.items.data[:history.items.count] {
+		blake3.update(&stream, item.header[:])
+		blake3.update(&stream, item.tail)
+		start := HEADER
+
+		for local in 0..<item.added {
+			end      := record_end(item, local)
+			position := int(history.positions[number])
+			if position >= catalog {
+				spans[(position - catalog) / 4] = {item.start + start, end - start - RECORD}
+			}
+			start   = end
+			number += 1
+		}
+	}
+
+	root: blake3.Digest
+	if !read_range(file, spans[count - 1].offset, root[:]) do return
+	blake3.update(&stream, root[:])
+	actual := blake3.digest_hex(blake3.final(&stream))
+	if string(actual[:]) != pin do return
+	return {count, root, file, spans}, true
+}
+
+// Verify the returned key and typed payload before use. Release entry.data with memory.free_slice.
+read_selected :: proc(index: ^Selective, slot: int, allocator: Allocator) -> (entry: Entry, ok: bool) {
+	if index == nil || slot < 0 || slot >= len(index.spans) || allocator.procedure == nil do return
+	span := index.spans[slot]
+	header: [RECORD]u8
+	if !read_range(index.file, span.offset, header[:]) do return
+	if int(bytes.unchecked_get_u32_le(header[blake3.DIGEST_SIZE:])) != span.length do return
+	key: blake3.Digest
+	_ = copy(key[:], header[:blake3.DIGEST_SIZE])
+	if slot == index.count - 1 && key != index.root do return
+	data, error := memory.make_slice_non_zeroed(u8, span.length, allocator)
+	if error != .None do return
+	if !read_range(index.file, span.offset + RECORD, data) {
+		memory.free_slice(data, allocator)
+		return
+	}
+	return {key, data}, true
+}

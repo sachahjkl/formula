@@ -33,6 +33,54 @@ For an in-place command, take the nonblocking writer lock before reading and kee
 This trades a longer lock for one pass over the file. Other participating writers fail immediately.
 Do not treat the lock as protection against external tools that ignore it.
 
+## Cold file inspection
+
+The whole-file digest cannot authenticate a partial read. Keep it mandatory for compilation, export, edits and recovery.
+Issue a separate index digest during trusted full inspection. Never accept that digest in place of a whole-file pin.
+Use it for `source inspect --index-digest HEX --file-number N`, with one-based physical file numbers.
+Authenticate the generation headers, relative offset tables, catalogs and last record key in order with domain separation.
+Keep the hash state before the last key when reading for an edit. Extend it with staged generation metadata
+and the new last key to issue the next index digest without reopening the file. The last key can be reused.
+Check actual file length and all spans. Verify the root payload against that key before following any references.
+The program root authenticates a group of at most 64 file references. Each database reference stores the 32-byte
+file key and its zero-based u32 catalog slot. The file object authenticates the preceding syntax object.
+Read just the root, one group, one file and one syntax object. Verify every typed object before reporting counts.
+Check the physical origin. Keep the existing key-only group format for portable packs.
+Full database decoding must also check every recorded slot against the actual file boundary.
+An unrelated damaged payload is outside the selective guarantee. A changed index, wrong key or corrupt selected object fails.
+Regenerate older source databases with their previous compiler. The generic FMDB v2 envelope stays unchanged.
+
+The index stream starts with the ASCII bytes `FMDB v2 index` without a terminator. For each generation,
+hash the 20-byte header, then the offset table and catalog. Finally hash the 32-byte key in the last live catalog slot.
+All offsets are bounds-checked before use. The typed FMSO decoder recomputes the digest at each edge.
+The generic reader only checks record framing and the root key. It cannot authenticate opaque payloads by itself.
+The index cost grows with generation metadata. An edit that moves a file slot can also change later file groups.
+
+### Cold inspection measurements
+
+Freeze the release driver from 372c9413 again with the new file references. The 578 slots add 2,312 bytes.
+The file digest is `2e665aed1ade5d605d33b65fcb64af7dd7f7d7dc7d4cb2a445414c647d11eb2a`.
+The index digest is `f1b02d0b078fea1fcb0a83f7da3b8007e6af35d33560932116de9709cae4f428`.
+Use `source inspect --format json` on Linux amd64 core 6. Compare the full report with file 349, `src/structured/document.fm`.
+Start a new process for each of 20 runs per case with hyperfine 2.0.0, without a shell.
+For cold runs, evict only the database with `vmtouch -e` before each run. For warm runs, use two warmups.
+Trace reads separately with strace. The counts measure bytes returned by the kernel, excluding device read-ahead.
+
+| Report | Database bytes read | Cold median | Warm median |
+|---|---:|---:|---:|
+| All 578 files | 89,439,271 | 282.875 ms | 279.933 ms |
+| File 349 | 161,238 | 1.695 ms | 0.640 ms |
+
+Keep the first cold sample of 9.9 ms. A separate eviction check found zero resident database pages before inspection
+and 87 of 21,836 pages afterward. The 11 reads include 151,804 bytes of generation metadata and a 32-byte root key.
+After changing MAX_UNITS to 128, the second generation increases the targeted read to 237,174 bytes.
+These commands have different scopes. This measurement gives no edit or compilation speedup.
+
+Opening each file individually gave exactly the full totals: 1,350,477 nodes, 1,985,998 tokens, 18,359 declarations,
+94,850 binary expressions and 28,816 returns. The parent and edited executables matched their text builds.
+The duplicate declaration test gave the same E6063 diagnostic and location as the previous compiler.
+Separately, two successive builds from the new compiler's 583-file database matched its text executable byte for byte.
+
 ## Ordered edit steps
 
 Use repeated `--step ID=value` for scalar edits that must each pass validation and retain their own generation.

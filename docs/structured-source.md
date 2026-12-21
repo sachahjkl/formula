@@ -12,7 +12,8 @@ Both readers pass syntax directly to the checker without parsing a text export.
 
 Before upgrading, export any changes from older compiler graphs with the compiler that wrote them.
 The compact syntax reader rejects fixed-width syntax objects from earlier builds.
-FMDB version 2 adds an index to each generation. It cannot open version 1 databases.
+The reader requires FMDB version 2 with catalog positions in its file groups.
+This excludes version 1 and earlier version 2 source databases with key-only file groups.
 Use the previous compiler to export each revision you need. Freeze the exported sources with the new compiler.
 This creates separate databases and new digests. Keep the originals to preserve their history and identities.
 
@@ -28,6 +29,30 @@ formula build project.fms --syntax-digest "$pin" --release -o program
 
 `inspect` counts records, files, tokens, nodes, declarations, binary expressions and returns without checking the program.
 Add `--format json` for machine-readable counts. The byte count includes history. Object counts describe the current generation.
+
+### Inspect one file without loading the project
+
+When creating a database, add `--format json` to get both digests before the first read:
+
+```sh
+formula source freeze src/driver --portable --database --release --format json -o indexed.fms
+```
+
+Keep both values outside the database. Use `blake3` with `--syntax-digest` for the whole database.
+Use `index_digest` with `--index-digest` for one file. Set `index` to this second value and run:
+
+```sh
+formula source inspect indexed.fms --index-digest "$index" --file-number 1 --format json
+```
+
+File numbers start at 1 and include implicit files. The number refers to the current physical file.
+An ID can retain its original file number after a move. Check the returned path.
+The result includes the file number, path and syntax counts. The command authenticates the index and four objects:
+the program root, the file group, the file metadata and its syntax. It cannot detect damage to unrelated payloads.
+To check all bytes, use `source inspect` with the trusted whole-file digest. This also reports the current index digest.
+After a successful edit, use the new digests from `--format json`. An earlier index digest cannot authenticate the appended generation.
+
+### Edit a database
 
 Use the snapshot and occurrence ID from `show` for an [edit](#edit-a-compiler-graph).
 For example, set `snapshot` and `id` to the snapshot and an integer occurrence. Then run:
