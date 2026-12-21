@@ -231,7 +231,28 @@ Run `./build/formula --threads 1 test tests/stress/structured_resource.fm --cach
 It writes a marker beyond 1 GiB and removes the original resource before export.
 The previous writer failed during capture. A separate 1,025 MiB zero-filled resource produced a
 1,074,810,229-byte database with a peak RSS of 3,159,960 KiB. The exported bytes matched the original.
-Building an executable with that resource still hit the code generator's memory limit (`E7006`) from both inputs.
+At `b8a8f01b`, building an executable still hit the code generator's memory limit (`E7006`) from both inputs.
+
+### Executables with a 1,025 MiB resource
+
+The same stress test now builds and runs both executables. It removes the original source and resource
+before the database build. A procedure marked `@(force_no_inline)` reads the last two bytes at runtime.
+Constant indices alone let the optimizer replace the entire check with a constant and omit the resource.
+
+Use the release compiler on Linux amd64 with `--threads 1` and `--cache never`. Freeze a database for
+each mode. Time only the build with GNU time (`-f "%e %M"`). Run three pairs per mode and reverse the
+input order in the middle pair. The table gives the median of each measurement.
+
+| Mode | Input | Elapsed (s) | Peak RSS (KiB) |
+| --- | --- | ---: | ---: |
+| Debug | Text | 2.44 | 3,161,972 |
+| Debug | FMDB | 5.66 | 4,211,188 |
+| Release | Text | 2.46 | 3,162,236 |
+| Release | FMDB | 5.68 | 4,211,452 |
+
+Each executable had 1,074,803,696 bytes. Within each mode, both inputs and both thread counts
+(`--threads 1` and `--threads 16`) produced identical bytes. The FMDB build keeps the database
+alive while the checker makes a writable copy of each loaded resource.
 
 ## Unicode throughput
 
