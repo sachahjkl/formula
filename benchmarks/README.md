@@ -261,7 +261,8 @@ Repeat with `--mode release`. The test generates 515 modules, 32,834 files and 3
 the compiler adds runtime modules. At `73584cc0`, the text build stopped with `E3208`.
 
 The test builds the text with 16 threads and freezes a portable database with one thread.
-It deletes the sources, builds the database with one thread, compares both images and runs the database image.
+It deletes the sources and compares both the serial and parallel database builds with the text image.
+It runs the parallel image. The original measurements below cover only the serial database build.
 GNU time measured the entire test on Linux amd64 with the release compiler, including setup and cleanup.
 Three alternating runs per mode gave these medians:
 
@@ -269,6 +270,28 @@ Three alternating runs per mode gave these medians:
 | --- | ---: | ---: |
 | Debug | 2.41 | 258,416 |
 | Release | 2.42 | 258,412 |
+
+### Parallel FMDB loading
+
+Use the release compiler on Linux amd64. Build debug images with `--cache never`.
+Keep the same portable database and the same text tree throughout the comparison.
+For the compiler, use the 612 files from `f43fb9b4` and run the text build from the export root.
+For the table test, keep the generated tree before deletion. It has 32,834 files plus five runtime files.
+Exclude setup, freeze, export and cleanup. Alternate the two FMDB builds in each of five trials.
+Read load time from the compiler and elapsed time from GNU time. The baseline is `42b78445`.
+
+| Input | Threads | Text load (ms) | FMDB load before / after (ms) | Text total (s) | FMDB total before / after (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Compiler | 1 | 85 | 339 / 339 | 0.80 | 1.05 / 1.05 |
+| Compiler | 16 | 18 | 340 / 103 | 0.23 | 0.54 / 0.31 |
+| Tables | 1 | 133 | 321 / 317 | 0.21 | 0.39 / 0.39 |
+| Tables | 16 | 93 | 322 / 170 | 0.16 | 0.39 / 0.24 |
+
+These are medians. All 60 images matched their respective text reference byte for byte.
+At 16 threads, median peak RSS rose from 345,004 to 345,848 KiB for the compiler.
+For the table test it rose from 116,064 to 117,856 KiB.
+In a separate instrumented run, file decoding took 279 / 42 ms for the compiler and 176 / 25 ms for the tables (1 / 16 threads).
+Opening the catalog and verifying history still took 103 ms for the tables at 16 threads.
 
 ### Moving a procedure between compiler modules
 

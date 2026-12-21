@@ -157,6 +157,12 @@ A draft can have unresolved names. Expose incomplete coverage to queries. Never 
 ## What survives when physical files disappear
 
 Preserve the [language rules](language.md) and [module model](modules.md) in both inputs.
+
+For direct FMDB builds, authenticate the catalog and program tables before scheduling file decoders.
+Each file reference ends a disjoint range. Reject gaps at the end, reversed boundaries and mismatched keys.
+A decoder must consume its entire range. It owns its scratch storage and writes only its original file slot.
+Use the compiler worker arenas so the files survive the join. Retry unfinished ranges in the main arena.
+Validate the combined graph after the join. A pack without ordinals still needs a reverse walk.
 A user can hide source units in a continuous view. The build still needs their meaning.
 
 | Existing observation | Representation in the structured input |
