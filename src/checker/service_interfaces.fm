@@ -1,0 +1,220 @@
+#module checker
+
+#import "std:lang/parser"
+#import "std:memory"
+#import "std:slice"
+#import "std:sort"
+#import "std:strings"
+
+is_service_interface :: proc(p: ^Program, symbol: u32) -> bool {
+	return symbol != 0 && symbol < p.symbol_count && p.symbols[symbol].kind == .Service_Interface && !p.symbols[symbol].removed
+}
+
+// Service identity is the declaration symbol. Only the operation signatures have type IDs.
+service_interface_operation :: proc(p: ^Program, symbol: u32, name: string) -> Type_Id {
+	if !is_service_interface(p, symbol) do return TYPE_INVALID
+	entry  := &p.symbols[symbol]
+	file   := entry.file_index
+	source := p.files[file]
+	nodes  := source.ast.nodes
+
+	for operation := nodes[entry.decl_node].a; operation != parser.NO_NODE; operation = nodes[operation].next {
+		if node_tok_text(p, file, nodes[operation].token) == name do return source.node_types[operation]
+	}
+
+	return TYPE_INVALID
+}
+
+@(private = "file")
+Service_Operation_Name :: struct {
+	name:  string,
+	token: u32,
+}
+
+@(private)
+resolve_service_interface :: proc(p: ^Program, symbol: u32) {
+	entry  := &p.symbols[symbol]
+	file   := entry.file_index
+	source := p.files[file]
+	nodes  := source.ast.nodes
+	first  := nodes[entry.decl_node].a
+	count  := 0
+
+	for operation := first; operation != parser.NO_NODE; operation = nodes[operation].next {
+		count += 1
+		field := nodes[operation]
+		if field.kind != .Field || field.a == parser.NO_NODE || nodes[field.a].kind != .Type_Proc {
+			program_error(p, file, field.token, "a service operation needs a procedure signature", "E6431")
+			continue
+		}
+		source.node_types[operation] = resolve_member_type(p, file, field.a)
+	}
+
+	if count < 2 do return
+	allocator      := context.temp_allocator
+	names, failure := memory.make_slice_non_zeroed(Service_Operation_Name, count, allocator)
+	if failure != .None {
+		storage_error(p, file, nodes[entry.decl_node].token, "the checker cannot allocate the service operation names", "E5004")
+		return
+	}
+	defer memory.free_slice(names, allocator)
+	index := 0
+
+	for operation := first; operation != parser.NO_NODE; operation = nodes[operation].next {
+		token       := nodes[operation].token
+		names[index] = {node_tok_text(p, file, token), token}
+		index       += 1
+	}
+
+	sort.sort_slice(names, proc(left, right: Service_Operation_Name) -> bool {
+			order := strings.compare(left.name, right.name)
+			return order < 0 || (order == 0 && left.token < right.token)
+		})
+
+	for adjacent in 1..<count {
+		if names[adjacent].name == names[adjacent - 1].name {
+			program_error_named(p, file, names[adjacent].token, "duplicate service operation ", names[adjacent].name, "", "E6432")
+		}
+	}
+}
+
+service_requirements_node :: proc(p: ^Program, symbol: u32) -> u32 {
+	if symbol == 0 || symbol >= p.symbol_count do return parser.NO_NODE
+	entry := &p.symbols[symbol]
+	if entry.kind != .Proc || entry.decl_node == parser.NO_NODE || u32(entry.file_index) >= p.file_count do return parser.NO_NODE
+	nodes := p.files[entry.file_index].ast.nodes
+	decl  := nodes[entry.decl_node]
+	if decl.kind != .Decl_Proc do return parser.NO_NODE
+	return parser.attribute_service_requirements(nodes, decl.attribute_metadata)
+}
+
+// Resolve a service name with the same import and lexical scopes as other declarations.
+service_name_symbol :: proc(p: ^Program, file: File_Id, node: u32) -> u32 {
+	name_node := p.files[file].ast.nodes[node]
+	if name_node.kind != .Type_Named || name_node.b != parser.NO_NODE {
+		program_error(p, file, name_node.token, "expected a service interface name", "E6433")
+		return 0
+	}
+	name := node_tok_text(p, file, name_node.token)
+	declaration: u32
+	if name_node.a == 0 {
+		declaration = lexical_declaration(p, file, name_node.token, name)
+	} else {
+		token         := name_node.a - 1
+		alias         := node_tok_text(p, file, token)
+		module, found := lookup_import(p, file, alias)
+		if !found {
+			program_error_named(p, file, token, "", alias, " is not an imported module", "E6010")
+			return 0
+		}
+		declaration = namespace_declaration(p, file, module, TYPE_INVALID, name)
+	}
+	if declaration != 0 && !namespace_visible(p, file, declaration) {
+		program_error_named(p, file, name_node.token, "", name, " is private to its source module", "E4090")
+		return 0
+	}
+	symbol := resolve_symbol_alias(p, declaration)
+	if !is_service_interface(p, symbol) {
+		program_error_named(p, file, name_node.token, "", name, " does not name a service interface", "E6433")
+		return 0
+	}
+	if !namespace_visible(p, file, symbol) {
+		program_error_named(p, file, name_node.token, "", name, " is private to its source module", "E4090")
+		return 0
+	}
+	syntax_record_use(p, file, node, declaration)
+	return symbol
+}
+
+@(private = "file")
+Service_Requirement_Name :: struct {
+	symbol: u32,
+	token:  u32,
+}
+
+@(private)
+validate_service_requirements :: proc(p: ^Program, symbol: u32) {
+	clause := service_requirements_node(p, symbol)
+	if clause == parser.NO_NODE do return
+	entry  := &p.symbols[symbol]
+	file   := entry.file_index
+	source := p.files[file]
+	nodes  := source.ast.nodes
+	first  := nodes[clause].a
+	if entry.is_polymorphic || entry.is_expand || entry.is_foreign || entry.is_asm || nodes[entry.decl_node].c == parser.NO_NODE {
+		program_error(p, file, nodes[clause].token, "`#requires` needs a non-polymorphic procedure with a Formula body", "E6434")
+		return
+	}
+	count := 0
+	valid := true
+
+	for requirement := first; requirement != parser.NO_NODE; requirement = nodes[requirement].next {
+		service := service_name_symbol(p, file, requirement)
+		source.node_symbols[requirement] = service
+		valid  = valid && service != 0
+		count += 1
+	}
+
+	if count < 2 {
+		if valid do source.node_symbols[clause] = symbol
+		return
+	}
+	allocator      := context.temp_allocator
+	names, failure := memory.make_slice_non_zeroed(Service_Requirement_Name, count, allocator)
+	if failure != .None {
+		storage_error(p, file, nodes[clause].token, "the checker cannot allocate the service requirements", "E5004")
+		return
+	}
+	defer memory.free_slice(names, allocator)
+	index := 0
+
+	for requirement := first; requirement != parser.NO_NODE; requirement = nodes[requirement].next {
+		names[index] = {source.node_symbols[requirement], nodes[requirement].token}
+		index       += 1
+	}
+
+	sort.sort_slice(names, proc(left, right: Service_Requirement_Name) -> bool {
+			return left.symbol < right.symbol || (left.symbol == right.symbol && left.token < right.token)
+		})
+
+	for adjacent in 1..<count {
+		item := names[adjacent]
+		if item.symbol != 0 && item.symbol == names[adjacent - 1].symbol {
+			program_error_named(p, file, item.token, "duplicate service requirement ", node_tok_text(p, file, item.token), "", "E6435")
+			valid = false
+		}
+	}
+
+	if valid do source.node_symbols[clause] = symbol
+}
+
+// After declaration resolution, return the declared bound in symbol order.
+// An explicit empty bound has annotated set. An invalid bound has ok clear.
+service_requirements :: proc(p: ^Program, symbol: u32, allocator: Allocator) -> (symbols: []u32, annotated: bool, ok: bool) {
+	if symbol == 0 || symbol >= p.symbol_count do return nil, false, false
+	target := resolve_symbol_alias(p, symbol)
+	clause := service_requirements_node(p, target)
+	if clause == parser.NO_NODE do return nil, false, true
+	source := p.files[p.symbols[target].file_index]
+	if source.node_symbols[clause] != target do return nil, true, false
+	nodes := source.ast.nodes
+	first := nodes[clause].a
+	count := 0
+
+	for requirement := first; requirement != parser.NO_NODE; requirement = nodes[requirement].next {
+		count += 1
+	}
+
+	if count == 0 do return nil, true, true
+	result, failure := memory.make_slice_non_zeroed(u32, count, allocator)
+	if failure != .None do return nil, true, false
+	index := 0
+
+	for requirement := first; requirement != parser.NO_NODE; requirement = nodes[requirement].next {
+		result[index] = source.node_symbols[requirement]
+		index        += 1
+	}
+
+	slice.sort(result)
+	return result, true, true
+}
