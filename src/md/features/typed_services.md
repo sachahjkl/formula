@@ -107,6 +107,9 @@ Name the selected provider, operation, forbidden effect and source locations. Te
 
 Specialize on procedure identity, generic arguments, relevant options and the ordered provider types actually needed.
 Pass state separately. Two fixed dates must share code. A changed network provider must leave rendering and saving intact.
+If a selected operation needs another receiver, propagate the new need over the concrete call edges.
+Split a provisional variant only when incoming environments differ on a needed type. Repeat until the required slots agree.
+For example, a calendar that reads a clock needs both slots. A calendar that stores its date needs no clock slot.
 With three choices per service, render needs at most three clock variants, save nine clock/disk pairs and sync three network variants.
 An independent function has one body even with five services and 243 combinations at the root.
 Lower static operations to ordinary direct calls before optimization. Keep service policy out of backends.
