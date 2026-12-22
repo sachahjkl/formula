@@ -6,6 +6,7 @@
 #import "base:target"
 #import "std:memory"
 #import "std:os"
+host_path :: #import "std:path"
 #import "std:slice"
 #import "std:strings"
 #import "std:sync"
@@ -186,9 +187,32 @@ module_folder_error :: proc(program: ^Program, module: Module_Id) {
 }
 
 @(private = "file")
-module_find :: proc(program: ^Program, path: string, is_intrinsics: bool = false) -> Module_Id {
+module_source_path :: proc(arena: ^memory.Arena, folder, name: string) -> string {
+	joined := path_join(arena, folder, name)
+	// Normalizing a failed join as an empty path would select the working directory.
+	if joined == "" && folder != "" && folder != "." do return ""
+	return path_normalize(arena, joined)
+}
+
+@(private = "file")
+module_load_identity :: proc(program: ^Program, path, disk_base: string, file := NO_FILE, token := u32(0)) -> (identity: string, ok: bool) {
+	if disk_base == "" || path == "" do return "", true
+	if path_is_absolute(path) do return path, true
+	if path == "." do return disk_base, true
+	// Both paths are normalized. Only leading parents can change components at the join.
+	identity = path_join(program.arena, disk_base, path) if path != ".." && !strings.has_prefix(path, "../") else module_source_path(program.arena, disk_base, path)
+	if identity == "" {
+		storage_error(program, file, token, "cannot allocate the source comparison path", "E3208")
+		return "", false
+	}
+	return identity, true
+}
+
+@(private = "file")
+module_find :: proc(program: ^Program, path, load_identity: string, is_intrinsics := false) -> Module_Id {
 	for i in 0..<int(program.module_count) {
-		if program.modules[i].path == path && program.modules[i].is_intrinsics == is_intrinsics {
+		module := &program.modules[i]
+		if module.is_intrinsics == is_intrinsics && (module.path == path || (load_identity != "" && module.load_identity == load_identity)) {
 			return Module_Id(i)
 		}
 	}
@@ -197,7 +221,7 @@ module_find :: proc(program: ^Program, path: string, is_intrinsics: bool = false
 }
 
 @(private)
-module_add :: proc(program: ^Program, path: string, output_path: string, collection: string, is_intrinsics: bool, is_library: bool) -> Module_Id {
+module_add :: proc(program: ^Program, path: string, output_path: string, collection: string, is_intrinsics: bool, is_library: bool, load_identity := "") -> Module_Id {
 	if int(program.module_count) == len(program.modules) {
 		larger, allocated := grow_source_table(program.arena, program.modules)
 		if !allocated {
@@ -210,6 +234,7 @@ module_add :: proc(program: ^Program, path: string, output_path: string, collect
 	program.module_count += 1
 	program.modules[id] = Module_Info {
 		.path,
+		.load_identity,
 		.output_path,
 		.collection,
 		.is_intrinsics,
@@ -221,10 +246,10 @@ module_add :: proc(program: ^Program, path: string, output_path: string, collect
 	return Module_Id(id)
 }
 
-module_find_or_add :: proc(program: ^Program, path: string, output_path: string, collection: string, is_intrinsics: bool, is_library: bool) -> Module_Id {
-	found := module_find(program, path, is_intrinsics)
+module_find_or_add :: proc(program: ^Program, path: string, output_path: string, collection: string, is_intrinsics: bool, is_library: bool, load_identity := "") -> Module_Id {
+	found := module_find(program, path, load_identity, is_intrinsics)
 	if found != NO_MODULE do return found
-	return module_add(program, path, output_path, collection, is_intrinsics, is_library)
+	return module_add(program, path, output_path, collection, is_intrinsics, is_library, load_identity)
 }
 
 // The output path of the folder that a relative import `import_path` of module `module_index` reaches: the output path
@@ -255,10 +280,16 @@ collection_output_path :: proc(program: ^Program, collection: string, rest: stri
 }
 
 @(private = "file")
-collection_module_find_or_add :: proc(program: ^Program, path: string, scope: string, rest: string, owner: string) -> Module_Id {
-	found := module_find(program, path)
-	if found != NO_MODULE do return found
-	return module_add(program, path, collection_output_path(program, scope, rest), owner, false, owner == "std")
+collection_module_resolve :: proc(program: ^Program, file: File_Id, token: u32, folder, scope, rest, owner, disk_base: string) -> (target: Module_Id, ok: bool) {
+	path := module_source_path(program.arena, folder, rest)
+	if path == "" {
+		storage_error(program, file, token, "cannot allocate the import path", "E3208")
+		return NO_MODULE, false
+	}
+	identity := module_load_identity(program, path, disk_base, file, token) or_return
+	found    := module_find(program, path, identity)
+	if found != NO_MODULE do return found, true
+	return module_add(program, path, collection_output_path(program, scope, rest), owner, false, owner == "std", identity), true
 }
 
 // The output path of the file at `path` in module `module_index`: the output path of the module followed by the rest of
@@ -823,8 +854,9 @@ file_ast_cache_remember :: proc(cache: ^File_Ast_Cache, path: string, ast: parse
 	return
 }
 
-load_single_file :: proc(program: ^Program, path: string, module_index: Module_Id, check_build_tags: bool) -> bool {
-	override_text, is_override := source_override(program, path)
+load_single_file :: proc(program: ^Program, task: ^Load_File_Task) -> bool {
+	path, module_index, check_build_tags := task.path, task.module_index, task.check_build_tags
+	override_text, is_override := load_task_override(program, task)
 	src: string
 	ast: parser.Ast
 	parse_ok  := false
@@ -1046,8 +1078,9 @@ Load_File_Status :: enum u8 {
 }
 
 Load_File_Task :: struct {
-	module_index: Module_Id,
-	path:         string,
+	module_index:     Module_Id,
+	lexical_override: u32,
+	path: string,
 	check_build_tags: bool,
 	status: Load_File_Status,
 	deferred_source: string,
@@ -1063,6 +1096,55 @@ Load_File_Task :: struct {
 	parse\ _ns: i64,
 }
 
+@(private = "file")
+load_task_override :: proc(program: ^Program, task: ^Load_File_Task) -> (source: string, found: bool) {
+	source, found = source_override(program, task.path)
+	if found || task.lexical_override == 0 do return
+	return program.overrides[task.lexical_override - 1].source, true
+}
+
+@(private = "file")
+load_override_identities :: proc(program: ^Program, disk_base: string) -> (identities: []string, ok: bool) {
+	if disk_base == "" || len(program.overrides) == 0 do return nil, true
+	identities, ok = memory.arena_allocate_slice(program.arena, string, len(program.overrides))
+	if !ok {
+		storage_error(program, NO_FILE, 0, "cannot allocate source replacement paths", "E3208")
+		return
+	}
+
+	for override, index in program.overrides {
+		if override.path == "" || strings.index_byte(override.path, 0) >= 0 do continue
+		if host_path.SEPARATOR != '\\' && strings.index_byte(override.path, '\\') >= 0 do continue
+		path := path_normalize(program.arena, override.path)
+		if path == "" {
+			storage_error(program, NO_FILE, 0, "cannot allocate a source replacement path", "E3208")
+			return nil, false
+		}
+		// Synthetic paths do not identify disk files.
+		if !strings.has_suffix(path, ".fm") || strings.has_prefix(path, "base:") do continue
+		identity         := module_load_identity(program, path, disk_base) or_return
+		identities[index] = identity
+	}
+
+	return
+}
+
+@(private = "file")
+load_lexical_override :: proc(identities: []string, module_identity, name: string) -> u32 {
+	if module_identity == "" do return 0
+
+	for identity, index in identities {
+		if identity == "" do continue
+		if name == "" {
+			if identity == module_identity do return u32(index) + 1
+		} else if path_folder(identity) == module_identity && path_file_name(identity) == name {
+			return u32(index) + 1
+		}
+	}
+
+	return 0
+}
+
 Load_Worker_State :: struct {
 	program:    ^Program,
 	tasks:      []Load_File_Task,
@@ -1075,7 +1157,7 @@ Load_Worker_State :: struct {
 load_schedule_by_size :: proc(program: ^Program, tasks: []Load_File_Task, order: []u64) {
 	for &task, index in tasks {
 		size := i64(0)
-		if source, overridden := source_override(program, task.path); overridden {
+		if source, overridden := load_task_override(program, &task); overridden {
 			size = i64(len(source))
 		} else if program.source_table != nil {
 			if bytes, found := source_read(program, program.arena, task.path); found do size = i64(len(bytes))
@@ -1133,7 +1215,7 @@ load_worker_run :: proc(w: ^Load_Worker_State) {
 		t0 := p.timing_clock() if p.timing_clock != nil else 0
 		bytes: []u8
 		read_ok: bool
-		if override_text, found := source_override(p, t.path); found {
+		if override_text, found := load_task_override(p, t); found {
 			bytes   = transmute([]u8) override_text
 			read_ok = true
 		} else {
@@ -1205,7 +1287,7 @@ load_worker_entry :: proc "contextless" (raw: rawptr) {
 commit_loaded_task :: proc(program: ^Program, t: ^Load_File_Task) -> bool {
 	switch t.status {
 	case .Retry_Read:
-		return load_single_file(program, t.path, t.module_index, t.check_build_tags)
+		return load_single_file(program, t)
 	case .Skipped:
 		return true
 	case .Deferred_Parse:
@@ -1310,25 +1392,23 @@ collection_index :: proc(program: ^Program, name: string) -> int {
 }
 
 @(private = "file")
-private_collection_owner :: proc(program: ^Program, folder: string, working_directory: string) -> int {
-	absolute := folder
-	if !path_is_absolute(folder) && len(working_directory) > 0 {
-		absolute = path_normalize(program.arena, path_join(program.arena, working_directory, folder))
-	}
+private_collection_owner :: proc(program: ^Program, folder, working_directory: string) -> (owner: int, ok: bool) {
+	identity := module_load_identity(program, folder, working_directory) or_return
+	absolute := identity if identity != "" else folder
 
 	for index in 0..<int(program.collection_count) {
 		entry := &program.collections[index]
 		if len(entry.dependency.private) == 0 do continue
 		if absolute == entry.path || (len(absolute) > len(entry.path) && absolute[len(entry.path)] == '/' && strings.has_prefix(absolute, entry.path)) {
-			return index
+			return index, true
 		}
 	}
 
-	return -1
+	return -1, true
 }
 
 @(private = "file")
-resolve_collection_import :: proc(program: ^Program, file: File_Id, token: u32, name: string, rest: string, owner_index: int) -> (target: Module_Id, ok: bool) {
+resolve_collection_import :: proc(program: ^Program, file: File_Id, token: u32, name, rest: string, owner_index: int, disk_base: string) -> (target: Module_Id, ok: bool) {
 	if owner_index >= 0 {
 		owner := &program.collections[owner_index]
 
@@ -1341,8 +1421,7 @@ resolve_collection_import :: proc(program: ^Program, file: File_Id, token: u32, 
 			// Keep the pin as the owner and give the private alias a distinct name in the output.
 			scope := strings.concatenate({owner.name, "@", name}, memory.arena_allocator(program.arena)) or_else ""
 			owner.vendor_used = true
-			joined := path_normalize(program.arena, path_join(program.arena, local_collection.folder, rest))
-			return collection_module_find_or_add(program, joined, scope, rest, owner.name), true
+			return collection_module_resolve(program, file, token, local_collection.folder, scope, rest, owner.name, disk_base)
 		}
 	}
 	index := collection_index(program, name)
@@ -1368,12 +1447,11 @@ resolve_collection_import :: proc(program: ^Program, file: File_Id, token: u32, 
 		}
 	}
 	if name == "std" && !check_std_base_contract(program, folder, file, token) do return NO_MODULE, false
-	joined := path_normalize(program.arena, path_join(program.arena, folder, rest))
-	return collection_module_find_or_add(program, joined, name, rest, name), true
+	return collection_module_resolve(program, file, token, folder, name, rest, name, disk_base)
 }
 
 @(private = "file")
-register_root_collections :: proc(program: ^Program, module_folder, logical_source: string) {
+register_root_collections :: proc(program: ^Program, module_folder, logical_source: string) -> bool {
 	root      := &program.modules[0]
 	allocator := memory.arena_allocator(program.arena)
 
@@ -1387,20 +1465,40 @@ register_root_collections :: proc(program: ^Program, module_folder, logical_sour
 			if node.kind != .Decl_Collection do continue
 			name     := lexer.token_value(file.ast.source, file.ast.tokens[node.a], file.ast.names)
 			raw_path := lexer.token_value(file.ast.source, file.ast.tokens[node.token], file.ast.names)
-			folder   := lexer.unescape_string(raw_path, allocator) or_continue
-			if !path_is_absolute(folder) do folder = path_normalize(program.arena, path_join(program.arena, base_folder, folder))
+			folder, decoded := lexer.unescape_string(raw_path, allocator)
+			if !decoded || strings.index_byte(folder, 0) >= 0 {
+				program_error(program, File_Id(file_index), node.token, "invalid collection path", "E3214")
+				return false
+			}
+			if !path_is_absolute(folder) {
+				folder = module_source_path(program.arena, base_folder, folder)
+				if folder == "" {
+					storage_error(program, File_Id(file_index), node.token, "cannot allocate the collection path", "E3208")
+					return false
+				}
+			}
 			program_add_collection(program, name, folder, .Directive)
 		}
 	}
+
+	return true
 }
 
-resolve_module_imports :: proc(program: ^Program, module_index: Module_Id, working_directory: string, logical_source := "", project_unit: ^structured.Unit = nil, project_paths: []string = nil) -> bool {
+Load_Path_Context :: struct {
+	working_directory:   string,
+	compare_disk:        bool,
+	private_collections: bool,
+}
+
+resolve_module_imports :: proc(program: ^Program, module_index: Module_Id, paths: Load_Path_Context, logical_source := "", project_unit: ^structured.Unit = nil, project_paths: []string = nil) -> bool {
 	// Resolving an import can move the module table.
 	mod := program.modules[module_index]
 	module_folder := mod.path
 	if strings.has_suffix(module_folder, ".fm") do module_folder = path_folder(module_folder)
-	if module_index == 0 do register_root_collections(program, module_folder, logical_source)
-	module_owner := private_collection_owner(program, module_folder, working_directory)
+	if module_index == 0 && !register_root_collections(program, module_folder, logical_source) do return false
+	disk_base    := paths.working_directory if paths.compare_disk else ""
+	module_owner := -1
+	if paths.private_collections do module_owner = private_collection_owner(program, module_folder, paths.working_directory) or_return
 
 	for fi := mod.first_file; fi < mod.first_file + mod.file_count; fi += 1 {
 		fid := File_Id(fi)
@@ -1413,7 +1511,8 @@ resolve_module_imports :: proc(program: ^Program, module_index: Module_Id, worki
 		}
 		linked      := logical_source != "" && f.path == logical_source
 		base_folder := path_folder(logical_source) if linked else module_folder
-		owner_index := private_collection_owner(program, base_folder, working_directory) if linked else module_owner
+		owner_index := module_owner
+		if linked && paths.private_collections do owner_index = private_collection_owner(program, base_folder, paths.working_directory) or_return
 		decl        := f.ast.nodes[f.ast.root].a
 		unit_import := 0
 
@@ -1430,7 +1529,7 @@ resolve_module_imports :: proc(program: ^Program, module_index: Module_Id, worki
 				if (n.b | n.c) != 0 do program.has_module_parameters = true
 				raw_path     := lexer.token_value(f.ast.source, f.ast.tokens[n.token], f.ast.names)
 				imp_path, ok := lexer.unescape_string(raw_path, memory.arena_allocator(program.arena))
-				if !ok {
+				if !ok || strings.index_byte(imp_path, 0) >= 0 {
 					program_error(program, fid, n.token, "invalid import path", "E3214")
 					return false
 				}
@@ -1454,19 +1553,24 @@ resolve_module_imports :: proc(program: ^Program, module_index: Module_Id, worki
 						else if rest == "runtime" do bpath = "base:runtime"
 						target_mod = module_find_or_add(program, bpath, bpath, "base", false, true)
 					} else {
-						resolved  := resolve_collection_import(program, fid, n.token, coll, rest, owner_index) or_return
+						resolved  := resolve_collection_import(program, fid, n.token, coll, rest, owner_index, disk_base) or_return
 						target_mod = resolved
 					}
 				} else {
-					joined := path_normalize(program.arena, path_join(program.arena, base_folder, imp_path))
+					joined := module_source_path(program.arena, base_folder, imp_path)
+					if joined == "" {
+						storage_error(program, fid, n.token, "cannot allocate the import path", "E3208")
+						return false
+					}
 					if len(project_paths) != 0 && !slice.contains(project_paths, joined) {
 						program_error_named(program, fid, n.token, "the structured project does not supply import ", imp_path, "", "E3218")
 						return false
 					}
-					target_mod = module_find(program, joined)
+					identity  := module_load_identity(program, joined, disk_base, fid, n.token) or_return
+					target_mod = module_find(program, joined, identity)
 					if target_mod == NO_MODULE {
 						output_path := joined if linked else module_relative_output_path(program, module_index, imp_path, joined)
-						target_mod   = module_add(program, joined, output_path, "" if linked else mod.collection, false, !linked && mod.is_library)
+						target_mod   = module_add(program, joined, output_path, "" if linked else mod.collection, false, !linked && mod.is_library, identity)
 					}
 				}
 				alias := ""
@@ -1603,6 +1707,10 @@ load_program :: proc(program: ^Program, root_path: string, extra_source: string 
 load_program_root :: proc(program: ^Program, root_path, extra_source, project_anchor: string, open_workspace: bool, editor_source: ^Source_Override, document: ^structured.Document) -> bool {
 	if program.sealed_inputs do return false
 	norm\     _root := path_normalize(program.arena, root_path)
+	if norm_root == "" {
+		storage_error(program, NO_FILE, 0, "cannot allocate the root path", "E3208")
+		return false
+	}
 	structured_root := document != nil || strings.has_suffix(norm_root, ".fms")
 	// Input capture assumes the spelling buffer contains the exact bytes of the file.
 	if structured_root && program.capture_inputs {
@@ -1626,7 +1734,11 @@ load_program_root :: proc(program: ^Program, root_path, extra_source, project_an
 		folder       := path_folder(norm_root)
 
 		for unit, index in structured_document.units {
-			unit_paths[index] = path_normalize(program.arena, path_join(program.arena, folder, unit.path))
+			unit_paths[index] = module_source_path(program.arena, folder, unit.path)
+			if unit_paths[index] == "" {
+				storage_error(program, NO_FILE, 0, "cannot allocate the structured unit path", "E3208")
+				return false
+			}
 		}
 
 		if structured_document.mode == .Project {
@@ -1683,15 +1795,34 @@ load_program_root :: proc(program: ^Program, root_path, extra_source, project_an
 			}
 		}
 	}
-	working_directory := ""
+	load_paths := Load_Path_Context {compare_disk = !structured_root}
 
 	for index in 0..<int(program.collection_count) {
-		if program.source_table == nil && len(program.collections[index].dependency.private) > 0 {
-			working_directory, _ = os.working_directory(memory.arena_allocator(program.arena))
-			working_directory    = path_normalize(program.arena, working_directory)
+		if len(program.collections[index].dependency.private) > 0 {
+			load_paths.private_collections = true
 			break
 		}
 	}
+
+	if program.source_table == nil && (load_paths.compare_disk || load_paths.private_collections) {
+		directory, failure := os.working_directory(memory.arena_allocator(program.arena))
+		if failure == .Out_Of_Memory {
+			storage_error(program, NO_FILE, 0, "cannot allocate the working directory", "E3208")
+			return false
+		}
+		// Splitting a literal backslash can bind an import to a different directory.
+		if failure == .None && path_is_absolute(directory) &&
+		(host_path.SEPARATOR == '\\' || strings.index_byte(directory, '\\') < 0) {
+			base := path_normalize(program.arena, directory)
+			if base == "" {
+				storage_error(program, NO_FILE, 0, "cannot normalize the working directory", "E3208")
+				return false
+			}
+			load_paths.working_directory = base
+		}
+	}
+	disk_base := load_paths.working_directory if load_paths.compare_disk else ""
+	override_identities := load_override_identities(program, disk_base) or_return
 
 	logical_source, linked_member: string
 	if !structured_root && program.source_table == nil && editor_source != nil && strings.has_suffix(norm_root, ".fm") {
@@ -1718,7 +1849,8 @@ load_program_root :: proc(program: ^Program, root_path, extra_source, project_an
 		}
 	}
 	root_output_path := program.root_output_path if len(program.root_output_path) > 0 else norm_root
-	_ = module_find_or_add(program, norm_root, root_output_path, program.root_collection, false, false)
+	root_identity    := module_load_identity(program, norm_root, disk_base) or_return
+	_ = module_find_or_add(program, norm_root, root_output_path, program.root_collection, false, false, root_identity)
 	// Finish the program's import graph first. Only modules added after it belong exclusively to the runtime.
 	hosted         := program.target_os == "Windows" || program.target_os == "Linux" || len(program.target_os) == 0
 	implicit_start := u32(U32_MAX)
@@ -1800,8 +1932,9 @@ load_program_root :: proc(program: ^Program, root_path, extra_source, project_an
 					wave_tasks = next
 				}
 				wave_tasks[task_count] = Load_File_Task {
-					module_index = mod_id,
-					path         = mod.path,
+					module_index     = mod_id,
+					lexical_override = load_lexical_override(override_identities, mod.load_identity, ""),
+					path = mod.path,
 					check_build_tags = false,
 				}
 				task_count        += 1
@@ -1835,8 +1968,13 @@ load_program_root :: proc(program: ^Program, root_path, extra_source, project_an
 					if !build_tags.name_tags_hold(build_target_of(program), tags) do continue
 					if mod_id != 0 && build_tags.name_is_test(tags) do continue
 					full := path_join(program.arena, mod.path, name)
+					if full == "" {
+						storage_error(program, NO_FILE, 0, "cannot allocate the source file path", "E3208")
+						return false
+					}
 					// Keep the canonical member's place in the sorted load order.
-					if mod_id == 0 && full == linked_member do full = logical_source
+					linked := mod_id == 0 && full == linked_member
+					if linked do full = logical_source
 					if task_count >= len(wave_tasks) {
 						new_cap := LOAD_WAVE_INITIAL_CAP if len(wave_tasks) == 0 else len(wave_tasks) * 2
 						raw     := memory.arena_allocate_bytes(program.arena, new_cap * size_of(Load_File_Task), align_of(Load_File_Task)) or_return
@@ -1847,8 +1985,9 @@ load_program_root :: proc(program: ^Program, root_path, extra_source, project_an
 						wave_tasks = next
 					}
 					wave_tasks[task_count] = Load_File_Task {
-						module_index = mod_id,
-						path         = full,
+						module_index     = mod_id,
+						lexical_override = load_lexical_override(override_identities, mod.load_identity, name) if !linked else 0,
+						path = full,
 						check_build_tags = true,
 					}
 					task_count         += 1
@@ -2019,7 +2158,7 @@ load_program_root :: proc(program: ^Program, root_path, extra_source, project_an
 							if !commit_loaded_task(program, &wave_tasks[ti]) do return false
 						} else {
 							t := &wave_tasks[ti]
-							if !load_single_file(program, t.path, t.module_index, t.check_build_tags) do return false
+							if !load_single_file(program, t) do return false
 							if program.progress != nil do program.progress.files_read.add(1, .Relaxed)
 						}
 					}
@@ -2041,7 +2180,7 @@ load_program_root :: proc(program: ^Program, root_path, extra_source, project_an
 			}
 			mod.file_count = program.file_count - mod.first_file
 			paths         := project_paths if project_unit != nil else nil
-			if !resolve_module_imports(program, mod_id, working_directory, logical_source if mod_id == 0 else "", project_unit, paths) do return false
+			if !resolve_module_imports(program, mod_id, load_paths, logical_source if mod_id == 0 else "", project_unit, paths) do return false
 		}
 
 		cursor = wave_end
@@ -2063,8 +2202,13 @@ load_program_root :: proc(program: ^Program, root_path, extra_source, project_an
 				for module_path in string.[WINDOWS_START_PATH, SYSTEM_FAILURE_PATH, SYSTEM_ALLOCATORS_PATH] {
 					if module_path == WINDOWS_START_PATH && program.target_os != "Windows" do continue
 					if module_path == SYSTEM_ALLOCATORS_PATH && !need_allocators do continue
-					path := path_normalize(program.arena, path_join(program.arena, std_folder, module_path[len("std:"):]))
-					_     = module_find_or_add(program, path, module_path, "std", false, true)
+					path := module_source_path(program.arena, std_folder, module_path[len("std:"):])
+					if path == "" {
+						storage_error(program, NO_FILE, 0, "cannot allocate the runtime module path", "E3208")
+						return false
+					}
+					identity := module_load_identity(program, path, disk_base) or_return
+					_         = module_find_or_add(program, path, module_path, "std", false, true, identity)
 				}
 
 				break
