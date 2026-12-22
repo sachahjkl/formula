@@ -58,6 +58,7 @@
         chmod 0755 $out/bin/formula
         cp -r library/. $out/share/formula/library/
         cp -r src/. $out/share/formula/src/
+        install -Dm644 .project/image.png $out/share/formula/.project/image.png
         for ex in assert bounds commands efi_hello hello linux_system stdlib_os visualiser windows_system; do
           cp -r "examples/$ex" "$out/share/formula/examples/$ex"
           rm -rf "$out/share/formula/examples/$ex/build"
@@ -74,6 +75,7 @@
         # The test lives in tests/, so the suite runs it and it keeps the form of the tests.
         cp ${./tests/install_smoke.fm} "$TMPDIR/install_smoke.fm"
         $out/bin/formula test "$TMPDIR/install_smoke.fm"
+        $out/bin/formula check "$out/share/formula/src/driver/inspect" --target windows --define GUI=true
         cp ${./tests/install/dynamic_linux.fm} "$TMPDIR/dynamic_linux.fm"
         PATH=/no-tools "$out/bin/formula" run ./dynamic_linux.fm
         runHook postInstallCheck

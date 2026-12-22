@@ -118,7 +118,7 @@ Run `formula vendor check` to verify the local copies against `lexicon.lex` and 
 
 <!-- formulatool readme -->
 
-The [standard library](https://formula.modus.systems/ref/) contains **171 modules**.
+The [standard library](https://formula.modus.systems/ref/) contains **173 modules**.
 
 On 2026-12-16, Formula 0.21.0 (`2a5cff8`) used **1.050×** the user CPU cycles of C across **32 programs**.
 This is the geometric mean of the per-program ratios, using the best of 5 runs on Intel(R) Xeon(R) E-2388G CPU @ 3.20GHz with clang version 18.1.8.
@@ -140,7 +140,10 @@ The tool generates the sources before timing starts. Add `--scaling` to `--many-
 
 ## Building from Source
 
-To inspect a project, add `--gui` to its build command. The first invocation builds the native viewer.
+### Inspect a build
+
+Formula has two views in one window: **Source** and **Build**.
+To start in **Build**, add `--gui` to the build command. The first invocation compiles the interface.
 Use `--cache never` to see all phases even when the output is already cached.
 
 ```sh
@@ -150,10 +153,22 @@ formula build src --gui --target windows
 formula build src --gui-capture overview.png
 ```
 
-The viewer starts the build immediately. Press **Ctrl+R** to repeat the same command.
-Use `std:devenv/build/view.run` to open a build from a native program.
-For a report without a window, call `std:devenv/build/report.compile`. Release the report with `report.destroy`.
-Both modules require the matching `formula:` sources. For expression timing, compile the viewer with `--define GUI=true`.
+For `--gui-capture`, specify a new file in an existing folder. Formula saves the PNG without opening a window.
+The capture cannot replace a source file, an executable or a previous image.
+
+With `--gui`, Formula starts the build immediately. Press **Ctrl+R** to repeat the same command.
+Select a procedure, then select **Source** to read the code from the report.
+Formula keeps the report open even if the file changes on disk.
+Press **Ctrl+P** to find another procedure. Select **Build** or press **Escape** to return to the previous page.
+If the report has no source, Formula disables **Source**.
+
+To edit a [structured project](docs/structured-source.md#open-a-compiler-graph), start with `formula source open`.
+In an in-place session, select **Build** to compile the checked graph. Select **Source** to resume editing.
+Both views share the theme, zoom and procedure selection. Narrow windows show icons in place of labels.
+
+To embed an inspector, call `open_view` in `std:devenv/build/view` with a compile callback.
+For a report without a window, call `compile` or `compile_workspace` in `formula:inspect`.
+Release the report with `destroy` in `std:devenv/build/report`.
 
 To inspect a self-build, run this command from the repository root with the current compiler:
 
@@ -166,7 +181,7 @@ Press **Ctrl+P** to find a view, procedure, declaration, input, diagnostic or bi
 Right-click a procedure in the ranking or procedure list to choose a destination.
 Use **Alt+Left** and **Alt+Right** to revisit views and procedures within the current build.
 
-- **Build**: Select a baseline in **Compare**. Follow a size change from a module to a procedure in **Treemap**. **History** keeps the last 16 successful builds in this session. Use **In memory** to run a pure build program against a closed file table and inspect its outputs.
+- **Summary**: Select a baseline in **Compare**. Follow a size change from a module to a procedure in **Treemap**. **History** keeps the last 16 successful builds in this session. Use **In memory** to run a pure build program against a closed file table and inspect its outputs.
 - **Inspect**: Open **Binary**. Enter a virtual address (RVA for PE), or prefix a file offset with `+`. Select a section or resource to inspect its bytes.
 - **Explore**: Compare source, IR and assembly. Follow calls, paths from entry points, generic instances and string references. Try a different field order in **Structures** without changing the source. Use **Dependencies** to find importers and shortest paths.
 - **Trace**: Rank procedures by generation time. Zoom into worker activity. Inspect compiler phases, compile-time execution and arena use. The arena samples show usage at each measurement point. Select **Typing → Replay check** to measure exclusive worker time by expression family.
@@ -179,6 +194,8 @@ The [tests](tests/build_profile_sizes.fm) show how to compare snapshots and buil
 The view starts in dark mode. Use the toolbar to switch themes without rebuilding.
 To inspect a Windows build on Linux, add `--define BUILD_WINDOWS=true`. For a Linux build on Windows, use `--define BUILD_WINDOWS=false`.
 For headless captures, add `--define HEADLESS=true`. The images go to `build/build-view*.png`.
+
+### Build the compiler
 
 Build the self-hosted compiler directly with Nix:
 

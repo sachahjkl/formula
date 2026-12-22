@@ -9,18 +9,41 @@ The report and view modules still use compiler adapters. Track the existing impo
 
 The generated analyzer driver enters through `run` with parsed options and streams.
 The standalone inspector in `build.fm` enters through `open_view` with a source path.
-Both own the session until the worker stops. Formula Source hosts the same dashboard in Perf.
-Its editor thread draws the dashboard. Its worker serves requests and releases a retired report
+Both own the session until the worker stops. Formula has two views, Source and Build.
+The source editor hosts the same Build dashboard. Its worker serves requests and releases a retired report
 before mutating the graph. Keep the shared state private so callers cannot bypass publication order.
 Consumers that need data without a window use `std:devenv/build/report`.
 
+The view switch belongs to the window. Opening Build from a database compiles the checked graph.
+Keep one window title and one application icon for both entry points. Switching views must keep the window and its theme.
+Opening Source from a build command shows the selected procedure in the report. The report grants no write access.
+Use its existing source lines and procedure index. Do not reopen the file or import it into a new database.
+Keep the Build page and table position during this round trip. A rebuild retires all report indices.
+Use the procedure selected in the current table before falling back to the last inspected procedure.
+Keep an intentional scroll position when the selection has not changed. When the user selects another
+procedure in Source, reveal its row in the previous table if that table contains it.
+If the procedure has no row, keep the table selection, details and scroll position.
+This includes procedures outside the summary and missing declaration links.
+If the selected declaration has no procedure, open the last inspected procedure. A round trip without
+a new choice must leave that declaration and its details in place.
+Resolve declaration rows while indexing the report on the worker. Display order groups symbols by file.
+Disable the switch if the report has no inspectable procedure. A cached result cannot supply missing code.
+Escape dismisses a search or a menu first. It then returns to the view that opened the current one.
+
 Use the native driver that already links project analyzers. A graphical invocation adds the view to
 that driver. Ordinary compiler binaries need neither the window system nor a second copy of the
-compiler. Ship the complete inspector as `std:devenv/build/view` and `std:devenv/build/report`.
-Both import the matching compiler sources through `formula:`. Keep the reusable analysis in
-`std:devenv/build/profile` independent of compiler internals. The driver receives the original
+compiler. The driver supplies `formula:inspect` callbacks to `std:devenv/build/view`.
+Keep the view, `std:devenv/build/report` and `std:devenv/build/profile` independent of compiler internals.
+The driver receives the original
 arguments and passes the parsed build options and streams to the worker. A rebuild uses the same
 invocation, including its working directory, target, definitions and output path.
+
+The view reports launch and capture failures separately from the build exit code. A failed build can
+still produce a useful PNG. Only the driver reports the path through the command's trace. A raw path
+on standard output breaks the JSON stream. Report a failed write even if compilation succeeded.
+Publish an explicit capture only at a new path. A path can alias the executable or an input through
+a link or a different spelling. Checking path strings cannot prevent a collision at publication time.
+Only the internal test suite replaces its own images under `build/`.
 
 Observe the command that writes the artifact. Do not execute a build program twice to reconstruct a
 report. Keep the program and settings alive until the report retires. Inspect the bytes on disk with
@@ -46,11 +69,21 @@ It also checks an allocation failure during case folding, after the field has ac
 
 The nonblocking boundary is `draw`. A tick reads the completion flag and submits work.
 Keep `finish_work` outside this boundary: it waits for the worker during shutdown.
+The UI starts at generation one. Zero marks unused worker state.
+Keep the generation outside the dashboard snapshot so headless capture cannot roll it back.
+A rebuild or close detaches the current view before it retires the generation.
+The worker skips retired requests. Active work stops at its cancellation points.
+Keep the request's cancellation flag set until the UI consumes completion. A new generation gets a clear flag.
+The worker releases retired report, comparison and embedded storage even if there is no main report.
+Keep compact history snapshots across rebuilds and view switches. Join the worker before destroying the session.
 
 An embedded build borrows both paths from the text fields. Disable edits from submission
 until the worker finishes, even if the dashboard closes and reopens. Destroy the fields
 only after the worker stops. Copy both paths into the report allocator so later edits
 cannot change the recorded inputs. The inspector imposes no path length limit.
+After a path edit, show the inputs of the last build until the next submission.
+Track that edit as an event. Do not compare the two paths during paint.
+Draw paths, names and coordinates in parts. Joining them at every frame would copy invisible suffixes.
 
 The Linux monotonic clock reads `CLOCK_MONOTONIC` with the `clock_gettime` syscall.
 This keeps the frame's clock read independent of the mutable Linux import table.
@@ -65,8 +98,9 @@ the application and its executable. Keep every page accessible at narrow
 widths through the overflow menu. User zoom applies to the whole interface,
 including charts, and persists independently of the monitor DPI. Reserve
 Ctrl+wheel for interface zoom. Chart zoom has its own controls.
-Use 20 logical pixels for Material Symbols. Their paths include padding,
-so a 16-pixel box makes the visible marks smaller than the adjacent text.
+Use the same 18-pixel symbols and 36-pixel Formula mark as Source. Reduce the mark in short windows.
+Use the same gray surfaces, action states, code colors and delimiter depths in both views.
+Keep the five page groups separate from the Source and Build switch.
 
 Search ranks exact names before prefixes, substrings and qualifier hits.
 Only then show fuzzy subsequences. Keep ranking and filtering off the UI
@@ -74,13 +108,14 @@ thread. Use the same matcher for highlights and ranking, with byte ranges
 on UTF-8 boundaries. Keep match positions only for visible results. Filter
 by destination or restrict matching to contiguous text without rebuilding
 the corpus. A new query invalidates the previous selection and results.
-Each request owns a copy of the full query, including pasted text. Keep
-the copy and its folded bytes alive together while results are visible.
+Give the worker a text field snapshot, including pasted text. Submission
+must neither copy the query nor allocate storage. Prepare and release the
+folded query on the worker. Keep both strings alive while results are visible.
 Allow edits during ranking. Discard stale results after edits or closure.
 Report allocation failures separately from an empty result set.
 In a short pane, omit the column headings to keep one result visible
 below the filters, including in the embedded editor.
-Use orange behind matched graphemes to distinguish them from blue
+Use orange behind matched graphemes to distinguish them from gray
 navigation and row selection. Keep the text dark on bright orange and
 white on burnt orange.
 
@@ -90,6 +125,9 @@ index in the low bits so equal scores keep report order. Reuse the key
 and scratch buffers across queries.
 Keep each destination alongside its prepared strings. This avoids a
 second table of borrowed names and a cross-table index invariant.
+
+Compute the final path component once when grouping flame frames and treemap modules.
+Keep the full path for grouping and inspection. The frame only checks whether a label fits the available width.
 
 ## Following a symbol
 

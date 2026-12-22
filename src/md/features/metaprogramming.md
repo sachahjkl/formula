@@ -101,6 +101,9 @@ does not force layout during a parsed message. Native profiling and inspection
 use the same symbol indices; timing never changes a build result.
 
 The same build program can check several roots. Creation takes optional settings for the system, mode and collections.
+An explicit workspace system takes precedence. Otherwise, each child inherits the parent target.
+Apply the same rule to a workspace created directly for inspection or typing replay.
+The loader, `target.OS` and `#config(TARGET_OS, ...)` must agree before the first import.
 Keep the short call for the default configuration. A check or compilation returns a Build_Result. Its ok flag reports
 success. Diagnostics survive failure. A build program reads typed records, never the rendering for a terminal or JSON.
 Keep the diagnostic severity, rule, source span and related notes, including the distinction between deletion and no edit.

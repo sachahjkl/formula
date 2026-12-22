@@ -37,6 +37,8 @@ The release workflow verifies two builds with the same commit input. It passes t
 `formulatool package` so the tool stages the verified binary. The local build cache has no record
 of these builds. Asking it for a fresh compiler would replace the binary with an unmarked build.
 The extracted archive must report the requested commit before publication.
+Ship `.project/image.png` beside the `src` and `library` trees. The generated GUI driver needs this
+relative path when it builds the Windows application from an installed compiler.
 
 With `formulatool package --structured`, freeze the staged compiler with `--release --portable --database`.
 For an unmarked local build, compile `src/driver` relative to the staging directory with the verified compiler.

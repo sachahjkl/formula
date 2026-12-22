@@ -1,7 +1,9 @@
 #module profile
 
+#import "std:lang/highlight"
 #import "std:lang/lexer"
 #import "std:memory"
+#import "std:simd"
 #import "std:sort"
 #import "std:strings"
 #import "std:text/utf8"
@@ -22,25 +24,21 @@ Code_Text :: struct {
 // - An empty `byte_offsets` means one byte per column.
 // - `start` is the zero-based byte offset of the line in the tab-expanded text.
 // - `styles` contains one style per column when enabled and is empty otherwise.
+// - `depths` contains one delimiter depth per column in Formula mode. Zero means no depth color.
 // - `source_line` is a one-based source line number. Zero means no source mapping.
 Code_Line :: struct {
 	text:         string,
 	columns:      int,
 	byte_offsets: []int,
 	start:        int,
-	styles:       []Code_Style,
+	styles:       []highlight.Kind,
+	depths:       []int,
 	source_line:  int,
 }
 
 // Highlighting mode. Plain disables styles. Formula uses the lexer.
 // Ir and Assembly recognize the respective printer formats on ASCII lines without embedded CR.
 Code_Syntax :: enum u8 { Plain, Formula, Ir, Assembly }
-
-// Highlight class for one column. Plain is the default for unmarked text.
-// Keyword marks syntax and operations. Literal marks numbers and other literal values.
-// String marks quoted text or an IR type name. Comment marks source comments.
-// Reference marks generated identifiers such as IR values or assembly operands.
-Code_Style :: enum u8 { Plain, Keyword, Literal, String, Comment, Reference }
 
 // Returns a substring of `line.text` over zero-based columns, with an exclusive end.
 // Clamps both bounds to the line and returns an empty view if the end precedes the start.
@@ -57,11 +55,12 @@ code_line_slice :: proc(line: Code_Line, first_column, end_column: int) -> strin
 // Splits on LF and strips any final CR from each line. A trailing LF does not add a row.
 // Empty input returns an empty index. Source mappings start at zero. This procedure does not validate UTF-8.
 //
-// The index owns the text copy, lines, byte offsets and styles in `allocator`.
+// The index owns the text copy, lines, byte offsets, styles and depths in `allocator`.
 // Allocation errors from `allocator` return an empty index without freeing prior allocations.
 // Use an arena to release the entire index at once, including after an error.
-// Formula highlighting uses `scratch` for temporary data and keeps plain styles if tokenization or scratch allocation fails.
-code_text_index :: proc(text: string, allocator: Allocator, syntax: Code_Syntax = .Plain, scratch: Allocator = context.allocator) -> (Code_Text, memory.Allocator_Error) {
+// Formula highlighting uses `scratch` for tokens and `primitive` for primitive type names.
+// If tokenization fails, the index keeps plain styles.
+code_text_index :: proc(text: string, allocator: Allocator, syntax: Code_Syntax = .Plain, scratch: Allocator = context.allocator, primitive: highlight.Primitive_Name = nil) -> (Code_Text, memory.Allocator_Error) {
 	owned, copy_error := strings.replace_all(text, "\t", "    ", allocator)
 	if copy_error != .None do return {}, copy_error
 	count  := 0
@@ -78,17 +77,26 @@ code_text_index :: proc(text: string, allocator: Allocator, syntax: Code_Syntax 
 	if allocation != .None do return {}, allocation
 	result := Code_Text {.lines}
 	cursor  = owned
-	styles: []Code_Style
+	styles: []highlight.Kind
 	if syntax != .Plain {
 		style_error: memory.Allocator_Error
-		styles, style_error = memory.make_slice(Code_Style, len(owned), allocator)
+		styles, style_error = memory.make_slice(highlight.Kind, len(owned), allocator)
 		if style_error != .None do return {}, style_error
 	}
-	source_styles: []Code_Style
+	depths: []int
+	spans: highlight.Iterator
+	span: highlight.Span
+	span_end := len(owned)
 	if syntax == .Formula {
-		source_styles = code_formula_styles(owned, scratch)
+		depth_error: memory.Allocator_Error
+		depths, depth_error = memory.make_slice(int, len(owned), allocator)
+		if depth_error != .None do return {}, depth_error
+		if tokens, ok := lexer.tokenize(text, scratch); ok {
+			spans    = highlight.begin(text, tokens.tokens, primitive)
+			span_end = 0
+		}
 	}
-	defer if len(source_styles) > 0 do memory.free_slice(source_styles, scratch)
+	defer if len(spans.tokens) > 0 do memory.free_slice(spans.tokens, scratch)
 
 	for index in 0..<count {
 		start       := len(owned) - len(cursor)
@@ -115,10 +123,26 @@ code_text_index :: proc(text: string, allocator: Allocator, syntax: Code_Syntax 
 		result.columns = max(result.columns, line.columns)
 		if len(styles) == 0 do continue
 		line.styles = styles[start:start + line.columns]
-		if len(source_styles) > 0 {
+		if syntax == .Formula {
+			line.depths = depths[start:start + line.columns]
+
 			for column in 0..<line.columns {
 				byte := column if len(line.byte_offsets) == 0 else line.byte_offsets[column]
-				line.styles[column] = source_styles[start + byte]
+
+				for start + byte >= span_end {
+					next_span, found := highlight.next(&spans)
+					if !found {
+						span, span_end = {}, len(owned)
+						break
+					}
+					span = next_span
+					// The span uses original bytes, while the column uses tab-expanded bytes.
+					spelling := transmute([]u8) text[span.start:span.end]
+					span_end += len(spelling) + 3 * simd.count_byte(spelling, '\t')
+				}
+
+				line.styles[column] = span.kind
+				line.depths[column] = span.depth
 			}
 		} else if syntax == .Ir || syntax == .Assembly {
 			code_generated_styles(line, syntax)
@@ -126,42 +150,6 @@ code_text_index :: proc(text: string, allocator: Allocator, syntax: Code_Syntax 
 	}
 
 	return result
-}
-
-@(private = "file")
-code_formula_styles :: proc(source: string, scratch: Allocator) -> []Code_Style {
-	list, ok := lexer.tokenize(source, scratch)
-	if !ok do return nil
-	defer memory.free_slice(list.tokens, scratch)
-	styles, error := memory.make_slice(Code_Style, len(source), scratch)
-	if error != .None do return nil
-	previous := 0
-
-	for token in list.tokens[:list.count] {
-		start := int(token.start)
-		end   := start + int(token.length)
-
-		// The lexer leaves only whitespace and comments between tokens.
-		for position in previous..<start {
-			if source[position] > ' ' do styles[position] = .Comment
-		}
-
-		if token.kind == .End_Of_File do break
-		style := Code_Style.Plain
-		#partial switch token.kind {
-		case .Directive, .At: style = .Keyword
-		case .Integer, .Float, .Keyword_True, .Keyword_False, .Keyword_Nil: style = .Literal
-		case .String_Literal, .Character_Literal: style = .String
-		case:
-			if token.kind >= .Keyword_Proc && token.kind <= .Keyword_Or_Continue do style = .Keyword
-		}
-
-		for position in start..<end do styles[position] = style
-
-		previous = end
-	}
-
-	return styles
 }
 
 @(private = "file")
@@ -185,7 +173,7 @@ code_generated_styles :: proc(line: ^Code_Line, syntax: Code_Syntax) {
 			continue
 		}
 		end   := start + 1
-		style := Code_Style.Plain
+		style := highlight.Kind.Plain
 		if character == '"' {
 			for end < len(text) && text[end] != '"' do end += 1
 

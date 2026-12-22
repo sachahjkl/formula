@@ -886,13 +886,14 @@ Group by module identity, not file or display name. Include isolated nodes. A fo
 Bound each frame by the viewport. Never traverse the entire project to draw or hit-test the map.
 Marker size represents indexed symbol count. Show the scale and the exact count separately from incoming and outgoing links.
 Pair action icons with labels or keyboard hints. Keep the revision and the result of the check visible.
-Use the site's dark Formula logo in the toolbar and loading view. Render docs/logo.svg with the site's 92% inversion before packaging.
-Keep the lavender control accent independent of syntax highlighting and symbol icons.
+Use the white Formula logo from `docs/logo.svg` in both themes. Keep the Source and Build switch visible
+on the dependency map and when the window is too small to edit. Keep a pending edit in its field.
+Use neutral controls. Reserve color for syntax, symbol icons, relationships and action states.
 Show full digests on demand without taking permanent space away from code.
 Use the command line transaction and its binding check before publishing a graph checkpoint. Reject invalid drafts.
 Keep private checkpoints in memory. Authenticate the database before restoring a saved draft.
 Undo and Redo move the draft cursor. Switching branches selects a verified revision and requires a clean workspace.
-The native editor bypasses driver startup. Install the same IR interpreter during checks so that \`#run\` can consume captured resources.
+Install the IR interpreter during editor checks so that `#run` can consume captured resources.
 Order rows by file and source span. Match integers to the single enclosing indexed span, independent of syntax node allocation order.
 
 ## Statement subtree transactions
@@ -996,10 +997,12 @@ New typing invalidates that message. A successful draft save alone does not clea
 
 ## Selection across views
 
-Use the declaration's public ID across projections. Keep the exact code row when Data or Perf returns to its owner.
+Use the declaration's public ID across projections. Keep the exact code row when Data or Build returns to its owner.
 For another declaration, reveal its heading. If the heading is outside the focused graph, open the whole graph first.
 Resolve branch requests against the old projection before replacing it. Carry both the declaration and any selected occurrence.
 Data reads a verified published catalog. It cannot treat a working edit as a stored object.
-Perf borrows the last checked graph. Confirm pending draft writes before opening it.
+Build borrows the last checked graph. Confirm pending draft writes before opening it.
 Serialize compilation and inspection with graph edits because they share compiler callbacks.
-Closing Perf cancels pending work. Release the report on the worker before replacing the borrowed graph.
+Closing Build cancels pending work. Release the report on the worker before replacing the borrowed graph.
+The Source and Build switch and Ctrl+P use the same validation gate. Keep the current field while an edit is incomplete.
+Share the window's appearance across views. The build command can inspect source without acquiring an editing session.

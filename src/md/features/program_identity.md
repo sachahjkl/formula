@@ -52,6 +52,11 @@ Status: **Implemented on 2026-12-10 and 2026-12-11 (steps 1 to 4).** The owner a
 
 Done on 2026-12-10 (landing 8 of step 5 of [../infrastructure/backends.md](../infrastructure/backends.md)).
 
+The standalone GUI and the driver shared by `build --gui` and `source open` mark the same Windows identity in their roots.
+Both roots use a direct alias of `collector.WINDOW_IDENTITY`.
+The collector loads `.project/image.png` relative to its source because the driver lives in a cache outside the installation.
+The target selects the identity even when Linux generates the driver. The CLI keeps its separate version and publisher.
+
 - **The mark is a note of the compiler**, `@(identity)`: the 64 bits of the flags of a declaration are all taken, and the parser keeps an attribute that is not built in as a note. The checker reads it in the collection of the declarations (`notes_mark_identity`), sets `Program.identity_symbol`, and `eval_note_list` does not evaluate it. A second marked constant, and a mark on a declaration that is no constant of the root module, are errors at their place (`tests/error_identity_place.fm`).
 - **The type is checked with the program.** `check_program` refuses a marked constant that is not a `pe.Program_Identity` of `std:binary/pe` (`identity_constant_check`), so `formula check` refuses it as `formula build` does (`tests/error_identity_type.fm`).
 - **The mark belongs to the root declaration.** Formula GUI shares its window identity with its executable through `@(identity) IDENTITY :: collector.WINDOW_IDENTITY`. Keep the marked symbol for diagnostics. Follow existing value aliases for both the type check and the resource reader. Only the final constant holds the checked type and the initializer, including the file context for `#load`.

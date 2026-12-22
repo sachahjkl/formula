@@ -120,10 +120,10 @@ A text import without a saved identity map starts a new lineage. It cannot recov
 
 ## Measuring a local edit
 
-Separate the editor index from the Perf build. The editor visits every eligible body and records bindings on one thread.
+Separate the editor index from the build of the checked graph. The editor visits every eligible body and records bindings on one thread.
 Time setup through the first check boundary, each existing check pass, then index construction and scratch release.
 Repeat on the same parent and child. Drop the previous temporary index before the next sample.
-In a profiled Perf build, count body attempts and deferrals per wave on the coordinator after workers join.
+When profiling that build, count body attempts and deferrals per wave on the coordinator after workers join.
 Wave time is elapsed time, not summed worker CPU time. The rest of the body pass includes serial checks and demand traversal.
 
 A checked identifier or selector already proves the spelling of its symbol. Check the spelling again only if the use table supplies another symbol.
@@ -157,18 +157,31 @@ Arrows denote imports. Compiler adapters supply semantic facts to queries.
 The store accepts bytes and digests. It never interprets a Formula declaration.
 The codec consumes the model. The model imports neither the codec nor the store.
 The checker can consume the model without knowing pack files, windows or revision directories.
-The UI and command line call the workspace. A generated editor driver can still isolate window dependencies from the command-line binary.
+The UI and command line call the workspace. The generated GUI driver serves both `source open` and `build --gui`.
+When neither command uses an analyzer pack, both use the same driver source and cache key.
+The command line checks source options and verifies the pin before launching the driver with the original arguments.
+The linked driver parses those arguments and calls the application controller for the requested view.
+Only the linked driver imports the views. The source worker checks the input again when it loads the editor session.
+The source worker reports each successful publication through the command trace. The command owns the text and JSON formats.
+This keeps a failed publication silent on the artifact stream and keeps process output off the interface thread.
+
+The graph records the target system, architecture, minimum system version and optimization mode.
+Source queries, editor checks and in-memory builds must use that target even on another host.
+The loader already chose platform files and evaluated target conditions before capture.
+Changing the target during an edit can invalidate those choices. Reject unknown combinations.
+An explicit command-line build still checks its requested target against the captured one.
+Choose the in-memory image format from the compiled program, including on a cross build.
 
 ## Module ownership
 
 The three editor indexes operate on local slots and row numbers. They need no compiler or window state.
-The editor supplies names, origins and delimiter information. Keep syntax highlighting and row construction in the editor.
+The editor supplies names and origins. Keep row construction in the editor.
 Build and update indexes on the worker. Use caller storage. Preserve the active index until a replacement succeeds.
 An incremental rename must give the same order and visibility as a full rebuild with the same closed folds.
 Run each index test in a tree with only the standard library and the test source.
 Focus follows outgoing links from one declaration. Build temporary adjacency lists before filtering hidden declarations.
 Leave the input edges in place. The editor needs their target order for caller rows.
-Keep one highlight buffer per projection. Growing the origin table can fill the temporary arena's current chunk.
+Keep one highlight buffer per Source projection. Growing the origin table can fill the temporary arena's current chunk.
 Resetting to that point for each declaration then allocates and frees a new chunk for each highlight pass.
 
 Use one parent for repeated domain names. Import the leaf and name the module after that leaf.
@@ -215,6 +228,15 @@ Other extraction candidates require evidence:
 - Use `std:os.rename_new` to publish a staged path without replacement. Check directory synchronization separately before promising durability.
 - Compare `src/trace` with `std:trace`. Assess generic diagnostic records from `src/diagnostics` for `std:devenv`. Keep compiler messages and event consumers in `src/`.
 - Keep `src/ir`, `src/backend` and `src/codegen` together for now. A public IR library needs an independent consumer and an explicit contract.
+
+## Code projection
+
+Source and Build ask `std:lang/highlight` for lexical byte spans, typed roles and delimiter depths.
+The classifier takes the compiler's primitive-name predicate and does not check the program.
+Source supplies the graph tokens and keeps its wrapping and fold rules. Build lexes a procedure on the inspection worker.
+Build projects each role and depth onto the first byte of each grapheme after tab expansion.
+The generated IR and assembly keep their printer-specific rules. The CLI maps the shared roles to its existing JSON strings.
+The compiler does not classify text when it builds directly from FMDB. The interface paints the prepared rows.
 
 ## Three graphs and one compilation path
 

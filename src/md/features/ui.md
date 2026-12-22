@@ -19,6 +19,23 @@ pixel bounds through input passes until the next paint.
 Tab overflow uses the same measured widths for drawing and hit testing.
 Reserve the selected tab and the overflow button before filling the row.
 
+## Formula window
+
+Keep the Formula mark, view switch, action styles and syntax palette in `std:devenv/workbench`.
+Source and Build share these controls. The general UI library has no knowledge of the language or application.
+Make the selected view and keyboard focus distinct. Preserve a visible label when space permits.
+Keep the view switch in the same position in both modes. On narrow Windows frames, reserve space for dragging
+before the switch or after the last command. Keep the native caption buttons clear.
+Use the white tile and dark glyph from `docs/logo.svg` in both themes and in the application icon.
+Rasterize the 36 and 26 pixel tiles directly from that SVG. Nearest-neighbor scaling breaks the small glyph.
+At small heights, reduce toolbar height before sacrificing a row of code. Use the same bounds for input and paint.
+Use neutral surfaces in both themes. Keep color for syntax, relationships, measurements and action states.
+The window owns its zoom. The worker reads and saves the preference. A shortcut during startup takes priority.
+When the active canvas uses zoom to move between code and dependencies, pass the gesture to that canvas.
+Return zoom to the window for a build report or a resize notice. A zoomed window must still allow the user to reduce it.
+
+## Interaction
+
 A form, debug menu or inspector needs a keyboard contract more than a scene graph.
 Keep application values in ordinary variables. A frame describes the visible controls in tab order.
 Drop focus and capture before a fully clipped control can consume input. Use the same
@@ -26,6 +43,12 @@ integer boundaries for tab painting and selection. Translate only unconsumed key
 Stable nonzero IDs survive label changes and conditional rows. No tree, global context or retained
 callbacks are needed. A vertical layout can supply rectangles, but explicit rectangles remain useful
 for overlays. The host owns the pixels. Each editor can start with a borrowed text buffer.
+
+An asynchronous reader can hold one immutable text snapshot per field.
+Taking it borrows the current bytes without copying. An append can reuse the free tail.
+If an edit overwrites the snapshot or moves its storage, switch to a second buffer first.
+Keep that buffer for later edits. Protect the snapshot through reset, cut, undo and redo.
+Only take another snapshot or destroy the field after the reader finishes.
 
 Feed one event per pass in delivery order. A paint pass has no event. A host can process events
 without painting by passing a null renderer. Paint only when state changes. Tab uses the previous
@@ -37,6 +60,10 @@ slice into a callback's stack. Dismissal must not activate a control underneath.
 Keep committed UTF-8 separate from physical keys. The editor owns byte offsets at grapheme
 boundaries. Selection, word movement, deletion and clipboard shortcuts belong to the editor.
 The host transports clipboard data. Drawing and hit testing use the same cell advances.
+An ellipsized label can span several borrowed strings. Keep the boundaries between graphemes.
+Measure only through the first clipped grapheme and draw a single ellipsis for the whole label.
+Return the painted width so an adjacent label can start without measuring the full input again.
+If a caller only needs to know whether a label fits, stop measuring as soon as its width exceeds the limit.
 X11 and Wayland decode different wire events into the same key symbols. Dispatch the key
 before composing text. Consumption, closing a window or opening a modal cancels the accent.
 Keep clipboard transport specific to the protocol. Use the system socket definitions for

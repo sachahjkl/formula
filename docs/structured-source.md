@@ -21,6 +21,11 @@ formula source inspect project.fms --syntax-digest "$pin"
 formula build project.fms --syntax-digest "$pin" --release -o program
 ```
 
+The database records the target and build mode used during capture.
+Source queries and the Build view in the editor use those settings on another host.
+For a command-line build, specify the captured target and mode.
+For example, on Windows use `--target linux-amd64 --release` for a Linux amd64 release database.
+
 Use `formula --threads 16 build` to decode independent files in parallel in a direct FMDB build.
 With `--threads 1`, the compiler reads the same files in sequence.
 Parallel builds also verify large files in batches. Both paths check the same whole-file pin before decoding.
@@ -848,6 +853,10 @@ Use `--step` separately from `--change`, `--splice`, `--id`, `--set`, `--descrip
 
 [Open the database in place](#publish-from-the-editor) with a matching Formula installation. The original source files can be absent.
 
+Formula opens **Source** in the same window that shows **Build**.
+Use the switch beside the white Formula logo to change views. In narrow windows, look for the code and wrench icons.
+To edit, give the window at least 600 logical pixels of width. Reduce the window zoom if necessary.
+
 The editor lists indexed declarations from different files in one view. The header shows the selected file.
 Press **Ctrl K** and type the start of a symbol name. Press **Enter** to jump to the selected match.
 Press **Ctrl B** to toggle the sidebar. Use the sliders icon to adjust line height, guides, line numbers and colors.
@@ -908,22 +917,28 @@ Filter by role or file. Press **Ctrl+F** to enter a BLAKE3 prefix.
 Compare stored and logical sizes, copy the digest or select **Open code** for a linked declaration.
 Apply or cancel unfinished input before following a link.
 
-Press **Ctrl+P** for **Perf**. The editor confirms pending draft writes and compiles the checked working graph.
-If the editor still holds a verified index, Perf checks its dependencies and reuses eligible semantic results.
-For Linux amd64 release graphs, Perf retains machine code for eligible integer and pointer procedures.
+Select **Build** or press **Ctrl+P**. If an edit is incomplete, Formula keeps it in the active field.
+Apply or cancel the edit before switching views.
+Formula confirms pending draft writes and compiles the checked working graph. You can inspect an applied rename before Commit.
+If the editor still holds a verified index, the compiler checks its dependencies and reuses eligible semantic results.
+For Linux amd64 release graphs, the compiler retains machine code for eligible integer and pointer procedures.
 This includes branches, loops and memory operations in procedures that make no calls.
 A change to a constant in another file can invalidate the generated code even when the procedure text stays the same.
-For eligible integer and boolean procedures, Perf checks the syntax, local bindings, types and constant values before building IR.
-For direct integer and boolean fields accessed through a structure pointer, Perf checks the field type and offset.
-Perf can also skip IR construction for multiple direct calls to eligible `@(force_no_inline)` procedures.
+For eligible integer and boolean procedures, the compiler checks syntax, local bindings, types and constant values before building IR.
+For direct integer and boolean fields accessed through a structure pointer, it checks the field type and offset.
+It can also skip IR construction for multiple direct calls to eligible `@(force_no_inline)` procedures.
 It checks each signature and binds the calls to their current targets in evaluation order.
 The target bodies can change independently.
-For other procedures, Perf checks the lowered instructions and resolves calls against the current program.
+For other procedures, the compiler checks the lowered instructions and resolves calls against the current program.
 The cache lasts until the editor exits. Debug builds generate fresh code for source locations.
-Perf generates a new image each time. Its timings exclude opening the database for a graph already in memory.
-You can inspect an applied rename before Commit. Unapplied field text must first be applied or cancelled.
-Explore source, IR, assembly and compiler passes. Select **Code** or press **Escape** to return.
-If the selected declaration did not change, Data and Perf preserve the original code row.
+Each build generates a new image. For a graph already in memory, the timings exclude opening the database.
+
+In **Build**, press **Ctrl+P** to find a procedure or page. Explore source, IR, assembly and compiler passes.
+Select **Source** or press **Escape** to return to the editor. Formula keeps your draft.
+If you selected a different procedure, Formula reveals its declaration. Otherwise it keeps the original code row.
+
+If you start with `formula build --gui`, **Source** shows the procedure from the report in read-only mode.
+This command never creates a database. Press **Ctrl+P** to search procedures. Select **Build** to return to the same page.
 
 ## Direct build limits
 

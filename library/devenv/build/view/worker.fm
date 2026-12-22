@@ -21,18 +21,21 @@ Compile_Callback :: #type proc(data: rawptr, progress: ^build_report.Progress) -
 	report_exit_code: bool,
 	data:   rawptr,
 	hosted: bool,
-	generation, result_generation: u64,
+	generation, view_generation: u64,
 	retired_generation: Atomic(u64),
 	selection:      Selection_Request,
 	selected:       int,
 	search_failed:  bool,
 	search_scratch: []u64,
 	search_filter:  profile.Search_Filter,
+	search_text:    string,
 	search_query:   fuzzy.Text,
 	progress:       build_report.Progress,
 	request, completed: sync.Futex,
-	result:  ^build_report.Report,
-	summary: profile.Procedure_Summary,
+	result:       ^build_report.Report,
+	summary:      profile.Procedure_Summary,
+	first_source: int,
+	declaration_rows:  []int,
 	declaration_kinds: [4]int,
 	binary:        Binary_View,
 	report_memory: memory.Growing_Arena,
@@ -59,6 +62,7 @@ Compile_Callback :: #type proc(data: rawptr, progress: ^build_report.Progress) -
 	worker.code_memory     = memory.growing_arena_make(allocator)
 	worker.pass_memory     = memory.growing_arena_make(allocator)
 	worker.embedded_memory = memory.growing_arena_make(allocator)
+	worker.first_source    = -1
 }
 
 // Call once before the UI opens the singleton dashboard and the worker serves requests.
@@ -72,13 +76,8 @@ worker_initialize :: proc(compile: Compile_Callback, data: rawptr = nil, inspect
 
 // Call after the host stops serving requests and stops drawing the dashboard.
 worker_destroy :: proc() {
-	release_query(&worker)
-	build_report.destroy(worker.result)
-	destroy_sizes()
-	memory.growing_arena_destroy(&worker.embedded_memory)
-	memory.growing_arena_destroy(&worker.pass_memory)
-	memory.growing_arena_destroy(&worker.report_memory)
-	memory.growing_arena_destroy(&worker.code_memory)
+	release_view(&worker)
+	destroy_size_history()
 	memory.free_string(dashboard.copied, os.heap_allocator())
 	ui_destroy_fields()
 	dashboard = {}
@@ -87,29 +86,36 @@ worker_destroy :: proc() {
 }
 
 @(private) release_query :: proc(job: ^Build_Worker) {
-	original := job.search_query.original
 	fuzzy.destroy(&job.search_query, os.heap_allocator())
-	memory.free_string(original, os.heap_allocator())
 	job.match_count   = 0
 	job.search_failed = false
 }
 
-@(private) release_report :: proc(job: ^Build_Worker) {
+@(private) release_view :: proc(job: ^Build_Worker) {
 	release_query(job)
+	release_size_view()
+	layout_data = {}
 	build_report.destroy(job.result)
 	job.result = nil
-	memory.growing_arena_clear(&job.pass_memory)
-	memory.growing_arena_clear(&job.code_memory)
-	memory.growing_arena_clear(&job.report_memory)
+	job.view_generation = 0
+	job.code, job.passes, job.typing, job.embedded = {}, {}, {}, {}
+	job.binary, job.summary, job.declaration_kinds = {}, {}, {}
+	job.first_source     = -1
+	job.declaration_rows = nil
+	job.items, job.matches, job.search_scratch = nil, nil, nil
+	memory.growing_arena_destroy(&job.embedded_memory)
+	memory.growing_arena_destroy(&job.pass_memory)
+	memory.growing_arena_destroy(&job.code_memory)
+	memory.growing_arena_destroy(&job.report_memory)
 }
 
 // Call on the same worker as worker_execute, after the UI closes the dashboard.
 // If this returns true, the worker can mutate the graph before serving another request.
 // If a reopened dashboard already owns a newer report, returns false and keeps that report.
 worker_release_report :: proc() -> bool {
-	if worker.result == nil do return true
-	if worker.result_generation > worker.retired_generation.load(.Acquire) do return false
-	release_report(&worker)
+	if worker.view_generation == 0 do return true
+	if worker.view_generation > worker.retired_generation.load(.Acquire) do return worker.result == nil
+	release_view(&worker)
 	return true
 }
 
@@ -124,14 +130,13 @@ worker_requested :: proc() -> bool {
 worker_execute :: proc() -> bool {
 	job     := &worker
 	request := Request(job.request.load(.Acquire))
-	if request == .Wait || request == .Close {
-		if job.hosted do _ = worker_release_report()
-		return false
-	}
-	if !job.hosted || job.generation > job.retired_generation.load(.Acquire) {
+	_        = worker_release_report()
+	if request == .Wait || request == .Close do return false
+	if job.generation > job.retired_generation.load(.Acquire) && !job.progress.cancelled.load(.Acquire) {
+		job.view_generation = job.generation
 		execute_request(job, request)
 	}
-	if job.hosted do _ = worker_release_report()
+	_ = worker_release_report()
 	_, publish := job.request.compare_exchange(u32(request), u32(Request.Wait), .Acq_Rel, .Acquire)
 	if publish {
 		job.completed.store(1, .Release)
@@ -143,26 +148,41 @@ worker_execute :: proc() -> bool {
 @(private) execute_request :: proc(job: ^Build_Worker, request: Request) {
 	switch request {
 	case .Compile:
-		release_report(job)
-		job.result_generation = job.generation
 		if job.compile != nil {
 			job.result = job.compile(job.data, &job.progress)
 		}
 		if job.progress.cancelled.load(.Acquire) do return
-		job.binary  = {}
-		job.summary = {}
-		job.declaration_kinds  = {}
-		job.items, job.matches = nil, nil
-		job.search_scratch     = nil
-		prepare_sizes(job.result)
+		prepare_sizes(job.result, &job.progress.cancelled)
+		if job.progress.cancelled.load(.Acquire) do return
 		if job.result != nil {
 			report     := job.result
 			job.summary = profile.procedure_summary(report.procedures)
 
-			for declaration in report.declarations do job.declaration_kinds[int(declaration.kind)] += 1
+			if !job.hosted && !report.cached && job.inspections.code != nil {
+				for procedure, index in report.procedures {
+					if procedure.span.file != "" && procedure.span.start >= 0 && procedure.span.end > procedure.span.start {
+						if job.first_source >= 0 && procedure.size <= report.procedures[job.first_source].size do continue
+						job.first_source = index
+					}
+				}
+
+				if job.first_source >= 0 {
+					job.declaration_rows = memory.make_slice(int, len(report.procedures), memory.growing_arena_allocator(&job.report_memory)) or_else nil
+				}
+			}
+
+			for declaration, row in report.declarations {
+				if job.progress.cancelled.load(.Acquire) do return
+				job.declaration_kinds[int(declaration.kind)] += 1
+				if len(job.declaration_rows) == 0 do continue
+				index := build_report.procedure_index(report, declaration.index)
+				if index >= 0 do job.declaration_rows[index] = row + 1
+			}
 
 			prepare_binary(&job.binary, &report.binary, &job.report_memory)
+			if job.progress.cancelled.load(.Acquire) do return
 			prepare_search(job, report)
+			if job.progress.cancelled.load(.Acquire) do return
 			prepare_layouts(report, job.inspections)
 		}
 	case .Inspect:
@@ -174,16 +194,20 @@ worker_execute :: proc() -> bool {
 		job.passes = {message = "Pass inspection is unavailable."}
 		if job.inspections.passes != nil do job.passes = job.inspections.passes(job.result, job.procedure, memory.growing_arena_allocator(&job.pass_memory))
 	case .Compare:
-		prepare_comparison(job.baseline)
+		prepare_comparison(job.baseline, &job.progress.cancelled)
 	case .Typing:
 		job.typing = {error = "Typing replay is unavailable."}
-		if job.inspections.typing != nil do job.typing = job.inspections.typing(job.result)
+		if job.inspections.typing != nil do job.typing = job.inspections.typing(job.result, &job.progress.cancelled)
 	case .Search:
-		job.search_failed = !run_search(job, os.heap_allocator())
+		release_query(job)
+		job.search_query.original = job.search_text
+		job.search_failed         = !run_search(job, os.heap_allocator())
 	case .Embedded:
 		memory.growing_arena_clear(&job.embedded_memory)
 		job.embedded = {failure = "Embedded builds are unavailable."}
-		if job.inspections.embedded != nil do job.embedded = job.inspections.embedded(&job.embedded_request, memory.growing_arena_allocator(&job.embedded_memory))
+		if job.inspections.embedded != nil {
+			job.embedded = job.inspections.embedded(&job.embedded_request, memory.growing_arena_allocator(&job.embedded_memory), &job.progress.cancelled)
+		}
 	case .Select:
 		job.selected = build_report.declaration_procedure(job.result, job.selection.identity)
 	case .Wait, .Close:
