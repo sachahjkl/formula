@@ -176,6 +176,10 @@ Keep these checks local to service state; a general ownership system is a separa
 Start borrow analysis at the receiver of each selected operation, including targets known only after specialization.
 Follow local aliases to a fixed point. Check each direct helper once per borrowed argument position, including recursive groups.
 An opaque callee cannot prove that the argument stays local. A scalar field read carries no borrow.
+The checked byte-slice copy primitive consumes both views synchronously. It moves only byte values and returns a count.
+Keep copies of references outside this rule. Resolve the builtin symbol before applying it, since a module can declare its own copy procedure.
+Use the standard slice reader for the dynamic read example. It can copy the unread prefix without exposing a raw address.
+Use the same primitive for a slice writer. Preserve overlap semantics and report the exact prefix written on a short write.
 
 Check a worker handoff from the storage that supplies its checked provider binding. A copied payload
 can still carry an address. A bounded group finishes all started callbacks even when a native wait
