@@ -1313,6 +1313,57 @@ Neither experiment showed a reproducible speedup. Keep the ordinary path.
 The regression in `tests/semantic_generic_arguments.fm` changes the result type of a
 dependency used only inside the generic body. Both indexes must report the fresh diagnostic.
 
+### Reuse template syntax and specialization signatures
+
+Compare a479293a with the candidate on the fixed compiler rename. Both runners report
+the arena allocation for rebuilding the index. The baseline compiler matches ab400c24
+byte for byte. Build with the same release compiler, library and Nix environment.
+
+Six instrumented checks at 16 threads each created 2,462 generic procedure instances.
+Mean coordinator time per check was 18.49 ms for bodies, 2.11 ms for signatures and ABI,
+1.38 ms for names and 1.11 ms for obtaining a copy and allocating its file.
+Subtract nested procedure materialization and its logging from the enclosing body.
+Worker preparation runs outside these intervals. The timings include clock overhead.
+
+The rebuilt index reused 4,523 template trees and 2,257 signature plans.
+These counts include reuse within the same check. Perf took 4,523 trees from that index
+at both thread counts. The 16-thread check still sent 1,268 callers to the coordinator.
+The index arena grew from 24,623,928 to 25,710,096 bytes. This excludes temporary storage.
+The test releases the parent arena before using the rebuilt index. It checks two types
+for one template and compares diagnostics after changing a dependency in another file.
+
+Run the candidate, baseline, baseline and candidate in that order. Each run has six pairs per thread count.
+Use the median of twelve indexed builds per version and thread count.
+
+| Indexed Perf, median ms | 1 thread before / after | 16 threads before / after |
+| --- | ---: | ---: |
+| Rebuild the editor index separately | 261.22 / 257.90 | 250.48 / 256.80 |
+| Body pass | 118.36 / 115.11 | 76.08 / 75.26 |
+| All checks | 181.68 / 177.83 | 111.41 / 110.44 |
+| Load, check and generate | 1414.37 / 1408.54 | 295.99 / 294.76 |
+| Complete report | 1663.57 / 1658.02 | 564.19 / 564.66 |
+
+The CLI has no previous index. Six balanced rounds gave these median wall times:
+
+| CLI, median ms | 1 thread before / after | 16 threads before / after |
+| --- | ---: | ---: |
+| Text | 1430 / 1486 | 298 / 298.5 |
+| FMDB | 1568.5 / 1573.5 | 311 / 312 |
+
+All 96 measured Perf builds and 48 CLI builds matched their respective executable references.
+All 26 JSON diagnostics matched at both thread counts across the two versions.
+
+In reverse order, checks went from 181.77 to 178.63 ms at one thread and
+111.41 to 110.85 ms at 16 threads. The complete 16-thread report took 565.37 / 566.66 ms.
+The complete runner executed about 0.17% fewer user instructions at one thread and
+0.23% fewer at 16 threads. The CLI still took longer with FMDB than with text.
+
+The index always runs on one thread. To isolate it, add `-D INDEX_ONLY=true`
+to the workspace runner. Pin it to core 6. Alternate six runs per version, with
+six rebuilds in each run. Across 36 samples per version the median fell from
+261.94 to 258.31 ms. The body pass took 125.08 / 121.96 ms. Median user instructions
+per run, including setup, fell from 17.041 to 16.768 billion.
+
 ### Moving a procedure between compiler modules
 
 Freeze `src/driver` on Linux amd64 with `--release --portable --database`. Use a separate copy for each trial.

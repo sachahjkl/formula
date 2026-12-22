@@ -652,7 +652,16 @@ serial walk can evaluate constants between visits.
     Body workers prepare independent syntax trees in their program-owned arenas. No worker reads a sibling's output.
     After the join only the serial checker can take a copy. It still resolves each call, validates its constraints and checks the instance cache.
     Only a real request allocates a file identity and fresh annotations. Missing or unused copies cannot change publication order.
+  - Keep one unmodified, renumbered syntax tree per source template in the editor index.
+    A template's nested scopes, inserts and replacements can depend on the caller. Exclude these templates.
+    Require the same symbol, source file, declaration node and unchanged file before borrowing a tree.
+    Each new index owns its tree. Each instance copies the nodes before checking its body.
+    Never copy inferred types, resolved symbols, evaluated defaults, constraints or loop expansions.
+    Rechecking those dependencies permits reuse when an edit changes another file.
   - An unchanged template can also supply the field order and parameter flags of a previous specialization.
+    During indexing, share this plan across specializations of the same declaration.
+    Copy the plan from a validated parent once. A new index must survive release of the parent arena.
+    Only the field plan is shared. Instance-specific body traces and iteration plans stay separate.
     Require the same compile-time parameter mask. Resolve every dependent type against the current bindings.
     Publish fresh fields and procedure types through the ordinary signature checker. Never carry user type numbers between checks.
   - Replay a complete local trace with identical primitive parameters and result, or a sequence of element transfers.
