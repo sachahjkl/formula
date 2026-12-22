@@ -1,0 +1,327 @@
+#module checker
+
+#import "std:collections"
+#import "std:memory"
+#import "std:sort"
+
+// A receiver slot identifies a service and its checked provider pointer type.
+Service_Receiver :: struct {
+	service: u32,
+	type_id: Type_Id,
+}
+
+Service_Variant_Root :: struct {
+	procedure: u32,
+	site: Service_Site,
+	providers: []Service_Receiver,
+}
+
+// Use the checked origin and the enclosing call site for a default expression.
+// Exactly one of procedure (direct call) and service (operation) must be set.
+Service_Variant_Call_Key :: struct {
+	site, default_site: Service_Site,
+	procedure, service: u32,
+}
+
+Service_Variant_Edge :: struct {
+	caller: u32,
+	key: Service_Variant_Call_Key,
+	overrides: []Service_Receiver,
+}
+
+Service_Variant_Resolver :: struct {
+	userdata: rawptr,
+	procedure: proc(userdata: rawptr, key: Service_Variant_Call_Key, provider: Type_Id) -> u32,
+}
+
+Service_Variant_Id :: distinct int
+NO_SERVICE_VARIANT :: Service_Variant_Id(0)
+
+Service_Variant_Call :: struct {
+	key: Service_Variant_Call_Key,
+	callee: Service_Variant_Id,
+}
+
+Service_Variant :: struct {
+	procedure: u32,
+	receivers: []Service_Receiver,
+	calls: []Service_Variant_Call,
+}
+
+Service_Variant_Issue_Kind :: enum { None, Missing_Provider, Unresolved_Operation }
+
+Service_Variant_Issue :: struct {
+	kind: Service_Variant_Issue_Kind,
+	site: Service_Site,
+	caller, procedure, service: u32,
+	provider_type: Type_Id,
+	// Pass this need to service_witness. A missing operation receiver can lack a witness.
+	need: Service_Need,
+}
+
+Service_Variant_Plan :: struct {
+	variants: []Service_Variant,
+	@(private = "file") storage: collections.Array(Service_Variant),
+	@(private = "file") roots: []Service_Variant_Id,
+}
+
+@(private = "file")
+service_variant_hash :: proc(procedure: u32, receivers: []Service_Receiver) -> u64 {
+	value := collections.hash_u64(u64(procedure))
+	for receiver in receivers {
+		value = collections.hash_u64(value ~ (u64(receiver.service) << 32 | u64(receiver.type_id)))
+	}
+	return value
+}
+
+@(private = "file")
+service_receiver_identity_compare :: proc(left, right: Service_Receiver) -> int {
+	if left.service == right.service do return 0
+	return -1 if left.service < right.service else 1
+}
+
+@(private = "file")
+service_receiver_compare :: proc(left, right: Service_Receiver) -> int {
+	if order := service_receiver_identity_compare(left, right); order != 0 do return order
+	if left.type_id != right.type_id do return -1 if left.type_id < right.type_id else 1
+	return 0
+}
+
+@(private = "file")
+service_receivers_compare :: proc(left, right: []Service_Receiver) -> int {
+	for index in 0..<min(len(left), len(right)) {
+		order := service_receiver_compare(left[index], right[index])
+		if order != 0 do return order
+	}
+	return len(left) - len(right)
+}
+
+@(private = "file")
+service_variant_site_compare :: proc(left, right: Service_Site) -> int {
+	if left.file != right.file do return -1 if left.file < right.file else 1
+	if left.node != right.node do return -1 if left.node < right.node else 1
+	return 0
+}
+
+@(private = "file")
+service_variant_call_key_compare :: proc(left, right: Service_Variant_Call_Key) -> int {
+	if order := service_variant_site_compare(left.default_site, right.default_site); order != 0 do return order
+	if order := service_variant_site_compare(left.site, right.site); order != 0 do return order
+	if left.procedure != right.procedure do return -1 if left.procedure < right.procedure else 1
+	if left.service != right.service do return -1 if left.service < right.service else 1
+	return 0
+}
+
+@(private = "file")
+service_variant_edge_less :: proc(left, right: Service_Variant_Edge) -> bool {
+	if left.caller != right.caller do return left.caller < right.caller
+	if order := service_variant_call_key_compare(left.key, right.key); order != 0 do return order < 0
+	return service_receivers_compare(left.overrides, right.overrides) < 0
+}
+
+@(private = "file")
+Service_Variant_Root_Order :: struct {
+	root: Service_Variant_Root,
+	index: int,
+}
+
+@(private = "file")
+service_variant_root_less :: proc(left, right: Service_Variant_Root_Order) -> bool {
+	if left.root.procedure != right.root.procedure do return left.root.procedure < right.root.procedure
+	if order := service_variant_site_compare(left.root.site, right.root.site); order != 0 do return order < 0
+	return service_receivers_compare(left.root.providers, right.root.providers) < 0
+}
+
+@(private = "file")
+service_variant_provider :: proc(inherited, overrides: []Service_Receiver, service: u32) -> Type_Id {
+	target := Service_Receiver {.service}
+	if index, found := sort.binary_search(overrides, target, service_receiver_identity_compare); found do return overrides[index].type_id
+	if index, found := sort.binary_search(inherited, target, service_receiver_identity_compare); found do return inherited[index].type_id
+	return TYPE_INVALID
+}
+
+@(private = "file")
+Service_Variant_Builder :: struct {
+	solution: ^Service_Solution,
+	plan: ^Service_Variant_Plan,
+	seen: collections.Map(u64, Service_Variant_Id),
+	collisions: collections.Array(Service_Variant_Id),
+	projection: collections.Array(Service_Receiver),
+}
+
+@(private = "file")
+service_variant_intern :: proc(builder: ^Service_Variant_Builder, procedure: u32, inherited, overrides: []Service_Receiver,
+	site: Service_Site, caller: u32) -> (id: Service_Variant_Id, issue: Service_Variant_Issue, failure: memory.Allocator_Error) {
+	required := builder.solution.procedures[procedure].required
+	failure = collections.array_resize(&builder.projection, len(required))
+	if failure != .None do return
+	receivers := collections.array_to_slice(&builder.projection)
+	for need, index in required {
+		provider := service_variant_provider(inherited, overrides, need.service)
+		if provider == TYPE_INVALID {
+			issue = {kind = .Missing_Provider, .site, .caller, .procedure, service = need.service, .need}
+			return
+		}
+		receivers[index] = {need.service, provider}
+	}
+
+	storage := &builder.plan.storage
+	hash := service_variant_hash(procedure, receivers)
+	head, _ := collections.map_get(&builder.seen, hash)
+	for candidate := head; candidate != NO_SERVICE_VARIANT; candidate = builder.collisions.data[int(candidate) - 1] {
+		variant := storage.data[int(candidate) - 1]
+		if variant.procedure == procedure && len(variant.receivers) == len(receivers) &&
+			service_receivers_compare(variant.receivers, receivers) == 0 do return candidate, {}
+	}
+
+	failure = collections.array_append(&builder.collisions, head)
+	if failure != .None do return
+	stored, failure := memory.make_slice_non_zeroed(Service_Receiver, len(required), storage.allocator)
+	if failure != .None do return
+	_ = copy(stored, receivers)
+	failure = collections.array_append(storage, {.procedure, receivers = stored})
+	if failure != .None {
+		memory.free_slice(stored, storage.allocator)
+		return
+	}
+	// Publish before following edges so each recursive visit reuses this ID.
+	id = Service_Variant_Id(storage.count)
+	return id, {}, collections.map_set(&builder.seen, hash, id)
+}
+
+@(private = "file")
+service_variant_resolve :: proc(builder: ^Service_Variant_Builder, inherited: []Service_Receiver,
+	edge: Service_Variant_Edge, resolver: Service_Variant_Resolver)
+	-> (id: Service_Variant_Id, issue: Service_Variant_Issue, failure: memory.Allocator_Error) {
+	key := edge.key
+	site := key.site if key.default_site.node == 0 else key.default_site
+	callee := key.procedure
+	if key.service != 0 {
+		provider := service_variant_provider(inherited, edge.overrides, key.service)
+		if provider == TYPE_INVALID {
+			return NO_SERVICE_VARIANT, {kind = .Missing_Provider, .site, caller = edge.caller,
+				procedure = edge.caller, service = key.service}
+		}
+		if resolver.procedure != nil do callee = resolver.procedure(resolver.userdata, key, provider)
+		if callee == 0 {
+			return NO_SERVICE_VARIANT, {kind = .Unresolved_Operation, .site, caller = edge.caller,
+				service = key.service, provider_type = provider}
+		}
+	}
+	if int(callee) >= len(builder.solution.procedures) do return NO_SERVICE_VARIANT, {}, .Invalid_Argument
+	return service_variant_intern(builder, callee, inherited, edge.overrides, site, edge.caller)
+}
+
+// Resolve reachable variants in stable root and call order. Procedure IDs must
+// refer to checked declarations, including their generic instances. Provider
+// lists must contain unique service identities in ascending order. Flatten
+// lexical scopes before planning, keeping the nearest binding for each site.
+// The resolver returns the checked implementation or zero if it cannot resolve
+// the operation. The plan owns its tables and retains no input or scratch storage.
+// On an issue or allocation failure, no partial plan is returned.
+service_plan_variants :: proc(solution: ^Service_Solution, roots: []Service_Variant_Root, edges: []Service_Variant_Edge,
+	resolver: Service_Variant_Resolver, scratch, allocator: Allocator)
+	-> (plan: Service_Variant_Plan, issue: Service_Variant_Issue, failure: memory.Allocator_Error) {
+	plan.storage.allocator = allocator
+	defer if failure != .None || issue.kind != .None do service_variant_plan_destroy(&plan)
+
+	root_order := memory.make_slice_non_zeroed(Service_Variant_Root_Order, len(roots), scratch) or_return
+	defer memory.free_slice(root_order, scratch)
+	for root, index in roots {
+		if root.procedure == 0 || int(root.procedure) >= len(solution.procedures) do return plan, {}, .Invalid_Argument
+		root_order[index] = {.root, .index}
+	}
+	sort.sort_slice(root_order, service_variant_root_less)
+	plan.roots = memory.make_slice_non_zeroed(Service_Variant_Id, len(roots), allocator) or_return
+
+	ordered := memory.make_slice_non_zeroed(Service_Variant_Edge, len(edges), scratch) or_return
+	defer memory.free_slice(ordered, scratch)
+	_ = copy(ordered, edges)
+	sort.sort_slice(ordered, service_variant_edge_less)
+
+	// The range for one procedure is shared by all its concrete variants.
+	starts := memory.make_slice_non_zeroed(int, len(solution.procedures) + 1, scratch) or_return
+	defer memory.free_slice(starts, scratch)
+	position := 0
+	for caller in 0..<len(starts) {
+		starts[caller] = position
+		for position < len(ordered) && int(ordered[position].caller) == caller {
+			key := ordered[position].key
+			if (key.procedure == 0) == (key.service == 0) do return plan, {}, .Invalid_Argument
+			position += 1
+		}
+	}
+	if position != len(ordered) do return plan, {}, .Invalid_Argument
+
+	builder := Service_Variant_Builder {
+		.solution, plan = &plan,
+		seen = {allocator = scratch},
+		collisions = {allocator = scratch},
+		projection = {allocator = scratch},
+	}
+	defer collections.map_destroy(&builder.seen)
+	defer collections.array_destroy(&builder.collisions)
+	defer collections.array_destroy(&builder.projection)
+	for entry in root_order {
+		root := entry.root
+		plan.roots[entry.index], issue, failure = service_variant_intern(&builder, root.procedure, root.providers, nil, root.site, 0)
+		if issue.kind != .None || failure != .None do return
+	}
+
+	calls := collections.Array(Service_Variant_Call) {allocator = scratch}
+	defer collections.array_destroy(&calls)
+	for index := 0; index < plan.storage.count; index += 1 {
+		variant := plan.storage.data[index]
+		collections.array_clear(&calls)
+		for edge in ordered[starts[variant.procedure]:starts[variant.procedure + 1]] {
+			callee: Service_Variant_Id
+			callee, issue, failure = service_variant_resolve(&builder, variant.receivers, edge, resolver)
+			if issue.kind != .None || failure != .None do return
+			if calls.count > 0 && calls.data[calls.count - 1].key == edge.key {
+				if calls.data[calls.count - 1].callee != callee do return plan, {}, .Invalid_Argument
+				continue
+			}
+			failure = collections.array_append(&calls, {key = edge.key, .callee})
+			if failure != .None do return
+		}
+		resolved := memory.make_slice_non_zeroed(Service_Variant_Call, calls.count, allocator) or_return
+		_ = copy(resolved, collections.array_to_slice(&calls))
+		plan.storage.data[index].calls = resolved
+	}
+
+	plan.variants = collections.array_to_slice(&plan.storage)
+	return
+}
+
+service_variant_root :: proc(plan: ^Service_Variant_Plan, input_index: int) -> Service_Variant_Id {
+	if input_index < 0 || input_index >= len(plan.roots) do return NO_SERVICE_VARIANT
+	return plan.roots[input_index]
+}
+
+service_variant_at :: proc(plan: ^Service_Variant_Plan, variant: Service_Variant_Id) -> ^Service_Variant {
+	if int(variant) < 1 || int(variant) > len(plan.variants) do return nil
+	return &plan.variants[int(variant) - 1]
+}
+
+@(private = "file")
+service_variant_call_compare :: proc(left, right: Service_Variant_Call) -> int {
+	return service_variant_call_key_compare(left.key, right.key)
+}
+
+service_variant_callee :: proc(plan: ^Service_Variant_Plan, variant: Service_Variant_Id, key: Service_Variant_Call_Key) -> Service_Variant_Id {
+	body := service_variant_at(plan, variant)
+	if body == nil do return NO_SERVICE_VARIANT
+	index, found := sort.binary_search(body.calls, Service_Variant_Call {.key}, service_variant_call_compare)
+	return body.calls[index].callee if found else NO_SERVICE_VARIANT
+}
+
+service_variant_plan_destroy :: proc(plan: ^Service_Variant_Plan) {
+	storage := &plan.storage
+	for variant in collections.array_to_slice(storage) {
+		memory.free_slice(variant.calls, storage.allocator)
+		memory.free_slice(variant.receivers, storage.allocator)
+	}
+	memory.free_slice(plan.roots, storage.allocator)
+	collections.array_destroy(storage)
+	plan^ = {}
+}
