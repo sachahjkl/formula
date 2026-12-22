@@ -38,6 +38,13 @@ A reachable allocator field, a copy of `context` or a call to `context_default()
 
 **A program adds fields** with `#add_context name: T = default`, at file scope. The compiler builds `Context` from the base fields and the added fields, in the order of their source modules and of their place in the source. Example: the binding of modus adds the system record.
 
+Collect only the active declarations, including separate defaults. Resolving their types can create other fields.
+Reserve the context fields together after that step. Keep the defaults in program storage sized from the declarations.
+A field name identifies one slot. Reject a second field of the same name, including a base field.
+A program can replace a system default with `#context_default` without creating a second slot.
+Check the size with wide arithmetic before storing offsets. Reject a layout that cannot fit the size of a type.
+Never publish a wrapped size or a prefix of the defaults.
+
 ```
 // In the binding of modus (modus:system), not in the system contract.
 #add_context system: ^operation.Context

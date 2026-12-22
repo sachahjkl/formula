@@ -10,4 +10,6 @@ The same rule applies when different pointers name the same array. The body can 
 
 Use the existing computed array loop and constant evaluator. The static result type needs the collection type, not its contents. A constant result still requires constant evaluation of the collection and the body.
 
-Keep the constant-bound range form. Reject collections with runtime length, enumerated or structure-of-arrays storage, and reference bindings. Apply the existing array size limit and the constant folder's limit of 65,536 elements. No implicit allocation or result element inference is needed.
+Keep the constant-bound range form. Reject collections with runtime length, enumerated or structure-of-arrays storage, and reference bindings.
+Check the result size as for any fixed array. The constant folder uses the checked length and the caller's storage.
+The source and result have separate layouts. An element count alone cannot predict their storage cost.

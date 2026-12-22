@@ -18,6 +18,23 @@ Effect_Call :: struct {
 	filesystem_only:    bool,
 }
 
+// The getter has its own index node. The update shares the setter's site.
+@(private)
+record_effect_call :: proc(p: ^Program, calls: ^collections.Stack(Effect_Call), call: Effect_Call) -> bool {
+	if p.operators != nil {
+		file := p.files[call.origin.file]
+		if file.ast.nodes[call.origin.node].kind == .Stmt_Assign {
+			update := effect_update(p, file, call.origin.node)
+			if update != 0 {
+				operation       := call
+				operation.callee = update
+				if !collections.stack_push(calls, operation) do return false
+			}
+		}
+	}
+	return collections.stack_push(calls, call)
+}
+
 Effect_Source :: struct {
 	last_call:       u32,
 	blocking:        u32,
@@ -33,6 +50,18 @@ Effect_Node :: struct {
 
 @(private = "file")
 Effect_Walk_Result :: enum { Complete, Opaque, Retry, Out_Of_Memory }
+
+@(private = "file")
+effect_result_defaults :: proc(p: ^Program, signature: Type_Id, pending: ^collections.Stack(Effect_Node), site: Effect_Place) -> bool {
+	results := p.types[signature].kind_data.procedure_returns
+
+	for index in results.first_field..<results.first_field + results.count {
+		field := &p.fields[index]
+		if .Has_Default in field.flags && !collections.stack_push(pending, Effect_Node { field.file_index, field.default_node, site }) do return false
+	}
+
+	return true
+}
 
 // A procedure literal has its own symbol. An expansion runs in the caller instead.
 @(private = "file")
@@ -54,7 +83,7 @@ effect_body_calls :: proc(p: ^Program, caller: u32, calls: ^collections.Stack(Ef
 	checked_bindings := false
 	if collections.map_len(defaults) != 0 do collections.map_clear(defaults)
 	plan: Effect_Plan
-	if !check_filesystem && p.semantic_queries != nil {
+	if !check_filesystem && p.semantic_queries != nil && !signature_has_result_defaults(p, symbol.type_id) {
 		plan = effect_plan(p, symbol.file_index, body)
 		if plan.key != 0 && p.previous_queries != nil {
 			start := calls.count
@@ -67,13 +96,18 @@ effect_body_calls :: proc(p: ^Program, caller: u32, calls: ^collections.Stack(Ef
 	}
 	defer if plan.key != 0 && !p.semantic_queries.replay_only && !plan.record do p.semantic_queries.effect_sites.count = plan.start
 	if !collections.stack_push(pending, Effect_Node { file = symbol.file_index, node = body }) do return .Out_Of_Memory
+	if !effect_result_defaults(p, symbol.type_id, pending, {}) do return .Out_Of_Memory
 
 	for pending.count != 0 {
 		pending.count -= 1
 		item := pending.items[pending.count]
 		file := p.files[item.file]
 		node := file.ast.nodes[item.node]
-		if node.kind == .Expr_Proc_Lit || node.kind == .Decl_Proc || node.kind == .Expr_Run || node.kind == .Type_Proc || node.kind == .Expr_Code || node.kind == .Expr_Bake_Arguments do continue
+		if has_call_flag(file, item.node, .Unevaluated) {
+			plan.record = false
+			continue
+		}
+		if node.kind == .Expr_Proc_Lit || node.kind == .Decl_Proc || node.kind == .Expr_Run || node.kind == .Type_Proc || node.kind == .Expr_Directive || node.kind == .Expr_Code || node.kind == .Expr_Bake_Arguments do continue
 		if check_filesystem {
 			if node.kind == .Stmt_Const_Decl || node.kind == .Decl_Assert do continue
 			if filesystem_implicit_call(p, caller, { item.file, item.node }) && !filesystem_unknown(calls, caller, item) do return .Out_Of_Memory
@@ -98,19 +132,26 @@ effect_body_calls :: proc(p: ^Program, caller: u32, calls: ^collections.Stack(Ef
 			continue
 		}
 		if (require_closed || check_filesystem) && node.kind == .Expr_Call && int(item.node) >= len(file.node_symbols) do return .Opaque
-		if plan.record && node.kind == .Expr_Call {
+		// A change in another file can turn a primitive operation into a call on replay.
+		if plan.record && (node.kind == .Expr_Call || effect_operator_site(node.kind)) {
 			if item.file != symbol.file_index || item.default_site.node != parser.NO_NODE ||
-			int(item.node) >= len(file.node_symbols) || file.node_symbols[item.node] == BUILTIN_SYMBOL_BASE + BUILTIN_TYPEID_OF ||
+			int(item.node) >= len(file.node_symbols) ||
 			collections.array_append(&p.semantic_queries.effect_sites, item.node) != .None do plan.record = false
 		}
-		if node.kind == .Expr_Call && int(item.node) < len(file.node_symbols) {
+		if (node.kind == .Expr_Call && int(item.node) < len(file.node_symbols)) || implicit_operator(p, file, item.node) {
 			binding := file.node_symbols[item.node]
-			if binding == BUILTIN_SYMBOL_BASE + BUILTIN_TYPEID_OF do continue
-			if !effect_call_defaults(p, item, pending, defaults) do return .Out_Of_Memory
+			if node.kind == .Expr_Call {
+				if effect_query(p, { item.file, item.node }) {
+					plan.record = false
+					continue
+				}
+				if !effect_call_defaults(p, item, pending, defaults) do return .Out_Of_Memory
+			}
 			resolution := Effect_Target {}
 			if binding >= EXPAND_SYMBOL_BASE && binding - EXPAND_SYMBOL_BASE < p.expand_instance_count {
 				plan.record = false
 				instance   := &p.expand_instances[binding - EXPAND_SYMBOL_BASE]
+				if !effect_result_defaults(p, instance.proc_type, pending, item.default_site) do return .Out_Of_Memory
 				if !collections.stack_push(pending, Effect_Node { instance.body_file, instance.body_node, item.default_site }) do return .Out_Of_Memory
 				resolution.symbol = instance.macro_sym
 			} else if direct_only {
@@ -152,7 +193,7 @@ effect_body_calls :: proc(p: ^Program, caller: u32, calls: ^collections.Stack(Ef
 					origin = {item.file, item.node}, default_site = item.default_site,
 					unchecked_callback = unchecked, filesystem_only = check_filesystem && target == 0 &&
 					(!resolution.indirect || failure_reporter)}
-				if !collections.stack_push(calls, call) do return .Out_Of_Memory
+				if !record_effect_call(p, calls, call) do return .Out_Of_Memory
 			}
 		}
 		mask     := parser.node_child_mask(node.kind)
@@ -370,8 +411,8 @@ effect_calls :: proc(p: ^Program, sources: []Effect_Source, calls: ^collections.
 	return true
 }
 
-CONTEXT_CONTRACTS :: parser.CONTRACT_BLOCKING | parser.CONTRACT_NONBLOCKING | parser.CONTRACT_ACTIVE | parser.CONTRACT_REQUIRES_ACTIVE
-EFFECT_CONTRACTS :: CONTEXT_CONTRACTS | parser.CONTRACT_NO_ALLOC | parser.CONTRACT_ALLOCATES
+CONTEXT\ _CONTRACTS :: parser.CONTRACT_BLOCKING | parser.CONTRACT_NONBLOCKING | parser.CONTRACT_ACTIVE | parser.CONTRACT_REQUIRES_ACTIVE
+EFFECT\  _CONTRACTS :: CONTEXT_CONTRACTS | parser.CONTRACT_NO_ALLOC | parser.CONTRACT_ALLOCATES
 // The runtime must check the scope at this entry before a call can lose it.
 EFFECT_UNCHECKED_CALLBACK :: u32(1 << 31)
 EFFECT_ENTRY_CHECKS :: parser.CONTRACT_BLOCKING | parser.CONTRACT_REQUIRES_ACTIVE | EFFECT_UNCHECKED_CALLBACK

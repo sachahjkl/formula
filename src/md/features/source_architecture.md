@@ -255,6 +255,8 @@ Never perform AST → text → lexer → parser → AST on the structured path. 
 A trusted capture includes observed resources and definitions. Reject a missing resource or mismatched configuration. Do not resolve it on the host.
 The loader can borrow source text. A `#load` result has a different lifetime and identity.
 Give each normalized path one writable address per program, including empty files. Repeated reads reuse it.
+Build paths in the caller's scratch storage. Retain the completed path and digest with the bytes before publishing the entry.
+Failure to store a path must never substitute another resource, even in a closed source table.
 Two names can refer to the same input buffer. The program must keep their image entries distinct
 and leave the input buffer unchanged. Apply this rule to closed text inputs and captured resources alike.
 

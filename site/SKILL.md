@@ -92,6 +92,12 @@ The commands `tokens` (token spans as JSON), `code` (machine code in hexadecimal
 Preview with `formula fmt src`. Write the result with `formula fmt -w src`.
 Run `formula fmt --check .` in CI. Use `formula --threads 4 fmt --check .` to limit parallel work.
 
+Within an identifier, a backslash followed by one or more spaces can align a suffix on the same line.
+`start\  _index` and `start_index` refer to the same name.
+The formatter aligns matching suffixes in consecutive declarations.
+Set `formula_align_identifier_suffixes = false` in `.editorconfig` to keep names contiguous.
+The formatter preserves existing breaks and still aligns assignments and field types.
+
 Put `// fmt:skip` on its own line to preserve the next line.
 For a region, put `// fmt:off` before it and `// fmt:on` after it.
 Use a separate line for each directive. An unmatched directive stops the formatter from writing that file.
@@ -183,6 +189,7 @@ Groups override EditorConfig. Individual switches override groups. The last choi
 | A0002 | Value overwritten before a read | warning |
 | A0003 | Unused import | warning |
 | A0004 | Unreachable statement | warning |
+| A0005 | Call to a deprecated procedure | warning |
 | A1001 | Use `.x` for `x = x` in a record | none |
 | A1002 | Use `typeid_of(x)` for `typeid_of(type_of(x))` | none |
 | A1003 | Infer an array literal from its elements or destination | none |
@@ -369,11 +376,16 @@ Imports bind directories or collections:
 - `#import "formula:checker"` — built-in `src/` collection `formula:`: the compiler as a library (`formula:checker`, `formula:ir`, `formula:backend`), with no promise of stability.
 - `#collection name "relative/path"` — declare a collection for the build.
 
+A module can declare `#module_parameters(STEP: int)(TRACE := false)` after its header.
+Use `counter :: #import "counter" (STEP = 2)(TRACE = true)` to supply both lists.
+The first list selects an instance with its own declarations and state. Equal argument values share an instance.
+The second list sets program parameters. Explicit settings must agree across imports.
+
 ### Declarations and Types
 
 - `X :: expr` declares a compile-time constant, type, or procedure.
 - `x := expr` declares a mutable variable with inferred type.
-- `x: T` declares a zero-initialized mutable variable of type `T`.
+- `x: T` declares a mutable variable of type `T` with its default value.
 - Primitive types: `bool`, `u8`, `u16`, `u32`, `u64`, `u128`, `i8`, `i16`, `i32`, `i64`, `i128`, `int`, `uint`, `uintptr`, `f32`, `f64`, `string`, `cstring`, `rawptr`, `typeid`, `any`.
 - SIMD vectors: `#simd[N]T` (16-byte SSE2 vectors such as `#simd[4]u32`, `#simd[4]f32`, `#simd[2]f64`).
 - Arrays and slices: fixed `[N]T`, inferred length `int.[10, 20, 30]`, enumerated `[Enum]T`, slice `[]T`, slicing `a[lo:hi]`.
@@ -381,8 +393,16 @@ Imports bind directories or collections:
 - Systems constructs: `Atomic(T)` prelude record, saturating (`+|`, `-|`, `*|`) and checked (`+?`, `-?`, `*?`, returning `(T, bool)`) operators, `bit_set` `.first`/`.last`, `#secure x = {}`, endian `read`/`write` (`u16le`..`i64be`), `for #simd` loops, and inline `#asm(...)` procedures.
 - Structs, `using`, unions, enums, bit sets, distinct types:
   - Named `struct` declarations are nominal. Unnamed `struct { ... }` types share structural identity.
-  - `using field: Inner` promotes fields of `Inner` into the outer struct.
+  - A field such as `count: int = 1` supplies an initial value when omitted. `#this` in a field type names its record.
+  - `using field: Inner` promotes fields. `#as field: Inner` permits a value or pointer conversion. Combine them with `using #as`.
+  - A value conversion copies the embedded field. A pointer conversion keeps its address. Two matching paths are ambiguous.
+  - A record can declare constants, types and procedures. Pass the receiver explicitly. `#poke_name Entity sum` makes `Entity.sum` visible in this module.
+  - Use `#specified` after the enum backing type to require an initializer for each member.
+  - Inspect `type_info(T).specified` and `type_info(T).fields[i].is_as` to read the two declaration markers.
   - `#packed`, `#align(N)`, and `#raw_union` control memory layout.
+  - Use `#place field;` to put the next declaration at the offset of an earlier field. The two fields share storage.
+  - An alignment is a positive power of two. Alignment, padded byte size and array length must each fit in `u32`.
+  - Type constructors can nest to 256 levels. Aliases retain the depth of the type they name.
   - `enum` (optional backing integer: `enum u8 { ... }`), `bit_set[Enum]`, `union { A, B }`, `union #no_nil { ... }`, `distinct T`.
 
 ### Arrays, views and updates
@@ -637,12 +657,55 @@ main :: proc() {
 - Procedure groups: `name :: proc{a, b}` dispatches by argument types, `where`, and `$T/interface` satisfaction.
 - Directives and built-in attributes: `#force_inline`, `#force_no_inline`, `@(private)`, `@(test)`, `@(cold)`.
 
+### Inference and specialization
+
+- A parameter `p: ^Position` infers the full record instance. `p.E` and `T.N` read type and value arguments.
+- `$T / Position` preserves the full type, including a record with a `using` path to `Position`.
+- `$T / interface Position` checks visible fields and constraints. Use `Position($E)` to expose the inferred element type.
+- `Buffer(N = 4, E = int)` uses named arguments. A default can use earlier parameters.
+- `#bake_arguments Buffer(N = 4)` fixes `N`. A later call fills the remaining slots. A fixed slot cannot be reassigned.
+- `#modify` can change arguments or reject a specialization. The final arguments determine identity, layout, signature and `where`.
+- `add :: (a, b) => a + b` infers its arguments and result. Use `#this` for recursion and an explicit closure for runtime captures.
+- In `id :: proc(x: $T) -> T { return x }`, use `#bake_constants id(T = int)` to fix the inferred type.
+- `#bake_arguments add(a = 10)` fixes a declared argument. `#bake_arguments(add, a = 10)` has the same effect.
+- In `proc($number: T, $T: typeid)`, the compiler binds `T` before checking `number`. The arguments can appear in either order when named.
+- `$value` requires a constant. `$$value` specializes a constant and keeps a runtime argument otherwise.
+- `is_constant(expr)` tests for a constant without evaluating the expression. Operand errors still produce diagnostics.
+
+### Free operators
+
+A module can declare `operator * :: (v: Vector2, factor: f32) -> Vector2 #symmetric { ... }`.
+At least one operand must be a structure. A comparison returns `bool`.
+Lookup checks the caller's module and the operand modules. The result type and `#as` do not select a candidate.
+`#symmetric` permits either order. An exact match wins over a widening, even in reverse order.
+For equal matches, prefer the written order. Operands run once, left to right.
+A free operator can widen `f32` to `f64` or an integer to a wider type that holds every source value.
+For example, `u32` can widen to `i64`. Two widenings in the same order are ambiguous.
+Use `v * 2`, `2 * v`, `v * 2.0` or `2.0 * v`. Convert a typed integer explicitly with `f32(value)`.
+Use `operator *(v, factor)` to call the operator by name. Use `operator -(v,)` for unary minus.
+Use `~` for binary exclusive OR or unary complement. `^T` is a pointer type.
+
+- `operator += :: (v: ^Vector2, other: Vector2) { ... }` updates a writable receiver and returns no result.
+- If no mutation matches, `v += other` can use `v + other`. Its result must have the receiver type.
+  An ambiguous mutation is an error. An explicit `operator +=` call requires a matching mutation.
+- `operator []` takes a record and a key. `operator []=` takes a pointer to the record, a key and the value.
+- `table[key] += value` saves the receiver and key once. It reads the element before evaluating `value`, then updates and stores it.
+- `operator *[]` takes a record pointer and a key. It returns an element pointer.
+  Use it for `&table[key]`, writes to nested fields and atomic updates.
+- `#poke_name Math dot_product;` extends the group and its public aliases in this importer.
+  `#poke_name Hash_Table operator==;` makes the visible equality operators available to that instance's generic procedures and expansions.
+
 ### Control Flow
 
 - `if cond { ... } else { ... }`, single-statement `if cond do stmt`.
 - Ternary expressions: `a if cond else b` and `cond ? a : b`.
 - `for i in 0..<n`, `for i in 0..=n`, `for val, idx in slice`, `for cond { ... }`, `for { ... }`.
 - `switch x { case A: ... case B, C: ... case: ... }` with no implicit fallthrough.
+- `for &values` binds `it` by reference. `for (&values)` copies each element. `#reverse for` starts at the end.
+- Define `for_expansion :: proc(source: Collection, body: Code, flags: For_Flags) #expand { ... }` for custom iteration.
+  Bind `it` and `it_index` at `#insert body`. Handle `For_Flags.POINTER` and `For_Flags.REVERSE` or reject those modes.
+  Select an expansion explicitly with `for :name item, index in source`.
+- Enum switches check all cases by default. Use `#partial` for a subset and `fallthrough` to enter the next case.
 - `defer stmt` runs on scope exit in reverse order.
 - `v := fallible() or_return` (plus `or_else`, `or_break`, `or_continue`).
 - `#no_bounds_check` disables bounds checks for one statement or block.
@@ -653,7 +716,15 @@ main :: proc() {
 - `context` is read-only inside procedures. Change it for a lexical block with `push_context(field = value) { ... }`.
 - The compiler passes `context` in `r15` only through call subgraphs that read it.
 - `#run expr` evaluates Formula code at compile time. `--impure` runs it as native code.
+- A standalone `#run { ... }` executes during checking. The block cannot read a runtime local from its caller.
+- Mark a mutable module variable with `#no_reset` to keep its last successful compile-time value at startup.
+- `#compile_time` identifies compile-time execution. `#procedure` gives the current name. `#filepath` gives the remapped source directory.
+- `#procedure_of_call f(expr)` selects the concrete procedure without running it or its arguments. Supply only runtime arguments to that procedure.
+  A setter with no result is valid here. An expansion has no procedure address.
+- In an expansion, `call := #caller_code` supplies the original call. Read `len(call.arguments)` or `call.arguments[0].text`.
+  Use a constant index. Arguments keep source order and exclude omitted defaults.
 - `#insert` splices a compile-time `string` or `Code` (`#code { ... }`) value.
+- Use `#insert(code)` within a larger expression. An `#expand` procedure can accept `code: Code` and splice it in scope.
 - `#load("path")` embeds file bytes at compile time.
 - `#assert(cond)` checks a compile-time invariant.
 - `#config(NAME, default)` reads `--define NAME=value`.
@@ -769,6 +840,10 @@ main :: proc() -> int {
 
 ### Declaration contracts
 
+- Initialize named results in the signature, as in `-> (count: int = 0, ok: bool = false)`.
+  A partial return replaces the leading results. A bare return keeps the current values.
+- Use `#must` after the signature to require all results. `@(require_results)` permits an explicit discard with `_`.
+- `#deprecated "use newer"` warns at the call (`A0005`). `#no_context` selects `proc "contextless"`.
 - Mark a scoped builder with `@(scoped)`. Use its call as the entire condition of an `if` block.
   Nest that block inside other conditions. Use `#expand` and `defer` for the cleanup.
 - Mark an owning struct with `@(unique)`. Borrow a local by address. Mark the cleanup procedure with
@@ -829,9 +904,12 @@ A result exposes `declarations`, `inputs`, `modifications`, `procedures`, `forei
 
 ## Rules and Common Pitfalls
 
-- **Bitwise NOT on untyped constants**: `~3` is rejected because untyped constants have no width. Write `~int(3)` or `~u32(3)`.
-- **Explicit conversions**: no implicit narrowing or mixed-sign conversions. Use `int(x)`, `u32(x)`, `f64(x)`, or `transmute(T)x`.
-- **Zero-initialization**: declarations such as `x: T` start at zero. If you use `x: T = ---`, write the value before reading it.
+- **Integer constants**: two untyped constants compute on signed 128-bit words. `~3` gives `-4`. Use `~u8(3)` for an eight-bit mask.
+- **Floating-point range**: an untyped integer must fit before rounding. The largest `u128` fits in `f64` and exceeds the range of `f32`.
+- **Rotations**: `<<<` and `>>>` rotate left and right at shift precedence. The unsigned count wraps at the operand width. `u8(0x81) <<< 9` gives `3`.
+- **Division**: `half: f32 = 1 / 2` gives `0.5`. In `f32(1 / 2)`, integer division gives zero before conversion. Use `f32(1.0 / 2)` for `0.5`.
+- **Explicit conversions**: use `int(x)`, `u32(x)` or `f64(x)` to change a type in an ordinary call or assignment. Use `transmute(T)x` to preserve the bits.
+- **Initialization**: `x: T` applies field defaults. Other fields start at zero. If you use `x: T = ---`, write the value before reading it.
 - **Read-only `context`**: never assign `context.field = v`; open a `push_context(field = v) { ... }` block.
 - **Explicit errors**: mark the error enum with `@(error)` and give success a named zero. For `(int, Count_Error)`, use `return count` for success and `return 0, .Invalid` for failure. A call that supplies both results forwards its error. Use `or_return` to propagate a failure. For `(value, ok)`, always supply the Boolean. Use `_` to discard an error explicitly.
 - **Memory**: use stack buffers or explicit allocation calls. Copying a slice keeps shared storage. Keep that storage live, including across calls and until concurrent users finish.

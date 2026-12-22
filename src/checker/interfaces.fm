@@ -1,0 +1,327 @@
+#module checker
+
+#import "std:collections"
+#import "std:lang/parser"
+#import "std:strings"
+
+Interface_Reason :: enum { Invalid, Scalar, Missing, Field, Conflict, Unbound, Constraint, Where, Application }
+
+Interface_Failure :: struct {
+	reason:   Interface_Reason,
+	name:     string,
+	actual:   Type_Id,
+	expected: Type_Id,
+	multi:    bool,
+}
+
+Interface_Witness :: struct {
+	node:     u32,
+	type:     Type_Id,
+	is_value: bool,
+	value:    i64,
+}
+
+// Infer only from direct occurrences. The applied record checks repeated
+// arguments, dependent expressions and all fixed parts of the field types.
+infer_interface_field :: proc(p: ^Program, file: File_Id, root: u32, argument_type: Type_Id, parameters: []Poly_Binding) {
+	nodes := p.files[file].ast.nodes
+	local: [8]Interface_Witness = ---
+	pending := walk_stack_make(local)
+	defer collections.stack_release(&pending)
+	walk_push(&pending, {node = root, type = argument_type})
+
+	for pending.count != 0 {
+		pending.count -= 1
+		item := pending.items[pending.count]
+		if item.node == parser.NO_NODE || item.type == TYPE_INVALID do continue
+		pattern := nodes[item.node]
+		if pattern.kind == .Expr_Ident || pattern.kind == .Type_Named && pattern.a == 0 && !record_application(pattern) {
+			name := node_tok_text(p, file, pattern.token)
+
+			for &parameter in parameters {
+				if parameter.name != name || parameter.type_id != TYPE_INVALID || parameter.is_value != item.is_value do continue
+				parameter.type_id   = item.type
+				parameter.const_val = item.value
+				break
+			}
+
+			continue
+		}
+		if item.is_value do continue
+		actual := p.types[item.type]
+		if pattern.kind == .Type_Array && actual.kind == .Array {
+			walk_push(&pending, {node = pattern.a, type = TYPE_UNTYPED_INT, is_value = true, value = i64(actual.array_length)})
+			walk_push(&pending, {node = pattern.b, type = actual.element_type})
+		} else if pattern.kind == .Type_Pointer && actual.kind == .Pointer || pattern.kind == .Type_Slice && actual.kind == .Slice {
+			walk_push(&pending, {node = pattern.a, type = actual.element_type})
+		} else if pattern.kind == .Type_Named && record_application(pattern) {
+			origin   := actual.declaration
+			template := record_pattern_symbol(p, file, item.node)
+			if template == 0 || !record_matches_template(p, origin, template) do continue
+			fixed    := partial_record(p, p.symbols[template].type_id)
+			_, slots := record_argument_slots(p, origin.poly_origin_sym, fixed, file, pattern.token, pattern.b) or_continue
+
+			for argument, index in slots {
+				if argument == parser.NO_NODE do continue
+				slot := origin.poly_first_arg + u32(index)
+				walk_push(&pending, {node = argument, type = p.poly_type_args[slot], is_value = p.poly_arg_is_val[slot], value = p.poly_arg_vals[slot]})
+			}
+		}
+	}
+}
+
+Interface_Arguments :: struct {
+	root:      u32,
+	witnesses: []Poly_Binding,
+	bindings:  []Poly_Binding,
+	count:     ^u32,
+	failure:   ^Interface_Failure,
+	bare:      bool,
+}
+
+// Only an explicit $ name can publish a deduction in the caller's scope.
+interface_argument :: proc(p: ^Program, file: File_Id, node: u32, target: Type_Id, modifies: bool, pattern: ^Interface_Arguments, index: int) -> (Type_Id, bool, i64, bool) {
+	witness := pattern.witnesses[index]
+	value   := target != TYPE_TYPEID
+	if value != witness.is_value do return TYPE_INVALID, false, 0, false
+	bindings := pattern.bindings
+	count    := pattern.count
+	name     := ""
+	if node != parser.NO_NODE {
+		argument := p.files[file].ast.nodes[node]
+		simple   := argument.kind == .Type_Named && argument.a == 0 && !record_application(argument) || argument.kind == .Expr_Ident
+		if simple {
+			name = node_tok_text(p, file, argument.token)
+
+			for bound in bindings[:count^] {
+				if bound.name != name do continue
+				if bound.is_value != value || value && bound.type_id != target do return TYPE_INVALID, false, 0, false
+				if !value && argument.flags & parser.NODE_FLAG_POLYMORPHIC != 0 && witness.type_id != TYPE_INVALID && bound.type_id != witness.type_id {
+					if pattern.failure != nil do pattern.failure^ = { reason = .Conflict, actual = witness.type_id }
+					return TYPE_INVALID, false, 0, false
+				}
+				if argument.kind == .Type_Named && argument.c != parser.NO_NODE {
+					if value || !unify_constraint(p, file, argument.c, bound.type_id, bindings, count) do return TYPE_INVALID, false, 0, false
+				}
+				return bound.type_id, value, bound.const_val, true
+			}
+		}
+
+		if !simple || argument.flags & parser.NODE_FLAG_POLYMORPHIC == 0 {
+			if !simple && !value && witness.type_id != TYPE_INVALID && !unify_poly_type(p, file, node, witness.type_id, bindings, count, true) do return TYPE_INVALID, false, 0, false
+			saved := save_compile_bindings(p)
+			defer restore_compile_bindings(p, &saved)
+
+			for binding in bindings[:count^] {
+				if !push_poly_binding(p, file, argument.token, binding) do return TYPE_INVALID, false, 0, false
+			}
+
+			return resolve_record_argument(p, file, node, target, false, modifies)
+		}
+	}
+
+	if witness.type_id == TYPE_INVALID {
+		if pattern.failure != nil do pattern.failure^ = { reason = .Unbound, name = witness.name }
+		return TYPE_INVALID, false, 0, false
+	}
+	if !value {
+		if node != parser.NO_NODE && !unify_poly_type(p, file, node, witness.type_id, bindings, count, true) do return TYPE_INVALID, false, 0, false
+		return witness.type_id, false, 0, true
+	}
+	if witness.type_id != TYPE_UNTYPED_INT && witness.type_id != target do return TYPE_INVALID, false, 0, false
+	key, converted := poly_convert_key(p, file, pattern.root, witness.type_id, target, witness.const_val)
+	if !converted do return TYPE_INVALID, false, 0, false
+	if node != parser.NO_NODE && !unify_record_value(bindings, count, name, target, key) do return TYPE_INVALID, false, 0, false
+	return target, true, key, true
+}
+
+unify_interface_constraint :: proc(p: ^Program, template_file: File_Id, iface_node: u32, arg_type: Type_Id, bindings: []Poly_Binding, binding_count: ^u32, failure: ^Interface_Failure = nil) -> bool {
+	// Publish only complete deductions. Deferred pointees belong to this
+	// attempt even when an earlier field already ruled out the candidate.
+	place_file, place_token := p.place_file, p.place_token
+	defer program_set_place(p, place_file, place_token)
+	used      := binding_count^
+	instances := p.poly_instance_count
+	types     := p.type_count
+	errors    := suppress_begin(p)
+	matched   := match_interface(p, template_file, iface_node, arg_type, bindings, &used, failure)
+	if p.type_count > types && p.layout_depth == 0 do finalize_deferred_type_layouts(p, types)
+	if !suppress_end(p, errors) {
+		if !p.table_full && !p.parallel_abort do discard_probe_instances(p, instances)
+		return false
+	}
+	if matched do binding_count^ = used
+	return matched
+}
+
+interface_fields_match :: proc(p: ^Program, actual: Type_Id, required: Type_Id, failure: ^Interface_Failure) -> bool {
+	if !require_type_layout(p, required) do return false
+	layout := p.types[required]
+	if layout.kind != .Struct do return false
+
+	for index := layout.first_field; index < layout.first_field + layout.field_count; index += 1 {
+		field := p.fields[index]
+		found_type, _, found := lookup_struct_field_deep_any(p, actual, field.name)
+		if !found || found_type != field.type_id {
+			if failure != nil do failure^ = { reason = .Field if found else .Missing, name = field.name, actual = found_type, expected = field.type_id }
+			return false
+		}
+	}
+
+	return true
+}
+
+match_interface :: proc(p: ^Program, template_file: File_Id, iface_node: u32, arg_type: Type_Id, bindings: []Poly_Binding, binding_count: ^u32, failure: ^Interface_Failure) -> bool {
+	if iface_node == parser.NO_NODE || arg_type == TYPE_INVALID do return false
+	actual := type_unwrap_distinct(p, arg_type)
+	ensure_type_layout(p, actual)
+	if p.types[actual].kind != .Struct {
+		if failure != nil do failure.reason = .Scalar
+		return false
+	}
+	file    := p.files[template_file]
+	pattern := file.ast.nodes[iface_node]
+	if pattern.kind == .Type_Struct {
+		for field := pattern.a; field != parser.NO_NODE; field = file.ast.nodes[field].next {
+			member := file.ast.nodes[field]
+			name   := node_tok_text(p, template_file, member.token)
+			found_type, _, found := lookup_struct_field_deep_any(p, actual, name)
+			if !found {
+				if failure != nil do failure^ = { reason = .Missing, .name }
+				return false
+			}
+			if !unify_poly_type(p, template_file, member.a, found_type, bindings, binding_count, true) do return false
+			expected := constraint_type(p, template_file, member.a, bindings[:binding_count^])
+			if expected == TYPE_INVALID || expected != found_type {
+				if failure != nil do failure^ = { reason = .Field, .name, actual = found_type, .expected }
+				return false
+			}
+		}
+
+		return true
+	}
+	if pattern.kind != .Type_Named do return false
+	record := record_pattern_symbol(p, template_file, iface_node)
+	if record == 0 do return false
+	fixed := partial_record(p, p.symbols[record].type_id)
+	if fixed != nil do record = fixed.poly_origin_sym
+	symbol := p.symbols[record]
+	if !symbol.is_polymorphic {
+		if record_application(pattern) do return false
+		return interface_fields_match(p, actual, resolve_type_symbol(p, record), failure)
+	}
+	source := p.files[symbol.file_index]
+	decl   := source.ast.nodes[symbol.decl_node]
+	if decl.kind != .Decl_Struct do return false
+	formals, slots := record_argument_slots(p, record, fixed, template_file, pattern.token, pattern.b) or_return
+	count      := len(formals)
+	parameters := parameter_list(p, Poly_Binding, count) or_return
+
+	for &parameter, index in parameters {
+		formal        := source.ast.nodes[formals[index]]
+		parameter.name = node_tok_text(p, symbol.file_index, formal.token)
+		parameter.is_value = formal.a != parser.NO_NODE && node_tok_text(p, symbol.file_index, source.ast.nodes[formal.a].token) != "typeid"
+	}
+
+	for current := decl.a; current != parser.NO_NODE; current = source.ast.nodes[current].next {
+		member := source.ast.nodes[current]
+		name   := node_tok_text(p, symbol.file_index, member.token)
+		found_type, _, found := lookup_struct_field_deep_any(p, actual, name)
+		if !found {
+			if failure != nil do failure^ = { reason = .Missing, .name }
+			return false
+		}
+		pattern_type := source.ast.nodes[member.a]
+		if pattern_type.kind == .Type_Pointer && pattern_type.flags & parser.NODE_FLAG_MULTI_POINTER != 0 && !(p.types[found_type].kind == .Pointer && p.types[found_type].is_multi) {
+			if failure != nil do failure^ = { reason = .Field, .name, actual = found_type, multi = true }
+			return false
+		}
+		infer_interface_field(p, symbol.file_index, member.a, found_type, parameters)
+	}
+
+	if p.poly_depth >= POLY_MAX_DEPTH do return false
+	p.poly_depth += 1
+	defer p.poly_depth -= 1
+	arguments := Interface_Arguments {root = iface_node, witnesses = parameters, .bindings, count = binding_count, .failure, bare = !record_application(pattern)}
+	required  := apply_record_slots(p, record, formals, slots, template_file, pattern.token, fixed, false, &arguments)
+	if required == TYPE_INVALID do return false
+	return interface_fields_match(p, actual, required, failure)
+}
+
+@(cold)
+report_interface_failure :: proc(p: ^Program, caller: File_Id, argument: u32, file: File_Id, root: u32, argument_type: Type_Id, bindings: []Poly_Binding, count: u32) -> bool {
+	node   := root
+	actual := argument_type
+	if p.suppress_errors do return false
+	nodes := p.files[file].ast.nodes
+
+	for node != parser.NO_NODE && actual != TYPE_INVALID {
+		pattern := nodes[node]
+		kind    := p.types[actual].kind
+		if pattern.kind == .Type_Array && kind == .Array {
+			node = pattern.b
+		} else if pattern.kind == .Type_Pointer && kind == .Pointer || pattern.kind == .Type_Slice && (kind == .Slice || kind == .Array) {
+			node = pattern.a
+		} else if pattern.kind == .Type_Named && pattern.c != parser.NO_NODE && nodes[pattern.c].kind == .Type_Interface {
+			node = nodes[pattern.c].a
+			break
+		} else {
+			return false
+		}
+		actual = p.types[actual].element_type
+	}
+
+	if node == parser.NO_NODE || actual == TYPE_INVALID do return false
+	failure: Interface_Failure
+	if unify_interface_constraint(p, file, node, actual, bindings, &count, &failure) do return false
+	buffer := strings.builder_make(0, context.temp_allocator)
+	defer strings.destroy(&buffer)
+	code := "E6111"
+	if failure.reason == .Conflict {
+		_, _ = strings.builder_write_string(&buffer, "this argument binds the type parameter to another type: ")
+		append_program_type_name(p, &buffer, failure.actual)
+		code = "E6112"
+	} else {
+		_, _ = strings.builder_write_string(&buffer, "type ")
+		append_program_type_name(p, &buffer, actual)
+		_, _ = strings.builder_write_string(&buffer, " does not satisfy interface ")
+		_, _ = strings.builder_write_string(&buffer, node_tok_text(p, file, nodes[node].token) if nodes[node].kind == .Type_Named else "struct")
+		switch failure.reason {
+		case .Scalar:
+			_, _ = strings.builder_write_string(&buffer, ": not a struct")
+			code = "E6109"
+		case .Missing, .Unbound:
+			_, _ = strings.builder_write_string(&buffer, ": missing field '" if failure.reason == .Missing else ": cannot infer parameter '")
+			_, _ = strings.builder_write_string(&buffer, failure.name)
+			_, _ = strings.builder_write_string(&buffer, "'")
+			code = "E6110" if failure.reason == .Missing else "E6114"
+		case .Field:
+			_, _ = strings.builder_write_string(&buffer, ": field '")
+			_, _ = strings.builder_write_string(&buffer, failure.name)
+			_, _ = strings.builder_write_string(&buffer, "' has type ")
+			append_program_type_name(p, &buffer, failure.actual)
+			if failure.multi {
+				_, _ = strings.builder_write_string(&buffer, ", expected a multi-pointer")
+			} else if failure.expected != TYPE_INVALID {
+				_, _ = strings.builder_write_string(&buffer, ", expected ")
+				append_program_type_name(p, &buffer, failure.expected)
+			}
+		case .Constraint:
+			_, _ = strings.builder_write_string(&buffer, ": constraint failed for parameter '")
+			_, _ = strings.builder_write_string(&buffer, failure.name)
+			_, _ = strings.builder_write_string(&buffer, "'")
+			code = "E6114"
+		case .Application:
+			_, _ = strings.builder_write_string(&buffer, ": record application failed")
+			code = "E6114"
+		case .Where:
+			_, _ = strings.builder_write_string(&buffer, ": where clause failed")
+			code = "E6113"
+		case .Invalid, .Conflict:
+			_, _ = strings.builder_write_string(&buffer, ": invalid interface constraint")
+			code = "E6114"
+		}
+	}
+	program_error(p, caller, error_place_node(argument), strings.to_string(&buffer), code)
+	return true
+}

@@ -57,6 +57,12 @@ Compilation checks every procedure in modules that receive diagnostics. Otherwis
 procedure in a project import can disappear from build diagnostics but remain in check.
 Dependency bodies still follow reachability. Emission only needs reachable procedures.
 
+Report `A0005` at an actual call, including an implicit operator call.
+Check the selected declaration after overload resolution. A discarded
+probe or a query about a call can inspect the declaration without using
+it. A deprecation reason is advice to the caller. It cannot specify a safe
+automatic edit because the replacement can have a different signature.
+
 ## Execution model
 
 A separate process needs a stable snapshot of the typed tree. A shared library needs

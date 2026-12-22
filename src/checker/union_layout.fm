@@ -1,0 +1,187 @@
+#module checker
+
+#import "std:lang/parser"
+#import "std:memory"
+
+UNION_INLINE_VARIANTS :: 16
+
+// Resolve all variants before reserving their contiguous field range. A variant can add fields of its own.
+@(private = "file")
+union_variants :: proc(p: ^Program, file: File_Id, first: u32, storage: []Type_Id) -> (types: []Type_Id, ok: bool) {
+	nodes := p.files[file].ast.nodes
+	count := 0
+
+	for node := first; node != parser.NO_NODE; node = nodes[node].next do count += 1
+
+	if count <= len(storage) {
+		types = storage[:count]
+	} else {
+		extended, ready := memory.arena_allocate_slice_uninitialized(p.arena, Type_Id, count)
+		if !ready {
+			storage_error(p, file, error_place_node(first), "the checker cannot store the union variants", "E5004")
+			return nil, false
+		}
+		types = extended
+	}
+	index := 0
+	valid := true
+
+	for node := first; node != parser.NO_NODE; node = nodes[node].next {
+		member := nodes[node]
+		type   := resolve_type_node(p, file, member.a)
+		if p.in_pointer_type_depth == 0 do ensure_type_layout(p, type)
+		if p.table_full || p.parallel_abort do return nil, false
+		if type == TYPE_INVALID || p.types[type].layout_check == .Failed {
+			valid = false
+		} else if type_contains_scope(p, type) {
+			program_error(p, file, member.token, "Scope is a compile-time-only type and can only be used in #expand parameters", "E5008")
+			valid = false
+		}
+		types[index] = type
+		index       += 1
+	}
+
+	return types, valid
+}
+
+@(private = "file")
+union_fields :: proc(p: ^Program, info: ^Type_Info, first: u32, variants: []Type_Id) {
+	info.first_field = first
+	info.field_count = u32(len(variants))
+
+	for variant, index in variants do p.fields[first + u32(index)] = Field_Info { type_id = variant }
+}
+
+// A pointer can name a union whose payload includes the enclosing record. Keep the resolved
+// variants and defer the size until that record has a layout.
+@(private)
+union_layout :: proc(p: ^Program, info: ^Type_Info, file: File_Id, token: u32) -> (complete: bool, valid: bool) {
+	layout := Type_Layout {align = max(1, info.kind_data.union_tag.explicit_align)}
+
+	for index in u32(0)..<info.field_count {
+		type := p.fields[info.first_field + index].type_id
+		if !p.types[type].layout_done && p.in_pointer_type_depth == 0 do ensure_type_layout(p, type)
+		if p.table_full || p.parallel_abort || p.types[type].layout_check == .Failed do return false, false
+		if !p.types[type].layout_done do return false, true
+		layout.size  = max(layout.size, p.types[type].size)
+		layout.align = max(layout.align, p.types[type].align)
+	}
+
+	values := info.field_count
+	if !info.is_no_nil {
+		values += 1
+		if info.field_count == 1 {
+			type := p.fields[info.first_field].type_id
+			kind := p.types[type_unwrap_distinct(p, type)].kind
+			if kind == .Pointer || kind == .Rawptr || kind == .Cstring || kind == .Proc do values = 1
+		}
+	}
+	tag, offset := u32(0), u32(0)
+	if values > 1 {
+		tag = 1
+		if values > U16_MAX do tag = 4
+		else if values > U8_MAX do tag = 2
+		fits: bool
+		offset, fits = layout_append(&layout, u64(tag), tag)
+		if !fits {
+			type_size_error(p, file, token)
+			return false, false
+		}
+	}
+	if !layout_finish(&layout) {
+		type_size_error(p, file, token)
+		return false, false
+	}
+	info.kind_data.union_tag.size   = tag
+	info.kind_data.union_tag.offset = offset
+	info.size  = layout.size
+	info.align = layout.align
+	return true, true
+}
+
+@(private)
+prepare_union :: proc(p: ^Program, info: ^Type_Info, file: File_Id, node: u32) -> bool {
+	declaration := p.files[file].ast.nodes[node]
+	alignment   := layout_alignment(p, file, declaration.c) or_return
+	storage: [UNION_INLINE_VARIANTS]Type_Id
+	variants := union_variants(p, file, declaration.a, storage) or_return
+	program_set_place(p, file, declaration.token)
+	first         := field_add(p, u32(len(variants))) or_return
+	info.is_no_nil = (declaration.flags & parser.NODE_FLAG_NO_NIL) != 0
+	info.kind_data.union_tag.explicit_align = alignment
+	union_fields(p, info, first, variants)
+	return true
+}
+
+resolve_anon_union :: proc(p: ^Program, file: File_Id, node: u32) -> Type_Id {
+	declaration      := p.files[file].ast.nodes[node]
+	alignment, valid := layout_alignment(p, file, declaration.b)
+	if !valid do return TYPE_INVALID
+	storage: [UNION_INLINE_VARIANTS]Type_Id
+	variants, resolved := union_variants(p, file, declaration.a, storage)
+	if !resolved do return TYPE_INVALID
+	no_nil := (declaration.flags & parser.NODE_FLAG_NO_NIL) != 0
+	return intern_union(p, file, node, variants, no_nil, alignment, false)
+}
+
+type_maybe :: proc(p: ^Program, file: File_Id, node: u32, element: Type_Id) -> Type_Id {
+	variants := [element]
+	return intern_union(p, file, node, variants, false, 0, true)
+}
+
+// Maybe and an anonymous union share the layout rules but retain separate type identities.
+@(private = "file")
+intern_union :: proc(p: ^Program, file: File_Id, node: u32, variants: []Type_Id, no_nil: bool, alignment: u32, maybe: bool) -> Type_Id {
+	key := TYPE_HASH_MAYBE if maybe else TYPE_HASH_ANON_UNION
+	key  = hash_mix_u64(key, u64(len(variants)))
+	key  = hash_mix_u64(key, (u64(1) if no_nil else 0) | (u64(alignment) << 1))
+
+	for variant in variants do key = hash_mix_u64(key, u64(variant))
+
+	hash := hash_finalize_u32(key)
+	step := 0
+
+	for {
+		id := type_intern_next(p.type_intern_table, hash, &step)
+		if id == TYPE_INVALID do break
+		info := &p.types[id]
+		if info.kind != .Union || info.is_anonymous == maybe || info.is_no_nil != no_nil ||
+		info.kind_data.union_tag.explicit_align != alignment || int(info.field_count) != len(variants) do continue
+		if maybe && type_declaration_name(info) != "Maybe" do continue
+		match := true
+
+		for variant, index in variants {
+			if p.fields[info.first_field + u32(index)].type_id != variant {
+				match = false
+				break
+			}
+		}
+
+		if match {
+			if !info.layout_done && p.in_pointer_type_depth == 0 do ensure_type_layout(p, id)
+			if info.layout_check == .Failed do return TYPE_INVALID
+			return id
+		}
+	}
+
+	if p.parallel_mode {
+		p.parallel_abort = true
+		return TYPE_INVALID
+	}
+	token := p.files[file].ast.nodes[node].token
+	program_set_place(p, file, token)
+	id, first, allocated := type_intern_add(p, p, len(variants))
+	if !allocated do return TYPE_INVALID
+	info := Type_Info {kind = .Union, is_no_nil = no_nil, is_anonymous = !maybe}
+	info.kind_data.union_tag.explicit_align = alignment
+	union_fields(p, &info, first, variants)
+	complete, valid := union_layout(p, &info, file, token)
+	if !valid do return TYPE_INVALID
+	info.layout_done = complete
+	name := "Maybe" if maybe else ""
+	info.declaration = type_declaration_create(p, {.name, decl_file = file, decl_node = node}, token)
+	if info.declaration == nil do return TYPE_INVALID
+	p.types[id] = info
+	type_intern_insert(p, hash, id)
+	return id
+}

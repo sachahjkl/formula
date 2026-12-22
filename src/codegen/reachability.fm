@@ -20,7 +20,8 @@ dce_mark_sym :: proc(p: ^checker.Program, reachable: []bool, queue: []u32, qtail
 		// Read the target directly. Keeping the constant lookup off the path of procedures and globals saved
 		// 9 million instructions in a debug build of `src/driver`.
 		if s.kind != .Const || !s.const_is_procedure do return
-		target = u32(s.kind_data.constant.value)
+		target = checker.constant_procedure(p, sym)
+		if target == 0 || target >= p.symbol_count || target >= u32(len(reachable)) do return
 		if reachable[target] do return
 	}
 	if result != nil {
@@ -173,7 +174,7 @@ dce_child :: proc(walk: ^Dce_Walk, $statement: bool, node: u32) #no_bounds_check
 		kind := file.ast.nodes[node].kind
 		if kind == .Expr_Ident {
 			if walk.depth < DCE_RECURSION_DEPTH && file.node_symbols[node] >= checker.COMPTIME_SYMBOL_BASE do return
-		} else if (kind >= .Expr_Int && kind <= .Expr_Directive) || kind == .Expr_Op_Token || kind == .Expr_Run || kind == .Expr_Code {
+		} else if (kind >= .Expr_Int && kind < .Expr_Directive) || kind == .Expr_Op_Token || kind == .Expr_Run || kind == .Expr_Code {
 			if kind == .Expr_Context do dce_mark_allocators(walk)
 			return
 		}
@@ -277,14 +278,18 @@ dce_visit_expr :: proc(walk: ^Dce_Walk, node: u32) #no_bounds_check {
 		}
 		dce_child(walk, false, n.a)
 	case .Expr_Binary:
-		if walk.check_divisors {
+		if p.operators != nil && f.node_symbols[node] > 0 && f.node_symbols[node] < p.symbol_count {
+			dce_mark_sym(p, reachable, queue, qtail, f.node_symbols[node], walk.result)
+		} else if walk.check_divisors {
 			tk := f.ast.tokens[n.token].kind
 			if (tk == .Slash || tk == .Percent || tk == .Percent_Percent) && !dce_literal_divisor(walk, n.b) do dce_walk_trap_report(walk)
 		}
 		dce_child(walk, false, n.a)
 		dce_child(walk, false, n.b)
 	case .Expr_Index:
-		if p.bounds_failed_symbol > 0 && !walk.no_bounds_check {
+		if p.operators != nil && f.node_symbols[node] > 0 && f.node_symbols[node] < p.symbol_count {
+			dce_mark_sym(p, reachable, queue, qtail, f.node_symbols[node], walk.result)
+		} else if p.bounds_failed_symbol > 0 && !walk.no_bounds_check {
 			dce_mark_sym(p, reachable, queue, qtail, p.bounds_failed_symbol, walk.result)
 		}
 		dce_child(walk, false, n.a)
@@ -295,8 +300,15 @@ dce_visit_expr :: proc(walk: ^Dce_Walk, node: u32) #no_bounds_check {
 	case .Expr_Or_Block:
 		dce_child(walk, false, n.a)
 		dce_child(walk, true, n.b)
-	case .Expr_Call:
+	case .Expr_Call, .Stmt_For, .Stmt_For_In:
 		sym := f.node_symbols[node]
+		// A probe clears the bindings of its operand. Looking up its names
+		// again can retain a procedure that the probe did not even select.
+		if n.kind == .Expr_Call {
+			if sym == checker.BUILTIN_SYMBOL_BASE + checker.BUILTIN_TYPEID_OF || checker.has_call_flag(f, node, .Unevaluated) do return
+			if checker.node_sym_is_comptime(sym) && n.a != parser.NO_NODE && f.ast.nodes[n.a].kind == .Expr_Ident &&
+			checker.is_expression_probe(checker.node_tok_text(p, walk.file_index, f.ast.nodes[n.a].token)) do return
+		}
 		if sym >= checker.EXPAND_SYMBOL_BASE && sym < checker.BUILTIN_SYMBOL_BASE {
 			inst := &p.expand_instances[sym - checker.EXPAND_SYMBOL_BASE]
 
@@ -305,6 +317,13 @@ dce_visit_expr :: proc(walk: ^Dce_Walk, node: u32) #no_bounds_check {
 				if ab.arg_node != parser.NO_NODE {
 					dce_child_in_file(walk, false, ab.arg_file, ab.arg_node)
 				}
+			}
+
+			results := p.types[inst.proc_type].kind_data.procedure_returns
+
+			for index in results.first_field..<results.first_field + results.count {
+				field := &p.fields[index]
+				if .Has_Default in field.flags do dce_child_in_file(walk, false, inst.body_file, field.default_node)
 			}
 
 			dce_child_in_file(walk, true, inst.body_file, inst.body_node)
@@ -341,6 +360,9 @@ dce_visit_expr :: proc(walk: ^Dce_Walk, node: u32) #no_bounds_check {
 
 		dce_call_defaults(walk, node)
 	case .Expr_Unary, .Expr_Deref, .Expr_Or_Return, .Expr_Or_Break, .Expr_Or_Continue, .Expr_Branch_Hint:
+		if p.operators != nil && f.node_symbols[node] > 0 && f.node_symbols[node] < p.symbol_count {
+			dce_mark_sym(p, reachable, queue, qtail, f.node_symbols[node], walk.result)
+		}
 		dce_child(walk, false, n.a)
 	case .Expr_Type_Assert, .Expr_Maybe_Unwrap:
 		dce_walk_trap_report(walk)
@@ -415,7 +437,7 @@ dce_visit_expr :: proc(walk: ^Dce_Walk, node: u32) #no_bounds_check {
 			}
 			cur = en.next
 		}
-	case .Expr_Proc_Lit, .Expr_Bake_Arguments:
+	case .Expr_Directive, .Expr_Proc_Lit, .Expr_Bake_Arguments:
 		sym := f.node_symbols[node]
 		if sym > 0 && sym < checker.COMPTIME_SYMBOL_BASE {
 			dce_mark_sym(p, reachable, queue, qtail, sym, walk.result)
@@ -430,6 +452,35 @@ dce_visit_expr :: proc(walk: ^Dce_Walk, node: u32) #no_bounds_check {
 	}
 }
 
+// The blank can be a declaration with a local slot. Only drop a bare
+// procedure address. A call returning a procedure still has to execute.
+@(private = "file")
+dce_discarded_procedure :: proc(walk: ^Dce_Walk, target, value: u32) -> bool {
+	file       := walk.file
+	expression := &file.ast.nodes[value]
+	if expression.kind != .Expr_Directive && expression.kind != .Expr_Ident &&
+	!(expression.kind == .Expr_Selector && expression.a != parser.NO_NODE && file.node_types[expression.a] == checker.TYPE_INVALID) do return false
+	symbol := file.node_symbols[value]
+	if symbol == 0 || symbol >= walk.program.symbol_count do return false
+	entry := &walk.program.symbols[symbol]
+	if entry.kind != .Proc && !entry.const_is_procedure do return false
+	left := &file.ast.nodes[target]
+	return (left.kind == .Expr_Ident || left.kind == .Field) && checker.node_tok_text(walk.program, walk.file_index, left.token) == "_"
+}
+
+@(private = "file")
+dce_binding_values :: proc(walk: ^Dce_Walk, first_target, first_value: u32) {
+	file   := walk.file
+	target := first_target
+
+	for value := first_value; value != parser.NO_NODE; value = file.ast.nodes[value].next {
+		if target == parser.NO_NODE || !dce_discarded_procedure(walk, target, value) {
+			dce_child(walk, false, value)
+		}
+		if target != parser.NO_NODE do target = file.ast.nodes[target].next
+	}
+}
+
 // The work of a statement, and its children through `dce_child`.
 dce_visit_stmt :: proc(walk: ^Dce_Walk, node: u32) #no_bounds_check {
 	p := walk.program
@@ -439,6 +490,10 @@ dce_visit_stmt :: proc(walk: ^Dce_Walk, node: u32) #no_bounds_check {
 	no_bounds_check := walk.no_bounds_check
 	if (n.flags & parser.NODE_FLAG_NO_BOUNDS_CHECK) != 0 do walk.no_bounds_check = true
 	defer walk.no_bounds_check = no_bounds_check
+	if checker.is_iterator_expansion(f, node) {
+		dce_visit_expr(walk, node)
+		return
+	}
 	#partial switch n.kind {
 	case .Stmt_Block:
 		cur := n.a
@@ -450,13 +505,12 @@ dce_visit_stmt :: proc(walk: ^Dce_Walk, node: u32) #no_bounds_check {
 	case .Stmt_Expr:
 		dce_child(walk, false, n.a)
 	case .Stmt_Var_Decl:
-		cur := n.c
-
-		for cur != parser.NO_NODE {
-			dce_child(walk, false, cur)
-			cur = f.ast.nodes[cur].next
-		}
+		dce_binding_values(walk, n.a, n.c)
 	case .Stmt_Assign:
+		if p.operators != nil && f.node_symbols[node] != 0 {
+			dce_mark_sym(p, walk.reachable, walk.queue, walk.qtail, f.node_symbols[node], walk.result)
+			if update := checker.indexed_update_symbol(p, f, node); update != 0 do dce_mark_sym(p, walk.reachable, walk.queue, walk.qtail, update, walk.result)
+		}
 		if walk.check_divisors {
 			tk := f.ast.tokens[n.token].kind
 			if (tk == .Slash_Assign || tk == .Percent_Assign || tk == .Percent_Percent_Assign) && !dce_literal_divisor(walk, n.b) do dce_walk_trap_report(walk)
@@ -468,12 +522,7 @@ dce_visit_stmt :: proc(walk: ^Dce_Walk, node: u32) #no_bounds_check {
 			cur = f.ast.nodes[cur].next
 		}
 
-		rcur := n.b
-
-		for rcur != parser.NO_NODE {
-			dce_child(walk, false, rcur)
-			rcur = f.ast.nodes[rcur].next
-		}
+		dce_binding_values(walk, n.a, n.b)
 	case .Stmt_Return:
 		cur := n.a
 
@@ -760,6 +809,15 @@ dce_walk_body :: proc(p: ^checker.Program, reachable: []bool, queue: []u32, tail
 	no_report := p.types[symbol.type_id].calling_convention != .Formula && !symbol.has_push_context && !p.context_default_handler
 	root      := Dce_Item {file = symbol.file_index, node = decl.c, statement = true, no_bounds_check = (decl.flags & parser.NODE_FLAG_NO_BOUNDS_CHECK) != 0}
 	dce_walk(p, reachable, queue, tail, root, no_report, result, may_mutate)
+	results := p.types[symbol.type_id].kind_data.procedure_returns
+
+	for index in results.first_field..<results.first_field + results.count {
+		field := &p.fields[index]
+		if .Has_Default not_in field.flags do continue
+		root.statement = false
+		root.node      = field.default_node
+		dce_walk(p, reachable, queue, tail, root, no_report, result, may_mutate)
+	}
 }
 
 // A copy of the context can expose both allocators. Only the serial walk can add roots to the shared queue.
@@ -911,6 +969,10 @@ compute_reachable_procs :: proc(cg: ^backend.Codegen, roots: []u32, reachable: [
 		}
 		s := p.symbols[sid]
 		if s.kind == .Global {
+			if value := s.kind_data.global.retained_value; value != 0 {
+				dce_mark_value_procedures(p, reachable, queue, &qtail, holds, s.type_id, p.comptime_values[value])
+				continue
+			}
 			decl      := p.files[s.file_index].ast.nodes[s.decl_node]
 			init_expr := decl.c if s.is_static_local else decl.b
 			if init_expr != parser.NO_NODE {

@@ -142,7 +142,7 @@ if ($Test) {
         $posCount += 1
     }
 
-    foreach ($name in @("seed_load", "seed_constants", "seed_slice_borrow", "seed_or_forms", "seed_generic_bindings", "seed_windows_imports")) {
+    foreach ($name in @("seed_limits", "seed_load", "seed_constants", "seed_slice_borrow", "seed_or_forms", "seed_generic_bindings", "seed_alignment", "seed_lexer", "seed_record_default", "seed_windows_imports")) {
         $bin = Join-Path $VerifyOut "$name.exe"
         $prevEap = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
@@ -169,15 +169,28 @@ if ($Test) {
         $negCount += 1
     }
 
-    foreach ($name in @("seed_refuses", "seed_string_order", "seed_foreign_library")) {
+    $diagnostics = @{
+        seed_split_keyword = "cannot split a keyword"
+        seed_empty_part = "expected spaces and an identifier part after backslash"
+    }
+    foreach ($name in @("seed_refuses", "seed_string_order", "seed_split_keyword", "seed_empty_part", "seed_foreign_library")) {
+        $sourcePath = Join-Path $BootDir "tests\$name"
+        $expected = $diagnostics[$name]
+        if ($expected) {
+            $sourcePath = Join-Path $VerifyOut "$name.fm"
+            Copy-Item -LiteralPath (Join-Path $BootDir "tests\$name.txt") -Destination $sourcePath -Force
+        }
         $prevEap = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
         try {
-            $null = & $seedPath --target windows build (Join-Path $BootDir "tests\$name") -o (Join-Path $VerifyOut "$name.exe") 2>&1
+            $output = & $seedPath --target windows build $sourcePath -o (Join-Path $VerifyOut "$name.exe") 2>&1
         } finally {
             $ErrorActionPreference = $prevEap
         }
         if ($LASTEXITCODE -eq 0) { throw "seed.exe accepted $name" }
+        if ($expected -and !($output -join "").Contains("error: $expected")) {
+            throw "seed.exe: $name expected $expected, got $output"
+        }
         $negCount += 1
     }
 

@@ -1,0 +1,208 @@
+#module checker
+
+#import "std:memory"
+
+signature_has_result_defaults :: proc(p: ^Program, signature: Type_Id) -> bool {
+	if signature == TYPE_INVALID || p.types[signature].kind != .Proc do return false
+	results := p.types[signature].kind_data.procedure_returns
+
+	for index in results.first_field..<results.first_field + results.count {
+		if .Has_Default in p.fields[index].flags do return true
+	}
+
+	return false
+}
+
+// Keep result slots contiguous even when checking a default allocates a temporary.
+// Only parameters and earlier results are in scope for the initializer.
+reserve_results :: proc(bc: ^Body_Checker, results: Type_Procedure_Returns) -> (first, count: u32, ok: bool) {
+	p    := bc.program
+	first = p.local_count
+
+	for index in results.first_field..<results.first_field + results.count {
+		field := &p.fields[index]
+		if len(field.name) == 0 do continue
+		if count == 0 do body_ensure_root_scope(bc)
+		if _, allocated := body_alloc_local_only(bc, field.name, field.type_id, false, 0); !allocated do return 0, 0, false
+		count += 1
+	}
+
+	return first, count, true
+}
+
+bind_results :: proc(bc: ^Body_Checker, results: Type_Procedure_Returns, first: u32) {
+	p     := bc.program
+	local := first
+
+	for index in results.first_field..<results.first_field + results.count {
+		field := p.fields[index]
+		if len(field.name) == 0 do continue
+		if .Has_Default in field.flags do check_result_default(bc, field)
+		body_bind_local(bc, local, field.name, false, false)
+		local += 1
+	}
+}
+
+check_result_default :: proc(bc: ^Body_Checker, field: Field_Info) {
+	p      := bc.program
+	node   := field.default_node
+	actual := check_expr(bc, node, field.type_id)
+	if bc.hit_polymorphic_call do return
+	if actual == TYPE_INVALID do return
+	if !types_assignable(p, field.type_id, actual) {
+		program_error_type(p, bc.file_index, error_place_node(node), "result default", actual, field.type_id)
+	} else if expr_holds_local_closure(bc, node) {
+		program_error(p, bc.file_index, error_place_node(node), "cannot return closure that captures local variables", "E5051")
+	} else {
+		checker_record_any_coercion(bc, node, field.type_id, actual)
+		maybe_register_closure_coercion(p, field.type_id, actual, bc.file_index, node, bc.module_index)
+	}
+}
+
+check_field_default :: proc(p: ^Program, file: File_Id, node: u32, expected: Type_Id) -> Type_Id {
+	if p.parallel_mode {
+		p.parallel_abort = true
+		return TYPE_INVALID
+	}
+	bc: Body_Checker = ---
+	body_checker_init(&bc, p, file, p.files[file].module_index, 0, 0)
+	before := p.error_count
+	actual := check_expr(&bc, node, expected)
+	if p.error_count != before || p.table_full do return TYPE_INVALID
+	if expected == TYPE_INVALID {
+		if actual == TYPE_INVALID || actual == TYPE_VOID || actual == TYPE_NIL || p.types[actual].kind == .Tuple {
+			program_error(p, file, error_place_node(node), "a field default needs a concrete type", "E6192")
+			return TYPE_INVALID
+		}
+		return type_default_concrete(p, actual)
+	}
+	if !types_assignable(p, expected, actual) {
+		program_error_type(p, file, error_place_node(node), "field default", actual, expected)
+		return TYPE_INVALID
+	}
+	return expected
+}
+
+fold_field_default :: proc(p: ^Program, file: File_Id, node: u32, expected: Type_Id) -> u32 {
+	evaluation := Comptime_Eval {program = p, constant_value = true, forbid_globals = true}
+	before     := p.error_count
+	value, ok  := constant_value_fold(&evaluation, file, node, expected)
+	if ok do return comptime_commit_value(p, value)
+	if p.error_count == before && !p.parallel_abort && !p.table_full {
+		program_error(p, file, error_place_node(node), "a field default must be a constant", "E6190")
+	}
+	return 0
+}
+
+// A write copies a constant field. A repetition copies the initialized first cell
+// into the remaining cells. Offsets are relative to the enclosing value.
+Default_Write :: struct {
+	offset:  u32,
+	type_id: Type_Id,
+	value:   u32,
+	count:   u32,
+}
+
+aggregate_defaults :: proc(p: ^Program, type: Type_Id) -> []Default_Write {
+	if type == TYPE_INVALID do return nil
+	info := &p.types[type_unwrap_distinct(p, type)]
+	return info.declaration.defaults if info.declaration != nil else nil
+}
+
+field_defaults :: proc(p: ^Program, field: ^Field_Info) -> []Default_Write {
+	if .Placed in field.flags do return nil
+	if .Has_Default not_in field.flags do return aggregate_defaults(p, field.type_id)
+	if field.metadata != nil && field.metadata.default_value != 0 do return field.metadata.default_write[:]
+	// An empty literal inherits the type's writes, while an undefined member suppresses them.
+	if p.files[field.file_index].ast.nodes[field.default_node].kind == .Expr_Compound do return aggregate_defaults(p, field.type_id)
+	return nil
+}
+
+// One source field can be a whole array. Its writes precede the repetition
+// of the enclosing row, so no loop reads a partly initialized element.
+publish_aggregate_default :: proc(p: ^Program, type: Type_Id) -> bool {
+	info := &p.types[type]
+	if info.kind != .Array && info.kind != .Struct do return true
+	if info.is_raw_union || info.size == 0 do return true
+	array := info.kind == .Array
+	if array && len(aggregate_defaults(p, info.element_type)) == 0 do return true
+	row := info
+	if array do row = &p.types[type_unwrap_distinct(p, info.element_type)]
+	count := 0
+	if array && !info.is_soa {
+		count = len(aggregate_defaults(p, info.element_type)) + 1
+	} else {
+		for index in row.first_field..<row.first_field + row.field_count {
+			field := &p.fields[index]
+			if !array && .Has_Default in field.flags && field.metadata != nil && field.metadata.default_value != 0 {
+				member := &p.types[field.type_id]
+				object := constant_object_new(p, member.size, member.align) or_return
+				if !constant_object_write_value(p, object, 0, field.type_id, p.comptime_values[field.metadata.default_value]) {
+					program_error_named(p, field.file_index, field.name_token, "cannot store the constant default of ", field.name, "", "E6190")
+					return false
+				}
+				value := comptime_commit_value(p, {kind = .Object, type_id = field.type_id, object_id = object})
+				if value == 0 do return false
+				run_value_record(p, 0, field.type_id, value)
+				field.metadata.default_write[0] = {type_id = field.type_id, .value}
+			}
+			length := len(field_defaults(p, field))
+			if length != 0 do count += length + (1 if array else 0)
+		}
+	}
+	if count == 0 do return true
+	writes, ready := memory.arena_allocate_slice(p.arena, Default_Write, count)
+	if !ready {
+		constant_object_storage_error(p)
+		return false
+	}
+	if array && !info.is_soa {
+		_ = copy(writes, aggregate_defaults(p, info.element_type))
+		writes[count - 1] = {type_id = info.element_type, count = info.array_length}
+	} else {
+		next := 0
+
+		for number in u32(0)..<row.field_count {
+			field := &p.fields[row.first_field + number]
+			parts := field_defaults(p, field)
+			if len(parts) == 0 do continue
+			offset := p.fields[info.first_field + number].offset
+
+			for part in parts {
+				writes[next]         = part
+				writes[next].offset += offset
+				next += 1
+			}
+
+			if array {
+				writes[next] = {.offset, type_id = field.type_id, count = info.array_length}
+				next        += 1
+			}
+		}
+	}
+	declaration         := type_declaration(info)
+	declaration.defaults = writes
+	info.declaration     = type_declaration_create(p, declaration)
+	return info.declaration != nil && !p.table_full
+}
+
+// Only constant evaluation needs the actual bytes of every repeated element.
+write_aggregate_defaults :: proc(p: ^Program, object: u32, type: Type_Id) -> bool {
+	for write in aggregate_defaults(p, type) {
+		if write.value != 0 {
+			if !constant_object_write_value(p, object, write.offset, write.type_id, p.comptime_values[write.value]) do return false
+		} else if write.count > 1 {
+			member := &p.types[write.type_id]
+			first  := Comptime_Value {kind = .Object, type_id = write.type_id, object_id = object, byte_offset = write.offset}
+			cell   := constant_object_new(p, member.size, member.align) or_return
+			if !constant_object_write_value(p, cell, 0, write.type_id, first) do return false
+			seed := Comptime_Value {kind = .Object, type_id = write.type_id, object_id = cell}
+
+			for index in u32(1)..<write.count {
+				if !constant_object_write_value(p, object, write.offset + index * member.size, write.type_id, seed) do return false
+			}
+		}
+	}
+
+	return true
+}

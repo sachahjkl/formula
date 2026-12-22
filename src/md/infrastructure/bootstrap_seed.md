@@ -6,6 +6,30 @@ The primary Formula compiler in `src/` is self-hosted in pure Formula ([selfhost
 
 ## Syntax used by the compiler
 
+The first reader of formatted project sources is the seed. Proto reads
+`bootstrap/bridge` and bridge reads `bootstrap/seed`. Keep identifiers in
+these two inputs contiguous. Neither earlier reader needs alignment syntax.
+Set `formula_align_identifier_suffixes = false` for `bootstrap/**/*.fm`.
+This also keeps test inputs that the early readers consume contiguous.
+Keep the other formatting rules active for these files.
+
+The seed reads `src/bootstrap` and its dependencies. It must join identifier
+parts across a backslash and one or more ASCII spaces, including repeated
+breaks. Reject empty parts and split keywords. Keep the original token span
+for diagnostics and a separate name for lookup. Never rewrite file bytes:
+import paths, strings and comments can contain the same characters.
+The resulting bootstrap uses the project lexer to read `src/driver`.
+Keep invalid spellings in test data. The formatter must read every tracked
+`.fm` file. Check the lexical diagnostic because a missing input also fails.
+
+When a parameter defaults to a typed record literal, use its declared record
+type. An integer placeholder loses the fields and changes the call layout.
+
+In `for &token in tokens`, the local aliases an element. Store its address
+in the loop slot but keep its element type. The lexer updates the alignment
+flag through that alias and passes the token by value to `token_text`.
+Passing the slot itself as a token corrupts the source span.
+
 The compiler and its tools enforce the same analysis policy as new code.
 Keep the seed able to read the resulting source. Lower field shorthand to the
 existing named initializer representation. Infer array literals from a known
@@ -25,6 +49,13 @@ A deferred write changes the local that a later cleanup reads. It cannot change 
 Use the checker's first result local because captures can follow the parameters.
 
 ## Architecture of the Seed Chain
+
+The seed can load modules while checking bodies. Keep each source file at
+a stable arena address. File IDs index a growing table of pointers. Only
+the pointer table moves. Start with 64 entries so building the compiler
+exercises growth. Check the ID range and remaining arena space before
+doubling. Grow the directory listing too: dropping names before sorting
+silently changes the program and makes it depend on directory order.
 
 The seed checks one queued body at a time. Scope bindings live only until that body finishes.
 Share one binding table across the queue. Each fresh body starts with a count of zero and writes
@@ -122,6 +153,10 @@ An unresolved bound must fail. Treating it as zero reserves no storage and skips
 - **Conditional initializers**: the compiler uses braced `if` expressions with one expression per arm.
   Parse that subset as the existing ternary. Require the closing brace immediately after the value.
   The seed must reject a statement prefix rather than drop its effects.
+- **Concrete slice overloads must match the element type.** Only a generic slice can match by shape alone.
+  The backend packs a weight and a task index into each `u64` of its dispatch table.
+  Selecting the first slice in `sort.american_flag_sort` sorts the first half as `f32` and turns weights into invalid indices.
+  `bootstrap/tests/seed_slice_borrow` checks this choice without starting workers.
 - **Local slice literals need backing storage.** Give each nonempty positional literal its own array in the procedure frame.
   Borrow the array with the same slice operation as an explicit `[:]`. Evaluate the elements once in source order.
   Keep the original argument list on the slice. An empty literal needs no array. The seed rejects keyed slice literals.
@@ -135,7 +170,15 @@ An unresolved bound must fail. Treating it as zero reserves no storage and skips
 - **No context defaults**: `seed` builds the base `Context` with its fields and reads `#add_context` and `#context_default`, but gives no field a default; `base:target` has `DEBUG :: true`. The compiler sets its own allocators, so `bootstrap` does not need them, and `debug-1` is built by `bootstrap`, which applies them.
 - **Role**: Formula-2 compiler written in Formula-1 and compiled by `bridge` + `hex2`. Implements `#import` / `std:*` / `base:*` loading, `struct`, `enum`, `union`, `bit_set`, `distinct`, `switch`, `defer`, `#if`, `using`, `or_return`/`or_else`/`or_break`, multi-return, `proc{...}` overloading, and direct ELF64 / PE32+ emission without requiring any external linker.
 
-The single-argument forms of `min` and `max` name integer limits or enum endpoints. Fold them in the seed before binary comparison lowering.
+The single-argument forms of `min` and `max` name integer limits, finite float limits or enum endpoints. Fold them before binary comparison lowering.
+Keep the exact widened value for named float constants and the native bits for immediate results.
+The checker widens `max(f32)` to distinguish overflow from infinity.
+
+Resolve the intrinsic module before checking its identity. The first predicate can run before any other use loads the module.
+The layout of `collections.Map` depends on both key size and integer type. Evaluate `type_is_integer` on the bound type.
+Only eight-byte integer keys need the extra slice. An eight-byte record takes the same branch as a smaller integer.
+The `seed_limits` fixture checks these layouts and both signs of each float limit.
+
 Compare enum members using the signedness of the base type. The signed storage slot preserves the bits of a high `u64` member, not its order.
 The descriptor writer checks its allocation against `max(u32)`. Comparing against a missing second operand rejects valid tables.
 

@@ -1,0 +1,278 @@
+#module checker
+
+#import "std:collections"
+#import "std:lang/parser"
+
+// The checker resolves each field once. Its type ID identifies the remaining work, even
+// after a generated file or a polymorphic binding has left the current scope.
+Layout_Level :: struct {
+	type:       Type_Id,
+	element:    Type_Id,
+	next:       u32,
+	poly_depth: u32,
+}
+
+@(cold)
+layout_cycle_error :: proc(p: ^Program, type: Type_Id) {
+	file, token := p.place_file, p.place_token
+	declaration := p.types[type].declaration
+	if declaration != nil && declaration.decl_node != parser.NO_NODE {
+		file  = declaration.decl_file
+		token = error_place_node(declaration.decl_node)
+	}
+	program_error_typed(p, file, token, "the layout of ", type, " depends on itself", "E6185")
+}
+
+// A field owns a value dependency. Pointers, slices and procedure values have a size
+// before their elements or results do. Their pending layouts get a separate walk.
+ensure_type_layout :: proc(p: ^Program, tid: Type_Id) {
+	if !type_id_valid(p, tid) || p.table_full || p.parallel_abort do return
+	info := &p.types[tid]
+	if info.layout_done || info.layout_check == .Active || info.layout_check == .Failed do return
+	if p.parallel_mode {
+		p.parallel_abort = true
+		return
+	}
+	walk_type_layout(p, tid)
+}
+
+// An explicit size query needs the result now. An ordinary reference can wait for the enclosing type.
+require_type_layout :: proc(p: ^Program, type: Type_Id) -> bool {
+	if type_id_valid(p, type) {
+		info := &p.types[type]
+		if info.layout_done do return true
+		if info.layout_check == .Active {
+			layout_cycle_error(p, type)
+			return false
+		}
+		ensure_type_layout(p, type)
+		if info.layout_done do return true
+	}
+	if p.error_count != 0 && !p.suppress_errors && !p.in_codegen do p.failed_layout_reads += 1
+	return false
+}
+
+@(private = "file")
+walk_type_layout :: proc(p: ^Program, root: Type_Id) {
+	// Only an expression that requests a size while resolving a type starts a nested walk.
+	if p.layout_depth >= TYPE_NEST_LIMIT {
+		program_error(p, p.place_file, p.place_token, TYPE_NEST_ERROR, "E6007")
+		return
+	}
+	p.layout_depth += 1
+	before         := p.error_count
+	saved_depth    := p.in_pointer_type_depth
+	saved_poly     := p.poly_depth
+	initial: [8]Layout_Level = ---
+	stack := walk_stack_make(initial)
+	defer {
+		for index in u32(0)..<stack.count {
+			incomplete := &p.types[stack.items[index].type]
+			incomplete.layout_done  = false
+			incomplete.layout_check = .Idle
+			if incomplete.kind == .Struct && !incomplete.is_anonymous do incomplete.kind_data.record.fields_collected = false
+			if incomplete.kind == .Distinct do incomplete.kind_data.distinct_base = TYPE_INVALID
+			if !p.waiting_hit && !p.table_full {
+				incomplete.layout_check = .Rejected if p.suppress_errors || p.checking_probe else .Failed
+			}
+		}
+
+		collections.stack_release(&stack)
+		p.in_pointer_type_depth = saved_depth
+		p.poly_depth    = saved_poly
+		p.layout_depth -= 1
+	}
+
+	next := root
+
+	for {
+		if next != TYPE_INVALID {
+			info := &p.types[next]
+			if info.layout_check == .Active {
+				layout_cycle_error(p, next)
+				return
+			}
+			if info.layout_check == .Failed do return
+			if !collections.stack_push(&stack, Layout_Level { type = next, poly_depth = p.poly_depth }) {
+				storage_error(p, p.place_file, p.place_token, "the checker cannot store the type layout dependencies", "E5004")
+				return
+			}
+			info.layout_check = .Active
+			// A member can need the enclosing type. Defer its layout until the value walk reaches it.
+			p.in_pointer_type_depth = 1
+			if info.declaration != nil && info.declaration.poly_origin_sym != 0 {
+				p.poly_depth = max(p.poly_depth, info.declaration.poly_depth) + 1
+			}
+			if !prepare_layout(p, &stack.items[stack.count - 1]) || p.error_count != before || p.table_full do return
+			p.in_pointer_type_depth = 0
+		}
+
+		level := &stack.items[stack.count - 1]
+		info  := &p.types[level.type]
+		// A slice header needs the row declarations, even when the row contains the owner of the slice.
+		fields_only := stack.count > 1 && p.types[stack.items[stack.count - 2].type].kind == .Slice
+		if !fields_only {
+			next = layout_dependency(p, level)
+			if next != TYPE_INVALID do continue
+			if p.error_count != before || !complete_layout(p, level) || p.error_count != before || p.table_full do return
+			info.layout_done = true
+			if !publish_aggregate_default(p, level.type) do return
+		} else {
+			next = TYPE_INVALID
+		}
+		info.layout_check = .Idle
+		p.poly_depth      = level.poly_depth
+		stack.count      -= 1
+		if stack.count == 0 do return
+	}
+}
+
+@(private = "file")
+layout_dependency :: proc(p: ^Program, level: ^Layout_Level) -> Type_Id {
+	info := &p.types[level.type]
+	if info.kind == .Slice do return soa_slice_dependency(p, level)
+	if level.element != TYPE_INVALID && !p.types[level.element].layout_done do return level.element
+	if info.kind == .Struct || info.kind == .Union || info.kind == .Tuple {
+		for level.next < info.field_count {
+			member     := p.fields[info.first_field + level.next].type_id
+			level.next += 1
+			if !p.types[member].layout_done do return member
+		}
+	}
+	return TYPE_INVALID
+}
+
+@(private = "file")
+prepare_layout :: proc(p: ^Program, level: ^Layout_Level) -> bool {
+	info := &p.types[level.type]
+	if (info.declaration != nil && info.declaration.poly_origin_sym != 0) ||
+	info.is_module_scope && (p.poly_binding_count > 0 || p.local_const_count > 0) {
+		return prepare_scoped_layout(p, level)
+	}
+	return prepare_layout_members(p, level)
+}
+
+@(private = "file")
+prepare_layout_members :: proc(p: ^Program, level: ^Layout_Level) -> bool {
+	info := &p.types[level.type]
+	if info.kind == .Array || info.kind == .Slice {
+		level.element = info.element_type
+		return true
+	}
+	if info.kind == .Tuple || info.is_anonymous do return true
+	declaration := info.declaration
+	if declaration == nil || declaration.decl_node == parser.NO_NODE do return true
+	file := declaration.decl_file
+	node := p.files[file].ast.nodes[declaration.decl_node]
+	program_set_place(p, file, node.token)
+	#partial switch info.kind {
+	case .Struct:
+		outer := p.current_record
+		p.current_record = level.type
+		defer p.current_record = outer
+		return prepare_record(p, info, file, declaration.decl_node)
+	case .Union:
+		if node.kind == .Decl_Union do return prepare_union(p, info, file, declaration.decl_node)
+	case .Distinct:
+		if info.kind_data.distinct_base == TYPE_INVALID do info.kind_data.distinct_base = resolve_type_node(p, file, node.a)
+		level.element = info.kind_data.distinct_base
+		return level.element != TYPE_INVALID
+	case .Enum:
+		level.element = TYPE_INT
+		if node.a != parser.NO_NODE do level.element = resolve_type_node(p, file, node.a)
+		return level.element != TYPE_INVALID
+	case .Bit_Field:
+		p.in_pointer_type_depth = 0
+		return layout_bit_field(p, level.type, file, declaration.decl_node) != TYPE_INVALID
+	}
+	return true
+}
+
+@(private = "file")
+complete_layout :: proc(p: ^Program, level: ^Layout_Level) -> bool {
+	info        := &p.types[level.type]
+	file, token := p.place_file, p.place_token
+	if declaration := info.declaration; declaration != nil && declaration.decl_node != parser.NO_NODE {
+		file  = declaration.decl_file
+		token = p.files[file].ast.nodes[declaration.decl_node].token
+	}
+	#partial switch info.kind {
+	case .Struct:
+		return record_layout(p, info, file, token)
+	case .Union:
+		complete, valid := union_layout(p, info, file, token)
+		return valid && complete
+	case .Array:
+		return array_layout(p, info, file, token)
+	case .Slice:
+		return soa_slice_layout(p, info, level.element, file, token)
+	case .Tuple:
+		return layout_tuple_fields(p, level.type)
+	case .Distinct:
+		if type_contains_scope(p, level.element) {
+			program_error(p, file, token, "Scope is a compile-time-only type and can only be used in #expand parameters", "E5008")
+			return false
+		}
+		under := &p.types[level.element]
+		info.kind_data.distinct_base = TYPE_INVALID
+		info.element_type = level.element
+		info.is_signed    = under.is_signed
+		info.size         = under.size
+		info.align        = under.align
+		info.needs_object_scan = type_needs_object_scan(p, level.element)
+	case .Enum:
+		complete_enum(p, level.type, file, info.declaration.decl_node, level.element)
+	}
+	return true
+}
+
+// New types can appear while a field is resolved. Each walk finishes its entire value
+// dependency chain, so only types appended after the cursor need another visit.
+finalize_deferred_type_layouts :: proc(p: ^Program, first: u32 = u32(TYPE_FIRST_USER)) {
+	layouts := &p.procedure_layouts
+
+	for index := skip_procedures(layouts, first); index < p.type_count; index = skip_procedures(layouts, index + 1) {
+		if p.table_full do return
+		info := &p.types[index]
+		if info.layout_done || info.layout_check != .Idle do continue
+		kind := info.kind
+		if kind != .Struct && kind != .Union && kind != .Distinct && kind != .Enum && kind != .Array && kind != .Tuple && kind != .Bit_Field && !(kind == .Slice && info.is_soa) do continue
+		declaration := info.declaration
+		if declaration != nil && declaration.poly_origin_sym == 0 && declaration.decl_node != parser.NO_NODE &&
+		(p.files[declaration.decl_file].ast.nodes[declaration.decl_node].flags & parser.NODE_FLAG_POLYMORPHIC) != 0 do continue
+		ensure_type_layout(p, Type_Id(index))
+	}
+}
+
+@(private = "file")
+prepare_scoped_layout :: proc(p: ^Program, level: ^Layout_Level) -> bool {
+	saved := save_compile_bindings(p, replace = true)
+	defer restore_compile_bindings(p, &saved)
+	declaration := p.types[level.type].declaration
+	if declaration != nil && declaration.poly_origin_sym != 0 && !bind_layout_arguments(p, declaration) do return false
+	return prepare_layout_members(p, level)
+}
+
+@(private = "file")
+bind_layout_arguments :: proc(p: ^Program, declaration: ^Type_Declaration) -> bool {
+	tsym      := p.symbols[declaration.poly_origin_sym]
+	tf        := p.files[tsym.file_index]
+	tdecl     := tf.ast.nodes[tsym.decl_node]
+	first_arg := declaration.poly_first_arg
+	arg_count := declaration.poly_arg_count
+	pcur      := tdecl.b
+
+	for i := u32(0); i < arg_count && pcur != parser.NO_NODE; i += 1 {
+		pname := node_tok_text(p, tsym.file_index, tf.ast.nodes[pcur].token)
+		k     := first_arg + i
+		if k < p.poly_type_arg_count {
+			is_v    := p.poly_arg_is_val[k]
+			cv      := p.poly_arg_vals[k]
+			binding := Poly_Binding {name = pname, type_id = p.poly_type_args[k], is_value = is_v, const_val = cv}
+			if !push_poly_binding(p, tsym.file_index, tf.ast.nodes[pcur].token, binding) do return false
+		}
+		pcur = tf.ast.nodes[pcur].next
+	}
+
+	return true
+}

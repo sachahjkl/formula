@@ -457,6 +457,8 @@ An equal body fingerprint suggests a move or rename. It cannot establish identit
 
 Walk reverse references in both snapshots. Include calls, constant reads, type uses and generic instances where known.
 Include calls from omitted defaults and checked expansions. Preserve visible procedure aliases as separate reference targets where the checker confirms them.
+An alias owns its declaration, even when its target belongs to another file. Read its location from the symbol.
+Use the checker's file and module lookup for the visible name. A second index or a scan of all syntax can disagree about private names.
 Separate missing inputs from deletions. A skipped generator can hide a changed `#load` input.
 Show the predecessor of each affected declaration in a shortest path from the subject. Mark indirect calls, missing roots and skipped generation as gaps.
 Sort results by stable source keys. Do not persist a graph for future invalidation.

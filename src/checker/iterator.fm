@@ -1,0 +1,174 @@
+#module checker
+
+#import "std:lang/parser"
+
+Iterator_Expansion :: struct {
+	parent:        ^Iterator_Expansion,
+	caller_file:   File_Id,
+	caller_module: Module_Id,
+	caller_scope:  Scope_Id,
+	bindings:      Saved_Nested_Scope,
+	loop: u32,
+	receiver_type: Type_Id,
+	body_name, value_name, index_name: string,
+	flags:    i64,
+	inserted: bool,
+}
+
+is_iterator_expansion :: proc(file: ^Source_File, node: u32) -> bool #expand {
+	kind := file.ast.nodes[node].kind
+	return (kind == .Stmt_For || kind == .Stmt_For_In) && file.node_symbols[node] >= EXPAND_SYMBOL_BASE && file.node_symbols[node] < BUILTIN_SYMBOL_BASE
+}
+
+iterator_signature :: proc(p: ^Program, signature: Type_Id) -> bool {
+	if signature == TYPE_INVALID do return false
+	procedure := p.types[signature]
+	if procedure.kind != .Proc || procedure.field_count != 3 || procedure.kind_data.procedure_returns.count != 0 do return false
+	return p.fields[procedure.first_field + 1].type_id == TYPE_CODE && p.fields[procedure.first_field + 2].type_id == TYPE_FOR_FLAGS
+}
+
+iterator_signature_error :: proc(bc: ^Body_Checker, token: u32) {
+	program_error(bc.program, bc.file_index, token, "the iterator takes a receiver, Code and For_Flags and returns nothing", "E6230")
+}
+
+check_iterator :: proc(bc: ^Body_Checker, node: u32, receiver_type: Type_Id) -> bool {
+	p     := bc.program
+	file  := p.files[bc.file_index]
+	loop  := file.ast.nodes[node]
+	named := loop.kind == .Stmt_For_In && loop.d != parser.NO_NODE
+	name  := "for_expansion"
+	token := loop.token
+	if named {
+		token = file.ast.nodes[loop.d].token
+		name  = node_tok_text(p, bc.file_index, token)
+	}
+	symbol := u32(0)
+	if named && (file.ast.nodes[loop.d].kind == .Expr_Selector || body_find_local_binding(bc, name) >= 0) {
+		saved    := bc.callee
+		bc.callee = {file = bc.file_index, node = loop.d}
+		errors   := p.error_count
+		_         = check_expr(bc, loop.d, TYPE_INVALID)
+		bc.callee = saved
+		if p.error_count != errors || p.parallel_abort do return true
+		symbol = file.node_symbols[loop.d]
+		if symbol >= p.symbol_count || (file.ast.nodes[loop.d].kind == .Expr_Selector && file.node_types[file.ast.nodes[loop.d].a] != TYPE_INVALID) do symbol = 0
+	} else {
+		symbol = lookup_module_symbol_in_file(p, bc.module_index, bc.file_index, name)
+		if !named && symbol == 0 {
+			owner := type_unwrap_distinct(p, receiver_type)
+			if p.types[owner].kind == .Pointer do owner = type_unwrap_distinct(p, p.types[owner].element_type)
+			declaration := p.types[owner].declaration
+			if owner >= TYPE_FIRST_USER && declaration != nil && u32(declaration.module_index) < p.module_count && declaration.module_index != bc.module_index {
+				symbol = lookup_module_symbol(p, declaration.module_index, name)
+				if symbol != 0 && (p.symbols[symbol].is_private || p.symbols[symbol].is_private_file) {
+					program_error_named(p, bc.file_index, token, "", name, " is private to its source module", "E4090")
+					return true
+				}
+			}
+		}
+	}
+	if symbol == 0 {
+		if !named do return false
+		program_error_named(p, bc.file_index, token, "unknown iterator ", name, "", "E6231")
+		return true
+	}
+	if p.parallel_mode {
+		p.parallel_abort = true
+		return true
+	}
+	if p.symbols[symbol].kind != .Proc_Group && (p.symbols[symbol].kind != .Proc || !p.symbols[symbol].is_expand) {
+		program_error(p, bc.file_index, token, "the iterator must be an #expand procedure", "E6232")
+		return true
+	}
+	if (loop.flags & (parser.NODE_FLAG_PARALLEL | parser.NODE_FLAG_SIMD_FOR)) != 0 {
+		program_error(p, bc.file_index, token, "the iterator cannot use #parallel or #simd", "E6233")
+		return true
+	}
+	if named && file.ast.nodes[loop.d].kind == .Expr_Ident {
+		file.node_symbols[loop.d] = symbol
+		if !p.suppress_errors do syntax_record_use(p, bc.file_index, loop.d, symbol)
+	}
+	iterator := Iterator_Expansion {
+		caller_file = bc.file_index, caller_module = bc.module_index,
+		loop = node, .receiver_type, value_name = "it", index_name = "it_index",
+	}
+	if loop.kind == .Stmt_For_In && file.ast.tokens[loop.token].kind != .Keyword_For {
+		iterator.value_name = node_tok_text(p, bc.file_index, loop.token)
+		iterator.index_name = node_tok_text(p, bc.file_index, loop.a - 1) if loop.a != 0 else "_"
+		if iterator.value_name == iterator.index_name && iterator.index_name != "_" {
+			program_error(p, bc.file_index, token, "the iterator value and index need different names", "E6234")
+			return true
+		}
+	}
+	if (loop.flags & parser.NODE_FLAG_BY_REF) != 0 do iterator.flags |= 1
+	if (loop.flags & parser.NODE_FLAG_REVERSE) != 0 do iterator.flags |= 2
+	if p.symbols[symbol].kind == .Proc_Group {
+		// Code and flags have fixed types. Their source location is the loop.
+		nodes := [loop.b, node, node]
+		types := [receiver_type, TYPE_CODE, TYPE_FOR_FLAGS]
+		contextual: [3]bool
+		winner, found := select_group_member(bc, symbol, node, nodes, types, contextual, &iterator)
+		if !found do return true
+		symbol = winner
+	}
+	errors := p.error_count
+	result := expand_macro_call(bc, symbol, node, &iterator)
+	if result == TYPE_VOID && !iterator.inserted && errors == p.error_count && !bc.hit_polymorphic_call {
+		program_error(p, bc.file_index, token, "the iterator must insert its body", "E6235")
+	}
+	return true
+}
+
+insert_iterator_body :: proc(bc: ^Body_Checker, node: u32) -> bool {
+	iterator := bc.iterator
+	if iterator == nil do return false
+	p         := bc.program
+	file      := p.files[bc.file_index]
+	statement := file.ast.nodes[node]
+	code      := file.ast.nodes[statement.a]
+	if code.kind != .Expr_Ident || node_tok_text(p, bc.file_index, code.token) != iterator.body_name do return false
+	iterator.inserted = true
+	if bc.loop_depth <= bc.switch_depth {
+		program_error(p, bc.file_index, statement.token, "the iterator must insert its body inside a loop", "E6236")
+		return true
+	}
+	value, has_value := body_lookup_local(bc, "it")
+	index, has_index := body_lookup_local(bc, "it_index")
+	if !has_value || !has_index {
+		program_error(p, bc.file_index, statement.token, "the iterator must bind it and it_index", "E6237")
+		return true
+	}
+	if (iterator.flags & 1) != 0 && !p.locals[value].is_ref && p.types[p.locals[value].type_id].kind != .Pointer {
+		program_error(p, bc.file_index, statement.token, "the iterator must provide a reference or pointer for for &", "E6238")
+		return true
+	}
+
+	// Each insertion needs independent bindings. Use the cloned loop as the
+	// statement list header so a single do statement also has a parent.
+	target, root, ok := clone_subtree_for_expand(p, iterator.caller_file, iterator.loop, bc.file_index, statement.token)
+	if !ok do return true
+	header := &p.files[target].ast.nodes[root]
+	body   := header.d if header.kind == .Stmt_For else header.c
+	header^ = parser.Ast_Node {kind = .Stmt_Block, token = header.token, a = body}
+	file.node_symbols[node] = u32(target) + 1
+	saved_file      := bc.file_index
+	saved_module    := bc.module_index
+	saved_scope     := bc.current_scope
+	saved_bindings  := save_compile_bindings(p)
+	bc.file_index    = target
+	bc.module_index  = iterator.caller_module
+	bc.current_scope = iterator.caller_scope
+	bc.iterator      = iterator.parent
+	restore_compile_bindings(p, &iterator.bindings)
+	body_push_scope(bc)
+	if iterator.value_name != "_" do body_binding_push(bc, Scope_Binding { name = iterator.value_name, local_id = value, depth = bc.scope_depth, scope_id = bc.current_scope })
+	if iterator.index_name != "_" do body_binding_push(bc, Scope_Binding { name = iterator.index_name, local_id = index, depth = bc.scope_depth, scope_id = bc.current_scope })
+	check_stmt(bc, body)
+	body_pop_scope(bc)
+	restore_compile_bindings(p, &saved_bindings)
+	bc.iterator      = iterator
+	bc.current_scope = saved_scope
+	bc.module_index  = saved_module
+	bc.file_index    = saved_file
+	return true
+}

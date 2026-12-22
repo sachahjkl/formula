@@ -146,23 +146,39 @@ Token_Kind :: enum u16 {
 	Shift_Right_Assign, // >>=
 	Logical_And_Assign, // &&=
 	Logical_Or_Assign, // ||=
+	Lambda_Arrow, // =>
+	Rotate_Left, // <<<
+	Rotate_Right, // >>>
+}
+
+// Reports whether the token rotates the bits of an integer left or right.
+is_rotation :: proc "contextless" (kind: Token_Kind) -> bool #expand {
+	return kind == .Rotate_Left || kind == .Rotate_Right
+}
+
+// Reports whether the right operand is a bit count for a shift or rotation.
+takes_shift_count :: proc "contextless" (kind: Token_Kind) -> bool #expand {
+	return kind == .Shift_Left || kind == .Shift_Right || is_rotation(kind)
 }
 
 // One lexical token referencing a byte span in the source buffer.
 Token :: struct {
-	kind:   Token_Kind,
-	start:  u32,
-	length: u32,
+	kind:    Token_Kind,
+	aligned: bool,
+	start:   u32,
+	length:  u32,
 }
 
 // On success, the token count includes the final End_Of_File token.
 // Token spans refer to the original source. Keep that source to recover the text.
 Token_List :: struct {
-	tokens: []Token,
-	count:  int,
+	tokens:        []Token,
+	count:         int,
+	has_alignment: bool,
 	has_typeid_or_run: bool,
 	may_read_context:  bool,
-	error_id: string,
+	error_id:     string,
+	error_offset: u32,
 	// The index plus one of the first literal token with a problem (`literal_problem`), 0 for none. The lexer finds it
 	// as it reads the bytes, so a string with no `\\` costs nothing more; the parser reports it.
 	first_literal_problem: u32,
@@ -184,7 +200,7 @@ is_identifier_part :: proc "contextless" (ch: u8) -> bool {
 	return is_identifier_start(ch) || (ch >= '0' && ch <= '9')
 }
 
-// Reports whether the text consists of exactly one identifier, excluding keywords.
+// Checks a canonical identifier name. Source spellings can also contain alignment breaks.
 valid_identifier :: proc(text: string) -> bool {
 	if len(text) == 0 || !is_identifier_start(text[0]) do return false
 
@@ -193,6 +209,24 @@ valid_identifier :: proc(text: string) -> bool {
 	}
 
 	return keyword_lookup(text) == .Identifier
+}
+
+@(private = "file")
+aligned_identifier_end :: proc(bytes: []u8, start, limit: int) -> (end: int, valid: bool) {
+	cursor := start
+
+	for cursor < limit && bytes[cursor] == '\\' {
+		end     = cursor
+		cursor += 1
+		if cursor == limit || bytes[cursor] != ' ' do return
+
+		for cursor < limit && bytes[cursor] == ' ' do cursor += 1
+
+		if cursor == limit || !is_identifier_part(bytes[cursor]) do return
+		cursor = identifier_end(bytes, cursor, limit)
+	}
+
+	return cursor, true
 }
 
 @(private = "file")
@@ -219,6 +253,66 @@ token_text :: proc "contextless" (source: string, token: Token) -> string {
 	end   := start + int(token.length)
 	if start < 0 || end > len(source) || start > end do return ""
 	return source[start:end]
+}
+
+// Returns the name for a split identifier and the spelling for other tokens.
+token_value :: proc "contextless" (source: string, token: Token, names: string) -> string {
+	if !token.aligned do return token_text(source, token)
+	start := int(token.start)
+	end   := start + int(token.length)
+	if end > len(names) do return ""
+	cursor := start
+
+	for cursor < end && names[cursor] != 0 do cursor += 1
+
+	return names[start:cursor]
+}
+
+// Builds a parallel buffer only for files with aligned names. Matching offsets keep
+// the identity of equal local names in different scopes. Each break leaves room for a terminator.
+identifier_names :: proc(source: string, tokens: []Token, allocator: Allocator, replay := false, storage: []u8 = nil) -> (names: string, ok: bool) {
+	if storage != nil && len(storage) != len(source) do return
+	buffer := storage
+	defer if !ok && storage == nil && buffer != nil do memory.free_slice(buffer, allocator)
+
+	for &token in tokens {
+		if token.kind != .Identifier do continue
+		if replay do token.aligned = strings.index_byte(token_text(source, token), '\\') >= 0
+		if !token.aligned do continue
+		if buffer == nil {
+			failure: memory.Allocator_Error
+			buffer, failure = memory.make_slice(u8, len(source), allocator)
+			if failure != .None do return
+		}
+		if int(token.start) + int(token.length) > len(source) do return
+		name := identifier_name(token_text(source, token), buffer[token.start:]) or_return
+		if len(name) >= int(token.length) do return
+		buffer[int(token.start) + len(name)] = 0
+	}
+
+	return string(buffer), true
+}
+
+// Copies a split identifier into caller storage. Rejects empty pieces and split keywords.
+identifier_name :: proc(spelling: string, storage: []u8) -> (name: string, ok: bool) {
+	if len(spelling) == 0 || !is_identifier_start(spelling[0]) do return
+	cursor, written := 0, 0
+
+	for cursor < len(spelling) {
+		if spelling[cursor] == '\\' {
+			cursor += 1
+			if cursor == len(spelling) || spelling[cursor] != ' ' do return
+
+			for cursor < len(spelling) && spelling[cursor] == ' ' do cursor += 1
+		}
+		if cursor == len(spelling) || written == len(storage) || !is_identifier_part(spelling[cursor]) do return
+		storage[written] = spelling[cursor]
+		written         += 1
+		cursor += 1
+	}
+
+	name = string(storage[:written])
+	return name, keyword_lookup(name) == .Identifier
 }
 
 // Computes the location after clamping the byte offset to the range from zero through the source length.
@@ -959,8 +1053,9 @@ tokenize_range :: proc(source: string, range_start: int, range_end: int, allocat
 // The caller supplies one slot per byte in the range plus a slot for EOF.
 @(private = "file")
 scan_tokens :: proc(source: string, range_start: int, total: int, tokens: []Token) -> (list: Token_List, ok: bool) #no_bounds_check {
-	bytes := transmute([]u8) source
-	count := 0
+	bytes         := transmute([]u8) source
+	count         := 0
+	has_alignment := false
 	has_typeid_or_run     := false
 	may_read_context      := false
 	first_literal_problem := u32(0)
@@ -1012,19 +1107,33 @@ scan_tokens :: proc(source: string, range_start: int, total: int, tokens: []Toke
 
 			cursor = identifier_end(bytes, cursor, total)
 
-			kind := keyword_lookup(source[start:cursor])
-			if kind == .Keyword_Context || (ch == 'c' && source[start:cursor] == "context_default") do may_read_context = true
+			text    := source[start:cursor]
+			aligned := cursor < total && bytes[cursor] == '\\'
+			if aligned {
+				has_alignment  = true
+				break_offset  := u32(cursor)
+				end, complete := aligned_identifier_end(bytes, cursor, total)
+				if !complete do return Token_List { error_id = "E3370", error_offset = u32(end) }, false
+				cursor = end
+				// Each extra byte leaves a spare token slot, even in tokenize_into.
+				buffer := ([^]u8)(&tokens[count + 1])[:cursor - start]
+				valid: bool
+				text, valid = identifier_name(source[start:cursor], buffer)
+				if !valid do return Token_List { error_id = "E3370", error_offset = break_offset }, false
+			}
+			kind := keyword_lookup(text)
+			if kind == .Keyword_Context || (ch == 'c' && text == "context_default") do may_read_context = true
 			if kind == .Identifier && (ch == 'a' || ch == 't') {
-				tok_len := cursor - start
-				if (tok_len == 3 && source[start:cursor] == "any") || (tok_len == 9 && (source[start:cursor] == "typeid_of" || source[start:cursor] == "type_info")) {
+				tok_len := len(text)
+				if (tok_len == 3 && text == "any") || (tok_len == 9 && (text == "typeid_of" || text == "type_info")) {
 					has_typeid_or_run = true
-				} else if tok_len == 6 && source[start:cursor] == "typeid" {
+				} else if tok_len == 6 && text == "typeid" {
 					// Ignore compile-time polymorphic parameter annotations `$T: typeid`.
 					is_poly_param := count >= 3 && tokens[count - 1].kind == .Colon && tokens[count - 2].kind == .Identifier && tokens[count - 3].kind == .Dollar
 					if !is_poly_param do has_typeid_or_run = true
 				}
 			}
-			tokens[count] = Token {kind = kind, start = u32(start), length = u32(cursor - start)}
+			tokens[count] = Token {kind = kind, .aligned, start = u32(start), length = u32(cursor - start)}
 			count        += 1
 			continue
 
@@ -1286,6 +1395,9 @@ scan_tokens :: proc(source: string, range_start: int, total: int, tokens: []Toke
 			if next == '=' {
 				kind = .Equal_Equal
 				step = 2
+			} else if next == '>' {
+				kind = .Lambda_Arrow
+				step = 2
 			} else {
 				kind = .Assign
 			}
@@ -1394,7 +1506,10 @@ scan_tokens :: proc(source: string, range_start: int, total: int, tokens: []Toke
 				kind = .Tilde
 			}
 		case '<':
-			if next == '<' && third == '=' {
+			if next == '<' && third == '<' {
+				kind = .Rotate_Left
+				step = 3
+			} else if next == '<' && third == '=' {
 				kind = .Shift_Left_Assign
 				step = 3
 			} else if next == '<' {
@@ -1407,7 +1522,10 @@ scan_tokens :: proc(source: string, range_start: int, total: int, tokens: []Toke
 				kind = .Less
 			}
 		case '>':
-			if next == '>' && third == '=' {
+			if next == '>' && third == '>' {
+				kind = .Rotate_Right
+				step = 3
+			} else if next == '>' && third == '=' {
 				kind = .Shift_Right_Assign
 				step = 3
 			} else if next == '>' {
@@ -1420,6 +1538,7 @@ scan_tokens :: proc(source: string, range_start: int, total: int, tokens: []Toke
 				kind = .Greater
 			}
 		case:
+			if ch == '\\' && next == ' ' do return Token_List { error_id = "E3370", error_offset = u32(cursor) }, false
 			return Token_List {error_id = "E3007"}, false
 		}
 		cursor       += step
@@ -1429,7 +1548,7 @@ scan_tokens :: proc(source: string, range_start: int, total: int, tokens: []Toke
 
 	tokens[count] = Token {kind = .End_Of_File, start = u32(total), length = 0}
 	count        += 1
-	return Token_List {tokens = tokens[:count], count = count, has_typeid_or_run = has_typeid_or_run, .may_read_context, first_literal_problem = first_literal_problem}, true
+	return Token_List {tokens = tokens[:count], count = count, .has_alignment, has_typeid_or_run = has_typeid_or_run, .may_read_context, first_literal_problem = first_literal_problem}, true
 }
 
 @(private = "file")
@@ -1451,7 +1570,7 @@ is_safe_decl_line_start :: proc(bytes: []u8, pos: int) -> bool #no_bounds_check 
 	ident_start := p
 	p += 1
 
-	for p < total && is_identifier_part(bytes[p]) do p += 1
+	p, _ = aligned_identifier_end(bytes, identifier_end(bytes, p, total), total)
 
 	ident_len := p - ident_start
 	if ident_len == 4 && bytes[ident_start] == 'e' && bytes[ident_start + 1] == 'l' && bytes[ident_start + 2] == 's' && bytes[ident_start + 3] == 'e' {
@@ -1472,7 +1591,7 @@ is_safe_decl_line_start :: proc(bytes: []u8, pos: int) -> bool #no_bounds_check 
 			for p < total && (bytes[p] == ' ' || bytes[p] == '\t') do p += 1
 
 			if p < total && is_identifier_start(bytes[p]) {
-				for p < total && is_identifier_part(bytes[p]) do p += 1
+				p, _ = aligned_identifier_end(bytes, identifier_end(bytes, p, total), total)
 
 				continue
 			}
@@ -1486,8 +1605,8 @@ is_safe_decl_line_start :: proc(bytes: []u8, pos: int) -> bool #no_bounds_check 
 
 // Summary of delimiter nesting and multiline-construct presence for one source slice.
 Chunk_Scan_Summary :: struct {
-	brace_delta:   int,
-	paren_delta:   int,
+	brace\ _delta: int,
+	paren\ _delta: int,
 	bracket_delta: int,
 	has_multiline: bool,
 }
@@ -1619,8 +1738,8 @@ scan_chunk_balance :: proc(source: string, start: int, end: int) -> Chunk_Scan_S
 // finds the first safe declaration line after a newline in `[start ..< limit)`. Returns -1 if none is found.
 find_next_safe_boundary :: proc(source: string, start: int, limit: int, init_brace: int, init_paren: int, init_bracket: int) -> int #no_bounds_check {
 	bytes         := transmute([]u8) source
-	brace_depth   := init_brace
-	paren_depth   := init_paren
+	brace\ _depth := init_brace
+	paren\ _depth := init_paren
 	bracket_depth := init_bracket
 	pending_attr  := false
 	last_sig      := u8(0)

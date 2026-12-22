@@ -1,0 +1,665 @@
+#module checker
+
+#import "std:lang/lexer"
+#import "std:lang/parser"
+#import "std:memory"
+#import "std:strings"
+#import "std:text/strconv"
+
+// Only operator declarations need an index. Workers share its immutable entries after pass 2.
+Operator_Declaration :: struct {
+	next:      ^Operator_Declaration,
+	symbol:    u32,
+	kind:      lexer.Token_Kind,
+	symmetric: bool,
+}
+
+operator_name :: proc(p: ^Program, file: File_Id, token: u32) -> string {
+	buffer: [32]u8
+	number, _   := strconv.format_uint(buffer, uint(p.symbol_count))
+	name, error := strings.concatenate(["operator", node_tok_text(p, file, token), ".", number][:], memory.arena_allocator(p.arena))
+	if error != .None do storage_error(p, file, token, "the checker cannot store the operator name", "E5004")
+	return name
+}
+
+register_operator :: proc(p: ^Program, symbol: u32, kind: lexer.Token_Kind, symmetric: bool) {
+	entry, ok := memory.arena_allocate(p.arena, Operator_Declaration)
+	if !ok {
+		storage_error(p, p.symbols[symbol].file_index, 0, "the checker cannot store the operator declaration", "E5004")
+		return
+	}
+	entry^      = {next = p.operators, .symbol, .kind, .symmetric}
+	p.operators = entry
+}
+
+// The declaration token distinguishes the three bracket spellings without a
+// new lexer token. None of these keys names a binary value operator.
+INDEX_READ :: lexer.Token_Kind.Left_Bracket
+INDEX_WRITE :: lexer.Token_Kind.Assign
+INDEX_ADDRESS :: lexer.Token_Kind.Right_Bracket
+
+operator_spelling :: proc(p: ^Program, file: File_Id, token: u32) -> string {
+	kind := p.files[file].ast.tokens[token].kind
+	if kind == INDEX_READ do return "[]"
+	if kind == INDEX_WRITE do return "[]="
+	if kind == INDEX_ADDRESS do return "*[]"
+	return node_tok_text(p, file, token)
+}
+
+place_operator :: proc(kind: lexer.Token_Kind) -> bool {
+	return kind == INDEX_WRITE || kind == INDEX_ADDRESS || parser.update_operator(kind)
+}
+
+operator_receiver :: proc(p: ^Program, pointer: Type_Id) -> Type_Id {
+	info := &p.types[pointer]
+	if info.kind == .Pointer && !info.is_multi && p.types[info.element_type].kind == .Struct do return info.element_type
+	return TYPE_INVALID
+}
+
+index_signature :: proc(p: ^Program, kind: lexer.Token_Kind, signature: ^Type_Info) -> (receiver, key, element: Type_Id) {
+	if signature.field_count < 2 do return
+	receiver = p.fields[signature.first_field].type_id
+	key      = p.fields[signature.first_field + 1].type_id
+	if kind != INDEX_READ do receiver = operator_receiver(p, receiver)
+	result := signature.kind_data.procedure_returns.type_id
+	if kind == INDEX_READ do element = result
+	else if kind == INDEX_WRITE && signature.field_count == 3 do element = p.fields[signature.first_field + 2].type_id
+	else if kind == INDEX_ADDRESS && p.types[result].kind == .Pointer do element = p.types[result].element_type
+	return
+}
+
+validate_operators :: proc(p: ^Program, first: u32) {
+	for entry := p.operators; entry != nil && entry.symbol >= first; entry = entry.next {
+		symbol := &p.symbols[entry.symbol]
+		if symbol.removed do continue
+		file  := symbol.file_index
+		token := p.files[file].ast.nodes[symbol.decl_node].token
+		if symbol.is_polymorphic || symbol.is_expand || symbol.is_foreign {
+			program_error(p, file, token, "an operator requires concrete parameters and a procedure body", "E6391")
+			continue
+		}
+		if symbol.type_id == TYPE_INVALID do continue
+		signature := &p.types[symbol.type_id]
+		count     := signature.field_count
+		place     := place_operator(entry.kind)
+		indexed   := entry.kind == INDEX_READ || entry.kind == INDEX_WRITE || entry.kind == INDEX_ADDRESS
+		if place || indexed {
+			required := u32(3) if entry.kind == INDEX_WRITE else u32(2)
+			if count != required || entry.symmetric {
+				program_error(p, file, token, "an update or index operator takes a receiver and an operand, plus the value for []=, without #symmetric", "E6401")
+				continue
+			}
+			receiver := p.fields[signature.first_field].type_id
+			if place && operator_receiver(p, receiver) == TYPE_INVALID {
+				program_error(p, file, token, "a mutating or address operator takes a pointer to a structure first", "E6402")
+			} else if !place && p.types[receiver].kind != .Struct {
+				program_error(p, file, token, "operator [] takes a structure by value first", "E6403")
+			}
+		} else if count != 2 && !(count == 1 && entry.kind == .Minus && !entry.symmetric) {
+			program_error(p, file, token, "an operator takes two operands, except for unary minus without #symmetric", "E6392")
+			continue
+		}
+		results := signature.kind_data.procedure_returns
+		if entry.kind == INDEX_ADDRESS {
+			if results.count != 1 || p.types[results.type_id].kind != .Pointer || p.types[results.type_id].is_multi {
+				program_error(p, file, token, "operator *[] must return a pointer to one element", "E6404")
+			}
+		} else if place {
+			if results.count != 0 do program_error(p, file, token, "an update or store operator cannot return a value", "E6405")
+		} else if results.count != 1 || (binary_is_comparison(entry.kind) && results.type_id != TYPE_BOOL) {
+			program_error(p, file, token, "an operator must return one value and a comparison must return bool", "E6393")
+		}
+		record := place || indexed
+
+		for index in u32(0)..<count {
+			field := &p.fields[signature.first_field + index]
+			if .Has_Default in field.flags || .Variadic in field.flags {
+				program_error(p, file, token, "operator parameters cannot have defaults or take variadic arguments", "E6394")
+			}
+			if p.types[field.type_id].kind == .Struct do record = true
+		}
+
+		if !record do program_error(p, file, token, "an operator requires at least one structure operand", "E6395")
+
+		for prior := entry.next; prior != nil; prior = prior.next {
+			if prior.kind != entry.kind && (!indexed || (prior.kind != INDEX_READ && prior.kind != INDEX_WRITE && prior.kind != INDEX_ADDRESS)) do continue
+			other := &p.symbols[prior.symbol]
+			if other.removed do continue
+			if symbol.is_private_file && other.is_private_file && p.files[file].origin_file != p.files[other.file_index].origin_file do continue
+			if other.module_index != symbol.module_index || other.type_id == TYPE_INVALID do continue
+			previous := &p.types[other.type_id]
+			if indexed && prior.kind != entry.kind {
+				receiver, key, element := index_signature(p, entry.kind, signature)
+				other_receiver, other_key, other_element := index_signature(p, prior.kind, previous)
+				if receiver != TYPE_INVALID && receiver == other_receiver && key == other_key && element != other_element && element != TYPE_INVALID && other_element != TYPE_INVALID {
+					program_error(p, file, token, "index operators for this receiver and key must agree on the element type", "E6413")
+					break
+				}
+				continue
+			}
+			if previous.field_count != count do continue
+			if p.fields[previous.first_field].type_id != p.fields[signature.first_field].type_id do continue
+			if count >= 2 && p.fields[previous.first_field + 1].type_id != p.fields[signature.first_field + 1].type_id do continue
+			if count == 3 && p.fields[previous.first_field + 2].type_id != p.fields[signature.first_field + 2].type_id do continue
+			program_error(p, file, token, "the module already declares this operator for these operand types", "E6396")
+			break
+		}
+	}
+}
+
+// A narrow result type cannot constrain a literal before the other operand is known.
+operator_left_context :: proc(p: ^Program, file: ^Source_File, node: u32, expected: Type_Id) -> Type_Id #expand {
+	if p.operators == nil || expected == TYPE_INVALID do return expected
+	if file.ast.nodes[node].kind == .Expr_Int && type_is_integer(p, expected) do return TYPE_INVALID
+	return expected
+}
+
+operator_module :: proc(p: ^Program, operand: Type_Id) -> Module_Id {
+	info := &p.types[operand]
+	if info.declaration != nil do return info.declaration.module_index
+	return NO_MODULE
+}
+
+Operator_Injection :: struct {
+	next: ^Operator_Injection,
+	requester, target: Module_Id,
+	symbol: u32,
+	file:   File_Id,
+}
+
+inject_operator :: proc(p: ^Program, file: File_Id, target: Module_Id, reference: ^parser.Ast_Node) {
+	source    := p.files[file]
+	requester := source.module_index
+	owner     := requester
+	if reference.kind == .Expr_Selector {
+		alias := source.ast.nodes[reference.a]
+		found := false
+		if alias.kind == .Expr_Ident do owner, found = lookup_import(p, file, node_tok_text(p, file, alias.token))
+		if !found {
+			program_error(p, file, alias.token, "the operator qualifier must name an imported module", "E6397")
+			return
+		}
+	}
+	kind   := source.ast.tokens[reference.token].kind
+	found  := false
+	hidden := false
+	head   := p.operator_injections
+
+	for entry := p.operators; entry != nil; entry = entry.next {
+		candidate := &p.symbols[entry.symbol]
+		if entry.kind != kind || candidate.removed || candidate.module_index != owner do continue
+		if !namespace_visible(p, file, entry.symbol) {
+			hidden = true
+			continue
+		}
+		if owner == target || operator_injected(p, file, target, entry.symbol) {
+			program_error_named(p, file, reference.token, "operator ", operator_spelling(p, file, reference.token), " is already available through the target module", "E6421")
+			return
+		}
+		item, ok := memory.arena_allocate(p.arena, Operator_Injection)
+		if !ok {
+			storage_error(p, file, reference.token, "the checker cannot store the operator injection", "E5004")
+			return
+		}
+		item^ = {next = head, .requester, .target, symbol = entry.symbol, .file}
+		head  = item
+		found = true
+	}
+
+	if found do p.operator_injections = head
+	else if hidden do program_error_named(p, file, reference.token, "operator ", operator_spelling(p, file, reference.token), " is private to its source module or file", "E6422")
+	else do program_error_named(p, file, reference.token, "the source module declares no operator ", operator_spelling(p, file, reference.token), "", "E6423")
+}
+
+operator_injected :: proc(p: ^Program, file: File_Id, target: Module_Id, symbol: u32) -> bool {
+	for item := p.operator_injections; item != nil; item = item.next {
+		if item.target == target && item.requester == p.files[file].module_index && item.symbol == symbol do return namespace_visible(p, file, symbol)
+	}
+
+	return false
+}
+
+// Keep one specialization per requester unless a file boundary changes the overload set.
+operator_call_scope :: proc(p: ^Program, file: File_Id, target: Module_Id) -> u32 {
+	source := p.files[file]
+	if source.module_index == target do return source.operator_scope
+	scope := u32(0)
+
+	for item := p.operator_injections; item != nil; item = item.next {
+		if item.target != target || item.requester != source.module_index do continue
+		if p.symbols[item.symbol].is_private_file do return u32(source.origin_file) + 1
+		scope = u32(p.files[item.file].origin_file) + 1
+	}
+
+	return scope
+}
+
+operator_visible :: proc(bc: ^Body_Checker, symbol: u32, owner: Module_Id, left, right: Type_Id) -> bool {
+	p      := bc.program
+	module := p.symbols[symbol].module_index
+	if owner != NO_MODULE {
+		if module == owner do return namespace_visible(p, bc.file_index, symbol)
+		return operator_injected(p, bc.file_index, owner, symbol)
+	}
+	if (module == bc.module_index || module == operator_module(p, left) || module == operator_module(p, right)) &&
+	namespace_visible(p, bc.file_index, symbol) do return true
+	scope := p.files[bc.file_index].operator_scope
+	return scope != 0 && operator_injected(p, File_Id(scope - 1), bc.module_index, symbol)
+}
+
+// An inferred record or enum literal gets its type from the selected
+// parameter, as in a procedure group. A failed check is never a wildcard.
+operator_argument_context :: proc(file: ^Source_File, node: u32) -> bool {
+	return node != 0 && file.ast.nodes[node].kind != .Expr_Undef && inferred_element_needs_context(file, node)
+}
+
+check_operator_argument :: proc(bc: ^Body_Checker, node: u32) -> Type_Id {
+	if operator_argument_context(bc.program.files[bc.file_index], node) do return TYPE_INVALID
+	return check_expr(bc, node, TYPE_INVALID)
+}
+
+check_explicit_operator :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id) -> Type_Id {
+	p      := bc.program
+	f      := p.files[bc.file_index]
+	call   := f.ast.nodes[node]
+	callee := f.ast.nodes[call.a]
+	owner  := NO_MODULE
+	if callee.kind == .Expr_Selector {
+		alias := f.ast.nodes[callee.a]
+		found := false
+		if alias.kind == .Expr_Ident {
+			name := node_tok_text(p, bc.file_index, alias.token)
+			if body_find_local_binding(bc, name) < 0 do owner, found = lookup_import(p, bc.file_index, name)
+		}
+		if !found {
+			program_error(p, bc.file_index, callee.token, "the operator qualifier must name an imported module", "E6397")
+			return TYPE_INVALID
+		}
+	}
+	first  := call.b
+	second := f.ast.nodes[first].next
+	third  := f.ast.nodes[second].next
+	store  := f.ast.tokens[callee.token].kind == INDEX_WRITE
+	if first == 0 || (third != 0) != store || f.ast.nodes[third].next != 0 ||
+	f.ast.nodes[first].kind == .Field_Init || f.ast.nodes[second].kind == .Field_Init || f.ast.nodes[third].kind == .Field_Init {
+		program_error(p, bc.file_index, callee.token, "an operator call takes positional arguments, with a third value only for []=", "E6398")
+		return TYPE_INVALID
+	}
+	left     := check_expr(bc, first, TYPE_INVALID)
+	argument := &f.ast.nodes[first]
+	if place_operator(f.ast.tokens[callee.token].kind) && argument.kind == .Expr_Unary && f.ast.tokens[argument.token].kind == .Ampersand && !operator_writable(bc, argument.a) {
+		program_error(p, bc.file_index, argument.token, "the receiver pointer must refer to a writable structure", "E6414")
+		return TYPE_INVALID
+	}
+	right := TYPE_INVALID
+	if second != 0 do right = check_operator_argument(bc, second)
+	value := TYPE_INVALID
+	if third != 0 do value = check_operator_argument(bc, third)
+	result, found := check_operator(bc, node, expected, callee.token, first, second, left, right, owner, third = third, value = value)
+	if !found do program_error(p, bc.file_index, callee.token, "no visible operator takes these operands", "E6399")
+	return result
+}
+
+explicit_operator :: proc(callee: ^parser.Ast_Node) -> bool #expand {
+	return (callee.kind == .Expr_Ident || callee.kind == .Expr_Selector) && callee.flags & parser.NODE_FLAG_OPERATOR != 0
+}
+
+index_operator_kind :: proc(p: ^Program, file: ^Source_File, node: u32) -> lexer.Token_Kind {
+	symbol := file.node_symbols[node]
+	if symbol == 0 || symbol >= p.symbol_count || p.symbols[symbol].kind != .Proc do return .Invalid
+	entry  := &p.symbols[symbol]
+	source := p.files[entry.file_index]
+	return source.ast.tokens[source.ast.nodes[entry.decl_node].token].kind
+}
+
+implicit_operator :: proc(p: ^Program, file: ^Source_File, node: u32) -> bool #expand {
+	if p.operators == nil || int(node) >= len(file.node_symbols) do return false
+	kind := file.ast.nodes[node].kind
+	if kind != .Expr_Binary && kind != .Expr_Unary && kind != .Expr_Index && kind != .Stmt_Assign do return false
+	symbol := file.node_symbols[node]
+	return symbol > 0 && symbol < p.symbol_count && p.symbols[symbol].kind == .Proc
+}
+
+operator_binding :: proc(p: ^Program, file: ^Source_File, node: u32) -> bool #expand {
+	if p.operators == nil do return false
+	symbol := file.node_symbols[node]
+	if symbol == 0 || symbol >= p.symbol_count do return false
+	expression := &file.ast.nodes[node]
+	if expression.kind == .Expr_Index do return index_operator_kind(p, file, node) == INDEX_READ
+	if expression.kind == .Expr_Call do return explicit_operator(&file.ast.nodes[expression.a])
+	return expression.kind == .Expr_Binary || expression.kind == .Expr_Unary
+}
+
+// The syntax retains evaluation order. Only the call swaps argument positions.
+operator_arguments :: proc(file: ^Source_File, node: u32) -> (operands: [3]u32, count, first_position: u32) {
+	expression := &file.ast.nodes[node]
+	operands[0] = expression.a
+	operands[1] = expression.b
+	if expression.kind == .Expr_Call {
+		operands[0] = expression.b
+		operands[1] = file.ast.nodes[operands[0]].next
+		operands[2] = file.ast.nodes[operands[1]].next
+	}
+	count = 1
+	if operands[1] != parser.NO_NODE do count += 1
+	if operands[2] != parser.NO_NODE do count += 1
+	if has_call_flag(file, node, .Reverse_Operands) do first_position = 1
+	return
+}
+
+// A widening must work for every source value. Do not unwrap distinct types.
+operator_widens :: proc(p: ^Program, source, target: Type_Id) -> bool {
+	if source == target do return false
+	from := &p.types[source]
+	to   := &p.types[target]
+	if from.kind != to.kind || from.size >= to.size do return false
+	if from.kind == .Int do return !from.is_signed || to.is_signed
+	return from.kind == .Float
+}
+
+// Group matching ranks a literal's default type first. Reject out-of-range literals before ranking.
+operator_operand_matches :: proc(p: ^Program, file: File_Id, node: u32, actual, parameter: Type_Id) -> bool {
+	if actual == parameter do return true
+	if !type_is_untyped(p, actual) do return false
+	underlying := type_unwrap_distinct(p, parameter)
+	if actual == TYPE_UNTYPED_BOOL do return p.types[underlying].kind == .Bool
+	if actual == TYPE_UNTYPED_STRING do return parameter == TYPE_STRING
+	if actual == TYPE_UNTYPED_FLOAT do return type_is_float(p, parameter)
+	if actual != TYPE_UNTYPED_INT do return false
+	if !type_is_integer(p, parameter) do return type_is_float(p, parameter)
+	saved := suppress_begin(p)
+	check_const_fits_int_wide(p, file, node, eval_const_typed(p, file, node, false), parameter)
+	return suppress_end(p, saved)
+}
+
+check_operator :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, token, first, second: u32, left, right: Type_Id, owner := NO_MODULE, operation := lexer.Token_Kind.Invalid, third := u32(0), value := TYPE_INVALID, compound_key: ^Type_Id = nil, atomic_element := TYPE_INVALID) -> (Type_Id, bool) {
+	p := bc.program
+	if left == TYPE_INVALID do return TYPE_INVALID, false
+	f        := p.files[bc.file_index]
+	kind     := f.ast.tokens[token].kind if operation == .Invalid else operation
+	receiver := left
+	if place_operator(kind) {
+		receiver = operator_receiver(p, left)
+		if receiver == TYPE_INVALID do return TYPE_INVALID, false
+	} else if p.types[left].kind != .Struct && p.types[right].kind != .Struct do return TYPE_INVALID, false
+	count := 2 if second != 0 else 1
+	if kind == INDEX_WRITE {
+		if value == TYPE_INVALID && !operator_argument_context(f, third) do return TYPE_INVALID, false
+		count = 3
+	}
+	fixed_store := kind == INDEX_WRITE && third == 0
+	arguments   := [first, second, third]
+	types       := [left, right, value]
+	contextual: [3]bool
+
+	for index in 0..<count {
+		operand := arguments[index]
+		if operand != 0 && types[index] == TYPE_INVALID {
+			if !operator_argument_context(f, operand) do return TYPE_INVALID, false
+			contextual[index] = true
+			continue
+		}
+		if operand == 0 || atomic_element != TYPE_INVALID || fixed_store do continue
+		if f.ast.nodes[operand].kind == .Expr_Float {
+			types[index] = TYPE_UNTYPED_FLOAT
+		} else if (f.node_symbols[operand] == 0 || f.ast.nodes[operand].kind == .Expr_Ident) &&
+		(type_is_integer(p, types[index]) || type_is_float(p, types[index])) && expr_is_untyped_const_int(bc, operand) {
+			types[index] = TYPE_UNTYPED_INT
+		}
+	}
+
+	orders   := 2 if count == 2 && !place_operator(kind) && kind != INDEX_READ else 1
+	winner   := u32(0)
+	best     := false
+	tied     := false
+	widened  := false
+	reversed := false
+
+	for order in 0..<orders {
+		if order == 1 {
+			if winner != 0 && !widened do break
+			arguments  = [second, first, third]
+			types      = [types[1], types[0], value]
+			contextual = [contextual[1], contextual[0], false]
+		}
+
+		for entry := p.operators; entry != nil; entry = entry.next {
+			if entry.kind != kind || (order == 1 && !entry.symmetric) do continue
+			candidate := &p.symbols[entry.symbol]
+			if candidate.removed || candidate.is_polymorphic || candidate.is_expand do continue
+			if !operator_visible(bc, entry.symbol, owner, receiver, right) do continue
+			if candidate.type_id == TYPE_INVALID do resolve_single_proc_decl(p, entry.symbol)
+			if candidate.type_id == TYPE_INVALID do continue
+			signature := &p.types[candidate.type_id]
+			if int(signature.field_count) != count do continue
+			if compound_key != nil && kind == INDEX_ADDRESS {
+				_, key, element := index_signature(p, kind, signature)
+				if atomic_element != TYPE_INVALID && key != right && key != compound_key^ do continue
+				if element == TYPE_INVALID || p.types[type_unwrap_distinct(p, element)].kind != .Atomic do continue
+				if atomic_element != TYPE_INVALID && element != atomic_element do continue
+			}
+			// The candidate sees its converted argument types. Keep the written types
+			// for other candidates and for lowering the selected call.
+			matched_types := types
+			widens        := false
+			compatible    := true
+
+			for index in 0..<count {
+				if contextual[index] do continue
+				parameter := p.fields[signature.first_field + u32(index)].type_id
+				if !fixed_store && operator_widens(p, types[index], parameter) {
+					matched_types[index] = parameter
+					widens = true
+				} else if !operator_operand_matches(p, bc.file_index, arguments[index], types[index], parameter) {
+					compatible = false
+					break
+				}
+			}
+
+			if !compatible do continue
+			borrow         := false
+			matched, exact := match_proc_candidate(p, bc.file_index, arguments[:count], matched_types[:count], contextual[:count], entry.symbol, &borrow)
+			exact = exact && !widens
+			if !matched || borrow || (best && !exact) do continue
+			tied     = winner != 0 && exact == best
+			best     = exact
+			widened  = widens
+			reversed = order == 1
+			winner   = entry.symbol
+		}
+
+		if order == 1 && !reversed {
+			arguments  = [first, second, third]
+			types      = [types[1], types[0], value]
+			contextual = [contextual[1], contextual[0], false]
+		}
+	}
+
+	if tied {
+		program_error(p, bc.file_index, token, "the operator is ambiguous for these operand types", "E6400")
+		return TYPE_INVALID, true
+	}
+	if winner == 0 do return TYPE_INVALID, false
+	procedure := p.symbols[winner].type_id
+	signature := &p.types[procedure]
+
+	for index in 0..<count {
+		if contextual[index] || type_is_untyped(p, types[index]) {
+			parameter := p.fields[signature.first_field + u32(index)].type_id
+			_ = check_expr(bc, arguments[index], parameter)
+		}
+	}
+
+	// An atomic getter determines the key and element types without making a call.
+	if compound_key != nil && kind == INDEX_READ {
+		compound_key^ = p.fields[signature.first_field + 1].type_id
+		element      := signature.kind_data.procedure_returns.type_id
+		if element != TYPE_INVALID && p.types[type_unwrap_distinct(p, element)].kind == .Atomic do return element, true
+	}
+	if reversed && !record_call_flag(bc, node, .Reverse_Operands) do return TYPE_INVALID, true
+	f.node_symbols[node] = winner
+	call := &f.ast.nodes[node]
+	if call.kind == .Expr_Call {
+		f.node_symbols[call.a] = winner
+		f.node_types[call.a]   = procedure
+	}
+	check_call_effects(bc, node, call, winner, procedure)
+	result := signature.kind_data.procedure_returns.type_id
+	if result != TYPE_INVALID && !p.types[result].layout_done do ensure_type_layout(p, result)
+	if call.kind == .Expr_Call do return result, true
+	return check_expr_finish(bc, node, expected, result), true
+}
+
+// Only the target spine requests a place. Indices inside the key, the right
+// operand or another function are ordinary reads.
+Operator_Place :: struct {
+	file: File_Id,
+	root, statement: u32,
+}
+
+check_iterable_place :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, by_reference: bool) -> Type_Id {
+	if !by_reference || bc.program.operators == nil do return check_expr(bc, node, expected)
+	previous         := bc.operator_place
+	bc.operator_place = {file = bc.file_index, root = node}
+	result := check_expr(bc, node, expected)
+	bc.operator_place = previous
+	return result
+}
+
+operator_place_use :: proc(bc: ^Body_Checker, node: u32) -> lexer.Token_Kind {
+	place := bc.operator_place
+	if place.file != bc.file_index do return INDEX_READ
+	file := bc.program.files[bc.file_index]
+
+	for current := place.root; current != 0; current = file.ast.nodes[current].a {
+		if current == node {
+			if current == place.root && place.statement != 0 do return INDEX_WRITE
+			return INDEX_ADDRESS
+		}
+		kind := file.ast.nodes[current].kind
+		if kind != .Expr_Selector && kind != .Expr_Index && kind != .Expr_Type_Assert && kind != .Expr_Maybe_Unwrap do break
+	}
+
+	return INDEX_READ
+}
+
+operator_writable :: proc(bc: ^Body_Checker, node: u32) -> bool {
+	p := bc.program
+	f := p.files[bc.file_index]
+	if !expr_is_lvalue(p, bc.file_index, node, variable_only = true) do return false
+
+	for current := node; current != 0; current = f.ast.nodes[current].a {
+		item := f.ast.nodes[current]
+		if item.kind == .Expr_Ident {
+			symbol := f.node_symbols[current]
+			if symbol >= LOCAL_SYMBOL_BASE {
+				local := &p.locals[symbol - LOCAL_SYMBOL_BASE]
+				return !local.is_param && !local.is_soa_ref
+			}
+			break
+		}
+		if item.kind != .Expr_Selector && item.kind != .Expr_Index do break
+		base := &p.types[f.node_types[item.a]]
+		if base.kind == .Pointer || base.kind == .Slice || base.kind == .Rel_Pointer do break
+	}
+
+	return true
+}
+
+check_record_index :: proc(bc: ^Body_Checker, node: u32, receiver, expected: Type_Id) -> Type_Id {
+	p     := bc.program
+	f     := p.files[bc.file_index]
+	index := f.ast.nodes[node]
+	use   := operator_place_use(bc, node)
+	key   := check_operator_argument(bc, index.b)
+	if key == TYPE_INVALID && !operator_argument_context(f, index.b) do return TYPE_INVALID
+	if use != INDEX_READ && !operator_writable(bc, index.a) {
+		program_error(p, bc.file_index, index.token, "an indexed write or address needs a writable structure", "E6406")
+		return TYPE_INVALID
+	}
+	if use == INDEX_ADDRESS {
+		pointer       := type_pointer(p, receiver, false)
+		result, found := check_operator(bc, node, TYPE_INVALID, index.token, index.a, index.b, pointer, key, operation = INDEX_ADDRESS)
+		if !found do program_error(p, bc.file_index, index.token, "taking this element address requires operator *[]", "E6407")
+		if result == TYPE_INVALID || p.types[result].kind != .Pointer do return TYPE_INVALID
+		return check_expr_finish(bc, node, expected, p.types[result].element_type)
+	}
+	statement := bc.operator_place.statement
+	compound  := use == INDEX_WRITE && f.ast.tokens[f.ast.nodes[statement].token].kind != .Assign
+	element   := TYPE_INVALID
+	if use == INDEX_READ || compound {
+		found         := false
+		element, found = check_operator(bc, node, expected, index.token, index.a, index.b, receiver, key, operation = INDEX_READ, compound_key = &key if compound else nil)
+		if compound && (!found || (element != TYPE_INVALID && p.types[type_unwrap_distinct(p, element)].kind == .Atomic)) {
+			pointer        := type_pointer(p, receiver, false)
+			written        := f.node_types[index.b] if found else key
+			address, bound := check_operator(bc, node, TYPE_INVALID, index.token, index.a, index.b, pointer, written, operation = INDEX_ADDRESS, compound_key = &key, atomic_element = element)
+			if bound {
+				if address == TYPE_INVALID do return TYPE_INVALID
+				return check_expr_finish(bc, node, expected, p.types[address].element_type)
+			}
+			if found {
+				program_error(p, bc.file_index, index.token, "an atomic update requires operator *[] to return the actual atomic address", "E6412")
+				return TYPE_INVALID
+			}
+		}
+		if !found do program_error(p, bc.file_index, index.token, "no visible operator [] reads this structure with this index", "E6408")
+		if use == INDEX_READ || element == TYPE_INVALID do return element
+	}
+	target := f.ast.nodes[statement]
+	value  := u32(0)
+	if !compound {
+		value   = target.b
+		element = check_operator_argument(bc, value)
+		if element == TYPE_INVALID && !operator_argument_context(f, value) do return TYPE_INVALID
+	}
+	pointer       := type_pointer(p, receiver, false)
+	result, found := check_operator(bc, statement, TYPE_INVALID, target.token, index.a, index.b, pointer, key, operation = INDEX_WRITE, third = value, value = element)
+	if !found do program_error(p, bc.file_index, index.token, "no visible operator []= stores this element with this index", "E6409")
+	if result == TYPE_INVALID do return TYPE_INVALID
+	setter := &p.types[p.symbols[f.node_symbols[statement]].type_id]
+	element = p.fields[setter.first_field + 2].type_id
+	return check_expr_finish(bc, node, expected, element)
+}
+
+// A compound store has two bindings already: the index reads, the statement
+// writes. A structure element also retains the concrete update signature.
+indexed_update_symbol :: proc(p: ^Program, file: ^Source_File, statement: u32) -> u32 {
+	signature := file.node_types[statement]
+	if signature == TYPE_INVALID || p.types[signature].kind != .Proc do return 0
+	return p.types[signature].kind_data.procedure_returns.metadata & ~PROCEDURE_SIGNATURE_DEFAULT_EXPRESSIONS
+}
+
+check_record_update :: proc(bc: ^Body_Checker, node: u32, receiver: Type_Id, indexed: bool) {
+	p         := bc.program
+	f         := p.files[bc.file_index]
+	statement := f.ast.nodes[node]
+	if !indexed && !operator_writable(bc, statement.a) {
+		program_error(p, bc.file_index, statement.token, "an in-place operator requires a writable structure", "E6410")
+		return
+	}
+	argument := check_operator_argument(bc, statement.b)
+	if argument == TYPE_INVALID && !operator_argument_context(f, statement.b) do return
+	setter        := f.node_symbols[node]
+	pointer       := type_pointer(p, receiver, false)
+	result, found := check_operator(bc, node, TYPE_INVALID, statement.token, statement.a, statement.b, pointer, argument)
+	// Ambiguity is a match with an error. Only absence permits a value operator.
+	if !found {
+		operation, valid := assign_binary_operator(f.ast.tokens[statement.token].kind)
+		if valid {
+			result, found = check_operator(bc, node, TYPE_INVALID, statement.token, statement.a, statement.b, receiver, argument, operation = operation)
+		}
+		if !found {
+			program_error(p, bc.file_index, statement.token, "no visible mutation or binary operator takes these operands", "E6411")
+			return
+		}
+		if result != TYPE_INVALID && result != receiver {
+			program_error_type(p, bc.file_index, statement.token, "binary operator result", result, receiver)
+			return
+		}
+	}
+	if indexed && result != TYPE_INVALID {
+		f.node_types[node]   = p.symbols[f.node_symbols[node]].type_id
+		f.node_symbols[node] = setter
+	}
+}

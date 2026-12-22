@@ -533,7 +533,10 @@ Compile-time code runs twice. Keep external resources and workspaces stable duri
 
 ## Freeze and rebuild the compiler
 
-Run `source freeze` with a trusted executable project. The command parses the selected sources once.
+Run `source freeze` with a trusted executable project. The root module must declare `main`.
+If a test module has no `main`, run `formula test` on it. Use a standalone program to compare the two builds.
+
+The command parses the selected sources once.
 It captures the unchecked syntax, checks the program and adds the actual resources read by `#load`.
 The resulting file contains source bytes, tokens, syntax nodes, imports, collections and build settings.
 Each build checks the syntax again and generates new machine code.

@@ -279,8 +279,8 @@ check_host_builtin_call :: proc(p: ^Program, bc: ^Body_Checker, node: u32, bi: u
 	}
 	sig := host_builtin_signature(bi)
 	if len(sig) == 0 do return TYPE_INVALID
-	expected_argc := len(sig) - 1
-	minimum_argc  := 0 if bi == BUILTIN_HOST_WORKSPACE_CREATE else expected_argc
+	expected\ _argc := len(sig) - 1
+	minimum\  _argc := 0 if bi == BUILTIN_HOST_WORKSPACE_CREATE else expected_argc
 	arg := n.b
 	idx := 0
 
@@ -357,35 +357,40 @@ program_path_matches_declared_inputs :: proc(p: ^Program, norm_path: string) -> 
 
 // A collection name alone does not grant access: a project can replace std or import a path that leaves it.
 @(private = "file")
-builtin_load_folder :: proc(arena: ^memory.Arena, p: ^Program, source: ^Source_File, relative, full: string) -> string {
+builtin_load_folder :: proc(allocator: Allocator, p: ^Program, source: ^Source_File, relative, full: string) -> string {
 	if p.modules[source.module_index].collection != "std" || path_is_absolute(relative) do return ""
 
 	for collection in p.collections[:p.collection_count] {
 		if collection.name != "std" || collection.origin != .Builtin do continue
-		folder := path_normalize(arena, collection.path)
+		folder := path_normalize_in(allocator, collection.path)
+		if folder == "" {
+			storage_error(p, p.place_file, p.place_token, "the compiler cannot store the standard library path", "E5004")
+			return ""
+		}
 		if path_matches_input_folder(source.path, folder) && path_matches_input_folder(full, folder) do return folder
 	}
 
 	return ""
 }
 
-// Reads a `#load` file relative to `file_index`, enforcing declared workspace inputs when present,
-// and records its normalized path and BLAKE3 digest on `p.loaded_files`.
-program_read_load_file :: proc(arena: ^memory.Arena, p: ^Program, file_index: File_Id, rel: string) -> (bytes: []u8, ok: bool) {
-	if p == nil || p.no_project_execution || u32(file_index) >= p.file_count do return nil, false
-	f    := p.files[file_index]
-	base := path_folder(f.path)
-	full := path_normalize(arena, rel)
-	if !path_is_absolute(rel) {
-		full = path_normalize(arena, path_join(arena, base, rel))
-	}
+// The caller owns scratch paths. Only the complete resource and its identity outlive this call.
+program_read_load_file :: proc(allocator: Allocator, p: ^Program, file_index: File_Id, rel: string) -> (bytes: []u8, ok: bool) {
+	if p == nil || p.table_full || p.no_project_execution || u32(file_index) >= p.file_count do return nil, false
 	if p.parallel_mode {
 		p.parallel_abort = true
 		return nil, false
 	}
+	if rel == "" || strings.index_byte(rel, 0) >= 0 do return nil, false
+	f      := p.files[file_index]
+	joined := path_join_in(allocator, path_folder(f.path), rel)
+	full   := path_normalize_in(allocator, joined)
+	if joined == "" || full == "" {
+		storage_error(p, p.place_file, p.place_token, "the compiler cannot store the #load path", "E5004")
+		return nil, false
+	}
 	builtin_folder := ""
 	if p.frozen_resources == nil && !program_path_matches_declared_inputs(p, full) {
-		builtin_folder = builtin_load_folder(arena, p, f, rel, full)
+		builtin_folder = builtin_load_folder(allocator, p, f, rel, full)
 		if builtin_folder == "" do return nil, false
 	}
 
@@ -413,7 +418,6 @@ program_read_load_file :: proc(arena: ^memory.Arena, p: ^Program, file_index: Fi
 		data, read_ok = memory.arena_clone_bytes(p.arena, borrowed)
 	} else if builtin_folder != "" {
 		// Check the resolved paths so a link in the library cannot grant access outside it.
-		allocator := memory.arena_allocator(arena)
 		folder, folder_error := os.canonical_path(builtin_folder, allocator)
 		if folder_error != .None do return nil, false
 		source, source_error := os.canonical_path(f.path, allocator)
@@ -437,11 +441,16 @@ program_read_load_file :: proc(arena: ^memory.Arena, p: ^Program, file_index: Fi
 		if !allocated do return nil, false
 		data = storage[:0]
 	}
-	if int(p.loaded_file_count) == len(p.loaded_files) && !program_grow_loaded_files(p) do return nil, false
+	path, copied := memory.arena_clone_string(p.arena, full)
+	digest       := blake3_hex_in(p.arena, data)
+	if !copied || digest == "" || (int(p.loaded_file_count) == len(p.loaded_files) && !program_grow_loaded_files(p)) {
+		storage_error(p, p.place_file, p.place_token, "the compiler cannot store the #load entry", "E5004")
+		return nil, false
+	}
 	p.loaded_files[p.loaded_file_count] = Loaded_File {
-		path = path_normalize(p.arena, full),
+		.path,
 		.resolved_path,
-		blake3_hex = blake3_hex_in(p.arena, data),
+		blake3_hex = digest,
 		bytes      = data,
 	}
 	slot := loaded_file_address_slot(p.loaded_files, p.loaded_file_addresses, rawptr(raw_data(data)))
@@ -557,7 +566,7 @@ workspace_reset_sub :: proc(ws: ^Workspace_State, parent: ^Program, resolved_roo
 	ws.has_output      = false
 	ws.failed      = false
 	ws.phase_state = .Idle
-	ws.diagnostics_forwarded = !workspace_can_forward_diagnostics(parent)
+	ws.diagnostics_forwarded = !comptime_can_publish(parent)
 	ws.decl_syms       = nil
 	ws.decl_count      = 0
 	ws.wave_syms       = nil
@@ -1094,13 +1103,17 @@ workspace_build_wave :: proc(ws: ^Workspace_State) {
 workspace_begin_impl :: proc(ws: ^Workspace_State, parent: ^Program, resolved_root: string) -> bool {
 	if !workspace_reset_sub(ws, parent, resolved_root, "", open_workspace = true) do return false
 	sub := ws.sub
+	if !prepare_module_parameters(sub) {
+		ws.failed = true
+		return false
+	}
 	modules_mark_warnings(sub)
 	if !prepare_analysis(sub) {
 		ws.failed = true
 		return false
 	}
 	register_declarations(sub)
-	if sub.table_full {
+	if !bind_module_parameters(sub) || sub.table_full {
 		ws.failed = true
 		return false
 	}
@@ -1332,7 +1345,7 @@ workspace_has_attribute :: proc(sub: ^Program, sid: u32, attr_name: string) -> b
 			if ti >= 0 && sf.ast.tokens[ti].kind == .At {
 				for k := ti + 2; k < p_close; k += 1 {
 					if sf.ast.tokens[k].kind == .Identifier {
-						if lexer.token_text(sf.ast.source, sf.ast.tokens[k]) == attr_name do return true
+						if lexer.token_value(sf.ast.source, sf.ast.tokens[k], sf.ast.names) == attr_name do return true
 					}
 				}
 
@@ -1342,7 +1355,7 @@ workspace_has_attribute :: proc(sub: ^Program, sid: u32, attr_name: string) -> b
 			break
 		}
 		if tk == .Identifier && ti >= 1 && sf.ast.tokens[ti - 1].kind == .At {
-			if lexer.token_text(sf.ast.source, sf.ast.tokens[ti]) == attr_name do return true
+			if lexer.token_value(sf.ast.source, sf.ast.tokens[ti], sf.ast.names) == attr_name do return true
 			ti -= 2
 			continue
 		}

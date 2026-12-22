@@ -217,6 +217,16 @@ A payload that presents one source spelling and a different tree must fail. Deri
 Compare direct ingestion against reparsing its projection before trusting the reader on a new syntax kind.
 Keep large identity maps, history and indexes out of the hot compiler records. Ordinary text builds must require no database or editor process.
 
+The normal text parse records call and argument ranges for `#caller_code`.
+A call in a length or specialization argument can use the same inspection.
+FMDB keeps these ranges with the syntax. For compact documents, derive
+them from emitted token positions. Include the callee and the closing
+parenthesis in a call range. Include explicit grouping in an argument
+range. Exclude the name of a named argument and the comma that follows it.
+If the argument is itself a call, its argument range takes precedence.
+Do not add ranges to unrelated nodes in place of the parser's optional
+inspection spans.
+
 ### Reuse must account for observations
 
 Separate a source digest, a checked dependency summary and a build cache key.
@@ -802,6 +812,8 @@ Do not cast input bytes to compiler structs. Compare the full `source show` resu
 
 The editable grammar cannot yet express the compiler. Freeze the full unchecked loader graph as a separate FMS profile.
 Capture after loading, before checking. Check the original once to collect its actual file loads.
+Both `source freeze` and `source verify` need the root module's `main` procedure.
+Check for it before encoding paths. Only `formula test` supplies an entry point for a test module.
 Store the selected files, source spellings, token and syntax tables, module and import bindings, configuration and loaded resource bytes.
 Use explicit little-endian fields and a schema tag. Never save pointers, native struct padding, semantic symbols, IR or machine code.
 Invalidate this experimental profile when the compiler changes its syntax schema. Keep the editable profile independent.

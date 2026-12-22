@@ -1,0 +1,431 @@
+#module checker
+
+#import "std:collections"
+#import "std:lang/parser"
+#import "std:memory"
+
+Record_Scope :: struct {
+	owner: u32,
+	next:  ^Record_Scope,
+}
+
+Pending_Poke :: struct {
+	file: File_Id,
+	node: u32,
+	next: ^Pending_Poke,
+}
+
+// Extensions belong to the importing module. Never change the imported symbol table.
+Namespace_Extension :: struct {
+	requester: Module_Id,
+	origin:    File_Id,
+	module:    Module_Id,
+	record:    Type_Id,
+	name:      string,
+	symbol:    u32,
+	next:      ^Namespace_Extension,
+}
+
+record_member_head :: proc(file: ^Source_File, declaration: u32) -> u32 {
+	return parser.attribute_record_members(file.ast.nodes, file.ast.nodes[declaration].attribute_metadata)
+}
+
+register_record_scope :: proc(p: ^Program, owner: u32, concrete: bool) -> bool {
+	entry     := &p.symbols[owner]
+	file      := p.files[entry.file_index]
+	scope, ok := memory.arena_allocate(p.arena, Record_Scope)
+	if !ok {
+		storage_error(p, entry.file_index, file.ast.nodes[entry.decl_node].token, "the checker cannot store the record scope", "E5004")
+		return false
+	}
+	scope^ = {.owner, next = file.record_scopes}
+	file.record_scopes    = scope
+	p.record_scope_count += 1
+	head := record_member_head(file, entry.decl_node)
+
+	for member := head; member != parser.NO_NODE; member = file.ast.nodes[member].next {
+		token := file.ast.nodes[member].token
+		name  := node_tok_text(p, entry.file_index, token)
+
+		for previous := head; previous != member; previous = file.ast.nodes[previous].next {
+			if node_tok_text(p, entry.file_index, file.ast.nodes[previous].token) == name {
+				program_error_named(p, entry.file_index, token, "duplicate record member ", name, "", "E6267")
+				return false
+			}
+		}
+	}
+
+	if !concrete {
+		for member := record_member_head(file, entry.decl_node); member != parser.NO_NODE; member = file.ast.nodes[member].next {
+			token := file.ast.nodes[member].token
+			if record_name_taken(p, owner, node_tok_text(p, entry.file_index, token)) {
+				program_error(p, entry.file_index, token, "record member conflicts with a field or parameter", "E6262")
+				return false
+			}
+		}
+	}
+	if concrete do register_decl_list(p, entry.module_index, entry.file_index, record_member_head(file, entry.decl_node), owner = owner)
+	return !p.table_full
+}
+
+// A member can outlive the layout walk that binds its enclosing arguments.
+// Keep the bindings in the cloned scope, separate from the public member list.
+instantiate_record_members :: proc(p: ^Program, template: u32, type: Type_Id, caller: File_Id, token: u32) -> bool {
+	entry       := &p.symbols[template]
+	declaration := p.types[type].declaration
+	if declaration == nil do return false
+	file, node := clone_subtree_for_expand(p, entry.file_index, entry.decl_node, caller, token) or_return
+	source     := p.files[file]
+	owner      := symbol_add(p) or_return
+	p.symbols[owner] = {
+		kind = .Type, name = declaration.name, module_index = entry.module_index,
+		file_index = file, decl_node = node, type_id = type,
+		span_start = entry.span_start, span_end = entry.span_end,
+	}
+	source.node_symbols[node] = owner
+	declaration.decl_file     = file
+	declaration.decl_node     = node
+	index := declaration.poly_first_arg
+
+	for parameter := source.ast.nodes[node].b; parameter != parser.NO_NODE; parameter = source.ast.nodes[parameter].next {
+		symbol  := symbol_add(p) or_return
+		binding := &p.symbols[symbol]
+		binding^ = {
+			kind = .Type, name = node_tok_text(p, file, source.ast.nodes[parameter].token),
+			module_index = entry.module_index, file_index = file, decl_node = parameter,
+			type_id = p.poly_type_args[index], checked = true,
+		}
+		if p.poly_arg_is_val[index] {
+			if !publish_record_argument(p, binding, { type_id = binding.type_id, is_value = true, const_val = p.poly_arg_vals[index] }) do return false
+		}
+		source.node_symbols[parameter] = symbol
+		index += 1
+	}
+
+	first := p.symbol_count
+	if !register_record_scope(p, owner, true) do return false
+	p.poly_depth += 1
+	defer p.poly_depth -= 1
+	resolve_symbol_range(p, first, u32(type))
+	return !p.table_full
+}
+
+record_name_taken :: proc(p: ^Program, owner: u32, name: string) -> bool {
+	entry  := &p.symbols[owner]
+	file   := p.files[entry.file_index]
+	record := file.ast.nodes[entry.decl_node]
+
+	for head in [record.a, record.b] {
+		for node := head; node != parser.NO_NODE; node = file.ast.nodes[node].next {
+			field := file.ast.nodes[node]
+			if field.kind == .Field && node_tok_text(p, entry.file_index, field.token) == name do return true
+		}
+	}
+
+	return false
+}
+
+record_owner :: proc(p: ^Program, input: Type_Id) -> u32 {
+	type := input
+	if type == TYPE_INVALID do return 0
+	if p.types[type].kind == .Pointer || p.types[type].kind == .Rel_Pointer do type = p.types[type].element_type
+	if p.types[type].kind != .Struct do return 0
+	declaration := p.types[type].declaration
+	if declaration == nil || declaration.decl_node == parser.NO_NODE do return 0
+	if declaration.poly_origin_sym != 0 && p.symbols[declaration.poly_origin_sym].file_index == declaration.decl_file do return declaration.poly_origin_sym
+	file := p.files[declaration.decl_file]
+	if file.ast.nodes[declaration.decl_node].kind != .Decl_Struct do return 0
+	return file.node_symbols[declaration.decl_node]
+}
+
+namespace_extension :: proc(p: ^Program, file: File_Id, module: Module_Id, record: Type_Id, name: string, shared: bool) -> u32 {
+	common := u32(0)
+
+	for extension := p.namespace_extensions; extension != nil; extension = extension.next {
+		if extension.requester != p.files[file].module_index || extension.module != module || extension.name != name do continue
+		if extension.record != record do continue
+		if extension.origin == NO_FILE do common = extension.symbol
+		else if !shared && extension.origin == p.files[file].origin_file do return extension.symbol
+	}
+
+	return common
+}
+
+namespace_declaration :: proc(p: ^Program, file: File_Id, module: Module_Id, record: Type_Id, name: string, shared := false) -> u32 {
+	if extension := namespace_extension(p, file, module, record, name, shared); extension != 0 do return extension
+	if record == TYPE_INVALID {
+		declaration := lookup_module_declaration(p, module, name)
+		if p.namespace_extensions == nil || declaration == 0 || p.symbols[declaration].alias_target == 0 do return declaration
+		target := resolve_symbol_alias(p, declaration)
+		if p.symbols[target].module_index != module || !namespace_visible(p, file, declaration) || !namespace_visible(p, file, target) do return declaration
+		if extension := namespace_extension(p, file, module, record, p.symbols[target].name, shared); extension != 0 do return extension
+		return declaration
+	}
+	owner := record_owner(p, record)
+	if owner == 0 do return 0
+	entry  := &p.symbols[owner]
+	source := p.files[entry.file_index]
+
+	for member := record_member_head(source, entry.decl_node); member != parser.NO_NODE; member = source.ast.nodes[member].next {
+		if node_tok_text(p, entry.file_index, source.ast.nodes[member].token) == name do return source.node_symbols[member]
+	}
+
+	return 0
+}
+
+namespace_visible :: proc(p: ^Program, file: File_Id, symbol: u32) -> bool {
+	entry := &p.symbols[symbol]
+	if entry.is_private_file do return p.files[file].origin_file == p.files[entry.file_index].origin_file
+	return !entry.is_private || entry.module_index == p.files[file].module_index
+}
+
+record_namespace_member :: proc(p: ^Program, file: File_Id, input: Type_Id, name: string, token: u32) -> u32 {
+	record := input
+	if record == TYPE_INVALID do return 0
+	if p.types[record].kind == .Pointer || p.types[record].kind == .Rel_Pointer do record = p.types[record].element_type
+	if p.types[record].kind != .Struct || p.types[record].declaration == nil do return 0
+	member := namespace_declaration(p, file, p.types[record].declaration.module_index, record, name)
+	if member == 0 do return 0
+	if !namespace_visible(p, file, member) {
+		program_error_named(p, file, token, "", name, " is private to its source module", "E6260")
+		return 0
+	}
+	return resolve_symbol_alias(p, member)
+}
+
+enclosing_record_type :: proc(p: ^Program, file: File_Id, token: u32) -> Type_Id {
+	source   := p.files[file]
+	position := source.ast.tokens[token].start
+
+	for scope := source.record_scopes; scope != nil; scope = scope.next {
+		entry := &p.symbols[scope.owner]
+		if entry.is_polymorphic do continue
+		if position >= entry.span_start && position < entry.span_end do return entry.type_id
+	}
+
+	return p.current_record
+}
+
+lexical_declaration :: proc(p: ^Program, file: File_Id, token: u32, name: string) -> u32 {
+	source := p.files[file]
+
+	for scope := source.record_scopes; scope != nil; scope = scope.next {
+		entry    := &p.symbols[scope.owner]
+		position := source.ast.tokens[token].start
+		if position < entry.span_start || position >= entry.span_end do continue
+		if entry.is_polymorphic do continue
+		if declaration := p.types[entry.type_id].declaration; declaration != nil && declaration.poly_origin_sym != 0 {
+			instance := p.files[entry.file_index]
+
+			for parameter := instance.ast.nodes[entry.decl_node].b; parameter != parser.NO_NODE; parameter = instance.ast.nodes[parameter].next {
+				if node_tok_text(p, entry.file_index, instance.ast.nodes[parameter].token) == name do return instance.node_symbols[parameter]
+			}
+		}
+		member := namespace_declaration(p, file, entry.module_index, entry.type_id, name)
+		if member != 0 do return member
+	}
+
+	return lookup_file_declaration(p, source.module_index, file, name)
+}
+
+lexical_symbol :: proc(p: ^Program, file: File_Id, token: u32, name: string) -> u32 {
+	return resolve_symbol_alias(p, lexical_declaration(p, file, token, name))
+}
+
+namespace_reference :: proc(p: ^Program, file: File_Id, node: u32, body: ^Body_Checker = nil, resolve_types := true) -> u32 {
+	source         := p.files[file]
+	buffer: [16]u32 = ---
+	pending        := walk_stack_make(buffer)
+	defer collections.stack_release(&pending)
+	current := node
+	symbol  := u32(0)
+
+	for {
+		if current == parser.NO_NODE do return 0
+		value := source.ast.nodes[current]
+		if value.kind == .Expr_Ident {
+			symbol = lexical_symbol(p, file, value.token, node_tok_text(p, file, value.token))
+			break
+		}
+		if value.kind != .Expr_Selector || value.a == parser.NO_NODE do return 0
+		if int(current) < len(source.node_symbols) && source.node_types[value.a] == TYPE_INVALID {
+			bound := source.node_symbols[current]
+			if bound > 0 && bound < p.symbol_count {
+				symbol = bound
+				break
+			}
+		}
+		base := source.ast.nodes[value.a]
+		if base.kind == .Expr_Ident {
+			name := node_tok_text(p, file, base.token)
+			if body != nil && body_find_local_binding(body, name) >= 0 do return 0
+			if module, found := lookup_import(p, file, name); found {
+				member := namespace_declaration(p, file, module, 0, node_tok_text(p, file, value.token))
+				if member == 0 || !namespace_visible(p, file, member) do return 0
+				symbol = resolve_symbol_alias(p, member)
+				break
+			}
+		}
+		if resolve_types && (base.kind == .Type_Named || (base.kind == .Expr_Call && call_names_parametric_type(p, file, source.module_index, value.a))) {
+			type  := resolve_type_node(p, file, value.a)
+			symbol = record_namespace_member(p, file, type, node_tok_text(p, file, value.token), value.token)
+			break
+		}
+		walk_push(&pending, value.token)
+		current = value.a
+	}
+
+	for pending.count > 0 {
+		if symbol == 0 || p.symbols[symbol].kind != .Type do return 0
+		pending.count -= 1
+		token         := pending.items[pending.count]
+		type  := resolve_type_symbol(p, symbol) if resolve_types else p.symbols[symbol].type_id
+		symbol = record_namespace_member(p, file, type, node_tok_text(p, file, token), token)
+	}
+
+	return symbol
+}
+
+queue_poke :: proc(p: ^Program, file: File_Id, node: u32) {
+	item, ok := memory.arena_allocate(p.arena, Pending_Poke)
+	if !ok {
+		storage_error(p, file, p.files[file].ast.nodes[node].token, "the checker cannot store #poke_name", "E5004")
+		return
+	}
+	item^ = {.file, .node}
+	if p.last_poke == nil do p.pending_pokes = item
+	else do p.last_poke.next = item
+	p.last_poke = item
+}
+
+namespace_group :: proc(p: ^Program, file: File_Id, node, first, second: u32, name: string, file_private: bool) -> u32 {
+	source := p.files[file]
+	token  := source.ast.nodes[node].token
+
+	for candidate in [first, second] {
+		entry := &p.symbols[candidate]
+		if entry.kind == .Proc_Group do resolve_proc_group_members(p, candidate)
+		else if entry.kind != .Proc do return 0
+	}
+
+	start := p.group_member_count
+
+	for candidate in [first, second] {
+		entry := &p.symbols[candidate]
+		count := u32(1) if entry.kind == .Proc else entry.kind_data.group.member_count
+		if !reserve_entries(p, &p.group_members, p.group_member_count, int(count)) {
+			storage_error(p, file, token, "the checker cannot store the procedure group members", "E6056")
+			return 0
+		}
+
+		for index in 0..<count {
+			member := candidate if entry.kind == .Proc else p.group_members[entry.kind_data.group.first_member + index]
+
+			for previous in start..<p.group_member_count {
+				if p.group_members[previous] == member {
+					p.group_member_count = start
+					return 0
+				}
+			}
+
+			p.group_members[p.group_member_count] = member
+			p.group_member_count += 1
+		}
+	}
+
+	symbol, ok := symbol_add(p)
+	if !ok do return 0
+	p.symbols[symbol] = {.name, kind = .Proc_Group, checked = true, module_index = source.module_index, file_index = file, decl_node = node, is_private_file = file_private}
+	p.symbols[symbol].kind_data.group.first_member = start
+	p.symbols[symbol].kind_data.group.member_count = p.group_member_count - start
+	return symbol
+}
+
+apply_pokes :: proc(p: ^Program) {
+	first := p.pending_pokes
+	p.pending_pokes = nil
+	p.last_poke     = nil
+
+	for item := first; item != nil; item = item.next {
+		file      := item.file
+		source    := p.files[file]
+		directive := source.ast.nodes[item.node]
+		target    := source.ast.nodes[directive.a]
+		reference := source.ast.nodes[directive.b]
+		name      := node_tok_text(p, file, reference.token)
+		module: Module_Id
+		imported := false
+		owner    := u32(0)
+		record   := TYPE_INVALID
+		errors   := p.error_count
+		if target.kind == .Expr_Ident do module, imported = lookup_import(p, file, node_tok_text(p, file, target.token))
+		if explicit_operator(&reference) {
+			if !imported do program_error(p, file, target.token, "an operator injection requires an imported target module", "E6420")
+			else do inject_operator(p, file, module, &reference)
+			continue
+		}
+		if !imported {
+			symbol := namespace_reference(p, file, directive.a)
+			if p.error_count != errors do continue
+			if symbol != 0 && p.symbols[symbol].kind == .Type do record = resolve_type_symbol(p, symbol)
+			if record != TYPE_INVALID && (p.types[record].kind == .Pointer || p.types[record].kind == .Rel_Pointer) do record = p.types[record].element_type
+			owner = record_owner(p, record)
+			if owner == 0 {
+				program_error(p, file, target.token, "#poke_name requires a module or structure", "E6261")
+				continue
+			}
+			module = p.symbols[owner].module_index
+			syntax_record_use(p, file, directive.a, symbol)
+		}
+		// A file-private alias can name a public procedure.
+		declaration := lexical_declaration(p, file, reference.token, name) if reference.kind == .Expr_Ident else namespace_reference(p, file, directive.b)
+		addition    := resolve_symbol_alias(p, declaration)
+		if p.error_count != errors do continue
+		if addition == 0 {
+			program_error_named(p, file, reference.token, "", name, " is not declared", "E6008")
+			continue
+		}
+		syntax_record_use(p, file, directive.b, addition)
+		if owner != 0 && record_name_taken(p, owner, name) {
+			program_error(p, file, reference.token, "record member conflicts with a field or parameter", "E6262")
+			continue
+		}
+		origin := NO_FILE
+		if p.symbols[declaration].is_private_file || p.symbols[addition].is_private_file do origin = source.origin_file
+		symbol   := declaration if p.symbols[declaration].is_private_file else addition
+		previous := namespace_declaration(p, file, module, record, name, shared = origin == NO_FILE)
+		if previous != 0 {
+			if namespace_visible(p, file, previous) do symbol = namespace_group(p, file, item.node, resolve_symbol_alias(p, previous), addition, name, origin != NO_FILE)
+			else do symbol = 0
+			if symbol == 0 {
+				program_error(p, file, reference.token, "name already exists in this namespace", "E6263")
+				continue
+			}
+		}
+		// A later public overload also belongs to each existing file-private group.
+		extension: ^Namespace_Extension
+
+		for current := p.namespace_extensions; current != nil; current = current.next {
+			if current.requester != source.module_index || current.module != module || current.record != record || current.name != name do continue
+			if current.origin == origin do extension = current
+			else if origin == NO_FILE {
+				private_entry := &p.symbols[current.symbol]
+				merged        := namespace_group(p, private_entry.file_index, private_entry.decl_node, resolve_symbol_alias(p, current.symbol), addition, name, true)
+				if merged == 0 do program_error(p, file, reference.token, "name already exists in this namespace", "E6263")
+				else do current.symbol = merged
+			}
+		}
+
+		if extension == nil {
+			ok := false
+			extension, ok = memory.arena_allocate(p.arena, Namespace_Extension)
+			if !ok {
+				storage_error(p, file, reference.token, "the checker cannot store #poke_name", "E5004")
+				return
+			}
+			extension^ = {requester = source.module_index, .origin, .module, .record, .name, next = p.namespace_extensions}
+			p.namespace_extensions = extension
+		}
+		extension.symbol = symbol
+	}
+}

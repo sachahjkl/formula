@@ -1,5 +1,32 @@
 # The architecture of the compiler
 
+## Defaults of fields and named results
+
+A named result is a local. Initialize it once on entry, before the body can read it.
+Each initializer sees parameters and earlier results. Reserve all result slots before checking the expressions.
+This keeps temporary values outside the contiguous range used for returns.
+A worker publishes local references only inside a body. Check procedures with result defaults on the coordinator
+because those expressions belong to the signature. Include their calls when checking effects and reachability.
+A partial return takes the remaining named results from those locals, after the explicit expressions run.
+Only results with declared defaults can be omitted from a nonempty list. A final error also permits implicit success.
+Count the values of a forwarded call separately. Capture the tuple before updating locals for deferred statements.
+This keeps a swap valid and prevents a deferred assignment from changing the captured result.
+
+A field default is a constant of the declaration, with the type arguments of that instance.
+Build the initial value in layout order using the constant object writer. It preserves relocations and column storage.
+A declaration without an initializer and an empty literal use the same value.
+Explicit fields replace their defaults, including when the supplied value is zero.
+An uninitialized declaration skips this step. A field marked `---` suppresses the nested default.
+Thread-local storage must start at zero. Reject a type that requires a default object there.
+Overlapping views cannot own defaults because two views can specify different bytes for the same location.
+
+An array declaration describes repetition. Keep its element default once.
+For native storage, fill repeated cells with an IR loop. In column storage
+each column repeats its own field. Only a constant or an interpreted value
+needs the full array in compiler memory. For an interpreted global, repeat
+the first initialized cell directly in the destination. A second array in
+the checker's arena would outlive the evaluation.
+
 ## Purpose
 
 - **The compiler** reads Formula source and writes x86-64 machine code for Linux, Windows and Modus, and WebAssembly modules.
@@ -39,7 +66,11 @@
 | Write | `codegen/outputs.fm`, `pe.fm`, `workspace_img.fm`, `wasm_*.fm`, and the writers of `std:binary` | Output | No | The file |
 
 - **The data between the stages**: `Ast` (`library/lang/parser/parser.fm`), `Program` (`src/checker/program.fm`), `Ir_Function` (`src/ir/ir.fm`), `Register_Allocation` (`src/backend/register_allocate.fm`) and `Codegen` with its `Byte_Buffer` of `std:arch/amd64` (`src/codegen/state.fm`). [one_ir.md](one_ir.md) gives the contract of each stage.
-- **Bodies on demand.** A program with no top-level `#run` checks only the bodies that its roots reach: the entry, the exports, the `#init` procedures and the tests (`check_pass4_demand_driven`). A graph walk finds them, with a Bloom filter of the names of each module. Code generation emits the reachable procedures only.
+- **Bodies on demand.** A build without a top-level `#run` checks the root module, owned modules, exports, initializers, tests and runtime roots. A graph walk finds dependencies with a Bloom filter of the names of each module. `formula check` still checks all concrete bodies.
+  - Checking a body and emitting it are separate decisions. The checker can demand a body from a name before overload resolution. Keep diagnostics for checked bodies even when no instruction calls them.
+  - A type query or expression probe contributes no runtime references. Stop at the query before reading its operands. Probes clear their bindings, so a lookup by spelling can otherwise invent a call.
+  - `#procedure_of_call` binds a procedure value on the directive. Keep that target when the value escapes the inspection. The inspected call, its arguments and its omitted defaults do not execute.
+  - A procedure constant can name an operator that has no identifier in the source. Follow its resolved symbol when checking dependencies. The file that owns the constant can otherwise have no body in the next wave.
   - Workers claim roots from one list. The first worker to mark a symbol scans its dependencies on a private stack. A mark assigns ownership, not a result, so relaxed atomics suffice. No worker waits for another stack. After the join, collect procedures in symbol order. Use the same walk with one worker for small inputs.
   - Before probing a module hash table, the token walk uses name lengths and initial bytes to reject unqualified names early. Qualified names still go through import lookup, which records use of the import. The token and AST walks then use the same membership test.
   - After each wave, direct references use their existing symbol. Only alias references walk the alias chain.
@@ -182,6 +213,86 @@ An identifier mask already locates the first delimiter. Only a short tail needs 
 
 ## Typecheck
 
+- **Compute the layout before publishing it.** A type records its size, alignment and offsets in bytes as `u32`.
+  The count of an array also fits in `u32`, even if each element occupies zero bytes.
+  Multiply in `u64`. Align a checked offset in a wider integer. Check the end of each field and the final padding.
+  The largest valid size is 4,294,967,295 bytes. A larger value once became zero in `size_of`.
+  An invalid layout is a source error. A probe can reject it without losing the next declaration.
+  Only a refusal of working storage stops the checker. A worker retries on the coordinator before reporting an error.
+  Named and anonymous records share the same layout rules. Order hot and cold fields before measuring the record.
+  Count the full extent of overlaps, union tags, column arrays, return tuples and closure captures.
+  Resolve pending signature types before measuring result tuples. This keeps the worker independent of the target layout.
+  A pointer can defer its pointee. A single forward scan includes types that a walk appends.
+  Preserve the instantiation depth across that delay. Otherwise `^Box(^T)` can generate a different instance on every visit.
+  A value cycle has no finite layout. Name the first repeated type at its declaration.
+  An explicit size query or an enum range can close the cycle without a recursive field.
+  A request for a size, alignment or offset also needs a complete layout. Never fold a provisional zero.
+  An assertion that reads a rejected layout has no value. Other assertions still report their own errors.
+  A probe checks the deferred types it introduces before it restores diagnostics. A failed trial stays outside the final scan.
+  Remove new specialization keys after a failed probe, including records that succeeded before a pointee failed.
+  The index grows in insertion order. Removing the suffix in reverse preserves every earlier lookup, even after growth.
+  Keep the argument storage because a type descriptor can still refer to it.
+  A chain of declarations can exceed the native stack even when each declaration contains one field.
+  Keep pending dependencies in scratch storage and complete the deepest value first.
+  A reference through a pointer or a procedure does not require the layout of its pointee or result.
+  The checker must retain the variants of a deferred anonymous union or `Maybe` until the enclosing type is complete.
+  A single pointer variant uses its null representation also when a distinct type names the pointer.
+  A `#soa` array needs the layout of its row. A `#soa` slice needs only the list of fields.
+  Stop the dependency walk after collecting those fields. This permits `Node :: struct { children: #soa[]Node }`
+  and a slice whose row contains its owner by value. A size query during field collection still forms a cycle.
+  Retain the identity of a distinct row. Use the underlying record for the column count and offsets.
+  Fold a constant column array into a constant object. The static writer for contiguous elements cannot use a row stride here.
+  Copy each field and its relocations between the record and its column. Use the same column offsets as the runtime code.
+  Keep the table of constant objects and the list of referenced types in the private growing arena of the program.
+  The caller owns the bytes. Publish an object ID only after the bytes exist. A worker cannot extend a shared table.
+  A computed array has the same size limit as an ordinary array. A second limit on its element count rejects small values.
+  Reserve the storage of all reachable globals and aggregate constants before writing a single address.
+  A constant can refer to an object declared later, including a zero-initialized variable at the end of the data section.
+  Keep the target symbol and the addend until the writer knows the final section and offset.
+  During interpretation, reserve the address before following references back to the same constant.
+  Read a field or element of a stored constant from its typed object. The integer slot of a local binding cannot represent a record.
+  A column selection shares its type and offset with the expression checker. Convert an enum key to a position before reading storage.
+  Publish a projected value and a result of `#run` through the same operation. The type determines how to read the value.
+  A literal can keep its syntax. Carry the field type and both words of an integer through a chain of literal projections.
+  A constant slice owns a reference to its backing array. Use the same array layout and element writes as for a fixed array.
+  Keep the header separate. A second reference to the slice must still reach the first array.
+  An enum has the size and alignment of its backing type before its values are known.
+  A member can query that size. The range of an array indexed by the enum needs every member.
+
+- **A type alias does not hide nested constructors.** A named record ends the structural walk.
+  An alias for a pointer, array, procedure signature or application keeps the depth of the type it names.
+  Otherwise reversing the declarations can move a stack overflow from type resolution to name generation.
+  The same `TYPE_NEST_LIMIT` applies in either order. Count parameters and results as children of one procedure type.
+  Cache the depth of a shared type once. Traversing both fields of every `Pair(T, T)` can take exponential time.
+  A simple alias adds no level. A chain of named value dependencies uses the separate layout walk.
+
+- **Decide whether constant bytes need a scan during value layout.** A zero-sized record can contain two copies of the same child.
+  Walking both paths at commit time doubles the work at each level. Use the completed child layouts once per field instead.
+  Arrays (including column arrays) and distinct types inherit the answer. Ignore placed views of record storage.
+  A union always needs inspection. Stop at pointers and slice headers, even when the target layout is incomplete.
+  Publish the result with the layout so a retry starts from fresh local state and workers only read the result.
+
+- **A scope owns its additions.** Keep each local `using` declaration with its local ID, scope and depth.
+  Search the active declarations from newest to oldest and check scope ancestry before resolving a field.
+  A copied checker can share the active prefix. It must own its writes beyond that prefix.
+  Restore the count on scope exit. A worker allocates from its own arena.
+  The number of declarations, including type and value parameters, follows the input.
+  When installing a new set of bindings, preserve the outer slice as well as its length.
+  A new scope cannot overwrite entries that a caller, a probe or a specialization must restore.
+
+- **An alias names the end of its chain.** A forward declaration can pass through any number of constants before the target kind is known.
+  Resolve the chain before checking bodies. Publish the final kind and target together.
+  A fixed hop count can leave a procedure with the kind of a constant and send invalid data to lowering.
+  Keep the declaration that each reference names for source navigation. Detect cycles without a depth limit.
+  A reader outside a cycle must not acquire an error for a declaration inside it.
+  A graph rename changes the name in the first alias. Later aliases still refer to their immediate predecessors.
+
+- **A worker and the coordinator see the same scope types.** Follow the whole type graph, including relative pointers, relative slices and procedure results.
+  A cycle ends that edge alone. Visit each type once per search, with private storage for a worker.
+  Never publish a negative cache entry while a reachable layout is incomplete.
+  A positive result can also depend on a provisional field. Cache it only if the path to Scope is complete.
+  A worker that cannot finish requests a retry. The coordinator reports storage exhaustion instead of certifying the type.
+
 - **Keep the statement dispatch small.** A statement changes the active checker and invalidates local facts once. The large cases run in separate procedures so recursive calls do not reserve stack slots for unrelated statement kinds.
 - **Return local binding indices directly.** A negative index marks a miss. Expression checking and other local reads share the same search without a multiple-result return on the common path.
 - **Check bounds only for integer literals that can exceed them.** The token length bounds the magnitude before decoding. Longer tokens follow the full range check and keep its diagnostics.
@@ -273,13 +384,39 @@ An identifier mask already locates the first delimiter. Only a short tail needs 
   - **A deferred statement keeps the records below it** (`ct_run_defers_down_to`): it runs with the stack of `defer` records whole, so a call in it puts the records of its own `defer` above and takes them back. Before 2026-12-10 the stack was cut at the record that ran and restored after it: the record of such a call took that place and came back on the stack, and a later call at its depth ran it in its own frame, so `defer total += wrap(inner())` in a loop stopped `#run` with "`#run` cannot modify the variable `local`, which is not local" (`formulatool fuzz`, 4 programs; `tests/run_deferred_calls.fm`).
 - **When `#run` runs.** A `#run` in a constant runs when the checker evaluates that constant (`eval_comptime_run`). In a body on a worker it fails the parallel check, so it runs on the main thread. The top-level directives run in pass 6. Step 5 of [one_ir.md](one_ir.md) moves `#run` to an interpreter of the IR, the form that [../features/metaprogramming.md](../features/metaprogramming.md) ("The interpreter") describes.
 - **Units that wait and yield** are the design of [units.md](units.md); the checker of today has passes and waves of bodies.
-- **No list of the checker cuts in silence.** A list that a valid program can make long grows in the arena of the program: the parameters and the results of a signature (`signature_fields_grow`), the arguments of a call (`parameter_marks`), the variants of a union (`union_variant_list`), the cases of a switch on a union or an enumeration, the members of a procedure group, the names in scope (`body_binding_push`), the `context = value` in force (`body_scope_ctx_push`, `tests/error_context_after_many_assignments.fm`). A list that stays fixed refuses its next entry with an error at its place: 64 constants, 32 types and 32 `using` in scope of a body, 16 nested `#threaded switch`, 16 bindings of a case, 16 type parameters of a polymorphic procedure or record, 32 parameters of a polymorphic, `#expand` or baked procedure, 64 notes of a declaration, 256 fields added to the context. Reason: these lists live in the `Program` and in `Body_Checker` by value, and the checker copies them to save and restore a scope, so a growing form changes each copy; the counts are far above the code of modus. Refused: a cut with no error, which gave an undeclared name, a wrong error or a check that did not run (`tests/error_body_limits.fm`, `tests/checker_long_lists.fm`).
-- **A local constant is in two lists, and its scope removes it from each list that holds it.** `Body_Checker.local_consts` holds each local constant; the list of the program (`p.local_const_names`), which `eval_const_int` reads where no body is at hand (an array length, `#assert`), holds the constants with a value. An alias of a procedure, a `#bake_arguments`, a procedure literal and a value parameter of `#expand` are only in the first, so `Local_Const.in_program` says which entries the end of the scope removes from the second. Before 2026-12-09 the end of a scope removed one entry of the program for each local constant, so a constant of an outer scope left the list: `[N]int` then read `N` of the module, with no error (`tests/local_constants_after_scope.fm`).
+- **The checker must account for each declaration.** Size a list from its inputs or grow it in the arena.
+  Signatures, calls, variants, switch cases, procedure groups and names in scope can all grow.
+  Collect `#add_context` and `#context_default` together before reserving the fields. See [context](../features/context.md).
+  Check storage before changing a count. A missing entry can change a binding or skip a check.
+  See `tests/checker_long_lists.fm` and `tests/error_context_after_many_assignments.fm`.
+  Some fixed lists still reject inputs at their declaration. When replacing one, check every place that saves or restores its contents.
+- **A scope removes a constant only from lists that contain it.** `Body_Checker.local_consts` holds every local constant.
+  `Program.local_consts` groups the name, value and compile-time ID that an array length or `#assert` needs outside a body.
+  A procedure alias, a `#bake_arguments`, a procedure literal and a value parameter of `#expand` use only the first list.
+  `Local_Const.in_program` identifies the constants to remove from the second list.
+  An early `#run` can check another procedure. Replace the caller's bindings for the duration of that check.
+  See `tests/local_constants_after_scope.fm` and `tests/local_binding_storage.fm`.
 - **Preserve all call edges.** Only the coordinator grows the call list (`context_call_push`).
   If a worker fills its private list, retry its procedure. Losing one edge can hide a context read from a `"c"` procedure.
   `tests/program_tables_full.fm` checks that edge and compiles programs that cross the former table capacities.
 
 ## The check guards the lowering
+
+- **Constant strings keep all their bytes.** A named string and the expression that produced it must give the same length and comparisons.
+  The evaluator used a fixed scratch arena for some integer results. A failed append could leave a valid prefix and report success.
+  A chain of additions can exceed the native stack. Collect its pieces in evaluation order and join them once.
+  Keep an already evaluated node as one piece. Do not retain successive copies of a growing prefix.
+  Keep temporary bytes private to the evaluation. Check allocation before publishing a result. Never return a partial string.
+  Preserve the distinct rules for the length of a string and the first zero byte of a C string.
+
+- **A promoted field follows its complete path.** A direct field wins. Search embedded fields in declaration order.
+  Stop at an incomplete record. Its offsets can change and its fields can take precedence over a later sibling.
+  Visit a type once per search. A pointer back to an ancestor ends only that edge.
+  Several fields can share a subtree without a cycle. Visiting that subtree once per path made a failed lookup exponential.
+  A value field adds an offset. A pointer field records a load and starts the next offset at zero.
+  Keep the pending walk and the loads in storage that can grow. Restore both when a path fails.
+  Use the same search order for a selector, a bare name from `using` and a field required by a structural interface.
+  Base conversions only follow embedded values at offset zero. Storage exhaustion must never mean that a field is absent.
 
 - **A range key selects consecutive elements of a fixed array.** The checker resolves both constant bounds and
   stores the inclusive last index. The next positional element follows that index. Constant lookup, static data
@@ -697,6 +834,8 @@ The unit, the workspace, the wave, the windows of modification, a run of the int
 - **A failed emission cannot touch another allocation.** A worker can allocate a deferred string immediately after its code buffer. If growth fails, a branch can return a patch position without emitting the displacement. A patch must fit entirely inside the emitted bytes. Retrying the procedure cannot repair a string that belongs to an earlier procedure.
 - **What the jobs of code generation share they only read**, except the record of their own symbol and the cache of inlining ("The optimisations"). A job records its read-only data as operations (`Rodata_Op`); the merge replays them through the tables of the main thread, so two procedures with one string share one copy, as on one thread.
 - **A polymorphic instance is generated on any worker**, as any other procedure. It has its own symbol and its own tree ("Interning"), so its lowering writes nothing that another instance reads.
+- **Parameter positions and instance keys have different lengths.** A pattern can introduce several names. Collect them in first-use order, including names inside a constraint. Size the instance key from those names. Each entry keeps the type, the value flag and the full constant. Probes compare the same entries without publishing them. An integer packed into a type number lost its high bits.
+- **A parameter mark uses its original position.** The checker, replay and lowering skip the same positions. Empty marks mean all arguments run at run time. Variadic arguments can extend past the marks. Replay owns a copy because a worker or a previous check can release its arena. Compare marks by content. Size expansion bindings for both the declared parameters and the variadic elements.
 - **The options**: `--threads N` (0, the default: one for each processor) and `--schedule-seed N` (a shuffled order of the claims in passes 2 and 4).
 - **Chains have an explicit stack; every other nest has a fixed limit with an error** (decided by the owner on 2026-12-10, after the review of round 4). Real and generated code makes long chains of operators (`x + 1 + 2 + ...`, `c == 'a' || c == 'b' || ...`), of parentheses, of unary operators, of compound literals and of `else if`, and long types in the parser: a walk over them keeps its pending work in a list that grows from the arena of its phase, so their depth is bounded by memory. Each list is one type, `collections.Stack`: its first entries in a buffer of the walk, then in memory of the allocator of its owner. A push that cannot grow returns false and leaves the stack as it was, and the walk stops with the error of its phase: the parser fails the parse, the checker reports its exhausted arena, the lowering refuses the procedure, and a walk on pages of the system stops the compiler. Refused: one growth and one failure for each walk (five forms in round 4). A chain of `else if` is a list of clauses in the AST (`If_Clause`, through `next`), not an `if` in the `else` of the one before it: each walk reads it in a loop, and the generic walks of the AST (`clone_ast_subtree`, `count_ast_subtree`, ...), which loop on `next`, need no change. Reason for the list, not a loop over the `else` in each walk: 12 walks name `Stmt_If`, and 5 generic walks recurse on each child that `node_child_mask` names; the list removes the recursion from all of them at once, and the parser makes its nodes in the order of the nest of before, so each node keeps its index. Every other nest stops with an error at a fixed depth that keeps the recursion of each walk under a quarter of the stack of a thread: blocks and statements at 256 levels (`STATEMENT_NEST_LIMIT`, counted by the parser; `check_stmt` takes 6.5 KiB for each), the other edges of an expression at 256 (`EXPRESSION_NEST_LIMIT`, measured by the parser: calls in arguments, ternaries, selectors, indexes, right operands, shifts and comparisons each stopped the compiler near 1,000 levels, about 8 KiB of `check_expr` for each, so they share one weight), type constructors at 256 (`TYPE_NEST_LIMIT`, counted by `resolve_element_type`), and nested calls of `#run` code at 48 (`CT_MAX_DEPTH`). The error names the form and the level: "this expression nests too deeply: call at 257". The parser measures the height of an expression from the bottom up only for a statement whose own nodes, without the ones of the statements in it, pass 256: a smaller tree cannot pass the limit, so the measure costs a subtraction for each statement (`expression_nest_check`); a nest that the parser recurses on stops at 512 open expressions (`EXPRESSION_PARSE_LIMIT`), a test that only the parse of an expression deeper than 64 levels makes. At these limits the compiler builds with a stack of 2 MiB. The deepest code of the repository nests blocks and statements about 100 levels; a block in a block counts twice, as a statement and as a block, as `check_stmt` recurses for each. Each thread of the compiler has the default stack (the main thread the one of the system, 8 MiB on Linux; a worker the default of std:threads, 8 MiB on Linux), and no stack is raised. Reason for a count, not the size of a stack: the stack of a thread is fixed when the thread starts, and the compiler gives a body to whichever thread is free, so a limit set by a stack makes the result of a compile depend on its schedule; a count is the same on each thread. Reason for limits, not lists, for the other nests: as in Go, Clang and Roslyn, a list in each walk costs code and instructions for a depth that no program reaches, and a limit costs a count and an error. A walk with work after its children (post-order) keeps it with a two-state entry (enter, leave), and keeps the order of its visits, so the output is the same bytes. Refused: a large stack for each thread (1 GiB in round 2 of 2026-12-09, removed), and a stack that grows in segments: each one only moves the limit, and a limit then depends on the thread that gets the work. Refused: the lists of round 4 for nests of blocks (six walks) and for the types of the checker, which no program needed. Refused: the measure of each statement of more than 256 nodes, which cost 0.44% of the check of `src/driver`, as most of them are large through the blocks in them. The nests that have neither a list nor a limit yet are in `ROADMAP.md`.
 - **A walk recurses while it is shallow, then goes on with its list.** Past a fixed depth of 64 levels (`PARSE_RECURSION_DEPTH`, `CHECK_RECURSION_DEPTH`, `LOWER_RECURSION_DEPTH`, `DCE_RECURSION_DEPTH`), a walk hands the rest of the nest to its list form, so the native stack of a walk holds at most 64 of its levels and the common, shallow code costs what it cost before. The list form is the reference: both forms visit in the same order. The hidden flag `--list-walks` starts each count of depth at its limit, so each walk takes its list from the first level: the parser (`parser.list_walks_from_first_level`), the checker and the constants (`program_list_walks`), the lowering, the reads of variables and reachability. The step `list_walks` of `formulatool test` builds `src/driver` both ways, in debug and in release, compares the bytes, and runs `tests/` with the flag, so each expected error holds in the list form too. Reason for a start, not a threshold in a field: each count is compared with a constant at each level of the hottest walks, where a field would cost a load each time; the start costs nothing. The pre-scan of the lowering stays out: it only sets marks, and a floor at its first frame would put each of its items back on its list. Both forms share the code of a level: the recursive form calls the same enter and leave as the list form, around a recursive check of the operand (`check_unary_enter` and `check_unary_leave`, `check_binary_enter` and `check_binary_arithmetic`, `check_compound_enter` and `check_compound_resume`; `lower_unary_enter` and `lower_unary_leave` in the lowering). Refused: a copy of each level for the recursive form, which drifts from the list form with each change of the language. The pre-scan of the lowering only sets marks, so the point where it goes to its list changes nothing: it tests the stack address against `PRESCAN_STACK_BYTES`, because the code generator keeps a count of depth in memory across each call and that cost 10% of the walk. The read of a variable in SSA form (`lower_read_variable_recursive`, Braun et al. 2013) recurses on the predecessors of a block, as deep as a chain of join blocks is long (a chain of `else if`, a long run of `if`); past `LOWER_READ_STACK_BYTES` of the stack it goes on with `lower_read_from_predecessors`, which makes the same values in the same order, so the stack address decides the point for the same reason (a count cost 4 million instructions in a debug build of `src/driver`). Reason: a walk that always used its list cost 8% more instructions in a debug build of `src/driver`; the hybrid costs 0.3%. Refused: a depth that the stack address decides for a walk that reports errors or makes nodes, as its output would then depend on the build of the compiler.

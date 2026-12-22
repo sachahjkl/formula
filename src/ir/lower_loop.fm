@@ -206,11 +206,6 @@ lower_for_in :: proc(lower: ^Lowerer, node: u32, label: string) #no_bounds_check
 	vlid      := symbol - checker.LOCAL_SYMBOL_BASE
 	iter_type := checker.type_unwrap_distinct(p, f.node_types[n.b])
 	info      := &p.types[iter_type]
-	is_pointer_to_soa := info.kind == .Pointer && !info.is_multi && p.types[checker.type_unwrap_distinct(p, info.element_type)].is_soa
-	if info.is_soa || is_pointer_to_soa {
-		lower_stmt_for_soa(lower, node, vlid, vlid + 1, iter_type, label)
-		return
-	}
 	if info.kind == .Bit_Set {
 		lower_for_bit_set(lower, node, vlid, label)
 	} else if iter_type == checker.TYPE_TYPEID && checker.node_sym_is_type(f.node_symbols[n.b]) {
@@ -224,7 +219,40 @@ lower_for_in :: proc(lower: ^Lowerer, node: u32, label: string) #no_bounds_check
 	}
 }
 
-// Over a slice, a relative slice, an array or a pointer to an array: a counter from 0 to the length, or with
+// Keep the position independent of the key. An enum range can cross a word boundary.
+lower_loop_key :: proc(lower: ^Lowerer, relative: u32, position: Value_Id, key: checker.Type_Id, first: i64) #no_bounds_check {
+	p := lower.program
+	if key == checker.TYPE_INVALID {
+		lower_local_write(lower, relative, position)
+		return
+	}
+	if !type_is_int128(p, key) {
+		index := position
+		if first != 0 do index = lower_binary(lower, .Add, .Integer_64, position, ir_constant_new(lower.function, .Integer_64, first))
+		lower_local_write(lower, relative, lower_convert(lower, index, checker.TYPE_INT, key))
+		return
+	}
+	upper := i64(0)
+	if p.types[key].kind == .Enum {
+		_, high, _, ok := checker.array_enum_bounds(p, key)
+		if !ok {
+			lower_reject(lower)
+			return
+		}
+		upper = high
+	}
+	fn        := lower.function
+	low, high := lower_i128_add(lower, position, ir_constant_new(fn, .Integer_64, 0), ir_constant_new(fn, .Integer_64, first), ir_constant_new(fn, .Integer_64, upper))
+	if lower.local_is_slot[relative] {
+		lower_store(lower, lower.local_slots[relative], low, 0)
+		lower_store(lower, lower.local_slots[relative], high, 8)
+	} else {
+		lower_write_variable(lower, relative, lower.current_block, low)
+		lower_write_variable(lower, lower.local_hi_idx[relative], lower.current_block, high)
+	}
+}
+
+// A column array and a plain array use the same loop. Count from zero to the length, or with
 // `#reverse` from the length less one down to 0. An enumerated array and a slice with a key type give the key.
 lower_for_elements :: proc(lower: ^Lowerer, node: u32, vlid: u32, label: string, match_slot: Value_Id = NO_VALUE) #no_bounds_check {
 	p    := lower.program
@@ -241,9 +269,20 @@ lower_for_elements :: proc(lower: ^Lowerer, node: u32, vlid: u32, label: string,
 	base: Value_Id
 	limit: Value_Id
 	key_low := i64(0)
-	has_key := false
-	if info.kind == .Slice || info.kind == .Column {
-		has_key = n.kind == .Stmt_For_In && info.index_enum != 0
+	key     := checker.TYPE_INVALID
+	columns: [^]Value_Id
+	soa, through_pointer, has_columns := lower_soa_info(lower, n.b)
+	if has_columns {
+		if n.kind == .Stmt_For_In && soa.kind == .Array {
+			key     = soa.index_enum
+			key_low = soa.kind_data.array_low
+		}
+		base = lower_soa_base(lower, n.b, through_pointer)
+		if lower.failed do return
+		columns = lower_soa_columns(lower, base, soa)
+		limit   = lower_soa_length(lower, base, soa)
+	} else if info.kind == .Slice || info.kind == .Column {
+		if n.kind == .Stmt_For_In do key = info.index_enum
 		if checker.expr_is_lvalue(p, lower.file_index, n.b) {
 			address := lower_address(lower, n.b)
 			base     = lower_load(lower, address, .Integer_64, 0)
@@ -258,8 +297,8 @@ lower_for_elements :: proc(lower: ^Lowerer, node: u32, vlid: u32, label: string,
 		if lower.failed do return
 		base, limit = lower_rel_slice_load(lower, address, info.rel_base_size)
 	} else if info.kind == .Array || is_pointer_to_array {
-		array  := &p.types[pointee] if is_pointer_to_array else info
-		has_key = n.kind == .Stmt_For_In && array.index_enum != 0
+		array := &p.types[pointee] if is_pointer_to_array else info
+		if n.kind == .Stmt_For_In do key = array.index_enum
 		key_low = array.kind_data.array_low
 		if is_pointer_to_array {
 			base = lower_expr_scalar(lower, n.b)
@@ -304,16 +343,17 @@ lower_for_elements :: proc(lower: ^Lowerer, node: u32, vlid: u32, label: string,
 	lower_emit_branch(lower, condition, body, exit, FLAG_BRANCH_SIMD_LOOP if (n.flags & parser.NODE_FLAG_SIMD_FOR) != 0 else 0)
 	lower_seal_block(lower, body)
 	lower.current_block = body
-	index := position
-	if has_key {
-		if key_low != 0 do index = lower_binary(lower, .Add, .Integer_64, position, ir_constant_new(lower.function, .Integer_64, key_low))
-		index = lower_convert(lower, index, checker.TYPE_INT, p.locals[ilid].type_id)
+	lower_loop_key(lower, irel, position, key, key_low)
+	element := NO_VALUE
+	if has_columns {
+		lower_soa_bind(lower, vlid, position, columns)
+		if lower.failed do return
+	} else {
+		offset := position
+		if element_size != 1 do offset = lower_binary(lower, .Multiply, .Integer_64, position, ir_constant_new(lower.function, .Integer_64, element_size))
+		element = lower_binary(lower, .Add, .Integer_64, base, offset)
+		lower_loop_bind_element(lower, vlid, element)
 	}
-	lower_local_write(lower, irel, index)
-	offset := position
-	if element_size != 1 do offset = lower_binary(lower, .Multiply, .Integer_64, position, ir_constant_new(lower.function, .Integer_64, element_size))
-	element := lower_binary(lower, .Add, .Integer_64, base, offset)
-	lower_loop_bind_element(lower, vlid, element)
 	step := true
 	if n.kind == .Expr_Find {
 		// The predicate belongs to the enclosing control flow. It has no loop target of its own.
@@ -331,6 +371,7 @@ lower_for_elements :: proc(lower: ^Lowerer, node: u32, vlid: u32, label: string,
 	} else {
 		turn_depth := lower_loop_open(lower, exit, label)
 		step        = lower_loop_turn(lower, collection_body(n), turn_depth)
+		if has_columns && p.locals[vlid].is_soa_ref do lower.soa_refs.count -= 1
 	}
 	if step {
 		next := lower_binary(lower, .Subtract if reverse else .Add, .Integer_64, position, one)
@@ -356,8 +397,8 @@ lower_for_bit_set :: proc(lower: ^Lowerer, node: u32, vlid: u32, label: string) 
 		index_relative, counter = lower_loop_counter_open(lower, vlid + 1)
 		if lower.failed do return
 	}
-	low_mask  := lower_scratch_variable(lower, .Integer_64)
-	high_mask := lower_scratch_variable(lower, .Integer_64) if wide else 0
+	low\  _mask := lower_scratch_variable(lower, .Integer_64)
+	high\ _mask := lower_scratch_variable(lower, .Integer_64) if wide else 0
 	if wide {
 		slot := lower_value_copy(lower, n.b, set_type)
 		lower_write_variable(lower, low_mask, lower.current_block, lower_load(lower, slot, .Integer_64, 0))

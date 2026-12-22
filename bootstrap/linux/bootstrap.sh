@@ -150,7 +150,7 @@ if [ "$RUN_TESTS" -eq 1 ]; then
 	pos_count=$((pos_count + 1))
 
 	# Positive seed tests
-	for name in seed_load seed_constants seed_slice_borrow seed_or_forms seed_generic_bindings; do
+	for name in seed_limits seed_load seed_constants seed_slice_borrow seed_or_forms seed_generic_bindings seed_alignment seed_lexer seed_record_default; do
 		"$SEED_OUT/seed" build "$BOOT_DIR/tests/$name" -o "$VERIFY_OUT/$name" > "$VERIFY_OUT/$name.log" 2>&1 || {
 			echo "bootstrap: FAIL: seed failed to build $name:" >&2
 			cat "$VERIFY_OUT/$name.log" >&2
@@ -182,10 +182,26 @@ if [ "$RUN_TESTS" -eq 1 ]; then
 		neg_count=$((neg_count + 1))
 	done
 
-	for name in seed_refuses seed_string_order; do
-		if "$SEED_OUT/seed" build "$BOOT_DIR/tests/$name" -o "$VERIFY_OUT/$name" > "$VERIFY_OUT/$name.log" 2>&1; then
+	for name in seed_refuses seed_string_order seed_split_keyword seed_empty_part; do
+		source_path="$BOOT_DIR/tests/$name"
+		expected=""
+		case "$name" in
+			seed_split_keyword) expected="cannot split a keyword" ;;
+			seed_empty_part) expected="expected spaces and an identifier part after backslash" ;;
+		esac
+		if [ -n "$expected" ]; then
+			cat "$source_path.txt" > "$VERIFY_OUT/$name.fm"
+			source_path="$VERIFY_OUT/$name.fm"
+		fi
+		if "$SEED_OUT/seed" build "$source_path" -o "$VERIFY_OUT/$name" > "$VERIFY_OUT/$name.log" 2>&1; then
 			echo "bootstrap: FAIL: seed accepted $name" >&2
 			exit 1
+		fi
+		if [ -n "$expected" ]; then
+			case "$(cat "$VERIFY_OUT/$name.log")" in
+				*"error: $expected"*) ;;
+				*) echo "bootstrap: FAIL: $name: expected $expected" >&2; cat "$VERIFY_OUT/$name.log" >&2; exit 1 ;;
+			esac
 		fi
 		neg_count=$((neg_count + 1))
 	done

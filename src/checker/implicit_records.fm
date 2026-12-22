@@ -1,0 +1,268 @@
+#module checker
+
+#import "std:collections"
+#import "std:lang/parser"
+#import "std:memory"
+#import "std:strings"
+#import "std:text/strconv"
+
+// A template copy renumbers nodes but keeps the tokens of the original file. Each bare occurrence has its own key.
+// The key cannot be a source name. Otherwise a parameter could hide a type used in the body.
+Implicit_Record :: struct {
+	template: u32,
+	key:      string,
+}
+
+implicit_record :: proc(file: ^Source_File, token: u32) -> (Implicit_Record, bool) {
+	if file.implicit_records == nil do return {}, false
+	return collections.map_get(file.implicit_records, token)
+}
+
+// Infer only the instance key. The concrete parameter performs the projection
+// later, so probing an overload never evaluates the argument.
+implicit_call_record :: proc(p: ^Program, file: ^Source_File, node: u32, argument: Type_Id) -> (key: string, instance: Type_Id, ambiguous_template: u32) {
+	if node == parser.NO_NODE || argument == TYPE_INVALID do return
+	pattern := &file.ast.nodes[node]
+	root    := argument
+	template: Projection_Template
+	if pattern.kind == .Type_Pointer && pattern.flags & parser.NODE_FLAG_MULTI_POINTER == 0 {
+		if p.types[root].kind == .Pointer && !p.types[root].is_multi {
+			root = p.types[root].element_type
+		} else if p.types[root].kind == .Struct {
+			template.pointer = true
+			template.volatile_pointer = pattern.flags & parser.NODE_FLAG_VOLATILE != 0
+		} else do return
+		pattern = &file.ast.nodes[pattern.a]
+	}
+	if pattern.kind != .Type_Named || p.types[root].kind != .Struct do return
+	implicit, inferred := implicit_record(file, pattern.token)
+	if !inferred do return
+	origin := p.types[root].declaration
+	if !template.pointer && record_matches_template(p, origin, implicit.template) do return implicit.key, root, 0
+	template.symbol    = implicit.template
+	ambiguous         := false
+	field, _, matched := lookup_using_path(p, root, "", false, ambiguous = &ambiguous, template = template)
+	if !matched do return implicit.key, TYPE_INVALID, implicit.template if ambiguous else 0
+	return implicit.key, p.types[field].element_type if template.pointer else field, 0
+}
+
+implicit_record_pattern :: proc(p: ^Program, file: File_Id, node: u32) -> bool {
+	source  := p.files[file]
+	current := node
+
+	for current != parser.NO_NODE {
+		pattern := &source.ast.nodes[current]
+		if pattern.kind == .Type_Pointer || pattern.kind == .Type_Slice {
+			current = pattern.a
+			continue
+		}
+		if pattern.kind == .Type_Array {
+			current = pattern.b
+			continue
+		}
+		if pattern.kind != .Type_Named || record_application(pattern^) || pattern.c != parser.NO_NODE ||
+		pattern.flags & parser.NODE_FLAG_POLYMORPHIC != 0 do return false
+		if pattern.a == 0 && primitive_type_lookup(node_tok_text(p, file, pattern.token)) != TYPE_INVALID do return false
+		template := record_pattern_symbol(p, file, current)
+		if template == 0 || !p.symbols[template].is_polymorphic do return false
+		if _, found := implicit_record(source, pattern.token); found do return true
+		allocator := memory.arena_allocator(p.arena)
+		if source.implicit_records == nil {
+			table, ready := memory.arena_allocate(p.arena, collections.Map(u32, Implicit_Record))
+			if !ready {
+				storage_error(p, file, pattern.token, "the checker cannot store the inferred record parameters", "E5004")
+				return false
+			}
+			table^ = collections.map_make(u32, Implicit_Record, 0, allocator)
+			source.implicit_records = table
+		}
+		digits: [10]u8 = ---
+		number, fits  := strconv.format_u64(digits, u64(pattern.token))
+		key, failure  := strings.concatenate([]string {":", number}, allocator)
+		if !fits || failure != .None || collections.map_set(source.implicit_records, pattern.token, Implicit_Record { .template, .key }) != .None {
+			storage_error(p, file, pattern.token, "the checker cannot store the inferred record parameter", "E5004")
+			return false
+		}
+		syntax_record_use(p, file, current, template)
+		return true
+	}
+
+	return false
+}
+
+// A name becomes a template only after registration and alias resolution. The parser cannot classify it.
+register_implicit_records :: proc(p: ^Program, first: u32) {
+	if !p.has_generic_records do return
+	has_implicit := false
+
+	for index := first; index < p.symbol_count; index += 1 {
+		symbol := &p.symbols[index]
+		if symbol.kind != .Proc || symbol.alias_target != 0 || symbol.removed || symbol.is_foreign || symbol.decl_node == parser.NO_NODE do continue
+		source      := p.files[symbol.file_index]
+		declaration := &source.ast.nodes[symbol.decl_node]
+		if declaration.kind != .Decl_Proc do continue
+
+		for parameter := declaration.a; parameter != parser.NO_NODE; parameter = source.ast.nodes[parameter].next {
+			if implicit_record_pattern(p, symbol.file_index, source.ast.nodes[parameter].a) {
+				symbol.is_polymorphic = true
+				has_implicit = true
+				exclude_generic_procedure(&p.plain_procedures, index)
+				exclude_generic_procedure(&p.small_body_roots, index)
+			}
+			if p.table_full do return
+		}
+	}
+
+	if !has_implicit || !p.has_const_decls do return
+
+	for index := first; index < p.symbol_count; index = skip_procedures(&p.plain_procedures, index + 1) {
+		symbol := &p.symbols[index]
+		if symbol.kind == .Proc && symbol.alias_target != 0 do symbol.is_polymorphic = p.symbols[symbol.alias_target].is_polymorphic
+	}
+}
+
+exclude_generic_procedure :: proc(run: ^Procedure_Run, index: u32) {
+	if index >= run.start && index < run.end {
+		if index - run.start >= run.end - index - 1 do run.end = index
+		else do run.start = index + 1
+		// Pass 4 jumps from start to end. Zero is the only empty run outside the symbol range.
+		if run.start == run.end {
+			run.start = 0
+			run.end   = 0
+		}
+	}
+	if index >= run.current_start && index < run.current_end do run.current_start = index + 1
+}
+
+Signature_Parameters :: struct {
+	file:   File_Id,
+	fields: []Signature_Field,
+}
+
+record_argument :: proc(p: ^Program, type: Type_Id, name: string) -> (Poly_Binding, bool) {
+	declaration := p.types[type].declaration
+	if declaration == nil || declaration.poly_origin_sym == 0 do return {}, false
+	template  := &p.symbols[declaration.poly_origin_sym]
+	file      := p.files[template.file_index]
+	parameter := file.ast.nodes[template.decl_node].b
+	first     := declaration.poly_first_arg
+
+	for index := first; index < first + declaration.poly_arg_count && parameter != parser.NO_NODE; index += 1 {
+		if node_tok_text(p, template.file_index, file.ast.nodes[parameter].token) == name {
+			return {.name, type_id = p.poly_type_args[index], is_value = p.poly_arg_is_val[index], const_val = p.poly_arg_vals[index]}, true
+		}
+		parameter = file.ast.nodes[parameter].next
+	}
+
+	return {}, false
+}
+
+// An embedded record exposes its parameters through the same using edge as its fields.
+// Reject a name from two different instances. The order of the fields must not pick a type.
+record_member :: proc(p: ^Program, type: Type_Id, name: string) -> (Poly_Binding, bool) {
+	if type == TYPE_INVALID || u32(type) >= p.type_count do return {}, false
+	root := type
+	if p.types[root].kind == .Pointer && !p.types[root].is_multi do root = p.types[root].element_type
+	if binding, found := record_argument(p, root, name); found do return binding, true
+	if p.types[root].kind != .Struct do return {}, false
+	local: [8]Type_Id = ---
+	search := record_search_make(local, root)
+	defer record_search_release(&search)
+	result: Poly_Binding
+
+	for index := u32(0); index < search.types.count; index += 1 {
+		candidate := search.types.items[index]
+		if index != 0 {
+			if binding, found := record_argument(p, candidate, name); found {
+				if result.type_id != TYPE_INVALID do return {}, false
+				result = binding
+				continue
+			}
+		}
+		if !record_search_children(p, &search, candidate) do return {}, false
+	}
+
+	return result, result.type_id != TYPE_INVALID
+}
+
+// During signature resolution earlier parameter types exist before the body has locals.
+record_qualifier :: proc(p: ^Program, file: File_Id, name: string) -> Type_Id {
+	if p.signature_parameters != nil && p.signature_parameters.file == file {
+		for field in p.signature_parameters.fields {
+			if !field.named do continue
+			if node_tok_text(p, file, p.files[file].ast.nodes[field.node].token) == name do return field.type_id
+		}
+	}
+	body := p.active_bc
+	if body != nil && body.file_index == file {
+		if index := body_find_local_binding(body, name); index >= 0 {
+			binding := &body_bindings(body)[index]
+			if binding.is_scope_param do return TYPE_INVALID
+			return p.locals[binding.local_id].type_id
+		}
+	}
+	if type, found := lookup_poly_binding(p, name); found do return type
+	symbol := lookup_module_symbol_in_file(p, p.files[file].module_index, file, name)
+	if symbol == 0 || p.symbols[symbol].is_polymorphic do return TYPE_INVALID
+	if p.symbols[symbol].kind == .Type do return resolve_type_symbol(p, symbol)
+	if p.symbols[symbol].kind == .Global || p.symbols[symbol].kind == .Const do return p.symbols[symbol].type_id
+	return TYPE_INVALID
+}
+
+qualified_record_argument :: proc(p: ^Program, file: File_Id, qualifier, member: string) -> (Poly_Binding, bool) {
+	type := record_qualifier(p, file, qualifier)
+	return record_member(p, type, member)
+}
+
+// A type application in a type position has a Type_Named base. In an expression it has a call base.
+selected_record_argument :: proc(p: ^Program, file: File_Id, node: u32) -> (Poly_Binding, bool) {
+	source    := p.files[file]
+	selection := source.ast.nodes[node]
+	if !p.has_generic_records || selection.kind != .Expr_Selector || selection.a == parser.NO_NODE do return {}, false
+	base := source.ast.nodes[selection.a]
+	name := node_tok_text(p, file, selection.token)
+	if base.kind == .Expr_Ident {
+		return qualified_record_argument(p, file, node_tok_text(p, file, base.token), name)
+	}
+	if base.kind == .Expr_Selector {
+		symbol := namespace_reference(p, file, selection.a)
+		if symbol == 0 || p.symbols[symbol].kind != .Type || p.symbols[symbol].is_polymorphic do return {}, false
+		return record_member(p, resolve_type_symbol(p, symbol), name)
+	}
+	if base.kind == .Expr_Call && !call_names_parametric_type(p, file, source.module_index, selection.a) do return {}, false
+	if base.kind != .Type_Named && base.kind != .Expr_Call && base.kind != .Type_Of do return {}, false
+	type := resolve_type_node(p, file, selection.a)
+	return record_member(p, type, name)
+}
+
+check_record_parameter_names :: proc(p: ^Program, file: File_Id, node: u32) {
+	source := p.files[file]
+	record := source.ast.nodes[node]
+
+	for field := record.a; field != parser.NO_NODE; field = source.ast.nodes[field].next {
+		if source.ast.nodes[field].kind != .Field do continue
+		token := source.ast.nodes[field].token
+		name  := node_tok_text(p, file, token)
+
+		for parameter := record.b; parameter != parser.NO_NODE; parameter = source.ast.nodes[parameter].next {
+			if node_tok_text(p, file, source.ast.nodes[parameter].token) == name {
+				program_error(p, file, token, "record field conflicts with a parameter", "E6266")
+				break
+			}
+		}
+	}
+}
+
+record_argument_integer :: proc(p: ^Program, argument: Poly_Binding) -> Constant_Int {
+	if argument.is_value do return poly_integer_constant(p, argument.type_id, argument.const_val)
+	return Constant_Int {value = i64(argument.type_id), type_id = TYPE_TYPEID, ok = true}
+}
+
+bind_record_argument :: proc(p: ^Program, binding: ^u32, argument: Poly_Binding) -> (Type_Id, bool) {
+	if !argument.is_value {
+		if !bind_type_symbol(p, binding, argument.type_id) do return TYPE_INVALID, false
+		return TYPE_TYPEID, true
+	}
+	type := bind_comptime_value(p, binding, poly_value_constant(p, argument.type_id, argument.const_val))
+	return type, type != TYPE_INVALID
+}

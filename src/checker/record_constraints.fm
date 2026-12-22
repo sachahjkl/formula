@@ -1,0 +1,204 @@
+#module checker
+
+#import "std:collections"
+#import "std:lang/parser"
+#import "std:slice"
+
+// An alias preserves the identity of the template. Two modules can declare the same spelling.
+record_pattern_symbol :: proc(p: ^Program, file: File_Id, node: u32) -> u32 {
+	pattern := p.files[file].ast.nodes[node]
+	if pattern.kind != .Type_Named do return 0
+	name   := node_tok_text(p, file, pattern.token)
+	symbol := u32(0)
+	if pattern.a != 0 {
+		module, imported := lookup_import(p, file, node_tok_text(p, file, pattern.a - 1))
+		if !imported do return 0
+		symbol = lookup_module_symbol(p, module, name)
+	} else {
+		symbol = lookup_module_symbol_in_file(p, p.files[file].module_index, file, name)
+	}
+	if symbol == 0 || p.symbols[symbol].kind != .Type do return 0
+	return symbol
+}
+
+// A nominal constraint keeps the complete argument. Offsets and pointer conversions play no part in this search.
+// Visit each embedded type once, even in a diamond with exponentially many paths.
+Record_Search :: struct {
+	types: collections.Stack(Type_Id),
+	seen:  collections.Map(u32, bool),
+}
+
+record_search_make :: proc(buffer: []Type_Id, root: Type_Id) -> Record_Search {
+	types      := walk_stack_make(buffer)
+	buffer[0]   = root
+	types.count = 1
+	return {.types, seen = collections.map_make(u32, bool, 0, types.allocator)}
+}
+
+record_search_release :: proc(search: ^Record_Search) {
+	collections.stack_release(&search.types)
+	collections.map_destroy(&search.seen)
+}
+
+record_search_children :: proc(p: ^Program, search: ^Record_Search, parent: Type_Id) -> bool {
+	record := &p.types[parent]
+	if record.kind != .Struct do return true
+	ensure_type_layout(p, parent)
+	if p.table_full || p.parallel_abort || !record.layout_done || record.layout_check != .Idle do return false
+
+	for field in p.fields[record.first_field:record.first_field + record.field_count] {
+		if .Using not_in field.flags do continue
+		child := field.type_id
+		if p.types[child].kind != .Struct do continue
+		if slice.contains(search.types.items[:min(search.types.count, 8)], child) do continue
+		if search.types.count >= 8 {
+			if collections.map_has(&search.seen, u32(child)) do continue
+			if collections.map_set(&search.seen, u32(child), true) != .None {
+				_, _, _ = using_storage_error(p)
+				return false
+			}
+		}
+		if !collections.stack_push(&search.types, child) {
+			_, _, _ = using_storage_error(p)
+			return false
+		}
+	}
+
+	return true
+}
+
+// Inference can defer a reference until another argument binds its name. A constraint must then resolve exactly,
+// including the fixed parts of a nested application, before the candidate can enter a group or the instance cache.
+constraint_type :: proc(p: ^Program, file: File_Id, node: u32, bindings: []Poly_Binding) -> Type_Id {
+	saved      := save_compile_bindings(p)
+	p.active_bc = nil
+	defer {
+		restore_compile_bindings(p, &saved)
+		p.active_bc = saved.active_body
+	}
+
+	for binding in bindings {
+		if !push_poly_binding(p, file, p.files[file].ast.nodes[node].token, binding) do return TYPE_INVALID
+	}
+
+	errors   := suppress_begin(p)
+	resolved := resolve_type_node(p, file, node)
+	if !suppress_end(p, errors) do return TYPE_INVALID
+	return resolved
+}
+
+unify_constraint :: proc(p: ^Program, file: File_Id, node: u32, argument: Type_Id, bindings: []Poly_Binding, count: ^u32) -> bool {
+	if node == parser.NO_NODE || argument == TYPE_INVALID do return false
+	pattern := p.files[file].ast.nodes[node]
+	if pattern.kind == .Type_Interface do return unify_interface_constraint(p, file, pattern.a, argument, bindings, count)
+	if pattern.kind != .Type_Named {
+		if !unify_poly_type(p, file, node, argument, bindings, count, true) do return false
+		return constraint_type(p, file, node, bindings[:count^]) == argument
+	}
+
+	root    := type_default_concrete(p, argument)
+	symbol  := record_pattern_symbol(p, file, node)
+	generic := symbol != 0 && p.symbols[symbol].is_polymorphic
+	fixed   := TYPE_INVALID
+	if !generic {
+		fixed = constraint_type(p, file, node, bindings[:count^])
+		if fixed == TYPE_INVALID do return false
+		if fixed == root do return true
+		if p.types[fixed].kind != .Struct do return false
+	} else {
+		syntax_record_use(p, file, node, symbol)
+	}
+
+	local: [8]Type_Id = ---
+	search := record_search_make(local, root)
+	defer record_search_release(&search)
+	initial := count^
+	matched := false
+	trial   := bindings
+
+	for index := u32(0); index < search.types.count; index += 1 {
+		candidate := search.types.items[index]
+		if candidate == fixed do return true
+		declaration := p.types[candidate].declaration
+		if generic && record_matches_template(p, declaration, symbol) {
+			if !record_application(pattern) do return true
+			if matched && raw_data(trial) == raw_data(bindings) {
+				storage := parameter_list(p, Poly_Binding, len(bindings)) or_return
+				trial    = storage
+				_        = copy(trial[:initial], bindings[:initial])
+			}
+			used := initial
+			if unify_poly_type(p, file, node, candidate, trial, &used, true) && constraint_type(p, file, node, trial[:used]) == candidate {
+				if matched do return false
+				count^ = used
+				if index == 0 do return true
+				matched = true
+			}
+		}
+		if !record_search_children(p, &search, candidate) do return false
+	}
+
+	return matched
+}
+
+// A cached instance has already passed these checks on its final key.
+record_conditions_hold :: proc(p: ^Program, template: u32, types: []Type_Id, flags: []bool, values: []i64, file: File_Id, token: u32, failure: ^Interface_Failure) -> bool {
+	symbol := p.symbols[template]
+	source := p.files[symbol.file_index]
+	decl   := source.ast.nodes[symbol.decl_node]
+	has_constraints := false
+	parameter       := decl.b
+
+	for is_value in flags {
+		field := source.ast.nodes[parameter]
+		if !is_value && field.a != parser.NO_NODE && source.ast.nodes[field.a].c != parser.NO_NODE {
+			has_constraints = true
+			break
+		}
+		parameter = field.next
+	}
+
+	if !has_constraints && decl.d == parser.NO_NODE do return true
+	saved := save_compile_bindings(p, replace = true)
+	defer restore_compile_bindings(p, &saved)
+	parameter = decl.b
+
+	for type, index in types {
+		field   := source.ast.nodes[parameter]
+		binding := Poly_Binding {name = node_tok_text(p, symbol.file_index, field.token), type_id = type, is_value = flags[index], const_val = values[index]}
+		if !push_poly_binding(p, file, token, binding) do return false
+		parameter = field.next
+	}
+
+	p.poly_depth += 1
+	defer p.poly_depth -= 1
+	if has_constraints {
+		parameter = decl.b
+		bindings := p.poly_bindings[:p.poly_binding_count]
+
+		for binding in bindings {
+			field    := source.ast.nodes[parameter]
+			parameter = field.next
+			if binding.is_value || field.a == parser.NO_NODE do continue
+			constraint := source.ast.nodes[field.a].c
+			if constraint == parser.NO_NODE do continue
+			used := u32(len(bindings))
+			if !unify_constraint(p, symbol.file_index, constraint, binding.type_id, bindings, &used) {
+				if failure != nil do failure^ = { reason = .Constraint, name = binding.name }
+				program_error_named(p, file, token, "the type argument does not satisfy the constraint of ", binding.name, "", "E6114")
+				return false
+			}
+		}
+	}
+
+	for clause := decl.d; clause != parser.NO_NODE; clause = source.ast.nodes[clause].next {
+		value, ok := eval_const_int(p, symbol.file_index, clause)
+		if !ok || value == 0 {
+			if failure != nil do failure.reason = .Where
+			program_error_named(p, file, token, "the where clause of ", symbol.name, " does not hold for these arguments", "E6107")
+			return false
+		}
+	}
+
+	return true
+}

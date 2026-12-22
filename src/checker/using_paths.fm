@@ -1,0 +1,160 @@
+#module checker
+
+#import "std:collections"
+#import "std:slice"
+
+@(cold)
+using_storage_error :: proc(p: ^Program) -> (Type_Id, u32, bool) {
+	storage_error(p, p.place_file, p.place_token, "the checker cannot store the using search path", "E5004")
+	return TYPE_INVALID, 0, false
+}
+
+// Each pending record resumes at its next sibling with the loads of its own path.
+Using_Frame :: struct {
+	record:     Type_Id,
+	next_field: u32,
+	offset:     u32,
+	load_count: u32,
+}
+
+// A stored pointer is a possible result of a conversion, never a search edge.
+Projection_Template :: struct {
+	symbol:  u32,
+	pointer: bool,
+	volatile_pointer: bool,
+}
+
+projection_matches :: proc(p: ^Program, field: Type_Id, base: Type_Id, template: Projection_Template) -> bool {
+	if template.symbol == 0 do return field == base
+	candidate := &p.types[field]
+	if template.pointer {
+		if candidate.kind != .Pointer || candidate.is_multi || candidate.is_volatile != template.volatile_pointer do return false
+		candidate = &p.types[candidate.element_type]
+	}
+	return record_matches_template(p, candidate.declaration, template.symbol)
+}
+
+// A base conversion matches the declared type before unwrapping it. Only a
+// reference needs a permanent field. Structural checks only need its type.
+lookup_using_path :: proc(
+	p: ^Program,
+	root: Type_Id,
+	name: string,
+	allow_pointer: bool,
+	base: Type_Id = TYPE_INVALID,
+	reference: ^u32 = nil,
+	ambiguous: ^bool = nil,
+	template: Projection_Template = {},
+) -> (field_type: Type_Id, byte_offset: u32, found: bool) {
+	projecting := base != TYPE_INVALID || template.symbol != 0
+	frames: [8]Using_Frame = ---
+	offsets: [8]u32        = ---
+	pending := walk_stack_make(frames)
+	loads   := walk_stack_make(offsets)
+	defer collections.stack_release(&pending)
+	defer collections.stack_release(&loads)
+
+	layout := &p.types[root]
+	if layout.kind != .Struct && !(layout.kind == .Array && layout.is_soa) do return TYPE_INVALID, 0, false
+	// Keep the first types inline. Only the current path shrinks on backtracking.
+	first: [8]Type_Id = ---
+	first[0]  = root
+	count    := 1
+	overflow := collections.map_make(u32, bool, 0, pending.allocator)
+	defer collections.map_destroy(&overflow)
+	if !collections.stack_push(&pending, Using_Frame { record = root }) do return using_storage_error(p)
+
+	for pending.count != 0 {
+		frame  := &pending.items[pending.count - 1]
+		record := &p.types[frame.record]
+		if frame.next_field == 0 {
+			if !record.layout_done do ensure_type_layout(p, frame.record)
+			if p.table_full || p.parallel_abort || !record.layout_done || record.layout_check != .Idle do return TYPE_INVALID, 0, false
+		}
+		if frame.next_field == 0 && !projecting {
+			if index, matched := lookup_struct_field(p, frame.record, name); matched {
+				field_type  = p.fields[index].type_id
+				byte_offset = frame.offset + p.fields[index].offset
+				if reference != nil {
+					root_field := index if pending.count == 1 else layout.first_field + pending.items[0].next_field - 1
+					reference^  = register_using_field(p, name, field_type, byte_offset, loads.items[:loads.count], root_field) or_return
+				}
+				return field_type, byte_offset, true
+			}
+		}
+		if frame.next_field == record.field_count {
+			pending.count -= 1
+			if pending.count != 0 do loads.count = pending.items[pending.count - 1].load_count
+			continue
+		}
+
+		field := &p.fields[record.first_field + frame.next_field]
+		frame.next_field += 1
+		if projecting {
+			if .As_Field not_in field.flags do continue
+			if projection_matches(p, field.type_id, base, template) {
+				if found {
+					if ambiguous != nil do ambiguous^ = true
+					return TYPE_INVALID, 0, false
+				}
+				field_type  = field.type_id
+				found       = true
+				byte_offset = frame.offset + field.offset
+				// A second path can share any suffix of the first one.
+				// Search each record at most once more after the first match.
+				count = 0
+				if overflow.count != 0 do collections.map_clear(&overflow)
+				continue
+			}
+			if p.types[field.type_id].kind != .Struct do continue
+		} else if .Using not_in field.flags do continue
+
+		child := type_unwrap_distinct(p, field.type_id)
+		load  := allow_pointer && p.types[child].kind == .Pointer && !p.types[child].is_multi
+		if load do child = type_unwrap_distinct(p, p.types[child].element_type)
+		if p.types[child].kind != .Struct || slice.contains(first[:count], child) do continue
+		if count < len(first) {
+			first[count] = child
+			count       += 1
+		} else {
+			if collections.map_has(&overflow, u32(child)) do continue
+			if collections.map_set(&overflow, u32(child), true) != .None do return using_storage_error(p)
+		}
+
+		offset := frame.offset + field.offset
+		if load && reference != nil && !collections.stack_push(&loads, offset) do return using_storage_error(p)
+		if !collections.stack_push(&pending, Using_Frame {
+				record     = child,
+				offset     = 0 if load else offset,
+				load_count = loads.count,
+			}) do return using_storage_error(p)
+	}
+
+	return field_type, byte_offset, found
+}
+
+lookup_struct_field_deep :: proc(p: ^Program, struct_type: Type_Id, name: string) -> (field_type: Type_Id, byte_offset: u32, found: bool) {
+	return lookup_using_path(p, struct_type, name, false)
+}
+
+lookup_struct_field_deep_any :: proc(p: ^Program, struct_type: Type_Id, name: string) -> (field_type: Type_Id, byte_offset: u32, found: bool) {
+	return lookup_using_path(p, struct_type, name, true)
+}
+
+as_field_offset :: proc(p: ^Program, destination, source: Type_Id, ambiguous: ^bool = nil) -> (u32, bool) {
+	if source == destination || source == TYPE_INVALID || destination == TYPE_INVALID || destination == TYPE_ANY do return 0, false
+	root   := source
+	target := destination
+	if p.types[source].kind == .Pointer {
+		from := &p.types[source]
+		to   := &p.types[destination]
+		if to.kind != .Pointer || from.is_multi || to.is_multi || (from.is_volatile && !to.is_volatile) do return 0, false
+		root   = from.element_type
+		target = to.element_type
+	}
+	if root == target || p.types[root].kind != .Struct do return 0, false
+	if !p.types[root].layout_done do ensure_type_layout(p, root)
+	if !p.types[root].has_as_fields do return 0, false
+	_, offset, matched := lookup_using_path(p, root, "", false, target, ambiguous = ambiguous)
+	return offset, matched
+}

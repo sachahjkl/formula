@@ -1,12 +1,33 @@
 # Visual groups in source
 
+An identifier can contain a backslash and one or more ASCII spaces between
+identifier bytes. Each break must stay on one line. Reject split keywords.
+The name excludes every break. Keep one token over the entire spelling:
+diagnostics, selection, highlighting and replacement use that range.
+FMDB stores the original spelling and derives the same name on replay.
+
+Align common underscore suffixes in consecutive declarations. When a
+one-column gap cannot hold a break, move the suffix column two places
+to the right. Keep explicit breaks and leave other words alone. Compare
+identifier names when verifying the output.
+
 Align the equals sign of adjacent assignments at the same indentation.
 Include declarations, compound assignments and record initializers. A blank
 line, standalone comment or unrelated statement ends a group. Do not treat
 comparisons, named arguments or operators inside literals as assignments.
 
 Align field types in a struct. Split a group if alignment adds more than
-eight spaces. Keep the author's line breaks and argument groups in calls.
+eight spaces. Check this limit again after aligning suffixes. An explicit
+break can widen one name without forcing its neighbors to use the same gap.
+Keep the author's line breaks and argument groups in calls.
+
+Use the parsed operator forms to decide spacing. Keep one space after
+`operator`, join the tokens in `[]`, `[]=` and `*[]`, and join an explicit
+operator to its opening parenthesis. Keep any comment or line break
+between those tokens. Use the same rule for a reference in `#poke_name`.
+Keep the comma in a one-argument explicit call: it distinguishes the call
+from an infix expression on a value named `operator`. Use ordinary spacing
+for that value and exclude operator names from assignment alignment.
 
 Separate a type name from its opening brace in declarations and literals.
 Separate a procedure body from the no-return marker `!` as well.
@@ -43,10 +64,15 @@ memory so editors can inspect unsaved files. Only the resolver reads the disk.
 Use `std:text/glob` for path patterns and the standard path operations.
 Keep Formula defaults and diagnostic IDs out of the library.
 
-Resolve standard EditorConfig properties for each source path before dispatch.
+Resolve EditorConfig properties for each source path before dispatch.
 Read each directory once per run. Pass values to workers, not mutable configuration.
 All modes use the same settings. A nearer file or later matching section overrides
 individual properties. Stop at `root = true`. An unset property uses the formatter default.
+
+Set `formula_align_identifier_suffixes = false` to prevent automatic
+identifier breaks. Keep explicit breaks and measure their written widths
+when aligning assignments and field types. Keep all other formatting rules.
+Enable suffix alignment by default, including after `true` or `unset`.
 
 Keep tabs, LF, trimmed line ends and a final newline by default. Use spaces
 for alignment after indentation. A tab advances to the next tab stop.

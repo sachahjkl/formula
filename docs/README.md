@@ -69,6 +69,13 @@ The comparison never changes the program. These counts do not predict execution 
 Preview with `formula fmt src`. Write the result with `formula fmt -w src`.
 Run `formula fmt --check .` in CI. Use `formula --threads 4 fmt --check .` to limit parallel work.
 
+Within an identifier, a backslash followed by one or more spaces can align a suffix on the same line.
+`start\  _index` and `start_index` refer to the same name.
+The formatter aligns matching suffixes in consecutive declarations. A blank line ends the group.
+Set `formula_align_identifier_suffixes = false` in `.editorconfig` to keep names contiguous.
+The formatter preserves existing breaks and still aligns assignments and field types.
+Keep keywords in one piece. A tab or line break cannot split a name.
+
 Put `// fmt:skip` on its own line to preserve the next line.
 For a region, put `// fmt:off` before it and `// fmt:on` after it.
 Use a separate line for each directive. An unmatched directive stops the formatter from writing that file.
@@ -149,6 +156,7 @@ Groups override EditorConfig. Individual switches override groups. The last choi
 | A0002 | Value overwritten before a read | warning |
 | A0003 | Unused import | warning |
 | A0004 | Unreachable statement | warning |
+| A0005 | Call to a deprecated procedure | warning |
 | A1001 | Use `.x` for `x = x` in a record | none |
 | A1002 | Use `typeid_of(x)` for `typeid_of(type_of(x))` | none |
 | A1003 | Infer an array literal from its elements or destination | none |
@@ -322,6 +330,38 @@ An assignment with `=` or a compound operator cannot write to a type name. A mut
 
 A multiple assignment evaluates the right-hand values once, from left to right. It then evaluates and writes each target from left to right. Each value must be assignable to its target's type, including a `bit_field` member.
 
+#### Set initial values and check results
+
+A field initializer supplies the value when a literal omits that field.
+A named result starts at its declared initial value. A partial return sets the first results in order.
+A bare return keeps the current results. A deferred statement can still change them before the caller receives them.
+
+```formula
+#module result_defaults
+
+Status :: enum u8 #specified { Missing = 1, Ready = 2 }
+Item :: struct { quantity: int = 1, price: int = 21 }
+
+quote :: proc(available: bool) -> (total: int = 0, status: Status = .Missing) #no_context #must {
+	if !available do return
+	item := Item {quantity = 2}
+	return item.quantity * item.price, .Ready
+}
+
+main :: proc() {
+	total, status := quote(false)
+	assert(total == 0 && status == .Missing)
+	total, status = quote(true)
+	assert(total == 42 && status == .Ready)
+	assert(type_info(Status).specified)
+}
+```
+
+- `#must` requires every result. Even `_` is an error. With `@(require_results)`, an explicit discard is valid.
+- `#no_context` selects `proc "contextless"`. Do not combine it with a conflicting convention.
+- `#specified` requires a value for every enum member. `type_info(Status).specified` reports the marker.
+- Add `#deprecated "use newer"` after a procedure signature to issue `A0005` at a call. The reason is optional.
+
 ### Types
 
 ```formula
@@ -350,10 +390,83 @@ main :: proc() {
 `Vector{.y, .x}` means `Vector{y = y, x = x}`. Each field takes the local value with the same name. The order does not matter.
 If a name also matches a positional enum member, write `x = x` for the field or `Axis.x` for the enum member.
 
+Use `#packed` to remove padding. Use `#place field` to put the next declaration at an existing field's offset.
+For a set of flags, declare an enum of bit positions and use `bit_set[Enum]`.
+
 Named `struct` declarations are nominal. Unnamed `struct { ... }` types share structural identity when their field names, types, order, and layout flags match.
+Give each direct field a different name. Use `_` for padding.
+Use `#align(N)` to increase the alignment. Choose a positive power of two that fits in `u32`.
+The size of a type includes its final padding and any union tag. It cannot exceed 4,294,967,295 bytes.
+A value cannot contain itself. Use a pointer for recursive links, as in `Node :: struct { next: ^Node }`.
+An enum member can use the size of its backing type. The index range of the enum requires all its members.
+
+Type constructors can nest to 256 levels. An alias keeps the nesting depth of the type it names.
+A procedure type adds one level around its parameters and results. A named record starts a separate type.
+
+#### Choose a numeric type
+
+An integer literal can have up to 128 bits of magnitude.
+Two untyped integer constants use signed 128-bit arithmetic.
+An implicit conversion checks the full value before it narrows or rounds.
+For example, the largest `u128` exceeds the finite range of `f32`.
+A floating-point variable or parameter gives `1 / 2` a floating-point context.
+An explicit conversion first evaluates its operand. Thus `f32(1 / 2)` converts the integer zero.
+For a fraction, write `f32(1.0 / 2)`.
+
+```formula
+#module numeric_bounds
+
+Maximum :: 340282366920938463463374607431768211455
+single :: proc(value: f32) -> f32 { return value }
+
+main :: proc() {
+	high: u128 = Maximum
+	low: i128 = -170141183460469231731687303715884105728
+	assert(high == u128(-1))
+	assert(low == min(i128))
+	assert(~3 == -4)
+	assert(~u8(3) == 252)
+	#assert(!compiles(single(Maximum)))
+	#assert(!compiles(single(int(2))))
+	assert(single(2) == 2.0)
+	half: f32 = 1 / 2
+	assert(half == 0.5 && single(1 / 2) == 0.5)
+	assert(f32(1 / 2) == 0.0 && f32(1.0 / 2) == 0.5)
+}
+```
+
+Unary `~` complements every bit. For a mask of a specific width, give the operand that type.
+Binary `~` computes exclusive OR. Use `^T` for a pointer to `T`.
+
+#### Rotate an integer
+
+Use `<<<` to rotate left and `>>>` to rotate right. Both have the precedence of shifts.
+Bits that leave one end enter the other end, including the sign bit.
+The count wraps at the width of the left operand. A full turn preserves every bit.
+Use an unsigned count or a nonnegative untyped integer constant.
+
+```formula
+#module rotations
+
+Wheel :: struct { bits: u8 }
+
+operator <<< :: (wheel: Wheel, count: uint) -> Wheel {
+	return Wheel {wheel.bits <<< count}
+}
+
+main :: proc() {
+	value := u8(0x81)
+	assert(value <<< 1 == 3)
+	assert(value >>> 1 == 0xC0)
+	assert(value <<< 8 == value)
+	assert(i8(-128) >>> 1 == 64)
+	assert((Wheel {value} <<< 9).bits == 3)
+}
+```
 
 ### Arrays, columns and updates
 
+An array length must fit in `u32`, even for zero-sized elements.
 Write `values := [1, 2, 3]` for a `[3]int`. Choose `u8.[1, 2, 3]` for bytes.
 A fixed destination supplies the element type and requires the exact length.
 Use an explicit element type for an empty array. In `[u8(1), 2]`, both elements are bytes. `[u8(1), 256]` fails because `256` does not fit.
@@ -389,6 +502,7 @@ main :: proc() {
 ```
 
 - `for rows` evaluates the collection once. `it` and `it_index` belong to the innermost implicit loop. A Boolean condition runs on each iteration.
+- `for &rows do it.count += 1` updates each row in place. `for (&rows)` passes a pointer to the array and copies each row.
 - A zip stops at the shortest input. A column view keeps the row stride and aliases the original fields.
 - Decomposition copies a fixed tail. A slice borrows storage. Bulk assignment requires equal lengths and permits exact aliases. Partial overlap traps before any write.
 - `find &row` borrows the first match or returns `nil`. Keep its storage alive. For copies or aggregates, use `std:slice` (`first`, `last`, `count`, `argmin`, `argmax`).
@@ -418,6 +532,45 @@ main :: proc() {
 
 `defer` runs the check when `main` exits, after the loop fills the array. Multiple deferred statements run in reverse order. If a call ends in a Boolean or error result, `or_return` propagates failure to the caller. For example, `value := parse(text) or_return` binds `value` only on success.
 
+A switch on an enum checks all cases unless you specify `#partial` or provide a default.
+Use `fallthrough` to continue into the following case.
+Use `#reverse for` for a reverse traversal. Use `for &item in values` to write the original elements.
+`for &values` binds `it` by reference. In `for (&values)`, the loop receives a pointer and copies each element.
+
+#### Define an iterator
+
+The compiler first looks for `for_expansion` in the caller's module.
+For a record, it also checks the module that declares the record.
+To choose an expansion explicitly, write `for :name element, index in source` or qualify the name with an import alias.
+
+```formula
+#module filtered_digits
+
+Digits :: struct { values: [6]int }
+for_expansion :: proc(digits: Digits, body: Code, flags: For_Flags) #expand {
+	#assert(flags == For_Flags.NONE)
+	for it, it_index in digits.values {
+		if it == 5 do continue
+		#insert body
+	}
+}
+
+main :: proc() {
+	digits := Digits {{5, 1, 5, 2, 5, 3}}
+	number, indices := 0, 0
+	for digit, index in digits {
+		number = number * 10 + digit
+		indices = indices * 10 + index
+	}
+	assert(number == 123 && indices == 135)
+}
+```
+
+The caller evaluates the collection once. At `#insert`, the expansion supplies `it` and `it_index`.
+Here the iterator skips each 5 and keeps the original indices 1, 3 and 5.
+The assertion rejects references and reverse iteration. To support them, handle the `POINTER` and `REVERSE` bits of `For_Flags`.
+Use the loop post statement for updates that must run after `continue`.
+
 ### Polymorphism
 
 ```formula
@@ -446,6 +599,253 @@ main :: proc() {
 The implicit view requires a writable fixed array with the same element type. It does not extend the lifetime of the array.
 
 The compiler generates one instance per distinct set of type arguments. `where` restricts the allowed types. `$T/interface S` requires a struct with every field of `S`, directly or through `using`.
+
+#### Infer an instance, keep its owner or check its fields
+
+```formula
+#module table_views
+
+Hash_Table :: struct (K: typeid, V: typeid) { key: K, value: V }
+Cache :: struct { hits: int, using table: Hash_Table(int, string) }
+Match :: struct { value: string, key: int }
+
+lookup :: proc(t: Hash_Table, key: t.K) -> t.V {
+	assert(t.key == key)
+	return t.value
+}
+
+reset :: proc(t: ^Hash_Table) { t.value = {} }
+owner :: proc(t: $T / Hash_Table) -> T { return t }
+view :: proc(t: $T / interface Hash_Table($K, $V), key: K) -> V {
+	assert(t.key == key)
+	return t.value
+}
+
+main :: proc() {
+	entry := Cache {3, {42, "ok"}}
+	assert(lookup(entry.table, 42) == "ok")
+	assert(owner(entry).hits == 3)
+	assert(view(Match {"ok", 42}, 42) == "ok")
+	#assert(!compiles(owner(Match {})))
+	#assert(!compiles(lookup(entry.table, "42")))
+	reset(&entry.table)
+	assert(entry.value == "")
+}
+```
+
+| Parameter | What the procedure receives |
+| --- | --- |
+| `t: Hash_Table` | An instance. `t.K` and `t.V` give its argument types. |
+| `t: ^Hash_Table` | A pointer to an instance. A write through the pointer changes the table. |
+| `t: $T / Hash_Table` | The complete type `T`. An embedded table reached through `using` qualifies. |
+| `t: $T / interface Hash_Table($K, $V)` | The complete type `T` with matching visible fields. The field order can differ. |
+
+Each bare template occurrence infers its own instance. Repeat a binding to require the same type.
+`$T / interface Hash_Table` infers the argument types privately. Write `($K, $V)` to expose both names.
+An interface checks the constraints of the resulting instance. Missing or conflicting arguments fail the match.
+
+`using` promotes names. Use `#as` to allow a conversion to an embedded field.
+For example, `using #as point: Position(int)` also lets `^Position` receive the address of `point`.
+A value conversion copies the field. A pointer conversion keeps its address, including a nonzero offset.
+A null pointer stays null. Two matching paths make the conversion ambiguous.
+`type_info(T).fields[i].is_as` reports the marker.
+
+#### Fix some arguments of a record
+
+```formula
+#module buffers
+
+Buffer :: struct (E: typeid, N: int = 4) #modify {
+	if N < 4 do N = 4
+	return true
+} where N <= 32 {
+	data: [N]E,
+	full :: proc(count: int) -> bool { return count == N },
+	next: ^#this,
+}
+
+Small :: #bake_arguments Buffer(N = 2)
+Row :: Small(E = i32)
+#assert(Row == Buffer(N = 4, E = i32))
+#assert(Row == Buffer(i32))
+#assert(!compiles(Small(i32, N = 5)))
+#assert(!compiles(Buffer(i32, 33)))
+
+main :: proc() {
+	row: Row
+	row.data[0] = 42
+	assert(row.N == 4 && Row.full(len(row.data)))
+	assert(row.data[0] == 42 && row.next == nil)
+}
+```
+
+`#bake_arguments(Buffer, N = 2)` and `#bake_arguments Buffer(N = 2)` fix the same parameter.
+Positional arguments fill the remaining slots. A fixed slot cannot receive a second argument.
+A default can use earlier parameters. The final arguments after `#modify` determine the instance, its fields and its `where` check.
+A `#modify` block or predicate can return a boolean or a boolean with a reason.
+
+`Row.E` and `row.N` read the instance arguments. Constants, nested types and procedures in a record use no field storage.
+A member procedure takes its receiver explicitly. In a field type, `#this` denotes the enclosing instance.
+Use `#poke_name Entity sum` to make `Entity.sum` available in the requesting module.
+The original declaration keeps its access rules.
+
+#### Specialize a procedure or lambda
+
+```formula
+#module specialization
+
+add :: (a, b) => a + b
+add_ten :: #bake_arguments add(a = 10)
+identity :: proc(x: $T) -> T { return x }
+copy_int :: #bake_constants identity(T = int)
+value_of :: proc($number: T, $T: typeid) -> T { return number }
+
+calculate :: proc($$value: int) -> int {
+	#if is_constant(value) {
+		return add_ten(value)
+	} else {
+		return value * 2
+	}
+}
+
+main :: proc() {
+	number := 21
+	assert(calculate(32) == 42)
+	assert(calculate(number) == 42)
+	assert(copy_int(number) == 21)
+	#assert(!compiles(copy_int("21")))
+	assert(value_of(0x80 <<< 1, u8) == 1)
+	#assert(!compiles(value_of(256, u8)))
+}
+```
+
+The compiler binds type arguments before checking dependent constants. In `value_of(0x80 <<< 1, u8)`, the second argument sets the rotation width to eight bits.
+
+- `#bake_arguments` binds declared arguments such as `a`. A later call supplies the remaining arguments.
+- `#bake_constants` binds inferred names such as `T` in `x: $T`. In `$T: typeid`, `T` is a declared argument.
+- `$value` requires a constant. `$$value` specializes a constant and keeps a dynamic argument in the runtime signature.
+- `is_constant(expr)` checks without executing the expression. Unlike `compiles`, it reports errors in the expression.
+
+A lambda infers its parameter types from a call or an expected procedure type.
+An expression supplies its result. A block can return multiple values.
+For recursion, use `#this`. Without an expected signature, establish the result type before the recursive call.
+Use an explicit closure to capture a runtime local.
+
+#### Declare a free operator
+
+```formula
+#module vectors
+
+Vector2 :: struct { x, y: f32 }
+
+operator * :: (v: Vector2, factor: f32) -> Vector2 #symmetric {
+	return Vector2 {v.x * factor, v.y * factor}
+}
+
+main :: proc() {
+	v := Vector2 {20, 1}
+	assert(v * 2.0 == 2.0 * v)
+	assert(v * 2 == 2 * v)
+	assert(operator *(2, v) == Vector2 {40, 2})
+	scale := 2
+	#assert(!compiles(v * scale))
+	#assert(!compiles(scale * v))
+	assert((f32(scale) * v).x == 40)
+}
+```
+
+At least one operand must be a structure. Declare the operator at module scope, with or without `proc` after `::`.
+A value operator returns one result. A comparison returns `bool`.
+Candidates come from the caller's module and the modules of the operands. The result type cannot resolve an ambiguity.
+A `#as` conversion cannot introduce an operator.
+
+`#symmetric` permits either order. The compiler prefers an exact match, even in reverse order.
+For equal matches, it prefers the written order. Each operand runs once, from left to right.
+Use `operator -(a, b)` for a binary call. Use `-a` or `operator -(a,)` for unary minus.
+A typed integer needs a conversion to a floating-point parameter. The integer literal `2` can take that parameter type.
+
+A free operator can widen an integer when its parameter can hold every value of the source type.
+For example, `i64` accepts `i8` and `u32`. It cannot hold every `u64`.
+An operator can also widen `f32` to `f64`. Two matching widenings in the same order are ambiguous.
+Ordinary calls and assignments require an explicit conversion for these changes of type.
+
+```formula
+#module distances
+
+Distance :: struct { steps: i64 }
+
+operator + :: (start: Distance, count: i64) -> Distance #symmetric {
+	return Distance {start.steps + count}
+}
+
+main :: proc() {
+	start := Distance {40}
+	step := u32(2)
+	assert((start + step).steps == 42)
+	assert((i8(-2) + start).steps == 38)
+	#assert(!compiles(start + u64(2)))
+}
+```
+
+#### Update an indexed value
+
+```formula
+#module item_updates
+
+Quantity :: struct { count: int }
+Shelf :: struct { items: [2]Quantity }
+
+operator + :: (item: Quantity, amount: int) -> Quantity {
+	return Quantity {item.count + amount}
+}
+
+operator [] :: (shelf: Shelf, slot: int) -> Quantity {
+	return shelf.items[slot]
+}
+
+operator []= :: (shelf: ^Shelf, slot: int, item: Quantity) {
+	shelf.items[slot] = item
+}
+
+operator *[] :: (shelf: ^Shelf, slot: int) -> ^Quantity {
+	return &shelf.items[slot]
+}
+
+operator *= :: (shelf: ^Shelf, factor: int) {
+	for &item in shelf.items do item.count *= factor
+}
+
+main :: proc() {
+	shelf: Shelf
+	store :: #procedure_of_call operator []=(&shelf, 0, Quantity {1})
+	assert(shelf[0].count == 0)
+	store(&shelf, 0, Quantity {12})
+	shelf[0] += 2
+	item := &shelf[0]
+	shelf *= 3
+	assert(item == &shelf.items[0] && item.count == 42)
+}
+```
+
+- `[]` reads an element. `[]=` takes a pointer to the container and stores an element.
+- `*[]` returns an address. Use it for `&shelf[0]`, a write to `shelf[0].count` or an atomic update.
+- `*=` takes a pointer to the receiver and returns no result. Call it explicitly with `operator *=(&shelf, 3)`.
+- If no `+=` matches, `shelf[0] += 2` uses `+`. Its result must have the element type.
+  An ambiguous `+=` is an error. An explicit `operator +=` call requires a declaration of `+=`.
+
+The compiler evaluates the container and index once. It reads the element before it evaluates the right operand.
+Then it applies the operation and stores the result through `[]=`.
+A read followed by a store cannot guarantee an atomic update. An atomic element needs `*[]` for that operation.
+
+#### Extend a module in one importer
+
+Use `#poke_name Math dot_product;` to add a procedure to the named group in an imported instance of `Math`.
+A public alias such as `Math.dot` sees the same overloads.
+Use `#poke_name Hash_Table operator==;` to expose the visible equality operators to that instance of `Hash_Table`.
+Its generic procedures and expansions can then compare keys with the imported equality.
+Other importers keep their own overloads. File-private operators retain their visibility.
+
+[See the complete example](../examples/jai_operators/main.fm) for both injections, a generic square and complex arithmetic.
 
 ### The implicit context
 
@@ -504,6 +904,75 @@ The loop index follows the filtered order. `field.index` identifies the original
 To generate a whole block, return `Code` from `#code { ... }` and use `#insert derive_decoder(T)` in the caller.
 For a closed union, use an exhaustive switch expression. Include `case nil` when the type permits it.
 See the [decoder example](../tests/generated_decoder.fm).
+
+#### Inspect a call
+
+```formula
+#module inspect_calls
+
+next :: proc(counter: ^int) -> int {
+	counter^ += 1
+	return counter^
+}
+
+identity :: proc(value: $T) -> T { return value }
+
+spelling :: proc(value: int, call := #caller_code) -> string #expand {
+	#assert(len(call.arguments) == 1)
+	return call.arguments[0].text
+}
+
+main :: proc() {
+	count := 0
+	selected :: #procedure_of_call identity(next(&count))
+	assert(count == 0 && selected(42) == 42)
+	assert(spelling(next(&count)) == "next(&count)")
+	assert(count == 1)
+}
+```
+
+`#procedure_of_call` selects the concrete procedure without executing the call or its arguments.
+It can select a procedure with no result, such as a setter.
+Pass only the remaining runtime arguments to that procedure. An expansion has no procedure address.
+`#procedure` gives the name of the current procedure.
+
+In an expansion, a parameter with the default `#caller_code` receives the original call as `Code`.
+`len(call.arguments)` counts supplied arguments. A constant index selects an expression in source order.
+`.text` gives the source text of the expression without its argument label. An omitted default has no entry.
+
+#### Run code during checking
+
+```formula
+#module compile_time_state
+
+#no_reset prepared := 0
+scratch := 1
+
+factorial :: proc(n: int) -> int {
+	if n <= 1 do return 1
+	return n * #this(n - 1)
+}
+
+#run {
+	assert(#compile_time)
+	prepared = 7 * factorial(3)
+	scratch = 0
+}
+
+main :: proc() {
+	assert(!#compile_time)
+	assert(prepared == 42 && scratch == 1)
+	assert(len(#filepath) > 0)
+}
+```
+
+A standalone `#run` block executes during checking, even inside a procedure that the program never calls.
+The block can use constants and its own locals. It cannot read a runtime local from the enclosing procedure.
+`#compile_time` distinguishes compile-time execution. `#filepath` gives the directory of `#file` after path remapping.
+
+An ordinary global starts each evaluation and native execution with its declared value.
+Prefix a mutable module variable with `#no_reset` to retain its last successful compile-time value at startup.
+Later evaluations see the retained value, including explicit zeros. A failed evaluation publishes no change.
 
 ### Typed compile-time notes (`@(...)`)
 
@@ -628,6 +1097,24 @@ area :: proc(size: geometry.Vector) -> f32 {
 Put `Vector :: struct { x, y: f32 }` after `#module geometry` in `geometry/vector.fm`. Save the example in `game.fm` next to the `geometry` directory. Run `formula check game.fm`.
 
 All `.fm` files in a module directory share the same `#module` header. The default import name is the module name. To choose another name, write `square :: #import "shapes:square"`. For compiler intrinsics, use `#import "base:intrinsics"`.
+
+#### Pass arguments to a module
+
+Put `#module_parameters(SKIP: int)` after `#module vectors`.
+The first argument list selects an instance. Equal argument values share declarations and global state.
+Defaults can use earlier parameters. Different arguments give each instance its own types and variables.
+
+The [vector example](../examples/jai_vector/main.fm) imports the [same module](../examples/jai_vector/vectors/vector.fm) twice:
+
+- `digits :: #import "vectors" (SKIP = 5)` keeps 4 and 2.
+- `other :: #import "vectors" (SKIP = 2)` keeps 5, 4 and 5.
+
+Run `formula run examples/jai_vector/main.fm`. The program checks both sequences and exits with status 42.
+The example also checks that a partial specialization and a direct application produce the same type after `#modify`.
+
+An optional second list sets program parameters, as in `#module_parameters(STEP: int)(TRACE := false)`.
+Write `counter :: #import "counter" (STEP = 2)(TRACE = true)` to supply both lists.
+All explicit values for one program parameter must agree across imports.
 
 ## Compiler tests
 

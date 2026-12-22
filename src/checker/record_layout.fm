@@ -1,0 +1,244 @@
+#module checker
+
+#import "std:lang/lexer"
+#import "std:lang/parser"
+#import "std:memory"
+
+STRUCT_FIELD_HASH_MIN_FIELDS :: 12
+
+@(private)
+prepare_record :: proc(p: ^Program, record: ^Type_Info, file: File_Id, node: u32) -> bool {
+	if record.kind_data.record.fields_collected do return true
+	declaration := p.files[file].ast.nodes[node]
+	alignment   := record.kind_data.record.explicit_align
+	if alignment == 0 && declaration.kind == .Decl_Struct {
+		alignment = layout_alignment(p, file, declaration.c) or_return
+	}
+	fields: Struct_Field_Buffer
+	struct_field_buffer_init(&fields)
+	collect_struct_fields(p, file, declaration.a, &fields)
+	if p.table_full || p.parallel_abort do return false
+	program_set_place(p, file, declaration.token)
+	record.is_packed    = record.is_packed || (declaration.flags & parser.NODE_FLAG_PACKED) != 0
+	record.is_raw_union = record.is_raw_union || (declaration.flags & parser.NODE_FLAG_RAW_UNION) != 0
+	record.kind_data.record.explicit_align = alignment
+	return record_fields(p, record, &fields)
+}
+
+// A small record uses its declaration order as the index. The same search also
+// serves records whose index cannot fit in the shared u32 slot address space.
+record_index_init :: proc(p: ^Program, record: ^Type_Info, count: int) -> bool {
+	record.kind_data.record.field_hash_mask = 0
+	if count < STRUCT_FIELD_HASH_MIN_FIELDS do return true
+	capacity := 32
+
+	for capacity < count * 2 do capacity <<= 1
+
+	base := int(p.field_hash_count)
+	end  := base + capacity
+	if end > U32_MAX do return true
+	if end > len(p.field_hash_slots) {
+		reserved := max(4096, len(p.field_hash_slots))
+
+		for reserved < end do reserved *= 2
+
+		slots, ok := memory.arena_allocate_slice_uninitialized(p.arena, u32, reserved)
+		if !ok {
+			storage_error(p, p.place_file, p.place_token, "the checker cannot allocate the field index", "E5004")
+			return false
+		}
+
+		for index in 0..<base do slots[index] = p.field_hash_slots[index]
+
+		p.field_hash_slots = slots
+	}
+
+	for index in base..<end do p.field_hash_slots[index] = 0
+
+	record.kind_data.record.field_hash_offset = u32(base)
+	record.kind_data.record.field_hash_mask   = u32(capacity - 1)
+	p.field_hash_count = u32(end)
+	return true
+}
+
+// On a miss, return the insertion slot. During construction only earlier fields are visible.
+record_field_probe :: proc(p: ^Program, record: ^Type_Info, name: string) -> (position: u32, found: bool) {
+	if record.kind == .Struct && name == "_" do return 0, false
+	if record.kind == .Struct && record.kind_data.record.field_hash_mask != 0 {
+		mask := record.kind_data.record.field_hash_mask
+		base := record.kind_data.record.field_hash_offset
+		slot := hash_finalize_u32(hash_string_u64(name)) & mask
+
+		for {
+			entry := p.field_hash_slots[base + slot]
+			if entry == 0 do return base + slot, false
+			if p.fields[entry - 1].name == name do return entry - 1, true
+			slot = (slot + 1) & mask
+		}
+	}
+
+	for index in record.first_field..<record.first_field + record.field_count {
+		if p.fields[index].name == name do return index, true
+	}
+
+	return 0, false
+}
+
+record_field_metadata_matches :: proc(p: ^Program, field: ^Field_Info, file: File_Id, node: u32) -> bool {
+	source := p.files[file].ast.nodes
+	member := source[node]
+	notes  := parser.attribute_notes(source, member.attribute_metadata)
+	if field.metadata == nil do return member.c == 0 && notes == parser.NO_NODE
+	if field.metadata.note_list != notes || (notes != parser.NO_NODE && field.file_index != file) do return false
+	if member.c == 0 do return len(field.metadata.tag) == 0
+	tag, ok := lexer.unescape_string(node_tok_text(p, file, member.c), memory.arena_allocator(p.arena))
+	return ok && tag == field.metadata.tag
+}
+
+record_fields :: proc(p: ^Program, record: ^Type_Info, fields: ^Struct_Field_Buffer) -> bool {
+	for type in fields.types[:fields.count] {
+		if !type_id_valid(p, type) || p.types[type].layout_check == .Failed do return false
+	}
+
+	first, reserved := field_add(p, u32(fields.count))
+	if !reserved || !record_index_init(p, record, fields.count) do return false
+	record.first_field = first
+	record.field_count = 0
+
+	for index in 0..<fields.count {
+		file   := fields.files[index]
+		nodes  := p.files[file].ast.nodes
+		member := nodes[fields.nodes[index]]
+		program_set_place(p, file, member.token)
+		name := node_tok_text(p, file, member.token)
+		slot, duplicate := record_field_probe(p, record, name)
+		if duplicate {
+			program_error_named(p, file, member.token, "the structure already has a field ", name, "", "E6184")
+			return false
+		}
+		flags := struct_field_flags(member.flags)
+		if .As_Field in flags do record.has_as_fields = true
+		target := u32(0)
+		if .Placed in flags {
+			record.has_placed_fields = true
+			if member.d != 0 {
+				previous, found := record_field_probe(p, record, node_tok_text(p, file, member.d - 1))
+				if !found {
+					program_error(p, file, member.d - 1, "unknown field in #place directive", "E6006")
+					return false
+				}
+				target = previous + 1
+			}
+		}
+		tag := ""
+		if member.c != 0 {
+			value, ok := lexer.unescape_string(node_tok_text(p, file, member.c), memory.arena_allocator(p.arena))
+			if !ok {
+				storage_error(p, file, member.token, "the checker cannot store the field tag", "E5004")
+				return false
+			}
+			tag = value
+		}
+		notes   := parser.attribute_notes(nodes, member.attribute_metadata)
+		field   := first + u32(index)
+		initial := u32(0)
+		if member.b != parser.NO_NODE {
+			if record.is_raw_union || .Placed in flags {
+				program_error_named(p, file, member.token, "the overlapping field ", name, " cannot have a default", "E6191")
+				return false
+			}
+			flags      += {.Has_Default}
+			target      = member.b
+			expression := &nodes[member.b]
+			empty      := expression.kind == .Expr_Compound && expression.b == parser.NO_NODE && expression.c == parser.NO_NODE
+			if expression.kind != .Expr_Undef && !empty {
+				initial = fold_field_default(p, file, member.b, fields.types[index])
+				if initial == 0 do return false
+			}
+		}
+		p.fields[field] = Field_Info {
+			.name,
+			// Until layout succeeds, a placed field keeps its one-based target across retries.
+			default_node = target,
+			.flags,
+			type_id    = fields.types[index],
+			name_token = member.token,
+			file_index = file,
+			metadata   = field_metadata(p, file, member.token, notes, tag, default_value = initial),
+		}
+		if p.table_full || p.parallel_abort do return false
+		if name != "_" && record.kind_data.record.field_hash_mask != 0 do p.field_hash_slots[slot] = field + 1
+		record.field_count += 1
+	}
+
+	record.kind_data.record.fields_collected = true
+	return true
+}
+
+record_fields_ready :: proc(p: ^Program, record: ^Type_Info) -> bool {
+	for index in record.first_field..<record.first_field + record.field_count {
+		member := p.fields[index].type_id
+		if member != TYPE_INVALID && !p.types[member].layout_done do return false
+	}
+
+	return true
+}
+
+record_layout :: proc(p: ^Program, record: ^Type_Info, file: File_Id, token: u32) -> bool {
+	fields  := p.fields[record.first_field:record.first_field + record.field_count]
+	order   := [3]Field_Flags {{.Hot}, {}, {.Cold}}
+	reorder := false
+	if !record.is_packed && !record.is_raw_union && !record.has_placed_fields {
+		for field in fields {
+			if (field.flags & FIELD_PLACEMENT_FLAGS) != (Field_Flags {}) {
+				reorder = true
+				break
+			}
+		}
+	}
+	extent := Type_Layout {align = record.kind_data.record.explicit_align}
+	primary, placed: Type_Layout
+
+	for group in order {
+		for index in 0..<len(fields) {
+			field := &fields[index]
+			if reorder && (field.flags & FIELD_PLACEMENT_FLAGS) != group do continue
+			member      := &p.types[field.type_id]
+			alignment   := u32(1) if record.is_packed else member.align
+			extent.align = max(extent.align, alignment)
+			cursor      := &primary
+			if .Placed in field.flags {
+				cursor  = &placed
+				target := field.default_node
+				if target != 0 {
+					placed.size = p.fields[target - 1].offset
+					alignment   = 1
+				}
+			} else if record.is_raw_union {
+				primary.size = 0
+			}
+			offset, ok := layout_append(cursor, u64(member.size), alignment)
+			if !ok {
+				type_size_error(p, field.file_index, field.name_token)
+				return false
+			}
+			field.offset = offset
+			if .Placed not_in field.flags && type_needs_object_scan(p, field.type_id) do extent.needs_object_scan = true
+			extent.size = max(extent.size, cursor.size)
+		}
+
+		if !reorder do break
+	}
+
+	if !layout_finish(&extent) {
+		type_size_error(p, file, token)
+		return false
+	}
+	if record.has_placed_fields {
+		for index in 0..<len(fields) do if .Placed in fields[index].flags do fields[index].default_node = 0
+	}
+	record.size  = extent.size
+	record.align = extent.align
+	record.needs_object_scan = extent.needs_object_scan
+	return true
+}

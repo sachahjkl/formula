@@ -22,11 +22,24 @@ KERNEL32 :: #run utf16.literal("kernel32.dll") // [13]u16, its NUL included
 
 - **The argument is a constant string**: a literal, a constant, a `#config`, a `#load`, a join or a slice of constants (`eval_const_string`). Another argument gives the error of a value parameter: "polymorphic value parameter requires a compile-time constant".
 - **The type of the parameter is `string`**, or a distinct type whose base is `string`.
-- **One table of the program deduplicates the strings by content** (`Program.poly_strings`, `poly_string_index` in `poly.fm`). An entry holds the text, its 64-bit FNV-1a hash and one constant string (`Ct_Value`) made with the entry. The index of the entry is the value of the binding, so the key of an instance (`POLY_VAL_TAG_BIT | index`, `poly_cache_lookup`) is the same for the same text in each module and each file: one text gives one instance.
+- **One table of the program deduplicates the strings by content** (`Program.poly_strings`, `poly_string_index` in `poly.fm`). An entry holds the text, its 64-bit FNV-1a hash and one constant string (`Ct_Value`) made with the entry. The instance key stores the string type and the full table index in separate columns. Equal texts share one instance across modules.
 - **The table grows only outside the parallel check.** A worker of the parallel check finds the entry of its text, or stops the parallel pass for a sequential one (`parallel_abort`), as an instantiation does: a text with no entry has no instance yet.
 - **The mangled name of an instance holds the hash, not the index**: `literal$s` and 16 hexadecimal digits. The index follows the order in which instances appear, and the output must not depend on the schedule. Two texts with the same 64-bit hash get the same name and two instances; the chance for 10,000 texts is about 3 in 10^12.
 - **The name is a constant string in the body and in the signature**: a local constant whose value is the constant of the entry. It lowers as any string constant; `len(text)`, a slice at constant bounds, a join and a `#run` read it. A call of the instance from `#run` finds it in the cache by the same key; with no instance, the generic body runs with the binding.
-- **A record and `#expand` take no string parameter yet.** `struct($S: string)` and a macro with `$text: string` give the error of today. No user needs them.
+- **Record parameters and expansions reuse the string key.** Publication restores the constant text for projections and members.
+
+## Wide value parameters
+
+A value key pairs its declared type with one word. For a 128-bit integer, enum or bit set,
+that word indexes a dense array of word pairs. A lazy hash map compares both words on a hit.
+A worker can read an existing pair. On a miss it requests sequential checking.
+The program arena owns both collections. A failed insertion reports a storage error.
+
+Keep ordinary values inline. Decode a wide key before evaluation or publication.
+After a modification, intern the resulting pair before instance lookup.
+A partial record retains its typed keys, including named arguments.
+Names use the type and both hexadecimal words so allocation order cannot affect the output.
+Ordinary baked procedure arguments already retain complete compile-time values.
 
 ## Refused
 
@@ -42,7 +55,7 @@ KERNEL32 :: #run utf16.literal("kernel32.dll") // [13]u16, its NUL included
 - The text in the body, `len(text)` as a constant (an array length, `#assert`), a `#run` in the return type, a join and a slice of constants as arguments, and a distinct string type.
 - One instance for one text: two modules call the procedure with the same text, and its `@(static)` counter counts both calls; another text has another counter.
 - The same program built on 1 thread and on 16 threads gives the same bytes and the same result.
-- The errors: a string that is not constant, a number for `$text: string`, a string for a record.
+- The errors: a runtime string for a procedure or record and a number for a string parameter.
 - `tests/error_string_value_parameters.fm` holds the errors; `tests/stdlib_utf16.fm` uses `utf16.literal` with a literal, a constant and a join.
 
 ## Measures

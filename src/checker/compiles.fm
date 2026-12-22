@@ -6,28 +6,55 @@
 // Recursion needs the instance while its body is checked. Publishing it in
 // the normal cache lets a later call reuse a body whose errors we suppressed.
 Probe_Instance :: struct {
-	previous:  ^Probe_Instance,
-	template:  u32,
-	arguments: []Type_Id,
-	symbol:    u32,
+	previous:       ^Probe_Instance,
+	template:       u32,
+	arguments:      []Type_Id,
+	is_value:       []bool,
+	values:         []i64,
+	symbol:         u32,
+	operator_scope: u32,
 }
 
-cache_procedure :: proc(p: ^Program, instance: ^Probe_Instance, template: u32, arguments: []Type_Id, symbol: u32) {
+cache_procedure :: proc(p: ^Program, instance: ^Probe_Instance, template: u32, arguments: []Type_Id, is_value: []bool, values: []i64, symbol, operator_scope: u32) {
 	if p.checking_probe {
-		instance^        = Probe_Instance {previous = p.probe_instance, .template, .arguments, .symbol}
+		instance^        = Probe_Instance {previous = p.probe_instance, .template, .arguments, .is_value, .values, .symbol, .operator_scope}
 		p.probe_instance = instance
 	} else {
-		_ = poly_cache_insert(p, template, true, arguments, symbol)
+		_ = poly_cache_insert_full(p, template, true, arguments, is_value, values, symbol, operator_scope)
 	}
+}
+
+is_expression_probe :: proc(name: string) -> bool #force_inline {
+	return name == "compiles" || name == "is_constant"
+}
+
+checked_constant :: proc(p: ^Program, file_index: File_Id, node: u32, type: Type_Id) -> bool {
+	file := p.files[file_index]
+	kind := file.ast.nodes[node].kind
+	// A call carries its callee and a selector can carry a field index.
+	// Only read a declaration directly for names and procedure directives.
+	if kind == .Expr_Ident || (kind == .Expr_Directive && p.types[type].kind == .Proc) {
+		symbol := file.node_symbols[node]
+		if symbol >= LOCAL_SYMBOL_BASE do return false
+		if symbol != 0 && symbol < p.symbol_count {
+			if p.symbols[symbol].kind == .Proc || p.symbols[symbol].kind == .Const do return true
+			if p.symbols[symbol].kind == .Global do return false
+		}
+	}
+	evaluation := Comptime_Eval {program = p}
+	// A bare nil has no destination type.
+	_, folded := constant_value_fold(&evaluation, file_index, node, TYPE_INVALID if type == TYPE_NIL else type)
+	return folded
 }
 
 // A probe takes the lexical scope of its caller. Its reads and calls do not
 // contribute to the flow or context requirements of the enclosing procedure.
-eval_compiles :: proc(p: ^Program, file_index: File_Id, node: u32, body: ^Body_Checker) -> (i64, bool) {
+eval_expression_probe :: proc(p: ^Program, file_index: File_Id, node: u32, body: ^Body_Checker, constant: bool) -> (i64, bool) {
 	file := p.files[file_index]
 	call := file.ast.nodes[node]
 	if call.b == parser.NO_NODE || file.ast.nodes[call.b].next != parser.NO_NODE {
-		program_error(p, file_index, call.token, "compiles takes exactly one expression", "E7008")
+		if constant do program_error(p, file_index, call.token, "is_constant takes exactly one expression", "E6380")
+		else do program_error(p, file_index, call.token, "compiles takes exactly one expression", "E7008")
 		return 0, false
 	}
 	if p.parallel_mode {
@@ -37,18 +64,27 @@ eval_compiles :: proc(p: ^Program, file_index: File_Id, node: u32, body: ^Body_C
 	if p.in_codegen do return 0, false
 	raw, allocated := memory.arena_allocate_bytes_uninitialized(p.arena, size_of(Body_Checker), align_of(Body_Checker))
 	if !allocated {
-		storage_error(p, file_index, call.token, "compiles exhausted the checker arena", "E5004")
+		storage_error(p, file_index, call.token, "the arena of the checker is exhausted", "E5004")
 		return 0, false
 	}
 	checker := (^Body_Checker)(raw_data(raw))
 	if body != nil && body.file_index == file_index {
 		checker^ = body^
+		// Reads update binding marks even with flow tracking disabled.
+		if body.spilled_bindings != nil {
+			entries := body.spilled_bindings[:body.binding_capacity]
+			if !binding_room(p, file_index, call.token, &entries, body.scope_count, 1, true) do return 0, false
+			checker.spilled_bindings = raw_data(entries)
+			checker.binding_capacity = u32(len(entries))
+		}
+		checker.run_input = {}
 		flow_stop(checker)
 	} else {
 		body_checker_init(checker, p, file_index, file.module_index)
 		body_ensure_root_scope(checker)
 	}
-	checker.statement_call = call.b
+	if constant do checker.unevaluated_operand = true
+	else do checker.statement_call = call.b
 	previous      := p.active_bc
 	probing       := p.checking_probe
 	refusals      := p.refusal_count
@@ -59,27 +95,47 @@ eval_compiles :: proc(p: ^Program, file_index: File_Id, node: u32, body: ^Body_C
 	context_use   := p.has_context_use
 	locals        := p.local_count
 	symbols       := p.symbol_count
+	types         := p.type_count
+	instances     := p.poly_instance_count
+	scopes        := p.record_scope_count
+	plain         := p.plain_procedures
+	roots         := p.small_body_roots
+	groups        := p.group_member_count
 	files         := p.file_count
 	closures      := p.closure_count
 	captures      := p.closure_capture_count
 	baked         := p.bake_instance_count
 	expansions    := p.expand_instance_count
 	arguments     := p.expand_arg_count
-	bindings      := p.poly_bindings
-	binding_count := p.poly_binding_count
-	constants     := p.local_const_count
+	bindings      := save_compile_bindings(p)
 	owner         := checker.proc_symbol
 	symbol        := p.symbols[owner]
-	suppressed    := suppress_begin(p)
-	p.active_bc    = checker
+	errors        := p.error_count
+	suppressed: Suppressed_Errors
+	if !constant do suppressed = suppress_begin(p)
+	p.active_bc      = checker
 	p.checking_probe = true
-	result     := check_expr(checker, call.b, TYPE_INVALID)
-	valid      := suppress_end(p, suppressed) && result != TYPE_INVALID
-	p.active_bc = previous
-	p.checking_probe     = probing
-	p.place_file         = place_file
-	p.place_token        = place_token
-	p.cycle_count        = cycles
+	result := check_expr(checker, call.b, TYPE_INVALID)
+	// A probe owns the diagnostics of the deferred declarations that its operand introduced.
+	if p.type_count > types && p.layout_depth == 0 do finalize_deferred_type_layouts(p, types)
+	valid := p.error_count == errors && result != TYPE_INVALID
+	if !constant do valid = suppress_end(p, suppressed) && valid
+	answer := valid
+	if constant && valid {
+		answer = checked_constant(p, file_index, call.b, result)
+		valid  = p.error_count == errors
+	}
+	// An instance with members owns file and symbol numbers that the probe releases below.
+	if !valid || scopes != p.record_scope_count do discard_probe_instances(p, instances)
+	p.record_scope_count = scopes
+	p.plain_procedures   = plain
+	p.small_body_roots   = roots
+	p.group_member_count = groups
+	p.active_bc      = previous
+	p.checking_probe = probing
+	p.place_file     = place_file
+	p.place_token    = place_token
+	p.cycle_count    = cycles
 	p.context_call_count = context_calls
 	p.has_context_use    = context_use
 	p.local_count        = locals
@@ -90,23 +146,21 @@ eval_compiles :: proc(p: ^Program, file_index: File_Id, node: u32, body: ^Body_C
 	p.bake_instance_count   = baked
 	p.expand_instance_count = expansions
 	p.expand_arg_count      = arguments
-	p.poly_bindings         = bindings
-	p.poly_binding_count    = binding_count
-	p.local_const_count     = constants
+	restore_compile_bindings(p, &bindings)
 	if owner != 0 do p.symbols[owner] = symbol
 	failure := clear_probe_annotations(p.arena, file, call.b)
 	if p.table_full do return 0, false
 	if failure != .None {
 		if failure == .Storage {
-			storage_error(p, file_index, call.token, "compiles cannot allocate the annotation walk stack", "E5004")
+			storage_error(p, file_index, call.token, "the expression probe cannot allocate the annotation walk stack", "E5004")
 		} else {
-			storage_error(p, file_index, call.token, "compiles cannot address the operand syntax", "E8002")
+			storage_error(p, file_index, call.token, "the expression probe cannot address the operand syntax", "E8002")
 		}
 		return 0, false
 	}
 	if p.refusal_count != refusals {
-		program_error(p, file_index, call.token, "the compiler could not finish the compiles check", "E7009")
+		program_error(p, file_index, call.token, "the compiler could not finish the expression probe", "E7009")
 		return 0, false
 	}
-	return 1 if valid else 0, !p.waiting_hit
+	return 1 if answer else 0, !p.waiting_hit && (!constant || valid)
 }

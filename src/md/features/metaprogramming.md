@@ -4,6 +4,30 @@
 
 A formula program runs formula code during its own compile: to compute a table, to generate code from a description, and to drive the build itself. The build program is a formula program: no second language describes a build. During the compile, the build program receives the messages of the compiler (a declaration was typechecked, a procedure was generated, a phase is complete), inspects them, and adds code. This is the form of Jai.
 
+## Inspection at a call site
+
+Recursive procedures and linked records need a stable reference when a name changes or a template becomes concrete.
+`#this` binds to the checked procedure or the record whose fields are being resolved.
+`#procedure_of_call` keeps the procedure symbol selected by the ordinary call checker.
+The call and its arguments have no runtime effects. A symbol number identifies the target only during compilation.
+Use a procedure address in scalar IR and a procedure relocation for each static field or element.
+Repeated selections, imported constants, aliases and values returned by `#run` must all point to the same concrete procedure.
+Keep the checked overload choice. Looking up the group by name loses that choice.
+
+An omitted `#caller_code` parameter binds the original call as a `Code` constant in each expansion.
+Its text and source offset refer to the caller, even when the template comes from another module.
+The parser keeps the span of each argument expression. The call's argument list preserves source order.
+A named argument contributes its value expression without its label. An omitted parameter contributes no argument.
+`call.arguments` projects these expressions as a constant array of `Code` values.
+The file and node identify each expression, so nested calls need no second parse.
+Indexing requires a constant: the compiler resolves the selected syntax before lowering.
+A direct `#run` of an expansion needs storage for its parameters and temporary values.
+The interpreter owns only the locals allocated while checking the operand.
+The caller's runtime locals remain outside that range.
+
+`#filepath` uses the directory of the same output path as `#file` to preserve path remapping.
+The IR builder knows whether it serves the interpreter. It supplies `#compile_time` there so one checked body serves both executions.
+
 ## Constraints
 
 - **The output is a function of the inputs, byte for byte.** modus names each module by its hash, and its build is reproducible (property 11 of modus). Compile-time code is a part of the compiler: it must not read a clock, a path that the build did not declare, the environment, or the schedule of the threads.
@@ -54,6 +78,24 @@ swap_all :: proc(a, b: ^Vector4) {
 ```
 
 - **`#code { ... }`** gives a `Code` value: the parsed tree of the block, before the typecheck. A procedure takes it apart and builds a new one with the procedures of the source module `compiler`.
+
+### Inserting code in a procedure
+
+`#insert(expression)` ends at its closing parenthesis. Surrounding operators
+and call arguments belong to the containing expression. An unparenthesized
+operand extends to the end of its expression.
+
+A `Code` parameter of an `#expand` procedure holds a compile-time value.
+Resolve it once per expansion and bind it as a constant, without a runtime
+argument slot. Each insertion checks a separate copy of the fragment.
+Each copy runs when control reaches it. Quoting does not run the fragment
+or bind its names.
+
+Resolve the inserted names in the lexical scope and file of the insert.
+Keep an expansion hygienic. To select a caller binding, put a selector on an
+explicit `Scope` parameter in the fragment. Report errors at the quoted
+source, even if it is in another file. Iterator bodies are different: they
+bind in the caller's scope with the iterator's value and index aliases.
 - **A string** is parsed at its place, as if it was written there. The compiler writes it to a generated file, and a fault in it names a line of that file ("The place of generated code", below).
 - **No macro of the text of the source.** `#insert` works on whole declarations, statements and fields, never on a part of a token.
 
@@ -319,6 +361,8 @@ beta :: proc(c1: Scope, c2 := #scope_caller) #expand {
 - **Named results inside an expansion follow the ordinary return rules.** Before running inner deferred actions, publish explicit return values or the propagated failure to the corresponding named results. Capture the outgoing values and the error decision before cleanup. Later writes change what subsequent deferred actions read, but cannot change the captured result. Keep top-level deferred actions in the caller's scope.
   A single 128-bit integer result occupies two words. Capture both in the expansion result slot and make both available to deferred actions before the caller reads the result.
   Nested expansions keep separate named results. Forwarding a call with `return` copies all its results. On failure, `or_return` propagates only the status and preserves the enclosing expansion's earlier named results.
+  `first_named_ret` records the local count before result allocation. Publication adds the body’s local offset even for an empty range.
+  This preserves the serial position when an unnamed inner expansion follows locals in the enclosing body.
 
 ## Refused forms
 

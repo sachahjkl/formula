@@ -28,6 +28,7 @@ Resource_Local :: struct {
 Resource_Expression :: struct {
 	node: u32,
 	check_retained: bool,
+	release:        bool,
 }
 
 Resource_Walk :: struct {
@@ -109,10 +110,51 @@ resource_local :: proc(w: ^Resource_Walk, node: u32) -> ^Resource_Local {
 resource_callee :: proc(w: ^Resource_Walk, node: u32) -> u32 {
 	f    := w.p.files[w.file]
 	call := f.ast.nodes[node]
-	if call.kind != .Expr_Call do return 0
+	if int(node) >= len(f.node_symbols) do return 0
+	if has_call_flag(f, node, .Unevaluated) do return 0
+	if call.kind != .Expr_Call && !implicit_operator(w.p, f, node) do return 0
 	sid := f.node_symbols[node]
-	if sid >= w.p.symbol_count do return 0
-	return sid
+	if sid == 0 || sid >= w.p.symbol_count do return 0
+	return resolve_symbol_alias(w.p, sid)
+}
+
+Resource_Argument :: struct {
+	node, flags, getter: u32,
+	address: bool,
+}
+
+// Keep source order. A compound store shares the receiver and key with its
+// getter, but passes the right operand only to the update.
+resource_argument :: proc(w: ^Resource_Walk, node, previous, flags: u32) -> Resource_Argument {
+	f    := w.p.files[w.file]
+	call := f.ast.nodes[node]
+	if call.kind == .Expr_Call || call.kind == .Expr_Compound {
+		return { node = call.b if previous == 0 else f.ast.nodes[previous].next, .flags }
+	}
+	if call.kind == .Stmt_Assign && index_operator_kind(w.p, f, node) == INDEX_WRITE {
+		index := f.ast.nodes[call.a]
+		if previous == 0 || previous == index.a {
+			getter := resource_callee(w, call.a)
+			if previous == 0 do return { node = index.a, .flags, .getter, address = true }
+			address_flags := contract_flags(w.p, getter) & (parser.CONTRACT_ACQUIRE | parser.CONTRACT_RELEASE)
+			return {node = index.b, flags = flags | address_flags, .getter}
+		}
+		if previous != index.b do return {}
+		if f.ast.tokens[call.token].kind == .Assign do return { node = call.b, .flags }
+		return {node = call.b, flags = contract_flags(w.p, effect_update(w.p, f, node))}
+	}
+	operands, count, first_position := operator_arguments(f, node)
+	place := place_operator(index_operator_kind(w.p, f, node))
+	if previous == 0 do return { node = operands[0], .flags, address = place && first_position == 0 }
+	if previous == operands[0] && count > 1 do return { node = operands[1], .flags, address = place && first_position == 1 }
+	return {}
+}
+
+resource_query :: proc(w: ^Resource_Walk, node: u32) -> bool {
+	kind := w.p.files[w.file].ast.nodes[node].kind
+	return has_call_flag(w.p.files[w.file], node, .Unevaluated) ||
+	kind == .Expr_Directive || kind == .Expr_Run || kind == .Expr_Proc_Lit ||
+	(kind == .Expr_Call && effect_query(w.p, {w.file, node}))
 }
 
 resource_origin :: proc(w: ^Resource_Walk, root: u32) -> u32 {
@@ -131,7 +173,7 @@ resource_origin :: proc(w: ^Resource_Walk, root: u32) -> u32 {
 			origin := resource_origin(w, n.b)
 			if origin != 0 do return origin
 			node = n.c
-		case .Expr_Call:
+		case .Expr_Call, .Expr_Unary, .Expr_Binary, .Expr_Index:
 			sid := resource_callee(w, node)
 			if sid != 0 && contract_flags(w.p, sid) & parser.CONTRACT_TEMPORARY != 0 do return sid
 			return 0
@@ -160,6 +202,7 @@ resource_store :: proc(w: ^Resource_Walk, node: u32, retained: bool) {
 		resource_store(w, f.ast.nodes[value].b, false)
 		resource_store(w, f.ast.nodes[value].c, false)
 	case .Expr_Ident, .Expr_Deref, .Expr_Selector, .Expr_Index:
+		if implicit_operator(w.p, f, value) && index_operator_kind(w.p, f, value) == INDEX_READ do return
 		owner := resource_record(w, f.node_types[value], parser.CONTRACT_UNIQUE)
 		if owner != 0 do contract_error(w.p, w.file, value, "cannot copy a unique value; borrow its address", owner, "E5502")
 	}
@@ -176,13 +219,19 @@ resource_expression :: proc(w: ^Resource_Walk, root: u32) {
 		w.expressions.count -= 1
 		item := w.expressions.items[w.expressions.count]
 		node := item.node
+		if item.release {
+			resource_release(w, node)
+			continue
+		}
 		if item.check_retained {
 			resource_store(w, node, true)
 			continue
 		}
 		n := f.ast.nodes[node]
-		#partial switch n.kind {
-		case .Expr_Proc_Lit, .Expr_Run: continue
+		if resource_query(w, node) do continue
+		kind := n.kind
+		if implicit_operator(w.p, f, node) do kind = .Expr_Call
+		#partial switch kind {
 		case .Expr_Block:
 			_ = resource_list(w, f.ast.nodes[n.a].a, n.b, node)
 			continue
@@ -206,12 +255,21 @@ resource_expression :: proc(w: ^Resource_Walk, root: u32) {
 			retained := n.kind == .Expr_Compound && resource_record(w, f.node_types[node], parser.CONTRACT_RETAINED) != 0
 			callee   := resource_callee(w, node)
 			flags    := contract_flags(w.p, callee)
-			acquire  := flags & parser.CONTRACT_ACQUIRE != 0
+			if flags & parser.CONTRACT_RELEASE != 0 || n.kind == .Stmt_Assign {
+				_ = collections.stack_push(&w.expressions, Resource_Expression {.node, release = true})
+			}
 
-			for argument := n.b; argument != 0; argument = f.ast.nodes[argument].next {
-				if flags & parser.CONTRACT_CONSUME != 0 && resource_consume(w, node, argument, node == root) do continue
-				if acquire {
-					local := resource_address(w, argument)
+			for input := resource_argument(w, node, 0, flags); input.node != 0; input = resource_argument(w, node, input.node, flags) {
+				argument := input.node
+				if input.getter != 0 {
+					// The setter still needs both operands after the getter returns.
+					if contract_flags(w.p, input.getter) & parser.CONTRACT_CONSUME != 0 &&
+					resource_consume(w, n.a, argument, false) do continue
+					resource_store(w, argument, false)
+				}
+				if !input.address && input.flags & parser.CONTRACT_CONSUME != 0 && resource_consume(w, node, argument, node == root) do continue
+				if input.flags & parser.CONTRACT_ACQUIRE != 0 {
+					local := resource_address(w, argument, input.address)
 					if local != nil {
 						if local.state & (RESOURCE_LIVE | RESOURCE_RESERVED) != 0 {
 							contract_error(w.p, w.file, node, "cannot overwrite a live unique value", local.owner, "E5503")
@@ -225,8 +283,8 @@ resource_expression :: proc(w: ^Resource_Walk, root: u32) {
 				}
 				if retained {
 					// A temporary can originate inside a block in this field.
-					_ = collections.stack_push(&w.expressions, Resource_Expression {argument, true})
-				} else {
+					_ = collections.stack_push(&w.expressions, Resource_Expression {node = argument, check_retained = true})
+				} else if !input.address && input.getter == 0 {
 					resource_store(w, argument, false)
 				}
 				_ = collections.stack_push(&w.expressions, Resource_Expression {node = argument})
@@ -261,8 +319,13 @@ resource_expression :: proc(w: ^Resource_Walk, root: u32) {
 	}
 }
 
-resource_address :: proc(w: ^Resource_Walk, argument: u32) -> ^Resource_Local {
-	f     := w.p.files[w.file]
+resource_address :: proc(w: ^Resource_Walk, argument: u32, implicit: bool) -> ^Resource_Local {
+	f := w.p.files[w.file]
+	if implicit {
+		local := resource_local(w, argument)
+		if local != nil && local.owner != 0 do return local
+		return nil
+	}
 	value := f.ast.nodes[argument]
 	if value.kind == .Field_Init do value = f.ast.nodes[value.a]
 	if value.kind != .Expr_Unary || (f.ast.tokens[value.token].kind != .Ampersand && value.flags & parser.NODE_FLAG_WITH == 0) do return nil
@@ -272,12 +335,13 @@ resource_address :: proc(w: ^Resource_Walk, argument: u32) -> ^Resource_Local {
 }
 
 resource_release :: proc(w: ^Resource_Walk, node: u32) {
-	f   := w.p.files[w.file]
-	sid := resource_callee(w, node)
-	if sid == 0 || contract_flags(w.p, sid) & parser.CONTRACT_RELEASE == 0 do return
+	f     := w.p.files[w.file]
+	sid   := resource_callee(w, node)
+	flags := contract_flags(w.p, sid)
 
-	for argument := f.ast.nodes[node].b; argument != 0; argument = f.ast.nodes[argument].next {
-		local := resource_address(w, argument)
+	for input := resource_argument(w, node, 0, flags); input.node != 0; input = resource_argument(w, node, input.node, flags) {
+		if input.flags & parser.CONTRACT_RELEASE == 0 do continue
+		local := resource_address(w, input.node, input.address)
 		// The argument expression already reports a read after release.
 		if local == nil || local.state & (RESOURCE_RELEASED | RESOURCE_CONSUMED) != 0 do continue
 		// The lexical walk also sees releases through aliases and error-only defers.
@@ -522,17 +586,31 @@ resource_statement :: proc(w: ^Resource_Walk, node: u32) -> bool {
 		if w.p.table_full do return false
 		return resource_list(w, n.a)
 	case .Stmt_Var_Decl, .Stmt_Assign:
+		if implicit_operator(w.p, f, node) {
+			resource_expression(w, node)
+			return true
+		}
 		declaration := n.kind == .Stmt_Var_Decl
 		value       := n.c if declaration else n.b
 
 		for target := n.a; target != 0; target = f.ast.nodes[target].next {
+			if !declaration && w.p.operators != nil {
+				// A field write can use an address operator further down the target.
+				for place := target; place != 0; place = f.ast.nodes[place].a {
+					kind := f.ast.nodes[place].kind
+					if kind == .Expr_Index {
+						resource_expression(w, place)
+						break
+					}
+					if kind != .Expr_Selector && kind != .Expr_Type_Assert && kind != .Expr_Maybe_Unwrap do break
+				}
+			}
 			resource_binding(w, target, value, declaration)
 			if value != 0 do value = f.ast.nodes[value].next
 		}
 	case .Stmt_Expr:
 		resource_expression(w, n.a)
 		_ = resource_discard(w, n.a)
-		resource_release(w, n.a)
 	case .Stmt_Defer:
 		if n.flags & parser.NODE_FLAG_DEFER_ON_ERROR == 0 {
 			previous     := w.defer_depth

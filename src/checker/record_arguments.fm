@@ -1,0 +1,566 @@
+#module checker
+
+#import "std:collections"
+#import "std:lang/parser"
+#import "std:memory"
+
+// Empty applications still bind defaults. A bare template in a signature is a different pattern.
+record_application :: proc(node: parser.Ast_Node) -> bool {
+	return node.b != parser.NO_NODE || node.flags & parser.NODE_FLAG_TYPE_APPLICATION != 0
+}
+
+record_bake_syntax :: proc(p: ^Program, file: File_Id, node: parser.Ast_Node) -> bool {
+	return node.kind == .Expr_Bake_Arguments && node_tok_text(p, file, node.token) == "#bake_arguments"
+}
+
+// Classification follows pending bakes as well as published aliases, without evaluating their arguments.
+record_bake_declaration :: proc(p: ^Program, symbol: u32) -> bool {
+	entry := &p.symbols[symbol]
+	if entry.removed || entry.kind != .Const || entry.alias_target != 0 do return false
+	current := symbol
+
+	for _ in u32(0)..<p.symbol_count {
+		entry = &p.symbols[current]
+		if entry.kind == .Type do return true
+		if entry.kind != .Const || entry.decl_node == parser.NO_NODE do return false
+		nodes       := p.files[entry.file_index].ast.nodes
+		declaration := nodes[entry.decl_node]
+		if declaration.kind != .Decl_Const || (declaration.a | declaration.c | declaration.d) != 0 || declaration.b == parser.NO_NODE do return false
+		bake := nodes[declaration.b]
+		if !record_bake_syntax(p, entry.file_index, bake) do return false
+		current = location_entity_symbol(p, entry.file_index, bake.a)
+		if current == 0 && p.record_scope_count != 0 do current = namespace_reference(p, entry.file_index, bake.a, resolve_types = false)
+		if current == 0 do return false
+	}
+
+	return false
+}
+
+check_record_parameters :: proc(p: ^Program, template: u32) {
+	symbol      := p.symbols[template]
+	source      := p.files[symbol.file_index]
+	declaration := source.ast.nodes[symbol.decl_node]
+	if declaration.kind != .Decl_Struct && declaration.kind != .Decl_Union do return
+	names := collections.map_make(string, bool, 0, memory.arena_allocator(p.arena))
+	defer collections.map_destroy(&names)
+
+	for slot := declaration.b; slot != parser.NO_NODE; slot = source.ast.nodes[slot].next {
+		field := source.ast.nodes[slot]
+		name  := node_tok_text(p, symbol.file_index, field.token)
+		if collections.map_has(&names, name) {
+			program_error_named(p, symbol.file_index, field.token, "duplicate generic record parameter ", name, "", "E6296")
+			continue
+		}
+		if collections.map_set(&names, name, true) != .None {
+			storage_error(p, symbol.file_index, field.token, "the checker cannot store the record parameter names", "E5004")
+			return
+		}
+	}
+}
+
+partial_record :: proc(p: ^Program, type: Type_Id) -> ^Type_Declaration {
+	if type >= TYPE_FIRST_USER && p.types[type].kind == .Invalid do return p.types[type].declaration
+	return nil
+}
+
+// Slots hold AST nodes only for this check. Fixed values live in the instance key, never in the syntax.
+record_argument_slots :: proc(p: ^Program, template: u32, fixed: ^Type_Declaration, file: File_Id, token, arguments: u32) -> (parameters, slots: []u32, ok: bool) {
+	symbol    := p.symbols[template]
+	source    := p.files[symbol.file_index]
+	parameter := source.ast.nodes[symbol.decl_node].b
+	parameters = parameter_list(p, u32, parameter_list_length(source, parameter)) or_return
+	slots      = parameter_list(p, u32, len(parameters)) or_return
+
+	for index in 0..<len(parameters) {
+		parameters[index] = parameter
+		slots[index]      = parser.NO_NODE
+		parameter         = source.ast.nodes[parameter].next
+	}
+
+	nodes    := p.files[file].ast.nodes
+	position := 0
+
+	for argument := arguments; argument != parser.NO_NODE; argument = nodes[argument].next {
+		value := argument
+		index := position
+		if nodes[argument].kind == .Field_Init {
+			name := node_tok_text(p, file, nodes[argument].token)
+			index = -1
+
+			for candidate, slot in parameters {
+				if node_tok_text(p, symbol.file_index, source.ast.nodes[candidate].token) == name {
+					index = slot
+					break
+				}
+			}
+
+			if index < 0 {
+				program_error_named(p, file, nodes[argument].token, "the generic record has no parameter ", name, "", "E6290")
+				return nil, nil, false
+			}
+			value = nodes[argument].a
+		} else {
+			for index < len(slots) && (slots[index] != parser.NO_NODE || record_slot_fixed(p, fixed, index)) do index += 1
+
+			if index == len(slots) {
+				program_error(p, file, token, "the generic record application has too many arguments", "E6105")
+				return nil, nil, false
+			}
+			position = index + 1
+		}
+		if record_slot_fixed(p, fixed, index) {
+			program_error(p, file, nodes[argument].token, "the record argument is already fixed by #bake_arguments", "E6292")
+			return nil, nil, false
+		}
+		if slots[index] != parser.NO_NODE {
+			program_error(p, file, nodes[argument].token, "the record argument is supplied twice", "E6291")
+			return nil, nil, false
+		}
+		slots[index] = value
+	}
+
+	return parameters, slots, true
+}
+
+record_slot_fixed :: proc(p: ^Program, fixed: ^Type_Declaration, index: int) -> bool {
+	return fixed != nil && p.poly_type_args[fixed.poly_first_arg + u32(index)] != TYPE_INVALID
+}
+
+publish_record_argument :: proc(p: ^Program, symbol: ^Symbol_Info, argument: Poly_Binding) -> bool {
+	symbol.kind = .Const
+	if poly_value_is_string(p, argument.type_id) || type_is_float(p, argument.type_id) || poly_wide(p, argument.type_id) {
+		id := poly_binding_comptime_id(p, argument)
+		if id == 0 do return false
+		_, _ = publish_constant_value(p, symbol, id, argument.type_id)
+	} else {
+		symbol.const_evaluated = true
+		symbol.type_id         = argument.type_id
+		symbol.kind_data.constant.value = argument.const_val
+	}
+	return true
+}
+
+require_complete_record :: proc(p: ^Program, file: File_Id, token: u32, type: Type_Id) -> Type_Id {
+	if partial_record(p, type) == nil do return type
+	program_error(p, file, token, "the partial record requires an argument list", "E6295")
+	return TYPE_INVALID
+}
+
+apply_generic_record :: proc(p: ^Program, symbol, arguments: u32, file: File_Id, token: u32) -> Type_Id {
+	type := resolve_type_symbol(p, symbol)
+	if type == TYPE_INVALID do return TYPE_INVALID
+	if !p.symbols[symbol].is_polymorphic {
+		program_error(p, file, token, "type is not polymorphic", "E6016")
+		return TYPE_INVALID
+	}
+	fixed    := partial_record(p, type)
+	template := fixed.poly_origin_sym if fixed != nil else symbol
+	return resolve_poly_struct_call(p, template, arguments, file, token, fixed)
+}
+
+call_names_generic_record :: proc(p: ^Program, file: File_Id, callee: u32, body: ^Body_Checker = nil) -> bool {
+	if !p.has_generic_records do return false
+	node       := p.files[file].ast.nodes[callee]
+	live_scope := body != nil && body.file_index == file
+	if node.kind == .Expr_Ident {
+		name := node_tok_text(p, file, node.token)
+		if live_scope {
+			if body_find_local_binding(body, name) >= 0 do return false
+			if _, found := body_lookup_local_const(body, name); found do return false
+		}
+		if bound, found := lookup_poly_binding(p, name); found do return partial_record(p, bound) != nil
+	}
+	if live_scope && node.kind == .Expr_Selector && node.a != parser.NO_NODE && p.files[file].ast.nodes[node.a].kind == .Expr_Ident {
+		name := node_tok_text(p, file, p.files[file].ast.nodes[node.a].token)
+		if body_find_local_binding(body, name) >= 0 do return false
+	}
+	symbol := location_entity_symbol(p, file, callee)
+	if symbol == 0 && (p.record_scope_count != 0 || p.namespace_extensions != nil) {
+		symbol = namespace_reference(p, file, callee, body, resolve_types = false)
+	}
+	return symbol != 0 && p.symbols[symbol].kind == .Type && p.symbols[symbol].is_polymorphic
+}
+
+record_value_argument :: proc(p: ^Program, file: File_Id, node: u32, type: Type_Id, is_default: bool, modifies := false) -> (i64, bool) {
+	ensure_type_layout(p, type)
+	base   := type_unwrap_distinct(p, type)
+	info   := p.types[base]
+	syntax := p.files[file].ast.nodes[node]
+	if poly_value_is_string(p, type) {
+		index, found, ready := poly_string_argument(p, file, node)
+		if found do return i64(index), ready
+	} else if info.kind == .Float {
+		actual := infer_const_explicit_type(p, file, node)
+		if !types_assignable(p, type, actual) {
+			program_error_typed(p, file, syntax.token, "the record value argument must have type ", type, "", "E6293")
+			return 0, false
+		}
+		if value, ok := eval_const_float(p, file, node); ok do return poly_float_key(p, type, value), true
+	} else if info.kind == .Int || info.kind == .Bool || info.kind == .Enum || info.kind == .Bit_Set {
+		if info.kind == .Enum && syntax.kind == .Expr_Selector && syntax.a == parser.NO_NODE {
+			member := constant_enum_member(p, type, node_tok_text(p, file, syntax.token))
+			if member.ok do return poly_integer_key(p, type, member)
+		}
+		if info.kind == .Bit_Set && syntax.kind == .Expr_Compound && (syntax.a == parser.NO_NODE || resolve_type_node(p, file, syntax.a) == type) {
+			low, high, found := eval_const_bitset_words(p, file, node, base)
+			if found do return poly_integer_key(p, type, { value = i64(low), .high, wide = info.size == 16, ok = true, type_id = type })
+		}
+		errors := p.error_count
+		value  := record_integer_argument(p, file, node, type)
+		if p.error_count != errors do return 0, false
+		if modifies && info.kind == .Int && (!value.ok || (value.type_id != TYPE_INVALID && !type_is_integer(p, value.type_id))) {
+			program_error(p, file, error_place_node(node), "the structure parameter needs a constant integer", "E6313")
+			return 0, false
+		}
+		if value.ok && types_assignable(p, type, value.type_id) do return poly_checked_integer_key(p, file, node, type, value)
+		if value.ok {
+			program_error_typed(p, file, syntax.token, "the record value argument must have type ", type, "", "E6293")
+			return 0, false
+		}
+	}
+	if is_default {
+		program_error(p, file, syntax.token, "the generic record default must be a compile-time constant of its parameter type", "E6104")
+	} else {
+		program_error(p, file, syntax.token, "the generic record value argument must be a compile-time constant of its parameter type", "E6103")
+	}
+	return 0, false
+}
+
+record_integer_argument :: proc(p: ^Program, file: File_Id, node: u32, expected := TYPE_INVALID) -> Constant_Int {
+	syntax := p.files[file].ast.nodes[node]
+	if syntax.kind == .Expr_Run {
+		if p.checking_probe do return {}
+		if value, found := eval_const_int_known(p, file, node); found do return value
+		if p.parallel_mode {
+			p.parallel_abort = true
+			return {}
+		}
+		if !check_run_operand(p, file, syntax.a, expected, p.active_bc) do return {}
+		id, _, ok := eval_comptime_run(p, file, syntax.a, expected, p.active_bc)
+		if ok do return constant_value_integer(p, p.comptime_values[id])
+		return {}
+	}
+	return eval_const_typed(p, file, node, expected = expected)
+}
+
+resolve_record_type_argument :: proc(p: ^Program, file: File_Id, node: u32) -> Type_Id {
+	nodes  := p.files[file].ast.nodes
+	syntax := nodes[node]
+	if syntax.kind == .Expr_Call && nodes[syntax.a].kind == .Expr_Ident &&
+	node_tok_text(p, file, nodes[syntax.a].token) == "typeid_of" &&
+	syntax.b != parser.NO_NODE && nodes[syntax.b].next == parser.NO_NODE {
+		return resolve_typeid_operand(p, file, syntax.b, p.active_bc)
+	}
+	if syntax.kind != .Expr_Run && syntax.kind != .Expr_Ternary && syntax.kind != .Expr_Block {
+		return resolve_element_type(p, file, node)
+	}
+	value := record_integer_argument(p, file, node)
+	if value.ok && value.type_id == TYPE_TYPEID && value.value > 0 && value.value < i64(p.type_count) {
+		return require_complete_record(p, file, syntax.token, Type_Id(value.value))
+	}
+	program_error(p, file, syntax.token, "the generic record type argument must give a compile-time type", "E6297")
+	return TYPE_INVALID
+}
+
+resolve_record_argument :: proc(p: ^Program, file: File_Id, node: u32, type: Type_Id, is_default, modifies: bool) -> (Type_Id, bool, i64, bool) {
+	if type == TYPE_TYPEID {
+		resolved := resolve_record_type_argument(p, file, node)
+		return resolved, false, 0, resolved != TYPE_INVALID
+	}
+	// Resolve names in a live body before folding. A local can hide a module constant of the same name.
+	if p.active_bc != nil && p.active_bc.file_index == file && p.files[file].ast.nodes[node].kind != .Type_Named {
+		before        := p.error_count
+		argument_type := check_expr(p.active_bc, node, type)
+		if argument_type == TYPE_INVALID || p.error_count != before do return TYPE_INVALID, false, 0, false
+	}
+	value, ok := record_value_argument(p, file, node, type, is_default, modifies)
+	return type, true, value, ok
+}
+
+// Bind slots before evaluating them. A default sees earlier slots in the template's lexical scope.
+resolve_poly_struct_call :: proc(p: ^Program, template_sym: u32, arg_list: u32, call_file: File_Id, call_tok: u32, fixed: ^Type_Declaration = nil, bake := false) -> Type_Id {
+	parameter_nodes, slots, ok := record_argument_slots(p, template_sym, fixed, call_file, call_tok, arg_list)
+	if !ok do return TYPE_INVALID
+	return apply_record_slots(p, template_sym, parameter_nodes, slots, call_file, call_tok, fixed, bake)
+}
+
+apply_record_slots :: proc(p: ^Program, template_sym: u32, parameter_nodes, slots: []u32, call_file: File_Id, call_tok: u32, fixed: ^Type_Declaration, bake: bool, pattern: ^Interface_Arguments = nil) -> Type_Id {
+	ok := false
+	failure: ^Interface_Failure
+	if pattern != nil do failure = pattern.failure
+	args, args_ready     := parameter_list(p, Type_Id, len(slots))
+	flags, flags_ready   := parameter_list(p, bool, len(slots))
+	values, values_ready := parameter_list(p, i64, len(slots))
+	if !args_ready || !flags_ready || !values_ready do return TYPE_INVALID
+	symbol     := p.symbols[template_sym]
+	source     := p.files[symbol.file_index]
+	modifies   := record_modify_block(p, template_sym) != parser.NO_NODE
+	caller     := save_compile_bindings(p, replace = true)
+	signature  := p.signature_parameters
+	record     := p.current_record
+	p.active_bc = nil
+	p.signature_parameters = nil
+	p.current_record       = TYPE_INVALID
+	defer {
+		restore_compile_bindings(p, &caller)
+		p.active_bc = caller.active_body
+		p.signature_parameters = signature
+		p.current_record       = record
+	}
+
+	missing := false
+
+	for parameter, index in parameter_nodes {
+		field := source.ast.nodes[parameter]
+		if record_slot_fixed(p, fixed, index) {
+			key         := fixed.poly_first_arg + u32(index)
+			args[index]  = p.poly_type_args[key]
+			flags[index] = p.poly_arg_is_val[key]
+			values[index] = p.poly_arg_vals[key]
+		} else {
+			value      := slots[index]
+			is_default := value == parser.NO_NODE && (pattern == nil || !pattern.bare || pattern.witnesses[index].type_id == TYPE_INVALID)
+			if is_default {
+				if bake {
+					missing = true
+					continue
+				}
+				value = field.b
+				if value == parser.NO_NODE {
+					if failure != nil do failure^ = { reason = .Unbound, name = pattern.witnesses[index].name }
+					program_error_named(p, call_file, call_tok, "the generic record application needs an argument for ", node_tok_text(p, symbol.file_index, field.token), "", "E6105")
+					return TYPE_INVALID
+				}
+			}
+			type := TYPE_TYPEID
+			if field.a != parser.NO_NODE {
+				type = resolve_element_type(p, symbol.file_index, field.a)
+				if type == TYPE_INVALID do return TYPE_INVALID
+			}
+			if !is_default {
+				declaration := save_compile_bindings(p)
+				restore_compile_bindings(p, &caller)
+				if pattern != nil {
+					args[index], flags[index], values[index], ok = interface_argument(p, call_file, value, type, modifies, pattern, index)
+				} else {
+					p.active_bc = caller.active_body
+					p.signature_parameters = signature
+					p.current_record       = record
+					args[index], flags[index], values[index], ok = resolve_record_argument(p, call_file, value, type, false, modifies)
+				}
+				restore_compile_bindings(p, &declaration)
+				p.active_bc = nil
+				p.signature_parameters = nil
+				p.current_record       = TYPE_INVALID
+			} else {
+				if p.poly_depth >= POLY_MAX_DEPTH {
+					program_error(p, call_file, call_tok, "the generic record default exceeds the maximum nesting depth", "E6106")
+					return TYPE_INVALID
+				}
+				p.poly_depth += 1
+				args[index], flags[index], values[index], ok = resolve_record_argument(p, symbol.file_index, value, type, true, modifies)
+				p.poly_depth -= 1
+			}
+			if !ok do return TYPE_INVALID
+		}
+		binding := Poly_Binding {name = node_tok_text(p, symbol.file_index, field.token), type_id = args[index], is_value = flags[index], const_val = values[index]}
+		if !push_poly_binding(p, call_file, call_tok, binding) do return TYPE_INVALID
+	}
+
+	if missing do return intern_partial_record(p, template_sym, args, flags, values)
+	return instantiate_record(p, template_sym, args, flags, values, call_file, call_tok, failure)
+}
+
+intern_partial_record :: proc(p: ^Program, template: u32, arguments: []Type_Id, flags: []bool, values: []i64) -> Type_Id {
+	if found, ok := poly_cache_lookup_full(p, template, false, arguments, flags, values); ok do return Type_Id(found)
+	if p.parallel_mode {
+		p.parallel_abort = true
+		return TYPE_INVALID
+	}
+	type, added := type_add(p)
+	if !added do return TYPE_INVALID
+	first := poly_cache_insert_full(p, template, false, arguments, flags, values, u32(type))
+	if p.table_full do return TYPE_INVALID
+	symbol := p.symbols[template]
+	p.types[type] = Type_Info {
+		layout_done = true,
+		declaration = type_declaration_create(p, {
+				name = symbol.name, module_index = symbol.module_index, decl_file = symbol.file_index,
+				decl_node = symbol.decl_node, poly_origin_sym = template, poly_first_arg = first, poly_arg_count = u32(len(arguments)),
+			}, error_place_node(symbol.decl_node)),
+	}
+	return type
+}
+
+resolve_record_bake :: proc(p: ^Program, file: File_Id, node: u32, body: ^Body_Checker = nil) -> (Type_Id, bool) {
+	source := p.files[file]
+	bake   := source.ast.nodes[node]
+	if !record_bake_syntax(p, file, bake) do return TYPE_INVALID, false
+	callee := source.ast.nodes[bake.a]
+	if callee.kind == .Expr_Ident {
+		name := node_tok_text(p, file, callee.token)
+		if body != nil {
+			if body_find_local_binding(body, name) >= 0 do return TYPE_INVALID, false
+			if _, found := body_lookup_local_const(body, name); found do return TYPE_INVALID, false
+		}
+		if bound, found := lookup_poly_binding(p, name); found {
+			if fixed := partial_record(p, bound); fixed != nil {
+				return resolve_poly_struct_call(p, fixed.poly_origin_sym, bake.b, file, bake.token, fixed, true), true
+			}
+			return TYPE_INVALID, false
+		}
+	}
+	template := namespace_reference(p, file, bake.a, body)
+	if template == 0 do return TYPE_INVALID, false
+	if p.symbols[template].kind == .Const && !p.parallel_mode do _ = promote_record_bake(p, template)
+	if p.symbols[template].kind != .Type do return TYPE_INVALID, false
+	type := resolve_type_symbol(p, template)
+	if type == TYPE_INVALID do return TYPE_INVALID, true
+	if !p.symbols[template].is_polymorphic {
+		program_error(p, file, callee.token, "#bake_arguments needs a generic record template", "E6294")
+		return TYPE_INVALID, true
+	}
+	syntax_record_use(p, file, bake.a, template)
+	fixed := partial_record(p, type)
+	if fixed != nil do template = fixed.poly_origin_sym
+	return resolve_poly_struct_call(p, template, bake.b, file, bake.token, fixed, true), true
+}
+
+record_modify_block :: proc(p: ^Program, template: u32) -> u32 {
+	symbol := p.symbols[template]
+	nodes  := p.files[symbol.file_index].ast.nodes
+	return parser.attribute_modify_block(nodes, nodes[symbol.decl_node].attribute_metadata)
+}
+
+normalize_record_arguments :: proc(p: ^Program, template: u32, arguments: []Type_Id, flags: []bool, values: []i64, file: File_Id, token: u32) -> ([]Type_Id, []i64, bool) {
+	block := record_modify_block(p, template)
+	if block == parser.NO_NODE do return arguments, values, true
+	symbol := p.symbols[template]
+	source := p.files[symbol.file_index]
+	// The inputs can be slices of the canonical table. The modifier owns a copy.
+	names     := parameter_list(p, string, len(arguments)) or_return
+	types     := parameter_list(p, Type_Id, len(arguments)) or_return
+	constants := parameter_list(p, i64, len(arguments)) or_return
+	_ = copy(types, arguments)
+	_ = copy(constants, values)
+	parameter := source.ast.nodes[symbol.decl_node].b
+
+	for index in 0..<len(arguments) {
+		names[index] = node_tok_text(p, symbol.file_index, source.ast.nodes[parameter].token)
+		if flags[index] {
+			value_type := p.types[type_unwrap_distinct(p, types[index])]
+			if value_type.kind == .Int && value_type.size < 8 {
+				low, high, _ := type_int_bounds(p, types[index])
+				if constants[index] < low || constants[index] > high {
+					program_error_named(p, file, token, "the argument for ", names[index], " is outside its declared integer range", "E6313")
+					return nil, nil, false
+				}
+			}
+		}
+		parameter = source.ast.nodes[parameter].next
+	}
+
+	if !eval_poly_modify_clause(p, template, symbol.file_index, symbol.module_index, block, file, token,
+		names, types, flags, constants, u32(len(arguments))) do return nil, nil, false
+	return types, constants, true
+}
+
+record_matches_template :: proc(p: ^Program, instance: ^Type_Declaration, template: u32) -> bool {
+	if instance == nil || !p.symbols[template].is_polymorphic do return false
+	fixed := partial_record(p, p.symbols[template].type_id)
+	if fixed == nil do return instance.poly_origin_sym == template
+	if instance.poly_origin_sym != fixed.poly_origin_sym do return false
+
+	for index in u32(0)..<fixed.poly_arg_count {
+		if !record_slot_fixed(p, fixed, int(index)) do continue
+		key    := fixed.poly_first_arg + index
+		actual := instance.poly_first_arg + index
+		if p.poly_type_args[key] != p.poly_type_args[actual] || p.poly_arg_is_val[key] != p.poly_arg_is_val[actual] ||
+		p.poly_arg_vals[key] != p.poly_arg_vals[actual] do return record_matches_modified_template(p, instance, fixed)
+	}
+
+	return true
+}
+
+// A modifier can change a slot that the partial record fixes. Reapply the declared
+// inputs and compare the resulting key without publishing a layout.
+record_matches_modified_template :: proc(p: ^Program, instance, fixed: ^Type_Declaration) -> bool {
+	if record_modify_block(p, fixed.poly_origin_sym) == parser.NO_NODE do return false
+	count  := int(fixed.poly_arg_count)
+	types  := parameter_list(p, Type_Id, count) or_return
+	flags  := parameter_list(p, bool, count) or_return
+	values := parameter_list(p, i64, count) or_return
+
+	for index in 0..<count {
+		key         := (fixed.poly_first_arg if record_slot_fixed(p, fixed, index) else instance.poly_first_arg) + u32(index)
+		types[index] = p.poly_type_args[key]
+		flags[index] = p.poly_arg_is_val[key]
+		values[index] = p.poly_arg_vals[key]
+	}
+
+	errors := suppress_begin(p)
+	normalized, constants, ok := normalize_record_arguments(p, fixed.poly_origin_sym, types, flags, values, p.place_file, p.place_token)
+	if !suppress_end(p, errors) || !ok do return false
+	first := instance.poly_first_arg
+	last  := first + instance.poly_arg_count
+	return poly_arguments_equal(p.poly_type_args[first:last], p.poly_arg_is_val[first:last], p.poly_arg_vals[first:last],
+		normalized, flags, constants)
+}
+
+unify_record_application :: proc(p: ^Program, file: File_Id, node: u32, type: Type_Id, bindings: []Poly_Binding, count: ^u32) -> bool {
+	instance := p.types[type].declaration
+	template := record_pattern_symbol(p, file, node)
+	if template == 0 || !record_matches_template(p, instance, template) do return false
+	fixed  := partial_record(p, p.symbols[template].type_id)
+	syntax := p.files[file].ast.nodes[node]
+	errors := suppress_begin(p)
+	parameters, slots, mapped := record_argument_slots(p, instance.poly_origin_sym, fixed, file, syntax.token, syntax.b)
+	if !suppress_end(p, errors) || !mapped do return false
+
+	source   := p.files[p.symbols[instance.poly_origin_sym].file_index]
+	defaults := false
+	modifies := record_modify_block(p, instance.poly_origin_sym) != parser.NO_NODE
+
+	for argument, index in slots {
+		if argument == parser.NO_NODE {
+			if record_slot_fixed(p, fixed, index) do continue
+			if source.ast.nodes[parameters[index]].b == parser.NO_NODE do return false
+			defaults = true
+			continue
+		}
+		key := instance.poly_first_arg + u32(index)
+		argument_type := p.poly_type_args[key]
+		if !p.poly_arg_is_val[key] {
+			before := count^
+			if !unify_poly_type(p, file, argument, argument_type, bindings, count, true) {
+				if !modifies do return false
+				count^ = before
+			}
+			continue
+		}
+
+		pattern := p.files[file].ast.nodes[argument]
+		value   := p.poly_arg_vals[key]
+		if pattern.kind == .Type_Named && pattern.flags & parser.NODE_FLAG_POLYMORPHIC != 0 && pattern.c == parser.NO_NODE {
+			name := node_tok_text(p, file, pattern.token)
+			if !unify_record_value(bindings, count, name, argument_type, value) do return false
+		} else if !modifies {
+			errors         = suppress_begin(p)
+			actual, found := record_value_argument(p, file, argument, argument_type, false)
+			if !suppress_end(p, errors) || !found || actual != value do return false
+		}
+	}
+
+	return (!defaults && !modifies) || constraint_type(p, file, node, bindings[:count^]) == type
+}
+
+unify_record_value :: proc(bindings: []Poly_Binding, count: ^u32, name: string, type: Type_Id, value: i64) -> bool {
+	for binding in bindings[:count^] {
+		if binding.name == name do return binding.is_value && binding.type_id == type && binding.const_val == value
+	}
+
+	if int(count^) >= len(bindings) do return false
+	bindings[count^] = {.name, type_id = type, is_value = true, const_val = value}
+	count^ += 1
+	return true
+}

@@ -1,0 +1,206 @@
+#module ir
+
+#import "std:lang/parser"
+#import "../checker"
+
+// The `#soa` value that an index or a slice of `base_node` reads: the address of the array, or of the header of the
+// slice (its column pointers, then its length). Evaluates nothing when the base is no `#soa` value.
+lower_soa_info :: proc(lower: ^Lowerer, base_node: u32) -> (soa: ^checker.Type_Info, through_pointer: bool, ok: bool) #no_bounds_check {
+	p         := lower.program
+	f         := p.files[lower.file_index]
+	base_type := f.node_types[base_node]
+	if base_type == checker.TYPE_INVALID do return nil, false, false
+	raw := checker.type_unwrap_distinct(p, base_type)
+	through_pointer = p.types[raw].kind == .Pointer && !p.types[raw].is_multi
+	soa_type       := checker.type_unwrap_distinct(p, p.types[raw].element_type) if through_pointer else raw
+	soa = &p.types[soa_type]
+	return soa, through_pointer, soa.is_soa
+}
+
+lower_soa_base :: proc(lower: ^Lowerer, base_node: u32, through_pointer: bool) -> Value_Id #no_bounds_check {
+	if through_pointer do return lower_expr_scalar(lower, base_node)
+	return lower_value_address(lower, base_node, lower.program.files[lower.file_index].node_types[base_node])
+}
+
+lower_soa_length :: proc(lower: ^Lowerer, base: Value_Id, soa: ^checker.Type_Info) -> Value_Id #no_bounds_check {
+	if soa.kind == .Array do return ir_constant_new(lower.function, .Integer_64, i64(soa.array_length))
+	return lower_load(lower, base, .Integer_64, i64(soa.field_count) * 8)
+}
+
+// The loop captures the slice header before its first turn. A row reference reuses these addresses in the body.
+lower_soa_columns :: proc(lower: ^Lowerer, base: Value_Id, soa: ^checker.Type_Info) -> [^]Value_Id #no_bounds_check {
+	columns := lower_value_list(lower, soa.field_count)
+	if lower.failed do return nil
+
+	for index in u32(0)..<soa.field_count {
+		columns[index] = lower_soa_column(lower, base, soa, index)
+		if soa.kind == .Slice do lower_flag_add(lower, columns[index], FLAG_LOAD_SOA_COL)
+	}
+
+	return columns
+}
+
+// The two sources of column addresses are an indexed value and the columns captured on loop entry.
+Soa_Row :: struct {
+	record:   ^checker.Type_Info,
+	storage:  ^checker.Type_Info,
+	base:     Value_Id,
+	columns:  [^]Value_Id,
+	position: Value_Id,
+}
+
+lower_soa_bind :: proc(lower: ^Lowerer, local: u32, position: Value_Id, columns: [^]Value_Id) #no_bounds_check {
+	p        := lower.program
+	relative := lower_loop_local(lower, local)
+	if lower.failed do return
+	record := &p.types[checker.type_unwrap_distinct(p, p.locals[local].type_id)]
+	row    := Soa_Row {.record, .position, .columns}
+	if p.locals[local].is_soa_ref {
+		_ = lower_push(lower, &lower.soa_refs, Soa_Ref_Binding {local = relative, .row})
+	} else if lower.local_is_slot[relative] {
+		lower_soa_read(lower, &row, lower.local_slots[relative])
+	} else if record.field_count != 0 {
+		lower_reject(lower)
+	}
+}
+
+lower_soa_reference :: proc(lower: ^Lowerer, node: u32) -> (row: Soa_Row, found: bool) #no_bounds_check {
+	file := lower.program.files[lower.file_index]
+	if file.ast.nodes[node].kind != .Expr_Ident || file.node_symbols[node] < checker.LOCAL_SYMBOL_BASE do return {}, false
+	relative := (file.node_symbols[node] - checker.LOCAL_SYMBOL_BASE) - lower.first_local
+
+	for index := int(lower.soa_refs.count) - 1; index >= 0; index -= 1 {
+		binding := &lower.soa_refs.items[index]
+		if binding.local == relative do return binding.row, true
+	}
+
+	return {}, false
+}
+
+// One index and one check serve all fields, including a row with no fields.
+lower_soa_row :: proc(lower: ^Lowerer, node: u32) -> (row: Soa_Row, found: bool) #no_bounds_check {
+	p := lower.program
+	expression := p.files[lower.file_index].ast.nodes[node]
+	if expression.kind != .Expr_Index do return lower_soa_reference(lower, node)
+	storage, through_pointer := lower_soa_info(lower, expression.a) or_return
+	row.storage = storage
+	row.record  = &p.types[checker.type_unwrap_distinct(p, storage.element_type)]
+	row.base    = lower_soa_base(lower, expression.a, through_pointer)
+	if lower.failed do return row, true
+	row.position = lower_index_int(lower, expression.b, storage)
+	if !lower.failed && !lower.no_bounds_check do lower_bounds_check(lower, row.position, lower_soa_length(lower, row.base, storage), expression.token)
+	return row, true
+}
+
+lower_soa_column :: proc(lower: ^Lowerer, base: Value_Id, soa: ^checker.Type_Info, field: u32) -> Value_Id #no_bounds_check {
+	if soa.kind == .Array do return lower_add_offset(lower, base, i64(lower.program.fields[soa.first_field + field].offset))
+	return lower_load(lower, base, .Integer_64, i64(field) * 8)
+}
+
+lower_column_element :: proc(lower: ^Lowerer, column, index: Value_Id, field: ^checker.Field_Info) -> Value_Id #no_bounds_check {
+	size := lower.program.types[field.type_id].size
+	if size == 0 do return column
+	offset := index
+	if size != 1 do offset = lower_binary(lower, .Multiply, .Integer_64, index, ir_constant_new(lower.function, .Integer_64, i64(size)))
+	return lower_binary(lower, .Add, .Integer_64, column, offset)
+}
+
+lower_soa_cell :: proc(lower: ^Lowerer, row: ^Soa_Row, index: u32) -> Value_Id #no_bounds_check {
+	column := row.columns[index] if row.columns != nil else lower_soa_column(lower, row.base, row.storage, index)
+	field  := &lower.program.fields[row.record.first_field + index]
+	return lower_column_element(lower, column, row.position, field)
+}
+
+lower_soa_field :: proc(lower: ^Lowerer, node: u32, row: ^Soa_Row) -> Value_Id #no_bounds_check {
+	if lower.failed do return NO_VALUE
+	p     := lower.program
+	field := p.files[lower.file_index].node_symbols[node]
+	if field >= p.field_count do return lower_fail(lower, node)
+	first := row.record.first_field
+	if field >= first && field - first < row.record.field_count do return lower_soa_cell(lower, row, field - first)
+	metadata := p.fields[field].metadata
+	if metadata == nil || metadata.using_root == 0 do return lower_fail(lower, node)
+	root := metadata.using_root - 1
+	if root < first || root - first >= row.record.field_count do return lower_fail(lower, node)
+	address := lower_soa_cell(lower, row, root - first)
+	return lower_field_address(lower, address, field, p.fields[root].offset)
+}
+
+// The first element of a range is evaluated once. Subsequent elements reuse each finished field.
+lower_soa_write :: proc(lower: ^Lowerer, row: ^Soa_Row, source: Value_Id, repeat_count: u32 = 0) #no_bounds_check {
+	p := lower.program
+
+	for index in u32(0)..<row.record.field_count {
+		if lower.failed do return
+		field  := &p.fields[row.record.first_field + index]
+		target := lower_soa_cell(lower, row, index)
+		value  := lower_add_offset(lower, source, i64(field.offset))
+		if repeat_count == 0 {
+			lower_copy_aggregate(lower, target, value, field.type_id)
+		} else {
+			lower_fill_loop(lower, target, value, i64(p.types[field.type_id].size), u64(repeat_count) + 1, field.type_id)
+		}
+	}
+}
+
+lower_soa_read :: proc(lower: ^Lowerer, row: ^Soa_Row, destination: Value_Id) #no_bounds_check {
+	for index in u32(0)..<row.record.field_count {
+		if lower.failed do return
+		field  := &lower.program.fields[row.record.first_field + index]
+		source := lower_soa_cell(lower, row, index)
+		lower_copy_aggregate(lower, lower_add_offset(lower, destination, i64(field.offset)), source, field.type_id)
+	}
+}
+
+// Evaluate the assigned value before the base and index. It can read the row it replaces.
+lower_soa_scatter :: proc(lower: ^Lowerer, target: u32, value_node: u32 = parser.NO_NODE, staged: Value_Id = NO_VALUE) -> bool #no_bounds_check {
+	file       := lower.program.files[lower.file_index]
+	expression := file.ast.nodes[target]
+	if expression.kind == .Expr_Index {
+		if _, _, found := lower_soa_info(lower, expression.a); !found do return false
+	} else {
+		if lower.soa_refs.count == 0 || expression.kind != .Expr_Ident do return false
+		if _, found := lower_soa_reference(lower, target); !found do return false
+	}
+	value := staged
+	if value_node != parser.NO_NODE do value = lower_value_copy(lower, value_node, file.node_types[target])
+	if lower.failed do return true
+	row := lower_soa_row(lower, target) or_return
+	lower_soa_write(lower, &row, value)
+	return true
+}
+
+// `p[low:high]` of a `#soa` array or slice gives a `#soa` slice: each column pointer moves by `low` elements, and the
+// length is `high - low`, with the checks of a slice on both bounds. Returns false for another base.
+lower_soa_slice_into :: proc(lower: ^Lowerer, node: u32, dst_addr: Value_Id) -> bool #no_bounds_check {
+	p := lower.program
+	f := p.files[lower.file_index]
+	n := f.ast.nodes[node]
+	soa, through_pointer := lower_soa_info(lower, n.a) or_return
+	base   := lower_soa_base(lower, n.a, through_pointer)
+	length := lower_soa_length(lower, base, soa)
+	low    := ir_constant_new(lower.function, .Integer_64, 0)
+	if n.b != parser.NO_NODE do low = lower_index_int(lower, n.b)
+	high := length
+	if n.c != parser.NO_NODE do high = lower_index_int(lower, n.c)
+	if lower.failed do return true
+	if !lower.no_bounds_check {
+		one := ir_constant_new(lower.function, .Integer_64, 1)
+		if n.c != parser.NO_NODE do lower_slice_bound_check(lower, high, lower_binary(lower, .Add, .Integer_64, length, one), n.token)
+		if n.b != parser.NO_NODE do lower_slice_bound_check(lower, low, lower_binary(lower, .Add, .Integer_64, high, one), n.token)
+	}
+	lower_soa_header(lower, dst_addr, base, soa, low, lower_binary(lower, .Subtract, .Integer_64, high, low))
+	return true
+}
+
+lower_soa_header :: proc(lower: ^Lowerer, destination, base: Value_Id, soa: ^checker.Type_Info, low, length: Value_Id) #no_bounds_check {
+	p      := lower.program
+	record := &p.types[checker.type_unwrap_distinct(p, soa.element_type)]
+	lower_store(lower, destination, length, i64(record.field_count * 8))
+
+	for index in u32(0)..<record.field_count {
+		column := lower_soa_column(lower, base, soa, index)
+		if low != NO_VALUE do column = lower_column_element(lower, column, low, &p.fields[record.first_field + index])
+		lower_store(lower, destination, column, i64(index * 8))
+	}
+}

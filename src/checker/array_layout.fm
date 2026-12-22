@@ -1,0 +1,149 @@
+#module checker
+
+@(cold)
+array_length_error :: proc(p: ^Program, file: File_Id, token: u32) {
+	program_error(p, file, token, "the array length exceeds 4294967295 elements", "E6183")
+}
+
+array_enum_bounds :: proc(p: ^Program, index: Type_Id) -> (first_low, first_high: i64, count: u32, ok: bool) {
+	info := &p.types[index]
+	if info.field_count == 0 do return 0, 0, 0, true
+	minimum, maximum, minimum_high, maximum_high: u64
+
+	for i in u32(0)..<info.field_count {
+		member := &p.enum_values[info.first_field + i]
+		value  := u64(member.value)
+		high   := member.value_hi
+		if info.size < 16 do high = ~u64(0) if info.is_signed && member.value < 0 else 0
+		if i == 0 || comptime_u128_cmp(value, high, minimum, minimum_high, info.is_signed) < 0 {
+			minimum, minimum_high = value, high
+		}
+		if i == 0 || comptime_u128_cmp(value, high, maximum, maximum_high, info.is_signed) > 0 {
+			maximum, maximum_high = value, high
+		}
+	}
+
+	// The inclusive count can need a 129th bit.
+	distance, upper := comptime_u128_sub(maximum, maximum_high, minimum, minimum_high)
+	if upper != 0 || distance >= U32_MAX do return 0, 0, 0, false
+	return i64(minimum), i64(minimum_high), u32(distance + 1), true
+}
+
+// A distinct row keeps its own identity. Follow its representation only for the column list.
+soa_slice_dependency :: proc(p: ^Program, level: ^Layout_Level) -> Type_Id {
+	for {
+		row := &p.types[level.element]
+		if row.kind != .Distinct {
+			if row.kind == .Struct && !row.layout_done && !row.kind_data.record.fields_collected do return level.element
+			return TYPE_INVALID
+		}
+		base := row.element_type if row.layout_done else row.kind_data.distinct_base
+		if base == TYPE_INVALID do return level.element
+		if level.next >= p.type_count {
+			layout_cycle_error(p, level.element)
+			return TYPE_INVALID
+		}
+		level.element = base
+		level.next   += 1
+	}
+}
+
+@(private = "file")
+soa_record :: proc(p: ^Program, type: Type_Id, file: File_Id, token: u32) -> (record: ^Type_Info, ok: bool) {
+	record = &p.types[type]
+	if record.kind != .Struct || !(record.layout_done || record.kind_data.record.fields_collected) {
+		program_error_typed(p, file, token, "the column element type ", type, " must be a struct", "E6022")
+		return nil, false
+	}
+	if record.is_raw_union || record.has_placed_fields {
+		program_error_typed(p, file, token, "the column element type ", type, " must give each field separate storage", "E6022")
+		return nil, false
+	}
+	return record, true
+}
+
+// Both a stored constant and an expression expose the same column at the same offset.
+soa_column_field :: proc(p: ^Program, columns: ^Type_Info, name: string) -> (field: Field_Info, found: bool) {
+	row   := type_unwrap_distinct(p, columns.element_type)
+	index := lookup_struct_field(p, row, name) or_return
+	if p.parallel_mode {
+		p.parallel_abort = true
+		return {}, true
+	}
+	number    := index - p.types[row].first_field
+	element   := p.fields[index].type_id
+	field.name = name
+	if columns.kind == .Array {
+		field.type_id = type_array(p, element, columns.array_length, index_enum = columns.index_enum)
+		field.offset  = p.fields[columns.first_field + number].offset
+	} else {
+		field.type_id = type_pointer(p, element, true)
+		field.offset  = number * u32(program_pointer_size(p))
+	}
+	return field, true
+}
+
+soa_slice_layout :: proc(p: ^Program, slice: ^Type_Info, row: Type_Id, file: File_Id, token: u32) -> bool {
+	record := soa_record(p, row, file, token) or_return
+	word   := u32(program_pointer_size(p))
+	bytes  := (u64(record.field_count) + 1) * u64(word)
+	if bytes > U32_MAX {
+		type_size_error(p, file, token)
+		return false
+	}
+	slice.size        = u32(bytes)
+	slice.align       = word
+	slice.field_count = record.field_count
+	return true
+}
+
+array_layout :: proc(p: ^Program, array: ^Type_Info, file: File_Id, token: u32) -> bool {
+	element := &p.types[array.element_type]
+	if !array.is_soa {
+		bytes := u64(element.size) * u64(array.array_length)
+		if bytes > U32_MAX {
+			type_size_error(p, file, token)
+			return false
+		}
+		array.size  = u32(bytes)
+		array.align = element.align
+		array.needs_object_scan = type_needs_object_scan(p, array.element_type)
+		return true
+	}
+
+	element = soa_record(p, type_unwrap_distinct(p, array.element_type), file, token) or_return
+	first  := p.field_count
+	if !program_table_reserve(p, .Fields, first, int(element.field_count)) do return false
+	layout := Type_Layout { align = 64 if array.is_aosoa else 1 }
+
+	for i in u32(0)..<element.field_count {
+		field     := &p.fields[element.first_field + i]
+		column    := &p.types[field.type_id]
+		bytes     := u64(column.size) * u64(array.array_length)
+		alignment := column.align
+		if array.is_aosoa {
+			tile := u32(16)
+			if bytes > 16 do tile = 32
+			if bytes > 32 do tile = 64
+			alignment = max(tile, alignment)
+		}
+		offset, ok := layout_append(&layout, bytes, alignment)
+		if !ok {
+			type_size_error(p, file, token)
+			return false
+		}
+		p.fields[first + i] = Field_Info {name = field.name, type_id = field.type_id, .offset}
+	}
+
+	if !layout_finish(&layout) {
+		type_size_error(p, file, token)
+		return false
+	}
+	p.field_count    += element.field_count
+	array.first_field = first
+	array.field_count = element.field_count
+	array.size        = layout.size
+	array.align       = layout.align
+	array.needs_object_scan = type_needs_object_scan(p, array.element_type)
+	return true
+}

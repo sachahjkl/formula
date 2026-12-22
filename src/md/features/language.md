@@ -10,6 +10,17 @@ formula is a low-level, data-oriented language for code that must be fast and mu
 - **One pass of the compiler reads each line once.** The grammar needs no symbol table to parse, and a declaration can come after its use.
 - **No hidden cost.** The compiler inserts no allocation, no exception path, no hidden copy of a large value and no call that the source does not show, except the checks of "Semantics" below.
 
+## Type layout
+
+The compiler and the reflection tables use the same byte offsets and sizes.
+An array length and the padded byte size of any type must each fit in `u32`.
+An explicit alignment must be a positive power of two that fits in `u32`.
+It can raise the alignment of the type. It cannot lower the alignment of a member.
+Packing controls the alignment of fields. A placement can overlap an earlier field.
+Two direct fields cannot expose the same name. The blank name `_` does not expose a field.
+A value cannot contain itself, directly or through other values. A pointer can refer to the enclosing type.
+The layout of `Maybe(T)` follows the rules for the single-variant union `union { T }`.
+
 ## Expression checking costs
 
 The Build View can replay checking in a fresh workspace on its worker. Reuse
@@ -116,7 +127,7 @@ An unresolved scalar constant can still have a valid expression type. A variable
 - **`"win64"` counts places, not classes.** The argument at place 0 to 3 goes to `rcx`, `rdx`, `r8` or `r9`, or to `xmm0` to `xmm3` for a float; the next ones go to the stack, 8 bytes each, above 32 bytes of shadow space that the caller reserves, with `rsp` on 16 bytes at the call. A record, an array or another value in memory of 1, 2, 4 or 8 bytes goes as its bytes in a register; any other size goes by the address of a copy that the caller makes, which the callee may write. The one result comes in `rax`, or `xmm0` for a float; a record of 1, 2, 4 or 8 bytes in `rax`; a larger one through a hidden pointer at place 0 (`rcx`), which the callee returns in `rax`. A procedure of `"win64"` has at most one result. It keeps `rbx`, `rbp`, `rdi`, `rsi`, `r12` to `r15` and `xmm6` to `xmm15`: it saves `rsi`, `rdi` and the ten xmm registers in its frame, because the procedures of formula that it calls do not keep them. The caller clears the bits of a result above its type, which the convention leaves undefined. It has no context, as `"c"`. At compile time a procedure of `"win64"` runs in the interpreter as any other: the form changes only the machine code.
 - **The default form is System V with two changes.** It returns up to four integer results in `rax`, `rdx`, `rcx`, `r8`, and up to four float results in `xmm0` to `xmm3`. A record of more than 16 bytes passes by address, never by value in registers. More than four results go through memory that the caller gives as a hidden first argument, as a result in memory does. Reason: one convention, close to the one the processor and the debuggers know, with the multiple results of the language in registers.
 - **A default value is a constant or caller-evaluated expression**, as in Odin: a number, a string, `nil`, a record or an array of constants (`{}`, `Rule{...}`, or the name of such a constant), a procedure, or a context expression such as `context.allocator`. When a parameter omits its explicit type (`proc(limit := 10, allocator := context.allocator)`), the checker infers its concrete type from the default expression (concretizing untyped integer to `int`, untyped float to `f64`, untyped string to `string`, and untyped boolean to `bool`) and propagates `uses_context` only to callers that omit a context-reading default.
-- **A procedure takes any count of parameters and of results.** The checker and the selector keep them in lists that grow in the arena of the compile, so 70 or 300 parameters compile and run as 3 do (`tests/many_parameters.fm`, `tests/many_operands.fm`). Before, the checker cut a signature at 64 parameters and 32 results with no error. A polymorphic procedure, an `#expand` procedure and a target of `#bake_arguments` take at most 32 parameters, and a use past them is an error at the declaration: their compile-time parameters live in a mask of 32 bits (`tests/error_masked_parameter_limit.fm`, `tests/error_bake_parameter_limit.fm`). The other fixed limits of the checker are errors at their place too ([../infrastructure/compiler_architecture.md](../infrastructure/compiler_architecture.md), "Typecheck").
+- **A procedure takes any count of parameters and results.** This includes polymorphic procedures, `#expand` and targets of `#bake_arguments`. Records and unions also accept more than 16 type or value arguments. See `tests/many_parameters.fm`, `tests/many_operands.fm` and `tests/many_poly_parameters.fm`.
 - **`name :: other` is a second name of a procedure** (`other` or `module.other`), polymorphic or not, as in Odin.
 - **`#force_inline` and `#force_no_inline`** as Odin: 535 and 47 procedures of the `src` of modus keep their meaning. Before a call, as `#force_inline f(x)`, the call stays a call: it is a statement.
 - **A call with several results as the one argument of a call** gives its results to the first parameters, and the defaults take the rest: `answer_of(open(...))`. Each result has the type of its parameter. Odin also spreads such a call among other arguments; modus has no such call, so formula refuses it.
@@ -182,6 +193,23 @@ An unresolved scalar constant can still have a valid expression type. A variable
   A jump bypasses later assignments. Keep the captures visible at a break until the target loop exits. A continue can end the last iteration of a finite loop. Only bindings in scope at the target loop's entry can survive it. Resolve labels before merging these paths.
   A direct return can read the previous iteration's value until every path to it overwrites the binding. Join captures by union and definite writes by intersection. Apply the post statement to normal and continue paths, before the next condition. A break skips the post statement. A skipped loop preserves the incoming binding.
 
+## Scoped replacements
+
+The two names in a `replace` binding identify static declarations, including
+declaration aliases. Resolve them with the same lexical lookup and visibility as
+call names. A procedure group keeps its identity until replacement pairs its
+members by name. A procedure value, even one selected from a group, does not
+identify a replacement target.
+
+The replacement walk follows the checked operator binding, including indexed
+stores. Specialize the operator body in its original lexical and injection scope.
+Retarget each call in place. Keep operands in the original syntax to preserve
+evaluation order and writable places. Store hidden arguments only for calls
+that need them, separately from the operands and outside the source graph.
+A compound indexed assignment keeps independent bindings for the read, the
+in-place update and the store. Its read and store share one saved key.
+Inspection operands do not execute in the replacement scope.
+
 ## Polymorphism
 
 - **`$T` in a parameter** makes a polymorphic procedure. `$N: int` takes a constant, and `$text: string` a constant string, a constant in the body: `len(text)` is a constant and a `#run` of the signature reads it ([string_value_parameters.md](string_value_parameters.md)). `where` clauses run at compile time on the types and constants.
@@ -190,7 +218,8 @@ An unresolved scalar constant can still have a valid expression type. A variable
 - **Unnamed records have structural identity.** Two unnamed `struct { ... }` types with the same field names, field types, order, and record flags (`#packed`, `#align(N)`, `#raw_union`, `using`) share one canonical type identity. Named declarations (`A :: struct { ... }`, `B :: struct { ... }`) remain nominal and distinct.
 - **Structural interfaces (`$T/interface S` and `$T: typeid/interface S`)** check that `T` is a `struct` providing every field declared in `S` with a matching type, in any order, at any offset, directly or through `using`, alongside any extra fields. `interface` is a contextual keyword after `/` on `$T` or `typeid`, so `interface` remains a normal identifier everywhere else.
 - **`S` is any `struct`**, named, unnamed, or polymorphic. Inside compound parameter shapes (`^$T/interface S`, `[]$T/interface S`, `[^]$T/interface S`, `[N]$T/interface S`), matching applies to the element type `T`. When `S` is a polymorphic `struct` template such as `Slice_Like($E)`, matching deduces `$E` from the fields of `T` and rejects conflicting deductions. On failure, the compiler reports the exact cause at the call site: non-struct type, missing field, or mismatched field type.
-- **The where clauses of a polymorphic `S` hold for the match**: the fields bind the parameters of `S` (`Num_Box($E)` binds `E` to the type of `val`, `Sized($E, $N)` binds `N` to the length of `items`), and the clauses of `S` must hold for them, as for an instance `Num_Box(string)` (`interface_where_holds`). An argument of the interface that no field binds leaves the clauses unknown, and they refuse nothing. Before 2026-12-11 the match read only the fields, so `Str_Box{val = "hi"}` matched `Num_Box($E) where intrinsics.type_is_numeric(E)` (`tests/error_interfaces.fm`, `tests/interface_where_clause.fm`). The error names no reason yet (`ROADMAP.md`).
+- **A bare polymorphic interface binds its parameters privately.** `interface Position` infers the common type of `x` and `y` without introducing `E` in the procedure. `interface Position($E)` shares the deduction with the signature. Both forms preserve the complete argument type. Every parameter must resolve, including array lengths. A false or undecidable `where` clause rejects the match, including during group selection and `compiles`.
+- **An interface checks the applied record.** A nested field such as `Item(E)` supplies arguments only from an instance of the same declaration. Apply the interface record to the deductions. Its ordinary `#modify` and `where` checks decide whether it exists. Check parameter constraints and compare the resulting field types exactly. A failed match publishes no bindings or incomplete instance.
 - **`[$E]T` against an enumerated array** binds `E` to its index type, as in Odin; against an array with a count, it binds the count.
 - **A polymorphic procedure where a procedure type is expected** (an argument, a variable, a field) makes the instance whose parameter types are the ones of the expected type, as in Odin: `grow: Grow = arena_grow`. A parameter `$N` takes a constant, which no procedure type gives, so such a procedure is refused there.
   A new body starts with no callee and no statement call (`parser.NO_NODE`). The checker reuses stack storage. A stale node number can exempt an unrelated name from E4013 or let a void call supply a value.
@@ -342,7 +371,11 @@ For `[]$T`, infer `T` from the other arguments first. If they do not supply `T`,
 - **Tagged unions and `Maybe(T)` compare with `==` and `!=`** when every variant is comparable. A variant assignable to the union takes the union type on either side of the operator. Compare tags first, then the active payload. Comparability also applies to structs and fixed arrays that contain unions. A union with a nil state compares with `nil` by tag alone.
 - **`nil` is a default value** of a slice, a pointer or a union parameter.
 - **`nil` is the zero of an enumeration and of a bit set**, as in Odin: `return nil` for an error enumeration with `None = 0`. `(^u8)(nil)` converts `nil` to each type that has it.
-- **An element of a constant array at a constant index is a constant value**: a variable of the file can start with `{ELL[0], ELL[1]}`. The base is a literal or the name of a constant literal, not the bytes of a `#run`. The base can also be a field or an element of another constant: `COLORS[1].value` where `COLORS[1]` is `THEME.accent.foreground`.
+- **An element of a constant array at a constant index is a constant value.** A variable of the file can start with `{ELL[0], ELL[1]}`.
+  Follow the initializer of a literal or the typed value of a stored constant, including a result of `#run`.
+  A projection can name another field or element: `COLORS[1].value` where `COLORS[1]` is `THEME.accent.foreground`.
+  A row and a column keep their types. A keyed column keeps the index type and origin of the array.
+  A field keeps its declared type and all its bits, including the high word of a 128-bit integer.
 - **`+` of strings joins constants, at compile time**: no operator allocates, so a string made at run time comes from std:strings, and `name + "!"` on a variable is an error of the check. A slice of a constant string at constant bounds is a constant, as an element of a constant at a constant index is: `"abcdefghic"[:8] + " c"` is the constant `"abcdefgh c"` (`eval_const_string_in`). Before 2026-12-09 the checker accepted both joins and the lowering stopped with an internal error; refused: a join at run time, which would allocate in an operator.
 - **A constant string slice in a module constant must satisfy `0 <= low <= high <= len(text)`.** The evaluator reports the offending bound, even if no code uses the constant. An invalid bound leaves the constant with no type and cannot reach lowering. Speculative string folding still returns no value for an invalid bound. Slices evaluated at run time keep their bounds checks. Seed 131549 found that `WORD[22:5]` left a module constant without a type or a diagnostic.
 - **A variable of the file and a default parameter with no declared type have the type of their value**, as a local has. The checker infers it from the form of the value before the bodies (`infer_default_param_type`): a literal, a name, a call, a conversion, `#run e` (the type of `e`), `u.(T)`, `u.?`, `or_else`, an index or a slice, a procedure literal and its call, `#config`. The check of the value then compares: a value of another type is an error at the variable, `` the type of `g` is not known from its value of the type `f64`: declare it `` (`#insert` gives a text that only the check reads). Until 2026-12-10 a form that the inference did not know took `int`, and the value was converted to it with no error: `g := #run half()` held 2 for 2.5 (`tests/global_inferred_types.fm`, `tests/error_global_inferred_type.fm`). Refused: check the value before the bodies to take its type, which would run each `#run` of a variable before the notes and the constants of `#run`, in another order than today.
@@ -396,7 +429,7 @@ For `[]$T`, infer `T` from the other arguments first. If they do not supply `T`,
   - **A polymorphic procedure has a value only where its instance is made**: as the callee of a call, or where a procedure type is expected; `return same_pair` is `` `same_pair` is polymorphic and has no value: call it, or put it where a procedure type is expected `` (`formulatool fuzz`, seed 479000255; `tests/error_polymorphic_value.fm`).
   - **`#c_vararg` belongs to a foreign procedure**: formula writes no callee of C variadic arguments, so a procedure with a body and such a parameter is an error at its declaration (`tests/error_c_vararg_body.fm`).
 - **A literal with a base takes digits of its base only, one at least**: `0b` takes 0 and 1, `0o` 0 to 7, `0x` 0 to 9 and a to f, each with `_` between them. The lexer reads each hex digit after a base, so `0b1012`, `0o19` and `0x` are one token each, which `lexer.literal_problem` gives `.Integer_Digit`, and the parser reports at the literal, as an escape that does not exist. Before 2026-12-11 such a literal had no error and no value: a constant of it built with a wrong value, and a conversion stopped the lowering with an internal error (`formulatool fuzz` found `u8(0b1010_00000b1010_0000)` in a mutant; `tests/error_literal_base_digits.fm`, `tests/literal_forms.fm`). A decimal literal cannot have the fault: its loop reads decimal digits only, so `12ab` is two tokens.
-- **An untyped integer constant is exact** up to 128 bits, in the checker as in `#run`: `0xFFFFFFFFFFFFFFFF` is 2^64 - 1, not -1. An operator between two untyped integer constants works on 128 signed bits, and a constant keeps its high half (`Constant_Int.high` when `wide`, `Symbol_Info.const_high`), which a conversion to `u128` or `i128` reads; a value that fits in 64 signed bits keeps the form of an `i64`, so the readers of `eval_const_int` see no change. A constant that a variable of `int` takes keeps its low 64 bits, as before. Before 2026-12-11 the checker folded untyped constants on 64 signed bits: `0xFFFFFFFFFFFFFFFF > 0` was false, `0xFFFFFFFFFFFFFFFF / 3` was 0, `-16 >> 2` shifted in zeros, and `wide: u128 = BIG` with `BIG :: 0xFFFFFFFFFFFFFFFF` was 2^128 - 1 (`tests/untyped_constants_exact.fm`; found while fixing the same fault of `#run`, which `formulatool fuzz` found). A typed constant of 128 bits keeps its high word in `const_high` only when its value does not fit 64 signed bits; otherwise its high word is the sign of its low word, in the checker (`constant_high`) and in `#run` (`ct_read_const_symbol`). Until 2026-12-11 `#run` gave such a negative constant a high word of 0: `N : i128 : ~0x4000000000000000` read as 2^64 − 2^62 − 1 (`tests/run_typed_wide_constants.fm`; found by `formulatool fuzz`).
+- **An untyped integer constant is exact** up to 128 bits of magnitude. For example, `0xFFFFFFFFFFFFFFFF` is 2^64 − 1. Two untyped integers use signed 128-bit arithmetic. Check the mathematical value before an implicit conversion to `int` or any other integer type. Only an explicit conversion can discard significant bits. Preserve both words in the checker and in `#run`. When the low word alone represents a signed value, recover the high word by sign extension. See `tests/untyped_constants_exact.fm` and `tests/run_typed_wide_constants.fm`.
 - **A constant of a `bit_set` of 16 bytes holds its 128 bits**, as a constant of a smaller set holds its bits: its high word is the high half of `Constant_Int` and of `Symbol_Info`, the set operations, `~`, `in` and `card` read both words, and a name of such a constant lowers to its two words. Until 2026-12-11 the fold of `card` read the low word alone: `#assert(card(Wide{100}) == 1)` failed (`tests/bit_set_literal_constants.fm`). A comparison of such a set with an operand of no value, a local, has the type of a comparison, a boolean: the first form of the fold of wide sets gave it the type of the set, so `a % ((3 if (Range{1} == ranks) || x else 5) + 1)`, whose divisor the checker folds for a division by zero, was refused (`tests/bit_set_wide_constants.fm`; found by `formulatool fuzz`). Before 2026-12-11 the checker folded no set of more than 8 bytes, so `X :: S{.A, .C}` of `S :: bit_set[R; u128]` had no value and no type: `s := X` dropped the declaration of `s` with no error, and `s: S = X` stopped the lowering with an internal error (`tests/bit_set_wide_constants.fm`; found by the agent of the backends).
 - **A set literal accepts members and constant ranges.** Named and keyed initializers assign values to fields or indices, which a set does not have. The checker and constant evaluator reject these initializers at the entry. A constant declaration of the form `C : Set : {...}` supplies the type for the fold. Before this check, `Set{hash = 0}` reached the lowering as a member expression (CI fuzz seed 623501000).
 - **A SIMD vector literal supplies lanes in order.** The checker and constant evaluator reject initializer keys, even when a constant reads only one lane. Fixed arrays still accept index and range keys. Before this check, a vector literal such as `Lanes{0 = 1}` passed the array key checks and stopped the lowering.
@@ -405,7 +438,51 @@ For `[]$T`, infer `T` from the other arguments first. If they do not supply `T`,
 - **`min`, `max` and `clamp` compare values of one type that orders them**: integers, floats, members of an enumeration or pointers (`check_ordered_arguments`). A string, a boolean, a record or an array is an error at the first argument, `` `min` takes numbers, enumerations or pointers, not `string` ``, and an argument of another type is `mismatched types`: `max(count, ratio)` of an `int` and an `f64`, `clamp(count, small, 7)` of a `u8`. One argument is a type of an integer, a float or an enumeration, which gives its bound, or a `#simd` vector, which gives its least or greatest lane: `min(count)` of a value and `min(string)` are errors. `abs` takes a number or a vector of numbers. Before 2026-12-11 the check took any argument: `min(9.75, "/etc/hosts", 2.5)` and `min(text, other)` stopped the lowering with an internal error, `max(count, ratio)` dropped the fraction, and `min(set)` stopped the lowering (`formulatool fuzz`, seed 479000082; `tests/error_operator_operands.fm`).
 - **`u.?` and `u.(T)` before `or_else` or `or_return`** give the variant and whether the union holds it, as in Odin.
 
+- **Fold each typed integer operation at its own width.** Truncate before the next operation, then extend according to the operand sign. Keep the declared type, including a distinct type. Untyped operands keep their mathematical range until conversion. The positive value `1 << 127` needs an explicit conversion to become the minimum of `i128`.
+- **Bounds are typed constants.** Compare both words of enum members in the order of the backing type. Keep both words of the selected member or integer bound through declarations, constraints and specialization. The low word alone cannot distinguish the two ends of a signed range.
+
 ## Integers of 128 bits
+
+An untyped integer can take a floating-point type when its magnitude fits.
+Compare the two words with the finite limit before rounding. For example,
+the largest `u128` fits in `f64` but exceeds the largest finite `f32`.
+Convert the magnitude as for a typed 128-bit integer: add the low word to
+the high word times 2^64 in `f64`, restore the sign, then round to `f32`
+when requested. Keep both words through names and integer operations.
+
+Use the same limit for an implicit conversion of a finite floating-point
+constant. Filter candidates before ranking them, in either operand order.
+The check never changes a candidate's argument. Explicit conversions can
+round to infinity. IEEE division by zero, NaNs and explicit infinity bits
+keep their values. A decimal literal must parse as an `f64` before any
+conversion. Division in a floating-point context keeps its fraction:
+`x: f32 = 1 / 2` gives 0.5. A typed integer still needs an explicit conversion.
+
+An explicit scalar conversion checks its operand without a destination type.
+Convert the result of that operation, as both `cast` and conversion calls
+do in the IR. Thus `f32(1 / 2)` gives 0.0, while `f32(1.0 / 2)` gives 0.5.
+Passing the destination down to the operands changes integer division and
+can round away bits before a shift, mask or subtraction. Keep both integer
+words until the conversion. An assignment or parameter of type `f32`
+supplies a floating-point context directly, so `single(1 / 2)` gives 0.5.
+The same distinction applies when a specialization reads the argument.
+
+An implicit conversion checks the value before it narrows. Keep the sign of a
+literal through names and unary signs: the maximum of `u128` and `-1` have
+the same two words. Check the complete negation so `-2^127` fits in `i128`.
+A literal needs at most 128 magnitude bits, even in an explicit conversion.
+An explicit conversion such as `u128(-1)` takes the low bits.
+For a signed target narrower than 64 bits, compare both words against
+the sign-extended lower bound. The low word of `-18446744073709551615`
+is 1. Its high word still rules out every narrow signed type.
+
+Two untyped operands still compute on signed 128-bit words. Check the result
+once, before binding it to a type or storing a specialization key. A left
+shift of a nonnegative constant can set the top bit of a mask (`1 << 127`).
+Keep that magnitude for conversion. Signed comparisons, division and right
+shifts still interpret the two words as signed. A bitwise operation makes
+a mask. Either 128-bit type can take its bits, including `~0` and
+`1 | 1 << 127`. A divisor is zero only when both words are zero.
 
 `i128` and `u128` live in two registers. Addition, subtraction, comparison, shifts and the bitwise operations are inline, `&~` and `&~=` too: before 2026-12-10 the lowering had no case for those two and stopped with an internal error (found by `formulatool fuzz` in a quarter of its programs). A conversion of an untyped constant, `u128(1 << 100)` or `i128(0x1_0000_0000_0000_0000)`, keeps its 128 bits, as `#run` does: before 2026-12-10 the lowering read it as a scalar and kept its low 64 bits. Multiplication is inline (`mul` and two `imul`). Division and remainder call two procedures of the runtime of formula, written in formula. 31 files of modus use them.
 
@@ -484,7 +561,15 @@ its type is known and the edit preserves the other expressions and comments.
 - **No garbage collector, no reference count.** Memory is owned by the program.
 - **Arenas are the default.** The base library gives `Arena` (a block of memory and a place), and `new`, `make` take the allocator of the context or an explicit one. The code of the system of modus passes an explicit arena, as it does today.
 - **No hidden allocation.** No construct of the language allocates. A string literal is constant data. `[dynamic]T` and `map` are not types of the language: they are records of the base library (`Array($T)`, `Map($K, $V)`) whose procedures take an allocator. Reason: the reader sees each allocation as a call.
-- **Structure of arrays.** `#soa[N]T` and `#soa[]T` store each field of `T` in its own array, with the syntax of an array of records. modus uses none today (0 files); the form exists because it is the main layout of data-oriented code, and the compiler pays for it only where a program uses it. A `#soa[]T` has the layout of Odin: one pointer for each field, then the length; a `#soa[]T` type has the count 0, which no `#soa[N]T` has.
+- **Structure of arrays.** Each field of a record has one column. A distinct type keeps the columns of the record it names.
+  An array `#soa[N]T` stores the columns inline. A tile `#aosoa[N]T` also aligns them for vector loads.
+  An enum in place of `N` supplies the index range. Its span must satisfy the same size rules as an integer length.
+  A slice `#soa[]T` holds one pointer per field and the length. Its row can contain another slice of the same type.
+  A key in a slice literal selects the next position. The highest occupied position determines the length. Gaps contain zeros.
+  Each direct field needs independent storage. A row cannot declare `#place` or `#raw_union`.
+  A nested record can use either: all its bytes occupy one column.
+  A conversion cannot change between contiguous and column storage. The two forms use different addresses for the same field.
+  An index outside the range fails before any column is read or written.
 - **Zero is a valid value.** Each declared variable is set to zero, unless it is declared with `---`.
 
 ## Source modules

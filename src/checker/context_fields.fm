@@ -1,0 +1,224 @@
+#module checker
+
+#import "std:collections"
+#import "std:memory"
+#import "std:lang/parser"
+
+Context_Declaration :: struct {
+	file:    File_Id,
+	node:    u32,
+	type_id: Type_Id,
+}
+
+Context_Slot :: struct {
+	field\ _index: u32,
+	default_index: int,
+}
+
+collect_context_declarations :: proc(p: ^Program, file: File_Id, head: u32, declarations: ^collections.Array(Context_Declaration)) -> bool {
+	source := p.files[file]
+
+	for node := head; node != parser.NO_NODE; node = source.ast.nodes[node].next {
+		declaration := source.ast.nodes[node]
+		if declaration.kind == .Decl_When {
+			branch := source.node_symbols[node]
+			if branch != 1 && branch != 2 do continue
+			active := declaration.b if branch == 1 else declaration.c
+			if !collect_context_declarations(p, file, active, declarations) do return false
+		} else if declaration.kind == .Decl_Add_Context {
+			field_type := TYPE_INVALID
+			if declaration.a != parser.NO_NODE {
+				field_type = resolve_type_node(p, file, declaration.a)
+				if field_type == TYPE_INVALID || p.table_full do return false
+				if !require_type_layout(p, field_type) do return false
+			}
+			item := Context_Declaration {.file, .node, type_id = field_type}
+			if collections.array_append(declarations, item) != .None {
+				storage_error(p, file, declaration.token, "the checker cannot store the context declarations", "E5004")
+				return false
+			}
+		}
+	}
+
+	return true
+}
+
+context_default_source :: proc(p: ^Program, file: File_Id) -> Context_Default_Source {
+	path := p.modules[p.files[file].module_index].output_path
+	if path == SYSTEM_FAILURE_PATH do return .System_Handler
+	if path == SYSTEM_ALLOCATORS_PATH do return .System_Allocator
+	return .Program
+}
+
+// The procedure that the default `default` names, or 0: the default of the system names `report` of its module.
+context_default_procedure :: proc(p: ^Program, default: Context_Default) -> u32 {
+	f := p.files[default.file_index]
+	if default.value_node == parser.NO_NODE || f.ast.nodes[default.value_node].kind != .Expr_Ident do return 0
+	symbol := lookup_module_symbol_in_file(p, f.module_index, default.file_index, node_tok_text(p, default.file_index, f.ast.nodes[default.value_node].token))
+	return symbol if symbol < p.symbol_count && p.symbols[symbol].kind == .Proc else 0
+}
+
+// Populates the built-in `Context` struct with its 7 base fields plus all `#add_context` declarations.
+build_context_type :: proc(p: ^Program) {
+	// Context has no AST declaration. Its fields can still refer back to it through a value.
+	context_type := &p.types[p.context_type]
+	context_type.layout_check = .Active
+	context_type.layout_done  = false
+	defer {
+		if context_type.layout_check == .Active {
+			context_type.layout_check = .Idle if p.waiting_hit || p.table_full else .Failed
+		}
+	}
+	// Build assertion_failed handler proc type: `proc "contextless" (message: string, place: Source_Place)`.
+	handler_tid, hf, handler_ready := type_fields_add(p, 2)
+	if !handler_ready do return
+	p.fields[hf]     = Field_Info {name = "message", type_id = TYPE_STRING}
+	p.fields[hf + 1] = Field_Info {name = "place", type_id = p.place_type}
+	ptr_size        := u32(program_pointer_size(p))
+	p.types[handler_tid] = Type_Info {
+		kind = .Proc,
+		calling_convention = .Contextless,
+		abi_id      = abi_id_for_convention(p, .Contextless),
+		size        = ptr_size,
+		align       = ptr_size,
+		first_field = hf,
+		field_count = 2,
+		kind_data   = {procedure_returns = {type_id = TYPE_VOID}},
+		layout_done = true,
+	}
+
+	// Resolving a field type can itself add fields. Reserve the contiguous range only afterwards.
+	allocator    := memory.arena_allocator(p.arena)
+	declarations := collections.Array(Context_Declaration) {.allocator}
+
+	for file in u32(0)..<p.file_count {
+		source := p.files[file]
+		if p.modules[source.module_index].is_intrinsics do continue
+		if !source.has_decl_add_context && !source.has_decl_when do continue
+		if !collect_context_declarations(p, File_Id(file), source.ast.nodes[source.ast.root].a, &declarations) do return
+	}
+
+	items       := collections.array_to_slice(&declarations)
+	field_total := int(CONTEXT_BASE_FIELD_COUNT)
+	default_capacity := 0
+
+	for item in items {
+		if item.type_id != TYPE_INVALID do field_total += 1
+		if p.files[item.file].ast.nodes[item.node].b != parser.NO_NODE do default_capacity += 1
+	}
+
+	if field_total > U32_MAX {
+		storage_error(p, NO_FILE, 0, "the checker cannot represent the context field count", "E8002")
+		return
+	}
+	first_field, fields_ready := field_add(p, u32(field_total))
+	if !fields_ready do return
+	defaults, allocated := memory.arena_allocate_slice(p.arena, Context_Default, default_capacity)
+	slots := collections.Map(string, Context_Slot) {.allocator}
+	if !allocated || collections.map_reserve(&slots, field_total) != .None {
+		storage_error(p, NO_FILE, 0, "the checker cannot allocate context fields and defaults", "E5004")
+		return
+	}
+	p.fields[first_field]     = Field_Info {name = "allocator", type_id = p.allocator_type, offset = 0}
+	p.fields[first_field + 1] = Field_Info {name = "temp_allocator", type_id = p.allocator_type, offset = CONTEXT_OFFSET_TEMP_ALLOCATOR}
+	p.fields[first_field + 2] = Field_Info {name = "logger", type_id = p.logger_type, offset = CONTEXT_OFFSET_LOGGER}
+	p.fields[first_field + 3] = Field_Info {name = "assertion_failed", type_id = handler_tid, offset = CONTEXT_OFFSET_ASSERT}
+	p.fields[first_field + 4] = Field_Info {name = "thread_index", type_id = TYPE_U32, offset = CONTEXT_OFFSET_THREAD_INDEX}
+	p.fields[first_field + 5] = Field_Info {name = "user_ptr", type_id = TYPE_RAWPTR, offset = CONTEXT_OFFSET_USER_PTR}
+	p.fields[first_field + 6] = Field_Info {name = "user_index", type_id = TYPE_INT, offset = CONTEXT_OFFSET_USER_INDEX}
+
+	for index in u32(0)..<CONTEXT_BASE_FIELD_COUNT {
+		name := p.fields[first_field + index].name
+		if collections.map_set(&slots, name, Context_Slot { index, -1 }) != .None {
+			storage_error(p, NO_FILE, 0, "the checker cannot index the base context fields", "E5004")
+			return
+		}
+	}
+
+	layout        := Type_Layout {size = CONTEXT_BASE_SIZE, align = 8}
+	field\ _count := CONTEXT_BASE_FIELD_COUNT
+	default_count := 0
+
+	for item in items {
+		if item.type_id == TYPE_INVALID do continue
+		node := p.files[item.file].ast.nodes[item.node]
+		name := node_tok_text(p, item.file, node.token)
+		if collections.map_has(&slots, name) {
+			program_error_named(p, item.file, node.token, "the context already has a field ", name, "", "E6066")
+			continue
+		}
+
+		field_type   := &p.types[item.type_id]
+		offset, fits := layout_append(&layout, u64(field_type.size), field_type.align)
+		// The padded size never decreases. Report the first field that makes it unrepresentable.
+		if !fits || memory.align_forward(int(layout.size), int(layout.align)) > U32_MAX {
+			program_error(p, item.file, node.token, "the size of Context exceeds 4294967295 bytes", "E6181")
+			return
+		}
+		p.fields[first_field + field_count] = Field_Info {.name, type_id = item.type_id, .offset}
+		slot := Context_Slot {field_count, -1}
+		if node.b != parser.NO_NODE {
+			slot.default_index      = default_count
+			defaults[default_count] = Context_Default {field_index = field_count, file_index = item.file, value_node = node.b}
+			default_count += 1
+		}
+		if collections.map_set(&slots, name, slot) != .None {
+			storage_error(p, item.file, node.token, "the checker cannot index the context field", "E5004")
+			return
+		}
+		field_count += 1
+	}
+
+	if int(field_count) != field_total || !layout_finish(&layout) do return
+
+	// Separate defaults can precede their fields. A program default takes precedence in either module order.
+	handler := false
+
+	for item in items {
+		if item.type_id != TYPE_INVALID do continue
+		node        := p.files[item.file].ast.nodes[item.node]
+		name        := node_tok_text(p, item.file, node.token)
+		slot, found := collections.map_get(&slots, name)
+		if !found {
+			program_error_named(p, item.file, node.token, "the context has no field ", name, "", "E6067")
+			continue
+		}
+		source := context_default_source(p, item.file)
+		if slot.default_index >= 0 {
+			if source != .Program do continue
+			if defaults[slot.default_index].source == .Program {
+				program_error_named(p, item.file, node.token, "the field ", name, " of the context has a default already", "E6068")
+				continue
+			}
+		} else {
+			slot.default_index = default_count
+			default_count     += 1
+			if collections.map_set(&slots, name, slot) != .None {
+				storage_error(p, item.file, node.token, "the checker cannot index the context default", "E5004")
+				return
+			}
+		}
+		defaults[slot.default_index] = Context_Default {field_index = slot.field_index, file_index = item.file, value_node = node.b, .source}
+		if name == "assertion_failed" do handler = true
+	}
+
+	if p.table_full do return
+
+	// Each default belongs to a distinct field in the checked field range.
+	p.context_defaults      = defaults[:default_count]
+	p.context_default_count = u32(default_count)
+	if handler {
+		p.context_default_handler = true
+		p.has_context_use         = true
+	}
+	p.types[p.context_type] = Type_Info {
+		kind  = .Struct,
+		size  = layout.size,
+		align = layout.align,
+		.first_field,
+		.field_count,
+		declaration       = p.types[p.context_type].declaration,
+		needs_object_scan = true,
+		layout_done       = true,
+	}
+}

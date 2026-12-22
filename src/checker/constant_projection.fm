@@ -1,0 +1,175 @@
+#module checker
+
+#import "std:collections"
+#import "std:lang/parser"
+
+// The checker limits an enum domain to a span of at most 2^32 - 1.
+// Its members have unique positions even when the low word wraps.
+constant_array_position :: proc(p: ^Program, file: File_Id, node: u32, array: ^Type_Info) -> (position: u64, ok: bool) {
+	if node == parser.NO_NODE do return 0, false
+	if array.kind == .Array && array.index_enum != TYPE_INVALID {
+		key := set_member_const_value(p, file, node, array.index_enum) or_return
+		return u64(key) - u64(array.kind_data.array_low), true
+	}
+	index := eval_const_int(p, file, node) or_return
+	return u64(index), index >= 0
+}
+
+@(private = "file")
+stored_root :: proc(p: ^Program, file: File_Id, node: u32) -> (value: Comptime_Value, ok: bool) {
+	source := p.files[file]
+	n      := source.ast.nodes[node]
+	if n.kind == .Expr_Ident {
+		if const_node_is_local(source, node) do return {}, false
+		name := node_tok_text(p, file, n.token)
+
+		for index := int(p.local_const_count) - 1; index >= 0; index -= 1 {
+			binding := &p.local_consts[index]
+			if binding.name != name do continue
+			if binding.comptime_id == 0 do return {}, false
+			syntax_record_local_binding(p, file, node, name)
+			return p.comptime_values[binding.comptime_id], true
+		}
+	}
+	symbol := const_initializer_named_symbol(p, file, node)
+	if node_sym_is_comptime(symbol) do return p.comptime_values[symbol - COMPTIME_SYMBOL_BASE], true
+	if symbol == 0 || symbol >= COMPTIME_SYMBOL_BASE do return {}, false
+	symbol = resolve_symbol_alias(p, symbol)
+	if symbol == 0 do return {}, false
+	info := &p.symbols[symbol]
+	if info.kind != .Const || info.const_busy do return {}, false
+	if !p.parallel_mode && !p.in_codegen && !p.checking_probe {
+		if !info.const_evaluated do _ = eval_const_symbol(p, symbol)
+		if info.const_is_array && !info.const_settled do const_aggregate_settle(p, symbol)
+	}
+	if !info.const_evaluated do return {}, false
+	id := info.kind_data.constant.comptime_id
+	if info.const_is_code && id == 0 {
+		return {kind = .Code, type_id = TYPE_CODE, str_val = info.kind_data.constant.extra.text,
+			object_id = u32(info.file_index), byte_offset = u32(info.kind_data.constant.value)}, true
+	}
+	if id == 0 || id >= p.comptime_value_count do return {}, false
+	return p.comptime_values[id], true
+}
+
+stored_length :: proc(p: ^Program, file: File_Id, node: u32) -> (length: u64, ok: bool) {
+	if value, found := stored_root(p, file, node); found do return constant_object_length(p, value)
+	if p.files[file].ast.nodes[node].kind == .Expr_Ident do return 0, false
+	value := stored_projection(p, file, node) or_return
+	return constant_object_length(p, value)
+}
+
+// Code uses the file and node pair of the IR interpreter. The parser determines its byte range.
+syntax_code :: proc(p: ^Program, file, node: u32) -> Comptime_Value {
+	if file >= p.file_count || node == parser.NO_NODE do return {}
+	ast := &p.files[file].ast
+	if node >= ast.node_count do return {}
+	expression := ast.nodes[node]
+	if expression.span_start >= expression.span_end || int(expression.span_end) > len(ast.source) do return {}
+	return {kind = .Code, type_id = TYPE_CODE, object_id = file, byte_offset = expression.span_start,
+		int_val = i64(u64(file) << 32 | u64(node)), str_val = ast.source[expression.span_start:expression.span_end]}
+}
+
+@(private = "file")
+code_arguments :: proc(p: ^Program, value: Comptime_Value) -> (Comptime_Value, bool) {
+	file := value.object_id
+	node := u32(value.int_val)
+	if file >= p.file_count || node == parser.NO_NODE do return {}, false
+	source := p.files[file]
+	if node >= source.ast.node_count || source.ast.nodes[node].kind != .Expr_Call do return {}, false
+	first := source.ast.nodes[node].b
+	count := parameter_list_length(source, first)
+	array := type_array(p, TYPE_CODE, u32(count))
+	if array == TYPE_INVALID do return {}, false
+	object := constant_object_new(p, p.types[array].size, p.types[array].align) or_return
+	offset := u32(0)
+
+	for current := first; current != parser.NO_NODE; current = source.ast.nodes[current].next {
+		argument   := source.ast.nodes[current]
+		expression := argument.a if argument.kind == .Field_Init else current
+		constant_object_put_u64(p.constant_objects[object].bytes, offset, u64(file) << 32 | u64(expression))
+		offset += p.types[TYPE_CODE].size
+	}
+
+	return {kind = .Object, type_id = array, object_id = object}, true
+}
+
+constant_projection_step :: proc(p: ^Program, file: File_Id, node: u32, base: Comptime_Value) -> (value: Comptime_Value, ok: bool) {
+	if base.type_id == TYPE_INVALID do return {}, false
+	source   := p.files[file]
+	n        := source.ast.nodes[node]
+	concrete := type_unwrap_distinct(p, base.type_id)
+	info     := &p.types[concrete]
+	if n.kind == .Expr_Index {
+		position := constant_array_position(p, file, n.b, info) or_return
+		return constant_object_index(p, base, position)
+	}
+	if base.kind == .Code && n.kind == .Expr_Selector {
+		member := node_tok_text(p, file, n.token)
+		if member == "text" do return { kind = .String, type_id = TYPE_STRING, str_val = base.str_val }, true
+		if member == "arguments" do return code_arguments(p, base)
+	}
+	if base.kind != .Object || n.kind != .Expr_Selector do return {}, false
+	name := node_tok_text(p, file, n.token)
+	if info.kind == .Pointer && !info.is_multi {
+		concrete = type_unwrap_distinct(p, info.element_type)
+		info     = &p.types[concrete]
+	}
+	if info.kind == .Struct {
+		field := lookup_struct_field(p, concrete, name) or_return
+		return constant_object_field(p, base, field - info.first_field)
+	}
+	if info.is_soa && concrete == type_unwrap_distinct(p, base.type_id) {
+		column := soa_column_field(p, info, name) or_return
+		if column.type_id == TYPE_INVALID do return {}, false
+		return constant_object_read_value(p, base.object_id, base.byte_offset + column.offset, column.type_id), true
+	}
+	return {}, false
+}
+
+// A committed object can have no literal syntax. Resolve its path from the binding outwards.
+stored_projection :: proc(p: ^Program, file: File_Id, node: u32) -> (value: Comptime_Value, ok: bool) {
+	if node == parser.NO_NODE do return {}, false
+	source  := p.files[file]
+	current := node
+	inline_path: [8]u32 = ---
+	path := walk_stack_make(inline_path)
+	defer collections.stack_release(&path)
+
+	for {
+		// Reuse a checked argument array when another selector projects through it.
+		if int(current) < len(source.node_symbols) {
+			symbol := source.node_symbols[current]
+			if node_sym_is_comptime(symbol) && symbol - COMPTIME_SYMBOL_BASE < p.comptime_value_count {
+				stored := p.comptime_values[symbol - COMPTIME_SYMBOL_BASE]
+				if stored.kind == .Code || stored.kind == .Object && p.types[stored.type_id].element_type == TYPE_CODE {
+					value = stored
+					break
+				}
+			}
+		}
+		n := source.ast.nodes[current]
+		if n.kind != .Expr_Selector && n.kind != .Expr_Index do break
+		if n.a == parser.NO_NODE do return {}, false
+		if n.kind == .Expr_Selector && source.ast.nodes[n.a].kind == .Expr_Ident {
+			if _, imported := lookup_import(p, file, node_tok_text(p, file, source.ast.nodes[n.a].token)); imported do break
+		}
+		if !collections.stack_push(&path, current) {
+			storage_error(p, file, n.token, "the checker cannot store the path of a constant", "E5004")
+			return {}, false
+		}
+		current = n.a
+	}
+
+	if value.kind == .Invalid {
+		if path.count == 0 do return {}, false
+		value = stored_root(p, file, current) or_return
+	}
+
+	for path.count > 0 {
+		path.count -= 1
+		value       = constant_projection_step(p, file, path.items[path.count], value) or_return
+	}
+
+	return value, true
+}

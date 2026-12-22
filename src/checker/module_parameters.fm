@@ -1,0 +1,636 @@
+#module checker
+
+#import "std:collections"
+#import "std:lang/parser"
+#import "std:memory"
+#import "std:strings"
+
+// The source graph has one vertex per path. During checking each edge can select
+// a different instance. Never copy a resolved edge from the first instance.
+@(private)
+Module_Resolution :: struct {
+	templates: []Module_Template,
+	edges:     []Module_Edge,
+	requested: u32, // One plus the edge that blocks the current expression.
+	active:    bool,
+}
+
+@(private)
+Module_Work :: struct {
+	incoming:  u32, // One plus the import index, or zero for the root.
+	source:    Module_Id,
+	file:      File_Id,
+	token:     u32,
+	arguments: []Module_Expression,
+	instance:  ^Module_Instance,
+}
+
+@(private)
+Module_Edge_State :: enum u8 { Pending, Resolving, Resolved }
+
+@(private)
+Module_Edge :: struct {
+	source:      Module_Id,
+	declaration: u32,
+	state:       Module_Edge_State,
+}
+
+@(private)
+Module_Template :: struct {
+	parameters: []Module_Parameter,
+	count:      int,
+	incoming:   u32,
+	instances:  ^Module_Instance,
+	trees:      []parser.Ast,
+}
+
+@(private)
+Module_Instance_State :: enum u8 { Binding, Ready }
+
+@(private)
+Module_Instance :: struct {
+	module: Module_Id,
+	values, defaults: []Module_Value,
+	next, parent:     ^Module_Instance,
+	source: Module_Id,
+	state:  Module_Instance_State,
+	next_parameter: int,
+}
+
+@(private)
+Module_Expression :: struct {
+	value:  Module_Value,
+	number: Constant_Int,
+	file:   File_Id,
+	node:   u32,
+}
+
+@(private)
+Module_Parameter :: struct {
+	name: string,
+	file_offset, declaration: u32,
+	shared:  bool,
+	setting: Module_Expression,
+}
+
+@(private)
+Module_Value :: struct {
+	type_id: Type_Id,
+	bits:    i64,
+	text:    string,
+}
+
+@(private = "file")
+same_module_value :: proc(left, right: Module_Value) -> bool {
+	return left.type_id == right.type_id && left.bits == right.bits && left.text == right.text
+}
+
+// Resolve explicit arguments before constructing a target. A forward reference
+// can select another instance of the same source while evaluating the key.
+@(private = "file")
+evaluate_module_expression :: proc(p: ^Program, expression: ^Module_Expression, type_argument: bool) -> bool {
+	if expression.value.type_id != TYPE_INVALID do return true
+	file, node := expression.file, expression.node
+	if type_argument {
+		resolve_early_type_alias(p, file, node)
+		if !typeid_operand_names_type(p, file, node, nil) do return false
+		actual := resolve_type_node(p, file, node)
+		if p.module_resolution.requested != 0 do return false
+		expression.value = {type_id = TYPE_TYPEID, bits = i64(actual)}
+		return actual != TYPE_INVALID
+	}
+	checker: Body_Checker = ---
+	body_checker_init(&checker, p, file, p.files[file].module_index)
+	source := check_expr(&checker, node, TYPE_INVALID)
+	if p.module_resolution.requested != 0 do return false
+	value := Module_Value {type_id = source}
+	#partial switch p.types[source].kind {
+	case .String, .Untyped_String:
+		value.text = eval_const_string(p, file, node) or_return
+	case .Float, .Untyped_Float:
+		number    := eval_const_float(p, file, node) or_return
+		value.bits = transmute(i64) number
+	case .Int, .Bool, .Untyped_Int, .Untyped_Bool:
+		expression.number = eval_const_typed(p, file, node)
+		if !expression.number.ok || p.types[source].size > 8 do return false
+		value.bits = expression.number.value
+	case: return false
+	}
+	if p.module_resolution.requested != 0 do return false
+	expression.value = value
+	return true
+}
+
+@(private = "file")
+module_value :: proc(p: ^Program, expression: ^Module_Expression, expected: Type_Id) -> (result: Module_Value, ok: bool) {
+	if !evaluate_module_expression(p, expression, expected == TYPE_TYPEID) do return
+	result = expression.value
+	if !types_assignable(p, expected, result.type_id) do return {}, false
+	result.type_id = type_default_concrete(p, result.type_id) if expected == TYPE_INVALID else expected
+	if p.types[result.type_id].kind == .Int {
+		check_const_fits_int_wide(p, expression.file, expression.node, expression.number, result.type_id)
+	} else if p.types[result.type_id].kind == .Float {
+		value := transmute(f64) result.bits
+		if expression.number.ok do value = eval_const_float(p, expression.file, expression.node) or_return
+		if result.type_id == TYPE_F32 do value = f64(f32(value))
+		result.bits = transmute(i64) value
+	}
+	return result, true
+}
+
+@(private = "file")
+module_type_argument :: proc(nodes: []parser.Ast_Node, index: u32) -> bool {
+	pattern := nodes[index]
+	return pattern.kind == .Type_Interface || (pattern.kind == .Type_Named && pattern.flags & parser.NODE_FLAG_POLYMORPHIC != 0 && nodes[pattern.c].kind == .Type_Interface)
+}
+
+@(private = "file")
+module_interface :: proc(p: ^Program, file: File_Id, declaration: u32, value: Module_Value) -> bool {
+	if value.type_id != TYPE_TYPEID do return false
+	pattern    := p.files[file].ast.nodes[declaration].a
+	parameters := [declaration]
+	names, _   := procedure_parameters(p, file, parameters, nil, true)
+	bindings   := parameter_list(p, Poly_Binding, len(names)) or_return
+	count      := u32(0)
+	return unify_poly_type(p, file, pattern, Type_Id(value.bits), bindings, &count, true)
+}
+
+@(private = "file")
+publish_module_parameter :: proc(p: ^Program, file: File_Id, declaration: u32, value: Module_Value) -> bool {
+	f      := p.files[file]
+	symbol := &p.symbols[f.node_symbols[declaration]]
+	symbol.const_busy = false
+	if value.type_id == TYPE_TYPEID {
+		p.has_type_decls = true
+		symbol.kind      = .Type
+		symbol.type_id   = Type_Id(value.bits)
+		pattern         := f.ast.nodes[f.ast.nodes[declaration].a]
+		if pattern.kind == .Type_Named {
+			name := node_tok_text(p, file, pattern.token)
+			if name != symbol.name {
+				id, inferred := module_alloc_symbol_hashed(p, f.module_index, name, symbol_name_hash(name), file, pattern.token)
+				if id == 0 do return false
+				inferred.kind       = .Type
+				inferred.type_id    = Type_Id(value.bits)
+				inferred.file_index = file
+				inferred.is_private = true
+				inferred.decl_node  = declaration
+				f.node_symbols[f.ast.nodes[declaration].a] = id
+			}
+		}
+		return true
+	}
+	symbol.const_evaluated = true
+	symbol.type_id         = value.type_id
+	symbol.kind_data.constant.value = value.bits
+	symbol.const_is_float = value.type_id == TYPE_F32 || value.type_id == TYPE_F64
+	if value.type_id == TYPE_STRING {
+		symbol.const_is_string = true
+		symbol.kind_data.constant.extra.text = value.text
+	}
+	return true
+}
+
+@(private = "file")
+module_arguments :: proc(p: ^Program, template: ^Module_Template, file: File_Id, head: u32, shared: bool, arguments: []Module_Expression) -> bool {
+	nodes := p.files[file].ast.nodes
+
+	for index := head; index != 0; index = nodes[index].next {
+		node  := nodes[index]
+		name  := node_tok_text(p, file, node.token)
+		found := false
+
+		for &parameter, slot in template.parameters[:template.count] {
+			if parameter.shared != shared || parameter.name != name do continue
+			found = true
+			if arguments[slot].node != 0 {
+				program_error_named(p, file, node.token, "duplicate module argument ", name, "", "E6241")
+				return false
+			}
+			arguments[slot] = {.file, node = node.b}
+			if shared && parameter.setting.node == 0 do parameter.setting = arguments[slot]
+			break
+		}
+
+		if !found {
+			program_error_named(p, file, node.token, "unknown module parameter ", name, "", "E6240")
+			return false
+		}
+	}
+
+	return true
+}
+
+// A lookup never enters another checker. The driver binds the requested import
+// after the expression has unwound, then resumes the same slot.
+@(private)
+module_edge_ready :: proc(p: ^Program, edge: u32) -> bool {
+	graph := p.module_resolution
+	if !graph.active do return true
+	item := graph.edges[edge]
+	if item.state == .Resolved do return true
+	if graph.templates[item.source].count == 0 do return true
+	if graph.requested == 0 do graph.requested = edge + 1
+	p.waiting_mode = true
+	p.waiting_hit  = true
+	p.note_open    = false
+	return false
+}
+
+@(private = "file")
+module_ensure_owner :: proc(p: ^Program, file: File_Id) -> bool {
+	owner := p.files[file].module_index
+	if p.modules[owner].instance != nil do return true
+	template := &p.module_resolution.templates[owner]
+	if template.count == 0 do return true
+	if template.incoming == 0 do return false
+	return module_edge_ready(p, template.incoming - 1)
+}
+
+@(private = "file")
+read_module_argument :: proc(p: ^Program, argument: ^Module_Expression, name: string, expected: Type_Id) -> (Module_Value, bool) {
+	if !module_ensure_owner(p, argument.file) do return {}, false
+	before    := p.error_count
+	value, ok := module_value(p, argument, expected)
+	if p.error_count != before do return {}, false
+	if !ok {
+		program_error_named(p, argument.file, error_place_node(argument.node), "invalid value for module parameter ", name, "", "E6242")
+	}
+	return value, ok
+}
+
+@(private = "file")
+copy_module_files :: proc(p: ^Program, original, instance: Module_Id, template: ^Module_Template) -> bool {
+	graph  := p.module_resolution
+	source := p.modules[original]
+	p.modules[instance].first_file = p.file_count
+	p.modules[instance].file_count = source.file_count
+	p.modules[instance].warnings   = source.warnings
+	p.modules[instance].owned      = source.owned
+
+	for tree, offset in template.trees {
+		file := p.files[int(source.first_file) + offset]
+		clone := Source_File {
+			path = file.path, resolved_path = file.resolved_path, file_private = file.file_private,
+			insert_file = file.insert_file, insert_token = file.insert_token,
+			place_file = file.place_file, place_token = file.place_token,
+			module_index = instance, first_import = p.import_count, import_count = file.import_count,
+			analysis = file.analysis, analysis_allows = file.analysis_allows, analysis_allow_scopes = file.analysis_allow_scopes,
+			syntax_node_ids = file.syntax_node_ids, syntax_token_ids = file.syntax_token_ids,
+		}
+		clone.ast = file_ast_cache_clone_nodes(p.arena, tree) or_return
+		id       := File_Id(p.file_count)
+		if !commit_source_file(p, clone, {}, true, false) do return false
+
+		for edge in file.first_import..<file.first_import + file.import_count {
+			if int(p.import_count) == len(p.imports) do p.imports = grow_source_table(p.arena, p.imports) or_return
+			if int(p.import_count) == len(graph.edges) do graph.edges = grow_source_table(p.arena, graph.edges) or_return
+			item      := graph.edges[edge]
+			item.state = .Pending
+			graph.edges[p.import_count] = item
+			p.imports[p.import_count]   = {file_index = id, token = p.imports[edge].token, alias = p.imports[edge].alias, target_module = item.source}
+			p.import_count += 1
+		}
+
+		register_file_decls(p, instance, id)
+		if p.table_full do return false
+	}
+
+	return true
+}
+
+@(private = "file")
+create_module_instance :: proc(p: ^Program, source: Module_Id, template: ^Module_Template, parent: ^Module_Instance) -> (item: ^Module_Instance, ok: bool) {
+	item        = memory.arena_allocate(p.arena, Module_Instance) or_return
+	item.module = source
+	item.next   = template.instances
+	item.source = source
+	item.parent = parent
+	item.values = parameter_list(p, Module_Value, template.count) or_return
+	item.defaults = parameter_list(p, Module_Value, template.count) or_return
+	if item.next != nil {
+		original := p.modules[source]
+		id       := module_add(p, original.path, original.output_path, original.collection, false, original.is_library)
+		if id == 0 do return
+		name := strings.builder_make(0, memory.arena_allocator(p.arena))
+		_, _  = strings.builder_write_string(&name, original.qualifier)
+		_, _  = strings.builder_write_string(&name, "/#instance/")
+		_, _  = strings.builder_write_u64(&name, u64(id))
+		p.modules[id].qualifier = strings.to_string(&name)
+		p.modules[id].name      = original.name
+		item.module = id
+		p.modules[id].instance = item
+		if !copy_module_files(p, source, id, template) do return
+	}
+	p.modules[item.module].instance = item
+	template.instances = item
+	return item, true
+}
+
+@(private = "file")
+initialize_module_instance :: proc(p: ^Program, template: ^Module_Template, item: ^Module_Instance, arguments: []Module_Expression, file: File_Id, token: u32) -> bool {
+	for item.next_parameter < template.count {
+		slot        := item.next_parameter
+		parameter   := &template.parameters[slot]
+		owner       := File_Id(p.modules[item.module].first_file + parameter.file_offset)
+		nodes       := p.files[owner].ast.nodes
+		declaration := nodes[parameter.declaration]
+		expected    := TYPE_INVALID
+		if declaration.a != 0 {
+			pattern := nodes[declaration.a]
+			if module_type_argument(nodes, declaration.a) {
+				expected = TYPE_TYPEID
+			} else {
+				expected = resolve_type_node(p, owner, declaration.a)
+				if expected < TYPE_BOOL || expected > TYPE_F64 || expected == TYPE_RAWPTR {
+					program_error_named(p, owner, pattern.token, "unsupported type for module parameter ", parameter.name, "", "E6245")
+					return false
+				}
+			}
+		}
+		if declaration.b != 0 {
+			initial      := Module_Expression {file = owner, node = declaration.b}
+			value, valid := module_value(p, &initial, expected)
+			if !valid || (expected == TYPE_TYPEID && !module_interface(p, owner, parameter.declaration, value)) {
+				program_error_named(p, owner, declaration.token, "invalid default for module parameter ", parameter.name, "", "E6242")
+				return false
+			}
+			expected = value.type_id
+			item.defaults[slot] = value
+		}
+		argument := &arguments[slot]
+		if parameter.shared && parameter.setting.node != 0 do argument = &parameter.setting
+		value := item.defaults[slot]
+		if argument.node != 0 {
+			value = read_module_argument(p, argument, parameter.name, expected) or_return
+			if expected == TYPE_TYPEID && !module_interface(p, owner, parameter.declaration, value) {
+				program_error_named(p, argument.file, error_place_node(argument.node), "invalid value for module parameter ", parameter.name, "", "E6242")
+				return false
+			}
+		} else if declaration.b == 0 {
+			program_error_named(p, file, token, "missing required module parameter ", parameter.name, "", "E6247")
+			return false
+		}
+		if p.module_resolution.requested != 0 do return false
+		item.values[slot] = value
+		if !publish_module_parameter(p, owner, parameter.declaration, value) do return false
+		item.next_parameter += 1
+	}
+
+	item.state = .Ready
+	return true
+}
+
+@(private = "file")
+select_module_instance :: proc(p: ^Program, source: Module_Id, file: File_Id, token: u32, arguments: []Module_Expression) -> (item: ^Module_Instance, ok: bool) {
+	template := &p.module_resolution.templates[source]
+
+	for candidate := template.instances; candidate != nil; candidate = candidate.next {
+		equal := true
+
+		for parameter, slot in template.parameters[:template.count] {
+			if parameter.shared do continue
+			expected := candidate.values[slot]
+			if expected.type_id == TYPE_INVALID {
+				program_error(p, file, token, "cyclic module argument", "E6248")
+				return
+			}
+			value := candidate.defaults[slot]
+			if arguments[slot].node != 0 {
+				value = read_module_argument(p, &arguments[slot], parameter.name, expected.type_id) or_return
+			} else if value.type_id == TYPE_INVALID {
+				program_error_named(p, file, token, "missing required module parameter ", parameter.name, "", "E6247")
+				return
+			}
+			if !same_module_value(value, expected) {
+				equal = false
+				break
+			}
+		}
+
+		if equal {
+			if candidate.state != .Ready {
+				program_error(p, file, token, "cyclic module argument", "E6248")
+				return
+			}
+			return candidate, true
+		}
+	}
+
+	// Only a recursive path that still creates distinct keys consumes compile-time
+	// recursion depth. Neither a wide fan-out nor a chain of new sources does.
+	parent := p.modules[p.files[file].module_index].instance
+	if template.instances != nil {
+		repeated := u32(0)
+
+		for ancestor := parent; ancestor != nil; ancestor = ancestor.parent {
+			if ancestor.source != source do continue
+			repeated += 1
+			if repeated >= COMPTIME_MAX_DEPTH {
+				program_error_named(p, file, token, "recursive module specialization keeps creating new arguments for ", p.modules[source].name, " until the compile-time recursion limit", "E6249")
+				return
+			}
+		}
+	}
+	return create_module_instance(p, source, template, parent)
+}
+
+@(private = "file")
+push_module_work :: proc(p: ^Program, stack: ^collections.Stack(Module_Work), incoming: u32) -> bool {
+	graph := p.module_resolution
+	work  := Module_Work {.incoming}
+	node: parser.Ast_Node
+	if incoming != 0 {
+		edge := incoming - 1
+		item := &graph.edges[edge]
+		if item.state == .Resolved do return true
+		binding := p.imports[edge]
+		if item.state == .Resolving {
+			program_error(p, binding.file_index, binding.token, "cyclic module argument", "E6248")
+			return false
+		}
+		work.source = item.source
+		work.file   = binding.file_index
+		work.token  = binding.token
+		node        = p.files[work.file].ast.nodes[item.declaration]
+		if graph.templates[item.source].count == 0 && (node.b | node.c) == 0 {
+			item.state = .Resolved
+			return true
+		}
+		item.state = .Resolving
+	}
+	template      := &graph.templates[work.source]
+	work.arguments = parameter_list(p, Module_Expression, template.count) or_return
+	if !module_arguments(p, template, work.file, node.b, false, work.arguments) do return false
+	if !module_arguments(p, template, work.file, node.c, true, work.arguments) do return false
+	if !collections.stack_push(stack, work) {
+		storage_error(p, work.file, work.token, "the checker cannot store pending module imports", "E5004")
+		return false
+	}
+	return true
+}
+
+@(private = "file")
+advance_module_work :: proc(p: ^Program, work: ^Module_Work) -> bool {
+	graph := p.module_resolution
+	file, arguments := work.file, work.arguments
+	template        := &graph.templates[work.source]
+	if work.incoming != 0 && !module_ensure_owner(p, file) do return false
+
+	for &argument, slot in arguments {
+		if argument.node == 0 do continue
+		parameter := &template.parameters[slot]
+		setting   := parameter.shared && parameter.setting.file == file && parameter.setting.node == argument.node
+		if setting do argument = parameter.setting
+		nodes  := template.trees[parameter.file_offset].nodes
+		before := p.error_count
+		if !evaluate_module_expression(p, &argument, module_type_argument(nodes, nodes[parameter.declaration].a)) {
+			if before == p.error_count do program_error_named(p, file, error_place_node(argument.node), "invalid value for module parameter ", parameter.name, "", "E6242")
+			return false
+		}
+		if before != p.error_count do return false
+		if setting do parameter.setting = argument
+	}
+
+	if work.instance == nil {
+		work.instance = select_module_instance(p, work.source, file, work.token, arguments) or_return
+	}
+	if work.instance.state != .Ready {
+		if !initialize_module_instance(p, template, work.instance, arguments, file, work.token) do return false
+	}
+	target := work.instance.module
+
+	for parameter, slot in template.parameters[:template.count] {
+		if !parameter.shared || arguments[slot].node == 0 do continue
+		expected := p.modules[target].instance.values[slot]
+		value    := read_module_argument(p, &arguments[slot], parameter.name, expected.type_id) or_return
+		if !same_module_value(value, expected) {
+			program_error_named(p, file, error_place_node(arguments[slot].node), "conflicting program argument ", parameter.name, "", "E6243")
+			return false
+		}
+	}
+
+	if work.incoming != 0 {
+		p.imports[work.incoming - 1].target_module = target
+		graph.edges[work.incoming - 1].state       = .Resolved
+	}
+	return true
+}
+
+// A replay has the resolved edges. It skips the text loader that sets the fast-path flag.
+@(private = "file")
+snapshot_has_module_parameters :: proc(p: ^Program) -> bool {
+	for file in p.files[:p.syntax_file_count] {
+		if !file.ast.has_imports do continue
+		nodes := file.ast.nodes
+
+		for index := nodes[file.ast.root].a; index != 0; index = nodes[index].next {
+			node := nodes[index]
+			if node.kind == .Decl_Const && (node.c | node.d) != 0 do return true
+			if node.kind == .Decl_Import && (node.b | node.c) != 0 do return true
+		}
+	}
+
+	return false
+}
+
+@(private)
+prepare_module_parameters :: proc(p: ^Program) -> bool {
+	if !p.has_module_parameters && !snapshot_has_module_parameters(p) do return true
+	graph := memory.arena_allocate(p.arena, Module_Resolution) or_return
+	p.module_resolution = graph
+	graph.templates     = parameter_list(p, Module_Template, int(p.module_count)) or_return
+	graph.edges         = parameter_list(p, Module_Edge, int(p.import_count)) or_return
+
+	for file, position in p.files[:p.file_count] {
+		if !file.ast.has_imports do continue
+		nodes    := file.ast.nodes
+		edge     := file.first_import
+		template := &graph.templates[file.module_index]
+
+		for index := nodes[file.ast.root].a; index != 0; index = nodes[index].next {
+			node := nodes[index]
+			if node.kind == .Decl_Const && (node.c | node.d) != 0 {
+				name := node_tok_text(p, File_Id(position), node.token)
+
+				for previous in template.parameters[:template.count] {
+					if previous.name == name {
+						program_error_named(p, File_Id(position), node.token, "duplicate module parameter ", name, "", "E6244")
+						return false
+					}
+				}
+
+				if template.count == len(template.parameters) do template.parameters = grow_source_table(p.arena, template.parameters) or_return
+				template.parameters[template.count] = {
+					.name, file_offset = u32(position) - p.modules[file.module_index].first_file,
+					declaration = index, shared = node.d != 0,
+				}
+				template.count += 1
+			} else if node.kind == .Decl_Import {
+				if edge >= file.first_import + file.import_count || p.imports[edge].token != node.token do return false
+				source := p.imports[edge].target_module
+				graph.edges[edge] = {.source, declaration = index}
+				if graph.templates[source].incoming == 0 do graph.templates[source].incoming = edge + 1
+				edge += 1
+			}
+		}
+	}
+
+	for &template, index in graph.templates {
+		if template.count == 0 do continue
+		module        := p.modules[index]
+		template.trees = parameter_list(p, parser.Ast, int(module.file_count)) or_return
+
+		for &tree, offset in template.trees {
+			tree = file_ast_cache_clone_nodes(p.arena, p.files[int(module.first_file) + offset].ast) or_return
+		}
+	}
+
+	// Collect program settings before the first importer can consume a default.
+	for binding, index in p.imports[:p.import_count] {
+		node := p.files[binding.file_index].ast.nodes[graph.edges[index].declaration]
+		if node.c == 0 do continue
+		template  := &graph.templates[binding.target_module]
+		arguments := parameter_list(p, Module_Expression, template.count) or_return
+		if !module_arguments(p, template, binding.file_index, node.c, true, arguments) do return false
+	}
+
+	return true
+}
+
+@(private)
+bind_module_parameters :: proc(p: ^Program) -> bool {
+	graph := p.module_resolution
+	if graph == nil do return true
+	defer p.module_resolution = nil
+	if p.error_count != 0 || p.table_full do return false
+	graph.active = true
+	stack       := collections.Stack(Module_Work) {allocator = memory.arena_allocator(p.arena)}
+	if graph.templates[0].count != 0 && !push_module_work(p, &stack, 0) do return false
+
+	// Each newly interned instance appends its own unresolved outgoing edges.
+	edge := u32(0)
+
+	for stack.count != 0 || edge < p.import_count {
+		if stack.count == 0 {
+			edge += 1
+			if !push_module_work(p, &stack, edge) do return false
+			continue
+		}
+		mode, hit := p.waiting_mode, p.waiting_hit
+		complete  := advance_module_work(p, &stack.items[stack.count - 1])
+		p.waiting_mode, p.waiting_hit = mode, hit
+		requested      := graph.requested
+		graph.requested = 0
+		if p.table_full || p.error_count != 0 do return false
+		if requested != 0 {
+			if !push_module_work(p, &stack, requested) do return false
+		} else if complete {
+			stack.count -= 1
+		} else {
+			return false
+		}
+	}
+
+	return p.error_count == 0
+}

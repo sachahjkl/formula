@@ -51,6 +51,13 @@ This is the form of scene 5 of [recordings.md](recordings.md), which is its acce
 - **The span of a node is computed when an error asks it** (`node_span`, built on 2026-12-10 in night mode): the first and the last token of the nodes under it, then the closing brackets that its tokens leave open (the `)` of a call, the `]` of an index, the `}` of a literal). A node on more than one line ends at its last token on its first line. An error names a node as its place with `error_place_node(node)`, which each procedure of an error takes where it takes a token; only `program_error` reads it, and only for an error that a reader gets. The errors of operators, comparisons, calls and intrinsics, indexes, slices, literals, conversions, `or_*`, type assertions, directives and `#insert`, and the values of arguments, assignments and returns, name their node.
 - Refused: **a span in each node, from the parser.** The parser can record one (`formula report` asks it), and recording it always cost 27.5 M instructions on `check src/driver` (+1.56 %) for a span that only an error reads. The compiler of C kept the last token of each node (`node_ends`).
 
+An operator has a private symbol name that distinguishes overloads. A
+diagnostic needs the spelling in the program, including all brackets of
+`[]`, `[]=` and `*[]`. Use the selected declaration for a contract note
+and its location. A numeric suffix in a generated name cannot tell the
+reader which call to change. In `#poke_name`, name the rejected operator
+or the unexpected token after it.
+
 ## Internal errors
 
 Decided on 2026-12-10: `formula ir` printed "legalization refused" and "lowering refused at src/ir/lower_expr.fm:3528", which named no procedure, no operation, no machine, no place in the program and no next step.
