@@ -284,7 +284,10 @@ Other extraction candidates require evidence:
 
 Source and Build ask `std:lang/highlight` for lexical byte spans, typed roles and delimiter depths.
 The classifier takes the compiler's primitive-name predicate and does not check the program.
-Source supplies the graph tokens and keeps its wrapping and fold rules. Build lexes a procedure on the inspection worker.
+Source supplies the graph tokens. Build lexes a procedure on the inspection worker.
+After tab expansion, Source wraps on grapheme boundaries and counts one cell per grapheme, as Build and the monospace painter do.
+Prefer the last standalone space outside the indentation. If none fits, end the row at the cell limit.
+Keep CRLF as one line break. Bound the number of graphemes scanned per row and keep every grapheme intact, regardless of byte length.
 Build projects each role and depth onto the first byte of each grapheme after tab expansion.
 The generated IR and assembly keep their printer-specific rules. The CLI maps the shared roles to its existing JSON strings.
 The compiler does not classify text when it builds directly from FMDB. The interface paints the prepared rows.
