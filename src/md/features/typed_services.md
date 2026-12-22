@@ -229,6 +229,9 @@ Show needs, providers and effects in Structure; paths in Graph; dispatch costs i
 For example: `save_document` gains Clock and allocation, loses Network and process startup.
 Share selection by identity. Compute on a worker. Expose the same facts to machine-readable inspection:
 list disk users, explain a blocking path, find real clocks in tests, network callers, deterministic providers and unknown effects.
+Resolve property witnesses and inspection edges from the same checked call site and concrete caller.
+Keep the variant identity in the search queue. Display its source declaration name in the path.
+Skip the implementation receiver when matching explicit callback arguments to an operation.
 Verify full-window captures and keyboard navigation before claiming visual acceptance.
 
 History compares the selected committed revision with its first parent for the selected procedure.
