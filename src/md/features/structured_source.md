@@ -235,6 +235,11 @@ Capture no prepared procedure groups from text loading. Their hashes, slots and 
 On replay, register the decoded declarations and resolve positions from the restored spelling.
 Do not persist a line index or rerun the lexer or parser for these operations.
 
+Portable capture uses the working directory for path relocation. The loaded graph keeps the project root found during project discovery.
+A parent `lexicon.lex` can put that root outside the capture, even when the entry file is local. Keep this refusal in both formats.
+Report the first rejected path from the relocation pass. If it is the project root, tell the user to run from that directory.
+Only a path check can set the rejected path. Allocation and encoding failures have no rejected path.
+
 The normal text parse records call and argument ranges for `#caller_code`.
 A call in a length or specialization argument can use the same inspection.
 FMDB keeps these ranges with the syntax. For compact documents, derive

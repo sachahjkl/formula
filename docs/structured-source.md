@@ -571,7 +571,11 @@ cmp first second
 
 `--portable` replaces the capture directory in loader paths with `/formula`.
 It maps the installed standard library to `library/` and compiler modules to `src/` on export.
-Keep the project and its other inputs under the working directory. The compiler checks the relocated graph before publishing it.
+Keep the project and its other inputs under the working directory.
+If a path is outside that directory, `source freeze` reports the first path it rejects.
+A `lexicon.lex` in a parent directory can set the project root even when the entry file is local.
+If the command reports the project root, change to that directory. Run the command again with paths relative to that directory.
+The compiler checks the relocated graph before publishing it.
 This option preserves literal strings, source text and resource bytes. Inspect those contents before distribution.
 
 If a project uses `#config`, pass each setting to `source freeze` with `--define NAME=value`.
