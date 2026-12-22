@@ -890,6 +890,7 @@ Direct calls pass the provider pointer through intermediate procedures.
 Two providers of the same type share the same code, even when their states differ.
 Run `formula ir examples/service_clock elapsed` to see the concrete procedure and its provider parameter.
 Unsupported specializations, including variadic procedures, report `E6453`.
+Global initializers cannot borrow providers from a block in `main`.
 Compile-time execution rejects service calls and provider blocks.
 Keep the provider alive throughout the block. The compiler does not yet prove its lifetime.
 
