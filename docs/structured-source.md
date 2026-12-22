@@ -32,6 +32,9 @@ Parallel builds also verify large files in batches. Both paths check the same wh
 For files with implicit identities, the decoder fills the compiler's token and node arrays directly.
 For files with explicit identities, it resolves references through the file's identity index.
 Both paths verify object digests and check the syntax graph before use.
+FMDB and FMPK rebuild registration from the saved declarations and derive source positions from the saved text.
+They store neither the text loader's registration groups nor its line index. Direct builds do not tokenize or parse the text again.
+This changes the file object layout. Regenerate earlier FMDB and FMPK captures from their source text.
 
 **Use trusted inputs.** Obtain the pin from your own capture or a trusted release.
 A matching digest verifies the bytes. Checking a program can execute compile-time code, including during `show` and editing.

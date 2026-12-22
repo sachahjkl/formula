@@ -2,6 +2,7 @@
 
 #import "formula:checker"
 #import "std:format"
+#import "std:hash/blake3"
 #import "std:lang/lexer"
 #import "std:memory"
 #import "std:os"
@@ -178,14 +179,15 @@ test_large_file_in_parallel_wave :: proc(test: ^testing.T) {
 	if !testing.expect_value(test, folder_error, .None) do return
 	defer _ = os.remove_all(folder)
 
-	padding, padding_error := strings.repeat(" ", 600)
+	// Fit two chunk workers, but leave the file in the file pool with three workers.
+	padding, padding_error := strings.repeat(" ", 285)
 	if !testing.expect_value(test, padding_error, .None) do return
 	source := strings.builder_make(320 * 1024)
 	_, _    = strings.builder_write_string(&source, "#module sample\n")
 
 	for index in 0..<512 {
 		// Keep a constant between two runs of procedures to exercise both registration paths.
-		if index == 256 do _, _ = strings.builder_write_string(&source, "middle :: 256\n")
+		if index == 192 do _, _ = strings.builder_write_string(&source, "middle :: 256\n")
 		line := format.to_string("val\\ ue_{} :: proc() -> int {{ return {} }}", index, index)
 		_, _  = strings.builder_write_string(&source, line)
 		_, _  = strings.builder_write_string(&source, padding)
@@ -214,7 +216,7 @@ test_large_file_in_parallel_wave :: proc(test: ^testing.T) {
 	}
 
 	serial_node_count := u32(0)
-	thread_counts     := [3]u32 {1, 4, 8}
+	thread_counts     := [3]u32 {1, 2, 3}
 
 	for thread_count in thread_counts {
 		arena, reserved := os.arena_reserve(1 << 30)
@@ -236,8 +238,9 @@ test_large_file_in_parallel_wave :: proc(test: ^testing.T) {
 		node_count := checker.semantic_node_count(large_file)
 		if thread_count == 1 {
 			serial_node_count = node_count
-		} else if thread_count == 4 {
-			testing.expect(test, node_count > serial_node_count, "Parse the large file in chunks")
+		} else if thread_count == 2 {
+			if !testing.expect(test, node_count > serial_node_count, "Parse the large file in chunks") do return
+			if !testing.expect(test, len(program.files[1].prepared_procedures) != 0, "Prepare a chunk for registration") do return
 		} else {
 			testing.expect(test, node_count == serial_node_count, "Keep the file on the file pool when it cannot fill the chunk pool")
 			testing.expect_value(test, len(program.files[1].prepared_procedures), 0)
@@ -252,17 +255,25 @@ test_large_file_in_parallel_wave :: proc(test: ^testing.T) {
 		}
 		// Leave room for the declarations. Exercise the boundary without touching the intervening pages.
 		middle := program.type_count + 128
-		if thread_count == 4 {
+		snapshot: checker.Syntax_Snapshot
+		if thread_count == 2 {
+			checker.prepare_file_lines(&program, 1)
+			if !testing.expect(test, len(program.files[1].line_offsets) != 0, "Index the loaded text before capture") do return
+			captured: bool
+			snapshot, captured = checker.capture_syntax_snapshot(&program, memory.arena_allocator(&arena))
+			if !testing.expect(test, captured, "Capture the unchecked program") do return
+			testing.expect(test, len(program.files[1].prepared_procedures) != 0, "Capture leaves the text loader's work intact")
 			checker.program_table(&program, .Types).capacity = int(middle) + 1024
 			pending := checker.PENDING_TYPE_BASE
 			if !testing.expect(test, int(pending) >= checker.TYPE_LIMIT, "Keep worker slots outside the permanent table") do return
 			if !testing.expect(test, checker.program_table_commit_range(&program, .Types, int(pending), int(pending + 1))) do return
 			program.types[pending].is_volatile = true
 		}
-		testing.expect(test, checker.check_program(&program), "Check the declarations from both ends of the large file")
-		if thread_count == 4 {
+		if !testing.expect(test, checker.check_program(&program, closed_executable = true), "Check the declarations from both ends of the large file") do return
+		if thread_count == 2 {
 			testing.expect_value(test, program.types[middle].kind, .Proc)
 			testing.expect_value(test, program.types[middle].is_volatile, false)
+			verify_loader_capture(test, &program, &snapshot, folder)
 		}
 		testing.expect_value(test, len(program.files[3].prepared_procedures), 0)
 		// Rebuilding the index follows the module chain across prepared groups and ordinary declarations.
@@ -272,5 +283,52 @@ test_large_file_in_parallel_wave :: proc(test: ^testing.T) {
 		checker.module_sym_hash_rehash(&program, root, u32(len(root.sym_hash)) * 2)
 		testing.expect_value(test, checker.lookup_module_symbol(&program, 0, "ordinary_31"), last)
 		testing.expect_value(test, program.symbols[root.last_symbol].next_module_sym, u32(0))
+	}
+}
+
+verify_loader_capture :: proc(test: ^testing.T, text: ^checker.Program, snapshot: ^checker.Syntax_Snapshot, folder: string) {
+	for kind in 0..<3 {
+		arena, reserved := os.arena_reserve(1 << 30)
+		if !testing.expect(test, reserved, "Reserve the replay arena") do return
+		defer os.arena_release(arena)
+		replay, created := checker.program_create(&arena)
+		if !testing.expect(test, created, "Create the replay program") do return
+		defer checker.program_destroy(&replay)
+		replay.target_os    = text.target_os
+		replay.thread_count = text.thread_count
+
+		if kind == 0 {
+			if !testing.expect(test, checker.load_syntax_snapshot(&replay, snapshot), "Replay the in-memory capture") do return
+		} else {
+			data, frozen := checker.freeze_syntax(snapshot, text, folder, single_file = kind == 2)
+			if !testing.expect(test, frozen, "Freeze the parallel loader result") do return
+			pin := blake3.digest_hex(blake3.hash_bytes(data))
+			loaded, verified := checker.load_build_syntax(&replay, data, string(pin[:]))
+			if !testing.expect(test, loaded && verified, "Replay the saved graph without text loading") do return
+		}
+
+		for file in replay.files[:replay.file_count] {
+			testing.expect_value(test, len(file.prepared_procedures), 0)
+			testing.expect_value(test, len(file.line_offsets), 0)
+		}
+
+		// Workers can find positions without mutating the shared file or arena.
+		file   := replay.files[1]
+		offset := u32(len(file.ast.source))
+		replay.parallel_mode = true
+		place := checker.file_location_of(&replay, 1, offset)
+		replay.parallel_mode = false
+		testing.expect_value(test, place, lexer.location_of(file.ast.source, int(offset)))
+		testing.expect_value(test, len(file.line_offsets), 0)
+		testing.expect_value(test, checker.file_location_of(&replay, 1, offset), place)
+		if !testing.expect(test, checker.check_program(&replay, closed_executable = true), checker.program_error_text(&replay, false)) do return
+
+		for name in string.["main", "value_0", "value_191", "middle", "value_192", "value_511", "offset", "ordinary_0", "ordinary_31"] {
+			original := checker.lookup_module_symbol(text, 0, name)
+			symbol   := checker.lookup_module_symbol(&replay, 0, name)
+			if !testing.expect(test, original != 0 && symbol == original, name) do return
+			testing.expect_value(test, replay.symbols[symbol].kind, text.symbols[original].kind)
+			testing.expect_value(test, replay.symbols[symbol].decl_node, text.symbols[original].decl_node)
+		}
 	}
 }

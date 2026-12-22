@@ -180,7 +180,7 @@ The following offsets are relative to one object. Keep container and pack header
 | `0x0007` | Revision |
 | `0x0008` | Change set |
 | `0x0010` | Compact file syntax |
-| `0x000a` | File metadata |
+| `0x0015` | File metadata |
 | `0x000b` | Module table |
 | `0x000c` | Import table |
 | `0x000d` | Captured resource table |
@@ -304,8 +304,24 @@ Strictly increasing occurrence identities prove uniqueness in one pass. Sort a c
 Never infer the role from an arbitrary record or accept an unreferenced record. The previous monolithic program layout is obsolete.
 For a literal edit, only a declaration, its unit, syntax, file metadata, one group and the program change.
 Separating the five records also lets a change to a resource reuse the module and import tables.
-A file metadata record owns its path, flags, import span, module name, diagnostic text, prepared procedures and line index.
-It links the syntax and optional unit by key. Both metadata records use FMSO schema 1 with kinds 1 (program) and 10 (file).
+A file metadata record owns its path, flags, import span, module name and diagnostic text.
+It links the syntax and optional unit by key. Both metadata records use FMSO schema 1 with kinds 1 (program) and 21 (file).
+Role 21 rejects the previous layout, which stored text loader procedure groups and line offsets.
+Write the path and resolved path, then the u32 module index, the u8 source-input flag and the u8 visibility.
+Next write the first import and import count as u32 values, then the 32-byte unit and syntax keys.
+When the unit key is zero, write the inline spelling. End with the module name, diagnostic text and diagnostic ID.
+Each string starts with its byte length as a little-endian u32. There are no trailing table counts.
+Procedure registration reads the restored declaration chain. Line and column come from the restored spelling.
+The role 21 fixture for `src/ir/ir.fm` is 160 bytes, including the header:
+
+```text
+464d534f010015007000000000000000fa8c9e9cc09d7be7d946f460ba2368f3
+09c085b25497f0824706a97af56c40d30c0000007372632f69722f69722e666d
+000000000d0000000100fc03000005000000357f8f909e248b39811a95daa9ad
+9b2b12221599ff741531484e1094910e251ff6988f3d71822773cabe4cc35701
+4de7013ea9141b41d702b9c54f7d018bfb440200000069720000000000000000
+```
+
 Keep explicit field widths. Never load a missing object from the host.
 Rebuild the source once from gaps and spellings. Construct the parser arrays directly from syntax records.
 No text parser, v5 transport buffer, native table serializer or second decode is part of replay.

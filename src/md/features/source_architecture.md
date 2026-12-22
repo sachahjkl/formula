@@ -22,7 +22,7 @@ The same batch is one undo position, regardless of the number of selected nodes.
 Representation widths and resource budgets belong at the boundary that enforces them. Never use a scratch buffer size as a language rule.
 The standard library owns file metadata and the module, import and captured resource tables.
 The checker maps compiler records and encodes configuration and edit operations.
-The file codec verifies local fields and ordered offsets before resolving other objects.
+The file codec verifies local fields before resolving other objects.
 Only the adapter knows compiler limits, node and token counts, and the length of the reconstructed spelling.
 Validate file ranges against the decoded module and import tables. Use the directory and record lengths
 to bound allocation before replay. The graph holds contiguous file values. Replay builds a separate index
@@ -36,7 +36,10 @@ Subtract the object header before sizing any payload. A failed size check must p
 Keep file scratch separate from the directory. When a file needs several chunks, use their combined
 size as the next initial allocation. This avoids mapping the same overflow chunks for each file.
 An empty unit address selects inline spelling. A nonempty source input stores its spelling in a separate unit.
-The procedure records keep seven explicit integers. Never serialize the native layout or use a checker type in the codec.
+File metadata excludes text loader work. The checker uses prepared procedure records for one registration pass.
+Their hashes, slots and worker groups do not enter a capture, an edit or a file object.
+Line offsets are an index of the current text. Build the index on demand and scan the text directly when a worker cannot cache it.
+Do not copy the index into the snapshot or reuse it after changing the spelling.
 
 ### Limits during stabilization
 
@@ -103,16 +106,15 @@ The previous 571-file pack still reproduced its own executable.
 Freeze and build use elapsed process time. Load uses the compiler timer. The measurements show no overall speedup.
 
 The strings returned by `codec.decode_file` borrow the authenticated object. Keep it alive while using the file.
-Call `codec.destroy_file` with the same allocator to release the procedure chunks and line offsets.
-The compiler allocates those tables in the snapshot arena. The pack provides the string storage.
-The independent test in `tests/source_file_codec.fm` fixes the 168 bytes of the old `src/ir/ir.fm` object.
-It also checks two procedure chunks, inline spelling and every nonempty truncated payload with a new digest.
+The decoder allocates nothing. Role 21 identifies this layout and the decoder rejects the previous role.
+The independent test in `tests/source_file_codec.fm` fixes the new bytes for the `src/ir/ir.fm` metadata.
+It also checks inline spelling and every truncated payload with a new digest.
 
-Compare the release compiler at f5fe45e3 with the extracted codec on the same 571 files.
-Pin one thread to core 6. Alternate order for six pairs. Compare every portable pack and executable byte for byte.
+Before the role 21 change, the codec extraction benchmark compared f5fe45e3 with the extracted codec on the same 571 files.
+It pinned one thread to core 6, alternated order for six pairs and compared every portable pack and executable byte for byte.
 Median freeze time went from 2.028 to 2.038 s. Median load time went from 569 to 568.5 ms.
 Median build time with the cache disabled went from 1.9715 to 1.9695 s. These results establish no speedup.
-Two generations built from the pack alone matched the text build. The prior 569-file pack reproduced its original executable.
+Two generations built from the pack alone matched the text build. At the time, the 569-file pack reproduced its original executable.
 A change to `checker.Source_File` or parser node layout must not dictate a persistent schema change.
 Keep both prototype paths working until the replacement passes the consumers below. Then delete both readers and writers together.
 Do not ship a permanent second profile, compatibility alias, fallback parser or migration layer. Regenerate test captures from their sources before the cut.
@@ -134,7 +136,6 @@ Its selective reader follows the pinned root to one key group, file record and s
 It validates each payload it uses. It does not validate unrelated files or verify workspace history.
 The reader releases its temporary records and file tables, even if an allocation fails.
 The caller owns the returned path and syntax. Neither borrows the index or the file.
-Compiler limits on prepared procedure chunks belong to the full graph adapter.
 
 The pack and database aliases name one `std:storage.Entry` type. Their ordered entry slices pass directly to either API.
 An entry carries a key and payload view. The container API determines who owns the payload.
@@ -337,7 +338,8 @@ Call `edit.order_splices` before resolving anchors and donors against the origin
 Pass half-open ranges to `edit.independent`. Adjacent ranges can coexist. Two copies can read the same donor.
 A move writes its donor range. Reject it if another operation reads that range, even through a nested expression.
 An `after` or `replace` copies the donor. A move retains descendant and token IDs. Retire all deleted occurrences.
-Preserve expression precedence, indentation, token positions, line offsets and prepared spans. Reject ambiguous spans and overlapping cuts.
+Preserve expression precedence, indentation and token positions. Resolve line and column from the updated spelling.
+Reject ambiguous spans and overlapping cuts.
 For transfers between files of one module, reuse existing imports by resolved module identity. Reject conflicting aliases or missing external dependencies.
 Do not silently expand automatic import transfer to another module. Test references to mutable globals and local shadowing.
 

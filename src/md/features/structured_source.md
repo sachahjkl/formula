@@ -216,6 +216,9 @@ Derive all parser summaries again, including imports and possible compile-time w
 A payload that presents one source spelling and a different tree must fail. Derive both from one authoritative lossless representation.
 Compare direct ingestion against reparsing its projection before trusting the reader on a new syntax kind.
 Keep large identity maps, history and indexes out of the hot compiler records. Ordinary text builds must require no database or editor process.
+Capture no prepared procedure groups from text loading. Their hashes, slots and partitions describe one registration pass.
+On replay, register the decoded declarations and resolve positions from the restored spelling.
+Do not persist a line index or rerun the lexer or parser for these operations.
 
 The normal text parse records call and argument ranges for `#caller_code`.
 A call in a length or specialization argument can use the same inspection.
