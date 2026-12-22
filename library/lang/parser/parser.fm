@@ -221,7 +221,7 @@ Node_Kind :: enum u16 {
 	Enum_Member, // token = name, a = value expr (or 0)
 	Note, // token = @ token, a = expr node, next = next Note
 	Analysis_Allow, // token = analyzer ID, a = reason token, span = declaration
-	Declaration_Attributes, // a = procedure ABI or record members, b = notes, c = modification block, next = deprecation reason
+	Declaration_Attributes, // a = procedure ABI or record members, b = notes, c = modification block, next = trailing metadata
 
 	// Type nodes
 	Type_Named, // token = name, a = module token index plus one (or 0), b = type arguments, c = specialization
@@ -313,6 +313,10 @@ Node_Kind :: enum u16 {
 	Expr_Yield_Block, // a = Stmt_Block prefix, b = final expression
 	Expr_Block, // a = Stmt_Block prefix, b = final expression
 	Decl_Poke_Name, // a = namespace expression, b = declaration reference
+	Decl_Service_Interface, // token = name, a = Field list (operation name and Type_Proc)
+	Stmt_Provide, // token = #provide, a = Service_Binding list, b = Stmt_Block
+	Service_Binding, // a = Type_Named service, b = provider expression
+	Service_Requirements, // token = #requires, a = Type_Named service list (or 0 for an empty set)
 }
 
 // Bit in `node_child_mask` that identifies `Ast_Node.a` as a child index.
@@ -335,9 +339,9 @@ node_child_mask :: proc(kind: Node_Kind) -> u8 {
 		.Stmt_Fallthrough, .Decl_Collection, .Decl_Foreign_Import,
 		.Stmt_Break, .Stmt_Continue, .Decl_Asm_Body:
 		return 0
-	case .Field, .Type_Proc, .Expr_Or_Block, .Expr_Block:
+	case .Field, .Type_Proc, .Expr_Or_Block, .Expr_Block, .Stmt_Provide, .Service_Binding:
 		return AST_CHILD_A | AST_CHILD_B
-	case .Stmt_Block, .Decl_Foreign:
+	case .Stmt_Block, .Decl_Foreign, .Decl_Service_Interface, .Service_Requirements:
 		return AST_CHILD_A
 	case .Stmt_For_In:
 		return AST_CHILD_B | AST_CHILD_C | AST_CHILD_D
@@ -428,6 +432,7 @@ Ast_Node :: struct {
 #assert(size_of(Ast_Node) == 48)
 
 // In a Declaration_Attributes node, a/b/c and next hold node indexes.
+// The trailing metadata list holds the deprecation string, then the service requirements, when present.
 // Flags hold contract bits, and d/token/span_start/span_end hold attribute tokens in this order.
 // A zero token index means the attribute is absent.
 Attribute_Tokens :: struct {
@@ -448,7 +453,9 @@ attribute_tokens :: proc "contextless" (nodes: []Ast_Node, metadata: u32) -> Att
 attribute_record_members :: proc "contextless" (nodes: []Ast_Node, metadata: u32) -> u32 {
 	if metadata == NO_NODE do return NO_NODE
 	first := nodes[metadata].a
-	if first == NO_NODE || nodes[first].kind < .Decl_Const || nodes[first].kind > .Decl_Distinct do return NO_NODE
+	if first == NO_NODE do return NO_NODE
+	kind := nodes[first].kind
+	if kind != .Decl_Service_Interface && (kind < .Decl_Const || kind > .Decl_Distinct) do return NO_NODE
 	return first
 }
 
@@ -470,7 +477,17 @@ attribute_modify_block :: proc "contextless" (nodes: []Ast_Node, metadata: u32) 
 
 // Returns the optional string node of `#deprecated`. A bare directive sets only the contract bit.
 attribute_deprecation_reason :: proc "contextless" (nodes: []Ast_Node, metadata: u32) -> u32 {
-	return NO_NODE if metadata == NO_NODE else nodes[metadata].next
+	if metadata == NO_NODE do return NO_NODE
+	first := nodes[metadata].next
+	return first if first != NO_NODE && nodes[first].kind == .Expr_String else NO_NODE
+}
+
+// Returns the explicit `#requires` node, or `NO_NODE` if the clause is absent.
+attribute_service_requirements :: proc "contextless" (nodes: []Ast_Node, metadata: u32) -> u32 {
+	if metadata == NO_NODE do return NO_NODE
+	first := nodes[metadata].next
+	if first != NO_NODE && nodes[first].kind == .Expr_String do first = nodes[first].next
+	return first if first != NO_NODE && nodes[first].kind == .Service_Requirements else NO_NODE
 }
 
 // Returns the declared contract bits from `attribute_metadata`, or zero. The mask excludes inferred effects.
@@ -587,13 +604,14 @@ ensure_attribute_metadata :: proc(p: ^Parser, node: u32) -> ^Ast_Node {
 }
 
 @(private = "file")
-attach_procedure_metadata :: proc(p: ^Parser, node, abi_expr: u32, modify_block: u32 = NO_NODE, contracts: u32 = 0, reason: u32 = NO_NODE) {
+attach_procedure_metadata :: proc(p: ^Parser, node, abi_expr: u32, modify_block: u32 = NO_NODE, contracts: u32 = 0, reason: u32 = NO_NODE, requirements: u32 = NO_NODE) {
 	metadata := ensure_attribute_metadata(p, node)
 	if metadata == nil do return
 	metadata.a     = abi_expr
 	metadata.c     = modify_block
 	metadata.flags = u64(contracts)
-	metadata.next  = reason
+	metadata.next  = reason if reason != NO_NODE else requirements
+	if reason != NO_NODE do p.nodes[reason].next = requirements
 }
 
 @(private = "file")
@@ -1763,7 +1781,42 @@ parse_modify :: proc(p: ^Parser, token: u32) -> u32 {
 }
 
 @(private = "file")
-parse_procedure_suffix :: proc(p: ^Parser, returns: u32, flags: ^u64, contracts: ^u32, is_operator := false) -> (where_expr, modify_block, reason: u32) {
+parse_service_name :: proc(p: ^Parser) -> u32 {
+	start  := p.cursor
+	name   := expect(p, .Identifier, "expected a service name", "E3510")
+	module := u32(0)
+	if !p.had_error && peek_kind(p) == .Dot {
+		module = name + 1
+		_      = advance(p)
+		name   = expect(p, .Identifier, "expected a service name after `.`", "E3510")
+	}
+	node := node_new(p, .Type_Named, name)
+	p.nodes[node].a = module
+	node_span_set(p, node, start)
+	return node
+}
+
+@(private = "file")
+parse_service_requirements :: proc(p: ^Parser, token: u32) -> u32 {
+	_    = expect(p, .Left_Paren, "expected `(` after `#requires`", "E3511")
+	head := NO_NODE
+	tail := NO_NODE
+
+	for peek_kind(p) != .Right_Paren && peek_kind(p) != .End_Of_File && !p.had_error {
+		list_append(p, &head, &tail, parse_service_name(p))
+		if peek_kind(p) != .Comma do break
+		_ = advance(p)
+	}
+
+	_    = expect(p, .Right_Paren, "expected `)` after service requirements", "E3511")
+	node := node_new(p, .Service_Requirements, token)
+	p.nodes[node].a = head
+	node_span_set(p, node, token)
+	return node
+}
+
+@(private = "file")
+parse_procedure_suffix :: proc(p: ^Parser, returns: u32, flags: ^u64, contracts: ^u32, is_operator := false) -> (where_expr, modify_block, reason, requirements: u32) {
 	for !p.had_error {
 		if peek_kind(p) == .Keyword_Where {
 			_ = advance(p)
@@ -1790,6 +1843,9 @@ parse_procedure_suffix :: proc(p: ^Parser, returns: u32, flags: ^u64, contracts:
 		case "#no_alloc": contracts^ |= CONTRACT_NO_ALLOC
 		case "#allocates": contracts^ |= CONTRACT_ALLOCATES
 		case "#explain": contracts^ |= CONTRACT_EXPLAIN
+		case "#requires":
+			if requirements != NO_NODE do parser_fail_at(p, token, "the procedure has two `#requires` clauses", "E3512")
+			if !p.had_error do requirements = parse_service_requirements(p, token)
 		case "#modify":
 			if modify_block != NO_NODE do parser_fail_at(p, token, "the procedure has two `#modify` clauses", "E3481")
 			if !p.had_error do modify_block = parse_modify(p, token)
@@ -1816,7 +1872,7 @@ parse_procedure_suffix :: proc(p: ^Parser, returns: u32, flags: ^u64, contracts:
 		}
 	}
 
-	return where_expr, modify_block, reason
+	return where_expr, modify_block, reason, requirements
 }
 
 @(private = "file")
@@ -2258,7 +2314,11 @@ parse_primary :: proc(p: ^Parser, allow_compound: bool, opened: ^bool = nil) -> 
 			returns = parse_return_types(p, &is_poly)
 		}
 		procedure_contracts := u32(0)
-		where_expr, modify_block, reason := parse_procedure_suffix(p, returns, &conv_flags, &procedure_contracts)
+		where_expr, modify_block, reason, requirements := parse_procedure_suffix(p, returns, &conv_flags, &procedure_contracts)
+		if requirements != NO_NODE {
+			parser_fail_at(p, p.nodes[requirements].token, "`#requires` needs a named procedure declaration", "E3520")
+			return NO_NODE
+		}
 
 		if peek_kind(p) == .Left_Brace {
 			if is_closure_type {
@@ -3958,9 +4018,12 @@ expression_fields :: proc(p: ^Parser, node: u32) -> u8 #no_bounds_check {
 	kind := p.nodes[node].kind
 	if kind == .Decl_Poke_Name do return 0
 	if kind == .Expr_Or_Block do return AST_CHILD_A
-	if kind >= .Expr_Ident do return AST_CHILD_A | AST_CHILD_B | AST_CHILD_C | AST_CHILD_D
+	if kind >= .Expr_Ident && kind <= .Expr_Block do return AST_CHILD_A | AST_CHILD_B | AST_CHILD_C | AST_CHILD_D
 	mask := node_child_mask(kind) & (AST_CHILD_A | AST_CHILD_B | AST_CHILD_C | AST_CHILD_D)
-	if kind == .Switch_Case && (p.nodes[node].b == NO_NODE || p.nodes[p.nodes[node].b].kind < .Expr_Ident) do mask &= ~AST_CHILD_B
+	if kind == .Switch_Case {
+		body_kind := p.nodes[p.nodes[node].b].kind
+		if body_kind < .Expr_Ident || body_kind > .Expr_Block do mask &= ~AST_CHILD_B
+	}
 	return mask
 }
 
@@ -4001,7 +4064,7 @@ expression_next_child :: proc(p: ^Parser, frame: ^Height_Frame) -> u32 #no_bound
 @(private = "file")
 expression_edge_weight :: proc(p: ^Parser, parent: u32, field: u8) -> u32 #no_bounds_check {
 	n := &p.nodes[parent]
-	if n.kind < .Expr_Ident || n.kind == .Field_Init do return 0
+	if n.kind < .Expr_Ident || n.kind > .Expr_Block || n.kind == .Field_Init do return 0
 	if n.kind == .Expr_Unary && p.tokens[n.token].kind != .Ampersand do return 0
 	if n.kind == .Expr_Binary && field == 1 {
 		#partial switch p.tokens[n.token].kind {
@@ -4100,6 +4163,39 @@ parse_run_statement_operand :: proc(p: ^Parser) -> u32 {
 }
 
 @(private = "file")
+parse_provide_statement :: proc(p: ^Parser, token: u32) -> u32 {
+	_    = expect(p, .Left_Brace, "expected `{` after `#provide`", "E3513")
+	head := NO_NODE
+	tail := NO_NODE
+
+	for peek_kind(p) != .Right_Brace && peek_kind(p) != .End_Of_File && !p.had_error {
+		start   := p.cursor
+		service := parse_service_name(p)
+		_        = expect(p, .Assign, "expected `=` after the service name", "E3514")
+		if p.had_error do return NO_NODE
+		value   := parse_expression(p, true)
+		binding := node_new(p, .Service_Binding, start)
+		p.nodes[binding].a = service
+		p.nodes[binding].b = value
+		node_span_set(p, binding, start)
+		list_append(p, &head, &tail, binding)
+		if peek_kind(p) != .Comma do break
+		_ = advance(p)
+	}
+
+	_ = expect(p, .Right_Brace, "expected `}` after service bindings", "E3513")
+	if !p.had_error && peek_kind(p) != .Left_Brace {
+		parser_fail(p, "expected a block after service bindings", "E3515")
+	}
+	if p.had_error do return NO_NODE
+	body := parse_block(p)
+	node := node_new(p, .Stmt_Provide, token)
+	p.nodes[node].a = head
+	p.nodes[node].b = body
+	return node
+}
+
+@(private = "file")
 parse_statement_body :: proc(p: ^Parser) -> u32 #no_bounds_check {
 	kind := peek_kind(p)
 	if kind == .Identifier && starts_replacement(p) {
@@ -4127,6 +4223,11 @@ parse_statement_body :: proc(p: ^Parser) -> u32 #no_bounds_check {
 	if kind == .Directive && token_str(p, p.cursor) != "#this" && token_str(p, p.cursor) != "#procedure_of_call" {
 		dir_tok  := advance(p)
 		dir_name := token_str(p, dir_tok)
+		if dir_name == "#provide" do return parse_provide_statement(p, dir_tok)
+		if dir_name == "#requires" {
+			parser_fail_at(p, dir_tok, "`#requires` must follow a procedure signature", "E3511")
+			return NO_NODE
+		}
 		if dir_name == "#run" {
 			operand := parse_run_statement_operand(p)
 			if operand == NO_NODE do return NO_NODE
@@ -4986,6 +5087,42 @@ parse_module_import :: proc(p: ^Parser, alias: u32) -> u32 {
 }
 
 @(private = "file")
+parse_service_interface :: proc(p: ^Parser, name: u32) -> u32 {
+	_    = advance(p)
+	_    = expect(p, .Left_Brace, "expected `{` after `interface`", "E3516")
+	head := NO_NODE
+	tail := NO_NODE
+	skip_semicolons(p)
+
+	for peek_kind(p) != .Right_Brace && peek_kind(p) != .End_Of_File && !p.had_error {
+		token := expect(p, .Identifier, "expected a service operation name", "E3517")
+		_      = expect(p, .Colon_Colon, "expected `::` after the service operation name", "E3517")
+		if p.had_error do return NO_NODE
+		if peek_kind(p) != .Keyword_Proc {
+			parser_fail(p, "expected a procedure type for the service operation", "E3518")
+			return NO_NODE
+		}
+		signature := parse_type(p)
+		operation := node_new(p, .Field, token)
+		p.nodes[operation].a = signature
+		node_span_set(p, operation, token)
+		list_append(p, &head, &tail, operation)
+		if p.had_error || peek_kind(p) == .Right_Brace || peek_kind(p) == .End_Of_File do break
+		if peek_kind(p) == .Comma {
+			_ = advance(p)
+		} else if peek_kind(p) != .Semicolon && !has_newline_between(p, p.cursor - 1, p.cursor) {
+			parser_fail(p, "expected a separator after the service operation", "E3519")
+		}
+		skip_semicolons(p)
+	}
+
+	_    = expect(p, .Right_Brace, "expected `}` after service operations", "E3516")
+	node := node_new(p, .Decl_Service_Interface, name)
+	p.nodes[node].a = head
+	return node
+}
+
+@(private = "file")
 parse_declaration_body :: proc(p: ^Parser, foreign_member: bool, default_conv_tok: u32) -> u32 #no_bounds_check {
 	kind := peek_kind(p)
 	if kind == .Directive {
@@ -5235,6 +5372,9 @@ parse_declaration_body :: proc(p: ^Parser, foreign_member: bool, default_conv_to
 	}
 	if peek_kind(p) == .Colon_Colon {
 		_ = advance(p)
+		if peek_kind(p) == .Identifier && peek_at(p, 1) == .Left_Brace && token_str(p, p.cursor) == "interface" {
+			return parse_service_interface(p, name_tok)
+		}
 		if peek_kind(p) == .Directive && token_str(p, p.cursor) == "#import" {
 			_ = advance(p)
 			return parse_module_import(p, name_tok + 1)
@@ -5531,7 +5671,7 @@ parse_declaration_body :: proc(p: ^Parser, foreign_member: bool, default_conv_to
 				_       = advance(p)
 				returns = parse_return_types(p, &is_poly)
 			}
-			where_expr, modify_block, reason := parse_procedure_suffix(p, returns, &conv_flags, &procedure_contracts, is_operator)
+			where_expr, modify_block, reason, requirements := parse_procedure_suffix(p, returns, &conv_flags, &procedure_contracts, is_operator)
 			if is_operator && peek_kind(p) != .Left_Brace {
 				parser_fail_at(p, name_tok, "the operator requires a body", "E3491")
 				return NO_NODE
@@ -5544,6 +5684,10 @@ parse_declaration_body :: proc(p: ^Parser, foreign_member: bool, default_conv_to
 				body = parse_block(p)
 			} else if !foreign_member {
 				// Only outside a foreign block does a bare signature name a type.
+				if requirements != NO_NODE {
+					parser_fail_at(p, p.nodes[requirements].token, "`#requires` needs a named procedure declaration", "E3520")
+					return NO_NODE
+				}
 				if conv_flags & NODE_FLAG_REQUIRE_RESULTS != 0 || procedure_contracts & CONTRACT_DEPRECATED != 0 {
 					parser_fail_at(p, name_tok, "the result or deprecation contract needs a procedure declaration", "E3379")
 				}
@@ -5563,8 +5707,8 @@ parse_declaration_body :: proc(p: ^Parser, foreign_member: bool, default_conv_to
 			p.nodes[node].b      = returns
 			p.nodes[node].c      = body
 			p.nodes[node].d      = where_expr
-			if (abi_expr | modify_block | procedure_contracts) != 0 {
-				attach_procedure_metadata(p, node, abi_expr, modify_block, procedure_contracts, reason)
+			if (abi_expr | modify_block | procedure_contracts | requirements) != 0 {
+				attach_procedure_metadata(p, node, abi_expr, modify_block, procedure_contracts, reason, requirements)
 			}
 			return node
 		}
