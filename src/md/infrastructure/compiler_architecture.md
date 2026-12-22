@@ -183,6 +183,11 @@ An identifier mask already locates the first delimiter. Only a short tail needs 
 - **Carry signature attributes into the join.** The worker reads the calling convention and purity from the declaration symbol. The join can use the same values without fetching the last cache line of that symbol. Pending indices fit in 16 bits because each worker owns a bounded list.
   - A single return needs a type ID. Multiple returns need the tuple size instead. Share their slot so two results fit in 64 bytes.
 - **Pass 4 checks the bodies on workers** ("The parallel check of bodies").
+- **Check expansion callers with private file numbers.** The previous index predicts the sequence of templates and the argument count for each unchanged caller.
+  Its worker clones those templates on demand, so the template queue skips them. Only complete positional calls to non-generic macros qualify.
+  Files follow entry order, arguments precede the macro body, and instances follow return order. Nested calls can give three different orders.
+  Keep the call node with each instance. Validate the entire body before publishing files, bindings and context edges at its serial turn.
+  A changed sequence, a pending type or conversion, or a failed check sends the caller back to the serial checker.
 - **Check closed slice loops on template workers.** The first check proves that the loop reads only locals and calls only the comparator or intrinsic `len`.
   Workers resolve the element in the current program and run the statement checker on private facts and locals.
   Reuse private local storage across templates. Each parameter and each declaration needs a distinct syntax node, so the node count bounds the local count.

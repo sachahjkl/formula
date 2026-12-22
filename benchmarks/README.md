@@ -1575,6 +1575,67 @@ All 96 additional Perf images matched the reference. The report improved in both
 The semantic check showed no repeatable speedup. At one thread, the editor index took 0.49 and 0.74 ms longer to rebuild.
 The CLI has no template predictions. Its one-thread times varied between runs. At 16 threads FMDB took 12.5 ms longer than text.
 
+### Dependencies of serial procedure bodies
+
+Profile six indexed checks at 16 threads on `1ec44a49` with the fixed 615-file corpus.
+Time each serial call to `check_single_proc_body`, including nested work. Print records outside the timed interval.
+Record each body’s initial instance count and the highest pre-existing instance ordinal read by a successful cache lookup.
+Count each body once. The means include instrumentation overhead.
+
+| Changes during the check | Bodies per check | Mean ms per check |
+| --- | ---: | ---: |
+| Generic instances without expansions | 564 | 36.526 |
+| Expansions without generic instances | 341 | 14.096 |
+| Both | 28 | 4.431 |
+| Other generated files | 2 | 0.841 |
+| New symbols without files or instances | 16 | 0.478 |
+| None of the above | 254 | 5.544 |
+
+The first serial body started with 142 instances. Of 341 expansion callers, 306 met all four conditions:
+no new types, no new symbols, one file per expansion and no lookup of an instance from an earlier serial body.
+These 306 callers accounted for 1,555 expansions and 11.260 ms per check.
+The largest group used only `ir_resolve` and `ir_operand` (121 callers, 4.34 ms).
+The instrumented executable matched the Perf reference.
+
+The same lookup filter left 318 generic producers, including 17 that also expanded calls.
+All 318 created types. A lookup trace alone cannot establish that their type allocations are independent.
+
+### Check expansion callers on workers
+
+Compare with `1ec44a49` on the same corpus. Workers checked 284 callers and 1,348 expansions per indexed build at 16 threads.
+The serial body count fell from 1,205 to 921. Both versions completed 190 retries.
+The first wave took 8.17 / 9.41 ms. Workers cloned expansion files on demand, leaving 2,962 copies in the template queue.
+The index grew from 25,839,168 to 26,032,760 bytes. The one-thread check used no worker expansions.
+
+Run the candidate, baseline, baseline and candidate in that order. Each run has six pairs per thread count.
+Use the median of twelve indexed builds per version and thread count.
+
+| Indexed Perf, median ms | 1 thread before / after | 16 threads before / after |
+| --- | ---: | ---: |
+| Rebuild the editor index separately | 257.60 / 257.59 | 255.68 / 257.99 |
+| Body pass | 114.78 / 119.22 | 71.37 / 63.54 |
+| All checks | 178.17 / 185.27 | 107.05 / 98.94 |
+| Load, check and generate | 1409.83 / 1461.82 | 296.09 / 288.03 |
+| Complete report | 1659.62 / 1721.12 | 565.80 / 559.03 |
+
+The CLI has no previous index. Six balanced rounds gave these median wall times:
+
+| CLI, median ms | 1 thread before / after | 16 threads before / after |
+| --- | ---: | ---: |
+| Text | 1534.5 / 1530.5 | 298 / 298.5 |
+| FMDB | 1592.5 / 1565.5 | 310.5 / 312.5 |
+
+All 96 measured Perf builds and 48 CLI builds matched their respective executable references.
+All 26 JSON diagnostics matched at both thread counts across the two versions.
+
+Discard the initial CLI series because the baseline executable was a debug build.
+The table uses the verified release baseline. Rebuilding the candidate and both Perf runners with that baseline reproduced their bytes.
+
+In reverse order, checks took 178.62 / 177.47 ms at one thread and 107.68 / 99.46 ms at 16 threads.
+At 16 threads, compilation took 295.74 / 288.15 ms and the report took 565.65 / 559.51 ms.
+All 96 additional Perf images matched the reference. The one-thread slowdown did not repeat.
+The two 16-thread runs saved 8.11 and 8.22 ms in the check. The CLI still took 14 ms longer with FMDB than with text.
+
 ### Moving a procedure between compiler modules
 
 Freeze `src/driver` on Linux amd64 with `--release --portable --database`. Use a separate copy for each trial.

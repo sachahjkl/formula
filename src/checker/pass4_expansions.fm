@@ -1,0 +1,219 @@
+#module checker
+
+#import "std:collections"
+#import "std:memory"
+
+@(private)
+Expansion_Plan :: struct {
+	first, count, arguments: u32,
+}
+
+@(private)
+Expansion_Result :: struct {
+	base:      u32,
+	requests:  []Template_Request,
+	files:     []^Source_File,
+	instances: []Expand_Instance,
+	arguments: []Expand_Arg_Bind,
+	edges:     []Context_Call_Edge,
+	edits:     []Pass4_Ast_Edit,
+}
+
+@(private)
+index_body_activity :: proc(p: ^Program, sid: u32) {
+	queries    := p.semantic_queries
+	files      := p.file_count
+	instances  := p.poly_instance_count
+	expansions := p.expand_instance_count
+	arguments  := p.expand_arg_count
+	types      := p.type_count
+	symbols    := p.symbol_count
+	first      := u32(len(collections.array_to_slice(&queries.templates)))
+	check_single_proc_body(p, sid)
+	if files == p.file_count && instances == p.poly_instance_count do return
+	symbol := &p.symbols[sid]
+	queries.serial_bodies[sid] = u64(symbol.file_index) << 32 | u64(symbol.decl_node)
+	if types == p.type_count && symbols == p.symbol_count && instances == p.poly_instance_count &&
+	p.file_count - files == p.expand_instance_count - expansions && symbol.checked && !symbol.body_check_failed {
+		record_expansion_plan(p, sid, first, p.file_count - files, p.expand_arg_count - arguments)
+	}
+}
+
+// The template array can move while the index grows. Keep offsets until replay.
+@(private = "file")
+record_expansion_plan :: proc(p: ^Program, sid, first, count, arguments: u32) {
+	queries := p.semantic_queries
+	if int(sid) >= len(queries.expansion_plans) || count == 0 do return
+	requests := collections.array_to_slice(&queries.templates)
+	if len(requests) != int(first) + int(count) do return
+
+	for request in requests[first:] {
+		if !template_source(p, request.symbol, request.file, request.node) do return
+		target := &p.symbols[request.symbol]
+		if !target.is_expand || target.is_polymorphic do return
+	}
+
+	queries.expansion_plans[sid] = {first, count, arguments}
+	queries.max_expansion_files  = max(queries.max_expansion_files, count)
+
+	for index in int(first)..<len(requests) do requests[index].expansion_caller = true
+}
+
+@(private)
+begin_expansion_body :: proc(p: ^Program, sid: u32) -> ^Expansion_Result {
+	prior := p.previous_queries
+	if int(sid) >= len(prior.expansion_plans) || p.symbols[sid].kind_data.procedure.closure_info_id != 0 do return nil
+	plan := prior.expansion_plans[sid]
+	if plan.count == 0 do return nil
+	if raw_data(p.files) == raw_data(p.parent_program.files) {
+		files, ready := memory.arena_allocate_slice_uninitialized(p.arena, ^Source_File, int(p.file_count) + int(prior.max_expansion_files))
+		if !ready do return nil
+		_       = copy(files, p.files[:p.file_count])
+		p.files = files
+	}
+	result, ready := memory.arena_allocate(p.arena, Expansion_Result)
+	if !ready do return nil
+	result.base         = p.file_count
+	result.requests     = collections.array_to_slice(&prior.templates)[plan.first:plan.first + plan.count]
+	result.files, ready = memory.arena_allocate_slice_uninitialized(p.arena, ^Source_File, int(plan.count))
+	if !ready do return nil
+	result.instances, ready = memory.arena_allocate_slice_uninitialized(p.arena, Expand_Instance, int(plan.count))
+	if !ready do return nil
+	if plan.arguments != 0 {
+		result.arguments, ready = memory.arena_allocate_slice_uninitialized(p.arena, Expand_Arg_Bind, int(plan.arguments))
+		if !ready do return nil
+	}
+	p.expand_instances = result.instances
+	p.expand_args      = result.arguments
+	p.expand_instance_count    = 0
+	p.expand_arg_count         = 0
+	p.allow_parallel_type_lock = false
+	return result
+}
+
+@(private)
+clone_worker_expansion :: proc(p: ^Program, symbol: u32, caller: File_Id, node: u32) -> File_Id {
+	edits  := p.pass4_ast_edits
+	result := edits.expansion
+	index  := int(p.file_count - result.base)
+	if index >= len(result.requests) do return NO_FILE
+	if u32(caller) < result.base && (caller != edits.file || node < edits.first || node >= edits.end) do return NO_FILE
+	request := result.requests[index]
+	if request.symbol != symbol || !template_source(p, symbol, request.file, request.node) do return NO_FILE
+	saved := previous_template_syntax(p, symbol, request.file, request.node)
+	if saved == nil || len(saved.nodes) == 0 do return NO_FILE
+	file, ready := clone_template_file(p.arena, p.files[request.file], request.node, u32(len(saved.nodes)), saved.nodes)
+	if !ready do return NO_FILE
+	file.place_file  = u32(caller) + 1
+	file.place_token = p.files[caller].ast.nodes[node].token
+	id := File_Id(p.file_count)
+	result.files[index] = file
+	p.files[id]         = file
+	p.file_count       += 1
+	return id
+}
+
+@(private)
+finish_expansion_body :: proc(p: ^Program, sid, first_edge: u32, result: ^Expansion_Result) {
+	parent := p.parent_program
+	defer {
+		p.file_count       = result.base
+		p.expand_instances = parent.expand_instances
+		p.expand_args      = parent.expand_args
+		p.expand_instance_count    = parent.expand_instance_count
+		p.expand_arg_count         = parent.expand_arg_count
+		p.allow_parallel_type_lock = parent.allow_parallel_type_lock
+	}
+	symbol := &p.symbols[sid]
+	if p.parallel_abort || symbol.has_push_context || symbol.calls_indirect_ctx ||
+	int(p.file_count - result.base) != len(result.files) || int(p.expand_instance_count) != len(result.instances) ||
+	int(p.expand_arg_count) != len(result.arguments) {
+		p.parallel_abort = true
+		return
+	}
+
+	for instance, index in result.instances {
+		if p.files[instance.call_file].node_symbols[instance.call_node] != EXPAND_SYMBOL_BASE + u32(index) {
+			p.parallel_abort = true
+			return
+		}
+	}
+
+	edits := p.pass4_ast_edits
+	if edits.count != 0 {
+		ready: bool
+		result.edits, ready = memory.arena_allocate_slice_uninitialized(p.arena, Pass4_Ast_Edit, edits.count)
+		if !ready {
+			p.parallel_abort = true
+			return
+		}
+		_ = copy(result.edits, edits.log[:edits.count])
+	}
+	result.edges = p.context_calls[first_edge:p.context_call_count]
+}
+
+@(private = "file")
+expansion_file :: proc(file: File_Id, base, start: u32) -> File_Id #expand {
+	if u32(file) < base do return file
+	return File_Id(start + (u32(file) - base))
+}
+
+// Reserve every range before exposing the first private file. The serial checker
+// reports exhausted tables at the original call if a preceding body filled them.
+@(private)
+publish_expansion_body :: proc(p: ^Program, sid: u32, result: ^Expansion_Result) -> bool {
+	start := p.file_count
+	end   := int(start) + len(result.files)
+	if int(p.expand_instance_count) + len(result.instances) > len(p.expand_instances) ||
+	int(p.expand_arg_count) + len(result.arguments) > len(p.expand_args) do return false
+
+	for end > len(p.files) {
+		larger := grow_source_table(p.arena, p.files) or_return
+		p.files = larger
+	}
+
+	first     := program_table_add(p, .Expand_Instances, &p.expand_instance_count, u32(len(result.instances)))
+	arguments := program_table_add(p, .Expand_Args, &p.expand_arg_count, u32(len(result.arguments)))
+
+	for file, index in result.files {
+		file.place_file = u32(expansion_file(File_Id(file.place_file - 1), result.base, start)) + 1
+		p.files[int(start) + index] = file
+	}
+
+	p.file_count = u32(end)
+
+	for argument, index in result.arguments {
+		binding         := argument
+		binding.arg_file = expansion_file(binding.arg_file, result.base, start)
+		p.expand_args[int(arguments) + index] = binding
+	}
+
+	for instance, index in result.instances {
+		entry := instance
+		entry.body_file  = expansion_file(entry.body_file, result.base, start)
+		entry.call_file  = expansion_file(entry.call_file, result.base, start)
+		entry.first_arg += arguments
+		id := first + u32(index)
+		p.expand_instances[id] = entry
+		p.files[entry.call_file].node_symbols[entry.call_node] = EXPAND_SYMBOL_BASE + id
+	}
+
+	symbol := &p.symbols[sid]
+	if symbol.uses_context {
+		procedure := &symbol.kind_data.procedure
+		procedure.context_use_file = expansion_file(procedure.context_use_file, result.base, start)
+	}
+
+	for edge in result.edges {
+		call := edge
+		call.file_index = expansion_file(call.file_index, result.base, start)
+		context_call_push(p, call)
+	}
+
+	stats := &p.semantic_queries.stats
+	stats.parallel_expansion_bodies += 1
+	stats.parallel_expansions       += len(result.instances)
+	stats.reused_template_trees     += len(result.instances)
+	stats.expansion_signatures      += len(result.instances)
+	return true
+}
