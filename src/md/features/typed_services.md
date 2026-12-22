@@ -112,6 +112,8 @@ Specialize on procedure identity, generic arguments, relevant options and the or
 Pass state separately. Two fixed dates must share code. A changed network provider must leave rendering and saving intact.
 If a selected operation needs another receiver, propagate the new need over the concrete call edges.
 Split a provisional variant only when incoming environments differ on a needed type. Repeat until the required slots agree.
+After planning entry points, check for uncovered service calls. A disconnected recursive group has no first caller.
+Try its procedures with empty requirements as roots. Delay a missing-provider diagnostic until all reachable bindings are known.
 For example, a calendar that reads a clock needs both slots. A calendar that stores its date needs no clock slot.
 With three choices per service, render needs at most three clock variants, save nine clock/disk pairs and sync three network variants.
 An independent function has one body even with five services and 243 combinations at the root.

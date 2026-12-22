@@ -1,0 +1,255 @@
+#module checker
+
+#import "std:collections"
+#import "std:lang/parser"
+#import "std:memory"
+#import "std:slice"
+#import "std:sort"
+
+@(private = "file")
+Service_Root_Frame :: struct {
+	procedure: u32,
+	next: int,
+}
+
+@(private = "file")
+service_root_order :: proc(calls: []Service_Call, sites: []Service_Site, covered: []bool, allocator: Allocator)
+	-> (order: []u32, failure: memory.Allocator_Error) {
+	arcs := collections.Array(u64) {.allocator}
+	for call in calls {
+		if sites[call.caller].node == parser.NO_NODE || sites[call.callee].node == parser.NO_NODE ||
+			covered[call.caller] || covered[call.callee] do continue
+		collections.array_append(&arcs, u64(call.caller) << 32 | u64(call.callee)) or_return
+	}
+	slice.sort(collections.array_to_slice(&arcs))
+	starts := memory.make_slice_non_zeroed(int, len(sites) + 1, allocator) or_return
+	position := 0
+	for caller in 0..<len(starts) {
+		starts[caller] = position
+		for position < arcs.count && int(arcs.data[position] >> 32) == caller do position += 1
+	}
+
+	visited := memory.make_slice(bool, len(sites), allocator) or_return
+	finished := collections.Array(u32) {.allocator}
+	stack := collections.Array(Service_Root_Frame) {.allocator}
+	for site, index in sites {
+		if site.node == parser.NO_NODE || covered[index] || visited[index] do continue
+		visited[index] = true
+		collections.array_append(&stack, {u32(index), starts[index]}) or_return
+		for stack.count > 0 {
+			frame := &stack.data[stack.count - 1]
+			if frame.next == starts[frame.procedure + 1] {
+				collections.array_append(&finished, frame.procedure) or_return
+				stack.count -= 1
+				continue
+			}
+			callee := u32(arcs.data[frame.next])
+			frame.next += 1
+			if visited[callee] do continue
+			visited[callee] = true
+			collections.array_append(&stack, {callee, starts[callee]}) or_return
+		}
+	}
+	// Reverse finishing order visits source components before their callees.
+	return collections.array_to_slice(&finished)
+}
+
+@(private = "file")
+Service_Root_Trial :: struct {
+	edges: []Service_Variant_Edge,
+	starts: []int,
+	providers: []Service_Root_Provider,
+	compact: []u32,
+	resolver: Service_Variant_Resolver,
+}
+
+@(private)
+Service_Root_Provider :: struct {
+	binding: u64,
+	target: u32,
+}
+
+@(private = "file")
+service_root_provider_less :: proc(left, right: Service_Root_Provider) -> bool {
+	if left.binding != right.binding do return left.binding < right.binding
+	return left.target < right.target
+}
+
+@(private = "file")
+service_root_trial_resolve :: proc(data: rawptr, key: Service_Variant_Call_Key, provider: Type_Id) -> u32 {
+	trial := (^Service_Root_Trial)(data)
+	if trial.resolver.procedure == nil do return 0
+	return trial.compact[trial.resolver.procedure(trial.resolver.userdata, key, provider)]
+}
+
+@(private = "file")
+service_root_trial_add :: proc(compact: []u32, originals: ^collections.Array(u32), procedure: u32) -> memory.Allocator_Error {
+	if compact[procedure] != 0 do return .None
+	collections.array_append(originals, procedure) or_return
+	compact[procedure] = u32(originals.count)
+	return .None
+}
+
+@(private = "file")
+Service_Root_Binding :: struct {
+	key: u64,
+	next: int,
+}
+
+@(private = "file")
+Service_Root_Request :: struct {
+	first_binding: int,
+	wanted: bool,
+}
+
+@(private = "file")
+Service_Root_Closure :: struct {
+	originals: collections.Array(u32),
+	requests: collections.Map(u32, Service_Root_Request),
+	seen: collections.Map(u64, bool),
+	bindings: collections.Array(Service_Root_Binding),
+}
+
+@(private = "file")
+service_root_trial_targets :: proc(trial: ^Service_Root_Trial, closure: ^Service_Root_Closure, key: u64) -> memory.Allocator_Error {
+	first := sort.lower_bound(trial.providers, Service_Root_Provider {binding = key}, service_root_provider_less)
+	for index := first; index < len(trial.providers) && trial.providers[index].binding == key; index += 1 {
+		service_root_trial_add(trial.compact, &closure.originals, trial.providers[index].target) or_return
+	}
+	return .None
+}
+
+@(private = "file")
+service_root_trial_bind :: proc(trial: ^Service_Root_Trial, closure: ^Service_Root_Closure,
+	receivers: []Service_Receiver) -> memory.Allocator_Error {
+	for receiver in receivers {
+		key := u64(receiver.service) << 32 | u64(receiver.type_id)
+		if _, seen := collections.map_get(&closure.seen, key); seen do continue
+		collections.map_set(&closure.seen, key, true) or_return
+		request, _ := collections.map_get(&closure.requests, receiver.service)
+		if request.wanted {
+			service_root_trial_targets(trial, closure, key) or_return
+			continue
+		}
+		collections.array_append(&closure.bindings, {.key, next = request.first_binding}) or_return
+		request.first_binding = closure.bindings.count
+		collections.map_set(&closure.requests, receiver.service, request) or_return
+	}
+	return .None
+}
+
+@(private = "file")
+service_root_trial_request :: proc(trial: ^Service_Root_Trial, closure: ^Service_Root_Closure, service: u32) -> memory.Allocator_Error {
+	request, _ := collections.map_get(&closure.requests, service)
+	if request.wanted do return .None
+	for link := request.first_binding; link != 0; link = closure.bindings.data[link - 1].next {
+		service_root_trial_targets(trial, closure, closure.bindings.data[link - 1].key) or_return
+	}
+	return collections.map_set(&closure.requests, service, {wanted = true})
+}
+
+@(private = "file")
+service_root_trial_plan :: proc(trial: ^Service_Root_Trial, solution: ^Service_Solution, root: Service_Variant_Root,
+	scratch: Allocator, covered, supplemental: []bool)
+	-> (accepted: bool, failure: memory.Allocator_Error) {
+	closure := Service_Root_Closure {
+		originals = {allocator = scratch}, requests = {allocator = scratch},
+		seen = {allocator = scratch}, bindings = {allocator = scratch},
+	}
+	originals := &closure.originals
+	defer for procedure in collections.array_to_slice(originals) do trial.compact[procedure] = 0
+	edges := collections.Array(Service_Variant_Edge) {allocator = scratch}
+	service_root_trial_add(trial.compact, originals, root.procedure) or_return
+	for index := 0; index < originals.count; index += 1 {
+		procedure := originals.data[index]
+		for source in trial.edges[trial.starts[procedure]:trial.starts[procedure + 1]] {
+			edge := source
+			service_root_trial_bind(trial, &closure, edge.overrides) or_return
+			if edge.key.procedure != 0 {
+				service_root_trial_add(trial.compact, originals, edge.key.procedure) or_return
+				edge.key.procedure = trial.compact[edge.key.procedure]
+			} else {
+				service_root_trial_request(trial, &closure, edge.key.service) or_return
+			}
+			edge.caller = u32(index + 1)
+			collections.array_append(&edges, edge) or_return
+		}
+	}
+
+	// Do not initialize a program-sized planner for each disconnected component.
+	// Potential provider targets only determine the size of this trial. The
+	// planner still follows the concrete provider selected at each operation.
+	procedures := memory.make_slice_non_zeroed(Service_Procedure_Needs, originals.count + 1, scratch) or_return
+	procedures[0] = {}
+	for original, index in collections.array_to_slice(originals) do procedures[index + 1] = solution.procedures[original]
+	compact := solution^
+	compact.procedures = procedures
+	roots := [Service_Variant_Root {procedure = 1, site = root.site}]
+	plan, issue, failure := service_plan_variants(&compact, roots, collections.array_to_slice(&edges),
+		{userdata = rawptr(trial), procedure = service_root_trial_resolve}, scratch, scratch)
+	if failure != .None do return
+	if issue.kind != .None do return false
+	for variant in plan.variants {
+		original := originals.data[variant.procedure - 1]
+		covered[original] = true
+		// A later root can replace an earlier trial root if it reaches exactly
+		// the same receiver-free variant through a concrete provider choice.
+		if len(variant.receivers) == 0 do supplemental[original] = false
+	}
+	return true
+}
+
+// Complete the residual graph after planning the ordinary roots. Do not report
+// a missing provider for a trial root if a later root reaches its body.
+@(private)
+service_complete_roots :: proc(solution: ^Service_Solution, roots: ^collections.Array(Service_Variant_Root), edges: []Service_Variant_Edge,
+	calls: []Service_Call, sites: []Service_Site, covered: []bool, providers: []Service_Root_Provider, resolver: Service_Variant_Resolver,
+	allocator: Allocator) -> (failed_root: Service_Variant_Root, failure: memory.Allocator_Error) {
+	finished := service_root_order(calls, sites, covered, allocator) or_return
+	supplemental := memory.make_slice(bool, len(sites), allocator) or_return
+	failed := memory.make_slice(bool, len(sites), allocator) or_return
+	original_count := roots.count
+	ordered := memory.make_slice_non_zeroed(Service_Variant_Edge, len(edges), allocator) or_return
+	_ = copy(ordered, edges)
+	sort.sort_slice(ordered, service_variant_edge_less)
+	starts := memory.make_slice_non_zeroed(int, len(sites) + 1, allocator) or_return
+	position := 0
+	for caller in 0..<len(starts) {
+		starts[caller] = position
+		for position < len(ordered) && int(ordered[position].caller) == caller do position += 1
+	}
+	compact := memory.make_slice(u32, len(sites), allocator) or_return
+	sort.sort_slice(providers, service_root_provider_less)
+	trial := Service_Root_Trial {edges = ordered, .starts, .providers, .compact, .resolver}
+	temporary := memory.growing_arena_make(allocator)
+	defer memory.growing_arena_destroy(&temporary)
+	scratch := memory.growing_arena_allocator(&temporary)
+
+	for index := len(finished) - 1; index >= 0; index -= 1 {
+		procedure := finished[index]
+		if covered[procedure] || len(solution.procedures[procedure].required) != 0 do continue
+		root := Service_Variant_Root {.procedure, site = sites[procedure]}
+		mark := memory.growing_arena_mark(&temporary)
+		accepted, trial_failure := service_root_trial_plan(&trial, solution, root, scratch, covered, supplemental)
+		memory.growing_arena_reset(&temporary, mark)
+		if trial_failure != .None do return {}, trial_failure
+		if !accepted {
+			failed[procedure] = true
+			continue
+		}
+		collections.array_append(roots, root) or_return
+		supplemental[procedure] = true
+	}
+
+	written := original_count
+	for root in roots.data[original_count:roots.count] {
+		if !supplemental[root.procedure] do continue
+		roots.data[written] = root
+		written += 1
+	}
+	roots.count = written
+	for did_fail, procedure in failed {
+		if did_fail && !covered[procedure] do return {procedure = u32(procedure), site = sites[procedure]}
+	}
+	return
+}
