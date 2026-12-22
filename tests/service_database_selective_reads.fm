@@ -1,0 +1,310 @@
+#module service_database_selective_reads
+
+publication :: #import "service_filesystem_publication.fm"
+
+#import "std:bytes"
+#import "std:hash/blake3"
+#import "std:lang/source/codec"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:storage/database"
+#import "std:testing"
+#import "std:testing/faults"
+#import "std:testing/simulation/filesystem"
+
+LARGE_SIZE :: 131073
+HEADER_SIZE :: 20
+RECORD_SIZE :: 36
+
+Fixture :: struct {
+	data: []u8,
+	pin: [64]u8,
+	root_offset, parent_end: int,
+	root, added: database.Entry,
+}
+
+@(private)
+fixture :: proc(test: ^testing.T, allocator: Allocator) -> (result: Fixture, ok: bool) {
+	root_bytes, root_key, root_error := codec.encode_metadata(.Program, transmute([]u8) "program", allocator)
+	if !testing.expect_value(test, root_error, .None) do return
+	large, error := memory.make_slice(u8, LARGE_SIZE, allocator)
+	if !testing.expect_value(test, error, .None) do return
+	initial := database.Entry.[
+		{blake3.hash_string("large"), large},
+		{blake3.hash_string("retired"), transmute([]u8) "retired"},
+		{root_key, root_bytes},
+	]
+	parent, encoded := database.encode(initial[:], allocator)
+	if !testing.expect(test, encoded) do return
+	parent_pin := blake3.digest_hex(blake3.hash_bytes(parent))
+	added      := database.Entry {blake3.hash_string("added"), transmute([]u8) "added"}
+	active     := database.Entry.[initial[0], added, initial[2]]
+	data, extended := database.extend(parent, string(parent_pin[:]), active[:], allocator)
+	if !testing.expect(test, extended) do return
+	digest, indexed := database.index_digest(data)
+	if !testing.expect(test, indexed) do return
+	return {
+		.data, pin = blake3.digest_hex(digest), parent_end = len(parent),
+		root_offset = HEADER_SIZE + 2 * RECORD_SIZE + len(large) + len(initial[1].data),
+		root = initial[2], .added,
+	}, true
+}
+
+@(private)
+open_locked :: proc(test: ^testing.T, disk: ^filesystem.Filesystem, data: []u8) -> (os.File, bool) {
+	if !publication.install(test, disk, data) do return {}, false
+	file, error := filesystem.open(disk, publication.NAME, {.Read, .Write})
+	if !testing.expect_value(test, error, .None) do return {}, false
+	if !testing.expect(test, filesystem.try_lock_exclusive(disk, file)) {
+		_ = filesystem.close(disk, file)
+		return {}, false
+	}
+	return file, true
+}
+
+@(private)
+read_provider :: proc(disk: ^filesystem.Filesystem) -> database.Publication_IO {
+	io := filesystem.publication_io(disk)
+	return {state = io.state, file_size = io.file_size, read_at = io.read_at}
+}
+
+@(private)
+selected :: proc(test: ^testing.T, file: os.File, fixture: Fixture, provider: ^database.Publication_IO, allocator: Allocator) -> bool {
+	index, opened := database.open_selective(file, len(fixture.data), string(fixture.pin[:]), allocator, provider)
+	if !opened do return false
+	defer database.destroy_selective(&index, allocator)
+	if !testing.expect(test, index.count == 3 && index.root == fixture.root.key) do return false
+	_, negative := database.read_selected(&index, -1, allocator)
+	_, past_end := database.read_selected(&index, index.count, allocator)
+	testing.expect(test, !negative && !past_end)
+
+	for expected, position in database.Entry.[fixture.added, fixture.root] {
+		entry, found := database.read_selected(&index, position + 1, allocator)
+		if !found do return false
+		defer memory.free_slice(entry.data, allocator)
+		if !testing.expect(test, entry.key == expected.key && bytes.equal(entry.data, expected.data)) do return false
+	}
+	return true
+}
+
+@(private)
+tails :: proc(test: ^testing.T, file: os.File, fixture: Fixture, provider: ^database.Publication_IO, allocator: Allocator) -> bool {
+	result, read := database.read_catalog_tails(file, len(fixture.data), 2, allocator, provider)
+	if !read do return false
+	defer database.destroy_catalog_tails(result, allocator)
+	expected, valid := database.catalog_tails(fixture.data, 2, allocator)
+	if !testing.expect(test, valid) do return false
+	defer database.destroy_catalog_tails(expected, allocator)
+	if !testing.expect_value(test, len(result), len(expected)) do return false
+	for generation, index in result {
+		reference := expected[index]
+		if !testing.expect(test, generation.end == reference.end && len(generation.entries) == len(reference.entries)) do return false
+		for entry, slot in generation.entries {
+			other := reference.entries[slot]
+			if !testing.expect(test, entry.key == other.key && bytes.equal(entry.data, other.data)) do return false
+		}
+	}
+	testing.expect(test, raw_data(result[0].entries[1].data) == raw_data(result[1].entries[1].data))
+	return true
+}
+
+@(private)
+Read :: #type proc(test: ^testing.T, file: os.File, fixture: Fixture, provider: ^database.Publication_IO, allocator: Allocator) -> bool
+
+@(private)
+run :: proc(test: ^testing.T, read: Read, fixture: Fixture, session: ^faults.Session, expected: bool) {
+	heap := os.heap_allocator()
+	disk := filesystem.make(heap)
+	defer filesystem.destroy(&disk)
+	file, opened := open_locked(test, &disk, fixture.data)
+	if !opened do return
+	defer _ = filesystem.close(&disk, file)
+	offset, seek_error := filesystem.seek(&disk, file, 11, .Start)
+	if !testing.expect(test, seek_error == .None && offset == 11) do return
+	disk.fault_session = session
+	provider := read_provider(&disk)
+	tracker  := memory.tracking_allocator_make(heap, heap)
+	defer memory.tracking_allocator_destroy(&tracker)
+	accepted := read(test, file, fixture, &provider, memory.tracking_allocator(&tracker))
+	testing.expect_value(test, accepted, expected)
+	testing.expect(test, tracker.live_count == 0 && tracker.bad_free_count == 0)
+	disk.fault_session = nil
+	position, position_error := filesystem.seek(&disk, file, 0, .Current)
+	testing.expect(test, position_error == .None && position == offset)
+}
+
+@(private)
+check_replay :: proc(test: ^testing.T, read: Read, fixture: Fixture, rule: faults.Rule, accepted: bool) {
+	trace := faults.make(os.heap_allocator())
+	defer faults.destroy(&trace)
+	rules := faults.Rule.[rule]
+	record := faults.Session {recording = &trace, rules = rules[:]}
+	run(test, read, fixture, &record, accepted)
+	status, position := faults.complete(&record)
+	if !testing.expect(test, status == .OK && position > rule.position) do return
+	events := faults.events(&trace)
+	testing.expect_value(test, events[rule.position].action, rule.action)
+	if rule.action.kind == .Short && rule.action.count > 0 {
+		if !testing.expect(test, rule.position + 1 < len(events), "Retry the rest of the short read") do return
+		partial := events[rule.position]
+		next    := events[rule.position + 1]
+		testing.expect(test, partial.outcome.value == i64(rule.action.count) &&
+			next.request.offset == partial.request.offset + partial.outcome.value &&
+			next.request.length == partial.request.length - partial.outcome.value)
+	}
+	replay := faults.Session {replay = &trace}
+	run(test, read, fixture, &replay, accepted)
+	status, position = faults.complete(&replay)
+	testing.expect(test, status == .OK && position == len(events))
+}
+
+@(test)
+bounded_selective_and_tail_reads_replay_failures :: proc(test: ^testing.T) {
+	arena := memory.growing_arena_make(os.heap_allocator())
+	defer memory.destroy(&arena)
+	data, made := fixture(test, memory.growing_arena_allocator(&arena))
+	if !made do return
+	for read in Read.[selected, tails] {
+		trace := faults.make(os.heap_allocator())
+		defer faults.destroy(&trace)
+		record := faults.Session {recording = &trace}
+		run(test, read, data, &record, true)
+		status, count := faults.complete(&record)
+		if !testing.expect(test, status == .OK && count > 4) do return
+		total := i64(0)
+		events := faults.events(&trace)
+
+		for event, position in events {
+			operation := filesystem.Operation(event.request.operation)
+			if position == 0 {
+				if !testing.expect_value(test, operation, .Size) do return
+			} else {
+				if !testing.expect_value(test, operation, .Read_At) do return
+				total += event.outcome.value
+				testing.expect(test, event.request.offset + event.request.length <= HEADER_SIZE ||
+					event.request.offset >= HEADER_SIZE + RECORD_SIZE + LARGE_SIZE)
+			}
+			check_replay(test, read, data, {position, event.request.operation, .Filesystem, {.Fail, u32(os.Error.IO_Error), 0}}, false)
+		}
+		testing.expect(test, total < 1024, "Read metadata and selected objects within the byte budget")
+
+		operation := u32(filesystem.Operation.Read_At)
+		check_replay(test, read, data, {1, operation, .Filesystem, {.Short, 0, 3}}, true)
+		check_replay(test, read, data, {1, operation, .Filesystem, {.Short, 0, 0}}, false)
+		check_replay(test, read, data, {count - 1, operation, .Filesystem, {.Partial_Failure, u32(os.Error.IO_Error), 1}}, false)
+	}
+}
+
+@(test)
+truncated_and_corrupt_selective_data :: proc(test: ^testing.T) {
+	heap := os.heap_allocator()
+	arena := memory.growing_arena_make(heap)
+	defer memory.destroy(&arena)
+	data, made := fixture(test, memory.growing_arena_allocator(&arena))
+	if !made do return
+	disk := filesystem.make(heap)
+	defer filesystem.destroy(&disk)
+	file, opened := open_locked(test, &disk, data.data)
+	if !opened do return
+	defer _ = filesystem.close(&disk, file)
+	provider := read_provider(&disk)
+
+	// The catalog still identifies the same spans. The selected object must authenticate its own contents.
+	payload_byte := data.root_offset + RECORD_SIZE + len(data.root.data) - 1
+	original := data.data[payload_byte]
+	if !replace_byte(test, &disk, file, payload_byte, original ~ 1) do return
+	index, indexed := database.open_selective(file, len(data.data), string(data.pin[:]), heap, &provider)
+	if !testing.expect(test, indexed) do return
+	defer database.destroy_selective(&index, heap)
+	entry, found := database.read_selected(&index, index.count - 1, heap)
+	if !testing.expect(test, found) do return
+	defer memory.free_slice(entry.data, heap)
+	_, failure := codec.decode_metadata(.Program, entry.data, index.root)
+	testing.expect(test, failure != .None)
+	if !replace_byte(test, &disk, file, payload_byte, original) do return
+
+	// Change the record length. Both selective consumers must reject the selected span.
+	length_byte := data.root_offset + blake3.DIGEST_SIZE
+	if !replace_byte(test, &disk, file, length_byte, data.data[length_byte] ~ 1) do return
+	_, valid := database.read_selected(&index, index.count - 1, heap)
+	testing.expect(test, !valid)
+	tail, read := database.read_catalog_tails(file, len(data.data), 2, heap, &provider)
+	database.destroy_catalog_tails(tail, heap)
+	testing.expect(test, !read && tail == nil)
+	if !replace_byte(test, &disk, file, length_byte, data.data[length_byte]) do return
+
+	// A root key change must fail both the trusted opening and an existing index read.
+	if !replace_byte(test, &disk, file, data.root_offset, data.data[data.root_offset] ~ 1) do return
+	_, valid = database.read_selected(&index, index.count - 1, heap)
+	testing.expect(test, !valid)
+	reject_open(test, file, len(data.data), data, &provider, heap)
+	if !replace_byte(test, &disk, file, data.root_offset, data.data[data.root_offset]) do return
+
+	// Permute two valid catalog slots without changing the last key.
+	first, second := len(data.data) - 12, len(data.data) - 8
+	if !replace_byte(test, &disk, file, first, data.data[second]) ||
+	!replace_byte(test, &disk, file, second, data.data[first]) do return
+	reject_open(test, file, len(data.data), data, &provider, heap)
+	if !replace_byte(test, &disk, file, first, data.data[first]) ||
+	!replace_byte(test, &disk, file, second, data.data[second]) do return
+
+	// A truncated suffix must fail with either the stale length or the actual size.
+	if !testing.expect_value(test, filesystem.truncate(&disk, file, i64(len(data.data) - 1)), .None) do return
+	for length in int.[len(data.data), len(data.data) - 1] {
+		reject_open(test, file, length, data, &provider, heap)
+		tail, read = database.read_catalog_tails(file, length, 2, heap, &provider)
+		database.destroy_catalog_tails(tail, heap)
+		testing.expect(test, !read && tail == nil)
+	}
+}
+
+@(test)
+provider_errors_do_not_read_a_native_file :: proc(test: ^testing.T) {
+	heap := os.heap_allocator()
+	arena := memory.growing_arena_make(heap)
+	defer memory.destroy(&arena)
+	data, made := fixture(test, memory.growing_arena_allocator(&arena))
+	if !made do return
+	folder, folder_error := os.make_directory_temp("", "formula-selective-provider-*")
+	if !testing.expect_value(test, folder_error, .None) do return
+	defer _ = os.remove_all(folder)
+	name := path.join(folder, publication.NAME, allocator = memory.growing_arena_allocator(&arena))
+	if !testing.expect_value(test, os.write_entire_file(name, data.data), .None) do return
+	file, file_error := os.open(name, {.Read, .Write})
+	if !testing.expect_value(test, file_error, .None) do return
+	defer _ = os.close(file)
+	if !testing.expect(test, os.try_lock_exclusive(file)) do return
+
+	if !selected(test, file, data, nil, heap) || !tails(test, file, data, nil, heap) {
+		testing.expect(test, false, "The native file can supply both reads")
+		return
+	}
+	disk := filesystem.make(heap)
+	defer filesystem.destroy(&disk)
+	provider := read_provider(&disk)
+	// Let the size check pass. The simulator still rejects a handle it does not own.
+	provider.file_size = proc(_: rawptr, file: os.File) -> (i64, os.Error) {
+		return os.file_size(file)
+	}
+	reject_open(test, file, len(data.data), data, &provider, heap)
+	result, read := database.read_catalog_tails(file, len(data.data), 2, heap, &provider)
+	database.destroy_catalog_tails(result, heap)
+	testing.expect(test, !read && result == nil)
+}
+
+@(private)
+replace_byte :: proc(test: ^testing.T, disk: ^filesystem.Filesystem, file: os.File, offset: int, value: u8) -> bool {
+	position, seek_error := filesystem.seek(disk, file, i64(offset), .Start)
+	if !testing.expect(test, seek_error == .None && position == i64(offset)) do return false
+	buffer := u8.[value]
+	count, write_error := filesystem.write(disk, file, buffer[:])
+	return testing.expect(test, write_error == .None && count == 1)
+}
+
+@(private)
+reject_open :: proc(test: ^testing.T, file: os.File, length: int, data: Fixture, provider: ^database.Publication_IO, allocator: Allocator) {
+	rejected, opened := database.open_selective(file, length, string(data.pin[:]), allocator, provider)
+	database.destroy_selective(&rejected, allocator)
+	testing.expect(test, !opened)
+}

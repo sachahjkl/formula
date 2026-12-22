@@ -256,6 +256,13 @@ All offsets are bounds-checked before use. The typed FMSO decoder recomputes the
 The generic reader only checks record framing and the root key. It cannot authenticate opaque payloads by itself.
 The index cost grows with generation metadata. An edit that moves a file slot can also change later file groups.
 
+Selective inspection and catalog-tail reads use the same positional I/O as the indexed reader.
+An injected provider owns the handle throughout the read. Keep it with the selective index for later slot reads.
+Use native positional I/O when no provider is supplied. An injected read error never switches to native I/O.
+Complete short reads within the requested span. Reject errors, zero progress and invalid transfer counts.
+Opening the selective index reads only generation metadata and the root key. A catalog tail reads only its selected records.
+Catalog tails still require authenticated input. They do not verify a whole-file digest themselves.
+
 ### Cold inspection measurements
 
 Freeze the release driver from 372c9413 again with the new file references. The 578 slots add 2,312 bytes.
