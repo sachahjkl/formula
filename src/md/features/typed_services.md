@@ -77,6 +77,8 @@ Check its operation signatures and effect bounds at construction. Preserve dynam
 ## Inference, effects and identity
 
 Record operations and call sites after overload resolution. Include defaults, operators, specializations, generated calls and callbacks.
+Reject a dependent procedure where it becomes an escaping value, including in a folded record default.
+A matching callback signature alone says nothing about reachability. An ordinary callback never receives hidden provider arguments.
 For each call, propagate the callee's needs minus the bindings covering that edge. Include the provider's own needs.
 Solve recursive groups to a fixed point with an explicit work list. Reject circular provider construction.
 An annotation bounds the inferred set. Preserve the declared contract at public boundaries.
@@ -248,6 +250,9 @@ Keep an injected source reader inside the existing closed source table. Its path
 Use the ordinary loader for import resolution and diagnostics. Read in source order so a fault position is reproducible.
 Keep file I/O dispatch outside token and node processing.
 Keep the seed able to compile the primary compiler before using new syntax there.
+Bind the benchmark clock once at the entry of the headless source worker.
+Keep the signed nanosecond result: zero is a valid sample and negative readings indicate failure.
+Use a scripted provider to verify elapsed time without relying on the host scheduler.
 Test a failed source read, a failed output write and a fixed clock through real compiler entry points.
 Route final artifacts through a synchronous writer. The writer borrows each image only for the call.
 Check the byte count before reporting success. Report the first image size even if a debug annex follows.
