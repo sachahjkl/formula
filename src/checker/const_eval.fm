@@ -1641,6 +1641,7 @@ Computed_Binding :: struct {
 	start:  u32,
 	end:    u32,
 	value:  Comptime_Value,
+	missing_token: u32,
 }
 
 @(private = "file")
@@ -1749,6 +1750,14 @@ eval_const_name :: proc(p: ^Program, file_index: File_Id, node: u32) -> Constant
 	}
 	if primitive := primitive_type_lookup(name); primitive != TYPE_INVALID do return Constant_Int { value = i64(primitive), ok = true, type_id = TYPE_TYPEID }
 	if prelude := prelude_type_lookup(p, name, file_index, node); prelude != TYPE_INVALID do return Constant_Int { value = i64(prelude), ok = true, type_id = TYPE_TYPEID }
+	// Scalar folding can try several interpretations. The element reports a missing name only if it cannot fold.
+	if binding := p.computed_binding; binding != nil && binding.file == file_index && binding.missing_token == parser.NO_NODE &&
+	sym == 0 && n.kind == .Expr_Ident && !p.checking_probe && !p.suppress_errors {
+		offset := f.ast.tokens[n.token].start
+		if offset >= binding.start && offset < binding.end && !const_value_name_declared(p, 0, file_index, name) {
+			binding.missing_token = n.token
+		}
+	}
 	return {}
 }
 
@@ -3371,10 +3380,7 @@ const_initializer_is_written :: proc(p: ^Program, file_index: File_Id, tid: Type
 		if node_sym_is_comptime(named) do return true
 		if named > 0 && named < COMPTIME_SYMBOL_BASE && p.symbols[named].kind == .Const {
 			named = resolve_symbol_alias(p, named)
-			if p.symbols[named].const_is_array {
-				const_aggregate_settle(p, named)
-				return true
-			}
+			if p.symbols[named].const_is_array do return const_aggregate_settle(p, named)
 		}
 		if n.kind == .Expr_Ident || n.kind == .Expr_Selector || n.kind == .Expr_Index {
 			efi, enode, _, ezero, eok := resolve_const_aggregate_literal(p, file_index, node)
@@ -3515,29 +3521,67 @@ constant_address_symbol :: proc(p: ^Program, file: File_Id, node: u32) -> u32 {
 	return symbol if info.const_is_array else 0
 }
 
-// Gives the aggregate constant `sym_id` a value that the code generator writes: its literal when
-// `const_initializer_is_written` holds, else the value of the interpreter in `const_comptime_id`. A value that reads a variable
-// or calls a procedure outside `#run` is an error, so no element of a constant is a zero that nobody wrote.
-const_aggregate_settle :: proc(p: ^Program, sym_id: u32) {
+// Confirms a static initializer or stores the folded value for code generation.
+const_aggregate_settle :: proc(p: ^Program, sym_id: u32) -> bool {
 	sym := &p.symbols[sym_id]
-	if sym.kind != .Const || sym.const_settled do return
-	sym.const_settled = true
-	if !sym.const_is_array || sym.kind_data.constant.comptime_id != 0 || sym.type_id == TYPE_INVALID do return
+	if sym.kind != .Const || !sym.const_is_array || sym.type_id == TYPE_INVALID do return false
+	if sym.const_settled do return true
+	if p.parallel_mode || p.in_codegen do return sym.kind_data.constant.comptime_id != 0
+	if p.table_full || sym.const_settling || sym.const_busy do return false
+	if sym.kind_data.constant.comptime_id != 0 {
+		if comptime_can_publish(p) do sym.const_settled = true
+		return true
+	}
+	// `is_constant` inspects its operand without forcing an unfinished declaration to execute.
+	if p.checking_probe && !p.suppress_errors do return false
 	f    := p.files[sym.file_index]
 	decl := f.ast.nodes[sym.decl_node]
-	if decl.kind != .Decl_Const || decl.b == parser.NO_NODE do return
-	errors_before := p.error_count
-	if len(aggregate_defaults(p, sym.type_id)) == 0 && const_initializer_is_written(p, sym.file_index, sym.type_id, decl.b) do return
-	// An error of an element (a cycle) is the error of the constant: the interpreter would give it again.
-	if p.error_count > errors_before do return
-	// The constant is busy while the interpreter evaluates it, so a value that reads it again is a cycle.
-	sym.const_busy = true
-	cid, _, ok    := eval_comptime_run(p, sym.file_index, decl.b, sym.type_id, nil, true)
-	p.symbols[sym_id].const_busy = false
-	if ok do p.symbols[sym_id].kind_data.constant.comptime_id = cid
-	else if f.ast.nodes[decl.b].kind == .Expr_Compound && f.ast.nodes[decl.b].c != parser.NO_NODE && p.error_count == errors_before && !(p.waiting_mode && p.waiting_hit) {
-		program_error_named(p, sym.file_index, error_place_node(decl.b), "the value of the computed array ", sym.name, " is not constant", "E7017")
+	if decl.kind != .Decl_Const || decl.b == parser.NO_NODE do return false
+	if p.checking_probe && !probe_constant_save(p, sym_id) do return false
+	sym.const_settling = true
+	defer p.symbols[sym_id].const_settling = false
+	// A wait from an earlier declaration does not make this initializer provisional.
+	waiting_before := p.waiting_hit
+	p.waiting_hit   = false
+	defer p.waiting_hit = p.waiting_hit || waiting_before
+	provisional := !comptime_can_publish(p)
+	defer if p.waiting_mode && p.waiting_hit && !provisional && !p.table_full {
+		p.symbols[sym_id].waited = true
 	}
+	errors_before := p.error_count
+	cycles_before := p.cycle_count
+	// A rejected declaration has no value. A cycle still needs to report its other members.
+	defer if p.error_count > errors_before && p.cycle_count == cycles_before && !p.suppress_errors && !p.waiting_mode && !p.table_full {
+		p.symbols[sym_id].type_id = TYPE_INVALID
+	}
+	written := len(aggregate_defaults(p, sym.type_id)) == 0 && const_initializer_is_written(p, sym.file_index, sym.type_id, decl.b)
+	// Do not fold a literal again after an element reported an error.
+	if p.error_count > errors_before || p.cycle_count != cycles_before || p.table_full || (p.waiting_mode && p.waiting_hit) do return false
+	value: u32
+	if !written {
+		// A value that reads the aggregate again during folding forms a cycle.
+		sym = &p.symbols[sym_id]
+		sym.const_busy = true
+		defer p.symbols[sym_id].const_busy = false
+		folded, _, ok := eval_comptime_run(p, sym.file_index, decl.b, sym.type_id, nil, true)
+		if p.error_count > errors_before || p.cycle_count != cycles_before || p.table_full || (p.waiting_mode && p.waiting_hit) do return false
+		if !ok {
+			if f.ast.nodes[decl.b].kind == .Expr_Compound && f.ast.nodes[decl.b].c != parser.NO_NODE {
+				program_error_named(p, sym.file_index, error_place_node(decl.b), "the value of the computed array ", sym.name, " is not constant", "E7017")
+			}
+			return false
+		}
+		value = folded
+	}
+	if !provisional {
+		sym = &p.symbols[sym_id]
+		if value != 0 do sym.kind_data.constant.comptime_id = value
+		sym.const_settled = true
+		sym.waited        = false
+	} else if value != 0 && p.checking_probe {
+		p.symbols[sym_id].kind_data.constant.comptime_id = value
+	}
+	return true
 }
 
 // Reports whether `node` is an untyped numeric constant expression whose value can be folded in full
@@ -4477,7 +4521,10 @@ constant_value_fold :: proc(ev: ^Comptime_Eval, file_index: File_Id, node: u32, 
 		if p.types[expected_unwrapped].kind == .Enum do p.current_enum_type = expected_unwrapped
 	}
 	defer p.current_enum_type = saved_enum
-	folded := eval_const_typed(p, file_index, node, expected = expected)
+	errors_before := p.error_count
+	folded        := eval_const_typed(p, file_index, node, expected = expected)
+	// A refused #run operand has already reported its error or wait. Do not retry it as an aggregate.
+	if n.kind == .Expr_Run && p.computed_binding != nil && (p.error_count != errors_before || (p.waiting_mode && p.waiting_hit)) do return {}, false
 	target := expected
 	if target == TYPE_INVALID {
 		target = infer_const_explicit_type(p, file_index, node)
@@ -4714,6 +4761,11 @@ constant_aggregate_fold :: proc(ev: ^Comptime_Eval, file_index: File_Id, node: u
 				if s.const_evaluated && s.const_is_string {
 					return constant_wrap_union(ev, file_index, n.token, Comptime_Value {kind = .String, type_id = s.type_id, str_val = s.kind_data.constant.extra.text}, expected)
 				}
+				if s.const_evaluated && s.const_is_array && s.type_id == TYPE_INVALID {
+					ev.had_error      = true
+					ev.error_reported = true
+					return {}, false
+				}
 				if s.const_evaluated && s.const_is_array && !s.const_busy && s.decl_node != parser.NO_NODE {
 					sf   := p.files[s.file_index]
 					sval := sf.ast.nodes[s.decl_node].b
@@ -4753,6 +4805,11 @@ constant_aggregate_fold :: proc(ev: ^Comptime_Eval, file_index: File_Id, node: u
 						}
 						if s.const_evaluated && s.const_is_string {
 							return constant_wrap_union(ev, file_index, n.token, Comptime_Value {kind = .String, type_id = s.type_id, str_val = s.kind_data.constant.extra.text}, expected)
+						}
+						if s.const_evaluated && s.const_is_array && s.type_id == TYPE_INVALID {
+							ev.had_error      = true
+							ev.error_reported = true
+							return {}, false
 						}
 						if s.const_evaluated && s.const_is_array && !s.const_busy && s.decl_node != parser.NO_NODE {
 							sf   := p.files[s.file_index]
@@ -4915,6 +4972,7 @@ constant_aggregate_fold :: proc(ev: ^Comptime_Eval, file_index: File_Id, node: u
 						name = node_tok_text(p, file_index, f.ast.nodes[index].token), .start, end = n.span_end}
 					p.computed_binding = &index_binding
 				}
+				element_scope := p.computed_binding
 
 				for index in u32(0)..<t.array_length {
 					index_value := Comptime_Value {kind = .Int, type_id = TYPE_INT, int_val = first + i64(index)}
@@ -4926,9 +4984,23 @@ constant_aggregate_fold :: proc(ev: ^Comptime_Eval, file_index: File_Id, node: u
 					} else {
 						binding.value = index_value
 					}
+					element_scope.missing_token = parser.NO_NODE
+					errors_before   := p.error_count
+					cycles_before   := p.cycle_count
 					element, folded := constant_value_fold(ev, file_index, n.b, t.element_type, next_depth)
 					if !folded {
-						if ev.constant_value && !ev.had_error do comptime_fail(ev, file_index, f.ast.nodes[n.b].token, "the computed array body is not constant", "E7071")
+						if ev.had_error do return {}, false
+						token     := element_scope.missing_token
+						diagnosed := p.error_count != errors_before || p.cycle_count != cycles_before
+						if !diagnosed && ev.constant_value && p.waiting_mode && token != parser.NO_NODE do p.waiting_hit = true
+						if diagnosed || (p.waiting_mode && p.waiting_hit) {
+							// The scalar fallback must not repeat an error or lose a wait.
+							ev.had_error      = true
+							ev.error_reported = true
+						} else if ev.constant_value {
+							if token != parser.NO_NODE do comptime_fail_subject(ev, file_index, token, "", node_tok_text(p, file_index, token), " is not declared", "", "E6008")
+							else do comptime_fail(ev, file_index, f.ast.nodes[n.b].token, "the computed array body is not constant", "E7071")
+						}
 						return {}, false
 					}
 					if !constant_object_write_element(p, obj_id, t, index, element) do return {}, false
@@ -5033,6 +5105,7 @@ eval_const_symbol :: proc(p: ^Program, sym_id: u32) -> (value: i64, ok: bool) {
 		if sym.const_is_string || sym.const_is_array || sym.const_is_float do return 0, false
 		return sym.kind_data.constant.value, true
 	}
+	if p.checking_probe && p.suppress_errors && !probe_constant_save(p, resolved_id) do return 0, false
 	errors_before := p.error_count
 	cycles_before := p.cycle_count
 	value, ok      = const_symbol_evaluate(p, resolved_id)

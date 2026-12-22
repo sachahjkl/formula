@@ -245,6 +245,14 @@ An identifier mask already locates the first delimiter. Only a short tail needs 
   Copy each field and its relocations between the record and its column. Use the same column offsets as the runtime code.
   Keep the table of constant objects and the list of referenced types in the private growing arena of the program.
   The caller owns the bytes. Publish an object ID only after the bytes exist. A worker cannot extend a shared table.
+  An aggregate constant can have a type before it has a value. Keep the active evaluation separate from its result.
+  Mark the constant settled only when the static writer can write its initializer or when the checker has stored its value.
+  A probe can use a folded value while checking its operand. Restore the declarations that it evaluated when the probe ends.
+  A failed trial must leave the final check free to report the error.
+  Checking a static initializer can read an independent element of the same literal. Folding keeps the cycle guard.
+  A declaration that waits for a dependency must retry its initializer even when its type is already known.
+  An unresolved unqualified name read by a computed array element causes a wait during a workspace wave.
+  If the final evaluation still needs that name, report it at the reference. Keep an existing error from a nested evaluation.
   A computed array has the same size limit as an ordinary array. A second limit on its element count rejects small values.
   Reserve the storage of all reachable globals and aggregate constants before writing a single address.
   A constant can refer to an object declared later, including a zero-initialized variable at the end of the data section.
