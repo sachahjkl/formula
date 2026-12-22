@@ -774,6 +774,8 @@ main :: proc() {}
 
 Use `typeid_of(fn)` for the type of a procedure. `typeid_of(expression)` reads the static type without running the expression.
 
+In a `#for` over field descriptors, use `field.type.kind` or `field.owner.kind` to read the kind of the type. A selector on an enum name, such as `Color.Red`, names an enum member.
+
 - Type metadata: `compiler.type_name(T)`, `compiler.type_note_count(T)`, `compiler.type_has_note(T, Note_Type)`, `compiler.type_note(T, Note_Type) -> (Note_Type, bool)`, `compiler.type_source_span(T) -> (file, start, end)`.
 - Struct fields and procedure parameters: `fields := type_info(T).fields`, `field := fields[i]`, `field.name`, `field.type`, `type_info(field.type).name`, `field.location`, `field.notes`, `value, found := field_note(field, Note_Type)`.
 - Enum variants: `compiler.enum_variant_count(E)`, `compiler.enum_variant_name(E, i)`, `compiler.enum_variant_value(E, i)`, `compiler.enum_variant_note_count(E, i)`, `compiler.enum_variant_has_note(E, i, Note_Type)`, `compiler.enum_variant_note(E, i, Note_Type) -> (Note_Type, bool)`.
