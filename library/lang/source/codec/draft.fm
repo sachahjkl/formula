@@ -1,0 +1,288 @@
+#module codec
+
+#import "std:bytes"
+#import "std:hash/blake3"
+#import "std:lang/source/edit"
+#import "std:memory"
+#import "std:strings"
+
+// The FMSO role of a saved draft.
+DRAFT_KIND :: u16(19)
+
+// A draft retains its gestures in edit order. The cursor separates Undo and Redo.
+// The pending text is raw input, with byte offsets for its selection.
+Draft :: struct {
+	id, base, previous: blake3.Digest,
+	sequence:    u64,
+	gestures:    []Draft_Gesture,
+	cursor:      int,
+	description: string,
+	target:      u64,
+	text:        string,
+	anchor, caret: int,
+}
+
+// A gesture is one scalar replacement or one simultaneous batch of splices.
+Draft_Gesture :: struct {
+	id: u64,
+	replacement: string,
+	splices:     []edit.Splice,
+}
+
+@(private = "file")
+DRAFT_MINIMUM_SIZE :: 3 * blake3.DIGEST_SIZE + 2 * size_of(u64) + 6 * size_of(u32)
+@(private = "file")
+SCALAR_GESTURE_TAG :: u8(1)
+@(private = "file")
+SPLICE_GESTURE_TAG :: u8(2)
+@(private = "file")
+SCALAR_GESTURE_SIZE :: size_of(u8) + size_of(u64) + STRING_COUNT_SIZE
+@(private = "file")
+SPLICE_GESTURE_SIZE :: size_of(u8) + size_of(u32)
+@(private = "file")
+DRAFT_SPLICE_SIZE :: 2 * size_of(u64) + size_of(u8)
+@(private = "file")
+MINIMUM_GESTURE_SIZE :: SCALAR_GESTURE_SIZE + 1
+
+// Encodes one saved draft. The caller owns the bytes in allocator.
+encode_draft :: proc(value: Draft, allocator: Allocator) -> (encoded: []u8, digest: blake3.Digest, error: Error) {
+	payload_length, failure := draft_payload_size(value)
+	if failure != .None do return nil, {}, failure
+	result, allocation_error := allocate_object(DRAFT_KIND, payload_length, allocator)
+	if allocation_error != .None do return nil, {}, allocation_error
+
+	writer := bytes.writer_make(result[HEADER_SIZE:])
+	_       = bytes.write_bytes(&writer, value.id[:])
+	_       = bytes.write_bytes(&writer, value.base[:])
+	_       = bytes.write_bytes(&writer, value.previous[:])
+	_       = bytes.write_u64_le(&writer, value.sequence)
+	_       = bytes.write_u64_le(&writer, value.target)
+	write_draft_u32(&writer, value.cursor)
+	write_draft_u32(&writer, value.anchor)
+	write_draft_u32(&writer, value.caret)
+	write_draft_u32(&writer, len(value.gestures))
+	write_draft_u32(&writer, len(value.description))
+	_ = bytes.write_bytes(&writer, transmute([]u8) value.description)
+	write_draft_u32(&writer, len(value.text))
+	_ = bytes.write_bytes(&writer, transmute([]u8) value.text)
+
+	for gesture in value.gestures {
+		if gesture.id == 0 {
+			_ = bytes.write_u8(&writer, SPLICE_GESTURE_TAG)
+			write_draft_u32(&writer, len(gesture.splices))
+
+			for splice in gesture.splices {
+				_ = bytes.write_u64_le(&writer, splice.id)
+				_ = bytes.write_u64_le(&writer, splice.donor)
+				_ = bytes.write_u8(&writer, u8(splice.kind))
+			}
+		} else {
+			_ = bytes.write_u8(&writer, SCALAR_GESTURE_TAG)
+			_ = bytes.write_u64_le(&writer, gesture.id)
+			write_draft_u32(&writer, len(gesture.replacement))
+			_ = bytes.write_bytes(&writer, transmute([]u8) gesture.replacement)
+		}
+	}
+
+	return result, seal_object(result), .None
+}
+
+// Verifies the complete encoding and digest without allocating. The result omits the gesture array.
+// The description and pending text borrow encoded.
+decode_draft_header :: proc(encoded: []u8, expected: blake3.Digest) -> (value: Draft, error: Error) {
+	result, _, _, _, failure := verify_draft(encoded, expected)
+	return result, failure
+}
+
+// Verifies the complete encoding before allocating the gesture array and its packed splices.
+// Keep encoded and the result slices unchanged until destroy_draft. All strings borrow encoded.
+decode_draft :: proc(encoded: []u8, expected: blake3.Digest, allocator: Allocator) -> (value: Draft, error: Error) {
+	result, gesture_data, gesture_count, splice_count, failure := verify_draft(encoded, expected)
+	if failure != .None do return {}, failure
+	if gesture_count == 0 do return result, .None
+	if allocator.procedure == nil do return {}, .Allocation_Failed
+
+	gestures, gesture_error := memory.make_slice_non_zeroed(Draft_Gesture, gesture_count, allocator)
+	if gesture_error != .None do return {}, .Allocation_Failed
+	splices, splice_error := memory.make_slice_non_zeroed(edit.Splice, splice_count, allocator)
+	if splice_error != .None {
+		memory.free_slice(gestures, allocator)
+		return {}, .Allocation_Failed
+	}
+
+	_, failure = walk_draft_gestures(gesture_data, gesture_count, gestures, splices)
+	if failure != .None {
+		memory.free_slice(splices, allocator)
+		memory.free_slice(gestures, allocator)
+		return {}, failure
+	}
+	result.gestures = gestures
+	return result, .None
+}
+
+// Frees the gesture array and its packed splices. The input bytes belong to the caller.
+destroy_draft :: proc(value: ^Draft, allocator: Allocator) {
+	if value == nil do return
+	first_splice: [^]edit.Splice
+	splice_count := 0
+
+	for gesture in value.gestures {
+		if len(gesture.splices) == 0 do continue
+		if first_splice == nil do first_splice = ([^]edit.Splice)(raw_data(gesture.splices))
+		splice_count += len(gesture.splices)
+	}
+
+	if splice_count != 0 do memory.free_slice(first_splice[:splice_count], allocator)
+	memory.free_slice(value.gestures, allocator)
+	value^ = {}
+}
+
+@(private = "file")
+write_draft_u32 :: proc "contextless" (writer: ^bytes.Byte_Writer, value: int) {
+	bytes.unchecked_put_u32_le(writer.data[writer.position:], u32(value))
+	writer.position += size_of(u32)
+}
+
+@(private = "file")
+validate_draft_header :: proc(value: ^Draft, gesture_count: int) -> Error {
+	zero: blake3.Digest
+	if value.id == zero || value.base == zero || value.sequence == 0 do return .Invalid_Identity
+	if (value.sequence == 1) != (value.previous == zero) do return .Invalid_Presence
+	if value.cursor < 0 || value.cursor > gesture_count do return .Invalid_Range
+	if strings.index_byte(value.description, 0) >= 0 || !valid_text(value.description) do return .Invalid_Text
+	if value.target == 0 && (value.text != "" || value.anchor != 0 || value.caret != 0) do return .Invalid_Presence
+	if value.anchor < 0 || value.anchor > len(value.text) || value.caret < 0 || value.caret > len(value.text) {
+		return .Invalid_Range
+	}
+	return .None
+}
+
+@(private = "file")
+valid_draft_replacement :: proc(id: u64, spelling: string) -> bool {
+	if id == 0 || spelling == "" || !valid_text(spelling) do return false
+	return edit.valid_replacement(edit.replacement(id, spelling))
+}
+
+@(private = "file")
+draft_payload_size :: proc(value: Draft) -> (length: int, failure: Error) {
+	remaining := MAX_PAYLOAD_SIZE - DRAFT_MINIMUM_SIZE
+	if len(value.description) > remaining do return 0, .Invalid_Size
+	remaining -= len(value.description)
+	if len(value.text) > remaining do return 0, .Invalid_Size
+	remaining -= len(value.text)
+	if len(value.gestures) > remaining / MINIMUM_GESTURE_SIZE do return 0, .Invalid_Size
+	if failure := validate_draft_header(&value, len(value.gestures)); failure != .None do return 0, failure
+
+	for gesture in value.gestures {
+		if gesture.id == 0 {
+			if gesture.replacement != "" || len(gesture.splices) == 0 do return 0, .Invalid_Presence
+			if remaining < SPLICE_GESTURE_SIZE || len(gesture.splices) > (remaining - SPLICE_GESTURE_SIZE) / DRAFT_SPLICE_SIZE {
+				return 0, .Invalid_Size
+			}
+			if !edit.valid_journal(gesture.splices) || edit.batch_length(gesture.splices) != len(gesture.splices) {
+				return 0, .Invalid_Range
+			}
+			remaining -= SPLICE_GESTURE_SIZE + len(gesture.splices) * DRAFT_SPLICE_SIZE
+		} else {
+			if len(gesture.splices) != 0 do return 0, .Invalid_Presence
+			if remaining < SCALAR_GESTURE_SIZE || len(gesture.replacement) > remaining - SCALAR_GESTURE_SIZE {
+				return 0, .Invalid_Size
+			}
+			if !valid_draft_replacement(gesture.id, gesture.replacement) do return 0, .Invalid_Text
+			remaining -= SCALAR_GESTURE_SIZE + len(gesture.replacement)
+		}
+	}
+
+	return MAX_PAYLOAD_SIZE - remaining, .None
+}
+
+@(private = "file")
+verify_draft :: proc(encoded: []u8, expected: blake3.Digest) -> (value: Draft, gesture_data: []u8, gesture_count, splice_count: int, error: Error) {
+	payload, failure := object_payload(encoded, expected, DRAFT_KIND, DRAFT_MINIMUM_SIZE)
+	if failure != .None do return {}, nil, 0, 0, failure
+
+	reader := bytes.reader_make(payload)
+	result: Draft
+	id, _       := bytes.read_bytes(&reader, blake3.DIGEST_SIZE)
+	base, _     := bytes.read_bytes(&reader, blake3.DIGEST_SIZE)
+	previous, _ := bytes.read_bytes(&reader, blake3.DIGEST_SIZE)
+	_ = memory.bytes_copy(result.id[:], id)
+	_ = memory.bytes_copy(result.base[:], base)
+	_ = memory.bytes_copy(result.previous[:], previous)
+	result.sequence, _ = bytes.read_u64_le(&reader)
+	result.target, _   = bytes.read_u64_le(&reader)
+	cursor, _         := bytes.read_u32_le(&reader)
+	anchor, _         := bytes.read_u32_le(&reader)
+	caret, _     := bytes.read_u32_le(&reader)
+	count, _     := bytes.read_u32_le(&reader)
+	result.cursor = int(cursor)
+	result.anchor = int(anchor)
+	result.caret  = int(caret)
+	description, description_ok := read_string(&reader)
+	text, text_ok := read_string(&reader)
+	if !description_ok || !text_ok do return {}, nil, 0, 0, .Invalid_Size
+	result.description = description
+	result.text        = text
+	remaining         := bytes.reader_remaining_slice(&reader)
+	if u64(count) > u64(len(remaining) / MINIMUM_GESTURE_SIZE) do return {}, nil, 0, 0, .Invalid_Size
+	if failure := validate_draft_header(&result, int(count)); failure != .None do return {}, nil, 0, 0, failure
+
+	total_splices, gesture_error := walk_draft_gestures(remaining, int(count), nil, nil)
+	if gesture_error != .None do return {}, nil, 0, 0, gesture_error
+	if object_digest(encoded) != expected do return {}, nil, 0, 0, .Invalid_Digest
+	return result, remaining, int(count), total_splices, .None
+}
+
+@(private = "file")
+walk_draft_gestures :: proc(data: []u8, count: int, gestures: []Draft_Gesture, splices: []edit.Splice) -> (splice_count: int, error: Error) {
+	reader  := bytes.reader_make(data)
+	writing := gestures != nil
+
+	for index in 0..<count {
+		tag, tag_ok := bytes.read_u8(&reader)
+		if !tag_ok do return 0, .Invalid_Size
+
+		switch tag {
+		case SCALAR_GESTURE_TAG:
+			id, id_ok := bytes.read_u64_le(&reader)
+			replacement, spelling_ok := read_string(&reader)
+			if !id_ok || !spelling_ok do return 0, .Invalid_Size
+			if writing {
+				gestures[index] = {.id, .replacement}
+			} else if !valid_draft_replacement(id, replacement) {
+				return 0, .Invalid_Text
+			}
+		case SPLICE_GESTURE_TAG:
+			length, length_ok := bytes.read_u32_le(&reader)
+			if !length_ok || u64(length) > u64(bytes.reader_remaining(&reader) / DRAFT_SPLICE_SIZE) do return 0, .Invalid_Size
+			if length == 0 do return 0, .Invalid_Presence
+			end := splice_count + int(length)
+			previous: u64
+
+			for slot in splice_count..<end {
+				record, _ := bytes.read_bytes(&reader, DRAFT_SPLICE_SIZE)
+				kind      := record[2 * size_of(u64)]
+				if kind > u8(edit.Splice_Kind.Expression) do return 0, .Unsupported_Kind
+				splice := edit.Splice {
+					id    = bytes.unchecked_get_u64_le(record),
+					donor = bytes.unchecked_get_u64_le(record[size_of(u64):]),
+					kind  = edit.Splice_Kind(kind),
+				}
+				if writing {
+					splices[slot] = splice
+				} else if splice.id <= previous || !edit.valid_splice(splice) {
+					return 0, .Invalid_Range
+				}
+				previous = splice.id
+			}
+
+			if writing do gestures[index] = { splices = splices[splice_count:end] }
+			splice_count = end
+		case:
+			return 0, .Unsupported_Kind
+		}
+	}
+
+	if bytes.reader_remaining(&reader) != 0 do return 0, .Invalid_Size
+	return splice_count, .None
+}

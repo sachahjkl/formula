@@ -10,7 +10,7 @@ The primary compiler in `src/` is written in pure Formula, targets x86-64 (Linux
 
 ## The numbers that drive the design
 
-- **Release self-build**: at least 1,000,000 lines per second at the median on `workhorse` with 16 threads and no compiler cache. See the [speed budget](infrastructure/speed_budget.md).
+- **Release self-build**: exceed 1,000,000 lines per second at the median on `workhorse` with 16 threads and no compiler cache. See the [speed budget](infrastructure/speed_budget.md).
 - **The first user**: the `src` of modus, originally 606,617 lines of Odin converted by the now-retired translator and now 100% native Formula ([infrastructure/translator.md](infrastructure/translator.md), "Retirement").
 
 ## The important subtleties
@@ -55,6 +55,18 @@ The primary compiler in `src/` is written in pure Formula, targets x86-64 (Linux
 - [features/formatting.md](features/formatting.md): assignment groups and spacing around loops and procedures
 - [features/type_data.md](features/type_data.md): collection literals, implicit iteration, type descriptors and source migration
 - [features/simplify.md](features/simplify.md): checked, opt-in rewrites of current source idioms
+- [features/scope_cost.md](features/scope_cost.md): local reference collection and loop declaration order.
+- [features/structured_source.md](features/structured_source.md): proposed structured input, content-addressed definitions, divergent history, virtual views and checked edits for people and agents.
+- [features/source_architecture.md](features/source_architecture.md): target module boundaries, extraction order, worked transactions and qualification gates.
+- [features/semantic_dependencies.md](features/semantic_dependencies.md): reverse token dependencies and invalidation for literals, bindings and call signatures.
+- [features/contract_cost.md](features/contract_cost.md): parallel effect discovery and ordered handling of indirect calls.
+- [features/semantic_workers.md](features/semantic_workers.md): parallel replay and per-worker counters.
+- [features/analysis_batches.md](features/analysis_batches.md): shared rule plans and ordered per-file node batches.
+- [features/checked_calls.md](features/checked_calls.md): call evaluation order and machine code reuse before lowering.
+- [features/syntax_decode.md](features/syntax_decode.md): shape predictors, field order and validation during dense decoding.
+- [data/source_database.md](data/source_database.md): one project file, immutable records, generation catalogs and live code queries.
+- [data/source_store.md](data/source_store.md): canonical syntax, object encoding, packs, branch publication, recovery and portable snapshots.
+- [data/loop_refusals.md](data/loop_refusals.md): operation counts for complete nested loop bodies in five structured source packs.
 - [features/yield_blocks.md](features/yield_blocks.md): local computation of one element in a computed array
 - [features/value_blocks.md](features/value_blocks.md): block values, conditional expressions and migration boundaries
 - [features/inferred_array_literals.md](features/inferred_array_literals.md): inferred array lengths and the boundary between parsing and migration.

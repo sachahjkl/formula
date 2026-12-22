@@ -1,0 +1,596 @@
+#module commands
+
+source_model :: #import "std:lang/source"
+source_edit :: #import "std:lang/source/edit"
+#import "../checker"
+#import "std:lang/source/workspace"
+#import "../structured"
+#import "std:bytes"
+#import "std:collections"
+#import "std:encoding/json"
+#import "std:hash/blake3"
+#import "std:io"
+#import "std:memory"
+#import "std:os"
+#import "std:slice"
+#import "std:storage/database"
+#import "std:storage/objects"
+#import "std:strings"
+#import "std:text/strconv"
+
+@(private)
+publish_graph :: proc(output: string, data: []u8, streams: Streams, allocator: Allocator, hasher: ^blake3.Hasher = nil) -> Source_Result {
+	index_pin: blake3.Digest
+	if streams.format == .Json && database.is_database(data) {
+		valid: bool
+		index_pin, valid = database.index_digest(data)
+		if !valid do return source_failure(streams, output, "cannot authenticate database index for ")
+	}
+	if !objects.write_new(output, data, allocator) do return source_failure(streams, output, "cannot create syntax graph: ")
+	digest := blake3.final(hasher) if hasher != nil else blake3.hash_bytes(data)
+	return report_graph_digest(streams, digest, index_pin)
+}
+
+@(private)
+report_graph_digest :: proc(streams: Streams, digest, index_digest: blake3.Digest) -> Source_Result {
+	report_source_pin(streams, blake3.digest_hex(digest), index_digest)
+	return {}
+}
+
+// The editor already holds the hexadecimal pin of the published generation.
+report_source_pin :: proc(streams: Streams, pin: [2 * blake3.DIGEST_SIZE]u8, index_digest: blake3.Digest = {}) {
+	if streams.format == .Json do artifact(streams, "{\"blake3\":\"")
+	artifact(streams, string(pin[:]))
+	if streams.format == .Json && index_digest != (blake3.Digest {}) {
+		index_pin := blake3.digest_hex(index_digest)
+		artifact(streams, "\",\"index_digest\":\"")
+		artifact(streams, string(index_pin[:]))
+	}
+	if streams.format == .Json do artifact(streams, "\"}")
+	artifact(streams, "\n")
+}
+
+@(private = "file")
+show_graph :: proc(graph: ^checker.Frozen_Syntax, index: ^checker.Syntax_Index, snapshot: string, action: string, query: u64, streams: Streams, allocator: Allocator) -> Source_Result {
+	filtered := query != 0
+	if filtered {
+		_, found := source_model.scalar_index(index.bindings.declarations, query)
+		if !found do return source_failure(streams, action, "expected a declaration ID for ")
+	}
+	output  := strings.builder_make(0, allocator)
+	writer  := json.writer_make_builder(&output)
+	machine := streams.format == .Json
+	if machine {
+		_ = json.write_object_begin(&writer)
+		inspection_json_text(&writer, "snapshot", snapshot)
+	} else {
+		artifact(streams, "Snapshot ")
+		artifact(streams, snapshot)
+		artifact(streams, "\n")
+	}
+
+	for group in string.["expressions", "declarations"] {
+		literals := group == "expressions"
+		if machine {
+			_ = json.write_key(&writer, group)
+			_ = json.write_array_begin(&writer)
+		}
+		items := index.items if literals else index.bindings.declarations
+
+		for item in items {
+			if filtered && item.id != query do continue
+			if literals && item.kind != .Expr_Int do continue
+			path, offset := checker.syntax_location(graph, item.id)
+			id_buffer, offset_buffer, value_buffer: [20]u8
+			id, _       := strconv.format_u64(id_buffer, item.id)
+			position, _ := strconv.format_u64(offset_buffer, u64(offset))
+			value       := item.name
+			if literals do value, _ = strconv.format_u64(value_buffer, item.value)
+			kind := graph_kind(item)
+			if machine {
+				_ = json.write_object_begin(&writer)
+				inspection_json_text(&writer, "id", id)
+				inspection_json_text(&writer, "path", path)
+				inspection_json_text(&writer, "offset", position)
+				inspection_json_text(&writer, "kind", kind)
+				inspection_json_text(&writer, "value" if literals else "name", value)
+				_ = json.write_object_end(&writer)
+			} else {
+				for part in string.[id, "  ", path, ":", position, "  ", kind, " ", value, "\n"] {
+					if _, failure := strings.builder_write_string(&output, part); failure != .None do return { exit_code = arena_failed(streams) }
+				}
+			}
+		}
+
+		if machine do _ = json.write_array_end(&writer)
+	}
+
+	for group in string.["statements", "values"] {
+		if filtered do break
+		statements: []checker.Syntax_Subtree
+		available: bool
+		if group == "statements" {
+			statements, available = checker.syntax_statements(graph, allocator)
+		} else {
+			statements, available = checker.syntax_values(graph, allocator)
+		}
+		if !available do return source_failure(streams, group, "cannot list syntax subtrees: ")
+		if machine {
+			_ = json.write_key(&writer, group)
+			_ = json.write_array_begin(&writer)
+		}
+
+		for statement in statements {
+			id_buffer, offset_buffer: [20]u8
+			id, _       := strconv.format_u64(id_buffer, statement.id)
+			position, _ := strconv.format_u64(offset_buffer, u64(statement.offset))
+			if machine {
+				_ = json.write_object_begin(&writer)
+				inspection_json_text(&writer, "id", id)
+				inspection_json_text(&writer, "path", statement.path)
+				inspection_json_text(&writer, "offset", position)
+				inspection_json_text(&writer, "text", statement.text)
+				_ = json.write_object_end(&writer)
+			} else {
+				label := "  statement " if group == "statements" else "  value "
+
+				for part in string.[id, "  ", statement.path, ":", position, label, statement.text, "\n"] {
+					if _, failure := strings.builder_write_string(&output, part); failure != .None do return { exit_code = arena_failed(streams) }
+				}
+			}
+		}
+
+		if machine do _ = json.write_array_end(&writer)
+	}
+
+	if filtered {
+		if machine {
+			_ = json.write_key(&writer, "references")
+			_ = json.write_array_begin(&writer)
+		}
+		callers := action == "callers"
+
+		for reference in index.bindings.references {
+			if (reference.target if callers else reference.owner) != query do continue
+			other := reference.owner if callers else reference.target
+			name  := ""
+			if slot, known := source_model.scalar_index(index.bindings.declarations, other); known do name = index.bindings.declarations[slot].name
+			path, offset := checker.syntax_location(graph, reference.id)
+			id_buffer, offset_buffer, owner_buffer, target_buffer: [20]u8
+			id, _       := strconv.format_u64(id_buffer, reference.id)
+			position, _ := strconv.format_u64(offset_buffer, u64(offset))
+			owner, _    := strconv.format_u64(owner_buffer, reference.owner)
+			target, _   := strconv.format_u64(target_buffer, reference.target)
+			if machine {
+				_ = json.write_object_begin(&writer)
+				inspection_json_text(&writer, "id", id)
+				inspection_json_text(&writer, "path", path)
+				inspection_json_text(&writer, "offset", position)
+				inspection_json_text(&writer, "owner", owner)
+				inspection_json_text(&writer, "target", target)
+				inspection_json_text(&writer, "name", name)
+				_ = json.write_object_end(&writer)
+			} else {
+				for part in string.[id, "  ", path, ":", position, "  ", owner, " -> ", target, "  ", name, "\n"] {
+					if _, failure := strings.builder_write_string(&output, part); failure != .None do return { exit_code = arena_failed(streams) }
+				}
+			}
+		}
+
+		if machine do _ = json.write_array_end(&writer)
+	}
+	if machine && (json.write_object_end(&writer) != .None || strings.builder_write_byte(&output, '\n') != .None) do return { exit_code = arena_failed(streams) }
+	artifact(streams, strings.to_string(&output))
+	return {}
+}
+
+@(private)
+source_graph :: proc(options: Source_Options, id: u64, depth: int, streams: Streams, arena: ^memory.Arena) -> Source_Result {
+	allocator := memory.arena_allocator(arena)
+	file: os.File
+	view: database.Indexed
+	parent_end := 0
+	graph: checker.Frozen_Syntax
+	trusted: bool
+	snapshot: [64]u8
+	if options.in_place {
+		open_error: os.Error
+		file, open_error = os.open(options.input, {.Read, .Write})
+		if open_error != .None do return source_failure(streams, options.input, "cannot open source database: ")
+	}
+	defer if options.in_place do _ = os.close(file)
+	if options.in_place {
+		if !os.try_lock_exclusive(file) do return source_failure(streams, options.input, "cannot lock source database: ")
+		length, size_error := os.file_size(file)
+		if size_error != .None || length <= 0 do return source_failure(streams, options.input, "invalid source database size: ")
+		stream       := blake3.init_derive_key(structured.SNAPSHOT_DOMAIN)
+		view, trusted = database.read_indexed(file, int(length), options.syntax_digest, &stream, allocator)
+		if !trusted do return source_failure(streams, options.input, "invalid source database or incorrect trusted digest: ")
+		parent_end, trusted = workspace.verify_indexed(file, &view, allocator)
+		if !trusted do return source_failure(streams, options.input, "invalid source history in ")
+		if options.action == "discard-draft" do return discard_draft(options.input, file, &view, streams, arena)
+		snapshot = blake3.digest_hex(blake3.final(&stream))
+		if options.amend && id == 0 && len(options.change) == 0 && len(options.splice) == 0 {
+			if options.base != string(snapshot[:]) do return source_failure(streams, options.input, "snapshot changed; run formula source show again: ")
+			return amend_description(options, file, &view, streams, arena)
+		}
+		graph, trusted = checker.read_indexed_syntax(&view, allocator)
+	} else {
+		data := objects.read_bounded(options.input, database.MAXIMUM_SIZE, allocator)
+		graph, trusted = checker.read_frozen_syntax(data, options.syntax_digest, allocator, options.action == "edit")
+		if trusted do snapshot = blake3.digest_hex(structured.snapshot_digest(data))
+	}
+	if !trusted do return source_failure(streams, options.input, "invalid syntax graph or incorrect trusted digest: ")
+	if options.action == "edit" && options.base != string(snapshot[:]) do return source_failure(streams, options.input, "snapshot changed; run formula source show again: ")
+	if options.action == "edit" && graph.head.operation != (blake3.Digest {}) {
+		if graph.head.draft.sequence != 0 do return source_failure(streams, options.input, "resume or discard the saved draft before editing ")
+		if graph.head.change.id == (blake3.Digest {}) && (options.amend || len(options.description) == 0) do return source_failure(streams, options.input, "use --description for the first named change in ", 2)
+		if !options.amend && len(options.description) == 0 do return source_failure(streams, options.input, "use --description or --amend for named history in ", 2)
+	}
+	record: workspace.Publication
+	publication: ^workspace.Publication
+	if options.amend || len(options.description) != 0 {
+		description := options.description[0] if len(options.description) != 0 else ""
+		prepared: bool
+		record, prepared = workspace.prepare(graph.head, options.amend, description)
+		if !prepared do return source_failure(streams, options.input, "expected a named single-parent change in ")
+		publication = &record
+	}
+	index, found := graph_index(&graph, options.input, streams, arena)
+	if !found do return { exit_code = 1 }
+	if options.action == "trace" {
+		return source_reach({graph = &graph, bindings = index.bindings}, string(snapshot[:]), id, options.reverse, depth, streams, allocator)
+	}
+	if options.action != "edit" do return show_graph(&graph, &index, string(snapshot[:]), options.action, id, streams, allocator)
+	if len(options.step) != 0 do return graph_steps(options, file, &view, &graph, index, streams, arena)
+	splices, parsed := graph_splices(options.splice, arena)
+	if !parsed do return source_failure(streams, options.input, "invalid --splice operation or too many edits for ", 2)
+	candidate := index.items
+	if len(splices) == 0 || len(options.change) != 0 {
+		changes, valid := source_changes(options, id, arena)
+		if !valid do return source_failure(streams, options.input, "expected ID=value for ", 2)
+		edited: bool
+		candidate, edited = source_edit.apply(index.items, changes, allocator)
+		if !edited do return source_failure(streams, options.input, "invalid or conflicting changes for ")
+	}
+	output := options.input if options.in_place else options.out
+	digest: blake3.Digest
+	append_digest := &digest if options.in_place else nil
+	prior: []source_edit.Splice
+	if options.amend do prior = graph.splices
+	encoded, _, valid := check_graph_edit(&graph, &index, candidate, splices, output, streams, arena, append_digest, publication, prior)
+	if !valid do return { exit_code = 1 }
+	if options.amend && len(graph.splices) != 0 && !replay_amendment(file, parent_end, &graph, publication, encoded, streams) {
+		return source_failure(streams, output, "cannot replay the amendment from its parent in ")
+	}
+	if !options.in_place do return publish_graph(output, encoded, streams, allocator)
+	return commit_graph(output, file, &view, encoded, digest, streams)
+}
+
+@(private = "file")
+discard_draft :: proc(path: string, file: os.File, view: ^database.Indexed, streams: Streams, arena: ^memory.Arena) -> Source_Result {
+	program, head, opened := workspace.open_catalog(view.entries)
+	if !opened || !checker.valid_file_directory(program) do return source_failure(streams, path, "invalid source database: ")
+	if head.draft.sequence == 0 do return source_failure(streams, path, "no saved draft to discard in ")
+	entries, staged := workspace.draft_entries(view.entries, nil, memory.arena_allocator(arena))
+	if !staged do return source_failure(streams, path, "cannot discard the saved draft in ")
+	suffix, digest, valid := database.append_indexed(view, entries, memory.arena_allocator(arena))
+	if !valid do return source_failure(streams, path, "cannot append the workspace to ")
+	return commit_graph(path, file, view, suffix, digest, streams)
+}
+
+@(private = "file")
+amend_description :: proc(options: Source_Options, file: os.File, view: ^database.Indexed, streams: Streams, arena: ^memory.Arena) -> Source_Result {
+	path := options.input
+	program, head, opened := workspace.open_catalog(view.entries)
+	if !opened || !checker.valid_file_directory(program) do return source_failure(streams, path, "invalid source database: ")
+	if head.draft.sequence != 0 do return source_failure(streams, path, "resume or discard the saved draft before editing ")
+	if head.change.id == (blake3.Digest {}) || head.revision.second_parent != (blake3.Digest {}) do return source_failure(streams, path, "expected a named single-parent change in ")
+	if options.description[0] == head.change.description do return source_failure(streams, path, "unchanged description in ")
+	publication := workspace.Publication {change = {id = head.change.id, description = options.description[0]}, parent = head.revision.parent, previous = head.operation}
+	allocator   := memory.arena_allocator(arena)
+	records     := collections.Array(database.Entry) {.allocator}
+	if collections.array_reserve(&records, len(view.entries)) != .None do return { exit_code = arena_failed(streams) }
+
+	for entry in program {
+		if collections.array_append(&records, entry) != .None do return { exit_code = arena_failed(streams) }
+	}
+
+	if !workspace.append_head(&records, publication, memory.arena_allocator(arena)) do return source_failure(streams, path, "cannot encode the change description for ")
+	suffix, digest, valid := database.append_indexed(view, collections.array_to_slice(&records), allocator)
+	if !valid do return source_failure(streams, path, "cannot append the change description to ")
+	return commit_graph(path, file, view, suffix, digest, streams)
+}
+
+// Keep the initial generation for the final length check. The graph borrows the advancing view.
+@(private = "file")
+graph_steps :: proc(options: Source_Options, file: os.File, view: ^database.Indexed, graph: ^checker.Frozen_Syntax, initial: checker.Syntax_Index, streams: Streams, arena: ^memory.Arena) -> Source_Result {
+	allocator := memory.arena_allocator(arena)
+	parent    := view^
+	index     := initial
+	changes, parsed := source_changes({change = options.step}, 0, arena)
+	if !parsed do return source_failure(streams, options.input, "expected ID=value for ", 2)
+	parts, reserved := memory.arena_allocate_slice_uninitialized(arena, []u8, len(changes))
+	if !reserved do return { exit_code = arena_failed(streams) }
+	digest: blake3.Digest
+
+	for position in 0..<len(changes) {
+		candidate, edited := source_edit.apply(index.items, changes[position:position + 1], allocator)
+		if !edited do return source_failure(streams, options.input, "invalid or conflicting changes for ")
+		suffix, checked, valid := check_graph_edit(graph, &index, candidate, nil, options.input, streams, arena, &digest)
+		if !valid do return { exit_code = 1 }
+		parts[position] = suffix
+		if position + 1 == len(changes) do break
+		next, verified := database.advance_indexed(view, suffix, digest, allocator)
+		if !verified do return source_failure(streams, options.input, "cannot authenticate staged generation for ")
+		view^ = next
+		index = checked
+	}
+
+	if len(parts) == 1 do return commit_graph(options.input, file, &parent, parts[0], digest, streams)
+	staged, failure := bytes.concat(parts, allocator)
+	if failure != .None do return { exit_code = arena_failed(streams) }
+	return commit_graph(options.input, file, &parent, staged, digest, streams)
+}
+
+@(private = "file")
+commit_graph :: proc(path: string, file: os.File, view: ^database.Indexed, suffix: []u8, digest: blake3.Digest, streams: Streams) -> Source_Result {
+	index_pin: blake3.Digest
+	if streams.format == .Json {
+		valid: bool
+		index_pin, valid = database.index_digest(suffix, view)
+		if !valid do return source_failure(streams, path, "cannot authenticate database index for ")
+	}
+	switch database.commit_indexed(file, view, suffix) {
+	case .None: return report_graph_digest(streams, digest, index_pin)
+	case .Changed: return source_failure(streams, path, "database changed during the edit: ")
+	case .Recovery_Required: return source_failure(streams, path, "run source recover with the previous trusted digest for ")
+	case: return source_failure(streams, path, "cannot commit the database edit: ")
+	}
+}
+
+@(private = "file")
+check_graph_edit :: proc(graph: ^checker.Frozen_Syntax, original: ^checker.Syntax_Index, items: []source_model.Scalar, splices: []source_edit.Splice, output: string, streams: Streams, arena: ^memory.Arena, append_digest: ^blake3.Digest = nil, publication: ^workspace.Publication = nil, prior: []source_edit.Splice = nil) -> (data: []u8, checked: checker.Syntax_Index, ok: bool) {
+	checked = apply_graph_journal(graph, original, items, splices, output, streams, arena) or_return
+	if len(prior) != 0 {
+		journal  := memory.arena_allocate_slice_uninitialized(arena, source_edit.Splice, len(prior) + len(graph.splices)) or_return
+		position := source_edit.append_journal(journal, 0, prior) or_return
+		_         = source_edit.append_journal(journal, position, graph.splices) or_return
+		graph.splices = journal
+	}
+	data, ok = checker.encode_frozen_syntax(graph, arena, true, append_digest, publication)
+	if !ok do _ = source_failure(streams, output, "cannot encode edited syntax for ")
+	return
+}
+
+@(private)
+apply_graph_journal :: proc(graph: ^checker.Frozen_Syntax, original: ^checker.Syntax_Index, items: []source_model.Scalar, journal: []source_edit.Splice, output: string, streams: Streams, arena: ^memory.Arena) -> (checked: checker.Syntax_Index, ok: bool) {
+	first  := source_edit.batch_length(journal)
+	checked = apply_graph_edit(graph, original, items, journal[:first], output, streams, arena) or_return
+	if first == len(journal) do return checked, true
+	position := first
+
+	for position < len(journal) {
+		end   := position + source_edit.batch_length(journal[position:])
+		batch := memory.arena_allocate_slice_uninitialized(arena, source_edit.Splice, end - position) or_return
+		_      = copy(batch, journal[position:end])
+		batch[0].starts_batch = false
+		previous := checked
+		checked   = apply_graph_edit(graph, &previous, previous.items, batch, output, streams, arena) or_return
+		position  = end
+	}
+
+	if !scalar_changes_preserved(original, items, &checked, output, streams) do return {}, false
+	graph.splices = journal
+	return checked, true
+}
+
+// Keep the checked graph in the caller's arena until explicit publication.
+apply_graph_edit :: proc(graph: ^checker.Frozen_Syntax, original: ^checker.Syntax_Index, items: []source_model.Scalar, splices: []source_edit.Splice, output: string, streams: Streams, arena: ^memory.Arena, index_arena: ^memory.Arena = nil, graph_prepared: ^bool = nil, full_check := false) -> (checked: checker.Syntax_Index, ok: bool) {
+	renamed := false
+	if len(splices) == 0 || !slice.equal(original.items, items) {
+		applied: bool
+		renamed, applied = checker.apply_syntax_items(graph, original, items, arena)
+		if !applied {
+			_ = source_failure(streams, output, "cannot update syntax for ")
+			return
+		}
+	}
+	if renamed && len(splices) != 0 {
+		work := command_arena_reserve() or_return
+		defer command_arena_release(&work)
+		intermediate := graph_index(graph, output, streams, &work, nil if full_check else original) or_return
+		if !checker.syntax_bindings_preserved(original, items, &intermediate) {
+			_ = source_failure(streams, output, "rename changes resolved bindings in ")
+			return
+		}
+	}
+	if len(splices) != 0 && !checker.apply_syntax_splices(graph, original, splices, arena) {
+		_ = source_failure(streams, output, "invalid, unsupported or conflicting subtree edits for ")
+		return
+	}
+	if graph_prepared != nil do graph_prepared^ = true
+	work := index_arena if index_arena != nil else arena
+	return validate_graph_edit(graph, original, items, renamed, splices, output, streams, work, full_check)
+}
+
+@(private = "file")
+graph_splices :: proc(arguments: []string, arena: ^memory.Arena) -> (changes: []source_edit.Splice, ok: bool) {
+	changes = memory.arena_allocate_slice(arena, source_edit.Splice, len(arguments)) or_return
+
+	for argument, slot in arguments {
+		key, value := strings.cut_byte(argument, '=') or_return
+		id         := strconv.parse_u64(key, 10) or_return
+		if id == 0 do return
+		changes[slot].id = id
+		if value == "delete" do continue
+		operation, source := strings.cut_byte(value, ':') or_return
+		donor := strconv.parse_u64(source, 10) or_return
+		if donor == 0 do return
+		changes[slot].donor = donor
+		switch operation {
+		case "after": changes[slot].kind = .After
+		case "replace": changes[slot].kind = .Replace
+		case "move": changes[slot].kind = .Move
+		case "expression": changes[slot].kind = .Expression
+		case: return
+		}
+	}
+
+	return changes, true
+}
+
+@(private = "file")
+validate_graph_edit :: proc(graph: ^checker.Frozen_Syntax, original: ^checker.Syntax_Index, items: []source_model.Scalar, renamed: bool, splices: []source_edit.Splice, output: string, streams: Streams, arena: ^memory.Arena, full_check := false) -> (checked: checker.Syntax_Index, ok: bool) {
+	{
+		memory.arena_scope(arena)
+		files, portable := checker.frozen_files(graph, arena)
+		if !portable {
+			_ = source_failure(streams, output, "cannot export all edited inputs for ")
+			return {}, false
+		}
+		if !validate_graph_files(files, streams) do return {}, false
+	}
+	checked, ok = graph_index(graph, output, streams, arena, nil if full_check else original)
+	if !ok do return {}, false
+	if len(splices) != 0 {
+		if !checker.syntax_scopes_preserved(graph, original, &checked, arena) {
+			_ = source_failure(streams, output, "subtree edit changes a resolved binding in ")
+			return {}, false
+		}
+
+		if !scalar_changes_preserved(original, items, &checked, output, streams) do return {}, false
+	} else if renamed && !checker.syntax_bindings_preserved(original, items, &checked) {
+		_ = source_failure(streams, output, "rename changes resolved bindings in ")
+		return {}, false
+	}
+	return
+}
+
+@(private = "file")
+scalar_changes_preserved :: proc(original: ^checker.Syntax_Index, items: []source_model.Scalar, checked: ^checker.Syntax_Index, output: string, streams: Streams) -> bool {
+	for item, slot in items {
+		if item == original.items[slot] do continue
+		position, found := source_model.scalar_index(checked.items, item.id)
+		if !found || checked.items[position] != item {
+			_ = source_failure(streams, output, "subtree edit removes a scalar edit in ")
+			return false
+		}
+	}
+
+	return true
+}
+
+graph_index :: proc(graph: ^checker.Frozen_Syntax, output: string, streams: Streams, arena: ^memory.Arena, previous: ^checker.Syntax_Index = nil, steps: ^checker.Check_Steps = nil) -> (index: checker.Syntax_Index, ok: bool) {
+	scratch, reserved := command_arena_reserve()
+	if !reserved {
+		_ = arena_failed(streams)
+		return
+	}
+	defer command_arena_release(&scratch)
+	settings, configured := frozen_settings_make(&scratch, graph, {threads = 1}, streams)
+	if !configured do return
+	program, created := checker.program_create(&scratch)
+	if !created {
+		_ = arena_failed(streams)
+		return
+	}
+	defer checker.program_destroy(&program)
+	apply_cli_options(&program, &settings)
+	apply_build_defines(&program, &settings, false, false)
+	// A module move can change the set of imported bodies reached by the executable.
+	// Index every checkable body on both sides so unchanged references remain comparable.
+	program.demand_driven = false
+	program.output_dir    = output
+	if !checker.load_frozen_syntax(&program, graph) || !checker.track_syntax_uses(&program) {
+		_ = source_failure(streams, output, "cannot load syntax for ")
+		return
+	}
+	if !checker.track_semantic_queries(&program, graph, previous, arena) {
+		_ = arena_failed(streams)
+		return
+	}
+	if steps != nil do program.timing_clock = os.monotonic_nanoseconds
+	if !checker.check_program(&program, steps, closed_executable = true) {
+		if streams.graph_diagnostics {
+			for diagnostic in program.diagnostics[:program.diagnostic_count] {
+				if diagnostic.severity != .Error do continue
+				report_diagnostic(streams, diagnostic)
+				return
+			}
+		}
+		_ = source_failure(streams, checker.program_error_text(&program, false), "graph check failed: ")
+		return
+	}
+	index, ok = checker.syntax_index(graph, &program, arena, previous)
+	if !ok do _ = source_failure(streams, output, "cannot resolve syntax in ")
+	return
+}
+
+// The parent revision supplies the syntax. The locked head supplies the physical record numbers.
+@(private = "file")
+replay_amendment :: proc(file: os.File, parent_end: int, graph: ^checker.Frozen_Syntax, publication: ^workspace.Publication, suffix: []u8, streams: Streams) -> bool {
+	if parent_end <= 0 do return false
+	work := command_arena_reserve() or_return
+	defer command_arena_release(&work)
+	data := memory.arena_allocate_bytes_uninitialized(&work, parent_end) or_return
+	_, seek_error := os.seek(file, 0, .Start)
+	if seek_error != .None do return false
+	_, read_error := io.read_exact(os.file_to_reader(&file), data)
+	if read_error != .None do return false
+	pin    := blake3.digest_hex(blake3.hash_bytes(data))
+	parent := checker.read_frozen_syntax(data, string(pin[:]), memory.arena_allocator(&work), true) or_return
+	if parent.head.address != publication.parent do return false
+	index := graph_index(&parent, "amendment", streams, &work) or_return
+	items := memory.arena_allocate_slice(&work, source_model.Scalar, len(index.items)) or_return
+	return replay_graph(&parent, &index, graph, items, suffix, streams, &work, publication)
+}
+
+// A copy has no scalar slot in the parent. Resolve its integer values only after the last splice.
+@(private)
+replay_copied_integers :: proc(parent, checked: ^checker.Syntax_Index, replay, child: ^checker.Frozen_Syntax, streams: Streams, arena: ^memory.Arena) -> bool {
+	values := memory.arena_allocate_slice_uninitialized(arena, source_model.Scalar, len(checked.items)) or_return
+	if !checker.syntax_child_items(child, checked, values, memory.arena_allocator(arena)) do return false
+	changed := false
+
+	for value, slot in values {
+		if value == checked.items[slot] do continue
+		if value.kind != .Expr_Int do return false
+		_, existed := source_model.scalar_index(parent.items, value.id)
+		if existed do return false
+		changed = true
+	}
+
+	if !changed do return true
+	journal := replay.splices
+	_        = apply_graph_edit(replay, checked, values, nil, "copied integer", streams, arena) or_return
+	replay.splices = journal
+	return true
+}
+
+// Replay must reconstruct the published bytes from the logical parent.
+replay_graph :: proc(parent: ^checker.Frozen_Syntax, index: ^checker.Syntax_Index, graph: ^checker.Frozen_Syntax, items: []source_model.Scalar, data: []u8, streams: Streams, arena: ^memory.Arena, publication: ^workspace.Publication = nil) -> bool {
+	replay := parent^
+	if !checker.syntax_child_items(graph, index, items, memory.arena_allocator(arena)) do return false
+	checked := apply_graph_journal(&replay, index, items, graph.splices, "revision", streams, arena) or_return
+	if publication != nil {
+		for operation in graph.splices {
+			if operation.donor == 0 || operation.kind == .Move do continue
+			if !replay_copied_integers(index, &checked, &replay, graph, streams, arena) do return false
+			break
+		}
+
+		encoded := checker.encode_replayed_amendment(&replay, graph, publication, arena) or_return
+		return bytes.equal(data, encoded)
+	}
+	encoded := checker.encode_frozen_syntax(&replay, arena, true) or_return
+	return bytes.equal(data, encoded)
+}
+
+@(private)
+graph_kind :: proc(item: source_model.Scalar) -> string {
+	if item.kind == .Expr_Int do return "integer"
+	if item.kind == .Decl_Proc do return "procedure"
+	if item.kind == .Decl_Const && !item.type_alias do return "constant"
+	return "type"
+}

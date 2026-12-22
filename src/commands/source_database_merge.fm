@@ -1,0 +1,373 @@
+#module commands
+
+#import "../checker"
+#import "std:lang/source/workspace"
+source_model :: #import "std:lang/source"
+source_edit :: #import "std:lang/source/edit"
+source_merge :: #import "std:lang/source/merge"
+#import "std:collections"
+#import "std:hash/blake3"
+#import "std:memory"
+#import "std:slice"
+#import "std:storage/database"
+#import "std:text/strconv"
+
+@(private = "file")
+Merge_Side :: struct {
+	graph:   checker.Frozen_Syntax,
+	index:   checker.Syntax_Index,
+	scalars: []source_model.Scalar,
+	journal: []source_edit.Splice,
+}
+
+@(private = "file")
+Merge_Journal_Step :: struct {
+	row:    int,
+	second: bool,
+}
+
+@(private = "file")
+Merge_Journal_Node :: struct {
+	parents: [2]int,
+	first_journal, second_journal: []source_edit.Splice,
+	first_loaded, second_needed, second_loaded: bool,
+	left_path, right_path: []Merge_Journal_Step,
+}
+
+@(private = "file")
+Merge_Journals :: struct {
+	data:      []u8,
+	rows:      []workspace.History_Row,
+	nodes:     []Merge_Journal_Node,
+	allocator: Allocator,
+	scratch:   ^memory.Arena,
+}
+
+@(private = "file")
+merge_journal_path :: proc(history: ^Merge_Journals, base, tip: int) -> (path: []Merge_Journal_Step, ok: bool) {
+	if base > tip do return
+	memory.arena_scope(history.scratch)
+	reaches      := memory.arena_allocate_slice(history.scratch, bool, tip + 1) or_return
+	reaches[base] = true
+
+	for index in base + 1..<tip + 1 {
+		for parent in history.nodes[index].parents {
+			if parent >= base && reaches[parent] {
+				reaches[index] = true
+				break
+			}
+		}
+	}
+
+	if !reaches[tip] do return
+	steps := collections.Array(Merge_Journal_Step) {allocator = history.allocator}
+
+	for index := tip; index != base; {
+		node   := &history.nodes[index]
+		first  := node.parents[0]
+		second := first < base || !reaches[first]
+		if collections.array_append(&steps, { row = index, .second }) != .None do return
+		index = node.parents[int(second)]
+	}
+
+	return collections.array_to_slice(&steps), true
+}
+
+@(private = "file")
+first_parent_journal :: proc(history: ^Merge_Journals, index: int) -> (journal: []source_edit.Splice, ok: bool) {
+	node := &history.nodes[index]
+	if !node.first_loaded {
+		memory.arena_scope(history.scratch)
+		row   := &history.rows[index]
+		pin   := blake3.digest_hex(row.digest)
+		batch := checker.read_database_journal(history.data[:row.end], string(pin[:]), memory.arena_allocator(history.scratch)) or_return
+		copied, error := slice.clone(batch, history.allocator)
+		if error != .None do return
+		node.first_journal = copied
+		node.first_loaded  = true
+	}
+	return node.first_journal, true
+}
+
+@(private = "file")
+collect_merge_journal :: proc(history: ^Merge_Journals, path: []Merge_Journal_Step, allocator: Allocator) -> (journal: []source_edit.Splice, ok: bool) {
+	operations := collections.Array(source_edit.Splice) {.allocator}
+
+	for remaining := len(path); remaining > 0; remaining -= 1 {
+		step := path[remaining - 1]
+		node := &history.nodes[step.row]
+		if step.second && !node.second_loaded do return
+		batch := node.second_journal
+		if !step.second do batch = first_parent_journal(history, step.row) or_return
+		if collections.array_reserve(&operations, operations.count + len(batch)) != .None do return
+		operations.count = source_edit.append_journal(operations.data[:operations.count + len(batch)], operations.count, batch) or_return
+	}
+
+	return collections.array_to_slice(&operations), true
+}
+
+@(private = "file")
+prepare_second_parent_journals :: proc(history: ^Merge_Journals, path: []Merge_Journal_Step, tip: int) -> bool {
+	for step in path {
+		if step.second do history.nodes[step.row].second_needed = true
+	}
+
+	// Plan dependencies from later to earlier revisions. A path through either parent only
+	// uses earlier edges, so materialization does not need recursion.
+	for index := tip; index >= 0; index -= 1 {
+		node := &history.nodes[index]
+		if !node.second_needed do continue
+		memory.arena_scope(history.scratch)
+		left, right := node.parents[0], node.parents[1]
+		base := workspace.common_ancestor(history.rows[:index], history.rows[left].head.address,
+			history.rows[right].head.address, memory.arena_allocator(history.scratch)) or_return
+		node.left_path  = merge_journal_path(history, base, left) or_return
+		node.right_path = merge_journal_path(history, base, right) or_return
+
+		for parent_path in [node.left_path, node.right_path] {
+			for dependency in parent_path {
+				if dependency.second do history.nodes[dependency.row].second_needed = true
+			}
+		}
+	}
+
+	for index in 0..<tip + 1 {
+		node := &history.nodes[index]
+		if !node.second_needed do continue
+		memory.arena_scope(history.scratch)
+		temporary := memory.arena_allocator(history.scratch)
+		left      := collect_merge_journal(history, node.left_path, temporary) or_return
+		right     := collect_merge_journal(history, node.right_path, temporary) or_return
+		from_second, from_first := source_merge.journals(left, right, temporary) or_return
+		published := first_parent_journal(history, index) or_return
+		// The merge stores only the effective journal against its first parent.
+		if !slice.equal(published, from_first) do return false
+		copied, error := slice.clone(from_second, history.allocator)
+		if error != .None do return false
+		node.second_journal = copied
+		node.second_loaded  = true
+	}
+
+	return true
+}
+
+@(private = "file")
+merge_journal :: proc(data: []u8, rows: []workspace.History_Row, revisions: ^collections.Map(blake3.Digest, int), tip, base: blake3.Digest, arena: ^memory.Arena) -> (journal: []source_edit.Splice, crossed_second: bool, ok: bool) {
+	work := command_arena_reserve() or_return
+	defer command_arena_release(&work)
+	scratch := command_arena_reserve() or_return
+	defer command_arena_release(&scratch)
+	last  := collections.map_get(revisions, tip) or_return
+	start := collections.map_get(revisions, base) or_return
+	nodes := memory.arena_allocate_slice(&work, Merge_Journal_Node, last + 1) or_return
+
+	for &node, index in nodes {
+		revision := &rows[index].head.revision
+
+		for parent, slot in [revision.parent, revision.second_parent] {
+			node.parents[slot] = -1
+			if parent == (blake3.Digest {}) do continue
+			parent_index := collections.map_get(revisions, parent) or_return
+			if parent_index >= index do return
+			node.parents[slot] = parent_index
+		}
+	}
+
+	history := Merge_Journals {.data, .rows, .nodes, allocator = memory.arena_allocator(&work), scratch = &scratch}
+	path    := merge_journal_path(&history, start, last) or_return
+
+	for step in path {
+		if step.second do crossed_second = true
+	}
+
+	if crossed_second && !prepare_second_parent_journals(&history, path, last) do return
+	journal = collect_merge_journal(&history, path, memory.arena_allocator(arena)) or_return
+	return journal, crossed_second, true
+}
+
+@(private = "file")
+replay_merge_copies :: proc(graph: ^checker.Frozen_Syntax, checked: ^checker.Syntax_Index, active, incoming: ^Merge_Side, streams: Streams, arena: ^memory.Arena) -> bool {
+	items, error := slice.clone(checked.items, memory.arena_allocator(arena))
+	if error != .None do return false
+	changed := false
+
+	for &item in items {
+		if item.kind != .Expr_Int do continue
+		if _, present := source_model.scalar_index(active.index.items, item.id); present do continue
+		slot, found := source_model.scalar_index(incoming.index.items, item.id)
+		if !found || item == incoming.index.items[slot] do continue
+		item    = incoming.index.items[slot]
+		changed = true
+	}
+
+	if !changed do return true
+	journal := graph.splices
+	_        = apply_graph_edit(graph, checked, items, nil, "merged copies", streams, arena) or_return
+	graph.splices = journal
+	return true
+}
+
+@(private = "file")
+read_merge_scalars :: proc(side, base: ^Merge_Side, arena: ^memory.Arena) -> bool {
+	side.scalars = memory.arena_allocate_slice_uninitialized(arena, source_model.Scalar, len(base.index.items)) or_return
+	return checker.syntax_child_items(&side.graph, &base.index, side.scalars, memory.arena_allocator(arena))
+}
+
+@(private = "file")
+same_merge_side :: proc(replay: ^checker.Frozen_Syntax, side: ^Merge_Side, arena: ^memory.Arena, normalize_layout := false) -> bool {
+	// The catalog stores the last revision's journal, not the path from the merge base.
+	replay.splices = side.graph.splices
+	key      := checker.frozen_program_key(replay, arena, normalize_layout = normalize_layout) or_return
+	expected := side.graph.head.revision.snapshot
+	if normalize_layout do expected = checker.frozen_program_key(&side.graph, arena, normalize_layout = true) or_return
+	return key == expected
+}
+
+@(private = "file")
+replay_merge_scalars :: proc(side, base: ^Merge_Side, arena: ^memory.Arena) -> bool {
+	memory.arena_scope(arena)
+	replay := base.graph
+	_       = checker.apply_syntax_items(&replay, &base.index, side.scalars, arena) or_return
+	return same_merge_side(&replay, side, arena)
+}
+
+@(private = "file")
+replay_merge_side :: proc(side, base: ^Merge_Side, crossed_second: bool, streams: Streams, arena: ^memory.Arena) -> bool {
+	memory.arena_scope(arena)
+	replay  := base.graph
+	checked := apply_graph_journal(&replay, &base.index, side.scalars, side.journal, "merge input", streams, arena) or_return
+	if !replay_copied_integers(&base.index, &checked, &replay, &side.graph, streams, arena) do return false
+	return same_merge_side(&replay, side, arena, crossed_second)
+}
+
+@(private = "file")
+verify_merge_sides :: proc(left, right, base: ^Merge_Side, data: []u8, rows: []workspace.History_Row, streams: Streams, arena: ^memory.Arena) -> bool {
+	if !read_merge_scalars(left, base, arena) || !read_merge_scalars(right, base, arena) do return false
+	left_scalar  := replay_merge_scalars(left, base, arena)
+	right_scalar := replay_merge_scalars(right, base, arena)
+	if left_scalar && right_scalar do return true
+
+	// A byte-identical scalar replay needs no physical prefixes, even across a second parent.
+	revisions := collections.Map(blake3.Digest, int) {allocator = memory.arena_allocator(arena)}
+
+	for row, index in rows {
+		if collections.map_has(&revisions, row.head.address) do continue
+		if collections.map_set(&revisions, row.head.address, index) != .None do return false
+	}
+
+	scalar := [left_scalar, right_scalar]
+
+	for side, index in [left, right] {
+		if scalar[index] do continue
+		crossed_second: bool
+		side.journal, crossed_second = merge_journal(data, rows, &revisions, side.graph.head.address, base.graph.head.address, arena) or_return
+		if len(side.journal) == 0 || !replay_merge_side(side, base, crossed_second, streams, arena) do return false
+	}
+
+	return true
+}
+
+@(private = "file")
+merge_scalars_for_side :: proc(side: ^Merge_Side, merged: []source_model.Scalar, allocator: Allocator) -> (items: []source_model.Scalar, ok: bool) {
+	copied, error := slice.clone(side.index.items, allocator)
+	if error != .None do return
+	items = copied
+
+	for item, index in merged {
+		if item == side.scalars[index] do continue
+		// If a splice retired the target, applying the other branch's edit would lose it.
+		slot       := source_model.scalar_index(items, item.id) or_return
+		items[slot] = item
+	}
+
+	return items, true
+}
+
+@(private)
+stage_branch_merge :: proc(request: Branch_Request, data: []u8, stage: ^Branch_Stage, streams: Streams, arena: ^memory.Arena) -> Source_Result {
+	path      := request.path
+	allocator := memory.arena_allocator(arena)
+	if len(data) == 0 do return source_failure(streams, path, "cannot read source database: ")
+	rows, verified := workspace.history(data, request.pin, allocator)
+	if !verified do return source_failure(streams, path, "invalid source history or incorrect trusted digest: ")
+
+	active := &rows[len(rows) - 1]
+	if active.head.draft.sequence != 0 do return source_failure(streams, path, "resume or discard the saved draft before merging ")
+	other_index, found := workspace.branch_tip(rows, request.branch)
+	if !found do return source_failure(streams, request.branch, "unknown source branch: ")
+	other := &rows[other_index]
+	if active.head.address == other.head.address do return source_failure(streams, request.branch, "branch tips are identical: ")
+	base_index, related := workspace.common_ancestor(rows, active.head.address, other.head.address, allocator)
+	if !related do return source_failure(streams, request.branch, "no unique common ancestor for ")
+	base := &rows[base_index]
+	if base.head.address == other.head.address {
+		return source_failure(streams, request.branch, "one branch tip is already an ancestor of the other: ")
+	}
+
+	left, right, ancestor: Merge_Side
+	view, opened := database.open_indexed(data, request.pin, allocator)
+	if !opened do return source_failure(streams, path, "cannot open verified database catalog for ")
+	if base.head.address == active.head.address {
+		return select_branch(request, data, &view, other, active, stage, streams, arena)
+	}
+	if request.description == "" do return source_failure(streams, request.branch, "a merge revision requires --description for ", 2)
+	left.graph, opened = checker.read_indexed_syntax(&view, allocator)
+	if !opened do return source_failure(streams, path, "cannot decode active branch syntax for ")
+	base_pin, other_pin   := blake3.digest_hex(base.digest), blake3.digest_hex(other.digest)
+	ancestor.graph, opened = checker.read_frozen_syntax(data[:base.end], string(base_pin[:]), allocator, true)
+	if opened do right.graph, opened = checker.read_frozen_syntax(data[:other.end], string(other_pin[:]), allocator, true, base = &ancestor.graph)
+	if !opened do return source_failure(streams, request.branch, "cannot decode the merge inputs for ")
+	ancestor.index, opened = graph_index(&ancestor.graph, path, streams, arena)
+	if opened do left.index, opened = graph_index(&left.graph, path, streams, arena)
+	if opened do right.index, opened = graph_index(&right.graph, path, streams, arena)
+	if !opened do return { exit_code = 1 }
+	if !verify_merge_sides(&left, &right, &ancestor, data, rows, streams, arena) {
+		return source_failure(streams, request.branch, "cannot replay a branch without losing changes in ")
+	}
+
+	merged, conflict, compatible := source_merge.scalars(ancestor.index.items, left.scalars, right.scalars, allocator)
+	if !compatible {
+		buffer: [20]u8
+		identity, _ := strconv.format_u64(buffer, conflict)
+		return source_failure(streams, identity, "merge conflict at ID ")
+	}
+	candidate, checked := replay_database_merge(&left, &right, merged, streams, arena)
+	if !checked do return source_failure(streams, request.branch, "cannot replay the merged edits without losing changes in ")
+
+	publication, prepared := workspace.prepare(active.head, false, request.description)
+	if !prepared do return source_failure(streams, path, "cannot prepare a named merge for ")
+	publication.second_parent = other.head.address
+	digest: blake3.Digest
+	suffix, encoded := checker.encode_frozen_syntax(&candidate, arena, true, &digest, &publication)
+	if !encoded do return source_failure(streams, path, "cannot encode merged syntax for ")
+	updated, advanced := database.advance_indexed(&view, suffix, digest, allocator)
+	if !advanced do return source_failure(streams, path, "cannot verify the staged merge for ")
+	_, head, staged := workspace.open_catalog(updated.entries)
+	if !staged || head.revision.parent != active.head.address || head.revision.second_parent != other.head.address ||
+	head.previous != active.head.operation do return source_failure(streams, path, "invalid staged merge parents for ")
+	encoded_graph, decoded := checker.read_indexed_syntax(&updated, allocator)
+	if !decoded do return source_failure(streams, path, "cannot decode the staged merge for ")
+	if _, valid := graph_index(&encoded_graph, path, streams, arena); !valid do return { exit_code = 1 }
+	return finish_branch(stage, path, data, suffix, digest, &view, streams)
+}
+
+@(private = "file")
+replay_database_merge :: proc(left, right: ^Merge_Side, merged: []source_model.Scalar, streams: Streams, arena: ^memory.Arena) -> (candidate: checker.Frozen_Syntax, ok: bool) {
+	allocator := memory.arena_allocator(arena)
+	left_journal, right_journal := source_merge.journals(left.journal, right.journal, allocator) or_return
+	candidate = left.graph
+	items    := merge_scalars_for_side(left, merged, allocator) or_return
+	checked  := apply_graph_journal(&candidate, &left.index, items, right_journal, "merge result", streams, arena) or_return
+	if len(left.journal) == 0 && len(right.journal) == 0 do return candidate, true
+	if len(right_journal) != 0 && !replay_merge_copies(&candidate, &checked, left, right, streams, arena) do return {}, false
+
+	// Both replay orders must preserve the same syntax, identities and relocation state.
+	expected      := right.graph
+	other_items   := merge_scalars_for_side(right, merged, allocator) or_return
+	other_checked := apply_graph_journal(&expected, &right.index, other_items, left_journal, "merge result", streams, arena) or_return
+	if len(left_journal) != 0 && !replay_merge_copies(&expected, &other_checked, right, left, streams, arena) do return {}, false
+	expected.splices = candidate.splices
+	actual_key      := checker.frozen_program_key(&candidate, arena, normalize_layout = true) or_return
+	expected_key    := checker.frozen_program_key(&expected, arena, normalize_layout = true) or_return
+	return candidate, actual_key == expected_key
+}

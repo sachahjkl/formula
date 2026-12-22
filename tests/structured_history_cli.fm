@@ -1,0 +1,211 @@
+#module structured_history_cli
+
+#import "std:lang/source/workspace"
+#import "std:bytes"
+#import "std:encoding/json"
+#import "std:hash/blake3"
+#import "std:lang/source/codec"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:storage/database"
+#import "std:strings"
+#import "std:testing"
+
+INPUT :: "history.fms"
+DESCRIPTION :: "Update \"count\"\nSecond line"
+PENDING :: "Unpublished draft text"
+
+invoke :: proc(test: ^testing.T, folder: string, expected: int, words: ..string, location := #caller_location) -> string {
+	compiler, found := os.lookup_env("FORMULA_TEST_BIN")
+	if !testing.expect(test, found && path.is_absolute(compiler), "Use the test compiler", location) do return ""
+	command, allocation := memory.make_slice_non_zeroed(string, len(words) + 2)
+	if !testing.expect_value(test, allocation, .None, location) do return ""
+	defer memory.free_slice(command)
+	command[0] = compiler
+	command[1] = "source"
+	_ = copy(command[2:], words)
+	result, failure := os.process_run({command = command, working_dir = folder})
+	defer os.process_output_destroy(result)
+	if !testing.expect_value(test, failure, os.Error.None, location) do return ""
+	output := string(result.stdout_bytes)
+	testing.expect(test, result.exit_code == expected, string(result.stderr_bytes), location)
+	json_format := len(words) >= 2 && words[len(words) - 2] == "--format" && words[len(words) - 1] == "json"
+	if expected != 0 {
+		if !json_format {
+			testing.expect_value(test, output, "", location)
+			return ""
+		}
+		if !testing.expect(test, len(output) != 0, "Expected a JSON diagnostic", location) do return ""
+		diagnostic, parsed := json.parse(output)
+		if !testing.expect(test, parsed.kind == .None, output, location) do return ""
+		defer json.destroy(&diagnostic)
+		_, partial := json.get(diagnostic, "generations")
+		testing.expect(test, text(diagnostic, "event") == "command_error" && text(diagnostic, "message") != "" && !partial, output, location)
+		return ""
+	}
+	if words[0] == "history" {
+		testing.expect(test, strings.has_suffix(output, "\n") && !strings.contains(output, "\n\n"), "Expected one final newline", location)
+		if json_format do testing.expect_value(test, strings.count(output, "\n"), 1, location)
+	}
+	owned, cloned := strings.clone(strings.trim_space(output))
+	if !testing.expect_value(test, cloned, .None, location) do return ""
+	return owned
+}
+
+text :: proc(object: json.Value, key: string) -> string {
+	field, _ := json.get(object, key)
+	return json.as_string(field) or_else ""
+}
+
+number :: proc(object: json.Value, key: string) -> int {
+	field, _ := json.get(object, key)
+	return int(json.as_i64(field) or_else -1)
+}
+
+save_draft :: proc(test: ^testing.T, file, pin: string) -> string {
+	data, error := os.read_entire_file(file)
+	if !testing.expect_value(test, error, os.Error.None) do return ""
+	defer memory.free_slice(data)
+	storage: [64 << 10]u8
+	arena     := memory.arena_make(storage[:])
+	allocator := memory.arena_allocator(&arena)
+	records, opened := database.open_ordered_hex(data, pin, allocator)
+	if !testing.expect(test, opened) do return ""
+	draft := codec.Draft {description = PENDING, target = 1, text = PENDING}
+	entries, staged := workspace.draft_entries(records, &draft, memory.arena_allocator(&arena))
+	if !testing.expect(test, staged) do return ""
+	suffix, key, appended := database.append_generation(data, pin, entries, allocator)
+	if !testing.expect(test, appended) do return ""
+	saved, failure := bytes.concat({data, suffix})
+	if !testing.expect_value(test, failure, .None) do return ""
+	defer memory.free_slice(saved)
+	if !testing.expect_value(test, os.write_entire_file(file, saved), os.Error.None) do return ""
+	hex := blake3.digest_hex(key)
+	return strings.clone(string(hex[:])) or_else ""
+}
+
+@(test)
+generation_history :: proc(test: ^testing.T) {
+	folder, error := os.make_directory_temp("", "formula-history-*")
+	if !testing.expect_value(test, error, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	file   := path.join(folder, INPUT)
+	source := "#module app\nmain :: proc() -> int { return 7 }\n"
+	if !testing.expect_value(test, os.write_entire_file(path.join(folder, "main.fm"), transmute([]u8) source), os.Error.None) do return
+	pins: [6]string
+	defer {
+		for pin in pins do memory.free_string(pin)
+	}
+	pins[0] = invoke(test, folder, 0, "freeze", "main.fm", "--portable", "--database", "-o", INPUT)
+	if !testing.expect_value(test, len(pins[0]), 64) do return
+
+	_ = invoke(test, folder, 2, "history", INPUT)
+	_ = invoke(test, folder, 2, "history", "main.fm", "--syntax-digest", pins[0])
+	_ = invoke(test, folder, 2, "history", INPUT, "--syntax-digest", pins[0], "-o", "copy.fms")
+	_ = invoke(test, folder, 2, "history", INPUT, "--syntax-digest", pins[0], "--base", pins[0])
+	_ = invoke(test, folder, 2, "history", INPUT, "--syntax-digest", pins[0], "--in-place")
+	_ = invoke(test, folder, 2, "history", INPUT, "--index-digest", pins[0], "--file-number", "1")
+
+	// Force the row buffer to grow before the shorter draft rows reuse it.
+	amendment, allocation := strings.repeat(DESCRIPTION, 128)
+	if !testing.expect_value(test, allocation, .None) do return
+	defer memory.free_string(amendment)
+
+	for index in 0..<3 {
+		report := invoke(test, folder, 0, "show", INPUT, "--syntax-digest", pins[index], "--format", "json")
+		defer memory.free_string(report)
+		graph, parsed := json.parse(report)
+		if !testing.expect(test, parsed.kind == .None, report) do return
+		defer json.destroy(&graph)
+		base     := text(graph, "snapshot")
+		group, _ := json.get(graph, "expressions")
+		items, _ := json.as_array(group)
+		id       := ""
+
+		for item in items {
+			if path.base_name(text(item, "path")) != "main.fm" do continue
+			if !testing.expect_value(test, id, "") do return
+			id = text(item, "id")
+		}
+
+		if !testing.expect(test, id != "") do return
+		switch index {
+		case 0:
+			pins[1] = invoke(test, folder, 0, "edit", INPUT, "--in-place", "--syntax-digest", pins[0], "--base", base, "--id", id, "--set", "8")
+		case 1:
+			pins[2] = invoke(test, folder, 0, "edit", INPUT, "--in-place", "--syntax-digest", pins[1], "--base", base, "--id", id, "--set", "9", "--description", "First")
+		case 2:
+			pins[3] = invoke(test, folder, 0, "edit", INPUT, "--in-place", "--syntax-digest", pins[2], "--base", base, "--amend", "--description", amendment)
+		}
+		if !testing.expect_value(test, len(pins[index + 1]), 64) do return
+	}
+
+	pins[4] = save_draft(test, file, pins[3])
+	if !testing.expect_value(test, len(pins[4]), 64) do return
+	pins[5]  = invoke(test, folder, 0, "discard-draft", INPUT, "--in-place", "--syntax-digest", pins[4])
+	_        = invoke(test, folder, 1, "history", INPUT, "--syntax-digest", pins[4])
+	_        = invoke(test, folder, 1, "history", INPUT, "--syntax-digest", pins[4], "--format", "json")
+	output  := invoke(test, folder, 0, "history", INPUT, "--syntax-digest", pins[5], "--format", "json")
+	listing := invoke(test, folder, 0, "history", INPUT, "--syntax-digest", pins[5])
+	defer memory.free_string(output)
+	defer memory.free_string(listing)
+	testing.expect(test, !strings.contains(output, PENDING) && !strings.contains(listing, PENDING))
+	lines, split := strings.split_lines(listing)
+	if !testing.expect_value(test, split, .None) || !testing.expect_value(test, len(lines), len(pins)) do return
+	defer memory.free_slice(lines)
+	testing.expect_value(test, strings.count(lines[3], `Update \"count\"\nSecond line`), 128)
+	testing.expect(test, strings.has_suffix(lines[2], ` "First"`), listing)
+	document, parsed := json.parse(output)
+	if !testing.expect(test, parsed.kind == .None, output) do return
+	defer json.destroy(&document)
+	generations, _ := json.get(document, "generations")
+	rows, _        := json.as_array(generations)
+	if !testing.expect_value(test, len(rows), len(pins)) do return
+	kinds        := ["initial", "edit", "commit", "amend", "save-draft", "discard-draft"]
+	descriptions := ["", "", "First", amendment, "", ""]
+	files        := ["initial.fms", "edit.fms", "commit.fms", "amend.fms", "save.fms", "discard.fms"]
+	data, read_error := os.read_entire_file(file)
+	if !testing.expect_value(test, read_error, os.Error.None) do return
+	defer memory.free_slice(data)
+
+	for row, index in rows {
+		pin := text(row, "blake3")
+		testing.expect_value(test, pin, pins[index])
+		testing.expect_value(test, number(row, "generation"), index + 1)
+		testing.expect_value(test, text(row, "kind"), kinds[index])
+		testing.expect(test, strings.contains(lines[index], pin) && strings.contains(lines[index], kinds[index]), listing)
+		if index > 0 do testing.expect_value(test, text(row, "previous"), text(rows[index - 1], "workspace"))
+		if index >= 2 do testing.expect_value(test, text(row, "parent"), text(rows[1], "revision"))
+		description, present := json.get(row, "description")
+		value, valid_text    := json.as_string(description)
+		testing.expect(test, present && valid_text && value == descriptions[index], kinds[index])
+		if descriptions[index] == "" do testing.expect(test, strings.has_suffix(lines[index], pin), lines[index])
+		if index >= 3 {
+			testing.expect_value(test, text(row, "change_id"), text(rows[2], "change_id"))
+			testing.expect_value(test, text(row, "program"), text(rows[2], "program"))
+		}
+		testing.expect_value(test, number(row, "draft_sequence"), int(index == 4))
+		testing.expect_value(test, text(row, "draft_id") != text(rows[0], "draft_id"), index == 4)
+		recovered := invoke(test, folder, 0, "recover", INPUT, "--syntax-digest", pin, "-o", files[index])
+		defer memory.free_string(recovered)
+		testing.expect_value(test, recovered, pin)
+		prefix, failure := os.read_entire_file(path.join(folder, files[index]))
+		if !testing.expect_value(test, failure, os.Error.None) do return
+		defer memory.free_slice(prefix)
+		testing.expect_value(test, number(row, "bytes"), len(prefix))
+		testing.expect(test, len(prefix) <= len(data) && bytes.equal(prefix, data[:len(prefix)]), files[index])
+		records, opened := database.open_ordered_hex(prefix, pin, context.allocator)
+		if !testing.expect(test, opened) do return
+		defer memory.free_slice(records)
+		_, head, valid := workspace.open_catalog(records)
+		if !testing.expect(test, valid) do return
+		fields := ["program", "revision", "parent", "workspace", "previous", "change_id", "draft_id"]
+		keys   := [head.revision.snapshot, head.address, head.revision.parent, head.operation, head.previous, head.change.id, head.draft.id]
+
+		for key, position in keys {
+			hex := blake3.digest_hex(key)
+			testing.expect_value(test, text(row, fields[position]), string(hex[:]))
+		}
+	}
+}

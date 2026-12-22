@@ -1,0 +1,253 @@
+#module database_session
+
+#import "std:bytes"
+#import "std:hash/blake3"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:storage/database"
+#import "std:testing"
+
+@(test)
+session_saves :: proc(test: ^testing.T) {
+	folder, folder_error := os.make_directory_temp("", "formula-session-*")
+	if !testing.expect_value(test, folder_error, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	name := path.join(folder, "database")
+	heap := os.heap_allocator()
+	// The first suffix straddles the boundary of the locked comparison buffer.
+	opening: [16280]u8
+	original        := database.Entry.[{blake3.hash_string("base"), opening[:]}]
+	parent, encoded := database.encode(original[:], heap)
+	if !testing.expect(test, encoded) do return
+	defer memory.free_slice(parent, heap)
+	pin := blake3.digest_hex(blake3.hash_bytes(parent))
+	initial, opened := database.open_indexed(parent, string(pin[:]), heap)
+	if !testing.expect(test, opened) do return
+	defer database.destroy_indexed(&initial, heap)
+	if !testing.expect_value(test, os.write_entire_file(name, parent), os.Error.None) do return
+
+	tracker := memory.tracking_allocator_make(heap, heap)
+	defer memory.tracking_allocator_destroy(&tracker)
+	defer {
+		testing.expect_value(test, tracker.live_count, 0)
+		testing.expect_value(test, tracker.bad_free_count, 0)
+	}
+	allocator := memory.tracking_allocator(&tracker)
+	session: database.Append_Session
+	defer database.destroy_session(&session, allocator)
+	testing.expect(test, database.session_index(&session, &initial) == &initial)
+	expected, error := bytes.clone(parent, heap)
+	if !testing.expect_value(test, error, memory.Allocator_Error.None) do return
+	defer memory.free_slice(expected, heap)
+	second_start := 0
+
+	for save in 0..<10 {
+		current := database.session_index(&session, &initial)
+		value   := u8.[u8(save)]
+		entries := database.Entry.[original[0], {blake3.hash_string("retained"), transmute([]u8) "first save"}, {blake3.hash_string("edit"), value[:]}]
+		suffix, digest, prepared := database.append_indexed(current, entries[:], heap)
+		if !testing.expect(test, prepared) do return
+		defer memory.free_slice(suffix, heap)
+		next, extended := database.extend(expected, string(pin[:]), entries[:], heap)
+		if !testing.expect(test, extended) do return
+		testing.expect_value(test, digest, blake3.hash_bytes(next))
+		if save == 1 do second_start = len(expected)
+		if save == 8 {
+			// Fail while preparing the next index. Keep earlier payloads and retry from the same pin.
+			live := tracker.live_count
+			budget: [512]u8
+			arena := memory.arena_make(budget[:len(suffix)])
+			tracker.backing = memory.arena_allocator(&arena)
+			failure        := database.session_commit(&session, name, parent, &initial, suffix, digest, allocator)
+			tracker.backing = heap
+			if !testing.expect_value(test, failure, database.Commit_Error.Invalid) do return
+			testing.expect_value(test, tracker.live_count, live)
+			testing.expect_value(test, blake3.final(&current.stream), blake3.hash_bytes(expected))
+			testing.expect(test, bytes.equal(current.entries[1].data, entries[1].data))
+		}
+
+		if save == 3 {
+			live_before := tracker.live_count
+			wrong       := digest
+			wrong[0]    += 1
+			testing.expect_value(test, database.session_commit(&session, name, parent, &initial, suffix, wrong, allocator), database.Commit_Error.Invalid)
+			{
+				file, open_error := os.open(name, {.Read, .Write})
+				if !testing.expect_value(test, open_error, os.Error.None) do return
+				defer _ = os.close(file)
+				if !testing.expect(test, os.try_lock_exclusive(file)) do return
+				testing.expect_value(test, database.session_commit(&session, name, parent, &initial, suffix, digest, allocator), database.Commit_Error.Busy)
+			}
+
+			// A competing append and equal-length edits in two different segments must all fail.
+			if !testing.expect_value(test, os.write_entire_file(name, next), os.Error.None) do return
+			testing.expect_value(test, database.session_commit(&session, name, parent, &initial, suffix, digest, allocator), database.Commit_Error.Changed)
+
+			for position in int.[len(parent) - 1, second_start] {
+				expected[position] += 1
+				if !testing.expect_value(test, os.write_entire_file(name, expected), os.Error.None) do return
+				testing.expect_value(test, database.session_commit(&session, name, parent, &initial, suffix, digest, allocator), database.Commit_Error.Changed)
+				unchanged, read_error := os.read_entire_file(name, heap)
+				defer memory.free_slice(unchanged, heap)
+				testing.expect(test, read_error == .None && bytes.equal(unchanged, expected))
+				expected[position] -= 1
+			}
+
+			if !testing.expect_value(test, os.write_entire_file(name, expected), os.Error.None) do return
+			testing.expect_value(test, tracker.live_count, live_before)
+			testing.expect_value(test, blake3.final(&database.session_index(&session, &initial).stream), blake3.hash_bytes(expected))
+		}
+
+		if !testing.expect_value(test, database.session_commit(&session, name, parent, &initial, suffix, digest, allocator), database.Commit_Error.None) do return
+		memory.free_slice(expected, heap)
+		expected = next
+		pin      = blake3.digest_hex(digest)
+
+		// Invalidate the caller's scratch bytes before examining the installed view.
+		for index in 0..<len(suffix) do suffix[index] = 0
+
+		latest := database.session_index(&session, &initial)
+		testing.expect(test, latest != &initial)
+		testing.expect_value(test, latest.length, len(expected))
+		testing.expect_value(test, blake3.final(&latest.stream), digest)
+		testing.expect_value(test, tracker.live_count, save + 1 + 3)
+		if !testing.expect_value(test, len(latest.entries), len(entries)) do return
+
+		for entry, position in entries do testing.expect(test, bytes.equal(latest.entries[position].data, entry.data))
+
+		actual, read_error := os.read_entire_file(name, heap)
+		defer memory.free_slice(actual, heap)
+		testing.expect(test, read_error == .None && bytes.equal(actual, expected))
+	}
+
+	current := database.session_index(&session, &initial)
+	last, final_digest, ready := database.append_indexed(current, original[:], heap)
+	if !testing.expect(test, ready) do return
+	defer memory.free_slice(last, heap)
+	testing.expect_value(test, database.session_commit(&session, name, parent, &initial, last, {}, allocator, true), database.Commit_Error.Invalid)
+	testing.expect_value(test, blake3.final(&current.stream), blake3.hash_bytes(expected))
+	testing.expect_value(test, database.session_commit(&session, name, parent, &initial, last, final_digest, allocator, true), database.Commit_Error.None)
+	published, read_error := os.read_entire_file(name, heap)
+	defer memory.free_slice(published, heap)
+	testing.expect(test, read_error == .None && blake3.hash_bytes(published) == final_digest)
+	testing.expect_value(test, tracker.live_count, 0)
+	testing.expect(test, database.session_index(&session, &initial) == &initial)
+	testing.expect_value(test, blake3.final(&initial.stream), blake3.hash_bytes(parent))
+	testing.expect(test, bytes.equal(initial.entries[0].data, original[0].data))
+}
+
+@(test)
+session_opening_identity :: proc(test: ^testing.T) {
+	folder, folder_error := os.make_directory_temp("", "formula-session-opening-*")
+	if !testing.expect_value(test, folder_error, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	name    := path.join(folder, "database")
+	heap    := os.heap_allocator()
+	entries := database.Entry.[{blake3.hash_string("key"), transmute([]u8) "one"}]
+	parent, encoded := database.encode(entries[:], heap)
+	if !testing.expect(test, encoded) do return
+	defer memory.free_slice(parent, heap)
+	pin := blake3.digest_hex(blake3.hash_bytes(parent))
+	initial, opened := database.open_indexed(parent, string(pin[:]), heap)
+	if !testing.expect(test, opened) do return
+	defer database.destroy_indexed(&initial, heap)
+	reopened, valid := database.open_indexed(parent, string(pin[:]), heap)
+	if !testing.expect(test, valid) do return
+	defer database.destroy_indexed(&reopened, heap)
+
+	entries[0].data = transmute([]u8) "two"
+	other, saved   := database.encode(entries[:], heap)
+	if !testing.expect(test, saved && len(other) == len(parent)) do return
+	defer memory.free_slice(other, heap)
+	other_pin         := blake3.digest_hex(blake3.hash_bytes(other))
+	alternate, loaded := database.open_indexed(other, string(other_pin[:]), heap)
+	if !testing.expect(test, loaded) do return
+	defer database.destroy_indexed(&alternate, heap)
+	if !testing.expect_value(test, os.write_entire_file(name, parent), os.Error.None) do return
+	session: database.Append_Session
+	defer database.destroy_session(&session, heap)
+
+	// A valid digest for the other opening must never authorize a write to this parent.
+	wrong, wrong_digest, prepared := database.append_indexed(&alternate, entries[:], heap)
+	if !testing.expect(test, prepared) do return
+	defer memory.free_slice(wrong, heap)
+	testing.expect_value(test, database.session_commit(&session, name, parent, &alternate, wrong, wrong_digest, heap), database.Commit_Error.Invalid)
+	suffix, digest, ready := database.append_indexed(&initial, entries[:], heap)
+	if !testing.expect(test, ready) do return
+	defer memory.free_slice(suffix, heap)
+	{
+		file, open_error := os.open(name, {.Read, .Write})
+		if !testing.expect_value(test, open_error, os.Error.None) do return
+		defer _ = os.close(file)
+		if !testing.expect(test, os.try_lock_exclusive(file)) do return
+		disk, read := database.read_indexed(file, len(parent), string(pin[:]), nil, heap)
+		if !testing.expect(test, read) do return
+		defer database.destroy_indexed(&disk, heap)
+		testing.expect_value(test, database.session_commit(&session, name, parent, &disk, suffix, digest, heap), database.Commit_Error.Invalid)
+	}
+
+	testing.expect(test, database.session_index(&session, &initial) == &initial)
+	if !testing.expect_value(test, database.session_commit(&session, name, parent, &initial, suffix, digest, heap), database.Commit_Error.None) do return
+	current := database.session_index(&session, &initial)
+	next, next_digest, appended := database.append_indexed(current, entries[:], heap)
+	if !testing.expect(test, appended) do return
+	defer memory.free_slice(next, heap)
+	testing.expect_value(test, database.session_commit(&session, name, other, &alternate, next, next_digest, heap), database.Commit_Error.Invalid)
+	testing.expect_value(test, database.session_commit(&session, name, parent, &reopened, next, next_digest, heap), database.Commit_Error.Invalid)
+	testing.expect_value(test, database.session_commit(&session, name, other, &initial, next, next_digest, heap), database.Commit_Error.Invalid)
+	testing.expect_value(test, blake3.final(&current.stream), digest)
+	testing.expect_value(test, database.session_commit(&session, name, parent, &initial, next, next_digest, heap), database.Commit_Error.None)
+	actual, read_error := os.read_entire_file(name, heap)
+	defer memory.free_slice(actual, heap)
+	testing.expect(test, read_error == .None && blake3.hash_bytes(actual) == next_digest)
+}
+
+@(test)
+session_allocation_failure :: proc(test: ^testing.T) {
+	folder, folder_error := os.make_directory_temp("", "formula-session-allocation-*")
+	if !testing.expect_value(test, folder_error, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	name    := path.join(folder, "database")
+	heap    := os.heap_allocator()
+	entries := database.Entry.[{blake3.hash_string("key"), transmute([]u8) "first"}]
+	parent, encoded := database.encode(entries[:], heap)
+	if !testing.expect(test, encoded) do return
+	defer memory.free_slice(parent, heap)
+	pin := blake3.digest_hex(blake3.hash_bytes(parent))
+	initial, opened := database.open_indexed(parent, string(pin[:]), heap)
+	if !testing.expect(test, opened) do return
+	defer database.destroy_indexed(&initial, heap)
+	entries[0].data = transmute([]u8) "second"
+	suffix, digest, prepared := database.append_indexed(&initial, entries[:], heap)
+	if !testing.expect(test, prepared) do return
+	defer memory.free_slice(suffix, heap)
+
+	// A missing file lets preparation finish without publishing. Measure its allocation demand.
+	probe := memory.tracking_allocator_make(heap, heap)
+	defer memory.tracking_allocator_destroy(&probe)
+	session: database.Append_Session
+	if !testing.expect_value(test, database.session_commit(&session, name, parent, &initial, suffix, digest, memory.tracking_allocator(&probe)), database.Commit_Error.Open) do return
+	testing.expect_value(test, probe.live_count, 0)
+	testing.expect_value(test, probe.bad_free_count, 0)
+	if !testing.expect_value(test, os.write_entire_file(name, parent), os.Error.None) do return
+	buffer, error := memory.make_slice(u8, probe.peak_bytes, heap)
+	if !testing.expect_value(test, error, memory.Allocator_Error.None) do return
+	defer memory.free_slice(buffer, heap)
+
+	for size in int.[len(suffix) - 1, len(suffix), len(buffer) - 1] {
+		arena   := memory.arena_make(buffer[:size])
+		tracker := memory.tracking_allocator_make(memory.arena_allocator(&arena), heap)
+		defer memory.tracking_allocator_destroy(&tracker)
+		allocator := memory.tracking_allocator(&tracker)
+		testing.expect_value(test, database.session_commit(&session, name, parent, &initial, suffix, digest, allocator), database.Commit_Error.Invalid)
+		testing.expect(test, database.session_index(&session, &initial) == &initial)
+		database.destroy_session(&session, allocator)
+		testing.expect_value(test, tracker.live_count, 0)
+		testing.expect_value(test, tracker.bad_free_count, 0)
+	}
+
+	actual, read_error := os.read_entire_file(name, heap)
+	defer memory.free_slice(actual, heap)
+	testing.expect(test, read_error == .None && bytes.equal(actual, parent))
+}

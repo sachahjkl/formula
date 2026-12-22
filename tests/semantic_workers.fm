@@ -1,0 +1,282 @@
+#module semantic_workers
+
+#import "formula:checker"
+#import "formula:commands"
+#import "std:format"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:strings"
+#import "std:testing"
+
+@(test)
+replay_complete_bodies_in_parallel :: proc(test: ^testing.T) {
+	arena, reserved := os.arena_reserve(checker.WS_ARENA_SIZE)
+	if !testing.expect(test, reserved) do return
+	defer os.arena_release(arena)
+	allocator       := memory.arena_allocator(&arena)
+	folder, failure := os.make_directory_temp(".", ".formula-semantic-workers-*", allocator)
+	if !testing.expect_value(test, failure, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	source := strings.builder_make(0, allocator)
+	_, _    = strings.builder_write_string(&source, "#module app\nOFFSET :: #config(AMOUNT, 3)\n")
+
+	for index in 0..<64 {
+		_, _ = format.writeln_builder(&source, "literal_{} :: proc() -> int {{ return {} }}", index, index)
+		_, _ = format.writeln_builder(&source, "local_{} :: proc(value: int) -> int {{ copy := value; return copy }}", index)
+		_, _ = format.writeln_builder(&source, "caller_{} :: proc(value: int) -> int {{ return local_{}(value) }}", index, index)
+		_, _ = format.writeln_builder(&source, "shift_{} :: proc(value: int) -> int {{ copy := value + OFFSET; return caller_{}(copy) }}", index, index)
+	}
+
+	_, _ = strings.builder_write_string(&source, `configured :: proc() -> int { return #config(AMOUNT, 3) }
+identity :: proc(value: $T) -> T { return value }
+at_index :: proc(values: [] $T, index: $Index) -> T { return values[index] }
+located :: proc(value: $T, location := #caller_location) -> T { return value }
+exchange :: proc(items: [] $T, left: int, right: int) {
+	saved := items[left]
+	other := items[right]
+	items[left] = other
+	items[right] = saved
+}
+less_small :: proc "contextless" (left, right: i32) -> bool { return left < right }
+less_context :: proc(left, right: i32) -> bool { return left < right }
+less_wide :: proc(left, right: i64) -> bool { return left < right }
+order_pair :: proc(items: [] $T, left: int, right: int, less: $Compare) {
+	if less(items[right], items[left]) {
+		temporary := items[left]
+		items[left] = items[right]
+		items[right] = temporary
+	}
+}
+shift_range :: proc(items: [] $T, end: int, less: $Compare) {
+	start := 0
+	key := items[start]
+	position := start
+	for position + 1 < end && less(items[position + 1], key) {
+		items[position] = items[position + 1]
+		position += 1
+	}
+`)
+
+	// A worker must also accept procedures with more than 32 locals.
+	for index in 0..<40 {
+		_, _ = format.writeln_builder(&source, "snapshot_{} := key; key = snapshot_{}", index, index)
+	}
+
+	_, _ = strings.builder_write_string(&source, `	items[position] = key
+}
+copy_range :: proc(destination: [^] $Item, source: [^]Item, count: int) {
+	#if size_of(Item) > 0 {
+		if count > 0 do _ = copy(destination[:count], source[:count])
+	}
+}
+increment :: proc(value: int = 0) -> int #expand { return value + 1 }
+main :: proc() -> int {
+	_ = typeid_of(i32)
+	#if #defined(BROKEN) do return missing_value
+	#if #defined(EXTRA) {
+		values: [2]i64
+		copy_range(raw_data(values[:]), raw_data(values[:]), 2)
+		exchange(values[:], 0, 1)
+		values[0] = at_index(values[:], int(0))
+		order_pair(values[:], 1, 0, less_wide)
+		#if #defined(BAD_COMPARE) {
+			shift_range(values[:], 2, less_small)
+			order_pair(values[:], 0, 1, less_small)
+		} else {
+			order_pair(values[:], 0, 1, less_wide)
+			shift_range(values[:], 2, less_wide)
+		}
+		wide: i64 = identity(i64(4))
+		first := increment(int(wide))
+	} else {
+		values: [2]i32
+		copy_range(raw_data(values[:]), raw_data(values[:]), 2)
+		exchange(values[:], 0, 1)
+		values[0] = at_index(values[:], int(0))
+		order_pair(values[:], 0, 1, less_small)
+		order_pair(values[:], 1, 0, less_small)
+		#if #defined(USE_CONTEXT) { shift_range(values[:], 2, less_context) }
+		else { shift_range(values[:], 2, less_small) }
+		first := increment(int(identity(i32(4))))
+	}
+	item := identity(u16(5))
+	second := increment(int(located(item)))
+	#if #defined(EXTRA) do return increment(value = int(identity(u32(6)))) + increment()
+	return local_0(literal_0()) + configured() + first + second
+}
+`)
+	file     := path.join(folder, "main.fm", allocator = allocator)
+	database := path.join(folder, "app.fms", allocator = allocator)
+	if !testing.expect_value(test, os.write_entire_file(file, transmute([]u8) strings.to_string(&source)), os.Error.None) do return
+	compiler, available := os.lookup_env("FORMULA_TEST_BIN")
+	if !testing.expect(test, available) do return
+	output, error := os.process_run({
+			command = {compiler, "source", "freeze", file, "--portable", "--database", "-o", database},
+		}, allocator)
+	if !testing.expect_value(test, error, os.Error.None) || !testing.expect(test, output.exit_code == 0, string(output.stderr_bytes)) do return
+	graph, valid := commands.read_source_database(database, strings.trim_space(string(output.stdout_bytes)), &arena)
+	if !testing.expect(test, valid) do return
+	index, indexed := commands.graph_index(&graph, folder, {}, &arena)
+	if !testing.expect(test, indexed) do return
+	reference: checker.Semantic_Query_Stats
+	diagnostics: string
+	context_calls, files, symbols: u32
+
+	child         := graph
+	items, copied := checker.syntax_expressions(&graph, allocator)
+	if !testing.expect(test, copied) do return
+
+	for &item in items do if item.value == 63 do item.value = 1234
+
+	if !testing.expect(test, checker.apply_syntax_expressions(&child, items, allocator, allocator)) do return
+
+	for attempt in 0..<14 {
+		scratch, allocated := os.arena_reserve(checker.WS_ARENA_SIZE)
+		if !testing.expect(test, allocated) do return
+		defer os.arena_release(scratch)
+		program, created := checker.program_create(&scratch)
+		if !testing.expect(test, created) do return
+		defer checker.program_destroy(&program)
+		serial := attempt == 0 || attempt == 4 || attempt == 6 || attempt == 8 || attempt == 9 || attempt == 11 || attempt == 12
+		settings, configured := commands.host_settings_make(&scratch, {}, {}, {}, { threads = 1 if serial else 16 }, {})
+		if !testing.expect(test, configured) do return
+		commands.apply_cli_options(&program, &settings)
+		program.schedule_seed = u64(attempt)
+		program.demand_driven = false
+		input := &child if attempt == 6 || attempt == 7 else &graph
+		if !testing.expect(test, checker.load_frozen_syntax(&program, input)) do return
+		// The enabled branch must still produce the same diagnostic after a serial retry.
+		invalid := attempt == 4 || attempt == 5 || attempt >= 11
+		if attempt == 3 do checker.program_add_define(&program, "USE_CONTEXT", "true")
+		if attempt >= 11 do checker.program_add_define(&program, "BAD_COMPARE", "true")
+		else if invalid do checker.program_add_define(&program, "BROKEN", "true")
+		if attempt >= 8 {
+			checker.program_add_define(&program, "AMOUNT", "7")
+			checker.program_add_define(&program, "EXTRA", "true")
+		}
+		fresh := serial && attempt != 9 && attempt != 12
+		stats: checker.Semantic_Query_Stats
+		checked := checker.check_frozen(&program, input, nil if fresh else &index, &scratch, &stats)
+		text    := checker.program_error_text(&program, false)
+		expected_error := "i64" if attempt >= 11 else "missing_value"
+		if !testing.expectf(test, checked != invalid && (!invalid || strings.contains(text, expected_error)), "attempt {}, checked={}: {}", attempt, checked, text) do return
+		if !invalid {
+			exchanges, loops := 0, 0
+
+			// Worker ranges can leave gaps between procedures.
+			for instance in program.poly_instances[:program.poly_instance_count] {
+				if !instance.is_proc do continue
+				name      := program.symbols[instance.template_sym].name
+				symbol    := &program.symbols[instance.result_id]
+				procedure := &symbol.kind_data.procedure
+				base      := procedure.first_local
+				if name == "exchange" {
+					exchanges += 1
+					if !testing.expect_value(test, procedure.local_count, u32(5)) do return
+					testing.expect_value(test, program.locals[base + 3].name, "saved")
+					testing.expect_value(test, program.locals[base + 3].type_id, checker.TYPE_I64 if attempt >= 8 else checker.TYPE_I32)
+					testing.expect_value(test, program.locals[base + 4].name, "other")
+					testing.expect_value(test, program.locals[base + 4].type_id, program.locals[base + 3].type_id)
+					continue
+				}
+				if name != "shift_range" do continue
+				loops += 1
+				file  := program.files[symbol.file_index]
+				testing.expect_value(test, symbol.calls_indirect_ctx, attempt == 3 || attempt >= 8)
+				if !testing.expect_value(test, procedure.local_count, u32(46)) do return
+				testing.expect_value(test, program.locals[base + 4].type_id, checker.TYPE_I64 if attempt >= 8 else checker.TYPE_I32)
+				testing.expect_value(test, program.locals[base + 5].type_id, checker.TYPE_INT)
+				references := 0
+
+				for expression, node in file.ast.nodes[:file.ast.node_count] {
+					if expression.kind != .Expr_Ident || file.node_symbols[node] < checker.LOCAL_SYMBOL_BASE do continue
+					local := file.node_symbols[node] - checker.LOCAL_SYMBOL_BASE
+					if !testing.expect(test, local >= base && local < base + procedure.local_count) do return
+					testing.expect_value(test, program.locals[local].name, checker.node_tok_text(&program, symbol.file_index, expression.token))
+					testing.expect_value(test, file.node_types[node], program.locals[local].type_id)
+					references += 1
+				}
+
+				testing.expect(test, references >= 14)
+			}
+
+			testing.expect_value(test, loops, 1)
+			testing.expect_value(test, exchanges, 1)
+			indirect      := false
+			reads, slices := 0, 0
+
+			for symbol in program.symbols[:program.symbol_count] {
+				if symbol.kind == .Proc && strings.contains(symbol.name, "order_pair") && symbol.calls_indirect_ctx do indirect = true
+				if symbol.kind != .Proc || symbol.is_polymorphic || !strings.contains(symbol.name, "copy_range") do continue
+				file := program.files[symbol.file_index]
+				base := symbol.kind_data.procedure.first_local
+
+				for expression, node in file.ast.nodes[:file.ast.node_count] {
+					if expression.kind == .Expr_Slice {
+						slice := file.node_types[node]
+						if !testing.expect(test, u32(slice) < program.type_count) do return
+						testing.expect_value(test, program.types[slice].element_type, checker.TYPE_I64 if attempt >= 8 else checker.TYPE_I32)
+						slices += 1
+					}
+					if expression.kind != .Expr_Ident || file.node_symbols[node] < checker.LOCAL_SYMBOL_BASE do continue
+					local := file.node_symbols[node] - checker.LOCAL_SYMBOL_BASE
+					if !testing.expect(test, local >= base && local < base + 3) do return
+					testing.expect_value(test, program.locals[local].name, checker.node_tok_text(&program, symbol.file_index, expression.token))
+					testing.expect_value(test, file.node_types[node], program.locals[local].type_id)
+					reads += 1
+				}
+			}
+
+			testing.expect_value(test, reads, 5)
+			testing.expect_value(test, slices, 2)
+			testing.expect_value(test, indirect, attempt >= 8)
+		}
+		// A changed source file skips preparation. Extra calls use ordinary cloning.
+		if !invalid do testing.expect_value(test, stats.prepared_templates, 0 if serial || attempt == 7 else 10)
+		if fresh {
+			diagnostics, _ = memory.arena_clone_string(&arena, text)
+			context_calls  = program.context_call_count
+			files   = program.file_count
+			symbols = program.symbol_count
+			continue
+		}
+		testing.expect_value(test, text, diagnostics)
+		if invalid do continue
+		testing.expect_value(test, stats.repeated_calls, 1)
+		testing.expect_value(test, stats.inference_plans, 0 if attempt == 7 else (4 if attempt >= 8 else 3))
+		testing.expect_value(test, stats.expansion_signatures, 2)
+		testing.expect(test, context_calls >= 128)
+		testing.expect_value(test, program.context_call_count, context_calls)
+		testing.expect_value(test, program.file_count, files)
+		testing.expect_value(test, program.symbol_count, symbols)
+		// The transfer takes its new element type. Only the u16 identity still matches.
+		testing.expect_value(test, stats.specialization_signatures, 0 if attempt == 7 else 8)
+		testing.expect_value(test, stats.specialization_bodies, 0 if attempt == 7 else (4 if attempt >= 8 else 5))
+		testing.expect_value(test, stats.parallel_transfers, 0 if serial || attempt == 7 else 2)
+		testing.expect_value(test, stats.parallel_copy_bodies, 0 if serial || attempt >= 7 else 1)
+		if attempt >= 8 {
+			// EXTRA changes two directives. Only the serial checker also observes AMOUNT in configured.
+			testing.expect_value(test, stats.invalidated, 67 if serial else 66)
+			testing.expect_value(test, stats.bodies, 195)
+			testing.expect_value(test, stats.calls, 64)
+			testing.expect_value(test, stats.constants, 0)
+			testing.expect_value(test, stats.locals, 67)
+			continue
+		}
+		testing.expect_value(test, stats.calls, 128)
+		testing.expect_value(test, stats.constants, 64)
+		testing.expect_value(test, stats.locals, 128 if attempt == 7 else 131)
+		if attempt == 7 {
+			testing.expect_value(test, stats.invalidated_by_token, 1)
+			testing.expect_value(test, stats.bodies, 258)
+			testing.expect_value(test, stats.returns, 63)
+			continue
+		}
+		testing.expect_value(test, stats.bodies, 259)
+		testing.expect_value(test, stats.returns, 64)
+		if attempt == 3 do continue
+		if attempt == 1 do reference = stats
+		testing.expect(test, stats == reference, "Worker order preserves all counters")
+	}
+}

@@ -1,0 +1,390 @@
+#module commands
+
+source_edit :: #import "std:lang/source/edit"
+#import "std:command_line"
+#import "std:encoding/json"
+#import "std:hash/blake3"
+#import "std:memory"
+#import "std:storage/database"
+#import "std:storage/objects"
+#import "std:strings"
+#import "std:text/strconv"
+#import "../checker"
+#import "std:lang/source/workspace"
+#import "../structured"
+
+Source_Options :: struct {
+	@(command_line.Argument {value_name = "action", help = "import, export, show, callers, dependencies, trace, edit, open, discard-draft, branch, branch-rename, branch-delete, switch, merge, freeze, inspect, history, compact, previous, recover or verify"})
+	action: string,
+	@(command_line.Argument {value_name = "input", help = "A .fms snapshot, a .fm file for import, or a tree for conversion"})
+	input: string,
+	@(command_line.Argument {value_name = "name", help = "OLD NEW for branch-rename or NAME for branch-delete"})
+	branch_names: []string,
+	@(command_line.Flag {short = 'o', value_name = "path", help = "Conversion target or new .fms snapshot"})
+	out: string,
+	@(command_line.Flag {help = "Check a conversion target without writing files"})
+	check: bool,
+	@(command_line.Flag {help = "Convert main.fm and its sibling modules as one snapshot"})
+	project: bool,
+	@(command_line.Flag {help = "Preserve the files, comments and private scopes of one module"})
+	module: bool,
+	@(command_line.Flag {value_name = "digest", help = "Trusted digest of the input graph or database"})
+	syntax_digest: string,
+	@(command_line.Flag {value_name = "digest", help = "Update an existing export from this generation of the same database"})
+	update_from: []string,
+	@(command_line.Flag {value_name = "digest", help = "Trusted database index digest for inspecting one file"})
+	index_digest: string,
+	@(command_line.Flag {value_name = "number", help = "One-based file number for selective inspection"})
+	file_number: string,
+	@(command_line.Flag {help = "Freeze a self-contained tree without the build directory in loader paths"})
+	portable: bool,
+	@(command_line.Flag {help = "Store a portable project and its edit history in one .fms file"})
+	database: bool,
+	@(command_line.Flag {help = "Update the input database with edit, open, discard-draft or a branch operation"})
+	in_place: bool,
+	@(command_line.Flag {value_name = "name", help = "Create, switch to or merge this database branch"})
+	branch: string,
+	@(command_line.Flag {help = "Resume the saved draft with open --in-place"})
+	resume_draft: bool,
+	@(command_line.Flag {value_name = "text", help = "Record a named change in the database, or update its description with --amend"})
+	description: []string,
+	@(command_line.Flag {help = "Replace the named head while preserving its change ID and parent"})
+	amend: bool,
+	@(command_line.Flag {short = 'D', value_name = "NAME=value", help = "Capture a #config value with freeze or verify"})
+	define: []command_line.Pair,
+	@(command_line.Flag {help = "Use an optimized configuration with freeze or verify"})
+	release: bool,
+	@(command_line.Flag {help = "Follow incoming references to their owners"})
+	reverse: bool,
+	@(command_line.Flag {value_name = "count", help = "Trace up to this many edges (default 8)"})
+	depth: string,
+	@(command_line.Flag {value_name = "id", help = "Declaration or occurrence ID from show"})
+	id: string,
+	@(command_line.Flag {value_name = "value", help = "New name, decimal integer or operator (+, - or *)"})
+	set: string,
+	@(command_line.Flag {value_name = "id=value", help = "Edit one ID; repeat for a simultaneous change set"})
+	change: []string,
+	@(command_line.Flag {value_name = "id=value", help = "Check and stage one generation; repeat in order with --in-place"})
+	step: []string,
+	@(command_line.Flag {value_name = "id=operation", help = "Edit a subtree: after:ID, replace:ID, move:ID, expression:ID or delete"})
+	splice: []string,
+	@(command_line.Flag {value_name = "snapshot", help = "Expected snapshot digest from show, required for edit"})
+	base: string,
+	@(command_line.Flag {value_name = "address", help = "Starting revision for branch"})
+	revision: string,
+}
+
+Source_Result :: struct {
+	exit_code: int,
+}
+
+@(private)
+source_failure :: proc(streams: Streams, subject, detail: string, code := 1) -> Source_Result {
+	command_error(streams, {problem = .Operation, .detail, .subject})
+	return {exit_code = code}
+}
+
+@(private)
+source_changes :: proc(options: Source_Options, id: u64, arena: ^memory.Arena) -> (changes: []source_edit.Change, ok: bool) {
+	changes = memory.arena_allocate_slice(arena, source_edit.Change, max(1, len(options.change))) or_return
+	if len(options.change) == 0 do changes[0] = source_edit.replacement(id, options.set)
+
+	for item, index in options.change {
+		key, value, found := strings.cut_byte(item, '=')
+		identity, valid   := strconv.parse_u64(key, 10)
+		if !found || !valid || identity == 0 || value == "" do return nil, false
+		changes[index] = source_edit.replacement(identity, value)
+	}
+
+	return changes, true
+}
+
+source_command :: proc(options: Source_Options, streams: Streams, args: []string = nil, open_view: Graphical_View = nil) -> Source_Result {
+	arena, reserved := command_arena_reserve()
+	if !reserved do return { exit_code = arena_failed(streams) }
+	defer command_arena_release(&arena)
+	allocator := memory.arena_allocator(&arena)
+	action    := options.action
+	if len(options.update_from) != 0 && (len(options.update_from) != 1 || options.update_from[0] == "" ||
+		action != "export" || options.syntax_digest == "" || options.check) {
+		return source_failure(streams, action, "--update-from requires one database generation and export --syntax-digest without --check: ", 2)
+	}
+	if len(options.description) > 1 || (len(options.description) == 1 && options.description[0] == "") {
+		return source_failure(streams, action, "expected one nonempty --description for ", 2)
+	}
+	named := action == "branch-rename" || action == "branch-delete"
+	if !named && len(options.branch_names) != 0 do return source_failure(streams, action, "unexpected branch names for ", 2)
+	branch_action := named || action == "branch" || action == "switch" || action == "merge"
+	if options.revision != "" && action != "branch" do return source_failure(streams, action, "--revision requires branch: ", 2)
+	if options.branch != "" && !branch_action do return source_failure(streams, action, "--branch requires branch, switch or merge with --in-place: ", 2)
+	if !branch_action && (len(options.description) != 0 || options.amend) && (action != "edit" || !options.in_place || len(options.step) != 0) {
+		return source_failure(streams, action, "named changes require --in-place without --step: ", 2)
+	}
+	selective := options.index_digest != "" || options.file_number != ""
+	if selective && (action != "inspect" || options.syntax_digest != "" || options.index_digest == "" || options.file_number == "") {
+		return source_failure(streams, action, "use --index-digest and --file-number together for inspect without --syntax-digest: ", 2)
+	}
+	discarding := action == "discard-draft"
+	if options.resume_draft && (action != "open" || !options.in_place) do return source_failure(streams, action, "--resume-draft requires open --in-place: ", 2)
+	if discarding && !options.in_place do return source_failure(streams, action, "use --in-place with ", 2)
+	if options.in_place && ((action != "edit" && action != "open" && !discarding && !branch_action) || options.out != "" || options.syntax_digest == "") {
+		return source_failure(streams, action, "invalid --in-place action or options; supply --syntax-digest without -o: ", 2)
+	}
+	if options.database && (action != "freeze" || !options.portable) do return source_failure(streams, action, "--database requires freeze --portable: ", 2)
+	if options.portable && action != "freeze" do return source_failure(streams, action, "--portable requires freeze: ", 2)
+	if len(options.define) != 0 && action != "freeze" && action != "verify" do return source_failure(streams, action, "--define requires freeze or verify: ", 2)
+	tracing    := action == "trace"
+	converting := action == "import" || action == "export"
+	opening    := action == "open"
+	if len(options.splice) != 0 && (action != "edit" || options.syntax_digest == "") do return source_failure(streams, action, "--splice requires a graph edit: ", 2)
+	if len(options.step) != 0 && (!options.in_place || len(options.change) != 0 || len(options.splice) != 0) {
+		return source_failure(streams, action, "--step requires --in-place without --change or --splice: ", 2)
+	}
+	batch := len(options.change) != 0 || len(options.splice) != 0 || len(options.step) != 0 ||
+	(options.amend && len(options.description) != 0 && options.id == "" && options.set == "")
+	if batch && action != "edit" do return source_failure(streams, action, "--change requires edit: ", 2)
+	if (!tracing && (options.reverse || options.depth != "")) ||
+	(!converting && (options.project || options.module)) || (options.project && options.module) {
+		return source_failure(streams, action, "invalid options; see formula source --help for ", 2)
+	}
+	if options.release && action != "verify" && action != "freeze" do return source_failure(streams, action, "--release requires verify or freeze: ", 2)
+	if branch_action do return source_branch(options, streams, &arena)
+	if options.syntax_digest != "" && action == "export" do return export_frozen(options, streams, &arena)
+	if action == "inspect" || action == "history" || action == "compact" || action == "previous" || action == "recover" {
+		read_only := action == "inspect" || action == "history"
+		if !strings.has_suffix(options.input, ".fms") || (!selective && options.syntax_digest == "") || options.check ||
+		options.id != "" || options.set != "" || options.base != "" ||
+		(read_only && options.out != "") ||
+		(!read_only && (options.out == options.input || !strings.has_suffix(options.out, ".fms"))) {
+			return source_failure(streams, action, "invalid database arguments; see formula source --help for ", 2)
+		}
+		if selective do return inspect_selected_file(options, streams, &arena)
+		if action == "inspect" do return inspect_database(options, streams, &arena)
+		data := objects.read_bounded(options.input, database.MAXIMUM_SIZE, allocator)
+		if action == "history" do return source_history(data, options, streams, allocator)
+		if action == "compact" {
+			output, view, rewritten := workspace.compact(data, options.syntax_digest, memory.arena_allocator(&arena))
+			if !rewritten do return source_failure(streams, options.input, "cannot compact database history with the supplied digest: ")
+			if _, valid := checker.read_indexed_syntax(&view, allocator); !valid do return source_failure(streams, options.input, "invalid compacted syntax for ")
+			return publish_graph(options.out, output, streams, allocator, &view.stream)
+		}
+		if action == "recover" {
+			prefix, recovered := database.recover(data, options.syntax_digest)
+			if !recovered do return source_failure(streams, options.input, "cannot recover the requested generation from ")
+			return publish_graph(options.out, prefix, streams, allocator)
+		}
+		parent, found := database.previous(data, options.syntax_digest)
+		if !found || len(parent) == 0 do return source_failure(streams, options.input, "cannot verify a previous generation in ")
+		return publish_graph(options.out, parent, streams, allocator)
+	}
+	if options.syntax_digest != "" && action != "show" && action != "edit" &&
+	action != "callers" && action != "dependencies" && !opening && !tracing && !discarding {
+		return source_failure(streams, action, "unsupported graph action: ", 2)
+	}
+	if action == "verify" || action == "freeze" do return source_capture(options, streams, &arena)
+	editing := action == "edit"
+	related := action == "callers" || action == "dependencies"
+	if !converting && !editing && !related && !opening && !tracing && !discarding && action != "show" {
+		return source_failure(streams, action, "unknown source action: ", 2)
+	}
+	if options.input == "" || (options.check && !converting) ||
+	(options.out != "") != (converting || ((editing || opening) && !options.in_place)) ||
+	(options.set != "") != (editing && !batch) || (options.base != "") != editing ||
+	(options.id != "") != ((editing && !batch) || related || tracing) {
+		return source_failure(streams, action, "invalid options; see formula source --help for ", 2)
+	}
+	if converting {
+		if !source_tree(options, streams, allocator) do return { exit_code = 1 }
+		return {}
+	}
+	if !strings.has_suffix(options.input, ".fms") do return source_failure(streams, options.input, "expected a .fms snapshot: ", 2)
+	if (editing || opening) && !options.in_place {
+		if options.input == options.out || !strings.has_suffix(options.out, ".fms") {
+			return source_failure(streams, options.out, "expected a new .fms path: ", 2)
+		}
+	}
+	if opening {
+		// The compiler checks the pin before launch. The worker checks it when it reads the file again.
+		if open_view != nil do return { exit_code = open_view(Graphical_Options(options), streams) }
+		if options.syntax_digest != "" {
+			memory.arena_scope(&arena)
+			subject := options.input
+			data    := objects.read_bounded(subject, database.MAXIMUM_SIZE, allocator)
+			if options.in_place && !database.is_database(data) do return source_failure(streams, subject, "expected a source database for --in-place: ", 2)
+			graph, trusted := checker.read_frozen_syntax(data, options.syntax_digest, allocator)
+			if !trusted do return source_failure(streams, subject, "invalid syntax graph or incorrect trusted digest: ")
+			if options.resume_draft && graph.head.draft.sequence == 0 do return source_failure(streams, subject, "no saved draft to resume in ")
+			if !options.resume_draft && graph.head.draft.sequence != 0 do return source_failure(streams, subject, "use open --in-place --resume-draft or discard-draft for ", 2)
+			if !options.in_place && graph.head.operation != (blake3.Digest {}) do return source_failure(streams, subject, "use open --in-place for workspace history in ", 2)
+		}
+		if len(args) == 0 || analyzer_run(&arena, args, nil, streams, gui = true) != 0 {
+			return source_failure(streams, options.input, "cannot complete the editor session for ")
+		}
+		return {}
+	}
+	id, parsed := strconv.parse_u64(options.id, 10)
+	if options.id != "" && (!parsed || id == 0) do return source_failure(streams, options.id, "invalid source ID: ", 2)
+	depth := 8
+	if tracing && options.depth != "" {
+		depth, parsed = strconv.parse_int(options.depth, 10)
+		if !parsed || depth < 0 do return source_failure(streams, options.depth, "expected a non-negative trace depth: ", 2)
+	}
+	if options.syntax_digest != "" do return source_graph(options, id, depth, streams, &arena)
+	data := objects.read_bounded(options.input, structured.MAX_SNAPSHOT_BYTES, allocator)
+	if data == nil do return source_failure(streams, options.input, "cannot read snapshot: ")
+	document, decoded := structured.decode(data, allocator)
+	if !decoded do return source_failure(streams, options.input, "invalid structured source: ")
+	snapshot := blake3.digest_hex(structured.snapshot_digest(data))
+	if tracing {
+		return source_reach({.document}, string(snapshot[:]), id, options.reverse, depth, streams, allocator)
+	}
+	if editing {
+		if options.base != string(snapshot[:]) do return source_failure(streams, options.input, "snapshot changed; run formula source show again: ")
+		changes, valid := source_changes(options, id, &arena)
+		if !valid do return source_failure(streams, options.input, "expected ID=value for ", 2)
+
+		candidate, edited := structured.edit_many(document, changes, allocator)
+		if !edited do return source_failure(streams, options.input, "invalid or conflicting changes for ")
+		return source_checked_output(candidate, options.out, streams, &arena)
+	}
+	selection: []u64
+	if related {
+		ids, found := structured.related(document, id, .Callers if action == "callers" else .Dependencies, allocator)
+		if !found do return source_failure(streams, options.id, "unknown declaration ID: ")
+		selection = ids
+	}
+	content, hashed := structured.content_digest(document, allocator)
+	if !hashed do return { exit_code = arena_failed(streams) }
+	digests, resolved := structured.resolved_digests(document, allocator)
+	if !resolved do return { exit_code = arena_failed(streams) }
+	content_hex := blake3.digest_hex(content)
+	if !source_report(streams, document, string(snapshot[:]), string(content_hex[:]), digests, related, selection, allocator) {
+		return {exit_code = arena_failed(streams)}
+	}
+	return {}
+}
+
+source_checked_output :: proc(document: structured.Document, destination: string, streams: Streams, arena: ^memory.Arena) -> Source_Result {
+	program, created := checker.program_create(arena)
+	if !created do return { exit_code = arena_failed(streams) }
+	defer checker.program_destroy(&program)
+	program.thread_count = 1
+	if !checker.load_document(&program, destination, document) || !checker.check_program(&program) {
+		return source_failure(streams, checker.program_error_text(&program, false), "candidate program failed verification: ")
+	}
+	allocator       := memory.arena_allocator(arena)
+	output, encoded := structured.encode(document, allocator)
+	if !encoded do return source_failure(streams, destination, "cannot encode snapshot: ")
+	if !objects.write_new(destination, output, allocator) do return source_failure(streams, destination, "cannot create new snapshot: ")
+	return {}
+}
+
+@(private)
+source_kind :: proc(kind: structured.Kind) -> string {
+	switch kind {
+	case .Integer: return "integer"
+	case .Parameter: return "parameter"
+	case .Add: return "+"
+	case .Subtract: return "-"
+	case .Multiply: return "*"
+	case .Call: return "call"
+	case .Constant: return "constant"
+	case .Field: return "field"
+	case .Record: return "record"
+	case .Argument: return "argument"
+	case .Pointer_Argument: return "pointer_argument"
+	case .Result: return "result"
+	case .Local: return "local"
+	case .Guard: return "guard"
+	case .Return: return "return"
+	case .Procedure: return "procedure"
+	case .Variable: return "variable"
+	case .Not_Equal: return "!="
+	case .Address: return "&"
+	case .Select: return "select"
+	case .Construct: return "construct"
+	}
+}
+
+@(private = "file")
+source_report :: proc(streams: Streams, document: structured.Document, snapshot, content: string, digests: []blake3.Digest, filtered: bool, selection: []u64, allocator: Allocator) -> bool {
+	builder := strings.builder_make(0, allocator)
+	writer  := json.writer_make_builder(&builder)
+	machine := streams.format == .Json
+	if machine {
+		_ = json.write_object_begin(&writer)
+		inspection_json_text(&writer, "module", document.module_name)
+		inspection_json_text(&writer, "snapshot", snapshot)
+		inspection_json_text(&writer, "content", content)
+		_ = json.write_key(&writer, "declarations")
+		_ = json.write_array_begin(&writer)
+	} else {
+		for part in ([7]string { "Module ", document.module_name, "\nSnapshot ", snapshot, "\nContent  ", content, "\n" }) {
+			if _, err := strings.builder_write_string(&builder, part); err != .None do return false
+		}
+	}
+	next := 0
+
+	for declaration, index in document.declarations {
+		if filtered {
+			if next >= len(selection) do break
+			if declaration.id != selection[next] do continue
+			next += 1
+		}
+		digest := blake3.digest_hex(digests[index])
+		buffer: [32]u8
+		if machine {
+			_ = json.write_object_begin(&writer)
+			source_json_declaration(&writer, {.document}, index)
+			if document.mode != .Project do inspection_json_text(&writer, "parameter", declaration.parameter)
+			inspection_json_text(&writer, "resolved", string(digest[:]))
+			_ = json.write_key(&writer, "body")
+			_ = json.write_array_begin(&writer)
+		} else {
+			identifier, _        := strconv.format_u64(buffer, declaration.id)
+			qualifier, separator := source_qualifier({.document}, index)
+			shorthand  := document.mode != .Project && !declaration.constant
+			open       := "(" if shorthand else ""
+			close      := ")  " if shorthand else "  "
+			visibility := "private " if declaration.file_private else ""
+
+			for part in ([12]string { "\n", identifier, "  ", visibility, qualifier, separator, declaration.name, open, declaration.parameter, close, string(digest[:]), "\n" }) {
+				if _, err := strings.builder_write_string(&builder, part); err != .None do return false
+			}
+		}
+
+		for expression in declaration.body {
+			occurrence, _ := strconv.format_u64(buffer, expression.id)
+			kind := source_kind(expression.kind)
+			value_buffer: [32]u8
+			value := ""
+			if structured.references_declaration(expression) || expression.kind == .Integer {
+				value, _ = strconv.format_u64(value_buffer, expression.value)
+			}
+			if machine {
+				_ = json.write_object_begin(&writer)
+				inspection_json_text(&writer, "id", occurrence)
+				inspection_json_text(&writer, "kind", kind)
+				if expression.name != "" do inspection_json_text(&writer, "name", expression.name)
+				if value != "" do inspection_json_text(&writer, "target" if structured.references_declaration(expression) else "value", value)
+				_ = json.write_object_end(&writer)
+			} else {
+				for part in ([9]string { "    ", occurrence, "  ", kind, " " if expression.name != "" else "", expression.name, " " if value != "" else "", value, "\n" }) {
+					if _, err := strings.builder_write_string(&builder, part); err != .None do return false
+				}
+			}
+		}
+
+		if machine {
+			_ = json.write_array_end(&writer)
+			_ = json.write_object_end(&writer)
+		}
+	}
+
+	if machine {
+		_ = json.write_array_end(&writer)
+		if json.write_object_end(&writer) != .None || strings.builder_write_byte(&builder, '\n') != .None do return false
+	}
+	artifact(streams, strings.to_string(&builder))
+	return true
+}

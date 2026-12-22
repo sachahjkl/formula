@@ -1,0 +1,271 @@
+#module workspace
+
+#import "std:collections"
+ancestry :: #import "std:devenv/history"
+#import "std:hash/blake3"
+#import "std:memory"
+#import "std:os"
+#import "std:storage/database"
+
+// The longest tail holds the program, change, revision, draft and workspace.
+TAIL_WIDTH :: 5
+
+// Records the active branch and head at a generation boundary. The digest covers the database prefix ending at that byte offset.
+// The row omits pending draft input.
+History_Row :: struct {
+	end:    int,
+	kind:   string,
+	branch: string,
+	digest: blake3.Digest,
+	head:   Head,
+}
+
+// Free the row table with memory.free_slice. Keep data immutable while reading descriptions.
+history :: proc(data: []u8, pin: string, allocator: Allocator) -> (rows: []History_Row, ok: bool) {
+	if allocator.procedure == nil || len(pin) != 2 * blake3.DIGEST_SIZE do return
+	tails := database.catalog_tails(data, TAIL_WIDTH, allocator) or_return
+	defer database.destroy_catalog_tails(tails, allocator)
+	if len(tails) == 0 || tails[len(tails) - 1].end != len(data) do return
+	result, error := memory.make_slice_non_zeroed(History_Row, len(tails), allocator)
+	if error != .None do return
+	defer if !ok do memory.free_slice(result, allocator)
+	stream := blake3.init()
+	start  := 0
+
+	for tail, position in tails {
+		if tail.end <= start || tail.end > len(data) do return
+		blake3.update(&stream, data[start:tail.end])
+		result[position].digest = blake3.final(&stream)
+		start = tail.end
+	}
+
+	actual := blake3.digest_hex(result[len(result) - 1].digest)
+	if string(actual[:]) != pin do return
+	_, valid := verify_generations(tails, nil, result, allocator)
+	if !valid do return
+	return result, true
+}
+
+// Authenticate once for branch publication. Rows omit recovery digests and borrow the immutable input.
+// Release the rows with memory.free_slice and the view with database.destroy_indexed.
+open_branches :: proc(data: []u8, pin: string, allocator: Allocator) -> (rows: []History_Row, view: database.Indexed, ok: bool) {
+	index := database.open_indexed(data, pin, allocator) or_return
+	defer if !ok do database.destroy_indexed(&index, allocator)
+	rows = branch_rows(data, allocator) or_return
+	return rows, index, true
+}
+
+// The caller has already indexed the same immutable bytes.
+@(private)
+branch_rows :: proc(data: []u8, allocator: Allocator) -> (rows: []History_Row, ok: bool) {
+	tails := database.catalog_tails(data, TAIL_WIDTH, allocator) or_return
+	defer database.destroy_catalog_tails(tails, allocator)
+	result, error := memory.make_slice(History_Row, len(tails), allocator)
+	if error != .None do return
+	defer if !ok do memory.free_slice(result, allocator)
+	_, valid := verify_generations(tails, nil, result, allocator)
+	if !valid do return
+	return result, true
+}
+
+// The physical predecessor of an amendment differs from its logical parent.
+// The caller authenticates the complete file before following these offsets.
+verify_history :: proc(tails: []database.Catalog_Tail, expected: blake3.Digest, allocator: Allocator) -> (parent_end: int, ok: bool) {
+	return verify_generations(tails, &expected, nil, allocator)
+}
+
+@(private)
+Verified_Revision :: struct {
+	end, parent_end: int,
+	tips: int,
+}
+
+@(private)
+Branch_Tip :: struct {
+	node, end, parent_end: int,
+}
+
+@(private)
+valid_relation :: proc(nodes: []Verified_Revision, parents: [][2]int, work: []ancestry.Ancestor_Work, first, second: int, descendant := false) -> bool {
+	if second == 0 || nodes[second].tips == 0 do return false
+	base, failure := ancestry.common_ancestor_indexed(parents, first, second, work)
+	if descendant do return failure == .None && base == first
+	return failure == .None && base != first && base != second
+}
+
+@(private)
+verify_generations :: proc(tails: []database.Catalog_Tail, expected: ^blake3.Digest, rows: []History_Row, allocator: Allocator, active_branch: ^string = nil) -> (parent_end: int, ok: bool) {
+	if len(tails) == 0 || rows != nil && len(rows) != len(tails) do return
+	zero: blake3.Digest
+	previous: Head
+	previous_end := 0
+	active       := "main"
+	selected: Branch_Tip
+	nodes, error := memory.make_slice(Verified_Revision, len(tails) + 1, allocator)
+	if error != .None do return
+	defer memory.free_slice(nodes, allocator)
+	parents, parent_error := memory.make_slice([2]int, len(nodes), allocator)
+	if parent_error != .None do return
+	defer memory.free_slice(parents, allocator)
+	work, work_error := memory.make_slice(ancestry.Ancestor_Work, len(nodes), allocator)
+	if work_error != .None do return
+	defer memory.free_slice(work, allocator)
+	count     := 0
+	revisions := collections.Map(blake3.Digest, int) {.allocator}
+	branches  := collections.Map(string, Branch_Tip) {.allocator}
+	defer collections.map_destroy(&revisions)
+	defer collections.map_destroy(&branches)
+	changes := collections.Map(blake3.Digest, bool) {.allocator}
+	drafts  := collections.Map(blake3.Digest, bool) {.allocator}
+	defer collections.map_destroy(&changes)
+	defer collections.map_destroy(&drafts)
+
+	verified: Verified_Records
+
+	for tail, position in tails {
+		_, head := open_verified_catalog(tail.entries, &verified) or_return
+		if tail.end <= previous_end || head.previous != previous.operation do return
+		kind: string
+		advance := false
+		parent_indices: [2]int
+		if head.operation == zero {
+			kind = "edit"
+			if previous_end == 0 do kind = "initial"
+			advance = true
+		} else if previous_end == 0 {
+			return
+		} else if head.branch != "" {
+			if previous.draft_record.key != zero || head.draft_record.key != zero do return
+			target, known := collections.map_get(&revisions, head.address)
+			if !known do return
+			tip, exists := collections.map_get(&branches, head.branch)
+			switch head.branch_event {
+			case .Rename:
+				if !exists || target != selected.node do return
+				if _, taken := collections.map_get(&branches, head.new_branch); taken do return
+				if !collections.map_remove(&branches, head.branch) || collections.map_set(&branches, head.new_branch, tip) != .None do return
+				if active == head.branch do active = head.new_branch
+				kind = "branch-rename"
+			case .Delete:
+				if !exists || active == head.branch || target != selected.node do return
+				if tip.node != target && !valid_relation(nodes, parents, work, tip.node, target, true) do return
+				if !collections.map_remove(&branches, head.branch) do return
+				nodes[tip.node].tips -= 1
+				kind = "branch-delete"
+			case .Fast_Forward:
+				if !exists || tip.node != target || target == selected.node do return
+				if !valid_relation(nodes, parents, work, selected.node, target, true) do return
+				nodes[selected.node].tips -= 1
+				nodes[target].tips        += 1
+				selected = tip
+				if collections.map_set(&branches, active, selected) != .None do return
+				kind = "fast-forward"
+			case .Create:
+				if exists do return
+				kind = "branch"
+				tip  = {target, nodes[target].end, nodes[target].parent_end}
+				if target == selected.node do tip = selected
+				if collections.map_set(&branches, head.branch, tip) != .None do return
+				nodes[target].tips += 1
+				active   = head.branch
+				selected = tip
+			case .Switch:
+				if !exists || head.branch == active || tip.node != target do return
+				kind     = "switch"
+				active   = head.branch
+				selected = tip
+			case .None: return
+			}
+		} else if head.draft_record.key != zero {
+			kind = "save-draft"
+			if head.address != previous.address do return
+			if previous.draft_record.key == zero {
+				if head.draft.sequence != 1 || head.draft.previous != zero do return
+				_, duplicate := collections.map_get(&drafts, head.draft.id)
+				if duplicate || collections.map_set(&drafts, head.draft.id, true) != .None do return
+			} else {
+				if head.draft.id != previous.draft.id || head.draft.previous != previous.draft_record.key ||
+				previous.draft.sequence == ~u64(0) || head.draft.sequence != previous.draft.sequence + 1 do return
+			}
+		} else if previous.operation == zero && head.address == previous.address && head.change.id == zero {
+			// The first workspace can materialize the implicit revision after removing a discarded draft.
+			kind = "compact"
+		} else if previous.draft_record.key == zero || head.address != previous.address {
+			if head.change.id == zero do return
+			if head.change.id == previous.change.id {
+				kind = "amend"
+				if head.revision.parent != previous.revision.parent || previous.revision.second_parent != zero || head.revision.second_parent != zero do return
+				parent_indices[0] = parents[selected.node][0]
+			} else {
+				kind = "commit"
+				if head.revision.parent != previous.address do return
+				parent_indices[0] = selected.node
+				if head.revision.second_parent != zero {
+					if previous.draft_record.key != zero do return
+					second, known := collections.map_get(&revisions, head.revision.second_parent)
+					if !known || !valid_relation(nodes, parents, work, selected.node, second) do return
+					parent_indices[1] = second
+					kind = "merge"
+				}
+				_, duplicate := collections.map_get(&changes, head.change.id)
+				if duplicate || collections.map_set(&changes, head.change.id, true) != .None do return
+				parent_end = selected.end
+			}
+			advance = true
+		} else {
+			kind = "discard-draft"
+		}
+		if advance {
+			node, known := collections.map_get(&revisions, head.address)
+			if !known {
+				count      += 1
+				node        = count
+				nodes[node] = {end = tail.end, .parent_end}
+				parents[node] = parent_indices
+				if collections.map_set(&revisions, head.address, node) != .None do return
+			}
+			if selected.node != 0 do nodes[selected.node].tips -= 1
+			nodes[node].tips += 1
+			selected = {.node, end = tail.end, .parent_end}
+			if collections.map_set(&branches, active, selected) != .None do return
+		}
+		parent_end = selected.parent_end
+		if rows != nil {
+			head.parent_end = parent_end
+			// A history row exposes the draft identity and description, never pending input.
+			head.draft_record.data = nil
+			head.draft.target      = 0
+			head.draft.text        = ""
+			head.draft.anchor      = 0
+			head.draft.caret       = 0
+			rows[position].end     = tail.end
+			rows[position].kind    = kind
+			rows[position].branch  = active
+			rows[position].head    = head
+		}
+		previous     = head
+		previous_end = tail.end
+	}
+
+	if expected != nil && previous.operation != expected^ do return
+	if active_branch != nil do active_branch^ = active
+	return parent_end, true
+}
+
+// Checks the generation history against the supplied head operation. On success, sets the parent end offset and optionally the active branch.
+// Keep the input bytes alive and unchanged while using the returned branch name.
+verify_data :: proc(data: []u8, head: ^Head, allocator: Allocator, active_branch: ^string = nil) -> (ok: bool) {
+	tails := database.catalog_tails(data, TAIL_WIDTH, allocator) or_return
+	defer database.destroy_catalog_tails(tails, allocator)
+	head.parent_end = verify_generations(tails, &head.operation, nil, allocator, active_branch) or_return
+	return true
+}
+
+// Checks the generation history through the indexed length against the operation in the indexed catalog.
+// Returns the parent end offset on success. Use the same file that supplied the index.
+verify_indexed :: proc(file: os.File, view: ^database.Indexed, allocator: Allocator) -> (parent_end: int, ok: bool) {
+	_, head := open_catalog(view.entries) or_return
+	tails   := database.read_catalog_tails(file, view.length, TAIL_WIDTH, allocator) or_return
+	defer database.destroy_catalog_tails(tails, allocator)
+	return verify_history(tails, head.operation, allocator)
+}

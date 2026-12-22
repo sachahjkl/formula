@@ -67,9 +67,6 @@ type_is_signed :: proc(p: ^Program, tid: Type_Id) -> bool {
 	return p.types[cur].is_signed
 }
 
-TYPE_INTERN_BUCKETS :: u32(1 << 20)
-POLY_HASH_BUCKETS :: u32(131072)
-
 STRUCT_FIELDS_INLINE_CAP :: 128
 STRUCT_FIELDS_GROW_MIN :: 256
 USING_VISIT_MAX :: 32
@@ -246,17 +243,55 @@ parallel_type_unlock :: proc(p: ^Program, parent: ^Program) {
 	}
 }
 
-type_intern_insert :: proc(p: ^Program, hash: u32, tid: Type_Id) {
-	mask := TYPE_INTERN_BUCKETS - 1
-	slot := hash & mask
+Type_Intern_Entry :: struct {
+	hash: u32,
+	id:   Atomic(u32),
+}
 
-	for step := u32(0); step < TYPE_INTERN_BUCKETS; step += 1 {
-		if p.type_intern_table[slot] == TYPE_INVALID {
-			p.type_intern_table[slot] = tid
-			return
-		}
-		slot = (slot + 1) & mask
+// Only the serial checker or the locked parent can publish a new entry.
+// Readers must acquire the ID before they read the hash or the type.
+type_intern_next :: proc(table: []Type_Intern_Entry, hash: u32, step: ^int) -> Type_Id {
+	for step^ < len(table) {
+		entry := &table[(int(hash) + step^) & (len(table) - 1)]
+		id    := Type_Id(entry.id.load(.Acquire))
+		if id == TYPE_INVALID do return TYPE_INVALID
+		step^ += 1
+		if entry.hash == hash do return id
 	}
+
+	return TYPE_INVALID
+}
+
+type_intern_place :: proc(table: []Type_Intern_Entry, hash: u32, id: Type_Id) {
+	step := 0
+
+	for type_intern_next(table, hash, &step) != TYPE_INVALID {}
+
+	if step == len(table) do panic("the structural type index has no free slot")
+	entry     := &table[(int(hash) + step) & (len(table) - 1)]
+	entry.hash = hash
+	entry.id.store(u32(id), .Release)
+}
+
+type_intern_grow :: proc(p: ^Program) {
+	// Workers can still probe an earlier array until their wave ends.
+	count := max(256, len(p.type_intern_table) * 2)
+	table, allocated := memory.growing_arena_allocate_slice(&p.type_intern_arena, Type_Intern_Entry, count)
+	if !allocated do program_table_refused(.Types)
+
+	for index in 0..<len(p.type_intern_table) {
+		entry := &p.type_intern_table[index]
+		id    := Type_Id(entry.id.load(.Acquire))
+		if id != TYPE_INVALID do type_intern_place(table, entry.hash, id)
+	}
+
+	p.type_intern_table = table
+}
+
+type_intern_insert :: proc(p: ^Program, hash: u32, tid: Type_Id) {
+	if p.type_intern_count >= len(p.type_intern_table) / 2 do type_intern_grow(p)
+	type_intern_place(p.type_intern_table, hash, tid)
+	p.type_intern_count += 1
 }
 
 type_pointer :: proc(p: ^Program, elem: Type_Id, is_multi: bool) -> Type_Id {
@@ -265,18 +300,16 @@ type_pointer :: proc(p: ^Program, elem: Type_Id, is_multi: bool) -> Type_Id {
 
 type_rel_pointer :: proc(p: ^Program, elem: Type_Id, base_size: u8) -> Type_Id {
 	h    := hash_finalize_u32(hash_mix_u64(hash_mix_u64(TYPE_HASH_REL_PTR, u64(elem)), u64(base_size)))
-	mask := TYPE_INTERN_BUCKETS - 1
-	slot := h & mask
+	step := 0
 
 	for {
-		tid := p.type_intern_table[slot]
+		tid := type_intern_next(p.type_intern_table, h, &step)
 		if tid == TYPE_INVALID do break
 		t := &p.types[tid]
 		if t.kind == .Rel_Pointer && t.element_type == elem && t.rel_base_size == base_size {
 			if u32(tid) >= p.type_count do p.type_count = u32(tid) + 1
 			return tid
 		}
-		slot = (slot + 1) & mask
 	}
 
 	if p.parallel_mode {
@@ -297,16 +330,15 @@ type_rel_pointer :: proc(p: ^Program, elem: Type_Id, base_size: u8) -> Type_Id {
 	}
 	parent := parallel_type_lock(p)
 	defer parallel_type_unlock(p, parent)
-	slot = h & mask
+	step = 0
 
 	for {
-		tid := parent.type_intern_table[slot]
+		tid := type_intern_next(parent.type_intern_table, h, &step)
 		if tid == TYPE_INVALID do break
 		t := &parent.types[tid]
 		if t.kind == .Rel_Pointer && t.element_type == elem && t.rel_base_size == base_size {
 			return tid
 		}
-		slot = (slot + 1) & mask
 	}
 
 	id := type_add(parent)
@@ -318,25 +350,22 @@ type_rel_pointer :: proc(p: ^Program, elem: Type_Id, base_size: u8) -> Type_Id {
 		element_type = elem,
 		layout_done  = true,
 	}
-	if p.parallel_mode do intrinsics.atomic_thread_fence(.Release)
 	type_intern_insert(parent, h, id)
 	return id
 }
 
 type_rel_slice :: proc(p: ^Program, elem: Type_Id, base_size: u8) -> Type_Id {
 	h    := hash_finalize_u32(hash_mix_u64(hash_mix_u64(TYPE_HASH_REL_SLICE, u64(elem)), u64(base_size)))
-	mask := TYPE_INTERN_BUCKETS - 1
-	slot := h & mask
+	step := 0
 
 	for {
-		tid := p.type_intern_table[slot]
+		tid := type_intern_next(p.type_intern_table, h, &step)
 		if tid == TYPE_INVALID do break
 		t := &p.types[tid]
 		if t.kind == .Rel_Slice && t.element_type == elem && t.rel_base_size == base_size {
 			if u32(tid) >= p.type_count do p.type_count = u32(tid) + 1
 			return tid
 		}
-		slot = (slot + 1) & mask
 	}
 
 	if p.parallel_mode {
@@ -357,16 +386,15 @@ type_rel_slice :: proc(p: ^Program, elem: Type_Id, base_size: u8) -> Type_Id {
 	}
 	parent := parallel_type_lock(p)
 	defer parallel_type_unlock(p, parent)
-	slot = h & mask
+	step = 0
 
 	for {
-		tid := parent.type_intern_table[slot]
+		tid := type_intern_next(parent.type_intern_table, h, &step)
 		if tid == TYPE_INVALID do break
 		t := &parent.types[tid]
 		if t.kind == .Rel_Slice && t.element_type == elem && t.rel_base_size == base_size {
 			return tid
 		}
-		slot = (slot + 1) & mask
 	}
 
 	id := type_add(parent)
@@ -378,7 +406,6 @@ type_rel_slice :: proc(p: ^Program, elem: Type_Id, base_size: u8) -> Type_Id {
 		element_type = elem,
 		layout_done  = true,
 	}
-	if p.parallel_mode do intrinsics.atomic_thread_fence(.Release)
 	type_intern_insert(parent, h, id)
 	return id
 }
@@ -392,18 +419,16 @@ type_pointer_vol :: proc(p: ^Program, elem: Type_Id, is_multi: bool, is_volatile
 		}
 	} else if is_volatile {
 		h    := hash_finalize_u32(hash_mix_u64(hash_mix_u64(TYPE_HASH_PTR_VOL, u64(elem)), (u64(1) if is_multi else u64(0)) | u64(2)))
-		mask := TYPE_INTERN_BUCKETS - 1
-		slot := h & mask
+		step := 0
 
 		for {
-			tid := p.type_intern_table[slot]
+			tid := type_intern_next(p.type_intern_table, h, &step)
 			if tid == TYPE_INVALID do break
 			t := &p.types[tid]
 			if t.kind == .Pointer && t.element_type == elem && t.is_multi == is_multi && t.is_volatile == is_volatile {
 				if u32(tid) >= p.type_count do p.type_count = u32(tid) + 1
 				return tid
 			}
-			slot = (slot + 1) & mask
 		}
 
 		if p.parallel_mode {
@@ -426,16 +451,15 @@ type_pointer_vol :: proc(p: ^Program, elem: Type_Id, is_multi: bool, is_volatile
 		}
 		parent := parallel_type_lock(p)
 		defer parallel_type_unlock(p, parent)
-		slot = h & mask
+		step = 0
 
 		for {
-			tid := parent.type_intern_table[slot]
+			tid := type_intern_next(parent.type_intern_table, h, &step)
 			if tid == TYPE_INVALID do break
 			t := &parent.types[tid]
 			if t.kind == .Pointer && t.element_type == elem && t.is_multi == is_multi && t.is_volatile == is_volatile {
 				return tid
 			}
-			slot = (slot + 1) & mask
 		}
 
 		ptr_size := u32(program_pointer_size(parent))
@@ -449,7 +473,6 @@ type_pointer_vol :: proc(p: ^Program, elem: Type_Id, is_multi: bool, is_volatile
 			element_type = elem,
 			layout_done  = true,
 		}
-		if p.parallel_mode do intrinsics.atomic_thread_fence(.Release)
 		type_intern_insert(parent, h, id)
 		return id
 	}
@@ -540,18 +563,16 @@ type_slice :: proc(p: ^Program, elem: Type_Id) -> Type_Id {
 type_slice_typed :: proc(p: ^Program, elem: Type_Id, key_tid: Type_Id) -> Type_Id {
 	if key_tid == TYPE_INVALID do return type_slice(p, elem)
 	h    := hash_finalize_u32(hash_mix_u64(hash_mix_u64(TYPE_HASH_TYPED_SLICE, u64(elem)), u64(key_tid)))
-	mask := TYPE_INTERN_BUCKETS - 1
-	slot := h & mask
+	step := 0
 
 	for {
-		tid := p.type_intern_table[slot]
+		tid := type_intern_next(p.type_intern_table, h, &step)
 		if tid == TYPE_INVALID do break
 		t := &p.types[tid]
 		if t.kind == .Slice && !t.is_soa && t.element_type == elem && t.index_enum == key_tid {
 			if u32(tid) >= p.type_count do p.type_count = u32(tid) + 1
 			return tid
 		}
-		slot = (slot + 1) & mask
 	}
 
 	if p.parallel_mode {
@@ -572,16 +593,15 @@ type_slice_typed :: proc(p: ^Program, elem: Type_Id, key_tid: Type_Id) -> Type_I
 	}
 	parent := parallel_type_lock(p)
 	defer parallel_type_unlock(p, parent)
-	slot = h & mask
+	step = 0
 
 	for {
-		tid := parent.type_intern_table[slot]
+		tid := type_intern_next(parent.type_intern_table, h, &step)
 		if tid == TYPE_INVALID do break
 		t := &parent.types[tid]
 		if t.kind == .Slice && !t.is_soa && t.element_type == elem && t.index_enum == key_tid {
 			return tid
 		}
-		slot = (slot + 1) & mask
 	}
 
 	id := type_add(parent)
@@ -593,7 +613,6 @@ type_slice_typed :: proc(p: ^Program, elem: Type_Id, key_tid: Type_Id) -> Type_I
 		index_enum   = key_tid,
 		layout_done  = true,
 	}
-	if p.parallel_mode do intrinsics.atomic_thread_fence(.Release)
 	type_intern_insert(parent, h, id)
 	return id
 }
@@ -602,15 +621,13 @@ type_slice_typed :: proc(p: ^Program, elem: Type_Id, key_tid: Type_Id) -> Type_I
 // of the header cannot lose it or bind to a contiguous slice parameter.
 type_column :: proc(p: ^Program, element: Type_Id, stride: u32) -> Type_Id {
 	hash := hash_finalize_u32(hash_mix_u64(hash_mix_u64(TYPE_HASH_COLUMN, u64(element)), u64(stride)))
-	mask := TYPE_INTERN_BUCKETS - 1
-	slot := hash & mask
+	step := 0
 
 	for {
-		id := p.type_intern_table[slot]
+		id := type_intern_next(p.type_intern_table, hash, &step)
 		if id == TYPE_INVALID do break
 		info := &p.types[id]
 		if info.kind == .Column && info.element_type == element && info.kind_data.column_stride == stride do return id
-		slot = (slot + 1) & mask
 	}
 
 	if p.parallel_mode {
@@ -625,15 +642,13 @@ type_column :: proc(p: ^Program, element: Type_Id, stride: u32) -> Type_Id {
 
 type_soa_slice :: proc(p: ^Program, elem: Type_Id) -> Type_Id {
 	h    := hash_finalize_u32(hash_mix_u64(TYPE_HASH_SOA_SLICE, u64(elem)))
-	mask := TYPE_INTERN_BUCKETS - 1
-	slot := h & mask
+	step := 0
 
 	for {
-		tid := p.type_intern_table[slot]
+		tid := type_intern_next(p.type_intern_table, h, &step)
 		if tid == TYPE_INVALID do break
 		t := &p.types[tid]
 		if t.kind == .Slice && t.is_soa && t.element_type == elem do return tid
-		slot = (slot + 1) & mask
 	}
 
 	if p.parallel_mode {
@@ -663,11 +678,10 @@ type_array :: proc(p: ^Program, elem: Type_Id, length: u32) -> Type_Id {
 		if elem != TYPE_INVALID && !p.types[elem].layout_done do defer_elem = true
 	}
 	h    := hash_finalize_u32(hash_mix_u64(hash_mix_u64(TYPE_HASH_ARRAY, u64(elem)), u64(length)))
-	mask := TYPE_INTERN_BUCKETS - 1
-	slot := h & mask
+	step := 0
 
 	for {
-		tid := p.type_intern_table[slot]
+		tid := type_intern_next(p.type_intern_table, h, &step)
 		if tid == TYPE_INVALID do break
 		t := &p.types[tid]
 		if t.kind == .Array && !t.is_soa && t.element_type == elem && t.array_length == length && t.index_enum == TYPE_INVALID {
@@ -684,7 +698,6 @@ type_array :: proc(p: ^Program, elem: Type_Id, length: u32) -> Type_Id {
 			if u32(tid) >= p.type_count do p.type_count = u32(tid) + 1
 			return tid
 		}
-		slot = (slot + 1) & mask
 	}
 
 	if p.parallel_mode {
@@ -710,16 +723,15 @@ type_array :: proc(p: ^Program, elem: Type_Id, length: u32) -> Type_Id {
 	}
 	parent := parallel_type_lock(p)
 	defer parallel_type_unlock(p, parent)
-	slot = h & mask
+	step = 0
 
 	for {
-		tid := parent.type_intern_table[slot]
+		tid := type_intern_next(parent.type_intern_table, h, &step)
 		if tid == TYPE_INVALID do break
 		t := &parent.types[tid]
 		if t.kind == .Array && !t.is_soa && t.element_type == elem && t.array_length == length && t.index_enum == TYPE_INVALID {
 			return tid
 		}
-		slot = (slot + 1) & mask
 	}
 
 	if defer_elem {
@@ -732,7 +744,6 @@ type_array :: proc(p: ^Program, elem: Type_Id, length: u32) -> Type_Id {
 			array_length = length,
 			layout_done  = false,
 		}
-		if p.parallel_mode do intrinsics.atomic_thread_fence(.Release)
 		type_intern_insert(parent, h, id)
 		return id
 	}
@@ -746,22 +757,19 @@ type_array :: proc(p: ^Program, elem: Type_Id, length: u32) -> Type_Id {
 		array_length = length,
 		layout_done  = true,
 	}
-	if p.parallel_mode do intrinsics.atomic_thread_fence(.Release)
 	type_intern_insert(parent, h, id)
 	return id
 }
 
 type_soa_array :: proc(p: ^Program, elem: Type_Id, length: u32) -> Type_Id {
 	h    := hash_finalize_u32(hash_mix_u64(hash_mix_u64(TYPE_HASH_SOA_ARRAY, u64(elem)), u64(length)))
-	mask := TYPE_INTERN_BUCKETS - 1
-	slot := h & mask
+	step := 0
 
 	for {
-		tid := p.type_intern_table[slot]
+		tid := type_intern_next(p.type_intern_table, h, &step)
 		if tid == TYPE_INVALID do break
 		t := &p.types[tid]
 		if t.kind == .Array && t.is_soa && !t.is_aosoa && t.element_type == elem && t.array_length == length do return tid
-		slot = (slot + 1) & mask
 	}
 
 	if p.parallel_mode {
@@ -808,15 +816,13 @@ type_soa_array :: proc(p: ^Program, elem: Type_Id, length: u32) -> Type_Id {
 
 type_aosoa_array :: proc(p: ^Program, elem: Type_Id, length: u32) -> Type_Id {
 	h    := hash_finalize_u32(hash_mix_u64(hash_mix_u64(TYPE_HASH_AOSOA_ARRAY, u64(elem)), u64(length)))
-	mask := TYPE_INTERN_BUCKETS - 1
-	slot := h & mask
+	step := 0
 
 	for {
-		tid := p.type_intern_table[slot]
+		tid := type_intern_next(p.type_intern_table, h, &step)
 		if tid == TYPE_INVALID do break
 		t := &p.types[tid]
 		if t.kind == .Array && t.is_soa && t.is_aosoa && t.element_type == elem && t.array_length == length do return tid
-		slot = (slot + 1) & mask
 	}
 
 	if p.parallel_mode {
@@ -904,12 +910,11 @@ type_array_enum :: proc(p: ^Program, elem: Type_Id, enum_tid: Type_Id) -> Type_I
 	}
 	ensure_type_layout(p, enum_tid)
 	h    := hash_finalize_u32(hash_mix_u64(hash_mix_u64(TYPE_HASH_ARRAY_ENUM, u64(elem)), u64(enum_tid)))
-	mask := TYPE_INTERN_BUCKETS - 1
-	slot := h & mask
+	step := 0
 
 	for {
-		tid := p.type_intern_table[slot]
-		if tid == 0 do break
+		tid := type_intern_next(p.type_intern_table, h, &step)
+		if tid == TYPE_INVALID do break
 		t := &p.types[tid]
 		if t.kind == .Array && t.element_type == elem && t.index_enum == enum_tid {
 			if !defer_elem && !t.layout_done {
@@ -924,7 +929,6 @@ type_array_enum :: proc(p: ^Program, elem: Type_Id, enum_tid: Type_Id) -> Type_I
 			}
 			return tid
 		}
-		slot = (slot + 1) & mask
 	}
 
 	if p.parallel_mode {
@@ -984,17 +988,15 @@ type_array_enum :: proc(p: ^Program, elem: Type_Id, enum_tid: Type_Id) -> Type_I
 
 type_maybe :: proc(p: ^Program, elem: Type_Id) -> Type_Id {
 	h    := hash_finalize_u32(hash_mix_u64(TYPE_HASH_MAYBE, u64(elem)))
-	mask := TYPE_INTERN_BUCKETS - 1
-	slot := h & mask
+	step := 0
 
 	for {
-		tid := p.type_intern_table[slot]
-		if tid == 0 do break
+		tid := type_intern_next(p.type_intern_table, h, &step)
+		if tid == TYPE_INVALID do break
 		t := &p.types[tid]
 		if t.kind == .Union && t.field_count == 1 && type_declaration_name(t) == "Maybe" && p.fields[t.first_field].type_id == elem {
 			return tid
 		}
-		slot = (slot + 1) & mask
 	}
 
 	if p.parallel_mode {
@@ -1029,15 +1031,13 @@ type_maybe :: proc(p: ^Program, elem: Type_Id) -> Type_Id {
 
 type_simd :: proc(p: ^Program, elem: Type_Id, lanes: u32) -> Type_Id {
 	h    := hash_finalize_u32(hash_mix_u64(hash_mix_u64(TYPE_HASH_SIMD, u64(elem)), u64(lanes)))
-	mask := TYPE_INTERN_BUCKETS - 1
-	slot := h & mask
+	step := 0
 
 	for {
-		tid := p.type_intern_table[slot]
-		if tid == 0 do break
+		tid := type_intern_next(p.type_intern_table, h, &step)
+		if tid == TYPE_INVALID do break
 		t := &p.types[tid]
 		if t.kind == .Simd && t.element_type == elem && t.array_length == lanes do return tid
-		slot = (slot + 1) & mask
 	}
 
 	if p.parallel_mode {
@@ -1156,17 +1156,15 @@ type_bit_set :: proc(p: ^Program, elem: Type_Id, backing: Type_Id, low: i64, bit
 	h_acc  = hash_mix_u64(h_acc, u64(low))
 	h_acc  = hash_mix_u64(h_acc, u64(bit_count))
 	h     := hash_finalize_u32(h_acc)
-	mask  := TYPE_INTERN_BUCKETS - 1
-	slot  := h & mask
+	step  := 0
 
 	for {
-		tid := p.type_intern_table[slot]
-		if tid == 0 do break
+		tid := type_intern_next(p.type_intern_table, h, &step)
+		if tid == TYPE_INVALID do break
 		t := &p.types[tid]
 		if t.kind == .Bit_Set && t.element_type == elem && t.kind_data.bit_set_layout.backing == backing && t.kind_data.bit_set_layout.low == low && t.array_length == bit_count {
 			return tid
 		}
-		slot = (slot + 1) & mask
 	}
 
 	if p.parallel_mode {
@@ -1322,18 +1320,16 @@ union_find_variant :: proc(p: ^Program, union_type: Type_Id, candidate: Type_Id)
 // Creates (or returns interned) 2-field tuple type `(first_type, second_type)` with ABI layout.
 type_pair_tuple :: proc(p: ^Program, first_type: Type_Id, second_type: Type_Id) -> Type_Id {
 	h    := hash_finalize_u32(hash_mix_u64(hash_mix_u64(TYPE_HASH_PAIR_TUPLE, u64(first_type)), u64(second_type)))
-	mask := TYPE_INTERN_BUCKETS - 1
-	slot := h & mask
+	step := 0
 
 	for {
-		tid := p.type_intern_table[slot]
+		tid := type_intern_next(p.type_intern_table, h, &step)
 		if tid == TYPE_INVALID do break
 		t := &p.types[tid]
 		if t.kind == .Tuple && t.field_count == 2 && p.fields[t.first_field].type_id == first_type && p.fields[t.first_field + 1].type_id == second_type {
 			if u32(tid) >= p.type_count do p.type_count = u32(tid) + 1
 			return tid
 		}
-		slot = (slot + 1) & mask
 	}
 
 	if p.parallel_mode {
@@ -1350,16 +1346,15 @@ type_pair_tuple :: proc(p: ^Program, first_type: Type_Id, second_type: Type_Id) 
 	}
 	parent := parallel_type_lock(p)
 	defer parallel_type_unlock(p, parent)
-	slot = h & mask
+	step = 0
 
 	for {
-		tid := parent.type_intern_table[slot]
+		tid := type_intern_next(parent.type_intern_table, h, &step)
 		if tid == TYPE_INVALID do break
 		t := &parent.types[tid]
 		if t.kind == .Tuple && t.field_count == 2 && parent.fields[t.first_field].type_id == first_type && parent.fields[t.first_field + 1].type_id == second_type {
 			return tid
 		}
-		slot = (slot + 1) & mask
 	}
 
 	first_field := field_add(parent, 2)
@@ -1382,7 +1377,6 @@ type_pair_tuple :: proc(p: ^Program, first_type: Type_Id, second_type: Type_Id) 
 		field_count = 2,
 		layout_done = true,
 	}
-	if p.parallel_mode do intrinsics.atomic_thread_fence(.Release)
 	type_intern_insert(parent, h, tid)
 	return tid
 }
@@ -1553,15 +1547,13 @@ check_atomic_element_type :: proc(p: ^Program, file_index: File_Id, token: u32, 
 type_atomic :: proc(p: ^Program, elem: Type_Id) -> Type_Id {
 	ensure_type_layout(p, elem)
 	h    := hash_finalize_u32(hash_mix_u64(TYPE_HASH_ATOMIC, u64(elem)))
-	mask := TYPE_INTERN_BUCKETS - 1
-	slot := h & mask
+	step := 0
 
 	for {
-		tid := p.type_intern_table[slot]
+		tid := type_intern_next(p.type_intern_table, h, &step)
 		if tid == TYPE_INVALID do break
 		t := &p.types[tid]
 		if t.kind == .Atomic && t.element_type == elem do return tid
-		slot = (slot + 1) & mask
 	}
 
 	if p.parallel_mode {
@@ -1633,7 +1625,7 @@ collect_struct_fields :: proc(
 	field_list: u32,
 	buf: ^Struct_Field_Buffer,
 ) {
-	f   := &p.files[fi]
+	f   := p.files[fi]
 	cur := field_list
 
 	for cur != parser.NO_NODE {
@@ -2036,7 +2028,7 @@ proc_variadic_index :: proc(p: ^Program, proc_type: Type_Id) -> (vidx: u32, foun
 
 ast_type_mentions_scope :: proc(p: ^Program, fi: File_Id, node: u32) -> bool {
 	if node == parser.NO_NODE do return false
-	f := &p.files[fi]
+	f := p.files[fi]
 	n := f.ast.nodes[node]
 	if n.kind == .Type_Named && n.a == 0 && node_tok_text(p, fi, n.token) == "Scope" do return true
 	if n.kind == .Type_Pointer || n.kind == .Type_Slice {
@@ -2075,10 +2067,13 @@ validate_proc_scope_rules :: proc(p: ^Program, fi: File_Id, tok: u32, proc_type:
 	}
 }
 
-prelude_type_lookup :: proc(p: ^Program, name: string) -> Type_Id {
+prelude_type_lookup :: proc(p: ^Program, name: string, file_index: File_Id = 0, node: u32 = parser.NO_NODE) -> Type_Id {
 	if p.prelude_module != 0 && (name == "Type_Info" || name == "Field_Info" || name == "Type_Kind") {
 		symbol := lookup_module_symbol(p, p.prelude_module, name)
-		if symbol != 0 do return resolve_type_symbol(p, symbol)
+		if symbol != 0 {
+			if node != parser.NO_NODE do return resolve_type_reference(p, file_index, node, symbol)
+			return resolve_type_symbol(p, symbol)
+		}
 	}
 	if name == "Code" do return TYPE_CODE
 	if name == "Scope" {
@@ -2098,20 +2093,26 @@ prelude_type_lookup :: proc(p: ^Program, name: string) -> Type_Id {
 }
 
 try_resolve_enum_type :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_Id {
-	f := &p.files[file_index]
+	f := p.files[file_index]
 	n := f.ast.nodes[node]
 	if n.kind == .Expr_Ident || n.kind == .Type_Named {
 		name := node_tok_text(p, file_index, n.token)
 		bound, is_bound := lookup_poly_binding(p, name)
 		if is_bound {
 			ensure_type_layout(p, bound)
-			if p.types[bound].kind == .Enum do return bound
+			if p.types[bound].kind == .Enum {
+				if len(p.syntax_uses) != 0 do _, _ = lookup_poly_binding(p, name, file_index, node)
+				return bound
+			}
 		}
 		sym := lookup_module_symbol_in_file(p, f.module_index, file_index, name)
 		if sym != 0 && p.symbols[sym].kind == .Type && !p.symbols[sym].is_polymorphic {
 			tid := resolve_type_symbol(p, sym)
 			ensure_type_layout(p, tid)
-			if p.types[tid].kind == .Enum do return tid
+			if p.types[tid].kind == .Enum {
+				record_type_reference(p, file_index, node, sym)
+				return tid
+			}
 		}
 	} else if n.kind == .Expr_Selector && n.a != parser.NO_NODE && f.ast.nodes[n.a].kind == .Expr_Ident {
 		mod_alias := node_tok_text(p, file_index, f.ast.nodes[n.a].token)
@@ -2121,7 +2122,10 @@ try_resolve_enum_type :: proc(p: ^Program, file_index: File_Id, node: u32) -> Ty
 			if sym != 0 && p.symbols[sym].kind == .Type && !p.symbols[sym].is_polymorphic {
 				tid := resolve_type_symbol(p, sym)
 				ensure_type_layout(p, tid)
-				if p.types[tid].kind == .Enum do return tid
+				if p.types[tid].kind == .Enum {
+					record_type_reference(p, file_index, node, sym)
+					return tid
+				}
 			}
 		}
 	}
@@ -2129,11 +2133,11 @@ try_resolve_enum_type :: proc(p: ^Program, file_index: File_Id, node: u32) -> Ty
 }
 
 try_resolve_slice_key_type :: proc(p: ^Program, file_index: File_Id, node: u32) -> (tid: Type_Id, is_type: bool) {
-	f := &p.files[file_index]
+	f := p.files[file_index]
 	n := f.ast.nodes[node]
 	if n.kind == .Expr_Ident || n.kind == .Type_Named {
 		name := node_tok_text(p, file_index, n.token)
-		if bound, is_bound := lookup_poly_binding(p, name); is_bound {
+		if bound, is_bound := lookup_poly_binding(p, name, file_index, node); is_bound {
 			ensure_type_layout(p, bound)
 			return bound, true
 		}
@@ -2142,7 +2146,7 @@ try_resolve_slice_key_type :: proc(p: ^Program, file_index: File_Id, node: u32) 
 		}
 		sym := lookup_module_symbol_in_file(p, f.module_index, file_index, name)
 		if sym != 0 && p.symbols[sym].kind == .Type && !p.symbols[sym].is_polymorphic {
-			rt := resolve_type_symbol(p, sym)
+			rt := resolve_type_reference(p, file_index, node, sym)
 			ensure_type_layout(p, rt)
 			return rt, true
 		}
@@ -2152,7 +2156,7 @@ try_resolve_slice_key_type :: proc(p: ^Program, file_index: File_Id, node: u32) 
 		if imp_ok {
 			sym := lookup_module_symbol(p, target_mod, node_tok_text(p, file_index, n.token))
 			if sym != 0 && p.symbols[sym].kind == .Type && !p.symbols[sym].is_polymorphic {
-				rt := resolve_type_symbol(p, sym)
+				rt := resolve_type_reference(p, file_index, node, sym)
 				ensure_type_layout(p, rt)
 				return rt, true
 			}
@@ -2171,7 +2175,7 @@ type_is_valid_slice_key :: proc(p: ^Program, tid: Type_Id) -> bool {
 }
 
 resolve_anon_struct :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_Id {
-	f         := &p.files[file_index]
+	f         := p.files[file_index]
 	n         := f.ast.nodes[node]
 	is_packed := (n.flags & parser.NODE_FLAG_PACKED) != 0
 	is_raw_union   := (n.flags & parser.NODE_FLAG_RAW_UNION) != 0
@@ -2193,7 +2197,7 @@ resolve_anon_struct :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type
 	h_acc  = hash_mix_u64(h_acc, (u64(1) if is_packed else u64(0)) | (u64(2) if is_raw_union else u64(0)) | (u64(explicit_align) << 2))
 
 	for k in 0..<count {
-		fn        := &p.files[temp_files[k]].ast.nodes[temp_nodes[k]]
+		fn        := p.files[temp_files[k]].ast.nodes[temp_nodes[k]]
 		fname     := node_tok_text(p, temp_files[k], fn.token)
 		fusing    := (fn.flags & parser.NODE_FLAG_USING) != 0
 		fplaced   := (fn.flags & parser.NODE_FLAG_PLACED) != 0
@@ -2206,19 +2210,18 @@ resolve_anon_struct :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type
 	}
 
 	h    := hash_finalize_u32(h_acc)
-	mask := TYPE_INTERN_BUCKETS - 1
-	slot := h & mask
+	step := 0
 
 	for {
-		tid := p.type_intern_table[slot]
-		if tid == 0 do break
+		tid := type_intern_next(p.type_intern_table, h, &step)
+		if tid == TYPE_INVALID do break
 		t := &p.types[tid]
 		if t.is_anonymous && t.kind == .Struct && int(t.field_count) == count && t.is_packed == is_packed && t.is_raw_union == is_raw_union && t.kind_data.record.explicit_align == explicit_align {
 			same := true
 
 			for k in 0..<count {
 				ef    := &p.fields[t.first_field + u32(k)]
-				fn    := &p.files[temp_files[k]].ast.nodes[temp_nodes[k]]
+				fn    := p.files[temp_files[k]].ast.nodes[temp_nodes[k]]
 				fname := node_tok_text(p, temp_files[k], fn.token)
 				if ef.name != fname || ef.type_id != temp_types[k] || ef.flags != struct_field_flags(fn.flags) {
 					same = false
@@ -2228,7 +2231,6 @@ resolve_anon_struct :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type
 
 			if same && !t.has_placed_fields do return tid
 		}
-		slot = (slot + 1) & mask
 	}
 
 	if p.parallel_mode {
@@ -2436,7 +2438,7 @@ lookup_bit_field_member :: proc(p: ^Program, tid: Type_Id, name: string) -> (fie
 }
 
 resolve_anon_union :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_Id {
-	f         := &p.files[file_index]
+	f         := p.files[file_index]
 	n         := f.ast.nodes[node]
 	is_no_nil := (n.flags & parser.NODE_FLAG_NO_NIL) != 0
 	explicit_align := u32(0)
@@ -2475,12 +2477,11 @@ resolve_anon_union :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_
 	}
 
 	h    := hash_finalize_u32(h_acc)
-	mask := TYPE_INTERN_BUCKETS - 1
-	slot := h & mask
+	step := 0
 
 	for {
-		tid := p.type_intern_table[slot]
-		if tid == 0 do break
+		tid := type_intern_next(p.type_intern_table, h, &step)
+		if tid == TYPE_INVALID do break
 		t := &p.types[tid]
 		if t.is_anonymous && t.kind == .Union && t.field_count == count && t.is_no_nil == is_no_nil && t.kind_data.union_tag.explicit_align == explicit_align {
 			same := true
@@ -2494,7 +2495,6 @@ resolve_anon_union :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_
 
 			if same do return tid
 		}
-		slot = (slot + 1) & mask
 	}
 
 	if p.parallel_mode {
@@ -2549,7 +2549,7 @@ resolve_anon_union :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_
 // and `handshake.configuration.server_private_key`.
 resolve_sizeof_target_type :: proc(p: ^Program, file_index: File_Id, node: u32, bc: ^Body_Checker) -> Type_Id {
 	if node == parser.NO_NODE do return TYPE_INVALID
-	f := &p.files[file_index]
+	f := p.files[file_index]
 	n := f.ast.nodes[node]
 	if n.kind == .Type_Named && n.b == parser.NO_NODE {
 		if n.a == 0 {
@@ -2633,7 +2633,7 @@ resolve_sizeof_target_type :: proc(p: ^Program, file_index: File_Id, node: u32, 
 				if is_imp {
 					sym := lookup_module_symbol(p, tmod, member)
 					if sym != 0 {
-						if p.symbols[sym].kind == .Type do return resolve_type_symbol(p, sym)
+						if p.symbols[sym].kind == .Type do return resolve_type_reference(p, file_index, node, sym)
 						if p.symbols[sym].kind == .Const do _, _ = eval_const_symbol(p, sym)
 						if p.symbols[sym].type_id != TYPE_INVALID do return type_default_concrete(p, p.symbols[sym].type_id)
 					}
@@ -2702,7 +2702,7 @@ lookup_enum_member :: proc(p: ^Program, enum_type: Type_Id, name: string) -> (va
 
 resolve_typeid_operand :: proc(p: ^Program, file_index: File_Id, node: u32, bc: ^Body_Checker) -> Type_Id {
 	if node == parser.NO_NODE do return TYPE_INVALID
-	f   := &p.files[file_index]
+	f   := p.files[file_index]
 	n   := f.ast.nodes[node]
 	tid := TYPE_INVALID
 	if (n.kind >= .Type_Named && n.kind <= .Type_Of) || typeid_operand_names_type(p, file_index, node, bc) {
@@ -2743,7 +2743,7 @@ resolve_type_query_declaration :: proc(p: ^Program, symbol: u32) -> Type_Id {
 
 @(private = "file")
 typeid_operand_names_type :: proc(p: ^Program, file_index: File_Id, node: u32, bc: ^Body_Checker) -> bool {
-	f         := &p.files[file_index]
+	f         := p.files[file_index]
 	n         := f.ast.nodes[node]
 	name_node := f.ast.nodes[n.a] if n.kind == .Expr_Call else n
 	if name_node.kind == .Expr_Ident {
@@ -2807,7 +2807,7 @@ check_module_type_operand :: proc(p: ^Program, file_index: File_Id, node: u32) -
 }
 
 node_tok_text :: proc(p: ^Program, file_index: File_Id, tok: u32) -> string #no_bounds_check {
-	f     := &p.files[file_index]
+	f     := p.files[file_index]
 	t     := f.ast.tokens[tok]
 	start := int(t.start)
 	return f.ast.source[start:start + int(t.length)]
@@ -2846,13 +2846,13 @@ type_name_unknown :: proc(p: ^Program, file_index: File_Id, token: u32, module_i
 // Resolves a type AST node into a `Type_Id`.
 resolve_type_node :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_Id {
 	if node == parser.NO_NODE || p.table_full do return TYPE_VOID
-	f := &p.files[file_index]
+	f := p.files[file_index]
 	n := &f.ast.nodes[node]
 	program_set_place(p, file_index, n.token)
 	if n.kind == .Type_Named {
 		name := node_tok_text(p, file_index, n.token)
 		if n.a == 0 && n.b == parser.NO_NODE {
-			bound, is_bound := lookup_poly_binding(p, name)
+			bound, is_bound := lookup_poly_binding(p, name, file_index, node)
 			if is_bound do return bound
 		}
 		sym := u32(0)
@@ -2916,7 +2916,7 @@ resolve_type_node :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_I
 			if prim != TYPE_INVALID do return prim
 			sym = lookup_module_symbol_in_file(p, f.module_index, file_index, name)
 			if sym == 0 || p.symbols[sym].kind != .Type {
-				pre := prelude_type_lookup(p, name)
+				pre := prelude_type_lookup(p, name, file_index, node)
 				if pre != TYPE_INVALID do return pre
 				type_name_unknown(p, file_index, n.token, f.module_index, name, sym)
 				return TYPE_INVALID
@@ -2927,23 +2927,24 @@ resolve_type_node :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_I
 				program_error(p, file_index, n.token, "type is not polymorphic", "E6016")
 				return TYPE_INVALID
 			}
+			syntax_record_use(p, file_index, node, sym)
 			return resolve_poly_struct_call(p, sym, n.b, file_index, n.token)
 		}
 		if p.symbols[sym].is_polymorphic {
 			program_error(p, file_index, n.token, "polymorphic type requires type arguments", "E6017")
 			return TYPE_INVALID
 		}
-		return resolve_type_symbol(p, sym)
+		return resolve_type_reference(p, file_index, node, sym)
 	}
 	if n.kind == .Expr_Ident {
 		name := node_tok_text(p, file_index, n.token)
-		bound, is_bound := lookup_poly_binding(p, name)
+		bound, is_bound := lookup_poly_binding(p, name, file_index, node)
 		if is_bound do return bound
 		prim := primitive_type_lookup(name)
 		if prim != TYPE_INVALID do return prim
 		sym := lookup_module_symbol_in_file(p, f.module_index, file_index, name)
 		if sym == 0 || p.symbols[sym].kind != .Type {
-			pre := prelude_type_lookup(p, name)
+			pre := prelude_type_lookup(p, name, file_index, node)
 			if pre != TYPE_INVALID do return pre
 			type_name_unknown(p, file_index, n.token, f.module_index, name, sym)
 			return TYPE_INVALID
@@ -2952,7 +2953,7 @@ resolve_type_node :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_I
 			program_error(p, file_index, n.token, "polymorphic type requires type arguments", "E6017")
 			return TYPE_INVALID
 		}
-		return resolve_type_symbol(p, sym)
+		return resolve_type_reference(p, file_index, node, sym)
 	}
 	if n.kind == .Expr_Selector && n.a != parser.NO_NODE && f.ast.nodes[n.a].kind == .Expr_Ident {
 		mod_alias := node_tok_text(p, file_index, f.ast.nodes[n.a].token)
@@ -2970,7 +2971,7 @@ resolve_type_node :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_I
 			program_error(p, file_index, n.token, "polymorphic type requires type arguments", "E6017")
 			return TYPE_INVALID
 		}
-		return resolve_type_symbol(p, sym)
+		return resolve_type_reference(p, file_index, node, sym)
 	}
 	if n.kind == .Expr_Call {
 		// Parameterized type in expression position: `Pair(int, f64)` or `mod.Pair(int, f64)`.
@@ -3037,6 +3038,7 @@ resolve_type_node :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_I
 			program_error(p, file_index, n.token, "expected polymorphic type", "E6016")
 			return TYPE_INVALID
 		}
+		syntax_record_use(p, file_index, n.a, sym)
 		return resolve_poly_struct_call(p, sym, n.b, file_index, n.token)
 	}
 	if n.kind == .Type_Rel_Pointer || n.kind == .Type_Rel_Slice {
@@ -3291,6 +3293,18 @@ resolve_type_node :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_I
 	return TYPE_INVALID
 }
 
+// A type ID can represent several declarations. Keep the symbol chosen for this name.
+record_type_reference :: proc(p: ^Program, file_index: File_Id, node, symbol: u32) {
+	if len(p.syntax_uses) == 0 || p.checking_probe || symbol == 0 || p.symbols[symbol].is_polymorphic do return
+	syntax_record_use(p, file_index, node, symbol)
+}
+
+resolve_type_reference :: proc(p: ^Program, file_index: File_Id, node, symbol: u32) -> Type_Id {
+	type := resolve_type_symbol(p, symbol)
+	if type != TYPE_INVALID do record_type_reference(p, file_index, node, symbol)
+	return type
+}
+
 resolve_type_symbol_isolated :: proc(p: ^Program, sym_id: u32) -> Type_Id {
 	saved_bindings        := p.poly_bindings
 	saved_poly_count      := p.poly_binding_count
@@ -3321,7 +3335,7 @@ resolve_type_symbol :: proc(p: ^Program, sym_id: u32) -> Type_Id {
 		return TYPE_INVALID
 	}
 	// Type alias declared with `Alias :: Type`.
-	f := &p.files[sym.file_index]
+	f := p.files[sym.file_index]
 	n := f.ast.nodes[sym.decl_node]
 	if n.kind == .Decl_Const {
 		sym.const_busy = true
@@ -3392,12 +3406,11 @@ canonical_proc_type :: proc(p: ^Program, tid: Type_Id) -> Type_Id {
 	}
 
 	h    := hash_finalize_u32(h_acc)
-	mask := TYPE_INTERN_BUCKETS - 1
-	slot := h & mask
+	step := 0
 
 	for {
-		cand := p.type_intern_table[slot]
-		if cand == 0 do break
+		cand := type_intern_next(p.type_intern_table, h, &step)
+		if cand == TYPE_INVALID do break
 		et := &p.types[cand]
 		if et.kind == .Proc && et.is_canonical_proc && et.abi_id == pt.abi_id && (et.calling_convention == .Contextless) == pt_contextless && et.is_c_vararg == pt.is_c_vararg && et.is_noreturn == pt.is_noreturn && et.is_pure == pt.is_pure && et.field_count == pt.field_count && et.kind_data.procedure_returns.count == pt.kind_data.procedure_returns.count {
 			same := true
@@ -3422,7 +3435,6 @@ canonical_proc_type :: proc(p: ^Program, tid: Type_Id) -> Type_Id {
 				if same do return cand
 			}
 		}
-		slot = (slot + 1) & mask
 	}
 
 	if p.parallel_mode {
@@ -3474,7 +3486,7 @@ canonical_proc_type :: proc(p: ^Program, tid: Type_Id) -> Type_Id {
 // The type of the procedure literal `node` when it has a plain signature: not a closure, not polymorphic, no `#abi`.
 // An error of its signature is the error of the check of the literal, which comes later, so it is not given here.
 infer_procedure_literal_type :: proc(p: ^Program, file_index: File_Id, node: u32) -> Type_Id {
-	f := &p.files[file_index]
+	f := p.files[file_index]
 	n := f.ast.nodes[node]
 	if (n.flags & (parser.NODE_FLAG_CLOSURE | parser.NODE_FLAG_POLYMORPHIC | parser.NODE_FLAG_EXPAND)) != 0 || parser.attribute_abi_expr(f.ast.nodes, n.attribute_metadata) != parser.NO_NODE do return TYPE_INVALID
 	errors_before  := p.error_count
@@ -3492,7 +3504,7 @@ infer_procedure_literal_type :: proc(p: ^Program, file_index: File_Id, node: u32
 
 infer_default_param_type :: proc(p: ^Program, file_index: File_Id, expr_node: u32) -> Type_Id {
 	if expr_node == parser.NO_NODE do return TYPE_INT
-	f := &p.files[file_index]
+	f := p.files[file_index]
 	n := f.ast.nodes[expr_node]
 	if n.kind == .Expr_Int || n.kind == .Expr_Char do return TYPE_INT
 	if n.kind == .Expr_Float do return TYPE_F64
@@ -3625,7 +3637,7 @@ infer_default_param_type :: proc(p: ^Program, file_index: File_Id, expr_node: u3
 				}
 			} else if p.symbols[sym].kind == .Global {
 				if p.symbols[sym].type_id != TYPE_INVALID do return p.symbols[sym].type_id
-				gf := &p.files[p.symbols[sym].file_index]
+				gf := p.files[p.symbols[sym].file_index]
 				gn := gf.ast.nodes[p.symbols[sym].decl_node]
 				if gn.a != parser.NO_NODE do return resolve_type_node(p, p.symbols[sym].file_index, gn.a)
 			} else if p.symbols[sym].kind == .Proc {
@@ -3746,7 +3758,7 @@ infer_default_param_type :: proc(p: ^Program, file_index: File_Id, expr_node: u3
 // the arena of the program a longer list, so a count of variants is no limit. The list is empty when the arena is
 // exhausted, which is an error.
 union_variant_list :: proc(p: ^Program, file_index: File_Id, list: u32, storage: []Type_Id) -> []Type_Id #no_bounds_check {
-	f     := &p.files[file_index]
+	f     := p.files[file_index]
 	count := 0
 
 	for node := list; node != parser.NO_NODE; node = f.ast.nodes[node].next do count += 1
@@ -3777,7 +3789,7 @@ Signature_Field :: struct {
 // the arena is exhausted, which is an error.
 @(cold)
 signature_fields_grow :: proc(p: ^Program, file_index: File_Id, list: u32, current: []Signature_Field) -> []Signature_Field #no_bounds_check {
-	f     := &p.files[file_index]
+	f     := p.files[file_index]
 	count := 0
 
 	for node := list; node != parser.NO_NODE; node = f.ast.nodes[node].next do count += 1
@@ -3794,12 +3806,12 @@ signature_fields_grow :: proc(p: ^Program, file_index: File_Id, list: u32, curre
 	return grown
 }
 
-resolve_proc_signature_masked :: proc(p: ^Program, file_index: File_Id, params_list: u32, returns_list: u32, comptime_mask: u32, calling_convention: Calling_Convention = .Formula, abi_id_in: Abi_Id = ABI_UNSPECIFIED, canonical: bool = false, is_pure: bool = false) -> Type_Id {
+resolve_proc_signature_masked :: proc(p: ^Program, file_index: File_Id, params_list: u32, returns_list: u32, comptime_mask: u32, calling_convention: Calling_Convention = .Formula, abi_id_in: Abi_Id = ABI_UNSPECIFIED, canonical: bool = false, is_pure: bool = false, specialization: ^Specialization = nil) -> Type_Id {
 	abi_id := abi_id_in
 	if abi_id == ABI_UNSPECIFIED {
 		abi_id = abi_id_for_convention(p, calling_convention)
 	}
-	f := &p.files[file_index]
+	f := p.files[file_index]
 	// Resolve parameter and return types into temporary arrays first so any nested
 	// polymorphic struct instantiation cannot interleave entries in `p.fields`.
 	parameter_storage: [MAX_PROC_PARAMS]Signature_Field = ---
@@ -3809,6 +3821,15 @@ resolve_proc_signature_masked :: proc(p: ^Program, file_index: File_Id, params_l
 	param_count       := u32(0)
 	raw_idx := u32(0)
 	cur     := params_list
+	restore := specialization != nil && specialization.mask == comptime_mask &&
+	len(specialization.fields) != 0 && specialization.parameters <= len(parameters) &&
+	len(specialization.fields) - specialization.parameters <= MAX_PROC_RETURNS
+	if restore {
+		param_count = u32(specialization.parameters)
+		restore_specialization_fields(p, file_index, parameters, specialization.fields[:param_count], false)
+		cur = parser.NO_NODE
+		p.semantic_queries.stats.specialization_signatures += 1
+	}
 
 	for cur != parser.NO_NODE {
 		fn := f.ast.nodes[cur]
@@ -3869,6 +3890,12 @@ resolve_proc_signature_masked :: proc(p: ^Program, file_index: File_Id, params_l
 	results     := result_storage[:]
 	result_list := cur
 	ret_count   := u32(0)
+	if restore {
+		fields   := specialization.fields[param_count:]
+		ret_count = u32(len(fields))
+		restore_specialization_fields(p, file_index, results, fields, true)
+		cur = parser.NO_NODE
+	}
 
 	for cur != parser.NO_NODE {
 		fn := f.ast.nodes[cur]
@@ -3880,6 +3907,10 @@ resolve_proc_signature_masked :: proc(p: ^Program, file_index: File_Id, params_l
 		if p.in_pointer_type_depth == 0 do ensure_type_layout(p, results[ret_count].type_id)
 		ret_count += 1
 		cur        = fn.next
+	}
+
+	if !restore && specialization != nil && !p.semantic_queries.replay_only && !is_noreturn && !p.table_full && p.error_count == 0 {
+		save_specialization_fields(p, file_index, specialization, comptime_mask, parameters[:param_count], results[:ret_count])
 	}
 
 	// Intern explicit procedure types without letting one signature supply another signature's names or defaults.
@@ -3907,12 +3938,11 @@ resolve_proc_signature_masked :: proc(p: ^Program, file_index: File_Id, params_l
 		}
 
 		signature_hash = hash_finalize_u32(h_acc)
-		mask := TYPE_INTERN_BUCKETS - 1
-		slot := signature_hash & mask
+		step := 0
 
 		for {
-			cand := p.type_intern_table[slot]
-			if cand == 0 do break
+			cand := type_intern_next(p.type_intern_table, signature_hash, &step)
+			if cand == TYPE_INVALID do break
 			et := &p.types[cand]
 			if et.kind == .Proc && et.is_canonical_proc == is_canonical && et.abi_id == abi_id && (et.calling_convention == .Contextless) == is_contextless && et.is_c_vararg == has_c_vararg && et.is_noreturn == is_noreturn && et.is_pure == is_pure && et.field_count == param_count && et.kind_data.procedure_returns.count == ret_count {
 				same := true
@@ -3945,7 +3975,6 @@ resolve_proc_signature_masked :: proc(p: ^Program, file_index: File_Id, params_l
 					if same do return cand
 				}
 			}
-			slot = (slot + 1) & mask
 		}
 	}
 
@@ -4083,7 +4112,7 @@ ensure_type_layout_isolated :: proc(p: ^Program, tid: Type_Id) {
 ensure_type_layout_poly :: proc(p: ^Program, tid: Type_Id) {
 	declaration := p.types[tid].declaration
 	tsym        := p.symbols[declaration.poly_origin_sym]
-	tf    := &p.files[tsym.file_index]
+	tf    := p.files[tsym.file_index]
 	tdecl := tf.ast.nodes[tsym.decl_node]
 	saved_bindings        := p.poly_bindings
 	saved_poly_count      := p.poly_binding_count
@@ -4165,7 +4194,7 @@ ensure_type_layout_body :: proc(p: ^Program, tid: Type_Id) {
 	fi   := declaration.decl_file if declaration != nil else File_Id(0)
 	decl := declaration.decl_node if declaration != nil else parser.NO_NODE
 	if kind == .Struct {
-		f         := &p.files[fi]
+		f         := p.files[fi]
 		dn        := f.ast.nodes[decl]
 		is_packed := p.types[tid].is_packed || (dn.flags & parser.NODE_FLAG_PACKED) != 0
 		is_raw_union   := p.types[tid].is_raw_union || (dn.flags & parser.NODE_FLAG_RAW_UNION) != 0
@@ -4288,7 +4317,7 @@ ensure_type_layout_body :: proc(p: ^Program, tid: Type_Id) {
 			struct_field_hash_build(p, tid)
 		}
 	} else if kind == .Bit_Field {
-		f       := &p.files[fi]
+		f       := p.files[fi]
 		n       := f.ast.nodes[decl]
 		backing := resolve_type_node(p, fi, n.a)
 		ensure_type_layout(p, backing)
@@ -4392,7 +4421,7 @@ ensure_type_layout_body :: proc(p: ^Program, tid: Type_Id) {
 			}
 		}
 	} else if kind == .Enum {
-		f       := &p.files[fi]
+		f       := p.files[fi]
 		n       := f.ast.nodes[decl]
 		backing := TYPE_INT
 		if n.a != parser.NO_NODE do backing = resolve_type_node(p, fi, n.a)
@@ -4406,12 +4435,11 @@ ensure_type_layout_body :: proc(p: ^Program, tid: Type_Id) {
 		}
 
 		first_val := p.enum_value_count
-		if int(first_val) + int(member_count) > len(p.enum_values) {
-			// The table of members has a fixed place, as each enumeration keeps the index of its first member.
-			program_error(p, fi, n.token, "the enumerations of the program have more than 65536 members, the most that the compiler holds", "E6042")
-			member_count = 0
+		if !reserve_entries(p, &p.enum_values, first_val, int(member_count)) {
+			auxiliary_error(p, fi, n.token, "the compiler cannot store the enum members", "E6042")
+			return
 		}
-		_ = program_table_add(p, .Enum_Values, &p.enum_value_count, member_count)
+		p.enum_value_count       += member_count
 		p.types[tid].element_type = backing
 		p.types[tid].is_signed    = p.types[backing].is_signed
 		p.types[tid].size         = p.types[backing].size
@@ -4476,7 +4504,7 @@ ensure_type_layout_body :: proc(p: ^Program, tid: Type_Id) {
 			program_error_named(p, fi, n.token, "the error enum ", node_tok_text(p, fi, n.token), " needs a named zero for success", "E6076")
 		}
 	} else if kind == .Union {
-		f         := &p.files[fi]
+		f         := p.files[fi]
 		dn        := f.ast.nodes[decl]
 		is_no_nil := (dn.flags & parser.NODE_FLAG_NO_NIL) != 0
 		variant_storage: [UNION_MAX_VARIANTS]Type_Id
@@ -4552,7 +4580,7 @@ ensure_type_layout_body :: proc(p: ^Program, tid: Type_Id) {
 			p.types[tid].align = max_align
 		}
 	} else if kind == .Distinct {
-		f     := &p.files[fi]
+		f     := p.files[fi]
 		under := resolve_type_node(p, fi, f.ast.nodes[decl].a)
 		ensure_type_layout(p, under)
 		if type_contains_scope(p, under) {
@@ -4667,14 +4695,14 @@ checker_record_any_coercion_slow :: proc(bc: ^Body_Checker, node: u32, src_type:
 		if concrete == TYPE_INVALID || concrete == TYPE_NIL || p.types[concrete].kind == .Any do return
 		local_val := u32(0)
 		if node != parser.NO_NODE && bc.proc_symbol != 0 {
-			f := &p.files[bc.file_index]
+			f := p.files[bc.file_index]
 			n := f.ast.nodes[node]
 			is_bs_member := n.kind == .Expr_Selector && n.a != parser.NO_NODE && f.node_types[n.a] != TYPE_INVALID && p.types[type_unwrap_distinct(p, f.node_types[n.a])].kind == .Bit_Set
 			if src_type == concrete && !is_bs_member && expr_is_lvalue(p, bc.file_index, node) {
 				local_val = ANY_TEMP_DIRECT_LVALUE
 			} else {
-				tmp_lid := body_add_local(bc, "_", concrete, false, 0)
-				if p.parallel_abort do return
+				tmp_lid, allocated := body_add_local(bc, "_", concrete, false, 0)
+				if !allocated do return
 				local_val = tmp_lid + 1
 			}
 		}
@@ -4691,7 +4719,7 @@ checker_record_any_coercion_slow :: proc(bc: ^Body_Checker, node: u32, src_type:
 	if concrete == TYPE_INVALID || concrete == TYPE_NIL || p.types[concrete].kind == .Any do return
 	p.types[concrete].used_in_any = true
 	if node == parser.NO_NODE || bc.proc_symbol == 0 do return
-	f := &p.files[bc.file_index]
+	f := p.files[bc.file_index]
 	if len(f.any_temp_locals) <= int(node) {
 		need := int(f.ast.node_count + 1)
 		if need <= int(node) do need = int(node) + 1
@@ -4709,7 +4737,8 @@ checker_record_any_coercion_slow :: proc(bc: ^Body_Checker, node: u32, src_type:
 	if src_type == concrete && !is_bs_member && expr_is_lvalue(p, bc.file_index, node) {
 		f.any_temp_locals[node] = ANY_TEMP_DIRECT_LVALUE
 	} else {
-		tmp_lid := body_add_local(bc, "_", concrete, false, 0)
+		tmp_lid, allocated := body_add_local(bc, "_", concrete, false, 0)
+		if !allocated do return
 		f.any_temp_locals[node] = tmp_lid + 1
 	}
 }
@@ -4953,12 +4982,11 @@ type_closure_from_proc :: proc(p: ^Program, proc_tid: Type_Id) -> Type_Id {
 	}
 
 	h    := hash_finalize_u32(h_acc)
-	mask := TYPE_INTERN_BUCKETS - 1
-	slot := h & mask
+	step := 0
 
 	for {
-		cand := p.type_intern_table[slot]
-		if cand == 0 do break
+		cand := type_intern_next(p.type_intern_table, h, &step)
+		if cand == TYPE_INVALID do break
 		et := &p.types[cand]
 		if et.kind == .Closure && et.abi_id == pt.abi_id && (et.calling_convention == .Contextless) == pt_contextless && et.is_c_vararg == pt.is_c_vararg && et.is_noreturn == pt.is_noreturn && et.is_pure == pt.is_pure && et.field_count == pt.field_count && et.kind_data.procedure_returns.count == pt.kind_data.procedure_returns.count {
 			same := true
@@ -4983,7 +5011,6 @@ type_closure_from_proc :: proc(p: ^Program, proc_tid: Type_Id) -> Type_Id {
 				if same do return cand
 			}
 		}
-		slot = (slot + 1) & mask
 	}
 
 	if p.parallel_mode {
@@ -5029,14 +5056,14 @@ type_closure_from_proc :: proc(p: ^Program, proc_tid: Type_Id) -> Type_Id {
 		kind_data    = {procedure_returns = {first_field = first_ret, count = pt.kind_data.procedure_returns.count, type_id = pt.kind_data.procedure_returns.type_id}},
 		layout_done  = true,
 	}
-	p.type_intern_table[slot] = id
+	type_intern_insert(p, h, id)
 	return id
 }
 
 // Returns the concrete `.Proc` symbol ID if `node` is a static plain procedure value, else 0.
 expr_const_proc_symbol :: proc(p: ^Program, file_index: File_Id, node: u32) -> u32 {
 	if node == parser.NO_NODE do return 0
-	f := &p.files[file_index]
+	f := p.files[file_index]
 	n := f.ast.nodes[node]
 	#partial switch n.kind {
 	case .Expr_Selector:
@@ -5144,13 +5171,24 @@ ensure_closure_thunk :: proc(p: ^Program, closure_tid: Type_Id, target_sym: u32,
 	tname := strings.to_string(&tb)
 
 	// The thunk procedure has a local for each parameter, as any procedure that the lowering reads.
+	fpt := p.types[fn_proc_tid]
+
+	for pi in u32(0)..<fpt.field_count do ensure_type_layout(p, p.fields[fpt.first_field + pi].type_id)
+
+	ci_idx := p.closure_count
+	if !reserve_entries(p, &p.closures, ci_idx, 1) {
+		auxiliary_error(p, p.place_file, p.place_token, "the compiler cannot store the closure", "E4072")
+		return 0
+	}
 	first_loc := p.local_count
-	fpt       := p.types[fn_proc_tid]
 
 	for pi in u32(0)..<fpt.field_count {
-		pf := p.fields[fpt.first_field + pi]
-		ensure_type_layout(p, pf.type_id)
+		pf  := p.fields[fpt.first_field + pi]
 		lid := local_add(p)
+		if p.table_full {
+			p.local_count = first_loc
+			return 0
+		}
 		p.locals[lid] = Local_Info {
 			name        = pf.name,
 			type_id     = pf.type_id,
@@ -5159,7 +5197,6 @@ ensure_closure_thunk :: proc(p: ^Program, closure_tid: Type_Id, target_sym: u32,
 		}
 	}
 
-	ci_idx := program_table_add(p, .Closures, &p.closure_count)
 	tsid := module_add_symbol(p, module_index, Symbol_Info {
 			kind       = .Proc,
 			name       = tname,
@@ -5172,6 +5209,10 @@ ensure_closure_thunk :: proc(p: ^Program, closure_tid: Type_Id, target_sym: u32,
 			kind_data = {procedure = {first_local = first_loc, local_count = fpt.field_count, closure_info_id = ci_idx + 1}},
 			checked   = true,
 		})
+	if tsid == 0 {
+		p.local_count = first_loc
+		return 0
+	}
 	p.closures[ci_idx] = Closure_Info {
 		proc_sym         = tsid,
 		env_type         = TYPE_INVALID,
@@ -5183,6 +5224,7 @@ ensure_closure_thunk :: proc(p: ^Program, closure_tid: Type_Id, target_sym: u32,
 		closure_type     = comptime_id,
 		plain_proc_type  = plain_tid,
 	}
+	p.closure_count += 1
 	return tsid
 }
 

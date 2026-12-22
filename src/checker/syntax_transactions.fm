@@ -1,0 +1,218 @@
+#module checker
+
+#import "std:collections"
+#import "std:lang/parser"
+#import "std:lang/source"
+#import "std:memory"
+#import "std:os"
+#import "std:slice"
+#import "std:sort"
+
+track_syntax_uses :: proc(program: ^Program) -> bool {
+	if !program.syntax_loaded || program.thread_count != 1 do return false
+	program.syntax_uses = memory.arena_allocate_slice(program.arena, []u32, int(program.syntax_file_count)) or_return
+	program.syntax_local_bindings.allocator = memory.arena_allocator(program.arena)
+
+	for file, slot in program.files[:program.syntax_file_count] {
+		if !file.source_input do continue
+		program.syntax_uses[slot] = memory.arena_allocate_slice(program.arena, u32, len(file.ast.tokens)) or_return
+	}
+
+	return true
+}
+
+@(private)
+eval_bound_constant :: proc(program: ^Program, file: File_Id, node, symbol: u32) -> (value: i64, ok: bool) {
+	value, ok = eval_const_symbol(program, symbol)
+	if ok do syntax_record_use(program, file, node, symbol)
+	return
+}
+
+@(private)
+syntax_record_use :: proc(program: ^Program, file: File_Id, node, symbol: u32, qualifier := false) {
+	if len(program.syntax_uses) == 0 || program.checking_probe || u32(file) >= program.file_count do return
+	source := program.files[file]
+	origin := source.origin_file
+	if u32(origin) >= u32(len(program.syntax_uses)) || node >= source.ast.node_count do return
+	// Specializations clone nodes but share the original token table.
+	if raw_data(source.ast.tokens) != raw_data(program.files[origin].ast.tokens) do return
+	entries := program.syntax_uses[origin]
+	use     := source.ast.nodes[node]
+	token   := use.a - 1 if qualifier else use.token
+	if int(token) >= len(entries) do return
+	binding := symbol
+	if symbol != 0 && symbol < program.symbol_count && program.symbols[symbol].kind == .Type {
+		// The checker consumes the final type. The editor needs the immediate declaration, even for an alias with the same spelling.
+		name        := node_tok_text(program, file, token)
+		declaration := u32(0)
+		if !qualifier && ((use.kind == .Type_Named && use.a != 0) || (use.kind == .Expr_Selector && use.a != parser.NO_NODE)) {
+			prefix        := use.a - 1 if use.kind == .Type_Named else source.ast.nodes[use.a].token
+			module, found := lookup_import(program, file, node_tok_text(program, file, prefix), mark_used = false)
+			if found do declaration = lookup_module_declaration(program, module, name)
+		} else {
+			declaration = lookup_file_declaration(program, source.module_index, file, name)
+		}
+		if declaration != 0 && resolve_symbol_alias(program, declaration) == symbol do binding = declaration
+	}
+	if entries[token] == 0 do entries[token] = binding
+	else if entries[token] != binding do entries[token] = SYNTAX_AMBIGUOUS_NODE
+}
+
+// The index borrows its names from the unchecked graph. It survives the checking arena.
+Syntax_Index :: struct {
+	@(private) queries: ^Semantic_Queries,
+	items:    []source.Scalar,
+	bindings: Syntax_Bindings,
+	@(private) scope: Syntax_Scope,
+	@(private = "file") entry: u64,
+	@(private = "file") integers: int,
+}
+
+syntax_index :: proc(frozen: ^Frozen_Syntax, program: ^Program, arena: ^memory.Arena, previous: ^Syntax_Index = nil) -> (index: Syntax_Index, ok: bool) {
+	allocator := memory.arena_allocator(arena)
+	if program.entry_symbol == 0 do return
+	entry      := &program.symbols[program.entry_symbol]
+	index.entry = syntax_procedure_identity(frozen, entry.file_index, entry.decl_node)
+	base: ^Frozen_Syntax
+	if previous != nil && len(source.relocation_entries(frozen.relocations)) == 0 &&
+	len(source.relocation_entries(previous.scope.graph.relocations)) == 0 {
+		base = &previous.scope.graph
+	}
+	renamed       := previous if syntax_rename_child(frozen, base) else nil
+	index.bindings = syntax_bindings(frozen, program, allocator, renamed) or_return
+	index.scope    = syntax_scope_index(frozen, program, index.bindings, arena, renamed) or_return
+	if renamed != nil {
+		// Renames preserve literal IDs and values. Merge the two ordered streams even if a declaration became inactive.
+		declarations  := index.bindings.declarations
+		index.integers = previous.integers
+		index.items    = memory.arena_allocate_slice_uninitialized(arena, source.Scalar, index.integers + len(declarations)) or_return
+		cursor        := 0
+
+		for item in previous.items {
+			if item.kind != .Expr_Int do continue
+
+			for len(declarations) != 0 && declarations[0].id < item.id {
+				index.items[cursor] = declarations[0]
+				declarations        = declarations[1:]
+				cursor += 1
+			}
+
+			index.items[cursor] = item
+			cursor += 1
+		}
+
+		_ = copy(index.items[cursor:], declarations)
+		index.queries = finish_semantic_queries(program)
+		return index, true
+	}
+	literals     := changed_syntax_expressions(frozen, base, allocator) or_return
+	declarations := index.bindings.declarations
+	capacity     := len(literals) + len(declarations)
+	if base != nil do capacity += previous.integers
+	index.items    = memory.arena_allocate_slice_uninitialized(arena, source.Scalar, capacity) or_return
+	index.integers = copy(index.items, literals)
+	if base != nil {
+		for item in previous.items {
+			if item.kind != .Expr_Int do continue
+			slot := int(source.identity_file_number(item.id)) - 1
+			if slot < 0 || !shared_syntax_file(frozen, base, slot) do continue
+			index.items[index.integers] = item
+			index.integers += 1
+		}
+	}
+	index.items = index.items[:index.integers + len(declarations)]
+	_ = copy(index.items[index.integers:], declarations)
+	sort.sort_slice(index.items, source.scalar_id_less)
+	index.queries = finish_semantic_queries(program)
+	return index, true
+}
+
+// Only surviving IDs carry scalar changes. Replay accounts for all inserted and retired nodes.
+syntax_child_items :: proc(child: ^Frozen_Syntax, parent: ^Syntax_Index, items: []source.Scalar, allocator: Allocator) -> bool {
+	if len(items) != len(parent.items) do return false
+	literals := changed_syntax_expressions(child, &parent.scope.graph, allocator) or_return
+	next     := 0
+
+	for original, slot in parent.items {
+		items[slot] = original
+		if original.kind == .Expr_Int {
+			for next < len(literals) && literals[next].id < original.id do next += 1
+
+			if next < len(literals) && literals[next].id == original.id do items[slot] = literals[next]
+		} else {
+			items[slot].name = syntax_name_at(child, original.id) or_return
+		}
+	}
+
+	return true
+}
+
+// Expand a declaration change to the original bound tokens, including uses in other files.
+apply_syntax_items :: proc(frozen: ^Frozen_Syntax, index: ^Syntax_Index, items: []source.Scalar, arena: ^memory.Arena) -> (renamed, ok: bool) {
+	if len(index.items) != len(items) do return
+	allocator := memory.arena_allocator(arena)
+	storage   := memory.growing_arena_make(os.heap_allocator())
+	defer memory.growing_arena_destroy(&storage)
+	temporary := memory.growing_arena_allocator(&storage)
+	names     := collections.Array(source.Scalar) {allocator = temporary}
+	// Splices and replay can change the graph while retaining the original scalar list.
+	files := frozen.snapshot.graph.files
+	base  := index.scope.graph.snapshot.graph.files
+	check_literals := len(files) != len(base) || raw_data(files) != raw_data(base) ||
+	len(source.relocation_entries(frozen.relocations)) != 0 ||
+	len(source.relocation_entries(index.scope.graph.relocations)) != 0
+
+	for item, slot in items {
+		original := index.items[slot]
+		if item.id != original.id || item.kind != original.kind || item.type_alias != original.type_alias do return
+		if item.kind == .Expr_Int {
+			if item.name != "" do return
+			if item.value != original.value do check_literals = true
+		} else if item.name != original.name {
+			if item.id == index.entry do return
+			if collections.array_append(&names, item) != .None do return
+		}
+	}
+
+	candidate := frozen^
+	if check_literals {
+		literals, error := memory.make_slice_non_zeroed(source.Scalar, index.integers, temporary)
+		if error != .None do return
+		next := 0
+
+		for item in items {
+			if item.kind != .Expr_Int do continue
+			literals[next] = item
+			next += 1
+		}
+
+		if !apply_syntax_expressions(&candidate, literals, allocator, temporary) do return
+	}
+	if names.count != 0 {
+		// Only the declaration prefix stays sorted as we append occurrences.
+		declarations := names.count
+
+		for reference in index.bindings.references {
+			// A token with conflicting bindings has no unique scope target.
+			if !source.identity_is_valid(reference.target) || source.identity_is_token(reference.target) do return
+			if syntax_scope_target(&index.scope, reference.id) != reference.target {
+				_ = source.scalar_index(index.bindings.declarations, reference.target) or_return
+			}
+			slot := source.scalar_index(names.data[:declarations], reference.target) or_continue
+			item := source.Scalar {id = reference.id, name = names.data[slot].name}
+			if collections.array_append(&names, item) != .None do return
+		}
+
+		replacements := names.data[:names.count]
+		sort.heap_sort(replacements, source.scalar_id_less)
+		if !apply_syntax_names(&candidate, replacements, allocator, temporary) do return
+	}
+	candidate.splices = nil
+	frozen^ = candidate
+	return names.count != 0, true
+}
+
+syntax_bindings_preserved :: proc(original: ^Syntax_Index, items: []source.Scalar, checked: ^Syntax_Index) -> bool {
+	return original.entry == checked.entry && slice.equal(items, checked.items) &&
+	slice.equal(original.bindings.references, checked.bindings.references)
+}

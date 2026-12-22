@@ -1,0 +1,205 @@
+#module commands
+
+#import "std:encoding/json"
+#import "std:hash/blake3"
+#import "std:lang/source/codec"
+#import "std:lang/source/query"
+#import "std:memory"
+#import "std:os"
+#import "std:storage/database"
+#import "std:storage/objects"
+#import "std:strings"
+#import "std:text/strconv"
+#import "../checker"
+#import "std:lang/source/workspace"
+
+@(private = "file")
+Inspection_Count :: struct {
+	name:  string,
+	value: int,
+}
+
+@(private = "file")
+inspect_counts :: proc(output: ^strings.Builder, writer: ^json.Writer, counts: []Inspection_Count) -> bool {
+	if writer != nil {
+		for count in counts {
+			if json.write_key(writer, count.name) != .None || json.write_int(writer, i64(count.value)) != .None do return false
+		}
+
+		return true
+	}
+
+	buffer: [32]u8
+
+	for count, index in counts {
+		number := strconv.format_u64(buffer, u64(count.value)) or_return
+		parts  := [4]string { "  " if index != 0 else "", count.name, ": ", number }
+
+		for part in parts {
+			_, error := strings.builder_write_string(output, part)
+			if error != .None do return false
+		}
+	}
+
+	return strings.builder_write_byte(output, '\n') == .None
+}
+
+@(private)
+inspect_selected_file :: proc(options: Source_Options, streams: Streams, arena: ^memory.Arena) -> Source_Result {
+	number, parsed := strconv.parse_int(options.file_number, 10)
+	if !parsed || number <= 0 do return source_failure(streams, options.file_number, "expected a positive file number: ", 2)
+	file, error := os.open(options.input, {.Read})
+	if error != .None do return source_failure(streams, options.input, "cannot open source database: ")
+	defer _ = os.close(file)
+	length, size_error := os.file_size(file)
+	if size_error != .None || length <= 0 do return source_failure(streams, options.input, "invalid source database size: ")
+	allocator       := memory.arena_allocator(arena)
+	index, verified := database.open_selective(file, int(length), options.index_digest, allocator)
+	if !verified do return source_failure(streams, options.input, "invalid database index or incorrect index digest: ")
+	defer database.destroy_selective(&index, allocator)
+	path, value, valid := checker.selected_syntax(&index, number, arena)
+	if !valid do return source_failure(streams, options.file_number, "invalid or absent database file number: ")
+	declarations, expressions, returns := query.count_code(&value)
+	output      := strings.builder_make(256, allocator)
+	json_writer := json.writer_make_builder(&output)
+	writer: ^json.Writer
+	if streams.format == .Json {
+		writer = &json_writer
+		if json.write_object_begin(writer) != .None || json.write_key(writer, "path") != .None ||
+		json.write_string(writer, path) != .None do return {exit_code = arena_failed(streams)}
+	} else {
+		artifact(streams, path)
+		artifact(streams, "\n")
+	}
+	if !inspect_counts(&output, writer, { { "file_number", number }, { "nodes", len(value.nodes) }, { "tokens", len(value.tokens) },
+			{"declarations", declarations}, {"binary_expressions", expressions}, {"returns", returns}}) do return {exit_code = arena_failed(streams)}
+	if writer != nil && (json.write_object_end(writer) != .None || strings.builder_write_byte(&output, '\n') != .None) do return { exit_code = arena_failed(streams) }
+	artifact(streams, strings.to_string(&output))
+	return {}
+}
+
+@(private)
+inspect_database :: proc(options: Source_Options, streams: Streams, arena: ^memory.Arena) -> Source_Result {
+	allocator := memory.arena_allocator(arena)
+	data      := objects.read_bounded(options.input, database.MAXIMUM_SIZE, allocator)
+	if len(data) == 0 do return source_failure(streams, options.input, "cannot read source database: ")
+	entries, ok := database.open_ordered_hex(data, options.syntax_digest, allocator)
+	if !ok || len(entries) == 0 do return source_failure(streams, options.input, "invalid source database or digest: ")
+
+	SYNTAX_ROLE :: int(codec.SYNTAX_KIND)
+	roles: [query.SOURCE_ROLE_LIMIT]query.Role_Statistics
+	compressed, saved := 0, 0
+	nodes, tokens, declarations, binary_expressions, returns: int
+
+	for entry in entries {
+		memory.arena_scope(arena)
+		encoded := entry.data
+		object, inspected := query.inspect_object(encoded, entry.key)
+		if !inspected do return source_failure(streams, options.input, "invalid source object role: ")
+		role := int(object.role)
+		query.count_object(&roles[role], object)
+		if object.logical_bytes > object.stored_bytes {
+			compressed += 1
+			saved      += object.logical_bytes - object.stored_bytes
+		}
+		if role != SYNTAX_ROLE do continue
+
+		value, failure := codec.decode_syntax(encoded, entry.key, allocator)
+		if failure == .Allocation_Failed do return { exit_code = arena_failed(streams) }
+		if failure != .None do return source_failure(streams, options.input, "invalid syntax object: ")
+		nodes  += len(value.nodes)
+		tokens += len(value.tokens)
+		definitions, expressions, statements := query.count_code(&value)
+		declarations       += definitions
+		binary_expressions += expressions
+		returns += statements
+	}
+
+	files := roles[int(codec.Metadata.File)].objects
+	program, head, opened := workspace.open_catalog(entries)
+	branch: string
+	if !opened || !workspace.verify_data(data, &head, allocator, &branch) || !checker.valid_file_directory(program, files) do return source_failure(streams, options.input, "invalid file directory or history in ")
+	digest, verified := database.index_digest(data)
+	if !verified do return source_failure(streams, options.input, "invalid database index: ")
+	index_pin := blake3.digest_hex(digest)
+	if files == 0 || files != roles[SYNTAX_ROLE].objects do return source_failure(streams, options.input, "expected one syntax object per file: ")
+
+	output      := strings.builder_make(1024, allocator)
+	json_writer := json.writer_make_builder(&output)
+	writer: ^json.Writer
+	if streams.format == .Json {
+		writer = &json_writer
+		_      = json.write_object_begin(writer)
+		_      = json.write_key(writer, "index_digest")
+		_      = json.write_string(writer, string(index_pin[:]))
+	} else {
+		artifact(streams, "index_digest: ")
+		artifact(streams, string(index_pin[:]))
+		artifact(streams, "\n")
+	}
+	if writer != nil do inspection_json_text(writer, "branch", branch)
+	else {
+		artifact(streams, "branch: ")
+		artifact(streams, branch)
+		artifact(streams, "\n")
+	}
+	if head.operation != (blake3.Digest {}) {
+		fields := ["change_id", "revision", "parent", "second_parent", "program", "workspace", "draft_id"]
+		keys   := [head.change.id, head.address, head.revision.parent, head.revision.second_parent, head.revision.snapshot, head.operation, head.draft.id]
+
+		for key, index in keys {
+			if key == (blake3.Digest {}) && (fields[index] == "change_id" || fields[index] == "draft_id") do continue
+			hex := blake3.digest_hex(key)
+			if writer != nil do inspection_json_text(writer, fields[index], string(hex[:]))
+			else {
+				artifact(streams, fields[index])
+				artifact(streams, ": ")
+				artifact(streams, string(hex[:]))
+				artifact(streams, "\n")
+			}
+		}
+
+		if head.change.id != (blake3.Digest {}) {
+			if writer != nil do inspection_json_text(writer, "description", head.change.description)
+			else {
+				artifact(streams, "description: ")
+				artifact(streams, head.change.description)
+				artifact(streams, "\n")
+			}
+		}
+		if head.draft.sequence != 0 {
+			if writer != nil {
+				if json.write_key(writer, "draft_sequence") != .None || json.write_uint(writer, head.draft.sequence) != .None do return { exit_code = arena_failed(streams) }
+			} else {
+				buffer: [32]u8
+				number, formatted := strconv.format_u64(buffer, head.draft.sequence)
+				if !formatted do return { exit_code = arena_failed(streams) }
+				artifact(streams, "draft_sequence: ")
+				artifact(streams, number)
+				artifact(streams, "\n")
+			}
+		}
+	}
+	if !inspect_counts(&output, writer, { { "bytes", len(data) }, { "objects", len(entries) }, { "files", files }, { "nodes", nodes },
+			{"tokens", tokens}, {"declarations", declarations}, {"binary_expressions", binary_expressions}, {"returns", returns}}) do return {exit_code = arena_failed(streams)}
+	if !inspect_counts(&output, writer, { { "compressed_objects", compressed }, { "active_bytes_saved", saved } }) do return { exit_code = arena_failed(streams) }
+	if writer != nil {
+		_ = json.write_key(writer, "roles")
+		_ = json.write_array_begin(writer)
+	}
+
+	for totals, role in roles {
+		if totals.objects == 0 do continue
+		if writer != nil do _ = json.write_object_begin(writer)
+		if !inspect_counts(&output, writer, { { "role", role }, { "objects", totals.objects }, { "bytes", totals.bytes },
+				{"compressed_objects", totals.compressed}, {"active_bytes_saved", totals.saved}}) do return {exit_code = arena_failed(streams)}
+		if writer != nil do _ = json.write_object_end(writer)
+	}
+
+	if writer != nil {
+		_ = json.write_array_end(writer)
+		if json.write_object_end(writer) != .None || strings.builder_write_byte(&output, '\n') != .None do return { exit_code = arena_failed(streams) }
+	}
+	artifact(streams, strings.to_string(&output))
+	return {}
+}

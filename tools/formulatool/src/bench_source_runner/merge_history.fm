@@ -1,0 +1,80 @@
+#module bench_source_runner
+
+#import "std:lang/source/workspace"
+#import "std:collections"
+#import "std:format"
+#import "std:hash/blake3"
+#import "std:lang/source/codec"
+#import "std:memory"
+#import "std:os"
+#import "std:storage/database"
+
+@(private = "file")
+append_revision :: proc(tails: []database.Catalog_Tail, position: int, arena: ^memory.Arena, second: blake3.Digest = {}) -> bool {
+	previous := tails[position - 1].entries
+	_, head  := workspace.open_catalog(previous) or_return
+	records  := collections.array_make(database.Entry, workspace.TAIL_WIDTH, memory.arena_allocator(arena))
+	if collections.array_append(&records, previous[0]) != .None do return false
+	change := codec.Named_Change {id = head.operation, description = "Edit"}
+	if !workspace.append_head(&records, { .change, parent = head.address, previous = head.operation, second_parent = second }, memory.arena_allocator(arena)) do return false
+	tails[position].entries = collections.array_to_slice(&records)
+	return true
+}
+
+// Each round forks two commits, merges them on main and advances topic to that merge.
+@(private = "file")
+merge_history :: proc(rounds: int, arena: ^memory.Arena) -> (tails: []database.Catalog_Tail, ok: bool) {
+	tails = memory.arena_allocate_slice(arena, database.Catalog_Tail, 2 + 6 * rounds) or_return
+
+	for &tail, index in tails do tail.end = index + 1
+
+	data, key, failure := codec.encode_metadata(.Program, transmute([]u8) string("Fixture"), memory.arena_allocator(arena))
+	if failure != .None do return
+	tails[0].entries    = memory.arena_allocate_slice(arena, database.Entry, 1) or_return
+	tails[0].entries[0] = {key, data}
+	tails[1].entries    = workspace.branch_entries(tails[0].entries, {}, "topic", .Create, memory.arena_allocator(arena)) or_return
+
+	for round in 0..<rounds {
+		start := 2 + round * 6
+		if !append_revision(tails, start, arena) do return
+		topic  := tails[start].entries
+		_, tip := workspace.open_catalog(topic) or_return
+		tails[start + 1].entries = workspace.branch_entries(tails[start - 1].entries, tip.operation, "main", .Switch, memory.arena_allocator(arena)) or_return
+		if !append_revision(tails, start + 2, arena) || !append_revision(tails, start + 3, arena, tip.address) do return
+		merged  := tails[start + 3].entries
+		_, head := workspace.open_catalog(merged) or_return
+		tails[start + 4].entries = workspace.branch_entries(topic, head.operation, "topic", .Switch, memory.arena_allocator(arena)) or_return
+		_, selected := workspace.open_catalog(tails[start + 4].entries) or_return
+		tails[start + 5].entries = workspace.branch_entries(merged, selected.operation, "main", .Fast_Forward, memory.arena_allocator(arena)) or_return
+	}
+
+	return tails, true
+}
+
+measure_merge_history :: proc() -> bool {
+	for rounds in int.[32, 256, 1024] {
+		arena := os.arena_reserve((2 + 6 * rounds) * 4096) or_return
+		defer os.arena_release(arena)
+		tails   := merge_history(rounds, &arena) or_return
+		_, last := workspace.open_catalog(tails[len(tails) - 1].entries) or_return
+		heap    := os.heap_allocator()
+		tracker := memory.tracking_allocator_make(heap, heap)
+		defer memory.tracking_allocator_destroy(&tracker)
+		_, verified := workspace.verify_history(tails, last.operation, memory.tracking_allocator(&tracker))
+		if !verified || tracker.live_count != 0 || tracker.bad_free_count != 0 do return false
+		format.println("Verify {} merges and {} fast-forwards: {} allocated bytes, {} peak bytes", rounds, rounds, tracker.allocated_bytes, tracker.peak_bytes)
+		samples: [TRIALS]Times
+
+		for trial in 0..<WARMUPS + TRIALS {
+			start    := os.monotonic_nanoseconds()
+			_, valid := workspace.verify_history(tails, last.operation, heap)
+			stop     := os.monotonic_nanoseconds()
+			if !valid || start < 0 || stop < start do return false
+			if trial >= WARMUPS do samples[trial - WARMUPS][.History] = stop - start
+		}
+
+		if !print_samples("Verify catalog tails", samples, { { .History, "verify_history_ns" } }) do return false
+	}
+
+	return true
+}

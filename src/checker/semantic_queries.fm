@@ -1,0 +1,641 @@
+#module checker
+
+#import "std:collections"
+#import "std:hash/blake3"
+#import "std:lang/parser"
+#import "std:memory"
+#import "std:sort"
+
+Semantic_Query_Stats :: struct {
+	serial_hints:         int,
+	iteration_conditions: int,
+	reused_template_trees: int,
+	generic_declarations, generic_arguments: int,
+	effect_plans:         int,
+	prepared_templates:   int,
+	parallel_transfers:   int,
+	parallel_copy_bodies: int,
+	parallel_expansion_bodies, parallel_expansions: int,
+	prepared_iterations:  int,
+	repeated_calls:       int,
+	inference_plans:      int,
+	expansion_signatures: int,
+	projection_bodies:    int,
+	specialization_signatures, specialization_bodies: int,
+	wave_attempts, wave_deferred: [2]int,
+	wave_nanoseconds:     [2]i64,
+	invalidated_by_token: int,
+	invalidated_by_binding, invalidated_by_signature: int,
+	skipped_rule_pairs:   int,
+	skipped_loop_scans:   int,
+	reused_rename_bodies: int,
+	loops:         int,
+	skipped_scans: int,
+	constants:     int,
+	branches, writes:        int,
+	calls, locals, prefixes: int,
+	bodies, parameters, contexts, comparisons: int,
+	reused, invalidated, conditions, returns:  int,
+}
+
+@(private)
+Semantic_Observation :: struct {
+	defined, present, resource: bool,
+	text: string,
+}
+
+@(private)
+Semantic_Answer :: struct {
+	signature:   Primitive_Signature,
+	operations:  []Semantic_Operation,
+	observation: Semantic_Observation,
+	expected, result, left, right: Type_Id,
+	value: i64,
+}
+
+@(private)
+Semantic_File :: struct {
+	integer_edit:    bool,
+	array_arguments: bool,
+	token_pairs:     ^Semantic_Token_Pairs,
+	first, end:      u32,
+	first_rejection, last_rejection, previous_rejection: u16,
+	unchanged:       bool,
+	renamed_offsets: []u32,
+	key:   blake3.Digest,
+	nodes: u32,
+}
+
+@(private)
+Semantic_Entry :: struct {
+	key:     u64,
+	details: ^Semantic_Answer,
+	expected, result, left, right: u8,
+	result_kind: u32,
+}
+
+#assert(TYPE_FIRST_USER <= 256)
+
+@(private)
+LOOP_SIGNATURE_REQUIRED :: u16(0x8000)
+
+@(private)
+Syntax_Rejection :: struct {
+	block, next: u16,
+}
+
+@(private)
+Semantic_Queries :: struct {
+	serial_bodies:        []u64,
+	expansion_plans:      []Expansion_Plan,
+	max_expansion_files:  u32,
+	template_syntax:      []^Template_Syntax,
+	generic_declarations: []^Generic_Declaration,
+	generic_arguments:    collections.Array(Generic_Arguments),
+	effect_sites:         collections.Array(u32),
+	effect_ranges:        collections.Array(Effect_Range),
+	reused_effect_plans:  Atomic(u32),
+	templates:        collections.Array(Template_Request),
+	bindings:         []Semantic_Binding,
+	dependencies:     []Semantic_Dependency,
+	indexed_integers: bool,
+	invalid_answers:  []bool,
+	replay_only:      bool,
+	rejections:       collections.Array(Syntax_Rejection),
+	graph:       ^Frozen_Syntax,
+	files:       []Semantic_File,
+	answers:     collections.Array(Semantic_Entry),
+	stats:       Semantic_Query_Stats,
+	arena:       ^memory.Arena,
+	arena_start: rawptr,
+}
+
+// Borrow a verified index only for this check. Body workers keep private counters.
+check_frozen :: proc(program: ^Program, graph: ^Frozen_Syntax, previous: ^Syntax_Index, arena: ^memory.Arena, stats: ^Semantic_Query_Stats, closed_executable := false) -> bool {
+	if stats != nil do stats^ = {}
+	if previous == nil || previous.queries == nil do return check_program(program, closed_executable = closed_executable)
+	if !prepare_queries(program, graph, previous, arena, true) do return false
+	defer {
+		if stats != nil do stats^ = semantic_query_stats(program)
+		program.semantic_queries = nil
+		program.previous_queries = nil
+	}
+	return check_program(program, closed_executable = closed_executable)
+}
+
+// Keep the answers in the index arena. The program and its loaded resources die before the next check.
+track_semantic_queries :: proc(program: ^Program, graph: ^Frozen_Syntax, previous: ^Syntax_Index, arena: ^memory.Arena) -> bool {
+	return prepare_queries(program, graph, previous, arena, false)
+}
+
+@(private = "file")
+prepare_queries :: proc(program: ^Program, graph: ^Frozen_Syntax, previous: ^Syntax_Index, arena: ^memory.Arena, replay_only: bool) -> bool {
+	if !program.syntax_loaded || (!replay_only && program.thread_count != 1) || program.semantic_queries != nil do return false
+	if len(graph.file_records) == 0 do return true
+	if len(graph.file_records) != int(program.syntax_file_count) do return false
+	queries      := memory.arena_allocate(arena, Semantic_Queries) or_return
+	queries.arena = arena
+	queries.replay_only = replay_only
+	queries.arena_start = raw_data(arena.buffer)
+	queries.graph       = graph
+	queries.templates.allocator         = memory.arena_allocator(arena)
+	queries.generic_arguments.allocator = memory.arena_allocator(arena)
+	queries.effect_sites.allocator      = memory.arena_allocator(arena)
+	queries.effect_ranges.allocator     = memory.arena_allocator(arena)
+	queries.answers.allocator    = memory.arena_allocator(arena)
+	queries.rejections.allocator = memory.arena_allocator(arena)
+	queries.files = memory.arena_allocate_slice(arena, Semantic_File, len(graph.file_records)) or_return
+	rename       := previous != nil && previous.queries != nil && syntax_rename_child(graph, &previous.scope.graph)
+	same_table   := replay_only && previous != nil && raw_data(graph.snapshot.graph.files) == raw_data(previous.scope.graph.snapshot.graph.files)
+
+	for entries, slot in graph.file_records {
+		file := &graph.snapshot.graph.files[slot]
+		if !file.source_input do continue
+		queries.files[slot].nodes = file.ast.node_count
+		if len(entries) != 0 do queries.files[slot].key = entries[len(entries) - 1].key
+	}
+
+	program.semantic_queries = queries
+	if previous != nil && previous.queries != nil {
+		before := &previous.scope.graph.snapshot.graph
+		if before.target_os == program.target_os && before.target_arch == program.target_arch &&
+		before.release_mode == program.release_mode && before.os_minimum == program.os_minimum {
+			program.previous_queries = previous.queries
+			integers := invalidate_integer_answers(queries, previous)
+
+			for &file, index in queries.files {
+				if index >= len(previous.queries.files) do break
+				prior := &previous.queries.files[index]
+				if file.nodes == 0 || file.nodes != prior.nodes do continue
+				file.unchanged = same_table || (file.key != (blake3.Digest {}) && file.key == prior.key)
+				if integers {
+					file.integer_edit = len(graph.integer_delta.tokens[index]) != 0
+					file.unchanged    = !file.integer_edit
+				}
+				if rename {
+					file.renamed_offsets = graph.rename_delta.offsets[index]
+					file.unchanged       = len(file.renamed_offsets) == 0
+				}
+				if replay_only {
+					if file.unchanged || rename || file.integer_edit {
+						if prior.array_arguments && program.thread_count > 1 {
+							_ = reserve_array_arguments(program, program.files[index])
+						}
+						file.end         = prior.end
+						file.token_pairs = prior.token_pairs
+					}
+				} else if file.unchanged || rename {
+					file.previous_rejection = prior.first_rejection
+				}
+			}
+
+			if replay_only do return true
+			_ = collections.array_reserve(&queries.answers, previous.queries.answers.count)
+			_ = collections.array_reserve(&queries.rejections, previous.queries.rejections.count)
+		}
+	}
+	return true
+}
+
+semantic_query_stats :: proc(program: ^Program) -> Semantic_Query_Stats {
+	if program.semantic_queries == nil do return {}
+	stats := program.semantic_queries.stats
+	stats.effect_plans = int(program.semantic_queries.reused_effect_plans.load(.Relaxed))
+	return stats
+}
+
+syntax_index_stats :: proc(index: ^Syntax_Index) -> Semantic_Query_Stats {
+	if index.queries == nil do return {}
+	stats := index.queries.stats
+	stats.effect_plans = int(index.queries.reused_effect_plans.load(.Relaxed))
+	return stats
+}
+
+@(private)
+remember_syntax_rejection :: proc(queries: ^Semantic_Queries, file: ^Semantic_File, block: u32, requires_loop_signature: bool) {
+	if block > 0xffff do return
+	key := u16(block)
+	if requires_loop_signature {
+		if file.nodes > u32(LOOP_SIGNATURE_REQUIRED) do return
+		key |= LOOP_SIGNATURE_REQUIRED
+	}
+	append_syntax_rejection(queries, file, key)
+}
+
+@(private = "file")
+append_syntax_rejection :: proc(queries: ^Semantic_Queries, file: ^Semantic_File, key: u16) {
+	// One-based links survive array growth and interleaved visits to other files.
+	if queries.rejections.count >= 0xffff do return
+	if collections.array_append(&queries.rejections, { block = key }) != .None do return
+	position := u16(queries.rejections.count)
+	if file.last_rejection == 0 {
+		file.first_rejection = position
+	} else {
+		queries.rejections.data[file.last_rejection - 1].next = position
+	}
+	file.last_rejection = position
+}
+
+@(private)
+semantic_query_allowed :: proc(p: ^Program, file: File_Id, node: u32) -> bool {
+	if (p.parallel_mode && !semantic_worker_node(p, file, node)) || p.in_codegen || p.waiting_mode || p.checking_probe || p.suppress_errors ||
+	p.computed_binding != nil || p.poly_binding_count != 0 || p.no_project_execution || p.active_profile_run != nil ||
+	p.error_count != 0 || p.table_full || node == parser.NO_NODE || u32(file) >= p.syntax_file_count do return false
+	source := p.files[file]
+	// No question about an inserted or specialized node belongs to the original file.
+	return source.source_input && source.origin_file == file && !source.has_decl_insert &&
+	node < p.semantic_queries.files[file].nodes && source.node_symbols[node] == 0
+}
+
+@(private = "file")
+semantic_entry_less :: proc(left, right: Semantic_Entry) -> bool {
+	return left.key < right.key
+}
+
+@(private)
+finish_semantic_queries :: proc(program: ^Program) -> ^Semantic_Queries {
+	queries := program.semantic_queries
+	if queries != nil {
+		program.semantic_queries = nil
+		program.previous_queries = nil
+		queries.graph = nil
+		entries      := collections.array_to_slice(&queries.answers)
+		sort.sort_slice(entries, semantic_entry_less)
+		sort.sort_slice(collections.array_to_slice(&queries.effect_ranges), effect_range_less)
+		sort.sort_slice(collections.array_to_slice(&queries.generic_arguments), generic_arguments_less)
+
+		// Tagged keys sort after all ordinary file and node pairs.
+		for entry, index in entries {
+			slot := entry.key >> 32
+			if slot >= u64(len(queries.files)) do break
+			file := &queries.files[slot]
+			if file.end == 0 do file.first = u32(index)
+			file.end = u32(index + 1)
+		}
+
+		queries.indexed_integers = index_semantic_dependencies(program, queries, entries)
+		queries.invalid_answers  = nil
+
+		for &file, index in queries.files {
+			file.renamed_offsets = nil
+			if file.nodes != 0 do file.array_arguments = len(program.files[index].array_slice_arguments) != 0
+		}
+	}
+	return queries
+}
+
+@(private)
+semantic_find :: proc(p: ^Program, file: File_Id, key: u64) -> (entry: ^Semantic_Entry, ok: bool) {
+	previous := p.previous_queries
+	if previous == nil || int(file) >= len(previous.files) do return
+	entries := collections.array_to_slice(&previous.answers)
+	first   := 0
+	if key >> 32 == u64(file) {
+		range := &previous.files[file]
+		if range.end == 0 do return
+		first   = int(range.first)
+		entries = entries[first:range.end]
+		if len(entries) == 1 && len(p.semantic_queries.invalid_answers) == 0 do return &entries[0], entries[0].key == key
+	}
+	position := sort.lower_bound(entries, Semantic_Entry {.key}, semantic_entry_less)
+	if position == len(entries) || entries[position].key != key do return
+	invalid := p.semantic_queries.invalid_answers
+	if len(invalid) != 0 && invalid[first + position] do return
+	return &entries[position], true
+}
+
+@(private = "file")
+semantic_previous :: proc(p: ^Program, file: File_Id, key: u64, expected: Type_Id, observation: Semantic_Observation, result_kind := u32(0), rename_preserved := false) -> (entry: ^Semantic_Entry, ok: bool) {
+	saved := semantic_find(p, file, key) or_return
+	input := &p.semantic_queries.files[file]
+	// Conditions and directives can read a default integer outside an operation trace.
+	integer_safe := input.integer_edit && key >> 32 == u64(file) && p.files[file].ast.nodes[u32(key)].kind != .Expr_Directive
+	if (!input.unchanged && !integer_safe && !rename_preserved) || Type_Id(saved.expected) != expected || saved.result_kind != result_kind {
+		p.semantic_queries.stats.invalidated += 1
+		return
+	}
+	if result_kind == 0 {
+		prior := saved.details.observation if saved.details != nil else Semantic_Observation {}
+		if prior != observation {
+			p.semantic_queries.stats.invalidated += 1
+			return
+		}
+	}
+	p.semantic_queries.stats.reused += 1
+	if rename_preserved do p.semantic_queries.stats.reused_rename_bodies += 1
+	return saved, true
+}
+
+@(private)
+semantic_save :: proc(p: ^Program, key: u64, answer: Semantic_Answer, result_kind := u32(0)) {
+	queries := p.semantic_queries
+	if queries.replay_only do return
+	stored := Semantic_Entry {.key, .result_kind, expected = u8(answer.expected), result = u8(answer.result), left = u8(answer.left), right = u8(answer.right)}
+	if len(answer.operations) != 0 || answer.value != 0 || answer.observation != (Semantic_Observation {}) {
+		details, allocated := memory.arena_allocate(queries.arena, Semantic_Answer)
+		if !allocated do return
+		details^ = answer
+		if !answer.observation.resource && len(answer.observation.text) != 0 {
+			copy, ok := memory.arena_clone_string(queries.arena, answer.observation.text)
+			if !ok do return
+			details.observation.text = copy
+		}
+		stored.details = details
+	}
+	_ = collections.array_append(&queries.answers, stored)
+}
+
+// A miss is an observation too. Recheck visibility after registration, including file-private names.
+@(private = "file")
+semantic_directive :: proc(p: ^Program, file: File_Id, node: u32) -> (observed: Semantic_Observation, ok: bool) {
+	source     := p.files[file]
+	expression := &source.ast.nodes[node]
+	if expression.kind != .Expr_Directive || expression.a == parser.NO_NODE || source.node_symbols[node] != 0 do return
+	directive := node_tok_text(p, file, expression.token)
+	if directive != "#defined" && directive != "#config" do return
+	name := node_tok_text(p, file, source.ast.nodes[expression.a].token)
+	observed.text, observed.present = lookup_define(p, name)
+	if directive == "#defined" {
+		observed.defined = observed.present || lookup_module_symbol_in_file(p, source.module_index, file, name) != 0
+	} else {
+		if expression.b == parser.NO_NODE || source.node_symbols[expression.b] != 0 do return
+		kind := source.ast.nodes[expression.b].kind
+		if kind != .Expr_Bool && kind != .Expr_Int do return
+	}
+	return observed, true
+}
+
+@(private)
+semantic_condition :: proc(p: ^Program, file: File_Id, check: Operand_Check, node: u32) -> (value: i64, ok: bool) {
+	if !semantic_query_allowed(p, file, node) do return evaluate_condition(p, file, check, node)
+	source     := p.files[file]
+	expression := &source.ast.nodes[node]
+	operand    := node
+	if expression.kind == .Expr_Unary && node_tok_text(p, file, expression.token) == "!" {
+		operand = expression.a
+	} else if expression.kind != .Expr_Directive {
+		return evaluate_condition(p, file, check, node)
+	}
+	observed, supported := semantic_directive(p, file, operand)
+	if !supported do return evaluate_condition(p, file, check, node)
+	key         := u64(file) << 32 | u64(node) | (u64(1) << 63)
+	diagnostics := p.diagnostic_count
+	if saved, hit := semantic_previous(p, file, key, TYPE_BOOL, observed); hit {
+		p.semantic_queries.stats.conditions += 1
+		value = saved.details.value if saved.details != nil else 0
+		ok    = true
+	} else {
+		value, ok = evaluate_condition(p, file, check, node)
+	}
+	if ok && p.error_count == 0 && p.diagnostic_count == diagnostics {
+		semantic_save(p, key, {observation = observed, expected = TYPE_BOOL, .value})
+	}
+	return
+}
+
+// A replay can run with a different unused-parameter policy from the original check.
+@(private)
+semantic_binding_read :: proc(body: ^Body_Checker, symbol: u32) {
+	if !body.warnings && (body.program.files[body.file_index].quality_mask & QUALITY_UNUSED_PARAMETER) == 0 do return
+	slot := flow_binding_of(body, symbol)
+	if slot != FLOW_NO_BINDING do body_binding_use(body, &body_bindings(body)[slot])
+}
+
+@(private = "file")
+semantic_field_comparison :: proc(body: ^Body_Checker, block, node: u32) -> bool {
+	p      := body.program
+	file   := body.file_index
+	source := p.files[file]
+	nodes  := source.ast.nodes
+	expression := nodes[node]
+	signature  := &p.types[body.proc_type]
+	if signature.field_count != 2 || body.using_count != 0 || expression.flags != 0 ||
+	!binary_is_comparison(source.ast.tokens[expression.token].kind) do return false
+	base := p.symbols[body.proc_symbol].kind_data.procedure.first_local
+	if p.local_count != base + 2 do return false
+	record := p.locals[base].type_id
+	if p.types[record].kind != .Struct || !p.types[record].layout_done do return false
+	operands := u32.[expression.a, expression.b]
+	member: string
+
+	for operand, index in operands {
+		selector := nodes[operand]
+		if selector.kind != .Expr_Selector || selector.a == parser.NO_NODE || selector.flags != 0 do return false
+		name  := nodes[selector.a]
+		local := &p.locals[base + u32(index)]
+		if name.kind != .Expr_Ident || !local.is_param || local.type_id != record || local.name == "_" ||
+		node_tok_text(p, file, name.token) != local.name do return false
+		field_name := node_tok_text(p, file, selector.token)
+		if index == 0 do member = field_name
+		else if field_name != member do return false
+	}
+
+	field := lookup_struct_field(p, record, member) or_return
+	type  := p.fields[field].type_id
+	if type >= TYPE_FIRST_USER || p.types[type].kind != .Int do return false
+	key := u64(file) << 32 | u64(node)
+	if saved, hit := semantic_previous(p, file, key, TYPE_BOOL, {}, u32(type), semantic_rename_preserves_procedure(body, block)); hit {
+		for operand, index in operands {
+			receiver := nodes[operand].a
+			source.node_symbols[receiver] = LOCAL_SYMBOL_BASE + base + u32(index)
+			semantic_binding_read(body, source.node_symbols[receiver])
+			source.node_types[receiver]  = record
+			source.node_symbols[operand] = field
+			source.node_types[operand]   = type
+		}
+
+		source.node_types[node] = TYPE_BOOL
+		p.semantic_queries.stats.bodies      += 1
+		p.semantic_queries.stats.comparisons += 1
+		if !p.semantic_queries.replay_only do _ = collections.array_append(&p.semantic_queries.answers, saved^)
+		return true
+	} else {
+		diagnostics := p.diagnostic_count
+		cycles      := p.cycle_count
+		check_stmt(body, block)
+		if p.error_count != 0 || p.diagnostic_count != diagnostics || p.table_full || p.cycle_count != cycles ||
+		body.hit_polymorphic_call || source.node_types[node] != TYPE_BOOL || source.node_symbols[node] != 0 do return true
+
+		for operand, index in operands {
+			receiver := nodes[operand].a
+			if source.node_symbols[receiver] != LOCAL_SYMBOL_BASE + base + u32(index) || source.node_types[receiver] != record ||
+			source.node_symbols[operand] != field || source.node_types[operand] != type do return true
+		}
+	}
+	semantic_save(p, key, {expected = TYPE_BOOL}, u32(type))
+	return true
+}
+
+@(private = "file")
+semantic_return_body :: proc(body: ^Body_Checker, block, node: u32, expected: Type_Id) -> bool {
+	p      := body.program
+	file   := body.file_index
+	source := p.files[file]
+	expression  := source.ast.nodes[node]
+	diagnostics := p.diagnostic_count
+	cycles      := p.cycle_count
+	observed: Semantic_Observation
+	left, right: u32
+	#partial switch expression.kind {
+	case .Expr_Int, .Expr_Bool, .Expr_String:
+	case .Expr_Binary:
+		left, right = expression.a, expression.b
+		if expected == TYPE_BOOL && source.ast.nodes[left].kind == .Expr_Selector do return semantic_field_comparison(body, block, node)
+		if source.ast.nodes[left].kind != .Expr_Int || source.ast.nodes[right].kind != .Expr_Int do return semantic_call_block(body, block)
+		if source.node_symbols[left] != 0 || source.node_symbols[right] != 0 do return false
+	case .Expr_Directive:
+		if node_tok_text(p, file, expression.token) == "#load" {
+			if expected != TYPE_STRING || expression.b != parser.NO_NODE || source.ast.nodes[expression.a].kind != .Expr_String do return false
+			// Even a hit must register the current resource with the program.
+			text, loaded := eval_const_string(p, file, node)
+			if !loaded do return false
+			// Borrow immutable graph bytes. The program's writable copy dies at the end of this check.
+			identifier := program_loaded_file_id(p, text)
+			if identifier == 0 || p.frozen_resources == nil do return false
+			data, found := frozen_resource_bytes(p.frozen_resources, p.loaded_files[identifier - 1].path)
+			if !found || string(data) != text do return false
+			observed = {resource = true, text = string(data)}
+		} else {
+			input, supported := semantic_directive(p, file, node)
+			if !supported do return false
+			observed = input
+			right    = expression.b
+		}
+	case:
+		return false
+	}
+	key := u64(file) << 32 | u64(node)
+	if saved, hit := semantic_previous(p, file, key, expected, observed, rename_preserved = semantic_rename_preserves_procedure(body, block)); hit {
+		p.semantic_queries.stats.returns += 1
+		p.semantic_queries.stats.bodies  += 1
+		source.node_types[node] = Type_Id(saved.result)
+		if left != 0 do source.node_types[left] = Type_Id(saved.left)
+		if right != 0 do source.node_types[right] = Type_Id(saved.right)
+		if saved.details == nil {
+			if !p.semantic_queries.replay_only do _ = collections.array_append(&p.semantic_queries.answers, saved^)
+		} else {
+			// A resource belongs to the current graph, even when its bytes match.
+			answer := saved.details^
+			answer.observation = observed
+			semantic_save(p, key, answer)
+		}
+		return true
+	}
+	check_stmt(body, block)
+	result := source.node_types[node]
+	if p.error_count != 0 || p.diagnostic_count != diagnostics || p.table_full || p.cycle_count != cycles ||
+	body.hit_polymorphic_call || result == TYPE_INVALID || result >= TYPE_FIRST_USER || source.node_symbols[node] != 0 do return true
+	answer := Semantic_Answer {observation = observed, .expected, .result}
+	if left != 0 do answer.left = source.node_types[left]
+	if right != 0 do answer.right = source.node_types[right]
+	if answer.left < TYPE_FIRST_USER && answer.right < TYPE_FIRST_USER &&
+	(left == 0 || source.node_symbols[left] == 0) && (right == 0 || source.node_symbols[right] == 0) do semantic_save(p, key, answer)
+	return true
+}
+
+// Return true only if this procedure has consumed the entire block, by replay or by an ordinary check.
+@(private)
+semantic_body :: proc(body: ^Body_Checker, block: u32) -> bool {
+	p    := body.program
+	file := body.file_index
+	if u32(file) >= p.syntax_file_count do return false
+	if p.parallel_mode && !semantic_worker_body(body, block) do return false
+	queries := p.semantic_queries
+	input   := &queries.files[file]
+	if queries.replay_only && input.end == 0 do return false
+	if input.previous_rejection != 0 {
+		prior := p.previous_queries.rejections.data[input.previous_rejection - 1]
+		// A rename keeps the same block numbering. A negative answer only selects the ordinary check.
+		if u32(prior.block) == block {
+			if !semantic_query_allowed(p, file, block) do return false
+			input.previous_rejection = prior.next
+			append_syntax_rejection(queries, input, prior.block)
+			queries.stats.skipped_scans += 1
+			return false
+		}
+		if input.nodes <= u32(LOOP_SIGNATURE_REQUIRED) && u32(prior.block) == (block | u32(LOOP_SIGNATURE_REQUIRED)) {
+			if !semantic_query_allowed(p, file, block) do return false
+			input.previous_rejection = prior.next
+			if !loop_signature_allowed(body) {
+				append_syntax_rejection(queries, input, prior.block)
+				queries.stats.skipped_loop_scans += 1
+				queries.stats.skipped_scans      += 1
+				return false
+			}
+		}
+	}
+	source := p.files[file]
+	nodes  := source.ast.nodes
+	root   := &nodes[block]
+	if root.kind != .Stmt_Block || root.flags != 0 || root.a == parser.NO_NODE do return false
+	statement := &nodes[root.a]
+	if statement.kind == .Stmt_If || statement.kind == .Stmt_Var_Decl || statement.kind == .Stmt_Expr {
+		return semantic_call_block(body, block)
+	}
+	if statement.kind != .Stmt_Return || statement.flags != 0 || statement.next != parser.NO_NODE do return false
+	node := statement.a
+	if node == parser.NO_NODE do return false
+	signature := &p.types[body.proc_type]
+	results   := signature.kind_data.procedure_returns
+	if results.count != 1 do return false
+	if nodes[node].kind == .Expr_Call do return semantic_call_block(body, block)
+	if nodes[node].kind == .Expr_Ident && results.type_id < TYPE_FIRST_USER do return semantic_call_block(body, block)
+	if !semantic_query_allowed(p, file, node) || nodes[node].next != parser.NO_NODE do return false
+	expected    := results.type_id
+	expression  := &nodes[node]
+	key         := u64(file) << 32 | u64(node)
+	diagnostics := p.diagnostic_count
+	cycles      := p.cycle_count
+	if expression.kind != .Expr_Ident && expression.kind != .Expr_Selector {
+		if expected < TYPE_BOOL || expected > TYPE_STRING do return false
+		return semantic_return_body(body, block, node, expected)
+	}
+	binding: u32
+	primitive    := expected
+	context_read := expression.kind == .Expr_Selector
+	if context_read {
+		if body.in_pure_proc || expression.a == parser.NO_NODE || nodes[expression.a].kind != .Expr_Context ||
+		p.context_type == TYPE_INVALID || expected < TYPE_BOOL || expected > TYPE_STRING do return false
+		field, found := lookup_struct_field(p, p.context_type, node_tok_text(p, file, expression.token))
+		if !found || p.fields[field].type_id != expected do return false
+		binding = field
+	} else {
+		if signature.field_count != 1 do return false
+		parameter := &p.fields[signature.first_field]
+		if parameter.type_id != expected || .Using in parameter.flags do return false
+		local := p.symbols[body.proc_symbol].kind_data.procedure.first_local
+		if local >= p.local_count do return false
+		current := &p.locals[local]
+		if current.type_id != expected || !current.is_param || current.name == "_" ||
+		current.name != node_tok_text(p, file, expression.token) do return false
+		binding = LOCAL_SYMBOL_BASE + local
+		type   := &p.types[expected]
+		if type.kind != .Slice && type.kind != .Pointer do return false
+		primitive = type.element_type
+		if primitive < TYPE_BOOL || primitive > TYPE_STRING do return false
+	}
+	// The binding and generated types come from this program. The old answer proves only the return rule.
+	result_kind := u32(p.types[expected].kind)
+	if saved, hit := semantic_previous(p, file, key, primitive, {}, result_kind, semantic_rename_preserves_procedure(body, block)); hit {
+		source.node_types[node]   = expected
+		source.node_symbols[node] = binding
+		if context_read {
+			source.node_types[expression.a] = p.context_type
+			record_context_read(body, nodes[expression.a].token)
+			queries.stats.contexts += 1
+		} else {
+			semantic_binding_read(body, binding)
+			queries.stats.parameters += 1
+		}
+		queries.stats.bodies += 1
+		if !p.semantic_queries.replay_only do _ = collections.array_append(&queries.answers, saved^)
+		return true
+	}
+	check_stmt(body, block)
+	if p.error_count == 0 && p.diagnostic_count == diagnostics && p.cycle_count == cycles &&
+	!body.hit_polymorphic_call && source.node_types[node] == expected && source.node_symbols[node] == binding &&
+	(!context_read || (body.saw_context_read && source.node_types[expression.a] == p.context_type)) {
+		semantic_save(p, key, {expected = primitive}, result_kind)
+	}
+	return true
+}

@@ -1,0 +1,216 @@
+#module commands
+
+source_model :: #import "std:lang/source"
+#import "std:encoding/json"
+#import "std:memory"
+#import "std:strings"
+#import "std:text/strconv"
+#import "../structured"
+#import "../checker"
+
+@(private)
+Reach_Source :: struct {
+	document: structured.Document,
+	graph:    ^checker.Frozen_Syntax,
+	bindings: checker.Syntax_Bindings,
+}
+
+@(private = "file")
+reach_item :: proc(source: Reach_Source, slot: int) -> source_model.Scalar {
+	if source.graph != nil do return source.bindings.declarations[slot]
+	declaration := source.document.declarations[slot]
+	return {id = declaration.id, name = declaration.name}
+}
+
+@(private)
+source_reach :: proc(source: Reach_Source, snapshot: string, id: u64, callers: bool, depth: int, streams: Streams, allocator: Allocator) -> Source_Result {
+	relation := structured.Relation.Callers if callers else structured.Relation.Dependencies
+	result: structured.Reach_Result
+	error: structured.Reach_Error
+	if source.graph == nil {
+		result, error = structured.reach(source.document, id, relation, depth, allocator)
+	} else {
+		result, error = structured.reach_bindings(source.bindings.declarations, source.bindings.references, id, relation, depth, allocator)
+	}
+	switch error {
+	case .None:
+	case .Unknown_Declaration:
+		buffer: [20]u8
+		identifier, _ := strconv.format_u64(buffer, id)
+		command_error(streams, {problem = .Operation, detail = "unknown declaration ID: ", subject = identifier})
+		return {exit_code = 1}
+	case .Invalid_Document:
+		command_error(streams, {problem = .Operation, detail = "cannot trace snapshot: ", subject = snapshot})
+		return {exit_code = 1}
+	case .Invalid_Depth:
+		command_error(streams, {problem = .Operation, detail = "expected a non-negative depth for ", subject = "source trace"})
+		return {exit_code = 2}
+	case .Allocation:
+		return {exit_code = arena_failed(streams)}
+	}
+	defer memory.free_slice(result.entries, allocator)
+	// Breadth-first order puts a deepest entry last.
+	path_length := result.entries[len(result.entries) - 1].depth + 1
+	storage, storage_error := memory.make_slice_non_zeroed(int, path_length, allocator)
+	if storage_error != .None do return { exit_code = arena_failed(streams) }
+	defer memory.free_slice(storage, allocator)
+	output := strings.builder_make(0, allocator)
+	defer strings.destroy(&output)
+	direction := "callers" if callers else "dependencies"
+	written   := false
+	if streams.format == .Json {
+		written = source_reach_json(&output, source, snapshot, direction, depth, result, storage)
+	} else {
+		written = source_reach_text(&output, source, snapshot, direction, depth, callers, result, storage)
+	}
+	if !written do return { exit_code = arena_failed(streams) }
+	artifact(streams, strings.to_string(&output))
+	return {}
+}
+
+@(private)
+source_qualifier :: proc(source: Reach_Source, slot: int) -> (owner, separator: string) {
+	if source.graph != nil {
+		_, path := checker.syntax_origin(source.graph, source.bindings.declarations[slot].id)
+		return path, ":"
+	}
+	document := source.document
+	switch document.mode {
+	case .File: return document.module_name, "."
+	case .Project: return document.units[structured.unit_index(document, slot)].module_name, "."
+	case .Module: return document.units[structured.unit_index(document, slot)].path, ":"
+	}
+	return "", ""
+}
+
+@(private = "file")
+source_reach_path :: proc(entries: []structured.Reach_Entry, index: int, storage: []int) -> []int {
+	path    := storage[:entries[index].depth + 1]
+	current := index
+
+	for position := len(path) - 1; position >= 0; position -= 1 {
+		path[position] = current
+		current        = entries[current].parent
+	}
+
+	return path
+}
+
+@(private)
+source_json_declaration :: proc(writer: ^json.Writer, source: Reach_Source, slot: int) {
+	declaration := reach_item(source, slot)
+	buffer: [20]u8
+	identifier, _ := strconv.format_u64(buffer, declaration.id)
+	inspection_json_text(writer, "id", identifier)
+	if source.graph != nil {
+		module, path := checker.syntax_origin(source.graph, declaration.id)
+		inspection_json_text(writer, "module", module)
+		inspection_json_text(writer, "file", path)
+	} else {
+		document := source.document
+		owner, _ := source_qualifier(source, slot)
+		inspection_json_text(writer, "module", document.module_name if document.mode == .Module else owner)
+		if document.mode != .File {
+			inspection_json_text(writer, "file", document.units[structured.unit_index(document, slot)].path)
+			inspection_json_text(writer, "scope", "file" if document.declarations[slot].file_private else "module")
+		}
+	}
+	kind := graph_kind(declaration)
+	if source.graph == nil do kind = source_kind(structured.declaration_kind(source.document.declarations[slot]))
+	inspection_json_text(writer, "kind", kind)
+	inspection_json_text(writer, "name", declaration.name)
+}
+
+@(private = "file")
+source_reach_json :: proc(output: ^strings.Builder, source: Reach_Source, snapshot, direction: string, depth: int, result: structured.Reach_Result, storage: []int) -> bool {
+	writer := json.writer_make_builder(output)
+	_       = json.write_object_begin(&writer)
+	inspection_json_text(&writer, "snapshot", snapshot)
+	inspection_json_text(&writer, "direction", direction)
+	_ = json.write_key(&writer, "depth")
+	_ = json.write_int(&writer, i64(depth))
+	_ = json.write_key(&writer, "truncated")
+	_ = json.write_bool(&writer, result.truncated)
+	_ = json.write_key(&writer, "root")
+	_ = json.write_object_begin(&writer)
+	source_json_declaration(&writer, source, result.entries[0].slot)
+	_ = json.write_object_end(&writer)
+	_ = json.write_key(&writer, "declarations")
+	_ = json.write_array_begin(&writer)
+	buffer: [20]u8
+
+	for index in 1..<len(result.entries) {
+		entry := result.entries[index]
+		_      = json.write_object_begin(&writer)
+		source_json_declaration(&writer, source, entry.slot)
+		_     = json.write_key(&writer, "depth")
+		_     = json.write_int(&writer, i64(entry.depth))
+		path := source_reach_path(result.entries, index, storage)
+		_     = json.write_key(&writer, "path")
+		_     = json.write_array_begin(&writer)
+
+		for step in path {
+			identifier, _ := strconv.format_u64(buffer, reach_item(source, result.entries[step].slot).id)
+			_ = json.write_string(&writer, identifier)
+		}
+
+		_ = json.write_array_end(&writer)
+		_ = json.write_key(&writer, "occurrences")
+		_ = json.write_array_begin(&writer)
+
+		for step in path[1:] {
+			occurrence, _ := strconv.format_u64(buffer, result.entries[step].occurrence)
+			_ = json.write_string(&writer, occurrence)
+		}
+
+		_ = json.write_array_end(&writer)
+		_ = json.write_object_end(&writer)
+	}
+
+	_ = json.write_array_end(&writer)
+	return json.write_object_end(&writer) == .None && strings.builder_write_byte(output, '\n') == .None
+}
+
+@(private = "file")
+source_reach_write :: proc(output: ^strings.Builder, parts: ..string) -> bool {
+	for part in parts {
+		if _, error := strings.builder_write_string(output, part); error != .None do return false
+	}
+
+	return true
+}
+
+@(private = "file")
+source_reach_text :: proc(output: ^strings.Builder, source: Reach_Source, snapshot, direction: string, depth: int, callers: bool, result: structured.Reach_Result, storage: []int) -> bool {
+	root  := result.entries[0].slot
+	start := reach_item(source, root)
+	root_buffer, depth_buffer: [20]u8
+	root_id, _ := strconv.format_u64(root_buffer, start.id)
+	limit, _   := strconv.format_u64(depth_buffer, u64(depth))
+	root_owner, root_separator := source_qualifier(source, root)
+	if !source_reach_write(output, "Snapshot ", snapshot, "\nTrace ", direction, " from ", root_owner,
+		root_separator, start.name, " (#", root_id, "), depth limit ", limit, "\n") do return false
+	identifier_buffer, occurrence_buffer: [20]u8
+
+	for index in 1..<len(result.entries) {
+		entry       := result.entries[index]
+		declaration := reach_item(source, entry.slot)
+		level, _    := strconv.format_u64(depth_buffer, u64(entry.depth))
+		owner, separator := source_qualifier(source, entry.slot)
+		if !source_reach_write(output, "  ", level, "  ", owner, separator, declaration.name, "  ") do return false
+
+		for step in source_reach_path(result.entries, index, storage) {
+			evidence := result.entries[step]
+			if step != 0 {
+				occurrence, _ := strconv.format_u64(occurrence_buffer, evidence.occurrence)
+				if !source_reach_write(output, " <-[" if callers else " -[", occurrence, "]- " if callers else "]-> ") do return false
+			}
+			identifier, _ := strconv.format_u64(identifier_buffer, reach_item(source, evidence.slot).id)
+			if !source_reach_write(output, identifier) do return false
+		}
+
+		if strings.builder_write_byte(output, '\n') != .None do return false
+	}
+
+	return source_reach_write(output, "Frontier: truncated\n" if result.truncated else "Frontier: complete\n")
+}

@@ -1,0 +1,618 @@
+#module structured_incremental
+
+source_edit :: #import "std:lang/source/edit"
+#import "formula:checker"
+#import "std:bytes"
+#import "std:hash/blake3"
+#import "std:lang/source/codec"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:slice"
+#import "std:storage/pack"
+#import "std:strings"
+#import "std:testing"
+
+INCREMENTAL_MAIN :: `#module application
+
+dependency :: #import "./dependency"
+main :: proc() -> int { return dependency.answer() + dependency.answer() + dependency.support() }
+`
+
+INCREMENTAL_ANSWER :: `#module dependency
+
+touch :: proc() {}
+answer :: proc() -> int {
+	touch()
+	return 11
+}
+`
+
+INCREMENTAL_SUPPORT :: `#module dependency
+
+helper :: #import "./helper"
+support :: proc() -> int {
+	touch()
+	helper.visit()
+	return 22 + 33
+}
+`
+
+@(test)
+incremental_edit_replay :: proc(test: ^testing.T) {
+	arena, reserved := os.arena_reserve(1 << 30)
+	if !testing.expect(test, reserved, "Reserve the retained graph arena") do return
+	defer os.arena_release(arena)
+	allocator   := memory.arena_allocator(&arena)
+	data, built := incremental_fixture(test, &arena)
+	if !built do return
+	pin        := blake3.digest_hex(blake3.hash_bytes(data))
+	base, read := checker.read_frozen_syntax(data, string(pin[:]), allocator, true)
+	if !testing.expect(test, read, "Read the fixture with file ranges") do return
+	retained := checker.reusable_file_count(&base)
+	if !testing.expect(test, retained >= 3, "Retain the three fixture files") do return
+
+	index, indexed := incremental_index(test, &base, &arena)
+	if !indexed do return
+	answer_slot, support_literal, donor_literal := -1, -1, -1
+
+	for item, slot in index.items {
+		if item.name == "answer" do answer_slot = slot
+		if item.kind != .Expr_Int do continue
+		if item.value == 22 do support_literal = slot
+		if item.value == 33 do donor_literal = slot
+	}
+
+	if !testing.expect(test, answer_slot >= 0 && support_literal >= 0 && donor_literal >= 0, "Find the declaration and both splice operands") do return
+
+	items, copied := slice.clone(index.items, allocator)
+	if !testing.expect_value(test, copied, .None) do return
+	answer := items[answer_slot].id
+	items[answer_slot].name = "renamed_answer"
+
+	{
+		branch := base
+		items[support_literal].name = "invalid"
+		_, accepted := checker.apply_syntax_items(&branch, &index, items, &arena)
+		testing.expect(test, !accepted, "Reject a name on an unchanged integer")
+		items[support_literal].name = ""
+
+		broken := index
+		references, failure := slice.clone(index.bindings.references, allocator)
+		if !testing.expect_value(test, failure, .None) do return
+		if !testing.expect(test, len(references) != 0, "Find a reference to corrupt") do return
+		broken.bindings.references = references
+		references[0].target       = items[support_literal].id
+		_, accepted = checker.apply_syntax_items(&branch, &broken, items, &arena)
+		testing.expect(test, !accepted, "Reject a reference to an integer outside the renamed declarations")
+		testing.expect_value(test, checker.reusable_file_count(&branch), retained)
+	}
+
+	{
+		branch_arena, branch_reserved := os.arena_reserve(1 << 30)
+		if !testing.expect(test, branch_reserved, "Reserve a separate rename arena") do return
+		defer os.arena_release(branch_arena)
+		branch := base
+		renamed, applied := checker.apply_syntax_items(&branch, &index, items, &branch_arena)
+		if !testing.expect(test, renamed && applied, "Rename the declaration through the binding index") do return
+		testing.expect_value(test, checker.reusable_file_count(&branch), retained - 2)
+		expect_incremental_name(test, &branch, answer, "renamed_answer")
+		uses := 0
+
+		for reference in index.bindings.references {
+			if reference.target != answer do continue
+			location, _ := checker.syntax_location(&base, reference.id)
+			testing.expect_value(test, checker.path_file_name(location), "main.fm")
+			expect_incremental_name(test, &branch, reference.id, "renamed_answer")
+			expect_incremental_name(test, &base, reference.id, "answer")
+			uses += 1
+		}
+
+		testing.expect_value(test, uses, 2)
+		checked, checked_ok := incremental_index(test, &branch, &branch_arena)
+		if !checked_ok do return
+		testing.expect(test, checker.syntax_bindings_preserved(&index, items, &checked), "Preserve the resolved bindings of both calls")
+		expect_incremental_encoding(test, &branch, false, data, &branch_arena)
+	}
+
+	expect_incremental_name(test, &base, answer, "answer")
+	testing.expect_value(test, checker.reusable_file_count(&base), retained)
+
+	{
+		memory.arena_scope(&arena)
+		branch := base
+		items[answer_slot].name      = "answer"
+		items[support_literal].value = 44
+		renamed, applied := checker.apply_syntax_items(&branch, &index, items, &arena)
+		if !testing.expect(test, applied && !renamed, "Edit only the third file from the same base") do return
+		testing.expect_value(test, checker.reusable_file_count(&branch), retained - 1)
+		expect_incremental_name(test, &branch, answer, "answer")
+		expect_incremental_encoding(test, &branch, false, data, &arena)
+		encoded, written := checker.encode_frozen_syntax(&branch, &arena, true)
+		if !testing.expect(test, written, "Encode the edited integer") do return
+		edited_pin    := blake3.digest_hex(blake3.hash_bytes(encoded))
+		child, opened := checker.read_frozen_syntax(encoded, string(edited_pin[:]), allocator, base = &base)
+		if !testing.expect(test, opened, "Read changed ranges against the original graph") do return
+		testing.expect_value(test, checker.reusable_file_count(&child), retained - 1)
+		replayed, failure := slice.clone(index.items, allocator)
+		if !testing.expect_value(test, failure, .None) do return
+		if !testing.expect(test, checker.syntax_child_items(&child, &index, replayed, allocator), "Read the incremental scalar index") do return
+		full, decoded := checker.read_frozen_syntax(encoded, string(edited_pin[:]), allocator)
+		if !testing.expect(test, decoded, "Decode all files independently") do return
+		checked, valid := incremental_index(test, &full, &arena)
+		if !valid do return
+		testing.expect(test, slice.equal(replayed, checked.items) && slice.equal(replayed, items), "Match every scalar answer after a clean check")
+		_, applied = checker.apply_syntax_items(&branch, &index, index.items, &arena)
+		if !testing.expect(test, applied, "Restore the original integer on an edited graph") do return
+		restored, saved := checker.encode_frozen_syntax(&branch, &arena, true)
+		testing.expect(test, saved && bytes.equal(restored, data), "Recover the original bytes after replay")
+	}
+
+	{
+		memory.arena_scope(&arena)
+		branch := base
+		items[answer_slot].name = "not an identifier"
+		// The scalar pass edits the third file before the name pass rejects the identifier.
+		renamed, applied := checker.apply_syntax_items(&branch, &index, items, &arena)
+		testing.expect(test, !applied && !renamed, "Reject the entire edit after a valid scalar change")
+		testing.expect_value(test, checker.reusable_file_count(&branch), retained)
+		expect_incremental_encoding(test, &branch, true, data, &arena)
+	}
+
+	{
+		memory.arena_scope(&arena)
+		branch  := base
+		splices := source_edit.Splice.[{id = index.items[support_literal].id, donor = index.items[donor_literal].id, kind = .Expression}]
+		if !testing.expect(test, checker.apply_syntax_splices(&branch, &index, splices[:], &arena), "Replace one complete expression") do return
+		expect_incremental_encoding(test, &branch, false, data, &arena)
+	}
+
+	testing.expect_value(test, checker.reusable_file_count(&base), retained)
+	expect_incremental_encoding(test, &base, true, data, &arena)
+}
+
+@(test)
+incremental_splice_ranges :: proc(test: ^testing.T) {
+	arena, reserved := os.arena_reserve(1 << 30)
+	if !testing.expect(test, reserved, "Reserve the splice arena") do return
+	defer os.arena_release(arena)
+	allocator   := memory.arena_allocator(&arena)
+	data, built := incremental_fixture(test, &arena)
+	if !built do return
+	pin        := blake3.digest_hex(blake3.hash_bytes(data))
+	base, read := checker.read_frozen_syntax(data, string(pin[:]), allocator, true)
+	if !testing.expect(test, read, "Retain the original file records") do return
+	retained       := checker.reusable_file_count(&base)
+	index, indexed := incremental_index(test, &base, &arena)
+	if !indexed do return
+	statements, listed := checker.syntax_statements(&base, allocator)
+	if !testing.expect(test, listed, "List the statements in both files") do return
+	anchor, donor, imported: u64
+
+	for statement in statements {
+		if statement.text == "helper.visit()" do imported = statement.id
+		if statement.text != "touch()" do continue
+		if checker.path_file_name(statement.path) == "answer.fm" do anchor = statement.id
+		else do donor = statement.id
+	}
+
+	if !testing.expect(test, anchor != 0 && donor != 0 && imported != 0, "Find the anchor and both donors") do return
+
+	for change in source_edit.Splice.[
+		{id = anchor, donor = donor, kind = .After},
+		{id = anchor, donor = donor, kind = .Move},
+		{id = imported, donor = donor, kind = .Move},
+		{id = anchor, donor = imported, kind = .After},
+		{id = anchor, donor = imported, kind = .Move},
+		{id = anchor, kind = .Replace},
+	] {
+		memory.arena_scope(&arena)
+		branch  := base
+		changes := source_edit.Splice.[change]
+		if !testing.expect(test, checker.apply_syntax_splices(&branch, &index, changes[:], &arena), "Apply a statement splice") do return
+		expect_incremental_encoding(test, &branch, false, data, &arena)
+		uncached, decoded := checker.read_frozen_syntax(data, string(pin[:]), allocator)
+		if !testing.expect(test, decoded && checker.apply_syntax_splices(&uncached, &index, changes[:], &arena), "Repeat the edit without retained ranges") do return
+		full, rebuilt   := checker.encode_frozen_syntax(&uncached, &arena)
+		reused, encoded := checker.encode_frozen_syntax(&branch, &arena, true)
+		testing.expect(test, rebuilt && encoded && bytes.equal(full, reused), "Match a separate decode, edit and full reconstruction")
+		checked, valid := incremental_index(test, &branch, &arena)
+		if !valid do return
+		testing.expect(test, checker.syntax_scopes_preserved(&branch, &index, &checked, &arena), "Preserve the resolved targets after the splice")
+		testing.expect_value(test, checker.reusable_file_count(&base), retained)
+	}
+
+	{
+		memory.arena_scope(&arena)
+		branch         := base
+		items, failure := slice.clone(index.items, allocator)
+		if !testing.expect_value(test, failure, .None) do return
+
+		for &item in items do if item.kind == .Expr_Int && item.value == 22 do item.value = 44
+
+		_, applied := checker.apply_syntax_items(&branch, &index, items, &arena)
+		if !testing.expect(test, applied, "Edit the donor file before the splice") do return
+		changes := source_edit.Splice.[{id = anchor, donor = donor, kind = .After}]
+		if !testing.expect(test, checker.apply_syntax_splices(&branch, &index, changes[:], &arena), "Copy from the edited donor") do return
+		expect_incremental_encoding(test, &branch, false, data, &arena)
+	}
+
+	branch   := base
+	conflict := source_edit.Splice.[{id = anchor, donor = donor, kind = .After}, {id = anchor, kind = .Replace}]
+	testing.expect(test, !checker.apply_syntax_splices(&branch, &index, conflict[:], &arena), "Reject two edits of one anchor")
+	testing.expect_value(test, checker.reusable_file_count(&branch), retained)
+	expect_incremental_encoding(test, &branch, true, data, &arena)
+	expect_incremental_encoding(test, &base, true, data, &arena)
+}
+
+DELETION_ANSWER :: `#module dependency
+
+touch :: proc() {}
+answer :: proc() -> int {
+	touch()
+	ignore(101)
+	ignore(102)
+	/* Keep this comment between cuts. */
+	if true {
+		ignore(103)
+		ignore(104)
+	}
+	value: int = 0
+	value += 105
+	callback := proc() {}
+	callback()
+	return 11 + value
+}
+ignore :: proc(value: int) {}
+`
+
+@(test)
+incremental_deletion_order :: proc(test: ^testing.T) {
+	arena, reserved := os.arena_reserve(1 << 30)
+	if !testing.expect(test, reserved, "Reserve the replay arena") do return
+	defer os.arena_release(arena)
+	allocator   := memory.arena_allocator(&arena)
+	data, built := incremental_fixture(test, &arena, DELETION_ANSWER)
+	if !built do return
+	pin        := blake3.digest_hex(blake3.hash_bytes(data))
+	base, read := checker.read_frozen_syntax(data, string(pin[:]), allocator, true)
+	if !testing.expect(test, read, "Read the fixture for grouped deletions") do return
+	index, indexed := incremental_index(test, &base, &arena)
+	if !indexed do return
+	statements, listed := checker.syntax_statements(&base, allocator)
+	if !testing.expect(test, listed, "List the original statement identities") do return
+	answer_touch, support_touch, imported, first, second, nested_first, nested_last, assignment, callback: u64
+
+	for statement in statements {
+		switch statement.text {
+		case "touch()":
+			if checker.path_file_name(statement.path) == "answer.fm" do answer_touch = statement.id
+			else do support_touch = statement.id
+		case "helper.visit()": imported = statement.id
+		case "ignore(101)": first = statement.id
+		case "ignore(102)": second = statement.id
+		case "ignore(103)": nested_first = statement.id
+		case "ignore(104)": nested_last = statement.id
+		case "value += 105": assignment = statement.id
+		case "callback := proc() {}": callback = statement.id
+		case:
+		}
+	}
+
+	if !testing.expect(test, answer_touch != 0 && support_touch != 0 && imported != 0 &&
+		first != 0 && second != 0 && nested_first != 0 && nested_last != 0 && assignment != 0 && callback != 0, "Find all deletion targets") do return
+
+	changes := source_edit.Splice.[{id = assignment}, {id = nested_last}, {id = imported}, {id = first}, {id = nested_first}, {id = second}]
+	expect_incremental_splice_batch(test, base, &index, changes[:], &arena)
+
+	mixed := source_edit.Splice.[{id = imported}, {id = nested_last}, {id = first},
+		{id = second, donor = answer_touch, kind = .After}, {id = nested_first}, {id = assignment}]
+	expect_incremental_splice_batch(test, base, &index, mixed[:], &arena)
+
+	transferred := base
+	move        := source_edit.Splice.[{id = answer_touch, donor = support_touch, kind = .Move}]
+	if !testing.expect(test, checker.apply_syntax_splices(&transferred, &index, move[:], &arena), "Move an occurrence to test grouping by physical file") do return
+	transferred_index, checked := incremental_index(test, &transferred, &arena)
+	if !checked do return
+	moved := source_edit.Splice.[{id = support_touch}, {id = answer_touch}, {id = imported}, {id = second}]
+	expect_incremental_splice_batch(test, transferred, &transferred_index, moved[:], &arena)
+
+	local := source_edit.Splice.[{id = second, donor = support_touch, kind = .Move}, {id = imported},
+		{id = first}, {id = nested_first}, {id = assignment}, {id = answer_touch, donor = nested_last, kind = .Move}]
+	expect_incremental_splice_batch(test, transferred, &transferred_index, local[:], &arena)
+
+	rejected := base
+	invalid  := source_edit.Splice.[{id = first}, {id = second, donor = nested_last, kind = .Move}, {id = callback}]
+	mark     := memory.arena_mark(&arena)
+	testing.expect(test, !checker.apply_syntax_splices(&rejected, &index, invalid[:], &arena), "Reject an unsupported subtree after a local move")
+	testing.expect_value(test, arena.used, mark.used)
+	expect_incremental_encoding(test, &rejected, true, data, &arena)
+}
+
+expect_incremental_splice_batch :: proc(test: ^testing.T, base: checker.Frozen_Syntax, index: ^checker.Syntax_Index,
+	changes: []source_edit.Splice, arena: ^memory.Arena) {
+	memory.arena_scope(arena)
+	ordered, sorted := source_edit.order_splices(changes, memory.arena_allocator(arena))
+	if !testing.expect(test, sorted, "Order the splice journal by persistent ID") do return
+	grouped := base
+	if !testing.expect(test, checker.apply_syntax_splices(&grouped, index, changes, arena), "Apply the grouped splices") do return
+	serial := base
+
+	for change in ordered {
+		one := source_edit.Splice.[change]
+		if !testing.expect(test, checker.apply_syntax_splices(&serial, index, one[:], arena), "Apply the same splice individually") do return
+	}
+
+	testing.expect(test, slice.equal(grouped.splices, ordered), "Record only the current batch in deterministic order")
+	serial.splices     = ordered
+	expected, rebuilt := checker.encode_frozen_syntax(&serial, arena)
+	actual, encoded   := checker.encode_frozen_syntax(&grouped, arena, true)
+	testing.expect(test, rebuilt && encoded && bytes.equal(actual, expected), "Match every byte after sequential splicing")
+	checked, valid := incremental_index(test, &grouped, arena)
+	if !valid do return
+	testing.expect(test, checker.syntax_scopes_preserved(&grouped, index, &checked, arena), "Preserve the resolved targets of surviving occurrences")
+}
+
+@(test)
+incremental_deletion_budget :: proc(test: ^testing.T) {
+	count :: 4096
+	arena, reserved := os.arena_reserve(1 << 30)
+	if !testing.expect(test, reserved, "Reserve the parent graph arena") do return
+	defer os.arena_release(arena)
+	allocator      := memory.arena_allocator(&arena)
+	body, repeated := strings.repeat("\ttouch()\n", count, allocator)
+	if !testing.expect_value(test, repeated, .None) do return
+	header :: "#module dependency\n\ntouch :: proc() {}\nanswer :: proc() -> int {\n"
+	tail :: "\treturn 11\n}\n"
+	answer, made := strings.concatenate(string.[header, body, tail][:], allocator)
+	if !testing.expect_value(test, made, .None) do return
+	data, built := incremental_fixture(test, &arena, answer)
+	if !built do return
+	pin        := blake3.digest_hex(blake3.hash_bytes(data))
+	base, read := checker.read_frozen_syntax(data, string(pin[:]), allocator, true)
+	if !testing.expect(test, read, "Read the large fixture") do return
+	index, indexed := incremental_index(test, &base, &arena)
+	if !indexed do return
+	statements, listed := checker.syntax_statements(&base, allocator)
+	if !testing.expect(test, listed, "List the statements in the large fixture") do return
+	changes, allocated := memory.arena_allocate_slice_uninitialized(&arena, source_edit.Splice, count)
+	if !testing.expect(test, allocated, "Allocate the deletion list") do return
+	next := 0
+
+	for statement in statements {
+		if statement.text != "touch()" || checker.path_file_name(statement.path) != "answer.fm" do continue
+		if !testing.expect(test, next < count, "Do not collect more deletions than the generated count") do return
+		changes[next] = {id = statement.id}
+		next         += 1
+	}
+
+	if !testing.expect_value(test, next, count) do return
+	edits, available := os.arena_reserve(count * 256)
+	if !testing.expect(test, available, "Reserve 256 bytes per deletion for the transaction") do return
+	defer os.arena_release(edits)
+	branch := base
+	if !testing.expect(test, checker.apply_syntax_splices(&branch, &index, changes, &edits), "Delete all 4,096 calls within the arena budget") do return
+	testing.expect_value(test, len(branch.splices), count)
+	expect_incremental_encoding(test, &branch, false, data, &arena)
+	files, exported := checker.frozen_files(&branch, &arena)
+	if !testing.expect(test, exported, "Export the edited files") do return
+	found := false
+
+	for file in files {
+		if checker.path_file_name(file.path) != "answer.fm" do continue
+		found = true
+		testing.expect_value(test, string(file.data), header + tail)
+	}
+
+	testing.expect(test, found, "Find the edited file in the export")
+	checked, valid := incremental_index(test, &branch, &arena)
+	if !valid do return
+	testing.expect(test, checker.syntax_scopes_preserved(&branch, &index, &checked, &arena), "Check the surviving references after deleting the large batch")
+}
+
+@(test)
+incremental_local_splice_budget :: proc(test: ^testing.T) {
+	groups :: 1024
+	arena, reserved := os.arena_reserve(1 << 30)
+	if !testing.expect(test, reserved, "Reserve the parent graph arena") do return
+	defer os.arena_release(arena)
+	allocator      := memory.arena_allocator(&arena)
+	body, repeated := strings.repeat("\tignore(1)\n\tignore(2)\n\tignore(3)\n\tignore(4)\n", groups, allocator)
+	if !testing.expect_value(test, repeated, .None) do return
+	header :: "#module dependency\n\ntouch :: proc() {}\nanswer :: proc() -> int {\n"
+	tail :: "\treturn 11\n}\nignore :: proc(value: int) {}\n"
+	answer, made := strings.concatenate(string.[header, body, tail][:], allocator)
+	if !testing.expect_value(test, made, .None) do return
+	data, built := incremental_fixture(test, &arena, answer)
+	if !built do return
+	pin        := blake3.digest_hex(blake3.hash_bytes(data))
+	base, read := checker.read_frozen_syntax(data, string(pin[:]), allocator, true)
+	if !testing.expect(test, read, "Read the fixture for local moves and deletions") do return
+	index, indexed := incremental_index(test, &base, &arena)
+	if !indexed do return
+	statements, listed := checker.syntax_statements(&base, allocator)
+	if !testing.expect(test, listed, "List the statements in the fixture") do return
+	changes, allocated := memory.arena_allocate_slice_uninitialized(&arena, source_edit.Splice, 2 * groups)
+	if !testing.expect(test, allocated, "Allocate the mixed operation list") do return
+	next := 0
+	anchor: u64
+
+	for statement in statements {
+		if checker.path_file_name(statement.path) != "answer.fm" do continue
+		switch statement.text {
+		case "ignore(1)":
+			if !testing.expect(test, next < len(changes), "Leave room for the deletion") do return
+			changes[next] = {id = statement.id}
+			next         += 1
+		case "ignore(2)":
+			anchor = statement.id
+		case "ignore(4)":
+			if !testing.expect(test, next < len(changes) && anchor != 0, "Find the anchor before the donor") do return
+			changes[next] = {id = anchor, donor = statement.id, kind = .Move}
+			next         += 1
+			anchor        = 0
+		case:
+		}
+	}
+
+	if !testing.expect_value(test, next, len(changes)) do return
+	edits, available := os.arena_reserve(groups * 1536)
+	if !testing.expect(test, available, "Reserve 1.5 MiB for the mixed batch") do return
+	defer os.arena_release(edits)
+	branch := base
+	if !testing.expect(test, checker.apply_syntax_splices(&branch, &index, changes, &edits), "Apply 2,048 alternating operations within the arena budget") do return
+	testing.expect(test, slice.equal(branch.splices, changes), "Retain the ordered mixed journal")
+	expected_body, copied := strings.repeat("\tignore(2)\n\tignore(4)\n\tignore(3)\n", groups, allocator)
+	if !testing.expect_value(test, copied, .None) do return
+	expected, joined := strings.concatenate(string.[header, expected_body, tail][:], allocator)
+	if !testing.expect_value(test, joined, .None) do return
+	files, exported := checker.frozen_files(&branch, &arena)
+	if !testing.expect(test, exported, "Export after releasing the temporary edit arenas") do return
+	found := false
+
+	for file in files {
+		if checker.path_file_name(file.path) != "answer.fm" do continue
+		found = true
+		testing.expect_value(test, string(file.data), expected)
+	}
+
+	testing.expect(test, found, "Find the edited file in the export")
+	checked, valid := incremental_index(test, &branch, &arena)
+	if !valid do return
+	testing.expect(test, checker.syntax_scopes_preserved(&branch, &index, &checked, &arena), "Preserve the resolved targets of the moved calls")
+}
+
+@(test)
+incremental_pack_rejects_stale_descendant :: proc(test: ^testing.T) {
+	arena, reserved := os.arena_reserve(1 << 30)
+	if !testing.expect(test, reserved, "Reserve the revision arena") do return
+	defer os.arena_release(arena)
+	allocator   := memory.arena_allocator(&arena)
+	data, built := incremental_fixture(test, &arena)
+	if !built do return
+	digest     := blake3.hash_bytes(data)
+	pin        := blake3.digest_hex(digest)
+	base, read := checker.read_frozen_syntax(data, string(pin[:]), allocator, true)
+	if !testing.expect(test, read, "Read the base revision graph") do return
+	retained := checker.reusable_file_count(&base)
+	if !testing.expect(test, retained >= 3, "Retain the fixture file ranges") do return
+
+	branch, opened := checker.read_frozen_syntax(data, string(pin[:]), allocator, base = &base)
+	if !testing.expect(test, opened, "Read a pack with unchanged file ranges") do return
+	testing.expect_value(test, checker.reusable_file_count(&branch), retained)
+	expect_incremental_encoding(test, &branch, true, data, &arena)
+
+	entries, packed := pack.open_ordered(data, digest, allocator)
+	if !testing.expect(test, packed, "Read the base records") do return
+	syntax_index := -1
+
+	for entry, slot in entries {
+		if bytes.unchecked_get_u16_le(entry.data[6:]) != u16(codec.Metadata.File) do continue
+		syntax_index = slot - 1
+		break
+	}
+
+	if !testing.expect(test, syntax_index >= 0, "Find a syntax record below a file key") do return
+	syntax := &entries[syntax_index]
+	modified, copied := bytes.clone(syntax.data, allocator)
+	if !testing.expect_value(test, copied, .None) do return
+	// Keep the syntax key and its ancestor links while changing the packed payload.
+	last := len(modified) - 1
+	modified[last]  = 1 if modified[last] == 0 else 0
+	syntax.data     = modified
+	child, encoded := pack.encode(entries, allocator)
+	if !testing.expect(test, encoded, "Repack the changed payload with the old record key") do return
+	child_pin     := blake3.digest_hex(blake3.hash_bytes(child))
+	_, fully_read := checker.read_frozen_syntax(child, string(child_pin[:]), allocator)
+	_, reused     := checker.read_frozen_syntax(child, string(child_pin[:]), allocator, base = &base)
+	testing.expect(test, !fully_read && !reused, "Reject a changed descendant under an old key with a valid pack digest")
+	testing.expect_value(test, checker.reusable_file_count(&base), retained)
+	expect_incremental_encoding(test, &base, true, data, &arena)
+}
+
+incremental_fixture :: proc(test: ^testing.T, arena: ^memory.Arena, answer := INCREMENTAL_ANSWER) -> (data: []u8, ok: bool) {
+	folder, folder_error := os.make_directory_temp("", "formula-incremental-replay-*")
+	if !testing.expect_value(test, folder_error, .None) do return
+	defer _ = os.remove_all(folder)
+
+	dependency := path.join(folder, "dependency")
+	if !testing.expect_value(test, os.make_directory(dependency), .None) do return
+	main_path := path.join(folder, "main.fm")
+	helper    := path.join(dependency, "helper")
+	if !testing.expect_value(test, os.make_directory(helper), .None) do return
+	paths    := string.[main_path, path.join(dependency, "answer.fm"), path.join(dependency, "support.fm"), path.join(helper, "helper.fm")]
+	contents := string.[INCREMENTAL_MAIN, answer, INCREMENTAL_SUPPORT, "#module helper\nvisit :: proc() {}\n"]
+
+	for file_path, slot in paths {
+		if !testing.expect_value(test, os.write_entire_file(file_path, transmute([]u8) contents[slot]), .None) do return
+	}
+
+	scratch, reserved := os.arena_reserve(1 << 30)
+	if !testing.expect(test, reserved, "Reserve the fixture compiler arena") do return
+	defer os.arena_release(scratch)
+	program, created := checker.program_create(&scratch)
+	if !testing.expect(test, created, "Create the fixture program") do return
+	defer checker.program_destroy(&program)
+	program.analysis_disabled = true
+	program.capture_spans     = true
+	if !testing.expect(test, checker.load_program(&program, main_path), checker.program_error_text(&program, false)) do return
+	snapshot, captured := checker.capture_syntax_snapshot(&program, memory.arena_allocator(&scratch))
+	if !testing.expect(test, captured, "Capture the unchecked fixture") do return
+	if !testing.expect(test, checker.check_program(&program, closed_executable = true), checker.program_error_text(&program, false)) do return
+	frozen, frozen_ok := checker.freeze_syntax(&snapshot, &program, folder)
+	if !testing.expect(test, frozen_ok, "Freeze the fixture") do return
+	cloned, failure := bytes.clone(frozen, memory.arena_allocator(arena))
+	return cloned, testing.expect_value(test, failure, .None)
+}
+
+incremental_index :: proc(test: ^testing.T, graph: ^checker.Frozen_Syntax, arena: ^memory.Arena) -> (index: checker.Syntax_Index, ok: bool) {
+	scratch, reserved := os.arena_reserve(1 << 30)
+	if !testing.expect(test, reserved, "Reserve the checker arena") do return
+	defer os.arena_release(scratch)
+	program, created := checker.program_create(&scratch)
+	if !testing.expect(test, created, "Create the replay program") do return
+	defer checker.program_destroy(&program)
+	program.analysis_disabled = true
+	program.thread_count      = 1
+	if !testing.expect(test, checker.load_frozen_syntax(&program, graph), "Load the graph without its source files") do return
+	if !testing.expect(test, checker.track_syntax_uses(&program), "Track checked uses in the replay") do return
+	if !testing.expect(test, checker.check_program(&program, closed_executable = true), checker.program_error_text(&program, false)) do return
+	index, ok = checker.syntax_index(graph, &program, arena)
+	ok        = testing.expect(test, ok, "Build the checked binding index")
+	return
+}
+
+expect_incremental_name :: proc(test: ^testing.T, graph: ^checker.Frozen_Syntax, id: u64, expected: string) {
+	name, found := checker.syntax_name_at(graph, id)
+	if !testing.expect(test, found, "Find the identifier in the graph") do return
+	testing.expect_value(test, name, expected)
+}
+
+expect_incremental_encoding :: proc(test: ^testing.T, graph: ^checker.Frozen_Syntax, unchanged: bool, base: []u8, arena: ^memory.Arena) {
+	memory.arena_scope(arena)
+	incremental, reused := checker.encode_frozen_syntax(graph, arena, true)
+	if !testing.expect(test, reused, "Encode with retained file ranges") do return
+	clean, encoded := checker.encode_frozen_syntax(graph, arena)
+	if !testing.expect(test, encoded, "Encode every file from the graph") do return
+	testing.expect(test, bytes.equal(incremental, clean), "Match every byte of the clean pack")
+	testing.expect_value(test, bytes.equal(clean, base), unchanged)
+	// Each file key covers its syntax, declaration unit and import range, including empty ranges.
+	allocator      := memory.arena_allocator(arena)
+	before, opened := pack.open_ordered(base, blake3.hash_bytes(base), allocator)
+	after, decoded := pack.open_ordered(clean, blake3.hash_bytes(clean), allocator)
+	if !testing.expect(test, opened && decoded, "Compare independent file keys") do return
+	matches := 0
+
+	for entry in after {
+		if bytes.unchecked_get_u16_le(entry.data[6:]) != u16(codec.Metadata.File) do continue
+
+		for original in before {
+			if original.key != entry.key do continue
+			matches += 1
+			break
+		}
+	}
+
+	testing.expect(test, matches > 0, "Keep at least one unchanged file in the fixture")
+	testing.expect_value(test, checker.reusable_file_count(graph), matches)
+}

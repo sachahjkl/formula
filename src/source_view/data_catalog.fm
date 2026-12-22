@@ -1,0 +1,137 @@
+#module source_view
+
+#import "../checker"
+#import "std:lang/source/workspace"
+#import "std:collections"
+#import "std:hash/blake3"
+#import "std:lang/source/codec"
+#import "std:lang/source/query"
+#import "std:memory"
+#import "std:os"
+#import "std:sort"
+#import "std:storage/database"
+#import "std:strings"
+
+@(private)
+Data_Object :: struct {
+	digest:  [2 * blake3.DIGEST_SIZE]u8,
+	summary: query.Object_Summary,
+	file:    int,
+	roots:   []u64,
+}
+
+@(private)
+Data_Catalog :: struct {
+	storage: memory.Growing_Arena,
+	pin:     [2 * blake3.DIGEST_SIZE]u8,
+	objects: []Data_Object,
+	roles:   []Data_Role,
+	role_names, file_names: []string,
+}
+
+@(private = "file")
+append_data_roles :: proc(catalog: ^Data_Catalog, counts: []query.Role_Statistics, allocator: Allocator) -> bool {
+	roles := collections.Array(Data_Role) {.allocator}
+	names := collections.Array(string) {.allocator}
+	if collections.array_append(&roles, Data_Role { name = "All roles", objects = len(catalog.objects) }) != .None ||
+	collections.array_append(&names, "All roles") != .None do return false
+
+	for count, number in counts {
+		if count.objects == 0 do continue
+		role := u16(number)
+		name := query.object_role_name(role)
+		if collections.array_append(&roles, Data_Role { .role, .name, objects = count.objects }) != .None ||
+		collections.array_append(&names, name) != .None do return false
+	}
+
+	catalog.roles      = roles.data[:roles.count]
+	catalog.role_names = names.data[:names.count]
+	return true
+}
+
+@(private = "file")
+catalogue_data :: proc(catalog: ^Data_Catalog, length: int, entries: []database.Entry, pin: string, allocator: Allocator) -> string {
+	objects, error := memory.make_slice(Data_Object, len(entries), allocator)
+	if error != .None do return "Cannot allocate the object catalogue."
+	catalog.objects = objects
+	roles: [query.SOURCE_ROLE_LIMIT]query.Role_Statistics
+
+	for entry, slot in entries {
+		summary, inspected := query.inspect_object(entry.data, entry.key)
+		if !inspected do return "Invalid source object in the active catalogue."
+		query.count_object(&roles[summary.role], summary)
+		objects[slot] = {digest = blake3.digest_hex(entry.key), .summary}
+	}
+
+	files := roles[u16(codec.Metadata.File)].objects
+	if !checker.valid_file_directory(entries[:length], files) do return "Invalid file directory in the active catalogue."
+	names, failure := memory.make_slice(string, files + 1, allocator)
+	if failure != .None do return "Cannot allocate the data file list."
+	names[0] = "All files"
+	catalog.file_names = names
+	scratch := memory.growing_arena_make(os.heap_allocator())
+	defer memory.growing_arena_destroy(&scratch)
+	temporary := memory.growing_arena_allocator(&scratch)
+	file      := 1
+
+	for &object, slot in objects[:length] {
+		entry := entries[slot]
+		memory.growing_arena_scope(&scratch)
+		switch object.summary.role {
+		case codec.GRAPH_DECLARATION_KIND:
+			// A record can describe several declarations at the same source span.
+			value, decoded := codec.decode_graph_declaration(entry.data, entry.key, temporary, keep_spelling = false)
+			if decoded != .None do return "Cannot read a declaration in the active catalogue."
+			roots, allocated := memory.make_slice_non_zeroed(u64, len(value.roots), allocator)
+			if allocated != .None do return "Cannot allocate code links for the object catalogue."
+			_ = copy(roots, value.roots)
+			object.roots = roots
+			object.file  = file
+		case codec.UNIT_KIND, codec.SYNTAX_KIND:
+			object.file = file
+		case u16(codec.Metadata.File):
+			metadata, decoded := codec.decode_file(entry.data, entry.key, temporary)
+			if decoded != .None do return "Cannot read a file in the active catalogue."
+			names[file], failure = strings.clone(metadata.path, allocator)
+			if failure != .None do return "Cannot copy a data file name."
+			object.file = file
+			file       += 1
+		case:
+		}
+	}
+
+	if !append_data_roles(catalog, roles, allocator) do return "Cannot allocate the data role list."
+	sort.heap_sort(objects, data_digest_less)
+	_ = copy(catalog.pin[:], transmute([]u8) pin)
+	return ""
+}
+
+@(private = "file")
+open_data_index :: proc(path, pin: string, allocator: Allocator) -> (index: database.Indexed, length: int, failure: string) {
+	file, opened := os.open(path, {.Read, .Non_Blocking})
+	if opened != .None do return {}, 0, "Cannot open the database catalogue."
+	defer _ = os.close(file)
+	if !os.try_lock_exclusive(file) do return {}, 0, "Another writer holds the database lock. Retry the data view."
+	size, measured := os.file_size(file)
+	if measured != .None || size <= 0 || size > database.MAXIMUM_SIZE do return {}, 0, "Invalid database catalogue size."
+	read, verified := database.read_indexed(file, int(size), pin, nil, allocator)
+	if !verified do return {}, 0, "Cannot verify the active catalogue with this session's digest."
+	complete := false
+	defer if !complete do database.destroy_indexed(&read, allocator)
+	if _, valid := workspace.verify_indexed(file, &read, allocator); !valid do return {}, 0, "Cannot verify the catalogue history."
+	program, _, valid := workspace.open_catalog(read.entries)
+	if !valid do return {}, 0, "Cannot open the active program catalogue."
+	complete = true
+	return read, len(program), ""
+}
+
+// Keep only the active payloads while reading. The retained catalogue owns just display metadata.
+@(private)
+read_data_catalogue :: proc(catalog: ^Data_Catalog, path, pin: string) -> string {
+	temporary := os.heap_allocator()
+	index, length, error := open_data_index(path, pin, temporary)
+	if error != "" do return error
+	defer database.destroy_indexed(&index, temporary)
+	catalog.storage = memory.growing_arena_make(temporary)
+	return catalogue_data(catalog, length, index.entries, pin, memory.growing_arena_allocator(&catalog.storage))
+}

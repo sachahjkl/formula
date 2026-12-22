@@ -1,0 +1,166 @@
+#module inspect
+
+#import "formula:checker"
+#import "formula:commands"
+#import "formula:ir"
+#import "std:arch/amd64"
+#import "std:collections"
+#import "std:devenv/build/profile"
+build_report :: #import "std:devenv/build/report"
+#import "std:lang/lexer"
+#import "std:memory"
+#import "std:os"
+#import "std:sort"
+#import "std:strings"
+#import "std:text/strconv"
+
+@(private = "file")
+Code_Source :: struct {
+	file:       ^checker.Source_File,
+	lines:      []u32,
+	start, end: int,
+}
+
+@(private = "file")
+source_line_at :: proc(source: Code_Source, program: ^checker.Program, file: checker.File_Id, offset: u32) -> int {
+	if source.file == nil || len(source.lines) == 0 || u32(file) >= program.file_count do return 0
+	recorded := program.files[file]
+	if raw_data(recorded.ast.source) != raw_data(source.file.ast.source) || int(offset) < source.start || int(offset) >= source.end do return 0
+	return lexer.location_of_lines(source.lines, int(offset)).line
+}
+
+@(private = "file")
+Ir_Row_Place :: struct {
+	start: int,
+	place: ir.Ir_Source_Place,
+}
+
+@(private = "file")
+record_ir_place :: proc(data: rawptr, byte_offset: int, place: ir.Ir_Source_Place) {
+	places := (^collections.Array(Ir_Row_Place))(data)
+	_       = collections.array_append(places, Ir_Row_Place {start = byte_offset, .place})
+}
+
+@(private = "file")
+inspect_ir :: proc(program: ^checker.Program, symbol_index: u32, source: Code_Source, allocator, scratch: Allocator) -> build_report.Code_Text {
+	symbol := &program.symbols[symbol_index]
+	if symbol.is_asm do return { message = "This procedure is written in assembly." }
+	if symbol.is_foreign do return { message = "This procedure has no Formula body." }
+	if program.machine == nil do return { message = "No code generation target." }
+
+	arena, reserved := os.arena_reserve(commands.IR_DUMP_WORK_SIZE)
+	if !reserved do return { message = "Cannot reserve IR work memory." }
+	defer os.arena_release(arena)
+	view := checker.code_program_view(program, &arena)
+	if view == nil do return { message = "Cannot allocate the IR view." }
+
+	builder := strings.builder_make(0, scratch)
+	places  := collections.array_make(Ir_Row_Place, allocator = scratch)
+	if _, refused := commands.procedure_ir_text(view, symbol_index, view.release_mode, &builder, record_ir_place, &places); refused || view.parallel_abort {
+		return {message = "IR is unavailable for this procedure."}
+	}
+	text := build_report.index_code_text(strings.to_string(&builder), allocator, .Ir, scratch)
+
+	for anchor in places.data[:places.count] {
+		if row, found := profile.code_row_at(text.text, anchor.start); found {
+			text.lines[row].source_line = source_line_at(source, program, anchor.place.file, anchor.place.offset)
+		}
+	}
+
+	return text
+}
+
+@(private = "file")
+source_place_before :: proc(left, right: checker.Workspace_Source_Place) -> bool {
+	return left.code_offset < right.code_offset
+}
+
+@(private = "file")
+link_assembly :: proc(report: ^State, index: int, text: ^build_report.Code_Text, source: Code_Source) {
+	if source.file == nil do return
+	item := &report.procedures[index]
+	rows := report.workspace.output.source_places
+	next := sort.lower_bound(rows, checker.Workspace_Source_Place {code_offset = item.start}, source_place_before)
+
+	for &line in text.lines {
+		colon := strings.index_byte(line.text, ':')
+		if colon <= 0 || strings.has_prefix(line.text[colon + 1:], " (bytes") do continue
+		relative, ok := strconv.parse_u64(line.text[:colon], 16)
+		if !ok || relative >= u64(item.size) do continue
+		offset := item.start + int(relative)
+
+		for next < len(rows) && rows[next].code_offset <= offset {
+			place := rows[next]
+			next  += 1
+			if place.code_offset == offset && place.symbol == u32(item.symbol) && line.source_line == 0 {
+				line.source_line = source_line_at(source, report.workspace.sub, place.file, place.offset)
+			}
+		}
+
+		if next >= len(rows) || rows[next].code_offset >= item.start + item.size do break
+	}
+}
+
+// Builds source, IR, and x86-64 assembly views for the zero-based procedure `index`.
+// Call on a worker with the report alive for the duration of the call.
+// A nil report or invalid index returns a zero `build_report.Code`.
+//
+// Copies the result into `allocator`, independent of the report. Release the
+// report after the call if `allocator` storage outlives it.
+// Missing, partial, or failed views can carry separate messages. Source maps are
+// optional. The procedure does not return a separate error status.
+inspect_code :: proc(snapshot: ^build_report.Report, index: int, allocator: Allocator) -> build_report.Code {
+	if snapshot == nil || snapshot.backend == nil do return {}
+	report := (^State)(snapshot.backend)
+	if index < 0 || index >= len(report.procedures) do return {}
+	scratch_arena := memory.growing_arena_make(os.heap_allocator())
+	defer memory.growing_arena_destroy(&scratch_arena)
+	scratch := memory.growing_arena_allocator(&scratch_arena)
+	item    := &report.procedures[index]
+	program := report.workspace.sub
+	result := build_report.Code {
+		source   = {message = "No source span."},
+		ir       = {message = "No checked procedure."},
+		assembly = {message = "No emitted code in the executable."},
+	}
+	source: Code_Source
+
+	if program != nil && item.symbol > 0 && item.symbol < int(program.symbol_count) {
+		symbol := &program.symbols[item.symbol]
+		if u32(symbol.file_index) < program.file_count {
+			file := program.files[symbol.file_index]
+			text := file.ast.source
+			span := item.span
+			if file.path == span.file && span.start >= 0 && span.start < span.end && span.end <= len(text) {
+				lines := file.line_offsets
+				if len(lines) == 0 do lines = lexer.build_line_offsets(text, scratch)
+				source    = {.file, .lines, start = span.start, end = span.end}
+				location := lexer.location_of_lines(lines, span.start) if len(lines) > 0 else lexer.location_of(text, span.start)
+				result.source_line = location.line
+				result.source      = build_report.index_code_text(text[span.start:span.end], allocator, .Formula, scratch, commands.is_primitive_type_name)
+			}
+		}
+		result.ir = inspect_ir(program, u32(item.symbol), source, allocator, scratch)
+	}
+
+	offset, available      := build_report.procedure_binary_extent(&report.published, index, report.text_region)
+	result.binary_available = available
+	if available {
+		builder        := strings.builder_make(0, scratch)
+		complete       := amd64.disassemble(report.binary.bytes[offset:offset + item.size], &builder)
+		result.assembly = build_report.index_code_text(strings.to_string(&builder), allocator, .Assembly, scratch)
+		if !complete && len(result.assembly.lines) > 0 {
+			result.assembly.message = "Undecoded bytes appear at the end."
+		}
+		link_assembly(report, index, &result.assembly, source)
+	}
+	count := len(result.source.lines)
+	if count > 0 {
+		if rows, error := memory.make_slice(int, count * 2, allocator); error == .None {
+			result.source_rows = [2][]int {rows[:count], rows[count:]}
+			profile.code_source_rows(result.ir.text, result.source_line, result.source_rows[0])
+			profile.code_source_rows(result.assembly.text, result.source_line, result.source_rows[1])
+		}
+	}
+	return result
+}

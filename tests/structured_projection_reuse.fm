@@ -1,0 +1,562 @@
+#module structured_projection_reuse
+
+named :: #import "structured_named_worker.fm"
+#import "formula:checker"
+#import "formula:commands"
+#import "formula:source_view"
+#import "formula:structured"
+#import "std:devenv/dependencies"
+#import "std:devenv/history"
+#import "std:devenv/symbols"
+#import "std:hash/blake3"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:slice"
+#import "std:testing"
+#import "std:text/ascii"
+
+SOURCE :: `#module app
+
+short :: proc() -> int { return 7 }
+
+@(
+	private = "file",
+)
+	/* stable :: é */ stable :: proc() -> int {
+	// Première ligne colorée.
+	return (3 + 4)
+}
+
+caller :: proc() -> int { return short() + stable() }
+main :: proc() -> int { return caller() }
+`
+
+heading :: proc(view: source_view.Projection, name: string) -> source_view.Row {
+	for index in view.headings {
+		if index >= 0 && view.rows[index].initial == name do return view.rows[index]
+	}
+
+	return {}
+}
+
+same_rows :: proc(left, right: []source_view.Row) -> bool {
+	if len(left) != len(right) do return false
+
+	for one, index in left {
+		two := right[index]
+		if one.path != two.path || one.initial != two.initial || one.label != two.label || one.text != two.text ||
+		one.indent != two.indent || one.continuation != two.continuation || one.number != two.number ||
+		one.name_line != two.name_line || one.name_column != two.name_column || one.name_cells != two.name_cells ||
+		one.kind != two.kind || one.declaration != two.declaration || one.occurrence != two.occurrence ||
+		one.value != two.value || one.caller != two.caller || one.declaration_closed != two.declaration_closed ||
+		!slice.equal(one.runs, two.runs) do return false
+	}
+
+	return true
+}
+
+index_for :: proc(job: ^source_view.Worker, state: ^source_view.Checked_Graph) -> ^checker.Syntax_Index {
+	if state == nil do return nil
+	owner := state.checked_source if state.checked_source != nil else state
+	if job.indexes.base.state == owner do return &job.indexes.base.index
+
+	for &entry in job.indexes.recent do if entry.state == owner do return &entry.index
+
+	return nil
+}
+
+same_dependencies :: proc(left, right: dependencies.Index) -> bool {
+	if !slice.equal(left.edges, right.edges) || len(left.modules) != len(right.modules) ||
+	len(left.declarations) != len(right.declarations) do return false
+
+	for one, index in left.modules {
+		two := right.modules[index]
+		if one.name != two.name || one.path != two.path || !slice.equal(one.members, two.members) ||
+		!slice.equal(one.uses, two.uses) || !slice.equal(one.users, two.users) do return false
+	}
+
+	for one, index in left.declarations {
+		two := right.declarations[index]
+		if one.module != two.module || one.position != two.position ||
+		!slice.equal(one.uses, two.uses) || !slice.equal(one.users, two.users) do return false
+	}
+
+	return true
+}
+
+// Compare the worker's prefix lookup with a linear scan of the independently projected headings.
+same_symbols :: proc(view, fresh: ^source_view.Projection) -> bool {
+	rows := symbols.matches(&view.symbols, "")
+	if len(view.symbols.positions) != len(fresh.headings) do return false
+	visible := 0
+
+	for heading, slot in fresh.headings {
+		position := view.symbols.positions[slot]
+		if heading < 0 {
+			if position != -1 do return false
+			continue
+		}
+		if position < 0 || position >= len(rows) || rows[position] != heading do return false
+		if position > 0 && rows[position - 1] >= heading do return false
+		visible += 1
+	}
+
+	if visible != len(rows) do return false
+
+	for heading in rows {
+		query := fresh.rows[heading].initial
+		if query == "" do continue
+		expected := 0
+
+		for row in rows do if ascii.has_prefix_fold(fresh.rows[row].initial, query) do expected += 1
+
+		found := symbols.matches(&view.symbols, query)
+		if len(found) != expected do return false
+
+		for row, position in found {
+			if row < 0 || row >= len(fresh.rows) do return false
+			name := fresh.rows[row].initial
+			if !ascii.has_prefix_fold(name, query) do return false
+			if position == 0 do continue
+			previous := found[position - 1]
+			order    := ascii.compare_fold(fresh.rows[previous].initial, name)
+			if order > 0 || order == 0 && previous >= row do return false
+		}
+	}
+
+	return true
+}
+
+expect_full_projection :: proc(test: ^testing.T, job: ^source_view.Worker, loc := #caller_location) -> bool {
+	storage := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&storage)
+	allocator := memory.growing_arena_allocator(&storage)
+	state     := history.current(&job.working)
+	arena, reserved := commands.command_arena_reserve()
+	if !testing.expect(test, reserved, loc = loc) do return false
+	defer commands.command_arena_release(&arena)
+	index, checked := commands.graph_index(&state.graph, job.output, {}, &arena)
+	if !testing.expect(test, checked, "Check the visible graph without semantic reuse", loc) do return false
+	if cached := index_for(job, state); cached != nil {
+		if !testing.expect(test, slice.equal(index.items, cached.items) &&
+			slice.equal(index.bindings.declarations, cached.bindings.declarations) &&
+			slice.equal(index.bindings.references, cached.bindings.references),
+			"Match all scalar values, declarations and resolved references after a fresh check", loc) do return false
+	}
+	fresh, projected := source_view.project_graph(&state.graph, &index, job.session.folded, job.session.graph_root,
+		0, 0, job.session.splice_mode, allocator)
+	if !testing.expect(test, projected && slice.equal(fresh.headings, job.view.headings) &&
+		same_rows(fresh.rows, job.view.rows) && fresh.root_name == job.view.root_name && fresh.module_name == job.view.module_name &&
+		slice.equal(fresh.declarations, job.view.declarations), "Match the full projection without a reuse candidate", loc) do return false
+	if !testing.expect(test, same_dependencies(fresh.dependencies, job.view.dependencies), "Match full dependency indexes", loc) do return false
+	if !testing.expect(test, same_symbols(&job.view, &fresh), "Match symbol positions and prefix searches against fresh rows", loc) do return false
+	if !testing.expect(test, source_view.fold_count(&fresh) == len(fresh.rows) &&
+		source_view.fold_row(&fresh, 0) == 0 && source_view.fold_position(&fresh, 0) == 0,
+		"Keep all rows visible before indexing delimiters", loc) do return false
+	if !testing.expect(test, source_view.prepare_folds_index(&fresh, allocator), loc = loc) do return false
+
+	for row in 0..<len(fresh.rows) {
+		if !testing.expect(test, source_view.fold_end(&fresh, row) == source_view.fold_end(&job.view, row), "Match full fold spans", loc) do return false
+	}
+
+	return true
+}
+
+@(test)
+reuse_unchanged_rows_across_working_states :: proc(test: ^testing.T) {
+	storage := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&storage)
+	allocator       := memory.growing_arena_allocator(&storage)
+	folder, failure := os.make_directory_temp("", "formula-projection-reuse-*")
+	if !testing.expect_value(test, failure, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	if !testing.expect_value(test, os.write_entire_file(path.join(folder, "main.fm"), transmute([]u8) SOURCE), os.Error.None) do return
+	pin, frozen := named.invoke(test, folder, allocator, 0, "source", "freeze", "main.fm", "--portable", "--database", "-o", named.INPUT)
+	if !frozen do return
+	input := path.join(folder, named.INPUT)
+	job   := source_view.Worker {.input, syntax_digest = pin, in_place = true}
+	job.session.history.allocator = allocator
+	defer source_view.release_working_copy(&job)
+	if !named.request(test, &job, { action = .Load }, allocator) do return
+	stable := heading(job.view, "stable")
+	caller := heading(job.view, "caller")
+	short  := heading(job.view, "short")
+	if !testing.expect(test, stable.occurrence != 0 && short.occurrence != 0 && caller.occurrence != 0) do return
+	// The comment repeats the name. The tab occupies four cells and the decomposed accent occupies one.
+	testing.expect(test, stable.name_line == 3 && stable.name_column == 22, "Locate the declaration after its attribute and comment")
+	testing.expect(test, short.name_line == 0 && short.name_column == 0, "Exclude the path from the code column")
+
+	rename := source_view.Request {
+		action = .Rename, declaration = short.declaration, occurrence = short.occurrence,
+		text = "a_longer_name_that_wraps_the_previous_declaration_and_shifts_the_following_rows",
+	}
+	stable_open := job.view.headings[stable.declaration] + stable.name_line
+	if !testing.expect(test, source_view.fold_toggle(&job.view, stable_open), "Close a fold in the unchanged declaration") do return
+	if !named.request(test, &job, rename, allocator) || !expect_full_projection(test, &job) do return
+	reused     := heading(job.view, "stable")
+	stable_open = job.view.headings[stable.declaration] + reused.name_line
+	testing.expect(test, source_view.fold_closed(&job.view, stable_open), "Keep a closed code fold after preceding rows move")
+	testing.expect(test, source_view.fold_toggle(&job.view, stable_open), "Open the retained fold")
+	testing.expect(test, job.view.rows[job.view.selected].occurrence == short.occurrence, "Keep selection on the renamed declaration")
+	testing.expect(test, raw_data(reused.runs) == raw_data(stable.runs) && reused.number > stable.number, "Reuse the heading after its line number changes")
+	testing.expect(test, reused.name_line == 3 && reused.name_column == 22, "Keep the relative name position on reused rows")
+	testing.expect(test, raw_data(heading(job.view, "caller").runs) != raw_data(caller.runs), "Rebuild a call that spells the new name")
+
+	fold := source_view.Request {action = .Fold, declaration = stable.declaration}
+	if !named.request(test, &job, fold, allocator) || !expect_full_projection(test, &job) do return
+	folded := heading(job.view, "stable")
+	testing.expect(test, folded.name_line == 0 && folded.name_column == 0, "A folded heading starts with the name")
+	if !testing.expect(test, raw_data(folded.runs) != raw_data(stable.runs), "Rebuild the folded heading") do return
+	rename.text = "z_replacement"
+	if !named.request(test, &job, rename, allocator) || !expect_full_projection(test, &job) do return
+	testing.expect(test, raw_data(heading(job.view, "stable").runs) == raw_data(folded.runs), "Reuse the unchanged folded heading")
+	matches := symbols.matches(&job.view.symbols, "Z_RE")
+	testing.expect(test, len(matches) == 1 && matches[0] == job.view.headings[short.declaration], "Find the moved symbol by its new prefix")
+	testing.expect(test, len(symbols.matches(&job.view.symbols, "a_longer_name")) == 0, "Remove the old symbol prefix")
+
+	undo := source_view.Request {action = .Undo, declaration = short.declaration}
+	redo := source_view.Request {action = .Redo, declaration = short.declaration}
+	if !named.request(test, &job, undo, allocator) || !expect_full_projection(test, &job) ||
+	!named.request(test, &job, redo, allocator) || !expect_full_projection(test, &job) ||
+	!named.request(test, &job, undo, allocator) do return
+	rename.text = "new_branch"
+	if !named.request(test, &job, rename, allocator) || !expect_full_projection(test, &job) do return
+	if !testing.expect(test, !job.draft_redo, "Discard Redo when a new edit replaces it") do return
+	if !named.request(test, &job, fold, allocator) || !expect_full_projection(test, &job) do return
+
+	literal := named.find_integer(job.view, 7)
+	edit    := source_view.Request {action = .Replace, declaration = literal.declaration, occurrence = literal.occurrence, text = "123"}
+	if !named.request(test, &job, edit, allocator) || !expect_full_projection(test, &job) do return
+	first_owner := job.views[job.displayed].code_owner
+	rotated     := false
+
+	// Use three spellings so the older working indexes can be evicted.
+	spellings := string.["rollover_name_one", "rollover_name_two", "rollover_name_three"]
+
+	for index in 0..<24 {
+		previous_rows := raw_data(job.view.rows)
+		rename.text    = spellings[index % len(spellings)]
+		if !named.request(test, &job, rename, allocator) || !expect_full_projection(test, &job) do return
+		buffer := job.views[job.displayed].rows
+		if !testing.expect(test, buffer.data == raw_data(job.view.rows) && buffer.data != previous_rows &&
+			buffer.count == len(job.view.rows) && buffer.capacity - buffer.count <= buffer.count / 4,
+			"Keep separate display buffers and release excess row capacity") do return
+		rotated = rotated || first_owner != job.views[job.displayed].code_owner
+	}
+
+	testing.expect(test, rotated, "Rotate code arenas when retained display storage reaches its limit")
+	states, cursor := history.checkpoint(&job.working)
+	base       := raw_data(job.indexes.base.index.items)
+	last_index := index_for(&job, states[cursor])
+	previous_index := index_for(&job, states[cursor - 1])
+	if !testing.expect(test, last_index != nil && previous_index != nil, "Keep the last two working indexes") do return
+	last     := raw_data(last_index.items)
+	previous := raw_data(previous_index.items)
+	if !testing.expect(test, index_for(&job, states[cursor - 2]) == nil, "Evict older working indexes") do return
+	// A refused edit must leave both indexes available for the next Undo and Redo.
+	rename.text = "caller"
+	if !named.refuse(test, &job, rename, allocator) do return
+	if !named.request(test, &job, undo, allocator) || !expect_full_projection(test, &job) ||
+	!testing.expect(test, raw_data(index_for(&job, states[cursor - 1]).items) == previous, "Undo keeps its checked index") ||
+	!named.request(test, &job, redo, allocator) || !expect_full_projection(test, &job) ||
+	!testing.expect(test, raw_data(index_for(&job, states[cursor]).items) == last, "Redo keeps its checked index") do return
+
+	for position := cursor - 1; position >= cursor - 3; position -= 1 {
+		if !named.request(test, &job, undo, allocator) || !expect_full_projection(test, &job) do return
+		if !testing.expect(test, history.current(&job.working) == states[position], "Keep the graph for deep Undo") do return
+	}
+
+	deep := states[cursor - 3]
+	if !testing.expect(test, index_for(&job, deep) == nil && named.find_integer(job.view, 123).occurrence == literal.occurrence,
+		"Project an evicted rename with the edited integer") do return
+	before := retained_memory(&job)
+	if !named.refuse(test, &job, rename, allocator) || !expect_full_projection(test, &job) ||
+	!testing.expect(test, job.draft_redo && history.current(&job.working) == deep && retained_memory(&job) == before,
+		"Release temporary indexes and preserve the cursor after rejection") ||
+	!named.request(test, &job, redo, allocator) || !expect_full_projection(test, &job) ||
+	!named.request(test, &job, undo, allocator) || !expect_full_projection(test, &job) do return
+	if !testing.expect(test, index_for(&job, deep) == nil && index_for(&job, states[cursor - 2]) == nil &&
+		raw_data(last_index.items) == last && raw_data(previous_index.items) == previous &&
+		raw_data(job.indexes.base.index.items) == base, "Keep all three semantic indexes during deep navigation") do return
+
+	for state in states {
+		name, found := checker.syntax_name_at(&state.graph, short.occurrence)
+		address     := uintptr(raw_data(name))
+		retained    := false
+
+		for part := state.storage; part != nil; part = part.previous {
+			start := uintptr(raw_data(part.arena.buffer))
+			end   := state.end.used if part == state.storage else part.arena.used
+			if address >= start && address + uintptr(len(name)) <= start + uintptr(end) do retained = true
+		}
+
+		if !testing.expect(test, found && retained, "Keep syntax names in the state's storage or its prefix") do return
+	}
+
+	if !named.request(test, &job, { action = .Save_Draft, declaration = short.declaration }, allocator) do return
+
+	resumed := source_view.Worker {.input, syntax_digest = string(job.digest[:]), in_place = true, resume_draft = true}
+	resumed.session.history.allocator = allocator
+	defer source_view.release_working_copy(&resumed)
+	if !named.request(test, &resumed, { action = .Load }, allocator) || !expect_full_projection(test, &resumed) do return
+	if !testing.expect(test, same_rows(job.view.rows, resumed.view.rows), "Resume with equivalent display data in a new workspace") do return
+	if !testing.expect(test, resumed.draft_redo && index_for(&resumed, history.current(&resumed.working)) == nil, "Restore Redo at an evicted cursor") ||
+	!named.request(test, &resumed, redo, allocator) || !expect_full_projection(test, &resumed) ||
+	!named.request(test, &resumed, undo, allocator) || !expect_full_projection(test, &resumed) ||
+	!testing.expect(test, same_rows(job.view.rows, resumed.view.rows), "Return to the saved cursor after Redo") do return
+	if !named.request(test, &resumed, { action = .Commit, declaration = short.declaration, description = "Rename the helper" }, allocator) do return
+	if !testing.expect(test, resumed.workspace == nil && same_rows(job.view.rows, resumed.view.rows), "Keep Commit's rows after releasing the checked graph") do return
+	if !testing.expect(test, resumed.indexes.base.arena == nil && resumed.indexes.recent[0].arena == nil && resumed.indexes.recent[1].arena == nil,
+		"Release every index after Commit") do return
+	if !named.request(test, &resumed, { action = .Whole_Graph, declaration = short.declaration }, allocator) do return
+	if !expect_full_projection(test, &resumed) do return
+
+	edit.text = "456"
+	if !named.request(test, &job, edit, allocator) || !expect_full_projection(test, &job) ||
+	!testing.expect(test, !job.draft_redo && index_for(&job, deep) != nil, "Keep the rebuilt parent after accepting the new branch") ||
+	!named.refuse(test, &job, redo, allocator) ||
+	!named.request(test, &job, undo, allocator) || !expect_full_projection(test, &job) ||
+	!named.request(test, &job, redo, allocator) || !expect_full_projection(test, &job) do return
+	testing.expect(test, named.find_integer(job.view, 456).occurrence == literal.occurrence, "Redo only the replacement branch")
+
+	if !named.request(test, &job, { action = .Focus, declaration = caller.declaration }, allocator) do return
+	rename.text = "somewhat_longer_name_in_the_focused_graph"
+	if !named.request(test, &job, rename, allocator) || !expect_full_projection(test, &job) do return
+	root_name := "renamed_root"
+	if !named.request(test, &job, { action = .Rename, declaration = caller.declaration, occurrence = caller.occurrence, text = root_name }, allocator) ||
+	!expect_full_projection(test, &job) do return
+	testing.expect(test, job.view.root_name == root_name && job.view.rows[job.view.selected].occurrence == caller.occurrence,
+		"Keep focus and selection on the renamed root")
+}
+
+@(test)
+resume_evicted_splice :: proc(test: ^testing.T) {
+	storage := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&storage)
+	allocator       := memory.growing_arena_allocator(&storage)
+	folder, failure := os.make_directory_temp("", "formula-splice-projection-*", allocator)
+	if !testing.expect_value(test, failure, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	pin, frozen := named.freeze(test, folder, allocator)
+	if !frozen do return
+	input := path.join(folder, named.INPUT)
+	job   := source_view.Worker {.input, syntax_digest = pin, in_place = true}
+	job.session.history.allocator = allocator
+	defer source_view.release_working_copy(&job)
+	if !named.request(test, &job, { action = .Load }, allocator) do return
+	integer     := named.find_integer(job.view, 2)
+	declaration := integer.declaration
+	if !named.request(test, &job, { action = .Statements, .declaration }, allocator) do return
+	donor, anchor: u64
+
+	for row in job.view.rows {
+		if row.kind != .Statement do continue
+		if row.text == "value += 3" do donor = row.occurrence
+		if row.text == "value *= 4" do anchor = row.occurrence
+	}
+
+	if !named.request(test, &job, { action = .Insert_After, .declaration, occurrence = anchor, .donor }, allocator) do return
+	edit := source_view.Request {action = .Replace, .declaration, occurrence = integer.occurrence, text = "9"}
+	if !named.request(test, &job, edit, allocator) do return
+	changed  := history.current(&job.working)
+	edit.text = "10"
+	if !named.request(test, &job, edit, allocator) do return
+	edit.text = "11"
+	undo     := source_view.Request {action = .Undo, .declaration}
+	if !named.request(test, &job, edit, allocator) ||
+	!testing.expect(test, index_for(&job, changed) == nil, "Evict the first edit after insertion") ||
+	!named.request(test, &job, undo, allocator) || !named.request(test, &job, undo, allocator) ||
+	!expect_full_projection(test, &job) ||
+	!testing.expect(test, index_for(&job, changed) != nil, "Recheck the changed literal layout") ||
+	!named.request(test, &job, {action = .Save_Draft, .declaration}, allocator) do return
+
+	resumed := source_view.Worker {.input, syntax_digest = string(job.digest[:]), in_place = true, resume_draft = true}
+	resumed.session.history.allocator = allocator
+	defer source_view.release_working_copy(&resumed)
+	if !named.request(test, &resumed, { action = .Load }, allocator) || !expect_full_projection(test, &resumed) ||
+	!named.request(test, &resumed, {action = .Redo, .declaration}, allocator) || !expect_full_projection(test, &resumed) do return
+	testing.expect(test, named.find_integer(resumed.view, 10).occurrence == integer.occurrence, "Redo after the restored insertion")
+}
+
+Retained_Memory :: struct {
+	graph, total, touched, reserved: int,
+}
+
+retained_memory :: proc(job: ^source_view.Worker) -> (result: Retained_Memory) {
+	for part := job.graph_tail; part != nil; part = part.previous {
+		result.graph    += part.arena.used
+		result.touched  += part.arena.touched
+		result.reserved += part.arena.reserved
+	}
+
+	result.total = result.graph
+	indexes: [3]^memory.Arena = {job.indexes.base.arena, job.indexes.recent[0].arena, job.indexes.recent[1].arena}
+
+	for arena in indexes {
+		if arena == nil do continue
+		result.total    += arena.used
+		result.touched  += arena.touched
+		result.reserved += arena.reserved
+	}
+
+	for &view in job.views {
+		bytes        := view.storage.total_allocated + view.code_storage.total_allocated + view.rows.capacity * size_of(source_view.Row)
+		result.total += bytes
+		result.touched  += bytes
+		result.reserved += bytes
+	}
+
+	return
+}
+
+@(test)
+reclaim_divergent_redo_graphs :: proc(test: ^testing.T) {
+	storage := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&storage)
+	allocator       := memory.growing_arena_allocator(&storage)
+	folder, failure := os.make_directory_temp("", "formula-divergent-redo-*", allocator)
+	if !testing.expect_value(test, failure, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	main :: `#module app
+seed :: proc() -> int { return 7 }
+main :: proc() -> int { return seed() + value() }
+`
+	helper :: `#module app
+value :: proc() -> int { return seed() + 12 }
+`
+	if !testing.expect_value(test, os.write_entire_file(path.join(folder, "main.fm"), transmute([]u8) main), os.Error.None) ||
+	!testing.expect_value(test, os.write_entire_file(path.join(folder, "helper.fm"), transmute([]u8) helper), os.Error.None) do return
+	pin, frozen := named.invoke(test, folder, allocator, 0, "source", "freeze", ".", "--portable", "--database", "-o", named.INPUT)
+	if !frozen do return
+	input := path.join(folder, named.INPUT)
+	job   := source_view.Worker {.input, syntax_digest = pin, in_place = true}
+	job.session.history.allocator = allocator
+	defer source_view.release_working_copy(&job)
+	if !named.request(test, &job, { action = .Load }, allocator) do return
+	seed  := heading(job.view, "seed")
+	value := named.find_integer(job.view, 12)
+	if !testing.expect(test, seed.occurrence != 0 && value.occurrence != 0) do return
+	rename := source_view.Request {action = .Rename, declaration = seed.declaration, occurrence = seed.occurrence, text = "retained_seed"}
+	edit   := source_view.Request {action = .Replace, declaration = value.declaration, occurrence = value.occurrence, text = "13"}
+	undo   := source_view.Request {action = .Undo, declaration = value.declaration}
+	redo   := source_view.Request {action = .Redo, declaration = value.declaration}
+	if !named.request(test, &job, rename, allocator) || !expect_full_projection(test, &job) || !named.request(test, &job, edit, allocator) ||
+	!named.request(test, &job, undo, allocator) do return
+	prefix       := history.current(&job.working)
+	shared, kept := checker.syntax_name_at(&prefix.graph, seed.occurrence)
+	if !testing.expect(test, kept) do return
+	before     := retained_memory(&job)
+	rename.text = "main"
+	if !named.refuse(test, &job, rename, allocator) ||
+	!testing.expect(test, job.draft_redo && retained_memory(&job) == before, "Preserve the Redo graph and its arenas after a refused edit") ||
+	!named.request(test, &job, redo, allocator) ||
+	!testing.expect(test, named.find_integer(job.view, 13).occurrence == value.occurrence, "Redo the refused branch") do return
+
+	if !named.request(test, &job, undo, allocator) do return
+	edit.text = "14"
+	if !named.request(test, &job, edit, allocator) do return
+	first_branch := job.graph_tail
+	edit.text     = "15"
+	if !named.request(test, &job, edit, allocator) ||
+	!testing.expect(test, job.graph_tail == first_branch, "Append without reserving another graph arena") ||
+	!named.request(test, &job, undo, allocator) do return
+	edit.text = "16"
+	if !named.request(test, &job, edit, allocator) ||
+	!testing.expect(test, job.graph_tail.previous == first_branch, "Keep the prefix of a nested divergence") ||
+	!named.request(test, &job, undo, allocator) || !named.request(test, &job, undo, allocator) do return
+	edit.text = "13"
+	if !named.request(test, &job, edit, allocator) ||
+	!testing.expect(test, job.graph_tail.previous == prefix.storage, "Discard both obsolete graph segments") do return
+
+	cycles :: #config(FMDB_REDO_CYCLES, 64)
+	warm: Retained_Memory
+
+	for cycle in 0..<cycles {
+		if !named.request(test, &job, undo, allocator) do return
+		edit.text = "14" if cycle % 2 == 0 else "13"
+		if !named.request(test, &job, edit, allocator) do return
+		states, cursor := history.checkpoint(&job.working)
+		state       := states[cursor]
+		name, found := checker.syntax_name_at(&state.graph, seed.occurrence)
+		if !testing.expect(test, cursor == 2 && len(states) == 3 && states[1] == prefix && !job.draft_redo &&
+			state.storage.previous == prefix.storage && prefix.storage.previous == nil &&
+			state.storage.arena.reserved < prefix.storage.arena.reserved &&
+			prefix.storage.arena.used == prefix.end.used && found && raw_data(name) == raw_data(shared),
+			"Keep only the shared prefix and the replacement branch") do return
+		current := retained_memory(&job)
+		if cycle < 4 {
+			warm.graph    = max(warm.graph, current.graph)
+			warm.total    = max(warm.total, current.total)
+			warm.touched  = max(warm.touched, current.touched)
+			warm.reserved = max(warm.reserved, current.reserved)
+		} else if !testing.expectf(test, current.graph <= warm.graph + 256 && current.total <= warm.total + 256 * 1024 &&
+			current.touched <= warm.touched + 256 * 1024 && current.reserved <= warm.reserved + 256 * 1024,
+			"Keep graph, index and projection storage bounded at cycle {}: {} against warm {}",
+			cycle, current, warm) do return
+	}
+
+	if !expect_full_projection(test, &job) || !named.request(test, &job, undo, allocator) ||
+	!named.refuse(test, &job, {action = .Switch_Branch, branch = "main"}, allocator) ||
+	!named.request(test, &job, {action = .Save_Draft, description = "Keep the prefix"}, allocator) do return
+	resumed := source_view.Worker {.input, syntax_digest = string(job.digest[:]), in_place = true, resume_draft = true}
+	resumed.session.history.allocator = allocator
+	defer source_view.release_working_copy(&resumed)
+	if !named.request(test, &resumed, { action = .Load }, allocator) ||
+	!testing.expect(test, resumed.draft_redo && resumed.restored_description == "Keep the prefix") ||
+	!named.request(test, &resumed, redo, allocator) ||
+	!testing.expect(test, named.find_integer(resumed.view, 13 if cycles % 2 == 0 else 14).occurrence == value.occurrence) ||
+	!named.request(test, &resumed, undo, allocator) do return
+	edit.text = "15"
+	if !named.request(test, &resumed, edit, allocator) || !expect_full_projection(test, &resumed) ||
+	!named.request(test, &resumed, {action = .Commit, description = "Publish the replacement branch"}, allocator) ||
+	!testing.expect(test, resumed.graph_tail == nil && resumed.workspace == nil &&
+		named.find_integer(resumed.view, 15).occurrence == value.occurrence && heading(resumed.view, "retained_seed").occurrence == seed.occurrence,
+		"Read the committed projection after releasing the graph segments") ||
+	!named.request(test, &resumed, {action = .Whole_Graph}, allocator) || !expect_full_projection(test, &resumed) do return
+	generation, read := named.read_generation(test, input, string(resumed.digest[:]), allocator)
+	if !read do return
+	address := blake3.digest_hex(generation.graph.head.address)
+	committed_storage := resumed.graph_tail
+	if !named.request(test, &resumed, { action = .Create_Branch, branch = "replacement", revision = string(address[:]) }, allocator) do return
+	_ = testing.expect(test, resumed.graph_tail != committed_storage && resumed.graph_tail.previous == nil &&
+		named.find_integer(resumed.view, 15).occurrence == value.occurrence, "Replace the graph storage on branch publication")
+}
+
+@(test)
+document_name_positions :: proc(test: ^testing.T) {
+	storage := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&storage)
+	allocator       := memory.growing_arena_allocator(&storage)
+	folder, failure := os.make_directory_temp("", "formula-projection-names-*", allocator)
+	if !testing.expect_value(test, failure, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	source :: `#module app
+@(private = "file") /* 012345678901234567890123456789012345678901234567890123456789 */ wrapped_name :: proc() -> int { return 7 }
+@(private = "file") inline_name :: proc() -> int { return wrapped_name() }
+main :: proc() -> int { return inline_name() }
+`
+	document, imported := structured.import_module({{"main.fm", source}}, allocator)
+	if !testing.expect(test, imported, "Import a document with file-private declarations") do return
+	data, encoded := structured.encode(document, allocator)
+	if !testing.expect(test, encoded) do return
+	job := source_view.Worker {input = path.join(folder, "app.fms", allocator = allocator)}
+	job.session.history.allocator = allocator
+	defer source_view.release_working_copy(&job)
+	if !testing.expect_value(test, os.write_entire_file(job.input, data), os.Error.None) do return
+	if !named.request(test, &job, { action = .Load }, allocator) do return
+	wrapped     := heading(job.view, "wrapped_name")
+	inline_name := heading(job.view, "inline_name")
+	if !testing.expect(test, wrapped.occurrence != 0 && inline_name.occurrence != 0) do return
+	testing.expect(test, inline_name.name_line == 0 && inline_name.name_column == 20, "Count the inline attribute")
+	testing.expect(test, wrapped.name_line == 1 && wrapped.name_column == 4, "Include continuation indentation")
+	first := job.view.headings[wrapped.declaration]
+	testing.expect(test, job.view.selected == first && job.view.rows[first + 1].kind == .Other, "Keep selection on the heading")
+	fold := source_view.Request {action = .Fold, declaration = wrapped.declaration}
+	if !named.request(test, &job, fold, allocator) do return
+	closed := heading(job.view, "wrapped_name")
+	testing.expect(test, closed.name_line == 0 && closed.name_column == 0 && closed.text != "", "Start the folded name at the origin")
+	if !named.request(test, &job, fold, allocator) do return
+	opened := heading(job.view, "wrapped_name")
+	testing.expect(test, opened.name_line == 1 && opened.name_column == 4, "Restore the wrapped name position")
+}

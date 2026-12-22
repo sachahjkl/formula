@@ -1,0 +1,323 @@
+#module source_view
+
+source_model :: #import "std:lang/source"
+#import "../checker"
+#import "std:collections"
+#import "std:devenv/dependencies"
+#import "std:devenv/folding"
+#import "std:format"
+#import "std:memory"
+#import "std:os"
+#import "std:sort"
+#import "std:strings"
+#import "std:text/utf8"
+
+@(private = "file")
+Graph_Heading :: struct {
+	path, source: string,
+	file:         u32,
+	start:        u32,
+	first_detail: int,
+}
+
+@(private = "file")
+// Reverse traversal sees a detail at an endpoint before the span changes.
+Graph_Position_Kind :: enum { End, Start, Subtree, Integer }
+
+@(private = "file")
+Graph_Position :: struct {
+	position: u64,
+	kind:     Graph_Position_Kind,
+	slot, next_detail: int,
+}
+
+@(private = "file")
+graph_position_less :: proc(left, right: Graph_Position) -> bool {
+	if left.position != right.position do return left.position < right.position
+	if left.kind != right.kind do return int(left.kind) < int(right.kind)
+	return left.slot < right.slot
+}
+
+@(private = "file")
+graph_positions :: proc(graph: ^checker.Frozen_Syntax, index: ^checker.Syntax_Index, headings: []Graph_Heading, subtrees: []checker.Syntax_Subtree, mode: Splice_Mode, allocator: Allocator) -> (positions: []Graph_Position, ok: bool) {
+	integer_capacity := len(index.items) if mode != .Expression else 0
+	storage, failure := memory.make_slice_non_zeroed(Graph_Position, 2 * len(headings) + integer_capacity + len(subtrees), allocator)
+	if failure != .None do return
+	positions = storage
+
+	for declaration, slot in index.bindings.declarations {
+		path, text, start, end := checker.syntax_declaration_span(graph, declaration.id) or_return
+		file := checker.syntax_position(graph, declaration.id, 0) or_return
+		headings[slot]      = {.path, source = text, .start, file = source_model.identity_file_number(file), first_detail = -1}
+		positions[2 * slot] = {position = file | u64(start), kind = .Start, .slot}
+		positions[2 * slot + 1] = {position = file | u64(end), kind = .End, .slot}
+	}
+
+	count := 2 * len(headings)
+
+	for item, slot in subtrees {
+		position        := checker.syntax_position(graph, item.id, item.offset) or_return
+		positions[count] = {.position, kind = .Subtree, .slot}
+		count += 1
+	}
+
+	for item, slot in index.items[:integer_capacity] {
+		if item.kind != .Expr_Int do continue
+		path, start := checker.syntax_location(graph, item.id)
+		if path == "" do return
+		position        := checker.syntax_position(graph, item.id, start) or_return
+		positions[count] = {.position, kind = .Integer, .slot}
+		count += 1
+	}
+
+	positions = positions[:count]
+	sort.sort_slice(positions, graph_position_less)
+	// Match the binding index: a detail has an owner only inside one declaration span.
+	// Walk backwards to build each owner's detail list in source order.
+	active, active_slots := 0, 0
+
+	for slot := len(positions) - 1; slot >= 0; slot -= 1 {
+		position := &positions[slot]
+		switch position.kind {
+		case .End:
+			active       += 1
+			active_slots ~= position.slot
+		case .Start:
+			active       -= 1
+			active_slots ~= position.slot
+		case .Integer, .Subtree:
+			if active != 1 do continue
+			// With one active span, the exclusive OR gives its slot.
+			owner := active_slots
+			position.next_detail         = headings[owner].first_detail
+			headings[owner].first_detail = slot
+		}
+	}
+
+	return positions, true
+}
+
+@(private = "file")
+graph_callers :: proc(bindings: checker.Syntax_Bindings, allocator: Allocator) -> (result: []dependencies.Edge, ok: bool) {
+	slots := collections.Map(u64, int) {.allocator}
+	if collections.map_reserve(&slots, len(bindings.declarations)) != .None do return
+
+	for declaration, slot in bindings.declarations {
+		if collections.map_set(&slots, declaration.id, slot) != .None do return
+	}
+
+	callers := collections.array_make(dependencies.Edge, len(bindings.references), allocator)
+
+	for reference in bindings.references {
+		if reference.owner == 0 do continue
+		owner  := collections.map_get(&slots, reference.owner) or_return
+		target := collections.map_get(&slots, reference.target) or_return
+		if collections.array_append(&callers, dependencies.Edge { .target, .owner }) != .None do return
+	}
+
+	result = callers.data[:callers.count]
+	return result, true
+}
+
+// Projection storage outlives the checked graph after Commit. Only live states can match a cache entry.
+Graph_View :: struct {
+	rows:         collections.Array(Row),
+	storage:      memory.Growing_Arena,
+	state:        ^Checked_Graph,
+	view:         Projection,
+	code_entries: []Graph_Code,
+	code_owner:   int,
+	rename_ready: bool,
+	// Each result borrows display bytes from only one of the two arenas.
+	code_storage: memory.Growing_Arena,
+	code_limit:   int,
+}
+
+@(private)
+select_graph_occurrence :: proc(view: ^Projection, index: ^checker.Syntax_Index, root, selection, occurrence: u64) {
+	view.selected = 0
+	slot, found  := source_model.scalar_index(index.bindings.declarations, selection)
+	if !found || view.headings[slot] < 0 {
+		slot, found = source_model.scalar_index(index.bindings.declarations, root)
+		if found do view.selected = view.headings[slot]
+		return
+	}
+	view.selected = view.headings[slot]
+	if occurrence == 0 || occurrence == selection do return
+
+	for row, position in view.rows[view.selected:] {
+		if row.declaration != slot do break
+		if row.occurrence == occurrence {
+			view.selected += position
+			return
+		}
+	}
+}
+
+// Declaration slots match the binding index even when syntax nodes are not in source order.
+// The published rows keep their display data in the selected code arena.
+project_graph :: proc(graph: ^checker.Frozen_Syntax, index: ^checker.Syntax_Index, folded: []bool, root, selection, occurrence: u64, mode: Splice_Mode, allocator: Allocator, code: ^Graph_Code_Builder = nil) -> (view: Projection, ok: bool) {
+	if graph == nil || index == nil || len(index.bindings.declarations) == 0 do return
+	declarations := index.bindings.declarations
+	scratch      := memory.growing_arena_make(os.heap_allocator())
+	defer memory.growing_arena_destroy(&scratch)
+	temporary := memory.growing_arena_allocator(&scratch)
+	headings, headings_error := memory.make_slice_non_zeroed(Graph_Heading, len(declarations), temporary)
+	if headings_error != .None do return
+	subtrees: []checker.Syntax_Subtree
+	switch mode {
+	case .None:
+	case .Statement: subtrees = checker.syntax_statements(graph, temporary) or_return
+	case .Expression: subtrees = checker.syntax_values(graph, temporary) or_return
+	}
+	subtree_kind  := Row_Kind.Expression if mode == .Expression else Row_Kind.Statement
+	subtree_label := "Expression" if mode == .Expression else "Statement"
+	positions     := graph_positions(graph, index, headings, subtrees, mode, temporary) or_return
+	callers       := graph_callers(index.bindings, temporary) or_return
+	root_slot, rooted         := source_model.scalar_index(declarations, root)
+	selected, selection_found := source_model.scalar_index(declarations, selection)
+	visible: []bool
+	if rooted {
+		visible = dependencies.reachable(callers, len(declarations), root_slot, temporary) or_return
+		if !selection_found || !visible[selected] do selected = root_slot
+	} else if !selection_found {
+		selected = -1
+	}
+	sort.sort_slice(callers, dependencies.edge_less)
+	origins := collections.Array(dependencies.Origin) {allocator = temporary}
+	rows    := collections.Array(Row) {allocator = allocator}
+	if code != nil {
+		// Resizing a large array in the display arena retains every earlier buffer.
+		rows = code.target.rows
+		rows.allocator = os.heap_allocator()
+		rows.count     = 0
+	}
+	defer if code != nil do code.target.rows = rows
+	if !rooted && collections.array_reserve(&rows, len(declarations)) != .None do return
+	rows_by_slot, slots_error := memory.make_slice_non_zeroed(int, len(declarations), allocator)
+	if slots_error != .None do return
+	view.headings = rows_by_slot
+	code_targets, targets_error := memory.make_slice_non_zeroed(Data_Declaration, len(declarations), allocator)
+	if targets_error != .None do return
+	view.declarations = code_targets
+	if code != nil {
+		entries, allocation := memory.make_slice(Graph_Code, len(declarations), allocator)
+		if allocation != .None do return
+		code.entries = entries
+	}
+
+	display := code.allocator if code != nil else allocator
+	details := code.details if code != nil && code.details.procedure != nil else allocator
+
+	for declaration, slot in declarations {
+		rows_by_slot[slot] = -1
+		code_targets[slot] = {occurrence = declaration.id, file = int(headings[slot].file)}
+		if rooted && !visible[slot] {
+			name, copied := strings.clone(declaration.name, details)
+			if copied != .None do return
+			code_targets[slot].name = name
+		}
+	}
+
+	module, _ := checker.syntax_origin(graph, declarations[0].id)
+	module_name, module_error := strings.clone(module, details)
+	if module_error != .None do return
+	view.module_name = module_name
+	highlight: Highlight
+	highlight.spans.allocator = temporary
+	number := 0
+
+	for position in positions {
+		if position.kind != .Start do continue
+		slot := position.slot
+		if rooted && !visible[slot] do continue
+		declaration := declarations[slot]
+		identity, origin_name, origin_path := checker.syntax_module_origin(graph, declaration.id) or_return
+		if collections.array_append(&origins, dependencies.Origin { .slot, .identity, name = origin_name, path = origin_path, declaration_name = declaration.name }) != .None do return
+		heading := headings[slot]
+		closed  := slot < len(folded) && folded[slot]
+		view.headings[slot] = rows.count
+		if selected == slot do view.selected = rows.count
+
+		label := "+  Procedure" if closed else "-  Procedure"
+		if declaration.kind == .Decl_Const && !declaration.type_alias {
+			label = "+  Constant" if closed else "-  Constant"
+		} else if declaration.kind != .Decl_Proc {
+			label = "+  Type" if closed else "-  Type"
+		}
+
+		line, start   := heading.source, heading.start
+		_, name_start := checker.syntax_location(graph, declaration.id)
+		if name_start < start || int(name_start - start) >= len(line) do return {}, false
+		if closed {
+			start = name_start
+			line  = declaration.name
+		}
+		tokens     := checker.syntax_tokens_from(graph, declaration.id, start) or_return
+		row        := Row {path = heading.path, kind = .Name, .label, initial = declaration.name, declaration = slot, occurrence = declaration.id, declaration_closed = closed, procedure = declaration.kind == .Decl_Proc}
+		entry      := Graph_Code {source = line, .tokens, .start, name_offset = name_start - start}
+		first_code := rows.count
+		previous   := reusable_code_rows(code.previous, entry, row) if code != nil else nil
+		if len(previous) != 0 {
+			if !append_reused_code(&rows, previous, &number) do return {}, false
+			row.initial = previous[0].initial
+		} else {
+			name, name_error := strings.clone(row.initial, display)
+			if name_error != .None do return
+			row.initial = name
+			if !append_source_rows(&rows, line, start, entry.name_offset, tokens, row, &number, &highlight, display) do return {}, false
+		}
+		code_targets[slot].name = row.initial
+		if rooted && slot == root_slot do view.root_name = row.initial
+		if code != nil {
+			entry.count        = rows.count - first_code
+			code.entries[slot] = entry
+		}
+		if closed do continue
+
+		ordinal, subtree_number := 0, 0
+		selected_occurrence     := occurrence if selection_found && selected == slot else 0
+
+		for link := heading.first_detail; link != -1; link = positions[link].next_detail {
+			detail := positions[link]
+			if detail.kind == .Subtree {
+				subtree_number += 1
+				subtree        := subtrees[detail.slot]
+				// Nested expressions can share a long prefix. Keep one bounded preview per row.
+				prefix        := subtree.text[:min(256, len(subtree.text))]
+				preview, _, _ := strings.cut_byte(prefix, '\n')
+				preview        = preview[:utf8.validate_prefix(preview)]
+				text, failure := strings.concatenate({ preview, " …" if len(preview) < len(subtree.text) else "" }, allocator)
+				if failure != .None do return {}, false
+				if selected_occurrence == subtree.id do view.selected = rows.count
+				detail_label := format.to_string("{} {}", subtree_label, subtree_number, allocator = allocator)
+				if detail_label == "" || collections.array_append(&rows, Row { kind = subtree_kind, label = detail_label, .text, declaration = slot, occurrence = subtree.id }) != .None do return {}, false
+			} else {
+				ordinal += 1
+				literal := integer_row(slot, index.items[detail.slot].id, index.items[detail.slot].value, ordinal, details) or_return
+				if !append_occurrence_row(&rows, literal, selected_occurrence, &view.selected, details) do return {}, false
+			}
+		}
+
+		first    := sort.lower_bound(callers, dependencies.Edge {target = slot}, dependencies.edge_less)
+		previous := -1
+
+		for caller in callers[first:] {
+			if caller.target != slot do break
+			if caller.owner == previous || (rooted && !visible[caller.owner]) do continue
+			previous = caller.owner
+			text    := format.to_string("{}:{}", headings[caller.owner].path, declarations[caller.owner].name, allocator = details)
+			link    := Row { label = "Called by" if declaration.kind == .Decl_Proc else "Used by", .text, declaration = slot, caller = caller.owner + 1 }
+			if text == "" || collections.array_append(&rows, link) != .None do return {}, false
+		}
+	}
+
+	// Leave room for small edits without keeping a subtree view's full capacity.
+	if code != nil && rows.capacity - rows.count > rows.count / 4 {
+		_ = collections.array_shrink(&rows, rows.count + rows.count / 16)
+	}
+	view.rows         = rows.data[:rows.count]
+	view.folds        = folding.unfolded(view.rows)
+	view.dependencies = dependencies.build(len(declarations), origins.data[:origins.count], callers, temporary, details) or status { return }
+	return view, true
+}

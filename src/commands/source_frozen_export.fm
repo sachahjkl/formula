@@ -1,0 +1,247 @@
+#module commands
+
+#import "base:target"
+#import "std:bytes"
+#import "std:collections"
+#import "std:sort"
+#import "std:lang/source"
+#import "std:os"
+#import "std:path"
+#import "std:storage/objects"
+#import "std:strings"
+#import "std:text/ascii"
+
+@(private = "file")
+frozen_export_error :: proc(streams: Streams, subject, detail: string) -> bool {
+	command_error(streams, {problem = .Operation, .detail, .subject})
+	return false
+}
+
+@(private = "file")
+frozen_export_path :: proc(name: string) -> bool {
+	if !source.resource_path_valid(name) do return false
+	remaining := name
+
+	for {
+		component, next, nested := strings.cut_byte(remaining, '/')
+		if strings.trim_right(component, " .") != component ||
+		ascii.index_any_byte(component, ":<>\"|?*", below = 32) >= 0 do return false
+
+		// Windows reserves device names even with an extension.
+		stem, _, _ := strings.cut_byte(component, '.')
+		stem        = strings.trim_right(stem, " ")
+
+		for device in string.["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"] {
+			if strings.ascii_equal_fold(stem, device) do return false
+		}
+
+		if len(stem) > 3 && (strings.ascii_equal_fold(stem[:3], "COM") || strings.ascii_equal_fold(stem[:3], "LPT")) {
+			number := stem[3:]
+			if (len(number) == 1 && number[0] >= '0' && number[0] <= '9') ||
+			number == "¹" || number == "²" || number == "³" do return false
+		}
+		if !nested do return true
+		remaining = next
+	}
+}
+
+// Inspect the original parents before normalization can hide a link followed by "..".
+@(private = "file")
+frozen_export_parents :: proc(name: string, allow_missing: bool) -> bool {
+	current := path.parent(name)
+
+	for {
+		info, status := os.lstat(current, Allocator {})
+		if !(status == .Not_Found && allow_missing) && (status != .None || info.type != .Directory) do return false
+		parent := path.parent(current)
+		if parent == current do return true
+		current = parent
+	}
+}
+
+@(private = "file")
+frozen_path_less :: proc(left, right: source.Captured_File) -> bool {
+	return strings.compare(left.path, right.path) < 0
+}
+
+// A source can also be a #load input. Both roles must export the same bytes.
+@(private)
+validate_graph_files :: proc(files: []source.Captured_File, streams: Streams) -> bool {
+	sort.heap_sort(files, frozen_path_less)
+
+	for file, index in files {
+		if !frozen_export_path(file.path) do return frozen_export_error(streams, file.path, "unsafe captured path: ")
+		if index > 0 && file.path == files[index - 1].path && !bytes.equal(file.data, files[index - 1].data) {
+			return frozen_export_error(streams, file.path, "conflicting captured file: ")
+		}
+	}
+
+	return true
+}
+
+// An extra source in a module directory changes what the text compiler loads.
+// Descend only into prefixes of captured paths. Never follow directory links.
+@(private = "file")
+frozen_export_members :: proc(root: string, files: []source.Captured_File, streams: Streams, allocator: Allocator) -> bool {
+	found   := 0
+	pending := collections.Array(string) {.allocator}
+	if collections.array_append(&pending, "") != .None do return frozen_export_error(streams, root, "cannot queue export directory: ")
+
+	for pending.count != 0 {
+		pending.count -= 1
+		prefix        := pending.data[pending.count]
+		directory     := path.join(root, prefix, allocator = allocator)
+		if directory == "" do return frozen_export_error(streams, root, "cannot allocate export directory: ")
+		info, status := os.lstat(directory, Allocator {})
+		if status != .None || info.type != .Directory do return frozen_export_error(streams, directory, "expected export directory: ")
+		entries, failure := os.read_directory(directory, allocator)
+		if failure != .None do return frozen_export_error(streams, directory, "cannot read export directory: ")
+
+		for entry in entries {
+			nested := entry.type == .Directory
+			name   := strings.concatenate({ prefix, entry.name, "/" if nested else "" }, allocator) or_else ""
+			if name == "" do return frozen_export_error(streams, directory, "cannot allocate export path: ")
+			slot := sort.lower_bound(files, source.Captured_File {path = name}, frozen_path_less)
+			if slot < len(files) {
+				if entry.type == .Regular && files[slot].path == name {
+					found += 1
+					continue
+				}
+				if nested && strings.has_prefix(files[slot].path, name) {
+					if collections.array_append(&pending, name) != .None do return frozen_export_error(streams, name, "cannot queue export directory: ")
+					continue
+				}
+			}
+			return frozen_export_error(streams, name, "unexpected export entry: ")
+		}
+	}
+
+	if found != len(files) do return frozen_export_error(streams, root, "missing export file in ")
+	return true
+}
+
+@(private)
+source_frozen_export :: proc(captured, previous: []source.Captured_File, output: string, check: bool, streams: Streams, allocator: Allocator) -> bool {
+	if output == "" || strings.index_byte(output, 0) >= 0 do return frozen_export_error(streams, output, "invalid export path: ")
+	#if target.OS != .Windows {
+		if strings.contains(output, "\\") || (len(output) >= 2 && output[1] == ':') {
+			return frozen_export_error(streams, output, "invalid export path: ")
+		}
+	}
+	existing := check || len(previous) != 0
+	root, output_error := os.absolute_path(output, allocator)
+	if output_error != .None || !frozen_export_parents(output, !existing) || !frozen_export_parents(root, !existing) {
+		return frozen_export_error(streams, output, "unsafe export path: ")
+	}
+	info, status := os.lstat(root, Allocator {})
+	if existing {
+		if status != .None || info.type != .Directory do return frozen_export_error(streams, output, "expected an export directory: ")
+	} else if status != .Not_Found {
+		return frozen_export_error(streams, output, "expected a new export directory: ")
+	}
+
+	if !validate_graph_files(captured, streams) do return false
+	files := unique_export_files(captured)
+	if len(previous) != 0 {
+		if !validate_graph_files(previous, streams) do return false
+		return update_frozen_export(root, files, unique_export_files(previous), streams, allocator)
+	}
+
+	stage     := root
+	published := false
+	defer if !check && !published && stage != root do _ = os.remove_all(stage)
+	if !check {
+		parent := path.parent(root)
+		if os.make_directory_all(parent) != .None || !frozen_export_parents(root, false) {
+			return frozen_export_error(streams, parent, "cannot prepare export parent: ")
+		}
+		temporary, stage_error := os.make_directory_temp(parent, ".formula-frozen-*", allocator)
+		if stage_error != .None do return frozen_export_error(streams, parent, "cannot stage export in ")
+		stage = temporary
+	}
+
+	for file in files {
+		name := path.join(stage, file.path, allocator = allocator)
+		if name == "" do return frozen_export_error(streams, file.path, "cannot allocate export path: ")
+		if check {
+			if !frozen_export_parents(name, false) || !objects.matches(name, file.data) {
+				return frozen_export_error(streams, name, "export file mismatch: ")
+			}
+		} else if os.make_directory_all(path.parent(name)) != .None || !objects.write_new(name, file.data, allocator) {
+			return frozen_export_error(streams, file.path, "cannot stage captured file: ")
+		}
+	}
+
+	if !frozen_export_members(stage, files, streams, allocator) do return false
+	if check do return true
+	published = frozen_export_parents(root, false) && os.rename_new(stage, root) == .None
+	if !published do return frozen_export_error(streams, output, "cannot publish new export: ")
+	return true
+}
+
+// A change of role can change the number of records for the same path.
+@(private = "file")
+unique_export_files :: proc(files: []source.Captured_File) -> []source.Captured_File {
+	count := 0
+
+	for file in files {
+		if count != 0 && file.path == files[count - 1].path do continue
+		files[count] = file
+		count       += 1
+	}
+
+	return files[:count]
+}
+
+@(private = "file")
+Export_Replacement :: struct {
+	index: int,
+	destination, staged: string,
+}
+
+@(private = "file")
+update_frozen_export :: proc(root: string, files, previous: []source.Captured_File, streams: Streams, allocator: Allocator) -> bool {
+	if len(files) != len(previous) do return frozen_export_error(streams, root, "export paths changed: ")
+	if !frozen_export_members(root, files, streams, allocator) do return false
+	changes := collections.Array(Export_Replacement) {.allocator}
+
+	// A retry can see both generations. Check the entire tree before creating the stage.
+	for file, index in files {
+		if file.path != previous[index].path do return frozen_export_error(streams, file.path, "export paths changed: ")
+		name := path.join(root, file.path, allocator = allocator)
+		if name == "" || !frozen_export_parents(name, false) do return frozen_export_error(streams, file.path, "unsafe export path: ")
+		if objects.matches(name, file.data) do continue
+		if !objects.matches(name, previous[index].data) do return frozen_export_error(streams, name, "export file mismatch: ")
+		if collections.array_append(&changes, Export_Replacement { .index, destination = name }) != .None {
+			return frozen_export_error(streams, name, "cannot queue export file: ")
+		}
+	}
+
+	if changes.count == 0 do return true
+
+	stage, failure := os.make_directory_temp(path.parent(root), ".formula-frozen-*", allocator)
+	if failure != .None do return frozen_export_error(streams, root, "cannot stage export for ")
+	defer _ = os.remove_all(stage)
+
+	for &change in collections.array_to_slice(&changes) {
+		file         := files[change.index]
+		change.staged = path.join(stage, file.path, allocator = allocator)
+		if change.staged == "" || os.make_directory_all(path.parent(change.staged)) != .None ||
+		!objects.write_new(change.staged, file.data, allocator) {
+			return frozen_export_error(streams, file.path, "cannot stage captured file: ")
+		}
+	}
+
+	if !frozen_export_members(root, files, streams, allocator) do return false
+
+	for change in collections.array_to_slice(&changes) {
+		name := change.destination
+		if !frozen_export_parents(name, false) do return frozen_export_error(streams, name, "unsafe export path: ")
+		if objects.matches(name, files[change.index].data) do continue
+		if !objects.matches(name, previous[change.index].data) || os.rename(change.staged, name) != .None {
+			return frozen_export_error(streams, name, "cannot replace export file: ")
+		}
+	}
+
+	return true
+}

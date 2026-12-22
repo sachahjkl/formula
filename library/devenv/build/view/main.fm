@@ -1,0 +1,245 @@
+#module view
+
+// Runs the Formula build inspector.
+// Browse compiler diagnostics, build timings, generated code, and executable layout.
+//
+// The host supplies the compile callback and optional inspection callbacks.
+// The window and the worker share module state. Use one session per process.
+// `open_view` blocks the caller until the session ends and the worker stops.
+// Use `std:devenv/build/report` to inspect a snapshot without a window.
+// During capture, a worker timeout of 180 seconds terminates the process with exit code 1.
+//
+// ```formula
+// #module example
+//
+// #import "std:devenv/build/report"
+// #import "std:devenv/build/view"
+//
+// compile :: proc(data: rawptr, progress: ^report.Progress) -> ^report.Report {
+// 	return (^report.Report)(data)
+// }
+//
+// main :: proc() {
+// 	result: report.Report
+// 	view.worker_initialize(compile, &result)
+// 	defer view.worker_destroy()
+// 	view.dashboard_open()
+// 	assert(view.worker_requested())
+// 	assert(view.worker_execute())
+// 	assert(!view.worker_requested())
+// 	view.dashboard_close()
+// 	assert(view.worker_release_report())
+// }
+// ```
+build_report :: #import "../report"
+#import "std:devenv/workbench"
+#import "std:format"
+#import "std:os"
+#import "std:sync"
+#import "std:temporal"
+#import "std:threads"
+#import "std:ui"
+
+@(private) HEADLESS :: #config(HEADLESS, false)
+@(private) WIDTH :: 1160
+@(private) HEIGHT :: 720
+
+@(private) compile_loop :: proc(data: rawptr) {
+	job     := (^Build_Worker)(data)
+	initial := u32(100) if HEADLESS else workbench.restore_zoom(&job.zoom)
+	defer if !HEADLESS do workbench.save_zoom(&job.zoom, initial)
+	defer _ = worker_release_report()
+
+	for {
+		request := Request(job.request.load(.Acquire))
+		if request == .Close do return
+		if request == .Wait {
+			sync.futex_wait(&job.request, u32(Request.Wait))
+		} else {
+			_ = worker_execute()
+		}
+	}
+}
+
+// Only publish new work after the UI consumes the last completion.
+// Keep the request data stable until the worker has finished.
+@(private) schedule_work :: proc() {
+	if dashboard.work != .Wait || (worker.hosted && !dashboard.open) do return
+	if dashboard.running {
+		worker.progress = {}
+		dashboard.work  = .Compile
+	} else if embedded.pending {
+		embedded.pending = false
+		dashboard.work   = .Embedded
+	} else if dashboard.comparing {
+		dashboard.work  = .Compare
+		worker.baseline = dashboard.baseline
+	} else if dashboard.report != nil && dashboard.selection_pending {
+		dashboard.selection_pending = false
+		dashboard.work   = .Select
+		worker.selection = dashboard.selection
+	} else if dashboard.report != nil && dashboard.typing_requested {
+		dashboard.typing_requested = false
+		dashboard.typing = nil
+		dashboard.work   = .Typing
+	} else if dashboard.report != nil && dashboard.search && dashboard.search_dirty {
+		dashboard.search_dirty = false
+		worker.search_text     = ui.text_field_snapshot(&dashboard.query)
+		dashboard.work         = .Search
+		worker.search_filter   = search_filter
+	} else if dashboard.report != nil && dashboard.procedure >= 0 && !dashboard.reading_source && pass_tab(dashboard.tab) && dashboard.passes == nil {
+		dashboard.work   = .Passes
+		worker.procedure = dashboard.procedure
+	} else if dashboard.report != nil && dashboard.procedure >= 0 && (dashboard.reading_source || dashboard.tab == CODE_TAB) && dashboard.code == nil {
+		dashboard.work   = .Inspect
+		worker.procedure = dashboard.procedure
+	} else {
+		return
+	}
+	worker.progress.cancelled.store(false, .Relaxed)
+	worker.generation = dashboard_generation
+	worker.completed.store(0, .Relaxed)
+	worker.request.store(u32(dashboard.work), .Release)
+	if !worker.hosted do sync.futex_signal(&worker.request)
+}
+
+@(private) request_comparison :: proc(baseline: int) {
+	dashboard.baseline  = baseline
+	dashboard.comparing = true
+}
+
+@(private) retire_view :: proc() {
+	embedded.pending    = false
+	embedded.report     = nil
+	dashboard.report    = nil
+	dashboard.code      = nil
+	dashboard.passes    = nil
+	dashboard.typing    = nil
+	dashboard.matches   = nil
+	dashboard.comparing = false
+	dashboard.selection_pending = false
+	dashboard.typing_requested  = false
+	worker.progress.cancelled.store(true, .Release)
+	retired := dashboard_generation
+	dashboard_generation += 1
+	worker.retired_generation.store(retired, .Release)
+}
+
+@(private) request_build :: proc() {
+	retire_view()
+	clear_history()
+	dashboard.procedure    = -1
+	dashboard.source_entry = -1
+	dashboard.source_table = {}
+	dashboard.search       = false
+	dashboard.search_dirty = false
+	dashboard.failed       = false
+	dashboard.running      = true
+	dashboard.started      = os.monotonic_nanoseconds()
+	select_tab(0)
+	reset_sizes()
+	reset_layouts()
+	reset_calls()
+	reset_costs()
+	reset_runs()
+	reset_addresses()
+	reset_passes()
+	schedule_work()
+}
+
+@(private) receive_build :: proc() {
+	if dashboard.work == .Wait || worker.completed.load(.Acquire) == 0 do return
+	work := dashboard.work
+	dashboard.work = .Wait
+	defer schedule_work()
+	if worker.generation != dashboard_generation do return
+	switch work {
+	case .Compile:
+		dashboard.running = false
+		dashboard.report  = worker.result
+		dashboard.failed  = dashboard.report == nil
+		if (worker.hosted || worker.report_exit_code) && dashboard.report != nil && dashboard.report.exit_code != 0 && len(dashboard.report.diagnostics) > 0 do select_tab(DIAGNOSTICS_TAB)
+	case .Inspect:
+		if !dashboard.running && dashboard.procedure == worker.procedure do dashboard.code = &worker.code
+	case .Passes:
+		if !dashboard.running && dashboard.procedure == worker.procedure do dashboard.passes = &worker.passes
+	case .Compare:
+		dashboard.comparing = false
+		if !dashboard.running do reset_comparison()
+	case .Typing:
+		if !dashboard.running {
+			dashboard.typing = &worker.typing
+			reset_typing()
+		}
+	case .Search:
+		if dashboard.search && !dashboard.search_dirty do dashboard.matches = worker.matches[:worker.match_count]
+	case .Embedded:
+		embedded.report = &worker.embedded
+		if !worker.embedded.ok do embedded.tab = 2
+	case .Select:
+		if worker.selection.serial == dashboard.selection.serial && worker.selected >= 0 do open_procedure(worker.selected)
+	case .Wait, .Close:
+	}
+}
+
+@(private) finish_work :: proc() {
+	deadline := os.monotonic_nanoseconds() + 180_000_000_000
+
+	for dashboard.work != .Wait {
+		remaining := deadline - os.monotonic_nanoseconds()
+		if remaining <= 0 {
+			format.eprintln("Formula: worker timeout.")
+			os.exit(1)
+		}
+		if worker.completed.load(.Acquire) == 0 do _ = sync.futex_wait_with_timeout(&worker.completed, 0, temporal.Duration(remaining))
+		receive_build()
+	}
+}
+
+// Opens the inspector with the host's compile callback. Press Ctrl+R to request a new build.
+// Keep `root` and `data` valid until the call returns. If `start_immediately` is true, the view returns the build exit code.
+// A view failure returns 1 and a message. The message stays empty for a failed build with a report.
+// `capture_path` must name a new file. The caller reports the saved PNG or the failure to its own output stream.
+// With `HEADLESS=true`, capture the report under `build/`. Only the compiler workspace supports the full capture suite.
+// This mode returns 0 only if capture succeeds and the compiler snapshot is valid.
+open_view :: proc(root: string, compile: Compile_Callback, data: rawptr = nil, capture_path: string = "", inspections: build_report.Inspections = {}, start_immediately: bool = true, capture_suite: bool = false) -> (exit_code: int, failure: string) {
+	worker.root        = root
+	worker.compile     = compile
+	worker.data        = data
+	worker.inspections = inspections
+	worker.report_exit_code = start_immediately
+	initialize_worker_memory()
+	defer worker_destroy()
+	thread := threads.create_and_start_with_data(&worker, compile_loop, name = "formula-build")
+	if thread == nil do return 1, "cannot start the build worker"
+	defer {
+		retire_view()
+		worker.request.store(u32(Request.Close), .Release)
+		sync.futex_signal(&worker.request)
+		threads.destroy(thread)
+	}
+	if start_immediately {
+		request_build()
+		if capture_path != "" {
+			finish_work()
+			if dashboard.report == nil do return 1, "cannot collect the build report"
+			if !capture(capture_path, create_new = true) do return 1, "cannot create a new build capture"
+			return dashboard.report.exit_code, ""
+		}
+	}
+	#if HEADLESS {
+		if !start_immediately && !start_headless() do return 1, "Ctrl+R did not start the build"
+		finish_work()
+		destination := "" if capture_suite else "build/build-view.png"
+		if !capture(destination) do return 1, "cannot capture the build report"
+		if dashboard.report == nil || !dashboard.report.ok do return 1, "the build report has no valid snapshot"
+		return 0, ""
+	} else {
+		if !workbench.run(draw, &worker.zoom, 100) do return 1, "cannot open the native window"
+		if start_immediately {
+			if dashboard.report == nil do return 1, "the window closed before the build finished"
+			return dashboard.report.exit_code, ""
+		}
+		return 0, ""
+	}
+}

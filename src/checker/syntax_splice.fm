@@ -1,0 +1,362 @@
+#module checker
+
+source_edit :: #import "std:lang/source/edit"
+#import "std:collections"
+#import "std:lang/parser"
+source_ids :: #import "std:lang/source"
+#import "std:memory"
+#import "std:os"
+#import "std:slice"
+#import "std:sort"
+
+@(private)
+Syntax_Copy :: struct {
+	source, destination: u64,
+	group: u64,
+}
+
+@(private)
+syntax_note_copy :: proc(graph: ^Frozen_Syntax, source, copy_id: u64, arena: ^memory.Arena) -> bool {
+	graph.copies.allocator = memory.arena_allocator(arena)
+	public_id := source_ids.relocation_public_id(graph.relocations, source)
+	return collections.array_append(&graph.copies, Syntax_Copy {source = public_id, destination = copy_id, group = graph.copy_group}) == .None
+}
+
+@(private)
+syntax_copy_id :: proc(seed, original: u32) -> u32 {
+	return (hash_finalize_u32(hash_mix_u64(u64(seed), u64(original))) & (SYNTAX_COPY_ID_BASE - 1)) | SYNTAX_COPY_ID_BASE
+}
+
+@(private = "file")
+SYNTAX_COPY_ID_BASE :: u32(0x4000_0000)
+
+@(private)
+Syntax_Copy_Ids :: struct {
+	reserved:      collections.Map(u64, u32),
+	retired_count: int,
+}
+
+@(private)
+Syntax_Copy_Plan :: struct {
+	ids: ^Syntax_Copy_Ids,
+	number, seed: u32,
+}
+
+@(private = "file")
+syntax_reserve_copy_id :: proc(ids: ^Syntax_Copy_Ids, identity: u64, local: u32) -> bool {
+	if collections.map_has(&ids.reserved, identity) do return true
+	return collections.map_set(&ids.reserved, identity, local + 1) == .None
+}
+
+@(private)
+syntax_index_copy_ids :: proc(ids: ^Syntax_Copy_Ids, graph: ^Frozen_Syntax, file: ^Source_File, number: u32) -> bool {
+	for retired in graph.retired_tokens[ids.retired_count:] {
+		local := source_ids.identity_local_id(retired)
+		if local < SYNTAX_COPY_ID_BASE do continue
+		key := source_ids.token_identity(source_ids.identity_file_number(retired), local)
+		if !syntax_reserve_copy_id(ids, key, local) do return false
+	}
+
+	ids.retired_count = len(graph.retired_tokens)
+
+	// Node zero does not name an occurrence. Use it to mark a file that has been indexed.
+	prefix := syntax_file_prefix(number)
+	if collections.map_has(&ids.reserved, prefix) do return true
+
+	// Invalid node slots retain their IDs. Tokens that no longer have slots are indexed above.
+	for local in file.syntax_node_ids {
+		if local >= SYNTAX_COPY_ID_BASE &&
+		!syntax_reserve_copy_id(ids, source_ids.node_identity(number, local), local) do return false
+	}
+
+	for local in file.syntax_token_ids {
+		if local >= SYNTAX_COPY_ID_BASE &&
+		!syntax_reserve_copy_id(ids, source_ids.token_identity(number, local), local) do return false
+	}
+
+	return collections.map_set(&ids.reserved, prefix, 0) == .None
+}
+
+@(private = "file")
+syntax_next_copy_id :: proc(ids: ^Syntax_Copy_Ids, prefix: u64, start: u32) -> u32 {
+	free := start
+
+	for free <= source_ids.MAX_LOCAL_ID {
+		free = collections.map_get(&ids.reserved, prefix | u64(free)) or_break
+	}
+
+	// Keep the jump over each occupied run. Repeated collisions start at the same ID.
+	for occupied := start; occupied < free; {
+		next    := collections.get_ptr(&ids.reserved, prefix | u64(occupied))
+		occupied = next^
+		next^    = free
+	}
+
+	return free
+}
+
+@(private)
+syntax_plan_copy :: proc(ids: ^Syntax_Copy_Ids, graph: ^Frozen_Syntax, file: ^Source_File,
+	operation: source_edit.Splice, number: u32) -> (plan: Syntax_Copy_Plan, ok: bool) {
+	if !syntax_index_copy_ids(ids, graph, file, number) do return
+	// Public occurrences identify the operation even if a file's layout or node count changes.
+	key := hash_mix_u64(hash_mix_u64(operation.id, operation.donor), u64(operation.kind))
+	return {.ids, .number, seed = hash_finalize_u32(key)}, true
+}
+
+@(private)
+syntax_allocate_copy_id :: proc(plan: ^Syntax_Copy_Plan, original: u32, token: bool) -> (local: u32, ok: bool) {
+	prefix := source_ids.token_identity(plan.number, 0) if token else syntax_file_prefix(plan.number)
+	local   = syntax_next_copy_id(plan.ids, prefix, syntax_copy_id(plan.seed, original))
+	if local > source_ids.MAX_LOCAL_ID do local = syntax_next_copy_id(plan.ids, prefix, SYNTAX_COPY_ID_BASE)
+	if local > source_ids.MAX_LOCAL_ID do return 0, false
+	if collections.map_set(&plan.ids.reserved, prefix | u64(local), local + 1) != .None do return 0, false
+	return local, true
+}
+
+Syntax_Subtree :: struct {
+	id:         u64,
+	path, text: string,
+	offset:     u32,
+}
+
+@(private)
+statement_line :: proc(file: ^Source_File, slot: u32, procedure := false) -> (start, end: u32, ok: bool) {
+	node   := file.ast.nodes[slot]
+	source := file.ast.source
+	if procedure {
+		if node.kind != .Decl_Proc || node.c == parser.NO_NODE || node.c >= file.ast.node_count || file.ast.nodes[node.c].kind != .Stmt_Block do return
+	} else if !syntax_splice_statement_kind(node.kind) do return
+	if node.span_start >= node.span_end || int(node.span_end) > len(source) do return
+	start = node.span_start
+
+	for start > 0 && source[start - 1] != '\n' {
+		start -= 1
+		if source[start] != ' ' && source[start] != '\t' do return
+	}
+
+	end = node.span_end
+
+	for int(end) < len(source) && source[end] != '\n' {
+		if source[end] != ' ' && source[end] != '\t' && source[end] != '\r' do return
+		end += 1
+	}
+
+	return start, end + 1, int(end) < len(source)
+}
+
+syntax_statements :: proc(graph: ^Frozen_Syntax, allocator: Allocator) -> (items: []Syntax_Subtree, ok: bool) {
+	list := collections.Array(Syntax_Subtree) {.allocator}
+
+	for &file, index in graph.snapshot.graph.files {
+		if !file.source_input do continue
+
+		for block in file.ast.nodes {
+			if block.kind != .Stmt_Block do continue
+			steps := 0
+
+			for slot := block.a; slot != 0; slot = file.ast.nodes[slot].next {
+				steps += 1
+				if slot >= file.ast.node_count || steps >= len(file.ast.nodes) do return
+				_, _      = statement_line(&file, slot) or_continue
+				node     := file.ast.nodes[slot]
+				location := source_ids.node_identity(u32(index + 1), syntax_node_id(&file, slot))
+				item := Syntax_Subtree {id = source_ids.relocation_public_id(graph.relocations, location), path = file.path,
+					text = file.ast.source[node.span_start:node.span_end], offset = node.span_start}
+				if collections.array_append(&list, item) != .None do return
+			}
+		}
+	}
+
+	items = list.data[:list.count]
+	sort.heap_sort(items, proc(a, b: Syntax_Subtree) -> bool { return a.id < b.id })
+	return items, true
+}
+
+@(private)
+statement_parent :: proc(file: ^Source_File, anchor: u32, procedure := false) -> (block, previous: u32, ok: bool) {
+	for node, index in file.ast.nodes {
+		if procedure {
+			if u32(index) != file.ast.root do continue
+		} else if node.kind != .Stmt_Block do continue
+		steps := 0
+		last  := u32(0)
+
+		for slot := node.a; slot != 0; slot = file.ast.nodes[slot].next {
+			steps += 1
+			if slot >= file.ast.node_count || steps >= len(file.ast.nodes) do return
+			if slot == anchor do return u32(index), last, true
+			last = slot
+		}
+	}
+
+	return
+}
+
+@(private)
+splice_one :: proc(graph: ^Frozen_Syntax, change: source_edit.Splice, arena: ^memory.Arena,
+	ids: ^Syntax_Copy_Ids = nil, operation := source_edit.Splice {}, remove_procedure := false) -> (ok: bool) {
+	insert     := change.kind != .Replace
+	file       := syntax_input_file(graph, change.id) or_return
+	anchor     := syntax_resolve_node(file, change.id) or_return
+	procedure  := remove_procedure || (change.kind == .Move && file.ast.nodes[anchor].kind == .Decl_Proc)
+	start, end := statement_line(file, anchor, procedure) or_return
+	donor, first, last: u32
+	plan: Syntax_Copy_Plan
+	origin := file
+	if change.donor != 0 {
+		if ids == nil || (change.id == change.donor && !insert) do return
+		origin = syntax_input_file(graph, change.donor) or_return
+		donor  = syntax_resolve_node(origin, change.donor) or_return
+		if procedure {
+			if origin == file || origin.file_private != file.file_private ||
+			(origin.ast.nodes[donor].flags & parser.NODE_FLAG_PRIVATE_FILE) != 0 do return
+			if origin.module_index != file.module_index && (origin.file_private != 0 ||
+				(origin.ast.nodes[donor].flags & parser.NODE_FLAG_PRIVATE) != 0) do return
+			file.ast.has_typeid_or_run = file.ast.has_typeid_or_run || origin.ast.has_typeid_or_run
+			file.ast.may_read_context  = file.ast.may_read_context || origin.ast.may_read_context
+		}
+		first, last = statement_line(origin, donor, procedure) or_return
+		_, _        = statement_parent(origin, donor, procedure) or_return
+		plan        = syntax_plan_copy(ids, graph, file, operation, source_ids.identity_file_number(change.id)) or_return
+	} else if insert do return
+	block, previous := statement_parent(file, anchor, procedure) or_return
+	// A prepared run of declarations can straddle the insertion or removal.
+	if procedure do file.prepared_procedures = nil
+	if insert do start = end
+	count        := file.ast.node_count
+	moved        := graph if change.kind == .Move else nil
+	donor_number := source_ids.identity_file_number(change.donor)
+	if !syntax_splice_nodes(file, block, previous, anchor, donor, insert, &plan, arena, origin, moved, donor_number) do return
+	if !syntax_splice_tokens(file, start, end, first, last, count, 0, arena,
+		graph if moved == nil else nil, origin, donor_number, &plan if donor != 0 else nil) do return
+	if moved == nil do return true
+	return syntax_transfer_tokens(graph, change, file, origin, start, first, last, arena, procedure)
+}
+
+@(private)
+syntax_unique_ids :: proc(graph: ^Frozen_Syntax, file: ^Source_File, file_number: u32, arena: ^memory.Arena) -> (ok: bool) {
+	mark := memory.arena_mark(arena)
+	defer memory.arena_reset(arena, mark)
+
+	for ids, group in ([2][]u32 { file.syntax_node_ids, file.syntax_token_ids }) {
+		sorted, failure := slice.clone(ids, memory.arena_allocator(arena))
+		if failure != .None do return
+		slice.sort(sorted)
+
+		for index in 1..<len(sorted) {
+			if sorted[index] == sorted[index - 1] do return
+		}
+
+		if group == 1 {
+			for id in graph.retired_tokens {
+				if id & ~U32_MASK != syntax_file_prefix(file_number) do continue
+				if _, exists := slice.binary_search(sorted, u32(id & U32_MASK)); exists do return
+			}
+		}
+	}
+
+	return true
+}
+
+@(private = "file")
+splice_span :: proc(graph: ^Frozen_Syntax, id: u64) -> (span: source_edit.Span, ok: bool) {
+	if id == 0 do return {}, true
+	physical := syntax_physical_id(graph, id) or_return
+	file     := syntax_input_file(graph, physical) or_return
+	slot     := syntax_resolve_node(file, physical) or_return
+	node     := file.ast.nodes[slot]
+	if node.span_start >= node.span_end || int(node.span_end) > len(file.ast.source) do return
+	prefix := syntax_file_prefix(source_ids.identity_file_number(physical))
+	return {prefix | u64(node.span_start), prefix | u64(node.span_end)}, true
+}
+
+@(private = "file")
+syntax_splices_independent :: proc(graph: ^Frozen_Syntax, ordered: []source_edit.Splice, arena: ^memory.Arena) -> (ok: bool) {
+	mark := memory.arena_mark(arena)
+	defer memory.arena_reset(arena, mark)
+	anchors := memory.arena_allocate_slice(arena, source_edit.Span, len(ordered)) or_return
+	donors  := memory.arena_allocate_slice(arena, source_edit.Span, len(ordered)) or_return
+
+	for change, index in ordered {
+		anchors[index] = splice_span(graph, change.id) or_return
+		donors[index]  = splice_span(graph, change.donor) or_return
+	}
+
+	return source_edit.independent(ordered, anchors, donors, memory.arena_allocator(arena))
+}
+
+apply_syntax_splices :: proc(graph: ^Frozen_Syntax, original_index: ^Syntax_Index, changes: []source_edit.Splice, arena: ^memory.Arena) -> (ok: bool) {
+	mark := memory.arena_mark(arena)
+	defer if !ok do memory.arena_reset(arena, mark)
+	ordered := source_edit.order_splices(changes, memory.arena_allocator(arena)) or_return
+	if !syntax_splices_independent(graph, ordered, arena) do return
+
+	candidate       := graph^
+	candidate.copies = {}
+	files := graph.snapshot.graph.files
+	copied, failure := slice.clone(files, memory.arena_allocator(arena))
+	if failure != .None do return
+	candidate.snapshot.graph.files = copied
+	imports := Syntax_Import_Plan {
+		additions = {allocator = memory.arena_allocator(arena)},
+		moved     = memory.arena_allocate_slice(arena, bool, len(graph.snapshot.graph.imports)) or_return,
+	}
+	copy_storage := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&copy_storage)
+	ids := Syntax_Copy_Ids {reserved = {allocator = memory.growing_arena_allocator(&copy_storage)}}
+
+	position := 0
+
+	for position < len(ordered) {
+		local_count := syntax_local_splice_run(graph, ordered[position:]) or_return
+		if local_count > 1 {
+			if !syntax_apply_local_splices(&candidate, graph, ordered[position:position + local_count], arena) do return
+			position += local_count
+			continue
+		}
+		operation   := ordered[position]
+		position    += 1
+		change      := operation
+		change.id    = syntax_physical_id(graph, operation.id) or_return
+		change.donor = syntax_physical_id(graph, operation.donor) or_return
+		if !syntax_plan_imports(graph, original_index, change, &imports) do return
+		candidate.copy_group = change.id
+		switch change.kind {
+		case .Move:
+			if source_ids.identity_file_number(change.id) == source_ids.identity_file_number(change.donor) {
+				original := syntax_input_file(graph, change.id) or_return
+				if !syntax_move(&candidate, change, original.ast.node_count, arena) do return
+			} else if !splice_one(&candidate, change, arena, &ids, operation) do return
+		case .Expression:
+			if !syntax_replace_value(&candidate, change, arena, &ids, operation) do return
+		case .After, .Replace:
+			if !splice_one(&candidate, change, arena, &ids, operation) do return
+		}
+	}
+
+	if !syntax_finish_transfers(&candidate, arena) do return
+	if imports.cross_module && !syntax_module_references(&candidate, graph, original_index, &imports, &ids, arena) do return
+	if !syntax_apply_imports(&candidate, graph, &imports, arena) do return
+	candidate.copy_group = 0
+	candidate.splices    = ordered
+	if graph.file_records != nil {
+		records, error := slice.clone(graph.file_records, memory.arena_allocator(arena))
+		if error != .None do return
+
+		for &file, slot in copied {
+			// Splices replace syntax storage. Import edits can also shift an untouched file's range.
+			before := &files[slot]
+			if raw_data(file.ast.nodes) != raw_data(before.ast.nodes) ||
+			raw_data(file.ast.tokens) != raw_data(before.ast.tokens) ||
+			file.first_import != before.first_import || file.import_count != before.import_count {
+				records[slot] = nil
+			}
+		}
+
+		candidate.file_records = records
+	}
+	graph^ = candidate
+	ok     = true
+	return
+}

@@ -1,0 +1,199 @@
+#module symbols
+
+// Indexes visible declaration rows for source-order browsing and ASCII case-insensitive prefix search.
+//
+// ```formula
+// #module example
+//
+// #import "std:devenv/symbols"
+// #import "std:os"
+//
+// lookup :: proc(names: []string, row: int) -> (int, string) {
+// 	return row, names[row]
+// }
+//
+// main :: proc() {
+// 	allocator := os.heap_allocator()
+// 	names := string.["Open", "Close", "Option"]
+// 	index, ok := symbols.build({0, 1, 2}, len(names), names[:], lookup, allocator)
+// 	assert(ok)
+// 	defer symbols.destroy(&index, allocator, allocator)
+// 	rows := symbols.matches(&index, "op")
+// 	assert(len(rows) == 2 && rows[0] == 0 && rows[1] == 2)
+// }
+// ```
+
+#import "std:memory"
+#import "std:slice"
+#import "std:sort"
+#import "std:text/ascii"
+
+// Treat the index, its slices and the borrowed name bytes as immutable while in use.
+Index :: struct {
+	rows:      []int, // Heading rows in source order.
+	positions: []int, // Source-order position by declaration slot, or -1 when hidden.
+	@(private) sorted_names: []Name,
+	sorted_rows: []int, // All visible rows in prefix search order.
+	@(private) ownership: Ownership,
+}
+
+@(private)
+Ownership :: enum { Built, Renamed, Remapped }
+
+@(private)
+Name :: struct {
+	text:     string,
+	position: int,
+}
+
+@(private)
+name_less :: proc(left, right: Name) -> bool {
+	order := ascii.compare_fold(left.text, right.text)
+	return left.position < right.position if order == 0 else order < 0
+}
+
+@(private)
+before_prefix :: proc(symbol, prefix: Name) -> bool {
+	return ascii.compare_fold(symbol.text, prefix.text) < 0 && !ascii.has_prefix_fold(symbol.text, prefix.text)
+}
+
+@(private)
+after_prefix :: proc(prefix, symbol: Name) -> bool {
+	return ascii.compare_fold(prefix.text, symbol.text) < 0 && !ascii.has_prefix_fold(symbol.text, prefix.text)
+}
+
+// Build an index from heading rows by declaration slot. A negative heading hides that slot.
+// Each visible heading must be unique and in [0, row_count). The lookup must return its slot and name.
+// The lookup can be nil if no slot is visible.
+// The result owns its tables and borrows the name bytes. It retains neither headings nor input.
+// On failure, return an empty index and release all allocations made by this call.
+build :: proc(headings: []int, row_count: int, input: $Input,
+	lookup: proc(input: Input, row: int) -> (slot: int, name: string), allocator: Allocator) -> (index: Index, ok: bool) {
+	if row_count < 0 do return
+	count := 0
+
+	for heading in headings {
+		if heading >= row_count do return
+		if heading >= 0 do count += 1
+	}
+
+	if count != 0 && lookup == nil do return
+
+	result: Index
+	defer if !ok do destroy(&result, allocator, allocator)
+	result.rows         = memory.make_slice_non_zeroed(int, count, allocator) or { return }
+	result.positions    = memory.make_slice_non_zeroed(int, len(headings), allocator) or { return }
+	result.sorted_names = memory.make_slice_non_zeroed(Name, count, allocator) or { return }
+	result.sorted_rows  = memory.make_slice_non_zeroed(int, count, allocator) or { return }
+	next := 0
+
+	for heading, slot in headings {
+		result.positions[slot] = -1
+		if heading < 0 do continue
+		result.rows[next] = heading
+		next += 1
+	}
+
+	// Declaration slots need not follow source order.
+	slice.sort(result.rows)
+
+	for heading, position in result.rows {
+		if position > 0 && heading == result.rows[position - 1] do return
+		slot, name := lookup(input, heading)
+		if slot < 0 || slot >= len(headings) || headings[slot] != heading do return
+		result.positions[slot]        = position
+		result.sorted_names[position] = {text = name, .position}
+	}
+
+	sort.sort_slice(result.sorted_names, name_less)
+
+	for name, ordinal in result.sorted_names do result.sorted_rows[ordinal] = result.rows[name.position]
+
+	index, ok = result, true
+	return
+}
+
+// Rename a visible slot with the exact previous name. Pass nil headings when rows stay in place.
+// Otherwise, pass the new rows by slot. Keep visibility and source order unchanged.
+// The result borrows positions, unchanged rows and unchanged name bytes from the previous index.
+// Keep that storage, and the new name bytes, alive while the result is in use.
+// New rows use stable; the two prefix tables use allocator. The call does not retain headings.
+// On failure, return an empty index and release all allocations made by this call.
+rename :: proc(before: ^Index, slot: int, old_name, new_name: string, headings: []int, row_count: int,
+	stable, allocator: Allocator) -> (index: Index, ok: bool) {
+	if before == nil || slot < 0 || slot >= len(before.positions) do return
+	position := before.positions[slot]
+	if position < 0 || position >= len(before.rows) do return
+	old    := before.sorted_names
+	remove := sort.lower_bound(old, Name {text = old_name, .position}, name_less)
+	if remove == len(old) || old[remove].position != position || old[remove].text != old_name do return
+	renamed := Name {text = new_name, .position}
+	insert  := sort.lower_bound(old, renamed, name_less)
+	if insert > remove do insert -= 1
+
+	result := Index {rows = before.rows, positions = before.positions, ownership = .Renamed}
+	defer if !ok do destroy(&result, allocator, stable)
+	if headings == nil {
+		if before.rows[len(before.rows) - 1] >= row_count do return
+	} else {
+		if len(headings) != len(before.positions) do return
+		rows := memory.make_slice_non_zeroed(int, len(before.rows), stable) or { return }
+		result.rows, result.ownership = rows, .Remapped
+
+		for heading, declaration in headings {
+			source_position := before.positions[declaration]
+			if (heading < 0) != (source_position < 0) || heading >= row_count do return
+			if heading >= 0 do rows[source_position] = heading
+		}
+
+		for row, ordinal in rows {
+			if ordinal > 0 && row <= rows[ordinal - 1] do return
+		}
+	}
+
+	result.sorted_names = memory.make_slice_non_zeroed(Name, len(old), allocator) or { return }
+	result.sorted_rows  = memory.make_slice_non_zeroed(int, len(old), allocator) or { return }
+	next := 0
+
+	for &name, ordinal in result.sorted_names {
+		if ordinal == insert {
+			name = renamed
+		} else {
+			if next == remove do next += 1
+			name  = old[next]
+			next += 1
+		}
+		result.sorted_rows[ordinal] = result.rows[name.position]
+	}
+
+	index, ok = result, true
+	return
+}
+
+// Borrow matching rows with no allocation. An empty query returns source order.
+// Other queries return prefix matches ordered by folded ASCII name, then by spelling.
+// Identical spellings keep source order.
+matches :: proc(index: ^Index, query: string) -> []int {
+	if query == "" do return index.rows
+	names  := index.sorted_names
+	prefix := Name {text = query}
+	first  := sort.lower_bound(names, prefix, before_prefix)
+	end    := first + sort.upper_bound(names[first:], prefix, after_prefix)
+	return index.sorted_rows[first:end]
+}
+
+// Release only the tables owned by this index. Pass the original allocator for both arguments after build.
+// After rename, pass its allocator and stable allocator respectively. Keep the tables alive until all borrows end.
+destroy :: proc(index: ^Index, allocator, stable: Allocator) {
+	memory.free_slice(index.sorted_rows, allocator)
+	memory.free_slice(index.sorted_names, allocator)
+	switch index.ownership {
+	case .Built:
+		memory.free_slice(index.positions, allocator)
+		memory.free_slice(index.rows, allocator)
+	case .Remapped:
+		memory.free_slice(index.rows, stable)
+	case .Renamed:
+	}
+	index^ = {}
+}

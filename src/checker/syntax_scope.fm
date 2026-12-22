@@ -1,0 +1,433 @@
+#module checker
+
+#import "std:collections"
+#import "std:lang/lexer"
+#import "std:lang/parser"
+source_ids :: #import "std:lang/source"
+source_edit :: #import "std:lang/source/edit"
+#import "std:memory"
+#import "std:sort"
+
+@(private)
+Syntax_Local_Binding :: struct {
+	// The checker records file numbers and token slots before it resolves token IDs.
+	reference, target: u64,
+}
+
+@(private)
+Syntax_Scope :: struct {
+	graph:    Frozen_Syntax,
+	targets:  [][]u64,
+	outliers: collections.Map(u64, u64),
+	local_use_count: int,
+}
+
+@(private)
+SYNTAX_SCOPE_UNKNOWN :: ~u64(0)
+
+@(private = "file")
+syntax_scope_token :: proc(file: ^Source_File, file_slot: int, token: u32) -> u64 {
+	return source_ids.token_identity(u32(file_slot + 1), syntax_token_id(file, token))
+}
+
+@(private)
+syntax_scope_name_slot :: proc(ast: ^parser.Ast, name: string, hint := ~u32(0)) -> (slot: u32, ok: bool) {
+	// Local names borrow the declaration spelling. Equal text in another scope gives no evidence.
+	start      := uintptr(raw_data(ast.source))
+	name_start := uintptr(raw_data(name))
+	if len(name) == 0 || name_start < start || name_start - start + uintptr(len(name)) > uintptr(len(ast.source)) do return
+	offset := u32(name_start - start)
+	if int(hint) < len(ast.tokens) && ast.tokens[hint].start == offset {
+		token := ast.tokens[hint]
+		if token.kind == .Identifier && int(token.length) == len(name) do return hint, true
+	}
+	index := sort.lower_bound(ast.tokens, lexer.Token { start = offset }, proc(left, right: lexer.Token) -> bool { return left.start < right.start })
+	if index == len(ast.tokens) do return
+	token := ast.tokens[index]
+	return u32(index), token.kind == .Identifier && token.start == offset && int(token.length) == len(name)
+}
+
+@(private = "file")
+syntax_scope_slot :: proc(scope: ^Syntax_Scope, reference: u64) -> ^u64 {
+	number := source_ids.identity_file_number(reference)
+	if number == 0 || int(number) > len(scope.targets) || !source_ids.identity_is_token(reference) do return nil
+	targets := scope.targets[number - 1]
+	local   := source_ids.identity_local_id(reference)
+	if int(local) >= len(targets) do return nil
+	return &targets[local]
+}
+
+@(private)
+syntax_scope_target :: proc(scope: ^Syntax_Scope, reference: u64) -> u64 {
+	if slot := syntax_scope_slot(scope, reference); slot != nil do return slot^
+	target, _ := collections.map_get(&scope.outliers, reference)
+	return target
+}
+
+@(private = "file")
+syntax_scope_merge :: proc(previous, target: u64) -> u64 {
+	return SYNTAX_SCOPE_UNKNOWN if previous != 0 && previous != target else target
+}
+
+@(private = "file")
+syntax_scope_add :: proc(scope: ^Syntax_Scope, reference, target: u64) -> bool {
+	if slot := syntax_scope_slot(scope, reference); slot != nil {
+		slot^ = syntax_scope_merge(slot^, target)
+		return true
+	}
+	previous, found := collections.map_get(&scope.outliers, reference)
+	binding         := SYNTAX_SCOPE_UNKNOWN if found && previous != target else target
+	return collections.map_set(&scope.outliers, reference, binding) == .None
+}
+
+@(private)
+syntax_record_local_binding :: proc(program: ^Program, file: File_Id, node: u32, name: string) {
+	if len(program.syntax_uses) == 0 || program.checking_probe || program.suppress_errors || u32(file) >= program.file_count do return
+	source := program.files[file]
+	origin := source.origin_file
+	if int(origin) >= len(program.syntax_uses) || node >= source.ast.node_count ||
+	raw_data(source.ast.tokens) != raw_data(program.files[origin].ast.tokens) do return
+	token := source.ast.nodes[node].token
+	if int(token) >= len(program.syntax_uses[origin]) do return
+	// A local alias can carry a module symbol in the checked node table.
+	program.syntax_uses[origin][token] = SYNTAX_AMBIGUOUS_NODE
+	target := SYNTAX_SCOPE_UNKNOWN
+	if slot, found := syntax_scope_name_slot(&source.ast, name); found {
+		target = syntax_file_prefix(u32(origin) + 1) | u64(slot)
+	} else {
+		for candidate, index in program.files[:program.syntax_file_count] {
+			if !candidate.source_input do continue
+			declaration := syntax_scope_name_slot(&candidate.ast, name) or_continue
+			target       = syntax_file_prefix(u32(index) + 1) | u64(declaration)
+			break
+		}
+	}
+	reference := syntax_file_prefix(u32(origin) + 1) | u64(token)
+	if collections.array_append(&program.syntax_local_bindings, Syntax_Local_Binding { .reference, .target }) != .None do program.table_full = true
+}
+
+@(private = "file")
+syntax_scope_public :: proc(files: []Source_File, slot: u64) -> u64 {
+	if slot == SYNTAX_SCOPE_UNKNOWN do return slot
+	file := int(slot >> 32) - 1
+	return syntax_scope_token(&files[file], file, u32(slot & U32_MASK))
+}
+
+@(private = "file")
+syntax_scope_origin :: proc(scope: ^Syntax_Scope, program: ^Program, file: ^Source_File) -> ^Source_File {
+	origin := file.origin_file
+	files  := scope.graph.snapshot.graph.files
+	if int(origin) >= len(files) || raw_data(file.ast.tokens) != raw_data(program.files[origin].ast.tokens) do return nil
+	original := &files[origin]
+	return original if original.source_input else nil
+}
+
+@(private = "file")
+Syntax_Local_Use :: struct {
+	token, local: u32,
+}
+
+@(private = "file")
+syntax_scope_collect :: proc(file, original: ^Source_File, declarations: []u64, uses: ^collections.Array(Syntax_Local_Use)) -> bool {
+	for symbol, index in file.node_symbols[:file.ast.node_count] {
+		if symbol < USING_FIELD_SYMBOL_BASE do continue
+		node := &file.ast.nodes[index]
+		if node.kind == .Expr_Ident {
+			using_field := symbol < LOCAL_SYMBOL_BASE
+			if using_field && node.a == 0 do continue
+			local := node.a - 1 if using_field else symbol - LOCAL_SYMBOL_BASE
+			if local >= u32(len(declarations)) || int(node.token) >= len(original.ast.tokens) do continue
+			if collections.array_append(uses, Syntax_Local_Use { node.token, local }) != .None do return false
+			continue
+		}
+		if symbol < LOCAL_SYMBOL_BASE do continue
+		if node.kind != .Stmt_For && node.kind != .Stmt_For_Zip do continue
+		local := symbol - LOCAL_SYMBOL_BASE
+		if local >= u32(len(declarations)) || int(node.token) >= len(original.ast.tokens) do continue
+		count := u32(0)
+		if node.kind == .Stmt_For do count = 2
+		if node.kind == .Stmt_For_Zip && node.a == parser.NO_NODE {
+			// Each element and the implicit index belong to this loop token.
+			count = 1
+
+			for element := node.b; element != parser.NO_NODE; element = file.ast.nodes[element].next do count += 1
+		}
+		if count == 0 || local + count > u32(len(declarations)) do continue
+		id := syntax_scope_token(original, int(file.origin_file), node.token)
+
+		for &declaration in declarations[local:local + count] do declaration = id
+	}
+
+	return true
+}
+
+@(private = "file")
+syntax_scope_locals :: proc(scope: ^Syntax_Scope, program: ^Program, file, original: ^Source_File, uses: []Syntax_Local_Use, declarations, hints: []u64, relocated: bool) -> bool {
+	file_slot   := int(file.origin_file)
+	file_number := u32(file.origin_file) + 1
+	targets     := scope.targets[file_slot]
+
+	for use in uses {
+		local    := use.local
+		identity := syntax_token_id(original, use.token)
+		target   := declarations[local]
+		if target == 0 {
+			hint := use.token
+			if int(identity) < len(hints) {
+				previous := hints[identity]
+				// The current local's spelling must still come from this token.
+				if previous != SYNTAX_SCOPE_UNKNOWN && source_ids.identity_is_token(previous) &&
+				source_ids.identity_file_number(previous) == file_number do hint = source_ids.identity_local_id(previous)
+			}
+			if token, found := syntax_scope_name_slot(&file.ast, program.locals[local].name, hint); found {
+				target = syntax_scope_token(original, file_slot, token)
+				declarations[local] = target
+			} else {
+				target = SYNTAX_SCOPE_UNKNOWN
+			}
+		}
+		reference := source_ids.token_identity(file_number, identity)
+		if reference == target do continue
+		if !relocated && int(identity) < len(targets) {
+			targets[identity] = syntax_scope_merge(targets[identity], target)
+			continue
+		}
+		if relocated {
+			reference = source_ids.relocation_public_id(scope.graph.relocations, reference)
+			target    = source_ids.relocation_public_id(scope.graph.relocations, target)
+		}
+		if !syntax_scope_add(scope, reference, target) do return false
+	}
+
+	return true
+}
+
+@(private)
+syntax_scope_index :: proc(frozen: ^Frozen_Syntax, program: ^Program, bindings: Syntax_Bindings, arena: ^memory.Arena, renamed: ^Syntax_Index) -> (scope: Syntax_Scope, ok: bool) {
+	scope         = {graph = frozen^, outliers = {allocator = memory.arena_allocator(arena)}}
+	files        := frozen.snapshot.graph.files
+	relocated    := len(source_ids.relocation_entries(frozen.relocations)) != 0
+	scope.targets = memory.arena_allocate_slice(arena, []u64, len(files)) or_return
+
+	for &file, index in files {
+		if file.source_input do scope.targets[index] = memory.arena_allocate_slice(arena, u64, len(file.ast.tokens)) or_return
+	}
+
+	for reference in bindings.references {
+		if !syntax_scope_add(&scope, reference.id, reference.target) do return
+	}
+
+	for reference in bindings.scope_references {
+		if !syntax_scope_add(&scope, reference.id, reference.target) do return
+	}
+
+	bindings_seen := program.syntax_local_bindings
+
+	for entry in bindings_seen.data[:bindings_seen.count] {
+		reference := syntax_scope_public(files, entry.reference)
+		target    := syntax_scope_public(files, entry.target)
+		if relocated {
+			reference = source_ids.relocation_public_id(frozen.relocations, reference)
+			target    = source_ids.relocation_public_id(frozen.relocations, target)
+		}
+		if !syntax_scope_add(&scope, reference, target) do return
+	}
+
+	if program.local_count == 0 do return scope, true
+
+	// Sparse references can allocate outliers in the result arena during resolution.
+	mark := memory.arena_mark(program.arena)
+	defer if program.arena != arena do memory.arena_reset(program.arena, mark)
+	declarations := memory.arena_allocate_slice(program.arena, u64, int(program.local_count)) or_return
+	ends         := memory.arena_allocate_slice_uninitialized(program.arena, int, int(program.file_count)) or_return
+	uses         := collections.Array(Syntax_Local_Use) {allocator = memory.arena_allocator(program.arena)}
+	if renamed != nil && collections.array_reserve(&uses, renamed.scope.local_use_count) != .None do return
+
+	// A loop can follow its uses in node order. Collect all loop targets first.
+	for file, index in program.files[:program.file_count] {
+		original := syntax_scope_origin(&scope, program, file)
+		if original != nil && len(file.node_symbols) >= int(file.ast.node_count) {
+			if !syntax_scope_collect(file, original, declarations, &uses) do return
+		}
+		ends[index] = uses.count
+	}
+
+	scope.local_use_count = uses.count
+
+	start := 0
+
+	for file, index in program.files[:program.file_count] {
+		if start == ends[index] do continue
+		original := &files[file.origin_file]
+		hints: []u64
+		// A sparse target ID can miss its slot. The source offset check rejects a stale hint.
+		if renamed != nil && int(file.origin_file) < len(renamed.scope.targets) do hints = renamed.scope.targets[file.origin_file]
+		if !syntax_scope_locals(&scope, program, file, original, uses.data[start:ends[index]], declarations, hints, relocated) do return
+		start = ends[index]
+	}
+
+	return scope, true
+}
+
+@(private = "file")
+syntax_scope_has_token :: proc(graph: ^Frozen_Syntax, identity: u64) -> bool {
+	id := syntax_physical_id(graph, identity) or_return
+	if !source_ids.identity_is_token(id) do return false
+	file     := syntax_input_file(graph, id) or_return
+	_, found := syntax_token_slot(file, source_ids.identity_local_id(id))
+	return found
+}
+
+@(private = "file")
+Syntax_Scope_Ranges :: struct {
+	touched_files: []bool,
+	spans:         []source_edit.Span,
+}
+
+@(private = "file")
+Syntax_Scope_Selection :: struct {
+	span: source_edit.Span,
+	procedure, touched: bool,
+}
+
+@(private = "file")
+syntax_scope_ranges :: proc(parent: ^Frozen_Syntax, splices: []source_edit.Splice, arena: ^memory.Arena) -> (ranges: Syntax_Scope_Ranges, ok: bool) {
+	if len(splices) == 0 do return {}, true
+	files     := parent.snapshot.graph.files
+	allocator := memory.arena_allocator(arena)
+	ranges.touched_files = memory.arena_allocate_slice(arena, bool, len(files)) or_return
+	selected_nodes      := collections.Map(u64, bool) {.allocator}
+
+	for change in splices {
+		identities := [2]u64 {change.id, change.donor}
+		count      := 2 if change.kind == .Move else 1
+
+		for identity in identities[:count] {
+			physical := syntax_physical_id(parent, identity) or_return
+			_         = syntax_input_file(parent, physical) or_return
+			if !source_ids.identity_is_valid(physical) || source_ids.identity_is_token(physical) do return
+			ranges.touched_files[source_ids.identity_file_number(physical) - 1] = true
+			if collections.map_set(&selected_nodes, physical, true) != .None do return
+		}
+	}
+
+	selections := collections.Array(Syntax_Scope_Selection) {.allocator}
+	resolved   := 0
+
+	for &file, index in files {
+		if !ranges.touched_files[index] do continue
+		prefix := syntax_file_prefix(u32(index + 1))
+
+		// Resolve node IDs and collect procedure spans in the same pass.
+		for node, slot in file.ast.nodes[:file.ast.node_count] {
+			if node.kind == .Invalid do continue
+			identity    := prefix | u64(syntax_node_id(&file, u32(slot)))
+			_, selected := collections.map_get(&selected_nodes, identity)
+			procedure   := node.kind == .Decl_Proc || node.kind == .Expr_Proc_Lit
+			if !selected && !procedure do continue
+			span := source_edit.Span {prefix | u64(node.span_start), prefix | u64(node.span_end)}
+			if collections.array_append(&selections, Syntax_Scope_Selection { .span, .procedure, touched = selected }) != .None do return
+			resolved += int(selected)
+		}
+	}
+
+	if resolved != selected_nodes.count do return
+	ordered := selections.data[:selections.count]
+	sort.sort_slice(ordered, proc(left, right: Syntax_Scope_Selection) -> bool {
+			if left.span.start != right.span.start do return left.span.start < right.span.start
+			return left.span.end > right.span.end
+		})
+	spans := memory.arena_allocate_slice_uninitialized(arena, source_edit.Span, resolved) or_return
+	count := 0
+	enclosing: ^Syntax_Scope_Selection
+
+	// Overlapping procedure spans nest. The farthest end gives the outermost procedure at this position.
+	for &selection in ordered {
+		if selection.procedure && (enclosing == nil || selection.span.end > enclosing.span.end) do enclosing = &selection
+		if !selection.touched || enclosing == nil || enclosing == &selection || enclosing.span.end < selection.span.end do continue
+		enclosing.touched = true
+		selection.touched = false
+	}
+
+	for selection in ordered {
+		if !selection.touched do continue
+		span := selection.span
+		if count != 0 && spans[count - 1].end >= span.start {
+			spans[count - 1].end = max(spans[count - 1].end, span.end)
+		} else {
+			spans[count] = span
+			count       += 1
+		}
+	}
+
+	ranges.spans = spans[:count]
+	return ranges, true
+}
+
+@(private = "file")
+syntax_scope_touched :: proc(graph: ^Frozen_Syntax, ranges: Syntax_Scope_Ranges, identity: u64) -> bool {
+	id     := syntax_physical_id(graph, identity) or_return
+	number := source_ids.identity_file_number(id)
+	if number == 0 || int(number) > len(ranges.touched_files) || !ranges.touched_files[number - 1] do return false
+	file     := &graph.snapshot.graph.files[number - 1]
+	slot     := syntax_token_slot(file, source_ids.identity_local_id(id)) or_return
+	position := syntax_file_prefix(number) | u64(file.ast.tokens[slot].start)
+	index := sort.upper_bound(ranges.spans, source_edit.Span { end = position }, proc(left, right: source_edit.Span) -> bool {
+			return left.end < right.end
+		})
+
+	return index < len(ranges.spans) && ranges.spans[index].start <= position
+}
+
+@(private = "file")
+syntax_scope_matches :: proc(scope, other: ^Syntax_Scope, ranges: Syntax_Scope_Ranges, reverse: bool) -> bool {
+	for targets, index in scope.targets {
+		for target, local in targets {
+			if target == 0 do continue
+			id := source_ids.token_identity(u32(index + 1), u32(local))
+			if !syntax_scope_match(scope, other, ranges, reverse, id, target) do return false
+		}
+	}
+
+	for entry in scope.outliers.entries {
+		if entry.state == .Occupied && !syntax_scope_match(scope, other, ranges, reverse, entry.key, entry.value) do return false
+	}
+
+	return true
+}
+
+@(private = "file")
+syntax_scope_match :: proc(scope, other: ^Syntax_Scope, ranges: Syntax_Scope_Ranges, reverse: bool, reference, target: u64) -> bool {
+	found := syntax_scope_target(other, reference)
+	if reverse {
+		if found != 0 do return true
+	} else if found == target && (target != SYNTAX_SCOPE_UNKNOWN || !syntax_scope_touched(&scope.graph, ranges, reference)) do return true
+	return !syntax_scope_has_token(&other.graph, reference)
+}
+
+syntax_scopes_preserved :: proc(graph: ^Frozen_Syntax, original, checked: ^Syntax_Index, arena: ^memory.Arena) -> bool {
+	before := &original.scope
+	after  := &checked.scope
+	copies := graph.copies.data[:graph.copies.count]
+	mark   := memory.arena_mark(arena)
+	defer memory.arena_reset(arena, mark)
+	ranges := syntax_scope_ranges(&before.graph, graph.splices, arena) or_return
+
+	if !syntax_scope_matches(before, after, ranges, false) || !syntax_scope_matches(after, before, {}, true) do return false
+
+	destinations := collections.Map([2]u64, u64) {allocator = memory.arena_allocator(arena)}
+
+	for item in copies {
+		if collections.map_set(&destinations, [2]u64 { item.group, item.source }, item.destination) != .None do return false
+	}
+
+	for item in copies {
+		old_target := syntax_scope_target(before, item.source)
+		new_target := syntax_scope_target(after, item.destination)
+		if old_target == SYNTAX_SCOPE_UNKNOWN do return false
+		expected, cloned := collections.map_get(&destinations, [2]u64 {item.group, old_target})
+		if new_target != (expected if cloned else old_target) do return false
+	}
+
+	return true
+}

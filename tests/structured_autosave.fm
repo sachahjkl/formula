@@ -1,0 +1,455 @@
+#module structured_autosave
+
+named :: #import "structured_named_worker.fm"
+#import "formula:source_view"
+#import "std:collections"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:strings"
+#import "std:sync"
+#import "std:temporal"
+#import "std:testing"
+#import "std:threads"
+#import "std:ui"
+
+Editor_Test :: struct {
+	state: ui.Context,
+	panel: source_view.Editor,
+	job:   source_view.Worker,
+	clock: Clock,
+}
+
+Clock :: struct {
+	now: i64,
+	entered, resume: sync.Futex,
+	pause: bool,
+}
+
+clock_now :: proc(data: rawptr) -> i64 {
+	clock := (^Clock)(data)
+	if clock.pause {
+		clock.entered.store(1, .Release)
+		sync.futex_signal(&clock.entered)
+		_ = sync.futex_wait_with_timeout(&clock.resume, 0, 5 * temporal.Second)
+	}
+	return clock.now
+}
+
+step :: proc(editor: ^Editor_Test, event: ui.Event = {}) -> bool {
+	ui.begin(&editor.state, nil, event)
+	defer ui.end(&editor.state)
+	return source_view.editor_step(&editor.state, &editor.panel, &editor.job)
+}
+
+key :: proc(editor: ^Editor_Test, key: ui.Key, modifiers: ui.Modifiers = {}) -> bool {
+	return step(editor, {kind = .Key_Down, .key, .modifiers})
+}
+
+click :: proc(editor: ^Editor_Test, x, y: int) -> bool {
+	_ = step(editor, {kind = .Press, .x, .y})
+	return step(editor, {kind = .Release, .x, .y})
+}
+
+open_editor :: proc(test: ^testing.T, editor: ^Editor_Test, input, pin: string, allocator: Allocator, resume := false) -> bool {
+	editor.state.viewport_width, editor.state.viewport_height = 720, 400
+	editor.job = {.input, in_place = true, syntax_digest = pin, resume_draft = resume, draft_clock = clock_now, draft_clock_data = &editor.clock}
+	editor.job.session.history.allocator = allocator
+	editor.panel.waiting = true
+	return named.request(test, &editor.job, {action = .Load}, allocator) && step(editor)
+}
+
+release :: proc(editor: ^Editor_Test) {
+	source_view.release_editor_drafts(&editor.panel)
+	source_view.release_working_copy(&editor.job)
+	collections.stack_release(&editor.panel.map.trail)
+	ui.text_field_destroy(&editor.panel.field)
+	ui.text_field_destroy(&editor.panel.description)
+	ui.text_field_destroy(&editor.panel.search)
+	ui.destroy(&editor.state)
+}
+
+service_thread :: proc(data: rawptr) {
+	source_view.service_drafts((^source_view.Worker)(data))
+}
+
+finish_request :: proc(test: ^testing.T, editor: ^Editor_Test, request: source_view.Request, allocator: Allocator) -> bool {
+	numbered := request
+	numbered.input_number = editor.panel.draft.number
+	editor.panel.waiting  = true
+	return named.request(test, &editor.job, numbered, allocator) && step(editor)
+}
+
+@(test)
+idle_and_continuous_deadlines :: proc(test: ^testing.T) {
+	arena := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&arena)
+	allocator       := memory.growing_arena_allocator(&arena)
+	folder, failure := os.make_directory_temp("", "formula-autosave-clock-*")
+	if !testing.expect_value(test, failure, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	pin, frozen := named.freeze(test, folder, allocator)
+	if !frozen do return
+	input         := path.join(folder, named.INPUT)
+	initial, read := named.read_database(test, input, allocator)
+	if !read do return
+	editor: Editor_Test
+	defer release(&editor)
+	if !open_editor(test, &editor, input, pin, allocator) do return
+
+	_ = key(&editor, .H, {.Ctrl})
+	source_view.process_history(&editor.job)
+	_ = step(&editor)
+	_ = key(&editor, .Escape)
+	source_view.service_drafts(&editor.job)
+	if !named.expect_unchanged(test, &editor.job, initial, allocator) do return
+	testing.expect_value(test, editor.panel.draft.number, u64(0))
+
+	_ = click(&editor, 150, 26)
+	_ = step(&editor, {kind = .Text, text = "a"})
+	source_view.service_drafts(&editor.job)
+	editor.clock.now = 499_999_999
+	source_view.service_drafts(&editor.job)
+	if !named.expect_unchanged(test, &editor.job, initial, allocator) do return
+	editor.clock.now += 1
+	source_view.service_drafts(&editor.job)
+	_ = step(&editor)
+	if !testing.expect_value(test, editor.panel.draft_notice, .Saved) do return
+	first, first_read := named.read_generation(test, input, string(editor.panel.draft.pin[:]), allocator)
+	if !first_read || !testing.expect_value(test, first.graph.head.draft.sequence, u64(1)) do return
+
+	start :: i64(1_000_000_000)
+
+	for index in 0..=20 {
+		editor.clock.now = start + i64(index) * 250_000_000
+		_ = step(&editor, {kind = .Text, text = "b"})
+		source_view.service_drafts(&editor.job)
+		if index < 20 && !testing.expect_value(test, editor.job.draft.outgoing.load(.Acquire), u32(0)) do return
+	}
+
+	_ = step(&editor)
+	second, second_read := named.read_generation(test, input, string(editor.panel.draft.pin[:]), allocator)
+	if !second_read || !testing.expect_value(test, second.graph.head.draft.sequence, u64(2)) do return
+	editor.clock.now += 10_000_000_000
+	source_view.service_drafts(&editor.job)
+	if !named.expect_unchanged(test, &editor.job, second.data, allocator) do return
+
+	_ = key(&editor, .A, {.Ctrl})
+	_ = key(&editor, .Backspace)
+	source_view.service_drafts(&editor.job)
+	editor.clock.now += 500_000_000
+	source_view.service_drafts(&editor.job)
+	_ = step(&editor)
+	if !testing.expect(test, !editor.panel.draft.saved && editor.panel.draft_notice == .None) do return
+	_ = key(&editor, .H, {.Ctrl})
+	source_view.process_history(&editor.job)
+	rows := editor.job.generations
+	if !testing.expect_value(test, len(rows), 4) do return
+	testing.expect(test, rows[1].kind == "save-draft" && rows[2].draft_sequence == 2 && rows[3].kind == "discard-draft")
+	testing.expect_value(test, rows[3].digest, string(editor.panel.draft.pin[:]))
+	reopened: Editor_Test
+	defer release(&reopened)
+	if !open_editor(test, &reopened, input, rows[3].digest, allocator) do return
+	testing.expect_value(test, ui.value(&reopened.panel.description), "")
+
+	// Continue from the discard in the original writer, with a new draft sequence.
+	_ = key(&editor, .Escape)
+	_ = click(&editor, 150, 26)
+	_ = step(&editor, {kind = .Text, text = "Next draft"})
+	source_view.service_drafts(&editor.job)
+	editor.clock.now += 500_000_000
+	source_view.service_drafts(&editor.job)
+	_ = step(&editor)
+	next, verified := named.read_generation(test, input, string(editor.panel.draft.pin[:]), allocator)
+	if !verified do return
+	testing.expect(test, editor.panel.draft.saved && next.graph.head.draft.sequence == 1 && next.graph.head.draft.description == "Next draft")
+}
+
+@(test)
+cancel_resumed_field_then_create_branch :: proc(test: ^testing.T) {
+	arena := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&arena)
+	allocator       := memory.growing_arena_allocator(&arena)
+	folder, failure := os.make_directory_temp("", "formula-autosave-discard-*")
+	if !testing.expect_value(test, failure, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	pin, frozen := named.freeze(test, folder, allocator)
+	if !frozen do return
+	input := path.join(folder, named.INPUT)
+	first: Editor_Test
+	defer release(&first)
+	if !open_editor(test, &first, input, pin, allocator) do return
+	// Clearing the text still leaves a pending field with an editable target.
+	_ = key(&first, .F2)
+	_ = key(&first, .Backspace)
+	source_view.service_drafts(&first.job)
+	first.clock.now += 500_000_000
+	source_view.service_drafts(&first.job)
+	_ = step(&first)
+	editor: Editor_Test
+	defer release(&editor)
+	if !open_editor(test, &editor, input, string(first.panel.draft.pin[:]), allocator, true) do return
+	if !testing.expect(test, editor.job.restored_field.target != 0 && editor.job.restored_field.text == "") do return
+	hidden := path.join(folder, "hidden.fms")
+	if !testing.expect_value(test, os.rename(input, hidden), os.Error.None) do return
+	_ = key(&editor, .Escape)
+	source_view.service_drafts(&editor.job)
+	editor.clock.now += 500_000_000
+	source_view.service_drafts(&editor.job)
+	_ = step(&editor)
+	if !testing.expect(test, editor.panel.draft_notice == .Save_Failed && editor.panel.draft.saved &&
+		editor.panel.draft.number != editor.panel.draft.confirmed && editor.job.digest == first.panel.draft.pin) do return
+	if !testing.expect_value(test, os.rename(hidden, input), os.Error.None) do return
+	_ = key(&editor, .S, {.Ctrl})
+	source_view.service_drafts(&editor.job)
+	_ = step(&editor)
+	discarded := editor.panel.draft.pin
+	if !testing.expect(test, !editor.panel.draft.saved && discarded != first.panel.draft.pin) do return
+	clean, read := named.read_database(test, input, allocator)
+	if !read do return
+
+	// Cancel before the deadline. The previous discard must remain the last operation.
+	_ = key(&editor, .F2)
+	_ = step(&editor, {kind = .Text, text = "temporary"})
+	source_view.service_drafts(&editor.job)
+	_ = key(&editor, .Escape)
+	source_view.service_drafts(&editor.job)
+	editor.clock.now += 500_000_000
+	source_view.service_drafts(&editor.job)
+	_ = step(&editor)
+	if !named.expect_unchanged(test, &editor.job, clean, allocator) ||
+	!testing.expect(test, editor.panel.draft.pin == discarded && editor.panel.draft.number == editor.panel.draft.confirmed) do return
+
+	_ = key(&editor, .H, {.Ctrl})
+	source_view.process_history(&editor.job)
+	_ = step(&editor)
+	_ = key(&editor, .N, {.Ctrl})
+	if !testing.expect_value(test, editor.panel.history.branch.action, source_view.Action.Create_Branch) do return
+	_ = step(&editor, {kind = .Text, text = "topic"})
+	_ = key(&editor, .Enter)
+	if !testing.expect(test, editor.panel.waiting && editor.job.request.action == .Create_Branch) do return
+	published := source_view.process(&editor.job, allocator)
+	editor.job.signal.store(0, .Release)
+	_ = step(&editor)
+	if !testing.expect(test, published, editor.job.status) do return
+	source_view.process_history(&editor.job)
+	rows := editor.job.generations
+	if !testing.expect_value(test, len(rows), 4) do return
+	testing.expect(test, rows[2].kind == "discard-draft" && rows[3].kind == "branch" && rows[3].branch == "topic")
+}
+
+@(test)
+save_in_flight_with_multibyte_selection_and_close :: proc(test: ^testing.T) {
+	arena := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&arena)
+	allocator       := memory.growing_arena_allocator(&arena)
+	folder, failure := os.make_directory_temp("", "formula-autosave-input-*")
+	if !testing.expect_value(test, failure, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	pin, frozen := named.freeze(test, folder, allocator)
+	if !frozen do return
+	input := path.join(folder, named.INPUT)
+	editor: Editor_Test
+	defer release(&editor)
+	if !open_editor(test, &editor, input, pin, allocator) do return
+	_         = key(&editor, .F2)
+	_         = step(&editor, {kind = .Paste, text = "éx"})
+	_         = key(&editor, .Home)
+	_         = key(&editor, .Right, {.Shift})
+	rows     := raw_data(editor.job.view.rows)
+	selected := editor.panel.table.selected
+	source_view.service_drafts(&editor.job)
+	_ = key(&editor, .S, {.Ctrl})
+
+	{
+		editor.clock.pause = true
+		thread := threads.create_and_start_with_data(&editor.job, service_thread)
+		if !testing.expect(test, thread != nil) do return
+		defer threads.destroy(thread)
+		defer {
+			editor.clock.resume.store(1, .Release)
+			sync.futex_signal(&editor.clock.resume)
+		}
+		if !testing.expect(test, sync.futex_wait_with_timeout(&editor.clock.entered, 0, 5 * temporal.Second)) do return
+		_ = step(&editor, {kind = .Text, text = "É"})
+		_ = step(&editor, {kind = .Paste, text = "lan"})
+		_ = key(&editor, .Home)
+		_ = key(&editor, .Right, {.Shift})
+		testing.expect(test, !editor.panel.waiting && editor.state.focus == 8 && editor.panel.table.selected == selected)
+		testing.expect_value(test, ui.value(&editor.panel.field), "Élanx")
+		testing.expect_value(test, editor.panel.field.caret, 2)
+	}
+	editor.clock.pause = false
+	_ = step(&editor)
+	if !testing.expect(test, editor.panel.draft.number > editor.panel.draft.confirmed && editor.panel.draft_notice == .None &&
+		raw_data(editor.job.view.rows) == rows, "Confirm the first pin and keep the latest input dirty") do return
+	first_pin := editor.panel.draft.pin
+	first: Editor_Test
+	defer release(&first)
+	if !open_editor(test, &first, input, string(first_pin[:]), allocator, true) do return
+	testing.expect(test, first.job.restored_field.text == "éx" && first.job.restored_field.anchor == 0 && first.job.restored_field.caret == 2)
+
+	if !testing.expect(test, !source_view.request_editor_close(&editor.panel, &editor.job) && step(&editor)) do return
+	// The initial slot can be occupied by an earlier selection. Flush the newest number next.
+	source_view.service_drafts(&editor.job)
+	if !testing.expect(test, step(&editor), "Wait for the latest input") do return
+	source_view.service_drafts(&editor.job)
+	if !testing.expect(test, !step(&editor), "Close after the latest input is durable") do return
+	second: Editor_Test
+	defer release(&second)
+	if !open_editor(test, &second, input, string(editor.panel.draft.pin[:]), allocator, true) do return
+	testing.expect(test, second.job.restored_field.text == "Élanx" && second.job.restored_field.anchor == 0 && second.job.restored_field.caret == 2)
+}
+
+@(test)
+restore_redo_and_cancel_pending_saves_after_publication :: proc(test: ^testing.T) {
+	arena := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&arena)
+	allocator       := memory.growing_arena_allocator(&arena)
+	folder, failure := os.make_directory_temp("", "formula-autosave-cursor-*")
+	if !testing.expect_value(test, failure, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	pin, frozen := named.freeze(test, folder, allocator)
+	if !frozen do return
+	input         := path.join(folder, named.INPUT)
+	initial, read := named.read_generation(test, input, pin, allocator)
+	if !read do return
+	editor: Editor_Test
+	defer release(&editor)
+	if !open_editor(test, &editor, input, pin, allocator) do return
+	integer     := named.find_integer(editor.job.view, 2)
+	declaration := integer.declaration
+	edit        := source_view.Request {action = .Replace, .declaration, occurrence = integer.occurrence, text = "5"}
+	if !finish_request(test, &editor, edit, allocator) do return
+	source_view.service_drafts(&editor.job)
+	if !finish_request(test, &editor, { action = .Undo, .declaration }, allocator) do return
+	source_view.service_drafts(&editor.job)
+	editor.clock.now = 500_000_000
+	source_view.service_drafts(&editor.job)
+	_ = step(&editor)
+	saved_pin         := editor.panel.draft.pin
+	saved, saved_read := named.read_generation(test, input, string(saved_pin[:]), allocator)
+	if !saved_read || !named.expect_published_program(test, folder, initial, saved, allocator) do return
+	resumed: Editor_Test
+	defer release(&resumed)
+	if !open_editor(test, &resumed, input, string(saved_pin[:]), allocator, true) do return
+	if !testing.expect(test, resumed.job.draft_redo && !resumed.job.dirty, "Restore the automatic Undo cursor") do return
+	if !finish_request(test, &resumed, { action = .Redo, .declaration }, allocator) do return
+	if !testing.expect_value(test, named.find_integer(resumed.job.view, 5).occurrence, integer.occurrence) do return
+	if !finish_request(test, &editor, { action = .Redo, .declaration }, allocator) do return
+	source_view.service_drafts(&editor.job)
+	if !finish_request(test, &editor, { action = .Commit, .declaration, description = "Change the value" }, allocator) do return
+	committed, committed_read := named.read_generation(test, input, string(editor.job.digest[:]), allocator)
+	if !committed_read do return
+	editor.clock.now += 6_000_000_000
+	source_view.service_drafts(&editor.job)
+	if !named.expect_unchanged(test, &editor.job, committed.data, allocator) do return
+	_, built := named.invoke(test, folder, allocator, 0, "build", named.INPUT, "--syntax-digest", string(committed.pin[:]), "-o", "committed.exe")
+	if !built do return
+	_, ran := named.run_command(test, folder, allocator, {path.join(folder, "committed.exe")}, 32)
+	if !ran do return
+
+	edit.text = "6"
+	if !finish_request(test, &editor, edit, allocator) do return
+	// Leave this snapshot in the input slot until after the amendment.
+	editor.panel.waiting = true
+	if !testing.expect(test, !source_view.request_editor_close(&editor.panel, &editor.job)) do return
+	if !named.request(test, &editor.job, { action = .Amend, .declaration, input_number = editor.panel.draft.number }, allocator) ||
+	!testing.expect(test, !step(&editor), "The successful amendment satisfies the close request") do return
+	amended, amended_read := named.read_generation(test, input, string(editor.job.digest[:]), allocator)
+	if !amended_read do return
+	editor.clock.now += 6_000_000_000
+	source_view.service_drafts(&editor.job)
+	if !named.expect_unchanged(test, &editor.job, amended.data, allocator) do return
+	editor.job.signal.store(2, .Release)
+	source_view.process_history(&editor.job)
+	rows := editor.job.generations
+	if !testing.expect_value(test, len(rows), 4) do return
+	testing.expect(test, rows[1].kind == "save-draft" && rows[2].kind == "commit" && rows[3].kind == "amend")
+}
+
+@(test)
+conflict_retains_input_and_stops_automatic_retries :: proc(test: ^testing.T) {
+	arena := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&arena)
+	allocator       := memory.growing_arena_allocator(&arena)
+	folder, failure := os.make_directory_temp("", "formula-autosave-conflict-*")
+	if !testing.expect_value(test, failure, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	pin, frozen := named.freeze(test, folder, allocator)
+	if !frozen do return
+	input := path.join(folder, named.INPUT)
+	editor: Editor_Test
+	defer release(&editor)
+	if !open_editor(test, &editor, input, pin, allocator) do return
+	winner := source_view.Worker {.input, in_place = true, syntax_digest = pin}
+	winner.session.history.allocator = allocator
+	defer source_view.release_working_copy(&winner)
+	if !named.request(test, &winner, { action = .Load }, allocator) do return
+	integer     := named.find_integer(winner.view, 2)
+	declaration := integer.declaration
+	if !named.request(test, &winner, { action = .Replace, .declaration, occurrence = integer.occurrence, text = "7" }, allocator) ||
+	!named.request(test, &winner, {action = .Commit, .declaration, description = "Publish from the other editor"}, allocator) do return
+	written, read := named.read_database(test, input, allocator)
+	if !read do return
+
+	_ = click(&editor, 150, 26)
+	_ = step(&editor, {kind = .Paste, text = "My local description"})
+	source_view.service_drafts(&editor.job)
+	editor.clock.now = 500_000_000
+	source_view.service_drafts(&editor.job)
+	_ = step(&editor)
+	if !testing.expect_value(test, editor.panel.draft.result.error, "Database changed. This session still uses the previous version.") do return
+	_ = step(&editor, {kind = .Text, text = "!"})
+	editor.clock.now += 10_000_000_000
+	source_view.service_drafts(&editor.job)
+	if !testing.expect_value(test, editor.job.draft.outgoing.load(.Acquire), u32(0)) do return
+	testing.expect_value(test, ui.value(&editor.panel.description), "My local description!")
+	if !testing.expect(test, !source_view.request_editor_close(&editor.panel, &editor.job) && step(&editor)) do return
+	source_view.service_drafts(&editor.job)
+	if !testing.expect(test, step(&editor), "Keep the editor open after the conflict") do return
+	_ = click(&editor, 100, 115)
+	if !testing.expect(test, !editor.panel.draft.closing, "Offer Back to editor instead of Retry") do return
+	_ = key(&editor, .A, {.Ctrl})
+	_ = key(&editor, .C, {.Ctrl})
+	testing.expect_value(test, editor.state.clipboard.copy, "My local description!")
+	if !testing.expect(test, !source_view.request_editor_close(&editor.panel, &editor.job) && step(&editor)) do return
+	testing.expect(test, !click(&editor, 300, 115), "Exit only after an explicit discard")
+	_ = named.expect_unchanged(test, &editor.job, written, allocator)
+}
+
+@(test)
+retry_failed_close_flush :: proc(test: ^testing.T) {
+	arena := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&arena)
+	allocator       := memory.growing_arena_allocator(&arena)
+	folder, failure := os.make_directory_temp("", "formula-autosave-retry-*")
+	if !testing.expect_value(test, failure, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	pin, frozen := named.freeze(test, folder, allocator)
+	if !frozen do return
+	input  := path.join(folder, named.INPUT)
+	hidden := path.join(folder, "hidden.fms")
+	editor: Editor_Test
+	defer release(&editor)
+	if !open_editor(test, &editor, input, pin, allocator) do return
+	_ = click(&editor, 150, 26)
+	description, allocated := strings.repeat("é", 2300, allocator)
+	if !testing.expect_value(test, allocated, memory.Allocator_Error.None) do return
+	_ = step(&editor, {kind = .Paste, text = description})
+	source_view.service_drafts(&editor.job)
+	_ = step(&editor)
+	source_view.service_drafts(&editor.job)
+	if !testing.expect_value(test, os.rename(input, hidden), os.Error.None) do return
+	if !testing.expect(test, !source_view.request_editor_close(&editor.panel, &editor.job) && step(&editor)) do return
+	source_view.service_drafts(&editor.job)
+	if !testing.expect(test, step(&editor) && editor.panel.draft_notice == .Save_Failed, "Keep the editor open when the file is absent") do return
+	if !testing.expect_value(test, os.rename(hidden, input), os.Error.None) do return
+	if !testing.expect(test, click(&editor, 76, 115)) do return
+	source_view.service_drafts(&editor.job)
+	if !testing.expect(test, !step(&editor), "Close after retry succeeds") do return
+	resumed: Editor_Test
+	defer release(&resumed)
+	if !open_editor(test, &resumed, input, string(editor.panel.draft.pin[:]), allocator, true) do return
+	testing.expect_value(test, ui.value(&resumed.panel.description), description)
+}

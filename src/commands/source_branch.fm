@@ -1,0 +1,176 @@
+#module commands
+
+#import "../checker"
+#import "std:lang/source/workspace"
+#import "std:hash/blake3"
+#import "std:lang/source/codec"
+#import "std:memory"
+#import "std:storage/database"
+#import "std:storage/objects"
+#import "std:strings"
+
+Branch_Action :: enum { Create, Switch, Merge, Rename, Delete }
+
+Branch_Request :: struct {
+	action: Branch_Action,
+	path, pin, branch, new_branch, revision, description: string,
+}
+
+Branch_Update :: struct {
+	parent, suffix: []u8,
+	digest:         blake3.Digest,
+}
+
+@(private)
+Branch_Stage :: struct {
+	update:       Branch_Update,
+	index_digest: blake3.Digest,
+}
+
+// Keep both slices immutable until the caller commits against the exact parent.
+prepare_branch :: proc(request: Branch_Request, streams: Streams, arena: ^memory.Arena) -> (update: Branch_Update, ok: bool) {
+	stage: Branch_Stage
+	result := stage_branch(request, &stage, streams, arena)
+	return stage.update, result.exit_code == 0
+}
+
+@(private)
+source_branch :: proc(options: Source_Options, streams: Streams, arena: ^memory.Arena) -> Source_Result {
+	if !options.in_place || !strings.has_suffix(options.input, ".fms") ||
+	options.check || options.id != "" || options.set != "" || options.base != "" ||
+	options.amend || (len(options.description) != 0 && options.action != "merge") {
+		return source_failure(streams, options.action, "invalid branch arguments; see formula source --help for ", 2)
+	}
+	path    := options.input
+	request := Branch_Request {.path, pin = options.syntax_digest, branch = options.branch, revision = options.revision}
+	switch options.action {
+	case "branch": request.action = .Create
+	case "branch-rename", "branch-delete":
+		rename := options.action == "branch-rename"
+		if options.branch != "" || len(options.branch_names) != 1 + int(rename) {
+			return source_failure(streams, options.action, "expected OLD NEW for branch-rename or NAME for branch-delete: ", 2)
+		}
+		request.branch = options.branch_names[0]
+		request.action = .Delete
+		if rename {
+			request.action     = .Rename
+			request.new_branch = options.branch_names[1]
+		}
+	case "switch": request.action = .Switch
+	case "merge":
+		request.action = .Merge
+		if len(options.description) != 0 do request.description = options.description[0]
+	}
+	stage: Branch_Stage
+	result := stage_branch(request, &stage, streams, arena)
+	if result.exit_code != 0 do return result
+	update := stage.update
+	switch database.commit(path, update.parent, update.suffix) {
+	case .None: return report_graph_digest(streams, update.digest, stage.index_digest)
+	case .Busy: return source_failure(streams, path, "cannot lock source database: ")
+	case .Changed:
+		if request.action == .Merge do return source_failure(streams, path, "database changed during the branch merge: ")
+		return source_failure(streams, path, "database changed during the branch operation: ")
+	case .Recovery_Required: return source_failure(streams, path, "run source recover with the previous trusted digest for ")
+	case:
+		if request.action == .Merge do return source_failure(streams, path, "cannot commit the branch merge for ")
+		return source_failure(streams, path, "cannot commit the branch operation for ")
+	}
+}
+
+@(private = "file")
+stage_branch :: proc(request: Branch_Request, stage: ^Branch_Stage, streams: Streams, arena: ^memory.Arena) -> Source_Result {
+	path   := request.path
+	create := request.action == .Create
+	if (request.action == .Rename && !codec.valid_branch(request.new_branch)) ||
+	(request.action != .Rename && request.new_branch != "") ||
+	!codec.valid_branch(request.branch) || (!create && request.revision != "") ||
+	(request.action != .Merge && request.description != "") {
+		return source_failure(streams, path, "invalid branch arguments for ", 2)
+	}
+	address: blake3.Digest
+	if request.revision != "" {
+		parsed: bool
+		address, parsed = workspace.revision_address(request.revision)
+		if !parsed do return source_failure(streams, request.revision, "invalid revision address: ", 2)
+	}
+
+	allocator := memory.arena_allocator(arena)
+	data      := objects.read_bounded(path, database.MAXIMUM_SIZE, allocator)
+	if request.action == .Merge do return stage_branch_merge(request, data, stage, streams, arena)
+	rows, view, verified := workspace.open_branches(data, request.pin, allocator)
+	if !verified || len(rows) == 0 do return source_failure(streams, path, "invalid source history or incorrect trusted digest: ")
+	current := &rows[len(rows) - 1]
+	if current.head.draft.sequence != 0 do return source_failure(streams, path, "resume or discard the saved draft before changing branches in ")
+	if request.action == .Switch && request.branch == current.branch do return source_failure(streams, request.branch, "already on branch: ")
+
+	tip, exists := workspace.branch_tip(rows, request.branch)
+	if create && exists do return source_failure(streams, request.branch, "branch already exists: ")
+	if !create && !exists do return source_failure(streams, request.branch, "unknown branch: ")
+	switch request.action {
+	case .Rename:
+		if _, taken := workspace.branch_tip(rows, request.new_branch); taken do return source_failure(streams, request.new_branch, "branch already exists: ")
+		return select_branch(request, data, &view, current, current, stage, streams, arena)
+	case .Delete:
+		if request.branch == current.branch do return source_failure(streams, request.branch, "cannot delete the active branch: ")
+		address = rows[tip].head.address
+		if address != current.head.address {
+			base, related := workspace.common_ancestor(rows, address, current.head.address, allocator)
+			if !related || rows[base].head.address != address do return source_failure(streams, request.branch, "branch is not merged: ")
+		}
+		return select_branch(request, data, &view, current, current, stage, streams, arena)
+	case .Create:
+		if request.revision == "" do address = current.head.address
+	case .Switch: address = rows[tip].head.address
+	case .Merge: unreachable()
+	}
+
+	// A later workspace can select the same revision with an unrelated draft.
+	for index in 0..<len(rows) {
+		if rows[index].head.address == address do return select_branch(request, data, &view, &rows[index], current, stage, streams, arena)
+	}
+
+	return source_failure(streams, request.revision, "unknown revision: ")
+}
+
+@(private)
+select_branch :: proc(request: Branch_Request, data: []u8, view: ^database.Indexed, target, current: ^workspace.History_Row, stage: ^Branch_Stage, streams: Streams, arena: ^memory.Arena) -> Source_Result {
+	path      := request.path
+	allocator := memory.arena_allocator(arena)
+	if target.end != current.end && !database.select_catalog(view, data, target.end, allocator) {
+		return source_failure(streams, path, "cannot open the selected revision in ")
+	}
+	graph, valid := checker.read_indexed_syntax(view, allocator)
+	if !valid || graph.head.address != target.head.address do return source_failure(streams, path, "invalid branch revision in ")
+	event: codec.Branch_Event
+	switch request.action {
+	case .Create: event = .Create
+	case .Switch: event = .Switch
+	case .Merge: event = .Fast_Forward
+	case .Rename: event = .Rename
+	case .Delete: event = .Delete
+	}
+	entries, staged := workspace.branch_entries(view.entries, current.head.operation, request.branch, event, memory.arena_allocator(arena), request.new_branch)
+	if !staged do return source_failure(streams, path, "cannot encode the branch operation for ")
+	suffix, digest, appended := database.append_indexed(view, entries, allocator)
+	if !appended do return source_failure(streams, path, "cannot append the branch operation to ")
+	updated, advanced := database.advance_indexed(view, suffix, digest, allocator)
+	if !advanced do return source_failure(streams, path, "cannot verify the staged branch operation for ")
+	_, head, opened := workspace.open_catalog(updated.entries)
+	if !opened || head.address != target.head.address || head.previous != current.head.operation ||
+	head.branch != request.branch || head.branch_event != event || head.new_branch != request.new_branch || head.draft.sequence != 0 {
+		return source_failure(streams, path, "invalid staged branch operation for ")
+	}
+	return finish_branch(stage, path, data, suffix, digest, view, streams)
+}
+
+@(private)
+finish_branch :: proc(stage: ^Branch_Stage, path: string, data, suffix: []u8, digest: blake3.Digest, view: ^database.Indexed, streams: Streams) -> Source_Result {
+	if streams.format == .Json {
+		valid: bool
+		stage.index_digest, valid = database.index_digest(suffix, view)
+		if !valid do return source_failure(streams, path, "cannot authenticate database index for ")
+	}
+	stage.update = {parent = data, .suffix, .digest}
+	return {}
+}

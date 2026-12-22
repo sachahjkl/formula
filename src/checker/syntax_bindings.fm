@@ -1,0 +1,254 @@
+#module checker
+
+#import "../structured"
+#import "std:collections"
+#import "std:lang/lexer"
+#import "std:lang/parser"
+source_ids :: #import "std:lang/source"
+#import "std:memory"
+#import "std:slice"
+#import "std:sort"
+
+Syntax_Bindings :: struct {
+	declarations: []source_ids.Scalar,
+	references:   []structured.Reference,
+	// Scope checks also use bindings that have no independently editable name.
+	@(private) scope_references: []structured.Reference,
+}
+
+@(private)
+SYNTAX_AMBIGUOUS_NODE :: 0xFFFF_FFFF
+
+@(private = "file")
+Syntax_Binding_Token :: struct {
+	owner, symbol: u32,
+	shorthand:     bool,
+}
+
+@(private = "file")
+Syntax_Binding_Target :: struct {
+	id:        u64,
+	renamable: bool,
+}
+
+@(private = "file")
+syntax_rename_allowed :: proc(symbol: ^Symbol_Info, node: parser.Ast_Node) -> bool {
+	if symbol.kind == .Type {
+		#partial switch node.kind {
+		case .Decl_Const, .Decl_Struct, .Decl_Enum, .Decl_Union, .Decl_Bit_Field, .Decl_Distinct: return true
+		}
+	}
+	if symbol.alias_target != 0 do return false
+	if node.kind == .Decl_Const && symbol.kind == .Const do return true
+	if node.kind != .Decl_Proc || symbol.kind != .Proc || node.c == parser.NO_NODE ||
+	(!symbol.checked && !symbol.is_polymorphic) || symbol.is_expand || symbol.is_foreign ||
+	symbol.is_asm || symbol.is_export || symbol.is_init || symbol.is_test ||
+	symbol_has_link_name(symbol) do return false
+	return true
+}
+
+@(private = "file")
+syntax_binding_spells :: proc(ast: ^parser.Ast, token_index: u32, name: string) -> bool {
+	if int(token_index) >= len(ast.tokens) do return false
+	token := ast.tokens[token_index]
+	return token.kind == .Identifier && lexer.token_text(ast.source, token) == name
+}
+
+@(private = "file")
+syntax_binding_owner :: proc(ast: ^parser.Ast, node_index: u32, tokens: []Syntax_Binding_Token) {
+	node := ast.nodes[node_index]
+	first := sort.lower_bound(ast.tokens, lexer.Token { start = node.span_start }, proc(left, right: lexer.Token) -> bool {
+			return left.start < right.start
+		})
+
+	for token_index in first..<len(tokens) {
+		if ast.tokens[token_index].start >= node.span_end do break
+		token      := &tokens[token_index]
+		token.owner = node_index if token.owner == parser.NO_NODE else SYNTAX_AMBIGUOUS_NODE
+	}
+}
+
+@(private = "file")
+syntax_binding_reference :: proc(program: ^Program, file: File_Id, ast: ^parser.Ast, node: parser.Ast_Node, symbol: ^Symbol_Info) -> bool {
+	if !syntax_binding_spells(ast, node.token, symbol.name) do return false
+	source := program.files[file]
+	if node.kind == .Expr_Ident do return symbol.module_index == source.module_index
+	// A field index and a module symbol can have the same number in node_symbols.
+	if node.a == parser.NO_NODE || ast.nodes[node.a].kind != .Expr_Ident ||
+	source.node_types[node.a] != TYPE_INVALID do return false
+	alias         := lexer.token_text(ast.source, ast.tokens[ast.nodes[node.a].token])
+	module, found := lookup_import(program, file, alias, mark_used = false)
+	return found && module == symbol.module_index
+}
+
+@(private = "file")
+Binding_Result :: enum { Ready, Changed, Failed }
+
+@(private = "file")
+syntax_binding_references :: proc(frozen: ^Frozen_Syntax, program: ^Program, file_slot: int, original: ^Source_File,
+	targets: []Syntax_Binding_Target, items, scope_items: ^collections.Array(structured.Reference), tokens: []Syntax_Binding_Token, prior: []structured.Reference, reuse: bool) -> Binding_Result {
+	file   := File_Id(file_slot)
+	source := program.files[file]
+	ast    := &original.ast
+	memory.zero_slice(tokens)
+	matched := 0
+
+	for node_index in u32(1)..<ast.node_count {
+		symbol  := source.node_symbols[node_index]
+		checked := &source.ast.nodes[node_index]
+		if checked.kind == .Field_Init && (checked.flags & parser.NODE_FLAG_FIELD_SHORTHAND) != 0 {
+			// This token also names a field, so renaming it can change more than the resolved binding.
+			if ast.nodes[node_index].kind != .Invalid do tokens[ast.nodes[node_index].token].shorthand = true
+		}
+		if symbol == 0 || int(symbol) >= len(targets) || targets[symbol].id == 0 do continue
+		node := &ast.nodes[node_index]
+		if node.kind == .Invalid do continue
+		token  := &tokens[node.token]
+		target := targets[symbol]
+		if target.id == source_ids.node_identity(u32(file_slot + 1), syntax_node_id(original, node_index)) {
+			if !reuse && target.renamable do syntax_binding_owner(ast, node_index, tokens)
+			token.symbol = SYNTAX_AMBIGUOUS_NODE
+			continue
+		}
+		if node.kind != .Expr_Ident && node.kind != .Expr_Selector do continue
+		if checked.kind != node.kind || checked.token != node.token do continue
+		if !syntax_binding_reference(program, file, ast, node^, &program.symbols[symbol]) do continue
+		if token.symbol == 0 do token.symbol = symbol
+		else if token.symbol != symbol do token.symbol = SYNTAX_AMBIGUOUS_NODE
+	}
+
+	for token, slot in tokens {
+		if token.symbol == SYNTAX_AMBIGUOUS_NODE do continue
+		symbol := token.symbol
+		if file_slot < len(program.syntax_uses) {
+			binding := program.syntax_uses[file_slot][slot]
+			if binding != 0 do symbol = binding
+		}
+		if symbol == 0 || int(symbol) >= len(targets) || targets[symbol].id == 0 do continue
+		if symbol != token.symbol && !syntax_binding_spells(ast, u32(slot), program.symbols[symbol].name) do continue
+		physical := source_ids.token_identity(u32(file_slot + 1), syntax_token_id(original, u32(slot)))
+		target   := targets[symbol]
+		item     := structured.Reference {id = source_ids.relocation_public_id(frozen.relocations, physical), target = source_ids.relocation_public_id(frozen.relocations, target.id)}
+		if !target.renamable || token.shorthand {
+			if collections.array_append(scope_items, item) != .None do return .Failed
+			continue
+		}
+		if reuse {
+			if matched >= len(prior) || prior[matched].id != item.id || prior[matched].target != item.target do return .Changed
+			matched += 1
+			continue
+		}
+		if token.owner != parser.NO_NODE && token.owner != SYNTAX_AMBIGUOUS_NODE {
+			owner     := source_ids.node_identity(u32(file_slot + 1), syntax_node_id(original, token.owner))
+			item.owner = source_ids.relocation_public_id(frozen.relocations, owner)
+		}
+		if collections.array_append(items, item) != .None do return .Failed
+	}
+
+	if reuse && matched != len(prior) do return .Changed
+	return .Ready
+}
+
+@(private = "file")
+same_binding_declarations :: proc(before, after: []source_ids.Scalar) -> bool {
+	if len(before) != len(after) do return false
+
+	for item, index in after do if item.id != before[index].id do return false
+
+	return true
+}
+
+// The caller checks this graph with one thread and keeps the frozen name spellings alive.
+@(private)
+syntax_bindings :: proc(frozen: ^Frozen_Syntax, program: ^Program, allocator: Allocator, renamed: ^Syntax_Index) -> (bindings: Syntax_Bindings, ok: bool) {
+	if frozen == nil || program == nil || program.error_count != 0 || program.table_full do return
+	files := frozen.snapshot.graph.files
+	if len(files) != int(program.syntax_file_count) || len(files) > int(program.file_count) do return
+
+	temporary := memory.arena_allocator(program.arena)
+	targets, target_error := memory.make_slice(Syntax_Binding_Target, int(program.symbol_count), temporary)
+	if target_error != .None do return
+	declarations   := collections.Array(source_ids.Scalar) {allocator = temporary}
+	maximum_tokens := 0
+
+	for &file, file_slot in files {
+		if !file.source_input do continue
+		source := program.files[file_slot]
+		if !source.source_input || source.origin_file != File_Id(file_slot) || source.path != file.path ||
+		source.ast.source != file.ast.source || source.ast.node_count < file.ast.node_count ||
+		len(source.node_symbols) < int(file.ast.node_count) || len(source.node_types) < int(file.ast.node_count) do return
+
+		maximum_tokens = max(maximum_tokens, len(file.ast.tokens))
+	}
+
+	// Specializations can share a declaration. Only the symbol bound at its original node owns it.
+	for symbol in u32(1)..<program.symbol_count {
+		entry     := &program.symbols[symbol]
+		file_slot := int(entry.file_index)
+		if file_slot < 0 || file_slot >= len(files) || entry.removed || entry.name == "_" do continue
+		file       := &files[file_slot]
+		node_index := entry.decl_node
+		if !file.source_input || node_index == 0 || node_index >= file.ast.node_count do continue
+		source := program.files[file_slot]
+		if source.node_symbols[node_index] != symbol || entry.module_index != source.module_index do continue
+		node := file.ast.nodes[node_index]
+		if !syntax_binding_spells(&file.ast, node.token, entry.name) do continue
+		physical := source_ids.node_identity(u32(file_slot + 1), syntax_node_id(file, node_index))
+		targets[symbol].id = physical
+		if !syntax_rename_allowed(entry, node) do continue
+		kind := capture_node_category(node.kind) or_return
+		targets[symbol].renamable = true
+		item := source_ids.Scalar {
+			id = source_ids.relocation_public_id(frozen.relocations, physical),
+			.kind,
+			name       = lexer.token_text(file.ast.source, file.ast.tokens[node.token]),
+			type_alias = node.kind == .Decl_Const && entry.kind == .Type,
+		}
+		if collections.array_append(&declarations, item) != .None do return
+	}
+
+	result_declarations, declaration_error := slice.clone(declarations.data[:declarations.count], allocator)
+	if declaration_error != .None do return
+	sort.sort_slice(result_declarations, source_ids.scalar_id_less)
+	defer if !ok do memory.free_slice(result_declarations, allocator)
+	buffer, failure := memory.make_slice_non_zeroed(Syntax_Binding_Token, maximum_tokens, temporary)
+	if failure != .None do return
+	references       := collections.Array(structured.Reference) {allocator = temporary}
+	scope_references := collections.Array(structured.Reference) {allocator = temporary}
+	reuse := renamed != nil && same_binding_declarations(renamed.bindings.declarations, result_declarations)
+	remaining: []structured.Reference
+	if reuse {
+		remaining = renamed.bindings.references
+		if collections.array_reserve(&references, len(remaining)) != .None do return
+		if collections.array_reserve(&scope_references, len(renamed.bindings.scope_references)) != .None do return
+	}
+
+	for &file, file_slot in files {
+		if !file.source_input do continue
+		tokens := buffer[:len(file.ast.tokens)]
+		if reuse {
+			count := 0
+
+			for count < len(remaining) && source_ids.identity_file_number(remaining[count].id) == u32(file_slot + 1) do count += 1
+
+			prior    := remaining[:count]
+			remaining = remaining[count:]
+			mark     := scope_references.count
+			switch syntax_binding_references(frozen, program, file_slot, &file, targets, &references, &scope_references, tokens, prior, true) {
+			case .Failed: return
+			case .Changed: scope_references.count = mark
+			case .Ready:
+				if collections.append_slice(&references, prior) != .None do return
+				continue
+			}
+		}
+		if syntax_binding_references(frozen, program, file_slot, &file, targets, &references, &scope_references, tokens, nil, false) != .Ready do return
+	}
+
+	result_references, reference_error := slice.clone(references.data[:references.count], allocator)
+	if reference_error != .None do return
+	defer if !ok do memory.free_slice(result_references, allocator)
+	result_scope, scope_error := slice.clone(scope_references.data[:scope_references.count], allocator)
+	if scope_error != .None do return
+	return {declarations = result_declarations, references = result_references, scope_references = result_scope}, true
+}

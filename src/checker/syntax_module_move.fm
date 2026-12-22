@@ -1,0 +1,244 @@
+#module checker
+
+#import "std:collections"
+#import "std:lang/lexer"
+#import "std:lang/parser"
+#import "std:lang/source"
+#import "std:memory"
+#import "std:sort"
+#import "std:strings"
+
+@(private)
+syntax_import_path :: proc(graph: ^Syntax_Graph, file: ^Source_File, binding: Import_Binding, arena: ^memory.Arena) -> (literal: string, ok: bool) {
+	if binding.token != 0 {
+		origin := &graph.files[binding.file_index]
+		raw    := lexer.token_text(origin.ast.source, origin.ast.tokens[binding.token])
+		if origin.module_index == file.module_index || strings.contains(raw, ":") do return raw, true
+	}
+	target := &graph.modules[binding.target_module]
+	folder := graph.modules[file.module_index].path
+	if strings.has_suffix(folder, ".fm") do folder = path_folder(folder)
+	path := target.output_path
+	if target.collection == "" {
+		path = path_relative(arena, folder, target.path) or_return
+	} else if !strings.contains(path, ":") do return
+	if path == "" || strings.contains(path, "\"") || strings.contains(path, "\\") || strings.contains(path, "\n") do return
+	text, failure := strings.concatenate({"\"", path, "\""}, memory.arena_allocator(arena))
+	return text, failure == .None
+}
+
+@(private = "file")
+module_alias :: proc(graph: ^Syntax_Graph, destination: File_Id, target: Module_Id, plan: ^Syntax_Import_Plan, previous: Import_Binding) -> (alias: string, ok: bool) {
+	file := &graph.files[destination]
+	if target == file.module_index do return "", true
+
+	for binding in syntax_file_imports(graph, file) {
+		if binding.target_module == target do return binding.alias, true
+	}
+
+	for pending in plan.additions.data[:plan.additions.count] {
+		if pending.destination == destination && pending.binding.target_module == target do return pending.binding.alias, true
+	}
+
+	binding := previous
+	if binding.token == 0 || binding.target_module != target {
+		binding = {target_module = target, alias = graph.modules[target].name}
+	}
+	if binding.alias == "" || !syntax_require_import(graph, file, destination, binding, plan) do return
+	return binding.alias, true
+}
+
+// Only the owner of the name or its target can change the required qualifier.
+@(private)
+syntax_module_references :: proc(candidate, parent: ^Frozen_Syntax, original: ^Syntax_Index, plan: ^Syntax_Import_Plan, ids: ^Syntax_Copy_Ids, arena: ^memory.Arena) -> (ok: bool) {
+	files   := candidate.snapshot.graph.files
+	touched := memory.arena_allocate_slice(arena, bool, len(files)) or_return
+
+	for group in 0..<2 {
+		references := original.bindings.references if group == 0 else original.bindings.scope_references
+
+		for reference in references {
+			before     := syntax_physical_id(parent, reference.id) or_return
+			after      := syntax_physical_id(candidate, reference.id) or_return
+			old_target := syntax_physical_id(parent, reference.target) or_return
+			new_target := syntax_physical_id(candidate, reference.target) or_return
+			if before != after || old_target != new_target do touched[source.identity_file_number(after) - 1] = true
+		}
+	}
+
+	for &file, index in files {
+		if !touched[index] do continue
+		edits := collections.Array(Syntax_Qualifier) {allocator = memory.arena_allocator(arena)}
+
+		for node, slot in file.ast.nodes[:file.ast.node_count] {
+			if node.kind != .Expr_Ident && node.kind != .Expr_Selector && node.kind != .Type_Named do continue
+			location := source.token_identity(u32(index + 1), syntax_token_id(&file, node.token))
+			id       := source.relocation_public_id(candidate.relocations, location)
+			target   := syntax_scope_target(&original.scope, id)
+			if target == 0 || target == SYNTAX_SCOPE_UNKNOWN || source.identity_is_token(target) do continue
+			before     := syntax_physical_id(parent, id) or_return
+			old_target := syntax_physical_id(parent, target) or_return
+			new_target := syntax_physical_id(candidate, target) or_return
+			origin     := &files[source.identity_file_number(before) - 1]
+			module     := files[source.identity_file_number(new_target) - 1].module_index
+			if origin.module_index == file.module_index && files[source.identity_file_number(old_target) - 1].module_index == module do continue
+			prefix := syntax_import_qualifier(&file.ast, node)
+			previous: Import_Binding
+			if prefix != 0 {
+				name := lexer.token_text(file.ast.source, file.ast.tokens[prefix])
+
+				for binding, offset in syntax_file_imports(&parent.snapshot.graph, origin) {
+					if binding.alias != name do continue
+					previous = binding
+					plan.moved[int(origin.first_import) + offset] = true
+					break
+				}
+
+				if previous.token == 0 do return
+			} else if node.kind == .Expr_Selector do return
+			alias := module_alias(&parent.snapshot.graph, File_Id(index), module, plan, previous) or_return
+			if alias == previous.alias do continue
+			first := prefix if prefix != 0 else node.token
+			if prefix != 0 && (prefix + 2 != node.token || file.ast.tokens[prefix + 1].kind != .Dot) do return
+			start := file.ast.tokens[first].start
+			end   := file.ast.tokens[node.token].start
+			if strings.contains(file.ast.source[start:end], "/") do return
+			edit := Syntax_Qualifier {slot = u32(slot), .first, name = node.token, .start, .end, .alias}
+			if collections.array_append(&edits, edit) != .None do return
+		}
+
+		if edits.count == 0 do continue
+		if !syntax_apply_qualifiers(candidate, &file, u32(index + 1), edits.data[:edits.count], ids, arena) do return
+	}
+
+	return true
+}
+
+@(private)
+Syntax_Qualifier :: struct {
+	slot, first, name, start, end: u32,
+	alias: string,
+	new_start, new_end: u32,
+}
+
+@(private)
+syntax_qualifier_offset :: proc(edits: []Syntax_Qualifier, offset: u32) -> (mapped: u32, ok: bool) {
+	index := sort.upper_bound(edits, Syntax_Qualifier { start = offset }, proc(left, right: Syntax_Qualifier) -> bool { return left.start < right.start })
+	if index == 0 do return offset, true
+	edit := edits[index - 1]
+	if offset == edit.start do return edit.new_start, true
+	if offset < edit.end do return
+	return edit.new_end + (offset - edit.end), true
+}
+
+// Rebuild once per file even when many calls change. The name token survives each prefix edit.
+@(private = "file")
+syntax_apply_qualifiers :: proc(graph: ^Frozen_Syntax, file: ^Source_File, number: u32, edits: []Syntax_Qualifier, ids: ^Syntax_Copy_Ids, arena: ^memory.Arena) -> (ok: bool) {
+	if !syntax_splice_file_safe(file) || !syntax_index_copy_ids(ids, graph, file, number) do return
+	sort.heap_sort(edits, proc(left, right: Syntax_Qualifier) -> bool { return left.first < right.first })
+	ast   := &file.ast
+	count := int(ast.node_count)
+	removed, added, length := 0, 0, len(ast.source)
+	end := u32(0)
+
+	for &edit in edits {
+		if edit.first < end do return
+		end      = edit.name + 1
+		removed += int(edit.name - edit.first)
+		edit.new_start = u32(int(edit.start) + length - len(ast.source))
+		length        -= int(edit.end - edit.start)
+		if edit.alias != "" {
+			added  += 2
+			length += len(edit.alias) + 1
+			if ast.nodes[edit.slot].kind != .Type_Named do count += 1
+		}
+		if length > MAX_SOURCE_BYTES || count > int(source.MAX_LOCAL_ID) do return
+		edit.new_end = edit.new_start + u32(len(edit.alias)) + u32(edit.alias != "")
+	}
+
+	nodes    := memory.arena_allocate_slice(arena, parser.Ast_Node, count) or_return
+	node_ids := memory.arena_allocate_slice_uninitialized(arena, u32, count) or_return
+	_         = copy(nodes, ast.nodes[:ast.node_count])
+
+	for slot in u32(0)..<ast.node_count do node_ids[slot] = syntax_node_id(file, slot)
+
+	ast.nodes = nodes
+	file.syntax_node_ids     = node_ids
+	file.prepared_procedures = nil
+	retired       := memory.arena_allocate_slice_uninitialized(arena, u64, len(graph.retired_tokens) + removed) or_return
+	retired_count := copy(retired, graph.retired_tokens)
+	tokens        := memory.arena_allocate_slice_uninitialized(arena, lexer.Token, len(ast.tokens) + added - removed) or_return
+	token_ids     := memory.arena_allocate_slice_uninitialized(arena, u32, len(tokens)) or_return
+	slots         := memory.arena_allocate_slice(arena, u32, len(ast.tokens)) or_return
+	text := memory.arena_allocate_slice_uninitialized(arena, u8, length) or_return
+	cursor, output, start, written := 0, 0, 0, 0
+	plan := Syntax_Copy_Plan {.ids, .number}
+
+	for index in 0..=len(edits) {
+		last, stop := len(ast.tokens), len(ast.source)
+		if index < len(edits) {
+			last = int(edits[index].first)
+			stop = int(edits[index].start)
+		}
+
+		for cursor < last {
+			token         := ast.tokens[cursor]
+			token.start    = u32(int(token.start) + written - start)
+			slots[cursor]  = u32(output)
+			tokens[output] = token
+			token_ids[output] = syntax_token_id(file, u32(cursor))
+			output += 1
+			cursor += 1
+		}
+
+		written += copy(text[written:], transmute([]u8) ast.source[start:stop])
+		if index == len(edits) do break
+		edit := edits[index]
+		node := &nodes[edit.slot]
+		if node.kind == .Expr_Selector {
+			nodes[node.a] = {}
+			node.kind     = .Expr_Ident
+		}
+		node.a = 0
+
+		for cursor < int(edit.name) {
+			retired[retired_count] = syntax_file_prefix(number) | u64(syntax_token_id(file, u32(cursor)))
+			retired_count         += 1
+			cursor += 1
+		}
+
+		start = int(edit.end)
+		if edit.alias == "" do continue
+		plan.seed      = syntax_token_id(file, edit.name)
+		tokens[output] = {kind = .Identifier, start = u32(written), length = u32(len(edit.alias))}
+		written       += copy(text[written:], transmute([]u8) edit.alias)
+		tokens[output + 1] = {kind = .Dot, start = u32(written), length = 1}
+		text[written]      = '.'
+		written += 1
+		token_ids[output]     = syntax_allocate_copy_id(&plan, 1, true) or_return
+		token_ids[output + 1] = syntax_allocate_copy_id(&plan, 2, true) or_return
+		output += 2
+	}
+
+	graph.retired_tokens = retired
+	positions := Syntax_Splice_Positions {qualifiers = edits, token_slots = slots}
+	if !syntax_install_splice_text(file, positions, transmute(string) text, tokens, token_ids, ast.node_count, memory.arena_allocator(arena)) do return
+
+	for edit in edits {
+		if edit.alias == "" do continue
+		node   := &nodes[edit.slot]
+		prefix := node.token - 2
+		if node.kind == .Type_Named {
+			node.a = prefix + 1
+		} else {
+			node.kind = .Expr_Selector
+			node.a    = ast.node_count
+			plan.seed = token_ids[node.token]
+			node_ids[node.a] = syntax_allocate_copy_id(&plan, 1, false) or_return
+			nodes[node.a]    = {kind = .Expr_Ident, token = prefix, span_start = edit.new_start, span_end = edit.new_end - 1}
+			ast.node_count  += 1
+		}
+	}
+
+	return true
+}

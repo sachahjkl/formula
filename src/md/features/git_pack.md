@@ -1,5 +1,8 @@
 # Self-contained Git packs
 
+Keep the reader in `std:binary/git/pack` next to `std:binary/git/tree`. The shared parent names the format.
+The native source store has its own object contract. It does not interpret Git pack data.
+
 The binary reader has no repository or transport. Only the pack supplies bases.
 Callers bound both object count and expanded bytes with slices. The byte store
 holds inflated entries and reconstructed objects. No result escapes on error;

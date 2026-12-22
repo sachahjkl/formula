@@ -17,7 +17,6 @@
 WS_ARENA_SIZE :: 2 * GIB
 WS_MAX_ROUNDS :: u32(16)
 WS_PRELUDE_UNIT_OFFSET :: i64(12)
-WS_DECL_SLACK :: 64
 WS_WAVE_SLACK :: 8
 WS_MAX_BUILTIN_ARGS :: 4
 
@@ -222,7 +221,7 @@ host_sig_type :: proc(p: ^Program, code: u8) -> Type_Id {
 
 extract_typeid_from_expr :: proc(p: ^Program, file_index: File_Id, arg_node: u32) -> Type_Id {
 	if arg_node == parser.NO_NODE || u32(file_index) >= p.file_count do return TYPE_INVALID
-	f    := &p.files[file_index]
+	f    := p.files[file_index]
 	nsym := f.node_symbols[arg_node]
 	if node_sym_is_type(nsym) do return node_sym_type_id(nsym)
 	an := f.ast.nodes[arg_node]
@@ -246,7 +245,7 @@ extract_typeid_from_expr :: proc(p: ^Program, file_index: File_Id, arg_node: u32
 }
 
 check_host_builtin_call :: proc(p: ^Program, bc: ^Body_Checker, node: u32, bi: u32) -> Type_Id {
-	f := &p.files[bc.file_index]
+	f := p.files[bc.file_index]
 	n := f.ast.nodes[node]
 	if bi == BUILTIN_HOST_TYPE_NOTE || bi == BUILTIN_HOST_ENUM_VARIANT_NOTE {
 		expected_argc := 2 if bi == BUILTIN_HOST_TYPE_NOTE else 3
@@ -340,7 +339,7 @@ blake3_hex_in :: proc(arena: ^memory.Arena, data: []u8) -> string {
 	return transmute(string)(buf[:64])
 }
 
-@(private = "file")
+@(private)
 path_matches_input_folder :: proc(path, folder: string) -> bool {
 	if path == folder do return true
 	if len(path) <= len(folder) || !strings.has_prefix(path, folder) do return false
@@ -376,7 +375,7 @@ builtin_load_folder :: proc(arena: ^memory.Arena, p: ^Program, source: ^Source_F
 // and records its normalized path and BLAKE3 digest on `p.loaded_files`.
 program_read_load_file :: proc(arena: ^memory.Arena, p: ^Program, file_index: File_Id, rel: string) -> (bytes: []u8, ok: bool) {
 	if p == nil || p.no_project_execution || u32(file_index) >= p.file_count do return nil, false
-	f    := &p.files[file_index]
+	f    := p.files[file_index]
 	base := path_folder(f.path)
 	full := path_normalize(arena, rel)
 	if !path_is_absolute(rel) {
@@ -387,7 +386,7 @@ program_read_load_file :: proc(arena: ^memory.Arena, p: ^Program, file_index: Fi
 		return nil, false
 	}
 	builtin_folder := ""
-	if !program_path_matches_declared_inputs(p, full) {
+	if p.frozen_resources == nil && !program_path_matches_declared_inputs(p, full) {
 		builtin_folder = builtin_load_folder(arena, p, f, rel, full)
 		if builtin_folder == "" do return nil, false
 	}
@@ -402,8 +401,18 @@ program_read_load_file :: proc(arena: ^memory.Arena, p: ^Program, file_index: Fi
 	data: []u8
 	resolved_path := ""
 	read_ok: bool
-	if p.source_table != nil {
-		data, read_ok = source_read(p, p.arena, full)
+	if p.frozen_resources != nil {
+		frozen_bytes, found := frozen_resource_bytes(p.frozen_resources, full)
+		if !found do return nil, false
+		// Each path needs its own writable address, even when resources share backing bytes.
+		data, read_ok = memory.arena_clone_bytes(p.arena, frozen_bytes)
+	} else if captured_source, found := syntax_source_at_path(p, full); found {
+		// The standard library exception requires a canonical path check against the live filesystem.
+		if builtin_folder != "" do return nil, false
+		data, read_ok = memory.arena_clone_bytes(p.arena, transmute([]u8) captured_source)
+	} else if p.source_table != nil {
+		borrowed     := source_read(p, p.arena, full) or_return
+		data, read_ok = memory.arena_clone_bytes(p.arena, borrowed)
 	} else if builtin_folder != "" {
 		// Check the resolved paths so a link in the library cannot grant access outside it.
 		allocator := memory.arena_allocator(arena)
@@ -506,7 +515,7 @@ workspace_collect_recorded_inputs :: proc(ws: ^Workspace_State) {
 	}
 
 	for fi := u32(0); fi < sub.file_count; fi += 1 {
-		f := &sub.files[fi]
+		f := sub.files[fi]
 		if f.origin_file != File_Id(fi) do continue
 		if len(f.path) == 0 || f.path[0] == '<' || strings.has_prefix(f.path, "base:") do continue
 		norm := path_normalize(&ws.arena, f.path)
@@ -596,8 +605,9 @@ workspace_reset_sub :: proc(ws: ^Workspace_State, parent: ^Program, resolved_roo
 		sub.declared_input_count = ws.declared_input_count
 	}
 	sub.modify_mode = ws.modify_mode
-	// Set both target.OS and #config(TARGET_OS, ...) after copying parent defines.
-	program_add_define(sub, "TARGET_OS", ws.system)
+	// Native inspection can start with an empty workspace, without workspace_create.
+	system := ws.system if ws.system != "" else build_target_of(parent).system
+	program_add_define(sub, "TARGET_OS", system)
 	sub.os_minimum = parent.os_minimum
 	program_set_target_arch(sub, parent.target_arch)
 	sub.output_dir    = parent.output_dir
@@ -687,29 +697,39 @@ workspace_symbols_reported :: proc(sub: ^Program, symbols: []u32) -> []u32 {
 workspace_collect_user_decls :: proc(ws: ^Workspace_State) {
 	sub := ws.sub
 	if sub == nil do return
-	cap     := int(sub.symbol_count) + WS_DECL_SLACK
-	raw, ok := memory.arena_allocate_bytes(&ws.arena, cap * size_of(u32), align_of(u32))
-	if !ok do return
-	decls := ([^]u32)(raw_data(raw))[:cap]
-	count := u32(0)
+	// Use a stable scatter because registration can interleave files.
+	cursors, counted := memory.arena_allocate_slice(&ws.arena, u32, int(sub.file_count))
+	if !counted do return
 
-	// Walk all user module files in source order so declarations match exact file/source order.
-	for fi := u32(0); fi < sub.file_count; fi += 1 {
-		f := &sub.files[fi]
-		if u32(f.module_index) >= sub.module_count do continue
-		if !workspace_module_reported(sub, f.module_index) do continue
-
-		for sid := u32(1); sid < sub.symbol_count; sid += 1 {
-			if sub.symbols[sid].file_index == File_Id(fi) && workspace_symbol_is_user_decl(sub, sid) {
-				if int(count) < cap {
-					decls[count] = sid
-					count       += 1
-				}
-			}
-		}
+	for sid := u32(1); sid < sub.symbol_count; sid += 1 {
+		file := sub.symbols[sid].file_index
+		if u32(file) >= sub.file_count || !workspace_symbol_is_user_decl(sub, sid) do continue
+		cursors[file] += 1
 	}
 
-	ws.decl_syms  = decls[:count]
+	count := u32(0)
+
+	for &cursor, file in cursors {
+		if cursor == 0 || !workspace_module_reported(sub, sub.files[file].module_index) {
+			cursor = 0xffff_ffff
+			continue
+		}
+		size  := cursor
+		cursor = count
+		count += size
+	}
+
+	decls, allocated := memory.arena_allocate_slice_uninitialized(&ws.arena, u32, int(count))
+	if !allocated do return
+
+	for sid := u32(1); sid < sub.symbol_count; sid += 1 {
+		file := sub.symbols[sid].file_index
+		if u32(file) >= sub.file_count || cursors[file] == 0xffff_ffff || !workspace_symbol_is_user_decl(sub, sid) do continue
+		decls[cursors[file]] = sid
+		cursors[file]       += 1
+	}
+
+	ws.decl_syms  = decls
 	ws.decl_count = count
 }
 
@@ -845,7 +865,7 @@ workspace_sym_decl_source :: proc(sub: ^Program, sid: u32) -> string {
 workspace_sym_body_span :: proc(sub: ^Program, sid: u32) -> (start_off: u32, end_off: u32, ok: bool) {
 	s := sub.symbols[sid]
 	if s.kind != .Proc || u32(s.file_index) >= sub.file_count do return 0, 0, false
-	sf := &sub.files[s.file_index]
+	sf := sub.files[s.file_index]
 	dn := sf.ast.nodes[s.decl_node]
 	if dn.c == parser.NO_NODE do return 0, 0, false
 	bn := sf.ast.nodes[dn.c]
@@ -877,7 +897,7 @@ workspace_sym_body_span :: proc(sub: ^Program, sid: u32) -> (start_off: u32, end
 workspace_sym_body_source :: proc(sub: ^Program, sid: u32) -> string {
 	b_start, b_end, ok := workspace_sym_body_span(sub, sid)
 	if !ok do return ""
-	sf := &sub.files[sub.symbols[sid].file_index]
+	sf := sub.files[sub.symbols[sid].file_index]
 	return sf.ast.source[b_start:b_end]
 }
 
@@ -992,7 +1012,7 @@ workspace_apply_body_replace :: proc(ws: ^Workspace_State, decl_idx: i64, new_bo
 		ws.last_refusal = "modification refused: invalid procedure body span"
 		return false
 	}
-	sf         := &sub.files[s.file_index]
+	sf         := sub.files[s.file_index]
 	src        := sf.ast.source
 	decl_start := s.span_start
 	if decl_start >= b_start {
@@ -1304,7 +1324,7 @@ workspace_message_next_impl :: proc(parent: ^Program, ws: ^Workspace_State) -> i
 workspace_has_attribute :: proc(sub: ^Program, sid: u32, attr_name: string) -> bool {
 	s := sub.symbols[sid]
 	if u32(s.file_index) >= sub.file_count do return false
-	sf := &sub.files[s.file_index]
+	sf := sub.files[s.file_index]
 	dn := sf.ast.nodes[s.decl_node]
 	if dn.token == 0 || int(dn.token) >= len(sf.ast.tokens) do return false
 	// Scan backward through tokens directly before `dn.token` for `@attr` or `@(a, b, ...)`.
@@ -1572,7 +1592,7 @@ workspace_error_place :: proc(ev: ^Comptime_Eval, place: Comptime_Value, file_in
 	column := p2.int_val
 
 	for index in u32(0)..<p.file_count {
-		f := &p.files[index]
+		f := p.files[index]
 		if len(path) == 0 || f.output_path != path do continue
 		source := f.ast.source
 		at     := 0

@@ -4,6 +4,11 @@ Each step adds one capability to a compiler that works, and has the measures tha
 
 ## Now
 
+- **Separate source data from compiler state.** Give editors and tools one structural model in the standard library. Keep the text reader and direct compilation through the same checker. See [source architecture](src/md/features/source_architecture.md).
+- **Size source operations from their inputs.** Check each reader, query, editor and writer for fixed buffers that reject valid input. Test allocation failure and unchanged parent data at each boundary. See [source architecture](src/md/features/source_architecture.md).
+- **Measure interactive editing.** Measure input, projection, validation, undo and publication separately on the compiler itself. Report peak memory, median and tail latency for the [working copy](src/md/features/structured_source.md#working-copy-and-named-changes).
+- **Stabilize structured source.** Verify editing, recovery, concurrent publication and direct builds before packaging the [editor and CLI](docs/structured-source.md).
+
 - **0.24: freeze the language.** Document ownership, lifetimes, aliasing and concurrency in the [language reference](site/guide/index.html). Classify each disputed case as defined, target-specific, rejected or undefined and test each guarantee.
 - **0.24: make compiler failures reproducible.** Run [differential fuzzing](src/md/infrastructure/fuzzing.md) continuously and retain minimized regressions for every compiler fix. Require two million distinct completed seeds, stress tests for malformed and deeply nested inputs, and no open wrong-code or internal compiler errors.
 - **0.24: reproduce the compiler.** Compare debug and release [fixed points](src/md/infrastructure/selfhost.md) on two independent hosts for the same target and inputs. Compare program bytes and diagnostics across thread counts.
@@ -11,6 +16,10 @@ Each step adds one capability to a compiler that works, and has the measures tha
 - **Share the native library with Modus.** Move the native compiler and its pinned toolkit to the same [type descriptors](src/md/features/type_data.md) as the host compiler.
 
 ## Next
+
+- **Check edits incrementally.** Track semantic dependencies across revisions and recheck affected declarations. Target less than 50 ms for validation. Compare diagnostics and output with a full [source check](src/md/features/source_architecture.md).
+
+- **Check unfinished edits asynchronously.** Attach each result to the draft identity and input sequence. Reject stale diagnostics. See [working copy](src/md/features/structured_source.md#working-copy-and-named-changes).
 
 - **Qualify Linux amd64 executables.** Build on a recent host and test on Linux 4.18 with glibc 2.28. Verify [hosted imports and standalone binaries](src/md/infrastructure/outputs.md#linux-amd64-compatibility-target) separately.
 - **0.25: audit the standard library.** Review every public module for naming, ownership, failure cleanup, platform support, tested examples and input fuzzing. Resolve gaps that force applications to duplicate foundational operations.
@@ -20,6 +29,7 @@ Each step adds one capability to a compiler that works, and has the measures tha
 - **The native chain on Modus**: run the Formula compiler directly as a native Modus module built by the pure-Formula compiler; the Modus image it builds equals the image built on Linux ([src/md/infrastructure/bootstrap.md](src/md/infrastructure/bootstrap.md)).
 
 ## Later
+
 
 - **0.28: publish the reference and test onboarding.** Check all examples and search results against the shipped compiler. Have a new user create, build, debug and distribute an application with pinned dependencies from a clean checkout.
 - **0.29: qualify the ecosystem.** Record the exact compiler, dependencies, platforms and results for Formula, Modus, Trame and all Froment applications. Include Wren memory checks, Plume editing, Classeur asynchronous file operations and Ivoire audio.

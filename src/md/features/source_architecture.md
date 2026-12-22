@@ -1,0 +1,409 @@
+# Source architecture
+
+## Objective and status
+
+One Formula language has two inputs: traditional `.fm` files and one canonical `.fms` representation.
+An independent Formula program must read, edit and export syntax with `std:` imports alone.
+The compiler and the editor must validate the same transaction against the same revision.
+A compiler layout change must leave the saved program readable and byte-identical on re-encoding.
+Building a captured program must reproduce the executable without the original source tree.
+
+This is the target for `design/structured-source`, separate from `master` and Formula 1.0 qualification.
+The baseline is `39d1cf67`. The paths below describe that baseline or explicitly name their destination.
+Read [the experiments and counterexamples](structured_source.md) and [the store design](../data/source_store.md) together with this file.
+[The command guide](../../../docs/structured-source.md) covers the editor, direct compilation and branch operations.
+
+`src/structured` handles a compact editable subset. `src/checker/frozen*.fm` captures the compiler graph.
+The [source database](../data/source_database.md) owns persistent history. The compiler reads its active catalog directly.
+Keep compact FMS wire tags private to the compact document module. Graph edits use the canonical node and token categories.
+An editable index borrows names and IDs from the graph. It carries no alternative expression grammar.
+Allocate transaction storage from the actual batch and branch lengths. Check encoded counts against available bytes before allocating.
+The same batch is one undo position, regardless of the number of selected nodes.
+Representation widths and resource budgets belong at the boundary that enforces them. Never use a scratch buffer size as a language rule.
+The standard library owns file metadata and the module, import and captured resource tables.
+The checker maps compiler records and encodes configuration and edit operations.
+The file codec verifies local fields and ordered offsets before resolving other objects.
+Only the adapter knows compiler limits, node and token counts, and the length of the reconstructed spelling.
+Validate file ranges against the decoded module and import tables. Use the directory and record lengths
+to bound allocation before replay. The graph holds contiguous file values. Replay builds a separate index
+of stable file addresses for the checker. Keep the 31-bit local identity and 32-bit count and object length checks.
+
+The encoder and decoder grow temporary storage on demand. A resource table can exceed 1 GiB even
+when the syntax fits in one page. Keep the directory alive across files. Reset temporary allocations
+after each file and declaration. Write resource paths and bytes directly into the final object.
+Only the descriptors need separate storage. Decode them as views of the verified object.
+Subtract the object header before sizing any payload. A failed size check must precede allocation.
+Keep file scratch separate from the directory. When a file needs several chunks, use their combined
+size as the next initial allocation. This avoids mapping the same overflow chunks for each file.
+An empty unit address selects inline spelling. A nonempty source input stores its spelling in a separate unit.
+The procedure records keep seven explicit integers. Never serialize the native layout or use a checker type in the codec.
+
+### Limits during stabilization
+
+Keep three kinds of limits separate:
+
+- The graph encodes 32-bit object lengths and 31-bit local identities. Reject overflow before converting an input or allocating storage.
+- The compact document uses narrower fields and an import budget. Never apply those checks to FMDB.
+- The checker reserves address ranges for types, fields, symbols and locals. Workers borrow stable addresses in those ranges.
+  Growing one table by copying it invalidates pointers in other workers. Any replacement must preserve addresses and deterministic IDs.
+  Worker budgets can only defer work to the coordinator. Compare diagnostics and executable bytes after a retry.
+
+Keep the serial statement checker as the reference for generic slice loops.
+A second recognizer duplicated rules for names, calls and effects without a repeatable reduction in check time.
+Retain tests for those cases when changing scheduling. For incremental validation, compare the affected declarations
+against a fresh check after dependency changes, including changes in other files.
+
+### Declarations in a graph
+
+FMDB and FMPK use role 20 for a declaration's exact spelling and ordered root IDs. The unit keeps the gaps, as before.
+Root IDs distinguish identical spellings and let unchanged declarations share their objects across edits.
+Role 16 alone stores token IDs and byte spans. The relocation table maps physical IDs to public IDs after a transfer.
+Do not encode token counts or occurrences in role 20. The graph reader does not accept role 4 in a unit.
+The standalone declaration codec keeps role 4 and its occurrence table because an isolated declaration has no syntax object.
+
+On a full read, reconstruct the file from its declarations and gaps. Match each group of syntax roots to its spelling and public root IDs.
+Check that the syntax tokens stay ordered, fit inside their declaration and align with UTF-8 boundaries.
+The file unit fixes the order and count of declaration records. Consume that contiguous range in source order.
+Check each root against the current syntax chain and retain only spelling views in file scratch.
+A view borrows the raw object or its verified decompression buffer. The buffer must outlive the view.
+Allocate the final text only after the sum of verified gaps and spellings matches the syntax length.
+Copy each spelling once into that text. Check the token range while advancing the same token cursor.
+The reader needs neither an owned spelling per declaration nor a second table of expected groups.
+Check that the first and last token match the spelling edges. Reject a live token ID that aliases a relocated occurrence.
+When a caller needs standalone occurrences, derive their relative offsets and public IDs from the checked syntax. Do not lex the reconstructed text.
+Selective file inspection still reads file metadata and role 16 alone. It does not read the unit or declarations.
+
+Module and import objects use roles 11 and 12. Each starts with a little-endian u32 count.
+The module record stores path, resolved folder, output path, collection, name and qualifier in that order.
+Three separate bytes mark intrinsics, library and implicit modules. Each byte must be zero or one.
+The first file and file count follow as u32 values. Module ranges partition the file list in order.
+An import stores the file index, token slot, alias and target module. All indices use u32.
+Keep the source order, including empty aliases. Reordering imports changes the ranges held by file objects.
+The codec checks count bounds before allocation and rejects trailing bytes. Strings borrow the authenticated object.
+Only the compiler knows the loaded file count, token bounds, prelude rules and module symbol tables.
+Keep those checks and the conversion to compiler IDs in the adapter.
+
+The adapter uses scratch memory for the two record arrays. The strings point into the pack.
+Discard each temporary array after converting its fields. Never persist symbol tables, warning policy or the atomic import usage flag.
+The independent test in `tests/source_tables.fm` uses the first module and import from the portable `tools/module_run/main.fm` pack at 5f78ce4a.
+Only the two counts change to one. The test seals each truncated payload again before decoding it.
+
+Compare 5f78ce4a and the extracted codecs on the same 573 files of `src/driver`.
+Use release builds on Linux amd64, one thread on core 6, six alternating pairs and no build cache.
+Each `source freeze --portable --release` produced the same 140,307,085 bytes.
+Each pack build reproduced the text executable. Two successive generations also built it without source files.
+The previous 571-file pack still reproduced its own executable.
+
+| Median time (ms) | 5f78ce4a | Extracted | Median paired change |
+|---|---:|---:|---:|
+| Freeze | 2179 | 2176.5 | -9 |
+| Load | 569.5 | 569 | 0 |
+| Build including load | 1973 | 1976 | +3 |
+
+Freeze and build use elapsed process time. Load uses the compiler timer. The measurements show no overall speedup.
+
+The strings returned by `codec.decode_file` borrow the authenticated object. Keep it alive while using the file.
+Call `codec.destroy_file` with the same allocator to release the procedure chunks and line offsets.
+The compiler allocates those tables in the snapshot arena. The pack provides the string storage.
+The independent test in `tests/source_file_codec.fm` fixes the 168 bytes of the old `src/ir/ir.fm` object.
+It also checks two procedure chunks, inline spelling and every nonempty truncated payload with a new digest.
+
+Compare the release compiler at f5fe45e3 with the extracted codec on the same 571 files.
+Pin one thread to core 6. Alternate order for six pairs. Compare every portable pack and executable byte for byte.
+Median freeze time went from 2.028 to 2.038 s. Median load time went from 569 to 568.5 ms.
+Median build time with the cache disabled went from 1.9715 to 1.9695 s. These results establish no speedup.
+Two generations built from the pack alone matched the text build. The prior 569-file pack reproduced its original executable.
+A change to `checker.Source_File` or parser node layout must not dictate a persistent schema change.
+Keep both prototype paths working until the replacement passes the consumers below. Then delete both readers and writers together.
+Do not ship a permanent second profile, compatibility alias, fallback parser or migration layer. Regenerate test captures from their sources before the cut.
+A text import without a saved identity map starts a new lineage. It cannot recover old IDs or divergent history.
+
+## Measuring a local edit
+
+Separate the editor index from the build of the checked graph. The editor visits every eligible body and records bindings on one thread.
+Time setup through the first check boundary, each existing check pass, then index construction and scratch release.
+Repeat on the same parent and child. Drop the previous temporary index before the next sample.
+When profiling that build, count body attempts and deferrals per wave on the coordinator after workers join.
+Wave time is elapsed time, not summed worker CPU time. The rest of the body pass includes serial checks and demand traversal.
+
+A checked identifier or selector already proves the spelling of its symbol. Check the spelling again only if the use table supplies another symbol.
+Reserve space from the previous reference counts, but rebuild scope references from the current checker.
+
+## Dependency direction
+
+```mermaid
+flowchart TB
+    UI["src/source_view"] --> W["src/commands"]
+    UI --> R
+    W --> C["src/checker"]
+    W --> E["std:lang/source/edit"]
+    W --> Q["std:lang/source/query"]
+    W --> M["std:lang/source/merge"]
+    M --> E
+    W --> R["std:lang/source/workspace"]
+    R --> F["std:lang/source/codec"]
+    R --> O["std:storage/database"]
+    R --> H["std:devenv/history"]
+    E --> S["std:lang/source"]
+    C --> S
+    Q --> S
+    F --> S
+    S --> T["std:lang/syntax"]
+    A["std:lang/parser"] --> T
+    A --> L["std:lang/lexer"]
+```
+
+Arrows denote imports. Compiler adapters supply semantic facts to queries.
+The store accepts bytes and digests. It never interprets a Formula declaration.
+The codec consumes the model. The model imports neither the codec nor the store.
+The checker can consume the model without knowing pack files, windows or revision directories.
+The UI and command line call the workspace. The generated GUI driver serves both `source open` and `build --gui`.
+When neither command uses an analyzer pack, both use the same driver source and cache key.
+The command line checks source options and verifies the pin before launching the driver with the original arguments.
+The linked driver parses those arguments and calls the application controller for the requested view.
+Only the linked driver imports the views. The source worker checks the input again when it loads the editor session.
+The source worker reports each successful publication through the command trace. The command owns the text and JSON formats.
+This keeps a failed publication silent on the artifact stream and keeps process output off the interface thread.
+
+The graph records the target system, architecture, minimum system version and optimization mode.
+Source queries, editor checks and in-memory builds must use that target even on another host.
+The loader already chose platform files and evaluated target conditions before capture.
+Changing the target during an edit can invalidate those choices. Reject unknown combinations.
+An explicit command-line build still checks its requested target against the captured one.
+Choose the in-memory image format from the compiled program, including on a cross build.
+
+## Module ownership
+
+The three editor indexes operate on local slots and row numbers. They need no compiler or window state.
+The editor supplies names and origins. Keep row construction in the editor.
+Build and update indexes on the worker. Use caller storage. Preserve the active index until a replacement succeeds.
+An incremental rename must give the same order and visibility as a full rebuild with the same closed folds.
+Run each index test in a tree with only the standard library and the test source.
+Focus follows outgoing links from one declaration. Build temporary adjacency lists before filtering hidden declarations.
+Leave the input edges in place. The editor needs their target order for caller rows.
+Keep one highlight buffer per Source projection. Growing the origin table can fill the temporary arena's current chunk.
+Resetting to that point for each declaration then allocates and frees a new chunk for each highlight pass.
+
+Use one parent for repeated domain names. Import the leaf and name the module after that leaf.
+For example, `#import "std:binary/git/tree"` exposes `tree.commit_tree`. If a local `pack` shadows the import, use `git_pack :: #import "std:binary/git/pack"`.
+A prefix check can report candidates. A maintainer decides whether a shared concept exists.
+`command_line` and `slh_dsa` name single concepts. `git_pack` and `git_tree` name two readers of one format.
+Keep `*_linux.fm`, `*_windows.fm`, `*_modus.fm` and other platform suffixes. A shared file prefix inside one private module is a different question.
+
+| Baseline | Target and responsibility |
+|---|---|
+| `library/binary/git_{pack,tree}` | `std:binary/git/{pack,tree}`. Keep the existing Git formats independent of native source storage. |
+| `library/binary/elf_wrapper` | `std:binary/elf/wrapper`. Update Modus examples, LPF exclusions, warnings, site discovery, documentation and system binding comments together. |
+| `library/devenv/build_{profile,report,view}` | `std:devenv/build/{profile,report,view}`. Keep reusable report data, readers and controls here. Move compiler-specific collection and launch policy into `src/`. |
+| `library/lang/parser` | Put shared syntax vocabulary in `std:lang/syntax` when the parser and the model need it. Keep tokenization and parsing in `std:lang/{lexer,parser}`. |
+| `src/structured/{document,units,trivia}.fm`, `src/checker/syntax_ids.fm` | `std:lang/source`: `model.fm`, `identity.fm`, `declaration.fm`. Own logical identities, units, declarations and source spelling. |
+| `src/structured/codec.fm`, `src/checker/frozen{,_file,_graph,_resources}.fm` | `std:lang/source/codec`: schema, encode, decode, structural validation. Leave loader observation and reconstruction of `checker.Program` in the compiler. |
+| `src/structured/edits.fm`, `src/checker/syntax_{splice*,move,transfer,imports,relocations}.fm` | `std:lang/source/edit` owns token replacements, splice ordering and conflict checks. Only the compact adapter translates operators to FMS wire tags. The checker resolves spans, checks scope and applies tree changes. |
+| `src/structured/merge.fm`, `src/commands/source_graph.fm` | `std:lang/source/merge`: three-way operations and conflict IDs. The workspace authenticates inputs, replays children and checks the result. |
+| `src/structured/reach.fm` | `std:lang/source/query`: callers, dependencies, trace and ownership over supplied references. |
+| `std:lang/source/workspace` | Verify branch transitions, project the revision DAG and compact draft history. `std:storage/database` owns the physical log. `std:devenv/history` finds the common ancestor. |
+| `std:devenv/{dependencies,symbols,folding}` | Rank links, search symbol prefixes and map visible rows. Keep Formula-specific adapters in `src/source_view`. |
+| `src/source_view/{worker,graph_worker,graph_projection,model}.fm` | Coordinate selection by ID, validation, transactions, query results, invalidation and immutable projections. `std:devenv/history` owns local undo and redo. |
+| `src/source_view/{canvas,connection,map,zoom,panels,style,view}.fm` | `src/source/view`: application layout, commands, menus, theme and camera. Evaluate `std:ui/{graph,code}` for reusable rendering. Check Trame first for controls shared by Froment applications. |
+
+These are responsibility boundaries. Start with files in the parent when there is no independent API.
+Do not move an internal type into the standard library merely to invert an import.
+Use `Allocator` arguments, explicit lifetimes, deterministic iteration and independent tests. Keep shared algorithms in one implementation.
+
+At the baseline, `library/devenv/build_report/binary.fm` imports `formula:checker`, `formula:codegen` and `formula:commands`.
+`build_view` also imports compiler code. Renaming directories alone cannot remove those dependencies.
+Separate immutable report data and producer callbacks from compiler adapters. Exercise the report reader without the `formula:` collection.
+`tools/formulatool/src/commands/stdlib_boundary.fm` uses the token stream from `check.fm` for direct, aliased and relative imports.
+It ignores comments and string examples. Exercise an embedded driver separately.
+The original 34 exceptions are gone. Test the boundary in `tests/formulatool_stdlib_boundary.fm`.
+`src/inspect` collects compiler data. `src/driver/inspect` starts the standalone inspector.
+`std:devenv/build/profile/snapshot` owns the shared value types. The checker API exposes aliases to those declarations.
+`std:devenv/build/report` owns reports and queries. The view requests optional inspections through `report.Inspections`.
+A host can display a report without compiler callbacks. Test this case in `tests/build_report_host.fm`.
+
+Other extraction candidates require evidence:
+
+- Reuse `std:collections` for queues, maps, interning and differences. Extract `graph` traversal or `persistent` collections only after a second concrete use.
+- Evaluate `src/buildcache` as another object-store consumer. Keep cache invalidation policy in the compiler.
+- Use `std:os.rename_new` to publish a staged path without replacement. Check directory synchronization separately before promising durability.
+- Compare `src/trace` with `std:trace`. Assess generic diagnostic records from `src/diagnostics` for `std:devenv`. Keep compiler messages and event consumers in `src/`.
+- Keep `src/ir`, `src/backend` and `src/codegen` together for now. A public IR library needs an independent consumer and an explicit contract.
+
+## Code projection
+
+Source and Build ask `std:lang/highlight` for lexical byte spans, typed roles and delimiter depths.
+The classifier takes the compiler's primitive-name predicate and does not check the program.
+Source supplies the graph tokens and keeps its wrapping and fold rules. Build lexes a procedure on the inspection worker.
+Build projects each role and depth onto the first byte of each grapheme after tab expansion.
+The generated IR and assembly keep their printer-specific rules. The CLI maps the shared roles to its existing JSON strings.
+The compiler does not classify text when it builds directly from FMDB. The interface paints the prepared rows.
+
+## Three graphs and one compilation path
+
+1. Syntax answers what exists. Preserve ordered source units, private scopes, spellings, comments, directives, inactive syntax in captured files and explicit inputs.
+2. Semantics answers what a use denotes. `checker.Program`, `Type_Info`, `Symbol_Info`, `Syntax_Index`, `Syntax_Bindings` and diagnostics belong to analysis.
+3. History answers what changed and from which parents. A revision references a snapshot. A view references a selection. A selection does not own the program.
+
+Text enters through lexer and parser. Structured input enters through checked decoding and a direct syntax adapter.
+The implicit-ID form of role 16 is a stream of slots. Decode it directly into the consumer's token and node arrays.
+The consumer supplies category tables. Only the adapter chooses native kinds. Never persist these kinds, padding or pointers.
+Keep the arrays private until the decoder has checked every field, ordinal, root, attribute target and graph component.
+Use the caller's scratch allocator for decompression and visits. Explicit IDs need the identity index, even for an edited file inside a dense project.
+Decode that file into persistent records and resolve its references once. Both paths use the same authenticated payload and field reader.
+Both feed the same checker, compile-time evaluator, lowering, SSA optimization, register allocation, backends, output writers and linker.
+Never perform AST → text → lexer → parser → AST on the structured path. Keep a spelling mirror for diagnostics and lossless export.
+A trusted capture includes observed resources and definitions. Reject a missing resource or mismatched configuration. Do not resolve it on the host.
+The loader can borrow source text. A `#load` result has a different lifetime and identity.
+Give each normalized path one writable address per program, including empty files. Repeated reads reuse it.
+Two names can refer to the same input buffer. The program must keep their image entries distinct
+and leave the input buffer unchanged. Apply this rule to closed text inputs and captured resources alike.
+
+Keep `source export` available to a pre-commit hook. `source export --check` must detect drift without writing.
+Check for extra inputs before publication. An extra `.fm` file can alter the text build even if the expected files match.
+Preserve the exact text of an untouched tree. Rebuild edited exports and compare their semantics with direct compilation.
+
+## Worked operation: rename across modules
+
+In `main`, let `helper.pair_make(19, 23)` have owner ID 10, occurrence ID 41 and target declaration ID 73.
+These are illustrative IDs. A real request takes its ID from `source show`. A second use has its own occurrence.
+Another module can declare `pair_make` with a different target ID.
+
+For a reproducible case, run these commands from the repository root. The example uses `jq` to read command output.
+The host compiler at `39d1cf67` emitted the values below for a portable debug capture of [main](../../../tests/compiler/multi/main.fm)
+and [helper](../../../tests/compiler/multi/helper/helper.fm) on Linux amd64. Read the new IDs from each capture.
+Keep JSON IDs as decimal strings. Do not truncate a 64-bit ID to a floating-point number.
+
+```sh
+out=$(mktemp -d)
+pin=$(./build/formula source freeze tests/compiler/multi --portable -o "$out/base.fms")
+./build/formula source show "$out/base.fms" --syntax-digest "$pin" --format json > "$out/base.json"
+base=$(jq -er .snapshot "$out/base.json")
+target=$(jq -er '.declarations[] | select(.path == "tests/compiler/multi/helper/helper.fm" and .name == "pair_make").id' "$out/base.json")
+./build/formula source callers "$out/base.fms" --syntax-digest "$pin" --id "$target" --format json
+next=$(./build/formula source edit "$out/base.fms" --syntax-digest "$pin" --base "$base" --id "$target" --set make_pair -o "$out/renamed.fms")
+./build/formula source callers "$out/renamed.fms" --syntax-digest "$next" --id "$target" --format json
+```
+
+The example takes `snapshot` for `base` and the declaration ID of `helper.pair_make` for `target`.
+The digest printed by `freeze` authenticates the input bytes. The base guards the edit. Interchanging them must fail.
+
+| Meaning | Example in the sketch | Observed in the fixture |
+|---|---:|---:|
+| Owner: declaration of `main` | 10 | 4294967322 |
+| Occurrence: token in the call | 41 | 6442450960 |
+| Target: declaration of `pair_make` | 73 | 8589934614 |
+| First argument: integer literal `19` | — | 4294967306 |
+
+After renaming, compare all three reference IDs and the spelling of the target. An address or offset alone cannot establish identity.
+Changing only `19` to `20` still type-checks, but the fixture checks for a sum of 42 and returns 1.
+The merge example in [source storage](../data/source_store.md) deliberately separates successful validation from intended behavior.
+
+1. Select declaration 73 and request `make_pair` against the expected base. Reject a stale base. Never rename by spelling alone.
+2. The CLI and editor currently converge on `commands.check_graph_edit` in `src/commands/source_graph.fm`.
+   Keep semantic validation in the compiler. Both clients use the same transaction implementation.
+3. `checker.apply_syntax_items` changes the declaration and bound uses. Preserve 10, 41 and 73. Leave the unrelated declaration untouched.
+4. Rebuild the candidate index. `syntax_bindings_preserved` must still map occurrence 41 to 73.
+   Reject capture by a local homonym even when both declarations have the same type.
+5. For a combined request, validate the intermediate rename before applying splices. A copied donor includes prior integer and rename changes.
+6. Validate the whole candidate, scope, exportable inputs and prepared projection. On failure retain the previous head, selection and published view.
+   Keep invalid drafts separate from publishable revisions. The compact prototype's invalid drafts are a usability case to retain.
+7. Publish the immutable revision, then the projection. The new line reads `helper.make_pair(19, 23)`. Undo selects the old revision.
+
+Use `edit.Splice` from `std:lang/source/edit` for `after`, `replace`, `delete`, `move` and expression replacement.
+Call `edit.order_splices` before resolving anchors and donors against the original graph.
+Pass half-open ranges to `edit.independent`. Adjacent ranges can coexist. Two copies can read the same donor.
+A move writes its donor range. Reject it if another operation reads that range, even through a nested expression.
+An `after` or `replace` copies the donor. A move retains descendant and token IDs. Retire all deleted occurrences.
+Preserve expression precedence, indentation, token positions, line offsets and prepared spans. Reject ambiguous spans and overlapping cuts.
+For transfers between files of one module, reuse existing imports by resolved module identity. Reject conflicting aliases or missing external dependencies.
+Do not silently expand automatic import transfer to another module. Test references to mutable globals and local shadowing.
+
+## Editor and queries
+
+Keep the current split: `Editor` sends `Request` to `Worker`. `process` and `update_graph` load and check off the UI thread.
+`project_graph`, `prepare_view` and `publish_view` publish display data independent of the worker's scratch arena.
+`Session` selects a `Checkpoint`. `Projection` owns rows, headings, symbols, folds and dependency indexes.
+A physical row or a slot is local to one projection. Resolve persistent IDs again after edits and history navigation.
+
+- Build incoming `users` and outgoing `uses` from resolved occurrences. Collapse duplicate diagram links, retain occurrences for reference queries.
+  Ignore self-links in the diagram. Keep isolated and folded declarations. Distinguish same-name modules by identity.
+- Trace shortest paths in source order. Keep the connecting occurrence at every step. Reverse traversal follows the same occurrences.
+  Omit the root even on cycles. Keep the default depth 8 and report truncation only when the requested depth hides a declaration.
+  Size path storage from the deepest reached declaration. A large requested depth on a small graph must not cause a large allocation.
+- Focus follows the transitive closure of a root ID. Recompute it after changes. Exclude hidden callers.
+  An unused import adds no link. Unchecked generic bodies, inactive branches and unbound uses do not establish checked dependencies.
+- Keep zoom 0 code, 1 symbols, 2 modules, 3 overview. Keep the current position and velocity on reversal.
+  Keep all visits until the next map session or projection change. If the history cannot grow, keep the current symbol.
+  Resolve hover against the destination. Paint blue incoming and violet outgoing borders separately from the fill while the grid unfolds.
+  Preserve the 1–19, 20–99 and 100+ symbol legend, the exact count on hover and the visible module path.
+  Keep space for moving links. Expand detail rows between source lines. Test midpoint colors and links in both directions.
+- Keep the Formula logo, syntax colors, symbol icons, scope guides, nested folds, settings, search and context menus.
+  Limit frame work to visible items. Do not read files, sort the graph or rebuild indexes on the UI thread.
+  Navigation, zoom, folds and Focus create no revision. Preserve saved-copy read-only behavior.
+
+## Qualification gates
+
+### First extraction: measured baseline
+
+The public syntax ID contract lives in `library/lang/source/identity.fm`. Its independent fixture is `tests/source_identity.fm`.
+The checker still owns physical slot lookup, relocation, scope checks and the capture adapter.
+The first measurement compared the packaged compiler at `39d1cf67` with `f18fac65`, after the Git, ELF and identity changes.
+Seven alternating pairs gave medians of 11,540,992,506 and 11,563,333,386 user instructions (+0.19% total).
+This comparison includes all three changes. It does not isolate a single helper.
+
+A sample profile at `f18fac65` attributed 5.36% to `frozen_read_u32` and 5.33% to `std:bytes.read_bytes`.
+The table reader at `1bc2c7b2` checks the entire token or node table before reading fixed little-endian fields.
+The comparison below isolates that change. Each row gives the counts for a pair in execution order.
+
+| First compiler | First instructions | Second instructions |
+|---|---:|---:|
+| scalar | 11563333257 | 10128650232 |
+| table | 10128650183 | 11563333536 |
+| scalar | 11563333736 | 10128650415 |
+| table | 10128647835 | 11563333141 |
+| scalar | 11563333179 | 10128650207 |
+| table | 10128650530 | 11563333848 |
+| scalar | 11563333651 | 10128650122 |
+
+Median: 11,563,333,536 versus 10,128,650,207 user instructions (−12.41%, seven wins).
+This measures the entire command, including output formatting. Other jobs shared the host. Do not infer a wall-time improvement.
+
+- Host: workhorse, Linux amd64. Build each compiler in the Nix shell with `--release --cache never` and its own commit definition.
+- Corpus: the 90,456,483-byte portable compiler graph from `39d1cf67`. BLAKE3: `c052f739c9eef8e8978c0080465b155b24b19dc8e452806de6b6dd99ca936f21`.
+- First compare each full JSON output to the packaged reader. Then alternate order, with a warm filesystem and no compilation cache lookup.
+  Run `taskset -c 3 perf stat -e instructions:u "$compiler" --threads 1 source show "$graph" --syntax-digest "$pin" --format json >/dev/null`.
+- JSON: 32,878,599 bytes, 12,783 declarations, SHA-256 `29c1940b020ca768f4d1cdda3cd1fdf25b01a2c2a8c72f788fa37ec1d0407efd`.
+- Rebuilding the pinned graph in release mode at 1 and 16 threads reproduced the packaged executable.
+  All three SHA-256 values were `21c827887b8f96679ca719b00129ee6e8c52f1a81fe9ab87a6665b6daf7c783f`.
+- The two-module example produced byte-identical initial and renamed snapshots. A stale base left no output.
+  `tests/structured_snapshot.fm` also truncates a token and a node record and recomputes each external pin to exercise the reader.
+
+### Empty relocation table
+
+The compiler graph at `39d1cf67` has no moved occurrences. Resolve its IDs directly when the table is empty.
+The profile of `e3644daa` still contained binary searches in that case.
+With the same corpus and protocol, seven alternating pairs gave medians of 10,230,704,415 and 10,169,349,924 instructions.
+The direct return saved 0.60% of the entire command. Both JSON outputs matched the baseline byte for byte.
+Keep the nonempty case separate: the inverse index must still reject private destinations.
+
+### Remaining work and release criteria
+
+Each step must leave a usable compiler. Record the baseline, affected tests and remaining gaps when handing off.
+Coordinate changes to shared checker files with the Formula qualification session. Keep syntax and semantics frozen.
+
+1. Group modules by domain and extract persistent ID rules. Test `std:` alone and with the existing graph readers. Preserve existing public IDs.
+2. Extract canonical syntax and the codec. Publish exact byte vectors and import/export fixtures. Run the same queries and transactions through both entry points.
+3. Rebuild Formula from structured source without its original files. Change a compiler-only table layout. Read the previous fixture and re-encode identical bytes.
+   Require semantic equivalence, stable diagnostics and identical output for the same compiler, configuration and inputs.
+4. Retire v4 after the pack covers file, module, project, comments, drafts, portable graph, resources, edits, branches and CLI examples.
+   Remove obsolete tests only after their guarantees have equivalent coverage. Refresh the guide, package and hook together.
+5. Share declarations across revisions. Add packs, branch publication, recovery and compaction. Run the failure matrix in [source storage](../data/source_store.md).
+6. Follow both ordered parents in the revision DAG. Qualify concurrent writers, long chains, divergent branches and recovery.
+7. Extend [semantic queries](../data/source_store.md#semantic-queries-during-a-transaction) to complete bodies only after accounting for generated types, bindings, diagnostics and effects. Compare against a clean check.
+   Measure changed objects, bytes written, peak memory, latency and query work on the compiler, large procedures and repeated copies. Keep timing opt-in.
+
+Run targeted tests first: `tests/structured_*.fm`, new standalone library tests, `formulatool check` and `docs-verify` for public examples.
+Before publishing the replacement, run the full suite, fixed points in debug and release, and determinism checks with one and sixteen threads.
+Use `formulatool package --structured --commit <revision>`. Extract into an empty directory.
+Check `compiler.fms` against its external pin. Rebuild, compare bytes, save a draft, resume and repeat on an independent host.
+See [delivery and recovery](structured_source.md#delivery-and-recovery) for virtual paths and package invariants.

@@ -1,0 +1,271 @@
+#module checker
+
+source_edit :: #import "std:lang/source/edit"
+#import "std:collections"
+#import "std:lang/lexer"
+#import "std:lang/parser"
+source_ids :: #import "std:lang/source"
+#import "std:memory"
+#import "std:strings"
+
+@(private = "file")
+Syntax_Import_Transfer :: struct {
+	binding:     Import_Binding,
+	destination: File_Id,
+}
+
+@(private)
+Syntax_Import_Plan :: struct {
+	additions:    collections.Array(Syntax_Import_Transfer),
+	moved:        []bool,
+	cross_module: bool,
+}
+
+@(private)
+syntax_file_imports :: proc(graph: ^Syntax_Graph, file: ^Source_File) -> []Import_Binding {
+	return graph.imports[file.first_import:file.first_import + file.import_count]
+}
+
+@(private)
+syntax_import_qualifier :: proc(ast: ^parser.Ast, node: parser.Ast_Node) -> u32 {
+	if node.kind == .Type_Named && node.a != 0 do return node.a - 1
+	if node.kind == .Expr_Selector && node.a != parser.NO_NODE && ast.nodes[node.a].kind == .Expr_Ident do return ast.nodes[node.a].token
+	return 0
+}
+
+@(private)
+syntax_require_import :: proc(graph: ^Syntax_Graph, file: ^Source_File, destination: File_Id, binding: Import_Binding, plan: ^Syntax_Import_Plan) -> bool {
+	matched := false
+
+	for existing in syntax_file_imports(graph, file) {
+		if existing.alias != binding.alias do continue
+		if existing.target_module != binding.target_module do return false
+		matched = true
+	}
+
+	if matched do return true
+
+	for pending in plan.additions.data[:plan.additions.count] {
+		if pending.destination == destination && pending.binding.alias == binding.alias do return pending.binding.target_module == binding.target_module
+	}
+
+	if plan.additions.count == U32_MAX do return false
+	return collections.array_append(&plan.additions, Syntax_Import_Transfer {.binding, .destination}) == .None
+}
+
+@(private)
+syntax_plan_imports :: proc(graph: ^Frozen_Syntax, original: ^Syntax_Index, change: source_edit.Splice, plan: ^Syntax_Import_Plan) -> (ok: bool) {
+	source_number      := source_ids.identity_file_number(change.donor)
+	destination_number := source_ids.identity_file_number(change.id)
+	if source_number == 0 || source_number == destination_number do return true
+	source      := syntax_input_file(graph, change.donor) or_return
+	destination := syntax_input_file(graph, change.id) or_return
+	if source.module_index != destination.module_index {
+		if change.kind != .Move do return true
+		donor := syntax_resolve_node(source, change.donor) or_return
+		if source.ast.nodes[donor].kind != .Decl_Proc do return true
+		if source_ids.relocation_public_id(graph.relocations, change.donor) == original.entry do return
+		plan.cross_module = true
+		return true
+	}
+	if source.import_count == 0 do return true
+	slot     := syntax_resolve_node(source, change.donor) or_return
+	root     := source.ast.nodes[slot]
+	tables   := &graph.snapshot.graph
+	bindings := syntax_file_imports(tables, source)
+
+	for node in source.ast.nodes[:source.ast.node_count] {
+		token := syntax_import_qualifier(&source.ast, node)
+		if token == 0 do continue
+		name := source.ast.tokens[token]
+		if name.start < root.span_start || name.start >= root.span_end do continue
+		if node.kind == .Expr_Selector {
+			// A resolved value or local binding can shadow the import in a selector.
+			id := source_ids.token_identity(source_number, syntax_token_id(source, token))
+			if syntax_scope_target(&original.scope, source_ids.relocation_public_id(graph.relocations, id)) != 0 do continue
+		}
+		alias := lexer.token_text(source.ast.source, name)
+
+		for binding, index in bindings {
+			if binding.alias != alias do continue
+			if !syntax_require_import(tables, destination, File_Id(destination_number - 1), binding, plan) do return
+			if change.kind == .Move do plan.moved[int(source.first_import) + index] = true
+			break
+		}
+	}
+
+	return true
+}
+
+@(private = "file")
+syntax_import_has_use :: proc(file: ^Source_File, alias: string) -> bool {
+	if file_names_import(file, alias) do return true
+
+	// A parenthesized qualifier need not be the token immediately before the dot.
+	for node in file.ast.nodes[:file.ast.node_count] {
+		// Generated code can read a binding without naming it in any captured token.
+		#partial switch node.kind {
+		case .Decl_Insert, .Stmt_Insert, .Expr_Insert, .Expr_Code:
+			return true
+		}
+		token := syntax_import_qualifier(&file.ast, node)
+		if token != 0 && lexer.token_text(file.ast.source, file.ast.tokens[token]) == alias do return true
+	}
+
+	return false
+}
+
+@(private = "file")
+syntax_remove_import :: proc(graph: ^Frozen_Syntax, file: ^Source_File, binding: Import_Binding, arena: ^memory.Arena) -> (removed, ok: bool) {
+	previous := file.ast.root
+	slot     := file.ast.nodes[previous].a
+
+	for slot != parser.NO_NODE {
+		node := file.ast.nodes[slot]
+		if node.kind == .Decl_Import && node.token == binding.token do break
+		previous = slot
+		slot     = node.next
+	}
+
+	if slot == parser.NO_NODE do return
+	node := file.ast.nodes[slot]
+	// Do not remove annotations or comments that belong to the declaration.
+	span, bounded := syntax_value_range(&file.ast, node)
+	if !bounded || node.flags != 0 || node.attribute_metadata != parser.NO_NODE ||
+	span.end_token - span.first_token > 4 ||
+	strings.contains(file.ast.source[span.start:file.ast.tokens[node.token].start], "/") do return false, true
+	span.line_aligned = true
+
+	group := graph.copy_group
+	graph.copy_group = syntax_file_prefix(u32(binding.file_index) + 1)
+	defer graph.copy_group = group
+	if !syntax_cut_import_span(graph, file, slot, span, arena) do return
+	if previous == file.ast.root {
+		file.ast.nodes[previous].a = node.next
+	} else {
+		file.ast.nodes[previous].next = node.next
+	}
+	return true, true
+}
+
+@(private = "file")
+syntax_add_imports :: proc(file: ^Source_File, source: ^Syntax_Graph, bindings: []Import_Binding, arena: ^memory.Arena) -> (ok: bool) {
+	if len(bindings) == 0 do return true
+	old_count := file.ast.node_count
+	new_count := int(old_count) + len(bindings)
+	if new_count > int(source_ids.MAX_LOCAL_ID) do return
+	nodes := memory.arena_allocate_slice_uninitialized(arena, parser.Ast_Node, new_count) or_return
+	ids   := memory.arena_allocate_slice_uninitialized(arena, u32, new_count) or_return
+	_      = copy(nodes, file.ast.nodes[:old_count])
+
+	for &id, index in ids[:old_count] do id = syntax_node_id(file, u32(index))
+
+	parts   := memory.arena_allocate_slice_uninitialized(arena, string, 1 + 4 * len(bindings)) or_return
+	parts[0] = "\n"
+	tokens  := memory.arena_allocate_slice_uninitialized(arena, lexer.Token, 4 * len(bindings)) or_return
+	next    := nodes[file.ast.root].a
+	nodes[file.ast.root].a = old_count
+	offset := u32(1)
+	seed   := hash_finalize_u32(hash_mix_u64(u64(old_count), 0x494d504f5254))
+	separator :: " :: #import "
+	directive :: "#import"
+
+	for &binding, index in bindings {
+		raw_path := syntax_import_path(source, file, binding, arena) or_return
+		if len(file.ast.source) + int(offset) + len(binding.alias) + len(separator) + len(raw_path) + 1 > MAX_SOURCE_BYTES do return
+		alias_length := u32(len(binding.alias))
+		path_length  := u32(len(raw_path))
+		token        := 4 * index
+		parts[token + 1]  = binding.alias
+		parts[token + 2]  = separator
+		parts[token + 3]  = raw_path
+		parts[token + 4]  = "\n"
+		tokens[token]     = {kind = .Identifier, start = offset, length = alias_length}
+		tokens[token + 1] = {kind = .Colon_Colon, start = offset + alias_length + 1, length = 2}
+		path_start       := offset + alias_length + u32(len(separator))
+		tokens[token + 2] = {kind = .Directive, start = path_start - u32(len(directive) + 1), length = u32(len(directive))}
+		tokens[token + 3] = {kind = .String_Literal, start = path_start, length = path_length}
+		slot := old_count + u32(index)
+		end  := tokens[token + 3].start + path_length
+		nodes[slot] = {kind = .Decl_Import, token = u32(token + 3), a = u32(token + 1),
+			span_start = offset, span_end = end, next = slot + 1 if index + 1 < len(bindings) else next }
+		ids[slot]     = syntax_copy_id(seed, u32(index))
+		binding.token = u32(token + 3)
+		offset        = end + 1
+	}
+
+	text, failure := strings.concatenate(parts, memory.arena_allocator(arena))
+	if failure != .None do return
+	file.ast.nodes       = nodes
+	file.ast.node_count  = u32(new_count)
+	file.syntax_node_ids = ids
+	file.ast.has_imports = true
+	first := syntax_insert_import_text(file, text, tokens, old_count, seed, arena) or_return
+
+	for &binding in bindings do binding.token += first
+
+	return true
+}
+
+@(private)
+syntax_apply_imports :: proc(candidate: ^Frozen_Syntax, parent: ^Frozen_Syntax, plan: ^Syntax_Import_Plan, arena: ^memory.Arena) -> (ok: bool) {
+	source := &parent.snapshot.graph
+	target := &candidate.snapshot.graph
+	if len(source.imports) == 0 && plan.additions.count == 0 do return true
+	count := len(source.imports) + plan.additions.count
+	if count > U32_MAX do return
+	table  := memory.arena_allocate_slice_uninitialized(arena, Import_Binding, count) or_return
+	cursor := 0
+
+	for &file, index in target.files {
+		original := &source.files[index]
+		first    := cursor
+		// Apply all deletions before recording the new path slots.
+		removed := plan.moved[original.first_import:original.first_import + original.import_count]
+
+		for before, position in syntax_file_imports(source, original) {
+			if !removed[position] do continue
+			removed[position] = false
+			if syntax_import_has_use(&file, before.alias) do continue
+			binding      := before
+			binding.token = syntax_token_slot(&file, syntax_token_id(original, before.token)) or_return
+			removed[position] = syntax_remove_import(candidate, &file, binding, arena) or_return
+		}
+
+		for addition in plan.additions.data[:plan.additions.count] {
+			if addition.destination != File_Id(index) do continue
+			table[cursor] = addition.binding
+			cursor       += 1
+		}
+
+		additions := table[first:cursor]
+		if !syntax_add_imports(&file, source, additions, arena) do return
+
+		for before, position in syntax_file_imports(source, original) {
+			if removed[position] do continue
+			binding      := before
+			binding.token = syntax_token_slot(&file, syntax_token_id(original, before.token)) or_return
+			table[cursor] = binding
+			cursor       += 1
+		}
+
+		for &binding in additions do binding.file_index = File_Id(index)
+
+		file.first_import = u32(first)
+		file.import_count = u32(cursor - first)
+		if raw_data(file.ast.tokens) != raw_data(original.ast.tokens) {
+			file.ast.has_imports = false
+
+			for node in file.ast.nodes[:file.ast.node_count] {
+				if node.kind != .Decl_Import && node.kind != .Decl_Collection do continue
+				file.ast.has_imports = true
+				break
+			}
+
+			if !syntax_unique_ids(candidate, &file, u32(index + 1), arena) do return
+		}
+	}
+
+	target.imports = table[:cursor]
+	return true
+}

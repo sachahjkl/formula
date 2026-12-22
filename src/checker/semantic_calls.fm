@@ -1,0 +1,863 @@
+#module checker
+
+#import "std:collections"
+#import "std:lang/parser"
+#import "std:lang/source"
+#import "std:memory"
+
+@(private)
+Semantic_Operation_Kind :: enum u8 { Read, Constant, Call, End_Call, Declare, Literal, Binary, Condition, Enter, Leave, Else, Join, Write, End_Write, Return, Loop, Loop_Body, Finish_Loop, Jump, Index, Compare_Elements }
+
+@(private = "file")
+TRACE_CONDITION_LIMIT :: 8
+
+// Retain primitive values and public identities across checks.
+// Keep all program-owned identifiers in the current check's scratch arena.
+@(private)
+Semantic_Operation :: struct {
+	kind:        Semantic_Operation_Kind,
+	node:        u32,
+	declaration: u64,
+	data:        Semantic_Operation_Data,
+}
+
+// Only Constant uses the integer payload. Other operations retain a type and an optional local slot.
+@(private = "file")
+Semantic_Operation_Data :: struct #raw_union {
+	constant: struct {
+		integer: i64,
+		declared, checked: Type_Id,
+	},
+	typed: struct {
+		value: Semantic_Value,
+		slot:  u32,
+	},
+}
+
+@(private = "file")
+Resolved_Operation :: struct {
+	type_id: Type_Id,
+	symbol:  u32,
+}
+
+@(private)
+Primitive_Signature :: struct {
+	result:     u8,
+	parameters: [3]u8,
+}
+
+@(private = "file")
+primitive_signature :: proc(p: ^Program, base, parameters: u32, result: Type_Id) -> (signature: Primitive_Signature) {
+	if parameters > u32(len(signature.parameters)) || result < TYPE_BOOL || result > TYPE_STRING do return {}
+	signature.result = u8(result)
+
+	for slot in 0..<parameters {
+		type := p.locals[base + slot].type_id
+		if type < TYPE_BOOL || type > TYPE_STRING do return {}
+		signature.parameters[slot] = u8(type)
+	}
+
+	return
+}
+
+@(private = "file")
+Operation_Scratch :: struct {
+	resolved: [32]Resolved_Operation,
+	locals:   [32]Type_Id,
+}
+
+@(private)
+Semantic_Value :: struct {
+	primitive: Type_Id,
+	kind:      Type_Kind,
+	multi, volatile: bool,
+}
+
+@(private)
+semantic_value :: proc(p: ^Program, type: Type_Id) -> Semantic_Value {
+	if type >= TYPE_FIRST_USER {
+		info := &p.types[type]
+		if info.kind != .Pointer && info.kind != .Slice do return {}
+		if info.element_type < TYPE_BOOL || info.element_type > TYPE_STRING do return {}
+		return {primitive = info.element_type, kind = info.kind, multi = info.is_multi, volatile = info.is_volatile}
+	}
+	if type < TYPE_BOOL || type > TYPE_STRING do return {}
+	return {primitive = type}
+}
+
+// Count before checking, then fill the same sequence from the checked nodes.
+// An incomplete condition never contributes a prefix of one of its arms.
+@(private = "file")
+Semantic_Trace :: struct {
+	has_loop:        bool,
+	external:        bool,
+	callee_rejected: bool,
+	local_only:      bool,
+	transfer_parameters:     u32,
+	requires_loop_signature: bool,
+	body:       ^Body_Checker,
+	file:       ^Source_File,
+	base:       u32,
+	operations: []Semantic_Operation,
+	count:      int,
+}
+
+@(private = "file")
+trace_operation :: proc(trace: ^Semantic_Trace, kind: Semantic_Operation_Kind, node: u32) -> bool {
+	if len(trace.operations) == 0 {
+		trace.count += 1
+		return true
+	}
+	if trace.count >= len(trace.operations) do return false
+	p         := trace.body.program
+	file      := trace.file
+	operation := &trace.operations[trace.count]
+	trace.count   += 1
+	operation.kind = kind
+	operation.node = node
+	if kind == .Call || kind == .Constant do trace.external = true
+	#partial switch kind {
+	case .Read, .Write, .Declare:
+		target  := file.ast.nodes[node].a if kind == .Declare else node
+		binding := file.node_symbols[target]
+		if binding < LOCAL_SYMBOL_BASE + trace.base || binding - LOCAL_SYMBOL_BASE >= p.local_count do return false
+		operation.data.typed.slot  = binding - LOCAL_SYMBOL_BASE - trace.base
+		operation.data.typed.value = semantic_value(p, file.node_types[target])
+	case .Call:
+		symbol := file.node_symbols[node]
+		if symbol == 0 || symbol >= p.symbol_count || symbol != file.node_symbols[file.ast.nodes[node].a] do return false
+		target := &p.symbols[symbol]
+		if target.kind != .Proc || u32(target.file_index) >= p.syntax_file_count do return false
+		operation.declaration = syntax_procedure_identity(p.semantic_queries.graph, target.file_index, target.decl_node)
+		if operation.declaration == 0 do return false
+		if file.node_types[node] == TYPE_VOID {
+			operation.data.typed.value = {primitive = TYPE_VOID}
+		} else {
+			operation.data.typed.value = semantic_value(p, file.node_types[node])
+		}
+	case .Literal, .Binary:
+		type := file.node_types[node]
+		if file.node_symbols[node] != 0 || type == TYPE_INVALID || type >= TYPE_FIRST_USER do return false
+		operation.data.typed.value.primitive = type
+	}
+	return true
+}
+
+@(private = "file")
+trace_operand :: proc(trace: ^Semantic_Trace, node: u32) -> bool {
+	expression := &trace.file.ast.nodes[node]
+	if expression.kind == .Expr_Ident do return trace_operation(trace, .Read, node)
+	if expression.kind == .Expr_Int || expression.kind == .Expr_Bool do return trace_operation(trace, .Literal, node)
+	return false
+}
+
+@(private = "file")
+binary_constant :: proc(body: ^Body_Checker, node: u32) -> (symbol: u32, declaration: u64, ok: bool) {
+	p     := body.program
+	file  := p.files[body.file_index]
+	name  := node_tok_text(p, body.file_index, file.ast.nodes[node].token)
+	symbol = lookup_file_declaration(p, body.module_index, body.file_index, name)
+	if symbol == 0 || symbol >= p.symbol_count do return
+	target := &p.symbols[symbol]
+	if target.kind != .Const || target.alias_target != 0 || target.removed || !target.const_evaluated || target.const_wide ||
+	target.marks & SYMBOL_MARK_WEAK_IMPORT != 0 || target.type_id >= TYPE_FIRST_USER ||
+	(target.type_id != TYPE_UNTYPED_INT && p.types[target.type_id].kind != .Int) do return
+	origin := u32(target.file_index)
+	if origin >= p.syntax_file_count || target.decl_node == parser.NO_NODE ||
+	target.decl_node >= p.semantic_queries.files[origin].nodes do return
+	input := p.files[origin]
+	if input.origin_file != target.file_index || input.has_decl_insert do return
+	graph      := p.semantic_queries.graph
+	physical   := source.node_identity(origin + 1, syntax_node_id(&graph.snapshot.graph.files[origin], target.decl_node))
+	declaration = source.relocation_public_id(graph.relocations, physical)
+	return symbol, declaration, declaration != 0
+}
+
+@(private = "file")
+trace_binary_operand :: proc(trace: ^Semantic_Trace, node, other: u32) -> bool {
+	file := trace.file
+	if len(trace.operations) == 0 || file.ast.nodes[node].kind != .Expr_Ident || file.node_symbols[node] >= LOCAL_SYMBOL_BASE do return trace_operand(trace, node)
+	if trace.local_only || file.ast.nodes[other].kind != .Expr_Ident do return false
+	p         := trace.body.program
+	parameter := file.node_symbols[other]
+	if parameter < LOCAL_SYMBOL_BASE + trace.base || parameter - LOCAL_SYMBOL_BASE - trace.base >= p.types[trace.body.proc_type].field_count do return false
+	type := file.node_types[other]
+	if type >= TYPE_FIRST_USER || p.types[type].kind != .Int do return false
+	symbol, declaration, found := binary_constant(trace.body, node)
+	if !found || file.node_symbols[node] != symbol || !trace_operation(trace, .Constant, node) do return false
+	constant  := &p.symbols[symbol]
+	operation := &trace.operations[trace.count - 1]
+	operation.declaration   = declaration
+	operation.data.constant = {integer = constant.kind_data.constant.value, declared = constant.type_id, checked = file.node_types[node]}
+	return file.node_types[node] < TYPE_FIRST_USER
+}
+
+@(private = "file")
+trace_integer_expression :: proc(trace: ^Semantic_Trace, node, sibling: u32, depth: int) -> bool {
+	file       := trace.file
+	expression := &file.ast.nodes[node]
+	if expression.flags != 0 || expression.next != parser.NO_NODE do return false
+	if len(trace.operations) != 0 {
+		type := file.node_types[node]
+		if type >= TYPE_FIRST_USER || !type_is_integer(trace.body.program, type) do return false
+	}
+	if expression.kind == .Expr_Ident || expression.kind == .Expr_Int do return trace_binary_operand(trace, node, sibling)
+	if depth >= 8 || expression.kind != .Expr_Binary || !binary_is_arithmetic(file.ast.tokens[expression.token].kind) do return false
+	return trace_integer_expression(trace, expression.a, expression.b, depth + 1) &&
+	trace_integer_expression(trace, expression.b, expression.a, depth + 1) && trace_operation(trace, .Binary, node)
+}
+
+@(private = "file")
+trace_expression :: proc(trace: ^Semantic_Trace, value: u32) -> bool {
+	file  := trace.file
+	nodes := file.ast.nodes
+	if value == parser.NO_NODE || nodes[value].next != parser.NO_NODE do return false
+	expression := &nodes[value]
+	if trace.transfer_parameters != 0 {
+		if expression.kind != .Expr_Call || expression.flags != 0 || nodes[expression.a].kind != .Expr_Ident || expression.b == parser.NO_NODE do return false
+		second := nodes[expression.b].next
+		if second == parser.NO_NODE do return false
+		if len(trace.operations) != 0 {
+			comparator := LOCAL_SYMBOL_BASE + trace.base + trace.transfer_parameters - 1
+			if file.node_symbols[expression.a] != comparator || file.node_symbols[value] != comparator do return false
+		}
+		return trace_operation(trace, .Read, expression.a) && trace_transfer_index(trace, expression.b, true) &&
+		trace_transfer_index(trace, second) && trace_operation(trace, .Compare_Elements, value)
+	}
+	if expression.kind == .Expr_Binary {
+		if !binary_is_comparison(file.ast.tokens[expression.token].kind) do return trace_integer_expression(trace, value, parser.NO_NODE, 0)
+		if nodes[expression.a].kind == .Expr_Binary || nodes[expression.b].kind == .Expr_Binary {
+			return trace_integer_expression(trace, expression.a, expression.b, 0) &&
+			trace_integer_expression(trace, expression.b, expression.a, 0) && trace_operation(trace, .Binary, value)
+		}
+		return trace_binary_operand(trace, expression.a, expression.b) && trace_binary_operand(trace, expression.b, expression.a) && trace_operation(trace, .Binary, value)
+	}
+	if expression.kind != .Expr_Call do return trace_operand(trace, value)
+	if trace.local_only do return false
+	if expression.flags != 0 || nodes[expression.a].kind != .Expr_Ident do return false
+
+	for argument := expression.b; argument != parser.NO_NODE; argument = nodes[argument].next {
+		if nodes[argument].kind != .Expr_Ident || nodes[argument].flags != 0 || !trace_operand(trace, argument) do return false
+	}
+
+	body := trace.body
+	p    := body.program
+	name := node_tok_text(p, body.file_index, nodes[expression.a].token)
+	if name == "compiles" || primitive_type_lookup(name) != TYPE_INVALID do return false
+	symbol := lookup_module_symbol_in_file(p, body.module_index, body.file_index, name)
+	if symbol == 0 || p.symbols[symbol].kind != .Proc || p.symbols[symbol].is_expand || p.symbols[symbol].is_polymorphic {
+		trace.callee_rejected = true
+		return false
+	}
+
+	return trace_operation(trace, .Call, value)
+}
+
+@(private)
+loop_signature_allowed :: proc(body: ^Body_Checker) -> bool {
+	p         := body.program
+	signature := &p.types[body.proc_type]
+	if signature.field_count != 1 || signature.kind_data.procedure_returns.type_id != TYPE_INT do return false
+	base := p.symbols[body.proc_symbol].kind_data.procedure.first_local
+	return base < p.local_count && p.locals[base].type_id == TYPE_INT
+}
+
+@(private = "file")
+transfer_comparator :: proc(p: ^Program, comparator: ^Type_Info, element: Type_Id) -> bool {
+	if comparator.kind != .Proc || comparator.field_count != 2 || comparator.is_noreturn ||
+	comparator.kind_data.procedure_returns.count != 1 || comparator.kind_data.procedure_returns.type_id != TYPE_BOOL do return false
+
+	for field in p.fields[comparator.first_field:comparator.first_field + 2] {
+		if field.type_id != element || field.flags != {} do return false
+	}
+
+	return true
+}
+
+// A transfer can expose the element to a comparator or return it with its exact type.
+@(private = "file")
+transfer_element :: proc(p: ^Program, base, parameters: u32) -> Type_Id {
+	if parameters < 2 do return TYPE_INVALID
+	items := &p.types[p.locals[base].type_id]
+	if items.kind != .Slice || items.is_soa || items.index_enum != 0 do return TYPE_INVALID
+
+	for slot in u32(1)..<parameters {
+		type := p.locals[base + slot].type_id
+		if type != TYPE_INT && (slot + 1 != parameters || p.types[type].kind != .Proc) do return TYPE_INVALID
+	}
+
+	element := items.element_type
+	if element >= TYPE_BOOL && element <= TYPE_F64 do return element
+	if p.types[element].kind == .Struct && p.types[element].layout_done && !type_contains_scope(p, element) do return element
+	return TYPE_INVALID
+}
+
+@(private = "file")
+trace_transfer_index :: proc(trace: ^Semantic_Trace, node: u32, first_argument := false) -> bool {
+	nodes  := trace.file.ast.nodes
+	access := &nodes[node]
+	if access.kind != .Expr_Index || access.flags != 0 || (!first_argument && access.next != parser.NO_NODE) ||
+	nodes[access.a].kind != .Expr_Ident || nodes[access.b].kind != .Expr_Ident do return false
+	if len(trace.operations) != 0 {
+		symbols := trace.file.node_symbols
+		first   := LOCAL_SYMBOL_BASE + trace.base
+		if symbols[access.a] != first || symbols[access.b] <= first || symbols[access.b] >= first + trace.transfer_parameters do return false
+	}
+	return trace_operation(trace, .Read, access.a) && trace_operation(trace, .Read, access.b) && trace_operation(trace, .Index, node)
+}
+
+@(private = "file")
+trace_transfer :: proc(trace: ^Semantic_Trace, node: u32) -> bool {
+	file      := trace.file
+	statement := &file.ast.nodes[node]
+	if statement.flags != 0 do return false
+	if statement.kind == .Stmt_Return {
+		return statement.next == parser.NO_NODE && statement.a != parser.NO_NODE && trace_transfer_index(trace, statement.a) && trace_operation(trace, .Return, node)
+	}
+	if statement.kind == .Stmt_Var_Decl {
+		if statement.b != parser.NO_NODE || file.ast.nodes[statement.a].next != parser.NO_NODE do return false
+		return trace_transfer_index(trace, statement.c) && trace_operation(trace, .Declare, node)
+	}
+	if statement.kind != .Stmt_Assign || file.ast.tokens[statement.token].kind != .Assign || !trace_transfer_index(trace, statement.a) do return false
+	value := &file.ast.nodes[statement.b]
+	if value.kind != .Expr_Ident do return trace_transfer_index(trace, statement.b)
+	if value.next != parser.NO_NODE || (len(trace.operations) != 0 && file.node_symbols[statement.b] < LOCAL_SYMBOL_BASE + trace.base + trace.transfer_parameters) do return false
+	return trace_operation(trace, .Read, statement.b)
+}
+
+@(private = "file")
+trace_statement :: proc(trace: ^Semantic_Trace, current: u32, depth: int, in_loop := false) -> bool {
+	if trace.transfer_parameters != 0 && trace.file.ast.nodes[current].kind != .Stmt_If do return trace_transfer(trace, current)
+	nodes     := trace.file.ast.nodes
+	statement := &nodes[current]
+	if statement.kind == .Stmt_For {
+		if depth != 0 || statement.flags != parser.NODE_FLAG_FOR_EXPRESSION ||
+		statement.a != parser.NO_NODE || statement.c != parser.NO_NODE || statement.b == parser.NO_NODE ||
+		nodes[statement.b].kind != .Expr_Binary || nodes[statement.d].kind != .Stmt_Block || nodes[statement.d].flags != 0 do return false
+		if len(trace.operations) == 0 && !loop_signature_allowed(trace.body) {
+			trace.requires_loop_signature = true
+			return false
+		}
+		if !trace_operation(trace, .Loop, current) || !trace_expression(trace, statement.b) ||
+		!trace_operation(trace, .Loop_Body, current) do return false
+
+		for child := nodes[statement.d].a; child != parser.NO_NODE; child = nodes[child].next {
+			if !trace_statement(trace, child, depth + 1, true) do return false
+		}
+
+		trace.has_loop = true
+		return trace_operation(trace, .Finish_Loop, current)
+	}
+	if statement.flags != 0 do return false
+	#partial switch statement.kind {
+	case .Stmt_Expr:
+		if statement.a == parser.NO_NODE || nodes[statement.a].kind != .Expr_Call do return false
+		if len(trace.operations) != 0 && trace.file.node_types[statement.a] != TYPE_VOID do return false
+		// The statement owns the link to the next statement, including the first unchecked one.
+		return trace_expression(trace, statement.a) && trace_operation(trace, .End_Call, current)
+	case .Stmt_Break, .Stmt_Continue:
+		return in_loop && statement.a == 0 && statement.next == parser.NO_NODE && trace_operation(trace, .Jump, current)
+	case .Stmt_Var_Decl:
+		if statement.b != parser.NO_NODE || nodes[statement.a].next != parser.NO_NODE do return false
+		return trace_expression(trace, statement.c) && trace_operation(trace, .Declare, current)
+	case .Stmt_Return:
+		return statement.next == parser.NO_NODE && trace_expression(trace, statement.a) && trace_operation(trace, .Return, current)
+	case .Stmt_Assign:
+		if nodes[statement.a].kind != .Expr_Ident || nodes[statement.a].next != parser.NO_NODE do return false
+		operator := trace.file.ast.tokens[statement.token].kind
+		if operator != .Assign {
+			if !in_loop || (operator != .Plus_Assign && operator != .Slash_Assign) || nodes[statement.b].kind != .Expr_Int do return false
+			if len(trace.operations) != 0 && !type_is_integer(trace.body.program, trace.file.node_types[statement.a]) do return false
+		}
+		return trace_expression(trace, statement.b) && trace_operation(trace, .Write, statement.a) && trace_operation(trace, .End_Write, current)
+	case .Stmt_If:
+		if depth >= TRACE_CONDITION_LIMIT || statement.d != parser.NO_NODE || !trace_expression(trace, statement.a) ||
+		!trace_operation(trace, .Condition, current) do return false
+
+		for arm, index in u32.[statement.b, statement.c] {
+			if arm == parser.NO_NODE do continue
+			if index == 1 && !trace_operation(trace, .Else, current) do return false
+			if nodes[arm].kind == .Stmt_Block {
+				if nodes[arm].flags != 0 || !trace_operation(trace, .Enter, arm) do return false
+
+				for child := nodes[arm].a; child != parser.NO_NODE; child = nodes[child].next {
+					if !trace_statement(trace, child, depth + 1, in_loop) do return false
+				}
+
+				if !trace_operation(trace, .Leave, arm) do return false
+			} else if !trace_statement(trace, arm, depth + 1, in_loop) do return false
+		}
+
+		return trace_operation(trace, .Join, current)
+	}
+	return false
+}
+
+// Resolve the complete block before publishing even its first binding. A miss can still use check_stmt.
+@(private = "file")
+resolve_operations :: proc(body: ^Body_Checker, operations: []Semantic_Operation, base, parameters: u32, expected: Type_Id, scratch: ^Operation_Scratch, previous: Primitive_Signature, edited_trace := false, transfer := TYPE_INVALID) -> (resolved: []Resolved_Operation, ok: bool) {
+	p := body.program
+	// A nil result on success means that every type is already a primitive in the trace.
+	if previous.result != 0 do return nil, previous == primitive_signature(p, base, parameters, expected)
+	file := p.files[body.file_index]
+	locals: []Type_Id
+	if len(operations) <= len(scratch.resolved) {
+		resolved = scratch.resolved[:len(operations)]
+		locals   = scratch.locals[:len(operations)]
+	} else {
+		resolved = memory.arena_allocate_slice(p.arena, Resolved_Operation, len(operations)) or_return
+		locals   = memory.arena_allocate_slice(p.arena, Type_Id, len(operations)) or_return
+	}
+	count := parameters
+
+	for operation, index in operations {
+		node := &file.ast.nodes[operation.node]
+		switch operation.kind {
+		case .Index:
+			if transfer == TYPE_INVALID || resolved[index - 1].type_id != TYPE_INT do return
+			resolved[index] = {type_id = transfer}
+		case .Compare_Elements:
+			if transfer == TYPE_INVALID do return
+			comparator := &p.types[p.locals[base + parameters - 1].type_id]
+			if !transfer_comparator(p, comparator, transfer) do return
+			resolved[index] = {type_id = TYPE_BOOL, symbol = LOCAL_SYMBOL_BASE + base + parameters - 1}
+		case .Literal, .Binary:
+			resolved[index] = {type_id = operation.data.typed.value.primitive}
+		case .Constant:
+			symbol, declaration, found := binary_constant(body, operation.node)
+			if !found || declaration != operation.declaration do return
+			target := &p.symbols[symbol]
+			saved  := operation.data.constant
+			if target.type_id != saved.declared || target.kind_data.constant.value != saved.integer do return
+			resolved[index] = {type_id = saved.checked, .symbol}
+		case .Condition, .Loop_Body:
+			if resolved[index - 1].type_id != TYPE_BOOL do return
+		case .Return:
+			if resolved[index - 1].type_id != expected do return
+		case .End_Call:
+			if resolved[index - 1].type_id != TYPE_VOID do return
+		case .Enter, .Leave, .Else, .Join, .End_Write, .Loop, .Jump, .Finish_Loop:
+		case .Read, .Write:
+			local := operation.data.typed
+			if local.slot >= count do return
+			type := p.locals[base + local.slot].type_id if local.slot < parameters else locals[local.slot - parameters]
+			if operation.kind == .Write && (local.slot < parameters || type > TYPE_STRING || resolved[index - 1].type_id != type) do return
+			if transfer == TYPE_INVALID && (local.value.primitive == TYPE_INVALID || local.value != semantic_value(p, type)) do return
+			resolved[index] = {type_id = type, symbol = LOCAL_SYMBOL_BASE + base + local.slot}
+		case .Call:
+			name := node_tok_text(p, body.file_index, file.ast.nodes[node.a].token)
+			if name == "compiles" || primitive_type_lookup(name) != TYPE_INVALID do return
+			statement := operation.data.typed.value.primitive == TYPE_VOID
+			direct    := edited_trace || p.parallel_mode || statement
+			symbol    := lookup_file_declaration(p, body.module_index, body.file_index, name) if direct else lookup_module_symbol_in_file(p, body.module_index, body.file_index, name)
+			if symbol == 0 do return
+			target := &p.symbols[symbol]
+			if target.kind != .Proc || target.is_polymorphic || target.is_expand || target.alias_target != 0 ||
+			target.removed || target.type_id == TYPE_INVALID || target.marks & SYMBOL_MARK_WEAK_IMPORT != 0 ||
+			syntax_procedure_identity(p.semantic_queries.graph, target.file_index, target.decl_node) != operation.declaration do return
+			if direct {
+				if symbol == body.proc_symbol || u32(target.file_index) >= p.syntax_file_count do return
+				origin := p.files[target.file_index]
+				if origin.origin_file != target.file_index || origin.has_decl_insert || target.decl_node >= origin.ast.node_count do return
+				// Check the effects before publishing any part of the trace. Replay still records the context edge.
+				if !body.unevaluated_operand {
+					if (body.in_pure_proc || body.parallel_depth > 0) && !target.is_pure do return
+					if body.context_absent && body.push_context_depth == 0 && callee_needs_context(p, symbol, target.type_id) do return
+				}
+			}
+			signature := &p.types[target.type_id]
+			if operation.data.typed.value.primitive == TYPE_INVALID || operation.data.typed.value != semantic_call_result(p, target) do return
+			result := signature.kind_data.procedure_returns.type_id
+			if !statement && p.parallel_mode && !p.types[result].layout_done do return
+			argument := node.b
+			if int(signature.field_count) > index do return
+
+			for offset in 0..<signature.field_count {
+				if argument == parser.NO_NODE do return
+				field := p.fields[signature.first_field + offset]
+				input := index - int(signature.field_count - offset)
+				if operations[input].node != argument || resolved[input].type_id != field.type_id || .Variadic in field.flags do return
+				argument = file.ast.nodes[argument].next
+			}
+
+			if argument != parser.NO_NODE do return
+			resolved[index] = {type_id = result, .symbol}
+		case .Declare:
+			if operation.data.typed.slot != count do return
+			type := type_default_concrete(p, resolved[index - 1].type_id)
+			if transfer == TYPE_INVALID && (operation.data.typed.value.primitive == TYPE_INVALID || operation.data.typed.value != semantic_value(p, type)) do return
+			locals[count - parameters] = type
+			resolved[index] = {type_id = type}
+			count += 1
+		}
+	}
+
+	return resolved, true
+}
+
+// Bind a straight-line transfer on the worker. Only the local base and current
+// slice and element types remain unknown until the coordinator checks the call.
+@(private)
+Transfer_Plan :: struct {
+	reads: []Transfer_Read,
+	indices, declarations: []u32,
+	returns: bool,
+}
+
+@(private)
+Transfer_Read :: struct {
+	node, slot: u32,
+}
+
+@(private)
+prepare_transfer :: proc(p: ^Program, saved: ^Specialization) -> ^Specialization {
+	if saved.comparator || saved.signature.result != 0 || len(saved.operations) == 0 do return saved
+	reads, available := memory.arena_allocate_slice_uninitialized(p.arena, Transfer_Read, len(saved.operations))
+	if !available do return saved
+	nodes, ready := memory.arena_allocate_slice_uninitialized(p.arena, u32, len(saved.operations))
+	if !ready do return saved
+	count := saved.body_parameters
+	read_count, indices, declarations := 0, 0, len(nodes)
+	returns := false
+
+	for operation in saved.operations {
+		#partial switch operation.kind {
+		case .Read:
+			slot := operation.data.typed.slot
+			if slot >= count do return saved
+			reads[read_count] = {node = operation.node, .slot}
+			read_count       += 1
+		case .Declare:
+			if operation.data.typed.slot != count do return saved
+			declarations       -= 1
+			nodes[declarations] = operation.node
+			count += 1
+		case .Index:
+			if read_count < 2 || reads[read_count - 2].slot != 0 do return saved
+			index := reads[read_count - 1].slot
+			if index == 0 || index >= saved.body_parameters do return saved
+			nodes[indices] = operation.node
+			indices       += 1
+		case .Return:
+			returns = true
+		case:
+			return saved
+		}
+	}
+
+	private_plan, allocated := memory.arena_allocate(p.arena, Specialization)
+	if !allocated do return saved
+	private_plan^         = saved^
+	private_plan.transfer = {reads = reads[:read_count], indices = nodes[:indices], declarations = nodes[declarations:], .returns}
+	return private_plan
+}
+
+@(private = "file")
+publish_transfer :: proc(body: ^Body_Checker, saved: ^Specialization, base: u32, element: Type_Id) -> bool {
+	p    := body.program
+	file := p.files[body.file_index]
+	plan := &saved.transfer
+
+	for node in plan.indices do file.node_types[node] = element
+
+	// Declarations grow backwards in the worker's node buffer.
+	for i := len(plan.declarations); i > 0; i -= 1 {
+		if !declare_operation(body, file, plan.declarations[i - 1], element) do return false
+	}
+
+	for read in plan.reads {
+		symbol := LOCAL_SYMBOL_BASE + base + read.slot
+		semantic_binding_read(body, symbol)
+		file.node_symbols[read.node] = symbol
+		file.node_types[read.node]   = p.locals[base + read.slot].type_id
+	}
+
+	if plan.returns && body.warnings do body.flow.reachable = false
+	p.semantic_queries.stats.parallel_transfers += 1
+	return true
+}
+
+@(private = "file")
+declare_operation :: proc(body: ^Body_Checker, file: ^Source_File, index: u32, type: Type_Id) -> bool {
+	p    := body.program
+	node := &file.ast.nodes[index]
+	program_set_place(p, body.file_index, node.token)
+	name  := node_tok_text(p, body.file_index, file.ast.nodes[node.a].token)
+	local := body_add_variable(body, name, type) or_return
+	if body.flow.on do flow_declare(body, local, node.a, node.c)
+	file.node_symbols[node.a] = LOCAL_SYMBOL_BASE + local
+	file.node_types[node.a]   = type
+	file.node_types[index]    = type
+	p.semantic_queries.stats.locals += 1
+	return true
+}
+
+@(private = "file")
+apply_operations :: proc(body: ^Body_Checker, operations: []Semantic_Operation, resolved: []Resolved_Operation, base: u32, element := TYPE_INVALID) -> bool {
+	p    := body.program
+	file := p.files[body.file_index]
+	branches: [TRACE_CONDITION_LIMIT]Flow_Branches = ---
+	depth       := 0
+	scope_depth := body.scope_depth
+	loop_depth  := body.loop_depth
+	nesting     := body.flow.nesting
+	targets     := body.flow.targets.count if body.flow.on else 0
+	journal     := body.flow.journal.count
+	reachable   := body.flow.reachable
+
+	for operation, index in operations {
+		node := &file.ast.nodes[operation.node]
+		switch operation.kind {
+		case .End_Call:
+		case .Loop:
+			p.semantic_queries.stats.loops += 1
+			body_push_scope(body)
+			if body.flow.on do flow_target_begin(body, operation.node, .Loop)
+		case .Loop_Body:
+			body.loop_depth += 1
+			body_push_scope(body)
+		case .Jump:
+			if body.flow.on do flow_jump(body, node.kind == .Stmt_Continue, node.a, true)
+		case .Finish_Loop:
+			body_pop_scope(body)
+			if body.flow.on do flow_loop_end(body)
+			body.loop_depth -= 1
+			body_pop_scope(body)
+		case .Condition:
+			p.semantic_queries.stats.branches += 1
+			if body.flow.on {
+				body.flow.nesting += 1
+				branches[depth]    = {journal = body.flow.journal.count, reachable = body.flow.reachable}
+				depth += 1
+			}
+		case .Enter:
+			body_push_scope(body)
+		case .Leave:
+			body_pop_scope(body)
+		case .Else:
+			if body.flow.on do flow_branch_end(body, &branches[depth - 1])
+		case .Join:
+			if body.flow.on {
+				depth -= 1
+				flow_branch_end(body, &branches[depth])
+				flow_branches_end(body, &branches[depth], node.c != parser.NO_NODE)
+			}
+		case .End_Write:
+			if body.flow.on {
+				written: [4]u32 = ---
+				written[0]      = flow_binding_of(body, file.node_symbols[node.a])
+				flow_assignment(body, node.a, &written, 1, file.ast.tokens[node.token].kind != .Assign)
+			}
+		case .Return:
+			if body.warnings do body.flow.reachable = false
+		case .Constant:
+			value := &resolved[index]
+			syntax_record_use(p, body.file_index, operation.node, value.symbol)
+			file.node_symbols[operation.node]   = value.symbol
+			file.node_types[operation.node]     = value.type_id
+			p.semantic_queries.stats.constants += 1
+		case .Compare_Elements:
+			comparator := file.node_symbols[node.a]
+			file.node_symbols[operation.node] = comparator
+			file.node_types[operation.node]   = TYPE_BOOL
+			check_call_effects(body, operation.node, node, comparator, file.node_types[node.a])
+		case .Read, .Write, .Literal, .Binary, .Index:
+			value: Resolved_Operation
+			if resolved != nil {
+				value = resolved[index]
+			} else if element != TYPE_INVALID {
+				value.type_id = element
+				if operation.kind == .Read {
+					local := base + operation.data.typed.slot
+					value  = {type_id = p.locals[local].type_id, symbol = LOCAL_SYMBOL_BASE + local}
+				}
+			} else {
+				value.type_id = operation.data.typed.value.primitive
+				if operation.kind == .Read || operation.kind == .Write do value.symbol = LOCAL_SYMBOL_BASE + base + operation.data.typed.slot
+			}
+			if operation.kind == .Read do semantic_binding_read(body, value.symbol)
+			if operation.kind == .Write do p.semantic_queries.stats.writes += 1
+			file.node_symbols[operation.node] = value.symbol
+			file.node_types[operation.node]   = value.type_id
+		case .Call:
+			value := &resolved[index]
+			syntax_record_use(p, body.file_index, node.a, value.symbol)
+			signature := p.symbols[value.symbol].type_id
+			file.node_symbols[node.a] = value.symbol
+			file.node_types[node.a]   = signature
+			file.node_symbols[operation.node] = value.symbol
+			file.node_types[operation.node]   = value.type_id
+			if value.type_id != TYPE_VOID && !p.types[value.type_id].layout_done do ensure_type_layout(p, value.type_id)
+			check_call_effects(body, operation.node, node, value.symbol, signature)
+			p.semantic_queries.stats.calls += 1
+		case .Declare:
+			type := resolved[index].type_id if resolved != nil else element if element != TYPE_INVALID else operation.data.typed.value.primitive
+			if !declare_operation(body, file, operation.node, type) {
+				if body.flow.on && body.flow.journal.count != journal do flow_undo(body, journal)
+				body.flow.reachable = reachable
+
+				for body.scope_depth > scope_depth do body_pop_scope(body)
+
+				body.loop_depth         = loop_depth
+				body.flow.nesting       = nesting
+				body.flow.targets.count = targets
+				return false
+			}
+		}
+	}
+
+	return true
+}
+
+@(private)
+semantic_call_block :: proc(body: ^Body_Checker, block: u32, specialization: ^Specialization = nil) -> bool {
+	p    := body.program
+	file := p.files[body.file_index]
+	if body.using_count != 0 || body.local_const_count != 0 do return false
+	if specialization == nil {
+		if !semantic_query_allowed(p, body.file_index, block) do return false
+	} else {
+		root := &file.ast.nodes[block]
+		if root.kind != .Stmt_Block || root.flags != 0 || root.a == parser.NO_NODE ||
+		p.checking_probe || p.suppress_errors || p.waiting_mode || p.table_full || p.error_count != 0 do return false
+	}
+	signature  := &p.types[body.proc_type]
+	results    := signature.kind_data.procedure_returns
+	base       := p.symbols[body.proc_symbol].kind_data.procedure.first_local
+	parameters := signature.field_count
+	if p.local_count != base + parameters do return false
+	first       := file.ast.nodes[block].a
+	key         := u64(body.file_index) << 32 | u64(block)
+	queries     := p.semantic_queries
+	diagnostics := p.diagnostic_count
+	cycles      := p.cycle_count
+	operations: []Semantic_Operation
+	primitive: Primitive_Signature
+	shared: ^Semantic_Entry
+	scratch: Operation_Scratch = ---
+	element := TYPE_INVALID
+	entry: ^Semantic_Entry
+	if specialization != nil {
+		if len(specialization.fields) == 0 do return false
+		if parameters == 3 && results.count == 0 {
+			if !queries.replay_only do copy_dependency(body, specialization, base)
+			else if publish_copy_leaf(body, specialization, base, block) do return true
+		}
+		if parameters == 1 && results.count == 1 && p.types[p.locals[base].type_id].kind == .Pointer {
+			return specialization_projection(body, block, base, results.type_id, specialization)
+		}
+		current := primitive_signature(p, base, parameters, results.type_id)
+		if current.result == 0 {
+			element = transfer_element(p, base, parameters)
+			if element == TYPE_INVALID do return false
+			if results.type_id != TYPE_VOID && (results.count != 1 || results.type_id != element || file.ast.nodes[first].kind != .Stmt_Return) do return false
+		}
+		if queries.replay_only {
+			if current != specialization.signature || len(specialization.operations) == 0 || parameters != specialization.body_parameters do return false
+			if element != TYPE_INVALID {
+				last := &p.types[p.locals[base + parameters - 1].type_id]
+				if specialization.comparator {
+					if !transfer_comparator(p, last, element) do return false
+				} else if last.kind == .Proc do return false
+			}
+			body_push_scope(body)
+			applied: bool
+			if len(specialization.transfer.indices) != 0 do applied = publish_transfer(body, specialization, base, element)
+			else do applied = apply_operations(body, specialization.operations, nil, base, element)
+			body_pop_scope(body)
+			if applied do queries.stats.specialization_bodies += 1
+			return true
+		}
+	} else if found, ok := semantic_find(p, body.file_index, key); ok {
+		entry = found
+	}
+	if entry != nil && entry.details != nil && len(entry.details.operations) != 0 {
+		saved := entry.details
+		edited_trace: bool
+		rename_preserved := semantic_rename_preserves_procedure(body, block, saved.operations, &edited_trace)
+		input := &queries.files[body.file_index]
+		if (input.unchanged || input.integer_edit || rename_preserved) && saved.value == i64(parameters) {
+			if resolved, valid := resolve_operations(body, saved.operations, base, parameters, results.type_id, &scratch, saved.signature, edited_trace); valid {
+				primitive = saved.signature
+				body_push_scope(body)
+				if !apply_operations(body, saved.operations, resolved, base) {
+					body_pop_scope(body)
+					// The worker will retry the whole body. Do not check a partially applied trace again.
+					return true
+				}
+				operations = saved.operations
+				last      := operations[len(operations) - 1]
+				if file.ast.nodes[last.node].next != parser.NO_NODE {
+					queries.stats.prefixes += 1
+					check_statement_list(body, file.ast.nodes[last.node].next)
+				} else {
+					queries.stats.bodies += 1
+				}
+				body_pop_scope(body)
+				queries.stats.reused += 1
+				if rename_preserved do queries.stats.reused_rename_bodies += 1
+				if queries.arena_start == p.previous_queries.arena_start do shared = entry
+			}
+		}
+		if len(operations) == 0 do queries.stats.invalidated += 1
+	}
+	if queries.replay_only do return len(operations) != 0
+	if len(operations) == 0 {
+		trace := Semantic_Trace {.body, .file, .base, local_only = specialization != nil}
+		if element != TYPE_INVALID do trace.transfer_parameters = parameters
+		stop       := first
+		statements := 0
+
+		for stop != parser.NO_NODE {
+			before := trace.count
+			if !trace_statement(&trace, stop, 0) {
+				trace.count = before
+				break
+			}
+			statements += 1
+			stop        = file.ast.nodes[stop].next
+		}
+
+		count := trace.count
+		if specialization != nil && (count == 0 || stop != parser.NO_NODE) do return false
+		// Short prefixes cost more to validate than to check again. Keep complete bodies of any length.
+		if count == 0 || (stop != parser.NO_NODE && (statements < 4 || trace.has_loop)) {
+			if !trace.callee_rejected do remember_syntax_rejection(queries, &queries.files[body.file_index], block, trace.requires_loop_signature)
+			return false
+		}
+		check_stmt(body, block)
+		if p.error_count != 0 || body.hit_polymorphic_call || p.table_full do return true
+		allocated: bool
+		operations, allocated = memory.arena_allocate_slice(p.arena, Semantic_Operation, count)
+		if !allocated do return true
+		trace.operations = operations
+		trace.count      = 0
+
+		for current := first; current != stop; current = file.ast.nodes[current].next {
+			if current == parser.NO_NODE || !trace_statement(&trace, current, 0) do return true
+		}
+
+		if trace.count != count || (specialization != nil && trace.external) do return true
+		if _, valid := resolve_operations(body, operations, base, parameters, results.type_id, &scratch, {}, transfer = element); !valid do return true
+		if !trace.external do primitive = primitive_signature(p, base, parameters, results.type_id)
+		if trace.has_loop && primitive.result == 0 do return true
+	}
+	if p.error_count == 0 && p.diagnostic_count == diagnostics && p.cycle_count == cycles && !p.table_full {
+		if shared != nil {
+			_ = collections.array_append(&queries.answers, shared^)
+			return true
+		}
+		retained, allocated := memory.arena_allocate_slice(queries.arena, Semantic_Operation, len(operations))
+		if !allocated do return true
+		_ = copy(retained, operations)
+		if specialization != nil {
+			specialization.body_parameters = parameters
+			specialization.signature       = primitive
+			specialization.operations      = retained
+			if element != TYPE_INVALID do specialization.comparator = p.types[p.locals[base + parameters - 1].type_id].kind == .Proc
+			return true
+		}
+		semantic_save(p, key, {operations = retained, value = i64(parameters), signature = primitive})
+	}
+	return true
+}

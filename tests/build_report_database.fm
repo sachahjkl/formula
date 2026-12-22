@@ -1,0 +1,567 @@
+#module build_report_database
+
+#import "base:target"
+#import "formula:checker"
+#import "formula:commands"
+#import "std:bytes"
+#import "std:format"
+#import "std:devenv/build/report"
+#import "std:hash/blake3"
+#import "formula:inspect"
+#import "formula:ir"
+source_edit :: #import "std:lang/source/edit"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:slice"
+#import "std:strings"
+#import "std:testing"
+
+SOURCE :: `#module app
+
+#assert(!#defined(MISSING))
+increment :: proc() -> int { return 9876543 }
+identity :: proc(value: $T) -> T { return value }
+
+read_input :: proc() -> int {
+	payload := #load("payload.txt")
+	return int(payload[0])
+}
+
+VALUE :: #run read_input()
+
+main :: proc() -> int {
+	assert(true)
+return identity(int(VALUE)) + int(identity(u8(1))) + increment()
+}
+`
+
+@(test)
+profile_workspace_target :: proc(test: ^testing.T) {
+	folder, create_error := os.make_directory_temp("", "formula-report-workspace-*")
+	if !testing.expect_value(test, create_error, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	input := path.join(folder, "main.fm")
+	windows :: #config(BUILD_WINDOWS, target.OS == .Windows)
+	text := format.to_string(`#module sample
+#import "base:target"
+#assert(target.OS == .{})
+#assert(#config(TARGET_OS, "") == "{}")
+main :: proc() -> int {{ return 7 }}
+`, "Windows" if windows else "Linux", "Windows" if windows else "Linux")
+	if !testing.expect_value(test, os.write_entire_file(input, transmute([]u8) text), os.Error.None) do return
+	build := inspect.compile_workspace(input)
+	defer report.destroy(build)
+	if !testing.expect(test, build != nil, "Allocate the workspace report") do return
+	if !testing.expect(test, build.ok, build.error) do return
+	testing.expect_value(test, build.binary.format, "PE32+" if windows else "ELF64")
+	#if checker.TYPING_PROFILE_ENABLED {
+		replayed := inspect.typing_replay(build)
+		testing.expect_value(test, replayed.error, "")
+	}
+}
+
+@(test)
+profile_captured_target :: proc(test: ^testing.T) {
+	folder, create_error := os.make_directory_temp("", "formula-report-target-*")
+	if !testing.expect_value(test, create_error, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	input := path.join(folder, "main.fm")
+	text :: "#module sample\nmain :: proc() -> int { return 7 }\n"
+	if !testing.expect_value(test, os.write_entire_file(input, transmute([]u8) text), os.Error.None) do return
+
+	for system in commands.Target.[.Windows_Amd64, .Linux_Amd64] {
+		arena, reserved := os.arena_reserve(checker.WS_ARENA_SIZE)
+		if !testing.expect(test, reserved, "Reserve the capture arena") do return
+		defer os.arena_release(arena)
+		program, created := checker.program_create(&arena)
+		if !testing.expect(test, created, "Create the capture program") do return
+		defer checker.program_destroy(&program)
+		windows := system == .Windows_Amd64
+		minimum := "10.0.20348" if windows else "5.10"
+		settings, configured := commands.settings_make(&arena, {target = system, os_minimum = minimum}, {release = windows}, {}, {}, {})
+		if !testing.expect(test, configured, "Configure the captured target") do return
+		commands.apply_cli_options(&program, &settings)
+		if !testing.expect(test, checker.load_program(&program, input), checker.program_error_text(&program, false)) do return
+		allocator := memory.arena_allocator(&arena)
+		snapshot, captured := checker.capture_syntax_snapshot(&program, allocator)
+		if !testing.expect(test, captured, "Capture the selected target") do return
+		if !testing.expect(test, checker.check_program(&program, closed_executable = true), checker.program_error_text(&program, false)) do return
+		data, frozen := checker.freeze_syntax(&snapshot, &program, folder, single_file = true)
+		if !testing.expect(test, frozen, "Freeze the selected target") do return
+		pin := blake3.digest_hex(blake3.hash_bytes(data))
+		graph, loaded := checker.read_frozen_syntax(data, string(pin[:]), allocator)
+		if !testing.expect(test, loaded, "Read the captured target") do return
+		index, indexed := commands.graph_index(&graph, folder, {}, &arena)
+		if !testing.expect(test, indexed, "Check the graph for its captured target and minimum version") do return
+		build := inspect.compile_frozen(&graph, previous = &index)
+		defer report.destroy(build)
+		if !testing.expect(test, build != nil, "Allocate the build report") do return
+		if !testing.expect(test, build.ok && build.exit_code == 0, build.error) do return
+		testing.expect_value(test, build.target, commands.target_name(&settings))
+		testing.expect_value(test, build.release, windows)
+		magic := "MZ" if windows else "\x7fELF"
+		testing.expect(test, strings.has_prefix(string(build.binary.bytes), magic), "Select the image writer for the captured system")
+	}
+}
+
+@(test)
+profile_pinned_database_without_sources :: proc(test: ^testing.T) {
+	storage := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&storage)
+	allocator := memory.growing_arena_allocator(&storage)
+	folder, create_error := os.make_directory_temp(".", ".formula-report-database-*", allocator)
+	if !testing.expect_value(test, create_error, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+
+	source   := path.join(folder, "main.fm", allocator = allocator)
+	resource := path.join(folder, "payload.txt", allocator = allocator)
+	frozen   := path.join(folder, "app.fms", allocator = allocator)
+	if !testing.expect_value(test, os.write_entire_file(source, transmute([]u8) string(SOURCE)), os.Error.None) ||
+	!testing.expect_value(test, os.write_entire_file(resource, transmute([]u8) "e"), os.Error.None) do return
+	compiler, available := os.lookup_env("FORMULA_TEST_BIN")
+	if !testing.expect(test, available && path.is_absolute(compiler), "find the compiler for freezing the fixture") do return
+	output, freeze_error := os.process_run({
+			command = {compiler, "source", "freeze", source, "--portable", "--database", "-o", frozen},
+		}, allocator)
+	if !testing.expect_value(test, freeze_error, os.Error.None) ||
+	!testing.expect(test, output.exit_code == 0, string(output.stderr_bytes)) do return
+	pin := strings.trim_space(string(output.stdout_bytes))
+	if !testing.expect_value(test, len(pin), 64) do return
+	if !testing.expect_value(test, os.remove(source), os.Error.None) ||
+	!testing.expect_value(test, os.remove(resource), os.Error.None) do return
+
+	invalid := inspect.compile_database(frozen, "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")
+	defer report.destroy(invalid)
+	testing.expect(test, invalid != nil && !invalid.ok && invalid.exit_code != 0 && invalid.error != "", "reject a different generation pin")
+	#if checker.TYPING_PROFILE_ENABLED {
+		failed := inspect.typing_replay(invalid)
+		testing.expect_value(test, failed.error, "No pinned source graph to replay.")
+	}
+
+	progress: report.Progress
+	progress.cancelled.store(true, .Release)
+	if !testing.expect(test, inspect.compile_database(frozen, pin, &progress) == nil) do return
+	progress = {}
+	result  := inspect.compile_database(frozen, pin, &progress)
+	defer report.destroy(result)
+	if !testing.expect(test, result != nil, "allocate the build report") do return
+	if !testing.expect(test, result.ok && result.exit_code == 0, result.error) do return
+	testing.expect(test, path.base_name(result.root) == "main.fm" && result.artifact == "", "use the captured root and keep the output in memory")
+	testing.expect(test, result.output.available && result.binary.error == "" && len(result.binary.bytes) > 0, result.binary.error)
+	testing.expect_value(test, progress.stage.load(.Acquire), u32(4))
+	testing.expect(test, result.timing.check_pass_count > 0 && len(result.runs.rows) > 0, "profile checking and compile-time execution")
+
+	graph_arena, reserved := os.arena_reserve(checker.WS_ARENA_SIZE)
+	if !testing.expect(test, reserved, "reserve the graph arena") do return
+	defer os.arena_release(graph_arena)
+	graph, verified := commands.read_source_database(frozen, pin, &graph_arena)
+	if !testing.expect(test, verified, "open a graph for the borrowed API") do return
+	if !testing.expect_value(test, os.remove(frozen), os.Error.None) do return
+
+	main_index := -1
+	generic_id: u64
+	generic_count := 0
+
+	for procedure, index in result.procedures {
+		if procedure.name == "main" do main_index = index
+		if !strings.has_prefix(procedure.name, "identity$") do continue
+		identity := report.procedure_declaration(result, index)
+		if generic_count == 0 do generic_id = identity
+		testing.expect(test, identity != 0 && identity == generic_id, "map each specialization to the same declaration")
+		generic_count += 1
+	}
+
+	testing.expect_value(test, generic_count, 2)
+	testing.expect(test, report.declaration_procedure(result, generic_id) >= 0, "find a specialization by declaration ID")
+	main_id := report.procedure_declaration(result, main_index)
+	if !testing.expect(test, main_id != 0 && report.declaration_procedure(result, main_id) == main_index, "round-trip the entry declaration ID") do return
+	_, spelling, _, _, found := checker.syntax_declaration_span(&graph, main_id)
+	testing.expect(test, found && strings.has_prefix(spelling, "main :: proc"), "use the persistent ID from the database")
+	code   := inspect.inspect_code(result, main_index, allocator)
+	passes := inspect.inspect_passes(result, main_index, allocator)
+	testing.expect(test, len(code.source.lines) > 0 && len(code.ir.lines) > 0, "inspect captured code without source files")
+	testing.expect(test, passes.message == "" && passes.snapshot_count > 0, passes.message)
+
+	previous_run, previous_modify := checker.run_on_ir, checker.run_modify_on_ir
+	defer checker.run_on_ir, checker.run_modify_on_ir = previous_run, previous_modify
+	checker.run_on_ir        = ir.interpret_run
+	checker.run_modify_on_ir = ir.interpret_run_modify
+	index, indexed := commands.graph_index(&graph, folder, {}, &graph_arena)
+	if !testing.expect(test, indexed, "index the authenticated graph") do return
+	stats: checker.Semantic_Query_Stats
+	borrowed := inspect.compile_frozen(&graph, previous = &index, stats = &stats)
+	defer report.destroy(borrowed)
+	if !testing.expect(test, borrowed != nil && borrowed.ok, "compile the decoded graph after removing the database") do return
+	testing.expect(test, bytes.equal(result.binary.bytes, borrowed.binary.bytes), "generate the same in-memory executable through both APIs")
+	testing.expect(test, stats.reused > 0, "reuse checked answers in a workspace build")
+	testing.expect_value(test, report.declaration_procedure(borrowed, main_id), main_index)
+	#if checker.TYPING_PROFILE_ENABLED {
+		first  := inspect.typing_replay(result)
+		second := inspect.typing_replay(borrowed)
+		testing.expect(test, first.error == "" && first.visits > 0, first.error)
+		testing.expect(test, second.error == "" && second.visits == first.visits, second.error)
+	}
+
+	items, copied := slice.clone(index.items, allocator)
+	if !testing.expect_value(test, copied, .None) do return
+
+	for &item in items do if item.kind == .Expr_Int && item.value == 9876543 do item.value = 9876544
+
+	edited     := graph
+	_, changed := checker.apply_syntax_items(&edited, &index, items, &graph_arena)
+	if !testing.expect(test, changed, "change the return value") do return
+	full := inspect.compile_frozen(&edited)
+	defer report.destroy(full)
+	incremental := inspect.compile_frozen(&edited, previous = &index)
+	defer report.destroy(incremental)
+	if !testing.expect(test, full != nil && full.ok && incremental != nil && incremental.ok) do return
+	testing.expect(test, !bytes.equal(full.binary.bytes, borrowed.binary.bytes), "emit the new return value")
+	testing.expect(test, bytes.equal(full.binary.bytes, incremental.binary.bytes), "invalidate the previous return value")
+
+	statements, available := checker.syntax_statements(&graph, allocator)
+	if !testing.expect(test, available, "find the captured statements") do return
+	move := source_edit.Splice {kind = .Move}
+
+	for statement in statements {
+		if statement.text == "payload := #load(\"payload.txt\")" do move.id = statement.id
+		if statement.text == "assert(true)" do move.donor = statement.id
+	}
+
+	moved := graph
+	if !testing.expect(test, move.id != 0 && move.donor != 0, "find the donor and destination") ||
+	!testing.expect(test, checker.apply_syntax_splices(&moved, nil, {move}, &graph_arena), "move a statement before the entry declaration") do return
+	after := inspect.compile_frozen(&moved)
+	defer report.destroy(after)
+	if !testing.expect(test, after != nil && after.ok, "compile the moved graph") do return
+	replayed := inspect.compile_frozen(&moved, previous = &index)
+	defer report.destroy(replayed)
+	if !testing.expect(test, replayed != nil && replayed.ok, "compile after invalidating the moved file") do return
+	testing.expect(test, bytes.equal(after.binary.bytes, replayed.binary.bytes), "match a fresh build after a splice")
+	position := report.declaration_procedure(after, main_id)
+	if !testing.expect(test, position >= 0 && report.procedure_declaration(after, position) == main_id, "keep the entry ID after moving source") do return
+	testing.expect(test, after.procedures[position].span.start > result.procedures[main_index].span.start,
+		"resolve the entry ID at its new byte offset")
+}
+
+@(test)
+reuse_control_flow :: proc(test: ^testing.T) {
+	#if target.OS == .Linux && target.ARCH == .amd64 {
+		arena, reserved := os.arena_reserve(checker.WS_ARENA_SIZE)
+		if !testing.expect(test, reserved) do return
+		defer os.arena_release(arena)
+		allocator       := memory.arena_allocator(&arena)
+		folder, failure := os.make_directory_temp(".", ".formula-reuse-*", allocator)
+		if !testing.expect_value(test, failure, os.Error.None) do return
+		defer _ = os.remove_all(folder)
+		pathname := path.join(folder, "main.fm", allocator = allocator)
+		database := path.join(folder, "app.fms", allocator = allocator)
+		text := `#module app
+@(force_no_inline)
+choose :: proc(value: int) -> int {
+	if value + BIAS > 10 { return value + 1 }
+	return value - 1
+}
+@(force_no_inline)
+accumulate :: proc(value: int) -> int {
+	index := 0
+	total := 0
+	for index + 4 < value {
+		total = total + index
+		index += 1
+	}
+	return total
+}
+@(force_no_inline)
+read :: proc(value: ^int) -> int {
+	if value^ > 0 { return value^ }
+	return 0
+}
+main :: proc() -> int {
+	result := accumulate(9)
+	return choose(5) + read(&result) + threshold()
+}
+`
+		if !testing.expect_value(test, os.write_entire_file(pathname, transmute([]u8) text), os.Error.None) do return
+		dependency := path.join(folder, "bias.fm", allocator = allocator)
+		if !testing.expect_value(test, os.write_entire_file(dependency, transmute([]u8) "#module app\nBIAS :: int(9876543)\nthreshold :: proc() -> int { return 9876543 }\n"), os.Error.None) do return
+		compiler, available := os.lookup_env("FORMULA_TEST_BIN")
+		if !testing.expect(test, available) do return
+		output, freeze_error := os.process_run({
+				command = {compiler, "source", "freeze", folder, "--release", "--portable", "--database", "-o", database},
+			}, allocator)
+		if !testing.expect_value(test, freeze_error, os.Error.None) ||
+		!testing.expect(test, output.exit_code == 0, string(output.stderr_bytes)) do return
+		graph, valid := commands.read_source_database(database, strings.trim_space(string(output.stdout_bytes)), &arena)
+		if !testing.expect(test, valid) do return
+		index, indexed := commands.graph_index(&graph, folder, {}, &arena)
+		if !testing.expect(test, indexed) do return
+		procedures: inspect.Procedure_Cache
+		defer inspect.destroy_procedures(&procedures)
+		before: []u8
+		{
+			first := inspect.compile_frozen(&graph, procedures = &procedures)
+			defer report.destroy(first)
+			if !testing.expect(test, first != nil && first.ok && procedures.reused == 0) do return
+			copied: bool
+			before, copied = memory.arena_clone_bytes(&arena, first.binary.bytes)
+			if !testing.expect(test, copied) do return
+		}
+		unchanged := inspect.compile_frozen(&graph, procedures = &procedures)
+		defer report.destroy(unchanged)
+		if !testing.expect(test, unchanged != nil && unchanged.ok && bytes.equal(before, unchanged.binary.bytes)) do return
+		hits  := procedures.reused_multiblock
+		early := procedures.reused_before_ir
+		testing.expect(test, procedures.reused_before_ir >= 3, "skip lowering for checked integer bodies")
+		if !testing.expect(test, hits >= 3, "restore a branch, a loop and a pointer load") do return
+		items, copied := slice.clone(index.items, allocator)
+		if !testing.expect_value(test, copied, .None) do return
+
+		for &item in items do if item.kind == .Expr_Int && item.value == 9876543 do item.value = 2
+
+		edited     := graph
+		_, changed := checker.apply_syntax_items(&edited, &index, items, &arena)
+		if !testing.expect(test, changed) do return
+		current, checked := commands.graph_index(&edited, folder, {}, &arena, &index)
+		if !testing.expect(test, checked) do return
+		full := inspect.compile_frozen(&edited)
+		defer report.destroy(full)
+		stats: checker.Semantic_Query_Stats
+		next := inspect.compile_frozen(&edited, previous = &current, stats = &stats, procedures = &procedures)
+		defer report.destroy(next)
+		if !testing.expect(test, full != nil && full.ok && next != nil && next.ok) do return
+		testing.expect(test, stats.loops > 0 && stats.branches > 0, "reuse compound integer comparisons")
+		testing.expect(test, !bytes.equal(before, full.binary.bytes), "the sibling constant changes generated code")
+		testing.expect_value(test, procedures.reused_multiblock, hits - 1)
+		testing.expect_value(test, procedures.reused_before_ir, early - 2)
+		testing.expect(test, bytes.equal(full.binary.bytes, next.binary.bytes), "regenerate only the dependent branch")
+
+		stale: checker.Semantic_Query_Stats
+		checked_again := inspect.compile_frozen(&edited, previous = &index, stats = &stale)
+		defer report.destroy(checked_again)
+		if !testing.expect(test, checked_again != nil && checked_again.ok) do return
+		testing.expect(test, stale.invalidated > 0 && stale.loops > 0, "reject the old constant and keep the independent loop")
+		testing.expect(test, stats.returns > stale.returns, "reuse the checked return in the edited sibling only with its current index")
+		testing.expect(test, bytes.equal(full.binary.bytes, checked_again.binary.bytes), "match a fresh check with the old index")
+
+		// Change the loop bound while the branch still depends on the new constant.
+		second_items, second_copy := slice.clone(current.items, allocator)
+		if !testing.expect_value(test, second_copy, .None) do return
+
+		for &item in second_items do if item.kind == .Expr_Int && item.value == 4 do item.value = 3
+
+		changed_loop := edited
+		_, accepted  := checker.apply_syntax_items(&changed_loop, &current, second_items, &arena)
+		if !testing.expect(test, accepted) do return
+		fresh := inspect.compile_frozen(&changed_loop)
+		defer report.destroy(fresh)
+		retained := inspect.compile_frozen(&changed_loop, previous = &current, procedures = &procedures)
+		defer report.destroy(retained)
+		if !testing.expect(test, fresh != nil && fresh.ok && retained != nil && retained.ok) do return
+		testing.expect(test, !bytes.equal(full.binary.bytes, fresh.binary.bytes), "emit the new loop bound")
+		testing.expect(test, bytes.equal(fresh.binary.bytes, retained.binary.bytes), "discard code for changed control flow")
+		testing.expect_value(test, procedures.reused_before_ir, early - 1)
+	}
+}
+
+@(test)
+reuse_field_and_call :: proc(test: ^testing.T) {
+	#if target.OS == .Linux && target.ARCH == .amd64 {
+		arena, reserved := os.arena_reserve(checker.WS_ARENA_SIZE)
+		if !testing.expect(test, reserved) do return
+		defer os.arena_release(arena)
+		allocator       := memory.arena_allocator(&arena)
+		folder, failure := os.make_directory_temp(".", ".formula-reuse-*", allocator)
+		if !testing.expect_value(test, failure, os.Error.None) do return
+		defer _ = os.remove_all(folder)
+		pathname := path.join(folder, "main.fm", allocator = allocator)
+		database := path.join(folder, "app.fms", allocator = allocator)
+		text := `#module app
+@(force_no_inline)
+member :: proc(item: ^Pair) -> int { return item.right }
+@(force_no_inline)
+wrapper :: proc(value: int) -> int { return transform(value) + 7 }
+@(force_no_inline)
+combine :: proc(left, right: int) -> int { return left - right }
+@(force_no_inline)
+repeated :: proc(value: int) -> int { return transform(value) - transform(value + 1) }
+@(force_no_inline)
+nested :: proc(value: int) -> int {
+	return combine(transform(value), wrapper(transform(value + 1))) - wrapper(value)
+}
+main :: proc() -> int {
+	item := Pair {left = 11, right = 23}
+	return nested(member(&item)) + repeated(item.left)
+}
+`
+		if !testing.expect_value(test, os.write_entire_file(pathname, transmute([]u8) text), os.Error.None) do return
+		dependency := path.join(folder, "dependency.fm", allocator = allocator)
+		compiler, available := os.lookup_env("FORMULA_TEST_BIN")
+		if !testing.expect(test, available) do return
+		procedures: inspect.Procedure_Cache
+		defer inspect.destroy_procedures(&procedures)
+		original :: "#module app\nPair :: struct { left: int, right: int }\n"
+		reordered :: "#module app\nPair :: struct { right: int, left: int }\n"
+		first :: "@(force_no_inline)\ntransform :: proc(value: int) -> int { return value * 3 }\n"
+		second :: "@(force_no_inline)\ntransform :: proc(value: int) -> int { return value * 5 }\n"
+		inline_target :: "transform :: proc(value: int) -> int { return value * 5 }\n"
+		before: []u8
+		early := 0
+		// Shift symbol indices without changing declaration slots.
+		anchor := path.join(folder, "anchor.fm", allocator = allocator)
+
+		for source, stage in string.[original + first, original + first, reordered + first, reordered + second, reordered + second, reordered + inline_target] {
+			if stage == 4 {
+				// Exchange two targets with identical signatures and keep the same expression shape.
+				swapped, failure := strings.replace_all(text,
+					"combine(transform(value), wrapper(transform(value + 1)))",
+					"combine(wrapper(value), transform(transform(value + 1)))", allocator)
+				if !testing.expect_value(test, failure, .None) do return
+				if !testing.expect_value(test, os.write_entire_file(pathname, transmute([]u8) swapped), os.Error.None) do return
+			}
+			prefix := "#module app\nSHIFT :: 1\n" if stage >= 3 else "#module app\n"
+			if !testing.expect_value(test, os.write_entire_file(anchor, transmute([]u8) prefix), os.Error.None) do return
+			if !testing.expect_value(test, os.write_entire_file(dependency, transmute([]u8) source), os.Error.None) do return
+			output, freeze_error := os.process_run({
+					command = {compiler, "source", "freeze", folder, "--release", "--portable", "--database", "-o", database},
+				}, allocator)
+			if !testing.expect_value(test, freeze_error, os.Error.None) ||
+			!testing.expect(test, output.exit_code == 0, string(output.stderr_bytes)) do return
+			graph, valid := commands.read_source_database(database, strings.trim_space(string(output.stdout_bytes)), &arena)
+			if !testing.expect(test, valid) do return
+			if !testing.expect_value(test, os.remove(database), os.Error.None) do return
+			fresh := inspect.compile_frozen(&graph)
+			defer report.destroy(fresh)
+			reused := inspect.compile_frozen(&graph, procedures = &procedures)
+			defer report.destroy(reused)
+			if !testing.expect(test, fresh != nil && fresh.ok && reused != nil && reused.ok) do return
+			testing.expect(test, bytes.equal(fresh.binary.bytes, reused.binary.bytes), "match fresh layout and call patches")
+			if stage == 1 {
+				early = procedures.reused_before_ir
+				// The nested caller emits transform, transform, wrapper, combine, wrapper.
+				if !testing.expect_value(test, early, 6) do return
+			}
+			if stage > 1 {
+				testing.expect(test, !bytes.equal(before, fresh.binary.bytes), "dependency edit changes the executable")
+				// Removing force_no_inline invalidates transform and all three direct callers.
+				testing.expect_value(test, procedures.reused_before_ir, early - (4 if stage == 5 else 1))
+			}
+			copied: bool
+			before, copied = memory.arena_clone_bytes(&arena, fresh.binary.bytes)
+			if !testing.expect(test, copied) do return
+		}
+	}
+}
+
+#if #config(MEASURE_WORKSPACE, false) {
+	main :: proc() -> int {
+		args := os.command_line_arguments() or { return 1 }
+		if len(args) != 4 && len(args) != 6 do return 2
+		arena := os.arena_reserve(checker.WS_ARENA_SIZE) or { return 1 }
+		defer os.arena_release(arena)
+		checker.run_on_ir        = ir.interpret_run
+		checker.run_modify_on_ir = ir.interpret_run_modify
+		graph := commands.read_source_database(args[1], args[2], &arena) or { return 1 }
+		index := commands.graph_index(&graph, args[1], {}, &arena) or { return 1 }
+
+		candidate := graph
+		current   := index
+		if len(args) == 6 {
+			identifier: u64
+
+			for item in index.bindings.declarations {
+				if item.name != args[4] do continue
+				if identifier != 0 do return 2
+				identifier = item.id
+			}
+
+			if identifier == 0 do return 2
+			change := source_edit.replacement(identifier, args[5])
+			items  := source_edit.apply(index.items, { change }, memory.arena_allocator(&arena)) or { return 1 }
+			renamed, applied := checker.apply_syntax_items(&candidate, &index, items, &arena)
+			if !renamed || !applied do return 1
+			mark := memory.arena_mark(&arena)
+
+			for _ in 0..<6 {
+				memory.arena_reset(&arena, mark)
+				steps: checker.Check_Steps
+				index_started := os.monotonic_nanoseconds()
+				current        = commands.graph_index(&candidate, args[1], {}, &arena, &index, &steps) or { return 1 }
+				finished      := os.monotonic_nanoseconds()
+				if steps.count != checker.CHECK_STEP_COUNT do return 1
+				format.println("index_ns={} setup_ns={} tables_ns={}", finished - index_started, steps.boundaries[0] - index_started, finished - steps.boundaries[steps.count])
+				format.println("index_bytes={}", arena.used - mark.used)
+				collected := checker.syntax_index_stats(&current)
+				format.println("index_trees={} index_signatures={}", collected.reused_template_trees, collected.specialization_signatures)
+
+				for step, position in steps.steps[:steps.count] {
+					format.println("index_pass={} ns={}", step, steps.boundaries[position + 1] - steps.boundaries[position])
+				}
+			}
+
+			#if #config(INDEX_ONLY, false) do return 0
+		}
+
+		baseline := inspect.compile_frozen(&candidate)
+		if baseline == nil do return 1
+		defer report.destroy(baseline)
+		reference := baseline.binary.bytes
+		if !baseline.ok || len(reference) == 0 || os.write_entire_file(args[3], reference) != .None do return 1
+
+		for pair in 0..<6 {
+			// Each pair starts from the same unedited graph, outside the measured interval.
+			procedures: inspect.Procedure_Cache
+			defer inspect.destroy_procedures(&procedures)
+			{
+				warm := inspect.compile_frozen(&graph, procedures = &procedures)
+				defer report.destroy(warm)
+				if warm == nil || !warm.ok do return 1
+			}
+
+			for position in 0..<2 {
+				reuse := position == pair % 2
+				stats: checker.Semantic_Query_Stats
+				started := os.monotonic_nanoseconds()
+				result  := inspect.compile_frozen(&candidate, previous = &current if reuse else nil, stats = &stats, procedures = &procedures if reuse else nil)
+				wall    := os.monotonic_nanoseconds() - started
+				if result == nil do return 1
+				defer report.destroy(result)
+				if !result.ok || !bytes.equal(result.binary.bytes, reference) {
+					format.eprintln("Build mismatch: {} bytes, expected {}, {}", len(result.binary.bytes), len(reference), result.error)
+					return 1
+				}
+				format.println("reuse={} hits={} bodies={} code={} multiblock={} before_ir={} generate_ns={} check_ns={} total_ns={}", reuse, stats.reused, stats.bodies, procedures.reused if reuse else 0, procedures.reused_multiblock if reuse else 0, procedures.reused_before_ir if reuse else 0, result.generate_nanoseconds, result.check_nanoseconds, result.elapsed_nanoseconds)
+				format.println("report_ns={} reuse={}", wall, reuse)
+				if reuse {
+					for elapsed, wave in stats.wave_nanoseconds {
+						format.println("wave={} attempts={} deferred={} ns={}", wave, stats.wave_attempts[wave], stats.wave_deferred[wave], elapsed)
+					}
+
+					completed := stats.wave_attempts[1] - stats.wave_deferred[1]
+					format.println("retry_completed={} serial_after_wave={}", completed, stats.wave_deferred[0] - completed)
+					format.println("serial_hints={}", stats.serial_hints)
+					format.println("prepared_templates={}", stats.prepared_templates)
+					format.println("template_trees={}", stats.reused_template_trees)
+					format.println("parallel_transfers={}", stats.parallel_transfers)
+					format.println("effect_plans={}", stats.effect_plans)
+					format.println("generic_declarations={} generic_arguments={}", stats.generic_declarations, stats.generic_arguments)
+					format.println("parallel_copy_bodies={}", stats.parallel_copy_bodies)
+					format.println("parallel_expansion_bodies={} parallel_expansions={}", stats.parallel_expansion_bodies, stats.parallel_expansions)
+					format.println("prepared_iterations={}", stats.prepared_iterations)
+					format.println("iteration_conditions={}", stats.iteration_conditions)
+					format.println("repeated_calls={}", stats.repeated_calls)
+					format.println("inference_plans={}", stats.inference_plans)
+					format.println("expansion_signatures={}", stats.expansion_signatures)
+					format.println("projection_bodies={}", stats.projection_bodies)
+					format.println("specialization_signatures={} specialization_bodies={}", stats.specialization_signatures, stats.specialization_bodies)
+				}
+
+				for band in result.timing.check_passes[:result.timing.check_pass_count] {
+					format.println("pass={} reuse={} ns={}", band.name, reuse, band.end - band.start)
+				}
+			}
+		}
+
+		return 0
+	}
+}

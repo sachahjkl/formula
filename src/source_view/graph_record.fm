@@ -1,0 +1,208 @@
+#module source_view
+
+#import "../checker"
+#import "../commands"
+#import "../structured"
+#import "std:bytes"
+#import "std:collections"
+#import "std:devenv/history"
+#import "std:hash/blake3"
+#import "std:lang/source"
+#import "std:lang/source/edit"
+#import "std:lang/source/workspace"
+#import "std:memory"
+
+@(private)
+validate_graph_request :: proc(job: ^Worker, editing, recording, restoring: bool) -> string {
+	request := job.request
+	if restoring && !job.in_place do return "Open the database in place to resume a draft."
+	if job.in_place {
+		if request.action == .Load && job.session.current != nil do return "A database is already open."
+		if recording && job.publication_error != "" do return job.publication_error
+		if job.output != "" do return "Open the database without an output path."
+		if request.action == .Save || request.action == .Branch do return "Use Commit or Amend to publish to the open database."
+		if request.action == .Commit && request.description == "" do return "Enter a change description."
+	}
+	if request.action == .Operator || request.action == .Idle do return "Unsupported graph action."
+	if job.saved != nil && (editing || recording || request.action == .Save) do return "Copy saved. This session is now read-only."
+	if recording && !job.dirty do return "No pending changes."
+	if request.action == .Amend && !job.can_amend do return "Select a change without descendants to amend it."
+	if job.dirty && (request.action == .Branch || request.action == .Save) do return "Commit or undo the working changes first."
+	return ""
+}
+
+@(private)
+graph_checkpoint :: proc(job: ^Worker, data: []u8) -> ^Checkpoint {
+	allocator := job.session.history.allocator
+	parent    := job.session.current
+	replacement: ^Checkpoint
+	parent_address: blake3.Digest
+	if parent != nil do parent_address = parent.revision.address
+	if job.request.action == .Amend {
+		replacement    = parent
+		parent_address = replacement.revision.parent
+		parent         = replacement.parent
+	}
+	snapshot     := structured.snapshot_digest(data)
+	address      := structured.revision_digest(parent_address, snapshot)
+	entry, found := collections.map_get(&job.checkpoints, address)
+	if found {
+		if entry == replacement do return entry
+		if replacement != nil && entry.parent != nil do return nil
+	} else {
+		copy_data := bytes.clone(data, allocator) or_else nil
+		if len(copy_data) == 0 do return nil
+		revision := structured.Revision {.address, parent = parent_address, .snapshot}
+		pin      := blake3.digest_hex(blake3.hash_bytes(data))
+		entry     = memory.new_clone(Checkpoint {.revision, data = copy_data, .pin}, allocator) or_else nil
+		if entry == nil do return nil
+		job.checkpoints.allocator = allocator
+		if collections.map_set(&job.checkpoints, address, entry) != .None do return nil
+	}
+	if entry.parent == nil {
+		// An amendment leaves the replaced bytes in the index, but gives up their number.
+		if replacement != nil {
+			entry.number = replacement.number
+		} else {
+			job.session.count += 1
+			entry.number       = job.session.count
+		}
+	}
+	if replacement != nil && parent != nil {
+		// The old address remains retrievable, but must not appear as a second branch.
+		link := &parent.first
+
+		for link^ != nil && link^ != replacement do link = &link^.sibling
+
+		if link^ == replacement do link^ = replacement.sibling
+		replacement.parent  = nil
+		replacement.sibling = nil
+	}
+	if parent != nil {
+		if entry.parent == nil {
+			entry.parent  = parent
+			entry.sibling = parent.first
+			parent.first  = entry
+		}
+		parent.preferred = entry
+	}
+	return entry
+}
+
+@(private = "file")
+publish_graph_revision :: proc(job: ^Worker, state: ^Checked_Graph, data: []u8, digest: blake3.Digest) -> string {
+	error, blocked := publication_failure(job, state, data, digest, true)
+	if blocked {
+		release_history(job)
+		job.publication_error = error
+		job.draft.blocked     = error
+	}
+	if error != "" do return error
+
+	release_history(job)
+	job.digest        = blake3.digest_hex(digest)
+	job.syntax_digest = string(job.digest[:])
+	job.draft_saved   = false
+	if job.request.action == .Commit do job.session.current.number += 1
+	return ""
+}
+
+@(private)
+record_graph :: proc(job: ^Worker, state: ^Checked_Graph, streams: commands.Streams) -> string {
+	candidate := state.graph
+	if job.in_place {
+		verified: bool
+		candidate, verified = checker.working_candidate(&state.graph, &job.publications, job.syntax_digest)
+		if !verified do return "Cannot verify the current database. Check the file and retry."
+	}
+
+	publication, reserved := commands.command_arena_reserve()
+	if !reserved do return "Cannot reserve publication storage."
+	defer commands.command_arena_release(&publication)
+
+	digest: blake3.Digest
+	states        := history.applied(&job.working)
+	data, checked := encode_draft(job, states, &job.indexes.base.index, candidate, streams, &publication, &digest if job.in_place else nil)
+	if !checked do return "Cannot replay the working changes as one revision. The draft is still open."
+	entry := job.session.current
+	if job.in_place {
+		if error := publish_graph_revision(job, state, data, digest); error != "" do return error
+	} else {
+		entry = graph_checkpoint(job, data)
+		if entry == nil do return "Cannot keep the graph revision."
+	}
+
+	select_graph_revision(job, entry, state, true)
+	job.restored_description = ""
+	job.restored_field       = {}
+	release_graphs(job)
+	return ""
+}
+
+@(private)
+select_graph_revision :: proc(job: ^Worker, entry: ^Checkpoint, state: ^Checked_Graph, recording: bool) {
+	if job.in_place {
+		head         := &state.graph.head
+		job.can_amend = recording || (head.change.id != (blake3.Digest {}) && head.revision.second_parent == (blake3.Digest {}))
+	} else {
+		job.digest    = entry.pin
+		job.can_amend = entry.revision.parent != (blake3.Digest {}) && entry.revision.second_parent == (blake3.Digest {}) && entry.first == nil
+	}
+	entry.analysis.status = "Check passed"
+	job.session.current   = entry
+}
+
+// Amend replays against the parent of the selected revision.
+@(private = "file")
+amend_base :: proc(job: ^Worker, arena: ^memory.Arena) -> (base: checker.Frozen_Syntax, ok: bool) {
+	current   := job.session.current
+	parent    := current.parent
+	allocator := memory.arena_allocator(arena)
+	if parent == nil do return
+	return checker.read_frozen_syntax(parent.data, string(parent.pin[:]), allocator, true)
+}
+
+@(private = "file")
+encode_draft :: proc(job: ^Worker, states: []^Checked_Graph, base_index: ^checker.Syntax_Index, candidate: checker.Frozen_Syntax, streams: commands.Streams, arena: ^memory.Arena, digest: ^blake3.Digest = nil) -> (data: []u8, ok: bool) {
+	amend   := job.request.action == .Amend
+	changes := states if amend else states[1:]
+	count   := 0
+
+	for state in changes do count += len(state.graph.splices)
+
+	record: workspace.Publication
+	publication: ^workspace.Publication
+	if job.in_place {
+		record      = workspace.prepare(candidate.head, amend, job.request.description) or_return
+		publication = &record
+	}
+	if count == 0 || len(changes) == 1 do return checker.encode_working_copy(&candidate, amend, arena, publication, digest)
+
+	work := commands.command_arena_reserve() or_return
+	defer commands.command_arena_release(&work)
+	operations := memory.arena_allocate_slice_uninitialized(&work, edit.Splice, count) or_return
+	position   := 0
+
+	for state in changes {
+		position = edit.append_journal(operations, position, state.graph.splices) or_return
+	}
+
+	candidate.splices = operations
+	data   = checker.encode_working_copy(&candidate, amend, arena, publication, digest) or_return
+	base  := &states[0].graph
+	index := base_index
+	parent: checker.Frozen_Syntax
+	parent_index: checker.Syntax_Index
+	if amend {
+		if job.in_place {
+			parent = checker.working_parent(&candidate, memory.arena_allocator(&work)) or_return
+		} else {
+			parent = amend_base(job, &work) or_return
+		}
+		parent_index = commands.graph_index(&parent, job.input if job.in_place else job.output, streams, &work) or_return
+		base, index  = &parent, &parent_index
+	}
+	items := memory.arena_allocate_slice(&work, source.Scalar, len(index.items)) or_return
+	if !commands.replay_graph(base, index, &candidate, items, data, streams, &work, publication) do return nil, false
+	return data, true
+}

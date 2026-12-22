@@ -1,0 +1,275 @@
+#module structured_branch_cli
+
+#import "std:lang/source/workspace"
+#import "formula:source_view"
+#import "std:encoding/json"
+#import "std:hash/blake3"
+#import "std:lang/source/codec"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:storage/database"
+#import "std:strings"
+#import "std:testing"
+
+INPUT :: "branches.fms"
+
+Session :: struct {
+	test: ^testing.T,
+	folder, compiler: string,
+	allocator:        Allocator,
+}
+
+invoke :: proc(session: Session, expected: int, words: ..string, location := #caller_location) -> string {
+	command, allocation := memory.make_slice_non_zeroed(string, len(words) + 1)
+	if !testing.expect_value(session.test, allocation, .None, location) do return ""
+	defer memory.free_slice(command)
+	command[0] = session.compiler
+	_ = copy(command[1:], words)
+	result, failure := os.process_run({command = command, working_dir = session.folder})
+	defer os.process_output_destroy(result)
+	if !testing.expect_value(session.test, failure, os.Error.None, location) do return ""
+	if !testing.expect(session.test, result.exit_code == expected, string(result.stderr_bytes), location) do return ""
+	if expected != 0 {
+		testing.expect_value(session.test, len(result.stdout_bytes), 0, location)
+		return ""
+	}
+	return strings.clone(strings.trim_space(string(result.stdout_bytes)), session.allocator) or_else ""
+}
+
+field :: proc(object: json.Value, key: string) -> string {
+	value, _ := json.get(object, key)
+	return json.as_string(value) or_else ""
+}
+
+edit :: proc(session: Session, pin, before, after, description: string, amend := false) -> string {
+	output        := invoke(session, 0, "source", "show", INPUT, "--syntax-digest", pin, "--format", "json")
+	graph, parsed := json.parse(output)
+	if !testing.expect(session.test, parsed.kind == .None, output) do return ""
+	defer json.destroy(&graph)
+	expressions, _ := json.get(graph, "expressions")
+	items, _       := json.as_array(expressions)
+
+	for item in items {
+		if path.base_name(field(item, "path")) != "main.fm" || field(item, "value") != before do continue
+		base := field(graph, "snapshot")
+		id   := field(item, "id")
+		if amend do return invoke(session, 0, "source", "edit", INPUT, "--in-place", "--syntax-digest", pin, "--base", base, "--id", id, "--set", after, "--amend")
+		return invoke(session, 0, "source", "edit", INPUT, "--in-place", "--syntax-digest", pin, "--base", base, "--id", id, "--set", after, "--description", description)
+	}
+
+	testing.expect(session.test, false, "Find the selected return value")
+	return ""
+}
+
+inspect :: proc(session: Session, pin, description: string, branch: string = "") -> string {
+	report         := invoke(session, 0, "source", "inspect", INPUT, "--syntax-digest", pin, "--format", "json")
+	object, parsed := json.parse(report)
+	if !testing.expect(session.test, parsed.kind == .None, report) do return ""
+	defer json.destroy(&object)
+	testing.expect_value(session.test, field(object, "description"), description)
+	if branch != "" do testing.expect_value(session.test, field(object, "branch"), branch)
+	return strings.clone(field(object, "revision"), session.allocator) or_else ""
+}
+
+check_program :: proc(session: Session, pin, executable: string, expected: int) {
+	_ = invoke(session, 0, "build", INPUT, "--syntax-digest", pin, "-o", executable)
+	result, error := os.process_run({command = {path.join(session.folder, executable)}, working_dir = session.folder})
+	defer os.process_output_destroy(result)
+	if !testing.expect_value(session.test, error, os.Error.None) do return
+	testing.expect_value(session.test, result.exit_code, expected)
+}
+
+reject_draft :: proc(session: Session, pin: string) {
+	test        := session.test
+	file        := path.join(session.folder, INPUT)
+	data, error := os.read_entire_file(file)
+	if !testing.expect_value(test, error, os.Error.None) do return
+	defer memory.free_slice(data)
+	storage: [64 << 10]u8
+	arena     := memory.arena_make(storage[:])
+	allocator := memory.arena_allocator(&arena)
+	records, opened := database.open_ordered_hex(data, pin, allocator)
+	if !testing.expect(test, opened) do return
+	draft := codec.Draft {description = "Pending"}
+	entries, staged := workspace.draft_entries(records, &draft, memory.arena_allocator(&arena))
+	if !testing.expect(test, staged) do return
+	suffix, key, appended := database.append_generation(data, pin, entries, allocator)
+	if !testing.expect(test, appended) do return
+	if !testing.expect_value(test, database.commit(file, data, suffix), .None) do return
+	hex := blake3.digest_hex(key)
+	_    = invoke(session, 1, "source", "branch", INPUT, "--in-place", "--branch", "new", "--syntax-digest", string(hex[:]))
+	_    = invoke(session, 1, "source", "switch", INPUT, "--in-place", "--branch", "topic", "--syntax-digest", string(hex[:]))
+	_    = invoke(session, 1, "source", "branch-rename", INPUT, "review", "pending", "--in-place", "--syntax-digest", string(hex[:]))
+	_    = invoke(session, 1, "source", "branch-delete", INPUT, "main", "--in-place", "--syntax-digest", string(hex[:]))
+	unchanged, read_error := os.read_entire_file(file)
+	if !testing.expect_value(test, read_error, os.Error.None) do return
+	defer memory.free_slice(unchanged)
+	testing.expect_value(test, blake3.hash_bytes(unchanged), key)
+}
+
+@(test)
+divergent_branches :: proc(test: ^testing.T) {
+	folder, error := os.make_directory_temp("", "formula-branches-*")
+	if !testing.expect_value(test, error, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	compiler, found := os.lookup_env("FORMULA_TEST_BIN")
+	if !testing.expect(test, found && path.is_absolute(compiler)) do return
+	storage := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&storage)
+	session := Session {test, folder, compiler, memory.growing_arena_allocator(&storage)}
+	source  := "#module app\nmain :: proc() -> int { return 7 }\n"
+	if !testing.expect_value(test, os.write_entire_file(path.join(folder, "main.fm"), transmute([]u8) source), os.Error.None) do return
+	initial := invoke(session, 0, "source", "freeze", "main.fm", "--portable", "--database", "-o", INPUT)
+	if !testing.expect_value(test, len(initial), 64) do return
+	first := edit(session, initial, "7", "8", "Base")
+	base  := inspect(session, first, "Base")
+	main  := edit(session, first, "8", "9", "Main")
+	if !testing.expect_value(test, len(main), 64) do return
+	_ = invoke(session, 2, "source", "branch", INPUT, "--branch", "topic", "--syntax-digest", main)
+	_ = invoke(session, 2, "source", "branch", INPUT, "--in-place", "--syntax-digest", main)
+	_ = invoke(session, 2, "source", "branch", INPUT, "--in-place", "--branch", "bad\nname", "--syntax-digest", main)
+	_ = invoke(session, 2, "source", "branch", INPUT, "--in-place", "--branch", "topic", "--revision", "bad", "--syntax-digest", main)
+	_ = invoke(session, 2, "source", "switch", INPUT, "--in-place", "--branch", "main", "--revision", base, "--syntax-digest", main)
+	_ = invoke(session, 1, "source", "merge", INPUT, "--in-place", "--branch", "topic", "--syntax-digest", main)
+	_ = invoke(session, 2, "source", "show", INPUT, "--branch", "main", "--syntax-digest", main)
+	_ = invoke(session, 1, "source", "branch", INPUT, "--in-place", "--branch", "main", "--syntax-digest", main)
+	_ = invoke(session, 1, "source", "branch", INPUT, "--in-place", "--branch", "topic", "--revision", initial, "--syntax-digest", main)
+	_ = invoke(session, 1, "source", "switch", INPUT, "--in-place", "--branch", "missing", "--syntax-digest", main)
+	_ = invoke(session, 1, "source", "switch", INPUT, "--in-place", "--branch", "main", "--syntax-digest", main)
+
+	selected := invoke(session, 0, "source", "branch", INPUT, "--in-place", "--branch", "topic", "--revision", base, "--syntax-digest", main)
+	if !testing.expect_value(test, len(selected), 64) do return
+	testing.expect_value(test, inspect(session, selected, "Base"), base)
+	_      = invoke(session, 1, "source", "switch", INPUT, "--in-place", "--branch", "main", "--syntax-digest", main)
+	topic := edit(session, selected, "8", "10", "Topic")
+	if !testing.expect_value(test, len(topic), 64) do return
+	topic_revision := inspect(session, topic, "Topic", "topic")
+	back    := invoke(session, 0, "source", "switch", INPUT, "--in-place", "--branch", "main", "--syntax-digest", topic)
+	amended := edit(session, back, "9", "11", "", true)
+	if !testing.expect_value(test, len(amended), 64) do return
+	main_revision := inspect(session, amended, "Main", "main")
+	_       = invoke(session, 2, "source", "merge", INPUT, "--in-place", "--branch", "topic", "--syntax-digest", amended)
+	report := invoke(session, 0, "source", "switch", INPUT, "--in-place", "--branch", "topic", "--syntax-digest", amended, "--format", "json")
+	switched, parsed := json.parse(report)
+	if !testing.expect(test, parsed.kind == .None, report) do return
+	defer json.destroy(&switched)
+	active := field(switched, "blake3")
+	_       = invoke(session, 0, "source", "inspect", INPUT, "--index-digest", field(switched, "index_digest"), "--file-number", "1")
+	testing.expect_value(test, inspect(session, active, "Topic"), topic_revision)
+	check_program(session, active, "topic.exe", 10)
+	final := invoke(session, 0, "source", "switch", INPUT, "--in-place", "--branch", "main", "--syntax-digest", active)
+	testing.expect_value(test, inspect(session, final, "Main"), main_revision)
+	check_program(session, final, "main.exe", 11)
+
+	listing := invoke(session, 0, "source", "history", INPUT, "--syntax-digest", final)
+	testing.expect(test, strings.contains(listing, `switch  "topic"`) && strings.contains(listing, `switch  "main"`), listing)
+	history       := invoke(session, 0, "source", "history", INPUT, "--syntax-digest", final, "--format", "json")
+	root, decoded := json.parse(history)
+	if !testing.expect(test, decoded.kind == .None, history) do return
+	defer json.destroy(&root)
+	generations, _ := json.get(root, "generations")
+	rows, _        := json.as_array(generations)
+	kinds    := ["initial", "commit", "commit", "branch", "commit", "switch", "amend", "switch", "switch"]
+	branches := ["main", "main", "main", "topic", "topic", "main", "main", "topic", "main"]
+	if !testing.expect_value(test, len(rows), len(kinds)) do return
+	zero := blake3.digest_hex(blake3.Digest {})
+	previous: i64
+
+	for row, index in rows {
+		testing.expect_value(test, field(row, "kind"), kinds[index])
+		testing.expect_value(test, field(row, "branch"), branches[index])
+		testing.expect_value(test, field(row, "second_parent"), string(zero[:]))
+		if index == 4 || index == 6 do testing.expect_value(test, field(row, "parent"), base)
+		size, _ := json.get(row, "bytes")
+		end     := json.as_i64(size) or_else 0
+		if kinds[index] == "switch" || kinds[index] == "branch" do testing.expect(test, end > previous && end - previous < 4096, "Reuse the selected program records")
+		previous = end
+	}
+
+	duplicate := invoke(session, 0, "source", "branch", INPUT, "--in-place", "--branch", "review", "--syntax-digest", final)
+	testing.expect_value(test, inspect(session, duplicate, "Main"), main_revision)
+	_ = invoke(session, 1, "source", "merge", INPUT, "--in-place", "--branch", "main", "--description", "Same revision", "--syntax-digest", duplicate)
+	reject_draft(session, duplicate)
+}
+
+@(test)
+branch_lifecycle :: proc(test: ^testing.T) {
+	folder, error := os.make_directory_temp("", "formula-branch-lifecycle-*")
+	if !testing.expect_value(test, error, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	compiler, found := os.lookup_env("FORMULA_TEST_BIN")
+	if !testing.expect(test, found && path.is_absolute(compiler)) do return
+	storage := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&storage)
+	session := Session {test, folder, compiler, memory.growing_arena_allocator(&storage)}
+	source  := "#module app\nmain :: proc() -> int { return 7 }\n"
+	if !testing.expect_value(test, os.write_entire_file(path.join(folder, "main.fm"), transmute([]u8) source), os.Error.None) do return
+	initial := invoke(session, 0, "source", "freeze", "main.fm", "--portable", "--database", "-o", INPUT)
+	pin     := invoke(session, 0, "source", "branch", INPUT, "--branch", "review", "--in-place", "--syntax-digest", initial)
+	reject_draft(session, pin)
+	data, read_error := os.read_entire_file(path.join(folder, INPUT), session.allocator)
+	if !testing.expect_value(test, read_error, os.Error.None) do return
+	saved    := blake3.digest_hex(blake3.hash_bytes(data))
+	pin       = invoke(session, 0, "source", "discard-draft", INPUT, "--in-place", "--syntax-digest", string(saved[:]))
+	pin       = edit(session, pin, "7", "8", "Feature")
+	revision := inspect(session, pin, "Feature", "review")
+	_         = invoke(session, 1, "source", "branch-rename", INPUT, "review", "main", "--in-place", "--syntax-digest", pin)
+	_         = invoke(session, 2, "source", "branch-rename", INPUT, "review", "bad\nname", "--in-place", "--syntax-digest", pin)
+	_         = invoke(session, 1, "source", "branch-rename", INPUT, "review", "topic", "--in-place", "--syntax-digest", initial)
+	pin       = invoke(session, 0, "source", "branch-rename", INPUT, "review", "topic", "--in-place", "--syntax-digest", pin)
+	testing.expect_value(test, inspect(session, pin, "Feature", "topic"), revision)
+	pin = invoke(session, 0, "source", "switch", INPUT, "--branch", "main", "--in-place", "--syntax-digest", pin)
+	pin = invoke(session, 0, "source", "branch-rename", INPUT, "topic", "feature", "--in-place", "--syntax-digest", pin)
+	renamed, loaded := os.read_entire_file(path.join(folder, INPUT), session.allocator)
+	if !testing.expect_value(test, loaded, os.Error.None) do return
+	history, verified := workspace.history(renamed, pin, session.allocator)
+	if !testing.expect(test, verified) do return
+	nodes, projected := workspace.revision_graph(history, session.allocator)
+	if !testing.expect(test, projected && len(nodes) == 2 && len(nodes[1].branches) == 1) do return
+	testing.expect_value(test, nodes[1].branches[0], "feature")
+	{
+		editor := source_view.Worker {input = path.join(folder, INPUT), in_place = true, syntax_digest = pin}
+		editor.session.history.allocator = session.allocator
+		defer source_view.release_working_copy(&editor)
+		editor.request = {action = .Load}
+		if !testing.expect(test, source_view.process(&editor, session.allocator) && !editor.failed, editor.status) do return
+		source_view.process_history(&editor)
+		if !testing.expect(test, len(editor.generations) == len(history), editor.history_error) do return
+		testing.expect_value(test, editor.generations[len(history) - 1].description, "topic to feature")
+	}
+	_   = invoke(session, 1, "source", "switch", INPUT, "--branch", "topic", "--in-place", "--syntax-digest", pin)
+	_   = invoke(session, 1, "source", "branch-delete", INPUT, "main", "--in-place", "--syntax-digest", pin)
+	_   = invoke(session, 1, "source", "branch-delete", INPUT, "feature", "--in-place", "--syntax-digest", pin)
+	pin = invoke(session, 0, "source", "merge", INPUT, "--branch", "feature", "--in-place", "--syntax-digest", pin)
+	testing.expect_value(test, inspect(session, pin, "Feature", "main"), revision)
+	pin     = invoke(session, 0, "source", "branch-delete", INPUT, "feature", "--in-place", "--syntax-digest", pin)
+	_       = invoke(session, 1, "source", "switch", INPUT, "--branch", "feature", "--in-place", "--syntax-digest", pin)
+	clean  := invoke(session, 0, "source", "compact", INPUT, "--syntax-digest", pin, "-o", "clean.fms")
+	report := invoke(session, 0, "source", "history", "clean.fms", "--syntax-digest", clean, "--format", "json")
+	object, parsed := json.parse(report)
+	if !testing.expect(test, parsed.kind == .None, report) do return
+	defer json.destroy(&object)
+	generations, _ := json.get(object, "generations")
+	rows, _        := json.as_array(generations)
+	if !testing.expect_value(test, len(rows), 8) do return
+	testing.expect_value(test, field(rows[2], "branch"), "review")
+	testing.expect_value(test, field(rows[3], "branch"), "topic")
+	testing.expect_value(test, field(rows[5], "branch"), "main")
+	testing.expect_value(test, field(rows[5], "new_branch"), "feature")
+	testing.expect_value(test, field(rows[6], "kind"), "fast-forward")
+	testing.expect_value(test, field(rows[6], "revision"), revision)
+	testing.expect_value(test, field(rows[7], "kind"), "branch-delete")
+	testing.expect_value(test, field(rows[7], "source_branch"), "feature")
+	job := source_view.Worker {input = path.join(folder, "clean.fms"), in_place = true, syntax_digest = clean}
+	job.session.history.allocator = session.allocator
+	defer source_view.release_working_copy(&job)
+	job.request = {action = .Load}
+	if !testing.expect(test, source_view.process(&job, session.allocator) && !job.failed, job.status) do return
+	job.signal.store(2, .Release)
+	source_view.process_history(&job)
+	if !testing.expect(test, len(job.generations) == 8, job.history_error) do return
+	testing.expect_value(test, job.generations[6].kind, "fast-forward")
+	testing.expect_value(test, job.generations[7].branch, "main")
+	_ = invoke(session, 0, "source", "branch", "clean.fms", "--branch", "feature", "--in-place", "--syntax-digest", clean)
+}

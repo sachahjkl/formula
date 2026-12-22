@@ -1,0 +1,253 @@
+#module profile
+
+#import "std:memory"
+#import "std:slice"
+
+// The evidence that connects two procedures in the report.
+// `.Direct` is a call with a known target. `.Tail_Jump` is a jump outside the source procedure's address range.
+// `.Address` is a reference to a procedure address.
+Call_Kind :: enum u8 { Direct, Tail_Jump, Address }
+
+// One observed site from a source procedure to a target procedure.
+Call_Edge :: struct {
+	// Zero-based source and target procedure indices in the same report.
+	source, target: int,
+	// Evidence observed at this site.
+	kind: Call_Kind,
+}
+
+// Observations of one kind grouped by source and target procedure.
+Call_Link :: struct {
+	// Zero-based index of the procedure at the other end of the link.
+	procedure: int,
+	// Evidence shared by the grouped observations.
+	kind: Call_Kind,
+	// Number of observations in this link.
+	sites: int,
+}
+
+// Adjacency lists in one direction, indexed by zero-based procedure number.
+// A graph owns these slices. Treat them as read-only.
+// Consecutive offsets in `starts` delimit each procedure's links. The final offset equals the length of `links`.
+// Each list orders links by kind, then by the procedure index at the other end.
+Call_Index :: struct {
+	starts: []int,
+	links:  []Call_Link,
+}
+
+// Owns the adjacency lists for both directions of the same procedure graph.
+// Outgoing links point to targets. Incoming links point to sources.
+// Release the graph with `call_graph_destroy`.
+Call_Graph :: struct {
+	outgoing, incoming: Call_Index,
+}
+
+// Returns the links for the zero-based `procedure` index, or nil if it is out of range.
+// A procedure with no links has an empty list.
+// Pass a non-nil pointer to a valid index. The result borrows graph storage.
+// Treat the result as read-only. It becomes invalid when the graph storage is released.
+call_links :: proc(index: ^Call_Index, procedure: int) -> []Call_Link {
+	if procedure < 0 || procedure >= len(index.starts) - 1 do return nil
+	return index.links[index.starts[procedure]:index.starts[procedure + 1]]
+}
+
+// Builds both adjacency indexes. Groups equal observations into one link with a site count.
+// Keeps self-links and all evidence kinds, including address references.
+// Returns a zero graph and `.Invalid_Argument` if `count` is negative or equals `max(int)`,
+// or if any endpoint is outside `0..<count`. This validation leaves `observations` unchanged.
+// Uses `observations` as writable scratch. It can reorder entries and swap endpoints, even on allocation failure.
+// Pass a valid allocator that supports zeroed and uninitialized allocations.
+// Allocates independent graph storage with `allocator` and returns allocation errors with a zero graph.
+// Releases partial allocations on error through the same allocator. Release a successful graph with `call_graph_destroy`.
+call_graph :: proc(count: int, observations: []Call_Edge, allocator: Allocator) -> (Call_Graph, memory.Allocator_Error) {
+	if count < 0 || count == max(int) do return {}, .Invalid_Argument
+
+	for edge in observations {
+		if edge.source < 0 || edge.source >= count || edge.target < 0 || edge.target >= count do return {}, .Invalid_Argument
+	}
+
+	outgoing, error := call_index(count, observations, false, allocator)
+	if error != .None do return {}, error
+	incoming, incoming_error := call_index(count, observations, true, allocator)
+	if incoming_error != .None {
+		call_index_destroy(outgoing, allocator)
+		return {}, incoming_error
+	}
+	return {.outgoing, .incoming}
+}
+
+// Releases both indexes through the allocator passed to `call_graph` and zeros `graph`.
+// Pass a non-nil pointer to an owned graph or a zero graph. Do not use any borrowed links afterward.
+call_graph_destroy :: proc(graph: ^Call_Graph, allocator: Allocator) {
+	call_index_destroy(graph.outgoing, allocator)
+	call_index_destroy(graph.incoming, allocator)
+	graph^ = {}
+}
+
+@(private = "file")
+call_index_destroy :: proc(index: Call_Index, allocator: Allocator) {
+	memory.free_slice(index.starts, allocator)
+	memory.free_slice(index.links, allocator)
+}
+
+@(private = "file")
+call_index :: proc(count: int, observations: []Call_Edge, reverse: bool, allocator: Allocator) -> (Call_Index, memory.Allocator_Error) {
+	if reverse {
+		for &edge in observations do edge.source, edge.target = edge.target, edge.source
+	}
+	slice.sort_by(observations, proc(left, right: Call_Edge) -> bool {
+			if left.source != right.source do return left.source < right.source
+			if left.kind != right.kind do return u8(left.kind) < u8(right.kind)
+			return left.target < right.target
+		})
+	unique := 0
+
+	for edge, index in observations {
+		if index == 0 || edge != observations[index - 1] do unique += 1
+	}
+
+	starts, error := memory.make_slice(int, count + 1, allocator)
+	if error != .None do return {}, error
+	links, link_error := memory.make_slice_non_zeroed(Call_Link, unique, allocator)
+	if link_error != .None {
+		memory.free_slice(starts, allocator)
+		return {}, link_error
+	}
+
+	used := 0
+
+	for edge, index in observations {
+		if index > 0 && edge == observations[index - 1] {
+			links[used - 1].sites += 1
+		} else {
+			links[used] = {edge.target, edge.kind, 1}
+			starts[edge.source + 1] += 1
+			used += 1
+		}
+	}
+
+	for node in 1..<len(starts) do starts[node] += starts[node - 1]
+
+	return {.starts, .links}
+}
+
+// Path information for one procedure. The length counts rows, including the root and this procedure.
+// A zero length means unreachable. The link kind is meaningful only if there is a previous row.
+Call_Path_Node :: struct {
+	length: int,
+	kind:   Call_Kind,
+}
+
+// Owns shortest paths from the supplied roots in one direction of a call graph.
+// Release with `call_paths_destroy`.
+Call_Paths :: struct {
+	// One entry per procedure, in procedure index order. Treat this slice as read-only.
+	nodes: []Call_Path_Node,
+	// Indexed ancestors of reachable procedures for row lookup.
+	@(private) ancestors: []int,
+}
+
+// Builds shortest paths by link count from the supplied roots. Traverses every link kind in `index`.
+// The first path found in breadth-first order wins ties. The search uses root order, then link order.
+// Duplicate roots are ignored. If `roots` is empty, every procedure is unreachable.
+// Pass a non-nil pointer to a valid index and writable `queue` scratch with one entry per procedure.
+// Keep `queue` separate from `roots` and the index storage.
+// Returns a zero result and `.Invalid_Argument` if `index.starts` is empty,
+// `queue` is too short, or a root index is outside the graph.
+// Pass a valid allocator that supports zeroed and uninitialized allocations.
+// Allocates the result and temporary parents with `allocator`. Keeps no references to the inputs.
+// Returns a zero result on allocation error. An ancestor table too large to represent returns `.Out_Of_Memory`.
+// Releases temporary storage and any partial result through `allocator`. Release a successful result with `call_paths_destroy`.
+call_paths :: proc(index: ^Call_Index, roots: []int, queue: []int, allocator: Allocator) -> (Call_Paths, memory.Allocator_Error) {
+	count := len(index.starts) - 1
+	if count < 0 || len(queue) < count do return {}, .Invalid_Argument
+
+	for root in roots {
+		if root < 0 || root >= count do return {}, .Invalid_Argument
+	}
+
+	nodes, error := memory.make_slice(Call_Path_Node, count, allocator)
+	if error != .None do return {}, error
+	parents, parent_error := memory.make_slice_non_zeroed(int, count, allocator)
+	if parent_error != .None {
+		memory.free_slice(nodes, allocator)
+		return {}, parent_error
+	}
+	defer memory.free_slice(parents, allocator)
+
+	used, longest := 0, 0
+
+	for root in roots {
+		if nodes[root].length != 0 do continue
+		nodes[root].length = 1
+		parents[root]      = root
+		queue[used]        = root
+		used   += 1
+		longest = 1
+	}
+
+	for next := 0; next < used; next += 1 {
+		source := queue[next]
+
+		for link in call_links(index, source) {
+			if nodes[link.procedure].length != 0 do continue
+			longest = nodes[source].length + 1
+			nodes[link.procedure]   = {longest, link.kind}
+			parents[link.procedure] = source
+			queue[used] = link.procedure
+			used       += 1
+		}
+	}
+
+	levels := 0
+
+	for difference := longest - 1; difference > 0; difference /= 2 do levels += 1
+
+	if levels == 0 do return { .nodes }
+	if count > max(int) / levels {
+		memory.free_slice(nodes, allocator)
+		return {}, .Out_Of_Memory
+	}
+	ancestors, ancestor_error := memory.make_slice_non_zeroed(int, count * levels, allocator)
+	if ancestor_error != .None {
+		memory.free_slice(nodes, allocator)
+		return {}, ancestor_error
+	}
+
+	for node in queue[:used] do ancestors[node] = parents[node]
+
+	for level in 1..<levels {
+		previous := (level - 1) * count
+		current  := level * count
+
+		for node in queue[:used] do ancestors[current + node] = ancestors[previous + ancestors[previous + node]]
+	}
+
+	return {.nodes, .ancestors}
+}
+
+// Releases the path storage through the allocator passed to `call_paths` and zeros `paths`.
+// Pass a non-nil pointer to owned paths or a zero value. Do not use any borrowed node slice afterward.
+call_paths_destroy :: proc(paths: ^Call_Paths, allocator: Allocator) {
+	memory.free_slice(paths.nodes, allocator)
+	memory.free_slice(paths.ancestors, allocator)
+	paths^ = {}
+}
+
+// Returns the procedure index at zero-based `row` on the path to `target`.
+// Row zero is the root. The last row is `target`.
+// Returns -1 if `target` is out of range or unreachable, or if `row` is out of range.
+// Pass a non-nil pointer to paths from `call_paths`. This lookup does not allocate or walk the full path.
+call_path_procedure :: proc(paths: ^Call_Paths, target, row: int) -> int {
+	count := len(paths.nodes)
+	if target < 0 || target >= count || row < 0 || row >= paths.nodes[target].length do return -1
+	ancestor := target
+	level    := 0
+
+	for difference := paths.nodes[target].length - 1 - row; difference > 0; difference /= 2 {
+		if difference & 1 != 0 do ancestor = paths.ancestors[level * count + ancestor]
+		level += 1
+	}
+
+	return ancestor
+}

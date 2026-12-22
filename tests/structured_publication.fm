@@ -1,0 +1,155 @@
+#module structured_publication
+
+#import "std:bytes"
+#import "std:encoding/json"
+#import "std:hash/blake3"
+#import "std:os"
+#import "std:path"
+#import "std:storage/database"
+#import "std:strings"
+#import "std:temporal"
+#import "std:testing"
+
+PROGRAM :: "#module app\nmain :: proc() -> int { return 42 }\n"
+OTHER_PROGRAM :: "#module app\nmain :: proc() -> int { return 43 }\n"
+WRITER_COUNT :: 4
+
+Writer_Result :: struct {
+	exit_code: int,
+	report:    string,
+}
+
+run_writers :: proc(test: ^testing.T, folder: string, results: []Writer_Result, words: ..string) -> bool {
+	compiler, found := os.lookup_env("FORMULA_TEST_BIN")
+	if !testing.expect(test, found && path.is_absolute(compiler)) do return false
+	logs, log_error := os.make_directory_temp(folder, "writers-*")
+	if !testing.expect_value(test, log_error, os.Error.None) do return false
+	defer _ = os.remove_all(logs)
+
+	storage: [16]string
+	command   := storage[:len(words) + 1]
+	command[0] = compiler
+	_ = copy(command[1:], words)
+	outputs: [WRITER_COUNT]os.File
+	processes: [WRITER_COUNT]os.Process
+	names: [WRITER_COUNT]string
+	defer {
+		for output in outputs do _ = os.close(output)
+	}
+	defer {
+		for &process in processes {
+			if process.pid != 0 do _ = os.process_close(&process)
+		}
+	}
+
+	for _, index in results {
+		name := path.join(logs, string.["first", "second", "third", "fourth"][index])
+		output, error := os.open(name, {.Create, .Excl, .Write})
+		if !testing.expect_value(test, error, os.Error.None) do return false
+		outputs[index] = output
+		names[index]   = name
+	}
+
+	// Launch all CLI writers before waiting for any writer to finish.
+	for _, index in results {
+		output := outputs[index]
+		process, error := os.process_start({
+				command     = command,
+				working_dir = folder,
+				stdin       = os.null_file,
+				stdout      = output,
+				stderr      = output,
+				kill_tree   = true,
+			})
+		if !testing.expect_value(test, error, os.Error.None) do return false
+		processes[index] = process
+	}
+
+	for &result, index in results {
+		state, error := os.process_wait(&processes[index], 30 * temporal.Second)
+		if !testing.expect_value(test, error, os.Error.None) do return false
+		report, read_error := os.read_entire_file(names[index])
+		if !testing.expect_value(test, read_error, os.Error.None) do return false
+		result = {state.exit_code, strings.trim_space(string(report))}
+	}
+
+	return true
+}
+
+invoke :: proc(test: ^testing.T, folder: string, expected: int, words: ..string) -> string {
+	results: [1]Writer_Result
+	if !run_writers(test, folder, results, ..words) do return ""
+	result := results[0]
+	if !testing.expect(test, result.exit_code == expected, result.report) do return ""
+	return result.report
+}
+
+read_file :: proc(test: ^testing.T, folder, name: string) -> []u8 {
+	data, error := os.read_entire_file(path.join(folder, name))
+	testing.expect_value(test, error, os.Error.None)
+	return data
+}
+
+@(test)
+concurrent_publication :: proc(test: ^testing.T) {
+	folder, error := os.make_directory_temp("", "formula-publication-*")
+	if !testing.expect_value(test, error, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	if !testing.expect_value(test, os.write_entire_file(path.join(folder, "main.fm"), transmute([]u8) PROGRAM), os.Error.None) do return
+
+	writers: [WRITER_COUNT]Writer_Result
+	if !run_writers(test, folder, writers, "source", "freeze", "main.fm", "--portable", "--database", "-o", "shared.fms") do return
+	winners := 0
+	pin: string
+
+	for writer in writers {
+		if writer.exit_code == 0 {
+			winners += 1
+			pin      = writer.report
+		} else {
+			testing.expect(test, writer.exit_code == 1 && strings.contains(writer.report, "cannot create syntax graph"), writer.report)
+		}
+	}
+
+	if !testing.expect_value(test, winners, 1) || !testing.expect_value(test, len(pin), 64) do return
+	original := read_file(test, folder, "shared.fms")
+	digest   := blake3.digest_hex(blake3.hash_bytes(original))
+	testing.expect_value(test, string(digest[:]), pin)
+
+	if !testing.expect_value(test, os.write_entire_file(path.join(folder, "main.fm"), transmute([]u8) OTHER_PROGRAM), os.Error.None) do return
+	other_pin := invoke(test, folder, 0, "source", "freeze", "main.fm", "--portable", "--database", "-o", "other.fms")
+	if !testing.expect(test, len(other_pin) == 64 && other_pin != pin) do return
+	conflict := invoke(test, folder, 1, "source", "freeze", "main.fm", "--portable", "--database", "-o", "shared.fms")
+	testing.expect(test, strings.contains(conflict, "cannot create syntax graph"), conflict)
+	testing.expect(test, bytes.equal(read_file(test, folder, "shared.fms"), original), "Preserve the published snapshot on conflict")
+
+	if !run_writers(test, folder, writers, "source", "branch", "shared.fms", "--branch", "topic", "--in-place", "--syntax-digest", pin) do return
+	winners = 0
+	published: string
+
+	for writer in writers {
+		if writer.exit_code == 0 {
+			winners  += 1
+			published = writer.report
+		} else {
+			// A competing process can read the old prefix, a partial suffix or the complete new generation.
+			refused := strings.contains(writer.report, "cannot lock source database") ||
+			strings.contains(writer.report, "database changed") || strings.contains(writer.report, "incorrect trusted digest")
+			testing.expect(test, writer.exit_code == 1 && refused, writer.report)
+		}
+	}
+
+	if !testing.expect_value(test, winners, 1) || !testing.expect(test, len(published) == 64 && published != pin) do return
+	report := invoke(test, folder, 0, "source", "history", "shared.fms", "--syntax-digest", published, "--format", "json")
+	history, failure := json.parse(report)
+	if !testing.expect(test, failure.kind == .None, report) do return
+	defer json.destroy(&history)
+	generations, _ := json.get(history, "generations")
+	rows, _        := json.as_array(generations)
+	if !testing.expect_value(test, len(rows), 2) do return
+	branch, _ := json.get(rows[1], "branch")
+	testing.expect_value(test, json.as_string(branch) or_else "", "topic")
+	data := read_file(test, folder, "shared.fms")
+	prefix, verified := database.previous(data, published)
+	testing.expect(test, verified && bytes.equal(prefix, original), "Append exactly one branch to the original database")
+}

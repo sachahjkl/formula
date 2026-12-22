@@ -2,35 +2,30 @@
 
 // Compares a test file's comments with compiler diagnostics, IR, and assembly.
 //
-// The readers use fixed storage and record the first problem if an input exceeds a limit.
-// Start with zeroed records. Keep the input strings alive while the records or comparison results refer to them.
+// Create each record with the caller's allocator. Destroy it even if a reader reports a problem.
+// Records own their arrays. Do not copy a live record. Appending can invalidate pointers to entries.
+// Keep input strings alive while records or comparison results refer to them.
 //
 // ```formula
 // #module example
 // #import "std:testing/annotations"
 //
-// expectations: annotations.Expectations
-// errors: annotations.Errors
-//
 // main :: proc() {
+//     expectations := annotations.make_expectations(context.allocator)
+//     defer annotations.destroy_expectations(&expectations)
+//     errors := annotations.make_errors(context.allocator)
+//     defer annotations.destroy_errors(&errors)
 //     annotations.read_comments(&expectations, "sample.fm", "value :: missing // expected-error: unknown name\n", false)
 //     annotations.read_errors(&errors, "sample.fm:1:10: error: unknown name\n")
 //     assert(annotations.compare(&expectations, &errors) == .Matches)
-//     assert(expectations.annotations[0].matched)
+//     assert(expectations.annotations.data[0].matched)
 // }
 // ```
 
+#import "std:collections"
 #import "std:lang/lexer"
+#import "std:memory"
 #import "std:strings"
-
-// Maximum number of error and warning annotations in one `Expectations` record.
-MAX_ANNOTATIONS :: 256
-// Maximum number of notes in each `Expectations` or `Errors` record, across all diagnostics.
-MAX_NOTES :: 256
-// Maximum number of errors and warnings in one `Errors` record.
-MAX_ERRORS :: 256
-// Maximum number of IR and assembly patterns combined in one `Expectations` record.
-MAX_PATTERNS :: 512
 
 // A note of a diagnostic: `help: did you mean \`count\`?` has the label `help`.
 Note :: struct {
@@ -103,17 +98,13 @@ Pattern :: struct {
 // Diagnostic annotations and code patterns stored by `read_comments`.
 // The strings borrow the file names and source text passed to the reader.
 Expectations :: struct {
-	annotations:      [MAX_ANNOTATIONS]Annotation,
-	annotation_count: int,
-	notes:         [MAX_NOTES]Note,
-	note_count:    int,
-	patterns:      [MAX_PATTERNS]Pattern,
-	pattern_count: int,
-	// The first malformed comment or excess entry: its file, line, and problem. A zero line means no problem.
-	problem_file:  string,
-	problem_line:  int,
-	problem:       string,
-	problem_limit: int, // the exceeded limit, or 0 for a malformed comment
+	annotations: collections.Array(Annotation),
+	notes:       collections.Array(Note),
+	patterns:    collections.Array(Pattern),
+	// The first malformed comment or allocation failure. A zero line means no problem.
+	problem_file: string,
+	problem_line: int,
+	problem:      string,
 	// The lines below an annotated line: its caret lines give the columns of its annotations in order, then its
 	// note lines belong to its first annotation.
 	below_line:    int,
@@ -125,12 +116,41 @@ Expectations :: struct {
 
 // Errors, warnings, and notes stored by `read_errors`. The diagnostic strings borrow the output text.
 Errors :: struct {
-	errors:        [MAX_ERRORS]Error,
-	count:         int,
-	notes:         [MAX_NOTES]Note,
-	note_count:    int,
-	problem:       string, // empty if no entry exceeded a limit
-	problem_limit: int, // the exceeded limit, or 0
+	diagnostics: collections.Array(Error),
+	notes:       collections.Array(Note),
+	problem:     string, // empty unless allocation failed
+}
+
+// Creates an empty record. The allocator supplies both the arrays and the reader's temporary storage.
+make_expectations :: proc(allocator: Allocator) -> Expectations {
+	return Expectations {
+		annotations = collections.array_make(Annotation, allocator = allocator),
+		notes       = collections.array_make(Note, allocator = allocator),
+		patterns    = collections.array_make(Pattern, allocator = allocator),
+	}
+}
+
+// Releases the arrays without freeing file names or source text.
+destroy_expectations :: proc(expectations: ^Expectations) {
+	collections.array_destroy(&expectations.patterns)
+	collections.array_destroy(&expectations.notes)
+	collections.array_destroy(&expectations.annotations)
+	expectations^ = {}
+}
+
+// Creates an empty record. The allocator supplies the diagnostic and note arrays.
+make_errors :: proc(allocator: Allocator) -> Errors {
+	return Errors {
+		diagnostics = collections.array_make(Error, allocator = allocator),
+		notes       = collections.array_make(Note, allocator = allocator),
+	}
+}
+
+// Releases the arrays without freeing the compiler output.
+destroy_errors :: proc(errors: ^Errors) {
+	collections.array_destroy(&errors.notes)
+	collections.array_destroy(&errors.diagnostics)
+	errors^ = {}
 }
 
 // The result of `compare`.
@@ -143,12 +163,11 @@ Verdict :: enum u8 {
 }
 
 @(private = "file")
-problem :: proc(expectations: ^Expectations, file: string, line: int, text: string, limit: int = 0) {
+problem :: proc(expectations: ^Expectations, file: string, line: int, text: string) {
 	if expectations.problem_line > 0 do return
-	expectations.problem_file  = file
-	expectations.problem_line  = line
-	expectations.problem       = text
-	expectations.problem_limit = limit
+	expectations.problem_file = file
+	expectations.problem_line = line
+	expectations.problem      = text
 }
 
 @(private = "file")
@@ -165,14 +184,31 @@ decimal :: proc(text: string) -> (value: int, ok: bool) {
 }
 
 // Appends annotations from comments in `source`. Unless `annotations_only` is true, also appends IR and assembly patterns.
-// On a malformed comment or an excess entry, records its location and stops reading.
-// Keep `file` and `source` alive while using the record. The lexer uses `allocator` for scratch storage.
-// If the allocator has a reset operation, reclaim that storage after the call.
-read_comments :: proc(expectations: ^Expectations, file: string, source: string, annotations_only: bool, allocator: Allocator = context.allocator, location := #caller_location) {
+// Keep `file` and `source` alive while using the record. Check `problem` after reading.
+// On a malformed comment or allocation failure, stops and keeps earlier entries.
+// A failure before scanning points to the start of the file.
+read_comments :: proc(expectations: ^Expectations, file: string, source: string, annotations_only: bool, location := #caller_location) {
 	if expectations.problem_line > 0 do return
-	first_pattern := expectations.pattern_count
-	list, _       := lexer.tokenize(source, allocator, location)
-	line_offsets  := lexer.build_line_offsets(source, allocator, location)
+	allocator := expectations.annotations.allocator
+	if allocator.procedure == nil {
+		problem(expectations, file, 1, "test annotations require an allocator")
+		return
+	}
+	storage, err := memory.make_slice(lexer.Token, len(source) + 1, allocator, location)
+	if err != .None {
+		problem(expectations, file, 1, "cannot allocate tokens for test annotations")
+		return
+	}
+	defer memory.free_slice(storage, allocator, location)
+	// A negative test can contain a lexical error. Still read the comments in that source.
+	list, _      := lexer.tokenize_into(source, storage)
+	line_offsets := lexer.build_line_offsets(source, allocator, location)
+	if len(line_offsets) == 0 {
+		problem(expectations, file, 1, "cannot allocate line offsets for test annotations")
+		return
+	}
+	defer memory.free_slice(line_offsets, allocator, location)
+	first_pattern := expectations.patterns.count
 	expectations.below_line = 0
 	tokens    := list.tokens[:list.count]
 	gap_start := 0
@@ -221,7 +257,7 @@ read_comments :: proc(expectations: ^Expectations, file: string, source: string,
 		}
 	}
 
-	if !annotations_only do attach_patterns(expectations, first_pattern, file, source)
+	if !annotations_only do attach_patterns(expectations, file, source, first_pattern)
 }
 
 // Reads one comment `source[start:end]`, which starts with `//`.
@@ -256,7 +292,7 @@ read_comment :: proc(expectations: ^Expectations, file: string, source: string, 
 			}
 		}
 
-		annotation := &expectations.annotations[expectations.caret_next]
+		annotation := &expectations.annotations.data[expectations.caret_next]
 		if annotation.column != 0 {
 			problem(expectations, file, line, "an annotation has a caret line and a column")
 			return
@@ -285,15 +321,13 @@ read_comment :: proc(expectations: ^Expectations, file: string, source: string, 
 			problem(expectations, file, line, "an expected note states no text")
 			return
 		}
-		if expectations.note_count == MAX_NOTES {
-			problem(expectations, file, line, "the test has too many expected notes", MAX_NOTES)
+		if collections.array_append(&expectations.notes, Note { label = label, text = note_text }) != .None {
+			problem(expectations, file, line, "cannot allocate an expected note")
 			return
 		}
-		owner := &expectations.annotations[expectations.note_owner]
-		if owner.note_count == 0 do owner.first_note = expectations.note_count
-		expectations.notes[expectations.note_count] = Note {label = label, text = note_text}
-		expectations.note_count += 1
-		owner.note_count        += 1
+		owner := &expectations.annotations.data[expectations.note_owner]
+		if owner.note_count == 0 do owner.first_note = expectations.notes.count - 1
+		owner.note_count += 1
 		expectations.notes_started = true
 		expectations.below_line    = line
 		return
@@ -342,12 +376,9 @@ read_comment :: proc(expectations: ^Expectations, file: string, source: string, 
 		problem(expectations, file, line, "an IR pattern states no text" if kind == .IR else "an assembly pattern states no text")
 		return
 	}
-	if expectations.pattern_count == MAX_PATTERNS {
-		problem(expectations, file, line, "the test has too many IR and assembly patterns", MAX_PATTERNS)
-		return
+	if collections.array_append(&expectations.patterns, pattern) != .None {
+		problem(expectations, file, line, "cannot allocate a code pattern")
 	}
-	expectations.patterns[expectations.pattern_count] = pattern
-	expectations.pattern_count += 1
 }
 
 // Reads the annotations of one comment of a line of code: each part between two `//` that starts with
@@ -355,8 +386,8 @@ read_comment :: proc(expectations: ^Expectations, file: string, source: string, 
 @(private = "file")
 read_annotations :: proc(expectations: ^Expectations, file: string, line: int, text: string) {
 	expectations.below_line    = line
-	expectations.caret_next    = expectations.annotation_count
-	expectations.note_owner    = expectations.annotation_count
+	expectations.caret_next    = expectations.annotations.count
+	expectations.note_owner    = expectations.annotations.count
 	expectations.notes_started = false
 	rest := text
 
@@ -406,25 +437,22 @@ read_annotations :: proc(expectations: ^Expectations, file: string, line: int, t
 		}
 		if len(annotation.text) == 0 {
 			problem(expectations, file, line, "an annotation states no text of its error")
-		} else if expectations.annotation_count == MAX_ANNOTATIONS {
-			problem(expectations, file, line, "the test has too many diagnostic annotations", MAX_ANNOTATIONS)
+		} else if collections.array_append(&expectations.annotations, annotation) != .None {
+			problem(expectations, file, line, "cannot allocate a diagnostic annotation")
 			return
-		} else {
-			expectations.annotations[expectations.annotation_count] = annotation
-			expectations.annotation_count += 1
 		}
 	}
 
-	expectations.caret_end = expectations.annotation_count
-	if expectations.note_owner == expectations.annotation_count do expectations.note_owner = -1
+	expectations.caret_end = expectations.annotations.count
+	if expectations.note_owner == expectations.annotations.count do expectations.note_owner = -1
 }
 
 // Gives each pattern the procedure that its block describes: the first declaration below the block, after comment
 // and attribute lines.
 @(private = "file")
-attach_patterns :: proc(expectations: ^Expectations, first_pattern: int, file: string, source: string) {
-	for index in first_pattern..<expectations.pattern_count {
-		pattern     := &expectations.patterns[index]
+attach_patterns :: proc(expectations: ^Expectations, file: string, source: string, first: int) {
+	for index in first..<expectations.patterns.count {
+		pattern     := &expectations.patterns.data[index]
 		line_number := 0
 		pos         := 0
 		bytes       := transmute([]u8) source
@@ -485,9 +513,13 @@ read_error_head :: proc(line: string) -> (place: string, severity: Severity, id,
 
 // Appends diagnostic heads such as `file:line:column: error[E6008]: message`, their underlines, and their indented notes.
 // The location and ID are optional. Suggestions do not take part in annotation matching.
-// Keep `output` alive while using the record. On an excess diagnostic or note, records the problem and stops reading.
+// Keep `output` alive while using the record. On allocation failure, sets `problem` and keeps earlier entries.
 read_errors :: proc(errors: ^Errors, output: string) {
 	if errors.problem != "" do return
+	if errors.diagnostics.allocator.procedure == nil {
+		errors.problem = "test diagnostics require an allocator"
+		return
+	}
 	bytes := transmute([]u8) output
 	pos   := 0
 	last: ^Error
@@ -518,26 +550,19 @@ read_errors :: proc(errors: ^Errors, output: string) {
 			colon := strings.index(trimmed, ": ")
 			label := trimmed[:colon] if colon > 0 else ""
 			if label == "help" || label == "note" || label == "expected" {
-				if errors.note_count == MAX_NOTES {
-					errors.problem       = "the compiler output has too many diagnostic notes"
-					errors.problem_limit = MAX_NOTES
+				note := Note {label = label, text = strings.trim_space(trimmed[colon + 2:])}
+				if collections.array_append(&errors.notes, note) != .None {
+					errors.problem = "cannot allocate a diagnostic note"
 					return
 				}
-				if last.note_count == 0 do last.first_note = errors.note_count
-				errors.notes[errors.note_count] = Note {label = label, text = strings.trim_space(trimmed[colon + 2:])}
-				errors.note_count += 1
-				last.note_count   += 1
+				if last.note_count == 0 do last.first_note = errors.notes.count - 1
+				last.note_count += 1
 			}
 			continue
 		}
 		last = nil
 		place, severity, _, message, ok := read_error_head(line)
 		if !ok do continue
-		if errors.count == MAX_ERRORS {
-			errors.problem       = "the compiler output has too many diagnostics"
-			errors.problem_limit = MAX_ERRORS
-			return
-		}
 		error := Error {severity = severity, message = message}
 		// The path can hold a colon, as `C:\...` does. Read the line and column from the last two fields.
 		column_colon := strings.last_index_byte(place, ':')
@@ -554,9 +579,11 @@ read_errors :: proc(errors: ^Errors, output: string) {
 		}
 		// No line and no column: the place is the file.
 		if error.line == 0 do error.file = place
-		last  = &errors.errors[errors.count]
-		last^ = error
-		errors.count += 1
+		if collections.array_append(&errors.diagnostics, error) != .None {
+			errors.problem = "cannot allocate a diagnostic"
+			return
+		}
+		last = &errors.diagnostics.data[errors.diagnostics.count - 1]
 	}
 }
 
@@ -581,11 +608,11 @@ annotation_matches :: proc(expectations: ^Expectations, errors: ^Errors, annotat
 	if !strings.contains(error.message, annotation.text) do return false
 
 	for index in annotation.first_note..<annotation.first_note + annotation.note_count {
-		expected := expectations.notes[index]
+		expected := expectations.notes.data[index]
 		found    := false
 
 		for k in error.first_note..<error.first_note + error.note_count {
-			note := errors.notes[k]
+			note := errors.notes.data[k]
 			if note.label == expected.label && strings.contains(note.text, expected.text) {
 				found = true
 				break
@@ -604,17 +631,17 @@ annotation_matches :: proc(expectations: ^Expectations, errors: ^Errors, annotat
 matches_with :: proc(expectations: ^Expectations, errors: ^Errors, faults: bool) -> bool {
 	if expectations.problem_line > 0 || errors.problem != "" do return false
 
-	for k in 0..<expectations.annotation_count do expectations.annotations[k].matched = false
+	for k in 0..<expectations.annotations.count do expectations.annotations.data[k].matched = false
 
-	for index in 0..<errors.count do errors.errors[index].matched = false
+	for index in 0..<errors.diagnostics.count do errors.diagnostics.data[index].matched = false
 
 	all_match := true
 
-	for index in 0..<errors.count {
-		error := &errors.errors[index]
+	for index in 0..<errors.diagnostics.count {
+		error := &errors.diagnostics.data[index]
 
-		for k in 0..<expectations.annotation_count {
-			annotation := &expectations.annotations[k]
+		for k in 0..<expectations.annotations.count {
+			annotation := &expectations.annotations.data[k]
 			if annotation.matched || !annotation_counts(annotation^, faults) do continue
 			if !annotation_matches(expectations, errors, annotation^, error^) do continue
 			annotation.matched = true
@@ -625,8 +652,8 @@ matches_with :: proc(expectations: ^Expectations, errors: ^Errors, faults: bool)
 		if !error.matched do all_match = false
 	}
 
-	for k in 0..<expectations.annotation_count {
-		annotation := expectations.annotations[k]
+	for k in 0..<expectations.annotations.count {
+		annotation := expectations.annotations.data[k]
 		if annotation_counts(annotation, faults) && !annotation.matched do all_match = false
 	}
 
@@ -648,8 +675,8 @@ compare :: proc(expectations: ^Expectations, errors: ^Errors) -> Verdict {
 	if expectations.problem_line > 0 || errors.problem != "" do return .Invalid
 	marked := false
 
-	for k in 0..<expectations.annotation_count {
-		annotation := expectations.annotations[k]
+	for k in 0..<expectations.annotations.count {
+		annotation := expectations.annotations.data[k]
 		if len(annotation.fault) > 0 || len(annotation.missing) > 0 do marked = true
 	}
 
@@ -698,18 +725,19 @@ Pattern_Failure :: struct {
 // Checks the patterns of `kind` of `procedure` in `mode` on `text`, as FileCheck reads them: each positive pattern
 // holds in a line after the line of the previous one, and a negative pattern in no line between the two positive
 // patterns around it (or the start, or the end).
-// Uses `allocator` for temporary line storage, which an arena can reclaim after the call. A returned line borrows `text`.
+// Releases temporary line storage before returning. A returned line borrows `text`.
 patterns_hold :: proc(expectations: ^Expectations, kind: Pattern_Kind, procedure: string, mode: Mode, text: string, allocator: Allocator = context.allocator, location := #caller_location) -> Pattern_Failure {
 	if expectations.problem_line > 0 do return Pattern_Failure { pattern = -2, problem = expectations.problem }
 	lines, err := strings.split_lines(text, allocator, location)
 	if err != .None do return Pattern_Failure { pattern = -2, problem = "cannot allocate line storage for the pattern comparison" }
+	defer memory.free_slice(lines, allocator, location)
 	cursor         := 0
 	first_negative := -1
 
-	for index := 0; index <= expectations.pattern_count; index += 1 {
-		positive := index < expectations.pattern_count
+	for index := 0; index <= expectations.patterns.count; index += 1 {
+		positive := index < expectations.patterns.count
 		if positive {
-			pattern := expectations.patterns[index]
+			pattern := expectations.patterns.data[index]
 			if !pattern_applies(pattern, kind, procedure, mode) do continue
 			if pattern.negative {
 				if first_negative < 0 do first_negative = index
@@ -720,13 +748,13 @@ patterns_hold :: proc(expectations: ^Expectations, kind: Pattern_Kind, procedure
 		if positive {
 			found = cursor
 
-			for found < len(lines) && !line_holds(lines[found], expectations.patterns[index].text) do found += 1
+			for found < len(lines) && !line_holds(lines[found], expectations.patterns.data[index].text) do found += 1
 
 			if found == len(lines) do return Pattern_Failure { pattern = index }
 		}
 		if first_negative >= 0 {
 			for k in first_negative..<index {
-				negative := expectations.patterns[k]
+				negative := expectations.patterns.data[k]
 				if !negative.negative || !pattern_applies(negative, kind, procedure, mode) do continue
 
 				for line in cursor..<found {

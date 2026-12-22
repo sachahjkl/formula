@@ -1,0 +1,120 @@
+#module workspace
+
+#import "std:hash/blake3"
+#import "std:lang/source/codec"
+#import "std:memory"
+#import "std:storage/database"
+
+// A draft is self-contained. Its first save in the new file keeps the original identity.
+@(private = "file")
+compact_draft :: proc(record: database.Entry, allocator: Allocator) -> (entry: database.Entry, ok: bool) {
+	draft, failure := codec.decode_draft(record.data, record.key, allocator)
+	if failure != .None do return
+	defer codec.destroy_draft(&draft, allocator)
+	draft.previous = {}
+	draft.sequence = 1
+	entry.data, entry.key, failure = codec.encode_draft(draft, allocator)
+	return entry, failure == .None
+}
+
+@(private = "file")
+destroy_compact_edits :: proc(edits: []database.Catalog_Edit, allocator: Allocator) {
+	for edit in edits {
+		for entry in edit.append do memory.free_slice(entry.data, allocator)
+
+		memory.free_slice(edit.append, allocator)
+	}
+
+	memory.free_slice(edits, allocator)
+}
+
+@(private = "file")
+compact_edits :: proc(rows: []History_Row, entries: []database.Entry, allocator: Allocator) -> (edits: []database.Catalog_Edit, removed_drafts, ok: bool) {
+	result, allocation := memory.make_slice(database.Catalog_Edit, len(rows), allocator)
+	if allocation != .None do return
+	defer if !ok do destroy_compact_edits(result, allocator)
+	previous: blake3.Digest
+
+	for row, index in rows {
+		head := &row.head
+		if head.operation == (blake3.Digest {}) do continue
+		edit  := &result[index]
+		last  := index == len(rows) - 1
+		saved := row.kind == "save-draft"
+		// After a terminal discard the implicit base must still require a named edit.
+		if saved && !last || row.kind == "discard-draft" && (!last || previous != (blake3.Digest {})) {
+			edit.skip      = true
+			removed_drafts = true
+			continue
+		}
+
+		reset := saved && head.draft.sequence != 1
+		if !reset && head.previous == previous {
+			previous = head.operation
+			continue
+		}
+
+		state := codec.Workspace {program = head.revision.snapshot, head = head.address, .previous,
+			branch = head.branch, branch_event = head.branch_event, new_branch = head.new_branch, draft = head.draft_record.key}
+		edit.remove = 1 + int(reset)
+		append_entries, entry_error := memory.make_slice(database.Entry, edit.remove, allocator)
+		if entry_error != .None do return
+		edit.append = append_entries
+		if reset {
+			// Only the last catalog can retain a draft. History rows omit its pending input and gestures.
+			edit.append[0] = compact_draft(entries[len(entries) - 2], allocator) or_return
+			state.draft    = edit.append[0].key
+		}
+		encoded, key, failure := codec.encode_workspace(state, allocator)
+		if failure != .None do return
+		edit.append[edit.remove - 1] = {key, encoded}
+		previous = key
+	}
+
+	return result, removed_drafts, true
+}
+
+// Recheck the operation chain and compare every retained revision, including replaced heads.
+// Each workspace address also commits to its branch event and the exact retained draft.
+@(private = "file")
+same_compact_history :: proc(rows, retained: []History_Row, edits: []database.Catalog_Edit) -> bool {
+	position := 0
+
+	for edit, index in edits {
+		if edit.skip do continue
+		if position >= len(retained) do return false
+		before    := &rows[index]
+		after     := &retained[position]
+		operation := before.head.operation
+		if len(edit.append) != 0 do operation = edit.append[len(edit.append) - 1].key
+		if after.head.operation != operation || after.head.address != before.head.address || after.branch != before.branch ||
+		after.head.draft.id != before.head.draft.id || after.head.draft.sequence > 1 do return false
+		if after.kind != before.kind && !(before.kind == "discard-draft" && after.kind == "compact") do return false
+		position += 1
+	}
+
+	return position == len(retained)
+}
+
+// Unchanged output borrows data. Release rewritten output with memory.free_slice.
+// The view borrows output. Release it with database.destroy_indexed before releasing output.
+compact :: proc(data: []u8, pin: string, allocator: Allocator) -> (output: []u8, view: database.Indexed, ok: bool) {
+	rows, original := open_branches(data, pin, allocator) or_return
+	defer memory.free_slice(rows, allocator)
+	defer database.destroy_indexed(&original, allocator)
+	edits, removed_drafts := compact_edits(rows, original.entries, allocator) or_return
+	defer destroy_compact_edits(edits, allocator)
+	result := database.rewrite_catalogs(data, edits, allocator) or_return
+	// Shared records can split a range in every later catalog. Never restore obsolete draft text.
+	if !removed_drafts && len(result) >= len(data) {
+		memory.free_slice(result, allocator)
+		view, original = original, {}
+		return data, view, true
+	}
+	defer if !ok do memory.free_slice(result, allocator)
+	retained := branch_rows(result, allocator) or_return
+	defer memory.free_slice(retained, allocator)
+	if !same_compact_history(rows, retained, edits) do return
+	index := database.index_generated(result, allocator) or_return
+	return result, index, true
+}

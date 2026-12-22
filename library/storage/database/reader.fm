@@ -1,0 +1,399 @@
+#module database
+
+#import "std:bytes"
+#import "std:collections"
+#import "std:hash/blake3"
+#import "std:memory"
+#import "std:os"
+
+// Entries borrow data from the input, owned payloads or appended suffixes.
+// The view owns its entry table and current catalog.
+Indexed :: struct {
+	entries: []Entry,
+	catalog: []u8,
+	records: int,
+	length:  int,
+	stream:  blake3.Hasher,
+	@(private) directory: blake3.Hasher,
+	@(private) opening: rawptr,
+	payloads: []u8,
+}
+
+// Release all storage owned by view.
+destroy_indexed :: proc(view: ^Indexed, allocator: Allocator) {
+	memory.free_slice(view.payloads, allocator)
+	memory.free_slice(view.entries, allocator)
+	memory.free_slice(view.catalog, allocator)
+	view^ = {}
+}
+
+// Authenticate the complete input once. Keep data immutable while any view borrows its payloads.
+// Release the view with destroy_indexed.
+open_indexed :: proc(data: []u8, pin: string, allocator: Allocator) -> (view: Indexed, ok: bool) {
+	if allocator.procedure == nil do return
+	result        := Indexed {length = len(data), directory = index_stream(), opening = raw_data(data)}
+	current       := pinned(data, pin, &result.stream) or_return
+	result.records = current.records
+	result.entries = load(data, current, allocator, &result.directory) or_return
+	error: memory.Allocator_Error
+	result.catalog, error = memory.make_slice_non_zeroed(u8, 4 * current.count, allocator)
+	if error != .None {
+		destroy_indexed(&result, allocator)
+		return
+	}
+	expand_catalog(result.catalog, data[current.catalog:])
+	return result, true
+}
+
+// Select an earlier catalog for the next append. Keep the physical stream and record count at the file end.
+// Pass the unchanged input and allocator of open_indexed. A successful selection consumes the opening.
+select_catalog :: proc(view: ^Indexed, data: []u8, end: int, allocator: Allocator) -> bool {
+	if view == nil || view.opening == nil || view.opening != raw_data(data) || view.length != len(data) ||
+	end <= 0 || end >= len(data) || allocator.procedure == nil do return false
+	prefix := data[:end]
+	current: Generation
+
+	for current.end < end {
+		current = generation(prefix, current.end, current.records) or_return
+	}
+
+	entries        := load(prefix, current, allocator) or_return
+	catalog, error := memory.make_slice_non_zeroed(u8, 4 * current.count, allocator)
+	if error != .None {
+		memory.free_slice(entries, allocator)
+		return false
+	}
+	expand_catalog(catalog, prefix[current.catalog:])
+	memory.free_slice(view.entries, allocator)
+	memory.free_slice(view.catalog, allocator)
+	view.entries = entries
+	view.catalog = catalog
+	view.opening = nil
+	return true
+}
+
+@(private)
+Metadata :: struct {
+	header: [HEADER]u8,
+	start, added, records, index_start, count: int,
+	tail: []u8,
+}
+
+@(private)
+read_range :: proc(file: os.File, offset: int, data: []u8) -> bool {
+	if offset < 0 || offset > MAXIMUM_SIZE - len(data) do return false
+	done := 0
+
+	for done < len(data) {
+		count, error := os.read_at(file, data[done:], i64(offset + done))
+		if error != .None || count <= 0 do return false
+		done += count
+	}
+
+	return true
+}
+
+@(private)
+record_start :: proc(item: Metadata, number: int) -> int {
+	if number == item.added do return item.index_start
+	return int(bytes.unchecked_get_u32_le(item.tail[4 * number:]))
+}
+
+@(private)
+record_end :: proc(item: Metadata, number: int) -> int {
+	return record_start(item, number + 1)
+}
+
+@(private)
+read_metadata :: proc(file: os.File, length, prior: int, item: ^Metadata, allocator: Allocator, data: []u8) -> bool {
+	remaining := length - item.start
+	if remaining < HEADER do return false
+	if data != nil {
+		_ = copy(item.header[:], data[item.start:item.start + HEADER])
+	} else if !read_range(file, item.start, item.header[:]) {
+		return false
+	}
+	if !is_database(item.header[:]) || bytes.unchecked_get_u32_le(item.header[4:]) != VERSION do return false
+	size         := int(bytes.unchecked_get_u32_le(item.header[8:]))
+	item.added    = int(bytes.unchecked_get_u32_le(item.header[12:]))
+	word         := bytes.unchecked_get_u32_le(item.header[16:])
+	size_catalog := catalog_bytes(word)
+	if size < HEADER || size > remaining || size_catalog == 0 || size_catalog > size - HEADER do return false
+	if item.added > (size - HEADER - size_catalog) / (RECORD + 1 + 4) do return false
+	if prior > MAXIMUM_RECORDS - item.added do return false
+	item.records = prior + item.added
+	if size_catalog > 4 * item.records do return false
+	item.index_start = size - 4 * item.added - size_catalog
+	if item.added == 0 && item.index_start != HEADER do return false
+	if data != nil {
+		item.tail = data[item.start + item.index_start:item.start + size]
+	} else {
+		tail, error := memory.make_slice_non_zeroed(u8, size - item.index_start, allocator)
+		if error != .None do return false
+		item.tail = tail
+		if !read_range(file, item.start + item.index_start, tail) do return false
+	}
+	item.count = validate_catalog(item.tail[4 * item.added:], word, prior, item.added) or_return
+	if item.added > 0 && record_start(item^, 0) != HEADER do return false
+	start := HEADER
+
+	for number in 0..<item.added {
+		end := record_end(item^, number)
+		if end > item.index_start || end - start <= RECORD do return false
+		if data != nil && int(bytes.unchecked_get_u32_le(data[item.start + start + blake3.DIGEST_SIZE:])) != end - start - RECORD do return false
+		start = end
+	}
+
+	return true
+}
+
+// The last catalog maps physical numbers to one-based live slots. Prior
+// catalogs need only a uniqueness check, even when a range spans millions of slots.
+@(private)
+select_records :: proc(history: []Metadata, positions: []u32, tails_only: bool) -> bool {
+	for item, index in history {
+		catalog   := item.tail[4 * item.added:]
+		map_slots := !tails_only && index + 1 == len(history)
+		if !map_slots && len(catalog) < 4 * item.count {
+			if !disjoint_ranges(catalog, positions) do return false
+			continue
+		}
+		position := 0
+		offset   := 0
+
+		for position < item.count {
+			end, first := catalog_run(catalog, item.count, position, &offset)
+
+			for number in first..<first + (end - position) {
+				if positions[number] != 0 do return false
+				position         += 1
+				positions[number] = u32(position)
+			}
+		}
+
+		if map_slots do break
+
+		for slot in 0..<item.count {
+			number := bytes.unchecked_get_u32_le(catalog[4 * slot:])
+			positions[number] = 0
+		}
+	}
+
+	return true
+}
+
+@(private)
+Record_Reader :: struct {
+	file: os.File,
+	stream, snapshot: ^blake3.Hasher,
+	buffer, pending:  []u8,
+	offset, limit:    int,
+}
+
+@(private)
+hash_range :: proc(reader: ^Record_Reader, data: []u8) {
+	blake3.update(reader.stream, data)
+	if reader.snapshot != nil do blake3.update(reader.snapshot, data)
+}
+
+// Hash on refill so a single read can span many record boundaries.
+@(private)
+consume :: proc(reader: ^Record_Reader, size: int, destination: []u8) -> bool {
+	done := 0
+
+	for done < size {
+		if len(reader.pending) == 0 {
+			count := min(reader.limit - reader.offset, len(reader.buffer))
+			if count <= 0 || !read_range(reader.file, reader.offset, reader.buffer[:count]) do return false
+			reader.offset += count
+			reader.pending = reader.buffer[:count]
+			hash_range(reader, reader.pending)
+		}
+		count := min(size - done, len(reader.pending))
+		if len(destination) != 0 do _ = copy(destination[done:], reader.pending[:count])
+		reader.pending = reader.pending[count:]
+		done += count
+	}
+
+	return true
+}
+
+@(private)
+read_records :: proc(reader: ^Record_Reader, history: []Metadata, positions: []u32, view: ^Indexed) -> bool {
+	number  := 0
+	payload := 0
+
+	for item in history {
+		hash_range(reader, item.header[:])
+		reader.offset = item.start + HEADER
+		reader.limit  = item.start + item.index_start
+		start        := HEADER
+
+		for local in 0..<item.added {
+			end  := record_end(item, local)
+			size := end - start - RECORD
+			header: [RECORD]u8
+			if !consume(reader, RECORD, header[:]) do return false
+			if int(bytes.unchecked_get_u32_le(header[blake3.DIGEST_SIZE:])) != size do return false
+			position := int(positions[number])
+			data: []u8
+			if position != 0 {
+				entry := &view.entries[position - 1]
+				_      = copy(entry.key[:], header[:blake3.DIGEST_SIZE])
+				data   = view.payloads[payload:payload + size]
+				entry.data = data
+				payload   += size
+			}
+			if !consume(reader, size, data) do return false
+			number += 1
+			start   = end
+		}
+
+		hash_range(reader, item.tail)
+	}
+
+	return true
+}
+
+@(private)
+History :: struct {
+	items:     collections.Array(Metadata),
+	positions: []u32,
+	catalog:   []u8,
+	borrowed:  bool,
+}
+
+@(private)
+destroy_history :: proc(history: ^History, allocator: Allocator) {
+	memory.free_slice(history.positions, allocator)
+
+	if !history.borrowed {
+		for item in history.items.data[:history.items.count] do memory.free_slice(item.tail, allocator)
+	}
+
+	collections.array_destroy(&history.items)
+}
+
+@(private)
+read_history :: proc(file: os.File, length: int, allocator: Allocator, data: []u8 = nil, tails_only: bool = false) -> (history: History, ok: bool) {
+	if allocator.procedure == nil || length < HEADER do return
+	if data == nil {
+		actual_length, size_error := os.file_size(file)
+		if size_error != .None || actual_length != i64(length) do return
+	} else if len(data) != length {
+		return
+	}
+	result := History {items = collections.array_make(Metadata, 0, allocator), borrowed = data != nil}
+	defer if !ok do destroy_history(&result, allocator)
+	start, records := 0, 0
+
+	for start < length {
+		if collections.array_append(&result.items, Metadata { start = start }) != .None do return
+		item := &result.items.data[result.items.count - 1]
+		if !read_metadata(file, length, records, item, allocator, data) do return
+		start  += item.index_start + len(item.tail)
+		records = item.records
+	}
+
+	items := result.items.data[:result.items.count]
+	positions, error := memory.make_slice(u32, records, allocator)
+	if error != .None do return
+	result.positions = positions
+	if !select_records(items, positions, tails_only) do return
+	last := &items[len(items) - 1]
+	result.catalog = last.tail[4 * last.added:]
+	return result, true
+}
+
+@(private = "file")
+allocate_index :: proc(history: ^History, length: int, allocator: Allocator) -> (view: Indexed, ok: bool) {
+	items     := history.items.data[:history.items.count]
+	positions := history.positions
+	count     := items[len(items) - 1].count
+	result    := Indexed {length = length, records = len(positions)}
+	result.directory = index_stream()
+
+	for item in items {
+		blake3.update(&result.directory, item.header[:])
+		blake3.update(&result.directory, item.tail)
+	}
+
+	defer if !ok do destroy_indexed(&result, allocator)
+	error: memory.Allocator_Error
+	result.catalog, error = memory.make_slice_non_zeroed(u8, 4 * count, allocator)
+	if error != .None do return
+	expand_catalog(result.catalog, history.catalog)
+	result.entries, error = memory.make_slice_non_zeroed(Entry, count, allocator)
+	if error != .None do return
+	return result, true
+}
+
+// Only for locally generated bytes. The view borrows data and does not authenticate its origin.
+index_generated :: proc(data: []u8, allocator: Allocator) -> (view: Indexed, ok: bool) {
+	history := read_history({}, len(data), allocator, data) or_return
+	defer destroy_history(&history, allocator)
+	result := allocate_index(&history, len(data), allocator) or_return
+	defer if !ok do destroy_indexed(&result, allocator)
+	result.opening = raw_data(data)
+	result.stream  = blake3.init()
+	blake3.update(&result.stream, data)
+	number := 0
+
+	for item in collections.array_to_slice(&history.items) {
+		for local in 0..<item.added {
+			slot   := int(history.positions[number])
+			number += 1
+			if slot == 0 do continue
+			entry := &result.entries[slot - 1]
+			start := item.start + record_start(item, local)
+			_      = copy(entry.key[:], data[start:start + blake3.DIGEST_SIZE])
+			entry.data = data[start + RECORD:item.start + record_end(item, local)]
+		}
+	}
+
+	if !unique(result.entries, allocator) do return
+	return result, true
+}
+
+// Keep file locked throughout the read. On failure discard the caller's partial snapshot state.
+read_indexed :: proc(file: os.File, length: int, pin: string, snapshot: ^blake3.Hasher, allocator: Allocator) -> (view: Indexed, ok: bool) {
+	if len(pin) != 2 * blake3.DIGEST_SIZE do return
+	history := read_history(file, length, allocator) or_return
+	defer destroy_history(&history, allocator)
+	result := allocate_index(&history, length, allocator) or_return
+	defer if !ok do destroy_indexed(&result, allocator)
+	items     := collections.array_to_slice(&history.items)
+	positions := history.positions
+
+	// Allocate all active payloads together to avoid one allocation per record.
+	total  := 0
+	number := 0
+
+	for item in items {
+		start := HEADER
+
+		for local in 0..<item.added {
+			end := record_end(item, local)
+			if positions[number] != 0 {
+				size := end - start - RECORD
+				if size > length - total do return
+				total += size
+			}
+			start   = end
+			number += 1
+		}
+	}
+
+	error: memory.Allocator_Error
+	result.payloads, error = memory.make_slice_non_zeroed(u8, total, allocator)
+	if error != .None do return
+	buffer, buffer_error := memory.make_slice_non_zeroed(u8, min(length, 65536), allocator)
+	if buffer_error != .None do return
+	defer memory.free_slice(buffer, allocator)
+	result.stream = blake3.init()
+	reader       := Record_Reader {file = file, stream = &result.stream, snapshot = snapshot, buffer = buffer}
+	if !read_records(&reader, items, positions, &result) do return
+	actual := blake3.digest_hex(blake3.final(&result.stream))
+	if string(actual[:]) != pin || !unique(result.entries, allocator) do return
+	return result, true
+}

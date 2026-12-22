@@ -1,0 +1,784 @@
+#module source_view
+
+source_edit :: #import "std:lang/source/edit"
+source_model :: #import "std:lang/source"
+#import "../checker"
+#import "../commands"
+#import "../ir"
+#import "../trace"
+#import "std:collections"
+#import "std:format"
+#import "std:devenv/history"
+#import "std:hash/blake3"
+#import "std:lang/source/codec"
+#import "std:memory"
+#import "std:os"
+#import "std:slice"
+#import "std:storage/database"
+#import "std:storage/objects"
+#import "std:strings"
+
+@(private)
+Graph_Error :: struct {
+	allocator: Allocator,
+	message:   string,
+	reported:  bool,
+}
+
+@(private)
+graph_error :: proc(data: rawptr, record: ^trace.Record) {
+	failure := (^Graph_Error)(data)
+	if failure.reported do return
+	if trace.Kind(record.kind) == .Diagnostic {
+		diagnostic := (^trace.Diagnostic)(record.fields)
+		if diagnostic.severity != .Error do return
+		message := diagnostic.message
+		if end := strings.index_any(message, "\r\n"); end >= 0 do message = message[:end]
+		failure.message  = format.to_string("{}  {}  {}:{}:{}", diagnostic.rule_id, message, diagnostic.path, diagnostic.line, diagnostic.column, allocator = failure.allocator)
+		failure.reported = true
+		return
+	}
+	failure.reported = true
+	error := (^trace.Command_Error)(record.fields)
+	// The checker releases the diagnostic text with its own arena.
+	line := error.subject
+	if end := strings.index_any(line, "\r\n"); end >= 0 do line = line[:end]
+	failure.message = strings.concatenate({error.detail, line}, failure.allocator) or_else "Graph check failed."
+}
+
+@(private = "file")
+graph_input :: proc(job: ^Worker, allocator: Allocator) -> (entry: ^Checkpoint, data: []u8, ok: bool) {
+	request := job.request
+	current := job.session.current
+	if request.action == .Load {
+		if current != nil do return
+		data = objects.read_bounded(job.input, database.MAXIMUM_SIZE, allocator)
+		return nil, data, len(data) > 0
+	}
+	if current == nil do return
+	entry = current
+	switch request.action {
+	case .Undo: entry = current.parent
+	case .Redo: entry = current.preferred
+	case:
+	}
+	if entry == nil do return
+	return entry, entry.data, len(entry.data) > 0
+}
+
+@(private = "file")
+graph_change :: proc(view: Projection, request: Request) -> (change: source_edit.Change, ok: bool) {
+	slot := request.declaration
+
+	for row in view.rows[view.headings[slot]:] {
+		if row.declaration != slot do break
+		if row.occurrence != request.occurrence do continue
+		change = source_edit.replacement(row.occurrence, request.text)
+		if request.action == .Rename && row.kind == .Name do return change, change.kind == .Identifier && request.text != row.initial
+		if request.action == .Replace && row.kind == .Integer do return change, change.kind == .Integer && change.value != row.value
+	}
+
+	return
+}
+
+@(private = "file")
+Splice_Site :: enum { Donor, Anchor }
+
+@(private = "file")
+visible_splices :: proc(view: Projection, declaration: int, mode: Splice_Mode, changes: []source_edit.Splice, scratch: Allocator) -> bool {
+	if mode == .None do return false
+	kind := Row_Kind.Expression if mode == .Expression else Row_Kind.Statement
+	if mode == .Statement && len(changes) == 1 && changes[0].kind == .Move &&
+	declaration >= 0 && declaration < len(view.headings) && view.headings[declaration] >= 0 {
+		heading := view.rows[view.headings[declaration]]
+		if heading.procedure && heading.occurrence == changes[0].id do kind = .Name
+	}
+	sites := collections.Map(u64, Splice_Site) {allocator = scratch}
+	defer collections.map_destroy(&sites)
+
+	for change in changes {
+		if change.starts_batch || change.id == 0 || (change.donor == 0 && change.kind != .Replace) do return false
+		switch change.kind {
+		case .Expression:
+			if mode != .Expression do return false
+		case .Replace, .After, .Move:
+			if mode != .Statement do return false
+		case:
+			return false
+		}
+		if collections.map_set(&sites, change.id, .Anchor) != .None do return false
+		if change.donor != 0 && !collections.map_has(&sites, change.donor) {
+			if collections.map_set(&sites, change.donor, .Donor) != .None do return false
+		}
+	}
+
+	for row in view.rows {
+		if row.kind != kind || (kind == .Name && !row.procedure) do continue
+		site, requested := collections.map_get(&sites, row.occurrence)
+		if !requested || (site == .Anchor && row.declaration != declaration) do continue
+		_ = collections.map_remove(&sites, row.occurrence)
+		if sites.count == 0 do return true
+	}
+
+	return false
+}
+
+@(private = "file")
+splice_change :: proc(view: Projection, request: Request, mode: Splice_Mode, scratch: Allocator) -> (change: source_edit.Splice, ok: bool) {
+	change = {id = request.occurrence, donor = request.donor}
+	switch request.action {
+	case .Delete_Statement: change.donor = 0
+	case .Insert_After: change.kind = .After
+	case .Move_After: change.kind = .Move
+	case .Replace_Statement:
+		if change.donor == 0 do return
+	case .Copy_Expression: change.kind = .Expression
+	case: return
+	}
+	return change, visible_splices(view, request.declaration, mode, {change}, scratch)
+}
+
+Checked_Graph :: struct {
+	graph:   checker.Frozen_Syntax,
+	gesture: codec.Draft_Gesture,
+	// Index identity follows the immutable contents, never a cache slot or a Redo state.
+	checked_source: ^Checked_Graph,
+	storage:        ^Graph_Storage,
+	end:   memory.Arena_Mark,
+	bytes: int,
+	depth: int,
+	matches_base_projection: bool,
+}
+
+// Each segment can borrow from older segments. Older graphs never borrow from their successors.
+Graph_Storage :: struct {
+	arena:    memory.Arena,
+	previous: ^Graph_Storage,
+}
+
+@(private)
+new_graph_storage :: proc(previous: ^Graph_Storage = nil, size := commands.COMMAND_ARENA_RESERVE) -> (storage: ^Graph_Storage, ok: bool) {
+	arena: memory.Arena
+	if size == commands.COMMAND_ARENA_RESERVE do arena = commands.command_arena_reserve() or_return
+	else do arena = os.arena_reserve(size) or_return
+	defer if !ok do os.arena_release(arena)
+	storage  = memory.arena_allocate(&arena, Graph_Storage) or_return
+	storage^ = {.arena, .previous}
+	return storage, true
+}
+
+@(private)
+release_graph_storage :: proc(storage, keep: ^Graph_Storage = nil) {
+	part := storage
+
+	for part != keep {
+		previous := part.previous
+		os.arena_release(part.arena)
+		part = previous
+	}
+}
+
+@(private = "file")
+discard_graph_redo :: proc(job: ^Worker, draft: ^history.Working_Copy(^Checked_Graph)) {
+	if !history.can_redo(draft) do return
+	current := history.current(draft)
+
+	for &slot in job.views {
+		if slot.state == nil || slot.state.depth <= current.depth do continue
+		slot.state, slot.code_entries, slot.view = nil, nil, {}
+	}
+
+	for &index in job.indexes.recent {
+		if index.state != nil && index.state.depth > current.depth do release_graph_index(&index)
+	}
+
+	history.discard_redo(draft)
+	release_graph_storage(job.graph_tail, current.storage)
+	job.graph_tail = current.storage
+	arena         := &current.storage.arena
+	if arena.used != current.end.used {
+		memory.arena_reset(arena, current.end)
+		arena^ = os.arena_discard(arena^)
+	}
+}
+
+Graph_Index :: struct {
+	state: ^Checked_Graph,
+	arena: ^memory.Arena,
+	index: checker.Syntax_Index,
+}
+
+// Keep the base for publication and two working indexes for Undo and Redo.
+Graph_Indexes :: struct {
+	base:   Graph_Index,
+	recent: [2]Graph_Index,
+}
+
+@(private)
+cached_graph_index :: proc(indexes: ^Graph_Indexes, state: ^Checked_Graph) -> ^checker.Syntax_Index {
+	owner := graph_index_owner(state)
+	if owner == nil do return nil
+	if indexes.base.state == owner do return &indexes.base.index
+
+	for &entry in indexes.recent do if entry.state == owner do return &entry.index
+
+	return nil
+}
+
+@(private)
+release_graph_index :: proc(entry: ^Graph_Index) {
+	if entry.arena != nil {
+		arena := entry.arena^
+		commands.command_arena_release(&arena)
+	}
+	entry^ = {}
+}
+
+@(private = "file")
+release_graph_indexes :: proc(indexes: ^Graph_Indexes) {
+	release_graph_index(&indexes.base)
+
+	for &entry in indexes.recent do release_graph_index(&entry)
+}
+
+@(private = "file")
+retain_graph_index :: proc(indexes: ^Graph_Indexes, staged: ^Graph_Index, current: ^Checked_Graph) {
+	if staged.state == nil do return
+	// Protect the current state so an immediate reversal does not need a check.
+	target := 1 if indexes.recent[0].state == graph_index_owner(current) else 0
+	release_graph_index(&indexes.recent[target])
+	indexes.recent[target] = staged^
+	staged^ = {}
+}
+
+@(private)
+check_graph_index :: proc(entry: ^Graph_Index, state: ^Checked_Graph, output: string, streams: commands.Streams, previous: ^checker.Syntax_Index = nil) -> (ok: bool) {
+	owner      := graph_index_owner(state)
+	entry.arena = new_graph_arena() or_return
+	entry.index = commands.graph_index(&owner.graph, output, streams, entry.arena, previous) or_return
+	entry.state = owner
+	return true
+}
+
+@(private = "file")
+same_scalar_layout :: proc(base, checked: []source_model.Scalar) -> bool {
+	if len(base) != len(checked) do return false
+
+	for item, slot in checked {
+		original := base[slot]
+		if item.id != original.id || item.kind != original.kind || item.type_alias != original.type_alias do return false
+	}
+
+	return true
+}
+
+@(private = "file")
+same_projection_layout :: proc(base, checked: ^checker.Syntax_Index) -> bool {
+	return base.entry == checked.entry &&
+	same_scalar_layout(base.items, checked.items) &&
+	same_scalar_layout(base.bindings.declarations, checked.bindings.declarations) &&
+	slice.equal(base.bindings.references, checked.bindings.references)
+}
+
+// Only projection reads this temporary index. It has no scope or semantic queries.
+@(private = "file")
+projection_index :: proc(state: ^Checked_Graph, base: ^checker.Syntax_Index, scratch: Allocator) -> (display: checker.Syntax_Index, ok: bool) {
+	items, failure := memory.make_slice_non_zeroed(source_model.Scalar, len(base.items), scratch)
+	if failure != .None || !checker.syntax_child_items(&state.graph, base, items, scratch) do return
+	declarations, allocation := memory.make_slice_non_zeroed(source_model.Scalar, len(base.bindings.declarations), scratch)
+	if allocation != .None do return
+	// Both lists use public ID order. The non-integer items are exactly the declarations.
+	next := 0
+
+	for item in items {
+		if item.kind == .Expr_Int do continue
+		declarations[next] = item
+		next += 1
+	}
+
+	display.items = items
+	display.bindings.declarations = declarations
+	display.bindings.references   = base.bindings.references
+	return display, true
+}
+
+// Live edits and resumed gestures must pass the same binding and syntax checks.
+@(private = "file")
+apply_gesture :: proc(previous: ^Checked_Graph, index: ^checker.Syntax_Index, gesture: codec.Draft_Gesture, output: string, streams: commands.Streams, storage: ^Graph_Storage, staged: ^Graph_Index, prepared: ^bool, reverted: ^Checked_Graph) -> (state: ^Checked_Graph, ok: bool) {
+	arena := &storage.arena
+	start := memory.arena_mark(arena)
+	defer if !ok do memory.arena_reset(arena, start)
+	state       = memory.arena_allocate(arena, Checked_Graph) or_return
+	state.graph = previous.graph
+	items      := index.items
+	temporary  := os.heap_allocator()
+	defer if len(gesture.splices) == 0 && raw_data(items) != raw_data(index.items) do memory.free_slice(items, temporary)
+	if len(gesture.splices) == 0 {
+		state.gesture.id = gesture.id
+		state.gesture.replacement = memory.arena_clone_string(arena, gesture.replacement) or_return
+		if reverted == nil {
+			change := source_edit.replacement(gesture.id, state.gesture.replacement)
+			items   = source_edit.apply(items, {change}, temporary) or_return
+		}
+	}
+	if reverted != nil {
+		restore_graph_contents(state, reverted)
+	} else {
+		if staged.arena == nil do staged.arena = new_graph_arena() or_return
+		staged.index = commands.apply_graph_edit(&state.graph, index, items, gesture.splices, output, streams, arena, staged.arena, prepared) or_return
+		staged.state = state
+	}
+	state.gesture.splices = state.graph.splices
+	state.storage         = storage
+	state.end   = memory.arena_mark(arena)
+	state.bytes = state.end.used - start.used
+	state.depth = previous.depth + 1
+	return state, true
+}
+
+@(private = "file")
+stage_gesture :: proc(previous: ^Checked_Graph, index, base: ^checker.Syntax_Index, gesture: codec.Draft_Gesture, output: string, streams: commands.Streams, failure: ^Graph_Error, staged: ^Graph_Index, redo: ^Checked_Graph = nil, reverted: ^Checked_Graph = nil) -> (state: ^Checked_Graph, ok: bool) {
+	defer if ok && reverted == nil && len(gesture.splices) == 0 do state.matches_base_projection = same_projection_layout(base, &staged.index)
+	initial := failure^
+	prepared: bool
+	if redo == nil {
+		arena    := &previous.storage.arena
+		touched  := arena.touched
+		state, ok = apply_gesture(previous, index, gesture, output, streams, previous.storage, staged, &prepared, reverted)
+		if !ok && arena.touched > touched do arena^ = os.arena_discard(arena^)
+		if ok || prepared do return
+	}
+	estimated := previous.bytes
+	if redo != nil do estimated = max(estimated, redo.bytes)
+	limit := commands.COMMAND_ARENA_RESERVE
+	size  := min(limit, max(64 * 1024, 4 * estimated))
+
+	for {
+		storage := new_graph_storage(previous.storage, size) or_return
+		// A full segment can report a syntax update failure before semantic validation.
+		failure^  = initial
+		state, ok = apply_gesture(previous, index, gesture, output, streams, storage, staged, &prepared, reverted)
+		if ok do return
+		release_graph_storage(storage, previous.storage)
+		if prepared || size == limit do return
+		// A new gesture can be larger than any gesture used to size this segment.
+		size = limit
+	}
+}
+
+@(private)
+select_pending :: proc(view: ^Projection, target: u64) -> bool {
+	if target == 0 do return true
+
+	for row, position in view.rows {
+		if row.occurrence != target || (row.kind != .Name && row.kind != .Integer) do continue
+		view.selected = position
+		return true
+	}
+
+	return false
+}
+
+release_working_copy :: proc(job: ^Worker) {
+	release_graph_views(job)
+	release_history(job)
+	release_data(job)
+	collections.array_destroy(&job.draft.storage)
+	collections.array_destroy(&job.draft.mailbox)
+	job.restored_description = ""
+	job.restored_field       = {}
+}
+
+@(private)
+release_graph_views :: proc(job: ^Worker) {
+	release_graphs(job)
+
+	for &slot in job.views {
+		collections.array_destroy(&slot.rows)
+		memory.growing_arena_destroy(&slot.storage)
+		memory.growing_arena_destroy(&slot.code_storage)
+	}
+
+	job.views = {}
+	job.view  = {}
+}
+
+@(private)
+release_graphs :: proc(job: ^Worker) {
+	for &slot in job.views {
+		slot.state        = nil
+		slot.code_entries = nil
+		slot.view         = {}
+	}
+
+	database.destroy_session(&job.publications, os.heap_allocator())
+	release_graph_indexes(&job.indexes)
+
+	history.close(&job.working)
+	release_graph_storage(job.graph_tail)
+	job.workspace, job.graph_tail = nil, nil
+	job.dirty      = false
+	job.draft_redo = false
+}
+
+@(private)
+new_graph_arena :: proc() -> (owner: ^memory.Arena, ok: bool) {
+	arena := commands.command_arena_reserve() or_return
+	defer if !ok do commands.command_arena_release(&arena)
+	owner  = memory.arena_allocate(&arena, memory.Arena) or_return
+	owner^ = arena
+	return owner, true
+}
+
+@(private)
+update_graph :: proc(job: ^Worker, scratch: Allocator) -> string {
+	request   := job.request
+	splicing  := splice_edit(request.action)
+	editing   := splicing || request.action == .Rename || request.action == .Replace
+	recording := request.action == .Commit || request.action == .Amend
+	restoring := request.action == .Load && job.resume_draft
+	if error := validate_graph_request(job, editing, recording, restoring); error != "" do return error
+	if request.action == .Save {
+		entry, data, loaded := graph_input(job, scratch)
+		if !loaded do return "Revision unavailable or corrupt."
+		if !objects.write_new(job.output, data, scratch) do return "Cannot create the output. Use a new file name."
+		discard_graph_redo(job, &job.working)
+		job.draft_redo = false
+		job.saved      = entry
+		job.status     = "Copy saved. This session is now read-only."
+		return ""
+	}
+	failure     := Graph_Error {allocator = scratch, message = "Cannot check this graph."}
+	log         := trace.trace_make()
+	diagnostics := job.in_place && (request.action == .Rename || request.action == .Replace)
+	_        = trace.add_sink(&log, {kinds = trace.kind_bit(.Command_Error) | trace.kind_bit(.Diagnostic), receive = graph_error, data = &failure})
+	streams := commands.Streams {trace = &log, graph_diagnostics = diagnostics}
+	// The native editor has its own entry point, outside the compiler driver's startup.
+	previous_run    := checker.run_on_ir
+	previous_modify := checker.run_modify_on_ir
+	defer checker.run_on_ir = previous_run
+	defer checker.run_modify_on_ir = previous_modify
+	checker.run_on_ir        = ir.interpret_run
+	checker.run_modify_on_ir = ir.interpret_run_modify
+	draft    := job.working
+	entry    := job.session.current
+	checkout := request.action == .Load
+	if request.action == .Undo {
+		checkout = !history.undo(&draft)
+	} else if request.action == .Redo {
+		checkout = !history.redo(&draft)
+		if checkout && job.dirty do return "No working change to redo."
+	}
+	if job.in_place && checkout && request.action != .Load do return "No more working changes in this direction."
+	arena := job.workspace
+	fresh := checkout || arena == nil
+	tail: ^Graph_Storage
+	if fresh {
+		reserved: bool
+		tail, reserved = new_graph_storage()
+		if !reserved do return "Cannot reserve graph workspace."
+		arena = &tail.arena
+		draft = {}
+	}
+	accepted := false
+	editing_base, edited: ^Checked_Graph
+	defer {
+		if !accepted {
+			if edited != nil {
+				if edited.storage != editing_base.storage do release_graph_storage(edited.storage, editing_base.storage)
+				else {
+					storage := &edited.storage.arena
+					memory.arena_reset(storage, editing_base.end)
+					storage^ = os.arena_discard(storage^)
+				}
+			}
+			if fresh {
+				history.close(&draft)
+				release_graph_storage(tail)
+			}
+		}
+	}
+	allocator := memory.arena_allocator(arena)
+	data: []u8
+	state: ^Checked_Graph
+	restored: codec.Draft
+	field := request.pending
+	checked: bool
+	fresh_indexes: Graph_Indexes
+	staged: Graph_Index
+	indexes := &fresh_indexes if fresh else &job.indexes
+	defer release_graph_indexes(&fresh_indexes)
+	defer release_graph_index(&staged)
+	if fresh {
+		state = memory.arena_allocate(arena, Checked_Graph) or_else nil
+		if state == nil do return "Cannot allocate the base graph."
+		if job.in_place {
+			data    = objects.read_bounded(job.input, database.MAXIMUM_SIZE, allocator)
+			checked = database.is_database(data)
+			entry   = &job.database_head
+		} else {
+			entry, data, checked = graph_input(job, allocator)
+		}
+		if !checked do return "Revision unavailable or corrupt."
+		if job.in_place {
+			state.graph, checked = checker.read_working_copy(data, job.syntax_digest, arena)
+		} else if request.action == .Load {
+			state.graph, checked = checker.read_frozen_syntax(data, job.syntax_digest, allocator, true)
+		} else {
+			state.graph, checked = checker.read_frozen_syntax(data, string(entry.pin[:]), allocator, true)
+		}
+		if !checked do return "Invalid graph or incorrect trusted digest."
+		if (state.graph.head.draft.sequence != 0) != restoring do return "Use --resume-draft only with a saved draft."
+		if !job.in_place && state.graph.head.operation != (blake3.Digest {}) do return "Open a named database with --in-place."
+		if !check_graph_index(&indexes.base, state, job.output, streams) do return failure.message
+		state.storage  = tail
+		state.end      = memory.arena_mark(arena)
+		draft, checked = history.open(state, os.heap_allocator())
+		if !checked do return "Cannot allocate the working copy."
+		if restoring {
+			decoded := memory.growing_arena_make(os.heap_allocator())
+			defer memory.growing_arena_destroy(&decoded)
+			record := state.graph.head.draft_record
+			error: codec.Error
+			restored, error = codec.decode_draft(record.data, record.key, memory.growing_arena_allocator(&decoded))
+			field = {target = restored.target, text = restored.text, anchor = restored.anchor, caret = restored.caret}
+			if error != .None || !valid_field_selection(field) do return "Cannot restore the draft field."
+			description, description_kept := memory.arena_clone_string(arena, restored.description)
+			text, text_kept := memory.arena_clone_string(arena, field.text)
+			if !description_kept || !text_kept do return "Cannot retain the draft field."
+			restored.description, field.text = description, text
+			state.end = memory.arena_mark(arena)
+
+			for gesture in restored.gestures {
+				previous      := state
+				index         := cached_graph_index(indexes, previous)
+				reverted      := graph_revert_source(&draft, indexes, index, gesture)
+				state, checked = stage_gesture(previous, index, &indexes.base.index, gesture, job.output, streams, &failure, &staged, reverted = reverted)
+				if !checked do return "Cannot replay the saved draft."
+				tail = state.storage
+				if !history.apply(&draft, state) do return "Cannot replay the saved draft."
+				retain_graph_index(indexes, &staged, previous)
+			}
+
+			for position := len(restored.gestures); position > restored.cursor; position -= 1 {
+				if !history.undo(&draft) do return "Cannot restore the draft cursor."
+			}
+
+			state = history.current(&draft)
+		}
+	} else {
+		state = history.current(&draft)
+	}
+	current  := nil if fresh else history.current(&job.working)
+	semantic := cached_graph_index(indexes, state)
+	rebuilt: Graph_Index
+	defer release_graph_index(&rebuilt)
+	if semantic == nil && (editing || recording || !state.matches_base_projection) {
+		previous := cached_graph_index(indexes, current)
+		if previous == nil do previous = &indexes.base.index
+		if !check_graph_index(&rebuilt, state, job.output, streams, previous) do return failure.message
+		semantic = &rebuilt.index
+	}
+	gesture: codec.Draft_Gesture
+	reverted: ^Checked_Graph
+	diverging := editing && history.can_redo(&draft)
+	if request.action == .Splice_Batch {
+		if len(request.splices) == 0 do return "Select at least one subtree."
+		if !visible_splices(job.view, request.declaration, job.session.splice_mode, request.splices, scratch) do return "Select visible subtrees in the active splice mode."
+		gesture.splices = request.splices
+	} else if splicing {
+		change, selected := splice_change(job.view, request, job.session.splice_mode, scratch)
+		if !selected {
+			if request.action == .Move_After do return "Select two statements or two procedure headings in Statements."
+			return "Select a donor expression and a destination expression." if request.action == .Copy_Expression else
+			"Select a statement and, for a copy, a donor statement."
+		}
+		gesture.splices = {change}
+	} else if editing {
+		change, selected := graph_change(job.view, request)
+		if diagnostics && change.id != 0 {
+			if error := replacement_error(change, request.action == .Rename); error != "" do return error
+			if request.action == .Rename && change.id == semantic.entry do return "Cannot rename the entry point."
+		}
+		if !selected do return "Select a declaration or integer and enter a different value."
+		gesture = {id = change.id, replacement = request.text}
+	}
+	if editing {
+		editing_base = state
+		redo: ^Checked_Graph
+		if diverging {
+			states, position := history.checkpoint(&draft)
+			redo = states[position + 1]
+		}
+		reverted       = graph_revert_source(&draft, indexes, semantic, gesture)
+		state, checked = stage_gesture(state, semantic, &indexes.base.index, gesture, job.output, streams, &failure, &staged, redo, reverted)
+		if !checked do return failure.message
+		edited   = state
+		semantic = cached_graph_index(indexes, state) if reverted != nil else &staged.index
+		if semantic == nil do return "Cannot find the checked graph."
+	}
+	// Selection only needs declaration IDs and their positions.
+	layout := semantic if semantic != nil else &indexes.base.index
+	count  := len(layout.bindings.declarations)
+	if count == 0 do return "No indexed declarations in this graph."
+	if !prepare_folds(job, count) do return "Cannot allocate fold state."
+	defer if !accepted && request.action == .Fold do job.session.folded[request.declaration] = !job.session.folded[request.declaration]
+	root := job.session.graph_root
+	mode := job.session.splice_mode
+	selection: u64
+	occurrence := request.occurrence
+	if request.action != .Load {
+		if heading := job.view.headings[request.declaration]; heading >= 0 do selection = job.view.rows[heading].occurrence
+		else if request.action == .Whole_Graph do selection = layout.bindings.declarations[request.declaration].id
+	}
+	if request.action == .Focus {
+		root       = selection
+		occurrence = 0
+	} else if request.action == .Whole_Graph {
+		root = 0
+	} else if request.action == .Statements {
+		mode = .None if mode == .Statement else .Statement
+	} else if request.action == .Expressions {
+		mode = .None if mode == .Expression else .Expression
+	} else if request.action == .Move_After {
+		occurrence = request.donor
+		if selection == request.occurrence do selection = request.donor
+	}
+	target   := job.displayed if recording else 1 - job.displayed
+	slot     := &job.views[target]
+	view     := slot.view
+	reusable := recording || request.action == .Undo || request.action == .Redo
+	code_entries, code_owner := slot.code_entries, slot.code_owner
+	rename_ready := slot.rename_ready
+	code_storage: ^memory.Growing_Arena
+	code_mark: memory.Growing_Arena_Mark
+	defer if !accepted && code_storage != nil do memory.growing_arena_reset(code_storage, code_mark)
+	// A delimiter fold can change after the cached parent was displayed.
+	restore_view := reverted != nil && slot.state == reverted && fold_count(&job.view) == len(job.view.rows)
+	cached_view  := (reusable && slot.state == state) || restore_view
+	if cached_view && fold_count(&view) == len(view.rows) {
+		select_graph_occurrence(&view, layout, root, selection, occurrence)
+	} else {
+		index := semantic
+		projection: checker.Syntax_Index
+		temporary := memory.growing_arena_make(os.heap_allocator())
+		defer memory.growing_arena_destroy(&temporary)
+		if index == nil {
+			projection, checked = projection_index(state, &indexes.base.index, memory.growing_arena_allocator(&temporary))
+			if !checked do return "Cannot display this graph."
+			index = &projection
+		}
+		// Never overwrite the visible buffer if encoding or publication can still fail.
+		if recording {
+			target = 1 - job.displayed
+			slot   = &job.views[target]
+		}
+		slot.state        = nil
+		slot.code_entries = nil
+		slot.view         = {}
+		if slot.storage.backing.procedure == nil do slot.storage = memory.growing_arena_make(os.heap_allocator())
+		memory.growing_arena_clear(&slot.storage)
+		display    := memory.growing_arena_allocator(&slot.storage)
+		previous   := &job.views[job.displayed]
+		code_owner  = previous.code_owner
+		bank       := &job.views[code_owner]
+		reuse_code := !fresh && previous.state != nil && len(previous.code_entries) != 0 && bank.code_storage.total_allocated < bank.code_limit
+		if !reuse_code {
+			// The visible result cannot borrow from this arena.
+			code_owner = 1 - code_owner
+			bank       = &job.views[code_owner]
+			memory.growing_arena_clear(&bank.code_storage)
+		}
+		code_storage = &bank.code_storage
+		if code_storage.backing.procedure == nil do code_storage^ = memory.growing_arena_make(os.heap_allocator())
+		code_mark = memory.growing_arena_mark(code_storage)
+		if !fresh && slot.rows.capacity == 0 && mode == job.session.splice_mode && root == job.session.graph_root {
+			// Start the second buffer at the measured size of the first projection.
+			capacity      := previous.rows.capacity
+			buffer, error := memory.make_slice_non_zeroed(Row, capacity, os.heap_allocator())
+			if error != .None do return "Cannot allocate the display rows."
+			slot.rows = {data = raw_data(buffer), .capacity, allocator = os.heap_allocator()}
+		}
+		stable := memory.growing_arena_allocator(code_storage)
+		// Only the next rename needs to borrow details across display buffers.
+		rename_ready = mode == .None && !reusable && request.action != .Replace
+		code := Graph_Code_Builder { target = slot, allocator = stable, details = stable if rename_ready else display,
+			previous = previous if reuse_code else nil }
+		prepared: bool
+		rename := request.action == .Rename && rename_ready && previous.state == editing_base
+		if rename && reuse_code && previous.rename_ready {
+			// A successful rename checks that the original scalar identities, values and references survive.
+			view, prepared = project_rename(&state.graph, index, root, selection, occurrence, gesture.id, &code, display)
+			if !prepared do return "Cannot display this graph."
+		} else {
+			view, prepared = project_graph(&state.graph, index, job.session.folded, root, selection, occurrence, mode, display, &code)
+			if !prepared do return "Cannot display this graph."
+			view.symbols, prepared = index_symbols(&view, code.details)
+			if !prepared do return "Cannot allocate the symbol index."
+			if rename && fold_count(&previous.view) != len(previous.view.rows) {
+				// Changing display arenas must not reopen folds in unchanged declarations.
+				if !rename_folds(&previous.view, &view, previous.code_entries, code.entries, nil, false, display) do return "Cannot prepare code folds."
+			} else if !prepare_folds_index(&view, display) do return "Cannot prepare code folds."
+		}
+		code_entries = code.entries
+		if !reuse_code do bank.code_limit = 2 * code_storage.total_allocated
+	}
+	if restoring && !select_pending(&view, restored.target) do return "The saved field has no editable target."
+	if recording {
+		if error := record_graph(job, state, streams); error != "" do return error
+
+		// The display owns its text. Keep its code arena live across the next checkout.
+		accepted        = true
+		job.displayed   = target
+		slot.code_owner = code_owner
+		return publish_view(job, view, scratch)
+	}
+	if job.in_place {
+		if request.action == .Load {
+			job.draft_saved = restoring
+			job.restored_description = restored.description
+			job.restored_field       = field
+			_ = copy(job.digest[:], transmute([]u8) job.syntax_digest)
+			entry.number = 1
+		}
+	} else if entry == nil {
+		entry = graph_checkpoint(job, data)
+		if entry == nil do return "Cannot keep the graph revision."
+	} else if checkout && request.action == .Undo {
+		entry.preferred = job.session.current
+	} else if request.action == .Branch {
+		if !navigate(&job.session, .Branch) do return "Revision unavailable."
+		discard_graph_redo(job, &draft)
+	}
+	if editing && !history.apply(&draft, state) do return "Cannot retain the working change."
+	// The old cursor still names the shared prefix, even after its first Redo slot is replaced.
+	if diverging do discard_graph_redo(job, &job.working)
+	accepted = true
+	if fresh && job.workspace != nil do release_graphs(job)
+	retain_graph_index(indexes, &rebuilt, state if reverted != nil else current)
+	retain_graph_index(indexes, &staged, current)
+	if fresh {
+		job.indexes    = fresh_indexes
+		fresh_indexes  = {}
+		job.graph_tail = tail
+	}
+	if editing do job.graph_tail = state.storage
+	if request.action == .Fold || root != job.session.graph_root || mode != job.session.splice_mode {
+		alternate      := &job.views[1 - target]
+		alternate.state = nil
+		alternate.code_entries = nil
+	}
+	slot.state = state
+	slot.view  = view
+	slot.code_entries, slot.code_owner = code_entries, code_owner
+	slot.rename_ready = rename_ready
+	job.displayed     = target
+	job.workspace     = arena
+	job.working       = draft
+	job.dirty         = history.dirty(&draft)
+	job.draft_redo    = history.can_redo(&draft)
+	select_graph_revision(job, entry, state, false)
+	job.session.graph_root  = root
+	job.session.splice_mode = mode
+	return publish_view(job, view, scratch)
+}

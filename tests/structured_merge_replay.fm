@@ -1,0 +1,207 @@
+#module structured_merge_replay
+
+branch :: #import "structured_branch_merge.fm"
+#import "std:encoding/json"
+#import "std:format"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:strings"
+#import "std:testing"
+
+Project :: struct {
+	test:        ^testing.T,
+	folder, pin: string,
+	allocator:   Allocator,
+}
+
+with_database :: proc(test: ^testing.T, run: proc(project: ^Project)) {
+	storage := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&storage)
+	allocator     := memory.growing_arena_allocator(&storage)
+	folder, error := os.make_directory_temp("", "formula-merge-replay-*")
+	if !testing.expect_value(test, error, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+
+	source := `#module app
+main :: proc() -> int {
+	value := 2
+	value -= 1
+	value += 3
+	value *= 5
+	value += 0
+	return value
+}
+`
+	if !testing.expect_value(test, os.write_entire_file(path.join(folder, "main.fm"), transmute([]u8) source), os.Error.None) do return
+	pin, frozen := branch.invoke(test, folder, allocator, 0, "source", "freeze", "main.fm", "--portable", "--database", "-o", branch.INPUT)
+	if !frozen do return
+	project := Project {.test, .folder, .pin, .allocator}
+	run(&project)
+}
+
+select_branch :: proc(project: ^Project, action, name: string) -> bool {
+	project.pin = branch.invoke(project.test, project.folder, project.allocator, 0, "source", action, branch.INPUT,
+		"--in-place", "--syntax-digest", project.pin, "--branch", name) or_return
+	return true
+}
+
+merge_branch :: proc(project: ^Project, name: string, expected: int) -> bool {
+	project.pin = branch.invoke(project.test, project.folder, project.allocator, 0, "source", "merge", branch.INPUT,
+		"--in-place", "--syntax-digest", project.pin, "--branch", name, "--description", "Merge branch") or_return
+	return branch.expect_program(project.test, project.folder, branch.INPUT, project.pin, expected, project.allocator)
+}
+
+copy_update :: proc(project: ^Project, original := "") -> bool {
+	snapshot, anchor := branch.target(project.test, project.folder, project.pin, "statements", "text", "value *= 5", project.allocator) or_return
+	donor := original
+	if donor == "" do _, donor = branch.target(project.test, project.folder, project.pin, "statements", "text", "value += 3", project.allocator) or_return
+	splice := format.to_string("{}=after:{}", anchor, donor, allocator = project.allocator)
+	project.pin = branch.invoke(project.test, project.folder, project.allocator, 0, "source", "edit", branch.INPUT,
+		"--in-place", "--syntax-digest", project.pin, "--base", snapshot, "--splice", splice, "--description", "Copy the update") or_return
+	return true
+}
+
+delete_update :: proc(project: ^Project, text := "value -= 1") -> bool {
+	snapshot, identity := branch.target(project.test, project.folder, project.pin, "statements", "text", text, project.allocator) or_return
+	splice := format.to_string("{}=delete", identity, allocator = project.allocator)
+	project.pin = branch.invoke(project.test, project.folder, project.allocator, 0, "source", "edit", branch.INPUT,
+		"--in-place", "--syntax-digest", project.pin, "--base", snapshot, "--splice", splice, "--description", "Remove the update") or_return
+	return true
+}
+
+additional_update :: proc(project: ^Project, donor: string, previous := "") -> (identity: string, ok: bool) {
+	report := branch.invoke(project.test, project.folder, project.allocator, 0, "source", "show", branch.INPUT,
+		"--syntax-digest", project.pin, "--format", "json") or_return
+	graph, parsed := json.parse(report)
+	if !testing.expect(project.test, parsed.kind == .None, report) do return
+	defer json.destroy(&graph)
+	statements := json.as_array(json.get(graph, "statements") or_else {}) or_else nil
+	originals, retained := 0, 0
+
+	for row in statements {
+		if path.base_name(branch.text_field(row, "path")) != "main.fm" || branch.text_field(row, "text") != "value += 3" do continue
+		current := branch.text_field(row, "id")
+		if !testing.expect(project.test, current != "", "Each addition has a persistent ID") do return
+		if current == donor {
+			originals += 1
+		} else if current == previous {
+			retained += 1
+		} else {
+			if !testing.expect(project.test, identity == "", "Only one additional copy exists") do return
+			identity = strings.clone(current, project.allocator) or_else ""
+		}
+	}
+
+	return identity, testing.expect(project.test, originals == 1 && retained == int(previous != "") && identity != "",
+		"Keep the donor, each previous copy and one distinct additional copy")
+}
+
+@(test)
+merge_same_copy_after_independent_deletion :: proc(test: ^testing.T) {
+	with_database(test, proc(project: ^Project) {
+			_, donor, found := branch.target(project.test, project.folder, project.pin, "statements", "text", "value += 3", project.allocator)
+			if !found || !select_branch(project, "branch", "topic") || !delete_update(project, "value += 0") || !copy_update(project, donor) do return
+			topic, copied := additional_update(project, donor)
+			if !copied || !branch.expect_program(project.test, project.folder, branch.INPUT, project.pin, 23, project.allocator) do return
+
+			if !select_branch(project, "switch", "main") || !copy_update(project, donor) do return
+			main, added := additional_update(project, donor)
+			if !added || !testing.expect_value(project.test, main, topic) do return
+			if !branch.expect_program(project.test, project.folder, branch.INPUT, project.pin, 23, project.allocator) do return
+
+			if !merge_branch(project, "topic", 23) do return
+			merged, kept := additional_update(project, donor)
+			if kept do testing.expect_value(project.test, merged, topic)
+		})
+}
+
+@(test)
+merge_keeps_intentional_second_copy :: proc(test: ^testing.T) {
+	with_database(test, proc(project: ^Project) {
+			_, donor, found := branch.target(project.test, project.folder, project.pin, "statements", "text", "value += 3", project.allocator)
+			if !found || !select_branch(project, "branch", "topic") || !copy_update(project, donor) || !delete_update(project, "value += 0") do return
+			first, copied := additional_update(project, donor)
+			if !copied || !select_branch(project, "switch", "main") || !copy_update(project, donor) || !copy_update(project, donor) do return
+			second, repeated := additional_update(project, donor, first)
+			if !repeated || !merge_branch(project, "topic", 26) do return
+			merged, kept := additional_update(project, donor, first)
+			if kept do testing.expect_value(project.test, merged, second)
+		})
+}
+
+@(test)
+description_amendment_keeps_one_copy :: proc(test: ^testing.T) {
+	with_database(test, proc(project: ^Project) {
+			if !select_branch(project, "branch", "third") || !delete_update(project) || !select_branch(project, "switch", "main") do return
+			_, donor, known := branch.target(project.test, project.folder, project.pin, "statements", "text", "value += 3", project.allocator)
+			if !known || !copy_update(project, donor) || !select_branch(project, "branch", "topic") do return
+			snapshot, _, found := branch.target(project.test, project.folder, project.pin, "expressions", "value", "5", project.allocator)
+			if !found do return
+			amended, edited := branch.invoke(project.test, project.folder, project.allocator, 0, "source", "edit", branch.INPUT,
+				"--in-place", "--syntax-digest", project.pin, "--base", snapshot, "--amend", "--description", "Add three after multiplication")
+			if !edited do return
+			project.pin = amended
+			if !select_branch(project, "switch", "main") || !merge_branch(project, "topic", 23) do return
+			if !select_branch(project, "branch", "repeated") || !copy_update(project, donor) || !merge_branch(project, "third", 31) do return
+			if !select_branch(project, "switch", "main") do return
+			_ = merge_branch(project, "third", 28)
+		})
+}
+
+@(test)
+second_merge_keeps_first_parent_deletion :: proc(test: ^testing.T) {
+	with_database(test, proc(project: ^Project) {
+			if !select_branch(project, "branch", "topic") do return
+			first, edited := branch.edit_integer(project.test, project.folder, project.pin, "3", "4", project.allocator)
+			if !edited do return
+			project.pin = first
+			if !select_branch(project, "switch", "main") || !delete_update(project) || !merge_branch(project, "topic", 30) do return
+
+			if !select_branch(project, "switch", "topic") do return
+			second, changed := branch.edit_integer(project.test, project.folder, project.pin, "5", "6", project.allocator)
+			if !changed do return
+			project.pin = second
+			if !delete_update(project, "value += 0") || !select_branch(project, "switch", "main") || !merge_branch(project, "topic", 36) do return
+
+			if !select_branch(project, "switch", "topic") do return
+			third, changed := branch.edit_integer(project.test, project.folder, project.pin, "2", "7", project.allocator)
+			if !changed do return
+			project.pin = third
+			if !select_branch(project, "switch", "main") do return
+			_ = merge_branch(project, "topic", 66)
+		})
+}
+
+@(test)
+merge_keeps_amended_copy_and_independent_deletion :: proc(test: ^testing.T) {
+	with_database(test, proc(project: ^Project) {
+			if !select_branch(project, "branch", "topic") do return
+			_, original, found := branch.target(project.test, project.folder, project.pin, "expressions", "value", "3", project.allocator)
+			if !found || !copy_update(project) do return
+			report, shown := branch.invoke(project.test, project.folder, project.allocator, 0, "source", "show", branch.INPUT,
+				"--syntax-digest", project.pin, "--format", "json")
+			if !shown do return
+			graph, parsed := json.parse(report)
+			if !testing.expect(project.test, parsed.kind == .None, report) do return
+			defer json.destroy(&graph)
+			expressions := json.as_array(json.get(graph, "expressions") or_else {}) or_else nil
+			copied: string
+
+			for row in expressions {
+				if path.base_name(branch.text_field(row, "path")) != "main.fm" || branch.text_field(row, "value") != "3" do continue
+				identity := branch.text_field(row, "id")
+				if identity == original do continue
+				if !testing.expect(project.test, copied == "", "Only one integer was copied") do return
+				copied = identity
+			}
+
+			if !testing.expect(project.test, copied != "", "Find the new integer by its persistent ID") do return
+			amended, edited := branch.invoke(project.test, project.folder, project.allocator, 0, "source", "edit", branch.INPUT,
+				"--in-place", "--syntax-digest", project.pin, "--base", branch.text_field(graph, "snapshot"), "--amend", "--id", copied, "--set", "8")
+			if !edited do return
+			project.pin = amended
+			if !select_branch(project, "switch", "main") || !delete_update(project) do return
+			_ = merge_branch(project, "topic", 33)
+		})
+}

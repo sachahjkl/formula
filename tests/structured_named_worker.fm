@@ -1,0 +1,624 @@
+#module structured_named_worker
+
+#import "formula:checker"
+#import "formula:commands"
+#import "formula:source_view"
+#import "formula:structured"
+#import "formula:trace"
+#import "std:bytes"
+#import "std:format"
+#import "std:hash/blake3"
+#import "std:lang/source/edit"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:storage/database"
+#import "std:strings"
+#import "std:temporal"
+#import "std:testing"
+
+PROGRAM :: `#module app
+
+main :: proc() -> int {
+	value := 2
+	value += 3
+	value *= 4
+	return value
+}
+`
+
+INPUT :: "root.fms"
+DESCRIPTION :: "Repeat the adjustment"
+REVISED_DESCRIPTION :: "Repeat the adjustment after review"
+
+Reports :: struct {
+	log:  trace.Trace,
+	text: strings.Builder,
+}
+
+receive_artifact :: proc(data: rawptr, record: ^trace.Record) {
+	output := (^Reports)(data)
+	_, _    = strings.builder_write_string(&output.text, (^trace.Artifact)(record.fields).text)
+}
+
+report_streams :: proc(output: ^Reports, allocator: Allocator) -> commands.Streams {
+	output.text = strings.builder_make(0, allocator)
+	_ = trace.add_sink(&output.log, {kinds = trace.kind_bit(.Artifact), receive = receive_artifact, data = output})
+	return {trace = &output.log}
+}
+
+last_report :: proc(output: ^Reports, pin: [2 * blake3.DIGEST_SIZE]u8, count := 0) -> bool {
+	text := strings.to_string(&output.text)
+	if count > 0 && len(text) != count * (len(pin) + 1) do return false
+	return len(text) > len(pin) && text[len(text) - 1] == '\n' && strings.has_suffix(text[:len(text) - 1], string(pin[:]))
+}
+
+@(test)
+report_json_publication :: proc(test: ^testing.T) {
+	storage := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&storage)
+	output: Reports
+	streams       := report_streams(&output, memory.growing_arena_allocator(&storage))
+	streams.format = .Json
+	pin := blake3.digest_hex(blake3.hash("frozen"))
+	commands.report_source_pin(streams, pin)
+	testing.expect_value(test, strings.to_string(&output.text), strings.concatenate({"{\"blake3\":\"", string(pin[:]), "\"}\n"}, memory.growing_arena_allocator(&storage)) or_else "")
+}
+
+run_command :: proc(test: ^testing.T, folder: string, allocator: Allocator, command: []string, expected: int, loc := #caller_location) -> (report: string, ok: bool) {
+	log := path.join(folder, "command-output")
+	output, open_error := os.open(log, {.Create, .Trunc, .Write})
+	if !testing.expect_value(test, open_error, os.Error.None) do return
+	defer _ = os.close(output)
+	child, start_error := os.process_start({
+			.command,
+			working_dir = folder,
+			stdin       = os.null_file,
+			stdout      = output,
+			stderr      = output,
+			kill_tree   = true,
+		})
+	if !testing.expect_value(test, start_error, os.Error.None) do return
+	defer _ = os.process_close(&child)
+	state, wait_error := os.process_wait(&child, 30 * temporal.Second)
+	if !testing.expect_value(test, wait_error, os.Error.None) {
+		_ = os.process_kill(&child)
+		return
+	}
+	data, read_error := os.read_entire_file(log, allocator)
+	if !testing.expect_value(test, read_error, os.Error.None) do return
+	report = strings.trim_space(string(data))
+	return report, testing.expectf(test, state.exit_code == expected, "Expected exit code {}, got {}: {}", expected, state.exit_code, report, loc = loc)
+}
+
+invoke :: proc(test: ^testing.T, folder: string, allocator: Allocator, expected: int, words: ..string, loc := #caller_location) -> (report: string, ok: bool) {
+	compiler, found := os.lookup_env("FORMULA_TEST_BIN")
+	if !testing.expect(test, found && path.is_absolute(compiler), loc = loc) do return
+	command, error := memory.make_slice_non_zeroed(string, len(words) + 1, allocator)
+	if !testing.expect_value(test, error, memory.Allocator_Error.None, loc) do return
+	command[0] = compiler
+	_ = copy(command[1:], words)
+	return run_command(test, folder, allocator, command, expected, loc)
+}
+
+freeze :: proc(test: ^testing.T, folder: string, allocator: Allocator) -> (pin: string, ok: bool) {
+	source := path.join(folder, "main.fm")
+	if !testing.expect_value(test, os.write_entire_file(source, transmute([]u8) PROGRAM), os.Error.None) do return
+	pin, ok = invoke(test, folder, allocator, 0, "source", "freeze", "main.fm", "--portable", "--database", "-o", INPUT)
+	if !ok || !testing.expect(test, len(pin) == 2 * blake3.DIGEST_SIZE, pin) do return "", false
+	return pin, testing.expect_value(test, os.remove(source), os.Error.None)
+}
+
+request :: proc(test: ^testing.T, worker: ^source_view.Worker, action: source_view.Request, allocator: Allocator, loc := #caller_location) -> bool {
+	worker.request = action
+	return testing.expectf(test, source_view.process(worker, allocator) && !worker.failed, "{}: {}", action.action, worker.status, loc = loc)
+}
+
+refuse :: proc(test: ^testing.T, worker: ^source_view.Worker, action: source_view.Request, allocator: Allocator, loc := #caller_location) -> bool {
+	worker.request = action
+	return testing.expectf(test, !source_view.process(worker, allocator) && worker.failed, "{}: {}", action.action, worker.status, loc = loc)
+}
+
+read_database :: proc(test: ^testing.T, file: string, allocator: Allocator) -> (data: []u8, ok: bool) {
+	data, error := os.read_entire_file(file, allocator)
+	return data, testing.expect_value(test, error, os.Error.None) && testing.expect(test, database.is_database(data), file)
+}
+
+expect_unchanged :: proc(test: ^testing.T, worker: ^source_view.Worker, recorded: []u8, allocator: Allocator, loc := #caller_location) -> bool {
+	data, read := read_database(test, worker.input, allocator)
+	return read && testing.expect(test, bytes.equal(data, recorded), "The action must leave the database unchanged", loc)
+}
+
+Generation :: struct {
+	data:  []u8,
+	pin:   [2 * blake3.DIGEST_SIZE]u8,
+	graph: checker.Frozen_Syntax,
+}
+
+read_generation :: proc(test: ^testing.T, file, pin: string, allocator: Allocator, loc := #caller_location) -> (generation: Generation, ok: bool) {
+	generation.data = read_database(test, file, allocator) or_return
+	digest         := blake3.digest_hex(blake3.hash_bytes(generation.data))
+	if !testing.expect_value(test, pin, string(digest[:]), loc) do return
+	generation.pin       = digest
+	generation.graph, ok = checker.read_frozen_syntax(generation.data, pin, allocator)
+	return generation, testing.expect(test, ok, "Open the generation with the reported pin", loc)
+}
+
+find_integer :: proc(view: source_view.Projection, value: u64) -> source_view.Row {
+	for row in view.rows {
+		if row.kind == .Integer && row.value == value do return row
+	}
+
+	return {}
+}
+
+count_statement :: proc(view: source_view.Projection, text: string) -> (count: int) {
+	for row in view.rows {
+		if row.kind == .Statement && row.text == text do count += 1
+	}
+
+	return
+}
+
+@(test)
+publish_named_worker_changes :: proc(test: ^testing.T) {
+	storage := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&storage)
+	allocator     := memory.growing_arena_allocator(&storage)
+	folder, error := os.make_directory_temp("", "formula-named-worker-*")
+	if !testing.expect_value(test, error, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+
+	pin, frozen := freeze(test, folder, allocator)
+	if !frozen do return
+	input := path.join(folder, INPUT)
+	initial, opened := read_generation(test, input, pin, allocator)
+	if !opened do return
+
+	output: Reports
+	streams := report_streams(&output, allocator)
+	winner  := source_view.Worker {.input, in_place = true, syntax_digest = pin, .streams}
+	stale   := source_view.Worker {.input, in_place = true, syntax_digest = pin, .streams}
+	winner.session.history.allocator = allocator
+	stale.session.history.allocator  = allocator
+	defer source_view.release_working_copy(&winner)
+	defer source_view.release_working_copy(&stale)
+	if !request(test, &winner, { action = .Load }, allocator) ||
+	!request(test, &stale, {action = .Load}, allocator) do return
+
+	integer := find_integer(winner.view, 2)
+	if !testing.expect(test, integer.occurrence != 0, "Select the initial value") do return
+	declaration := integer.declaration
+	commit      := source_view.Request {action = .Commit, .declaration, description = DESCRIPTION}
+	if !refuse(test, &winner, commit, allocator) do return
+	if !expect_unchanged(test, &winner, initial.data, allocator) do return
+
+	if !request(test, &stale, { action = .Replace, .declaration, occurrence = integer.occurrence, text = "5" }, allocator) do return
+	if !request(test, &winner, { action = .Statements, .declaration }, allocator) do return
+	donor, anchor: u64
+
+	for row in winner.view.rows {
+		if row.kind != .Statement || row.declaration != declaration do continue
+		if row.text == "value += 3" do donor = row.occurrence
+		if row.text == "value *= 4" do anchor = row.occurrence
+	}
+
+	if !testing.expect(test, donor != 0 && anchor != 0, "Select the donor and anchor") do return
+	if !request(test, &winner, { action = .Insert_After, .declaration, occurrence = anchor, .donor }, allocator) do return
+	if !testing.expect(test, winner.dirty && count_statement(winner.view, "value += 3") == 2, "Insert a statement in the draft") do return
+	if !refuse(test, &winner, { action = .Commit, .declaration }, allocator) do return
+	if !testing.expect(test, winner.dirty, "Keep the draft after refusing an empty description") do return
+	if !expect_unchanged(test, &winner, initial.data, allocator) do return
+
+	undo := source_view.Request {action = .Undo, .declaration}
+	redo := source_view.Request {action = .Redo, .declaration}
+	if !request(test, &winner, undo, allocator) do return
+	if !testing.expect(test, !winner.dirty && count_statement(winner.view, "value += 3") == 1, "Undo the insertion locally") do return
+	if !refuse(test, &winner, undo, allocator) || !expect_unchanged(test, &winner, initial.data, allocator) do return
+	if !request(test, &winner, redo, allocator) do return
+	if !testing.expect(test, winner.dirty && count_statement(winner.view, "value += 3") == 2, "Redo the insertion locally") do return
+	if !refuse(test, &winner, redo, allocator) || !expect_unchanged(test, &winner, initial.data, allocator) do return
+
+	if !request(test, &winner, commit, allocator) do return
+	if !testing.expect(test, last_report(&output, winner.digest, 1), "Report the first committed digest once") do return
+	first, committed := read_generation(test, input, string(winner.digest[:]), allocator)
+	if !committed do return
+	journal := edit.Splice {id = anchor, .donor, kind = .After}
+	head    := first.graph.head
+	if !testing.expect(test, !winner.dirty && first.pin != initial.pin && head.change.id != (blake3.Digest {}) &&
+		head.change.description == DESCRIPTION && head.revision.parent == initial.graph.head.address,
+		"Commit a named child of the initial generation") do return
+	if !testing.expect(test, len(first.graph.splices) == 1 && first.graph.splices[0] == journal, "Record the insertion journal") do return
+	if !refuse(test, &winner, undo, allocator) || !expect_unchanged(test, &winner, first.data, allocator) do return
+
+	if !refuse(test, &stale, commit, allocator) do return
+	if !refuse(test, &stale, { action = .Load }, allocator) do return
+	if !testing.expect(test, stale.dirty && stale.digest == initial.pin && find_integer(stale.view, 5).occurrence == integer.occurrence,
+		"Keep the stale draft and its pin after a refused commit") do return
+	if !request(test, &stale, undo, allocator) do return
+	if !testing.expect(test, stale.publication_error != "" && stale.status == stale.publication_error, "Keep the conflict visible after Undo") do return
+	if !testing.expect(test, !stale.dirty && find_integer(stale.view, 2).occurrence == integer.occurrence, "Undo the retained edit") do return
+	if !request(test, &stale, redo, allocator) do return
+	if !refuse(test, &stale, commit, allocator) do return
+	if !testing.expect(test, stale.dirty && find_integer(stale.view, 5).occurrence == integer.occurrence, "Redo the retained edit") do return
+	if !expect_unchanged(test, &stale, first.data, allocator) do return
+	if !testing.expect(test, last_report(&output, winner.digest, 1), "A failed publication must not report a digest") do return
+
+	if !request(test, &winner, { action = .Replace, .declaration, occurrence = integer.occurrence, text = "9" }, allocator) do return
+	if !expect_unchanged(test, &winner, first.data, allocator) do return
+	if !request(test, &winner, { action = .Amend, .declaration }, allocator) do return
+	if !testing.expect(test, last_report(&output, winner.digest, 2), "Report the amended digest once") do return
+	second, amended := read_generation(test, input, string(winner.digest[:]), allocator)
+	if !amended do return
+	if !testing.expect(test, !winner.dirty && second.pin != first.pin && second.graph.head.address != head.address &&
+		second.graph.head.revision.parent == head.revision.parent && second.graph.head.change == head.change,
+		"Amend the code and retain the parent, ID and description") do return
+	if !testing.expect(test, len(second.graph.splices) == 1 && second.graph.splices[0] == journal,
+		"Retain the insertion journal when amending a scalar") do return
+
+	source_view.release_working_copy(&winner)
+	reopened := source_view.Worker {.input, output = "", in_place = true, syntax_digest = string(winner.digest[:])}
+	reopened.session.history.allocator = allocator
+	defer source_view.release_working_copy(&reopened)
+	if !request(test, &reopened, { action = .Load }, allocator) do return
+	if !testing.expect(test, find_integer(reopened.view, 9).occurrence == integer.occurrence, "Restore the amended integer on restart") do return
+	if !request(test, &reopened, { action = .Replace, .declaration, occurrence = integer.occurrence, text = "10" }, allocator) do return
+	if !request(test, &reopened, { action = .Amend, .declaration, description = REVISED_DESCRIPTION }, allocator) do return
+	final, published := read_generation(test, input, string(reopened.digest[:]), allocator)
+	if !published do return
+	if !testing.expect(test, !reopened.dirty && final.pin != second.pin && final.graph.head.address != second.graph.head.address &&
+		final.graph.head.revision.parent == head.revision.parent && final.graph.head.change.id == head.change.id &&
+		final.graph.head.change.description == REVISED_DESCRIPTION && find_integer(reopened.view, 10).occurrence == integer.occurrence,
+		"Amend after restart with the same parent and ID") do return
+	if !testing.expect(test, len(final.graph.splices) == 1 && final.graph.splices[0] == journal,
+		"Retain the insertion journal after restart") do return
+
+	// An amendment replaces a logical revision but preserves every physical generation.
+	current := final
+
+	for previous in Generation.[second, first, initial] {
+		prefix, restored := database.previous(current.data, string(current.pin[:]))
+		if !testing.expect(test, restored && bytes.equal(prefix, previous.data), "Restore the exact previous database generation") do return
+		current = previous
+	}
+}
+
+expect_published_program :: proc(test: ^testing.T, folder: string, initial, saved: Generation, allocator: Allocator) -> bool {
+	// Invalid pending text must not affect builds of the published head.
+	pin      := string(saved.pin[:])
+	program  := "published.exe"
+	_, built := invoke(test, folder, allocator, 0, "build", INPUT, "--syntax-digest", pin, "-o", program)
+	if !built do return false
+	_, ran := run_command(test, folder, allocator, {path.join(folder, program)}, 20)
+	if !ran do return false
+	report, inspected := invoke(test, folder, allocator, 0, "source", "inspect", INPUT, "--syntax-digest", pin, "--format", "json")
+	revision := blake3.digest_hex(initial.graph.head.address)
+	if !inspected || !testing.expect(test, strings.contains(report, string(revision[:])), report) do return false
+	previous := "before.fms"
+	if !testing.expect_value(test, os.write_entire_file(path.join(folder, previous), initial.data), os.Error.None) do return false
+	_, before := invoke(test, folder, allocator, 0, "source", "export", previous, "--syntax-digest", string(initial.pin[:]), "-o", "before")
+	_, after  := invoke(test, folder, allocator, 0, "source", "export", INPUT, "--syntax-digest", pin, "-o", "after")
+	if !before || !after do return false
+	original, original_error := os.read_entire_file(path.join(folder, "before/main.fm"), allocator)
+	exported, export_error   := os.read_entire_file(path.join(folder, "after/main.fm"), allocator)
+	return testing.expect_value(test, original_error, os.Error.None) && testing.expect_value(test, export_error, os.Error.None) &&
+	testing.expect(test, bytes.equal(original, exported), "Saving a draft leaves the published export unchanged")
+}
+
+amend_and_discard_draft :: proc(test: ^testing.T, folder: string, job: ^source_view.Worker, base: Generation, integer: source_view.Row, allocator: Allocator) {
+	input       := job.input
+	declaration := integer.declaration
+	replace     := source_view.Request {action = .Replace, .declaration, occurrence = integer.occurrence, text = "10"}
+	save        := source_view.Request {action = .Save_Draft, .declaration, description = REVISED_DESCRIPTION}
+	if !request(test, job, replace, allocator) || !request(test, job, save, allocator) do return
+	saved, opened := read_generation(test, input, string(job.digest[:]), allocator)
+	if !opened do return
+	if !testing.expect(test, job.dirty && job.draft_saved && saved.pin != base.pin && saved.graph.head.address == base.graph.head.address,
+		"Save a draft on the named head") do return
+	source_view.release_working_copy(job)
+
+	pin     := string(saved.pin[:])
+	resumed := source_view.Worker {.input, output = "", in_place = true, syntax_digest = pin, resume_draft = true}
+	stale   := source_view.Worker {.input, output = "", in_place = true, syntax_digest = pin, resume_draft = true}
+	resumed.session.history.allocator = allocator
+	stale.session.history.allocator   = allocator
+	defer source_view.release_working_copy(&resumed)
+	defer source_view.release_working_copy(&stale)
+	if !request(test, &resumed, { action = .Load }, allocator) || !request(test, &stale, { action = .Load }, allocator) do return
+	if !testing.expect(test, resumed.dirty && resumed.draft_saved && resumed.restored_description == REVISED_DESCRIPTION &&
+		find_integer(resumed.view, 10).occurrence == integer.occurrence, "Resume the draft on the named head") do return
+
+	replace.text = "11"
+	if !request(test, &stale, replace, allocator) do return
+	replace.text = "12"
+	if !request(test, &resumed, replace, allocator) || !request(test, &resumed, save, allocator) do return
+	successor, advanced := read_generation(test, input, string(resumed.digest[:]), allocator)
+	if !advanced do return
+	if !testing.expect(test, successor.pin != saved.pin && successor.graph.head.address == saved.graph.head.address,
+		"Advance the draft without changing the named head") do return
+	if !refuse(test, &stale, save, allocator) do return
+	if !testing.expect(test, stale.dirty && stale.draft_saved && stale.digest == saved.pin &&
+		find_integer(stale.view, 11).occurrence == integer.occurrence, "Retain the stale draft after a refused save") do return
+	if !expect_unchanged(test, &stale, successor.data, allocator) do return
+
+	if !request(test, &resumed, { action = .Amend, .declaration, description = resumed.restored_description }, allocator) do return
+	amended, published := read_generation(test, input, string(resumed.digest[:]), allocator)
+	if !published do return
+	before := base.graph.head
+	after  := amended.graph.head
+	if !testing.expect(test, !resumed.dirty && !resumed.draft_saved && amended.pin != successor.pin && after.address != before.address &&
+		after.revision.parent == before.revision.parent && after.change.id == before.change.id &&
+		after.change.description == REVISED_DESCRIPTION, "Consume the saved draft by amending the named head") do return
+
+	replace.text = "11"
+	if !request(test, &resumed, replace, allocator) || !request(test, &resumed, save, allocator) do return
+	pending, recorded := read_generation(test, input, string(resumed.digest[:]), allocator)
+	if !recorded do return
+	_, refused := invoke(test, folder, allocator, 1, "source", "discard-draft", INPUT, "--in-place", "--syntax-digest", string(saved.pin[:]))
+	if !refused || !expect_unchanged(test, &resumed, pending.data, allocator) do return
+	discard_pin, discarded := invoke(test, folder, allocator, 0, "source", "discard-draft", INPUT, "--in-place", "--syntax-digest", string(pending.pin[:]))
+	if !discarded do return
+	cleared, verified := read_generation(test, input, discard_pin, allocator)
+	if !verified do return
+	if !testing.expect(test, cleared.pin != pending.pin && cleared.graph.head.address == amended.graph.head.address &&
+		cleared.graph.head.change == amended.graph.head.change, "Discard only the draft and report the new pin") do return
+
+	clean := source_view.Worker {.input, output = "", in_place = true, syntax_digest = discard_pin}
+	clean.session.history.allocator = allocator
+	defer source_view.release_working_copy(&clean)
+	if !request(test, &clean, { action = .Load }, allocator) do return
+	testing.expect(test, !clean.dirty && !clean.draft_saved && find_integer(clean.view, 12).occurrence == integer.occurrence,
+		"Open the published value after discard without resuming a draft")
+}
+
+@(test)
+save_after_publication :: proc(test: ^testing.T) {
+	storage := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&storage)
+	allocator     := memory.growing_arena_allocator(&storage)
+	folder, error := os.make_directory_temp("", "formula-save-again-*")
+	if !testing.expect_value(test, error, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	pin, frozen := freeze(test, folder, allocator)
+	if !frozen do return
+	input := path.join(folder, INPUT)
+	job   := source_view.Worker {.input, in_place = true, syntax_digest = pin}
+	job.session.history.allocator = allocator
+	defer source_view.release_working_copy(&job)
+	if !request(test, &job, { action = .Load }, allocator) do return
+	integer     := find_integer(job.view, 2)
+	declaration := integer.declaration
+	replace     := source_view.Request {action = .Replace, .declaration, occurrence = integer.occurrence, text = "6"}
+	if !request(test, &job, replace, allocator) do return
+	if !request(test, &job, { action = .Commit, .declaration, description = DESCRIPTION }, allocator) do return
+	first, opened := read_generation(test, input, string(job.digest[:]), allocator)
+	if !opened do return
+
+	// The first save reloads the published graph. No local edit owns it yet.
+	save := source_view.Request {action = .Save_Draft, .declaration, pending = {target = integer.occurrence, text = "6x"}}
+	if !request(test, &job, save, allocator) do return
+	replace.text = "7"
+	if !request(test, &job, replace, allocator) do return
+	save.pending = {}
+	if !request(test, &job, save, allocator) do return
+	if !request(test, &job, { action = .Undo, .declaration }, allocator) do return
+	if !request(test, &job, save, allocator) do return
+	if !request(test, &job, { action = .Redo, .declaration }, allocator) do return
+	if !request(test, &job, save, allocator) do return
+	last, checked := read_generation(test, input, string(job.digest[:]), allocator)
+	if !checked || !testing.expect(test, last.graph.head.draft.sequence == 4 && last.graph.head.address == first.graph.head.address) do return
+	other := source_view.Worker {.input, in_place = true, resume_draft = true, syntax_digest = string(last.pin[:])}
+	other.session.history.allocator = allocator
+	defer source_view.release_working_copy(&other)
+	if !request(test, &other, { action = .Load }, allocator) do return
+	if !request(test, &job, { action = .Amend, .declaration }, allocator) do return
+	amended, verified := read_generation(test, input, string(job.digest[:]), allocator)
+	if !verified do return
+	if !refuse(test, &other, save, allocator) || !expect_unchanged(test, &other, amended.data, allocator) do return
+	if !testing.expect(test, other.publication_error != "" && other.dirty && other.digest == last.pin) do return
+	testing.expect(test, amended.graph.head.draft.sequence == 0 && amended.graph.head.change == first.graph.head.change &&
+		amended.graph.head.revision.parent == first.graph.head.revision.parent && find_integer(job.view, 7).occurrence == integer.occurrence)
+}
+
+@(test)
+resume_empty_field_after_interrupted_save :: proc(test: ^testing.T) {
+	storage := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&storage)
+	allocator     := memory.growing_arena_allocator(&storage)
+	folder, error := os.make_directory_temp("", "formula-empty-field-*")
+	if !testing.expect_value(test, error, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	pin, frozen := freeze(test, folder, allocator)
+	if !frozen do return
+	input := path.join(folder, INPUT)
+	job   := source_view.Worker {.input, in_place = true, syntax_digest = pin}
+	job.session.history.allocator = allocator
+	defer source_view.release_working_copy(&job)
+	if !request(test, &job, { action = .Load }, allocator) do return
+	integer := find_integer(job.view, 2)
+	if !testing.expect(test, integer.occurrence != 0) do return
+	save := source_view.Request {action = .Save_Draft, declaration = integer.declaration, pending = {target = integer.occurrence}}
+	if !request(test, &job, save, allocator) do return
+	first := job.digest
+	if !testing.expect(test, !job.dirty && !job.draft_redo && job.draft_saved && !job.can_amend) do return
+	save.pending.text   = "é"
+	save.pending.anchor = 1
+	if !refuse(test, &job, save, allocator) do return
+	save.pending.anchor = 0
+	save.pending.text   = "3x"
+	hidden := path.join(folder, "moved.fms")
+	if !testing.expect_value(test, os.rename(input, hidden), os.Error.None) do return
+	if !refuse(test, &job, save, allocator) do return
+	if !testing.expect(test, job.publication_error == "" && job.digest == first) do return
+	if !testing.expect_value(test, os.rename(hidden, input), os.Error.None) do return
+	if !request(test, &job, save, allocator) do return
+	data, opened := read_database(test, input, allocator)
+	if !opened do return
+	// Lose the last publication word. Only the earlier pin authorizes recovery.
+	if !testing.expect_value(test, os.write_entire_file(input, data[:len(data) - 4]), os.Error.None) do return
+	_, refused := invoke(test, folder, allocator, 1, "source", "recover", INPUT, "--syntax-digest", string(job.digest[:]), "-o", "failed.fms")
+	if !refused do return
+	_, recovered := invoke(test, folder, allocator, 0, "source", "recover", INPUT, "--syntax-digest", string(first[:]), "-o", "recovered.fms")
+	if !recovered do return
+	resumed := source_view.Worker {input = path.join(folder, "recovered.fms"), in_place = true, resume_draft = true, syntax_digest = string(first[:])}
+	resumed.session.history.allocator = allocator
+	defer source_view.release_working_copy(&resumed)
+	if !request(test, &resumed, { action = .Load }, allocator) do return
+	testing.expect(test, resumed.restored_field.target == integer.occurrence && resumed.restored_field.text == "" &&
+		resumed.view.rows[resumed.view.selected].occurrence == integer.occurrence && !resumed.dirty && !resumed.can_amend)
+}
+
+@(test)
+resume_copied_integer :: proc(test: ^testing.T) {
+	storage := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&storage)
+	allocator     := memory.growing_arena_allocator(&storage)
+	folder, error := os.make_directory_temp("", "formula-copy-field-*")
+	if !testing.expect_value(test, error, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	pin, frozen := freeze(test, folder, allocator)
+	if !frozen do return
+	input := path.join(folder, INPUT)
+	job   := source_view.Worker {.input, in_place = true, syntax_digest = pin}
+	job.session.history.allocator = allocator
+	defer source_view.release_working_copy(&job)
+	if !request(test, &job, { action = .Load }, allocator) do return
+	original    := find_integer(job.view, 3)
+	declaration := original.declaration
+	if !request(test, &job, { action = .Statements, .declaration }, allocator) do return
+	insert := source_view.Request {action = .Insert_After, .declaration}
+
+	for row in job.view.rows {
+		if row.kind != .Statement do continue
+		if row.text == "value += 3" do insert.donor = row.occurrence
+		if row.text == "value *= 4" do insert.occurrence = row.occurrence
+	}
+
+	if !request(test, &job, insert, allocator) do return
+	copied: u64
+
+	for row in job.view.rows {
+		if row.kind == .Integer && row.value == 3 && row.occurrence != original.occurrence do copied = row.occurrence
+	}
+
+	if !testing.expect(test, copied != 0 && original.occurrence != 0) do return
+	if !request(test, &job, { action = .Replace, .declaration, occurrence = copied, text = "17" }, allocator) do return
+	if !request(test, &job, { action = .Save_Draft, .declaration, description = DESCRIPTION }, allocator) do return
+	saved := job.digest
+	source_view.release_working_copy(&job)
+	resumed := source_view.Worker {.input, in_place = true, resume_draft = true, syntax_digest = string(saved[:])}
+	resumed.session.history.allocator = allocator
+	defer source_view.release_working_copy(&resumed)
+	if !request(test, &resumed, { action = .Load }, allocator) do return
+	if !testing.expect(test, find_integer(resumed.view, 17).occurrence == copied && find_integer(resumed.view, 3).occurrence == original.occurrence) do return
+	if !request(test, &resumed, { action = .Commit, .declaration, description = DESCRIPTION }, allocator) do return
+	if !testing.expect(test, !resumed.dirty && !resumed.draft_saved && resumed.digest != saved) do return
+	committed, opened := read_generation(test, input, string(resumed.digest[:]), allocator)
+	if !opened do return
+	if !testing.expect(test, len(committed.graph.splices) == 1) do return
+	child := source_view.Worker {.input, in_place = true, syntax_digest = string(committed.pin[:])}
+	child.session.history.allocator = allocator
+	defer source_view.release_working_copy(&child)
+	if !request(test, &child, { action = .Load }, allocator) do return
+	if !testing.expect(test, find_integer(child.view, 17).occurrence == copied) do return
+	if !request(test, &child, { action = .Replace, .declaration, occurrence = copied, text = "19" }, allocator) do return
+	if !request(test, &child, { action = .Amend, .declaration }, allocator) do return
+	amended, verified := read_generation(test, input, string(child.digest[:]), allocator)
+	if !verified do return
+	testing.expect(test, amended.graph.head.change == committed.graph.head.change &&
+		amended.graph.head.revision.parent == committed.graph.head.revision.parent &&
+		len(amended.graph.splices) == 1 && amended.graph.splices[0] == committed.graph.splices[0])
+	_, built := invoke(test, folder, allocator, 0, "build", INPUT, "--syntax-digest", string(child.digest[:]), "-o", "copied.exe")
+	if built do _, _ = run_command(test, folder, allocator, { path.join(folder, "copied.exe") }, 39)
+}
+
+@(test)
+resume_saved_worker_draft :: proc(test: ^testing.T) {
+	storage := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&storage)
+	allocator     := memory.growing_arena_allocator(&storage)
+	folder, error := os.make_directory_temp("", "formula-worker-draft-*")
+	if !testing.expect_value(test, error, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+
+	pin, frozen := freeze(test, folder, allocator)
+	if !frozen do return
+	input := path.join(folder, INPUT)
+	initial, opened := read_generation(test, input, pin, allocator)
+	if !opened do return
+
+	job := source_view.Worker {.input, output = "", in_place = true, syntax_digest = pin}
+	job.session.history.allocator = allocator
+	defer source_view.release_working_copy(&job)
+	if !request(test, &job, { action = .Load }, allocator) do return
+	integer := find_integer(job.view, 2)
+	if !testing.expect(test, integer.occurrence != 0, "Select the initial value") do return
+	declaration := integer.declaration
+	if !request(test, &job, { action = .Replace, .declaration, occurrence = integer.occurrence, text = "9" }, allocator) do return
+	if !request(test, &job, { action = .Statements, .declaration }, allocator) do return
+	donor, anchor: u64
+
+	for row in job.view.rows {
+		if row.kind != .Statement || row.declaration != declaration do continue
+		if row.text == "value += 3" do donor = row.occurrence
+		if row.text == "value *= 4" do anchor = row.occurrence
+	}
+
+	if !testing.expect(test, donor != 0 && anchor != 0, "Select the donor and anchor") do return
+	if !request(test, &job, { action = .Insert_After, .declaration, occurrence = anchor, .donor }, allocator) do return
+	if !request(test, &job, { action = .Undo, .declaration }, allocator) do return
+	field := source_view.Pending_Field {target = integer.occurrence, text = "12x", anchor = 1, caret = 3}
+	save  := source_view.Request {action = .Save_Draft, .declaration, description = DESCRIPTION, pending = field}
+	if !request(test, &job, save, allocator) do return
+	if !testing.expect(test, job.dirty && job.draft_redo && job.draft_saved && job.digest != initial.pin,
+		"Save the draft and preserve the cursor and Redo") do return
+	saved, opened_draft := read_generation(test, input, string(job.digest[:]), allocator)
+	if !opened_draft do return
+	if !testing.expect(test, saved.graph.head.address == initial.graph.head.address, "Save a draft without publishing a revision") do return
+	if !expect_published_program(test, folder, initial, saved, allocator) do return
+
+	change := format.to_string("{}=13", integer.occurrence, allocator = allocator)
+	base   := blake3.digest_hex(structured.snapshot_digest(saved.data))
+	diagnostic, refused := invoke(test, folder, allocator, 1, "source", "edit", INPUT, "--in-place", "--syntax-digest", string(saved.pin[:]),
+		"--base", string(base[:]), "--change", change, "--description", "Bypass the saved draft")
+	if !refused || !testing.expect(test, strings.contains(diagnostic, "saved draft"), diagnostic) do return
+	if !expect_unchanged(test, &job, saved.data, allocator) do return
+	source_view.release_working_copy(&job)
+
+	saved_pin := string(saved.pin[:])
+	blocked   := source_view.Worker {.input, output = "", in_place = true, syntax_digest = saved_pin}
+	blocked.session.history.allocator = allocator
+	defer source_view.release_working_copy(&blocked)
+	if !refuse(test, &blocked, { action = .Load }, allocator) do return
+	if !testing.expect(test, blocked.session.current == nil && len(blocked.view.rows) == 0, "Require an explicit resume request") do return
+
+	resumed := source_view.Worker {.input, output = "", in_place = true, syntax_digest = saved_pin, resume_draft = true}
+	resumed.session.history.allocator = allocator
+	defer source_view.release_working_copy(&resumed)
+	if !request(test, &resumed, { action = .Load }, allocator) do return
+	if !testing.expect(test, resumed.draft_saved && resumed.dirty && resumed.draft_redo && resumed.digest == saved.pin &&
+		resumed.restored_description == DESCRIPTION && resumed.restored_field == field &&
+		find_integer(resumed.view, 9).occurrence == integer.occurrence, "Restore the field, description and checked draft at the saved cursor") do return
+	if !request(test, &resumed, { action = .Statements, .declaration }, allocator) do return
+	if !testing.expect_value(test, count_statement(resumed.view, "value += 3"), 1) do return
+	if !request(test, &resumed, { action = .Redo, .declaration }, allocator) do return
+	if !testing.expect(test, resumed.dirty && !resumed.draft_redo && count_statement(resumed.view, "value += 3") == 2,
+		"Redo the restored insertion") do return
+	if !expect_unchanged(test, &resumed, saved.data, allocator) do return
+
+	if !request(test, &resumed, save, allocator) do return
+	successor, saved_again := read_generation(test, input, string(resumed.digest[:]), allocator)
+	if !saved_again do return
+	if !testing.expect(test, resumed.draft_saved && successor.pin != saved.pin && successor.graph.head.address == initial.graph.head.address,
+		"Save a successor draft with the same published head") do return
+	if !request(test, &resumed, { action = .Commit, .declaration, description = DESCRIPTION }, allocator) do return
+	committed, published := read_generation(test, input, string(resumed.digest[:]), allocator)
+	if !published do return
+	if !testing.expect(test, !resumed.dirty && !resumed.draft_saved && committed.pin != successor.pin &&
+		committed.graph.head.revision.parent == initial.graph.head.address && committed.graph.head.change.description == DESCRIPTION &&
+		find_integer(resumed.view, 9).occurrence == integer.occurrence, "Commit the checked draft without applying the pending field") do return
+	journal := edit.Splice {id = anchor, .donor, kind = .After}
+	if !testing.expect(test, len(committed.graph.splices) == 1 && committed.graph.splices[0] == journal, "Publish the redone insertion") do return
+
+	amend_and_discard_draft(test, folder, &resumed, committed, integer, allocator)
+}

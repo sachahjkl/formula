@@ -1,0 +1,186 @@
+#module source_view
+
+#import "std:collections"
+#import "std:lang/source/query"
+#import "std:memory"
+#import "std:os"
+#import "std:sort"
+#import "std:strings"
+
+@(private)
+data_digest_less :: proc(left, right: Data_Object) -> bool {
+	return strings.compare(string(left.digest[:]), string(right.digest[:])) < 0
+}
+
+@(private = "file")
+data_code_less :: proc(left, right: Data_Declaration) -> bool {
+	return left.occurrence < right.occurrence
+}
+
+@(private)
+data_code_slot :: proc(view: ^Projection, occurrence: u64) -> int {
+	slot := sort.lower_bound(view.declarations, Data_Declaration {.occurrence}, data_code_less)
+	if slot == len(view.declarations) || view.declarations[slot].occurrence != occurrence do return -1
+	return slot
+}
+
+@(private = "file")
+data_prefix :: proc(request: ^Data_Request) -> (prefix: string, ok: bool) {
+	if request.prefix_length > len(request.prefix) do return
+	hex := request.prefix[:request.prefix_length]
+
+	for &value in hex {
+		if value >= 'A' && value <= 'F' do value += 'a' - 'A'
+		if (value < '0' || value > '9') && (value < 'a' || value > 'f') do return
+	}
+
+	return string(hex), true
+}
+
+@(private = "file")
+file_code_targets :: proc(view: ^Projection, count: int, allocator: Allocator) -> (targets: []u64, ok: bool) {
+	rows, error := memory.make_slice(u64, count, allocator)
+	if error != .None do return
+
+	for declaration in view.declarations {
+		file := declaration.file
+		if file <= 0 || file >= len(rows) do continue
+		if rows[file] == 0 do rows[file] = declaration.occurrence
+	}
+
+	return rows, true
+}
+
+@(private = "file")
+object_code_slot :: proc(view: ^Projection, object: ^Data_Object, selected: u64, file_occurrences: []u64) -> int {
+	slot := -1
+
+	for root in object.roots {
+		candidate := data_code_slot(view, root)
+		if candidate < 0 do continue
+		if root == selected do return candidate
+		if slot < 0 do slot = candidate
+	}
+
+	if len(object.roots) == 0 && object.file != 0 {
+		selected_slot := data_code_slot(view, selected)
+		if selected_slot >= 0 && view.declarations[selected_slot].file == object.file do return selected_slot
+		return data_code_slot(view, file_occurrences[object.file])
+	}
+	return slot
+}
+
+@(private = "file")
+build_data_reply :: proc(job: ^Worker, request: Data_Request, catalog: ^Data_Catalog, reply: ^Data_View, allocator: Allocator) -> string {
+	reply.total = len(catalog.objects)
+	reply.roles, reply.role_names, reply.file_names = catalog.roles, catalog.role_names, catalog.file_names
+
+	for role, index in catalog.roles {
+		if role.role == request.role do reply.role_index = index
+	}
+
+	role_filter        := catalog.roles[reply.role_index].role
+	targets, allocated := file_code_targets(&job.view, len(catalog.file_names), allocator)
+	if !allocated do return "Cannot allocate data file links."
+	reply.file_occurrences = targets
+
+	file := request.file_number
+	if file == 0 && request.occurrence != 0 {
+		slot := data_code_slot(&job.view, request.occurrence)
+		if slot < 0 do return "Select a declaration with an active data file."
+		file = job.view.declarations[slot].file
+	}
+	if file < 0 || file >= len(catalog.file_names) do return "Select a file in the active catalogue."
+	reply.file_index = file
+	prefix, valid   := data_prefix(&request)
+	if !valid do return "Enter at most 64 hexadecimal digits."
+
+	names, failure := memory.make_slice(string, len(job.view.declarations), allocator)
+	if failure != .None do return "Cannot allocate data symbol names."
+	begin := 0
+	if prefix != "" {
+		key: Data_Object
+		_     = copy(key.digest[:], transmute([]u8) prefix)
+		begin = sort.lower_bound(catalog.objects, key, data_digest_less)
+	}
+	rows := collections.array_make(Data_Row, len(catalog.objects) if prefix == "" && file == 0 && role_filter == 0 else 0, allocator)
+	digest_selection := -1
+	selected_exact   := false
+
+	for &object in catalog.objects[begin:] {
+		digest := string(object.digest[:])
+		if !strings.has_prefix(digest, prefix) do break
+		role := object.summary.role
+		if (file != 0 && object.file != file) || (role_filter != 0 && role != role_filter) do continue
+		if digest == string(request.selected_digest[:]) do digest_selection = rows.count
+		slot := object_code_slot(&job.view, &object, request.selected_occurrence, targets)
+		row := Data_Row {
+			.digest, role_name = query.object_role_name(role), .role, declaration = slot,
+			stored_bytes = object.summary.stored_bytes, logical_bytes = object.summary.logical_bytes,
+		}
+		if object.file != 0 do row.file = catalog.file_names[object.file]
+		if slot >= 0 {
+			row.occurrence = job.view.declarations[slot].occurrence
+			if len(object.roots) != 0 {
+				if names[slot] == "" {
+					names[slot], failure = strings.clone(job.view.declarations[slot].name, allocator)
+					if failure != .None do return "Cannot copy a data symbol name."
+				}
+				row.name = names[slot]
+			}
+			if row.occurrence == request.selected_occurrence && (reply.selected < 0 || (!selected_exact && len(object.roots) != 0)) {
+				reply.selected = rows.count
+				selected_exact = len(object.roots) != 0
+			}
+		}
+		if collections.array_append(&rows, row) != .None do return "Cannot allocate the filtered data rows."
+		reply.stored_bytes  += row.stored_bytes
+		reply.logical_bytes += row.logical_bytes
+	}
+
+	reply.rows = rows.data[:rows.count]
+	if digest_selection >= 0 do reply.selected = digest_selection
+	if reply.selected >= 0 do reply.name = reply.rows[reply.selected].name
+	return ""
+}
+
+@(private = "file")
+load_data_reply :: proc(job: ^Worker, request: Data_Request, reply: ^Data_View) -> string {
+	if !job.in_place || !job.verified_base || job.session.current == nil do return "Open a verified database in place to view its data."
+	state := &job.data_worker
+	if job.publication_error != "" || job.draft.blocked != "" {
+		memory.growing_arena_destroy(&state.catalog.storage)
+		state.catalog     = {}
+		state.cache_ready = false
+		return job.draft.blocked if job.draft.blocked != "" else job.publication_error
+	}
+	pin := publication_pin(job)
+	if !state.cache_ready || string(state.catalog.pin[:]) != pin {
+		memory.growing_arena_destroy(&state.catalog.storage)
+		state.catalog     = {}
+		state.cache_ready = false
+		if error := read_data_catalogue(&state.catalog, job.input, pin); error != "" {
+			memory.growing_arena_destroy(&state.catalog.storage)
+			state.catalog = {}
+			return error
+		}
+		state.cache_ready = true
+	}
+	return build_data_reply(job, request, &state.catalog, reply, memory.growing_arena_allocator(&state.result_storage))
+}
+
+// Publish only data state. A newer editor request can replace the signal.
+process_data :: proc(job: ^Worker) {
+	state   := &job.data_worker
+	request := state.request
+	job.data = {serial = request.serial, epoch = state.epoch.load(.Acquire), selected = -1}
+	if state.result_storage.backing.procedure == nil do state.result_storage = memory.growing_arena_make(os.heap_allocator())
+	memory.growing_arena_clear(&state.result_storage)
+	job.data.error = load_data_reply(job, request, &job.data)
+	if job.data.error != "" {
+		job.data.rows, job.data.selected, job.data.name = nil, -1, ""
+		job.data.stored_bytes, job.data.logical_bytes   = 0, 0
+	}
+	state.result_ready = true
+	_, _ = job.signal.compare_exchange(DATA_SIGNAL, 0, .Release, .Relaxed)
+}

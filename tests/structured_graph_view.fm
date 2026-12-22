@@ -1,0 +1,715 @@
+#module structured_graph_view
+
+source_edit :: #import "std:lang/source/edit"
+#import "formula:source_view"
+
+#import "std:format"
+#import "std:hash/blake3"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:storage/database"
+#import "std:strings"
+#import "std:testing"
+
+MAIN :: `#module app
+#import "helper.fm"
+main :: proc() -> int { return helper.total() }
+`
+
+HELPER :: `#module helper
+total :: proc() -> int { return 7 + 7 + base() }
+base :: proc() -> int { return 0 }
+`
+
+STATEMENTS :: `#module app
+
+main :: proc() -> int {
+	value := 2
+	value += 3 * 1
+	value *= 4
+	return value
+}
+`
+
+invoke :: proc(test: ^testing.T, folder: string, words: ..string) -> string {
+	compiler, found := os.lookup_env("FORMULA_TEST_BIN")
+	if !testing.expect(test, found && path.is_absolute(compiler)) do return ""
+	storage: [12]string
+	command   := storage[:len(words) + 1]
+	command[0] = compiler
+	_ = copy(command[1:], words)
+	output, failure := os.process_run({.command, working_dir = folder})
+	if !testing.expect_value(test, failure, os.Error.None) do return ""
+	testing.expect(test, output.exit_code == 0, string(output.stderr_bytes))
+	return string(output.stdout_bytes)
+}
+
+@(test)
+amend_database :: proc(test: ^testing.T) {
+	storage := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&storage)
+	allocator       := memory.growing_arena_allocator(&storage)
+	folder, failure := os.make_directory_temp("", "formula-view-amend-*")
+	if !testing.expect_value(test, failure, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	source := "#module app\nmain :: proc() -> int { return 7 + 5 }\n"
+	if !testing.expect_value(test, os.write_entire_file(path.join(folder, "main.fm"), transmute([]u8) source), os.Error.None) do return
+	pin := strings.trim_space(invoke(test, folder, "source", "freeze", "main.fm", "--portable", "--database", "-o", "root.fms"))
+	job := source_view.Worker {input = path.join(folder, "root.fms"), output = path.join(folder, "copy.fms"), syntax_digest = pin, request = {action = .Load}}
+	job.session.history.allocator = allocator
+	defer source_view.release_working_copy(&job)
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	parent := job.session.current
+	left, right: source_view.Row
+
+	for row in job.view.rows {
+		if row.kind != .Integer do continue
+		if row.value == 7 do left = row
+		if row.value == 5 do right = row
+	}
+
+	if !testing.expect(test, left.occurrence != 0 && right.occurrence != 0) do return
+
+	for row in source_view.Row.[left, right] {
+		job.request = {action = .Replace, declaration = row.declaration, occurrence = row.occurrence, text = "10"}
+		if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+		testing.expect(test, job.session.current == parent && job.session.count == 1 && string(job.digest[:]) == pin)
+	}
+
+	job.request = {action = .Amend}
+	testing.expect(test, !source_view.process(&job, allocator) && job.dirty, "Never amend the root")
+	job.request = {action = .Commit}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+
+	for text in string.["11", "12"] {
+		job.request = {action = .Replace, declaration = left.declaration, occurrence = left.occurrence, .text}
+		if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+		job.request = {action = .Amend}
+		if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+		current := job.session.current
+		testing.expect(test, current.parent == parent && parent.first == current && current.sibling == nil && job.session.count == 2)
+		before, verified := database.previous(current.data, string(job.digest[:]))
+		testing.expect(test, verified && memory.bytes_equal(before, parent.data), "Amend replaces the last generation")
+	}
+
+	job.request = {action = .Save}
+	_ = source_view.process(&job, allocator)
+	if !testing.expect(test, !job.failed, job.status) do return
+	_ = invoke(test, folder, "build", "copy.fms", "--syntax-digest", string(job.digest[:]), "-o", "result.exe")
+	result, run_error := os.process_run({command = {path.join(folder, "result.exe")}, working_dir = folder})
+	testing.expect(test, run_error == .None && result.exit_code == 22, "Run both edits after two amendments")
+}
+
+@(test)
+graph_compile_time_resource :: proc(test: ^testing.T) {
+	arena := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&arena)
+	allocator       := memory.growing_arena_allocator(&arena)
+	folder, failure := os.make_directory_temp("", "formula-view-resource-*")
+	if !testing.expect_value(test, failure, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	// The width table uses #run over a captured #load resource.
+	source := `#module app
+#import "std:term/style"
+main :: proc() -> int { return style.display_width("abc") }
+`
+	file := path.join(folder, "main.fm")
+	if !testing.expect_value(test, os.write_entire_file(file, transmute([]u8) source), os.Error.None) do return
+	pin := strings.trim_space(invoke(test, folder, "source", "freeze", "main.fm", "-o", "root.fms"))
+	if !testing.expect_value(test, len(pin), 64) do return
+	if !testing.expect_value(test, os.remove(file), os.Error.None) do return
+	job := source_view.Worker {input = path.join(folder, "root.fms"), output = path.join(folder, "copy.fms"), syntax_digest = pin, request = {action = .Load}}
+	defer source_view.release_working_copy(&job)
+	job.session.history.allocator = allocator
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	if !testing.expect_value(test, os.remove(job.input), os.Error.None) do return
+	job.request = {action = .Save}
+	_ = source_view.process(&job, allocator)
+	if !testing.expect(test, !job.failed && job.saved == job.session.current, job.status) do return
+	data, read_error := os.read_entire_file(job.output, allocator)
+	if !testing.expect_value(test, read_error, os.Error.None) do return
+	actual := blake3.digest_hex(blake3.hash_bytes(data))
+	testing.expect_value(test, string(actual[:]), pin)
+}
+
+@(test)
+edit_frozen_graph :: proc(test: ^testing.T) {
+	arena := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&arena)
+	allocator       := memory.growing_arena_allocator(&arena)
+	folder, failure := os.make_directory_temp("", "formula-graph-view-")
+	if !testing.expect_value(test, failure, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+
+	project := path.join(folder, "input")
+	if !testing.expect_value(test, os.make_directory(project), os.Error.None) do return
+	files   := string.["main.fm", "helper.fm"]
+	sources := string.[MAIN, HELPER]
+
+	for name, index in files {
+		if !testing.expect_value(test, os.write_entire_file(path.join(project, name), transmute([]u8) sources[index]), os.Error.None) do return
+	}
+
+	pin := strings.trim_space(invoke(test, folder, "source", "freeze", "input/main.fm", "-o", "root.fms"))
+	if !testing.expect_value(test, len(pin), 2 * blake3.DIGEST_SIZE) do return
+	if !testing.expect_value(test, os.remove_all(project), os.Error.None) do return
+
+	input  := path.join(folder, "root.fms")
+	output := path.join(folder, "saved.fms")
+	job    := source_view.Worker {.input, .output, syntax_digest = pin, request = {action = .Load}}
+	defer source_view.release_working_copy(&job)
+	job.session.history.allocator = allocator
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	testing.expect_value(test, job.session.current.analysis.status, "Check passed")
+	parent := job.session.current
+	root   := parent.revision.address
+	testing.expect_value(test, string(parent.pin[:]), pin)
+
+	main, helper, base := -1, -1, -1
+
+	for row in job.view.rows {
+		testing.expect(test, strings.index_any(row.text, "\r\n") < 0, row.text)
+		if row.kind != .Name do continue
+		if row.initial == "main" do main = row.declaration
+		if row.initial == "total" do helper = row.declaration
+		if row.initial == "base" do base = row.declaration
+	}
+
+	if !testing.expect(test, main >= 0 && helper >= 0 && base >= 0, "Show declarations from both files") do return
+	heading := job.view.rows[job.view.headings[helper]]
+	testing.expect(test, strings.contains(heading.text, "helper.fm"), heading.text)
+
+	literals: [2]u64
+	count, caller := 0, 0
+
+	for row in job.view.rows {
+		if row.declaration != helper do continue
+		if row.label == "Called by" {
+			testing.expect(test, strings.has_suffix(row.text, "main"), row.text)
+			caller = row.caller
+		}
+		if row.kind != .Integer do continue
+		if !testing.expect(test, count < len(literals), "Show only the two integer occurrences") do return
+		testing.expect_value(test, row.value, u64(7))
+		literals[count] = row.occurrence
+		count += 1
+	}
+
+	if !testing.expect(test, count == 2 && literals[0] != literals[1], "Give the equal literals distinct IDs") do return
+	if !testing.expect_value(test, caller, main + 1) do return
+	destination := job.view.rows[job.view.headings[caller - 1]]
+	testing.expect(test, destination.initial == "main" && strings.contains(destination.text, "main.fm"), destination.text)
+
+	rows       := len(job.view.rows)
+	slots      := len(job.view.headings)
+	job.request = {action = .Fold, declaration = helper}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	testing.expect(test, len(job.view.rows) < rows && job.view.selected == job.view.headings[helper])
+	testing.expect(test, job.session.current.revision.address == root, "Fold without recording a revision")
+	job.request = {action = .Fold, declaration = helper}
+	if !testing.expect(test, source_view.process(&job, allocator) && len(job.view.rows) == rows, job.status) do return
+
+	count       = job.session.count
+	job.request = {action = .Focus, declaration = main}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	main_id := job.view.rows[job.view.headings[main]].occurrence
+	testing.expect(test, job.session.graph_root == main_id && job.view.root_name == "main" && job.view.headings[base] >= 0,
+		"Follow transitive dependencies from the focused declaration")
+
+	job.request = {action = .Focus, declaration = helper, occurrence = literals[0]}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	testing.expect(test, job.session.graph_root == heading.occurrence && job.view.root_name == "total")
+	testing.expect(test, len(job.view.headings) == slots && job.view.selected == job.view.headings[helper] &&
+		job.view.headings[main] == -1 && job.view.headings[base] >= 0,
+		"Keep slots and select the new root")
+	testing.expect(test, job.session.count == count && job.session.current.revision.address == root, "Focus without recording a revision")
+
+	for row in job.view.rows {
+		testing.expect(test, row.declaration != main, "Hide rows outside the focused graph")
+		if row.caller == 0 do continue
+		testing.expect(test, job.view.headings[row.caller - 1] >= 0, "Link only to visible callers")
+	}
+
+	job.request = {action = .Fold, declaration = main}
+	testing.expect(test, !source_view.process(&job, allocator) && job.failed, "Reject a fold of a hidden declaration")
+	job.request = {action = .Fold, declaration = helper}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	testing.expect(test, job.view.headings[base] >= 0 && job.view.root_name == "total", "Keep dependencies when the root is folded")
+	job.request = {action = .Whole_Graph, declaration = helper}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	testing.expect(test, job.session.graph_root == 0 && job.view.root_name == "" && job.view.headings[main] >= 0 && job.session.folded[helper],
+		"Restore the whole graph and keep folds")
+	job.request = {action = .Fold, declaration = helper}
+	if !testing.expect(test, source_view.process(&job, allocator) && len(job.view.rows) == rows, job.status) do return
+	job.request = {action = .Focus, declaration = helper}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+
+	long_name, name_error := strings.repeat("sum_", 65, allocator)
+	if !testing.expect_value(test, name_error, memory.Allocator_Error.None) do return
+	job.request = {action = .Rename, declaration = helper, occurrence = heading.occurrence, text = long_name}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	testing.expect(test, job.dirty && job.session.current == parent && job.session.count == count && job.view.rows[job.view.headings[helper]].initial == long_name)
+	testing.expect(test, job.session.graph_root == heading.occurrence && job.view.root_name == long_name && job.view.headings[main] == -1, "Keep the renamed root by ID")
+	job.request = {action = .Undo, declaration = helper}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	testing.expect(test, job.view.root_name == "total" && job.session.graph_root == heading.occurrence, "Keep the root on Undo")
+	testing.expect(test, !job.dirty && job.session.current == parent && job.session.count == count, "Undo the rename locally")
+	job.request = {action = .Redo, declaration = helper}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	testing.expect(test, job.view.root_name == long_name && job.session.graph_root == heading.occurrence, "Keep the root on Redo")
+	testing.expect(test, job.dirty && job.session.current == parent && job.session.count == count, "Redo the rename locally")
+
+	job.request = {action = .Replace, declaration = helper, occurrence = literals[1], text = "17"}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	selected := &job.view.rows[job.view.selected]
+	testing.expect(test, selected.occurrence == literals[1] && selected.value == 17)
+	testing.expect(test, job.dirty && job.session.current == parent && job.session.count == count, "Keep both edits local")
+
+	for row in job.view.rows {
+		if row.occurrence == literals[0] do testing.expect_value(test, row.value, u64(7))
+	}
+
+	job.request = {action = .Save}
+	_ = source_view.process(&job, allocator)
+	testing.expect(test, job.failed && job.dirty && job.saved == nil && !os.exists(output), "Reject Save with uncommitted edits")
+	job.request = {action = .Replace, declaration = helper, occurrence = literals[1], text = "9223372036854775807"}
+	testing.expect(test, !source_view.process(&job, allocator) && job.failed, "Reject a sum that overflows int")
+	testing.expect(test, job.dirty && job.session.current == parent && job.session.count == count && &job.view.rows[job.view.selected] == selected,
+		"Retain the revision and selected occurrence after a failed edit")
+
+	job.request = {action = .Undo, declaration = helper, occurrence = literals[1]}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	testing.expect(test, job.dirty && job.session.current == parent && job.view.root_name == long_name && job.view.rows[job.view.selected].value == 7)
+	job.request = {action = .Redo, declaration = helper, occurrence = literals[1]}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	testing.expect(test, job.dirty && job.session.current == parent && job.view.rows[job.view.selected].value == 17)
+	job.request = {action = .Commit, declaration = helper, occurrence = literals[1]}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	child    := job.session.current
+	previous := child.revision.address
+	number   := child.number
+	previous_digest := job.digest
+	testing.expect(test, !job.dirty && child.parent == parent && child.revision.parent == root && parent.first == child &&
+		child.sibling == nil && job.session.count == count + 1, "Commit both edits as one child")
+	job.request = {action = .Replace, declaration = helper, occurrence = literals[1], text = "19"}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	testing.expect(test, job.dirty && job.session.current == child && job.session.count == count + 1)
+	job.request = {action = .Amend, declaration = helper, occurrence = literals[1]}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	amended := job.session.current
+	first   := amended.revision.address
+	testing.expect(test, !job.dirty && first != previous && amended.parent == parent && amended.revision.parent == root &&
+		amended.number == number && job.session.count == count + 1 && parent.first == amended && amended.sibling == nil,
+		"Replace the child without adding a branch or changing its number")
+	testing.expect(test, blake3.digest_hex(blake3.hash_bytes(child.data)) == previous_digest, "Retain the original bytes after amending")
+	job.request    = {action = .Undo, declaration = helper, occurrence = literals[1]}
+	saved_byte    := parent.data[0]
+	parent.data[0] = saved_byte ~ 0xff
+	testing.expect(test, !source_view.process(&job, allocator) && job.failed && job.session.current == amended,
+		"Reject a parent whose bytes do not match its stored pin")
+	parent.data[0] = saved_byte
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	testing.expect(test, job.session.current == parent && job.view.root_name == "total" && job.view.rows[job.view.selected].value == 7)
+	job.request = {action = .Replace, declaration = helper, occurrence = literals[1], text = "42"}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	job.request = {action = .Commit, declaration = helper, occurrence = literals[1]}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	second := job.session.current.revision.address
+	testing.expect(test, second != first && second != root && job.session.current.parent == parent && job.view.rows[job.view.selected].value == 42)
+	job.request = {action = .Undo, declaration = helper}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	job.request = {action = .Redo, declaration = helper, occurrence = literals[1]}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	testing.expect(test, job.session.current.revision.address == second && job.view.rows[job.view.selected].value == 42)
+	job.request = {action = .Undo, declaration = helper}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	job.request = {action = .Branch, declaration = helper}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	job.request = {action = .Redo, declaration = helper, occurrence = literals[1]}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	testing.expect(test, job.session.current.revision.address == first && job.view.rows[job.view.selected].value == 19)
+	testing.expect(test, job.session.graph_root == heading.occurrence && job.view.root_name == long_name && job.view.headings[main] == -1,
+		"Keep focus after editing and switching branches")
+
+	job.request = {action = .Save}
+	_ = source_view.process(&job, allocator)
+	if !testing.expect(test, !job.failed && job.saved == job.session.current, job.status) do return
+	data, read_failure := os.read_entire_file(output, allocator)
+	if !testing.expect_value(test, read_failure, os.Error.None) do return
+	digest := blake3.digest_hex(blake3.hash_bytes(data))
+	if !testing.expect_value(test, os.remove(input), os.Error.None) do return
+
+	reopened := source_view.Worker {input = output, syntax_digest = string(digest[:]), request = {action = .Load}}
+	defer source_view.release_working_copy(&reopened)
+	reopened.session.history.allocator = allocator
+	if !testing.expect(test, source_view.process(&reopened, allocator), reopened.status) do return
+	testing.expect(test, reopened.session.current.parent == nil && reopened.session.current.analysis.status == "Check passed")
+	testing.expect_value(test, reopened.view.rows[reopened.view.headings[helper]].initial, long_name)
+	reopened.request = {action = .Undo, declaration = helper, occurrence = literals[1]}
+	testing.expect(test, !source_view.process(&reopened, allocator) && reopened.failed, "A reopened copy has no session parent")
+	reopened.request = {action = .Redo, declaration = helper, occurrence = literals[1]}
+	testing.expect(test, !source_view.process(&reopened, allocator) && reopened.failed, "A reopened copy has no session children")
+	testing.expect_value(test, reopened.view.rows[reopened.view.headings[helper]].initial, long_name)
+
+	rejected := source_view.Worker {input = output, syntax_digest = pin, request = {action = .Load}}
+	defer source_view.release_working_copy(&rejected)
+	rejected.session.history.allocator = allocator
+	testing.expect(test, !source_view.process(&rejected, allocator) && rejected.failed && rejected.session.current == nil && len(rejected.view.rows) == 0,
+		"Reject a saved revision opened with the root snapshot digest")
+
+	_ = invoke(test, folder, "source", "export", "saved.fms", "--syntax-digest", string(digest[:]), "-o", "out")
+	main_text, main_failure := os.read_entire_file(path.join(folder, "out/input/main.fm"), allocator)
+	testing.expect_value(test, main_failure, os.Error.None)
+	testing.expect(test, strings.contains(string(main_text), format.to_string("return helper.{}()", long_name, allocator = allocator)), string(main_text))
+	helper_text, helper_failure := os.read_entire_file(path.join(folder, "out/input/helper.fm"), allocator)
+	testing.expect_value(test, helper_failure, os.Error.None)
+	testing.expect(test, strings.contains(string(helper_text), format.to_string("{} :: proc() -> int {{ return 7 + 19 + base() }}", long_name, allocator = allocator)), string(helper_text))
+	_ = invoke(test, folder, "build", "saved.fms", "--syntax-digest", string(digest[:]), "-o", "app.exe")
+	testing.expect(test, os.exists(path.join(folder, "app.exe")), "Compile the saved graph without the original source files")
+}
+
+@(test)
+recommit_replaced_checkpoint_uses_a_new_number :: proc(test: ^testing.T) {
+	arena := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&arena)
+	allocator       := memory.growing_arena_allocator(&arena)
+	folder, failure := os.make_directory_temp("", "formula-view-recommit-")
+	if !testing.expect_value(test, failure, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	source := "#module app\nmain :: proc() -> int { return 7 }\n"
+	if !testing.expect_value(test, os.write_entire_file(path.join(folder, "main.fm"), transmute([]u8) source), os.Error.None) do return
+	pin := strings.trim_space(invoke(test, folder, "source", "freeze", "main.fm", "-o", "root.fms"))
+	if !testing.expect_value(test, len(pin), 2 * blake3.DIGEST_SIZE) do return
+	job := source_view.Worker {input = path.join(folder, "root.fms"), syntax_digest = pin, request = {action = .Load}}
+	defer source_view.release_working_copy(&job)
+	job.session.history.allocator = allocator
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	integer: source_view.Row
+
+	for row in job.view.rows {
+		if row.kind == .Integer && row.value == 7 do integer = row
+	}
+
+	if !testing.expect(test, integer.occurrence != 0, "Find the return value") do return
+	declaration := integer.declaration
+	root        := job.session.current
+	checkpoints: [3]^source_view.Checkpoint
+	numbers: [3]int
+
+	for value, index in string.["8", "9", "8"] {
+		if index == 2 {
+			job.request = {action = .Undo, .declaration}
+			if !testing.expect(test, source_view.process(&job, allocator) && job.session.current == root, job.status) do return
+		}
+		job.request = {action = .Replace, .declaration, occurrence = integer.occurrence, text = value}
+		if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+		job.request = { action = .Amend if index == 1 else .Commit, .declaration }
+		if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+		checkpoints[index] = job.session.current
+		numbers[index]     = job.session.current.number
+	}
+
+	testing.expect_value(test, numbers, int.[2, 2, 3])
+	testing.expect(test, checkpoints[0] == checkpoints[2] && checkpoints[1].number == 2, "Reuse the replaced bytes with a new number")
+	testing.expect(test, root.first == checkpoints[2] && root.first.sibling == checkpoints[1], "Keep both children on the original parent")
+	job.request = {action = .Undo, .declaration}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	testing.expect_value(test, job.redo, "Redo 3")
+	job.request = {action = .Branch, .declaration}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	testing.expect_value(test, job.redo, "Redo 2")
+}
+
+statement_rows :: proc(test: ^testing.T, view: source_view.Projection, declaration: int, storage: []u64, texts: ..string) -> bool {
+	count := 0
+
+	for row in view.rows {
+		if row.kind != .Statement || row.declaration != declaration do continue
+		if !testing.expect(test, count < len(texts) && count < len(storage), row.text) do return false
+		if !testing.expect_value(test, row.text, texts[count]) do return false
+		storage[count] = row.occurrence
+		count         += 1
+	}
+
+	return testing.expect_value(test, count, len(texts))
+}
+
+@(test)
+delete_statement_batch :: proc(test: ^testing.T) {
+	arena := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&arena)
+	allocator       := memory.growing_arena_allocator(&arena)
+	folder, failure := os.make_directory_temp("", "formula-view-batch-*")
+	if !testing.expect_value(test, failure, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+
+	storage: [80]source_edit.Splice
+	changes := storage[:]
+	calls, repeat_error := strings.repeat("\tnoop()\n", len(changes), allocator)
+	if !testing.expect_value(test, repeat_error, memory.Allocator_Error.None) do return
+	parts := string.["#module app\nnoop :: proc() {}\nhelper :: proc() {\n\t_ = 1\n}\nmain :: proc() -> int {\n", calls, "\treturn 17\n}\n"]
+	source, source_error := strings.concatenate(parts[:], allocator)
+	if !testing.expect_value(test, source_error, memory.Allocator_Error.None) do return
+	file := path.join(folder, "main.fm")
+	if !testing.expect_value(test, os.write_entire_file(file, transmute([]u8) source), os.Error.None) do return
+	pin := strings.trim_space(invoke(test, folder, "source", "freeze", "main.fm", "--portable", "--database", "-o", "root.fms"))
+	if !testing.expect_value(test, len(pin), 2 * blake3.DIGEST_SIZE) do return
+	if !testing.expect_value(test, os.remove(file), os.Error.None) do return
+
+	job := source_view.Worker {input = path.join(folder, "root.fms"), output = path.join(folder, "copy.fms"),
+		syntax_digest = pin, request = {action = .Load}}
+	job.session.history.allocator = allocator
+	defer source_view.release_working_copy(&job)
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	parent       := job.session.current
+	main, helper := -1, -1
+
+	for row in job.view.rows {
+		if row.kind == .Name && row.initial == "main" do main = row.declaration
+		if row.kind == .Name && row.initial == "helper" do helper = row.declaration
+	}
+
+	if !testing.expect(test, main >= 0 && helper >= 0) do return
+	job.request = {action = .Statements, declaration = main}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	donor: [1]u64
+	if !statement_rows(test, job.view, helper, donor, "_ = 1") do return
+	job.request = {action = .Focus, declaration = main}
+	if !testing.expect(test, source_view.process(&job, allocator) && job.view.headings[helper] < 0, job.status) do return
+	count := 0
+
+	for row in job.view.rows {
+		if row.kind != .Statement || row.declaration != main || row.text != "noop()" do continue
+		if !testing.expect(test, count < len(changes)) do return
+		changes[count] = {id = row.occurrence, kind = .Replace}
+		count         += 1
+	}
+
+	if !testing.expect_value(test, count, len(changes)) do return
+	job.request = {action = .Fold, declaration = main}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	if !statement_rows(test, job.view, main, nil) do return
+	folded_rows      := raw_data(job.view.rows)
+	folded_selection := job.view.selected
+	job.request       = {action = .Splice_Batch, declaration = main, splices = changes[:1]}
+	testing.expect(test, !source_view.process(&job, allocator) && job.failed, "Reject a batch with a folded anchor")
+	testing.expect_value(test, job.status, "Select visible subtrees in the active splice mode.")
+	testing.expect(test, job.session.current == parent && job.session.count == 1 && job.session.folded[main] &&
+		!job.dirty && !job.draft_redo && string(job.digest[:]) == pin &&
+		raw_data(job.view.rows) == folded_rows && job.view.selected == folded_selection,
+		"Keep working history and the folded projection after rejection")
+	job.request = {action = .Fold, declaration = main}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+
+	original_rows      := raw_data(job.view.rows)
+	original_selection := job.view.selected
+	hidden_donor       := source_edit.Splice {id = changes[1].id, donor = donor[0], kind = .After}
+	job.request         = {action = .Splice_Batch, declaration = main, splices = {changes[0], hidden_donor}}
+	testing.expect(test, !source_view.process(&job, allocator) && job.failed, "Reject a batch with a donor outside the focused graph")
+	testing.expect_value(test, job.status, "Select visible subtrees in the active splice mode.")
+	testing.expect(test, job.session.current == parent && job.session.count == 1 && job.view.headings[helper] < 0 &&
+		!job.dirty && !job.draft_redo && string(job.digest[:]) == pin &&
+		raw_data(job.view.rows) == original_rows && job.view.selected == original_selection,
+		"Keep working history and the focused projection after rejection")
+
+	job.request = {action = .Splice_Batch, declaration = main, splices = changes}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	edited_rows := raw_data(job.view.rows)
+	remaining: [1]u64
+	if !statement_rows(test, job.view, main, remaining, "return 17") do return
+	testing.expect(test, job.dirty && job.session.current == parent && job.session.count == 1)
+
+	job.request = {action = .Undo, declaration = main}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	testing.expect(test, raw_data(job.view.rows) == original_rows, "Reuse the checked parent projection")
+	count = 0
+
+	for row in job.view.rows {
+		if row.kind != .Statement || row.declaration != main do continue
+		if count < len(changes) {
+			testing.expect_value(test, row.text, "noop()")
+			testing.expect_value(test, row.occurrence, changes[count].id)
+		} else {
+			testing.expect_value(test, row.occurrence, remaining[0])
+		}
+		count += 1
+	}
+
+	if !testing.expect_value(test, count, len(changes) + 1) do return
+	job.request = {action = .Redo, declaration = main}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	testing.expect(test, raw_data(job.view.rows) == edited_rows, "Restore the prepared batch projection")
+	if !statement_rows(test, job.view, main, remaining, "return 17") do return
+	edited_selection := job.view.selected
+	blocked_arena    := memory.arena_make(nil)
+	job.session.history.allocator = memory.fixed_arena_allocator(&blocked_arena)
+	job.request = {action = .Commit, declaration = main}
+	testing.expect(test, !source_view.process(&job, allocator) && job.failed, "Reject a checkpoint that cannot be allocated")
+	testing.expect_value(test, job.status, "Cannot keep the graph revision.")
+	testing.expect(test, job.session.current == parent && job.session.count == 1 && parent.first == nil && parent.preferred == nil &&
+		job.dirty && !job.draft_redo && string(job.digest[:]) == pin &&
+		raw_data(job.view.rows) == edited_rows && job.view.selected == edited_selection,
+		"Keep the displayed batch and working history after failed publication")
+	job.session.history.allocator = allocator
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	testing.expect(test, raw_data(job.view.rows) == edited_rows, "Recording keeps the displayed projection")
+	current := job.session.current
+	testing.expect(test, current.parent == parent && job.session.count == 2 && !job.dirty)
+	job.request = {action = .Save}
+	_ = source_view.process(&job, allocator)
+	if !testing.expect(test, !job.failed && job.saved == current, job.status) do return
+	data, read_error := os.read_entire_file(job.output, allocator)
+	if !testing.expect_value(test, read_error, os.Error.None) do return
+	digest := string(job.digest[:])
+	before, verified := database.previous(data, digest)
+	testing.expect(test, verified && memory.bytes_equal(before, parent.data), "The saved batch has the original database as its direct parent")
+	_ = invoke(test, folder, "source", "export", "copy.fms", "--syntax-digest", digest, "-o", "out")
+	exported, export_error := os.read_entire_file(path.join(folder, "out/main.fm"), allocator)
+	if !testing.expect_value(test, export_error, os.Error.None) do return
+	testing.expect(test, !strings.contains(string(exported), "noop()") && strings.contains(string(exported), "return 17"), string(exported))
+	_ = invoke(test, folder, "build", "copy.fms", "--syntax-digest", digest, "-o", "app.exe")
+	program, run_error := os.process_run({command = {path.join(folder, "app.exe")}, working_dir = folder})
+	if !testing.expect_value(test, run_error, os.Error.None) do return
+	testing.expect_value(test, program.exit_code, 17)
+}
+
+@(test)
+splice_frozen_graph_subtrees :: proc(test: ^testing.T) {
+	arena := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&arena)
+	allocator       := memory.growing_arena_allocator(&arena)
+	folder, failure := os.make_directory_temp("", "formula-view-statements-*")
+	if !testing.expect_value(test, failure, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	source := path.join(folder, "main.fm")
+	if !testing.expect_value(test, os.write_entire_file(source, transmute([]u8) STATEMENTS), os.Error.None) do return
+	pin := strings.trim_space(invoke(test, folder, "source", "freeze", "main.fm", "-o", "root.fms"))
+	if !testing.expect_value(test, len(pin), 2 * blake3.DIGEST_SIZE) do return
+	if !testing.expect_value(test, os.remove(source), os.Error.None) do return
+
+	job := source_view.Worker {input = path.join(folder, "root.fms"), output = path.join(folder, "copy.fms"),
+		syntax_digest = pin, request = {action = .Load}}
+	defer source_view.release_working_copy(&job)
+	job.session.history.allocator = allocator
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	if !testing.expect_value(test, os.remove(job.input), os.Error.None) do return
+	main := -1
+
+	for row in job.view.rows {
+		if row.kind == .Name && row.initial == "main" do main = row.declaration
+	}
+
+	if !testing.expect(test, main >= 0, "Show the main declaration") do return
+	root := job.session.current
+	if !statement_rows(test, job.view, main, nil) do return
+	job.request = {action = .Focus, declaration = main}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	job.request = {action = .Statements, declaration = main}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	testing.expect(test, job.session.current == root && job.session.count == 1, "Show statement rows without recording a revision")
+	original: [4]u64
+	initial, add, multiply, result := "value := 2", "value += 3 * 1", "value *= 4", "return value"
+	if !statement_rows(test, job.view, main, original, initial, add, multiply, result) do return
+
+	job.request = {action = .Insert_After, declaration = main, occurrence = original[2], donor = original[1]}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	inserted: [5]u64
+	if !statement_rows(test, job.view, main, inserted, initial, add, multiply, add, result) do return
+	copy_id := inserted[3]
+	testing.expect(test, copy_id != original[1] && inserted == [5]u64 {original[0], original[1], original[2], copy_id, original[3]}, "Give the inserted copy its own ID")
+
+	job.request = {action = .Move_After, declaration = main, occurrence = copy_id, donor = original[1]}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	moved: [5]u64
+	if !statement_rows(test, job.view, main, moved, initial, multiply, add, add, result) do return
+	testing.expect(test, moved == [5]u64 {original[0], original[2], copy_id, original[1], original[3]}, "Keep the moved statement ID")
+	testing.expect_value(test, job.view.rows[job.view.selected].occurrence, original[1])
+
+	job.request = {action = .Replace_Statement, declaration = main, occurrence = original[2], donor = original[1]}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	replaced: [5]u64
+	if !statement_rows(test, job.view, main, replaced, initial, add, add, add, result) do return
+	testing.expect(test, replaced[1] != original[2] && replaced[1] != original[1] && replaced[1] != copy_id, "Replace with a fresh copy")
+	job.request = {action = .Commit, declaration = main}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	replacement := job.session.current
+
+	count      := job.session.count
+	rows       := job.view.rows
+	selected   := job.view.selected
+	job.request = {action = .Delete_Statement, declaration = main, occurrence = original[0]}
+	testing.expect(test, !source_view.process(&job, allocator) && job.failed, "Reject deletion of a referenced local declaration")
+	testing.expect(test, job.session.current == replacement && job.session.count == count &&
+		job.view.selected == selected && &job.view.rows[0] == &rows[0],
+		"Keep the revision and projection after a failed edit")
+
+	job.request = {action = .Delete_Statement, declaration = main, occurrence = copy_id}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	remaining: [4]u64
+	if !statement_rows(test, job.view, main, remaining, initial, add, add, result) do return
+	testing.expect(test, remaining == [4]u64 {original[0], replaced[1], original[1], original[3]}, "Delete only the selected copy")
+	testing.expect_value(test, job.view.selected, job.view.headings[main])
+	job.request = {action = .Commit, declaration = main}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	deleted := job.session.current
+
+	job.request = {action = .Undo, declaration = main, occurrence = copy_id}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	testing.expect(test, job.session.current == replacement && job.view.rows[job.view.selected].occurrence == copy_id, "Restore the deleted statement on Undo")
+	job.request = {action = .Redo, declaration = main, occurrence = copy_id}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	testing.expect(test, job.session.current == deleted && job.view.selected == job.view.headings[main], "Retire the deleted statement on Redo")
+	job.request = {action = .Statements, declaration = main}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	testing.expect_value(test, job.session.current == deleted, true)
+	if !statement_rows(test, job.view, main, nil) do return
+	job.request = {action = .Delete_Statement, declaration = main, occurrence = original[1]}
+	testing.expect(test, !source_view.process(&job, allocator) && job.failed && job.session.current == deleted, "Reject an anchor hidden from the projection")
+
+	job.request = {action = .Expressions, declaration = main}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	testing.expect(test, job.session.current == deleted, "Show expressions without recording a revision")
+	if !statement_rows(test, job.view, main, nil) do return
+	target, donor: u64
+
+	for row in job.view.rows {
+		if row.declaration != main || row.kind != .Expression do continue
+		if row.text == "2" do target = row.occurrence
+		if row.text == "3 * 1" && donor == 0 do donor = row.occurrence
+	}
+
+	if !testing.expect(test, target != 0 && donor != 0, "Show both literal and compound expression rows") do return
+	job.request = {action = .Copy_Expression, declaration = main, occurrence = target, .donor}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	job.request = {action = .Commit, declaration = main}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	copied := job.session.current
+	fresh, original_present, target_present := false, false, false
+
+	for row in job.view.rows {
+		if row.declaration != main || row.kind != .Expression do continue
+		if row.occurrence == donor && row.text == "3 * 1" do original_present = true
+		if row.occurrence == target do target_present = true
+		if row.text == "3 * 1" && row.occurrence != donor && !fresh {
+			// The copied subtree is the first expression in source order.
+			fresh = !original_present
+		}
+	}
+
+	testing.expect(test, copied != deleted && fresh && original_present && !target_present, "Copy the compound expression with a new ID and retire the target")
+	job.request = {action = .Undo, declaration = main, occurrence = target}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	testing.expect(test, job.session.current == deleted && job.view.rows[job.view.selected].occurrence == target, "Restore the expression on Undo")
+	job.request = {action = .Redo, declaration = main, occurrence = target}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	testing.expect(test, job.session.current == copied && job.view.selected == job.view.headings[main], "Retire the target on Redo")
+
+	job.request = {action = .Save}
+	_ = source_view.process(&job, allocator)
+	if !testing.expect(test, !job.failed && job.saved == copied, job.status) do return
+	_ = invoke(test, folder, "build", "copy.fms", "--syntax-digest", string(job.digest[:]), "-o", "app.exe")
+	program, run_failure := os.process_run({command = {path.join(folder, "app.exe")}, working_dir = folder})
+	if !testing.expect_value(test, run_failure, os.Error.None) do return
+	testing.expect_value(test, program.exit_code, 9)
+}

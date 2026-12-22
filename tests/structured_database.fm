@@ -1,0 +1,341 @@
+#module structured_database
+
+#import "std:bytes"
+#import "std:encoding/base"
+#import "std:encoding/json"
+#import "std:hash/blake3"
+#import "std:lang/source/codec"
+#import "std:lang/source/query"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:storage/database"
+#import "std:strings"
+#import "std:temporal"
+#import "std:testing"
+#import "std:text/strconv"
+
+run_command :: proc(test: ^testing.T, folder: string, expected: int, command: []string) -> (report: string, ok: bool) {
+	log := path.join(folder, "command-output")
+	output, open_error := os.open(log, {.Create, .Trunc, .Write})
+	if !testing.expect_value(test, open_error, os.Error.None) do return
+	defer _ = os.close(output)
+	process, start_error := os.process_start({
+			command     = command,
+			working_dir = folder,
+			stdin       = os.null_file,
+			stdout      = output,
+			stderr      = output,
+			kill_tree   = true,
+		})
+	if !testing.expect_value(test, start_error, os.Error.None) do return
+	defer _ = os.process_close(&process)
+	state, wait_error := os.process_wait(&process, 30 * temporal.Second)
+	if !testing.expect_value(test, wait_error, os.Error.None) do return
+	data, read_error := os.read_entire_file(log)
+	if !testing.expect_value(test, read_error, os.Error.None) do return
+	report = strings.trim_space(string(data))
+	ok     = testing.expect(test, state.exit_code == expected, report)
+	return
+}
+
+invoke :: proc(test: ^testing.T, folder: string, expected: int, words: ..string) -> (report: string, ok: bool) {
+	compiler, found := os.lookup_env("FORMULA_TEST_BIN")
+	if !testing.expect(test, found && path.is_absolute(compiler)) do return
+	storage: [16]string
+	command   := storage[:len(words) + 1]
+	command[0] = compiler
+	_ = copy(command[1:], words)
+	return run_command(test, folder, expected, command)
+}
+
+text_field :: proc(object: json.Value, key: string) -> string {
+	field, _ := json.get(object, key)
+	text, _  := json.as_string(field)
+	return text
+}
+
+address_name :: proc(name: string) -> bool {
+	digest: blake3.Digest
+	if len(name) != 2 * len(digest) do return false
+	_, error  := base.hex_decode_into(digest, name)
+	canonical := blake3.digest_hex(digest)
+	return error == .None && name == string(canonical[:])
+}
+
+edit_target :: proc(test: ^testing.T, folder, file, pin: string, value := "7") -> (snapshot, integer: string, ok: bool) {
+	report, shown := invoke(test, folder, 0, "source", "show", file, "--syntax-digest", pin, "--format", "json")
+	if !shown do return
+	graph, parsed := json.parse(report)
+	if !testing.expect(test, parsed.kind == .None, report) do return
+	defer json.destroy(&graph)
+	snapshot        = strings.clone(text_field(graph, "snapshot")) or_else ""
+	field, _       := json.get(graph, "expressions")
+	expressions, _ := json.as_array(field)
+
+	for expression in expressions {
+		if text_field(expression, "value") != value do continue
+		if !testing.expect(test, integer == "", "Select one integer occurrence") do return
+		integer = strings.clone(text_field(expression, "id")) or_else ""
+	}
+
+	ok = testing.expect(test, address_name(snapshot) && integer != "", report)
+	return
+}
+
+inspect_generation :: proc(test: ^testing.T, folder, pin: string, data: []u8) -> string {
+	statistics, reported := invoke(test, folder, 0, "source", "inspect", "first.fms", "--syntax-digest", pin, "--format", "json")
+	if !reported do return ""
+	summary, summary_error := json.parse(statistics)
+	if !testing.expect(test, summary_error.kind == .None, statistics) do return ""
+	defer json.destroy(&summary)
+	roles, present := json.get(summary, "roles")
+	counts, array  := json.as_array(roles)
+	if !testing.expect(test, present && array && len(counts) != 0, statistics) do return ""
+	compressed, saved := i64(0), i64(0)
+
+	for role in counts {
+		blocks, _ := json.get(role, "compressed_objects")
+		gain, _   := json.get(role, "active_bytes_saved")
+		number    := json.as_i64(blocks) or_else -1
+		size      := json.as_i64(gain) or_else -1
+		if !testing.expect(test, number >= 0 && size >= number && (number == 0) == (size == 0), statistics) do return ""
+		compressed += number
+		saved      += size
+	}
+
+	blocks, _ := json.get(summary, "compressed_objects")
+	gain, _   := json.get(summary, "active_bytes_saved")
+	if !testing.expect(test, compressed > 0 && (json.as_i64(blocks) or_else -1) == compressed &&
+		(json.as_i64(gain) or_else -1) == saved, statistics) do return ""
+	index := text_field(summary, "index_digest")
+	if !testing.expect(test, address_name(index) && index != pin, statistics) do return ""
+
+	entries, opened := database.open_ordered_hex(data, pin, context.allocator)
+	if !testing.expect(test, opened) do return ""
+	defer memory.free_slice(entries, context.allocator)
+	names := string.["nodes", "tokens", "declarations", "binary_expressions", "returns"]
+	totals: [5]i64
+	files      := 0
+	found_main := false
+
+	// The portable database includes implicit files in the full inspection totals.
+	for entry in entries {
+		kind, error := codec.object_kind(entry.data, entry.key)
+		if !testing.expect(test, error == .None) do return ""
+		if kind != codec.SYNTAX_KIND do continue
+		value, failure := codec.decode_syntax(entry.data, entry.key, context.allocator)
+		if !testing.expect(test, failure == .None) do return ""
+		defer codec.destroy_syntax(&value, context.allocator)
+		files += 1
+		buffer: [32]u8
+		selector := strconv.format_int(buffer, int(value.origin)) or_else ""
+		report, inspected := invoke(test, folder, 0, "source", "inspect", "first.fms", "--index-digest", index, "--file-number", selector, "--format", "json")
+		if !inspected do return ""
+		file, parse_error := json.parse(report)
+		if !testing.expect(test, parse_error.kind == .None, report) do return ""
+		defer json.destroy(&file)
+		number, _ := json.get(file, "file_number")
+		if !testing.expect(test, (json.as_i64(number) or_else 0) == i64(value.origin), report) do return ""
+		if value.origin == 1 {
+			if !testing.expect(test, path.base_name(text_field(file, "path")) == "main.fm", report) do return ""
+			found_main = true
+		}
+
+		declarations, expressions, returns := query.count_code(&value)
+		expected := int.[len(value.nodes), len(value.tokens), declarations, expressions, returns]
+
+		for name, position in names {
+			field, _      := json.get(file, name)
+			actual, found := json.as_i64(field)
+			if !testing.expect(test, found && actual == i64(expected[position]), name) do return ""
+			totals[position] += actual
+		}
+	}
+
+	file_count, _ := json.get(summary, "files")
+	if !testing.expect(test, found_main && (json.as_i64(file_count) or_else 0) == i64(files), statistics) do return ""
+
+	for name, position in names {
+		field, _     := json.get(summary, name)
+		total, found := json.as_i64(field)
+		if !testing.expect(test, found && total == totals[position], name) do return ""
+	}
+
+	buffer: [32]u8
+	absent := strconv.format_int(buffer, files + 1) or_else ""
+	_       = invoke(test, folder, 1, "source", "inspect", "first.fms", "--index-digest", index, "--file-number", absent)
+	return strings.clone(index) or_else ""
+}
+
+check_syntax_damage :: proc(test: ^testing.T, folder, index, pin: string, complete: []u8, origin: u32, expected: int) {
+	entries, opened := database.open_ordered_hex(complete, pin, context.allocator)
+	if !testing.expect(test, opened) do return
+	defer memory.free_slice(entries, context.allocator)
+
+	for entry in entries {
+		kind, error := codec.object_kind(entry.data, entry.key)
+		if !testing.expect(test, error == .None) do return
+		if kind != codec.SYNTAX_KIND do continue
+		value, failure := codec.decode_syntax(entry.data, entry.key, context.allocator)
+		if !testing.expect(test, failure == .None) do return
+		defer codec.destroy_syntax(&value, context.allocator)
+		if value.origin != origin do continue
+		// The catalog points into the complete database, including its unchanged parent prefix.
+		last     := len(entry.data) - 1
+		original := entry.data[last]
+		entry.data[last] = 255 - original
+		write_error     := os.write_entire_file(path.join(folder, "damaged.fms"), complete)
+		entry.data[last] = original
+		if !testing.expect_value(test, write_error, os.Error.None) do return
+		_ = invoke(test, folder, expected, "source", "inspect", "damaged.fms", "--index-digest", index, "--file-number", "1", "--format", "json")
+		return
+	}
+
+	testing.expect(test, false, "Find the syntax object of the generation")
+}
+
+@(test)
+restore_database_generation :: proc(test: ^testing.T) {
+	folder, error := os.make_directory_temp("", "formula-database-*")
+	if !testing.expect_value(test, error, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	app := path.join(folder, "app")
+	if !testing.expect_value(test, os.make_directory(app), os.Error.None) do return
+	source := "#module app\nmain :: proc() -> int { value: u8 = 7; return int(value) }\n"
+	if !testing.expect_value(test, os.write_entire_file(path.join(app, "main.fm"), transmute([]u8) source), os.Error.None) do return
+
+	parent_pin, frozen := invoke(test, folder, 0, "source", "freeze", "app", "--portable", "--database", "-o", "first.fms")
+	if !frozen || !testing.expect(test, address_name(parent_pin), parent_pin) do return
+	plain_pin, plain_frozen := invoke(test, folder, 0, "source", "freeze", "app", "--portable", "-o", "plain.fms")
+	if !plain_frozen || !testing.expect(test, address_name(plain_pin), plain_pin) do return
+	first := path.join(folder, "first.fms")
+	original, read_error := os.read_entire_file(first)
+	if !testing.expect_value(test, read_error, os.Error.None) do return
+	if !testing.expect_value(test, os.remove_all(app), os.Error.None) do return
+
+	inspection, inspected := invoke(test, folder, 0, "source", "inspect", "first.fms", "--syntax-digest", parent_pin)
+	if !inspected || !testing.expect(test, inspection != "", "Report the database contents") do return
+	parent_index := inspect_generation(test, folder, parent_pin, original)
+	if parent_index == "" do return
+	_ = invoke(test, folder, 2, "source", "inspect", "first.fms", "--syntax-digest", parent_pin, "--index-digest", parent_index, "--file-number", "1")
+	_ = invoke(test, folder, 2, "source", "inspect", "first.fms", "--syntax-digest", parent_pin, "--file-number", "1")
+	_ = invoke(test, folder, 2, "source", "inspect", "first.fms", "--index-digest", parent_index)
+	_ = invoke(test, folder, 2, "source", "inspect", "first.fms", "--index-digest", parent_index, "--file-number", "0")
+
+	_ = invoke(test, folder, 1, "source", "inspect", "first.fms", "--index-digest", parent_pin, "--file-number", "1")
+	plain_snapshot, plain_integer, selected := edit_target(test, folder, "plain.fms", plain_pin)
+	if !selected do return
+	_ = invoke(test, folder, 1, "source", "edit", "plain.fms", "--in-place", "--syntax-digest", plain_pin,
+		"--base", plain_snapshot, "--id", plain_integer, "--set", "123")
+	_ = invoke(test, folder, 0, "source", "show", "plain.fms", "--syntax-digest", plain_pin)
+	if !testing.expect_value(test, os.remove(path.join(folder, "plain.fms")), os.Error.None) do return
+
+	snapshot, integer, found := edit_target(test, folder, "first.fms", parent_pin)
+	if !found do return
+	child_pin, edited := invoke(test, folder, 0, "source", "edit", "first.fms", "--syntax-digest", parent_pin,
+		"--base", snapshot, "--id", integer, "--set", "123", "-o", "second.fms")
+	if !edited || !testing.expect(test, address_name(child_pin) && child_pin != parent_pin, child_pin) do return
+
+	_ = invoke(test, folder, 2, "source", "edit", "first.fms", "--in-place", "--syntax-digest", parent_pin,
+		"--base", snapshot, "--id", integer, "--set", "123", "-o", "refused.fms")
+	if !testing.expect(test, !os.exists(path.join(folder, "refused.fms")), "Reject --in-place with -o before writing") do return
+	_ = invoke(test, folder, 1, "source", "edit", "first.fms", "--in-place", "--syntax-digest", child_pin,
+		"--base", snapshot, "--id", integer, "--set", "123")
+	unchanged, check_error := os.read_entire_file(first)
+	if !testing.expect_value(test, check_error, os.Error.None) do return
+	if !testing.expect(test, bytes.equal(original, unchanged), "Leave the input database unchanged") do return
+
+	in_place_pin, appended := invoke(test, folder, 0, "source", "edit", "first.fms", "--in-place", "--syntax-digest", parent_pin,
+		"--base", snapshot, "--id", integer, "--set", "123")
+	if !appended || !testing.expect_value(test, in_place_pin, child_pin) do return
+	second := path.join(folder, "second.fms")
+	expected, output_error := os.read_entire_file(second)
+	if !testing.expect_value(test, output_error, os.Error.None) do return
+	child, child_error := os.read_entire_file(first)
+	if !testing.expect_value(test, child_error, os.Error.None) do return
+	if !testing.expect(test, bytes.equal(child, expected), "Match the complete database written with -o") do return
+	// Only the edited database can supply the parent generation.
+	if !testing.expect_value(test, os.remove(second), os.Error.None) do return
+
+	_ = invoke(test, folder, 1, "source", "inspect", "first.fms", "--syntax-digest", parent_pin)
+	_ = invoke(test, folder, 1, "source", "inspect", "first.fms", "--index-digest", parent_index, "--file-number", "1")
+	child_index := inspect_generation(test, folder, child_pin, child)
+	if !testing.expect(test, child_index != "" && child_index != parent_index) do return
+	check_syntax_damage(test, folder, child_index, child_pin, expected, 2, 0)
+	check_syntax_damage(test, folder, child_index, child_pin, expected, 1, 1)
+	_ = invoke(test, folder, 1, "source", "previous", "first.fms", "--syntax-digest", parent_pin, "-o", "refused.fms")
+	if !testing.expect(test, !os.exists(path.join(folder, "refused.fms")), "Reject a stale digest before writing the parent") do return
+	_, restored := invoke(test, folder, 0, "source", "previous", "first.fms", "--syntax-digest", child_pin, "-o", "restored.fms")
+	if !restored do return
+	parent, restore_error := os.read_entire_file(path.join(folder, "restored.fms"))
+	if !testing.expect_value(test, restore_error, os.Error.None) do return
+	if !testing.expect(test, bytes.equal(original, parent), "Restore the exact parent database") do return
+	if !testing.expect(test, len(child) > len(parent) && bytes.equal(child[:len(parent)], parent)) do return
+	if !testing.expect_value(test, os.write_entire_file(path.join(folder, "partial.fms"), child[:len(child) - 1]), os.Error.None) do return
+	_ = invoke(test, folder, 1, "source", "inspect", "partial.fms", "--syntax-digest", parent_pin)
+	recovered, complete := invoke(test, folder, 0, "source", "recover", "partial.fms", "--syntax-digest", parent_pin, "-o", "recovered.fms")
+	if !complete || !testing.expect_value(test, recovered, parent_pin) do return
+	prefix, prefix_error := os.read_entire_file(path.join(folder, "recovered.fms"))
+	if !testing.expect(test, prefix_error == .None && bytes.equal(prefix, original)) do return
+
+	for database_file, index in string.["restored.fms", "first.fms"] {
+		pin        := string.[parent_pin, child_pin][index]
+		executable := string.["parent.exe", "child.exe"][index]
+		_, built   := invoke(test, folder, 0, "build", database_file, "--syntax-digest", pin, "-o", executable)
+		if !built do return
+		_, ran := run_command(test, folder, int.[7, 123][index], {path.join(folder, executable)})
+		if !ran do return
+	}
+
+	// Compute the reference history with two independent edits.
+	child_snapshot, child_integer, selected_child := edit_target(test, folder, "first.fms", child_pin, "123")
+	if !selected_child || !testing.expect_value(test, child_integer, integer) do return
+	diagnostic, refused := invoke(test, folder, 1, "source", "edit", "first.fms", "--in-place", "--syntax-digest", child_pin,
+		"--base", child_snapshot, "--id", child_integer, "--set", "256")
+	if !refused || !testing.expect(test, strings.contains(diagnostic, "graph check failed"), diagnostic) do return
+	final_pin, completed := invoke(test, folder, 0, "source", "edit", "first.fms", "--syntax-digest", child_pin,
+		"--base", child_snapshot, "--id", integer, "--set", "7", "-o", "final.fms")
+	if !completed || !testing.expect(test, address_name(final_pin), final_pin) do return
+	final_bytes, final_error := os.read_entire_file(path.join(folder, "final.fms"))
+	if !testing.expect_value(test, final_error, os.Error.None) do return
+	if !testing.expect_value(test, os.remove(path.join(folder, "final.fms")), os.Error.None) do return
+	if !testing.expect_value(test, os.write_entire_file(first, original), os.Error.None) do return
+
+	first_step := strings.concatenate({integer, "=123"}) or_else ""
+	last_step  := strings.concatenate({integer, "=7"}) or_else ""
+	overflow   := strings.concatenate({integer, "=256"}) or_else ""
+	staged_error, rejected_step := invoke(test, folder, 1, "source", "edit", "first.fms", "--in-place", "--syntax-digest", parent_pin,
+		"--base", snapshot, "--step", first_step, "--step", overflow)
+	if !rejected_step || !testing.expect_value(test, staged_error, diagnostic) do return
+	splice := strings.concatenate({integer, "=delete"}) or_else ""
+
+	for option, index in string.["--change", "--id", "--set", "--splice", "-o"] {
+		argument := string.[last_step, integer, "7", splice, "refused.fms"][index]
+		diagnostic, rejected := invoke(test, folder, 2, "source", "edit", "first.fms", "--in-place", "--syntax-digest", parent_pin,
+			"--base", snapshot, "--step", first_step, option, argument)
+		expected_message := string.["--step", "invalid options", "invalid options", "--step", "--in-place"][index]
+		if !rejected || !testing.expect(test, strings.contains(diagnostic, expected_message), diagnostic) do return
+	}
+
+	if !testing.expect(test, !os.exists(path.join(folder, "refused.fms"))) do return
+	invalid_step := strings.concatenate({integer, "=invalid"}) or_else ""
+	failure, failed := invoke(test, folder, 1, "source", "edit", "first.fms", "--in-place", "--syntax-digest", parent_pin,
+		"--base", snapshot, "--step", first_step, "--step", invalid_step)
+	if !failed || !testing.expect(test, strings.contains(failure, "invalid or conflicting changes"), failure) do return
+	after_failure, failure_error := os.read_entire_file(first)
+	if !testing.expect_value(test, failure_error, os.Error.None) do return
+	if !testing.expect(test, bytes.equal(after_failure, original), "Publish no generation when the second step fails") do return
+
+	steps_pin, applied := invoke(test, folder, 0, "source", "edit", "first.fms", "--in-place", "--syntax-digest", parent_pin,
+		"--base", snapshot, "--step", first_step, "--step", last_step)
+	if !applied || !testing.expect_value(test, steps_pin, final_pin) do return
+	history, history_error := os.read_entire_file(first)
+	if !testing.expect_value(test, history_error, os.Error.None) do return
+	if !testing.expect(test, bytes.equal(history, final_bytes), "Match both independent generations byte for byte") do return
+	_, extracted := invoke(test, folder, 0, "source", "previous", "first.fms", "--syntax-digest", steps_pin, "-o", "intermediate.fms")
+	if !extracted do return
+	intermediate, intermediate_error := os.read_entire_file(path.join(folder, "intermediate.fms"))
+	if !testing.expect_value(test, intermediate_error, os.Error.None) do return
+	testing.expect(test, bytes.equal(intermediate, child), "Restore the generation after the first step")
+}

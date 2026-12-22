@@ -1,0 +1,448 @@
+#module checker
+
+#import "std:lang/lexer"
+#import "std:lang/parser"
+source_ids :: #import "std:lang/source"
+#import "std:memory"
+#import "std:slice"
+#import "std:sort"
+#import "std:text/strconv"
+
+@(private = "file")
+syntax_integer :: proc(ast: ^parser.Ast, node: parser.Ast_Node) -> (value: u64, ok: bool) {
+	if node.kind != .Expr_Int do return
+	token := ast.tokens[node.token]
+	if token.kind != .Integer || token.length == 0 || token.length > 19 do return
+	text := lexer.token_text(ast.source, token)
+	if len(text) > 1 && text[0] == '0' do return
+	value, ok = strconv.parse_u64(text, 10)
+	return value, ok && value <= u64(I64_MAX)
+}
+
+syntax_expressions :: proc(frozen: ^Frozen_Syntax, allocator: Allocator) -> (items: []source_ids.Scalar, ok: bool) {
+	return changed_syntax_expressions(frozen, nil, allocator)
+}
+
+@(private)
+changed_syntax_expressions :: proc(frozen, base: ^Frozen_Syntax, allocator: Allocator) -> (items: []source_ids.Scalar, ok: bool) {
+	if frozen == nil do return
+	files := frozen.snapshot.graph.files
+	count := 0
+
+	for &file, file_slot in files {
+		if !file.source_input || shared_syntax_file(frozen, base, file_slot) do continue
+
+		for node in file.ast.nodes[1:file.ast.node_count] {
+			_, eligible := syntax_integer(&file.ast, node)
+			if eligible do count += 1
+		}
+	}
+
+	result, failure := memory.make_slice_non_zeroed(source_ids.Scalar, count, allocator)
+	if failure != .None do return
+	index := 0
+
+	for &file, file_slot in files {
+		if !file.source_input || shared_syntax_file(frozen, base, file_slot) do continue
+
+		for node_index in 1..<file.ast.node_count {
+			value        := syntax_integer(&file.ast, file.ast.nodes[node_index]) or_continue
+			physical     := source_ids.node_identity(u32(file_slot + 1), syntax_node_id(&file, node_index))
+			result[index] = {id = source_ids.relocation_public_id(frozen.relocations, physical), kind = .Expr_Int, .value}
+			index        += 1
+		}
+	}
+
+	sort.sort_slice(result, source_ids.scalar_id_less)
+	return result, true
+}
+
+// Only verified ranges inherited from the same immutable graph share storage.
+@(private)
+shared_syntax_file :: proc(graph, base: ^Frozen_Syntax, slot: int) -> bool {
+	if syntax_rename_child(graph, base) do return slot < len(graph.rename_delta.offsets) && len(graph.rename_delta.offsets[slot]) == 0
+	return base != nil && slot < len(graph.file_records) && slot < len(base.file_records) &&
+	len(graph.file_records[slot]) != 0 && raw_data(graph.file_records[slot]) == raw_data(base.file_records[slot])
+}
+
+@(private = "file")
+syntax_token_index :: proc(file: ^Source_File, id: u64) -> (slot: u32, ok: bool) {
+	if source_ids.identity_is_token(id) do return syntax_token_slot(file, source_ids.identity_local_id(id))
+	node := syntax_resolve_node(file, id) or_return
+	slot  = file.ast.nodes[node].token
+	return slot, int(slot) < len(file.ast.tokens)
+}
+
+@(private)
+syntax_input_file :: proc(frozen: ^Frozen_Syntax, id: u64) -> (file: ^Source_File, ok: bool) {
+	if frozen == nil || !source_ids.identity_is_valid(id) do return
+	files       := frozen.snapshot.graph.files
+	file_number := int(source_ids.identity_file_number(id))
+	if file_number > len(files) do return
+	file = &files[file_number - 1]
+	return file, file.source_input
+}
+
+syntax_origin :: proc(frozen: ^Frozen_Syntax, id: u64) -> (module, path: string) {
+	physical, valid := syntax_physical_id(frozen, id)
+	if !valid do return
+	file, found := syntax_input_file(frozen, physical)
+	if !found do return
+	return frozen.snapshot.graph.modules[file.module_index].name, file.path
+}
+
+// Borrows the captured module's name and path. The identity is local to this snapshot.
+syntax_module_origin :: proc(frozen: ^Frozen_Syntax, id: u64) -> (identity: int, name, path: string, ok: bool) {
+	physical := syntax_physical_id(frozen, id) or_return
+	file     := syntax_input_file(frozen, physical) or_return
+	module   := frozen.snapshot.graph.modules[file.module_index]
+	return int(file.module_index), module.name, module.output_path, true
+}
+
+// Borrows the original spelling of a declaration and its half-open byte range.
+syntax_declaration_span :: proc(frozen: ^Frozen_Syntax, id: u64) -> (path, text: string, start, end: u32, ok: bool) {
+	physical := syntax_physical_id(frozen, id) or_return
+	file     := syntax_input_file(frozen, physical) or_return
+	slot     := syntax_resolve_node(file, physical) or_return
+	node     := file.ast.nodes[slot]
+	#partial switch node.kind {
+	case .Decl_Proc, .Decl_Const, .Decl_Struct, .Decl_Enum, .Decl_Union, .Decl_Bit_Field, .Decl_Distinct:
+		if node.span_start >= node.span_end || int(node.span_end) > len(file.ast.source) do return
+		return file.path, file.ast.source[node.span_start:node.span_end], node.span_start, node.span_end, true
+	}
+	return
+}
+
+// Borrows captured tokens from the first token at or after offset in the source file of id.
+syntax_tokens_from :: proc(frozen: ^Frozen_Syntax, id: u64, offset: u32) -> (tokens: []lexer.Token, ok: bool) {
+	physical := syntax_physical_id(frozen, id) or_return
+	file     := syntax_input_file(frozen, physical) or_return
+	first := sort.lower_bound(file.ast.tokens, lexer.Token { start = offset }, proc(left, right: lexer.Token) -> bool {
+			return left.start < right.start
+		})
+	return file.ast.tokens[first:], true
+}
+
+// Returns the path and token offset of a node in a captured source file.
+syntax_location :: proc(frozen: ^Frozen_Syntax, id: u64) -> (path: string, offset: u32) {
+	physical, visible := syntax_physical_id(frozen, id)
+	if !visible do return
+	file, found := syntax_input_file(frozen, physical)
+	if !found do return
+	slot, valid := syntax_token_index(file, physical)
+	if !valid do return
+	return file.path, file.ast.tokens[slot].start
+}
+
+// Returns the identifier spelling of the node's token.
+syntax_name_at :: proc(frozen: ^Frozen_Syntax, id: u64) -> (name: string, ok: bool) {
+	physical := syntax_physical_id(frozen, id) or_return
+	file     := syntax_input_file(frozen, physical) or_return
+	slot     := syntax_token_index(file, physical) or_return
+	token    := file.ast.tokens[slot]
+	if token.kind != .Identifier do return
+	return lexer.token_text(file.ast.source, token), true
+}
+
+apply_syntax_expressions :: proc(frozen: ^Frozen_Syntax, items: []source_ids.Scalar, allocator, temporary: Allocator) -> bool {
+	return syntax_apply_replacements(frozen, items, false, allocator, temporary)
+}
+
+// Declaration and occurrence IDs must be in strictly ascending order.
+apply_syntax_names :: proc(frozen: ^Frozen_Syntax, replacements: []source_ids.Scalar, allocator, temporary: Allocator) -> bool {
+	return syntax_apply_replacements(frozen, replacements, true, allocator, temporary)
+}
+
+@(private = "file")
+syntax_match_integers :: proc(file: ^Source_File, file_slot: int, items: []source_ids.Scalar) -> (count: int, changed, ok: bool) {
+	if file.syntax_node_ids != nil do return syntax_match_mapped_integers(file, file_slot, items)
+
+	for node_index in 1..<file.ast.node_count {
+		value := syntax_integer(&file.ast, file.ast.nodes[node_index]) or_continue
+		if count == len(items) do return
+		item := items[count]
+		if item.id != source_ids.node_identity(u32(file_slot + 1), node_index) || item.kind != .Expr_Int ||
+		item.name != "" || item.type_alias || item.value > u64(I64_MAX) do return
+		changed = changed || item.value != value
+		count  += 1
+	}
+
+	return count, changed, true
+}
+
+@(private = "file")
+syntax_match_mapped_integers :: proc(file: ^Source_File, file_slot: int, items: []source_ids.Scalar) -> (count: int, changed, ok: bool) {
+	expected := 0
+
+	for node in file.ast.nodes[1:file.ast.node_count] {
+		_, eligible := syntax_integer(&file.ast, node)
+		if eligible do expected += 1
+	}
+
+	if expected > len(items) do return
+
+	for item, index in items[:expected] {
+		if source_ids.identity_file_number(item.id) != u32(file_slot + 1) || (index > 0 && item.id <= items[index - 1].id) ||
+		item.kind != .Expr_Int || item.name != "" || item.type_alias || item.value > u64(I64_MAX) do return
+		slot   := syntax_resolve_node(file, item.id) or_return
+		value  := syntax_integer(&file.ast, file.ast.nodes[slot]) or_return
+		changed = changed || item.value != value
+	}
+
+	return expected, changed, true
+}
+
+@(private = "file")
+syntax_match_names :: proc(file: ^Source_File, file_slot: int, items: []source_ids.Scalar) -> (count: int, changed, ok: bool) {
+	for item, index in items {
+		if source_ids.identity_file_number(item.id) != u32(file_slot + 1) do break
+		if index > 0 && item.id <= items[index - 1].id do return
+		if !source_ids.identity_is_token(item.id) {
+			node := syntax_resolve_node(file, item.id) or_return
+			if file.ast.nodes[node].kind == .File do return
+		}
+		slot  := syntax_token_index(file, item.id) or_return
+		token := file.ast.tokens[slot]
+		if token.kind != .Identifier ||
+		len(item.name) > MAX_SOURCE_BYTES || !lexer.valid_identifier(item.name) do return
+		previous := lexer.token_text(file.ast.source, token)
+		if previous != item.name {
+			// These identifiers affect the loader's context and type information hints.
+			for spelling in string.[previous, item.name] {
+				switch spelling {
+				case "context_default", "any", "typeid_of", "type_info", "typeid": return
+				case:
+				}
+			}
+
+			// A name touching a number can become its exponent or base prefix.
+			if token.start != 0 && file.ast.source[token.start - 1] >= '0' && file.ast.source[token.start - 1] <= '9' do return
+			changed = true
+		}
+		count += 1
+	}
+
+	return count, changed, true
+}
+
+@(private = "file")
+syntax_apply_replacements :: proc(frozen: ^Frozen_Syntax, items: []source_ids.Scalar, names: bool, allocator, temporary: Allocator) -> bool {
+	if frozen == nil do return false
+	if len(source_ids.relocation_entries(frozen.relocations)) == 0 do return syntax_apply_physical_replacements(frozen, items, names, allocator, temporary)
+	physical_items, failure := memory.make_slice_non_zeroed(source_ids.Scalar, len(items), temporary)
+	if failure != .None do return false
+	defer memory.free_slice(physical_items, temporary)
+
+	for item, index in items {
+		if index > 0 && item.id <= items[index - 1].id do return false
+		item.id = syntax_physical_id(frozen, item.id) or_return
+		physical_items[index] = item
+	}
+
+	sort.sort_slice(physical_items, source_ids.scalar_id_less)
+	return syntax_apply_physical_replacements(frozen, physical_items, names, allocator, temporary)
+}
+
+// Keep unchanged tables shared. Publish the new file table only after every edit succeeds.
+@(private = "file")
+syntax_apply_physical_replacements :: proc(frozen: ^Frozen_Syntax, items: []source_ids.Scalar, names: bool, allocator, temporary: Allocator) -> bool {
+	files   := frozen.snapshot.graph.files
+	records := frozen.file_records
+	updated_files: []Source_File
+	offsets: [][]u32
+	index := 0
+
+	for &file, file_slot in files {
+		if !file.source_input do continue
+		first := index
+		count: int
+		changed, matched: bool
+		if names {
+			count, changed, matched = syntax_match_names(&file, file_slot, items[index:])
+		} else {
+			count, changed, matched = syntax_match_integers(&file, file_slot, items[index:])
+		}
+		if !matched do return false
+		index += count
+		if !changed do continue
+		if updated_files == nil {
+			copied, failure := slice.clone(files, allocator)
+			if failure != .None do return false
+			updated_files = copied
+			if records != nil {
+				records, failure = slice.clone(records, allocator)
+				if failure != .None do return false
+			}
+			offsets, failure = memory.make_slice([]u32, len(files), allocator)
+			if failure != .None do return false
+		}
+		if !syntax_update_file(&updated_files[file_slot], items[first:index], names, allocator, temporary, &offsets[file_slot]) do return false
+		if records != nil do records[file_slot] = nil
+	}
+
+	if index != len(items) do return false
+	if updated_files != nil {
+		frozen.snapshot.graph.files = updated_files
+		frozen.file_records         = records
+		frozen.rename_delta         = {}
+		frozen.integer_delta        = {}
+		if names {
+			frozen.rename_delta = {before = files, after = updated_files, .offsets}
+		} else {
+			frozen.integer_delta = {before = files, after = updated_files, tokens = offsets}
+		}
+	}
+	return true
+}
+
+@(private = "file")
+Syntax_Replacement :: struct {
+	token_index, old_end, new_length: u32,
+	value: u64,
+	name:  string,
+	shift: int,
+}
+
+@(private = "file")
+syntax_replacement_token_less :: proc(left, right: Syntax_Replacement) -> bool {
+	return left.token_index < right.token_index
+}
+
+@(private = "file")
+syntax_replacement_end_less :: proc(left, right: Syntax_Replacement) -> bool {
+	return left.old_end < right.old_end
+}
+
+@(private = "file")
+syntax_shift_offset :: proc(replacements: []Syntax_Replacement, offset: u32) -> u32 {
+	// No syntax span boundary lies inside an edited token.
+	index := sort.upper_bound(replacements, Syntax_Replacement {old_end = offset}, syntax_replacement_end_less)
+	if index == 0 do return offset
+	return u32(int(offset) + replacements[index - 1].shift)
+}
+
+@(private = "file")
+syntax_replacement_text :: proc(replacement: Syntax_Replacement, buffer: []u8) -> (text: string, ok: bool) {
+	if replacement.name != "" do return replacement.name, true
+	return strconv.format_u64(buffer, replacement.value)
+}
+
+@(private = "file")
+syntax_update_file :: proc(file: ^Source_File, items: []source_ids.Scalar, names: bool, allocator, temporary: Allocator, positions: ^[]u32) -> (ok: bool) {
+	original := file.ast
+	replacements, failure := memory.make_slice_non_zeroed(Syntax_Replacement, len(items), temporary)
+	if failure != .None do return
+	defer memory.free_slice(replacements, temporary)
+
+	for item, index in items {
+		token_index := syntax_token_index(file, item.id) or_return
+		replacements[index] = {
+			.token_index,
+			value = 0 if names else item.value,
+			name  = item.name,
+		}
+	}
+
+	sort.heap_sort(replacements, syntax_replacement_token_less)
+
+	count, shift := 0, 0
+	buffer: [19]u8
+
+	for replacement, index in replacements {
+		if index > 0 && replacement.token_index == replacements[index - 1].token_index {
+			previous := replacements[index - 1]
+			if replacement.value != previous.value || replacement.name != previous.name do return
+			continue
+		}
+		token := original.tokens[replacement.token_index]
+		text  := syntax_replacement_text(replacement, buffer) or_return
+		if text == lexer.token_text(original.source, token) do continue
+		end := token.start + token.length
+		if !names && replacement.value == 0 && int(end) < len(original.source) {
+			// A zero next to a base marker changes the token kind or its boundaries.
+			switch original.source[end] {
+			case 'x', 'X', 'b', 'B', 'o', 'O', 'h', 'H': return
+			case:
+			}
+		}
+		shift += len(text) - int(token.length)
+		replacement.old_end    = end
+		replacement.new_length = u32(len(text))
+		replacement.shift      = shift
+		replacements[count]    = replacement
+		count += 1
+	}
+
+	if count == 0 do return true
+	updated_length := len(original.source) + shift
+	if updated_length > MAX_SOURCE_BYTES do return
+	updated, source_error := memory.make_slice_non_zeroed(u8, updated_length, allocator)
+	if source_error != .None do return
+	tokens, token_error := slice.clone(original.tokens, allocator)
+	if token_error != .None do return
+	result, error := memory.make_slice_non_zeroed(u32, count, allocator)
+	if error != .None do return false
+	positions^ = result
+	old_cursor, new_cursor, replacement_index, token_shift := 0, 0, 0, 0
+	original_bytes := transmute([]u8) original.source
+
+	for &token, token_index in tokens {
+		start      := int(token.start)
+		token.start = u32(start + token_shift)
+		if replacement_index == count || int(replacements[replacement_index].token_index) != token_index do continue
+		replacement := replacements[replacement_index]
+		new_cursor  += copy(updated[new_cursor:], original_bytes[old_cursor:start])
+		text        := syntax_replacement_text(replacement, buffer) or_return
+		new_cursor  += copy(updated[new_cursor:], transmute([]u8) text)
+		old_cursor   = int(replacement.old_end)
+		token.length = replacement.new_length
+		positions^[replacement_index] = token.start if names else replacement.token_index
+		token_shift        = replacement.shift
+		replacement_index += 1
+	}
+
+	_ = copy(updated[new_cursor:], original_bytes[old_cursor:])
+	file.ast.source = string(updated)
+	file.ast.tokens = tokens
+	return syntax_shift_file_spans(file, replacements[:count], allocator) == .None
+}
+
+@(private = "file")
+syntax_shift_file_spans :: proc(file: ^Source_File, replacements: []Syntax_Replacement, allocator: Allocator) -> (failure: memory.Allocator_Error) {
+	nodes := slice.clone(file.ast.nodes, allocator) or_return
+
+	for &node in nodes {
+		// Attribute metadata uses these fields as token indexes.
+		if node.kind == .Declaration_Attributes do continue
+		node.span_start = syntax_shift_offset(replacements, node.span_start)
+		node.span_end   = syntax_shift_offset(replacements, node.span_end)
+	}
+
+	lines := slice.clone(file.line_offsets, allocator) or_return
+
+	for &offset in lines do offset = syntax_shift_offset(replacements, offset)
+
+	chunks := slice.clone(file.prepared_procedures, allocator) or_return
+
+	for &chunk in chunks {
+		records := slice.clone(chunk, allocator) or_return
+
+		for &record in records {
+			record.name_start = syntax_shift_offset(replacements, record.name_start)
+			record.span_start = syntax_shift_offset(replacements, record.span_start)
+			record.span_end   = syntax_shift_offset(replacements, record.span_end)
+			index := sort.lower_bound(replacements, Syntax_Replacement {token_index = record.token}, syntax_replacement_token_less)
+			if index < len(replacements) && replacements[index].token_index == record.token && replacements[index].name != "" {
+				record.name_length = replacements[index].new_length
+				record.name_hash   = symbol_name_hash(replacements[index].name)
+			}
+		}
+
+		chunk = records
+	}
+
+	file.ast.nodes    = nodes
+	file.line_offsets = lines
+	file.prepared_procedures = chunks
+	return
+}

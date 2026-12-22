@@ -1,0 +1,192 @@
+#module structured
+
+#import "std:collections"
+#import "std:lang/source"
+#import "std:memory"
+
+@(private)
+has_syntax_name :: proc(names: ^collections.Map(string, bool), name: string) -> bool {
+	_, found := collections.map_get(names, name)
+	return found
+}
+
+@(private)
+add_syntax_name :: proc(names: ^collections.Map(string, bool), name: string) -> bool {
+	return !has_syntax_name(names, name) && collections.map_set(names, name, true) == .None
+}
+
+@(private)
+Syntax_Signature :: struct {
+	kind:  Kind,
+	arity: int,
+}
+
+@(private = "file")
+plain_marker :: proc(expression: Expression) -> bool {
+	return expression.name == "" && expression.value == 0
+}
+
+// Inspect only the signature. Recursive calls do not require a walk of their targets.
+@(private = "file")
+read_syntax_signature :: proc(declaration: Declaration, signature: ^Syntax_Signature, allocator: Allocator) -> bool {
+	if declaration.parameter != "" || declaration.constant || declaration.file_private do return false
+	body := declaration.body
+	if len(body) < 2 do return false
+	marker := body[len(body) - 1]
+	if !plain_marker(marker) do return false
+
+	signature.kind = marker.kind
+	switch marker.kind {
+	case .Record:
+		fields := body[:len(body) - 1]
+		names  := collections.Map(string, bool) {.allocator}
+		defer collections.map_destroy(&names)
+
+		for field in fields {
+			if field.kind != .Field || field.value != 0 || !source.valid_name(field.name) ||
+			!add_syntax_name(&names, field.name) do return false
+		}
+
+		signature.arity = len(fields)
+	case .Procedure:
+		for expression, position in body[:len(body) - 1] {
+			if expression.kind == .Result {
+				signature.arity = position
+				return position + 3 < len(body)
+			}
+			if expression.kind != .Argument && expression.kind != .Pointer_Argument do return false
+		}
+
+		return false
+	case:
+		return false
+	}
+
+	return true
+}
+
+@(private)
+syntax_arity :: proc(index: ^Declaration_Index, expression: Expression, unit: int) -> int {
+	switch expression.kind {
+	case .Integer, .Variable:
+		return 0
+	case .Add, .Subtract, .Multiply, .Not_Equal:
+		return 2
+	case .Address, .Select:
+		return 1
+	case .Call, .Construct:
+		slot := slot_by_id(index, expression.value)
+		if slot < 0 do return -1
+		signature   := index.syntax[slot]
+		target_unit := int(index.slot_units[slot])
+		if expression.kind == .Construct {
+			if signature.kind != .Record || target_unit != unit do return -1
+		} else {
+			if signature.kind != .Procedure do return -1
+			if target_unit != unit && !collections.bit_array_get(&index.direct_imports, unit * len(index.units) + target_unit) do return -1
+		}
+		return signature.arity
+	case:
+		return -1
+	}
+}
+
+@(private = "file")
+syntax_type :: proc(index: ^Declaration_Index, id: u64, unit: int) -> bool {
+	slot := slot_by_id(index, id)
+	return slot >= 0 && index.syntax[slot].kind == .Record && int(index.slot_units[slot]) == unit
+}
+
+@(private = "file")
+syntax_visible :: proc(index: ^Declaration_Index, id: u64, unit: int, bindings: ^collections.Map(string, bool)) -> bool {
+	slot := slot_by_id(index, id)
+	if slot < 0 do return false
+	target_unit := int(index.slot_units[slot])
+	name        := index.declarations[slot].name
+	if target_unit != unit do name = index.units[target_unit].module_name
+	return !has_syntax_name(bindings, name)
+}
+
+@(private = "file")
+valid_syntax_operand :: proc(index: ^Declaration_Index, expression: Expression, unit: int, bindings: ^collections.Map(string, bool)) -> bool {
+	switch expression.kind {
+	case .Integer:
+		return expression.name == "" && expression.value <= 0x7fff_ffff_ffff_ffff
+	case .Variable:
+		return expression.value == 0 && has_syntax_name(bindings, expression.name)
+	case .Select:
+		return expression.value == 0 && source.valid_name(expression.name)
+	case .Call, .Construct:
+		return expression.name == "" && syntax_visible(index, expression.value, unit, bindings)
+	case:
+		return plain_marker(expression)
+	}
+}
+
+@(private = "file")
+valid_syntax_procedure :: proc(index: ^Declaration_Index, slot: int, allocator: Allocator) -> bool {
+	body     := index.declarations[slot].body
+	unit     := int(index.slot_units[slot])
+	arity    := index.syntax[slot].arity
+	bindings := collections.Map(string, bool) {.allocator}
+	defer collections.map_destroy(&bindings)
+
+	for argument in body[:arity] {
+		if !source.valid_name(argument.name) || !add_syntax_name(&bindings, argument.name) do return false
+		if argument.value != 0 || argument.kind == .Pointer_Argument {
+			if !syntax_type(index, argument.value, unit) do return false
+		}
+	}
+
+	result := body[arity]
+	if result.name != "" || (result.value != 0 && !syntax_type(index, result.value, unit)) do return false
+
+	instructions := body[arity + 1:len(body) - 1]
+	// Each instruction can leave at most one more operand pending.
+	heights, allocation_error := memory.make_slice_non_zeroed(u8, len(instructions), allocator)
+	if allocation_error != .None do return false
+	defer memory.free_slice(heights, allocator)
+	count := 0
+
+	for expression, position in instructions {
+		switch expression.kind {
+		case .Local:
+			if count != 1 || expression.value != 0 || !source.valid_name(expression.name) ||
+			!add_syntax_name(&bindings, expression.name) do return false
+			count = 0
+		case .Guard:
+			if count != 2 || !plain_marker(expression) do return false
+			count = 0
+		case .Return:
+			return count == 1 && position == len(instructions) - 1 && plain_marker(expression)
+		case:
+			operands := syntax_arity(index, expression, unit)
+			if operands < 0 || count < operands || !valid_syntax_operand(index, expression, unit, &bindings) do return false
+			height := 1
+
+			for _ in 0..<operands {
+				count -= 1
+				height = max(height, int(heights[count]) + 1)
+			}
+
+			if height > MAX_DEPTH do return false
+			heights[count] = u8(height)
+			count         += 1
+		}
+	}
+
+	return false
+}
+
+@(private)
+validate_syntax :: proc(index: ^Declaration_Index, allocator: Allocator) -> bool {
+	for declaration, slot in index.declarations {
+		if !read_syntax_signature(declaration, &index.syntax[slot], allocator) do return false
+	}
+
+	for _, slot in index.declarations {
+		if index.syntax[slot].kind == .Procedure && !valid_syntax_procedure(index, slot, allocator) do return false
+	}
+
+	return true
+}

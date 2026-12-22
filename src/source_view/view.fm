@@ -1,0 +1,604 @@
+#module source_view
+
+dashboard :: #import "std:devenv/build/view"
+#import "../commands"
+#import "std:collections"
+#import "std:format"
+#import "std:hash/blake3"
+#import "std:path"
+#import "std:text/utf8"
+#import "std:threads"
+#import "std:devenv/workbench"
+#import "std:ui"
+
+Editor :: struct {
+	source_area: ui.Rect,
+	inline_edit: Inline_Edit,
+	map:         Dependency_Map,
+	table, outline: ui.Table,
+	field, search, description: ui.Text_Field,
+	message:         int,
+	occurrence:      u64,
+	rejected_target: u64,
+	checked_field:   u64,
+	field_error:     string,
+	donor_row, first_row, last_row: int,
+	horizontal, active_symbol:      int,
+	last_focus, pressed_focus, return_focus: int,
+	draft_notice:  Draft_Notice,
+	draft:         Draft_Editor,
+	pending_input: Pending_Input,
+	pending_source: Source_Read,
+	reading:        Reading,
+	history:        History_Panel,
+	data:        Data_Panel,
+	performance: bool,
+	performance_draft: u64,
+	show_sidebar:      bool,
+	waiting, initialized, hide_sidebar, settings, details, restore_failed: bool,
+}
+
+@(private) worker: Worker
+@(private) editor: Editor
+@(private) Draft_Notice :: enum { None, Saved, Save_Failed }
+@(private) EDIT_FIELD :: 8
+@(private) CODE_TABLE :: 5
+@(private) DESCRIPTION_FIELD :: 28
+@(private = "file") SAVE_DRAFT :: 29
+@(private) SOURCE_MIN_WIDTH :: 600
+
+@(private)
+Source_Read :: struct {
+	view: Projection,
+	input, output, status, redo, publication_error: string,
+	issues: []string,
+	analysis_status: string,
+	digest: [2 * blake3.DIGEST_SIZE]u8,
+	number: int,
+	mode:   Splice_Mode,
+	in_place, graph, rooted, read_only, verified_base: bool,
+	performance_enabled: bool,
+	dirty, draft_redo, can_amend, saved_draft: bool,
+	has_parent, has_preferred, has_branches, failed, saving_draft: bool,
+}
+
+@(private)
+read_source :: proc(panel: ^Editor, job: ^Worker) -> Source_Read {
+	current := job.session.current
+	return {
+		view = job.view, input = job.input, output = job.output, status = job.status, redo = job.redo,
+		publication_error = editor_publication_error(panel, job),
+		issues = current.analysis.messages, analysis_status = current.analysis.status,
+		digest = job.digest, number = current.number, mode = job.session.splice_mode,
+		in_place = job.in_place, graph = job.syntax_digest != "", rooted = job.session.graph_root != 0,
+		read_only = job.saved != nil, verified_base = job.verified_base, dirty = job.dirty,
+		performance_enabled = job.performance_enabled,
+		draft_redo = job.draft_redo, can_amend = job.can_amend, saved_draft = has_saved_draft(panel, job),
+		has_parent = current.revision.parent != (blake3.Digest {}), has_preferred = current.preferred != nil,
+		has_branches = current.first != nil && current.first.sibling != nil,
+		failed = job.failed && !(job.in_place && draft_apply_failed(job)), saving_draft = job.request.action == .Save_Draft,
+	}
+}
+
+@(private = "file")
+build_available :: proc(panel: ^Editor, source: ^Source_Read) -> bool {
+	return source.performance_enabled && source.verified_base && len(source.issues) == 0 &&
+	panel.draft.field.target == 0 && panel.field_error == "" && panel.rejected_target == 0
+}
+
+@(private = "file")
+toolbar :: proc(state: ^ui.Context, panel: ^Editor, source: ^Source_Read, pending: bool, request: ^Request) {
+	width := workbench.action_limit(state)
+	theme := state.theme
+	wide  := width >= 980
+	// On narrow native frames the drag area moves to the left of the first control.
+	small := width < 600
+	if small do width = workbench.header_right(state)
+	content_left := workbench.view_bounds(state).right + (10 if small else 16)
+	ui.fill(state, {content_left - 8, 15, content_left - 7, 39}, theme.border)
+	dirty := source.graph && source.dirty
+	amend := dirty && source.can_amend
+	save_draft := source.in_place && (dirty || source.draft_redo || pending || source.saved_draft ||
+		panel.draft.number != panel.draft.confirmed)
+	publication_error := source.publication_error
+	step    := 94 if wide else 36 if small else 40
+	actions := width - (86 if small else 190)
+	show_history_label := wide || (source.in_place && !small && width >= 720)
+	controls := actions - 2 * step - (98 if show_history_label else step)
+	keys     := state.focus != EDIT_FIELD && state.focus != 31 && !pending
+	commit_key: bool
+	description: string
+	if save_draft || (source.in_place && source.verified_base) {
+		save_left := controls - (step if small else 42 if width < 720 else 108)
+		field     := &panel.description
+		commit_key = dirty && keys && ui.shortcut(state, .Enter, {.Ctrl})
+		if commit_key && field.length == 0 do state.focus = DESCRIPTION_FIELD
+		if ui.text_field(state, DESCRIPTION_FIELD, { content_left, 10, save_left - 8, 44 }, field) do draft_changed(panel)
+		description = ui.value(field)
+		if description == "" {
+			placeholder := "Change" if save_left - content_left < 112 else "Description"
+			ui.ellipsized_label(state, {content_left + 9, 10, save_left - 12, 44}, placeholder, theme.muted)
+		}
+		commit_key = commit_key || (dirty && keys && state.focus == DESCRIPTION_FIELD && ui.shortcut(state, .Enter))
+		bounds    := ui.Rect {save_left, 10, controls - 2, 44}
+		if state.event.kind == .Press && ui.hovered(state, bounds) do panel.pressed_focus = panel.last_focus
+		if workbench.tool(state, SAVE_DRAFT, bounds, .Save, "" if width < 720 else "Save draft", !save_draft, .Raised) || (save_draft && ui.shortcut(state, .S, { .Ctrl })) {
+			panel.return_focus = panel.pressed_focus if state.event.kind == .Release else state.focus
+			request.action     = .Save_Draft
+			if pending do request.pending = { target = request.occurrence, text = ui.value(&panel.field), anchor = panel.field.anchor, caret = panel.field.caret }
+		}
+	} else {
+		mark(state, {content_left, 0, content_left + 22, 54}, .File, theme.muted)
+		name := path.base_name(source.input)
+		ui.ellipsized_label(state, {content_left + 29, 0, controls - 6, 54}, name, theme.text)
+		if wide && !source.in_place {
+			left := content_left + 45 + ui.text_width(name)
+			if left + 110 < controls {
+				mark(state, {left, 0, left + 20, 54}, .Chevron_Right, theme.inactive_text)
+				buffer: [48]u8
+				revision := format.to_buffer(buffer, "Revision {}", source.number) or_else ""
+				caption(state, {left + 26, 0, controls, 54}, revision, theme.muted)
+			}
+		}
+	}
+	left         := controls
+	history_keys := keys && state.focus != DESCRIPTION_FIELD
+	can_undo     := dirty || (!source.in_place && source.has_parent)
+	draft_redo   := source.graph && source.draft_redo
+	can_redo     := draft_redo || (!source.in_place && !dirty && source.has_preferred)
+	redo         := "Redo" if source.in_place || draft_redo || dirty else source.redo
+	if workbench.tool(state, 1, { left, 10, left + step - 2, 44 }, .Undo, "Undo" if wide else "", !can_undo || pending) ||
+	(history_keys && can_undo && ui.shortcut(state, .Z, {.Ctrl})) do request.action = .Undo
+	left += step
+	if workbench.tool(state, 2, { left, 10, left + step - 2, 44 }, .Redo, redo if wide else "", !can_redo || pending) ||
+	(history_keys && can_redo && ui.shortcut(state, .Z, {.Ctrl, .Shift})) do request.action = .Redo
+	left    += step
+	history := ui.Rect {left, 10, actions, 44}
+	if source.in_place || amend {
+		can_amend := amend && !pending && publication_error == ""
+		if workbench.tool(state, 27, history, .History, "Amend" if show_history_label else "", !can_amend) ||
+		(keys && can_amend && ui.shortcut(state, .Enter, {.Ctrl, .Shift})) do request.action = .Amend
+	} else if workbench.tool(state, 3, history, .History, "Branch" if wide else "", dirty || pending || !source.has_branches) do request.action = .Branch
+	if workbench.tool(state, 24, { actions + 4, 10, actions + 40, 44 }, .Tune, "", false, .Active if panel.settings else .Quiet) {
+		panel.settings     = !panel.settings
+		panel.hide_sidebar = false
+	}
+	primary := ui.Rect {actions + 44, 10, width - 6, 44}
+	if dirty {
+		can_commit := !pending && publication_error == "" && (!source.in_place || description != "")
+		if workbench.tool(state, 26, primary, .Check, "" if small else "Commit", !can_commit, .Primary) ||
+		(can_commit && (commit_key || (!source.in_place && keys && ui.shortcut(state, .Enter, {.Ctrl})))) do request.action = .Commit
+	} else if source.in_place && publication_error != "" {
+		if small do mark(state, primary, .Warning, workbench.ink(state, 0xff889c, 0xb32637))
+		else do caption(state, primary, "Out of date", workbench.ink(state, 0xff889c, 0xb32637))
+	} else if source.in_place {
+		if !save_draft {
+			mark(state, {primary.left, 10, primary.left + 23, 44}, .Check, theme.accent)
+			if !small do caption(state, { primary.left + 27, 10, width - 10, 44 }, "Saved", theme.accent)
+		}
+	} else {
+		saved := source.read_only
+		if workbench.tool(state, 4, primary, .Check if saved else .Save, "" if small else "Saved" if saved else "Save copy", saved || pending, .Primary) ||
+		(!pending && !saved && ui.shortcut(state, .S, {.Ctrl})) do request.action = .Save
+	}
+	if source.in_place && (request.action == .Commit || request.action == .Amend || request.action == .Save_Draft) {
+		request.description = description
+	}
+}
+
+@(private)
+set_field :: proc(state: ^ui.Context, field: ^ui.Text_Field, text: string) -> bool {
+	ui.text_field_reset(field)
+	field.error = collections.append_slice(&field.storage, transmute([]u8) text)
+	if field.error != .None {
+		state.error = field.error
+		return false
+	}
+	field.buffer = field.storage.data[:field.storage.capacity]
+	field.length = field.storage.count
+	field.caret  = field.length
+	return true
+}
+
+@(private)
+valid_field_selection :: proc(field: Pending_Field) -> bool {
+	last := max(field.anchor, field.caret)
+	if min(field.anchor, field.caret) < 0 || last > len(field.text) || !utf8.is_valid(field.text) do return false
+	anchor, caret := field.anchor == 0, field.caret == 0
+	iterator      := utf8.decode_grapheme_iterator_make(field.text)
+
+	for iterator.byte_pos < last {
+		_, _   = utf8.decode_grapheme_iterate(&iterator) or_return
+		anchor = anchor || iterator.byte_pos == field.anchor
+		caret  = caret || iterator.byte_pos == field.caret
+	}
+
+	return anchor && caret
+}
+
+@(private = "file")
+restore_draft :: proc(state: ^ui.Context, panel: ^Editor, job: ^Worker) -> bool {
+	// Load has already checked UTF-8 and grapheme boundaries.
+	pending := job.restored_field
+	if pending.target != 0 {
+		selected := job.view.rows[fold_row(&job.view, panel.table.selected)]
+		if selected.occurrence != pending.target || (selected.kind != .Name && selected.kind != .Integer) ||
+		min(pending.anchor, pending.caret) < 0 || max(pending.anchor, pending.caret) > len(pending.text) do return false
+	}
+	if !set_field(state, &panel.description, job.restored_description) do return false
+	panel.description.anchor = panel.description.caret
+	if pending.target == 0 {
+		if job.dirty || job.draft_redo || job.draft_saved do panel.return_focus = DESCRIPTION_FIELD
+		return true
+	}
+	if !set_field(state, &panel.field, pending.text) do return false
+	panel.occurrence = pending.target
+	panel.field.anchor, panel.field.caret = pending.anchor, pending.caret
+	panel.return_focus = EDIT_FIELD
+	return true
+}
+
+@(private = "file")
+keep_edit_selection :: proc(state: ^ui.Context) {
+	if state.consumed || state.popup != 0 do return
+	event   := state.event
+	blocked := false
+	if state.focus == CODE_TABLE && event.kind == .Key_Down {
+		navigate := event.key == .Up || event.key == .Down || event.key == .Home || event.key == .End || event.key == .Enter
+		blocked   = (event.modifiers == {} && navigate) || (event.modifiers == {.Ctrl, .Shift} && event.key == .F)
+	}
+	if blocked {
+		state.active   = 0
+		state.focus    = EDIT_FIELD
+		state.consumed = true
+	}
+}
+
+@(private = "file")
+edit_selection :: proc(state: ^ui.Context, panel: ^Editor, source: ^Source_Read, selected: Row, table: ui.Table_View, request: ^Request) -> bool {
+	if selected.caller != 0 && table.focused && ui.shortcut(state, .Enter) {
+		select_row(panel, &source.view, source.view.headings[selected.caller - 1], table.end - table.first)
+	}
+	if !panel.inline_edit.active && selected.kind == .Name && table.focused && ui.shortcut(state, .Enter) do request.action = .Fold
+	if source.read_only do return false
+	return inline_edit(state, panel, selected, source.in_place, false, request)
+}
+
+@(private = "file")
+splice_bar :: proc(state: ^ui.Context, panel: ^Editor, source: ^Source_Read, selected: Row, top: int, request: ^Request) {
+	width := state.viewport_width
+	ui.fill(state, {0, top - 3, width, top + 40}, state.theme.surface)
+	value     := source.mode == .Expression
+	procedure := !value && selected.kind == .Name && selected.procedure
+	anchor    := procedure || selected.kind == (.Expression if value else .Statement)
+	index     := fold_row(&source.view, panel.table.selected)
+	own       := panel.donor_row == index + 1
+	if workbench.tool(state, 18, { 14, top, 166, top + 32 }, .Close if own else .Copy, "Clear donor" if own else "Use as donor", !anchor, .Active) {
+		panel.donor_row = 0 if own else index + 1
+		own = !own
+	}
+	if panel.donor_row != 0 do request.donor = source.view.rows[panel.donor_row - 1].occurrence
+	missing := !anchor || request.donor == 0
+	if !missing {
+		donor  := source.view.rows[panel.donor_row - 1]
+		missing = donor.kind != selected.kind || (procedure && donor.path == selected.path)
+	}
+	if value {
+		if workbench.tool(state, 19, { 174, top, 308, top + 32 }, .Paste, "Copy here", missing || own, .Raised) do request.action = .Copy_Expression
+	} else if procedure {
+		if workbench.tool(state, 22, { 174, top, 318, top + 32 }, .Cut, "Move after", missing || own, .Raised) do request.action = .Move_After
+	} else {
+		compact  := width < 690
+		move_end := 526 if compact else 570
+		if workbench.tool(state, 19, { 174, top, 310, top + 32 }, .Add, "Insert after", missing, .Raised) do request.action = .Insert_After
+		if workbench.tool(state, 20, { 318, top, 432, top + 32 }, .Paste, "Replace", missing || own, .Raised) do request.action = .Replace_Statement
+		if workbench.tool(state, 22, { 440, top, move_end, top + 32 }, .Cut, "Move" if compact else "Move after", missing || own, .Raised) do request.action = .Move_After
+		if workbench.tool(state, 21, { move_end + 8, top, min(width - 12, 678), top + 32 }, .Delete, "" if compact else "Delete", !anchor, .Danger) do request.action = .Delete_Statement
+	}
+	if request.donor != 0 && (panel.donor_row <= panel.first_row || panel.donor_row > panel.last_row + 1) {
+		donor := source.view.rows[panel.donor_row - 1]
+		caption(state, { 324 if value || procedure else 694, top, width - 12, top + 32 }, donor.initial if donor.kind == .Name else donor.text, state.theme.accent, &ui.mono)
+	}
+}
+
+frame :: proc(state: ^ui.Context, panel: ^Editor, job: ^Worker) -> Request {
+	width, height := state.viewport_width, state.viewport_height
+	defer panel.last_focus = state.focus if state.focus_seen else 0
+	workbench.apply(state, panel.reading.appearance)
+	state.content_zoom = false
+	ui.fill(state, {0, 0, width, height}, state.theme.background)
+	if !panel.performance do _ = workbench.header(state)
+	if !panel.initialized {
+		panel.initialized         = true
+		panel.map.trail.allocator = state.allocator
+		panel.reading = default_reading()
+		panel.search.storage.allocator      = state.allocator
+		panel.search.history_allocator      = state.allocator
+		panel.field.history_allocator       = state.allocator
+		panel.field.storage.allocator       = state.allocator
+		panel.description.history_allocator = state.allocator
+		panel.description.storage.allocator = state.allocator
+	}
+	signal     := job.signal.load(.Acquire)
+	awaiting   := panel.waiting && signal != 0
+	validating := awaiting && len(panel.pending_source.view.rows) != 0
+	if awaiting && !validating {
+		ui.ellipsized_label(state, {59, 0, workbench.header_right(state), 54}, "Updating structured source…", state.theme.text)
+		edit_pending_input(state, panel)
+		return {}
+	}
+	if !awaiting && job.session.current == nil {
+		panel.waiting = false
+		ui.ellipsized_label(state, {59, 10, workbench.header_right(state), 46}, job.status, workbench.ink(state, 0xff889c, 0xb32637))
+		return {}
+	}
+	graph    := panel.pending_source.graph if validating else job.syntax_digest != ""
+	in_place := job.in_place
+	splicing := panel.pending_source.mode != .None if validating else job.session.splice_mode != .None && job.saved == nil
+	controls := 40 if splicing else 0
+	bottom   := height - 36 - controls
+	details_height := 34 * (int(graph) + 1)
+	details_fit    := !in_place || bottom - details_height >= 144
+	if !details_fit do panel.details = false
+	if panel.details do bottom -= details_height
+	fits    := width >= SOURCE_MIN_WIDTH && bottom >= 144
+	visible := max(1, (bottom - 104) / line_height(panel))
+	if validating {
+		_    = workbench.switch_view(state, 8300, workbench.view_bounds(state), .Source, false)
+		_, _ = source_frame(state, panel, &panel.pending_source, bottom, controls, visible, details_fit, fits, true, signal)
+		return {}
+	}
+	view := &job.view
+	if panel.waiting && (fits || in_place) {
+		panel.waiting        = false
+		panel.pending_source = {}
+		panel.draft.saved_after_failure = false
+		action    := job.request.action
+		_, branch := database_branch_action(action)
+		if job.in_place && (action == .Commit || action == .Amend || branch) {
+			state.focus = DESCRIPTION_FIELD
+			if !job.failed {
+				ui.text_field_reset(&panel.description)
+				state.focus = 5
+				floor      := panel.draft.number
+				if branch do floor = job.request.input_number
+				drop_manual_drafts(&panel.draft, floor)
+				panel.draft = {
+					number = floor, .floor, confirmed = floor, closing = panel.draft.closing,
+					manual = panel.draft.manual, lent = panel.draft.lent, close_focus = panel.draft.close_focus,
+				}
+				panel.draft_notice = .None
+			}
+		}
+		if branch do finish_branch(state, panel, job)
+		if !job.failed && action != .Save {
+			map_reset(&panel.map)
+			panel.message, panel.donor_row, panel.active_symbol = 0, 0, 0
+			select_row(panel, view, view.selected, visible)
+			if branch && !panel.draft.closing do return open_history(panel, CODE_TABLE, 0)
+			if job.in_place && changes_draft_cursor(action) {
+				panel.draft.field = {}
+				draft_changed(panel)
+			}
+			if action == .Load && job.in_place && job.resume_draft {
+				panel.restore_failed = !restore_draft(state, panel, job)
+				panel.draft.saved    = !panel.restore_failed
+				if !panel.restore_failed && job.restored_field.target != 0 && job.restored_field.text != view.rows[view.selected].initial {
+					panel.draft.field = {target = job.restored_field.target, anchor = panel.field.anchor, caret = panel.field.caret}
+				}
+			}
+		}
+		// The draft number advances only when restore_input accepts pending typing.
+		if in_place && draft_apply_failed(job) && job.request.input_number == panel.draft.number &&
+		!panel.pending_input.edited && !panel.pending_input.cancelled {
+			panel.rejected_target = job.request.occurrence
+		}
+		panel.checked_field = 0
+		restore_input(state, panel, view)
+		if !job.failed && (action == .Rename || action == .Replace) && panel.draft.field.target == 0 && state.focus == EDIT_FIELD do state.focus = CODE_TABLE
+	}
+	accept_draft_result(panel, job)
+	if panel.performance_draft != 0 {
+		if panel.draft.closing || panel.draft.number != panel.performance_draft || panel.draft_notice == .Save_Failed ||
+		editor_publication_error(panel, job) != "" || state.event.kind == .Press || state.event.kind == .Key_Down || state.event.kind == .Text {
+			panel.performance_draft = 0
+		} else if panel.draft.confirmed == panel.performance_draft {
+			open_performance(state, panel, job)
+		}
+	}
+	if panel.restore_failed {
+		ui.ellipsized_label(state, {59, 10, workbench.header_right(state), 46}, "Cannot restore the draft fields. Reopen the database to continue.", workbench.ink(state, 0xff889c, 0xb32637))
+		return {}
+	}
+	if panel.draft.closing {
+		close_draft_panel(state, panel, job)
+		return {}
+	}
+	if panel.performance do return performance_frame(state, panel, job, visible)
+	if panel.data.open do return data_panel(state, panel, job, visible)
+	if panel.history.open {
+		if panel.history.branch.action != .Idle && ui.shortcut(state, .Escape) {
+			release_branch_panel(&panel.history.branch)
+			state.focus      = REVISION_LIST
+			state.focus_seen = true
+			return {}
+		}
+		if history_heading(state) {
+			close_history(panel)
+		} else if signal != 0 {
+			caption(state, {18, 60, width - 12, 96}, "Reading database history...", state.theme.text)
+		} else {
+			if panel.history.refresh_focus != 0 {
+				if state.focus == 0 do state.focus = panel.history.refresh_focus
+				panel.history.refresh_focus = 0
+			}
+			if panel.history.refresh {
+				panel.history.refresh = false
+				rows := job.generations
+				if len(rows) == 0 || rows[len(rows) - 1].digest != string(panel.draft.pin[:]) {
+					panel.history.refresh_focus = state.focus
+					return {action = .History}
+				}
+			}
+			return history_panel(state, panel, job)
+		}
+		return {}
+	} else if job.in_place && ui.shortcut(state, .H, { .Ctrl }) {
+		focus := panel.return_focus if panel.return_focus != 0 else state.focus
+		return open_history(panel, focus, signal)
+	}
+	source      := read_source(panel, job)
+	enabled     := build_available(panel, &source)
+	switch_area := workbench.view_bounds(state)
+	// A press clears focus before the disabled switch can reject an unfinished edit.
+	if !enabled && state.event.kind == .Press && ui.hovered(state, switch_area) {
+		state.focus    = panel.last_focus
+		state.consumed = true
+	}
+	if workbench.switch_view(state, 8300, switch_area, .Source, enabled) ||
+	(enabled && ui.shortcut(state, .P, {.Ctrl})) {
+		open_performance(state, panel, job)
+		return {}
+	}
+	if job.in_place && job.verified_base && ui.shortcut(state, .D, { .Ctrl }) {
+		open_data(panel, job, panel.return_focus if panel.return_focus != 0 else state.focus)
+		return {}
+	}
+	if !fits {
+		resize_notice(state, 60, "Enlarge the window to edit this document.")
+		return {}
+	}
+	state.content_zoom = len(view.dependencies.modules) != 0
+	if panel.return_focus != 0 {
+		state.focus        = panel.return_focus
+		panel.return_focus = 0
+	}
+	request, data_open := source_frame(state, panel, &source, bottom, controls, visible, details_fit, fits, false, signal)
+	if data_open do open_data(panel, job, panel.pressed_focus if state.event.kind == .Release else state.focus)
+	return request
+}
+
+@(private = "file")
+source_frame :: proc(state: ^ui.Context, panel: ^Editor, source: ^Source_Read, bottom, controls, visible: int, details_fit, fits, validating: bool, signal: u32) -> (Request, bool) {
+	view  := &source.view
+	width := state.viewport_width
+	event := state.event
+	defer state.event = event
+	request: Request
+	if validating {
+		// Only the inline controls receive input while the worker holds the request.
+		state.event = {}
+		if !panel.draft.closing && event.kind == .Key_Down && event.key == .Escape && event.modifiers == {} {
+			panel.pending_input.cancelled = true
+			state.consumed = true
+		}
+		state.focus = CODE_TABLE if panel.pending_input.cancelled else EDIT_FIELD
+		if panel.pending_input.cancelled do panel.inline_edit = {}
+		if !fits {
+			// A resize can hide the source without interrupting the edit.
+			resize_notice(state, 60, "Enlarge the window to edit this document.")
+			if !panel.draft.closing do state.event = event
+			_ = inline_edit(state, panel, view.rows[fold_row(view, panel.table.selected)], true, true, &request)
+			return {}, false
+		}
+	}
+	if !validating && dependency_input(state, panel, view, visible) do return {}, false
+	if state.focus == DESCRIPTION_FIELD && ui.shortcut(state, .Escape) do state.focus = CODE_TABLE
+	if ui.shortcut(state, .B, { .Ctrl }) {
+		if source.in_place {
+			panel.hide_sidebar = sidebar_visible(state, panel)
+			panel.show_sidebar = !panel.hide_sidebar
+		} else do panel.hide_sidebar = !panel.hide_sidebar
+		panel.settings = false
+	}
+	if ui.shortcut(state, .K, { .Ctrl }) {
+		panel.hide_sidebar, panel.settings = false, false
+		if source.in_place do panel.show_sidebar = true
+		state.focus         = 31
+		panel.search.anchor = 0
+		panel.search.caret  = panel.search.length
+	}
+	selected  := view.rows[fold_row(view, panel.table.selected)]
+	hold_edit := panel.occurrence != 0 && (selected.kind == .Name || selected.kind == .Integer) &&
+	panel.occurrence == selected.occurrence && ui.value(&panel.field) != selected.initial
+	side := 0
+	if sidebar_visible(state, panel) {
+		side = min(296, max(230, width / 5))
+		if navigator(state, panel, view, side, bottom, visible, source.in_place, hold_edit) {
+			return open_history(panel, panel.pressed_focus if state.event.kind == .Release else state.focus, signal), false
+		}
+	}
+	ui.table_resize(&panel.table, fold_count(view), visible)
+	code_area := ui.Rect {side, 104, width, bottom}
+	if hold_edit do keep_edit_selection(state)
+	if !validating || !panel.pending_input.cancelled do inline_input(state, panel, view, code_area, source.read_only, hold_edit || validating)
+	table   := code_table(state, panel, view, code_area, &request.action)
+	selected = view.rows[fold_row(view, panel.table.selected)]
+	request.declaration = selected.declaration
+	request.occurrence  = selected.occurrence
+	pending := validating
+	if validating {
+		if !panel.draft.closing do state.event = event
+		_ = inline_edit(state, panel, selected, true, true, &request)
+		state.event = {}
+	} else {
+		pending = edit_selection(state, panel, source, selected, table, &request)
+		if !pending {
+			panel.checked_field = 0
+			panel.field_error   = ""
+		}
+		if !pending || selected.occurrence != panel.rejected_target do panel.rejected_target = 0
+		if source.in_place && !pending do observe_draft_field(panel, 0, false)
+	}
+	if controls != 0 do splice_bar(state, panel, source, selected, bottom, &request)
+	data_open := source_header(state, panel, source, side, pending, &request)
+	if panel.map.zoom <= 0.05 do toolbar(state, panel, source, pending, &request)
+	status_bar(state, panel, source, bottom + controls, details_fit, validating)
+	if panel.map.zoom > 0 || panel.map.level != 0 {
+		dependency_scene(state, panel, view, visible)
+	} else if panel.rejected_target == 0 {
+		source_map_controls(state, panel, view, table, pending)
+	}
+	if source.in_place && !validating do prepare_input(state, panel, selected, &request)
+	return request, data_open
+}
+
+@(private, nonblocking)
+draw :: proc(state: ^ui.Context) -> bool {
+	return editor_step(state, &editor, &worker)
+}
+
+start_editor_worker :: proc(panel: ^Editor, job: ^Worker) -> ^threads.Thread {
+	panel.waiting = true
+	job.request   = {action = .Load}
+	job.signal.store(EDITOR_SIGNAL, .Release)
+	return threads.create_and_start_with_data(job, work, name = "formula-source")
+}
+
+// The window callback owns one editor for the duration of this invocation.
+run :: proc(input, output: string, syntax_digest := "", in_place := false, streams: commands.Streams = {}, resume_draft := false) -> int {
+	worker = {.input, .output, .syntax_digest, .in_place, .streams, .resume_draft, performance_enabled = in_place}
+	editor = {}
+	defer ui.text_field_destroy(&editor.data.search)
+	defer release_branch_panel(&editor.history.branch)
+	defer release_editor_drafts(&editor)
+	defer collections.stack_release(&editor.map.trail)
+	defer collections.array_destroy(&editor.pending_input.spelling)
+	defer ui.text_field_destroy(&editor.field)
+	defer ui.text_field_destroy(&editor.search)
+	defer ui.text_field_destroy(&editor.description)
+	thread := start_editor_worker(&editor, &worker)
+	if thread == nil do return 1
+	opened := workbench.run(draw, &worker.zoom, 16, editor_allow_close)
+	if editor.performance do dashboard.dashboard_close()
+	worker.closing.store(1, .Release)
+	threads.destroy(thread)
+	return editor_exit_code(opened, &editor, &worker)
+}
+
+editor_exit_code :: proc(opened: bool, panel: ^Editor, job: ^Worker) -> int {
+	confirmed := panel.draft.number == panel.draft.confirmed &&
+	(panel.draft.saved_after_failure || (panel.draft.saved && draft_apply_failed(job)))
+	if !opened || (job.failed && !confirmed) || panel.restore_failed do return 1
+	return 0
+}

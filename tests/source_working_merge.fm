@@ -1,0 +1,223 @@
+#module source_working_merge
+
+#import "formula:source_view"
+source_edit :: #import "std:lang/source/edit"
+#import "std:encoding/json"
+#import "std:format"
+#import "std:hash/blake3"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:storage/database"
+#import "std:strings"
+#import "std:testing"
+
+PROGRAM :: `#module app
+
+main :: proc() -> int {
+	value := 2
+	value -= 1
+	value += 4
+	value += helper()
+	value *= 5
+	return value + bonus()
+}
+
+helper :: proc() -> int { return 7 }
+bonus :: proc() -> int { return 11 }
+`
+
+MERGED_PROGRAM :: `#module app
+
+main :: proc() -> int {{
+	value := 2
+	value += {}()
+	return value + bonus()
+}}
+
+{} :: proc() -> int {{ return {} }}
+bonus :: proc() -> int {{ return 42 }}
+`
+
+invoke :: proc(test: ^testing.T, folder: string, words: ..string) -> (string, bool) {
+	compiler, found := os.lookup_env("FORMULA_TEST_BIN")
+	if !testing.expect(test, found && path.is_absolute(compiler)) do return "", false
+	storage: [16]string
+	command   := storage[:len(words) + 1]
+	command[0] = compiler
+	_ = copy(command[1:], words)
+	output, failure := os.process_run({.command, working_dir = folder})
+	if !testing.expect_value(test, failure, os.Error.None) do return "", false
+	if output.exit_code != 0 {
+		diagnostic := string(output.stderr_bytes)
+		if diagnostic == "" do diagnostic = string(output.stdout_bytes)
+		message := format.to_string("source {} exited with {}: {}", words[1], output.exit_code, diagnostic)
+		_        = testing.expect(test, false, message)
+		return "", false
+	}
+	return strings.trim_space(string(output.stdout_bytes)), true
+}
+
+text_field :: proc(object: json.Value, key: string) -> string {
+	field, _ := json.get(object, key)
+	text, _  := json.as_string(field)
+	return text
+}
+
+Head :: struct {
+	revision, parent, second_parent, change_id, kind: string,
+}
+
+head :: proc(test: ^testing.T, folder, pin: string, allocator: Allocator) -> (result: Head, ok: bool) {
+	output, read := invoke(test, folder, "source", "history", "root.fms", "--syntax-digest", pin, "--format", "json")
+	if !read do return
+	history, parsed := json.parse(output)
+	if !testing.expect(test, parsed.kind == .None, output) do return
+	defer json.destroy(&history)
+	generations, _ := json.get(history, "generations")
+	rows, _        := json.as_array(generations)
+	if !testing.expect(test, len(rows) > 0, output) do return
+	row := rows[len(rows) - 1]
+	result.revision      = strings.clone(text_field(row, "revision"), allocator) or_else ""
+	result.parent        = strings.clone(text_field(row, "parent"), allocator) or_else ""
+	result.second_parent = strings.clone(text_field(row, "second_parent"), allocator) or_else ""
+	result.change_id     = strings.clone(text_field(row, "change_id"), allocator) or_else ""
+	result.kind = strings.clone(text_field(row, "kind"), allocator) or_else ""
+	return result, testing.expect_value(test, len(result.revision), 2 * blake3.DIGEST_SIZE)
+}
+
+@(test)
+merge_committed_and_amended_working_copy :: proc(test: ^testing.T) {
+	arena := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&arena)
+	allocator       := memory.growing_arena_allocator(&arena)
+	folder, failure := os.make_directory_temp("", "formula-working-merge-*")
+	if !testing.expect_value(test, failure, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+
+	file  := path.join(folder, "main.fm")
+	input := path.join(folder, "root.fms")
+	if !testing.expect_value(test, os.write_entire_file(file, transmute([]u8) PROGRAM), os.Error.None) do return
+	pin, frozen := invoke(test, folder, "source", "freeze", "main.fm", "--portable", "--database", "-o", "root.fms")
+	if !frozen || !testing.expect_value(test, len(pin), 2 * blake3.DIGEST_SIZE) do return
+	data, read_error := os.read_entire_file(input, allocator)
+	if !testing.expect_value(test, read_error, os.Error.None) ||
+	!testing.expect(test, database.is_database(data), "Freeze a portable database") do return
+	if !testing.expect_value(test, os.remove(file), os.Error.None) do return
+	root, root_read := head(test, folder, pin, allocator)
+	if !root_read do return
+
+	job := source_view.Worker {.input, in_place = true, syntax_digest = pin, request = {action = .Load}}
+	job.session.history.allocator = allocator
+	defer source_view.release_working_copy(&job)
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	main, helper, bonus: source_view.Row
+
+	for row in job.view.rows {
+		if row.kind != .Name do continue
+		if row.initial == "main" do main = row
+		if row.initial == "helper" do helper = row
+		if row.initial == "bonus" do bonus = row
+	}
+
+	if !testing.expect(test, main.occurrence != 0 && helper.occurrence != 0 && bonus.occurrence != 0) do return
+	job.request = {action = .Statements, declaration = main.declaration}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+
+	splices: [2]source_edit.Splice
+	earlier: u64
+
+	for row in job.view.rows {
+		if row.kind != .Statement || row.declaration != main.declaration do continue
+		if row.text == "value -= 1" do earlier = row.occurrence
+		if row.text == "value += 4" do splices[0] = { id = row.occurrence, kind = .Replace }
+		if row.text == "value *= 5" do splices[1] = { id = row.occurrence, kind = .Replace }
+	}
+
+	if !testing.expect(test, earlier != 0 && splices[0].id != 0 && splices[1].id != 0, "Find all three statements to delete") do return
+	job.request = {action = .Splice_Batch, declaration = main.declaration, splices = splices[:]}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	// This anchor precedes both anchors in the first batch. Global sorting changes the journal.
+	job.request = {action = .Delete_Statement, declaration = main.declaration, occurrence = earlier}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	long_name, name_error := strings.repeat("renamed_", 33, allocator)
+	if !testing.expect_value(test, name_error, memory.Allocator_Error.None) do return
+	job.request = {action = .Rename, declaration = helper.declaration, occurrence = helper.occurrence, text = long_name}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	job.request = {action = .Commit, declaration = helper.declaration, description = "Remove adjustments and rename the helper"}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	committed, commit_read := head(test, folder, job.syntax_digest, allocator)
+	if !commit_read || !testing.expect(test, !job.dirty && committed.kind == "commit" && committed.parent == root.revision,
+		"Commit deletions and rename together") do return
+
+	helper_integer, bonus_integer: u64
+
+	for row in job.view.rows {
+		if row.kind != .Integer do continue
+		if row.declaration == helper.declaration && row.value == 7 do helper_integer = row.occurrence
+		if row.declaration == bonus.declaration && row.value == 11 do bonus_integer = row.occurrence
+	}
+
+	if !testing.expect(test, helper_integer != 0 && bonus_integer != 0) do return
+	job.request = {action = .Replace, declaration = helper.declaration, occurrence = helper_integer, text = "17"}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	job.request = {action = .Amend, declaration = helper.declaration}
+	if !testing.expect(test, source_view.process(&job, allocator), job.status) do return
+	amended, amend_read := head(test, folder, job.syntax_digest, allocator)
+	if !amend_read || !testing.expect(test, !job.dirty && amended.kind == "amend" && amended.revision != committed.revision &&
+		amended.parent == root.revision && amended.change_id == committed.change_id, "Amend keeps the original parent and change ID") do return
+
+	original, branched := invoke(test, folder, "source", "branch", "root.fms", "--branch", "original", "--revision", committed.revision,
+		"--in-place", "--syntax-digest", job.syntax_digest)
+	if !branched do return
+	sibling_pin, selected := invoke(test, folder, "source", "branch", "root.fms", "--branch", "sibling", "--revision", root.revision,
+		"--in-place", "--syntax-digest", original)
+	if !selected do return
+	other := source_view.Worker {.input, in_place = true, syntax_digest = sibling_pin, request = {action = .Load}}
+	other.session.history.allocator = allocator
+	defer source_view.release_working_copy(&other)
+	if !testing.expect(test, source_view.process(&other, allocator), other.status) do return
+	other.request = {action = .Replace, declaration = bonus.declaration, occurrence = bonus_integer, text = "42"}
+	if !testing.expect(test, source_view.process(&other, allocator), other.status) do return
+	other.request = {action = .Commit, declaration = bonus.declaration, description = "Replace the bonus"}
+	if !testing.expect(test, source_view.process(&other, allocator), other.status) do return
+	sibling, sibling_read := head(test, folder, other.syntax_digest, allocator)
+	if !sibling_read || !testing.expect(test, sibling.kind == "commit" && sibling.parent == root.revision &&
+		sibling.revision != committed.revision && sibling.revision != amended.revision) do return
+	active := other.syntax_digest
+
+	for branch, index in string.["original", "main"] {
+		left       := committed if index == 0 else amended
+		export_dir := "commit-out" if index == 0 else "amend-out"
+		selected_pin, switched := invoke(test, folder, "source", "switch", "root.fms", "--branch", branch, "--in-place", "--syntax-digest", active)
+		if !switched do return
+		digest, merged := invoke(test, folder, "source", "merge", "root.fms", "--branch", "sibling", "--in-place",
+			"--description", "Merge the working copy with the bonus edit", "--syntax-digest", selected_pin)
+		if !merged do return
+		active        = digest
+		latest, read := head(test, folder, digest, allocator)
+		if !read || !testing.expect(test, latest.kind == "merge" && latest.parent == left.revision && latest.second_parent == sibling.revision,
+			"Reopen both parents of the merge") do return
+
+		reopened := source_view.Worker {.input, in_place = true, syntax_digest = digest, request = {action = .Load}}
+		reopened.session.history.allocator = allocator
+		defer source_view.release_working_copy(&reopened)
+		if !testing.expect(test, source_view.process(&reopened, allocator) && !reopened.dirty, reopened.status) do return
+		helper_value := 7 if index == 0 else 17
+		found_helper, found_bonus: bool
+
+		for row in reopened.view.rows {
+			if row.kind != .Integer do continue
+			if row.occurrence == helper_integer && row.value == u64(helper_value) do found_helper = true
+			if row.occurrence == bonus_integer && row.value == 42 do found_bonus = true
+		}
+
+		testing.expect(test, found_helper && found_bonus, "Reopen both integer values at their original IDs")
+		_, exported := invoke(test, folder, "source", "export", "root.fms", "--syntax-digest", digest, "-o", export_dir)
+		if !exported do continue
+		source, export_error := os.read_entire_file(path.join(folder, export_dir, "main.fm"), allocator)
+		if !testing.expect_value(test, export_error, os.Error.None) do continue
+		expected := format.to_string(MERGED_PROGRAM, long_name, long_name, helper_value, allocator = allocator)
+		testing.expect_value(test, string(source), expected)
+	}
+}

@@ -1,0 +1,224 @@
+#module checker
+
+#import "std:lang/parser"
+#import "std:memory"
+
+// The declaration predicts a current element. The actual call must confirm it.
+@(private)
+Copy_Dependency :: struct {
+	file:      File_Id,
+	node:      u32,
+	primitive: Type_Id,
+}
+
+@(private)
+Checked_Copy :: struct {
+	element: Type_Id,
+	name:    string,
+	types:   []Type_Id,
+	symbols: []u32,
+}
+
+@(private)
+copy_dependency :: proc(body: ^Body_Checker, saved: ^Specialization, base: u32) {
+	p := body.program
+	if saved.mask != 0 || p.poly_binding_count == 0 || saved.parameters != 3 || len(saved.fields) != 3 do return
+	pointer := &p.types[p.locals[base].type_id]
+	if pointer.kind != .Pointer || !pointer.is_multi || pointer.is_volatile || p.locals[base + 1].type_id != p.locals[base].type_id || p.locals[base + 2].type_id != TYPE_INT do return
+	binding := p.poly_bindings[p.poly_binding_count - 1]
+	if binding.is_value || binding.type_id != pointer.element_type do return
+	element := &p.types[binding.type_id]
+	if binding.type_id >= TYPE_BOOL && binding.type_id <= TYPE_STRING {
+		saved.copy_hint.primitive = binding.type_id
+	} else if element.declaration != nil && element.declaration.poly_origin_sym == 0 && u32(element.declaration.decl_file) < p.syntax_file_count {
+		saved.copy_hint = {file = element.declaration.decl_file, node = element.declaration.decl_node}
+	}
+}
+
+// A copy can only read its three parameters. Reject additional calls and names
+// before entering the checker, even if a conditional would hide them today.
+@(private = "file")
+closed_copy :: proc(p: ^Program, entry: ^Template_Copy, block: u32, binding: string) -> bool {
+	file         := entry.request.file
+	module_index := p.files[file].module_index
+	nodes        := entry.file.ast.nodes
+	fields       := entry.request.specialization.fields
+	if lookup_module_symbol_in_file(p, module_index, file, "copy") != 0 || lookup_module_symbol_in_file(p, module_index, file, "size_of") != 0 do return false
+	copies := 0
+
+	for node in nodes[block:] {
+		if node.flags != 0 do return false
+		#partial switch node.kind {
+		case .Stmt_Block, .Stmt_If, .Expr_Int, .Expr_Slice:
+		case .Stmt_When:
+			if node.c != parser.NO_NODE || nodes[node.a].kind != .Expr_Binary do return false
+			condition := &nodes[node.a]
+			if nodes[condition.a].kind != .Expr_Call || nodes[condition.b].kind != .Expr_Int do return false
+			call := &nodes[condition.a]
+			if node_tok_text(p, file, nodes[call.a].token) != "size_of" || nodes[call.b].kind != .Type_Named do return false
+		case .Stmt_Assign:
+			if nodes[node.a].next != parser.NO_NODE || nodes[node.a].kind != .Expr_Ident || node_tok_text(p, file, nodes[node.a].token) != "_" do return false
+		case .Expr_Binary:
+			if !binary_is_comparison(p.files[file].ast.tokens[node.token].kind) do return false
+		case .Expr_Call:
+			if nodes[node.a].kind != .Expr_Ident do return false
+			name := node_tok_text(p, file, nodes[node.a].token)
+			if name == "copy" do copies += 1
+			else if name != "size_of" do return false
+		case .Type_Named:
+			if node.a != parser.NO_NODE || node.b != parser.NO_NODE || node_tok_text(p, file, node.token) != binding do return false
+		case .Expr_Ident:
+			name := node_tok_text(p, file, node.token)
+			if name == "copy" || name == "size_of" || name == "_" do continue
+			local := false
+
+			for field in fields do if node_tok_text(p, file, nodes[field.node].token) == name do local = true
+
+			if !local do return false
+		case:
+			return false
+		}
+	}
+
+	return copies == 1
+}
+
+@(private = "file")
+copy_worker :: proc(p: ^Program) -> ^Program {
+	worker, allocated := memory.arena_allocate(p.arena, Program)
+	if !allocated do return nil
+	files, ready := memory.arena_allocate_slice_uninitialized(p.arena, ^Source_File, int(p.file_count) + 1)
+	if !ready do return nil
+	locals, available := memory.arena_allocate_slice(p.arena, Local_Info, 3)
+	if !available do return nil
+	_       = copy(files, p.files[:p.file_count])
+	worker^ = p^
+	worker.files       = files
+	worker.file_count += 1
+	worker.locals      = locals
+	worker.parallel_local_limit     = 3
+	worker.allow_parallel_type_lock = false
+	worker.pending_field_limit      = 0
+	worker.semantic_queries         = nil
+	worker.pass4_ast_edits = nil
+	return worker
+}
+
+@(private)
+check_copy_leaf :: proc(p: ^Program, scratch: ^^Program, entry: ^Template_Copy) {
+	if p.allow_parallel_type_lock || p.pending_type_limit == 0 do return
+	saved   := entry.request.specialization
+	hint    := saved.copy_hint
+	element := hint.primitive
+	if element == TYPE_INVALID {
+		if hint.node == 0 || u32(hint.file) >= p.syntax_file_count || !p.semantic_queries.files[hint.file].unchanged do return
+		source := p.files[hint.file]
+		if hint.node >= source.ast.node_count do return
+		symbol := source.node_symbols[hint.node]
+		if symbol == 0 || symbol >= p.symbol_count || p.symbols[symbol].kind != .Type do return
+		element = p.symbols[symbol].type_id
+	}
+	if element == TYPE_INVALID || u32(element) >= p.type_count do return
+	item := &p.types[element]
+	if !item.layout_done || item.size == 0 || type_contains_scope(p, element) do return
+	nodes := entry.file.ast.nodes
+	block := nodes[1].c
+	if block == parser.NO_NODE do return
+	first := nodes[saved.fields[0].node].a
+	if first == parser.NO_NODE || nodes[first].kind != .Type_Pointer || nodes[first].a == parser.NO_NODE do return
+	name_node := &nodes[nodes[first].a]
+	if name_node.kind != .Type_Named || name_node.flags == 0 do return
+	name := node_tok_text(p, entry.request.file, name_node.token)
+	if !closed_copy(p, entry, block, name) do return
+	if scratch^ == nil do scratch^ = copy_worker(p)
+	worker := scratch^
+	if worker == nil do return
+	types, typed := memory.arena_allocate_slice(p.arena, Type_Id, len(nodes))
+	if !typed do return
+	symbols, ready := memory.arena_allocate_slice(p.arena, u32, len(nodes))
+	if !ready do return
+	source := p.files[entry.request.file]
+	file := Source_File {ast = source.ast, module_index = source.module_index, origin_file = entry.request.file,
+		path = source.path, file_private = source.file_private, node_types = types, node_symbols = symbols}
+	file.ast.nodes      = nodes
+	file.ast.node_count = u32(len(nodes))
+	file.ast.root       = 1
+	id := File_Id(p.file_count)
+	worker.files[id] = &file
+	defer worker.files[id] = nil
+	worker.local_count        = 0
+	worker.poly_binding_count = 1
+	worker.poly_bindings[0]   = {.name, type_id = element}
+	worker.parallel_abort     = false
+	worker.waiting_hit        = false
+	worker.error_count        = 0
+	worker.pending_type_cur   = p.pending_type_cur
+	worker.pending_proc_start = p.pending_type_cur
+	pointer := type_pointer(worker, element, true)
+	if worker.parallel_abort || pointer == TYPE_INVALID do return
+	body: Body_Checker = ---
+	body_checker_init(&body, worker, id, file.module_index)
+
+	for field, index in saved.fields {
+		parameter := node_tok_text(worker, id, nodes[field.node].token)
+		if _, allocated := body_add_local(&body, parameter, TYPE_INT if index == 2 else pointer, true, u32(index)); !allocated do return
+	}
+
+	check_stmt(&body, block)
+	if worker.parallel_abort || worker.waiting_hit || worker.error_count != 0 || worker.table_full || body.hit_polymorphic_call || worker.local_count != 3 do return
+	// The next procedure can overwrite pending types. Keep only the role of each derived type.
+	slices := 0
+
+	for index in int(block)..<len(nodes) {
+		type := types[index]
+		if symbols[index] >= LOCAL_SYMBOL_BASE + 3 do return
+		if nodes[index].kind == .Stmt_When && symbols[index] != 1 do return
+		if nodes[index].kind == .Expr_Slice && type < TYPE_FIRST_USER do return
+		if type == pointer {
+			if symbols[index] < LOCAL_SYMBOL_BASE || symbols[index] > LOCAL_SYMBOL_BASE + 1 do return
+			types[index] = TYPE_INVALID
+		} else if type >= TYPE_FIRST_USER {
+			slice := &worker.types[type]
+			if nodes[index].kind != .Expr_Slice || slice.kind != .Slice || slice.is_soa || slice.index_enum != 0 || slice.element_type != element do return
+			types[index] = TYPE_INVALID
+			slices      += 1
+		}
+	}
+
+	if slices != 2 do return
+	private_plan, allocated := memory.arena_allocate(p.arena, Specialization)
+	if !allocated do return
+	result, ready_result := memory.arena_allocate(p.arena, Checked_Copy)
+	if !ready_result do return
+	private_plan^ = saved^
+	private_plan.checked_copy = result
+	result^ = {.element, .name, .types, .symbols}
+	entry.request.specialization = private_plan
+}
+
+@(private)
+publish_copy_leaf :: proc(body: ^Body_Checker, saved: ^Specialization, base, block: u32) -> bool {
+	p      := body.program
+	result := saved.checked_copy
+	if result == nil || p.poly_binding_count == 0 do return false
+	binding := p.poly_bindings[p.poly_binding_count - 1]
+	if binding.is_value || binding.name != result.name || binding.type_id != result.element do return false
+	pointer := p.types[result.element].multi_ptr_type
+	if pointer == 0 || p.locals[base].type_id != pointer || p.locals[base + 1].type_id != pointer || p.locals[base + 2].type_id != TYPE_INT do return false
+	file  := p.files[body.file_index]
+	slice := type_slice(p, result.element)
+
+	for index in int(block)..<len(result.symbols) {
+		symbol := result.symbols[index]
+		type   := result.types[index]
+		if symbol >= LOCAL_SYMBOL_BASE {
+			if symbol < LOCAL_SYMBOL_BASE + 2 do type = pointer
+			symbol += base
+		} else if file.ast.nodes[index].kind == .Expr_Slice do type = slice
+		file.node_symbols[index] = symbol
+		file.node_types[index]   = type
+	}
+
+	p.semantic_queries.stats.parallel_copy_bodies += 1
+	return true
+}

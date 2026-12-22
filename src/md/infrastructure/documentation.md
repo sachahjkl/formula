@@ -63,7 +63,7 @@ The docs check extracts every Formula block from the guide HTML and decodes it w
   - `enum` declarations add `backing` and `members` (`name`, `value`, `doc`).
   - `union` declarations add `size`, `align`, and `variants` (`type`, `doc`).
   - `proc` declarations add `call_form`, `params` (`name`, `type`, `default`), and `results` (`name`, `type`).
-- **`formula tokens <file>`** runs the real lexer (`lex`) plus exact comment scanning over the gaps between tokens, and writes deterministic JSON spans (`{"tokens":[{"k":"kw","s":0,"e":6},...]}`) with classes `kw`, `dir`, `ty`, `fn`, `lit`, `op`, `cm`, `ident`, `punct`.
+- **`formula tokens <file>`** shares `std:lang/highlight` with Source and Build. All three use the lexer to find comments in token gaps. A `#+` line ends at the next newline or end of file. Comment markers inside that line have no effect. Report complete byte spans without splitting UTF-8 characters. The deterministic JSON (`{"tokens":[{"k":"kw","s":0,"e":6},...]}`) uses `kw`, `dir`, `ty`, `fn`, `lit`, `str`, `op`, `cm`, `ident` and `punct`.
 - **Determinism.** A build gives the same bytes for the same inputs: `formula docs` and `formula tokens` do not depend on the schedule or the thread count.
 
 ## Static site and reference generator (`tools/formulatool/src/commands/site_cmd.fm`, `tools/formulatool/src/commands/docs_cmd.fm`)

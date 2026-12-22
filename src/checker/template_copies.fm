@@ -1,0 +1,223 @@
+#module checker
+
+#import "std:collections"
+#import "std:lang/parser"
+#import "std:memory"
+#import "std:slice"
+
+@(private)
+Template_Syntax :: struct {
+	signature: ^Specialization,
+	file:      File_Id,
+	node:      u32,
+	nodes:     []parser.Ast_Node,
+}
+
+@(private)
+template_source :: proc(p: ^Program, symbol: u32, file: File_Id, node: u32) -> bool {
+	if symbol == 0 || symbol >= p.symbol_count || !generic_source(p, file, node) do return false
+	target := &p.symbols[symbol]
+	return target.kind == .Proc && !target.removed && target.alias_target == 0 && target.kind_data.procedure.nested_scope == nil &&
+	(target.is_polymorphic || target.is_expand) && target.file_index == file && target.decl_node == node
+}
+
+@(private)
+template_syntax :: proc(p: ^Program, symbol: u32, file: File_Id, node: u32) -> []parser.Ast_Node {
+	queries := p.semantic_queries
+	if queries == nil || p.parallel_mode || !template_source(p, symbol, file, node) do return nil
+	if int(symbol) < len(queries.template_syntax) {
+		current := queries.template_syntax[symbol]
+		if current != nil && current.file == file && current.node == node do return current.nodes
+	}
+	saved := previous_template_syntax(p, symbol, file, node)
+	if saved == nil do return nil
+	return saved.nodes
+}
+
+@(private)
+previous_template_syntax :: proc(p: ^Program, symbol: u32, file: File_Id, node: u32) -> ^Template_Syntax {
+	prior := p.previous_queries
+	if prior == nil || int(symbol) >= len(prior.template_syntax) || !p.semantic_queries.files[file].unchanged do return nil
+	saved := prior.template_syntax[symbol]
+	if saved == nil || saved.file != file || saved.node != node do return nil
+	return saved
+}
+
+@(private)
+record_template_syntax :: proc(p: ^Program, symbol: u32, file: File_Id, node: u32, nodes: []parser.Ast_Node, specialization: ^^Specialization) {
+	queries := p.semantic_queries
+	if int(symbol) >= len(queries.template_syntax) || p.checking_probe || p.suppress_errors || !template_source(p, symbol, file, node) do return
+	saved := queries.template_syntax[symbol]
+	if saved == nil {
+		ready: bool
+		saved, ready = memory.arena_allocate(queries.arena, Template_Syntax)
+		if !ready do return
+		tree, failure := slice.clone(nodes, memory.arena_allocator(queries.arena))
+		if failure != .None do return
+		saved^ = {.file, .node, nodes = tree}
+		queries.template_syntax[symbol] = saved
+	}
+	if saved.file != file || saved.node != node || specialization == nil || specialization^ == nil do return
+	current := specialization^
+	if saved.signature != nil {
+		current.mask       = saved.signature.mask
+		current.fields     = saved.signature.fields
+		current.parameters = saved.signature.parameters
+		return
+	}
+	// The first instance owns the field plan. Later instances only borrow its immutable fields.
+	saved.signature = current
+	source         := previous_template_syntax(p, symbol, file, node)
+	if source == nil || source.signature == nil || len(source.signature.fields) == 0 do return
+	fields, failure := slice.clone(source.signature.fields, memory.arena_allocator(queries.arena))
+	if failure != .None do return
+	current.mask       = source.signature.mask
+	current.parameters = source.signature.parameters
+	current.fields     = fields
+}
+
+@(private)
+Template_Request :: struct {
+	expansion_caller: bool,
+	file:         File_Id,
+	node, symbol: u32,
+	inference:    Inference_Plan,
+	specialization: ^Specialization,
+}
+
+@(private)
+Template_Copy :: struct {
+	pristine:   []parser.Ast_Node,
+	iterations: Iteration_Plan,
+	request:    Template_Request,
+	next:       ^Template_Copy,
+	file:       ^Source_File,
+}
+
+// The previous query holds only the loop identity and count. Each worker owns its new nodes.
+@(private)
+Iteration_Plan :: struct {
+	node, count: u32,
+	nodes:       []parser.Ast_Node,
+	children:    ^Iteration_Plan,
+	next:        ^Iteration_Plan,
+}
+
+// Each enclosing iteration has distinct node indices in the unrolled file.
+// Recording prepends siblings. Prepending again restores their visit order.
+@(private)
+prepare_iterations :: proc(p: ^Program, source: []parser.Ast_Node, saved, plan: ^Iteration_Plan) {
+	if saved.count == 0 || int(saved.node) >= len(source) || source[saved.node].kind != .Stmt_Comptime_For do return
+	body, error := count_ast_subtree(p.arena, source, source[saved.node].c, true)
+	if error != .None do return
+	size, failure := iteration_node_count(u64(saved.count), body)
+	if failure != .None do return
+	nodes := clone_iterations(p, source, saved.node, saved.count, size)
+	if len(nodes) == 0 do return
+	plan^ = {node = saved.node, count = saved.count, .nodes}
+
+	for child := saved.children; child != nil; child = child.next {
+		copy_plan, allocated := memory.arena_allocate(p.arena, Iteration_Plan)
+		if !allocated do return
+		prepare_iterations(p, nodes, child, copy_plan)
+		if len(copy_plan.nodes) == 0 do continue
+		copy_plan.next = plan.children
+		plan.children  = copy_plan
+	}
+}
+
+@(private)
+leading_loop :: proc(nodes: []parser.Ast_Node) -> u32 {
+	block := nodes[1].c
+	if block == parser.NO_NODE || nodes[block].kind != .Stmt_Block do return parser.NO_NODE
+	first := nodes[block].a
+	if first == parser.NO_NODE || nodes[first].kind != .Stmt_Comptime_For do return parser.NO_NODE
+	return first
+}
+
+@(private)
+Template_Work :: struct {
+	next:      Atomic(u32),
+	copies:    []Template_Copy,
+	heads:     []^Template_Copy,
+	inference: []Inference_Plan,
+}
+
+@(private)
+plan_template_copies :: proc(p: ^Program, work: ^Template_Work) {
+	if p.arena == nil || p.semantic_queries == nil || !p.semantic_queries.replay_only || p.previous_queries == nil do return
+	requests := collections.array_to_slice(&p.previous_queries.templates)
+	if len(requests) == 0 do return
+	copies, allocated := memory.arena_allocate_slice(p.arena, Template_Copy, len(requests))
+	if !allocated do return
+	heads, ready := memory.arena_allocate_slice(p.arena, ^Template_Copy, int(p.symbol_count))
+	if !ready do return
+	inference, available := memory.arena_allocate_slice(p.arena, Inference_Plan, int(p.symbol_count))
+	if !available do return
+
+	// Walk backwards so each template supplies its copies in request order.
+	for index := len(requests) - 1; index >= 0; index -= 1 {
+		request := requests[index]
+		if request.expansion_caller && p.thread_count > 1 do continue
+		if !template_source(p, request.symbol, request.file, request.node) || !p.semantic_queries.files[request.file].unchanged do continue
+		copies[index] = {.request, next = heads[request.symbol]}
+		copies[index].pristine    = template_syntax(p, request.symbol, request.file, request.node)
+		heads[request.symbol]     = &copies[index]
+		inference[request.symbol] = request.inference
+	}
+
+	work.copies     = copies
+	work.heads      = heads
+	work.inference  = inference
+	p.template_work = work
+}
+
+@(private)
+prepare_template_copies :: proc(p: ^Program, work: ^Template_Work) {
+	scratch: ^Program
+
+	for {
+		index := work.next.add(1, .Relaxed)
+		if int(index) >= len(work.copies) do break
+		entry   := &work.copies[index]
+		request := entry.request
+		if request.symbol == 0 do continue
+		source         := p.files[request.file]
+		count, failure := template_file_size(p.arena, source.ast.nodes, request.node, 0, entry.pristine)
+		if failure != .None do return
+		file, ready := clone_template_file(p.arena, source, request.node, count, entry.pristine)
+		if !ready do return
+		entry.file = file
+		nodes     := file.ast.nodes
+		if request.specialization == nil do continue
+		entry.request.specialization = prepare_transfer(p, request.specialization)
+		if request.specialization.copy_hint != {} do check_copy_leaf(p, &scratch, entry)
+		saved := &request.specialization.iterations
+		if leading_loop(nodes) == saved.node do prepare_iterations(p, nodes, saved, &entry.iterations)
+	}
+}
+
+@(private)
+take_template_copy :: proc(p: ^Program, symbol: u32, file: File_Id, node: u32, specialization: ^^Specialization, iterations: ^^Iteration_Plan) -> ^Template_Copy {
+	if p.parallel_mode do return nil
+	if p.semantic_queries != nil && !p.semantic_queries.replay_only && u32(file) < p.syntax_file_count {
+		request := Template_Request {.file, .node, .symbol}
+		if specialization != nil && !p.checking_probe && !p.suppress_errors {
+			request.inference         = inference_plan(p.files[file], node)
+			request.specialization, _ = memory.arena_allocate(p.semantic_queries.arena, Specialization)
+			specialization^ = request.specialization
+		}
+		_ = collections.array_append(&p.semantic_queries.templates, request)
+	}
+	work := p.template_work
+	if work == nil || p.semantic_queries == nil || int(symbol) >= len(work.heads) do return nil
+	entry := work.heads[symbol]
+	if entry == nil || entry.request.file != file || entry.request.node != node do return nil
+	work.heads[symbol] = entry.next
+	if specialization != nil {
+		specialization^ = entry.request.specialization
+		if len(entry.iterations.nodes) != 0 do iterations^ = &entry.iterations
+	}
+	if entry.file != nil do p.semantic_queries.stats.prepared_templates += 1
+	return entry
+}

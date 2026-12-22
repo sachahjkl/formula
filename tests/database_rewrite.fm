@@ -1,0 +1,323 @@
+#module database_rewrite
+
+#import "std:bytes"
+#import "std:hash/blake3"
+#import "std:memory"
+#import "std:os"
+#import "std:storage/database"
+#import "std:testing"
+
+@(test)
+rewrite_branches :: proc(test: ^testing.T) {
+	heap    := os.heap_allocator()
+	one     := database.Entry {blake3.hash_string("one"), transmute([]u8) "first"}
+	two     := database.Entry {blake3.hash_string("two"), transmute([]u8) "second"}
+	three   := database.Entry {blake3.hash_string("three"), transmute([]u8) "third"}
+	changed := database.Entry {one.key, transmute([]u8) "different"}
+	initial := database.Entry.[one, two, three]
+	base, encoded := database.encode(initial[:], heap)
+	if !testing.expect(test, encoded) do return
+	defer memory.free_slice(base, heap)
+	base_pin       := blake3.digest_hex(blake3.hash_bytes(base))
+	branch         := database.Entry.[changed, two]
+	next, extended := database.extend(base, string(base_pin[:]), branch[:], heap)
+	if !testing.expect(test, extended) do return
+	defer memory.free_slice(next, heap)
+	next_pin     := blake3.digest_hex(blake3.hash_bytes(next))
+	view, opened := database.open_indexed(next, string(next_pin[:]), heap)
+	if !testing.expect(test, opened) do return
+	defer database.destroy_indexed(&view, heap)
+	if !testing.expect(test, database.select_catalog(&view, next, len(base), heap)) do return
+	reordered := database.Entry.[three, two, one]
+	suffix, _, prepared := database.append_indexed(&view, reordered[:], heap)
+	if !testing.expect(test, prepared) do return
+	defer memory.free_slice(suffix, heap)
+	parts         := []u8.[next, suffix]
+	data, failure := bytes.concat(parts[:], heap)
+	if !testing.expect_value(test, failure, memory.Allocator_Error.None) do return
+	defer memory.free_slice(data, heap)
+	// Returning to the original branch must not duplicate its records.
+	unchanged: [3]database.Catalog_Edit
+	same, copied := database.rewrite_catalogs(data, unchanged[:], heap)
+	if !testing.expect(test, copied) do return
+	defer memory.free_slice(same, heap)
+	testing.expect(test, bytes.equal(same, data) && raw_data(same) != raw_data(data))
+
+	// Two first appears in the omitted generation. One has the same key as changed.
+	edits := database.Catalog_Edit.[{skip = true}, {}, {remove = 2, append = initial[:2]}]
+	result, rewritten := database.rewrite_catalogs(data, edits[:], heap)
+	if !testing.expect(test, rewritten) do return
+	defer memory.free_slice(result, heap)
+	tails, read := database.catalog_tails(result, 3, heap)
+	if !testing.expect(test, read && len(tails) == 2) do return
+	defer database.destroy_catalog_tails(tails, heap)
+	if !testing.expect(test, len(tails[0].entries) == 2 && len(tails[1].entries) == 3) do return
+	testing.expect(test, bytes.equal(tails[0].entries[0].data, changed.data))
+	testing.expect(test, bytes.equal(tails[1].entries[0].data, three.data))
+	testing.expect(test, bytes.equal(tails[1].entries[1].data, one.data))
+	testing.expect(test, raw_data(tails[0].entries[1].data) == raw_data(tails[1].entries[2].data))
+	testing.expect_value(test, bytes.unchecked_get_u32_le(result[tails[0].end + 12:]), u32(2))
+	again, repeated := database.rewrite_catalogs(result, edits[1:], heap)
+	if !testing.expect(test, repeated) do return
+	defer memory.free_slice(again, heap)
+	testing.expect(test, bytes.equal(again, result))
+}
+
+@(test)
+choose_smaller_catalogs :: proc(test: ^testing.T) {
+	heap := os.heap_allocator()
+	entries: [12]database.Entry
+
+	for &entry, index in entries {
+		entry.key[0] = u8(index)
+		entry.data   = transmute([]u8) "x"
+	}
+
+	// The middle entry appears in two physical records. Sharing saves 41 bytes,
+	// but splits every later contiguous catalog into three ranges.
+	base, encoded := database.encode(entries[5:6], heap)
+	if !testing.expect(test, encoded) do return
+	defer memory.free_slice(base, heap)
+	draft := database.Entry.[{blake3.hash_string("draft"), transmute([]u8) "omit"}]
+	pin   := blake3.digest_hex(blake3.hash_bytes(base))
+	next, extended := database.extend(base, string(pin[:]), draft[:], heap)
+	if !testing.expect(test, extended) do return
+	defer memory.free_slice(next, heap)
+	pin = blake3.digest_hex(blake3.hash_bytes(next))
+	last, published := database.extend(next, string(pin[:]), entries[:], heap)
+	if !testing.expect(test, published) do return
+	defer memory.free_slice(last, heap)
+	pin = blake3.digest_hex(blake3.hash_bytes(last))
+	suffix, _, prepared := database.append_generation(last, string(pin[:]), entries[:], heap)
+	if !testing.expect(test, prepared) do return
+	defer memory.free_slice(suffix, heap)
+	repeat_count :: 12
+	repeated, allocation := bytes.repeat(suffix, repeat_count, heap)
+	if !testing.expect_value(test, allocation, .None) do return
+	defer memory.free_slice(repeated, heap)
+	parts := []u8.[last, repeated]
+	input, failure := bytes.concat(parts[:], heap)
+	if !testing.expect_value(test, failure, .None) do return
+	defer memory.free_slice(input, heap)
+	edits: [repeat_count + 3]database.Catalog_Edit
+	edits[1].skip = true
+
+	for copies in int.[0, repeat_count] {
+		source := input[:len(last) + copies * len(suffix)]
+		output, rewritten := database.rewrite_catalogs(source, edits[:3 + copies], heap)
+		if !testing.expect(test, rewritten) do return
+		defer memory.free_slice(output, heap)
+		expected := len(source) - (len(next) - len(base))
+		if copies == 0 do expected -= 41 - 16
+		testing.expect_value(test, len(output), expected)
+		view, indexed := database.index_generated(output, heap)
+		if !testing.expect(test, indexed) do return
+		defer database.destroy_indexed(&view, heap)
+		testing.expect_value(test, blake3.final(&view.stream), blake3.hash_bytes(output))
+		testing.expect_value(test, view.records, len(entries) + int(copies != 0))
+		if !testing.expect_value(test, len(view.entries), len(entries)) do return
+
+		for entry, slot in view.entries do testing.expect_value(test, entry.key, entries[slot].key)
+
+		unchanged: [repeat_count + 2]database.Catalog_Edit
+		again, stable := database.rewrite_catalogs(output, unchanged[:2 + copies], heap)
+		if !testing.expect(test, stable) do return
+		defer memory.free_slice(again, heap)
+		testing.expect(test, bytes.equal(output, again))
+	}
+}
+
+@(test)
+rewrite_repeated_ranges :: proc(test: ^testing.T) {
+	heap := os.heap_allocator()
+	count :: 20000
+	entries, error := memory.make_slice(database.Entry, count, heap)
+	if !testing.expect_value(test, error, .None) do return
+	defer memory.free_slice(entries, heap)
+
+	for &entry, index in entries {
+		bytes.unchecked_put_u32_le(entry.key[:], u32(index))
+		entry.data = transmute([]u8) "value"
+	}
+
+	base, encoded := database.encode(entries, heap)
+	if !testing.expect(test, encoded) do return
+	defer memory.free_slice(base, heap)
+	pin := blake3.digest_hex(blake3.hash_bytes(base))
+	suffix, _, prepared := database.append_generation(base, string(pin[:]), entries, heap)
+	if !testing.expect(test, prepared) do return
+	defer memory.free_slice(suffix, heap)
+	repeat_count :: 256
+	repeated, allocated := bytes.repeat(suffix, repeat_count, heap)
+	if !testing.expect_value(test, allocated, .None) do return
+	defer memory.free_slice(repeated, heap)
+	parts := []u8.[base, repeated]
+	input, failure := bytes.concat(parts[:], heap)
+	if !testing.expect_value(test, failure, .None) do return
+	defer memory.free_slice(input, heap)
+	edits: [repeat_count + 1]database.Catalog_Edit
+	// The arena fits the record table, hash map and one exact file.
+	budget, reserved := os.arena_reserve(4 << 20)
+	if !testing.expect(test, reserved) do return
+	defer os.arena_release(budget)
+	output, rewritten := database.rewrite_catalogs(input, edits[:], memory.arena_allocator(&budget))
+	if !testing.expect(test, rewritten && bytes.equal(output, input)) do return
+
+	// A repeated key inside a cached range must still collide with a replacement.
+	duplicate := database.Entry.[{entries[count / 2].key, transmute([]u8) "changed"}]
+	edits[repeat_count] = {remove = 1, append = duplicate[:]}
+	invalid, accepted  := database.rewrite_catalogs(input, edits[:], heap)
+	testing.expect(test, !accepted && invalid == nil)
+}
+
+@(test)
+skip_large_catalog :: proc(test: ^testing.T) {
+	heap := os.heap_allocator()
+	entries, error := memory.make_slice(database.Entry, 4096, heap)
+	if !testing.expect_value(test, error, memory.Allocator_Error.None) do return
+	defer memory.free_slice(entries, heap)
+
+	for &entry, index in entries {
+		bytes.unchecked_put_u32_le(entry.key[:], u32(index))
+		entry.data = transmute([]u8) "payload"
+	}
+
+	base, encoded := database.encode(entries, heap)
+	if !testing.expect(test, encoded) do return
+	defer memory.free_slice(base, heap)
+	pin  := blake3.digest_hex(blake3.hash_bytes(base))
+	last := entries[len(entries) - 1:]
+	data, extended := database.extend(base, string(pin[:]), last, heap)
+	if !testing.expect(test, extended) do return
+	defer memory.free_slice(data, heap)
+	expected, saved := database.encode(last, heap)
+	if !testing.expect(test, saved) do return
+	defer memory.free_slice(expected, heap)
+	// Enough for the physical number cache, but not a table of 4096 entries.
+	budget: [32768]u8
+	arena := memory.arena_make(budget[:])
+	edits := database.Catalog_Edit.[{skip = true}, {}]
+	result, rewritten := database.rewrite_catalogs(data, edits[:], memory.arena_allocator(&arena))
+	testing.expect(test, rewritten && bytes.equal(result, expected))
+}
+
+@(test)
+rewrite_invalid :: proc(test: ^testing.T) {
+	heap    := os.heap_allocator()
+	entries := database.Entry.[{blake3.hash_string("one"), transmute([]u8) "first"}]
+	data, encoded := database.encode(entries[:], heap)
+	if !testing.expect(test, encoded) do return
+	defer memory.free_slice(data, heap)
+	empty := database.Entry.[{entries[0].key, nil}]
+	huge  := database.Entry.[{entries[0].key, ([^]u8)(raw_data(data))[:database.MAXIMUM_GENERATION_SIZE]}]
+	invalid := database.Catalog_Edit.[
+		{skip = true}, {remove = -1}, {remove = 2}, {remove = 1},
+		{append = entries[:]}, {remove = 1, append = empty[:]}, {remove = 1, append = huge[:]},
+	]
+
+	for _, index in invalid {
+		output, accepted := database.rewrite_catalogs(data, invalid[index:index + 1], heap)
+		testing.expect(test, !accepted && output == nil)
+	}
+
+	edits: [2]database.Catalog_Edit
+
+	for count in int.[0, 2] {
+		_, accepted := database.rewrite_catalogs(data, edits[:count], heap)
+		testing.expect(test, !accepted)
+	}
+
+	_, allocated := database.rewrite_catalogs(data, edits[:1], {})
+	testing.expect(test, !allocated)
+	too_many    := ([^]database.Entry)(raw_data(entries[:]))[:database.MAXIMUM_RECORDS]
+	oversized   := database.Catalog_Edit.[{append = too_many}]
+	_, overflow := database.rewrite_catalogs(data, oversized[:], heap)
+	testing.expect(test, !overflow)
+
+	for length in 0..<len(data) {
+		_, accepted := database.rewrite_catalogs(data[:length], edits[:1], heap)
+		testing.expect(test, !accepted)
+	}
+
+	pin := blake3.digest_hex(blake3.hash_bytes(data))
+	next, extended := database.extend(data, string(pin[:]), entries[:], heap)
+	if !testing.expect(test, extended) do return
+	defer memory.free_slice(next, heap)
+	edits[0].skip = true
+
+	for offset in int.[0, 4, 8, 12, 16, 20 + blake3.DIGEST_SIZE, len(data) - 8, len(data) - 4, len(next) - 4] {
+		saved       := next[offset]
+		next[offset] = 255
+		output, accepted := database.rewrite_catalogs(next, edits[:], heap)
+		testing.expectf(test, !accepted && output == nil, "Accepted damage at byte {}", offset)
+		view, indexed := database.index_generated(next, heap)
+		if indexed do database.destroy_indexed(&view, heap)
+		testing.expectf(test, !indexed, "Indexed damage at byte {}", offset)
+		next[offset] = saved
+	}
+}
+
+Allocation_Limit :: struct {
+	backing:   Allocator,
+	remaining: int,
+}
+
+limit_allocations :: proc(data: rawptr, mode: memory.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, location: Source_Place) -> ([]u8, memory.Allocator_Error) {
+	state := (^Allocation_Limit)(data)
+	if mode == .Allocate || mode == .Allocate_Non_Zeroed || mode == .Resize || mode == .Resize_Non_Zeroed {
+		if state.remaining == 0 do return nil, .Out_Of_Memory
+		state.remaining -= 1
+	}
+	callback := transmute(memory.Allocator_Proc) state.backing.procedure
+	return callback(state.backing.data, mode, size, alignment, old_memory, old_size, location)
+}
+
+@(test)
+rewrite_allocation_failures :: proc(test: ^testing.T) {
+	heap := os.heap_allocator()
+	entries: [32]database.Entry
+
+	for &entry, index in entries {
+		entry.key[0] = u8(index)
+		entry.data   = transmute([]u8) "payload"
+	}
+
+	base, encoded := database.encode(entries[:], heap)
+	if !testing.expect(test, encoded) do return
+	defer memory.free_slice(base, heap)
+	entries[31].data = transmute([]u8) "other"
+	pin := blake3.digest_hex(blake3.hash_bytes(base))
+	data, extended := database.extend(base, string(pin[:]), entries[:], heap)
+	if !testing.expect(test, extended) do return
+	defer memory.free_slice(data, heap)
+	tracker := memory.tracking_allocator_make(heap, heap)
+	defer memory.tracking_allocator_destroy(&tracker)
+	state   := Allocation_Limit {backing = memory.tracking_allocator(&tracker)}
+	limited := Allocator {procedure = transmute(rawptr) limit_allocations, data = &state}
+	edits: [2]database.Catalog_Edit
+
+	for limit in 0..<64 {
+		state.remaining = limit
+		view, indexed  := database.index_generated(data, limited)
+		if indexed do database.destroy_indexed(&view, limited)
+		testing.expect(test, tracker.live_count == 0 && tracker.bad_free_count == 0)
+		if indexed do break
+		if limit == 63 do testing.expect(test, false, "Complete the index after testing each allocation failure")
+	}
+
+	for limit in 0..<64 {
+		state.remaining = limit
+		output, ok     := database.rewrite_catalogs(data, edits[:], limited)
+		if ok {
+			testing.expect(test, bytes.equal(output, data))
+			testing.expect_value(test, tracker.live_bytes, len(output))
+			memory.free_slice(output, limited)
+		} else {
+			testing.expect(test, output == nil)
+		}
+		testing.expect(test, tracker.live_count == 0 && tracker.bad_free_count == 0)
+		if ok do return
+	}
+
+	testing.expect(test, false, "Complete the rewrite after testing each allocation failure")
+}

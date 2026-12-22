@@ -1,0 +1,176 @@
+#module codec
+
+#import "std:bytes"
+#import "std:compress/lz4"
+#import "std:hash/blake3"
+#import "std:memory"
+
+// Both source containers store each record length in a u32.
+MAX_OBJECT_SIZE :: 0xffff_ffff
+// The object header shares the container's u32 length with the payload.
+MAX_PAYLOAD_SIZE :: MAX_OBJECT_SIZE - HEADER_SIZE
+@(private)
+HEADER_SIZE :: DIGEST_OFFSET + blake3.DIGEST_SIZE
+@(private = "file")
+MAGIC :: "FMSO"
+@(private = "file")
+SCHEMA :: u16(1)
+@(private = "file")
+DIGEST_OFFSET :: 16
+
+@(private)
+allocate_object :: proc(kind: u16, payload_length: int, allocator: Allocator) -> (encoded: []u8, error: Error) {
+	if payload_length < 0 || payload_length > MAX_PAYLOAD_SIZE do return nil, .Invalid_Size
+	if allocator.procedure == nil do return nil, .Allocation_Failed
+	result, allocation_error := memory.allocate_bytes_non_zeroed(HEADER_SIZE + payload_length, 1, allocator)
+	if allocation_error != .None do return nil, .Allocation_Failed
+	write_object_header(result, kind)
+	return result, .None
+}
+
+@(private)
+write_object_header :: proc "contextless" (encoded: []u8, kind: u16) {
+	_ = memory.bytes_copy(encoded[:4], transmute([]u8) MAGIC)
+	bytes.unchecked_put_u16_le(encoded[4:], SCHEMA)
+	bytes.unchecked_put_u16_le(encoded[6:], kind)
+	bytes.unchecked_put_u64_le(encoded[8:], u64(len(encoded) - HEADER_SIZE))
+}
+
+@(private)
+seal_object :: proc "contextless" (encoded: []u8) -> blake3.Digest {
+	digest := object_digest(encoded)
+	_       = memory.bytes_copy(encoded[DIGEST_OFFSET:HEADER_SIZE], digest[:])
+	return digest
+}
+
+// Reads the role in an authenticated container. The typed decoder verifies the payload.
+object_kind :: proc "contextless" (encoded: []u8, expected_digest: blake3.Digest) -> (kind: u16, error: Error) {
+	if len(encoded) < HEADER_SIZE do return 0, .Invalid_Size
+	role       := bytes.unchecked_get_u16_le(encoded[6:])
+	_, failure := stored_payload(encoded, expected_digest, role, 1)
+	if failure != .None do return 0, failure
+	return role, .None
+}
+
+// Reads the complete expanded size from an authenticated container without decoding the block.
+object_size :: proc "contextless" (encoded: []u8, expected_digest: blake3.Digest) -> (expanded: int, error: Error) {
+	_, size, failure := object_kind_size(encoded, expected_digest)
+	return size, failure
+}
+
+// Reads the role and expanded size with one header check.
+object_kind_size :: proc "contextless" (encoded: []u8, expected_digest: blake3.Digest) -> (kind: u16, expanded: int, error: Error) {
+	role, failure := object_kind(encoded, expected_digest)
+	if failure != .None do return 0, 0, failure
+	length := int(bytes.unchecked_get_u32_le(encoded[12:]))
+	return role, len(encoded) if length == 0 else HEADER_SIZE + length, .None
+}
+
+// Check the external pin before parsing. The caller must also verify the preimage.
+@(private)
+object_payload :: proc "contextless" (encoded: []u8, expected_digest: blake3.Digest, kind: u16, minimum_size: int) -> ([]u8, Error) {
+	data, failure := stored_payload(encoded, expected_digest, kind, minimum_size)
+	if failure != .None do return nil, failure
+	if bytes.unchecked_get_u32_le(encoded[12:]) != 0 do return nil, .Invalid_Size
+	return data, .None
+}
+
+@(private = "file")
+stored_payload :: proc "contextless" (encoded: []u8, expected_digest: blake3.Digest, kind: u16, minimum_size: int) -> ([]u8, Error) {
+	if len(encoded) < HEADER_SIZE || len(encoded) > MAX_OBJECT_SIZE do return nil, .Invalid_Size
+	if !bytes.equal(encoded[:4], transmute([]u8) MAGIC) do return nil, .Invalid_Magic
+	if bytes.unchecked_get_u16_le(encoded[4:]) != SCHEMA do return nil, .Unsupported_Schema
+	if bytes.unchecked_get_u16_le(encoded[6:]) != kind do return nil, .Unsupported_Kind
+	payload := encoded[HEADER_SIZE:]
+	if bytes.unchecked_get_u32_le(encoded[8:]) != u32(len(payload)) do return nil, .Invalid_Size
+	expanded := int(bytes.unchecked_get_u32_le(encoded[12:]))
+	if expanded == 0 {
+		if len(payload) < minimum_size do return nil, .Invalid_Size
+	} else {
+		if kind != SYNTAX_KIND && kind != GRAPH_DECLARATION_KIND && kind != UNIT_KIND do return nil, .Invalid_Size
+		// Each extension byte adds at most 255 bytes to a match or literal run.
+		if expanded < minimum_size || expanded > MAX_PAYLOAD_SIZE ||
+		expanded <= len(payload) || len(payload) <= blake3.DIGEST_SIZE ||
+		u64(expanded) > 255 * u64(len(payload) - blake3.DIGEST_SIZE) do return nil, .Invalid_Size
+	}
+	if expected_digest == (blake3.Digest {}) ||
+	!bytes.equal(encoded[DIGEST_OFFSET:HEADER_SIZE], expected_digest[:]) do return nil, .Invalid_Digest
+	return payload, .None
+}
+
+// The address always names the raw record. The trailer protects the physical header and block.
+@(private)
+seal_graph_object :: proc(raw: []u8, allocator: Allocator) -> (encoded: []u8, digest: blake3.Digest, error: Error) {
+	payload := raw[HEADER_SIZE:]
+	address := seal_object(raw)
+	if len(payload) <= blake3.DIGEST_SIZE do return raw, address, .None
+	scratch, failure := memory.allocate_bytes_non_zeroed(lz4.compress_bound(len(payload)), 1, allocator)
+	if failure != .None {
+		memory.free_slice(raw, allocator)
+		return nil, {}, .Allocation_Failed
+	}
+	table: [lz4.HASH_TABLE_SIZE]u32 = ---
+	written, ok := lz4.compress_block_with_table(scratch, payload, &table)
+	stored      := written + blake3.DIGEST_SIZE
+	if ok && stored < len(payload) do _ = memory.bytes_copy(payload[:written], scratch[:written])
+	// Release the last arena allocation so the record can shrink in place.
+	memory.free_slice(scratch, allocator)
+	if !ok {
+		memory.free_slice(raw, allocator)
+		return nil, {}, .Invalid_Size
+	}
+	if stored >= len(payload) do return raw, address, .None
+	result, allocation_error := memory.resize_bytes_non_zeroed(raw, HEADER_SIZE + stored, 1, allocator)
+	if allocation_error != .None {
+		memory.free_slice(raw, allocator)
+		return nil, {}, .Allocation_Failed
+	}
+	bytes.unchecked_put_u32_le(result[8:], u32(stored))
+	bytes.unchecked_put_u32_le(result[12:], u32(len(payload)))
+	end      := HEADER_SIZE + written
+	checksum := blake3.hash_bytes(result[:end])
+	_         = memory.bytes_copy(result[end:], checksum[:])
+	return result, address, .None
+}
+
+// Raw objects retain their count checks before hashing. Authenticate blocks before expansion.
+@(private)
+graph_payload :: proc(encoded: []u8, expected: blake3.Digest, kind: u16, minimum_size: int, allocator: Allocator) -> (payload, owned: []u8, error: Error) {
+	stored, failure := stored_payload(encoded, expected, kind, minimum_size)
+	if failure != .None do return nil, nil, failure
+	expanded := int(bytes.unchecked_get_u32_le(encoded[12:]))
+	if expanded == 0 do return stored, nil, .None
+	end      := len(encoded) - blake3.DIGEST_SIZE
+	checksum := blake3.hash_bytes(encoded[:end])
+	if !bytes.equal(encoded[end:], checksum[:]) do return nil, nil, .Invalid_Digest
+	if allocator.procedure == nil do return nil, nil, .Allocation_Failed
+	buffer, allocation := memory.allocate_bytes_non_zeroed(expanded, 1, allocator)
+	if allocation != .None do return nil, nil, .Allocation_Failed
+	written, ok := lz4.decompress_block(buffer, encoded[HEADER_SIZE:end])
+	if !ok || written != expanded {
+		memory.free_slice(buffer, allocator)
+		return nil, nil, .Invalid_Size
+	}
+	header: [DIGEST_OFFSET]u8
+	_ = memory.bytes_copy(header[:8], encoded[:8])
+	bytes.unchecked_put_u64_le(header[8:], u64(expanded))
+	if canonical_digest(header[:], buffer) != expected {
+		memory.free_slice(buffer, allocator)
+		return nil, nil, .Invalid_Digest
+	}
+	return buffer, buffer, .None
+}
+
+@(private)
+object_digest :: proc "contextless" (encoded: []u8) -> blake3.Digest {
+	return canonical_digest(encoded[:DIGEST_OFFSET], encoded[HEADER_SIZE:])
+}
+
+@(private = "file")
+canonical_digest :: proc "contextless" (header, payload: []u8) -> blake3.Digest {
+	hasher := blake3.init()
+	blake3.update(&hasher, transmute([]u8) "formula source object v1\x00")
+	blake3.update(&hasher, header)
+	blake3.update(&hasher, payload)
+	return blake3.final(&hasher)
+}

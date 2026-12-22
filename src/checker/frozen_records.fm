@@ -1,0 +1,148 @@
+#module checker
+
+#import "std:bytes"
+#import "std:hash/blake3"
+#import "std:lang/source"
+#import "std:lang/source/codec"
+#import "std:memory"
+#import "std:lang/parser"
+#import "std:storage/pack"
+
+@(private)
+append_metadata :: proc(builder: ^Frozen_Writer, kind: codec.Metadata, fields: []u8) -> (key: blake3.Digest, ok: bool) {
+	data, address, error := codec.encode_metadata(kind, fields, memory.allocator(builder.staging))
+	if error != .None do return
+	_ = frozen_append(builder, address, data, borrowed = true) or_return
+	return address, true
+}
+
+@(private)
+write_file_records :: proc(builder: ^Frozen_Writer, frozen: ^Frozen_Syntax, index: int, scratch: ^memory.Growing_Arena) -> (key: blake3.Digest, ok: bool) {
+	file   := &frozen.snapshot.graph.files[index]
+	work   := memory.allocator(scratch)
+	origin := u32(index + 1)
+	unit: blake3.Digest
+	if file.source_input && file.ast.source != "" {
+		memory.scope(scratch)
+		path       := frozen_unit_path(frozen, file, work) or_return
+		groups     := frozen_declarations(frozen, file, origin, work) or_return
+		references := memory.growing_arena_allocate_slice(scratch, source.Declaration_Reference, len(groups)) or_return
+		text       := file.ast.source
+		end        := 0
+
+		for group, slot in groups {
+			memory.scope(scratch)
+			data, address, failure := codec.encode_graph_declaration(group.declaration, work)
+			if failure != .None do return
+			_ = frozen_append(builder, address, data) or_return
+			references[slot] = {gap = text[end:group.start], .address}
+			end = group.start + len(group.declaration.spelling)
+		}
+
+		data, address, failure := codec.encode_unit({.origin, .path, declarations = references, final_gap = text[end:]}, work)
+		if failure != .None do return
+		_    = frozen_append(builder, address, data) or_return
+		unit = address
+	}
+	value := capture_syntax(frozen, origin, work) or_return
+	data, syntax, failure := codec.encode_syntax(value, work)
+	if failure != .None do return
+	_ = frozen_append(builder, syntax, data) or_return
+	fields := source.File_Metadata {
+		path = file.path, resolved_path = file.resolved_path, module_index = u32(file.module_index),
+		source_input = file.source_input, file_private = file.file_private,
+		first_import = file.first_import, import_count = file.import_count, .unit, .syntax,
+		module_name = file.ast.module_name, error_text = file.ast.error_text, error_id = file.ast.error_id,
+		prepared_procedures = file.prepared_procedures, line_offsets = file.line_offsets,
+	}
+	if unit == (blake3.Digest {}) do fields.inline_source = file.ast.source
+	encoded, address, error := codec.encode_file(fields, work)
+	if error != .None do return
+	_ = frozen_append(builder, address, encoded) or_return
+	return address, true
+}
+
+// Parents follow their children. Consume each record once, starting at its parent.
+@(private = "file")
+take_record :: proc(records: ^[]pack.Entry, key: blake3.Digest) -> (data: []u8, ok: bool) {
+	count := len(records^)
+	if count == 0 || records^[count - 1].key != key do return
+	data     = records^[count - 1].data
+	records^ = records^[:count - 1]
+	return data, true
+}
+
+@(private)
+read_file_records :: proc(records: ^[]pack.Entry, graph: ^Frozen_Syntax, origin: u32, file: ^Source_File,
+	unit_key, syntax_key: blake3.Digest, inline_source: string, allocator, work: Allocator) -> bool {
+	data   := take_record(records, syntax_key) or_return
+	length := decode_file_syntax(data, syntax_key, origin, file, allocator, work) or_return
+	if unit_key == (blake3.Digest {}) {
+		file.ast.source = inline_source
+		return len(inline_source) == length
+	}
+	if !file.source_input || length == 0 do return false
+	encoded     := take_record(records, unit_key) or_return
+	unit, error := codec.decode_unit(encoded, unit_key, work)
+	if error != .None || unit.origin != origin || len(unit.declarations) > len(records^) do return false
+	path := frozen_unit_path(graph, file, work) or_return
+	if path != unit.path do return false
+	// Parents follow their children. The verified unit gives the complete declaration range.
+	first   := len(records^) - len(unit.declarations)
+	entries := records^[first:]
+	records^ = records^[:first]
+	spellings, allocation_error := memory.make_slice_non_zeroed(string, len(entries), work)
+	if allocation_error != .None do return false
+	ast := &file.ast
+	if ast.root == parser.NO_NODE || ast.root >= ast.node_count || int(ast.node_count) > len(ast.nodes) do return false
+	slot   := ast.nodes[ast.root].a
+	cursor := 0
+
+	for reference, index in unit.declarations {
+		entry := &entries[index]
+		if entry.key != reference.address || len(reference.gap) > length - cursor do return false
+		view, invalid := codec.graph_declaration_view(entry.data, entry.key, work)
+		if invalid != .None do return false
+		cursor += len(reference.gap)
+		if len(view.spelling) > length - cursor do return false
+		end := cursor + len(view.spelling)
+
+		for root in view.roots {
+			if slot == parser.NO_NODE || slot >= ast.node_count do return false
+			node := &ast.nodes[slot]
+			if node.kind < .Decl_Import || node.kind > .Decl_When ||
+			int(node.span_start) != cursor || int(node.span_end) != end do return false
+			physical := source.node_identity(origin, syntax_node_id(file, slot))
+			if source.relocation_public_id(graph.relocations, physical) != root do return false
+			slot = node.next
+		}
+
+		// File scratch owns the expanded block until the final copy.
+		spellings[index] = view.spelling
+		cursor = end
+	}
+
+	if slot != parser.NO_NODE || len(unit.final_gap) != length - cursor do return false
+	text, allocation := memory.allocate_bytes_non_zeroed(length, 1, allocator)
+	if allocation != .None do return false
+	writer := bytes.writer_make(text)
+
+	for spelling, index in spellings {
+		if !bytes.write_bytes(&writer, transmute([]u8) unit.declarations[index].gap) ||
+		!bytes.write_bytes(&writer, transmute([]u8) spelling) do return false
+	}
+
+	if !bytes.write_bytes(&writer, transmute([]u8) unit.final_gap) do return false
+	ast.source   = string(text)
+	cursor       = 0
+	token_index := 0
+
+	for spelling, index in spellings {
+		cursor += len(unit.declarations[index].gap)
+		end    := cursor + len(spelling)
+		_       = frozen_declaration_token_range(graph, file, origin, u32(cursor), u32(end), &token_index) or_return
+		cursor  = end
+	}
+
+	return true
+}

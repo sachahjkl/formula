@@ -327,7 +327,7 @@ Use `reflect.migrate` only for converting record **values**.
 Compiled from `tools/formulatool/`. `--help` lists each command, `<command> --help` its flags, and `--root <folder>` names the repository (`.` by default):
 
 - `duplicates src tools`: Compare procedure bodies across both folders. The report names both locations. Bodies shorter than 32 tokens are excluded.
-- `check`: Validate `CHANGELOG.md`, `changelog.d/` fragments, `ROADMAP.md`, `library/` `Allocator` API rules (`stdlib_api_check`), and repository hygiene (`repo_hygiene_check`).
+- `check`: Validate `CHANGELOG.md`, `changelog.d/` fragments, `ROADMAP.md`, `library/` allocator and compiler import rules (`stdlib_check`), and repository hygiene (`repo_hygiene_check`).
 - `duplicates <folders...>`: Report matching procedure bodies with both source locations.
 - `build [--release]`: Bootstrap the zero-C seed and pure-Formula fixed points (`build/formula-debug` and `build/formula`).
 - `test [--release]`: Run all `tests/*.fm` and `tests/language/*.fm` files, examples, self-hosting fixed points, `self_tool`, docs, and static site verification on self-hosted `build/formula`.
@@ -335,7 +335,10 @@ Compiled from `tools/formulatool/`. `--help` lists each command, `<command> --he
 - `selfhost-test`: Check both compiler fixed points, PE32+, Modus modules, object emission and the project tool.
 - `modus-tests`: Run freestanding Modus `@(test)` suites.
 - `measure`: Time a million-line corpus. Use `measure --scaling` to compare worker counts on `src/driver`.
+- `measure --self-build`: Check release self-build throughput on an idle host. Each binary must match the one-thread build and the installed compiler.
 - `fuzz [--count N] [--seed N]`: Run deterministic crash and differential fuzzing.
+- `fuzz --programs-only`: Skip mutants and stop at the first difference.
+- `qualification-report <directory> --first-seed N`: Check archived reports and log digests. Add `--programs-only` for records from runs without mutants.
 - `site [folder]`: Build the static site (honors `FORMULA_BIN`).
 - `bench [--runs N] [--cycles] [name...]`: Build and compare programs. Use `bench --cycles --publish` on a clean revision to refresh all results.
 - `readme`: Update the generated module count and benchmark summary. `check` detects stale values.
@@ -820,7 +823,7 @@ Formula builds executables, objects, and OS modules through Formula programs run
    - **Windows PE32+ executable (`.exe`)**: `pe.write_windows(w, "main", pe.SUBSYSTEM_WINDOWS_CUI, nil, "app.exe")` (`std:binary/pe`, from a build run with `--target windows`): each foreign procedure comes from the DLL that its `#foreign` block names. A last argument `pe.Program_Identity{name = "app", title = "App", version = {1, 0, 0, 0}, icon = images[:]}` writes the icon (PNG images or an `.ico` file), the version strings and the manifest; `pe.resources_layout(identity)` gives the error of a bad icon.
    - **Windows relocatable COFF object (`.obj`)**: `pe.write_object(w, "app.obj", "main")` (or `pe.file_object(w, entry)`; omit `entry` for library mode, linkable with `lld-link` or MSVC `link.exe`; a last argument `identity` adds `.rsrc$01` and `.rsrc$02`).
    - **UEFI PE32+ application (`.efi`)**: `pe.write(w, "efi_main", bindings, "out.efi")` (`std:binary/pe`). Create the workspace with `{system = .Freestanding}`.
-   - **Modus `.module` image**: `module_image.write(w, "entry", "Description.")` (`std:binary/module_image`) and optional host Linux wrapper `elf_wrapper.write(w, file, "out")` (`std:binary/elf_wrapper`).
+   - **Modus `.module` image**: `module_image.write(w, "entry", "Description.")` (`std:binary/module_image`) and optional host Linux wrapper `wrapper.write(w, file, "out")` (`std:binary/elf/wrapper`).
 
 A result exposes `declarations`, `inputs`, `modifications`, `procedures`, `foreign_imports`, and `output`. Diagnostics include related notes. Use `compiler.has_attribute(declaration, name)` to test an attribute and `compiler.fields(declaration.type)` to inspect fields of a checked type. In `.Modify` mode, pass the current declaration to `compiler.declaration_remove` or `compiler.declaration_replace` on `.Parsed`. Use `compiler.body_replace` on `.Parsed` or `.Typechecked`. If an edit fails, read `compiler.modification_refusal(w)`.
 
@@ -941,7 +944,7 @@ Freestanding core (no OS imports — pure `#run`, Linux, Windows, UEFI, Modus):
 Executable and system formats:
 
 - `std:binary/elf`: [https://formula.modus.systems/ref/std/binary/elf/](https://formula.modus.systems/ref/std/binary/elf/)
-- `std:binary/elf_wrapper`: [https://formula.modus.systems/ref/std/binary/elf_wrapper/](https://formula.modus.systems/ref/std/binary/elf_wrapper/)
+- `std:binary/elf/wrapper`: [https://formula.modus.systems/ref/std/binary/elf/wrapper/](https://formula.modus.systems/ref/std/binary/elf/wrapper/)
 - `std:binary/module_image`: [https://formula.modus.systems/ref/std/binary/module_image/](https://formula.modus.systems/ref/std/binary/module_image/)
 - `std:binary/pe`: [https://formula.modus.systems/ref/std/binary/pe/](https://formula.modus.systems/ref/std/binary/pe/)
 

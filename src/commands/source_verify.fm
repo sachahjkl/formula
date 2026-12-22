@@ -1,0 +1,193 @@
+#module commands
+
+#import "../checker"
+#import "std:bytes"
+#import "std:encoding/json"
+#import "std:hash/blake3"
+#import "std:lang/source"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:storage/database"
+#import "std:storage/objects"
+#import "std:strings"
+#import "std:text/strconv"
+
+@(private)
+read_frozen :: proc(input, pin: string, program: ^checker.Program) -> (loaded, verified: bool) {
+	if len(pin) != 2 * blake3.DIGEST_SIZE do return false, false
+	data := objects.read_bounded(input, database.MAXIMUM_SIZE, memory.arena_allocator(program.arena))
+	return checker.load_build_syntax(program, data, pin)
+}
+
+// Reads one authenticated database generation into caller-owned storage.
+read_source_database :: proc(input, pin: string, arena: ^memory.Arena) -> (graph: checker.Frozen_Syntax, ok: bool) {
+	if len(pin) != 2 * blake3.DIGEST_SIZE do return
+	data := objects.read_bounded(input, database.MAXIMUM_SIZE, memory.arena_allocator(arena))
+	if !database.is_database(data) do return
+	return checker.read_working_copy(data, pin, arena)
+}
+
+@(private)
+export_frozen :: proc(options: Source_Options, streams: Streams, arena: ^memory.Arena) -> Source_Result {
+	if options.action != "export" || options.input == "" || options.out == "" || options.project || options.module ||
+	options.id != "" || options.base != "" || options.revision != "" || options.set != "" ||
+	!strings.has_suffix(options.input, ".fms") {
+		return source_failure(streams, options.action, "--syntax-digest requires export <input.fms> -o <directory>: ", 2)
+	}
+	if len(options.syntax_digest) != 2 * blake3.DIGEST_SIZE do return source_failure(streams, options.input, "invalid syntax digest for ")
+	allocator := memory.arena_allocator(arena)
+	data      := objects.read_bounded(options.input, database.MAXIMUM_SIZE, allocator)
+	previous: []source.Captured_File
+	if len(options.update_from) != 0 {
+		if !database.is_database(data) do return source_failure(streams, options.input, "--update-from requires a source database: ", 2)
+		pin := options.update_from[0]
+		prefix, recovered := database.recover(data, pin)
+		if !recovered do return source_failure(streams, options.input, "cannot recover the previous export generation from ")
+		base, trusted := checker.read_frozen_syntax(prefix, pin, allocator)
+		if !trusted do return source_failure(streams, options.input, "invalid previous export graph in ")
+		valid: bool
+		previous, valid = checker.frozen_files(&base, arena)
+		if !valid || len(previous) == 0 do return source_failure(streams, options.input, "invalid previous export files in ")
+	}
+	graph, verified := checker.read_frozen_syntax(data, options.syntax_digest, allocator)
+	if !verified do return source_failure(streams, options.input, "invalid frozen syntax or incorrect trusted digest: ")
+	files, valid := checker.frozen_files(&graph, arena)
+	if !valid do return source_failure(streams, options.input, "frozen inputs must be inside the captured working directory: ")
+	if !source_frozen_export(files, previous, options.out, options.check, streams, allocator) do return { exit_code = 1 }
+	return {}
+}
+
+// Compare all source occurrences, including declarations that code generation can discard.
+@(private = "file")
+same_bindings :: proc(original, replay: ^checker.Program, files: u32) -> (count: int, mismatch: string) {
+	if original.file_count != replay.file_count || original.symbol_count != replay.symbol_count ||
+	original.entry_symbol != replay.entry_symbol || original.file_count < files do return 0, "program tables"
+
+	for index in 0..<files {
+		left  := original.files[index]
+		right := replay.files[index]
+		if left.path != right.path || left.module_index != right.module_index || left.ast.source != right.ast.source ||
+		len(left.node_symbols) != len(right.node_symbols) do return 0, left.path
+
+		for symbol, position in left.node_symbols {
+			if symbol != right.node_symbols[position] {
+				buffer: [32]u8
+				node, _ := strconv.format_u64(buffer, u64(position))
+				before, after: [32]u8
+				old_id, _ := strconv.format_u64(before, u64(symbol))
+				new_id, _ := strconv.format_u64(after, u64(right.node_symbols[position]))
+				return 0, strings.concatenate({left.path, " at node ", node, ": ", old_id, " vs ", new_id}, memory.arena_allocator(original.arena)) or_else "node symbol"
+			}
+			if symbol != 0 do count += 1
+		}
+	}
+
+	return count, ""
+}
+
+@(private = "file")
+verification_image :: proc(program: ^checker.Program, settings: ^Compile_Settings, destination, stage: string) -> bool {
+	if program.entry_symbol == 0 do return false
+	constant := identity_of_program(program.arena, program) or_return
+	identity, problem := program_identity(program.arena, constant, {}, destination)
+	if problem != "" do return false
+	return emit_executable(program.arena, program, settings, stage, false, identity)
+}
+
+@(private)
+source_capture :: proc(options: Source_Options, streams: Streams, arena: ^memory.Arena) -> Source_Result {
+	if options.input == "" || options.out == "" || options.check || options.id != "" || options.base != "" ||
+	options.set != "" || options.revision != "" || strings.has_suffix(options.input, ".fms") {
+		return source_failure(streams, options.action, "expected a text program and -o <new output> for ", 2)
+	}
+	freezing := options.action == "freeze"
+	if freezing && !strings.has_suffix(options.out, ".fms") do return source_failure(streams, options.out, "expected a new .fms path: ", 2)
+	settings, configured := host_settings_make(arena, {}, {release = options.release}, {define = options.define}, {}, streams)
+	if !configured do return { exit_code = 1 }
+	// Parallel checking assigns local slots in worker order. Compare deterministic slot numbers.
+	settings.threads = 1
+	allocator       := memory.arena_allocator(arena)
+	text, created   := checker.program_create(arena)
+	if !created do return { exit_code = arena_failed(streams) }
+	defer checker.program_destroy(&text)
+	apply_cli_options(&text, &settings)
+	apply_build_defines(&text, &settings, false, false)
+	text.demand_driven = true
+	text.capture_spans = true
+	text.output_dir    = options.out
+	if !checker.load_program(&text, options.input) {
+		return source_failure(streams, checker.program_error_text(&text, false), "cannot load text program: ")
+	}
+	files := text.file_count
+	graph, captured := checker.capture_syntax_snapshot(&text, allocator)
+	if !captured do return source_failure(streams, options.input, "cannot capture loaded syntax: ")
+	if !checker.check_program(&text, closed_executable = true) do return source_failure(streams, checker.program_error_text(&text, false), "text check failed: ")
+	if freezing {
+		data, encoded := checker.freeze_syntax(&graph, &text, sys_get_cwd(arena), options.portable, options.database)
+		if !encoded && options.portable do return source_failure(streams, options.input, "cannot capture portable graph; keep project inputs under the working directory: ")
+		if !encoded do return source_failure(streams, options.input, "cannot freeze the executable and its resources: ")
+		if options.portable {
+			pin := blake3.digest_hex(blake3.hash_bytes(data))
+			portable, valid := checker.read_frozen_syntax(data, string(pin[:]), allocator)
+			if !valid do return source_failure(streams, options.input, "cannot reopen portable graph: ")
+			inputs, available := checker.frozen_files(&portable, arena)
+			if !available || !validate_graph_files(inputs, streams) do return source_failure(streams, options.input, "cannot export portable graph: ")
+			if _, checked := graph_index(&portable, options.out, streams, arena); !checked do return { exit_code = 1 }
+		}
+		return publish_graph(options.out, data, streams, allocator)
+	}
+	second, reserved := command_arena_reserve()
+	if !reserved do return { exit_code = arena_failed(streams) }
+	defer command_arena_release(&second)
+	direct, ready := checker.program_create(&second)
+	if !ready do return { exit_code = arena_failed(streams) }
+	defer checker.program_destroy(&direct)
+	apply_cli_options(&direct, &settings)
+	direct.demand_driven = true
+	direct.output_dir    = options.out
+	if !checker.load_syntax_snapshot(&direct, &graph) do return source_failure(streams, options.input, "cannot load captured syntax: ")
+	if !checker.check_program(&direct, closed_executable = true) do return source_failure(streams, checker.program_error_text(&direct, false), "syntax check failed: ")
+	bindings, mismatch := same_bindings(&text, &direct, files)
+	if mismatch != "" do return source_failure(streams, mismatch, "source or binding mismatch: ")
+	if text.entry_symbol == 0 do return source_failure(streams, options.input, "expected an executable program: ")
+	parent       := path.parent(options.out)
+	stage, error := os.make_directory_temp(parent if parent != "" else ".", ".formula-verify-*", allocator)
+	if error != .None do return source_failure(streams, options.out, "cannot stage executable: ")
+	defer _ = os.remove_all(stage)
+	first := path.join(stage, "text", allocator = allocator)
+	next  := path.join(stage, "direct", allocator = allocator)
+	if !verification_image(&text, &settings, options.out, first) || !verification_image(&direct, &settings, options.out, next) {
+		return source_failure(streams, options.input, "cannot generate both executables: ")
+	}
+	left, left_error   := os.read_entire_file(first, allocator)
+	right, right_error := os.read_entire_file(next, allocator)
+	if left_error != .None || right_error != .None || len(left) == 0 || !bytes.equal(left, right) {
+		return source_failure(streams, options.input, "executable mismatch: ")
+	}
+	if os.rename_new(next, options.out) != .None do return source_failure(streams, options.out, "cannot create new executable: ")
+	digest := blake3.digest_hex(blake3.hash_bytes(right))
+	if streams.format == .Json {
+		output := strings.builder_make(256, allocator)
+		writer := json.writer_make_builder(&output)
+		_       = json.write_object_begin(&writer)
+		_       = json.write_key(&writer, "files")
+		_       = json.write_int(&writer, i64(files))
+		_       = json.write_key(&writer, "bindings")
+		_       = json.write_int(&writer, i64(bindings))
+		inspection_json_text(&writer, "blake3", string(digest[:]))
+		if json.write_object_end(&writer) != .None || strings.builder_write_byte(&output, '\n') != .None do return { exit_code = arena_failed(streams) }
+		artifact(streams, strings.to_string(&output))
+	} else {
+		buffer: [32]u8
+		number, _ := strconv.format_u64(buffer, u64(files))
+		artifact(streams, number)
+		artifact(streams, " files, ")
+		number, _ = strconv.format_u64(buffer, u64(bindings))
+		artifact(streams, number)
+		artifact(streams, " bound nodes, identical executables (BLAKE3 ")
+		artifact(streams, string(digest[:]))
+		artifact(streams, ")\n")
+	}
+	return {}
+}

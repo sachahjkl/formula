@@ -1,0 +1,217 @@
+#module database_memory_index
+
+#import "std:bytes"
+#import "std:hash/blake3"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:storage/database"
+#import "std:testing"
+
+@(test)
+select_earlier_catalog :: proc(test: ^testing.T) {
+	heap    := os.heap_allocator()
+	tracker := memory.tracking_allocator_make(heap, heap)
+	defer memory.tracking_allocator_destroy(&tracker)
+	defer {
+		testing.expect_value(test, tracker.live_count, 0)
+		testing.expect_value(test, tracker.bad_free_count, 0)
+	}
+	allocator     := memory.tracking_allocator(&tracker)
+	first         := database.Entry.[{blake3.hash_string("first"), transmute([]u8) "first"}]
+	second        := database.Entry.[{blake3.hash_string("second"), transmute([]u8) "second"}]
+	base, encoded := database.encode(first[:], allocator)
+	if !testing.expect(test, encoded) do return
+	defer memory.free_slice(base, allocator)
+	base_pin       := blake3.digest_hex(blake3.hash_bytes(base))
+	data, extended := database.extend(base, string(base_pin[:]), second[:], allocator)
+	if !testing.expect(test, extended) do return
+	defer memory.free_slice(data, allocator)
+	other, copied := database.extend(base, string(base_pin[:]), second[:], allocator)
+	if !testing.expect(test, copied) do return
+	defer memory.free_slice(other, allocator)
+	pin := blake3.digest_hex(blake3.hash_bytes(data))
+	view, opened := database.open_indexed(data, string(pin[:]), allocator)
+	if !testing.expect(test, opened) do return
+	defer database.destroy_indexed(&view, allocator)
+	testing.expect(test, !database.select_catalog(&view, other, len(base), allocator))
+
+	for end in int.[-1, 0, len(base) - 1, len(base) + 1, len(data), len(data) + 1] {
+		testing.expect(test, !database.select_catalog(&view, data, end, allocator))
+	}
+
+	testing.expect(test, view.entries[0].key == second[0].key)
+	if !testing.expect(test, database.select_catalog(&view, data, len(base), allocator)) do return
+	testing.expect(test, !database.select_catalog(&view, data, len(base), allocator))
+	testing.expect(test, view.records == 2 && view.length == len(data) && view.entries[0].key == first[0].key)
+	suffix, digest, appended := database.append_indexed(&view, first[:], allocator)
+	if !testing.expect(test, appended) do return
+	defer memory.free_slice(suffix, allocator)
+	testing.expect_value(test, bytes.unchecked_get_u32_le(suffix[12:]), u32(0))
+	child, advanced := database.advance_indexed(&view, suffix, digest, allocator)
+	if !testing.expect(test, advanced) do return
+	defer database.destroy_indexed(&child, allocator)
+	testing.expect(test, child.entries[0].key == first[0].key && child.records == 2)
+}
+
+@(test)
+memory_index_parity :: proc(test: ^testing.T) {
+	heap         := os.heap_allocator()
+	large, error := memory.make_slice(u8, 131073, heap)
+	if !testing.expect_value(test, error, memory.Allocator_Error.None) do return
+	defer memory.free_slice(large, heap)
+	shared  := database.Entry {blake3.hash_string("shared"), large}
+	old     := database.Entry {blake3.hash_string("other"), transmute([]u8) "old"}
+	changed := database.Entry {old.key, transmute([]u8) "changed"}
+	initial := database.Entry.[shared, old]
+	base, encoded := database.encode(initial[:], heap)
+	if !testing.expect(test, encoded) do return
+	defer memory.free_slice(base, heap)
+	pin    := blake3.digest_hex(blake3.hash_bytes(base))
+	active := database.Entry.[changed, shared]
+	data, extended := database.extend(base, string(pin[:]), active[:], heap)
+	if !testing.expect(test, extended) do return
+	defer memory.free_slice(data, heap)
+	size, valid_size := database.generation_size(len(active), 1, len(changed.data))
+	testing.expect(test, valid_size && size == len(data) - len(base))
+	_, excessive := database.generation_size(2, 1, 0x7fff_ffff_ffff_ffff)
+	testing.expect(test, !excessive)
+	digest := blake3.hash_bytes(data)
+	pin     = blake3.digest_hex(digest)
+
+	folder, folder_error := os.make_directory_temp("", "formula-memory-index-*")
+	if !testing.expect_value(test, folder_error, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	name := path.join(folder, "database")
+	if !testing.expect_value(test, os.write_entire_file(name, data), os.Error.None) do return
+	file, opened := os.open(name, {.Read, .Write})
+	if !testing.expect_value(test, opened, os.Error.None) do return
+	defer _ = os.close(file)
+	if !testing.expect(test, os.try_lock_exclusive(file)) do return
+	disk, loaded := database.read_indexed(file, len(data), string(pin[:]), nil, heap)
+	if !testing.expect(test, loaded) do return
+	defer database.destroy_indexed(&disk, heap)
+
+	budget: [2048]u8
+	arena   := memory.arena_make(budget[:])
+	tracker := memory.tracking_allocator_make(memory.arena_allocator(&arena), heap)
+	defer memory.tracking_allocator_destroy(&tracker)
+	defer {
+		testing.expect_value(test, tracker.live_count, 0)
+		testing.expect_value(test, tracker.bad_free_count, 0)
+	}
+	allocator   := memory.tracking_allocator(&tracker)
+	view, valid := database.open_indexed(data, string(pin[:]), allocator)
+	if !testing.expect(test, valid) do return
+	defer database.destroy_indexed(&view, allocator)
+	testing.expect_value(test, tracker.live_count, 2)
+	testing.expect_value(test, len(view.payloads), 0)
+	testing.expect_value(test, view.length, disk.length)
+	testing.expect_value(test, view.records, disk.records)
+	testing.expect(test, blake3.final(&view.stream) == digest)
+	testing.expect(test, bytes.equal(view.catalog, disk.catalog))
+	testing.expect(test, raw_data(view.catalog) != raw_data(data[len(data) - len(view.catalog):]))
+	if !testing.expect_value(test, len(view.entries), len(disk.entries)) do return
+
+	for entry, position in view.entries {
+		testing.expect(test, entry.key == disk.entries[position].key)
+		testing.expect(test, bytes.equal(entry.data, disk.entries[position].data))
+		offset := uintptr(raw_data(entry.data)) - uintptr(raw_data(data))
+		testing.expect(test, offset <= uintptr(len(data) - len(entry.data)))
+	}
+
+	suffix, expected, prepared := database.append_indexed(&disk, initial[:], heap)
+	if !testing.expect(test, prepared) do return
+	defer memory.free_slice(suffix, heap)
+	appended, actual, ready := database.append_indexed(&view, initial[:], heap)
+	if !testing.expect(test, ready) do return
+	defer memory.free_slice(appended, heap)
+	testing.expect(test, bytes.equal(suffix, appended) && expected == actual)
+	child, advanced := database.advance_indexed(&view, appended, expected, heap)
+	if !testing.expect(test, advanced) do return
+	defer database.destroy_indexed(&child, heap)
+	testing.expect(test, raw_data(child.entries[0].data) == raw_data(view.entries[1].data))
+	testing.expect(test, bytes.equal(child.entries[1].data, old.data))
+	testing.expect(test, blake3.final(&child.stream) == expected)
+	full, complete := database.extend(data, string(pin[:]), initial[:], heap)
+	if !testing.expect(test, complete) do return
+	defer memory.free_slice(full, heap)
+	testing.expect(test, expected == blake3.hash_bytes(full))
+	whole, indexed  := database.index_digest(full)
+	part, continued := database.index_digest(appended, &view)
+	testing.expect(test, indexed && continued && whole == part)
+
+	// A catalog-only generation selects the retained root from the advanced view.
+	reordered := database.Entry.[old, shared]
+	tail, _, published := database.append_indexed(&child, reordered[:], heap)
+	if !testing.expect(test, published) do return
+	defer memory.free_slice(tail, heap)
+	last_pin    := blake3.digest_hex(expected)
+	last, saved := database.extend(full, string(last_pin[:]), reordered[:], heap)
+	if !testing.expect(test, saved) do return
+	defer memory.free_slice(last, heap)
+	whole, indexed  = database.index_digest(last)
+	part, continued = database.index_digest(tail, &child)
+	testing.expect(test, indexed && continued && whole == part)
+}
+
+@(test)
+memory_index_rejection :: proc(test: ^testing.T) {
+	heap := os.heap_allocator()
+	entries := database.Entry.[
+		{blake3.hash_string("one"), transmute([]u8) "a"},
+		{blake3.hash_string("two"), transmute([]u8) "b"},
+	]
+	data, encoded := database.encode(entries[:], heap)
+	if !testing.expect(test, encoded) do return
+	defer memory.free_slice(data, heap)
+	pin     := blake3.digest_hex(blake3.hash_bytes(data))
+	tracker := memory.tracking_allocator_make(heap, heap)
+	defer memory.tracking_allocator_destroy(&tracker)
+	allocator  := memory.tracking_allocator(&tracker)
+	_, missing := database.open_indexed(data, string(pin[:]), {})
+	testing.expect(test, !missing)
+	_, short := database.open_indexed(data, string(pin[:63]), allocator)
+	testing.expect(test, !short)
+	data[56] += 1
+	_, stale := database.open_indexed(data, string(pin[:]), allocator)
+	testing.expect(test, !stale)
+	data[56] -= 1
+	testing.expect_value(test, tracker.allocation_count, 0)
+
+	// Sweep budgets through the temporary tables and both owned allocations.
+	budget: [512]u8
+	succeeded := false
+
+	for size in 1..<len(budget) {
+		arena := memory.arena_make(budget[:size])
+		tracker.backing = memory.arena_allocator(&arena)
+		view, valid    := database.open_indexed(data, string(pin[:]), allocator)
+		if valid {
+			database.destroy_indexed(&view, allocator)
+			succeeded = true
+		}
+		testing.expect_value(test, tracker.live_count, 0)
+		testing.expect_value(test, tracker.bad_free_count, 0)
+		if succeeded do break
+	}
+
+	testing.expect(test, succeeded)
+	tracker.backing = heap
+
+	// Recompute the pin so malformed lengths, offsets and catalogs reach validation.
+	for position in int.[52, len(data) - 16, len(data) - 4] {
+		data[position] += 1
+		altered        := blake3.digest_hex(blake3.hash_bytes(data))
+		_, accepted    := database.open_indexed(data, string(altered[:]), allocator)
+		testing.expect(test, !accepted)
+		data[position] -= 1
+	}
+
+	_ = copy(data[57:89], data[20:52])
+	duplicate   := blake3.digest_hex(blake3.hash_bytes(data))
+	_, accepted := database.open_indexed(data, string(duplicate[:]), allocator)
+	testing.expect(test, !accepted)
+	testing.expect_value(test, tracker.live_count, 0)
+	testing.expect_value(test, tracker.bad_free_count, 0)
+}

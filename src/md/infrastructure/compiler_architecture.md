@@ -56,13 +56,30 @@
 - **Arenas only.** An arena reserves a range of address space (`os.arena_reserve`) and gets its pages as it grows: Linux backs a page when it is first touched, and Windows commits the next 1 MiB when an allocation passes the committed end, from the first allocation. So the compiler reserves for its worst case (4 GiB for the driver, 2 GiB for a workspace) on any machine, and a machine with a small commit limit pays only for what a compile uses. A phase resets an arena; it never frees one object.
 - **Nothing takes its largest size at the start** (decided by the owner on 2026-12-10). Windows counts each committed page against the commit limit of the machine, even a page that nothing touches; Linux counts only touched pages. A check of `tests/arithmetic.fm` took 1,675 MiB of its arena, as the tables of the checker (425 MiB), the pool of `#run` (a quarter of the arena, 820 MiB) and the arenas of the load workers (16 × 24 MiB) took their largest size: Windows committed 1,363 MiB for one thread, and the parallel tests committed 41.5 GiB in all and passed the limit of the CI machine. Each of them now commits as it fills, and a check of that file commits 40 MiB under Wine, 17 MiB of which is Wine.
 - **The arena of the `Program`** holds the trees, the strings and the merged code until the end of the compile.
+- **Source tables grow in the program arena.** Only the loader appends modules and imports. Keep IDs or values across
+  import resolution because the next import can move both arrays. The checker adds files during expansion, insertion
+  and unrolling while the enclosing check still holds a file pointer. Grow the file pointer array and keep the records
+  at stable addresses. A speculative check can restore the count without moving a live file. Workers retry on the main
+  thread before creating files. Size the loader wave and registration plans from the modules they visit.
 - **Keep the `Program` header compact.** Workers copy the entire header. In each group, place table slices together and pair their counts to reduce padding. Keep flags together where their uses are related. Field offsets are internal to the compiler.
-- **The tables of the `Program` have their own address space.** `program_create` reserves one range for every table of `Program_Table` (types, fields, symbols, locals, compile-time values, the pool of `#run` and the others), each with room for its capacity (`CAP_*`, `CT_POOL_CAP`), and commits none of it. The add of a table (`program_table_add`, `type_add`, `field_add`, ...) commits the pages of its new entries, initially in steps of 64 KiB, before it returns their index; no code writes an entry that no add gave. A table never moves, so a pointer into it stays valid across the adds. `program_destroy` releases the range, with the arenas of the workers and the workspaces.
+- **Reserve stable addresses for types, fields, symbols and locals.** The checker retains pointers into these tables across nested checks.
+  Workers also write into disjoint ranges through copies of the program header. Commit pages before writing them.
+  `program_destroy` releases the reservation and the program's private arenas.
+- **Grow the other tables by demand.** Reserving all possible 32-bit offsets for each table costs over 1 TiB of address space per program.
+  Some hosts allocate bookkeeping memory for the whole reservation. Size the auxiliary tables from their live prefixes instead.
+  Grow geometrically in an arena owned by the program. Old slices remain readable while a nested operation appends to the same table.
+  Store an index across such operations. Look up the current slice again before writing, including after note evaluation and closure layout.
+  Workers borrow published prefixes. A worker that needs more entries retries on the coordinator.
+  A speculative expansion can write only to its own plan. Reserve the complete result before publishing its files or bindings.
+- **Append a complete record or report failure.** Bound each count by its stored width and any tags in `Source_File.node_symbols`.
+  Compute the end in a wider integer before narrowing it. A compile-time value and an expansion each use a 28-bit index.
+  Index zero means no compile-time value. Bind a syntax node only after the value has a nonzero index.
+  A failed append leaves the previous binding intact, even for a descriptor property checked inside `#for`.
+  All three polymorphic argument columns share one count. Reserve each column and the instance before publishing a key.
+  If an allocation fails, leave the live prefixes readable and report the failure at its source.
 - **Keep dense table growth aligned.** On Linux, align the base addresses of the type and symbol tables to 2 MiB. After the first 2 MiB, grow each committed prefix in 2 MiB steps. Request transparent huge pages only for newly committed, full 2 MiB spans beyond that threshold. Keep small tables, field slabs, sparse worker ranges and Windows on the original policy. A declined hint cannot change the contents or the capacity of a table.
   - **A page that no add committed faults on Linux too.** The range is reserved with no access (`os.vmem_reserve`) and committed with `os.vmem_commit` on both systems, so an add that forgets to commit fails in each test on Linux, not only on Windows. A read past the count of a table faults too, where it read zeros before.
   - **A worker commits through its own copy.** A worker of pass 2 or 4 checks with a copy of `Program`, whose record of the committed part (`Table_Memory`) is a copy too: a commit is idempotent, so a worker that commits a page that another one committed costs one system call. The ranges of the pending types and fields of a worker of pass 4 lie past the committed part, and the worker commits them a step ahead of its cursors (`parallel_pending_commit`). Before copying the program, pass 2 commits space for two parameters and one result per signature. Workers commit extra slabs on demand. The estimate changes neither field IDs nor capacity.
-  - **An evaluation of `#run` may work in a part of the pool** that starts past its first value (`Ct_Eval.pool`), so `ct_pool_alloc` commits by the address of its last value (`program_ct_pool_commit`), not by its count.
-  - **A full table stops the compiler with a message that names it** (`program_table_full`), and a refused commit with one that names the table (`program_table_refused`). The callers hold pointers into the tables and have no path for a failed add.
   - Refused: a commit at the first touch of a page, by a handler of the access fault (round of 2026-12-10). The kernel raises no fault for its own writes, so `ReadFile`, `recv` and each other call that writes into a buffer of an arena fail with `ERROR_NOACCESS` on a page that the program did not touch first; and a debugger stops at each first touch.
 - **Each worker of the load and of passes 2 and 4 owns an arena of the `Program`** (`program_worker_arena`), reserved at its first use and released by `program_destroy`. What a worker makes there (trees, names, signatures) lives until the end of the program. A fixed window cut from the arena of the `Program` took its whole size at once, 24 MiB for each load worker, of which 0.06 to 10 MiB is used. The chunks of one large file still get a window of the arena, whose size comes from the length of the chunk.
 - **Each worker of code generation owns an arena** from the system (`codegen_worker_init`). A worker with less than 2 MiB left gives its next procedures to the main thread (`PARALLEL_WORKER_LOW_WATERMARK`).
@@ -99,11 +116,29 @@ the capacity of the object table. Descriptors add objects during emission;
 growing exactly to the current count copies the entire index each time.
 
 - **Types are interned.** `type_intern_table` (`checker/types.fm`) holds one `Type_Id` for each shape of a structural type: a pointer, a slice, an array, a procedure type, a `#simd`. A comparison of types is a comparison of integers.
+  The index doubles before a new entry takes its load above half. A bounded linear probe uses the insertion hash.
+  Rebuilding the index copies hashes and IDs only. Type layout can change after insertion. No rebuild moves a type or assigns an ID.
+  A worker reads its copy of the index with acquire loads. The writer publishes each ID after the hash and type are ready.
+  On a miss, a worker that can intern checks the current parent index again under the type lock.
+  A dedicated growing arena keeps old arrays readable until program destruction. A reset of checker scratch memory cannot discard them.
+  Only the owner grows this arena. During a wave the parent lock covers the second probe, growth and publication.
+  Workers that cannot publish either record pending types or request a serial retry.
+  Each allocation clears the entries, even on reused memory. A failed allocation stops compilation through `program_table_refused` before the index changes.
 - **Polymorphic instances are interned by their key**: the template, the type arguments and the value arguments (`poly_cache_lookup_full`, `checker/poly.fm`). One key gives one instance. A string argument is the index of its entry in the table of strings of the program, which deduplicates by content; the mangled name holds the hash of the content, not the index ([../features/string_value_parameters.md](../features/string_value_parameters.md)).
+  The serial checker reserves a whole argument list and an instance before publishing either. Baked procedures share the argument tables.
+  Double the index before it reaches half occupancy. Rebuild it from permanent keys and publish it only after every key fits.
+  Bound each probe by the bucket count. Workers record the empty slot and bucket count on a miss.
+  A changed count or an occupied slot permits a retry. Only a full key comparison establishes identity.
+  Procedure probes for `#compiles` keep their recursive bindings private.
 - **An instance is a symbol with its own copy of the tree** of its template (`clone_subtree_for_expand`), with its own facts of nodes. Two instances share no facts.
   Reuse the template node count across macro calls, just as for polymorphic procedures. Each call still copies the tree before checking it.
   Keep the copy cursor in one walk record. The next sibling follows the complete subtree, including its attribute metadata.
 - **Names are not interned.** Each module keeps a hash table of its symbols by name (`Module_Info.sym_hash`). A lookup compares the hash, then the name.
+  Keep symbol addresses fixed. Only the module index moves. Size it for two slots per symbol up to the first compile-time ID.
+  Limit every probe to one circuit. Rebuild in declaration order so duplicate diagnostics and file visibility survive growth.
+  Reserve the whole group before assigning IDs. A refused allocation leaves the old index and symbol chain intact.
+  Workers fill disjoint, preallocated ranges. Only the coordinator can grow an index or publish the wave.
+  A closure or thunk becomes visible only after its procedure has a symbol. A failed insertion must leave no orphan locals.
 - **A type number is no key of order unless the program can see it.** A type number reaches an output only through `typeid`, `type_info` and `#run`. When a program has none of them (`program_can_parallel_intern_types`), the workers of pass 4 intern types under one lock (`Program.type_lock`), and the numbers follow the schedule. Otherwise the numbers are the ones of one thread ("The parallel check of bodies").
 
 ## The lexer and the parser
@@ -153,6 +188,11 @@ An identifier mask already locates the first delimiter. Only a short tail needs 
 - **Startup visits symbols in declaration order.** Count reachable globals and initializers per module, then fill their slices in reverse module order. Plain procedures cannot be initializers or exports. Skip their run unless the image needs the entire root module.
 - **Pass 2 resolves the procedure signatures on workers**, and a join on one thread interns their pending types in symbol order ([units.md](units.md), "The state of layer 2 in pure Formula").
   - Enqueue a contiguous run of plain procedures by ID without rereading their symbols on the coordinator. Workers skip retired and previously resolved entries. The serial resolver checks the same conditions on retry.
+  - Keep the fields of a signature private until the worker has a complete result. Append them once, in symbol order, at the join.
+    A worker that cannot finish requests serial resolution. The attempt consumes no permanent field index.
+    Reserving shared slabs ahead of time leaves holes after a retry. Those holes can exhaust the field index on one schedule only.
+    A temporary field can refer to a pending type of its worker. Resolve that reference before publishing the signature.
+    An inferred default can resolve a later procedure at the join. Discard its worker result if the procedure already has a signature.
   - A field takes 48 bytes. Its name, notes and default share a source file. Store hot and cold placement with the other flags. The largest backing integer has 128 bits, so one byte each holds the offset and width. Only tags, notes and synthetic pointer paths need extra storage. Copy each path into the arena instead of keeping a second table with a fixed limit.
   - Reserve two waves of temporary types and fields after the permanent tables and their overflow slack. Only the workers commit these pages, on demand. A later signature can grow through the entire permanent table without reusing a temporary slot. The extra virtual address space costs no physical pages until a worker writes to it.
   - Grouped parameter names can share a type node. Reuse its resolved type within the signature when the node is identical and resolution has no pending work.
@@ -167,6 +207,7 @@ An identifier mask already locates the first delimiter. Only a short tail needs 
   - Keep the signature type, ABI and note status together in bytes 32 through 63. A 160-byte stride alternates the cache line offset by 32 bytes.
 - **Keep local bindings in 40 bytes.** The iterator local already carries the type of the collection used by a reference into a structure of arrays. Keep one copy. Group binding attributes in a flag set without narrowing parameter indices or source locations.
 - **Prepare declaration pages while registering names.** Prepared chunks estimate the symbol and type space for a large wave. On Linux, commit both ranges before registration. A worker asks the kernel to back them in first-use order without reading or writing entries. If the worker or hint is unavailable, normal page faults supply the memory.
+- **Probe local names once.** Ordinary lookup uses the newest visible binding. For explicit scopes, compute the bucket once and search its candidates in lexical parent order. An empty bucket excludes the name in every scope.
 - **Collect small body roots during registration.** A contiguous run of plain, short procedures from owned modules needs no second scan of the symbol table. Keep the same root order and let the existing worker check whether each body still needs work. Defer all body checking until signatures, assertions and defaults are ready.
   - Reserve root queue positions in source order. Fill the skipped range only if an imported body requires a reachability walk. An early serial body check invalidates the shortcut because it can change which procedures are candidates.
 - **Keep procedure signatures dense.** Keep the canonical type table and identifiers. Move declaration and specialization data out of ordinary procedure entries. Missing data reads as zero. Copy mutable data only when ownership changes; retries must never mutate another type.
@@ -177,6 +218,11 @@ An identifier mask already locates the first delimiter. Only a short tail needs 
 - **Carry signature attributes into the join.** The worker reads the calling convention and purity from the declaration symbol. The join can use the same values without fetching the last cache line of that symbol. Pending indices fit in 16 bits because each worker owns a bounded list.
   - A single return needs a type ID. Multiple returns need the tuple size instead. Share their slot so two results fit in 64 bytes.
 - **Pass 4 checks the bodies on workers** ("The parallel check of bodies").
+- **Check expansion callers with private file numbers.** The previous index predicts the sequence of templates and the argument count for each unchanged caller.
+  Its worker clones those templates on demand, so the template queue skips them. Only complete positional calls to non-generic macros qualify.
+  Files follow entry order, arguments precede the macro body, and instances follow return order. Nested calls can give three different orders.
+  Keep the call node with each instance. Validate the entire body before publishing files, bindings and context edges at its serial turn.
+  A changed sequence, a pending type or conversion, or a failed check sends the caller back to the serial checker.
 - **Budget locals across a large wave.** A fixed ceiling per worker reduces the total local capacity when fewer workers run. Once a slice fills, the checker discards the work and retries bodies in order. Let a large wave share the same upper bound across worker counts. Keep small waves compact because gaps between slices also consume local IDs.
 - **Skip empty body results.** The first wave starts with zeroed records. Only retries, context edges, pending types and conversions to `any` need a record. Sum worker retry counts and inspect their allocation cursors before scanning records. Context edges and pending work require separate joins. A retry must overwrite the earlier record even when it finishes with no pending work.
 - **Reuse the result of local lookup.** A local variable cannot be an untyped integer constant. Pass that answer to the enclosing operator after checking the binding, so the first lookup still records the read.
@@ -203,7 +249,9 @@ An identifier mask already locates the first delimiter. Only a short tail needs 
 - **Units that wait and yield** are the design of [units.md](units.md); the checker of today has passes and waves of bodies.
 - **No list of the checker cuts in silence.** A list that a valid program can make long grows in the arena of the program: the parameters and the results of a signature (`signature_fields_grow`), the arguments of a call (`parameter_marks`), the variants of a union (`union_variant_list`), the cases of a switch on a union or an enumeration, the members of a procedure group, the names in scope (`body_binding_push`), the `context = value` in force (`body_scope_ctx_push`, `tests/error_context_after_many_assignments.fm`). A list that stays fixed refuses its next entry with an error at its place: 64 constants, 32 types and 32 `using` in scope of a body, 16 nested `#threaded switch`, 16 bindings of a case, 16 type parameters of a polymorphic procedure or record, 32 parameters of a polymorphic, `#expand` or baked procedure, 64 notes of a declaration, 256 fields added to the context. Reason: these lists live in the `Program` and in `Body_Checker` by value, and the checker copies them to save and restore a scope, so a growing form changes each copy; the counts are far above the code of modus. Refused: a cut with no error, which gave an undeclared name, a wrong error or a check that did not run (`tests/error_body_limits.fm`, `tests/checker_long_lists.fm`).
 - **A local constant is in two lists, and its scope removes it from each list that holds it.** `Body_Checker.local_consts` holds each local constant; the list of the program (`p.local_const_names`), which `eval_const_int` reads where no body is at hand (an array length, `#assert`), holds the constants with a value. An alias of a procedure, a `#bake_arguments`, a procedure literal and a value parameter of `#expand` are only in the first, so `Local_Const.in_program` says which entries the end of the scope removes from the second. Before 2026-12-09 the end of a scope removed one entry of the program for each local constant, so a constant of an outer scope left the list: `[N]int` then read `N` of the module, with no error (`tests/local_constants_after_scope.fm`).
-- **No table of the `Program` cuts in silence.** The edges of the calls for the closure of the context grow in the arena (`context_call_push`): the main thread alone adds to them, and a worker of pass 4 that fills its own list defers its procedure. Before 2026-12-09 the 131,073rd edge was lost, so a `"c"` procedure that reached a read of the context through it got no error. The other tables keep a fixed capacity (`CAP_*` of `program.fm`), as their entries are held by pointer across the adds: each one that a program can fill gives an error that names the limit at the entry that needs it, measured with a generated program for each (`tests/program_tables_full.fm`): 512 modules, 16,384 imports, 65,536 members of enumerations, 32,768 closures and 65,536 captures; the file table (`#expand` and polymorphic instances), the compile-time values and notes, the procedure groups, `#bake_arguments` and the locals already did. Still open: a program with more than 524,288 types or symbols, 1,048,576 fields or 2,097,152 locals stops the compiler with a message that names the table, not with an error at the entry ("Memory").
+- **Preserve all call edges.** Only the coordinator grows the call list (`context_call_push`).
+  If a worker fills its private list, retry its procedure. Losing one edge can hide a context read from a `"c"` procedure.
+  `tests/program_tables_full.fm` checks that edge and compiles programs that cross the former table capacities.
 
 ## The check guards the lowering
 
@@ -466,7 +514,7 @@ The fold reuses each binary operand's opcode for replacement and constant checks
 - **The frame**: two spilled values whose intervals do not meet share one slot; two slots of any size that are never live at the same time share one place ([ir_stack_slots.md](ir_stack_slots.md)).
 - **Every edge to a phi block ends in an unconditional jump before allocation.** Split edges from branches and switches even if the destination has one predecessor. Late CFG folding can remove a predecessor without removing its phi. The single remaining operand can still need a copy, for example when the phi lives across a call.
 - **AMD64 phi copies on one edge run in parallel** (`ssa_emit_phi_copies`). General and vector registers have separate identities. Spill slots of the same size can be reused across register classes, and different slots cannot overlap. A copy can write its destination only after the other copies have read its old contents. To break a cycle, save a source in a reserved scratch register of the source's type, then redirect its readers. `RCX` and `XMM1` keep that source while other copies use `RAX` and `XMM0`. This needs no extra slot in the frame.
-  Formula Build replays this resolver on the allocated jump edges in the build's mode. The inspection instance records the original copies, their read-before-write dependencies, and the operations in emission order. It uses the resolver's location identity test, so an integer and a float can depend on the same spill slot. Record a scratch save at the cycle break and show which later copies read scratch. Ordinary builds instantiate the resolver without observation. The worker groups the evidence by edge before the view draws visible rows.
+  The Build view replays this resolver on the allocated jump edges in the build's mode. The inspection instance records the original copies, their read-before-write dependencies, and the operations in emission order. It uses the resolver's location identity test, so an integer and a float can depend on the same spill slot. Record a scratch save at the cycle break and show which later copies read scratch. Ordinary builds instantiate the resolver without observation. The worker groups the evidence by edge before the view draws visible rows.
 - **The selection** walks the blocks in the order of the allocation. The count of uses of each value decides the fusions, for example a comparison into its branch.
 - **AMD64 arithmetic on `u32` can encode every 32-bit constant directly.** The operation keeps the low 32 bits and clears the high half.
   When an addition needs a separate destination, use a 32-bit `lea` with the constant as its displacement.
@@ -658,8 +706,117 @@ serial walk can evaluate constants between visits.
 - **A wave** (`run_pass4_parallel_wave`, `checker/pass4.fm`) checks a list of bodies on the workers, the largest first. A worker writes its locals, its context calls and its pending types to its own ranges.
 - **A body leaves the wave** when it needs a write to shared state: a new polymorphic instance, an `#insert`, a `#run`, a nested scope or an `#asm` body. Its marks are cleared (`clear_ast_node_annotations`), and the join checks it on the main thread at its place.
 - **Count a procedure template once.** Both inference paths clone the same declaration after leaving the parallel wave. Only the clone receives instance-specific edits. Keep the node count on the template, never on a clone or on a temporary checker.
-- **Parsed body annotations use a range.** The parser records how many nodes it allocates for a braced block, including the block itself. Pass 4 clears annotations or remaps pending types over that range for an original procedure body. Each parse chunk allocates nodes at their final indexes. If a tree is relocated, the count stays unchanged because it is not a child index. Cloned bodies use the same syntax walk for both operations because cloning can change node indexes and omit nodes.
-- **The join is on one thread, in symbol order** (`check_bodies_list`). It commits the pending types and the `any` coercions of each body, and checks each body that left the wave. When many bodies left on templates with no instance yet, the join checks a first part of them, then starts a second wave for the rest.
+  - The editor records the source file, declaration node and symbol of each template cloned during body checking.
+    These are scheduling hints, never type or binding proofs. Ignore changed files, shifted symbols, nested scopes and replacements.
+  - During replay the coordinator validates the current declaration and links private copy slots in request order.
+    Workers build private source files with fresh annotations and independent syntax trees in their program-owned arenas.
+    No worker reads a sibling's output or appends to the program's file table.
+    After the join only the serial checker can take a file. It resolves the call, validates constraints and checks the instance cache.
+    Only a real request assigns a file number, caller location and iteration plan. Unused copies cannot change publication order.
+    Use the same file constructor on a worker and on the coordinator. A failed preparation leaves the request for the coordinator.
+    An expansion switches between the caller's bindings for arguments and its own bindings for defaults and the body.
+    Save and restore only the live entries of both tables. Keep the active body unchanged during this switch.
+  - Keep one unmodified, renumbered syntax tree per source template in the editor index.
+    A template's nested scopes, inserts and replacements can depend on the caller. Exclude these templates.
+    Require the same symbol, source file, declaration node and unchanged file before borrowing a tree.
+    Each new index owns its tree. Each instance copies the nodes before checking its body.
+    Never copy inferred types, resolved symbols, evaluated defaults, constraints or loop expansions.
+    Rechecking those dependencies permits reuse when an edit changes another file.
+  - An unchanged template can also supply the field order and parameter flags of a previous specialization.
+    During indexing, share this plan across specializations of the same declaration.
+    Copy the plan from a validated parent once. A new index must survive release of the parent arena.
+    Only the field plan is shared. Instance-specific body traces and iteration plans stay separate.
+    Require the same compile-time parameter mask. Resolve every dependent type against the current bindings.
+    Publish fresh fields and procedure types through the ordinary signature checker. Never carry user type numbers between checks.
+  - Replay a complete local trace with identical primitive parameters and result, or a sequence of element transfers.
+    Transfers require one ordinary slice, integer indexes and no result. Every value must come from the same slice.
+    A final procedure parameter can compare two indexed elements. Validate its current parameter and result types.
+    Apply the ordinary call effect checks to the current comparator. Never retain its type number or an earlier effect decision.
+    Resolve each access and temporary against the current element type before writing any annotations.
+    Exclude nested scopes, external reads, other calls, compile-time values and partial traces. The request position alone proves no dependency.
+    An edited template or an incompatible binding selects ordinary checking.
+  - A previous iteration count can schedule private copies for a leading compile-time loop in a specialization.
+    Build the copies from current syntax. Validate the loop identity and actual count before consuming them.
+    Recompute field bindings and notes. Only the coordinator assigns the generated file number.
+    Reuse the checked operands of field comparisons inside each specialization. Validate the current
+    annotations before comparing two names or type identities. The type checker has already resolved
+    both operands and reported any errors. Keep the ordinary evaluator for other expressions.
+    Storing a previous boolean would require validating two previous operands on every replay.
+    Comparing the current operands directly costs less and avoids retaining names in the index.
+    A changed count or missing copy uses the ordinary unrolling path.
+    Nested loops use the enclosing iteration and the loop node in its private copy to identify the request.
+    A mismatch discards that subtree. Never carry member descriptors or generated file numbers between checks.
+  - Consecutive generic calls in one body can reuse a successful inference from that check.
+    Require the same template and exact argument types in positional order. Exclude value parameters, defaults,
+    array borrowing, variadics, probes, nested scopes and modify clauses. Recheck each argument against the
+    concrete signature, including literal range checks. Keep diagnostics and call effects at the current call site.
+    The memo belongs to the current checker. A previous edit cannot supply a symbol or type number.
+  - A direct call used as a statement can join a trace if the target has no result.
+    Record the callee identity and its zero-result signature. Reject required results, non-returning calls,
+    capture and incompatible arguments. Restore the context edge and read effects at the current call site.
+  - Keep a parameter pattern with the template request. All callers can share it after the usual template checks.
+    The current call resolves its own target and supplies concrete argument types. Only independent type variables,
+    either direct or inside ordinary slices, can bind in one pass. A changed template file, a repeated variable,
+    an array borrow or a deferred argument requires ordinary inference. Never reuse a previous type or instance number.
+    The current checker still checks constraints, conversions, effects and the specialized body.
+  - For a fixed, non-generic expansion, use the current checked signature to bind a complete positional list.
+    Require the same arity and exclude variadic parameters. Resolve scopes and check argument values in the caller.
+    Named arguments and omissions still use the declaration. Only a missing default needs the cloned parameter list.
+  - Separate a generic declaration's parameter order from each caller's argument order. The declaration owns
+    the parameter nodes, variadic position, compile-time mask and ordered names. A call owns its argument
+    nodes and omissions. Require the current resolved template to match the indexed file, declaration and symbol.
+    An edit in the caller discards the argument order. An edit in the template discards both orders.
+    Keep only original source nodes. Check every argument value, inferred binding, constraint and effect again.
+    Store each name as a token index. The editor identifies its declaration by the current source address.
+  - A specialization can keep the field position of an inferred default. Infer its type again in the current program.
+    The plan never holds the previous context type, source location type or default value.
+  - Validate a specialization once before restoring any annotations. A slice transfer checks its element,
+    integer index parameters and optional comparator as one group. Reapply the comparator effects at each call.
+    A projection from a record pointer checks each distinct field once. Bind fields by name in the current layout.
+    Require the same field roles and an exact result. Store only parameter, result and field roles or primitive types.
+    If any dependency fails, check the entire body normally. Allocation calls and partial traces stay on the ordinary path.
+  - Index the call sites of an effect walk by source file and procedure body. Preserve visit order.
+    A plan describes syntax only. Never keep a callee, signature or effect from the old program.
+    Require an unchanged source file. Resolve each direct target again. Discard the whole tentative edge list
+    if a call becomes indirect, expands, skips its arguments or evaluates a default expression.
+    Conditional compilation, generated nodes, replacements and filesystem contracts use the original walk.
+    The next index owns its own copy of the sites. Parallel readers only access the previous index.
+    Sort the ranges by file and body when the index closes. The bootstrap seed can lay out this array directly.
+    For frozen executable reports on Linux and Windows, use the same contract roots as the CLI.
+    Recompute the reachable set each time. If a target is opaque, retain the full graph fallback.
+    A typing-only request does not establish a closed executable.
+  - Workers replay straight-line slice transfers on private template copies. They bind each read to a relative
+    local slot and classify each expression as a slice, an index or an element. They assign no program identifiers.
+    After the join, validate the current signature and allocate locals in statement order. Publish the annotations
+    with the current types and local base. Keep comparisons, effects and control flow on the coordinator.
+    An unused copy or a rejected signature must leave the active file free of speculative annotations.
+  - Check a closed copy body with the ordinary statement checker on a worker. Use the current type declaration
+    as a prediction only. Require two ordinary multi-pointers to the same element, an integer count, no result
+    and a single type binding. Restrict names to parameters, the element type and unshadowed builtins.
+    Keep speculative file and local references private. Never create a shared type, file, symbol or context edge.
+    At publication, compare the actual binding and signature. Relocate local references in declaration order.
+    If any check fails, discard the private annotations and check the body in the original call context.
+    A worker can borrow its pending type bank before checking its first ordinary body. Convert temporary pointer
+    and slice types to roles before reusing that bank. Intern the slice only when the coordinator accepts the result.
+- **Join in symbol order** (`check_bodies_list`). Commit each body's pending types and conversions to `any` at its original position.
+  - Record whether a source file needed array-to-slice argument flags in the last check.
+    Before parallel checking, reserve a zeroed flag array for each matching file that needed one.
+    This hint saves a serial retry on the first conversion. Never copy a conversion from the old check.
+    Each worker owns its body range. Clear its flags on failure with the other node annotations.
+  - Only a specialization miss can request a retry. Workers cannot publish an expansion. Leave those bodies for the serial join.
+  - During indexing, remember which source bodies created instances or generated files.
+    Match the symbol, declaration node and unchanged file before routing a body directly to the serial join.
+    This is only a scheduling hint. Always check the current body, even if a different caller now creates the instance.
+    Keep adjacent ready callers together. With an index, wait for a full wave and two unresolved misses
+    per thread before closing a range. This amortizes thread startup while producers advance between ranges.
+    If too few misses remain for another wave, include the tail in the current range.
+    Commit earlier producers before testing the next range for ready instances.
+  - Remember the first empty slot of the append-only instance table. If the slot remains empty, the key is still absent.
+    An occupied slot only schedules work. A collision cannot supply a result because the worker repeats the full lookup.
+  - Without an index, charge only unresolved instance misses to the retry budget. Expansions cannot become ready.
+    Bound each scan by the remaining procedures. The eighth range consumes the remainder.
+  - Join each range before reusing the second bank of pending types. Count all serial body checks, including the prefix.
+    Merge only the current range's call edges, in source order. Each worker writes whole edges before advancing its count.
 - **Pending types.** When the program can see type numbers ("Interning"), a worker makes each new structural type in its own range of `Program.types` and `Program.fields`. The join interns it in symbol order and rewrites the types of the nodes of that body only. The numbers are then the ones of a check on one thread.
 - **The measures and the layers** are in [units.md](units.md).
 

@@ -1,0 +1,170 @@
+#module objects
+
+// Publishes opaque files at caller-selected paths. The caller determines their names, limits, and contents.
+//
+// ```formula
+// #module example
+//
+// #import "std:memory"
+// #import "std:os"
+// #import "std:path"
+// #import "std:storage/objects"
+//
+// main :: proc() -> int {
+// 	allocator := os.heap_allocator()
+// 	folder, error := os.make_directory_temp("", "formula-objects-*", allocator)
+// 	if error != .None do return 1
+// 	defer memory.free_string(folder, allocator)
+// 	defer _ = os.remove_all(folder)
+// 	name := path.join(folder, "object", allocator = allocator)
+// 	defer memory.free_string(name, allocator)
+// 	expected := [u8(1), u8(0), u8(2)]
+// 	if !objects.put(name, expected[:], allocator) do return 1
+// 	data := objects.read_bounded(name, 3, allocator)
+// 	defer memory.free_slice(data, allocator)
+// 	return 0 if len(data) == 3 && data[1] == 0 else 1
+// }
+// ```
+
+#import "base:target"
+#import "std:bytes"
+#import "std:io"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:strings"
+
+// Publishes data, including an empty slice, as a new file in an existing directory.
+// Returns false on a collision or error. Readers see the file only after the write completes.
+// A successful write does not guarantee crash durability.
+write_new :: proc(destination: string, data: []u8, allocator: Allocator) -> bool {
+	if allocator.procedure == nil || destination == "" || strings.index_byte(destination, 0) >= 0 do return false
+	return publish_new(destination, data, allocator, create_parents = false) == .Published
+}
+
+@(private)
+Publication :: enum {
+	Failed,
+	Published,
+	Collision,
+}
+
+@(private)
+publish_new :: proc(destination: string, data: []u8, allocator: Allocator, create_parents: bool) -> Publication {
+	parent := "."
+	drive_directory: string
+	defer memory.free_string(drive_directory, allocator)
+	#if target.OS == .Windows {
+		parent = path.parent(destination)
+		if parent == "." && len(destination) >= 2 && destination[1] == ':' {
+			// A drive-relative name uses the current directory of that drive.
+			drive_directory = strings.concatenate({destination[:2], "."}, allocator) or_else ""
+			if drive_directory == "" do return .Failed
+			parent = drive_directory
+		}
+	} else {
+		// POSIX allows a backslash in a file name.
+		separator := strings.last_index_byte(destination, '/')
+		if separator == len(destination) - 1 do return .Failed
+		if separator >= 0 do parent = destination[:separator + 1]
+	}
+	if create_parents && os.make_directory_all(parent) != .None do return .Failed
+	stage, stage_error := os.make_directory_temp(parent, ".formula-write-*", allocator)
+	if stage_error != .None do return .Failed
+	defer memory.free_string(stage, allocator)
+	defer _ = os.remove(stage)
+
+	staged := strings.concatenate({stage, "/new"}, allocator) or_else ""
+	if staged == "" do return .Failed
+	defer memory.free_string(staged, allocator)
+	file, open_error := os.open(staged, {.Create, .Excl, .Write})
+	if open_error != .None do return .Failed
+	defer _ = os.remove(staged)
+	count, write_error := io.write_all(os.file_to_writer(&file), data)
+	complete := write_error == .None && count == len(data) && os.sync(file) == .None
+	if os.close(file) != .None || !complete do return .Failed
+	switch os.rename_new(staged, destination) {
+	case .None: return .Published
+	case .Already_Exists: return .Collision
+	case: return .Failed
+	}
+}
+
+// Reads a nonempty regular file of at most limit bytes. Returns nil if the read fails.
+// The caller owns the returned bytes and frees them with allocator.
+read_bounded :: proc(name: string, limit: int, allocator: Allocator) -> []u8 {
+	data, _ := read_bounded_with_status(name, limit, allocator)
+	return data
+}
+
+// Reads a nonempty regular file of at most limit bytes and reports why a read failed.
+// The caller owns the returned bytes and frees them with allocator.
+read_bounded_with_status :: proc(name: string, limit: int, allocator: Allocator) -> (data: []u8, error: os.Error) {
+	if limit <= 0 || allocator.procedure == nil do return nil, .Invalid_Argument
+	info, status := os.lstat(name, Allocator {})
+	if status != .None do return nil, status
+	if info.type != .Regular do return nil, .Invalid_File
+	// A FIFO that replaces the entry between lstat and open must not block the open.
+	file, open_error := os.open(name, {.Read, .Non_Blocking})
+	if open_error != .None do return nil, open_error
+	defer _ = os.close(file)
+	opened, stat_error := os.fstat(file, Allocator {})
+	if stat_error != .None do return nil, stat_error
+	if opened.type != .Regular || opened.size <= 0 || opened.size > i64(limit) do return nil, .Invalid_File
+	buffer, allocation_error := memory.allocate_bytes_non_zeroed(int(opened.size), 1, allocator)
+	if allocation_error != .None do return nil, .Out_Of_Memory
+	reader := os.file_to_reader(&file)
+	count, read_error := io.read_exact(reader, buffer)
+	if read_error == .None && count == len(buffer) {
+		// A file that grew after fstat is not a complete match for the bytes read.
+		extra: [1]u8
+		_, read_error = io.read_exact(reader, extra[:])
+		if read_error == .EOF do return buffer
+	}
+	memory.free_slice(buffer, allocator)
+	return nil, .Out_Of_Memory if read_error == .Out_Of_Memory else .IO_Error
+}
+
+// Compares a regular file with expected bytes using a fixed-size buffer.
+// An empty regular file matches an empty slice. A missing file, mismatch, or read error returns false.
+matches :: proc(name: string, expected: []u8) -> bool {
+	info, error := os.lstat(name, Allocator {})
+	return error == .None && matches_file(name, expected, info)
+}
+
+@(private)
+matches_file :: proc(name: string, expected: []u8, info: os.File_Info) -> bool {
+	if info.type != .Regular || info.size != i64(len(expected)) do return false
+	file, opened := os.open(name, {.Read, .Non_Blocking})
+	if opened != .None do return false
+	defer _ = os.close(file)
+	opened_info, stat_error := os.fstat(file, Allocator {})
+	if stat_error != .None || opened_info.type != .Regular || opened_info.size != i64(len(expected)) do return false
+	reader := os.file_to_reader(&file)
+	buffer: [8192]u8
+
+	for offset := 0; offset < len(expected); {
+		length := min(len(buffer), len(expected) - offset)
+		count, read_error := io.read_exact(reader, buffer[:length])
+		if read_error != .None || count != length || !bytes.equal(buffer[:length], expected[offset:offset + length]) do return false
+		offset += length
+	}
+
+	count, read_error := os.read(file, buffer[:1])
+	return count == 0 && read_error == .EOF
+}
+
+// Publishes nonempty data at name, creating missing parent directories.
+// Reuses an existing file only if its bytes match data. Only a missing entry needs staging.
+put :: proc(name: string, data: []u8, allocator: Allocator) -> bool {
+	if len(data) == 0 || allocator.procedure == nil || name == "" || strings.index_byte(name, 0) >= 0 do return false
+	info, error := os.lstat(name, Allocator {})
+	if error == .None do return matches_file(name, data, info)
+	if error != .Not_Found do return false
+	switch publish_new(name, data, allocator, create_parents = true) {
+	case .Published: return true
+	case .Collision: return matches(name, data)
+	case .Failed: return false
+	}
+	return false
+}

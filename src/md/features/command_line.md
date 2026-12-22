@@ -92,10 +92,12 @@ Left for step 3, and done there: `formula test` printed `N of M test files pass`
 ### The output
 
 - **A graphical build uses the same command options and build pipeline.** `--gui` opens the build view.
-  `--gui-capture <png>` selects the view and writes a capture without opening a window.
-  The compiler uses the native analyzer driver cache to link the build view on demand, even without packs.
-  The linked driver parses the original arguments in the caller's working directory and passes the build options and streams to the view.
-  The compiler's normal executable has no dependency on the view.
+  `--gui-capture <png>` writes a new PNG without opening a window. Refuse an existing destination.
+  Send the capture path as a command result. Report window and capture failures as command errors.
+  The compiler links Source and Build into one native analyzer driver on demand.
+  Without analyzer packs, `source open` and `build --gui` use the same driver cache key.
+  The driver parses the original arguments in the caller's working directory and passes the options and streams to the selected view.
+  The command line compiler has no dependency on the window.
 
 - **Each scene of [recordings.md](recordings.md) is a requirement.** The bullets below state them; the text of each scene there is the exact form.
 - **`formula --help`** lists the four command groups and the global flags with their defaults. Its examples start with `formula init my_app` so a reader can run the next commands without a compiler checkout. Keep the final hint for command help.

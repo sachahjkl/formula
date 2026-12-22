@@ -1,0 +1,269 @@
+#module structured_branch_merge
+
+#import "std:lang/source/workspace"
+#import "std:bytes"
+#import "std:encoding/json"
+#import "std:hash/blake3"
+#import "std:format"
+#import "std:lang/source/codec"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:storage/database"
+#import "std:strings"
+#import "std:temporal"
+#import "std:testing"
+
+INPUT :: "root.fms"
+
+run_command :: proc(test: ^testing.T, folder: string, allocator: Allocator, words: []string, expected: int, loc := #caller_location) -> (report: string, ok: bool) {
+	log := path.join(folder, "command-output")
+	output, open_error := os.open(log, {.Create, .Trunc, .Write})
+	if !testing.expect_value(test, open_error, os.Error.None, loc) do return
+	defer _ = os.close(output)
+	child, start_error := os.process_start({command = words, working_dir = folder, stdin = os.null_file, stdout = output, stderr = output, kill_tree = true})
+	if !testing.expect_value(test, start_error, os.Error.None, loc) do return
+	defer _ = os.process_close(&child)
+	state, wait_error := os.process_wait(&child, 30 * temporal.Second)
+	if !testing.expect_value(test, wait_error, os.Error.None, loc) do return
+	data, read_error := os.read_entire_file(log, allocator)
+	if !testing.expect_value(test, read_error, os.Error.None, loc) do return
+	report = strings.trim_space(string(data))
+	return report, testing.expectf(test, state.exit_code == expected, "Expected exit code {}, got {}: {}", expected, state.exit_code, report, loc = loc)
+}
+
+invoke :: proc(test: ^testing.T, folder: string, allocator: Allocator, expected: int, words: ..string, loc := #caller_location) -> (report: string, ok: bool) {
+	compiler, found := os.lookup_env("FORMULA_TEST_BIN")
+	if !testing.expect(test, found && path.is_absolute(compiler), loc = loc) do return
+	command, error := memory.make_slice_non_zeroed(string, len(words) + 1, allocator)
+	if !testing.expect_value(test, error, memory.Allocator_Error.None, loc) do return
+	command[0] = compiler
+	_ = copy(command[1:], words)
+	return run_command(test, folder, allocator, command, expected, loc)
+}
+
+text_field :: proc(object: json.Value, name: string) -> string {
+	value := json.get(object, name) or_else {}
+	return json.as_string(value) or_else ""
+}
+
+target :: proc(test: ^testing.T, folder, pin, group, field, value: string, allocator: Allocator) -> (snapshot, identity: string, ok: bool) {
+	report         := invoke(test, folder, allocator, 0, "source", "show", INPUT, "--syntax-digest", pin, "--format", "json") or_return
+	object, parsed := json.parse(report)
+	if !testing.expect(test, parsed.kind == .None, report) do return
+	defer json.destroy(&object)
+	items   := json.as_array(json.get(object, group) or_else {}) or_else nil
+	snapshot = strings.clone(text_field(object, "snapshot"), allocator) or_else ""
+
+	for row in items {
+		if text_field(row, field) != value || path.base_name(text_field(row, "path")) != "main.fm" do continue
+		if !testing.expect(test, identity == "", value) do return
+		identity = strings.clone(text_field(row, "id"), allocator) or_else ""
+	}
+
+	return snapshot, identity, testing.expect(test, identity != "" && len(snapshot) == 64, report)
+}
+
+edit_integer :: proc(test: ^testing.T, folder, pin, from, to: string, allocator: Allocator) -> (string, bool) {
+	snapshot, identity := target(test, folder, pin, "expressions", "value", from, allocator) or_return
+	change := format.to_string("{}={}", identity, to, allocator = allocator)
+	return invoke(test, folder, allocator, 0, "source", "edit", INPUT, "--in-place", "--syntax-digest", pin,
+		"--base", snapshot, "--change", change, "--description", "Set an integer")
+}
+
+expect_program :: proc(test: ^testing.T, folder, file, pin: string, exit_code: int, allocator: Allocator) -> bool {
+	program  := strings.concatenate({file, ".exe"}, allocator) or_else ""
+	_, built := invoke(test, folder, allocator, 0, "build", file, "--syntax-digest", pin, "-o", program)
+	if !built do return false
+	_, ran := run_command(test, folder, allocator, {path.join(folder, program)}, exit_code)
+	return ran
+}
+
+@(test)
+merge_database_branches :: proc(test: ^testing.T) {
+	storage := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&storage)
+	allocator     := memory.growing_arena_allocator(&storage)
+	folder, error := os.make_directory_temp("", "formula-branch-merge-*")
+	if !testing.expect_value(test, error, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+
+	source := "#module app\nmain :: proc() -> int {\n\tvalue := 2\n\tvalue -= 1\n\tvalue += 3\n\tvalue *= 5\n\tvalue += 0\n\treturn value\n}\n"
+	if !testing.expect_value(test, os.write_entire_file(path.join(folder, "main.fm"), transmute([]u8) source), os.Error.None) do return
+	pin, frozen := invoke(test, folder, allocator, 0, "source", "freeze", "main.fm", "--portable", "--database", "-o", INPUT)
+	if !frozen do return
+	file := path.join(folder, INPUT)
+	initial, initial_error := os.read_entire_file(file, allocator)
+	if !testing.expect_value(test, initial_error, os.Error.None) do return
+	root, opened := workspace.history(initial, pin, allocator)
+	if !testing.expect(test, opened && len(root) == 1, "Read the initial revision") do return
+	initial_revision := blake3.digest_hex(root[0].head.address)
+
+	topic, created := invoke(test, folder, allocator, 0, "source", "branch", INPUT, "--branch", "topic", "--in-place", "--syntax-digest", pin)
+	if !created do return
+	topic, edited := edit_integer(test, folder, topic, "3", "4", allocator)
+	if !edited do return
+	snapshot, anchor, anchor_found := target(test, folder, topic, "statements", "text", "value *= 5", allocator)
+	_, donor, donor_found := target(test, folder, topic, "statements", "text", "value += 4", allocator)
+	if !anchor_found || !donor_found do return
+	splice := format.to_string("{}=after:{}", anchor, donor, allocator = allocator)
+	topic, spliced := invoke(test, folder, allocator, 0, "source", "edit", INPUT, "--in-place", "--syntax-digest", topic,
+		"--base", snapshot, "--splice", splice, "--description", "Copy the update")
+	if !spliced do return
+	repeat_snapshot, _, repeat_found := target(test, folder, topic, "statements", "text", "value *= 5", allocator)
+	if !repeat_found do return
+	topic, spliced = invoke(test, folder, allocator, 0, "source", "edit", INPUT, "--in-place", "--syntax-digest", topic,
+		"--base", repeat_snapshot, "--splice", splice, "--description", "Copy again at the same anchor")
+	if !spliced do return
+	topic_snapshot, unused_update, selected := target(test, folder, topic, "statements", "text", "value += 0", allocator)
+	if !selected do return
+	remove_noop := format.to_string("{}=delete", unused_update, allocator = allocator)
+	topic, edited = invoke(test, folder, allocator, 0, "source", "edit", INPUT, "--in-place", "--syntax-digest", topic,
+		"--base", topic_snapshot, "--splice", remove_noop, "--description", "Remove an independent update")
+	if !edited do return
+
+	main, switched := invoke(test, folder, allocator, 0, "source", "switch", INPUT, "--branch", "main", "--in-place", "--syntax-digest", topic)
+	if !switched do return
+	main, edited = edit_integer(test, folder, main, "2", "7", allocator)
+	if !edited do return
+	main, edited = edit_integer(test, folder, main, "5", "6", allocator)
+	if !edited do return
+	main_snapshot, redundant_statement, selected := target(test, folder, main, "statements", "text", "value -= 1", allocator)
+	if !selected do return
+	remove := format.to_string("{}=delete", redundant_statement, allocator = allocator)
+	main, edited = invoke(test, folder, allocator, 0, "source", "edit", INPUT, "--in-place", "--syntax-digest", main,
+		"--base", main_snapshot, "--splice", remove, "--description", "Remove the redundant update")
+	if !edited do return
+
+	conflict, branched := invoke(test, folder, allocator, 0, "source", "branch", INPUT, "--branch", "conflict",
+		"--revision", string(initial_revision[:]), "--in-place", "--syntax-digest", main)
+	if !branched do return
+	conflict, edited = edit_integer(test, folder, conflict, "2", "8", allocator)
+	if !edited do return
+	current, returned := invoke(test, folder, allocator, 0, "source", "switch", INPUT, "--branch", "main", "--in-place", "--syntax-digest", conflict)
+	if !returned do return
+
+	retire, branched := invoke(test, folder, allocator, 0, "source", "branch", INPUT, "--branch", "retire",
+		"--revision", string(initial_revision[:]), "--in-place", "--syntax-digest", current)
+	if !branched do return
+	base_snapshot, deleted, selected := target(test, folder, retire, "statements", "text", "value *= 5", allocator)
+	if !selected do return
+	deletion := format.to_string("{}=delete", deleted, allocator = allocator)
+	retire, edited = invoke(test, folder, allocator, 0, "source", "edit", INPUT, "--in-place", "--syntax-digest", retire,
+		"--base", base_snapshot, "--splice", deletion, "--description", "Delete an independently edited statement")
+	if !edited do return
+	current, returned = invoke(test, folder, allocator, 0, "source", "switch", INPUT, "--branch", "main", "--in-place", "--syntax-digest", retire)
+	if !returned do return
+
+	before, read_error := os.read_entire_file(file, allocator)
+	if !testing.expect_value(test, read_error, os.Error.None) do return
+	reasons := ["trusted digest", "merge conflict at ID", "without losing changes"]
+
+	for branch, index in string.["topic", "conflict", "retire"] {
+		old_pin         := main if index == 0 else current
+		report, refused := invoke(test, folder, allocator, 1, "source", "merge", INPUT, "--branch", branch, "--in-place", "--description", "Refuse merge", "--syntax-digest", old_pin)
+		if !refused || !testing.expect(test, strings.contains(report, reasons[index]), report) do return
+		after, after_error := os.read_entire_file(file, allocator)
+		if !testing.expect_value(test, after_error, os.Error.None) || !testing.expect(test, bytes.equal(before, after), "A refused merge cannot append bytes") do return
+	}
+
+	merged, published := invoke(test, folder, allocator, 0, "source", "merge", INPUT, "--branch", "topic", "--in-place", "--description", "Merge topic", "--syntax-digest", current)
+	if !published || !expect_program(test, folder, INPUT, merged, 74, allocator) do return
+	_, exported := invoke(test, folder, allocator, 0, "source", "export", INPUT, "--syntax-digest", merged, "-o", "merged")
+	if !exported do return
+	text, export_error := os.read_entire_file(path.join(folder, "merged/main.fm"), allocator)
+	if !testing.expect_value(test, export_error, os.Error.None) ||
+	!testing.expect(test, !strings.contains(string(text), "value -= 1") && !strings.contains(string(text), "value += 0"),
+		"Preserve both independent deletions in the exported program") do return
+	data, published_error := os.read_entire_file(file, allocator)
+	if !testing.expect_value(test, published_error, os.Error.None) do return
+	rows, verified := workspace.history(data, merged, allocator)
+	if !testing.expect(test, verified && len(rows) > 1, "Verify the physical history after merging") do return
+	latest := rows[len(rows) - 1]
+	other_index, other_found := workspace.branch_tip(rows, "topic")
+	if !testing.expect(test, other_found, "Keep the topic branch") do return
+	other_digest := blake3.digest_hex(rows[other_index].digest)
+	if !testing.expect(test, latest.kind == "merge" && latest.branch == "main" && latest.head.revision.parent == rows[len(rows) - 2].head.address &&
+		latest.head.revision.second_parent == rows[other_index].head.address && string(other_digest[:]) == topic &&
+		latest.head.previous == rows[len(rows) - 2].head.operation && latest.head.change.description == "Merge topic",
+		"Append after the physical head with two logical parents") do return
+
+	for saved, index in string.[main, topic] {
+		destination         := "main-parent.fms" if index == 0 else "topic-parent.fms"
+		restored, recovered := invoke(test, folder, allocator, 0, "source", "recover", INPUT, "--syntax-digest", saved, "-o", destination)
+		if !recovered || !testing.expect_value(test, restored, saved) do return
+		if !expect_program(test, folder, destination, saved, 60 if index == 0 else 33, allocator) do return
+	}
+
+	report, redundant := invoke(test, folder, allocator, 1, "source", "merge", INPUT, "--branch", "topic", "--in-place", "--description", "Merge topic again", "--syntax-digest", merged)
+	if !redundant || !testing.expect(test, strings.contains(report, "ancestor"), report) do return
+
+	arena, reserved := os.arena_reserve(64 * 1024 * 1024)
+	if !testing.expect(test, reserved, "Reserve draft storage") do return
+	defer os.arena_release(arena)
+	records, indexed := database.open_ordered_hex(data, merged, allocator)
+	if !testing.expect(test, indexed, "Open the merged catalog") do return
+	request         := codec.Draft {description = "Pending edit"}
+	entries, staged := workspace.draft_entries(records, &request, memory.arena_allocator(&arena))
+	if !testing.expect(test, staged, "Stage a saved draft") do return
+	suffix, digest, appended := database.append_generation(data, merged, entries, allocator)
+	if !testing.expect(test, appended, "Encode the saved draft") ||
+	!testing.expect_value(test, database.commit(file, data, suffix), database.Commit_Error.None) do return
+	draft_pin := blake3.digest_hex(digest)
+	draft, draft_error := os.read_entire_file(file, allocator)
+	if !testing.expect_value(test, draft_error, os.Error.None) do return
+	report, refused := invoke(test, folder, allocator, 1, "source", "merge", INPUT, "--branch", "conflict", "--in-place", "--description", "Do not replace the draft",
+		"--syntax-digest", string(draft_pin[:]))
+	if !refused || !testing.expect(test, strings.contains(report, "saved draft"), report) do return
+	unchanged, unchanged_error := os.read_entire_file(file, allocator)
+	if testing.expect_value(test, unchanged_error, os.Error.None) do testing.expect(test, bytes.equal(draft, unchanged), "Preserve the saved draft byte for byte")
+}
+
+@(test)
+merge_again_through_second_parent :: proc(test: ^testing.T) {
+	storage := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&storage)
+	allocator     := memory.growing_arena_allocator(&storage)
+	folder, error := os.make_directory_temp("", "formula-branch-remerge-*")
+	if !testing.expect_value(test, error, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+
+	source := "#module app\nmain :: proc() -> int { return 1 + 2 + 3 + 4 }\n"
+	if !testing.expect_value(test, os.write_entire_file(path.join(folder, "main.fm"), transmute([]u8) source), os.Error.None) do return
+	initial, frozen := invoke(test, folder, allocator, 0, "source", "freeze", "main.fm", "--portable", "--database", "-o", INPUT)
+	if !frozen do return
+	topic, created := invoke(test, folder, allocator, 0, "source", "branch", INPUT, "--branch", "topic", "--in-place", "--syntax-digest", initial)
+	if !created do return
+	first_topic, edited := edit_integer(test, folder, topic, "2", "6", allocator)
+	if !edited do return
+	main, switched := invoke(test, folder, allocator, 0, "source", "switch", INPUT, "--branch", "main", "--in-place", "--syntax-digest", first_topic)
+	if !switched do return
+	main, edited = edit_integer(test, folder, main, "1", "7", allocator)
+	if !edited do return
+	first_merge, merged := invoke(test, folder, allocator, 0, "source", "merge", INPUT, "--branch", "topic", "--in-place", "--description", "First merge", "--syntax-digest", main)
+	if !merged || !expect_program(test, folder, INPUT, first_merge, 20, allocator) do return
+
+	topic, switched = invoke(test, folder, allocator, 0, "source", "switch", INPUT, "--branch", "topic", "--in-place", "--syntax-digest", first_merge)
+	if !switched do return
+	second_topic, edited := edit_integer(test, folder, topic, "3", "8", allocator)
+	if !edited do return
+	main, switched = invoke(test, folder, allocator, 0, "source", "switch", INPUT, "--branch", "main", "--in-place", "--syntax-digest", second_topic)
+	if !switched do return
+	second_merge, remerged := invoke(test, folder, allocator, 0, "source", "merge", INPUT, "--branch", "topic", "--in-place", "--description", "Second merge", "--syntax-digest", main)
+	if !remerged || !expect_program(test, folder, INPUT, second_merge, 25, allocator) do return
+
+	data, read_error := os.read_entire_file(path.join(folder, INPUT), allocator)
+	if !testing.expect_value(test, read_error, os.Error.None) do return
+	rows, verified := workspace.history(data, second_merge, allocator)
+	if !testing.expect(test, verified && len(rows) >= 2, "Verify both merges after reopening") do return
+	latest       := rows[len(rows) - 1]
+	other, found := workspace.branch_tip(rows, "topic")
+	if !testing.expect(test, found, "Find the topic tip") do return
+	left  := rows[len(rows) - 2].head.address
+	right := rows[other].head.address
+	base, related := workspace.common_ancestor(rows, left, right, allocator)
+	if !testing.expect(test, related && latest.head.revision.parent == left && latest.head.revision.second_parent == right,
+		"Use both tips as parents of the second merge") do return
+	base_pin := blake3.digest_hex(rows[base].digest)
+	testing.expect_value(test, string(base_pin[:]), first_topic)
+}

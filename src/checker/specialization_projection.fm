@@ -1,0 +1,183 @@
+#module checker
+
+#import "std:collections"
+#import "std:lang/parser"
+#import "std:memory"
+
+// A read-only projection can guard the return with a comparison, then read an integer
+// or slice a multi-pointer. The checked body determines the roles, never the next layout.
+@(private)
+Projection_Role :: enum u8 { Parameter, Count, Data, Result, Boolean, Integer, Nil_Parameter, Nil_Data }
+
+@(private)
+Projection_Use :: struct {
+	node: u32,
+	role: Projection_Role,
+}
+
+@(private)
+Projection :: struct {
+	count, data: u32,
+	slice:       bool,
+	uses:        []Projection_Use,
+}
+
+@(private = "file")
+Projection_Trace :: struct {
+	file: ^Source_File,
+	parameter, result: Type_Id,
+	base: u32,
+	plan: Projection,
+	uses: collections.Array(Projection_Use),
+}
+
+// Accept only expressions whose meaning follows from these two fields and the signature.
+@(private = "file")
+projection_expression :: proc(trace: ^Projection_Trace, node: u32, depth := 0) -> bool {
+	if node == parser.NO_NODE || depth >= 8 do return false
+	file := trace.file
+	n    := &file.ast.nodes[node]
+	if n.flags != 0 || n.next != parser.NO_NODE do return false
+	type   := file.node_types[node]
+	symbol := file.node_symbols[node]
+	role: Projection_Role
+	#partial switch n.kind {
+	case .Expr_Ident:
+		if symbol != LOCAL_SYMBOL_BASE + trace.base || type != trace.parameter || n.b != 0 do return false
+		role = .Parameter
+	case .Expr_Selector:
+		if n.a == parser.NO_NODE || file.ast.nodes[n.a].kind != .Expr_Ident || !projection_expression(trace, n.a, depth + 1) do return false
+		field := &trace.plan.data
+		role   = .Data
+		if type == TYPE_INT {
+			field = &trace.plan.count
+			role  = .Count
+		}
+		if field^ != 0 && file.node_symbols[field^] != symbol do return false
+		field^ = node
+	case .Expr_Binary:
+		if symbol != 0 || type != TYPE_BOOL do return false
+		operator := file.ast.tokens[n.token].kind
+		if operator != .Logical_Or && operator != .Logical_And && !binary_is_comparison(operator) do return false
+		if !projection_expression(trace, n.a, depth + 1) || !projection_expression(trace, n.b, depth + 1) do return false
+		role = .Boolean
+	case .Expr_Int:
+		if type != TYPE_INT || symbol != 0 do return false
+		role = .Integer
+	case .Expr_Nil:
+		if symbol != 0 do return false
+		if type == trace.parameter do role = .Nil_Parameter
+		else if type == trace.result && trace.plan.slice do role = .Result
+		else if trace.plan.data != 0 && type == file.node_types[trace.plan.data] do role = .Nil_Data
+		else do return false
+	case .Expr_Slice:
+		if !trace.plan.slice || type != trace.result || symbol != 0 || n.b != parser.NO_NODE || n.c == parser.NO_NODE do return false
+		if !projection_expression(trace, n.a, depth + 1) || !projection_expression(trace, n.c, depth + 1) do return false
+		if n.a != trace.plan.data || n.c != trace.plan.count do return false
+		role = .Result
+	case:
+		return false
+	}
+	return collections.array_append(&trace.uses, {.node, .role}) == .None
+}
+
+@(private = "file")
+projection_field :: proc(body: ^Body_Checker, record: Type_Id, node: u32, capture: bool) -> (field: u32, ok: bool) {
+	p    := body.program
+	file := p.files[body.file_index]
+	name := node_tok_text(p, body.file_index, file.ast.nodes[node].token)
+	field = lookup_struct_field(p, record, name) or_return
+	if p.fields[field].flags != {} do return
+	if capture && (file.node_symbols[node] != field || file.node_types[node] != p.fields[field].type_id) do return
+	return field, true
+}
+
+@(private)
+specialization_projection :: proc(body: ^Body_Checker, block, base: u32, result: Type_Id, saved: ^Specialization) -> bool {
+	p       := body.program
+	queries := p.semantic_queries
+	if queries.replay_only && saved.projection == nil do return false
+	parameter := p.locals[base].type_id
+	pointer   := &p.types[parameter]
+	if pointer.kind != .Pointer || pointer.is_multi || pointer.is_volatile do return false
+	record := pointer.element_type
+	if p.types[record].kind != .Struct || p.types[record].is_soa do return false
+	slice := p.types[result].kind == .Slice && !p.types[result].is_soa && p.types[result].index_enum == 0
+	if !slice && result != TYPE_INT do return false
+	file  := p.files[body.file_index]
+	nodes := file.ast.nodes
+	plan  := saved.projection
+	trace: Projection_Trace
+	capture := !queries.replay_only
+	if capture {
+		first := &nodes[nodes[block].a]
+		last  := first
+		if first.kind == .Stmt_If {
+			if first.flags != 0 || first.c != parser.NO_NODE || first.d != parser.NO_NODE || first.next == parser.NO_NODE do return false
+			last = &nodes[first.next]
+		}
+		if last.kind != .Stmt_Return || last.flags != 0 || last.next != parser.NO_NODE || last.a == parser.NO_NODE do return false
+		if nodes[last.a].kind != (.Expr_Slice if slice else .Expr_Selector) do return false
+		diagnostics := p.diagnostic_count
+		cycles      := p.cycle_count
+		check_stmt(body, block)
+		if p.error_count != 0 || p.diagnostic_count != diagnostics || p.cycle_count != cycles || body.hit_polymorphic_call || p.table_full do return true
+		trace = {.file, .parameter, .result, .base}
+		trace.uses.allocator = memory.arena_allocator(queries.arena)
+		trace.plan.slice     = slice
+		if first != last {
+			arm := &nodes[first.b]
+			if arm.kind != .Stmt_Return || arm.flags != 0 || arm.next != parser.NO_NODE || arm.a == parser.NO_NODE do return true
+			if file.node_types[arm.a] != result || !projection_expression(&trace, first.a) || !projection_expression(&trace, arm.a) do return true
+		}
+		if file.node_types[last.a] != result || !projection_expression(&trace, last.a) do return true
+		plan      = &trace.plan
+		plan.uses = collections.array_to_slice(&trace.uses)
+	}
+	if plan.slice != slice || plan.count == 0 || !p.types[record].layout_done || type_contains_scope(p, record) do return capture
+	count, found := projection_field(body, record, plan.count, capture)
+	if !found || p.fields[count].type_id != TYPE_INT do return capture
+	data      := u32(0)
+	data_type := TYPE_INVALID
+	if plan.data != 0 {
+		if !slice do return capture
+		data, found = projection_field(body, record, plan.data, capture)
+		if !found do return capture
+		data_type = p.fields[data].type_id
+		address  := &p.types[data_type]
+		if address.kind != .Pointer || !address.is_multi || address.is_volatile || address.element_type != p.types[result].element_type do return capture
+	}
+	if capture {
+		stored, allocated := memory.arena_allocate(queries.arena, Projection)
+		if allocated {
+			stored^ = plan^
+			saved.projection = stored
+		}
+		return true
+	}
+	body_push_scope(body)
+	semantic_binding_read(body, LOCAL_SYMBOL_BASE + base)
+
+	for use in plan.uses {
+		type   := TYPE_INVALID
+		symbol := u32(0)
+		switch use.role {
+		case .Parameter: type, symbol = parameter, LOCAL_SYMBOL_BASE + base
+		case .Count: type, symbol = TYPE_INT, count
+		case .Data: type, symbol = data_type, data
+		case .Result: type = result
+		case .Boolean: type = TYPE_BOOL
+		case .Integer: type = TYPE_INT
+		case .Nil_Parameter: type = parameter
+		case .Nil_Data: type = data_type
+		}
+		file.node_types[use.node]   = type
+		file.node_symbols[use.node] = symbol
+	}
+
+	if body.warnings do body.flow.reachable = false
+	body_pop_scope(body)
+	queries.stats.projection_bodies     += 1
+	queries.stats.specialization_bodies += 1
+	return true
+}

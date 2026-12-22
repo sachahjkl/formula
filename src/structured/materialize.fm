@@ -1,0 +1,431 @@
+#module structured
+
+#import "std:lang/lexer"
+#import "std:lang/parser"
+#import "std:memory"
+#import "std:strings"
+#import "std:text/strconv"
+
+@(private)
+Materializer :: struct {
+	ast:         parser.Ast,
+	text:        strings.Builder,
+	text_count:  int,
+	text_limit:  int,
+	token_count: u32,
+	failed:      bool,
+	gaps:        []string,
+	previous:    lexer.Token_Kind,
+	previous_zero:      bool,
+	require_line_break: bool,
+	forbid_line_break:  bool,
+	unit:     int,
+	targets:  ^Declaration_Index,
+	first:    []int,
+	operands: []int,
+}
+
+@(private = "file")
+spell :: proc(writer: ^Materializer, text: string) {
+	if writer.failed do return
+	if len(text) > writer.text_limit - writer.text_count {
+		writer.failed = true
+		return
+	}
+	writer.text_count += len(text)
+	if writer.ast.nodes == nil do return
+	_, err := strings.builder_write_string(&writer.text, text)
+	if err != .None do writer.failed = true
+}
+
+@(private = "file")
+spell_spacing :: proc(writer: ^Materializer, text: string) {
+	if writer.targets.mode == .File do spell(writer, text)
+}
+
+// Check the boundaries that can change the lexer or parser's interpretation of this grammar.
+@(private = "file")
+valid_token_gap :: proc(writer: ^Materializer, gap: string, kind: lexer.Token_Kind, text: string) -> bool {
+	if !valid_gap(gap, kind == .End_Of_File) do return false
+	previous := writer.previous
+	if writer.require_line_break && !strings.contains(gap, "\n") do return false
+	if writer.forbid_line_break || previous == .Keyword_Return || (previous == .Identifier && kind == .Left_Paren) {
+		if strings.contains(gap, "\n") do return false
+	}
+	// After a constant, the parser reads an unadorned `is` as part of its expression.
+	if writer.targets.mode == .Module && previous == .Integer && text == "is" do return false
+	if gap != "" || text == "" do return true
+	first := text[0]
+	if previous == .Identifier || previous == .Directive || previous == .Keyword_Return || previous == .Keyword_Proc ||
+	previous == .Keyword_If || previous == .Keyword_Do || previous == .Keyword_Struct {
+		return !lexer.is_identifier_part(first)
+	}
+	if previous == .Integer {
+		return first != 'e' && first != 'E' && first != '_' &&
+		!(first >= '0' && first <= '9') &&
+		!(writer.previous_zero && (first == 'x' || first == 'X' || first == 'o' || first == 'O' ||
+				first == 'b' || first == 'B' || first == 'h' || first == 'H'))
+	}
+	if previous == .Ampersand && kind == .Ampersand do return false
+	return true
+}
+
+@(private)
+emit_token :: proc(writer: ^Materializer, kind: lexer.Token_Kind, text: string) -> u32 {
+	index := writer.token_count
+	writer.token_count += 1
+	if writer.targets.mode != .File {
+		if int(index) < len(writer.gaps) {
+			gap := writer.gaps[index]
+			spell(writer, gap)
+			if writer.ast.nodes == nil && !writer.failed && !valid_token_gap(writer, gap, kind, text) do writer.failed = true
+		} else {
+			writer.failed = true
+		}
+		writer.previous      = kind
+		writer.previous_zero = kind == .Integer && text == "0"
+		writer.require_line_break = false
+		writer.forbid_line_break  = false
+	}
+	start := u32(writer.text_count)
+	if kind == .String_Literal do spell(writer, "\"")
+	spell(writer, text)
+	if kind == .String_Literal do spell(writer, "\"")
+	if writer.ast.nodes == nil do return index
+	writer.ast.tokens[index] = {.kind, .start, length = u32(writer.text_count) - start}
+	if kind == .Identifier {
+		if text == "context_default" do writer.ast.may_read_context = true
+		if text == "any" || text == "typeid" || text == "typeid_of" || text == "type_info" {
+			writer.ast.has_typeid_or_run = true
+		}
+	}
+	return index
+}
+
+@(private)
+emit_node :: proc(writer: ^Materializer, node: parser.Ast_Node) -> u32 {
+	index := writer.ast.node_count
+	writer.ast.node_count += 1
+	if writer.ast.nodes != nil do writer.ast.nodes[index] = node
+	return index
+}
+
+@(private)
+token_start :: proc(writer: ^Materializer, token: u32) -> u32 {
+	return writer.ast.tokens[token].start if writer.ast.nodes != nil else 0
+}
+
+// The parser first tries type syntax for these names. Group the argument to force expression syntax.
+@(private = "file")
+group_argument :: proc(name: string) -> bool {
+	return name == "size_of" || name == "align_of" || name == "offset_of" || name == "typeid_of"
+}
+
+@(private)
+emit_integer :: proc(writer: ^Materializer, value: u64) -> u32 {
+	buffer: [20]u8
+	digits, _ := strconv.format_u64(buffer, value)
+	token     := emit_token(writer, .Integer, digits)
+	return emit_node(writer, {kind = .Expr_Int, .token})
+}
+
+// Validation bounds recursion by MAX_DEPTH. A call emits its target name without visiting the target body.
+@(private = "file")
+emit_expression :: proc(writer: ^Materializer, declaration: ^Declaration, index: int, minimum_precedence := 0) -> u32 {
+	expression := declaration.body[index]
+	switch expression.kind {
+	case .Integer:
+		return emit_integer(writer, expression.value)
+	case .Parameter:
+		token := emit_token(writer, .Identifier, declaration.parameter)
+		return emit_node(writer, {kind = .Expr_Ident, .token})
+	case .Constant:
+		target := declaration_by_id(writer.targets, expression.value)
+		token  := emit_token(writer, .Identifier, target.name)
+		return emit_node(writer, {kind = .Expr_Ident, .token})
+	case .Call:
+		target   := declaration_by_id(writer.targets, expression.value)
+		name     := emit_token(writer, .Identifier, target.name)
+		callee   := emit_node(writer, {kind = .Expr_Ident, token = name})
+		open     := emit_token(writer, .Left_Paren, "(")
+		argument := parser.NO_NODE
+		if target.parameter != "" {
+			group := group_argument(target.name)
+			if group && writer.targets.mode == .Module {
+				kind := declaration.body[index - 1].kind
+				group = kind == .Parameter || kind == .Constant || kind == .Call
+			}
+			if group do _ = emit_token(writer, .Left_Paren, "(")
+			argument = emit_expression(writer, declaration, index - 1)
+			if group do _ = emit_token(writer, .Right_Paren, ")")
+		}
+		_ = emit_token(writer, .Right_Paren, ")")
+		return emit_node(writer, {kind = .Expr_Call, token = open, a = callee, b = argument})
+	case .Add, .Subtract, .Multiply:
+		precedence := 2 if expression.kind == .Multiply else 1
+		group      := writer.targets.mode == .File || precedence < minimum_precedence
+		if group do _ = emit_token(writer, .Left_Paren, "(")
+		left := emit_expression(writer, declaration, writer.first[index - 1] - 1, precedence)
+		spell_spacing(writer, " ")
+		operator: u32
+		if expression.kind == .Add do operator = emit_token(writer, .Plus, "+")
+		else if expression.kind == .Subtract do operator = emit_token(writer, .Minus, "-")
+		else do operator = emit_token(writer, .Star, "*")
+		spell_spacing(writer, " ")
+		right := emit_expression(writer, declaration, index - 1, precedence + 1)
+		if group do _ = emit_token(writer, .Right_Paren, ")")
+		return emit_node(writer, {kind = .Expr_Binary, token = operator, a = left, b = right})
+	case:
+		writer.failed = true
+	}
+	return parser.NO_NODE
+}
+
+@(private)
+emit_declaration_name :: proc(writer: ^Materializer, declaration: ^Declaration) -> (first_token, name: u32, flags: u64) {
+	spell_spacing(writer, "\n")
+	first_token = writer.token_count
+	if declaration.file_private {
+		flags = parser.NODE_FLAG_PRIVATE_FILE
+		_     = emit_token(writer, .At, "@")
+		_     = emit_token(writer, .Left_Paren, "(")
+		_     = emit_token(writer, .Identifier, "private")
+		_     = emit_token(writer, .Assign, "=")
+		_     = emit_token(writer, .String_Literal, "file")
+		_     = emit_token(writer, .Right_Paren, ")")
+	}
+	name = emit_token(writer, .Identifier, declaration.name)
+	spell_spacing(writer, " ")
+	_ = emit_token(writer, .Colon_Colon, "::")
+	spell_spacing(writer, " ")
+	return first_token, name, flags
+}
+
+@(private = "file")
+emit_declaration :: proc(writer: ^Materializer, declaration: ^Declaration) -> u32 {
+	// The left operand ends immediately before the first occurrence of the right subtree.
+	for expression, index in declaration.body {
+		writer.first[index] = index
+		switch expression.kind {
+		case .Integer, .Parameter, .Constant:
+		case .Call:
+			target := declaration_by_id(writer.targets, expression.value)
+			if target.parameter != "" do writer.first[index] = writer.first[index - 1]
+		case .Add, .Subtract, .Multiply:
+			writer.first[index] = writer.first[writer.first[index - 1] - 1]
+		case:
+			writer.failed = true
+			return parser.NO_NODE
+		}
+	}
+
+	first_token, name, flags := emit_declaration_name(writer, declaration)
+	if declaration.constant {
+		value := emit_expression(writer, declaration, len(declaration.body) - 1)
+		return emit_node(writer, {
+				kind = .Decl_Const, token = name, b = value, .flags,
+				span_start = token_start(writer, first_token), span_end = u32(writer.text_count),
+			})
+	}
+
+	_ = emit_token(writer, .Keyword_Proc, "proc")
+	_ = emit_token(writer, .Left_Paren, "(")
+	parameter := parser.NO_NODE
+	if declaration.parameter != "" {
+		identifier := emit_token(writer, .Identifier, declaration.parameter)
+		parameter   = emit_node(writer, {kind = .Field, token = identifier, flags = parser.NODE_FLAG_NAMED_RETURN})
+		_ = emit_token(writer, .Colon, ":")
+		spell_spacing(writer, " ")
+		parameter_type := emit_token(writer, .Identifier, "int")
+		type_node      := emit_node(writer, {kind = .Type_Named, token = parameter_type})
+		if writer.ast.nodes != nil do writer.ast.nodes[parameter].a = type_node
+	}
+	_ = emit_token(writer, .Right_Paren, ")")
+	spell_spacing(writer, " ")
+	_ = emit_token(writer, .Arrow, "->")
+	spell_spacing(writer, " ")
+	result      := emit_token(writer, .Identifier, "int")
+	result_type := emit_node(writer, {kind = .Type_Named, token = result})
+	returns     := emit_node(writer, {kind = .Field, token = result, a = result_type})
+	spell_spacing(writer, " ")
+	open  := emit_token(writer, .Left_Brace, "{")
+	block := emit_node(writer, {kind = .Stmt_Block, token = open})
+	spell_spacing(writer, " ")
+	keyword   := emit_token(writer, .Keyword_Return, "return")
+	statement := emit_node(writer, {kind = .Stmt_Return, token = keyword})
+	spell_spacing(writer, " ")
+	value := emit_expression(writer, declaration, len(declaration.body) - 1)
+	if writer.ast.nodes != nil {
+		writer.ast.nodes[statement].a = value
+		writer.ast.nodes[block].a     = statement
+		writer.ast.nodes[block].b     = writer.ast.node_count - block
+	}
+	spell_spacing(writer, " ")
+	_ = emit_token(writer, .Right_Brace, "}")
+	procedure := emit_node(writer, {
+			kind = .Decl_Proc, token = name, a = parameter, b = returns, c = block, .flags,
+			span_start = token_start(writer, first_token), span_end = u32(writer.text_count),
+		})
+	spell_spacing(writer, "\n")
+	return procedure
+}
+
+@(private = "file")
+emit_import :: proc(writer: ^Materializer, path: string) -> u32 {
+	directive := emit_token(writer, .Directive, "#import")
+	literal   := emit_token(writer, .String_Literal, path)
+	return emit_node(writer, {
+			kind = .Decl_Import, token = literal,
+			span_start = token_start(writer, directive),
+			span_end   = u32(writer.text_count),
+		})
+}
+
+@(private = "file")
+emit_unit :: proc(writer: ^Materializer, source_unit: Unit, declarations: []Declaration) -> u32 {
+	_ = emit_token(writer, .Directive, "#module")
+	spell_spacing(writer, " ")
+	module_token := emit_token(writer, .Identifier, source_unit.module_name)
+	spell_spacing(writer, "\n")
+	writer.ast.root = emit_node(writer, {kind = .File, token = module_token})
+	link: ^u32
+	if writer.ast.nodes != nil do link = &writer.ast.nodes[writer.ast.root].a
+
+	for path in source_unit.imports {
+		node := emit_import(writer, path)
+		if link != nil {
+			link^ = node
+			link  = &writer.ast.nodes[node].next
+		}
+	}
+
+	for &declaration in declarations {
+		node := emit_syntax_declaration(writer, &declaration) if writer.targets.mode == .Project else emit_declaration(writer, &declaration)
+		if writer.failed do break
+		if link != nil {
+			link^ = node
+			link  = &writer.ast.nodes[node].next
+		}
+	}
+
+	_ = emit_token(writer, .End_Of_File, "")
+	return module_token
+}
+
+// Use the same token walk to count and fill each buffer. The count pass rejects invalid gap layouts.
+@(private)
+materialize_indexed_unit :: proc(
+	document: Document, unit: int, targets: ^Declaration_Index, allocator: Allocator, remaining: ^int, build := true,
+) -> (ast: parser.Ast, ok: bool) {
+	source_unit := Unit {module_name = document.module_name, count = len(document.declarations)}
+	if len(document.units) != 0 do source_unit = document.units[unit]
+	declarations := document.declarations[source_unit.first:source_unit.first + source_unit.count]
+	longest      := 0
+
+	for declaration in declarations do longest = max(longest, len(declaration.body))
+
+	scratch_count := longest
+	if document.mode == .Project do scratch_count += longest
+	scratch, scratch_error := memory.make_slice_non_zeroed(int, scratch_count, allocator)
+	if scratch_error != .None do return {}, false
+	defer memory.free_slice(scratch, allocator)
+
+	writer := Materializer {
+		.unit, .targets, first = scratch[:longest], operands = scratch[longest:],
+		gaps = source_unit.gaps, text_limit = remaining^,
+	}
+	writer.ast.node_count = 1
+	_ = emit_unit(&writer, source_unit, declarations)
+	if writer.failed || (document.mode != .File && int(writer.token_count) != len(source_unit.gaps)) do return {}, false
+	remaining^ -= writer.text_count
+	if !build do return {}, true
+
+	tokens, token_error := memory.make_slice_non_zeroed(lexer.Token, int(writer.token_count), allocator)
+	if token_error != .None do return {}, false
+	defer if !ok do memory.free_slice(tokens, allocator)
+	nodes, node_error := memory.make_slice_non_zeroed(parser.Ast_Node, int(writer.ast.node_count), allocator)
+	if node_error != .None do return {}, false
+	defer if !ok do memory.free_slice(nodes, allocator)
+	text, text_error := memory.make_slice_non_zeroed(u8, writer.text_count, allocator)
+	if text_error != .None do return {}, false
+	defer if !ok do memory.free_slice(text, allocator)
+
+	nodes[0]    = {}
+	writer.ast  = {.nodes, .tokens, node_count = 1, has_imports = len(source_unit.imports) != 0}
+	writer.text = strings.builder_from_bytes(text)
+	writer.text_limit  = len(text)
+	writer.text_count  = 0
+	writer.token_count = 0
+	module_token      := emit_unit(&writer, source_unit, declarations)
+	if writer.failed || strings.builder_len(&writer.text) != len(text) do return {}, false
+	writer.ast.source = strings.to_string(&writer.text)
+	header := tokens[module_token]
+	writer.ast.module_name = writer.ast.source[header.start:header.start + header.length]
+	return writer.ast, true
+}
+
+// Check spelling and layout without allocating an AST, including for the implicit file unit.
+@(private)
+validate_snapshot :: proc(document: Document, allocator: Allocator) -> bool {
+	index: Declaration_Index
+	defer destroy_index(&index, allocator)
+	if !index_declarations(&index, document, allocator) || !validate_bodies(&index, allocator) do return false
+	remaining := MAX_TEXT_BYTES
+
+	for unit in 0..<max(1, len(document.units)) {
+		_ = materialize_indexed_unit(document, unit, &index, allocator, &remaining, build = false) or_return
+	}
+
+	return true
+}
+
+// Build one tree for a bare document.
+materialize :: proc(document: Document, allocator: Allocator) -> (ast: parser.Ast, ok: bool) {
+	if len(document.units) != 0 do return {}, false
+	return materialize_unit(document, 0, allocator)
+}
+
+// Validate the document and build the selected tree. Use unit zero for a bare document.
+materialize_unit :: proc(document: Document, unit: int, allocator: Allocator) -> (ast: parser.Ast, ok: bool) {
+	if unit < 0 || unit >= max(1, len(document.units)) do return {}, false
+	index: Declaration_Index
+	defer destroy_index(&index, allocator)
+	if !index_declarations(&index, document, allocator) || !validate_bodies(&index, allocator) do return {}, false
+	remaining := MAX_TEXT_BYTES
+	if document.mode != .File {
+		for _, other in document.units {
+			if other == unit do continue
+			_, valid := materialize_indexed_unit(document, other, &index, allocator, &remaining, false)
+			if !valid do return {}, false
+		}
+	}
+	return materialize_indexed_unit(document, unit, &index, allocator, &remaining)
+}
+
+// Validate the document once and build its trees in unit order.
+materialize_units :: proc(document: Document, allocator: Allocator) -> (trees: []parser.Ast, ok: bool) {
+	index: Declaration_Index
+	defer destroy_index(&index, allocator)
+	if !index_declarations(&index, document, allocator) || !validate_bodies(&index, allocator) do return nil, false
+	result, allocation_error := memory.make_slice_non_zeroed(parser.Ast, max(1, len(document.units)), allocator)
+	if allocation_error != .None do return nil, false
+
+	remaining := MAX_TEXT_BYTES
+
+	for unit in 0..<len(result) {
+		tree, built := materialize_indexed_unit(document, unit, &index, allocator, &remaining)
+		if !built {
+			for previous in result[:unit] {
+				memory.free_slice(transmute([]u8) previous.source, allocator)
+				memory.free_slice(previous.nodes, allocator)
+				memory.free_slice(previous.tokens, allocator)
+			}
+
+			memory.free_slice(result, allocator)
+			return nil, false
+		}
+		result[unit] = tree
+	}
+
+	return result, true
+}

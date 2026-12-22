@@ -1,0 +1,159 @@
+#module database
+
+#import "std:io"
+#import "std:hash/blake3"
+#import "std:memory"
+#import "std:os"
+
+// Write means the original length is durable. Recovery_Required means rollback failed.
+Commit_Error :: enum {
+	None,
+	Busy,
+	Changed,
+	Invalid,
+	Open,
+	Write,
+	Recovery_Required,
+}
+
+// Append one generation from append_generation to its authenticated parent.
+// Keep both slices immutable until commit returns. Publish the new pin only on success.
+commit :: proc(path: string, parent, suffix: []u8) -> Commit_Error {
+	if len(parent) == 0 || len(suffix) > MAXIMUM_SIZE - len(parent) do return .Invalid
+	current: Generation
+
+	for current.end < len(parent) {
+		next, valid := generation(parent, current.end, current.records)
+		if !valid do return .Invalid
+		current = next
+	}
+
+	child, valid := generation(suffix, 0, current.records)
+	if !valid || child.end != len(suffix) do return .Invalid
+	return commit_segments(path, parent, nil, len(parent), suffix)
+}
+
+@(private = "file")
+open_locked_writer :: proc(path: string) -> (file: os.File, error: Commit_Error) {
+	file, open_error := os.open(path, {.Read, .Write})
+	if open_error != .None do return {}, .Open
+	if !os.try_lock_exclusive(file) {
+		_ = os.close(file)
+		return {}, .Busy
+	}
+	return file, .None
+}
+
+// Compares a trusted whole-file pin under the publication lock without writing.
+// A busy writer or an unreadable file does not establish a conflict.
+check_parent_pin :: proc(path, pin: string) -> Commit_Error {
+	if len(pin) != 2 * blake3.DIGEST_SIZE do return .Invalid
+	file, error := open_locked_writer(path)
+	if error != .None do return error
+	defer _ = os.close(file)
+	length, size_error := os.file_size(file)
+	if size_error != .None || length < 0 do return .Open
+	if length > MAXIMUM_SIZE do return .Changed
+	stream := blake3.init()
+	buffer: [16384]u8 = ---
+
+	for offset := 0; offset < int(length); {
+		block := buffer[:min(len(buffer), int(length) - offset)]
+		if !read_range(file, offset, block) do return .Open
+		blake3.update(&stream, block)
+		offset += len(block)
+	}
+
+	actual := blake3.digest_hex(blake3.final(&stream))
+	return .None if string(actual[:]) == pin else .Changed
+}
+
+@(private)
+commit_segments :: proc(path: string, parent: []u8, saved: [][]u8, expected_length: int, suffix: []u8) -> Commit_Error {
+	file, error := open_locked_writer(path)
+	if error != .None do return error
+	defer _ = os.close(file)
+	length, size_error := os.file_size(file)
+	if size_error != .None do return .Open
+	if length != i64(expected_length) do return .Changed
+
+	// One read can cover several small saves. Stop at the first byte to append.
+	buffer: [16384]u8
+	remaining := expected_length
+	segment   := parent
+	next      := 0
+
+	for remaining > 0 {
+		count, read_error := os.read(file, buffer[:min(len(buffer), remaining)])
+		if read_error == .EOF do return .Changed
+		if read_error != .None || count <= 0 do return .Open
+		remaining -= count
+		offset    := 0
+
+		for offset < count {
+			if len(segment) == 0 {
+				if next == len(saved) do return .Invalid
+				segment = saved[next]
+				next   += 1
+			}
+			take := min(count - offset, len(segment))
+			if !memory.bytes_equal(buffer[offset:offset + take], segment[:take]) do return .Changed
+			segment = segment[take:]
+			offset += take
+		}
+	}
+
+	if len(segment) != 0 || next != len(saved) do return .Invalid
+	return write_generation(file, length, suffix)
+}
+
+// Keep the handle locked from read_indexed through publication. The view borrows no file cursor.
+commit_indexed :: proc(file: os.File, view: ^Indexed, suffix: []u8) -> Commit_Error {
+	if view == nil || view.length <= 0 || len(suffix) > MAXIMUM_SIZE - view.length do return .Invalid
+	if len(suffix) == 0 do return .Invalid
+	// Each checked step is a generation. Validate the entire sequence before the first write.
+	current := Generation {records = view.records}
+
+	for current.end < len(suffix) {
+		next, valid := generation(suffix, current.end, current.records)
+		if !valid do return .Invalid
+		current = next
+	}
+
+	length, error := os.seek(file, 0, .End)
+	if error != .None do return .Open
+	if length != i64(view.length) do return .Changed
+	return write_generation(file, length, suffix)
+}
+
+@(private)
+valid_parent :: proc(view: ^Indexed) -> bool {
+	return view != nil && view.length > 0 && view.records <= MAXIMUM_RECORDS &&
+	len(view.entries) > 0 && len(view.entries) <= min(view.records, MAXIMUM_ENTRIES) &&
+	len(view.catalog) == 4 * len(view.entries)
+}
+
+// Prepare a suffix without rereading the verified parent. Keep the view immutable.
+append_indexed :: proc(view: ^Indexed, entries: []Entry, allocator: Allocator) -> (suffix: []u8, digest: blake3.Digest, ok: bool) {
+	if !valid_parent(view) do return
+	suffix  = publish(nil, view.length, view.records, view.catalog, view.entries, entries, allocator) or_return
+	stream := view.stream
+	blake3.update(&stream, suffix)
+	return suffix, blake3.final(&stream), true
+}
+
+@(private)
+write_generation :: proc(file: os.File, length: i64, suffix: []u8) -> Commit_Error {
+	// A complete catalog must never reach storage before the records it names.
+	writer := os.file_to_writer(&file)
+	last   := len(suffix) - 4
+	if write_and_sync(file, writer, suffix[:last]) && write_and_sync(file, writer, suffix[last:]) do return .None
+	if os.truncate(file, length) != .None || os.sync(file) != .None do return .Recovery_Required
+	return .Write
+}
+
+@(private)
+write_and_sync :: proc(file: os.File, writer: io.Writer, data: []u8) -> bool {
+	count, error := io.write_all(writer, data)
+	return error == .None && count == len(data) && os.sync(file) == .None
+}

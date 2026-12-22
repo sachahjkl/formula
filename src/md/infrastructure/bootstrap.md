@@ -37,6 +37,17 @@ The release workflow verifies two builds with the same commit input. It passes t
 `formulatool package` so the tool stages the verified binary. The local build cache has no record
 of these builds. Asking it for a fresh compiler would replace the binary with an unmarked build.
 The extracted archive must report the requested commit before publication.
+Ship `.project/image.png` beside the `src` and `library` trees. The generated GUI driver needs this
+relative path when it builds the Windows application from an installed compiler.
+
+With `formulatool package --structured`, freeze the staged compiler with `--release --portable --database`.
+For an unmarked local build, compile `src/driver` relative to the staging directory with the verified compiler.
+An absolute `--root` can otherwise embed host paths in the executable that the portable source cannot reproduce.
+Use the same commit definition as the packaged binary. Ship one FMDB file, `compiler.fms`, and its BLAKE3 pin, `compiler.fms.blake3`.
+The file contains the complete revision history. The pin authenticates every byte, including the catalog.
+After extraction, check that `source history` reports one initial generation with that pin.
+Build directly from `compiler.fms` without the cache. Compare the executable with the packaged binary byte for byte.
+Run `source recover` with the same pin and compare the recovered bytes with `compiler.fms`.
 
 ```text
 hex0.hex -> hex0 -> hex2 -> m0 -> proto -> bridge -> seed -> bootstrap -> debug-1 == debug-2 (build/formula-debug) -> release-1 == release-2 (build/formula)
@@ -60,7 +71,9 @@ The pinned revision predates error enums. Apply the status declarations in
 as success. The second patch records explicit discards from `migrate --rule E5087`.
 Generic bodies need explicit discards for `system.call` and two deferred calls to `memory_unmap`.
 Include the font adapter in `modus:trame_host`. Only a run with `TRAME_SOURCE` checks its six collection writes.
-Check both patches against the pinned tree. Remove them when the pin contains the edits.
+The pinned Git source reader imports the former flat module names. Apply `nix/modus-git-imports.patch`
+to select the nested paths with explicit aliases. Keep the vendor snapshot and the pin unchanged.
+Check the patches against the pinned tree. Remove each patch when the pin contains its edits.
 
 - **One checkout supplies both hashes and the reader.** `lexicon.lex` names `sachahjkl/modus`. `formulatool pin-modus <full-git-revision>` checks the revision that Nix returns before it updates `pins.lex`. It keeps the explicit fields and replaces only the commit, Nix archive hash and tree hash. It hashes the Nix store path with `std:vendor` so Formula needs no vendored copy of Modus.
 - **The reader of the pins is a copy of `tools/modustool/pins/pins_reader.nix` of modus**, in `nix/pins_reader.nix`. Nobody edits the copy by hand. A flake check refuses it when it differs byte for byte from the reader in the pinned modus tree.

@@ -1,0 +1,341 @@
+#module source_view
+
+dashboard :: #import "std:devenv/build/view"
+
+source_edit :: #import "std:lang/source/edit"
+#import "../commands"
+#import "../structured"
+#import "../inspect"
+#import "std:collections"
+#import "std:devenv/history"
+#import "std:devenv/workbench"
+#import "std:format"
+#import "std:hash/blake3"
+#import "std:memory"
+#import "std:os"
+#import "std:storage/database"
+#import "std:storage/objects"
+#import "std:sync"
+#import "std:temporal"
+
+Pending_Field :: struct {
+	target: u64,
+	text:   string,
+	anchor, caret: int,
+}
+
+Request :: struct {
+	action:       Action,
+	input_number: u64,
+	declaration:  int,
+	occurrence, donor: u64,
+	// The editor keeps both inputs immutable until the worker returns the projection.
+	splices:     []source_edit.Splice,
+	text:        string,
+	description: string,
+	branch, new_branch, revision: string,
+	pending: Pending_Field,
+}
+
+Worker :: struct {
+	zoom: Atomic(u32),
+	input, output: string,
+	syntax_digest: string,
+	in_place:      bool,
+	resume_draft, draft_saved: bool,
+	verified_base:       bool,
+	performance_enabled: bool,
+	procedures:  inspect.Procedure_Cache,
+	draft:       Draft_Writer,
+	draft_clock: proc(data: rawptr) -> i64,
+	draft_clock_data:     rawptr,
+	restored_field:       Pending_Field,
+	restored_description: string,
+	streams:       commands.Streams,
+	database_head: Checkpoint,
+	publications:  database.Append_Session,
+	publication_error: string,
+	digest:      [2 * blake3.DIGEST_SIZE]u8,
+	signal:      sync.Futex,
+	closing:     Atomic(u32),
+	request:     Request,
+	session:     Session,
+	checkpoints: collections.Map(blake3.Digest, ^Checkpoint),
+	view:        Projection,
+	generations: []Generation_Row,
+	revisions:   Revision_Graph,
+	history_error:   string,
+	history_storage: memory.Growing_Arena,
+	data:        Data_View,
+	data_worker: Data_Worker,
+	status, revision, redo: string,
+	saved:      ^Checkpoint,
+	working:    history.Working_Copy(^Checked_Graph),
+	workspace:  ^memory.Arena,
+	graph_tail: ^Graph_Storage,
+	indexes:    Graph_Indexes,
+	views:      [2]Graph_View,
+	displayed:  int,
+	dirty, draft_redo, can_amend: bool,
+	failed: bool,
+}
+
+@(private) EDITOR_SIGNAL :: u32(1)
+@(private) HISTORY_SIGNAL :: u32(2)
+
+@(private)
+update :: proc(job: ^Worker, scratch: Allocator) -> string {
+	session := &job.session
+	request := job.request
+	document: structured.Document
+	ok: bool
+	if request.action == .Load {
+		data := objects.read_bounded(job.input, structured.MAX_SNAPSHOT_BYTES, scratch)
+		if data == nil do return "Cannot read the input file."
+		document, ok = structured.decode(data, scratch)
+		if !ok do return "Invalid structured source."
+	} else {
+		if session.current == nil do return "Open a document first."
+		if request.action == .Undo || request.action == .Redo || request.action == .Branch {
+			if !navigate(session, request.action) do return "Revision unavailable."
+		}
+		document, ok = structured.checkout(&session.history, session.current.revision.address, scratch)
+		if !ok do return "Cannot retrieve the revision."
+	}
+	if request.action == .Undo || request.action == .Redo {
+		request.declaration = min(request.declaration, len(document.declarations) - 1)
+	}
+	if request.declaration >= len(document.declarations) do return "Select a procedure."
+	if request.action == .Save {
+		if job.saved != nil do return "This session already saved a copy."
+		data, encoded := structured.encode(document, scratch)
+		if !encoded || !objects.write_new(job.output, data, scratch) do return "Cannot create the output. Check the path and use a new file name."
+		job.saved  = session.current
+		job.status = "Copy saved. This session is now read-only."
+		return ""
+	}
+	changed := request.action == .Load
+	if request.action == .Replace || request.action == .Rename || request.action == .Operator {
+		if job.saved != nil do return "Copy saved. This session is now read-only."
+		change := source_edit.replacement(request.occurrence, request.text)
+		reason := "Select a valid operator."
+		if request.action == .Rename {
+			reason = "Enter a unique procedure name that does not shadow a call."
+			if change.kind != .Identifier do return reason
+		} else if request.action == .Replace {
+			if change.kind != .Integer do return "Enter a decimal integer."
+			reason = "Enter an integer from 0 to 9223372036854775807."
+		} else if change.kind == .Identifier || change.kind == .Integer do return reason
+		candidate, applied := structured.edit(document, change, scratch)
+		if !applied do return reason
+		previous := document.declarations[request.declaration]
+		updated  := candidate.declarations[request.declaration]
+		found    := previous.id == request.occurrence
+		changed   = previous.name != updated.name
+
+		for expression, position in previous.body {
+			if expression.id != request.occurrence do continue
+			found   = true
+			changed = expression.kind != updated.body[position].kind || expression.value != updated.body[position].value
+			break
+		}
+
+		if !found do return "Select an occurrence in this procedure."
+		document = candidate
+	}
+	if !prepare_folds(job, len(document.declarations)) do return "Cannot allocate fold state."
+	analysis: Analysis
+	if !changed do analysis = session.current.analysis
+	if analysis.status == "" do analysis = check_revision(job.input, document, session.history.allocator)
+	view, prepared := project(document, analysis, session.folded, request.declaration, request.occurrence, scratch)
+	if !prepared do return "Cannot display this revision."
+	if failure := prepare_view(&view, scratch); failure != "" do return failure
+	if changed && !record(session, job.input, document, scratch, analysis) do return "Cannot keep the revision."
+	current := session.current
+	if current.analysis.status == "" do current.analysis = analysis
+	return publish_view(job, view, scratch)
+}
+
+@(private)
+prepare_folds :: proc(job: ^Worker, count: int) -> bool {
+	session := &job.session
+	if len(session.folded) < count {
+		folded, failure := memory.make_slice(bool, count, session.history.allocator)
+		if failure != .None do return false
+		_ = copy(folded, session.folded)
+		session.folded = folded
+	}
+	if job.request.action == .Fold {
+		slot := job.request.declaration
+		session.folded[slot] = !session.folded[slot]
+	}
+	return true
+}
+
+@(private)
+prepare_view :: proc(view: ^Projection, scratch: Allocator) -> string {
+	symbols, indexed := index_symbols(view, scratch)
+	if !indexed do return "Cannot allocate the symbol index."
+	view.symbols = symbols
+	if !prepare_folds_index(view, scratch) do return "Cannot prepare code folds."
+	return ""
+}
+
+@(private)
+publish_view :: proc(job: ^Worker, view: Projection, scratch: Allocator) -> string {
+	current     := job.session.current
+	job.view     = view
+	job.revision = format.to_string("{}   /   Revision {}", view.module_name, current.number, allocator = scratch)
+	job.redo     = "Redo"
+	if current.preferred != nil do job.redo = format.to_string("Redo {}", current.preferred.number, allocator = scratch)
+	job.status = "Select a procedure, integer or operator to edit it."
+	if job.syntax_digest != "" do job.status = "Select a declaration or integer to edit it."
+	if job.in_place {
+		job.status = "Working copy. Commit or amend to update the database." if job.dirty else "Database up to date."
+		if job.publication_error != "" do job.status = job.publication_error
+	} else if job.dirty do job.status = "Working copy. Commit the changes before saving a copy."
+	else if job.saved == current do job.status = "Copy saved. This session is now read-only."
+	else if job.saved != nil do job.status = format.to_string("Read-only. The output contains revision {}.", job.saved.number, allocator = scratch)
+	else if current.parent != nil do job.status = "Unsaved revision."
+	return ""
+}
+
+// The frame posts one request after its last read. A failed operation retains
+// the previous projection. Only the worker allocates or retires projections.
+process :: proc(job: ^Worker, scratch: Allocator) -> bool {
+	index  := job.request.declaration
+	action := job.request.action
+	graph  := job.syntax_digest != ""
+	if action == .History do return false
+	sync_draft_publication(job)
+	if branch, requested := database_branch_action(action); requested {
+		error     := update_branch(job, branch, scratch)
+		job.failed = error != ""
+		if job.failed do job.status = error
+		if !job.failed || job.publication_error != "" do invalidate_data(job)
+		return !job.failed
+	}
+	if job.in_place && !graph {
+		job.failed = true
+		job.status = "A trusted database digest is required."
+		return false
+	}
+	if action == .Save_Draft && !job.in_place {
+		job.failed = true
+		job.status = "Open a database in place to save a draft."
+		return false
+	}
+	if !graph && (action == .Commit || action == .Amend) {
+		job.failed = true
+		job.status = "Commit and Amend require a compiler graph."
+		return false
+	}
+	needs_row := action == .Fold || action == .Rename || action == .Replace || action == .Focus || splice_edit(action)
+	if index < 0 || (action == .Load && index != 0) ||
+	(graph && action != .Load && (index >= len(job.view.headings) || (needs_row && job.view.headings[index] < 0))) {
+		job.failed = true
+		job.status = "Select a declaration."
+		return false
+	}
+	if !graph && (action == .Focus || action == .Whole_Graph) {
+		job.failed = true
+		job.status = "Focus requires a frozen graph."
+		return false
+	}
+	if !graph && (action == .Statements || action == .Expressions || splice_edit(action)) {
+		job.failed = true
+		job.status = "Syntax splice editing requires a frozen graph."
+		return false
+	}
+	previous := job.session.current
+	preferred, parent_preferred: ^Checkpoint
+	if previous != nil {
+		preferred = previous.preferred
+		if previous.parent != nil do parent_preferred = previous.parent.preferred
+	}
+	folds     := job.session.folded
+	folded    := index < len(folds) && folds[index]
+	message   := save_requested_draft(job) if action == .Save_Draft else update_graph(job, scratch) if graph else update(job, scratch)
+	job.failed = message != ""
+	if job.failed {
+		job.session.current = previous
+		if previous != nil {
+			previous.preferred = preferred
+			if previous.parent != nil do previous.parent.preferred = parent_preferred
+		}
+		job.session.folded = folds
+		if index < len(folds) do folds[index] = folded
+		job.status = message
+		if job.publication_error != "" do invalidate_data(job)
+		return false
+	}
+	if job.in_place {
+		if action == .Load {
+			job.verified_base = true
+			_ = reserve_draft_mailbox(&job.draft, 4096)
+		}
+		invalidate_data(job)
+		published := action == .Commit || action == .Amend
+		if changes_draft_cursor(action) || published do invalidate_draft(job, job.request.input_number)
+		if published do job.draft.timed = false
+		if published || action == .Save_Draft do commands.report_source_pin(job.streams, job.digest)
+	}
+	return job.request.action != .Save
+}
+
+@(private)
+changes_draft_cursor :: proc(action: Action) -> bool {
+	return action == .Replace || action == .Rename || action == .Undo || action == .Redo || splice_edit(action)
+}
+
+@(private)
+work :: proc(data: rawptr) {
+	job := (^Worker)(data)
+	initial_zoom := workbench.restore_zoom(&job.zoom)
+	defer workbench.save_zoom(&job.zoom, initial_zoom)
+	storage := memory.growing_arena_make(os.heap_allocator())
+	defer memory.growing_arena_destroy(&storage)
+	job.session.history.allocator = memory.growing_arena_allocator(&storage)
+	defer release_working_copy(job)
+	defer inspect.destroy_procedures(&job.procedures)
+	if job.performance_enabled do dashboard.worker_initialize(compile_performance, job, inspect.INSPECTIONS)
+	defer if job.performance_enabled do dashboard.worker_destroy()
+	buffers: [2]memory.Growing_Arena
+
+	for index in 0..<2 do buffers[index] = memory.growing_arena_make(os.heap_allocator())
+
+	defer {
+		for index in 0..<2 do memory.growing_arena_destroy(&buffers[index])
+	}
+	next := 0
+
+	for {
+		closing := job.closing.load(.Acquire) != 0
+		signal  := job.signal.load(.Acquire)
+		if signal == 0 {
+			if closing do return
+			service_drafts(job)
+			if job.performance_enabled && dashboard.worker_execute() do continue
+			// A bounded wait keeps the requesting frame free of wake syscalls.
+			_ = sync.futex_wait_with_timeout(&job.signal, 0, temporal.Duration(25_000_000))
+			continue
+		}
+		if signal == HISTORY_SIGNAL {
+			process_history(job)
+			continue
+		}
+		if signal == DATA_SIGNAL {
+			process_data(job)
+			continue
+		}
+		if job.performance_enabled && !dashboard.worker_release_report() {
+			job.failed = true
+			job.status = "Return to Source before editing the graph."
+			job.signal.store(0, .Release)
+			continue
+		}
+		memory.growing_arena_clear(&buffers[next])
+		if process(job, memory.growing_arena_allocator(&buffers[next])) do next = 1 - next
+		job.signal.store(0, .Release)
+	}
+}

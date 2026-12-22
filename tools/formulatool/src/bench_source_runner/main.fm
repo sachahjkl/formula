@@ -1,0 +1,228 @@
+#module bench_source_runner
+
+#import "std:format"
+#import "std:hash/blake3"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:slice"
+#import "std:strings"
+
+WARMUPS :: 2
+TRIALS :: 9
+DELETIONS :: 80
+DRIVER :: "src/driver"
+
+Case :: enum { Delete, Rename, Rename_In_Place, Resume_Draft }
+Phase :: enum { Load, Edit, Undo, Redo, Save_Draft_First, Save_Draft_Second, Resume_Draft, Commit, History, Revision_Graph, Layout, Render, Typing, Compact, Focus, Whole_Graph, Incremental_Check, Full_Check }
+Times :: [Phase]i64
+Pin :: [2 * blake3.DIGEST_SIZE]u8
+Fixture :: struct {
+	kind: Case,
+	input, pin, output, working_copy: string,
+}
+Column :: struct {
+	phase:   Phase,
+	heading: string,
+}
+
+run_compiler :: proc(compiler, folder: string, arguments: ..string, allocator: Allocator) -> (output: string, ok: bool) {
+	prefix := [compiler, "--quiet", "--color", "never", "--threads", "1"]
+	command, allocation_error := memory.make_slice_non_zeroed(string, len(prefix) + len(arguments), allocator)
+	if allocation_error != .None {
+		format.eprintln("bench-source: cannot allocate a compiler command.")
+		return
+	}
+	_ = copy(command, prefix[:])
+	_ = copy(command[len(prefix):], arguments)
+	result, failure := os.process_run({.command, working_dir = folder, env = {"FORMULA_ROOT=."}}, allocator)
+	if failure != .None || result.exit_code != 0 {
+		format.eprintln("bench-source: {} failed ({}; exit {}).\n{}{}", arguments, failure, result.exit_code,
+			string(result.stdout_bytes), string(result.stderr_bytes))
+		return
+	}
+	return string(result.stdout_bytes), true
+}
+
+freeze :: proc(compiler, folder, input, output: string, allocator: Allocator) -> (pin: string, ok: bool) {
+	report := run_compiler(compiler, folder, "source", "freeze", input, "--portable", "--database", "-o", output, allocator = allocator) or_return
+	pin     = strings.trim_space(report)
+	if len(pin) != size_of(Pin) {
+		format.eprintln("bench-source: expected a graph digest from freeze of {}.", input)
+		return "", false
+	}
+	return pin, true
+}
+
+write_batch_fixture :: proc(file: string, allocator: Allocator) -> bool {
+	calls := strings.repeat("\tnoop()\n", DELETIONS, allocator) or { return false }
+	source := strings.concatenate({
+			"#module app\nnoop :: proc() {}\nmain :: proc() -> int {\n", calls, "\treturn 17\n}\n",
+		}, allocator) or { return false }
+	failure := os.write_entire_file(file, transmute([]u8) source)
+	if failure != .None do format.eprintln("bench-source: cannot write {}: {}", file, failure)
+	return failure == .None
+}
+
+build_executable :: proc(compiler, folder, input, pin, name: string, allocator: Allocator) -> (executable: []u8, ok: bool) {
+	output := path.join(folder, name, allocator = allocator)
+	if output == "" do return
+	if pin != "" {
+		_ = run_compiler(compiler, folder, "build", input, "--syntax-digest", pin, "--cache", "never", "-o", output, allocator = allocator) or_return
+	} else {
+		_ = run_compiler(compiler, folder, "build", input, "--cache", "never", "-o", output, allocator = allocator) or_return
+	}
+	data, failure := os.read_entire_file(output, allocator)
+	if failure != .None || len(data) == 0 {
+		format.eprintln("bench-source: cannot read the debug executable for {}: {}.", input, failure)
+		return
+	}
+	return data, true
+}
+
+verify_rename :: proc(compiler, folder, renamed, pin, published, published_pin: string, allocator: Allocator) -> (executable: []u8, ok: bool) {
+	exported := path.join(folder, "export", allocator = allocator)
+	if exported == "" do return
+	_       = run_compiler(compiler, folder, "source", "export", renamed, "--syntax-digest", pin, "-o", exported, allocator = allocator) or_return
+	direct := build_executable(compiler, folder, renamed, pin, "compiler.exe", allocator) or_return
+	from_text := build_executable(compiler, exported, DRIVER, "", "compiler.exe", allocator) or_return
+	if !memory.bytes_equal(direct, from_text) {
+		format.eprintln("bench-source: the renamed graph and its text export built different debug executables.")
+		return
+	}
+	from_published := build_executable(compiler, folder, published, published_pin, "compiler-published.exe", allocator) or_return
+	if !memory.bytes_equal(direct, from_published) {
+		format.eprintln("bench-source: the graph renamed in memory and the published graph built different debug executables.")
+		return
+	}
+	return direct, true
+}
+
+print_times :: proc(label: string, times: Times, columns: []Column) {
+	format.print("{}", label)
+
+	for column in columns do format.print("\t{}", times[column.phase])
+
+	format.println("")
+}
+
+run_case :: proc(fixture: Fixture, section, edit_column: string, saved_pin: ^Pin = nil, draft_check: ^Draft_Check = nil) -> bool {
+	samples: [TRIALS]Times
+
+	for iteration in 0..<WARMUPS + TRIALS {
+		last      := iteration == WARMUPS + TRIALS - 1
+		times, ok := run_trial(fixture, saved_pin if last else nil, draft_check if last else nil)
+		if !ok {
+			format.eprintln("bench-source: {} failed in {} {}.", section,
+				"warmup" if iteration < WARMUPS else "trial",
+				iteration + 1 if iteration < WARMUPS else iteration - WARMUPS + 1)
+			return false
+		}
+		if iteration >= WARMUPS do samples[iteration - WARMUPS] = times
+	}
+
+	columns: []Column = {{.Load, "load_ns"}, {.Edit, edit_column}, {.Undo, "undo_ns"}, {.Redo, "redo_ns"},
+		{ .Commit, "publish_ns" if fixture.kind == .Rename_In_Place else "commit_ns" } }
+	if fixture.kind == .Resume_Draft {
+		columns = {{.Load, "load_ns"}, {.Edit, edit_column}, {.Save_Draft_First, "save_draft_1_ns"},
+			{.Save_Draft_Second, "save_draft_2_ns"}, {.Resume_Draft, "resume_ns"}, {.Commit, "publish_ns"}, {.History, "history_ns"},
+			{.Revision_Graph, "revision_graph_ns"}}
+	}
+	return print_samples(section, samples, columns)
+}
+
+print_samples :: proc(section: string, samples: []Times, columns: []Column, summary_only := false) -> bool {
+	allocator       := os.heap_allocator()
+	column, failure := memory.make_slice_non_zeroed(i64, len(samples), allocator)
+	if failure != .None {
+		format.eprintln("bench-source: cannot allocate a sample column: {}", failure)
+		return false
+	}
+	defer memory.free_slice(column, allocator)
+
+	format.println("{}", section)
+	format.print("trial")
+
+	for entry in columns do format.print("\t{}", entry.heading)
+
+	format.println("")
+
+	if !summary_only {
+		for times, index in samples do print_times(format.temp("{}", index + 1), times, columns)
+	}
+
+	medians, percentiles, maxima: Times
+	percentile := (95 * len(samples) + 99) / 100 - 1
+
+	for entry in columns {
+		phase := entry.phase
+
+		for times, index in samples do column[index] = times[phase]
+
+		slice.sort(column)
+		lower         := column[(len(column) - 1) / 2]
+		upper         := column[len(column) / 2]
+		medians[phase] = lower + (upper - lower) / 2
+		percentiles[phase] = column[percentile]
+		maxima[phase]      = column[len(column) - 1]
+	}
+
+	print_times("median", medians, columns)
+	print_times("p95", percentiles, columns)
+	print_times("max", maxima, columns)
+	return true
+}
+
+main :: proc() -> int {
+	arena := memory.growing_arena_make(os.heap_allocator())
+	defer memory.growing_arena_destroy(&arena)
+	allocator := memory.growing_arena_allocator(&arena)
+	arguments := os.command_line_arguments(allocator) or { return 1 }
+	if len(arguments) != 3 || !path.is_absolute(arguments[1]) || !path.is_absolute(arguments[2]) {
+		format.eprintln("bench-source: expected an absolute compiler path and temporary folder.")
+		return 1
+	}
+	compiler, folder := arguments[1], arguments[2]
+	batch_source     := path.join(folder, "main.fm", allocator = allocator)
+	batch_input      := path.join(folder, "batch.fms", allocator = allocator)
+	driver_input     := path.join(folder, "driver.fms", allocator = allocator)
+	renamed   := path.join(folder, "renamed.fms", allocator = allocator)
+	published := path.join(folder, "published.fms", allocator = allocator)
+	resumed   := path.join(folder, "resumed.fms", allocator = allocator)
+	if batch_source == "" || batch_input == "" || driver_input == "" || renamed == "" || published == "" || resumed == "" do return 1
+
+	if !run_view_benchmarks(compiler, folder, allocator) do return 1
+	if !measure_merge_history() do return 1
+	if !write_batch_fixture(batch_source, allocator) do return 1
+	batch_pin := freeze(compiler, folder, "main.fm", batch_input, allocator) or { return 1 }
+	if !run_case({ kind = .Delete, input = batch_input, pin = batch_pin }, "80 statement deletions", "batch_80_ns") do return 1
+
+	driver_pin := freeze(compiler, "", DRIVER, driver_input, allocator) or { return 1 }
+	if !measure_working_set(driver_input, driver_pin) {
+		format.eprintln("bench-source: the working graph or its history changed unexpectedly during repeated edits.")
+		return 1
+	}
+	saved_pin, published_pin, resumed_pin: Pin
+	if !run_case({ kind = .Rename, input = driver_input, pin = driver_pin, output = renamed }, "Rename analyzer_registry", "rename_ns", &saved_pin) do return 1
+	if !run_case({ kind = .Rename_In_Place, input = driver_input, pin = driver_pin, working_copy = published },
+		"Rename analyzer_registry in place", "rename_ns", &published_pin) do return 1
+	initial     := build_executable(compiler, folder, driver_input, driver_pin, "compiler-initial.exe", allocator) or { return 1 }
+	draft_check := Draft_Check {.compiler, .folder, .initial}
+	if !run_case({ kind = .Resume_Draft, input = driver_input, pin = driver_pin, working_copy = resumed },
+		"Rename analyzer_registry with draft recovery", "rename_ns", &resumed_pin, &draft_check) do return 1
+
+	expected := verify_rename(compiler, folder, renamed, string(saved_pin[:]), published, string(published_pin[:]), allocator) or { return 1 }
+	actual   := build_executable(compiler, folder, resumed, string(resumed_pin[:]), "compiler-resumed.exe", allocator) or { return 1 }
+	if !memory.bytes_equal(expected, actual) {
+		format.eprintln("bench-source: the graph renamed in memory and the committed draft built different debug executables.")
+		return 1
+	}
+
+	if !measure_compaction(compiler, folder, resumed, string(resumed_pin[:]), expected, allocator) {
+		format.eprintln("bench-source: compaction failed to preserve the published program or reclaim draft storage.")
+		return 1
+	}
+	format.println("The graph renamed in memory, its text export and the published graph built identical debug executables.")
+	format.println("The saved draft kept the initial debug executable. After Commit, it built the renamed executable.")
+	return 0
+}

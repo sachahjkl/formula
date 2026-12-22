@@ -1,0 +1,198 @@
+#module specialization_iterations
+
+#import "formula:checker"
+#import "formula:commands"
+#import "std:format"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:strings"
+#import "std:testing"
+
+@(test)
+prepare_leading_loop :: proc(test: ^testing.T) {
+	arena, reserved := os.arena_reserve(checker.WS_ARENA_SIZE)
+	if !testing.expect(test, reserved) do return
+	defer os.arena_release(arena)
+	allocator       := memory.arena_allocator(&arena)
+	folder, failure := os.make_directory_temp(".", ".formula-iterations-*", allocator)
+	if !testing.expect_value(test, failure, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	source := strings.builder_make(0, allocator)
+	_, _ = strings.builder_write_string(&source, `#module app
+Pair :: struct { left, right: i32 }
+Wide :: struct { left, right: i64 }
+Partial :: struct { middle, right: i32 }
+Triple :: struct { left, middle, right: i32 }
+Broken :: struct { left: string, right: i32 }
+visit :: proc(value: ^$T, other: ^$U) {
+	#for field in type_info(T).fields {
+		member := value.(field)
+		#if field.type == i32 { narrow := value.(field) }
+		else { _ = member + 1 }
+		#if field.name != "middle" {
+			#for inner in type_info(U).fields {
+				nested := other.(inner)
+				#if field.name == inner.name { matching := other.(inner) }
+			}
+		}
+	}
+}
+increment :: proc(value: int) -> int #expand { return value + 1 }
+expanded :: proc() -> int {
+	#if #defined(WIDE) { return 1 }
+	else { return increment(0) + increment(1) }
+}
+first :: proc(values: []i32) -> i32 { return values[0] }
+borrow :: proc() -> i32 {
+	values: [2]i32
+	#if #defined(WIDE) { return first(values[:]) }
+	else { return first(values) }
+}
+main :: proc() {
+	_ = borrow()
+	_ = expanded()
+	pair: Pair
+	triple: Triple
+	wide: Wide
+	partial: Partial
+	broken: Broken
+	#if #defined(BROKEN) {
+		visit(&broken, &pair)
+	} else #if #defined(INNER_RENAMED) {
+		visit(&pair, &partial)
+	} else #if #defined(EXTRA) {
+		visit(&triple, &pair)
+	} else #if #defined(INNER_EXTRA) {
+		visit(&pair, &triple)
+	} else #if #defined(PARTIAL) {
+		visit(&partial, &pair)
+	} else #if #defined(WIDE) {
+		visit(&wide, &wide)
+	} else {
+		visit(&pair, &pair)
+	}
+}
+`)
+
+	// Each group starts with a new instance. Later callers need a retry after the second producer runs.
+	_, _ = strings.builder_write_string(&source, "shared :: proc(value: $T) -> T { return value }\n")
+
+	for index in 0..<128 {
+		kind := "i32" if index < 64 else "i64"
+		_, _  = format.writeln_builder(&source, "literal_{} :: proc() -> int {{ return int(shared({}({}))) }}", index, kind, index)
+	}
+
+	file     := path.join(folder, "main.fm", allocator = allocator)
+	database := path.join(folder, "app.fms", allocator = allocator)
+	if !testing.expect_value(test, os.write_entire_file(file, transmute([]u8) strings.to_string(&source)), os.Error.None) do return
+	compiler, available := os.lookup_env("FORMULA_TEST_BIN")
+	if !testing.expect(test, available) do return
+	output, error := os.process_run({
+			command = {compiler, "source", "freeze", file, "--portable", "--database", "-o", database},
+		}, allocator)
+	if !testing.expect_value(test, error, os.Error.None) || !testing.expect(test, output.exit_code == 0, string(output.stderr_bytes)) do return
+	graph, valid := commands.read_source_database(database, strings.trim_space(string(output.stdout_bytes)), &arena)
+	if !testing.expect(test, valid) do return
+	index, indexed := commands.graph_index(&graph, folder, {}, &arena)
+	if !testing.expect(test, indexed) do return
+
+	diagnostic: string
+
+	for option in string.["", "EXTRA", "INNER_EXTRA", "PARTIAL", "INNER_RENAMED", "WIDE", "FRESH_ERROR", "BROKEN", ""] {
+		file_count: u32
+		first_expansion: checker.File_Id
+
+		for threads in int.[1, 16] {
+			scratch, allocated := os.arena_reserve(checker.WS_ARENA_SIZE)
+			if !testing.expect(test, allocated) do return
+			defer os.arena_release(scratch)
+			program, created := checker.program_create(&scratch)
+			if !testing.expect(test, created) do return
+			defer checker.program_destroy(&program)
+			settings, configured := commands.host_settings_make(&scratch, {}, {}, {}, {threads = threads}, {})
+			if !testing.expect(test, configured) do return
+			commands.apply_cli_options(&program, &settings)
+			program.demand_driven = false
+			if !testing.expect(test, checker.load_frozen_syntax(&program, &graph)) do return
+			fresh := option == "FRESH_ERROR"
+			if option != "" do checker.program_add_define(&program, "BROKEN" if fresh else option, "true")
+			stats: checker.Semantic_Query_Stats
+			checked := checker.check_frozen(&program, &graph, nil if fresh else &index, &scratch, &stats)
+			if fresh || option == "BROKEN" {
+				text := checker.program_error_text(&program, false)
+				if !testing.expect(test, !checked && len(text) > 0) do return
+				if diagnostic == "" do diagnostic, _ = memory.arena_clone_string(&arena, text)
+				else do testing.expect_value(test, text, diagnostic)
+				continue
+			}
+			if !testing.expect(test, checked, checker.program_error_text(&program, false)) do return
+			if threads == 1 do file_count = program.file_count
+			else do testing.expect_value(test, program.file_count, file_count)
+			if option == "WIDE" {
+				testing.expect_value(test, program.expand_instance_count, u32(0))
+			} else {
+				if !testing.expect_value(test, program.expand_instance_count, u32(2)) do return
+				first  := program.expand_instances[0]
+				second := program.expand_instances[1]
+				if threads == 1 do first_expansion = first.body_file
+				else do testing.expect_value(test, first.body_file, first_expansion)
+				testing.expect_value(test, second.body_file, first.body_file + 1)
+				left  := program.files[first.body_file]
+				right := program.files[second.body_file]
+				testing.expect(test, left != right && raw_data(left.ast.nodes) != raw_data(right.ast.nodes))
+				testing.expect(test, raw_data(left.node_types) != raw_data(right.node_types) && raw_data(left.node_symbols) != raw_data(right.node_symbols))
+				testing.expect_value(test, left.place_token, first.call_token)
+				testing.expect_value(test, right.place_token, second.call_token)
+			}
+			// The expansion caller owns its two clones. Only generic instances use the template queue.
+			testing.expect_value(test, stats.prepared_templates, 3 if threads == 16 else 0)
+			testing.expect_value(test, stats.parallel_expansion_bodies, 1 if threads == 16 && option != "WIDE" else 0)
+			testing.expect_value(test, stats.parallel_expansions, 2 if threads == 16 && option != "WIDE" else 0)
+			testing.expect_value(test, stats.serial_hints, 4 if threads == 16 else 0)
+			completed := stats.wave_attempts[1] - stats.wave_deferred[1]
+			if threads == 16 do testing.expect(test, completed > 63 && completed <= 126)
+			else do testing.expect_value(test, completed, 0)
+			flags := 0
+
+			for borrowed in program.files[0].array_slice_arguments {
+				if borrowed do flags += 1
+			}
+
+			testing.expect_value(test, flags, 0 if option == "WIDE" else 1)
+			if threads == 16 do testing.expect_value(test, len(program.files[0].array_slice_arguments), len(program.files[0].node_types))
+			expected := 2 if option == "INNER_EXTRA" else 6
+			if option == "PARTIAL" do expected = 4
+			testing.expect_value(test, stats.prepared_iterations, 0 if option == "EXTRA" || threads == 1 else expected)
+			reused := 6
+			if option == "EXTRA" do reused = 7
+			if option == "INNER_EXTRA" do reused = 8
+			if option == "PARTIAL" do reused = 4
+			testing.expectf(test, stats.iteration_conditions == reused, "threads {} option {}: {} results, expected {}", threads, option, stats.iteration_conditions, reused)
+			matching, narrow: int
+			members := 0
+			nested  := 0
+
+			// Worker ranges can leave gaps between procedures.
+			for instance in program.poly_instances[:program.poly_instance_count] {
+				if !instance.is_proc || program.symbols[instance.template_sym].name != "visit" do continue
+				procedure := &program.symbols[instance.result_id].kind_data.procedure
+
+				for local in program.locals[procedure.first_local:procedure.first_local + procedure.local_count] {
+					if local.name == "matching" do matching += 1
+					if local.name == "narrow" do narrow += 1
+					if local.name != "member" && local.name != "nested" do continue
+					testing.expect_value(test, local.type_id, checker.TYPE_I64 if option == "WIDE" else checker.TYPE_I32)
+					if local.name == "member" do members += 1
+					if local.name == "nested" do nested += 1
+				}
+			}
+
+			testing.expect_value(test, members, 3 if option == "EXTRA" else 2)
+			expected_nested := 6 if option == "INNER_EXTRA" else 4
+			testing.expect_value(test, nested, 2 if option == "PARTIAL" else expected_nested)
+			testing.expect_value(test, matching, 1 if option == "PARTIAL" || option == "INNER_RENAMED" else 2)
+			testing.expect_value(test, narrow, 0 if option == "WIDE" else (3 if option == "EXTRA" else 2))
+		}
+	}
+}

@@ -1,0 +1,162 @@
+#module bench_source_runner
+
+source_edit :: #import "std:lang/source/edit"
+#import "formula:source_view"
+#import "std:format"
+#import "std:memory"
+#import "std:os"
+
+ORIGINAL_NAME :: "analyzer_registry"
+RENAMED_NAME :: "combined_analyzer_registry"
+
+measure :: proc(job: ^source_view.Worker, request: source_view.Request, elapsed: ^i64, allocator: Allocator) -> bool {
+	job.request = request
+	start      := os.monotonic_nanoseconds()
+	processed  := source_view.process(job, allocator)
+	stop       := os.monotonic_nanoseconds()
+	if !processed || job.failed || start < 0 || stop < start do return false
+	elapsed^ = stop - start
+	return true
+}
+
+find_name :: proc(view: source_view.Projection, name: string) -> (target: source_view.Row, ok: bool) {
+	for row in view.rows {
+		if row.kind != .Name || row.initial != name do continue
+		if target.occurrence != 0 do return {}, false
+		target = row
+	}
+
+	return target, target.occurrence != 0
+}
+
+prepare_batch :: proc(job: ^source_view.Worker, declaration: int, changes: ^[DELETIONS]source_edit.Splice, allocator: Allocator) -> (result_id: u64, ok: bool) {
+	job.request = {action = .Focus, .declaration}
+	if !source_view.process(job, allocator) do return
+	job.request = {action = .Statements, .declaration}
+	if !source_view.process(job, allocator) do return
+	count := 0
+
+	for row in job.view.rows {
+		if row.kind != .Statement || row.declaration != declaration do continue
+		if row.text == "return 17" && count == len(changes^) && result_id == 0 {
+			result_id = row.occurrence
+			continue
+		}
+		if result_id != 0 || row.text != "noop()" || row.occurrence == 0 || count >= len(changes^) do return
+		changes^[count] = {id = row.occurrence, kind = .Replace}
+		count += 1
+	}
+
+	return result_id, count == len(changes^) && result_id != 0
+}
+
+check_statements :: proc(view: source_view.Projection, declaration: int, restored: []source_edit.Splice, result_id: u64) -> bool {
+	count := 0
+
+	for row in view.rows {
+		if row.kind != .Statement || row.declaration != declaration do continue
+		if count < len(restored) {
+			if row.occurrence != restored[count].id || row.text != "noop()" do return false
+		} else if count != len(restored) || row.occurrence != result_id || row.text != "return 17" {
+			return false
+		}
+		count += 1
+	}
+
+	return count == len(restored) + 1
+}
+
+check_projection :: proc(view: source_view.Projection, edit: source_view.Request, changed: bool, result_id: u64) -> bool {
+	declaration := edit.declaration
+	if edit.action == .Splice_Batch do return check_statements(view, declaration, nil if changed else edit.splices, result_id)
+	heading := view.headings[declaration]
+	if heading < 0 do return false
+	row := view.rows[heading]
+	return row.kind == .Name && row.occurrence == edit.occurrence && row.initial == (RENAMED_NAME if changed else ORIGINAL_NAME)
+}
+
+check_draft_checkpoint :: proc(job: ^source_view.Worker, parent: ^source_view.Checkpoint) -> bool {
+	return job.session.current == parent && (!job.can_amend if job.in_place else job.session.count == 1)
+}
+
+run_trial :: proc(fixture: Fixture, saved_pin: ^Pin, draft_check: ^Draft_Check) -> (times: Times, ok: bool) {
+	in_place := fixture.kind == .Rename_In_Place || fixture.kind == .Resume_Draft
+	input    := fixture.input
+	if in_place {
+		input = fixture.working_copy
+		if failure := os.copy_file(fixture.input, input); failure != .None {
+			format.eprintln("bench-source: cannot copy {} to {}: {}.", fixture.input, input, failure)
+			return
+		}
+		file, open_error := os.open(input, {.Write})
+		if open_error != .None {
+			format.eprintln("bench-source: cannot open {}: {}.", input, open_error)
+			return
+		}
+		defer _ = os.close(file)
+		// The first publication sync must only flush the new generation.
+		if failure := os.sync(file); failure != .None {
+			format.eprintln("bench-source: cannot sync {}: {}.", input, failure)
+			return
+		}
+	}
+	defer if in_place && saved_pin == nil do _ = os.remove(input)
+
+	arena := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&arena)
+	allocator := memory.growing_arena_allocator(&arena)
+	job       := source_view.Worker {.input, output = fixture.output, syntax_digest = fixture.pin, .in_place}
+	job.session.history.allocator = allocator
+	defer source_view.release_working_copy(&job)
+	defer if !ok do format.eprintln("bench-source: worker validation failed after {}: {}", job.request.action, job.status)
+
+	if !measure(&job, { action = .Load }, &times[.Load], allocator) do return
+	parent := job.session.current
+	if parent == nil || parent.parent != nil || job.dirty || job.draft_redo do return
+	if in_place && parent != &job.database_head do return
+	if !check_draft_checkpoint(&job, parent) do return
+
+	target := find_name(job.view, "main" if fixture.kind == .Delete else ORIGINAL_NAME) or_return
+	edit   := source_view.Request {action = .Rename, declaration = target.declaration, occurrence = target.occurrence, text = RENAMED_NAME}
+	changes: [DELETIONS]source_edit.Splice
+	result_id: u64
+	if fixture.kind == .Delete {
+		result_id = prepare_batch(&job, target.declaration, &changes, allocator) or_return
+		edit      = {action = .Splice_Batch, declaration = target.declaration, splices = changes[:]}
+	}
+
+	if !measure(&job, edit, &times[.Edit], allocator) || !job.dirty || job.draft_redo do return
+	if !check_draft_checkpoint(&job, parent) || !check_projection(job.view, edit, true, result_id) do return
+
+	if fixture.kind == .Resume_Draft {
+		if !run_draft_trial(&job, edit, &times, saved_pin, draft_check, allocator) do return
+		return times, true
+	}
+
+	if !measure(&job, { action = .Undo, declaration = edit.declaration }, &times[.Undo], allocator) || job.dirty || !job.draft_redo do return
+	if !check_draft_checkpoint(&job, parent) || !check_projection(job.view, edit, false, result_id) do return
+
+	if !measure(&job, { action = .Redo, declaration = edit.declaration }, &times[.Redo], allocator) || !job.dirty || job.draft_redo do return
+	if !check_draft_checkpoint(&job, parent) || !check_projection(job.view, edit, true, result_id) do return
+
+	commit := source_view.Request {action = .Commit, declaration = edit.declaration}
+	if in_place do commit.description = "Rename analyzer_registry"
+	if !measure(&job, commit, &times[.Commit], allocator) || job.dirty || job.draft_redo do return
+	current := job.session.current
+	if !check_projection(job.view, edit, true, result_id) do return
+	if in_place {
+		if current != parent || !job.can_amend || string(job.digest[:]) == fixture.pin do return
+		if saved_pin != nil do saved_pin^ = job.digest
+		return times, true
+	}
+	if current == nil || current.parent != parent || parent.preferred != current || job.session.count != 2 do return
+
+	if saved_pin != nil {
+		job.request = {action = .Save, declaration = edit.declaration}
+		// Save publishes a file without replacing the worker projection.
+		_ = source_view.process(&job, allocator)
+		if job.failed || job.saved != current || job.session.current != current do return
+		saved_pin^ = job.digest
+	}
+	return times, true
+}

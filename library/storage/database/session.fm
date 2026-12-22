@@ -1,0 +1,76 @@
+#module database
+
+#import "std:bytes"
+#import "std:collections"
+#import "std:hash/blake3"
+#import "std:memory"
+
+// Start with a zero value. Keep the opening bytes and index immutable until destroy_session.
+Append_Session :: struct {
+	@(private) initial: ^Indexed,
+	@(private) opening: rawptr,
+	@(private) suffixes: collections.Array([]u8),
+	@(private) latest: Indexed,
+}
+
+// Borrow the current index until the next successful commit or destruction.
+session_index :: proc(session: ^Append_Session, initial: ^Indexed) -> ^Indexed {
+	if session.suffixes.count == 0 do return initial
+	return &session.latest
+}
+
+// Release the saved suffixes and latest index. The caller owns the opening bytes and index.
+destroy_session :: proc(session: ^Append_Session, allocator: Allocator) {
+	destroy_indexed(&session.latest, allocator)
+
+	for suffix in session.suffixes.data[:session.suffixes.count] do memory.free_slice(suffix, allocator)
+
+	collections.array_destroy(&session.suffixes)
+	session^ = {}
+}
+
+// Use the same opening pair and allocator throughout the session. Use an allocator that reclaims
+// individual frees. An arena can retain temporary indexes after failed attempts.
+// Prepare suffix and digest with append_indexed on session_index. The caller retains suffix.
+// A successful final write releases the session. Failure keeps the session at its previous index.
+session_commit :: proc(session: ^Append_Session, path: string, parent: []u8, initial: ^Indexed, suffix: []u8, digest: blake3.Digest, allocator: Allocator, final := false) -> Commit_Error {
+	if session == nil || initial == nil || allocator.procedure == nil do return .Invalid
+	if len(parent) == 0 || len(parent) != initial.length || initial.opening != raw_data(parent) do return .Invalid
+	if session.initial != nil && (session.initial != initial || session.opening != initial.opening) do return .Invalid
+	current := session_index(session, initial)
+	if current.length < len(parent) || len(suffix) < HEADER || len(suffix) > MAXIMUM_GENERATION_SIZE || len(suffix) > MAXIMUM_SIZE - current.length do return .Invalid
+	saved := &session.suffixes
+	if final {
+		_, _, verified := verify_suffix(current, suffix, digest)
+		if !verified do return .Invalid
+		result := commit_segments(path, parent, saved.data[:saved.count], current.length, suffix)
+		if result == .None do destroy_session(session, allocator)
+		return result
+	}
+
+	// Advance against the retained copy because live entries can borrow any earlier suffix.
+	retained, error := bytes.clone(suffix, allocator)
+	if error != .None do return .Invalid
+	installed := false
+	defer if !installed do memory.free_slice(retained, allocator)
+	next, valid := advance_indexed(current, retained, digest, allocator)
+	if !valid do return .Invalid
+	defer if !installed do destroy_indexed(&next, allocator)
+	if saved.count == 0 do saved.allocator = allocator
+	if collections.array_reserve(saved, saved.count + 1) != .None do return .Invalid
+	result := commit_segments(path, parent, saved.data[:saved.count], current.length, retained)
+	if result != .None {
+		if saved.count == 0 do collections.array_destroy(saved)
+		return result
+	}
+
+	// Nothing after publication can fail or require another allocation.
+	saved.data[saved.count] = retained
+	saved.count    += 1
+	session.initial = initial
+	session.opening = initial.opening
+	destroy_indexed(&session.latest, allocator)
+	session.latest = next
+	installed      = true
+	return .None
+}

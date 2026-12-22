@@ -1,0 +1,301 @@
+#module structured_snapshot
+
+#import "formula:checker"
+#import "std:bytes"
+#import "std:compress/lz4"
+#import "std:hash/blake3"
+#import "std:lang/source"
+#import "std:lang/source/codec"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:storage/objects"
+#import "std:storage/pack"
+#import "std:testing"
+
+@(test)
+test_syntax_snapshot_replay :: proc(test: ^testing.T) {
+	temporary, folder_error := os.make_directory_temp("", "formula_syntax_snapshot_*")
+	if !testing.expect_value(test, folder_error, .None) do return
+	defer _ = os.remove_all(temporary)
+	// The loader stores normalized paths even when the temporary directory uses backslashes.
+	folder := path.normalize(temporary)
+	if !testing.expect(test, folder != "") do return
+	defer memory.free_string(folder, context.allocator)
+
+	dependency := path.join(folder, "dependency")
+	if !testing.expect_value(test, os.make_directory(dependency), .None) do return
+
+	root_source :: `#module application
+
+math :: #import "./dependency"
+
+EXPECTED :: #config(EXPECTED, 1)
+main :: proc() -> int { return math.first() * 100 + math.second() }
+#assert(EXPECTED == 1120)
+`
+	first_source :: `#module dependency
+
+@(private = "file")
+grow :: proc() -> int { return 11 }
+first :: proc() -> int { return grow() }
+`
+	second_source :: `#module dependency
+
+SAVED_SOURCE :: #load("first.fm")
+RESOURCE :: #load("resource.txt")
+
+grow :: proc(value: int) -> int { return value * 2 }
+second :: proc() -> int { return grow(10) }
+`
+	root_path     := path.join(folder, "main.fm")
+	first_path    := path.join(dependency, "first.fm")
+	second_path   := path.join(dependency, "second.fm")
+	resource_path := path.join(dependency, "resource.txt")
+	if !testing.expect_value(test, os.write_entire_file(root_path, transmute([]u8) string(root_source)), .None) do return
+	if !testing.expect_value(test, os.write_entire_file(first_path, transmute([]u8) string(first_source)), .None) do return
+	if !testing.expect_value(test, os.write_entire_file(second_path, transmute([]u8) string(second_source)), .None) do return
+	if !testing.expect_value(test, os.write_entire_file(resource_path, transmute([]u8) string("!\n")), .None) do return
+
+	snapshot_arena, snapshot_reserved := os.arena_reserve(8 << 20)
+	if !testing.expect(test, snapshot_reserved, "Reserve the snapshot arena") do return
+	defer os.arena_release(snapshot_arena)
+	snapshot: checker.Syntax_Snapshot
+	frozen_graph: checker.Frozen_Syntax
+
+	{
+		arena, reserved := os.arena_reserve(1 << 30)
+		if !testing.expect(test, reserved, "Reserve the text program arena") do return
+		defer os.arena_release(arena)
+		program, created := checker.program_create(&arena)
+		if !testing.expect(test, created, "Create the text program") do return
+		defer checker.program_destroy(&program)
+		program.analysis_disabled = true
+		checker.program_add_define(&program, "EXPECTED", "1120")
+		_, premature := checker.capture_syntax_snapshot(&program, memory.arena_allocator(&snapshot_arena))
+		testing.expect_value(test, premature, false)
+		loaded := checker.load_program(&program, root_path)
+		if !testing.expect(test, loaded, checker.program_error_text(&program, false)) do return
+		captured: bool
+		snapshot, captured = checker.capture_syntax_snapshot(&program, memory.arena_allocator(&snapshot_arena))
+		if !testing.expect(test, captured, "Capture the unchecked program") do return
+		checked := checker.check_program(&program)
+		if !testing.expect(test, checked, checker.program_error_text(&program, false)) do return
+		frozen, frozen_ok := checker.freeze_syntax(&snapshot, &program, folder)
+		if !testing.expect(test, frozen_ok, "Freeze the checked program") do return
+		expect_malformed_frozen_graphs(test, frozen, memory.arena_allocator(&arena))
+		snapshot_allocator   := memory.arena_allocator(&snapshot_arena)
+		packed, copy_failure := bytes.clone(frozen, snapshot_allocator)
+		if !testing.expect_value(test, copy_failure, .None) do return
+		pin := blake3.digest_hex(blake3.hash_bytes(packed))
+		frozen_graph, frozen_ok = checker.read_frozen_syntax(packed, string(pin[:]), snapshot_allocator)
+		if !testing.expect(test, frozen_ok, "Read the packed snapshot") do return
+		if !testing.expect_value(test, program.loaded_file_count, u32(2)) do return
+
+		for loaded in program.loaded_files[:program.loaded_file_count] {
+			relative := "dependency/first.fm" if loaded.path == first_path else "dependency/resource.txt"
+			resource := source.Resource {path = relative, present = true, data = loaded.bytes}
+			encoded, digest, failure := codec.encode_resource(resource, memory.arena_allocator(&arena))
+			if !testing.expect_value(test, failure, .None) do return
+			hex         := blake3.digest_hex(digest)
+			object_path := path.join(folder, "objects", string(hex[:]))
+			if !testing.expect(test, objects.put(object_path, encoded, memory.arena_allocator(&arena))) do return
+			stored := objects.read_bounded(object_path, len(encoded), memory.arena_allocator(&arena))
+			decoded, decode_error := codec.decode_resource(stored, digest)
+			if !testing.expect_value(test, decode_error, .None) do return
+			testing.expect_value(test, decoded.path, relative)
+			testing.expect(test, decoded.present && bytes.equal(decoded.data, loaded.bytes))
+		}
+
+		_, late := checker.capture_syntax_snapshot(&program, memory.arena_allocator(&snapshot_arena))
+		testing.expect_value(test, late, false)
+	}
+
+	for file_path in string.[root_path, first_path, second_path] {
+		if !testing.expect_value(test, os.remove(file_path), .None) do return
+	}
+
+	arena, reserved := os.arena_reserve(1 << 30)
+	if !testing.expect(test, reserved, "Reserve the replay arena") do return
+	defer os.arena_release(arena)
+
+	for packed in bool.[false, false, true] {
+		if packed && !testing.expect_value(test, os.remove(resource_path), .None) do return
+		program, created := checker.program_create(&arena)
+		if !testing.expect(test, created, "Create a fresh replay program") do return
+		defer checker.program_destroy(&program)
+		program.analysis_disabled = true
+		loaded := checker.load_frozen_syntax(&program, &frozen_graph) if packed else checker.load_syntax_snapshot(&program, &snapshot)
+		if !testing.expect(test, loaded, "Load the snapshot without its source files") do return
+		testing.expect_value(test, program.symbol_count, u32(1))
+		testing.expect_value(test, program.loaded_file_count, u32(0))
+		root := program.files[0]
+		testing.expect_value(test, root.path, root_path)
+		testing.expect_value(test, root.ast.source, string(root_source))
+		binding := &program.imports[root.first_import]
+		testing.expect_value(test, binding.alias, "math")
+		testing.expect_value(test, binding.used.load(.Relaxed), u32(0))
+		testing.expect_value(test, program.modules[binding.target_module].file_count, u32(2))
+		checked := checker.check_program(&program)
+		if !testing.expect(test, checked, checker.program_error_text(&program, false)) do return
+
+		if !testing.expect_value(test, program.loaded_file_count, u32(2)) do return
+
+		for loaded_file in program.loaded_files[:program.loaded_file_count] {
+			testing.expect_value(test, transmute(string) loaded_file.bytes, string(first_source) if loaded_file.path == first_path else "!\n")
+		}
+
+		// A later replay must not see a checker's edits to tokens or nodes.
+		root.ast.tokens[0] = {}
+		root.ast.nodes[root.ast.root] = {}
+	}
+}
+
+expect_malformed_frozen_graphs :: proc(test: ^testing.T, data: []u8, allocator: Allocator) {
+	digest := blake3.hash_bytes(data)
+	entries, opened := pack.open_ordered(data, digest, allocator)
+	if !testing.expect(test, opened, "Read the complete pack in file order") do return
+	truncated_pack := data[:len(data) - 1]
+	pin := blake3.digest_hex(blake3.hash_bytes(truncated_pack))
+	_, wrong_pin := checker.read_frozen_syntax(data, string(pin[:]), allocator)
+	testing.expect(test, !wrong_pin, "Reject complete bytes under a different pin")
+	_, accepted := checker.read_frozen_syntax(truncated_pack, string(pin[:]), allocator)
+	testing.expect(test, !accepted, "Reject a truncated pack with a fresh pin")
+
+	program_index := len(entries) - 1
+	group_index   := program_index - 1
+	file_index    := 0
+
+	for file_index < group_index && bytes.unchecked_get_u16_le(entries[file_index].data[6:]) != u16(codec.Metadata.File) {
+		file_index += 1
+	}
+
+	if !testing.expect(test, file_index > 0 && file_index < group_index, "Find the first file metadata") do return
+	expect_inconsistent_metadata(test, entries, allocator)
+	syntax_index := file_index - 1
+	syntax       := entries[syntax_index]
+	decoded, syntax_failure := codec.decode_syntax(syntax.data, syntax.key, allocator)
+	if !testing.expect_value(test, syntax_failure, .None) do return
+	defer codec.destroy_syntax(&decoded, allocator)
+	OBJECT_HEADER :: 16 + blake3.DIGEST_SIZE
+	SYNTAX_HEADER :: 8 * size_of(u32)
+	raw := syntax.data
+	if expanded := int(bytes.unchecked_get_u32_le(raw[12:])); expanded != 0 {
+		buffer, allocation := memory.make_slice_non_zeroed(u8, OBJECT_HEADER + expanded, allocator)
+		if !testing.expect_value(test, allocation, .None) do return
+		_ = copy(buffer[:OBJECT_HEADER], raw[:OBJECT_HEADER])
+		written, valid := lz4.decompress_block(buffer[OBJECT_HEADER:], raw[OBJECT_HEADER:len(raw) - blake3.DIGEST_SIZE])
+		if !testing.expect(test, valid && written == expanded) do return
+		raw = buffer
+	}
+	// A category byte alone leaves the first compact token incomplete.
+	cuts    := int.[OBJECT_HEADER + SYNTAX_HEADER + 1, len(raw) - 1]
+	file    := entries[file_index]
+	group   := entries[group_index]
+	program := entries[program_index]
+
+	for cut, index in cuts {
+		// Renew every address so rejection depends on the truncated syntax payload.
+		shortened, failure := bytes.clone(raw[:cut], allocator)
+		if !testing.expect_value(test, failure, .None) do return
+		bytes.unchecked_put_u64_le(shortened[8:], u64(cut - OBJECT_HEADER))
+		hasher := blake3.init()
+		blake3.update(&hasher, transmute([]u8) "formula source object v1\x00")
+		blake3.update(&hasher, shortened[:16])
+		blake3.update(&hasher, shortened[OBJECT_HEADER:])
+		short_key := blake3.final(&hasher)
+		_ = copy(shortened[16:OBJECT_HEADER], short_key[:])
+		entries[syntax_index]  = {key = short_key, data = shortened}
+		entries[file_index]    = replace_metadata_key(test, .File, file, syntax.key, short_key, allocator)
+		entries[group_index]   = replace_metadata_key(test, .File_Keys, group, file.key, entries[file_index].key, allocator)
+		entries[program_index] = replace_metadata_key(test, .Program, program, group.key, entries[group_index].key, allocator)
+		expect_rejected_frozen_pack(test, entries, allocator,
+			"Reject a truncated frozen token record" if index == 0 else "Reject a truncated frozen node record")
+	}
+}
+
+expect_inconsistent_metadata :: proc(test: ^testing.T, entries: []pack.Entry, allocator: Allocator) {
+	program_index       := len(entries) - 1
+	group_index         := program_index - 1
+	configuration_index := group_index - 5
+	if !testing.expect(test, configuration_index >= 0, "Find the five static records") do return
+	program := entries[program_index]
+	group   := entries[group_index]
+	keys, key_failure := codec.decode_metadata(.File_Keys, group.data, group.key)
+	if !testing.expect_value(test, key_failure, .None) do return
+	payload, program_failure := codec.decode_metadata(.Program, program.data, program.key)
+	if !testing.expect_value(test, program_failure, .None) do return
+	if !testing.expect_value(test, len(payload), 6 * blake3.DIGEST_SIZE + size_of(u32)) ||
+	!testing.expect(test, len(keys) >= 2 * blake3.DIGEST_SIZE, "Capture at least two files in one group") do return
+
+	for shorten in bool.[false, true] {
+		changed, copy_failure := bytes.clone(keys, allocator)
+		if !testing.expect_value(test, copy_failure, .None) do return
+		if shorten {
+			changed = changed[:len(changed) - blake3.DIGEST_SIZE]
+		} else {
+			_ = copy(changed[:blake3.DIGEST_SIZE], keys[blake3.DIGEST_SIZE:2 * blake3.DIGEST_SIZE])
+		}
+		group_data, group_key, encode_failure := codec.encode_metadata(.File_Keys, changed, allocator)
+		if !testing.expect_value(test, encode_failure, .None) do return
+		entries[group_index]   = {key = group_key, data = group_data}
+		entries[program_index] = replace_metadata_key(test, .Program, program, group.key, group_key, allocator)
+		expect_rejected_frozen_pack(test, entries, allocator,
+			"Reject a file key group shorter than the program count" if shorten else "Reject a file key group that aliases a file")
+		entries[group_index]   = group
+		entries[program_index] = program
+	}
+
+	configuration := entries[configuration_index]
+	modules       := entries[configuration_index + 1]
+	entries[configuration_index]     = modules
+	entries[configuration_index + 1] = configuration
+	expect_rejected_frozen_pack(test, entries, allocator, "Reject static metadata outside its required physical order")
+	entries[configuration_index]     = configuration
+	entries[configuration_index + 1] = modules
+
+	configuration_payload, decode_failure := codec.decode_metadata(.Configuration, configuration.data, configuration.key)
+	if !testing.expect_value(test, decode_failure, .None) do return
+	wrong_data, wrong_key, encode_failure := codec.encode_metadata(.Modules, configuration_payload, allocator)
+	if !testing.expect_value(test, encode_failure, .None) do return
+	entries[configuration_index] = {key = wrong_key, data = wrong_data}
+	entries[program_index]       = replace_metadata_key(test, .Program, program, configuration.key, wrong_key, allocator)
+	expect_rejected_frozen_pack(test, entries, allocator, "Reject a correctly addressed record with the wrong metadata kind")
+	entries[configuration_index] = configuration
+	entries[program_index]       = program
+
+	imports_index := configuration_index + 2
+	imports       := entries[imports_index]
+	import_payload, import_failure := codec.decode_metadata(.Imports, imports.data, imports.key)
+	if !testing.expect_value(test, import_failure, .None) do return
+	if !testing.expect(test, len(import_payload) > size_of(u32), "Capture a nonempty import table") do return
+	empty_imports: [size_of(u32)]u8
+	import_data, import_key, import_encode_failure := codec.encode_metadata(.Imports, empty_imports[:], allocator)
+	if !testing.expect_value(test, import_encode_failure, .None) do return
+	entries[imports_index] = {key = import_key, data = import_data}
+	entries[program_index] = replace_metadata_key(test, .Program, program, imports.key, import_key, allocator)
+	expect_rejected_frozen_pack(test, entries, allocator, "Reject an empty import table while files still reference its entries")
+	entries[imports_index] = imports
+	entries[program_index] = program
+}
+
+expect_rejected_frozen_pack :: proc(test: ^testing.T, entries: []pack.Entry, allocator: Allocator, message: string) {
+	packed, encoded := pack.encode(entries, allocator)
+	if !testing.expect(test, encoded, "Pack the changed records with fresh addresses") do return
+	pin         := blake3.digest_hex(blake3.hash_bytes(packed))
+	_, accepted := checker.read_frozen_syntax(packed, string(pin[:]), allocator)
+	testing.expect(test, !accepted, message)
+}
+
+replace_metadata_key :: proc(test: ^testing.T, kind: codec.Metadata, entry: pack.Entry, old, updated: blake3.Digest, allocator: Allocator) -> pack.Entry {
+	payload, failure := codec.decode_metadata(kind, entry.data, entry.key)
+	if !testing.expect_value(test, failure, .None) do return {}
+	offset := bytes.index(payload, old[:])
+	if !testing.expect(test, offset >= 0, "Find the addressed child record") do return {}
+	changed, copy_failure := bytes.clone(payload, allocator)
+	if !testing.expect_value(test, copy_failure, .None) do return {}
+	_ = copy(changed[offset:], updated[:])
+	encoded, digest, encode_failure := codec.encode_metadata(kind, changed, allocator)
+	if !testing.expect_value(test, encode_failure, .None) do return {}
+	return {key = digest, data = encoded}
+}

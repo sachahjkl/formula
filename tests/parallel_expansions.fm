@@ -1,0 +1,143 @@
+#module parallel_expansions
+
+#import "formula:checker"
+#import "formula:commands"
+#import "std:format"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:strings"
+#import "std:testing"
+
+@(test)
+publish_nested_expansions :: proc(test: ^testing.T) {
+	arena, reserved := os.arena_reserve(checker.WS_ARENA_SIZE)
+	if !testing.expect(test, reserved) do return
+	defer os.arena_release(arena)
+	allocator       := memory.arena_allocator(&arena)
+	folder, failure := os.make_directory_temp(".", ".formula-expansions-*", allocator)
+	if !testing.expect_value(test, failure, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	source := strings.builder_make(0, allocator)
+	_, _ = strings.builder_write_string(&source, `#module app
+step :: proc(value: int) -> int { return value + 1 }
+inner :: proc(value: int) -> int #expand { return step(value) }
+outer :: proc(value: int) -> int #expand { return inner(value) }
+identity :: proc(value: $T) -> T { return value }
+before :: proc() -> i32 { return identity(i32(4)) }
+changing :: proc(value: int) -> int {
+	#if #defined(SKIP) { return value }
+	else #if #defined(MORE) { return outer(outer(value)) }
+	else { return outer(value) }
+}
+`)
+
+	for index in 0..<128 {
+		if index == 64 do _, _ = strings.builder_write_string(&source, "middle :: proc() -> i64 { return identity(i64(5)) }\n")
+		_, _ = format.writeln_builder(&source, "caller_{} :: proc(value: int) -> int {{ return outer(value + {}) }}", index, index)
+	}
+
+	_, _ = strings.builder_write_string(&source, `late :: proc(value: int) -> int {
+	result := outer(value)
+	#if #defined(BROKEN) do return result + missing_late_value
+	return result
+}
+main :: proc() -> int { return late(caller_127(changing(2))) }
+`)
+
+	file     := path.join(folder, "main.fm", allocator = allocator)
+	database := path.join(folder, "app.fms", allocator = allocator)
+	if !testing.expect_value(test, os.write_entire_file(file, transmute([]u8) strings.to_string(&source)), os.Error.None) do return
+	compiler, available := os.lookup_env("FORMULA_TEST_BIN")
+	if !testing.expect(test, available) do return
+	output, error := os.process_run({
+			command = {compiler, "source", "freeze", file, "--portable", "--database", "-o", database},
+		}, allocator)
+	if !testing.expect_value(test, error, os.Error.None) || !testing.expect(test, output.exit_code == 0, string(output.stderr_bytes)) do return
+	graph, valid := commands.read_source_database(database, strings.trim_space(string(output.stdout_bytes)), &arena)
+	if !testing.expect(test, valid) do return
+	index, indexed := commands.graph_index(&graph, folder, {}, &arena)
+	if !testing.expect(test, indexed) do return
+
+	for option in string.["", "MORE", "SKIP", "BROKEN", ""] {
+		diagnostic: string
+		reference: []checker.Expand_Instance
+		file_count: u32
+
+		for threads, attempt in int.[1, 16, 16, 1] {
+			scratch, allocated := os.arena_reserve(checker.WS_ARENA_SIZE)
+			if !testing.expect(test, allocated) do return
+			defer os.arena_release(scratch)
+			program, created := checker.program_create(&scratch)
+			if !testing.expect(test, created) do return
+			defer checker.program_destroy(&program)
+			settings, configured := commands.host_settings_make(&scratch, {}, {}, {}, {threads = threads}, {})
+			if !testing.expect(test, configured) do return
+			commands.apply_cli_options(&program, &settings)
+			program.demand_driven = false
+			if !testing.expect(test, checker.load_frozen_syntax(&program, &graph)) do return
+			program.schedule_seed = u64(attempt + 1)
+			if option != "" do checker.program_add_define(&program, option, "true")
+			stats: checker.Semantic_Query_Stats
+			checked := checker.check_frozen(&program, &graph, nil if attempt == 0 else &index, &scratch, &stats)
+			text    := checker.program_error_text(&program, false)
+			if option == "BROKEN" {
+				if !testing.expect(test, !checked && strings.contains(text, "missing_late_value"), text) do return
+				if attempt == 0 do diagnostic, _ = memory.arena_clone_string(&arena, text)
+				else do testing.expect_value(test, text, diagnostic)
+				continue
+			}
+			if !testing.expect(test, checked, text) do return
+			if threads == 1 {
+				testing.expect_value(test, stats.parallel_expansion_bodies, 0)
+				testing.expect_value(test, stats.parallel_expansions, 0)
+			} else {
+				testing.expect(test, stats.parallel_expansion_bodies >= 128)
+				testing.expect(test, stats.parallel_expansions >= 256)
+			}
+			count := 258 if option == "SKIP" else 262 if option == "MORE" else 260
+			if !testing.expect_value(test, int(program.expand_instance_count), count) do return
+			if !testing.expect_value(test, int(program.expand_arg_count), count) do return
+			if attempt == 0 {
+				file_count = program.file_count
+				reference, allocated = memory.arena_allocate_slice(&arena, checker.Expand_Instance, count)
+				if !testing.expect(test, allocated) do return
+			}
+			testing.expect_value(test, program.file_count, file_count)
+
+			for expansion, ordinal in program.expand_instances[:count] {
+				// Local numbers depend on the worker range. All file and argument numbers must match.
+				normalized := expansion
+				normalized.ret_ptr_lid     = 0
+				normalized.first_named_ret = 0
+				if attempt == 0 do reference[ordinal] = normalized
+				else if !testing.expect(test, reference[ordinal] == normalized, "Expansion order or location changed") do return
+				file := program.files[expansion.body_file]
+				testing.expect_value(test, file.place_file, u32(expansion.call_file) + 1)
+				testing.expect_value(test, file.place_token, expansion.call_token)
+				testing.expect_value(test, expansion.arg_count, u32(1))
+				argument := program.expand_args[expansion.first_arg]
+				testing.expect_value(test, argument.arg_file, expansion.call_file)
+				testing.expect_value(test, program.locals[argument.local_id].type_id, checker.TYPE_INT)
+				caller := program.files[expansion.call_file]
+				testing.expect_value(test, caller.node_types[argument.arg_node], checker.TYPE_INT)
+				if !testing.expect(test, expansion.call_node < caller.ast.node_count) do return
+				call := caller.ast.nodes[expansion.call_node]
+				testing.expect(test, call.kind == .Expr_Call)
+				testing.expect_value(test, call.token, expansion.call_token)
+				testing.expect_value(test, caller.node_symbols[expansion.call_node], checker.EXPAND_SYMBOL_BASE + u32(ordinal))
+			}
+
+			edges := 0
+
+			for edge in program.context_calls[:program.context_call_count] {
+				if program.symbols[edge.callee_sym].name != "step" do continue
+				if !testing.expect(test, edges < count / 2) do return
+				testing.expect_value(test, edge.file_index, reference[2 * edges].body_file)
+				edges += 1
+			}
+
+			testing.expect_value(test, edges, count / 2)
+		}
+	}
+}

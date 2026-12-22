@@ -1,0 +1,198 @@
+#module source_view
+
+#import "std:collections"
+#import "std:hash/blake3"
+#import "std:memory"
+#import "std:devenv/workbench"
+#import "std:ui"
+
+@(private)
+Draft_Editor :: struct {
+	number, sent, confirmed, floor: u64,
+	field:       Pending_Field,
+	result:      Draft_Result,
+	pin:         [2 * blake3.DIGEST_SIZE]u8,
+	manual:      collections.Queue(Manual_Draft),
+	lent:        []u8,
+	close_focus: int,
+	force, closing, discard, saved, saved_after_failure: bool,
+}
+
+@(private)
+has_saved_draft :: proc(panel: ^Editor, job: ^Worker) -> bool {
+	return panel.draft.saved || (panel.draft.pin[0] == 0 && job.draft_saved)
+}
+
+@(private)
+draft_changed :: proc(panel: ^Editor) {
+	panel.draft.number += 1
+	panel.draft_notice  = .None
+}
+
+@(private)
+observe_draft_field :: proc(panel: ^Editor, target: u64, edited: bool) {
+	draft := &panel.draft
+	field: Pending_Field
+	if target != 0 do field = { .target, anchor = panel.field.anchor, caret = panel.field.caret }
+	if edited || field != draft.field {
+		draft.field = field
+		draft_changed(panel)
+	}
+}
+
+@(private)
+draft_apply_failed :: proc(job: ^Worker) -> bool {
+	return job.failed && (job.request.action == .Replace || job.request.action == .Rename)
+}
+
+@(private)
+show_confirmed_draft :: proc(panel: ^Editor, job: ^Worker) {
+	panel.draft.saved_after_failure = draft_apply_failed(job)
+	panel.draft_notice = .Saved if panel.draft.saved else .None
+}
+
+@(private)
+accept_draft_result :: proc(panel: ^Editor, job: ^Worker) {
+	if job.draft.outgoing.load(.Acquire) == 0 do return
+	result := job.draft.result
+	job.draft.outgoing.store(0, .Release)
+	draft := &panel.draft
+	if result.number <= draft.floor do return
+	if result.number >= draft.result.number || result.blocked do draft.result = result
+	if result.error == "" {
+		draft.confirmed = result.number
+		if result.pin[0] != 0 {
+			draft.pin   = result.pin
+			draft.saved = result.saved
+			panel.history.refresh = panel.history.open
+		}
+		if result.number == draft.number do draft.force = false
+	}
+	if result.error != "" && (result.number == draft.number || result.blocked) {
+		draft.sent = max(draft.sent, result.number)
+		if result.number == draft.number do draft.force = false
+		if result.blocked do drop_manual_drafts(draft, ~u64(0))
+		panel.draft_notice = .Save_Failed
+	} else if result.error == "" && result.number == draft.number {
+		show_confirmed_draft(panel, job)
+	}
+}
+
+@(private)
+editor_publication_error :: proc(panel: ^Editor, job: ^Worker) -> string {
+	return panel.draft.result.error if panel.draft.result.blocked else job.publication_error
+}
+
+@(private)
+post_draft :: proc(panel: ^Editor, job: ^Worker) {
+	draft := &panel.draft
+	if !job.verified_base || panel.restore_failed do return
+	if job.draft.incoming.load(.Acquire) != 0 do return
+	memory.free_slice(draft.lent, draft.manual.allocator)
+	draft.lent = nil
+	if editor_publication_error(panel, job) != "" {
+		drop_manual_drafts(draft, ~u64(0))
+		return
+	}
+	drop_manual_drafts(draft, max(draft.confirmed, draft.floor))
+	if entry, queued := collections.queue_pop_front(&draft.manual); queued {
+		draft.lent      = entry.bytes
+		draft.sent      = max(draft.sent, entry.input.number)
+		job.draft.input = entry.input
+		job.draft.incoming.store(DRAFT_INPUT, .Release)
+		return
+	}
+	if draft.confirmed == draft.number || (!draft.force && draft.sent == draft.number) do return
+	input := draft_input(panel)
+	input.immediate = draft.force
+	requested      := len(input.description) + len(input.field.text)
+	if requested > job.draft.mailbox.capacity {
+		job.draft.requested = requested
+		job.draft.input     = {number = input.number}
+		job.draft.incoming.store(DRAFT_RESERVE, .Release)
+		return
+	}
+	draft.sent, draft.force = draft.number, false
+	job.draft.input         = copy_draft(job.draft.mailbox.data[:requested], input)
+	job.draft.incoming.store(DRAFT_INPUT, .Release)
+}
+
+// Keep the event loop alive until the latest input is durable or the user discards it.
+request_editor_close :: proc(panel: ^Editor, job: ^Worker) -> bool {
+	if !job.in_place || panel.restore_failed do return true
+	if !panel.waiting && panel.draft.number == panel.draft.confirmed do return true
+	if !panel.draft.closing {
+		panel.draft.closing     = true
+		panel.draft.close_focus = panel.return_focus if panel.return_focus != 0 else panel.last_focus
+		panel.draft.force       = true
+		if !panel.draft.result.blocked do panel.draft.result.error = ""
+	}
+	return false
+}
+
+@(private)
+editor_allow_close :: proc() -> bool {
+	return request_editor_close(&editor, &worker)
+}
+
+@(private)
+close_draft_panel :: proc(state: ^ui.Context, panel: ^Editor, job: ^Worker) {
+	draft   := &panel.draft
+	width   := state.viewport_width
+	theme   := state.theme
+	blocked := editor_publication_error(panel, job)
+	if blocked != "" || (draft.result.error != "" && !draft.force && draft.result.number == draft.number) {
+		caption(state, { 18, 54, width - 18, 90 }, blocked if blocked != "" else draft.result.error, workbench.ink(state, 0xff889c, 0xb32637))
+		if blocked == "" && workbench.tool(state, 90, { 18, 96, 148, 134 }, .Save, "Retry", false, .Raised) {
+			draft.result       = {}
+			panel.draft_notice = .None
+			draft.force        = true
+		}
+		offset := 0 if blocked != "" else 142
+		if workbench.tool(state, 92, { 18 + offset, 96, 200 + offset, 134 }, .Chevron_Left, "Back to editor", false, .Raised) || ui.shortcut(state, .Escape) {
+			draft.closing, draft.force = false, false
+			if panel.history.open do close_history(panel)
+			else do panel.return_focus = draft.close_focus
+		}
+		if workbench.tool(state, 91, { 216 + offset, 96, 418 + offset, 134 }, .Close, "Exit without saving", false, .Danger) do draft.discard = true
+	} else {
+		caption(state, {59, 0, workbench.header_right(state), 54}, "Saving draft…", theme.text)
+	}
+}
+
+// Only projection requests hold the editor until the worker replies.
+editor_step :: proc(state: ^ui.Context, panel: ^Editor, job: ^Worker) -> bool {
+	request := frame(state, panel, job)
+	if (request.action != .Idle && request.action != .Save_Draft) || panel.history.open || panel.data.open do panel.rejected_target = 0
+	if request.action == .History {
+		job.signal.store(HISTORY_SIGNAL, .Release)
+	} else if request.action != .Idle && request.action != .Save_Draft {
+		if job.in_place && (request.action == .Rename || request.action == .Replace) {
+			// The worker can replace its view header but keeps these rows until the next request.
+			panel.pending_source        = read_source(panel, job)
+			panel.pending_source.status = ""
+		}
+		request.input_number = panel.draft.number
+		job.request   = request
+		panel.waiting = true
+		job.signal.store(EDITOR_SIGNAL, .Release)
+	}
+	if !panel.waiting {
+		if !panel.restore_failed && !panel.draft.closing && job.verified_base &&
+		(request.action == .Save_Draft || ui.shortcut(state, .S, {.Ctrl})) {
+			if editor_publication_error(panel, job) == "" {
+				if panel.draft.number == panel.draft.confirmed {
+					if panel.draft.saved do show_confirmed_draft(panel, job)
+				} else if enqueue_manual_draft(panel, state.allocator) do panel.draft.result.error = ""
+				else {
+					panel.draft.result = {number = panel.draft.number, error = "Cannot allocate the draft input."}
+					panel.draft_notice = .Save_Failed
+				}
+			}
+		}
+		if panel.draft.discard do return false
+		post_draft(panel, job)
+		if panel.draft.closing && panel.draft.number == panel.draft.confirmed do return false
+	}
+	return true
+}

@@ -4,7 +4,10 @@
 // `#assert`, procedure groups, default parameters, `Context` construction, and notes.
 
 #import "base:intrinsics"
+source_model :: #import "std:lang/source"
+#import "std:math"
 #import "std:memory"
+#import "std:os"
 #import "std:strings"
 #import "std:threads"
 #import "std:lang/lexer"
@@ -13,7 +16,7 @@
 
 lookup_import :: proc(p: ^Program, file_index: File_Id, alias: string, mark_used: bool = true) -> (mod_index: Module_Id, found: bool) #no_bounds_check {
 	origin := p.files[file_index].origin_file
-	of     := &p.files[origin]
+	of     := p.files[origin]
 	end    := of.first_import + of.import_count
 
 	for i := of.first_import; i < end; i += 1 {
@@ -27,9 +30,8 @@ lookup_import :: proc(p: ^Program, file_index: File_Id, alias: string, mark_used
 
 	return NO_MODULE, false
 }
-MODULE_SYM_INITIAL_BUCKETS :: u32(256)
-MODULE_SYM_MAX_BUCKETS :: u32(1 << 22)
-MODULE_SLOTS_PER_SYMBOL :: u32(2)
+MODULE_SYM_INITIAL_BUCKETS :: 256
+MODULE_SLOTS_PER_SYMBOL :: 2
 ALIAS_MAX_HOPS :: 16
 ASM_MAX_OPERANDS :: 64
 ASM_MAX_GPR_COUNT :: 16
@@ -62,42 +64,77 @@ symbol_name_hash :: proc(name: string) -> u32 #no_bounds_check {
 	return u32(h)
 }
 
-module_sym_hash_rehash :: proc(p: ^Program, mod: ^Module_Info, new_cap: u32) #no_bounds_check {
-	if p.arena == nil || new_cap < MODULE_SYM_INITIAL_BUCKETS do return
-	raw, ok := memory.arena_allocate_bytes(p.arena, int(new_cap) * size_of(Sym_Hash_Slot), align_of(Sym_Hash_Slot))
-	if !ok do return
-	slots := ([^]Sym_Hash_Slot)(raw_data(raw))[:new_cap]
-	mask  := new_cap - 1
-	cur   := mod.first_symbol
-
-	for cur != 0 {
-		s    := &p.symbols[cur]
-		hash := symbol_name_hash(s.name)
-		idx  := hash & mask
-
-		for slots[idx].sid != 0 {
-			idx = (idx + 1) & mask
-		}
-
-		slots[idx] = Sym_Hash_Slot {.hash, sid = cur}
-		cur        = s.next_module_sym
-	}
-
-	mod.sym_hash = slots
+module_reserve_sym_hash :: proc(p: ^Program, module_index: Module_Id, expected_symbols: int) -> bool {
+	mod := &p.modules[module_index]
+	if expected_symbols < int(mod.symbol_count) || expected_symbols >= int(COMPTIME_SYMBOL_BASE) do return false
+	need := expected_symbols * MODULE_SLOTS_PER_SYMBOL
+	if len(mod.sym_hash) >= need do return true
+	capacity := math.next_power_of_two(u64(max(need, MODULE_SYM_INITIAL_BUCKETS)))
+	return module_sym_hash_rehash(p, mod, u32(capacity))
 }
 
-module_reserve_sym_hash :: proc(p: ^Program, module_index: Module_Id, expected_symbols: u32) {
-	if p.arena == nil do return
-	mod  := &p.modules[module_index]
-	cap  := MODULE_SYM_INITIAL_BUCKETS
-	need := expected_symbols * MODULE_SLOTS_PER_SYMBOL
+module_sym_hash_rehash :: proc(p: ^Program, mod: ^Module_Info, bucket_count: u32) -> bool {
+	if p.parallel_mode || p.parent_program != nil || p.table_full do return false
+	capacity := int(bucket_count)
+	if !memory.is_power_of_two(capacity) || capacity < int(mod.symbol_count) * MODULE_SLOTS_PER_SYMBOL ||
+	capacity > int(COMPTIME_SYMBOL_BASE) * MODULE_SLOTS_PER_SYMBOL do return false
 
-	for cap < need && cap < MODULE_SYM_MAX_BUCKETS {
-		cap <<= 1
+	mark      := memory.growing_arena_mark(&p.auxiliary_arena)
+	slots     := memory.growing_arena_allocate_slice(&p.auxiliary_arena, Sym_Hash_Slot, capacity) or_return
+	published := false
+	defer {
+		if !published do memory.growing_arena_reset(&p.auxiliary_arena, mark)
+	}
+	mask    := u32(capacity - 1)
+	current := mod.first_symbol
+	last    := u32(0)
+
+	for _ in 0..<mod.symbol_count {
+		if current == 0 || current >= p.symbol_count do return false
+		symbol := &p.symbols[current]
+		hash   := symbol_name_hash(symbol.name)
+		index  := hash & mask
+
+		for remaining := capacity; remaining > 0 && slots[index].sid != 0; remaining -= 1 {
+			index = (index + 1) & mask
+		}
+
+		if slots[index].sid != 0 do return false
+		slots[index] = Sym_Hash_Slot {.hash, sid = current}
+		last         = current
+		current      = symbol.next_module_sym
 	}
 
-	if u32(len(mod.sym_hash)) >= cap do return
-	module_sym_hash_rehash(p, mod, cap)
+	if current != 0 || last != mod.last_symbol do return false
+	mod.sym_hash = slots
+	published    = true
+	return true
+}
+
+module_symbol_range_fits :: proc(p: ^Program, count: int) -> bool {
+	limit := min(program_table(p, .Symbols).capacity, int(COMPTIME_SYMBOL_BASE))
+	return !p.table_full && p.symbol_count != 0 && count > 0 && entries_fit(p.symbol_count, count, limit)
+}
+
+@(private = "file")
+reserve_module_symbols :: proc(p: ^Program, module_index: Module_Id, count: int) -> bool {
+	if p.parallel_mode || p.parent_program != nil {
+		p.parallel_abort = true
+		return false
+	}
+	if !module_symbol_range_fits(p, count) {
+		program_table_report_full(p, .Symbols, min(program_table(p, .Symbols).capacity, int(COMPTIME_SYMBOL_BASE)))
+		return false
+	}
+	total := int(p.modules[module_index].symbol_count) + count
+	if module_reserve_sym_hash(p, module_index, total) do return true
+	module_symbol_error(p)
+	return false
+}
+
+@(cold)
+module_symbol_error :: proc(p: ^Program) {
+	auxiliary_error(p, p.place_file, p.place_token, "the compiler cannot store the module symbol index", "E8002")
 }
 
 @(private = "file")
@@ -112,44 +149,27 @@ module_link_symbols :: proc(p: ^Program, mod: ^Module_Info, first: u32, count: u
 	mod.symbol_count += count
 }
 
-module_alloc_symbol_hashed :: proc(p: ^Program, module_index: Module_Id, name: string, h: u32, slot: u32 = 0, has_slot: bool = false) -> (sid: u32, sym: ^Symbol_Info) #no_bounds_check {
-	if p.parallel_mode {
-		p.parallel_abort = true
+module_alloc_symbol_hashed :: proc(p: ^Program, module_index: Module_Id, name: string, h: u32, file: File_Id = NO_FILE, token: u32 = 0, private_file: bool = false) -> (sid: u32, sym: ^Symbol_Info) #no_bounds_check {
+	if !reserve_module_symbols(p, module_index, 1) do return 0, nil
+	mod := &p.modules[module_index]
+	// A slot belongs to one generation of the index. Probe only after the last allocation.
+	slot, duplicate := probe_declaration(p, mod, file, name, h, private_file)
+	if slot == NO_INDEX_U32 {
+		module_symbol_error(p)
 		return 0, nil
 	}
-	mod   := &p.modules[module_index]
-	id    := symbol_add(p)
+	if duplicate && file != NO_FILE do report_duplicate_declaration(p, file, token)
+	id := symbol_add(p)
+	if id == 0 || p.table_full do return 0, nil
 	s     := &p.symbols[id]
 	s.name = name
 	s.module_index = module_index
 	module_link_symbols(p, mod, id, 1)
-	if has_slot {
-		mod.sym_hash[slot] = Sym_Hash_Slot {hash = h, sid = id}
-		return id, s
-	}
-	cap := u32(len(mod.sym_hash))
-	if cap == 0 {
-		module_sym_hash_rehash(p, mod, MODULE_SYM_INITIAL_BUCKETS)
-	} else if mod.symbol_count * MODULE_SLOTS_PER_SYMBOL > cap && cap < MODULE_SYM_MAX_BUCKETS {
-		module_sym_hash_rehash(p, mod, cap * 2)
-	} else {
-		mask := cap - 1
-		idx  := h & mask
-
-		for mod.sym_hash[idx].sid != 0 {
-			idx = (idx + 1) & mask
-		}
-
-		mod.sym_hash[idx] = Sym_Hash_Slot {hash = h, sid = id}
-	}
+	mod.sym_hash[slot] = Sym_Hash_Slot {hash = h, sid = id}
 	return id, s
 }
 
 module_add_symbol :: proc(p: ^Program, module_index: Module_Id, info: Symbol_Info) -> u32 {
-	if p.parallel_mode {
-		p.parallel_abort = true
-		return 0
-	}
 	h     := symbol_name_hash(info.name)
 	id, s := module_alloc_symbol_hashed(p, module_index, info.name, h)
 	if id == 0 do return 0
@@ -191,7 +211,7 @@ retire_lifted_procedures :: proc(p: ^Program, file_index: File_Id, node: u32) {
 		stack.count -= 1
 		item        := stack.items[stack.count]
 		if item.node == parser.NO_NODE || u32(item.file) >= p.file_count do continue
-		f    := &p.files[item.file]
+		f    := p.files[item.file]
 		n    := f.ast.nodes[item.node]
 		held := f.node_symbols[item.node]
 		#partial switch n.kind {
@@ -201,7 +221,7 @@ retire_lifted_procedures :: proc(p: ^Program, file_index: File_Id, node: u32) {
 			}
 		case .Expr_Insert, .Stmt_Insert, .Stmt_Comptime_For:
 			if held != 0 && held - 1 < p.file_count {
-				generated := &p.files[held - 1]
+				generated := p.files[held - 1]
 				walk_push(&stack, Retire_Walk_Item {file = File_Id(held - 1), node = generated.ast.nodes[generated.ast.root].a})
 			}
 		case .Expr_Call:
@@ -237,7 +257,7 @@ resolve_symbol_alias :: proc(p: ^Program, sid: u32) -> u32 #no_bounds_check {
 // The declaration that the argument of `#location(name)` names in file `file_index`: `name` or `module.name`. 0 when the
 // argument names no declaration of a module (a local, an expression).
 location_entity_symbol :: proc(p: ^Program, file_index: File_Id, node: u32) -> u32 {
-	f := &p.files[file_index]
+	f := p.files[file_index]
 	n := f.ast.nodes[node]
 	if n.kind == .Expr_Ident {
 		return lookup_module_symbol_in_file(p, f.module_index, file_index, node_tok_text(p, file_index, n.token))
@@ -254,13 +274,17 @@ location_entity_symbol :: proc(p: ^Program, file_index: File_Id, node: u32) -> u
 // its name, and its name when it is a procedure.
 symbol_declaration_place :: proc(p: ^Program, symbol: u32) -> (file: string, line: int, column: int, procedure: string) {
 	s        := &p.symbols[symbol]
-	f        := &p.files[s.file_index]
+	f        := p.files[s.file_index]
 	offset   := f.ast.tokens[f.ast.nodes[s.decl_node].token].start
 	location := file_location_of(p, s.file_index, offset)
 	return f.output_path, int(location.line), int(location.column), s.name if s.kind == .Proc else ""
 }
 
 lookup_module_symbol :: proc(p: ^Program, module_index: Module_Id, name: string) -> u32 #no_bounds_check {
+	return resolve_symbol_alias(p, lookup_module_declaration(p, module_index, name))
+}
+
+lookup_module_declaration :: proc(p: ^Program, module_index: Module_Id, name: string) -> u32 #no_bounds_check {
 	mod := &p.modules[module_index]
 	cap := u32(len(mod.sym_hash))
 	if cap > 0 {
@@ -268,21 +292,23 @@ lookup_module_symbol :: proc(p: ^Program, module_index: Module_Id, name: string)
 		mask := cap - 1
 		idx  := h & mask
 
-		for {
+		for _ in 0..<cap {
 			slot := mod.sym_hash[idx]
 			if slot.sid == 0 do return 0
 			if slot.hash == h {
 				s := &p.symbols[slot.sid]
-				if s.name == name && !s.is_private_file && !s.removed do return resolve_symbol_alias(p, slot.sid)
+				if s.name == name && !s.is_private_file && !s.removed do return slot.sid
 			}
 			idx = (idx + 1) & mask
 		}
+
+		return 0
 	}
 	sid := mod.first_symbol
 
 	for sid != 0 {
 		s := &p.symbols[sid]
-		if s.name == name && !s.is_private_file && !s.removed do return resolve_symbol_alias(p, sid)
+		if s.name == name && !s.is_private_file && !s.removed do return sid
 		sid = s.next_module_sym
 	}
 
@@ -290,6 +316,10 @@ lookup_module_symbol :: proc(p: ^Program, module_index: Module_Id, name: string)
 }
 
 lookup_module_symbol_in_file :: proc(p: ^Program, module_index: Module_Id, file_index: File_Id, name: string) -> u32 #no_bounds_check {
+	return resolve_symbol_alias(p, lookup_file_declaration(p, module_index, file_index, name))
+}
+
+lookup_file_declaration :: proc(p: ^Program, module_index: Module_Id, file_index: File_Id, name: string) -> u32 #no_bounds_check {
 	mod := &p.modules[module_index]
 	cap := u32(len(mod.sym_hash))
 	if cap > 0 {
@@ -298,7 +328,7 @@ lookup_module_symbol_in_file :: proc(p: ^Program, module_index: Module_Id, file_
 		idx       := h & mask
 		pub_match := u32(0)
 
-		for {
+		for _ in 0..<cap {
 			slot := mod.sym_hash[idx]
 			if slot.sid == 0 do break
 			if slot.hash == h {
@@ -306,9 +336,7 @@ lookup_module_symbol_in_file :: proc(p: ^Program, module_index: Module_Id, file_
 				if s.name == name && !s.removed {
 					if s.is_private_file {
 						orig_fi := p.files[file_index].origin_file if int(file_index) < int(p.file_count) else file_index
-						if p.files[s.file_index].origin_file == orig_fi {
-							return resolve_symbol_alias(p, slot.sid)
-						}
+						if p.files[s.file_index].origin_file == orig_fi do return slot.sid
 					} else if pub_match == 0 {
 						pub_match = slot.sid
 					}
@@ -317,7 +345,7 @@ lookup_module_symbol_in_file :: proc(p: ^Program, module_index: Module_Id, file_
 			idx = (idx + 1) & mask
 		}
 
-		if pub_match != 0 do return resolve_symbol_alias(p, pub_match)
+		if pub_match != 0 do return pub_match
 		return 0
 	}
 	orig_fi := p.files[file_index].origin_file if int(file_index) < int(p.file_count) else file_index
@@ -327,18 +355,18 @@ lookup_module_symbol_in_file :: proc(p: ^Program, module_index: Module_Id, file_
 	for sid != 0 {
 		s := &p.symbols[sid]
 		if s.name == name && s.is_private_file && !s.removed && p.files[s.file_index].origin_file == orig_fi {
-			return resolve_symbol_alias(p, sid)
+			return sid
 		}
 		sid = s.next_module_sym
 	}
 
-	return lookup_module_symbol(p, module_index, name)
+	return lookup_module_declaration(p, module_index, name)
 }
 
 // Validates inline `asm` constraints (width match, flag bool result, no duplicate reg) and instruction operand names.
 validate_asm_proc :: proc(p: ^Program, sid: u32) {
 	sym  := p.symbols[sid]
-	f    := &p.files[sym.file_index]
+	f    := p.files[sym.file_index]
 	decl := f.ast.nodes[sym.decl_node]
 	if decl.c == parser.NO_NODE do return
 	body := f.ast.nodes[decl.c]
@@ -537,14 +565,13 @@ make_generated_file :: proc(p: ^Program, module_index: Module_Id, origin_file: F
 		p.parallel_abort = true
 		return NO_FILE, false
 	}
-	if int(p.file_count) >= len(p.files) do return NO_FILE, false
-	gen_fi         = File_Id(program_table_add(p, .Files, &p.file_count))
 	nt_bytes, ok1 := memory.arena_allocate_bytes(p.arena, int(ast.node_count + 1) * size_of(u32), align_of(u32))
 	ns_bytes, ok2 := memory.arena_allocate_bytes(p.arena, int(ast.node_count + 1) * size_of(u32), align_of(u32))
 	if !ok1 || !ok2 do return NO_FILE, false
 	origin_path        := p.files[origin_file].path if u32(origin_file) < p.file_count else "<#insert>"
 	origin_output_path := p.files[origin_file].output_path if u32(origin_file) < p.file_count else "<#insert>"
-	p.files[gen_fi] = Source_File {
+	gen_fi = add_source_file(p) or_return
+	p.files[gen_fi]^ = Source_File {
 		path        = origin_path,
 		output_path = origin_output_path,
 		.module_index,
@@ -567,7 +594,7 @@ make_generated_file :: proc(p: ^Program, module_index: Module_Id, origin_file: F
 inserted_text_kept :: proc(p: ^Program, file_index: File_Id, node: u32, text: string) -> File_Id {
 	held := p.files[file_index].node_symbols[node]
 	if held == 0 || held - 1 >= p.file_count do return NO_FILE
-	inserted := &p.files[held - 1]
+	inserted := p.files[held - 1]
 	if inserted.insert_file != file_index || inserted.insert_token != p.files[file_index].ast.nodes[node].token || inserted.ast.source != text do return NO_FILE
 	return File_Id(held - 1)
 }
@@ -605,7 +632,7 @@ eval_insert_source :: proc(p: ^Program, bc: ^Body_Checker, file_index: File_Id, 
 		orig   := p.files[file_index].origin_file
 		offset := int(val.byte_offset)
 		if val.object_id < p.file_count {
-			cf := &p.files[val.object_id]
+			cf := p.files[val.object_id]
 			if cf.has_code_offset do offset += int(cf.code_offset)
 			orig = cf.origin_file
 		}
@@ -633,7 +660,7 @@ check_proc_defaults :: proc(p: ^Program, sid: u32) {
 			pf.flags += {.Default_Uses_Context}
 		}
 		if def_t != TYPE_INVALID && !types_assignable(p, pf.type_id, def_t) {
-			df := &p.files[pf.file_index]
+			df := p.files[pf.file_index]
 			program_error(p, pf.file_index, df.ast.nodes[pf.default_node].token, "default parameter value type does not match parameter type", "E6052")
 		} else {
 			checker_record_any_coercion(&bc, pf.default_node, pf.type_id, def_t)
@@ -664,8 +691,9 @@ resolve_proc_group_members :: proc(p: ^Program, sid: u32) {
 		return
 	}
 	sym.const_busy = true
+	defer sym.const_busy = false
 	fi   := sym.file_index
-	f    := &p.files[fi]
+	f    := p.files[fi]
 	decl := f.ast.nodes[sym.decl_node]
 
 	// The members collect in a list of the frame, then of the arena past it: a nested group adds its own members to
@@ -691,13 +719,13 @@ resolve_proc_group_members :: proc(p: ^Program, sid: u32) {
 			program_error_named(p, fi, mn.token, "", node_tok_text(p, fi, mn.token), " is not declared", "E6008")
 			suggest_file_name(p, sym.module_index, fi, node_tok_text(p, fi, mn.token))
 		} else if p.symbols[msym].kind == .Proc {
-			if !proc_group_member_room(p, fi, mn.token, &members, member_count, 1) do break
+			if !proc_group_member_room(p, fi, mn.token, &members, member_count, 1) do return
 			members[member_count] = msym
 			member_count         += 1
 		} else if p.symbols[msym].kind == .Proc_Group {
 			resolve_proc_group_members(p, msym)
 			sub := p.symbols[msym]
-			if !proc_group_member_room(p, fi, mn.token, &members, member_count, sub.kind_data.group.member_count) do break
+			if !proc_group_member_room(p, fi, mn.token, &members, member_count, sub.kind_data.group.member_count) do return
 
 			for si in 0..<sub.kind_data.group.member_count {
 				members[member_count] = p.group_members[sub.kind_data.group.first_member + si]
@@ -714,38 +742,22 @@ resolve_proc_group_members :: proc(p: ^Program, sid: u32) {
 	}
 
 	first := p.group_member_count
-	if int(p.group_member_count) + int(member_count) > len(p.group_members) {
-		program_error(p, fi, decl.token, "the procedure groups of the program have more than 16384 members", "E6056")
-		member_count = 0
+	if !reserve_entries(p, &p.group_members, first, int(member_count)) {
+		auxiliary_error(p, fi, decl.token, "the compiler cannot store the procedure group members", "E6056")
+		return
 	}
-
-	for i in 0..<member_count {
-		p.group_members[program_table_add(p, .Group_Members, &p.group_member_count)] = members[i]
-	}
+	_ = copy(p.group_members[first:], members[:member_count])
+	p.group_member_count += member_count
 
 	p.symbols[sid].kind_data.group.first_member = first
 	p.symbols[sid].kind_data.group.member_count = member_count
-	p.symbols[sid].const_busy = false
-	p.symbols[sid].checked    = true
+	p.symbols[sid].checked = true
 }
 
-// Gives `members` room for `added` more after `count`: the list doubles in the arena of the program. Else an error at
-// `token`.
 proc_group_member_room :: proc(p: ^Program, file_index: File_Id, token: u32, members: ^[]u32, count: u32, added: u32) -> bool {
-	if int(count + added) <= len(members^) do return true
-	capacity := len(members^) * 2
-	if capacity < int(count + added) do capacity = int(count + added)
-	raw, ok := memory.arena_allocate_bytes_uninitialized(p.arena, capacity * size_of(u32), align_of(u32))
-	if !ok {
-		program_error(p, file_index, token, "the arena of the checker is exhausted", "E5004")
-		return false
-	}
-	grown := ([^]u32)(raw_data(raw))[:capacity]
-
-	for index in 0..<count do grown[index] = members[index]
-
-	members^ = grown
-	return true
+	if reserve_entries(p, members, count, int(added)) do return true
+	auxiliary_error(p, file_index, token, "the compiler cannot store the procedure group members", "E6056")
+	return false
 }
 
 @(private = "file")
@@ -761,7 +773,7 @@ resolve_foreign_library_list :: proc(p: ^Program, fi: File_Id, declaration: u32,
 		if list.declaration == declaration do return list.paths
 	}
 
-	f := &p.files[fi]
+	f := p.files[fi]
 	import_node     := f.ast.nodes[declaration]
 	list, allocated := memory.arena_allocate(p.arena, Foreign_Library_List)
 	count := int((import_node.b - import_node.token) / 2) + 1
@@ -814,7 +826,7 @@ resolve_foreign_library_list :: proc(p: ^Program, fi: File_Id, declaration: u32,
 
 @(private = "file")
 find_foreign_library_import :: proc(p: ^Program, fi: File_Id, head: u32, alias: string) -> u32 {
-	f := &p.files[fi]
+	f := p.files[fi]
 
 	for declaration := head; declaration != parser.NO_NODE; declaration = f.ast.nodes[declaration].next {
 		n := f.ast.nodes[declaration]
@@ -835,7 +847,7 @@ find_foreign_library_import :: proc(p: ^Program, fi: File_Id, head: u32, alias: 
 
 @(private = "file")
 foreign_block_libraries :: proc(p: ^Program, fi: File_Id, token: u32, lists: ^^Foreign_Library_List) -> (primary: string, paths: []string, ok: bool) {
-	f := &p.files[fi]
+	f := p.files[fi]
 	if int(token) >= len(f.ast.tokens) do return "", nil, true
 	text := node_tok_text(p, fi, token)
 	if f.ast.tokens[token].kind != .String_Literal {
@@ -882,7 +894,7 @@ select_windows_foreign_library :: proc(primary: string, paths: []string, link_na
 
 @(private = "file")
 bind_foreign_libraries :: proc(p: ^Program, fi: File_Id, head: u32) {
-	f := &p.files[fi]
+	f := p.files[fi]
 	is_windows := p.target_os == "Windows"
 	lists: ^Foreign_Library_List
 
@@ -929,32 +941,14 @@ bind_foreign_libraries :: proc(p: ^Program, fi: File_Id, head: u32) {
 }
 
 @(private = "file")
-module_decl_slot :: proc(p: ^Program, mod: ^Module_Info, fi: File_Id, token: u32, name: string, name_hash: u32, is_private_file: bool, registration: ^Module_Registration = nil) -> (slot_index: u32, found: bool) #no_bounds_check {
-	capacity := u32(len(mod.sym_hash))
-	if capacity == 0 {
-		module_sym_hash_rehash(p, mod, MODULE_SYM_INITIAL_BUCKETS)
-		capacity = u32(len(mod.sym_hash))
-	} else if (mod.symbol_count + 1) * MODULE_SLOTS_PER_SYMBOL > capacity && capacity < MODULE_SYM_MAX_BUCKETS {
-		module_sym_hash_rehash(p, mod, capacity * 2)
-		capacity = u32(len(mod.sym_hash))
-	}
-	if capacity == 0 do return 0, false
-	index, duplicate := probe_declaration(p, mod, fi, name, name_hash, is_private_file)
-	if duplicate {
-		if registration == nil do report_duplicate_declaration(p, fi, token)
-		else do registration.has_duplicates = true
-	}
-	return index, true
-}
-
-@(private = "file")
 probe_declaration :: proc(p: ^Program, mod: ^Module_Info, fi: File_Id, name: string, name_hash: u32, is_private_file: bool, stop_symbol: u32 = 0) -> (slot_index: u32, duplicate: bool) #no_bounds_check {
+	if len(mod.sym_hash) == 0 do return NO_INDEX_U32, false
 	mask  := u32(len(mod.sym_hash)) - 1
 	index := name_hash & mask
 	check_duplicate := len(name) > 0 && name != "_"
 	duplicate_found := false
 
-	for {
+	for _ in 0..<len(mod.sym_hash) {
 		slot := mod.sym_hash[index]
 		if slot.sid == 0 || slot.sid == stop_symbol do return index, duplicate_found
 		if check_duplicate && !duplicate_found && slot.hash == name_hash {
@@ -967,6 +961,8 @@ probe_declaration :: proc(p: ^Program, mod: ^Module_Info, fi: File_Id, name: str
 		}
 		index = (index + 1) & mask
 	}
+
+	return NO_INDEX_U32, duplicate_found
 }
 
 @(private = "file")
@@ -980,7 +976,7 @@ report_duplicate_procedures :: proc(p: ^Program, mod: ^Module_Info, first, end: 
 		symbol       := &p.symbols[sid]
 		_, duplicate := probe_declaration(p, mod, symbol.file_index, symbol.name, symbol_name_hash(symbol.name), false, sid)
 		if duplicate {
-			file := &p.files[symbol.file_index]
+			file := p.files[symbol.file_index]
 			report_duplicate_declaration(p, symbol.file_index, file.ast.nodes[symbol.decl_node].token)
 		}
 	}
@@ -1002,19 +998,23 @@ plain_procedure :: proc(node: ^parser.Ast_Node) -> bool {
 }
 
 @(private = "file")
-register_prepared_procedures :: proc(p: ^Program, mi: Module_Id, fi: File_Id, records: []Prepared_Procedure, registration: ^Module_Registration) -> bool #no_bounds_check {
-	f     := &p.files[fi]
-	mod   := &p.modules[mi]
-	count := u32(len(records))
-	first: u32
+register_prepared_procedures :: proc(p: ^Program, mi: Module_Id, fi: File_Id, records: []source_model.Procedure_Record, registration: ^Module_Registration) -> bool #no_bounds_check {
+	f   := p.files[fi]
+	mod := &p.modules[mi]
+	if len(records) == 0 do return false
+	first := p.symbol_count
 	if registration == nil {
-		capacity := u32(len(mod.sym_hash))
-		if p.parallel_mode || (mod.symbol_count + count) * MODULE_SLOTS_PER_SYMBOL > capacity || int(p.symbol_count) + len(records) > CAP_SYMBOLS do return false
-		first = symbol_add(p, count)
+		program_set_place(p, fi, records[0].token)
+		if !reserve_module_symbols(p, mi, len(records)) do return false
+		program_table_commit_range(p, .Symbols, 0, int(first) + len(records))
+		if p.table_full do return false
 	} else {
-		first = registration.next_symbol
-		registration.next_symbol += count
+		total := int(mod.symbol_count) + len(records)
+		first  = registration.next_symbol
+		if !entries_fit(first, len(records), int(registration.end_symbol)) ||
+		total > int(registration.symbol_count) || total * MODULE_SLOTS_PER_SYMBOL > len(mod.sym_hash) do return false
 	}
+	count := u32(len(records))
 
 	source := f.ast.source
 	mask   := u32(len(mod.sym_hash)) - 1
@@ -1027,7 +1027,23 @@ register_prepared_procedures :: proc(p: ^Program, mi: Module_Id, fi: File_Id, re
 		name := source[record.name_start:record.name_start + record.name_length]
 		slot := record.name_hash & mask
 		if mod.sym_hash[slot].sid != 0 {
-			slot, _ = module_decl_slot(p, mod, fi, record.token, name, record.name_hash, false, registration)
+			duplicate      := false
+			slot, duplicate = probe_declaration(p, mod, fi, name, record.name_hash, false)
+			if slot == NO_INDEX_U32 {
+				// A damaged index can contradict its count. Discard only this unpublished run.
+				for &entry in mod.sym_hash {
+					if entry.sid >= first && entry.sid < sid do entry = {}
+				}
+
+				for previous in records[:index] do f.node_symbols[previous.declaration] = 0
+
+				if registration == nil do module_symbol_error(p)
+				return false
+			}
+			if duplicate {
+				if registration == nil do report_duplicate_declaration(p, fi, record.token)
+				else do registration.has_duplicates = true
+			}
 		}
 		mod.sym_hash[slot] = Sym_Hash_Slot {hash = record.name_hash, .sid}
 		symbol     := &p.symbols[sid]
@@ -1040,10 +1056,12 @@ register_prepared_procedures :: proc(p: ^Program, mi: Module_Id, fi: File_Id, re
 	module_link_symbols(p, mod, first, count)
 	token := records[len(records) - 1].token
 	if registration == nil {
+		p.symbol_count = first + count
 		program_set_place(p, fi, token)
 		record_procedure_run(&p.plain_procedures, first, p.symbol_count)
 		if small do record_procedure_run(&p.small_body_roots, first, p.symbol_count)
 	} else {
+		registration.next_symbol = first + count
 		if !small do registration.skip_body_range = true
 		registration.last_file  = fi
 		registration.last_token = token
@@ -1052,29 +1070,30 @@ register_prepared_procedures :: proc(p: ^Program, mi: Module_Id, fi: File_Id, re
 }
 
 // Registers a linked list of top-level declarations in `fi` into module `mi`.
-register_decl_list :: proc(p: ^Program, mi: Module_Id, fi: File_Id, head: u32, prepared_chunks: [][]Prepared_Procedure = nil, registration: ^Module_Registration = nil) #no_bounds_check {
-	f   := &p.files[fi]
-	mod := &p.modules[mi]
+register_decl_list :: proc(p: ^Program, mi: Module_Id, fi: File_Id, head: u32, prepared_chunks: [][]source_model.Procedure_Record = nil, registration: ^Module_Registration = nil) #no_bounds_check {
+	f := p.files[fi]
 	has_foreign_libraries := false
 	decl     := head
 	prepared := prepared_chunks
 
 	for decl != parser.NO_NODE {
 		if registration == nil && p.table_full do return
-		if len(prepared) != 0 && decl == prepared[0][0].declaration {
+		if len(prepared) != 0 && len(prepared[0]) != 0 && decl == prepared[0][0].declaration {
 			records := prepared[0]
 			prepared = prepared[1:]
 			if register_prepared_procedures(p, mi, fi, records, registration) {
 				decl = f.ast.nodes[records[len(records) - 1].declaration].next
 				continue
 			}
+			if registration != nil do registration.failed = true
+			return
 		}
 		n := &f.ast.nodes[decl]
 		if registration != nil {
 			// Planning admits only imports and plain procedures outside prepared chunks.
 			if n.kind != .Decl_Import {
 				name := f.ast.tokens[n.token]
-				record := Prepared_Procedure {
+				record := source_model.Procedure_Record {
 					declaration = decl,
 					token       = n.token,
 					name_start  = name.start,
@@ -1083,7 +1102,10 @@ register_decl_list :: proc(p: ^Program, mi: Module_Id, fi: File_Id, head: u32, p
 					span_start  = n.span_start,
 					span_end    = n.span_end,
 				}
-				_ = register_prepared_procedures(p, mi, fi, (&record)[:1], registration)
+				if !register_prepared_procedures(p, mi, fi, (&record)[:1], registration) {
+					registration.failed = true
+					return
+				}
 			}
 			registration.last_file  = fi
 			registration.last_token = n.token
@@ -1120,26 +1142,24 @@ register_decl_list :: proc(p: ^Program, mi: Module_Id, fi: File_Id, head: u32, p
 		is_priv      := (n.flags & parser.NODE_FLAG_PRIVATE) != 0
 		is_priv_file := (n.flags & parser.NODE_FLAG_PRIVATE_FILE) != 0
 		dname        := ""
-		dhash        := u32(0)
-		insert_slot  := u32(0)
-		has_slot     := false
-		notes        := parser.NO_NODE
+		sid: u32
+		s: ^Symbol_Info
+		notes := parser.NO_NODE
 		if nk == .Decl_Struct || nk == .Decl_Enum || nk == .Decl_Union || nk == .Decl_Bit_Field || nk == .Decl_Distinct || nk == .Decl_Const || nk == .Decl_Var || nk == .Decl_Proc || nk == .Decl_Proc_Group {
 			if n.attribute_metadata != parser.NO_NODE do notes = parser.attribute_notes(f.ast.nodes, n.attribute_metadata)
 			if notes != parser.NO_NODE do p.has_decl_notes = true
 			if notes != parser.NO_NODE && notes_mark_identity(p, fi, notes) && (nk != .Decl_Const || mi != 0) {
 				program_error(p, fi, n.token, "`@(identity)` marks a constant of the root module", "E6062")
 			}
-			dtok := f.ast.tokens[n.token]
-			dname = f.ast.source[dtok.start:dtok.start + dtok.length]
-			dhash = symbol_name_hash(dname)
-			insert_slot, has_slot = module_decl_slot(p, mod, fi, n.token, dname, dhash, is_priv_file)
+			dtok  := f.ast.tokens[n.token]
+			dname  = f.ast.source[dtok.start:dtok.start + dtok.length]
+			sid, s = module_alloc_symbol_hashed(p, mi, dname, symbol_name_hash(dname), fi, n.token, is_priv_file)
+			if sid == 0 do return
 		}
 		if nk == .Decl_Var || nk == .Decl_Proc_Group {
 			if builtin_type_name(dname) do p.declares_builtin_type_name = true
 		}
 		if nk == .Decl_Proc {
-			sid, s := module_alloc_symbol_hashed(p, mi, dname, dhash, insert_slot, has_slot)
 			register_proc_symbol(f, fi, decl, n.span_start, n.span_end, sid, s, &p.declares_builtin_type_name)
 			if plain_procedure(&f.ast.nodes[decl]) {
 				record_procedure_run(&p.plain_procedures, sid, sid + 1)
@@ -1193,7 +1213,6 @@ register_decl_list :: proc(p: ^Program, mi: Module_Id, fi: File_Id, head: u32, p
 					span_start   = n.span_start,
 					span_end     = n.span_end,
 				}, n.token)
-			sid, s      := module_alloc_symbol_hashed(p, mi, dname, dhash, insert_slot, has_slot)
 			s.kind       = .Type
 			s.file_index = fi
 			s.decl_node  = decl
@@ -1222,7 +1241,6 @@ register_decl_list :: proc(p: ^Program, mi: Module_Id, fi: File_Id, head: u32, p
 				p.has_const_decls = true
 			}
 			if sk != .Type && builtin_type_name(dname) do p.declares_builtin_type_name = true
-			sid, s := module_alloc_symbol_hashed(p, mi, dname, dhash, insert_slot, has_slot)
 			if mi == 0 && notes != parser.NO_NODE && notes_mark_identity(p, fi, notes) {
 				if p.identity_symbol != 0 {
 					program_error(p, fi, n.token, "a program has one constant marked `@(identity)`", "E6064")
@@ -1240,7 +1258,6 @@ register_decl_list :: proc(p: ^Program, mi: Module_Id, fi: File_Id, head: u32, p
 			f.node_symbols[decl] = sid
 		} else if nk == .Decl_Var {
 			p.has_global_decls = true
-			sid, s      := module_alloc_symbol_hashed(p, mi, dname, dhash, insert_slot, has_slot)
 			s.kind       = .Global
 			s.file_index = fi
 			s.decl_node  = decl
@@ -1252,7 +1269,6 @@ register_decl_list :: proc(p: ^Program, mi: Module_Id, fi: File_Id, head: u32, p
 			f.node_symbols[decl] = sid
 		} else if nk == .Decl_Proc_Group {
 			p.has_proc_group_decls = true
-			sid, s      := module_alloc_symbol_hashed(p, mi, dname, dhash, insert_slot, has_slot)
 			s.kind       = .Proc_Group
 			s.file_index = fi
 			s.decl_node  = decl
@@ -1307,6 +1323,7 @@ register_decl_list :: proc(p: ^Program, mi: Module_Id, fi: File_Id, head: u32, p
 								span_start         = fn.span_start,
 								span_end = fn.span_end,
 							})
+						if fsid == 0 do return
 						f.node_symbols[fcur] = fsid
 					} else {
 						p.has_global_decls = true
@@ -1323,6 +1340,7 @@ register_decl_list :: proc(p: ^Program, mi: Module_Id, fi: File_Id, head: u32, p
 								span_start      = fn.span_start,
 								span_end        = fn.span_end,
 							})
+						if fsid == 0 do return
 						f.node_symbols[fcur] = fsid
 					}
 				}
@@ -1338,11 +1356,11 @@ register_decl_list :: proc(p: ^Program, mi: Module_Id, fi: File_Id, head: u32, p
 
 // Registers all non-insert top-level declarations in `fi` into module `mi`.
 register_file_decls :: proc(p: ^Program, mi: Module_Id, fi: File_Id, registration: ^Module_Registration = nil) {
-	f        := &p.files[fi]
+	f        := p.files[fi]
 	prepared := f.prepared_procedures if f.origin_file == fi else nil
 	f.prepared_procedures = nil
 	register_decl_list(p, mi, fi, f.ast.nodes[f.ast.root].a, prepared, registration)
-	if registration != nil do return
+	if registration != nil || p.table_full do return
 	if p.modules[mi].path == "base:compiler" && lookup_module_symbol(p, mi, "HAS_SIMD") == 0 {
 		_ = module_add_symbol(p, mi, Symbol_Info {
 				name       = "HAS_SIMD",
@@ -1357,7 +1375,7 @@ register_file_decls :: proc(p: ^Program, mi: Module_Id, fi: File_Id, registratio
 }
 
 expand_decl_when_list :: proc(p: ^Program, mi: Module_Id, fi: File_Id, head: u32, allow_defer: bool) -> bool {
-	f       := &p.files[fi]
+	f       := p.files[fi]
 	changed := false
 	cur     := head
 
@@ -1375,7 +1393,7 @@ expand_decl_when_list :: proc(p: ^Program, mi: Module_Id, fi: File_Id, head: u32
 }
 
 expand_decl_when_node :: proc(p: ^Program, mi: Module_Id, fi: File_Id, node: u32, allow_defer: bool) -> bool {
-	f := &p.files[fi]
+	f := p.files[fi]
 	n := f.ast.nodes[node]
 	if n.kind != .Decl_When do return false
 	if f.node_symbols[node] == 1 {
@@ -1434,7 +1452,7 @@ expand_decl_when_node :: proc(p: ^Program, mi: Module_Id, fi: File_Id, node: u32
 }
 
 expand_decl_wave_list :: proc(p: ^Program, mi: Module_Id, fi: File_Id, head: u32) -> bool {
-	f := &p.files[fi]
+	f := p.files[fi]
 	expanded_any := false
 	cur := head
 
@@ -1491,7 +1509,7 @@ expand_decl_wave_list :: proc(p: ^Program, mi: Module_Id, fi: File_Id, head: u32
 }
 
 check_unexpanded_inserts_in_list :: proc(p: ^Program, fi: File_Id, head: u32) {
-	f    := &p.files[fi]
+	f    := p.files[fi]
 	decl := head
 
 	for decl != parser.NO_NODE {
@@ -1528,7 +1546,7 @@ assert_failure_message :: proc(p: ^Program, fi: File_Id, message_node: u32) -> s
 // Follow only value dependencies that the restricted check can identify.
 restricted_value_blocked :: proc(p: ^Program, file: File_Id, node: u32, depth: u32 = 0) -> bool {
 	if !p.no_project_execution || node == parser.NO_NODE || depth >= parser.EXPRESSION_NEST_LIMIT do return false
-	source     := &p.files[file]
+	source     := p.files[file]
 	expression := source.ast.nodes[node]
 	next_depth := depth + 1
 	#partial switch expression.kind {
@@ -1627,7 +1645,7 @@ check_static_assertion :: proc(p: ^Program, file: File_Id, node: u32, body: ^Bod
 }
 
 check_assert_decls_in_list :: proc(p: ^Program, fi: File_Id, head: u32) {
-	f    := &p.files[fi]
+	f    := p.files[fi]
 	decl := head
 
 	for decl != parser.NO_NODE {
@@ -1647,7 +1665,7 @@ check_assert_decls_in_list :: proc(p: ^Program, fi: File_Id, head: u32) {
 
 run_top_level_runs_in_list :: proc(p: ^Program, fi: File_Id, head: u32) {
 	if p.impure_mode || p.no_project_execution do return
-	f    := &p.files[fi]
+	f    := p.files[fi]
 	decl := head
 
 	for decl != parser.NO_NODE {
@@ -1673,7 +1691,7 @@ context_default_source :: proc(p: ^Program, file: File_Id) -> Context_Default_So
 }
 
 collect_add_context_in_list :: proc(p: ^Program, fi: File_Id, head: u32, add_files: ^[ADD_CONTEXT_CAPACITY]File_Id, add_nodes: ^[ADD_CONTEXT_CAPACITY]u32, add_types: ^[ADD_CONTEXT_CAPACITY]Type_Id, add_count: ^u32, system_count: ^u32) {
-	f      := &p.files[fi]
+	f      := p.files[fi]
 	system := context_default_source(p, fi) != .Program
 	decl   := head
 
@@ -1706,7 +1724,7 @@ collect_add_context_in_list :: proc(p: ^Program, fi: File_Id, head: u32, add_fil
 
 // The procedure that the default `default` names, or 0: the default of the system names `report` of its module.
 context_default_procedure :: proc(p: ^Program, default: Context_Default) -> u32 {
-	f := &p.files[default.file_index]
+	f := p.files[default.file_index]
 	if default.value_node == parser.NO_NODE || f.ast.nodes[default.value_node].kind != .Expr_Ident do return 0
 	symbol := lookup_module_symbol_in_file(p, f.module_index, default.file_index, node_tok_text(p, default.file_index, f.ast.nodes[default.value_node].token))
 	return symbol if symbol < p.symbol_count && p.symbols[symbol].kind == .Proc else 0
@@ -1740,7 +1758,7 @@ build_context_type :: proc(p: ^Program) {
 	system_count := u32(0)
 
 	for fi := u32(0); fi < p.file_count; fi += 1 {
-		f := &p.files[fi]
+		f := p.files[fi]
 		if p.modules[f.module_index].is_intrinsics do continue
 		if !f.has_decl_add_context && !f.has_decl_when do continue
 		collect_add_context_in_list(p, File_Id(fi), f.ast.nodes[f.ast.root].a, &add_files, &add_nodes, &add_types, &add_count, &system_count)
@@ -1850,7 +1868,7 @@ build_context_type :: proc(p: ^Program) {
 // True when the notes of a declaration hold `@(identity)`, the mark of the identity of the program
 // (src/md/features/program_identity.md): a note of the compiler, which `eval_note_list` does not evaluate.
 notes_mark_identity :: proc(p: ^Program, file_index: File_Id, note_head: u32) -> bool {
-	f := &p.files[file_index]
+	f := p.files[file_index]
 
 	for note := note_head; note != parser.NO_NODE; note = f.ast.nodes[note].next {
 		if note_is_identity(p, file_index, note) do return true
@@ -1861,7 +1879,7 @@ notes_mark_identity :: proc(p: ^Program, file_index: File_Id, note_head: u32) ->
 
 // True when the note `note` is `@(identity)`.
 note_is_identity :: proc(p: ^Program, file_index: File_Id, note: u32) -> bool {
-	f := &p.files[file_index]
+	f := p.files[file_index]
 	expression := f.ast.nodes[note].a
 	return expression != parser.NO_NODE && f.ast.nodes[expression].kind == .Expr_Ident && node_tok_text(p, file_index, f.ast.nodes[expression].token) == "identity"
 }
@@ -1874,7 +1892,7 @@ eval_note_list :: proc(p: ^Program, file_index: File_Id, note_head: u32, active_
 		p.parallel_abort = true
 		return 0, 0
 	}
-	f := &p.files[file_index]
+	f := p.files[file_index]
 	notes_storage: [64]Comptime_Note
 	temp_notes := notes_storage[:]
 	temp_count := u32(0)
@@ -1883,18 +1901,9 @@ eval_note_list :: proc(p: ^Program, file_index: File_Id, note_head: u32, active_
 
 	for cur != parser.NO_NODE {
 		nn := f.ast.nodes[cur]
-		if int(temp_count) >= len(temp_notes) {
-			new_cap := len(temp_notes) * 2
-			raw, ok := memory.arena_allocate_bytes(p.arena, new_cap * size_of(Comptime_Note), align_of(Comptime_Note))
-			if !ok {
-				program_error(p, file_index, nn.token, "failed to allocate declaration notes buffer", "E5004")
-				break
-			}
-			next := ([^]Comptime_Note)(raw_data(raw))[:new_cap]
-
-			for i in u32(0)..<temp_count do next[i] = temp_notes[i]
-
-			temp_notes = next
+		if !reserve_entries(p, &temp_notes, temp_count, 1) {
+			auxiliary_error(p, file_index, nn.token, "the compiler cannot store the compile-time notes", "E6072")
+			return 0, 0
 		}
 		expr   := nn.a
 		at_tok := nn.token
@@ -1935,11 +1944,8 @@ eval_note_list :: proc(p: ^Program, file_index: File_Id, note_head: u32, active_
 				comptime_error_report(p, &nev)
 				continue
 			}
-			cid := comptime_commit_value(p, &nev, val)
-			if cid == 0 {
-				comptime_commit_error(p, &nev, file_index, at_tok)
-				continue
-			}
+			cid := comptime_commit_value(p, val)
+			if cid == 0 do return 0, 0
 			temp_notes[temp_count] = Comptime_Note {
 				type_id = marker_tid,
 				.file_index,
@@ -1966,11 +1972,8 @@ eval_note_list :: proc(p: ^Program, file_index: File_Id, note_head: u32, active_
 		}
 		val         = comptime_coerce(&nev, val, concrete_t, file_index, at_tok)
 		val.type_id = concrete_t
-		cid        := comptime_commit_value(p, &nev, val)
-		if cid == 0 {
-			comptime_commit_error(p, &nev, file_index, at_tok)
-			continue
-		}
+		cid        := comptime_commit_value(p, val)
+		if cid == 0 do return 0, 0
 		// A note can hold a procedure, which `f.note(T)` of `#for` gives to the code.
 		run_value_record(p, 0, concrete_t, cid)
 		temp_notes[temp_count] = Comptime_Note {
@@ -1983,11 +1986,12 @@ eval_note_list :: proc(p: ^Program, file_index: File_Id, note_head: u32, active_
 	}
 
 	if temp_count == 0 do return 0, 0
-	if int(p.comptime_note_count + temp_count) > len(p.comptime_notes) {
-		program_error(p, file_index, error_place_node(note_head), "compile-time note table exhausted", "E6072")
+	first := p.comptime_note_count
+	if !reserve_entries(p, &p.comptime_notes, first, int(temp_count)) {
+		auxiliary_error(p, file_index, error_place_node(note_head), "the compiler cannot store the compile-time notes", "E6072")
 		return 0, 0
 	}
-	first := program_table_add(p, .Comptime_Notes, &p.comptime_note_count, temp_count)
+	p.comptime_note_count += temp_count
 
 	for i in u32(0)..<temp_count {
 		p.comptime_notes[first + i] = temp_notes[i]
@@ -2038,13 +2042,14 @@ ensure_type_notes :: proc(p: ^Program, tid: Type_Id, active_ev: ^Comptime_Eval) 
 		vc := p.types[tid].field_count
 
 		for i in u32(0)..<vc {
-			ev_item := &p.enum_values[fv + i]
+			index   := fv + i
+			ev_item := p.enum_values[index]
 			if !ev_item.notes_evaluated {
-				ev_item.notes_evaluated = true
+				p.enum_values[index].notes_evaluated = true
 				if ev_item.note_list != parser.NO_NODE {
-					first, count      := eval_note_list(p, ev_item.note_file, ev_item.note_list, active_ev)
-					ev_item.first_note = first
-					ev_item.note_count = count
+					first, count := eval_note_list(p, ev_item.note_file, ev_item.note_list, active_ev)
+					p.enum_values[index].first_note = first
+					p.enum_values[index].note_count = count
 				}
 			}
 		}
@@ -2083,8 +2088,6 @@ ensure_symbol_notes :: proc(p: ^Program, sid: u32, active_ev: ^Comptime_Eval) {
 
 PASS2_MIN_PARALLEL_PROCS :: 256
 PASS2_BATCH_PROCS :: u32(64)
-PASS2_FIELD_SLAB_SIZE :: u32(1024)
-PASS2_PENDING_CAP :: 4096
 PASS2_PENDING_TYPE_BASE :: Type_Id(0x4000_0000)
 
 Pass2_Pending_Kind :: enum u8 {
@@ -2098,48 +2101,37 @@ Pass2_Pending_Type :: struct {
 	elem:     Type_Id,
 }
 
-Pass2_Return :: struct #raw_union {
-	type_id:    Type_Id,
-	tuple_size: u32,
+// Each field on the parallel path can introduce at most one pending type.
+@(private = "file")
+Pass2_Pending_Types :: struct {
+	entries: [MAX_PROC_PARAMS + MAX_PROC_RETURNS]Pass2_Pending_Type,
+	count:   u32,
 }
 
 Pass2_Proc_Result :: struct {
-	deferred:      bool,
-	worker_idx:    u8,
-	is_c_vararg:   bool,
-	is_noreturn:   bool,
-	param_count:   u16,
-	ret_count:     u16,
-	abi_id:        Abi_Id,
-	first_field:   u32,
-	output:        Pass2_Return,
-	tuple_align:   u32,
-	pending_start: u16,
-	pending_count: u16,
-	no_notes:      bool,
-	calling_convention: Calling_Convention,
-	is_pure: bool,
+	fields:      []Field_Info,
+	pending:     []Pass2_Pending_Type,
+	deferred:    bool,
+	is_c_vararg: bool,
+	is_noreturn: bool,
+	param_count: u16,
+	ret_count:   u16,
+	abi_id:      Abi_Id,
+	tuple_size:  u32,
+	tuple_align: u32,
+	no_notes:    bool,
+	has_default_param:       bool,
+	has_param_notes:         bool,
 	has_default_expressions: bool,
 }
 
-#assert(PASS2_PENDING_CAP <= 65535)
-#assert(size_of(Pass2_Proc_Result) == 32)
-
 Pass2_Proc_Worker :: struct {
-	worker_idx: u8,
+	temporary:  memory.Growing_Arena,
 	wp:         Program,
 	proc_sids:  []u32,
 	sched_idx:  []u32,
 	results:    []Pass2_Proc_Result,
 	next_index: ^Atomic(u32),
-	next_field: ^Atomic(u32),
-	field_cur:  u32,
-	field_end:  u32,
-	field_max:  u32,
-	pending_types:     []Pass2_Pending_Type,
-	pending_count:     u32,
-	has_default_param: bool,
-	has_param_notes:   bool,
 }
 
 @(private = "file")
@@ -2150,7 +2142,7 @@ signature_pending :: proc(symbol: ^Symbol_Info) -> bool #expand {
 resolve_single_proc_decl :: proc(p: ^Program, sid: u32) {
 	sym := &p.symbols[sid]
 	if !signature_pending(sym) do return
-	f        := &p.files[sym.file_index]
+	f        := p.files[sym.file_index]
 	n        := f.ast.nodes[sym.decl_node]
 	abi_expr := parser.attribute_abi_expr(f.ast.nodes, n.attribute_metadata)
 	if sym.is_foreign {
@@ -2181,75 +2173,47 @@ resolve_single_proc_decl :: proc(p: ^Program, sid: u32) {
 	}
 }
 
-pass2_resolve_type_or_pending :: proc(wp: ^Program, w: ^Pass2_Proc_Worker, file_index: File_Id, node: u32) -> Type_Id {
-	if node == parser.NO_NODE do return TYPE_INVALID
-	f := &wp.files[file_index]
-	n := &f.ast.nodes[node]
-	if n.kind == .Type_Pointer && (n.flags & parser.NODE_FLAG_VOLATILE) == 0 && n.a != parser.NO_NODE {
-		wp.in_pointer_type_depth += 1
-		elem := resolve_type_node(wp, file_index, n.a)
-		wp.in_pointer_type_depth -= 1
-		if wp.parallel_abort || wp.error_count > 0 || elem == TYPE_INVALID do return TYPE_INVALID
-		if wp.has_scope_type_ref && type_contains_scope(wp, elem) {
-			wp.parallel_abort = true
-			return TYPE_INVALID
-		}
-		is_multi := (n.flags & parser.NODE_FLAG_MULTI_POINTER) != 0
-		if u32(elem) < wp.type_count {
-			cached := wp.types[elem].multi_ptr_type if is_multi else wp.types[elem].ptr_type
-			if cached != TYPE_INVALID do return cached
-		}
-		if int(w.pending_count) >= len(w.pending_types) {
-			wp.parallel_abort = true
-			return TYPE_INVALID
-		}
-		pidx := w.pending_count
-		w.pending_types[pidx] = Pass2_Pending_Type {kind = .Pointer, .is_multi, .elem}
-		w.pending_count      += 1
-		return PASS2_PENDING_TYPE_BASE + Type_Id(pidx)
+@(private = "file")
+pass2_pending_add :: proc(program: ^Program, pending: ^Pass2_Pending_Types, entry: Pass2_Pending_Type) -> Type_Id {
+	index := pending.count
+	if int(index) >= len(pending.entries) {
+		program.parallel_abort = true
+		return TYPE_INVALID
 	}
-	if n.kind == .Type_Slice && (n.flags & parser.NODE_FLAG_SOA) == 0 && n.a != parser.NO_NODE {
-		wp.in_pointer_type_depth += 1
-		elem := resolve_type_node(wp, file_index, n.a)
-		wp.in_pointer_type_depth -= 1
-		if wp.parallel_abort || wp.error_count > 0 || elem == TYPE_INVALID do return TYPE_INVALID
-		if wp.has_scope_type_ref && type_contains_scope(wp, elem) {
-			wp.parallel_abort = true
-			return TYPE_INVALID
-		}
-		if u32(elem) < wp.type_count && wp.types[elem].slice_type != TYPE_INVALID {
-			return wp.types[elem].slice_type
-		}
-		if int(w.pending_count) >= len(w.pending_types) {
-			wp.parallel_abort = true
-			return TYPE_INVALID
-		}
-		pidx := w.pending_count
-		w.pending_types[pidx] = Pass2_Pending_Type {kind = .Slice, .elem}
-		w.pending_count      += 1
-		return PASS2_PENDING_TYPE_BASE + Type_Id(pidx)
-	}
-	return resolve_type_node(wp, file_index, node)
+	pending.entries[index] = entry
+	pending.count         += 1
+	return PASS2_PENDING_TYPE_BASE + Type_Id(index)
 }
 
-pass2_worker_claim_fields :: proc(w: ^Pass2_Proc_Worker, need: u32) -> (first_field: u32, ok: bool) {
-	if need == 0 do return 0, true
-	if w.field_cur + need > w.field_end {
-		slab := PASS2_FIELD_SLAB_SIZE
-		if need > slab do slab = need
-		base := w.next_field.add(slab, .Relaxed)
-		if base + slab > u32(CAP_FIELDS) do return 0, false
-		program_table_commit_range(&w.wp, .Fields, int(base), int(base + slab))
-		w.field_cur = base
-		w.field_end = base + slab
+@(private = "file")
+pass2_resolve_type_or_pending :: proc(program: ^Program, pending: ^Pass2_Pending_Types, file_index: File_Id, node: u32) -> Type_Id {
+	if node == parser.NO_NODE do return TYPE_INVALID
+	syntax  := &program.files[file_index].ast.nodes[node]
+	pointer := syntax.kind == .Type_Pointer && (syntax.flags & parser.NODE_FLAG_VOLATILE) == 0
+	slice   := syntax.kind == .Type_Slice && (syntax.flags & parser.NODE_FLAG_SOA) == 0
+	if syntax.a == parser.NO_NODE || !(pointer || slice) do return resolve_type_node(program, file_index, node)
+	program.in_pointer_type_depth += 1
+	elem := resolve_type_node(program, file_index, syntax.a)
+	program.in_pointer_type_depth -= 1
+	if program.parallel_abort || program.error_count > 0 || elem == TYPE_INVALID do return TYPE_INVALID
+	if program.has_scope_type_ref && type_contains_scope(program, elem) {
+		program.parallel_abort = true
+		return TYPE_INVALID
 	}
-	first       := w.field_cur
-	w.field_cur += need
-	if w.field_cur > w.field_max do w.field_max = w.field_cur
-	return first, true
+	if slice {
+		if u32(elem) < program.type_count && program.types[elem].slice_type != TYPE_INVALID do return program.types[elem].slice_type
+		return pass2_pending_add(program, pending, {kind = .Slice, .elem})
+	}
+	is_multi := (syntax.flags & parser.NODE_FLAG_MULTI_POINTER) != 0
+	if u32(elem) < program.type_count {
+		cached := program.types[elem].multi_ptr_type if is_multi else program.types[elem].ptr_type
+		if cached != TYPE_INVALID do return cached
+	}
+	return pass2_pending_add(program, pending, {kind = .Pointer, .is_multi, .elem})
 }
 
 pass2_proc_worker_run :: proc(w: ^Pass2_Proc_Worker) {
+	scratch: Pass2_Pending_Types = ---
 	wp    := &w.wp
 	total := len(w.sched_idx)
 
@@ -2268,7 +2232,7 @@ pass2_proc_worker_run :: proc(w: ^Pass2_Proc_Worker) {
 				continue
 			}
 			file_index := sym.file_index
-			f := &wp.files[file_index]
+			f := wp.files[file_index]
 			n := &f.ast.nodes[sym.decl_node]
 			if parser.attribute_abi_expr(f.ast.nodes, n.attribute_metadata) != parser.NO_NODE {
 				w.results[idx] = Pass2_Proc_Result {deferred = true}
@@ -2286,7 +2250,7 @@ pass2_proc_worker_run :: proc(w: ^Pass2_Proc_Worker) {
 					}
 				}
 			}
-			saved_pending    := w.pending_count
+			scratch.count     = 0
 			wp.parallel_abort = false
 			wp.error_count    = 0
 			wp.in_pointer_type_depth = 0
@@ -2333,14 +2297,8 @@ pass2_proc_worker_run :: proc(w: ^Pass2_Proc_Worker) {
 					cached_any_slice := wp.types[TYPE_ANY].slice_type
 					if cached_any_slice != TYPE_INVALID {
 						param_types[param_count] = cached_any_slice
-					} else if int(w.pending_count) < len(w.pending_types) {
-						pidx := w.pending_count
-						w.pending_types[pidx]    = Pass2_Pending_Type {kind = .Slice, elem = TYPE_ANY}
-						w.pending_count         += 1
-						param_types[param_count] = PASS2_PENDING_TYPE_BASE + Type_Id(pidx)
 					} else {
-						deferred = true
-						break
+						param_types[param_count] = pass2_pending_add(wp, &scratch, {kind = .Slice, elem = TYPE_ANY})
 					}
 					param_variadic[param_count] = true
 				} else {
@@ -2348,7 +2306,7 @@ pass2_proc_worker_run :: proc(w: ^Pass2_Proc_Worker) {
 					if type_node == previous_type_node && type_node.kind == .Type_Named && type_node.b == parser.NO_NODE && previous_type != TYPE_INVALID {
 						param_types[param_count] = previous_type
 					} else {
-						previous_type      = pass2_resolve_type_or_pending(wp, w, file_index, fn.a)
+						previous_type      = pass2_resolve_type_or_pending(wp, &scratch, file_index, fn.a)
 						previous_type_node = type_node
 						param_types[param_count] = previous_type
 					}
@@ -2375,8 +2333,7 @@ pass2_proc_worker_run :: proc(w: ^Pass2_Proc_Worker) {
 			// A longer list goes to the serial join, whose lists grow (`resolve_proc_signature_masked`).
 			if cur != parser.NO_NODE do deferred = true
 			if deferred {
-				w.pending_count = saved_pending
-				w.results[idx]  = Pass2_Proc_Result {deferred = true}
+				w.results[idx] = Pass2_Proc_Result {deferred = true}
 				continue
 			}
 
@@ -2393,7 +2350,7 @@ pass2_proc_worker_run :: proc(w: ^Pass2_Proc_Worker) {
 			for cur != parser.NO_NODE && ret_count < MAX_PROC_RETURNS {
 				fn := &f.ast.nodes[cur]
 				ret_nodes[ret_count] = cur
-				rt := pass2_resolve_type_or_pending(wp, w, file_index, fn.a)
+				rt := pass2_resolve_type_or_pending(wp, &scratch, file_index, fn.a)
 				if wp.parallel_abort || wp.error_count > 0 {
 					deferred = true
 					break
@@ -2411,20 +2368,20 @@ pass2_proc_worker_run :: proc(w: ^Pass2_Proc_Worker) {
 
 			if cur != parser.NO_NODE do deferred = true
 			if deferred || (!sym.is_foreign && sym.calling_convention == .Win64 && ret_count > 1) {
-				w.pending_count = saved_pending
-				w.results[idx]  = Pass2_Proc_Result {deferred = true}
+				w.results[idx] = Pass2_Proc_Result {deferred = true}
 				continue
 			}
 
 			total_fields := param_count + ret_count
-			first_param, claim_ok := pass2_worker_claim_fields(w, total_fields)
-			if !claim_ok {
-				w.pending_count = saved_pending
-				w.results[idx]  = Pass2_Proc_Result {deferred = true}
+			// Only the fields and pending types expire at the join. Note metadata stays in wp.arena.
+			fields, fields_ok   := memory.growing_arena_allocate_slice(&w.temporary, Field_Info, int(total_fields))
+			pending, pending_ok := memory.growing_arena_allocate_slice(&w.temporary, Pass2_Pending_Type, int(scratch.count))
+			if !fields_ok || !pending_ok {
+				w.results[idx] = Pass2_Proc_Result {deferred = true}
 				continue
 			}
-			dup_param := false
-			no_notes  := parser.attribute_notes(f.ast.nodes, n.attribute_metadata) == parser.NO_NODE
+			dup_param, has_default_param, has_param_notes := false, false, false
+			no_notes := parser.attribute_notes(f.ast.nodes, n.attribute_metadata) == parser.NO_NODE
 			has_default_expressions := false
 
 			for i in u32(0)..<param_count {
@@ -2433,7 +2390,7 @@ pass2_proc_worker_run :: proc(w: ^Pass2_Proc_Worker) {
 				pname    := node_tok_text(wp, file_index, fn.token) if has_name else ""
 				if len(pname) > 0 && pname != "_" {
 					for prev in u32(0)..<i {
-						if wp.fields[first_param + prev].name == pname {
+						if fields[prev].name == pname {
 							dup_param = true
 							break
 						}
@@ -2444,13 +2401,13 @@ pass2_proc_worker_run :: proc(w: ^Pass2_Proc_Worker) {
 				is_cloc    := fn.b != parser.NO_NODE && f.ast.nodes[fn.b].kind == .Expr_Directive && node_tok_text(wp, file_index, f.ast.nodes[fn.b].token) == "#caller_location"
 				is_scaller := fn.b != parser.NO_NODE && f.ast.nodes[fn.b].kind == .Expr_Directive && node_tok_text(wp, file_index, f.ast.nodes[fn.b].token) == "#scope_caller"
 				if fn.b != parser.NO_NODE {
-					w.has_default_param     = true
+					has_default_param       = true
 					has_default_expressions = has_default_expressions || (!is_cloc && !param_variadic[i])
 				}
 				notes := parser.attribute_notes(f.ast.nodes, fn.attribute_metadata)
 				if notes != parser.NO_NODE {
-					no_notes = false
-					w.has_param_notes = true
+					no_notes        = false
+					has_param_notes = true
 				}
 				flags: Field_Flags
 				if fn.b != parser.NO_NODE do flags += { .Has_Default }
@@ -2461,7 +2418,7 @@ pass2_proc_worker_run :: proc(w: ^Pass2_Proc_Worker) {
 				if param_c_vararg[i] do flags += { .C_Vararg }
 				if param_any_int[i] do flags += { .Any_Integer }
 				if param_no_alias[i] do flags += { .No_Alias }
-				wp.fields[first_param + i] = Field_Info {
+				fields[i] = Field_Info {
 					name         = pname,
 					type_id      = param_types[i],
 					default_node = fn.b,
@@ -2473,13 +2430,9 @@ pass2_proc_worker_run :: proc(w: ^Pass2_Proc_Worker) {
 			}
 
 			if dup_param || wp.parallel_abort || wp.error_count > 0 {
-				w.field_cur     = first_param
-				w.pending_count = saved_pending
-				w.results[idx]  = Pass2_Proc_Result {deferred = true}
+				w.results[idx] = Pass2_Proc_Result {deferred = true}
 				continue
 			}
-
-			first_ret := first_param + param_count
 
 			for i in u32(0)..<ret_count {
 				fn    := &f.ast.nodes[ret_nodes[i]]
@@ -2487,18 +2440,15 @@ pass2_proc_worker_run :: proc(w: ^Pass2_Proc_Worker) {
 				if (fn.flags & parser.NODE_FLAG_NAMED_RETURN) != 0 {
 					rname = node_tok_text(wp, file_index, fn.token)
 				}
-				wp.fields[first_ret + i] = Field_Info {
+				fields[param_count + i] = Field_Info {
 					name    = rname,
 					type_id = ret_types[i],
 				}
 			}
 
-			output: Pass2_Return
-			output.type_id = TYPE_VOID
-			tuple_align   := u32(1)
-			if ret_count == 1 {
-				output.type_id = ret_types[0]
-			} else if ret_count > 1 {
+			tuple_size  := u32(0)
+			tuple_align := u32(1)
+			if ret_count > 1 {
 				offset    := u32(0)
 				max_align := u32(1)
 
@@ -2507,7 +2457,7 @@ pass2_proc_worker_run :: proc(w: ^Pass2_Proc_Worker) {
 					fa: u32
 					fsz := u32(0)
 					if ft >= PASS2_PENDING_TYPE_BASE {
-						pt_pend := w.pending_types[u32(ft - PASS2_PENDING_TYPE_BASE)]
+						pt_pend := scratch.entries[u32(ft - PASS2_PENDING_TYPE_BASE)]
 						ptr_sz  := u32(program_pointer_size(wp))
 						fa       = 8 if pt_pend.kind == .Slice else ptr_sz
 						fsz      = 16 if pt_pend.kind == .Slice else ptr_sz
@@ -2518,29 +2468,27 @@ pass2_proc_worker_run :: proc(w: ^Pass2_Proc_Worker) {
 					if fa < 1 do fa = 1
 					if fa > max_align do max_align = fa
 					offset = u32(memory.align_forward(int(offset), int(fa)))
-					wp.fields[first_ret + i].offset = offset
+					fields[param_count + i].offset = offset
 					offset += fsz
 				}
 
-				output.tuple_size = u32(memory.align_forward(int(offset), int(max_align)))
-				tuple_align       = max_align
+				tuple_size  = u32(memory.align_forward(int(offset), int(max_align)))
+				tuple_align = max_align
 			}
 
+			copy(pending, scratch.entries[:scratch.count])
 			w.results[idx] = Pass2_Proc_Result {
-				deferred    = false,
-				worker_idx  = w.worker_idx,
+				.fields,
+				.pending,
+				.has_default_param,
+				.has_param_notes,
 				is_c_vararg = has_c_vararg,
 				.is_noreturn,
 				param_count = u16(param_count),
 				ret_count   = u16(ret_count),
 				.abi_id,
-				first_field = first_param,
-				.output,
+				.tuple_size,
 				.tuple_align,
-				pending_start      = u16(saved_pending),
-				pending_count      = u16(w.pending_count - saved_pending),
-				calling_convention = sym.calling_convention,
-				is_pure = sym.is_pure,
 				.no_notes,
 				.has_default_expressions,
 			}
@@ -2565,13 +2513,11 @@ run_pass2_parallel_procs :: proc(p: ^Program, proc_sids: []u32) -> bool {
 	if worker_count < 2 do return false
 	abi_ensure_initialized(p)
 
-	res_raw, res_ok     := memory.arena_allocate_bytes_uninitialized(p.arena, count * size_of(Pass2_Proc_Result), align_of(Pass2_Proc_Result))
-	sched_raw, sched_ok := memory.arena_allocate_bytes_uninitialized(p.arena, count * size_of(u32), align_of(u32))
-	pend_raw, pend_ok   := memory.arena_allocate_bytes_uninitialized(p.arena, worker_count * PASS2_PENDING_CAP * size_of(Pass2_Pending_Type), align_of(Pass2_Pending_Type))
-	if !res_ok || !sched_ok || !pend_ok do return false
-	results   := ([^]Pass2_Proc_Result)(raw_data(res_raw))[:count]
-	sched_idx := ([^]u32)(raw_data(sched_raw))[:count]
-	pend_all  := ([^]Pass2_Pending_Type)(raw_data(pend_raw))[:worker_count * PASS2_PENDING_CAP]
+	temporary := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&temporary)
+	results, results_ok    := memory.growing_arena_allocate_slice(&temporary, Pass2_Proc_Result, count)
+	sched_idx, schedule_ok := memory.growing_arena_allocate_slice(&temporary, u32, count)
+	if !results_ok || !schedule_ok do return false
 
 	for i in 0..<count do sched_idx[i] = u32(i)
 
@@ -2599,28 +2545,26 @@ run_pass2_parallel_procs :: proc(p: ^Program, proc_sids: []u32) -> bool {
 		worker_arenas[wi] = arena
 	}
 
-	program_table_commit_range(p, .Fields, 0, min(CAP_FIELDS, int(p.field_count) + 3 * count))
+	defer {
+		for wi in 0..<worker_count do memory.growing_arena_destroy(&workers[wi].temporary)
+	}
 
 	for wi in 0..<worker_count {
 		workers[wi] = Pass2_Proc_Worker {
-			worker_idx = u8(wi),
-			wp         = p^,
+			temporary = memory.growing_arena_make(os.page_allocator()),
+			wp        = p^,
 			.proc_sids,
 			.sched_idx,
 			.results,
-			pending_types = pend_all[wi * PASS2_PENDING_CAP:(wi + 1) * PASS2_PENDING_CAP],
 		}
 	}
 
 	next_idx: Atomic(u32)
-	next_field: Atomic(u32)
 	next_idx.store(0, .Release)
-	next_field.store(p.field_count, .Release)
 
 	for wi in 0..<worker_count {
 		w := &workers[wi]
 		w.next_index       = &next_idx
-		w.next_field       = &next_field
 		w.wp.arena         = worker_arenas[wi]
 		w.wp.parallel_mode = true
 		w.wp.allow_parallel_type_lock = false
@@ -2648,19 +2592,7 @@ run_pass2_parallel_procs :: proc(p: ^Program, proc_sids: []u32) -> bool {
 	pass2_proc_worker_run(&workers[0])
 	profile_join(p.native_profile, .Check, handles[:spawned], main_start)
 
-	max_field := p.field_count
-
-	for wi in 0..<worker_count {
-		if workers[wi].field_max > max_field do max_field = workers[wi].field_max
-		if workers[wi].has_default_param do p.has_proc_default_params = true
-		if workers[wi].has_param_notes do p.has_decl_notes = true
-	}
-
-	p.field_count = max_field
-
-	// Canonical serial join in ascending `sid` order: assigns bit-identical `Type_Id`s
-	// and replays any deferred procedures at their exact canonical slot.
-	resolved_pending: [MAX_PROC_PARAMS + MAX_PROC_RETURNS]Type_Id = ---
+	// Resolve pending types and replay deferred signatures in symbol order.
 	run_start := p.type_count
 	run_end   := run_start
 
@@ -2669,43 +2601,39 @@ run_pass2_parallel_procs :: proc(p: ^Program, proc_sids: []u32) -> bool {
 		r   := results[idx]
 		if r.deferred {
 			resolve_single_proc_decl(p, sid)
+			if p.table_full do return true
 			continue
 		}
-		sym         := &p.symbols[sid]
-		first_param := r.first_field
-		first_ret   := first_param + u32(r.param_count)
-		ret_type    := r.output.type_id if r.ret_count <= 1 else TYPE_VOID
-		if r.pending_count > 0 {
-			w_pend := workers[r.worker_idx].pending_types
-			p_base := u32(r.pending_start)
+		sym := &p.symbols[sid]
+		// An earlier default argument can resolve this declaration during the join.
+		if !signature_pending(sym) do continue
 
-			for pi in u32(0)..<u32(r.pending_count) {
-				pt_pend := w_pend[p_base + pi]
-				if pt_pend.kind == .Pointer {
-					resolved_pending[pi] = type_pointer_vol(p, pt_pend.elem, pt_pend.is_multi, false)
-				} else {
-					resolved_pending[pi] = type_slice(p, pt_pend.elem)
-				}
+		for &field in r.fields {
+			if field.type_id < PASS2_PENDING_TYPE_BASE do continue
+			pending := r.pending[field.type_id - PASS2_PENDING_TYPE_BASE]
+			if pending.kind == .Pointer {
+				field.type_id = type_pointer_vol(p, pending.elem, pending.is_multi, false)
+			} else {
+				field.type_id = type_slice(p, pending.elem)
 			}
-
-			total_f := u32(r.param_count) + u32(r.ret_count)
-
-			for fi in u32(0)..<total_f {
-				ft := p.fields[first_param + fi].type_id
-				if ft >= PASS2_PENDING_TYPE_BASE {
-					p.fields[first_param + fi].type_id = resolved_pending[u32(ft - PASS2_PENDING_TYPE_BASE) - p_base]
-				}
-			}
-
-			if r.ret_count == 1 && ret_type >= PASS2_PENDING_TYPE_BASE {
-				ret_type = resolved_pending[u32(ret_type - PASS2_PENDING_TYPE_BASE) - p_base]
-			}
+			if p.table_full do return true
 		}
-		if r.ret_count > 1 {
+
+		first_param := field_add(p, u32(len(r.fields)))
+		if p.table_full do return true
+		first_ret := first_param + u32(r.param_count)
+		copy(p.fields[first_param:p.field_count], r.fields)
+		if r.has_default_param do p.has_proc_default_params = true
+		if r.has_param_notes do p.has_decl_notes = true
+		ret_type := TYPE_VOID
+		if r.ret_count == 1 {
+			ret_type = p.fields[first_ret].type_id
+		} else if r.ret_count > 1 {
 			tup_id := type_add(p)
+			if p.table_full do return true
 			p.types[tup_id] = Type_Info {
 				kind        = .Tuple,
-				size        = r.output.tuple_size,
+				size        = r.tuple_size,
 				align       = r.tuple_align,
 				first_field = first_ret,
 				field_count = u32(r.ret_count),
@@ -2718,11 +2646,11 @@ run_pass2_parallel_procs :: proc(p: ^Program, proc_sids: []u32) -> bool {
 		if p.table_full do return true
 		signature     := &p.types[pid]
 		signature.kind = .Proc
-		signature.calling_convention = r.calling_convention
+		signature.calling_convention = sym.calling_convention
 		signature.abi_id      = r.abi_id
 		signature.is_c_vararg = r.is_c_vararg
 		signature.is_noreturn = r.is_noreturn
-		signature.is_pure     = r.is_pure
+		signature.is_pure     = sym.is_pure
 		signature.size        = ptr_size
 		signature.align       = ptr_size
 		signature.first_field = first_param
@@ -2767,7 +2695,7 @@ resolve_symbol_range :: proc(p: ^Program, start_sid: u32) {
 				if p.table_full do return
 				sym := &p.symbols[sid]
 				if sym.removed || sym.kind != .Const || sym.alias_target != 0 do continue
-				f := &p.files[sym.file_index]
+				f := p.files[sym.file_index]
 				n := f.ast.nodes[sym.decl_node]
 				if n.kind != .Decl_Const || n.a != parser.NO_NODE || n.b == parser.NO_NODE do continue
 				vn         := f.ast.nodes[n.b]
@@ -2824,6 +2752,7 @@ resolve_symbol_range :: proc(p: ^Program, start_sid: u32) {
 				}
 				if target_sym != 0 && target_sym != sid {
 					if p.symbols[target_sym].kind == .Type {
+						syntax_record_use(p, sym.file_index, n.b, target_sym)
 						sym.kind_data    = {}
 						sym.kind         = .Type
 						sym.alias_target = target_sym
@@ -2898,8 +2827,6 @@ resolve_symbol_range :: proc(p: ^Program, start_sid: u32) {
 		finalize_deferred_type_layouts(p)
 	}
 
-	// Phase 2b: validate polymorphic proc scope rules and resolve non-polymorphic procedure signatures
-	// (chunked parallel wave with canonical zero-copy join when `thread_count >= 2`).
 	sym_end_2b := p.symbol_count
 	proc_cap   := int(sym_end_2b - start_sid)
 	proc_sids: []u32
@@ -2929,7 +2856,7 @@ resolve_symbol_range :: proc(p: ^Program, start_sid: u32) {
 		if sym.removed || sym.alias_target != 0 do continue
 		if sym.kind != .Proc do continue
 		if sym.is_polymorphic {
-			f := &p.files[sym.file_index]
+			f := p.files[sym.file_index]
 			n := f.ast.nodes[sym.decl_node]
 			if !sym.is_expand {
 				pcur := n.a
@@ -2985,7 +2912,7 @@ resolve_symbol_range :: proc(p: ^Program, start_sid: u32) {
 			if p.table_full do return
 			sym := &p.symbols[sid]
 			if sym.removed || sym.alias_target != 0 || sym.is_polymorphic || sym.kind != .Global do continue
-			f := &p.files[sym.file_index]
+			f := p.files[sym.file_index]
 			n := f.ast.nodes[sym.decl_node]
 			if n.a != parser.NO_NODE {
 				sym.type_id = resolve_type_node(p, sym.file_index, n.a)
@@ -3024,7 +2951,7 @@ resolve_symbol_range :: proc(p: ^Program, start_sid: u32) {
 			sym := &p.symbols[sid]
 			if sym.removed || sym.is_polymorphic || sym.alias_target != 0 || sym.is_foreign do continue
 			if sym.kind == .Const {
-				f := &p.files[sym.file_index]
+				f := p.files[sym.file_index]
 				n := f.ast.nodes[sym.decl_node]
 				if n.b != parser.NO_NODE && (f.ast.nodes[n.b].kind == .Expr_Run || f.ast.nodes[n.b].kind == .Expr_Bake_Arguments) do continue
 				_ = eval_const_symbol(p, sid)
@@ -3036,7 +2963,7 @@ resolve_symbol_range :: proc(p: ^Program, start_sid: u32) {
 			if p.table_full do return
 			sym := &p.symbols[sid]
 			if sym.kind != .Const || sym.is_polymorphic || sym.alias_target != 0 || sym.const_evaluated do continue
-			f := &p.files[sym.file_index]
+			f := p.files[sym.file_index]
 			n := f.ast.nodes[sym.decl_node]
 			if n.b == parser.NO_NODE || f.ast.nodes[n.b].kind != .Expr_Bake_Arguments do continue
 			baked_sid, bok := resolve_bake_arguments(p, nil, sym.file_index, n.b, false)

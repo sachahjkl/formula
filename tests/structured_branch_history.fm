@@ -1,0 +1,219 @@
+#module structured_branch_history
+
+#import "std:lang/source/workspace"
+#import "std:collections"
+#import "std:hash/blake3"
+#import "std:lang/source/codec"
+#import "std:memory"
+#import "std:os"
+#import "std:storage/database"
+#import "std:testing"
+
+Step :: struct {
+	records: []database.Entry,
+	head:    workspace.Head,
+}
+
+step :: proc(records: []database.Entry) -> (result: Step, ok: bool) {
+	_, head := workspace.open_catalog(records) or_return
+	return {.records, .head}, true
+}
+
+root :: proc(text: string, arena: ^memory.Arena) -> (result: Step, ok: bool) {
+	data, key, failure := codec.encode_metadata(.Program, transmute([]u8) text, memory.arena_allocator(arena))
+	if failure != .None do return
+	records   := memory.arena_allocate_slice_uninitialized(arena, database.Entry, 1) or_return
+	records[0] = {key, data}
+	return step(records)
+}
+
+branch :: proc(current, target: Step, name: string, create: bool, arena: ^memory.Arena) -> (result: Step, ok: bool) {
+	records := workspace.branch_entries(target.records, current.head.operation, name, codec.Branch_Event.Create if create else codec.Branch_Event.Switch, memory.arena_allocator(arena)) or_return
+	return step(records)
+}
+
+publish :: proc(current: Step, identity: u8, description: string, arena: ^memory.Arena, second: blake3.Digest = {}, amend := false) -> (result: Step, ok: bool) {
+	publication := workspace.Publication {
+		change = {id = {identity}, .description}, parent = current.head.address,
+		previous = current.head.operation, second_parent = second,
+	}
+	if amend do publication.parent = current.head.revision.parent
+	records := collections.array_make(database.Entry, workspace.TAIL_WIDTH, memory.arena_allocator(arena))
+	if collections.array_append(&records, current.records[0]) != .None do return
+	if !workspace.append_head(&records, publication, memory.arena_allocator(arena)) do return
+	return step(records.data[:records.count])
+}
+
+@(test)
+branch_history :: proc(test: ^testing.T) {
+	heap := os.heap_allocator()
+	storage, error := memory.make_slice(u8, 128 << 10, heap)
+	if !testing.expect_value(test, error, .None) do return
+	defer memory.free_slice(storage, heap)
+	arena        := memory.arena_make(storage)
+	allocator    := memory.arena_allocator(&arena)
+	initial      := root("A", &arena) or { testing.expect(test, false); return }
+	topic        := branch(initial, initial, "topic", true, &arena) or { testing.expect(test, false); return }
+	first        := publish(topic, 1, "B", &arena) or { testing.expect(test, false); return }
+	main         := branch(first, initial, "main", false, &arena) or { testing.expect(test, false); return }
+	other        := publish(main, 2, "C", &arena) or { testing.expect(test, false); return }
+	resumed      := branch(other, first, "topic", false, &arena) or { testing.expect(test, false); return }
+	amended      := publish(resumed, 1, "B2", &arena, {}, true) or { testing.expect(test, false); return }
+	back         := branch(amended, other, "main", false, &arena) or { testing.expect(test, false); return }
+	merged       := publish(back, 3, "M", &arena, amended.head.address) or { testing.expect(test, false); return }
+	_, can_amend := workspace.prepare(merged.head, true, "invalid")
+	testing.expect(test, !can_amend)
+	again   := branch(merged, amended, "topic", false, &arena) or { testing.expect(test, false); return }
+	old     := branch(again, first, "Topic", true, &arena) or { testing.expect(test, false); return }
+	steps   := Step.[initial, topic, first, main, other, resumed, amended, back, merged, again, old]
+	kinds   := string.["initial", "branch", "commit", "switch", "commit", "switch", "amend", "switch", "merge", "switch", "branch"]
+	names   := string.["main", "topic", "topic", "main", "main", "topic", "topic", "main", "main", "topic", "Topic"]
+	parents := int.[-1, -1, 0, -1, 0, 0, 0, 0, 4, 0, 0]
+	data, encoded := database.encode(initial.records, allocator)
+	if !testing.expect(test, encoded) do return
+
+	for index in 1..<len(steps) {
+		pin := blake3.digest_hex(blake3.hash_bytes(data))
+		next, extended := database.extend(data, string(pin[:]), steps[index].records, allocator)
+		if !testing.expect(test, extended) do return
+		data = next
+	}
+
+	tracker := memory.tracking_allocator_make(heap, heap)
+	defer memory.tracking_allocator_destroy(&tracker)
+	defer {
+		testing.expect_value(test, tracker.live_count, 0)
+		testing.expect_value(test, tracker.bad_free_count, 0)
+	}
+	tracked     := memory.tracking_allocator(&tracker)
+	pin         := blake3.digest_hex(blake3.hash_bytes(data))
+	rows, valid := workspace.history(data, string(pin[:]), tracked)
+	if !testing.expect(test, valid) do return
+	defer memory.free_slice(rows, tracked)
+	if !testing.expect_value(test, len(rows), len(steps)) do return
+	testing.expect_value(test, tracker.live_count, 1)
+
+	for row, index in rows {
+		testing.expect_value(test, row.kind, kinds[index])
+		testing.expect_value(test, row.branch, names[index])
+		testing.expect_value(test, row.head.address, steps[index].head.address)
+		end := 0
+		if parents[index] >= 0 do end = rows[parents[index]].end
+		testing.expect_value(test, row.head.parent_end, end)
+		if index > 0 do testing.expect_value(test, row.head.previous, rows[index - 1].head.operation)
+	}
+
+	testing.expect_value(test, rows[8].head.revision.parent, other.head.address)
+	testing.expect_value(test, rows[8].head.revision.second_parent, amended.head.address)
+	testing.expect(test, rows[1].head.branch_event == .Create && rows[1].head.branch == "topic" && rows[2].head.branch == "")
+	empty        := memory.arena_make(data[:0])
+	_, allocated := workspace.branch_entries(first.records, main.head.operation, "new", .Create, memory.arena_allocator(&empty))
+	testing.expect(test, !allocated)
+	_, accepted := workspace.history(data, string(pin[:]), memory.arena_allocator(&empty))
+	testing.expect(test, !accepted)
+}
+
+check_chain :: proc(test: ^testing.T, steps: []Step, valid: bool, location := #caller_location) {
+	heap         := os.heap_allocator()
+	tails, error := memory.make_slice(database.Catalog_Tail, len(steps), heap)
+	if !testing.expect_value(test, error, .None, location) do return
+	defer memory.free_slice(tails, heap)
+
+	for item, index in steps {
+		tails[index].entries = item.records
+		tails[index].end     = index + 1
+	}
+
+	_, accepted := workspace.verify_history(tails, steps[len(steps) - 1].head.operation, heap)
+	testing.expect_value(test, accepted, valid, location)
+}
+
+@(test)
+reject_invalid_branches :: proc(test: ^testing.T) {
+	storage: [64 << 10]u8
+	arena   := memory.arena_make(storage[:])
+	initial := root("A", &arena) or { testing.expect(test, false); return }
+	unknown := root("unknown", &arena) or { testing.expect(test, false); return }
+	topic   := branch(initial, initial, "topic", true, &arena) or { testing.expect(test, false); return }
+	first   := publish(topic, 1, "B", &arena) or { testing.expect(test, false); return }
+	main    := branch(first, initial, "main", false, &arena) or { testing.expect(test, false); return }
+	other   := publish(main, 2, "C", &arena) or { testing.expect(test, false); return }
+
+	// Amending main leaves the descendant on the other branch attached to its original parent.
+	fork        := branch(other, other, "child", true, &arena) or { testing.expect(test, false); return }
+	child       := publish(fork, 4, "D", &arena) or { testing.expect(test, false); return }
+	resumed     := branch(child, other, "main", false, &arena) or { testing.expect(test, false); return }
+	replacement := publish(resumed, 2, "C2", &arena, {}, true) or { testing.expect(test, false); return }
+	back        := branch(replacement, child, "child", false, &arena) or { testing.expect(test, false); return }
+	check_chain(test, Step.[initial, topic, first, main, other, fork, child, resumed, replacement, back][:], true)
+
+	for name in string.["main", "topic", "missing"] {
+		event := branch(other, initial, name, false, &arena) or { testing.expect(test, false); return }
+		check_chain(test, Step.[initial, topic, first, main, other, event][:], false)
+	}
+
+	// Each event has a valid digest and predecessor. Reject illegal changes of the selected tip.
+	for event in codec.Branch_Event.[.Rename, .Delete, .Fast_Forward] {
+		new_name := "main" if event == .Rename else ""
+		target   := first if event == .Fast_Forward else other
+		records  := workspace.branch_entries(target.records, other.head.operation, "topic", event, memory.arena_allocator(&arena), new_name) or { testing.expect(test, false); return }
+		invalid  := step(records) or { testing.expect(test, false); return }
+		check_chain(test, Step.[initial, topic, first, main, other, invalid][:], false)
+	}
+
+	active_records := workspace.branch_entries(other.records, other.head.operation, "main", .Delete, memory.arena_allocator(&arena)) or { testing.expect(test, false); return }
+	active         := step(active_records) or { testing.expect(test, false); return }
+	check_chain(test, Step.[initial, topic, first, main, other, active][:], false)
+	wrong_records := workspace.branch_entries(first.records, other.head.operation, "topic", .Rename, memory.arena_allocator(&arena), "new") or { testing.expect(test, false); return }
+	wrong         := step(wrong_records) or { testing.expect(test, false); return }
+	check_chain(test, Step.[initial, topic, first, main, other, wrong][:], false)
+
+	duplicate := branch(other, other, "topic", true, &arena) or { testing.expect(test, false); return }
+	check_chain(test, Step.[initial, topic, first, main, other, duplicate][:], false)
+	redundant := branch(other, other, "main", false, &arena) or { testing.expect(test, false); return }
+	check_chain(test, Step.[initial, topic, first, main, other, redundant][:], false)
+	missing := branch(other, unknown, "missing", true, &arena) or { testing.expect(test, false); return }
+	check_chain(test, Step.[initial, topic, first, main, other, missing][:], false)
+	reused := publish(other, 1, "reused", &arena) or { testing.expect(test, false); return }
+	check_chain(test, Step.[initial, topic, first, main, other, reused][:], false)
+
+	for address in blake3.Digest.[initial.head.address, unknown.head.address] {
+		invalid := publish(other, 3, "not a tip", &arena, address) or { testing.expect(test, false); return }
+		check_chain(test, Step.[initial, topic, first, main, other, invalid][:], false)
+	}
+
+	merge := publish(other, 3, "merge", &arena, first.head.address) or { testing.expect(test, false); return }
+	deleted_records := workspace.branch_entries(merge.records, merge.head.operation, "topic", .Delete, memory.arena_allocator(&arena)) or { testing.expect(test, false); return }
+	deleted         := step(deleted_records) or { testing.expect(test, false); return }
+	check_chain(test, Step.[initial, topic, first, main, other, merge, deleted][:], true)
+	linear := publish(main, 3, "linear", &arena, first.head.address) or { testing.expect(test, false); return }
+	check_chain(test, Step.[initial, topic, first, main, linear][:], false)
+	separate  := branch(unknown, initial, "unrelated", true, &arena) or { testing.expect(test, false); return }
+	unrelated := publish(separate, 3, "unrelated", &arena, unknown.head.address) or { testing.expect(test, false); return }
+	check_chain(test, Step.[initial, unknown, separate, unrelated][:], false)
+
+	// Preserve both tips. Independent merges in opposite directions have two best common ancestors.
+	left        := branch(other, other, "left", true, &arena) or { testing.expect(test, false); return }
+	left_merge  := publish(left, 3, "left merge", &arena, first.head.address) or { testing.expect(test, false); return }
+	right       := branch(left_merge, first, "topic", false, &arena) or { testing.expect(test, false); return }
+	right_merge := publish(right, 4, "right merge", &arena, other.head.address) or { testing.expect(test, false); return }
+	ambiguous   := publish(right_merge, 5, "ambiguous", &arena, left_merge.head.address) or { testing.expect(test, false); return }
+	crossed     := Step.[initial, topic, first, main, other, left, left_merge, right, right_merge, ambiguous]
+	check_chain(test, crossed[:len(crossed) - 1], true)
+	check_chain(test, crossed[:], false)
+	repeated := publish(merge, 4, "already merged", &arena, first.head.address) or { testing.expect(test, false); return }
+	check_chain(test, Step.[initial, topic, first, main, other, merge, repeated][:], false)
+	amend := publish(merge, 3, "amended merge", &arena, {}, true) or { testing.expect(test, false); return }
+	check_chain(test, Step.[initial, topic, first, main, other, merge, amend][:], false)
+
+	draft         := codec.Draft {description = "draft"}
+	saved_records := workspace.draft_entries(other.records, &draft, memory.arena_allocator(&arena)) or { testing.expect(test, false); return }
+	saved         := step(saved_records) or { testing.expect(test, false); return }
+	blocked       := branch(saved, first, "topic", false, &arena) or { testing.expect(test, false); return }
+	check_chain(test, Step.[initial, topic, first, main, other, saved, blocked][:], false)
+	discard_records := workspace.draft_entries(saved.records, nil, memory.arena_allocator(&arena)) or { testing.expect(test, false); return }
+	discard         := step(discard_records) or { testing.expect(test, false); return }
+	selected        := branch(discard, saved, "saved", true, &arena) or { testing.expect(test, false); return }
+	testing.expect_value(test, selected.head.draft_record.key, blake3.Digest {})
+	check_chain(test, Step.[initial, topic, first, main, other, saved, discard, selected][:], true)
+}

@@ -1,0 +1,234 @@
+#module storage_database_select
+
+#import "std:bytes"
+#import "std:hash/blake3"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:storage/database"
+#import "std:testing"
+
+reject :: proc(test: ^testing.T, file: os.File, length: int, pin: string, allocator: Allocator) {
+	index, accepted := database.open_selective(file, length, pin, allocator)
+	if accepted do database.destroy_selective(&index, allocator)
+	testing.expect(test, !accepted)
+}
+
+replace_word :: proc(test: ^testing.T, file: os.File, position: int, value: u32) {
+	word: [4]u8
+	bytes.unchecked_put_u32_le(word[:], value)
+	count, error := os.write_at(file, word[:], i64(position))
+	testing.expect(test, error == .None && count == 4)
+}
+
+@(test)
+select_history :: proc(test: ^testing.T) {
+	folder, error := os.make_directory_temp("", "formula-select-*")
+	if !testing.expect_value(test, error, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	name    := path.join(folder, "database")
+	heap    := os.heap_allocator()
+	tracker := memory.tracking_allocator_make(heap, heap)
+	defer memory.tracking_allocator_destroy(&tracker)
+	defer {
+		testing.expect_value(test, tracker.bad_free_count, 0)
+		testing.expect_value(test, tracker.live_count, 0)
+	}
+	allocator := memory.tracking_allocator(&tracker)
+
+	root      := database.Entry {blake3.hash_string("root"), transmute([]u8) "root"}
+	other     := database.Entry {blake3.hash_string("other"), transmute([]u8) "other"}
+	new_entry := database.Entry {blake3.hash_string("new"), transmute([]u8) "new"}
+	original  := database.Entry.[root, other]
+	base, encoded := database.encode(original[:], heap)
+	if !testing.expect(test, encoded) do return
+	defer memory.free_slice(base, heap)
+	base_pin       := blake3.digest_hex(blake3.hash_bytes(base))
+	changed        := database.Entry.[new_entry, root, other]
+	next, extended := database.extend(base, string(base_pin[:]), changed[:], heap)
+	if !testing.expect(test, extended) do return
+	defer memory.free_slice(next, heap)
+	next_pin       := blake3.digest_hex(blake3.hash_bytes(next))
+	reordered      := database.Entry.[other, new_entry, root]
+	last, repeated := database.extend(next, string(next_pin[:]), reordered[:], heap)
+	if !testing.expect(test, repeated) do return
+	defer memory.free_slice(last, heap)
+	previous, valid := database.index_digest(next)
+	if !testing.expect(test, valid) do return
+	stale := blake3.digest_hex(previous)
+	digest, complete := database.index_digest(last)
+	if !testing.expect(test, complete) do return
+	pin   := blake3.digest_hex(digest)
+	whole := blake3.digest_hex(blake3.hash_bytes(last))
+	if !testing.expect_value(test, os.write_entire_file(name, base), os.Error.None) do return
+	{
+		handle, status := os.open(name, {.Read})
+		if !testing.expect_value(test, status, os.Error.None) do return
+		defer _ = os.close(handle)
+		parent, loaded := database.read_indexed(handle, len(base), string(base_pin[:]), nil, allocator)
+		if !testing.expect(test, loaded) do return
+		defer database.destroy_indexed(&parent, allocator)
+		from_suffix, issued := database.index_digest(last[len(base):], &parent)
+		testing.expect(test, issued && from_suffix == digest)
+	}
+	if !testing.expect_value(test, os.write_entire_file(name, last), os.Error.None) do return
+	file, opened := os.open(name, {.Read, .Write})
+	if !testing.expect_value(test, opened, os.Error.None) do return
+	defer _ = os.close(file)
+
+	reject(test, file, len(next), string(stale[:]), allocator)
+	reject(test, file, len(last), string(stale[:]), allocator)
+	reject(test, file, len(last), string(whole[:]), allocator)
+	reject(test, file, len(last), "invalid", allocator)
+	small: [1]u8
+	arena := memory.arena_make(small[:])
+	reject(test, file, len(last), string(pin[:]), memory.arena_allocator(&arena))
+
+	index, accepted := database.open_selective(file, len(last), string(pin[:]), allocator)
+	if !testing.expect(test, accepted) do return
+	defer database.destroy_selective(&index, allocator)
+	testing.expect_value(test, index.count, 3)
+	testing.expect_value(test, index.root, root.key)
+
+	for expected, slot in reordered {
+		entry, found := database.read_selected(&index, slot, allocator)
+		if !testing.expect(test, found) do return
+		defer memory.free_slice(entry.data, allocator)
+		testing.expect_value(test, entry.key, expected.key)
+		testing.expect(test, bytes.equal(entry.data, expected.data))
+	}
+
+	_, negative  := database.read_selected(&index, -1, allocator)
+	_, past      := database.read_selected(&index, index.count, allocator)
+	_, allocated := database.read_selected(&index, 0, memory.arena_allocator(&arena))
+	testing.expect(test, !negative && !past && !allocated)
+
+	// A changed root key must also fail on an already open handle.
+	replace_word(test, file, 20, ~bytes.unchecked_get_u32_le(root.key[:]))
+	_, changed_root := database.read_selected(&index, 2, allocator)
+	testing.expect(test, !changed_root)
+	reject(test, file, len(last), string(pin[:]), allocator)
+	replace_word(test, file, 20, bytes.unchecked_get_u32_le(root.key[:]))
+
+	// Damage both the length and the payload of an unrelated live record.
+	other_start := 20 + 36 + len(root.data)
+	replace_word(test, file, other_start + 32, 0xffff_ffff)
+	replace_word(test, file, other_start + 36, 0)
+	cold, loaded := database.open_selective(file, len(last), string(pin[:]), allocator)
+	if !testing.expect(test, loaded) do return
+	defer database.destroy_selective(&cold, allocator)
+	_, invalid_length := database.read_selected(&cold, 0, allocator)
+	testing.expect(test, !invalid_length)
+	selected, found := database.read_selected(&cold, 2, allocator)
+	if !testing.expect(test, found) do return
+	defer memory.free_slice(selected.data, allocator)
+	testing.expect(test, selected.key == root.key && bytes.equal(selected.data, root.data))
+
+	// A valid permutation still changes the authenticated history.
+	replace_word(test, file, len(next) - 8, 1)
+	replace_word(test, file, len(next) - 4, 0)
+	reject(test, file, len(last), string(pin[:]), allocator)
+	replace_word(test, file, len(next) - 8, 0)
+	replace_word(test, file, len(next) - 4, 1)
+
+	// Even a matching digest cannot authorize a repeated historical number.
+	replace_word(test, file, len(last) - 8, 1)
+	bytes.unchecked_put_u32_le(last[len(last) - 8:], 1)
+	duplicate, computed := database.index_digest(last)
+	if computed {
+		forged := blake3.digest_hex(duplicate)
+		reject(test, file, len(last), string(forged[:]), allocator)
+	}
+	replace_word(test, file, len(last) - 8, 2)
+	bytes.unchecked_put_u32_le(last[len(last) - 8:], 2)
+
+	offset := len(base) - 12
+
+	for value in u32.[20, 56, 0xffff_ffff] {
+		replace_word(test, file, offset, value)
+		bytes.unchecked_put_u32_le(last[offset:], value)
+		_, valid_offset := database.index_digest(last)
+		testing.expect(test, !valid_offset)
+		reject(test, file, len(last), string(pin[:]), allocator)
+	}
+}
+
+@(test)
+select_compact_catalog :: proc(test: ^testing.T) {
+	folder, error := os.make_directory_temp("", "formula-select-compact-*")
+	if !testing.expect_value(test, error, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	name      := path.join(folder, "database")
+	allocator := os.heap_allocator()
+	payload   := u8.[1, 2, 3, 4, 5, 6, 7, 8]
+	original: [len(payload)]database.Entry
+
+	for &entry, index in original {
+		entry.data = payload[index:index + 1]
+		entry.key  = blake3.hash_bytes(entry.data)
+	}
+
+	base, encoded := database.encode(original[:], allocator)
+	if !testing.expect(test, encoded) do return
+	defer memory.free_slice(base, allocator)
+	base_pin := blake3.digest_hex(blake3.hash_bytes(base))
+	order    := database.Entry.[original[7], original[0], original[2], original[4], original[6], original[1], original[3], original[5]]
+	next, reordered := database.extend(base, string(base_pin[:]), order[:], allocator)
+	if !testing.expect(test, reordered) do return
+	defer memory.free_slice(next, allocator)
+	next_pin := blake3.digest_hex(blake3.hash_bytes(next))
+	live     := database.Entry.[original[0], original[1], original[2], original[5], original[6], original[7]]
+	last, shortened := database.extend(next, string(next_pin[:]), live[:], allocator)
+	if !testing.expect(test, shortened) do return
+	defer memory.free_slice(last, allocator)
+
+	testing.expect_value(test, bytes.unchecked_get_u32_le(base[16:]), u32(0x8000_0001))
+	testing.expect_value(test, bytes.unchecked_get_u32_le(next[len(base) + 16:]), u32(len(order)))
+	testing.expect_value(test, bytes.unchecked_get_u32_le(last[len(next) + 16:]), u32(0x8000_0002))
+	if !testing.expect_value(test, len(last) - len(next), 20 + 16) do return
+
+	// Compute the index from the wire bytes, independent of the catalog decoder.
+	stream := blake3.init()
+	blake3.update(&stream, transmute([]u8) "FMDB v3 index")
+	blake3.update(&stream, base[:20])
+	blake3.update(&stream, base[len(base) - 4 * len(original) - 8:])
+	blake3.update(&stream, next[len(base):])
+	blake3.update(&stream, last[len(next):])
+	blake3.update(&stream, original[7].key[:])
+	digest, computed := database.index_digest(last)
+	if !testing.expect(test, computed && digest == blake3.final(&stream)) do return
+	pin := blake3.digest_hex(digest)
+	if !testing.expect_value(test, os.write_entire_file(name, last), os.Error.None) do return
+	file, opened := os.open(name, {.Read, .Write})
+	if !testing.expect_value(test, opened, os.Error.None) do return
+	defer _ = os.close(file)
+	index, accepted := database.open_selective(file, len(last), string(pin[:]), allocator)
+	if !testing.expect(test, accepted) do return
+	defer database.destroy_selective(&index, allocator)
+	testing.expect_value(test, index.count, len(live))
+	testing.expect_value(test, index.root, original[7].key)
+
+	for expected, slot in live {
+		entry, found := database.read_selected(&index, slot, allocator)
+		if !testing.expect(test, found) do return
+		defer memory.free_slice(entry.data, allocator)
+		testing.expect(test, entry.key == expected.key && bytes.equal(entry.data, expected.data))
+	}
+
+	// The first range changes from [0, 1, 2] to [1, 2, 3] without changing the root.
+	word := len(next) + 24
+	replace_word(test, file, word, 3)
+	reject(test, file, len(last), string(pin[:]), allocator)
+	bytes.unchecked_put_u32_le(last[word:], 3)
+	changed_digest, valid_digest := database.index_digest(last)
+	if !testing.expect(test, valid_digest) do return
+	changed_pin := blake3.digest_hex(changed_digest)
+	changed, accepted_change := database.open_selective(file, len(last), string(changed_pin[:]), allocator)
+	if !testing.expect(test, accepted_change) do return
+	defer database.destroy_selective(&changed, allocator)
+	testing.expect_value(test, changed.root, original[7].key)
+	first, found := database.read_selected(&changed, 0, allocator)
+	if !testing.expect(test, found) do return
+	defer memory.free_slice(first.data, allocator)
+	testing.expect(test, first.key == original[1].key && bytes.equal(first.data, original[1].data))
+}

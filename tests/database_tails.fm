@@ -1,0 +1,239 @@
+#module database_tails
+
+#import "std:bytes"
+#import "std:hash/blake3"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:storage/database"
+#import "std:testing"
+
+@(test)
+catalog_tail_parity :: proc(test: ^testing.T) {
+	folder, folder_error := os.make_directory_temp("", "formula-database-tails-*")
+	if !testing.expect_value(test, folder_error, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	name         := path.join(folder, "database")
+	heap         := os.heap_allocator()
+	large, error := memory.make_slice(u8, 2 * 1024 * 1024 + 17, heap)
+	if !testing.expect_value(test, error, memory.Allocator_Error.None) do return
+	defer memory.free_slice(large, heap)
+
+	first         := database.Entry {blake3.hash_string("first"), transmute([]u8) "old"}
+	shared        := database.Entry {blake3.hash_string("shared"), transmute([]u8) "unchanged"}
+	base_entries  := database.Entry.[{blake3.hash_string("large"), large}, first, shared]
+	base, encoded := database.encode(base_entries[:], heap)
+	if !testing.expect(test, encoded) do return
+	defer memory.free_slice(base, heap)
+
+	replacement  := database.Entry {first.key, transmute([]u8) "new"}
+	next_entries := database.Entry.[shared, replacement]
+	pin := blake3.digest_hex(blake3.hash_bytes(base))
+	next, extended := database.extend(base, string(pin[:]), next_entries[:], heap)
+	if !testing.expect(test, extended) do return
+	defer memory.free_slice(next, heap)
+
+	last_entries := database.Entry.[replacement, shared]
+	pin = blake3.digest_hex(blake3.hash_bytes(next))
+	last, reordered := database.extend(next, string(pin[:]), last_entries[:], heap)
+	if !testing.expect(test, reordered) do return
+	defer memory.free_slice(last, heap)
+
+	if !testing.expect_value(test, os.write_entire_file(name, last), os.Error.None) do return
+	file, opened := os.open(name, {.Read, .Write})
+	if !testing.expect_value(test, opened, os.Error.None) do return
+	defer _ = os.close(file)
+	if !testing.expect(test, os.try_lock_exclusive(file)) do return
+	ends     := int.[len(base), len(next), len(last)]
+	expected := []database.Entry.[base_entries[:], next_entries[:], last_entries[:]]
+
+	for width in int.[0, 1, 2, 0x7fff_ffff_ffff_ffff] {
+		check_catalog_tails(test, last, file, ends[:], expected[:], width, heap)
+	}
+
+	// This budget cannot hold the large unselected payload, even once.
+	budget: [8192]u8
+	arena := memory.arena_make(budget[:])
+	check_catalog_tails(test, last, file, ends[:], expected[:], 2, memory.arena_allocator(&arena))
+}
+
+check_catalog_tails :: proc(
+	test: ^testing.T,
+	data: []u8,
+	file: os.File,
+	ends: []int,
+	expected: [][]database.Entry,
+	width: int,
+	backing: Allocator,
+) {
+	tracker := memory.tracking_allocator_make(backing, os.heap_allocator())
+	defer memory.tracking_allocator_destroy(&tracker)
+	defer {
+		testing.expect_value(test, tracker.live_count, 0)
+		testing.expect_value(test, tracker.bad_free_count, 0)
+	}
+	allocator := memory.tracking_allocator(&tracker)
+	memory_tails, borrowed := database.catalog_tails(data, width, allocator)
+	if !testing.expect(test, borrowed) do return
+	defer database.destroy_catalog_tails(memory_tails, allocator)
+	file_tails, read := database.read_catalog_tails(file, len(data), width, allocator)
+	if !testing.expect(test, read) do return
+	defer database.destroy_catalog_tails(file_tails, allocator)
+
+	if !testing.expect_value(test, len(memory_tails), len(ends)) do return
+	if !testing.expect_value(test, len(file_tails), len(ends)) do return
+
+	for end, generation in ends {
+		from_memory := memory_tails[generation]
+		from_file   := file_tails[generation]
+		testing.expect_value(test, from_memory.end, end)
+		testing.expect_value(test, from_file.end, end)
+		entries := expected[generation]
+		count   := min(width, len(entries))
+		if !testing.expect_value(test, len(from_memory.entries), count) do return
+		if !testing.expect_value(test, len(from_file.entries), count) do return
+
+		for entry, position in entries[len(entries) - count:] {
+			borrowed_entry := from_memory.entries[position]
+			read_entry     := from_file.entries[position]
+			testing.expect_value(test, borrowed_entry.key, entry.key)
+			testing.expect_value(test, read_entry.key, entry.key)
+			testing.expect(test, bytes.equal(borrowed_entry.data, entry.data))
+			testing.expect(test, bytes.equal(read_entry.data, entry.data))
+			offset := uintptr(raw_data(borrowed_entry.data)) - uintptr(raw_data(data))
+			testing.expect(test, offset <= uintptr(end - len(entry.data)))
+		}
+	}
+
+	if width == 0 do return
+	initial := file_tails[0].entries
+	current := file_tails[2].entries
+	testing.expect(test, raw_data(initial[len(initial) - 1].data) == raw_data(current[len(current) - 1].data))
+	if width > 1 {
+		child := file_tails[1].entries
+		testing.expect(test, raw_data(child[0].data) == raw_data(current[1].data))
+		testing.expect(test, raw_data(child[1].data) == raw_data(current[0].data))
+		testing.expect(test, raw_data(initial[len(initial) - 2].data) != raw_data(current[0].data))
+	}
+}
+
+@(test)
+invalid_catalog_tails :: proc(test: ^testing.T) {
+	folder, folder_error := os.make_directory_temp("", "formula-invalid-tails-*")
+	if !testing.expect_value(test, folder_error, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	name := path.join(folder, "database")
+	heap := os.heap_allocator()
+	base_entries := database.Entry.[
+		{blake3.hash_string("one"), transmute([]u8) "a"},
+		{blake3.hash_string("two"), transmute([]u8) "b"},
+		{blake3.hash_string("three"), transmute([]u8) "c"},
+	]
+	base, encoded := database.encode(base_entries[:], heap)
+	if !testing.expect(test, encoded) do return
+	defer memory.free_slice(base, heap)
+	pin := blake3.digest_hex(blake3.hash_bytes(base))
+	next_entries   := base_entries
+	next_entries[0] = {blake3.hash_string("four"), transmute([]u8) "d"}
+	data, extended := database.extend(base, string(pin[:]), next_entries[:], heap)
+	if !testing.expect(test, extended) do return
+	defer memory.free_slice(data, heap)
+	if !testing.expect_value(test, os.write_entire_file(name, data), os.Error.None) do return
+	file, opened := os.open(name, {.Read, .Write})
+	if !testing.expect_value(test, opened, os.Error.None) do return
+	defer _ = os.close(file)
+	if !testing.expect(test, os.try_lock_exclusive(file)) do return
+
+	tracker := memory.tracking_allocator_make(heap, heap)
+	defer memory.tracking_allocator_destroy(&tracker)
+	allocator := memory.tracking_allocator(&tracker)
+	check_tail_acceptance(test, data, file, -1, allocator)
+	_, stale := database.read_catalog_tails(file, len(base), 1, allocator)
+	testing.expect(test, !stale)
+
+	first  := 20
+	second := first + 36 + len(base_entries[0].data)
+	third  := second + 36 + len(base_entries[1].data)
+	index  := len(base) - 4 * (2 * len(base_entries))
+	// The first catalog word is outside the tail. Record 3 exists only in the second generation.
+	changes := [2]u32.[{8, 0xffff_ffff}, {12, 0xffff_ffff}, {u32(third + 32), 0xffff_ffff},
+		{u32(index), 21}, {u32(len(base) - 12), 3}, {u32(len(data) - 4), 0xffff_ffff}, {u32(len(data) - 8), 2}]
+
+	for change in changes {
+		offset := int(change[0])
+		word   := data[offset:offset + 4]
+		saved  := bytes.unchecked_get_u32_le(word)
+		bytes.unchecked_put_u32_le(word, change[1])
+		count, write_error := os.write_at(file, word, i64(offset))
+		if !testing.expect(test, count == 4 && write_error == .None) do return
+		check_tail_acceptance(test, data, file, 1, allocator)
+		bytes.unchecked_put_u32_le(word, saved)
+		count, write_error = os.write_at(file, word, i64(offset))
+		if !testing.expect(test, count == 4 && write_error == .None) do return
+	}
+
+	// Only the file reader skips lengths outside the selected tail.
+	length := data[first + 32:first + 36]
+	bytes.unchecked_put_u32_le(length, 0xffff_ffff)
+	count, write_error := os.write_at(file, length, i64(first + 32))
+	if !testing.expect(test, count == 4 && write_error == .None) do return
+
+	for width in int.[0, 1] {
+		borrowed, accepted := database.catalog_tails(data, width, allocator)
+		defer database.destroy_catalog_tails(borrowed, allocator)
+		testing.expect(test, !accepted && borrowed == nil)
+		selective, read := database.read_catalog_tails(file, len(data), width, allocator)
+		defer database.destroy_catalog_tails(selective, allocator)
+		testing.expect(test, read && selective != nil)
+	}
+
+	check_tail_acceptance(test, data, file, 3, allocator)
+	bytes.unchecked_put_u32_le(length, u32(len(base_entries[0].data)))
+	count, write_error = os.write_at(file, length, i64(first + 32))
+	if !testing.expect(test, count == 4 && write_error == .None) do return
+
+	key := data[first:first + blake3.DIGEST_SIZE]
+	_    = copy(key, data[third:third + blake3.DIGEST_SIZE])
+	count, write_error = os.write_at(file, key, i64(first))
+	if !testing.expect(test, count == len(key) && write_error == .None) do return
+	check_tail_acceptance(test, data, file, 1, allocator, true)
+	check_tail_acceptance(test, data, file, 3, allocator)
+	_ = copy(key, base_entries[0].key[:])
+	count, write_error = os.write_at(file, key, i64(first))
+	if !testing.expect(test, count == len(key) && write_error == .None) do return
+
+	// Force allocation failure after some allocations and check cleanup.
+	buffer: [768]u8
+	arena   := memory.arena_make(buffer[:])
+	limited := memory.tracking_allocator_make(memory.arena_allocator(&arena), heap)
+	defer memory.tracking_allocator_destroy(&limited)
+	bounded := memory.tracking_allocator(&limited)
+	memory_result, memory_ok := database.catalog_tails(data, 1, bounded)
+	database.destroy_catalog_tails(memory_result, bounded)
+	testing.expect(test, !memory_ok && memory_result == nil)
+	testing.expect_value(test, limited.live_count, 0)
+	testing.expect(test, limited.allocation_count > 0)
+	memory.arena_clear(&arena)
+	before := limited.allocation_count
+	file_result, file_ok := database.read_catalog_tails(file, len(data), 1, bounded)
+	database.destroy_catalog_tails(file_result, bounded)
+	testing.expect(test, !file_ok && file_result == nil)
+	testing.expect_value(test, limited.live_count, 0)
+	testing.expect_value(test, limited.bad_free_count, 0)
+	testing.expect(test, limited.allocation_count > before)
+
+	partial := data[:len(data) - 1]
+	if !testing.expect_value(test, os.truncate(file, i64(len(partial))), os.Error.None) do return
+	check_tail_acceptance(test, partial, file, 1, allocator)
+	testing.expect_value(test, tracker.live_count, 0)
+	testing.expect_value(test, tracker.bad_free_count, 0)
+}
+
+check_tail_acceptance :: proc(test: ^testing.T, data: []u8, file: os.File, width: int, allocator: Allocator, valid := false) {
+	from_memory, memory_ok := database.catalog_tails(data, width, allocator)
+	from_file, file_ok     := database.read_catalog_tails(file, len(data), width, allocator)
+	defer database.destroy_catalog_tails(from_memory, allocator)
+	defer database.destroy_catalog_tails(from_file, allocator)
+	testing.expect(test, memory_ok == valid && (from_memory != nil) == valid)
+	testing.expect(test, file_ok == valid && (from_file != nil) == valid)
+}

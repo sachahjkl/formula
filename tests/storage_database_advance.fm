@@ -1,0 +1,203 @@
+#module storage_database_advance
+
+#import "std:bytes"
+#import "std:hash/blake3"
+#import "std:memory"
+#import "std:os"
+#import "std:storage/database"
+#import "std:testing"
+
+// Authenticate even malformed suffixes to exercise checks beyond the digest.
+reject :: proc(test: ^testing.T, parent: ^database.Indexed, suffix: []u8, allocator: Allocator) {
+	stream := parent.stream
+	blake3.update(&stream, suffix)
+	view, accepted := database.advance_indexed(parent, suffix, blake3.final(&stream), allocator)
+	if accepted do database.destroy_indexed(&view, allocator)
+	testing.expect(test, !accepted)
+}
+
+@(test)
+advance_generations :: proc(test: ^testing.T) {
+	heap    := os.heap_allocator()
+	tracker := memory.tracking_allocator_make(heap, heap)
+	defer memory.tracking_allocator_destroy(&tracker)
+	defer {
+		testing.expect_value(test, tracker.bad_free_count, 0)
+		testing.expect_value(test, tracker.live_count, 0)
+	}
+	allocator     := memory.tracking_allocator(&tracker)
+	first         := database.Entry {blake3.hash_string("one"), transmute([]u8) "old"}
+	second        := database.Entry {blake3.hash_string("two"), transmute([]u8) "kept"}
+	third         := database.Entry {blake3.hash_string("three"), transmute([]u8) "removed"}
+	original      := database.Entry.[first, second, third]
+	base, encoded := database.encode(original[:], heap)
+	if !testing.expect(test, encoded) do return
+	defer memory.free_slice(base, heap)
+	testing.expect_value(test, bytes.unchecked_get_u32_le(base[16:]), u32(0x8000_0001))
+	base_pin       := blake3.digest_hex(blake3.hash_bytes(base))
+	parent, opened := database.open_indexed(base, string(base_pin[:]), heap)
+	if !testing.expect(test, opened) do return
+	defer database.destroy_indexed(&parent, heap)
+	if !testing.expect_value(test, len(parent.catalog), 12) do return
+
+	for position in 0..<len(original) {
+		testing.expect_value(test, bytes.unchecked_get_u32_le(parent.catalog[4 * position:]), u32(position))
+	}
+
+	changed := database.Entry.[second, {first.key, transmute([]u8) "replacement"}, {blake3.hash_string("four"), transmute([]u8) "new"}]
+	suffix, digest, appended := database.append_indexed(&parent, changed[:], heap)
+	if !testing.expect(test, appended) do return
+	defer memory.free_slice(suffix, heap)
+	testing.expect_value(test, bytes.unchecked_get_u32_le(suffix[16:]), u32(3))
+
+	reject(test, &parent, suffix[:len(suffix) - 1], allocator)
+	suffix[56]        += 1
+	invalid, accepted := database.advance_indexed(&parent, suffix, digest, allocator)
+	if accepted do database.destroy_indexed(&invalid, allocator)
+	testing.expect(test, !accepted)
+	suffix[56]       -= 1
+	invalid, accepted = database.advance_indexed(&parent, suffix, blake3.hash_bytes(suffix), allocator)
+	if accepted do database.destroy_indexed(&invalid, allocator)
+	testing.expect(test, !accepted)
+	suffix[len(suffix) - 20] += 1
+	reject(test, &parent, suffix, allocator)
+	suffix[len(suffix) - 20] -= 1
+	_ = copy(suffix[20:52], second.key[:])
+	reject(test, &parent, suffix, allocator)
+	_ = copy(suffix[20:52], first.key[:])
+
+	next, advanced := database.advance_indexed(&parent, suffix, digest, allocator)
+	if !testing.expect(test, advanced) do return
+	defer database.destroy_indexed(&next, allocator)
+	testing.expect_value(test, tracker.live_count, 2)
+	testing.expect_value(test, next.records, 5)
+	testing.expect_value(test, next.length, len(base) + len(suffix))
+	testing.expect_value(test, blake3.final(&parent.stream), blake3.hash_bytes(base))
+	testing.expect_value(test, blake3.final(&next.stream), digest)
+	testing.expect(test, bytes.equal(next.catalog, suffix[len(suffix) - 12:]))
+	testing.expect(test, &next.catalog[0] != &suffix[len(suffix) - 12])
+	testing.expect(test, raw_data(next.entries[0].data) == raw_data(parent.entries[1].data))
+	testing.expect(test, &next.entries[1].data[0] == &suffix[56])
+
+	for entry, position in changed {
+		testing.expect_value(test, next.entries[position].key, entry.key)
+		testing.expect(test, bytes.equal(next.entries[position].data, entry.data))
+	}
+
+	reordered := database.Entry.[changed[2], second, changed[1]]
+	last, pin, prepared := database.append_indexed(&next, reordered[:], heap)
+	if !testing.expect(test, prepared) do return
+	defer memory.free_slice(last, heap)
+	testing.expect_value(test, len(last), 32)
+
+	// Record zero has the same key as its replacement. Record one is already live.
+	for number in 0..<3 {
+		bytes.unchecked_put_u32_le(last[28:], u32(number))
+		reject(test, &next, last, allocator)
+	}
+
+	bytes.unchecked_put_u32_le(last[28:], 3)
+	final_view, valid := database.advance_indexed(&next, last, pin, allocator)
+	if !testing.expect(test, valid) do return
+	defer database.destroy_indexed(&final_view, allocator)
+	testing.expect_value(test, final_view.records, 5)
+	testing.expect_value(test, blake3.final(&final_view.stream), pin)
+
+	for position in 0..<3 {
+		testing.expect(test, &final_view.entries[position].data[0] == &next.entries[(position + 2) % 3].data[0])
+	}
+
+	run := database.Entry.[changed[1], changed[2], {blake3.hash_string("five"), transmute([]u8) "tail"}]
+	compact, compact_pin, written := database.append_indexed(&final_view, run[:], heap)
+	if !testing.expect(test, written) do return
+	defer memory.free_slice(compact, heap)
+	if !testing.expect_value(test, len(compact), 20 + 36 + len(run[2].data) + 4 + 8) do return
+	testing.expect_value(test, bytes.unchecked_get_u32_le(compact[16:]), u32(0x8000_0001))
+	testing.expect_value(test, bytes.unchecked_get_u32_le(compact[len(compact) - 8:]), u32(3))
+	testing.expect_value(test, bytes.unchecked_get_u32_le(compact[len(compact) - 4:]), u32(5))
+	bytes.unchecked_put_u32_le(compact[len(compact) - 8:], 2)
+	reject(test, &final_view, compact, allocator)
+	bytes.unchecked_put_u32_le(compact[len(compact) - 8:], 3)
+
+	advanced_run, run_opened := database.advance_indexed(&final_view, compact, compact_pin, allocator)
+	if !testing.expect(test, run_opened) do return
+	defer database.destroy_indexed(&advanced_run, allocator)
+	testing.expect_value(test, advanced_run.records, 6)
+	if !testing.expect_value(test, len(advanced_run.entries), len(run)) ||
+	!testing.expect_value(test, len(advanced_run.catalog), 4 * len(run)) do return
+
+	for expected, position in run {
+		testing.expect_value(test, bytes.unchecked_get_u32_le(advanced_run.catalog[4 * position:]), u32(3 + position))
+		testing.expect(test, advanced_run.entries[position].key == expected.key && bytes.equal(advanced_run.entries[position].data, expected.data))
+	}
+
+	testing.expect(test, raw_data(advanced_run.entries[0].data) == raw_data(final_view.entries[2].data))
+	testing.expect(test, raw_data(advanced_run.entries[1].data) == raw_data(final_view.entries[0].data))
+	testing.expect(test, raw_data(advanced_run.entries[2].data) == &compact[56])
+}
+
+@(test)
+advance_allocation_budget :: proc(test: ^testing.T) {
+	// Model a sparse catalog with a single live record after many replacements.
+	entries := database.Entry.[{blake3.hash_string("key"), transmute([]u8) "live"}]
+	catalog: [4]u8
+	bytes.unchecked_put_u32_le(catalog[:], 999999)
+	parent := database.Indexed {entries = entries[:], catalog = catalog[:], records = 1000000, length = 64000000, stream = blake3.init()}
+	heap   := os.heap_allocator()
+	suffix, digest, appended := database.append_indexed(&parent, entries[:], heap)
+	if !testing.expect(test, appended) do return
+	defer memory.free_slice(suffix, heap)
+	buffer: [4096]u8
+
+	for size in int.[1, 128, 4096] {
+		arena   := memory.arena_make(buffer[:size])
+		tracker := memory.tracking_allocator_make(memory.arena_allocator(&arena), heap)
+		defer memory.tracking_allocator_destroy(&tracker)
+		allocator      := memory.tracking_allocator(&tracker)
+		view, advanced := database.advance_indexed(&parent, suffix, digest, allocator)
+		testing.expect_value(test, advanced, size == len(buffer))
+		if advanced do database.destroy_indexed(&view, allocator)
+		testing.expect_value(test, tracker.live_count, 0)
+		testing.expect_value(test, tracker.bad_free_count, 0)
+	}
+
+	parent.length   = database.MAXIMUM_SIZE - len(suffix)
+	view, advanced := database.advance_indexed(&parent, suffix, digest, heap)
+	if !testing.expect(test, advanced) do return
+	defer database.destroy_indexed(&view, heap)
+	testing.expect_value(test, view.length, database.MAXIMUM_SIZE)
+	parent.length += 1
+	reject(test, &parent, suffix, heap)
+	_, _, overflow := database.append_indexed(&parent, entries[:], heap)
+	testing.expect(test, !overflow)
+	_, indexed := database.index_digest(suffix, &parent)
+	testing.expect(test, !indexed)
+}
+
+@(test)
+last_physical_number :: proc(test: ^testing.T) {
+	heap    := os.heap_allocator()
+	entries := database.Entry.[{blake3.hash_string("old"), transmute([]u8) "old"}]
+	changed := database.Entry.[{blake3.hash_string("new"), transmute([]u8) "new"}]
+	catalog: [4]u8
+	parent := database.Indexed {entries = entries[:], catalog = catalog[:], records = 0xffff_ffff, length = 1 << 39, stream = blake3.init()}
+	suffix, digest, appended := database.append_indexed(&parent, changed[:], heap)
+	if !testing.expect(test, appended) do return
+	defer memory.free_slice(suffix, heap)
+	testing.expect_value(test, bytes.unchecked_get_u32_le(suffix[len(suffix) - 4:]), u32(0xffff_ffff))
+	_, indexed := database.index_digest(suffix, &parent)
+	testing.expect(test, indexed)
+	view, advanced := database.advance_indexed(&parent, suffix, digest, heap)
+	if !testing.expect(test, advanced) do return
+	defer database.destroy_indexed(&view, heap)
+	testing.expect_value(test, view.records, database.MAXIMUM_RECORDS)
+	testing.expect_value(test, view.length, parent.length + len(suffix))
+	_, replacement := database.replacement_size(suffix, 0, 1)
+	testing.expect(test, !replacement)
+	_, _, overflow := database.append_indexed(&view, entries[:], heap)
+	testing.expect(test, !overflow)
+	reject(test, &view, suffix, heap)
+	reused, _, kept := database.append_indexed(&view, changed[:], heap)
+	defer memory.free_slice(reused, heap)
+	testing.expect(test, kept)
+}

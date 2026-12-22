@@ -2,6 +2,9 @@
 
 encoder :: #import "std:arch/amd64"
 #import "base:intrinsics"
+#import "std:collections"
+#import "std:lang/lexer"
+#import "std:memory"
 #import "std:lang/parser"
 #import "../../backend"
 #import "../../buildcache"
@@ -16,6 +19,7 @@ CALL_PATCH_WIDTH :: size_of(u32)
 
 @(private = "file")
 Procedure_Call :: struct {
+	slot:   u32,
 	value:  ir.Value_Id,
 	target: u32,
 }
@@ -64,7 +68,7 @@ procedure_cache_declaration :: proc(program: ^checker.Program, symbol_id: u32) -
 	symbol.is_foreign || symbol.is_polymorphic || symbol.is_asm || symbol.is_expand || symbol.is_pure ||
 	symbol.comptime_arg_mask != 0 || symbol.kind_data.procedure.nested_scope != nil ||
 	u32(symbol.file_index) >= program.file_count || symbol.decl_node == parser.NO_NODE do return nil
-	file := &program.files[symbol.file_index]
+	file := program.files[symbol.file_index]
 	if int(symbol.decl_node) >= len(file.node_symbols) || file.node_symbols[symbol.decl_node] != symbol_id do return nil
 	declaration := &file.ast.nodes[symbol.decl_node]
 	if declaration.kind != .Decl_Proc || declaration.c == parser.NO_NODE ||
@@ -73,20 +77,26 @@ procedure_cache_declaration :: proc(program: ^checker.Program, symbol_id: u32) -
 }
 
 @(private = "file")
-procedure_call_key :: proc(cg: ^backend.Codegen, key: ^buildcache.Cache_Hash, function: ^ir.Ir_Function, value, target, list: u32) -> (argument_count: u32, ok: bool) {
+procedure_target_key :: proc(cg: ^backend.Codegen, key: ^buildcache.Cache_Hash, caller, target: u32) -> bool {
 	program := cg.program
 	// Tail recursion and the entry prologue give these targets different code generation rules.
-	if target == 0 || target >= program.symbol_count || target == function.symbol_id || target == program.entry_symbol do return 0, false
+	if target == 0 || target >= program.symbol_count || target == caller || target == program.entry_symbol do return false
 	declaration := procedure_cache_declaration(program, target)
-	if declaration == nil || declaration.flags & parser.NODE_FLAG_FORCE_NO_INLINE == 0 do return 0, false
+	if declaration == nil || declaration.flags & parser.NODE_FLAG_FORCE_NO_INLINE == 0 do return false
 	symbol := &program.symbols[target]
 	if symbol.simd_bytes != 0 || symbol.link != nil || symbol.is_export || symbol.is_init || symbol.is_test || symbol.is_cold ||
 	symbol.uses_context || symbol.has_push_context || symbol.calls_indirect_ctx ||
-	symbol.kind_data.procedure.closure_info_id != 0 || checker.contract_flags(program, target) != 0 do return 0, false
+	symbol.kind_data.procedure.closure_info_id != 0 || checker.contract_flags(program, target) != 0 do return false
 
 	signature := &program.types[symbol.type_id]
-	if signature.is_pure ||
-	!procedure_signature_key(key, program, signature, abi_descriptor_for_proc_type(cg, symbol.type_id)) do return 0, false
+	return !signature.is_pure &&
+	procedure_signature_key(key, program, signature, abi_descriptor_for_proc_type(cg, symbol.type_id))
+}
+
+@(private = "file")
+procedure_call_key :: proc(cg: ^backend.Codegen, key: ^buildcache.Cache_Hash, function: ^ir.Ir_Function, value, target, list: u32) -> (argument_count: u32, ok: bool) {
+	if !procedure_target_key(cg, key, function.symbol_id, target) do return 0, false
+	signature := &cg.program.types[cg.program.symbols[target].type_id]
 	if list >= function.extra.count do return 0, false
 	count := function.extra.items[list]
 	if count != signature.field_count || count > function.extra.count - list - 1 do return 0, false
@@ -119,27 +129,319 @@ procedure_call_order :: proc(function: ^ir.Ir_Function, calls: ^Procedure_Calls)
 	return index == calls.count
 }
 
+// A leaf has no symbol patches. All layout decisions inside its body are already
+// present in the lowered operands. Only scalar ABI properties survive outside the IR.
+@(private = "file")
+leaf_scalar :: proc(key: ^buildcache.Cache_Hash, program: ^checker.Program, type: checker.Type_Id) -> bool {
+	if type == checker.TYPE_INVALID || !backend.is_scalar_type(program, type) do return false
+	base := checker.type_unwrap_distinct(program, type)
+	info := &program.types[base]
+	#partial switch info.kind {
+	case .Int, .Bool, .Enum, .Pointer, .Rawptr:
+	case: return false
+	}
+	buildcache.cache_hash_u64(key, u64(info.kind) | (u64(info.size) << 8) | (u64(info.align) << 16) |
+		(u64(backend.scalar_load_signed(program, type)) << 32))
+	return true
+}
+
+@(private = "file")
+leaf_key :: proc(cg: ^backend.Codegen, function: ^ir.Ir_Function, procedure: ^checker.Type_Info, abi: Abi_Descriptor) -> (key: buildcache.Cache_Hash, ok: bool) {
+	program    := cg.program
+	convention := procedure.calling_convention
+	returns    := procedure.kind_data.procedure_returns
+	if procedure.kind != .Proc || (convention != .Formula && convention != .Contextless) ||
+	procedure.is_c_vararg || procedure.is_noreturn || returns.count > 1 ||
+	function.record_source_places || function.has_byte_masks ||
+	!checker.abi_descriptor_equal(abi, abi_descriptor_for(convention, .Linux)) do return {}, false
+
+	// Exclude calls, external addresses and operations that emit source-dependent diagnostics.
+	for value in u32(0)..<function.value_count {
+		if function.types[value] > .Integer_64 do return {}, false
+		#partial switch function.ops[value] {
+		case .Nop, .Constant, .Parameter, .Phi, .Add, .Subtract, .Multiply, .Divide, .Remainder,
+			.Bit_And, .Bit_Or, .Bit_Xor, .Shift_Left, .Shift_Right, .Negate, .Bit_Not,
+			.Equal, .Not_Equal, .Less, .Less_Equal, .Greater, .Greater_Equal, .Convert, .Select,
+			.Slot, .Load, .Store, .Jump, .Branch, .Return, .Copy, .Zero, .Rotate, .Byte_Swap,
+			.Count_Leading_Zeros, .Count_Trailing_Zeros, .Bitcast, .Slot_End, .Count_Ones:
+		case: return {}, false
+		}
+	}
+
+	key = cg.procedure_cache.key
+	buildcache.cache_hash_string(&key, "workspace leaf")
+	buildcache.cache_hash_u64(&key, u64(convention))
+	buildcache.cache_hash_u64(&key, u64(procedure.is_pure) | (u64(program.symbols[function.symbol_id].is_pure) << 1))
+	buildcache.cache_hash_u64(&key, u64(cg.has_ctx_runtime))
+	buildcache.cache_hash_u64(&key, u64(returns.count))
+	if returns.count == 1 {
+		if program.fields[returns.first_field].flags != {} || !leaf_scalar(&key, program, returns.type_id) do return {}, false
+	} else if returns.type_id != checker.TYPE_VOID do return {}, false
+	buildcache.cache_hash_u64(&key, u64(procedure.field_count))
+
+	for index in u32(0)..<procedure.field_count {
+		field := &program.fields[procedure.first_field + index]
+		if field.flags != {} || !leaf_scalar(&key, program, field.type_id) do return {}, false
+	}
+
+	buildcache.cache_hash_u64(&key, u64(function.epoch) | (u64(function.skipped_phis) << 32))
+	buildcache.cache_hash_u64(&key, u64(function.has_replacements) | (u64(function.has_nops) << 1))
+	buildcache.cache_hash_u64(&key, u64(function.value_count) | (u64(function.block_count) << 32))
+
+	for value in u32(0)..<function.value_count {
+		buildcache.cache_hash_u64(&key, u64(function.ops[value]) | (u64(function.types[value]) << 8) |
+			(u64(function.flags[value]) << 16) | (u64(function.blocks[value]) << 32))
+		buildcache.cache_hash_u64(&key, u64(function.operand_a[value]) | (u64(function.operand_b[value]) << 32))
+		buildcache.cache_hash_u64(&key, u64(function.operand_c[value]))
+		buildcache.cache_hash_u64(&key, u64(function.constants[value]))
+	}
+
+	buildcache.cache_hash_u64(&key, u64(function.extra.count) | (u64(function.longest_list) << 32))
+
+	for index in u32(0)..<function.extra.count do buildcache.cache_hash_u64(&key, u64(function.extra.items[index]))
+
+	for block in u32(0)..<function.block_count {
+		instructions := &function.block_instructions[block]
+		predecessors := &function.block_predecessors[block]
+		buildcache.cache_hash_u64(&key, u64(instructions.count) | (u64(predecessors.count) << 32))
+
+		for index in u32(0)..<instructions.count do buildcache.cache_hash_u64(&key, u64(instructions.items[index]))
+
+		for index in u32(0)..<predecessors.count do buildcache.cache_hash_u64(&key, u64(predecessors.items[index]))
+	}
+
+	return key, true
+}
+
+@(private = "file")
+cache_candidate :: proc(cg: ^backend.Codegen, id: u32) -> bool {
+	program := cg.program
+	symbol  := &program.symbols[id]
+	return program.replacement_roots == nil && !cg.is_entry_main && cg.machine == program.machine && cg.stack_frames == nil &&
+	symbol.simd_bytes == 0 && !symbol.is_export && !symbol.is_init && !symbol.is_test && !symbol.is_cold &&
+	!symbol.uses_context && !symbol.has_push_context && !symbol.calls_indirect_ctx &&
+	symbol.kind_data.procedure.closure_info_id == 0 && checker.contract_flags(program, id) == 0
+}
+
+@(private = "file")
+checked_integer :: proc(type: checker.Type_Id) -> bool {
+	return type >= checker.TYPE_BOOL && type <= checker.TYPE_UINTPTR
+}
+
+// Use current local slots rather than the absolute indexes assigned by the checker workers.
+@(private = "file")
+checked_binding :: proc(key: ^buildcache.Cache_Hash, program: ^checker.Program, symbol: ^checker.Symbol_Info, binding: u32) -> bool {
+	if binding >= checker.LOCAL_SYMBOL_BASE {
+		local := binding - checker.LOCAL_SYMBOL_BASE
+		first := symbol.kind_data.procedure.first_local
+		if local < first || local - first >= symbol.kind_data.procedure.local_count do return false
+		buildcache.cache_hash_u64(key, u64(checker.LOCAL_SYMBOL_BASE + local - first))
+		return true
+	}
+	if binding == 0 || binding >= program.symbol_count do return false
+	target := &program.symbols[binding]
+	if target.kind != .Const || target.removed || target.alias_target != 0 || target.const_wide ||
+	!target.const_evaluated || target.const_is_load || target.marks & checker.SYMBOL_MARK_WEAK_IMPORT != 0 ||
+	(!checked_integer(target.type_id) && target.type_id != checker.TYPE_UNTYPED_INT) do return false
+	buildcache.cache_hash_u64(key, u64(target.type_id))
+	buildcache.cache_hash_u64(key, u64(target.file_index) | (u64(target.decl_node) << 32))
+	buildcache.cache_hash_u64(key, u64(target.kind_data.constant.value))
+	return true
+}
+
+@(private = "file")
+record_pointer :: proc(program: ^checker.Program, type: checker.Type_Id) -> bool {
+	pointer := &program.types[type]
+	if pointer.kind != .Pointer || pointer.is_multi || pointer.is_volatile || pointer.rel_base_size != 0 do return false
+	record := &program.types[pointer.element_type]
+	return record.kind == .Struct && record.layout_done && !record.is_soa && !record.is_aosoa &&
+	!record.is_packed && !record.is_raw_union && !record.has_placed_fields
+}
+
+// Verify the resolved member, even if the spelling and the record type ID have not changed.
+@(private = "file")
+checked_member :: proc(key: ^buildcache.Cache_Hash, program: ^checker.Program, symbol: ^checker.Symbol_Info, slot: u32) -> bool {
+	file := program.files[symbol.file_index]
+	node := &file.ast.nodes[slot]
+	if node.a == parser.NO_NODE || node.flags != 0 || !checked_integer(file.node_types[slot]) do return false
+	receiver := &file.ast.nodes[node.a]
+	binding  := file.node_symbols[node.a]
+	type     := file.node_types[node.a]
+	if receiver.kind != .Expr_Ident || receiver.flags != 0 || receiver.next != parser.NO_NODE ||
+	binding < checker.LOCAL_SYMBOL_BASE || !record_pointer(program, type) ||
+	!checked_binding(key, program, symbol, binding) do return false
+	local := &program.locals[binding - checker.LOCAL_SYMBOL_BASE]
+	if !local.is_param || local.type_id != type do return false
+	record := &program.types[program.types[type].element_type]
+	member := file.node_symbols[slot]
+	if member < record.first_field || member - record.first_field >= record.field_count do return false
+	field := &program.fields[member]
+	if field.name != checker.node_tok_text(program, symbol.file_index, node.token) || field.type_id != file.node_types[slot] ||
+	field.flags != {} || field.bit_width != 0 || field.bit_offset != 0 || len(checker.field_derefs(field)) != 0 do return false
+	buildcache.cache_hash_u64(key, u64(record.size) | (u64(record.align) << 32))
+	buildcache.cache_hash_u64(key, u64(field.offset) | (u64(field.type_id) << 32))
+	return true
+}
+
+@(private = "file")
+checked_body_key :: proc(cg: ^backend.Codegen, id: u32, abi: Abi_Descriptor, calls: ^Procedure_Calls) -> (key: buildcache.Cache_Hash, ok: bool) {
+	program := cg.program
+	if !cache_candidate(cg, id) || cg.source_places.allocator.procedure != nil do return
+	declaration := procedure_cache_declaration(program, id)
+	if declaration == nil do return
+	symbol := &program.symbols[id]
+	file   := program.files[symbol.file_index]
+	if !file.source_input || file.origin_file != symbol.file_index || file.has_decl_insert do return
+	procedure  := &program.types[symbol.type_id]
+	convention := procedure.calling_convention
+	returns    := procedure.kind_data.procedure_returns
+	if procedure.kind != .Proc || (convention != .Formula && convention != .Contextless) ||
+	procedure.is_c_vararg || procedure.is_noreturn || returns.count != 1 || !checked_integer(returns.type_id) ||
+	program.fields[returns.first_field].flags != {} || program.fields[returns.first_field].name != "" ||
+	!checker.abi_descriptor_equal(abi, abi_descriptor_for(convention, .Linux)) do return
+
+	key = cg.procedure_cache.key
+	buildcache.cache_hash_string(&key, "workspace checked body")
+	buildcache.cache_hash_u64(&key, declaration.flags)
+	buildcache.cache_hash_u64(&key, u64(convention) | (u64(returns.type_id) << 8) | (u64(procedure.is_pure) << 32) | (u64(cg.has_ctx_runtime) << 33))
+	locals := &symbol.kind_data.procedure
+	if locals.local_count < procedure.field_count do return
+	buildcache.cache_hash_u64(&key, u64(procedure.field_count) | (u64(locals.local_count) << 32))
+
+	for index in u32(0)..<locals.local_count {
+		local := &program.locals[locals.first_local + index]
+		if (!checked_integer(local.type_id) && !(local.is_param && record_pointer(program, local.type_id))) || local.is_param != (index < procedure.field_count) ||
+		local.static_symbol != 0 || local.is_ref || local.is_soa_ref || local.holds_local_closure || local.zip_count != 0 do return
+		if local.is_param {
+			field := &program.fields[procedure.first_field + index]
+			if field.flags != {} || field.type_id != local.type_id || local.param_index != index do return
+		}
+		buildcache.cache_hash_u64(&key, u64(local.type_id) | (u64(.No_Alias in local.flags) << 32))
+	}
+
+	// Follow actual edges: edits can move nodes outside the parser's original allocation range.
+	// A nonzero target marks the completion of a call after its arguments.
+	pending := collections.Array(Procedure_Call) {allocator = memory.arena_allocator(&cg.ssa_arena)}
+	if collections.array_append(&pending, Procedure_Call { slot = declaration.c }) != .None do return
+	remaining := file.ast.node_count
+
+	for pending.count > 0 {
+		visit, _ := collections.array_pop(&pending)
+		slot     := visit.slot
+		if visit.target != 0 {
+			if calls.count == buildcache.PROCEDURE_PATCH_LIMIT do return
+
+			for index in u32(0)..<calls.count {
+				if calls.items[index].slot == slot do return
+			}
+
+			calls.items[calls.count] = visit
+			calls.count += 1
+			continue
+		}
+		if remaining == 0 || slot >= file.ast.node_count do return
+		remaining -= 1
+		node      := &file.ast.nodes[slot]
+		type      := file.node_types[slot]
+		binding   := file.node_symbols[slot]
+		if node.attribute_metadata != 0 || (!checked_integer(type) && type != checker.TYPE_INVALID &&
+			type != checker.TYPE_VOID && type != checker.TYPE_UNTYPED_INT && type != checker.TYPE_UNTYPED_BOOL) do return
+		mask := parser.node_child_mask(node.kind)
+		#partial switch node.kind {
+		case .Expr_Selector:
+			if !checked_member(&key, program, symbol, slot) do return
+			mask &= ~parser.AST_CHILD_A
+		case .Expr_Call:
+			if node.a == parser.NO_NODE || node.a >= file.ast.node_count || node.flags != 0 ||
+			file.ast.nodes[node.a].kind != .Expr_Ident || file.ast.nodes[node.a].flags != 0 ||
+			file.node_symbols[node.a] != binding || !procedure_target_key(cg, &key, id, binding) do return
+			target    := &program.symbols[binding]
+			signature := &program.types[target.type_id]
+			if type != signature.kind_data.procedure_returns.type_id || file.node_types[node.a] != target.type_id do return
+			argument := node.b
+
+			for index in u32(0)..<signature.field_count {
+				if argument == parser.NO_NODE || argument >= file.ast.node_count ||
+				file.node_types[argument] != program.fields[signature.first_field + index].type_id do return
+				argument = file.ast.nodes[argument].next
+			}
+
+			if argument != parser.NO_NODE do return
+			buildcache.cache_hash_u64(&key, u64(target.file_index) | (u64(target.decl_node) << 32))
+			buildcache.cache_hash_string(&key, checker.node_tok_text(program, symbol.file_index, file.ast.nodes[node.a].token))
+			visit.target = binding
+			mask        &= ~parser.AST_CHILD_A
+		case .Field, .Expr_Ident:
+			if !checked_binding(&key, program, symbol, binding) do return
+		case .Stmt_Block, .Stmt_Return, .Stmt_If, .If_Clause, .Stmt_For, .Stmt_Assign, .Stmt_Var_Decl,
+			.Expr_Int, .Expr_Bool, .Expr_Unary, .Expr_Binary:
+			if binding != 0 do return
+		case: return
+		}
+		token := file.ast.tokens[node.token]
+		buildcache.cache_hash_u64(&key, u64(node.kind) | (u64(type) << 16) | (u64(token.kind) << 32))
+		buildcache.cache_hash_u64(&key, node.flags)
+		buildcache.cache_hash_string(&key, lexer.token_text(file.ast.source, token))
+
+		if node.next != parser.NO_NODE && collections.array_append(&pending, Procedure_Call { slot = node.next }) != .None do return
+		if visit.target != 0 && collections.array_append(&pending, visit) != .None do return
+
+		for child, position in u32.[node.d, node.c, node.b, node.a] {
+			if child == parser.NO_NODE || mask & (parser.AST_CHILD_D >> u8(position)) == 0 do continue
+			if collections.array_append(&pending, Procedure_Call { slot = child }) != .None do return
+		}
+
+		buildcache.cache_hash_u64(&key, u64(node.a) | (u64(node.b) << 32))
+		buildcache.cache_hash_u64(&key, u64(node.c) | (u64(node.d) << 32))
+		buildcache.cache_hash_u64(&key, u64(slot) | (u64(node.next) << 32))
+	}
+
+	return key, true
+}
+
+// Publish only after lowering confirms the checked dependencies and patch order.
+@(private)
+restore_checked_body :: proc(cg: ^backend.Codegen, id: u32, abi: Abi_Descriptor, calls: ^Procedure_Calls) -> bool {
+	calls.count = 0
+	key        := checked_body_key(cg, id, abi, calls) or_return
+	result     := cg.procedure_result
+	result.checked = true
+	result.key     = key
+
+	for multiple in bool.[false, true] {
+		tagged := key
+		buildcache.cache_hash_u64(&tagged, u64(multiple))
+		if !restore_machine_code(cg, tagged, calls) do continue
+		result.key        = tagged
+		result.multiblock = multiple
+		return true
+	}
+
+	return false
+}
+
 // The lowered block must contain every input to the optimizer and selector except the fixed machine and scalar ABI.
 // In particular, an integer-width value does not suffice: an address can have the same IR type.
 @(private = "file")
 procedure_key :: proc(cg: ^backend.Codegen, function: ^ir.Ir_Function, abi: Abi_Descriptor, calls: ^Procedure_Calls) -> (key: buildcache.Cache_Hash, ok: bool) {
 	program := cg.program
 	symbol  := &program.symbols[function.symbol_id]
-	if program.replacement_roots != nil || cg.is_entry_main || cg.machine != program.machine || cg.stack_frames != nil ||
-	symbol.simd_bytes != 0 || symbol.is_export || symbol.is_init || symbol.is_test || symbol.is_cold ||
-	symbol.uses_context || symbol.has_push_context || symbol.calls_indirect_ctx ||
-	symbol.kind_data.procedure.closure_info_id != 0 || checker.contract_flags(program, function.symbol_id) != 0 do return {}, false
+	if !cache_candidate(cg, function.symbol_id) do return {}, false
 
-	if function.block_count != 1 || function.value_count == 0 || function.value_count > PROCEDURE_VALUE_LIMIT ||
+	if function.block_count == 0 || function.value_count == 0 ||
 	function.return_slot != ir.NO_VALUE || function.string_count != 0 ||
 	function.vector_place_count != 0 || function.vectorized_loops != 0 || function.vector_bytes != 0 ||
-	function.skipped_phis != 0 || function.operand_buffer_limit != 0 ||
-	function.has_replacements || function.has_nops ||
+	function.operand_buffer_limit != 0 ||
 	function.uses_context || function.sets_context || function.debug_checks_use_context do return {}, false
 
 	if function.proc_type != symbol.type_id do return {}, false
 	procedure := &program.types[function.proc_type]
 
+	if cg.procedure_cache.workspace {
+		if leaf, accepted := leaf_key(cg, function, procedure, abi); accepted do return leaf, true
+	}
+	if function.block_count != 1 || function.value_count > PROCEDURE_VALUE_LIMIT ||
+	function.skipped_phis != 0 || function.has_replacements || function.has_nops do return {}, false
 	key = cg.procedure_cache.key
 	if !procedure_signature_key(&key, program, procedure, abi) do return {}, false
 	buildcache.cache_hash_u64(&key, u64(procedure.is_pure) | (u64(symbol.is_pure) << 1))
@@ -211,18 +513,38 @@ procedure_call_patch_valid :: proc(code: []u8, offset, minimum: int) -> bool {
 }
 
 // A hit must fit the current worker buffer. A miss can still use the regular growth and retry path.
-procedure_cache_restore :: proc(cg: ^backend.Codegen, function: ^ir.Ir_Function, abi: Abi_Descriptor, calls: ^Procedure_Calls) -> (eligible: bool, restored: bool) {
+procedure_cache_restore :: proc(cg: ^backend.Codegen, function: ^ir.Ir_Function, abi: Abi_Descriptor, checked, calls: ^Procedure_Calls) -> (eligible: bool, restored: bool) {
+	result     := cg.procedure_result
 	calls.count = 0
 	key, valid := procedure_key(cg, function, abi, calls)
 	if !valid do return false, false
-	cg.procedure_result.key = key
+	result.multiblock = function.block_count > 1
+	if result.checked {
+		result.checked = checked.count == calls.count
+
+		for index in u32(0)..<calls.count {
+			if !result.checked do break
+			result.checked = checked.items[index].target == calls.items[index].target
+		}
+
+		if result.checked {
+			buildcache.cache_hash_u64(&result.key, u64(result.multiblock))
+			return true, false
+		}
+	}
+	result.key = key
+	return true, restore_machine_code(cg, key, calls)
+}
+
+@(private = "file")
+restore_machine_code :: proc(cg: ^backend.Codegen, key: buildcache.Cache_Hash, calls: ^Procedure_Calls) -> bool {
 	code, patches := buildcache.procedure_cache_lookup(cg.procedure_cache.table, key)
-	if len(code) == 0 || len(code) > int(cg.code.capacity - cg.code.length) || len(patches) != int(calls.count) do return true, false
+	if len(code) == 0 || len(code) > int(cg.code.capacity - cg.code.length) || len(patches) != int(calls.count) do return false
 	minimum := 1
 
 	for patch in patches {
 		offset := int(patch.offset)
-		if !procedure_call_patch_valid(code, offset, minimum) do return true, false
+		if !procedure_call_patch_valid(code, offset, minimum) do return false
 		minimum = offset + CALL_PATCH_WIDTH + 1
 	}
 
@@ -234,7 +556,7 @@ procedure_cache_restore :: proc(cg: ^backend.Codegen, function: ^ir.Ir_Function,
 	cg.procedure_result.valid       = true
 	cg.procedure_result.reused      = true
 	cg.procedure_result.patch_count = u16(calls.count)
-	return true, true
+	return true
 }
 
 procedure_cache_save :: proc(cg: ^backend.Codegen, function: ^ir.Ir_Function, calls: ^Procedure_Calls, start, first_patch: u32) {

@@ -57,6 +57,21 @@ frame. The first coherent memory type can favor writes and make those reads expe
 Keep the upload buffer independent. A device without cached coherent memory can still
 provide readback through coherent memory.
 
+## X11 window size
+
+The requested size is only the initial size. A window manager can resize an owner while its modal child has focus.
+Route ConfigureNotify by the configured window ID, independently of the input target.
+Keep the newest valid pixel size per window. A move alone needs no new frame.
+
+Coalesce size changes until the next paint. Recreate the renderer and its buffers before layout and reattach a direct surface.
+Present the same dimensions that the renderer used. An exposure or input event cannot correct a stale frame size.
+For example, shrinking a 1200 × 800 window to 760 × 480 must move the right and bottom edges into view.
+
+Reject an invalid initial size and ignore invalid notifications. PutImage uses signed 16-bit pixel coordinates.
+The last pixel must fit on each axis. A display resolution gives no useful bound on the area of a window.
+Compute the pixel count from the requested dimensions. Check each buffer's byte count against the allocator's integer range.
+Release the old frame before allocation. If allocation fails, release partial buffers and stop the host before drawing.
+
 ## The first frame
 
 Keep the software kernels on interleaved RGBA. Four vector accesses cover a batch of

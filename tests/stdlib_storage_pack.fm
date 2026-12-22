@@ -1,0 +1,401 @@
+#module stdlib_storage_pack
+
+#import "std:bytes"
+#import "std:encoding/base"
+#import "std:hash/blake3"
+#import "std:memory"
+#import "std:os"
+#import "std:storage/pack"
+#import "std:testing"
+
+// Two records at offsets 12 and 51. The second key sorts before the first.
+FIXTURE :: "464d504b0100000002000000" +
+"800000000000000000000000000000000000000000000000000000000000000203000000410042" +
+"800000000000000000000000000000000000000000000000000000000000000101000000ff" +
+"330000000c000000"
+
+@(test)
+canonical_pack :: proc(test: ^testing.T) {
+	backing: [96]u8
+	fixture, fixture_error := base.hex_decode_into(backing[:], FIXTURE)
+	if !testing.expect_value(test, fixture_error, base.Encoding_Error.None) do return
+
+	first_key: blake3.Digest
+	first_key[0], first_key[31] = 0x80, 2
+	second_key     := first_key
+	second_key[31]  = 1
+	first_payload  := u8.[0x41, 0, 0x42]
+	second_payload := u8.[0xff]
+	original       := pack.Entry.[{first_key, first_payload[:]}, {second_key, second_payload[:]}]
+	heap    := os.heap_allocator()
+	tracker := memory.tracking_allocator_make(heap, heap)
+	defer memory.tracking_allocator_destroy(&tracker)
+	allocator := memory.tracking_allocator(&tracker)
+
+	encoded, encode_ok := pack.encode(original[:], allocator)
+	if !testing.expect(test, encode_ok) do return
+	testing.expect(test, bytes.equal(encoded, fixture))
+	testing.expect(test, original[0].key == first_key && original[1].key == second_key)
+	testing.expect_value(test, tracker.live_count, 1)
+
+	storage: [150]u8 = ---
+	builder         := pack.builder_make(storage[:], allocator)
+	defer pack.destroy_builder(&builder)
+	first_stored, first_ok   := pack.append(&builder, first_key, first_payload[:])
+	second_stored, second_ok := pack.append(&builder, second_key, second_payload[:])
+	testing.expect(test, first_ok && bytes.equal(first_stored, first_payload[:]) && raw_data(first_stored) == &storage[48])
+	testing.expect(test, second_ok && bytes.equal(second_stored, second_payload[:]) && raw_data(second_stored) == &storage[87])
+	incremental, finish_ok := pack.finish(&builder)
+	testing.expect(test, finish_ok && raw_data(incremental) == raw_data(storage[:]) && bytes.equal(incremental, encoded))
+	repeated, repeat_ok := pack.finish(&builder)
+	testing.expect(test, repeat_ok && raw_data(repeated) == raw_data(incremental) && bytes.equal(repeated, fixture))
+	rejected, append_ok := pack.append(&builder, {}, second_payload[:])
+	testing.expect(test, !append_ok && rejected == nil)
+	pack.destroy_builder(&builder)
+	testing.expect(test, bytes.equal(incremental, fixture))
+	testing.expect_value(test, tracker.live_count, 1)
+
+	memory.free_slice(encoded, allocator)
+	testing.expect_value(test, tracker.live_count, 0)
+
+	pin := blake3.hash_bytes(fixture)
+	view, open_ok := pack.open(fixture, pin, allocator)
+	if !testing.expect(test, open_ok) do return
+	defer pack.destroy(&view, allocator)
+	if !testing.expect_value(test, len(view.entries), 2) do return
+	testing.expect(test, view.entries[0].key == second_key && view.entries[1].key == first_key)
+	first  := pack.lookup(view, first_key)
+	second := pack.lookup(view, second_key)
+	testing.expect(test, bytes.equal(first, first_payload[:]) && raw_data(first) == &fixture[48])
+	testing.expect(test, bytes.equal(second, second_payload[:]) && raw_data(second) == &fixture[87])
+	testing.expect(test, pack.lookup(view, {}) == nil)
+	missing    := first_key
+	missing[31] = 3
+	testing.expect(test, pack.lookup(view, missing) == nil)
+
+	for from_view in bool.[false, true] {
+		entries: []pack.Entry
+		ok: bool
+		if from_view {
+			entries, ok = pack.ordered(view, allocator)
+		} else {
+			entries, ok = pack.open_ordered(fixture, pin, allocator)
+		}
+		defer memory.free_slice(entries, allocator)
+		if !testing.expect(test, ok && len(entries) == 2) do return
+		testing.expect(test, entries[0].key == first_key && entries[1].key == second_key)
+		testing.expect(test, raw_data(entries[0].data) == raw_data(first) && len(entries[0].data) == len(first))
+		testing.expect(test, raw_data(entries[1].data) == raw_data(second) && len(entries[1].data) == len(second))
+		testing.expect_value(test, tracker.live_count, 2)
+	}
+
+	testing.expect(test, view.entries[0].key == second_key && view.entries[1].key == first_key)
+	testing.expect_value(test, tracker.live_count, 1)
+	pack.destroy(&view, allocator)
+	testing.expect(test, view.entries == nil)
+	testing.expect_value(test, tracker.live_count, 0)
+	testing.expect_value(test, tracker.bad_free_count, 0)
+	testing.expect_value(test, fixture[48], u8(0x41))
+}
+
+@(test)
+physical_order_across_index_buckets :: proc(test: ^testing.T) {
+	payload := u8.[0x11, 0x22, 0x33]
+	original: [64]pack.Entry
+
+	for &entry, position in original {
+		entry.key[0] = u8((position * 37) % len(original))
+		entry.data   = payload[:1 + position % len(payload)]
+	}
+
+	allocator := os.heap_allocator()
+	encoded, encode_ok := pack.encode(original[:], allocator)
+	if !testing.expect(test, encode_ok) do return
+	defer memory.free_slice(encoded, allocator)
+	pin := blake3.hash_bytes(encoded)
+
+	entries, ordered_ok := pack.open_ordered(encoded, pin, allocator)
+	defer memory.free_slice(entries, allocator)
+	if !testing.expect(test, ordered_ok && len(entries) == len(original)) do return
+
+	view, open_ok := pack.open(encoded, pin, allocator)
+	defer pack.destroy(&view, allocator)
+	if !testing.expect(test, open_ok && len(view.entries) == len(original)) do return
+
+	for entry, position in entries {
+		testing.expect(test, entry.key == original[position].key && bytes.equal(entry.data, original[position].data))
+		testing.expect_value(test, view.entries[position].key[0], u8(position))
+		testing.expect(test, raw_data(pack.lookup(view, entry.key)) == raw_data(entry.data))
+	}
+}
+
+@(test)
+invalid_packs_with_matching_digest :: proc(test: ^testing.T) {
+	backing: [97]u8
+	fixture, fixture_error := base.hex_decode_into(backing[:], FIXTURE)
+	if !testing.expect_value(test, fixture_error, base.Encoding_Error.None) do return
+	heap    := os.heap_allocator()
+	tracker := memory.tracking_allocator_make(heap, heap)
+	defer memory.tracking_allocator_destroy(&tracker)
+	allocator := memory.tracking_allocator(&tracker)
+
+	pin := blake3.hash_bytes(fixture)
+	// Reject the length before hashing bytes outside the fixture.
+	oversize := ([^]u8)(raw_data(fixture))[:pack.MAXIMUM_SIZE + 1]
+	expect_refusal(test, oversize, pin, allocator)
+	fixture[48] = 0x42
+	expect_refusal(test, fixture, pin, allocator)
+	testing.expect_value(test, tracker.allocation_count, 0)
+	fixture[48] = 0x41
+
+	for length in 0..<len(fixture) {
+		truncated := fixture[:length]
+		expect_refusal(test, truncated, blake3.hash_bytes(truncated), allocator)
+	}
+
+	extended := backing[:]
+	expect_refusal(test, extended, blake3.hash_bytes(extended), allocator)
+
+	Mutation :: struct {
+		offset: int,
+		value:  u8,
+	}
+	mutations := Mutation.[
+		{0, 'X'}, // Bad magic.
+		{4, 2}, // Unknown version.
+		{8, 0}, // Empty pack.
+		{8, 3}, // Too many records for the pack size.
+		{11, 0xff}, // Untrusted high count.
+		{43, 1}, // Duplicate key.
+		{44, 0}, // Empty payload.
+		{44, 2}, // Record boundary no longer matches the index.
+		{47, 0xff}, // Untrusted high payload length.
+		{88, 12}, // Repeated offset and missing record.
+		{88, 52}, // Offset inside a record.
+		{88, 0}, // Offset into the header.
+		{91, 0xff}, // Offset outside the pack.
+	]
+
+	for mutation in mutations {
+		saved := fixture[mutation.offset]
+		fixture[mutation.offset] = mutation.value
+		expect_refusal(test, fixture, blake3.hash_bytes(fixture), allocator)
+		fixture[mutation.offset] = saved
+	}
+
+	fixture[88], fixture[92] = 12, 51
+	expect_refusal(test, fixture, blake3.hash_bytes(fixture), allocator)
+	testing.expect_value(test, tracker.live_count, 0)
+	testing.expect_value(test, tracker.bad_free_count, 0)
+}
+
+@(test)
+index_cannot_name_an_embedded_record :: proc(test: ^testing.T) {
+	// A complete record at offset 48 is part of the payload of the record at 12.
+	// The index names it in place of the second record at offset 85.
+	embedded := "464d504b0100000002000000" +
+	"800000000000000000000000000000000000000000000000000000000000000225000000" +
+	"800000000000000000000000000000000000000000000000000000000000000101000000ff" +
+	"80000000000000000000000000000000000000000000000000000000000000000100000041" +
+	"300000000c000000"
+	backing: [130]u8
+	fixture, fixture_error := base.hex_decode_into(backing[:], embedded)
+	if !testing.expect_value(test, fixture_error, base.Encoding_Error.None) do return
+	allocator := os.heap_allocator()
+	expect_refusal(test, fixture, blake3.hash_bytes(fixture), allocator)
+
+	fixture[122] = 85
+	view, ok    := pack.open(fixture, blake3.hash_bytes(fixture), allocator)
+	defer pack.destroy(&view, allocator)
+	testing.expect(test, ok)
+}
+
+expect_refusal :: proc(test: ^testing.T, data: []u8, pin: blake3.Digest, allocator: Allocator) {
+	view, ok := pack.open(data, pin, allocator)
+	defer pack.destroy(&view, allocator)
+	testing.expect(test, !ok && view.entries == nil)
+	entries, ordered_ok := pack.open_ordered(data, pin, allocator)
+	defer memory.free_slice(entries, allocator)
+	testing.expect(test, !ordered_ok && entries == nil)
+}
+
+@(test)
+encode_refuses_empty_duplicate_and_oversize_entries :: proc(test: ^testing.T) {
+	heap    := os.heap_allocator()
+	tracker := memory.tracking_allocator_make(heap, heap)
+	defer memory.tracking_allocator_destroy(&tracker)
+	allocator := memory.tracking_allocator(&tracker)
+	payload   := u8.[0xab]
+	single    := pack.Entry.[{data = payload[:]}]
+	duplicate := pack.Entry.[single[0], single[0]]
+	empty     := pack.Entry.[{}]
+	// The pack size check must reject the length before allocating or reading the payload.
+	oversize := pack.Entry.[{data = ([^]u8)(raw_data(payload[:]))[:pack.MAXIMUM_PAYLOAD_SIZE + 1]}]
+	// The first payload fits in u32 but puts the next record one byte beyond the last offset.
+	late := pack.Entry.[{data = ([^]u8)(raw_data(payload[:]))[:0x1_0000_0000 - 48]}, single[0]]
+
+	for entries in []pack.Entry.[nil, empty[:], oversize[:], late[:]] {
+		data, ok := pack.encode(entries, allocator)
+		testing.expect(test, !ok && data == nil)
+		memory.free_slice(data, allocator)
+	}
+
+	testing.expect_value(test, tracker.allocation_count, 0)
+	data, ok := pack.encode(duplicate[:], allocator)
+	testing.expect(test, !ok && data == nil)
+	memory.free_slice(data, allocator)
+	testing.expect_value(test, tracker.live_count, 0)
+	testing.expect_value(test, tracker.bad_free_count, 0)
+
+	// Zero is a valid caller-supplied key.
+	encoded, encode_ok := pack.encode(single[:], allocator)
+	if !testing.expect(test, encode_ok) do return
+	defer memory.free_slice(encoded, allocator)
+	view, open_ok := pack.open(encoded, blake3.hash_bytes(encoded), allocator)
+	if !testing.expect(test, open_ok) do return
+	defer pack.destroy(&view, allocator)
+	testing.expect(test, bytes.equal(pack.lookup(view, {}), payload[:]))
+}
+
+@(test)
+allocation_failure :: proc(test: ^testing.T) {
+	fixture_backing: [96]u8
+	fixture, fixture_error := base.hex_decode_into(fixture_backing[:], FIXTURE)
+	if !testing.expect_value(test, fixture_error, base.Encoding_Error.None) do return
+	payload := u8.[0xaa]
+	entries := pack.Entry.[{data = payload[:]}]
+	pin     := blake3.hash_bytes(fixture)
+	backing: [64]u8
+	arena     := memory.arena_make(backing[:])
+	allocator := memory.fixed_arena_allocator(&arena)
+
+	for unavailable in Allocator.[{}, allocator] {
+		data, ok := pack.encode(entries[:], unavailable)
+		testing.expect(test, !ok && data == nil)
+		memory.free_slice(data, unavailable)
+		expect_refusal(test, fixture, pin, unavailable)
+	}
+
+	testing.expect_value(test, arena.used, 0)
+
+	// This arena fits the returned table but has no room for index verification.
+	table_storage: [2]pack.Entry
+	table_bytes     := ([^]u8)(raw_data(table_storage[:]))[:size_of([2]pack.Entry)]
+	table_arena     := memory.arena_make(table_bytes)
+	table_allocator := memory.fixed_arena_allocator(&table_arena)
+	expect_refusal(test, fixture, pin, table_allocator)
+	testing.expect_value(test, table_arena.used, 0)
+
+	heap := os.heap_allocator()
+	view, open_ok := pack.open(fixture, pin, heap)
+	if !testing.expect(test, open_ok) do return
+	defer pack.destroy(&view, heap)
+
+	for unavailable in Allocator.[{}, allocator] {
+		ordered, ok := pack.ordered(view, unavailable)
+		testing.expect(test, !ok && ordered == nil)
+		memory.free_slice(ordered, unavailable)
+	}
+
+	ordered, ok := pack.ordered(view, table_allocator)
+	testing.expect(test, ok && len(ordered) == 2)
+	memory.free_slice(ordered, table_allocator)
+	testing.expect_value(test, table_arena.used, 0)
+}
+
+@(test)
+builder_refuses_entries_without_writing :: proc(test: ^testing.T) {
+	storage: [93]u8
+
+	for &value in storage do value = 0xff
+
+	payload := u8.[0xaa, 0xbb, 0xcc]
+	next_key: blake3.Digest
+	next_key[0] = 1
+	allocator  := os.heap_allocator()
+	builder    := pack.builder_make(storage[:], allocator)
+	defer pack.destroy_builder(&builder)
+
+	empty, empty_ok := pack.finish(&builder)
+	testing.expect(test, !empty_ok && empty == nil)
+	rejected, rejected_ok := pack.append(&builder, {}, nil)
+	testing.expect(test, !rejected_ok && rejected == nil && storage[0] == 0xff)
+
+	stored, append_ok := pack.append(&builder, {}, payload[:])
+	if !testing.expect(test, append_ok && bytes.equal(stored, payload[:])) do return
+	// The second record fits on its own, but the full index needs three more bytes.
+	rejected, rejected_ok = pack.append(&builder, next_key, payload[:1])
+	testing.expect(test, !rejected_ok && rejected == nil && storage[51] == 0xff)
+	testing.expect(test, bytes.equal(stored, payload[:]))
+
+	encoded, finish_ok := pack.finish(&builder)
+	if !testing.expect(test, finish_ok && len(encoded) == 55) do return
+	view, open_ok := pack.open(encoded, blake3.hash_bytes(encoded), allocator)
+	defer pack.destroy(&view, allocator)
+	testing.expect(test, open_ok && bytes.equal(pack.lookup(view, {}), payload[:]) && pack.lookup(view, next_key) == nil)
+
+	// Both synthetic slices are checked before the builder can read or write their bytes.
+	large_storage := ([^]u8)(raw_data(storage[:]))[:pack.MAXIMUM_SIZE + 1]
+	large_payload := ([^]u8)(raw_data(payload[:]))[:pack.MAXIMUM_PAYLOAD_SIZE + 1]
+	bounded       := pack.builder_make(large_storage, allocator)
+	defer pack.destroy_builder(&bounded)
+	rejected, rejected_ok = pack.append(&bounded, {}, large_payload)
+	testing.expect(test, !rejected_ok && rejected == nil)
+	testing.expect(test, len(bounded.storage) > 0x1_0000_0000)
+	bounded.offset     = 0x1_0000_0000
+	_, invalid_offset := pack.append(&bounded, {}, payload[:])
+	testing.expect(test, !invalid_offset)
+	bounded.index.count = 0x7fff_ffff_ffff_ffff
+	_, invalid_index   := pack.finish(&bounded)
+	testing.expect(test, !invalid_index)
+	bounded.index.count = 0
+}
+
+@(test)
+builder_refuses_duplicate_keys :: proc(test: ^testing.T) {
+	storage: [94]u8
+
+	for &value in storage do value = 0xff
+
+	payload := u8.[0xaa]
+	builder := pack.builder_make(storage[:], os.heap_allocator())
+	defer pack.destroy_builder(&builder)
+	_, first_ok  := pack.append(&builder, {}, payload[:])
+	_, second_ok := pack.append(&builder, {}, payload[:])
+	if !testing.expect(test, first_ok && second_ok) do return
+	data, finish_ok := pack.finish(&builder)
+	testing.expect(test, !finish_ok && data == nil)
+	testing.expect(test, storage[0] == 0xff && storage[8] == 0xff && storage[86] == 0xff)
+}
+
+@(test)
+builder_index_allocation_failure_keeps_records :: proc(test: ^testing.T) {
+	storage: [381]u8
+
+	for &value in storage do value = 0xff
+
+	index_storage: [512]u8
+	arena   := memory.arena_make(index_storage[:])
+	builder := pack.builder_make(storage[:], memory.fixed_arena_allocator(&arena))
+	defer pack.destroy_builder(&builder)
+	payload := u8.[0xaa]
+	key: blake3.Digest
+
+	for position in 0..<8 {
+		key[0]       = u8(position)
+		_, appended := pack.append(&builder, key, payload[:])
+		if !testing.expect(test, appended) do return
+	}
+
+	key[0] = 8
+	rejected, append_ok := pack.append(&builder, key, payload[:])
+	testing.expect(test, !append_ok && rejected == nil && storage[308] == 0xff)
+	data, finish_ok := pack.finish(&builder)
+	if !testing.expect(test, finish_ok && len(data) == 340) do return
+	allocator     := os.heap_allocator()
+	view, open_ok := pack.open(data, blake3.hash_bytes(data), allocator)
+	defer pack.destroy(&view, allocator)
+	testing.expect(test, open_ok && len(view.entries) == 8 && pack.lookup(view, key) == nil)
+	pack.destroy_builder(&builder)
+	testing.expect_value(test, arena.used, 0)
+}

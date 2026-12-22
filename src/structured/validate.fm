@@ -1,0 +1,234 @@
+#module structured
+
+#import "std:collections"
+#import "std:lang/source"
+#import "std:memory"
+#import "std:sort"
+#import "std:strings"
+
+@(private)
+valid_name :: proc(name: string) -> bool {
+	return len(name) <= MAX_SHORT_TEXT_BYTES && source.valid_name(name)
+}
+
+@(private)
+Declaration_Slot :: struct {
+	id:   u64,
+	name: string,
+	slot: int,
+	unit: int,
+}
+
+@(private)
+Declaration_Index :: struct {
+	declarations: []Declaration,
+	storage:      []Declaration_Slot,
+	by_name:      []Declaration_Slot,
+	by_id:        []Declaration_Slot,
+	slot_units:   []u8,
+	direct_imports: collections.Bit_Array,
+	units:  []Unit,
+	syntax: []Syntax_Signature,
+	mode:   Document_Mode,
+}
+
+@(private = "file")
+SHARED_SCOPE :: -1
+
+@(private)
+destroy_index :: proc(index: ^Declaration_Index, allocator: Allocator) {
+	if len(index.storage) > 0 do memory.free_slice(index.storage, allocator)
+	if len(index.syntax) > 0 do memory.free_slice(index.syntax, allocator)
+	if len(index.slot_units) > 0 do memory.free_slice(index.slot_units, allocator)
+	collections.bit_array_destroy(&index.direct_imports)
+}
+
+@(private)
+id_less :: proc(left, right: Declaration_Slot) -> bool {
+	return left.id < right.id
+}
+
+@(private)
+name_less :: proc(left, right: Declaration_Slot) -> bool {
+	if left.unit != right.unit do return left.unit < right.unit
+	return strings.compare(left.name, right.name) < 0
+}
+
+@(private)
+slot_by_id :: proc(index: ^Declaration_Index, id: u64) -> int {
+	position := sort.lower_bound(index.by_id, Declaration_Slot {.id}, id_less)
+	if position == len(index.by_id) || index.by_id[position].id != id do return -1
+	return index.by_id[position].slot
+}
+
+@(private)
+declaration_by_id :: proc(index: ^Declaration_Index, id: u64) -> ^Declaration {
+	slot := slot_by_id(index, id)
+	if slot < 0 do return nil
+	return &index.declarations[slot]
+}
+
+@(private)
+declaration_in_unit :: proc(index: ^Declaration_Index, unit: int, name: string) -> ^Declaration {
+	local := declaration_in_scope(index, unit, name)
+	if local != nil || index.mode != .Module do return local
+	return declaration_in_scope(index, SHARED_SCOPE, name)
+}
+
+@(private = "file")
+declaration_in_scope :: proc(index: ^Declaration_Index, unit: int, name: string) -> ^Declaration {
+	position := sort.lower_bound(index.by_name, Declaration_Slot {.name, .unit}, name_less)
+	if position == len(index.by_name) do return nil
+	match := index.by_name[position]
+	if match.unit != unit || match.name != name do return nil
+	return &index.declarations[match.slot]
+}
+
+// Keep the original slots for positional calls. Both orders share one allocation.
+@(private)
+index_declarations :: proc(index: ^Declaration_Index, document: Document, allocator: Allocator) -> bool {
+	if allocator.procedure == nil || !valid_name(document.module_name) do return false
+	count := len(document.declarations)
+	if count == 0 || count > MAX_DECLARATIONS do return false
+	index.direct_imports.allocator = allocator
+	if !index_units(document, &index.direct_imports) do return false
+	slots, slot_error := memory.make_slice(u8, count, allocator)
+	if slot_error != .None do return false
+	index.slot_units = slots
+	if document.mode == .Project {
+		signatures, signature_error := memory.make_slice(Syntax_Signature, count, allocator)
+		if signature_error != .None do return false
+		index.syntax = signatures
+	}
+
+	for unit, position in document.units {
+		for slot in unit.first..<unit.first + unit.count do index.slot_units[slot] = u8(position)
+	}
+
+	storage, allocation_error := memory.make_slice_non_zeroed(Declaration_Slot, count * 2, allocator)
+	if allocation_error != .None do return false
+	index.declarations = document.declarations
+	index.storage      = storage
+	index.by_id        = storage[:count]
+	index.by_name      = storage[count:]
+	index.mode         = document.mode
+	index.units        = document.units
+
+	for declaration, slot in document.declarations {
+		if declaration.id == 0 || !valid_name(declaration.name) do return false
+		if document.mode != .Module && (declaration.file_private || declaration.constant) do return false
+		unit := int(index.slot_units[slot])
+		if declaration.parameter != "" && (document.mode == .Project || declaration.constant || !valid_name(declaration.parameter)) do return false
+		index.by_id[slot]   = {id = declaration.id, name = declaration.name, .slot, .unit}
+		index.by_name[slot] = index.by_id[slot]
+		if document.mode == .Module && !declaration.file_private do index.by_name[slot].unit = SHARED_SCOPE
+	}
+
+	sort.heap_sort(index.by_id, id_less)
+	sort.heap_sort(index.by_name, name_less)
+
+	for position in 1..<count {
+		if index.by_id[position - 1].id == index.by_id[position].id do return false
+		previous := index.by_name[position - 1]
+		current  := index.by_name[position]
+		if previous.unit == current.unit && previous.name == current.name do return false
+	}
+
+	return true
+}
+
+// Each pending operand adds at least one level to the final tree.
+@(private = "file")
+valid_body :: proc(declaration: Declaration, unit: int, index: ^Declaration_Index) -> bool {
+	if declaration.constant && (len(declaration.body) != 1 || declaration.body[0].kind != .Integer) do return false
+	heights: [MAX_DEPTH]int
+	count := 0
+
+	for expression in declaration.body {
+		arity := 0
+		if expression.name != "" || (expression.kind != .Integer && !references_declaration(expression) && expression.value != 0) do return false
+		switch expression.kind {
+		case .Integer:
+			if expression.value > 0x7fff_ffff_ffff_ffff do return false
+		case .Parameter:
+			if declaration.parameter == "" do return false
+		case .Add, .Subtract, .Multiply:
+			arity = 2
+		case .Call, .Constant:
+			slot := slot_by_id(index, expression.value)
+			if slot < 0 do return false
+			target := &index.declarations[slot]
+			if target.constant != (expression.kind == .Constant) do return false
+			// A stored ID must still match the binding of its current spelling.
+			if target.name == declaration.parameter || declaration_in_unit(index, unit, target.name) != target do return false
+			if target.parameter != "" do arity = 1
+		case:
+			return false
+		}
+
+		if count < arity do return false
+		height := 1
+
+		for _ in 0..<arity {
+			count -= 1
+			height = max(height, heights[count] + 1)
+		}
+
+		if height > MAX_DEPTH || count == MAX_DEPTH do return false
+		heights[count] = height
+		count         += 1
+	}
+
+	return count == 1
+}
+
+validate :: proc(document: Document, allocator: Allocator) -> bool {
+	index: Declaration_Index
+	defer destroy_index(&index, allocator)
+	if !index_declarations(&index, document, allocator) do return false
+	return validate_bodies(&index, allocator)
+}
+
+@(private)
+validate_bodies :: proc(index: ^Declaration_Index, allocator: Allocator) -> bool {
+	declarations := index.declarations
+	total        := 0
+
+	for declaration in declarations {
+		if len(declaration.body) == 0 || len(declaration.body) > MAX_EXPRESSIONS - total do return false
+		total += len(declaration.body)
+	}
+
+	// Sorting bounds the cost even when the input controls the distribution of IDs.
+	identities, allocation_error := memory.make_slice_non_zeroed(u64, total + len(declarations), allocator)
+	if allocation_error != .None do return false
+	defer memory.free_slice(identities, allocator)
+	cursor := 0
+
+	for declaration in declarations {
+		identities[cursor] = declaration.id
+		cursor += 1
+
+		for expression in declaration.body {
+			if len(expression.name) > MAX_SHORT_TEXT_BYTES do return false
+			identities[cursor] = expression.id
+			cursor += 1
+		}
+	}
+
+	sort.american_flag_sort_u64(identities)
+	previous: u64
+
+	for identity in identities {
+		if identity == previous do return false
+		previous = identity
+	}
+
+	if index.mode == .Project do return validate_syntax(index, allocator)
+
+	for declaration, slot in declarations {
+		if !valid_body(declaration, int(index.slot_units[slot]), index) do return false
+	}
+
+	return true
+}

@@ -294,16 +294,7 @@ apply_cli_options :: proc(program: ^checker.Program, settings: ^Compile_Settings
 		checker.program_add_collection(program, c.name, c.value, .Explicit)
 	}
 
-	switch settings.target {
-	case .Windows:
-		program.target_os = "Windows"
-	case .Modus:
-		program.target_os = "Modus"
-	case .Wasm64p32:
-		program.target_os = "Freestanding"
-	case .Linux:
-		program.target_os = "Linux"
-	}
+	program.target_os = system_name(settings.target)
 	checker.program_set_target_arch(program, architecture_name(settings.architecture))
 
 	for d in settings.defines {
@@ -409,7 +400,7 @@ command_code :: proc(arena: ^memory.Arena, target_path: string, settings: ^Compi
 // which has no `main`.
 root_has_top_level_run :: proc(program: ^checker.Program) -> bool {
 	for file_index in u32(0)..<program.file_count {
-		file := &program.files[file_index]
+		file := program.files[file_index]
 		if file.module_index != 0 || !file.has_decl_run do continue
 		declaration := file.ast.nodes[file.ast.root].a
 
@@ -451,22 +442,8 @@ command_run :: proc(arena: ^memory.Arena, root_path: string, procedure: string, 
 	if len(procedure) > 0 {
 		proc_name := procedure
 		if proc_name != "main" {
-			src_bytes, read_ok := checker.sys_read_file(arena, root_path)
-			if !read_ok {
-				fm_names, list_ok := checker.sys_list_fm_files(arena, root_path)
-				if list_ok && len(fm_names) > 0 {
-					first_path        := checker.path_join(arena, root_path, fm_names[0])
-					src_bytes, read_ok = checker.sys_read_file(arena, first_path)
-				}
-			}
-			if !read_ok {
-				command_error(streams, {problem = .Operation, detail = "cannot read source file: ", subject = root_path})
-				return 1
-			}
-			mod_name := detect_module_name(transmute(string) src_bytes)
-			hb       := strings.builder_make(0, memory.arena_allocator(arena))
-			_, _      = strings.builder_write_string(&hb, "#module ")
-			_, _      = strings.builder_write_string(&hb, mod_name)
+			// The loader adds the module header after it reads the root.
+			hb := strings.builder_make(0, memory.arena_allocator(arena))
 			#if target.OS == .Windows {
 				_, _ = strings.builder_write_string(&hb, "\n#foreign _ {\n\tGetStdHandle :: proc \"win64\" (dev: u32) -> rawptr ---\n\tWriteFile :: proc \"win64\" (h: rawptr, buf: rawptr, n: u32, written: ^u32, ov: rawptr) -> i32 ---\n}\n__fm_run_entry :: proc() -> int {\n\tv := i64(")
 			} else {
@@ -501,7 +478,12 @@ command_run :: proc(arena: ^memory.Arena, root_path: string, procedure: string, 
 	}
 	apply_cli_options(&program, settings)
 	command := report_command(arena, settings, root_path)
-	if !checker.load_program(&program, root_path, extra_src) || !checker.check_program(&program) {
+	loaded  := checker.load_program(&program, root_path, extra_src)
+	if !loaded && use_custom_entry && !os.exists(root_path) {
+		command_error(streams, {problem = .Operation, detail = "cannot read source file: ", subject = root_path})
+		return 1
+	}
+	if !loaded || !checker.check_program(&program) {
 		if use_custom_entry do run_procedure_missing_error(arena, &program, root_path, procedure)
 		errors, _, internal_errors := report_errors(streams, &program, command)
 		if errors == 0 && internal_errors == 0 {
@@ -547,6 +529,7 @@ command_run :: proc(arena: ^memory.Arena, root_path: string, procedure: string, 
 
 // What one build or check does, from the options of its command.
 Build_Plan :: struct {
+	syntax_digest: string,
 	root:       string,
 	output:     string, // "" for the name of the root
 	emit:       Emit,
@@ -576,7 +559,7 @@ default_output_path :: proc(arena: ^memory.Arena, plan: ^Build_Plan, settings: ^
 		if len(project) == 0 do project = sys_get_cwd(arena)
 		name = path_basename(project)
 	}
-	name       = strings.trim_suffix(name, ".fm")
+	name       = strings.trim_suffix(name, ".fms") if strings.has_suffix(name, ".fms") else strings.trim_suffix(name, ".fm")
 	extension := ""
 	if plan.emit == .Ir {
 		extension = ".ir"
@@ -740,6 +723,60 @@ observe_build_program :: proc(observation: ^Build_Observation, program: ^checker
 	if observation.profile != nil do program.timing_clock = os.monotonic_nanoseconds
 }
 
+// Checks a frozen graph in an empty workspace. The graph and settings outlive the workspace.
+// When emit is true, keeps the workspace image in memory. Load timing starts at load_started.
+build_frozen_workspace :: proc(workspace: ^checker.Workspace_State, settings: ^Compile_Settings, graph: ^checker.Frozen_Syntax,
+	emit: bool, profile: ^checker.Native_Profile = nil, load_started: i64 = 0, typing: ^checker.Typing_Profile = nil,
+	cancellation: ^Atomic(bool) = nil, previous: ^checker.Syntax_Index = nil, stats: ^checker.Semantic_Query_Stats = nil,
+	procedures: ^buildcache.Procedure_Cache = nil) -> (problem: string) {
+	workspace.failed = true
+	if cancellation != nil && cancellation.load(.Acquire) do return "Build cancelled."
+	program, allocated := memory.arena_allocate(&workspace.arena, checker.Program)
+	if !allocated do return "Cannot allocate the frozen compiler program."
+	created: bool
+	program^, created = checker.program_create(&workspace.arena)
+	if !created do return "Cannot initialize the frozen compiler tables."
+	program.check_cancellation = cancellation
+	defer program.check_cancellation = nil
+	workspace.generation = 1
+	observation         := Build_Observation {.workspace, .profile}
+	observe_build_program(&observation, program)
+	apply_cli_options(program, settings)
+	loaded := checker.load_frozen_syntax(program, graph)
+	if profile != nil do observe_build_phase(&observation, .Load, load_started)
+	if !loaded do return "Cannot load the frozen graph with the current compiler settings."
+	if checker.check_cancelled(program) do return "Build cancelled."
+	workspace.root_path = program.modules[0].path
+
+	check_started := os.monotonic_nanoseconds() if profile != nil else 0
+	#if checker.TYPING_PROFILE_ENABLED do program.typing_profile = typing
+	closed_executable := emit && (settings.target == .Linux || settings.target == .Windows)
+	checked := checker.check_frozen(program, graph, previous, &workspace.arena, stats, closed_executable)
+	#if checker.TYPING_PROFILE_ENABLED do program.typing_profile = nil
+	if profile != nil do observe_build_phase(&observation, .Check, check_started)
+	if checker.check_cancelled(program) do return "Build cancelled."
+	if !checked && !emit do return "Cannot check the pinned source graph."
+	if checked && emit {
+		if settings.release && settings.target == .Linux && !settings.no_simd && program.machine.architecture == .amd64 &&
+		program.stack_budgets == nil && !program.lowering_sweep && !program.list_walks && program.worker_code_bytes == 0 {
+			program.procedure_cache = procedures
+		}
+		generate_started       := os.monotonic_nanoseconds() if profile != nil else 0
+		workspace.output        = codegen.compile_workspace_image(&workspace.arena, program, settings.release, settings.no_simd)
+		program.procedure_cache = nil
+		if profile != nil do observe_build_phase(&observation, .Generate, generate_started)
+		if checker.check_cancelled(program) do return "Build cancelled."
+		workspace.has_output = workspace.output.ok && checker.workspace_output_reported(workspace)
+		checked = workspace.has_output
+	}
+	if emit {
+		checker.workspace_collect_user_decls(workspace)
+		checker.workspace_collect_recorded_inputs(workspace)
+	}
+	workspace.failed = !checked
+	return ""
+}
+
 // Orchestrates `build` and `check`, including the build cache, `--test`, and `--impure` build scripts.
 command_build_or_check :: proc(arena: ^memory.Arena, plan: ^Build_Plan, settings: ^Compile_Settings, streams: Streams, observation: ^Build_Observation = nil) -> int {
 	root_path := plan.root
@@ -752,6 +789,10 @@ command_build_or_check :: proc(arena: ^memory.Arena, plan: ^Build_Plan, settings
 		started = trace.begin(streams.trace, .Build, &build)
 	}
 	emit_obj := plan.emit == .Obj
+	if plan.syntax_digest != "" && (!strings.has_suffix(root_path, ".fms") || plan.emit != .Exe ||
+		plan.test || plan.impure || len(settings.collections) != 0 || len(settings.defines) != 0 || settings.no_simd) {
+		return build_refused(streams, plan, .Load, started, progress, "a frozen build requires a .fms executable input and its original configuration", 2)
+	}
 	project_anchor, _ := environment_value(arena, ANALYZER_BUILD_PROJECT)
 	analyzer_build    := project_anchor != ""
 	project_pins, _   := vendor.project_pins_path(project_anchor if analyzer_build else root_path, memory.arena_allocator(arena))
@@ -764,6 +805,13 @@ command_build_or_check :: proc(arena: ^memory.Arena, plan: ^Build_Plan, settings
 	manifest_found := false
 	cache_exec     := !emit_obj && settings.target == .Linux
 	cache_wanted   := plan.cache == .Always || plan.cache == .Verify || (plan.cache == .Auto && len(plan.output) > 0)
+	// A text manifest compares the disk input to the spelling buffer. They differ for structured input.
+	if strings.has_suffix(root_path, ".fms") {
+		if plan.cache == .Verify || plan.cache == .Always {
+			return build_refused(streams, plan, .Load, started, progress, "structured source requires --cache auto or --cache never")
+		}
+		cache_wanted = false
+	}
 	if !plan.check_only && !plan.test && !plan.impure && plan.emit != .Ir && !(settings.target == .Modus && plan.debug_info) && cache_wanted {
 		cdir, cok := resolve_cache_dir(arena)
 		if cok {
@@ -841,7 +889,15 @@ command_build_or_check :: proc(arena: ^memory.Arena, plan: ^Build_Plan, settings
 	phase_started := trace.now(streams.trace)
 	if progress do phase_started = phase_begin(streams, .Load, 0, &counts.files_read, &counts.files_known)
 	load_started := os.monotonic_nanoseconds() if observation != nil else 0
-	loaded       := checker.load_program(program, root_path, project_anchor = project_anchor)
+	loaded: bool
+	if plan.syntax_digest != "" {
+		verified: bool
+		loaded, verified = read_frozen(root_path, plan.syntax_digest, program)
+		if !verified do return build_refused(streams, plan, .Load, started, progress, "invalid frozen syntax or incorrect trusted digest")
+		if !loaded do return build_refused(streams, plan, .Load, started, progress, "cannot replay frozen syntax; check the target and --release setting")
+	} else {
+		loaded = checker.load_program(program, root_path, project_anchor = project_anchor)
+	}
 	if observation != nil do observe_build_phase(observation, .Load, load_started)
 	if !loaded do return build_failed(streams, program, plan, .Load, started, progress)
 	if progress do phase_end(streams, .Load, phase_started, loaded_file_count(program))
@@ -959,7 +1015,7 @@ command_build_or_check :: proc(arena: ^memory.Arena, plan: ^Build_Plan, settings
 
 			for fi in u32(0)..<program.file_count {
 				if program.files[fi].module_index != 0 do continue
-				sf := &program.files[fi]
+				sf := program.files[fi]
 				d  := sf.ast.nodes[sf.ast.root].a
 
 				for d != parser.NO_NODE {

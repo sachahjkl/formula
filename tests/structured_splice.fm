@@ -1,0 +1,610 @@
+#module structured_splice
+
+#import "std:bytes"
+#import "std:encoding/json"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:strings"
+#import "std:testing"
+#import "std:text/strconv"
+
+PROGRAM :: `#module app
+
+main :: proc() -> int {
+	value := 2
+	value += 3
+	value *= 4
+	value -= 1
+	value += 5
+	value -= 6
+	return value
+}
+`
+
+MERGED_PROGRAM :: `#module app
+
+main :: proc() -> int {
+	value := 2
+	value += 3
+	value -= 1
+	value += 5
+	value -= 1
+	value += 5
+	return value
+}
+`
+
+invoke :: proc(test: ^testing.T, folder: string, expected: int, words: ..string) -> string {
+	compiler, found := os.lookup_env("FORMULA_TEST_BIN")
+	if !testing.expect(test, found && path.is_absolute(compiler)) do return ""
+	storage: [24]string
+	command   := storage[:len(words) + 1]
+	command[0] = compiler
+	_ = copy(command[1:], words)
+	output, failure := os.process_run({command = command, working_dir = folder})
+	if !testing.expect_value(test, failure, os.Error.None) do return ""
+	testing.expect(test, output.exit_code == expected, string(output.stderr_bytes))
+	return strings.trim_space(string(output.stdout_bytes))
+}
+
+show :: proc(test: ^testing.T, folder, file, pin: string) -> json.Value {
+	report       := invoke(test, folder, 0, "source", "show", file, "--syntax-digest", pin, "--format", "json")
+	root, parsed := json.parse(report)
+	testing.expect(test, parsed.kind == .None, report)
+	return root
+}
+
+text_field :: proc(object: json.Value, key: string) -> string {
+	field, _ := json.get(object, key)
+	text, _  := json.as_string(field)
+	return text
+}
+
+revision :: proc(test: ^testing.T, folder, pin: string) -> string {
+	report       := invoke(test, folder, 0, "source", "history", "root.fms", "--syntax-digest", pin, "--format", "json")
+	root, parsed := json.parse(report)
+	if !testing.expect(test, parsed.kind == .None, report) do return ""
+	defer json.destroy(&root)
+	generations, _ := json.get(root, "generations")
+	rows, _        := json.as_array(generations)
+	if !testing.expect(test, len(rows) > 0, report) do return ""
+	address := text_field(rows[len(rows) - 1], "revision")
+	if !testing.expect_value(test, len(address), 64) do return ""
+	return strings.clone(address) or_else ""
+}
+
+snapshot :: proc(test: ^testing.T, folder, pin: string) -> string {
+	root := show(test, folder, "root.fms", pin)
+	defer json.destroy(&root)
+	return strings.clone(text_field(root, "snapshot")) or_else ""
+}
+
+expect_same_view :: proc(test: ^testing.T, left, right: json.Value) {
+	// Pins and snapshot digests cover the physical history. Compare the source rows and identities.
+	for key in string.["expressions", "declarations", "statements", "values"] {
+		left_value, left_found   := json.get(left, key)
+		right_value, right_found := json.get(right, key)
+		if !testing.expect(test, left_found && right_found, key) do return
+		left_text, left_error   := json.marshal_string(left_value)
+		right_text, right_error := json.marshal_string(right_value)
+		defer memory.free_string(left_text)
+		defer memory.free_string(right_text)
+		if !testing.expect(test, left_error == .None && right_error == .None, key) do return
+		testing.expect_value(test, right_text, left_text)
+	}
+}
+
+first_item_id :: proc(test: ^testing.T, root: json.Value, group, field, text: string, copies := 1) -> string {
+	field_value, _ := json.get(root, group)
+	items, _       := json.as_array(field_value)
+	count := 0
+	first_offset: u64
+	first_id := ""
+
+	for item in items {
+		if !strings.has_suffix(text_field(item, "path"), "main.fm") do continue
+		if text_field(item, field) != text do continue
+		count += 1
+		position, valid := strconv.parse_u64(text_field(item, "offset"), 10)
+		if !testing.expect(test, valid, text) do continue
+		if first_id != "" && position >= first_offset do continue
+		first_offset = position
+		first_id     = text_field(item, "id")
+	}
+
+	testing.expect(test, count == copies && first_id != "", text)
+	return first_id
+}
+
+@(test)
+merge_statement_splices :: proc(test: ^testing.T) {
+	folder, failure := os.make_directory_temp("", "formula-splice-*")
+	if !testing.expect_value(test, failure, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	input := path.join(folder, "main.fm")
+	if !testing.expect_value(test, os.write_entire_file(input, transmute([]u8) PROGRAM), os.Error.None) do return
+	_    = invoke(test, folder, 18, "run", "main.fm")
+	pin := invoke(test, folder, 0, "source", "freeze", "main.fm", "--portable", "--database", "-o", "root.fms")
+	if !testing.expect_value(test, os.remove(input), os.Error.None) do return
+	parent := revision(test, folder, pin)
+	if parent == "" do return
+	root := show(test, folder, "root.fms", pin)
+	defer json.destroy(&root)
+	base     := text_field(root, "snapshot")
+	add      := first_item_id(test, root, "statements", "text", "value += 3")
+	multiply := first_item_id(test, root, "statements", "text", "value *= 4")
+	subtract := first_item_id(test, root, "statements", "text", "value -= 1")
+	replace_donor := first_item_id(test, root, "statements", "text", "value += 5")
+	remove        := first_item_id(test, root, "statements", "text", "value -= 6")
+	subtract_integer := first_item_id(test, root, "expressions", "value", "1")
+	remove_integer   := first_item_id(test, root, "expressions", "value", "6")
+	if add == "" || multiply == "" || subtract == "" || replace_donor == "" || remove == "" do return
+	if subtract_integer == "" || remove_integer == "" do return
+
+	insert  := strings.concatenate({add, "=after:", subtract}) or_else ""
+	replace := strings.concatenate({multiply, "=replace:", replace_donor}) or_else ""
+	delete  := strings.concatenate({remove, "=delete"}) or_else ""
+	conflicting_delete := strings.concatenate({add, "=delete"}) or_else ""
+	left := invoke(test, folder, 0, "source", "edit", "root.fms", "--syntax-digest", pin, "--base", base,
+		"--splice", insert, "--splice", delete, "--in-place", "--description", "Copy and delete statements")
+	left_view := show(test, folder, "root.fms", left)
+	defer json.destroy(&left_view)
+	inserted         := first_item_id(test, left_view, "statements", "text", "value -= 1", 2)
+	inserted_integer := first_item_id(test, left_view, "expressions", "value", "1", 2)
+	testing.expect(test, inserted != subtract && inserted_integer != subtract_integer)
+	original   := invoke(test, folder, 0, "source", "branch", "root.fms", "--branch", "original", "--in-place", "--syntax-digest", left)
+	right_base := invoke(test, folder, 0, "source", "branch", "root.fms", "--branch", "right", "--revision", parent, "--in-place", "--syntax-digest", original)
+	right := invoke(test, folder, 0, "source", "edit", "root.fms", "--syntax-digest", right_base, "--base", snapshot(test, folder, right_base),
+		"--splice", replace, "--in-place", "--description", "Replace a statement")
+	right_view := show(test, folder, "root.fms", right)
+	defer json.destroy(&right_view)
+	replaced         := first_item_id(test, right_view, "statements", "text", "value += 5", 2)
+	replaced_integer := first_item_id(test, right_view, "expressions", "value", "5", 2)
+	testing.expect(test, replaced != replace_donor)
+
+	conflict_base := invoke(test, folder, 0, "source", "branch", "root.fms", "--branch", "conflict", "--revision", parent, "--in-place", "--syntax-digest", right)
+	conflict := invoke(test, folder, 0, "source", "edit", "root.fms", "--syntax-digest", conflict_base, "--base", snapshot(test, folder, conflict_base),
+		"--splice", conflicting_delete, "--in-place", "--description", "Delete an insertion anchor")
+	active   := invoke(test, folder, 0, "source", "switch", "root.fms", "--branch", "main", "--in-place", "--syntax-digest", conflict)
+	database := path.join(folder, "root.fms")
+	before, before_error := os.read_entire_file(database)
+	if !testing.expect_value(test, before_error, os.Error.None) do return
+	defer memory.free_slice(before)
+
+	for branch, index in string.["conflict", "right"] {
+		trusted := active if index == 0 else left
+		_        = invoke(test, folder, 1, "source", "merge", "root.fms", "--branch", branch, "--in-place", "--description", "Reject the merge", "--syntax-digest", trusted)
+		after, after_error := os.read_entire_file(database)
+		if !testing.expect_value(test, after_error, os.Error.None) do return
+		defer memory.free_slice(after)
+		if !testing.expect(test, bytes.equal(before, after), "A refused merge must leave the database unchanged") do return
+	}
+
+	merged := invoke(test, folder, 0, "source", "merge", "root.fms", "--branch", "right", "--in-place", "--description", "Merge the statement edits", "--syntax-digest", active)
+	if !testing.expect_value(test, len(merged), 64) do return
+	merged_view := show(test, folder, "root.fms", merged)
+	defer json.destroy(&merged_view)
+	testing.expect_value(test, first_item_id(test, merged_view, "statements", "text", "value -= 1", 2), inserted)
+	testing.expect_value(test, first_item_id(test, merged_view, "expressions", "value", "1", 2), inserted_integer)
+	testing.expect_value(test, first_item_id(test, merged_view, "statements", "text", "value += 5", 2), replaced)
+	testing.expect_value(test, first_item_id(test, merged_view, "expressions", "value", "5", 2), replaced_integer)
+	testing.expect_value(test, first_item_id(test, merged_view, "statements", "text", "value += 3"), add)
+
+	check_frozen_program(test, folder, "root.fms", merged, MERGED_PROGRAM, 13, "forward")
+	merged_base := text_field(merged_view, "snapshot")
+	_ = invoke(test, folder, 1, "source", "edit", "root.fms", "--syntax-digest", merged, "--base", merged_base,
+		"--splice", delete, "--in-place", "--description", "Try the retired statement")
+	_ = invoke(test, folder, 1, "source", "edit", "root.fms", "--syntax-digest", merged, "--base", merged_base,
+		"--id", remove_integer, "--set", "7", "--in-place", "--description", "Try the retired integer")
+	edited := invoke(test, folder, 0, "source", "edit", "root.fms", "--syntax-digest", merged, "--base", merged_base,
+		"--id", inserted_integer, "--set", "11", "--in-place", "--description", "Edit the copied integer")
+	edited_view := show(test, folder, "root.fms", edited)
+	defer json.destroy(&edited_view)
+	testing.expect_value(test, first_item_id(test, edited_view, "statements", "text", "value -= 11"), inserted)
+	testing.expect_value(test, first_item_id(test, edited_view, "expressions", "value", "11"), inserted_integer)
+	remove_copy := strings.concatenate({inserted, "=delete"}) or_else ""
+	cut := invoke(test, folder, 0, "source", "edit", "root.fms", "--syntax-digest", edited, "--base", text_field(edited_view, "snapshot"),
+		"--splice", remove_copy, "--in-place", "--description", "Delete the copy")
+	cut_view := show(test, folder, "root.fms", cut)
+	defer json.destroy(&cut_view)
+	testing.expect_value(test, first_item_id(test, cut_view, "statements", "text", "value -= 1"), subtract)
+	testing.expect_value(test, first_item_id(test, cut_view, "expressions", "value", "1"), subtract_integer)
+
+	reverse_base := invoke(test, folder, 0, "source", "switch", "root.fms", "--branch", "right", "--in-place", "--syntax-digest", cut)
+	reversed := invoke(test, folder, 0, "source", "merge", "root.fms", "--branch", "original", "--in-place",
+		"--description", "Merge the statement edits in reverse", "--syntax-digest", reverse_base)
+	if !testing.expect_value(test, len(reversed), 64) do return
+	reversed_view := show(test, folder, "root.fms", reversed)
+	defer json.destroy(&reversed_view)
+	expect_same_view(test, merged_view, reversed_view)
+	check_frozen_program(test, folder, "root.fms", reversed, MERGED_PROGRAM, 13, "reverse")
+}
+
+caller_ids :: proc(test: ^testing.T, folder, file, pin, declaration: string, count: int) -> [3]string {
+	report       := invoke(test, folder, 0, "source", "callers", file, "--syntax-digest", pin, "--id", declaration, "--format", "json")
+	root, parsed := json.parse(report)
+	if !testing.expect(test, parsed.kind == .None, report) do return {}
+	defer json.destroy(&root)
+	field, _      := json.get(root, "references")
+	references, _ := json.as_array(field)
+	if !testing.expect_value(test, len(references), count) do return {}
+	ids: [3]string
+
+	for reference, index in references {
+		ids[index] = strings.clone(text_field(reference, "id")) or_else ""
+	}
+
+	return ids
+}
+
+@(test)
+copy_bound_call :: proc(test: ^testing.T) {
+	source := `#module app
+step :: proc() -> int { return 3 }
+main :: proc() -> int {
+	value := 0
+	value += step()
+	value *= step()
+	return value
+}
+`
+	folder, failure := os.make_directory_temp("", "formula-copy-call-*")
+	if !testing.expect_value(test, failure, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	input := path.join(folder, "main.fm")
+	if !testing.expect_value(test, os.write_entire_file(input, transmute([]u8) source), os.Error.None) do return
+	pin := invoke(test, folder, 0, "source", "freeze", "main.fm", "-o", "root.fms")
+	if !testing.expect_value(test, os.remove(input), os.Error.None) do return
+	root := show(test, folder, "root.fms", pin)
+	defer json.destroy(&root)
+	step     := first_item_id(test, root, "declarations", "name", "step")
+	add      := first_item_id(test, root, "statements", "text", "value += step()")
+	original := caller_ids(test, folder, "root.fms", pin, step, 2)
+	insert   := strings.concatenate({add, "=after:", add}) or_else ""
+	copied := invoke(test, folder, 0, "source", "edit", "root.fms", "--syntax-digest", pin, "--base", text_field(root, "snapshot"),
+		"--splice", insert, "-o", "copy.fms")
+	if !testing.expect_value(test, len(copied), 64) do return
+	updated := caller_ids(test, folder, "copy.fms", copied, step, 3)
+	testing.expect(test, updated[0] == original[0] && updated[2] == original[1])
+	testing.expect(test, updated[1] != "" && updated[1] != original[0] && updated[1] != original[1])
+	view := show(test, folder, "copy.fms", copied)
+	defer json.destroy(&view)
+	renamed := invoke(test, folder, 0, "source", "edit", "copy.fms", "--syntax-digest", copied, "--base", text_field(view, "snapshot"),
+		"--id", step, "--set", "increment", "-o", "renamed.fms")
+	if !testing.expect_value(test, len(renamed), 64) do return
+	after := caller_ids(test, folder, "renamed.fms", renamed, step, 3)
+	testing.expect(test, after == updated)
+	_ = invoke(test, folder, 0, "build", "renamed.fms", "--syntax-digest", renamed, "-o", "renamed.exe")
+	result, run_failure := os.process_run({command = {path.join(folder, "renamed.exe")}, working_dir = folder})
+	if !testing.expect_value(test, run_failure, os.Error.None) do return
+	testing.expect_value(test, result.exit_code, 18)
+}
+
+@(test)
+repeated_copies_keep_retired_identities_reserved :: proc(test: ^testing.T) {
+	source := `#module app
+step :: proc() -> int { return 3 }
+main :: proc() -> int {
+	value := 1
+	value += step()
+	return value
+}
+`
+	folder, failure := os.make_directory_temp("", "formula-copy-identities-*")
+	if !testing.expect_value(test, failure, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	input := path.join(folder, "main.fm")
+	if !testing.expect_value(test, os.write_entire_file(input, transmute([]u8) source), os.Error.None) do return
+	pin := invoke(test, folder, 0, "source", "freeze", "main.fm", "--portable", "--database", "-o", "root.fms")
+	if !testing.expect_value(test, os.remove(input), os.Error.None) do return
+	root := show(test, folder, "root.fms", pin)
+	defer json.destroy(&root)
+	step   := first_item_id(test, root, "declarations", "name", "step")
+	anchor := first_item_id(test, root, "statements", "text", "value := 1")
+	donor  := first_item_id(test, root, "statements", "text", "value += step()")
+	if step == "" || anchor == "" || donor == "" do return
+	original := caller_ids(test, folder, "root.fms", pin, step, 1)
+	splice   := strings.concatenate({anchor, "=after:", donor}) or_else ""
+	copied_statements, copied_calls: [2]string
+
+	for index in 0..<len(copied_statements) {
+		pin = invoke(test, folder, 0, "source", "edit", "root.fms", "--syntax-digest", pin, "--base", snapshot(test, folder, pin),
+			"--splice", splice, "--in-place", "--description", "Repeat the same copy")
+		if !testing.expect_value(test, len(pin), 64) do return
+		view := show(test, folder, "root.fms", pin)
+		defer json.destroy(&view)
+		statement := first_item_id(test, view, "statements", "text", "value += step()", index + 2)
+		calls     := caller_ids(test, folder, "root.fms", pin, step, index + 2)
+		if !testing.expect(test, statement != "" && statement != donor && calls[0] != "" && calls[0] != original[0]) do return
+		copied_statements[index] = strings.clone(statement) or_else ""
+		copied_calls[index]      = calls[0]
+		if index == 1 {
+			testing.expect(test, copied_statements[0] != copied_statements[1] && copied_calls[0] != copied_calls[1])
+			testing.expect_value(test, calls[1], copied_calls[0])
+		}
+		testing.expect_value(test, calls[index + 1], original[0])
+	}
+
+	first_cut  := strings.concatenate({copied_statements[0], "=delete"}) or_else ""
+	second_cut := strings.concatenate({copied_statements[1], "=delete"}) or_else ""
+	pin = invoke(test, folder, 0, "source", "edit", "root.fms", "--syntax-digest", pin, "--base", snapshot(test, folder, pin),
+		"--splice", first_cut, "--splice", second_cut, "--in-place", "--description", "Retire both copies")
+	if !testing.expect_value(test, len(pin), 64) do return
+	testing.expect_value(test, caller_ids(test, folder, "root.fms", pin, step, 1), original)
+
+	pin = invoke(test, folder, 0, "source", "edit", "root.fms", "--syntax-digest", pin, "--base", snapshot(test, folder, pin),
+		"--splice", splice, "--in-place", "--description", "Copy again after reopening")
+	if !testing.expect_value(test, len(pin), 64) do return
+	recreated := show(test, folder, "root.fms", pin)
+	defer json.destroy(&recreated)
+	statement := first_item_id(test, recreated, "statements", "text", "value += step()", 2)
+	calls     := caller_ids(test, folder, "root.fms", pin, step, 2)
+	testing.expect(test, statement != donor && calls[0] != "" && calls[0] != original[0])
+
+	for retired, index in copied_statements {
+		testing.expect(test, statement != retired && calls[0] != copied_calls[index], "Do not reuse retired statement or token IDs")
+	}
+
+	testing.expect_value(test, calls[1], original[0])
+}
+
+@(test)
+copy_large_statement_resolves_collisions_locally :: proc(test: ^testing.T) {
+	folder, failure := os.make_directory_temp("", "formula-copy-large-range-*")
+	if !testing.expect_value(test, failure, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+
+	// The donor has more than 200,000 tokens. A collision cannot restart the whole copy.
+	elements, repeat_error := strings.repeat("0,", 99_999)
+	if !testing.expect_value(test, repeat_error, .None) do return
+	defer memory.free_string(elements)
+	donor_text := strings.concatenate({"values = [", elements, "7]"}) or_else ""
+	defer memory.free_string(donor_text)
+	prefix :: "#module app\nmain :: proc() -> int {\n\tvalues: [100000]int\n\t"
+	middle :: "\n\tfirst := values[99999]\n\t"
+	suffix :: "\n\treturn first + values[99999]\n}\n"
+	anchor_text :: "values = values"
+	source := strings.concatenate({prefix, anchor_text, middle, donor_text, suffix}) or_else ""
+	defer memory.free_string(source)
+	input := path.join(folder, "main.fm")
+	if !testing.expect_value(test, os.write_entire_file(input, transmute([]u8) source), os.Error.None) do return
+	pin := invoke(test, folder, 0, "source", "freeze", "main.fm", "--portable", "--database", "-o", "root.fms")
+	if !testing.expect_value(test, os.remove(input), os.Error.None) do return
+	root := show(test, folder, "root.fms", pin)
+	defer json.destroy(&root)
+	anchor := first_item_id(test, root, "statements", "text", anchor_text)
+	donor  := first_item_id(test, root, "statements", "text", donor_text)
+	if anchor == "" || donor == "" do return
+	splice := strings.concatenate({anchor, "=replace:", donor}) or_else ""
+	defer memory.free_string(splice)
+	pin = invoke(test, folder, 0, "source", "edit", "root.fms", "--syntax-digest", pin, "--base", text_field(root, "snapshot"),
+		"--splice", splice, "--in-place", "--description", "Copy the large range")
+	if !testing.expect_value(test, len(pin), 64) do return
+
+	expected := strings.concatenate({prefix, donor_text, middle, donor_text, suffix}) or_else ""
+	defer memory.free_string(expected)
+	check_frozen_program(test, folder, "root.fms", pin, expected, 14)
+}
+
+check_frozen_program :: proc(test: ^testing.T, folder, file, pin, source: string, exit_code: int, label := "") {
+	name       := file if label == "" else label
+	executable := strings.concatenate({name, ".exe"}) or_else ""
+	_ = invoke(test, folder, 0, "build", file, "--syntax-digest", pin, "-o", executable)
+	result, run_failure := os.process_run({command = {path.join(folder, executable)}, working_dir = folder})
+	if !testing.expect_value(test, run_failure, os.Error.None) do return
+	testing.expect_value(test, result.exit_code, exit_code)
+
+	output := strings.concatenate({name, "-out"}) or_else ""
+	_       = invoke(test, folder, 0, "source", "export", file, "--syntax-digest", pin, "-o", output)
+	exported, read_failure := os.read_entire_file(path.join(folder, output, "main.fm"))
+	if !testing.expect_value(test, read_failure, os.Error.None) do return
+	testing.expect_value(test, string(exported), source)
+}
+
+@(test)
+move_statement_between_blocks :: proc(test: ^testing.T) {
+	source := `#module app
+
+main :: proc() -> int {
+	value := 2
+	step := 7
+	{
+		value -= 1
+		value += step + 3
+	}
+	{
+		value *= 4
+	}
+	{
+		step := 9
+		value -= step
+	}
+	return value
+}
+`
+	expected := `#module app
+
+main :: proc() -> int {
+	value := 2
+	step := 7
+	{
+		value -= 1
+	}
+	{
+		value *= 4
+		value += step + 3
+	}
+	{
+		step := 9
+		value -= step
+	}
+	return value
+}
+`
+	folder, failure := os.make_directory_temp("", "formula-move-statement-*")
+	if !testing.expect_value(test, failure, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	input := path.join(folder, "main.fm")
+	if !testing.expect_value(test, os.write_entire_file(input, transmute([]u8) source), os.Error.None) do return
+	_    = invoke(test, folder, 35, "run", "main.fm")
+	pin := invoke(test, folder, 0, "source", "freeze", "main.fm", "-o", "root.fms")
+	if !testing.expect_value(test, os.remove(input), os.Error.None) do return
+	root := show(test, folder, "root.fms", pin)
+	defer json.destroy(&root)
+	base      := text_field(root, "snapshot")
+	statement := first_item_id(test, root, "statements", "text", "value += step + 3")
+	integer   := first_item_id(test, root, "expressions", "value", "3")
+	anchor    := first_item_id(test, root, "statements", "text", "value *= 4")
+	capturing_anchor := first_item_id(test, root, "statements", "text", "value -= step")
+	if statement == "" || integer == "" || anchor == "" || capturing_anchor == "" do return
+
+	capture := strings.concatenate({capturing_anchor, "=move:", statement}) or_else ""
+	_ = invoke(test, folder, 1, "source", "edit", "root.fms", "--syntax-digest", pin, "--base", base,
+		"--splice", capture, "-o", "captured.fms")
+	testing.expect(test, !os.exists(path.join(folder, "captured.fms")))
+
+	move := strings.concatenate({anchor, "=move:", statement}) or_else ""
+	pin_moved := invoke(test, folder, 0, "source", "edit", "root.fms", "--syntax-digest", pin, "--base", base,
+		"--splice", move, "-o", "moved.fms")
+	if !testing.expect_value(test, len(pin_moved), 64) do return
+	moved := show(test, folder, "moved.fms", pin_moved)
+	defer json.destroy(&moved)
+	testing.expect_value(test, first_item_id(test, moved, "statements", "text", "value += step + 3"), statement)
+	testing.expect_value(test, first_item_id(test, moved, "expressions", "value", "3"), integer)
+	testing.expect_value(test, first_item_id(test, moved, "statements", "text", "value *= 4"), anchor)
+	check_frozen_program(test, folder, "moved.fms", pin_moved, expected, 5)
+}
+
+@(test)
+merge_expression_splice_and_integer_edit :: proc(test: ^testing.T) {
+	source := `#module app
+
+main :: proc() -> int {
+	value := 5
+	value += 2
+	value *= 3 + 4
+	return value + 11
+}
+`
+	expected := `#module app
+
+main :: proc() -> int {
+	value := 5
+	value += 3 + 4
+	value *= 3 + 4
+	return value + 13
+}
+`
+	folder, failure := os.make_directory_temp("", "formula-splice-expression-*")
+	if !testing.expect_value(test, failure, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	input := path.join(folder, "main.fm")
+	if !testing.expect_value(test, os.write_entire_file(input, transmute([]u8) source), os.Error.None) do return
+	pin := invoke(test, folder, 0, "source", "freeze", "main.fm", "--portable", "--database", "-o", "root.fms")
+	if !testing.expect_value(test, os.remove(input), os.Error.None) do return
+	parent := revision(test, folder, pin)
+	if parent == "" do return
+	root := show(test, folder, "root.fms", pin)
+	defer json.destroy(&root)
+	base     := text_field(root, "snapshot")
+	target   := first_item_id(test, root, "values", "text", "2")
+	donor    := first_item_id(test, root, "values", "text", "3 + 4")
+	add      := first_item_id(test, root, "statements", "text", "value += 2")
+	multiply := first_item_id(test, root, "statements", "text", "value *= 3 + 4")
+	integer  := first_item_id(test, root, "expressions", "value", "11")
+	if target == "" || donor == "" || add == "" || multiply == "" || integer == "" do return
+
+	splice := strings.concatenate({target, "=expression:", donor}) or_else ""
+	replaced := invoke(test, folder, 0, "source", "edit", "root.fms", "--syntax-digest", pin, "--base", base,
+		"--splice", splice, "--in-place", "--description", "Copy the expression")
+	expression   := invoke(test, folder, 0, "source", "branch", "root.fms", "--branch", "expression", "--in-place", "--syntax-digest", replaced)
+	integer_base := invoke(test, folder, 0, "source", "branch", "root.fms", "--branch", "integer", "--revision", parent, "--in-place", "--syntax-digest", expression)
+	edited := invoke(test, folder, 0, "source", "edit", "root.fms", "--syntax-digest", integer_base, "--base", snapshot(test, folder, integer_base),
+		"--id", integer, "--set", "13", "--in-place", "--description", "Replace the integer")
+	if !testing.expect(test, len(replaced) == 64 && len(edited) == 64) do return
+
+	mixed_base     := invoke(test, folder, 0, "source", "branch", "root.fms", "--branch", "mixed", "--revision", parent, "--in-place", "--syntax-digest", edited)
+	mixed_snapshot := snapshot(test, folder, mixed_base)
+	conflict       := strings.concatenate({target, "=8"}) or_else ""
+	_ = invoke(test, folder, 1, "source", "edit", "root.fms", "--syntax-digest", mixed_base, "--base", mixed_snapshot,
+		"--splice", splice, "--change", conflict, "--in-place", "--description", "Refuse a conflicting mixed edit")
+	change := strings.concatenate({integer, "=13"}) or_else ""
+	direct := invoke(test, folder, 0, "source", "edit", "root.fms", "--syntax-digest", mixed_base, "--base", mixed_snapshot,
+		"--splice", splice, "--change", change, "--in-place", "--description", "Copy the expression and replace the integer")
+	if !testing.expect_value(test, len(direct), 64) do return
+	direct_view := show(test, folder, "root.fms", direct)
+	defer json.destroy(&direct_view)
+	check_frozen_program(test, folder, "root.fms", direct, expected, 97, "direct")
+
+	selected := invoke(test, folder, 0, "source", "switch", "root.fms", "--branch", "main", "--in-place", "--syntax-digest", direct)
+	merged := invoke(test, folder, 0, "source", "merge", "root.fms", "--branch", "integer", "--in-place",
+		"--description", "Merge the integer replacement", "--syntax-digest", selected)
+	if !testing.expect_value(test, len(merged), 64) do return
+	view := show(test, folder, "root.fms", merged)
+	defer json.destroy(&view)
+	testing.expect_value(test, first_item_id(test, view, "statements", "text", "value += 3 + 4"), add)
+	testing.expect_value(test, first_item_id(test, view, "statements", "text", "value *= 3 + 4"), multiply)
+	testing.expect_value(test, first_item_id(test, view, "expressions", "value", "13"), integer)
+	expect_same_view(test, view, direct_view)
+	check_frozen_program(test, folder, "root.fms", merged, expected, 97, "forward")
+
+	selected = invoke(test, folder, 0, "source", "switch", "root.fms", "--branch", "mixed", "--in-place", "--syntax-digest", merged)
+	replayed := invoke(test, folder, 0, "source", "merge", "root.fms", "--branch", "integer", "--in-place",
+		"--description", "Replay the mixed change", "--syntax-digest", selected)
+	if !testing.expect_value(test, len(replayed), 64) do return
+	replayed_view := show(test, folder, "root.fms", replayed)
+	defer json.destroy(&replayed_view)
+	expect_same_view(test, view, replayed_view)
+	check_frozen_program(test, folder, "root.fms", replayed, expected, 97, "replayed")
+
+	selected = invoke(test, folder, 0, "source", "switch", "root.fms", "--branch", "integer", "--in-place", "--syntax-digest", replayed)
+	reversed := invoke(test, folder, 0, "source", "merge", "root.fms", "--branch", "expression", "--in-place",
+		"--description", "Merge the expression copy", "--syntax-digest", selected)
+	if !testing.expect_value(test, len(reversed), 64) do return
+	reversed_view := show(test, folder, "root.fms", reversed)
+	defer json.destroy(&reversed_view)
+	expect_same_view(test, view, reversed_view)
+	check_frozen_program(test, folder, "root.fms", reversed, expected, 97, "reverse")
+}
+
+@(test)
+copy_nested_value :: proc(test: ^testing.T) {
+	source := `#module app
+main :: proc() -> int {
+	value := 3 + 4
+	return value + 2 * 5
+}
+`
+	expected := `#module app
+main :: proc() -> int {
+	value := 3 + 4
+	return value + 2 * (3 + 4)
+}
+`
+	folder, failure := os.make_directory_temp("", "formula-nested-value-*")
+	if !testing.expect_value(test, failure, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	input := path.join(folder, "main.fm")
+	if !testing.expect_value(test, os.write_entire_file(input, transmute([]u8) source), os.Error.None) do return
+	pin := invoke(test, folder, 0, "source", "freeze", "main.fm", "-o", "root.fms")
+	if !testing.expect_value(test, os.remove(input), os.Error.None) do return
+	root := show(test, folder, "root.fms", pin)
+	defer json.destroy(&root)
+	target := first_item_id(test, root, "values", "text", "5")
+	donor  := first_item_id(test, root, "values", "text", "3 + 4")
+	if target == "" || donor == "" do return
+	splice := strings.concatenate({target, "=expression:", donor}) or_else ""
+	replaced := invoke(test, folder, 0, "source", "edit", "root.fms", "--syntax-digest", pin, "--base", text_field(root, "snapshot"),
+		"--splice", splice, "-o", "nested.fms")
+	if !testing.expect_value(test, len(replaced), 64) do return
+	check_frozen_program(test, folder, "nested.fms", replaced, expected, 21)
+	_     = invoke(test, folder, 21, "run", "nested.fms-out/main.fm")
+	left := first_item_id(test, root, "values", "text", "2")
+	replace_left := strings.concatenate({left, "=expression:", donor}) or_else ""
+	left_pin := invoke(test, folder, 0, "source", "edit", "root.fms", "--syntax-digest", pin, "--base", text_field(root, "snapshot"),
+		"--splice", replace_left, "-o", "left.fms")
+	if !testing.expect_value(test, len(left_pin), 64) do return
+	left_expected := strings.replace_all(expected, "2 * (3 + 4)", "(3 + 4) * 5") or_else ""
+	check_frozen_program(test, folder, "left.fms", left_pin, left_expected, 42)
+}

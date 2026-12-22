@@ -1,0 +1,232 @@
+#module profile
+
+#import "std:lang/highlight"
+#import "std:lang/lexer"
+#import "std:memory"
+#import "std:simd"
+#import "std:sort"
+#import "std:strings"
+#import "std:text/utf8"
+
+// Indexed lines of tab-expanded code text.
+// `lines` uses zero-based row indices in text order.
+// `columns` is the maximum column count across all lines, or zero for an empty index.
+Code_Text :: struct {
+	lines:   []Code_Line,
+	columns: int,
+}
+
+// One line of code. A column counts one grapheme, regardless of its display width.
+//
+// - `text` excludes the line ending and borrows the index's text buffer.
+// - `columns` is the number of graphemes.
+// - `byte_offsets` maps column boundaries to zero-based byte offsets into `text`, including the final boundary.
+// - An empty `byte_offsets` means one byte per column.
+// - `start` is the zero-based byte offset of the line in the tab-expanded text.
+// - `styles` contains one style per column when enabled and is empty otherwise.
+// - `depths` contains one delimiter depth per column in Formula mode. Zero means no depth color.
+// - `source_line` is a one-based source line number. Zero means no source mapping.
+Code_Line :: struct {
+	text:         string,
+	columns:      int,
+	byte_offsets: []int,
+	start:        int,
+	styles:       []highlight.Kind,
+	depths:       []int,
+	source_line:  int,
+}
+
+// Highlighting mode. Plain disables styles. Formula uses the lexer.
+// Ir and Assembly recognize the respective printer formats on ASCII lines without embedded CR.
+Code_Syntax :: enum u8 { Plain, Formula, Ir, Assembly }
+
+// Returns a substring of `line.text` over zero-based columns, with an exclusive end.
+// Clamps both bounds to the line and returns an empty view if the end precedes the start.
+// Pass an indexed line or supply matching column and byte offset data.
+// The returned substring borrows `line.text`. This procedure does not allocate.
+code_line_slice :: proc(line: Code_Line, first_column, end_column: int) -> string {
+	first := max(0, min(first_column, line.columns))
+	end   := max(first, min(end_column, line.columns))
+	if len(line.byte_offsets) == 0 do return line.text[first:end]
+	return line.text[line.byte_offsets[first]:line.byte_offsets[end]]
+}
+
+// Copies `text` and replaces each tab with four spaces before indexing lines.
+// Splits on LF and strips any final CR from each line. A trailing LF does not add a row.
+// Empty input returns an empty index. Source mappings start at zero. This procedure does not validate UTF-8.
+//
+// The index owns the text copy, lines, byte offsets, styles and depths in `allocator`.
+// Allocation errors from `allocator` return an empty index without freeing prior allocations.
+// Use an arena to release the entire index at once, including after an error.
+// Formula highlighting uses `scratch` for tokens and `primitive` for primitive type names.
+// If tokenization fails, the index keeps plain styles.
+code_text_index :: proc(text: string, allocator: Allocator, syntax: Code_Syntax = .Plain, scratch: Allocator = context.allocator, primitive: highlight.Primitive_Name = nil) -> (Code_Text, memory.Allocator_Error) {
+	owned, copy_error := strings.replace_all(text, "\t", "    ", allocator)
+	if copy_error != .None do return {}, copy_error
+	count  := 0
+	cursor := owned
+
+	for {
+		_, found := strings.lines_iterator(&cursor)
+		if !found do break
+		count += 1
+	}
+
+	if count == 0 do return {}
+	lines, allocation := memory.make_slice(Code_Line, count, allocator)
+	if allocation != .None do return {}, allocation
+	result := Code_Text {.lines}
+	cursor  = owned
+	styles: []highlight.Kind
+	if syntax != .Plain {
+		style_error: memory.Allocator_Error
+		styles, style_error = memory.make_slice(highlight.Kind, len(owned), allocator)
+		if style_error != .None do return {}, style_error
+	}
+	depths: []int
+	spans: highlight.Iterator
+	span: highlight.Span
+	span_end := len(owned)
+	if syntax == .Formula {
+		depth_error: memory.Allocator_Error
+		depths, depth_error = memory.make_slice(int, len(owned), allocator)
+		if depth_error != .None do return {}, depth_error
+		if tokens, ok := lexer.tokenize(text, scratch); ok {
+			spans    = highlight.begin(text, tokens.tokens, primitive)
+			span_end = 0
+		}
+	}
+	defer if len(spans.tokens) > 0 do memory.free_slice(spans.tokens, scratch)
+
+	for index in 0..<count {
+		start       := len(owned) - len(cursor)
+		raw, _      := strings.lines_iterator(&cursor)
+		line        := &lines[index]
+		line.text    = raw
+		line.start   = start
+		line.columns = len(raw)
+		if !utf8.is_ascii(raw) || strings.index_byte(raw, '\r') >= 0 {
+			columns, _, _         := utf8.grapheme_count(raw)
+			offsets, offset_error := memory.make_slice_non_zeroed(int, columns + 1, allocator)
+			if offset_error != .None do return {}, offset_error
+			iterator := utf8.decode_grapheme_iterator_make(raw)
+
+			for column in 0..<columns {
+				offsets[column] = iterator.byte_pos
+				_, _, _         = utf8.decode_grapheme_iterate(&iterator)
+			}
+
+			offsets[columns]  = len(raw)
+			line.byte_offsets = offsets
+			line.columns      = columns
+		}
+		result.columns = max(result.columns, line.columns)
+		if len(styles) == 0 do continue
+		line.styles = styles[start:start + line.columns]
+		if syntax == .Formula {
+			line.depths = depths[start:start + line.columns]
+
+			for column in 0..<line.columns {
+				byte := column if len(line.byte_offsets) == 0 else line.byte_offsets[column]
+
+				for start + byte >= span_end {
+					next_span, found := highlight.next(&spans)
+					if !found {
+						span, span_end = {}, len(owned)
+						break
+					}
+					span = next_span
+					// The span uses original bytes, while the column uses tab-expanded bytes.
+					spelling := transmute([]u8) text[span.start:span.end]
+					span_end += len(spelling) + 3 * simd.count_byte(spelling, '\t')
+				}
+
+				line.styles[column] = span.kind
+				line.depths[column] = span.depth
+			}
+		} else if syntax == .Ir || syntax == .Assembly {
+			code_generated_styles(line, syntax)
+		}
+	}
+
+	return result
+}
+
+@(private = "file")
+code_generated_styles :: proc(line: ^Code_Line, syntax: Code_Syntax) {
+	// Both printers write ASCII syntax. Non-ASCII text has no generated token columns.
+	if len(line.byte_offsets) > 0 do return
+	text       := line.text
+	separator  := strings.index_byte(text, ':')
+	assign     := strings.index(text, " = ")
+	word_count := 0
+	mnemonic_words := 1
+	if syntax == .Assembly && separator >= 0 && separator + 2 < len(text) {
+		instruction := text[separator + 2:]
+		if strings.has_prefix(instruction, "lock ") || strings.has_prefix(instruction, "rep ") || strings.has_prefix(instruction, "repne ") do mnemonic_words = 2
+	}
+
+	for start := 0; start < len(text); {
+		character := text[start]
+		if !lexer.is_identifier_part(character) && character != '"' {
+			start += 1
+			continue
+		}
+		end   := start + 1
+		style := highlight.Kind.Plain
+		if character == '"' {
+			for end < len(text) && text[end] != '"' do end += 1
+
+			end   = min(end + 1, len(text))
+			style = .String
+		} else {
+			for end < len(text) && lexer.is_identifier_part(text[end]) do end += 1
+
+			if character >= '0' && character <= '9' {
+				style = .Literal
+			} else if syntax == .Assembly {
+				if start < separator {
+					style = .Literal
+				} else if word_count <= mnemonic_words {
+					style = .Keyword
+				} else {
+					style = .Reference
+				}
+			} else if assign >= 0 && start == assign + 3 {
+				style = .Keyword
+			} else if assign >= 0 && start > separator && start < assign {
+				style = .String
+			} else if end - start > 1 && (character == 'v' || character == 'b' || character == 'r') && text[start + 1] >= '0' && text[start + 1] <= '9' {
+				style = .Reference
+			}
+		}
+
+		for column in start..<end do line.styles[column] = style
+
+		word_count += 1
+		start       = end
+	}
+}
+
+// Finds an exact row start at `byte_offset` in the tab-expanded text.
+// Pass lines sorted by `start`. The result is a zero-based row index and a match flag.
+// On a miss, the index is the insertion position. A negative offset returns zero and false.
+code_row_at :: proc(text: Code_Text, byte_offset: int) -> (int, bool) {
+	if byte_offset < 0 do return 0, false
+	return sort.binary_search(text.lines, Code_Line { start = byte_offset }, proc(left, right: Code_Line) -> int {
+			return left.start - right.start
+		})
+}
+
+// Writes the first matching generated row plus one to each empty entry in `targets`.
+// Entry `i` represents source line `first_line + i`. Initialize entries to zero for a fresh map.
+// Rows without a matching source line and entries already nonzero are ignored.
+// If `first_line` is not positive, leaves `targets` unchanged. This procedure does not allocate.
+code_source_rows :: proc(text: Code_Text, first_line: int, targets: []int) {
+	if first_line <= 0 do return
+
+	for line, index in text.lines {
+		target := line.source_line - first_line
+		if target >= 0 && target < len(targets) && targets[target] == 0 do targets[target] = index + 1
+	}
+}

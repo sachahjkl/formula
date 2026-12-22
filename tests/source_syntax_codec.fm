@@ -1,0 +1,782 @@
+#module source_syntax_codec
+
+#import "std:bytes"
+#import "std:compress/lz4"
+#import "std:encoding/base"
+#import "std:hash/blake3"
+#import "std:lang/source"
+#import "std:lang/source/codec"
+#import "std:memory"
+#import "std:os"
+#import "std:testing"
+
+// The independent syntax fixture for the source byte `7`.
+SYNTAX_FIXTURE :: "464d534f010010003300000000000000fe141a05a93128020aa801e17d3b18f2aa1cbd541aa35e64f5177923772eba81010000000100000001000000000000000000000000000000020000000300000003100000030000000808000022020001020202"
+HEADER_SIZE :: 48
+TOKEN_START :: HEADER_SIZE + 32
+SHAPE_START :: TOKEN_START + 4
+NODE_START :: SHAPE_START + 1 + 3 * 3
+
+// Use an independent consumer layout and non-ordinal kinds.
+Slot_Token :: struct {
+	start, length: u32,
+	kind: u16,
+}
+
+Slot_Node :: struct {
+	flags: u64,
+	token, a, b, c, d, next, span_start, span_end, attribute_metadata: u32,
+	kind: u16,
+}
+
+Slot_Kinds :: struct {
+	tokens: [int(source.Token_Category.Logical_Or_Assign) - int(source.Token_Category.End_Of_File) + 1]u16,
+	nodes:  [int(source.Node_Category.Expr_Block) - int(source.Node_Category.Invalid) + 1]u16,
+}
+
+test_slots :: proc(kinds: ^Slot_Kinds) -> codec.Syntax_Slots(Slot_Token, Slot_Node, u16, u16) {
+	for &kind, index in kinds.tokens do kind = u16(700 + index)
+
+	for &kind, index in kinds.nodes do kind = u16(900 + index)
+
+	return {token_kinds = kinds.tokens[:], node_kinds = kinds.nodes[:]}
+}
+
+@(test)
+direct_syntax_slots :: proc(test: ^testing.T) {
+	storage: [99]u8
+	fixture, pin := load_fixture(storage[:])
+	heap         := os.heap_allocator()
+	tracker      := memory.tracking_allocator_make(heap, heap)
+	defer memory.tracking_allocator_destroy(&tracker)
+	allocator := memory.tracking_allocator(&tracker)
+	state     := Allocation_Limit {backing = allocator}
+	limited   := Allocator {procedure = transmute(rawptr) limit_allocations, data = &state}
+	kinds: Slot_Kinds
+	slots := test_slots(&kinds)
+
+	for limit in 0..<2 {
+		state.remaining  = limit
+		header, failure := codec.decode_syntax_slots(fixture, pin, &slots, limited, limited)
+		testing.expect_value(test, failure, codec.Error.Allocation_Failed)
+		testing.expect(test, header.origin == 0 && slots.tokens == nil && slots.nodes == nil)
+		testing.expect(test, tracker.live_count == 0 && tracker.bad_free_count == 0)
+	}
+
+	// Only the two output arrays fit. A temporary record table fails this test.
+	state.remaining  = 2
+	header, failure := codec.decode_syntax_slots(fixture, pin, &slots, limited, limited)
+	if !testing.expect_value(test, failure, codec.Error.None) do return
+	defer memory.free_slice(slots.nodes, allocator)
+	defer memory.free_slice(slots.tokens, allocator)
+	testing.expect(test, state.remaining == 0 && tracker.live_count == 2)
+	testing.expect(test, header.nodes == nil && header.tokens == nil && header.root == 1)
+	if !testing.expect(test, len(slots.tokens) == 2 && len(slots.nodes) == 3) do return
+	testing.expect(test, slots.tokens[0].kind == 703 && slots.tokens[0].length == 1 && slots.tokens[1].start == 1)
+	testing.expect(test, slots.nodes[1].kind == 901 && slots.nodes[1].a == 2 && slots.nodes[2].span_end == 1)
+}
+
+@(test)
+schema_one_syntax :: proc(test: ^testing.T) {
+	storage: [99]u8
+	fixture, pin := load_fixture(storage[:])
+	tokens := source.Syntax_Token.[
+		{category = .Integer, length = 1},
+		{identity = 1, category = .End_Of_File, start = 1},
+	]
+	nodes := source.Syntax_Node.[
+		{category = .Invalid},
+		{identity = 1, category = .File, operands = {2, 0, 0, 0}},
+		{identity = 2, category = .Expr_Int, end = 1},
+	]
+	original := source.Syntax {origin = 1, source_length = 1, root = 1, tokens = tokens[:], nodes = nodes[:]}
+	heap     := os.heap_allocator()
+	tracker  := memory.tracking_allocator_make(heap, heap)
+	defer memory.tracking_allocator_destroy(&tracker)
+	allocator := memory.tracking_allocator(&tracker)
+
+	encoded, digest, error := codec.encode_syntax(original, allocator)
+	if !testing.expect_value(test, error, codec.Error.None) do return
+	defer memory.free_slice(encoded, allocator)
+	storage_raw: [99]u8
+	testing.expect(test, bytes.equal(raw_syntax(encoded, storage_raw[:]), fixture) && digest == pin)
+	testing.expect_value(test, tracker.live_count, 1)
+
+	decoded, decode_error := codec.decode_syntax(fixture, pin, allocator)
+	if !testing.expect_value(test, decode_error, codec.Error.None) do return
+	defer codec.destroy_syntax(&decoded, allocator)
+	testing.expect_value(test, tracker.live_count, 3)
+	check_syntax(test, decoded, original)
+
+	reencoded, address, encode_error := codec.encode_syntax(decoded, allocator)
+	if !testing.expect_value(test, encode_error, codec.Error.None) do return
+	defer memory.free_slice(reencoded, allocator)
+	testing.expect(test, bytes.equal(reencoded, encoded) && address == digest)
+
+	original.options = source.EXPLICIT_NODE_IDS | source.EXPLICIT_TOKEN_IDS
+	explicit, explicit_pin, explicit_error := codec.encode_syntax(original, allocator)
+	if !testing.expect_value(test, explicit_error, codec.Error.None) do return
+	defer memory.free_slice(explicit, allocator)
+	explicit_value, explicit_decode_error := codec.decode_syntax(explicit, explicit_pin, allocator)
+	if !testing.expect_value(test, explicit_decode_error, codec.Error.None) do return
+	defer codec.destroy_syntax(&explicit_value, allocator)
+	check_syntax(test, explicit_value, original)
+}
+
+@(test)
+sparse_syntax_keeps_local_ids_and_ordinals :: proc(test: ^testing.T) {
+	tokens := source.Syntax_Token.[
+		{identity = source.MAX_LOCAL_ID, category = .Integer, length = 1},
+		{identity = 0, category = .Identifier, length = 1},
+		{identity = 15, category = .End_Of_File, start = 1},
+	]
+	nodes := source.Syntax_Node.[
+		{category = .Invalid, flags = 0x8000000000000001, token = source.MAX_LOCAL_ID, operands = {9, 8, 7, 6}, end = 1},
+		{identity = 300, category = .Expr_Int, token = source.MAX_LOCAL_ID, next = 27, end = 1},
+		{identity = 900, category = .File, token = 0, operands = {300, 41, 52, 27}, attributes = 41},
+		{identity = 41, category = .Declaration_Attributes, token = 15, operands = {300, 0, 27, 1}, start = 2, end = 1},
+		{identity = 52, category = .Analysis_Allow, token = 0, operands = {2, 0, 0, 0}},
+		{identity = 27, category = .Type_Named, token = 0, operands = {2, 52, 0, 0}},
+	]
+	original := source.Syntax {
+		origin = 23, source_length = 1, root = 900, analysis = 52, error_token = 0,
+		options = 8 | source.EXPLICIT_NODE_IDS | source.EXPLICIT_TOKEN_IDS, tokens = tokens[:], nodes = nodes[:],
+	}
+	heap    := os.heap_allocator()
+	tracker := memory.tracking_allocator_make(heap, heap)
+	defer memory.tracking_allocator_destroy(&tracker)
+	allocator := memory.tracking_allocator(&tracker)
+	stored, pin, encode_error := codec.encode_syntax(original, allocator)
+	if !testing.expect_value(test, encode_error, codec.Error.None) do return
+	defer memory.free_slice(stored, allocator)
+	decoded, error := codec.decode_syntax(stored, pin, allocator)
+	if !testing.expect_value(test, error, codec.Error.None) do return
+	check_syntax(test, decoded, original)
+	codec.destroy_syntax(&decoded, allocator)
+	testing.expect(test, decoded.tokens == nil && decoded.nodes == nil && decoded.origin == 0)
+	testing.expect(test, tracker.live_count == 1 && tracker.bad_free_count == 0)
+
+	kinds: Slot_Kinds
+	slots := test_slots(&kinds)
+	sparse, sparse_error := codec.decode_syntax_slots(stored, pin, &slots, allocator, allocator)
+	if !testing.expect_value(test, sparse_error, codec.Error.None) do return
+	testing.expect(test, slots.tokens == nil && slots.nodes == nil)
+	check_syntax(test, sparse, original)
+	codec.destroy_syntax(&sparse, allocator)
+
+	storage: [256]u8
+	encoded    := raw_syntax(stored, storage[:])
+	last_delta := TOKEN_START + 17
+	saved      := encoded[last_delta]
+	encoded[last_delta] = 1
+	_, duplicate       := codec.decode_syntax(encoded, repin(encoded), allocator)
+	testing.expect_value(test, duplicate, codec.Error.Duplicate_Identity)
+	encoded[last_delta] = saved
+	// The sparse fixture has 18 token bytes, followed by six shapes.
+	sentinel   := TOKEN_START + 18 + 1 + 6 * 3
+	expression := sentinel + 21
+	file       := expression + 6
+	attributes := file + 9
+	reject_node_field(test, encoded, file + 1, 300, .Duplicate_Identity, allocator)
+	reject_node_field(test, encoded, file + 1, u64(source.MAX_LOCAL_ID) + 1, .Invalid_Identity, allocator)
+	reject_node_field(test, encoded, attributes + 2, bytes.zigzag_encode(65537 - i64(source.MAX_LOCAL_ID)), .Invalid_Identity, allocator)
+	reject_node_field(test, encoded, file + 7, 0, .Invalid_Identity, allocator)
+	reject_node_field(test, encoded, attributes + 11, bytes.zigzag_encode(3), .Invalid_Range, allocator)
+	reject_node_field(test, encoded, attributes + 12, bytes.zigzag_encode(15 - 1), .Invalid_Range, allocator)
+	reject_node_field(test, encoded, attributes + 10, bytes.zigzag_encode(15 - 3), .Invalid_Range, allocator)
+	reject_node_field(test, encoded, file + 8, bytes.zigzag_encode(300 - 2), .Invalid_Range, allocator)
+	reject_node_field(test, encoded, expression + 4, bytes.zigzag_encode(300 - 1), .Invalid_Identity, allocator)
+	testing.expect(test, tracker.live_count == 1 && tracker.bad_free_count == 0)
+
+	state   := Allocation_Limit {backing = allocator}
+	limited := Allocator {procedure = transmute(rawptr) limit_allocations, data = &state}
+
+	for limit in 0..<4 {
+		state.remaining = limit
+		value, failure := codec.decode_syntax(encoded, repin(encoded), limited)
+		testing.expect_value(test, failure, codec.Error.Allocation_Failed)
+		testing.expect(test, value.nodes == nil && value.tokens == nil && value.origin == 0)
+		testing.expect(test, tracker.live_count == 1 && tracker.bad_free_count == 0)
+	}
+
+	original.nodes[0].token = 1
+	invalid, invalid_pin, write_error := codec.encode_syntax(original, allocator)
+	testing.expect_value(test, write_error, codec.Error.Invalid_Identity)
+	testing.expect(test, invalid == nil && invalid_pin == (blake3.Digest {}))
+	testing.expect(test, tracker.live_count == 1 && tracker.bad_free_count == 0)
+}
+
+Mutation :: struct {
+	offset:  int,
+	byte:    u8,
+	failure: codec.Error,
+}
+
+@(test)
+reject_out_of_range_token_operands :: proc(test: ^testing.T) {
+	cases := []struct { category: source.Node_Category, operand: int, biased: bool } {
+		{.Decl_Import, 0, true},
+		{.Decl_Foreign, 1, true},
+		{.Decl_Foreign_Import, 0, true},
+		{.Decl_Foreign_Import, 1, false},
+		{.Decl_Collection, 0, false},
+		{.Analysis_Allow, 0, false},
+		{.Decl_Asm_Body, 0, false},
+		{.Decl_Asm_Body, 1, false},
+		{.Decl_Asm_Body, 2, false},
+		{.Decl_Asm_Body, 3, false},
+		{.Field, 2, false},
+		{.Field, 3, true},
+		{.Type_Named, 0, true},
+		{.Stmt_For_In, 0, true},
+		{.Stmt_Comptime_For, 0, true},
+		{.Stmt_Break, 0, true},
+		{.Stmt_Continue, 0, true},
+		{.Expr_Code, 0, false},
+		{.Expr_Code, 1, false},
+		{.Expr_Ident, 1, false},
+		{.Expr_Or_Block, 2, true},
+	}
+	tokens := source.Syntax_Token.[
+		{identity = 41, category = .Identifier},
+		{identity = 17, category = .End_Of_File},
+	]
+	nodes := source.Syntax_Node.[
+		{category = .Invalid, token = 41},
+		{identity = 1, category = .File, token = 41, operands = {2, 0, 0, 0}},
+		{identity = 2, token = 41},
+	]
+	allocator := os.heap_allocator()
+
+	for entry in cases {
+		count := 1 if entry.biased else 2
+		original := source.Syntax {origin = 1, root = 1, error_token = 41,
+			options = source.EXPLICIT_TOKEN_IDS, tokens = tokens[:count], nodes = nodes[:]}
+		nodes[2].category = entry.category
+		nodes[2].operands = {}
+		nodes[2].operands[entry.operand] = 1
+		stored, digest, failure         := codec.encode_syntax(original, allocator)
+		if !testing.expect_value(test, failure, codec.Error.None) do return
+		defer memory.free_slice(stored, allocator)
+		decoded, decode_error := codec.decode_syntax(stored, digest, allocator)
+		if !testing.expect_value(test, decode_error, codec.Error.None) do return
+		defer codec.destroy_syntax(&decoded, allocator)
+		check_syntax(test, decoded, original)
+
+		// The last node has one operand. Its delta is relative to slot 2.
+		storage: [256]u8
+		encoded := raw_syntax(stored, storage[:])
+		invalid :: u32(2)
+		reject_node_field(test, encoded, len(encoded) - 1, bytes.zigzag_encode(i64(invalid) - 2), .Invalid_Range, allocator)
+		if entry.category == .Decl_Foreign {
+			reject_node_field(test, encoded, len(encoded) - 1, bytes.zigzag_encode(i64(~u32(0)) - 2), .Invalid_Range, allocator)
+		}
+		nodes[2].operands[entry.operand] = invalid
+		rejected, _, encode_error       := codec.encode_syntax(original, allocator)
+		defer memory.free_slice(rejected, allocator)
+		testing.expectf(test, encode_error == .Invalid_Range, "{} operand {}: got {}", entry.category, entry.operand, encode_error)
+	}
+}
+
+@(test)
+reject_expanded_syntax_over_budget :: proc(test: ^testing.T) {
+	capacity :: codec.MAX_OBJECT_SIZE - TOKEN_START
+	token_count :: 64
+	dense_node_bytes :: size_of(source.Syntax_Node) + 8 // The graph visit entry.
+	dense_token_bytes :: size_of(source.Syntax_Token)
+	index_bytes :: size_of(u64)
+	dense_node_count :: (capacity - token_count * dense_token_bytes) / dense_node_bytes + 1
+	heap := os.heap_allocator()
+	buffer, allocated := memory.make_slice(u8, TOKEN_START + 2 * token_count + dense_node_count + 4, heap)
+	if !testing.expect_value(test, allocated, memory.Allocator_Error.None) do return
+	defer memory.free_slice(buffer, heap)
+	storage: [99]u8
+	fixture, pin := load_fixture(storage[:])
+	_ = copy(buffer[:TOKEN_START], fixture[:TOKEN_START])
+	bytes.unchecked_put_u32_le(buffer[72:], token_count)
+	cases := []struct { options: u32, node_bytes, token_bytes: int } {
+		{0, dense_node_bytes, dense_token_bytes},
+		{source.EXPLICIT_NODE_IDS, dense_node_bytes + index_bytes, dense_token_bytes},
+		{source.EXPLICIT_TOKEN_IDS, dense_node_bytes, dense_token_bytes + index_bytes},
+		{source.EXPLICIT_NODE_IDS | source.EXPLICIT_TOKEN_IDS, dense_node_bytes + index_bytes, dense_token_bytes + index_bytes},
+	}
+
+	for entry in cases {
+		// The expanded payload needs at least one byte per node and two per token.
+		node_count := (capacity - token_count * (entry.token_bytes + 2) - 4) / (entry.node_bytes + 1) + 1
+		encoded    := buffer[:TOKEN_START + 2 * token_count + node_count + 4]
+		bytes.unchecked_put_u64_le(encoded[8:], u64(len(encoded) - HEADER_SIZE))
+		bytes.unchecked_put_u32_le(encoded[68:], entry.options)
+		bytes.unchecked_put_u32_le(encoded[76:], u32(node_count))
+		// The size check must reject the counts before it hashes or allocates.
+		_, failure := codec.decode_syntax(encoded, pin, {})
+		testing.expectf(test, failure == .Invalid_Size, "Options {}: got {}", entry.options, failure)
+	}
+}
+
+@(test)
+reject_repinned_syntax :: proc(test: ^testing.T) {
+	storage: [100]u8
+	encoded, pin := load_fixture(storage[:])
+	heap         := os.heap_allocator()
+	tracker      := memory.tracking_allocator_make(heap, heap)
+	defer memory.tracking_allocator_destroy(&tracker)
+	allocator := memory.tracking_allocator(&tracker)
+	mutations := Mutation.[
+		{0, 'X', .Invalid_Magic},
+		{4, 2, .Unsupported_Schema},
+		{6, 8, .Unsupported_Kind},
+		{8, 0xff, .Invalid_Size},
+		{48, 0, .Invalid_Identity},
+		{56, 0, .Invalid_Identity},
+		{56, 2, .Invalid_Range},
+		{60, 3, .Invalid_Identity},
+		{60, 2, .Invalid_Range},
+		{64, 2, .Invalid_Identity},
+		{68, 0x40, .Invalid_Range},
+		{71, 0x80, .Invalid_Range},
+		{72, 0, .Invalid_Size},
+		{75, 0xff, .Invalid_Size},
+		{76, 1, .Invalid_Size},
+		{79, 0xff, .Invalid_Size},
+		{TOKEN_START, 0x7f, .Invalid_Range},
+		{TOKEN_START + 1, 0x20, .Invalid_Range},
+		{TOKEN_START + 3, 1, .Invalid_Range},
+		{SHAPE_START, 0, .Invalid_Range},
+		{SHAPE_START, 4, .Invalid_Range},
+		{SHAPE_START + 3, 4, .Invalid_Range},
+		{NODE_START, 1, .Invalid_Range},
+		{NODE_START, 3, .Invalid_Range},
+		{NODE_START + 1, 2, .Invalid_Range},
+		{NODE_START + 2, 0, .Invalid_Identity}, // A zero delta makes the root its own child.
+		{NODE_START + 2, 4, .Invalid_Identity},
+		{NODE_START + 2, 1, .Invalid_Range},
+		{NODE_START + 4, 4, .Invalid_Range},
+	]
+
+	kinds: Slot_Kinds
+	slots := test_slots(&kinds)
+
+	for mutation in mutations {
+		saved := encoded[mutation.offset]
+		encoded[mutation.offset] = mutation.byte
+		value, failure := codec.decode_syntax(encoded, repin(encoded), allocator)
+		testing.expectf(test, failure == mutation.failure, "byte {}: expected {}, got {}", mutation.offset, mutation.failure, failure)
+		testing.expect(test, value.nodes == nil && value.tokens == nil && value.origin == 0)
+		header, slot_error := codec.decode_syntax_slots(encoded, repin(encoded), &slots, allocator, allocator)
+		testing.expectf(test, slot_error == failure, "slot reader byte {}: expected {}, got {}", mutation.offset, failure, slot_error)
+		testing.expect(test, slots.nodes == nil && slots.tokens == nil && header.origin == 0)
+		encoded[mutation.offset] = saved
+	}
+
+	_ = memory.bytes_copy(encoded[16:48], pin[:])
+	encoded[NODE_START + 2] = 4
+	_, digest_error        := codec.decode_syntax(encoded, pin, allocator)
+	testing.expect_value(test, digest_error, codec.Error.Invalid_Digest)
+	_, slot_digest_error := codec.decode_syntax_slots(encoded, pin, &slots, allocator, allocator)
+	testing.expect_value(test, slot_digest_error, codec.Error.Invalid_Digest)
+	encoded[NODE_START + 2] = 2
+
+	for length in 0..<len(encoded) {
+		_, size_error := codec.decode_syntax(encoded[:length], pin, allocator)
+		testing.expect_value(test, size_error, codec.Error.Invalid_Size)
+	}
+
+	extra := storage[:len(encoded) + 1]
+	bytes.unchecked_put_u64_le(extra[8:], u64(len(extra) - HEADER_SIZE))
+	_, trailing_error := codec.decode_syntax(extra, repin(extra), allocator)
+	testing.expect_value(test, trailing_error, codec.Error.Invalid_Size)
+	testing.expect(test, tracker.live_count == 0 && tracker.bad_free_count == 0)
+}
+
+@(test)
+compact_tokens_cover_geometry_and_identity_boundaries :: proc(test: ^testing.T) {
+	maximum_position :: u32(0xffff_ffff)
+	tokens := source.Syntax_Token.[
+		{category = .Identifier, start = 14, length = 14},
+		{identity = 2, category = .String_Literal, start = 43, length = 15},
+		{identity = 3, category = .Integer, start = 1, length = 143},
+		{identity = 4, category = .Invalid, length = maximum_position},
+		{identity = source.MAX_LOCAL_ID, category = .Logical_Or_Assign, start = maximum_position},
+		{identity = source.MAX_LOCAL_ID - 1, category = .End_Of_File},
+	]
+	wire := u8.[
+		0x02, 0xee,
+		0x85, 0xff, 0x1e, 0x00, 0x02,
+		0x03, 0xff, 0x71, 0x80, 0x01,
+		0x01, 0xff, 0x9f, 0x02, 0xf0, 0xff, 0xff, 0xff, 0x0f,
+		0xe8, 0x00, 0xf4, 0xff, 0xff, 0xff, 0x0f,
+		0x80, 0x0f, 0xfd, 0xff, 0xff, 0xff, 0x1f, 0x03,
+	]
+	nodes := source.Syntax_Node.[{category = .Invalid}, {identity = 1, category = .File}]
+	original := source.Syntax {
+		origin = 1, source_length = maximum_position, root = 1,
+		options = source.EXPLICIT_TOKEN_IDS, tokens = tokens[:], nodes = nodes[:],
+	}
+	allocator := os.heap_allocator()
+	encoded, digest, failure := codec.encode_syntax(original, allocator)
+	if !testing.expect_value(test, failure, codec.Error.None) do return
+	defer memory.free_slice(encoded, allocator)
+	storage: [256]u8
+	raw := raw_syntax(encoded, storage[:])
+	if !testing.expect_value(test, len(raw), TOKEN_START + len(wire) + 9) do return
+	testing.expect(test, bytes.equal(raw[TOKEN_START:TOKEN_START + len(wire)], wire[:]))
+	decoded, decode_error := codec.decode_syntax(encoded, digest, allocator)
+	if !testing.expect_value(test, decode_error, codec.Error.None) do return
+	defer codec.destroy_syntax(&decoded, allocator)
+	check_syntax(test, decoded, original)
+}
+
+Token_Mutation :: struct {
+	wire:    []u8,
+	failure: codec.Error,
+}
+
+@(test)
+reject_malformed_token_extensions :: proc(test: ^testing.T) {
+	storage: [99]u8
+	fixture, _ := load_fixture(storage[:])
+	heap       := os.heap_allocator()
+	tracker    := memory.tracking_allocator_make(heap, heap)
+	defer memory.tracking_allocator_destroy(&tracker)
+	allocator := memory.tracking_allocator(&tracker)
+	mutations := Token_Mutation.[
+		{{0x7f, 0x10, 0x00, 0x00}, .Invalid_Range},
+		{{0x03, 0x10, 0x80, 0x00, 0x01}, .Duplicate_Identity},
+		{{0x03, 0x1f, 0x00, 0x00, 0x00}, .Invalid_Range},
+		{{0x03, 0x10, 0x00, 0x0f, 0x81, 0x00}, .Invalid_Range},
+		{{0x03, 0xf0, 0x80, 0x00, 0x00, 0x00}, .Invalid_Range},
+		{{0x83, 0x10, 0x00, 0x00, 0x00}, .Invalid_Identity},
+		{{0x03, 0x10, 0x80, 0x00, 0x82, 0x00}, .Invalid_Range},
+		{{0x03, 0x1f, 0x01, 0x00, 0x00}, .Invalid_Range},
+		{{0x03, 0x1f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01, 0x00, 0x00}, .Invalid_Range},
+		{{0x03, 0xf0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01, 0x00, 0x00}, .Invalid_Range},
+		{{0x03, 0x1f, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00, 0x00}, .Invalid_Size},
+		{{0x03, 0x10, 0x80, 0x00, 0x03}, .Invalid_Identity},
+		{{0x83, 0x10, 0xfe, 0xff, 0xff, 0xff, 0x0f, 0x00, 0x00}, .Invalid_Identity},
+	]
+
+	for mutation, index in mutations {
+		buffer: [128]u8
+		shape_start := TOKEN_START + len(mutation.wire)
+		encoded     := buffer[:shape_start + len(fixture) - SHAPE_START]
+		_ = copy(encoded[:TOKEN_START], fixture[:TOKEN_START])
+		_ = copy(encoded[TOKEN_START:shape_start], mutation.wire)
+		_ = copy(encoded[shape_start:], fixture[SHAPE_START:])
+		bytes.unchecked_put_u64_le(encoded[8:], u64(len(encoded) - HEADER_SIZE))
+		bytes.unchecked_put_u32_le(encoded[52:], 32)
+		encoded[68]     = u8(source.EXPLICIT_TOKEN_IDS)
+		value, failure := codec.decode_syntax(encoded, repin(encoded), allocator)
+		testing.expectf(test, failure == mutation.failure, "Token mutation {}: expected {}, got {}", index, mutation.failure, failure)
+		testing.expect(test, value.nodes == nil && value.tokens == nil && value.origin == 0)
+	}
+
+	testing.expect(test, tracker.live_count == 0 && tracker.bad_free_count == 0)
+}
+
+@(test)
+reject_optional_node_fields :: proc(test: ^testing.T) {
+	// Insert a field into the File node. Keep the next record aligned and authenticate each mutation.
+	storage: [99]u8
+	fixture, _ := load_fixture(storage[:])
+	file_shape :: SHAPE_START + 1 + 3
+	heap := os.heap_allocator()
+
+	for bit in int.[0, 1, 2, 4, 5, 6, 7, 8, 9, 10] {
+		data: [100]u8
+		offset := NODE_START + 2 if bit < 3 else NODE_START + 3
+		_       = copy(data[:offset], fixture[:offset])
+		_       = copy(data[offset + 1:], fixture[offset:])
+		bytes.unchecked_put_u64_le(data[8:], u64(len(data) - HEADER_SIZE))
+		bytes.unchecked_put_u24_le(data[file_shape:], 0x808 | (u32(1) << u32(bit)))
+		data[offset] = 4
+		if bit == 0 do data[offset] = 3
+		if bit == 1 do data[offset] = 0
+		if bit == 2 do data[offset] = 6
+		_, failure := codec.decode_syntax(data[:], repin(data[:]), heap)
+		expected   := codec.Error.Invalid_Range if bit == 1 || bit == 8 || bit == 9 else codec.Error.Invalid_Identity
+		testing.expectf(test, failure == expected, "mask bit {}: expected {}, got {}", bit, expected, failure)
+		// The file is in slot one. Its token and span predictors are still zero.
+		data[offset]  = 1 if bit == 0 || (bit >= 4 && bit <= 7) || bit == 10 else 0
+		_, redundant := codec.decode_syntax(data[:], repin(data[:]), heap)
+		testing.expectf(test, redundant == .Invalid_Range, "redundant field {}: got {}", bit, redundant)
+	}
+}
+
+@(test)
+reject_noncanonical_node_dictionary :: proc(test: ^testing.T) {
+	storage: [99]u8
+	fixture, _ := load_fixture(storage[:])
+	heap       := os.heap_allocator()
+	reject_node_varint(test, fixture, SHAPE_START, {0x83, 0}, .Invalid_Range, heap)
+	reject_node_varint(test, fixture, NODE_START, {0x80, 0}, .Invalid_Range, heap)
+	reject_node_varint(test, fixture, NODE_START + 2, {0x82, 0}, .Invalid_Range, heap)
+	reject_node_field(test, fixture, NODE_START + 2, 0xffff_ffff_ffff_ffff, .Invalid_Range, heap)
+	reject_node_field(test, fixture, NODE_START + 2, 0xffff_ffff_ffff_fffe, .Invalid_Range, heap)
+
+	// A repeated descriptor cannot have another table index.
+	duplicate := storage
+	_ = copy(duplicate[SHAPE_START + 4:SHAPE_START + 7], fixture[SHAPE_START + 1:SHAPE_START + 4])
+	_, duplicate_error := codec.decode_syntax(duplicate[:], repin(duplicate[:]), heap)
+	testing.expect_value(test, duplicate_error, codec.Error.Invalid_Range)
+
+	// Give four nodes a table of four valid shapes, but use only three of them.
+	unused: [103]u8
+	_ = copy(unused[:NODE_START], fixture[:NODE_START])
+	unused[SHAPE_START] = 4
+	bytes.unchecked_put_u24_le(unused[NODE_START:], 1)
+	_ = copy(unused[NODE_START + 3:], fixture[NODE_START:])
+	bytes.unchecked_put_u64_le(unused[8:], u64(len(unused) - HEADER_SIZE))
+	bytes.unchecked_put_u32_le(unused[76:], 4)
+	_, unused_error := codec.decode_syntax(unused[:], repin(unused[:]), heap)
+	testing.expect_value(test, unused_error, codec.Error.Invalid_Range)
+
+	truncated := fixture[:len(fixture) - 1]
+	bytes.unchecked_put_u64_le(truncated[8:], u64(len(truncated) - HEADER_SIZE))
+	_, truncated_error := codec.decode_syntax(truncated, repin(truncated), heap)
+	testing.expect_value(test, truncated_error, codec.Error.Invalid_Size)
+}
+
+@(test)
+node_dictionary_crosses_one_byte_indexes :: proc(test: ^testing.T) {
+	categories :: int(source.Node_Category.Expr_Block) - int(source.Node_Category.Invalid) + 1
+	nodes: [140]source.Syntax_Node
+	nodes[0] = {category = .Invalid, flags = ~u64(0), operands = {~u32(0), 0, 0, 0}}
+	nodes[1] = {identity = 1, category = .File}
+
+	for slot in 2..<len(nodes) {
+		category   := source.Node_Category(int(source.Node_Category.Invalid) + (slot - 2) % categories)
+		nodes[slot] = {identity = u32(slot), .category, flags = u64(slot - 2 < categories)}
+	}
+
+	tokens   := source.Syntax_Token.[{category = .End_Of_File}]
+	original := source.Syntax {origin = 1, root = 1, tokens = tokens[:], nodes = nodes[:]}
+	heap     := os.heap_allocator()
+	encoded, digest, failure := codec.encode_syntax(original, heap)
+	if !testing.expect_value(test, failure, codec.Error.None) do return
+	defer memory.free_slice(encoded, heap)
+	storage: [2048]u8
+	raw := raw_syntax(encoded, storage[:])
+	count, width, valid := bytes.uleb128_decode(raw[TOKEN_START + 2:])
+	testing.expect(test, valid && count > 128 && width == 2)
+	decoded, decode_error := codec.decode_syntax(encoded, digest, heap)
+	if !testing.expect_value(test, decode_error, codec.Error.None) do return
+	defer codec.destroy_syntax(&decoded, heap)
+	check_syntax(test, decoded, original)
+}
+
+@(test)
+direct_shape_boundary :: proc(test: ^testing.T) {
+	heap   := os.heap_allocator()
+	tokens := source.Syntax_Token.[{category = .End_Of_File}, {identity = 1, category = .End_Of_File}]
+	kinds: Slot_Kinds
+
+	for last in int.[127, 128] {
+		nodes: [129]source.Syntax_Node
+		nodes[0] = {category = .Invalid}
+		nodes[1] = {identity = 1, category = .File}
+
+		// Each slot introduces a shape. The last field always points to the preceding node.
+		for index in 2..=last {
+			mask         := u32(index - 2)
+			node         := &nodes[index]
+			node.identity = u32(index)
+			node.category = .Expr_Binary if mask < 64 else .Expr_Unary
+			node.flags    = u64(mask & 1)
+			node.token    = (mask >> 1) & 1
+
+			// Distinct targets expose swapped operands on both sides of the one-byte delta limit.
+			for &operand, bit in node.operands {
+				if mask & (1 << u32(bit + 2)) != 0 do operand = u32(bit + 1)
+			}
+
+			node.next = u32(index - 1)
+		}
+
+		input := source.Syntax {origin = 1, root = 1, tokens = tokens[:], nodes = nodes[:last + 1]}
+		encoded, digest, failure := codec.encode_syntax(input, heap)
+		if !testing.expect_value(test, failure, codec.Error.None) do return
+		defer memory.free_slice(encoded, heap)
+		slots      := test_slots(&kinds)
+		_, invalid := codec.decode_syntax_slots(encoded, digest, &slots, heap, heap)
+		if !testing.expect_value(test, invalid, codec.Error.None) do return
+		defer memory.free_slice(slots.nodes, heap)
+		defer memory.free_slice(slots.tokens, heap)
+		testing.expect_value(test, slots.nodes[last].next, u32(last - 1))
+
+		for actual, index in slots.nodes {
+			expected := nodes[index].operands
+			testing.expect_value(test, actual.a, expected[0])
+			testing.expect_value(test, actual.b, expected[1])
+			testing.expect_value(test, actual.c, expected[2])
+			testing.expect_value(test, actual.d, expected[3])
+		}
+
+		// A zero delta makes the last node its own successor.
+		storage: [4096]u8
+		raw := raw_syntax(encoded, storage[:])
+		if !testing.expect_value(test, raw[len(raw) - 1], u8(1)) do return
+		raw[len(raw) - 1] = 0
+		broken   := test_slots(&kinds)
+		_, cycle := codec.decode_syntax_slots(raw, repin(raw), &broken, heap, heap)
+		testing.expect_value(test, cycle, codec.Error.Invalid_Identity)
+	}
+}
+
+@(test)
+node_fields_and_shared_leaves :: proc(test: ^testing.T) {
+	heap   := os.heap_allocator()
+	tokens := source.Syntax_Token.[{category = .End_Of_File}, {identity = 1, category = .End_Of_File}]
+	nodes := source.Syntax_Node.[
+		{category = .Invalid},
+		{identity = 1000, category = .File, flags = ~u64(0), token = 1,
+			operands = {2, 2, 2, 2}, next = 2, start = 128, end = 65537, attributes = 3},
+		{identity = 2, category = .Stmt_Fallthrough, start = 1, end = 2},
+		{identity = 3, category = .Declaration_Attributes},
+	]
+	original := source.Syntax {origin = 1, source_length = 65537, root = 1000,
+		options = source.EXPLICIT_NODE_IDS, tokens = tokens[:], nodes = nodes[:]}
+	encoded, digest, failure := codec.encode_syntax(original, heap)
+	if !testing.expect_value(test, failure, codec.Error.None) do return
+	defer memory.free_slice(encoded, heap)
+	decoded, invalid := codec.decode_syntax(encoded, digest, heap)
+	if !testing.expect_value(test, invalid, codec.Error.None) do return
+	defer codec.destroy_syntax(&decoded, heap)
+	check_syntax(test, decoded, original)
+
+	nodes[1].attributes   = 2
+	_, _, wrong_category := codec.encode_syntax(original, heap)
+	testing.expect_value(test, wrong_category, codec.Error.Invalid_Range)
+	nodes[1].attributes = 3
+	nodes[2].next       = 1000
+	_, _, cycle        := codec.encode_syntax(original, heap)
+	testing.expect_value(test, cycle, codec.Error.Invalid_Identity)
+}
+
+@(test)
+long_sibling_chain :: proc(test: ^testing.T) {
+	heap := os.heap_allocator()
+	nodes, allocation_error := memory.make_slice(source.Syntax_Node, 4096, heap)
+	if !testing.expect_value(test, allocation_error, memory.Allocator_Error.None) do return
+	defer memory.free_slice(nodes, heap)
+	nodes[0] = {category = .Invalid}
+	nodes[1] = {identity = 1, category = .File, operands = {2, 0, 0, 0}}
+
+	for slot in 2..<len(nodes) {
+		nodes[slot] = {identity = u32(slot), category = .Stmt_Fallthrough}
+		if slot + 1 < len(nodes) do nodes[slot].next = u32(slot + 1)
+	}
+
+	tokens   := source.Syntax_Token.[{category = .End_Of_File}]
+	original := source.Syntax {origin = 1, root = 1, tokens = tokens[:], .nodes}
+	encoded, pin, encode_error := codec.encode_syntax(original, heap)
+	if !testing.expect_value(test, encode_error, codec.Error.None) do return
+	defer memory.free_slice(encoded, heap)
+	testing.expect(test, bytes.unchecked_get_u32_le(encoded[12:]) > 0)
+	decoded, error := codec.decode_syntax(encoded, pin, heap)
+	if !testing.expect_value(test, error, codec.Error.None) do return
+	defer codec.destroy_syntax(&decoded, heap)
+	check_syntax(test, decoded, original)
+	kinds: Slot_Kinds
+	slots         := test_slots(&kinds)
+	_, slot_error := codec.decode_syntax_slots(encoded, pin, &slots, heap, heap)
+	if !testing.expect_value(test, slot_error, codec.Error.None) do return
+	defer memory.free_slice(slots.nodes, heap)
+	defer memory.free_slice(slots.tokens, heap)
+	testing.expect_value(test, len(slots.nodes), len(nodes))
+
+	for node, index in slots.nodes do testing.expect_value(test, node.next, nodes[index].next)
+
+	nodes[len(nodes) - 1].next = 2
+	_, _, cycle_error         := codec.encode_syntax(original, heap)
+	testing.expect_value(test, cycle_error, codec.Error.Invalid_Identity)
+}
+
+check_syntax :: proc(test: ^testing.T, actual, expected: source.Syntax) {
+	testing.expect_value(test, actual.origin, expected.origin)
+	testing.expect_value(test, actual.source_length, expected.source_length)
+	testing.expect_value(test, actual.root, expected.root)
+	testing.expect_value(test, actual.analysis, expected.analysis)
+	testing.expect_value(test, actual.error_token, expected.error_token)
+	testing.expect_value(test, actual.options, expected.options)
+	if !testing.expect_value(test, len(actual.tokens), len(expected.tokens)) ||
+	!testing.expect_value(test, len(actual.nodes), len(expected.nodes)) do return
+
+	for token, slot in actual.tokens do testing.expect(test, token == expected.tokens[slot])
+
+	for node, slot in actual.nodes do testing.expect(test, node == expected.nodes[slot])
+}
+
+reject_node_field :: proc(test: ^testing.T, encoded: []u8, offset: int, field: u64, failure: codec.Error, allocator: Allocator) {
+	replacement: [bytes.MAX_VARINT_BYTES]u8
+	length, _ := bytes.uleb128_encode(replacement[:], field)
+	reject_node_varint(test, encoded, offset, replacement[:length], failure, allocator)
+}
+
+reject_node_varint :: proc(test: ^testing.T, encoded: []u8, offset: int, replacement: []u8, failure: codec.Error, allocator: Allocator) {
+	_, length, valid := bytes.uleb128_decode(encoded[offset:])
+	if !testing.expect(test, valid, "Find the field to replace") do return
+	buffer: [256]u8
+	size := len(encoded) - length + len(replacement)
+	if !testing.expect(test, size <= len(buffer)) do return
+	data := buffer[:size]
+	_     = copy(data[:offset], encoded[:offset])
+	_     = copy(data[offset:], replacement)
+	_     = copy(data[offset + len(replacement):], encoded[offset + length:])
+	bytes.unchecked_put_u64_le(data[8:], u64(len(data) - HEADER_SIZE))
+	value, error := codec.decode_syntax(data, repin(data), allocator)
+	defer codec.destroy_syntax(&value, allocator)
+	testing.expectf(test, error == failure, "field at byte {}: expected {}, got {}", offset, failure, error)
+	testing.expect(test, value.nodes == nil && value.tokens == nil && value.origin == 0)
+}
+
+Allocation_Limit :: struct {
+	backing:   Allocator,
+	remaining: int,
+}
+
+limit_allocations :: proc(data: rawptr, mode: memory.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, location: Source_Place) -> ([]u8, memory.Allocator_Error) {
+	state := (^Allocation_Limit)(data)
+	if mode == .Allocate || mode == .Allocate_Non_Zeroed {
+		if state.remaining == 0 do return nil, .Out_Of_Memory
+		state.remaining -= 1
+	}
+	callback := transmute(memory.Allocator_Proc) state.backing.procedure
+	return callback(state.backing.data, mode, size, alignment, old_memory, old_size, location)
+}
+
+// Mutate logical fields independently of the block representation.
+raw_syntax :: proc(encoded, storage: []u8) -> []u8 {
+	length := int(bytes.unchecked_get_u32_le(encoded[12:]))
+	if length == 0 do return encoded
+	raw := storage[:HEADER_SIZE + length]
+	_    = copy(raw[:8], encoded[:8])
+	bytes.unchecked_put_u64_le(raw[8:], u64(length))
+	written, ok := lz4.decompress_block(raw[HEADER_SIZE:], encoded[HEADER_SIZE:len(encoded) - blake3.DIGEST_SIZE])
+	assert(ok && written == length)
+	pin := repin(raw)
+	assert(bytes.equal(pin[:], encoded[16:HEADER_SIZE]))
+	return raw
+}
+
+load_fixture :: proc(storage: []u8) -> ([]u8, blake3.Digest) {
+	fixture, error := base.hex_decode_into(storage, SYNTAX_FIXTURE)
+	assert(error == .None)
+	pin: blake3.Digest
+	_ = memory.bytes_copy(pin[:], fixture[16:48])
+	return fixture, pin
+}
+
+// Hash a contiguous preimage independent of the codec's incremental hashing.
+repin :: proc(encoded: []u8) -> blake3.Digest {
+	domain :: "formula source object v1\x00"
+	preimage: [4096]u8
+	prefix_end := len(domain) + 16
+	total      := prefix_end + len(encoded) - HEADER_SIZE
+	_    = memory.bytes_copy(preimage[:len(domain)], transmute([]u8) domain)
+	_    = memory.bytes_copy(preimage[len(domain):prefix_end], encoded[:16])
+	_    = memory.bytes_copy(preimage[prefix_end:total], encoded[HEADER_SIZE:])
+	pin := blake3.hash(preimage[:total])
+	_    = memory.bytes_copy(encoded[16:48], pin[:])
+	return pin
+}

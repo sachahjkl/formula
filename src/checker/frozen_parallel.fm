@@ -1,0 +1,98 @@
+#module checker
+
+#import "std:bytes"
+#import "std:hash/blake3"
+#import "std:memory"
+#import "std:os"
+#import "std:storage/pack"
+#import "std:threads"
+
+@(private = "file")
+File_Decode_Worker :: struct {
+	graph:  ^Frozen_Syntax,
+	ranges: [][]pack.Entry,
+	next:   ^Atomic(u32),
+	arena:  ^memory.Arena,
+}
+
+@(private = "file")
+decode_file_range :: proc(graph: ^Frozen_Syntax, index: int, records: []pack.Entry, arena: ^memory.Arena, scratch: ^memory.Growing_Arena) -> bool {
+	reset_file_scratch(scratch)
+	last    := len(records) - 1
+	pending := records[:last]
+	file    := frozen_read_file(records[last], &pending, graph, u32(index + 1), memory.arena_allocator(arena), memory.allocator(scratch)) or_return
+	if len(pending) != 0 do return false
+	graph.snapshot.graph.files[index] = file
+	return true
+}
+
+@(private = "file")
+decode_file_ranges :: proc(worker: ^File_Decode_Worker) {
+	scratch := memory.growing_arena_make(os.page_allocator())
+	defer memory.destroy(&scratch)
+
+	for {
+		index := int(worker.next.add(1, .Relaxed))
+		if index >= len(worker.ranges) do return
+		mark := memory.arena_mark(worker.arena)
+		if !decode_file_range(worker.graph, index, worker.ranges[index], worker.arena, &scratch) {
+			memory.arena_reset(worker.arena, mark)
+			return
+		}
+		worker.ranges[index] = nil
+	}
+}
+
+@(private = "file")
+decode_file_entry :: proc "contextless" (data: rawptr) {
+	push_context () {
+		decode_file_ranges((^File_Decode_Worker)(data))
+	}
+}
+
+@(private)
+decode_database_files :: proc(program: ^Program, graph: ^Frozen_Syntax, records: []pack.Entry, keys: []u8, scratch: Allocator) -> bool {
+	count := len(graph.snapshot.graph.files)
+	ranges, failure := memory.make_slice_non_zeroed([]pack.Entry, count, scratch)
+	if failure != .None do return false
+	first := 0
+
+	for &entries, index in ranges {
+		reference := keys[index * FILE_REFERENCE_SIZE:][:FILE_REFERENCE_SIZE]
+		last      := int(bytes.unchecked_get_u32_le(reference[blake3.DIGEST_SIZE:]))
+		if last <= first || last >= len(records) || !bytes.equal(records[last].key, reference[:blake3.DIGEST_SIZE]) do return false
+		entries = records[first:last + 1]
+		first   = last + 1
+	}
+
+	if first != len(records) do return false
+
+	next: Atomic(u32)
+	next.store(0, .Release)
+	workers: [MAX_COMPILER_THREADS]File_Decode_Worker
+	handles: [MAX_COMPILER_THREADS]threads.Thread
+	spawned   := 0
+	workers[0] = {.graph, .ranges, next = &next, arena = program.arena}
+
+	for slot in 1..<min(count, int(min(program.thread_count, MAX_COMPILER_THREADS))) {
+		arena        := program_worker_arena(program, slot) or_break
+		workers[slot] = {.graph, .ranges, next = &next, .arena}
+		handle       := profile_spawn(program.native_profile, spawned, slot, decode_file_entry, &workers[slot]) or_break
+		handles[spawned] = handle
+		spawned         += 1
+	}
+
+	start := profile_time(program.native_profile)
+	decode_file_ranges(&workers[0])
+	profile_join(program.native_profile, .Load, handles[:spawned], start)
+
+	// A worker can run out of arena space. Retry only its unfinished files after the join.
+	retry := memory.growing_arena_make(os.page_allocator())
+	defer memory.destroy(&retry)
+
+	for entries, index in ranges {
+		if len(entries) != 0 && !decode_file_range(graph, index, entries, program.arena, &retry) do return false
+	}
+
+	return true
+}

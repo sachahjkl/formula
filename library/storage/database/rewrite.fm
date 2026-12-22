@@ -1,0 +1,351 @@
+#module database
+
+#import "std:bytes"
+#import "std:collections"
+#import "std:hash/blake3"
+#import "std:memory"
+
+// Skips a generation or removes trailing catalog entries before appending new entries. A skipped generation permits neither removal nor addition.
+Catalog_Edit :: struct {
+	skip:   bool,
+	remove: int,
+	append: []Entry,
+}
+
+// Physical slots follow first use after omissions. Equal keys share a validation stamp.
+// Equal keys and bytes can also share an output number if that saves space.
+@(private = "file")
+Saved_Record :: struct {
+	entry: Entry,
+	end, owner, generation, number: int,
+	repeated, reused: bool,
+}
+
+@(private = "file")
+Record_Version :: struct {
+	first:   int,
+	payload: string,
+}
+
+@(private = "file")
+Layout :: struct {
+	word:        u32,
+	size, added: int,
+}
+
+@(private = "file")
+Catalog_Plan :: struct {
+	records, ranges, count: int,
+	physical, shared:       Layout,
+}
+
+@(private = "file")
+Rewrite :: struct {
+	records: []Saved_Record,
+	count, final_source: int,
+	ranges: collections.Array(Physical_Range),
+}
+
+@(private = "file")
+add_range :: proc(plan: ^Rewrite, begin, first, length: int) -> bool {
+	last := first + length - 1
+	if plan.ranges.count > begin {
+		previous := &plan.ranges.data[plan.ranges.count - 1]
+		if int(previous.last) + 1 == first {
+			previous.last = u32(last)
+			return true
+		}
+	}
+	return collections.array_append(&plan.ranges, Physical_Range {u32(first), u32(last)}) == .None
+}
+
+// Map each retained physical record once, even if its producer was omitted.
+// A cached run can be entered in the middle or cut short by an edit.
+@(private = "file")
+plan_catalog :: proc(plan: ^Rewrite, history: ^History, data: []u8, item: Metadata, edit: Catalog_Edit) -> (result: Catalog_Plan, ok: bool) {
+	items    := collections.array_to_slice(&history.items)
+	begin    := plan.ranges.count
+	retained := item.count - edit.remove
+	catalog  := item.tail[4 * item.added:]
+	position, offset := 0, 0
+
+	for position < retained {
+		end, source := catalog_run(catalog, item.count, position, &offset)
+		limit       := source + min(end, retained) - position
+		position     = end
+
+		for source < limit {
+			first := int(history.positions[source]) - 1
+			if source == plan.final_source do first = MAXIMUM_ENTRIES
+			if first >= 0 {
+				length := min(limit - source, plan.records[first].end - first)
+				if !add_range(plan, begin, first, length) do return
+				source += length
+				continue
+			}
+			first = plan.count
+
+			for source < limit && history.positions[source] == 0 && source != plan.final_source {
+				span   := catalog_record_span(items, source)
+				record := &plan.records[plan.count]
+				_       = copy(record.entry.key[:], data[span.offset:span.offset + blake3.DIGEST_SIZE])
+				start  := span.offset + RECORD
+				record.entry.data = data[start:start + span.length]
+				plan.count       += 1
+				// The last one-based slot needs one more bit than a physical number.
+				if plan.count == MAXIMUM_RECORDS do plan.final_source = source
+				else do history.positions[source] = u32(plan.count)
+				source += 1
+			}
+
+			for &record in plan.records[first:plan.count] do record.end = plan.count
+
+			if !add_range(plan, begin, first, plan.count - first) do return
+		}
+	}
+
+	if len(edit.append) > 0 {
+		prior := plan.count
+
+		for entry in edit.append {
+			plan.records[plan.count].entry = entry
+			plan.count += 1
+		}
+
+		if !add_range(plan, begin, prior, len(edit.append)) do return
+	}
+	return {records = plan.count, ranges = plan.ranges.count, count = retained + len(edit.append)}, true
+}
+
+@(private = "file")
+number_records :: proc(records: []Saved_Record, allocator: Allocator) -> bool {
+	keys := collections.Map(blake3.Digest, int) {.allocator}
+	defer collections.map_destroy(&keys)
+	if collections.map_reserve(&keys, len(records)) != .None do return false
+	versions := collections.Map(Record_Version, int) {.allocator}
+	defer collections.map_destroy(&versions)
+	next := 0
+
+	for &record, index in records {
+		first, found := collections.map_get(&keys, record.entry.key)
+		if !found {
+			if collections.map_set(&keys, record.entry.key, index) != .None do return false
+			record.owner      = index
+			record.generation = -1
+		} else {
+			record.owner = first
+			records[first].repeated = true
+			record.repeated         = true
+			if memory.bytes_equal(records[first].entry.data, record.entry.data) {
+				record.number = records[first].number
+				record.reused = true
+				continue
+			}
+			version := Record_Version {first, transmute(string) record.entry.data}
+			if number, known := collections.map_get(&versions, version); known {
+				record.number = number
+				record.reused = true
+				continue
+			}
+			if collections.map_set(&versions, version, next) != .None do return false
+		}
+		record.number = next
+		next         += 1
+	}
+
+	// Physical catalog numbers are already disjoint. Only repeated keys need
+	// a per-generation visit. Stop a run at each such key or numbering break.
+	for end := len(records); end > 0; end -= 1 {
+		record    := &records[end - 1]
+		record.end = end
+		if end < len(records) && !records[end].repeated && records[end].number == record.number + 1 {
+			record.end = records[end].end
+		}
+	}
+
+	return true
+}
+
+@(private = "file")
+measure_layout :: proc(count, ranges, added, payload: int) -> Layout {
+	word        := catalog_word(count, ranges)
+	size, valid := encoded_size(word, added, payload)
+	if !valid do return {}
+	return {.word, .size, .added}
+}
+
+// Compare the cost of the new records and all their subsequent catalog references.
+@(private = "file")
+measure_rewrite :: proc(records: []Saved_Record, ranges: []Physical_Range, catalogs: []Catalog_Plan) -> (size: int, share, ok: bool) {
+	physical, shared := 0, 0
+	prior, begin     := 0, 0
+
+	for &catalog, index in catalogs {
+		if catalog.count == 0 do continue
+		payload, unique_payload, added := 0, 0, 0
+
+		for &record in records[prior:catalog.records] {
+			payload = min(MAXIMUM_GENERATION_SIZE, payload + len(record.entry.data))
+			if record.reused do continue
+			unique_payload = min(MAXIMUM_GENERATION_SIZE, unique_payload + len(record.entry.data))
+			added         += 1
+		}
+
+		previous, runs := -2, 0
+
+		for span in ranges[begin:catalog.ranges] {
+			for slot := int(span.first); slot <= int(span.last); {
+				record := &records[slot]
+				if record.repeated {
+					owner := &records[record.owner]
+					if owner.generation == index do return
+					owner.generation = index
+				}
+				if record.number != previous + 1 do runs += 1
+				end     := min(record.end, int(span.last) + 1)
+				previous = record.number + end - slot - 1
+				slot     = end
+			}
+		}
+
+		catalog.physical = measure_layout(catalog.count, catalog.ranges - begin, catalog.records - prior, payload)
+		catalog.shared   = measure_layout(catalog.count, runs, added, unique_payload)
+		if catalog.physical.size == 0 || physical > MAXIMUM_SIZE - catalog.physical.size do physical = MAXIMUM_SIZE
+		else do physical += catalog.physical.size
+		if catalog.shared.size == 0 || shared > MAXIMUM_SIZE - catalog.shared.size do shared = MAXIMUM_SIZE
+		else do shared += catalog.shared.size
+		begin = catalog.ranges
+		prior = catalog.records
+	}
+
+	size = min(physical, shared)
+	return size, shared < physical, size > 0 && size < MAXIMUM_SIZE
+}
+
+@(private = "file")
+emit_catalog :: proc(output: []u8, records: []Saved_Record, ranges: []Physical_Range, ranged, share: bool) {
+	writer := bytes.writer_make(output)
+	position, previous := 0, -2
+
+	for span in ranges {
+		for slot := int(span.first); slot <= int(span.last); {
+			end   := int(span.last) + 1
+			first := slot
+			if share {
+				end   = min(end, records[slot].end)
+				first = records[slot].number
+			}
+			if ranged {
+				if position != 0 && first != previous + 1 {
+					_ = bytes.write_u32_le(&writer, u32(position))
+					_ = bytes.write_u32_le(&writer, u32(previous))
+				}
+				previous  = first + end - slot - 1
+				position += end - slot
+			} else {
+				for number in first..<first + (end - slot) do _ = bytes.write_u32_le(&writer, u32(number))
+			}
+			slot = end
+		}
+	}
+
+	if ranged {
+		_ = bytes.write_u32_le(&writer, u32(position))
+		_ = bytes.write_u32_le(&writer, u32(previous))
+	}
+}
+
+// Count the union of retained intervals before allocating the physical table.
+// Each run marks just its start. The sweep clears the cache for plan_catalog.
+@(private = "file")
+rewrite_capacity :: proc(items: []Metadata, edits: []Catalog_Edit, positions: []u32) -> (records, ranges: int, ok: bool) {
+
+	for item, index in items {
+		edit := edits[index]
+		if edit.remove < 0 || edit.remove > item.count do return
+		if edit.skip {
+			if edit.remove != 0 || len(edit.append) != 0 do return
+			continue
+		}
+		retained := item.count - edit.remove
+		if len(edit.append) > MAXIMUM_ENTRIES - retained do return
+		count := retained + len(edit.append)
+		if count == 0 do return
+		if len(edit.append) > MAXIMUM_RECORDS - records do return
+		records += len(edit.append)
+		if len(edit.append) > 0 do ranges += 1
+		catalog := item.tail[4 * item.added:]
+		position, offset := 0, 0
+
+		for position < retained {
+			end, first      := catalog_run(catalog, item.count, position, &offset)
+			positions[first] = max(positions[first], u32(min(end, retained) - position))
+			position         = end
+			ranges += 1
+		}
+
+		for entry in edit.append {
+			if len(entry.data) == 0 || len(entry.data) > MAXIMUM_GENERATION_SIZE - HEADER - RECORD - 8 do return
+		}
+	}
+
+	end := 0
+
+	for &length, first in positions {
+		end = max(end, first + int(length))
+		if first < end do records += 1
+		length = 0
+	}
+
+	return records, ranges, records > 0 && records <= MAXIMUM_RECORDS
+}
+
+// The caller authenticates data. Edits follow physical order. The caller owns the returned bytes.
+rewrite_catalogs :: proc(data: []u8, edits: []Catalog_Edit, allocator: Allocator) -> (output: []u8, ok: bool) {
+	if len(edits) == 0 || len(edits) > len(data) / (HEADER + 4) do return
+	history := read_history({}, len(data), allocator, data, tails_only = true) or_return
+	defer destroy_history(&history, allocator)
+	items := collections.array_to_slice(&history.items)
+	if len(items) != len(edits) do return
+	count, capacity      := rewrite_capacity(items, edits, history.positions) or_return
+	catalogs, allocation := memory.make_slice(Catalog_Plan, len(items), allocator)
+	if allocation != .None do return
+	defer memory.free_slice(catalogs, allocator)
+	records, record_error := memory.make_slice(Saved_Record, count, allocator)
+	if record_error != .None do return
+	defer memory.free_slice(records, allocator)
+	plan := Rewrite {.records, final_source = -1, ranges = {.allocator}}
+	defer collections.array_destroy(&plan.ranges)
+	if collections.array_reserve(&plan.ranges, capacity) != .None do return
+
+	for item, index in items {
+		if edits[index].skip do continue
+		catalogs[index] = plan_catalog(&plan, &history, data, item, edits[index]) or_return
+	}
+
+	ranges := collections.array_to_slice(&plan.ranges)
+	if !number_records(records, allocator) do return
+	size, share     := measure_rewrite(records, ranges, catalogs) or_return
+	result, failure := memory.make_slice_non_zeroed(u8, size, allocator)
+	if failure != .None do return
+	position, prior, begin := 0, 0, 0
+
+	for catalog in catalogs {
+		if catalog.count == 0 do continue
+		layout := catalog.shared if share else catalog.physical
+		generation_data := result[position:position + layout.size]
+		writer := start_generation(generation_data, layout.word, layout.added)
+
+		for &record in records[prior:catalog.records] {
+			if !share || !record.reused do write_record(&writer, record.entry)
+		}
+
+		tail := generation_data[layout.size - catalog_bytes(layout.word):]
+		emit_catalog(tail, records, ranges[begin:catalog.ranges], layout.word & RANGE_FLAG != 0, share)
+		position += layout.size
+		prior     = catalog.records
+		begin     = catalog.ranges
+	}
+
+	return result, true
+}

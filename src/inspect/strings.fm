@@ -1,0 +1,192 @@
+#module inspect
+
+#import "std:bytes"
+#import "std:devenv/build/profile"
+build_report :: #import "std:devenv/build/report"
+#import "std:encoding/json"
+#import "std:format"
+#import "std:memory"
+#import "std:sort"
+
+@(private = "file")
+prepare_region_indexes :: proc(report: ^State, allocator: Allocator) {
+	counts: [3]int
+
+	for region in report.binary.regions do counts[build_report.region_rank(region.kind)] += 1
+
+	for count, rank in counts {
+		file, file_error     := memory.make_slice(profile.Address_Range, count, allocator)
+		mapped, mapped_error := memory.make_slice(profile.Address_Range, count, allocator)
+		if file_error != .None || mapped_error != .None do return
+		file_count, mapped_count := 0, 0
+
+		for region, index in report.binary.regions {
+			if build_report.region_rank(region.kind) != rank do continue
+			if extent, ok := build_report.file_range(&report.binary, index); ok {
+				file[file_count] = extent
+				file_count      += 1
+			}
+			if extent, ok := profile.address_range(region.address, region.memory_size, index); ok {
+				mapped[mapped_count] = extent
+				mapped_count        += 1
+			}
+		}
+
+		profile.address_index(file[:file_count])
+		profile.address_index(mapped[:mapped_count])
+		report.addresses.regions[rank] = {file[:file_count], mapped[:mapped_count]}
+	}
+}
+
+@(private = "file")
+prepare_procedure_addresses :: proc(report: ^State, allocator: Allocator) {
+	ranges, error := memory.make_slice(profile.Address_Range, len(report.procedures), allocator)
+	if error != .None do return
+	count := 0
+
+	for item, index in report.procedures {
+		offset := build_report.procedure_binary_extent(&report.published, index, report.text_region) or_continue
+		ranges[count], _ = profile.address_range(offset, item.size, index)
+		count += 1
+	}
+
+	report.addresses.procedures = ranges[:count]
+	profile.address_index(report.addresses.procedures)
+}
+
+@(private = "file")
+prepare_string_addresses :: proc(report: ^State, region: ^build_report.Region, allocator: Allocator) {
+	records := report.workspace.output.emitted_strings
+	if len(records) == 0 do return
+	rows, rows_error     := memory.make_slice(build_report.Emitted_Text, len(records), allocator)
+	ranges, ranges_error := memory.make_slice(profile.Address_Range, len(records), allocator)
+	if rows_error != .None || ranges_error != .None do return
+	count := 0
+	limit := min(region.size, report.output.rodata_size)
+
+	for record in records {
+		offset, length := int(record.offset), int(record.length)
+		if length <= 0 || offset > limit || length > limit - offset do continue
+		file := region.offset + offset
+		ranges[count], _ = profile.address_range(file, length, -1)
+		count += 1
+	}
+
+	ranges = ranges[:count]
+	profile.address_index(ranges)
+
+	for &extent, index in ranges {
+		extent.index    = index
+		offset, length := extent.start, extent.end - extent.start
+		sample         := transmute(string) report.binary.bytes[offset:offset + min(length, 160)]
+		quoted, _      := json.quote(sample, allocator)
+		if len(sample) != length do quoted = format.to_string("{} …", quoted, allocator = allocator)
+		rows[index] = {
+			preview      = quoted,
+			file_label   = format.to_string("{:#x}", offset, allocator = allocator),
+			length_label = format.to_string("{}", length, allocator = allocator),
+			.offset, .length,
+		}
+	}
+
+	report.addresses.strings       = rows[:count]
+	report.addresses.string_ranges = ranges
+}
+
+@(private = "file")
+string_reference :: proc(report: ^State, text_address, place, target, width: int) -> (build_report.Text_Reference, bool) {
+	region := &report.binary.regions[report.addresses.rodata_region]
+	if target < 0 || target >= report.output.rodata_size || target >= region.size do return {}, false
+	extent, found := profile.address_lookup(report.addresses.string_ranges, region.offset + target)
+	if !found || place < 0 || place > max(int) - text_address do return {}, false
+	source := build_report.binary_location(&report.published, text_address + place, true)
+	if source.file_offset < 0 do return {}, false
+	source_region := &report.binary.regions[source.region]
+	if width > source_region.size - (source.file_offset - source_region.offset) do return {}, false
+	return {string_index = extent.index, file_offset = source.file_offset, .width, region = source.region, procedure = source.procedure}, true
+}
+
+@(private = "file")
+prepare_string_references :: proc(report: ^State, text_address: int, allocator: Allocator) {
+	output         := &report.workspace.output
+	records, error := memory.make_slice(build_report.Text_Reference, len(output.code_references) / 3 + len(output.rebases), allocator)
+	if error != .None do return
+	count := 0
+
+	// Kind 1 names a relative address of read-only data. Rebases name absolute pointers in the flat image.
+	for reference := 0; reference + 2 < len(output.code_references); reference += 3 {
+		if output.code_references[reference + 1] != 1 do continue
+		place, target := int(output.code_references[reference]), int(output.code_references[reference + 2])
+		if record, found := string_reference(report, text_address, place, target, 4); found {
+			records[count] = record
+			count         += 1
+		}
+	}
+
+	for place in output.rebases {
+		if int(place) > len(output.image) do continue
+		reader        := bytes.reader_make(output.image[place:])
+		target, valid := bytes.read_u64_le(&reader)
+		if !valid || target < u64(output.rodata_start) || target - u64(output.rodata_start) >= u64(output.rodata_size) do continue
+		if record, found := string_reference(report, text_address, int(place), int(target) - int(output.rodata_start), 8); found {
+			records[count] = record
+			count         += 1
+		}
+	}
+
+	records = records[:count]
+	sort.sort_slice(records, proc(left, right: build_report.Text_Reference) -> bool {
+			if left.string_index != right.string_index do return left.string_index < right.string_index
+			return left.file_offset < right.file_offset
+		})
+
+	first := 0
+
+	for &row, index in report.addresses.strings {
+		end := first
+
+		for end < count && records[end].string_index == index {
+			record := &records[end]
+			name   := report.binary.regions[record.region].name
+			if record.procedure >= 0 {
+				item := report.procedures[record.procedure]
+				name  = format.to_string("{} · {}", item.module, item.name, allocator = allocator)
+			}
+			record.label = format.to_string("{:#x}  {}", record.file_offset, name, allocator = allocator)
+			end         += 1
+		}
+
+		row.references  = records[first:end]
+		row.count_label = format.to_string("{}", end - first, allocator = allocator)
+		first = end
+	}
+}
+
+// Replaces the address indexes and emitted string rows in `report`.
+// Pass a live report with an initialized workspace arena. The binary, procedure
+// extents, text region index, and compiler output must describe the same build.
+// Indexes compiler-recorded strings if a file-backed region begins at the
+// generated read-only data address. Only relative read-only data references and
+// absolute image rebases contribute to the reference lists.
+//
+// Allocates in the workspace arena. Rebuilding does not free prior allocations.
+// Missing data or allocation failure can leave empty or partial indexes or labels.
+// The procedure does not return an error status.
+@(private)
+prepare_addresses :: proc(report: ^State) {
+	report.addresses = {rodata_region = -1}
+	if len(report.binary.bytes) == 0 do return
+	allocator := memory.arena_allocator(&report.workspace.arena)
+	prepare_region_indexes(report, allocator)
+	prepare_procedure_addresses(report, allocator)
+	if report.text_region < 0 || report.text_region >= len(report.binary.regions) do return
+	text_address := report.binary.regions[report.text_region].address
+	if text_address < 0 || report.output.rodata_start < 0 || report.output.rodata_start > max(int) - text_address do return
+	rodata_address := text_address + report.output.rodata_start
+	index := build_report.locate_region(&report.published, rodata_address, true)
+	if index < 0 || report.binary.regions[index].address != rodata_address do return
+	if _, valid := build_report.file_range(&report.binary, index); !valid do return
+	report.addresses.rodata_region = index
+	prepare_string_addresses(report, &report.binary.regions[index], allocator)
+	if len(report.addresses.strings) > 0 do prepare_string_references(report, text_address, allocator)
+}

@@ -1,0 +1,124 @@
+#module bench_source_runner
+
+#import "formula:source_view"
+#import "std:lang/source/workspace"
+#import "std:format"
+#import "std:hash/blake3"
+#import "std:lang/source/codec"
+#import "std:memory"
+#import "std:os"
+#import "std:storage/database"
+
+Draft_Check :: struct {
+	compiler, folder: string,
+	initial: []u8,
+}
+
+run_draft_trial :: proc(job: ^source_view.Worker, edit: source_view.Request, times: ^Times, saved_pin: ^Pin, check: ^Draft_Check, allocator: Allocator) -> bool {
+	save := source_view.Request {action = .Save_Draft, declaration = edit.declaration, pending = {target = edit.occurrence, anchor = 2}}
+
+	initial_pin := job.digest
+	first_pin: Pin
+
+	for phase in Phase.[.Save_Draft_First, .Save_Draft_Second] {
+		first := phase == .Save_Draft_First
+		save.description   = "Rename the analyzer registry" if first else "Use a combined analyzer registry"
+		save.pending.text  = "combined-" if first else "combined-analyzer-"
+		save.pending.caret = len(save.pending.text)
+		previous := job.digest
+		if !measure(job, save, &times^[phase], allocator) do return false
+		if first do first_pin = job.digest
+		if !job.draft_saved || !job.dirty || job.draft_redo || job.digest == previous || !check_draft_checkpoint(job, &job.database_head) do return false
+	}
+
+	draft_pin := job.digest
+	source_view.release_working_copy(job)
+
+	arena := memory.growing_arena_make(os.page_allocator())
+	defer memory.growing_arena_destroy(&arena)
+	storage := memory.growing_arena_allocator(&arena)
+	resumed := source_view.Worker {input = job.input, in_place = true, resume_draft = true, syntax_digest = string(draft_pin[:])}
+	resumed.session.history.allocator = storage
+	defer source_view.release_working_copy(&resumed)
+	if !measure(&resumed, { action = .Load }, &times^[.Resume_Draft], storage) {
+		format.eprintln("bench-source: cannot resume the draft: {}.", resumed.status)
+		return false
+	}
+	if !resumed.draft_saved || !resumed.dirty || resumed.draft_redo || resumed.digest != draft_pin ||
+	resumed.restored_description != save.description || resumed.restored_field != save.pending ||
+	!check_projection(resumed.view, edit, true, 0) || !check_draft_checkpoint(&resumed, &resumed.database_head) {
+		format.eprintln("bench-source: the resumed draft does not match the second save.")
+		return false
+	}
+	selected := resumed.view.selected
+	if selected < 0 || selected >= len(resumed.view.rows) || resumed.view.rows[selected].occurrence != save.pending.target {
+		format.eprintln("bench-source: the resumed draft did not select the saved name.")
+		return false
+	}
+
+	if check != nil {
+		executable := build_executable(check.compiler, check.folder, job.input, string(draft_pin[:]), "compiler-with-draft.exe", storage) or_return
+		if !memory.bytes_equal(check.initial, executable) {
+			format.eprintln("bench-source: saving the draft changed the published debug executable.")
+			return false
+		}
+	}
+
+	commit := source_view.Request {action = .Commit, declaration = edit.declaration, description = resumed.restored_description}
+	if !measure(&resumed, commit, &times^[.Commit], storage) {
+		format.eprintln("bench-source: cannot commit the resumed draft: {}.", resumed.status)
+		return false
+	}
+	if resumed.draft_saved || resumed.dirty || resumed.draft_redo || resumed.digest == draft_pin ||
+	resumed.session.current != &resumed.database_head || !resumed.can_amend || !check_projection(resumed.view, edit, true, 0) do return false
+	if saved_pin != nil do saved_pin^ = resumed.digest
+	start         := os.monotonic_nanoseconds()
+	data, failure := os.read_entire_file(job.input, storage)
+	if failure != .None do return false
+	rows := workspace.history(data, string(resumed.digest[:]), storage) or_return
+	stop := os.monotonic_nanoseconds()
+	if start < 0 || stop < start do return false
+	times^[.History] = stop - start
+	nodes     := workspace.revision_graph(rows, storage) or_return
+	projected := os.monotonic_nanoseconds()
+	if projected < stop do return false
+	times^[.Revision_Graph] = projected - stop
+	if len(nodes) != 2 || nodes[0].row != 0 || nodes[1].row != 3 || nodes[1].parents != ([2]int { 0, -1 }) ||
+	!nodes[1].current || len(nodes[1].branches) != 1 || nodes[1].branches[0] != "main" do return false
+	pins := Pin.[initial_pin, first_pin, draft_pin, resumed.digest]
+	if len(rows) != len(pins) do return false
+
+	for row, index in rows {
+		if blake3.digest_hex(row.digest) != pins[index] {
+			format.eprintln("bench-source: generation {} differs from the worker digest.", index + 1)
+			return false
+		}
+	}
+
+	if check != nil && !report_storage(data, rows, storage) do return false
+	return true
+}
+
+// Use the measured file after the timed operations. Each prefix includes its own catalog.
+report_storage :: proc(data: []u8, rows: []workspace.History_Row, allocator: Allocator) -> bool {
+	if len(rows) != 4 || rows[3].end != len(data) do return false
+	pin     := blake3.digest_hex(rows[0].digest)
+	entries := database.open_ordered_hex(data[:rows[0].end], string(pin[:]), allocator) or_return
+	defer memory.free_slice(entries, allocator)
+	saved, compressed := 0, 0
+
+	for entry in entries {
+		expanded, failure := codec.object_size(entry.data, entry.key)
+		if failure != .None || expanded < len(entry.data) do return false
+		if expanded == len(entry.data) do continue
+		saved      += expanded - len(entry.data)
+		compressed += 1
+	}
+
+	format.println("Database storage (bytes)")
+	format.println("initial\tlz4_saved\tdraft_1_added\tdraft_2_added\tcommit_added\tfinal")
+	format.println("{}\t{}\t{}\t{}\t{}\t{}", rows[0].end, saved, rows[1].end - rows[0].end,
+		rows[2].end - rows[1].end, rows[3].end - rows[2].end, len(data))
+	format.println("LZ4 compressed {} of {} initial objects.", compressed, len(entries))
+	return true
+}

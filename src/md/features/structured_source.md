@@ -1,0 +1,1008 @@
+# Structured source and content-addressed programs
+
+For the next implementation, follow [source architecture](source_architecture.md) and [persistent storage](../data/source_store.md).
+Those decisions supersede the open choice of profiles and the initial storage granularity below.
+Keep the experiments and their counterexamples as requirements for the replacement.
+
+**Design under implementation.** Keep one Formula language with two source representations: `.fm` text and a persistent syntax graph.
+Give a person and an agent the same operations on the same checked revision.
+Let either one open a program at a declaration, change it in isolation and bring the result back to the project.
+
+This is an experiment under the [language freeze](../../../ROADMAP.md). It adds no language syntax and makes no format compatibility promise.
+The [first executable slice](#first-executable-slice) and [closed project prototype](#closed-project-prototype) describe the implementation. Other examples describe the longer-term design.
+See the [command guide](../../../docs/structured-source.md) for a runnable example.
+
+## The case that decides the design
+
+A developer opens `layout_compute` and expands the procedures it calls, across three modules.
+An agent tries a different allocator in that slice. Another agent renames a helper and moves it to a new module.
+The developer keeps reading the first revision. All three can build their own revision.
+
+When the results arrive, the developer wants answers to four questions:
+
+1. Which declaration moved? Which calls now reach a different implementation?
+2. Can I keep the move and only one of the allocator changes?
+3. What else must change to build that combination on Linux and Windows?
+4. Can I run the old program again after both branches have advanced?
+
+Today a file path and a byte range lose their meaning after the move. A qualified name can fail even before the move.
+A content hash can recover the old bytes, but cannot tell us which of two identical helpers moved.
+We need separate answers for identity, content, binding and history.
+
+A small counterexample already lives in [the file privacy test](../../../tests/private_file.fm).
+In one module, [first.fm](../../../tests/private_files/first.fm) has a private `grow` that adds one.
+[second.fm](../../../tests/private_files/second.fm) defines the module's `grow` that doubles its argument.
+[third.fm](../../../tests/private_files/third.fm) has a private `grow` that subtracts one.
+The three calls to `grow(10)` return 11, 20 and 9. `formula impact tests/private_file.fm private_files.grow` reports an ambiguous declaration.
+
+A continuous view must show all three definitions. Selecting any call must identify exactly one of them.
+Moving `first` into the scope of `second` can silently change the result from 11 to 20. Both versions type-check.
+**A successful type check alone cannot certify a move.** Compare bindings before and after the edit.
+
+## Evidence from Modus
+
+The following observations refer to Modus revision `75bb7574e`. Its [original intent](https://github.com/sachahjkl/modus/blob/75bb7574e7a5c22d072b4c7adbafe9ed5a13e127/src/md/features/codebase_ast.md) describes the earlier editor.
+Two different formats survive in the source.
+
+- [`modus:ast_codebase`](https://github.com/sachahjkl/modus/tree/75bb7574e7a5c22d072b4c7adbafe9ed5a13e127/src/library/modus/ast_codebase) stores `MODASTCB`.
+  A `Node_Id` indexes a local pool. A definition has a BLAKE3 digest. A separate table associates names with definitions.
+  The hash walk assigns lexical slots to local bindings. `Def_Ref` carries the digest of the referenced definition.
+  Editing a body propagates new hashes to callers. The editor supports typed holes and projects the tree into editable tokens.
+  The language has 13 node kinds. Its emitters target C and Lex. The pool index does not survive arbitrary edits as a durable identity.
+- [The Formula application `code`](https://github.com/sachahjkl/modus/tree/75bb7574e7a5c22d072b4c7adbafe9ed5a13e127/src/modules/applications/code) stores `MODFMAST`.
+  `formula_ast.fm` models procedures, structures, enumerations and constants. Expressions, type annotations and some bodies still contain text.
+  `decl_recompute_hash` reads those strings. Changing a parameter spelling in an expression can change its hash.
+  `main.fm` writes a whole module object and emits source for language analysis. Calls do not select immutable definitions by digest.
+  `formula_editor.fm` projects a whole module, folds declarations, navigates to definitions and keeps up to 32 undo snapshots.
+  An edit after undo truncates the redo sequence. Storage generations can preserve older module bytes independently.
+- [Modus workspace storage](https://github.com/sachahjkl/modus/blob/75bb7574e7a5c22d072b4c7adbafe9ed5a13e127/src/md/features/workspace_storage.md) separates mutable workspaces from immutable `MODTREEC` snapshots.
+  It provides a useful host for objects. It has no knowledge of Formula binding, scope or merge conflicts.
+
+Keep the first model's separation of content and names, the second editor's direct manipulation and the store's distinction between drafts and snapshots.
+Neither binary format can express a complete Formula project. Neither editor records a persistent graph of alternative declaration revisions.
+
+[Unison](https://www.unison-lang.org/docs/the-big-idea/) shows what immutable references buy: old callers survive a replacement and upgrades can proceed in stages.
+Its [treatment of recursive groups](https://www.unison-lang.org/docs/language-reference/hashes) avoids circular hash definitions.
+Formula also has named types, mutable global storage, foreign linkage and compile-time observation of source.
+Those facts limit which names and identities we can erase.
+
+## What an address means
+
+A declaration is the usual unit of selection, exchange and history. A module remains the unit of shared scope.
+A source unit carries the rules that currently belong to one file. A view chooses what to display.
+
+| Question | Representation | Lifetime |
+| --- | --- | --- |
+| Which declaration did I edit? | Persistent declaration ID within a project lineage | Across moves, renames and revisions |
+| Which occurrence did I select? | Declaration ID, occurrence ID and base snapshot | Across edits that preserve that occurrence |
+| What exact source did I receive? | Digest of a lossless source object | Immutable |
+| What does this name denote here? | Checked binding in a specific snapshot and configuration | Until an input changes |
+| Which implementation and dependencies did I select? | Digest of a resolved definition or recursive group, plus member slot | Immutable within the encoding version |
+| Which project did I build? | Project snapshot digest and build inputs | Independent of branch names |
+| How did the project get here? | Revision with a snapshot and zero or more parent revisions | Immutable |
+
+A branch is a mutable reference to a revision. Two commits with different parents can select the same snapshot.
+Keep author, time, branch names and editor layout out of source content. Opening, sorting or folding a view creates no program revision.
+
+### Identity under editing
+
+Allocate IDs outside the compiler's temporary arenas. Never derive them from paths, names, source offsets or a traversal number.
+Keep occurrence IDs in a separate map so identical syntax can share storage.
+Two uses of `x` in `x + x` need two selectable occurrences even if they share one immutable leaf.
+
+- Move or rename: retain the declaration ID. Preserve the IDs of subtrees moved with it.
+- Copy: allocate fresh identities. A subsequent edit of the copy cannot edit the original.
+- Replace: retain the enclosing declaration when the operation identifies it. Retire deleted occurrences. Refuse edits to retired IDs.
+- Split or combine: record the old and new IDs in the operation. Ask which declaration continues the old identity if that choice affects clients.
+- Import plain text: use an existing identity map when available. Otherwise establish a new lineage. A similar body is evidence for a suggested match only.
+
+An immutable snapshot maps identities to exact objects. A request for an old revision follows that map, never the current branch.
+Keep random IDs out of code generation order, mangling, runtime type numbers and debug paths.
+Independently importing the same `.fm` tree can produce different editor IDs. Its source digests and compiler output must still agree.
+
+### Content addressing at two levels
+
+**Source objects** retain the syntax that people can edit. Preserve literal spelling, comments, documentation, attributes, directives, inactive arms and their order.
+Preserve enough trivia to reproduce untouched files byte for byte. Attach comments to explicit token boundaries.
+A change to a comment changes the source digest. It does not automatically invalidate all machine code.
+
+**Resolved objects** describe a checked selection. For eligible definitions, encode local references by lexical binding and external references by the selected target.
+Keep an ordered mapping from each use to its target, including the selected overload. A set of dependencies loses information: `f(g(x))` differs from `g(f(x))`.
+
+Consider these definitions:
+
+```formula
+square :: proc(x: int) -> int { return x * x }
+fourth_power :: proc(x: int) -> int { return square(square(x)) }
+```
+
+In a configuration where the names have no other observable role, the resolved objects can look like this.
+The labels stand for digests. The notation is explanatory.
+
+```text
+A = procedure(int -> int, multiply(parameter 0, parameter 0))
+B = procedure(int -> int, call(A, call(A, parameter 0)))
+
+snapshot S0: square ID -> A, fourth_power ID -> B
+snapshot S1: square ID -> C, fourth_power ID -> D = ... call(C, call(C, ...))
+```
+
+An edit to `square` can leave the source object for `fourth_power` intact. Its resolved object changes because its calls select `C`.
+A pinned reader of `S0` still reaches `A`. This avoids rewriting every caller's source on each edit.
+Within a normal Formula build, re-resolve by the existing language rules. Never silently keep an old callee when the text binds a new one.
+Selecting two versions of one dependency inside a program requires an explicit, representable module arrangement.
+
+Start with an exact conservative encoding. Elide a name only after proving which observers cannot see it.
+Parameter names can participate in named arguments. Field names, reflection, linkage, `#location`, procedure names and generated source can expose spelling.
+Alpha normalization is useful for comparisons even when it cannot justify reuse.
+Equality of encoded trees makes no claim about the equivalence of arbitrary programs.
+
+**Sharing bytes never merges language identities.** Named `Position` and `Velocity` records remain distinct even with identical fields.
+Two equal global initializers can allocate different storage. Two procedures can have observable addresses.
+Record nominal references, storage ownership and exported identities in the checked context.
+If a dependency cannot be described completely, retain its source and require a fresh check.
+
+### Recursion and incomplete knowledge
+
+Compute strongly connected components of the resolved dependency graph. Hash components in dependency order.
+Encode internal edges by member slot and external edges by component digest and slot.
+Start with deterministic member order from canonical source units and declaration order.
+Reordering members can then change a group digest. Accept that missed sharing before attempting a canonical graph labeling algorithm.
+A change to one member invalidates the group. Reject illegal cycles with the ordinary checker.
+
+Keep source references, checked uses, compile-time inputs and possible runtime calls distinguishable.
+An indirect call can have unknown targets. An inactive branch has syntax without a checked target in this configuration.
+A draft can have unresolved names. Expose incomplete coverage to queries. Never turn a missing edge into proof of independence.
+
+## What survives when physical files disappear
+
+Preserve the [language rules](language.md) and [module model](modules.md) in both inputs.
+
+For direct FMDB builds, authenticate the catalog and program tables before scheduling file decoders.
+Each file reference ends a disjoint range. Reject gaps at the end, reversed boundaries and mismatched keys.
+A decoder must consume its entire range. It owns its scratch storage and writes only its original file slot.
+Use the compiler worker arenas so the files survive the join. Retry unfinished ranges in the main arena.
+Validate the combined graph after the join. A pack without ordinals still needs a reverse walk.
+A direct build owns the decoded graph and keeps the input bytes alive in the program arena.
+Transfer its mutable tables to the checker once. An editor or a repeated replay still needs an independent copy.
+A user can hide source units in a continuous view. The build still needs their meaning.
+
+| Existing observation | Representation in the structured input |
+| --- | --- |
+| `@(private = "file")` and local import aliases | Retain a logical source unit with its own bindings and visibility. Preserve shadowing. |
+| Module membership and relative imports | Keep the collection, module path, unit path and import spelling. Resolve against the selected project tree. |
+| Target suffixes, build tags and `#if` | Keep all alternatives. Apply the same selection rules as the text loader for each target. |
+| Declaration order, startup, teardown and compile-time insertion | Record canonical unit and declaration order. A move that changes this order is a program edit. |
+| `#file`, `#line`, `#location`, `#caller_location` | Use the canonical source projection and logical paths. A view maps those places back to its visible occurrences. |
+| `#load`, build inputs and resources | Record the declared path, bytes and provenance. Retain non-Formula objects with the project. |
+| `#code`, `#insert`, `#run`, `#config` | Preserve original syntax. Track expansion sites, generators, configuration and observed inputs separately. |
+| Foreign names, exports, reflection and debugging | Preserve observable names, calling conventions, layouts and source maps. Check the public surface after a rewrite. |
+
+A virtual view can show one declaration twice and a declaration can appear in no view.
+Neither choice changes `#line`. A real insertion above a declaration in its canonical unit can change `#line` and therefore program output.
+Formatting is an edit when a program observes its locations.
+
+For generated code, retain both the expansion location and the producing expression. Direct an edit to the generator or its input.
+A generated occurrence without a writable origin is read-only. Running a generator requires the same authority as running it from text.
+See [metaprogramming](metaprogramming.md). A query that promises no execution must report absent generated facts.
+
+The first implementation keeps logical file scopes. Removing them, introducing pinned calls in the language, or changing name lookup requires a separate language decision.
+The three `grow` declarations show why flattening a module into a single string fails.
+
+## Two readers, one compiler
+
+```text
+.fm bytes -> lexer -> parser ----------------------+
+                                                   v
+source objects -> validate -> materialize -> canonical source unit
+                                                   |
+                                 ordinary checks and instantiation
+                                                   |
+                                 IR, code generation and linking
+```
+
+Keep the common boundary before semantic checking. A structured input must never supply trusted type IDs, symbol indexes, layout decisions or prechecked IR.
+
+[The loader](../../checker/loader.fm) already has `load_synthetic_file` for in-memory text and `commit_source_file` for a parsed file.
+Use a canonical text projection only as a differential oracle and for source consumers. Exercise normal module discovery, tag selection and input accounting.
+A synthetic file alone does not model all of these. Keep the text reader as a permanent independent reference.
+
+For direct ingestion, construct the same logical unit after validating the structured syntax. Materialize token spellings, spans and node ranges where a consumer needs them.
+[The parser](../../../library/lang/parser/parser.fm) stores source, tokens and nodes together. `Ast_Node` has a 48-byte layout with kind-specific field meanings.
+Existing checks and [rename](../../checker/rename.fm) read token positions and source slices. Inventory those reads before changing the boundary.
+A binary dump of these structs freezes arena indexes, compiler layout and incidental parsing decisions.
+
+Derive all parser summaries again, including imports and possible compile-time work. Validate child roles, source spans, list order and declaration attributes.
+A payload that presents one source spelling and a different tree must fail. Derive both from one authoritative lossless representation.
+Compare direct ingestion against reparsing its projection before trusting the reader on a new syntax kind.
+Keep large identity maps, history and indexes out of the hot compiler records. Ordinary text builds must require no database or editor process.
+
+### Reuse must account for observations
+
+Separate a source digest, a checked dependency summary and a build cache key.
+A correct build key also covers the compiler, target, CPU, ABI, options, collection resolution, configuration, libraries and observed build inputs.
+Include the selected revision of every consumed fact. An untracked external observation prevents reuse of the affected result.
+
+A body edit can affect callers through inlining, polymorphic instances, constants, inferred effects and compile-time evaluation.
+A type layout change can reach code that never names the type directly. A comment can change a recorded source place.
+Start by checking the whole affected project. Narrow invalidation only against clean rebuilds and the [existing evidence for program properties](../infrastructure/program_properties.md).
+
+## Storage and recovery
+
+Use a portable object model that works in a host directory, in an archive and over the Modus store.
+Start with the project's BLAKE3 implementation for object addresses. Specify a distinct domain, schema version and object kind for each encoding.
+Use explicit lengths, integer widths, byte order and canonical ordering. Preserve order where the language observes it.
+Publish test vectors before another implementation writes the format. A digest identifies bytes; it grants no access or execution rights.
+
+```text
+branch -> revision { change ID, parents, snapshot, description }
+           snapshot -> modules, unit order, declaration map, inputs, package selections
+             module -> source units -> declarations -> syntax objects
+             inputs -> assets, declared data and build definitions
+checked result (snapshot, configuration) -> bindings, dependency groups, diagnostics
+local state -> drafts, selections, view queries, indexes, caches
+```
+
+Store small nodes together. Start with one independently addressable source object per declaration and separate unit framing for shared trivia and directives.
+A nested occurrence remains selectable without a separate disk object. Compare whole-declaration writes with subtree sharing on real edit traces.
+Avoid one file per node. A pack index can move bytes during compaction without changing their address.
+
+**Publish the root last.** Write and verify new objects, make them durable, then replace the branch head only if it still names the expected parent.
+A crash before publication leaves the old head usable. A competing writer leaves a proposal against the old base.
+A reader pins its snapshot for the duration of a query, build or debug session.
+
+Keep a recoverable draft separately from accepted revisions. Coalesce keystrokes without discarding explicit checkpoints.
+Retain branch heads, user pins, active readers, pending transactions and recoverable drafts during collection.
+State the retention policy before pruning unreachable objects. An old address cannot recover bytes that no store retains.
+
+Treat imported objects as untrusted input. Bound sizes, nesting, decompression and total traversal work. Refuse unknown versions, missing children and malformed indexes.
+Syntax containment must be acyclic. Recursion belongs to the binding graph. Verify the requested digest before exposing an object.
+A partial checkout can browse available declarations. A build must identify missing inputs instead of consulting an unrelated working tree.
+
+### Working copy and named changes
+
+Opening a project pins a base revision and starts a private working copy. A user can edit many files before recording one change.
+The working copy can contain incomplete syntax, missing references and inconsistent intermediate types.
+Keep text input, structural gestures and local undo responsive without waiting for a compiler check or file operation.
+Run diagnostics on a worker against a numbered draft. Discard results for superseded drafts.
+Recovery can save the draft in the background. Typing, Apply, undo, autosave and checking do not advance the branch.
+Never keep a database writer lock while a person edits. Take it only for publication and compare the expected head.
+
+Separate a logical change ID from the immutable revision address, its editable description and any branch name.
+For example, start from A. Rename a type, update callers in three files and add a test.
+Record one change called "Rename the request type". Its first revision B has parent A and change ID X.
+Correct a missed use and amend X. The new revision B2 still has parent A and ID X.
+The visible line is A → B2. Retain B in the operation history for undo and for readers that pinned it.
+An amendment can also change the description. Descriptions need not be unique.
+Start a new change to get ID Y with parent B2. A branch name separately selects a revision.
+If another writer moved the head, retain the draft and report the divergence. Never overwrite the winner.
+
+Acceptance: enter 100 characters, undo a gesture and restart after draft recovery. The branch must still point to A.
+Record once, amend twice, then start a new change. The visible history must contain exactly two logical changes after A.
+Check that the superseded revisions remain recoverable and a concurrent reader still sees its original bytes.
+Do not count storage generations or editor checkpoints as logical changes.
+The graph editor first separates checked working states from explicit Commit and Amend actions.
+Keep one checked graph per undo position. Share unchanged files with the preceding state.
+An edit after Undo allocates a separate segment. Retire Redo only after the new projection and history entry succeed.
+Remove borrowed index and view pointers before releasing the discarded segments. Keep the history array outside these segments.
+
+Retain the base semantic index and two recent indexes. A scalar edit can use the base layout for later display
+only if its checked entry point, ordered scalar identities, kinds, type aliases and resolved references match.
+Reconstruct names and integer values from the selected graph. The temporary projection has no scope or semantic cache.
+Never use it to edit or publish. Recheck an evicted graph before either operation.
+This trades a second check on the first divergent edit for fewer checks during repeated Undo and Redo.
+`std:devenv/history` owns the working copy cursor and redo path. It borrows immutable values from the caller.
+The worker previews navigation with a local cursor and accepts edits only after validation and projection succeed.
+Keep the displayed projection and the previous projection in separate worker-owned arenas.
+An edit builds in the inactive arena. Failure can evict a cached view but cannot overwrite the displayed rows.
+Local undo and redo reuse matching projections. Resolve selection by ID again. A fold or focus change invalidates the other view.
+Commit can reuse the displayed rows because they own their spelling. Clear graph pointers before releasing the checked states.
+The number of display buffers is independent of the number of undo positions.
+Apply checks the candidate without encoding a snapshot. Failure keeps the previous projection and working state.
+Treat a rename as a change to both spellings. A new spelling can capture a local in a caller.
+Prove that a reused declaration keeps its bindings before trusting its prior result. Otherwise run the complete check.
+Changes to line wrapping can shift rows beyond the edited declaration. Reuse must preserve the order of symbols,
+the rows of references and the positions of names, including callers in other files.
+Compare consecutive renames against a fresh check and projection, including a rejected edit between two successful edits.
+An exact inverse of the last scalar edit can use its checked parent while the index remains resident.
+Require identical ordered scalars apart from the edited value, the original entry point and identical resolved references.
+Record a new gesture even when the graph matches. Index ownership follows the original state in the retained prefix.
+Reuse the inactive projection only when it belongs to that parent and contains no closed delimiter folds.
+Keep the ordinary validation path for new names. Measure those separately from exact inverses.
+For a direct rename, retain the changed token offsets in the child graph's coordinate system.
+An unchanged procedure in a changed file can reuse an answer only after checking its current types and dependencies.
+Require the exact parent and child file tables. Invalidate this evidence after any other syntax rewrite.
+Keep this evidence in memory. An imported graph must establish its own answers.
+Undo and Redo move within the draft before navigating published history. A new edit drops the draft redo path.
+Commit publishes one revision against the base. Amend replaces the current leaf using the same parent and visible change number.
+Each checked state carries only the splices of its own gesture. Collect the active prefix when recording a change.
+Exclude undone gestures. Include the base revision's splices only for Amend.
+Bit 7 of the splice kind starts a subsequent batch. The first batch starts implicitly.
+Order anchors within a batch. Preserve batch order because later operations can target an earlier copy.
+Replay each batch against its checked predecessor. Merge a sequence with independent scalar edits.
+Reject competing structural sequences until the merge can establish independence across intermediate states.
+For a compound change with splices, replay from the publication parent before writing. Compare the encoded result byte for byte.
+If the gestures cannot form one transaction, keep the draft. A scalar edit must never erase the splice journal.
+Reject amendment of a root or a merge. In FMDB, replace only the active branch tip.
+Other branches keep their original ancestry, including any descendants of the replaced revision.
+For session-local checkpoints, require a leaf. Keep the old immutable bytes reachable by address.
+Save copy exports the committed state. Refuse it while a draft is pending.
+With an output path, keep session-local checkpoints and leave the input untouched.
+With `source open --in-place`, require an authenticated FMDB without an output path.
+Show a change description field while the working copy is dirty. Commit requires a description.
+Amend can retain the current description. Clear the field only after successful publication.
+Keep Undo and Redo at fixed positions as the draft changes. A second Redo click must never activate Amend.
+Reserve the publication controls even when a clean draft disables them.
+At 600 logical pixels, the code, map, history and data views must keep the same selection and actions.
+Remove secondary labels first. Keep publication actions distinct and mark clipped digests with an ellipsis.
+Copy the full digest even if only its prefix fits. A resize must never submit a change or clear pending input.
+When a resize hides a field, keep focus and its selection until the field returns.
+Limit horizontal scrolling to the overflow of visible code after the gutter and right margin.
+Measure the painted monospace runs, including their indentation, and add the continuation offset once.
+Ignore paths and detail rows. Skip measurement at the left edge. During a rename, keep the field and its controls visible.
+Start the map transition at the editor offset. Reduce the preview offset continuously to zero at the first map level.
+Keep the editor offset for the return trip while the visible code still needs it.
+If a selected row was visible, keep it visible when fewer rows fit. Preserve an intentional scroll away from that row.
+Show up to two rows before a new selection, but reserve a row for the selection first.
+Show the new whole-file pin in Details and print it on publication so the owner can reopen the database.
+Undo and Redo in this mode move only inside the draft. Never turn navigation into a database write.
+On the worker, prepare the complete suffix against the pinned bytes. Check the replay before taking the file lock.
+Use the storage transaction to compare the original bytes under the lock and append only that suffix.
+Prepare every required allocation before publication. Leave the draft usable after a failed comparison or write.
+Finish recording on a separate path from accepting a gesture. Validate the applied prefix before linking a checkpoint or writing the database.
+Only success installs the revision, pin and prepared display. No fallible history edit follows publication.
+On conflict or required recovery, invalidate cached history and block further writes. Keep the displayed rows, cursor and Redo path.
+Keep only the active base in memory. Load the next base from the new trusted pin when the next edit needs it.
+An amendment after restart must find its logical parent through the verified operation chain.
+Save draft records the checked gestures, cursor, description and incomplete field in the same file.
+On explicit resume, replay all gestures through the worker and return to the stored cursor.
+Preserve the visible projection during a save. A changed fold can otherwise move the edit field to a different occurrence.
+See [draft recovery](../data/source_database.md#draft-recovery) for the trust boundary and operation chain.
+The compact document editor and ordered CLI steps retain their existing checkpoint behavior.
+
+### Compact project widths
+
+The project grammar does not impose a field, argument or local count per declaration.
+FMS v4 encodes the declaration count as a u16. Use the actual count for the declaration index,
+component stack and projection. Verify the minimum payload before allocating from an untrusted count.
+The unit count occupies one byte. A bit matrix sized from that count records direct imports.
+An import of unit 64 must never alias unit 0. Check the count before multiplying the dimensions.
+Each stored expression consumes at least one source byte. Each token except EOF does too.
+Use the text budget and the remaining encoded bytes to check counts before allocation.
+Expression names and gaps occupy disjoint parts of the reconstructed source. Count their bytes once in the maximum payload.
+Derive signature arity from the declaration body. Do not narrow the count to one byte.
+Size validation and emission scratch space from the input. Nested applications need disjoint ranges for their pending operands.
+Check duplicate bindings and field names without scanning every preceding name for each new entry.
+
+### Worker measurements
+
+Keep the benchmark opt-in under `formulatool bench-source`. Build a separate release runner to keep the project tool independent of editor imports.
+Report each trial in nanoseconds. Compare the saved graph with a build of its exported text outside the timed interval.
+
+Run `./build/formulatool bench-source` without a window. The runner inherits the caller's CPU affinity.
+For the measurements below, use `taskset -c 6 ./build/formulatool bench-source` on the same host. Run two warmups and nine measured trials.
+Start each trial with a new worker and arena. Time synchronous calls to `source_view.process` with the monotonic clock.
+Load the 587-file compiler database (89,825,906 bytes). Rename `analyzer_registry` to `combined_analyzer_registry`.
+Check the draft flag and parent after each action. Save the last revision outside the timed interval.
+The table gives medians. It excludes rendering, keystrokes and writing the saved file.
+
+| Action | Rebuild every view | Keep two views |
+| --- | ---: | ---: |
+| Load | 1,409.665 ms | 1,411.988 ms |
+| Rename | 698.333 ms | 695.432 ms |
+| Undo | 412.365 ms | 4.005 µs |
+| Redo | 409.435 ms | 1.365 µs |
+| Commit | 866.824 ms | 461.883 ms |
+
+The slowest cached undo and redo took 4.313 and 1.538 µs. A cache miss still rebuilds a projection.
+One separate trial per binary used 36,106,675,007 and 26,650,852,316 user instructions (`perf stat -e instructions:u`).
+Peak resident memory in separate single trials fell from 1,836,760 to 1,042,108 KiB.
+Both workers saved identical bytes. Direct compilation and compilation of the exported text produced identical executables.
+Rename still prepares the whole projection. These measurements do not establish typing latency.
+
+In a separate single-file trial, focus on main, show statements and remove 80 calls to `noop()` in one batch.
+The median batch time fell from 1.723 to 0.386 ms. Group deletions by file and rebuild each affected file once.
+Local moves separate runs of deletions. Alternate two temporary arenas within each file. Retain the last state in the edit arena.
+Copies and transfers between files end a local run. Preserve journal order when checking token joins and recording retired IDs.
+Collect touched procedures in one walk per affected file. Test each affected reference against the merged procedure spans.
+The 4,096-deletion regression limits the edit arena to 1 MiB. It excludes the input graph and temporary planning storage.
+The mixed regression alternates 1,024 deletions and 1,024 local moves in a 1.5 MiB edit arena.
+
+The integrated command on the later 588-file corpus measured 0.417 ms median for the batch (0.441 ms maximum).
+The rename took 747.858 ms median and 750.661 ms maximum. Undo took 3.924 µs and redo took 1.306 µs at the median.
+Commit took 467.179 ms at the median. Compare revisions on the same frozen input before attributing a difference to the worker.
+
+The in-place case starts each trial with a synchronized copy of the compiler database.
+Commit includes parent verification, the lock, the append and both synchronizations. It excludes preparation of the input copy.
+On the 592-file project the median was 188.04 ms and the maximum was 206.51 ms over nine trials on CPU 6.
+Compile the published file with the returned digest. Compare it with the in-memory change and its text export.
+The next edit reloads the published base. This benchmark stops at publication and excludes that reload.
+
+The draft case saves two descriptions and two incomplete names. A new worker must restore the second field and selection.
+Before Commit, compilation must match the initial executable. After Commit, it must match the in-memory rename and its export.
+Two release runners used byte-identical 593-file inputs (90,486,602 bytes, SHA-256 `2e1e58a8ef3c89d65ea11eefc0a689a035c7cde3cbad46a64a5661abca71431b`).
+Both used CPU 6, two warmups and nine trials. Times include the locked comparison and both syncs for each write.
+
+| Worker action | Rebuild index, median (ms) | Reuse opening index, median (ms) | Reuse, maximum (ms) |
+|---|---:|---:|---:|
+| Commit without saving | 188.614 | 55.492 | 58.058 |
+| Save first draft | 192.870 | 54.156 | 62.357 |
+| Save second draft | 190.610 | 190.714 | 197.184 |
+| Resume and replay | 1424.591 | 1421.843 | 1597.982 |
+| Commit after resume | 177.479 | 54.991 | 64.079 |
+
+Reusing only the opening index avoids hashing the same parent again. The second save still reads and authenticates a newer physical parent.
+Resume includes loading, checking, replay and projection. These times exclude rendering and interaction with the window.
+
+The next comparison uses the sources of 155bdccf for both runners (90,496,301 bytes, SHA-256 `7e35a7d6d0ba0d0c5edf274ff17e9836248cb749c0a4772ff6048a5aae9b3d6b`).
+Use the same protocol and CPU. Advance the index after each save and compare the retained segments under the lock.
+The first save pays for preparing the next index. The second save can use it without rereading the parent before locking.
+
+| Action | Opening index only, median (ms) | Advance index, median (ms) | Advance index, maximum (ms) |
+|---|---:|---:|---:|
+| First save | 54.026 | 59.175 | 68.379 |
+| Second save | 195.196 | 48.600 | 51.498 |
+| Resume | 1375.428 | 1334.930 | 1443.537 |
+| Commit after resume | 55.047 | 54.214 | 57.314 |
+
+The second save took 75.1% less time at the median. Both runners reproduced the initial and renamed executables.
+The session retains one copy of each appended generation and two indexes. It releases both indexes and the file bytes on Commit or Amend.
+
+### Visible editor frames
+
+Measure the worker projection and the visible frame separately. Keep the viewport, track count and visible labels fixed.
+Compare a short history with 8,192 revisions on 32 tracks. Scroll before timing and check the rendered pixels.
+Measure field input separately from the semantic check. Verify the resulting text after each trial.
+Report the median, 95th percentile and maximum for interactive samples. Do not enforce time limits in correctness tests.
+
+Run `taskset -c 6 ./build/formulatool bench-source` on Linux amd64. Use two warm-ups and 41 trials with the software renderer.
+The 720 by 400 window shows nine tracks. The 32-pixel rows use neutral paths and round nodes.
+
+| Operation | Median (µs) | p95 (µs) | Maximum (µs) |
+|---|---:|---:|---:|
+| Layout, 256 revisions | 6.729 | 8.792 | 13.279 |
+| Layout, 8,192 revisions | 131.345 | 141.096 | 147.339 |
+| Draw, 256 revisions | 366.374 | 389.401 | 403.996 |
+| Draw, 8,192 revisions | 365.349 | 380.913 | 413.129 |
+| Text event through drawing | 531.122 | 544.717 | 545.054 |
+
+These samples exclude native event delivery, display presentation and analysis.
+The separate in-place compiler rename took 738 ms at the median. It still rebuilds the projection.
+On a private X11 display, close the window immediately after typing `pending_close`. Resume with the printed pin.
+The field retained its exact text. A separate resize from 1,200 by 800 to 760 by 480 kept both parent controls visible.
+
+### Recover the compiler from history
+
+The database from the second comparison grew to 90,812,433 bytes after two draft saves and Commit.
+On Linux, `strace -e read,pread64` showed one read of those bytes and one end-of-file check for `source history`.
+Recover each of the four reported prefixes. Compare its size and bytes with the original prefix, then build it directly.
+The initial generation and both drafts reproduced the initial executable. The fourth reproduced the renamed compiler.
+The comparison used the same compiler binary for all four builds and disabled the build cache.
+
+On the same input and CPU 6, the release runner read and verified four generations in 152.429 ms at the median.
+The maximum was 246.896 ms over nine trials after two warmups. The timer excludes formatting and rendering.
+These measurements include checking every physical record length, even for retired records outside the selected catalog tails.
+Each trial compared all four prefix digests with the worker's saved digests.
+
+The DAG runner measured 142.822 ms median and 148.346 ms maximum for four operations on CPU 6.
+Projecting these operations into two revisions took 3.422 µs median and 3.947 µs maximum.
+These times exclude layout and drawing. The small graph does not measure large histories.
+
+### Switch branches in a compiler database
+
+Start with the 90,496,301-byte compiler database above. Create `topic` and set integer 1520418422821 to 17.
+Switch to `main` and set 1520418422881 to 65. Merge `topic`. These five operations added 401,650 bytes.
+Compile the merge, its text export with the exported library and a direct edit of both integers on the original input.
+All three debug executables matched byte for byte with the cache disabled.
+
+Use the same six-generation file for each switch. The measured input had 90,897,951 bytes.
+Its SHA-256 was `368e12733bf4aae2ddf96ce996b9a1a6e6dba0e59a78cadb8425acf7a179466d`.
+Fresh named changes generate random IDs. Compare readers on copies of one file.
+On Linux, alternate two release compilers on CPU 6. Time the entire switch to `topic`, excluding the initial copy.
+Discard one warmup pair. Over nine pairs the median fell from 733 ms to 493 ms.
+The first reader hashed the file for history, the current index and the selected prefix.
+The second authenticated the full input once and selected the earlier catalog under the same index.
+Both appended 77,226 bytes. Compare the resulting files after every pair. All ten pairs matched.
+One additional pair with `--threads 1` and `perf stat -e instructions:u` retired 10,806,157,703 and 7,100,642,963 user instructions.
+On the second reader, `perf record -e instructions:u -c 1500000` collected 4,733 samples.
+BLAKE3 compression accounted for 46.02% of the samples. Syntax replay accounted for 5.30%.
+
+The [branch example](../../../docs/structured-source.md#branch-and-merge-in-one-database) also ran on the 596-file compiler.
+It renamed a procedure and a constant on separate branches and amended the first description.
+The merged release executable reproduced itself. All seven recovered generations matched their exact file prefixes.
+
+For a separate size check, commit one 8 MiB ASCII description and append 512 draft saves with the same published revision.
+The 8,638,630-byte database produced 514 JSON rows. Their descriptions totaled 8,388,608 bytes.
+GNU time reported 24,168 KiB peak resident memory for the release CLI on Linux. Only the commit row emitted the description.
+On Linux, inject ENOMEM during growth of the row buffer and its exact-size retry.
+Expect exit status 1 and a single JSON diagnostic. If all further allocations fail, even the diagnostic can be unavailable.
+
+### Interchange with Git and plain text
+
+One representation owns a given working revision. Avoid two independently writable mirrors with implicit last-writer-wins synchronization.
+Export deterministic `.fm` files with real module boundaries, aliases, build tags, assets and canonical paths. A stock compiler must build the export.
+A separate optional identity map can accompany a round trip. Plain text alone cannot recover every edit lineage.
+
+For external edits, compare the export base, the new text and the current snapshot. Reconcile unambiguous changes and show competing matches.
+A project can keep Git as its publishing history. A native store can exchange missing immutable objects from selected roots.
+Preview the reachable private definitions and resources before exporting a slice. Sharing a root can disclose more than the displayed declaration.
+
+Treat the entire .fm tree as a build target. A pre-commit hook can invoke the same export command as a developer or CI.
+Keep relative paths and module boundaries. A check-only mode reports drift without writes. Protect unrelated paths and external edits.
+Do not silently stage files or read a moving branch during export. A hook for a partial commit must export the staged snapshot.
+Compilation from the structured source never depends on the presence or freshness of this target.
+
+## Editing a program through views
+
+The editor belongs in the Formula distribution, alongside the build inspector. The graph and operations must also work in a headless client.
+The compiler owns language meaning. A workspace service owns objects, revisions, queries and transactions.
+An editor owns the projection, selection and navigation history. The kernel of the compiler needs no window or branch manager.
+
+A continuous document is an ordered query over a pinned snapshot. It can contain:
+
+- every module, with folded declarations and a visible scope boundary;
+- a type, its constructors, readers, writers and tests across modules;
+- a call path expanded inline, with links back to a previously visited recursive component;
+- a feature rooted at several procedures, with incoming users at the boundary;
+- the changed signatures, affected callers and diagnostics between two snapshots;
+- a saved query such as public procedures taking an allocator with a possible filesystem write.
+
+Each visible span maps to its origin, occurrence and revision. A repeated occurrence can have several screen positions.
+A heading, an ellipsis and a synthesized qualifier have no editable source span. Show which scope receives a new declaration.
+Dragging a row to sort a personal view changes only the view. Moving a declaration across a scope boundary requests a checked edit.
+
+Support ordinary typing, paste and structural operations together. A typed hole carries an expected syntactic role and, when available, an expected type.
+An incomplete paste can stay as a recoverable text fragment. Never discard input to keep a tree well formed.
+A draft can show the last checked bindings with their revision and a visible stale state.
+An unresolved hole cannot become a default value in an executable. Preserve the last successful build separately.
+
+Keep cursor anchors on occurrences. If an edit removes the selected node, move to its nearest surviving enclosing node and explain the invalidation.
+Freeze the visible order during an edit that changes query membership. Refresh the results at the edit boundary.
+Otherwise a procedure can disappear under the cursor as soon as the user fixes the error that selected it.
+
+Workers read storage, update indexes, analyze revisions and prepare projections. The interface renders visible rows from immutable results.
+Discard a late result for another revision. Use the existing [LPF revision and edit rules](lpf.md) for text clients.
+A projected document needs an origin map before it can accept range edits. A selection across disjoint origins cannot become one contiguous text replacement.
+
+## Operations for people and agents
+
+Start with the questions behind `find`, `impact`, `diff`, `explain` and rename.
+Return structured data from a shared implementation. A human picks a row; an agent passes the same handle.
+A handle includes the project, snapshot, declaration, optional occurrence and configuration. A digest alone does not grant permission to edit.
+
+| Operation | Useful result |
+| --- | --- |
+| Find by name, type, signature, effect or source pattern | Stable candidates with scope and evidence. Give all candidates for ambiguous names. |
+| Inspect a declaration | Source, signature, visibility, origins, version history and selected dependencies. |
+| Trace uses | Reads, writes, calls, type uses and compile-time observations, with direct edges and paths distinguished. |
+| Re-root a view | A slice with chosen roots, direction, edge kinds, depth, cut points and unexplored edges. |
+| Plan a change | Expected old bindings, edits, new requirements, public changes, affected tests and unresolved choices. |
+| Compare revisions | Moves, copies, insertion order, body changes and changed bindings, including unchanged source with a new target. |
+
+Bound each query by work and output size. Tie continuations to a snapshot. A frontier cut by a limit differs from an empty result.
+Return the evidence path for a reported effect. Keep unknown calls and excluded configurations visible.
+An agent can fetch signatures first and individual bodies on demand. The context cost then follows the question instead of the size of the containing files.
+
+### Re-rooting has three different meanings
+
+1. **Explore.** Start at `layout_compute` and follow outgoing calls. Switch direction to see its callers. No program changes.
+2. **Build a slice.** Select roots for a test, demonstration or benchmark. Include required types, data, initialization, resources and compile-time inputs.
+   Report missing host services, foreign libraries and runtime dispatch. A reachable call graph alone does not define a runnable program.
+3. **Extract a module.** Move ownership of a selected set. Preserve behavior at the boundary or present the semantic changes for a decision.
+
+For example, extract `layout_measure` and `layout_compute`. Both use a private helper. The renderer also calls that helper.
+Compute the incoming and outgoing edges of the proposed set. Keep mutually recursive members together unless an explicit new boundary breaks the cycle.
+Classify each dependency as owned, shared, external, generated or unresolved.
+Offer choices for the shared helper: keep it in its original scope with an accessible interface, move its other users, or introduce a shared module.
+Do not silently widen visibility, duplicate mutable state or create an import cycle.
+
+Re-resolve the candidate. Compare old and new targets for every retained use, including implicit selections and named arguments.
+Show changes to exported names, initialization, observable source locations, layouts and effects.
+When evidence is incomplete, mark the operation as an unverified proposal. Preserve the old root.
+
+## Divergence, review and publication
+
+An experiment on one declaration is a branch of a coherent project snapshot. Unchanged objects remain shared.
+This gives a procedure its own visible history without asking the compiler to assemble a moving collection of independent heads.
+
+```text
+base P0: measure M0, compute C0, draw D0
+     |-- P1: measure M0, compute C1, draw D0    allocator experiment
+     |-- P2: measure M0, compute C2, draw D0    SIMD experiment
+     +-- P3: measure M1, compute C0, draw D0    new measurement API
+
+candidate P4, parents P1 and P3: measure M1, compute C1, draw D0
+```
+
+The same `C1` source can require a different resolved object under `M1`. The candidate can also fail to type-check.
+Keep both parents available. An author can transplant one edit into a new candidate and leave the other proposal open.
+Undo followed by a new edit preserves the abandoned checkpoint as a sibling until the retention policy releases it.
+
+A transaction progresses from a pinned base through a draft, a reviewed plan, a checked candidate and a conditional publication.
+Cancellation or a failed check leaves the published head intact. Store failed experiments under explicit draft references.
+Separate read, edit, execute and publish permissions. A search or a proposed move must never implicitly execute project code.
+
+Use a three-way merge against the common base. Match declarations by persistent identity and operations by origin.
+The first merge accepts two stored children of the same parent. Only renames, integer edits and operator edits preserve the required shape.
+Require matching IDs in the original order. Reject changes to call targets, signatures and tree shape even if only one child made them.
+Check the combined document before writing a fresh snapshot. Keep both inputs immutable. The result has no implicit parent.
+A rename and a body edit can combine. Two independent insertions at the same ordered position can conflict.
+Delete versus edit, two moves to different owners and different choices of callee need explicit resolution.
+A textually disjoint edit can add an overload that changes an existing call. Recheck the combined snapshot even after a clean structural merge.
+
+A plan records the facts it read as well as the objects it writes. If the head changes, recompute affected facts on the new base.
+A newly introduced shadowing declaration can invalidate a plan without touching any selected node.
+Never apply a stale byte range or choose an arbitrary winner. Report the changed precondition and retain the original proposal.
+Publish only the snapshot that passed the selected checks. Attach results to that exact snapshot, target and compiler revision.
+
+## Experiments and rejection criteria
+
+Run the experiments in increasing order of commitment. Each one has a useful result even if the next one fails.
+
+1. **Virtual views over text.** Use the three `grow` declarations as the first fixture. Select each call, trace its uses and rename one private procedure.
+   Verify that only its references change. Reject the silent rebinding move. Exercise [location reporting](../../../tests/location_of_declaration.fm) and [rename](../../../tests/checker_rename.fm).
+2. **Lossless snapshot.** Import real modules with comments, inactive branches, file-local names, resources and generated declarations.
+   Recover untouched bytes exactly. Copy one of two identical helpers, move the other and verify their independent histories.
+   Interrupt each publication step and open the last durable head. Recover a draft after restart.
+3. **Two compiler inputs.** Compare checked bindings, diagnostics and source spans for valid and invalid programs.
+   Compare executable bytes with identical paths and options in debug and release, with one and sixteen threads.
+   Repeat with different storage order, pack layout, editor IDs and view order. Reject any difference caused by those details.
+4. **Agent transactions.** Reproduce the allocator, SIMD and measurement branches. Include a stale plan, a delete versus edit, a hidden rebinding and a recursive group.
+   Restore the base after merging. Verify that every retained branch builds or reproduces its original diagnostics.
+5. **Whole projects.** Import the Formula compiler, export plain source and verify self-hosting through both readers.
+   Exercise Trame and Modus with their real build inputs. Compare target selection on Linux and Windows.
+   Rebuild a retained snapshot on a second machine without the original working directory.
+6. **Costs.** Compare against text on the same revision and hardware. Measure cold open, first visible declaration, edit to diagnostics, query latency, peak memory,
+   bytes written per edit, retained bytes per revision and garbage collection under active readers. Report median and tail latency.
+   Compare an isolated body edit, a shared type change and a configuration change. Use [the compiler speed budget](../infrastructure/speed_budget.md) for ordinary builds.
+
+Keep a minimized regression for every divergence. Include malformed encodings, duplicate IDs, cycles, torn writes, missing objects and large valid inputs.
+A structural reader that bypasses a language check, changes source-visible behavior or makes normal text builds depend on a store cannot ship.
+
+## Decisions to leave open
+
+- **Granularity.** Measure a per-declaration object with an occurrence map against persistent subtrees. Use edits to large procedures and repeated copies to expose the costs.
+- **Scope.** Keep logical source units until real programs demonstrate an operation they cannot express. A continuous editor does not require abolishing file privacy.
+- **Pinned dependencies.** Keep exact selections in snapshots. Investigate simultaneous versions only with a real consumer and an explicit account of nominal types, globals and foreign symbols.
+- **Canonicalization.** Begin with conservative equality. Require counterexamples and differential tests before excluding an observable field from an address used for reuse.
+- **Distribution.** Compare an optional identity map in Git with native object exchange. Require a plain source escape path in either case.
+- **Compiler boundary.** Structured inputs and edits must reach the checker directly. Never reparse an emitted source projection to compile them.
+  If a construct cannot yet be validated and materialized, reject it explicitly. Keep the text path independent.
+
+## First executable slice
+
+Start with one module and procedures over machine integers. Support a single return expression, zero or one parameter, calls and arithmetic.
+This covers the square example, repeated occurrences, renaming, independent revisions and recursive calls without accepting an unchecked dump of compiler memory.
+An ordered list of postfix expression trees has implicit child edges. Calls use stable declaration IDs. Every expression occurrence has its own ID.
+IDs are local to the document. Preserve them on edits and keep them out of generated symbols.
+Validate the entire document before following references. Build parser nodes and matching token metadata together.
+The spelling buffer serves existing source spans and diagnostics. No lexer or parser consumes that buffer on the structured path.
+
+Use the experimental `.fms` input for this subset. Refuse unrepresentable source during import, including trivia that cannot survive a round trip.
+Keep the original file untouched. Text import can parse once. Binary reads and subsequent structured edits cannot.
+Separate the digest of a stored snapshot, which includes editor IDs, from the digest of the program content.
+Keep alternative revisions as immutable snapshots. Expose the same edit operations to the headless client and the graphical editor.
+This slice does not stabilize the encoding, introduce new Formula semantics or qualify the complete language.
+
+The [codec](../../structured/codec.fm) accepts a bounded, versioned stream. It validates lexical names, declaration targets, occurrence IDs,
+operand counts, tree height and the final digest. The [materializer](../../structured/materialize.fm) constructs tokens and nodes directly.
+The [loader](../../checker/loader.fm) passes them to the normal checker. An in-memory caller uses `load_document`.
+Only the selected unit bypasses parsing. Other compiler inputs can still be text.
+The build cache and input capture assume that the source buffer equals the input file. Refuse explicit cache reuse and capture until they model both representations.
+
+The [resolved digests](../../structured/digests.fm) use declaration order inside recursive groups. They compare positional integer bodies in this subset.
+They never authorize machine-code reuse. The [workspace](../../../library/lang/source/workspace/history.fm) verifies both parents and reconstructs branch tips.
+The workspace borrows the unchanged catalog prefix. A caller allocator owns the staged table and new payloads.
+Keep the original catalog alive until the staged table is released. Append a named head only after all three records are ready.
+Two children can share the same parent. A merge advances only the selected branch.
+The database retains published changes and saved drafts across restarts.
+
+The [tree converter](../../commands/source_tree.fm) handles a directory as independent units with relative paths. It plans all files before writing.
+An adjacent receipt identifies the last generated bytes. It refuses to delete orphaned output or replace a file whose ownership is unclear.
+Publication is per file. A crash between publishing a file and its receipt needs explicit reconciliation.
+The converter does not read a Git index or freeze a directory against concurrent writers. Export an isolated snapshot for a partial commit.
+
+Before 1.0, identify which existing language observations require preservation. A working structured editor, a public binary format and a new version-control protocol are separate release decisions.
+
+## Closed project prototype
+
+The [project grammar](#persistent-project-syntax) extends the initial integer experiment.
+One project snapshot owns the ordered declarations of all its units. An ID is unique across that snapshot.
+Each unit owns a contiguous range and a list of imports. A bare document has one implicit unit.
+The first project unit is main.fm. Other units are sibling files or files in module directories.
+Use literal imports such as `#import "math.fm"` and qualified calls such as `math.square(6)`.
+Refuse aliases, ambiguous bindings, duplicate paths, path traversal, platform selectors and unreachable units.
+Keep the root first and dependencies in deterministic discovery order. Import order remains visible.
+Only the selected closure enters the snapshot. No project import can fall through to a host file.
+Use the normal module resolver and checker on directly materialized units. Preserve the logical names on export.
+Edits, queries, views and merges share project-wide IDs. A merge cannot change the unit table.
+Apply one edit set against one expected snapshot. Reject duplicate or unknown IDs.
+Only the final bindings matter: a simultaneous name swap is valid even when either rename alone collides.
+Keep call targets by ID and validate the combined document before checking it in memory.
+An editor can keep an invalid draft. The command line publishes a checked result or no output.
+
+Re-root queries without changing ownership. Keep a shortest path for each reachable declaration.
+Stage complete immutable objects on the destination filesystem. Sync and close them before publishing by exclusive rename.
+A competing writer cannot take a published name. An interrupted writer leaves at most a staging path before publication.
+Publish the revision last. Readers can ignore objects without a revision. This ordering does not guarantee directory durability across power loss.
+Use explicit project conversion so a folder of unrelated snapshots cannot accidentally become one program.
+Reject unexpected Formula files in the closed export. Preflight every target before replacing a generated file.
+Publish a new project directory by one exclusive rename. For an existing directory, preserve other files and replace only owned outputs.
+Updates require a single exporter. Use separate output directories for concurrent agents.
+
+## Lossless module experiment
+
+The three files of `tests/private_files` are one module. The unit is a logical file, not a namespace.
+Keep its relative name, module name, declaration range and trivia before each token, including EOF.
+The scope of a file-private declaration is its unit. Search that scope before the shared module scope.
+Use one document mode throughout import, storage, checking and export. File has no explicit units.
+Module groups sibling files into one scope. Project gives each unit its own module and follows imports from main.fm.
+Reject a mode that disagrees with the unit table. Never infer scope from the number of files.
+Reject a rename if the spelling would bind any existing call to another ID. Keep declaration and occurrence IDs independent of byte offsets.
+
+Use an explicit module mode for this experiment. Sort the files by literal basename. Require the same module header and no imports.
+Accept the integer procedure grammar, file-private procedures and named integer constants.
+Preserve comments and whitespace as gaps, never as a second editable copy of the program.
+Emit minimal parentheses for binary expressions according to precedence and associativity.
+Compare the materialized bytes with the original at import. Reject unsupported spellings rather than silently normalizing them.
+Check each gap before allowing it to separate tokens. A comment cannot conceal a following token.
+Keep the ordered gaps and visibility in the snapshot digest. Keep trivia out of the resolved body digest.
+Changing a name must leave all unrelated bytes unchanged. Refuse an edit that cannot preserve its trivia.
+
+## Whole-program differential reader
+
+For arbitrary Formula syntax, keep the parser-owned graph in memory. Capture it immediately after loading the text closure.
+Preserve the file order, module graph, imports, lexical tokens and source bytes. Never copy checked symbols or IR.
+Rebuild a fresh program from the frozen syntax and check it independently. Compare the output images before publishing either one.
+The second reader accepts only the graph produced by the current process. Its compiler-private nodes are not a persistent interchange format.
+This tests the whole compiler while keeping the on-disk reader restricted to syntax it can validate independently.
+Save a draft in the database to resume it on the active branch after a restart.
+
+## Persistent project syntax
+
+Use the existing project document and ID space. Keep one FMS codec, one validation boundary and one editor.
+The reference project is tests/compiler/multi. Copy it to a disposable directory and delete that copy after import.
+A new process must build the snapshot without reopening either source. Compare its executable and every exported byte.
+Test a record rename and a cross-module procedure rename. Check all occurrence IDs after another decode.
+
+A project can import a sibling file or a directory with one source file. Store the literal import in Unit.imports
+and the portable relative file path in Unit.path. Resolve "helper" to "helper/helper.fm" by its first component.
+Require a unique module per directory with the directory name as module name. Reject links and ambiguous names.
+Keep directory and module identity separate from the path used for diagnostics.
+
+Import every project with gaps for every file and explicit postfix syntax for each declaration.
+The choice of a file or a directory for a module must not change its grammar.
+Project always uses typed nodes. Gaps affect the spelling only. Reject a project with an implicit integer signature.
+Only a root-level file can import a sibling. A nested source cannot import another file in this experiment.
+A declaration with a final Record or Procedure node has no shorthand parameter or constant flag.
+Each node is an Expression with an ID, a Kind, a u64 value and an optional name. The program stores no parser indexes.
+Except where specified, value must be zero and name must be empty. Use this grammar in source order:
+
+- Record: one or more Field(name) nodes, then Record. Fields have type int.
+- Procedure: zero or more Argument(name) nodes, one Result, zero or more statements, a final return, then Procedure.
+  Argument and Result use value 0 for int, otherwise the ID of a local Record declaration.
+Pointer_Argument(name) requires a local Record ID. Derive field, argument and statement counts from the body.
+- Statement: expression then Local(name) for an inferred binding; or condition, returned expression, Guard for if ... do return ... .
+  The final return is expression then Return. References to arguments and earlier locals use Variable(name).
+- Expressions: Integer, Variable(name), binary Add/Subtract/Multiply/Not_Equal, unary Address,
+  Select(name) after its base, Call(declaration ID) after the arguments in declaration order,
+  Construct(local Record ID) after field values in field order. Emit field labels from that record.
+  Only Call, Construct, Argument, Pointer_Argument and Result can reference declarations here, and zero means no reference.
+  Distinct records with identical fields are still different nominal types. Include their canonical declaration slots in resolved digests.
+  Allow only directly imported calls or local calls. Qualify imported calls with the module name.
+- Preserve minimal parentheses and every gap, including EOF. Reject byte mismatch on import.
+  Reject ill-formed postfix, hidden names, duplicate bindings and unrepresentable source before publication.
+  The normal checker verifies types. Keep semantic indexes and parser memory layouts out of persistent storage.
+
+## Frozen compiler closure
+
+The v5 reader can validate the extent of each fixed-size token or node record once.
+Read explicit little-endian fields within that bound. Keep semantic range checks and reject truncated records before reading a field.
+Do not cast input bytes to compiler structs. Compare the full `source show` result and a rebuilt executable against the scalar reader.
+
+The editable grammar cannot yet express the compiler. Freeze the full unchecked loader graph as a separate FMS profile.
+Capture after loading, before checking. Check the original once to collect its actual file loads.
+Store the selected files, source spellings, token and syntax tables, module and import bindings, configuration and loaded resource bytes.
+Use explicit little-endian fields and a schema tag. Never save pointers, native struct padding, semantic symbols, IR or machine code.
+Invalidate this experimental profile when the compiler changes its syntax schema. Keep the editable profile independent.
+
+The compiler cannot validate arbitrary parser graphs as editable syntax. Treat this profile like a trusted build artifact.
+Require the BLAKE3 digest from a trusted freeze operation, supplied separately, before decoding any graph fields.
+A checksum inside the input cannot establish provenance. Never infer the pin from the file or a sibling.
+Reject missing resources during replay. Do not let a host copy select another module or satisfy a missing load.
+Keep the original logical paths for checking. Export only portable paths into a new directory.
+Use workspace-relative names. Map an external built-in standard library to library/ so independent programs can export their complete inputs.
+The first qualification case is the native driver in debug and release, each with its own closed configuration.
+
+## Shared structural transactions
+
+Keep local editing separate from persistence. Only the database records branch tips and merge parents.
+Expose canonical decimal integer literals of physical graph files as editable expressions.
+Pack the one-based file slot and a persistent node number into a 64-bit ID. Initial numbers match AST slots.
+IDs belong to a lineage. A new text capture starts another lineage. Never derive IDs from byte offsets.
+Update spelling, token offsets, line offsets and prepared procedure spans together, without parsing.
+Reject unsupported nodes. Recheck the closed executable before publishing an edit or a merge.
+
+Require a trusted syntax digest for a graph input. For stored graphs use the trusted revision addresses from record.
+Each binds the parent and the snapshot. Verify both before decoding. Never trust a digest read solely from the store.
+To merge siblings, replay their expression values on the parent and require the exact child bytes.
+This rejects unrelated changes to syntax, configuration, layout and resources, even when all editable IDs match.
+
+## Resolved graph declarations
+
+Give a module declaration the ID of its original syntax node. Give each reference its own node ID.
+Rebuild the index from the closed checker run, using the unchecked syntax for token locations.
+Keep transient symbol numbers out of the graph. Use a single checking thread when comparing bindings.
+Start with named procedures and constants. Preserve the declaration slot across a rename and across sibling merges.
+Only rewrite a token when the checker bound that occurrence to the selected declaration.
+Leave strings, comments and homonyms alone. Expose references in both directions, including their owning declaration when known.
+Keep this index specific to the captured configuration. Unchecked branches have no proven bindings.
+Reject a rename when rechecking fails or a resolved occurrence changes target.
+Replay declaration names and integer values together on the parent before accepting a child.
+Keep spelling, prepared name hashes and all spans consistent with a fresh capture.
+During indexing only, record integer constant lookups in a separate table. A folded value in the normal
+node table can hide the declaration used by an array length or another constant. Do not change evaluation results.
+
+## Named type references
+
+Use the declaration node ID for a named type. Two declarations can have identical fields or resolve to the same underlying type.
+Record the selected module symbol during type resolution, before reduction to a Type_Id. Keep this table local to the indexing check.
+Use the original identifier token for both qualified and unqualified names. Preserve qualifiers, fields and shadowing bindings.
+Include type declarations as reference owners. A recursive field can refer to its own declaration.
+Use the existing graph transaction and sibling replay for type names. Do not infer references from matching text.
+Index module type aliases separately from their targets. A chain of aliases records each immediate edge before alias compression.
+Use the generic declaration as the target of an application or a procedure value, before specialization.
+Several specializations can share a source token. Report a single occurrence only when their bindings agree.
+Keep generated instances outside the declaration index. Unchecked template bodies have no proven bindings.
+An occurrence identifies a token. A single named type node can hold both the enum qualifier and the member.
+Reserve bit 31 of the low word for token IDs. The graph size limit keeps both token and node indices below this bit.
+
+## Transitive queries on captured graphs
+
+Both profiles use one breadth-first traversal. Preserve source order to break ties between shortest paths.
+Visit the root once and omit it from the list of results, including when a cycle leads back to it.
+Keep the occurrence ID for every step. Reverse queries follow the same occurrences in the opposite direction.
+Skip edges with no indexed owner. They remain visible to direct reference queries.
+Size traversal storage from the actual declaration count. A compiler graph exceeds the compact document limit.
+Report truncation only when a reachable declaration lies beyond the requested depth.
+
+## Editing a captured graph
+
+Use the same window, worker protocol, row selection and branch navigation for both profiles.
+The worker checks the pinned graph and projects declaration spans directly from the captured syntax.
+Combine files in one list. Keep selection and edits tied to IDs, including repeated identical integers.
+Keep the graph and checker workspace off the interface thread. Copy only display data into the published view.
+The source surface uses a monospace face. Color runs belong to the immutable projection, including wrapped lines.
+Use captured tokens for graph rows. Reuse the compiler's token categories. No checker or lexer runs in a frame.
+Keep paths separate from displayed code. The symbol navigator follows source order and uses a sorted prefix index for search.
+Build that index on the worker. Draw only visible symbols and code rows. Navigation never creates a revision.
+Semantic zoom connects source, declarations and modules. Keep one selected declaration as the anchor through all levels.
+Animate from the current position when input reverses direction. Keep motion and menus local to the editor.
+Use the same visible rows for the expanding preview and the editor. Open space for details and fade them in as it grows.
+Keep a gap between moving cards for their connectors. Derive geometry and opacity from zoom progress in both directions.
+Resolve hover against the destination before enabling clicks. Keep outlines separate from fills so link colors remain visible while the grid expands.
+Build both directions of the dependency index on the worker from resolved references in the current projection.
+Group by module identity, not file or display name. Include isolated nodes. A folded declaration still contributes its edges.
+Bound each frame by the viewport. Never traverse the entire project to draw or hit-test the map.
+Marker size represents indexed symbol count. Show the scale and the exact count separately from incoming and outgoing links.
+Pair action icons with labels or keyboard hints. Keep the revision and the result of the check visible.
+Use the white Formula logo from `docs/logo.svg` in both themes. Keep the Source and Build switch visible
+on the dependency map and when the window is too small to edit. Keep a pending edit in its field.
+Use neutral controls. Reserve color for syntax, symbol icons, relationships and action states.
+Show full digests on demand without taking permanent space away from code.
+Use the command line transaction and its binding check before publishing a graph checkpoint. Reject invalid drafts.
+Keep private checkpoints in memory. Authenticate the database before restoring a saved draft.
+Undo and Redo move the draft cursor. Switching branches selects a verified revision and requires a clean workspace.
+Install the IR interpreter during editor checks so that `#run` can consume captured resources.
+Order rows by file and source span. Match integers to the single enclosing indexed span, independent of syntax node allocation order.
+
+## Statement subtree transactions
+
+Use complete statement lines in braced blocks. Address the anchor and donor by their public statement IDs.
+Insert a copy after the anchor, replace the anchor, or delete it. Keep the donor intact. Reject ambiguous spans and unsupported syntax.
+Clone the syntax nodes and tokens directly. Update the source mirror and positions without invoking the lexer or parser.
+Keep existing node slots and retire removed nodes. Give copies deterministic identities derived from the edit and the donor.
+The physical token order can change. Preserve occurrence IDs through explicit token and node identity tables in edited files.
+Check for identity collisions. Never redirect a stale ID to an unrelated node.
+Store the structural operations of the last transaction for sibling replay. Treat the operations as untrusted until replay from
+the pinned parent reproduces the child bytes. Reject overlapping writes and deletion of a donor used by another operation.
+Check the combined graph before publication. Do not execute a stored child to infer its edits.
+Derive copy IDs from the parent node count, anchor, operation and donor. Use the same parent count across a batch.
+Keep retired token IDs alongside the graph. The node table retains retired slots. A collision cancels the transaction.
+Replay scalar changes on the parent before structural edits. Reject edits of deleted or replaced literals.
+Recover the scalar delta from surviving IDs. Accept a child only when replay reproduces its exact bytes.
+
+## Expressions and moves
+
+Replace a value expression by copying another expression from the graph. Copy its nodes and tokens together.
+Preserve grouping when the destination changes precedence. Reject uncertain spans and overlapping trees.
+Move a complete statement after an anchor in a braced block. Transfer all node and token identities.
+Check the bindings of surviving names and copied occurrences against their original declarations. Reject capture by a local homonym.
+Keep the editor on the same checked transaction path as the CLI. A donor selection belongs to the displayed revision.
+
+## Transfers across files
+
+The high word of a public ID identifies its origin. A move can change its current file.
+Keep the physical IDs used by the local AST private. Persist the mapping from moved IDs to current locations.
+Resolve both endpoints against the parent. Publish only public IDs to clients, scalar edits and binding checks.
+Do not expose a second usable ID for a transferred object. Retire the source slots and preserve every descendant and token ID.
+Copy from the donor's original AST and token stream. A move deletes the donor in the same transaction.
+Reject a changed binding even when both declarations have the same spelling and type.
+Renaming a callee before and after a transfer must update the same occurrence in its current file.
+Undo, draft replay and branch merging must keep the original statement ID and the new owner.
+Check the result after reopening the database without either original source file.
+Use captured byte spans across line boundaries. Recompute line offsets from the updated bytes. Never tokenize the exported text.
+Use work storage sized by the AST, with iterative traversal for long expressions.
+
+Two top-level procedure IDs in a move select a declaration transfer. Insert the donor after the anchor in
+another file. Keep the existing move journal so draft replay and merges use the same path.
+Move the signature, body, attributes and their token identities together. Discard prepared registration ranges
+in both files because a range can straddle the changed declaration list. Recheck all bindings, including
+references to file-local helpers. A same-spelled helper in the destination is a different target.
+Keep the public declaration ID selected. Reject mixed statement and declaration endpoints, file-private donors,
+incompatible file visibility and non-top-level procedures. Do not expose deletion or copying through this path.
+
+For a transfer between modules, resolve both ends of each reference before and after relocation.
+Change the qualifier only where module ownership changed. Keep the referenced name token and its public ID.
+A call can become local, need an import or switch imports. The same rule applies to the moved body's dependencies.
+Reuse a destination import by target. Derive a missing path from the captured modules, never from the host.
+Reject moves of the entry point, module-private declarations and references that the new scope cannot preserve.
+Apply qualifier edits together per file before removing unused imports. Never mutate the parent snapshot.
+Index all checkable procedure bodies for graph edits. Demand-driven checking can visit different library
+bodies after a move changes the symbol order. A reference missing from one visit would look like a lost binding.
+Keep executable generation independent of this choice.
+
+## Delivery and recovery
+
+The deliverable includes the installed compiler, editor modules, the compiler database and its pin.
+Publish it as a separate archive. Freeze the release driver from its staged source tree.
+Map absolute loader paths under the staging root to a fixed virtual root. Leave source bytes and relative paths intact.
+Map installed standard library and compiler collections to `library/` and `src/`. Reject other external paths.
+Replay the relocated graph before publishing it.
+Test the installed tools from an empty directory. Rebuild the graph without the captured inputs, then compare the executable with a fresh export.
+Capture the build definitions with the graph. The packaged compiler must reproduce its own bytes, including its commit identifier.
+Never replace an existing snapshot. Concurrent writers can share immutable objects. A failed write must leave previously published revisions readable.
+Check the entire dedicated export tree before staging it. Extra inputs can change a later text build even when every expected byte matches.
+For an update, authenticate the previous prefix and current file from one read. Require identical path sets.
+Accept either generation's bytes at each path so an interrupted update can resume.
+Stage every changed file before replacing the first. Recheck each destination immediately before its rename.
+The directory requires an exclusive writer. The operating system only guarantees atomic replacement of one file.
+
+For transfers between files of a module, carry required explicit imports from the captured graph.
+Reuse an existing binding to the same module. Reject conflicting aliases. Never search the host or invent a dependency.
+Track references to mutable globals for scope checks even when the editor cannot rename the declaration.
+
+## Rooted graph views
+
+The root is a declaration ID, independent of the current selection and its position in the table.
+Compute its dependency closure on the worker. Keep the original slots for visible rows and hide links to excluded callers.
+Changing the root, returning to the whole graph and folding rows do not create revisions.
+Recompute membership after each edit or history change.
+
+## Input during Apply, Undo and Redo
+
+The worker can replace the projection while the user continues editing. Keep the active text control and its selection on the editor thread.
+Give Apply an immutable spelling. Undo and Redo need only the selected identity. Never borrow a row while the worker owns the projection.
+Process text, paste and local text history with the same control during the wait. Clipboard bytes can expire when the event returns.
+
+After the reply, match both the occurrence and its kind before restoring a scalar field. A fallback row can name another declaration.
+Keep edits made during the wait separate from the accepted gesture. On rejection, keep the corrected text available for another attempt.
+Escape cancels the pending field without reversing an accepted gesture. Closing flushes retained input without starting another action.
+
+Check the spelling on input and restoration with the same scalar rules as the worker.
+The green check and red cross distinguish acceptance from cancellation. Dim the check while submission is unavailable.
+Keep incomplete text in the draft. Only the worker can accept a semantic change.
+Reset the diagnostic sink on an allocation retry. Associate the first error with the submitted occurrence and input sequence.
+New typing invalidates that message. A successful draft save alone does not clear it.
+
+## Selection across views
+
+Use the declaration's public ID across projections. Keep the exact code row when Data or Build returns to its owner.
+For another declaration, reveal its heading. If the heading is outside the focused graph, open the whole graph first.
+Resolve branch requests against the old projection before replacing it. Carry both the declaration and any selected occurrence.
+Data reads a verified published catalog. It cannot treat a working edit as a stored object.
+Build borrows the last checked graph. Confirm pending draft writes before opening it.
+Serialize compilation and inspection with graph edits because they share compiler callbacks.
+Closing Build cancels pending work. Release the report on the worker before replacing the borrowed graph.
+The Source and Build switch and Ctrl+P use the same validation gate. Keep the current field while an edit is incomplete.
+Share the window's appearance across views. The build command can inspect source without acquiring an editing session.
