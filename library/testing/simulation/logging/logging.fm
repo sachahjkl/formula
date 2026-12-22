@@ -1,0 +1,189 @@
+#module logging
+
+// Capture std:log records in memory. Supply logical timestamps from the test.
+// The collector uses the standard logfmt formatter and never calls a host sink.
+//
+// ```formula
+// #module example
+//
+// #import "std:log"
+// #import "std:testing/simulation/logging"
+//
+// main :: proc() -> int {
+// 	capture := logging.make(context.allocator, .Info)
+// 	defer logging.destroy(&capture)
+// 	capture.timestamp = 25
+// 	push_context(logger = logging.logger(&capture)) {
+// 		log.debug("filtered")
+// 		log.info("ready", log.field("jobs", 2))
+// 	}
+// 	entries := logging.records(&capture)
+// 	assert(len(entries) == 1)
+// 	assert(entries[0].timestamp == 25)
+// 	assert(entries[0].text == "level=INFO msg=ready jobs=2")
+// 	return 0
+// }
+// ```
+
+#import "std:collections"
+#import "std:format"
+#import "std:io"
+#import "std:log"
+#import "std:memory"
+#import "std:strings"
+#import "std:temporal"
+#import "std:testing/faults"
+
+// One accepted record. Text is logfmt without a trailing newline.
+Record :: struct {
+	level: log.Level,
+	timestamp: temporal.Duration,
+	text: string,
+}
+
+// Serialize calls and keep the collector at a stable address while bound.
+// Use an allocator that does not call this collector or trace into the same session.
+// With a fault session, check faults.complete and error after running the consumer.
+// Replay compares ordered field keys, type names and formatted values. Use stable field values across runs.
+Collector :: struct {
+	lowest_level: log.Level,
+	timestamp: temporal.Duration,
+	fault_session: ^faults.Session,
+	error: io.Error, // the first formatting or storage error stops capture
+	@(private) identifier: i64,
+	@(private) entries: collections.Array(Record),
+}
+
+// Use a stable identifier if several collectors share one fault session.
+make :: proc(allocator: Allocator, lowest_level: log.Level = .Info, identifier: i64 = 0) -> Collector {
+	return {.lowest_level, .identifier, entries = collections.array_make(Record, 0, allocator)}
+}
+
+// Borrow the ordered records until the next logger call or destroy.
+records :: proc(collector: ^Collector) -> []Record {
+	return collections.array_to_slice(&collector.entries)
+}
+
+destroy :: proc(collector: ^Collector) {
+	for record in records(collector) do memory.free_slice(transmute([]u8) record.text, collector.entries.allocator)
+	collections.array_destroy(&collector.entries)
+	collector^ = {}
+}
+
+@(private)
+append_part :: proc(builder: ^strings.Builder, value: string) -> io.Error {
+	_, size_error := strings.builder_write_u64(builder, u64(len(value)))
+	if size_error != .None do return size_error
+	separator_error := strings.builder_write_byte(builder, ':')
+	if separator_error != .None do return separator_error
+	_, error := strings.builder_write_string(builder, value)
+	return error
+}
+
+@(private)
+encode_arguments :: proc(builder: ^strings.Builder, message: string, fields: []log.Field) -> io.Error {
+	error := append_part(builder, message)
+	if error != .None do return error
+	scratch := strings.builder_make(0, builder.allocator)
+	defer strings.destroy(&scratch)
+	writer := strings.builder_to_writer(&scratch)
+	for entry in fields {
+		error = append_part(builder, entry.key)
+		if error != .None do return error
+		strings.clear(&scratch)
+		_, error = format.write_writer(writer, "{}", entry.value.id)
+		if error != .None do return error
+		error = append_part(builder, strings.to_string(&scratch))
+		if error != .None do return error
+		strings.clear(&scratch)
+		_, error = format.write_writer(writer, "{}", entry.value)
+		if error != .None do return error
+		error = append_part(builder, strings.to_string(&scratch))
+		if error != .None do return error
+	}
+	return .None
+}
+
+@(private)
+prepare_record :: proc(collector: ^Collector, level: log.Level, message: string, fields: []log.Field) -> (string, io.Error) {
+	allocator := collector.entries.allocator
+	builder := strings.builder_make(0, allocator)
+	defer strings.destroy(&builder)
+	_, format_error := log.format_record(strings.builder_to_writer(&builder), level, message, ..fields)
+	if format_error != .None do return "", format_error
+	reserve_error := collections.array_reserve(&collector.entries, collector.entries.count + 1)
+	if reserve_error != .None do return "", io.error_from_allocator(io.Error, reserve_error)
+	text, copy_error := strings.clone(strings.to_string(&builder), allocator)
+	return text, io.error_from_allocator(io.Error, copy_error)
+}
+
+@(private)
+capture :: proc(
+	data: rawptr,
+	mode: log.Logger_Mode,
+	level: log.Level,
+	message: string,
+	fields: []log.Field,
+	location: Source_Place,
+) -> bool {
+	collector := (^Collector)(data)
+	if collector == nil || collector.entries.allocator.procedure == nil || collector.error != .None do return false
+	enabled := level < .Silent && level >= collector.lowest_level
+	session := collector.fault_session
+	if session == nil && (!enabled || mode == .Is_Enabled) do return enabled
+
+	arguments := strings.builder_make(0, collector.entries.allocator)
+	defer strings.destroy(&arguments)
+	if session != nil && mode == .Log {
+		collector.error = encode_arguments(&arguments, message, fields)
+		if collector.error != .None do return false
+	}
+	timestamp := collector.timestamp
+	saved_stamp: faults.Stamp
+	if session != nil {
+		saved_stamp = session.stamp
+		session.stamp.logical_time = i64(timestamp)
+	}
+	defer if session != nil do session.stamp = saved_stamp
+
+	request := faults.Request {
+		domain = .Log, operation = u32(mode), options = u32(level), handle = collector.identifier,
+		path = location.file, target = location.procedure, offset = i64(location.line), length = i64(location.column),
+		data = transmute([]u8) strings.to_string(&arguments),
+	}
+	action, accepted := faults.begin(session, request)
+	if !accepted do return false
+	if action.kind != .None && (action.kind != .Fail || mode != .Log || !enabled ||
+		action.error != u32(io.Error.IO_Error) || action.count != 0) {
+		faults.reject_rule(session)
+		return false
+	}
+
+	emit := enabled && mode == .Log
+	text: string
+	error: io.Error
+	if action.kind == .Fail {
+		error = .IO_Error
+	} else if emit {
+		text, error = prepare_record(collector, level, message, fields)
+		collector.error = error
+	}
+	installed := false
+	defer if !installed do memory.free_slice(transmute([]u8) text, collector.entries.allocator)
+	result := enabled && error == .None
+	outcome := faults.Outcome {value = i64(result), error = u32(error), data = transmute([]u8) text}
+	if !faults.finish(session, request, action, outcome) do return false
+	if emit && result {
+		// Reserve before verifying the outcome so appending cannot fail after replay accepts it.
+		_ = collections.array_append(&collector.entries, Record {level, timestamp, text})
+		installed = true
+	}
+	return result
+}
+
+// Return the existing std:log handle for use with push_context.
+// A trace includes enabled queries and structured records that the threshold filters.
+// A Fail rule with io.Error.IO_Error can refuse one enabled emission.
+logger :: proc(collector: ^Collector) -> Logger {
+	return log.logger_make(capture, collector)
+}
