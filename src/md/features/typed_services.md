@@ -232,6 +232,9 @@ Generated code without a matching source node keeps its source location when one
 Views share selection by declaration and occurrence. A call occurrence can have several concrete targets.
 The worker publishes immutable ranges for each declaration and variant. It writes no service facts to FMDB.
 When the program has no service requirements, the worker skips collection.
+In Structure, split the symbol list only when the selected declaration has checked service facts.
+Page through concrete variants and show incoming requirements separately from bindings created by the body.
+Reset the variant on a new projection. A variant index has no meaning in another revision.
 
 [Test selection](../infrastructure/tests_as_code.md#selecting-tests-after-a-service-implementation-changes)
 uses the concrete call graph from both checked snapshots. It includes a provider body even when the test names only
