@@ -127,11 +127,21 @@ Fiber :: struct {
 	fiber_context:      Context,
 }
 
+// A controlled run uses logical nanoseconds and never waits on host descriptors.
+// Choose an index in the ready slice, or return a negative value to stop before dispatch.
+// The callback borrows the queue. It must not change the scheduler or retain the slice.
+Schedule_Control :: struct {
+	now: i64,
+	data: rawptr,
+	choose: proc(data: rawptr, now: i64, ready: []^Fiber) -> int,
+}
+
 // Configuration for `scheduler_init`.
 Scheduler_Options :: struct {
 	stack_bytes: int, // usable stack size per fiber (<= 0 defaults to DEFAULT_STACK_BYTES)
 	max_fibers:  int, // upper bound on live fibers (<= 0 defaults to 4096)
 	isolate_hw:  bool, // when true (default when zero-initialized via helper), install hardware fault handlers
+	control: ^Schedule_Control, // borrowed until scheduler_destroy; nil selects the native reactor
 }
 
 // Single-threaded cooperative fiber scheduler with integrated OS readiness poller.
@@ -149,6 +159,7 @@ Scheduler :: struct {
 	next_identifier: u64,
 	active_count:    int,
 	stopping:        Atomic(bool),
+	control:         ^Schedule_Control,
 	reactor:         Platform_Reactor,
 	fault_guard:     Platform_Fault_Guard,
 }
@@ -214,6 +225,8 @@ scheduler_init :: proc(
 ) -> bool {
 	if scheduler == nil do return false
 	scheduler^ = {}
+	if options.control != nil && (options.control.choose == nil || options.control.now < 0) do return false
+	scheduler.control = options.control
 	scheduler.allocator = allocator
 	scheduler.location  = location
 	stack_bytes        := options.stack_bytes > 0 ?options.stack_bytes: DEFAULT_STACK_BYTES
@@ -225,7 +238,7 @@ scheduler_init :: proc(
 	scheduler.fibers      = collections.array_make(^Fiber, 32, allocator, location)
 	scheduler.ready_queue = collections.array_make(^Fiber, 32, allocator, location)
 	scheduler.free_stacks = collections.array_make(rawptr, 32, allocator, location)
-	if !platform_reactor_init(&scheduler.reactor) {
+	if scheduler.control == nil && !platform_reactor_init(&scheduler.reactor) {
 		scheduler_destroy(scheduler, location)
 		return false
 	}
@@ -254,7 +267,7 @@ scheduler_destroy :: proc(scheduler: ^Scheduler, location := #caller_location) {
 	collections.destroy(&scheduler.fibers, location)
 	collections.destroy(&scheduler.ready_queue, location)
 	collections.destroy(&scheduler.free_stacks, location)
-	platform_reactor_destroy(&scheduler.reactor)
+	if scheduler.control == nil do platform_reactor_destroy(&scheduler.reactor)
 	platform_fault_guard_uninstall(&scheduler.fault_guard)
 	scheduler^ = {}
 }
@@ -263,7 +276,7 @@ scheduler_destroy :: proc(scheduler: ^Scheduler, location := #caller_location) {
 scheduler_stop :: proc(scheduler: ^Scheduler) {
 	if scheduler == nil do return
 	scheduler.stopping.store(true, .Release)
-	platform_reactor_wake(&scheduler.reactor)
+	if scheduler.control == nil do platform_reactor_wake(&scheduler.reactor)
 }
 
 // Spawns a new fiber scheduled on `scheduler` and returns its pointer (or nil if at capacity / OOM).
@@ -348,7 +361,12 @@ fiber_sleep :: proc(duration: temporal.Duration) {
 		return
 	}
 	scheduler := active.scheduler
-	active.wait_deadline_ns = os.monotonic_nanoseconds() + i64(duration)
+	if scheduler.control != nil {
+		now := scheduler.control.now
+		active.wait_deadline_ns = now + min(i64(duration), i64(0x7fff_ffff_ffff_ffff) - now)
+	} else {
+		active.wait_deadline_ns = os.monotonic_nanoseconds() + i64(duration)
+	}
 	active.wait_descriptor  = 0
 	active.wait_status      = .Ready
 	active.state      = .Sleeping
@@ -373,6 +391,7 @@ fiber_wait_io :: proc(descriptor: uintptr, state: Fiber_State, timeout: temporal
 	active := current_fiber_tls
 	if active == nil || active.scheduler == nil do return .Error
 	scheduler := active.scheduler
+	if scheduler.control != nil do return .Error
 	active.wait_descriptor  = descriptor
 	active.wait_deadline_ns = i64(timeout) > 0 ? (os.monotonic_nanoseconds() + i64(timeout)): 0
 	active.wait_status      = .Error
@@ -398,11 +417,23 @@ scheduler_run :: proc(scheduler: ^Scheduler) {
 	for !scheduler.stopping.load(.Acquire) && scheduler.active_count > 0 {
 		// 1. Drain all immediately runnable fibers (O(1) FIFO ring cursor).
 		for scheduler.ready_head < scheduler.ready_queue.count && !scheduler.stopping.load(.Acquire) {
-			next := scheduler.ready_queue.data[scheduler.ready_head]
-			scheduler.ready_head += 1
-			if scheduler.ready_head == scheduler.ready_queue.count {
-				scheduler.ready_head = 0
-				collections.clear(&scheduler.ready_queue)
+			next: ^Fiber
+			if scheduler.control != nil {
+				ready := scheduler.ready_queue.data[scheduler.ready_head:scheduler.ready_queue.count]
+				choice := scheduler.control.choose(scheduler.control.data, scheduler.control.now, ready)
+				if choice < 0 || choice >= len(ready) {
+					scheduler.stopping.store(true, .Release)
+					return
+				}
+				next = ready[choice]
+				collections.unordered_remove(&scheduler.ready_queue, scheduler.ready_head + choice)
+			} else {
+				next = scheduler.ready_queue.data[scheduler.ready_head]
+				scheduler.ready_head += 1
+				if scheduler.ready_head == scheduler.ready_queue.count {
+					scheduler.ready_head = 0
+					collections.clear(&scheduler.ready_queue)
+				}
 			}
 			if next == nil || next.state != .Ready do continue
 
@@ -425,13 +456,18 @@ scheduler_run :: proc(scheduler: ^Scheduler) {
 		if scheduler.ready_head < scheduler.ready_queue.count do continue
 
 		// 2. Compute nearest deadline among sleeping / I/O-waiting fibers.
-		now_ns     := os.monotonic_nanoseconds()
+		now_ns     := scheduler.control.now if scheduler.control != nil else os.monotonic_nanoseconds()
+		earliest: i64
 		timeout_ms := i32(-1)
 
 		for item in collections.to_slice(&scheduler.fibers) {
 			if item == nil do continue
 			if item.state != .Sleeping && item.state != .Waiting_Read && item.state != .Waiting_Write do continue
 			if item.wait_deadline_ns <= 0 do continue
+			if scheduler.control != nil {
+				if earliest == 0 || item.wait_deadline_ns < earliest do earliest = item.wait_deadline_ns
+				continue
+			}
 			remaining_ns := item.wait_deadline_ns - now_ns
 			if remaining_ns <= 0 {
 				timeout_ms = 0
@@ -442,10 +478,17 @@ scheduler_run :: proc(scheduler: ^Scheduler) {
 		}
 
 		// 3. Poll OS readiness until events arrive, wakeup fires, or nearest deadline expires.
-		platform_reactor_poll(scheduler, timeout_ms)
+		after_ns: i64
+		if scheduler.control != nil {
+			if earliest == 0 do return
+			scheduler.control.now = earliest
+			after_ns = earliest
+		} else {
+			platform_reactor_poll(scheduler, timeout_ms)
+			after_ns = os.monotonic_nanoseconds()
+		}
 
 		// 4. Wake expired timers and timed-out I/O waits.
-		after_ns := os.monotonic_nanoseconds()
 
 		for item in collections.to_slice(&scheduler.fibers) {
 			if item == nil do continue

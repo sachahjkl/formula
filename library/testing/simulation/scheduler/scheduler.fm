@@ -1,0 +1,83 @@
+#module scheduler
+
+#import "std:bytes"
+#import "std:collections"
+#import "std:random"
+#import "std:testing/faults"
+#import "std:threads/fiber"
+
+Operation :: enum u32 { Dispatch, Complete, Cancel }
+Result :: enum { Complete, Cancelled, Trace_Failed, Out_Of_Memory, Stalled }
+
+// Keep the driver, session and runtime at stable addresses until destroy.
+Driver :: struct {
+	runtime: fiber.Scheduler,
+	@(private) control: fiber.Schedule_Control,
+	@(private) generator: random.Generator,
+	@(private) session: ^faults.Session,
+	@(private) identities: collections.Array(u8),
+	@(private) result: Result,
+}
+
+// Use a separate allocator for scheduler storage if tasks simulate allocation failures.
+init :: proc(driver: ^Driver, session: ^faults.Session, allocator: Allocator) -> bool {
+	if driver == nil || session == nil || session.stamp.logical_time < 0 do return false
+	driver^ = {
+		control = {now = session.stamp.logical_time, data = rawptr(driver), choose = choose},
+		generator = random.random_from_seed(session.seed), .session,
+		identities = { .allocator },
+	}
+	return fiber.scheduler_init(&driver.runtime, {control = &driver.control}, allocator)
+}
+
+destroy :: proc(driver: ^Driver) {
+	fiber.scheduler_destroy(&driver.runtime)
+	collections.array_destroy(&driver.identities)
+	driver^ = {}
+}
+
+@(private)
+event :: proc(driver: ^Driver, operation: Operation, data: []u8, value: i64) -> bool {
+	session := driver.session
+	session.stamp.logical_time = driver.control.now
+	request := faults.Request {domain = .Scheduler, operation = u32(operation), .data}
+	action, accepted := faults.begin(session, request)
+	if !accepted do return false
+	if action.kind != .None {
+		faults.reject_rule(session)
+		return false
+	}
+	return faults.finish(session, request, action, {.value})
+}
+
+@(private)
+choose :: proc(data: rawptr, now: i64, ready: []^fiber.Fiber) -> int {
+	driver := (^Driver)(data)
+	if collections.array_resize(&driver.identities, len(ready) * 8) != .None {
+		driver.result = .Out_Of_Memory
+		return -1
+	}
+	identities := collections.array_to_slice(&driver.identities)
+	for item, index in ready do bytes.unchecked_put_u64_le(identities[index * 8:], item.identifier)
+	choice := int(random.next_bounded_u64(&driver.generator, u64(len(ready))))
+	selected := ready[choice].identifier
+	if !event(driver, .Dispatch, identities, i64(selected)) {
+		driver.result = .Trace_Failed
+		return -1
+	}
+	driver.session.stamp.schedule = selected
+	return choice
+}
+
+// Spawn tasks on driver.runtime. Stop cooperatively with fiber.scheduler_stop.
+// Check faults.complete after the last operation of the shared session.
+run :: proc(driver: ^Driver) -> Result {
+	fiber.scheduler_run(&driver.runtime)
+	if driver.result != .Complete do return driver.result
+	cancelled := driver.runtime.stopping.load(.Acquire)
+	if !cancelled && driver.runtime.active_count != 0 do return .Stalled
+	operation := Operation.Cancel if cancelled else Operation.Complete
+	if !event(driver, operation, nil, i64(driver.runtime.active_count)) do return .Trace_Failed
+	driver.session.stamp.schedule = 0
+	return .Cancelled if cancelled else .Complete
+}

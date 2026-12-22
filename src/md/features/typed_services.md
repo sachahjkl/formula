@@ -152,6 +152,10 @@ Preserve arguments, outcome, partial counts, logical time, schedule, seed and fa
 Qualify operation codes by domain. A clock read and a file open can both have code zero.
 Require the domain to match before applying a failure or accepting a replay event.
 Reject the first divergent event or an unused suffix during exact replay. A fault run can legitimately take a different cleanup path.
+Drive the existing cooperative fiber runtime through a ready-queue selection policy.
+Record the ordered fiber identities before each choice. A changed candidate set invalidates replay even if the winner is unchanged.
+When no fiber is ready, advance logical time to the earliest sleeper. Reject host descriptor waits in this mode.
+Record termination or cancellation separately so a cancelled prefix cannot pass as a completed run.
 Record that new path for exact replay. Test operation 147, cleanup and repeated failures without fixed capacity limits.
 
 | Domain | Real provider | Controlled provider |
