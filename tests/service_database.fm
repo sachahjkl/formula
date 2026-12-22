@@ -1,0 +1,170 @@
+#module service_database
+
+database_test :: #import "structured_database.fm"
+cli :: #import "structured_cli.fm"
+records :: #import "structured_syntax_records.fm"
+
+#import "base:target"
+#import "formula:checker"
+#import "std:bytes"
+#import "std:hash/blake3"
+#import "std:lang/source"
+#import "std:lang/source/codec"
+#import "std:lang/source/workspace"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:storage/database"
+#import "std:storage/pack"
+#import "std:strings"
+#import "std:testing"
+
+PROGRAM :: `#module app
+
+Clock :: interface {
+	observe :: proc(increment: int) -> int
+}
+
+State :: struct {
+	value: int,
+}
+
+observe :: proc(state: ^State, increment: int) -> int {
+	return state.value + increment
+}
+
+declared :: proc() #requires(Clock) {}
+
+main :: proc() -> int #requires() {
+	state := State {value = 35}
+	#provide { Clock = &state } {
+		return clock.observe(increment = 7)
+	}
+}
+`
+
+@(test)
+portable_typed_services :: proc(test: ^testing.T) {
+	folder, failure := os.make_directory_temp("", "formula-service-database-*")
+	if !testing.expect_value(test, failure, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+
+	input := path.join(folder, "input")
+	if !testing.expect_value(test, os.make_directory(input), os.Error.None) do return
+	if !testing.expect_value(test, os.write_entire_file(path.join(input, "main.fm"), transmute([]u8) string(PROGRAM)), os.Error.None) do return
+
+	omit    := 1 if target.DEBUG else 0
+	command := string.["--threads", "1", "build", "input/main.fm", "--cache", "never", "-o", "text.exe", "--release"]
+	_, built := database_test.invoke(test, folder, 0, ..command[:len(command) - omit])
+	if !built do return
+	freeze      := string.["source", "freeze", "input/main.fm", "--portable", "--database", "-o", "app.fms", "--release"]
+	pin, frozen := database_test.invoke(test, folder, 0, ..freeze[:len(freeze) - omit])
+	if !frozen || !testing.expect_value(test, len(pin), 64) do return
+	if !testing.expect_value(test, os.remove_all(input), os.Error.None) do return
+	if !testing.expect(test, !os.exists(input), "Remove the original text before building the database") do return
+
+	replay      := string.["--threads", "16", "build", "app.fms", "--cache", "never", "--syntax-digest", pin, "-o", "graph.exe", "--release"]
+	_, replayed := database_test.invoke(test, folder, 0, ..replay[:len(replay) - omit])
+	if !replayed do return
+	text  := cli.read_file(test, folder, "text.exe")
+	graph := cli.read_file(test, folder, "graph.exe")
+	if !testing.expect(test, bytes.equal(text, graph), "Match the text and database executables") do return
+	_, ran := database_test.run_command(test, folder, 42, {path.join(folder, "graph.exe")})
+	if !ran do return
+	check_stored_requirements(test, folder, pin)
+
+	_, exported := database_test.invoke(test, folder, 0, "source", "export", "app.fms", "--syntax-digest", pin, "-o", "out")
+	if !exported do return
+	if !testing.expect_value(test, string(cli.read_file(test, folder, "out/input/main.fm")), string(PROGRAM)) do return
+	rebuild    := string.["build", "out/input/main.fm", "--cache", "never", "-o", "exported.exe", "--release"]
+	_, rebuilt := database_test.invoke(test, folder, 0, ..rebuild[:len(rebuild) - omit])
+	if !rebuilt do return
+	testing.expect(test, bytes.equal(text, cli.read_file(test, folder, "exported.exe")), "Match the rebuilt export to the original executable")
+}
+
+check_stored_requirements :: proc(test: ^testing.T, folder, pin: string) {
+	arena, reserved := os.arena_reserve(1 << 28)
+	if !testing.expect(test, reserved, "Reserve space for the syntax records") do return
+	defer os.arena_release(arena)
+	allocator := memory.arena_allocator(&arena)
+	data      := cli.read_file(test, folder, "app.fms")
+	catalog, opened := database.open_ordered_hex(data, pin, allocator)
+	if !testing.expect(test, opened, "Read the database catalog") do return
+	program, _, found := workspace.open_catalog(catalog)
+	if !testing.expect(test, found, "Find the program records") do return
+	entries, allocation := memory.make_slice_non_zeroed(pack.Entry, len(program), allocator)
+	if !testing.expect_value(test, allocation, .None) do return
+
+	for record, index in program do entries[index] = {key = record.key, data = record.data}
+
+	for record, index in entries {
+		kind, failure := codec.object_kind(record.data, record.key)
+		if !testing.expect_value(test, failure, .None) do return
+		if kind != codec.SYNTAX_KIND do continue
+		syntax, decoded := codec.decode_syntax(record.data, record.key, allocator)
+		if !testing.expect_value(test, decoded, .None) do return
+		if syntax.origin != 1 do continue
+		probe_requirement_identity(test, folder, entries, index + 1, syntax, allocator)
+		return
+	}
+
+	testing.expect(test, false, "Find the syntax record for the entry file")
+}
+
+probe_requirement_identity :: proc(test: ^testing.T, folder: string, entries: []pack.Entry, file_index: int, syntax: source.Syntax, allocator: Allocator) {
+	empty, listed, metadata: u32
+
+	for node in syntax.nodes {
+		if node.category != .Decl_Proc || node.attributes == 0 do continue
+		name        := syntax.tokens[node.token]
+		spelling    := PROGRAM[name.start:name.start + name.length]
+		requirement := syntax.nodes[node.attributes].next
+		if spelling != "main" && spelling != "declared" do continue
+		if !testing.expect(test, requirement != 0 && syntax.nodes[requirement].category == .Service_Requirements, spelling) do return
+		if spelling == "main" {
+			empty    = requirement
+			metadata = node.attributes
+		} else {
+			listed = syntax.nodes[requirement].operands[0]
+		}
+	}
+
+	if !testing.expect(test, empty != 0 && syntax.nodes[empty].operands[0] == 0, "Record an explicit empty requirement on main") do return
+	if !testing.expect(test, listed != 0 && syntax.nodes[listed].category == .Type_Named, "Record the explicit service name on declared") do return
+	name := syntax.tokens[syntax.nodes[listed].token]
+	if !testing.expect_value(test, PROGRAM[name.start:name.start + name.length], "Clock") do return
+
+	// Change the recorded requirement and its ID, while keeping the saved spelling `#requires()`.
+	// Parsing that spelling would accept the entry point, so the build must use the recorded node.
+	changed := syntax
+	changed.options |= source.EXPLICIT_NODE_IDS
+	changed.nodes[empty].identity    = source.MAX_LOCAL_ID
+	changed.nodes[empty].operands[0] = listed
+	changed.nodes[metadata].next     = source.MAX_LOCAL_ID
+	_, packed, encoded := records.repack_syntax(test, entries, file_index, changed, allocator)
+	if !encoded do return
+	repacked, valid := pack.open_ordered(packed, blake3.hash_bytes(packed), allocator)
+	if !testing.expect(test, valid, "Read the records with the changed requirement") do return
+	catalog, allocation := memory.make_slice_non_zeroed(database.Entry, len(repacked), allocator)
+	if !testing.expect_value(test, allocation, .None) do return
+
+	for record, index in repacked do catalog[index] = {key = record.key, data = record.data}
+
+	data, written := database.encode(catalog, allocator)
+	if !testing.expect(test, written, "Write the records as a portable database") do return
+	digest      := blake3.digest_hex(blake3.hash_bytes(data))
+	pin         := string(digest[:])
+	graph, read := checker.read_frozen_syntax(data, pin, allocator)
+	if !testing.expect(test, read, "Read the database with the changed requirement") do return
+	replayed, captured := checker.capture_syntax(&graph, syntax.origin, allocator)
+	if !testing.expect(test, captured, "Capture the replayed syntax") do return
+	if !testing.expect_value(test, replayed.nodes[empty], changed.nodes[empty]) do return
+	if !testing.expect_value(test, replayed.nodes[metadata].next, source.MAX_LOCAL_ID) do return
+
+	if !testing.expect_value(test, os.write_entire_file(path.join(folder, "probe.fms"), data), os.Error.None) do return
+	omit    := 1 if target.DEBUG else 0
+	command := string.["build", "probe.fms", "--cache", "never", "--syntax-digest", pin, "-o", "probe.exe", "--release"]
+	diagnostic, refused := database_test.invoke(test, folder, 1, ..command[:len(command) - omit])
+	if !refused do return
+	testing.expect(test, strings.contains(diagnostic, "needs a provider for service `Clock`"), diagnostic)
+}
