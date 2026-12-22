@@ -1,0 +1,146 @@
+#module parallel_signature_fields
+
+#import "formula:checker"
+#import "std:format"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:strings"
+#import "std:testing"
+
+@(test)
+signature_field_order :: proc(test: ^testing.T) {
+	arena, reserved := os.arena_reserve(checker.WS_ARENA_SIZE)
+	if !testing.expect(test, reserved) do return
+	defer os.arena_release(arena)
+	allocator       := memory.arena_allocator(&arena)
+	folder, failure := os.make_directory_temp(".", ".formula-signature-fields-*", allocator)
+	if !testing.expect_value(test, failure, .None) do return
+	defer _ = os.remove_all(folder)
+	source := strings.builder_make(0, allocator)
+	_, _ = strings.builder_write_string(&source, `#module app
+Mark :: struct { index: int }
+Word :: i32
+alias :: entry_1
+retry :: proc(value: ^i32) -> ^i32 { return value }
+early :: proc(amount := later()) -> int { return amount }
+later :: proc() -> int { return 12 }
+main :: proc() {}
+`)
+
+	// Inferred defaults force serial retries between complete signatures.
+	for index in 0..<1024 {
+		if index % 127 == 0 {
+			_, _ = format.writeln_builder(&source, "entry_{} :: proc(item: ^Word, count := 1) -> ^Word {{ return item }}", index)
+		} else if index % 2 == 0 {
+			_, _ = format.writeln_builder(&source, "entry_{} :: proc(@(Mark {{1}}) left, right: Word, item: #no_alias ^Word, values: ..Word) -> (first: ^Word, rest: []Word) {{ return item, values }}", index)
+		} else {
+			_, _ = format.writeln_builder(&source, "entry_{} :: proc(items: []Word, index: int = 0) -> []Word {{ return items }}", index)
+		}
+	}
+
+	file := path.join(folder, "main.fm", allocator = allocator)
+	if !testing.expect_value(test, os.write_entire_file(file, transmute([]u8) strings.to_string(&source)), .None) do return
+	check_signature_retry(test, file)
+	reference, created := checker.program_create(&arena)
+	if !testing.expect(test, created) do return
+	defer checker.program_destroy(&reference)
+	reference.thread_count = 1
+	if !testing.expect(test, checker.load_program(&reference, file) && checker.check_program(&reference), checker.program_error_text(&reference, false)) do return
+
+	for threads in u32.[1, 4, 16] {
+		for seed in u64.[17, 91] {
+			scratch, allocated := os.arena_reserve(checker.WS_ARENA_SIZE)
+			if !testing.expect(test, allocated) do return
+			defer os.arena_release(scratch)
+			program, ready := checker.program_create(&scratch)
+			if !testing.expect(test, ready) do return
+			defer checker.program_destroy(&program)
+			program.thread_count  = threads
+			program.schedule_seed = seed
+			if !testing.expect(test, checker.load_program(&program, file) && checker.check_program(&program), checker.program_error_text(&program, false)) do return
+			if !testing.expect_value(test, program.field_count, reference.field_count) do return
+			if !testing.expect_value(test, program.type_count, reference.type_count) do return
+			next: u32
+			entries := 0
+
+			for symbol, index in program.symbols[:program.symbol_count] {
+				if symbol.kind != .Proc || !strings.has_prefix(symbol.name, "entry_") do continue
+				signature := &program.types[symbol.type_id]
+				expected  := &reference.types[reference.symbols[index].type_id]
+				results   := signature.kind_data.procedure_returns
+				if !testing.expect_value(test, signature.field_count, expected.field_count) do return
+				if !testing.expect_value(test, results.count, expected.kind_data.procedure_returns.count) do return
+				if !testing.expect_value(test, signature.first_field, expected.first_field) do return
+				if entries > 0 && !testing.expect_value(test, signature.first_field, next) do return
+				if !testing.expect_value(test, results.first_field, signature.first_field + signature.field_count) do return
+				if !testing.expect_value(test, results.type_id, expected.kind_data.procedure_returns.type_id) do return
+				next = results.first_field + results.count
+
+				for field in signature.first_field..<next {
+					actual := program.fields[field]
+					want   := reference.fields[field]
+					same   := actual.name == want.name && actual.flags == want.flags && actual.type_id == want.type_id &&
+					actual.offset == want.offset && actual.default_node == want.default_node &&
+					actual.name_token == want.name_token && actual.file_index == want.file_index
+					if !testing.expectf(test, same, "field {} of {} with {} threads and seed {}", field, symbol.name, threads, seed) do return
+					if !testing.expect_value(test, actual.metadata == nil, want.metadata == nil) do return
+					if want.metadata != nil {
+						if !testing.expect_value(test, actual.metadata.note_list, want.metadata.note_list) do return
+						if !testing.expect_value(test, actual.metadata.note_count, want.metadata.note_count) do return
+						if !testing.expect_value(test, actual.metadata.first_note, want.metadata.first_note) do return
+					}
+				}
+
+				entries += 1
+			}
+
+			testing.expect_value(test, entries, 1024)
+		}
+	}
+}
+
+check_signature_retry :: proc(test: ^testing.T, file: string) {
+	arena, reserved := os.arena_reserve(checker.WS_ARENA_SIZE)
+	if !testing.expect(test, reserved) do return
+	defer os.arena_release(arena)
+	program, ready := checker.program_create(&arena)
+	if !testing.expect(test, ready) do return
+	defer checker.program_destroy(&program)
+	program.thread_count = 1
+	if !testing.expect(test, checker.load_program(&program, file) && checker.prepare_analysis(&program)) do return
+	checker.register_declarations(&program)
+	checker.prepare_declarations(&program)
+	symbol := checker.lookup_module_symbol(&program, 0, "retry")
+	if !testing.expect(test, symbol != 0 && program.symbols[symbol].type_id == checker.TYPE_INVALID) do return
+	first   := program.field_count
+	symbols := [symbol]
+	order   := u32.[0]
+	empty: memory.Arena
+
+	// The same signature must complete on a worker when its scratch storage is available.
+	for backing, attempt in [os.page_allocator(), memory.fixed_arena_allocator(&empty)] {
+		results: [1]checker.Pass2_Proc_Result
+		next: Atomic(u32)
+		worker := checker.Pass2_Proc_Worker {
+			temporary  = memory.growing_arena_make(backing),
+			wp         = program,
+			proc_sids  = symbols[:],
+			sched_idx  = order[:],
+			results    = results[:],
+			next_index = &next,
+		}
+		defer memory.growing_arena_destroy(&worker.temporary)
+		worker.wp.parallel_mode  = true
+		worker.wp.parent_program = &program
+		checker.pass2_proc_worker_run(&worker)
+		testing.expect_value(test, results[0].deferred, attempt == 1)
+		testing.expect_value(test, len(results[0].fields), 2 if attempt == 0 else 0)
+		testing.expect_value(test, program.field_count, first)
+		testing.expect_value(test, program.symbols[symbol].type_id, checker.TYPE_INVALID)
+	}
+
+	checker.resolve_single_proc_decl(&program, symbol)
+	testing.expect_value(test, program.field_count, first + 2)
+	testing.expect(test, program.symbols[symbol].type_id != checker.TYPE_INVALID && program.error_count == 0)
+}
