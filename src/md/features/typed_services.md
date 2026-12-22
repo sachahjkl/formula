@@ -200,6 +200,9 @@ Index derived results by revision, declaration, configuration and compiler ident
 Track missing lookups and provider implementation changes. Changing the memory provider invalidates its consumers only.
 Compare every incremental result with fresh diagnostics, reachability and image bytes across undo, branches, merges and reopen.
 
+For a frozen program or FMDB file, require the caller's trusted syntax digest before loading.
+Use the build reader and check the recorded syntax with project execution disabled.
+
 Show needs, providers and effects in Structure; paths in Graph; dispatch costs in Perf; changes in History.
 For example: `save_document` gains Clock and allocation, loses Network and process startup.
 Share selection by identity. Compute on a worker. Expose the same facts to machine-readable inspection:

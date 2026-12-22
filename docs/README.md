@@ -893,6 +893,9 @@ A calendar that returns a stored date can run without a clock.
 Run `formula ir examples/service_clock elapsed` to see the concrete procedure and its provider parameter.
 Run `formula inspect examples/service_clock --services` for JSON with the checked procedures, provider types and static calls.
 Procedure identifiers belong to one report. Do not compare identifiers across revisions.
+For a frozen `.fms` or FMDB file, run `formula inspect app.fms --services --syntax-digest <digest>` with the trusted digest from the capture.
+Use the target and mode of the capture. If you froze the file with `--release`, pass `--release` to inspection too.
+Inspection checks the recorded syntax with project execution disabled.
 Unsupported specializations, including variadic procedures, report `E6453`.
 Global initializers cannot borrow providers from a block in `main`.
 Compile-time execution rejects service calls and provider blocks.
