@@ -37,6 +37,21 @@ size as the next initial allocation. This avoids mapping the same overflow chunk
 An empty unit address selects inline spelling. A nonempty source input stores its spelling in a separate unit.
 The procedure records keep seven explicit integers. Never serialize the native layout or use a checker type in the codec.
 
+### Limits during stabilization
+
+Keep three kinds of limits separate:
+
+- The graph encodes 32-bit object lengths and 31-bit local identities. Reject overflow before converting an input or allocating storage.
+- The compact document uses narrower fields and an import budget. Never apply those checks to FMDB.
+- The checker reserves address ranges for types, fields, symbols and locals. Workers borrow stable addresses in those ranges.
+  Growing one table by copying it invalidates pointers in other workers. Any replacement must preserve addresses and deterministic IDs.
+  Worker budgets can only defer work to the coordinator. Compare diagnostics and executable bytes after a retry.
+
+Keep the serial statement checker as the reference for generic slice loops.
+A second recognizer duplicated rules for names, calls and effects without a repeatable reduction in check time.
+Retain tests for those cases when changing scheduling. For incremental validation, compare the affected declarations
+against a fresh check after dependency changes, including changes in other files.
+
 ### Declarations in a graph
 
 FMDB and FMPK use role 20 for a declaration's exact spelling and ordered root IDs. The unit keeps the gaps, as before.

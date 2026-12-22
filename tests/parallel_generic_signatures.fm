@@ -1,0 +1,156 @@
+#module parallel_generic_signatures
+
+#import "formula:checker"
+#import "formula:commands"
+#import "std:format"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:strings"
+#import "std:testing"
+
+Signature :: struct {
+	name:      string,
+	symbol:    u32,
+	file:      checker.File_Id,
+	type:      checker.Type_Id,
+	parameter: u32,
+	result:    checker.Type_Procedure_Returns,
+	element:   checker.Type_Id,
+}
+
+@(test)
+publish_generic_signatures :: proc(test: ^testing.T) {
+	arena, reserved := os.arena_reserve(checker.WS_ARENA_SIZE)
+	if !testing.expect(test, reserved) do return
+	defer os.arena_release(arena)
+	allocator       := memory.arena_allocator(&arena)
+	folder, failure := os.make_directory_temp(".", ".formula-generic-signatures-*", allocator)
+	if !testing.expect_value(test, failure, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	source := strings.builder_make(0, allocator)
+	_, _ = strings.builder_write_string(&source, `#module app
+identity :: proc(value: $T) -> T { return value }
+pair :: proc(value: $T, index: int = 17) -> (T, int) { return value, index }
+main :: proc() {
+	_ = typeid_of(i32)
+	#if #defined(REORDER) { _ = identity(i64(5)) }
+	_ = identity(i32(4))
+	_ = identity(i64(5))
+	#if #defined(BROKEN) { invalid: string = identity(i32(9)) }
+}
+`)
+
+	for index in 0..<64 {
+		extra := "; middle, last: int" if index % 2 == 0 else ""
+		_, _   = format.writeln_builder(&source, "Item_{} :: struct {{ field: int{} }}", index, extra)
+		_, _   = format.writeln_builder(&source, "caller_{} :: proc(value: Item_{}) -> int {{", index, index)
+		_, _   = format.writeln_builder(&source, "copy := identity(value); item, offset := pair(copy); return int(item.field) + offset }}")
+	}
+
+	file     := path.join(folder, "main.fm", allocator = allocator)
+	database := path.join(folder, "app.fms", allocator = allocator)
+	if !testing.expect_value(test, os.write_entire_file(file, transmute([]u8) strings.to_string(&source)), os.Error.None) do return
+	compiler, available := os.lookup_env("FORMULA_TEST_BIN")
+	if !testing.expect(test, available) do return
+	output, error := os.process_run({
+			command = {compiler, "source", "freeze", file, "--portable", "--database", "-o", database},
+		}, allocator)
+	if !testing.expect_value(test, error, os.Error.None) || !testing.expect(test, output.exit_code == 0, string(output.stderr_bytes)) do return
+	graph, valid := commands.read_source_database(database, strings.trim_space(string(output.stdout_bytes)), &arena)
+	if !testing.expect(test, valid) do return
+	index, indexed := commands.graph_index(&graph, folder, {}, &arena)
+	if !testing.expect(test, indexed) do return
+
+	for option in string.["", "REORDER", "BROKEN", ""] {
+		diagnostic: string
+		reference: []Signature
+		first_parallel: checker.Type_Id
+
+		for threads, attempt in int.[1, 16, 16, 1, 16] {
+			scratch, allocated := os.arena_reserve(checker.WS_ARENA_SIZE)
+			if !testing.expect(test, allocated) do return
+			defer os.arena_release(scratch)
+			program, created := checker.program_create(&scratch)
+			if !testing.expect(test, created) do return
+			defer checker.program_destroy(&program)
+			settings, configured := commands.host_settings_make(&scratch, {}, {}, {}, {threads = threads}, {})
+			if !testing.expect(test, configured) do return
+			commands.apply_cli_options(&program, &settings)
+			program.demand_driven = false
+			if !testing.expect(test, checker.load_frozen_syntax(&program, &graph)) do return
+			program.schedule_seed = u64(attempt + 1)
+			if option != "" do checker.program_add_define(&program, option, "true")
+			stats: checker.Semantic_Query_Stats
+			checked := checker.check_frozen(&program, &graph, nil if attempt < 2 else &index, &scratch, &stats)
+			text    := checker.program_error_text(&program, false)
+			if option == "BROKEN" {
+				if !testing.expect(test, !checked && strings.contains(text, "string"), text) do return
+				if attempt == 0 do diagnostic, _ = memory.arena_clone_string(&arena, text)
+				else do testing.expect_value(test, text, diagnostic)
+				continue
+			}
+			if !testing.expect(test, checked, text) do return
+			if !testing.expect_value(test, program.poly_instance_count, u32(130)) do return
+			if attempt == 0 {
+				reference, allocated = memory.arena_allocate_slice(&arena, Signature, int(program.poly_instance_count))
+				if !testing.expect(test, allocated) do return
+			}
+
+			// Compare absolute IDs at the same thread count and publication order across thread counts.
+			first := program.symbols[program.poly_instances[0].result_id].type_id
+			if attempt == 1 do first_parallel = first
+			if attempt > 1 do testing.expect_value(test, first, first_parallel if threads == 16 else reference[0].type)
+
+			for instance, ordinal in program.poly_instances[:program.poly_instance_count] {
+				if !testing.expect(test, instance.is_proc) do return
+				symbol    := &program.symbols[instance.result_id]
+				procedure := &program.types[symbol.type_id]
+				result    := procedure.kind_data.procedure_returns
+				element   := program.poly_type_args[instance.first_arg]
+				parameter := program.fields[procedure.first_field]
+				testing.expect_value(test, parameter.type_id, element)
+				testing.expect_value(test, parameter.name, "value")
+				testing.expect_value(test, parameter.file_index, symbol.file_index)
+				testing.expect_value(test, result.metadata & ~checker.PROCEDURE_SIGNATURE_DEFAULT_EXPRESSIONS, instance.result_id)
+				testing.expect_value(test, program.fields[result.first_field].type_id, element)
+				if program.symbols[instance.template_sym].name == "pair" {
+					testing.expect(test, (result.metadata & checker.PROCEDURE_SIGNATURE_DEFAULT_EXPRESSIONS) != 0)
+					index_field := program.fields[procedure.first_field + 1]
+					testing.expect(test, .Has_Default in index_field.flags)
+					testing.expect_value(test, index_field.file_index, symbol.file_index)
+					testing.expect_value(test, index_field.name, "index")
+					testing.expect_value(test, procedure.field_count, u32(2))
+					testing.expect_value(test, result.count, u32(2))
+					testing.expect(test, program.types[result.type_id].kind == .Tuple)
+					testing.expect_value(test, program.types[result.type_id].first_field, result.first_field)
+					testing.expect_value(test, program.types[result.type_id].field_count, result.count)
+					testing.expect_value(test, program.fields[result.first_field + 1].type_id, checker.TYPE_INT)
+					testing.expect_value(test, program.fields[result.first_field + 1].offset, program.types[element].size)
+					testing.expect_value(test, program.types[result.type_id].size, program.types[element].size + program.types[checker.TYPE_INT].size)
+				} else {
+					testing.expect_value(test, procedure.field_count, u32(1))
+					testing.expect_value(test, result.type_id, element)
+				}
+				// The next attempt destroys and rebuilds all checker tables.
+				current := Signature {symbol.name, instance.result_id, symbol.file_index, symbol.type_id, procedure.first_field, result, element}
+				if attempt == 0 {
+					current.name, allocated = memory.arena_clone_string(&arena, current.name)
+					if !testing.expect(test, allocated) do return
+					reference[ordinal] = current
+				} else {
+					previous := reference[ordinal]
+					testing.expect_value(test, current.name, previous.name)
+					testing.expect_value(test, current.symbol, previous.symbol)
+					testing.expect_value(test, current.file, previous.file)
+					testing.expect_value(test, current.type - first, previous.type - reference[0].type)
+					if result.count == 2 do current.result.type_id -= first
+					testing.expect_value(test, current.parameter, previous.parameter)
+					testing.expect_value(test, current.element, previous.element)
+					if previous.result.count == 2 do previous.result.type_id -= reference[0].type
+					if !testing.expect(test, current.result == previous.result, "Result layout changed") do return
+				}
+			}
+		}
+	}
+}

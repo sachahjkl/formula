@@ -7,7 +7,7 @@ Each step adds one capability to a compiler that works, and has the measures tha
 - **Separate source data from compiler state.** Give editors and tools one structural model in the standard library. Keep the text reader and direct compilation through the same checker. See [source architecture](src/md/features/source_architecture.md).
 - **Size source operations from their inputs.** Check each reader, query, editor and writer for fixed buffers that reject valid input. Test allocation failure and unchanged parent data at each boundary. See [source architecture](src/md/features/source_architecture.md).
 - **Measure interactive editing.** Measure input, projection, validation, undo and publication separately on the compiler itself. Report peak memory, median and tail latency for the [working copy](src/md/features/structured_source.md#working-copy-and-named-changes).
-- **Reduce rename latency for new names.** Restrict semantic checks and view updates to affected declarations. Compare every result with a full check. See [source editing](src/md/features/structured_source.md).
+- **Stabilize structured source.** Verify editing, recovery, concurrent publication and direct builds before packaging the [editor and CLI](docs/structured-source.md).
 
 - **0.24: freeze the language.** Document ownership, lifetimes, aliasing and concurrency in the [language reference](site/guide/index.html). Classify each disputed case as defined, target-specific, rejected or undefined and test each guarantee.
 - **0.24: make compiler failures reproducible.** Run [differential fuzzing](src/md/infrastructure/fuzzing.md) continuously and retain minimized regressions for every compiler fix. Require two million distinct completed seeds, stress tests for malformed and deeply nested inputs, and no open wrong-code or internal compiler errors.
@@ -16,6 +16,8 @@ Each step adds one capability to a compiler that works, and has the measures tha
 - **Share the native library with Modus.** Move the native compiler and its pinned toolkit to the same [type descriptors](src/md/features/type_data.md) as the host compiler.
 
 ## Next
+
+- **Check edits incrementally.** Track semantic dependencies across revisions and recheck affected declarations. Target less than 50 ms for validation. Compare diagnostics and output with a full [source check](src/md/features/source_architecture.md).
 
 - **Check unfinished edits asynchronously.** Attach each result to the draft identity and input sequence. Reject stale diagnostics. See [working copy](src/md/features/structured_source.md#working-copy-and-named-changes).
 

@@ -924,6 +924,14 @@ You can inspect an applied rename before Commit. Unapplied field text must first
 Explore source, IR, assembly and compiler passes. Select **Code** or press **Escape** to return.
 If the selected declaration did not change, Data and Perf preserve the original code row.
 
+## Direct build limits
+
+FMDB uses 32-bit object lengths and 31-bit local identities. The compiler supports up to 16 threads.
+Text and FMDB builds use the same checker tables. These tables reserve space for 524,288 types,
+1,048,576 fields, 524,288 symbols and 2,097,152 locals. Generated declarations also use these tables.
+A table capacity error during compilation does not change the stored revision.
+Keep the database and its pin. Report the table name and the diagnostic with the compiler version.
+
 ## Compact snapshot limits
 
 - A compact project holds up to 255 units and accepts up to 16 MiB of text. Without `--project` or `--module`, directory conversion handles independent files.

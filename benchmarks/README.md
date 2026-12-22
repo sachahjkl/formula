@@ -1636,6 +1636,43 @@ At 16 threads, compilation took 295.74 / 288.15 ms and the report took 565.65 / 
 All 96 additional Perf images matched the reference. The one-thread slowdown did not repeat.
 The two 16-thread runs saved 8.11 and 8.22 ms in the check. The CLI still took 14 ms longer with FMDB than with text.
 
+### Type dependencies of generic producers
+
+Profile six indexed checks at 16 threads on `82af0bfa`. All six identified the same 318 producers as the previous cache lookup trace.
+For each producer, record the type count at the start of serial publication and immediately before the producer runs.
+Check for references into that interval in new fields, element types, index types, generic keys and node annotations.
+Include the caller and all files created by the producer. Print the records after timing each body.
+
+| First matching condition | Producers | Mean ms per check |
+| --- | ---: | ---: |
+| References a type from an earlier publication | 76 | 6.480 |
+| Creates expansions | 13 | 1.366 |
+| Creates only procedure and tuple types | 106 | 2.796 |
+| Creates other types too | 123 | 10.673 |
+
+Times include the whole caller and nested work. They do not measure signature creation alone.
+The trace guides scheduling. It cannot prove independence from lookups, layout changes or type interning.
+The instrumented build matched the Perf executable reference.
+
+A first version predicted each specialization's type arguments and field types separately.
+Workers built 339 signatures and their mangled names per indexed check.
+Predictions increased the index by 266,400 bytes. At 16 threads, checks rose from 99.34 to 100.08 ms.
+In reverse order they rose from 99.51 to 100.08 ms. Both series produced identical executable bytes.
+We discarded this design.
+
+A second version prepared field names, flags and default markers once per template.
+It used those fields in 2,081 signatures per check. The index grew by 8 bytes.
+Checks at 16 threads rose from 99.24 to 99.93 ms and from 99.95 to 100.08 ms in reverse order.
+At one thread they rose from 177.77 to 178.72 ms and from 177.97 to 178.45 ms.
+The 16-thread report took 558.90 / 558.11 ms and 560.36 / 558.34 ms.
+The CLI took 297.5 / 298.5 ms for text and 312.5 / 312 ms for FMDB at 16 threads.
+All 240 measured images matched their references. All 26 diagnostics matched at both thread counts.
+We removed the extra constructor path. The regression keeps the checks for field order, defaults and tuple layout.
+
+We also removed the separate checker path for generic slice loops from `1ec44a49`.
+It required a second set of syntax and effect checks for 77 loops without a repeatable reduction in semantic check time.
+The tests still cover changing the comparator, the element type and the number of locals.
+
 ### Moving a procedure between compiler modules
 
 Freeze `src/driver` on Linux amd64 with `--release --portable --database`. Use a separate copy for each trial.

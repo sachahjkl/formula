@@ -188,13 +188,6 @@ An identifier mask already locates the first delimiter. Only a short tail needs 
   Files follow entry order, arguments precede the macro body, and instances follow return order. Nested calls can give three different orders.
   Keep the call node with each instance. Validate the entire body before publishing files, bindings and context edges at its serial turn.
   A changed sequence, a pending type or conversion, or a failed check sends the caller back to the serial checker.
-- **Check closed slice loops on template workers.** The first check proves that the loop reads only locals and calls only the comparator or intrinsic `len`.
-  Workers resolve the element in the current program and run the statement checker on private facts and locals.
-  Reuse private local storage across templates. Each parameter and each declaration needs a distinct syntax node, so the node count bounds the local count.
-  Allocate temporary types and fields after the worker's current entries. Leave its cursors unchanged so ordinary checks can reuse that space.
-  A template request holds one prediction and one result. Check the prediction's kind before publication: both a pointer copy and a slice loop can take three parameters.
-  Keep pending slice and comparator types out of the result. In request order, confirm the signature, relocate local references and check each indirect call's effects.
-  If a dependency or a check fails, discard the prediction and check the instance in order.
 - **Budget locals across a large wave.** A fixed ceiling per worker reduces the total local capacity when fewer workers run. Once a slice fills, the checker discards the work and retries bodies in order. Let a large wave share the same upper bound across worker counts. Keep small waves compact because gaps between slices also consume local IDs.
 - **Skip empty body results.** The first wave starts with zeroed records. Only retries, context edges, pending types and conversions to `any` need a record. Sum worker retry counts and inspect their allocation cursors before scanning records. Context edges and pending work require separate joins. A retry must overwrite the earlier record even when it finishes with no pending work.
 - **Reuse the result of local lookup.** A local variable cannot be an untyped integer constant. Pass that answer to the enclosing operator after checking the binding, so the first lookup still records the read.
