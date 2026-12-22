@@ -464,6 +464,13 @@ The corresponding load, check and generation totals were 2,494.0 ms and 2,711.7 
 Replay won 9 of 12 checks and 5 of 12 builds. These loaded-host results establish no consistent build speedup.
 The validation and display of the edit are separate from the build. Neither time belongs in the build total.
 
+At `91583e87`, each of 12 distinct driver renames reused 90 answers. All diagnostics, inputs, imports, outgoing calls and executable bytes matched.
+The parent index reduced check time in 10 trials and total build time in 11 trials.
+On this shared Linux AMD64 host, median checks took 271.6 ms with the parent and 322.5 ms without it.
+Median builds took 626.7 ms and 686.5 ms respectively. Compare paired runs only. Host load differed from the earlier measurement.
+The separate 41-sample input test took 0.741 ms from key to pixels at the median and 1.114 ms at p95.
+The full driver check still exceeds the 50 ms target.
+
 Run `./build/formulatool bench-source` without a window. The runner inherits the caller's CPU affinity.
 For the measurements below, use `taskset -c 6 ./build/formulatool bench-source` on the same host. Run two warmups and nine measured trials.
 Start each trial with a new worker and arena. Time synchronous calls to `source_view.process` with the monotonic clock.
