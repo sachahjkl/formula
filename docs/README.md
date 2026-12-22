@@ -894,7 +894,10 @@ Run `formula ir examples/service_clock elapsed` to see the concrete procedure an
 Unsupported specializations, including variadic procedures, report `E6453`.
 Global initializers cannot borrow providers from a block in `main`.
 Compile-time execution rejects service calls and provider blocks.
-Keep the provider alive throughout the block. The compiler does not yet prove its lifetime.
+Keep the provider alive throughout the block. The selected operation borrows the provider pointer.
+It can read or update fields and pass a borrow to a checked synchronous helper.
+Returning a borrowed pointer, storing it globally or passing it to an unknown callback reports `E6456`.
+The caller remains responsible for pointers stored in the provider before binding.
 
 ### The implicit context
 

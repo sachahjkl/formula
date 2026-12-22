@@ -1,0 +1,303 @@
+#module checker
+
+#import "std:collections"
+#import "std:lang/parser"
+
+@(private = "file")
+Service_Borrow_Input :: struct {
+	procedure, parameter: u32,
+	site: Service_Site,
+}
+
+@(private = "file")
+Service_Borrow_Work :: struct {
+	pending: collections.Stack(Service_Borrow_Input),
+	seen: collections.Map(u64, bool),
+}
+
+@(private = "file")
+service_borrow_enqueue :: proc(work: ^Service_Borrow_Work, input: Service_Borrow_Input) -> bool {
+	key := u64(input.procedure) << 32 | u64(input.parameter)
+	if _, seen := collections.map_get(&work.seen, key); seen do return true
+	return collections.map_set(&work.seen, key, true) == .None && collections.stack_push(&work.pending, input)
+}
+
+@(private)
+check_service_lifetimes :: proc(p: ^Program, graph: ^Service_Graph, pending: ^Service_Pending_Plan, allocator: Allocator) -> bool {
+	work := Service_Borrow_Work {
+		pending = collections.stack_make([]Service_Borrow_Input {}, allocator),
+		seen = {.allocator},
+	}
+	for implementation in collections.array_to_slice(&graph.implementations) {
+		if !service_borrow_enqueue(&work, {procedure = implementation.callee, site = implementation.site}) do return false
+	}
+	if pending != nil {
+		plan := &pending.plan
+		for variant in plan.variants {
+			for call in variant.calls {
+				if call.key.service == 0 do continue
+				procedure := service_variant_at(plan, call.callee).procedure
+				if !service_borrow_enqueue(&work, {.procedure, site = call.key.site}) do return false
+			}
+		}
+	}
+	// Each checked parameter is independent. A recursive edge adds no work once
+	// its callee and parameter are queued, but all reachable bodies get checked.
+	errors := p.error_count
+	for index := u32(0); index < work.pending.count; index += 1 {
+		if !service_borrow_body(p, &work, work.pending.items[index]) do return false
+		if p.error_count != errors || p.table_full do return true
+	}
+	return true
+}
+
+@(private = "file")
+service_borrow_body :: proc(p: ^Program, work: ^Service_Borrow_Work, input: Service_Borrow_Input) -> bool {
+	symbol := &p.symbols[input.procedure]
+	signature := &p.types[symbol.type_id]
+	locals := symbol.kind_data.procedure
+	if !symbol.checked || symbol.body_check_failed || symbol.is_foreign || symbol.is_asm || symbol.is_expand ||
+	symbol.decl_node == parser.NO_NODE || input.parameter >= signature.field_count || input.parameter >= locals.local_count ||
+	.Using in p.fields[signature.first_field + input.parameter].flags {
+		program_error(p, input.site.file, error_place_node(input.site.node),
+			"the checker cannot verify the lifetime of borrowed service provider state in this call", "E6456")
+		return true
+	}
+	file := p.files[symbol.file_index]
+	declaration := file.ast.nodes[symbol.decl_node]
+	walk := Resource_Walk {.p, file = symbol.file_index}
+	expressions: [16]u32 = ---
+	scope := With_Scope {
+		walk = &walk,
+		locals = collections.stack_make([]With_Local {}, context.temp_allocator),
+		nodes = collections.stack_make(expressions, context.temp_allocator),
+	}
+	nodes := collections.stack_make([]u32 {}, context.temp_allocator)
+	defer collections.stack_release(&scope.locals)
+	defer collections.stack_release(&scope.nodes)
+	defer collections.stack_release(&nodes)
+	if !collections.stack_push(&scope.locals, {symbol = LOCAL_SYMBOL_BASE + locals.first_local + input.parameter, borrowed = true}) ||
+	!collections.stack_push(&nodes, declaration.c) do return false
+
+	first_result := locals.first_local + signature.field_count
+	result_end := first_result
+	results := signature.kind_data.procedure_returns
+	for index in results.first_field..<results.first_field + results.count {
+		field := &p.fields[index]
+		if len(field.name) == 0 do continue
+		result_end += 1
+		if .Has_Default in field.flags && !collections.stack_push(&nodes, field.default_node) do return false
+	}
+
+	for index := u32(0); index < nodes.count; index += 1 {
+		node := nodes.items[index]
+		value := file.ast.nodes[node]
+		if resource_query(&walk, node) || value.kind == .Decl_Proc || value.kind == .Expr_Code || value.kind == .Type_Proc do continue
+		if value.kind == .Stmt_When {
+			branch := file.node_symbols[node]
+			if branch != 1 && branch != 2 do return service_borrow_opaque(&scope, node)
+			child := value.b if branch == 1 else value.c if branch == 2 else parser.NO_NODE
+			if child != parser.NO_NODE && !collections.stack_push(&nodes, child) do return false
+			continue
+		}
+		with_children(&walk, &nodes, node)
+		if p.table_full do return true
+	}
+
+	// Propagate aliases through assignments, including writes on loop back edges.
+	changed := true
+	for changed {
+		changed = false
+		for node in nodes.items[:nodes.count] {
+			value := file.ast.nodes[node]
+			if value.kind != .Stmt_Var_Decl && value.kind != .Stmt_Assign do continue
+			if implicit_operator(p, file, node) do continue
+			target := value.a
+			source := value.c if value.kind == .Stmt_Var_Decl else value.b
+			for target != parser.NO_NODE && source != parser.NO_NODE {
+				if with_borrow(&scope, source) {
+					destination := file.node_symbols[target]
+					local := destination - LOCAL_SYMBOL_BASE
+					if destination == 0 && node_tok_text(p, walk.file, file.ast.nodes[target].token) == "_" {
+						// A blank discards the value without a store.
+					} else if destination < LOCAL_SYMBOL_BASE || local < locals.first_local || local - locals.first_local >= locals.local_count ||
+					(value.kind == .Stmt_Assign && file.ast.nodes[target].kind != .Expr_Ident) ||
+					p.locals[local].static_symbol != 0 || p.locals[local].is_ref {
+						program_error(p, walk.file, error_place_node(target), "cannot store a borrow of service provider state outside the procedure", "E6456")
+						return true
+					} else if local >= first_result && local < result_end {
+						program_error(p, walk.file, error_place_node(target), "cannot return a borrow of service provider state", "E6456")
+						return true
+					} else if with_local(&scope, destination) == nil {
+						if !collections.stack_push(&scope.locals, {symbol = destination, borrowed = true}) do return false
+						changed = true
+					}
+				}
+				target = file.ast.nodes[target].next
+				if file.ast.nodes[source].next != parser.NO_NODE do source = file.ast.nodes[source].next
+			}
+		}
+	}
+
+	errors := p.error_count
+	for index in results.first_field..<results.first_field + results.count {
+		field := &p.fields[index]
+		if .Has_Default in field.flags && with_borrow(&scope, field.default_node) {
+			program_error(p, walk.file, error_place_node(field.default_node), "cannot return a borrow of service provider state", "E6456")
+			return true
+		}
+	}
+	for node in nodes.items[:nodes.count] {
+		if !service_borrow_check_node(&scope, work, node) do return false
+		if p.error_count != errors || p.table_full do return true
+	}
+	return true
+}
+
+@(private = "file")
+service_borrow_check_node :: proc(scope: ^With_Scope, work: ^Service_Borrow_Work, node: u32) -> bool {
+	walk := scope.walk
+	p := walk.p
+	file := p.files[walk.file]
+	value := file.ast.nodes[node]
+	if int(node) < len(file.any_temp_locals) && file.any_temp_locals[node] == ANY_TEMP_DIRECT_LVALUE &&
+	service_borrow_place(scope, node) {
+		program_error(p, walk.file, error_place_node(node), "boxing this place can retain a borrow of service provider state", "E6456")
+		return true
+	}
+	#partial switch value.kind {
+	case .Stmt_Return:
+		for result := value.a; result != parser.NO_NODE; result = file.ast.nodes[result].next {
+			if !with_borrow(scope, result) do continue
+			program_error(p, walk.file, error_place_node(result), "cannot return a borrow of service provider state", "E6456")
+			return true
+		}
+	case .Expr_Proc_Lit:
+		target := file.node_symbols[node]
+		if target == 0 || target >= p.symbol_count || p.symbols[target].kind != .Proc do return true
+		closure := p.symbols[target].kind_data.procedure.closure_info_id
+		if closure == 0 do return true
+		info := p.closures[closure - 1]
+		for index in info.first_capture..<info.first_capture + info.capture_count {
+			capture := p.closure_captures[index]
+			if with_local(scope, LOCAL_SYMBOL_BASE + capture.outer_local_id) == nil do continue
+			program_error(p, walk.file, error_place_node(node), "cannot capture a borrow of service provider state", "E6456")
+			return true
+		}
+	case .Expr_Call:
+		if !resource_query(walk, node) do return service_borrow_call(scope, work, node)
+	case .Expr_Cast, .Expr_Transmute:
+		if with_borrow(scope, value.b) && (value.kind == .Expr_Transmute || !service_borrow_conversion(scope, node, value.b)) {
+			program_error(p, walk.file, error_place_node(node), "the conversion loses the lifetime of borrowed service provider state", "E6456")
+		}
+	case .Stmt_Using, .Stmt_Push_Context:
+		for child := value.a; child != parser.NO_NODE; child = file.ast.nodes[child].next {
+			if with_borrow(scope, child) do return service_borrow_opaque(scope, child)
+		}
+	case .Stmt_For_In, .Stmt_For_Zip:
+		if with_borrow(scope, value.b) do return service_borrow_opaque(scope, value.b)
+		if value.flags & parser.NODE_FLAG_PARALLEL != 0 && with_borrow(scope, node) do return service_borrow_opaque(scope, node)
+	case .Stmt_For:
+		if value.flags & parser.NODE_FLAG_FOR_EXPRESSION != 0 && with_borrow(scope, value.b) do return service_borrow_opaque(scope, value.b)
+		if value.flags & parser.NODE_FLAG_PARALLEL != 0 && with_borrow(scope, node) do return service_borrow_opaque(scope, node)
+	case .Stmt_For_Range:
+		if value.flags & parser.NODE_FLAG_PARALLEL != 0 && with_borrow(scope, node) do return service_borrow_opaque(scope, node)
+	case .Stmt_Switch:
+		if value.flags & parser.NODE_FLAG_TYPE_SWITCH != 0 && with_borrow(scope, value.a) do return service_borrow_opaque(scope, value.a)
+	case .Stmt_Insert, .Stmt_Comptime_For, .Expr_Insert:
+		return service_borrow_opaque(scope, node)
+	}
+	if implicit_operator(p, file, node) {
+		for argument := resource_argument(walk, node, 0, 0); argument.node != parser.NO_NODE;
+		argument = resource_argument(walk, node, argument.node, 0) {
+			if with_borrow(scope, argument.node) do return service_borrow_opaque(scope, argument.node)
+			if argument.address && service_borrow_place(scope, argument.node) do return service_borrow_opaque(scope, argument.node)
+		}
+	}
+	return true
+}
+
+@(private = "file")
+service_borrow_place :: proc(scope: ^With_Scope, node: u32) -> bool {
+	file := scope.walk.p.files[scope.walk.file]
+	current := node
+	for current != parser.NO_NODE {
+		if with_borrow(scope, current) do return true
+		#partial switch file.ast.nodes[current].kind {
+		case .Expr_Selector, .Expr_Index, .Expr_Deref:
+			current = file.ast.nodes[current].a
+		case:
+			return false
+		}
+	}
+	return false
+}
+
+@(private = "file")
+service_borrow_conversion :: proc(scope: ^With_Scope, node, operand: u32) -> bool {
+	p := scope.walk.p
+	file := p.files[scope.walk.file]
+	target := type_unwrap_distinct(p, file.node_types[node])
+	source := type_unwrap_distinct(p, file.node_types[operand])
+	// Erasing the pointee type preserves the address. Reinterpreting it can
+	// turn a borrowed reference into scalar data that the walk treats as copied.
+	return target == source || p.types[target].kind == .Rawptr
+}
+
+@(private = "file")
+service_borrow_opaque :: proc(scope: ^With_Scope, node: u32) -> bool {
+	walk := scope.walk
+	program_error(walk.p, walk.file, error_place_node(node),
+		"the checker cannot verify the lifetime of borrowed service provider state in this expression", "E6456")
+	return true
+}
+
+@(private = "file")
+service_borrow_call :: proc(scope: ^With_Scope, work: ^Service_Borrow_Work, node: u32) -> bool {
+	walk := scope.walk
+	p := walk.p
+	file := p.files[walk.file]
+	call := file.ast.nodes[node]
+	binding := file.node_symbols[node]
+	if binding == BUILTIN_SYMBOL_BASE + BUILTIN_LEN do return true
+	if binding >= EXPAND_SYMBOL_BASE && binding < USING_FIELD_SYMBOL_BASE do return service_borrow_opaque(scope, node)
+	if node_sym_is_type(binding) {
+		// Checked conversions preserve the borrow unless the representation drops it.
+		for argument := call.b; argument != parser.NO_NODE; argument = file.ast.nodes[argument].next {
+			if with_borrow(scope, argument) && !service_borrow_conversion(scope, node, argument) do return service_borrow_opaque(scope, argument)
+		}
+		return true
+	}
+	target := u32(0)
+	argument_steps := 0
+	for argument := call.b; argument != parser.NO_NODE; argument = file.ast.nodes[argument].next {
+		if !with_borrow(scope, argument) do continue
+		if target == 0 {
+			target = effect_call_target(p, {walk.file, node}).symbol
+			if target == 0 || p.symbols[target].kind_data.procedure.closure_info_id != 0 do return service_borrow_opaque(scope, argument)
+			defaults := call_defaults_begin(p, walk.file, node)
+			if _, omitted := call_defaults_next(p, &defaults); omitted do return service_borrow_opaque(scope, argument)
+
+			// A checked argument lookup visits each source argument at most once.
+			for current := call.b; current != parser.NO_NODE; current = file.ast.nodes[current].next {
+				entry := file.ast.nodes[current]
+				argument_steps += 1
+				if entry.kind == .Field_Init do argument_steps += len(node_tok_text(p, walk.file, entry.token))
+			}
+		}
+		signature := &p.types[p.symbols[target].type_id]
+		value := file.ast.nodes[argument]
+		operand := value.a if value.kind == .Field_Init else argument
+		matched := false
+		for parameter in u32(0)..<signature.field_count {
+			remaining := argument_steps
+			place, found := callback_argument(p, {walk.file, node}, target, parameter, &remaining)
+			if !found || place.node != operand do continue
+			if !service_borrow_enqueue(work, {procedure = target, .parameter, site = {walk.file, argument}}) do return false
+			matched = true
+			break
+		}
+		if !matched do return service_borrow_opaque(scope, argument)
+	}
+	return true
+}

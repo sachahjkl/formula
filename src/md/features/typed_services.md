@@ -123,6 +123,9 @@ Share immutable clocks and explicitly synchronized loggers. Recreate thread-loca
 Transfer exclusive transactions only with explicit ownership. Reject window access on a different thread.
 Require a proven join or owned transfer before a task can escape. An unknown lifetime prevents borrowing.
 Keep these checks local to service state; a general ownership system is a separate decision.
+Start borrow analysis at the receiver of each selected operation, including targets known only after specialization.
+Follow local aliases to a fixed point. Check each direct helper once per borrowed argument position, including recursive groups.
+An opaque callee cannot prove that the argument stays local. A scalar field read carries no borrow.
 
 ## Deterministic simulation
 
