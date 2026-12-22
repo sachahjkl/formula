@@ -18,9 +18,6 @@ source_edit :: #import "std:lang/source/edit"
 @(private)
 MAX_SOURCE_BYTES :: 0xffff_ffff
 
-@(private = "file")
-FROZEN_OPERATIONS_SLOT :: 4
-
 @(private)
 frozen_read_u32 :: proc(reader: ^bytes.Byte_Reader) -> (value: u32, ok: bool) {
 	data := bytes.read_bytes(reader, 4) or_return
@@ -168,24 +165,14 @@ frozen_make_portable :: proc(frozen: ^Frozen_Syntax, arena: ^memory.Arena) -> (o
 	return true
 }
 
-@(private = "file")
-FILES_PER_GROUP :: 64
-
-@(private)
-FILE_REFERENCE_SIZE :: blake3.DIGEST_SIZE + 4
-
-@(private = "file")
-FROZEN_TABLE_COUNT :: 5
-
-@(private = "file")
-PROGRAM_TABLES :: [FROZEN_TABLE_COUNT]codec.Metadata {.Configuration, .Modules, .Imports, .Resources, .Operations}
-
 // Keep the root small when only one file changes.
 @(private = "file")
-finish_record :: proc(builder: ^Frozen_Writer, kind: codec.Metadata, writer, root: ^bytes.Byte_Writer) -> bool {
-	key := append_metadata(builder, kind, writer.data[:writer.position]) or_return
+finish_record :: proc(builder: ^Frozen_Writer, kind: codec.Metadata, writer: ^bytes.Byte_Writer) -> bool {
+	data, key, failure := codec.encode_metadata(kind, writer.data[:writer.position], memory.allocator(builder.staging))
+	if failure != .None do return false
+	_ = frozen_append(builder, key, data, borrowed = true) or_return
 	writer.position = 0
-	return bytes.write_bytes(root, key)
+	return true
 }
 
 // A named amendment appends to the physical history. Only a private copy can replace a generation.
@@ -257,17 +244,15 @@ encode_frozen_syntax :: proc(frozen: ^Frozen_Syntax, arena: ^memory.Arena, reuse
 		}
 	}
 
-	groups      := (len(keys) + FILES_PER_GROUP - 1) / FILES_PER_GROUP
-	fields      := memory.growing_arena_allocate_bytes_uninitialized(&scratch, 4 + (len(PROGRAM_TABLES) + groups) * blake3.DIGEST_SIZE) or_return
-	root        := bytes.writer_make(fields)
+	table_start := builder.records.count
 	relocations := source.relocation_entries(frozen.relocations)
 	metadata    := memory.mark(&scratch)
 	writer      := frozen_metadata_writer(frozen, count, len(relocations), &scratch) or_return
 	graph       := &frozen.snapshot.graph
-	if !finish_record(&builder, .Configuration, &writer, &root) ||
-	!frozen_write_modules(&builder, &root, graph, &scratch) ||
-	!frozen_write_imports(&builder, &root, graph, &scratch) ||
-	!frozen_write_resources(&builder, &root, frozen.resources) ||
+	if !finish_record(&builder, .Configuration, &writer) ||
+	!frozen_write_modules(&builder, graph, &scratch) ||
+	!frozen_write_imports(&builder, graph, &scratch) ||
+	!frozen_write_resources(&builder, frozen.resources) ||
 	!bytes.write_u32_le(&writer, u32(len(frozen.splices))) do return
 
 	for change in frozen.splices {
@@ -288,27 +273,26 @@ encode_frozen_syntax :: proc(frozen: ^Frozen_Syntax, arena: ^memory.Arena, reuse
 		if !bytes.write_u64_le(&writer, entry.identity) || !bytes.write_u64_le(&writer, entry.location) do return nil, false
 	}
 
-	if !finish_record(&builder, .Operations, &writer, &root) || !bytes.write_u32_le(&root, u32(len(keys))) do return
+	if !finish_record(&builder, .Operations, &writer) do return
 
 	for key, index in keys {
-		if !bytes.write_bytes(&writer, key) do return
-		if frozen.single_file && !bytes.write_u32_le(&writer, slots[index]) do return
-		if (index + 1) % FILES_PER_GROUP == 0 || index + 1 == len(keys) {
-			if !finish_record(&builder, .File_Keys, &writer, &root) do return
+		slot := int(slots[index]) if frozen.single_file else -1
+		if !codec.write_file_reference(&writer, key, slot) do return
+		if (index + 1) % codec.FILES_PER_GROUP == 0 || index + 1 == len(keys) {
+			if !finish_record(&builder, .File_Keys, &writer) do return
 		}
 	}
 
-	if root.position != len(fields) do return
 	memory.reset(&scratch, metadata)
-	key := append_metadata(&builder, .Program, fields) or_return
+	tables := builder.records.data[table_start:builder.records.count]
+	encoded, key, failure := codec.encode_program_directory(tables, count, memory.allocator(&staging))
+	if failure != .None do return
+	_ = frozen_append(&builder, key, encoded, borrowed = true) or_return
 	if program_key != nil {
 		program_key^ = key
 		return nil, true
 	}
-	if !frozen.single_file {
-		entries := pack_entries(collections.array_to_slice(&builder.records), work) or_return
-		return pack.encode(entries, memory.arena_allocator(arena))
-	}
+	if !frozen.single_file do return pack.encode(collections.array_to_slice(&builder.records), memory.arena_allocator(arena))
 	if publication != nil && !workspace.append_head(&builder.records, publication^, work) do return
 	return frozen_finish(&builder, frozen.parent_data, string(frozen.parent_pin[:]), memory.arena_allocator(arena), append_digest, frozen.indexed)
 }
@@ -316,7 +300,7 @@ encode_frozen_syntax :: proc(frozen: ^Frozen_Syntax, arena: ^memory.Arena, reuse
 @(private = "file")
 frozen_metadata_writer :: proc(frozen: ^Frozen_Syntax, files, relocations: int, scratch: ^memory.Growing_Arena) -> (writer: bytes.Byte_Writer, ok: bool) {
 	operations := 12 + 17 * len(frozen.splices) + 8 * len(frozen.retired_tokens) + 16 * relocations
-	keys       := min(files, FILES_PER_GROUP) * FILE_REFERENCE_SIZE
+	keys       := min(files, codec.FILES_PER_GROUP) * codec.FILE_REFERENCE_SIZE
 	size       := max(operations, max(keys, 4 + len(frozen.folder)))
 	if size > codec.MAX_PAYLOAD_SIZE do return
 	// Retry only the variable configuration. No record borrows the buffer before it fits.
@@ -496,133 +480,17 @@ matching_records :: proc(records, expected: []pack.Entry) -> bool {
 	return true
 }
 
-// Each root key selects the next physical record of a fixed role.
-@(private = "file")
-metadata_payload :: proc(entry: pack.Entry, key: []u8, kind: codec.Metadata) -> (fields: []u8, ok: bool) {
-	if !bytes.equal(entry.key, key) do return
-	payload, failure := codec.decode_metadata(kind, entry.data, entry.key)
-	return payload, failure == .None
-}
-
-@(private = "file")
-program_directory :: proc(program: pack.Entry, total: int) -> (table_keys, group_keys: []u8, count, start: int, ok: bool) {
-	payload, failure := codec.decode_metadata(.Program, program.data, program.key)
-	if failure != .None do return
-	root      := bytes.reader_make(payload)
-	table_keys = bytes.read_bytes(&root, len(PROGRAM_TABLES) * blake3.DIGEST_SIZE) or_return
-	count      = int(frozen_read_u32(&root) or_return)
-	if count == 0 do return
-	groups := (count + FILES_PER_GROUP - 1) / FILES_PER_GROUP
-	start   = total - 1 - groups - len(PROGRAM_TABLES)
-	if start < 2 * count || bytes.reader_remaining(&root) != groups * blake3.DIGEST_SIZE do return
-	group_keys = bytes.read_bytes(&root, groups * blake3.DIGEST_SIZE) or_return
-	return table_keys, group_keys, count, start, true
-}
-
-// Check the order without loading file syntax or declaration payloads.
-@(private = "file")
-valid_file_record_roles :: proc(records: []database.Entry) -> bool {
-	last := len(records) - 1
-
-	for entry, index in records {
-		expected := codec.GRAPH_DECLARATION_KIND
-		switch last - index {
-		case 0: expected = u16(codec.Metadata.File)
-		case 1: expected = codec.SYNTAX_KIND
-		case 2: expected = codec.UNIT_KIND
-		}
-		kind, failure := codec.object_kind(entry.data, entry.key)
-		if failure != .None || kind != expected do return false
-	}
-
-	return true
-}
-
-// Check the catalog slots before reusing a program without loading it.
-valid_file_directory :: proc(entries: []database.Entry, files: int = -1) -> bool {
-	if len(entries) == 0 do return false
-	program := entries[len(entries) - 1]
-	tables, groups, count, start := program_directory({program.key, program.data}, len(entries)) or_return
-	if files != -1 && count != files do return false
-
-	for kind, index in PROGRAM_TABLES {
-		entry := entries[start + index]
-		key   := tables[index * blake3.DIGEST_SIZE:][:blake3.DIGEST_SIZE]
-		_      = metadata_payload({entry.key, entry.data}, key, kind) or_return
-	}
-
-	previous := -1
-
-	for entry, group in entries[start + len(PROGRAM_TABLES):len(entries) - 1] {
-		key    := groups[group * blake3.DIGEST_SIZE:][:blake3.DIGEST_SIZE]
-		fields := metadata_payload({entry.key, entry.data}, key, .File_Keys) or_return
-		if len(fields) != min(count - group * FILES_PER_GROUP, FILES_PER_GROUP) * FILE_REFERENCE_SIZE do return false
-
-		for offset := 0; offset < len(fields); offset += FILE_REFERENCE_SIZE {
-			slot := int(bytes.unchecked_get_u32_le(fields[offset + blake3.DIGEST_SIZE:]))
-			if slot <= previous + 1 || slot >= start || !bytes.equal(entries[slot].key, fields[offset:offset + blake3.DIGEST_SIZE]) do return false
-			if !valid_file_record_roles(entries[previous + 1:slot + 1]) do return false
-			previous = slot
-		}
-	}
-
-	return previous == start - 1
-}
-
-// The index authenticates the root key. Each typed decoder authenticates the next reference.
-// The path and syntax borrow the caller's arena.
-selected_syntax :: proc(index: ^database.Selective, number: int, arena: ^memory.Arena) -> (path: string, value: source.Syntax, ok: bool) {
-	allocator := memory.arena_allocator(arena)
-	total     := index.count
-	program   := database.read_selected(index, total - 1, allocator) or_return
-	if program.key != index.root do return
-	role, role_error := codec.object_kind(program.data, program.key)
-	if role_error != .None do return
-	if role == codec.WORKSPACE_KIND {
-		state, failure := codec.decode_workspace(program.data, program.key)
-		if failure != .None do return
-		revision_slot := total - 2 - int(state.draft != (blake3.Digest {}))
-		if revision_slot <= 0 do return
-		record := database.read_selected(index, revision_slot, allocator) or_return
-		if record.key != state.head do return
-		revision := codec.decode_revision(record.data, state.head) or_return
-		slot     := workspace.program_slot(total, state, revision) or_return
-		total     = slot + 1
-		program   = database.read_selected(index, total - 1, allocator) or_return
-		if program.key != state.program do return
-	}
-	_, groups, count, start := program_directory({program.key, program.data}, total) or_return
-	if number < 1 || number > count do return
-	group  := (number - 1) / FILES_PER_GROUP
-	entry  := database.read_selected(index, start + len(PROGRAM_TABLES) + group, allocator) or_return
-	key    := groups[group * blake3.DIGEST_SIZE:][:blake3.DIGEST_SIZE]
-	fields := metadata_payload({entry.key, entry.data}, key, .File_Keys) or_return
-	if len(fields) != min(count - group * FILES_PER_GROUP, FILES_PER_GROUP) * FILE_REFERENCE_SIZE do return
-	reference := fields[((number - 1) % FILES_PER_GROUP) * FILE_REFERENCE_SIZE:][:FILE_REFERENCE_SIZE]
-	slot      := int(bytes.unchecked_get_u32_le(reference[blake3.DIGEST_SIZE:]))
-	if slot < 1 || slot >= start do return
-	file := database.read_selected(index, slot, allocator) or_return
-	if !bytes.equal(file.key, reference[:blake3.DIGEST_SIZE]) do return
-	metadata, failure := codec.decode_file(file.data, file.key, allocator, int(MAX_COMPILER_THREADS))
-	if failure != .None do return
-	syntax := database.read_selected(index, slot - 1, allocator) or_return
-	if syntax.key != metadata.syntax do return
-	value, failure = codec.decode_syntax(syntax.data, metadata.syntax, allocator)
-	if failure != .None || value.origin != u32(number) || len(value.tokens) > int(value.source_length) + 1 do return
-	return metadata.path, value, true
-}
-
 // Read the journal without decoding source files. The caller verifies the workspace history.
 read_database_journal :: proc(data: []u8, pin: string, allocator: Allocator) -> (splices: []source_edit.Splice, ok: bool) {
 	records := database.open_ordered_hex(data, pin, allocator) or_return
 	defer memory.free_slice(records, allocator)
 	program, _ := workspace.open_catalog(records) or_return
-	root       := program[len(program) - 1]
-	keys, _, _, start := program_directory({root.key, root.data}, len(program)) or_return
-	entry  := program[start + FROZEN_OPERATIONS_SLOT]
-	key    := keys[FROZEN_OPERATIONS_SLOT * blake3.DIGEST_SIZE:][:blake3.DIGEST_SIZE]
-	fields := metadata_payload({entry.key, entry.data}, key, .Operations) or_return
-	reader := bytes.reader_make(fields)
+	directory  := codec.program_directory(program[len(program) - 1], len(program)) or_return
+	slot       := codec.PROGRAM_OPERATIONS_SLOT
+	entry      := program[directory.table_start + slot]
+	key        := directory.table_keys[slot * blake3.DIGEST_SIZE:][:blake3.DIGEST_SIZE]
+	fields     := codec.metadata_payload(entry, key, .Operations) or_return
+	reader     := bytes.reader_make(fields)
 	return frozen_read_splices(&reader, allocator)
 }
 
@@ -657,42 +525,44 @@ decode_frozen :: proc(data: []u8, pin: string, allocator: Allocator, retain_reco
 	scratch := memory.growing_arena_make(os.page_allocator())
 	defer memory.growing_arena_destroy(&scratch)
 	head: workspace.Head
-	workers := int(program.thread_count) if program != nil else 1
-	records := frozen_entries(data, pin, memory.allocator(&scratch), &head, indexed, workers) or_return
-	table_keys, group_keys, count, start := program_directory(records[len(records) - 1], len(records)) or_return
-	records = records[:len(records) - 1]
-	tables: [FROZEN_TABLE_COUNT]bytes.Byte_Reader
+	workers   := int(program.thread_count) if program != nil else 1
+	records   := frozen_entries(data, pin, memory.allocator(&scratch), &head, indexed, workers) or_return
+	directory := codec.program_directory(records[len(records) - 1], len(records)) or_return
+	table_keys, count, start := directory.table_keys, directory.file_count, directory.table_start
+	records  = records[:len(records) - 1]
+	entries := records[start:][:len(codec.PROGRAM_TABLES)]
+	configuration_fields, operation_fields: []u8
 
-	entries := records[start:][:len(PROGRAM_TABLES)]
-
-	for kind, index in PROGRAM_TABLES {
+	for kind, index in codec.PROGRAM_TABLES {
 		key := table_keys[index * blake3.DIGEST_SIZE:][:blake3.DIGEST_SIZE]
-		// The typed decoders verify these objects after loading the configuration.
-		if kind == .Modules || kind == .Imports || kind == .Resources {
+		switch kind {
+		case .Configuration:
+			configuration_fields = codec.metadata_payload(entries[index], key, kind) or_return
+		case .Operations:
+			operation_fields = codec.metadata_payload(entries[index], key, kind) or_return
+		case .Modules, .Imports, .Resources:
+			// The typed decoders verify these objects after loading the configuration.
 			if !bytes.equal(entries[index].key, key) do return
-			continue
+		case:
+			return
 		}
-		fields       := metadata_payload(entries[index], key, kind) or_return
-		tables[index] = bytes.reader_make(fields)
 	}
 
 	single_file := indexed != nil || database.is_database(data)
-	width       := FILE_REFERENCE_SIZE if single_file else blake3.DIGEST_SIZE
+	width       := codec.FILE_REFERENCE_SIZE if single_file else blake3.DIGEST_SIZE
 	keys        := memory.growing_arena_allocate_bytes_uninitialized(&scratch, count * width) or_return
 	cursor      := 0
 
-	for entry, group in records[start + len(PROGRAM_TABLES):] {
-		key    := group_keys[group * blake3.DIGEST_SIZE:][:blake3.DIGEST_SIZE]
-		fields := metadata_payload(entry, key, .File_Keys) or_return
-		if len(fields) != min(len(keys) - cursor, FILES_PER_GROUP * width) do return
+	for entry, group in records[start + len(codec.PROGRAM_TABLES):] {
+		fields := codec.file_group_payload(directory, entry, group, single_file) or_return
 		cursor += copy(keys[cursor:], fields)
 	}
 
-	records = records[:start]
-	reader := tables[0]
-	folder := frozen_read_text(&reader) or_return
+	records        = records[:start]
+	configuration := bytes.reader_make(configuration_fields)
+	folder        := frozen_read_text(&configuration) or_return
 	if !path_is_absolute(folder) do return {}, false
-	graph := frozen_read_configuration(&reader, allocator) or_return
+	graph := frozen_read_configuration(&configuration, allocator) or_return
 	if !frozen_read_modules(entries[1], &graph, allocator, &scratch) ||
 	!frozen_read_imports(entries[2], &graph, allocator, &scratch) do return
 	files, allocation := memory.make_slice_non_zeroed(Source_File, count, allocator)
@@ -700,21 +570,21 @@ decode_frozen :: proc(data: []u8, pin: string, allocator: Allocator, retain_reco
 	graph.files = files
 	resources, resource_error := codec.decode_resources(entries[3].data, entries[3].key, allocator)
 	if resource_error != .None do return
-	reader   = tables[FROZEN_OPERATIONS_SLOT]
-	splices := frozen_read_splices(&reader, allocator) or_return
-	retired_tokens := frozen_graph_table(u64, &reader, allocator, 8) or_return
+	operations     := bytes.reader_make(operation_fields)
+	splices        := frozen_read_splices(&operations, allocator) or_return
+	retired_tokens := frozen_graph_table(u64, &operations, allocator, 8) or_return
 
-	for &id in retired_tokens do id = frozen_read_u64(&reader) or_return
+	for &id in retired_tokens do id = frozen_read_u64(&operations) or_return
 
-	relocations := frozen_graph_table(source.Relocation, &reader, allocator, 16) or_return
+	relocations := frozen_graph_table(source.Relocation, &operations, allocator, 16) or_return
 	defer if !ok do memory.free_slice(relocations, allocator)
 
 	for &entry in relocations {
-		entry.identity = frozen_read_u64(&reader) or_return
-		entry.location = frozen_read_u64(&reader) or_return
+		entry.identity = frozen_read_u64(&operations) or_return
+		entry.location = frozen_read_u64(&operations) or_return
 	}
 
-	if bytes.reader_remaining(&reader) != 0 do return {}, false
+	if bytes.reader_remaining(&operations) != 0 do return {}, false
 	result = {snapshot = {.graph}, .resources, .folder, .splices, .retired_tokens, .head}
 	if indexed != nil {
 		result.single_file = true
@@ -752,9 +622,9 @@ decode_frozen :: proc(data: []u8, pin: string, allocator: Allocator, retain_reco
 			if len(records) == 0 do return {}, false
 			pending   := records
 			entry     := records[len(records) - 1]
-			reference := keys[index * width:remaining * width]
-			if !bytes.equal(entry.key, reference[:blake3.DIGEST_SIZE]) do return {}, false
-			if single_file && int(bytes.unchecked_get_u32_le(reference[blake3.DIGEST_SIZE:])) != len(records) - 1 do return {}, false
+			key, slot := codec.file_reference(keys[index * width:remaining * width])
+			if !bytes.equal(entry.key, key) do return {}, false
+			if single_file && slot != len(records) - 1 do return {}, false
 			if reuse && matching_records(records, base.file_records[index]) {
 				graph.files[index] = base.snapshot.graph.files[index]
 				records = records[:len(records) - len(base.file_records[index])]

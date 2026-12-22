@@ -1,0 +1,155 @@
+#module workspace
+
+#import "std:bytes"
+#import "std:hash/blake3"
+#import "std:lang/source"
+#import "std:lang/source/codec"
+#import "std:memory"
+#import "std:storage/database"
+#import "std:strings"
+
+// Check the table keys and roles, then check that the ordered file references partition
+// the file records by role. Pass an authenticated FMDB program prefix from open_catalog.
+// Pass -1 to accept any file count. This check does not decode file payloads.
+//
+// ```formula
+// #module example
+//
+// #import "std:lang/source/workspace"
+// #import "std:memory"
+// #import "std:storage/database"
+//
+// check_catalog :: proc(data: []u8, digest: string, allocator: Allocator) -> bool {
+// 	records := database.open_ordered_hex(data, digest, allocator) or_return
+// 	defer memory.free_slice(records, allocator)
+// 	program, _ := workspace.open_catalog(records) or_return
+// 	return workspace.valid_file_directory(program)
+// }
+//
+// main :: proc() -> int {
+// 	assert(!check_catalog(nil, "", context.allocator))
+// 	return 0
+// }
+// ```
+valid_file_directory :: proc(entries: []database.Entry, files: int = -1) -> bool {
+	if len(entries) == 0 do return false
+	directory := codec.program_directory(entries[len(entries) - 1], len(entries)) or_return
+	if files != -1 && directory.file_count != files do return false
+	start := directory.table_start
+
+	for kind, index in codec.PROGRAM_TABLES {
+		key := directory.table_keys[index * blake3.DIGEST_SIZE:][:blake3.DIGEST_SIZE]
+		_    = codec.metadata_payload(entries[start + index], key, kind) or_return
+	}
+
+	first := 0
+
+	for entry, group in entries[start + len(codec.PROGRAM_TABLES):len(entries) - 1] {
+		fields := codec.file_group_payload(directory, entry, group, true) or_return
+
+		for offset := 0; offset < len(fields); offset += codec.FILE_REFERENCE_SIZE {
+			key, slot := codec.file_reference(fields[offset:][:codec.FILE_REFERENCE_SIZE])
+			if slot <= first || slot >= start || !bytes.equal(entries[slot].key, key) do return false
+			if !codec.valid_file_record_roles(entries[first:slot + 1]) do return false
+			first = slot + 1
+		}
+	}
+
+	return first == start
+}
+
+// Read the path and syntax for a one-based file number from an authenticated FMDB index.
+// This checks the selected references and their digests. It does not check other files or workspace history.
+// On success, release path with memory.free_string and syntax with codec.destroy_syntax.
+// Both use allocator and remain valid after closing the file. On failure, both results are empty.
+//
+// ```formula
+// #module example
+//
+// #import "std:lang/source/codec"
+// #import "std:lang/source/workspace"
+// #import "std:memory"
+// #import "std:os"
+// #import "std:storage/database"
+//
+// inspect :: proc(file: os.File, length: int, index_digest: string, allocator: Allocator) -> bool {
+// 	index := database.open_selective(file, length, index_digest, allocator) or_return
+// 	defer database.destroy_selective(&index, allocator)
+// 	path, syntax := workspace.selected_syntax(&index, 1, allocator) or_return
+// 	defer memory.free_string(path, allocator)
+// 	defer codec.destroy_syntax(&syntax, allocator)
+// 	return os.write_standard_output(path) && os.write_standard_output("\n")
+// }
+//
+// main :: proc() -> int {
+// 	args, error := os.command_line_arguments()
+// 	if error != .None do return 1
+// 	if len(args) < 3 do return 0
+// 	file, open_error := os.open(args[1], {.Read})
+// 	if open_error != .None do return 1
+// 	defer _ = os.close(file)
+// 	length, size_error := os.file_size(file)
+// 	if size_error != .None do return 1
+// 	return 0 if inspect(file, int(length), args[2], os.heap_allocator()) else 1
+// }
+// ```
+selected_syntax :: proc(index: ^database.Selective, number: int, allocator: Allocator) -> (path: string, value: source.Syntax, ok: bool) {
+	if index == nil || index.count <= 0 || number <= 0 || allocator.procedure == nil do return
+	key, slot := selected_file_reference(index, number, allocator) or_return
+	file      := database.read_selected(index, slot, allocator) or_return
+	defer memory.free_slice(file.data, allocator)
+	if file.key != key do return
+	metadata, failure := codec.decode_file(file.data, key, allocator)
+	if failure != .None do return
+	defer codec.destroy_file(&metadata, allocator)
+	syntax := database.read_selected(index, slot - 1, allocator) or_return
+	defer memory.free_slice(syntax.data, allocator)
+	if syntax.key != metadata.syntax do return
+	decoded, syntax_error := codec.decode_syntax(syntax.data, metadata.syntax, allocator)
+	if syntax_error != .None do return
+	defer if !ok do codec.destroy_syntax(&decoded, allocator)
+	if decoded.origin != u32(number) || len(decoded.tokens) > int(decoded.source_length) + 1 do return
+	owned_path, allocation := strings.clone(metadata.path, allocator)
+	if allocation != .None do return
+	return owned_path, decoded, true
+}
+
+@(private = "file")
+selected_file_reference :: proc(index: ^database.Selective, number: int, allocator: Allocator) -> (key: blake3.Digest, slot: int, ok: bool) {
+	root := database.read_selected(index, index.count - 1, allocator) or_return
+	defer memory.free_slice(root.data, allocator)
+	if root.key != index.root do return
+	role, failure := codec.object_kind(root.data, root.key)
+	if failure != .None do return
+	program := root
+	total   := index.count
+	defer if total != index.count do memory.free_slice(program.data, allocator)
+	if role == codec.WORKSPACE_KIND {
+		state, state_error := codec.decode_workspace(root.data, root.key)
+		if state_error != .None || state.previous == root.key do return
+		revision_slot := total - 2 - int(state.draft != (blake3.Digest {}))
+		if revision_slot <= 0 do return
+		revision: codec.Revision
+		{
+			record := database.read_selected(index, revision_slot, allocator) or_return
+			defer memory.free_slice(record.data, allocator)
+			if record.key != state.head do return
+			revision = codec.decode_revision(record.data, state.head) or_return
+		}
+		position := program_slot(total, state, revision) or_return
+		program   = database.read_selected(index, position, allocator) or_return
+		total     = position + 1
+		if program.key != state.program do return
+	}
+	directory := codec.program_directory(program, total) or_return
+	if number > directory.file_count do return
+	group := (number - 1) / codec.FILES_PER_GROUP
+	entry := database.read_selected(index, directory.table_start + len(codec.PROGRAM_TABLES) + group, allocator) or_return
+	defer memory.free_slice(entry.data, allocator)
+	fields := codec.file_group_payload(directory, entry, group, true) or_return
+	offset := ((number - 1) % codec.FILES_PER_GROUP) * codec.FILE_REFERENCE_SIZE
+	digest, file_slot := codec.file_reference(fields[offset:][:codec.FILE_REFERENCE_SIZE])
+	if file_slot < 1 || file_slot >= directory.table_start do return
+	_ = copy(key[:], digest)
+	return key, file_slot, true
+}

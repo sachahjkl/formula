@@ -1,0 +1,319 @@
+#module source_workspace_directory
+
+#import "std:bytes"
+#import "std:hash/blake3"
+#import "std:lang/source"
+#import "std:lang/source/codec"
+#import "std:lang/source/workspace"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:storage"
+#import "std:storage/database"
+#import "std:storage/pack"
+#import "std:testing"
+
+TABLE_BYTES :: 5 * blake3.DIGEST_SIZE
+FILE\  _COUNT :: 65
+CHUNK\ _COUNT :: 17
+FILE_PATH :: "fixture.fm"
+
+seal_metadata :: proc(test: ^testing.T, role: codec.Metadata, payload: []u8, allocator: Allocator) -> storage.Entry {
+	encoded, digest, failure := codec.encode_metadata(role, payload, allocator)
+	testing.expect_value(test, failure, .None)
+	return {digest, encoded}
+}
+
+// Build a directory independently of the compiler writer and the codec's layout constants.
+fixture :: proc(test: ^testing.T, records: []storage.Entry, count: int, allocator: Allocator) -> (entries: []storage.Entry, ok: bool) {
+	root: [TABLE_BYTES + 4 + 2 * blake3.DIGEST_SIZE]u8
+	keys: [64 * 36]u8
+	procedures: [CHUNK_COUNT][]source.Procedure_Record
+	procedure := source.Procedure_Record.[{declaration = 1}]
+
+	for &chunk in procedures do chunk = procedure[:]
+
+	tokens := source.Syntax_Token.[{category = .End_Of_File}]
+	nodes  := source.Syntax_Node.[{category = .Invalid}, {identity = 1, category = .File}]
+
+	for index in 0..<count {
+		syntax, syntax_key, syntax_error := codec.encode_syntax({
+				origin = u32(index + 1), root = 1, tokens = tokens[:], nodes = nodes[:],
+			}, allocator)
+		if !testing.expect_value(test, syntax_error, .None) do return
+		fields := source.File_Metadata {
+			path = FILE_PATH, syntax = syntax_key, prepared_procedures = procedures[:],
+		}
+		file, file_key, file_error := codec.encode_file(fields, allocator)
+		if !testing.expect_value(test, file_error, .None) do return
+		records[2 * index]     = {syntax_key, syntax}
+		records[2 * index + 1] = {file_key, file}
+		offset := (index % 64) * 36
+		_       = copy(keys[offset:][:32], file_key[:])
+		bytes.unchecked_put_u32_le(keys[offset + 32:], u32(2 * index + 1))
+		if index % 64 == 63 || index + 1 == count {
+			group := index / 64
+			entry := seal_metadata(test, .File_Keys, keys[:offset + 36], allocator)
+			records[2 * count + 5 + group] = entry
+			_ = copy(root[TABLE_BYTES + 4 + group * 32:][:32], entry.key[:])
+		}
+	}
+
+	for role, index in codec.Metadata.[.Configuration, .Modules, .Imports, .Resources, .Operations] {
+		payload := u8.[1]
+		entry   := seal_metadata(test, role, payload[:], allocator)
+		records[2 * count + index] = entry
+		_ = copy(root[index * 32:][:32], entry.key[:])
+	}
+
+	bytes.unchecked_put_u32_le(root[TABLE_BYTES:], u32(count))
+	groups       := (count + 63) / 64
+	last         := 2 * count + 5 + groups
+	records[last] = seal_metadata(test, .Program, root[:TABLE_BYTES + 4 + groups * 32], allocator)
+	return records[:last + 1], true
+}
+
+@(test)
+catalog_shape_and_roles :: proc(test: ^testing.T) {
+	backing: [32 << 10]u8
+	arena     := memory.arena_make(backing[:])
+	allocator := memory.arena_allocator(&arena)
+	records: [11]storage.Entry
+	entries, created := fixture(test, records[:], 2, allocator)
+	if !created do return
+	directory, decoded := codec.program_directory(entries[10], len(entries))
+	if !testing.expect(test, decoded && directory.table_start == 4 && directory.file_count == 2) do return
+	encoded, digest, encoding_error := codec.encode_program_directory(entries[4:10], 2, allocator)
+	if !testing.expect(test, encoding_error == .None && digest == entries[10].key && bytes.equal(encoded, entries[10].data)) do return
+	testing.expect(test, workspace.valid_file_directory(entries, 2))
+	testing.expect(test, !workspace.valid_file_directory(entries, 1))
+	testing.expect(test, !workspace.valid_file_directory(nil))
+
+	original_table := entries[4]
+	entries[4]      = entries[5]
+	testing.expect(test, !workspace.valid_file_directory(entries), "Reject a table from the wrong slot")
+	entries[4] = original_table
+
+	corrupt, cloned := memory.arena_clone_bytes(&arena, original_table.data)
+	if !testing.expect(test, cloned) do return
+	corrupt[len(corrupt) - 1] = corrupt[len(corrupt) - 1] ~ 1
+	entries[4].data = corrupt
+	testing.expect(test, !workspace.valid_file_directory(entries), "Reject a payload under its previous key")
+	entries[4] = original_table
+
+	original_syntax := entries[0]
+	entries[0]       = entries[5]
+	testing.expect(test, !workspace.valid_file_directory(entries), "Reject a non-syntax role in the file range")
+	entries[0] = original_syntax
+
+	root, failure := codec.decode_metadata(.Program, entries[10].data, entries[10].key)
+	if !testing.expect_value(test, failure, .None) do return
+	root_copy, copied := memory.arena_clone_bytes(&arena, root)
+	if !testing.expect(test, copied) do return
+
+	for bound in int.[-1, 0, len(entries) - 1] {
+		_, accepted := codec.program_directory(entries[10], bound)
+		testing.expect(test, !accepted, "Reject a program prefix too short for the file count")
+	}
+
+	truncated   := seal_metadata(test, .Program, root_copy[:len(root_copy) - 1], allocator)
+	_, accepted := codec.program_directory(truncated, len(entries))
+	testing.expect(test, !accepted, "Reject a truncated directory with a valid digest")
+
+	for count in u32.[0, 0xffff_ffff] {
+		bytes.unchecked_put_u32_le(root_copy[TABLE_BYTES:], count)
+		wrong_size  := seal_metadata(test, .Program, root_copy, allocator)
+		_, accepted := codec.program_directory(wrong_size, len(entries))
+		testing.expect(test, !accepted, "Reject counts outside the bounds of the prefix")
+	}
+
+	bytes.unchecked_put_u32_le(root_copy[TABLE_BYTES:], 2)
+
+	group, group_ok := codec.file_group_payload(directory, entries[9], 0, true)
+	if !testing.expect(test, group_ok) do return
+	group_copy, copied := memory.arena_clone_bytes(&arena, group)
+	if !testing.expect(test, copied) do return
+	original_group := entries[9]
+
+	for slot in u32.[0, 4, 0xffff_ffff, 1] {
+		bytes.unchecked_put_u32_le(group_copy[68:], slot)
+		entries[9] = seal_metadata(test, .File_Keys, group_copy, allocator)
+		_ = copy(root_copy[TABLE_BYTES + 4:], entries[9].key[:])
+		entries[10] = seal_metadata(test, .Program, root_copy, allocator)
+		testing.expect(test, !workspace.valid_file_directory(entries), "Reject an out-of-range or repeated slot")
+	}
+
+	bytes.unchecked_put_u32_le(group_copy[68:], 3)
+	group_copy[36] = group_copy[36] ~ 1
+
+	for length in int.[len(group_copy), len(group_copy) - 1] {
+		entries[9] = seal_metadata(test, .File_Keys, group_copy[:length], allocator)
+		_ = copy(root_copy[TABLE_BYTES + 4:], entries[9].key[:])
+		entries[10] = seal_metadata(test, .Program, root_copy, allocator)
+		testing.expect(test, !workspace.valid_file_directory(entries), "Reject the wrong file key or a short group")
+	}
+
+	entries[9] = original_group
+	entries[4] = entries[5]
+	_ = copy(root_copy[:32], entries[4].key[:])
+	_ = copy(root_copy[TABLE_BYTES + 4:], entries[9].key[:])
+	entries[10] = seal_metadata(test, .Program, root_copy, allocator)
+	testing.expect(test, !workspace.valid_file_directory(entries), "Reject a wrong table role even if its key matches")
+}
+
+@(test)
+file_reference_layout :: proc(test: ^testing.T) {
+	key := blake3.hash_string("file")
+	pack_bytes: [32]u8
+	writer := bytes.writer_make(pack_bytes[:])
+	if !testing.expect(test, codec.write_file_reference(&writer, key) && writer.position == len(pack_bytes)) do return
+	decoded, slot := codec.file_reference(pack_bytes[:])
+	testing.expect(test, bytes.equal(decoded, key) && slot == -1)
+	writer.position = 0
+	testing.expect(test, !codec.write_file_reference(&writer, key, 1) && writer.position == 0)
+	database_bytes: [36]u8
+	writer = bytes.writer_make(database_bytes[:])
+	if !testing.expect(test, codec.write_file_reference(&writer, key, 0x1234_5678)) do return
+	little_endian := u8.[0x78, 0x56, 0x34, 0x12]
+	testing.expect(test, bytes.equal(database_bytes[32:], little_endian[:]))
+	decoded, slot = codec.file_reference(database_bytes[:])
+	testing.expect(test, bytes.equal(decoded, key) && slot == 0x1234_5678)
+}
+
+@(test)
+storage_entries_share_identity :: proc(test: ^testing.T) {
+	#assert(typeid_of(pack.Entry) == typeid_of(storage.Entry))
+	#assert(typeid_of(database.Entry) == typeid_of(storage.Entry))
+	backing: [8 << 10]u8
+	arena     := memory.arena_make(backing[:])
+	allocator := memory.arena_allocator(&arena)
+	payload   := u8.[41, 42]
+	records   := database.Entry.[{blake3.hash_bytes(payload[:]), payload[:]}]
+	packed, encoded := pack.encode(records[:], allocator)
+	if !testing.expect(test, encoded) do return
+	pin := blake3.digest_hex(blake3.hash_bytes(packed))
+	from_pack, opened := pack.open_ordered_hex(packed, string(pin[:]), allocator)
+	if !testing.expect(test, opened) do return
+	stored, encoded := database.encode(from_pack, allocator)
+	if !testing.expect(test, encoded) do return
+	digest := blake3.digest_hex(blake3.hash_bytes(stored))
+	from_database, opened := database.open_ordered_hex(stored, string(digest[:]), allocator)
+	if !testing.expect(test, opened) do return
+	repacked, encoded := pack.encode(from_database, allocator)
+	if !testing.expect(test, encoded && bytes.equal(repacked, packed)) do return
+	database_view: []database.Entry = from_pack
+	pack\   _view: []pack.Entry     = from_database
+	testing.expect(test, raw_data(database_view) == raw_data(from_pack) && raw_data(pack_view) == raw_data(from_database))
+	testing.expect(test, raw_data(database_view[0].data) == raw_data(from_pack[0].data) &&
+		raw_data(pack_view[0].data) == raw_data(from_database[0].data))
+}
+
+Allocation_Limit :: struct {
+	tracker: ^memory.Tracking_Allocator,
+	remaining, wrong_sizes: int,
+}
+
+limit_allocations :: proc(data: rawptr, mode: memory.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, location: Source_Place) -> ([]u8, memory.Allocator_Error) {
+	state := (^Allocation_Limit)(data)
+	if mode == .Allocate || mode == .Allocate_Non_Zeroed {
+		if state.remaining == 0 do return nil, .Out_Of_Memory
+		state.remaining -= 1
+	}
+	if mode == .Free && old_memory != nil {
+		for slot in state.tracker.slots {
+			if slot.memory != old_memory do continue
+			if slot.size != old_size do state.wrong_sizes += 1
+			break
+		}
+	}
+	tracked  := memory.tracking_allocator(state.tracker)
+	callback := transmute(memory.Allocator_Proc) tracked.procedure
+	return callback(tracked.data, mode, size, alignment, old_memory, old_size, location)
+}
+
+check_allocation_limits :: proc(test: ^testing.T, index: ^database.Selective) {
+	heap    := os.heap_allocator()
+	tracker := memory.tracking_allocator_make(heap, heap)
+	defer memory.tracking_allocator_destroy(&tracker)
+	state     := Allocation_Limit {tracker = &tracker}
+	allocator := Allocator {procedure = transmute(rawptr) limit_allocations, data = &state}
+
+	for limit in 0..<64 {
+		state.remaining         = limit
+		name, syntax, selected := workspace.selected_syntax(index, FILE_COUNT, allocator)
+		if selected {
+			testing.expect(test, name == FILE_PATH && syntax.origin == FILE_COUNT)
+			testing.expect_value(test, tracker.live_count, 3)
+			testing.expect_value(test, tracker.live_bytes, len(name) + len(syntax.tokens) * size_of(source.Syntax_Token) + len(syntax.nodes) * size_of(source.Syntax_Node))
+			codec.destroy_syntax(&syntax, allocator)
+			memory.free_string(name, allocator)
+		} else {
+			testing.expect(test, name == "" && syntax.origin == 0 && syntax.nodes == nil && syntax.tokens == nil)
+		}
+		if !testing.expectf(test, tracker.live_count == 0 && tracker.bad_free_count == 0 && state.wrong_sizes == 0,
+			"Allocation limit {}: {} live allocations, {} bad frees, {} wrong sizes",
+			limit, tracker.live_count, tracker.bad_free_count, state.wrong_sizes) do return
+		if selected do return
+	}
+
+	testing.expect(test, false, "The selective read must finish within the allocation bound")
+}
+
+@(test)
+select_file_groups_and_workspace :: proc(test: ^testing.T) {
+	backing: [512 << 10]u8
+	arena     := memory.arena_make(backing[:])
+	allocator := memory.arena_allocator(&arena)
+	records: [FILE_COUNT * 2 + 5 + 2 + 1 + 2]storage.Entry
+	program, created := fixture(test, records[:], FILE_COUNT, allocator)
+	if !created do return
+	if !testing.expect(test, workspace.valid_file_directory(program, FILE_COUNT)) do return
+	program_key := program[len(program) - 1].key
+	revision_buffer: [codec.MAX_REVISION_BYTES]u8
+	revision, revision_key, encoded := codec.encode_revision({snapshot = program_key}, revision_buffer[:])
+	if !testing.expect(test, encoded) do return
+	state, state_key, failure := codec.encode_workspace({program = program_key, head = revision_key}, allocator)
+	if !testing.expect_value(test, failure, .None) do return
+	records[len(program)]     = {revision_key, revision}
+	records[len(program) + 1] = {state_key, state}
+	folder, folder_error     := os.make_directory_temp("", "formula-select-program-*", allocator)
+	if !testing.expect_value(test, folder_error, .None) do return
+	defer _ = os.remove_all(folder)
+	destination := path.join(folder, "program.fms", allocator = allocator)
+
+	for version in 0..<3 {
+		corrupt := version == 2
+		entries := program if version == 0 else records[:]
+		if corrupt {
+			// The catalog and index pin are correct. Only the chosen syntax payload is damaged.
+			slot := 2 * (FILE_COUNT - 1)
+			damaged, cloned := memory.arena_clone_bytes(&arena, entries[slot].data)
+			if !testing.expect(test, cloned) do return
+			damaged[len(damaged) - 1] = damaged[len(damaged) - 1] ~ 1
+			entries[slot].data        = damaged
+		}
+		data, valid := database.encode(entries, allocator)
+		if !testing.expect(test, valid) do return
+		digest, verified := database.index_digest(data)
+		if !testing.expect(test, verified) do return
+		pin := blake3.digest_hex(digest)
+		if !testing.expect_value(test, os.write_entire_file(destination, data), .None) do return
+		file, file_error := os.open(destination, {.Read})
+		if !testing.expect_value(test, file_error, .None) do return
+		defer _ = os.close(file)
+		index, opened := database.open_selective(file, len(data), string(pin[:]), allocator)
+		if !testing.expect(test, opened) do return
+		defer database.destroy_selective(&index, allocator)
+
+		for number in int.[-1, 0, 1, 64, 65, 66] {
+			name, syntax, selected := workspace.selected_syntax(&index, number, allocator)
+			defer codec.destroy_syntax(&syntax, allocator)
+			defer memory.free_string(name, allocator)
+			expected := number > 0 && number <= FILE_COUNT && (!corrupt || number != FILE_COUNT)
+			if !testing.expect_value(test, selected, expected) do return
+			if selected do testing.expect(test, name == FILE_PATH && syntax.origin == u32(number))
+		}
+
+		if !corrupt do check_allocation_limits(test, &index)
+	}
+}

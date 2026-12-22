@@ -118,6 +118,27 @@ Keep both prototype paths working until the replacement passes the consumers bel
 Do not ship a permanent second profile, compatibility alias, fallback parser or migration layer. Regenerate test captures from their sources before the cut.
 A text import without a saved identity map starts a new lineage. It cannot recover old IDs or divergent history.
 
+### Program directory and selective reads
+
+The program directory has the same layout in both containers. Its keys name five ordered tables and groups of up to 64 files.
+Each group stores file keys. FMDB also stores each file record's catalog slot, immediately after its key.
+Keep directory encoding, role order and key checks in `std:lang/source/codec`.
+The writer collects the ordered metadata and file groups before encoding their keys in the directory.
+The full graph adapter, the selective reader and the journal reader use one directory decoder.
+The directory view borrows the authenticated program object. It does not allocate or access a database.
+The full graph adapter checks all five table keys. It reads configuration and operations separately.
+The typed decoders verify the modules, imports and resources after the adapter reads the configuration.
+
+`std:lang/source/workspace` checks the slot order and file record roles in an authenticated FMDB catalog.
+Its selective reader follows the pinned root to one key group, file record and syntax object.
+It validates each payload it uses. It does not validate unrelated files or verify workspace history.
+The reader releases its temporary records and file tables, even if an allocation fails.
+The caller owns the returned path and syntax. Neither borrows the index or the file.
+Compiler limits on prepared procedure chunks belong to the full graph adapter.
+
+The pack and database aliases name one `std:storage.Entry` type. Their ordered entry slices pass directly to either API.
+An entry carries a key and payload view. The container API determines who owns the payload.
+
 ## Measuring a local edit
 
 Separate the editor index from the build of the checked graph. The editor visits every eligible body and records bindings on one thread.

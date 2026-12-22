@@ -1,0 +1,142 @@
+#module codec
+
+#import "std:bytes"
+#import "std:hash/blake3"
+#import "std:memory"
+#import "std:storage"
+
+// The five table records follow the file records in this order.
+PROGRAM_TABLES :: [5]Metadata {.Configuration, .Modules, .Imports, .Resources, .Operations}
+
+// Zero-based position of the edit journal in PROGRAM_TABLES.
+PROGRAM_OPERATIONS_SLOT :: 4
+
+// Each group covers this many files, except the last group.
+FILES_PER_GROUP :: 64
+
+// An FMDB file reference carries a key followed by a little-endian u32 catalog slot.
+// A pack file reference carries just the key.
+FILE_REFERENCE_SIZE :: blake3.DIGEST_SIZE + 4
+
+// A verified program directory. Its key slices borrow the encoded program object.
+Program_Directory :: struct {
+	table_keys, group_keys:  []u8,
+	file_count, table_start: int,
+}
+
+@(private = "file")
+program_group_count :: proc(count: int) -> int {
+	return (count + FILES_PER_GROUP - 1) / FILES_PER_GROUP
+}
+
+// Encode the keys of the five ordered tables and the file groups that follow them.
+// The caller owns the returned object and keeps the supplied records.
+encode_program_directory :: proc(records: []storage.Entry, files: int, allocator: Allocator) -> (encoded: []u8, key: blake3.Digest, error: Error) {
+	if files <= 0 || files > MAX_OBJECT_SIZE do return nil, {}, .Invalid_Size
+	if len(records) != len(PROGRAM_TABLES) + program_group_count(files) do return nil, {}, .Invalid_Size
+	result, failure := allocate_object(u16(Metadata.Program), 4 + len(records) * blake3.DIGEST_SIZE, allocator)
+	if failure != .None do return nil, {}, failure
+	writer := bytes.writer_make(result[HEADER_SIZE:])
+
+	for entry in records[:len(PROGRAM_TABLES)] do _ = bytes.write_bytes(&writer, entry.key[:])
+
+	_ = bytes.write_u32_le(&writer, u32(files))
+
+	for entry in records[len(PROGRAM_TABLES):] do _ = bytes.write_bytes(&writer, entry.key[:])
+
+	return result, seal_object(result), .None
+}
+
+// Authenticate the program object and check its directory against the program prefix length.
+// Count the program object itself in total. Exclude any later workspace records.
+// Keep program.data unchanged while using the result.
+//
+// ```formula
+// #module example
+//
+// #import "std:lang/source/codec"
+// #import "std:memory"
+// #import "std:storage/pack"
+//
+// pack_file_count :: proc(data: []u8, pin: string, allocator: Allocator) -> (int, bool) {
+// 	records := pack.open_ordered_hex(data, pin, allocator) or_return
+// 	defer memory.free_slice(records, allocator)
+// 	if len(records) == 0 do return 0, false
+// 	directory := codec.program_directory(records[len(records) - 1], len(records)) or_return
+// 	return directory.file_count, true
+// }
+//
+// main :: proc() -> int {
+// 	_, found := pack_file_count(nil, "", context.allocator)
+// 	assert(!found)
+// 	return 0
+// }
+// ```
+program_directory :: proc(program: storage.Entry, total: int) -> (directory: Program_Directory, ok: bool) {
+	payload, failure := decode_metadata(.Program, program.data, program.key)
+	if failure != .None do return
+	reader := bytes.reader_make(payload)
+	tables := bytes.read_bytes(&reader, len(PROGRAM_TABLES) * blake3.DIGEST_SIZE) or_return
+	count  := int(bytes.read_u32_le(&reader) or_return)
+	if count == 0 do return
+	groups := program_group_count(count)
+	tail   := 1 + groups + len(PROGRAM_TABLES)
+	if total < tail + 2 * count || bytes.reader_remaining(&reader) != groups * blake3.DIGEST_SIZE do return
+	keys := bytes.read_bytes(&reader, groups * blake3.DIGEST_SIZE) or_return
+	return {table_keys = tables, group_keys = keys, file_count = count, table_start = total - tail}, true
+}
+
+// Verify the directory key, object role and digest. The payload borrows entry.data.
+metadata_payload :: proc(entry: storage.Entry, key: []u8, kind: Metadata) -> (fields: []u8, ok: bool) {
+	if !bytes.equal(entry.key, key) do return
+	payload, failure := decode_metadata(kind, entry.data, entry.key)
+	return payload, failure == .None
+}
+
+// Verify one file group and its exact reference count. The payload borrows entry.data.
+file_group_payload :: proc(directory: Program_Directory, entry: storage.Entry, group: int, with_slots: bool) -> (fields: []u8, ok: bool) {
+	if group < 0 || group >= len(directory.group_keys) / blake3.DIGEST_SIZE do return
+	key     := directory.group_keys[group * blake3.DIGEST_SIZE:][:blake3.DIGEST_SIZE]
+	payload := metadata_payload(entry, key, .File_Keys) or_return
+	width   := FILE_REFERENCE_SIZE if with_slots else blake3.DIGEST_SIZE
+	if len(payload) != min(directory.file_count - group * FILES_PER_GROUP, FILES_PER_GROUP) * width do return
+	return payload, true
+}
+
+// Write a file reference. Pass -1 to write only the key for a pack.
+write_file_reference :: proc(writer: ^bytes.Byte_Writer, key: blake3.Digest, slot: int = -1) -> bool {
+	if slot == -1 do return bytes.write_bytes(writer, key[:])
+	if slot < 0 || slot > MAX_OBJECT_SIZE || bytes.writer_remaining(writer) < FILE_REFERENCE_SIZE do return false
+	_ = bytes.write_bytes(writer, key[:])
+	return bytes.write_u32_le(writer, u32(slot))
+}
+
+// Read one reference from a verified group. Pass exactly the reference bytes.
+// The key borrows fields. A pack reference has slot -1.
+file_reference :: proc(fields: []u8) -> (key: []u8, slot: int) {
+	assert(len(fields) >= blake3.DIGEST_SIZE)
+	key = fields[:blake3.DIGEST_SIZE]
+	if len(fields) == blake3.DIGEST_SIZE do return key, -1
+	assert(len(fields) == FILE_REFERENCE_SIZE)
+	return key, int(bytes.unchecked_get_u32_le(fields[blake3.DIGEST_SIZE:]))
+}
+
+// Check the ordered roles in an authenticated range for one file.
+// Check the object headers only. A typed decoder must verify each payload before use.
+valid_file_record_roles :: proc(records: []storage.Entry) -> bool {
+	if len(records) < 2 do return false
+	last := len(records) - 1
+
+	for entry, index in records {
+		expected := GRAPH_DECLARATION_KIND
+		switch last - index {
+		case 0: expected = u16(Metadata.File)
+		case 1: expected = SYNTAX_KIND
+		case 2: expected = UNIT_KIND
+		}
+		kind, failure := object_kind(entry.data, entry.key)
+		if failure != .None || kind != expected do return false
+	}
+
+	return true
+}
