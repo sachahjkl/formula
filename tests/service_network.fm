@@ -1,0 +1,215 @@
+#module service_network
+
+#import "std:io"
+#import "std:net/http"
+#import "std:net/socket"
+#import "std:temporal"
+#import "std:testing"
+#import "std:testing/faults"
+#import "std:testing/simulation/network"
+
+REQUEST :: "GET /status HTTP/1.1\r\nHost: test.invalid\r\n\r\n"
+HEAD_AND_PREFIX :: "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nrea"
+
+// Use the HTTP codec at the same byte boundary as a connected stream.
+http_exchange :: proc(test: ^testing.T, stream: io.Read_Writer) -> bool {
+	request_storage: [128]u8
+	request_headers := http.Header.[{"Host", "test.invalid"}]
+	request, encoded := http.write_request(request_storage[:], .Get, "/status", request_headers[:])
+	if !testing.expect_value(test, encoded, http.Http_Error.None) do return false
+	count, write_error := io.write_all(stream, request)
+	if !testing.expect(test, write_error == .None && count == len(request)) do return false
+
+	raw: [128]u8
+	headers: [4]http.Header
+	used := 0
+	for used < len(raw) {
+		read, read_error := io.read(stream, raw[used:])
+		if !testing.expect(test, read_error == .None && read > 0) do return false
+		used += read
+		response, error := http.parse_response(raw[:used], headers[:])
+		if error == .Incomplete do continue
+		return testing.expect(test, error == .None && response.status == .Ok && string(response.body) == "ready")
+	}
+	return testing.expect(test, false, "the HTTP response did not fit")
+}
+
+@(test)
+http_exchange_replays_partial_sends_and_reads :: proc(test: ^testing.T) {
+	steps := network.Step.[
+		{.Send, transmute([]u8) string(REQUEST), 0, 7},
+		{.Receive, transmute([]u8) string(HEAD_AND_PREFIX), 5, 4},
+		{.Receive, transmute([]u8) string("dy"), 20, 1},
+	]
+	trace := faults.make(context.allocator, 147)
+	defer faults.destroy(&trace)
+	rules := faults.Rule.[{0, u32(network.Operation.Send), .Network, {.Short, 0, 3}}]
+	for replay in bool.[false, true] {
+		transport, made := network.make(steps[:], 17)
+		if !testing.expect(test, made) do return
+		stamp := faults.Stamp {logical_time = 3, schedule = 9}
+		session := faults.Session {seed = 147, stamp = stamp}
+		if replay do session.replay = &trace
+		else do session.recording, session.rules = &trace, rules[:]
+		transport.fault_session = &session
+		transport.deadline = 20
+		stream := network.read_writer(&transport)
+		if !http_exchange(test, stream) do return
+		testing.expect_value(test, network.logical_time(&transport), temporal.Duration(20))
+		testing.expect_value(test, io.close(stream), io.Error.None)
+		testing.expect_value(test, session.stamp, stamp)
+		status, step, offset := network.complete(&transport)
+		testing.expect(test, status == .OK && step == len(steps) && offset == 0)
+		events := faults.events(&trace)
+		replay_status, position := faults.complete(&session)
+		testing.expect(test, replay_status == .OK && position == len(events))
+		if !testing.expect(test, len(events) > 4) do return
+		testing.expect_value(test, string(events[0].request.data), REQUEST)
+		testing.expect_value(test, events[0].outcome.value, i64(3))
+		testing.expect_value(test, string(events[1].request.data), REQUEST[3:])
+		testing.expect_value(test, events[len(events) - 2].stamp.logical_time, i64(20))
+		testing.expect_value(test, events[len(events) - 2].request.handle, i64(17))
+		testing.expect_value(test, events[len(events) - 1].request.operation, u32(network.Operation.Close))
+	}
+}
+
+@(test)
+deadline_replay_and_disconnect_leave_http_response_incomplete :: proc(test: ^testing.T) {
+	steps := network.Step.[
+		{.Receive, transmute([]u8) string(HEAD_AND_PREFIX), 10, 0},
+		{.Disconnect, nil, 22, 0},
+	]
+	trace := faults.make(context.allocator)
+	defer faults.destroy(&trace)
+	for replay in bool.[false, true] {
+		transport, made := network.make(steps[:])
+		if !testing.expect(test, made) do return
+		session: faults.Session
+		if replay do session.replay = &trace
+		else do session.recording = &trace
+		transport.fault_session = &session
+		raw: [128]u8
+		transport.deadline = 4
+		count, error := network.receive(&transport, raw[:])
+		testing.expect(test, error == .Timed_Out && count == 0 && network.logical_time(&transport) == 4)
+		status, step, progress := network.complete(&transport)
+		testing.expect(test, status == .Pending && step == 0 && progress == 0)
+		transport.deadline = 10
+		count, error = network.receive(&transport, raw[:])
+		if !testing.expect(test, error == .None && count == len(HEAD_AND_PREFIX) && network.logical_time(&transport) == 10) do return
+		used := count
+		transport.deadline = 18
+		count, error = network.receive(&transport, raw[used:])
+		testing.expect(test, count == 0 && error == .Timed_Out && network.logical_time(&transport) == 18)
+		transport.deadline = 22
+		stream := network.read_writer(&transport)
+		discarded, ended := io.read(stream, raw[used:])
+		testing.expect(test, discarded == 0 && ended == .EOF && network.logical_time(&transport) == 22)
+		headers: [4]http.Header
+		_, parse_error := http.parse_response(raw[:used], headers[:])
+		testing.expect_value(test, parse_error, http.Http_Error.Incomplete)
+		testing.expect_value(test, io.close(stream), io.Error.None)
+		status, step, _ = network.complete(&transport)
+		testing.expect(test, status == .OK && step == len(steps))
+		replay_status, position := faults.complete(&session)
+		testing.expect(test, replay_status == .OK && position == 5)
+	}
+}
+
+@(test)
+replay_stops_at_first_divergent_request_or_reply :: proc(test: ^testing.T) {
+	steps := network.Step.[
+		{.Send, transmute([]u8) string("ping"), 2, 0},
+		{.Receive, transmute([]u8) string("pong"), 4, 0},
+	]
+	trace := faults.make(context.allocator)
+	defer faults.destroy(&trace)
+	transport, made := network.make(steps[:])
+	if !testing.expect(test, made) do return
+	record := faults.Session {recording = &trace}
+	transport.fault_session = &record
+	count, error := network.send(&transport, transmute([]u8) string("ping"))
+	testing.expect(test, count == 4 && error == .None)
+	reply: [4]u8
+	count, error = network.receive(&transport, reply[:])
+	testing.expect(test, count == 4 && error == .None && string(reply[:]) == "pong")
+	testing.expect_value(test, network.close(&transport), socket.Socket_Error.None)
+
+	for variant in 0..<4 {
+		edited := steps
+		if variant == 1 do edited[1].data = transmute([]u8) string("PONG")
+		if variant == 2 do edited[1].ready_at = 5
+		transport, made = network.make(edited[:])
+		if !testing.expect(test, made) do return
+		session := faults.Session {replay = &trace}
+		transport.fault_session = &session
+		request := "bing" if variant == 0 else "ping"
+		count, error = network.send(&transport, transmute([]u8) request)
+		if variant == 0 {
+			testing.expect(test, count == 0 && error == .Io_Error && network.logical_time(&transport) == 0)
+		} else {
+			testing.expect(test, count == 4 && error == .None)
+		}
+		if variant == 1 || variant == 2 {
+			reply = {0, 0, 0, 0}
+			count, error = network.receive(&transport, reply[:])
+			testing.expect(test, count == 0 && error == .Io_Error && network.logical_time(&transport) == 2)
+			testing.expect_value(test, reply, [4]u8 {})
+			testing.expect_value(test, network.close(&transport), socket.Socket_Error.Io_Error)
+		}
+		status, position := faults.complete(&session)
+		expected := faults.Status.Request_Diverged
+		if variant == 1 do expected = .Outcome_Diverged
+		if variant == 3 do expected = .Unused_Events
+		testing.expect_value(test, status, expected)
+		testing.expect_value(test, position, 0 if variant == 0 else 1)
+	}
+}
+
+@(test)
+script_rejects_wrong_direction_wrong_bytes_and_extra_bytes :: proc(test: ^testing.T) {
+	steps := network.Step.[{.Send, transmute([]u8) string("ping"), 0, 0}]
+	for variant in 0..<3 {
+		transport, made := network.make(steps[:])
+		if !testing.expect(test, made) do return
+		count: int
+		error: socket.Socket_Error
+		if variant == 0 {
+			byte: [1]u8
+			count, error = network.receive(&transport, byte[:])
+		} else {
+			request := "pIng" if variant == 1 else "ping!"
+			count, error = network.send(&transport, transmute([]u8) request)
+		}
+		testing.expect(test, count == 0 && error == .Io_Error)
+		status, step, offset := network.complete(&transport)
+		testing.expect(test, status == .Mismatch && step == 0 && offset == 0)
+		testing.expect_value(test, network.close(&transport), socket.Socket_Error.None)
+	}
+}
+
+@(test)
+replay_preserves_partial_failure_bytes_and_cleanup :: proc(test: ^testing.T) {
+	steps := network.Step.[{.Receive, transmute([]u8) string("abcd"), 7, 0}]
+	trace := faults.make(context.allocator)
+	defer faults.destroy(&trace)
+	rules := faults.Rule.[{0, u32(network.Operation.Receive), .Network, {.Partial_Failure, u32(socket.Socket_Error.Io_Error), 2}}]
+	for replay in bool.[false, true] {
+		transport, made := network.make(steps[:])
+		if !testing.expect(test, made) do return
+		session: faults.Session
+		if replay do session.replay = &trace
+		else do session.recording, session.rules = &trace, rules[:]
+		transport.fault_session = &session
+		stream := network.read_writer(&transport)
+		data: [4]u8
+		count, error := io.read(stream, data[:])
+		testing.expect(test, count == 2 && error == .IO_Error && string(data[:2]) == "ab")
+		testing.expect_value(test, network.logical_time(&transport), temporal.Duration(7))
+		testing.expect_value(test, io.close(stream), io.Error.None)
+		status, step, offset := network.complete(&transport)
+		testing.expect(test, status == .Pending && step == 0 && offset == 2)
+		replay_status, position := faults.complete(&session)
+		testing.expect(test, replay_status == .OK && position == 2)
+	}
+}

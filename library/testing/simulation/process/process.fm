@@ -1,0 +1,253 @@
+#module process
+
+// Script child launches, output and termination without starting host processes.
+//
+// ```formula
+// #module example
+//
+// #import "std:os"
+// #import "std:testing/simulation/process"
+//
+// main :: proc() -> int {
+// 	description := os.Process_Desc {command = {"formula", "check", "app.fm"}}
+// 	script := process.Step.[{.description, start_error = .Not_Found}]
+// 	children := process.make(script[:], context.allocator)
+// 	defer process.destroy(&children)
+// 	_, failure := process.start(&children, description)
+// 	assert(failure == .Not_Found)
+// 	return 0
+// }
+// ```
+
+#import "std:collections"
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+#import "std:temporal"
+#import "std:testing/faults"
+
+// Identifies a child process operation in the trace.
+Operation :: enum u32 {
+	Start,
+	Wait,
+	Kill,
+	Capture,
+	Close,
+}
+
+// Duration is the time to exit after launch. Terminated describes the exit and any output kept after kill.
+// The provider borrows the description, input and both outputs. Keep them immutable until destroy.
+Step :: struct {
+	description: os.Process_Desc,
+	input: []u8,
+	duration: temporal.Duration,
+	output: os.Process_Output,
+	terminated: os.Process_Output = {exit_code = 137},
+	start_error: os.Error,
+}
+
+@(private)
+Child :: struct {
+	step: int,
+	deadline: temporal.Duration,
+	killed: bool,
+}
+
+// Keep the state at a stable address. Pass its process handles only to this provider.
+// Use one caller or serialize a deterministic schedule of callers. Check faults.complete after replay.
+Simulation :: struct {
+	fault_session: ^faults.Session,
+	@(private) script: []Step,
+	@(private) next: int,
+	@(private) time: temporal.Duration,
+	@(private) children: collections.Map(i32, Child),
+}
+
+// Borrows a script and uses the allocator for simulated child state.
+make :: proc(script: []Step, allocator: Allocator) -> Simulation {
+	assert(allocator.procedure != nil)
+	return {.script, children = {.allocator}}
+}
+
+// Releases the child table. The caller retains the script.
+destroy :: proc(simulation: ^Simulation) {
+	collections.map_destroy(&simulation.children)
+	simulation^ = {}
+}
+
+// Check script consumption separately from faults.complete, which checks the trace.
+complete :: proc(simulation: ^Simulation) -> bool {
+	return simulation.next == len(simulation.script) && simulation.children.count == 0
+}
+
+// Returns elapsed logical time since the simulation started.
+elapsed :: proc(simulation: ^Simulation) -> temporal.Duration {
+	return simulation.time
+}
+
+@(private)
+same_words :: proc "contextless" (left, right: []string) -> bool {
+	if len(left) != len(right) do return false
+	for word, index in left {
+		if word != right[index] do return false
+	}
+	return true
+}
+
+@(private)
+validate :: proc "contextless" (description: os.Process_Desc, input: []u8) -> os.Error {
+	if len(description.command) == 0 || description.command[0] == "" do return .Invalid_Command
+	for argument in description.command {
+		if strings.index_byte(argument, 0) >= 0 do return .Invalid_Command
+	}
+	for entry in description.env {
+		if strings.index_byte(entry, '=') <= 0 || strings.index_byte(entry, 0) >= 0 do return .Invalid_Argument
+	}
+	for name in description.unset_env {
+		if name == "" || strings.index_byte(name, '=') >= 0 || strings.index_byte(name, 0) >= 0 do return .Invalid_Argument
+	}
+	if strings.index_byte(description.working_dir, 0) >= 0 do return .Invalid_Dir
+	if description.inherit_file.kind != .Closed ||
+	(description.stdin.kind != .Closed && description.stdin.kind != .Stdin && description.stdin.kind != .Null) ||
+	(description.stdout.kind != .Closed && description.stdout.kind != .Stdout && description.stdout.kind != .Null) ||
+	(description.stderr.kind != .Closed && description.stderr.kind != .Stderr && description.stderr.kind != .Null) do return .Invalid_File
+	if description.stdin.kind == .Null && len(input) != 0 do return .Invalid_Argument
+	return .None
+}
+
+@(private)
+matches :: proc "contextless" (step: ^Step, description: os.Process_Desc, input: []u8) -> bool {
+	expected := step.description
+	return expected.working_dir == description.working_dir && expected.stdin.kind == description.stdin.kind &&
+	expected.stdout.kind == description.stdout.kind && expected.stderr.kind == description.stderr.kind &&
+	expected.inherit_file.kind == description.inherit_file.kind && expected.kill_tree == description.kill_tree &&
+	expected.kill_with_parent == description.kill_with_parent && same_words(expected.command, description.command) &&
+	same_words(expected.env, description.env) && same_words(expected.unset_env, description.unset_env) &&
+	memory.bytes_equal(step.input, input)
+}
+
+// Use explicit bytes for stdin. A zero File or os.stdin never reads the host stream.
+// Native file handles are not supported. An unmatched request leaves the next script step available.
+start :: proc(simulation: ^Simulation, description: os.Process_Desc, input: []u8 = nil) -> (os.Process, os.Error) {
+	if simulation == nil || simulation.children.allocator.procedure == nil do return {}, .Invalid_Argument
+	request := faults.Request {domain = .Process, operation = u32(Operation.Start), path = description.working_dir, offset = i64(simulation.time)}
+	arguments := strings.builder_make(0, simulation.children.allocator)
+	defer strings.destroy(&arguments)
+	if simulation.fault_session != nil {
+		if !encode_launch(&arguments, description, input) do return {}, .Out_Of_Memory
+		request.data = transmute([]u8) strings.to_string(&arguments)
+	}
+	return launch(simulation, request, description, input)
+}
+
+@(private)
+launch :: proc(simulation: ^Simulation, request: faults.Request, description: os.Process_Desc, input: []u8) -> (os.Process, os.Error) {
+	action, fault := begin(simulation, request)
+	if fault != .None do return {}, fault
+	status := validate(description, input)
+	step   := &simulation.script[simulation.next] if simulation.next < len(simulation.script) else nil
+	if status == .None && (step == nil || !matches(step, description, input)) do status = .Invalid_Command
+	matched := status == .None
+	identifier: i32
+	if matched {
+		if action.kind == .Fail {
+			status = os.Error(action.error)
+		} else if step.start_error != .None {
+			status = step.start_error
+		} else if step.duration < 0 || step.duration > temporal.MAX_DURATION - simulation.time {
+			status = .Invalid_Argument
+		} else if simulation.next >= int(0x7fff_ffff) {
+			status = .Out_Of_Memory
+		} else {
+			identifier = i32(simulation.next + 1)
+			failure := collections.map_set(&simulation.children, identifier, {
+				step = simulation.next, deadline = simulation.time + step.duration,
+			})
+			if failure != .None {
+				status = .Out_Of_Memory
+				identifier = 0
+			}
+		}
+	}
+	if !faults.finish(simulation.fault_session, request, action, {value = i64(identifier), error = u32(status)}) {
+		if identifier != 0 do _ = collections.map_remove(&simulation.children, identifier)
+		return {}, .IO_Error
+	}
+	if matched do simulation.next += 1
+	if status != .None do return {}, status
+	return {pid = identifier, handle = simulation, kill_tree = description.kill_tree, running = true}, .None
+}
+
+// Advance logical time by at most timeout. Zero polls, and a negative timeout waits for the scripted exit.
+wait :: proc(simulation: ^Simulation, handle: ^os.Process, timeout: temporal.Duration = os.TIMEOUT_INFINITE) -> (os.Process_State, os.Error) {
+	child, request := child_request(simulation, handle, .Wait)
+	request.length = i64(timeout)
+	action, fault := begin(simulation, request)
+	if fault != .None do return {}, fault
+	status := os.Error.Invalid_Argument
+	now    := simulation.time
+	state: os.Process_State
+	if child != nil {
+		if action.kind == .Fail {
+			status = os.Error(action.error)
+			if status == .Timeout do state.pid = int(handle.pid)
+		} else {
+			state.pid = int(handle.pid)
+			remaining := max(child.deadline - now, 0) if !child.killed else temporal.Duration(0)
+			if timeout >= 0 && timeout < remaining {
+				now += timeout
+				status = .Timeout
+			} else {
+				now += remaining
+				status = .None
+				output := child_output(simulation, child)
+				state.exited    = true
+				state.exit_code = output.exit_code
+				state.success   = !child.killed && output.exit_code == 0
+			}
+		}
+	}
+	if !finish_wait(simulation, request, action, state, status, now) do return {}, .IO_Error
+	simulation.time = now
+	if state.exited {
+		handle.running   = false
+		handle.exited    = true
+		handle.exit_code = state.exit_code
+	}
+	return state, status
+}
+
+// Terminate a running child at the current logical time. A subsequent wait observes its configured exit.
+kill :: proc(simulation: ^Simulation, handle: ^os.Process) -> os.Error {
+	child, request := child_request(simulation, handle, .Kill)
+	action, fault := begin(simulation, request)
+	if fault != .None do return fault
+	status := os.Error.Invalid_Argument
+	terminate := false
+	if child != nil {
+		status = os.Error(action.error) if action.kind == .Fail else .None
+		terminate = status == .None && !child.killed && child.deadline > simulation.time
+	}
+	if !faults.finish(simulation.fault_session, request, action, {value = i64(terminate), error = u32(status)}) do return .IO_Error
+	if terminate do child.killed = true
+	return status
+}
+
+// Release an owned handle even if a trace rejects close. A closed handle can be closed again.
+close :: proc(simulation: ^Simulation, handle: ^os.Process) -> os.Error {
+	child, request := child_request(simulation, handle, .Close)
+	action, failure := begin(simulation, request)
+	status := os.Error.Invalid_Argument
+	if child != nil {
+		_ = collections.map_remove(&simulation.children, handle.pid)
+		handle.closed  = true
+		handle.running = false
+		status = .None
+	} else if handle != nil && handle.closed && handle.handle == rawptr(simulation) {
+		status = .None
+	}
+	if failure != .None do return failure
+	if status == .None && action.kind == .Fail do status = os.Error(action.error)
+	if !faults.finish(simulation.fault_session, request, action, {error = u32(status)}) do return .IO_Error
+	return status
+}

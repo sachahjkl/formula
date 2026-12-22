@@ -1,0 +1,249 @@
+#module network
+
+// Script a peer that checks outgoing bytes and delivers input at logical deadlines.
+//
+// ```formula
+// #module example
+//
+// #import "std:testing/simulation/network"
+//
+// main :: proc() -> int {
+// 	steps := network.Step.[{kind = .Receive, data = transmute([]u8) "ok", ready_at = 5}]
+// 	peer, valid := network.make(steps[:])
+// 	assert(valid)
+// 	buffer: [2]u8
+// 	count, failure := network.receive(&peer, buffer[:])
+// 	assert(failure == .None && count == 2 && network.logical_time(&peer) == 5)
+// 	return 0
+// }
+// ```
+
+#import "std:io"
+#import "std:memory"
+#import "std:net/socket"
+#import "std:temporal"
+#import "std:testing/faults"
+
+// Identifies a transport operation in a fault trace.
+Operation :: enum u32 {
+	Send,
+	Receive,
+	Close,
+}
+
+// Selects the transfer direction or ends the peer stream.
+Step_Kind :: enum {
+	Send,
+	Receive,
+	Disconnect,
+}
+
+// Each data step covers one byte range. A send must not offer bytes beyond that range.
+// A zero max_transfer imposes no extra limit. ready_at is elapsed logical time from start.
+// Disconnect is an orderly peer close. If used, place it last and leave data empty.
+Step :: struct {
+	kind: Step_Kind,
+	data: []u8,
+	ready_at: temporal.Duration,
+	max_transfer: int,
+}
+
+// Distinguishes a consumed script from pending steps and mismatches.
+Status :: enum {
+	OK,
+	Pending,
+	Mismatch,
+}
+
+// Disables the logical deadline for this transport.
+NO_DEADLINE :: temporal.Duration(-1)
+
+// Keep the script and its bytes immutable. Serialize access to this transport and its fault session.
+Transport :: struct {
+	// A negative value disables the deadline. A step ready at the deadline can run.
+	deadline: temporal.Duration,
+	fault_session: ^faults.Session,
+	@(private) identifier: i64,
+	@(private) steps: []Step,
+	@(private) step, offset: int,
+	@(private) now: temporal.Duration,
+	@(private) closed, mismatch: bool,
+}
+
+// Use a stable identifier if several transports share one fault session.
+make :: proc(steps: []Step, identifier: i64 = 0) -> (Transport, bool) {
+	for step, position in steps {
+		if step.ready_at < 0 || step.max_transfer < 0 do return {}, false
+		switch step.kind {
+		case .Send, .Receive:
+			if len(step.data) == 0 do return {}, false
+		case .Disconnect:
+			if len(step.data) != 0 || step.max_transfer != 0 || position + 1 != len(steps) do return {}, false
+		}
+	}
+	return {deadline = NO_DEADLINE, identifier = identifier, steps = steps}, true
+}
+
+// Returns elapsed logical time since the start of the script.
+logical_time :: proc(transport: ^Transport) -> temporal.Duration {
+	return transport.now
+}
+
+// Check script completion separately from faults.complete. Progress uses zero-based indices.
+complete :: proc(transport: ^Transport) -> (Status, int, int) {
+	if transport.mismatch do return .Mismatch, transport.step, transport.offset
+	if transport.step != len(transport.steps) do return .Pending, transport.step, transport.offset
+	return .OK, transport.step, 0
+}
+
+@(private)
+Transfer :: struct {
+	count: int,
+	received: []u8,
+	error: socket.Socket_Error,
+	disconnect, mismatch: bool,
+}
+
+@(private)
+transfer_matches :: proc(operation: Operation, step: Step_Kind) -> bool {
+	return (operation == .Send && step == .Send) || (operation == .Receive && step == .Receive)
+}
+
+@(private)
+transfer_data :: proc(step: Step, progress: int, operation: Operation, buffer: []u8, limit: int) -> Transfer {
+	pending := step.data[progress:]
+	if operation == .Send && len(buffer) > len(pending) do return {error = .Io_Error, mismatch = true}
+	count := min(len(buffer), len(pending), limit)
+	if step.max_transfer > 0 do count = min(count, step.max_transfer)
+	if operation == .Send {
+		if !memory.bytes_equal(pending[:count], buffer[:count]) do return {error = .Io_Error, mismatch = true}
+		return {count = count}
+	}
+	return {count = count, received = pending[:count]}
+}
+
+@(private)
+transfer_result :: proc(transport: ^Transport, operation: Operation, buffer: []u8, action: faults.Action, step: Step, available, timed_out: bool) -> Transfer {
+	if timed_out do return {error = .Timed_Out}
+	if action.kind == .Crash do return {error = .Closed}
+	if action.kind == .Fail do return {error = socket.Socket_Error(action.error)}
+	if operation == .Close do return {}
+	if transport.mismatch do return {error = .Io_Error}
+	if transport.closed do return {error = .Closed}
+	if len(buffer) == 0 do return {}
+	if !available do return {error = .Io_Error, mismatch = true}
+	if step.kind == .Disconnect do return {error = .Closed, disconnect = true}
+	if !transfer_matches(operation, step.kind) do return {error = .Io_Error, mismatch = true}
+
+	limited := action.kind == .Short || action.kind == .Partial_Failure
+	result := transfer_data(step, transport.offset, operation, buffer, action.count if limited else len(buffer))
+	if result.error == .None && action.kind == .Partial_Failure do result.error = socket.Socket_Error(action.error)
+	return result
+}
+
+@(private)
+valid_failure :: proc(error: u32) -> bool {
+	switch error {
+	case u32(socket.Socket_Error.Closed), u32(socket.Socket_Error.Timed_Out),
+		u32(socket.Socket_Error.Io_Error), u32(socket.Socket_Error.Would_Block):
+		return true
+	}
+	return false
+}
+
+@(private)
+perform :: proc(transport: ^Transport, operation: Operation, buffer: []u8) -> (int, socket.Socket_Error) {
+	if transport == nil do return 0, .Closed
+	available := transport.step < len(transport.steps)
+	step      := transport.steps[transport.step] if available else Step {}
+	moment    := transport.now
+	timed_out := false
+	if operation != .Close && !transport.closed && !transport.mismatch && len(buffer) != 0 &&
+		available && (step.kind == .Disconnect || transfer_matches(operation, step.kind)) {
+		moment = max(moment, step.ready_at)
+		if transport.deadline >= 0 && moment > transport.deadline {
+			moment    = max(transport.now, transport.deadline)
+			timed_out = true
+		}
+	}
+	request := faults.Request {
+		domain = .Network, operation = u32(operation), handle = transport.identifier,
+		offset = i64(transport.deadline), length = i64(len(buffer)),
+		data = buffer if operation == .Send else nil,
+	}
+	session := transport.fault_session
+	saved_stamp: faults.Stamp
+	if session != nil {
+		saved_stamp = session.stamp
+		// Record when the transfer returns, even if a timeout consumes no bytes.
+		session.stamp.logical_time = i64(moment)
+	}
+	defer if session != nil do session.stamp = saved_stamp
+
+	action, accepted := faults.begin(session, request)
+	if !accepted do return 0, .Io_Error
+	limited := action.kind == .Short || action.kind == .Partial_Failure
+	failed  := action.kind == .Fail || action.kind == .Partial_Failure
+	if (limited && (operation == .Close || action.count < 0 || action.count >= len(buffer))) ||
+		(failed && !valid_failure(action.error)) {
+		faults.reject_rule(session)
+		return 0, .Io_Error
+	}
+	result := transfer_result(transport, operation, buffer, action, step, available, timed_out)
+	if !faults.finish(session, request, action, {i64(result.count), u32(result.error), result.received}) do return 0, .Io_Error
+
+	transport.now = moment
+	if result.mismatch do transport.mismatch = true
+	if result.error == .Closed || (operation == .Close && result.error == .None) do transport.closed = true
+	if result.disconnect || (result.count > 0 && result.count == len(step.data) - transport.offset) {
+		transport.step += 1
+		transport.offset = 0
+	} else {
+		transport.offset += result.count
+	}
+	if operation == .Receive do _ = copy(buffer, result.received)
+	return result.count, result.error
+}
+
+// Send the next bytes. Retry a successful short send with the unsent suffix.
+send :: proc(transport: ^Transport, source: []u8) -> (int, socket.Socket_Error) {
+	return perform(transport, .Send, source)
+}
+
+// Receive available scripted bytes. A missed deadline leaves the step pending.
+receive :: proc(transport: ^Transport, destination: []u8) -> (int, socket.Socket_Error) {
+	return perform(transport, .Receive, destination)
+}
+
+// Closes the local endpoint.
+close :: proc(transport: ^Transport) -> socket.Socket_Error {
+	_, error := perform(transport, .Close, nil)
+	return error
+}
+
+@(private)
+stream_operation :: proc(state: rawptr, mode: io.Stream_Mode, buffer: []u8, offset: i64, origin: io.Seek_From) -> (i64, io.Error) {
+	transport := (^Transport)(state)
+	count: int
+	error: socket.Socket_Error
+	reading := mode == .Read || mode == .Read_Byte
+	switch mode {
+	case .Read, .Read_Byte:
+		count, error = receive(transport, buffer)
+	case .Write, .Write_Byte:
+		count, error = send(transport, buffer)
+	case .Close, .Destroy:
+		error = close(transport)
+	case:
+		return 0, .Unsupported
+	}
+	if error == .None do return i64(count), .None
+	if error == .Closed do return i64(count), .EOF if reading else .Closed
+	return i64(count), .IO_Error
+}
+
+// Borrow a bidirectional stream. Keep transport at a stable address while using it.
+// Use send and receive directly if the caller needs to distinguish timeout from other I/O errors.
+read_writer :: proc(transport: ^Transport) -> io.Read_Writer {
+	return io.stream_to_read_writer({procedure = stream_operation, data = transport})
+}

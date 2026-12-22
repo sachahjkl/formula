@@ -1,0 +1,84 @@
+#module process
+
+#import "std:bytes"
+#import "std:io"
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+#import "std:testing/faults"
+
+@(private)
+child_output :: proc(simulation: ^Simulation, child: ^Child) -> os.Process_Output {
+	step   := &simulation.script[child.step]
+	output := step.terminated if child.killed else step.output
+	if step.description.stdout.kind == .Null do output.stdout_bytes = nil
+	if step.description.stderr.kind == .Null do output.stderr_bytes = nil
+	return output
+}
+
+@(private)
+copy_bytes :: proc(data: []u8, allocator: Allocator, location: Source_Place) -> ([]u8, os.Error) {
+	copied, failure := bytes.clone(data, allocator, location)
+	if failure == .Mode_Not_Implemented {
+		copied, failure = memory.make_slice(u8, len(data), allocator, location)
+		if failure == .None do _ = copy(copied, data)
+	}
+	return copied, io.error_from_allocator(os.Error, failure)
+}
+
+@(private)
+discard_output :: proc(output: os.Process_Output, allocator: Allocator, location: Source_Place) {
+	memory.free_slice(output.stderr_bytes, allocator, location)
+	memory.free_slice(output.stdout_bytes, allocator, location)
+}
+
+// Copy the exited child's output. Isolated null redirections discard the corresponding capture.
+// The caller owns the buffers and releases them with os.process_output_destroy.
+capture :: proc(simulation: ^Simulation, handle: ^os.Process, allocator: Allocator = context.allocator, location := #caller_location) ->
+	(output: os.Process_Output, error: os.Error) {
+	child, request := child_request(simulation, handle, .Capture)
+	action, fault := begin(simulation, request)
+	if fault != .None do return {}, fault
+	record := strings.builder_make(0, simulation.children.allocator)
+	defer strings.destroy(&record)
+	if child == nil || allocator.procedure == nil {
+		error = .Invalid_Argument
+	} else if action.kind == .Fail {
+		error = os.Error(action.error)
+	} else if !child.killed && child.deadline > simulation.time {
+		error = .Timeout
+	} else {
+		scripted := child_output(simulation, child)
+		output.exit_code = scripted.exit_code
+		output.stdout_bytes, error = copy_bytes(scripted.stdout_bytes, allocator, location)
+		if error == .None do output.stderr_bytes, error = copy_bytes(scripted.stderr_bytes, allocator, location)
+		if error == .None && simulation.fault_session != nil &&
+		(!write_field(&record, output.stdout_bytes) || !write_field(&record, output.stderr_bytes)) do error = .Out_Of_Memory
+	}
+	if error != .None {
+		discard_output(output, allocator, location)
+		output = {}
+	}
+	data := transmute([]u8) strings.to_string(&record) if error == .None else nil
+	if !faults.finish(simulation.fault_session, request, action, {value = i64(output.exit_code), error = u32(error), .data}) {
+		discard_output(output, allocator, location)
+		return {}, .IO_Error
+	}
+	return output, error
+}
+
+// Start, wait, capture and close without observing the host. A failed operation does not leave a child handle open.
+run :: proc(simulation: ^Simulation, description: os.Process_Desc, input: []u8 = nil,
+	allocator: Allocator = context.allocator, location := #caller_location) -> (os.Process_Output, os.Error) {
+	if allocator.procedure == nil do return {}, .Invalid_Argument
+	handle := start(simulation, description, input) or_return
+	defer if !handle.closed do _ = close(simulation, &handle)
+	_ = wait(simulation, &handle) or_return
+	output := capture(simulation, &handle, allocator, location) or_return
+	error := close(simulation, &handle)
+	if error != .None {
+		discard_output(output, allocator, location)
+		return {}, error
+	}
+	return output, .None
+}
