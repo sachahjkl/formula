@@ -217,6 +217,7 @@ The report uses source byte offsets and contains no runtime addresses.
 The collector reads the published targets. It does not infer a second service graph or lower the program.
 
 Each concrete procedure also reports its checked effects and context use.
+Retain an allocation proof even if no procedure requested a context check. The other facts remain unavailable.
 A `proven` fact carries a Boolean value. An `unknown` fact has an unresolved effect path or lacks evidence to distinguish possible allocation from declared allocation.
 An `unavailable` fact has no applicable checked data. Templates have no concrete facts.
 The effect facts are `blocking`, `allocates`, `requires_active`, `unresolved_callback` and `unchecked_callback`.
