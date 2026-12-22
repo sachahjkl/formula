@@ -56,6 +56,9 @@ pass's enabled controls. Focus, pointer capture and open menus have separate lif
 window focus cancels transient interaction. A popup takes input before underlying controls.
 Draw it while the menu labels are alive. Clip later controls around it instead of retaining a
 slice into a callback's stack. Dismissal must not activate a control underneath.
+Fit menu titles, selected values and visible popup rows to their text bounds.
+On overflow, draw whole graphemes followed by three dots. Keep the original text for selection.
+Measure only what can be painted. Keep the control and row hit bounds independent of the text.
 
 Keep committed UTF-8 separate from physical keys. The editor owns byte offsets at grapheme
 boundaries. Selection, word movement, deletion and clipboard shortcuts belong to the editor.
