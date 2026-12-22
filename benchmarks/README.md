@@ -1180,6 +1180,53 @@ from 125.44 to 125.28 ms at 16 threads. The 16-thread body pass went from 76.65 
 The two orders disagree on the direction of the timing change. The 1,390 bodies accounted
 for about 5.7 ms in the instrumented run. Parallelizing those bodies alone cannot reach 50 ms.
 
+### Contract dependencies of unchanged callers
+
+Compare e6d3b6aa with the candidate on the fixed compiler rename. In six instrumented runs,
+9,223 of 9,230 procedure symbols in source files belonged to unchanged files. All 1,268 serial
+callers belonged to those files. Their full contract walk recorded 22,756 edges. Of these,
+2,214 reached generated files and 25 had an unknown target. Another 12,403 reached a different
+source file. None directly reached an edited source file. This observation does not rule out
+changes to transitive dependencies, types, defaults or compile-time values.
+
+The editor index already used the closed executable contract check. Frozen executable reports
+now use the same roots. On this corpus, 59 roots entered the initial queue and the checker
+reused 11 ordered call site lists. It resolves every target again. The test changes a target
+to a blocking procedure and adds a blocking default in a separate case. Both paths give the
+same diagnostics with and without the index. The serial caller count remains 1,268.
+
+Run the candidate, baseline, baseline and candidate in that order. Each run has six pairs per thread count.
+Use the median of twelve indexed builds per version and thread count.
+
+| Indexed Perf, median ms | 1 thread before / after | 16 threads before / after |
+| --- | ---: | ---: |
+| Rebuild the editor index separately | 261.57 / 260.70 | 261.06 / 258.94 |
+| Contracts | 46.73 / 1.16 | 14.07 / 1.28 |
+| Body pass | 119.48 / 118.11 | 76.31 / 75.85 |
+| All checks | 228.55 / 181.43 | 124.76 / 112.03 |
+| Load, check and generate | 1468.85 / 1414.28 | 314.65 / 301.51 |
+| Complete report | 1721.33 / 1664.43 | 587.78 / 570.59 |
+
+The CLI has no previous index. Six balanced rounds gave these median wall times:
+
+| CLI, median ms | 1 thread before / after | 16 threads before / after |
+| --- | ---: | ---: |
+| Text | 1535.5 / 1481 | 299 / 300 |
+| FMDB | 1515.5 / 1567 | 312 / 312.5 |
+
+All 96 measured Perf builds and 48 CLI builds matched their respective executable references.
+All 26 JSON diagnostics matched at both thread counts across the two versions.
+
+In reverse order the indexed check went from 228.58 to 181.30 ms at one thread and
+from 125.39 to 112.19 ms at 16 threads. Contract checks took 1.14 and 1.28 ms respectively.
+The change in contract roots accounts for most of the gain. The CLI still takes longer with FMDB at 16 threads.
+
+The Perf executable changed from 11,548,696 to 11,446,296 bytes. An independent build
+of e6d3b6aa with only the closed executable flag changed gave the candidate bytes:
+`610dbcc07262c6b5cd5ab1e14c4e6a308aa6deba98f4001a26b3ae89e3c8267b`.
+The candidate Perf executable rebuilt the original text corpus byte for byte.
+Perf checks all bodies. The CLI selects bodies on demand. Compare each to its own reference.
+
 ### Moving a procedure between compiler modules
 
 Freeze `src/driver` on Linux amd64 with `--release --portable --database`. Use a separate copy for each trial.

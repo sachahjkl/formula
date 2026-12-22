@@ -691,6 +691,16 @@ serial walk can evaluate constants between visits.
     A projection from a record pointer checks each distinct field once. Bind fields by name in the current layout.
     Require the same field roles and an exact result. Store only parameter, result and field roles or primitive types.
     If any dependency fails, check the entire body normally. Allocation calls and partial traces stay on the ordinary path.
+  - Index the call sites of an effect walk by source file and procedure body. Preserve visit order.
+    A plan describes syntax only. Never keep a callee, signature or effect from the old program.
+    Require an unchanged source file. Resolve each direct target again. Discard the whole tentative edge list
+    if a call becomes indirect, expands, skips its arguments or evaluates a default expression.
+    Conditional compilation, generated nodes, replacements and filesystem contracts use the original walk.
+    The next index owns its own copy of the sites. Parallel readers only access the previous index.
+    Sort the ranges by file and body when the index closes. The bootstrap seed can lay out this array directly.
+    For frozen executable reports on Linux and Windows, use the same contract roots as the CLI.
+    Recompute the reachable set each time. If a target is opaque, retain the full graph fallback.
+    A typing-only request does not establish a closed executable.
   - Workers replay straight-line slice transfers on private template copies. They bind each read to a relative
     local slot and classify each expression as a slice, an index or an element. They assign no program identifiers.
     After the join, validate the current signature and allocate locals in statement order. Publish the annotations
