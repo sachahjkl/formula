@@ -232,6 +232,12 @@ constant_object_write_value :: proc(p: ^Program, object_id: u32, offset: u32, ti
 		}
 	}
 
+	if value.kind == .Row {
+		if cur != type_unwrap_distinct(p, value.type_id) do return false
+		row := Comptime_Value {kind = .Object, type_id = tid, .object_id, byte_offset = offset}
+		return constant_object_copy_row(p, row, value)
+	}
+
 	if value.kind == .Object {
 		if value.object_id == 0 || value.object_id >= p.constant_object_count do return false
 		if value.object_id == object_id && value.byte_offset == offset do return true
@@ -449,6 +455,10 @@ constant_object_read_value :: proc(p: ^Program, object_id: u32, byte_offset: u32
 
 // Reads field `field_index` from a struct or tuple `Comptime_Value` (auto-dereferencing a single `^Struct` pointer).
 constant_object_field :: proc(p: ^Program, value: Comptime_Value, field_index: u32) -> (result: Comptime_Value, ok: bool) {
+	if value.kind == .Row {
+		cell := constant_object_row_cell(p, value, field_index) or_return
+		return constant_object_read_value(p, cell.object_id, cell.byte_offset, cell.type_id), true
+	}
 	if value.kind != .Object || value.object_id == 0 || value.object_id >= p.constant_object_count || value.type_id == TYPE_INVALID do return {}, false
 	obj_id := value.object_id
 	off    := value.byte_offset
@@ -468,41 +478,54 @@ constant_object_field :: proc(p: ^Program, value: Comptime_Value, field_index: u
 	return constant_object_read_value(p, obj_id, off + fld.offset, fld.type_id), true
 }
 
-// A slice points to each column separately. A fixed array stores its columns inline.
-// Keep the field as an object view so pointers and string relocations move with its bytes.
+// Keep the cell as an object view so copying a row preserves every relocation.
+constant_object_row_cell :: proc(p: ^Program, row: Comptime_Value, number: u32) -> (cell: Comptime_Value, ok: bool) {
+	storage := &p.types[Type_Id(row.int_hi)]
+	record  := &p.types[type_unwrap_distinct(p, storage.element_type)]
+	if number >= record.field_count || number >= storage.field_count do return {}, false
+	field  := &p.fields[record.first_field + number]
+	size   := p.types[field.type_id].size
+	column := row.object_id
+	start  := u64(row.byte_offset)
+	if size == 0 do return { kind = .Object, type_id = field.type_id, object_id = column }, true
+	if storage.kind == .Slice {
+		pointer := start + u64(number) * u64(program_pointer_size(p))
+		if pointer > U32_MAX do return {}, false
+		link, found := constant_object_reloc_find(&p.constant_objects[column], u32(pointer))
+		if !found || link.kind != .Object || link.target == 0 || link.target >= p.constant_object_count do return {}, false
+		column = link.target
+		start  = u64(link.addend)
+	} else {
+		start += u64(p.fields[storage.first_field + number].offset)
+	}
+	offset := start + u64(row.int_val) * u64(size)
+	if offset > U32_MAX || offset + u64(size) > u64(len(p.constant_objects[column].bytes)) do return {}, false
+	return {kind = .Object, type_id = field.type_id, object_id = column, byte_offset = u32(offset)}, true
+}
+
 @(private = "file")
-constant_object_transfer_row :: proc(p: ^Program, storage: ^Type_Info, container, row: Comptime_Value, index: u32, write: bool) -> bool {
-	if row.kind != .Object || row.object_id == 0 || row.object_id >= p.constant_object_count do return false
-	record := &p.types[type_unwrap_distinct(p, storage.element_type)]
-	if record.field_count != storage.field_count do return false
+constant_object_copy_row :: proc(p: ^Program, destination, source: Comptime_Value) -> bool {
+	record := &p.types[type_unwrap_distinct(p, destination.type_id)]
 
 	for number in u32(0)..<record.field_count {
 		field := &p.fields[record.first_field + number]
-		size  := p.types[field.type_id].size
-		if size == 0 do continue
-		column := container.object_id
-		start  := container.byte_offset
-		if storage.kind == .Slice {
-			pointer     := start + number * u32(program_pointer_size(p))
-			link, found := constant_object_reloc_find(&p.constant_objects[column], pointer)
-			if !found || link.kind != .Object || link.target == 0 || link.target >= p.constant_object_count do return false
-			column = link.target
-			start  = link.addend
-		} else {
-			start += p.fields[storage.first_field + number].offset
-		}
-		offset := u64(start) + u64(index) * u64(size)
-		if offset + u64(size) > u64(len(p.constant_objects[column].bytes)) do return false
-		cell := Comptime_Value {kind = .Object, type_id = field.type_id, object_id = column, byte_offset = u32(offset)}
-		part := Comptime_Value {kind = .Object, type_id = field.type_id, object_id = row.object_id, byte_offset = row.byte_offset + field.offset}
-		if write {
-			if !constant_object_write_value(p, cell.object_id, cell.byte_offset, field.type_id, part) do return false
-		} else {
-			if !constant_object_write_value(p, part.object_id, part.byte_offset, field.type_id, cell) do return false
-		}
+		if p.types[field.type_id].size == 0 do continue
+		from := Comptime_Value {kind = .Object, type_id = field.type_id, object_id = source.object_id, byte_offset = source.byte_offset + field.offset}
+		into := Comptime_Value {kind = .Object, type_id = field.type_id, object_id = destination.object_id, byte_offset = destination.byte_offset + field.offset}
+		if source.kind == .Row do from = constant_object_row_cell(p, source, number) or_return
+		if destination.kind == .Row do into = constant_object_row_cell(p, destination, number) or_return
+		if !constant_object_write_value(p, into.object_id, into.byte_offset, field.type_id, from) do return false
 	}
 
 	return true
+}
+
+constant_object_materialize_row :: proc(p: ^Program, row: Comptime_Value) -> (value: Comptime_Value, ok: bool) {
+	if p.checking_probe || p.in_codegen do return {}, false
+	record := &p.types[row.type_id]
+	object := constant_object_new(p, record.size, record.align) or_return
+	value   = {kind = .Object, type_id = row.type_id, object_id = object}
+	return value, constant_object_copy_row(p, value, row)
 }
 
 // All column pointers borrow the same array. The final word holds the length even when a row has no fields.
@@ -525,11 +548,14 @@ constant_object_slice :: proc(p: ^Program, slice_type: Type_Id, array: ^Type_Inf
 	return Comptime_Value {kind = .Object, type_id = slice_type, object_id = header}, true
 }
 
-constant_object_write_element :: proc(p: ^Program, object_id: u32, array: ^Type_Info, index: u32, value: Comptime_Value) -> bool {
+constant_object_write_element :: proc(p: ^Program, object_id: u32, array_type: Type_Id, index: u32, value: Comptime_Value) -> bool {
+	array := &p.types[array_type]
 	if index >= array.array_length do return false
 	if array.is_soa {
-		container := Comptime_Value {kind = .Object, .object_id}
-		return constant_object_transfer_row(p, array, container, value, index, true)
+		if value.kind != .Object && value.kind != .Row do return false
+		row := Comptime_Value {kind = .Row, type_id = array.element_type, .object_id, int_val = i64(index),
+			int_hi = u64(array_type)}
+		return constant_object_copy_row(p, row, value)
 	}
 	size := p.types[array.element_type].size
 	return constant_object_write_value(p, object_id, index * size, array.element_type, value)
@@ -537,6 +563,17 @@ constant_object_write_element :: proc(p: ^Program, object_id: u32, array: ^Type_
 
 // Reads element `index` from an array, `#simd`, or slice `Comptime_Value`.
 constant_object_index :: proc(p: ^Program, value: Comptime_Value, index: u64) -> (result: Comptime_Value, ok: bool) {
+	if value.kind == .Code_Arguments {
+		if index >= u64(value.int_val) do return {}, false
+		nodes    := p.files[value.object_id].ast.nodes
+		argument := value.byte_offset
+
+		for _ in u64(0)..<index do argument = nodes[argument].next
+
+		expression := nodes[argument].a if nodes[argument].kind == .Field_Init else argument
+		code       := syntax_code(p, value.object_id, expression)
+		return code, code.kind == .Code
+	}
 	if value.type_id == TYPE_INVALID do return {}, false
 	if value.kind == .Bytes || value.kind == .String {
 		if index >= u64(len(value.str_val)) do return {}, false
@@ -550,11 +587,8 @@ constant_object_index :: proc(p: ^Program, value: Comptime_Value, index: u64) ->
 		length := constant_object_length(p, value) or_return
 		if index >= length || index > U32_MAX do return {}, false
 		if !require_type_layout(p, t.element_type) do return {}, false
-		record := &p.types[t.element_type]
-		object := constant_object_new(p, record.size, record.align) or_return
-		row    := Comptime_Value {kind = .Object, type_id = t.element_type, object_id = object}
-		if !constant_object_transfer_row(p, t, value, row, u32(index), false) do return {}, false
-		return row, true
+		return {kind = .Row, type_id = t.element_type, object_id = value.object_id, byte_offset = value.byte_offset,
+			int_val = i64(index), int_hi = u64(cur)}, true
 	}
 	if t.kind == .Array || t.kind == .Simd {
 		if index >= u64(t.array_length) do return {}, false
@@ -579,6 +613,7 @@ constant_object_index :: proc(p: ^Program, value: Comptime_Value, index: u64) ->
 
 // Returns the element count of a slice, array, or `#simd` `Comptime_Value`.
 constant_object_length :: proc(p: ^Program, value: Comptime_Value) -> (length: u64, ok: bool) {
+	if value.kind == .Code_Arguments do return u64(value.int_val), true
 	if value.kind == .Bytes || value.kind == .String do return u64(len(value.str_val)), true
 	if value.kind != .Object || value.object_id == 0 || value.object_id >= p.constant_object_count || value.type_id == TYPE_INVALID do return 0, false
 	cur := type_unwrap_distinct(p, value.type_id)

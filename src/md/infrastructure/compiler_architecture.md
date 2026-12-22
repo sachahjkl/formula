@@ -259,6 +259,10 @@ An identifier mask already locates the first delimiter. Only a short tail needs 
   Keep the target symbol and the addend until the writer knows the final section and offset.
   During interpretation, reserve the address before following references back to the same constant.
   Read a field or element of a stored constant from its typed object. The integer slot of a local binding cannot represent a record.
+  Keep an indexed column row as a view of its container and position. A field read uses the cell in that column directly.
+  Materialize a row only when an aggregate needs contiguous storage. Copy the cells into that destination with their relocations.
+  Workers, probes and code generation read published constant storage. A projection does not add an object to that storage.
+  A read-only projection of call arguments keeps the syntax of the call. An argument index reads the corresponding syntax node.
   A column selection shares its type and offset with the expression checker. Convert an enum key to a position before reading storage.
   Publish a projected value and a result of `#run` through the same operation. The type determines how to read the value.
   A literal can keep its syntax. Carry the field type and both words of an integer through a chain of literal projections.
