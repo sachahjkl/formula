@@ -1,0 +1,214 @@
+# Typed services
+
+## Decision and first consumers
+
+Use B and C together. A trailing `#requires` declares the permitted service set.
+Omitting it asks the checker to infer the set. `#requires()` forbids any unsatisfied need.
+Keep inferred needs visible on public procedures too. A separate attribute spelling adds no information.
+
+FMDB must survive failure between writing a suffix and publishing its last word.
+Today, changing a clock or a disk at an application root cannot redirect a deeply nested direct OS call.
+Module parameters can select a type at import time. They cannot select two state instances in adjacent lexical blocks.
+A context field can carry state but cannot prove that every caller supplied a service.
+A global registry would also leak state between tests. Keep interface, instance, scope and effects separate.
+
+The examples below describe the target language. They are design cases until matching tests run.
+Keep the qualification branch independent. Record unsupported cases explicitly.
+
+## Operations, state and selection
+
+```formula
+Clock :: interface {
+    now        :: proc() -> Timestamp
+    monotonic  :: proc() -> Duration
+    resolution :: proc() -> Duration
+}
+
+Filesystem :: interface {
+    read   :: proc(path: string, allocator: Allocator) -> ([]u8, Error)
+    write  :: proc(path: string, data: []u8) -> Error
+    remove :: proc(path: string) -> Error
+    exists :: proc(path: string) -> bool
+}
+
+Random :: interface {
+    fill :: proc(destination: []u8) -> Error
+}
+
+Fixed_Clock :: struct { timestamp: Timestamp }
+now :: proc(clock: ^Fixed_Clock) -> Timestamp { return clock.timestamp }
+```
+
+The fixed clock example shows one operation. Check every required operation, receiver, argument,
+result, calling convention and effect bound before admitting a provider. Resolve names in the provider's defining module.
+Use a declaration identity for a service. Structural matching selects implementations.
+Two interfaces with identical operations can still represent distinct needs.
+Resolve qualified names and imports before inference. Diagnose ambiguous or shadowed service names at the use.
+
+```formula
+save_document :: proc(path: string, document: Document) -> Error
+    #requires(Filesystem, Clock)
+{
+    timestamp := clock.now()
+    data := serialize(document, timestamp)
+    return filesystem.write(path, data)
+}
+
+main :: proc() {
+    disk: Linux_Filesystem
+    clock_source: System_Clock
+    #provide {
+        Filesystem = &disk,
+        Clock = &clock_source,
+    } {
+        application.run()
+    }
+}
+```
+
+A provider expression runs once in source order in the outer environment.
+Reject duplicate bindings in one block. The nearest binding wins. Restore the outer environment on every exit,
+including early return, loop exits and deferred calls. Execute a defer with its lexical providers.
+The owner retains state. Do not copy an allocator, lock or transaction into a hidden global.
+A type-level interface carries no runtime data. An erased provider explicitly carries a table of procedures and a state pointer.
+Use this form for plugins, virtual mounts, audio devices, remote connections and renderer selection.
+Check its operation signatures and effect bounds at construction. Preserve dynamic dispatch when the target is unknown.
+
+## Inference, effects and identity
+
+Record operations and call sites after overload resolution. Include defaults, operators, specializations, generated calls and callbacks.
+For each call, propagate the callee's needs minus the bindings covering that edge. Include the provider's own needs.
+Solve recursive groups to a fixed point with an explicit work list. Reject circular provider construction.
+An annotation bounds the inferred set. Preserve the declared contract at public boundaries.
+At an executable root, report the first missing provider with a stable path:
+
+```text
+application.run requires Network
+  application.run -> synchronize_documents -> download_document -> network.request
+  No provider for Network is available in this scope.
+```
+
+Check negative effects after binding. A disk write can block. An in-memory write can allocate.
+A static read can avoid both. A remote filesystem can use a network.
+A missing effect summary for a foreign call or an indirect call prevents a proof.
+Never infer purity from the absence of one effect.
+
+```formula
+@(no_blocking, no_filesystem, no_network)
+render_frame :: proc(window: ^Window) {
+    render_sidebar(window)
+    render_documents(window)
+    render_status(window)
+}
+```
+
+Explain a violation through `render_frame -> render_documents -> document_icon -> load_thumbnail -> filesystem.read`.
+Name the selected provider, operation, forbidden effect and source locations. Test opaque calls too.
+
+Specialize on procedure identity, generic arguments, relevant options and the ordered provider types actually needed.
+Pass state separately. Two fixed dates must share code. A changed network provider must leave rendering and saving intact.
+With three choices per service, render needs at most three clock variants, save nine clock/disk pairs and sync three network variants.
+An independent function has one body even with five services and 243 combinations at the root.
+Lower static operations to ordinary direct calls before optimization. Keep service policy out of backends.
+Compare IR, relocations and instructions with a hand-wired equivalent. Check that Modus pays nothing for unused services.
+
+## Lifetime and tasks
+
+Borrow scoped state through synchronous calls. Reject a pointer, closure or task that can outlive the binding.
+Test returns, stores, aliases, nested scopes, callbacks, cancellation and all exit paths.
+Share immutable clocks and explicitly synchronized loggers. Recreate thread-local scratch allocators.
+Transfer exclusive transactions only with explicit ownership. Reject window access on a different thread.
+Require a proven join or owned transfer before a task can escape. An unknown lifetime prevents borrowing.
+Keep these checks local to service state; a general ownership system is a separate decision.
+
+## Deterministic simulation
+
+Reuse existing OS and allocator operations. Keep platform details in system files.
+Tests own their state and allocators. No test consults real time or a host file as a fallback.
+
+```formula
+@(test)
+save_survives_disk_full :: proc(t: ^testing.T) {
+    disk := simulated.filesystem()
+    disk.capacity = 1024
+    #provide { Filesystem = &disk } {
+        create_document("document.fms")
+        disk.fail_next_write(.No_Space)
+        result := save_document("document.fms")
+        testing.expect_value(t, result, .No_Space)
+        testing.expect(t, document_is_intact())
+    }
+}
+```
+
+Model dirty bytes separately from synchronized bytes. Model directory durability separately from file contents.
+Crash at each FMDB publication boundary. Reopen through the real reader and authenticate the parent or complete child.
+Include partial writes, failed sync, rename, permissions, deletion, stale writers and recovery after rollback failure.
+Keep native integration tests for locking, actual sync and operating system errors.
+
+First record a successful operation trace: open, read, allocate, write twice, synchronize, rename, close.
+Replay from the same initial state with one compatible failure at each occurrence.
+Preserve arguments, outcome, partial counts, logical time, schedule, seed and failure position.
+Reject the first divergent event or an unused suffix during exact replay. A fault run can legitimately take a different cleanup path.
+Record that new path for exact replay. Test operation 147, cleanup and repeated failures without fixed capacity limits.
+
+| Domain | Real provider | Controlled provider |
+| --- | --- | --- |
+| Files | Native disk | Memory, read-only, quota, short writes and crash |
+| Time | Wall and monotonic clocks | Fixed, paused, scaled, manual advance and wall jumps |
+| Randomness | Host entropy | Seeded or recorded test inputs, never a production entropy substitute |
+| Network | Sockets | Scripted reads, disconnects, delays and recorded responses |
+| Processes | OS children | Exit, timeout, early termination and captured streams |
+| Environment and stdio | Host variables and terminal | Isolated map and buffers |
+| Logging and allocation | Existing logger and allocator | Collector, budgets, counts and precise failures |
+| Scheduler | Threads and tasks | Deterministic choices, cancellation and replay |
+| Trame | Clipboard, windows, input and audio | Memory clipboard, virtual windows, event trace and audio buffer |
+
+Exercise Linux, Windows and Modus with native providers where available.
+Run unit tests in memory, integration tests with temporary files and local peers, and incident replay with recorded inputs.
+Run GUI tests headless. Keep application-specific adapters in Trame.
+
+## Source, cache and inspection
+
+Keep syntax in `std:lang`, including directive nodes, formatter, highlighting, stable identities and FMDB round trips.
+Keep `src/checker` responsible for requirements, scopes, provider matching, effects and specialization.
+Use `src/ir` for lowering, `src/buildcache` for derived answers and `src/inspect` for collection.
+Share graph queries through `std:devenv/dependencies`. Keep simulation, fault selection and replay in `std:testing`.
+Avoid a second OS API. Extend the existing filesystem, temporal, random, network and process modules at the operation boundary.
+
+Index derived results by revision, declaration, configuration and compiler identity. Never persist process pointers.
+Track missing lookups and provider implementation changes. Changing the memory provider invalidates its consumers only.
+Compare every incremental result with fresh diagnostics, reachability and image bytes across undo, branches, merges and reopen.
+
+Show needs, providers and effects in Structure; paths in Graph; dispatch costs in Perf; changes in History.
+For example: `save_document` gains Clock and allocation, loses Network and process startup.
+Share selection by identity. Compute on a worker. Expose the same facts to machine-readable inspection:
+list disk users, explain a blocking path, find real clocks in tests, network callers, deterministic providers and unknown effects.
+Verify full-window captures and keyboard navigation before claiming visual acceptance.
+
+## Use the compiler on itself
+
+Run the same service queries over the driver, checker and standard library. Explain concrete host paths before changing them.
+Start with compiler file loading, diagnostics, time measurement and FMDB publication. Replace one dependency at a time.
+Keep the seed able to compile the primary compiler before using new syntax there.
+Test a failed source read, a failed output write and a fixed clock through real compiler entry points.
+Separate deterministic compilation from measurement and logging. Compare produced images and diagnostics against native providers.
+Check the standard library for accidental host calls in pure data operations and add regressions for each corrected path.
+Require identical self-hosted generations and check that service-free procedures retain their ABI and instruction counts.
+
+## Delivery order and acceptance
+
+1. Bind real and simulated clocks and files using current constructs. Prove that two instances never share state.
+2. Drive FMDB through fault injection and replay. Verify durable bytes through the real reader.
+3. Infer transitive needs and check explicit `#requires` boundaries. Include recursion and indirect calls.
+4. Bind `#provide`, specialize direct calls and preserve explicit dynamic providers. Compare hand-written code.
+5. Check provider effects against a real frame path and report the full chain.
+6. Reject scope escapes, unsound transfers and thread violations. Cover cancellation and joins.
+7. Exercise network, processes, environment, streams, logging, allocation, scheduling and Trame providers.
+8. Verify text and FMDB parity, incremental reuse, inspection and all four views on real projects.
+
+For each slice keep a failing case, a positive consumer, independent tests, reference updates and a changelog fragment.
+Before integration verify cold bootstrap, debug and release fixed points, one and sixteen threads, cross-target builds,
+the full suite and the speed budget on a reserved host. Separate measured results from design targets.
+The initial estimate covers 12,100–25,200 production lines, 7,000–15,000 test lines and 1,000–2,000 documentation lines.
+These ranges express uncertainty. They set no code quota.

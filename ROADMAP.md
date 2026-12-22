@@ -4,6 +4,8 @@ Each step adds one capability to a compiler that works, and has the measures tha
 
 ## Now
 
+- **Bind typed services.** Verify [service requirements and providers](src/md/features/typed_services.md) across calls. Replay failures in FMDB and inspect service paths in the workbench.
+
 - **Separate source data from compiler state.** Give editors and tools one structural model in the standard library. Keep the text reader and direct compilation through the same checker. See [source architecture](src/md/features/source_architecture.md).
 - **Size source operations from their inputs.** Check each reader, query, editor and writer for fixed buffers that reject valid input. Test allocation failure and unchanged parent data at each boundary. See [source architecture](src/md/features/source_architecture.md).
 - **Measure interactive editing.** Measure input, projection, validation, undo and publication separately on the compiler itself. Report peak memory, median and tail latency for the [working copy](src/md/features/structured_source.md#working-copy-and-named-changes).
