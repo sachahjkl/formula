@@ -1006,6 +1006,43 @@ from 589.04 to 588.77 ms. The single-thread check changed from 239.44 to 227.96 
 the first result. Both versions executed 298.42–298.44 billion instructions at 16 threads.
 These measurements do not establish an overall latency improvement.
 
+### Slice returns and partial replay in specializations
+
+Compare f442b1e9 with the candidate on the fixed compiler rename. The candidate reused
+2,756 parameter reads and 7,375 direct field positions per indexed build at both thread counts.
+These are partial operations. The checker still verifies the call target, conversions, layout,
+allocation effects and diagnostics. The compiler corpus still replays 69 complete specializations.
+The separate worker test replays a slice element return after changing the element type.
+The allocation test moves a field, changes its type at the same position and supplies an invalid allocator.
+
+Run the candidate, baseline, baseline and candidate in that order. Each run has six pairs per thread count.
+Use the median of twelve indexed builds per version and thread count.
+
+| Indexed Perf, median ms | 1 thread before / after | 16 threads before / after |
+| --- | ---: | ---: |
+| Rebuild the editor index separately | 260.60 / 261.51 | 261.78 / 266.65 |
+| Body pass | 119.10 / 126.57 | 76.89 / 77.38 |
+| All checks | 229.01 / 242.96 | 126.06 / 126.18 |
+| Load, check and generate | 1468.37 / 1538.11 | 314.91 / 316.15 |
+| Complete report | 1722.60 / 1800.23 | 588.88 / 589.47 |
+
+The CLI has no previous index. Six balanced rounds gave these median wall times:
+
+| CLI, median ms | 1 thread before / after | 16 threads before / after |
+| --- | ---: | ---: |
+| Text | 1482.5 / 1532.5 | 299 / 299 |
+| FMDB | 1568.5 / 1520.5 | 313.5 / 314 |
+
+All 96 measured Perf builds and 48 CLI builds matched their respective executable references.
+All 26 JSON diagnostics matched at both thread counts across the two versions.
+
+In the reverse order, the median indexed check changed from 239.63 to 229.08 ms at one thread
+and from 126.23 to 125.96 ms at 16 threads. Both 16-thread builds took 316.32 ms for load,
+check and generation. The 16-thread body pass took 77.03 and 77.39 ms respectively.
+It cost 0.36 to 0.49 ms more in the two runs. The full runner used about 298.43 and 298.51
+billion user instructions at 16 threads. The operation counts do not establish a speedup.
+The index retains a four-byte position per node in a specialization that needs the table.
+
 ### Moving a procedure between compiler modules
 
 Freeze `src/driver` on Linux amd64 with `--release --portable --database`. Use a separate copy for each trial.
