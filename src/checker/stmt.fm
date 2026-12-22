@@ -4003,11 +4003,15 @@ check_statement_switch :: proc(bc: ^Body_Checker, node: u32) {
 	bc.switch_depth -= 1
 }
 
-@(private)
-iteration_node_count :: proc(source: []parser.Ast_Node, node, count: u32) -> u32 {
-	size := u64(count) * u64(count_ast_subtree(source, source[node].c, true)) + 2
-	if size > 0xffffffff do return 0
-	return u32(size)
+Iteration_Error :: enum { None, Length, Product, Header }
+
+// The last node index must leave the diagnostic tag bit clear.
+iteration_node_count :: proc(length: u64, body_nodes: u32) -> (total: u32, failure: Iteration_Error) {
+	if length > U32_MAX do return 0, .Length
+	product := length * u64(body_nodes)
+	if product > u64(ERROR_PLACE_NODE) do return 0, .Product
+	if product + 2 > u64(ERROR_PLACE_NODE) do return 0, .Header
+	return u32(product + 2), .None
 }
 
 @(private)
@@ -4060,8 +4064,8 @@ check_statement_comptime_for :: proc(bc: ^Body_Checker, node: u32) {
 		}
 	}
 	collection: Comptime_Value
-	bkind := Comptime_For_Kind.Struct_Field
-	count := u32(0)
+	bkind  := Comptime_For_Kind.Struct_Field
+	length := u64(0)
 	descriptor_elements := false
 	if argument == parser.NO_NODE {
 		errors_before   := p.error_count
@@ -4075,20 +4079,19 @@ check_statement_comptime_for :: proc(bc: ^Body_Checker, node: u32) {
 		collection = p.comptime_values[constant]
 		bkind      = .Element
 		target_tid = collection.type_id
-		length, known := constant_object_length(p, collection)
-		FOR_COLLECTION_LIMIT :: 131072
-		if !known || length > FOR_COLLECTION_LIMIT {
-			program_error(p, bc.file_index, error_place_node(n.b), "#for requires a constant collection of at most 131072 elements", "E5075")
+		known: bool
+		length, known = constant_object_length(p, collection)
+		if !known {
+			program_error(p, bc.file_index, error_place_node(n.b), "#for requires a constant collection with a known length", "E5075")
 			return
 		}
-		count         = u32(length)
-		element_type := p.types[type_unwrap_distinct(p, target_tid)].element_type
+		element_type       := p.types[type_unwrap_distinct(p, target_tid)].element_type
 		descriptor_elements = element_type != TYPE_INVALID && element_type == prelude_type_lookup(p, "Field_Info")
 	} else {
 		if target_tid == TYPE_INVALID do return
 		ut := type_unwrap_distinct(p, target_tid)
 		ensure_type_layout(p, ut)
-		count = p.types[ut].field_count
+		length = u64(p.types[ut].field_count)
 		if !is_variants {
 			if p.types[ut].kind != .Struct && p.types[ut].kind != .Bit_Field {
 				program_error(p, bc.file_index, n.token, "#for over fields requires a struct or bit_field type", "E5076")
@@ -4114,21 +4117,24 @@ check_statement_comptime_for :: proc(bc: ^Body_Checker, node: u32) {
 			f.iterations = prepared.next
 		}
 	}
-	if count == 0 {
+	if length == 0 {
 		f.node_symbols[node] = 0
 		return
 	}
-	total_nodes := iteration_node_count(f.ast.nodes, node, count)
-	if total_nodes == 0 {
-		program_error(p, bc.file_index, n.token, "#for generates too many syntax nodes", "E5078")
+	total_nodes, failure := iteration_node_count(length, count_ast_subtree(f.ast.nodes, n.c, true))
+	switch failure {
+	case .Length:
+		program_error(p, bc.file_index, error_place_node(n.b), "#for collection length exceeds the 32-bit iteration count", "E5075")
 		return
-	}
-	iter_bytes, ok3 := memory.arena_allocate_bytes_uninitialized(p.arena, int(count) * size_of(u32), align_of(u32))
-	if !ok3 {
-		program_error(p, bc.file_index, n.token, "arena exhausted during #for unrolling", "E5004")
+	case .Product:
+		program_error(p, bc.file_index, n.token, "#for generates too many syntax nodes for the repeated body", "E5078")
 		return
+	case .Header:
+		program_error(p, bc.file_index, n.token, "#for generates too many syntax nodes including the enclosing block and reserved node", "E5078")
+		return
+	case .None:
 	}
-	iter_nodes := ([^]u32)(raw_data(iter_bytes))[:count]
+	count := u32(length)
 	// A second check of the statement (in an argument of a polymorphic call through an `#expand` call, a body that
 	// checks again after a wait) takes the copies of its first check, so their literals keep their procedures
 	// (src/md/infrastructure/compiler_architecture.md, "Determinism", rule 8).
@@ -4142,9 +4148,21 @@ check_statement_comptime_for :: proc(bc: ^Body_Checker, node: u32) {
 	if gen_fi == NO_FILE {
 		cloned_nodes: []parser.Ast_Node
 		parent, children: ^Iteration_Plan
-		if prepared != nil && prepared.count == count && len(prepared.nodes) == int(total_nodes) {
+		reuse := prepared != nil && prepared.count == count && len(prepared.nodes) == int(total_nodes)
+		if reuse {
 			cloned_nodes = prepared.nodes
 			children     = prepared.children
+		} else {
+			cloned_nodes = clone_iterations(p, f.ast.nodes, node, count, total_nodes)
+		}
+		file, ready := clone_source_file(p.arena, f, cloned_nodes)
+		added: bool
+		if ready do gen_fi, added = add_source_file(p, file)
+		if !added {
+			program_error(p, bc.file_index, n.token, "cannot allocate the unrolled file", "E5004")
+			return
+		}
+		if reuse {
 			p.semantic_queries.stats.prepared_iterations += int(count)
 		} else if p.semantic_queries != nil && !p.semantic_queries.replay_only {
 			if f.iterations != nil && f.iterations.node == node {
@@ -4159,49 +4177,9 @@ check_statement_comptime_for :: proc(bc: ^Body_Checker, node: u32) {
 				}
 			}
 		}
-		if len(cloned_nodes) == 0 do cloned_nodes = clone_iterations(p, f.ast.nodes, node, count, total_nodes)
-		nt_bytes, ok1 := memory.arena_allocate_bytes(p.arena, int(total_nodes) * size_of(u32), align_of(u32))
-		ns_bytes, ok2 := memory.arena_allocate_bytes(p.arena, int(total_nodes) * size_of(u32), align_of(u32))
-		if len(cloned_nodes) == 0 || !ok1 || !ok2 {
-			program_error(p, bc.file_index, n.token, "arena exhausted during #for unrolling", "E5004")
-			return
-		}
-
-		cloned_ast      := f.ast
-		cloned_ast.nodes = cloned_nodes
-		cloned_ast.node_count = total_nodes
-		cloned_ast.root       = 1
-
-		added: bool
-		gen_fi, added = add_source_file(p)
-		if !added {
-			program_error(p, bc.file_index, n.token, "cannot allocate the unrolled file", "E3206")
-			return
-		}
-		p.files[gen_fi]^ = Source_File {
-			iterations       = children,
-			iteration_parent = parent,
-			path         = f.path,
-			output_path  = f.output_path,
-			module_index = f.module_index,
-			origin_file  = f.origin_file,
-			file_private = f.file_private,
-			ast        = cloned_ast,
-			node_types = ([^]Type_Id)(raw_data(nt_bytes))[:total_nodes],
-			node_symbols = ([^]u32)(raw_data(ns_bytes))[:total_nodes],
-			insert_file  = f.insert_file,
-			insert_token = f.insert_token,
-			place_file   = f.place_file,
-			place_token  = f.place_token,
-		}
+		file.iterations       = children
+		file.iteration_parent = parent
 	}
-	iteration := p.files[gen_fi].ast.nodes[1].a
-
-	for i in u32(0)..<count {
-		iter_nodes[i] = iteration
-		iteration     = p.files[gen_fi].ast.nodes[iteration].next
-	}
-
 	f.node_symbols[node] = u32(gen_fi) + 1
 
 	val_name := node_tok_text(p, bc.file_index, n.token)
@@ -4212,8 +4190,11 @@ check_statement_comptime_for :: proc(bc: ^Body_Checker, node: u32) {
 	}
 	saved_fi     := bc.file_index
 	bc.file_index = gen_fi
+	copies       := p.files[gen_fi]
+	iteration    := copies.ast.nodes[1].a
 
 	for i in u32(0)..<count {
+		next := copies.ast.nodes[iteration].next
 		binding := Comptime_For_Binding {
 			name       = val_name,
 			kind       = bkind,
@@ -4242,10 +4223,11 @@ check_statement_comptime_for :: proc(bc: ^Body_Checker, node: u32) {
 		if len(idx_name) > 0 {
 			comptime_for_constant(bc, n.token, idx_name, Comptime_Value {kind = .Int, type_id = TYPE_INT, int_val = i64(i)})
 		}
-		check_stmt(bc, iter_nodes[i])
+		check_stmt(bc, iteration)
 		bc.comptime_for_count -= 1
 		body_pop_scope(bc)
-		if bc.hit_polymorphic_call do break
+		if bc.hit_polymorphic_call || p.table_full do break
+		iteration = next
 	}
 
 	bc.file_index = saved_fi

@@ -25,6 +25,13 @@
   tagged unions. Missing variants must fail when the union grows.
 - Filter and reorder descriptors in an ordinary procedure. Specialize
   `#for field in #run saved_fields(Player)` by owner and index.
+- A known collection length stays wide until the checker verifies the iteration count.
+  Each iteration needs a distinct copy of the body. Reserve node zero and the enclosing block.
+  The high bit of a node index marks diagnostic locations. Check both the product and the extra nodes
+  against that representation before allocating. Publish a copy only when its syntax and side tables are ready.
+  Replay uses the same bounds. An unknown length, an oversized expansion and exhausted storage are separate errors.
+  Templates and unrolled loops inherit the same source location and receive fresh semantic tables.
+  The enclosing block links the copies in iteration order. Read its links directly and stop after a storage failure.
 - `#assert(!compiles(expr))` checks a construct without executing it.
   Neither suppressed diagnostics nor tentative bindings can escape.
   Do not convert an internal compiler failure into a negative answer.

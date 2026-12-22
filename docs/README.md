@@ -494,6 +494,9 @@ main :: proc() {
 ```
 
 Use `for` to inspect descriptors. Use `#for` to specialize a body for each element of a constant array or slice.
+The checker needs a known length that fits in `u32`. The copies of the body and two extra nodes must fit in 2^31 syntax nodes.
+If the copies need too much memory, use an ordinary `for` loop when all elements use the same code.
+
 For a subset, return `[]Field_Info` from a filter and use `#for field in #run saved_fields(Player)`.
 The loop index follows the filtered order. `field.index` identifies the original declaration.
 
