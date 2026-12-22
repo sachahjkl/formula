@@ -2,18 +2,22 @@
 
 ## Objective and status
 
-One Formula language has two inputs: traditional `.fm` files and one canonical `.fms` representation.
-An independent Formula program must read, edit and export syntax with `std:` imports alone.
-The compiler and the editor must validate the same transaction against the same revision.
-A compiler layout change must leave the saved program readable and byte-identical on re-encoding.
-Building a captured program must reproduce the executable without the original source tree.
+Formula accepts text files and structured source. Both inputs use the same checker and code generation path.
+The `.fms` extension alone does not identify a format. Read the signature before selecting a reader.
 
-This is the target for `design/structured-source`, separate from `master` and Formula 1.0 qualification.
-The baseline is `39d1cf67`. The paths below describe that baseline or explicitly name their destination.
+- `source import` creates a compact FMS v4 document for a subset of the language.
+- `source freeze` captures the program graph in an immutable FMPK pack.
+- `source freeze --database` stores the same graph in FMDB. This is the persistent format for revisions, branches and drafts.
+
+An independent Formula program can read and edit source objects with `std:` imports alone.
+Compiler adapters add resolved names and types. The compiler and editor must validate a transaction against the same revision.
+A compiler layout change must leave the saved program readable and byte-identical on re-encoding within the same schema.
+Building a portable capture must reproduce the executable without the original source tree.
+
 Read [the experiments and counterexamples](structured_source.md) and [the store design](../data/source_store.md) together with this file.
 [The command guide](../../../docs/structured-source.md) covers the editor, direct compilation and branch operations.
 
-`src/structured` handles a compact editable subset. `src/checker/frozen*.fm` captures the compiler graph.
+`src/structured` owns the compact document. `src/checker/frozen*.fm` maps compiler data to and from the program graph.
 The [source database](../data/source_database.md) owns persistent history. The compiler reads its active catalog directly.
 Keep compact FMS wire tags private to the compact document module. Graph edits use the canonical node and token categories.
 An editable index borrows names and IDs from the graph. It carries no alternative expression grammar.
@@ -50,8 +54,11 @@ Do not copy the index into the snapshot or reuse it after changing the spelling.
 
 Keep three kinds of limits separate:
 
-- The graph encodes 32-bit object lengths and 31-bit local identities. Reject overflow before converting an input or allocating storage.
-- The compact document uses narrower fields and an import budget. Never apply those checks to FMDB.
+- Source objects encode 32-bit lengths. Local identities use 31 bits. Reject overflow before converting an input or allocating storage.
+  The storage layer checks record and generation sizes independently. A valid object can still be too large for a particular generation.
+- The compact header stores the unit count in one byte and the declaration count in two bytes.
+  A short string has a one-byte length. The compact import budget is separate from those field widths.
+  Keep compact checks out of the compiler graph, including queries on its declarations.
 - The checker reserves address ranges for types, fields, symbols and locals. Workers borrow stable addresses in those ranges.
   Growing one table by copying it invalidates pointers in other workers. Any replacement must preserve addresses and deterministic IDs.
   Worker budgets can only defer work to the coordinator. Compare diagnostics and executable bytes after a retry.
@@ -161,34 +168,51 @@ Reserve space from the previous reference counts, but rebuild scope references f
 ```mermaid
 flowchart TB
     UI["src/source_view"] --> W["src/commands"]
+    UI --> C["src/checker"]
     UI --> R
-    W --> C["src/checker"]
+    UI --> I["src/inspect"]
+    I --> B["std:devenv/build/report"]
+    W --> C
+    C --> D["src/structured"]
+    C --> F["std:lang/source/codec"]
+    C --> R["std:lang/source/workspace"]
+    C --> P["std:storage/pack"]
     W --> E["std:lang/source/edit"]
     W --> Q["std:lang/source/query"]
+    C --> Q
+    D --> Q
     W --> M["std:lang/source/merge"]
     M --> E
-    W --> R["std:lang/source/workspace"]
-    R --> F["std:lang/source/codec"]
+    W --> R
+    R --> F
     R --> O["std:storage/database"]
     R --> H["std:devenv/history"]
+    P --> K["std:storage"]
+    O --> K
+    F --> K
+    F --> E
     E --> S["std:lang/source"]
-    C --> S
+    D --> S
+    Q --> F
     Q --> S
     F --> S
-    S --> T["std:lang/syntax"]
-    A["std:lang/parser"] --> T
-    A --> L["std:lang/lexer"]
+    S --> L["std:lang/lexer"]
+    A["std:lang/parser"] --> L
 ```
 
-Arrows denote imports. Compiler adapters supply semantic facts to queries.
-The store accepts bytes and digests. It never interprets a Formula declaration.
-The codec consumes the model. The model imports neither the codec nor the store.
-The checker can consume the model without knowing pack files, windows or revision directories.
+Arrows show selected direct imports. The graph reader in `src/checker` opens packs and databases.
+Keep that dependency in the adapters. Semantic passes consume the loaded program.
+Storage accepts keys and bytes. It never interprets a Formula declaration.
+The codec consumes the model. The model imports neither the codec nor storage.
+`std:lang/source/scalar.fm` uses `lexer.valid_identifier` for edited names.
+This predicate does not tokenize a captured file. `categories.fm` defines the persisted syntax vocabulary.
+The compiler maps those categories to native token and node kinds.
+
 The UI and command line call the workspace. The generated GUI driver serves both `source open` and `build --gui`.
 When neither command uses an analyzer pack, both use the same driver source and cache key.
 The command line checks source options and verifies the pin before launching the driver with the original arguments.
 The linked driver parses those arguments and calls the application controller for the requested view.
-Only the linked driver imports the views. The source worker checks the input again when it loads the editor session.
+The command-line driver does not import the views. The source worker checks the input again when it loads the editor session.
 The source worker reports each successful publication through the command trace. The command owns the text and JSON formats.
 This keeps a failed publication silent on the artifact stream and keeps process output off the interface thread.
 
@@ -217,29 +241,29 @@ A prefix check can report candidates. A maintainer decides whether a shared conc
 `command_line` and `slh_dsa` name single concepts. `git_pack` and `git_tree` name two readers of one format.
 Keep `*_linux.fm`, `*_windows.fm`, `*_modus.fm` and other platform suffixes. A shared file prefix inside one private module is a different question.
 
-| Baseline | Target and responsibility |
+| Owner | Responsibility |
 |---|---|
-| `library/binary/git_{pack,tree}` | `std:binary/git/{pack,tree}`. Keep the existing Git formats independent of native source storage. |
-| `library/binary/elf_wrapper` | `std:binary/elf/wrapper`. Update Modus examples, LPF exclusions, warnings, site discovery, documentation and system binding comments together. |
-| `library/devenv/build_{profile,report,view}` | `std:devenv/build/{profile,report,view}`. Keep reusable report data, readers and controls here. Move compiler-specific collection and launch policy into `src/`. |
-| `library/lang/parser` | Put shared syntax vocabulary in `std:lang/syntax` when the parser and the model need it. Keep tokenization and parsing in `std:lang/{lexer,parser}`. |
-| `src/structured/{document,units,trivia}.fm`, `src/checker/syntax_ids.fm` | `std:lang/source`: `model.fm`, `identity.fm`, `declaration.fm`. Own logical identities, units, declarations and source spelling. |
-| `src/structured/codec.fm`, `src/checker/frozen{,_file,_graph,_resources}.fm` | `std:lang/source/codec`: schema, encode, decode, structural validation. Leave loader observation and reconstruction of `checker.Program` in the compiler. |
-| `src/structured/edits.fm`, `src/checker/syntax_{splice*,move,transfer,imports,relocations}.fm` | `std:lang/source/edit` owns token replacements, splice ordering and conflict checks. Only the compact adapter translates operators to FMS wire tags. The checker resolves spans, checks scope and applies tree changes. |
-| `src/structured/merge.fm`, `src/commands/source_graph.fm` | `std:lang/source/merge`: three-way operations and conflict IDs. The workspace authenticates inputs, replays children and checks the result. |
-| `src/structured/reach.fm` | `std:lang/source/query`: callers, dependencies, trace and ownership over supplied references. |
-| `std:lang/source/workspace` | Verify branch transitions, project the revision DAG and compact draft history. `std:storage/database` owns the physical log. `std:devenv/history` finds the common ancestor. |
+| `std:lang/lexer`, `std:lang/parser` | Read text and build the native syntax tree. |
+| `std:lang/source` | Define permanent identities, syntax categories, declarations, spelling and file metadata. Keep resolved bindings and temporary handles out of saved objects. |
+| `std:lang/source/codec` | Encode and validate source objects and the program directory. Borrow verified payloads when the API permits it. |
+| `std:lang/source/edit` | Describe replacements and splices. Check ordering, identity and conflicts before applying changes. |
+| `std:lang/source/merge` | Merge scalar changes and reconcile ordered splice journals. Report a conflicting identity to the caller. |
+| `std:lang/source/query` | Inspect object sizes and index syntax by identity. Trace paths through the resolved occurrences that the caller supplies. |
+| `std:lang/source/workspace` | Check file catalogs and branch transitions. Read selected syntax, project the revision DAG and compact draft history. |
+| `std:storage/pack`, `std:storage/database` | Authenticate immutable records and manage the physical database log. Revisions and their parent order belong to the source workspace. |
+| `src/structured` | Validate compact documents, translate compact operators and materialize their syntax. Keep compact limits local to this adapter. |
+| `src/checker` | Capture loaded inputs, reconstruct `Program`, resolve bindings, check scopes and validate edits. Discard checker state after its revision changes. |
+| `src/commands` | Check CLI options and pins. Coordinate replay, validation, publication and export. |
 | `std:devenv/{dependencies,symbols,folding}` | Rank links, search symbol prefixes and map visible rows. Keep Formula-specific adapters in `src/source_view`. |
-| `src/source_view/{worker,graph_worker,graph_projection,model}.fm` | Coordinate selection by ID, validation, transactions, query results, invalidation and immutable projections. `std:devenv/history` owns local undo and redo. |
-| `src/source_view/{canvas,connection,map,zoom,panels,style,view}.fm` | `src/source/view`: application layout, commands, menus, theme and camera. Evaluate `std:ui/{graph,code}` for reusable rendering. Check Trame first for controls shared by Froment applications. |
+| `std:devenv/history` | Manage local undo and redo. Find common ancestors for revision queries. |
+| `src/source_view` | Share the selection across views. Prepare immutable projections on the worker. Handle input, layout, menus and camera changes on the interface thread. |
+| `std:devenv/build/{profile,report,view}` | Share measurements, report readers and interface controls. Keep collection of compiler data in `src/inspect`. |
 
 These are responsibility boundaries. Start with files in the parent when there is no independent API.
 Do not move an internal type into the standard library merely to invert an import.
 Use `Allocator` arguments, explicit lifetimes, deterministic iteration and independent tests. Keep shared algorithms in one implementation.
 
-At the baseline, `library/devenv/build_report/binary.fm` imports `formula:checker`, `formula:codegen` and `formula:commands`.
-`build_view` also imports compiler code. Renaming directories alone cannot remove those dependencies.
-Separate immutable report data and producer callbacks from compiler adapters. Exercise the report reader without the `formula:` collection.
+Keep immutable report data and producer callbacks separate from compiler adapters. Exercise the report reader without the `formula:` collection.
 `tools/formulatool/src/commands/stdlib_boundary.fm` uses the token stream from `check.fm` for direct, aliased and relative imports.
 It ignores comments and string examples. Exercise an embedded driver separately.
 The original 34 exceptions are gone. Test the boundary in `tests/formulatool_stdlib_boundary.fm`.
@@ -363,7 +387,8 @@ A physical row or a slot is local to one projection. Resolve persistent IDs agai
   Keep direct links separate from paths. Compact direct links include each matching declaration once in declaration order, even for a self-link.
   Free owned query results with their returned slice length. An empty direct result owns no allocation.
 - Trace shortest paths in source order. Keep the connecting occurrence at every step. Reverse traversal follows the same occurrences.
-  Omit the root even on cycles. Keep the default depth 8 and report truncation only when the requested depth hides a declaration.
+  Keep the root at entry zero. The CLI reports it separately. A cycle cannot add it to the list of reachable declarations.
+  The default CLI depth is 8. Report truncation only when the requested depth hides a declaration.
   Size path storage from the deepest reached declaration. A large requested depth on a small graph must not cause a large allocation.
 - Focus follows the transitive closure of a root ID. Recompute it after changes. Exclude hidden callers.
   An unused import adds no link. Unchecked generic bodies, inactive branches and unbound uses do not establish checked dependencies.
@@ -421,21 +446,21 @@ With the same corpus and protocol, seven alternating pairs gave medians of 10,23
 The direct return saved 0.60% of the entire command. Both JSON outputs matched the baseline byte for byte.
 Keep the nonempty case separate: the inverse index must still reject private destinations.
 
-### Remaining work and release criteria
+### Release criteria
 
-Each step must leave a usable compiler. Record the baseline, affected tests and remaining gaps when handing off.
-Coordinate changes to shared checker files with the Formula qualification session. Keep syntax and semantics frozen.
+1. Run the model, codec and query tests with only `std:` available. Check exact bytes, identity and failure cleanup.
+2. Rebuild Formula from a portable capture without its source tree. Compare diagnostics, exported files and executable bytes with the text input.
+   Change compiler-only state such as loader grouping. Check that the same schema still produces the same capture.
+3. Keep compact file, module and project tests while `source import` writes FMS v4.
+   Any replacement must preserve comments, identities, edits and the documented CLI workflows. Update the guide, package and hook together.
+4. Verify sharing across revisions, divergent branches, both ordered parents and recovery after an interrupted publication.
+   Run the [storage failure matrix](../data/source_store.md) with concurrent writers and with allocation failures.
+5. Check that the editor uses the published revision for inspection, export and compilation. Resume a draft only on explicit request.
+6. Measure changed objects, bytes written, peak memory and latency on the compiler, large procedures and repeated copies. Keep timing opt-in.
 
-1. Group modules by domain and extract persistent ID rules. Test `std:` alone and with the existing graph readers. Preserve existing public IDs.
-2. Extract canonical syntax and the codec. Publish exact byte vectors and import/export fixtures. Run the same queries and transactions through both entry points.
-3. Rebuild Formula from structured source without its original files. Change a compiler-only table layout. Read the previous fixture and re-encode identical bytes.
-   Require semantic equivalence, stable diagnostics and identical output for the same compiler, configuration and inputs.
-4. Retire v4 after the pack covers file, module, project, comments, drafts, portable graph, resources, edits, branches and CLI examples.
-   Remove obsolete tests only after their guarantees have equivalent coverage. Refresh the guide, package and hook together.
-5. Share declarations across revisions. Add packs, branch publication, recovery and compaction. Run the failure matrix in [source storage](../data/source_store.md).
-6. Follow both ordered parents in the revision DAG. Qualify concurrent writers, long chains, divergent branches and recovery.
-7. Extend [semantic queries](../data/source_store.md#semantic-queries-during-a-transaction) to complete bodies only after accounting for generated types, bindings, diagnostics and effects. Compare against a clean check.
-   Measure changed objects, bytes written, peak memory, latency and query work on the compiler, large procedures and repeated copies. Keep timing opt-in.
+The 50 ms target for semantic validation requires incremental checking.
+Track dependencies on generated types, bindings, diagnostics and effects before reusing a checked body.
+Compare [incremental results](../data/source_store.md#semantic-queries-during-a-transaction) with a clean check.
 
 Run targeted tests first: `tests/structured_*.fm`, new standalone library tests, `formulatool check` and `docs-verify` for public examples.
 Before publishing the replacement, run the full suite, fixed points in debug and release, and determinism checks with one and sixteen threads.
