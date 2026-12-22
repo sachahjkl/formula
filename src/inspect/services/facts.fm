@@ -1,0 +1,456 @@
+#module services
+
+#import "../../checker"
+#import "std:collections"
+#import "std:lang/parser"
+#import "std:memory"
+#import "std:slice"
+#import "std:sort"
+#import "std:strings"
+
+// Id is a public source identity, or zero when no captured node matches.
+Anchor :: struct {
+	id: u64,
+	path: string,
+	start, end: u32,
+}
+
+Declaration :: struct {
+	site: Anchor,
+	name, module_name: string,
+}
+
+Range :: struct { first, count: int }
+
+// These indices refer to Facts.variants in this snapshot only. Zero means absent.
+Variant_Id :: distinct int
+
+Receiver :: struct {
+	service, provider: Declaration,
+}
+
+Variant :: struct {
+	declaration: Declaration,
+	name: string,
+	receivers, bindings, calls: Range,
+	effects: Effect_Facts,
+	context_facts: Context_Facts,
+}
+
+Binding_Fact :: struct {
+	caller: Variant_Id,
+	declaration: u64,
+	site: Anchor,
+	receiver: Receiver,
+}
+
+Call_Fact :: struct {
+	caller, target: Variant_Id,
+	declaration: u64,
+	site: Anchor,
+	service: Declaration,
+	operation: string,
+}
+
+Occurrence_Kind :: enum { Binding, Call }
+
+Occurrence :: struct {
+	id, declaration: u64,
+	kind: Occurrence_Kind,
+	index: int,
+}
+
+Summary :: struct {
+	declaration: u64,
+	variants, bindings, calls, needs: Range,
+	effects: Effect_Summary,
+	context_facts: Context_Summary,
+}
+
+Fact_Value :: enum u8 { Unavailable, Unknown, False, True }
+Fact_Values :: bit_set[Fact_Value; u8]
+
+Effect_Summary :: struct {
+	blocking, allocates, requires_active: Fact_Values,
+	unresolved_callback, unchecked_callback: Fact_Values,
+}
+
+Context_Summary :: struct {
+	abi_has_context, uses_context, pushes_lexical_context, calls_indirect_context: Fact_Values,
+}
+
+// A snapshot owns every string and contains no checked symbol, type or file ID.
+Facts :: struct {
+	variants: []Variant,
+	receivers: []Receiver,
+	bindings: []Binding_Fact,
+	calls: []Call_Fact,
+	summaries: []Summary,
+	needs: []Declaration,
+	@(private = "file") selection: []Occurrence,
+}
+
+@(private = "file")
+Original_Node :: struct {
+	file: checker.File_Id,
+	kind: parser.Node_Kind,
+	token, start, end: u32,
+}
+
+@(private = "file")
+Facts_Builder :: struct {
+	program: ^checker.Program,
+	graph: ^checker.Frozen_Syntax,
+	allocator: Allocator,
+	indexed: collections.Map(checker.File_Id, bool),
+	nodes: collections.Map(Original_Node, u64),
+	declarations: collections.Map(u32, Declaration),
+	providers: collections.Map(checker.Type_Id, Declaration),
+}
+
+@(private = "file")
+source_key :: proc(file: checker.File_Id, node: parser.Ast_Node) -> Original_Node {
+	return {.file, kind = node.kind, token = node.token, start = node.span_start, end = node.span_end}
+}
+
+@(private = "file")
+index_original_nodes :: proc(builder: ^Facts_Builder, file: checker.File_Id, tree: ^parser.Ast) -> memory.Allocator_Error {
+	for node, slot in tree.nodes[:tree.node_count] {
+		if node.kind == .Invalid || slot == int(parser.NO_NODE) do continue
+		key := source_key(file, node)
+		identity := checker.syntax_source_identity(builder.graph, file, u32(slot))
+		if _, repeated := collections.map_get(&builder.nodes, key); repeated do identity = 0
+		collections.map_set(&builder.nodes, key, identity) or_return
+	}
+	return collections.map_set(&builder.indexed, file, true)
+}
+
+@(private = "file")
+source_anchor :: proc(builder: ^Facts_Builder, site: checker.Service_Site) -> (anchor: Anchor, failure: memory.Allocator_Error) {
+	p := builder.program
+	if u32(site.file) >= p.file_count || site.node == parser.NO_NODE do return
+	file := p.files[site.file]
+	if site.node >= file.ast.node_count do return
+	node := file.ast.nodes[site.node]
+	original := file.origin_file
+	tree := checker.syntax_source_ast(builder.graph, original)
+	shared_tokens := u32(original) < p.file_count && raw_data(file.ast.tokens) == raw_data(p.files[original].ast.tokens)
+	if original == site.file && tree != nil && site.node < tree.node_count &&
+		source_key(original, tree.nodes[site.node]) == source_key(original, node) {
+		anchor.id = checker.syntax_source_identity(builder.graph, original, site.node)
+	} else if tree != nil && shared_tokens {
+		// Generic instances use fresh node slots but share the original tokens.
+		if !collections.map_has(&builder.indexed, original) do index_original_nodes(builder, original, tree) or_return
+		anchor.id, _ = collections.map_get(&builder.nodes, source_key(original, node))
+	}
+
+	if original != site.file && !shared_tokens {
+		place := file.insert_file
+		token_id := file.insert_token
+		if place == checker.NO_FILE && file.place_file != 0 {
+			place = checker.File_Id(file.place_file - 1)
+			token_id = file.place_token
+		}
+		if u32(place) < p.file_count && int(token_id) < len(p.files[place].ast.tokens) {
+			origin := p.files[place]
+			token := origin.ast.tokens[token_id]
+			anchor.path = strings.clone(origin.path, builder.allocator) or_return
+			anchor.start, anchor.end = token.start, token.start + token.length
+		}
+		return
+	}
+	anchor.path = strings.clone(file.path, builder.allocator) or_return
+	anchor.start, anchor.end = node.span_start, node.span_end
+	return
+}
+
+@(private = "file")
+source_declaration :: proc(builder: ^Facts_Builder, symbol: u32) -> (declaration: Declaration, failure: memory.Allocator_Error) {
+	if symbol == 0 do return
+	if previous, found := collections.map_get(&builder.declarations, symbol); found do return previous
+	p := builder.program
+	entry := &p.symbols[symbol]
+	declaration.site = source_anchor(builder, {entry.file_index, entry.decl_node}) or_return
+	name := entry.name
+	if entry.decl_node != parser.NO_NODE && u32(entry.file_index) < p.file_count {
+		file := p.files[entry.file_index]
+		if entry.decl_node < file.ast.node_count {
+			name = checker.node_tok_text(p, entry.file_index, file.ast.nodes[entry.decl_node].token)
+		}
+	}
+	declaration.name = strings.clone(name, builder.allocator) or_return
+	declaration.module_name = strings.clone(checker.module_output_name(p, entry.module_index), builder.allocator) or_return
+	collections.map_set(&builder.declarations, symbol, declaration) or_return
+	return
+}
+
+@(private = "file")
+source_receiver :: proc(builder: ^Facts_Builder, service: u32, type_id: checker.Type_Id)
+	-> (receiver: Receiver, failure: memory.Allocator_Error) {
+	receiver.service = source_declaration(builder, service) or_return
+	p := builder.program
+	if !checker.type_id_valid(p, type_id) || p.types[type_id].kind != .Pointer do return
+	element := p.types[type_id].element_type
+	if !checker.type_id_valid(p, element) do return
+	if provider, found := collections.map_get(&builder.providers, element); found {
+		receiver.provider = provider
+		return
+	}
+	declaration := checker.type_declaration(&p.types[element])
+	receiver.provider.name = strings.clone(declaration.name, builder.allocator) or_return
+	receiver.provider.module_name = strings.clone(checker.module_output_name(p, declaration.module_index), builder.allocator) or_return
+	receiver.provider.site = source_anchor(builder, {declaration.decl_file, declaration.decl_node}) or_return
+	collections.map_set(&builder.providers, element, receiver.provider) or_return
+	return
+}
+
+@(private = "file")
+Procedure_Source :: struct { procedure: Procedure, declaration: Declaration }
+
+@(private = "file")
+procedure_source_less :: proc(left, right: Procedure_Source) -> bool {
+	if left.declaration.site.id != right.declaration.site.id do return left.declaration.site.id < right.declaration.site.id
+	return left.procedure.symbol < right.procedure.symbol
+}
+
+@(private = "file")
+call_fact_less :: proc(left, right: Call_Fact) -> bool {
+	if left.declaration != right.declaration do return left.declaration < right.declaration
+	if left.caller != right.caller do return left.caller < right.caller
+	if left.site.id != right.site.id do return left.site.id < right.site.id
+	if left.site.start != right.site.start do return left.site.start < right.site.start
+	return left.target < right.target
+}
+
+@(private = "file")
+binding_fact_less :: proc(left, right: Binding_Fact) -> bool {
+	if left.declaration != right.declaration do return left.declaration < right.declaration
+	if left.caller != right.caller do return left.caller < right.caller
+	if left.site.id != right.site.id do return left.site.id < right.site.id
+	if left.site.start != right.site.start do return left.site.start < right.site.start
+	return false
+}
+
+@(private = "file")
+occurrence_less :: proc(left, right: Occurrence) -> bool {
+	if left.id != right.id do return left.id < right.id
+	if left.kind != right.kind do return left.kind < right.kind
+	return left.index < right.index
+}
+
+@(private = "file")
+fact_values :: proc(fact: Fact) -> Fact_Values {
+	switch fact.status {
+	case .Unavailable: return {.Unavailable}
+	case .Unknown: return {.Unknown}
+	case .Proven: return {.True} if fact.value else {.False}
+	}
+}
+
+@(private = "file")
+summarize_effects :: proc(summary: ^Summary, body: Variant) {
+	effects := &summary.effects
+	effects.blocking |= fact_values(body.effects.blocking)
+	effects.allocates |= fact_values(body.effects.allocates)
+	effects.requires_active |= fact_values(body.effects.requires_active)
+	effects.unresolved_callback |= fact_values(body.effects.unresolved_callback)
+	effects.unchecked_callback |= fact_values(body.effects.unchecked_callback)
+	context_facts := &summary.context_facts
+	context_facts.abi_has_context |= fact_values(body.context_facts.abi_has_context)
+	context_facts.uses_context |= fact_values(body.context_facts.uses_context)
+	context_facts.pushes_lexical_context |= fact_values(body.context_facts.pushes_lexical_context)
+	context_facts.calls_indirect_context |= fact_values(body.context_facts.calls_indirect_context)
+}
+
+@(private = "file")
+summarize :: proc(facts: ^Facts, scratch, allocator: Allocator) -> memory.Allocator_Error {
+	summaries := collections.Array(Summary) {.allocator}
+	needs := collections.Array(Declaration) {.allocator}
+	seen := collections.Map(Declaration, bool) {allocator = scratch}
+	call, binding := 0, 0
+	for variant := 0; variant < len(facts.variants); {
+		declaration := facts.variants[variant].declaration.site.id
+		first := variant
+		for variant < len(facts.variants) && facts.variants[variant].declaration.site.id == declaration do variant += 1
+		first_call, first_binding := call, binding
+		for call < len(facts.calls) && facts.calls[call].declaration == declaration do call += 1
+		for binding < len(facts.bindings) && facts.bindings[binding].declaration == declaration do binding += 1
+		if declaration == 0 do continue
+		collections.map_clear(&seen)
+		first_need := needs.count
+		summary := Summary {
+			.declaration, variants = {first, variant - first}, calls = {first_call, call - first_call},
+			bindings = {first_binding, binding - first_binding},
+		}
+		for body in facts.variants[first:variant] {
+			summarize_effects(&summary, body)
+			range := body.receivers
+			for receiver in facts.receivers[range.first:range.first + range.count] {
+				if collections.map_has(&seen, receiver.service) do continue
+				collections.map_set(&seen, receiver.service, true) or_return
+				collections.array_append(&needs, receiver.service) or_return
+			}
+		}
+		summary.needs = {first_need, needs.count - first_need}
+		collections.array_append(&summaries, summary) or_return
+	}
+	facts.summaries = collections.array_to_slice(&summaries)
+	facts.needs = collections.array_to_slice(&needs)
+
+	selection := collections.Array(Occurrence) {.allocator}
+	for row, index in facts.calls {
+		if row.site.id == 0 do continue
+		collections.array_append(&selection, {row.site.id, row.declaration, .Call, index}) or_return
+	}
+	for row, index in facts.bindings {
+		if row.site.id == 0 do continue
+		collections.array_append(&selection, {row.site.id, row.declaration, .Binding, index}) or_return
+	}
+	facts.selection = collections.array_to_slice(&selection)
+	sort.sort_slice(facts.selection, occurrence_less)
+	return .None
+}
+
+// Read the report before the checked program retires. Do not retain compiler IDs.
+collect_facts :: proc(graph: ^checker.Frozen_Syntax, p: ^checker.Program, scratch, allocator: Allocator)
+	-> (facts: Facts, failure: memory.Allocator_Error) {
+	if p == nil || !p.has_service_requirements do return
+	defer if failure != .None do facts = {}
+	report, collected := collect(p, scratch, collect_bindings = true)
+	if !collected do return {}, .Out_Of_Memory
+	builder := Facts_Builder {
+		program = p, .graph, .allocator, indexed = {allocator = scratch}, nodes = {allocator = scratch},
+		declarations = {allocator = scratch}, providers = {allocator = scratch},
+	}
+	procedures := collections.Array(Procedure_Source) {allocator = scratch}
+	for procedure in report.procedures {
+		symbol := procedure.symbol
+		if checker.service_instance_template(p, symbol) do continue
+		declaration := source_declaration(&builder, checker.service_instance_original(p, symbol)) or_return
+		collections.array_append(&procedures, {.procedure, .declaration}) or_return
+	}
+	order := collections.array_to_slice(&procedures)
+	sort.sort_slice(order, procedure_source_less)
+	variants := collections.Map(u32, Variant_Id) {allocator = scratch}
+	receivers := collections.Array(Receiver) {.allocator}
+	facts.variants = memory.make_slice_non_zeroed(Variant, len(order), allocator) or_return
+	for item, index in order {
+		procedure := item.procedure
+		original := checker.service_instance_original(p, procedure.symbol)
+		name := strings.clone(p.symbols[original].name, allocator) or_return
+		first := receivers.count
+		for input in checker.service_instance_receivers(p, procedure.symbol) {
+			receiver := source_receiver(&builder, input.service, input.type_id) or_return
+			collections.array_append(&receivers, receiver) or_return
+		}
+		facts.variants[index] = {
+			declaration = item.declaration, .name, receivers = {first, receivers.count - first},
+			effects = procedure.effects, context_facts = procedure.context_facts,
+		}
+		collections.map_set(&variants, procedure.symbol, Variant_Id(index + 1)) or_return
+	}
+	facts.receivers = collections.array_to_slice(&receivers)
+	facts.calls = memory.make_slice_non_zeroed(Call_Fact, len(report.calls), allocator) or_return
+	for call, index in report.calls {
+		caller, caller_found := collections.map_get(&variants, call.caller)
+		target, target_found := collections.map_get(&variants, call.target)
+		if !caller_found || !target_found do return {}, .Invalid_Argument
+		site := source_anchor(&builder, call.site) or_return
+		service := source_declaration(&builder, call.service) or_return
+		operation: string
+		if call.service != 0 {
+			nodes := p.files[call.site.file].ast.nodes
+			operation = strings.clone(checker.node_tok_text(p, call.site.file, nodes[nodes[call.site.node].a].token), allocator) or_return
+		}
+		facts.calls[index] = {.caller, .target, declaration = facts.variants[int(caller) - 1].declaration.site.id, .site, .service, .operation}
+	}
+	sort.sort_slice(facts.calls, call_fact_less)
+	for call, index in facts.calls {
+		range := &facts.variants[int(call.caller) - 1].calls
+		if range.count == 0 do range.first = index
+		range.count += 1
+	}
+	facts.bindings = memory.make_slice_non_zeroed(Binding_Fact, len(report.bindings), allocator) or_return
+	for binding, index in report.bindings {
+		caller, found := collections.map_get(&variants, binding.caller)
+		if !found do return {}, .Invalid_Argument
+		site := source_anchor(&builder, binding.site) or_return
+		receiver := source_receiver(&builder, binding.service, binding.provider) or_return
+		facts.bindings[index] = {.caller, declaration = facts.variants[int(caller) - 1].declaration.site.id, .site, .receiver}
+	}
+	sort.sort_slice(facts.bindings, binding_fact_less)
+	for binding, index in facts.bindings {
+		range := &facts.variants[int(binding.caller) - 1].bindings
+		if range.count == 0 do range.first = index
+		range.count += 1
+	}
+	failure = summarize(&facts, scratch, allocator)
+	return
+}
+
+@(private = "file")
+summary_less :: proc(left, right: Summary) -> bool { return left.declaration < right.declaration }
+
+declaration_summary :: proc(facts: ^Facts, declaration: u64) -> (Summary, bool) {
+	index := sort.lower_bound(facts.summaries, Summary {.declaration}, summary_less)
+	if index == len(facts.summaries) || facts.summaries[index].declaration != declaration do return {}, false
+	return facts.summaries[index], true
+}
+
+@(private = "file")
+occurrence_id_less :: proc(left, right: Occurrence) -> bool { return left.id < right.id }
+
+occurrences :: proc(facts: ^Facts, occurrence: u64) -> []Occurrence {
+	first := sort.lower_bound(facts.selection, Occurrence {id = occurrence}, occurrence_id_less)
+	past := sort.upper_bound(facts.selection, Occurrence {id = occurrence}, occurrence_id_less)
+	return facts.selection[first:past]
+}
+
+@(private = "file")
+clone_anchor :: proc(anchor: ^Anchor, allocator: Allocator) -> memory.Allocator_Error {
+	path, failure := strings.clone(anchor.path, allocator)
+	if failure == .None do anchor.path = path
+	return failure
+}
+
+@(private = "file")
+clone_declaration :: proc(declaration: ^Declaration, allocator: Allocator) -> (failure: memory.Allocator_Error) {
+	declaration.name = strings.clone(declaration.name, allocator) or_return
+	declaration.module_name = strings.clone(declaration.module_name, allocator) or_return
+	return clone_anchor(&declaration.site, allocator)
+}
+
+@(private = "file")
+clone_receiver :: proc(receiver: ^Receiver, allocator: Allocator) -> memory.Allocator_Error {
+	clone_declaration(&receiver.service, allocator) or_return
+	return clone_declaration(&receiver.provider, allocator)
+}
+
+// The display can outlive an evicted graph index or a committed working copy.
+clone_facts :: proc(source: Facts, allocator: Allocator) -> (result: Facts, failure: memory.Allocator_Error) {
+	if len(source.variants) == 0 do return
+	defer if failure != .None do result = {}
+	result.variants = slice.clone(source.variants, allocator) or_return
+	result.receivers = slice.clone(source.receivers, allocator) or_return
+	result.calls = slice.clone(source.calls, allocator) or_return
+	result.bindings = slice.clone(source.bindings, allocator) or_return
+	result.summaries = slice.clone(source.summaries, allocator) or_return
+	result.needs = slice.clone(source.needs, allocator) or_return
+	result.selection = slice.clone(source.selection, allocator) or_return
+	for &variant in result.variants {
+		variant.name = strings.clone(variant.name, allocator) or_return
+		clone_declaration(&variant.declaration, allocator) or_return
+	}
+	for &receiver in result.receivers do clone_receiver(&receiver, allocator) or_return
+	for &call in result.calls {
+		call.operation = strings.clone(call.operation, allocator) or_return
+		clone_anchor(&call.site, allocator) or_return
+		clone_declaration(&call.service, allocator) or_return
+	}
+	for &binding in result.bindings {
+		clone_anchor(&binding.site, allocator) or_return
+		clone_receiver(&binding.receiver, allocator) or_return
+	}
+	for &need in result.needs do clone_declaration(&need, allocator) or_return
+	return
+}

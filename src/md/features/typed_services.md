@@ -226,6 +226,13 @@ The context facts are `abi_has_context`, `uses_context`, `pushes_lexical_context
 A lexical push comes from `push_context` or context assignment in the checked body.
 The checker records which checks ran; the collector does not interpret an uncomputed bit as false.
 
+The Workbench worker collects service facts during the existing graph check.
+It maps declarations and call sites to public source identities, including relocated occurrences.
+Generated code without a matching source node keeps its source location when one is known.
+Views share selection by declaration and occurrence. A call occurrence can have several concrete targets.
+The worker publishes immutable ranges for each declaration and variant. It writes no service facts to FMDB.
+When the program has no service requirements, the worker skips collection.
+
 [Test selection](../infrastructure/tests_as_code.md#selecting-tests-after-a-service-implementation-changes)
 uses the concrete call graph from both checked snapshots. It includes a provider body even when the test names only
 the interface and the provider type. If the inputs or edges cannot be verified, run every test in the file.
