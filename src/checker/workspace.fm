@@ -236,11 +236,9 @@ extract_typeid_from_expr :: proc(p: ^Program, file_index: File_Id, arg_node: u32
 			return Type_Id(p.symbols[nsym].kind_data.constant.value)
 		}
 	}
-	saved_sup  := suppress_begin(p)
-	saved_errs := p.error_count
-	tid        := resolve_type_node(p, file_index, arg_node)
-	suppress_end(p, saved_sup)
-	if tid == TYPE_INVALID do p.error_count = saved_errs
+	saved_sup := suppress_begin(p)
+	tid       := resolve_type_node(p, file_index, arg_node)
+	if !suppress_end(p, saved_sup) do return TYPE_INVALID
 	return tid
 }
 
@@ -733,11 +731,51 @@ workspace_collect_user_decls :: proc(ws: ^Workspace_State) {
 	ws.decl_count = count
 }
 
+@(private = "file")
+workspace_body_candidate :: proc(sub: ^Program, id, first: u32, recheck_waited: bool) -> bool {
+	symbol := &sub.symbols[id]
+	return !symbol.removed && symbol.kind == .Proc && !symbol.is_polymorphic && !symbol.is_foreign &&
+	!symbol.checked && (id >= first || (recheck_waited && symbol.waited))
+}
+
+// Workers leave the waiting list intact. The coordinator visits the same declarations even if scheduling fails.
+@(private = "file")
+workspace_prepare_bodies :: proc(sub: ^Program, first: u32, recheck_waited: bool) {
+	if sub.thread_count < 2 || sub.symbol_count < PASS4_MIN_WAVE_PROCS do return
+	candidates, allocated := memory.arena_allocate_slice_uninitialized(sub.arena, u32, int(sub.symbol_count))
+	if !allocated do return
+	count := 0
+
+	for id := u32(1); id < sub.symbol_count; id += 1 {
+		if !workspace_body_candidate(sub, id, first, recheck_waited) do continue
+		candidates[count] = id
+		count += 1
+	}
+
+	if count < PASS4_MIN_WAVE_PROCS do return
+	results, ready := memory.arena_allocate_slice(sub.arena, Pass4_Proc_Result, count)
+	if !ready do return
+	schedule, available := memory.arena_allocate_slice_uninitialized(sub.arena, u32, count)
+	if !available do return
+	if sub.has_scope_type_ref {
+		for id := u32(1); id < sub.type_count; id += 1 {
+			if sub.types[id].scope_state == 0 do _ = type_contains_scope(sub, Type_Id(id))
+		}
+	}
+	sub.allow_parallel_type_lock = program_can_parallel_intern_types(sub)
+
+	for index in 0..<count do schedule[index] = u32(index)
+
+	_ = run_pass4_parallel_wave(sub, candidates[:count], schedule, 0, results)
+}
+
 workspace_check_decls_and_bodies :: proc(sub: ^Program, sym_start: u32, recheck_waited: bool) -> i64 {
+	if sub.table_full do return 0
 	checked_units := i64(0)
 	// Resolve declarations in `sym_start ..< sub.symbol_count`, with the expansions of `check_program`.
 	if sym_start < sub.symbol_count {
 		resolve_declarations(sub, sym_start)
+		if sub.table_full do return 0
 		checked_units += i64(sub.symbol_count - sym_start)
 	}
 	if recheck_waited {
@@ -747,105 +785,30 @@ workspace_check_decls_and_bodies :: proc(sub: ^Program, sym_start: u32, recheck_
 			sym.waited      = false
 			sub.waiting_hit = false
 			_ = eval_const_symbol(sub, sid)
+			if sub.table_full do return checked_units
 			if !sym.waited && sym.const_evaluated {
 				checked_units += 1
 			}
 		}
 	}
 	check_defaults_and_global_values(sub, sym_start)
+	if sub.table_full do return checked_units
 	if sym_start <= 1 do check_context_default_values(sub)
-	// Check bodies of newly added procs and (on round > 1) previously waited procs.
-	// Speculatively check candidates on worker threads when available; any body that hits a
-	// missing name or mutates shared state defers cleanly to the deterministic serial pass below.
-	limit    := sub.symbol_count
-	cand_cap := int(limit)
-	cand_raw, cand_ok := memory.arena_allocate_bytes_uninitialized(sub.arena, cand_cap * size_of(u32), align_of(u32))
-	cand_count        := 0
-	if cand_ok {
-		cands := ([^]u32)(raw_data(cand_raw))[:cand_cap]
+	if sub.table_full do return checked_units
+	workspace_prepare_bodies(sub, sym_start, recheck_waited)
 
-		for sid := u32(1); sid < limit; sid += 1 {
-			sym := &sub.symbols[sid]
-			if sym.removed || sym.kind != .Proc || sym.is_polymorphic || sym.is_foreign || sym.checked do continue
-			should_check := sid >= sym_start || (recheck_waited && sym.waited)
-			if !should_check do continue
-			sym.waited        = false
-			cands[cand_count] = sid
-			cand_count       += 1
-		}
-
-		if sub.thread_count >= 2 && cand_count >= PASS4_MIN_WAVE_PROCS {
-			if sub.has_scope_type_ref {
-				for ti := u32(1); ti < sub.type_count; ti += 1 {
-					if sub.types[ti].scope_state == 0 {
-						_ = type_contains_scope(sub, Type_Id(ti))
-					}
-				}
-			}
-			sub.allow_parallel_type_lock = program_can_parallel_intern_types(sub)
-			res_raw, res_ok     := memory.arena_allocate_bytes(sub.arena, cand_count * size_of(Pass4_Proc_Result), align_of(Pass4_Proc_Result))
-			sched_raw, sched_ok := memory.arena_allocate_bytes_uninitialized(sub.arena, cand_count * size_of(u32), align_of(u32))
-			if res_ok && sched_ok {
-				results   := ([^]Pass4_Proc_Result)(raw_data(res_raw))[:cand_count]
-				sched_idx := ([^]u32)(raw_data(sched_raw))[:cand_count]
-
-				for i in 0..<cand_count do sched_idx[i] = u32(i)
-
-				if run_pass4_parallel_wave(sub, cands[:cand_count], sched_idx, 0, results) {
-					for i in 0..<cand_count {
-						if !results[i].deferred && sub.symbols[cands[i]].checked {
-							checked_units += 1
-						}
-					}
-				}
-			}
-		}
-
-		for i in 0..<cand_count {
-			sid := cands[i]
-			sym := &sub.symbols[sid]
-			if sym.checked do continue
-			prev_errs      := sub.error_count
-			sub.waiting_hit = false
-			sym.waited      = false
-			check_single_proc_body(sub, sid)
-			if sub.waiting_mode && sub.waiting_hit {
-				sym.waited      = true
-				sub.error_count = prev_errs
-			} else if sym.checked {
-				checked_units += 1
-			}
-		}
-	} else {
-		for sid := u32(1); sid < limit; sid += 1 {
-			sym := &sub.symbols[sid]
-			if sym.kind != .Proc || sym.is_polymorphic || sym.is_foreign || sym.checked do continue
-			should_check := sid >= sym_start || (recheck_waited && sym.waited)
-			if !should_check do continue
-			prev_errs      := sub.error_count
-			sub.waiting_hit = false
-			sym.waited      = false
-			check_single_proc_body(sub, sid)
-			if sub.waiting_mode && sub.waiting_hit {
-				sym.waited      = true
-				sub.error_count = prev_errs
-			} else if sym.checked {
-				checked_units += 1
-			}
-		}
-	}
-
-	// Check any synthetic symbols (anonymous proc literals, polymorphic instantiations) lifted during this wave.
-	for new_sid := limit; new_sid < sub.symbol_count; new_sid += 1 {
-		sym := &sub.symbols[new_sid]
-		if sym.kind != .Proc || sym.is_polymorphic || sym.is_foreign || sym.checked do continue
-		prev_errs      := sub.error_count
+	// A body can lift more procedures. Visit them after the declarations that were ready at the start of this wave.
+	for sid := u32(1); sid < sub.symbol_count; sid += 1 {
+		if !workspace_body_candidate(sub, sid, sym_start, recheck_waited) do continue
+		sym    := &sub.symbols[sid]
+		errors := sub.error_count
 		sub.waiting_hit = false
 		sym.waited      = false
-		check_single_proc_body(sub, new_sid)
+		check_single_proc_body(sub, sid)
+		if sub.table_full do return checked_units
 		if sub.waiting_mode && sub.waiting_hit {
 			sym.waited      = true
-			sub.error_count = prev_errs
+			sub.error_count = errors
 		} else if sym.checked {
 			checked_units += 1
 		}
@@ -912,7 +875,7 @@ workspace_record_modification :: proc(ws: ^Workspace_State, sid: u32, parsed: bo
 		before_hash = blake3_hex_in(&ws.arena, transmute([]u8) before_src),
 		after_hash  = blake3_hex_in(&ws.arena, transmute([]u8) after_src),
 	}
-	if collections.append(&ws.mod_records, record) != .None do program_error(sub, symbol.file_index, 0, "cannot record the workspace modification", "E5004")
+	if collections.append(&ws.mod_records, record) != .None do storage_error(sub, symbol.file_index, 0, "cannot record the workspace modification", "E5004")
 }
 
 workspace_apply_decl_remove :: proc(ws: ^Workspace_State, decl_idx: i64) -> bool {
@@ -1137,6 +1100,10 @@ workspace_begin_impl :: proc(ws: ^Workspace_State, parent: ^Program, resolved_ro
 		return false
 	}
 	register_declarations(sub)
+	if sub.table_full {
+		ws.failed = true
+		return false
+	}
 	ws.pending_code     = strings.builder_make(0, memory.arena_allocator(&ws.arena))
 	ws.has_pending_code = false
 	ws.all_added_code   = strings.builder_make(0, memory.arena_allocator(&ws.arena))
@@ -1156,6 +1123,10 @@ workspace_begin_impl :: proc(ws: ^Workspace_State, parent: ^Program, resolved_ro
 
 	sub.waiting_mode = true
 	units := workspace_check_decls_and_bodies(sub, 1, false)
+	if sub.table_full {
+		ws.failed = true
+		return false
+	}
 	// Also count prelude/builtin units in round 1 (matching C11 compiler unit count > 10).
 	ws.last_checked_units = units + WS_PRELUDE_UNIT_OFFSET
 
@@ -1171,6 +1142,11 @@ workspace_message_next_impl :: proc(parent: ^Program, ws: ^Workspace_State) -> i
 	sub := ws.sub
 
 	for {
+		if sub.table_full {
+			ws.failed      = true
+			ws.phase_state = .Finished
+			return 0
+		}
 		if ws.phase_state == .Parsed_Wave {
 			if ws.wave_cursor < ws.wave_count {
 				ws.last_decl    = i64(ws.wave_syms[ws.wave_cursor])
@@ -1185,6 +1161,7 @@ workspace_message_next_impl :: proc(parent: ^Program, ws: ^Workspace_State) -> i
 			prepare_declarations(sub)
 			sub.waiting_mode = true
 			units := workspace_check_decls_and_bodies(sub, 1, false)
+			if sub.table_full do continue
 			ws.last_checked_units = units + WS_PRELUDE_UNIT_OFFSET
 			workspace_collect_user_decls(ws)
 			workspace_collect_recorded_inputs(ws)
@@ -1219,6 +1196,7 @@ workspace_message_next_impl :: proc(parent: ^Program, ws: ^Workspace_State) -> i
 					ws.round        += 1
 					sub.waiting_mode = true
 					units := workspace_check_decls_and_bodies(sub, sub.symbol_count, true)
+					if sub.table_full do continue
 					ws.last_checked_units = units
 					workspace_collect_user_decls(ws)
 					workspace_collect_recorded_inputs(ws)
@@ -1256,14 +1234,14 @@ workspace_message_next_impl :: proc(parent: ^Program, ws: ^Workspace_State) -> i
 				}
 				gen_fi, gok := make_generated_file(sub, 0, 0, ast)
 				if !gok {
-					ws.failed      = true
-					ws.phase_state = .Finished
-					return 0
+					storage_error(sub, NO_FILE, 0, "the checker cannot store the generated workspace file", "E3206")
+					continue
 				}
 				sym_before := sub.symbol_count
 				register_file_decls(sub, 0, gen_fi)
 				sub.waiting_mode = true
 				units := workspace_check_decls_and_bodies(sub, sym_before, true)
+				if sub.table_full do continue
 				ws.last_checked_units = units
 				workspace_collect_user_decls(ws)
 				workspace_collect_recorded_inputs(ws)
@@ -1289,12 +1267,15 @@ workspace_message_next_impl :: proc(parent: ^Program, ws: ^Workspace_State) -> i
 			}
 
 			if sub.error_count == 0 do check_contracts(sub)
+			if sub.table_full do continue
 			check_context_closure(sub)
+			if sub.table_full do continue
 			check_import_guards(sub)
+			if sub.table_full do continue
 			sub.entry_symbol = lookup_module_symbol(sub, 0, "main")
 			check_warnings(sub)
 			workspace_forward_successful_diagnostics(sub)
-			if sub.error_count > 0 {
+			if sub.table_full || sub.error_count > 0 {
 				ws.failed      = true
 				ws.phase_state = .Finished
 				return 0

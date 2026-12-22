@@ -1,0 +1,150 @@
+#module parallel_body_locals
+
+#import "formula:checker"
+#import "formula:ir"
+#import "std:format"
+#import "std:lang/parser"
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+#import "std:testing"
+
+@(test)
+worker_keeps_one_temporary_per_conversion :: proc(test: ^testing.T) {
+	arena, reserved := os.arena_reserve(64 << 20)
+	if !testing.expect(test, reserved) do return
+	defer os.arena_release(arena)
+	parent, created := checker.program_create(&arena)
+	if !testing.expect(test, created) do return
+	defer checker.program_destroy(&parent)
+
+	nodes: [131]parser.Ast_Node
+
+	for &node in nodes do node.kind = .Expr_Int
+
+	file        := checker.Source_File {ast = {nodes = nodes[:], node_count = u32(len(nodes))}}
+	files       := [&file]
+	parent.files = files[:]
+	parent.file_count = 1
+	edits  := checker.Pass4_Ast_Edits {first = 1, end = u32(len(nodes))}
+	worker := parent
+	worker.parent_program       = &parent
+	worker.pass4_ast_edits      = &edits
+	worker.parallel_mode        = true
+	worker.parallel_local_limit = u32(checker.LOCAL_LIMIT)
+	worker.pending_type_limit   = checker.PENDING_TYPE_BASE + checker.PASS4_PENDING_TYPES_PER_WORKER
+	worker.locals = nil
+	body: checker.Body_Checker
+	checker.body_checker_init(&body, &worker, 0, 0, 1)
+
+	for node in edits.first..<edits.end {
+		checker.checker_record_any_coercion(&body, node, checker.TYPE_ANY, checker.TYPE_INT)
+		checker.context_call_push(&worker, {callee_sym = node})
+	}
+
+	for node in edits.first..<edits.end {
+		checker.checker_record_any_coercion(&body, node, checker.TYPE_ANY, checker.TYPE_INT)
+	}
+
+	count := edits.end - edits.first
+	if !testing.expect(test, !worker.parallel_abort && !worker.table_full) do return
+	if !testing.expect_value(test, worker.local_count, count) do return
+	if !testing.expect_value(test, len(edits.any_records), int(count)) do return
+	if !testing.expect_value(test, worker.context_call_count, count) do return
+
+	for index in u32(0)..<count {
+		testing.expect_value(test, edits.any_records[index].temporary, index + 1)
+		testing.expect_value(test, edits.any_records[index].concrete_type, checker.TYPE_INT)
+		testing.expect_value(test, worker.locals[index].type_id, checker.TYPE_INT)
+		testing.expect_value(test, worker.context_calls[index].callee_sym, index + 1)
+	}
+
+	checker.checker_record_any_coercion(&body, 0, checker.TYPE_ANY, checker.TYPE_INT)
+	testing.expect(test, worker.parallel_abort && !worker.table_full)
+	testing.expect_value(test, worker.local_count, count)
+	testing.expect_value(test, len(edits.any_records), int(count))
+	testing.expect_value(test, parent.local_count, u32(0))
+	testing.expect_value(test, parent.context_call_count, u32(0))
+	testing.expect(test, !parent.types[checker.TYPE_INT].used_in_any && len(file.any_temp_locals) == 0)
+}
+
+@(test)
+publish_locals_in_check_order :: proc(test: ^testing.T) {
+	previous         := checker.run_on_ir
+	checker.run_on_ir = ir.interpret_run
+	defer checker.run_on_ir = previous
+	arena, reserved := os.arena_reserve(checker.WS_ARENA_SIZE)
+	if !testing.expect(test, reserved) do return
+	defer os.arena_release(arena)
+	source := strings.builder_make(0, memory.arena_allocator(&arena))
+	// A serial check of early reaches late before its turn. The first call of identity creates the instance for a second wave.
+	_, _ = strings.builder_write_string(&source, `#module app
+Item :: struct { index: int }
+take :: proc(value: any) {}
+identity :: proc(value: $T) -> T { return value }
+early :: proc(input: int) -> int { return input + #run late(3) }
+read :: proc(using item: Item) -> int { return index }
+`)
+
+	for index in 0..<128 {
+		_, _ = format.writeln_builder(&source, "first_{} :: proc(input: int) -> int {{ value := input + {}; take(value); take(value + 1); return value }}", index, index)
+		_, _ = format.writeln_builder(&source, "second_{} :: proc(value: int) -> int {{ result := identity(value); return result }}", index)
+	}
+
+	_, _ = strings.builder_write_string(&source, `late :: proc(value: int) -> int { doubled := value + value; return doubled }
+main :: proc() -> int { return first_7(early(second_15(2))) }
+`)
+	inputs := [1]checker.Source_Override {{path = "main.fm", source = strings.to_string(&source)}}
+	table  := checker.Source_Table {files = inputs[:]}
+	reference, created := checker.program_create(&arena)
+	if !testing.expect(test, created) do return
+	defer checker.program_destroy(&reference)
+	reference.thread_count = 1
+	if !testing.expect(test, checker.source_table_bind(&reference, &table)) do return
+	if !testing.expect(test, checker.load_program(&reference, "main.fm") && checker.check_program(&reference), checker.program_error_text(&reference, false)) do return
+	if !testing.expect(test, reference.local_count > 640 && reference.poly_instance_count != 0) do return
+
+	for threads, attempt in u32.[4, 16, 16, 4] {
+		scratch, allocated := os.arena_reserve(checker.WS_ARENA_SIZE)
+		if !testing.expect(test, allocated) do return
+		defer os.arena_release(scratch)
+		program, ready := checker.program_create(&scratch)
+		if !testing.expect(test, ready) do return
+		defer checker.program_destroy(&program)
+		program.thread_count  = threads
+		program.schedule_seed = u64(attempt + 7)
+		if attempt >= 2 do checker.program_table(&program, .Locals).capacity = int(reference.local_count)
+		if !testing.expect(test, checker.source_table_bind(&program, &table)) do return
+		if !testing.expect(test, checker.load_program(&program, "main.fm") && checker.check_program(&program), checker.program_error_text(&program, false)) do return
+		if !testing.expect_value(test, program.local_count, reference.local_count) do return
+		if !testing.expect_value(test, program.symbol_count, reference.symbol_count) do return
+		if !testing.expect_value(test, program.file_count, reference.file_count) do return
+
+		for symbol, index in program.symbols[:program.symbol_count] {
+			if symbol.kind != .Proc || !symbol.checked do continue
+			actual   := symbol.kind_data.procedure
+			expected := reference.symbols[index].kind_data.procedure
+			if !testing.expectf(test, actual.first_local == expected.first_local && actual.local_count == expected.local_count, "different local range for {}", symbol.name) do return
+		}
+
+		for local, index in program.locals[:program.local_count] {
+			expected := reference.locals[index]
+			if !testing.expectf(test, local.name == expected.name && local.type_id == expected.type_id && local.is_param == expected.is_param, "different local {}", index) do return
+		}
+
+		for file, index in program.files[:program.file_count] {
+			expected := reference.files[index]
+			if !testing.expect_value(test, file.ast.node_count, expected.ast.node_count) do return
+			if !testing.expect_value(test, len(file.any_temp_locals), len(expected.any_temp_locals)) do return
+
+			for value, node in file.any_temp_locals {
+				if !testing.expect_value(test, value, expected.any_temp_locals[node]) do return
+			}
+
+			for value, node in file.node_symbols[:file.ast.node_count] {
+				if value < checker.LOCAL_SYMBOL_BASE && expected.node_symbols[node] < checker.LOCAL_SYMBOL_BASE do continue
+				if !testing.expectf(test, value == expected.node_symbols[node], "different binding in {} at node {}", file.path, node) do return
+			}
+		}
+	}
+}

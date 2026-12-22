@@ -1,0 +1,141 @@
+#module checker
+
+#import "std:memory"
+
+// A later procedure can run during an earlier serial retry. Keep completed jobs addressable by symbol until first use.
+@(private)
+reserve_pending_bodies :: proc(p: ^Program) -> bool {
+	if int(p.symbol_count) <= len(p.pending_bodies) do return true
+	count   := max(int(p.symbol_count), 2 * len(p.pending_bodies))
+	entries := memory.arena_allocate_slice(p.arena, ^Pass4_Proc_Result, count) or_return
+	_        = copy(entries, p.pending_bodies)
+	p.pending_bodies = entries
+	return true
+}
+
+@(private)
+relocate_local_symbols :: proc(symbols: []u32, first: u32) {
+	if first == 0 do return
+
+	for &symbol in symbols {
+		if symbol >= LOCAL_SYMBOL_BASE do symbol += first
+	}
+}
+
+@(private = "file")
+rewrite_pending_type :: proc(type_id: ^Type_Id, first, end: u32, remap: []Type_Id) #expand {
+	pending := u32(type_id^)
+	if pending >= first && pending < end do type_id^ = remap[pending - first]
+}
+
+@(private = "file")
+resolve_pending_types :: proc(p: ^Program, job: ^Pass4_Proc_Result, remap: []Type_Id) -> bool {
+	first := job.pending_t_start
+	end   := first + job.pending_t_count
+
+	for &result, index in remap {
+		pending := p.types[first + u32(index)]
+		element := pending.element_type
+		rewrite_pending_type(&element, first, end, remap)
+		#partial switch pending.kind {
+		case .Tuple:
+			left  := p.fields[pending.first_field].type_id
+			right := p.fields[pending.first_field + 1].type_id
+			rewrite_pending_type(&left, first, end, remap)
+			rewrite_pending_type(&right, first, end, remap)
+			result = type_pair_tuple(p, left, right)
+		case .Pointer:
+			result = type_pointer_vol(p, element, pending.is_multi, pending.is_volatile)
+		case .Slice:
+			if pending.index_enum != TYPE_INVALID do result = type_slice_typed(p, element, pending.index_enum)
+			else do result = type_slice(p, element)
+		case .Array:
+			result = type_array(p, element, pending.array_length)
+		case .Simd:
+			result = type_simd(p, element, pending.array_length)
+		case .Rel_Pointer:
+			result = type_rel_pointer(p, element, pending.rel_base_size)
+		case .Rel_Slice:
+			result = type_rel_slice(p, element, pending.rel_base_size)
+		case:
+			result = TYPE_INVALID
+		}
+		if result == TYPE_INVALID {
+			storage_error(p, p.place_file, p.place_token, "the checker cannot resolve a pending body type", "E5004")
+			return false
+		}
+	}
+
+	return true
+}
+
+@(private = "file")
+publish_body_annotations :: proc(p: ^Program, job: ^Pass4_Proc_Result, file: ^Source_File, body, body_end: u32) -> bool {
+	if len(job.any_records) != 0 && !ensure_any_temp_slot(p, file, body_end - 1) do return false
+
+	first := job.pending_t_start
+	end   := first + job.pending_t_count
+	small: [256]Type_Id = ---
+	remap := small[:]
+	if int(job.pending_t_count) > len(small) {
+		ready: bool
+		remap, ready = memory.arena_allocate_slice_uninitialized(p.arena, Type_Id, int(job.pending_t_count))
+		if !ready {
+			storage_error(p, p.place_file, p.place_token, "the checker cannot allocate the pending body type map", "E5004")
+			return false
+		}
+	}
+	remap = remap[:job.pending_t_count]
+	if job.pending_t_count != 0 {
+		if !resolve_pending_types(p, job, remap) do return false
+
+		for &local in job.locals do rewrite_pending_type(&local.type_id, first, end, remap)
+
+		for &type_id in file.node_types[body:body_end] do rewrite_pending_type(&type_id, first, end, remap)
+	}
+
+	for record, index in job.any_records {
+		if record.concrete_type == TYPE_INVALID do continue
+		concrete := record.concrete_type
+		rewrite_pending_type(&concrete, first, end, remap)
+		p.types[concrete].used_in_any = true
+		temporary := record.temporary
+		if temporary != ANY_TEMP_DIRECT_LVALUE do temporary += p.local_count
+		file.any_temp_locals[int(body) + index] = temporary
+	}
+
+	return true
+}
+
+// Only the coordinator can give a complete body its permanent range. No temporary local ID reaches lowering.
+@(private)
+publish_worker_body :: proc(p: ^Program, sid: u32, job: ^Pass4_Proc_Result) -> bool {
+	symbol      := &p.symbols[sid]
+	file        := p.files[symbol.file_index]
+	declaration := &file.ast.nodes[symbol.decl_node]
+	body        := declaration.c
+	end         := parsed_body_range_end(file, symbol.file_index, body)
+	program_set_place(p, symbol.file_index, declaration.token)
+	first := p.local_count
+	if !program_table_reserve(p, .Locals, first, len(job.locals)) do return false
+	if !reserve_context_calls(p, len(job.context_calls)) do return false
+	if job.expansion != nil {
+		if !publish_expansion_body(p, sid, job.expansion, job.context_calls, first) do return false
+	} else {
+		if (job.pending_t_count != 0 || len(job.any_records) != 0) &&
+		!publish_body_annotations(p, job, file, body, end) do return false
+
+		for edge in job.context_calls do context_call_push(p, edge)
+	}
+	if len(job.locals) != 0 {
+		_ = copy(p.locals[first:int(first) + len(job.locals)], job.locals)
+		relocate_local_symbols(file.node_symbols[body:end], first)
+		p.local_count += u32(len(job.locals))
+	}
+	symbol.kind_data.procedure.first_local = first
+	symbol.kind_data.procedure.local_count = u32(len(job.locals))
+	if job.has_context_use do p.has_context_use = true
+	symbol.checked = true
+	if p.progress != nil do p.progress.procedures_checked.add(1, .Relaxed)
+	return true
+}

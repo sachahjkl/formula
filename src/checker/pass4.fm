@@ -18,19 +18,8 @@ PASS4_MIN_WAVE_PROCS :: 8
 PASS4_MIN_PARALLEL_NO_GIANT :: 24
 PASS4_MIN_PARALLEL_PROCS :: 32
 PASS4_MIN_PARALLEL_SYMS :: u32(33)
-PASS4_MAX_LOCALS_SMALL_WAVE :: u32(16384)
-PASS4_MAX_LOCALS_PER_WORKER :: u32(32768)
-PASS4_MAX_LOCALS_PER_WAVE :: PASS4_MAX_LOCALS_PER_WORKER * MAX_COMPILER_THREADS
-PASS4_LARGE_WAVE_LOCALS_PER_PROC :: u32(2)
-PASS4_EST_LOCALS_PER_PROC :: u32(24)
-PASS4_WORKER_LOCALS_PAD :: u32(1024)
-PASS4_MIN_WORKER_LOCALS :: u32(512)
-PASS4_CTX_CAP_DEFAULT :: 8192
-PASS4_CTX_CAP_LARGE_WAVE :: 32768
-PASS4_CTX_LARGE_WAVE_MIN :: 16384
 PASS4_PENDING_TYPES_PER_WORKER :: u32(4096)
 PASS4_PENDING_FIELDS_PER_WORKER :: u32(1024)
-PASS4_ANY_RECORDS_PER_WORKER :: 1024
 
 DEMAND_BLOOM_WORDS :: 128
 DEMAND_BLOOM_BIT_MASK :: u32(8191)
@@ -327,14 +316,15 @@ check_program :: proc(p: ^Program, check_steps: ^Check_Steps = nil, closed_execu
 		check_assert_decls_in_list(p, File_Id(fi), f.ast.nodes[f.ast.root].a)
 	}
 
-	if p.error_count > 0 do return false
+	if p.table_full || p.error_count > 0 do return false
 
 	// Pass 3.5: typecheck default parameter expressions, global initializers, and `#add_context` defaults.
 	check_step_advance(&recorder, .Check_Defaults_And_Global_Values)
 	check_defaults_and_global_values(p, 1)
+	if p.table_full do return false
 	check_step_advance(&recorder, .Check_Context_Defaults)
 	check_context_default_values(p)
-	if p.error_count > 0 do return false
+	if p.table_full || p.error_count > 0 do return false
 
 	// Pass 4: typecheck all non-polymorphic procedure bodies.
 	check_step_advance(&recorder, .Check_Procedure_Bodies)
@@ -344,17 +334,21 @@ check_program :: proc(p: ^Program, check_steps: ^Check_Steps = nil, closed_execu
 	// Finish layout for any deferred types created inside procedure bodies.
 	check_step_advance(&recorder, .Finalize_Deferred_Type_Layouts)
 	finalize_deferred_type_layouts(p)
+	if p.table_full do return false
 
 	if p.error_count == 0 {
 		check_step_advance(&recorder, .Check_Contracts)
 		check_contracts(p, closed_executable)
+		if p.table_full do return false
 	}
 	// Pass 5: context usage closure check (rejects context reads in contextless / c / win64 procs).
 	check_step_advance(&recorder, .Check_Context_Closure)
 	check_context_closure(p)
+	if p.table_full do return false
 	// Each use of a weak import needs its guard (src/md/features/windows_availability.md).
 	check_step_advance(&recorder, .Check_Import_Guards)
 	check_import_guards(p)
+	if p.table_full do return false
 	// Pass 6: execute top-level `#run` directives (build scripts such as `selfhost/build.fm`).
 	if p.error_count == 0 {
 		check_step_advance(&recorder, .Execute_Top_Level_Run)
@@ -363,6 +357,7 @@ check_program :: proc(p: ^Program, check_steps: ^Check_Steps = nil, closed_execu
 			f := p.files[fi]
 			if !f.has_decl_run && !f.has_decl_when do continue
 			run_top_level_runs_in_list(p, File_Id(fi), f.ast.nodes[f.ast.root].a)
+			if p.table_full do return false
 		}
 	}
 
@@ -378,11 +373,12 @@ check_program :: proc(p: ^Program, check_steps: ^Check_Steps = nil, closed_execu
 	}
 
 	identity_constant_check(p)
+	if p.table_full do return false
 	// Policy errors must not stop the mandatory checks or top-level runs.
 	p.semantic_check_passed = p.error_count == 0
 	check_step_advance(&recorder, .Check_Warnings)
 	check_warnings(p)
-	return p.error_count == 0
+	return !p.table_full && p.error_count == 0
 }
 
 // The constant marked `@(identity)` is a `pe.Program_Identity` of `std:binary/pe` (src/md/features/program_identity.md),
@@ -536,6 +532,7 @@ nested_scope_bind_statics :: proc(bc: ^Body_Checker, scope: ^Nested_Scope) -> bo
 }
 
 check_single_proc_body :: proc(p: ^Program, sid: u32) {
+	if p.table_full || p.parallel_abort do return
 	sym := &p.symbols[sid]
 	// A procedure that left the program (a closure of an earlier check, the literal of a `#modify` block after its run)
 	// has no caller and no code.
@@ -544,6 +541,17 @@ check_single_proc_body :: proc(p: ^Program, sid: u32) {
 	// (`comptime_fail_run_cycle`). Until 2026-12-11 the check recursed until the stack of the thread ended (found by
 	// `formulatool fuzz` in a mutant: `return intrinsics.syscall(#run host_pid())` in `host_pid`).
 	if sym.body_checking do return
+	if !p.parallel_mode && int(sid) < len(p.pending_bodies) {
+		job := p.pending_bodies[sid]
+		if job != nil {
+			p.pending_bodies[sid] = nil
+			if publish_worker_body(p, sid, job) || p.table_full || job.expansion == nil do return
+			// A preceding body used storage that the expansion expected. Retry at the call site.
+			file := p.files[sym.file_index]
+			body := file.ast.nodes[sym.decl_node].c
+			reset_worker_body(sym, file, body, parsed_body_range_end(file, sym.file_index, body), job.expansion.edits)
+		}
+	}
 	sym.body_check_failed = false
 	if !p.parallel_mode && sid >= p.small_body_roots.start && sid < p.small_body_roots.end do p.small_body_roots = {}
 	f := p.files[sym.file_index]
@@ -652,12 +660,13 @@ check_single_proc_body :: proc(p: ^Program, sid: u32) {
 	(results.count == 1 && len(p.fields[results.first_field].name) != 0) || !semantic_body(&bc, n.c) {
 		check_stmt(&bc, n.c)
 	}
+	if p.table_full || p.parallel_abort do return
 	if bc.hit_polymorphic_call {
 		sym.is_polymorphic = true
 		return
 	}
 	if p.waiting_mode && p.waiting_hit {
-		sym.waited = true
+		if !p.parallel_mode do sym.waited = true
 		return
 	}
 	if pt.kind_data.procedure_returns.type_id != TYPE_VOID && pt.kind_data.procedure_returns.type_id != TYPE_INVALID {
@@ -679,10 +688,10 @@ check_single_proc_body :: proc(p: ^Program, sid: u32) {
 	// A later `#run` must not lower a body whose check already reported an error.
 	sym.body_check_failed = p.error_count != errors_before || p.cycle_count != cycles_before
 	sym.checked = true
-	if p.progress != nil do p.progress.procedures_checked.add(1, .Relaxed)
+	if !p.parallel_mode && p.progress != nil do p.progress.procedures_checked.add(1, .Relaxed)
 }
 
-@(private = "file")
+@(private)
 parsed_body_range_end :: proc(file: ^Source_File, file_index: File_Id, body: u32) -> u32 {
 	// Cloning preserves the count but can change the range it describes.
 	if body == parser.NO_NODE || file.origin_file != file_index do return parser.NO_NODE
@@ -691,147 +700,26 @@ parsed_body_range_end :: proc(file: ^Source_File, file_index: File_Id, body: u32
 	return body + block.b
 }
 
-@(private = "file")
-rewrite_pending_type :: proc(type_id: ^Type_Id, first, end: u32, remap: []Type_Id) #expand {
-	pending := u32(type_id^)
-	if pending >= first && pending < end do type_id^ = remap[pending - first]
-}
-
-@(private = "file")
-update_ast_node_annotations :: proc(f: ^Source_File, node: u32, is_root: bool, $clear: bool, first, end: u32, remap: []Type_Id) #no_bounds_check {
-	cur := node
-
-	for cur != parser.NO_NODE {
-		#if clear {
-			f.node_types[cur]   = 0
-			f.node_symbols[cur] = 0
-			if int(cur) < len(f.array_slice_arguments) do f.array_slice_arguments[cur] = false
-		} else {
-			rewrite_pending_type(&f.node_types[cur], first, end, remap)
-		}
-		n    := &f.ast.nodes[cur]
-		mask := parser.node_child_mask(n.kind)
-		if (mask & parser.AST_CHILD_A) != 0 && n.a != parser.NO_NODE do update_ast_node_annotations(f, n.a, false, clear, first, end, remap)
-		if (mask & parser.AST_CHILD_B) != 0 && n.b != parser.NO_NODE do update_ast_node_annotations(f, n.b, false, clear, first, end, remap)
-		if (mask & parser.AST_CHILD_C) != 0 && n.c != parser.NO_NODE do update_ast_node_annotations(f, n.c, false, clear, first, end, remap)
-		if (mask & parser.AST_CHILD_D) != 0 && n.d != parser.NO_NODE do update_ast_node_annotations(f, n.d, false, clear, first, end, remap)
-		if n.attribute_metadata != parser.NO_NODE do update_ast_node_annotations(f, n.attribute_metadata, true, clear, first, end, remap)
-		if is_root do break
-		cur = n.next
-	}
-}
-
-clear_ast_node_annotations :: proc(f: ^Source_File, node: u32) {
-	update_ast_node_annotations(f, node, true, true, 0, 0, nil)
-}
-
-commit_pass4_proc_pending :: proc(p: ^Program, sid: u32, r: Pass4_Proc_Result, any_all: []Pending_Any_Coercion) {
-	if r.pending_t_count == 0 && r.any_count == 0 do return
-	sym     := &p.symbols[sid]
-	p_start := r.pending_t_start
-	p_end   := p_start + u32(r.pending_t_count)
-	stack_remap: [256]Type_Id = ---
-	remap: []Type_Id = stack_remap[:]
-	if int(r.pending_t_count) > len(stack_remap) {
-		rm_raw, rm_ok := memory.arena_allocate_bytes_uninitialized(p.arena, int(r.pending_t_count) * size_of(Type_Id), align_of(Type_Id))
-		if !rm_ok do return
-		remap = ([^]Type_Id)(raw_data(rm_raw))[:r.pending_t_count]
-	}
-	if r.pending_t_count > 0 {
-		for k in u32(0)..<u32(r.pending_t_count) {
-			pt       := p.types[p_start + k]
-			real_tid := TYPE_INVALID
-			if pt.kind == .Tuple {
-				f1 := p.fields[pt.first_field].type_id
-				f2 := p.fields[pt.first_field + 1].type_id
-				rewrite_pending_type(&f1, p_start, p_end, remap)
-				rewrite_pending_type(&f2, p_start, p_end, remap)
-				real_tid = type_pair_tuple(p, f1, f2)
-			} else {
-				elem := pt.element_type
-				rewrite_pending_type(&elem, p_start, p_end, remap)
-				if pt.kind == .Pointer {
-					real_tid = type_pointer_vol(p, elem, pt.is_multi, pt.is_volatile)
-				} else if pt.kind == .Slice {
-					if pt.index_enum != TYPE_INVALID {
-						real_tid = type_slice_typed(p, elem, pt.index_enum)
-					} else {
-						real_tid = type_slice(p, elem)
-					}
-				} else if pt.kind == .Array {
-					real_tid = type_array(p, elem, pt.array_length)
-				} else if pt.kind == .Simd {
-					real_tid = type_simd(p, elem, pt.array_length)
-				} else if pt.kind == .Rel_Pointer {
-					real_tid = type_rel_pointer(p, elem, pt.rel_base_size)
-				} else if pt.kind == .Rel_Slice {
-					real_tid = type_rel_slice(p, elem, pt.rel_base_size)
-				}
-			}
-			remap[k] = real_tid
-		}
-
-		for li in u32(0)..<sym.kind_data.procedure.local_count {
-			rewrite_pending_type(&p.locals[sym.kind_data.procedure.first_local + li].type_id, p_start, p_end, remap)
-		}
-
-		f  := p.files[sym.file_index]
-		dn := &f.ast.nodes[sym.decl_node]
-		if body_end := parsed_body_range_end(f, sym.file_index, dn.c); body_end != parser.NO_NODE {
-			for &type_id in f.node_types[dn.c:body_end] do rewrite_pending_type(&type_id, p_start, p_end, remap)
-		} else if dn.c != parser.NO_NODE {
-			update_ast_node_annotations(f, dn.c, true, false, p_start, p_end, remap)
-		}
-	}
-	if r.any_count > 0 && len(any_all) > 0 {
-		w_base := int(r.worker_idx) * PASS4_ANY_RECORDS_PER_WORKER + int(r.any_start)
-
-		for ai in 0..<int(r.any_count) {
-			rec := any_all[w_base + ai]
-			ct  := rec.concrete_type
-			rewrite_pending_type(&ct, p_start, p_end, remap)
-			if ct != TYPE_INVALID && u32(ct) < p.type_count {
-				p.types[ct].used_in_any = true
-			}
-			if rec.node != parser.NO_NODE && rec.local_val != 0 {
-				af := p.files[rec.file_index]
-				if len(af.any_temp_locals) <= int(rec.node) {
-					need := int(af.ast.node_count + 1)
-					if need <= int(rec.node) do need = int(rec.node) + 1
-					araw, aok := memory.arena_allocate_bytes(p.arena, need * size_of(u32), align_of(u32))
-					if aok {
-						next := ([^]u32)(raw_data(araw))[:need]
-						if len(af.any_temp_locals) > 0 {
-							_ = memory.bytes_copy(araw[:len(af.any_temp_locals) * size_of(u32)], ([^]u8)(raw_data(af.any_temp_locals))[:len(af.any_temp_locals) * size_of(u32)])
-						}
-						af.any_temp_locals = next
-					}
-				}
-				if int(rec.node) < len(af.any_temp_locals) && af.any_temp_locals[rec.node] == 0 {
-					af.any_temp_locals[rec.node] = rec.local_val
-				}
-			}
-		}
-	}
-}
-
 Instance_Miss :: struct {
 	buckets: int,
 	slot:    int,
 }
 
+Pending_Any_Coercion :: struct {
+	concrete_type: Type_Id,
+	temporary:     u32,
+}
+
 Pass4_Proc_Result :: struct {
-	expansion:       ^Expansion_Result,
-	deferred:        bool,
-	instance_miss:   Instance_Miss,
-	worker_idx:      u8,
-	wave_idx:        u8,
-	ctx_start:       u32,
-	ctx_count:       u32,
+	locals:        []Local_Info,
+	context_calls: []Context_Call_Edge,
+	any_records:   []Pending_Any_Coercion,
+	expansion:     ^Expansion_Result,
+	instance_miss: Instance_Miss,
 	pending_t_start: u32,
-	pending_t_count: u16,
-	any_start:       u32,
-	any_count:       u16,
+	pending_t_count: u32,
+	has_context_use: bool,
+	ready: bool,
 }
 
 Pass4_Ast_Edit :: struct {
@@ -840,11 +728,12 @@ Pass4_Ast_Edit :: struct {
 }
 
 Pass4_Ast_Edits :: struct {
-	expansion: ^Expansion_Result,
-	file:      File_Id,
-	first:     u32,
-	end:       u32,
-	count:     int,
+	expansion:   ^Expansion_Result,
+	any_records: []Pending_Any_Coercion,
+	file:        File_Id,
+	first:       u32,
+	end:         u32,
+	count:       int,
 	instance_miss: Instance_Miss,
 	log: [64]Pass4_Ast_Edit,
 }
@@ -863,19 +752,15 @@ pass4_log_ast_edit :: proc(program: ^Program, file: File_Id, node: u32, original
 }
 
 Pass4_Worker_State :: struct {
-	has_expansions: bool,
 	queries:        Semantic_Queries,
 	deferred_count: int,
-	worker_idx:     u8,
 	wave_idx:       u8,
-	wp:        Program,
-	ctx_calls: []Context_Call_Edge,
-	any_records: []Pending_Any_Coercion,
-	proc_sids:   []u32,
-	sched_idx:   []u32,
-	giant_end:   int,
-	results:     []Pass4_Proc_Result,
-	next_index:  ^Atomic(u32),
+	wp:         Program,
+	proc_sids:  []u32,
+	sched_idx:  []u32,
+	giant_end:  int,
+	results:    []Pass4_Proc_Result,
+	next_index: ^Atomic(u32),
 }
 
 @(private = "file")
@@ -894,14 +779,10 @@ reset_worker_body :: proc(sym: ^Symbol_Info, f: ^Source_File, body, body_end: u3
 	sym.kind_data.procedure.context_use_file = 0
 	sym.kind_data.procedure.context_use_tok  = 0
 	sym.is_polymorphic = false
-	if body_end != parser.NO_NODE {
-		memory.zero_slice(f.node_types[body:body_end])
-		memory.zero_slice(f.node_symbols[body:body_end])
-		if int(body) < len(f.array_slice_arguments) {
-			memory.zero_slice(f.array_slice_arguments[body:min(int(body_end), len(f.array_slice_arguments))])
-		}
-	} else {
-		clear_ast_node_annotations(f, body)
+	memory.zero_slice(f.node_types[body:body_end])
+	memory.zero_slice(f.node_symbols[body:body_end])
+	if int(body) < len(f.array_slice_arguments) {
+		memory.zero_slice(f.array_slice_arguments[body:min(int(body_end), len(f.array_slice_arguments))])
 	}
 }
 
@@ -926,14 +807,17 @@ pass4_worker_run :: proc(w: ^Pass4_Worker_State) {
 			idx := int(w.sched_idx[s_pos])
 			sid := w.proc_sids[idx]
 			sym := &wp.symbols[sid]
+			w.results[idx] = {}
 			if sym.kind != .Proc || sym.is_polymorphic || sym.is_expand || sym.is_foreign || sym.checked || sym.alias_target != 0 {
-				w.results[idx] = Pass4_Proc_Result {deferred = false, worker_idx = w.worker_idx, wave_idx = w.wave_idx}
 				continue
 			}
 			f  := wp.files[sym.file_index]
 			dn := &f.ast.nodes[sym.decl_node]
-			if dn.c == parser.NO_NODE {
-				w.results[idx] = Pass4_Proc_Result {deferred = false, worker_idx = w.worker_idx, wave_idx = w.wave_idx}
+			if dn.c == parser.NO_NODE do continue
+			edits.end = parsed_body_range_end(f, sym.file_index, dn.c)
+			if edits.end == parser.NO_NODE || sym.is_asm || sym.kind_data.procedure.nested_scope != nil ||
+			sym.kind_data.procedure.closure_info_id != 0 {
+				w.deferred_count += 1
 				continue
 			}
 			serial := false
@@ -944,20 +828,18 @@ pass4_worker_run :: proc(w: ^Pass4_Worker_State) {
 				if serial do w.queries.stats.serial_hints += 1
 			}
 			edits.expansion = nil
-			if serial && w.wave_idx == 0 && !sym.is_asm && sym.kind_data.procedure.nested_scope == nil {
+			if serial && w.wave_idx == 0 {
 				edits.expansion = begin_expansion_body(wp, sid)
 			}
-			if (serial && edits.expansion == nil) || sym.is_asm || sym.kind_data.procedure.nested_scope != nil {
+			if serial && edits.expansion == nil {
 				w.deferred_count += 1
-				w.results[idx]    = Pass4_Proc_Result {deferred = true, worker_idx = w.worker_idx, wave_idx = w.wave_idx}
 				continue
 			}
-			saved_loc     := wp.local_count
-			saved_ctx     := wp.context_call_count
-			saved_has_ctx := wp.has_context_use
 			saved_pt      := wp.pending_type_cur
 			saved_pf      := wp.pending_field_cur
-			saved_any     := wp.pending_any_count
+			wp.local_count = 0
+			wp.context_call_count = 0
+			wp.has_context_use    = false
 			wp.pending_proc_start = saved_pt
 			wp.parallel_abort     = false
 			wp.waiting_hit        = false
@@ -967,51 +849,47 @@ pass4_worker_run :: proc(w: ^Pass4_Worker_State) {
 			wp.local_const_count  = 0
 			wp.in_pointer_type_depth = 0
 			// The memory of `#run` of a thread is its own: a copy of the program starts with none.
-			wp.active_bc = nil
-			edits.file   = sym.file_index
-			edits.first  = dn.c
-			edits.end    = parsed_body_range_end(f, sym.file_index, dn.c)
-			edits.count  = 0
+			wp.active_bc      = nil
+			edits.file        = sym.file_index
+			edits.first       = dn.c
+			edits.count       = 0
+			edits.any_records = nil
 			edits.instance_miss = {}
 
 			saved_stats: Semantic_Query_Stats = ---
 			if wp.semantic_queries != nil do saved_stats = w.queries.stats
 			check_single_proc_body(wp, sid)
 			if edits.expansion != nil {
-				if wp.pending_type_cur != saved_pt || wp.pending_field_cur != saved_pf || wp.pending_any_count != saved_any do wp.parallel_abort = true
-				finish_expansion_body(wp, sid, saved_ctx, edits.expansion)
+				if wp.pending_type_cur != saved_pt || wp.pending_field_cur != saved_pf || len(edits.any_records) != 0 do wp.parallel_abort = true
+				finish_expansion_body(wp, sid, edits.expansion)
 				edits.instance_miss = {}
 			}
 
 			if wp.parallel_abort || wp.waiting_hit || wp.error_count > 0 || !sym.checked {
 				if wp.semantic_queries != nil do w.queries.stats = saved_stats
 
-				wp.local_count        = saved_loc
-				wp.context_call_count = saved_ctx
-				wp.has_context_use    = saved_has_ctx
-				wp.pending_type_cur   = saved_pt
-				wp.pending_field_cur  = saved_pf
-				wp.pending_any_count  = saved_any
-				wp.error_count        = 0
+				wp.pending_type_cur  = saved_pt
+				wp.pending_field_cur = saved_pf
+				wp.error_count       = 0
 				reset_worker_body(sym, f, dn.c, edits.end, edits.log[:edits.count])
 				w.deferred_count += 1
-				w.results[idx]    = Pass4_Proc_Result {deferred = true, instance_miss = edits.instance_miss}
-			} else if edits.expansion != nil {
-				w.results[idx]   = {expansion = edits.expansion}
-				w.has_expansions = true
-			} else if w.wave_idx != 0 || wp.context_call_count != saved_ctx || wp.pending_type_cur != saved_pt || wp.pending_any_count != saved_any {
-				w.results[idx] = Pass4_Proc_Result {
-					deferred        = false,
-					worker_idx      = w.worker_idx,
-					wave_idx        = w.wave_idx,
-					ctx_start       = saved_ctx,
-					ctx_count       = wp.context_call_count - saved_ctx,
-					pending_t_start = saved_pt,
-					pending_t_count = u16(wp.pending_type_cur - saved_pt),
-					any_start       = saved_any,
-					any_count       = u16(wp.pending_any_count - saved_any),
-				}
+				w.results[idx].instance_miss = edits.instance_miss
+				continue
 			}
+			// The coordinator must relocate the body before #run can lower it.
+			sym.checked = false
+			w.results[idx] = {
+				ready         = true,
+				locals        = wp.locals[:wp.local_count],
+				context_calls = wp.context_calls[:wp.context_call_count],
+				any_records   = edits.any_records,
+				has_context_use = wp.has_context_use,
+				expansion       = edits.expansion,
+				pending_t_start = saved_pt,
+				pending_t_count = wp.pending_type_cur - saved_pt,
+			}
+			wp.locals        = wp.locals[wp.local_count:]
+			wp.context_calls = wp.context_calls[wp.context_call_count:]
 		}
 	}
 }
@@ -1023,12 +901,8 @@ pass4_worker_entry :: proc "contextless" (raw: rawptr) {
 	}
 }
 
-Body_Wave_Summary :: struct {
-	deferred_count: int,
-	has_pending:    bool,
-}
-
-run_pass4_parallel_wave :: proc(p: ^Program, proc_sids: []u32, sched_idx: []u32, giant_end: int, results: []Pass4_Proc_Result, enable_pending: bool = false, wave_slot: u8 = 0, any_all_out: ^[]Pending_Any_Coercion = nil, summary: ^Body_Wave_Summary = nil, first_result := 0) -> bool {
+run_pass4_parallel_wave :: proc(p: ^Program, proc_sids: []u32, sched_idx: []u32, giant_end: int, results: []Pass4_Proc_Result, enable_pending: bool = false, wave_slot: u8 = 0, deferred_count: ^int = nil) -> bool {
+	if p.table_full do return false
 	wave_count := len(sched_idx)
 	if p.thread_count < 2 || wave_count < PASS4_MIN_WAVE_PROCS || (wave_count < PASS4_MIN_PARALLEL_NO_GIANT && giant_end < 2) || p.arena == nil do return false
 	wave_started        := profile_time(p.native_profile) if p.native_profile != nil && p.semantic_queries != nil else 0
@@ -1058,38 +932,9 @@ run_pass4_parallel_wave :: proc(p: ^Program, proc_sids: []u32, sched_idx: []u32,
 	} else if worker_count > wave_count / 4 {
 		worker_count = wave_count / 4
 	}
-	if worker_count < 2 do return false
-
-	base_local := p.local_count
-	if int(base_local) >= CAP_LOCALS do return false
-	avail_locals      := u32(CAP_LOCALS) - base_local
-	per_worker_locals := avail_locals / (2 * u32(worker_count))
-	max_worker_locals := PASS4_MAX_LOCALS_SMALL_WAVE
-	if wave_count > PASS4_LARGE_WAVE_THRESHOLD {
-		// Share the full-wave ceiling across workers, but scale slices to limit unused local IDs.
-		wave_locals := u32(wave_count) * PASS4_LARGE_WAVE_LOCALS_PER_PROC
-		if wave_locals > PASS4_MAX_LOCALS_PER_WAVE do wave_locals = PASS4_MAX_LOCALS_PER_WAVE
-		max_worker_locals = wave_locals / u32(worker_count)
-		if max_worker_locals < PASS4_MAX_LOCALS_PER_WORKER do max_worker_locals = PASS4_MAX_LOCALS_PER_WORKER
-	}
-	est_per_worker := (u32(wave_count) * PASS4_EST_LOCALS_PER_PROC) / u32(worker_count) + PASS4_WORKER_LOCALS_PAD
-	if est_per_worker > max_worker_locals do est_per_worker = max_worker_locals
-	if per_worker_locals > est_per_worker do per_worker_locals = est_per_worker
-	if per_worker_locals < PASS4_MIN_WORKER_LOCALS do return false
-
-	ctx_cap := PASS4_CTX_CAP_DEFAULT
-	if wave_count > PASS4_CTX_LARGE_WAVE_MIN do ctx_cap = PASS4_CTX_CAP_LARGE_WAVE
-	ctx_all := memory.arena_allocate_slice_uninitialized(p.arena, Context_Call_Edge, worker_count * ctx_cap) or_return
+	if worker_count < 2 || !reserve_pending_bodies(p) do return false
 
 	use_pending := enable_pending && !p.allow_parallel_type_lock && wave_slot < PENDING_WAVES
-	any_all: []Pending_Any_Coercion
-	if use_pending && any_all_out != nil {
-		any_raw, any_ok := memory.arena_allocate_bytes_uninitialized(p.arena, worker_count * PASS4_ANY_RECORDS_PER_WORKER * size_of(Pending_Any_Coercion), align_of(Pending_Any_Coercion))
-		if any_ok {
-			any_all      = ([^]Pending_Any_Coercion)(raw_data(any_raw))[:worker_count * PASS4_ANY_RECORDS_PER_WORKER]
-			any_all_out^ = any_all
-		}
-	}
 
 	workers: [MAX_COMPILER_THREADS]Pass4_Worker_State = ---
 	worker_arenas: [MAX_COMPILER_THREADS]^memory.Arena
@@ -1100,17 +945,9 @@ run_pass4_parallel_wave :: proc(p: ^Program, proc_sids: []u32, sched_idx: []u32,
 	}
 
 	for wi in 0..<worker_count {
-		w_ctx := ctx_all[wi * ctx_cap:(wi + 1) * ctx_cap]
-		w_any: []Pending_Any_Coercion
-		if len(any_all) > 0 {
-			w_any = any_all[wi * PASS4_ANY_RECORDS_PER_WORKER:(wi + 1) * PASS4_ANY_RECORDS_PER_WORKER]
-		}
 		workers[wi] = Pass4_Worker_State {
-			worker_idx = u8(wi),
-			wave_idx   = wave_slot,
-			wp         = p^,
-			ctx_calls  = w_ctx,
-			any_records = w_any,
+			wave_idx = wave_slot,
+			wp       = p^,
 			.proc_sids,
 			.sched_idx,
 			giant_end = effective_giant_end,
@@ -1138,9 +975,11 @@ run_pass4_parallel_wave :: proc(p: ^Program, proc_sids: []u32, sched_idx: []u32,
 		}
 		w.wp.parallel_abort = false
 		w.wp.parent_program = p
-		w.wp.local_count    = base_local + u32(wi) * per_worker_locals
-		w.wp.parallel_local_limit = base_local + u32(wi + 1) * per_worker_locals
-		w.wp.context_calls        = w.ctx_calls
+		w.wp.pending_bodies = nil
+		w.wp.locals         = nil
+		w.wp.local_count    = 0
+		w.wp.parallel_local_limit = u32(LOCAL_LIMIT)
+		w.wp.context_calls        = nil
 		w.wp.context_call_count   = 0
 		w.wp.has_context_use      = false
 		w.wp.error_count = 0
@@ -1158,8 +997,6 @@ run_pass4_parallel_wave :: proc(p: ^Program, proc_sids: []u32, sched_idx: []u32,
 			w.wp.pending_field_limit     = f_start + PASS4_PENDING_FIELDS_PER_WORKER
 			w.wp.pending_type_committed  = t_start
 			w.wp.pending_field_committed = f_start
-			w.wp.pending_any_records     = w.any_records
-			w.wp.pending_any_count       = 0
 		} else {
 			w.wp.pending_type_start      = 0
 			w.wp.pending_type_cur        = 0
@@ -1169,8 +1006,6 @@ run_pass4_parallel_wave :: proc(p: ^Program, proc_sids: []u32, sched_idx: []u32,
 			w.wp.pending_field_limit     = 0
 			w.wp.pending_type_committed  = 0
 			w.wp.pending_field_committed = 0
-			w.wp.pending_any_records     = nil
-			w.wp.pending_any_count       = 0
 		}
 	}
 
@@ -1191,44 +1026,24 @@ run_pass4_parallel_wave :: proc(p: ^Program, proc_sids: []u32, sched_idx: []u32,
 	pass4_worker_run(&workers[0])
 	profile_join(p.native_profile, .Check, handles[:spawned], main_start)
 
-	max_local := base_local
-	has_edges := false
-	wave: Body_Wave_Summary
+	deferred := 0
 
 	for wi in 0..<worker_count {
 		wp := &workers[wi].wp
 		if wp.semantic_queries != nil do merge_semantic_worker_stats(&p.semantic_queries.stats, &workers[wi].queries.stats)
-		wave.deferred_count += workers[wi].deferred_count
-		if workers[wi].has_expansions || wp.pending_type_cur != wp.pending_type_start || wp.pending_any_count != 0 do wave.has_pending = true
-		if wp.context_call_count != 0 do has_edges = true
-		if wp.local_count > max_local {
-			max_local = wp.local_count
-		}
-		if wp.has_context_use {
-			p.has_context_use = true
-		}
+		deferred += workers[wi].deferred_count
 	}
 
 	if p.semantic_queries != nil {
 		stats := &p.semantic_queries.stats
 		if wave_started > 0 do stats.wave_nanoseconds[wave_slot] += profile_time(p.native_profile) - wave_started
 		stats.wave_attempts[wave_slot] += wave_count
-		stats.wave_deferred[wave_slot] += wave.deferred_count
+		stats.wave_deferred[wave_slot] += deferred
 	}
-	p.local_count = max_local
-	if summary != nil do summary^ = wave
-	if !has_edges do return true
+	if deferred_count != nil do deferred_count^ = deferred
 
-	// Workers write whole edges. Merge only the ranges they initialized, in symbol order.
-	for idx in first_result..<len(results) {
-		r := results[idx]
-		if !r.deferred && r.ctx_count > 0 {
-			w_edges := workers[r.worker_idx].ctx_calls
-
-			for ei in u32(0)..<r.ctx_count do context_call_push(p, w_edges[r.ctx_start + ei])
-
-			results[idx].ctx_count = 0
-		}
+	for index in sched_idx {
+		if results[index].ready do p.pending_bodies[proc_sids[index]] = &results[index]
 	}
 
 	return true
@@ -1327,10 +1142,8 @@ check_bodies_list :: proc(p: ^Program, proc_sids: []u32, known_sizes: ^Body_Size
 
 	for idx in sizes.end..<count do sched_idx[idx] = u32(idx)
 
-	any_wave0: []Pending_Any_Coercion
-	any_wave1: []Pending_Any_Coercion
-	wave: Body_Wave_Summary
-	if !run_pass4_parallel_wave(p, proc_sids, sched_idx, giant_count, results, true, 0, &any_wave0, &wave) {
+	deferred := 0
+	if !run_pass4_parallel_wave(p, proc_sids, sched_idx, giant_count, results, true, 0, &deferred) {
 		for sid in proc_sids {
 			check_single_proc_body(p, sid)
 		}
@@ -1338,15 +1151,14 @@ check_bodies_list :: proc(p: ^Program, proc_sids: []u32, known_sizes: ^Body_Size
 		return
 	}
 
-	if wave.deferred_count == 0 && !wave.has_pending do return
-
 	// A plan keeps adjacent ready callers together until enough slots need another join.
-	budget  := max(PASS4_MIN_PARALLEL_NO_GIANT, (wave.deferred_count + 7) / 8)
+	budget  := max(PASS4_MIN_PARALLEL_NO_GIANT, (deferred + 7) / 8)
 	planned := p.previous_queries != nil && len(p.previous_queries.serial_bodies) != 0
 	ranges  := 0
 	end     := 0
 
 	for symbol_id, index in proc_sids {
+		if p.table_full do return
 		result := results[index]
 		// Commit the entire previous range before reusing its pending types.
 		if index >= end && instance_retry_ready(p, result) {
@@ -1380,20 +1192,9 @@ check_bodies_list :: proc(p: ^Program, proc_sids: []u32, known_sizes: ^Body_Size
 				retries += 1
 			}
 
-			_      = run_pass4_parallel_wave(p, proc_sids, sched_idx[:retries], giants, results[:end], true, 1, &any_wave1, first_result = index)
-			result = results[index]
+			_ = run_pass4_parallel_wave(p, proc_sids, sched_idx[:retries], giants, results[:end], true, 1)
 		}
-		if result.deferred do check_single_proc_body(p, symbol_id)
-		else if result.expansion != nil {
-			if !publish_expansion_body(p, symbol_id, result.expansion) {
-				symbol := &p.symbols[symbol_id]
-				file   := p.files[symbol.file_index]
-				body   := file.ast.nodes[symbol.decl_node].c
-				reset_worker_body(symbol, file, body, parsed_body_range_end(file, symbol.file_index, body), result.expansion.edits)
-				check_single_proc_body(p, symbol_id)
-			}
-		}
-		else do commit_pass4_proc_pending(p, symbol_id, result, any_wave1 if result.wave_idx == 1 else any_wave0)
+		check_single_proc_body(p, symbol_id)
 	}
 }
 

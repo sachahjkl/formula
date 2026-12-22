@@ -83,10 +83,11 @@ MAX_USING_DEREF_DEPTH :: 16
 MAX_EXPAND_VAR_ARGS :: 128
 MAX_EXPAND_VAL_PARAMS :: 160
 
-CAP_TYPES :: 524288
-CAP_FIELDS :: 1048576
-CAP_SYMBOLS :: 524288
-CAP_LOCALS :: 2097152
+// Each permanent index must fit below the next tag of Source_File.node_symbols.
+TYPE_LIMIT :: int(EXPAND_SYMBOL_BASE - TYPE_SYMBOL_BASE)
+FIELD_LIMIT :: int(LOCAL_SYMBOL_BASE - USING_FIELD_SYMBOL_BASE)
+SYMBOL_LIMIT :: int(COMPTIME_SYMBOL_BASE)
+LOCAL_LIMIT :: (1 << 32) - int(LOCAL_SYMBOL_BASE)
 
 // These four tables keep stable addresses across nested checks and worker writes.
 Program_Table :: enum u8 {
@@ -103,19 +104,17 @@ PROGRAM_TABLE_COUNT :: 4
 TABLE_COMMIT_STEP :: 64 * 1024
 // The unit of a commit of a range that starts past the committed part (the ranges of the workers of pass 4).
 TABLE_PAGE_BYTES :: 4096
-// Uncommitted overflow slack reserved after each table's capacity so a full table reports one user error at
-// `(p.place_file, p.place_token)` and unwinds without invalidating pointers or panicking.
-TABLE_OVERFLOW_SLACK :: 4096
-PENDING_TYPE_BASE :: u32(CAP_TYPES + TABLE_OVERFLOW_SLACK)
-PENDING_FIELD_BASE :: u32(CAP_FIELDS + TABLE_OVERFLOW_SLACK)
+PENDING_TYPE_BASE :: u32(TYPE_LIMIT)
+PENDING_FIELD_BASE :: u32(FIELD_LIMIT)
 PENDING_WAVES :: 2
 
 // A worker can touch these slots, but program_table_add cannot hand them to a permanent entry.
 @(private = "file")
-table_reserved_slots :: proc "contextless" (table: Program_Table, capacity: int) -> int {
+table_reserved_slots :: proc "contextless" (table: Program_Table) -> int {
 	if table == .Types do return int(PENDING_TYPE_BASE + PENDING_WAVES * MAX_COMPILER_THREADS * PASS4_PENDING_TYPES_PER_WORKER)
 	if table == .Fields do return int(PENDING_FIELD_BASE + PENDING_WAVES * MAX_COMPILER_THREADS * PASS4_PENDING_FIELDS_PER_WORKER)
-	return capacity + TABLE_OVERFLOW_SLACK
+	_, capacity := program_table_shape(table)
+	return capacity
 }
 
 // The memory of one table: its reserved address space, of which the first `committed_bytes` are committed.
@@ -131,10 +130,10 @@ Table_Memory :: struct {
 // The size of an entry of a table and its capacity, in entries.
 program_table_shape :: proc "contextless" (table: Program_Table) -> (entry_size: int, capacity: int) {
 	switch table {
-	case .Types: return size_of(Type_Info), CAP_TYPES
-	case .Fields: return size_of(Field_Info), CAP_FIELDS
-	case .Symbols: return size_of(Symbol_Info), CAP_SYMBOLS
-	case .Locals: return size_of(Local_Info), CAP_LOCALS
+	case .Types: return size_of(Type_Info), TYPE_LIMIT
+	case .Fields: return size_of(Field_Info), FIELD_LIMIT
+	case .Symbols: return size_of(Symbol_Info), SYMBOL_LIMIT
+	case .Locals: return size_of(Local_Info), LOCAL_LIMIT
 	}
 	return 0, 0
 }
@@ -147,15 +146,24 @@ program_table_alignment :: proc "contextless" (table: Program_Table) -> int {
 	return TABLE_COMMIT_STEP
 }
 
-// The name of a table in the message of a full table.
-program_table_name :: proc "contextless" (table: Program_Table) -> string {
+// A storage diagnostic must outlive the stack even if the arena cannot copy a string.
+@(private = "file")
+program_table_message :: proc "contextless" (table: Program_Table, limit: bool) -> string {
 	switch table {
-	case .Types: return "types"
-	case .Fields: return "fields"
-	case .Symbols: return "symbols"
-	case .Locals: return "locals"
+	case .Types:
+		if limit do return "the program exceeds the index range for types"
+		return "the compiler cannot allocate memory for types"
+	case .Fields:
+		if limit do return "the program exceeds the index range for fields"
+		return "the compiler cannot allocate memory for fields"
+	case .Symbols:
+		if limit do return "the program exceeds the index range for symbols"
+		return "the compiler cannot allocate memory for symbols"
+	case .Locals:
+		if limit do return "the program exceeds the index range for locals"
+		return "the compiler cannot allocate memory for locals"
 	}
-	return "entries"
+	return "the compiler cannot store the program"
 }
 
 // The memory of a table of the program.
@@ -171,118 +179,108 @@ program_set_place :: proc "contextless" (p: ^Program, file_index: File_Id, token
 	}
 }
 
-// Adds `count` entries at the end of a table and returns the index of the first. Their pages are committed before the
-// return. `length` is the count of the table in `Program`.
-program_table_add :: proc(p: ^Program, table: Program_Table, length: ^u32, count: u32 = 1) -> u32 {
-	first := length^
-	end   := int(first) + int(count)
-	held  := program_table(p, table)
-	if #unlikely(end > held.committed) {
-		return program_table_add_slow(p, held, table, length, count)
+// Check the complete range before changing a count. A worker can retry with the coordinator's storage.
+program_table_reserve :: proc(p: ^Program, table: Program_Table, first: u32, count: int) -> bool {
+	if p.table_full || p.parallel_abort do return false
+	if p.parallel_mode {
+		if table == .Locals do return reserve_worker_entries(p, &p.locals, first, count, int(p.parallel_local_limit))
+		p.parallel_abort = true
+		return false
 	}
-	length^ = first + count
-	return first
-}
-
-@(cold)
-program_table_add_slow :: proc(p: ^Program, held: ^Table_Memory, table: Program_Table, length: ^u32, count: u32) -> u32 {
-	first := length^
-	end   := int(first) + int(count)
-	if end <= held.capacity {
-		program_table_commit_bytes(held, table, end * held.entry_size)
-		length^ = first + count
-		return first
-	}
-	program_table_report_full(p, table, held.capacity)
-	slack_end := held.capacity + TABLE_OVERFLOW_SLACK
-	program_table_commit_bytes(held, table, slack_end * held.entry_size)
-	length^ = u32(held.capacity)
-	return u32(held.capacity)
-}
-
-// Adds `count` types and returns the id of the first.
-type_add :: proc(p: ^Program, count: u32 = 1) -> Type_Id {
-	return Type_Id(program_table_add(p, .Types, &p.type_count, count))
-}
-
-// Adds `count` fields and returns the index of the first.
-field_add :: proc(p: ^Program, count: u32 = 1) -> u32 {
-	return program_table_add(p, .Fields, &p.field_count, count)
-}
-
-// Adds contiguous symbols and returns the first id.
-symbol_add :: proc(p: ^Program, count: u32 = 1) -> u32 {
-	return program_table_add(p, .Symbols, &p.symbol_count, count)
-}
-
-// Adds a local and returns its id.
-local_add :: proc(p: ^Program) -> u32 {
-	return program_table_add(p, .Locals, &p.local_count)
-}
-
-// Commits the pages of entries `first` to `end` of a table, a range that may start past its committed part: the
-// range of a worker of pass 4 for its pending types and fields.
-program_table_commit_range :: proc(p: ^Program, table: Program_Table, first: int, end: int) {
 	held := program_table(p, table)
-	if end <= held.committed do return
-	if end > held.capacity && (first < held.capacity + TABLE_OVERFLOW_SLACK || end > table_reserved_slots(table, held.capacity)) {
-		program_table_report_full(p, table, held.capacity)
-		return
+	if !entries_fit(first, count, held.capacity) {
+		program_table_error(p, table, true)
+		return false
 	}
-	if first <= held.committed {
-		program_table_commit_bytes(held, table, end * held.entry_size)
-		return
+	end := int(first) + count
+	if end <= held.committed do return true
+	if program_table_commit_bytes(held, table, end * held.entry_size) do return true
+	program_table_error(p, table, false)
+	return false
+}
+
+@(private = "file")
+program_table_add :: proc(p: ^Program, table: Program_Table, length: ^u32, count: int) -> (first: u32, ok: bool) {
+	first = length^
+	if !program_table_reserve(p, table, first, count) do return 0, false
+	length^ += u32(count)
+	return first, true
+}
+
+type_add :: proc(p: ^Program, count: u32 = 1) -> (id: Type_Id, ok: bool) {
+	first := program_table_add(p, .Types, &p.type_count, int(count)) or_return
+	return Type_Id(first), true
+}
+
+field_add :: proc(p: ^Program, count: u32 = 1) -> (first: u32, ok: bool) {
+	return program_table_add(p, .Fields, &p.field_count, int(count))
+}
+
+// A tuple and its procedure signature share a field range. Neither can outlive a refused range.
+type_fields_add :: proc(p: ^Program, fields: int, types: int = 1) -> (id: Type_Id, first: u32, ok: bool) {
+	if !program_table_reserve(p, .Types, p.type_count, types) ||
+	!program_table_reserve(p, .Fields, p.field_count, fields) do return TYPE_INVALID, 0, false
+	id    = Type_Id(p.type_count)
+	first = p.field_count
+	p.type_count  += u32(types)
+	p.field_count += u32(fields)
+	return id, first, true
+}
+
+symbol_add :: proc(p: ^Program, count: u32 = 1) -> (first: u32, ok: bool) {
+	return program_table_add(p, .Symbols, &p.symbol_count, int(count))
+}
+
+local_add :: proc(p: ^Program, count: u32 = 1) -> (id: u32, ok: bool) {
+	return program_table_add(p, .Locals, &p.local_count, int(count))
+}
+
+// A sparse range never advances the prefix. Pass 4 can commit its own pages beyond the permanent limit.
+program_table_commit_range :: proc(p: ^Program, table: Program_Table, first: int, end: int) -> bool {
+	held := program_table(p, table)
+	if first < 0 || first > end do return false
+	if end > held.capacity {
+		_, limit := program_table_shape(table)
+		if first < limit || end > table_reserved_slots(table) do return false
+	}
+	if end <= held.committed || first == end do return true
+	if held.base == nil || held.entry_size <= 0 || end > held.reserved_bytes / held.entry_size do return false
+	if first <= held.committed && end <= held.capacity {
+		return program_table_commit_bytes(held, table, end * held.entry_size)
 	}
 	start := (first * held.entry_size) &~ (TABLE_PAGE_BYTES - 1)
 	stop  := memory.align_forward(end * held.entry_size, TABLE_PAGE_BYTES)
-	if os.vmem_commit(rawptr(uintptr(held.base) + uintptr(start)), uint(stop - start)) != .None do program_table_refused(table)
+	if stop > held.reserved_bytes do return false
+	return os.vmem_commit(rawptr(uintptr(held.base) + uintptr(start)), uint(stop - start)) == .None
 }
 
 // Commits the first `end_bytes` of a table, rounded to the next growth step.
 @(cold)
-program_table_commit_bytes :: proc(held: ^Table_Memory, table: Program_Table, end_bytes: int) {
-	if end_bytes <= held.committed_bytes do return
+@(private = "file")
+program_table_commit_bytes :: proc(held: ^Table_Memory, table: Program_Table, end_bytes: int) -> bool {
+	if end_bytes <= held.committed_bytes do return true
+	if held.base == nil || held.entry_size <= 0 || end_bytes > held.reserved_bytes do return false
 	step := TABLE_COMMIT_STEP
 	if end_bytes > HUGE_PAGE_SIZE_BYTES do step = program_table_alignment(table)
 	end := memory.align_forward(end_bytes, step)
 	if end > held.reserved_bytes do end = held.reserved_bytes
 	start := held.committed_bytes
-	if os.vmem_commit(rawptr(uintptr(held.base) + uintptr(start)), uint(end - start)) != .None do program_table_refused(table)
+	if os.vmem_commit(rawptr(uintptr(held.base) + uintptr(start)), uint(end - start)) != .None do return false
 	#if target.OS == .Linux {
 		// Avoid a huge-page fault for the first 2 MiB of a small table.
 		if step == HUGE_PAGE_SIZE_BYTES do advise_huge_pages(held.base, max(start, HUGE_PAGE_SIZE_BYTES), end)
 	}
 	held.committed_bytes = end
 	held.committed       = min(end / held.entry_size, held.capacity)
+	return true
 }
 
 @(cold)
-program_table_report_full :: proc(p: ^Program, table: Program_Table, capacity: int) {
-	if p.table_full do return
-	p.table_full = true
-	file        := p.place_file
-	tok         := p.place_token
+program_table_error :: proc(p: ^Program, table: Program_Table, limit: bool) {
+	file := p.place_file
 	if file == NO_FILE && p.active_bc != nil do file = p.active_bc.file_index
-	message := strings.builder_make(0, memory.arena_allocator(p.arena))
-	_, _     = strings.builder_write_string(&message, "the program has more than ")
-	_, _     = strings.builder_write_i64(&message, i64(capacity))
-	_, _     = strings.builder_write_string(&message, " ")
-	_, _     = strings.builder_write_string(&message, program_table_name(table))
-	_, _     = strings.builder_write_string(&message, ", the most that the compiler holds")
-	program_error(p, file, tok, strings.to_string(&message), "E8002")
+	storage_error(p, file, p.place_token, program_table_message(table, limit), "E8002")
 }
-
-@(cold)
-program_table_refused :: proc(table: Program_Table) {
-	text: [160]u8
-	message := strings.builder_from_bytes(text)
-	_, _     = strings.builder_write_string(&message, "the system refused memory to the table of ")
-	_, _     = strings.builder_write_string(&message, program_table_name(table))
-	panic(strings.to_string(&message))
-}
-
-// The first capacity of the edges of the calls: the list grows (`context_call_push`).
-CONTEXT_CALLS_INITIAL :: 4096
 
 default_thread_count :: proc() -> u32 {
 	cores := os.processor_count()
@@ -372,8 +370,19 @@ TYPE_SYMBOL_BASE :: u32(0x2000_0000)
 COMPTIME_SYMBOL_BASE :: u32(0x1000_0000)
 UNEVALUATED_RUN_SYMBOL :: COMPTIME_SYMBOL_BASE
 
-node_sym_encode_type :: proc(tid: Type_Id) -> u32 {
-	return TYPE_SYMBOL_BASE + u32(tid)
+// A pending type overlaps the expansion tag. Let the coordinator bind the permanent ID.
+bind_type_symbol :: proc(p: ^Program, binding: ^u32, tid: Type_Id) -> bool {
+	if tid == TYPE_INVALID || p.table_full || p.parallel_abort do return false
+	if u32(tid) >= PENDING_TYPE_BASE {
+		program_table_error(p, .Types, true)
+		return false
+	}
+	binding^ = TYPE_SYMBOL_BASE + u32(tid)
+	return true
+}
+
+node_sym_matches_type :: proc(binding: u32, tid: Type_Id) -> bool {
+	return node_sym_is_type(binding) && node_sym_type_id(binding) == tid
 }
 
 node_sym_is_type :: proc(nsym: u32) -> bool {
@@ -644,7 +653,7 @@ CALLING_CONVENTION_COUNT :: int(Calling_Convention.Win64) + 1
 
 // Keep the declaration symbol and the default-expression flag in one word for the bootstrap seed.
 PROCEDURE_SIGNATURE_DEFAULT_EXPRESSIONS :: u32(0x8000_0000)
-#assert(CAP_SYMBOLS < PROCEDURE_SIGNATURE_DEFAULT_EXPRESSIONS)
+#assert(SYMBOL_LIMIT <= int(PROCEDURE_SIGNATURE_DEFAULT_EXPRESSIONS))
 
 Type_Procedure_Returns :: struct {
 	first_field: u32, // In Program.fields.
@@ -738,7 +747,7 @@ Type_Info :: struct {
 type_declaration_create :: proc(p: ^Program, declaration: Type_Declaration, token: u32 = 0) -> ^Type_Declaration {
 	data, ok := memory.arena_allocate(p.arena, Type_Declaration)
 	if !ok {
-		program_error(p, declaration.decl_file, token, "the checker cannot allocate type declaration metadata", "E5004")
+		storage_error(p, declaration.decl_file, token, "the checker cannot allocate type declaration metadata", "E5004")
 		return nil
 	}
 	data^ = declaration
@@ -801,7 +810,7 @@ field_metadata :: proc(p: ^Program, file: File_Id, token: u32, notes: u32, tag: 
 	if notes == parser.NO_NODE && len(tag) == 0 && len(derefs) == 0 do return nil
 	data, ok := memory.arena_allocate(p.arena, Field_Metadata)
 	if !ok {
-		program_error(p, file, token, "the checker cannot allocate field metadata", "E5004")
+		storage_error(p, file, token, "the checker cannot allocate field metadata", "E5004")
 		return nil
 	}
 	data.tag       = tag
@@ -938,7 +947,7 @@ Symbol_Info :: struct {
 symbol_link_create :: proc(p: ^Program, file: File_Id, token: u32, name: string) -> ^Symbol_Link {
 	link, ok := memory.arena_allocate(p.arena, Symbol_Link)
 	if !ok {
-		program_error(p, file, token, "the checker cannot allocate a symbol link", "E5004")
+		storage_error(p, file, token, "the checker cannot allocate a symbol link", "E5004")
 		return nil
 	}
 	link.name = name
@@ -1062,13 +1071,6 @@ Context_Call_Edge :: struct {
 	callee_sym: u32,
 	file_index: File_Id,
 	tok:        u32,
-}
-
-Pending_Any_Coercion :: struct {
-	file_index: File_Id,
-	node:       u32,
-	concrete_type: Type_Id,
-	local_val:     u32,
 }
 
 Import_Binding :: struct {
@@ -1809,7 +1811,7 @@ Program :: struct {
 	// The arena of each worker that retains results in the program (`program_worker_arena`).
 	worker_arenas:        [MAX_COMPILER_THREADS]memory.Arena,
 	parent_program:       ^Program,
-	pending_any_records:  []Pending_Any_Coercion,
+	pending_bodies:       []^Pass4_Proc_Result,
 	parallel_local_limit: u32,
 	pending_type_start:   u32,
 	pending_type_cur:     u32,
@@ -1820,7 +1822,6 @@ Program :: struct {
 	// The ends of the committed parts of the ranges of pending types and fields of this worker (`parallel_pending_commit`).
 	pending_type_committed:  u32,
 	pending_field_committed: u32,
-	pending_any_count:       u32,
 	type_lock: Atomic(u32),
 	allow_parallel_type_lock: bool,
 	parallel_mode:  bool,
@@ -1892,7 +1893,7 @@ file_location_of :: proc(p: ^Program, fi: File_Id, byte_offset: u32) -> lexer.So
 	f   := p.files[fi]
 	off := int(byte_offset)
 	if off > len(f.ast.source) do off = len(f.ast.source)
-	if len(f.line_offsets) == 0 do prepare_file_lines(p, fi)
+	if len(f.line_offsets) == 0 && !p.table_full do prepare_file_lines(p, fi)
 	if len(f.line_offsets) == 0 {
 		return lexer.location_of(f.ast.source, off)
 	}
@@ -1909,26 +1910,31 @@ error_place_node :: proc "contextless" (node: u32) -> u32 {
 	return node | ERROR_PLACE_NODE
 }
 
+@(private = "file")
+error_token_span :: proc(program: ^Program, file_index: File_Id, tok: u32) -> (start: int, end: int) {
+	if u32(file_index) >= program.file_count do return -1, -1
+	file  := program.files[file_index]
+	token := tok
+	if (tok & ERROR_PLACE_NODE) != 0 {
+		node := tok & ~ERROR_PLACE_NODE
+		if node >= file.ast.node_count do return -1, -1
+		// A full arena cannot supply the stack for a walk over the entire node.
+		if !program.table_full do return node_span(program, file_index, node)
+		token = file.ast.nodes[node].token
+	}
+	if int(token) >= len(file.ast.tokens) do return -1, -1
+	place := file.ast.tokens[token]
+	return int(place.start), int(place.start) + int(place.length)
+}
+
 // An error at `tok`, a token of `file_index`, or at a whole node (`error_place_node`).
 @(cold)
 program_error :: proc(program: ^Program, file_index: File_Id, tok: u32, message: string, id: string) {
-	if (tok & ERROR_PLACE_NODE) != 0 {
-		// The span of a node is read only for an error that a reader gets: the guesses of a check record none.
-		if int(file_index) < int(program.file_count) && !program.in_codegen && !program.parallel_mode && !program.suppress_errors {
-			start, end := node_span(program, file_index, tok & ~ERROR_PLACE_NODE)
-			program_error_span(program, file_index, start, end, message, id)
-		} else {
-			program_error_span(program, file_index, -1, -1, message, id)
-		}
-		return
+	start, end := -1, -1
+	if !program.in_codegen && !program.parallel_mode && !program.suppress_errors && !program.table_full {
+		start, end = error_token_span(program, file_index, tok)
 	}
-	if int(file_index) < int(program.file_count) && int(tok) < len(program.files[file_index].ast.tokens) {
-		token := program.files[file_index].ast.tokens[tok]
-		program_error_span(program, file_index, int(token.start), int(token.start) + int(token.length), message, id)
-		return
-	}
-	// A token past the tokens of the file, or no file: the head with no line of source.
-	program_error_span(program, file_index, -1, -1, message, id)
+	program_error_span(program, file_index, start, end, message, id)
 }
 
 // What the load, the check and the generation did so far, which a live region reads while they run. The workers
@@ -1983,27 +1989,57 @@ source_override :: proc(program: ^Program, path: string) -> (source: string, fou
 // procedure, so each table grows in its own procedure.
 RECORDS_INITIAL :: 16
 
+@(private = "file")
+diagnostic_grow :: proc(program: ^Program) -> bool {
+	if program.arena == nil do return false
+	capacity := max(2 * len(program.diagnostics), RECORDS_INITIAL)
+	raw      := memory.arena_allocate_bytes_uninitialized(program.arena, capacity * size_of(trace.Diagnostic), align_of(trace.Diagnostic)) or_return
+	grown    := ([^]trace.Diagnostic)(raw_data(raw))[:capacity]
+
+	for index in 0..<int(program.diagnostic_count) do grown[index] = program.diagnostics[index]
+
+	program.diagnostics = grown
+	return true
+}
+
+// The last slot belongs to a storage failure. Its message and rule ID must have static storage.
+@(cold)
+storage_error :: proc(p: ^Program, file: File_Id, token: u32, message, code: string) {
+	if p.parallel_mode {
+		p.parallel_abort = true
+		return
+	}
+	if p.parallel_abort || p.table_full || p.in_codegen do return
+	p.table_full = true
+	p.semantic_check_passed = false
+	p.note_open    = false
+	p.error_count += 1
+	if int(p.diagnostic_count) >= len(p.diagnostics) do return
+	start, end := error_token_span(p, file, token)
+	p.diagnostics[p.diagnostic_count] = program_error_record(p, file, start, end, message, code)
+	p.diagnostic_count += 1
+}
+
 // Records a diagnostic: a fact of the trace, whose text `program_error_text` writes on demand.
 @(private = "file")
 diagnostic_add :: proc(program: ^Program, record: trace.Diagnostic) {
-	if int(program.diagnostic_count) == len(program.diagnostics) {
-		capacity := max(2 * len(program.diagnostics), RECORDS_INITIAL)
-		raw, ok  := memory.arena_allocate_bytes_uninitialized(program.arena, capacity * size_of(trace.Diagnostic), align_of(trace.Diagnostic))
-		if !ok do return
-		grown := ([^]trace.Diagnostic)(raw_data(raw))[:capacity]
-
-		for index in 0..<int(program.diagnostic_count) do grown[index] = program.diagnostics[index]
-
-		program.diagnostics = grown
+	if program.table_full do return
+	if int(program.diagnostic_count) + 1 >= len(program.diagnostics) && !diagnostic_grow(program) {
+		storage_error(program, NO_FILE, 0, "the compiler cannot store the diagnostics", "E5004")
+		return
 	}
 	// A message can live in a scratch arena of its caller; the record outlives it.
 	message, message_error := strings.clone(record.message, memory.arena_allocator(program.arena))
-	if message_error != .None do return
+	if message_error != .None {
+		storage_error(program, NO_FILE, 0, "the compiler cannot store the diagnostic message", "E5004")
+		return
+	}
 	stored        := record
 	stored.message = message
 	program.diagnostics[program.diagnostic_count] = stored
 	program.diagnostic_count += 1
-	program.note_open         = true
+	if stored.severity == .Error do program.error_count += 1
+	program.note_open = true
 }
 
 // Copies each diagnostic into the outer program so it outlives the workspace arena.
@@ -2013,13 +2049,16 @@ program_forward_diagnostics :: proc(dst: ^Program, src: ^Program) {
 	allocator := memory.arena_allocator(dst.arena)
 
 	for i in u32(0)..<src.diagnostic_count {
+		if dst.table_full do return
 		rec    := src.diagnostics[i]
 		copied := rec
-		if rec.severity == .Error do dst.error_count += 1
 		path, path_error     := strings.clone(rec.path, allocator)
 		source, source_error := strings.clone(rec.source, allocator)
 		rule_id, rule_error  := strings.clone(rec.rule_id, allocator)
-		if path_error != .None || source_error != .None || rule_error != .None do continue
+		if path_error != .None || source_error != .None || rule_error != .None {
+			storage_error(dst, NO_FILE, 0, "the compiler cannot copy the workspace diagnostic", "E5004")
+			return
+		}
 		copied.path    = path
 		copied.source  = source
 		copied.rule_id = rule_id
@@ -2087,20 +2126,36 @@ program_note :: proc(program: ^Program, kind: trace.Note_Kind, message: string, 
 	record.notes = grown
 }
 
-// Starts a guess, a check whose errors are counted and not shown (`suppress_errors`); gives the value to restore with
-// `suppress_end`. The workers of the code generator share one program and keep no error at all (`in_codegen`), so a
-// guess there writes no field of it: until 2026-12-10 two workers that saved and restored the flag at once could leave
-// it set, and the next error of the build, as an import that its DLL lacks, was counted with no text. The build then
-// failed with no error, once in 200 builds of 16 threads under load (`tests/stress/codegen_guesses.fm`).
-suppress_begin :: proc "contextless" (program: ^Program) -> bool {
-	saved := program.suppress_errors
-	if !program.in_codegen do program.suppress_errors = true
+Suppressed_Errors :: struct {
+	count:      u32,
+	suppressed: bool,
+	note_open:  bool,
+	table_full: bool,
+}
+
+// Code generation shares the program. A speculative check there must write no field of it.
+// Restoring the flag from two workers once silenced later build errors (`tests/stress/codegen_guesses.fm`).
+suppress_begin :: proc "contextless" (program: ^Program) -> Suppressed_Errors {
+	if program.in_codegen do return {}
+	saved := Suppressed_Errors {
+		count      = program.error_count,
+		suppressed = program.suppress_errors,
+		note_open  = program.note_open,
+		table_full = program.table_full,
+	}
+	program.suppress_errors = true
 	return saved
 }
 
-// Ends a guess that `suppress_begin` started.
-suppress_end :: proc "contextless" (program: ^Program, saved: bool) {
-	if !program.in_codegen do program.suppress_errors = saved
+// Each enclosing probe keeps the same terminal error. Only ordinary errors belong to the attempted interpretation.
+suppress_end :: proc "contextless" (program: ^Program, saved: Suppressed_Errors) -> bool {
+	if program.in_codegen do return true
+	clean := program.error_count == saved.count && !program.table_full && !program.parallel_abort
+	program.suppress_errors = saved.suppressed
+	program.note_open       = saved.note_open && !program.table_full
+	program.error_count     = saved.count
+	if program.table_full && !saved.table_full do program.error_count += 1
+	return clean
 }
 
 // Records an internal error of the code generator.
@@ -2139,7 +2194,7 @@ program_error_text :: proc(program: ^Program, color: bool) -> string {
 // no line of source.
 @(cold)
 program_error_span :: proc(program: ^Program, file_index: File_Id, span_start: int, span_end: int, message: string, id: string) {
-	if program.in_codegen do return
+	if program.in_codegen || program.table_full do return
 	if program.parallel_mode {
 		if program.suppress_errors {
 			program.error_count += 1
@@ -2149,15 +2204,23 @@ program_error_span :: proc(program: ^Program, file_index: File_Id, span_start: i
 		return
 	}
 	// The notes that follow belong to this error: none reach the error before it.
-	program.note_open    = false
-	program.error_count += 1
-	if program.suppress_errors do return
+	program.note_open = false
+	if program.suppress_errors {
+		program.error_count += 1
+		return
+	}
+	diagnostic_add(program, program_error_record(program, file_index, span_start, span_end, message, id))
+}
+
+@(private = "file")
+program_error_record :: proc(program: ^Program, file_index: File_Id, span_start: int, span_end: int, message: string, id: string) -> trace.Diagnostic {
 	if int(file_index) < int(program.file_count) {
 		diag_file  := file_index
 		diag_start := span_start
 		diag_end   := span_end
 
-		for _ in 0..<64 {
+		// Each step follows an origin or insertion in another file. A cycle cannot visit more files than this program has.
+		for _ in u32(0)..<program.file_count {
 			if int(diag_file) >= int(program.file_count) do break
 			df := program.files[diag_file]
 			if df.has_code_offset && u32(df.origin_file) < program.file_count && df.origin_file != diag_file {
@@ -2168,7 +2231,7 @@ program_error_span :: proc(program: ^Program, file_index: File_Id, span_start: i
 				diag_file = df.origin_file
 				continue
 			}
-			if df.insert_file != NO_FILE && u32(df.insert_file) < program.file_count && df.insert_file != diag_file &&
+			if u32(df.origin_file) < program.file_count && df.insert_file != NO_FILE && u32(df.insert_file) < program.file_count && df.insert_file != diag_file &&
 			raw_data(df.ast.source) != raw_data(program.files[df.origin_file].ast.source) {
 				if_f := program.files[df.insert_file]
 				if int(df.insert_token) < len(if_f.ast.tokens) {
@@ -2199,19 +2262,18 @@ program_error_span :: proc(program: ^Program, file_index: File_Id, span_start: i
 		if has_span {
 			record.length = end_offset - offset if end_offset > offset else 1
 		}
-		diagnostic_add(program, record)
-	} else {
-		diagnostic_add(program, trace.Diagnostic {rule_id = id, .message})
+		return record
 	}
+	return trace.Diagnostic {rule_id = id, .message}
 }
 
 // Records the resolved severity without passing the diagnostic through the mandatory error path.
 @(cold)
 program_analysis_diagnostic :: proc(program: ^Program, file_index: File_Id, offset: int, length: int, message: string, severity: trace.Severity, rule_id: string) {
+	if program.table_full do return
 	f := program.files[file_index]
 	program.note_open = false
-	if severity == .Error do program.error_count += 1
-	location := file_location_of(program, file_index, u32(offset))
+	location         := file_location_of(program, file_index, u32(offset))
 	diagnostic_add(program, trace.Diagnostic {.severity, path = f.path, line = location.line, column = location.column, .offset, .length, .message, source = f.ast.source, .rule_id})
 }
 
@@ -2219,10 +2281,12 @@ program_analysis_diagnostic :: proc(program: ^Program, file_index: File_Id, offs
 // file as its place and no line.
 @(cold)
 program_error_path :: proc(program: ^Program, path: string, message: string, id: string) {
-	if program.in_codegen do return
-	program.note_open    = false
-	program.error_count += 1
-	if program.suppress_errors do return
+	if program.in_codegen || program.table_full do return
+	program.note_open = false
+	if program.suppress_errors {
+		program.error_count += 1
+		return
+	}
 	diagnostic_add(program, trace.Diagnostic {rule_id = id, .path, .message})
 }
 
@@ -2334,14 +2398,15 @@ program_create :: proc(arena: ^memory.Arena) -> (program: Program, ok: bool) {
 		target_arch = "amd64",
 		place_file  = NO_FILE,
 	}
+	if !diagnostic_grow(&p) do return Program {}, false
 
 	reservation_bytes := 0
 
 	for index in 0..<PROGRAM_TABLE_COUNT {
-		table := Program_Table(index)
-		entry_size, capacity := program_table_shape(table)
-		reservation_bytes    += memory.align_forward(entry_size * table_reserved_slots(table, capacity), TABLE_COMMIT_STEP)
-		alignment := program_table_alignment(table)
+		table         := Program_Table(index)
+		entry_size, _ := program_table_shape(table)
+		reservation_bytes += memory.align_forward(entry_size * table_reserved_slots(table), TABLE_COMMIT_STEP)
+		alignment         := program_table_alignment(table)
 		// The reservation base can have only base-page alignment.
 		if alignment > TABLE_COMMIT_STEP do reservation_bytes += alignment - TABLE_PAGE_BYTES
 	}
@@ -2349,8 +2414,9 @@ program_create :: proc(arena: ^memory.Arena) -> (program: Program, ok: bool) {
 	reservation, reserve_error := os.vmem_reserve(uint(reservation_bytes))
 	if reserve_error != .None do return Program {}, false
 	p.table_reservation = reservation
-	reservation_base   := int(uintptr(raw_data(reservation)))
-	table_offset       := 0
+	defer if !ok do program_destroy(&p)
+	reservation_base := int(uintptr(raw_data(reservation)))
+	table_offset     := 0
 
 	for index in 0..<PROGRAM_TABLE_COUNT {
 		table := Program_Table(index)
@@ -2359,7 +2425,7 @@ program_create :: proc(arena: ^memory.Arena) -> (program: Program, ok: bool) {
 		if alignment > TABLE_COMMIT_STEP {
 			table_offset = memory.align_forward(reservation_base + table_offset, alignment) - reservation_base
 		}
-		table_bytes := memory.align_forward(entry_size * table_reserved_slots(table, capacity), TABLE_COMMIT_STEP)
+		table_bytes := memory.align_forward(entry_size * table_reserved_slots(table), TABLE_COMMIT_STEP)
 		p.tables[index] = Table_Memory {
 			base = ([^]u8)(uintptr(reservation_base + table_offset)),
 			.entry_size,
@@ -2369,27 +2435,19 @@ program_create :: proc(arena: ^memory.Arena) -> (program: Program, ok: bool) {
 		table_offset += table_bytes
 	}
 
-	b_cc, ok13 := memory.arena_allocate_bytes(arena, CONTEXT_CALLS_INITIAL * size_of(Context_Call_Edge), align_of(Context_Call_Edge))
-	if !ok13 || !poly_index_grow(&p) {
-		program_destroy(&p)
-		return Program {}, false
-	}
+	if !poly_index_grow(&p) do return Program {}, false
 
-	p.types = ([^]Type_Info)(program_table(&p, .Types).base)[:table_reserved_slots(.Types, CAP_TYPES)]
+	p.types = ([^]Type_Info)(program_table(&p, .Types).base)[:table_reserved_slots(.Types)]
 	p.type_intern_arena = memory.growing_arena_make(os.page_allocator())
-	p.fields        = ([^]Field_Info)(program_table(&p, .Fields).base)[:table_reserved_slots(.Fields, CAP_FIELDS)]
-	p.symbols       = ([^]Symbol_Info)(program_table(&p, .Symbols).base)[:CAP_SYMBOLS + TABLE_OVERFLOW_SLACK]
-	p.locals        = ([^]Local_Info)(program_table(&p, .Locals).base)[:CAP_LOCALS + TABLE_OVERFLOW_SLACK]
-	p.context_calls = ([^]Context_Call_Edge)(raw_data(b_cc))[:CONTEXT_CALLS_INITIAL]
+	p.fields  = ([^]Field_Info)(program_table(&p, .Fields).base)[:table_reserved_slots(.Fields)]
+	p.symbols = ([^]Symbol_Info)(program_table(&p, .Symbols).base)[:table_reserved_slots(.Symbols)]
+	p.locals  = ([^]Local_Info)(program_table(&p, .Locals).base)[:table_reserved_slots(.Locals)]
 	p.auxiliary_arena = memory.growing_arena_make(os.page_allocator())
 	if !reserve_entries(&p, &p.comptime_values, 0, 1, COMPTIME_VALUE_LIMIT) ||
-	!reserve_entries(&p, &p.enum_values, 0, 6) {
-		program_destroy(&p)
-		return Program {}, false
-	}
+	!reserve_entries(&p, &p.enum_values, 0, 6) do return Program {}, false
 	p.comptime_value_count = 1 // 0 reserved as no value
-	_ = symbol_add(&p) // 0 reserved as no symbol
-	_ = type_add(&p, u32(TYPE_FIRST_USER))
+	_ = symbol_add(&p) or_return // 0 reserved as no symbol
+	_ = type_add(&p, u32(TYPE_FIRST_USER)) or_return
 
 	// Populate built-in primitive types (indices 0..22).
 	p.types[TYPE_INVALID] = Type_Info {kind = .Invalid, layout_done = true}
@@ -2445,35 +2503,36 @@ program_create :: proc(arena: ^memory.Arena) -> (program: Program, ok: bool) {
 	p.types[TYPE_B32]     = Type_Info {kind = .Bool, size = 4, align = 4, declaration = type_declaration_create(&p, {name = "b32"}), layout_done = true}
 	p.types[TYPE_B64]     = Type_Info {kind = .Bool, size = 8, align = 8, declaration = type_declaration_create(&p, {name = "b64"}), layout_done = true}
 	p.types[TYPE_CSTRING] = Type_Info {kind = .Cstring, size = 8, align = 8, declaration = type_declaration_create(&p, {name = "cstring"}), layout_done = true}
-	any_f := field_add(&p, 2)
+	any_f := field_add(&p, 2) or_return
 	p.fields[any_f]     = Field_Info {name = "data", type_id = TYPE_RAWPTR, offset = 0}
 	p.fields[any_f + 1] = Field_Info {name = "id", type_id = TYPE_TYPEID, offset = 8}
 	p.types[TYPE_ANY]   = Type_Info {kind = .Any, size = 16, align = 8, first_field = any_f, field_count = 2, declaration = type_declaration_create(&p, {name = "any"}), layout_done = true}
 	p.types[TYPE_SCOPE] = Type_Info {kind = .Scope, size = 0, align = 1, declaration = type_declaration_create(&p, {name = "Scope"}), layout_done = true}
 
 	// Built-in prelude struct types: Source_Place, Allocator, Logger, and reserved Context.
-	sp_f := field_add(&p, 4)
+	place_type, sp_f  := type_fields_add(&p, 4) or_return
 	p.fields[sp_f]     = Field_Info {name = "file", type_id = TYPE_STRING, offset = 0}
 	p.fields[sp_f + 1] = Field_Info {name = "line", type_id = TYPE_I32, offset = 16}
 	p.fields[sp_f + 2] = Field_Info {name = "column", type_id = TYPE_I32, offset = SOURCE_PLACE_COL_OFFSET}
 	p.fields[sp_f + 3] = Field_Info {name = "procedure", type_id = TYPE_STRING, offset = SOURCE_PLACE_PROC_OFFSET}
-	p.place_type       = type_add(&p)
+	p.place_type       = place_type
 	p.types[p.place_type] = Type_Info {kind = .Struct, size = SOURCE_PLACE_SIZE, align = 8, first_field = sp_f, field_count = 4, declaration = type_declaration_create(&p, {name = "Source_Place"}), layout_done = true}
 
-	al_f := field_add(&p, 2)
-	p.fields[al_f]     = Field_Info {name = "procedure", type_id = TYPE_RAWPTR, offset = 0}
-	p.fields[al_f + 1] = Field_Info {name = "data", type_id = TYPE_RAWPTR, offset = 8}
-	p.allocator_type   = type_add(&p)
+	allocator_type, al_f := type_fields_add(&p, 2) or_return
+	p.fields[al_f]        = Field_Info {name = "procedure", type_id = TYPE_RAWPTR, offset = 0}
+	p.fields[al_f + 1]    = Field_Info {name = "data", type_id = TYPE_RAWPTR, offset = 8}
+	p.allocator_type      = allocator_type
 	p.types[p.allocator_type] = Type_Info {kind = .Struct, size = 16, align = 8, first_field = al_f, field_count = 2, declaration = type_declaration_create(&p, {name = "Allocator"}), layout_done = true}
 
-	lg_f := field_add(&p, 2)
+	logger_type, lg_f := type_fields_add(&p, 2) or_return
 	p.fields[lg_f]     = Field_Info {name = "procedure", type_id = TYPE_RAWPTR, offset = 0}
 	p.fields[lg_f + 1] = Field_Info {name = "data", type_id = TYPE_RAWPTR, offset = 8}
-	p.logger_type      = type_add(&p)
+	p.logger_type      = logger_type
 	p.types[p.logger_type] = Type_Info {kind = .Struct, size = 16, align = 8, first_field = lg_f, field_count = 2, declaration = type_declaration_create(&p, {name = "Logger"}), layout_done = true}
 
-	p.context_type = type_add(&p)
+	p.context_type = type_add(&p) or_return
 	p.types[p.context_type] = Type_Info {kind = .Struct, size = CONTEXT_BASE_SIZE, align = 8, declaration = type_declaration_create(&p, {name = "Context"}), layout_done = false}
+	if p.error_count != 0 do return Program {}, false
 	return p, true
 }
 

@@ -943,9 +943,11 @@ This command never creates a database. Press **Ctrl+P** to search procedures. Se
 ## Direct build limits
 
 FMDB uses 32-bit object lengths and 31-bit local identities. The compiler supports up to 16 threads.
-Text and FMDB builds use the same checker tables. These tables reserve space for 524,288 types,
-1,048,576 fields, 524,288 symbols and 2,097,152 locals. Generated declarations also use these tables.
-A table capacity error during compilation does not change the stored revision.
+Text and FMDB builds use the same checker tables. The checker commits memory as the program grows.
+Each type and symbol index uses 28 bits. Field indices use 29 bits. Local variable indices use 31 bits.
+Generated declarations share these ranges. Only the local variables of completed procedures occupy permanent slots.
+If the checker reports `E8002`, read the table name and the reason. An exhausted index range differs from a memory allocation failure.
+Neither failure changes the stored revision.
 Keep the database and its pin. Report the table name and the diagnostic with the compiler version.
 
 ## Compact snapshot limits

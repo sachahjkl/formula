@@ -63,7 +63,14 @@
   thread before creating files. Size the loader wave and registration plans from the modules they visit.
 - **Keep the `Program` header compact.** Workers copy the entire header. In each group, place table slices together and pair their counts to reduce padding. Keep flags together where their uses are related. Field offsets are internal to the compiler.
 - **Reserve stable addresses for types, fields, symbols and locals.** The checker retains pointers into these tables across nested checks.
-  Workers also write into disjoint ranges through copies of the program header. Commit pages before writing them.
+  The tags of `Source_File.node_symbols` leave 28 bits for a type or symbol, 29 bits for a field and 31 bits for a local.
+  Reserve those ranges once. Commit pages on demand. A refused append must leave the count and every existing entry intact.
+  Never redirect a failed append to a spare slot. A caller can request many consecutive entries.
+  Pass 4 keeps two disjoint waves of temporary types and fields outside the permanent ranges.
+  A temporary type fits in `node_types` until the join rewrites it. In `node_symbols` it overlaps the expansion tag.
+  A field offset can have any binding tag in its high bits. Keep the checked operand type for `offset_of`.
+  The constant evaluator can then read the layout after the local scope has closed. Never cache an offset as a symbol.
+  If a binding needs a temporary type, discard the attempt and check the body on the coordinator before publishing the binding.
   `program_destroy` releases the reservation and the program's private arenas.
 - **Grow the other tables by demand.** Reserving all possible 32-bit offsets for each table costs over 1 TiB of address space per program.
   Some hosts allocate bookkeeping memory for the whole reservation. Size the auxiliary tables from their live prefixes instead.
@@ -77,9 +84,18 @@
   A failed append leaves the previous binding intact, even for a descriptor property checked inside `#for`.
   All three polymorphic argument columns share one count. Reserve each column and the instance before publishing a key.
   If an allocation fails, leave the live prefixes readable and report the failure at its source.
+  A speculative worker can retry with the coordinator's storage. Only the coordinator records a terminal failure.
+  A failed allocation says nothing about whether an expression compiles. Preserve its diagnostic across a probe and stop the check.
+  Keep one diagnostic slot in reserve. The checker must explain a storage failure even when its own arena is full.
+  A storage error uses a static message. This includes failures while checking contracts, replacements and lexical bindings.
+  Report the first such failure once. Do not start another analysis with incomplete input.
+  Each nested probe saves the error count and the state of the preceding diagnostic. Discard its ordinary errors together.
+  If the probe runs out of storage, keep one error at every enclosing level. Never retry a failed allocation as a missing name.
 - **Keep dense table growth aligned.** On Linux, align the base addresses of the type and symbol tables to 2 MiB. After the first 2 MiB, grow each committed prefix in 2 MiB steps. Request transparent huge pages only for newly committed, full 2 MiB spans beyond that threshold. Keep small tables, field slabs, sparse worker ranges and Windows on the original policy. A declined hint cannot change the contents or the capacity of a table.
   - **A page that no add committed faults on Linux too.** The range is reserved with no access (`os.vmem_reserve`) and committed with `os.vmem_commit` on both systems, so an add that forgets to commit fails in each test on Linux, not only on Windows. A read past the count of a table faults too, where it read zeros before.
-  - **A worker commits through its own copy.** A worker of pass 2 or 4 checks with a copy of `Program`, whose record of the committed part (`Table_Memory`) is a copy too: a commit is idempotent, so a worker that commits a page that another one committed costs one system call. The ranges of the pending types and fields of a worker of pass 4 lie past the committed part, and the worker commits them a step ahead of its cursors (`parallel_pending_commit`). Before copying the program, pass 2 commits space for two parameters and one result per signature. Workers commit extra slabs on demand. The estimate changes neither field IDs nor capacity.
+  - **Keep sparse commits separate.** A pass 4 worker commits its own temporary pages through its copy of `Table_Memory`.
+    It never advances the permanent prefix. A failed commit requests a serial retry before the worker touches a page.
+    Pass 2 keeps temporary signatures in worker arenas. Only the coordinator adds their fields to the permanent table.
   - Refused: a commit at the first touch of a page, by a handler of the access fault (round of 2026-12-10). The kernel raises no fault for its own writes, so `ReadFile`, `recv` and each other call that writes into a buffer of an arena fail with `ERROR_NOACCESS` on a page that the program did not touch first; and a debugger stops at each first touch.
 - **Each worker of the load and of passes 2 and 4 owns an arena of the `Program`** (`program_worker_arena`), reserved at its first use and released by `program_destroy`. What a worker makes there (trees, names, signatures) lives until the end of the program. A fixed window cut from the arena of the `Program` took its whole size at once, 24 MiB for each load worker, of which 0.06 to 10 MiB is used. The chunks of one large file still get a window of the arena, whose size comes from the length of the chunk.
 - **Each worker of code generation owns an arena** from the system (`codegen_worker_init`). A worker with less than 2 MiB left gives its next procedures to the main thread (`PARALLEL_WORKER_LOW_WATERMARK`).
@@ -223,8 +239,18 @@ An identifier mask already locates the first delimiter. Only a short tail needs 
   Files follow entry order, arguments precede the macro body, and instances follow return order. Nested calls can give three different orders.
   Keep the call node with each instance. Validate the entire body before publishing files, bindings and context edges at its serial turn.
   A changed sequence, a pending type or conversion, or a failed check sends the caller back to the serial checker.
-- **Budget locals across a large wave.** A fixed ceiling per worker reduces the total local capacity when fewer workers run. Once a slice fills, the checker discards the work and retries bodies in order. Let a large wave share the same upper bound across worker counts. Keep small waves compact because gaps between slices also consume local IDs.
-- **Skip empty body results.** The first wave starts with zeroed records. Only retries, context edges, pending types and conversions to `any` need a record. Sum worker retry counts and inspect their allocation cursors before scanning records. Context edges and pending work require separate joins. A retry must overwrite the earlier record even when it finishes with no pending work.
+- **Assign local IDs at publication.** Reserving a permanent range per worker counted unused entries and made the last ID depend on the schedule.
+  Start each body at local zero in private storage. Grow from actual use and keep only the completed slice.
+  A retry, an empty range and an idle worker consume no permanent IDs.
+  At the serial position of each procedure, reserve the exact count and relocate its bindings once.
+  Include private expansions, variadic backing arrays, named returns and temporaries for `any`. A direct lvalue has no temporary.
+  Checking the same conversion twice must still create only one temporary. Allocate private slots on the first conversion.
+  Index those slots by the node's position in this body. The join can use them directly, without a second list of conversions.
+  A conversion outside that body requires the coordinator. A failed attempt leaves the file's temporary slots unchanged.
+  A closure's captures and a synthetic `using` field require shared writes. Check these bodies on the coordinator.
+- **Publish each body once.** A completed job remains unavailable to lowering until the coordinator publishes its locals, types and context calls.
+  A `#run` can ask for a later body before the normal join reaches it. Publish it on that first request, as in a serial check.
+  A second wave replaces only the jobs it retried. Workspace checks use the same publication path.
 - **Reuse the result of local lookup.** A local variable cannot be an untyped integer constant. Pass that answer to the enclosing operator after checking the binding, so the first lookup still records the read.
 - **Reachability only needs new edges.** Seed the roots and collect candidate names in one pass over the symbol array. Extra names can only cause extra lookups. A symbol already in the queue cannot add another entry. If a module has no remaining candidates and a file has no import aliases, skip the token scan for its queued declarations. Keep the resolved-reference scan after body checking.
 - **Evaluate literal divisors in reachability batches.** Without a computed binding, the integer evaluator only reads the literal or its checked value. Reserve serial evaluation for computed bindings and conditional expressions.
@@ -703,8 +729,11 @@ serial walk can evaluate constants between visits.
 
 ## The parallel check of bodies
 
-- **A wave** (`run_pass4_parallel_wave`, `checker/pass4.fm`) checks a list of bodies on the workers, the largest first. A worker writes its locals, its context calls and its pending types to its own ranges.
-- **A body leaves the wave** when it needs a write to shared state: a new polymorphic instance, an `#insert`, a `#run`, a nested scope or an `#asm` body. Its marks are cleared (`clear_ast_node_annotations`), and the join checks it on the main thread at its place.
+- **A wave** (`run_pass4_parallel_wave`, `checker/pass4.fm`) checks a list of bodies on the workers, the largest first. Each job owns a parsed body range and private storage for its locals, context calls and pending types.
+- **A body leaves the wave** when it needs a write to shared state: a new polymorphic instance, an `#insert`, a `#run`, a nested scope or an `#asm` body.
+  Undo edits and clear the whole parsed body range before retrying. A clone can have different node indices. Check it on the coordinator.
+  The operand of `compiles` has no such range. Clear its annotations with the same explicit stack and child rules as the subtree copier.
+  Include the conversion flags and `any` slots. A storage refusal must invalidate the check even when the probe suppresses ordinary errors.
 - **Count a procedure template once.** Both inference paths clone the same declaration after leaving the parallel wave. Only the clone receives instance-specific edits. Keep the node count on the template, never on a clone or on a temporary checker.
   - The editor records the source file, declaration node and symbol of each template cloned during body checking.
     These are scheduling hints, never type or binding proofs. Ignore changed files, shifted symbols, nested scopes and replacements.
