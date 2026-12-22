@@ -36,9 +36,52 @@ procedure_scalar_type :: proc(type_id: checker.Type_Id) -> bool {
 	type_id == checker.TYPE_I64 || type_id == checker.TYPE_U64
 }
 
+@(private = "file")
+service_body :: proc(program: ^checker.Program, id: u32) -> bool {
+	return checker.service_instance_has_targets(program, id) || checker.service_instance_original(program, id) != id
+}
+
+// The machine sees a pointer. Its pointee distinguishes providers with the same register ABI.
+@(private = "file")
+provider_key :: proc(key: ^buildcache.Cache_Hash, program: ^checker.Program, type: checker.Type_Id) -> bool {
+	if !record_pointer(program, type) || !leaf_scalar(key, program, type) do return false
+	record := &program.types[program.types[type].element_type]
+	declaration := checker.type_declaration(record)
+	if declaration.name == "" || declaration.poly_origin_sym != 0 || u32(declaration.decl_file) >= program.file_count do return false
+	buildcache.cache_hash_string(key, program.files[declaration.decl_file].path)
+	buildcache.cache_hash_string(key, declaration.name)
+	buildcache.cache_hash_u64(key, u64(record.size) | (u64(record.align) << 32))
+	return true
+}
+
+// Generated names contain a build-local number. Identify the source and its ordered hidden parameters instead.
+@(private = "file")
+service_projection_key :: proc(key: ^buildcache.Cache_Hash, program: ^checker.Program, id: u32) -> bool {
+	original := checker.service_instance_original(program, id)
+	if procedure_cache_declaration(program, original) == nil do return false
+	source := &program.symbols[original]
+	buildcache.cache_hash_string(key, "service projection")
+	buildcache.cache_hash_string(key, program.files[source.file_index].path)
+	buildcache.cache_hash_string(key, source.name)
+	receivers := checker.service_instance_receivers(program, id)
+	signature := &program.types[program.symbols[id].type_id]
+	first := program.types[source.type_id].field_count
+	if signature.field_count != first + u32(len(receivers)) do return false
+	buildcache.cache_hash_u64(key, u64(len(receivers)))
+	for receiver, index in receivers {
+		service := &program.symbols[receiver.service]
+		if u32(service.file_index) >= program.file_count ||
+			program.fields[signature.first_field + first + u32(index)].type_id != receiver.type_id do return false
+		buildcache.cache_hash_string(key, program.files[service.file_index].path)
+		buildcache.cache_hash_string(key, service.name)
+		if !provider_key(key, program, receiver.type_id) do return false
+	}
+	return true
+}
+
 // The compiler identity and convention name the descriptor once it matches the actual ABI.
 @(private = "file")
-procedure_signature_key :: proc(key: ^buildcache.Cache_Hash, program: ^checker.Program, procedure: ^checker.Type_Info, abi: Abi_Descriptor) -> bool {
+procedure_signature_key :: proc(key: ^buildcache.Cache_Hash, program: ^checker.Program, procedure: ^checker.Type_Info, abi: Abi_Descriptor, bound: u32) -> bool {
 	convention := procedure.calling_convention
 	returns    := procedure.kind_data.procedure_returns
 	if procedure.kind != .Proc || (convention != .Formula && convention != .Contextless) ||
@@ -47,14 +90,27 @@ procedure_signature_key :: proc(key: ^buildcache.Cache_Hash, program: ^checker.P
 	!checker.abi_descriptor_equal(abi, abi_descriptor_for(convention, .Linux)) do return false
 	if program.fields[returns.first_field].flags != {} do return false
 
+	explicit_count := procedure.field_count
+	if bound != 0 {
+		if !service_projection_key(key, program, bound) do return false
+		explicit_count -= u32(len(checker.service_instance_receivers(program, bound)))
+	}
 	buildcache.cache_hash_u64(key, u64(convention))
 	buildcache.cache_hash_u64(key, u64(returns.type_id))
 	buildcache.cache_hash_u64(key, u64(procedure.field_count))
 
 	for index in u32(0)..<procedure.field_count {
 		field := &program.fields[procedure.first_field + index]
-		if !procedure_scalar_type(field.type_id) || field.flags != {} do return false
-		buildcache.cache_hash_u64(key, u64(field.type_id))
+		if field.flags != {} do return false
+		if index >= explicit_count do continue
+		if procedure_scalar_type(field.type_id) {
+			buildcache.cache_hash_u64(key, u64(field.type_id))
+		} else {
+			// A service operation receives its provider before the explicit arguments.
+			if bound == 0 || index != 0 do return false
+			buildcache.cache_hash_u64(key, u64(checker.TYPE_INVALID))
+			if !provider_key(key, program, field.type_id) do return false
+		}
 	}
 
 	return true
@@ -81,7 +137,9 @@ procedure_target_key :: proc(cg: ^backend.Codegen, key: ^buildcache.Cache_Hash, 
 	program := cg.program
 	// Tail recursion and the entry prologue give these targets different code generation rules.
 	if target == 0 || target >= program.symbol_count || target == caller || target == program.entry_symbol do return false
-	declaration := procedure_cache_declaration(program, target)
+	bound := service_body(program, caller)
+	if checker.service_instance_template(program, target) || (!bound && checker.service_instance_original(program, target) != target) do return false
+	declaration := procedure_cache_declaration(program, checker.service_instance_original(program, target))
 	if declaration == nil || declaration.flags & parser.NODE_FLAG_FORCE_NO_INLINE == 0 do return false
 	symbol := &program.symbols[target]
 	if symbol.simd_bytes != 0 || symbol.link != nil || symbol.is_export || symbol.is_init || symbol.is_test || symbol.is_cold ||
@@ -90,7 +148,7 @@ procedure_target_key :: proc(cg: ^backend.Codegen, key: ^buildcache.Cache_Hash, 
 
 	signature := &program.types[symbol.type_id]
 	return !signature.is_pure &&
-	procedure_signature_key(key, program, signature, abi_descriptor_for_proc_type(cg, symbol.type_id))
+	procedure_signature_key(key, program, signature, abi_descriptor_for_proc_type(cg, symbol.type_id), target if bound else 0)
 }
 
 @(private = "file")
@@ -170,6 +228,7 @@ leaf_key :: proc(cg: ^backend.Codegen, function: ^ir.Ir_Function, procedure: ^ch
 
 	key = cg.procedure_cache.key
 	buildcache.cache_hash_string(&key, "workspace leaf")
+	if service_body(program, function.symbol_id) && !service_projection_key(&key, program, function.symbol_id) do return {}, false
 	buildcache.cache_hash_u64(&key, u64(convention))
 	buildcache.cache_hash_u64(&key, u64(procedure.is_pure) | (u64(program.symbols[function.symbol_id].is_pure) << 1))
 	buildcache.cache_hash_u64(&key, u64(cg.has_ctx_runtime))
@@ -217,6 +276,7 @@ leaf_key :: proc(cg: ^backend.Codegen, function: ^ir.Ir_Function, procedure: ^ch
 cache_candidate :: proc(cg: ^backend.Codegen, id: u32) -> bool {
 	program := cg.program
 	symbol  := &program.symbols[id]
+	if checker.service_instance_template(program, id) do return false
 	return program.replacement_roots == nil && !cg.is_entry_main && cg.machine == program.machine && cg.stack_frames == nil &&
 	symbol.simd_bytes == 0 && !symbol.is_export && !symbol.is_init && !symbol.is_test && !symbol.is_cold &&
 	!symbol.uses_context && !symbol.has_push_context && !symbol.calls_indirect_ctx &&
@@ -287,6 +347,7 @@ checked_member :: proc(key: ^buildcache.Cache_Hash, program: ^checker.Program, s
 checked_body_key :: proc(cg: ^backend.Codegen, id: u32, abi: Abi_Descriptor, calls: ^Procedure_Calls) -> (key: buildcache.Cache_Hash, ok: bool) {
 	program := cg.program
 	if !cache_candidate(cg, id) || cg.source_places.allocator.procedure != nil do return
+	if service_body(program, id) do return
 	declaration := procedure_cache_declaration(program, id)
 	if declaration == nil do return
 	symbol := &program.symbols[id]
@@ -443,7 +504,8 @@ procedure_key :: proc(cg: ^backend.Codegen, function: ^ir.Ir_Function, abi: Abi_
 	if function.block_count != 1 || function.value_count > PROCEDURE_VALUE_LIMIT ||
 	function.skipped_phis != 0 || function.has_replacements || function.has_nops do return {}, false
 	key = cg.procedure_cache.key
-	if !procedure_signature_key(&key, program, procedure, abi) do return {}, false
+	bound := function.symbol_id if service_body(program, function.symbol_id) else u32(0)
+	if !procedure_signature_key(&key, program, procedure, abi, bound) do return {}, false
 	buildcache.cache_hash_u64(&key, u64(procedure.is_pure) | (u64(symbol.is_pure) << 1))
 	buildcache.cache_hash_u64(&key, u64(cg.has_ctx_runtime))
 
@@ -497,7 +559,7 @@ procedure_key :: proc(cg: ^backend.Codegen, function: ^ir.Ir_Function, abi: Abi_
 	}
 
 	if extra_used != function.extra.count || longest_list != function.longest_list do return {}, false
-	if calls.count != 0 && (procedure.is_pure || procedure_cache_declaration(program, function.symbol_id) == nil ||
+	if calls.count != 0 && (procedure.is_pure || procedure_cache_declaration(program, checker.service_instance_original(program, function.symbol_id)) == nil ||
 		!procedure_call_order(function, calls)) do return {}, false
 	buildcache.cache_hash_u64(&key, u64(block.count))
 

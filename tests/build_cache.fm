@@ -56,7 +56,7 @@ build :: proc(t: ^testing.T, compiler: string, folder: Folder, output: string, c
 	return run_compiler(t, command[:count], environment[:], expected_error, checked_hit)
 }
 
-run_compiler :: proc(t: ^testing.T, command: []string, environment: []string = nil, expected_error: string = "", checked_hit: bool = false, procedure_hit: bool = false) -> (cached: bool, ok: bool) {
+run_compiler :: proc(t: ^testing.T, command: []string, environment: []string = nil, expected_error: string = "", checked_hit: bool = false, procedure_hit: bool = false, reuse_count := "") -> (cached: bool, ok: bool) {
 	result, error := os.process_run(os.Process_Desc {command = command, env = environment})
 	if !testing.expect_value(t, error, os.Error.None) do return false, false
 	defer os.process_output_destroy(result)
@@ -70,6 +70,8 @@ run_compiler :: proc(t: ^testing.T, command: []string, environment: []string = n
 	if !testing.expectf(t, result.exit_code == 0, "{} fails: {}{}", command[1], stdout, stderr) do return false, false
 	procedure_reused := strings.contains(stdout, `"event":"procedure_cache","reused":`) && !strings.contains(stdout, `"reused":0}`)
 	if !testing.expectf(t, procedure_reused == procedure_hit, "expected procedure reuse {}: {}", procedure_hit, stdout) do return false, false
+	if reuse_count != "" && !testing.expectf(t, strings.contains(stdout, join(`"event":"procedure_cache","reused":`, join(reuse_count, "}"))),
+		"expected {} reused procedures: {}", reuse_count, stdout) do return false, false
 	if checked_hit {
 		if !testing.expect(t, strings.contains(stdout, `"event":"phase","name":"check"`), "the build checks the program") do return false, false
 		if !testing.expect(t, !strings.contains(stdout, `"event":"phase","name":"generate"`), "the build skips generation") do return false, false
@@ -356,11 +358,74 @@ main :: proc() -> int {
 	if ok do testing.expect(t, cached, "the second build is from the cache")
 }
 
-build_procedures :: proc(t: ^testing.T, compiler: string, folder: Folder, output, mode: string, reuse: bool) -> bool {
+build_procedures :: proc(t: ^testing.T, compiler: string, folder: Folder, output, mode: string, reuse: bool, workers := "16", reuse_count := "") -> bool {
 	environment := [1]string {join("FORMULA_CACHE_DIR=", folder.cache)}
-	command     := [12]string {compiler, "--threads", "16", "build", folder.source, "-o", output, "--cache", mode, "--release", "--format", "json"}
-	cached, ok  := run_compiler(t, command[:], environment[:], procedure_hit = reuse)
+	command     := [12]string {compiler, "--threads", workers, "build", folder.source, "-o", output, "--cache", mode, "--release", "--format", "json"}
+	cached, ok  := run_compiler(t, command[:], environment[:], procedure_hit = reuse, reuse_count = reuse_count)
 	return ok && testing.expect(t, !cached, "each build runs generation")
+}
+
+// Only the service instances qualify. The operations load fields, and main is the entry point.
+@(test)
+test_service_procedure_reuse :: proc(t: ^testing.T) {
+	compiler, found := compiler_of_tests(t)
+	if !found do return
+	folder, made := folder_make(t, PROGRAM)
+	if !made do return
+	defer _ = os.remove_all(folder.path)
+	output := join(folder.path, "/incremental")
+	fresh := join(folder.path, "/fresh")
+	serial := join(folder.path, "/serial")
+	clock :: "Clock :: interface { observe :: proc() -> int }\n"
+	digits :: "Digits :: interface { read_digit :: proc() -> int }\n"
+	first_type :: "Fixed :: struct { value: int }\n"
+	second_type :: "Wide :: struct { value: int }\n"
+	fixed :: "@(force_no_inline)\nfixed_observe :: proc(state: ^Fixed) -> int { return state.value }\n"
+	wide :: "@(force_no_inline)\nwide_observe :: proc(state: ^Wide) -> int { return state.value * 3 }\n"
+	edited :: "@(force_no_inline)\nwide_observe :: proc(state: ^Wide) -> int { return state.value * 17 + 1 }\n"
+	// Four wrappers change binding. Reordering the operations preserves both relay instances.
+	// Reversing the service order changes every receiver list. A body edit preserves all callers.
+	hits := ["", "10", "14", "", "14"]
+	previous: string
+	for expected_hits, stage in hits {
+		source := strings.builder_make(0, context.allocator)
+		defer strings.destroy(&source)
+		_, _ = strings.builder_write_string(&source, "#module main\n")
+		_, _ = strings.builder_write_string(&source, digits + clock if stage >= 3 else clock + digits)
+		_, _ = strings.builder_write_string(&source, first_type + second_type if stage < 2 else second_type + first_type)
+		_, _ = strings.builder_write_string(&source, fixed + wide if stage < 2 else (edited + fixed if stage == 4 else wide + fixed))
+		_, _ = strings.builder_write_string(&source, `observe :: proc { fixed_observe, wide_observe }
+@(force_no_inline)
+read_digit :: proc(state: ^Fixed) -> int { return state.value }
+@(force_no_inline)
+relay :: proc() -> int { return clock.observe() * 10 + digits.read_digit() }
+main :: proc() -> int {
+	first := Fixed {value = 2}
+	second := Wide {value = 5}
+	units := Fixed {value = 7}
+	total := 0
+`)
+		for index in 0..<12 {
+			binding := "first" if index < 4 || (index < 8 && stage == 0) else "second"
+			if stage < 2 {
+				_, _ = format.writeln_builder(&source, "\t#provide {{ Clock = &{}, Digits = &units }} {{ total += wrapper_{}() }}", binding, index)
+			} else {
+				_, _ = format.writeln_builder(&source, "\t#provide {{ Digits = &units, Clock = &{} }} {{ total += wrapper_{}() }}", binding, index)
+			}
+		}
+		_, _ = strings.builder_write_string(&source, "\treturn total % 127\n}\n")
+		for index in 0..<12 {
+			_, _ = format.writeln_builder(&source, "@(force_no_inline)\nwrapper_{} :: proc() -> int {{ return relay() + {} }}", index, index)
+		}
+		if !source_write(t, folder, strings.to_string(&source)) do return
+		if !build_procedures(t, compiler, folder, output, "always", expected_hits != "", reuse_count = expected_hits) do return
+		if !build_procedures(t, compiler, folder, fresh, "never", false) do return
+		if !build_procedures(t, compiler, folder, serial, "never", false, "1") do return
+		expected := string(file_bytes(fresh))
+		if !testing.expectf(t, len(expected) > 0 && expected != previous, "stage {} changes the image", stage) do return
+		if !testing.expectf(t, expected == string(file_bytes(output)) && expected == string(file_bytes(serial)), "service image differs at stage {}", stage) do return
+		previous = expected
+	}
 }
 
 // Only callers qualify: both targets read a global. A reused body must get the new displacement at each call site.

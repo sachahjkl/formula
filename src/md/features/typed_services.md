@@ -220,6 +220,12 @@ Avoid a second OS API. Extend the existing filesystem, temporal, random, network
 
 Index derived results by revision, declaration, configuration and compiler identity. Never persist process pointers.
 Track missing lookups and provider implementation changes. Changing the memory provider invalidates its consumers only.
+For AMD64 machine code, skip the checked-body lookup for service instances and callers with selected targets.
+The same syntax can bind different operations. Use the lowered argument order to identify the receiver passed at each site.
+Include the ordered service and provider declarations, receiver layout and selected target signature in the key.
+Use source names and paths. Symbol numbers and generated instance names belong to one build.
+Only reuse direct calls that cannot inline. Rebuild each relocation from the current IR.
+An operation body edit can then preserve its callers. Keep the existing IR and patch checks on every hit.
 Compare every incremental result with fresh diagnostics, reachability and image bytes across undo, branches, merges and reopen.
 
 For a frozen program or FMDB file, require the caller's trusted syntax digest before loading.
