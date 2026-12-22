@@ -1,0 +1,799 @@
+#module checker
+
+#import "std:collections"
+#import "std:lang/parser"
+#import "std:memory"
+
+@(private)
+Service_Task_Binding :: struct {
+	procedure: u32,
+	site: Service_Site,
+}
+
+@(private)
+service_typed_atomic :: proc(p: ^Program, file: ^Source_File, node: u32) -> bool {
+	call := file.ast.nodes[node]
+	if call.kind != .Expr_Call || call.a == parser.NO_NODE do return false
+	binding := file.node_symbols[node]
+	if binding < BUILTIN_SYMBOL_BASE do return false
+	operation := atomic_operation(binding - BUILTIN_SYMBOL_BASE)
+	if operation != BUILTIN_ATOMIC_NAND && (operation < BUILTIN_ATOMIC_LOAD || operation > BUILTIN_ATOMIC_CAS) do return false
+	callee := file.node_types[call.a]
+	return file.ast.nodes[call.a].kind == .Expr_Selector && p.types[callee].kind == .Atomic
+}
+
+@(private = "file")
+Service_Task_Node :: struct {node, parent, grandparent: u32}
+
+@(private = "file")
+Service_Task_Local :: struct {
+	initializer: u32,
+	changed, address_taken, unverified_write: bool,
+}
+
+@(private = "file")
+Service_Task_Body :: struct {
+	file: File_Id,
+	first: u32,
+	locals: []Service_Task_Local,
+	nodes: collections.Stack(Service_Task_Node),
+	complete: bool,
+}
+
+@(private = "file")
+Service_Task_Check :: struct {
+	program: ^Program,
+	graph: ^Service_Graph,
+	allocator: Allocator,
+	bodies: collections.Map(u32, ^Service_Task_Body),
+	workers: collections.Map(u32, Service_Task_Worker),
+	operations: collections.Map(Type_Id, bool),
+	callbacks: collections.Map(u64, bool),
+	payloads: collections.Map(Type_Id, bool),
+	failed: bool,
+}
+
+@(private = "file")
+Service_Task_Worker :: struct {
+	borrowed, unknown: bool,
+	receiver: Type_Id,
+	parameter: u32,
+}
+
+@(private = "file")
+Service_Task_Origin_Kind :: enum { Unknown, Local, Parameter, Global }
+
+@(private = "file")
+Service_Task_Origin :: struct {
+	kind: Service_Task_Origin_Kind,
+	symbol: u32,
+	projected: bool,
+}
+
+@(private = "file")
+service_task_local :: proc(body: ^Service_Task_Body, symbol: u32) -> ^Service_Task_Local {
+	first := LOCAL_SYMBOL_BASE + body.first
+	return &body.locals[symbol - first] if symbol >= first && symbol - first < u32(len(body.locals)) else nil
+}
+
+@(private = "file")
+service_task_place :: proc(file: ^Source_File, node: u32) -> u32 {
+	current := node
+	for current != parser.NO_NODE {
+		value := file.ast.nodes[current]
+		if value.kind == .Expr_Ident do return file.node_symbols[current]
+		if value.kind != .Expr_Index && value.kind != .Expr_Selector do return 0
+		current = value.a
+	}
+	return 0
+}
+
+@(private = "file")
+service_task_body :: proc(check: ^Service_Task_Check, procedure: u32) -> ^Service_Task_Body {
+	if cached, found := collections.map_get(&check.bodies, procedure); found do return cached
+	p := check.program
+	entry := &p.symbols[procedure]
+	body, failure := memory.new(Service_Task_Body, check.allocator)
+	if failure != .None do return nil
+	if collections.map_set(&check.bodies, procedure, body) != .None do return nil
+	body.file = entry.file_index
+	if !entry.checked || entry.body_check_failed || entry.is_foreign || entry.is_asm ||
+		entry.decl_node == parser.NO_NODE do return body
+	locals := entry.kind_data.procedure
+	body.first = locals.first_local
+	body.locals, failure = memory.make_slice(Service_Task_Local, int(locals.local_count), check.allocator)
+	if failure != .None do return nil
+	file := p.files[body.file]
+	walk := Resource_Walk {.p, file = body.file}
+	body.nodes = collections.stack_make([]Service_Task_Node {}, check.allocator)
+	if !collections.stack_push(&body.nodes, {node = file.ast.nodes[entry.decl_node].c}) do return nil
+	body.complete = true
+	for index := u32(0); index < body.nodes.count; index += 1 {
+		item := body.nodes.items[index]
+		node := file.ast.nodes[item.node]
+		if resource_query(&walk, item.node) do continue
+		#partial switch node.kind {
+		case .Decl_Proc, .Expr_Proc_Lit, .Type_Proc, .Expr_Code, .Expr_Run:
+			continue
+		case .Stmt_When:
+			branch := file.node_symbols[item.node]
+			child := node.b if branch == 1 else node.c if branch == 2 else parser.NO_NODE
+			if child != parser.NO_NODE && !collections.stack_push(&body.nodes, {node = child, parent = item.node, grandparent = item.parent}) do return nil
+			continue
+		case .Expr_Insert, .Stmt_Insert, .Stmt_Comptime_For, .Stmt_Replace:
+			body.complete = false
+			continue
+		case .Expr_Call:
+			binding := file.node_symbols[item.node]
+			if binding >= EXPAND_SYMBOL_BASE && binding - EXPAND_SYMBOL_BASE < p.expand_instance_count do body.complete = false
+		case .Expr_Unary:
+			if file.ast.tokens[node.token].kind == .Ampersand {
+				if local := service_task_local(body, service_task_place(file, node.a)); local != nil do local.address_taken = true
+			}
+		case .Stmt_Var_Decl:
+			if node.a != parser.NO_NODE && node.c != parser.NO_NODE &&
+				file.ast.nodes[node.a].next == parser.NO_NODE && file.ast.nodes[node.c].next == parser.NO_NODE {
+				if local := service_task_local(body, file.node_symbols[node.a]); local != nil do local.initializer = node.c
+			}
+		case .Stmt_Assign:
+			literal := false
+			if node.b != parser.NO_NODE && file.ast.nodes[node.b].next == parser.NO_NODE && file.ast.nodes[node.a].next == parser.NO_NODE {
+				source := file.ast.nodes[node.b]
+				if source.kind == .Expr_Unary && file.ast.tokens[source.token].kind == .Minus do source = file.ast.nodes[source.a]
+				literal = source.kind == .Expr_Int || source.kind == .Expr_Float || source.kind == .Expr_Char || source.kind == .Expr_Bool
+			}
+			for target := node.a; target != parser.NO_NODE; target = file.ast.nodes[target].next {
+				if local := service_task_local(body, service_task_place(file, target)); local != nil {
+					local.changed = true
+					local.unverified_write ||= !literal
+				}
+			}
+		}
+		mask := parser.node_child_mask(node.kind)
+		children := [node.a, node.b, node.c, node.d]
+		for first, position in children {
+			if mask & (parser.AST_CHILD_A << u32(position)) == 0 do continue
+			for child := first; child != parser.NO_NODE; child = file.ast.nodes[child].next {
+				if !collections.stack_push(&body.nodes, {node = child, parent = item.node, grandparent = item.parent}) do return nil
+			}
+		}
+	}
+	return body
+}
+
+@(private = "file")
+Service_Task_Trace :: struct {
+	places: collections.Map(u32, bool),
+	aliases: collections.Map(u32, bool),
+	failed: bool,
+}
+
+@(private = "file")
+service_task_origin :: proc(p: ^Program, body: ^Service_Task_Body, source: u32, trace: ^Service_Task_Trace = nil) -> Service_Task_Origin {
+	file := p.files[body.file]
+	node := source
+	address := false
+	projected := false
+	// Each step follows a syntax node or jumps to the initializer of a local.
+	// Repeating a node can only close a cycle in this chain.
+	for _ in 0..<file.ast.node_count {
+		if node == parser.NO_NODE do return {}
+		value := file.ast.nodes[node]
+		symbol := file.node_symbols[node]
+		if trace != nil && collections.map_set(&trace.places, node, true) != .None {
+			trace.failed = true
+			return {}
+		}
+		#partial switch value.kind {
+		case .Expr_Unary:
+			if file.ast.tokens[value.token].kind != .Ampersand do return {}
+			address = true
+			node = value.a
+		case .Expr_Cast, .Expr_Call:
+			if value.kind == .Expr_Call && !node_sym_is_type(symbol) do return {}
+			kind := p.types[type_unwrap_distinct(p, file.node_types[node])].kind
+			if kind != .Pointer && kind != .Rawptr do return {}
+			input := p.types[type_unwrap_distinct(p, file.node_types[value.b])].kind
+			if input != .Pointer && input != .Rawptr do return {}
+			node = value.b
+		case .Expr_Selector, .Expr_Index, .Expr_Deref:
+			if value.a == parser.NO_NODE do return {}
+			projected = true
+			node = value.a
+		case .Expr_Ident:
+			local := service_task_local(body, symbol)
+			if local == nil {
+				if address && symbol != 0 && symbol < p.symbol_count && p.symbols[symbol].kind == .Global do return {.Global, symbol, projected}
+				return {}
+			}
+			entry := &p.locals[symbol - LOCAL_SYMBOL_BASE]
+			if entry.static_symbol != 0 do return {.Global, entry.static_symbol, projected}
+			if entry.is_ref do return {}
+			if entry.is_param && !address {
+				if trace != nil && collections.map_set(&trace.aliases, symbol, true) != .None do trace.failed = true
+				return {.Parameter, symbol, projected}
+			}
+			kind := p.types[type_unwrap_distinct(p, entry.type_id)].kind
+			if address && kind != .Pointer && kind != .Rawptr do return {.Local, symbol, projected}
+			if local.changed || local.address_taken || local.initializer == parser.NO_NODE do return {}
+			if trace != nil && collections.map_set(&trace.aliases, symbol, true) != .None {
+				trace.failed = true
+				return {}
+			}
+			node = local.initializer
+		case:
+			return {}
+		}
+	}
+	return {}
+}
+
+@(private = "file")
+service_task_payload_type :: proc(check: ^Service_Task_Check, type_id: Type_Id) -> (safe: bool) {
+	p := check.program
+	root := type_unwrap_distinct(p, type_id)
+	if cached, found := collections.map_get(&check.payloads, root); found do return cached
+	seen := collections.Map(Type_Id, bool) {allocator = check.allocator}
+	defer collections.map_destroy(&seen)
+	nodes := collections.Stack(Type_Id) {allocator = check.allocator}
+	defer collections.stack_release(&nodes)
+	defer if !check.failed do check.failed = collections.map_set(&check.payloads, root, safe) != .None
+	if !collections.stack_push(&nodes, root) {
+		check.failed = true
+		return false
+	}
+	// Check the transitive layout once per type. Shared subrecords can repeat
+	// along many paths even though the number of types stays small.
+	for nodes.count > 0 {
+		nodes.count -= 1
+		current := type_unwrap_distinct(p, nodes.items[nodes.count])
+		if cached, found := collections.map_get(&check.payloads, current); found {
+			if !cached do return false
+			continue
+		}
+		if collections.map_has(&seen, current) do continue
+		if collections.map_set(&seen, current, true) != .None {
+			check.failed = true
+			return false
+		}
+		type := &p.types[current]
+		if type.is_volatile do return false
+		#partial switch type.kind {
+		case .Int, .Float, .Bool, .Enum, .Bit_Set, .Bit_Field:
+		case .Array, .Atomic:
+			if !collections.stack_push(&nodes, type.element_type) {
+				check.failed = true
+				return false
+			}
+		case .Struct:
+			for index in type.first_field..<type.first_field + type.field_count {
+				field := p.fields[index]
+				if .Using in field.flags do return false
+				if !collections.stack_push(&nodes, field.type_id) {
+					check.failed = true
+					return false
+				}
+			}
+		case:
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+Service_Task_Value :: struct {node: u32, finished: bool}
+
+@(private = "file")
+service_task_local_value :: proc(check: ^Service_Task_Check, body: ^Service_Task_Body, root: u32) -> (safe: bool, ok: bool) {
+	if root == parser.NO_NODE do return true, true
+	p := check.program
+	file := p.files[body.file]
+	visited := collections.Map(u32, bool) {allocator = check.allocator}
+	defer collections.map_destroy(&visited)
+	nodes := collections.Stack(Service_Task_Value) {allocator = check.allocator}
+	defer collections.stack_release(&nodes)
+	if !collections.stack_push(&nodes, {node = root}) do return false, false
+	for nodes.count > 0 {
+		nodes.count -= 1
+		item := nodes.items[nodes.count]
+		if item.finished {
+			if collections.map_set(&visited, item.node, true) != .None do return false, false
+			continue
+		}
+		if finished, found := collections.map_get(&visited, item.node); found {
+			if !finished do return false, true
+			continue
+		}
+		if collections.map_set(&visited, item.node, false) != .None ||
+			!collections.stack_push(&nodes, {node = item.node, finished = true}) do return false, false
+		value := file.ast.nodes[item.node]
+		#partial switch value.kind {
+		case .Expr_Int, .Expr_Float, .Expr_Char, .Expr_Bool:
+		case .Expr_Ident:
+			symbol := file.node_symbols[item.node]
+			if symbol > 0 && symbol < p.symbol_count {
+				if p.symbols[symbol].kind != .Const do return false, true
+				continue
+			}
+			local := service_task_local(body, symbol)
+			if local == nil || local.changed || local.address_taken do return false, true
+			entry := &p.locals[symbol - LOCAL_SYMBOL_BASE]
+			if entry.is_ref || entry.static_symbol != 0 || !service_task_payload_type(check, entry.type_id) do return false, !check.failed
+			if !entry.is_param && local.initializer != parser.NO_NODE &&
+				!collections.stack_push(&nodes, {node = local.initializer}) do return false, false
+		case .Expr_Compound:
+			if value.c != parser.NO_NODE do return false, true
+			for element := value.b; element != parser.NO_NODE; element = file.ast.nodes[element].next {
+				field := file.ast.nodes[element]
+				child := field.a if field.kind == .Field_Init else element
+				if !collections.stack_push(&nodes, {node = child}) do return false, false
+			}
+		case:
+			return false, true
+		}
+	}
+	return true, true
+}
+
+@(private = "file")
+service_task_trace_clean :: proc(p: ^Program, body: ^Service_Task_Body, trace: ^Service_Task_Trace, root: u32, group_array := u32(0), group_argument := u32(0)) -> bool {
+	if !body.complete do return false
+	file := p.files[body.file]
+	for item in body.nodes.items[:body.nodes.count] {
+		node := file.ast.nodes[item.node]
+		symbol := file.node_symbols[item.node]
+		if node.kind == .Stmt_Using && service_task_place(file, node.a) == root do return false
+		if node.kind == .Stmt_For_In || node.kind == .Stmt_For_Zip {
+			for iterator := node.b; iterator != parser.NO_NODE; iterator = file.ast.nodes[iterator].next {
+				place := service_task_place(file, iterator)
+				if place != 0 && (place == root || place == group_array) do return false
+			}
+		}
+		if (int(item.node) < len(file.any_temp_locals) && file.any_temp_locals[item.node] == ANY_TEMP_DIRECT_LVALUE) ||
+			has_call_flag(file, item.node, .Borrow_Array) {
+			place := service_task_place(file, item.node)
+			if (place != 0 && (place == root || place == group_array)) || collections.map_has(&trace.aliases, place) do return false
+		}
+		if node.kind == .Expr_Ident {
+			if collections.map_has(&trace.aliases, symbol) && !collections.map_has(&trace.places, item.node) do return false
+			if group_array != 0 && symbol == group_array && item.parent != group_argument && item.node != group_argument {
+				parent := file.ast.nodes[item.parent]
+				above := file.ast.nodes[item.grandparent]
+				if parent.kind != .Expr_Index || above.kind != .Expr_Selector do return false
+				name := node_tok_text(p, body.file, above.token)
+				if name != "status" && name != "error_code" do return false
+			}
+		} else if node.kind == .Expr_Unary && file.ast.tokens[node.token].kind == .Ampersand {
+			if root == 0 || service_task_place(file, node.a) != root do continue
+			if collections.map_has(&trace.places, item.node) || file.ast.nodes[item.parent].kind == .Service_Binding do continue
+			return false
+		} else if node.kind == .Expr_Proc_Lit && symbol != 0 && symbol < p.symbol_count && p.symbols[symbol].kind == .Proc {
+			closure := p.symbols[symbol].kind_data.procedure.closure_info_id
+			if closure == 0 do continue
+			info := p.closures[closure - 1]
+			for capture in p.closure_captures[info.first_capture:info.first_capture + info.capture_count] {
+				captured := LOCAL_SYMBOL_BASE + capture.outer_local_id
+				if captured == root || captured == group_array || collections.map_has(&trace.aliases, captured) do return false
+			}
+		}
+	}
+	return true
+}
+
+@(private = "file")
+service_task_callback :: proc(p: ^Program, body: ^Service_Task_Body, node: u32, trace: ^Service_Task_Trace = nil, origin: ^u32 = nil) -> u32 {
+	file := p.files[body.file]
+	current := node
+	for _ in 0..<file.ast.node_count {
+		if current == parser.NO_NODE do return 0
+		if trace != nil && collections.map_set(&trace.places, current, true) != .None {
+			trace.failed = true
+			return 0
+		}
+		value := file.ast.nodes[current]
+		symbol := file.node_symbols[current]
+		if value.kind == .Expr_Cast || (value.kind == .Expr_Call && node_sym_is_type(symbol)) {
+			if value.b == parser.NO_NODE do return 0
+			source := file.node_types[value.b]
+			kind := p.types[type_unwrap_distinct(p, source)].kind
+			if (kind != .Proc && kind != .Closure) || !types_assignable(p, file.node_types[current], source) do return 0
+			current = value.b
+			continue
+		}
+		if target := effect_value_target(p, {body.file, current}, {}).symbol; target != 0 {
+			if origin != nil do origin^ = current
+			return target
+		}
+		if value.kind != .Expr_Ident do return 0
+		local := service_task_local(body, symbol)
+		if local == nil || local.changed || local.address_taken do return 0
+		if trace != nil && collections.map_set(&trace.aliases, symbol, true) != .None {
+			trace.failed = true
+			return 0
+		}
+		current = local.initializer
+	}
+	return 0
+}
+
+@(private = "file")
+service_task_worker_binding :: proc(check: ^Service_Task_Check, binding: Service_Task_Binding) -> bool {
+	p := check.program
+	body := service_task_body(check, binding.procedure)
+	if body == nil do return false
+	file := p.files[binding.site.file]
+	initializer := file.ast.nodes[binding.site.node].b
+	return service_task_worker_input(check, body, binding.procedure,
+		initializer if body.file == binding.site.file else parser.NO_NODE, file.node_types[initializer])
+}
+
+@(private = "file")
+service_task_worker_input :: proc(check: ^Service_Task_Check, body: ^Service_Task_Body, procedure, initializer: u32, receiver: Type_Id) -> bool {
+	p := check.program
+	worker, _ := collections.map_get(&check.workers, procedure)
+	trace := Service_Task_Trace {places = {allocator = check.allocator}, aliases = {allocator = check.allocator}}
+	defer collections.map_destroy(&trace.places)
+	defer collections.map_destroy(&trace.aliases)
+	origin := service_task_origin(p, body, initializer, &trace)
+	if trace.failed do return false
+	#partial switch origin.kind {
+	case .Local:
+		local := service_task_local(body, origin.symbol)
+		worker.unknown ||= local.unverified_write || !service_task_payload_type(check, p.locals[origin.symbol - LOCAL_SYMBOL_BASE].type_id)
+		if check.failed do return false
+		if !worker.unknown {
+			safe := service_task_local_value(check, body, local.initializer) or_return
+			worker.unknown = !safe
+		}
+	case .Global:
+		worker.unknown ||= !p.symbols[origin.symbol].is_thread_local
+	case .Parameter:
+		slot := p.locals[origin.symbol - LOCAL_SYMBOL_BASE].param_index
+		worker.unknown ||= worker.borrowed && (worker.receiver != receiver || worker.parameter != slot)
+		worker.borrowed = true
+		worker.receiver = receiver
+		worker.parameter = slot
+		worker.unknown ||= origin.projected
+		// The callback can neither retain its incoming payload nor submit it to another worker.
+		worker.unknown ||= !service_task_trace_clean(p, body, &trace, origin.symbol)
+	case .Unknown:
+		worker.unknown = true
+	}
+	return collections.map_set(&check.workers, procedure, worker) == .None
+}
+
+@(private = "file")
+service_task_shareable_operation :: proc(check: ^Service_Task_Check, procedure: u32) -> (bool, bool) {
+	p := check.program
+	body := service_task_body(check, procedure)
+	if body == nil do return false, false
+	if !body.complete do return false, true
+	file := p.files[body.file]
+	receiver := LOCAL_SYMBOL_BASE + body.first
+	for item in body.nodes.items[:body.nodes.count] {
+		value := file.ast.nodes[item.node]
+		parent := file.ast.nodes[item.parent]
+		#partial switch value.kind {
+		case .Expr_Transmute, .Expr_Cast, .Expr_Proc_Lit, .Stmt_Replace, .Stmt_Using,
+			.Stmt_For_In, .Stmt_For_Zip:
+			return false, true
+		case .Stmt_Assign:
+			target := file.ast.nodes[value.a]
+			if target.kind != .Expr_Ident || target.next != parser.NO_NODE ||
+				node_tok_text(p, body.file, target.token) != "_" do return false, true
+		case .Expr_Call:
+			if !service_typed_atomic(p, file, item.node) do return false, true
+		case .Expr_Ident:
+			if file.node_symbols[item.node] == receiver && parent.kind != .Expr_Selector do return false, true
+		case .Expr_Selector, .Expr_Index:
+			kind := p.types[type_unwrap_distinct(p, file.node_types[item.node])].kind
+			if kind == .Atomic && !service_typed_atomic(p, file, item.parent) &&
+				!service_typed_atomic(p, file, item.grandparent) do return false, true
+			if (kind == .Struct || kind == .Array) && parent.kind != .Expr_Selector && parent.kind != .Expr_Index do return false, true
+		}
+		if implicit_operator(p, file, item.node) do return false, true
+	}
+	return true, true
+}
+
+@(private = "file")
+service_task_shareable :: proc(check: ^Service_Task_Check, pending: ^Service_Pending_Plan, receiver: Type_Id) -> (bool, bool) {
+	if cached, found := collections.map_get(&check.operations, receiver); found do return cached, true
+	p := check.program
+	seen := false
+	allowed := true
+	for call in collections.array_to_slice(&check.graph.implementations) {
+		type := &p.types[p.symbols[call.callee].type_id]
+		if p.fields[type.first_field].type_id != receiver do continue
+		candidate := service_task_shareable_operation(check, call.callee) or_return
+		seen = true
+		allowed &= candidate
+	}
+	if pending != nil {
+		for variant in pending.plan.variants {
+			for call in variant.calls {
+				if call.key.service == 0 do continue
+				target := service_variant_at(&pending.plan, call.callee).procedure
+				type := &p.types[p.symbols[target].type_id]
+				if p.fields[type.first_field].type_id != receiver do continue
+				candidate := service_task_shareable_operation(check, target) or_return
+				seen = true
+				allowed &= candidate
+			}
+		}
+	}
+	allowed &= seen
+	return allowed, collections.map_set(&check.operations, receiver, allowed) == .None
+}
+
+@(private = "file")
+Service_Task_API :: enum { None, Group, Raw, Data, Data_Two, No_Data, Managed }
+
+@(private = "file")
+service_task_api_index :: proc(p: ^Program, index: ^collections.Map(u32, Service_Task_API)) -> bool {
+	threads := NO_MODULE
+	for module, position in p.modules[:p.module_count] {
+		if module.output_path != "std:threads" do continue
+		threads = Module_Id(position)
+		break
+	}
+	if threads == NO_MODULE do return true
+	names := [
+		"task_group_run", "thread_spawn", "create_and_start_with_data", "create_and_start_with_poly_data",
+		"create_and_start_with_poly_data2", "run", "create_and_start", "create",
+	]
+	kinds := Service_Task_API.[.Group, .Raw, .Data, .Data, .Data_Two, .No_Data, .No_Data, .Managed]
+	for name, position in names {
+		symbol := lookup_module_symbol(p, threads, name)
+		if symbol != 0 && collections.map_set(index, symbol, kinds[position]) != .None do return false
+	}
+	for instance in p.poly_instances[:p.poly_instance_count] {
+		if !instance.is_proc do continue
+		kind, found := collections.map_get(index, instance.template_sym)
+		if found && collections.map_set(index, instance.result_id, kind) != .None do return false
+	}
+	return true
+}
+
+@(private = "file")
+service_task_target :: proc(check: ^Service_Task_Check, callback: u32) -> Service_Task_Worker {
+	worker, _ := collections.map_get(&check.workers, callback)
+	return worker
+}
+
+@(private = "file")
+service_task_diagnostic :: proc(p: ^Program, site: Service_Site, message: string) {
+	program_error(p, site.file, error_place_node(site.node), message, "E6456")
+}
+
+@(private = "file")
+Service_Task_Slot :: struct {
+	entry, callback, payload: u32,
+	worker: Service_Task_Worker,
+	unresolved: bool,
+}
+
+@(private = "file")
+service_task_group :: proc(check: ^Service_Task_Check, pending: ^Service_Pending_Plan, body: ^Service_Task_Body,
+	site: Service_Site, argument: u32) -> bool {
+	p := check.program
+	file := p.files[body.file]
+	literal := argument
+	array_symbol := u32(0)
+	if file.ast.nodes[literal].kind == .Expr_Slice {
+		slice := file.ast.nodes[literal]
+		if slice.b != parser.NO_NODE || slice.c != parser.NO_NODE do return true
+		literal = slice.a
+	}
+	if file.ast.nodes[literal].kind == .Expr_Ident {
+		array_symbol = file.node_symbols[literal]
+		local := service_task_local(body, array_symbol)
+		if local == nil || local.initializer == parser.NO_NODE do return true
+		literal = local.initializer
+	}
+	value := file.ast.nodes[literal]
+	if value.kind != .Expr_Compound || value.c != parser.NO_NODE do return true
+	slots := collections.Array(Service_Task_Slot) {allocator = check.allocator}
+	defer collections.array_destroy(&slots)
+	relevant := false
+	for element := value.b; element != parser.NO_NODE; element = file.ast.nodes[element].next {
+		slot := Service_Task_Slot {}
+		for field := file.ast.nodes[element].b; field != parser.NO_NODE; field = file.ast.nodes[field].next {
+			init := file.ast.nodes[field]
+			if init.kind != .Field_Init do continue
+			name := node_tok_text(p, body.file, init.token)
+			if name == "entry" {
+				slot.entry = init.a
+				slot.callback = service_task_callback(p, body, init.a)
+				slot.unresolved = slot.callback == 0 && file.ast.nodes[init.a].kind != .Expr_Nil
+			}
+			if name == "data" do slot.payload = init.a
+		}
+		slot.worker = service_task_target(check, slot.callback)
+		relevant ||= slot.worker.borrowed || slot.worker.unknown
+		if collections.array_append(&slots, slot) != .None do return false
+	}
+	array := service_task_local(body, array_symbol)
+	if !relevant do return true
+	if array != nil && (array.changed || array.address_taken) {
+		service_task_diagnostic(p, site, "the checker cannot verify service provider state in modified task slots")
+		return true
+	}
+
+	trace := Service_Task_Trace {places = {allocator = check.allocator}, aliases = {allocator = check.allocator}}
+	defer collections.map_destroy(&trace.places)
+	defer collections.map_destroy(&trace.aliases)
+	borrowed := collections.Map(u32, Type_Id) {allocator = check.allocator}
+	defer collections.map_destroy(&borrowed)
+	origins, failure := memory.make_slice(Service_Task_Origin, slots.count, check.allocator)
+	if failure != .None do return false
+	defer memory.free_slice(origins, check.allocator)
+	for slot, index in collections.array_to_slice(&slots) {
+		origins[index] = service_task_origin(p, body, slot.payload, &trace if slot.worker.borrowed else nil)
+		if trace.failed do return false
+		if slot.unresolved || slot.worker.unknown || (slot.worker.borrowed && slot.worker.parameter != 1) {
+			service_task_diagnostic(p, site, "the checker cannot verify the service receiver used by a worker")
+			return true
+		}
+		if !slot.worker.borrowed do continue
+		callback := u32(0)
+		_ = service_task_callback(p, body, slot.entry, &trace, &callback)
+		if trace.failed || callback == 0 do return false
+		if collections.map_set(&check.callbacks, service_task_site_key({body.file, callback}), true) != .None do return false
+		origin := origins[index]
+		if origin.kind != .Local || origin.projected || !service_task_payload_type(check, p.locals[origin.symbol - LOCAL_SYMBOL_BASE].type_id) ||
+			p.types[slot.worker.receiver].element_type != p.locals[origin.symbol - LOCAL_SYMBOL_BASE].type_id {
+			if check.failed do return false
+			service_task_diagnostic(p, site, "the task group needs a loan of local service state with known storage and no borrowed fields")
+			return true
+		}
+		if previous, found := collections.map_get(&borrowed, origin.symbol); found {
+			shared := service_task_shareable(check, pending, slot.worker.receiver) or_return
+			if previous != slot.worker.receiver || !shared {
+				service_task_diagnostic(p, site, "the task group gives the same exclusive service state to more than one worker")
+				return true
+			}
+		} else if collections.map_set(&borrowed, origin.symbol, slot.worker.receiver) != .None do return false
+	}
+	for slot, index in collections.array_to_slice(&slots) {
+		if slot.worker.borrowed do continue
+		origin := origins[index]
+		if collections.map_has(&borrowed, origin.symbol) {
+			service_task_diagnostic(p, site, "another task can access the borrowed service state")
+			return true
+		}
+	}
+	for slot, index in collections.array_to_slice(&slots) {
+		if !slot.worker.borrowed do continue
+		if !service_task_trace_clean(p, body, &trace, origins[index].symbol, array_symbol, argument) {
+			service_task_diagnostic(p, site, "the checker cannot verify that the task group has the only loan of this service state")
+			return true
+		}
+	}
+	return true
+}
+
+@(private = "file")
+service_task_site_key :: proc(site: Service_Site) -> u64 {
+	return u64(site.file) << 32 | u64(site.node)
+}
+
+@(private = "file")
+service_task_call :: proc(check: ^Service_Task_Check, pending: ^Service_Pending_Plan, call: Service_Call, api: Service_Task_API) -> bool {
+	body := service_task_body(check, call.caller)
+	if body == nil do return false
+	if body.file != call.site.file do return true
+	p := check.program
+	place := Effect_Place {call.site.file, call.site.node}
+	slot := u32(0)
+	if api == .Data do slot = 1
+	if api == .Data_Two do slot = 2
+	argument, found := callback_argument(p, place, call.callee, slot, nil)
+	if !found do return true
+	if api == .Group {
+		// A possible target cannot prove that a call waits for completion.
+		callee := p.files[body.file].ast.nodes[call.site.node].a
+		if service_task_callback(p, body, callee) != call.callee do return true
+		return service_task_group(check, pending, body, call.site, argument.node)
+	}
+	callback := service_task_callback(p, body, argument.node)
+	worker := service_task_target(check, callback)
+	if worker.borrowed || worker.unknown {
+		service_task_diagnostic(p, call.site, "the worker can outlive its borrowed service state; use a checked task group")
+	}
+	return true
+}
+
+@(private = "file")
+service_task_forward :: proc(check: ^Service_Task_Check, call: Service_Call, callee: Service_Task_Worker) -> bool {
+	body := service_task_body(check, call.caller)
+	if body == nil do return false
+	argument, found := callback_argument(check.program, {call.site.file, call.site.node}, call.callee, callee.parameter, nil)
+	initializer := argument.node if found && !callee.unknown && body.file == argument.file else parser.NO_NODE
+	return service_task_worker_input(check, body, call.caller, initializer, callee.receiver)
+}
+
+@(private = "file")
+service_task_forward_all :: proc(check: ^Service_Task_Check) -> bool {
+	calls := collections.array_to_slice(&check.graph.calls)
+	previous, failure := memory.make_slice(u32, len(calls), check.allocator)
+	if failure != .None do return false
+	defer memory.free_slice(previous, check.allocator)
+	incoming := collections.Map(u32, u32) {allocator = check.allocator}
+	defer collections.map_destroy(&incoming)
+	queue := collections.Array(u32) {allocator = check.allocator}
+	defer collections.array_destroy(&queue)
+	for call, index in calls {
+		last, _ := collections.map_get(&incoming, call.callee)
+		previous[index] = last
+		if collections.map_set(&incoming, call.callee, u32(index) + 1) != .None do return false
+	}
+	seen := collections.Map(u32, bool) {allocator = check.allocator}
+	defer collections.map_destroy(&seen)
+	for binding in collections.array_to_slice(&check.graph.task_bindings) {
+		worker := service_task_target(check, binding.procedure)
+		if !worker.borrowed && !worker.unknown do continue
+		if collections.map_has(&seen, binding.procedure) do continue
+		if collections.map_set(&seen, binding.procedure, true) != .None ||
+			collections.array_append(&queue, binding.procedure) != .None do return false
+	}
+	for index := 0; index < queue.count; index += 1 {
+		symbol := queue.data[index]
+		callee := service_task_target(check, symbol)
+		first, _ := collections.map_get(&incoming, symbol)
+		for edge := first; edge != 0; edge = previous[edge - 1] {
+			call := calls[edge - 1]
+			caller := service_task_target(check, call.caller)
+			if caller.unknown do continue
+			if !service_task_forward(check, call, callee) do return false
+			forwarded := service_task_target(check, call.caller)
+			if forwarded.borrowed == caller.borrowed && forwarded.unknown == caller.unknown do continue
+			if collections.array_append(&queue, call.caller) != .None do return false
+		}
+	}
+	return true
+}
+
+@(private)
+check_service_tasks :: proc(p: ^Program, graph: ^Service_Graph, pending: ^Service_Pending_Plan, allocator: Allocator) -> bool {
+	if graph.task_bindings.count == 0 do return true
+	apis := collections.Map(u32, Service_Task_API) {.allocator}
+	defer collections.map_destroy(&apis)
+	if !service_task_api_index(p, &apis) do return false
+	if apis.count == 0 do return true
+	// A thread entry passed through a value can disappear from the direct call
+	// graph. Check the service callbacks even when only an indirect call remains.
+	using_threads := graph.has_indirect_call
+	for call in collections.array_to_slice(&graph.calls) {
+		if using_threads do break
+		using_threads = collections.map_has(&apis, call.callee)
+	}
+	for reference in collections.array_to_slice(&graph.references) {
+		if using_threads do break
+		using_threads = collections.map_has(&apis, reference.target)
+	}
+	if !using_threads do return true
+	check := Service_Task_Check {
+		program = p, .graph, .allocator,
+		bodies = {.allocator}, workers = {.allocator}, operations = {.allocator}, callbacks = {.allocator}, payloads = {.allocator},
+	}
+	for binding in collections.array_to_slice(&graph.task_bindings) {
+		if !service_task_worker_binding(&check, binding) do return false
+	}
+	if !service_task_forward_all(&check) do return false
+	for call in collections.array_to_slice(&graph.calls) {
+		api := collections.map_get(&apis, call.callee) or_continue
+		errors := p.error_count
+		if !service_task_call(&check, pending, call, api) do return false
+		if errors != p.error_count do return true
+	}
+	for reference in collections.array_to_slice(&graph.references) {
+		worker := service_task_target(&check, reference.target)
+		if !worker.borrowed && !worker.unknown do continue
+		if collections.map_has(&check.callbacks, service_task_site_key({reference.origin.file, reference.origin.node})) do continue
+		service_task_diagnostic(p, reference.site, "the checker cannot verify where this callback uses its borrowed service state")
+		break
+	}
+	return true
+}

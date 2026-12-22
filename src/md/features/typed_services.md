@@ -134,6 +134,21 @@ Start borrow analysis at the receiver of each selected operation, including targ
 Follow local aliases to a fixed point. Check each direct helper once per borrowed argument position, including recursive groups.
 An opaque callee cannot prove that the argument stays local. A scalar field read carries no borrow.
 
+Check a worker handoff from the storage that supplies its checked provider binding. A copied payload
+can still carry an address. A bounded group finishes all started callbacks even when a native wait
+fails. Use that guarantee only for the checked standard task group and only while its slots and
+payload origins are known. Allow concurrent loans of one origin only when its operations prove
+read-only access or use checked typed atomics. Do not copy a thread-local address to a worker.
+Writing a scalar literal into a worker's local value does not introduce a borrowed address.
+Still invalidate alias and slot proofs on every write.
+The first check accepts a fixed list of task slots and direct forwarding of a payload. It refuses
+opaque task lists and callbacks that can carry provider state. A raw or managed worker does not
+give the checker this completion proof. A successful wait on one branch does not cover the
+failure branch. The checker does not infer a lock protocol or an ownership transfer.
+Resolve thread entry points by their checked declaration and index their specializations once.
+A procedure value grants the task-group completion guarantee only if the checker resolves its
+target. Follow long local alias chains and verify nested payloads without using the native stack.
+
 ## Deterministic simulation
 
 Reuse existing OS and allocator operations. Keep platform details in system files.
