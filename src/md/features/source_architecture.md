@@ -20,8 +20,8 @@ An editable index borrows names and IDs from the graph. It carries no alternativ
 Allocate transaction storage from the actual batch and branch lengths. Check encoded counts against available bytes before allocating.
 The same batch is one undo position, regardless of the number of selected nodes.
 Representation widths and resource budgets belong at the boundary that enforces them. Never use a scratch buffer size as a language rule.
-The standard library owns file metadata and the module and import tables.
-The checker still maps compiler records and encodes configuration, resource references and edit operations.
+The standard library owns file metadata and the module, import and captured resource tables.
+The checker maps compiler records and encodes configuration and edit operations.
 The file codec verifies local fields and ordered offsets before resolving other objects.
 Only the adapter knows compiler limits, node and token counts, and the length of the reconstructed spelling.
 Validate file ranges against the decoded module and import tables. Use the directory and record lengths
@@ -30,8 +30,9 @@ of stable file addresses for the checker. Keep the 31-bit local identity and 32-
 
 The encoder and decoder grow temporary storage on demand. A resource table can exceed 1 GiB even
 when the syntax fits in one page. Keep the directory alive across files. Reset temporary allocations
-after each file and declaration. Encode metadata directly into the writer's storage. Release the
-temporary resource buffer before assembling the database so it cannot overlap the final output.
+after each file and declaration. Write resource paths and bytes directly into the final object.
+Only the descriptors need separate storage. Decode them as views of the verified object.
+Subtract the object header before sizing any payload. A failed size check must precede allocation.
 Keep file scratch separate from the directory. When a file needs several chunks, use their combined
 size as the next initial allocation. This avoids mapping the same overflow chunks for each file.
 An empty unit address selects inline spelling. A nonempty source input stores its spelling in a separate unit.

@@ -286,6 +286,10 @@ After the files, emit exactly one configuration (6), module table (11), import t
 captured resource table (13) and edit operations record (14), in that order. Empty tables still encode a zero count.
 The configuration owns the folder, build options, collections and defines. Keep module and import order because file spans index those tables.
 Captured resources retain loader paths and bytes. They differ from standalone relative-path resource objects (5).
+Role 13 contains a little-endian `u32` count followed by that many path and data pairs.
+Each part starts with its byte length as a little-endian `u32`. An empty file still has a path.
+Keep the observed order. The checker normalizes paths and rejects duplicate resolved names when binding the graph.
+The codec preserves these names without consulting a host filesystem. It owns the record size and byte layout.
 Operations contain splices, retired tokens and relocations. Validate relocations before comparing file occurrences.
 
 Next emit file keys (15) in consecutive groups of 64 files. Each payload concatenates 32-byte file keys in origin order.

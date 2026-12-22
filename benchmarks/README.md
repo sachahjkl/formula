@@ -233,6 +233,22 @@ The previous writer failed during capture. A separate 1,025 MiB zero-filled reso
 1,074,810,229-byte database with a peak RSS of 3,159,960 KiB. The exported bytes matched the original.
 At `b8a8f01b`, building an executable still hit the code generator's memory limit (`E7006`) from both inputs.
 
+### Captured resource table
+
+Compare the release compiler at `f60b3fc9` with the writer that encodes the resource table directly in the object.
+On Linux amd64, load a 257 MiB zero-filled file with `#load`. Freeze the application with `--portable --database`.
+Use `source show` to find an integer literal and change it from 7 to 8 with `source edit --in-place`.
+Start each run with a fresh database. Use GNU time (`-f "%M"`) for each command separately.
+Run two pairs in opposite orders. The ranges give both peak resident memory readings in KiB.
+
+| Operation | Before (KiB) | After (KiB) |
+| --- | ---: | ---: |
+| Freeze | 801,740–801,764 | 801,056–801,100 |
+| Edit | 1,063,672–1,063,732 | 800,912–800,980 |
+
+Both compilers produced identical bytes at both steps. The edit appended 1,250 bytes to a 269,503,858-byte database.
+The capture still holds the loaded resource, the encoded object and the output. The edit no longer needs a temporary copy of the table.
+
 ### Executables with a 1,025 MiB resource
 
 The same stress test now builds and runs both executables. It removes the original source and resource
