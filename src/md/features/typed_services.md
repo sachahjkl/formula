@@ -216,6 +216,15 @@ The `calls` array links calls to specialized procedures and operations to their 
 The report uses source byte offsets and contains no runtime addresses.
 The collector reads the published targets. It does not infer a second service graph or lower the program.
 
+Each concrete procedure also reports its checked effects and context use.
+A `proven` fact carries a Boolean value. An `unknown` fact has an unresolved effect path or lacks evidence to distinguish possible allocation from declared allocation.
+An `unavailable` fact has no applicable checked data. Templates have no concrete facts.
+The effect facts are `blocking`, `allocates`, `requires_active`, `unresolved_callback` and `unchecked_callback`.
+They describe the checked contract graph and make no claim about effects outside that graph.
+The context facts are `abi_has_context`, `uses_context`, `pushes_lexical_context` and `calls_indirect_context`.
+A lexical push comes from `push_context` or context assignment in the checked body.
+The checker records which checks ran; the collector does not interpret an uncomputed bit as false.
+
 ## Use the compiler on itself
 
 Run the same service queries over the driver, checker and standard library. Explain concrete host paths before changing them.
