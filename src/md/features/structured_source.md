@@ -384,6 +384,37 @@ Derive signature arity from the declaration body. Do not narrow the count to one
 Size validation and emission scratch space from the input. Nested applications need disjoint ranges for their pending operands.
 Check duplicate bindings and field names without scanning every preceding name for each new entry.
 
+### Reopening the driver database
+
+At `76b210b7`, a release compiler reopened a portable FMDB capture of the 682-file driver on Linux AMD64.
+The database digest was `423ecd8aec7c6725ac4082b672f7cc6c0ae551a2e8fe5f41a8891d87b248305e`.
+All twelve debug builds used `--cache never` and matched the uninstrumented executable byte for byte.
+The machine also ran qualification tests. These measurements locate work and cannot establish a speed change.
+
+Temporary counters measured six trials per thread count, in the order 1, 16, 16, 1 repeated three times.
+Single-thread runs used CPU 6. The parallel runs used CPUs 0–15. Values are medians in milliseconds.
+
+| Interval | 1 thread | 16 threads |
+|---|---:|---:|
+| Decode the database from memory, including the catalog | 585.2 | 115.9 |
+| Open and verify the catalog and generation | 66.4 | 24.4 |
+| Install the decoded graph in the compiler | 0.9 | 0.8 |
+
+File workers overlap. These counters sum elapsed time across workers, including preemption.
+They exclude uncompressed object checks and other file metadata. Do not add them to the intervals above.
+
+| Work inside file decoding | 1 thread | 16 threads |
+|---|---:|---:|
+| Verify stored and expanded block digests | 151.6 | 262.4 |
+| Expand LZ4 blocks | 33.4 | 76.8 |
+| Decode tokens into native slots | 39.1 | 95.2 |
+| Decode node shapes and native nodes, including local checks | 134.3 | 368.1 |
+| Validate syntax links | 31.1 | 61.5 |
+
+The native decoder fills compiler slots directly. There is no separate whole-tree conversion pass.
+The intervals exclude the initial file read. A live session already owns the decoded graph.
+Keep both integrity checks when optimizing the node reader.
+
 ### Worker measurements
 
 Keep the benchmark opt-in under `formulatool bench-source`. Build a separate release runner to keep the project tool independent of editor imports.
