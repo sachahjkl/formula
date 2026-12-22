@@ -18,6 +18,12 @@ the first type can reuse a map with a different value type. For loop exits insid
 expressions, discard temporary values before transferring control to the loop.
 Do not maintain an expanded copy of the compiler or exempt whole source trees.
 
+The seed must publish explicit results to their named locals before cleanup. For example,
+`program_create` releases its tables on failure. If its guard sees the initial `false` on success,
+the next compiler starts with unmapped tables. Capture all results before publishing any of them.
+A deferred write changes the local that a later cleanup reads. It cannot change the captured result.
+Use the checker's first result local because captures can follow the parameters.
+
 ## Architecture of the Seed Chain
 
 The seed checks one queued body at a time. Scope bindings live only until that body finishes.
