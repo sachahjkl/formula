@@ -8,13 +8,17 @@ Mark each private two-field record with `@(scoped_service_carrier)`. Define its 
 #provide {
 	Clock = &Erased_Clock {rawptr(&manual), #bake_arguments(erase_tick, State = Manual_Source)},
 } {
-	return read_clock()
+	return read_clock(offset, step)
 }
 ```
 
 The state must be an ordinary local variable. Both branches of a conditional initializer must construct a valid pair. A caller cannot bind the same carrier by name, return it, embed it in another value, or cast an ordinary value into it. A nested `#provide` can construct a fresh pair.
 
-The private dispatcher may only forward the paired address to the paired thunk. The thunk may only restore the exact original pointer type and call a known contextless procedure. The checker verifies the typed target's borrow through E6456. It cannot certify unknown procedures, foreign or assembly bodies, closures, or a target that retains the borrow.
+The private dispatcher forwards the paired address and the operation parameters to the paired thunk. The thunk restores the original pointer type and calls a known contextless procedure. The checker reports E6456 if it cannot verify that the typed target keeps the borrow within the call.
+
+Put each operation parameter after the receiver in the dispatcher, after `rawptr` in the callback and thunk, and after the typed receiver in the target. Use the same parameter types and order at every step. Forward each parameter by name as a positional argument, with no expression or conversion. The forwarding signatures take no default or variadic parameters and return one value.
+
+The example selects a fixed or manual clock at runtime. Both targets add the requested offset and two steps to the clock reading. Run with no argument for 21, or with `manual` for 31.
 
 The prototype does not support a reusable carrier factory, state supplied through a pointer parameter, mutable carrier fields, or an arbitrary callback signature. An ordinary string note with the same spelling does not enable the contract.
 

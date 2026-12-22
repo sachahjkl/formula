@@ -148,6 +148,9 @@ The measurements compare these four paths only. They do not measure scheduling o
 Borrow scoped state through synchronous calls. Reject a pointer, closure or task that can outlive the binding.
 An erased carrier has a separate proof for its scope and for its selected callbacks.
 Keep the address and thunk paired in a temporary at the binding site. The thunk restores only the concrete pointer type of that pair.
+Match the dispatcher, callback and concrete target on every parameter after the receiver. Require ordinary parameters with exact types.
+Prove forwarding from checked parameter identities in source order. Reject named arguments, argument transformations and implicit arguments in the forwarding calls.
+Check the lifetime of the concrete receiver as before. The operation parameters remain explicit caller values.
 Do not treat a string note or a procedure signature alone as evidence that a callback does not retain state.
 Register marked types with their declarations. Index proofs by carrier type and dispatcher identity before walking checked files.
 The carrier proof walks each checked file independently of the number of carrier types. Skip that proof when the registration list is empty.
