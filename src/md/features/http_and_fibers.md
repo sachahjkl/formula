@@ -28,6 +28,14 @@
 - **Per-request arena**: each HTTP request runs with a dedicated arena reset between keep-alive requests so steady-state memory stays flat and faulted fibers leak no request memory.
 - **Client**: `Http_Client` adds keep-alive connection pooling, bounded redirect following with cross-origin credential stripping, transparent gzip/deflate decoding, streaming uploads, and RFC 6455 `ws://` / `wss://` WebSocket client connections.
 
+## Buffered Requests on a Connected Stream
+
+`http_request_over` borrows a connected `io.Read_Writer` for one synchronous HTTP/1.1 exchange. It accepts only `http://` URLs. The URL gives the request target and Host header, not a destination to connect to. The caller sets transport deadlines and closes the stream.
+
+The native and borrowed paths use the same request writer, response framing, decompression and limits. Only transport reads and writes differ. The borrowed path does not resolve a name, open a socket, or run TLS. It does not expose a streaming response handle or preserve read-ahead bytes for another request.
+
+`std:testing/simulation/network` supplies the connected stream in [the runnable example](../../../examples/http_simulation/main.fm). Its tests record and replay the bytes that the real client sends and reads. HTTP does not import the simulation module.
+
 ## Refused Alternatives
 
 - **One OS thread per connection**: 2 MiB default stack per thread exhausts memory under thousands of idle keep-alive/WebSocket clients and lacks clean per-request fault recovery.

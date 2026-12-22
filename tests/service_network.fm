@@ -1,6 +1,7 @@
 #module service_network
 
 #import "std:io"
+#import "std:memory"
 #import "std:net/http"
 #import "std:net/socket"
 #import "std:temporal"
@@ -8,42 +9,23 @@
 #import "std:testing/faults"
 #import "std:testing/simulation/network"
 
-REQUEST :: "GET /status HTTP/1.1\r\nHost: test.invalid\r\n\r\n"
+REQUEST :: "GET /status HTTP/1.1\r\nHost: test.invalid\r\nConnection: close\r\nUser-Agent: formula-http/1.0\r\n\r\n"
+POST_REQUEST :: "POST /status?mode=full HTTP/1.1\r\nHost: test.invalid:8080\r\nConnection: close\r\nUser-Agent: formula-http/1.0\r\nContent-Type: text/plain\r\nContent-Length: 4\r\n\r\nping"
 HEAD_AND_PREFIX :: "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nrea"
 
-// Use the HTTP codec at the same byte boundary as a connected stream.
-http_exchange :: proc(test: ^testing.T, stream: io.Read_Writer) -> bool {
-	request_storage: [128]u8
-	request_headers := http.Header.[{"Host", "test.invalid"}]
-	request, encoded := http.write_request(request_storage[:], .Get, "/status", request_headers[:])
-	if !testing.expect_value(test, encoded, http.Http_Error.None) do return false
-	count, write_error := io.write_all(stream, request)
-	if !testing.expect(test, write_error == .None && count == len(request)) do return false
-
-	raw: [128]u8
-	headers: [4]http.Header
-	used := 0
-	for used < len(raw) {
-		read, read_error := io.read(stream, raw[used:])
-		if !testing.expect(test, read_error == .None && read > 0) do return false
-		used += read
-		response, error := http.parse_response(raw[:used], headers[:])
-		if error == .Incomplete do continue
-		return testing.expect(test, error == .None && response.status == .Ok && string(response.body) == "ready")
-	}
-	return testing.expect(test, false, "the HTTP response did not fit")
-}
-
 @(test)
-http_exchange_replays_partial_sends_and_reads :: proc(test: ^testing.T) {
+http_client_replays_partial_sends_and_reads :: proc(test: ^testing.T) {
 	steps := network.Step.[
-		{.Send, transmute([]u8) string(REQUEST), 0, 7},
+		{.Send, transmute([]u8) string(POST_REQUEST), 0, 7},
 		{.Receive, transmute([]u8) string(HEAD_AND_PREFIX), 5, 4},
 		{.Receive, transmute([]u8) string("dy"), 20, 1},
 	]
 	trace := faults.make(context.allocator, 147)
 	defer faults.destroy(&trace)
 	rules := faults.Rule.[{0, u32(network.Operation.Send), .Network, {.Short, 0, 3}}]
+	tracker := memory.tracking_allocator_make(context.allocator, context.allocator)
+	defer memory.tracking_allocator_destroy(&tracker)
+	headers := http.Header.[{"Content-Type", "text/plain"}]
 	for replay in bool.[false, true] {
 		transport, made := network.make(steps[:], 17)
 		if !testing.expect(test, made) do return
@@ -54,7 +36,13 @@ http_exchange_replays_partial_sends_and_reads :: proc(test: ^testing.T) {
 		transport.fault_session = &session
 		transport.deadline = 20
 		stream := network.read_writer(&transport)
-		if !http_exchange(test, stream) do return
+		response, error := http.http_request_over(stream, .Post, "http://test.invalid:8080/status?mode=full",
+			transmute([]u8) string("ping"), {headers = headers[:]}, memory.tracking_allocator(&tracker))
+		length, found := http.header_get(response.headers, "Content-Length")
+		testing.expect(test, error == .None && response.status == .Ok && response.reason == "OK")
+		testing.expect(test, found && length == "5" && string(response.body) == "ready")
+		http.response_destroy(&response)
+		testing.expect(test, tracker.live_count == 0 && tracker.bad_free_count == 0)
 		testing.expect_value(test, network.logical_time(&transport), temporal.Duration(20))
 		testing.expect_value(test, io.close(stream), io.Error.None)
 		testing.expect_value(test, session.stamp, stamp)
@@ -64,13 +52,126 @@ http_exchange_replays_partial_sends_and_reads :: proc(test: ^testing.T) {
 		replay_status, position := faults.complete(&session)
 		testing.expect(test, replay_status == .OK && position == len(events))
 		if !testing.expect(test, len(events) > 4) do return
-		testing.expect_value(test, string(events[0].request.data), REQUEST)
+		testing.expect_value(test, string(events[0].request.data), POST_REQUEST)
 		testing.expect_value(test, events[0].outcome.value, i64(3))
-		testing.expect_value(test, string(events[1].request.data), REQUEST[3:])
+		testing.expect_value(test, string(events[1].request.data), POST_REQUEST[3:])
 		testing.expect_value(test, events[len(events) - 2].stamp.logical_time, i64(20))
 		testing.expect_value(test, events[len(events) - 2].request.handle, i64(17))
 		testing.expect_value(test, events[len(events) - 1].request.operation, u32(network.Operation.Close))
+		for event in events[:len(events) - 1] {
+			testing.expect(test, event.request.operation != u32(network.Operation.Close))
+		}
 	}
+}
+
+@(test)
+http_client_decodes_split_chunks_at_body_limit :: proc(test: ^testing.T) {
+	reply := "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nre\r\n3\r\nady\r\n0\r\nX-Result: abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz\r\n\r\n"
+	steps := network.Step.[
+		{.Send, transmute([]u8) string(REQUEST), 0, 0},
+		{.Receive, transmute([]u8) reply, 10, 1},
+	]
+	transport, made := network.make(steps[:])
+	if !testing.expect(test, made) do return
+	tracker := memory.tracking_allocator_make(context.allocator, context.allocator)
+	defer memory.tracking_allocator_destroy(&tracker)
+	stream := network.read_writer(&transport)
+	response, error := http.http_request_over(stream, .Get, "http://test.invalid/status",
+		options = {max_response_bytes = 5}, allocator = memory.tracking_allocator(&tracker))
+	testing.expect(test, error == .None && response.status == .Ok && string(response.body) == "ready")
+	http.response_destroy(&response)
+	testing.expect(test, tracker.live_count == 0 && tracker.bad_free_count == 0)
+	status, step, offset := network.complete(&transport)
+	testing.expect(test, status == .OK && step == len(steps) && offset == 0)
+	testing.expect_value(test, io.close(stream), io.Error.None)
+}
+
+@(test)
+http_client_releases_buffers_after_truncation_or_limit :: proc(test: ^testing.T) {
+	Case :: struct {
+		reply: string,
+		max_bytes: int,
+		expected: http.Client_Error,
+		disconnect: bool,
+	}
+	large_head: [65 * 1024]u8
+	cases := Case.[
+		{"HTTP/1.1 200 OK\r\nContent-Len", 0, .Incomplete_Response, true},
+		{HEAD_AND_PREFIX, 0, .Incomplete_Response, true},
+		{"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nrea\r\n0\r\n", 0, .Incomplete_Response, true},
+		{HEAD_AND_PREFIX, 2, .Buffer_Too_Small, false},
+		{"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nrea\r\n", 2, .Buffer_Too_Small, false},
+		{string(large_head[:]), 0, .Malformed_Response, false},
+	]
+	tracker := memory.tracking_allocator_make(context.allocator, context.allocator)
+	defer memory.tracking_allocator_destroy(&tracker)
+	for item in cases {
+		steps := network.Step.[
+			{.Send, transmute([]u8) string(REQUEST), 0, 0},
+			{.Receive, transmute([]u8) item.reply, 5, 0},
+			{.Disconnect, nil, 10, 0},
+		]
+		step_count := len(steps) if item.disconnect else len(steps) - 1
+		transport, made := network.make(steps[:step_count])
+		if !testing.expect(test, made) do return
+		trace := faults.make(context.allocator)
+		defer faults.destroy(&trace)
+		session := faults.Session {recording = &trace}
+		transport.fault_session = &session
+		stream := network.read_writer(&transport)
+		response, error := http.http_request_over(stream, .Get, "http://test.invalid/status",
+			options = {max_response_bytes = item.max_bytes}, allocator = memory.tracking_allocator(&tracker))
+		testing.expect_value(test, error, item.expected)
+		testing.expect(test, response.allocator.procedure == nil)
+		http.response_destroy(&response)
+		testing.expect(test, tracker.live_count == 0 && tracker.bad_free_count == 0)
+		status, step, offset := network.complete(&transport)
+		testing.expect(test, status == .OK && step == step_count && offset == 0)
+		for event in faults.events(&trace) {
+			testing.expect(test, event.request.operation != u32(network.Operation.Close))
+		}
+		testing.expect_value(test, io.close(stream), io.Error.None)
+	}
+}
+
+@(test)
+http_client_rejects_non_http_urls_before_io :: proc(test: ^testing.T) {
+	transport, made := network.make(nil)
+	if !testing.expect(test, made) do return
+	trace := faults.make(context.allocator)
+	defer faults.destroy(&trace)
+	session := faults.Session {recording = &trace}
+	transport.fault_session = &session
+	stream := network.read_writer(&transport)
+	for url in string.["https://test.invalid/status", "HtTpS://test.invalid/status", "ws://test.invalid/status"] {
+		response, error := http.http_request_over(stream, .Get, url)
+		testing.expect_value(test, error, http.Client_Error.Unsupported_Scheme)
+		testing.expect(test, response.allocator.procedure == nil)
+	}
+	testing.expect_value(test, len(faults.events(&trace)), 0)
+	testing.expect_value(test, io.close(stream), io.Error.None)
+}
+
+@(test)
+http_client_keeps_bytes_delivered_with_eof :: proc(test: ^testing.T) {
+	reply := "HTTP/1.1 200 OK\r\n\r\nready"
+	steps := network.Step.[
+		{.Send, transmute([]u8) string(REQUEST), 0, 0},
+		{.Receive, transmute([]u8) reply, 5, 0},
+	]
+	transport, made := network.make(steps[:])
+	if !testing.expect(test, made) do return
+	trace := faults.make(context.allocator)
+	defer faults.destroy(&trace)
+	rules := faults.Rule.[{1, u32(network.Operation.Receive), .Network, {.Partial_Failure, u32(socket.Socket_Error.Closed), len(reply)}}]
+	session := faults.Session {recording = &trace, rules = rules[:]}
+	transport.fault_session = &session
+	stream := network.read_writer(&transport)
+	response, error := http.http_request_over(stream, .Get, "http://test.invalid/status")
+	defer http.response_destroy(&response)
+	testing.expect(test, error == .None && string(response.body) == "ready")
+	testing.expect_value(test, len(faults.events(&trace)), 2)
+	testing.expect_value(test, io.close(stream), io.Error.None)
 }
 
 @(test)

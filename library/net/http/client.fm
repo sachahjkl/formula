@@ -7,8 +7,9 @@
 // `Http_Stream` (`http_stream_open`, `http_stream_read`, `http_stream_close`)
 // with incremental chunked transfer decoding, and allocator-backed one-shot
 // helpers (`http_request`, `http_get`, `http_post`, `response_destroy`) using
-// the uniform `allocator: Allocator = context.allocator` contract. Compiles
-// cleanly to safe `.Unsupported` stubs on freestanding and Modus targets.
+// the uniform `allocator: Allocator = context.allocator` contract.
+// Native connections return `.Unsupported` on freestanding and Modus targets.
+// `http_request_over` uses the same buffered client over a caller-owned plaintext stream.
 
 #import "base:target"
 #import "std:collections"
@@ -17,6 +18,7 @@
 #import "std:compress/zlib"
 #import "std:crypto"
 #import "std:crypto/sha256"
+#import "std:io"
 #import "std:memory"
 net :: #import "std:net/address"
 #import "std:os"
@@ -62,7 +64,14 @@ Client_Options :: struct {
 	compressed:       bool, // when true, sends `Accept-Encoding: gzip, deflate` and transparently decompresses `http_request` responses
 }
 
-// Buffered HTTP/1.1 response returned by `http_request`, `http_get`, and `http_post`,
+// Options for `http_request_over`. The caller configures transport deadlines on the stream.
+Borrowed_Client_Options :: struct {
+	headers: []Header, // extra or overriding request headers
+	max_response_bytes: int, // maximum buffered body length (<= 0 defaults to 16 MiB)
+	compressed: bool, // request gzip or deflate and decode the response
+}
+
+// Buffered HTTP/1.1 response returned by `http_request`, `http_request_over`, `http_get`, and `http_post`,
 // with all header and body storage owned by `allocator`. Release with `response_destroy`.
 Client_Response :: struct {
 	status:      Status, // 3-digit HTTP status code
@@ -103,6 +112,12 @@ Chunk_Decode_Phase :: enum u8 {
 	Finished       = 5,
 }
 
+@(private)
+Borrowed_Client_Transport :: struct {
+	connection: io.Read_Writer,
+	at_eof: bool,
+}
+
 // Open streaming HTTP/1.1 or HTTPS response handle returned by `http_stream_open`.
 // Read decoded body chunks incrementally with `http_stream_read` (suitable for
 // live Server-Sent Events streams fed into `Sse_Parser`) and close with
@@ -118,6 +133,7 @@ Http_Stream :: struct {
 	tls_stream:  ^tls.Tls_Stream, // heap-backed TLS 1.3 stream when `is_https` is true
 	tls_backing: []u8, // OS virtual memory backing `tls_stream`
 	is_https:    bool, // true when using TLS 1.3 transport
+	@(private) borrowed_transport: ^Borrowed_Client_Transport, // set only during a borrowed request
 	open:        bool, // true while transport is open
 	done:        bool, // true once complete response body has been delivered
 	is_chunked:  bool, // true when response uses chunked transfer coding
@@ -138,7 +154,7 @@ Http_Stream :: struct {
 // Default timeout in milliseconds applied when `Client_Options.timeout_milliseconds <= 0`.
 DEFAULT_CLIENT_TIMEOUT_MS :: i32(15000)
 
-// Default maximum response body size in bytes applied when `Client_Options.max_response_bytes <= 0`.
+// Default maximum response body size in bytes when the configured limit is zero or negative.
 DEFAULT_MAX_RESPONSE_BYTES :: 16 * 1024 * 1024
 
 @(private)
@@ -425,6 +441,11 @@ client_fill_entropy :: proc(destination: ^[64]u8) {
 @(private)
 stream_transport_write_all :: proc(stream: ^Http_Stream, data: []u8) -> Client_Error {
 	if len(data) == 0 do return .None
+	if stream.borrowed_transport != nil {
+		written, err := io.write_all(stream.borrowed_transport.connection, data)
+		if err != .None || written != len(data) do return .Transport_Error
+		return .None
+	}
 	if stream.is_https {
 		written, err := tls.tls_write(stream.tls_stream, data)
 		if err != .None || written != len(data) do return .Transport_Error
@@ -438,6 +459,21 @@ stream_transport_write_all :: proc(stream: ^Http_Stream, data: []u8) -> Client_E
 
 @(private)
 stream_transport_read :: proc(stream: ^Http_Stream, buffer: []u8) -> (bytes_read: int, closed: bool, err: Client_Error) {
+	if borrowed := stream.borrowed_transport; borrowed != nil {
+		if borrowed.at_eof do return 0, true
+		count, read_error := io.read(borrowed.connection, buffer)
+		if count < 0 || count > len(buffer) do return 0, false, .Transport_Error
+		switch read_error {
+		case .None:
+		case .EOF, .Closed:
+			borrowed.at_eof = true
+		case .Unexpected_EOF:
+			return 0, false, .Incomplete_Response
+		case:
+			return 0, false, .Transport_Error
+		}
+		return count, count == 0
+	}
 	if stream.is_https {
 		count, tls_err := tls.tls_read(stream.tls_stream, buffer)
 		if tls_err == .Closed do return 0, true
@@ -830,29 +866,42 @@ http_stream_open :: proc(
 		}
 	}
 
-	// Serialize and transmit the request in a scoped builder so its storage is
-	// released before response header allocation begins.
+	exchange_error := stream_exchange(&result, method, parsed_url, port, body, options.headers, options.compressed, location)
+	if exchange_error != .None {
+		http_stream_close(&result, location)
+		return {}, exchange_error
+	}
+	return result
+}
+
+@(private)
+stream_exchange :: proc(
+	stream: ^Http_Stream,
+	method: Method,
+	parsed_url: net.Url,
+	port: u16,
+	body: []u8,
+	request_headers: []Header,
+	compressed: bool,
+	location: Source_Place,
+) -> Client_Error {
+	allocator := stream.allocator
+	// Release the request builder before allocating the response headers.
 	{
 		wire_builder := strings.builder_make(256, allocator, location)
 		defer strings.destroy(&wire_builder, location)
-		send_headers := options.headers
+		send_headers := request_headers
 		extra_stack: [64]Header
-		if options.compressed && !header_list_has(options.headers, "Accept-Encoding") && len(options.headers) < len(extra_stack) {
-			for h, i in options.headers { extra_stack[i] = h }
+		if compressed && !header_list_has(request_headers, "Accept-Encoding") && len(request_headers) < len(extra_stack) {
+			for header, index in request_headers { extra_stack[index] = header }
 
-			extra_stack[len(options.headers)] = Header {name = "Accept-Encoding", value = "gzip, deflate"}
-			send_headers = extra_stack[:len(options.headers) + 1]
+			extra_stack[len(request_headers)] = Header {name = "Accept-Encoding", value = "gzip, deflate"}
+			send_headers = extra_stack[:len(request_headers) + 1]
 		}
-		wire_err := build_request_wire(&wire_builder, method, parsed_url, port, is_https, send_headers, body)
-		if wire_err != .None {
-			http_stream_close(&result, location)
-			return {}, wire_err
-		}
-		send_err := stream_transport_write_all(&result, transmute([]u8) strings.to_string(&wire_builder))
-		if send_err != .None {
-			http_stream_close(&result, location)
-			return {}, send_err
-		}
+		wire_err := build_request_wire(&wire_builder, method, parsed_url, port, stream.is_https, send_headers, body)
+		if wire_err != .None do return wire_err
+		send_err := stream_transport_write_all(stream, transmute([]u8) strings.to_string(&wire_builder))
+		if send_err != .None do return send_err
 	}
 
 	// Read raw response bytes until the "\r\n\r\n" header terminator arrives.
@@ -861,61 +910,48 @@ http_stream_open :: proc(
 	header_end := -1
 
 	for header_end < 0 {
-		count, is_closed, read_err := stream_transport_read(&result, result.read_scratch[:])
-		if read_err != .None {
-			http_stream_close(&result, location)
-			return {}, read_err
-		}
-		if is_closed || count <= 0 {
-			http_stream_close(&result, location)
-			return {}, .Incomplete_Response
-		}
-		if header_buffer.count + count > MAX_RESPONSE_HEADER_BYTES {
-			http_stream_close(&result, location)
-			return {}, .Malformed_Response
-		}
-		if collections.append_slice(&header_buffer, result.read_scratch[:count], location) != .None {
-			http_stream_close(&result, location)
-			return {}, .Out_Of_Memory
+		count, is_closed, read_err := stream_transport_read(stream, stream.read_scratch[:])
+		if read_err != .None do return read_err
+		if is_closed || count <= 0 do return .Incomplete_Response
+		if header_buffer.count + count > MAX_RESPONSE_HEADER_BYTES do return .Malformed_Response
+		if collections.append_slice(&header_buffer, stream.read_scratch[:count], location) != .None {
+			return .Out_Of_Memory
 		}
 		header_end = find_header_terminator(collections.to_slice(&header_buffer))
 	}
 
 	raw_received := collections.to_slice(&header_buffer)
 	status, reason, headers, headers_backing, body_start, has_cl, cl_value, parse_err := parse_response_headers_only(raw_received[:header_end + 4], allocator, location)
-	if parse_err != .None {
-		http_stream_close(&result, location)
-		return {}, parse_err
-	}
+	if parse_err != .None do return parse_err
 
-	// Transfer header buffer ownership to `result` so slices remain valid until `http_stream_close`.
+	// Keep the backing allocation for the header strings and any bytes read ahead.
 	if header_buffer.data != nil && header_buffer.capacity > 0 {
-		result.raw_headers = header_buffer.data[:header_buffer.capacity]
+		stream.raw_headers = header_buffer.data[:header_buffer.capacity]
 	}
 	header_buffer = {}
-	result.headers_backing = headers_backing
-	result.status  = status
-	result.reason  = reason
-	result.headers = headers
+	stream.headers_backing = headers_backing
+	stream.status  = status
+	stream.reason  = reason
+	stream.headers = headers
 	if body_start < len(raw_received) {
-		result.pending        = raw_received[body_start:]
-		result.pending_offset = 0
+		stream.pending        = raw_received[body_start:]
+		stream.pending_offset = 0
 	}
 
 	status_code    := u16(status)
 	body_forbidden := method == .Head || (status_code >= 100 && status_code < 200) || status_code == 204 || status_code == 304
 	if body_forbidden {
-		result.done = true
+		stream.done = true
 	} else if response_has_chunked_encoding(headers) {
-		result.is_chunked  = true
-		result.chunk_phase = .Read_Size_Line
+		stream.is_chunked  = true
+		stream.chunk_phase = .Read_Size_Line
 	} else if has_cl {
-		result.has_content_length = true
-		result.content_length     = cl_value
-		if cl_value == 0 do result.done = true
+		stream.has_content_length = true
+		stream.content_length     = cl_value
+		if cl_value == 0 do stream.done = true
 	}
 
-	return result
+	return .None
 }
 
 @(private)
@@ -1077,6 +1113,13 @@ http_stream_close :: proc(stream: ^Http_Stream, location := #caller_location) {
 	} else {
 		socket.tcp_close(&stream.tcp)
 	}
+	stream_release_buffers(stream, location)
+	stream.open = false
+	stream.done = true
+}
+
+@(private)
+stream_release_buffers :: proc(stream: ^Http_Stream, location: Source_Place) {
 	if stream.allocator.procedure != nil {
 		if len(stream.long_chunk_line) > 0 {
 			memory.free_slice(stream.long_chunk_line, stream.allocator, location)
@@ -1095,8 +1138,6 @@ http_stream_close :: proc(stream: ^Http_Stream, location := #caller_location) {
 	stream.reason         = ""
 	stream.pending        = nil
 	stream.pending_offset = 0
-	stream.open = false
-	stream.done = true
 }
 
 // ============================================================================
@@ -1120,7 +1161,52 @@ http_request :: proc(
 	if open_err != .None do return {}, open_err
 	defer http_stream_close(&stream, location)
 
-	max_bytes := options.max_response_bytes
+	return stream_buffer_response(&stream, options.max_response_bytes, options.compressed, location)
+}
+
+// Sends one synchronous plaintext HTTP/1.1 request over the connected `connection`.
+// The absolute `http://` URL gives the request target and Host header. Other schemes
+// return `.Unsupported_Scheme` before I/O. This procedure does not resolve a name or open a socket.
+// The caller sets deadlines and keeps the connection alive during the call.
+// This procedure never closes or retains the connection. It can read past the response boundary.
+// The connection must deliver writes without a separate flush. Non-EOF I/O failures
+// return `.Transport_Error`, except `.Unexpected_EOF`, which returns `.Incomplete_Response`.
+// Release the returned response with `response_destroy`.
+@(require_results)
+http_request_over :: proc(
+	connection: io.Read_Writer,
+	method: Method,
+	url: string,
+	body: []u8 = nil,
+	options: Borrowed_Client_Options = {},
+	allocator: Allocator = context.allocator,
+	location := #caller_location,
+) -> (response: Client_Response, err: Client_Error) {
+	if len(url) == 0 || allocator.procedure == nil || io.Stream(connection).procedure == nil {
+		return {}, .Invalid_Argument
+	}
+	parsed_url, url_error := net.parse_url(url)
+	if url_error != .None || len(parsed_url.host) == 0 do return {}, .Invalid_Url
+	if !strings.ascii_equal_fold(parsed_url.scheme, "http") do return {}, .Unsupported_Scheme
+	port := parsed_url.port if parsed_url.has_port else u16(80)
+
+	borrowed := Borrowed_Client_Transport {connection = connection}
+	stream := Http_Stream {allocator = allocator, open = true, borrowed_transport = &borrowed}
+	defer stream_release_buffers(&stream, location)
+	exchange_error := stream_exchange(&stream, method, parsed_url, port, body, options.headers, options.compressed, location)
+	if exchange_error != .None do return {}, exchange_error
+	return stream_buffer_response(&stream, options.max_response_bytes, options.compressed, location)
+}
+
+@(private)
+stream_buffer_response :: proc(
+	stream: ^Http_Stream,
+	max_response_bytes: int,
+	compressed: bool,
+	location: Source_Place,
+) -> (response: Client_Response, err: Client_Error) {
+	allocator := stream.allocator
+	max_bytes := max_response_bytes
 	if max_bytes <= 0 do max_bytes = DEFAULT_MAX_RESPONSE_BYTES
 
 	body_buffer := collections.array_make(u8, 0, allocator, location)
@@ -1128,7 +1214,7 @@ http_request :: proc(
 	chunk: [2048]u8
 
 	for {
-		count, done, read_err := http_stream_read(&stream, chunk[:])
+		count, done, read_err := http_stream_read(stream, chunk[:])
 		if read_err != .None do return {}, read_err
 		if count > 0 {
 			if body_buffer.count + count > max_bytes do return {}, .Buffer_Too_Small
@@ -1158,8 +1244,8 @@ http_request :: proc(
 	stream.reason  = ""
 	stream.pending = nil
 	body_buffer    = {}
-	// Transparent gzip / deflate decompression when `options.compressed` is enabled.
-	if options.compressed && len(result.body) > 0 {
+	// Transparent gzip / deflate decompression when requested.
+	if compressed && len(result.body) > 0 {
 		if enc, has_enc := header_get(result.headers, "Content-Encoding"); has_enc {
 			enc_trimmed  := trim_ows(enc)
 			decoded: []u8 = nil
