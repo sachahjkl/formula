@@ -134,6 +134,11 @@ growing exactly to the current count copies the entire index each time.
   Reuse the template node count across macro calls, just as for polymorphic procedures. Each call still copies the tree before checking it.
   Keep the copy cursor in one walk record. The next sibling follows the complete subtree, including its attribute metadata.
 - **Names are not interned.** Each module keeps a hash table of its symbols by name (`Module_Info.sym_hash`). A lookup compares the hash, then the name.
+  Keep symbol addresses fixed. Only the module index moves. Size it for two slots per symbol up to the first compile-time ID.
+  Limit every probe to one circuit. Rebuild in declaration order so duplicate diagnostics and file visibility survive growth.
+  Reserve the whole group before assigning IDs. A refused allocation leaves the old index and symbol chain intact.
+  Workers fill disjoint, preallocated ranges. Only the coordinator can grow an index or publish the wave.
+  A closure or thunk becomes visible only after its procedure has a symbol. A failed insertion must leave no orphan locals.
 - **A type number is no key of order unless the program can see it.** A type number reaches an output only through `typeid`, `type_info` and `#run`. When a program has none of them (`program_can_parallel_intern_types`), the workers of pass 4 intern types under one lock (`Program.type_lock`), and the numbers follow the schedule. Otherwise the numbers are the ones of one thread ("The parallel check of bodies").
 
 ## The lexer and the parser
