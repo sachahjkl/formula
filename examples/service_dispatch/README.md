@@ -16,7 +16,9 @@ The state must be an ordinary local variable. Both branches of a conditional ini
 
 The private dispatcher forwards the paired address and the operation parameters to the paired thunk. The thunk restores the original pointer type and calls a known contextless procedure. The checker reports E6456 if it cannot verify that the typed target keeps the borrow within the call.
 
-Put each operation parameter after the receiver in the dispatcher, after `rawptr` in the callback and thunk, and after the typed receiver in the target. Use the same parameter types and order at every step. Forward each parameter by name as a positional argument, with no expression or conversion. The forwarding signatures take no default or variadic parameters and return one value.
+Put each operation parameter after the receiver in the dispatcher, after `rawptr` in the callback and thunk, and after the typed receiver in the target. Use the same parameter types and order at every step. Forward each parameter by name as a positional argument, with no expression or conversion. The forwarding signatures take no default or variadic parameters.
+
+Return the call directly from the dispatcher and thunk. If the operation returns several values, keep their exact types and order. A value in any result position must not borrow the provider state.
 
 The example selects a fixed or manual clock at runtime. Both targets add the requested offset and two steps to the clock reading. Run with no argument for 21, or with `manual` for 31.
 
