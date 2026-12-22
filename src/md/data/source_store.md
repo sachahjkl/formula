@@ -67,8 +67,8 @@ Node           { id, kind, children: ChildRange, tokens: TokenRange }
 Token          { id, kind, spelling: StringId }
 Configuration  { target OS, architecture, minimum OS, modes, defines, roots, collections, package selections }
 Resource       { virtual path, observation kind, exact bytes or observed absence }
-Revision       { change ID, description, ordered parents, snapshot, change set }
-ChangeSet      { expected base, operations, anchors, donors, identity decisions }
+Revision       { ordered parents, snapshot, named change }
+NamedChange    { change ID, description }
 ```
 
 The [working copy](../features/structured_source.md#working-copy-and-named-changes) accumulates operations before publication.
@@ -124,8 +124,8 @@ flowchart TD
     RA["Revision A"] --> PA["Program A"]
     RB["Revision B"] --> PB["Program B"]
     RB -. parent .-> RA
-    PA --> MA["Module A"]
-    PB --> MB["Module B"]
+    PA --> MA["File A"]
+    PB --> MB["File B"]
     MA --> UA["Unit A"]
     MB --> UB["Unit B"]
     UA --> X["main()"]
@@ -136,7 +136,8 @@ flowchart TD
     UB --> Z
 ```
 
-An edit inside `calculate()` writes its declaration, changed unit, module, program root, change set and revision.
+An edit inside `calculate()` writes its declaration, changed unit, file syntax, file metadata, file key group and program root.
+A published change also writes its named change and revision.
 It reuses the object addresses of `main()` and `display()`. A global rename also rewrites declarations that actually use the name.
 Count changed bytes, including ancestor tables. The write cost can grow with the number of siblings in a wide unit.
 Compare whole-declaration writes with subtree sharing on large bodies and repeated copies before paying for finer objects.
@@ -155,9 +156,9 @@ Never include transient locks, caches, personal paths or a hidden dependency on 
 Use the address index to read a declaration without deserializing the entire project.
 A complete build requires the entire selected closure. Browsing an incomplete store must explicitly identify missing objects.
 
-## Proposed binary envelope
+## Binary envelope
 
-This is a candidate byte contract for the new format, separate from the current `FMS` profile tags.
+The FMSO envelope has its own role numbers, separate from the compact FMS profile tags.
 The following offsets are relative to one object. Keep container and pack headers separate.
 
 | Offset | Bytes | Field |
@@ -172,20 +173,27 @@ The following offsets are relative to one object. Keep container and pack header
 | Code | Source object |
 |---|---|
 | `0x0001` | Program |
-| `0x0002` | Module |
 | `0x0003` | Source unit |
-| `0x0004` | Declaration |
+| `0x0004` | Standalone declaration |
 | `0x0005` | Resource |
 | `0x0006` | Configuration |
 | `0x0007` | Revision |
-| `0x0008` | Change set |
-| `0x0010` | Compact file syntax |
-| `0x0015` | File metadata |
 | `0x000b` | Module table |
 | `0x000c` | Import table |
 | `0x000d` | Captured resource table |
 | `0x000e` | Edit operations |
 | `0x000f` | File keys |
+| `0x0010` | File syntax |
+| `0x0011` | Named change |
+| `0x0012` | Workspace |
+| `0x0013` | Saved draft |
+| `0x0014` | Graph declaration |
+| `0x0015` | File metadata |
+
+Only the listed roles are valid. The generic header reader in `std:lang/source/codec` checks exact role membership.
+It refuses gaps and retired roles even when the object has a valid digest.
+Catalogues count roles in numeric order in a fixed array sized from the role enumeration.
+Validate the wire value before using it as an index. The zero value and holes have no objects.
 
 Use fixed unsigned little-endian fields and explicit lengths. Preserve UTF-8 bytes without normalization. Keep arbitrary resource bytes distinct from strings.
 Define permanent wire numbers for node kinds, token kinds and field tags. Never serialize enum ordinals, pointers, compiler slots, allocator state or native padding.
@@ -222,9 +230,8 @@ An address has 32 raw bytes. Zero is reserved. All integer fields use little-end
   Validate the virtual path before applying host export restrictions such as Windows device names.
   Absence requires zero bytes. A present empty file differs from an observed absence.
   The two examples use `a.bin`. The present resource contains `41 00 42`.
-- Revision: `u32` parent count (0, 1 or 2), ordered distinct nonzero parent addresses, snapshot address, change set address.
-  The snapshot digest covers the complete portable pack or editable document. Zero denotes an absent external change set.
-  Current writers store the resolved state in the snapshot. Readers of the history reject unresolved external change sets.
+- Revision: `u32` parent count (0, 1 or 2), ordered distinct nonzero parent addresses, program root address, named change address.
+  Zero denotes an absent named change. Readers verify any referenced named change with the role 17 decoder.
   The example uses repeated bytes 11, 22, 33 and 44 in hex. These are stand-in addresses for a record test.
   A closure reader must reject the example without its referenced objects.
 
@@ -374,7 +381,7 @@ Copy changed names before releasing the branch arena. Reuse unchanged names from
 
 ### Descendant syntax records
 
-Kind 16 owns the syntax of one file, including synthetic files. It replaces the fixed records of kind 9.
+Kind 16 owns the syntax of one file, including synthetic files.
 Keep one object per file for this measurement. A sibling edit can change the file object while leaving declaration spellings shared.
 The first eight little-endian u32 values are origin (one-based), source byte length, root, analysis list, error token,
 options, token count and node count. Options bits 0..5 denote imports, typeid or run, context read, parse error,

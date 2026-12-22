@@ -23,6 +23,11 @@ Representation widths and resource budgets belong at the boundary that enforces 
 The standard library owns file metadata and the module, import and captured resource tables.
 The checker maps compiler records and encodes configuration and edit operations.
 The file codec verifies local fields before resolving other objects.
+The codec owns the active object roles and their explicit wire numbers. Its generic header reader rejects unknown roles.
+Metadata readers and writers also reject roles outside the metadata subset.
+Full inspection and the Data view count verified roles in an array indexed by the codec enumeration.
+The declared members size the array. Only a verified role can select a counter. Display labels belong to the query layer.
+The seed requires a zero-based array index enumeration and qualified member names for constant indices.
 Only the adapter knows compiler limits, node and token counts, and the length of the reconstructed spelling.
 Validate file ranges against the decoded module and import tables. Use the directory and record lengths
 to bound allocation before replay. The graph holds contiguous file values. Replay builds a separate index
