@@ -14,5 +14,9 @@ Reserve enough room for every declaration and context edge in the worker's own t
 The ordinary effect check records each accepted call in that worker's edge list.
 Prefixes, renamed files, directives and failed checks use the ordinary checker.
 
+Local zero is a valid slot. Each allocation reports success separately from the slot number.
+If a worker exhausts its range, it requests a retry. The caller must stop before binding or using the refused slot.
+Check every implicit slot before using a group of consecutive locals. Unwind scopes and temporary checker state on refusal.
+
 Each worker owns its counters. A retry discards the attempt's counts with its annotations.
 After the join, the coordinator adds the counters in worker order. No worker updates a shared total.
