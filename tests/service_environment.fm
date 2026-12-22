@@ -1,0 +1,169 @@
+#module service_environment
+
+#import "std:io"
+#import "std:memory"
+#import "std:os"
+#import "std:testing"
+#import "std:testing/faults"
+#import "std:testing/simulation/environment"
+
+@(test)
+variables_are_owned_and_isolated :: proc(test: ^testing.T) {
+	heap := os.heap_allocator()
+	first, second := environment.make(heap), environment.make(heap)
+	defer environment.destroy(&second)
+	defer environment.destroy(&first)
+	name, bytes := u8.['K', 'E', 'Y'], u8.['a', '=', 'b']
+	testing.expect_value(test, environment.set_env(&first, string(name[:]), string(bytes[:])), .None)
+	name[0], bytes[0] = 'X', 'z'
+	value, present := environment.lookup_env(&first, "KEY", heap)
+	defer memory.free_string(value, heap)
+	testing.expect(test, present && value == "a=b")
+	_, available := environment.lookup_env(&second, "KEY", heap)
+	testing.expect(test, !available)
+	testing.expect_value(test, environment.set_env(&first, "KEY", ""), .None)
+	empty, exists := environment.lookup_env(&first, "KEY", heap)
+	testing.expect(test, exists && empty == "")
+	testing.expect_value(test, value, "a=b")
+	testing.expect_value(test, environment.set_env(&first, "KEY", "invalid\x00value"), .Invalid_Argument)
+	testing.expect_value(test, environment.set_env(&first, "bad=name", "value"), .Invalid_Argument)
+	testing.expect_value(test, environment.unset_env(&first, "KEY"), .None)
+	_, available = environment.lookup_env(&first, "KEY", heap)
+	testing.expect(test, !available)
+}
+
+@(private)
+fault_run :: proc(test: ^testing.T, session: ^faults.Session) {
+	heap := os.heap_allocator()
+	state := environment.make(heap, transmute([]u8) string("abcde"))
+	defer environment.destroy(&state)
+	state.fault_session = session
+	input  := environment.stdin(&state)
+	output := environment.stdout(&state)
+	errors := environment.stderr(&state)
+	_, inherited, lookup_error := environment.lookup(&state, "PATH", heap)
+	testing.expect(test, !inherited && lookup_error == .None)
+	testing.expect_value(test, environment.set_env(&state, "OPTION", ""), .None)
+	empty, exists, present_error := environment.lookup(&state, "OPTION", heap)
+	testing.expect(test, exists && empty == "" && present_error == .None)
+	testing.expect_value(test, environment.set_env(&state, "OPTION", "changed"), .Permission_Denied)
+	empty, exists = environment.lookup_env(&state, "OPTION", heap)
+	testing.expect(test, exists && empty == "")
+	testing.expect_value(test, environment.unset_env(&state, "OPTION"), .None)
+	_, exists = environment.lookup_env(&state, "OPTION", heap)
+	testing.expect(test, !exists)
+
+	buffer: [5]u8
+	count, status := io.read(input, buffer[:])
+	testing.expect(test, count == 2 && status == .None && string(buffer[:2]) == "ab")
+	count, status = io.read(input, buffer[:])
+	testing.expect(test, count == 1 && status == .IO_Error && buffer[0] == 'c')
+	count, status = io.read(input, buffer[:])
+	testing.expect(test, count == 2 && status == .None && string(buffer[:2]) == "de")
+	count, status = io.read(input, buffer[:])
+	testing.expect(test, count == 0 && status == .EOF)
+
+	count, status = io.write_string(output, "abcd")
+	testing.expect(test, count == 4 && status == .None)
+	testing.expect_value(test, environment.redirect(&state, os.stderr, os.stdout), .None)
+	count, status = io.write_string(errors, "efgh")
+	testing.expect(test, count == 2 && status == .IO_Error)
+	testing.expect_value(test, environment.redirect(&state, os.stdout, os.null_file), .None)
+	sent, write_error := environment.write_string(&state, os.stdout, "discard")
+	testing.expect(test, sent == 7 && write_error == .None)
+	testing.expect_value(test, environment.redirect(&state, os.stderr, os.stderr), .None)
+	sent, write_error = environment.write_string(&state, os.stderr, "warning")
+	testing.expect(test, sent == 7 && write_error == .None)
+	testing.expect_value(test, string(environment.captured(&state, os.stdout)), "abcdef")
+	testing.expect_value(test, string(environment.captured(&state, os.stderr)), "warning")
+}
+
+@(test)
+exact_replay_of_environment_and_stream_faults :: proc(test: ^testing.T) {
+	trace := faults.make(os.heap_allocator(), 17)
+	defer faults.destroy(&trace)
+	rules := faults.Rule.[
+		{3, u32(environment.Operation.Set), .Environment, {kind = .Fail, error = u32(os.Error.Permission_Denied)}},
+		{7, u32(io.Stream_Mode.Read), .Stream, {kind = .Short, count = 2}},
+		{8, u32(io.Stream_Mode.Read), .Stream, {kind = .Partial_Failure, error = u32(io.Error.IO_Error), count = 1}},
+		{11, u32(io.Stream_Mode.Write), .Stream, {kind = .Short, count = 2}},
+		{14, u32(io.Stream_Mode.Write), .Stream, {kind = .Partial_Failure, error = u32(io.Error.IO_Error), count = 2}},
+	]
+	record := faults.Session {recording = &trace, rules = rules[:], seed = 17}
+	fault_run(test, &record)
+	status, position := faults.complete(&record)
+	if !testing.expect(test, status == .OK && position == 19) do return
+	events := faults.events(&trace)
+	testing.expect(test, events[0].outcome.value == 0 && events[2].outcome.value == 1)
+	testing.expect(test, events[8].request.offset == 2 && string(events[8].outcome.data) == "c")
+	testing.expect(test, string(events[14].request.data) == "efgh" && events[14].outcome.value == 2)
+
+	replay := faults.Session {replay = &trace, seed = 17}
+	fault_run(test, &replay)
+	status, position = faults.complete(&replay)
+	testing.expect(test, status == .OK && position == len(events))
+}
+
+@(test)
+divergent_write_leaves_capture_unchanged :: proc(test: ^testing.T) {
+	heap := os.heap_allocator()
+	trace := faults.make(heap)
+	defer faults.destroy(&trace)
+	record := faults.Session {recording = &trace}
+	replay := faults.Session {replay = &trace}
+	first, second := environment.make(heap), environment.make(heap)
+	defer environment.destroy(&first)
+	defer environment.destroy(&second)
+	first.fault_session = &record
+	second.fault_session = &replay
+	count, error := environment.write_string(&first, os.stdout, "recorded")
+	testing.expect(test, count == 8 && error == .None)
+	count, error = environment.write_string(&second, os.stdout, "changed")
+	testing.expect(test, count == 0 && error == .IO_Error)
+	testing.expect_value(test, len(environment.captured(&second, os.stdout)), 0)
+	status, position := faults.complete(&replay)
+	testing.expect(test, status == .Request_Diverged && position == 0)
+
+	second.fault_session = nil
+	dead_file := os.File {kind = .Handle, descriptor = 1}
+	_, error = environment.write_string(&second, dead_file, "reject a native handle")
+	testing.expect_value(test, error, .Invalid_File)
+}
+
+@(test)
+replay_compares_returned_input_bytes :: proc(test: ^testing.T) {
+	heap := os.heap_allocator()
+	trace := faults.make(heap)
+	defer faults.destroy(&trace)
+	record := faults.Session {recording = &trace}
+	replay := faults.Session {replay = &trace}
+	first  := environment.make(heap, transmute([]u8) string("a"))
+	second := environment.make(heap, transmute([]u8) string("b"))
+	defer environment.destroy(&first)
+	defer environment.destroy(&second)
+	first.fault_session = &record
+	second.fault_session = &replay
+	buffer: [1]u8
+	count, error := environment.read(&first, os.stdin, buffer[:])
+	testing.expect(test, count == 1 && error == .None && buffer[0] == 'a')
+	count, error = environment.read(&second, os.stdin, buffer[:])
+	testing.expect(test, count == 1 && error == .IO_Error && buffer[0] == 'b')
+	status, position := faults.complete(&replay)
+	testing.expect(test, status == .Outcome_Diverged && position == 0)
+}
+
+@(test)
+input_redirect_pauses_the_script :: proc(test: ^testing.T) {
+	state := environment.make(os.heap_allocator(), transmute([]u8) string("ab"))
+	defer environment.destroy(&state)
+	input := environment.stdin(&state)
+	first, error := io.read_byte(input)
+	testing.expect(test, first == 'a' && error == .None)
+	testing.expect_value(test, environment.redirect(&state, os.stdin, os.null_file), .None)
+	buffer: [1]u8
+	count, status := environment.read(&state, os.stdin, buffer[:])
+	testing.expect(test, count == 0 && status == .EOF)
+	testing.expect_value(test, environment.redirect(&state, os.stdin, os.stdin), .None)
+	last, last_error := io.read_byte(input)
+	testing.expect(test, last == 'b' && last_error == .None)
+}

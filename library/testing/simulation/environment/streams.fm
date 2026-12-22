@@ -1,0 +1,196 @@
+#module environment
+
+#import "std:collections"
+#import "std:io"
+#import "std:os"
+#import "std:testing/faults"
+
+// Other operations in the Stream domain use their io.Stream_Mode ordinal.
+REDIRECT_OPERATION :: u32(io.Stream_Mode.Destroy) + 1
+
+@(private)
+route :: proc(simulation: ^Simulation, kind: os.File_Kind) -> os.File_Kind {
+	#partial switch kind {
+	case .Stdin: return simulation.input_source
+	case .Stdout: return simulation.output_target
+	case .Stderr: return simulation.error_target
+	case:
+		return kind
+	}
+}
+
+@(private)
+valid_file :: proc "contextless" (kind: os.File_Kind) -> bool {
+	return kind == .Stdin || kind == .Stdout || kind == .Stderr || kind == .Null
+}
+
+@(private)
+stream_failure :: proc "contextless" (error: u32) -> bool {
+	return error == u32(io.Error.IO_Error) || error == u32(io.Error.Closed) || error == u32(io.Error.Out_Of_Memory)
+}
+
+// Route future calls, including from handles already made. A destination names the original capture or input.
+// Use os.stderr to route back to the separate stderr capture. Use os.null_file to discard bytes or return EOF.
+redirect :: proc(simulation: ^Simulation, stream, destination: os.File) -> io.Error {
+	if simulation == nil || simulation.variables.allocator.procedure == nil do return .Invalid_Argument
+	request := faults.Request {
+		operation = REDIRECT_OPERATION, domain = .Stream, handle = i64(stream.kind), options = u32(destination.kind),
+	}
+	action, accepted := faults.begin(simulation.fault_session, request)
+	if !accepted do return .IO_Error
+	status: io.Error
+	if action.kind != .None {
+		if action.kind != .Fail || !stream_failure(action.error) || action.count != 0 {
+			faults.reject_rule(simulation.fault_session)
+			return .Invalid_Argument
+		}
+		status = io.Error(action.error)
+	} else {
+		dest := destination.kind
+		if stream.kind == .Stdin && (dest == .Stdin || dest == .Null) {
+			simulation.input_source = dest
+		} else if (stream.kind == .Stdout || stream.kind == .Stderr) && (dest == .Stdout || dest == .Stderr || dest == .Null) {
+			if stream.kind == .Stdout do simulation.output_target = dest
+			else do simulation.error_target = dest
+		} else {
+			status = .Invalid_Argument
+		}
+	}
+	if !faults.finish(simulation.fault_session, request, action, {error = u32(status)}) do return .IO_Error
+	return status
+}
+
+// Borrow a read-only capture until the next write or destroy. Pass os.stdout or os.stderr for the original destination.
+captured :: proc(simulation: ^Simulation, destination: os.File) -> []u8 {
+	if destination.kind == .Stdout do return collections.array_to_slice(&simulation.output)
+	if destination.kind == .Stderr do return collections.array_to_slice(&simulation.errors)
+	return nil
+}
+
+@(private)
+transfer :: proc(simulation: ^Simulation, kind: os.File_Kind, mode: io.Stream_Mode, buffer: []u8) -> (count: int, error: io.Error) {
+	if !valid_file(kind) do return 0, .Closed
+	#partial switch mode {
+	case .Read, .Read_Byte:
+		if kind == .Null do return 0, .EOF if len(buffer) > 0 else .None
+		if kind != .Stdin do return 0, .Unsupported
+		return io.slice_reader_read(&simulation.input, buffer)
+	case .Write, .Write_Byte:
+		if kind == .Null do return len(buffer)
+		if kind == .Stdin do return 0, .Unsupported
+		target := &simulation.output if kind == .Stdout else &simulation.errors
+		if failure := collections.append_slice(target, buffer); failure != .None {
+			return 0, io.error_from_allocator(io.Error, failure)
+		}
+		return len(buffer)
+	case .Flush, .Close, .Destroy:
+		return 0
+	case:
+		return 0, .Unsupported
+	}
+}
+
+@(private)
+perform :: proc(
+	simulation: ^Simulation, file: os.File_Kind, mode: io.Stream_Mode, buffer: []u8,
+	offset: i64 = 0, whence: io.Seek_From = .Start,
+) -> (count: i64, error: io.Error) {
+	if simulation == nil || simulation.variables.allocator.procedure == nil do return 0, .Invalid_Argument
+	reading := mode == .Read || mode == .Read_Byte
+	writing := mode == .Write || mode == .Write_Byte
+	kind    := route(simulation, file)
+	request := faults.Request {
+		operation = u32(mode), domain = .Stream, handle = i64(file), length = i64(len(buffer)), options = u32(kind),
+	}
+	if writing do request.data = buffer
+	if reading && kind == .Stdin do request.offset = i64(simulation.input.position)
+	if mode == .Seek {
+		request.offset  = offset
+		request.options = u32(whence)
+	}
+	action, accepted := faults.begin(simulation.fault_session, request)
+	if !accepted do return 0, .IO_Error
+	portion := buffer
+	#partial switch action.kind {
+	case .None:
+	case .Short, .Partial_Failure:
+		// A scripted prefix must fit both the request and the input still available.
+		available := len(buffer) if writing && (kind == .Stdout || kind == .Stderr || kind == .Null) else 0
+		if reading && kind == .Stdin do available = io.slice_reader_remaining(&simulation.input)
+		if action.count <= 0 || action.count >= len(buffer) || action.count > available ||
+		(action.kind == .Short && action.error != 0) ||
+		(action.kind == .Partial_Failure && !stream_failure(action.error)) {
+			faults.reject_rule(simulation.fault_session)
+			return 0, .Invalid_Argument
+		}
+		portion = buffer[:action.count]
+	case .Fail:
+		if !stream_failure(action.error) || action.count != 0 {
+			faults.reject_rule(simulation.fault_session)
+			return 0, .Invalid_Argument
+		}
+	case:
+		faults.reject_rule(simulation.fault_session)
+		return 0, .Invalid_Argument
+	}
+	if action.kind == .Fail {
+		error = io.Error(action.error)
+	} else {
+		transferred, status := transfer(simulation, kind, mode, portion)
+		count = i64(transferred)
+		error = io.Error(action.error) if status == .None && action.kind == .Partial_Failure else status
+	}
+	received := buffer[:int(count)] if reading else nil
+	if !faults.finish(simulation.fault_session, request, action, {value = count, error = u32(error), data = received}) do return count, .IO_Error
+	return count, error
+}
+
+stdin :: proc(simulation: ^Simulation) -> io.Reader {
+	return io.stream_to_reader({data = simulation, procedure = proc(state: rawptr, mode: io.Stream_Mode, buffer: []u8,
+		offset: i64, whence: io.Seek_From) -> (i64, io.Error) {
+		return perform((^Simulation)(state), .Stdin, mode, buffer, offset, whence)
+	}})
+}
+
+stdout :: proc(simulation: ^Simulation) -> io.Writer {
+	return io.stream_to_writer({data = simulation, procedure = proc(state: rawptr, mode: io.Stream_Mode, buffer: []u8,
+		offset: i64, whence: io.Seek_From) -> (i64, io.Error) {
+		return perform((^Simulation)(state), .Stdout, mode, buffer, offset, whence)
+	}})
+}
+
+stderr :: proc(simulation: ^Simulation) -> io.Writer {
+	return io.stream_to_writer({data = simulation, procedure = proc(state: rawptr, mode: io.Stream_Mode, buffer: []u8,
+		offset: i64, whence: io.Seek_From) -> (i64, io.Error) {
+		return perform((^Simulation)(state), .Stderr, mode, buffer, offset, whence)
+	}})
+}
+
+@(private)
+os_status :: proc "contextless" (error: io.Error) -> os.Error {
+	#partial switch error {
+	case .None: return .None
+	case .EOF: return .EOF
+	case .Closed: return .Invalid_File
+	case .Unsupported: return .Unsupported
+	case .Invalid_Argument: return .Invalid_Argument
+	case .Out_Of_Memory: return .Out_Of_Memory
+	case:
+		return .IO_Error
+	}
+}
+
+// Accept the standard stream and null sentinels. A native file handle is invalid for this provider.
+read :: proc(simulation: ^Simulation, file: os.File, destination: []u8) -> (int, os.Error) {
+	count, error := perform(simulation, file.kind, .Read, destination)
+	return int(count), os_status(error)
+}
+
+write :: proc(simulation: ^Simulation, file: os.File, data: []u8) -> (int, os.Error) {
+	count, error := perform(simulation, file.kind, .Write, data)
+	return int(count), os_status(error)
+}
+
+write_string :: proc(simulation: ^Simulation, file: os.File, text: string) -> (int, os.Error) {
+	return write(simulation, file, transmute([]u8) text)
+}
