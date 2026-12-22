@@ -1,0 +1,332 @@
+#module service_filesystem_publication
+
+#import "std:bytes"
+#import "std:hash/blake3"
+#import "std:memory"
+#import "std:os"
+#import "std:storage/database"
+#import "std:testing"
+#import "std:testing/faults"
+#import "std:testing/simulation/filesystem"
+
+NAME :: "project.fmdb"
+SEED :: 147
+STAMP :: faults.Stamp {logical_time = 314, schedule = 9}
+
+Publication :: struct {
+	parent, suffix, child: []u8,
+	parent_pin, child_pin: [64]u8,
+}
+
+make_publication :: proc(test: ^testing.T, child_text: string = "child") -> (result: Publication, ok: bool) {
+	entries := database.Entry.[
+		{blake3.hash_string("parent key"), transmute([]u8) "parent"},
+		{blake3.hash_string("child key"), transmute([]u8) child_text},
+	]
+	result.parent, ok = database.encode(entries[:1], context.allocator)
+	if !testing.expect(test, ok) do return {}, false
+	result.parent_pin = blake3.digest_hex(blake3.hash_bytes(result.parent))
+	digest: blake3.Digest
+	result.suffix, digest, ok = database.append_generation(result.parent, string(result.parent_pin[:]), entries[:], context.allocator)
+	if !testing.expect(test, ok) do return {}, false
+	result.child_pin = blake3.digest_hex(digest)
+	result.child, ok = database.extend(result.parent, string(result.parent_pin[:]), entries[:], context.allocator)
+	if !testing.expect(test, ok) do return {}, false
+	return result, true
+}
+
+install :: proc(test: ^testing.T, disk: ^filesystem.Filesystem, data: []u8) -> bool {
+	handle, opened := filesystem.open(disk, NAME, {.Read, .Write, .Create, .Trunc})
+	if !testing.expect_value(test, opened, os.Error.None) do return false
+	defer _ = filesystem.close(disk, handle)
+	count, write_error := filesystem.write(disk, handle, data)
+	return testing.expect(test, count == len(data) && write_error == .None) &&
+	testing.expect_value(test, filesystem.sync(disk, handle), os.Error.None) &&
+	testing.expect_value(test, filesystem.sync_directory(disk), os.Error.None)
+}
+
+commit :: proc(disk: ^filesystem.Filesystem, publication: Publication, path := NAME) -> database.Commit_Error {
+	provider := filesystem.publication_io(disk)
+	return database.commit(path, publication.parent, publication.suffix, &provider)
+}
+
+expect_complete :: proc(test: ^testing.T, session: ^faults.Session, expected_position: int, expected_status := faults.Status.OK) {
+	status, position := faults.complete(session)
+	testing.expect_value(test, status, expected_status)
+	testing.expect_value(test, position, expected_position)
+}
+
+// A damaged physical suffix can contain the pinned parent without authenticating the whole file.
+reopen :: proc(test: ^testing.T, disk: ^filesystem.Filesystem, fixture: Publication, expected: []u8) {
+	disk.fault_session = nil
+	if !testing.expect_value(test, filesystem.crash(disk), os.Error.None) do return
+	durable, present := filesystem.durable_bytes(disk, NAME)
+	if !testing.expect(test, present && bytes.equal(durable, expected)) do return
+	handle, opened := filesystem.open(disk, NAME)
+	if !testing.expect_value(test, opened, os.Error.None) do return
+	defer _ = filesystem.close(disk, handle)
+	length, sized := filesystem.file_size(disk, handle)
+	if !testing.expect(test, sized == .None && length == i64(len(expected))) do return
+	image, allocated := memory.make_slice(u8, int(length), context.allocator)
+	if !testing.expect_value(test, allocated, memory.Allocator_Error.None) do return
+	defer memory.free_slice(image, context.allocator)
+	count, read := filesystem.read(disk, handle, image)
+	if !testing.expect(test, read == .None && count == len(expected) && bytes.equal(image, expected)) do return
+	complete := len(expected) == len(fixture.child)
+	pin      := fixture.child_pin if complete else fixture.parent_pin
+	index, valid := database.open_indexed(image, string(pin[:]), context.allocator)
+	if !testing.expect_value(test, valid, complete || len(expected) == len(fixture.parent)) do return
+	if !valid {
+		prefix, recovered := database.recover(image, string(pin[:]))
+		if !testing.expect(test, recovered && bytes.equal(prefix, fixture.parent)) do return
+		index, valid = database.open_indexed(prefix, string(pin[:]), context.allocator)
+		if !testing.expect(test, valid) do return
+	}
+	defer database.destroy_indexed(&index, context.allocator)
+	testing.expect_value(test, len(index.entries), 2 if complete else 1)
+	testing.expect_value(test, string(index.entries[0].data), "parent")
+	if complete do testing.expect_value(test, string(index.entries[1].data), "child")
+}
+
+record_publication :: proc(test: ^testing.T, fixture: Publication, trace: ^faults.Trace) -> bool {
+	disk := filesystem.make(context.allocator)
+	defer filesystem.destroy(&disk)
+	if !install(test, &disk, fixture.parent) do return false
+	session := faults.Session {recording = trace, seed = SEED, stamp = STAMP}
+	disk.fault_session = &session
+	if !testing.expect_value(test, commit(&disk, fixture), database.Commit_Error.None) do return false
+	expect_complete(test, &session, 9)
+	reopen(test, &disk, fixture, fixture.child)
+	replayed := filesystem.make(context.allocator)
+	defer filesystem.destroy(&replayed)
+	if !install(test, &replayed, fixture.parent) do return false
+	replay := faults.Session {replay = trace, seed = SEED, stamp = STAMP}
+	replayed.fault_session = &replay
+	if !testing.expect_value(test, commit(&replayed, fixture), database.Commit_Error.None) do return false
+	expect_complete(test, &replay, 9)
+	reopen(test, &replayed, fixture, fixture.child)
+	return !testing.failed(test)
+}
+
+@(test)
+faults_and_crashes_at_every_publication_operation :: proc(test: ^testing.T) {
+	fixture, made := make_publication(test)
+	if !made do return
+	baseline := faults.make(context.allocator, SEED)
+	defer faults.destroy(&baseline)
+	if !record_publication(test, fixture, &baseline) do return
+	operations := filesystem.Operation.[.Open, .Lock, .Size, .Read, .Write, .Sync, .Write, .Sync, .Close]
+	for event, position in faults.events(&baseline) {
+		if !testing.expect_value(test, event.request.operation, u32(operations[position])) do return
+		for kind in faults.Action_Kind.[.Fail, .Crash] {
+			disk := filesystem.make(context.allocator)
+			defer filesystem.destroy(&disk)
+			if !install(test, &disk, fixture.parent) do return
+			trace := faults.make(context.allocator, SEED)
+			defer faults.destroy(&trace)
+			rules := faults.Rule.[{position, event.request.operation, {kind, u32(os.Error.IO_Error), 0}}]
+			run := faults.Session {recording = &trace, rules = rules[:], seed = SEED, stamp = STAMP}
+			disk.fault_session = &run
+			expected_error := database.Commit_Error.Open
+			if position == 1 do expected_error = .Busy
+			if position >= 4 do expected_error = .Recovery_Required if kind == .Crash else .Write
+			if position == 8 do expected_error = .None
+			if !testing.expect_value(test, commit(&disk, fixture), expected_error) do return
+			events := faults.events(&trace)
+			expect_complete(test, &run, len(events))
+			expected := fixture.parent
+			if kind == .Crash && (position == 6 || position == 7) do expected = fixture.child[:len(fixture.child) - 4]
+			if position == 8 do expected = fixture.child
+			reopen(test, &disk, fixture, expected)
+
+			replayed := filesystem.make(context.allocator)
+			defer filesystem.destroy(&replayed)
+			if !install(test, &replayed, fixture.parent) do return
+			replay := faults.Session {replay = &trace, seed = SEED, stamp = STAMP}
+			replayed.fault_session = &replay
+			if !testing.expect_value(test, commit(&replayed, fixture), expected_error) do return
+			expect_complete(test, &replay, len(events))
+			reopen(test, &replayed, fixture, expected)
+		}
+	}
+}
+
+@(test)
+short_write_retries_and_partial_write_rollback_can_fail :: proc(test: ^testing.T) {
+	fixture, made := make_publication(test)
+	if !made do return
+	disk := filesystem.make(context.allocator)
+	defer filesystem.destroy(&disk)
+	if !install(test, &disk, fixture.parent) do return
+	trace := faults.make(context.allocator, SEED)
+	defer faults.destroy(&trace)
+	rules := faults.Rule.[
+		{4, u32(filesystem.Operation.Write), {.Short, 0, 7}},
+		{7, u32(filesystem.Operation.Write), {.Partial_Failure, u32(os.Error.IO_Error), 2}},
+		{9, u32(filesystem.Operation.Sync), {.Fail, u32(os.Error.IO_Error), 0}},
+	]
+	run := faults.Session {recording = &trace, rules = rules[:], seed = SEED, stamp = STAMP}
+	disk.fault_session = &run
+	testing.expect_value(test, commit(&disk, fixture), database.Commit_Error.Recovery_Required)
+	expect_complete(test, &run, 11)
+	events := faults.events(&trace)
+	if !testing.expect_value(test, len(events), 11) do return
+	testing.expect_value(test, events[4].outcome.value, i64(7))
+	testing.expect_value(test, events[5].request.offset, i64(len(fixture.parent) + 7))
+	testing.expect(test, bytes.equal(events[5].request.data, fixture.suffix[7:len(fixture.suffix) - 4]))
+	testing.expect_value(test, events[7].outcome.value, i64(2))
+	testing.expect_value(test, events[7].outcome.error, u32(os.Error.IO_Error))
+	testing.expect_value(test, events[8].request.operation, u32(filesystem.Operation.Truncate))
+	testing.expect_value(test, events[8].outcome.error, u32(os.Error.None))
+	reopen(test, &disk, fixture, fixture.child[:len(fixture.child) - 4])
+	testing.expect_value(test, commit(&disk, fixture), database.Commit_Error.Changed)
+
+	file, opened := filesystem.open(&disk, NAME, {.Read, .Write})
+	if !testing.expect_value(test, opened, os.Error.None) do return
+	testing.expect_value(test, filesystem.truncate(&disk, file, i64(len(fixture.parent))), os.Error.None)
+	testing.expect_value(test, filesystem.sync(&disk, file), os.Error.None)
+	testing.expect_value(test, filesystem.close(&disk, file), os.Error.None)
+	testing.expect_value(test, commit(&disk, fixture), database.Commit_Error.None)
+	reopen(test, &disk, fixture, fixture.child)
+
+	replayed := filesystem.make(context.allocator)
+	defer filesystem.destroy(&replayed)
+	if !install(test, &replayed, fixture.parent) do return
+	replay := faults.Session {replay = &trace, seed = SEED, stamp = STAMP}
+	replayed.fault_session = &replay
+	testing.expect_value(test, commit(&replayed, fixture), database.Commit_Error.Recovery_Required)
+	expect_complete(test, &replay, 11)
+	reopen(test, &replayed, fixture, fixture.child[:len(fixture.child) - 4])
+}
+
+@(test)
+exact_replay_rejects_changes_and_unused_events :: proc(test: ^testing.T) {
+	fixture, made := make_publication(test)
+	if !made do return
+	other, other_made := make_publication(test, "other")
+	if !other_made do return
+	trace := faults.make(context.allocator, SEED)
+	defer faults.destroy(&trace)
+	if !record_publication(test, fixture, &trace) do return
+	for variant in 0..<5 {
+		disk := filesystem.make(context.allocator)
+		defer filesystem.destroy(&disk)
+		if variant == 1 {
+			bad, error := bytes.clone(fixture.parent, context.allocator)
+			if !testing.expect_value(test, error, memory.Allocator_Error.None) do return
+			defer memory.free_slice(bad, context.allocator)
+			bad[len(bad) - 9] += 1
+			if !install(test, &disk, bad) do return
+		} else {
+			if !install(test, &disk, fixture.parent) do return
+		}
+		replay := faults.Session {replay = &trace, seed = SEED, stamp = STAMP}
+		disk.fault_session = &replay
+		switch variant {
+		case 0:
+			testing.expect_value(test, commit(&disk, other), database.Commit_Error.Recovery_Required)
+			expect_complete(test, &replay, 4, .Request_Diverged)
+			reopen(test, &disk, fixture, fixture.parent)
+		case 1:
+			testing.expect_value(test, commit(&disk, fixture), database.Commit_Error.Open)
+			expect_complete(test, &replay, 3, .Outcome_Diverged)
+		case 2:
+			_, opened := filesystem.open(&disk, NAME, {.Read, .Write})
+			testing.expect_value(test, opened, os.Error.None)
+			expect_complete(test, &replay, 1, .Unused_Events)
+		case 3:
+			replay.stamp.schedule += 1
+			testing.expect_value(test, commit(&disk, fixture), database.Commit_Error.Open)
+			expect_complete(test, &replay, 0, .Request_Diverged)
+		case 4:
+			replay.seed += 1
+			testing.expect_value(test, commit(&disk, fixture), database.Commit_Error.Open)
+			expect_complete(test, &replay, 0, .Request_Diverged)
+		}
+	}
+}
+
+@(test)
+publication_fault_at_operation_147_and_cleanup :: proc(test: ^testing.T) {
+	fixture, made := make_publication(test)
+	if !made do return
+	trace := faults.make(context.allocator, SEED)
+	defer faults.destroy(&trace)
+	rules := faults.Rule.[
+		{146, u32(filesystem.Operation.Write), {.Partial_Failure, u32(os.Error.IO_Error), 5}},
+		{147, u32(filesystem.Operation.Truncate), {.Fail, u32(os.Error.Permission_Denied), 0}},
+	]
+	for replay in bool.[false, true] {
+		disk := filesystem.make(context.allocator)
+		defer filesystem.destroy(&disk)
+		if !install(test, &disk, fixture.parent) do return
+		file, opened := filesystem.open(&disk, NAME)
+		if !testing.expect_value(test, opened, os.Error.None) do return
+		run := faults.Session {seed = SEED}
+		if replay do run.replay = &trace
+		else do run.recording, run.rules = &trace, rules[:]
+		disk.fault_session = &run
+		for position in 0..<141 {
+			run.stamp = {i64(position), u64(position % 2)}
+			length, error := filesystem.file_size(&disk, file)
+			if !testing.expect(test, length == i64(len(fixture.parent)) && error == .None) do return
+		}
+		if !testing.expect_value(test, filesystem.close(&disk, file), os.Error.None) do return
+		run.stamp = STAMP
+		testing.expect_value(test, commit(&disk, fixture), database.Commit_Error.Recovery_Required)
+		expect_complete(test, &run, 149)
+		events := faults.events(&trace)
+		if !testing.expect_value(test, len(events), 149) do return
+		testing.expect_value(test, events[146].outcome.value, i64(5))
+		testing.expect_value(test, events[147].outcome.error, u32(os.Error.Permission_Denied))
+		testing.expect_value(test, events[148].request.operation, u32(filesystem.Operation.Close))
+		reopen(test, &disk, fixture, fixture.parent)
+		testing.expect_value(test, commit(&disk, fixture), database.Commit_Error.None)
+	}
+}
+
+@(test)
+indexed_publication_uses_same_durability_protocol :: proc(test: ^testing.T) {
+	fixture, made := make_publication(test)
+	if !made do return
+	disk := filesystem.make(context.allocator)
+	defer filesystem.destroy(&disk)
+	if !install(test, &disk, fixture.parent) do return
+	file, opened := filesystem.open(&disk, NAME, {.Read, .Write})
+	if !testing.expect_value(test, opened, os.Error.None) do return
+	if !testing.expect(test, filesystem.try_lock_exclusive(&disk, file)) do return
+	testing.expect_value(test, commit(&disk, fixture), database.Commit_Error.Busy)
+	index, verified := database.open_indexed(fixture.parent, string(fixture.parent_pin[:]), context.allocator)
+	if !testing.expect(test, verified) do return
+	defer database.destroy_indexed(&index, context.allocator)
+	provider := filesystem.publication_io(&disk)
+	testing.expect_value(test, database.commit_indexed(file, &index, fixture.suffix, &provider), database.Commit_Error.None)
+	testing.expect_value(test, database.commit_indexed(file, &index, fixture.suffix, &provider), database.Commit_Error.Changed)
+	testing.expect_value(test, filesystem.close(&disk, file), os.Error.None)
+	reopen(test, &disk, fixture, fixture.child)
+}
+
+@(test)
+quota_partially_writes_last_word_before_durable_rollback :: proc(test: ^testing.T) {
+	fixture, made := make_publication(test)
+	if !made do return
+	disk := filesystem.make(context.allocator, len(fixture.child) - 2)
+	defer filesystem.destroy(&disk)
+	if !install(test, &disk, fixture.parent) do return
+	trace := faults.make(context.allocator)
+	defer faults.destroy(&trace)
+	run := faults.Session {recording = &trace}
+	disk.fault_session = &run
+	if !testing.expect_value(test, commit(&disk, fixture), database.Commit_Error.Write) do return
+	expect_complete(test, &run, 10)
+	events := faults.events(&trace)
+	if !testing.expect_value(test, len(events), 10) do return
+	testing.expect_value(test, events[6].request.operation, u32(filesystem.Operation.Write))
+	testing.expect_value(test, events[6].request.length, i64(4))
+	testing.expect_value(test, events[6].outcome.value, i64(2))
+	testing.expect_value(test, events[6].outcome.error, u32(os.Error.IO_Error))
+	reopen(test, &disk, fixture, fixture.parent)
+	disk.capacity = len(fixture.child)
+	testing.expect_value(test, commit(&disk, fixture), database.Commit_Error.None)
+	reopen(test, &disk, fixture, fixture.child)
+}

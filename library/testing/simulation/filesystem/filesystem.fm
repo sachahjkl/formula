@@ -1,0 +1,352 @@
+#module filesystem
+
+#import "std:collections"
+#import "std:io"
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+#import "std:testing/faults"
+
+Operation :: enum u32 {
+	Open,
+	Close,
+	Lock,
+	Size,
+	Read,
+	Write,
+	Seek,
+	Sync,
+	Truncate,
+	Rename,
+	Remove,
+	Sync_Directory,
+	Crash,
+	Set_Read_Only,
+}
+
+@(private)
+File_State :: struct {
+	path, durable_path: string,
+	live, durable: collections.Array(u8),
+	read_only: bool,
+	lock: i32,
+	references: int,
+}
+
+@(private)
+Handle :: struct {
+	number: i32,
+	index: int,
+	offset: i64,
+	flags: os.File_Flags,
+}
+
+// An isolated directory of regular files. Paths compare byte for byte.
+// The quota limits the total live file bytes. A file sync does not publish a name.
+// Use one caller or serialize a deterministic schedule of callers.
+Filesystem :: struct {
+	capacity: int,
+	fault_session: ^faults.Session,
+	@(private) allocator: Allocator,
+	@(private) files: collections.Array(File_State),
+	@(private) handles: collections.Array(Handle),
+	@(private) names: collections.Array(string),
+	@(private) next_handle: i32,
+	@(private) used: int,
+}
+
+make :: proc(allocator: Allocator, capacity := int(0x7fff_ffff_ffff_ffff)) -> Filesystem {
+	return {
+		capacity = max(capacity, 0), allocator = allocator,
+		files = {.allocator}, handles = {.allocator}, names = {.allocator}, next_handle = 1,
+	}
+}
+
+destroy :: proc(disk: ^Filesystem) {
+	for &file in collections.array_to_slice(&disk.files) {
+		collections.array_destroy(&file.live)
+		collections.array_destroy(&file.durable)
+	}
+	for name in collections.array_to_slice(&disk.names) do memory.free_slice(transmute([]u8) name, disk.allocator)
+	collections.array_destroy(&disk.names)
+	collections.array_destroy(&disk.files)
+	collections.array_destroy(&disk.handles)
+	disk^ = {}
+}
+
+@(private)
+find_file :: proc(disk: ^Filesystem, path: string, durable := false) -> int {
+	if len(path) == 0 do return -1
+	for file, index in collections.array_to_slice(&disk.files) {
+		if path == (file.durable_path if durable else file.path) do return index
+	}
+	return -1
+}
+
+@(private)
+save_name :: proc(disk: ^Filesystem, path: string) -> (string, os.Error) {
+	for name in collections.array_to_slice(&disk.names) {
+		if name == path do return name, .None
+	}
+	name, error := strings.clone(path, disk.allocator)
+	if error != .None do return "", .Out_Of_Memory
+	if collections.array_append(&disk.names, name) != .None {
+		memory.free_slice(transmute([]u8) name, disk.allocator)
+		return "", .Out_Of_Memory
+	}
+	return name, .None
+}
+
+@(private)
+reclaim :: proc(disk: ^Filesystem, file: ^File_State) {
+	if file.path != "" || file.durable_path != "" || file.references != 0 do return
+	disk.used -= file.live.count
+	collections.array_destroy(&file.live)
+	collections.array_destroy(&file.durable)
+	file^ = {}
+}
+
+@(private)
+restore :: proc(disk: ^Filesystem) {
+	disk.handles.count = 0
+	disk.used          = 0
+	for &file in collections.array_to_slice(&disk.files) {
+		file.lock       = 0
+		file.references = 0
+		file.path       = file.durable_path
+		// Sync reserves the durable bytes in an allocation that live never shrinks.
+		file.live.count = file.durable.count
+		_ = copy(collections.array_to_slice(&file.live), collections.array_to_slice(&file.durable))
+		disk.used += file.live.count
+		reclaim(disk, &file)
+	}
+}
+
+@(private)
+find_handle :: proc(disk: ^Filesystem, number: i64) -> int {
+	if number <= 0 do return -1
+	for handle, index in collections.array_to_slice(&disk.handles) {
+		if i64(handle.number) == number do return index
+	}
+	return -1
+}
+
+@(private)
+request_for :: proc(disk: ^Filesystem, operation: Operation, file: os.File) -> faults.Request {
+	number := -i64(file.descriptor) if file.kind == .Handle && file.handle == rawptr(disk) else 0
+	return {operation = u32(operation), handle = number}
+}
+
+@(private)
+open_file :: proc(disk: ^Filesystem, path: string, flags: os.File_Flags) -> (i64, os.Error) {
+	allowed: os.File_Flags = {.Read, .Write, .Create, .Trunc, .Excl}
+	create := .Create in flags
+	write  := .Write in flags
+	trunc  := .Trunc in flags
+	exclusive := .Excl in flags
+	if path == "" || flags & allowed != flags || (!(.Read in flags) && !write) ||
+	((create || trunc) && !write) || (exclusive && !create) do return 0, .Invalid_Argument
+	index := find_file(disk, path)
+	if index < 0 && !create do return 0, .Not_Found
+	if index >= 0 {
+		if exclusive do return 0, .Already_Exists
+		if disk.files.data[index].read_only && write do return 0, .Permission_Denied
+	}
+	if disk.next_handle == 0x7fff_ffff ||
+	collections.array_reserve(&disk.handles, disk.handles.count + 1) != .None do return 0, .Out_Of_Memory
+	if index < 0 {
+		name, error := save_name(disk, path)
+		if error != .None do return 0, error
+		for file, slot in collections.array_to_slice(&disk.files) {
+			if file.path != "" || file.durable_path != "" || file.references != 0 do continue
+			index = slot
+			break
+		}
+		if index < 0 {
+			index = disk.files.count
+			if collections.array_append(&disk.files, File_State {}) != .None do return 0, .Out_Of_Memory
+		}
+		disk.files.data[index] = {
+			path = name, live = {allocator = disk.allocator}, durable = {allocator = disk.allocator},
+		}
+	}
+	file := &disk.files.data[index]
+	if trunc {
+		disk.used -= file.live.count
+		file.live.count = 0
+	}
+	number := disk.next_handle
+	disk.next_handle += 1
+	_ = collections.array_append(&disk.handles, Handle {number, index, 0, flags})
+	file.references += 1
+	return i64(number), .None
+}
+
+@(private)
+change_name :: proc(disk: ^Filesystem, request: faults.Request, operation: Operation) -> os.Error {
+	index := find_file(disk, request.path)
+	if index < 0 do return .Not_Found
+	file := &disk.files.data[index]
+	switch operation {
+	case .Set_Read_Only:
+		file.read_only = request.options != 0
+	case .Remove:
+		file.path = ""
+		reclaim(disk, file)
+	case .Rename:
+		if request.target == "" do return .Invalid_Argument
+		if request.target == request.path do return .None
+		name, error := save_name(disk, request.target)
+		if error != .None do return error
+		target := find_file(disk, name)
+		if target >= 0 {
+			replaced := &disk.files.data[target]
+			replaced.path = ""
+			reclaim(disk, replaced)
+		}
+		file.path = name
+	case:
+		return .Unsupported
+	}
+	return .None
+}
+
+@(private)
+resize :: proc(disk: ^Filesystem, file: ^File_State, length: int) -> os.Error {
+	previous := file.live.count
+	if length > previous {
+		if length - previous > disk.capacity - disk.used do return .IO_Error
+		if collections.array_reserve(&file.live, length) != .None do return .Out_Of_Memory
+		memory.zero_slice(file.live.data[previous:length])
+	}
+	file.live.count = length
+	disk.used += length - previous
+	return .None
+}
+
+@(private)
+write_bytes :: proc(disk: ^Filesystem, file: ^File_State, handle: ^Handle, source: []u8) -> (i64, os.Error) {
+	if !(.Write in handle.flags) || file.read_only do return 0, .Permission_Denied
+	if len(source) == 0 do return 0, .None
+	limit := file.live.count + max(disk.capacity - disk.used, 0)
+	if handle.offset >= i64(limit) do return 0, .IO_Error
+	offset := int(handle.offset)
+	count  := min(len(source), limit - offset)
+	error  := resize(disk, file, max(file.live.count, offset + count))
+	if error != .None do return 0, error
+	_ = copy(file.live.data[offset:offset + count], source[:count])
+	handle.offset += i64(count)
+	return i64(count), .None if count == len(source) else .IO_Error
+}
+
+@(private)
+operate_handle :: proc(disk: ^Filesystem, operation: Operation, request: faults.Request, destination, source: []u8) -> (i64, os.Error) {
+	slot := find_handle(disk, request.handle)
+	if slot < 0 do return 0, .Invalid_File
+	handle := &disk.handles.data[slot]
+	file   := &disk.files.data[handle.index]
+	switch operation {
+	case .Close:
+		if file.lock == handle.number do file.lock = 0
+		file.references -= 1
+		disk.handles.count -= 1
+		disk.handles.data[slot] = disk.handles.data[disk.handles.count]
+		reclaim(disk, file)
+	case .Lock:
+		if file.lock != 0 && file.lock != handle.number do return 0, .IO_Error
+		file.lock = handle.number
+	case .Size:
+		return i64(file.live.count), .None
+	case .Read:
+		if !(.Read in handle.flags) do return 0, .Permission_Denied
+		if len(destination) == 0 do return 0, .None
+		if handle.offset >= i64(file.live.count) do return 0, .EOF
+		offset := int(handle.offset)
+		count  := copy(destination, file.live.data[offset:file.live.count])
+		handle.offset += i64(count)
+		return i64(count), .None
+	case .Write:
+		return write_bytes(disk, file, handle, source)
+	case .Seek:
+		base: i64
+		switch io.Seek_From(request.options) {
+		case .Start:
+		case .Current: base = handle.offset
+		case .End:     base = i64(file.live.count)
+		case:         return 0, .Invalid_Argument
+		}
+		if request.offset < -base || request.offset > 0x7fff_ffff_ffff_ffff - base do return 0, .Invalid_Argument
+		handle.offset = base + request.offset
+		return handle.offset, .None
+	case .Sync:
+		if collections.array_reserve(&file.durable, file.live.count) != .None do return 0, .Out_Of_Memory
+		file.durable.count = file.live.count
+		_ = copy(collections.array_to_slice(&file.durable), collections.array_to_slice(&file.live))
+	case .Truncate:
+		if !(.Write in handle.flags) || file.read_only do return 0, .Permission_Denied
+		if request.length < 0 do return 0, .Invalid_Argument
+		return 0, resize(disk, file, int(request.length))
+	case:
+		return 0, .Unsupported
+	}
+	return 0, .None
+}
+
+@(private)
+operate :: proc(disk: ^Filesystem, operation: Operation, request: faults.Request, destination, source: []u8) -> (i64, os.Error) {
+	switch operation {
+	case .Open:
+		return open_file(disk, request.path, transmute(os.File_Flags) request.options)
+	case .Remove, .Rename, .Set_Read_Only:
+		return 0, change_name(disk, request, operation)
+	case .Sync_Directory:
+		for &file in collections.array_to_slice(&disk.files) {
+			file.durable_path = file.path
+			reclaim(disk, &file)
+		}
+	case .Crash:
+		restore(disk)
+	case:
+		return operate_handle(disk, operation, request, destination, source)
+	}
+	return 0, .None
+}
+
+@(private)
+perform :: proc(disk: ^Filesystem, request: faults.Request, destination: []u8 = nil) -> (i64, os.Error) {
+	if disk.allocator.procedure == nil do return 0, .Invalid_Argument
+	operation := Operation(request.operation)
+	action, ok := faults.begin(disk.fault_session, request)
+	if !ok do return 0, .IO_Error
+	source := request.data
+	target := destination
+	status: os.Error
+	value: i64
+	switch action.kind {
+	case .None:
+		value, status = operate(disk, operation, request, destination, source)
+	case .Fail:
+		if action.error == 0 || action.error > u32(os.Error.Out_Of_Memory) {
+			faults.reject_rule(disk.fault_session)
+			return 0, .Invalid_Argument
+		}
+		status = os.Error(action.error)
+	case .Crash:
+		restore(disk)
+		status = .IO_Error
+	case .Short, .Partial_Failure:
+		if (operation != .Write && operation != .Read) || action.count < 0 ||
+		i64(action.count) >= request.length || (action.kind == .Partial_Failure &&
+		(action.error == 0 || action.error > u32(os.Error.Out_Of_Memory))) {
+			faults.reject_rule(disk.fault_session)
+			return 0, .Invalid_Argument
+		}
+		if operation == .Write do source = source[:action.count]
+		else do target = destination[:action.count]
+		value, status = operate(disk, operation, request, target, source)
+		if status == .None && action.kind == .Partial_Failure do status = os.Error(action.error)
+	}
+	data := destination[:int(value)] if operation == .Read else nil
+	if !faults.finish(disk.fault_session, request, action, {value, u32(status), data}) do return 0, .IO_Error
+	return value, status
+}

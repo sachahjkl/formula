@@ -6,6 +6,9 @@
 
 #import "std:memory"
 #import "std:os"
+#import "std:temporal"
+#import "std:temporal/clock"
+trace_records :: #import "std:trace"
 #import "../checker"
 #import "../codegen"
 #import "../trace"
@@ -15,9 +18,9 @@ MEASURE_PHASE_THREAD :: u32(1)
 
 // Records a whole phase of the measure.
 @(private = "file")
-measure_phase :: proc(streams: Streams, phase: trace.Phase, start: i64, end: i64, count: int) {
+measure_phase :: proc(streams: Streams, phase: trace.Phase, start: temporal.Monotonic_Instant, end: temporal.Monotonic_Instant, count: int) {
 	result := trace.Phase_Result {.phase, .count}
-	trace.complete(streams.trace, .Phase, trace.Tick(start), trace.Tick(end - start), &result, MEASURE_PHASE_THREAD)
+	trace.complete(streams.trace, .Phase, trace.Tick(start), trace.Tick(temporal.monotonic_elapsed(start, end)), &result, MEASURE_PHASE_THREAD)
 }
 
 // Records a part of the generation of a procedure.
@@ -30,39 +33,79 @@ measure_part :: proc(streams: Streams, part: trace.Part, start: i64, end: i64, t
 // Measures a build of `<file|dir>`: its phases (init, load, check, generate), its check steps, and the
 // generation of each procedure with its parts when a sink reads them.
 command_measure :: proc(arena: ^memory.Arena, target_path: string, settings: ^Compile_Settings, streams: Streams) -> int {
-	build   := trace.Build {root = target_path, mode = mode_name(settings), target = target_name(settings), threads = threads_of(settings), measure = true}
-	started := trace.begin(streams.trace, .Build, &build)
-	// The timeline starts where the span of the measure starts.
-	t_init0     := i64(started) if started != 0 else os.monotonic_nanoseconds()
+	source: clock.Real_Clock
+	return measure_build(arena, target_path, settings, streams, &source, nil, true)
+}
+
+// Measures the build and its phases with the caller's monotonic reader.
+// Fine-grained checker and code generation spans use the host clock and are only available through command_measure.
+command_measure_with_clock :: proc(arena: ^memory.Arena, target_path: string, settings: ^Compile_Settings, streams: Streams, source: ^$Clock, read_clock: proc(^Clock) -> temporal.Monotonic_Instant) -> int {
+	return measure_build(arena, target_path, settings, streams, source, read_clock, false)
+}
+
+@(private = "file")
+measure_monotonic :: proc(source: ^$Clock, read_clock: proc(^Clock) -> temporal.Monotonic_Instant, $native_clock: bool) -> temporal.Monotonic_Instant #force_inline {
+	#if native_clock {
+		return clock.monotonic(source)
+	} else {
+		return read_clock(source)
+	}
+}
+
+@(private = "file")
+measure_build :: proc(arena: ^memory.Arena, target_path: string, settings: ^Compile_Settings, streams: Streams, source: ^$Clock, read_clock: proc(^Clock) -> temporal.Monotonic_Instant, $native_clock: bool) -> int {
+	read_build := trace.reads(streams.trace, .Build)
+	read_phases := trace.reads(streams.trace, .Phase)
+	started: temporal.Monotonic_Instant
+	if read_build || read_phases do started = measure_monotonic(source, read_clock, native_clock)
+	build_kind := u8(trace.Kind.Build)
+	if read_build {
+		build := trace.Build {root = target_path, mode = mode_name(settings), target = target_name(settings), threads = threads_of(settings), measure = true}
+		trace_records.trace_record(streams.trace, {phase = .Begin, kind = build_kind, start = trace.Tick(started), fields = &build})
+	}
+	result := trace.Build_Result {root = target_path, stopped = .Init}
+	defer {
+		if read_build {
+			finished := measure_monotonic(source, read_clock, native_clock)
+			duration := temporal.monotonic_elapsed(started, finished)
+			trace_records.trace_record(streams.trace, {phase = .End, kind = build_kind, start = trace.Tick(started), duration = trace.Tick(duration), fields = &result})
+		}
+	}
+
 	program, ok := checker.program_create(arena)
-	t_init1     := os.monotonic_nanoseconds()
 	if !ok do return 1
+	init_end: temporal.Monotonic_Instant
+	if read_phases do init_end = measure_monotonic(source, read_clock, native_clock)
 	apply_cli_options(&program, settings)
 	program.demand_driven = true
-	result := trace.Build_Result {root = target_path, stopped = .Load}
+	result.stopped = .Load
 
-	t_load0 := os.monotonic_nanoseconds()
+	load_start: temporal.Monotonic_Instant
+	if read_phases do load_start = measure_monotonic(source, read_clock, native_clock)
 	if !checker.load_program(&program, target_path) {
 		result.errors, result.warnings, result.internal_errors = report_errors(streams, &program, report_command(arena, settings, target_path))
-		trace.end(streams.trace, .Build, started, &result)
 		return 1
 	}
-	t_load1 := os.monotonic_nanoseconds()
+	load_end: temporal.Monotonic_Instant
+	if read_phases do load_end = measure_monotonic(source, read_clock, native_clock)
 
 	check_steps: ^checker.Check_Steps
-	if trace.reads(streams.trace, .Check_Pass) {
-		check_steps, _ = memory.arena_allocate(arena, checker.Check_Steps)
-		if check_steps != nil do program.timing_clock = os.monotonic_nanoseconds
+	#if native_clock {
+		if trace.reads(streams.trace, .Check_Pass) {
+			check_steps, _ = memory.arena_allocate(arena, checker.Check_Steps)
+			if check_steps != nil do program.timing_clock = os.monotonic_nanoseconds
+		}
 	}
-	t_chk0 := os.monotonic_nanoseconds()
+	check_start: temporal.Monotonic_Instant
+	if read_phases do check_start = measure_monotonic(source, read_clock, native_clock)
 	closed_executable := settings.target == .Linux || settings.target == .Windows
 	if !checker.check_program(&program, check_steps, closed_executable) {
 		result.stopped = .Check
 		result.errors, result.warnings, result.internal_errors = report_errors(streams, &program, report_command(arena, settings, target_path))
-		trace.end(streams.trace, .Build, started, &result)
 		return 1
 	}
-	t_chk1 := os.monotonic_nanoseconds()
+	check_end: temporal.Monotonic_Instant
+	if read_phases do check_end = measure_monotonic(source, read_clock, native_clock)
 
 	if program.entry_symbol == 0 {
 		for sid := u32(1); sid < program.symbol_count; sid += 1 {
@@ -74,11 +117,14 @@ command_measure :: proc(arena: ^memory.Arena, target_path: string, settings: ^Co
 		}
 	}
 	// The code generator writes the span of each procedure into its slot, one writer each, only when a sink reads them.
-	if trace.reads(streams.trace, .Procedure) {
-		raw_spans, spans_ok := memory.arena_allocate_bytes(arena, int(program.symbol_count) * size_of(checker.Procedure_Span), align_of(checker.Procedure_Span))
-		if spans_ok do program.procedure_spans = ([^]checker.Procedure_Span)(raw_data(raw_spans))[:program.symbol_count]
+	#if native_clock {
+		if trace.reads(streams.trace, .Procedure) || trace.reads(streams.trace, .Procedure_Part) {
+			raw_spans, spans_ok := memory.arena_allocate_bytes(arena, int(program.symbol_count) * size_of(checker.Procedure_Span), align_of(checker.Procedure_Span))
+			if spans_ok do program.procedure_spans = ([^]checker.Procedure_Span)(raw_data(raw_spans))[:program.symbol_count]
+		}
 	}
-	t_gen0 := os.monotonic_nanoseconds()
+	generate_start: temporal.Monotonic_Instant
+	if read_phases do generate_start = measure_monotonic(source, read_clock, native_clock)
 	if program.entry_symbol != 0 {
 		tmp_path := make_temp_bin_path(arena, "measure", 0)
 		gen_ok   := false
@@ -91,17 +137,18 @@ command_measure :: proc(arena: ^memory.Arena, target_path: string, settings: ^Co
 		if !gen_ok {
 			result.stopped = .Generate
 			if program_failed(&program) do result.errors, result.warnings, result.internal_errors = report_errors(streams, &program, report_command(arena, settings, target_path))
-			trace.end(streams.trace, .Build, started, &result)
 			return 1
 		}
 	}
-	t_gen1 := os.monotonic_nanoseconds()
-
-	measure_phase(streams, .Init, t_init0, t_init1, 0)
-	measure_phase(streams, .Load, t_load0, t_load1, loaded_file_count(&program))
-	measure_phase(streams, .Check, t_chk0, t_chk1, 0)
+	generate_end: temporal.Monotonic_Instant
+	if read_phases {
+		generate_end = measure_monotonic(source, read_clock, native_clock)
+		measure_phase(streams, .Init, started, init_end, 0)
+		measure_phase(streams, .Load, load_start, load_end, loaded_file_count(&program))
+		measure_phase(streams, .Check, check_start, check_end, 0)
+	}
 	checker.check_steps_trace(streams.trace, check_steps, MEASURE_PHASE_THREAD)
-	measure_phase(streams, .Generate, t_gen0, t_gen1, 0)
+	if read_phases do measure_phase(streams, .Generate, generate_start, generate_end, 0)
 
 	// Report each generated procedure and its parts in symbol order.
 	for span, symbol in program.procedure_spans {
@@ -121,9 +168,9 @@ command_measure :: proc(arena: ^memory.Arena, target_path: string, settings: ^Co
 
 	if trace.reads(streams.trace, .Lines) {
 		lines := trace.Lines {lines = source_line_count(&program)}
-		trace.event(streams.trace, .Lines, &lines)
+		tick := measure_monotonic(source, read_clock, native_clock)
+		trace_records.trace_record(streams.trace, {phase = .Instant, kind = u8(trace.Kind.Lines), start = trace.Tick(tick), fields = &lines})
 	}
 	result.succeeded = true
-	trace.end(streams.trace, .Build, started, &result)
 	return 0
 }

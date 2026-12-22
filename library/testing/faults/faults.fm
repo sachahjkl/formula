@@ -1,0 +1,200 @@
+#module faults
+
+#import "std:bytes"
+#import "std:collections"
+#import "std:memory"
+#import "std:strings"
+
+// Each provider defines operation and error codes. Data contains exact input bytes.
+Request :: struct {
+	operation: u32,
+	path, target: string,
+	handle, offset, length: i64,
+	options: u32,
+	data: []u8,
+}
+
+// Data contains the exact bytes produced, if any.
+Outcome :: struct {
+	value: i64,
+	error: u32,
+	data: []u8,
+}
+
+Stamp :: struct {
+	logical_time: i64,
+	schedule: u64,
+}
+
+Action_Kind :: enum {
+	None,
+	Fail,
+	Short,
+	Partial_Failure,
+	Crash,
+}
+
+Action :: struct {
+	kind: Action_Kind,
+	error: u32,
+	count: int,
+}
+
+// Rules target zero-based positions in the actual fault run. List them in increasing order.
+Rule :: struct {
+	position: int,
+	operation: u32,
+	action: Action,
+}
+
+Event :: struct {
+	request: Request,
+	outcome: Outcome,
+	stamp: Stamp,
+	action: Action,
+}
+
+Trace :: struct {
+	seed: u64,
+	@(private) events: collections.Array(Event),
+}
+
+Status :: enum {
+	OK,
+	Request_Diverged,
+	Outcome_Diverged,
+	Unused_Events,
+	Invalid_Rule,
+	Out_Of_Memory,
+}
+
+// Record into an empty trace made with make. Replay borrows an immutable trace.
+// Restore the provider's initial state before replay. Use the same seed.
+// Set stamp before each operation if the caller drives a clock or scheduler.
+Session :: struct {
+	recording, replay: ^Trace,
+	rules: []Rule,
+	seed: u64,
+	stamp: Stamp,
+	@(private) position, next_rule: int,
+	@(private) status: Status,
+}
+
+make :: proc(allocator: Allocator, seed: u64 = 0) -> Trace {
+	return {seed, collections.array_make(Event, 0, allocator)}
+}
+
+// Borrow events until the next recording operation or destroy.
+events :: proc(trace: ^Trace) -> []Event {
+	return collections.array_to_slice(&trace.events)
+}
+
+@(private)
+destroy_event :: proc(event: Event, allocator: Allocator) {
+	memory.free_slice(transmute([]u8) event.request.path, allocator)
+	memory.free_slice(transmute([]u8) event.request.target, allocator)
+	memory.free_slice(event.request.data, allocator)
+	memory.free_slice(event.outcome.data, allocator)
+}
+
+destroy :: proc(trace: ^Trace) {
+	for event in events(trace) do destroy_event(event, trace.events.allocator)
+	collections.array_destroy(&trace.events)
+	trace^ = {}
+}
+
+@(private)
+same_request :: proc(left, right: Request) -> bool {
+	return left.operation == right.operation && left.path == right.path && left.target == right.target &&
+	left.handle == right.handle && left.offset == right.offset && left.length == right.length &&
+	left.options == right.options && memory.bytes_equal(left.data, right.data)
+}
+
+// Reject the first divergent request before the provider applies it.
+begin :: proc(session: ^Session, request: Request) -> (action: Action, ok: bool) {
+	if session == nil do return {}, true
+	if session.status != .OK do return
+	if session.recording != nil &&
+	(session.recording.seed != session.seed || session.recording.events.count != session.position ||
+	session.recording.events.allocator.procedure == nil) {
+		session.status = .Request_Diverged
+		return
+	}
+	if session.replay != nil {
+		trace := events(session.replay)
+		if len(session.rules) != 0 || session.recording == session.replay ||
+		session.seed != session.replay.seed || session.position >= len(trace) ||
+		trace[session.position].stamp != session.stamp || !same_request(trace[session.position].request, request) {
+			session.status = .Request_Diverged
+			return
+		}
+		return trace[session.position].action, true
+	}
+	if session.next_rule == len(session.rules) do return {}, true
+	rule := session.rules[session.next_rule]
+	if rule.position > session.position do return {}, true
+	if rule.position != session.position || rule.operation != request.operation || rule.action.kind == .None {
+		session.status = .Invalid_Rule
+		return
+	}
+	session.next_rule += 1
+	return rule.action, true
+}
+
+// Call this if an action cannot apply to the current request.
+reject_rule :: proc(session: ^Session) {
+	if session != nil && session.status == .OK do session.status = .Invalid_Rule
+}
+
+@(private)
+record :: proc(trace: ^Trace, event: Event) -> bool {
+	allocator := trace.events.allocator
+	saved     := Event {request = event.request, outcome = event.outcome, stamp = event.stamp, action = event.action}
+	saved.request.path   = ""
+	saved.request.target = ""
+	saved.request.data   = nil
+	saved.outcome.data   = nil
+	installed := false
+	defer if !installed do destroy_event(saved, allocator)
+	error: memory.Allocator_Error
+	saved.request.path, error = strings.clone(event.request.path, allocator)
+	if error != .None do return false
+	saved.request.target, error = strings.clone(event.request.target, allocator)
+	if error != .None do return false
+	saved.request.data, error = bytes.clone(event.request.data, allocator)
+	if error != .None do return false
+	saved.outcome.data, error = bytes.clone(event.outcome.data, allocator)
+	if error != .None do return false
+	installed = collections.array_append(&trace.events, saved) == .None
+	return installed
+}
+
+// Call after a successful begin. Compare the result, including partial counts and returned bytes.
+// A recording allocation failure invalidates the trace after the operation has run.
+finish :: proc(session: ^Session, request: Request, action: Action, outcome: Outcome) -> bool {
+	if session == nil do return true
+	if session.status != .OK do return false
+	if session.replay != nil {
+		expected := events(session.replay)[session.position].outcome
+		if outcome.error != expected.error || outcome.value != expected.value || !memory.bytes_equal(outcome.data, expected.data) {
+			session.status = .Outcome_Diverged
+			return false
+		}
+	}
+	if session.recording != nil {
+		if !record(session.recording, {request, outcome, session.stamp, action}) {
+			session.status = .Out_Of_Memory
+			return false
+		}
+	}
+	session.position += 1
+	return true
+}
+
+// Check replay completion. Position is the first rejected or unused event on failure.
+complete :: proc(session: ^Session) -> (status: Status, position: int) {
+	if session.status != .OK do return session.status, session.position
+	if session.replay != nil && session.position != len(events(session.replay)) do return .Unused_Events, session.position
+	if session.next_rule != len(session.rules) do return .Invalid_Rule, session.rules[session.next_rule].position
+	return .OK, session.position
+}

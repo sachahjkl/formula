@@ -1,0 +1,152 @@
+#module service_clock_measure
+
+#import "formula:checker"
+#import "formula:commands"
+#import "formula:trace"
+#import "std:os"
+#import "std:path"
+#import "std:temporal"
+#import "std:testing"
+#import "std:testing/simulation/clock"
+host_clock :: #import "std:temporal/clock"
+trace_records :: #import "std:trace"
+
+Measurement :: struct {
+	source:       ^clock.Manual_Clock,
+	advanced:     bool,
+	start:        trace.Tick,
+	elapsed:      trace.Tick,
+	lines_at:     trace.Tick,
+	phases:       [4]trace.Tick,
+	phase_count:  int,
+	detail_count: int,
+	succeeded:    bool,
+}
+
+capture :: proc(data: rawptr, record: ^trace.Record) {
+	measurement := (^Measurement)(data)
+	#partial switch trace.Kind(record.kind) {
+	case .Build:
+		if record.phase == .Begin {
+			measurement.start = record.start
+			if measurement.source != nil {
+				clock.jump_wall(measurement.source, -3)
+				measurement.advanced = clock.advance(measurement.source, temporal.Nanosecond)
+			}
+		} else if record.phase == .End {
+			measurement.elapsed = record.duration
+			measurement.succeeded = (^trace.Build_Result)(record.fields).succeeded
+		}
+	case .Phase:
+		phase := (^trace.Phase_Result)(record.fields).phase
+		measurement.phases[phase] = record.duration
+		measurement.phase_count += 1
+	case .Lines:
+		measurement.lines_at = record.start
+	case .Check_Pass, .Procedure, .Procedure_Part:
+		measurement.detail_count += 1
+	}
+}
+
+unexpected_trace_clock :: proc() -> trace.Tick {
+	assert(false)
+	return -1
+}
+
+MEASURE_KINDS :: (u64(1) << u8(trace.Kind.Build)) | (u64(1) << u8(trace.Kind.Phase)) |
+	(u64(1) << u8(trace.Kind.Lines)) | (u64(1) << u8(trace.Kind.Procedure)) |
+	(u64(1) << u8(trace.Kind.Procedure_Part)) | (u64(1) << u8(trace.Kind.Check_Pass))
+
+measure :: proc(test: ^testing.T, file: string, source: ^$Clock, read_clock: proc(^Clock) -> temporal.Monotonic_Instant, kinds: u64 = MEASURE_KINDS) -> (measurement: Measurement) {
+	arena, reserved := os.arena_reserve(checker.WS_ARENA_SIZE)
+	if !testing.expect(test, reserved) do return measurement
+	defer os.arena_release(arena)
+	#if Clock == clock.Manual_Clock {
+		measurement.source = source
+	}
+	log := trace_records.trace_make(unexpected_trace_clock)
+	if !testing.expect(test, trace.add_sink(&log, { .kinds, receive = capture, data = &measurement })) do return measurement
+	streams := commands.Streams {trace = &log}
+	settings, configured := commands.host_settings_make(&arena, {}, {}, {}, {threads = 1}, {})
+	if !testing.expect(test, configured) do return measurement
+	testing.expect_value(test, commands.command_measure_with_clock(&arena, file, &settings, streams, source, read_clock), 0)
+	return measurement
+}
+
+expect_measurement :: proc(test: ^testing.T, measurement: Measurement, start, step: i64) {
+	testing.expect(test, measurement.succeeded)
+	testing.expect_value(test, measurement.start, trace.Tick(start))
+	testing.expect_value(test, measurement.elapsed, trace.Tick(step))
+	testing.expect_value(test, measurement.lines_at, trace.Tick(start + step))
+	testing.expect_value(test, measurement.phase_count, 4)
+	testing.expect_value(test, measurement.detail_count, 0)
+	testing.expect_value(test, measurement.phases[trace.Phase.Init], trace.Tick(step))
+	testing.expect_value(test, measurement.phases[trace.Phase.Load], trace.Tick(0))
+	testing.expect_value(test, measurement.phases[trace.Phase.Check], trace.Tick(0))
+	testing.expect_value(test, measurement.phases[trace.Phase.Generate], trace.Tick(0))
+	if measurement.source != nil do testing.expect(test, measurement.advanced)
+}
+
+read_manual :: proc(source: ^clock.Manual_Clock) -> temporal.Monotonic_Instant {
+	return clock.monotonic(source)
+}
+
+read_fixed :: proc(source: ^host_clock.Fixed_Clock) -> temporal.Monotonic_Instant {
+	return host_clock.monotonic(source)
+}
+
+Counting_Clock :: struct {
+	tick: temporal.Monotonic_Instant,
+	reads: int,
+}
+
+read_counting :: proc(source: ^Counting_Clock) -> temporal.Monotonic_Instant {
+	source.reads += 1
+	source.tick = temporal.monotonic_advance(source.tick, 4)
+	return source.tick
+}
+
+@(test)
+measure_with_isolated_clocks :: proc(test: ^testing.T) {
+	folder, create_error := os.make_directory_temp("", "formula-service-clock-*")
+	if !testing.expect_value(test, create_error, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	file := path.join(folder, "main.fm")
+	text :: "#module sample\nmain :: proc() -> int { return 7 }\n"
+	if !testing.expect_value(test, os.write_entire_file(file, transmute([]u8) text), os.Error.None) do return
+
+	first := clock.manual_clock(900, 0)
+	second := clock.manual_clock(-12, 300)
+	testing.expect(test, clock.set_rate(&second, 5, 1))
+	expect_measurement(test, measure(test, file, &first, read_manual), 0, 1)
+	testing.expect_value(test, clock.monotonic(&second), temporal.Monotonic_Instant(300))
+	testing.expect_value(test, clock.now(&second), temporal.Instant(-12))
+	expect_measurement(test, measure(test, file, &second, read_manual), 300, 5)
+	testing.expect_value(test, clock.monotonic(&first), temporal.Monotonic_Instant(1))
+	testing.expect_value(test, clock.now(&first), temporal.Instant(-2))
+	fixed := host_clock.Fixed_Clock {wall = -1, tick = 450}
+	expect_measurement(test, measure(test, file, &fixed, read_fixed), 450, 0)
+
+	counting := Counting_Clock {tick = 500}
+	none := measure(test, file, &counting, read_counting, 0)
+	testing.expect_value(test, counting.reads, 0)
+	testing.expect_value(test, none.phase_count, 0)
+
+	lines := measure(test, file, &counting, read_counting, trace.kind_bit(.Lines))
+	testing.expect_value(test, counting.reads, 1)
+	testing.expect_value(test, lines.lines_at, trace.Tick(504))
+	testing.expect_value(test, lines.phase_count, 0)
+
+	build := measure(test, file, &counting, read_counting, trace.kind_bit(.Build))
+	testing.expect_value(test, counting.reads, 3)
+	testing.expect(test, build.succeeded)
+	testing.expect_value(test, build.start, trace.Tick(508))
+	testing.expect_value(test, build.elapsed, trace.Tick(4))
+	testing.expect_value(test, build.phase_count, 0)
+
+	phases := measure(test, file, &counting, read_counting, trace.kind_bit(.Phase))
+	testing.expect_value(test, counting.reads, 11)
+	testing.expect_value(test, phases.start, trace.Tick(0))
+	testing.expect_value(test, phases.phase_count, 4)
+	for duration in phases.phases do testing.expect_value(test, duration, trace.Tick(4))
+}
