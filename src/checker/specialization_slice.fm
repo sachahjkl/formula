@@ -1,0 +1,205 @@
+#module checker
+
+#import "std:lang/parser"
+#import "std:memory"
+
+// A positional call with two exact arguments needs only the comparator's shape.
+// Its actual type and effects belong to the instance created after the join.
+@(private = "file")
+slice_comparator :: proc(worker: ^Program, element: Type_Id) -> Type_Id {
+	first := worker.pending_field_cur
+	if first + 3 > worker.pending_field_limit do return TYPE_INVALID
+	worker.pending_field_cur += 3
+	parallel_pending_commit(worker)
+	worker.fields[first]     = {type_id = element}
+	worker.fields[first + 1] = {type_id = element}
+	worker.fields[first + 2] = {type_id = TYPE_BOOL}
+	size := u32(program_pointer_size(worker))
+	return parallel_alloc_pending_type(worker, {
+			kind = .Proc, .size, align = size, layout_done = true,
+			first_field = first, field_count = 2,
+			kind_data = {procedure_returns = {first_field = first + 2, count = 1, type_id = TYPE_BOOL}},
+		})
+}
+
+// A cloned declaration stores its body before the where clause and attributes.
+@(private = "file")
+slice_loop_end :: proc(file: ^Source_File) -> u32 {
+	root := &file.ast.nodes[1]
+	if root.d != parser.NO_NODE do return root.d
+	if root.attribute_metadata != parser.NO_NODE do return root.attribute_metadata
+	return file.ast.node_count
+}
+
+@(private)
+slice_loop_candidate :: proc(file: ^Source_File, block: u32) -> bool {
+	nodes := file.ast.nodes[:file.ast.node_count]
+	loop  := false
+
+	for node in nodes[block:slice_loop_end(file)] {
+		if node.attribute_metadata != parser.NO_NODE do return false
+		if node.kind == .Stmt_For {
+			if node.flags != 0 && node.flags != parser.NODE_FLAG_FOR_EXPRESSION do return false
+			loop = true
+			continue
+		}
+		if node.flags != 0 do return false
+		#partial switch node.kind {
+		case .Stmt_Block, .Stmt_If, .Expr_Int, .Expr_Ident, .Field:
+		case .Stmt_Break, .Stmt_Continue:
+			if node.a != 0 do return false
+		case .Stmt_Var_Decl:
+			if node.b != parser.NO_NODE || node.c == parser.NO_NODE || nodes[node.a].next != parser.NO_NODE || nodes[node.c].next != parser.NO_NODE do return false
+		case .Stmt_Assign:
+			if nodes[node.a].next != parser.NO_NODE || nodes[node.b].next != parser.NO_NODE do return false
+			operator := file.ast.tokens[node.token].kind
+			if operator != .Assign && operator != .Plus_Assign && operator != .Minus_Assign do return false
+		case .Expr_Unary:
+			if file.ast.tokens[node.token].kind != .Bang do return false
+		case .Expr_Binary:
+			operator := file.ast.tokens[node.token].kind
+			if !binary_is_comparison(operator) && operator != .Logical_And && operator != .Plus &&
+			operator != .Minus && operator != .Star && operator != .Slash do return false
+		case .Expr_Call, .Expr_Index:
+			if nodes[node.a].kind != .Expr_Ident || node.b == parser.NO_NODE do return false
+		case:
+			return false
+		}
+	}
+
+	return loop
+}
+
+@(private)
+closed_slice_loop :: proc(p: ^Program, file: ^Source_File, block, base, parameters: u32) -> bool {
+	nodes      := file.ast.nodes[:file.ast.node_count]
+	first      := LOCAL_SYMBOL_BASE + base
+	items      := p.locals[base].type_id
+	element    := p.types[items].element_type
+	comparator := p.locals[base + parameters - 1].type_id
+	compared   := false
+
+	for current in block..<slice_loop_end(file) {
+		node   := &nodes[current]
+		symbol := file.node_symbols[current]
+		if symbol != 0 && symbol != BUILTIN_SYMBOL_BASE + BUILTIN_LEN &&
+		(symbol < first || symbol >= LOCAL_SYMBOL_BASE + p.local_count) do return false
+		// Workers can reuse pending types as soon as the check ends. Keep only the parameter slot.
+		if p.parallel_mode {
+			type := file.node_types[current]
+			if type == items || type == comparator {
+				slot := first if type == items else first + parameters - 1
+				if symbol != slot do return false
+				file.node_types[current] = TYPE_INVALID
+			} else if type >= TYPE_FIRST_USER && type != element do return false
+		}
+		#partial switch node.kind {
+		case .Stmt_For:
+			if node.b != parser.NO_NODE && file.node_types[node.b] != TYPE_BOOL do return false
+		case .Expr_Ident:
+			if symbol == 0 do return false
+		case .Expr_Index:
+			if file.node_symbols[node.a] != first || file.node_types[node.b] != TYPE_INT do return false
+		case .Expr_Call:
+			if file.node_symbols[node.a] != symbol do return false
+			second := nodes[node.b].next
+			if symbol == BUILTIN_SYMBOL_BASE + BUILTIN_LEN {
+				if second != parser.NO_NODE || file.node_symbols[node.b] != first do return false
+			} else {
+				if symbol != first + parameters - 1 || second == parser.NO_NODE || nodes[second].next != parser.NO_NODE do return false
+				if file.node_types[node.b] != element || file.node_types[second] != element do return false
+				compared = true
+			}
+		case .Expr_Binary:
+			for operand in u32.[node.a, node.b] {
+				type := file.node_types[operand]
+				if type != TYPE_INT && type != TYPE_UNTYPED_INT && type != TYPE_BOOL do return false
+			}
+		}
+	}
+
+	return compared
+}
+
+@(private)
+check_slice_leaf :: proc(p: ^Program, scratch: ^^Program, entry: ^Template_Copy) {
+	if p.allow_parallel_type_lock || p.pending_type_limit == 0 do return
+	saved   := entry.request.specialization
+	element := leaf_element(p, saved.leaf_hint)
+	if element == TYPE_INVALID do return
+	source := p.files[entry.request.file]
+	if lookup_module_symbol_in_file(p, source.module_index, entry.request.file, "len") != 0 do return
+	nodes := entry.file.ast.nodes
+	block := nodes[1].c
+	if block == parser.NO_NODE do return
+	file: Source_File
+	worker := begin_leaf(p, scratch, entry, &file)
+	if worker == nil do return
+	id := File_Id(p.file_count)
+	defer worker.files[id] = nil
+	types   := file.node_types
+	symbols := file.node_symbols
+	if !slice_loop_candidate(&file, block) do return
+	items      := type_slice(worker, element)
+	comparator := slice_comparator(worker, element)
+	if worker.parallel_abort || items == TYPE_INVALID || comparator == TYPE_INVALID do return
+	body: Body_Checker = ---
+	body_checker_init(&body, worker, id, file.module_index)
+
+	for field, index in saved.fields {
+		parameter := node_tok_text(worker, id, nodes[field.node].token)
+		type      := items if index == 0 else comparator if index == saved.parameters - 1 else TYPE_INT
+		_ = body_add_local(&body, parameter, type, true, u32(index))
+	}
+
+	check_stmt(&body, block)
+	if worker.parallel_abort || worker.waiting_hit || worker.error_count != 0 || worker.table_full || body.hit_polymorphic_call do return
+	if !closed_slice_loop(worker, &file, block, 0, u32(saved.parameters)) do return
+
+	count := int(worker.local_count) - saved.parameters
+	locals, available := memory.arena_allocate_slice_uninitialized(p.arena, Local_Info, count)
+	if !available do return
+
+	for local, index in worker.locals[saved.parameters:worker.local_count] {
+		if local.type_id != TYPE_INT && local.type_id != element do return
+		locals[index] = local
+	}
+
+	end := slice_loop_end(&file)
+	save_checked_leaf(p, entry, {.element, .locals, types = types[:end], symbols = symbols[:end]})
+}
+
+@(private)
+publish_slice_leaf :: proc(body: ^Body_Checker, saved: ^Specialization, base, block: u32, element: Type_Id) -> bool {
+	p      := body.program
+	result := saved.checked_leaf
+	file   := p.files[body.file_index]
+	if result.element != element || p.parallel_mode || body.in_pure_proc || body.flow.on || body.warnings ||
+	len(result.types) != int(slice_loop_end(file)) || int(p.local_count) + len(result.locals) > CAP_LOCALS do return false
+	comparator := u32(saved.parameters) - 1
+	signature  := p.locals[base + comparator].type_id
+	if p.types[signature].is_c_vararg || (body.context_absent && callee_needs_context(p, LOCAL_SYMBOL_BASE + base + comparator, signature)) do return false
+
+	for local in result.locals {
+		index := local_add(p)
+		p.locals[index] = local
+	}
+
+	for index in int(block)..<len(result.symbols) {
+		symbol := result.symbols[index]
+		type   := result.types[index]
+		node   := &file.ast.nodes[index]
+		if symbol >= LOCAL_SYMBOL_BASE {
+			slot   := symbol - LOCAL_SYMBOL_BASE
+			symbol += base
+			if node.kind == .Expr_Call {
+				check_call_effects(body, u32(index), node, symbol, signature)
+			} else if slot == 0 || slot == comparator do type = p.locals[base + slot].type_id
+		}
+		file.node_symbols[index] = symbol
+		file.node_types[index]   = type
+	}
+
+	p.semantic_queries.stats.parallel_slice_bodies += 1
+	return true
+}

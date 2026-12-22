@@ -1539,6 +1539,42 @@ The one-thread slowdown in the first indexed run did not repeat in reverse order
 In 48 additional CLI builds with hardware counters, one-thread instruction counts changed by less than 0.01%.
 All 48 images matched the CLI reference. The uninstrumented 16-thread FMDB median remained 17 ms above text.
 
+### Check independent generic slice loops on workers
+
+Compare with `f00c5dbc` on the same 615 files. With an index and 16 threads, workers checked 77 loop bodies per compilation.
+They also checked 114 pointer copies. The coordinator replayed 86 complete specializations.
+The number of outer bodies checked in order remained 1,205. A loop inside a specialization does not count as an outer body.
+
+Separate prediction fields added 54,272 bytes to the index. They increased check time by 0.33 and 0.32 ms in opposite orders.
+Sharing the prediction and result between copies and loops reduced the index increase to 8 bytes (25,839,168 bytes total).
+
+Run the candidate, baseline, baseline and candidate in that order. Each run has six pairs per thread count.
+Use the median of twelve indexed builds per version and thread count.
+
+| Indexed Perf, median ms | 1 thread before / after | 16 threads before / after |
+| --- | ---: | ---: |
+| Rebuild the editor index separately | 256.82 / 257.31 | 254.69 / 256.05 |
+| Body pass | 114.66 / 114.78 | 71.40 / 71.46 |
+| All checks | 177.92 / 178.04 | 107.40 / 107.25 |
+| Load, check and generate | 1410.09 / 1410.05 | 295.36 / 295.16 |
+| Complete report | 1661.91 / 1659.80 | 566.33 / 564.75 |
+
+The CLI has no previous index. Six balanced rounds gave these median wall times:
+
+| CLI, median ms | 1 thread before / after | 16 threads before / after |
+| --- | ---: | ---: |
+| Text | 1538 / 1432.5 | 299 / 299 |
+| FMDB | 1574 / 1574.5 | 312.5 / 311.5 |
+
+All 96 measured Perf builds and 48 CLI builds matched their respective executable references.
+All 26 JSON diagnostics matched at both thread counts across the two versions.
+
+In reverse order, checks took 178.06 / 178.65 ms at one thread and 107.44 / 107.54 ms at 16 threads.
+At 16 threads, compilation took 296.47 / 296.19 ms and the report took 567.12 / 565.90 ms.
+All 96 additional Perf images matched the reference. The report improved in both 16-thread runs.
+The semantic check showed no repeatable speedup. At one thread, the editor index took 0.49 and 0.74 ms longer to rebuild.
+The CLI has no template predictions. Its one-thread times varied between runs. At 16 threads FMDB took 12.5 ms longer than text.
+
 ### Moving a procedure between compiler modules
 
 Freeze `src/driver` on Linux amd64 with `--release --portable --database`. Use a separate copy for each trial.
