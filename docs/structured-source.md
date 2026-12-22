@@ -565,6 +565,7 @@ For a package built with `--commit`, use `--define FORMULA_COMMIT=<commit>` when
 
 Use a new directory name for each initial export. For a graph, `--check` requires an exact directory tree.
 It rejects extra files, extra directories, missing inputs, links and edited bytes. It never removes stale files.
+A new export checks the prepared tree before publishing it. It refuses paths that the destination filesystem cannot represent exactly.
 For a pre-commit check, use a temporary copy of the staged snapshot and its generated directory.
 Keep the snapshot, its trusted digest and build products outside the generated directory.
 

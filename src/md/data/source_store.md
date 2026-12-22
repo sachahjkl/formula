@@ -451,6 +451,11 @@ On collision preserve the winning entry and leave the losing stage for its calle
 Use it for files and directories in project creation, snapshot export and object publication.
 This only guarantees visibility and exclusion. A branch update still requires synchronization and an expected-parent comparison.
 
+Before publishing a new export, check the prepared directory with the same inventory as `source export --check`.
+A destination filesystem can merge two directory names that have different spellings in the captured paths.
+An incomplete inventory must fail. On Windows, only `ERROR_NO_MORE_FILES` ends a directory search successfully.
+An incremental export still replaces one file at a time. It requires exclusive access against other writers.
+
 1. Authenticate the database and read the selected branch. Build the candidate in private memory.
 2. Check the candidate. Keep unfinished edits in the draft.
 3. Under the file lock, compare the complete physical parent against the bytes read at the start.
