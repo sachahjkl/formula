@@ -81,9 +81,13 @@ An omitted ordinary argument evaluates its default in the caller's provider scop
 The expression keeps its declaration's name resolution.
 Key a direct call inside the default by both its expression and the first call that omitted an argument.
 Nested defaults keep that omission site. Use it for effects and call inspection.
+Resolve a direct service operation with that key even if the implementation needs no hidden receivers.
+Use the selected implementation to check effects, context and the borrow of provider state.
+Propagate incoming context on this edge only when the operation runs without a local context.
 Check forwarded worker state using the arguments at the default expression.
 An explicit argument adds no edges from the default.
-Keep direct service operations and local provider blocks outside argument defaults.
+Keep local provider blocks outside default specialization.
+Operation signatures cannot declare defaults.
 Expansion bodies and result defaults keep their existing specialization rules.
 Reject a dependent procedure where it becomes an escaping value, including in a folded record default.
 A matching callback signature alone says nothing about reachability. An ordinary callback never receives hidden provider arguments.

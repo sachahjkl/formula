@@ -887,10 +887,10 @@ Each initializer runs once, in source order, before any binding in that list tak
 A nested block can replace a binding. Deferred calls retain their lexical bindings.
 
 Direct calls pass the provider pointer through intermediate procedures.
-An omitted argument of an ordinary procedure can call a service-dependent procedure directly.
+An omitted argument of an ordinary procedure can call a service operation or a service-dependent procedure directly.
 The default uses the caller's providers. Names in the default resolve at its declaration.
 Nested omitted arguments use the same provider scope. An explicit argument skips the default.
-Call an ordinary helper from the default to invoke a service operation.
+For example, `sample :: proc(value: int = clock.now()) -> int { return value }` reads the caller's clock when you call `sample()`.
 Two providers of the same type share the same code, even when their states differ.
 If a calendar provider calls `Clock.now()`, bind a clock too.
 A calendar that returns a stored date can run without a clock.
