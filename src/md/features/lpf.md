@@ -67,7 +67,9 @@ For an omitted argument, show the call that selects the default and the call wit
 A missing path is unknown.
 A known source path can coexist with unchecked or indirect calls. Label a blocking annotation as a declaration.
 Include the path, line and column of each visible call site and of the blocking declaration.
-If computing line coordinates exceeds the display budget, use the byte offset.
+Report the compiler's exact line and column in both hover formats, including for large sources.
+Read an existing line index or scan the checked source in memory. Rendering never installs a line index.
+The response resets its temporary arena allocations while the checked document remains available for later requests.
 For legacy clients, show at most three calls as text and say when more exist.
 Keep the original card if the explanation does not fit.
 
