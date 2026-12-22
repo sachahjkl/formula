@@ -224,13 +224,17 @@ Executable_Output :: struct {
 	bytes:  []u8,
 }
 
-emit_linux_executable :: proc(arena: ^memory.Arena, program: ^checker.Program, output_path: string, release_mode: bool, no_simd: bool, debug_info: bool, output: ^Executable_Output = nil, allow_system_link: bool = true) -> bool {
+emit_linux_executable :: proc(arena: ^memory.Arena, program: ^checker.Program, output_path: string, release_mode: bool, no_simd: bool, debug_info: bool, output: ^Executable_Output = nil, allow_system_link: bool = true, writer: ^codegen.Artifact_Writer = nil) -> bool {
 	native :: target.OS == .Linux && target.ARCH == .amd64
 	file_storage: []u8
 	record, ok := codegen.compile_elf_image(arena, program, release_mode, no_simd, debug_info, native, &file_storage)
 	if !ok do return false
 	#if native {
 		if len(record.foreign) > 0 {
+			if writer != nil {
+				checker.program_error(program, checker.NO_FILE, 0, "an injected artifact writer cannot use the system linker", "E7039")
+				return false
+			}
 			if !allow_system_link {
 				checker.program_error(program, checker.NO_FILE, 0, "an approved LPF driver cannot link unsealed system libraries", "E7092")
 				return false
@@ -245,7 +249,7 @@ emit_linux_executable :: proc(arena: ^memory.Arena, program: ^checker.Program, o
 		checker.program_error(program, checker.NO_FILE, 0, "`elf.executable_file` refused the image of the program", "E7053")
 		return false
 	}
-	if !codegen.output_file_write(arena, program, output_path, bytes, true) do return false
+	if !codegen.output_file_write(arena, program, output_path, bytes, true, writer) do return false
 	if output != nil do output^ = Executable_Output { .bytes }
 	return true
 }
@@ -579,7 +583,7 @@ default_output_path :: proc(arena: ^memory.Arena, plan: ^Build_Plan, settings: ^
 }
 
 // Writes the IR of each procedure of program into the file at path.
-write_program_ir :: proc(arena: ^memory.Arena, program: ^checker.Program, path: string) -> bool {
+write_program_ir :: proc(arena: ^memory.Arena, program: ^checker.Program, path: string, writer: ^codegen.Artifact_Writer = nil) -> bool {
 	builder := strings.builder_make(0, memory.arena_allocator(arena))
 	dump    := ir_dump_begin(program) or_return
 
@@ -592,21 +596,21 @@ write_program_ir :: proc(arena: ^memory.Arena, program: ^checker.Program, path: 
 	}
 
 	ir_dump_end(&dump)
-	return checker.sys_write_file(arena, path, transmute([]u8) strings.to_string(&builder), false)
+	return codegen.output_file_write(arena, program, path, transmute([]u8) strings.to_string(&builder), false, writer)
 }
 
 // Writes the executable of program for the target of settings at path; on Modus, its module.
-emit_executable :: proc(arena: ^memory.Arena, program: ^checker.Program, settings: ^Compile_Settings, path: string, debug_info: bool, identity: pe.Program_Identity = {}, output: ^Executable_Output = nil, layout: ^pe.Windows_Layout = nil) -> bool {
+emit_executable :: proc(arena: ^memory.Arena, program: ^checker.Program, settings: ^Compile_Settings, path: string, debug_info: bool, identity: pe.Program_Identity = {}, output: ^Executable_Output = nil, layout: ^pe.Windows_Layout = nil, writer: ^codegen.Artifact_Writer = nil) -> bool {
 	switch settings.target {
 	case .Windows:
-		return codegen.emit_windows_pe(arena, program, path, settings.release, settings.no_simd, identity, layout = layout)
+		return codegen.emit_windows_pe(arena, program, path, settings.release, settings.no_simd, identity, layout = layout, writer = writer)
 	case .Modus:
-		return codegen.compile_to_modus(arena, program, path, settings.release, settings.no_simd, debug_info)
+		return codegen.compile_to_modus(arena, program, path, settings.release, settings.no_simd, debug_info, writer)
 	case .Wasm64p32:
-		return codegen.compile_to_wasm(arena, program, path, settings.release)
+		return codegen.compile_to_wasm(arena, program, path, settings.release, writer)
 	case .Linux:
 	}
-	return emit_linux_executable(arena, program, path, settings.release, settings.no_simd, debug_info, output)
+	return emit_linux_executable(arena, program, path, settings.release, settings.no_simd, debug_info, output, writer = writer)
 }
 
 // Ends the span of a build that failed: records the errors of program (nil before the program exists), then the end.
@@ -666,7 +670,9 @@ build_succeeded :: proc(streams: Streams, program: ^checker.Program, plan: ^Buil
 		lines := trace.Lines {lines = source_line_count(program)}
 		trace.event(streams.trace, .Lines, &lines)
 	}
-	if len(output) > 0 do result.output_bytes = output_size(output)
+	if len(output) > 0 {
+		result.output_bytes = streams.artifacts.primary_size if streams.artifacts != nil else output_size(output)
+	}
 	trace.end(streams.trace, .Build, started, &result)
 	return exit_code
 }
@@ -805,6 +811,12 @@ command_build_or_check :: proc(arena: ^memory.Arena, plan: ^Build_Plan, settings
 	manifest_found := false
 	cache_exec     := !emit_obj && settings.target == .Linux
 	cache_wanted   := plan.cache == .Always || plan.cache == .Verify || (plan.cache == .Auto && len(plan.output) > 0)
+	if streams.artifacts != nil {
+		if plan.impure || plan.cache == .Always || plan.cache == .Verify {
+			return build_refused(streams, plan, .Load, started, progress, "an injected artifact writer requires a non-impure build with --cache auto or never", 2)
+		}
+		cache_wanted = false
+	}
 	// A text manifest compares the disk input to the spelling buffer. They differ for structured input.
 	if strings.has_suffix(root_path, ".fms") {
 		if plan.cache == .Verify || plan.cache == .Always {
@@ -1120,15 +1132,23 @@ command_build_or_check :: proc(arena: ^memory.Arena, plan: ^Build_Plan, settings
 		program.observed_image = &observation.workspace.output
 		if plan.emit == .Exe && settings.target == .Windows do layout = &observation.result.layout
 	}
+	// Each build owns the size, even if several builds share the same callback.
+	local_writer: codegen.Artifact_Writer
+	if streams.artifacts != nil {
+		local_writer = streams.artifacts^
+		local_writer.primary_size = -1
+		streams.artifacts = &local_writer
+	}
+	writer := streams.artifacts
 	emit_ok := false
 	switch plan.emit {
 	case .Ir:
-		emit_ok = write_program_ir(arena, program, output_path)
+		emit_ok = write_program_ir(arena, program, output_path, writer)
 	case .Obj:
 		if settings.target == .Linux {
-			emit_ok = codegen.compile_to_elf_object(arena, program, output_path, release_mode, no_simd, plan.debug_info)
+			emit_ok = codegen.compile_to_elf_object(arena, program, output_path, release_mode, no_simd, plan.debug_info, writer)
 		} else if settings.target == .Windows {
-			emit_ok = codegen.compile_to_coff_object(arena, program, output_path, release_mode, no_simd, plan.debug_info, identity)
+			emit_ok = codegen.compile_to_coff_object(arena, program, output_path, release_mode, no_simd, plan.debug_info, identity, writer)
 		} else {
 			return build_refused(streams, plan, .Generate, started, progress, "--emit obj supports --target linux and --target windows only", 2)
 		}
@@ -1136,9 +1156,9 @@ command_build_or_check :: proc(arena: ^memory.Arena, plan: ^Build_Plan, settings
 		if settings.target != .Modus {
 			return build_refused(streams, plan, .Generate, started, progress, "--emit module writes a Modus module: it needs --target modus", 2)
 		}
-		emit_ok = codegen.compile_to_modus(arena, program, output_path, release_mode, no_simd, plan.debug_info)
+		emit_ok = codegen.compile_to_modus(arena, program, output_path, release_mode, no_simd, plan.debug_info, writer)
 	case .Exe:
-		emit_ok = emit_executable(arena, program, settings, output_path, plan.debug_info, identity, &output, layout)
+		emit_ok = emit_executable(arena, program, settings, output_path, plan.debug_info, identity, &output, layout, writer)
 	}
 	if observation != nil {
 		observe_build_phase(observation, .Generate, generation_started)

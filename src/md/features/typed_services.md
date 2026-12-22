@@ -222,6 +222,10 @@ Use the ordinary loader for import resolution and diagnostics. Read in source or
 Keep file I/O dispatch outside token and node processing.
 Keep the seed able to compile the primary compiler before using new syntax there.
 Test a failed source read, a failed output write and a fixed clock through real compiler entry points.
+Route final artifacts through a synchronous writer. The writer borrows each image only for the call.
+Check the byte count before reporting success. Report the first image size even if a debug annex follows.
+An injected writer bypasses native output caches and rejects system linking and impure scripts.
+This boundary covers the final artifacts only. Source reads and project execution have separate policies.
 Separate deterministic compilation from measurement and logging. Compare produced images and diagnostics against native providers.
 Check the standard library for accidental host calls in pure data operations and add regressions for each corrected path.
 Require identical self-hosted generations and check that service-free procedures retain their ABI and instruction counts.

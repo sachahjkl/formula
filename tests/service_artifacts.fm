@@ -1,0 +1,101 @@
+#module service_artifacts
+
+#import "formula:codegen"
+#import "formula:commands"
+#import "formula:trace"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:strings"
+#import "std:testing"
+#import "std:testing/faults"
+#import "std:testing/simulation/filesystem"
+
+Capture :: struct {
+	disk: ^filesystem.Filesystem,
+	path: string,
+	expected: []u8,
+	same, diagnostic, succeeded: bool,
+	writes: int,
+	size: i64,
+}
+
+write :: proc(data: rawptr, name: string, image: []u8, executable: bool) -> (int, string) {
+	capture := (^Capture)(data)
+	capture.writes += 1
+	if name == capture.path do capture.same = memory.bytes_equal(image, capture.expected) && !executable
+	file, opened := filesystem.open(capture.disk, name, {.Write, .Create, .Trunc})
+	if opened != .None do return 0, "cannot create the simulated file"
+	count, failure := filesystem.write(capture.disk, file, image)
+	closed := filesystem.close(capture.disk, file)
+	if failure != .None || closed != .None do return count, "simulated disk failure"
+	return count, ""
+}
+
+observe :: proc(data: rawptr, record: ^trace.Record) {
+	capture := (^Capture)(data)
+	#partial switch trace.Kind(record.kind) {
+	case .Build:
+		if record.phase == .End {
+			result := (^trace.Build_Result)(record.fields)
+			capture.succeeded = result.succeeded
+			capture.size = result.output_bytes
+		}
+	case .Diagnostic:
+		diagnostic := (^trace.Diagnostic)(record.fields)
+		capture.diagnostic = diagnostic.rule_id == "E7039" && strings.contains(diagnostic.message, capture.path)
+	}
+}
+
+@(test)
+write_module_and_debug_annex :: proc(test: ^testing.T) {
+	folder, error := os.make_directory_temp("", "formula-artifacts-*")
+	if !testing.expect_value(test, error, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	input := path.join(folder, "main.fm")
+	source := "#module example\nmain :: proc() -> int { return 7 }\n"
+	if !testing.expect_value(test, os.write_entire_file(input, transmute([]u8) source), os.Error.None) do return
+	options := commands.Build_Options {
+		root = input, out = path.join(folder, "native.module"), emit = .Module, debug_info = true,
+		target = {target = .Modus}, schedule = {threads = 1},
+	}
+	native := commands.build(options, {})
+	if !testing.expect_value(test, native.exit_code, 0) do return
+	expected, loaded := os.read_entire_file(options.out)
+	if !testing.expect_value(test, loaded, os.Error.None) do return
+	defer memory.free(expected)
+	options.out = path.join(folder, "virtual.module")
+	for position in [-1, 1, 4] {
+		recording := faults.make(context.allocator)
+		defer faults.destroy(&recording)
+		for replay in [false, true] {
+			session := faults.Session {recording = &recording}
+			rule := faults.Rule.[{position, u32(filesystem.Operation.Write), .Filesystem, {.Short, 0, 3}}]
+			if position == 4 do rule[0].action = {.Fail, u32(os.Error.IO_Error), 0}
+			if position >= 0 do session.rules = rule[:]
+			if replay do session = {replay = &recording}
+			disk := filesystem.make(context.allocator)
+			defer filesystem.destroy(&disk)
+			disk.fault_session = &session
+			capture := Capture {disk = &disk, path = options.out, .expected}
+			writer := codegen.Artifact_Writer {data = &capture, .write}
+			log := trace.trace_make()
+			kinds := trace.kind_bit(.Build) | trace.kind_bit(.Diagnostic)
+			if !testing.expect(test, trace.add_sink(&log, {.kinds, receive = observe, data = &capture})) do return
+			result := commands.build(options, {trace = &log, artifacts = &writer})
+			status, _ := faults.complete(&session)
+			testing.expect_value(test, status, faults.Status.OK)
+			testing.expect(test, capture.same)
+			testing.expect_value(test, capture.writes, 1 if position == 1 else 2)
+			testing.expect_value(test, result.exit_code, 0 if position < 0 else 1)
+			testing.expect(test, capture.succeeded == (position < 0))
+			if position < 0 {
+				testing.expect_value(test, capture.size, i64(len(expected)))
+			} else {
+				testing.expect(test, capture.diagnostic)
+			}
+			_, missing := os.file_size_path(options.out)
+			testing.expect_value(test, missing, os.Error.Not_Found)
+		}
+	}
+}
