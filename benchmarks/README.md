@@ -1445,6 +1445,50 @@ At one thread the reservation is off. The first run's slowdown did not repeat.
 Checks took 178.92 / 178.63 ms and compilation took 1,414.84 / 1,412.20 ms in reverse order.
 Both one-thread runners retired about 285.398 billion user instructions per run.
 
+### Schedule generic instances and expansions from the previous index
+
+Compare with `9c9a0dc8` on the fixed 615-file corpus. The new index uses 25,839,160 bytes,
+up 129,056 bytes. At 16 threads, 935 bodies went directly to the serial check.
+They previously created a generic instance or a generated file. Each still runs the current checker.
+
+The first version closed a range as soon as 24 retries were ready. It completed 175 retries.
+The first wave fell from 8.92 to 8.08 ms, but retry waves rose from 1.55 to 2.30 ms.
+Keeping ready callers together until two misses per thread remain unresolved gave these results:
+
+| Indexed checks, 16 threads | Before | After |
+| --- | ---: | ---: |
+| First wave, median ms | 8.92 | 8.06 |
+| Retry waves, median ms | 1.55 | 1.69 |
+| Retry attempts | 234–235 | 216 |
+| Successful retries | 161 | 190 |
+| Serial bodies | 1,234 | 1,205 |
+
+Run the candidate, baseline, baseline and candidate in that order. Each run has six pairs per thread count.
+Use the median of twelve indexed builds per version and thread count.
+
+| Indexed Perf, median ms | 1 thread before / after | 16 threads before / after |
+| --- | ---: | ---: |
+| Rebuild the editor index separately | 258.29 / 257.88 | 258.04 / 256.45 |
+| Body pass | 115.48 / 115.34 | 73.59 / 72.69 |
+| All checks | 178.83 / 178.61 | 109.56 / 108.36 |
+| Load, check and generate | 1412.24 / 1410.57 | 298.01 / 296.15 |
+| Complete report | 1660.79 / 1659.17 | 566.66 / 564.81 |
+
+The CLI has no previous index. Six balanced rounds gave these median wall times:
+
+| CLI, median ms | 1 thread before / after | 16 threads before / after |
+| --- | ---: | ---: |
+| Text | 1485.5 / 1483 | 299 / 300 |
+| FMDB | 1570.5 / 1521 | 312.5 / 312.5 |
+
+All 96 measured Perf builds and 48 CLI builds matched their respective executable references.
+All 26 JSON diagnostics matched at both thread counts across the two versions.
+
+In reverse order, checks took 179.01 / 178.55 ms at one thread and 109.65 / 108.87 ms at 16 threads.
+At 16 threads, the body pass took 73.71 / 72.85 ms and compilation took 298.46 / 297.21 ms.
+The complete report took 567.61 / 566.19 ms. The runner retired 288.124 / 287.793 billion user instructions.
+The CLI has no scheduling hints. The 16-thread FMDB median remained 12.5 ms above text.
+
 ### Moving a procedure between compiler modules
 
 Freeze `src/driver` on Linux amd64 with `--release --portable --database`. Use a separate copy for each trial.

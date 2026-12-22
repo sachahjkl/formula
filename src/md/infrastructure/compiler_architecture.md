@@ -740,11 +740,19 @@ serial walk can evaluate constants between visits.
     This hint saves a serial retry on the first conversion. Never copy a conversion from the old check.
     Each worker owns its body range. Clear its flags on failure with the other node annotations.
   - Only a specialization miss can request a retry. Workers cannot publish an expansion. Leave those bodies for the serial join.
+  - During indexing, remember which source bodies created instances or generated files.
+    Match the symbol, declaration node and unchanged file before routing a body directly to the serial join.
+    This is only a scheduling hint. Always check the current body, even if a different caller now creates the instance.
+    Keep adjacent ready callers together. With an index, wait for a full wave and two unresolved misses
+    per thread before closing a range. This amortizes thread startup while producers advance between ranges.
+    If too few misses remain for another wave, include the tail in the current range.
+    Commit earlier producers before testing the next range for ready instances.
   - Remember the first empty slot of the append-only instance table. If the slot remains empty, the key is still absent.
     An occupied slot only schedules work. A collision cannot supply a result because the worker repeats the full lookup.
-  - Charge only unresolved instance misses to the retry budget. An expansion cannot become ready in this wave.
-    Bound each scan by the remaining procedures and the number of deferred bodies. Keep at most eight retry ranges.
+  - Without an index, charge only unresolved instance misses to the retry budget. Expansions cannot become ready.
+    Bound each scan by the remaining procedures. The eighth range consumes the remainder.
   - Join each range before reusing the second bank of pending types. Count all serial body checks, including the prefix.
+    Merge only the current range's call edges, in source order. Each worker writes whole edges before advancing its count.
 - **Pending types.** When the program can see type numbers ("Interning"), a worker makes each new structural type in its own range of `Program.types` and `Program.fields`. The join interns it in symbol order and rewrites the types of the nodes of that body only. The numbers are then the ones of a check on one thread.
 - **The measures and the layers** are in [units.md](units.md).
 

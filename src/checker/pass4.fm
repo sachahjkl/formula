@@ -886,7 +886,14 @@ pass4_worker_run :: proc(w: ^Pass4_Worker_State) {
 				w.results[idx] = Pass4_Proc_Result {deferred = false, worker_idx = w.worker_idx, wave_idx = w.wave_idx}
 				continue
 			}
-			if sym.is_asm || sym.kind_data.procedure.nested_scope != nil {
+			serial := false
+			if wp.semantic_queries != nil && int(sid) < len(wp.previous_queries.serial_bodies) &&
+			int(sym.file_index) < len(wp.semantic_queries.files) && wp.semantic_queries.files[sym.file_index].unchanged {
+				key   := u64(sym.file_index) << 32 | u64(sym.decl_node)
+				serial = wp.previous_queries.serial_bodies[sid] == key && key != 0
+				if serial do w.queries.stats.serial_hints += 1
+			}
+			if serial || sym.is_asm || sym.kind_data.procedure.nested_scope != nil {
 				w.deferred_count += 1
 				w.results[idx]    = Pass4_Proc_Result {deferred = true, worker_idx = w.worker_idx, wave_idx = w.wave_idx}
 				continue
@@ -981,7 +988,7 @@ Body_Wave_Summary :: struct {
 	has_pending:    bool,
 }
 
-run_pass4_parallel_wave :: proc(p: ^Program, proc_sids: []u32, sched_idx: []u32, giant_end: int, results: []Pass4_Proc_Result, enable_pending: bool = false, wave_slot: u8 = 0, any_all_out: ^[]Pending_Any_Coercion = nil, summary: ^Body_Wave_Summary = nil) -> bool {
+run_pass4_parallel_wave :: proc(p: ^Program, proc_sids: []u32, sched_idx: []u32, giant_end: int, results: []Pass4_Proc_Result, enable_pending: bool = false, wave_slot: u8 = 0, any_all_out: ^[]Pending_Any_Coercion = nil, summary: ^Body_Wave_Summary = nil, first_result := 0) -> bool {
 	wave_count := len(sched_idx)
 	if p.thread_count < 2 || wave_count < PASS4_MIN_WAVE_PROCS || (wave_count < PASS4_MIN_PARALLEL_NO_GIANT && giant_end < 2) || p.arena == nil do return false
 	wave_started        := profile_time(p.native_profile) if p.native_profile != nil && p.semantic_queries != nil else 0
@@ -1032,8 +1039,7 @@ run_pass4_parallel_wave :: proc(p: ^Program, proc_sids: []u32, sched_idx: []u32,
 
 	ctx_cap := PASS4_CTX_CAP_DEFAULT
 	if wave_count > PASS4_CTX_LARGE_WAVE_MIN do ctx_cap = PASS4_CTX_CAP_LARGE_WAVE
-	ctx_all_raw := memory.arena_allocate_bytes(p.arena, worker_count * ctx_cap * size_of(Context_Call_Edge), align_of(Context_Call_Edge)) or_return
-	ctx_all     := ([^]Context_Call_Edge)(raw_data(ctx_all_raw))[:worker_count * ctx_cap]
+	ctx_all := memory.arena_allocate_slice_uninitialized(p.arena, Context_Call_Edge, worker_count * ctx_cap) or_return
 
 	use_pending := enable_pending && !p.allow_parallel_type_lock && wave_slot < PENDING_WAVES
 	any_all: []Pending_Any_Coercion
@@ -1045,7 +1051,7 @@ run_pass4_parallel_wave :: proc(p: ^Program, proc_sids: []u32, sched_idx: []u32,
 		}
 	}
 
-	workers: [MAX_COMPILER_THREADS]Pass4_Worker_State
+	workers: [MAX_COMPILER_THREADS]Pass4_Worker_State = ---
 	worker_arenas: [MAX_COMPILER_THREADS]^memory.Arena
 
 	for wi in 0..<worker_count {
@@ -1163,18 +1169,18 @@ run_pass4_parallel_wave :: proc(p: ^Program, proc_sids: []u32, sched_idx: []u32,
 		}
 	}
 
-	if wave_started > 0 {
+	if p.semantic_queries != nil {
 		stats := &p.semantic_queries.stats
-		stats.wave_nanoseconds[wave_slot] += profile_time(p.native_profile) - wave_started
-		stats.wave_attempts[wave_slot]    += wave_count
-		stats.wave_deferred[wave_slot]    += wave.deferred_count
+		if wave_started > 0 do stats.wave_nanoseconds[wave_slot] += profile_time(p.native_profile) - wave_started
+		stats.wave_attempts[wave_slot] += wave_count
+		stats.wave_deferred[wave_slot] += wave.deferred_count
 	}
 	p.local_count = max_local
 	if summary != nil do summary^ = wave
 	if !has_edges do return true
 
-	// Merge context call edges in canonical proc_sids order for 100% deterministic diagnostics.
-	for idx in 0..<len(proc_sids) {
+	// Workers write whole edges. Merge only the ranges they initialized, in symbol order.
+	for idx in first_result..<len(results) {
 		r := results[idx]
 		if !r.deferred && r.ctx_count > 0 {
 			w_edges := workers[r.worker_idx].ctx_calls
@@ -1209,6 +1215,19 @@ record_body_size :: proc(sizes: ^Body_Sizes, index: int, symbol: ^Symbol_Info) #
 @(private = "file")
 instance_retry_ready :: proc(p: ^Program, result: Pass4_Proc_Result) -> bool {
 	return result.instance_miss != 0 && p.poly_hash_table[result.instance_miss - 1] != 0
+}
+
+@(private = "file")
+another_retry_wave :: proc(tail: []Pass4_Proc_Result) -> bool {
+	remaining := 0
+
+	for result in tail {
+		if result.instance_miss == 0 do continue
+		remaining += 1
+		if remaining == PASS4_MIN_PARALLEL_NO_GIANT do return true
+	}
+
+	return false
 }
 
 check_bodies_list :: proc(p: ^Program, proc_sids: []u32, known_sizes: ^Body_Sizes = nil) {
@@ -1281,9 +1300,11 @@ check_bodies_list :: proc(p: ^Program, proc_sids: []u32, known_sizes: ^Body_Size
 
 	if wave.deferred_count == 0 && !wave.has_pending do return
 
-	// Only missing instances can become ready. Limit retries to eight disjoint ranges.
-	budget := max(PASS4_MIN_PARALLEL_NO_GIANT, (wave.deferred_count + 7) / 8)
-	end    := 0
+	// A plan keeps adjacent ready callers together until enough slots need another join.
+	budget  := max(PASS4_MIN_PARALLEL_NO_GIANT, (wave.deferred_count + 7) / 8)
+	planned := p.previous_queries != nil && len(p.previous_queries.serial_bodies) != 0
+	ranges  := 0
+	end     := 0
 
 	for symbol_id, index in proc_sids {
 		result := results[index]
@@ -1294,7 +1315,14 @@ check_bodies_list :: proc(p: ^Program, proc_sids: []u32, known_sizes: ^Body_Size
 			giants  := 0
 			unavailable := 0
 
-			for end < count && unavailable < budget {
+			ranges += 1
+
+			for end < count {
+				if !planned && unavailable >= budget do break
+				if planned && ranges < 8 && retries >= PASS4_MIN_PARALLEL_NO_GIANT && unavailable >= 2 * int(p.thread_count) {
+					if another_retry_wave(results[end:]) do break
+					ranges = 8
+				}
 				candidate := end
 				end       += 1
 				if results[candidate].instance_miss == 0 do continue
@@ -1312,7 +1340,7 @@ check_bodies_list :: proc(p: ^Program, proc_sids: []u32, known_sizes: ^Body_Size
 				retries += 1
 			}
 
-			_      = run_pass4_parallel_wave(p, proc_sids, sched_idx[:retries], giants, results, true, 1, &any_wave1)
+			_      = run_pass4_parallel_wave(p, proc_sids, sched_idx[:retries], giants, results[:end], true, 1, &any_wave1, first_result = index)
 			result = results[index]
 		}
 		if result.deferred do check_single_proc_body(p, symbol_id)
@@ -1914,6 +1942,7 @@ program_can_parallel_intern_types :: proc(p: ^Program) -> bool {
 
 check_pass4_all_bodies :: proc(p: ^Program) {
 	if p.semantic_queries != nil && !p.semantic_queries.replay_only {
+		p.semantic_queries.serial_bodies, _        = memory.arena_allocate_slice(p.semantic_queries.arena, u64, int(p.symbol_count))
 		p.semantic_queries.generic_declarations, _ = memory.arena_allocate_slice(p.semantic_queries.arena, ^Generic_Declaration, int(p.symbol_count))
 		p.semantic_queries.template_syntax, _      = memory.arena_allocate_slice(p.semantic_queries.arena, ^Template_Syntax, int(p.symbol_count))
 	}
@@ -1947,7 +1976,13 @@ check_pass4_all_bodies :: proc(p: ^Program) {
 	if p.thread_count < 2 || initial_sym_count < PASS4_MIN_PARALLEL_SYMS || p.arena == nil {
 		for sid := u32(1); sid < p.symbol_count; sid += 1 {
 			if check_cancelled(p) do return
+			files     := p.file_count
+			instances := p.poly_instance_count
 			check_single_proc_body(p, sid)
+			if (files != p.file_count || instances != p.poly_instance_count) && p.semantic_queries != nil && int(sid) < len(p.semantic_queries.serial_bodies) {
+				symbol := &p.symbols[sid]
+				p.semantic_queries.serial_bodies[sid] = u64(symbol.file_index) << 32 | u64(symbol.decl_node)
+			}
 		}
 
 		return
