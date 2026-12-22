@@ -1,0 +1,100 @@
+#module commands
+
+#import "std:bytes"
+#import "std:format"
+#import "std:memory"
+#import "std:os"
+#import "../self_build"
+
+SELF_BUILD_WARMUPS :: 120
+SELF_BUILD_THREADS :: "16"
+SELF_BUILD_SOURCE :: "src/driver"
+
+@(private)
+self_build_line_count :: proc(arena: ^memory.Growing_Arena, compiler, root: string) -> (i64, bool) {
+	mark := memory.growing_arena_mark(arena)
+	defer memory.growing_arena_reset(arena, mark)
+	args   := ["measure", SELF_BUILD_SOURCE, "--release", "--threads", SELF_BUILD_THREADS, "--format", "json", "-q"]
+	result := run_capture(arena, compiler, args, working_dir = root) or { return 0, false }
+	lines, parsed := self_build.line_count(transmute(string) result.stdout_bytes, memory.growing_arena_allocator(arena))
+	if result.exit_code == 0 && parsed do return lines, true
+	write_stderr(transmute(string) result.stdout_bytes)
+	write_stderr(transmute(string) result.stderr_bytes)
+	return 0, fail("cannot read the release self-build line count")
+}
+
+@(private)
+self_build_compile :: proc(arena: ^memory.Growing_Arena, compiler, root, output, threads: string) -> (microseconds: i64, ok: bool) {
+	mark := memory.growing_arena_mark(arena)
+	defer memory.growing_arena_reset(arena, mark)
+	args   := ["build", SELF_BUILD_SOURCE, "--release", "--threads", threads, "--cache", "never", "--format", "json", "-q", "-o", output]
+	result := run_capture(arena, compiler, args, working_dir = root) or { return 0, false }
+	stdout := transmute(string) result.stdout_bytes
+	microseconds, ok = self_build.duration(stdout, memory.growing_arena_allocator(arena))
+	if result.exit_code == 0 && ok do return
+	write_stderr(stdout)
+	write_stderr(transmute(string) result.stderr_bytes)
+	return 0, fail("cannot read uncached self-build time for ", output)
+}
+
+command_measure_self_build :: proc(arena: ^memory.Growing_Arena, repo_root: string) -> int {
+	allocator        := memory.growing_arena_allocator(arena)
+	root, root_error := os.absolute_path(repo_root, allocator)
+	if root_error != .None do return fail_status("cannot resolve repository root ", repo_root)
+
+	// The single-thread fixed point checks that the installed compiler matches these sources.
+	compiler     := selfhost_release_path(arena, root) or { return 1 }
+	installed    := read_file_bytes(arena, compiler) or { return 1 }
+	build_folder := join_path(arena, root, "build") or { return 1 }
+	folder, folder_error := os.make_directory_temp(build_folder, "self-build-*", allocator)
+	if folder_error != .None {
+		format.eprintln("formulatool: cannot create self-build output folder in {}: {}", build_folder, folder_error)
+		return 1
+	}
+	defer _ = remove_tree(folder)
+
+	reference_path   := join_path(arena, folder, "reference", compiler_binary_name()) or { return 1 }
+	reference_folder := join_path(arena, folder, "reference") or { return 1 }
+	if !make_directory_all(reference_folder) do return 1
+	reference_time := self_build_compile(arena, compiler, root, reference_path, "1") or { return 1 }
+	reference      := read_file_bytes(arena, reference_path) or { return 1 }
+	if !bytes.equal(reference, installed) do return fail_status("one-thread self-build differs from ", compiler)
+
+	lines := self_build_line_count(arena, compiler, root) or { return 1 }
+	// At one million lines per second, the time budget is one microsecond per line.
+	limit := lines
+	format.println("self-build: {} · {} · release · {} threads · cache never", compiler, SELF_BUILD_SOURCE, SELF_BUILD_THREADS)
+	format.println("lines={} target_lines_per_second=1000000 limit_ms={:.3f}", lines, f64(limit) / 1_000)
+	format.println("series\trun\tms")
+	format.println("reference\t1\t{:.1f}", f64(reference_time) / 1_000)
+
+	samples: [self_build.SAMPLES]i64
+
+	for phase in ["warmup", "sample"] {
+		count := SELF_BUILD_WARMUPS if phase == "warmup" else len(samples)
+
+		for index in 0..<count {
+			mark := memory.growing_arena_mark(arena)
+			defer memory.growing_arena_reset(arena, mark)
+			name := format.to_string("{}-{}-{}", phase, index + 1, compiler_binary_name(), allocator = allocator)
+			if len(name) == 0 do return fail_status("cannot name self-build output")
+			output   := join_path(arena, folder, name) or { return 1 }
+			duration := self_build_compile(arena, compiler, root, output, SELF_BUILD_THREADS) or { return 1 }
+			binary   := read_file_bytes(arena, output) or { return 1 }
+			if !bytes.equal(binary, reference) do return fail_status("self-build differs from one-thread reference: ", output)
+			if !bytes.equal(binary, installed) do return fail_status("self-build differs from installed compiler: ", output)
+			if error := os.remove(output); error != .None {
+				format.eprintln("formulatool: cannot remove {}: {}", output, error)
+				return 1
+			}
+			format.println("{}\t{}\t{:.1f}", phase, index + 1, f64(duration) / 1_000)
+			if phase == "sample" do samples[index] = duration
+		}
+	}
+
+	median, tail, above_target := self_build.summary(samples, limit)
+	format.println("samples={} median_ms={:.3f} last_{}_median_ms={:.3f} above_target={}/{}",
+		len(samples), f64(median) / 1_000, self_build.TAIL, f64(tail) / 1_000, above_target, len(samples))
+	if median >= limit do return fail_status("median release self-build throughput must exceed 1000000 lines per second")
+	return 0
+}

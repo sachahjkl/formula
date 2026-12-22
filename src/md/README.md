@@ -10,7 +10,7 @@ The primary compiler in `src/` is written in pure Formula, targets x86-64 (Linux
 
 ## The numbers that drive the design
 
-- **Release self-build**: at least 1,000,000 lines per second at the median on `workhorse` with 16 threads and no compiler cache. See the [speed budget](infrastructure/speed_budget.md).
+- **Release self-build**: exceed 1,000,000 lines per second at the median on `workhorse` with 16 threads and no compiler cache. See the [speed budget](infrastructure/speed_budget.md).
 - **The first user**: the `src` of modus, originally 606,617 lines of Odin converted by the now-retired translator and now 100% native Formula ([infrastructure/translator.md](infrastructure/translator.md), "Retirement").
 
 ## The important subtleties

@@ -335,7 +335,10 @@ Compiled from `tools/formulatool/`. `--help` lists each command, `<command> --he
 - `selfhost-test`: Check both compiler fixed points, PE32+, Modus modules, object emission and the project tool.
 - `modus-tests`: Run freestanding Modus `@(test)` suites.
 - `measure`: Time a million-line corpus. Use `measure --scaling` to compare worker counts on `src/driver`.
+- `measure --self-build`: Check release self-build throughput on an idle host. Each binary must match the one-thread build and the installed compiler.
 - `fuzz [--count N] [--seed N]`: Run deterministic crash and differential fuzzing.
+- `fuzz --programs-only`: Skip mutants and stop at the first difference.
+- `qualification-report <directory> --first-seed N`: Check archived reports and log digests. Add `--programs-only` for records from runs without mutants.
 - `site [folder]`: Build the static site (honors `FORMULA_BIN`).
 - `bench [--runs N] [--cycles] [name...]`: Build and compare programs. Use `bench --cycles --publish` on a clean revision to refresh all results.
 - `readme`: Update the generated module count and benchmark summary. `check` detects stale values.

@@ -7,8 +7,11 @@ Keep historical estimates separate from measured results.
 
 ## Release self-build gate
 
+The internal `self_build` module reads compiler events and summarizes a fixed series.
+The command owns the compiler runs. This separation lets synthetic samples check the gate without measuring the host.
+
 The reference is `workhorse`: Linux, Intel Xeon E-2388G, eight cores and 16 hardware threads.
-The floor is **1,000,000 physical source lines per second** for a complete release self-build with the compiler cache disabled.
+The median release self-build must exceed **1,000,000 physical source lines per second** with the compiler cache disabled.
 Use a release compiler built from the same revision. Run from the repository root with a distinct output path.
 
 ```sh
@@ -26,8 +29,14 @@ Report absolute time on unchanged inputs too. Adding source lines cannot demonst
 Follow the [release measurement](../../../site/notes/speed-release.html) for comparisons.
 Use a quiet machine, warm the system with 120 builds and alternate order across 80 pairs.
 Compare both compilers on identical inputs against their respective reference outputs.
-Check each compiler against its own source separately. Report the full median, last 24 median and count meeting the floor.
+Check each compiler against its own source separately. Report the full median, last 24 median and count above the target.
 The full median decides the gate. Report sustained drift separately. A noisy result needs another controlled comparison before claiming a gain.
+
+For one revision, run `formulatool measure --self-build` on the reference host.
+Use 120 warmups and 80 measured builds. Compare each output with a one-thread release build and the installed compiler.
+Accept one successful, uncached result per run. A byte mismatch or missing measurement fails the command.
+Keep the samples and the line count. At exactly one microsecond per line, the build reaches the target without exceeding it.
+Require a shorter median duration. Ordinary tests exclude this host-dependent measurement.
 
 On 2026-12-16, 231,860 lines took 229 ms at the median. Only 57 of 80 builds met the floor.
 The last 24 took 234.8 ms at the median. This is a historical result, not a budget for extra work.

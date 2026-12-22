@@ -1,0 +1,249 @@
+#module qualification
+
+#import "std:crypto/sha256"
+#import "std:encoding/base"
+#import "std:encoding/json"
+#import "std:format"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:slice"
+#import "std:strings"
+#import "std:text/strconv"
+
+@(private)
+ORACLES :: [
+	"debug", "release", "release --threads 1", "release --list-walks", "#run",
+	"release --cpu x86-64-v3", "release --cpu x86-64-v4", "release --target windows",
+]
+
+@(private)
+Field :: enum {
+	Revision, Mode, First_Seed, Assigned, Completed, Next_Seed, Final, Outcome, Findings, Seconds, Oracles, Log_SHA256,
+}
+
+@(private)
+FIELDS :: [Field]string {
+	.Revision = "revision", .Mode = "mode", .First_Seed = "first_seed", .Assigned = "assigned",
+	.Completed = "completed", .Next_Seed = "next_seed", .Final = "final", .Outcome = "outcome",
+	.Findings = "findings", .Seconds = "seconds", .Oracles = "oracles", .Log_SHA256 = "log_sha256",
+}
+
+Record :: struct {
+	next_seed: u64,
+	findings:  u64,
+	seconds:   u64,
+	digest:    [sha256.DIGEST_SIZE]u8,
+}
+
+@(private)
+Folder :: struct {
+	name: string,
+	seed: u64,
+}
+
+Totals :: struct {
+	folders:   int,
+	completed: u64,
+	findings:  u64,
+	seconds:   u64,
+	next_seed: u64,
+}
+
+audit :: proc(arena: ^memory.Growing_Arena, directory: string, first_seed: u64, programs_only: bool)
+-> (totals: Totals, bad_folder: string, issue: string) {
+	allocator := memory.growing_arena_allocator(arena)
+	entries, list_error := os.read_directory(directory, allocator)
+	if list_error != .None do return {}, "", os.error_string(list_error)
+
+	folders := memory.growing_arena_allocate_slice(arena, Folder, len(entries)) or {
+		return {}, "", "cannot allocate the list of record folders"
+	}
+	folder_count := 0
+
+	for entry in entries {
+		mark := memory.growing_arena_mark(arena)
+		defer memory.growing_arena_reset(arena, mark)
+		seed, numeric := strconv.parse_u64(entry.name, 10)
+		if !numeric {
+			// A decimal name that overflowed is still a record name.
+			if decimal_name(entry.name) do return {}, entry.name, "folder seed exceeds the unsigned 64-bit range"
+			if entry.is_dir {
+				report_path := path.join(directory, entry.name, "report.json", allocator = allocator)
+				if len(report_path) == 0 do return {}, entry.name, "cannot form report.json path"
+				_, lookup_error := os.lstat(report_path, allocator)
+				if lookup_error != .Not_Found {
+					if lookup_error != .None do return {}, entry.name, os.error_string(lookup_error)
+					return {}, entry.name, "report.json requires a decimal seed as its folder name"
+				}
+			}
+			continue
+		}
+		if entry.type != .Directory do return {}, entry.name, "a decimal seed must name a record folder"
+		folders[folder_count] = Folder {name = entry.name, .seed}
+		folder_count         += 1
+	}
+
+	if folder_count == 0 do return {}, "", "no qualification records"
+
+	slice.sort_by(folders[:folder_count], proc(left, right: Folder) -> bool {
+			return left.seed < right.seed || (left.seed == right.seed && left.name < right.name)
+		})
+	totals = Totals {folders = folder_count, next_seed = first_seed}
+
+	for folder in folders[:folder_count] {
+		if folder.seed < totals.next_seed do return {}, folder.name, "seed range overlaps the preceding range or starts before --first-seed"
+		if folder.seed > totals.next_seed do return {}, folder.name, "gap in the seed series"
+		// Keep the failing record's diagnostic alive until the command prints it.
+		mark := memory.growing_arena_mark(arena)
+		record, record_issue := audit_record(arena, directory, folder, programs_only)
+		if record_issue != "" do return {}, folder.name, record_issue
+		memory.growing_arena_reset(arena, mark)
+		if record.findings > ~u64(0) - totals.findings do return {}, folder.name, "total findings exceed the unsigned 64-bit range"
+		if record.seconds > ~u64(0) - totals.seconds do return {}, folder.name, "total seconds exceed the unsigned 64-bit range"
+		totals.findings += record.findings
+		totals.seconds  += record.seconds
+		totals.next_seed = record.next_seed
+	}
+
+	totals.completed = totals.next_seed - first_seed
+	return totals, "", ""
+}
+
+@(private)
+decimal_name :: proc(name: string) -> bool {
+	for character in transmute([]u8) name {
+		if character < '0' || character > '9' do return false
+	}
+
+	return len(name) != 0
+}
+
+@(private)
+audit_record :: proc(arena: ^memory.Growing_Arena, directory: string, folder: Folder, programs_only: bool)
+-> (record: Record, issue: string) {
+	// One fixed allocation budget bounds metadata parsing even for a malformed report.
+	backing: [128 * 1024]u8
+	scratch   := memory.arena_make(backing)
+	allocator := memory.arena_allocator(&scratch)
+
+	report_path := path.join(directory, folder.name, "report.json", allocator = memory.growing_arena_allocator(arena))
+	if len(report_path) == 0 do return {}, "cannot form report.json path"
+	report_info, report_error := os.lstat(report_path, allocator)
+	if report_error != .None || report_info.type != .Regular do return {}, "report.json is missing or is not a regular file"
+	data, read_error := os.read_entire_file(report_path, allocator)
+	if read_error != .None do return {}, "cannot read report.json within the metadata budget"
+	record, issue = read_record(transmute(string) data, allocator, folder.seed, programs_only)
+	if issue != "" do return {}, issue
+
+	log_path := path.join(directory, folder.name, "fuzz.log", allocator = memory.growing_arena_allocator(arena))
+	if len(log_path) == 0 do return {}, "cannot form fuzz.log path"
+	log_info, log_error := os.lstat(log_path, allocator)
+	if log_error != .None || log_info.type != .Regular do return {}, "fuzz.log is missing or is not a regular file"
+	file := os.open(log_path, { .Read }) or open_error {
+		return {}, log_issue(arena, "open", log_path, open_error)
+	}
+	defer _ = os.close(file)
+	// The generic reader maps distinct system errors to io.Error.IO_Error.
+	state := sha256.init()
+	buffer: [8192]u8
+
+	for {
+		count, log_read_error := os.read(file, buffer)
+		if log_read_error != .None && log_read_error != .EOF {
+			return {}, log_issue(arena, "read", log_path, log_read_error)
+		}
+		sha256.update(&state, buffer[:count])
+		if log_read_error == .EOF do break
+		if count == 0 do return {}, log_issue(arena, "read", log_path, .IO_Error)
+	}
+
+	if sha256.final(&state) != record.digest do return {}, "fuzz.log does not match log_sha256"
+	return record, ""
+}
+
+@(private)
+log_issue :: proc(arena: ^memory.Growing_Arena, operation, log_path: string, failure: os.Error) -> string {
+	message := format.to_string("cannot {} {}: {}", operation, log_path, os.error_string(failure), allocator = memory.growing_arena_allocator(arena))
+	if len(message) == 0 do return "cannot hash fuzz.log"
+	return message
+}
+
+read_record :: proc(text: string, allocator: Allocator, folder_seed: u64, programs_only: bool)
+-> (record: Record, issue: string) {
+	tape, parse_error := json.tape_parse(text, json.Parse_Options {}, allocator)
+	if parse_error.kind != .None do return {}, "report.json is invalid or exceeds the metadata budget"
+	object := json.tape_root(&tape)
+	if json.tape_kind(&tape, object) != .Object do return {}, "report.json must contain an object"
+
+	fields: [Field]json.Value_Index
+	key, value, has_pair := json.tape_object_first(&tape, object)
+
+	for has_pair {
+		field_index, known := slice.linear_search(FIELDS[:], key)
+		if known {
+			field := Field(field_index)
+			if fields[field] != 0 do return {}, "report.json repeats a qualification field"
+			fields[field] = value
+		}
+		key, value, has_pair = json.tape_object_next(&tape, object, value)
+	}
+
+	mode, _ := json.tape_string(&tape, fields[.Mode])
+	if programs_only {
+		if mode != "programs-only" do return {}, "report.json requires mode programs-only"
+	} else if fields[.Mode] != 0 {
+		return {}, "report.json must omit mode for complete qualification"
+	}
+
+	revision, _   := json.tape_string(&tape, fields[.Revision])
+	log_digest, _ := json.tape_string(&tape, fields[.Log_SHA256])
+	revision_bytes: [20]u8
+	digest: [sha256.DIGEST_SIZE]u8
+	if !decode_lower_hex(revision, revision_bytes) do return {}, "revision must be a 40-digit lowercase hexadecimal Git revision"
+	if !decode_lower_hex(log_digest, digest) do return {}, "log_sha256 must be a 64-digit lowercase hexadecimal digest"
+
+	final, _ := json.tape_bool(&tape, fields[.Final])
+	if !final do return {}, "report.json does not record a final result"
+	first_seed := json.tape_uint(&tape, fields[.First_Seed]) or { return {}, "first_seed must be an unsigned integer" }
+	assigned   := json.tape_uint(&tape, fields[.Assigned]) or { return {}, "assigned must be an unsigned integer" }
+	completed  := json.tape_uint(&tape, fields[.Completed]) or { return {}, "completed must be an unsigned integer" }
+	next_seed  := json.tape_uint(&tape, fields[.Next_Seed]) or { return {}, "next_seed must be an unsigned integer" }
+	findings   := json.tape_uint(&tape, fields[.Findings]) or { return {}, "findings must be an unsigned integer" }
+	seconds    := json.tape_uint(&tape, fields[.Seconds]) or { return {}, "seconds must be an unsigned integer" }
+
+	if first_seed != folder_seed do return {}, "first_seed does not match the folder name"
+	if assigned == 0 || completed != assigned do return {}, "report.json does not cover the full assigned seed range"
+	if completed > ~u64(0) - first_seed || next_seed != first_seed + completed {
+		return {}, "next_seed does not follow the completed seed range"
+	}
+	outcome, _       := json.tape_string(&tape, fields[.Outcome])
+	expected_outcome := "success" if findings == 0 else "failure"
+	if outcome != expected_outcome do return {}, "outcome does not match the finding count"
+	if !oracles_match(&tape, fields[.Oracles]) do return {}, "oracles must list each of the eight qualification configurations once"
+	return Record {.next_seed, .findings, .seconds, .digest}, ""
+}
+
+@(private)
+decode_lower_hex :: proc(text: string, decoded: []u8) -> bool {
+	if len(text) != 2 * len(decoded) || strings.index_any(text, "ABCDEF") >= 0 do return false
+	_, decode_error := base.hex_decode_into(decoded, text)
+	return decode_error == .None
+}
+
+@(private)
+oracles_match :: proc(tape: ^json.Tape, array: json.Value_Index) -> bool {
+	if json.tape_array_count(tape, array) != len(ORACLES) do return false
+	seen: [len(ORACLES)]bool
+	element, has_element := json.tape_array_first(tape, array)
+
+	for has_element {
+		name, _      := json.tape_string(tape, element)
+		index, found := slice.linear_search(ORACLES[:], name)
+		if !found || seen[index] do return false
+		seen[index] = true
+		element, has_element = json.tape_array_next(tape, array, element)
+	}
+
+	return true
+}

@@ -2,9 +2,16 @@
 
 ## Purpose
 
+Count archived results independently of execution. The read-only `formulatool qualification-report` command checks a contiguous series from a specified first seed. Each directory names its first seed. Require a final report with the expected mode, revision, eight configurations, complete range and matching log digest. Reject gaps and overlaps. A complete run with findings contributes coverage and retains its finding count. A valid-program run never contributes to the complete count. An interrupted run stays outside both series.
+
+Use `--programs-only` to compare valid programs across the same builds without mutation. Stop after the first seed with a difference. Record this coverage separately because it does not qualify the mutation checks.
+
 The fuzzer finds the faults of the compiler that the tests miss: a program that two builds compute differently, a crash, an internal error, a build that never ends, and output bytes that depend on the schedule. The faults that hurt before it came from real code (the modules of modus), the real platform (the Windows job of CI) and reviews; the fuzzer of before ran one fixed shape of program and found none in 2,000 cases. Run it with `./build/formulatool fuzz [--count N] [--seed S] [--seconds N]`.
 
 The design follows Csmith and YARPGen, which find miscompiles in GCC and LLVM with random programs free of undefined behaviour, compared across compilers and levels. formula has one compiler, so the fuzzer compares the ways that this compiler builds one program.
+
+The internal `qualification` module validates one report or audits a series on disk.
+The command owns argument parsing and diagnostics. Both paths use the same record rules, including the distinction between complete and programs-only runs.
 
 ## The generator
 
