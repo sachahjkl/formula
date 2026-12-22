@@ -230,6 +230,10 @@ Decode that file into persistent records and resolve its references once. Both p
 Both feed the same checker, compile-time evaluator, lowering, SSA optimization, register allocation, backends, output writers and linker.
 Never perform AST → text → lexer → parser → AST on the structured path. Keep a spelling mirror for diagnostics and lossless export.
 A trusted capture includes observed resources and definitions. Reject a missing resource or mismatched configuration. Do not resolve it on the host.
+The loader can borrow source text. A `#load` result has a different lifetime and identity.
+Give each normalized path one writable address per program, including empty files. Repeated reads reuse it.
+Two names can refer to the same input buffer. The program must keep their image entries distinct
+and leave the input buffer unchanged. Apply this rule to closed text inputs and captured resources alike.
 
 Keep `source export` available to a pre-commit hook. `source export --check` must detect drift without writing.
 Check for extra inputs before publication. An extra `.fm` file can alter the text build even if the expected files match.
