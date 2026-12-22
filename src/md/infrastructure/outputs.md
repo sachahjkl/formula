@@ -17,6 +17,8 @@ The compiler gives facts: the image of the program (its bytes, rebases, referenc
 | A Windows executable (PE32+ `.exe`) | `library/binary/pe` (`std:binary/pe`) with `library/sys/windows` (`std:sys/windows`), run by the build program | Native Windows x86-64 programs (`SUBSYSTEM_WINDOWS_CUI` / `SUBSYSTEM_WINDOWS_GUI`), cross-compiled with no external linker |
 | A dynamic Linux executable (ELF64) | `library/binary/elf` (`elf.file_dynamic`, `elf.write_dynamic`), run by the build program | Linux x86-64 programs dynamically linking C `.so` shared libraries (`PT_INTERP`, `PT_DYNAMIC`, `.dynsym`, `.dynstr`, `.hash`, `.rela.dyn`, `.got`) with no external linker |
 
+An object without `main` uses each concrete procedure and global of the root module as a reachability root. A top-level `#run` does not change those roots or suppress the object writer.
+
 ## Native Linux programs with system imports
 
 Use the static writer unless the executable reaches a foreign procedure. For native Linux

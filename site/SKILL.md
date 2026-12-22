@@ -715,7 +715,9 @@ Use `~` for binary exclusive OR or unary complement. `^T` is a pointer type.
 - `#add_context field: T = default` extends `Context`.
 - `context` is read-only inside procedures. Change it for a lexical block with `push_context(field = value) { ... }`.
 - The compiler passes `context` in `r15` only through call subgraphs that read it.
-- `#run expr` evaluates Formula code at compile time. `--impure` runs it as native code.
+- `#run expr` evaluates Formula code at compile time.
+- `build --impure` runs a build script's top-level `#run` statements as native code. Use it with executable mode and a root module without `main`.
+- `build --emit obj` and `build --emit ir` write their requested outputs when a top-level `#run` succeeds, even without `main`.
 - A standalone `#run { ... }` executes during checking. The block cannot read a runtime local from its caller.
 - Mark a mutable module variable with `#no_reset` to keep its last successful compile-time value at startup.
 - `#compile_time` identifies compile-time execution. `#procedure` gives the current name. `#filepath` gives the remapped source directory.
