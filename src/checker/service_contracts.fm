@@ -1,0 +1,349 @@
+#module checker
+
+#import "std:collections"
+#import "std:lang/parser"
+#import "std:memory"
+#import "std:slice"
+#import "std:strings"
+
+@(private = "file")
+Service_Scope :: struct {
+	provided: []u32,
+	construction: bool,
+	bindings: Service_Site,
+	outer: u32,
+}
+
+@(private = "file")
+Service_Reference :: struct {
+	caller: u32,
+	target: u32,
+	site: Service_Site,
+	origin: Effect_Place,
+}
+
+@(private = "file")
+Service_Indirect :: struct {
+	signature: Type_Id,
+	site: Service_Site,
+}
+
+@(private)
+Service_Graph :: struct {
+	allocator: Allocator,
+	scopes: collections.Array(Service_Scope),
+	calls: collections.Array(Service_Call),
+	operations: collections.Array(Service_Operation),
+	references: collections.Array(Service_Reference),
+	implementations: collections.Array(Service_Reference),
+	indirect: collections.Array(Service_Indirect),
+	unlowered: Service_Site,
+}
+
+@(private = "file")
+service_scope_at :: proc(graph: ^Service_Graph, index: u32) -> Service_Scope {
+	return graph.scopes.data[index - 1] if index != 0 else {}
+}
+
+@(private = "file")
+service_unlowered :: proc(graph: ^Service_Graph, site: Service_Site) {
+	first := graph.unlowered
+	if first.node == parser.NO_NODE || site.file < first.file || (site.file == first.file && site.node < first.node) {
+		graph.unlowered = site
+	}
+}
+
+@(private)
+service_push_provider :: proc(p: ^Program, graph: ^Service_Graph, caller: u32, pending: ^collections.Stack(Effect_Node), item: Effect_Node) -> bool {
+	nodes := p.files[item.file].ast.nodes
+	stmt  := nodes[item.node]
+	outer := service_scope_at(graph, item.service_scope)
+	count := len(outer.provided)
+
+	for binding := stmt.a; binding != parser.NO_NODE; binding = nodes[binding].next do count += 1
+
+	provided, failure := memory.make_slice_non_zeroed(u32, count, graph.allocator)
+	if failure != .None do return false
+	used := copy(provided, outer.provided)
+	if collections.array_append(&graph.scopes, {
+		provided = outer.provided, construction = true, outer = item.service_scope,
+	}) != .None do return false
+	construction := u32(graph.scopes.count)
+
+	for binding := stmt.a; binding != parser.NO_NODE; binding = nodes[binding].next {
+		if service := service_binding_provider(p, caller, item.file, binding); service != 0 {
+			provided[used] = service
+			used += 1
+		}
+		if !collections.stack_push(pending, Effect_Node {
+			file = item.file, node = nodes[binding].b, default_site = item.default_site, service_scope = construction,
+			service_lowering_floor = item.service_lowering_floor,
+		}) do return false
+	}
+
+	slice.sort(provided[:used])
+	if collections.array_append(&graph.scopes, {
+		provided = provided[:used], construction = outer.construction, bindings = {item.file, stmt.a}, outer = item.service_scope,
+	}) != .None do return false
+	return collections.stack_push(pending, Effect_Node {
+		file = item.file, node = stmt.b, default_site = item.default_site, service_scope = u32(graph.scopes.count),
+		service_lowering_floor = item.service_lowering_floor,
+	})
+}
+
+@(private)
+service_record_operation :: proc(p: ^Program, graph: ^Service_Graph, caller, service: u32, item: Effect_Node) -> (target: u32, ok: bool) {
+	origin := Service_Site {item.file, item.node}
+	site   := origin if item.default_site.node == parser.NO_NODE else Service_Site {item.default_site.file, item.default_site.node}
+	scope  := service_scope_at(graph, item.service_scope)
+	if collections.array_append(&graph.operations, {
+		procedure = caller, .service, .site, provided = scope.provided, construction = scope.construction,
+	}) != .None do return 0, false
+
+	for index := item.service_scope; index != 0; index = graph.scopes.data[index - 1].outer {
+		bindings := graph.scopes.data[index - 1].bindings
+		if bindings.node == parser.NO_NODE do continue
+		nodes := p.files[bindings.file].ast.nodes
+		for binding := bindings.node; binding != parser.NO_NODE; binding = nodes[binding].next {
+			if service_binding_provider(p, caller, bindings.file, binding) != service do continue
+			target = service_binding_operation(p, caller, bindings.file, binding, call_name(p, item.file, item.node))
+			if target == 0 || !p.symbols[target].checked || p.symbols[target].body_check_failed {
+				program_error_named(p, site.file, error_place_node(site.node), "the checker cannot verify the implementation of service ",
+					p.symbols[service].name, "", "E6454")
+				return 0, true
+			}
+			if index <= item.service_lowering_floor {
+				service_unlowered(graph, site)
+			} else {
+				if !service_record_target(p, item.file, item.node, target) do return 0, false
+				if !has_call_flag(p.files[item.file], item.node, .Service_Local_Context) {
+					context_call_push(p, {
+						caller_sym = caller, callee_sym = target, file_index = site.file, tok = p.files[site.file].ast.nodes[site.node].token,
+					})
+				}
+			}
+			return target, collections.array_append(&graph.implementations, { .caller, .target, .site }) == .None
+		}
+	}
+
+	service_unlowered(graph, site)
+	return 0, true
+}
+
+@(private)
+service_record_calls :: proc(graph: ^Service_Graph, calls: []Effect_Call, index: u32) -> bool {
+	scope := service_scope_at(graph, index)
+	for call in calls {
+		if call.callee == 0 do continue
+		if collections.array_append(&graph.calls, {
+			caller = call.caller, callee = call.callee, site = {call.file, call.node},
+			provided = scope.provided, construction = scope.construction,
+		}) != .None do return false
+	}
+	return true
+}
+
+@(private)
+service_site :: proc(item: Effect_Node) -> Service_Site {
+	if item.default_site.node != parser.NO_NODE do return {item.default_site.file, item.default_site.node}
+	return {item.file, item.node}
+}
+
+@(private)
+service_record_indirect :: proc(p: ^Program, graph: ^Service_Graph, item: Effect_Node, callee: u32) -> bool {
+	file := p.files[item.file]
+	if int(callee) >= len(file.node_types) do return true
+	signature := type_unwrap_distinct(p, file.node_types[callee])
+	return collections.array_append(&graph.indirect, { .signature, site = service_site(item) }) == .None
+}
+
+@(private)
+service_record_reference :: proc(p: ^Program, graph: ^Service_Graph, caller: u32, item: Effect_Node) -> bool {
+	file := p.files[item.file]
+	if int(item.node) >= len(file.node_symbols) || int(item.node) >= len(file.node_types) do return true
+	node := file.ast.nodes[item.node]
+	#partial switch node.kind {
+	case .Expr_Ident, .Expr_Proc_Lit:
+	case .Expr_Selector:
+		if node.a == parser.NO_NODE || file.node_types[node.a] != TYPE_INVALID do return true
+	case:
+		return true
+	}
+	type_id := type_unwrap_distinct(p, file.node_types[item.node])
+	if !type_id_valid(p, type_id) || p.types[type_id].kind != .Proc do return true
+	target := effect_reference_symbol(p, file.node_symbols[item.node])
+	if target == 0 do return true
+	return collections.array_append(&graph.references, {
+		.caller, .target, site = service_site(item), origin = {item.file, item.node},
+	}) == .None
+}
+
+@(private = "file")
+service_test_entry :: proc(symbol: ^Symbol_Info) -> bool {
+	return symbol.kind == .Proc && symbol.module_index == 0 && symbol.is_test && !symbol.is_polymorphic &&
+		!symbol.is_foreign && !symbol.removed && symbol.alias_target == 0 && !symbol.is_private_file
+}
+
+@(private = "file")
+service_check_references :: proc(p: ^Program, graph: ^Service_Graph, solution: ^Service_Solution) -> bool {
+	bindings: Effect_Bindings
+	caller := u32(0)
+	for reference in collections.array_to_slice(&graph.references) {
+		if len(solution.procedures[reference.target].required) == 0 do continue
+		if reference.caller != caller {
+			caller = reference.caller
+			failure: memory.Allocator_Error
+			bindings, failure = effect_bindings(p, caller, graph.allocator, track_value_uses = true)
+			if failure != .None do return false
+		}
+		confined := false
+		for local in bindings.locals {
+			if local.single_initializer && !local.unproven && !local.non_call_use && local.initializer == reference.origin {
+				confined = true
+				break
+			}
+		}
+		if confined do continue
+		program_error_named(p, reference.site.file, error_place_node(reference.site.node), "the service-dependent procedure ",
+			p.symbols[reference.target].name, " cannot escape as a procedure value", "E6452")
+	}
+	return true
+}
+
+@(private = "file")
+service_check_indirect :: proc(p: ^Program, graph: ^Service_Graph, candidates: []u32) {
+	for call in collections.array_to_slice(&graph.indirect) {
+		if !type_id_valid(p, call.signature) do continue
+		for target in candidates {
+			signature := type_unwrap_distinct(p, p.symbols[target].type_id)
+			if !types_assignable(p, call.signature, signature) do continue
+			program_error_named(p, call.site.file, error_place_node(call.site.node), "the indirect call can reach the service-dependent procedure ",
+				p.symbols[target].name, "", "E6452")
+			break
+		}
+	}
+}
+
+@(private = "file")
+service_describe_need :: proc(p: ^Program, solution: ^Service_Solution, need: Service_Need) {
+	if !program_notes_wanted(p) do return
+	allocator := context.temp_allocator
+	path, failure := service_witness(solution, need, allocator)
+	if failure != .None do return
+	defer memory.free_slice(path, allocator)
+	text := strings.builder_make(0, allocator)
+	defer strings.destroy(&text)
+
+	for step, index in path {
+		if index != 0 do _, _ = strings.builder_write_string(&text, " → ")
+		write_contract_name(p, &text, step.procedure)
+	}
+	final_step := path[len(path) - 1]
+	_, _ = strings.builder_write_string(&text, " → ")
+	write_contract_name(p, &text, need.service)
+	if final_step.kind == .Requirement {
+		_, _ = strings.builder_write_string(&text, " declared in #requires")
+	} else if final_step.kind == .Construction_Operation {
+		_, _ = strings.builder_write_string(&text, " used to construct a provider")
+	}
+	file := p.files[final_step.site.file]
+	token := file.ast.nodes[final_step.site.node].token
+	location := file_location_of(p, final_step.site.file, file.ast.tokens[token].start)
+	program_note(p, .Note, strings.to_string(&text), "", file.path, location.line)
+}
+
+@(private)
+check_service_contracts :: proc(p: ^Program, closed_executable: bool, calls: ^collections.Stack(Effect_Call), check_allocation, check_nonblocking: bool) {
+	service_reset_targets(p)
+	storage := memory.growing_arena_make(context.temp_allocator)
+	defer memory.growing_arena_destroy(&storage)
+	allocator := memory.growing_arena_allocator(&storage)
+	if !service_check_with_storage(p, closed_executable, calls, check_allocation, check_nonblocking, allocator) {
+		storage_error(p, p.place_file, p.place_token, "the checker cannot store the service dependency graph", "E5004")
+	}
+}
+
+@(private = "file")
+service_check_with_storage :: proc(p: ^Program, closed_executable: bool, calls: ^collections.Stack(Effect_Call),
+	check_allocation, check_nonblocking: bool, allocator: Allocator) -> bool {
+	procedures, failure := memory.make_slice(Service_Procedure, int(p.symbol_count), allocator)
+	if failure != .None do return false
+	graph := Service_Graph {
+		.allocator,
+		scopes = { .allocator },
+		calls = { .allocator },
+		operations = { .allocator },
+		references = { .allocator },
+		implementations = { .allocator },
+		indirect = { .allocator },
+	}
+	if !effect_calls(p, nil, calls, check_allocation, check_nonblocking, services = &graph) do return false
+
+	entry := lookup_module_symbol(p, Module_Id(0), "main") if closed_executable else u32(0)
+	if entry != 0 do entry = resolve_symbol_alias(p, entry)
+	has_tests := false
+
+	for symbol in u32(1)..<p.symbol_count {
+		procedure := &p.symbols[symbol]
+		if procedure.kind != .Proc || procedure.removed || procedure.alias_target != 0 do continue
+		has_tests |= service_test_entry(procedure)
+		node := service_requirements_node(p, symbol)
+		if node == parser.NO_NODE do continue
+		bound, annotated := service_requirements(p, symbol, allocator) or_return
+		procedures[symbol] = { has_bound = annotated, expose_bound = annotated, .bound, bound_site = {procedure.file_index, node} }
+	}
+
+	solution, failure := service_solve(procedures, collections.array_to_slice(&graph.operations),
+		collections.array_to_slice(&graph.calls), allocator, allocator)
+	if failure != .None do return false
+	defer service_solution_destroy(&solution)
+	previous_errors := p.error_count
+	candidates := collections.Array(u32) { .allocator }
+
+	for needs, symbol in solution.procedures {
+		bound := procedures[symbol].bound_site
+		for need in needs.inferred {
+			if !need.outside_bound do continue
+			program_error_named(p, bound.file, error_place_node(bound.node), "the #requires clause does not permit service ",
+				p.symbols[need.service].name, "", "E6450")
+			service_describe_need(p, &solution, need)
+		}
+	}
+
+	for symbol in u32(1)..<p.symbol_count {
+		procedure := &p.symbols[symbol]
+		needs := solution.procedures[symbol].required
+		if len(needs) == 0 do continue
+		if collections.array_append(&candidates, symbol) != .None do return false
+		if symbol != entry && !service_test_entry(procedure) && !(procedure.is_init && (entry != 0 || has_tests)) do continue
+		need := needs[0]
+		path, path_failure := service_witness(&solution, need, allocator)
+		if path_failure != .None do return false
+		site := path[0].site
+		program_error_named_two(p, site.file, error_place_node(site.node), "the executable entry ", procedure.name,
+			" needs a provider for service ", p.symbols[need.service].name, "", "E6451")
+		service_describe_need(p, &solution, need)
+	}
+
+	if p.error_count != previous_errors do return true
+	if !service_check_references(p, &graph, &solution) do return false
+	if p.error_count == previous_errors do service_check_indirect(p, &graph, collections.array_to_slice(&candidates))
+	for implementation in collections.array_to_slice(&graph.implementations) {
+		if len(solution.procedures[implementation.target].required) == 0 do continue
+		program_error_named(p, implementation.site.file, error_place_node(implementation.site.node), "the provider operation ",
+			p.symbols[implementation.target].name, " needs service specialization", "E6453")
+	}
+	for call in collections.array_to_slice(&graph.calls) {
+		for need in solution.procedures[call.callee].required {
+			_ = slice.binary_search(call.provided, need.service) or_continue
+			program_error_named(p, call.site.file, error_place_node(call.site.node), "the call to ",
+				p.symbols[call.callee].name, " needs service specialization", "E6453")
+			break
+		}
+	}
+	if graph.unlowered.node != parser.NO_NODE && p.error_count == previous_errors {
+		program_error(p, graph.unlowered.file, error_place_node(graph.unlowered.node),
+			"the service operation needs specialization outside its procedure's lexical provider scope", "E6453")
+	}
+	return true
+}

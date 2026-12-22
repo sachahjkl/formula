@@ -46,18 +46,23 @@ Effect_Node :: struct {
 	file:         File_Id,
 	node:         u32,
 	default_site: Effect_Place,
+	service_scope: u32,
+	service_lowering_floor: u32,
+	direct_callee: bool,
 }
 
 @(private = "file")
 Effect_Walk_Result :: enum { Complete, Opaque, Retry, Out_Of_Memory }
 
 @(private = "file")
-effect_result_defaults :: proc(p: ^Program, signature: Type_Id, pending: ^collections.Stack(Effect_Node), site: Effect_Place) -> bool {
+effect_result_defaults :: proc(p: ^Program, signature: Type_Id, pending: ^collections.Stack(Effect_Node), site: Effect_Place, service_scope := u32(0)) -> bool {
 	results := p.types[signature].kind_data.procedure_returns
 
 	for index in results.first_field..<results.first_field + results.count {
 		field := &p.fields[index]
-		if .Has_Default in field.flags && !collections.stack_push(pending, Effect_Node { field.file_index, field.default_node, site }) do return false
+		if .Has_Default in field.flags && !collections.stack_push(pending, Effect_Node {
+			file = field.file_index, node = field.default_node, default_site = site, .service_scope, service_lowering_floor = service_scope,
+		}) do return false
 	}
 
 	return true
@@ -67,7 +72,8 @@ effect_result_defaults :: proc(p: ^Program, signature: Type_Id, pending: ^collec
 @(private = "file")
 effect_body_calls :: proc(p: ^Program, caller: u32, calls: ^collections.Stack(Effect_Call),
 	pending: ^collections.Stack(Effect_Node), defaults: ^collections.Map(Effect_Default, bool),
-	check_allocation, check_nonblocking, require_closed: bool, check_filesystem := false, direct_only := false) -> Effect_Walk_Result {
+	check_allocation, check_nonblocking, require_closed: bool, check_filesystem := false, direct_only := false,
+	services: ^Service_Graph = nil) -> Effect_Walk_Result {
 	symbol := &p.symbols[caller]
 	if symbol.kind != .Proc || !symbol.checked || symbol.removed || symbol.is_foreign || symbol.is_asm || symbol.is_expand || symbol.is_polymorphic || symbol.alias_target != 0 do return .Opaque
 	failure_reporter := p.modules[symbol.module_index].path == "base:prelude" &&
@@ -83,7 +89,7 @@ effect_body_calls :: proc(p: ^Program, caller: u32, calls: ^collections.Stack(Ef
 	checked_bindings := false
 	if collections.map_len(defaults) != 0 do collections.map_clear(defaults)
 	plan: Effect_Plan
-	if !check_filesystem && p.semantic_queries != nil && !signature_has_result_defaults(p, symbol.type_id) {
+	if services == nil && !check_filesystem && p.semantic_queries != nil && !signature_has_result_defaults(p, symbol.type_id) {
 		plan = effect_plan(p, symbol.file_index, body)
 		if plan.key != 0 && p.previous_queries != nil {
 			start := calls.count
@@ -107,6 +113,13 @@ effect_body_calls :: proc(p: ^Program, caller: u32, calls: ^collections.Stack(Ef
 			plan.record = false
 			continue
 		}
+		if services != nil {
+			if node.kind == .Stmt_Provide {
+				if !service_push_provider(p, services, caller, pending, item) do return .Out_Of_Memory
+				continue
+			}
+			if !item.direct_callee && !service_record_reference(p, services, caller, item) do return .Out_Of_Memory
+		}
 		if node.kind == .Expr_Proc_Lit || node.kind == .Decl_Proc || node.kind == .Expr_Run || node.kind == .Type_Proc || node.kind == .Expr_Directive || node.kind == .Expr_Code || node.kind == .Expr_Bake_Arguments do continue
 		if check_filesystem {
 			if node.kind == .Stmt_Const_Decl || node.kind == .Decl_Assert do continue
@@ -117,7 +130,10 @@ effect_body_calls :: proc(p: ^Program, caller: u32, calls: ^collections.Stack(Ef
 			taken      := file.node_symbols[item.node]
 			if check_filesystem && taken == 0 && !filesystem_unknown(calls, caller, item) do return .Out_Of_Memory
 			branch := node.b if taken == 1 else node.c
-			if taken != 0 && branch != parser.NO_NODE && !collections.stack_push(pending, Effect_Node { item.file, branch, item.default_site }) do return .Out_Of_Memory
+			if taken != 0 && branch != parser.NO_NODE && !collections.stack_push(pending, Effect_Node {
+				file = item.file, node = branch, default_site = item.default_site, service_scope = item.service_scope,
+				service_lowering_floor = item.service_lowering_floor,
+			}) do return .Out_Of_Memory
 			continue
 		}
 		if node.kind == .Stmt_Insert || node.kind == .Stmt_Comptime_For || node.kind == .Expr_Insert {
@@ -126,7 +142,10 @@ effect_body_calls :: proc(p: ^Program, caller: u32, calls: ^collections.Stack(Ef
 			if check_filesystem && file.node_symbols[item.node] == 0 && !filesystem_unknown(calls, caller, item) do return .Out_Of_Memory
 
 			for child := generated.node; child != parser.NO_NODE; child = p.files[generated.file].ast.nodes[child].next {
-				if !collections.stack_push(pending, Effect_Node { generated.file, child, item.default_site }) do return .Out_Of_Memory
+				if !collections.stack_push(pending, Effect_Node {
+					file = generated.file, node = child, default_site = item.default_site, service_scope = item.service_scope,
+					service_lowering_floor = item.service_lowering_floor,
+				}) do return .Out_Of_Memory
 			}
 
 			continue
@@ -140,19 +159,33 @@ effect_body_calls :: proc(p: ^Program, caller: u32, calls: ^collections.Stack(Ef
 		}
 		if (node.kind == .Expr_Call && int(item.node) < len(file.node_symbols)) || implicit_operator(p, file, item.node) {
 			binding := file.node_symbols[item.node]
+			service_operation := u32(0)
+			resolution := Effect_Target {}
 			if node.kind == .Expr_Call {
 				if effect_query(p, { item.file, item.node }) {
 					plan.record = false
 					continue
 				}
 				if !effect_call_defaults(p, item, pending, defaults) do return .Out_Of_Memory
+				if services != nil {
+					service_operation = service_call_operation(p, caller, item.file, item.node)
+					if service_operation != 0 {
+						target, complete := service_record_operation(p, services, caller, service_operation, item)
+						if !complete do return .Out_Of_Memory
+						resolution = {symbol = target, indirect = target == 0, contextless = target == 0}
+					}
+				}
 			}
-			resolution := Effect_Target {}
-			if binding >= EXPAND_SYMBOL_BASE && binding - EXPAND_SYMBOL_BASE < p.expand_instance_count {
+			if service_operation != 0 {
+				// A service operation has no ordinary target until provider specialization.
+			} else if binding >= EXPAND_SYMBOL_BASE && binding - EXPAND_SYMBOL_BASE < p.expand_instance_count {
 				plan.record = false
 				instance   := &p.expand_instances[binding - EXPAND_SYMBOL_BASE]
-				if !effect_result_defaults(p, instance.proc_type, pending, item.default_site) do return .Out_Of_Memory
-				if !collections.stack_push(pending, Effect_Node { instance.body_file, instance.body_node, item.default_site }) do return .Out_Of_Memory
+				if !effect_result_defaults(p, instance.proc_type, pending, item.default_site, item.service_scope) do return .Out_Of_Memory
+				if !collections.stack_push(pending, Effect_Node {
+					file = instance.body_file, node = instance.body_node, default_site = item.default_site, service_scope = item.service_scope,
+					service_lowering_floor = item.service_scope,
+				}) do return .Out_Of_Memory
 				resolution.symbol = instance.macro_sym
 			} else if direct_only {
 				// Value resolution can enter the constant evaluator. Replay that body after the join.
@@ -171,6 +204,9 @@ effect_body_calls :: proc(p: ^Program, caller: u32, calls: ^collections.Stack(Ef
 				}
 			}
 			target      := resolution.symbol
+			if services != nil && service_operation == 0 && target == 0 && resolution.indirect {
+				if !service_record_indirect(p, services, item, node.a) do return .Out_Of_Memory
+			}
 			unchecked   := check_nonblocking && target == 0 && resolution.indirect && (resolution.contextless || !has_context)
 			record_call := target != 0 || (resolution.indirect && (check_allocation || check_nonblocking))
 			if check_filesystem && target == 0 && !node_sym_is_type(binding) && !filesystem_known_builtin(binding) do record_call = true
@@ -193,7 +229,9 @@ effect_body_calls :: proc(p: ^Program, caller: u32, calls: ^collections.Stack(Ef
 					origin = {item.file, item.node}, default_site = item.default_site,
 					unchecked_callback = unchecked, filesystem_only = check_filesystem && target == 0 &&
 					(!resolution.indirect || failure_reporter)}
+				first := calls.count
 				if !record_effect_call(p, calls, call) do return .Out_Of_Memory
+				if services != nil && !service_record_calls(services, calls.items[first:calls.count], item.service_scope) do return .Out_Of_Memory
 			}
 		}
 		mask     := parser.node_child_mask(node.kind)
@@ -203,8 +241,12 @@ effect_body_calls :: proc(p: ^Program, caller: u32, calls: ^collections.Stack(Ef
 			if mask & (parser.AST_CHILD_A << index) == 0 do continue
 
 			for child := children[index]; child != parser.NO_NODE; child = file.ast.nodes[child].next {
-				if !check_filesystem && parser.node_child_mask(file.ast.nodes[child].kind) == 0 do continue
-				if !collections.stack_push(pending, Effect_Node { item.file, child, item.default_site }) do return .Out_Of_Memory
+				if services == nil && !check_filesystem && parser.node_child_mask(file.ast.nodes[child].kind) == 0 do continue
+				if !collections.stack_push(pending, Effect_Node {
+					file = item.file, node = child, default_site = item.default_site, service_scope = item.service_scope,
+					service_lowering_floor = item.service_lowering_floor,
+					direct_callee = services != nil && node.kind == .Expr_Call && index == 0,
+				}) do return .Out_Of_Memory
 			}
 		}
 	}
@@ -368,7 +410,8 @@ effect_parallel_calls :: proc(p: ^Program, calls: ^collections.Stack(Effect_Call
 }
 
 effect_calls :: proc(p: ^Program, sources: []Effect_Source, calls: ^collections.Stack(Effect_Call),
-	check_allocation, check_nonblocking: bool, roots: []u32 = nil, effects: []u32 = nil, check_filesystem := false) -> bool {
+	check_allocation, check_nonblocking: bool, roots: []u32 = nil, effects: []u32 = nil, check_filesystem := false,
+	services: ^Service_Graph = nil) -> bool {
 	pending := collections.stack_make([]Effect_Node {}, context.temp_allocator)
 	defer collections.stack_release(&pending)
 	defaults := collections.map_make(Effect_Default, bool, allocator = context.temp_allocator)
@@ -381,7 +424,7 @@ effect_calls :: proc(p: ^Program, sources: []Effect_Source, calls: ^collections.
 	if result == .Opaque {
 		calls.count   = first_call
 		pending.count = 0
-		if !check_filesystem && p.thread_count > 1 && p.symbol_count >= 1024 {
+		if services == nil && !check_filesystem && p.thread_count > 1 && p.symbol_count >= 1024 {
 			result = effect_parallel_calls(p, calls, &pending, &defaults, check_allocation, check_nonblocking)
 			if result == .Out_Of_Memory do return false
 		}
@@ -390,7 +433,7 @@ effect_calls :: proc(p: ^Program, sources: []Effect_Source, calls: ^collections.
 
 		for caller in u32(1)..<p.symbol_count {
 			status := effect_body_calls(p, caller, calls, &pending, &defaults, check_allocation, check_nonblocking,
-				require_closed = false, check_filesystem = check_filesystem)
+				require_closed = false, check_filesystem = check_filesystem, services = services)
 			if status == .Out_Of_Memory do return false
 			if check_filesystem && status == .Opaque {
 				pending.count = 0
@@ -402,13 +445,17 @@ effect_calls :: proc(p: ^Program, sources: []Effect_Source, calls: ^collections.
 		}
 	}
 
-	for index in first_call..<calls.count {
-		call         := &calls.items[index]
+	if sources != nil do effect_link_calls(sources, calls.items[:calls.count], first_call)
+	return true
+}
+
+@(private = "file")
+effect_link_calls :: proc(sources: []Effect_Source, calls: []Effect_Call, first_call := u32(0)) {
+	for index in first_call..<u32(len(calls)) {
+		call         := &calls[index]
 		call.previous = sources[call.callee].last_call
 		sources[call.callee].last_call = index + 1
 	}
-
-	return true
 }
 
 CONTEXT\ _CONTRACTS :: parser.CONTRACT_BLOCKING | parser.CONTRACT_NONBLOCKING | parser.CONTRACT_ACTIVE | parser.CONTRACT_REQUIRES_ACTIVE
@@ -433,7 +480,7 @@ thunk_entry_checks :: proc(p: ^Program, adapter, target: u32) -> u32 {
 	return p.contract_effects[target] & EFFECT_ENTRY_CHECKS
 }
 
-check_effect_contracts :: proc(p: ^Program, allow_frontier: bool) {
+check_effect_contracts :: proc(p: ^Program, allow_frontier: bool, closed_executable := false, check_effects := true) {
 	// Importing std:os brings in blocking declarations even without a boundary to check.
 	check_context     := false
 	check_allocation  := false
@@ -441,7 +488,7 @@ check_effect_contracts :: proc(p: ^Program, allow_frontier: bool) {
 	whole_graph       := !allow_frontier || p.replacement_roots != nil
 	previous_errors   := p.error_count
 
-	for sid in u32(1)..<p.symbol_count {
+	for sid := u32(1); check_effects && sid < p.symbol_count; sid += 1 {
 		symbol := &p.symbols[sid]
 		if symbol.kind != .Proc do continue
 		// Context closure diagnoses pure procedures even when nothing calls them.
@@ -468,6 +515,11 @@ check_effect_contracts :: proc(p: ^Program, allow_frontier: bool) {
 		if flags & parser.CONTRACT_REQUIRES_ACTIVE != 0 do whole_graph = true
 	}
 
+	calls := collections.stack_make([]Effect_Call {}, context.temp_allocator)
+	defer collections.stack_release(&calls)
+	if p.has_service_interfaces && p.error_count == previous_errors {
+		check_service_contracts(p, closed_executable, &calls, check_allocation, check_nonblocking)
+	}
 	if (!check_context && !check_allocation) || p.error_count != previous_errors do return
 
 	effects, failure := memory.make_slice(u32, int(p.symbol_count), memory.arena_allocator(p.arena))
@@ -510,12 +562,12 @@ check_effect_contracts :: proc(p: ^Program, allow_frontier: bool) {
 		}
 	}
 
-	calls := collections.stack_make([]Effect_Call {}, context.temp_allocator)
-	defer collections.stack_release(&calls)
 	entry := lookup_module_symbol(p, Module_Id(0), "main")
 	roots: []u32
 	if !whole_graph && entry != 0 && check_nonblocking && !check_allocation do roots = queue.items[:queue.count]
-	if !effect_calls(p, sources, &calls, check_allocation, check_nonblocking, roots, effects) {
+	if p.has_service_interfaces {
+		effect_link_calls(sources, calls.items[:calls.count])
+	} else if !effect_calls(p, sources, &calls, check_allocation, check_nonblocking, roots, effects) {
 		storage_error(p, p.place_file, p.place_token, "the checker cannot store the call graph for effect contracts", "E5004")
 		return
 	}

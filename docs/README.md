@@ -847,6 +847,42 @@ Other importers keep their own overloads. File-private operators retain their vi
 
 [See the complete example](../examples/jai_operators/main.fm) for both injections, a generic square and complex arithmetic.
 
+### Typed services
+
+Declare a service at module scope. Give each operation a name and a procedure type.
+The [clock example](../examples/service_clock/main.fm) uses two instances of one provider type.
+
+```formula
+Clock :: interface {
+    now :: proc() -> int
+}
+
+Fixed_Clock :: struct { tick: int }
+
+now :: proc(state: ^Fixed_Clock) -> int {
+    return state.tick
+}
+
+elapsed :: proc(state: ^Fixed_Clock, start: int) -> int #requires() {
+    #provide {Clock = state} {
+        return clock.now() - start
+    }
+}
+```
+
+Declare the implementation in the provider type's module. Its first parameter receives the provider pointer.
+The remaining parameters and results must match the interface. An interface cannot hold a runtime value.
+Use `Clock.now()` or `clock.now()`. A local variable or import with that name takes precedence over the shorthand.
+
+The compiler infers service requirements through calls. A trailing `#requires(Clock)` exposes a requirement to callers.
+Use `#requires()` to forbid unsatisfied requirements. The example satisfies its need locally.
+Each initializer runs once, in source order, before any binding in that list takes effect.
+A nested block can replace a binding. Deferred calls retain their lexical bindings.
+
+Direct calls in the binding scope select a concrete procedure. Calls that need a provider passed through
+another procedure currently report `E6453`. Compile-time execution rejects service calls and provider blocks.
+Keep the provider alive throughout the block. The compiler does not yet prove its lifetime.
+
 ### The implicit context
 
 ```formula
