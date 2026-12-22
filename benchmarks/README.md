@@ -1043,6 +1043,41 @@ It cost 0.36 to 0.49 ms more in the two runs. The full runner used about 298.43 
 billion user instructions at 16 threads. The operation counts do not establish a speedup.
 The index retains a four-byte position per node in a specialization that needs the table.
 
+### Grouped checks for specialized bodies
+
+Compare 1f0f7de6 with grouped validation on the fixed compiler rename. At both thread counts,
+complete body replays rose from 69 to 86. The 17 additional bodies read an integer field or
+return a slice from a pointer and a count. The checker resolves each field once per body.
+It checks allocation calls normally and no longer stores a position for each syntax node.
+At 16 threads, 1,276 bodies still needed a serial check after the parallel waves.
+
+Run the candidate, baseline, baseline and candidate in that order. Each run has six pairs per thread count.
+Use the median of twelve indexed builds per version and thread count.
+
+| Indexed Perf, median ms | 1 thread before / after | 16 threads before / after |
+| --- | ---: | ---: |
+| Rebuild the editor index separately | 261.61 / 259.95 | 260.52 / 259.10 |
+| Body pass | 119.42 / 124.24 | 77.16 / 76.56 |
+| All checks | 229.01 / 238.45 | 125.61 / 124.87 |
+| Load, check and generate | 1467.39 / 1524.17 | 315.32 / 314.28 |
+| Complete report | 1720.36 / 1787.67 | 588.94 / 587.92 |
+
+The CLI has no previous index. Six balanced rounds gave these median wall times:
+
+| CLI, median ms | 1 thread before / after | 16 threads before / after |
+| --- | ---: | ---: |
+| Text | 1485 / 1535 | 299.5 / 297 |
+| FMDB | 1521.5 / 1513 | 313.5 / 313.5 |
+
+All 96 measured Perf builds and 48 CLI builds matched their respective executable references.
+All 26 JSON diagnostics matched at both thread counts across the two versions.
+
+With the order reversed, the 16-thread body pass fell from 77.41 to 76.78 ms.
+All checks fell from 126.35 to 125.52 ms. Load, check and generation fell from 316.51 to 315.32 ms.
+The full runner used about 298.52 and 298.41 billion user instructions respectively.
+At one thread, all checks changed from 250.73 to 227.62 ms. The two orders disagree on the direction.
+The CLI has no specialization replay. Its 16-thread FMDB build still took 16.5 ms longer than text.
+
 ### Moving a procedure between compiler modules
 
 Freeze `src/driver` on Linux amd64 with `--release --portable --database`. Use a separate copy for each trial.

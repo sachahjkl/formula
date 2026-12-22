@@ -686,11 +686,11 @@ serial walk can evaluate constants between visits.
     Named arguments and omissions still use the declaration. Only a missing default needs the cloned parameter list.
   - A specialization can keep the field position of an inferred default. Infer its type again in the current program.
     The plan never holds the previous context type, source location type or default value.
-  - A partial specialization trace can remember the parameter slot of an argument or the ordinal of a direct field.
-    Check the current lexical binding and exact expected type before reading a parameter. Recheck conversions and effects.
-    Require the current field name at the saved ordinal and read its current type and offset. A miss uses ordinary lookup.
-    Slice element returns require an ordinary slice, an integer index and an exact result. Never reuse an allocator,
-    a pointer, a field offset or a size across checks.
+  - Validate a specialization once before restoring any annotations. A slice transfer checks its element,
+    integer index parameters and optional comparator as one group. Reapply the comparator effects at each call.
+    A projection from a record pointer checks each distinct field once. Bind fields by name in the current layout.
+    Require the same field roles and an exact result. Store only parameter, result and field roles or primitive types.
+    If any dependency fails, check the entire body normally. Allocation calls and partial traces stay on the ordinary path.
 - **Join in symbol order** (`check_bodies_list`). Commit each body's pending types and conversions to `any` at its original position.
   - Only a specialization miss can request a retry. Workers cannot publish an expansion. Leave those bodies for the serial join.
   - Remember the first empty slot of the append-only instance table. If the slot remains empty, the key is still absent.
