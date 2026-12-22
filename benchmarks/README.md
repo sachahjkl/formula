@@ -1126,6 +1126,60 @@ The full runner used about 298.41 and 298.42 billion user instructions respectiv
 The change reduced the serial count without a measurable speedup. At one thread the timing
 differences reversed with the order. The CLI has no previous index for transfer preparation.
 
+### Full worker checks for independent copy bodies
+
+Compare bf4dfbe5 with the candidate on the fixed compiler rename. In a separate instrumented
+baseline run, 1,390 specializations outside probes added no nested files. The following groups
+partition the body checks. Times are the mean sums per build over six builds. They exclude
+signature construction, parameter setup, cloning and caller checks.
+
+| Added types | Added context call edges | Indirect context calls | Direct context use | Bodies | Total µs |
+| --- | --- | --- | --- | ---: | ---: |
+| No | Yes | No | No | 494 | 2526 |
+| No | No | No | No | 310 | 650 |
+| No | No | Yes | No | 263 | 1035 |
+| Yes | Yes | No | No | 189 | 886 |
+| No | Yes | Yes | No | 79 | 403 |
+| Yes | No | No | No | 31 | 77 |
+| Yes | No | Yes | No | 16 | 64 |
+| No | Yes | No | Yes | 8 | 74 |
+
+None added a symbol, a nested instance or a compile-time value. These observations cannot
+prove independence after an edit. Workers check complete copy bodies with the current element
+and private annotations. The coordinator accepts a result only for the matching signature and binding.
+It interns the slice and relocates local references in call order. The worker test checks both slice
+types and all five local references. A change from i32 to i64 rejects the previous prediction.
+
+At 16 threads the coordinator accepted 114 full worker checks in addition to the 86 body replays.
+At one thread it accepted no worker checks. There were still 1,268 serial callers at 16 threads.
+The CLI has no previous index and does not use this path.
+
+Run the candidate, baseline, baseline and candidate in that order. Each run has six pairs per thread count.
+Use the median of twelve indexed builds per version and thread count.
+
+| Indexed Perf, median ms | 1 thread before / after | 16 threads before / after |
+| --- | ---: | ---: |
+| Rebuild the editor index separately | 261.36 / 261.98 | 260.33 / 259.68 |
+| Body pass | 119.23 / 124.87 | 76.29 / 76.38 |
+| All checks | 228.72 / 239.83 | 124.60 / 125.28 |
+| Load, check and generate | 1467.95 / 1527.19 | 314.50 / 315.70 |
+| Complete report | 1720.52 / 1789.08 | 587.86 / 589.11 |
+
+The CLI has no previous index. Six balanced rounds gave these median wall times:
+
+| CLI, median ms | 1 thread before / after | 16 threads before / after |
+| --- | ---: | ---: |
+| Text | 1479 / 1488 | 300 / 299 |
+| FMDB | 1622 / 1516.5 | 312.5 / 312.5 |
+
+All 96 measured Perf builds and 48 CLI builds matched their respective executable references.
+All 26 JSON diagnostics matched at both thread counts across the two versions.
+
+In reverse order, the indexed check went from 240.64 to 228.39 ms at one thread and
+from 125.44 to 125.28 ms at 16 threads. The 16-thread body pass went from 76.65 to 76.49 ms.
+The two orders disagree on the direction of the timing change. The 1,390 bodies accounted
+for about 5.7 ms in the instrumented run. Parallelizing those bodies alone cannot reach 50 ms.
+
 ### Moving a procedure between compiler modules
 
 Freeze `src/driver` on Linux amd64 with `--release --portable --database`. Use a separate copy for each trial.

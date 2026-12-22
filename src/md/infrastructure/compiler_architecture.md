@@ -696,6 +696,14 @@ serial walk can evaluate constants between visits.
     After the join, validate the current signature and allocate locals in statement order. Publish the annotations
     with the current types and local base. Keep comparisons, effects and control flow on the coordinator.
     An unused copy or a rejected signature must leave the active file free of speculative annotations.
+  - Check a closed copy body with the ordinary statement checker on a worker. Use the current type declaration
+    as a prediction only. Require two ordinary multi-pointers to the same element, an integer count, no result
+    and a single type binding. Restrict names to parameters, the element type and unshadowed builtins.
+    Keep speculative file and local references private. Never create a shared type, file, symbol or context edge.
+    At publication, compare the actual binding and signature. Relocate local references in declaration order.
+    If any check fails, discard the private annotations and check the body in the original call context.
+    A worker can borrow its pending type bank before checking its first ordinary body. Convert temporary pointer
+    and slice types to roles before reusing that bank. Intern the slice only when the coordinator accepts the result.
 - **Join in symbol order** (`check_bodies_list`). Commit each body's pending types and conversions to `any` at its original position.
   - Only a specialization miss can request a retry. Workers cannot publish an expansion. Leave those bodies for the serial join.
   - Remember the first empty slot of the append-only instance table. If the slot remains empty, the key is still absent.
