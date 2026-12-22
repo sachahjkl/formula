@@ -329,6 +329,11 @@ Comparing them directly avoids overflow. A different length after a descriptor c
 
 `opt_fold_and_cfg` runs rounds of folding, cleanup of the control flow (jump threading, merging of blocks), if-conversion when allowed, and removal of dead values, until a round changes nothing.
 
+After a branch loses an edge, defer further phi folds until CFG cleanup. A disconnected loop can retain only its back edge.
+Replacing its phi with the next iteration's value then makes that value depend on itself. For example, folding a double
+complement can link a replacement to itself. Cleanup removes disconnected loops before the next round. Each deferred
+round converts at least one branch to a jump, and replacement chains stay acyclic.
+
 If only the dead-code sweep changes a round, the next round starts with CFG cleanup. The sweep removes no input of a live fold. It can expose a jump trampoline or make an arm short enough for if-conversion.
 After a commutative swap, only subtraction and identical operands can simplify without a constant on the right.
 The binary fold rejects other pairs without a right constant before the swapped and unchanged operands join.
