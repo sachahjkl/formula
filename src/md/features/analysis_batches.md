@@ -11,6 +11,11 @@ must contribute each node once. Count kinds before filling the batches so
 the worker can reserve one exact block of node indices. Fill it in AST order:
 concatenating lists by kind changes the order for mixed triggers.
 
+Index the counts and subscribers by the parser's full node kind enum.
+The command rejects triggers that include the invalid sentinel or a value
+outside the enum. The checker skips those values when it receives a pack
+directly.
+
 Only the batch that A2007 reads after the join uses the worker result arena.
 This applies even when an earlier callback owns the same trigger. Keep the
 insertion position among the file's findings. All other batches expire when
