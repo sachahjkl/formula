@@ -495,6 +495,99 @@ resolve_operations :: proc(body: ^Body_Checker, operations: []Semantic_Operation
 	return resolved, true
 }
 
+// Bind a straight-line transfer on the worker. Only the local base and current
+// slice and element types remain unknown until the coordinator checks the call.
+@(private)
+Transfer_Plan :: struct {
+	reads: []Transfer_Read,
+	indices, declarations: []u32,
+	returns: bool,
+}
+
+@(private)
+Transfer_Read :: struct {
+	node, slot: u32,
+}
+
+@(private)
+prepare_transfer :: proc(p: ^Program, saved: ^Specialization) -> ^Specialization {
+	if saved.comparator || saved.signature.result != 0 || len(saved.operations) == 0 do return saved
+	reads, available := memory.arena_allocate_slice_uninitialized(p.arena, Transfer_Read, len(saved.operations))
+	if !available do return saved
+	nodes, ready := memory.arena_allocate_slice_uninitialized(p.arena, u32, len(saved.operations))
+	if !ready do return saved
+	count := saved.body_parameters
+	read_count, indices, declarations := 0, 0, len(nodes)
+	returns := false
+
+	for operation in saved.operations {
+		#partial switch operation.kind {
+		case .Read:
+			slot := operation.data.typed.slot
+			if slot >= count do return saved
+			reads[read_count] = {node = operation.node, .slot}
+			read_count       += 1
+		case .Declare:
+			if operation.data.typed.slot != count do return saved
+			declarations       -= 1
+			nodes[declarations] = operation.node
+			count += 1
+		case .Index:
+			if read_count < 2 || reads[read_count - 2].slot != 0 do return saved
+			index := reads[read_count - 1].slot
+			if index == 0 || index >= saved.body_parameters do return saved
+			nodes[indices] = operation.node
+			indices       += 1
+		case .Return:
+			returns = true
+		case:
+			return saved
+		}
+	}
+
+	private_plan, allocated := memory.arena_allocate(p.arena, Specialization)
+	if !allocated do return saved
+	private_plan^         = saved^
+	private_plan.transfer = {reads = reads[:read_count], indices = nodes[:indices], declarations = nodes[declarations:], .returns}
+	return private_plan
+}
+
+@(private = "file")
+publish_transfer :: proc(body: ^Body_Checker, saved: ^Specialization, base: u32, element: Type_Id) {
+	p    := body.program
+	file := p.files[body.file_index]
+	plan := &saved.transfer
+
+	for node in plan.indices do file.node_types[node] = element
+
+	// Declarations grow backwards in the worker's node buffer.
+	for i := len(plan.declarations); i > 0; i -= 1 do declare_operation(body, file, plan.declarations[i - 1], element)
+
+	for read in plan.reads {
+		symbol := LOCAL_SYMBOL_BASE + base + read.slot
+		semantic_binding_read(body, symbol)
+		file.node_symbols[read.node] = symbol
+		file.node_types[read.node]   = p.locals[base + read.slot].type_id
+	}
+
+	if plan.returns && body.warnings do body.flow.reachable = false
+	p.semantic_queries.stats.parallel_transfers += 1
+}
+
+@(private = "file")
+declare_operation :: proc(body: ^Body_Checker, file: ^Source_File, index: u32, type: Type_Id) {
+	p    := body.program
+	node := &file.ast.nodes[index]
+	program_set_place(p, body.file_index, node.token)
+	name  := node_tok_text(p, body.file_index, file.ast.nodes[node.a].token)
+	local := body_add_variable(body, name, type)
+	if body.flow.on do flow_declare(body, local, node.a, node.c)
+	file.node_symbols[node.a] = LOCAL_SYMBOL_BASE + local
+	file.node_types[node.a]   = type
+	file.node_types[index]    = type
+	p.semantic_queries.stats.locals += 1
+}
+
 @(private = "file")
 apply_operations :: proc(body: ^Body_Checker, operations: []Semantic_Operation, resolved: []Resolved_Operation, base: u32, element := TYPE_INVALID) {
 	p    := body.program
@@ -588,15 +681,8 @@ apply_operations :: proc(body: ^Body_Checker, operations: []Semantic_Operation, 
 			check_call_effects(body, operation.node, node, value.symbol, signature)
 			p.semantic_queries.stats.calls += 1
 		case .Declare:
-			program_set_place(p, body.file_index, node.token)
-			name  := node_tok_text(p, body.file_index, file.ast.nodes[node.a].token)
-			type  := resolved[index].type_id if resolved != nil else element if element != TYPE_INVALID else operation.data.typed.value.primitive
-			local := body_add_variable(body, name, type)
-			if body.flow.on do flow_declare(body, local, node.a, node.c)
-			file.node_symbols[node.a]       = LOCAL_SYMBOL_BASE + local
-			file.node_types[node.a]         = type
-			file.node_types[operation.node] = type
-			p.semantic_queries.stats.locals += 1
+			type := resolved[index].type_id if resolved != nil else element if element != TYPE_INVALID else operation.data.typed.value.primitive
+			declare_operation(body, file, operation.node, type)
 		}
 	}
 }
@@ -649,7 +735,8 @@ semantic_call_block :: proc(body: ^Body_Checker, block: u32, specialization: ^Sp
 				} else if last.kind == .Proc do return false
 			}
 			body_push_scope(body)
-			apply_operations(body, specialization.operations, nil, base, element)
+			if len(specialization.transfer.indices) != 0 do publish_transfer(body, specialization, base, element)
+			else do apply_operations(body, specialization.operations, nil, base, element)
 			body_pop_scope(body)
 			queries.stats.specialization_bodies += 1
 			return true

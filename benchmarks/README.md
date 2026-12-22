@@ -1078,6 +1078,54 @@ The full runner used about 298.52 and 298.41 billion user instructions respectiv
 At one thread, all checks changed from 250.73 to 227.62 ms. The two orders disagree on the direction.
 The CLI has no specialization replay. Its 16-thread FMDB build still took 16.5 ms longer than text.
 
+### Parallel preparation of independent slice transfers
+
+Compare 9ac4fee9 with the candidate on the fixed compiler rename. A separate instrumented
+baseline run classified all 1,276 serial checks by changes in the file and instance counts:
+
+| Serial bodies | Count |
+| --- | ---: |
+| Added an instance | 592 |
+| Added files without an instance | 343 |
+| Added neither | 341 |
+
+Outside probes, 1,390 specialized bodies added no nested files. Of these, 1,154 also added
+no types. These counts describe the run. They cannot establish independence for a future edit.
+The worker binds reads and validates index slots for straight-line transfers only. The coordinator
+checks the current signature and publishes types and locals in order. At 16 threads the workers
+prepared 42 of the 86 complete replays. The 27 transfers with comparators and 17 projections
+still ran on the coordinator. At one thread all 86 ran on the coordinator.
+
+The initial wave deferred 1,454 bodies. The retry waves finished 186 instead of 178,
+leaving 1,268 serial checks. The retry budget now counts only unresolved instance misses.
+
+Run the candidate, baseline, baseline and candidate in that order. Each run has six pairs per thread count.
+Use the median of twelve indexed builds per version and thread count.
+
+| Indexed Perf, median ms | 1 thread before / after | 16 threads before / after |
+| --- | ---: | ---: |
+| Rebuild the editor index separately | 260.47 / 260.99 | 258.88 / 260.73 |
+| Body pass | 118.73 / 126.35 | 76.47 / 76.51 |
+| All checks | 227.44 / 241.78 | 124.71 / 125.48 |
+| Load, check and generate | 1468.02 / 1523.17 | 314.38 / 315.92 |
+| Complete report | 1720.60 / 1786.20 | 587.32 / 589.86 |
+
+The CLI has no previous index. Six balanced rounds gave these median wall times:
+
+| CLI, median ms | 1 thread before / after | 16 threads before / after |
+| --- | ---: | ---: |
+| Text | 1436.5 / 1429.5 | 300.5 / 299.5 |
+| FMDB | 1624 / 1513 | 313 / 312.5 |
+
+All 96 measured Perf builds and 48 CLI builds matched their respective executable references.
+All 26 JSON diagnostics matched at both thread counts across the two versions.
+
+In reverse order the indexed check went from 244.40 to 228.49 ms at one thread and
+from 125.34 to 125.67 ms at 16 threads. The 16-thread body pass went from 76.73 to 76.76 ms.
+The full runner used about 298.41 and 298.42 billion user instructions respectively.
+The change reduced the serial count without a measurable speedup. At one thread the timing
+differences reversed with the order. The CLI has no previous index for transfer preparation.
+
 ### Moving a procedure between compiler modules
 
 Freeze `src/driver` on Linux amd64 with `--release --portable --database`. Use a separate copy for each trial.

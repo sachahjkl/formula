@@ -691,10 +691,17 @@ serial walk can evaluate constants between visits.
     A projection from a record pointer checks each distinct field once. Bind fields by name in the current layout.
     Require the same field roles and an exact result. Store only parameter, result and field roles or primitive types.
     If any dependency fails, check the entire body normally. Allocation calls and partial traces stay on the ordinary path.
+  - Workers replay straight-line slice transfers on private template copies. They bind each read to a relative
+    local slot and classify each expression as a slice, an index or an element. They assign no program identifiers.
+    After the join, validate the current signature and allocate locals in statement order. Publish the annotations
+    with the current types and local base. Keep comparisons, effects and control flow on the coordinator.
+    An unused copy or a rejected signature must leave the active file free of speculative annotations.
 - **Join in symbol order** (`check_bodies_list`). Commit each body's pending types and conversions to `any` at its original position.
   - Only a specialization miss can request a retry. Workers cannot publish an expansion. Leave those bodies for the serial join.
   - Remember the first empty slot of the append-only instance table. If the slot remains empty, the key is still absent.
     An occupied slot only schedules work. A collision cannot supply a result because the worker repeats the full lookup.
+  - Charge only unresolved instance misses to the retry budget. An expansion cannot become ready in this wave.
+    Bound each scan by the remaining procedures and the number of deferred bodies. Keep at most eight retry ranges.
   - Join each range before reusing the second bank of pending types. Count all serial body checks, including the prefix.
 - **Pending types.** When the program can see type numbers ("Interning"), a worker makes each new structural type in its own range of `Program.types` and `Program.fields`. The join interns it in symbol order and rewrites the types of the nodes of that body only. The numbers are then the ones of a check on one thread.
 - **The measures and the layers** are in [units.md](units.md).
