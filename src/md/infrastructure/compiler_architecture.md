@@ -684,6 +684,12 @@ serial walk can evaluate constants between visits.
   - For a fixed, non-generic expansion, use the current checked signature to bind a complete positional list.
     Require the same arity and exclude variadic parameters. Resolve scopes and check argument values in the caller.
     Named arguments and omissions still use the declaration. Only a missing default needs the cloned parameter list.
+  - Separate a generic declaration's parameter order from each caller's argument order. The declaration owns
+    the parameter nodes, variadic position, compile-time mask and ordered names. A call owns its argument
+    nodes and omissions. Require the current resolved template to match the indexed file, declaration and symbol.
+    An edit in the caller discards the argument order. An edit in the template discards both orders.
+    Keep only original source nodes. Check every argument value, inferred binding, constraint and effect again.
+    Store each name as a token index. The editor identifies its declaration by the current source address.
   - A specialization can keep the field position of an inferred default. Infer its type again in the current program.
     The plan never holds the previous context type, source location type or default value.
   - Validate a specialization once before restoring any annotations. A slice transfer checks its element,

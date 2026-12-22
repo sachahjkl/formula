@@ -1227,6 +1227,52 @@ of e6d3b6aa with only the closed executable flag changed gave the candidate byte
 The candidate Perf executable rebuilt the original text corpus byte for byte.
 Perf checks all bodies. The CLI selects bodies on demand. Compare each to its own reference.
 
+### Generic call dependencies of serial callers
+
+Compare abfb07ba with the candidate on the fixed compiler rename. In six instrumented runs,
+787 of 1,268 serial callers entered generic procedure inference. These checks made 2,261
+direct requests and 7,356 requests including nested work outside probes. Of these requests,
+1,120 had a compile-time parameter and 20 used named arguments. Counts include repeated
+checks of the same call. The parsed ranges contained 109,190 local identifier references,
+58,783 selectors, 28,505 call expressions and 2,682 named type nodes.
+
+The index separates parameter order from the argument mapping in each caller. At both
+thread counts Perf reused declaration order 7,781 times and argument mappings 2,328 times
+across the whole check. The checker still verifies the actual types, values and constraints.
+There were still 1,268 serial callers. The three-file test compares fresh checks with
+the parent and rebuilt indexes. A change to a third procedure can invalidate the type
+of an argument even when the caller and generic declaration have the same source.
+
+An initial version copied parameter names. The editor uses source addresses to identify
+local declarations. Looking up the copies across files added about 17 ms per index.
+Recording token numbers restored the original source addresses and lexical scope links.
+
+Run the candidate, baseline, baseline and candidate in that order. Each run has six pairs per thread count.
+Use the median of twelve indexed builds per version and thread count.
+
+| Indexed Perf, median ms | 1 thread before / after | 16 threads before / after |
+| --- | ---: | ---: |
+| Rebuild the editor index separately | 260.19 / 261.79 | 259.34 / 259.90 |
+| Body pass | 118.65 / 118.90 | 75.72 / 75.90 |
+| All checks | 181.73 / 182.37 | 111.98 / 111.77 |
+| Load, check and generate | 1416.19 / 1416.76 | 300.11 / 300.57 |
+| Complete report | 1665.34 / 1665.87 | 569.08 / 569.64 |
+
+The CLI has no previous index. Six balanced rounds gave these median wall times:
+
+| CLI, median ms | 1 thread before / after | 16 threads before / after |
+| --- | ---: | ---: |
+| Text | 1451 / 1430 | 300 / 299.5 |
+| FMDB | 1566.5 / 1619.5 | 313 / 313.5 |
+
+All 96 measured Perf builds and 48 CLI builds matched their respective executable references.
+All 26 JSON diagnostics matched at both thread counts across the two versions.
+
+In reverse order the indexed check went from 181.50 to 181.41 ms at one thread and
+from 111.98 to 112.15 ms at 16 threads. Neither order establishes a speedup.
+At 16 threads the index took 260.05 / 260.73 ms in reverse order.
+Mapping arguments alone does not remove any full body checks.
+
 ### Moving a procedure between compiler modules
 
 Freeze `src/driver` on Linux amd64 with `--release --portable --database`. Use a separate copy for each trial.
