@@ -357,6 +357,11 @@ A physical row or a slot is local to one projection. Resolve persistent IDs agai
 
 - Build incoming `users` and outgoing `uses` from resolved occurrences. Collapse duplicate diagram links, retain occurrences for reference queries.
   Ignore self-links in the diagram. Keep isolated and folded declarations. Distinguish same-name modules by identity.
+- Keep checked occurrences in `std:lang/source/query`. The checker collects them after checking. The persistent model does not store them.
+  Supply declarations in ID order for lookup and occurrences in source order for traversal.
+  The compact adapter reads declarations and bodies in their original order. Map result slots back to that order after the query.
+  Keep direct links separate from paths. Compact direct links include each matching declaration once in declaration order, even for a self-link.
+  Free owned query results with their returned slice length. An empty direct result owns no allocation.
 - Trace shortest paths in source order. Keep the connecting occurrence at every step. Reverse traversal follows the same occurrences.
   Omit the root even on cycles. Keep the default depth 8 and report truncation only when the requested depth hides a declaration.
   Size path storage from the deepest reached declaration. A large requested depth on a small graph must not cause a large allocation.
