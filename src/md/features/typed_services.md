@@ -149,6 +149,8 @@ Keep native integration tests for locking, actual sync and operating system erro
 First record a successful operation trace: open, read, allocate, write twice, synchronize, rename, close.
 Replay from the same initial state with one compatible failure at each occurrence.
 Preserve arguments, outcome, partial counts, logical time, schedule, seed and failure position.
+Qualify operation codes by domain. A clock read and a file open can both have code zero.
+Require the domain to match before applying a failure or accepting a replay event.
 Reject the first divergent event or an unused suffix during exact replay. A fault run can legitimately take a different cleanup path.
 Record that new path for exact replay. Test operation 147, cleanup and repeated failures without fixed capacity limits.
 

@@ -1,0 +1,136 @@
+#module allocation
+
+#import "std:bytes"
+#import "std:memory"
+#import "std:testing/faults"
+
+// Wrap a backing allocator with a budget for requested live bytes. Keep the state at a stable address.
+// The caller owns the backing, bookkeeping and trace allocators. None can call the returned allocator.
+// Use one caller or serialize a deterministic schedule of callers.
+// Check faults.complete after each run. A trace failure does not invalidate memory the allocator already returned.
+Simulation :: struct {
+	capacity: int,
+	fault_session: ^faults.Session,
+	@(private) tracker: memory.Tracking_Allocator,
+	@(private) requests, failures: int,
+	@(private) active: bool,
+}
+
+Counts :: struct {
+	requests, failures: int,
+	allocations, frees, invalid_pointers: int,
+	live_allocations, live_bytes, peak_bytes: int,
+}
+
+// Backing serves the consumer. Bookkeeping allocates the tracking tables outside the budget and trace.
+make :: proc(backing, bookkeeping: Allocator, capacity := int(0x7fff_ffff_ffff_ffff)) -> Simulation {
+	assert(backing.procedure != nil && bookkeeping.procedure != nil)
+	return {capacity = max(capacity, 0), tracker = memory.tracking_allocator_make(backing, bookkeeping)}
+}
+
+// Release tracking tables. Release consumer allocations through the allocator before calling destroy.
+destroy :: proc(simulation: ^Simulation) {
+	memory.tracking_allocator_destroy(&simulation.tracker)
+	simulation^ = {}
+}
+
+allocator :: proc(simulation: ^Simulation) -> Allocator {
+	if simulation == nil || simulation.tracker.backing.procedure == nil do return {}
+	return {procedure = transmute(rawptr) perform, data = simulation}
+}
+
+// Failures counts allocator calls that returned an error. A successful resize retires the old allocation.
+counts :: proc(simulation: ^Simulation) -> Counts {
+	tracker := &simulation.tracker
+	return {
+		requests = simulation.requests, failures = simulation.failures,
+		allocations = tracker.allocation_count, frees = tracker.free_count, invalid_pointers = tracker.bad_free_count,
+		live_allocations = tracker.live_count, live_bytes = tracker.live_bytes, peak_bytes = tracker.peak_bytes,
+	}
+}
+
+// A trace rule uses a zero-based event position, the allocator mode, and the Allocation domain.
+// Only an allocation or resize to a positive size accepts a rule.
+fail_at :: proc(position: int, mode: memory.Allocator_Mode) -> faults.Rule {
+	return {
+		position, operation = u32(mode), domain = .Allocation,
+		action = {kind = .Fail, error = u32(memory.Allocator_Error.Out_Of_Memory)},
+	}
+}
+
+@(private)
+previous_allocation :: proc(tracker: ^memory.Tracking_Allocator, address: rawptr) -> memory.Tracking_Allocation {
+	if address != nil {
+		for &slot in tracker.slots {
+			if slot.memory == address do return slot
+		}
+	}
+	return {}
+}
+
+@(private)
+perform :: proc(
+	state: rawptr, mode: memory.Allocator_Mode, size, alignment: int,
+	old_memory: rawptr, old_size: int, location: Source_Place,
+) -> (data: []u8, error: memory.Allocator_Error) {
+	simulation := (^Simulation)(state)
+	if simulation == nil do return nil, .Invalid_Argument
+	// If a trace or backing allocator calls this wrapper, stop before touching the session.
+	if simulation.active do return nil, .Out_Of_Memory
+	simulation.active = true
+	defer simulation.active = false
+	simulation.requests += 1
+	defer if error != .None do simulation.failures += 1
+
+	session := simulation.fault_session
+	resize  := mode == .Resize || mode == .Resize_Non_Zeroed
+	release := mode == .Free || mode == .Free_All
+	previous: memory.Tracking_Allocation
+	if resize || (mode == .Free && session != nil) do previous = previous_allocation(&simulation.tracker, old_memory)
+	positive_request := size > 0 && (mode == .Allocate || mode == .Allocate_Non_Zeroed ||
+	(resize && (old_memory == nil || previous.memory != nil)))
+
+	handle: i64
+	if old_memory != nil {
+		if resize || mode == .Free {
+			// A resize can change the address. Record its allocation sequence instead.
+			handle = i64(previous.sequence) + 1 if previous.memory != nil else -1
+		} else {
+			handle = 1
+		}
+	}
+	alignment_bytes: [8]u8
+	bytes.unchecked_put_u64_le(alignment_bytes[:], transmute(u64) i64(alignment))
+	request := faults.Request {
+		operation = u32(mode), domain = .Allocation, .handle,
+		offset = i64(old_size), length = i64(size), data = alignment_bytes[:],
+	}
+	action, accepted := faults.begin(session, request)
+	if !accepted && !release do return nil, .Invalid_Argument
+	if accepted && action.kind != .None &&
+	(!positive_request || action.kind != .Fail || action.error != u32(memory.Allocator_Error.Out_Of_Memory) || action.count != 0) {
+		faults.reject_rule(session)
+		accepted = false
+		if !release do return nil, .Invalid_Argument
+	}
+
+	value: i64
+	added := size - previous.size if positive_request else 0
+	if action.kind == .Fail && accepted ||
+	(added > 0 && added > max(simulation.capacity, 0) - simulation.tracker.live_bytes) {
+		error = .Out_Of_Memory
+	} else if mode == .Query_Info {
+		error = .Mode_Not_Implemented
+	} else {
+		tracked  := memory.tracking_allocator(&simulation.tracker)
+		callback := transmute(memory.Allocator_Proc) tracked.procedure
+		data, error = callback(tracked.data, mode, size, alignment, old_memory, old_size, location)
+		value = i64(len(data))
+		if mode == .Query_Features && error == .None && old_memory != nil {
+			value = i64(transmute(u8) (^memory.Allocator_Mode_Set)(old_memory)^)
+		}
+	}
+	// A rejected trace still permits cleanup. Allocation errors are never invented after backing memory changes.
+	if accepted do _ = faults.finish(session, request, action, {value, error = u32(error)})
+	return data, error
+}
