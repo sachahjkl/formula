@@ -388,6 +388,17 @@ Check duplicate bindings and field names without scanning every preceding name f
 
 Keep the benchmark opt-in under `formulatool bench-source`. Build a separate release runner to keep the project tool independent of editor imports.
 Report each trial in nanoseconds. Compare the saved graph with a build of its exported text outside the timed interval.
+For distinct renames, alternate full and incremental builds of the same edited graph.
+Only the incremental build borrows the parent semantic index. Both builds start without a machine-code cache.
+Compare diagnostics, recorded inputs, imports, outgoing call links and executable bytes after timing.
+Report reused semantic answers separately from phase durations. A fast edit alone cannot establish build reuse.
+
+On the 682-file driver at `194e4274`, the release runner checked 12 distinct renames on a shared Linux AMD64 host.
+Each incremental build reused 73 semantic answers. All 12 comparisons matched, including executable bytes.
+The median check took 972.6 ms with the parent index and 1,198.1 ms without it.
+The corresponding load, check and generation totals were 2,494.0 ms and 2,711.7 ms.
+Replay won 9 of 12 checks and 5 of 12 builds. These loaded-host results establish no consistent build speedup.
+The validation and display of the edit are separate from the build. Neither time belongs in the build total.
 
 Run `./build/formulatool bench-source` without a window. The runner inherits the caller's CPU affinity.
 For the measurements below, use `taskset -c 6 ./build/formulatool bench-source` on the same host. Run two warmups and nine measured trials.
