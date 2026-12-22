@@ -673,6 +673,14 @@ serial walk can evaluate constants between visits.
     array borrowing, variadics, probes, nested scopes and modify clauses. Recheck each argument against the
     concrete signature, including literal range checks. Keep diagnostics and call effects at the current call site.
     The memo belongs to the current checker. A previous edit cannot supply a symbol or type number.
+  - A direct call used as a statement can join a trace if the target has no result.
+    Record the callee identity and its zero-result signature. Reject required results, non-returning calls,
+    capture and incompatible arguments. Restore the context edge and read effects at the current call site.
+  - Keep a parameter pattern with the template request. All callers can share it after the usual template checks.
+    The current call resolves its own target and supplies concrete argument types. Only independent type variables,
+    either direct or inside ordinary slices, can bind in one pass. A changed template file, a repeated variable,
+    an array borrow or a deferred argument requires ordinary inference. Never reuse a previous type or instance number.
+    The current checker still checks constraints, conversions, effects and the specialized body.
 - **Join in symbol order** (`check_bodies_list`). Commit each body's pending types and conversions to `any` at its original position.
   - Only a specialization miss can request a retry. Workers cannot publish an expansion. Leave those bodies for the serial join.
   - Remember the first empty slot of the append-only instance table. If the slot remains empty, the key is still absent.

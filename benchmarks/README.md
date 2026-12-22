@@ -914,6 +914,51 @@ compilation, comparisons and output. Each row gives the mean of two runs per ver
 | 1 | 295.464 / 295.245 | 167.185 / 167.712 |
 | 16 | 298.640 / 298.413 | 235.306 / 235.079 |
 
+### Generic inference plans and calls without results
+
+Compare 567c5844 with the candidate on the fixed compiler rename. In a separate instrumented build,
+measure each deferred call to `check_single_proc_body` after the retry waves. Count changes in the
+instance and file counts, including nested work. Each of six indexed builds at 16 threads gave:
+
+| Sequential bodies | Count | Mean total per build, ms |
+| --- | ---: | ---: |
+| Created at least one instance | 592 | 42.90 |
+| Added files without creating an instance | 343 | 15.54 |
+| Added neither | 341 | 8.46 |
+
+The candidate applied 407 inference plans across 121 of these bodies. All 1,276 still ran on the
+coordinator. None replayed a complete body there. Across the entire check, ordinary body replay
+increased from 68 to 72 at 16 threads and from 80 to 84 at one thread. At one thread the checker
+applied 435 inference plans. The following measurements exclude the per-body instrumentation.
+
+Each indexed candidate run reused 1,326 signature plans and 69 complete specialized bodies.
+Run the candidate, baseline, baseline and candidate in that order. Each run has six pairs per thread count.
+Use the median of twelve indexed builds per version and thread count.
+
+| Indexed Perf, median ms | 1 thread before / after | 16 threads before / after |
+| --- | ---: | ---: |
+| Rebuild the editor index separately | 261.43 / 260.87 | 251.63 / 259.67 |
+| Body pass | 119.26 / 124.07 | 77.32 / 76.84 |
+| All checks | 228.38 / 239.62 | 126.22 / 126.03 |
+| Load, check and generate | 1464.62 / 1522.78 | 314.91 / 316.42 |
+| Complete report | 1719.22 / 1785.97 | 589.13 / 590.87 |
+
+The CLI has no previous index. Six balanced rounds gave these median wall times:
+
+| CLI, median ms | 1 thread before / after | 16 threads before / after |
+| --- | ---: | ---: |
+| Text | 1436 / 1530 | 300 / 300 |
+| FMDB | 1625.5 / 1510.5 | 315 / 312.5 |
+
+All 96 measured Perf builds and 48 CLI builds matched their respective executable references.
+All 26 JSON diagnostics matched at both thread counts across the two versions.
+
+Repeat in reverse order with user-mode hardware counters. The median body pass at 16 threads
+changed from 77.48 to 77.01 ms. All checks changed from 126.87 to 126.18 ms. At one thread
+the difference reversed: 238.65 to 228.04 ms. The full runner used 295.24–295.25 billion
+instructions at one thread and 298.41–298.44 billion at 16 threads across both versions.
+Neither the instruction counts nor the complete build times establish an overall gain.
+
 ### Moving a procedure between compiler modules
 
 Freeze `src/driver` on Linux amd64 with `--release --portable --database`. Use a separate copy for each trial.
