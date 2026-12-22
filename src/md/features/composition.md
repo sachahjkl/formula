@@ -32,6 +32,10 @@
   Replay uses the same bounds. An unknown length, an oversized expansion and exhausted storage are separate errors.
   Templates and unrolled loops inherit the same source location and receive fresh semantic tables.
   The enclosing block links the copies in iteration order. Read its links directly and stop after a storage failure.
+  Count and copy with the same preorder walk. Visit shared syntax once per incoming edge so each binding has independent annotations.
+  Follow child lists in field order, then visit the attribute record alone, then the next sibling.
+  Keep pending edges in caller storage and reclaim them after each walk. Operator depth must not consume machine stack.
+  Include the reserved node in template bounds. Publish the end index only after the entire copy fits.
 - `#assert(!compiles(expr))` checks a construct without executing it.
   Neither suppressed diagnostics nor tentative bindings can escape.
   Do not convert an internal compiler failure into a negative answer.
