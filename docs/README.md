@@ -891,6 +891,8 @@ Two providers of the same type share the same code, even when their states diffe
 If a calendar provider calls `Clock.now()`, bind a clock too.
 A calendar that returns a stored date can run without a clock.
 Run `formula ir examples/service_clock elapsed` to see the concrete procedure and its provider parameter.
+Run `formula inspect examples/service_clock --services` for JSON with the checked procedures, provider types and static calls.
+Procedure identifiers belong to one report. Do not compare identifiers across revisions.
 Unsupported specializations, including variadic procedures, report `E6453`.
 Global initializers cannot borrow providers from a block in `main`.
 Compile-time execution rejects service calls and provider blocks.

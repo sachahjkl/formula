@@ -198,6 +198,13 @@ Share selection by identity. Compute on a worker. Expose the same facts to machi
 list disk users, explain a blocking path, find real clocks in tests, network callers, deterministic providers and unknown effects.
 Verify full-window captures and keyboard navigation before claiming visual acceptance.
 
+`formula inspect <root> --services` exports checked static service dispatch as JSON without executing project code.
+The `procedures` array links each concrete procedure to its original declaration by report-local ID.
+Each receiver names its interface and provider type in ABI order.
+The `calls` array links calls to specialized procedures and operations to their checked targets.
+The report uses source byte offsets and contains no runtime addresses.
+The collector reads the published targets. It does not infer a second service graph or lower the program.
+
 ## Use the compiler on itself
 
 Run the same service queries over the driver, checker and standard library. Explain concrete host paths before changing them.
