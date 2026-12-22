@@ -812,6 +812,8 @@ A checksum inside the input cannot establish provenance. Never infer the pin fro
 Reject missing resources during replay. Do not let a host copy select another module or satisfy a missing load.
 Keep the original logical paths for checking. Export only portable paths into a new directory.
 Use workspace-relative names. Map an external built-in standard library to library/ so independent programs can export their complete inputs.
+Choose the root before computing a relative path. The Windows installation and the project can use different drives.
+Only the built-in collection grants this mapping. An explicit collection named `std` and a sibling with the same prefix remain outside the project.
 The first qualification case is the native driver in debug and release, each with its own closed configuration.
 
 ## Shared structural transactions
