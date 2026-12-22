@@ -1,0 +1,221 @@
+#module service_instances
+
+#import "formula:checker"
+#import "std:lang/parser"
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+#import "std:testing"
+
+Source :: `#module app
+Clock :: interface { now :: proc() -> int }
+Alarm :: interface { now :: proc() -> int }
+Fixed_Date :: struct { value: int }
+Adjusted_Date :: struct { value: int }
+fixed :: proc(state: ^Fixed_Date) -> int { return state.value }
+adjusted :: proc(state: ^Adjusted_Date) -> int { return state.value }
+render :: proc(value: int = 4) -> (first: int, second: int = 1) {
+	total := value + context.user_index
+	return total, total + 1
+}
+external_abi :: proc "c" (value: int) -> int { return value }
+identity :: proc(value: $Value) -> Value { return value }
+variadic :: proc(values: ..int) -> int { return len(values) }
+main :: proc() -> int {
+	first, _ := render()
+	second, _ := render(2)
+	return external_abi(identity(first + second)) + variadic(1, 2)
+}
+`
+
+fixture_check :: proc(program: ^checker.Program, table: ^checker.Source_Table) -> bool {
+	return checker.source_table_bind(program, table) && checker.load_program(program, "app") && checker.check_program(program)
+}
+
+@(test)
+test_publish_concrete_symbols :: proc(test: ^testing.T) {
+	arena, reserved := os.arena_reserve(64 << 20)
+	if !testing.expect(test, reserved) do return
+	defer os.arena_release(arena)
+	program, created := checker.program_create(&arena)
+	if !testing.expect(test, created) do return
+	defer checker.program_destroy(&program)
+	files := checker.Source_Override.[{path = "app/main.fm", source = Source}]
+	table := checker.Source_Table {files = files[:]}
+	if !testing.expect(test, fixture_check(&program, &table), checker.program_error_text(&program, false)) do return
+
+	main := checker.lookup_module_symbol(&program, 0, "main")
+	render := checker.lookup_module_symbol(&program, 0, "render")
+	external_abi := checker.lookup_module_symbol(&program, 0, "external_abi")
+	fixed := checker.lookup_module_symbol(&program, 0, "fixed")
+	adjusted := checker.lookup_module_symbol(&program, 0, "adjusted")
+	clock := checker.lookup_module_symbol(&program, 0, "Clock")
+	alarm := checker.lookup_module_symbol(&program, 0, "Alarm")
+	identity := u32(0)
+	for symbol, index in program.symbols[:program.symbol_count] {
+		if symbol.checked && strings.has_prefix(symbol.name, "identity$") do identity = u32(index)
+	}
+	if !testing.expect(test, main != 0 && render != 0 && external_abi != 0 && identity != 0 && fixed != 0 && adjusted != 0) do return
+	file := program.symbols[main].file_index
+	source := program.files[file]
+	render_sites: [2]checker.Service_Site
+	render_calls := 0
+	external_site, identity_site: checker.Service_Site
+	for node, index in source.ast.nodes {
+		if node.kind != .Expr_Call do continue
+		target := source.node_symbols[index]
+		site := checker.Service_Site {file, u32(index)}
+		if target == render && render_calls < len(render_sites) {
+			render_sites[render_calls] = site
+			render_calls += 1
+		} else if target == external_abi {
+			external_site = site
+		} else if target == identity {
+			identity_site = site
+		}
+	}
+	if !testing.expect(test, render_calls == 2 && external_site.node != parser.NO_NODE && identity_site.node != parser.NO_NODE) do return
+
+	fixed_pointer := program.fields[program.types[program.symbols[fixed].type_id].first_field].type_id
+	adjusted_pointer := program.fields[program.types[program.symbols[adjusted].type_id].first_field].type_id
+	variant_symbols: [4]u32
+	render_keys := checker.Service_Variant_Call_Key.[
+		{site = render_sites[0], procedure = render},
+		{site = render_sites[1], procedure = render},
+	]
+	external_key := checker.Service_Variant_Call_Key {site = external_site, procedure = external_abi}
+	identity_key := checker.Service_Variant_Call_Key {site = identity_site, procedure = identity}
+	first_instance := program.symbol_count
+	local_count := program.local_count
+	before := program.symbols[render]
+	{
+		// Isolate symbol publication from graph collection while using real checked
+		// call sites, signatures, provider pointer types and generic instances.
+		allocator := os.heap_allocator()
+		procedures, alloc_failure := memory.make_slice(checker.Service_Procedure, int(program.symbol_count), allocator)
+		if !testing.expect_value(test, alloc_failure, .None) do return
+		defer memory.free_slice(procedures, allocator)
+		clocks := [clock]
+		alarms := [alarm]
+		operations := checker.Service_Operation.[
+			{procedure = render, service = clock},
+			{procedure = external_abi, service = alarm},
+			{procedure = identity, service = clock},
+		]
+		calls := checker.Service_Call.[
+			{caller = main, callee = render, site = render_sites[0], provided = clocks[:]},
+			{caller = main, callee = render, site = render_sites[1], provided = clocks[:]},
+			{caller = main, callee = external_abi, site = external_site, provided = alarms[:]},
+			{caller = main, callee = identity, site = identity_site, provided = clocks[:]},
+		]
+		fixed_slots := checker.Service_Receiver.[{clock, fixed_pointer}]
+		adjusted_slots := checker.Service_Receiver.[{clock, adjusted_pointer}]
+		alarm_slots := checker.Service_Receiver.[{alarm, fixed_pointer}]
+		edges := checker.Service_Variant_Edge.[
+			{main, render_keys[0], fixed_slots[:]},
+			{main, render_keys[1], adjusted_slots[:]},
+			{main, external_key, alarm_slots[:]},
+			{main, identity_key, fixed_slots[:]},
+		]
+		roots := checker.Service_Variant_Root.[{procedure = main}]
+		solution, solve_failure := checker.service_solve(procedures, operations[:], calls[:], allocator, allocator)
+		if !testing.expect_value(test, solve_failure, .None) do return
+		defer checker.service_solution_destroy(&solution)
+		plan, issue, failure := checker.service_plan_variants(&solution, roots[:], edges[:], {}, allocator, allocator)
+		if !testing.expect_value(test, failure, .None) || !testing.expect_value(test, issue.kind, .None) do return
+		defer checker.service_variant_plan_destroy(&plan)
+		if result := checker.service_instances_publish(&program, &plan); !testing.expect_value(test, result.kind, .None) do return
+		testing.expect_value(test, checker.service_instance_symbol(&program, checker.service_variant_root(&plan, 0)), main)
+		if !testing.expect_value(test, len(plan.variants), 5) do return
+		for &symbol, index in variant_symbols {
+			symbol = checker.service_instance_symbol(&program, checker.Service_Variant_Id(index + 2))
+			testing.expect_value(test, symbol, first_instance + u32(index))
+		}
+		if result := checker.service_instances_publish(&program, &plan); !testing.expect_value(test, result.kind, .Already_Published) do return
+	}
+	testing.expect_value(test, program.symbol_count, first_instance + u32(len(variant_symbols)))
+	testing.expect_value(test, program.local_count, local_count)
+	testing.expect_value(test, program.symbols[render].type_id, before.type_id)
+	testing.expect_value(test, checker.lookup_module_symbol(&program, 0, "render"), render)
+	testing.expect(test, !checker.service_instances_cache_safe(&program))
+	testing.expect(test, checker.service_instance_has_targets(&program, main) && !checker.service_instance_has_targets(&program, fixed))
+	testing.expect(test, checker.service_instance_template(&program, render) && !checker.service_instance_template(&program, main))
+
+	for key, index in render_keys {
+		instance := checker.service_instance_target(&program, main, key)
+		if !testing.expect(test, instance >= first_instance && instance < program.symbol_count) do return
+		symbol := program.symbols[instance]
+		signature := program.types[symbol.type_id]
+		original := program.types[before.type_id]
+		receivers := checker.service_instance_receivers(&program, instance)
+		if !testing.expect_value(test, len(receivers), 1) do return
+		provider := [fixed_pointer, adjusted_pointer][index]
+		testing.expect_value(test, receivers[0], checker.Service_Receiver {clock, provider})
+		testing.expect_value(test, checker.service_instance_original(&program, instance), render)
+		testing.expect(test, symbol.checked && symbol.uses_context && !symbol.is_polymorphic)
+		testing.expect_value(test, symbol.decl_node, before.decl_node)
+		testing.expect_value(test, symbol.kind_data.procedure.first_local, before.kind_data.procedure.first_local)
+		testing.expect_value(test, symbol.kind_data.procedure.local_count, before.kind_data.procedure.local_count)
+		testing.expect_value(test, signature.abi_id, original.abi_id)
+		testing.expect_value(test, signature.field_count, u32(2))
+		testing.expect_value(test, program.fields[signature.first_field], program.fields[original.first_field])
+		testing.expect_value(test, program.fields[signature.first_field + 1].type_id, provider)
+		results := signature.kind_data.procedure_returns
+		original_results := original.kind_data.procedure_returns
+		testing.expect_value(test, results.type_id, original_results.type_id)
+		testing.expect_value(test, results.count, u32(2))
+		for result in 0..<results.count {
+			testing.expect_value(test, program.fields[results.first_field + result], program.fields[original_results.first_field + result])
+		}
+	}
+	external_instance := checker.service_instance_target(&program, main, external_key)
+	identity_instance := checker.service_instance_target(&program, main, identity_key)
+	if !testing.expect(test, external_instance != 0 && identity_instance != 0 && external_instance != identity_instance) do return
+	testing.expect_value(test, checker.service_instance_original(&program, external_instance), external_abi)
+	testing.expect_value(test, checker.service_instance_original(&program, identity_instance), identity)
+	testing.expect_value(test, program.symbols[external_instance].abi_id, program.symbols[external_abi].abi_id)
+	testing.expect_value(test, program.symbols[external_instance].calling_convention, .C)
+}
+
+@(test)
+test_publication_refuses_unsafe_shapes :: proc(test: ^testing.T) {
+	arena, reserved := os.arena_reserve(64 << 20)
+	if !testing.expect(test, reserved) do return
+	defer os.arena_release(arena)
+	program, created := checker.program_create(&arena)
+	if !testing.expect(test, created) do return
+	defer checker.program_destroy(&program)
+	empty: checker.Service_Variant_Plan
+	testing.expect_value(test, checker.service_instances_publish(&program, &empty).kind, .Not_Ready)
+	files := checker.Source_Override.[{path = "app/main.fm", source = Source}]
+	table := checker.Source_Table {files = files[:]}
+	if !testing.expect(test, fixture_check(&program, &table), checker.program_error_text(&program, false)) do return
+	fixed := checker.lookup_module_symbol(&program, 0, "fixed")
+	clock := checker.lookup_module_symbol(&program, 0, "Clock")
+	variadic := checker.lookup_module_symbol(&program, 0, "variadic")
+	template := checker.lookup_module_symbol(&program, 0, "identity")
+	if !testing.expect(test, fixed != 0 && variadic != 0 && template != 0) do return
+	provider := program.fields[program.types[program.symbols[fixed].type_id].first_field].type_id
+	receivers := checker.Service_Receiver.[{clock, provider}]
+	before := [program.symbol_count, program.type_count, program.field_count]
+	variants := checker.Service_Variant.[
+		{procedure = fixed},
+		{procedure = variadic, receivers = receivers[:]},
+	]
+	plan := checker.Service_Variant_Plan {variants = variants[:]}
+	failure := checker.service_instances_publish(&program, &plan)
+	testing.expect_value(test, failure.kind, .Unsupported_Variadic)
+	testing.expect_value(test, failure.procedure, variadic)
+	variants[1] = {procedure = template}
+	testing.expect_value(test, checker.service_instances_publish(&program, &plan).kind, .Unsupported_Procedure)
+	variants[1] = {procedure = fixed, receivers = receivers[:]}
+	testing.expect_value(test, checker.service_instances_publish(&program, &plan).kind, .Invalid_Plan)
+	testing.expect_value(test, [program.symbol_count, program.type_count, program.field_count], before)
+	testing.expect_value(test, checker.service_instance_symbol(&program, checker.Service_Variant_Id(1)), u32(0))
+	testing.expect(test, !checker.service_instance_template(&program, fixed))
+	plan.variants = variants[:1]
+	testing.expect_value(test, checker.service_instances_publish(&program, &plan).kind, .None)
+	testing.expect_value(test, checker.service_instance_symbol(&program, checker.Service_Variant_Id(1)), fixed)
+	testing.expect_value(test, [program.symbol_count, program.type_count, program.field_count], before)
+	testing.expect(test, checker.service_instances_cache_safe(&program))
+}

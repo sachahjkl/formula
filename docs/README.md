@@ -863,9 +863,14 @@ now :: proc(state: ^Fixed_Clock) -> int {
     return state.tick
 }
 
-elapsed :: proc(state: ^Fixed_Clock, start: int) -> int #requires() {
-    #provide {Clock = state} {
-        return clock.now() - start
+elapsed :: proc(start: int) -> int #requires(Clock) {
+    return clock.now() - start
+}
+
+main :: proc() #requires() {
+    fixed := Fixed_Clock {tick = 12}
+    #provide {Clock = &fixed} {
+        assert(elapsed(7) == 5)
     }
 }
 ```
@@ -881,8 +886,11 @@ Use `#requires()` to forbid unsatisfied requirements. The example satisfies its 
 Each initializer runs once, in source order, before any binding in that list takes effect.
 A nested block can replace a binding. Deferred calls retain their lexical bindings.
 
-Direct calls in the binding scope select a concrete procedure. Calls that need a provider passed through
-another procedure currently report `E6453`. Compile-time execution rejects service calls and provider blocks.
+Direct calls pass the provider pointer through intermediate procedures.
+Two providers of the same type share the same code, even when their states differ.
+Run `formula ir examples/service_clock elapsed` to see the concrete procedure and its provider parameter.
+Unsupported specializations, including variadic procedures, report `E6453`.
+Compile-time execution rejects service calls and provider blocks.
 Keep the provider alive throughout the block. The compiler does not yet prove its lifetime.
 
 ### The implicit context

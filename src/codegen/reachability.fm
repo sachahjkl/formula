@@ -24,6 +24,7 @@ dce_mark_sym :: proc(p: ^checker.Program, reachable: []bool, queue: []u32, qtail
 		if target == 0 || target >= p.symbol_count || target >= u32(len(reachable)) do return
 		if reachable[target] do return
 	}
+	if p.has_service_interfaces && checker.service_instance_template(p, target) do return
 	if result != nil {
 		dce_record(result, Dce_Mark {symbol = target, node = parser.NO_NODE})
 		return
@@ -93,6 +94,7 @@ Dce_Item :: struct {
 // The state of a walk of reachability.
 Dce_Walk :: struct {
 	program:    ^checker.Program,
+	service_caller: u32,
 	file:       ^checker.Source_File,
 	file_index: checker.File_Id,
 	reachable:  []bool,
@@ -125,7 +127,7 @@ dce_walk_expr :: proc(p: ^checker.Program, reachable: []bool, queue: []u32, qtai
 }
 
 // Marks what the tree under `root` reaches.
-dce_walk :: proc(p: ^checker.Program, reachable: []bool, queue: []u32, qtail: ^u32, root: Dce_Item, no_report := false, result: ^Dce_Result = nil, may_mutate: ^bool = nil) {
+dce_walk :: proc(p: ^checker.Program, reachable: []bool, queue: []u32, qtail: ^u32, root: Dce_Item, no_report := false, result: ^Dce_Result = nil, may_mutate: ^bool = nil, service_caller: u32 = 0) {
 	if root.node == parser.NO_NODE do return
 	inline_items: [DCE_ITEMS_INLINE]Dce_Item = ---
 	first_depth := DCE_RECURSION_DEPTH if p.list_walks else 0
@@ -134,6 +136,7 @@ dce_walk :: proc(p: ^checker.Program, reachable: []bool, queue: []u32, qtail: ^u
 	check_divisors := p.computed_binding != nil || (!no_report && reporter > 0 && int(reporter) < len(reachable) && !reachable[reporter])
 	walk := Dce_Walk {
 		program    = p,
+		.service_caller,
 		file       = p.files[root.file],
 		file_index = root.file,
 		.reachable, .queue, .qtail, .result, .may_mutate,
@@ -330,9 +333,13 @@ dce_visit_expr :: proc(walk: ^Dce_Walk, node: u32) #no_bounds_check {
 			return
 		}
 		if sym > 0 && sym < checker.COMPTIME_SYMBOL_BASE {
-			dce_mark_sym(p, reachable, queue, qtail, sym, walk.result)
+			target := u32(0)
+			if walk.service_caller != 0 && n.kind == .Expr_Call {
+				target = checker.service_instance_target(p, walk.service_caller, {site = {walk.file_index, node}, procedure = sym})
+			}
+			dce_mark_sym(p, reachable, queue, qtail, target if target != 0 else sym, walk.result)
 			// A resolved callee can repeat the mark that the call has already made.
-			if n.a != parser.NO_NODE && (walk.depth >= DCE_RECURSION_DEPTH || f.node_symbols[n.a] != sym || f.ast.nodes[n.a].kind != .Expr_Ident) {
+			if target == 0 && n.a != parser.NO_NODE && (walk.depth >= DCE_RECURSION_DEPTH || f.node_symbols[n.a] != sym || f.ast.nodes[n.a].kind != .Expr_Ident) {
 				dce_child(walk, false, n.a)
 			}
 		} else if sym >= checker.BUILTIN_SYMBOL_BASE && sym < checker.LOCAL_SYMBOL_BASE {
@@ -346,7 +353,13 @@ dce_visit_expr :: proc(walk: ^Dce_Walk, node: u32) #no_bounds_check {
 		} else if !checker.node_sym_is_type(sym) {
 			target := u32(0)
 			if sym == 0 && n.kind == .Expr_Call && p.has_service_interfaces {
-				target = checker.service_target(p, walk.file_index, node)
+				if walk.service_caller != 0 {
+					service := checker.service_call_operation(p, walk.service_caller, walk.file_index, node)
+					if service != 0 {
+						target = checker.service_instance_target(p, walk.service_caller, {site = {walk.file_index, node}, .service})
+					}
+				}
+				if target == 0 do target = checker.service_target(p, walk.file_index, node)
 			}
 			if target != 0 {
 				dce_mark_sym(p, reachable, queue, qtail, target, walk.result)
@@ -793,6 +806,8 @@ image_roots :: proc(program: ^checker.Program, purpose: Image_Purpose, roots: []
 		s := program.symbols[sid]
 		if s.removed || s.is_polymorphic || s.alias_target != 0 do continue
 		if s.kind == .Proc && !s.is_foreign {
+			if program.has_service_interfaces && (checker.service_instance_template(program, sid) ||
+			checker.service_instance_original(program, sid) != sid) do continue
 			// A stack contract needs a final frame even when no caller survives.
 			budget := program.stack_budgets != nil && sid != program.entry_symbol && s.checked && checker.contract_flags(program, sid) & parser.CONTRACT_STACK != 0
 			if s.is_init || (s.is_export && purpose != .Executable) || (whole_root_module && s.module_index == 0) || budget {
@@ -816,12 +831,15 @@ image_roots :: proc(program: ^checker.Program, purpose: Image_Purpose, roots: []
 	return count
 }
 
-dce_walk_body :: proc(p: ^checker.Program, reachable: []bool, queue: []u32, tail: ^u32, symbol: ^checker.Symbol_Info, result: ^Dce_Result = nil, may_mutate: ^bool = nil) {
+dce_walk_body :: proc(p: ^checker.Program, reachable: []bool, queue: []u32, tail: ^u32, sid: u32, result: ^Dce_Result = nil, may_mutate: ^bool = nil) {
+	symbol := &p.symbols[sid]
 	if symbol.decl_node == parser.NO_NODE do return
 	decl      := &p.files[symbol.file_index].ast.nodes[symbol.decl_node]
 	no_report := p.types[symbol.type_id].calling_convention != .Formula && !symbol.has_push_context && !p.context_default_handler
 	root      := Dce_Item {file = symbol.file_index, node = decl.c, statement = true, no_bounds_check = (decl.flags & parser.NODE_FLAG_NO_BOUNDS_CHECK) != 0}
-	dce_walk(p, reachable, queue, tail, root, no_report, result, may_mutate)
+	service_caller := u32(0)
+	if p.has_service_interfaces && checker.service_instance_has_targets(p, sid) do service_caller = sid
+	dce_walk(p, reachable, queue, tail, root, no_report, result, may_mutate, service_caller)
 	results := p.types[symbol.type_id].kind_data.procedure_returns
 
 	for index in results.first_field..<results.first_field + results.count {
@@ -829,7 +847,7 @@ dce_walk_body :: proc(p: ^checker.Program, reachable: []bool, queue: []u32, tail
 		if .Has_Default not_in field.flags do continue
 		root.statement = false
 		root.node      = field.default_node
-		dce_walk(p, reachable, queue, tail, root, no_report, result, may_mutate)
+		dce_walk(p, reachable, queue, tail, root, no_report, result, may_mutate, service_caller)
 	}
 }
 
@@ -1014,7 +1032,8 @@ compute_reachable_procs :: proc(cg: ^backend.Codegen, roots: []u32, reachable: [
 		if s.uses_context || s.has_push_context do dce_mark_handler(p, reachable, queue, &qtail)
 		// The callback entry check has no call node in the source.
 		pt := p.types[s.type_id]
-		if pt.calling_convention == .Formula && int(sid) < len(p.contract_effects) && p.contract_effects[sid] & checker.EFFECT_ENTRY_CHECKS != 0 {
+		original := checker.service_instance_original(p, sid) if p.has_service_interfaces else sid
+		if pt.calling_convention == .Formula && int(original) < len(p.contract_effects) && p.contract_effects[original] & checker.EFFECT_ENTRY_CHECKS != 0 {
 			dce_mark_trap_report(p, reachable, queue, &qtail)
 		}
 
@@ -1027,7 +1046,7 @@ compute_reachable_procs :: proc(cg: ^backend.Codegen, roots: []u32, reachable: [
 		if result != nil && !may_mutate {
 			dce_batch_commit(p, reachable, queue, &qtail, result)
 		} else {
-			dce_walk_body(p, reachable, queue, &qtail, &s, may_mutate = &may_mutate)
+			dce_walk_body(p, reachable, queue, &qtail, sid, may_mutate = &may_mutate)
 		}
 	}
 }

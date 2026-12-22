@@ -1,0 +1,284 @@
+#module checker
+
+#import "std:collections"
+#import "std:lang/parser"
+#import "std:memory"
+#import "std:strings"
+#import "std:text/strconv"
+
+Service_Instance_Failure :: enum {
+	None,
+	Not_Ready,
+	Already_Published,
+	Invalid_Plan,
+	Unsupported_Procedure,
+	Unsupported_Variadic,
+	Unsupported_Abi,
+	Storage,
+}
+
+Service_Instance_Result :: struct {
+	kind: Service_Instance_Failure,
+	procedure: u32,
+	variant: Service_Variant_Id,
+}
+
+@(private = "file")
+Service_Instance_Body :: struct {
+	original: u32,
+	name: string,
+	receivers: []Service_Receiver,
+}
+
+@(private = "file")
+Service_Instance_Call :: struct {
+	caller: u32,
+	key: Service_Variant_Call_Key,
+}
+
+@(private = "file")
+Service_Instance_Flag :: enum u8 { Plain, Template, Targets }
+
+@(private = "file")
+Service_Instance_Flags :: bit_set[Service_Instance_Flag; u8]
+
+@(private)
+Service_Instances :: struct {
+	first_instance: u32,
+	instances: []Service_Instance_Body,
+	symbols: []u32,
+	flags: []Service_Instance_Flags,
+	targets: collections.Map(Service_Instance_Call, u32),
+}
+
+@(private = "file")
+service_instance_shape :: proc(p: ^Program, variant: Service_Variant) -> Service_Instance_Failure {
+	if variant.procedure == 0 || variant.procedure >= p.symbol_count do return .Invalid_Plan
+	source := &p.symbols[variant.procedure]
+	if source.kind != .Proc || source.removed || source.alias_target != 0 || source.is_polymorphic ||
+		source.is_expand || source.body_checking || source.body_check_failed ||
+		(!source.checked && !source.is_foreign) || !type_id_valid(p, source.type_id) do return .Unsupported_Procedure
+	if len(variant.receivers) == 0 do return .None
+	if source.is_foreign || source.is_asm || source.is_export || source.is_init || source.is_test ||
+		symbol_has_link_name(source) || source.kind_data.procedure.closure_info_id != 0 do return .Unsupported_Procedure
+	if u32(source.file_index) >= p.file_count do return .Unsupported_Procedure
+	file := p.files[source.file_index]
+	if source.decl_node == parser.NO_NODE || int(source.decl_node) >= len(file.ast.nodes) ||
+		file.ast.nodes[source.decl_node].c == parser.NO_NODE do return .Unsupported_Procedure
+
+	signature := &p.types[source.type_id]
+	if signature.kind != .Proc || source.abi_id != signature.abi_id || u32(source.abi_id) >= p.abi_descriptor_count ||
+		abi_descriptor_is_naked(&p.abi_descriptors[source.abi_id]) do return .Unsupported_Abi
+	if signature.is_c_vararg do return .Unsupported_Variadic
+	for index in signature.first_field..<signature.first_field + signature.field_count {
+		if .Variadic in p.fields[index].flags do return .Unsupported_Variadic
+	}
+
+	previous := u32(0)
+	for receiver in variant.receivers {
+		if receiver.service <= previous || !is_service_interface(p, receiver.service) ||
+			!type_id_valid(p, receiver.type_id) do return .Invalid_Plan
+		pointer := &p.types[receiver.type_id]
+		if pointer.kind != .Pointer || pointer.is_multi || pointer.is_volatile do return .Invalid_Plan
+		previous = receiver.service
+	}
+	return .None
+}
+
+@(private = "file")
+service_instance_name :: proc(allocator: Allocator, source: string, instance: u32) -> (string, bool) {
+	digits: [16]u8 = ---
+	number, formatted := strconv.format_u64(digits, u64(instance))
+	if !formatted do return "", false
+	parts := ["$service$", number, "$", source]
+	name, failure := strings.concatenate(parts, allocator)
+	return name, failure == .None
+}
+
+@(private = "file")
+service_instance_write :: proc(p: ^Program, symbol: u32, body: Service_Instance_Body, type_id: Type_Id, first_field: u32) -> u32 {
+	source := p.symbols[body.original]
+	signature := p.types[source.type_id]
+	returns := signature.kind_data.procedure_returns
+	for index in 0..<signature.field_count {
+		p.fields[first_field + index] = p.fields[signature.first_field + index]
+	}
+	next := first_field + signature.field_count
+	for receiver in body.receivers {
+		p.fields[next] = {type_id = receiver.type_id, file_index = source.file_index}
+		next += 1
+	}
+	for index in 0..<returns.count {
+		p.fields[next + index] = p.fields[returns.first_field + index]
+	}
+
+	signature.first_field = first_field
+	signature.field_count += u32(len(body.receivers))
+	signature.kind_data.procedure_returns.first_field = next
+	signature.is_canonical_proc = false
+	signature.used_in_any = false
+	signature.scope_state = 0
+	signature.ptr_type = TYPE_INVALID
+	signature.multi_ptr_type = TYPE_INVALID
+	signature.slice_type = TYPE_INVALID
+	p.types[type_id] = signature
+
+	// No declaration index points to the clone. The checked body and locals remain
+	// at the original file and local indices, with the original parameter layout.
+	source.type_id = type_id
+	source.name = body.name
+	source.next_module_sym = 0
+	source.code_offset = 0
+	source.code_size = 0
+	source.delivered = true
+	source.wave_closed = true
+	p.symbols[symbol] = source
+	return next + returns.count
+}
+
+// Publish once, after body checks, context closure and top-level runs. The
+// checked plan can use temporary storage. Published data belongs to Program.
+service_instances_publish :: proc(p: ^Program, plan: ^Service_Variant_Plan) -> Service_Instance_Result {
+	if p.service_instances != nil do return {kind = .Already_Published}
+	if !p.semantic_check_passed || p.error_count != 0 || p.table_full || p.arena == nil ||
+		p.parallel_mode || p.in_codegen || p.active_bc != nil || p.parent_program != nil || len(p.ir_type_cache) != 0 {
+		return {kind = .Not_Ready}
+	}
+	if len(plan.variants) == 0 do return {}
+
+	instance_count := 0
+	field_count := 0
+	target_count := 0
+	for variant, index in plan.variants {
+		kind := service_instance_shape(p, variant)
+		if kind != .None do return {.kind, procedure = variant.procedure, variant = Service_Variant_Id(index + 1)}
+		if len(variant.receivers) != 0 {
+			signature := &p.types[p.symbols[variant.procedure].type_id]
+			field_count += int(signature.field_count) + len(variant.receivers) + int(signature.kind_data.procedure_returns.count)
+			instance_count += 1
+		}
+		for call in variant.calls {
+			callee := service_variant_at(plan, call.callee)
+			key := call.key
+			if callee == nil || (key.service == 0 && key.procedure != callee.procedure) ||
+				(key.service != 0 && (key.procedure != 0 || !is_service_interface(p, key.service))) {
+				return {kind = .Invalid_Plan, procedure = variant.procedure, variant = Service_Variant_Id(index + 1)}
+			}
+			if key.service != 0 || len(callee.receivers) != 0 do target_count += 1
+		}
+	}
+
+	first := p.symbol_count
+	if !program_table_reserve(p, .Symbols, first, instance_count) ||
+		!program_table_reserve(p, .Types, p.type_count, instance_count) ||
+		!program_table_reserve(p, .Fields, p.field_count, field_count) do return {kind = .Storage}
+
+	// Reserve the program tables first. A table error can itself allocate a diagnostic.
+	mark := memory.arena_mark(p.arena)
+	defer if p.service_instances == nil do memory.arena_reset(p.arena, mark)
+	publication, allocated := memory.arena_allocate(p.arena, Service_Instances)
+	if !allocated do return {kind = .Storage}
+	publication.first_instance = first
+	publication.targets.allocator = memory.arena_allocator(p.arena)
+	publication.symbols, allocated = memory.arena_allocate_slice_uninitialized(p.arena, u32, len(plan.variants))
+	if !allocated do return {kind = .Storage}
+	publication.flags, allocated = memory.arena_allocate_slice(p.arena, Service_Instance_Flags, int(first) + instance_count)
+	if !allocated do return {kind = .Storage}
+	publication.instances, allocated = memory.arena_allocate_slice_uninitialized(p.arena, Service_Instance_Body, instance_count)
+	if !allocated || collections.map_reserve(&publication.targets, target_count) != .None do return {kind = .Storage}
+
+	next := first
+	for variant, index in plan.variants {
+		procedure := variant.procedure
+		flags := &publication.flags[procedure]
+		if len(variant.receivers) == 0 {
+			if (.Template in flags^) || (.Plain in flags^) do return {kind = .Invalid_Plan, .procedure}
+			flags^ += {.Plain}
+			publication.symbols[index] = procedure
+			continue
+		}
+		if .Plain in flags^ do return {kind = .Invalid_Plan, .procedure}
+		flags^ += {.Template}
+		receivers, ready := memory.arena_allocate_slice_uninitialized(p.arena, Service_Receiver, len(variant.receivers))
+		if !ready do return {kind = .Storage, .procedure}
+		_ = copy(receivers, variant.receivers)
+		name, named := service_instance_name(publication.targets.allocator, p.symbols[procedure].name, next)
+		if !named do return {kind = .Storage, .procedure}
+		publication.instances[next - first] = {original = procedure, .name, .receivers}
+		publication.symbols[index] = next
+		next += 1
+	}
+
+	for variant, index in plan.variants {
+		caller := publication.symbols[index]
+		for call in variant.calls {
+			callee := publication.symbols[int(call.callee) - 1]
+			if call.key.service == 0 && callee == call.key.procedure do continue
+			key := Service_Instance_Call {.caller, key = call.key}
+			if previous, found := collections.map_get(&publication.targets, key); found && previous != callee {
+				return {kind = .Invalid_Plan, procedure = variant.procedure, variant = Service_Variant_Id(index + 1)}
+			}
+			if collections.map_set(&publication.targets, key, callee) != .None do return {kind = .Storage}
+			publication.flags[caller] += {.Targets}
+		}
+	}
+
+	field := p.field_count
+	for body, index in publication.instances {
+		field = service_instance_write(p, first + u32(index), body, Type_Id(p.type_count + u32(index)), field)
+	}
+	p.symbol_count = next
+	p.type_count += u32(instance_count)
+	p.field_count = field
+	p.service_instances = publication
+	if !service_instances_cache_safe(p) do p.procedure_cache = nil
+	return {}
+}
+
+service_instance_symbol :: proc(p: ^Program, variant: Service_Variant_Id) -> u32 {
+	instances := p.service_instances
+	if instances == nil || int(variant) < 1 || int(variant) > len(instances.symbols) do return 0
+	return instances.symbols[int(variant) - 1]
+}
+
+@(private = "file")
+service_instance_body :: proc(p: ^Program, symbol: u32) -> ^Service_Instance_Body {
+	instances := p.service_instances
+	if instances == nil || symbol < instances.first_instance do return nil
+	index := int(symbol - instances.first_instance)
+	return &instances.instances[index] if index < len(instances.instances) else nil
+}
+
+service_instance_receivers :: proc(p: ^Program, symbol: u32) -> []Service_Receiver {
+	body := service_instance_body(p, symbol)
+	return body.receivers if body != nil else nil
+}
+
+service_instance_original :: proc(p: ^Program, symbol: u32) -> u32 {
+	body := service_instance_body(p, symbol)
+	return body.original if body != nil else symbol
+}
+
+service_instance_template :: proc(p: ^Program, symbol: u32) -> bool {
+	instances := p.service_instances
+	return instances != nil && int(symbol) < len(instances.flags) && .Template in instances.flags[symbol]
+}
+
+service_instance_has_targets :: proc(p: ^Program, caller: u32) -> bool {
+	instances := p.service_instances
+	return instances != nil && int(caller) < len(instances.flags) && .Targets in instances.flags[caller]
+}
+
+// Zero means the checked target is unchanged, or that no edge is known.
+service_instance_target :: proc(p: ^Program, caller: u32, key: Service_Variant_Call_Key) -> u32 {
+	if !service_instance_has_targets(p, caller) do return 0
+	target, _ := collections.map_get(&p.service_instances.targets, Service_Instance_Call {.caller, .key})
+	return target
+}
+
+// Check this where the code generator takes a cache, even when the caller
+// attaches that cache after checking. Cache keys do not describe instance edges.
+service_instances_cache_safe :: proc(p: ^Program) -> bool {
+	instances := p.service_instances
+	return instances == nil || (len(instances.instances) == 0 && collections.map_len(&instances.targets) == 0)
+}
