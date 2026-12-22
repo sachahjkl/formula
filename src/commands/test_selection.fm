@@ -1,0 +1,241 @@
+#module commands
+
+#import "std:collections"
+#import "std:hash/blake3"
+#import "std:lang/parser"
+#import "std:memory"
+#import "std:strings"
+#import "../checker"
+#import "../codegen"
+
+@(private)
+test_selection_prepare :: proc(arena: ^memory.Arena, run: ^Test_Run, root: string, names: []string) {
+	baseline := checker.path_normalize(arena, run.changed_from)
+	run.changed_from = ""
+	if baseline == "" || run.write_ir || run.explain_reuse || run.reuse_results || !closed_selection(arena) do return
+	if strings.has_suffix(root, ".fm") {
+		if !strings.has_suffix(baseline, ".fm") || path_basename(baseline) != names[0] do return
+		run.selection_folder = checker.path_folder(root)
+	} else {
+		previous, listed := checker.sys_list_fm_files(arena, baseline)
+		if !listed || len(previous) != len(names) do return
+		for name, index in names do if previous[index] != name do return
+		run.selection_folder = root
+	}
+	run.changed_from = baseline
+}
+
+@(private = "file")
+test_selection_body_edits :: proc(before, after: ^checker.Source_File) -> bool {
+	old := &before.ast
+	new := &after.ast
+	old_node := old.nodes[old.root].a
+	new_node := new.nodes[new.root].a
+	old_end, new_end: u32
+
+	for old_node != parser.NO_NODE && new_node != parser.NO_NODE {
+		left, right := old.nodes[old_node], new.nodes[new_node]
+		if left.kind != right.kind do return false
+		if left.kind == .Decl_Proc && left.c != parser.NO_NODE && right.c != parser.NO_NODE &&
+		old.nodes[left.c].kind == .Stmt_Block && new.nodes[right.c].kind == .Stmt_Block {
+			old_start := old.tokens[old.nodes[left.c].token].start
+			new_start := new.tokens[new.nodes[right.c].token].start
+			if old_end > old_start || new_end > new_start || old_start >= left.span_end || new_start >= right.span_end ||
+			int(left.span_end) > len(old.source) || int(right.span_end) > len(new.source) do return false
+			if old.source[old_end:old_start] != new.source[new_end:new_start] do return false
+			old_end, new_end = left.span_end, right.span_end
+		}
+		old_node, new_node = left.next, right.next
+	}
+	return old_node == new_node && old.source[old_end:] == new.source[new_end:]
+}
+
+@(private = "file")
+test_selection_project_file :: proc(program: ^checker.Program, file: ^checker.Source_File) -> bool {
+	module := &program.modules[file.module_index]
+	return !module.implicit && module.collection != "base" && module.collection != "std"
+}
+
+@(private = "file")
+test_selection_shared_state :: proc(program: ^checker.Program) -> bool {
+	for default in program.context_defaults[:program.context_default_count] {
+		if default.source == .Program do return true
+	}
+	for symbol in program.symbols[1:program.symbol_count] {
+		if symbol.removed || symbol.alias_target != 0 || (!symbol.is_init && symbol.kind != .Global) do continue
+		if u32(symbol.file_index) >= program.file_count || test_selection_project_file(program, program.files[symbol.file_index]) do return true
+	}
+	return false
+}
+
+@(private = "file")
+test_selection_inputs :: proc(before, after: ^checker.Program, changed: []bool, allocator: Allocator) -> bool {
+	if !before.has_service_interfaces || !after.has_service_interfaces || !test_image_eligible(before) || !test_image_eligible(after) ||
+	before.context_default_count != after.context_default_count || !memory.bytes_equal(before.pins_raw_bytes, after.pins_raw_bytes) ||
+	test_selection_shared_state(before) || test_selection_shared_state(after) do return false
+	prior := collections.Map(string, checker.File_Id) {.allocator}
+	defer collections.map_destroy(&prior)
+	old_folder := inspection_folder(before)
+	new_folder := inspection_folder(after)
+
+	for file, index in before.files[:before.file_count] {
+		if !file.source_input || file.origin_file != checker.File_Id(index) do continue
+		key := inspection_source_path(before, old_folder, checker.File_Id(index))
+		if key == "" do return false
+		if _, found := collections.map_get(&prior, key); found do return false
+		if collections.map_set(&prior, key, checker.File_Id(index)) != .None do return false
+	}
+	for file, index in after.files[:after.file_count] {
+		if !file.source_input || file.origin_file != checker.File_Id(index) do continue
+		key := inspection_source_path(after, new_folder, checker.File_Id(index))
+		entry := collections.map_get(&prior, key) or_return
+		_ = collections.map_remove(&prior, key)
+		old := before.files[entry]
+		project_file := test_selection_project_file(after, file)
+		if project_file && (strings.has_prefix(key, "../") || checker.path_is_absolute(key)) do return false
+		if project_file && (source_has_generation(old) || source_has_generation(file)) do return false
+		if old.ast.source == file.ast.source do continue
+		if !project_file || file.module_index == 0 || !test_selection_body_edits(old, file) do return false
+		changed[index] = true
+	}
+	return collections.map_len(&prior) == 0
+}
+
+@(private = "file")
+Test_Selection_Walk :: struct {
+	program: ^checker.Program,
+	folder: string,
+	visited: []bool,
+	unmarked: []bool,
+	queue: []u32,
+	changed: []bool,
+}
+
+@(private = "file")
+test_selection_identity :: proc(walk: ^Test_Selection_Walk, hash: ^blake3.Hasher, symbol: u32) -> bool {
+	program := walk.program
+	entry := &program.symbols[checker.service_instance_original(program, symbol)]
+	if entry.name == "" || u32(entry.file_index) >= program.file_count do return false
+	file := program.files[entry.file_index].origin_file
+	if file != entry.file_index || !program.files[file].source_input do return false
+	key := inspection_source_path(program, walk.folder, file)
+	if key == "" do return false
+	inspection_text(hash, key)
+	inspection_text(hash, entry.name)
+	receivers := checker.service_instance_receivers(program, symbol)
+	inspection_number(hash, u64(len(receivers)))
+	for receiver in receivers {
+		service := &program.symbols[receiver.service]
+		type := &program.types[receiver.type_id]
+		if type.kind != .Pointer do return false
+		declaration := checker.type_declaration(&program.types[type.element_type])
+		if declaration.name == "" || u32(declaration.decl_file) >= program.file_count || u32(service.file_index) >= program.file_count do return false
+		inspection_text(hash, inspection_source_path(program, walk.folder, service.file_index))
+		inspection_text(hash, service.name)
+		inspection_text(hash, inspection_source_path(program, walk.folder, declaration.decl_file))
+		inspection_text(hash, declaration.name)
+	}
+	return true
+}
+
+@(private = "file")
+test_selection_row :: proc(walk: ^Test_Selection_Walk, root: u32) -> (blake3.Digest, bool, bool) {
+	program := walk.program
+	hash := blake3.init()
+	touched := false
+	tail := 1
+	walk.queue[0] = root
+	walk.visited[root] = true
+	defer for symbol in walk.queue[:tail] do walk.visited[symbol] = false
+	result: codegen.Dce_Result
+
+	for head := 0; head < tail; head += 1 {
+		symbol := walk.queue[head]
+		entry := &program.symbols[symbol]
+		if entry.kind != .Proc || !entry.checked || entry.is_foreign || entry.is_asm || entry.removed || entry.uses_context ||
+		entry.decl_node == parser.NO_NODE || checker.service_instance_template(program, symbol) do return {}, false, false
+		original := &program.symbols[checker.service_instance_original(program, symbol)]
+		if u32(original.file_index) >= program.file_count do return {}, false, false
+		source := program.files[original.file_index].origin_file
+		if u32(source) >= program.file_count || !test_selection_identity(walk, &hash, symbol) do return {}, false, false
+		if walk.changed != nil && walk.changed[source] do touched = true
+		result.count = 0
+		result.retry_serial = false
+		result.test_selection = true
+		unused_tail := u32(0)
+		codegen.dce_walk_body(program, walk.unmarked, nil, &unused_tail, symbol, &result)
+		if result.retry_serial do return {}, false, false
+		inspection_number(&hash, u64(result.count))
+		for mark in result.marks[:result.count] {
+			target := mark.symbol
+			// The checker rejects a project context handler before this walk.
+			if target != 0 && (target == program.trap_failed_symbol || target == program.bounds_failed_symbol) do continue
+			if target == 0 || !test_selection_identity(walk, &hash, target) do return {}, false, false
+			if walk.visited[target] do continue
+			walk.visited[target] = true
+			walk.queue[tail] = target
+			tail += 1
+		}
+	}
+	return blake3.final(&hash), touched, true
+}
+
+@(private = "file")
+test_selection_walk :: proc(program: ^checker.Program, changed: []bool, allocator: Allocator) -> (Test_Selection_Walk, memory.Allocator_Error) {
+	count := int(program.symbol_count)
+	walk := Test_Selection_Walk {.program, folder = inspection_folder(program), .changed}
+	walk.visited = memory.make_slice(bool, count, allocator) or_return
+	walk.unmarked = memory.make_slice(bool, count, allocator) or_return
+	walk.queue = memory.make_slice_non_zeroed(u32, count, allocator) or_return
+	return walk
+}
+
+@(private)
+test_selection :: proc(arena: ^memory.Arena, current: ^checker.Program, run: ^Test_Run, path: string, total: int) -> ([]bool, int) {
+	if !current.has_service_interfaces do return nil, total
+	selected, allocated := memory.arena_allocate_slice(arena, bool, int(current.symbol_count))
+	if !allocated do return nil, total
+	mark := memory.arena_mark(arena)
+	defer memory.arena_reset(arena, mark)
+	baseline_path := run.changed_from
+	if !strings.has_suffix(baseline_path, ".fm") do baseline_path = checker.path_join(arena, baseline_path, path_basename(path))
+	before, ready := checker.program_create(arena)
+	if !ready do return nil, total
+	defer checker.program_destroy(&before)
+	settings := run.settings
+	settings.collections, allocated = memory.arena_allocate_slice_uninitialized(arena, Cli_Pair, len(run.settings.collections))
+	if !allocated do return nil, total
+	_ = copy(settings.collections, run.settings.collections)
+	for &collection in settings.collections {
+		if collection.name == "tests" && collection.value == run.selection_folder do collection.value = checker.path_folder(baseline_path)
+	}
+	apply_cli_options(&before, &settings)
+	before.root_warnings_only = true
+	before.no_project_execution = true
+	if !checker.load_program(&before, baseline_path) || !checker.check_program(&before) || program_failed(&before) do return nil, total
+	allocator := memory.arena_allocator(arena)
+	changed, err := memory.make_slice(bool, int(current.file_count), allocator)
+	if err != .None || !test_selection_inputs(&before, current, changed, allocator) do return nil, total
+
+	prior := collections.Map(string, u32) {.allocator}
+	defer collections.map_destroy(&prior)
+	for entry, index in before.symbols[:before.symbol_count] {
+		if harness_lists_test(entry) && collections.map_set(&prior, entry.name, u32(index)) != .None do return nil, total
+	}
+	if collections.map_len(&prior) != total do return nil, total
+	old_walk, old_error := test_selection_walk(&before, nil, allocator)
+	new_walk, new_error := test_selection_walk(current, changed, allocator)
+	if old_error != .None || new_error != .None do return nil, total
+	picked := 0
+	for entry, index in current.symbols[:current.symbol_count] {
+		if !harness_lists_test(entry) do continue
+		previous, found := collections.map_get(&prior, entry.name)
+		if !found do return nil, total
+		old_hash, _, checked_before := test_selection_row(&old_walk, previous)
+		new_hash, touched, checked_after := test_selection_row(&new_walk, u32(index))
+		if !checked_before || !checked_after || !memory.bytes_equal(old_hash, new_hash) do return nil, total
+		selected[index] = touched
+		if touched do picked += 1
+	}
+	return selected, picked
+}

@@ -169,6 +169,21 @@ With `--cache verify`, emit and compare before running. The executable record ho
 Only the separate [closed suite experiment](program_properties.md#5-test-reuse-explain-eligibility-without-suppressing-a-run) can record a complete success.
 The child still sees the current environment, filter and files. A failed test can reuse the same code and fail again.
 
+## Selecting tests after a service implementation changes
+
+`formula test <path> --changed-from <baseline>` compares checked source snapshots.
+Use a baseline that passed the full test run with the same options and environment.
+Keep both source trees stable for the duration of the command.
+For a directory, the baseline has the same test file names.
+This option changes which test procedures run. Source checks, annotations and code patterns still run.
+
+The selector follows the concrete call targets that image reachability uses, including service variants.
+It maps a variant back to its source file and includes the selected provider's body.
+It accepts changes inside named procedure bodies. It runs the full file when inputs disappear,
+other source changes, the graph changes, or the selector cannot prove that the test dependencies are complete.
+The first implementation selects tests on Linux amd64. A runner filter, a trap child, shared project initialization,
+and options that check test reuse keep the full run. Test results are never reused by this selector.
+
 ## Explaining test reuse
 
 `formula test --explain-reuse` reports each file and mode in folder order. It always runs the same jobs.
