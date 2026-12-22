@@ -199,6 +199,9 @@ Verify full-window captures and keyboard navigation before claiming visual accep
 
 Run the same service queries over the driver, checker and standard library. Explain concrete host paths before changing them.
 Start with compiler file loading, diagnostics, time measurement and FMDB publication. Replace one dependency at a time.
+Keep an injected source reader inside the existing closed source table. Its paths remain the only input names.
+Use the ordinary loader for import resolution and diagnostics. Read in source order so a fault position is reproducible.
+Keep file I/O dispatch outside token and node processing.
 Keep the seed able to compile the primary compiler before using new syntax there.
 Test a failed source read, a failed output write and a fixed clock through real compiler entry points.
 Separate deterministic compilation from measurement and logging. Compare produced images and diagnostics against native providers.

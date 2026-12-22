@@ -1,0 +1,207 @@
+#module service_source_loading
+
+#import "std:bytes"
+#import "std:io"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:strings"
+#import "std:testing"
+#import "std:testing/faults"
+#import "std:testing/simulation/filesystem"
+#import "formula:backend/amd64"
+#import "formula:checker"
+#import "formula:codegen"
+
+MAIN :: `#module app
+#import "value"
+main :: proc() -> int { return value.get() }
+`
+EMPTY :: "#module value\n"
+ORIGINAL :: "#module value\nget :: proc() -> int { return 41 }\n"
+CHANGED :: "#module value\nget :: proc() -> int { return 73 }\n"
+INVALID :: "#module value\nget :: proc() -> int { return missing_value }\n"
+STANDALONE :: "#module app\nmain :: proc() -> int { return 0 }\n"
+
+Source_Result :: struct {
+	image: []u8,
+	diagnostic: string,
+}
+
+compile :: proc(test: ^testing.T, input_path: string, table: ^checker.Source_Table = nil) -> (result: Source_Result, ok: bool) {
+	arena, reserved := os.arena_reserve(1 << 30)
+	if !testing.expect(test, reserved, "reserve the compiler arena") do return
+	defer os.arena_release(arena)
+	program, made := checker.program_create(&arena)
+	if !testing.expect(test, made, "create the program") do return
+	defer checker.program_destroy(&program)
+	machine := amd64.machine_make(.X86_64)
+	program.machine       = &machine
+	program.target_os     = "Modus"
+	program.demand_driven = true
+	program.thread_count  = 4
+	program.scratch_limit = 32 << 20
+	if table != nil && !testing.expect(test, checker.source_table_bind(&program, table), "bind source paths") do return
+	if checker.load_program(&program, input_path) && checker.check_program(&program) {
+		image, _, built := codegen.compile_modus_bytes(&arena, &program)
+		if !testing.expect(test, built && len(image) > 0, "emit a Modus image") do return
+		image_copy, error := bytes.clone(image, context.allocator)
+		if !testing.expect_value(test, error, memory.Allocator_Error.None) do return
+		result.image = image_copy
+	}
+	diagnostic, error := strings.clone(checker.program_error_text(&program, false), context.allocator)
+	if !testing.expect_value(test, error, memory.Allocator_Error.None) do return
+	result.diagnostic = diagnostic
+	return result, true
+}
+
+Source_Stream :: struct {
+	disk: ^filesystem.Filesystem,
+	file: os.File,
+}
+
+read_stream :: proc(state: rawptr, mode: io.Stream_Mode, destination: []u8, offset: i64, origin: io.Seek_From) -> (i64, io.Error) {
+	if mode != .Read do return 0, .Unsupported
+	stream := (^Source_Stream)(state)
+	count, error := filesystem.read(stream.disk, stream.file, destination)
+	if error == .EOF do return i64(count), .EOF
+	return i64(count), .None if error == .None else .IO_Error
+}
+
+read_source :: proc(state: rawptr, input_path: string, allocator: Allocator, limit: i64) -> (data: []u8, ok: bool) {
+	disk := (^filesystem.Filesystem)(state)
+	file, opened := filesystem.open(disk, input_path)
+	if opened != .None do return
+	defer _ = filesystem.close(disk, file)
+	length, sized := filesystem.file_size(disk, file)
+	if sized != .None || length < 0 || (limit >= 0 && length > limit) do return
+	buffer, error := memory.make_slice_non_zeroed(u8, int(length), allocator)
+	if error != .None do return
+	defer if !ok do memory.free_slice(buffer, allocator)
+	stream := Source_Stream {disk, file}
+	reader := io.stream_to_reader({procedure = read_stream, data = &stream})
+	count, failure := io.read_exact(reader, buffer)
+	if failure != .None || count != len(buffer) do return
+	return buffer, true
+}
+
+write_source :: proc(disk: ^filesystem.Filesystem, input_path, source: string) -> bool {
+	file, opened := filesystem.open(disk, input_path, {.Write, .Create, .Trunc})
+	if opened != .None do return false
+	count, error := filesystem.write(disk, file, transmute([]u8) source)
+	closed := filesystem.close(disk, file)
+	return error == .None && count == len(source) && closed == .None
+}
+
+@(test)
+source_provider_replays_short_reads_and_observes_changed_import :: proc(test: ^testing.T) {
+	folder, error := os.make_directory_temp("", "formula-source-provider-*")
+	if !testing.expect_value(test, error, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	dependency := path.join(folder, "value")
+	if !testing.expect_value(test, os.make_directory(dependency), os.Error.None) do return
+	files := checker.Source_Override.[
+		{path.join(folder, "main.fm"), MAIN},
+		{path.join(dependency, "a.fm"), EMPTY},
+		{path.join(dependency, "b.fm"), EMPTY},
+		{path.join(dependency, "c.fm"), EMPTY},
+		{path.join(dependency, "value.fm"), ORIGINAL},
+	]
+	root_path   := files[0].path
+	import_path := files[4].path
+	for file in files {
+		if !testing.expect_value(test, os.write_entire_file(file.path, transmute([]u8) file.source), os.Error.None) do return
+	}
+	versions := string.[ORIGINAL, CHANGED, INVALID]
+	native: [len(versions)]Source_Result
+	for text, index in versions {
+		if !testing.expect_value(test, os.write_entire_file(import_path, transmute([]u8) text), os.Error.None) do return
+		result, compiled := compile(test, root_path)
+		if !compiled do return
+		native[index] = result
+	}
+	if !testing.expect(test, len(native[0].image) > 0 && len(native[1].image) > 0 && !bytes.equal(native[0].image, native[1].image)) do return
+	if !testing.expect(test, len(native[2].image) == 0 && strings.contains(native[2].diagnostic, "missing_value") &&
+		strings.contains(native[2].diagnostic, import_path), native[2].diagnostic) do return
+
+	trace := faults.make(context.allocator)
+	defer faults.destroy(&trace)
+	// The root loads first. The fourth file of the import wave gets the short read.
+	rules := faults.Rule.[{18, u32(filesystem.Operation.Read), .Filesystem, {.Short, 0, 7}}]
+	for replay in bool.[false, true] {
+		disk := filesystem.make(context.allocator)
+		defer filesystem.destroy(&disk)
+		for file in files {
+			if !testing.expect(test, write_source(&disk, file.path, file.source)) do return
+		}
+		session: faults.Session
+		if replay do session.replay = &trace
+		else do session.recording, session.rules = &trace, rules[:]
+		disk.fault_session = &session
+		table := checker.Source_Table {files = files[:], read_data = &disk, read = read_source}
+		for text, index in versions {
+			if index != 0 && !testing.expect(test, write_source(&disk, import_path, text)) do return
+			result, loaded := compile(test, root_path, &table)
+			if !loaded do return
+			testing.expect_value(test, result.diagnostic, native[index].diagnostic)
+			testing.expect(test, bytes.equal(result.image, native[index].image), "the provider and native images are identical")
+		}
+		events := faults.events(&trace)
+		status, position := faults.complete(&session)
+		testing.expect_value(test, status, faults.Status.OK)
+		testing.expect_value(test, position, len(events))
+		if !testing.expect(test, len(events) > 19) do return
+		testing.expect_value(test, events[16].request.path, import_path)
+		testing.expect_value(test, events[18].outcome.value, i64(7))
+		testing.expect_value(test, events[19].request.offset, i64(7))
+	}
+}
+
+@(test)
+missing_denied_and_incomplete_source_reads_match_native_diagnostic :: proc(test: ^testing.T) {
+	folder, error := os.make_directory_temp("", "formula-source-fault-*")
+	if !testing.expect_value(test, error, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	input := path.join(folder, "main.fm")
+	native, checked := compile(test, input)
+	if !checked || !testing.expect(test, len(native.image) == 0 && strings.contains(native.diagnostic, "E3209"), native.diagnostic) do return
+	// A valid host file distinguishes a refused provider read from a host fallback.
+	if !testing.expect_value(test, os.write_entire_file(input, transmute([]u8) STANDALONE), os.Error.None) do return
+	files := checker.Source_Override.[{input, STANDALONE}]
+	for kind in faults.Action_Kind.[.None, .Fail, .Partial_Failure] {
+		disk := filesystem.make(context.allocator)
+		defer filesystem.destroy(&disk)
+		if kind != .None && !testing.expect(test, write_source(&disk, input, STANDALONE)) do return
+		trace := faults.make(context.allocator)
+		defer faults.destroy(&trace)
+		rule: [1]faults.Rule
+		session := faults.Session {recording = &trace}
+		switch kind {
+		case .Fail:
+			rule[0] = {0, u32(filesystem.Operation.Open), .Filesystem, {.Fail, u32(os.Error.Permission_Denied), 0}}
+			session.rules = rule[:]
+		case .Partial_Failure:
+			rule[0] = {2, u32(filesystem.Operation.Read), .Filesystem, {.Partial_Failure, u32(os.Error.IO_Error), 8}}
+			session.rules = rule[:]
+		case:
+		}
+		disk.fault_session = &session
+		table := checker.Source_Table {files = files[:], read_data = &disk, read = read_source}
+		result, loaded := compile(test, input, &table)
+		if !loaded do return
+		testing.expect_value(test, len(result.image), 0)
+		testing.expect_value(test, result.diagnostic, native.diagnostic)
+		status, position := faults.complete(&session)
+		testing.expect_value(test, status, faults.Status.OK)
+		expected_count := 4 if kind == .Partial_Failure else 1
+		if !testing.expect_value(test, position, expected_count) do return
+		events := faults.events(&trace)
+		if kind == .Partial_Failure {
+			testing.expect_value(test, events[2].outcome.value, i64(8))
+			testing.expect_value(test, events[3].request.operation, u32(filesystem.Operation.Close))
+		} else {
+			expected_error := os.Error.Not_Found if kind == .None else os.Error.Permission_Denied
+			testing.expect_value(test, events[0].outcome.error, u32(expected_error))
+		}
+	}
+}
