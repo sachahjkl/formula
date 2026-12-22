@@ -1,0 +1,110 @@
+#module source_view
+
+#import "../checker"
+#import "../commands"
+#import "../inspect/services"
+source_model :: #import "std:lang/source"
+#import "std:lang/source/workspace"
+#import "std:memory"
+#import "std:os"
+#import "std:storage/database"
+#import "std:storage/objects"
+#import "std:strings"
+
+History_Service_Request :: struct {
+	declaration: u64,
+	before, after: int,
+}
+
+History_Service_Revision :: struct {
+	end: int,
+	digest, address: string,
+}
+
+History_Service_Result :: struct {
+	request: History_Service_Request,
+	name, error: string,
+	rows: []services.Delta_Row,
+}
+
+@(private = "file")
+History_Service_Snapshot :: struct {
+	name: string,
+	present: bool,
+	facts: services.Facts,
+}
+
+@(private = "file")
+check_history_services :: proc(data: []u8, revision: History_Service_Revision, declaration: u64, output: string,
+	allocator: Allocator) -> (snapshot: History_Service_Snapshot, problem: string) {
+	if revision.end <= 0 || revision.end > len(data) do return {}, "The revision prefix is unavailable."
+	arena, ready := commands.command_arena_reserve()
+	if !ready do return {}, "Cannot reserve storage for the revision check."
+	defer commands.command_arena_release(&arena)
+	graph, verified := checker.read_frozen_syntax(data[:revision.end], revision.digest, memory.arena_allocator(&arena), true)
+	if !verified do return {}, "Cannot verify the revision with its recorded digest."
+	address, decoded := workspace.revision_address(revision.address)
+	if !decoded || graph.head.address != address do return {}, "The database prefix does not contain the selected revision."
+	index, checked := commands.graph_index(&graph, output, {}, &arena,
+		service_facts = &snapshot.facts, facts_allocator = allocator, no_project_execution = true)
+	if !checked do return {}, "Cannot check the revision with project execution disabled."
+	position, found := source_model.scalar_index(index.bindings.declarations, declaration)
+	if !found do return
+	entry := index.bindings.declarations[position]
+	if entry.kind != .Decl_Proc do return {}, "The selected identity does not name a procedure."
+	name, failure := strings.clone(entry.name, allocator)
+	if failure != .None do return {}, "Cannot store the procedure name."
+	snapshot.name, snapshot.present = name, true
+	return
+}
+
+// Both revisions are read from the same immutable bytes. The digests come
+// from verified History rows and remain independent of the reopened file.
+compare_history_services :: proc(data: []u8, before, after: History_Service_Revision, declaration: u64,
+	output: string, scratch, allocator: Allocator) -> History_Service_Result {
+	previous, previous_error := check_history_services(data, before, declaration, output, scratch)
+	if previous_error != "" do return {error = previous_error}
+	selected, selected_error := check_history_services(data, after, declaration, output, scratch)
+	if selected_error != "" do return {error = selected_error}
+	if !previous.present && !selected.present do return {error = "The procedure is absent from both revisions."}
+	if !previous.present do return {error = "The procedure is absent from the parent revision."}
+	if !selected.present do return {error = "The procedure is absent from the selected revision."}
+	name, error := strings.clone(selected.name, allocator)
+	if error != .None do return {error = "Cannot store the procedure name."}
+	rows, failure := services.declaration_delta(&previous.facts, &selected.facts, declaration, scratch, allocator)
+	if failure != .None do return {error = "Cannot allocate service changes."}
+	return {.name, .rows}
+}
+
+@(private)
+load_history_services :: proc(job: ^Worker) {
+	revisions := &job.revisions
+	request   := revisions.service_request
+	revisions.service_request = {}
+	memory.growing_arena_destroy(&revisions.service_storage)
+	revisions.service_result = { .request }
+	if request.before < 0 || request.after < 0 || request.before >= len(revisions.rows) || request.after >= len(revisions.rows) ||
+	revisions.rows[request.after].parents[0] != request.before {
+		revisions.service_result.error = "The selected revision and its parent are unavailable."
+		return
+	}
+
+	scratch_storage := memory.growing_arena_make(os.heap_allocator())
+	defer memory.growing_arena_destroy(&scratch_storage)
+	scratch := memory.growing_arena_allocator(&scratch_storage)
+	data := objects.read_bounded(job.input, database.MAXIMUM_SIZE, scratch)
+	if len(data) == 0 {
+		revisions.service_result.error = "Cannot read the revision data."
+		return
+	}
+	parent := revisions.rows[request.before]
+	child := revisions.rows[request.after]
+	first := job.generations[parent.operation]
+	last := job.generations[child.operation]
+	revisions.service_storage = memory.growing_arena_make(os.heap_allocator())
+	revisions.service_result = compare_history_services(data,
+		{end = parent.prefix_end, digest = first.digest, address = first.revision},
+		{end = child.prefix_end, digest = last.digest, address = last.revision},
+		request.declaration, job.input, scratch, memory.growing_arena_allocator(&revisions.service_storage))
+	revisions.service_result.request = request
+}

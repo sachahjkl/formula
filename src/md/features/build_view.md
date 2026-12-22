@@ -14,6 +14,11 @@ The source editor hosts the same Build dashboard. Its worker serves requests and
 before mutating the graph. Keep the shared state private so callers cannot bypass publication order.
 Consumers that need data without a window use `std:devenv/build/report`.
 
+The Services page lists emitted service variants. It uses the original declaration identity for Source and Build selection.
+The worker records the code bytes of each variant and counts its direct and indirect machine call instructions after optimization.
+Do not count tail jumps as calls. Mark partial or missing decoding separately from a complete count of zero.
+Publish the prepared rows and indices with the report. Hide the page when the build emits no service variant.
+
 The view switch belongs to the window. Opening Build from a database compiles the checked graph.
 Keep one window title and one application icon for both entry points. Switching views must keep the window and its theme.
 Opening Source from a build command shows the selected procedure in the report. The report grants no write access.

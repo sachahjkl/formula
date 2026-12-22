@@ -211,6 +211,14 @@ Share selection by identity. Compute on a worker. Expose the same facts to machi
 list disk users, explain a blocking path, find real clocks in tests, network callers, deterministic providers and unknown effects.
 Verify full-window captures and keyboard navigation before claiming visual acceptance.
 
+History compares the selected committed revision with its first parent for the selected procedure.
+It preserves that procedure's public source identity, even when its name or position changes.
+The worker checks both authenticated database prefixes with project execution disabled.
+It does this only on request. The window draws the resulting rows and does not check or compare graphs.
+Requirements and providers compare by source identity. A missing procedure or missing evidence is separate from a removed requirement or provider.
+Requirements reflect the checked receiver set.
+Effect transitions preserve unknown and unavailable states.
+
 `formula inspect <root> --services` exports checked static service dispatch as JSON without executing project code.
 The `procedures` array links each concrete procedure to its original declaration by report-local ID.
 Each receiver names its interface and provider type in ABI order.
@@ -237,6 +245,9 @@ When the program has no service requirements, the worker skips collection.
 In Structure, split the symbol list only when the selected declaration has checked service facts.
 Page through concrete variants and show incoming requirements separately from bindings created by the body.
 Reset the variant on a new projection. A variant index has no meaning in another revision.
+For each concrete call, Graph shows one shortest path to a service operation.
+The worker walks incoming edges from operations in breadth-first order. A cycle cannot enqueue a variant twice.
+Keep the source occurrence and provider identity even when Focus hides the destination.
 
 [Test selection](../infrastructure/tests_as_code.md#selecting-tests-after-a-service-implementation-changes)
 uses the concrete call graph from both checked snapshots. It includes a provider body even when the test names only

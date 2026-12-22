@@ -1,0 +1,241 @@
+#module source_view
+
+service_inspection :: #import "../inspect/services"
+#import "../checker"
+#import "std:collections"
+#import "std:memory"
+#import "std:sort"
+#import "std:strings"
+
+@(private)
+Service_Code_Link :: struct {
+	id: u64,
+	slot, row, line: int,
+}
+
+@(private)
+Service_Path :: struct {
+	call, provider: Service_Code_Link,
+	target, service, operation, implementation, module_name: string,
+	next, terminal, hops: int,
+}
+
+@(private)
+Service_Path_Index :: struct {
+	paths: []Service_Path,
+	choices: []int,
+	declarations: []service_inspection.Range,
+	rows: collections.Map(int, service_inspection.Range),
+	row_choices: []int,
+}
+
+@(private = "file")
+Service_Witness :: struct { edge, terminal, hops: int }
+
+@(private = "file")
+Service_Row_Choice :: struct { row, path: int }
+
+@(private = "file")
+service_row_less :: proc "contextless" (left, right: Service_Row_Choice) -> bool {
+	if left.row != right.row do return left.row < right.row
+	return left.path < right.path
+}
+
+// Find one shortest dispatch path per concrete variant. Traverse incoming edges once,
+// so cycles and shared call chains do not multiply work or result storage.
+@(private = "file")
+service_witnesses :: proc(facts: ^service_inspection.Facts, allocator: Allocator)
+	-> (witnesses: []Service_Witness, failure: memory.Allocator_Error) {
+	count := len(facts.variants)
+	witnesses = memory.make_slice(Service_Witness, count + 1, allocator) or_return
+	incoming  := memory.make_slice(int, count + 1, allocator) or_return
+	links     := memory.make_slice_non_zeroed(int, len(facts.calls), allocator) or_return
+	queue     := memory.make_slice_non_zeroed(int, count, allocator) or_return
+	queued    := 0
+	for call, index in facts.calls {
+		caller, target := int(call.caller), int(call.target)
+		if caller <= 0 || caller > count || target <= 0 || target > count do return {}, .Invalid_Argument
+		if call.operation != "" {
+			if witnesses[caller].edge == 0 {
+				witnesses[caller] = {index + 1, index + 1, 1}
+				queue[queued] = caller
+				queued += 1
+			}
+		} else {
+			links[index] = incoming[target]
+			incoming[target] = index + 1
+		}
+	}
+	for first := 0; first < queued; first += 1 {
+		target  := queue[first]
+		witness := witnesses[target]
+		for edge := incoming[target]; edge != 0; edge = links[edge - 1] {
+			caller := int(facts.calls[edge - 1].caller)
+			if witnesses[caller].edge != 0 do continue
+			witnesses[caller] = {edge, witness.terminal, witness.hops + 1}
+			queue[queued] = caller
+			queued += 1
+		}
+	}
+	return
+}
+
+@(private = "file")
+Service_Rows :: struct {
+	starts, tabs: []int,
+	details: collections.Map(u64, int),
+}
+
+// Join source offsets to the same wrapped rows that the shared code view selects.
+@(private = "file")
+service_rows :: proc(view: ^Projection, slot: int, code: Graph_Code, allocator: Allocator)
+	-> (rows: Service_Rows, failure: memory.Allocator_Error) {
+	heading := view.headings[slot]
+	if heading < 0 || code.count == 0 || view.rows[heading].declaration_closed do return
+	tabs := collections.Array(int) {.allocator}
+	from := 0
+	for from < len(code.source) {
+		next := strings.index_byte(code.source[from:], '\t')
+		if next < 0 do break
+		from += next
+		collections.array_append(&tabs, from) or_return
+		from += 1
+	}
+	rows.tabs = collections.array_to_slice(&tabs)
+	display   := code.source
+	if tabs.count != 0 do display = strings.replace_all(code.source, "\t", "    ", allocator) or_return
+	rows.starts = memory.make_slice_non_zeroed(int, code.count, allocator) or_return
+	offset := 0
+	for index in 0..<code.count {
+		rows.starts[index] = offset
+		for run in view.rows[heading + index].runs do offset += len(run.text)
+		if strings.has_prefix(display[offset:], "\r\n") {
+			offset += 2
+		} else if offset < len(display) && (display[offset] == '\r' || display[offset] == '\n') {
+			offset += 1
+		}
+	}
+	rows.details.allocator = allocator
+	for row, index in view.rows[heading + code.count:] {
+		if row.declaration != slot do break
+		if row.occurrence != 0 do collections.map_set(&rows.details, row.occurrence, heading + code.count + index) or_return
+	}
+	return
+}
+
+@(private = "file")
+service_offset_less :: proc "contextless" (left, right: int) -> bool { return left < right }
+
+@(private = "file")
+call_link :: proc(view: ^Projection, site: service_inspection.Anchor, slot: int, code: Graph_Code, rows: ^Service_Rows) -> Service_Code_Link {
+	heading := view.headings[slot]
+	link    := Service_Code_Link {id = site.id, .slot, row = heading, line = heading}
+	if heading < 0 || site.id == 0 do return link
+	if len(rows.starts) != 0 && site.path == view.rows[heading].path && site.start >= code.start &&
+	int(site.start - code.start) < len(code.source) {
+		offset := int(site.start - code.start)
+		offset += 3 * sort.lower_bound(rows.tabs, offset, service_offset_less)
+		link.line += max(0, sort.upper_bound(rows.starts, offset, service_offset_less) - 1)
+	}
+	link.row = link.line
+	if row, found := collections.map_get(&rows.details, site.id); found do link.row = row
+	return link
+}
+
+// Run on the projection worker. Labels borrow the retained facts, and rows belong only to this projection.
+@(private)
+prepare_service_paths :: proc(view: ^Projection, graph: ^checker.Frozen_Syntax, facts: ^service_inspection.Facts,
+	code: []Graph_Code, scratch, allocator: Allocator)
+	-> (result: Service_Path_Index, failure: memory.Allocator_Error) {
+	if len(facts.calls) == 0 do return
+	witnesses := service_witnesses(facts, scratch) or_return
+	slots := collections.Map(u64, int) {allocator = scratch}
+	for declaration, slot in view.declarations do collections.map_set(&slots, declaration.occurrence, slot) or_return
+	result.paths = memory.make_slice(Service_Path, len(facts.calls), allocator) or_return
+	result.declarations = memory.make_slice(service_inspection.Range, len(view.headings), allocator) or_return
+	choices    := collections.Array(int) {.allocator}
+	source_rows := collections.Array(Service_Row_Choice) {allocator = scratch}
+	for call, index in facts.calls {
+		target  := facts.variants[int(call.target) - 1].declaration
+		witness := witnesses[int(call.target)]
+		if call.operation != "" do witness = {0, index + 1, 0}
+		if witness.terminal == 0 do continue
+		dispatch       := facts.calls[witness.terminal - 1]
+		implementation := facts.variants[int(dispatch.target) - 1].declaration
+		provider := Service_Code_Link {id = implementation.site.id, slot = -1, row = -1}
+		if slot, found := collections.map_get(&slots, provider.id); found && provider.id != 0 {
+			provider.slot = slot
+			provider.row  = view.headings[slot]
+		}
+		result.paths[index] = {
+			call = {id = call.site.id, slot = -1, row = -1}, .provider, target = target.name,
+			service = dispatch.service.name, operation = dispatch.operation, implementation = implementation.name,
+			module_name = implementation.module_name, next = witness.edge, terminal = witness.terminal, hops = witness.hops + 1,
+		}
+	}
+	for summary in facts.summaries {
+		slot, found := collections.map_get(&slots, summary.declaration)
+		if !found || summary.calls.count == 0 do continue
+		first := choices.count
+		for index in summary.calls.first..<summary.calls.first + summary.calls.count {
+			if result.paths[index].terminal == 0 do continue
+			collections.array_append(&choices, index) or_return
+		}
+		if choices.count == first do continue
+		result.declarations[slot] = {first, choices.count - first}
+		entry := code[slot] if slot < len(code) else Graph_Code {}
+		// A rename can reuse the rendered rows of a later declaration, with old token offsets.
+		if entry.count != 0 && !view.rows[view.headings[slot]].declaration_closed {
+			_, _, start, _ := checker.syntax_declaration_span(graph, summary.declaration) or { return {}, .Invalid_Argument }
+			entry.start = start
+		}
+		rows  := service_rows(view, slot, entry, scratch) or_return
+		for index in choices.data[first:choices.count] {
+			link := call_link(view, facts.calls[index].site, slot, entry, &rows)
+			result.paths[index].call = link
+			if link.id != 0 && link.line > view.headings[slot] && view.headings[slot] >= 0 {
+				collections.array_append(&source_rows, {row = link.line, path = index}) or_return
+			}
+		}
+	}
+	result.choices = collections.array_to_slice(&choices)
+	rows := collections.array_to_slice(&source_rows)
+	sort.sort_slice(rows, service_row_less)
+	result.rows.allocator = allocator
+	result.row_choices = memory.make_slice_non_zeroed(int, len(rows), allocator) or_return
+	for first := 0; first < len(rows); {
+		past := first
+		for past < len(rows) && rows[first].row == rows[past].row {
+			result.row_choices[past] = rows[past].path
+			past += 1
+		}
+		collections.map_set(&result.rows, rows[first].row, {first, past - first}) or_return
+		first = past
+	}
+	return
+}
+
+@(private)
+service_path_choices :: proc(index: ^Service_Path_Index, slot: int, occurrence: u64, row := -1) -> []int {
+	if slot < 0 || slot >= len(index.declarations) do return nil
+	range := index.declarations[slot]
+	choices := index.choices[range.first:range.first + range.count]
+	if occurrence == 0 {
+		if selected, found := collections.map_get(&index.rows, row); found do return index.row_choices[selected.first:selected.first + selected.count]
+		return choices
+	}
+	low, high := 0, len(choices)
+	for low < high {
+		middle := (low + high) / 2
+		if index.paths[choices[middle]].call.id < occurrence do low = middle + 1
+		else do high = middle
+	}
+	first := low
+	high = len(choices)
+	for low < high {
+		middle := (low + high) / 2
+		if index.paths[choices[middle]].call.id <= occurrence do low = middle + 1
+		else do high = middle
+	}
+	return choices[first:low] if first != low else choices
+}
