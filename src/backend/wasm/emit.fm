@@ -2,6 +2,7 @@
 
 // WebAssembly module assembly from lowered SSA IR (`src/md/infrastructure/one_ir.md`, Step 6).
 
+#import "std:collections"
 #import "std:memory"
 #import "std:sort"
 #import "std:strings"
@@ -288,8 +289,8 @@ wasm_ensure_constant_object :: proc(m: ^Wasm_Module, obj_id: u32) -> u32 {
 					wasm_data_put_u32(m.data_buf.data, cur_off + rel.offset, slot)
 				}
 			case .Global:
-				if rel.target > 0 && int(rel.target) < len(m.sym_to_data_addr) && m.sym_to_data_addr[rel.target] != 0 {
-					wasm_data_put_u32(m.data_buf.data, cur_off + rel.offset, m.sym_to_data_addr[rel.target] + rel.addend)
+				if address := wasm_ensure_symbol_addr(m, rel.target); address != 0 {
+					wasm_data_put_u32(m.data_buf.data, cur_off + rel.offset, address + rel.addend)
 				}
 			}
 		}
@@ -330,8 +331,8 @@ wasm_write_comptime_value :: proc(m: ^Wasm_Module, off: u32, tid: checker.Type_I
 					wasm_data_put_u32(m.data_buf.data, place, slot)
 				}
 			case .Global:
-				if rel.target > 0 && int(rel.target) < len(m.sym_to_data_addr) && m.sym_to_data_addr[rel.target] != 0 {
-					wasm_data_put_u32(m.data_buf.data, place, m.sym_to_data_addr[rel.target] + rel.addend)
+				if address := wasm_ensure_symbol_addr(m, rel.target); address != 0 {
+					wasm_data_put_u32(m.data_buf.data, place, address + rel.addend)
 				}
 			}
 		}
@@ -405,7 +406,7 @@ wasm_write_static_init :: proc(m: ^Wasm_Module, off: u32, tid: checker.Type_Id, 
 	if n.kind == .Expr_Unary && f.ast.tokens[n.token].kind == .Ampersand && n.a != parser.NO_NODE && f.ast.nodes[n.a].kind == .Expr_Ident {
 		isym := f.node_symbols[n.a]
 		if isym > 0 && isym < checker.COMPTIME_SYMBOL_BASE && int(isym) < len(m.sym_to_data_addr) {
-			wasm_data_put_u32(m.data_buf.data, off, m.sym_to_data_addr[isym])
+			wasm_data_put_u32(m.data_buf.data, off, wasm_ensure_symbol_addr(m, isym))
 			return
 		}
 	}
@@ -417,24 +418,20 @@ wasm_write_static_init :: proc(m: ^Wasm_Module, off: u32, tid: checker.Type_Id, 
 	}
 }
 
-// Returns the linear-memory address of global or constant symbol `sid`, emitting constants into `data_buf` on demand.
+// Reserve an address before resolving any reference in the symbol's initializer.
 wasm_ensure_symbol_addr :: proc(m: ^Wasm_Module, sid: u32) -> u32 {
 	if sid == 0 || int(sid) >= len(m.sym_to_data_addr) do return 0
 	if m.sym_to_data_addr[sid] != 0 do return m.sym_to_data_addr[sid]
 	p := m.program
 	s := &p.symbols[sid]
 	if s.kind != .Const || s.type_id == checker.TYPE_INVALID do return 0
-	t         := &p.types[checker.type_unwrap_distinct(p, s.type_id)]
-	sz        := t.size if t.size > 0 else u32(1)
-	al        := t.align if t.align >= 1 else u32(1)
-	addr, off := wasm_alloc_data(m, sz, al)
+	t      := &p.types[checker.type_unwrap_distinct(p, s.type_id)]
+	sz     := t.size if t.size > 0 else u32(1)
+	al     := t.align if t.align >= 1 else u32(1)
+	queued := collections.array_append(&m.pending_constants, sid)
+	if !backend.codegen_allocated(p, queued == .None, size_of(u32), " bytes to the WASM constant queue") do return 0
+	addr, _ := wasm_alloc_data(m, sz, al)
 	m.sym_to_data_addr[sid] = addr
-	if s.kind_data.constant.comptime_id != 0 && s.kind_data.constant.comptime_id < p.comptime_value_count {
-		wasm_write_comptime_value(m, off, s.type_id, p.comptime_values[s.kind_data.constant.comptime_id])
-	} else if s.decl_node != parser.NO_NODE && u32(s.file_index) < p.file_count {
-		dn := p.files[s.file_index].ast.nodes[s.decl_node]
-		if dn.b != parser.NO_NODE do wasm_write_static_init(m, off, s.type_id, s.file_index, dn.b)
-	}
 	return addr
 }
 
@@ -489,11 +486,13 @@ wasm_sym_less :: proc(a: u32, b: u32) -> bool {
 
 // Compiles `program` to WebAssembly bytes via the shared SSA IR (`src/md/infrastructure/one_ir.md`, Step 6).
 compile_bytes :: proc(arena: ^memory.Arena, program: ^checker.Program, release_mode: bool = false) -> (bytes: []u8, ok: bool) {
+	errors := program.error_count
 	m := Wasm_Module {
 		.arena,
 		.program,
 		.release_mode,
 		data_buf = wasm_buf_init(arena, 65536),
+		pending_constants = {allocator = memory.arena_allocator(arena)},
 	}
 
 	sym_n       := int(program.symbol_count) + 1
@@ -536,8 +535,12 @@ compile_bytes :: proc(arena: ^memory.Arena, program: ^checker.Program, release_m
 
 	for sid in sorted_sids {
 		s := &program.symbols[sid]
-		if s.kind != .Proc || s.is_foreign || s.is_polymorphic || s.is_expand || s.is_asm || s.alias_target != 0 || !s.checked || s.decl_node == parser.NO_NODE || u32(s.file_index) >= program.file_count do continue
-		if program.files[s.file_index].ast.nodes[s.decl_node].c == parser.NO_NODE do continue
+		if s.kind != .Proc || s.is_foreign || s.is_polymorphic || s.is_expand || s.is_asm || s.alias_target != 0 || !s.checked do continue
+		closure := s.kind_data.procedure.closure_info_id
+		if closure == 0 || !program.closures[closure - 1].is_thunk {
+			if s.decl_node == parser.NO_NODE || u32(s.file_index) >= program.file_count do continue
+			if program.files[s.file_index].ast.nodes[s.decl_node].c == parser.NO_NODE do continue
+		}
 		fn, failure := ir.lower_procedure(arena, program, sid)
 		if failure.refused {
 			checker.codegen_error_message(program, checker.message_one("WASM lowering refused ", checker.subject_name(s.name), ""), "E7007")
@@ -610,7 +613,7 @@ compile_bytes :: proc(arena: ^memory.Arena, program: ^checker.Program, release_m
 	for sid in sorted_sids {
 		s := &program.symbols[sid]
 		if s.kind != .Global || s.is_foreign || s.type_id == checker.TYPE_INVALID do continue
-		has_init := false
+		has_init := s.kind_data.global.retained_value != 0
 		if s.decl_node != parser.NO_NODE && u32(s.file_index) < program.file_count {
 			dn        := program.files[s.file_index].ast.nodes[s.decl_node]
 			init_node := dn.c if s.is_static_local else dn.b
@@ -662,6 +665,21 @@ compile_bytes :: proc(arena: ^memory.Arena, program: ^checker.Program, release_m
 	for i in u32(0)..<m.func_count {
 		wasm_emit_ir_function(&m, i)
 	}
+
+	// Writing one initializer can queue more symbols. Do not retain a slice of the queue.
+	for index := 0; index < m.pending_constants.count; index += 1 {
+		symbol := m.pending_constants.data[index]
+		s      := &program.symbols[symbol]
+		offset := m.sym_to_data_addr[symbol] - m.data_base
+		if value := s.kind_data.constant.comptime_id; value != 0 && value < program.comptime_value_count {
+			wasm_write_comptime_value(&m, offset, s.type_id, program.comptime_values[value])
+		} else if s.decl_node != parser.NO_NODE && u32(s.file_index) < program.file_count {
+			node := program.files[s.file_index].ast.nodes[s.decl_node]
+			if node.b != parser.NO_NODE do wasm_write_static_init(&m, offset, s.type_id, s.file_index, node.b)
+		}
+	}
+
+	if program.error_count != errors do return nil, false
 
 	// Step 5: Exports ("memory", "__stack_pointer", and all @(export) procedures).
 	wasm_add_export(&m, "memory", WASM_KIND_MEMORY, 0)

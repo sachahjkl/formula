@@ -7,6 +7,7 @@
 
 #import "base:intrinsics"
 #import "std:collections"
+#import "std:sort"
 #import "std:strings"
 #import "std:memory"
 #import "std:os"
@@ -15,11 +16,12 @@
 
 // The first address of the frames of a run: nil and the small integers are no address. The frames go back at each
 // return, so the data that lives for the whole run (strings, constants, arguments, the result) is in a second region.
-INTERPRET_MEMORY_BASE :: u64(0x10000)
-// The address of the procedure of symbol `s` is `INTERPRET_PROCEDURE_BASE + 16 * s`, past each address of the memory.
+INTERPRET_MEMORY\  _BASE :: u64(0x10000)
 INTERPRET_PROCEDURE_BASE :: u64(0x7F00_0000_0000)
-// The address of the allocator of a run (`interpret_run_allocator`), a procedure of the host below those of the program.
-INTERPRET_RUN_ALLOCATOR :: INTERPRET_PROCEDURE_BASE - 16
+INTERPRET_32BIT_LIMIT :: u64(1) << 32
+INTERPRET_32BIT_DATA_BASE :: INTERPRET_32BIT_LIMIT / 2
+INTERPRET_32BIT_PROCEDURE_BASE :: INTERPRET_32BIT_LIMIT - u64(checker.SYMBOL_LIMIT)
+#assert(INTERPRET_32BIT_DATA_BASE < INTERPRET_32BIT_PROCEDURE_BASE - 1)
 // The address space of the memory of a run, and of the lowered procedures of a compile; the pages come as a run uses
 // them.
 INTERPRET_MEMORY\ _SIZE :: 4 * 1024 * 1024 * 1024
@@ -38,10 +40,12 @@ Interpret_Saved_Symbol :: struct {
 }
 
 Interpret_Allocation :: struct {
-	start: u64,
-	size:  u32,
-	align: u32,
-	global_symbol: u32,
+	start:  u64,
+	size:   u32,
+	align:  u32,
+	symbol: u32,
+	object: u32,
+	text:   bool,
 }
 
 // A procedure as the interpreter runs it: its IR, lowered once for the compile, and the values that do not change
@@ -67,11 +71,16 @@ Interpret_Frame :: struct {
 	block:       Block_Id,
 	index:       u32,
 	memory_mark: memory.Arena_Mark,
-	result:      Value_Id,
+	allocation_count: int,
+	result: Value_Id,
 }
 
 Interpreter :: struct {
-	data_base:  u64,
+	data\    _base:    u64,
+	procedure_base:    u64,
+	procedure_shift:   u64,
+	allocator_address: u64,
+	pointer_kind:      Ir_Type,
 	program:    ^checker.Program,
 	arena:      memory.Arena, // the procedures that the interpreter lowered, for the whole compile
 	memory:     memory.Arena, // the frames of the run that runs
@@ -103,12 +112,15 @@ Interpreter :: struct {
 	symbol_addresses: [^]u64,
 	symbol_runs:      [^]u32,
 	symbol_capacity:  u32,
-	retained_objects: collections.Map(u32, u64),
-	used_retained_global: bool,
-	descriptor_addresses: []u64,
+	object_addresses: collections.Map(u32, u64),
+	uses_retained_storage: bool,
+	descriptor_addresses:  []u64,
 	// Sorted log of every `interpreter.data` allocation during the current run, for O(log N) relocation during commit.
-	data_allocations:      []Interpret_Allocation,
-	data_allocation_count: u32,
+	data_allocations:       []Interpret_Allocation,
+	data_allocation_count:  u32,
+	data_allocation_start:  u32,
+	frame_allocations:      collections.Array(Interpret_Allocation),
+	frame_allocation_start: int,
 	// The address of the context of the run, as the register of the code holds it, and of its default record; 0 until
 	// the first use in the run (`interpret_context_ready`).
 	context_address: u64,
@@ -140,11 +152,19 @@ interpreter_of :: proc(program: ^checker.Program) -> ^Interpreter {
 	if program.run_interpreter != nil do return (^Interpreter)(program.run_interpreter)
 	arena, arena_ok := checker.scratch_reserve(program, INTERPRET_ARENA_SIZE)
 	if !arena_ok do return nil
-	// Target pointer casts must preserve addresses in both regions.
-	region_size := INTERPRET_MEMORY_SIZE
-	if program.types[checker.TYPE_UINTPTR].size == 4 do region_size = 1 << 31
-	run_memory, memory_ok     := checker.scratch_reserve(program, region_size - int(INTERPRET_MEMORY_BASE))
-	run_data, data_ok         := checker.scratch_reserve(program, region_size)
+	data_base       := u64(INTERPRET_MEMORY_SIZE)
+	data_size       := INTERPRET_MEMORY_SIZE
+	procedure_base  := INTERPRET_PROCEDURE_BASE
+	procedure_shift := u64(4)
+	pointer_kind    := interpret_ir_kind(program, checker.TYPE_RAWPTR)
+	if pointer_kind == .Unsigned_32 {
+		data_base       = INTERPRET_32BIT_DATA_BASE
+		procedure_base  = INTERPRET_32BIT_PROCEDURE_BASE
+		procedure_shift = 0
+		data_size       = int(procedure_base - 1 - data_base)
+	}
+	run_memory, memory_ok     := checker.scratch_reserve(program, int(data_base - INTERPRET_MEMORY_BASE))
+	run_data, data_ok         := checker.scratch_reserve(program, data_size)
 	expression, expression_ok := checker.scratch_reserve(program, INTERPRET_EXPRESSION_SIZE)
 	if !memory_ok || !data_ok || !expression_ok {
 		os.arena_release(arena)
@@ -157,15 +177,40 @@ interpreter_of :: proc(program: ^checker.Program) -> ^Interpreter {
 	if !ok do return nil
 	interpreter        := (^Interpreter)(raw_data(raw))
 	interpreter.program = program
-	interpreter.data_base    = u64(region_size)
-	interpreter.arena        = arena
-	interpreter.memory       = run_memory
-	interpreter.data         = run_data
-	interpreter.expression   = expression
+	interpreter.data_base         = data_base
+	interpreter.procedure_base    = procedure_base
+	interpreter.procedure_shift   = procedure_shift
+	interpreter.allocator_address = procedure_base - (u64(1) << procedure_shift)
+	interpreter.pointer_kind      = pointer_kind
+	interpreter.arena      = arena
+	interpreter.memory     = run_memory
+	interpreter.data       = run_data
+	interpreter.expression = expression
+	interpreter.frame_allocations.allocator = memory.arena_allocator(&interpreter.arena)
 	interpreter.frames       = collections.stack_make([]Interpret_Frame {}, memory.arena_allocator(&interpreter.arena))
 	program.run_interpreter  = rawptr(interpreter)
 	program.run_reservations = {arena, run_memory, run_data, expression}
 	return interpreter
+}
+
+// The same symbol check applies to stored procedure values and indirect calls.
+interpret_is_procedure :: proc(interpreter: ^Interpreter, symbol: u64) -> bool {
+	program := interpreter.program
+	return symbol != 0 && symbol < u64(program.symbol_count) && program.symbols[symbol].kind == .Proc
+}
+
+interpret_procedure_address :: proc(interpreter: ^Interpreter, symbol: u64) -> (address: u64, ok: bool) {
+	if !interpret_is_procedure(interpreter, symbol) do return 0, false
+	address = interpreter.procedure_base + (symbol << interpreter.procedure_shift)
+	return address, interpret_normalize(interpreter.pointer_kind, address) == address
+}
+
+interpret_procedure_symbol :: proc(interpreter: ^Interpreter, address: u64) -> (symbol: u32, ok: bool) {
+	if address < interpreter.procedure_base || interpret_normalize(interpreter.pointer_kind, address) != address do return 0, false
+	offset := address - interpreter.procedure_base
+	index  := offset >> interpreter.procedure_shift
+	if (index << interpreter.procedure_shift) != offset || !interpret_is_procedure(interpreter, index) do return 0, false
+	return u32(index), true
 }
 
 // `checker.run_on_ir`: calls `callee` with `arguments`, or runs the expression `node` with `callee` 0, and gives the
@@ -199,13 +244,13 @@ interpret_run :: proc(ev: ^checker.Comptime_Eval, file_index: checker.File_Id, n
 	saved_run      := interpreter.run
 	saved_eval     := interpreter.evaluation
 	saved_owns     := interpreter.owns_globals
-	saved_objects  := interpreter.retained_objects
-	saved_retained := interpreter.used_retained_global
-	interpreter.retained_objects     = {allocator = memory.arena_allocator(&interpreter.data)}
-	interpreter.used_retained_global = false
+	saved_objects  := interpreter.object_addresses
+	saved_retained := interpreter.uses_retained_storage
+	interpreter.object_addresses      = {allocator = memory.arena_allocator(&interpreter.data)}
+	interpreter.uses_retained_storage = false
 	defer {
-		interpreter.retained_objects     = saved_objects
-		interpreter.used_retained_global = saved_retained
+		interpreter.object_addresses      = saved_objects
+		interpreter.uses_retained_storage = saved_retained
 	}
 	saved_failed  := interpreter.failed
 	saved_context := interpreter.context_address
@@ -215,6 +260,9 @@ interpret_run :: proc(ev: ^checker.Comptime_Eval, file_index: checker.File_Id, n
 	saved_frames        := interpreter.frames
 	saved_journal_count := interpreter.symbol_journal_count
 	saved_alloc\ _count := interpreter.data_allocation_count
+	saved_data_start    := interpreter.data_allocation_start
+	saved_frame_count   := interpreter.frame_allocations.count
+	saved_frame_start   := interpreter.frame_allocation_start
 	saved_mem\  _mark   := memory.arena_mark(&interpreter.memory)
 	saved_data\ _mark   := memory.arena_mark(&interpreter.data)
 	saved_expr\ _mark   := memory.arena_mark(&interpreter.expression)
@@ -232,13 +280,18 @@ interpret_run :: proc(ev: ^checker.Comptime_Eval, file_index: checker.File_Id, n
 	interpreter.default_context = 0
 	interpreter.steps = 0
 	if nested {
+		interpreter.data_allocation_start  = saved_alloc_count
+		interpreter.frame_allocation_start = saved_frame_count
 		interpreter.nested_depth += 1
 		interpreter.frames        = collections.stack_make(nested_frame_storage, memory.arena_allocator(&interpreter.expression))
 	} else {
 		interpreter.register_count       = 0
 		interpreter.frames.count         = 0
 		interpreter.symbol_journal_count = 0
-		interpreter.data_allocation_count = 0
+		interpreter.data_allocation_count   = 0
+		interpreter.data_allocation_start   = 0
+		interpreter.frame_allocations.count = 0
+		interpreter.frame_allocation_start  = 0
 		memory.arena_reset(&interpreter.memory, memory.Arena_Mark {used = 0})
 		interpreter.memory = os.arena_discard(interpreter.memory)
 		memory.arena_reset(&interpreter.data, memory.Arena_Mark {used = 0})
@@ -255,7 +308,10 @@ interpret_run :: proc(ev: ^checker.Comptime_Eval, file_index: checker.File_Id, n
 			}
 
 			memory.arena_reset(&interpreter.memory, saved_mem_mark)
-			interpreter.data_allocation_count = saved_alloc_count
+			interpreter.data_allocation_count   = saved_alloc_count
+			interpreter.data_allocation_start   = saved_data_start
+			interpreter.frame_allocations.count = saved_frame_count
+			interpreter.frame_allocation_start  = saved_frame_start
 			memory.arena_reset(&interpreter.data, saved_data_mark)
 			memory.arena_reset(&interpreter.expression, saved_expr_mark)
 			interpreter.frames         = saved_frames
@@ -316,45 +372,50 @@ interpret_run :: proc(ev: ^checker.Comptime_Eval, file_index: checker.File_Id, n
 	executed = true
 	result, finished := interpret_loop(interpreter)
 	if !finished do return {}, .Failed if interpreter.failed else .Gave_Up
-	if interpreter.used_retained_global && ev != saved_eval && checker.comptime_can_publish(program) {
+	commit := commit_state(interpreter, ev)
+	defer commit_destroy(&commit)
+	if interpreter.uses_retained_storage && interpreter.owns_globals && ev != saved_eval && checker.comptime_can_publish(program) {
 		// Two roots can share a pointee even when this run only names one of them.
 		for previous := program.retained_globals; previous != nil; previous = previous.next {
 			if _, ready := interpret_symbol_address(interpreter, previous.symbol); !ready do return {}, .Gave_Up
 		}
 
-		state := Commit_State {.interpreter, .ev, retain_globals = true}
-		first := saved_alloc_count if nested else u32(0)
+		commit.publish_retained  = true
+		commit.snapshot_retained = true
 
-		for allocation in interpreter.data_allocations[first:interpreter.data_allocation_count] {
-			symbol := allocation.global_symbol
-			if symbol == 0 || !program.symbols[symbol].kind_data.global.no_reset do continue
-			snapshot, ready := interpret_commit_object(interpreter, ev, allocation.start, program.symbols[symbol].type_id, &state)
+		for allocation in interpreter.data_allocations[interpreter.data_allocation_start:interpreter.data_allocation_count] {
+			symbol := allocation.symbol
+			if symbol == 0 || program.symbols[symbol].kind != .Global || !program.symbols[symbol].kind_data.global.no_reset do continue
+			snapshot, ready := interpret_commit_object(&commit, allocation.start, program.symbols[symbol].type_id)
 			if !ready do return {}, .Failed if interpreter.failed else .Gave_Up
 			item, allocated := memory.arena_allocate(program.arena, checker.Retained_Global)
 			if !allocated do return {}, .Gave_Up
 			item.value = checker.comptime_commit_value(program, snapshot)
 			if item.value == 0 do return {}, .Gave_Up
 			item.symbol = symbol
-			item.next   = ev.retained
-			ev.retained = item
+			item.next   = commit.retained_globals
+			commit.retained_globals = item
+		}
+
+		if !commit_retained_backings(&commit) do return {}, .Failed if interpreter.failed else .Gave_Up
+		commit.snapshot_retained = false
+	}
+	converted    := checker.Comptime_Value {kind = .Int, type_id = checker.TYPE_VOID}
+	converted_ok := true
+	if result_type != checker.TYPE_INVALID && program.types[result_type].kind != .Void {
+		if procedure.returns_in_memory {
+			converted, converted_ok = interpret_read_value(&commit, return_buffer, result_type)
+		} else if program.types[checker.type_unwrap_distinct(program, result_type)].kind == .Simd {
+			converted, converted_ok = interpret_read_value(&commit, result, result_type)
+		} else {
+			converted, converted_ok = interpret_read_scalar_result(&commit, result_type, result)
 		}
 	}
-	if result_type == checker.TYPE_INVALID || result_type == checker.TYPE_VOID || program.types[result_type].kind == .Void {
-		return checker.Comptime_Value {kind = .Int, type_id = checker.TYPE_VOID}, .Done
+	if !converted_ok || !commit_finish(&commit) do return {}, .Failed if interpreter.failed else .Gave_Up
+	if commit.publish_retained {
+		ev.retained         = commit.retained_globals
+		ev.retained_objects = commit.retained_updates
 	}
-	if procedure.returns_in_memory {
-		converted, converted_ok := interpret_read_value(interpreter, ev, return_buffer, result_type)
-		if !converted_ok do return {}, .Failed if interpreter.failed else .Gave_Up
-		return converted, .Done
-	}
-	// A vector result is at the address that the return gives.
-	if program.types[checker.type_unwrap_distinct(program, result_type)].kind == .Simd {
-		converted, converted_ok := interpret_read_value(interpreter, ev, result, result_type)
-		if !converted_ok do return {}, .Failed if interpreter.failed else .Gave_Up
-		return converted, .Done
-	}
-	converted, converted_ok := interpret_read_scalar_result(interpreter, ev, result_type, result)
-	if !converted_ok do return {}, .Failed if interpreter.failed else .Gave_Up
 	return converted, .Done
 }
 
@@ -375,9 +436,17 @@ interpret_run_modify :: proc(program: ^checker.Program, file_index: checker.File
 		run_file       = call_file,
 		run_token      = call_tok,
 	}
-	saved_run     := interpreter.run
-	saved_eval    := interpreter.evaluation
-	saved_owns    := interpreter.owns_globals
+	saved_run      := interpreter.run
+	saved_eval     := interpreter.evaluation
+	saved_owns     := interpreter.owns_globals
+	saved_objects  := interpreter.object_addresses
+	saved_retained := interpreter.uses_retained_storage
+	interpreter.object_addresses      = {allocator = memory.arena_allocator(&interpreter.data)}
+	interpreter.uses_retained_storage = false
+	defer {
+		interpreter.object_addresses      = saved_objects
+		interpreter.uses_retained_storage = saved_retained
+	}
 	saved_failed  := interpreter.failed
 	saved_context := interpreter.context_address
 	saved_default_context := interpreter.default_context
@@ -386,6 +455,9 @@ interpret_run_modify :: proc(program: ^checker.Program, file_index: checker.File
 	saved_frames        := interpreter.frames
 	saved_journal_count := interpreter.symbol_journal_count
 	saved_alloc\ _count := interpreter.data_allocation_count
+	saved_data_start    := interpreter.data_allocation_start
+	saved_frame_count   := interpreter.frame_allocations.count
+	saved_frame_start   := interpreter.frame_allocation_start
 	saved_mem\  _mark   := memory.arena_mark(&interpreter.memory)
 	saved_data\ _mark   := memory.arena_mark(&interpreter.data)
 	saved_expr\ _mark   := memory.arena_mark(&interpreter.expression)
@@ -402,13 +474,18 @@ interpret_run_modify :: proc(program: ^checker.Program, file_index: checker.File
 	interpreter.default_context = 0
 	interpreter.steps = 0
 	if nested {
+		interpreter.data_allocation_start  = saved_alloc_count
+		interpreter.frame_allocation_start = saved_frame_count
 		interpreter.nested_depth += 1
 		interpreter.frames        = collections.stack_make(nested_frame_storage, memory.arena_allocator(&interpreter.expression))
 	} else {
 		interpreter.register_count       = 0
 		interpreter.frames.count         = 0
 		interpreter.symbol_journal_count = 0
-		interpreter.data_allocation_count = 0
+		interpreter.data_allocation_count   = 0
+		interpreter.data_allocation_start   = 0
+		interpreter.frame_allocations.count = 0
+		interpreter.frame_allocation_start  = 0
 		memory.arena_reset(&interpreter.memory, memory.Arena_Mark {used = 0})
 		interpreter.memory = os.arena_discard(interpreter.memory)
 		memory.arena_reset(&interpreter.data, memory.Arena_Mark {used = 0})
@@ -425,7 +502,10 @@ interpret_run_modify :: proc(program: ^checker.Program, file_index: checker.File
 			}
 
 			memory.arena_reset(&interpreter.memory, saved_mem_mark)
-			interpreter.data_allocation_count = saved_alloc_count
+			interpreter.data_allocation_count   = saved_alloc_count
+			interpreter.data_allocation_start   = saved_data_start
+			interpreter.frame_allocations.count = saved_frame_count
+			interpreter.frame_allocation_start  = saved_frame_start
 			memory.arena_reset(&interpreter.data, saved_data_mark)
 			memory.arena_reset(&interpreter.expression, saved_expr_mark)
 			interpreter.frames         = saved_frames
@@ -474,16 +554,19 @@ interpret_run_modify :: proc(program: ^checker.Program, file_index: checker.File
 
 	ok_bits, ok_loaded := interpret_load(interpreter, return_buffer, .Unsigned_8)
 	if !ok_loaded do return false, "", false
-	msg_val, msg_loaded := interpret_read_value(interpreter, &ev, return_buffer + 8, checker.TYPE_STRING)
+	commit := commit_state(interpreter, &ev)
+	defer commit_destroy(&commit)
+	msg_val, msg_loaded := interpret_read_value(&commit, return_buffer + 8, checker.TYPE_STRING)
 	if !msg_loaded do return false, "", false
 
 	for i in u32(0)..<param_count {
 		lt := program.locals[first_local + i].type_id
-		updated, uok := interpret_read_value(interpreter, &ev, param_ptrs[i], lt)
+		updated, uok := interpret_read_value(&commit, param_ptrs[i], lt)
 		if !uok do return false, "", false
 		values[i] = updated
 	}
 
+	if !commit_finish(&commit) do return false, "", false
 	return ok_bits != 0, msg_val.str_val, true
 }
 
@@ -750,13 +833,14 @@ interpret_statics :: proc(interpreter: ^Interpreter, procedure: ^Interpret_Funct
 			text := function.strings[string_index].text
 			address, allocated := interpret_allocate(interpreter, u32(len(text)) + 1, 1, true)
 			if !allocated do return false
+			interpreter.data_allocations[interpreter.data_allocation_count - 1].text = true
 			if len(text) > 0 {
 				target, _ := interpret_host(interpreter, address, u32(len(text)))
 				_ = memory.bytes_copy(([^]u8)(target)[:len(text)], transmute([]u8) text)
 			}
 			procedure.statics[index] = address
 		case .Procedure_Address:
-			procedure.statics[index] = INTERPRET_PROCEDURE_BASE + 16 * u64(function.operand_a[v])
+			procedure.statics[index] = interpret_procedure_address(interpreter, u64(function.operand_a[v])) or_return
 		case .Global_Address:
 			address, ok := interpret_symbol_address(interpreter, function.operand_a[v])
 			if !ok do return false
@@ -790,8 +874,8 @@ interpret_context_ready :: proc(interpreter: ^Interpreter) -> bool {
 	}
 
 	_ = scratch
-	if !interpret_store(interpreter, address, .Integer_64, INTERPRET_RUN_ALLOCATOR) do return false
-	if !interpret_store(interpreter, address + u64(checker.CONTEXT_OFFSET_TEMP_ALLOCATOR), .Integer_64, INTERPRET_RUN_ALLOCATOR) do return false
+	if !interpret_store(interpreter, address, interpreter.pointer_kind, interpreter.allocator_address) do return false
+	if !interpret_store(interpreter, address + u64(checker.CONTEXT_OFFSET_TEMP_ALLOCATOR), interpreter.pointer_kind, interpreter.allocator_address) do return false
 	interpreter.default_context = address
 	interpreter.context_address = address
 	return true
@@ -945,6 +1029,7 @@ interpret_symbol_address :: proc(interpreter: ^Interpreter, symbol: u32) -> (add
 	allocated := false
 	address, allocated = interpret_allocate(interpreter, max(size, 1), 16, true)
 	if !allocated do return 0, false
+	interpreter.data_allocations[interpreter.data_allocation_count - 1].symbol = symbol
 	// A reference back to the same object must see its reserved address.
 	if interpreter.nested_depth > 0 {
 		if int(interpreter.symbol_journal_count) >= len(interpreter.symbol_journal) do return 0, false
@@ -957,6 +1042,11 @@ interpret_symbol_address :: proc(interpreter: ^Interpreter, symbol: u32) -> (add
 	}
 	interpreter.symbol_addresses[symbol] = address
 	interpreter.symbol_runs[symbol]      = interpreter.run
+	// A literal nested inside another constant must use the settled backing of each named member.
+	if s.kind == .Const && !s.const_busy && !s.const_settled && checker.comptime_can_publish(program) {
+		checker.const_aggregate_settle(program, symbol)
+		s = &program.symbols[symbol]
+	}
 	if s.kind == .Const && s.kind_data.constant.comptime_id != 0 {
 		if !interpret_write_value(interpreter, address, s.type_id, program.comptime_values[s.kind_data.constant.comptime_id]) do return 0, false
 	} else if s.kind == .Const {
@@ -966,11 +1056,10 @@ interpret_symbol_address :: proc(interpreter: ^Interpreter, symbol: u32) -> (add
 		ev := interpreter.evaluation
 		if !interpreter.owns_globals || ev == nil do return 0, false
 		if program.has_retained_globals {
-			interpreter.data_allocations[interpreter.data_allocation_count - 1].global_symbol = symbol
-			if s.kind_data.global.no_reset do interpreter.used_retained_global = true
+			if s.kind_data.global.no_reset do interpreter.uses_retained_storage = true
 			if value := s.kind_data.global.retained_value; value != 0 {
 				object := program.comptime_values[value]
-				if !interpret_write_object_slice(interpreter, address, object.object_id, object.byte_offset, size, &interpreter.retained_objects) do return 0, false
+				if !interpret_write_object_slice(interpreter, address, object.object_id, object.byte_offset, size) do return 0, false
 				return address, true
 			}
 		}
@@ -1060,10 +1149,12 @@ interpret_enter :: proc(interpreter: ^Interpreter, procedure: ^Interpret_Functio
 
 	for index in u32(0)..<function.value_count do registers[index] = procedure.statics[index]
 
-	mark    := memory.arena_mark(&interpreter.memory)
+	mark := memory.arena_mark(&interpreter.memory)
+	allocation_count := interpreter.frame_allocations.count
 	vectors := procedure.has_vectors
 	if procedure.frame_size > 0 {
 		frame := interpret_allocate(interpreter, procedure.frame_size, procedure.frame_align) or_return
+		if collections.array_append(&interpreter.frame_allocations, { start = frame, size = procedure.frame_size, align = procedure.frame_align }) != .None do return false
 		if vectors {
 			for index in u32(0)..<function.value_count {
 				if function.ops[index] == .Slot || ir_type_is_vector(function.types[index]) do registers[index] = frame + u64(procedure.slot_offsets[index])
@@ -1101,7 +1192,7 @@ interpret_enter :: proc(interpreter: ^Interpreter, procedure: ^Interpret_Functio
 		interpreter.failed = true
 		return false
 	}
-	if !collections.stack_push(&interpreter.frames, Interpret_Frame { .procedure, values = base, block = Block_Id(0), memory_mark = mark, .result }) do return false
+	if !collections.stack_push(&interpreter.frames, Interpret_Frame { .procedure, values = base, block = Block_Id(0), memory_mark = mark, .allocation_count, .result }) do return false
 	if sample := interpreter.program.active_profile_run; sample != nil && symbol != 0 && interpreter.frames.count > 1 {
 		program := interpreter.program
 		callee  := &program.symbols[symbol]
@@ -1329,7 +1420,10 @@ interpret_loop :: proc(interpreter: ^Interpreter) -> (result: u64, finished: boo
 				value = target
 			}
 			// Keep the top frame's stack memory readable until `interpret_read_value` copies out returned slices.
-			if interpreter.frames.count > 1 do memory.arena_reset(&interpreter.memory, frame.memory_mark)
+			if interpreter.frames.count > 1 {
+				memory.arena_reset(&interpreter.memory, frame.memory_mark)
+				interpreter.frame_allocations.count = frame.allocation_count
+			}
 			interpreter.register_count = frame.values
 			interpreter.frames.count  -= 1
 			if interpreter.frames.count == 0 do return value, true
@@ -1400,9 +1494,8 @@ interpret_invoke_assertion_handler :: proc(interpreter: ^Interpreter, file_index
 		ctx_addr = interpreter.context_address
 	}
 	if ctx_addr == 0 do return false
-	handler_addr, loaded := interpret_load(interpreter, ctx_addr + u64(handler_offset), .Integer_64)
-	if !loaded || handler_addr < INTERPRET_PROCEDURE_BASE || (handler_addr - INTERPRET_PROCEDURE_BASE) % 16 != 0 do return false
-	handler_sym        := u32((handler_addr - INTERPRET_PROCEDURE_BASE) / 16)
+	handler_addr       := interpret_load(interpreter, ctx_addr + u64(handler_offset), interpreter.pointer_kind) or_return
+	handler_sym        := interpret_procedure_symbol(interpreter, handler_addr) or_return
 	procedure, outcome := interpret_procedure(interpreter, handler_sym, file_index, token)
 	if outcome != .Done do return false
 	// Allocate `message: string` and `place: Source_Place` in run data.
@@ -1577,20 +1670,23 @@ interpret_host_builtin :: proc(interpreter: ^Interpreter, function: ^Ir_Function
 	argc := int(count) - 3
 	if argc > checker.WS_MAX_BUILTIN_ARGS do return false
 	comptime_args: [checker.WS_MAX_BUILTIN_ARGS]checker.Comptime_Value
+	commit := commit_state(interpreter, ev)
+	defer commit_destroy(&commit)
 
 	for index in 0..<argc {
 		raw        := registers[function.extra.items[list + 4 + u32(index)]]
 		param_type := checker.host_builtin_param_type(program, builtin_id, index)
 		if param_type == checker.TYPE_INVALID do return false
 		if type_is_scalar(program, param_type) {
-			val := interpret_read_scalar_result(interpreter, ev, param_type, raw) or_return
+			val := interpret_read_scalar_result(&commit, param_type, raw) or_return
 			comptime_args[index] = val
 		} else {
-			val := interpret_read_value(interpreter, ev, raw, param_type) or_return
+			val := interpret_read_value(&commit, raw, param_type) or_return
 			comptime_args[index] = val
 		}
 	}
 
+	if !commit_finish(&commit) do return false
 	res := checker.eval_host_builtin_values(ev, file_index, builtin_id, comptime_args[:argc], tok)
 	if ev.had_error {
 		if !(program.waiting_mode && program.waiting_hit) && !ev.error_reported {
@@ -2005,7 +2101,7 @@ interpret_call :: proc(interpreter: ^Interpreter, frame: ^Interpret_Frame, v: Va
 	if (function.flags[v] & FLAG_CALL_INDIRECT) != 0 {
 		if count == 0 do return false
 		address := registers[function.extra.items[list + 1]]
-		if address == INTERPRET_RUN_ALLOCATOR {
+		if address == interpreter.allocator_address {
 			if count - 1 > 16 do return false
 			arguments: [16]u64
 
@@ -2014,8 +2110,7 @@ interpret_call :: proc(interpreter: ^Interpreter, frame: ^Interpret_Frame, v: Va
 			buffer := Value_Id(function.operand_b[v])
 			return buffer != NO_VALUE && interpret_run_allocator(interpreter, arguments[:count - 1], registers[buffer])
 		}
-		if address < INTERPRET_PROCEDURE_BASE || (address - INTERPRET_PROCEDURE_BASE) % 16 != 0 do return false
-		symbol = u32((address - INTERPRET_PROCEDURE_BASE) / 16)
+		symbol = interpret_procedure_symbol(interpreter, address) or_return
 		first  = 1
 	}
 	arg_count := count - first
@@ -2282,8 +2377,9 @@ interpret_type_is_data :: proc(program: ^checker.Program, type_id: checker.Type_
 }
 
 // The bits in a register of a scalar value of the interpreter of the AST.
-interpret_scalar_of :: proc(program: ^checker.Program, type_id: checker.Type_Id, value: checker.Comptime_Value) -> (bits: u64, ok: bool) {
-	t := &program.types[checker.type_unwrap_distinct(program, type_id)]
+interpret_scalar_of :: proc(interpreter: ^Interpreter, type_id: checker.Type_Id, value: checker.Comptime_Value) -> (bits: u64, ok: bool) {
+	program := interpreter.program
+	t       := &program.types[checker.type_unwrap_distinct(program, type_id)]
 	#partial switch t.kind {
 	case .Code:
 		if value.kind == .Code do return u64(value.int_val), true
@@ -2298,8 +2394,7 @@ interpret_scalar_of :: proc(program: ^checker.Program, type_id: checker.Type_Id,
 		if value.kind != .Int do return 0, false
 		symbol := u64(value.int_val)
 		if symbol == 0 do return 0, true
-		if symbol >= u64(program.symbol_count) || program.symbols[symbol].kind != .Proc do return 0, false
-		return INTERPRET_PROCEDURE_BASE + 16 * symbol, true
+		return interpret_procedure_address(interpreter, symbol)
 	case .Rawptr, .Pointer:
 		// Nil only: an address of the interpreter of the AST is a cell of its pool.
 		if value.kind != .Int || value.int_val != 0 do return 0, false
@@ -2317,10 +2412,12 @@ interpret_ir_kind :: proc(program: ^checker.Program, type_id: checker.Type_Id) -
 interpret_scalar_for_run :: proc(interpreter: ^Interpreter, type_id: checker.Type_Id, value: checker.Comptime_Value) -> (bits: u64, ok: bool) {
 	program := interpreter.program
 	if value.kind == .Object {
-		tmp, allocated := interpret_allocate(interpreter, 8, 8, true)
+		kind := interpret_ir_kind(program, type_id)
+		size := ir_type_size(kind)
+		tmp, allocated := interpret_allocate(interpreter, size, size, true)
 		if !allocated do return 0, false
-		if !interpret_write_object_slice(interpreter, tmp, value.object_id, value.byte_offset, 8) do return 0, false
-		return interpret_load(interpreter, tmp, .Integer_64)
+		if !interpret_write_object_slice(interpreter, tmp, value.object_id, value.byte_offset, size) do return 0, false
+		return interpret_load(interpreter, tmp, kind)
 	}
 	t := &program.types[checker.type_unwrap_distinct(program, type_id)]
 	if t.kind == .Cstring && (value.kind == .String || value.kind == .Bytes) {
@@ -2334,17 +2431,17 @@ interpret_scalar_for_run :: proc(interpreter: ^Interpreter, type_id: checker.Typ
 		}
 		return data, true
 	}
-	return interpret_scalar_of(program, type_id, value)
+	return interpret_scalar_of(interpreter, type_id, value)
 }
 
 // Iteratively materializes `size` bytes from `Program.constant_objects[root_obj_id]` at `root_off` into `dst_addr`,
-// copying referenced child objects into `interpreter.data` once each and patching all relocations (handles cycles).
-interpret_write_object_slice :: proc(interpreter: ^Interpreter, dst_addr: u64, root_obj_id: u32, root_off: u32, size: u32, shared: ^collections.Map(u32, u64) = nil) -> bool #no_bounds_check {
+// copying referenced objects into the run's shared address map before patching their relocations.
+interpret_write_object_slice :: proc(interpreter: ^Interpreter, dst_addr: u64, root_obj_id: u32, root_off: u32, size: u32) -> bool #no_bounds_check {
 	program := interpreter.program
 	if root_obj_id == 0 || root_obj_id >= program.constant_object_count do return false
 	if size == 0 do return true
 	root := &program.constant_objects[root_obj_id]
-	if int(root_off + size) > len(root.bytes) do return false
+	if u64(root_off) + u64(size) > u64(len(root.bytes)) do return false
 	dst_host := interpret_host(interpreter, dst_addr, size) or_return
 	_         = memory.bytes_copy(([^]u8)(dst_host)[:size], root.bytes[root_off:root_off + size])
 	if root.reloc_count == 0 do return true
@@ -2358,8 +2455,6 @@ interpret_write_object_slice :: proc(interpreter: ^Interpreter, dst_addr: u64, r
 	mark := memory.arena_mark(&interpreter.expression)
 	defer memory.arena_reset(&interpreter.expression, mark)
 
-	local     := collections.Map(u32, u64) {allocator = memory.arena_allocator(&interpreter.expression)}
-	addresses := shared if shared != nil else &local
 	queue_inline: [64]Patch_Job
 	queue   := queue_inline[:]
 	q_head  := 0
@@ -2375,31 +2470,33 @@ interpret_write_object_slice :: proc(interpreter: ^Interpreter, dst_addr: u64, r
 		for ri in u32(0)..<obj.reloc_count {
 			rel := obj.relocs[ri]
 			if rel.offset < job.src_off || rel.offset >= src_end do continue
+			if ir_type_size(interpreter.pointer_kind) > src_end - rel.offset do return false
 			patch\  _addr := job.dst_addr + u64(rel.offset - job.src_off)
 			target\ _addr := u64(0)
 			switch rel.kind {
 			case .Procedure:
-				if rel.target == 0 || rel.target >= program.symbol_count || program.symbols[rel.target].kind != .Proc do return false
-				target_addr = INTERPRET_PROCEDURE_BASE + 16 * u64(rel.target)
+				target_addr = interpret_procedure_address(interpreter, u64(rel.target)) or_return
 			case .Global:
 				base, gok := interpret_symbol_address(interpreter, rel.target)
 				if !gok do return false
 				target_addr = base + u64(rel.addend)
 			case .Object:
 				if rel.target == 0 || rel.target >= program.constant_object_count do return false
-				caddr, found := collections.map_get(addresses, rel.target)
+				caddr, found := collections.map_get(&interpreter.object_addresses, rel.target)
 				if !found {
-					child    := &program.constant_objects[rel.target]
+					child := &program.constant_objects[rel.target]
+					if child.retained_scan != nil do interpreter.uses_retained_storage = true
 					csize    := u32(len(child.bytes))
 					alloc_ok := false
 					caddr, alloc_ok = interpret_allocate(interpreter, max(csize, 1), max(child.align, 1), true)
 					if !alloc_ok do return false
+					interpreter.data_allocations[interpreter.data_allocation_count - 1].object = rel.target
 					if csize > 0 {
 						chost, ch_ok := interpret_host(interpreter, caddr, csize)
 						if !ch_ok do return false
 						_ = memory.bytes_copy(([^]u8)(chost)[:csize], child.bytes)
 					}
-					if collections.map_set(addresses, rel.target, caddr) != .None do return false
+					if collections.map_set(&interpreter.object_addresses, rel.target, caddr) != .None do return false
 					if child.reloc_count > 0 {
 						if q_tail >= len(queue) {
 							nc       := len(queue) * 2
@@ -2417,7 +2514,8 @@ interpret_write_object_slice :: proc(interpreter: ^Interpreter, dst_addr: u64, r
 				}
 				target_addr = caddr + u64(rel.addend)
 			}
-			if !interpret_store(interpreter, patch_addr, .Integer_64, target_addr) do return false
+			if interpret_normalize(interpreter.pointer_kind, target_addr) != target_addr do return false
+			if !interpret_store(interpreter, patch_addr, interpreter.pointer_kind, target_addr) do return false
 		}
 	}
 
@@ -2450,21 +2548,23 @@ interpret_write_value :: proc(interpreter: ^Interpreter, address: u64, type_id: 
 		if value.kind == .String || value.kind == .Bytes {
 			bits, ok := interpret_scalar_for_run(interpreter, type_id, value)
 			if !ok do return false
-			return interpret_store(interpreter, address, .Integer_64, bits)
+			return interpret_store(interpreter, address, interpreter.pointer_kind, bits)
 		}
 		if value.kind != .Int do return false
-		return interpret_store(interpreter, address, .Integer_64, u64(value.int_val))
+		return interpret_store(interpreter, address, interpreter.pointer_kind, u64(value.int_val))
 	case .Int, .Bool, .Enum, .Float, .Bit_Set, .Bit_Field, .Typeid:
 		if t.size == 16 && t.kind != .Float {
 			if value.kind != .Int do return false
 			return interpret_store(interpreter, address, .Integer_64, u64(value.int_val)) && interpret_store(interpreter, address + 8, .Integer_64, value.int_hi)
 		}
-		bits, ok := interpret_scalar_of(program, type_id, value)
+		bits, ok := interpret_scalar_of(interpreter, type_id, value)
 		if !ok do return false
 		return interpret_store(interpreter, address, interpret_ir_kind(program, type_id), bits)
 	case .Slice:
 		if value.kind == .Int && value.int_val == 0 {
-			return interpret_store(interpreter, address, .Integer_64, 0) && interpret_store(interpreter, address + 8, .Integer_64, 0)
+			target := interpret_host(interpreter, address, t.size) or_return
+			memory.bytes_zero(([^]u8)(target)[:t.size])
+			return true
 		}
 		if (value.kind == .Bytes || value.kind == .String) && checker.type_unwrap_distinct(program, t.element_type) == checker.TYPE_U8 {
 			bytes := u64(0)
@@ -2489,13 +2589,11 @@ interpret_write_value :: proc(interpreter: ^Interpreter, address: u64, type_id: 
 		return false
 	case .Proc:
 		if value.kind != .Int do return false
-		symbol := u64(value.int_val)
-		if symbol == 0 do return interpret_store(interpreter, address, .Integer_64, 0)
-		if symbol >= u64(program.symbol_count) || program.symbols[symbol].kind != .Proc do return false
-		return interpret_store(interpreter, address, .Integer_64, INTERPRET_PROCEDURE_BASE + 16 * symbol)
+		bits := interpret_scalar_of(interpreter, type_id, value) or_return
+		return interpret_store(interpreter, address, interpreter.pointer_kind, bits)
 	case .Rawptr, .Pointer:
 		if value.kind != .Int do return false
-		return interpret_store(interpreter, address, .Integer_64, u64(value.int_val))
+		return interpret_store(interpreter, address, interpreter.pointer_kind, u64(value.int_val))
 	case .Array:
 		if (value.kind == .Bytes || value.kind == .String) && checker.type_unwrap_distinct(program, t.element_type) == checker.TYPE_U8 {
 			raw := transmute([]u8) value.str_val
@@ -2524,165 +2622,214 @@ Commit_Work :: struct {
 }
 
 @(private = "file")
-Commit_Slice_Entry :: struct {
-	addr:   u64,
-	size:   u64,
-	obj_id: u32,
+Commit_Backing :: struct {
+	object: u32,
+	target: u32,
+	// One-based index into text_ranges. A typed reference can require the full allocation.
+	text_range: u32,
+}
+
+@(private = "file")
+Commit_Text_Range :: struct {
+	allocation: Interpret_Allocation,
+	object:     u32,
+	first:      u32,
+	end:        u32,
+	full:       bool,
+}
+
+@(private = "file")
+Commit_Patch :: struct {
+	source:     u32,
+	width:      u32,
+	text_range: u32,
+	relocation: checker.Constant_Reloc,
+}
+
+@(private = "file")
+Commit_Visit_Key :: struct {
+	object_id: u32,
+	offset:    u32,
+	type_id:   checker.Type_Id,
 }
 
 @(private = "file")
 Commit_State :: struct {
-	retain_globals: bool,
-	interpreter:    ^Interpreter,
-	ev: ^checker.Comptime_Eval,
-	alloc_to_obj: []u32, // indexed by `data_allocations` index
-	slice_table:  []Commit_Slice_Entry,
-	slice_count:  u32,
-	visit_table:  []Commit_Work,
-	visit_count:  u32,
-	work:         []Commit_Work,
-	work_head:    u32,
-	work_tail:    u32,
+	publish\  _retained: bool,
+	snapshot\ _retained: bool,
+	interpreter:         ^Interpreter,
+	ev:       ^checker.Comptime_Eval,
+	backings: collections.Map(u64, Commit_Backing),
+	text_ranges: collections.Array(Commit_Text_Range),
+	patches:     collections.Array(Commit_Patch),
+	retained_globals: ^checker.Retained_Global,
+	retained_updates: ^checker.Retained_Object_Update,
+	visits: collections.Map(Commit_Visit_Key, u32),
+	work:   collections.Queue(Commit_Work),
+	expression_mark: memory.Arena_Mark,
 }
 
 @(private = "file")
-commit_hash_u64 :: proc "contextless" (x: u64) -> u64 {
-	h := x ~ (x >> 30)
-	h *= 0xbf58476d1ce4e5b9
-	h  = h ~ (h >> 27)
-	h *= 0x94d049bb133111eb
-	return h ~ (h >> 31)
+commit_state :: proc(interpreter: ^Interpreter, ev: ^checker.Comptime_Eval) -> Commit_State {
+	allocator := os.heap_allocator()
+	if interpreter.program.scratch_limit > 0 do allocator = memory.arena_allocator(&interpreter.expression)
+	return {
+		.interpreter, .ev, backings = {.allocator}, text_ranges = {.allocator},
+		patches = {.allocator}, visits = {.allocator}, work = {.allocator},
+		expression_mark = memory.arena_mark(&interpreter.expression),
+	}
 }
 
 @(private = "file")
-commit_find_data_alloc :: proc "contextless" (interpreter: ^Interpreter, addr: u64) -> (idx: u32, found: bool) #no_bounds_check {
-	count := interpreter.data_allocation_count
-	if count == 0 || addr < interpreter.data_base || addr >= INTERPRET_PROCEDURE_BASE do return 0, false
-	lo := u32(0)
-	hi := count
+commit_destroy :: proc(state: ^Commit_State) {
+	interpreter := state.interpreter
+	defer memory.arena_reset(&interpreter.expression, state.expression_mark)
+	if interpreter.program.scratch_limit > 0 do return
+	collections.map_destroy(&state.backings)
+	collections.array_destroy(&state.text_ranges)
+	collections.array_destroy(&state.patches)
+	collections.map_destroy(&state.visits)
+	collections.queue_destroy(&state.work)
+}
 
-	for lo < hi {
-		mid := lo + (hi - lo) / 2
-		if interpreter.data_allocations[mid].start <= addr {
-			lo = mid + 1
+@(private = "file")
+commit_find_allocation :: proc "contextless" (allocations: []Interpret_Allocation, address: u64) -> (allocation: Interpret_Allocation, found: bool) #no_bounds_check {
+	first := 0
+	last  := len(allocations)
+
+	for first < last {
+		middle := first + (last - first) / 2
+		if allocations[middle].start <= address {
+			first = middle + 1
 		} else {
-			hi = mid
+			last = middle
 		}
 	}
 
-	if lo == 0 do return 0, false
-	cand := lo - 1
-	a    := &interpreter.data_allocations[cand]
-	if addr >= a.start && addr < a.start + u64(a.size) do return cand, true
-	return 0, false
+	if first == 0 do return {}, false
+	allocation = allocations[first - 1]
+	return allocation, address < allocation.start + u64(allocation.size)
 }
 
 @(private = "file")
-commit_work_push :: proc(state: ^Commit_State, item: Commit_Work) -> bool #no_bounds_check {
-	if int(state.work_tail) >= len(state.work) {
-		nc    := max(len(state.work) * 2, 128)
-		raw   := memory.arena_allocate_bytes_uninitialized(&state.interpreter.expression, nc * size_of(Commit_Work), align_of(Commit_Work)) or_return
-		grown := ([^]Commit_Work)(raw_data(raw))[:nc]
+commit_skip_visited :: proc(state: ^Commit_State, object_id, offset, end: u32, type_id: checker.Type_Id) -> u32 {
+	key := Commit_Visit_Key {.object_id, .offset, .type_id}
 
-		for i in state.work_head..<state.work_tail do grown[i - state.work_head] = state.work[i]
-
-		state.work_tail -= state.work_head
-		state.work_head  = 0
-		state.work       = grown
+	for key.offset < end {
+		link := collections.get_ptr(&state.visits, key)
+		if link == nil do break
+		key.offset = link^
+		// No insertion occurs here, so the lookup cannot move the mutable link.
+		if next, found := collections.map_get(&state.visits, key); found {
+			link^      = next
+			key.offset = next
+		}
 	}
-	state.work[state.work_tail] = item
-	state.work_tail += 1
+
+	return key.offset
+}
+
+@(private = "file")
+commit_queue_target :: proc(state: ^Commit_State, object_id: u32, offset: u32, type_id: checker.Type_Id, count: u32 = 1) -> bool {
+	program := state.interpreter.program
+	type    := checker.type_unwrap_distinct(program, type_id)
+	checker.ensure_type_layout(program, type)
+	size := program.types[type].size
+	if count == 0 || size == 0 do return true
+	end := u64(offset) + u64(count) * u64(size)
+	if end > checker.U32_MAX || end > u64(len(program.constant_objects[object_id].bytes)) do return false
+	cursor := offset
+
+	for u64(cursor) < end {
+		first := cursor
+
+		for u64(cursor) < end {
+			key := Commit_Visit_Key {.object_id, offset = cursor, type_id = type}
+			if collections.map_has(&state.visits, key) do break
+			if !commit_storage_ok(state, collections.map_set(&state.visits, key, cursor + size)) do return false
+			cursor += size
+		}
+
+		if cursor != first {
+			new_count := (cursor - first) / size
+			if !commit_storage_ok(state, collections.queue_push_back(&state.work, { .object_id, offset = first, type_id = type, count = new_count })) do return false
+			plan := program.constant_objects[object_id].retained_scan
+			if plan != nil && !commit_storage_ok(state, collections.array_append(plan, { offset = first, type_id = type, count = new_count })) do return false
+		}
+		if u64(cursor) < end do cursor = commit_skip_visited(state, object_id, cursor, u32(end), type)
+	}
+
 	return true
 }
 
 @(private = "file")
-commit_queue_target :: proc(state: ^Commit_State, object_id: u32, offset: u32, type_id: checker.Type_Id, count: u32) -> bool #no_bounds_check {
-	if count == 0 do return true
-	if len(state.visit_table) == 0 || int(state.visit_count) * 2 >= len(state.visit_table) {
-		nc    := max(len(state.visit_table) * 2, 128)
-		raw   := memory.arena_allocate_bytes(&state.interpreter.expression, nc * size_of(Commit_Work), align_of(Commit_Work)) or_return
-		grown := ([^]Commit_Work)(raw_data(raw))[:nc]
-		mask  := u64(nc - 1)
-
-		for entry in state.visit_table {
-			if entry.count == 0 do continue
-			h    := commit_hash_u64((u64(entry.object_id) << 32) | u64(entry.offset) ~ (u64(entry.type_id) * 0x9e3779b97f4a7c15))
-			slot := h & mask
-
-			for grown[slot].count != 0 do slot = (slot + 1) & mask
-
-			grown[slot] = entry
-		}
-
-		state.visit_table = grown
+commit_copy_backing :: proc(state: ^Commit_State, object: u32, address: u64, size: u32, extra: int = 0) -> bool {
+	program := state.interpreter.program
+	place   := interpret_host(state.interpreter, address, size) or_return
+	storage := &program.constant_objects[object]
+	if size == 0 do return true
+	data, ready := memory.arena_allocate_bytes(program.arena, int(size) + extra, int(storage.align))
+	if !ready {
+		checker.constant_object_storage_error(program)
+		return false
 	}
-	mask := u64(len(state.visit_table) - 1)
-	h    := commit_hash_u64((u64(object_id) << 32) | u64(offset) ~ (u64(type_id) * 0x9e3779b97f4a7c15))
-	slot := h & mask
-
-	for state.visit_table[slot].count != 0 {
-		e := &state.visit_table[slot]
-		if e.object_id == object_id && e.offset == offset && e.type_id == type_id {
-			if e.count >= count do return true
-			// A longer view of the same column can expose more addresses.
-			info  := &state.interpreter.program.types[type_id]
-			start := u64(offset) + u64(e.count) * u64(info.size)
-			if start > checker.U32_MAX do return false
-			remaining := count - e.count
-			e.count    = count
-			return commit_work_push(state, Commit_Work {.object_id, offset = u32(start), .type_id, count = remaining})
-		}
-		slot = (slot + 1) & mask
-	}
-
-	state.visit_table[slot] = Commit_Work {.object_id, .offset, .type_id, .count}
-	state.visit_count      += 1
-	return commit_work_push(state, state.visit_table[slot])
+	_ = memory.bytes_copy(data[:size], ([^]u8)(place)[:size])
+	storage.bytes = data
+	return true
 }
 
 @(private = "file")
-commit_slice_lookup_or_create :: proc(state: ^Commit_State, addr: u64, copy_len: u32, align: u32, nul_terminated: bool) -> (obj_id: u32, ok: bool) #no_bounds_check {
-	if len(state.slice_table) == 0 || int(state.slice_count) * 2 >= len(state.slice_table) {
-		nc       := max(len(state.slice_table) * 2, 64)
-		raw, aok := memory.arena_allocate_bytes(&state.interpreter.expression, nc * size_of(Commit_Slice_Entry), align_of(Commit_Slice_Entry))
-		if !aok do return 0, false
-		grown := ([^]Commit_Slice_Entry)(raw_data(raw))[:nc]
-		mask  := u64(nc - 1)
-
-		for entry in state.slice_table {
-			if entry.obj_id == 0 do continue
-			h    := commit_hash_u64(entry.addr ~ (entry.size * 0x9e3779b97f4a7c15))
-			slot := h & mask
-
-			for grown[slot].obj_id != 0 do slot = (slot + 1) & mask
-
-			grown[slot] = entry
-		}
-
-		state.slice_table = grown
-	}
-	mask     := u64(len(state.slice_table) - 1)
-	key_size := u64(copy_len) | (u64(1) << 32 if nul_terminated else u64(0))
-	h        := commit_hash_u64(addr ~ (key_size * 0x9e3779b97f4a7c15))
-	slot     := h & mask
-
-	for state.slice_table[slot].obj_id != 0 {
-		e := state.slice_table[slot]
-		if e.addr == addr && e.size == key_size do return e.obj_id, true
-		slot = (slot + 1) & mask
-	}
-
-	place, inside := interpret_host(state.interpreter, addr, copy_len)
-	if !inside do return 0, false
-	new_id, new_ok := checker.constant_object_from_bytes(state.interpreter.program, ([^]u8)(place)[:copy_len], align, nul_terminated)
-	if !new_ok do return 0, false
-	state.slice_table[slot] = Commit_Slice_Entry {.addr, size = key_size, obj_id = new_id}
-	state.slice_count      += 1
-	return new_id, true
+commit_patch_less :: proc "contextless" (left, right: Commit_Patch) -> bool {
+	if left.source != right.source do return left.source < right.source
+	return left.relocation.offset < right.relocation.offset
 }
 
 @(private = "file")
-commit_fail_pointer :: proc(state: ^Commit_State, reason: string, diagnostic_id: string) {
+commit_finish :: proc(state: ^Commit_State) -> bool {
+	program := state.interpreter.program
+
+	for text in state.text_ranges.data[:state.text_ranges.count] {
+		if text.full do continue
+		// Copy the span once so all views retain the same address differences.
+		if !commit_copy_backing(state, text.object, text.allocation.start + u64(text.first), text.end - text.first, 1) do return false
+	}
+
+	patches := state.patches.data[:state.patches.count]
+	sort.heap_sort(patches, commit_patch_less)
+
+	for index := 0; index < len(patches); {
+		patch := patches[index]
+		index += 1
+
+		for index < len(patches) {
+			other := patches[index]
+			if other.source != patch.source || other.relocation.offset != patch.relocation.offset do break
+			patch.width = max(patch.width, other.width)
+			if patch.relocation.target == 0 {
+				patch.relocation = other.relocation
+				patch.text_range = other.text_range
+			} else if other.relocation.target != 0 && (patch.relocation != other.relocation || patch.text_range != other.text_range) {
+				commit_fail(state, "`#run` result holds incompatible relocations at the same address", "E7088")
+				return false
+			}
+			index += 1
+		}
+
+		relocation := patch.relocation
+		checker.constant_object_put_scalar(program.constant_objects[patch.source].bytes, relocation.offset, patch.width, 0)
+		if relocation.target == 0 do continue
+		if patch.text_range != 0 {
+			text := &state.text_ranges.data[patch.text_range - 1]
+			if !text.full do relocation.addend -= text.first
+		}
+		if !checker.constant_object_reloc_add(program, patch.source, relocation) do return false
+	}
+
+	return true
+}
+
+@(private = "file")
+commit_fail :: proc(state: ^Commit_State, reason: string, diagnostic_id: string) {
 	if state.ev != nil && !state.ev.error_reported {
 		checker.comptime_fail(state.ev, state.ev.run_file, state.ev.run_token, reason, diagnostic_id)
 		checker.comptime_error_report(state.interpreter.program, state.ev)
@@ -2691,101 +2838,161 @@ commit_fail_pointer :: proc(state: ^Commit_State, reason: string, diagnostic_id:
 	state.interpreter.failed = true
 }
 
-// Relocates an interpreter virtual address into either a `Constant_Object` (`target_obj`, `addend`) or a global symbol
-// (`global_sym`, `addend`). When `tight_len > 0` and the target is a large data allocation (e.g. a substring sliced from
-// `#load`), copies only `tight_len` bytes instead of embedding the entire backing buffer.
 @(private = "file")
-commit_relocate_address :: proc(state: ^Commit_State, addr: u64, tight_len: u32, align: u32, nul_terminated: bool, min_bytes: u32) -> (target_obj: u32, addend: u32, global_sym: u32, ok: bool) #no_bounds_check {
-	interpreter := state.interpreter
-	program     := interpreter.program
-	if addr == 0 do return 0, 0, 0, true
-	if addr >= interpreter.data_base && addr < INTERPRET_PROCEDURE_BASE {
-		alloc_idx, found := commit_find_data_alloc(interpreter, addr)
-		if !found {
-			commit_fail_pointer(state, "`#run` result holds an address outside live compile-time memory", "E7085")
-			return 0, 0, 0, false
-		}
-		alloc := &interpreter.data_allocations[alloc_idx]
-		if u64(min_bytes) > alloc.start + u64(alloc.size) - addr {
-			commit_fail_pointer(state, "`#run` result holds a slice past the end of its allocation", "E7086")
-			return 0, 0, 0, false
-		}
-		if alloc.global_symbol != 0 && (state.retain_globals || program.symbols[alloc.global_symbol].kind_data.global.no_reset) {
-			return 0, u32(addr - alloc.start), alloc.global_symbol, true
-		}
-		if tight_len > 0 && u64(alloc.size) > u64(tight_len) + 64 {
-			sid, sok := commit_slice_lookup_or_create(state, addr, tight_len, align, nul_terminated)
-			if !sok do return 0, 0, 0, false
-			return sid, 0, 0, true
-		}
-		if len(state.alloc_to_obj) == 0 {
-			raw, aok := memory.arena_allocate_bytes(&interpreter.expression, int(interpreter.data_allocation_count) * size_of(u32), align_of(u32))
-			if !aok do return 0, 0, 0, false
-			state.alloc_to_obj = ([^]u32)(raw_data(raw))[:interpreter.data_allocation_count]
-		}
-		oid := state.alloc_to_obj[alloc_idx]
-		if oid == 0 {
-			place, inside := interpret_host(interpreter, alloc.start, alloc.size)
-			if !inside do return 0, 0, 0, false
-			new_id, nok := checker.constant_object_from_bytes(program, ([^]u8)(place)[:alloc.size], alloc.align, nul_terminated && addr == alloc.start && alloc.size == tight_len)
-			if !nok do return 0, 0, 0, false
-			state.alloc_to_obj[alloc_idx] = new_id
-			oid = new_id
-		}
-		return oid, u32(addr - alloc.start), 0, true
-	}
-	if addr >= INTERPRET_MEMORY_BASE && addr < interpreter.data_base {
-		copy_len := tight_len if tight_len > 0 else max(min_bytes, 1)
-		if _, inside := interpret_host(interpreter, addr, copy_len); !inside {
-			commit_fail_pointer(state, "`#run` result holds a pointer into a popped stack frame", "E7087")
-			return 0, 0, 0, false
-		}
-		sid, sok := commit_slice_lookup_or_create(state, addr, copy_len, align, nul_terminated)
-		if !sok do return 0, 0, 0, false
-		return sid, 0, 0, true
-	}
-	commit_fail_pointer(state, "`#run` result holds an invalid address", "E7088")
-	return 0, 0, 0, false
+commit_storage_ok :: proc(state: ^Commit_State, error: memory.Allocator_Error) -> bool {
+	if error == .None do return true
+	commit_fail(state, "the compiler cannot allocate temporary storage for the `#run` result", "E5004")
+	return false
 }
 
 @(private = "file")
-commit_sequence :: proc(state: ^Commit_State, object_id, offset: u32, type_id: checker.Type_Id, length: u64, indirect: bool) -> bool {
+commit_backing :: proc(state: ^Commit_State, allocation: Interpret_Allocation, offset: u32, size: u32) -> (backing: Commit_Backing, ok: bool) {
+	interpreter     := state.interpreter
+	program         := interpreter.program
+	existing, found := collections.map_get(&state.backings, allocation.start)
+	if found do return existing, true
+
+	backing.object = checker.constant_object_new(program, 0, allocation.align) or_return
+	backing.target = backing.object
+	if allocation.text {
+		if !commit_storage_ok(state, collections.array_append(&state.text_ranges, { .allocation, object = backing.object, first = offset, end = offset + size })) do return {}, false
+		backing.text_range = u32(state.text_ranges.count)
+	} else {
+		if !commit_copy_backing(state, backing.object, allocation.start, allocation.size) do return {}, false
+		if state.snapshot_retained {
+			plan := memory.arena_allocate(program.arena, collections.Array(checker.Retained_Scan)) or_return
+			plan.allocator = memory.arena_allocator(program.arena)
+			program.constant_objects[backing.object].retained_scan = plan
+		}
+	}
+	if allocation.object != 0 {
+		// Earlier results keep the canonical object ID. Walk the new copy until it is safe to publish.
+		backing.target = allocation.object
+		update        := memory.arena_allocate(program.arena, checker.Retained_Object_Update) or_return
+		update^        = {object = backing.target, replacement = backing.object, next = state.retained_updates}
+		state.retained_updates = update
+	}
+	return backing, commit_storage_ok(state, collections.map_set(&state.backings, allocation.start, backing))
+}
+
+@(private = "file")
+commit_retained_backings :: proc(state: ^Commit_State) -> bool {
+	interpreter := state.interpreter
+	program     := interpreter.program
+
+	for allocation in interpreter.data_allocations[interpreter.data_allocation_start:interpreter.data_allocation_count] {
+		if allocation.object == 0 do continue
+		plan := program.constant_objects[allocation.object].retained_scan
+		if plan == nil do continue
+		backing := commit_backing(state, allocation, 0, allocation.size) or_return
+
+		// The old plan also covers objects that this run detached from a retained root.
+		for entry in plan.data[:plan.count] {
+			if !commit_queue_target(state, backing.object, entry.offset, entry.type_id, entry.count) do return false
+		}
+	}
+
+	return commit_walk(state)
+}
+
+// Returns the staged object to scan. The relocation itself names the canonical target.
+@(private = "file")
+commit_address :: proc(state: ^Commit_State, source, offset, address_size: u32, address: u64, size: u32, full_backing := false) -> (object: u32, addend: u32, ok: bool) #no_bounds_check {
+	interpreter := state.interpreter
+	program     := interpreter.program
+	allocation: Interpret_Allocation
+	if address >= INTERPRET_MEMORY_BASE && address < interpreter.data_base {
+		frames := &interpreter.frame_allocations
+		found: bool
+		allocation, found = commit_find_allocation(frames.data[interpreter.frame_allocation_start:frames.count], address)
+		if !found || u64(size) > allocation.start + u64(allocation.size) - address {
+			commit_fail(state, "`#run` result holds a pointer into a popped stack frame", "E7087")
+			return 0, 0, false
+		}
+	} else if address >= interpreter.data_base && address < interpreter.procedure_base {
+		found: bool
+		allocation, found = commit_find_allocation(interpreter.data_allocations[interpreter.data_allocation_start:interpreter.data_allocation_count], address)
+		if !found {
+			commit_fail(state, "`#run` result holds an address outside live compile-time memory", "E7085")
+			return 0, 0, false
+		}
+		if u64(size) > allocation.start + u64(allocation.size) - address {
+			commit_fail(state, "`#run` result holds a slice past the end of its allocation", "E7086")
+			return 0, 0, false
+		}
+	} else {
+		commit_fail(state, "`#run` result holds an invalid address", "E7088")
+		return 0, 0, false
+	}
+	addend = u32(address - allocation.start)
+	patch := Commit_Patch {.source, width = address_size, relocation = {.offset, .addend}}
+	if allocation.symbol != 0 {
+		patch.relocation.kind   = .Global
+		patch.relocation.target = allocation.symbol
+		return 0, addend, commit_storage_ok(state, collections.array_append(&state.patches, patch))
+	}
+	if allocation.object != 0 && (!state.publish_retained || program.constant_objects[allocation.object].retained_scan == nil) {
+		patch.relocation.target = allocation.object
+		return 0, addend, commit_storage_ok(state, collections.array_append(&state.patches, patch))
+	}
+	backing := commit_backing(state, allocation, addend, size) or_return
+	patch.relocation.target = backing.target
+	patch.text_range        = backing.text_range
+	if backing.text_range != 0 {
+		text      := &state.text_ranges.data[backing.text_range - 1]
+		text.first = min(text.first, addend)
+		text.end   = max(text.end, addend + size)
+		if full_backing && !text.full {
+			if !commit_copy_backing(state, backing.object, allocation.start, allocation.size) do return 0, 0, false
+			text.full = true
+		}
+	}
+	return backing.object, addend, commit_storage_ok(state, collections.array_append(&state.patches, patch))
+}
+
+@(private = "file")
+commit_sequence :: proc(state: ^Commit_State, object_id, offset: u32, type_id: checker.Type_Id, length: u64, address_size: u32) -> bool {
 	program := state.interpreter.program
 	scan    := checker.type_needs_object_scan(program, type_id)
 
-	if indirect {
-		bytes   := program.constant_objects[object_id].bytes
-		address := checker.constant_object_get_u64(bytes, offset)
-		checker.constant_object_put_u64(bytes, offset, 0)
-		if length == 0 do return true
+	if address_size != 0 {
+		bytes      := program.constant_objects[object_id].bytes
+		address, _ := checker.constant_object_get_scalar(bytes, offset, address_size)
+		if length == 0 {
+			return commit_storage_ok(state, collections.array_append(&state.patches, {source = object_id, width = address_size, relocation = {.offset}}))
+		}
 		element := checker.type_unwrap_distinct(program, type_id)
 		checker.ensure_type_layout(program, element)
 		info := &program.types[element]
-		if info.size == 0 do return true
-		if length > checker.U32_MAX / u64(info.size) {
-			commit_fail_pointer(state, "`#run` result holds a slice past the end of its allocation", "E7086")
+		if info.size != 0 && length > checker.U32_MAX / u64(info.size) {
+			commit_fail(state, "`#run` result holds a slice past the end of its allocation", "E7086")
 			return false
 		}
 		size := u32(length * u64(info.size))
-		// Keep the allocation identity for nested pointers and cycles.
-		tight := size if !scan || address < state.interpreter.data_base else u32(0)
-		object, addend, symbol := commit_relocate_address(state, address, tight, max(info.align, 1), false, size) or_return
-		if symbol != 0 {
-			return checker.constant_object_reloc_add(program, object_id, checker.Constant_Reloc {.offset, target = symbol, .addend, kind = .Global})
-		}
-		if object == 0 do return true
-		if !checker.constant_object_reloc_add(program, object_id, checker.Constant_Reloc { .offset, target = object, .addend, kind = .Object }) do return false
-		if !scan do return true
+		object, addend := commit_address(state, object_id, offset, address_size, address, size, scan) or_return
+		if object == 0 || !scan || info.size == 0 do return true
 		return commit_queue_target(state, object, addend, type_id, u32(length))
 	}
 	if !scan || length == 0 do return true
-	return commit_work_push(state, Commit_Work {.object_id, .offset, .type_id, count = u32(length)})
+	return commit_queue_target(state, object_id, offset, type_id, u32(length))
+}
+
+@(private = "file")
+commit_procedure :: proc(state: ^Commit_State, object, offset, address_size: u32, address: u64) -> (symbol: u32, ok: bool) {
+	symbol, ok = interpret_procedure_symbol(state.interpreter, address)
+	if !ok {
+		commit_fail(state, "`#run` result holds an invalid procedure address", "E7089")
+		return 0, false
+	}
+	patch := Commit_Patch {source = object, width = address_size, relocation = {.offset, kind = .Procedure, target = symbol}}
+	return symbol, commit_storage_ok(state, collections.array_append(&state.patches, patch))
 }
 
 // Commits `t.size` bytes of type `type_id` at `address` into `Program.constant_objects` via an iterative worklist.
-interpret_commit_object :: proc(interpreter: ^Interpreter, ev: ^checker.Comptime_Eval, address: u64, type_id: checker.Type_Id, shared: ^Commit_State = nil) -> (value: checker.Comptime_Value, ok: bool) #no_bounds_check {
-	program := interpreter.program
-	cur     := checker.type_unwrap_distinct(program, type_id)
+interpret_commit_object :: proc(state: ^Commit_State, address: u64, type_id: checker.Type_Id) -> (value: checker.Comptime_Value, ok: bool) #no_bounds_check {
+	interpreter := state.interpreter
+	program     := interpreter.program
+	cur         := checker.type_unwrap_distinct(program, type_id)
 	checker.ensure_type_layout(program, cur)
 	t         := &program.types[cur]
 	root_size := t.size
@@ -2801,24 +3008,24 @@ interpret_commit_object :: proc(interpreter: ^Interpreter, ev: ^checker.Comptime
 		return checker.Comptime_Value {kind = .Object, .type_id, object_id = root_id, byte_offset = 0}, true
 	}
 
-	mark  := memory.arena_mark(&interpreter.expression)
-	state := Commit_State {.interpreter, .ev}
-	if shared != nil do state = shared^
-	defer {
-		if shared != nil do shared^ = state
-		else do memory.arena_reset(&interpreter.expression, mark)
-	}
-	if !commit_work_push(&state, Commit_Work { object_id = root_id, offset = 0, .type_id, count = 1 }) do return {}, false
+	if !commit_queue_target(state, root_id, 0, type_id) do return {}, false
 
-	for state.work_head < state.work_tail {
-		item := state.work[state.work_head]
-		state.work_head += 1
-		icur := checker.type_unwrap_distinct(program, item.type_id)
-		checker.ensure_type_layout(program, icur)
-		it        := &program.types[icur]
+	if !commit_walk(state) do return {}, false
+
+	return checker.Comptime_Value {kind = .Object, .type_id, object_id = root_id, byte_offset = 0}, true
+}
+
+@(private = "file")
+commit_walk :: proc(state: ^Commit_State) -> bool #no_bounds_check {
+	interpreter := state.interpreter
+	program     := interpreter.program
+
+	for state.work.count != 0 {
+		item      := collections.queue_pop_front(&state.work) or_return
+		it        := &program.types[item.type_id]
 		elem_size := it.size
 
-		if u64(item.offset) + u64(item.count) * u64(elem_size) > u64(len(program.constant_objects[item.object_id].bytes)) do return {}, false
+		if u64(item.offset) + u64(item.count) * u64(elem_size) > u64(len(program.constant_objects[item.object_id].bytes)) do return false
 
 		for idx in u32(0)..<item.count {
 			at  := item.offset + idx * elem_size
@@ -2830,71 +3037,53 @@ interpret_commit_object :: proc(interpreter: ^Interpreter, ev: ^checker.Comptime
 					checker.constant_typeid_record(program, checker.Type_Id(raw_tid))
 				}
 			case .Proc:
-				bits := checker.constant_object_get_u64(obj.bytes, at)
-				if bits == 0 do continue
-				if bits < INTERPRET_PROCEDURE_BASE || (bits - INTERPRET_PROCEDURE_BASE) % 16 != 0 {
-					commit_fail_pointer(&state, "`#run` result holds an invalid procedure address", "E7089")
-					return {}, false
-				}
-				sym := (bits - INTERPRET_PROCEDURE_BASE) / 16
-				if sym >= u64(program.symbol_count) || program.symbols[sym].kind != .Proc {
-					commit_fail_pointer(&state, "`#run` result holds an invalid procedure address", "E7089")
-					return {}, false
-				}
-				checker.constant_object_put_u64(obj.bytes, at, 0)
-				if !checker.constant_object_reloc_add(program, item.object_id, checker.Constant_Reloc { offset = at, target = u32(sym), addend = 0, kind = .Procedure }) do return {}, false
+				bits, _ := checker.constant_object_get_scalar(obj.bytes, at, it.size)
+				if bits != 0 do _ = commit_procedure(state, item.object_id, at, it.size, bits) or_return
 			case .String:
 				ptr    := checker.constant_object_get_u64(obj.bytes, at)
 				length := checker.constant_object_get_u64(obj.bytes, at + 8)
-				if length > checker.U32_MAX do return {}, false
+				if length > checker.U32_MAX do return false
 				if length == 0 {
-					checker.constant_object_put_u64(obj.bytes, at, 0)
+					if !commit_storage_ok(state, collections.array_append(&state.patches, { source = item.object_id, width = 8, relocation = { offset = at } })) do return false
 					continue
 				}
-				tobj, addend, gsym, ok_r := commit_relocate_address(&state, ptr, u32(length), 1, true, u32(length))
-				if !ok_r do return {}, false
-				checker.constant_object_put_u64(program.constant_objects[item.object_id].bytes, at, 0)
-				if gsym != 0 {
-					if !checker.constant_object_reloc_add(program, item.object_id, checker.Constant_Reloc { offset = at, target = gsym, .addend, kind = .Global }) do return {}, false
-				} else if tobj != 0 {
-					if !checker.constant_object_reloc_add(program, item.object_id, checker.Constant_Reloc { offset = at, target = tobj, .addend, kind = .Object }) do return {}, false
-				}
+				_, _ = commit_address(state, item.object_id, at, 8, ptr, u32(length)) or_return
 			case .Cstring:
-				ptr := checker.constant_object_get_u64(obj.bytes, at)
+				ptr, _ := checker.constant_object_get_scalar(obj.bytes, at, it.size)
 				if ptr == 0 || ptr < INTERPRET_MEMORY_BASE do continue
 				// Measure NUL-terminated length within the containing allocation/region.
 				clen     := u32(0)
-				max_scan := u32(1 << 24)
-				if alloc_idx, found := commit_find_data_alloc(interpreter, ptr); found {
-					a       := &interpreter.data_allocations[alloc_idx]
-					max_scan = u32(a.start + u64(a.size) - ptr)
-				} else if ptr >= INTERPRET_MEMORY_BASE && ptr < interpreter.data_base {
-					off_m := ptr - INTERPRET_MEMORY_BASE
-					if off_m < u64(interpreter.memory.used) do max_scan = u32(u64(interpreter.memory.used) - off_m)
-					else do max_scan = 0
+				max_scan := u32(0)
+				if ptr >= interpreter.data_base {
+					allocations := interpreter.data_allocations[interpreter.data_allocation_start:interpreter.data_allocation_count]
+					if allocation, found := commit_find_allocation(allocations, ptr); found do max_scan = u32(allocation.start + u64(allocation.size) - ptr)
+				} else {
+					frames := &interpreter.frame_allocations
+					if allocation, found := commit_find_allocation(frames.data[interpreter.frame_allocation_start:frames.count], ptr); found do max_scan = u32(allocation.start + u64(allocation.size) - ptr)
 				}
-				cplace, cinside := interpret_host(interpreter, ptr, min(max_scan, 1))
-				if !cinside {
-					commit_fail_pointer(&state, "`#run` result holds an invalid cstring pointer", "E7090")
-					return {}, false
+				cplace, cinside := interpret_host(interpreter, ptr, max_scan)
+				if max_scan == 0 || !cinside {
+					commit_fail(state, "`#run` result holds an invalid cstring pointer", "E7090")
+					return false
 				}
 				cbytes := ([^]u8)(cplace)
 
 				for clen < max_scan && cbytes[clen] != 0 do clen += 1
 
-				tobj, addend, gsym, ok_r := commit_relocate_address(&state, ptr, clen + 1, 1, true, clen + 1)
-				if !ok_r do return {}, false
-				checker.constant_object_put_u64(program.constant_objects[item.object_id].bytes, at, 0)
-				if gsym != 0 {
-					if !checker.constant_object_reloc_add(program, item.object_id, checker.Constant_Reloc { offset = at, target = gsym, .addend, kind = .Global }) do return {}, false
-				} else if tobj != 0 {
-					if !checker.constant_object_reloc_add(program, item.object_id, checker.Constant_Reloc { offset = at, target = tobj, .addend, kind = .Object }) do return {}, false
+				if clen == max_scan {
+					commit_fail(state, "`#run` result holds a cstring without a terminator in its allocation", "E7090")
+					return false
 				}
+				_, _ = commit_address(state, item.object_id, at, it.size, ptr, clen + 1) or_return
 			case .Array, .Slice:
-				indirect := it.kind == .Slice
-				columns  := it.field_count if it.is_soa else u32(1)
-				length   := u64(it.array_length)
-				if indirect do length = checker.constant_object_get_u64(obj.bytes, at + it.size - 8)
+				indirect     := it.kind == .Slice
+				columns      := it.field_count if it.is_soa else u32(1)
+				length       := u64(it.array_length)
+				address_size := u32(0)
+				if indirect {
+					address_size = checker.slice_word_size(program, it)
+					length, _    = checker.constant_object_get_scalar(obj.bytes, at + it.size - address_size, address_size)
+				}
 				first := it.first_field
 				if indirect && it.is_soa {
 					record := checker.type_unwrap_distinct(program, it.element_type)
@@ -2908,50 +3097,33 @@ interpret_commit_object :: proc(interpreter: ^Interpreter, ev: ^checker.Comptime
 					if it.is_soa {
 						field  := &program.fields[first + index]
 						element = field.type_id
-						offset += index * 8 if indirect else field.offset
+						offset += index * address_size if indirect else field.offset
 					}
-					if !commit_sequence(&state, item.object_id, offset, element, length, indirect) do return {}, false
+					if !commit_sequence(state, item.object_id, offset, element, length, address_size) do return false
 				}
 			case .Pointer, .Rawptr:
-				ptr := checker.constant_object_get_u64(obj.bytes, at)
+				ptr, _ := checker.constant_object_get_scalar(obj.bytes, at, it.size)
 				if ptr == 0 || ptr < INTERPRET_MEMORY_BASE do continue
-				if ptr >= INTERPRET_PROCEDURE_BASE {
-					if (ptr - INTERPRET_PROCEDURE_BASE) % 16 != 0 {
-						commit_fail_pointer(&state, "`#run` result holds an invalid procedure address", "E7089")
-						return {}, false
-					}
-					sym := (ptr - INTERPRET_PROCEDURE_BASE) / 16
-					if sym >= u64(program.symbol_count) || program.symbols[sym].kind != .Proc {
-						commit_fail_pointer(&state, "`#run` result holds an invalid procedure address", "E7089")
-						return {}, false
-					}
-					checker.constant_object_put_u64(obj.bytes, at, 0)
-					if !checker.constant_object_reloc_add(program, item.object_id, checker.Constant_Reloc { offset = at, target = u32(sym), addend = 0, kind = .Procedure }) do return {}, false
+				if ptr >= interpreter.procedure_base {
+					_ = commit_procedure(state, item.object_id, at, it.size, ptr) or_return
 					continue
 				}
 				min_bytes := u32(1)
-				ealign    := u32(1)
+				scan      := false
 				if it.kind == .Pointer && it.element_type != checker.TYPE_INVALID {
 					ecur := checker.type_unwrap_distinct(program, it.element_type)
 					checker.ensure_type_layout(program, ecur)
 					min_bytes = max(program.types[ecur].size, 1)
-					ealign    = max(program.types[ecur].align, 1)
+					scan      = checker.type_needs_object_scan(program, it.element_type)
 				}
-				tobj, addend, gsym, ok_r := commit_relocate_address(&state, ptr, 0, ealign, false, min_bytes)
-				if !ok_r do return {}, false
-				checker.constant_object_put_u64(program.constant_objects[item.object_id].bytes, at, 0)
-				if gsym != 0 {
-					if !checker.constant_object_reloc_add(program, item.object_id, checker.Constant_Reloc { offset = at, target = gsym, .addend, kind = .Global }) do return {}, false
-				} else if tobj != 0 {
-					if !checker.constant_object_reloc_add(program, item.object_id, checker.Constant_Reloc { offset = at, target = tobj, .addend, kind = .Object }) do return {}, false
-					if it.kind == .Pointer && it.element_type != checker.TYPE_INVALID && checker.type_needs_object_scan(program, it.element_type) {
-						scan_count := u32(1)
-						if it.is_multi {
-							rem       := u32(len(program.constant_objects[tobj].bytes)) - addend
-							scan_count = rem / max(min_bytes, 1)
-						}
-						if !commit_queue_target(&state, tobj, addend, it.element_type, scan_count) do return {}, false
+				target, addend := commit_address(state, item.object_id, at, it.size, ptr, min_bytes, scan || it.is_multi || it.kind == .Rawptr) or_return
+				if target != 0 && scan {
+					scan_count := u32(1)
+					if it.is_multi {
+						remaining := u32(len(program.constant_objects[target].bytes)) - addend
+						scan_count = remaining / min_bytes
 					}
+					if !commit_queue_target(state, target, addend, it.element_type, scan_count) do return false
 				}
 			case .Any:
 				data_ptr := checker.constant_object_get_u64(obj.bytes, at)
@@ -2962,60 +3134,57 @@ interpret_commit_object :: proc(interpreter: ^Interpreter, ev: ^checker.Comptime
 					if data_ptr != 0 && data_ptr >= INTERPRET_MEMORY_BASE {
 						ccur := checker.type_unwrap_distinct(program, concrete)
 						checker.ensure_type_layout(program, ccur)
-						ct := &program.types[ccur]
-						tobj, addend, gsym, ok_r := commit_relocate_address(&state, data_ptr, 0, max(ct.align, 1), false, max(ct.size, 1))
-						if !ok_r do return {}, false
-						checker.constant_object_put_u64(program.constant_objects[item.object_id].bytes, at, 0)
-						if gsym != 0 {
-							if !checker.constant_object_reloc_add(program, item.object_id, checker.Constant_Reloc { offset = at, target = gsym, .addend, kind = .Global }) do return {}, false
-						} else if tobj != 0 {
-							if !checker.constant_object_reloc_add(program, item.object_id, checker.Constant_Reloc { offset = at, target = tobj, .addend, kind = .Object }) do return {}, false
-							if checker.type_needs_object_scan(program, concrete) {
-								if !commit_queue_target(&state, tobj, addend, concrete, 1) do return {}, false
-							}
+						ct   := &program.types[ccur]
+						scan := checker.type_needs_object_scan(program, concrete)
+						target, addend := commit_address(state, item.object_id, at, 8, data_ptr, max(ct.size, 1), scan) or_return
+						if target != 0 && scan {
+							if !commit_queue_target(state, target, addend, concrete, 1) do return false
 						}
 					}
 				}
 			case .Closure:
 				proc_ptr := checker.constant_object_get_u64(obj.bytes, at)
-				if proc_ptr >= INTERPRET_PROCEDURE_BASE && (proc_ptr - INTERPRET_PROCEDURE_BASE) % 16 == 0 {
-					sym := (proc_ptr - INTERPRET_PROCEDURE_BASE) / 16
-					if sym < u64(program.symbol_count) && program.symbols[sym].kind == .Proc {
-						checker.constant_object_put_u64(obj.bytes, at, 0)
-						if !checker.constant_object_reloc_add(program, item.object_id, checker.Constant_Reloc { offset = at, target = u32(sym), addend = 0, kind = .Procedure }) do return {}, false
-					}
-				}
-				env_ptr := checker.constant_object_get_u64(program.constant_objects[item.object_id].bytes, at + 8)
-				if env_ptr != 0 && env_ptr >= INTERPRET_MEMORY_BASE && env_ptr < INTERPRET_PROCEDURE_BASE {
-					tobj, addend, gsym, ok_r := commit_relocate_address(&state, env_ptr, 0, 8, false, 8)
-					if !ok_r do return {}, false
-					checker.constant_object_put_u64(program.constant_objects[item.object_id].bytes, at + 8, 0)
-					if gsym != 0 {
-						if !checker.constant_object_reloc_add(program, item.object_id, checker.Constant_Reloc { offset = at + 8, target = gsym, .addend, kind = .Global }) do return {}, false
-					} else if tobj != 0 {
-						if !checker.constant_object_reloc_add(program, item.object_id, checker.Constant_Reloc { offset = at + 8, target = tobj, .addend, kind = .Object }) do return {}, false
-					}
+				if proc_ptr == 0 do continue
+				env_ptr := checker.constant_object_get_u64(obj.bytes, at + 8)
+				symbol  := commit_procedure(state, item.object_id, at, 8, proc_ptr) or_return
+				if env_ptr == 0 do continue
+				info := program.symbols[symbol].kind_data.procedure.closure_info_id
+				if info == 0 do return false
+				closure := &program.closures[info - 1]
+				if closure.is_thunk && closure.thunk_target_sym == 0 {
+					// A dynamic thunk stores the original procedure in the environment slot.
+					_ = commit_procedure(state, item.object_id, at + 8, 8, env_ptr) or_return
+				} else {
+					env_type := closure.env_type
+					if env_type == checker.TYPE_INVALID do return false
+					size := program.types[env_type].size
+					scan := checker.type_needs_object_scan(program, env_type)
+					target, addend := commit_address(state, item.object_id, at + 8, 8, env_ptr, size, scan) or_return
+					if target != 0 && scan && !commit_queue_target(state, target, addend, env_type, 1) do return false
 				}
 			case .Union:
-				if it.kind_data.union_tag.size > 8 do return {}, false
+				if it.kind_data.union_tag.size > 8 do return false
 				variant     := u64(0)
 				has_variant := true
 				if it.kind_data.union_tag.size == 0 {
-					if it.field_count != 1 do return {}, false
-					if !it.is_no_nil && checker.constant_object_get_u64(obj.bytes, at) == 0 do has_variant = false
+					if it.field_count != 1 do return false
+					if !it.is_no_nil {
+						bits, _    := checker.constant_object_get_scalar(obj.bytes, at, ir_type_size(interpreter.pointer_kind))
+						has_variant = bits != 0
+					}
 				} else {
 					tag, _ := checker.constant_object_get_scalar(obj.bytes, at + it.kind_data.union_tag.offset, it.kind_data.union_tag.size)
 					if !it.is_no_nil && tag == 0 {
 						has_variant = false
 					} else {
 						variant = tag if it.is_no_nil else tag - 1
-						if variant >= u64(it.field_count) do return {}, false
+						if variant >= u64(it.field_count) do return false
 					}
 				}
 				if has_variant {
 					vtid := program.fields[it.first_field + u32(variant)].type_id
 					if checker.type_needs_object_scan(program, vtid) {
-						if !commit_work_push(&state, Commit_Work { object_id = item.object_id, offset = at, type_id = vtid, count = 1 }) do return {}, false
+						if !commit_queue_target(state, item.object_id, at, vtid) do return false
 					}
 				}
 			case .Struct, .Tuple:
@@ -3023,20 +3192,21 @@ interpret_commit_object :: proc(interpreter: ^Interpreter, ev: ^checker.Comptime
 					fld := &program.fields[it.first_field + fi]
 					if it.kind == .Struct && .Placed in fld.flags do continue
 					if checker.type_needs_object_scan(program, fld.type_id) {
-						if !commit_work_push(&state, Commit_Work { object_id = item.object_id, offset = at + fld.offset, type_id = fld.type_id, count = 1 }) do return {}, false
+						if !commit_queue_target(state, item.object_id, at + fld.offset, fld.type_id) do return false
 					}
 				}
 			}
 		}
 	}
 
-	return checker.Comptime_Value {kind = .Object, .type_id, object_id = root_id, byte_offset = 0}, true
+	return true
 }
 
 // Commits a scalar result returned in a register (`!returns_in_memory`), supporting arbitrary pointers via `Constant_Object`.
-interpret_read_scalar_result :: proc(interpreter: ^Interpreter, ev: ^checker.Comptime_Eval, type_id: checker.Type_Id, bits: u64) -> (value: checker.Comptime_Value, ok: bool) {
-	program := interpreter.program
-	t       := &program.types[checker.type_unwrap_distinct(program, type_id)]
+interpret_read_scalar_result :: proc(state: ^Commit_State, type_id: checker.Type_Id, bits: u64) -> (value: checker.Comptime_Value, ok: bool) {
+	interpreter := state.interpreter
+	program     := interpreter.program
+	t := &program.types[checker.type_unwrap_distinct(program, type_id)]
 	#partial switch t.kind {
 	case .Code:
 		file := u32(bits >> 32)
@@ -3057,26 +3227,24 @@ interpret_read_scalar_result :: proc(interpreter: ^Interpreter, ev: ^checker.Com
 		return checker.Comptime_Value {kind = .Float, .type_id, float_val = number}, true
 	case .Proc:
 		if bits == 0 do return checker.Comptime_Value { kind = .Int, .type_id }, true
-		if bits < INTERPRET_PROCEDURE_BASE || (bits - INTERPRET_PROCEDURE_BASE) % 16 != 0 do return {}, false
-		symbol := (bits - INTERPRET_PROCEDURE_BASE) / 16
-		if symbol >= u64(program.symbol_count) || program.symbols[symbol].kind != .Proc do return {}, false
+		symbol := interpret_procedure_symbol(interpreter, bits) or_return
 		return checker.Comptime_Value {kind = .Int, .type_id, int_val = i64(symbol)}, true
 	case .Pointer, .Rawptr, .Cstring:
 		if bits == 0 || bits < INTERPRET_MEMORY_BASE {
 			return checker.Comptime_Value {kind = .Int, .type_id, int_val = i64(bits)}, true
 		}
-		tmp, allocated := interpret_allocate(interpreter, 8, 8, true)
-		if !allocated || !interpret_store(interpreter, tmp, .Integer_64, bits) do return {}, false
-		return interpret_commit_object(interpreter, ev, tmp, type_id)
+		tmp, allocated := interpret_allocate(interpreter, t.size, t.align, true)
+		if !allocated || !interpret_store(interpreter, tmp, interpreter.pointer_kind, bits) do return {}, false
+		return interpret_commit_object(state, tmp, type_id)
 	}
 	return {}, false
 }
 
-// Reads the result of `type_id` at `address` in the memory of the run. Pure scalars, strings, and byte slices unpack
-// directly; all aggregates and relocated pointers commit iteratively into `Program.constant_objects`.
-interpret_read_value :: proc(interpreter: ^Interpreter, ev: ^checker.Comptime_Eval, address: u64, type_id: checker.Type_Id) -> (value: checker.Comptime_Value, ok: bool) {
-	program := interpreter.program
-	t       := &program.types[checker.type_unwrap_distinct(program, type_id)]
+// Immediate scalars and string values unpack directly. Other values keep their relocations.
+interpret_read_value :: proc(state: ^Commit_State, address: u64, type_id: checker.Type_Id) -> (value: checker.Comptime_Value, ok: bool) {
+	interpreter := state.interpreter
+	program     := interpreter.program
+	t := &program.types[checker.type_unwrap_distinct(program, type_id)]
 	#partial switch t.kind {
 	case .Int, .Bool, .Enum, .Float, .Bit_Set, .Bit_Field, .Typeid, .Code, .Proc, .Pointer, .Rawptr, .Cstring:
 		if t.size == 16 && t.kind != .Float {
@@ -3087,7 +3255,7 @@ interpret_read_value :: proc(interpreter: ^Interpreter, ev: ^checker.Comptime_Ev
 		}
 		bits, loaded := interpret_load(interpreter, address, interpret_ir_kind(program, type_id))
 		if !loaded do return {}, false
-		return interpret_read_scalar_result(interpreter, ev, type_id, bits)
+		return interpret_read_scalar_result(state, type_id, bits)
 	case .String:
 		data, data_ok     := interpret_load(interpreter, address, .Integer_64)
 		length, length_ok := interpret_load(interpreter, address + 8, .Integer_64)
@@ -3099,22 +3267,8 @@ interpret_read_value :: proc(interpreter: ^Interpreter, ev: ^checker.Comptime_Ev
 		if !copy_ok do return {}, false
 		_ = memory.bytes_copy(copy, ([^]u8)(place)[:length])
 		return checker.Comptime_Value {kind = .String, .type_id, str_val = string(copy)}, true
-	case .Slice:
-		if checker.type_unwrap_distinct(program, t.element_type) == checker.TYPE_U8 {
-			data, data_ok     := interpret_load(interpreter, address, .Integer_64)
-			length, length_ok := interpret_load(interpreter, address + 8, .Integer_64)
-			if !data_ok || !length_ok || length > 1 << 28 do return {}, false
-			if length == 0 do return checker.Comptime_Value { kind = .Bytes, .type_id }, true
-			place, inside := interpret_host(interpreter, data, u32(length))
-			if !inside do return {}, false
-			copy, copy_ok := memory.arena_allocate_bytes_uninitialized(program.arena, int(length), 1)
-			if !copy_ok do return {}, false
-			_ = memory.bytes_copy(copy, ([^]u8)(place)[:length])
-			return checker.Comptime_Value {kind = .Bytes, .type_id, str_val = string(copy)}, true
-		}
-		return interpret_commit_object(interpreter, ev, address, type_id)
-	case .Union, .Array, .Simd, .Struct, .Tuple, .Any, .Closure:
-		return interpret_commit_object(interpreter, ev, address, type_id)
+	case .Slice, .Union, .Array, .Simd, .Struct, .Tuple, .Any, .Closure:
+		return interpret_commit_object(state, address, type_id)
 	}
 	return {}, false
 }
