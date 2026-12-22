@@ -231,6 +231,10 @@ inspection spans.
 
 Separate a source digest, a checked dependency summary and a build cache key.
 A correct build key also covers the compiler, target, CPU, ABI, options, collection resolution, configuration, libraries and observed build inputs.
+Use the same module options for text builds, capture and verification. Resolve each named collection before capture.
+The frozen graph keeps that mapping. A portable capture still rejects input paths outside its allowed roots.
+Reject new collection mappings on operations over an existing graph.
+Report collection files by their import path. A relative disk path can change when a portable capture moves.
 Include the selected revision of every consumed fact. An untracked external observation prevents reuse of the affected result.
 
 A body edit can affect callers through inlining, polymorphic instances, constants, inferred effects and compile-time evaluation.
