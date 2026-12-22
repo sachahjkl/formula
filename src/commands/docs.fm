@@ -4,18 +4,43 @@
 // module doc block extraction (`/* ... */` and `//`), one-line summary generation,
 // and structured streaming JSON output.
 
+#import "std:collections"
 #import "std:encoding/json"
 #import "std:lang/lexer"
+#import "std:lang/parser"
 #import "std:memory"
 #import "std:strings"
 #import "../checker"
 
 JSON_MAX_DEPTH :: 64
-DOC_MAX_COMMENT_LINES :: 64
-DOC_MAX_BLOCK_LINES :: 1024
-DOC_INDENT_SENTINEL :: 1_000_000
-DOC_MAX_ATTR_LINES :: 32
-DOC_MAX_DECL_REFS :: 64
+
+// The JSON document and its intermediate strings share one failure state.
+// Never publish a partial artifact after a builder runs out of space.
+Doc_Memory :: struct {
+	backing: Allocator,
+	failed:  bool,
+}
+
+doc_memory_error :: proc(streams: Streams, target: string) -> int {
+	command_error(streams, {problem = .Operation, detail = "out of memory while generating documentation for ", subject = target})
+	return 1
+}
+
+doc_allocator :: proc(state: ^Doc_Memory) -> Allocator {
+	return Allocator {data = state, procedure = transmute(rawptr) doc_allocate}
+}
+
+doc_allocate :: proc(
+	data: rawptr, mode: memory.Allocator_Mode, size, alignment: int,
+	old_memory: rawptr, old_size: int, location: Source_Place,
+) -> (result: []u8, error: memory.Allocator_Error) {
+	state := (^Doc_Memory)(data)
+	if state.failed do return nil, .Out_Of_Memory
+	allocate     := transmute(memory.Allocator_Proc) state.backing.procedure
+	result, error = allocate(state.backing.data, mode, size, alignment, old_memory, old_size, location)
+	if error == .Out_Of_Memory do state.failed = true
+	return
+}
 
 // Structured streaming JSON writer mirroring `std:encoding/json`'s `Writer` API
 // over `strings.Builder` without polymorphic `std:io` dispatch so the zero-C
@@ -134,9 +159,13 @@ is_primitive_type_name :: proc(name: string) -> bool {
 
 // The CLI and LPF must select the same documentation and source location.
 module_documentation :: proc(arena: ^memory.Arena, program: ^checker.Program, index: checker.Module_Id) -> (text: string, file: checker.File_Id) {
+	return module_doc(memory.arena_allocator(arena), program, index)
+}
+
+module_doc :: proc(allocator: Allocator, program: ^checker.Program, index: checker.Module_Id, comment_start: ^int = nil) -> (text: string, file: checker.File_Id) {
 	mod := &program.modules[index]
 	if mod.collection == "base" do return base_module_documentation(mod.name), checker.NO_FILE
-	named := strings.concatenate({mod.name, ".fm"}, memory.arena_allocator(arena)) or_else ""
+	named := strings.concatenate({mod.name, ".fm"}, allocator) or_else ""
 	file   = checker.NO_FILE
 	best  := 0
 
@@ -149,8 +178,10 @@ module_documentation :: proc(arena: ^memory.Arena, program: ^checker.Program, in
 		if base == named do priority = 2
 		if base == "doc.fm" do priority = 3
 		if priority <= best do continue
-		comment := extract_module_doc(arena, source.ast.source)
+		start: int
+		comment := extract_module_doc(allocator, source.ast.source, &start)
 		if len(comment) == 0 do continue
+		if comment_start != nil do comment_start^ = start
 		text, file, best = comment, checker.File_Id(i), priority
 		if best == 3 do break
 	}
@@ -168,135 +199,240 @@ path_basename :: proc(path: string) -> string {
 	return path
 }
 
-// Extracts consecutive `//` doc comment lines immediately preceding `decl_offset` in `source`.
-extract_preceding_doc :: proc(arena: ^memory.Arena, source: string, decl_offset: u32) -> string {
-	bytes := transmute([]u8) source
-	pos   := int(decl_offset)
+// Locate adjacent blocks backwards, then read their slices in source order.
+preceding_block :: proc(source: string, end: int, prefix: string) -> int {
+	start := end
 
-	for pos > 0 && bytes[pos - 1] != '\n' do pos -= 1
-
-	// Skip attribute lines `@(...)` or `@...` directly above the declaration.
-	for pos > 0 {
-		line_end := pos - 1
-		if line_end >= 0 && bytes[line_end] == '\r' do line_end -= 1
-		ls := line_end
-
-		for ls > 0 && bytes[ls - 1] != '\n' do ls -= 1
-
-		line := trim_ws(source[ls:line_end + 1])
-		if strings.has_prefix(line, "@") {
-			pos = ls
-			continue
-		}
-		break
+	for start > 0 {
+		previous := strings.last_index_byte(source[:start - 1], '\n') + 1
+		if !strings.has_prefix(trim_ws(source[previous:start - 1]), prefix) do break
+		start = previous
 	}
 
-	lines: [DOC_MAX_COMMENT_LINES]string
-	lcount := 0
+	return start
+}
 
-	for pos > 0 && lcount < DOC_MAX_COMMENT_LINES {
-		line_end := pos - 1
-		if line_end < 0 do break
-		if bytes[line_end] == '\r' && line_end > 0 do line_end -= 1
-		ls := line_end
+declaration_blocks :: proc(source: string, offset: u32, previous: int = -1) -> (comments, attributes: string, start: int) {
+	end := strings.last_index_byte(source[:offset], '\n') + 1
+	if previous >= end do return "", "", -1
+	first_attribute := preceding_block(source, end, "@")
+	first_comment   := preceding_block(source, first_attribute, "//")
+	return source[first_comment:first_attribute], source[first_attribute:end], first_comment
+}
 
-		for ls > 0 && bytes[ls - 1] != '\n' do ls -= 1
+extract_preceding_doc :: proc(arena: ^memory.Arena, source: string, decl_offset: u32) -> string {
+	comments, _, _ := declaration_blocks(source, decl_offset)
+	return line_doc(memory.arena_allocator(arena), comments)
+}
 
-		line := trim_ws(source[ls:line_end + 1])
+trailing_doc :: proc(source: string, end: u32) -> string {
+	line, _, _ := strings.cut_byte(source[end:], '\n')
+	tail       := trim_ws(line)
+	if strings.has_prefix(tail, "//") do return trim_ws(tail[2:])
+	return ""
+}
+
+// Only the declaration that owns the member list supplies comments. An alias
+// shares the checked layout but has no corresponding source members.
+Doc_Members :: struct {
+	next: u32,
+	previous_type: u32,
+	generic:       bool,
+	variant:       bool,
+	type_name:     string,
+}
+
+doc_members :: proc(declaration: parser.Ast_Node) -> Doc_Members {
+	#partial switch declaration.kind {
+	case .Decl_Struct, .Decl_Union: return {next = declaration.a}
+	case .Decl_Enum, .Decl_Bit_Field: return {next = declaration.b}
+	}
+	return {}
+}
+
+skip_member_inserts :: proc(ast: ^parser.Ast, members: ^Doc_Members) {
+	for members.next != parser.NO_NODE && ast.nodes[members.next].kind == .Decl_Insert {
+		members.next = ast.nodes[members.next].next
+	}
+}
+
+// The AST points to the name. A leading comment can precede its prefixes.
+doc_member_start :: proc(ast: ^parser.Ast, name: u32) -> u32 {
+	tokens := ast.tokens
+	start  := name
+
+	for start > 0 {
+		previous := start - 1
+		#partial switch tokens[previous].kind {
+		case .Dollar, .Keyword_Using:
+			start = previous
+		case .Identifier, .Semicolon:
+			if tokens[previous].kind == .Semicolon && previous > 0 do previous -= 1
+			if previous == 0 || tokens[previous].kind != .Identifier do return start
+			prefix := tokens[previous - 1]
+			if prefix.kind != .At && (prefix.kind != .Directive || lexer.token_text(ast.source, prefix) != "#place") do return start
+			start = previous - 1
+		case .Right_Paren:
+			depth := 1
+
+			for previous > 0 && depth != 0 {
+				previous -= 1
+				if tokens[previous].kind == .Right_Paren do depth += 1
+				if tokens[previous].kind == .Left_Paren do depth -= 1
+			}
+
+			if depth != 0 || previous == 0 || tokens[previous - 1].kind != .At do return start
+			start = previous - 1
+		case:
+			return start
+		}
+	}
+
+	return start
+}
+
+member_leading_comment :: proc(ast: ^parser.Ast, name: u32) -> string {
+	prefix := doc_member_start(ast, name)
+
+	for token in u32.[name, prefix] {
+		start := strings.last_index_byte(ast.source[:ast.tokens[token].start], '\n') + 1
+		if token > 0 && ast.tokens[token - 1].start >= u32(start) do continue
+		first := preceding_block(ast.source, start, "//")
+		if first < start do return ast.source[first:start]
+		if name == prefix do break
+	}
+
+	return ""
+}
+
+member_doc :: proc(allocator: Allocator, ast: ^parser.Ast, members: ^Doc_Members) -> string {
+	if members.next == parser.NO_NODE do return ""
+	member      := ast.nodes[members.next]
+	members.next = member.next
+	last        := member
+	if member.kind == .Field {
+		// Grouped names share one type node and one source comment.
+		if member.a != parser.NO_NODE && member.a == members.previous_type do return ""
+		members.previous_type = member.a
+
+		for member.a != parser.NO_NODE && last.next != parser.NO_NODE && ast.nodes[last.next].a == member.a do last = ast.nodes[last.next]
+	}
+	start    := ast.tokens[member.token].start
+	comments := member_leading_comment(ast, member.token)
+	if len(comments) > 0 && !members.generic do return line_doc(allocator, comments)
+
+	// Stop at the next member even if the source omits the separator.
+	limit := len(ast.tokens)
+	if last.next != parser.NO_NODE do limit = int(doc_member_start(ast, ast.nodes[last.next].token))
+	end   := start
+	first := int(last.token)
+	if members.generic && !members.variant do first += 2
+	type_end := first
+	in_type  := members.generic
+
+	for index := int(last.token); index < limit; index += 1 {
+		token := ast.tokens[index]
+		if token.kind == .Right_Brace || token.kind == .End_Of_File || token.kind == .At do break
+		if token.kind == .Assign || (last.c != 0 && index == int(last.c)) do in_type = false
+		if token.kind == .Left_Paren || token.kind == .Left_Bracket || token.kind == .Left_Brace {
+			index = int(parser.group_close(ast.tokens[:limit], u32(index)))
+			token = ast.tokens[index]
+		}
+		end = token.start + token.length
+		if token.kind == .Comma || token.kind == .Semicolon do break
+		if in_type && index >= first do type_end = index + 1
+	}
+
+	if members.generic {
+		members.type_name = ""
+		if type_end > first do members.type_name = doc_token_span(ast.source, ast.tokens[first:type_end])
+	}
+	if len(comments) > 0 do return line_doc(allocator, comments)
+	return trailing_doc(ast.source, end)
+}
+
+// A generic declaration has source members but no concrete offsets or sizes.
+write_generic_members :: proc(w: ^Json_Writer, ast: ^parser.Ast, declaration: parser.Ast_Node) {
+	members        := doc_members(declaration)
+	members.generic = true
+	members.variant = declaration.kind == .Decl_Union
+	jw_key(w, "variants" if members.variant else "fields")
+	jw_array_begin(w)
+
+	skip_member_inserts(ast, &members)
+
+	for members.next != parser.NO_NODE {
+		token   := ast.tokens[ast.nodes[members.next].token]
+		comment := member_doc(w.builder.allocator, ast, &members)
+		jw_object_begin(w)
+		if !members.variant do jw_kv_string(w, "name", lexer.token_text(ast.source, token))
+		jw_kv_string(w, "type", members.type_name)
+		jw_kv_string(w, "doc", comment)
+		jw_object_end(w)
+		skip_member_inserts(ast, &members)
+	}
+
+	jw_array_end(w)
+}
+
+line_doc :: proc(allocator: Allocator, source: string) -> string {
+	remaining := source
+	builder   := strings.builder_make(0, allocator)
+	first     := true
+
+	for remaining != "" {
+		line, _ := strings.lines_iterator(&remaining)
+		line     = trim_ws(line)
 		if !strings.has_prefix(line, "//") do break
 		content := line[2:]
 		if len(content) > 0 && content[0] == ' ' do content = content[1:]
-		lines[lcount] = content
-		lcount       += 1
-		pos = ls
+		if !first do _ = strings.builder_write_byte(&builder, '\n')
+		_, _  = strings.builder_write_string(&builder, content)
+		first = false
 	}
 
-	if lcount == 0 do return ""
-	b := strings.builder_make(0, memory.arena_allocator(arena))
-
-	for i := lcount - 1; i >= 0; i -= 1 {
-		if i < lcount - 1 do _ = strings.builder_write_byte(&b, '\n')
-		_, _ = strings.builder_write_string(&b, lines[i])
-	}
-
-	return strings.to_string(&b)
+	return strings.to_string(&builder)
 }
 
-// Normalizes the body of a `/* ... */` module doc comment by stripping leading/trailing
-// blank lines and removing common leading indentation across non-empty lines.
-normalize_block_doc :: proc(arena: ^memory.Arena, raw_body: string) -> string {
-	bytes := transmute([]u8) raw_body
-	n     := len(bytes)
-	lines_raw, ok := memory.arena_allocate_bytes(arena, DOC_MAX_BLOCK_LINES * size_of(string), align_of(string))
-	if !ok do return trim_ws(raw_body)
-	lines  := ([^]string)(raw_data(lines_raw))[:DOC_MAX_BLOCK_LINES]
-	lcount := 0
-	pos    := 0
+// Blank lines inside a block retain their positions but do not set its indentation.
+normalize_block_doc :: proc(allocator: Allocator, raw_body: string) -> string {
+	remaining   := raw_body
+	indent      := len(raw_body)
+	first, last := len(raw_body), 0
 
-	for pos <= n && lcount < DOC_MAX_BLOCK_LINES {
-		ls := pos
+	for remaining != "" {
+		start   := len(raw_body) - len(remaining)
+		line, _ := strings.lines_iterator(&remaining)
+		if trim_ws(line) == "" do continue
+		first   = min(first, start)
+		last    = start + len(line)
+		spaces := 0
 
-		for pos < n && bytes[pos] != '\n' do pos += 1
+		for spaces < len(line) && (line[spaces] == ' ' || line[spaces] == '\t') do spaces += 1
 
-		le := pos
-		if le > ls && bytes[le - 1] == '\r' do le -= 1
-		lines[lcount] = raw_body[ls:le]
-		lcount       += 1
-		if pos >= n do break
-		pos += 1
+		indent = min(indent, spaces)
 	}
-
-	// Trim leading and trailing blank lines.
-	first := 0
-
-	for first < lcount && len(trim_ws(lines[first])) == 0 do first += 1
-
-	last := lcount
-
-	for last > first && len(trim_ws(lines[last - 1])) == 0 do last -= 1
 
 	if first >= last do return ""
 
-	// Compute common leading space/tab indentation across non-empty lines.
-	min_indent := DOC_INDENT_SENTINEL
+	builder  := strings.builder_make(0, allocator)
+	remaining = raw_body[first:last]
 
-	for i in first..<last {
-		line := lines[i]
-		if len(trim_ws(line)) == 0 do continue
-		lb     := transmute([]u8) line
-		indent := 0
-
-		for indent < len(lb) && (lb[indent] == ' ' || lb[indent] == '\t') do indent += 1
-
-		if indent < min_indent do min_indent = indent
+	for remaining != "" {
+		line, _ := strings.lines_iterator(&remaining)
+		if trim_ws(line) != "" {
+			_, _ = strings.builder_write_string(&builder, strings.trim_right(line[indent:], " \t\r"))
+		}
+		if remaining != "" do _ = strings.builder_write_byte(&builder, '\n')
 	}
 
-	if min_indent == DOC_INDENT_SENTINEL do min_indent = 0
-
-	b := strings.builder_make(0, memory.arena_allocator(arena))
-
-	for i in first..<last {
-		if i > first do _ = strings.builder_write_byte(&b, '\n')
-		line := lines[i]
-		if len(trim_ws(line)) == 0 do continue
-		start := min_indent
-		if start > len(line) do start = len(line)
-		// Trim trailing whitespace on each line while preserving relative indentation.
-		end := len(line)
-		lb  := transmute([]u8) line
-
-		for end > start && (lb[end - 1] == ' ' || lb[end - 1] == '\t' || lb[end - 1] == '\r') do end -= 1
-
-		_, _ = strings.builder_write_string(&b, line[start:end])
-	}
-
-	return strings.to_string(&b)
+	return strings.to_string(&builder)
 }
 
 // Extracts module-level doc comment immediately following `#module <name>`.
 // Supports both `/* ... */` Markdown block comments (nested-aware, dedented)
 // and consecutive `//` line comments.
-extract_module_doc :: proc(arena: ^memory.Arena, source: string) -> string {
+extract_module_doc :: proc(allocator: Allocator, source: string, start: ^int) -> string {
 	bytes := transmute([]u8) source
 	n     := len(bytes)
 	pos   := 0
@@ -334,8 +470,8 @@ extract_module_doc :: proc(arena: ^memory.Arena, source: string) -> string {
 
 	if pos >= n do return ""
 
-	// Skip leading horizontal whitespace on the first non-empty line.
-	cur := pos
+	start^ = pos
+	cur   := pos
 
 	for cur < n && (bytes[cur] == ' ' || bytes[cur] == '\t') do cur += 1
 
@@ -359,40 +495,21 @@ extract_module_doc :: proc(arena: ^memory.Arena, source: string) -> string {
 		}
 
 		if depth == 0 {
-			return normalize_block_doc(arena, source[body_start:scan])
+			return normalize_block_doc(allocator, source[body_start:scan])
 		}
 		return ""
 	}
 
-	// Form 2: Consecutive `//` comment lines.
-	b     := strings.builder_make(0, memory.arena_allocator(arena))
-	count := 0
-
-	for pos < n {
-		ls := pos
-
-		for pos < n && bytes[pos] != '\n' do pos += 1
-
-		line := trim_ws(source[ls:pos])
-		if pos < n && bytes[pos] == '\n' do pos += 1
-		if !strings.has_prefix(line, "//") do break
-		content := line[2:]
-		if len(content) > 0 && content[0] == ' ' do content = content[1:]
-		if count > 0 do _ = strings.builder_write_byte(&b, '\n')
-		_, _   = strings.builder_write_string(&b, content)
-		count += 1
-	}
-
-	return strings.to_string(&b)
+	return line_doc(allocator, source[pos:])
 }
 
 // Extracts the one-line summary from a Markdown module doc (first non-empty
 // paragraph up to the first blank line, heading, or fenced code block).
-extract_doc_summary :: proc(arena: ^memory.Arena, doc: string) -> string {
+extract_doc_summary :: proc(allocator: Allocator, doc: string) -> string {
 	if len(doc) == 0 do return ""
 	bytes   := transmute([]u8) doc
 	n       := len(bytes)
-	b       := strings.builder_make(0, memory.arena_allocator(arena))
+	b       := strings.builder_make(0, allocator)
 	pos     := 0
 	started := false
 
@@ -448,34 +565,13 @@ extract_decl_signature :: proc(source: string, decl_offset: u32) -> string {
 }
 
 // Emits JSON array of attribute strings directly preceding `decl_offset`.
-write_decl_attributes_json :: proc(w: ^Json_Writer, source: string, decl_offset: u32) {
-	bytes := transmute([]u8) source
-	pos   := int(decl_offset)
-
-	for pos > 0 && bytes[pos - 1] != '\n' do pos -= 1
-
-	lines: [DOC_MAX_ATTR_LINES]string
-	lcount := 0
-
-	for pos > 0 && lcount < DOC_MAX_ATTR_LINES {
-		line_end := pos - 1
-		if line_end < 0 do break
-		if bytes[line_end] == '\r' && line_end > 0 do line_end -= 1
-		ls := line_end
-
-		for ls > 0 && bytes[ls - 1] != '\n' do ls -= 1
-
-		line := trim_ws(source[ls:line_end + 1])
-		if !strings.has_prefix(line, "@") do break
-		lines[lcount] = line
-		lcount       += 1
-		pos = ls
-	}
-
+write_decl_attributes_json :: proc(w: ^Json_Writer, attributes: string) {
 	jw_array_begin(w)
+	remaining := attributes
 
-	for i := lcount - 1; i >= 0; i -= 1 {
-		line := lines[i]
+	for remaining != "" {
+		line, _ := strings.lines_iterator(&remaining)
+		line     = trim_ws(line)
 		if strings.has_prefix(line, "@(") && strings.has_suffix(line, ")") && len(line) >= 3 {
 			inner := line[2:len(line) - 1]
 			ib    := transmute([]u8) inner
@@ -504,157 +600,125 @@ write_decl_attributes_json :: proc(w: ^Json_Writer, source: string, decl_offset:
 	jw_array_end(w)
 }
 
-// Emits JSON array of `{"param":"T","interface":"Iface"}` extracted from `$Param/Iface` in `sig`.
-write_decl_interfaces_json :: proc(w: ^Json_Writer, sig: string) {
-	jw_array_begin(w)
-	bytes := transmute([]u8) sig
-	n     := len(bytes)
-	i     := 0
+// The parser bounds each declaration, including multiline initializers.
+// A procedure body has its own token. For records the final group holds the members.
+doc_signature_tokens :: proc(ast: ^parser.Ast, declaration: parser.Ast_Node) -> []lexer.Token {
+	tokens := ast.tokens[declaration.token:]
+	if declaration.kind == .Decl_Proc && declaration.c != parser.NO_NODE {
+		return ast.tokens[declaration.token:ast.nodes[declaration.c].token]
+	}
+	record := declaration.kind == .Decl_Struct || declaration.kind == .Decl_Union ||
+	declaration.kind == .Decl_Enum || declaration.kind == .Decl_Bit_Field || declaration.kind == .Decl_Proc_Group
 
-	for i < n {
-		if bytes[i] == '$' {
-			i  += 1
-			ps := i
-
-			for i < n && lexer.is_identifier_part(bytes[i]) do i += 1
-
-			pe := i
-
-			for i < n && (bytes[i] == ' ' || bytes[i] == '\t') do i += 1
-
-			if pe > ps && i < n && bytes[i] == '/' {
-				i += 1
-
-				for i < n && (bytes[i] == ' ' || bytes[i] == '\t') do i += 1
-
-				istart := i
-
-				for i < n && (lexer.is_identifier_part(bytes[i]) || bytes[i] == '.') do i += 1
-
-				if i > istart {
-					jw_object_begin(w)
-					jw_kv_string(w, "param", sig[ps:pe])
-					jw_kv_string(w, "interface", sig[istart:i])
-					jw_object_end(w)
-				}
-			}
-			continue
+	for token, index in tokens {
+		if token.start >= declaration.span_end || token.kind == .End_Of_File do return tokens[:index]
+		if declaration.kind == .Decl_Proc && token.kind == .Triple_Dash do return tokens[:index]
+		if record && token.kind == .Left_Brace {
+			closing := tokens[parser.group_close(tokens, u32(index))]
+			if closing.start + closing.length == declaration.span_end do return tokens[:index]
 		}
-		i += 1
+	}
+
+	return tokens
+}
+
+doc_token_span :: proc(source: string, tokens: []lexer.Token) -> string {
+	if len(tokens) == 0 do return ""
+	last := tokens[len(tokens) - 1]
+	return source[tokens[0].start:last.start + last.length]
+}
+
+doc_qualified_name :: proc(allocator: Allocator, source: string, first, last: lexer.Token) -> string {
+	return strings.concatenate({lexer.token_text(source, first), ".", lexer.token_text(source, last)}, allocator) or_else ""
+}
+
+write_decl_interfaces_json :: proc(w: ^Json_Writer, source: string, tokens: []lexer.Token) {
+	jw_array_begin(w)
+
+	for index := 0; index + 3 < len(tokens); index += 1 {
+		if tokens[index].kind != .Dollar || tokens[index + 1].kind != .Identifier || tokens[index + 2].kind != .Slash do continue
+		target := index + 3
+		if tokens[target].kind != .Identifier do continue
+		if lexer.token_text(source, tokens[target]) == "interface" && target + 1 < len(tokens) && tokens[target + 1].kind == .Identifier do target += 1
+		first := tokens[target]
+		name  := lexer.token_text(source, first)
+		if target + 2 < len(tokens) && tokens[target + 1].kind == .Dot && tokens[target + 2].kind == .Identifier {
+			name = doc_qualified_name(w.builder.allocator, source, first, tokens[target + 2])
+		}
+		jw_object_begin(w)
+		jw_kv_string(w, "param", lexer.token_text(source, tokens[index + 1]))
+		jw_kv_string(w, "interface", name)
+		jw_object_end(w)
 	}
 
 	jw_array_end(w)
 }
 
-// Emits JSON array of `where` clause expressions extracted from `sig`.
-write_decl_where_json :: proc(w: ^Json_Writer, sig: string) {
+write_decl_where_json :: proc(w: ^Json_Writer, source: string, tokens: []lexer.Token, declaration: parser.Ast_Node) {
 	jw_array_begin(w)
-	wi := strings.index_string(sig, " where ")
-	if wi >= 0 {
-		rest := trim_ws(sig[wi + 7:])
-		if len(rest) > 0 {
-			rb    := transmute([]u8) rest
-			p     := 0
-			depth := 0
+	if declaration.d != parser.NO_NODE && (declaration.kind == .Decl_Proc || declaration.kind == .Decl_Struct || declaration.kind == .Decl_Union) {
+		start := -1
 
-			for p < len(rb) {
-				s := p
-
-				for p < len(rb) {
-					if rb[p] == '(' || rb[p] == '[' do depth += 1
-					else if (rb[p] == ')' || rb[p] == ']') && depth > 0 do depth -= 1
-					else if rb[p] == ',' && depth == 0 do break
-					p += 1
-				}
-
-				clause := trim_ws(rest[s:p])
-				if len(clause) > 0 do jw_string(w, clause)
-				if p < len(rb) && rb[p] == ',' do p += 1
+		for index := 0; index < len(tokens); index += 1 {
+			#partial switch tokens[index].kind {
+			case .Left_Paren, .Left_Bracket, .Left_Brace:
+				index = int(parser.group_close(tokens, u32(index)))
+			case .Keyword_Where:
+				start = index + 1
+			case .Comma, .Semicolon:
+				if start >= 0 && start < index do jw_string(w, doc_token_span(source, tokens[start:index]))
+				if start >= 0 do start = index + 1 if tokens[index].kind == .Comma else -1
 			}
 		}
+
+		if start >= 0 && start < len(tokens) do jw_string(w, doc_token_span(source, tokens[start:]))
 	}
 	jw_array_end(w)
 }
 
-// Emits JSON array of referenced type/symbol names in `sig` (plus `proc_group` members).
-write_decl_refs_json :: proc(w: ^Json_Writer, p: ^checker.Program, sym: checker.Symbol_Info, sig: string) {
+// The symbol marks the current declaration without clearing or scanning the map.
+// Write on first use so hash table order cannot affect the output.
+write_reference :: proc(w: ^Json_Writer, seen: ^collections.Map(string, u32), symbol: u32, name: string) -> bool {
+	previous, found := collections.map_get(seen, name)
+	if found && previous == symbol do return true
+	if collections.map_set(seen, name, symbol) != .None do return false
+	jw_string(w, name)
+	return true
+}
+
+write_decl_refs_json :: proc(w: ^Json_Writer, p: ^checker.Program, sym: checker.Symbol_Info, tokens: []lexer.Token, seen: ^collections.Map(string, u32), symbol: u32) -> bool {
 	jw_array_begin(w)
-	seen: [DOC_MAX_DECL_REFS]string
-	scount := 0
 	if sym.kind == .Proc_Group {
-		for mi in u32(0)..<sym.kind_data.group.member_count {
-			mname := p.symbols[p.group_members[sym.kind_data.group.first_member + mi]].name
-			if scount < DOC_MAX_DECL_REFS {
-				seen[scount] = mname
-				scount      += 1
-			}
+		for member in u32(0)..<sym.kind_data.group.member_count {
+			name := p.symbols[p.group_members[sym.kind_data.group.first_member + member]].name
+			if !write_reference(w, seen, symbol, name) do return false
 		}
 	}
-	start := 0
-	if cc := strings.index_string(sig, "::"); cc >= 0 {
-		start = cc + 2
-	}
-	bytes := transmute([]u8) sig
-	n     := len(bytes)
-	i     := start
+	// The lexer excludes comments and keeps each literal in a single token.
+	ast := &p.files[sym.file_index].ast
 
-	for i < n && scount < DOC_MAX_DECL_REFS {
-		if bytes[i] == '"' {
-			i += 1
+	for index := 1; index < len(tokens); index += 1 {
+		token := tokens[index]
+		if token.kind != .Identifier || tokens[index - 1].kind == .Dollar do continue
 
-			for i < n && bytes[i] != '"' {
-				if bytes[i] == '\\' && i + 1 < n do i += 2
-				else do i += 1
+		name      := lexer.token_text(ast.source, token)
+		qualified := false
+		if index + 2 < len(tokens) && tokens[index + 1].kind == .Dot {
+			member := tokens[index + 2]
+			if member.kind == .Identifier &&
+			ast.source[member.start] >= 'A' && ast.source[member.start] <= 'Z' {
+				name      = doc_qualified_name(w.builder.allocator, ast.source, token, member)
+				index    += 2
+				qualified = true
 			}
-
-			if i < n do i += 1
-			continue
 		}
-		if bytes[i] == '$' {
-			i += 1
-
-			for i < n && lexer.is_identifier_part(bytes[i]) do i += 1
-
-			continue
-		}
-		if (bytes[i] >= 'A' && bytes[i] <= 'Z') || (bytes[i] >= 'a' && bytes[i] <= 'z') {
-			s := i
-
-			for i < n && lexer.is_identifier_part(bytes[i]) do i += 1
-
-			if i < n && bytes[i] == '.' && i + 1 < n && bytes[i + 1] >= 'A' && bytes[i + 1] <= 'Z' {
-				i += 1
-
-				for i < n && lexer.is_identifier_part(bytes[i]) do i += 1
-
-				cand := sig[s:i]
-				if cand != sym.name {
-					dup := false
-
-					for k in 0..<scount do if seen[k] == cand { dup = true; break }
-
-					if !dup { seen[scount] = cand; scount += 1 }
-				}
-			} else if bytes[s] >= 'A' && bytes[s] <= 'Z' {
-				cand := sig[s:i]
-				if cand != sym.name && !is_primitive_type_name(cand) {
-					dup := false
-
-					for k in 0..<scount do if seen[k] == cand { dup = true; break }
-
-					if !dup { seen[scount] = cand; scount += 1 }
-				}
-			}
-			continue
-		}
-		i += 1
-	}
-
-	for k in 0..<scount {
-		jw_string(w, seen[k])
+		if !qualified && (name[0] < 'A' || name[0] > 'Z' || is_primitive_type_name(name)) do continue
+		if name == sym.name do continue
+		if !write_reference(w, seen, symbol, name) do return false
 	}
 
 	jw_array_end(w)
+	return true
 }
 
 Base_Field :: struct {
@@ -804,9 +868,10 @@ base_module_documentation :: proc(name: string) -> string {
 	return ""
 }
 
-emit_base_module_docs :: proc(arena: ^memory.Arena, rest: string, target_path: string, streams: Streams) -> int {
-	b := strings.builder_make(0, memory.arena_allocator(arena))
-	w := jw_make(&b)
+emit_base_module_docs :: proc(state: ^Doc_Memory, rest: string, target_path: string, streams: Streams) -> int {
+	allocator := doc_allocator(state)
+	b         := strings.builder_make(0, allocator)
+	w         := jw_make(&b)
 	if rest == "builtin" {
 		write_base_module_header(&w, rest, target_path, base_module_documentation(rest), "base:builtin/builtin.fm")
 
@@ -1104,7 +1169,7 @@ emit_base_module_docs :: proc(arena: ^memory.Arena, rest: string, target_path: s
 		jw_array_end(&w)
 		jw_object_end(&w)
 	} else {
-		fb  := strings.builder_make(0, memory.arena_allocator(arena))
+		fb  := strings.builder_make(0, allocator)
 		_, _ = strings.builder_write_string(&fb, "Built-in ")
 		_, _ = strings.builder_write_string(&fb, target_path)
 		_, _ = strings.builder_write_string(&fb, " module.")
@@ -1113,6 +1178,7 @@ emit_base_module_docs :: proc(arena: ^memory.Arena, rest: string, target_path: s
 		jw_object_end(&w)
 	}
 	_ = strings.builder_write_byte(&b, '\n')
+	if state.failed do return doc_memory_error(streams, target_path)
 	artifact(streams, strings.to_string(&b))
 	return 0
 }
@@ -1441,8 +1507,8 @@ append_type_display_name_other :: proc(p: ^checker.Program, b: ^strings.Builder,
 	}
 }
 
-type_display_string :: proc(arena: ^memory.Arena, p: ^checker.Program, tid: checker.Type_Id) -> string {
-	b := strings.builder_make(0, memory.arena_allocator(arena))
+type_display_string :: proc(allocator: Allocator, p: ^checker.Program, tid: checker.Type_Id) -> string {
+	b := strings.builder_make(0, allocator)
 	append_type_display_name(p, &b, tid)
 	return strings.to_string(&b)
 }
@@ -1453,21 +1519,24 @@ command_docs :: proc(arena: ^memory.Arena, target_path: string, include_private:
 	if !ok do return arena_failed(streams)
 	defer checker.program_destroy(&program)
 	apply_cli_options(&program, settings)
+	state     := Doc_Memory {backing = memory.arena_allocator(arena)}
+	allocator := doc_allocator(&state)
 
 	// Resolve `std:<mod>` shorthand to `<collection_path>/<mod>`.
 	resolved_target := target_path
 	if coll, rest, has_colon := strings.cut_byte(target_path, ':'); has_colon {
 		if coll == "base" {
-			if rest != "compiler" do return emit_base_module_docs(arena, rest, target_path, streams)
+			if rest != "compiler" do return emit_base_module_docs(&state, rest, target_path, streams)
 			program.root_collection = "base"
 		}
 
 		for ci in 0..<int(program.collection_count) {
 			if program.collections[ci].name == coll {
-				pb  := strings.builder_make(0, memory.arena_allocator(arena))
+				pb  := strings.builder_make(0, allocator)
 				_, _ = strings.builder_write_string(&pb, program.collections[ci].path)
 				_    = strings.builder_write_byte(&pb, '/')
 				_, _ = strings.builder_write_string(&pb, rest)
+				if state.failed do return doc_memory_error(streams, target_path)
 				resolved_target = strings.to_string(&pb)
 				program.root_output_path = target_path
 				program.root_collection  = coll
@@ -1487,10 +1556,12 @@ command_docs :: proc(arena: ^memory.Arena, target_path: string, include_private:
 	mod         := program.modules[0]
 	is_compiler := target_path == "base:compiler"
 
-	mod_doc, _  := module_documentation(arena, &program, 0)
-	mod_summary := extract_doc_summary(arena, mod_doc)
+	module_start         := -1
+	mod_doc, module_file := module_doc(allocator, &program, 0, &module_start)
+	mod_summary := extract_doc_summary(allocator, mod_doc)
+	if state.failed do return doc_memory_error(streams, target_path)
 
-	b := strings.builder_make(0, memory.arena_allocator(arena))
+	b := strings.builder_make(0, allocator)
 	w := jw_make(&b)
 	jw_object_begin(&w)
 	jw_kv_string(&w, "module", mod.name)
@@ -1512,11 +1583,14 @@ command_docs :: proc(arena: ^memory.Arena, target_path: string, include_private:
 
 	jw_key(&w, "declarations")
 	jw_array_begin(&w)
-	sid := mod.first_symbol
+	seen := collections.map_make(string, u32, allocator = allocator)
+	sid  := mod.first_symbol
 
 	for sid != 0 {
-		sym := program.symbols[sid]
-		sid  = sym.next_module_sym
+		if state.failed do return doc_memory_error(streams, target_path)
+		symbol := sid
+		sym    := program.symbols[sid]
+		sid     = sym.next_module_sym
 		if sym.kind == .Module do continue
 		if u32(sym.file_index) >= program.file_count || program.files[sym.file_index].origin_file != sym.file_index do continue
 		if !checker.name_is_written(sym.name) || sym.name == "_" || strings.has_prefix(sym.name, "__") do continue
@@ -1527,8 +1601,14 @@ command_docs :: proc(arena: ^memory.Arena, target_path: string, include_private:
 		dn       := sf.ast.nodes[sym.decl_node]
 		tok      := sf.ast.tokens[dn.token]
 		line_num := checker.file_location_of(&program, sym.file_index, tok.start).line
-		sig      := extract_decl_signature(sf.ast.source, tok.start)
-		doc      := extract_preceding_doc(arena, sf.ast.source, tok.start)
+		previous := int(sf.ast.tokens[dn.token - 1].start) if dn.token != 0 else -1
+		comments, attributes, comment_start := declaration_blocks(sf.ast.source, tok.start, previous)
+		if sym.file_index == module_file && comment_start == module_start do comments = ""
+		doc := line_doc(allocator, comments)
+		signature_tokens := doc_signature_tokens(&sf.ast, dn)
+		sig := doc_token_span(sf.ast.source, signature_tokens)
+		signature_end := tok.start + u32(len(sig))
+		if sym.kind == .Const && doc == "" do doc = trailing_doc(sf.ast.source, signature_end)
 		if is_compiler && doc == "" do doc = compiler_type_doc(sym.name)
 
 		kind_str := "const"
@@ -1554,13 +1634,14 @@ command_docs :: proc(arena: ^memory.Arena, target_path: string, include_private:
 		jw_kv_bool(&w, "polymorphic", sym.is_polymorphic)
 		jw_kv_string(&w, "signature", sig)
 		jw_kv_string(&w, "doc", doc)
-		jw_key(&w, "attributes"); write_decl_attributes_json(&w, sf.ast.source, tok.start)
-		jw_key(&w, "interfaces"); write_decl_interfaces_json(&w, sig)
-		jw_key(&w, "where"); write_decl_where_json(&w, sig)
-		jw_key(&w, "refs"); write_decl_refs_json(&w, &program, sym, sig)
+		jw_key(&w, "attributes"); write_decl_attributes_json(&w, attributes)
+		jw_key(&w, "interfaces"); write_decl_interfaces_json(&w, sf.ast.source, signature_tokens)
+		jw_key(&w, "where"); write_decl_where_json(&w, sf.ast.source, signature_tokens, dn)
+		jw_key(&w, "refs")
+		if !write_decl_refs_json(&w, &program, sym, signature_tokens, &seen, symbol) do return doc_memory_error(streams, target_path)
 
 		if sym.kind == .Const {
-			jw_kv_string(&w, "type", type_display_string(arena, &program, sym.type_id))
+			jw_kv_string(&w, "type", type_display_string(allocator, &program, sym.type_id))
 			if sym.const_evaluated && !sym.const_is_string && !sym.const_is_array && !sym.const_is_float {
 				jw_key(&w, "value")
 				ct := program.types[checker.type_unwrap_distinct(&program, sym.type_id)]
@@ -1580,9 +1661,12 @@ command_docs :: proc(arena: ^memory.Arena, target_path: string, include_private:
 			}
 
 			jw_array_end(&w)
+		} else if sym.is_polymorphic && (dn.kind == .Decl_Struct || dn.kind == .Decl_Union) {
+			write_generic_members(&w, &sf.ast, dn)
 		} else if sym.kind == .Type && sym.type_id != checker.TYPE_INVALID && !sym.is_polymorphic {
 			checker.ensure_type_layout(&program, sym.type_id)
-			ti := program.types[sym.type_id]
+			ti      := program.types[sym.type_id]
+			members := doc_members(dn)
 			jw_kv_int(&w, "size", i64(ti.size))
 			jw_kv_int(&w, "align", i64(ti.align))
 			if ti.kind == .Struct {
@@ -1592,19 +1676,29 @@ command_docs :: proc(arena: ^memory.Arena, target_path: string, include_private:
 				jw_array_begin(&w)
 
 				for fi in u32(0)..<ti.field_count {
-					fld := program.fields[ti.first_field + fi]
+					fld     := program.fields[ti.first_field + fi]
+					comment := ""
+					if is_compiler {
+						comment = compiler_member_doc(fld.name)
+					} else if dn.kind == .Decl_Struct && fld.file_index == sym.file_index {
+						// Expansion adds checked fields without adding nodes to this member list.
+						skip_member_inserts(&sf.ast, &members)
+						if members.next != parser.NO_NODE && sf.ast.nodes[members.next].token == fld.name_token {
+							comment = member_doc(allocator, &sf.ast, &members)
+						}
+					}
 					jw_object_begin(&w)
 					jw_kv_string(&w, "name", fld.name)
-					jw_kv_string(&w, "type", type_display_string(arena, &program, fld.type_id))
+					jw_kv_string(&w, "type", type_display_string(allocator, &program, fld.type_id))
 					jw_kv_int(&w, "offset", i64(fld.offset))
 					jw_kv_int(&w, "size", i64(program.types[fld.type_id].size))
-					jw_kv_string(&w, "doc", compiler_member_doc(fld.name) if is_compiler else "")
+					jw_kv_string(&w, "doc", comment)
 					jw_object_end(&w)
 				}
 
 				jw_array_end(&w)
 			} else if ti.kind == .Enum {
-				jw_kv_string(&w, "backing", type_display_string(arena, &program, ti.element_type))
+				jw_kv_string(&w, "backing", type_display_string(allocator, &program, ti.element_type))
 				jw_key(&w, "members")
 				jw_array_begin(&w)
 
@@ -1613,13 +1707,13 @@ command_docs :: proc(arena: ^memory.Arena, target_path: string, include_private:
 					jw_object_begin(&w)
 					jw_kv_string(&w, "name", ev.name)
 					jw_kv_int(&w, "value", ev.value)
-					jw_kv_string(&w, "doc", compiler_member_doc(ev.name) if is_compiler else "")
+					jw_kv_string(&w, "doc", compiler_member_doc(ev.name) if is_compiler else member_doc(allocator, &sf.ast, &members))
 					jw_object_end(&w)
 				}
 
 				jw_array_end(&w)
 			} else if ti.kind == .Bit_Field {
-				jw_kv_string(&w, "backing", type_display_string(arena, &program, ti.element_type))
+				jw_kv_string(&w, "backing", type_display_string(allocator, &program, ti.element_type))
 				jw_key(&w, "fields")
 				jw_array_begin(&w)
 
@@ -1627,10 +1721,10 @@ command_docs :: proc(arena: ^memory.Arena, target_path: string, include_private:
 					fld := program.fields[ti.first_field + fi]
 					jw_object_begin(&w)
 					jw_kv_string(&w, "name", fld.name)
-					jw_kv_string(&w, "type", type_display_string(arena, &program, fld.type_id))
+					jw_kv_string(&w, "type", type_display_string(allocator, &program, fld.type_id))
 					jw_kv_int(&w, "bit_offset", i64(fld.bit_offset))
 					jw_kv_int(&w, "bit_width", i64(fld.bit_width))
-					jw_kv_string(&w, "doc", "")
+					jw_kv_string(&w, "doc", member_doc(allocator, &sf.ast, &members))
 					jw_object_end(&w)
 				}
 
@@ -1642,8 +1736,8 @@ command_docs :: proc(arena: ^memory.Arena, target_path: string, include_private:
 				for vi in u32(0)..<ti.field_count {
 					vt := program.fields[ti.first_field + vi].type_id
 					jw_object_begin(&w)
-					jw_kv_string(&w, "type", type_display_string(arena, &program, vt))
-					jw_kv_string(&w, "doc", "")
+					jw_kv_string(&w, "type", type_display_string(allocator, &program, vt))
+					jw_kv_string(&w, "doc", member_doc(allocator, &sf.ast, &members))
 					jw_object_end(&w)
 				}
 
@@ -1658,6 +1752,7 @@ command_docs :: proc(arena: ^memory.Arena, target_path: string, include_private:
 	jw_array_end(&w)
 	jw_object_end(&w)
 	_ = strings.builder_write_byte(&b, '\n')
+	if state.failed do return doc_memory_error(streams, target_path)
 	artifact(streams, strings.to_string(&b))
 	return 0
 }
