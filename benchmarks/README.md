@@ -959,6 +959,53 @@ the difference reversed: 238.65 to 228.04 ms. The full runner used 295.24–295.
 instructions at one thread and 298.41–298.44 billion at 16 threads across both versions.
 Neither the instruction counts nor the complete build times establish an overall gain.
 
+### Inferred defaults and positional expansions
+
+Compare 6f4dbc83 with the candidate on the fixed compiler rename. The earlier 58.44 ms
+includes work in the callers. In separate instrumented runners at 16 threads, subtract nested
+specializations and expansions from their parents. Time a specialization from the clone request
+after the cache miss and constraints. Time an expansion from the template lookup. The clone
+column measures coordinator work, including file creation. Signature time covers masked resolution.
+The remaining time includes setup and argument binding. Each row gives the mean per indexed
+build over six builds. The counters exclude the cost of printing each nested sample.
+
+| Generated code | Count | Total ms before / after | Clone ms | Signature ms | Body ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Specializations | 2,462 | 26.955 / 26.635 | 1.711 / 1.658 | 2.134 / 2.043 | 18.497 / 18.405 |
+| Expansions | 2,068 | 6.266 / 6.227 | 0.916 / 0.917 | 0.021 / 0.021 | 2.423 / 2.465 |
+
+In the uninstrumented builds, specialization signature reuse increased from 1,326 to 2,257.
+For 2,047 expansions the checker bound positional arguments from the current signature.
+This does not require a previous index. Each call still has a private body. The checker replayed
+69 specialized bodies and checked 1,276 ordinary bodies on the coordinator at 16 threads.
+
+Run the candidate, baseline, baseline and candidate in that order. Each run has six pairs per thread count.
+Use the median of twelve indexed builds per version and thread count.
+
+| Indexed Perf, median ms | 1 thread before / after | 16 threads before / after |
+| --- | ---: | ---: |
+| Rebuild the editor index separately | 260.48 / 260.97 | 260.32 / 261.35 |
+| Body pass | 119.01 / 124.41 | 76.86 / 76.69 |
+| All checks | 227.93 / 238.97 | 125.76 / 125.17 |
+| Load, check and generate | 1463.78 / 1521.02 | 315.46 / 314.29 |
+| Complete report | 1717.50 / 1782.78 | 589.84 / 587.67 |
+
+The CLI has no previous index. Six balanced rounds gave these median wall times:
+
+| CLI, median ms | 1 thread before / after | 16 threads before / after |
+| --- | ---: | ---: |
+| Text | 1428.5 / 1531 | 299.5 / 298.5 |
+| FMDB | 1621 / 1566 | 313 / 313.5 |
+
+All 96 measured Perf builds and 48 CLI builds matched their respective executable references.
+All 26 JSON diagnostics matched at both thread counts across the two versions.
+
+Reverse the order and measure user-mode instructions and cycles for the whole runner.
+At 16 threads the median indexed check changed from 126.06 to 126.10 ms and the complete report
+from 589.04 to 588.77 ms. The single-thread check changed from 239.44 to 227.96 ms, reversing
+the first result. Both versions executed 298.42–298.44 billion instructions at 16 threads.
+These measurements do not establish an overall latency improvement.
+
 ### Moving a procedure between compiler modules
 
 Freeze `src/driver` on Linux amd64 with `--release --portable --database`. Use a separate copy for each trial.

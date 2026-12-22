@@ -681,6 +681,11 @@ serial walk can evaluate constants between visits.
     either direct or inside ordinary slices, can bind in one pass. A changed template file, a repeated variable,
     an array borrow or a deferred argument requires ordinary inference. Never reuse a previous type or instance number.
     The current checker still checks constraints, conversions, effects and the specialized body.
+  - For a fixed, non-generic expansion, use the current checked signature to bind a complete positional list.
+    Require the same arity and exclude variadic parameters. Resolve scopes and check argument values in the caller.
+    Named arguments and omissions still use the declaration. Only a missing default needs the cloned parameter list.
+  - A specialization can keep the field position of an inferred default. Infer its type again in the current program.
+    The plan never holds the previous context type, source location type or default value.
 - **Join in symbol order** (`check_bodies_list`). Commit each body's pending types and conversions to `any` at its original position.
   - Only a specialization miss can request a retry. Workers cannot publish an expansion. Leave those bodies for the serial join.
   - Remember the first empty slot of the append-only instance table. If the slot remains empty, the key is still absent.
