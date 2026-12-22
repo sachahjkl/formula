@@ -89,6 +89,9 @@ application.run requires Network
 ```
 
 Check negative effects after binding. A disk write can block. An in-memory write can allocate.
+Give each planned variant its own effect and context state before publishing its symbol.
+Copy local facts from the source body and propagate calls along selected edges only.
+Use the published symbol for entry guards and reachability so a sibling callback cannot change a pure call.
 A static read can avoid both. A remote filesystem can use a network.
 A missing effect summary for a foreign call or an indirect call prevents a proof.
 Never infer purity from the absence of one effect.

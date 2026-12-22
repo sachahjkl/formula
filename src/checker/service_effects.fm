@@ -1,0 +1,286 @@
+#module checker
+
+#import "std:collections"
+#import "std:memory"
+
+@(private)
+Service_Context :: struct {
+	used, indirect: bool,
+	file: File_Id,
+	token: u32,
+	marks: u8,
+}
+
+@(private)
+Service_Analysis :: struct {
+	base_count: u32,
+	count: u32,
+	originals: []u32,
+	slots: []u32,
+	first: []Service_Variant_Id,
+	next: []Service_Variant_Id,
+	contexts: []Service_Context,
+	effects: []u32,
+}
+
+@(private)
+service_analysis_original :: proc(analysis: ^Service_Analysis, slot: u32) -> u32 #force_inline {
+	return slot if slot < analysis.base_count else analysis.originals[slot - analysis.base_count]
+}
+
+@(private = "file")
+service_analysis_slot :: proc(analysis: ^Service_Analysis, variant: Service_Variant_Id) -> u32 {
+	return analysis.slots[int(variant) - 1]
+}
+
+@(private)
+service_analysis_begin :: proc(p: ^Program, pending: ^Service_Pending_Plan, calls: ^collections.Stack(Effect_Call)) -> bool {
+	if pending == nil || len(pending.plan.variants) == 0 do return true
+	allocator := memory.growing_arena_allocator(&pending.storage)
+	analysis := memory.growing_arena_allocate(&pending.storage, Service_Analysis) or_return
+	analysis.base_count = p.symbol_count
+	analysis.count = p.symbol_count
+	for variant in pending.plan.variants {
+		if len(variant.receivers) != 0 do analysis.count += 1
+	}
+
+	failure: memory.Allocator_Error
+	variant_count := len(pending.plan.variants)
+	extra := int(analysis.count - analysis.base_count)
+	analysis.originals, failure = memory.make_slice_non_zeroed(u32, extra, allocator)
+	if failure != .None do return false
+	analysis.contexts, failure = memory.make_slice_non_zeroed(Service_Context, extra, allocator)
+	if failure != .None do return false
+	analysis.slots, failure = memory.make_slice_non_zeroed(u32, variant_count, allocator)
+	if failure != .None do return false
+	analysis.next, failure = memory.make_slice_non_zeroed(Service_Variant_Id, variant_count, allocator)
+	if failure != .None do return false
+	analysis.first, failure = memory.make_slice(Service_Variant_Id, int(p.symbol_count), allocator)
+	if failure != .None do return false
+
+	next_slot := analysis.count
+	for index := variant_count - 1; index >= 0; index -= 1 {
+		variant := pending.plan.variants[index]
+		source := variant.procedure
+		slot := source
+		if len(variant.receivers) != 0 {
+			next_slot -= 1
+			slot = next_slot
+			symbol := &p.symbols[source]
+			extra_index := slot - analysis.base_count
+			analysis.originals[extra_index] = source
+			analysis.contexts[extra_index] = {
+				used = symbol.uses_context, indirect = symbol.calls_indirect_ctx, marks = symbol.marks,
+				file = symbol.kind_data.procedure.context_use_file, token = symbol.kind_data.procedure.context_use_tok,
+			}
+		}
+		analysis.slots[index] = slot
+		analysis.next[index] = analysis.first[source]
+		analysis.first[source] = Service_Variant_Id(index + 1)
+	}
+	if !service_effect_edges(p, &pending.plan, analysis, calls) do return false
+	pending.analysis = analysis
+	return true
+}
+
+@(private = "file")
+service_effect_edges :: proc(p: ^Program, plan: ^Service_Variant_Plan, analysis: ^Service_Analysis, calls: ^collections.Stack(Effect_Call)) -> bool {
+	mapped := collections.stack_make([]Effect_Call {}, context.temp_allocator)
+	defer collections.stack_release(&mapped)
+
+	for raw_call in calls.items[:calls.count] {
+		variant := analysis.first[raw_call.caller]
+		if variant == NO_SERVICE_VARIANT {
+			if !collections.stack_push(&mapped, raw_call) do return false
+			continue
+		}
+		service := service_call_operation(p, raw_call.caller, raw_call.origin.file, raw_call.origin.node)
+		key := Service_Variant_Call_Key {
+			site = {raw_call.origin.file, raw_call.origin.node}, default_site = {raw_call.default_site.file, raw_call.default_site.node},
+			procedure = raw_call.callee if service == 0 else u32(0), .service,
+		}
+		for ; variant != NO_SERVICE_VARIANT; variant = analysis.next[int(variant) - 1] {
+			target := service_variant_callee(plan, variant, key)
+			// Publish only the selected operation edge, even if the body scan saw a lexical target.
+			if target != NO_SERVICE_VARIANT && service != 0 do continue
+			call := raw_call
+			call.caller = service_analysis_slot(analysis, variant)
+			if target != NO_SERVICE_VARIANT do call.callee = service_analysis_slot(analysis, target)
+			if !collections.stack_push(&mapped, call) do return false
+		}
+	}
+
+	// The body scan can omit an unresolved operation when no checked effect calls for unknown targets.
+	for variant, index in plan.variants {
+		for call in variant.calls {
+			if call.key.service == 0 do continue
+			site := service_planning_place(call.key)
+			if !collections.stack_push(&mapped, {
+				caller = analysis.slots[index], callee = service_analysis_slot(analysis, call.callee),
+				file = site.file, node = site.node, origin = {call.key.site.file, call.key.site.node},
+				default_site = {call.key.default_site.file, call.key.default_site.node},
+			}) do return false
+		}
+	}
+	swap := calls^
+	calls^ = mapped
+	mapped = swap
+	return true
+}
+
+@(private = "file")
+Service_Context_Key :: struct {
+	caller, callee: u32,
+	file: File_Id,
+	token: u32,
+}
+
+@(private = "file")
+service_context_edges :: proc(p: ^Program, plan: ^Service_Variant_Plan, analysis: ^Service_Analysis,
+	edges: ^collections.Array(Context_Call_Edge), allocator: Allocator) -> bool {
+	targets := collections.Map(Service_Context_Key, u32) { .allocator }
+	defer collections.map_destroy(&targets)
+
+	for variant, index in plan.variants {
+		caller := analysis.slots[index]
+		for call in variant.calls {
+			origin := call.key.site
+			token := p.files[origin.file].ast.nodes[origin.node].token
+			target := service_analysis_slot(analysis, call.callee)
+			original := call.key.procedure
+			if call.key.service != 0 {
+				original = service_target(p, origin.file, origin.node)
+				if original == 0 {
+					if !has_call_flag(p.files[origin.file], origin.node, .Service_Local_Context) &&
+					collections.array_append(edges, {caller_sym = caller, callee_sym = target, file_index = origin.file, tok = token}) != .None do return false
+					continue
+				}
+			}
+			if collections.map_set(&targets, {.caller, callee = original, file = origin.file, .token}, target) != .None do return false
+		}
+	}
+
+	for raw_edge in p.context_calls[:p.context_call_count] {
+		variant := analysis.first[raw_edge.caller_sym]
+		if variant == NO_SERVICE_VARIANT {
+			if collections.array_append(edges, raw_edge) != .None do return false
+			continue
+		}
+		for ; variant != NO_SERVICE_VARIANT; variant = analysis.next[int(variant) - 1] {
+			edge := raw_edge
+			edge.caller_sym = service_analysis_slot(analysis, variant)
+			target, found := collections.map_get(&targets, {
+				caller = edge.caller_sym, callee = edge.callee_sym, file = edge.file_index, token = edge.tok,
+			})
+			if found do edge.callee_sym = target
+			if collections.array_append(edges, edge) != .None do return false
+		}
+	}
+	return true
+}
+
+@(private)
+service_context_use :: proc(p: ^Program, analysis: ^Service_Analysis, slot: u32, file: File_Id, token: u32) {
+	p.has_context_use = true
+	if slot < analysis.base_count {
+		symbol := &p.symbols[slot]
+		symbol.uses_context = true
+		symbol.kind_data.procedure.context_use_file = file
+		symbol.kind_data.procedure.context_use_tok = token
+	} else {
+		state := &analysis.contexts[slot - analysis.base_count]
+		state.used = true
+		state.file = file
+		state.token = token
+	}
+}
+
+@(private)
+service_context_state :: proc(p: ^Program, analysis: ^Service_Analysis, slot: u32) -> Service_Context #force_inline {
+	if slot >= analysis.base_count do return analysis.contexts[slot - analysis.base_count]
+	symbol := &p.symbols[slot]
+	return {
+		used = symbol.uses_context, indirect = symbol.calls_indirect_ctx, marks = symbol.marks,
+		file = symbol.kind_data.procedure.context_use_file, token = symbol.kind_data.procedure.context_use_tok,
+	}
+}
+
+@(private)
+service_propagate_context :: proc(p: ^Program, pending: ^Service_Pending_Plan) -> bool {
+	analysis := pending.analysis
+	allocator := context.temp_allocator
+	edges := collections.Array(Context_Call_Edge) { .allocator }
+	defer collections.array_destroy(&edges)
+	if !service_context_edges(p, &pending.plan, analysis, &edges, allocator) do return false
+	first, failed := memory.make_slice(int, int(analysis.count), allocator)
+	if failed != .None do return false
+	defer memory.free_slice(first, allocator)
+	next, failure := memory.make_slice_non_zeroed(int, edges.count, allocator)
+	if failure != .None do return false
+	defer memory.free_slice(next, allocator)
+	queue := collections.Array(u32) { .allocator }
+	defer collections.array_destroy(&queue)
+
+	for edge, index in collections.array_to_slice(&edges) {
+		callee := edge.callee_sym
+		if edge.caller_sym == callee do continue
+		if p.release_mode {
+			link := first[callee]
+			if link != 0 && edges.data[link - 1].caller_sym != edge.caller_sym {
+				if callee < analysis.base_count {
+					p.symbols[callee].marks |= SYMBOL_MARK_SHARED_CALLEE
+				} else {
+					analysis.contexts[callee - analysis.base_count].marks |= SYMBOL_MARK_SHARED_CALLEE
+				}
+			}
+		}
+		next[index] = first[callee]
+		first[callee] = index + 1
+	}
+
+	for slot in u32(1)..<analysis.count {
+		state := service_context_state(p, analysis, slot)
+		if (state.used || state.indirect) && collections.array_append(&queue, slot) != .None do return false
+	}
+	for index := 0; index < queue.count; index += 1 {
+		callee := queue.data[index]
+		state := service_context_state(p, analysis, callee)
+		for edge := first[callee]; edge != 0; edge = next[edge - 1] {
+			call := edges.data[edge - 1]
+			caller := call.caller_sym
+			previous := service_context_state(p, analysis, caller)
+			uses_context := state.used && !previous.used
+			calls_indirect := state.indirect && !previous.indirect
+			if !uses_context && !calls_indirect do continue
+			if uses_context do service_context_use(p, analysis, caller, call.file_index, call.tok)
+			if calls_indirect {
+				if caller < analysis.base_count {
+					p.symbols[caller].calls_indirect_ctx = true
+				} else {
+					analysis.contexts[caller - analysis.base_count].indirect = true
+				}
+			}
+			if collections.array_append(&queue, caller) != .None do return false
+		}
+	}
+	return true
+}
+
+@(private)
+service_analysis_publish :: proc(p: ^Program, pending: ^Service_Pending_Plan) {
+	analysis := pending.analysis
+	if analysis == nil do return
+	for _, index in pending.plan.variants {
+		slot := analysis.slots[index]
+		if slot < analysis.base_count do continue
+		target := service_instance_symbol(p, Service_Variant_Id(index + 1))
+		state := service_context_state(p, analysis, slot)
+		symbol := &p.symbols[target]
+		symbol.uses_context = state.used
+		symbol.calls_indirect_ctx = state.indirect
+		symbol.kind_data.procedure.context_use_file = state.file
+		symbol.kind_data.procedure.context_use_tok = state.token
+		symbol.marks = (symbol.marks & ~SYMBOL_MARK_SHARED_CALLEE) | (state.marks & SYMBOL_MARK_SHARED_CALLEE)
+		if len(analysis.effects) != 0 do p.contract_effects[target] = analysis.effects[slot]
+	}
+}
