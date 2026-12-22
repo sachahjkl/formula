@@ -104,6 +104,14 @@ the capacity of the object table. Descriptors add objects during emission;
 growing exactly to the current count copies the entire index each time.
 
 - **Types are interned.** `type_intern_table` (`checker/types.fm`) holds one `Type_Id` for each shape of a structural type: a pointer, a slice, an array, a procedure type, a `#simd`. A comparison of types is a comparison of integers.
+  The index doubles before a new entry takes its load above half. A bounded linear probe uses the insertion hash.
+  Rebuilding the index copies hashes and IDs only. Type layout can change after insertion. No rebuild moves a type or assigns an ID.
+  A worker reads its copy of the index with acquire loads. The writer publishes each ID after the hash and type are ready.
+  On a miss, a worker that can intern checks the current parent index again under the type lock.
+  A dedicated growing arena keeps old arrays readable until program destruction. A reset of checker scratch memory cannot discard them.
+  Only the owner grows this arena. During a wave the parent lock covers the second probe, growth and publication.
+  Workers that cannot publish either record pending types or request a serial retry.
+  Each allocation clears the entries, even on reused memory. A failed allocation stops compilation through `program_table_refused` before the index changes.
 - **Polymorphic instances are interned by their key**: the template, the type arguments and the value arguments (`poly_cache_lookup_full`, `checker/poly.fm`). One key gives one instance. A string argument is the index of its entry in the table of strings of the program, which deduplicates by content; the mangled name holds the hash of the content, not the index ([../features/string_value_parameters.md](../features/string_value_parameters.md)).
 - **An instance is a symbol with its own copy of the tree** of its template (`clone_subtree_for_expand`), with its own facts of nodes. Two instances share no facts.
   Reuse the template node count across macro calls, just as for polymorphic procedures. Each call still copies the tree before checking it.

@@ -1,0 +1,201 @@
+#module checker_type_intern
+
+#import "formula:checker"
+#import "std:memory"
+#import "std:os"
+#import "std:threads"
+#import "std:testing"
+
+@(test)
+test_structural_type_growth :: proc(test: ^testing.T) {
+	arena, reserved := os.arena_reserve(1 << 28)
+	if !testing.expect(test, reserved, "Reserve the compiler arena") do return
+	defer os.arena_release(arena)
+	program, created := checker.program_create(&arena)
+	if !testing.expect(test, created, "Create the compiler program") do return
+	defer checker.program_destroy(&program)
+
+	signature := checker.type_add(&program)
+	program.types[signature] = {kind = .Proc, layout_done = true}
+	closure := checker.type_closure_from_proc(&program, signature)
+	worker  := program
+	worker.parallel_mode  = true
+	worker.parent_program = &program
+	worker.allow_parallel_type_lock = true
+	initial := len(program.type_intern_table)
+	first   := program.type_count
+
+	for index in u32(0)..<4096 {
+		id := checker.type_array(&worker, checker.TYPE_U8, index + 1)
+		testing.expect_value(test, u32(id), first + index)
+		if !testing.expect(test, len(program.type_intern_table) >= 2 * (int(index) + 2), "Keep the index at most half full") do return
+	}
+
+	testing.expect(test, len(program.type_intern_table) >= 4 * initial, "Grow several times during one wave")
+
+	for index in u32(0)..<4096 {
+		testing.expect_value(test, u32(checker.type_array(&worker, checker.TYPE_U8, index + 1)), first + index)
+		testing.expect_value(test, u32(checker.type_array(&program, checker.TYPE_U8, index + 1)), first + index)
+	}
+
+	testing.expect_value(test, checker.type_closure_from_proc(&program, signature), closure)
+	testing.expect_value(test, program.type_count, first + 4096)
+	testing.expect(test, !worker.parallel_abort, "Find new types through the parent index")
+}
+
+@(test)
+test_full_probe :: proc(test: ^testing.T) {
+	// All hashes start in the last slot. Two distinct types have the same hash.
+	table: [4]checker.Type_Intern_Entry
+	checker.type_intern_place(table[:], 3, checker.TYPE_U8)
+	checker.type_intern_place(table[:], 7, checker.TYPE_U16)
+	checker.type_intern_place(table[:], 3, checker.TYPE_U32)
+	checker.type_intern_place(table[:], 11, checker.TYPE_U64)
+	step := 0
+	testing.expect_value(test, checker.type_intern_next(table[:], 3, &step), checker.TYPE_U8)
+	testing.expect_value(test, checker.type_intern_next(table[:], 3, &step), checker.TYPE_U32)
+	testing.expect_value(test, checker.type_intern_next(table[:], 3, &step), checker.TYPE_INVALID)
+	testing.expect_value(test, step, len(table))
+	step = 0
+	testing.expect_value(test, checker.type_intern_next(table[:], 15, &step), checker.TYPE_INVALID)
+	testing.expect_value(test, step, len(table))
+}
+
+WORKERS :: 4
+ARRAYS :: 1024
+
+Intern_Worker :: struct {
+	program:  checker.Program,
+	readers:  ^Atomic(u32),
+	index:    int,
+	ids:      [ARRAYS]checker.Type_Id,
+	peer:     checker.Type_Id,
+	deadline: i64,
+}
+
+wait_for_worker :: proc(deadline: i64) {
+	now := os.monotonic_nanoseconds()
+	if now < 0 || now >= deadline do panic("type interning worker missed the deadline")
+	threads.yield()
+}
+
+intern_arrays :: proc(data: rawptr) {
+	worker  := (^Intern_Worker)(data)
+	program := &worker.program
+	worker.ids[worker.index] = checker.type_array(program, checker.TYPE_U8, u32(worker.index + 1))
+	// A miss must not take the parent lock. Wait for the peer's release store.
+	program.allow_parallel_type_lock = false
+	peer_length := u32((worker.index + 1) % WORKERS + 1)
+
+	for {
+		program.parallel_abort = false
+		worker.peer = checker.type_array(program, checker.TYPE_U8, peer_length)
+		if worker.peer != checker.TYPE_INVALID do break
+		wait_for_worker(worker.deadline)
+	}
+
+	if program.types[worker.peer].size != peer_length do panic("worker read an incomplete array type")
+	// Keep the initial index current until every worker has published its first type.
+	worker.readers.add(1, .Release)
+
+	for worker.readers.load(.Acquire) < WORKERS do wait_for_worker(worker.deadline)
+
+	program.allow_parallel_type_lock = true
+
+	for index in WORKERS..<ARRAYS {
+		worker.ids[index] = checker.type_array(program, checker.TYPE_U8, u32(index + 1))
+	}
+}
+
+@(test)
+test_concurrent_growth :: proc(test: ^testing.T) {
+	arena, reserved := os.arena_reserve(1 << 28)
+	if !testing.expect(test, reserved, "Reserve the compiler arena") do return
+	defer os.arena_release(arena)
+	program, created := checker.program_create(&arena)
+	if !testing.expect(test, created, "Create the compiler program") do return
+	defer checker.program_destroy(&program)
+	checker.type_intern_grow(&program)
+	initial       := len(program.type_intern_table)
+	initial_bytes := program.type_intern_arena.total_allocated
+	first         := program.type_count
+	workers, allocated := memory.arena_allocate_slice(&arena, Intern_Worker, WORKERS)
+	if !testing.expect(test, allocated, "Allocate worker copies") do return
+	readers: Atomic(u32)
+	handles: [WORKERS]^threads.Thread
+	deadline := os.monotonic_nanoseconds() + 10_000_000_000
+
+	// Finish every copy before the first writer can change the parent.
+	for index in 0..<WORKERS {
+		worker        := &workers[index]
+		worker.program = program
+		worker.program.parallel_mode  = true
+		worker.program.parent_program = &program
+		worker.program.allow_parallel_type_lock = true
+		worker.index    = index
+		worker.readers  = &readers
+		worker.deadline = deadline
+	}
+
+	for index in 0..<WORKERS {
+		handles[index] = threads.create_and_start_with_data(rawptr(&workers[index]), intern_arrays)
+		if handles[index] == nil do panic("cannot start type interning worker")
+	}
+
+	for handle in handles {
+		for !threads.is_done(handle) do wait_for_worker(deadline)
+
+		threads.destroy(handle)
+	}
+
+	testing.expect_value(test, program.type_count, first + ARRAYS)
+	testing.expect_value(test, program.type_intern_count, ARRAYS)
+	testing.expect(test, len(program.type_intern_table) >= initial * 4, "Grow the parent index several times")
+
+	for index in 0..<WORKERS {
+		worker := &workers[index]
+		testing.expect_value(test, len(worker.program.type_intern_table), initial)
+		testing.expect_value(test, worker.program.type_intern_count, 0)
+		testing.expect_value(test, worker.program.type_intern_arena.total_allocated, initial_bytes)
+		testing.expect(test, !worker.program.parallel_abort, "Read the peer without a locked retry")
+		peer := (index + 1) % WORKERS
+		testing.expect_value(test, worker.peer, workers[peer].ids[peer])
+	}
+
+	for index in 0..<ARRAYS {
+		id := checker.type_array(&program, checker.TYPE_U8, u32(index + 1))
+		if index < WORKERS {
+			testing.expect_value(test, workers[index].ids[index], id)
+		} else {
+			for worker in 0..<WORKERS do testing.expect_value(test, workers[worker].ids[index], id)
+		}
+	}
+
+	testing.expect_value(test, program.type_count, first + ARRAYS)
+}
+
+@(test)
+test_index_allocation :: proc(test: ^testing.T) {
+	// The first chunk fits. The next one must fail even if the buffer is aligned.
+	storage: [4608]u8
+	memory.bytes_fill(storage[:], 0xA5)
+	fixed   := memory.arena_make(storage[:])
+	program := checker.Program {type_intern_arena = memory.growing_arena_make(memory.fixed_arena_allocator(&fixed))}
+	defer memory.growing_arena_destroy(&program.type_intern_arena)
+	checker.type_intern_grow(&program)
+
+	for index in 0..<len(program.type_intern_table) {
+		entry := &program.type_intern_table[index]
+		testing.expect_value(test, entry.id.load(.Acquire), u32(0))
+		testing.expect_value(test, entry.hash, u32(0))
+	}
+
+	for index in 0..<len(program.type_intern_table) / 2 {
+		checker.type_intern_insert(&program, u32(index), checker.Type_Id(index + 1))
+	}
+
+	owner := &program
+	testing.expect_trap(test, proc [owner]() {
+			checker.type_intern_insert(owner, 999, checker.Type_Id(1000))
+		}, "the system refused memory to the table of types", {procedure = "program_table_refused"})
+}
