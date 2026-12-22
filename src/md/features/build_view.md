@@ -37,6 +37,12 @@ its addresses and diagnostics never describe the original executable.
 
 The nonblocking boundary is `draw`. A tick reads the completion flag and submits work.
 Keep `finish_work` outside this boundary: it waits for the worker during shutdown.
+
+An embedded build borrows both paths from the text fields. Disable edits from submission
+until the worker finishes, even if the dashboard closes and reopens. Destroy the fields
+only after the worker stops. Copy both paths into the report allocator so later edits
+cannot change the recorded inputs. The inspector imposes no path length limit.
+
 The Linux monotonic clock reads `CLOCK_MONOTONIC` with the `clock_gettime` syscall.
 This keeps the frame's clock read independent of the mutable Linux import table.
 

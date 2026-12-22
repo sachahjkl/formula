@@ -5,9 +5,7 @@ source_model :: #import "std:lang/source"
 #import "../checker"
 #import "../commands"
 #import "../ir"
-#import "../structured"
 #import "../trace"
-#import "std:bytes"
 #import "std:collections"
 #import "std:format"
 #import "std:devenv/history"
@@ -46,64 +44,6 @@ graph_error :: proc(data: rawptr, record: ^trace.Record) {
 	line := error.subject
 	if end := strings.index_any(line, "\r\n"); end >= 0 do line = line[:end]
 	failure.message = strings.concatenate({error.detail, line}, failure.allocator) or_else "Graph check failed."
-}
-
-@(private = "file")
-graph_checkpoint :: proc(job: ^Worker, data: []u8) -> ^Checkpoint {
-	allocator := job.session.history.allocator
-	parent    := job.session.current
-	replacement: ^Checkpoint
-	parent_address: blake3.Digest
-	if parent != nil do parent_address = parent.revision.address
-	if job.request.action == .Amend {
-		replacement    = parent
-		parent_address = replacement.revision.parent
-		parent         = replacement.parent
-	}
-	snapshot     := structured.snapshot_digest(data)
-	address      := structured.revision_digest(parent_address, snapshot)
-	entry, found := collections.map_get(&job.checkpoints, address)
-	if found {
-		if entry == replacement do return entry
-		if replacement != nil && entry.parent != nil do return nil
-	} else {
-		copy_data := bytes.clone(data, allocator) or_else nil
-		if len(copy_data) == 0 do return nil
-		revision := structured.Revision {.address, parent = parent_address, .snapshot}
-		pin      := blake3.digest_hex(blake3.hash_bytes(data))
-		entry     = memory.new_clone(Checkpoint {.revision, data = copy_data, .pin}, allocator) or_else nil
-		if entry == nil do return nil
-		job.checkpoints.allocator = allocator
-		if collections.map_set(&job.checkpoints, address, entry) != .None do return nil
-	}
-	if entry.parent == nil {
-		// An amendment leaves the replaced bytes in the index, but gives up their number.
-		if replacement != nil {
-			entry.number = replacement.number
-		} else {
-			job.session.count += 1
-			entry.number       = job.session.count
-		}
-	}
-	if replacement != nil && parent != nil {
-		// The old address remains retrievable, but must not appear as a second branch.
-		link := &parent.first
-
-		for link^ != nil && link^ != replacement do link = &link^.sibling
-
-		if link^ == replacement do link^ = replacement.sibling
-		replacement.parent  = nil
-		replacement.sibling = nil
-	}
-	if parent != nil {
-		if entry.parent == nil {
-			entry.parent  = parent
-			entry.sibling = parent.first
-			parent.first  = entry
-		}
-		parent.preferred = entry
-	}
-	return entry
 }
 
 @(private = "file")
@@ -463,7 +403,7 @@ release_graph_views :: proc(job: ^Worker) {
 	job.view  = {}
 }
 
-@(private = "file")
+@(private)
 release_graphs :: proc(job: ^Worker) {
 	for &slot in job.views {
 		slot.state        = nil
@@ -497,19 +437,7 @@ update_graph :: proc(job: ^Worker, scratch: Allocator) -> string {
 	editing   := splicing || request.action == .Rename || request.action == .Replace
 	recording := request.action == .Commit || request.action == .Amend
 	restoring := request.action == .Load && job.resume_draft
-	if restoring && !job.in_place do return "Open the database in place to resume a draft."
-	if job.in_place {
-		if request.action == .Load && job.session.current != nil do return "A database is already open."
-		if recording && job.publication_error != "" do return job.publication_error
-		if job.output != "" do return "Open the database without an output path."
-		if request.action == .Save || request.action == .Branch do return "Use Commit or Amend to publish to the open database."
-		if request.action == .Commit && request.description == "" do return "Enter a change description."
-	}
-	if request.action == .Operator || request.action == .Idle do return "Unsupported graph action."
-	if job.saved != nil && (editing || recording || request.action == .Save) do return "Copy saved. This session is now read-only."
-	if recording && !job.dirty do return "No pending changes."
-	if request.action == .Amend && !job.can_amend do return "Select a change without descendants to amend it."
-	if job.dirty && (request.action == .Branch || request.action == .Save) do return "Commit or undo the working changes first."
+	if error := validate_graph_request(job, editing, recording, restoring); error != "" do return error
 	if request.action == .Save {
 		entry, data, loaded := graph_input(job, scratch)
 		if !loaded do return "Revision unavailable or corrupt."
@@ -796,42 +724,24 @@ update_graph :: proc(job: ^Worker, scratch: Allocator) -> string {
 		if !reuse_code do bank.code_limit = 2 * code_storage.total_allocated
 	}
 	if restoring && !select_pending(&view, restored.target) do return "The saved field has no editable target."
-	digest: blake3.Digest
-	candidate := state.graph
-	publication: memory.Arena
-	defer commands.command_arena_release(&publication)
-	if recording && job.in_place {
-		candidate, checked = checker.working_candidate(&state.graph, &job.publications, job.syntax_digest)
-		if !checked do return "Cannot verify the current database. Check the file and retry."
-	}
 	if recording {
-		publication, checked = commands.command_arena_reserve()
-		if !checked do return "Cannot reserve publication storage."
-		data, checked = encode_draft(job, history.applied(&draft), &indexes.base.index, candidate, streams, &publication, &digest if job.in_place else nil)
-		if !checked do return "Cannot replay the working changes as one revision. The draft is still open."
+		if error := record_graph(job, state, streams); error != "" do return error
+
+		// The display owns its text. Keep its code arena live across the next checkout.
+		accepted        = true
+		job.displayed   = target
+		slot.code_owner = code_owner
+		return publish_view(job, view, scratch)
 	}
 	if job.in_place {
-		if recording {
-			error, blocked := publication_failure(job, state, data, digest, true)
-			if blocked {
-				release_history(job)
-				job.publication_error = error
-				job.draft.blocked     = error
-			}
-			if error != "" do return error
-			release_history(job)
-			job.digest        = blake3.digest_hex(digest)
-			job.syntax_digest = string(job.digest[:])
-			job.draft_saved   = false
-			if request.action == .Commit do entry.number += 1
-		} else if request.action == .Load {
+		if request.action == .Load {
 			job.draft_saved = restoring
 			job.restored_description = restored.description
 			job.restored_field       = field
 			_ = copy(job.digest[:], transmute([]u8) job.syntax_digest)
 			entry.number = 1
 		}
-	} else if entry == nil || recording {
+	} else if entry == nil {
 		entry = graph_checkpoint(job, data)
 		if entry == nil do return "Cannot keep the graph revision."
 	} else if checkout && request.action == .Undo {
@@ -867,18 +777,7 @@ update_graph :: proc(job: ^Worker, scratch: Allocator) -> string {
 	job.working       = draft
 	job.dirty         = history.dirty(&draft)
 	job.draft_redo    = history.can_redo(&draft)
-	job.can_amend     = entry.revision.parent != (blake3.Digest {}) && entry.revision.second_parent == (blake3.Digest {}) && entry.first == nil
-	if job.in_place {
-		head         := &state.graph.head
-		job.can_amend = recording || (head.change.id != (blake3.Digest {}) && head.revision.second_parent == (blake3.Digest {}))
-	} else do job.digest = entry.pin
-	if recording {
-		job.restored_description = ""
-		job.restored_field       = {}
-		release_graphs(job)
-	}
-	entry.analysis.status   = "Check passed"
-	job.session.current     = entry
+	select_graph_revision(job, entry, state, false)
 	job.session.graph_root  = root
 	job.session.splice_mode = mode
 	return publish_view(job, view, scratch)

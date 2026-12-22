@@ -331,11 +331,16 @@ With an output path, keep session-local checkpoints and leave the input untouche
 With `source open --in-place`, require an authenticated FMDB without an output path.
 Show a change description field while the working copy is dirty. Commit requires a description.
 Amend can retain the current description. Clear the field only after successful publication.
+Keep Undo and Redo at fixed positions as the draft changes. A second Redo click must never activate Amend.
+Reserve the publication controls even when a clean draft disables them.
 Show the new whole-file pin in Details and print it on publication so the owner can reopen the database.
 Undo and Redo in this mode move only inside the draft. Never turn navigation into a database write.
 On the worker, prepare the complete suffix against the pinned bytes. Check the replay before taking the file lock.
 Use the storage transaction to compare the original bytes under the lock and append only that suffix.
 Prepare every required allocation before publication. Leave the draft usable after a failed comparison or write.
+Finish recording on a separate path from accepting a gesture. Validate the applied prefix before linking a checkpoint or writing the database.
+Only success installs the revision, pin and prepared display. No fallible history edit follows publication.
+On conflict or required recovery, invalidate cached history and block further writes. Keep the displayed rows, cursor and Redo path.
 Keep only the active base in memory. Load the next base from the new trusted pin when the next edit needs it.
 An amendment after restart must find its logical parent through the verified operation chain.
 Save draft records the checked gestures, cursor, description and incomplete field in the same file.
