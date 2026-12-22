@@ -405,17 +405,13 @@ poly_hash_key :: proc(template_sym: u32, is_proc: bool, args: []Type_Id, is_val:
 	return hash_finalize_u32(h)
 }
 
-poly_cache_lookup_full :: proc(p: ^Program, template_sym: u32, is_proc: bool, args: []Type_Id, is_val: []bool, vals: []i64) -> (result_id: u32, found: bool) {
-	h    := poly_hash_key(template_sym, is_proc, args, is_val, vals)
-	mask := POLY_HASH_BUCKETS - 1
-	slot := h & mask
+poly_index_slot :: proc(p: ^Program, buckets: []u32, template_sym: u32, is_proc: bool, args: []Type_Id, is_val: []bool, vals: []i64) -> int {
+	mask := len(buckets) - 1
+	slot := int(poly_hash_key(template_sym, is_proc, args, is_val, vals)) & mask
 
-	for {
-		entry := p.poly_hash_table[slot]
-		if entry == 0 {
-			if p.parallel_mode && !p.parallel_abort && p.pass4_ast_edits != nil do p.pass4_ast_edits.instance_miss = slot + 1
-			return 0, false
-		}
+	for _ in 0..<len(buckets) {
+		entry := buckets[slot]
+		if entry == 0 do return slot
 		inst := &p.poly_instances[entry - 1]
 		if inst.template_sym == template_sym && inst.is_proc == is_proc && int(inst.arg_count) == len(args) {
 			same := true
@@ -428,47 +424,89 @@ poly_cache_lookup_full :: proc(p: ^Program, template_sym: u32, is_proc: bool, ar
 				}
 			}
 
-			if same do return inst.result_id, true
+			if same do return slot
 		}
 		slot = (slot + 1) & mask
 	}
 
+	return -1
+}
+
+poly_index_grow :: proc(p: ^Program) -> bool {
+	count   := max(64, 2 * len(p.poly_hash_table))
+	bytes   := memory.arena_allocate_bytes(p.arena, count * size_of(u32), align_of(u32)) or_return
+	buckets := ([^]u32)(raw_data(bytes))[:count]
+
+	for instance, index in p.poly_instances[:p.poly_instance_count] {
+		first := instance.first_arg
+		end   := first + instance.arg_count
+		slot := poly_index_slot(p, buckets, instance.template_sym, instance.is_proc,
+			p.poly_type_args[first:end], p.poly_arg_is_val[first:end], p.poly_arg_vals[first:end])
+		if slot < 0 || buckets[slot] != 0 do return false
+		buckets[slot] = u32(index) + 1
+	}
+
+	p.poly_hash_table = buckets
+	return true
+}
+
+poly_cache_lookup_full :: proc(p: ^Program, template_sym: u32, is_proc: bool, args: []Type_Id, is_val: []bool, vals: []i64) -> (result_id: u32, found: bool) {
+	slot := poly_index_slot(p, p.poly_hash_table, template_sym, is_proc, args, is_val, vals)
+	if slot < 0 do return 0, false
+	entry := p.poly_hash_table[slot]
+	if entry != 0 do return p.poly_instances[entry - 1].result_id, true
+	if p.parallel_mode && !p.parallel_abort && p.pass4_ast_edits != nil {
+		p.pass4_ast_edits.instance_miss = {buckets = len(p.poly_hash_table), .slot}
+	}
 	return 0, false
 }
 
 poly_cache_insert_full :: proc(p: ^Program, template_sym: u32, is_proc: bool, args: []Type_Id, is_val: []bool, vals: []i64, result_id: u32) -> u32 {
-	first_arg := p.poly_type_arg_count
+	if p.table_full do return 0
+	if p.parallel_mode {
+		p.parallel_abort = true
+		return 0
+	}
+	if int(p.poly_instance_count) >= len(p.poly_instances) {
+		program_table_report_full(p, .Poly_Instances, len(p.poly_instances))
+		return 0
+	}
+	if int(p.poly_instance_count) + 1 >= len(p.poly_hash_table) / 2 && !poly_index_grow(p) {
+		p.table_full = true
+		program_error(p, p.place_file, p.place_token, "the compiler cannot grow the polymorphic instance index", "E8002")
+		return 0
+	}
+	slot := poly_index_slot(p, p.poly_hash_table, template_sym, is_proc, args, is_val, vals)
+	if slot < 0 {
+		p.table_full = true
+		program_error(p, p.place_file, p.place_token, "the polymorphic instance index has no free slot", "E8002")
+		return 0
+	}
+	entry := p.poly_hash_table[slot]
+	if entry != 0 do return p.poly_instances[entry - 1].first_arg
+
+	program_table_commit_range(p, .Poly_Instances, 0, int(p.poly_instance_count) + 1)
+	if p.table_full do return 0
+	first_arg, added := poly_arguments_add(p, u32(len(args)))
+	if !added do return 0
 
 	for i in 0..<len(args) {
-		if int(p.poly_type_arg_count) < len(p.poly_type_args) {
-			arg := poly_arg_add(p)
-			p.poly_type_args[arg]  = args[i]
-			p.poly_arg_is_val[arg] = is_val[i]
-			p.poly_arg_vals[arg]   = vals[i]
-		}
+		arg := int(first_arg) + i
+		p.poly_type_args[arg]  = args[i]
+		p.poly_arg_is_val[arg] = is_val[i]
+		p.poly_arg_vals[arg]   = vals[i]
 	}
 
-	if int(p.poly_instance_count) < len(p.poly_instances) {
-		idx := program_table_add(p, .Poly_Instances, &p.poly_instance_count)
-		p.poly_instances[idx] = Poly_Instance {
-			.template_sym,
-			.first_arg,
-			arg_count = u32(len(args)),
-			.result_id,
-			.is_proc,
-		}
-		h    := poly_hash_key(template_sym, is_proc, args, is_val, vals)
-		mask := POLY_HASH_BUCKETS - 1
-		slot := h & mask
-
-		for step := u32(0); step < POLY_HASH_BUCKETS; step += 1 {
-			if p.poly_hash_table[slot] == 0 {
-				p.poly_hash_table[slot] = idx + 1
-				break
-			}
-			slot = (slot + 1) & mask
-		}
+	idx := p.poly_instance_count
+	p.poly_instances[idx] = Poly_Instance {
+		.template_sym,
+		.first_arg,
+		arg_count = u32(len(args)),
+		.result_id,
+		.is_proc,
 	}
+	p.poly_instance_count  += 1
+	p.poly_hash_table[slot] = idx + 1
 	return first_arg
 }
 
@@ -695,6 +733,7 @@ instantiate_record :: proc(p: ^Program, template_sym: u32, args: []Type_Id, is_v
 	tk  := Type_Kind.Struct
 	if tdecl.kind == .Decl_Union do tk = .Union
 	first_arg := poly_cache_insert_full(p, template_sym, false, args, is_val, vals, u32(tid))
+	if p.table_full do return TYPE_INVALID
 	p.types[tid] = Type_Info {
 		kind = tk,
 		declaration = type_declaration_create(p, {
@@ -804,6 +843,7 @@ instantiate_poly_struct :: proc(p: ^Program, template_sym: u32, args: []Type_Id,
 	tk  := Type_Kind.Struct
 	if tdecl.kind == .Decl_Union do tk = .Union
 	first_arg := poly_cache_insert(p, template_sym, false, args, u32(tid))
+	if p.table_full do return TYPE_INVALID
 	p.types[tid] = Type_Info {
 		kind = tk,
 		declaration = type_declaration_create(p, {
@@ -2347,6 +2387,7 @@ instantiate_poly_proc :: proc(bc: ^Body_Checker, template_sym: u32, call_node: u
 	instance: Probe_Instance
 	cache_procedure(p, &instance, template_sym, key_types[:ordered_count], new_sid)
 	defer p.probe_instance = instance.previous
+	if p.table_full do return 0, false
 	check_proc_defaults(p, new_sid)
 
 	if inst_tdecl.c != parser.NO_NODE {
@@ -2541,6 +2582,7 @@ instantiate_poly_proc_from_type :: proc(bc: ^Body_Checker, template_sym: u32, ex
 	instance: Probe_Instance
 	cache_procedure(p, &instance, template_sym, key_types[:ordered_count], new_sid)
 	defer p.probe_instance = instance.previous
+	if p.table_full do return 0, false
 	if inst_tdecl.c != parser.NO_NODE {
 		p.symbols[new_sid].kind_data.procedure.first_local = p.local_count
 		inst_bc: Body_Checker = ---
@@ -3909,22 +3951,22 @@ resolve_bake_arguments :: proc(p: ^Program, bc: ^Body_Checker, file_index: File_
 	}
 	procedure_signature_set_declaration(p, inst_proc_type, new_sid)
 
-	first_arg := p.poly_type_arg_count
+	first_arg, added := poly_arguments_add(p, baked_count)
+	if !added do return 0, false
+	arg := first_arg
 
 	for i in u32(0)..<tparam_count {
 		if (baked_mask & (u32(1) << i)) == 0 do continue
-		if int(p.poly_type_arg_count) < len(p.poly_type_args) {
-			arg := poly_arg_add(p)
-			if baked_is_proc[i] {
-				p.poly_type_args[arg]  = TYPE_INVALID
-				p.poly_arg_is_val[arg] = true
-				p.poly_arg_vals[arg]   = i64(baked_proc_sym[i])
-			} else {
-				p.poly_type_args[arg]  = param_types[i]
-				p.poly_arg_is_val[arg] = false
-				p.poly_arg_vals[arg]   = i64(baked_comptime_id[i])
-			}
+		if baked_is_proc[i] {
+			p.poly_type_args[arg]  = TYPE_INVALID
+			p.poly_arg_is_val[arg] = true
+			p.poly_arg_vals[arg]   = i64(baked_proc_sym[i])
+		} else {
+			p.poly_type_args[arg]  = param_types[i]
+			p.poly_arg_is_val[arg] = false
+			p.poly_arg_vals[arg]   = i64(baked_comptime_id[i])
 		}
+		arg += 1
 	}
 
 	_ = program_table_add(p, .Bake_Instances, &p.bake_instance_count)

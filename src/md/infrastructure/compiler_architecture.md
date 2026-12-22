@@ -113,6 +113,11 @@ growing exactly to the current count copies the entire index each time.
   Workers that cannot publish either record pending types or request a serial retry.
   Each allocation clears the entries, even on reused memory. A failed allocation stops compilation through `program_table_refused` before the index changes.
 - **Polymorphic instances are interned by their key**: the template, the type arguments and the value arguments (`poly_cache_lookup_full`, `checker/poly.fm`). One key gives one instance. A string argument is the index of its entry in the table of strings of the program, which deduplicates by content; the mangled name holds the hash of the content, not the index ([../features/string_value_parameters.md](../features/string_value_parameters.md)).
+  The serial checker reserves a whole argument list and an instance before publishing either. Baked procedures share the argument tables.
+  Double the index before it reaches half occupancy. Rebuild it from permanent keys and publish it only after every key fits.
+  Bound each probe by the bucket count. Workers record the empty slot and bucket count on a miss.
+  A changed count or an occupied slot permits a retry. Only a full key comparison establishes identity.
+  Procedure probes for `#compiles` keep their recursive bindings private.
 - **An instance is a symbol with its own copy of the tree** of its template (`clone_subtree_for_expand`), with its own facts of nodes. Two instances share no facts.
   Reuse the template node count across macro calls, just as for polymorphic procedures. Each call still copies the tree before checking it.
   Keep the copy cursor in one walk record. The next sibling follows the complete subtree, including its attribute metadata.
