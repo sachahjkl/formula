@@ -1364,6 +1364,42 @@ six rebuilds in each run. Across 36 samples per version the median fell from
 261.94 to 258.31 ms. The body pass took 125.08 / 121.96 ms. Median user instructions
 per run, including setup, fell from 17.041 to 16.768 billion.
 
+### Checked field comparisons in compile-time loops
+
+On the fixed 615-file corpus, six instrumented checks of `a6d17fce` saw 2,736 conditions per check.
+The 1,316 equalities took 0.60 ms to check and 0.82 ms to evaluate.
+Caching previous booleans reused 884 results but added 116,728 bytes to the index.
+We removed that cache. The checker now compares current operands directly in 1,188 conditions.
+The index grew by eight bytes for the counter. Full specialization replays stayed at 86.
+At 16 threads, 1,268 bodies still needed serial checks.
+
+Run the candidate, baseline, baseline and candidate in that order. Each run has six pairs per thread count.
+Use the median of twelve indexed builds per version and thread count.
+
+| Indexed Perf, median ms | 1 thread before / after | 16 threads before / after |
+| --- | ---: | ---: |
+| Rebuild the editor index separately | 258.78 / 258.10 | 256.57 / 256.70 |
+| Body pass | 116.05 / 115.58 | 75.66 / 75.69 |
+| All checks | 179.16 / 178.69 | 111.50 / 111.42 |
+| Load, check and generate | 1411.55 / 1414.41 | 298.79 / 300.52 |
+| Complete report | 1660.63 / 1663.63 | 569.01 / 570.06 |
+
+The CLI has no previous index. Six balanced rounds gave these median wall times:
+
+| CLI, median ms | 1 thread before / after | 16 threads before / after |
+| --- | ---: | ---: |
+| Text | 1434 / 1480.5 | 299.5 / 299 |
+| FMDB | 1628 / 1567 | 313.5 / 312 |
+
+All 96 measured Perf builds and 48 CLI builds matched their respective executable references.
+All 26 JSON diagnostics matched at both thread counts across the two versions.
+
+In reverse order, checks took 178.95 / 178.63 ms at one thread and 112.03 / 111.44 ms at 16 threads.
+The complete report at 16 threads took 571.05 / 568.52 ms. Its change reversed sign between runs.
+Across 36 isolated index rebuilds per version, the median changed from 258.31 to 258.23 ms.
+The median instruction count per six-rebuild run fell from 16.768 to 16.743 billion.
+These measurements show no consistent gain for the complete build.
+
 ### Moving a procedure between compiler modules
 
 Freeze `src/driver` on Linux amd64 with `--release --portable --database`. Use a separate copy for each trial.

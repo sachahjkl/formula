@@ -673,7 +673,12 @@ serial walk can evaluate constants between visits.
     An edited template or an incompatible binding selects ordinary checking.
   - A previous iteration count can schedule private copies for a leading compile-time loop in a specialization.
     Build the copies from current syntax. Validate the loop identity and actual count before consuming them.
-    Recompute all field bindings, notes and conditions. Only the coordinator assigns the generated file number.
+    Recompute field bindings and notes. Only the coordinator assigns the generated file number.
+    Reuse the checked operands of field comparisons inside each specialization. Validate the current
+    annotations before comparing two names or type identities. The type checker has already resolved
+    both operands and reported any errors. Keep the ordinary evaluator for other expressions.
+    Storing a previous boolean would require validating two previous operands on every replay.
+    Comparing the current operands directly costs less and avoids retaining names in the index.
     A changed count or missing copy uses the ordinary unrolling path.
     Nested loops use the enclosing iteration and the loop node in its private copy to identify the request.
     A mismatch discards that subtree. Never carry member descriptors or generated file numbers between checks.
