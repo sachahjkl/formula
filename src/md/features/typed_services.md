@@ -131,6 +131,9 @@ An opaque callee cannot prove that the argument stays local. A scalar field read
 
 Reuse existing OS and allocator operations. Keep platform details in system files.
 Tests own their state and allocators. No test consults real time or a host file as a fallback.
+Expose generated and recorded test bytes through the same reader. Preserve unused bytes of each generated word
+across short reads. Record request boundaries as well as output bytes so replay can detect changed buffering.
+Finite recordings end at EOF. Never fill a missing suffix from a generator or a host entropy source.
 
 ```formula
 @(test)
