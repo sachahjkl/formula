@@ -420,6 +420,27 @@ The native decoder fills compiler slots directly. There is no separate whole-tre
 The intervals exclude the initial file read. A live session already owns the decoded graph.
 Keep both integrity checks when optimizing the node reader.
 
+For tokens with implicit identities, a forward gap and a length below 15 share a byte.
+Their sum fits in a byte. Check it against the remaining source before adding it to the previous end.
+Keep the extended decoder for backward positions, explicit identities and longer spans.
+
+On the 682-file driver at `6d0556e8`, run the six permutations of text, original FMDB and short-token FMDB.
+Use Linux AMD64 release compilers, debug output and `--cache never`. Pin one thread to CPU 6 and sixteen to CPUs 0–15.
+All 36 executables matched (SHA-256 `95b3ff14c5fdd37c4bc376fbc3face2260d7d63909d4b075f3669eb6d4f046e9`).
+These medians include competing qualification runs. Build time uses the rounded CLI output.
+
+| Threads | Input | Load (ms) | Build (s) | User instructions (billions) |
+|---:|---|---:|---:|---:|
+| 1 | Text | 283.5 | 3.15 | 9.882 |
+| 1 | Original FMDB | 556 | 3.45 | 11.387 |
+| 1 | Short-token FMDB | 567.5 | 3.90 | 11.362 |
+| 16 | Text | 109.5 | 1.20 | 10.123 |
+| 16 | Original FMDB | 126.5 | 1.25 | 11.623 |
+| 16 | Short-token FMDB | 112.5 | 1.25 | 11.598 |
+
+The short path saved about 24 million instructions per single-thread build.
+It won three of six load comparisons at one thread and five at sixteen. Elapsed time needs a quiet host.
+
 ### Worker measurements
 
 Keep the benchmark opt-in under `formulatool bench-source`. Build a separate release runner to keep the project tool independent of editor imports.
