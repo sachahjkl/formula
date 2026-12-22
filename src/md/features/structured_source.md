@@ -239,6 +239,11 @@ Start by checking the whole affected project. Narrow invalidation only against c
 
 ## Storage and recovery
 
+Select the history input by type. An in-memory catalog borrows byte ranges without calling file operations.
+The allocator and assertion handler remain opaque. Their effects prevent a general no-filesystem guarantee.
+A publication file checks its size and owns each range it reads. Both use the same record and catalog validation.
+A runtime choice based on a nil slice gave memory callers a false path to the host file API.
+
 Use a portable object model that works in a host directory, in an archive and over the Modus store.
 Start with the project's BLAKE3 implementation for object addresses. Specify a distinct domain, schema version and object kind for each encoding.
 Use explicit lengths, integer widths, byte order and canonical ordering. Preserve order where the language observes it.
