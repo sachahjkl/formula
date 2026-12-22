@@ -453,6 +453,9 @@ For distinct renames, alternate full and incremental builds of the same edited g
 Only the incremental build borrows the parent semantic index. Both builds start without a machine-code cache.
 Compare diagnostics, recorded inputs, imports, outgoing call links and executable bytes after timing.
 Report reused semantic answers separately from phase durations. A fast edit alone cannot establish build reuse.
+For a direct integer field return or comparison, reuse only the checked operation and its primitive types.
+Resolve the parameter and direct field again in the current record. A layout change can move the field without changing its type.
+If the field disappears or its type no longer matches, run the ordinary checker.
 
 On the 682-file driver at `194e4274`, the release runner checked 12 distinct renames on a shared Linux AMD64 host.
 Each incremental build reused 73 semantic answers. All 12 comparisons matched, including executable bytes.
