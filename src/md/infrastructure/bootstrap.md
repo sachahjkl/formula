@@ -73,6 +73,10 @@ Generic bodies need explicit discards for `system.call` and two deferred calls t
 Include the font adapter in `modus:trame_host`. Only a run with `TRAME_SOURCE` checks its six collection writes.
 The pinned Git source reader imports the former flat module names. Apply `nix/modus-git-imports.patch`
 to select the nested paths with explicit aliases. Keep the vendor snapshot and the pin unchanged.
+Constant array projections retain the element type in arithmetic. The pinned Intel Wi-Fi code
+uses the resulting `int` constants at four `u64` boundaries. Apply
+`nix/modus-iwl-firmware-u64.patch` to convert the byte and page counts at those boundaries.
+Remove this patch when the pin contains the four conversions.
 Check the patches against the pinned tree. Remove each patch when the pin contains its edits.
 
 - **One checkout supplies both hashes and the reader.** `lexicon.lex` names `sachahjkl/modus`. `formulatool pin-modus <full-git-revision>` checks the revision that Nix returns before it updates `pins.lex`. It keeps the explicit fields and replaces only the commit, Nix archive hash and tree hash. It hashes the Nix store path with `std:vendor` so Formula needs no vendored copy of Modus.

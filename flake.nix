@@ -116,6 +116,7 @@
           ./nix/modus-error-enums.patch
           ./nix/modus-explicit-discards.patch
           ./nix/modus-git-imports.patch
+          ./nix/modus-iwl-firmware-u64.patch
         ];
       };
       FORMULA_LINUX_INTERPRETER = linuxInterpreter;
