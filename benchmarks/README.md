@@ -1400,6 +1400,51 @@ Across 36 isolated index rebuilds per version, the median changed from 258.31 to
 The median instruction count per six-rebuild run fell from 16.768 to 16.743 billion.
 These measurements show no consistent gain for the complete build.
 
+### Reserve array argument flags before parallel checking
+
+Six instrumented checks of `57f033b3` on the same corpus spent 63.85 ms per check in 1,268 serial bodies.
+Group each body by the first worker stop. Times include the entire serial check and nested work.
+
+| First stop | Bodies | Mean total per check, ms |
+| --- | ---: | ---: |
+| Missing procedure instance | 701 | 37.63 |
+| Missing type instance | 10 | 1.37 |
+| Macro expansion | 348 | 16.03 |
+| Array argument flags | 75 | 3.67 |
+| Other | 134 | 5.15 |
+
+A prior file flag lets the coordinator reserve empty storage before workers start.
+Each worker computes the current conversions. Other operations can still stop the same worker.
+First-wave deferrals fell from 1,454 to 1,395. Successful retries fell from 186 to 161.
+Serial checks fell from 1,268 to 1,234. The index occupied 25,710,104 bytes in both versions.
+
+Run the candidate, baseline, baseline and candidate in that order. Each run has six pairs per thread count.
+Use the median of twelve indexed builds per version and thread count.
+
+| Indexed Perf, median ms | 1 thread before / after | 16 threads before / after |
+| --- | ---: | ---: |
+| Rebuild the editor index separately | 258.52 / 257.89 | 256.42 / 256.78 |
+| Body pass | 115.55 / 120.27 | 75.60 / 73.39 |
+| All checks | 178.80 / 186.86 | 111.90 / 109.24 |
+| Load, check and generate | 1413.63 / 1463.70 | 300.83 / 297.18 |
+| Complete report | 1663.23 / 1720.61 | 570.31 / 566.15 |
+
+The CLI has no previous index. Six balanced rounds gave these median wall times:
+
+| CLI, median ms | 1 thread before / after | 16 threads before / after |
+| --- | ---: | ---: |
+| Text | 1482.5 / 1534.5 | 300 / 298.5 |
+| FMDB | 1621 / 1568 | 313 / 313.5 |
+
+All 96 measured Perf builds and 48 CLI builds matched their respective executable references.
+All 26 JSON diagnostics matched at both thread counts across the two versions.
+
+In reverse order, the 16-thread body pass took 75.88 / 73.65 ms and checks took 111.84 / 109.62 ms.
+Compilation took 299.99 / 297.43 ms and the report took 569.06 / 566.16 ms.
+At one thread the reservation is off. The first run's slowdown did not repeat.
+Checks took 178.92 / 178.63 ms and compilation took 1,414.84 / 1,412.20 ms in reverse order.
+Both one-thread runners retired about 285.398 billion user instructions per run.
+
 ### Moving a procedure between compiler modules
 
 Freeze `src/driver` on Linux amd64 with `--release --portable --database`. Use a separate copy for each trial.

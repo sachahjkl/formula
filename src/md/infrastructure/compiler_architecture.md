@@ -735,6 +735,10 @@ serial walk can evaluate constants between visits.
     A worker can borrow its pending type bank before checking its first ordinary body. Convert temporary pointer
     and slice types to roles before reusing that bank. Intern the slice only when the coordinator accepts the result.
 - **Join in symbol order** (`check_bodies_list`). Commit each body's pending types and conversions to `any` at its original position.
+  - Record whether a source file needed array-to-slice argument flags in the last check.
+    Before parallel checking, reserve a zeroed flag array for each matching file that needed one.
+    This hint saves a serial retry on the first conversion. Never copy a conversion from the old check.
+    Each worker owns its body range. Clear its flags on failure with the other node annotations.
   - Only a specialization miss can request a retry. Workers cannot publish an expansion. Leave those bodies for the serial join.
   - Remember the first empty slot of the append-only instance table. If the slot remains empty, the key is still absent.
     An occupied slot only schedules work. A collision cannot supply a result because the worker repeats the full lookup.
