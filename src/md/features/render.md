@@ -6,12 +6,44 @@ substitute a different backend for an explicit choice.
 
 ## Device boundary
 
+The Vulkan binding keeps C size_t unsigned in both structures and allocation callbacks.
+Layout checks alone miss signedness because int and size_t occupy the same space on amd64.
+Convert Formula slice lengths at the driver boundary. Keep shader stage masks separate
+from bit indices: VK_SHADER_STAGE_ALL covers bits 0 through 30 and excludes bit 31.
+
 Follow Trame's split between the frame and the driver. Import drivers explicitly so a
 software program needs neither a loader nor a GPU SDK. Select the driver once per renderer.
 Keep the software rasterizer immediate: it needs no command copy and callers can inspect pixels.
 GPU draws append clipped quads in painter order. Copy borrowed masks and images before
 returning to the caller. A clear starts a new frame and discards earlier commands.
 Accumulate allocation failures and report them at submission, never submit a partial frame.
+
+Each successful Direct3D 12 device creation gives the driver one COM reference, even when
+two renderers share the same adapter. Release that reference after the child objects on
+both initialization failure and normal shutdown. Otherwise each open retains the device.
+
+DXGI exposes adapter capabilities as masks. Formula bit sets name the bit positions,
+so the SDK mask 0x04 maps to position 2. Check each mask against the SDK separately:
+a round trip through the same declaration hides a shifted capability.
+
+Use the Windows LPCWSTR type for optional shared resource names in DXGI and Direct3D.
+A pointer to a signed integer has the same width but rejects the UTF-16 strings that
+the Windows bindings supply. Check the call signature as well as the method offset.
+
+Check both forms of a Direct3D identifier against the SDK. A correct binary GUID can
+hide a truncated string because COM calls only use the binary representation.
+Each interface uses the same pair of names. The UUID suffix denotes a pointer for
+QueryInterface. The UUID_STRING suffix denotes the text used in diagnostics.
+
+Use the DirectX headers that define the byte-offset views to check the entire enclosing
+union. Both offset and size are 64-bit byte counts. A narrow size also moves the stride,
+counter and flags, even for small views. Root descriptors use SDK masks starting at bit
+one, independently of the adjacent descriptor range flags.
+
+Use the pinned DirectX-Headers revision for version-dependent enumeration limits.
+Old end markers can become real subobject or diagnostic identifiers. Do not infer
+runtime feature support from a numeric limit. Query wave matrix support through
+OPTIONS9 because the SDK assigns no feature query to slot 38.
 
 One Bento source produces the Vulkan SPIR-V and Direct3D 12 DXIL entry points offline.
 Submit a single ordered draw with six vertices per quad, no vertex buffer, one packed

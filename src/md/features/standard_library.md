@@ -157,6 +157,18 @@ Every Layer 1 module depends only on `base:builtin`, `base:intrinsics`, and lowe
 - **`std:testing`** (`library/testing/`): unit tests (`T`/`Test_State`, `expect`, `expect_value`, `expectf`, `expect_trap` with its body in a child process, `place_below` for the place of its check, `fail`, `failf`, `errorf`, `fail_now`, `set_fail_timeout` taking `temporal.Duration`, `cleanup`, `run_cleanups`, `failed`) formatting failure messages with `std:format` `{}` + `..any`, the loop of a test executable (`Test_Case`, `run_tests`, `FORMULA_TEST_FILTER`, `FORMULA_TEST_TRAP`; [tests_as_code.md](../infrastructure/tests_as_code.md)) through `std:os`, and zero heap allocations except the output of the child of `expect_trap`; `std:testing/annotations` reads the annotations and IR patterns of a test file and compares them with the output of a check (`read_comments`, `read_errors`, `compare`, `patterns_hold`); plus zero-allocation micro-benchmarking (`Benchmark`, `Benchmark_Result`, `bench_run`, `benchmark_run`, `benchmark_black_box`) reporting elapsed nanoseconds, MiB/s throughput, and cycle counts.
 - **`std:media/canvas`** (`library/media/canvas/`): freestanding 32-bit BGRA pixel framebuffer (`Surface`, `Color`, `Rect`), filled/stroked geometry, alpha blending, and embedded 8x8 bitmap font rendering shared across Linux X11 and Windows GDI.
 - **`std:simd`** (`library/simd/`): portable `#simd` lane utilities built on `base:intrinsics` (`HAS_HARDWARE_SIMD`) for 128-bit (`Vector_U8_16`, `u8x16`, `i8x16`, `u16x8`, `i16x8`, `u32x4`, `i32x4`, `f32x4`, `u64x2`, `i64x2`, `f64x2`) and 256-bit (`u8x32`, `i8x32`, `u16x16`, `i16x16`, `u32x8`, `i32x8`, `f32x8`, `u64x4`, `i64x4`, `f64x4`) vectors: `splat`, unaligned loads/stores, bitmask extraction (`mask_u8` over both `#simd[16]u8` and `#simd[16]bool`, `extract_lsbs`, `equal_mask_u8`), SIMD byte search (`first_matching_byte`, `find_byte`, `find_any_byte_2`, `find_any_byte_4`), horizontal reductions (`sum`, `min`, `max`, `any_true`, `all_true`), branchless `clamp`, `select_lanes`, and polymorphic `select`, and scalar/vector byte-swap helpers.
+- **`std:encoding/wire`**: Use field order and explicit byte order so a record has identical bytes on every host.
+  A count names an earlier unsigned scalar. An array cannot supply a single count for the next field.
+  Check the element count before conversion to the host integer type. Reject invalid field notes with `.Bad_Descriptor`.
+  Validate a write before changing any byte. Decode into a zeroed record and discard it on failure.
+  A successful read consumes only the encoded prefix so the caller can read the next record.
+- **`std:media/icons`**: Use the same mask for `get` and `prepare` at the standard size.
+  A second rasterization can change coverage when the target uses fused arithmetic. Copy the mask into caller storage.
+  For other sizes, rasterize the original path to retain detail.
+- **`std:media/vector`**: The same path and size must give the same mask at compile time and at run time on amd64.
+  A fused multiply-add can round a coordinate to the other side of a coverage threshold.
+  Keep baseline arithmetic for coordinate conversion, curve subdivision and coverage accumulation.
+  Rounding the final alpha cannot recover an earlier coordinate.
 - **`std:text/fuzzy`**: share Trame's subsequence scoring without its UI or cache.
    Borrow unchanged ASCII strings. Allocate folded copies with the caller's
    allocator only when folding can change the input. Scoring must not allocate
@@ -224,6 +236,15 @@ Pure-Formula binary emitters and wrappers driven from build programs (`formula b
 - **`std:binary/pe`** (`library/binary/pe/`): Windows x86-64 PE32+ executable writer (`.idata` DLL imports, CUI/GUI subsystems, resources) and UEFI PE32+ application emitter.
 - **`std:binary/module_image`** (`library/binary/module_image/`): the parts of a module of modus from an image (`parts` of a workspace, `module_file` of an `image.Image`), its module file through `std:binary/modus`, and the debug annex `FMDB` (`debug_file`).
 - **`std:binary/modus`** (`library/binary/modus/`): the one writer of the module format of modus, version 9, with each table of the format (`file_size_needed`, `write`, `Module_Parts`); `formula build --target modus` and `std:binary/module_image` write through it, and it imports nothing of modus (src/md/infrastructure/backends.md, "Step 5: the writers as planned").
+
+#### Partition layout in `std:binary/gpt`
+
+Check the EFI partition type against the [UEFI value in EDK II](https://github.com/tianocore/edk2/blob/master/MdePkg/Include/Guid/Gpt.h).
+A writer and reader with the same incorrect GUID can agree on a valid checksum.
+
+Align starts to 1 MiB and preserve exact fixed lengths.
+After a flexible partition, work backwards from the first backup sector to find each later partition's latest aligned start.
+Rounding lengths alone omits the gap before the backup table. Check space before subtraction and alignment.
 
 ### Layer 3: Host OS
 

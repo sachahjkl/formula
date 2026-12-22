@@ -12,11 +12,35 @@ The documentation system turns compiler facts and plain `//` comments into a sta
 
 ## Doc comments
 
-The standard library audit uses the public JSON and the same example list that the verifier runs. Count top-level declarations, blank comments and runnable Formula blocks per import path. Exclude compiler modules and built-ins. Write the report after the examples pass. The counts identify review work. They do not measure the accuracy of a comment or the behavior an example covers.
+The standard library audit uses the public JSON and the same example list that the verifier runs. Count top-level declarations, blank comments and runnable Formula blocks per import path. Exclude compiler modules and built-ins. Write `build/test/docs/stdlib.tsv` before enforcing coverage limits so it is available when the check fails. The counts do not measure the accuracy of a comment or the behavior an example covers.
+
+Require a comment for every public declaration and a runnable example in every standard library module.
+Check each module separately. Extra examples in one module cannot compensate for a missing example elsewhere.
+Keep only higher example counts in `tools/formulatool/src/commands/docs_coverage.fm`. No table entry can exempt a declaration.
+
+Each source block has one owner. A module comment cannot also document the first declaration
+or supply a second copy of its example. Keep the chosen file and source position to distinguish
+this case from two authors using the same words at different positions.
+Check references and examples in documented fields, enum members and union variants too.
+Match a checked struct field to its written field by file and name token. A field created by
+`#insert` cannot take a comment from a written field. Aliases do not repeat field comments.
+A grouped field declaration gives its comment to the first name only. Read leading comments
+above the field's prefixes, including `using` and attributes.
+The declaration count still measures public top-level declarations. Keep each comment with its
+label and module in one record. If allocation fails, stop before checking incomplete records.
+The Markdown reader must return an allocation failure even if it already found some examples.
+
+Use the declaration span and the parser's tokens to bound a signature. Only tokens can introduce
+constraints or references. A quoted brace, a comment or a default string that contains a parenthesis
+cannot change the signature boundary. Publish qualified names without intervening comments or spaces.
+
+Reject duplicate entries and entries for unknown modules. When Modus is unavailable, skip only modules that require it.
+Check these modules in the full suite with Modus staged. The Windows docs check runs the guide only.
 
 - **Declaration comments.** A doc comment is a contiguous run of `//` lines directly above a top-level declaration, a `struct` field, an `enum` member, or a `union` variant.
 - **Separation by blank line.** An empty line breaks the run, so copyright headers or section banners separated by a blank line do not attach to the declaration below.
 - **Trailing single-line comments.** When a `struct` field, `enum` member, or constant has no leading doc comment block, a trailing `//` comment on the same line attaches as its doc comment.
+- **Completeness and order.** Keep all lines of each documentation and attribute block. Emit each reference once, in order of first appearance, with procedure group members first.
 - **Module doc comment.** Put a run of `//` lines or a Markdown block comment after `#module name`, before imports and declarations. The first paragraph supplies the summary. Prefer `doc.fm`, then the file named after the module. The CLI and the language provider use the same selection.
 - **Check the exported summary.** Each standard library module needs a nonempty summary in `formula docs`. Check the JSON in `docs-verify`: a source scan can see a comment that an earlier import hides from readers and from the example runner.
 - **Keep the module category from discovery.** An absolute `--root` changes the path in the JSON. It must not turn compiler implementation comments into public API references.

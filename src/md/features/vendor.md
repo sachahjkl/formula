@@ -114,6 +114,16 @@ Written by `formula vendor` only, in canonical form.
 
 ### The grammar that the reader takes
 
+Reserve index zero for `NO_VALUE` so a zeroed result never names a parsed value.
+For a dependency with leading bindings, keep only the inputs field at the root.
+The reader checks duplicate names before discarding the other fields.
+Only a complete data document can be written back.
+
+Count source columns in bytes from one. A line feed starts the next line.
+Borrow source slices for identifiers and raw strings. Store decoded strings in the document arena.
+If the allocator cannot hold the full decoded string, reject the document.
+A shortened value can change a dependency name or path.
+
 A value is a record `{ name = value, … }`, a list `[value, …]`, a string, an integer, a boolean, a hash literal `blake3:<64 hex>`, or a call `name.name(value, …, name = value, …)`. A `lexicon.lex` of modus can hold more (`with`, functions); the reader of formula refuses each other form with its place and the name of the form, so a project never reads a file in two ways.
 
 ## The resolution of a collection

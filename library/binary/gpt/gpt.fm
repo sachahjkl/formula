@@ -1,25 +1,73 @@
 #module gpt
 
-// Freestanding zero-heap UEFI GUID Partition Table (GPT) layout planner,
-// Protective MBR + Primary/Backup GPT encoder, and fail-closed IEEE CRC32
-// validator. Uses `std:bytes` and `std:hash.crc32` with zero OS imports.
+// Plans, writes and validates GUID Partition Tables (GPT) without heap allocation.
+// Use separate head and tail buffers to process the tables without loading the partition contents.
+//
+// ```formula
+// #module example
+//
+// #import "std:binary/gpt"
+//
+// main :: proc() {
+// 	sectors :: u64(16384)
+// 	disk := gpt.guid_make(0x11223344, 0x5566, 0x7788, {1, 2, 3, 4, 5, 6, 7, 8})
+// 	root := gpt.guid_make(0x22334455, 0x6677, 0x8899, {17, 18, 19, 20, 21, 22, 23, 24})
+// 	specs := gpt.Partition_Spec.[
+// 		{type_guid = gpt.GUID_LINUX_FILESYSTEM, unique_guid = root, name = "root"},
+// 	]
+// 	layout, problem := gpt.plan_layout(sectors, disk, specs[:])
+// 	assert(problem == .None)
+// 	assert(layout.partitions[0].first_lba == 2048 && layout.partitions[0].last_lba == 16350)
+// 	head: [gpt.HEAD_BYTES]u8
+// 	tail: [gpt.TAIL_BYTES]u8
+// 	assert(gpt.write_table_regions(head[:], tail[:], layout) == .None)
+// 	assert(gpt.validate_regions(head[:], tail[:], sectors) == .None)
+// }
+// ```
 
 #import "std:bytes"
 #import "std:hash"
 
+// Bytes per logical sector supported by this module.
 SECTOR_SIZE :: 512
-ALIGNMENT_SECTORS :: u64(2048) // 1 MiB alignment
+
+// Partition starts are multiples of this many sectors (1 MiB).
+ALIGNMENT_SECTORS :: u64(2048)
+
+// Bytes covered by the CRC of each GPT header.
 HEADER_SIZE :: u32(92)
+
+// GPT revision 1.0 written to both headers.
 HEADER_REVISION :: u32(0x00010000)
+
+// Number of slots in each on-disk partition array, including unused slots.
 ENTRY_COUNT :: 128
+
+// Bytes per partition slot on disk.
 ENTRY_SIZE :: 128
-ARRAY_BYTES :: ENTRY_COUNT * ENTRY_SIZE // 16384 bytes (32 sectors)
+
+// Bytes covered by the CRC of one complete partition array.
+ARRAY_BYTES :: ENTRY_COUNT * ENTRY_SIZE
+
+// Logical sectors occupied by one partition array.
 ARRAY_SECTORS :: u64(ARRAY_BYTES / SECTOR_SIZE)
-HEAD_SECTORS :: u64(1 + 1 + ARRAY_SECTORS) // LBA 0 (MBR) + LBA 1 (GPT) + LBAs 2..33 (array)
-TAIL_SECTORS :: u64(ARRAY_SECTORS + 1) // Backup array + Backup header
+
+// Sectors reserved at the start for the protective MBR, primary header and primary array.
+HEAD_SECTORS :: u64(1 + 1 + ARRAY_SECTORS)
+
+// Sectors reserved at the end for the backup array and backup header.
+TAIL_SECTORS :: u64(ARRAY_SECTORS + 1)
+
+// Minimum head buffer length in bytes for writing or validating separate regions.
 HEAD_BYTES :: int(HEAD_SECTORS) * SECTOR_SIZE
+
+// Minimum tail buffer length in bytes for writing or validating separate regions.
 TAIL_BYTES :: int(TAIL_SECTORS) * SECTOR_SIZE
+
+// Maximum number of specifications accepted by plan_layout. Validation checks all on-disk slots.
 MAX_PLANNED_PARTITIONS :: 16
+
+// Capacity of the on-disk partition name in UTF-16 code units.
 MAX_NAME_UNITS :: 36
 
 // Mixed-endian UEFI GUID (16 bytes).
@@ -48,10 +96,10 @@ guid_is_zero :: proc "contextless" (guid: Guid) -> bool {
 	return true
 }
 
-// Standard UEFI EFI System Partition type GUID (`C12A7328-F81F-11D2-BA4B-00A0C93EB93B`).
+// EFI System Partition type GUID (`C12A7328-F81F-11D2-BA4B-00A0C93EC93B`).
 GUID_EFI_SYSTEM :: Guid {
 	0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11,
-	0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xB9, 0x3B,
+	0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B,
 }
 
 // Standard Linux filesystem data partition type GUID (`0FC63DAF-8483-4772-8E79-3D69D8477DE4`).
@@ -68,6 +116,7 @@ GUID_BASIC_DATA :: Guid {
 
 // Input specification for one partition in `plan_layout`.
 // Set `sectors = 0` on at most one entry to claim the remaining usable space.
+// Use ASCII names. The planner widens each of the first 36 bytes to one code unit.
 Partition_Spec :: struct {
 	type_guid:   Guid,
 	unique_guid: Guid,
@@ -123,10 +172,10 @@ Error :: enum u8 {
 }
 
 @(private)
-align_up_lba :: proc "contextless" (lba: u64) -> u64 {
-	rem := lba % ALIGNMENT_SECTORS
-	if rem == 0 do return lba
-	return lba + (ALIGNMENT_SECTORS - rem)
+align_up_lba :: proc "contextless" (lba, limit: u64) -> (aligned: u64, fits: bool) {
+	padding := (ALIGNMENT_SECTORS - lba % ALIGNMENT_SECTORS) % ALIGNMENT_SECTORS
+	if lba >= limit || padding >= limit - lba do return 0, false
+	return lba + padding, true
 }
 
 // Plans a deterministic 1 MiB-aligned GPT partition layout for `total_sectors`.
@@ -134,46 +183,53 @@ plan_layout :: proc "contextless" (total_sectors: u64, disk_guid: Guid, specs: [
 	if len(specs) > MAX_PLANNED_PARTITIONS do return {}, .Too_Many_Partitions
 	if total_sectors < ALIGNMENT_SECTORS + TAIL_SECTORS + 1 do return {}, .Disk_Too_Small
 
-	first_usable := HEAD_SECTORS
-	last_usable  := total_sectors - TAIL_SECTORS - 1
-	if last_usable < ALIGNMENT_SECTORS do return {}, .Disk_Too_Small
-
-	flexible_index     := -1
-	fixed_tail_sectors := u64(0)
+	first_backup_lba := total_sectors - TAIL_SECTORS
+	flexible_index   := -1
 
 	for spec, index in specs {
 		if guid_is_zero(spec.type_guid) do return {}, .Empty_Partition_Type
 		if spec.sectors == 0 {
 			if flexible_index >= 0 do return {}, .Multiple_Flexible_Partitions
 			flexible_index = index
-		} else if flexible_index >= 0 {
-			fixed_tail_sectors += align_up_lba(spec.sectors)
+		}
+	}
+
+	flexible_limit := first_backup_lba
+	if flexible_index >= 0 {
+		for index := len(specs) - 1; index > flexible_index; index -= 1 {
+			sectors := specs[index].sectors
+			if sectors > flexible_limit - ALIGNMENT_SECTORS do return {}, .Disk_Too_Small
+			latest_start  := flexible_limit - sectors
+			flexible_limit = latest_start - latest_start % ALIGNMENT_SECTORS
+			layout.partitions[index].first_lba = flexible_limit
 		}
 	}
 
 	layout.total_sectors   = total_sectors
 	layout.disk_guid       = disk_guid
-	layout.first_usable    = first_usable
-	layout.last_usable     = last_usable
+	layout.first_usable    = HEAD_SECTORS
+	layout.last_usable     = first_backup_lba - 1
 	layout.partition_count = len(specs)
 
 	cursor := ALIGNMENT_SECTORS
 
 	for spec, index in specs {
-		start_lba := align_up_lba(cursor)
-		if start_lba > last_usable do return {}, .Disk_Too_Small
-
-		end_lba: u64
-		if spec.sectors == 0 {
-			if fixed_tail_sectors > last_usable - start_lba + 1 do return {}, .Disk_Too_Small
-			end_lba = last_usable - fixed_tail_sectors
-			if end_lba < start_lba do return {}, .Disk_Too_Small
-		} else {
-			if spec.sectors - 1 > last_usable - start_lba do return {}, .Disk_Too_Small
-			end_lba = start_lba + spec.sectors - 1
+		entry     := layout.partitions[index]
+		start_lba := entry.first_lba
+		limit     := first_backup_lba
+		if start_lba == 0 {
+			limit = flexible_limit
+			aligned, fits := align_up_lba(cursor, limit)
+			if !fits do return {}, .Disk_Too_Small
+			start_lba = aligned
 		}
 
-		entry: Partition_Entry
+		remaining := limit - start_lba
+		sectors   := spec.sectors
+		if sectors == 0 do sectors = remaining
+		if sectors > remaining do return {}, .Disk_Too_Small
+		end_lba := start_lba + sectors - 1
+
 		entry.type_guid   = spec.type_guid
 		entry.unique_guid = spec.unique_guid
 		entry.first_lba   = start_lba
@@ -403,7 +459,9 @@ validate_regions :: proc "contextless" (head: []u8, tail: []u8, total_sectors: u
 	return .None
 }
 
-// Validates an in-memory GPT disk slice fail-closed.
+// Checks the protective MBR signature and type, header signatures, sizes, locations and CRCs,
+// both fixed-size arrays, and partition bounds and overlaps. Pass the entire disk in whole sectors.
+// Returns a status without decoding names or exposing partition records.
 validate :: proc "contextless" (disk: []u8) -> Error {
 	if len(disk) < HEAD_BYTES + TAIL_BYTES || (len(disk) % SECTOR_SIZE) != 0 {
 		return .Buffer_Too_Small

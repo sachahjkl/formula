@@ -54,7 +54,14 @@ Measured on 2026-12-09 over `tests/` and `tests/language/`: 1,292 `// run:` line
 - **`place_below(declaration, lines) -> Source_Place`**: the place `lines` lines below `declaration`, with its file and procedure and no column.
 - **`Test_Case` and `run_tests(tests, quiet)`** (`library/testing/runner.fm`): the loop of a test executable. It installs the heap allocator, the temporary allocator and a handler that prints a failed check, applies `FORMULA_TEST_FILTER` (a test runs when its name holds the text), runs each test with a fresh `T`, and prints `FAIL name: message (file:line)` for each failure and `PASS p FAIL f TOTAL t` unless `quiet`.
 - **`T` holds the name of its test and counts the calls of `expect_trap`.** A child process gets `FORMULA_TEST_FILTER=<name>` and `FORMULA_TEST_TRAP=<n>`: it runs only the test of that exact name, from its start, and the call number `n` of `expect_trap` installs the handler and runs the body. The calls before `n` return at once; they ran in children of their own.
-- **The report of a child is on its standard output**: `\nformula-trap <message bytes> <file bytes> <procedure bytes> <line> <column>\n` then the three strings, `\nformula-trap-none\n` when the body returns, `\nformula-trap-missing\n` when the child never reaches its call. The parent reads the last marker, so text that the body writes before it does not count. No report means a trap with no call of the handler: the parent writes the standard error of the child and fails.
+- **Put the trap report after the payload.** The child writes the message, file and procedure bytes to standard output.
+  It ends with `\nformula-trap <message bytes> <file bytes> <procedure bytes> <line> <column>\n`.
+  Read the lengths backwards from the last marker. Earlier output and marker text inside an assertion cannot change the result.
+  The child writes only `\nformula-trap-none\n` if the body returns or `\nformula-trap-missing\n` if it never reaches the call.
+  Require the matching exit code as well as a complete report. Without both, show the child's standard error and fail the check.
+- **Count a test after its cleanups.** Pop each callback before invoking it so a callback can register another one.
+  A newly registered callback runs before older pending entries. A failed check during cleanup contributes to the same test.
+  The runner invokes callbacks after a normal return, so their data must outlive the test procedure's stack frame.
 
 ### The harness
 
@@ -84,6 +91,11 @@ M :: map[int]int // expected-error: formula has no map type, missing: why // exp
   callers. Check it when testing its own source. Limit warnings before collecting diagnostics so imported
   warnings cannot crowd out a local error or its notes. Errors in imported files still require annotations.
 - **An error in another file needs its annotation in that file**: the runner reads the annotations of each file that an error names (`tests/imports/mixed/b.fm` for `tests/error_import_name.fm`). A check that fails with no annotation anywhere prints its whole output.
+- **A comparison needs complete input.** Grow annotations, diagnostics, notes and patterns with the caller's allocator.
+  Each record owns its arrays and borrows its input strings. Keep note ranges as indices because growth can move storage.
+  Commit each note before updating its owner. On allocation failure, retain prior entries for inspection and destruction.
+  Reject comparisons and pattern checks on incomplete records. Read each distinct file named by a diagnostic, regardless of its position.
+  Suggestions and lines that do not start a diagnostic do not count as diagnostics.
 - **An error with no place** matches an annotation of any line that states no column; an annotation with a column states a place (`tests/error_import_missing.fm`).
 - **An error at a file with no line**, `path: error: message`, as a fault of the name of a file that the loader does not read, matches an annotation of any line of that file that states no column (`tests/error_file_name_tags.fm`). The expectation stands in the file that the error is about, as for an error in another file.
 - **Each annotation describes the output of today exactly**, so a regression in a file with a known fault shows:
