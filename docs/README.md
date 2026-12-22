@@ -872,6 +872,8 @@ elapsed :: proc(state: ^Fixed_Clock, start: int) -> int #requires() {
 
 Declare the implementation in the provider type's module. Its first parameter receives the provider pointer.
 The remaining parameters and results must match the interface. An interface cannot hold a runtime value.
+Supply every argument. Use the interface parameter names for named arguments.
+The provider's own defaults do not apply. Interface arguments and results cannot declare defaults.
 Use `Clock.now()` or `clock.now()`. A local variable or import with that name takes precedence over the shorthand.
 
 The compiler infers service requirements through calls. A trailing `#requires(Clock)` exposes a requirement to callers.
