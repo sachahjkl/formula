@@ -10,6 +10,9 @@ The fuzzer finds the faults of the compiler that the tests miss: a program that 
 
 The design follows Csmith and YARPGen, which find miscompiles in GCC and LLVM with random programs free of undefined behaviour, compared across compilers and levels. formula has one compiler, so the fuzzer compares the ways that this compiler builds one program.
 
+The internal `qualification` module validates one report or audits a series on disk.
+The command owns argument parsing and diagnostics. Both paths use the same record rules, including the distinction between complete and programs-only runs.
+
 ## The generator
 
 `tools/formulatool/src/commands/fuzz/generator.fm` writes the text of a program from a seed (`fuzz.program_generate`). The program is valid, ends, traps nowhere, and prints a checksum of its state.

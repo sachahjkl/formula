@@ -7,6 +7,9 @@ Keep historical estimates separate from measured results.
 
 ## Release self-build gate
 
+The internal `self_build` module reads compiler events and summarizes a fixed series.
+The command owns the compiler runs. This separation lets synthetic samples check the gate without measuring the host.
+
 The reference is `workhorse`: Linux, Intel Xeon E-2388G, eight cores and 16 hardware threads.
 The floor is **1,000,000 physical source lines per second** for a complete release self-build with the compiler cache disabled.
 Use a release compiler built from the same revision. Run from the repository root with a distinct output path.
