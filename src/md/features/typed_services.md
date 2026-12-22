@@ -77,6 +77,14 @@ Check its operation signatures and effect bounds at construction. Preserve dynam
 ## Inference, effects and identity
 
 Record operations and call sites after overload resolution. Include defaults, operators, specializations, generated calls and callbacks.
+An omitted ordinary argument evaluates its default in the caller's provider scope.
+The expression keeps its declaration's name resolution.
+Key a direct call inside the default by both its expression and the first call that omitted an argument.
+Nested defaults keep that omission site. Use it for effects and call inspection.
+Check forwarded worker state using the arguments at the default expression.
+An explicit argument adds no edges from the default.
+Keep direct service operations and local provider blocks outside argument defaults.
+Expansion bodies and result defaults keep their existing specialization rules.
 Reject a dependent procedure where it becomes an escaping value, including in a folded record default.
 A matching callback signature alone says nothing about reachability. An ordinary callback never receives hidden provider arguments.
 For each call, propagate the callee's needs minus the bindings covering that edge. Include the provider's own needs.
