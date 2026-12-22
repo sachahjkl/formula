@@ -685,6 +685,9 @@ A default can use earlier parameters. The final arguments after `#modify` determ
 A `#modify` block or predicate can return a boolean or a boolean with a reason.
 
 `Row.E` and `row.N` read the instance arguments. Constants, nested types and procedures in a record use no field storage.
+A file import qualifies types in declarations and typed literals, even when a record or value has the same name.
+Without that import, a record type or instance can qualify a nested type.
+`size_of`, `align_of` and `offset_of` also accept values, such as a local record's field.
 A member procedure takes its receiver explicitly. In a field type, `#this` denotes the enclosing instance.
 Use `#poke_name Entity sum` to make `Entity.sum` available in the requesting module.
 The original declaration keeps its access rules.
