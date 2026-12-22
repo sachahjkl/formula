@@ -1273,6 +1273,46 @@ from 111.98 to 112.15 ms at 16 threads. Neither order establishes a speedup.
 At 16 threads the index took 260.05 / 260.73 ms in reverse order.
 Mapping arguments alone does not remove any full body checks.
 
+### Rejected replay of generic forwarding bodies
+
+Compare ab400c24 with two experiments on the fixed compiler rename. Both replayed four
+complete callers at each thread count. Each caller passed its parameters in order to one
+generic procedure. The checker still had to materialize the instance, check its constraints
+and record its effects. All 1,268 serial callers still reached the coordinator at 16 threads.
+
+The first version passed the restored parameter types through generic inference and binding.
+At 16 threads the median check took 111.68 / 112.31 ms. In reverse order it took
+112.17 / 112.72 ms. The second version restored the callee and statement context and
+left argument checks to the ordinary call path. The table covers the second version.
+
+Run the candidate, baseline, baseline and candidate in that order. Each run has six pairs per thread count.
+Use the median of twelve indexed builds per version and thread count.
+
+| Indexed Perf, median ms | 1 thread before / after | 16 threads before / after |
+| --- | ---: | ---: |
+| Rebuild the editor index separately | 261.51 / 262.24 | 259.79 / 260.90 |
+| Body pass | 118.13 / 124.36 | 75.86 / 76.29 |
+| All checks | 181.22 / 190.57 | 111.95 / 111.96 |
+| Load, check and generate | 1414.87 / 1480.72 | 300.37 / 300.15 |
+| Complete report | 1663.82 / 1743.20 | 569.26 / 568.58 |
+
+The CLI has no previous index. Six balanced rounds gave these median wall times:
+
+| CLI, median ms | 1 thread before / after | 16 threads before / after |
+| --- | ---: | ---: |
+| Text | 1533.5 / 1534.5 | 300 / 300 |
+| FMDB | 1618 / 1566 | 312.5 / 313 |
+
+All 96 measured Perf builds and 48 CLI builds matched their respective executable references.
+All 26 JSON diagnostics matched at both thread counts across the two versions.
+
+In reverse order the second version took 182.60 / 204.20 ms at one thread and
+113.20 / 113.51 ms at 16 threads. The one-thread runner executed about 286 billion
+instructions in both versions. Its elapsed time varied from 34 to 41 seconds.
+Neither experiment showed a reproducible speedup. Keep the ordinary path.
+The regression in `tests/semantic_generic_arguments.fm` changes the result type of a
+dependency used only inside the generic body. Both indexes must report the fresh diagnostic.
+
 ### Moving a procedure between compiler modules
 
 Freeze `src/driver` on Linux amd64 with `--release --portable --database`. Use a separate copy for each trial.
