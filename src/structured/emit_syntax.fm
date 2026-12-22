@@ -1,5 +1,6 @@
 #module structured
 
+#import "std:lang/lexer"
 #import "std:lang/parser"
 
 // Each expression points to the first occurrence of its subtree. Statement markers
@@ -56,50 +57,6 @@ syntax_precedence :: proc(kind: Kind) -> int {
 	}
 }
 
-@(private = "file")
-emit_syntax_expression :: proc(
-	writer: ^Materializer, body: []Expression, index: int, minimum := 0, allow_construct := true,
-) -> u32 {
-	expression := body[index]
-	precedence := syntax_precedence(expression.kind)
-	group      := precedence < minimum || (expression.kind == .Construct && !allow_construct)
-	if group do _ = emit_token(writer, .Left_Paren, "(")
-
-	node: u32
-	switch expression.kind {
-	case .Integer:
-		node = emit_integer(writer, expression.value)
-	case .Variable:
-		token := emit_token(writer, .Identifier, expression.name)
-		node   = emit_node(writer, {kind = .Expr_Ident, .token})
-	case .Add, .Subtract, .Multiply, .Not_Equal:
-		left := emit_syntax_expression(writer, body, writer.first[index - 1] - 1, precedence, allow_construct || group)
-		operator: u32
-		if expression.kind == .Add do operator = emit_token(writer, .Plus, "+")
-		else if expression.kind == .Subtract do operator = emit_token(writer, .Minus, "-")
-		else if expression.kind == .Multiply do operator = emit_token(writer, .Star, "*")
-		else do operator = emit_token(writer, .Bang_Equal, "!=")
-		right := emit_syntax_expression(writer, body, index - 1, precedence + 1, allow_construct || group)
-		node   = emit_node(writer, {kind = .Expr_Binary, token = operator, a = left, b = right})
-	case .Address:
-		token   := emit_token(writer, .Ampersand, "&")
-		operand := emit_syntax_expression(writer, body, index - 1, precedence, allow_construct || group)
-		node     = emit_node(writer, {kind = .Expr_Unary, .token, a = operand})
-	case .Select:
-		base  := emit_syntax_expression(writer, body, index - 1, precedence, allow_construct || group)
-		_      = emit_token(writer, .Dot, ".")
-		token := emit_token(writer, .Identifier, expression.name)
-		node   = emit_node(writer, {kind = .Expr_Selector, .token, a = base})
-	case .Call, .Construct:
-		node = emit_syntax_application(writer, body, index)
-	case:
-		writer.failed = true
-	}
-
-	if group do _ = emit_token(writer, .Right_Paren, ")")
-	return node
-}
-
 // The parser first tries type syntax for some arguments to unqualified reflection calls.
 @(private = "file")
 group_syntax_argument :: proc(
@@ -138,9 +95,9 @@ group_syntax_argument :: proc(
 }
 
 @(private = "file")
-emit_syntax_callee :: proc(writer: ^Materializer, slot: int, name: string) -> (callee: u32, qualified: bool) {
+emit_callee :: proc(writer: ^Materializer, slot: int, name: string) -> (callee: u32, qualified: bool) {
 	target_unit := int(writer.targets.slot_units[slot])
-	if target_unit == writer.unit {
+	if writer.targets.mode != .Project || target_unit == writer.unit {
 		token := emit_token(writer, .Identifier, name)
 		return emit_node(writer, {kind = .Expr_Ident, .token}), false
 	}
@@ -152,78 +109,215 @@ emit_syntax_callee :: proc(writer: ^Materializer, slot: int, name: string) -> (c
 	return emit_node(writer, {kind = .Expr_Selector, .token, a = module_node}), true
 }
 
+@(private)
+Emit_Phase :: enum u8 { Enter, Binary_Left, Binary_Right, Address, Select, Argument, Argument_Value }
+
+@(private)
+Emit_Frame :: struct {
+	index:   int,
+	minimum: int,
+	allow_construct: bool,
+	group: bool,
+	phase: Emit_Phase,
+	token, first_node: u32,
+	call_start, argument_start, label: u32,
+	head, tail: u32,
+	target, position, arity:   int,
+	qualified, argument_group: bool,
+}
+
 @(private = "file")
-emit_syntax_application :: proc(writer: ^Materializer, body: []Expression, index: int) -> u32 {
-	expression := body[index]
-	arity      := syntax_arity(writer.targets, expression, writer.unit)
-	scratch    := writer.operands
-	if arity < 0 || arity > len(scratch) {
-		writer.failed = true
-		return parser.NO_NODE
+emit_argument_group :: proc(writer: ^Materializer, name: string, position: int, body: []Expression, operand: int) -> bool {
+	if writer.targets.mode == .Project do return group_syntax_argument(writer, name, position, body, operand)
+	if name != "size_of" && name != "align_of" && name != "offset_of" && name != "typeid_of" do return false
+	if writer.targets.mode == .File do return true
+	kind := body[operand].kind
+	return kind == .Parameter || kind == .Constant || kind == .Call
+}
+
+@(private = "file")
+binary_spelling :: proc(kind: Kind) -> (token: lexer.Token_Kind, text: string) {
+	switch kind {
+	case .Add: return .Plus, "+"
+	case .Subtract: return .Minus, "-"
+	case .Multiply: return .Star, "*"
+	case: return .Bang_Equal, "!="
 	}
-	// Each pending operand uses a distinct expression occurrence in the body.
-	operands       := scratch[:arity]
-	writer.operands = scratch[arity:]
-	defer writer.operands = scratch
-	first := index
+}
 
-	for remaining := arity; remaining > 0; remaining -= 1 {
-		operands[remaining - 1] = first - 1
-		first = writer.first[first - 1]
-	}
+// A frame resumes after a child emits its tokens and returns its AST node.
+@(private)
+emit_expression :: proc(
+	writer: ^Materializer, body: []Expression, index: int, parameter := "", allow_construct := true,
+) -> u32 {
+	bare       := writer.targets.mode == .File
+	project    := writer.targets.mode == .Project
+	first_node := writer.ast.node_count
+	result: u32
+	count         := 1
+	operand_count := 0
+	writer.frames[0] = {.index, .allow_construct}
 
-	slot       := slot_by_id(writer.targets, expression.value)
-	target     := &writer.targets.declarations[slot]
-	construct  := expression.kind == .Construct
-	call_start := writer.token_count
-	node: u32
-	callee, opening: u32
-	qualified: bool
-	if construct {
-		name := emit_token(writer, .Identifier, target.name)
-		// The parser creates an identifier before it recognizes the typed literal.
-		_ = emit_node(writer, {kind = .Expr_Ident, token = name})
-		record_type := emit_node(writer, {kind = .Type_Named, token = name})
-		writer.forbid_line_break = true
-		opening = emit_token(writer, .Left_Brace, "{")
-		node    = emit_node(writer, {kind = .Expr_Compound, token = opening, a = record_type})
-	} else {
-		callee, qualified = emit_syntax_callee(writer, slot, target.name)
-		opening = emit_token(writer, .Left_Paren, "(")
-	}
+	for count > 0 && !writer.failed {
+		top        := &writer.frames[count - 1]
+		expression := body[top.index]
+		precedence := syntax_precedence(expression.kind)
+		child := Emit_Frame {index = top.index - 1,
+			allow_construct = top.allow_construct || top.group}
+		switch top.phase {
+		case .Enter:
+			binary := expression.kind == .Add || expression.kind == .Subtract ||
+			expression.kind == .Multiply || expression.kind == .Not_Equal
+			top.group = (bare && binary) || precedence < top.minimum ||
+			(expression.kind == .Construct && !top.allow_construct)
+			if top.group do _ = emit_token(writer, .Left_Paren, "(")
+			child.allow_construct = top.allow_construct || top.group
+			switch expression.kind {
+			case .Integer:
+				result = emit_integer(writer, expression.value)
+			case .Variable, .Parameter, .Constant:
+				name := expression.name
+				if expression.kind == .Parameter do name = parameter
+				if expression.kind == .Constant do name = declaration_by_id(writer.targets, expression.value).name
+				token := emit_token(writer, .Identifier, name)
+				result = emit_node(writer, {kind = .Expr_Ident, .token})
+			case .Add, .Subtract, .Multiply, .Not_Equal:
+				top.phase     = .Binary_Left
+				child.index   = writer.first[top.index - 1] - 1
+				child.minimum = precedence
+			case .Address:
+				top.token     = emit_token(writer, .Ampersand, "&")
+				top.phase     = .Address
+				child.minimum = precedence
+			case .Select:
+				top.phase     = .Select
+				child.minimum = precedence
+			case .Call, .Construct:
+				top.target     = slot_by_id(writer.targets, expression.value)
+				target        := &writer.targets.declarations[top.target]
+				top.arity      = writer.targets.syntax[top.target].arity if project else int(target.parameter != "")
+				top.call_start = writer.token_count
+				first         := top.index
+				// Pending applications own disjoint operand roots in the body.
+				operands      := writer.operands[operand_count:operand_count + top.arity]
+				operand_count += top.arity
 
-	head: u32
-	link := &head
+				for remaining := len(operands); remaining > 0; remaining -= 1 {
+					operands[remaining - 1] = first - 1
+					first = writer.first[first - 1]
+				}
 
-	for operand, position in operands {
-		if position > 0 do _ = emit_token(writer, .Comma, ",")
-		label: u32
-		if construct {
-			label = emit_token(writer, .Identifier, target.body[position].name)
-			_     = emit_token(writer, .Assign, "=")
+				if expression.kind == .Construct {
+					name := emit_token(writer, .Identifier, target.name)
+					// A typed literal retains the identifier created before its type node.
+					_ = emit_node(writer, {kind = .Expr_Ident, token = name})
+					record_type := emit_node(writer, {kind = .Type_Named, token = name})
+					writer.forbid_line_break = true
+					top.token      = emit_token(writer, .Left_Brace, "{")
+					top.first_node = emit_node(writer, {kind = .Expr_Compound, token = top.token, a = record_type})
+				} else {
+					top.first_node, top.qualified = emit_callee(writer, top.target, target.name)
+					top.token = emit_token(writer, .Left_Paren, "(")
+				}
+				top.phase = .Argument
+				continue
+			case:
+				writer.failed = true
+				return parser.NO_NODE
+			}
+
+			if top.phase == .Enter {
+				if top.group do _ = emit_token(writer, .Right_Paren, ")")
+				count -= 1
+				continue
+			}
+		case .Binary_Left:
+			top.first_node  = result
+			kind, spelling := binary_spelling(expression.kind)
+			spell_spacing(writer, " ")
+			top.token = emit_token(writer, kind, spelling)
+			spell_spacing(writer, " ")
+			top.phase     = .Binary_Right
+			child.minimum = precedence + 1
+		case .Binary_Right:
+			if top.group do _ = emit_token(writer, .Right_Paren, ")")
+			result = emit_node(writer, {kind = .Expr_Binary, token = top.token, a = top.first_node, b = result})
+			count -= 1
+			continue
+		case .Address:
+			result = emit_node(writer, {kind = .Expr_Unary, token = top.token, a = result})
+			if top.group do _ = emit_token(writer, .Right_Paren, ")")
+			count -= 1
+			continue
+		case .Select:
+			_      = emit_token(writer, .Dot, ".")
+			token := emit_token(writer, .Identifier, expression.name)
+			result = emit_node(writer, {kind = .Expr_Selector, .token, a = result})
+			if top.group do _ = emit_token(writer, .Right_Paren, ")")
+			count -= 1
+			continue
+		case .Argument:
+			construct := expression.kind == .Construct
+			if top.position == top.arity {
+				operand_count -= top.arity
+				if construct {
+					_      = emit_token(writer, .Right_Brace, "}")
+					result = top.first_node
+					if writer.ast.nodes != nil do writer.ast.nodes[result].b = top.head
+				} else {
+					_      = emit_token(writer, .Right_Paren, ")")
+					result = emit_node(writer, {kind = .Expr_Call, token = top.token, a = top.first_node, b = top.head})
+					set_emitted_span(writer, result, top.call_start)
+				}
+				if top.group do _ = emit_token(writer, .Right_Paren, ")")
+				count -= 1
+				continue
+			}
+			target     := &writer.targets.declarations[top.target]
+			child.index = writer.operands[operand_count - top.arity + top.position]
+			child.allow_construct = true
+			if top.position > 0 do _ = emit_token(writer, .Comma, ",")
+			if construct {
+				top.label = emit_token(writer, .Identifier, target.body[top.position].name)
+				_         = emit_token(writer, .Assign, "=")
+			}
+			top.argument_group = !construct && !top.qualified &&
+			emit_argument_group(writer, target.name, top.position, body, child.index)
+			top.argument_start = writer.token_count
+			if top.argument_group do _ = emit_token(writer, .Left_Paren, "(")
+			top.phase = .Argument_Value
+		case .Argument_Value:
+			if top.argument_group do _ = emit_token(writer, .Right_Paren, ")")
+			if expression.kind == .Construct {
+				result = emit_node(writer, {kind = .Field_Init, token = top.label, a = result})
+			} else {
+				set_emitted_span(writer, result, top.argument_start)
+			}
+			if top.tail == parser.NO_NODE {
+				top.head = result
+			} else if writer.ast.nodes != nil {
+				writer.ast.nodes[top.tail].next = result
+			}
+			top.tail      = result
+			top.position += 1
+			top.phase     = .Argument
+			continue
 		}
-		group := !construct && !qualified && group_syntax_argument(writer, target.name, position, body, operand)
-		argument_start := writer.token_count
-		if group do _ = emit_token(writer, .Left_Paren, "(")
-		value := emit_syntax_expression(writer, body, operand)
-		if group do _ = emit_token(writer, .Right_Paren, ")")
-		if construct {
-			value = emit_node(writer, {kind = .Field_Init, token = label, a = value})
-		} else {
-			set_emitted_span(writer, value, argument_start)
-		}
-		append_syntax_node(writer, &link, value)
+
+		// Each pending frame belongs to a distinct body occurrence.
+		writer.frames[count] = child
+		count += 1
 	}
 
-	if construct {
-		_ = emit_token(writer, .Right_Brace, "}")
-		if writer.ast.nodes != nil do writer.ast.nodes[node].b = head
-		return node
+	if !writer.failed && writer.ast.node_count - first_node > parser.EXPRESSION_NEST_LIMIT {
+		if writer.ast.nodes == nil {
+			writer.needs_nest_check = true
+		} else if !parser.valid_expression_nesting(&writer.ast, result, writer.allocator) {
+			writer.failed = true
+		}
 	}
-	_     = emit_token(writer, .Right_Paren, ")")
-	call := emit_node(writer, {kind = .Expr_Call, token = opening, a = callee, b = head})
-	set_emitted_span(writer, call, call_start)
-	return call
+
+	return result
 }
 
 @(private = "file")
@@ -271,7 +365,7 @@ emit_syntax_fields :: proc(writer: ^Materializer, fields: []Expression, record: 
 emit_syntax_return :: proc(writer: ^Materializer, body: []Expression, index: int) -> u32 {
 	token := emit_token(writer, .Keyword_Return, "return")
 	node  := emit_node(writer, {kind = .Stmt_Return, .token})
-	value := emit_syntax_expression(writer, body, index)
+	value := emit_expression(writer, body, index)
 	if writer.ast.nodes != nil do writer.ast.nodes[node].a = value
 	return node
 }
@@ -285,13 +379,13 @@ emit_syntax_statement :: proc(writer: ^Materializer, body: []Expression, index: 
 		field := emit_node(writer, {kind = .Field, .token})
 		_      = emit_token(writer, .Colon_Assign, ":=")
 		node  := emit_node(writer, {kind = .Stmt_Var_Decl, .token, a = field})
-		value := emit_syntax_expression(writer, body, index - 1)
+		value := emit_expression(writer, body, index - 1)
 		if writer.ast.nodes != nil do writer.ast.nodes[node].c = value
 		return node
 	case .Guard:
 		token     := emit_token(writer, .Keyword_If, "if")
 		start     := writer.token_count
-		condition := emit_syntax_expression(writer, body, writer.first[index - 1] - 1, allow_construct = false)
+		condition := emit_expression(writer, body, writer.first[index - 1] - 1, allow_construct = false)
 		_ = emit_node(writer, {kind = .Stmt_Expr, token = start, a = condition})
 		_ = emit_token(writer, .Keyword_Do, "do")
 		then_statement := emit_syntax_return(writer, body, index - 1)

@@ -500,6 +500,10 @@ A pre-commit hook can run the export command before staging generated files. CI 
 For a partial commit, use an isolated copy of the staged snapshot tree. The command reads the working tree and never changes the Git index.
 Choose a single authoritative input for each conversion. Reimporting exported text assigns IDs again.
 
+Compact FMS v4 snapshots support long expression chains in file, module and project mode.
+Each file must fit the parser's nesting limits and the [compact snapshot limits](#compact-snapshot-limits).
+The file profile writes normalized text. The module and project profiles preserve the input bytes for supported syntax.
+
 ## Preserve one module
 
 Use `--module` for up to 255 sibling files with one module name and no imports.
@@ -958,7 +962,10 @@ Keep the database and its pin. Report the table name and the diagnostic with the
 
 ## Compact snapshot limits
 
-- A compact project holds up to 255 units and accepts up to 16 MiB of text. Without `--project` or `--module`, directory conversion handles independent files.
+- A compact project or module holds up to 255 units and 65,535 declarations. Names and paths hold up to 255 bytes.
+- FMS stores each body expression count, gap count, and gap byte length as a 32-bit unsigned integer.
+- Each file must fit the compiler’s 32-bit unsigned source positions, token count, and syntax node count. The token and gap counts include EOF. There is no shared text budget.
+- Without `--project` or `--module`, directory conversion handles independent files.
 - For independent files and `--module`, procedures take at most one `int` and return one `int` expression.
 - All modes accept nonnegative decimal integers through `9223372036854775807`, calls and arithmetic with `+`, `-`, `*`.
 - `--project` also accepts structs with `int` fields, local struct types, pointer parameters, field selection, address expressions and named struct literals in field order.

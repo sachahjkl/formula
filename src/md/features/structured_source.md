@@ -66,6 +66,21 @@ Its [treatment of recursive groups](https://www.unison-lang.org/docs/language-re
 Formula also has named types, mutable global storage, foreign linkage and compile-time observation of source.
 Those facts limit which names and identities we can erase.
 
+## Deep expressions in compact snapshots
+
+The FMS v4 profiles store expressions in postfix order. The number of pending roots validates operand counts and statement boundaries.
+Import visits the parsed children before their parent. It visits operands in source order so the occurrence IDs stay stable.
+Materialization uses subtree starts and explicit frames to emit tokens and nodes in parser order.
+The caller supplies the work memory. The parsed node count or the declaration body bounds the pending work.
+
+A left arithmetic chain does not consume compiler nesting depth.
+Use the parser's weighted nesting check on emitted AST nodes before they reach the compiler.
+This walk sees edges absent from the compact body, including a call's callee and the selector of a qualified callee.
+The count pass skips the AST when no expression can exceed the limit. Otherwise, snapshot validation builds the nodes and tokens for the check without writing text.
+Let the text parser handle input grouping and its own safety limits. The compact profiles add no limit on open parentheses.
+The file profile keeps deterministic spelling. The module and project profiles preserve the exact token gaps for supported syntax.
+Check the wire fields and the compiler's position limits for each file independently.
+
 ## What an address means
 
 A declaration is the usual unit of selection, exchange and history. A module remains the unit of shared scope.
@@ -230,6 +245,20 @@ If the argument is itself a call, its argument range takes precedence.
 Do not add ranges to unrelated nodes in place of the parser's optional
 inspection spans.
 
+Compact FMS v4 has no shared text budget. Name and path byte lengths use `u8`.
+Declaration counts and ranges use `u16`. Unit and import counts use `u8`.
+Each declaration stores its own `u32` expression count. Each explicit unit
+stores a `u32` gap count and uses `u32` byte lengths for its gaps. The gaps
+match the tokens of that file, including EOF. The reconstructed text length,
+token count and node count (including the reserved node) must fit `u32` per
+file. Before allocating, check that encoded counts fit the remaining bytes
+and that native allocation sizes fit `int`. These checks apply independently
+of how many bytes the other files use. Compact import uses the normal file
+parser. The parser caps its node reservation at the largest `u32` count,
+including the reserved node. The token count guides the reservation; the
+token slice defines the input. Reject an allocation failure through the
+normal parser diagnostic.
+
 ### Reuse must account for observations
 
 Separate a source digest, a checked dependency summary and a build cache key.
@@ -380,9 +409,8 @@ FMS v4 encodes the declaration count as a u16. Use the actual count for the decl
 component stack and projection. Verify the minimum payload before allocating from an untrusted count.
 The unit count occupies one byte. A bit matrix sized from that count records direct imports.
 An import of unit 64 must never alias unit 0. Check the count before multiplying the dimensions.
-Each stored expression consumes at least one source byte. Each token except EOF does too.
-Use the text budget and the remaining encoded bytes to check counts before allocation.
-Expression names and gaps occupy disjoint parts of the reconstructed source. Count their bytes once in the maximum payload.
+Each token except EOF consumes at least one source byte. Reserve that minimum when checking the total gap length in a file.
+Use the remaining encoded bytes to check counts before allocation. Include the minimum payload of all later records.
 Derive signature arity from the declaration body. Do not narrow the count to one byte.
 Size validation and emission scratch space from the input. Nested applications need disjoint ranges for their pending operands.
 Check duplicate bindings and field names without scanning every preceding name for each new entry.
