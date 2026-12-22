@@ -125,6 +125,11 @@ Compare IR, relocations and instructions with a hand-wired equivalent. Check tha
 ## Lifetime and tasks
 
 Borrow scoped state through synchronous calls. Reject a pointer, closure or task that can outlive the binding.
+An erased carrier has a separate proof for its scope and for its selected callbacks.
+Keep the address and thunk paired in a temporary at the binding site. The thunk restores only the concrete pointer type of that pair.
+Do not treat a string note or a procedure signature alone as evidence that a callback does not retain state.
+Register marked types with their declarations. Index proofs by carrier type and dispatcher identity before walking checked files.
+The carrier proof walks each checked file independently of the number of carrier types. Skip that proof when the registration list is empty.
 Test returns, stores, aliases, nested scopes, callbacks, cancellation and all exit paths.
 Share immutable clocks and explicitly synchronized loggers. Recreate thread-local scratch allocators.
 Transfer exclusive transactions only with explicit ownership. Reject window access on a different thread.
