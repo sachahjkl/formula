@@ -134,8 +134,7 @@ Keep the full path for grouping and inspection. The frame only checks whether a 
 Use the procedure index within one report for all navigation. Keep back and
 forward history local to that report. A rebuild invalidates every such index.
 Only qualified output identities can cross the boundary between two builds.
-Retain bounded compact snapshots rather than workspaces. Prepare comparisons
-on the worker when the baseline changes.
+Prepare comparisons on the worker when the baseline changes.
 
 Expose reusable analysis in std:devenv/build/profile. The inspector adapts
 compiler data to plain records. Keep graph traversal, ranking, address lookup
@@ -209,8 +208,22 @@ work. Use the existing UI splitters, tooltips and menus.
 Keep the reusable calculations in `std:devenv/build/profile`. Accept plain records
 and caller storage. Neither the compiler nor the window is a dependency of that
 module. A native report borrows from its workspace until the worker retires it.
-Keep only compact history samples and a copy of the previous procedure keys and
-sizes for comparison. Never retain a chain of compiler arenas.
+Keep the last 16 successful builds that the dashboard accepts. This window
+bounds the chart to 16 bars and sets the available baseline range.
+Keep the measurement and, if allocation succeeds, one compact copy of the
+complete procedure keys and sizes. The required storage depends on the records
+and key lengths. The emitted code size imposes no storage limit.
+A failed allocation leaves the measurement available and marks its snapshot
+unavailable. Never retain a chain of compiler arenas.
+
+Stage a build's snapshot on the worker. Only acceptance of the report advances
+the history, so a cancelled build cannot replace a sample at wraparound.
+Swap the staged snapshot into the ring in constant time. The worker releases
+the evicted allocation when it next runs and releases any discarded snapshot
+when it retires the report. Release comparison data before retiring any
+snapshot it borrows. A frame reads the window and prepared comparison data.
+Destroying the view and comparison arenas releases their chunks and keeps
+their backing allocators for the next report.
 
 Use the procedure's symbol and module, not a match on the displayed name. A jump
 to the binary converts a code offset relative to the image into a file offset in

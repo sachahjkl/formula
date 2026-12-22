@@ -11,7 +11,6 @@ build_report :: #import "../report"
 #import "std:ui"
 
 @(private) SIZE_HISTORY_LIMIT :: 16
-@(private) SIZE_SNAPSHOT_BYTES :: 8 * 1024 * 1024
 @(private) TREEMAP_ROOT :: 1300
 @(private) TREEMAP_PARENT :: 1301
 @(private) TREEMAP_COMPARE :: 1302
@@ -29,10 +28,8 @@ build_report :: #import "../report"
 
 @(private = "file")
 Size_Snapshot :: struct {
-	build:      int,
-	memory:     memory.Growing_Arena,
-	procedures: []profile.Size_Procedure,
-	available:  bool,
+	data:      profile.Size_Snapshot,
+	available: bool,
 }
 
 @(private = "file")
@@ -42,7 +39,7 @@ Size_Map_Page :: struct {
 }
 
 @(private) Size_State :: struct {
-	@(private = "file") initialized, ready, has_comparison, comparison_valid: bool,
+	@(private = "file") initialized, ready, comparison_valid: bool,
 	@(private = "file") view_memory, comparison_memory: memory.Growing_Arena,
 	@(private = "file") sorted, procedures: []profile.Size_Procedure,
 	@(private = "file") modules: []profile.Size_Module,
@@ -59,6 +56,7 @@ Size_Map_Page :: struct {
 	@(private = "file") history_storage: [SIZE_HISTORY_LIMIT]profile.Size_Sample,
 	@(private = "file") history: profile.Size_History,
 	@(private = "file") snapshots: [SIZE_HISTORY_LIMIT]Size_Snapshot,
+	@(private = "file") pending_snapshot: Size_Snapshot,
 	@(private = "file") baseline, current_build: int,
 }
 
@@ -88,6 +86,7 @@ size_selection: Size_Selection
 	memory.growing_arena_destroy(&sizes.view_memory)
 	memory.growing_arena_destroy(&sizes.comparison_memory)
 	reset_comparison_data()
+	release_pending_size_snapshot()
 	sizes.ready = false
 	sizes.sorted, sizes.procedures, sizes.modules = nil, nil, nil
 	sizes.module_pages, sizes.procedure_pages, sizes.procedure_positions = nil, nil, nil
@@ -95,9 +94,25 @@ size_selection: Size_Selection
 }
 
 @(private) destroy_size_history :: proc() {
-	for &snapshot in sizes.snapshots do memory.growing_arena_destroy(&snapshot.memory)
+	for &snapshot in sizes.snapshots do profile.size_snapshot_destroy(&snapshot.data, os.heap_allocator())
 
 	sizes = {}
+}
+
+// On acceptance, this slot receives the evicted allocation for the worker to release.
+@(private) release_pending_size_snapshot :: proc() {
+	profile.size_snapshot_destroy(&sizes.pending_snapshot.data, os.heap_allocator())
+	sizes.pending_snapshot = {}
+}
+
+@(private) accept_size_sample :: proc(report: ^build_report.Report) {
+	if report == nil || !report.ok || !report.output.available do return
+	slot    := &sizes.snapshots[sizes.current_build % SIZE_HISTORY_LIMIT]
+	evicted := slot^
+	slot^    = sizes.pending_snapshot
+	sizes.pending_snapshot = evicted
+	profile.size_history_push(&sizes.history, {report.elapsed_nanoseconds, i64(report.output.code_size)})
+	sizes.current_build += 1
 }
 
 @(private) prepare_sizes :: proc(report: ^build_report.Report, cancellation: ^Atomic(bool)) {
@@ -108,11 +123,6 @@ size_selection: Size_Selection
 		sizes.initialized = true
 	}
 	if report == nil || !report.ok || !report.output.available do return
-	profile.size_history_push(&sizes.history, {report.elapsed_nanoseconds, i64(report.output.code_size)})
-	sizes.current_build += 1
-	slot := &sizes.snapshots[(sizes.current_build - 1) % SIZE_HISTORY_LIMIT]
-	memory.growing_arena_destroy(&slot.memory)
-	slot^ = {build = sizes.current_build, memory = memory.growing_arena_make(os.heap_allocator())}
 
 	allocator       := memory.growing_arena_allocator(&sizes.view_memory)
 	procedures, err := memory.make_slice(profile.Size_Procedure, len(report.procedures), allocator)
@@ -131,8 +141,8 @@ size_selection: Size_Selection
 	_ = copy(sorted, sizes.procedures)
 	profile.size_sort_snapshot(sorted)
 	sizes.sorted = sorted
-	slot.procedures, slot.available = profile.size_snapshot_clone(sorted, SIZE_SNAPSHOT_BYTES, memory.growing_arena_allocator(&slot.memory))
-	if !slot.available do memory.growing_arena_destroy(&slot.memory)
+	if cancellation.load(.Acquire) do return
+	sizes.pending_snapshot.data, sizes.pending_snapshot.available = profile.size_snapshot_clone(sorted, os.heap_allocator())
 
 	module_storage, module_error := memory.make_slice(profile.Size_Module, count, allocator)
 	if module_error != .None do return
@@ -167,7 +177,7 @@ size_selection: Size_Selection
 	}
 
 	sizes.ready = true
-	prepare_comparison(sizes.current_build - 1, cancellation)
+	prepare_comparison(sizes.current_build, cancellation, building = true)
 }
 
 @(private = "file")
@@ -194,8 +204,8 @@ prepare_size_pages :: proc(items: [] $Item, bytes: proc(item: ^Item) -> i64, tot
 
 @(private = "file")
 reset_comparison_data :: proc() {
-	sizes.baseline = 0
-	sizes.has_comparison, sizes.comparison_valid = false, false
+	sizes.baseline         = 0
+	sizes.comparison_valid = false
 	sizes.changes, sizes.module_changes         = nil, nil
 	sizes.map_to_compare, sizes.compare_to_map  = nil, nil
 	sizes.module_deltas, sizes.procedure_deltas = nil, nil
@@ -204,16 +214,21 @@ reset_comparison_data :: proc() {
 }
 
 // Baselines are build numbers. A new success compares with the preceding success.
-@(private) prepare_comparison :: proc(baseline: int, cancellation: ^Atomic(bool)) {
+@(private) prepare_comparison :: proc(baseline: int, cancellation: ^Atomic(bool), building := false) {
 	memory.growing_arena_clear(&sizes.comparison_memory)
 	reset_comparison_data()
 	sizes.baseline = baseline
-	if !sizes.ready || baseline <= 0 || baseline >= sizes.current_build do return
+	current_build := sizes.current_build + (1 if building else 0)
+	if !sizes.ready || baseline <= max(0, current_build - SIZE_HISTORY_LIMIT) || baseline >= current_build do return
 	snapshot := &sizes.snapshots[(baseline - 1) % SIZE_HISTORY_LIMIT]
-	if snapshot.build != baseline || !snapshot.available do return
-	sizes.has_comparison = true
-	cursor, valid       := profile.size_compare(snapshot.procedures, sizes.sorted)
+	if !snapshot.available || cancellation.load(.Acquire) do return
+	cursor, valid := profile.size_compare(snapshot.data.procedures, sizes.sorted)
 	if !valid do return
+	defer if !sizes.comparison_valid {
+		memory.growing_arena_clear(&sizes.comparison_memory)
+		reset_comparison_data()
+		sizes.baseline = baseline
+	}
 
 	allocator    := memory.growing_arena_allocator(&sizes.comparison_memory)
 	rows         := collections.array_make(profile.Size_Change, allocator = allocator)
@@ -246,7 +261,7 @@ reset_comparison_data :: proc() {
 	changes     := collections.array_to_slice(&rows)
 	modules, ok := profile.size_group_changes(changes, sizes.sorted, module_storage)
 	if !ok || cancellation.load(.Acquire) do return
-	if !prepare_size_links(modules, changes, allocator) do return
+	if !prepare_size_links(modules, changes, allocator) || cancellation.load(.Acquire) do return
 	sizes.changes, sizes.module_changes = changes, modules
 	sizes.comparison_valid = true
 }
@@ -347,7 +362,7 @@ size_row_activate :: proc(state: ^ui.Context, view: ui.Table_View, id: int) -> b
 	}
 	module_index := size_selection.module
 	is_module    := module_index >= 0
-	comparing    := sizes.comparison_valid && sizes.has_comparison
+	comparing    := sizes.comparison_valid
 	title_left, title_right := left, right
 	header_bottom := top + 33
 	if comparing {
@@ -648,7 +663,7 @@ draw_size_measurements :: proc(state: ^ui.Context, bounds: ui.Rect, before, afte
 	draw_size_measurements(state, {left, top + 26, right, top + 96}, baseline.value, current.value, "Baseline")
 
 	message := ""
-	if !sizes.ready || !sizes.comparison_valid || !sizes.has_comparison {
+	if !sizes.comparison_valid {
 		message = "No procedure comparison available."
 	} else if len(sizes.changes) == 0 {
 		message = "No procedure size changes."
