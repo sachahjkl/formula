@@ -121,6 +121,27 @@ With three choices per service, render needs at most three clock variants, save 
 An independent function has one body even with five services and 243 combinations at the root.
 Lower static operations to ordinary direct calls before optimization. Keep service policy out of backends.
 Compare IR, relocations and instructions with a hand-wired equivalent. Check that Modus pays nothing for unused services.
+Use [the dispatch fixture](../../../tests/data/service_dispatch_cost.fm) to separate the cost of choosing a provider
+from the cost of an indirect call. Keep both choices in the same executable. Prevent inlining at the sampled boundary.
+Compare each path with its explicit equivalent and keep the context guard on both indirect paths.
+
+### Dispatch measurements
+
+On Linux AMD64, compiler `ad2f948e` built the fixture with `--release --cache never`.
+One and sixteen compiler threads produced identical executables (SHA-256 `8dae876cf6fc126fa76f6600b99ed5e9e85d6580f5320d16d4a04cb9e31a6bc9`).
+Each process printed 7,000,000 after one million calls. Run on CPU 6 with `perf stat -e instructions:u`.
+The order was `a b c d d c b a` twice. Counts include process startup, mode selection and output.
+
+| Argument | Path | Sampled procedure bytes | User instructions, min–max |
+|---|---|---:|---:|
+| a | Static service | 15 | 16,001,875–16,001,877 |
+| b | Explicit pointer | 15 | 16,001,877–16,001,878 |
+| c | Scoped carrier | 84 | 33,001,894–33,001,898 |
+| d | Explicit callback pair | 84 | 33,001,894–33,001,901 |
+
+Both static bodies read the value once and return without a call.
+Both indirect bodies check the context, load the pair and call the callback through a register.
+The measurements compare these four paths only. They do not measure scheduling or elapsed time.
 
 ## Lifetime and tasks
 
