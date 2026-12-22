@@ -241,6 +241,9 @@ Avoid a second OS API. Extend the existing filesystem, temporal, random, network
 
 Index derived results by revision, declaration, configuration and compiler identity. Never persist process pointers.
 Track missing lookups and provider implementation changes. Changing the memory provider invalidates its consumers only.
+For a database build, keep the parent semantic index and the machine-code cache alive across provider edits.
+Change the operation body and the selected receiver independently. Compare each result with a fresh build.
+Require an unchanged sibling to retain reusable answers. Check the call graph as well as the executable.
 For AMD64 machine code, skip the checked-body lookup for service instances and callers with selected targets.
 The same syntax can bind different operations. Use the lowered argument order to identify the receiver passed at each site.
 Include the ordered service and provider declarations, receiver layout and selected target signature in the key.
