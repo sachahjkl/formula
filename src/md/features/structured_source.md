@@ -333,6 +333,17 @@ Show a change description field while the working copy is dirty. Commit requires
 Amend can retain the current description. Clear the field only after successful publication.
 Keep Undo and Redo at fixed positions as the draft changes. A second Redo click must never activate Amend.
 Reserve the publication controls even when a clean draft disables them.
+At 600 logical pixels, the code, map, history and data views must keep the same selection and actions.
+Remove secondary labels first. Keep publication actions distinct and mark clipped digests with an ellipsis.
+Copy the full digest even if only its prefix fits. A resize must never submit a change or clear pending input.
+When a resize hides a field, keep focus and its selection until the field returns.
+Limit horizontal scrolling to the overflow of visible code after the gutter and right margin.
+Measure the painted monospace runs, including their indentation, and add the continuation offset once.
+Ignore paths and detail rows. Skip measurement at the left edge. During a rename, keep the field and its controls visible.
+Start the map transition at the editor offset. Reduce the preview offset continuously to zero at the first map level.
+Keep the editor offset for the return trip while the visible code still needs it.
+If a selected row was visible, keep it visible when fewer rows fit. Preserve an intentional scroll away from that row.
+Show up to two rows before a new selection, but reserve a row for the selection first.
 Show the new whole-file pin in Details and print it on publication so the owner can reopen the database.
 Undo and Redo in this mode move only inside the draft. Never turn navigation into a database write.
 On the worker, prepare the complete suffix against the pinned bytes. Check the replay before taking the file lock.

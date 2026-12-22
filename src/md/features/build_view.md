@@ -9,9 +9,9 @@ The report and view modules still use compiler adapters. Track the existing impo
 
 The generated analyzer driver enters through `run` with parsed options and streams.
 The standalone inspector in `build.fm` enters through `open_view` with a source path.
-These are the only public operations. Both own the session until the worker stops.
-The dashboard, worker, capture routines and navigation share process-wide state.
-Keep them private to the module so a caller cannot bypass the worker's publication order.
+Both own the session until the worker stops. Formula Source hosts the same dashboard in Perf.
+Its editor thread draws the dashboard. Its worker serves requests and releases a retired report
+before mutating the graph. Keep the shared state private so callers cannot bypass publication order.
 Consumers that need data without a window use `std:devenv/build/report`.
 
 Use the native driver that already links project analyzers. A graphical invocation adds the view to
@@ -33,6 +33,15 @@ the source that must survive each write. Expression timings describe work in the
 the execution time of the checked program. A closed source build has its own inputs and outputs;
 its addresses and diagnostics never describe the original executable.
 
+Keep the duration of a short build consistent across the timeline, pipeline and history.
+Keep the full duration below ten milliseconds. Use microseconds or nanoseconds below one millisecond.
+A zero value means no time was recorded.
+Keep axes legible at high zoom by reducing the number of labels before hiding the end time.
+Use the same ticks for the overview and the trace. The overview adds phase durations.
+The trace measures from the recording origin and includes gaps. Keep each duration visible before shortening its label.
+The headless inspector checks actual text widths, including a short interval late in a build.
+It also checks an allocation failure during case folding, after the field has accepted the query.
+
 ## Window and worker
 
 The nonblocking boundary is `draw`. A tick reads the completion flag and submits work.
@@ -48,7 +57,9 @@ This keeps the frame's clock read independent of the mutable Linux import table.
 
 Use the first toolbar as the Windows title bar. Drag from any passive
 area, including the logo, path and build status. Reserve 112 logical
-pixels between controls. Move commands down when that space runs out.
+pixels between controls. Keep the group menu beside Rebuild while both fit.
+At 360 × 240, a third toolbar row cuts off the first line of code.
+Move commands down only when the group menu itself no longer fits.
 The Formula mark identifies both
 the application and its executable. Keep every page accessible at narrow
 widths through the overflow menu. User zoom applies to the whole interface,
@@ -63,6 +74,12 @@ thread. Use the same matcher for highlights and ranking, with byte ranges
 on UTF-8 boundaries. Keep match positions only for visible results. Filter
 by destination or restrict matching to contiguous text without rebuilding
 the corpus. A new query invalidates the previous selection and results.
+Each request owns a copy of the full query, including pasted text. Keep
+the copy and its folded bytes alive together while results are visible.
+Allow edits during ranking. Discard stale results after edits or closure.
+Report allocation failures separately from an empty result set.
+In a short pane, omit the column headings to keep one result visible
+below the filters, including in the embedded editor.
 Use orange behind matched graphemes to distinguish them from blue
 navigation and row selection. Keep the text dark on bright orange and
 white on burnt orange.
@@ -195,6 +212,30 @@ pass count. Draw elapsed work on the overview timeline. Its right edge is
 the present, not a prediction. Report indexing follows compiler work and
 must not contribute to compiler throughput.
 Each procedure carries its module qualifier, even when names repeat.
+Keep one selectable procedure row below the phase bars even at 360 × 240.
+Measure formatted durations before placing the bars. Remove intermediate ticks
+before their labels touch. Give names, byte counts and bars priority over the
+module column and the summary. Keep the user's split as a fraction of the
+width. A temporary limit during resize must leave that preference unchanged.
+On the profile page, stack the distributions when they need more width.
+Scroll them independently so the procedure list stays within reach.
+
+A smaller window cannot remove a page, a result row or a command. Keep the two navigation bars
+and the status bar outside the scrolling region. Use the actual window for flexible pages.
+For a chart or a set of linked panes, reserve space for its controls, headers and at least one
+row per list. If these do not fit, expose both axes of the page through the same scroll area.
+Use its translated bounds for hit testing and paint. A nested table still owns its wheel events.
+Keep Shift+wheel for zoom in the Threads plot. Use the horizontal track to move this page.
+Keep the replay action visible above pass comparisons. Scroll the in-memory byte preview
+separately so its last byte stays reachable when the detail pane narrows.
+Remember the page position in navigation history. Keep search independent of the page under it.
+Constrain splitter positions only for the current layout. Only user input changes the stored fraction.
+Mark clipped names and paths at a grapheme boundary. A clipped label never changes the copied value.
+Code panes scroll by whole source columns. Do not insert ellipses into source or instruction text.
+In a short inspector, keep the properties and the selected value above the status bar.
+Drop repeated headings before a property row or the Copy button. Hide the context column
+when a narrow list needs its space for the name. Reserve the right part of the footer for its action.
+
 Rebuilding retires the previous report on the worker. A frame draws only the
 visible rows; the report stays valid while a frame uses it.
 

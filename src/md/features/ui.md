@@ -103,7 +103,27 @@ Some compositors omit window decorations. Paint a contrasting two-pixel frame in
 modal surface after the controls so it stays visible over a panel of the same color.
 Request creation during an input pass. The host owns the child until dismissal or shutdown.
 
-Tables, trees and folding sections borrow the caller's data and expansion state. Numeric controls
+Composite panels such as Build calls and inspection need room for controls even in a small window.
+Reserve a track only on overflow. Either track can force the other. Clamp both offsets on resize.
+Return the visible clip and the translated layout rectangle in absolute logical pixels.
+The caller scopes the clip around its children so painting and hit testing exclude the tracks.
+Each track takes wheel input for its axis. Over content, reserve Shift+wheel for horizontal
+motion and leave ordinary wheel input to nested tables. A chart that already uses
+Shift+wheel for zoom can reserve that gesture. Its tracks still accept the wheel.
+Keep the same ellipsis in Source and Build. Count whole graphemes only until the first overflow.
+A long file path must never require measuring the entire string to paint a short label.
+
+Tables, trees and folding sections borrow the caller's data and expansion state.
+Each table keeps its last positive row capacity with its scroll position. This keeps independent
+navigation histories separate, even when they share a control ID. On shrink, move the first row
+only enough to keep a previously visible selection in view. Respect a wheel scroll that hid it.
+If no row fits, keep the position and capacity. An empty data set clears both and the selection.
+The body keeps the table's horizontal bounds even when no rows fit. A table inside a wider
+scrolling panel can lie entirely to the left of the window. Never use a coordinate as a presence flag.
+Apply the same rule before hit testing, drawing a frozen table or positioning a scrollbar.
+Repeating it during the table pass must preserve input from those controls.
+
+Numeric controls
 and color pickers report changes like sliders. A multiline editor uses the same grapheme and
 selection rules as a field. Grow edit records and history bytes with the document. Discard
 redo on a new edit. The application can dedicate an allocator and a byte budget to history.
