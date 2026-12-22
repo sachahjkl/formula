@@ -251,6 +251,7 @@ Keep the last pin printed by the editor. Each successful save changes the pin an
 When you close the window, the editor requests a final save. If it fails, return to the editor or explicitly exit without saving.
 For a temporary write error, select **Retry**. If another writer changed the file, automatic saves stop.
 Select **Back to editor** to copy unfinished input.
+If the editor opened and verified the database, **Exit without saving** returns exit status 0, even after a rejected edit.
 A draft includes the checked gestures, the Undo and Redo positions, the description and any unfinished field with its selection.
 Compilation and export still use the published program. For example, an unfinished integer field containing `12x` leaves the executable unchanged.
 

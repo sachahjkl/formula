@@ -159,6 +159,8 @@ Serialize Commit and Amend with saves. A successful publication invalidates pend
 If the physical parent changes, keep the local input and stop automatic retries. Preserve the existing recovery diagnostic.
 On a native close request, flush the latest pending input. Keep the event loop responsive until the worker confirms publication.
 If the write fails, keep the window open and offer retry or explicit exit without saving. A forced process exit can lose unconfirmed input.
+An explicit exit without saving ends a verified in-place session successfully, even after a rejected edit.
+A failure to open, load or restore the editor still returns a failure status. Without explicit discard, a rejected edit needs a confirmed draft.
 Test deadlines with an injected clock. Hold a save in flight while typing, pasting and selecting a multibyte character.
 Check the recovered draft, the published executable and the operation log after each transition.
 
