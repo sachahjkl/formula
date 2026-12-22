@@ -649,9 +649,13 @@ serial walk can evaluate constants between visits.
   - The editor records the source file, declaration node and symbol of each template cloned during body checking.
     These are scheduling hints, never type or binding proofs. Ignore changed files, shifted symbols, nested scopes and replacements.
   - During replay the coordinator validates the current declaration and links private copy slots in request order.
-    Body workers prepare independent syntax trees in their program-owned arenas. No worker reads a sibling's output.
-    After the join only the serial checker can take a copy. It still resolves each call, validates its constraints and checks the instance cache.
-    Only a real request allocates a file identity and fresh annotations. Missing or unused copies cannot change publication order.
+    Workers build private source files with fresh annotations and independent syntax trees in their program-owned arenas.
+    No worker reads a sibling's output or appends to the program's file table.
+    After the join only the serial checker can take a file. It resolves the call, validates constraints and checks the instance cache.
+    Only a real request assigns a file number, caller location and iteration plan. Unused copies cannot change publication order.
+    Use the same file constructor on a worker and on the coordinator. A failed preparation leaves the request for the coordinator.
+    An expansion switches between the caller's bindings for arguments and its own bindings for defaults and the body.
+    Save and restore only the live entries of both tables. Keep the active body unchanged during this switch.
   - Keep one unmodified, renumbered syntax tree per source template in the editor index.
     A template's nested scopes, inserts and replacements can depend on the caller. Exclude these templates.
     Require the same symbol, source file, declaration node and unchanged file before borrowing a tree.

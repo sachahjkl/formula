@@ -1489,6 +1489,56 @@ At 16 threads, the body pass took 73.71 / 72.85 ms and compilation took 298.46 /
 The complete report took 567.61 / 566.19 ms. The runner retired 288.124 / 287.793 billion user instructions.
 The CLI has no scheduling hints. The 16-thread FMDB median remained 12.5 ms above text.
 
+### Prepare private files for generic instances and expansions
+
+Compare with `8009405f` on the fixed 615-file corpus. Six instrumented checks at 16 threads
+observed 2,462 generic procedure instances and 2,068 expansions per check.
+Subtract nested calls and their logging from each measured interval. These times include timer overhead.
+
+| Coordinator work, mean ms per check | Before | After |
+| --- | ---: | ---: |
+| Generic instance file | 1.224 | 0.645 |
+| Generic name | 1.458 | 1.628 |
+| Signature and ABI | 2.245 | 2.304 |
+| Specialized body | 18.072 | 18.424 |
+| Expansion file | 0.778 | 0.398 |
+| Save caller bindings | 0.332 | 0.241 |
+| Prepare argument scope | 0.664 | 0.412 |
+| Expansion body | 2.773 | 2.651 |
+
+Workers prepared 4,526 private files. The coordinator still published each file in request order.
+There were 1,205 serial body checks and 86 full specialization replays. The index occupied 25,839,160 bytes in both versions.
+A separate contiguous header array raised the first wave from 8.07 to 8.58 ms without improving the complete report.
+We kept headers with their worker allocations.
+
+Run the candidate, baseline, baseline and candidate in that order. Each run has six pairs per thread count.
+Use the median of twelve indexed builds per version and thread count.
+
+| Indexed Perf, median ms | 1 thread before / after | 16 threads before / after |
+| --- | ---: | ---: |
+| Rebuild the editor index separately | 257.90 / 256.56 | 256.27 / 256.14 |
+| Body pass | 115.52 / 119.89 | 72.62 / 71.66 |
+| All checks | 178.90 / 186.05 | 108.33 / 107.56 |
+| Load, check and generate | 1410.20 / 1465.26 | 296.35 / 295.38 |
+| Complete report | 1659.06 / 1724.81 | 565.09 / 566.14 |
+
+The CLI has no previous index. Six balanced rounds gave these median wall times:
+
+| CLI, median ms | 1 thread before / after | 16 threads before / after |
+| --- | ---: | ---: |
+| Text | 1535 / 1537.5 | 299.5 / 296 |
+| FMDB | 1624.5 / 1578 | 313.5 / 313 |
+
+All 96 measured Perf builds and 48 CLI builds matched their respective executable references.
+All 26 JSON diagnostics matched at both thread counts across the two versions.
+
+In reverse order, checks took 179.36 / 177.84 ms at one thread and 108.93 / 107.79 ms at 16 threads.
+At 16 threads, compilation took 297.80 / 296.93 ms. The report took 566.41 / 567.36 ms.
+The check improved in both 16-thread runs. The complete report cost about one extra millisecond.
+The one-thread slowdown in the first indexed run did not repeat in reverse order.
+In 48 additional CLI builds with hardware counters, one-thread instruction counts changed by less than 0.01%.
+All 48 images matched the CLI reference. The uninstrumented 16-thread FMDB median remained 17 ms above text.
+
 ### Moving a procedure between compiler modules
 
 Freeze `src/driver` on Linux amd64 with `--release --portable --database`. Use a separate copy for each trial.
