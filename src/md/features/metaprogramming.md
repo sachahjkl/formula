@@ -342,6 +342,10 @@ Field validators pass `type_info(T).fields[index].location` to `compiler.error`.
 
 Procedures marked `#expand` expand inline at the call site with full hygiene by default: local names inside the macro never capture bindings in the caller. When a macro needs controlled access to a caller's lexical bindings, it receives a compile-time `Scope` parameter defaulted to `#scope_caller`:
 
+The checker needs the separate scope chain while an expansion is active. Restore the caller's lookup mode on every exit.
+Nested expansions restore the outer expansion's mode. After the last expansion, the caller can again use its binding stack
+and revalidate terminal blocks against the current locals. Keep the data-flow decision to stop tracking writes independent of lookup.
+
 ```formula
 alpha :: proc(c1 := #scope_caller) #expand {
 	value := 19
