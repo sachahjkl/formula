@@ -376,7 +376,7 @@ An identifier mask already locates the first delimiter. Only a short tail needs 
   A second wave replaces only the jobs it retried. Workspace checks use the same publication path.
 - **Reuse the result of local lookup.** A local variable cannot be an untyped integer constant. Pass that answer to the enclosing operator after checking the binding, so the first lookup still records the read.
 - **Reachability only needs new edges.** Seed the roots and collect candidate names in one pass over the symbol array. Extra names can only cause extra lookups. A symbol already in the queue cannot add another entry. If a module has no remaining candidates and a file has no import aliases, skip the token scan for its queued declarations. Keep the resolved-reference scan after body checking.
-- **Evaluate literal divisors in reachability batches.** Without a computed binding, the integer evaluator only reads the literal or its checked value. Reserve serial evaluation for computed bindings and conditional expressions.
+- **Evaluate literal divisors in reachability batches.** Without a computed binding, the integer evaluator only reads the literal or its checked value. Reserve serial evaluation for computed bindings.
 - **Bound the reachability team.** Use at most eight participants for a queue prefix of up to 512 symbols.
   Each participant claims four symbols at a time so long bodies can overlap.
 - **Measure reachability across waves.** A new OS thread for every small queue prefix can cost more than the walk.
@@ -413,6 +413,11 @@ An identifier mask already locates the first delimiter. Only a short tail needs 
   `tests/program_tables_full.fm` checks that edge and compiles programs that cross the former table capacities.
 
 ## The check guards the lowering
+
+- **A compile-time conditional expression keeps its checked branch.** Store the branch with the checker annotations, including in specializations and compile-time iterations.
+  Reachability and IR use that decision without reading the condition or the discarded branch.
+  Probes do not publish decisions. Retries clear them with the other expression annotations.
+  Ordinary conditionals retain runtime evaluation.
 
 - **Native constant folding reads checked namespace bindings.** A generic record selector can name a constant, an enum member or a field.
   Read the bound declaration, the enum type or the checked receiver to distinguish these cases.
