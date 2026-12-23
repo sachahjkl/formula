@@ -16,7 +16,6 @@
 
 // Shared budget for bounded checker test arenas. Production workspaces inherit their parent's capacity.
 WS_ARENA_SIZE :: 2 * GIB
-WS_PRELUDE_UNIT_OFFSET :: i64(12)
 WS_MAX_BUILTIN_ARGS :: 4
 
 // Releases the workspaces of compile-time `#run` execution: the program of each, which lives in its arena, then the
@@ -777,7 +776,7 @@ workspace_collect_user_decls :: proc(ws: ^Workspace_State) -> bool {
 workspace_body_candidate :: proc(sub: ^Program, id, first: u32, recheck_waited: bool) -> bool {
 	symbol := &sub.symbols[id]
 	return !symbol.removed && symbol.kind == .Proc && !symbol.is_polymorphic && !symbol.is_foreign &&
-	!symbol.checked && (id >= first || (recheck_waited && symbol.waited))
+	.Type_Waited not_in symbol.delivery && !symbol.checked && (id >= first || (recheck_waited && .Body_Waited in symbol.delivery))
 }
 
 // Workers leave the waiting list intact. The coordinator visits the same declarations even if scheduling fails.
@@ -811,53 +810,152 @@ workspace_prepare_bodies :: proc(sub: ^Program, first: u32, recheck_waited: bool
 	_ = run_pass4_parallel_wave(sub, candidates[:count], schedule, 0, results)
 }
 
-workspace_check_decls_and_bodies :: proc(sub: ^Program, sym_start: u32, recheck_waited: bool) -> i64 {
-	if sub.table_full do return 0
-	checked_units := i64(0)
-	// Resolve declarations in `sym_start ..< sub.symbol_count`, with the expansions of `check_program`.
-	if sym_start < sub.symbol_count {
-		resolve_declarations(sub, sym_start)
-		if sub.table_full do return 0
-		checked_units += i64(sub.symbol_count - sym_start)
-	}
-	if recheck_waited {
-		for sid := u32(1); sid < sub.symbol_count; sid += 1 {
-			sym := &sub.symbols[sid]
-			if sym.removed || sym.kind != .Const || !sym.waited do continue
-			sym.waited      = false
-			sub.waiting_hit = false
-			if sym.const_is_array do _ = const_aggregate_settle(sub, sid)
-			else do _ = eval_const_symbol(sub, sid)
-			if sub.table_full do return checked_units
-			if !sym.waited && sym.const_evaluated {
-				checked_units += 1
+// A wait belongs to this declaration. The next declaration starts with a clean wait flag.
+resolve_workspace_type :: proc(p: ^Program, sid: u32) {
+	symbol := &p.symbols[sid]
+	before := check_attempt_begin(p)
+	symbol.delivery -= {.Type_Waited}
+	#partial switch symbol.kind {
+	case .Type:
+		ensure_type_layout(p, resolve_type_symbol(p, sid))
+	case .Proc:
+		resolve_single_proc_decl(p, sid)
+	case .Proc_Group:
+		resolve_proc_group_members(p, sid)
+	case .Global:
+		_ = resolve_global_type(p, sid)
+	case .Const:
+		node := p.files[symbol.file_index].ast.nodes[symbol.decl_node]
+		if node.a == parser.NO_NODE {
+			workspace_retry_alias(p, sid)
+			if symbol.alias_target == 0 {
+				if p.waiting_mode do p.waiting_hit = workspace_alias_wait(p, sid)
+				else do check_const_initializer(p, sid, symbol.file_index, node.b)
 			}
+		} else {
+			ensure_type_layout(p, resolve_type_node(p, symbol.file_index, node.a))
 		}
 	}
-	check_defaults_and_global_values(sub, sym_start)
-	if sub.table_full do return checked_units
-	if sym_start <= 1 do check_context_default_values(sub)
-	if sub.table_full do return checked_units
+	if check_attempt_waited(p, before) {
+		symbol.delivery += {.Type_Waited}
+		if symbol.kind == .Global || symbol.kind == .Proc do symbol.type_id = TYPE_INVALID
+	} else if p.error_count > before.errors {
+		symbol.delivery += {.Failed}
+	}
+}
+
+workspace_retry_types :: proc(p: ^Program, end: u32) -> i64 {
+	checked := i64(0)
+
+	for sid := u32(1); sid < end; sid += 1 {
+		symbol := &p.symbols[sid]
+		if symbol.removed || .Type_Waited not_in symbol.delivery do continue
+		resolve_workspace_type(p, sid)
+		if p.table_full do return checked
+		if .Type_Waited in symbol.delivery do continue
+		checked += 1
+		if symbol.alias_target != 0 || .Failed in symbol.delivery do continue
+		if symbol.kind == .Const {
+			symbol.delivery += {.Constant_Waited}
+			continue
+		}
+		if symbol.kind == .Proc do symbol.delivery += { .Body_Waited }
+		_ = check_defaults_and_global_values(p, sid, sid + 1)
+	}
+
+	return checked
+}
+
+// Clear the previous wave together so a forward reference can evaluate its dependency on demand.
+workspace_retry_constants :: proc(sub: ^Program, first_new: u32) -> i64 {
+	first := first_new
+
+	for sid := u32(1); sid < first_new; sid += 1 {
+		sym := &sub.symbols[sid]
+		if sym.removed || sym.kind != .Const || sym.alias_target != 0 || .Type_Waited in sym.delivery || .Constant_Waited not_in sym.delivery do continue
+		if first == first_new do first = sid
+		sym.delivery -= {.Constant_Waited}
+		sym.delivery += {.Constant_Ready}
+	}
+
+	checked := i64(0)
+
+	for sid := first; sid < first_new; sid += 1 {
+		if .Constant_Ready not_in sub.symbols[sid].delivery do continue
+		sub.symbols[sid].delivery -= {.Constant_Ready}
+		if .Constant_Waited in sub.symbols[sid].delivery do continue
+		sub.waiting_hit = false
+		errors         := sub.error_count
+		_ = eval_const_symbol(sub, sid)
+		if sub.error_count == errors do check_module_constant_initializer(sub, sid)
+		if sub.error_count == errors do check_typed_constant_value(sub, sid, true)
+		if sub.table_full do break
+		if sub.error_count > errors do sub.symbols[sid].delivery += { .Failed }
+		if .Constant_Waited not_in sub.symbols[sid].delivery && sub.symbols[sid].const_evaluated do checked += 1
+	}
+
+	return checked
+}
+
+workspace_check_decls_and_bodies :: proc(sub: ^Program, sym_start: u32, recheck_waited: bool) {
+	// A later pass can unlock an earlier one. Stop at the first pass with no new or completed unit.
+	first := sym_start
+	retry := recheck_waited
+
+	for {
+		before := sub.workspace_checked_units
+		workspace_check_units(sub, first, retry)
+		if sub.table_full || !sub.waiting_mode || sub.workspace_checked_units == before || !workspace_has_waits(sub) do break
+		first = sub.symbol_count
+		retry = true
+	}
+}
+
+@(private = "file")
+workspace_check_values :: proc(sub: ^Program, first: u32, retry: bool) -> i64 {
+	sub.checking_workspace_value = true
+	defer sub.checking_workspace_value = false
+	checked := i64(0)
+	if retry {
+		checked += workspace_retry_types(sub, first)
+		if sub.table_full do return checked
+		checked += workspace_retry_constants(sub, first)
+		if sub.table_full do return checked
+	}
+	sub.waiting_hit = false
+	checked        += check_defaults_and_global_values(sub, first)
+	if !sub.table_full do check_context_default_values(sub, retry)
+	return checked
+}
+
+@(private = "file")
+workspace_check_units :: proc(sub: ^Program, sym_start: u32, recheck_waited: bool) {
+	if sub.table_full do return
+	// An addition can contain only directives. Their symbols appear during expansion.
+	resolve_declarations(sub, sym_start)
+	if sub.table_full do return
+	sub.workspace_checked_units += i64(sub.symbol_count - sym_start)
+	retried := workspace_check_values(sub, sym_start, recheck_waited)
+	if sub.table_full do return
+	sub.workspace_checked_units += retried
 	workspace_prepare_bodies(sub, sym_start, recheck_waited)
 
 	// A body can lift more procedures. Visit them after the declarations that were ready at the start of this wave.
 	for sid := u32(1); sid < sub.symbol_count; sid += 1 {
 		if !workspace_body_candidate(sub, sid, sym_start, recheck_waited) do continue
-		sym    := &sub.symbols[sid]
-		errors := sub.error_count
-		sub.waiting_hit = false
-		sym.waited      = false
-		check_single_proc_body(sub, sid)
-		if sub.table_full do return checked_units
-		if sub.waiting_mode && sub.waiting_hit {
-			sym.waited      = true
-			sub.error_count = errors
-		} else if sym.checked {
-			checked_units += 1
-		}
+		workspace_check_body(sub, sid)
+		if sub.table_full do return
 	}
+}
 
-	return checked_units
+// A replacement and an original body can both depend on an addition from the next round.
+@(private = "file")
+workspace_check_body :: proc(sub: ^Program, sid: u32) {
+	before := check_attempt_begin(sub)
+	check_single_proc_body(sub, sid)
+	if check_attempt_waited(sub, before) {
+		sub.symbols[sid].delivery += {.Body_Waited}
+	}
 }
 
 workspace_sym_decl_source :: proc(sub: ^Program, sid: u32) -> string {
@@ -1097,14 +1195,32 @@ workspace_apply_body_replace :: proc(ws: ^Workspace_State, decl_idx: i64, new_bo
 		s.has_push_context   = false
 		s.calls_indirect_ctx = false
 		symbols_before      := sub.symbol_count
-		check_single_proc_body(sub, sid)
+		workspace_check_body(sub, sid)
 
-		// The literals of the new body are procedures of their own, and the wave that checks the procedures of the
-		// program is over: they are checked here, else they had no code and a call of one stopped the compiler.
-		for lifted := symbols_before; lifted < sub.symbol_count; lifted += 1 do check_single_proc_body(sub, lifted)
+		// The ordinary body pass has already finished. It did not see the literals of the replacement.
+		for lifted := symbols_before; lifted < sub.symbol_count && !sub.table_full; lifted += 1 {
+			workspace_check_body(sub, lifted)
+		}
 	}
 	if sub.table_full do return workspace_storage_failure(ws, "cannot check the replacement procedure body")
 	return true
+}
+
+workspace_declaration_waiting :: proc(state: Workspace_Delivery) -> bool {
+	return .Type_Waited in state || .Constant_Waited in state || .Value_Waited in state || .Body_Waited in state
+}
+
+workspace_has_waits :: proc(sub: ^Program) -> bool {
+	for sid := u32(1); sid < sub.symbol_count; sid += 1 {
+		symbol := &sub.symbols[sid]
+		if !symbol.removed && workspace_declaration_waiting(symbol.delivery) do return true
+	}
+
+	for default in sub.context_defaults {
+		if default.waited do return true
+	}
+
+	return pending_directives(sub)
 }
 
 workspace_build_wave :: proc(ws: ^Workspace_State, parsed := false) -> bool {
@@ -1123,8 +1239,12 @@ workspace_build_wave :: proc(ws: ^Workspace_State, parsed := false) -> bool {
 
 	for id, index in ws.decl_syms {
 		symbol := &ws.sub.symbols[id]
-		if symbol.removed || symbol.delivered || symbol.waited do continue
-		symbol.delivered = true
+		if symbol.removed || .Delivered in symbol.delivery || .Failed in symbol.delivery || workspace_declaration_waiting(symbol.delivery) do continue
+		if symbol.alias_target != 0 {
+			target := &ws.sub.symbols[resolve_symbol_alias(ws.sub, id)]
+			if .Failed in target.delivery || workspace_declaration_waiting(target.delivery) do continue
+		}
+		symbol.delivery += {.Delivered}
 		wave[count]      = u32(index)
 		count += 1
 	}
@@ -1162,13 +1282,11 @@ workspace_begin_impl :: proc(ws: ^Workspace_State, parent: ^Program, resolved_ro
 	prepare_declarations(sub)
 
 	sub.waiting_mode = true
-	units := workspace_check_decls_and_bodies(sub, 1, false)
+	workspace_check_decls_and_bodies(sub, 1, false)
 	if sub.table_full {
 		ws.failed = true
 		return false
 	}
-	// Also count prelude/builtin units in round 1 (matching C11 compiler unit count > 10).
-	ws.last_checked_units = units + WS_PRELUDE_UNIT_OFFSET
 
 	return workspace_build_wave(ws)
 }
@@ -1196,9 +1314,8 @@ workspace_message_next_impl :: proc(parent: ^Program, ws: ^Workspace_State) -> i
 		if ws.phase_state == .After_Parsed_All {
 			prepare_declarations(sub)
 			sub.waiting_mode = true
-			units := workspace_check_decls_and_bodies(sub, 1, false)
+			workspace_check_decls_and_bodies(sub, 1, false)
 			if sub.table_full do continue
-			ws.last_checked_units = units + WS_PRELUDE_UNIT_OFFSET
 			if !workspace_build_wave(ws) do return 0
 			continue
 		}
@@ -1212,29 +1329,17 @@ workspace_message_next_impl :: proc(parent: ^Program, ws: ^Workspace_State) -> i
 			// Close the wave so `#run` in `.Modify` mode may now execute procedures from this wave.
 			for index in ws.wave_syms {
 				sid := ws.decl_syms[index]
-				sub.symbols[sid].wave_closed = true
+				sub.symbols[sid].delivery += {.Wave_Closed}
 			}
 
 			// Only a newly closed wave can unblock a waiting #run.
-			if sub.modify_mode && len(ws.wave_syms) > 0 {
-				has_waited := false
-
-				for sid := u32(1); sid < sub.symbol_count; sid += 1 {
-					if !sub.symbols[sid].removed && sub.symbols[sid].waited {
-						has_waited = true
-						break
-					}
-				}
-
-				if has_waited {
-					sub.waiting_mode = true
-					units := workspace_check_decls_and_bodies(sub, sub.symbol_count, true)
-					if sub.table_full do continue
-					ws.last_checked_units = units
-					if !workspace_build_wave(ws) do return 0
-					if len(ws.wave_syms) > 0 do continue
-				}
+			if sub.modify_mode && len(ws.wave_syms) > 0 && workspace_has_waits(sub) {
+				workspace_check_decls_and_bodies(sub, sub.symbol_count, true)
+				if sub.table_full do continue
+				if !workspace_build_wave(ws) do return 0
+				if len(ws.wave_syms) > 0 do continue
 			}
+			sub.workspace_context_closed = true
 			ws.last_phase  = 1 // Phase.Typechecked_All
 			ws.phase_state = .After_Typechecked_All
 			return 2 // Message.Phase
@@ -1257,42 +1362,25 @@ workspace_message_next_impl :: proc(parent: ^Program, ws: ^Workspace_State) -> i
 					continue
 				}
 				sym_before := sub.symbol_count
+				sub.workspace_checked_units = 0
 				register_file_decls(sub, 0, gen_fi)
-				sub.waiting_mode = true
-				units := workspace_check_decls_and_bodies(sub, sym_before, true)
+				workspace_check_decls_and_bodies(sub, sym_before, true)
 				if sub.table_full do continue
-				ws.last_checked_units = units
 				if !workspace_build_wave(ws) do return 0
 				continue
 			}
 			// No code added: finalize any remaining waiting declarations as real errors.
 			sub.waiting_mode = false
+			sub.waiting_hit  = false
+			if workspace_has_waits(sub) do workspace_check_decls_and_bodies(sub, sub.symbol_count, true)
 
-			for sid := u32(1); sid < sub.symbol_count; sid += 1 {
-				if !sub.symbols[sid].removed && sub.symbols[sid].waited && sub.symbols[sid].kind == .Const {
-					sub.symbols[sid].waited = false
-					if sub.symbols[sid].const_is_array do _ = const_aggregate_settle(sub, sid)
-					else do _ = eval_const_symbol(sub, sid)
-				}
-			}
-
-			for sid := u32(1); sid < sub.symbol_count; sid += 1 {
-				if !sub.symbols[sid].removed && sub.symbols[sid].waited && sub.symbols[sid].kind == .Proc {
-					sub.symbols[sid].waited = false
-					check_single_proc_body(sub, sid)
-				}
-			}
-
-			if sub.error_count == 0 do check_contracts(sub)
+			// A later wave can supply an assertion operand or replace a procedure used by a file #run.
 			if sub.table_full do continue
-			check_context_closure(sub)
-			if sub.table_full do continue
-			check_import_guards(sub)
-			if sub.table_full do continue
-			sub.entry_symbol = lookup_module_symbol(sub, 0, "main")
-			check_warnings(sub)
+			check_file_assertions(sub)
+			recorder: Check_Step_Recorder
+			passed := !sub.table_full && finish_program_checks(sub, &recorder)
 			workspace_forward_successful_diagnostics(sub)
-			if sub.table_full || sub.error_count > 0 {
+			if !passed || sub.table_full || sub.error_count > 0 {
 				ws.failed      = true
 				ws.phase_state = .Finished
 				return 0

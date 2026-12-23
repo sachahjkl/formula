@@ -719,6 +719,8 @@ Use `~` for binary exclusive OR or unary complement. `^T` is a pointer type.
 - `build --impure` runs a build script's top-level `#run` statements as native code. Use it with executable mode and a root module without `main`.
 - `build --emit obj` and `build --emit ir` write their requested outputs when a top-level `#run` succeeds, even without `main`.
 - A standalone `#run { ... }` executes during checking. The block cannot read a runtime local from its caller.
+- Each `#run` initializes an ordinary global or `@(static)` local on its first read, write or address operation.
+- At startup, ordinary globals start at zero. Initializers run in declaration order within each module, before context defaults and `@(init)` procedures.
 - Mark a mutable module variable with `#no_reset` to keep its last successful compile-time value at startup.
 - `#compile_time` identifies compile-time execution. `#procedure` gives the current name. `#filepath` gives the remapped source directory.
 - `#procedure_of_call f(expr)` selects the concrete procedure without running it or its arguments. Supply only runtime arguments to that procedure.
@@ -912,6 +914,7 @@ A result exposes `declarations`, `inputs`, `modifications`, `procedures`, `forei
 ## Rules and Common Pitfalls
 
 - **Integer constants**: two untyped constants compute on signed 128-bit words. `~3` gives `-4`. Use `~u8(3)` for an eight-bit mask.
+- **Numeric inference**: a later operand can give an untyped number its type, including at file scope. With `scale: f32`, `2.0 * scale` has type `f32`.
 - **Floating-point range**: an untyped integer must fit before rounding. The largest `u128` fits in `f64` and exceeds the range of `f32`.
 - **Rotations**: `<<<` and `>>>` rotate left and right at shift precedence. The unsigned count wraps at the operand width. `u8(0x81) <<< 9` gives `3`.
 - **Division**: `half: f32 = 1 / 2` gives `0.5`. In `f32(1 / 2)`, integer division gives zero before conversion. Use `f32(1.0 / 2)` for `0.5`.

@@ -116,6 +116,9 @@ Show only the type or remaining signature beside the label. The first argument a
 An import belongs to the active file, even when a sibling already imports the module.
 Use the checked graph first. Never propose a private declaration from another module.
 For an unimported standard module, resolve the library declarations once per provider. Skip procedure bodies.
+Parsing still retains the bodies of all imported modules. Give the catalogue its own command arena
+so a library that fits a normal check can also supply completions. Destroy the program before releasing
+the arena, immediately on failure or at provider shutdown after a successful build.
 Emit one import per eligible folder in walk order. A child can separate two files in its parent.
 Use the walker's relative path. A quote or line break in a folder can change the generated source.
 Discard the catalogue on unsafe paths, read failures or allocation failures. Keep declaration diagnostics local to the library.

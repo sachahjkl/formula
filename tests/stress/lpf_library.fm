@@ -1,0 +1,96 @@
+#module main
+
+#import "std:devenv/lpf/transport"
+#import "std:devenv/lpf/wire"
+#import "std:memory"
+#import "std:os"
+#import "std:path"
+#import "std:strings"
+#import "std:testing"
+#import "std:text/strconv"
+
+library_reply :: proc(channel: ^transport.Channel, buffer: []u8) -> (wire.Msg_Header, []u8) {
+	deadline := os.monotonic_nanoseconds() + 30_000_000_000
+
+	for os.monotonic_nanoseconds() < deadline {
+		header, payload, fault := transport.host_pop(channel, buffer)
+		if fault == .None do return header, payload
+		if fault != .Empty do break
+		state := wire.Provider_State(channel.ctrl.provider_state.load(.Acquire))
+		if state == .Closed || state == .Crashed do break
+		_ = transport.host_wait_readable(channel, 100)
+	}
+
+	return {}, nil
+}
+
+@(test)
+large_library_completion :: proc(t: ^testing.T) {
+	compiler, found := os.lookup_env("FORMULA_TEST_BIN")
+	if !testing.expect(t, found && path.is_absolute(compiler), "FORMULA_TEST_BIN names the compiler") do return
+	root, failure := os.make_directory_temp("", "formula_lpf_catalogue_*")
+	if !testing.expect_value(t, failure, os.Error.None) do return
+	defer _ = os.remove_all(root)
+
+	// FORMULA_ROOT takes precedence over the library next to the executable in both child processes.
+	previous, configured := os.lookup_env("FORMULA_ROOT")
+	if !testing.expect_value(t, os.set_env("FORMULA_ROOT", root), os.Error.None) do return
+	defer {
+		if configured do _ = os.set_env("FORMULA_ROOT", previous)
+		else do _ = os.unset_env("FORMULA_ROOT")
+	}
+	folder := path.join(root, "library/counter")
+
+	for module_path in ["library/sys/failure", "library/sys/windows/start"] {
+		if !testing.expect_value(t, os.copy_directory_all(module_path, path.join(root, module_path)), os.Error.None) do return
+	}
+
+	if !testing.expect_value(t, os.make_directory_all(folder), os.Error.None) do return
+	// Parsing retains every statement even when the catalogue skips body checks.
+	body, repeated := strings.repeat("value += 1\n", 16384)
+	if !testing.expect_value(t, repeated, memory.Allocator_Error.None) do return
+
+	for index in 0..<160 {
+		buffer: [32]u8
+		number, _ := strconv.format_int(buffer, index)
+		name      := strings.concatenate({"increment", number, ".fm"}) or_else ""
+		source    := strings.concatenate({"#module counter\nincrement", number, " :: proc(initial: int) -> int {\nvalue := initial\n", body, "return value\n}\n"}) or_else ""
+		if !testing.expect(t, len(source) > 0 && len(name) > 0, "generated module") do return
+		if !testing.expect_value(t, os.write_entire_file(path.join(folder, name), transmute([]u8) source), os.Error.None) do return
+	}
+
+	checked, fault := os.process_run({command = {compiler, "check", folder}})
+	if !testing.expect_value(t, fault, os.Error.None) do return
+	defer os.process_output_destroy(checked)
+	if !testing.expectf(t, checked.exit_code == 0, "valid library: {}", string(checked.stderr_bytes)) do return
+
+	supervisor: transport.Supervisor
+	transport.supervisor_init(&supervisor, compiler)
+	if !testing.expect(t, transport.supervisor_start(&supervisor), "start provider") do return
+	defer transport.supervisor_stop(&supervisor)
+	if !testing.expect(t, transport.supervisor_wait_ready(&supervisor, 5000), "provider ready") do return
+	channel := &supervisor.channel
+	buffer: [65536]u8
+	hello, encoded := wire.encode_hello(buffer, wire.CAP_DIAGNOSTICS | wire.CAP_COMPLETION, "catalogue", root)
+	if !testing.expect(t, encoded && transport.host_push(channel, { kind = .Hello, req_id = 1 }, hello) == .None, "send hello") do return
+	ack, _ := library_reply(channel, buffer)
+	if !testing.expect(t, ack.kind == .Hello_Ack, "hello reply") do return
+	document :: "#module demo\nmain :: proc() {\nvalue: int\nvalue.increment159\n}\n"
+	file := path.join(root, "demo.fm")
+	if !testing.expect(t, transport.host_send_doc_transfer(channel, .Doc_Open, 1, 1, "formula", file, transmute([]u8) document, buffer) == .None, "open document") do return
+	diagnostics, _ := library_reply(channel, buffer)
+	if !testing.expect(t, diagnostics.kind == .Diagnostics, "document checked") do return
+	wire.query_publish(channel.ctrl, .Completion, 2)
+	query, valid := wire.encode_query_completion(buffer, u32(len(document) - 3), reserved = wire.QUERY_COMPLETION_PLANS)
+	if !testing.expect(t, valid && transport.host_push(channel, { kind = .Query_Completion, doc_id = 1, req_id = 2, rev = 1 }, query) == .None, "send completion") do return
+	header, payload := library_reply(channel, buffer)
+	if !testing.expect(t, header.kind == .Completion_Result && header.req_id == 2, "completion reply") do return
+	result, decoded := wire.decode_completions(payload)
+	if !testing.expect(t, decoded, "decode completions") do return
+	if !testing.expect_value(t, len(result.records), 1) do return
+	insert, resolved := wire.str_resolve(result.pool, result.records[0].insert_text)
+	plan, planned    := wire.decode_completion_plan(insert)
+	if !testing.expect(t, resolved && planned, "completion plan") do return
+	testing.expect_value(t, plan.text, "counter.increment159(value)")
+	testing.expect_value(t, plan.import_text, "#import \"std:counter\"\n")
+}

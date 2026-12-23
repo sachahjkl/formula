@@ -263,6 +263,9 @@ The flag identifies a generic declaration. The checker still decides which argum
   An aggregate constant can have a type before it has a value. Keep the active evaluation separate from its result.
   Mark the constant settled only when the static writer can write its initializer or when the checker has stored its value.
   A probe can use a folded value while checking its operand. Restore the declarations that it evaluated when the probe ends.
+  Save the operand annotations before checking a candidate. Restore them even when the candidate fails.
+  Clearing the operand on exit loses work that the caller already completed, including the effects of a nested expansion.
+  Keep the saved annotations local to the probe. A call needs no separate map of evaluated arguments.
   A failed trial must leave the final check free to report the error.
   Checking a static initializer can read an independent element of the same literal. Folding keeps the cycle guard.
   A declaration that waits for a dependency must retry its initializer even when its type is already known.
@@ -342,7 +345,11 @@ The flag identifies a generic declaration. The checker still decides which argum
 - **Keep external names off ordinary symbols.** Foreign declarations and explicit link names own a link record. Other symbols use their declared name without allocating a record.
   - A constant can hold text or the high word of a wide integer, never both. Only read the high word for wide integers.
 - **Reserve symbols by prepared group.** When both tables fit, reserve consecutive IDs and link the module once. Check collisions in declaration order. Near the symbol limit, register one name at a time to keep the exact error location.
-- **Startup visits symbols in declaration order.** Count reachable globals and initializers per module, then fill their slices in reverse module order. Plain procedures cannot be initializers or exports. Skip their run unless the image needs the entire root module.
+- **Startup visits dependencies before their importers.** Walk all module IDs in descending order, including implicit modules and distinct parameter instances.
+  Follow resolved imports in file and declaration order with an explicit stack. Skip an edge to a module already on the stack or finished.
+  This breaks cycles at the first return to an active module. Each module gets its slices once, when its last import is done.
+  Fill each slice in declaration order. Run all global initializers, then context defaults, then all `@(init)` procedures.
+  Plain procedures cannot be initializers or exports. Skip their run unless the image needs the entire root module.
 - **Pass 2 resolves the procedure signatures on workers**, and a join on one thread interns their pending types in symbol order ([units.md](units.md), "The state of layer 2 in pure Formula").
   - Enqueue a contiguous run of plain procedures by ID without rereading their symbols on the coordinator. Workers skip retired and previously resolved entries. The serial resolver checks the same conditions on retry.
   - Keep the fields of a signature private until the worker has a complete result. Append them once, in symbol order, at the join.
@@ -465,6 +472,22 @@ The flag identifies a generic declaration. The checker still decides which argum
   A range without an assigned value is still a member range of a bit set only.
 
 - **A declared global uses the same assignment rule as a local.** An expected type guides the check of an initializer but does not force its result type. Check that result before recording any conversion. Only an inferred global needs the default concrete type.
+
+- **A layout can read a global before the global type pass.** A procedure in `#run` needs the same type as a later reader.
+  The expression inference rule requests each operand that supplies its result type. A cast supplies its own type.
+  A binary sum can need both operands. A missing global type suspends inference at that operand.
+  Keep the operands and declarations on one checked stack. A repeated active declaration is a cycle.
+  For type annotations and inferred bracket literals, let the expression checker request the global types it needs.
+  A query inside an array, pointer or slice type uses the same stack. A probe that reads a global owns a separate stack.
+  Resolve the requests on the declaration stack before the next attempt. This keeps local names, probes and
+  unselected `#if` branches out of the dependency list. A separate walk of the syntax cannot make these decisions.
+  Discard diagnostics from an incomplete attempt. Keep storage failures and completed `#run` results.
+  Report the declaration that closes a cycle once. The limit on nested types counts constructors in the result.
+  A chain of indexed singleton arrays does not add a constructor. A chain of arrays does.
+  A completed dependency can serve both operands. Discard provisional types after a probe, a wait or a failed attempt.
+  Resolve the initializer in file scope. A constant local to the reader must never set a global array length.
+  A probe owns its provisional types. If a workspace still lacks a declaration, retry the type before checking the value.
+  Otherwise a guessed integer can survive the addition of a string.
 
 - **A compound constant needs a check of its elements.** The outer type of an array of records says nothing about the values assigned to each field. Check the literal even when the expression gives the type. Otherwise a failed constant evaluation can leave a call that uses the result of `#run` unresolved.
 
@@ -781,6 +804,13 @@ The fold reuses each binary operand's opcode for replacement and constant checks
 
 ## Outputs and debug information
 
+- **The entry initializes ordinary globals in declaration order.** In a native image with a checked IR entry, these slots start at zero.
+  Even a constant initializer must wait for its turn. An earlier initializer can read the slot through a pointer or a call.
+  The image supplies type descriptors and retained `#no_reset` values. Without an IR entry, the image keeps static initializers.
+  The descriptor table needs initialized storage even without a source initializer or an entry procedure.
+  After layout, the size of the initialized prefix determines which slots the serializer can write.
+  A workspace with a checked entry must produce the same bytes as a direct build.
+  A workspace without one keeps static initializers because a build program selects its entry after compilation.
 - **The compiler writes**: static ELF64 executables and relocatable `ET_REL` objects through `std:binary/elf` (`outputs.fm`, `--emit obj`), PE32+ executables and COFF objects through `std:binary/pe` (`pe.fm`, `outputs.fm`, `--target windows`), Modus `.module` files through `std:binary/modus` (`outputs.fm`, `--target modus`), the images of a workspace for build programs (`workspace_img.fm`) and WASM modules (`--target freestanding-wasm64p32`).
 - **A build program writes the other formats** from the image of a workspace, with a writer of the library: `examples/efi_hello` writes its EFI application with `std:binary/pe` ([outputs.md](outputs.md)).
 - **WASM is a second AST backend today** (`src/codegen/wasm_*.fm`). Step 6 of [one_ir.md](one_ir.md) makes it a second selector of the IR.

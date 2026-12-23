@@ -720,6 +720,37 @@ projected_text :: proc(p: ^Program, value: Comptime_Value, evaluation: String_Ev
 	return kind == .String || kind == .Cstring
 }
 
+// The checker clones each concrete body, expansion and unrolled iteration. Computed elements share syntax.
+@(private)
+run_has_fixed_bindings :: proc(p: ^Program, file: File_Id, body: ^Body_Checker) -> bool {
+	if p.computed_binding != nil do return false
+	if body != nil && body.proc_symbol != 0 do return body.file_index == file
+	return p.poly_binding_count == 0 && p.local_const_count == 0
+}
+
+// A specialization or a retry can also own a result from a previous expression check.
+@(private)
+saved_run_value :: proc(body: ^Body_Checker, node: u32) -> u32 {
+	p      := body.program
+	f      := p.files[body.file_index]
+	symbol := f.node_symbols[node]
+	if !node_sym_is_comptime(symbol) || symbol - COMPTIME_SYMBOL_BASE >= p.comptime_value_count do return 0
+	retrying := body.proc_symbol != 0 && .Body_Waited in p.symbols[body.proc_symbol].delivery
+	if f.replacement_original != 0 || p.checking_workspace_value || retrying || run_has_fixed_bindings(p, body.file_index, body) {
+		return symbol - COMPTIME_SYMBOL_BASE
+	}
+	return 0
+}
+
+@(private)
+keep_declaration_run :: proc(p: ^Program, file: File_Id, node, value: u32, result: Type_Id) {
+	if value == 0 || !comptime_can_publish(p) || !run_has_fixed_bindings(p, file, p.active_bc) do return
+	f := p.files[file]
+	if int(node) >= len(f.node_symbols) do return
+	f.node_symbols[node] = COMPTIME_SYMBOL_BASE + value
+	f.node_types[node]   = result
+}
+
 // A binding or a saved value takes precedence over the syntax, even inside a chain of additions.
 stored_string :: proc(p: ^Program, file_index: File_Id, node: u32, evaluation: String_Evaluation) -> (text: string, found: bool, valid: bool) {
 	view := evaluation.view
@@ -900,8 +931,12 @@ eval_string_operand :: proc(destination: Allocator, p: ^Program, file_index: Fil
 			p.parallel_abort = true
 			return "", false
 		}
-		cid, _, rok := eval_comptime_run(p, file_index, n.a, TYPE_STRING)
-		if rok && p.comptime_values[cid].kind == .String {
+		// A comparison can try text before the other operand is known. Keep the actual result type.
+		if int(node) < len(f.node_symbols) && node_sym_is_comptime(f.node_symbols[node]) do return "", false
+		cid, result_type, rok := eval_comptime_run(p, file_index, n.a, TYPE_INVALID)
+		if !rok do return "", false
+		keep_declaration_run(p, file_index, node, cid, result_type)
+		if p.comptime_values[cid].kind == .String {
 			if evaluation.view != nil do evaluation.view^ = constant_value_text(p.comptime_values[cid])
 			return p.comptime_values[cid].str_val, true
 		}
@@ -1869,6 +1904,10 @@ eval_const_name :: proc(p: ^Program, file_index: File_Id, node: u32) -> Constant
 	}
 	if primitive := primitive_type_lookup(name); primitive != TYPE_INVALID do return Constant_Int { value = i64(primitive), ok = true, type_id = TYPE_TYPEID }
 	if prelude := prelude_type_lookup(p, name, file_index, node); prelude != TYPE_INVALID do return Constant_Int { value = i64(prelude), ok = true, type_id = TYPE_TYPEID }
+	if p.waiting_mode && p.constant_evaluation != nil && sym == 0 && !p.checking_probe && !p.suppress_errors &&
+	p.computed_binding == nil && !const_value_name_declared(p, p.constant_evaluation.symbol, file_index, name) {
+		p.waiting_hit = true
+	}
 	// Scalar folding can try several interpretations. The element reports a missing name only if it cannot fold.
 	if binding := p.computed_binding; binding != nil && binding.file == file_index && binding.missing_token == parser.NO_NODE &&
 	sym == 0 && n.kind == .Expr_Ident && !p.checking_probe && !p.suppress_errors {
@@ -1962,6 +2001,8 @@ eval_const_int :: proc(p: ^Program, file_index: File_Id, node: u32, exact: ^Cons
 		if node_sym_is_comptime(nsym) {
 			cv := p.comptime_values[nsym - COMPTIME_SYMBOL_BASE]
 			if cv.kind == .Int do return cv.int_val, true
+			// A comparison can try several scalar kinds. A saved non-integer already rules this fold out.
+			if f.ast.nodes[node].kind == .Expr_Run do return 0, false
 		} else if node_sym_denotes_type_value(nsym, f.ast.nodes[node].kind, f.node_types[node]) {
 			return i64(u32(node_sym_type_id(nsym))), true
 		}
@@ -2031,8 +2072,9 @@ eval_const_int :: proc(p: ^Program, file_index: File_Id, node: u32, exact: ^Cons
 		run_bc := p.active_bc if (p.active_bc != nil && p.active_bc.file_index == file_index) else nil
 		locals: Run_Locals
 		if !check_run_operand(p, file_index, n.a, TYPE_INVALID, run_bc, &locals) do return 0, false
-		cid, _, rok := eval_comptime_run(p, file_index, n.a, TYPE_INVALID, run_bc, run_locals = locals)
+		cid, result_type, rok := eval_comptime_run(p, file_index, n.a, TYPE_INVALID, run_bc, run_locals = locals)
 		if !rok do return 0, false
+		keep_declaration_run(p, file_index, node, cid, result_type)
 		if exact != nil do exact^ = constant_value_integer(p, p.comptime_values[cid])
 		if p.comptime_values[cid].kind == .Int do return p.comptime_values[cid].int_val, true
 		return 0, false
@@ -3727,15 +3769,17 @@ const_aggregate_settle :: proc(p: ^Program, sym_id: u32) -> bool {
 	if p.checking_probe && !probe_constant_save(p, sym_id) do return false
 	sym.const_settling = true
 	defer p.symbols[sym_id].const_settling = false
+	// A projection can request the elements after the declaration has only resolved the aggregate type.
+	evaluation := Constant_Evaluation {symbol = sym_id, previous = p.constant_evaluation}
+	p.constant_evaluation = &evaluation
+	defer p.constant_evaluation = evaluation.previous
 	// A wait from an earlier declaration does not make this initializer provisional.
 	waiting_before := p.waiting_hit
-	p.waiting_hit   = false
+	saved := check_attempt_begin(p)
 	defer p.waiting_hit = p.waiting_hit || waiting_before
 	provisional := !comptime_can_publish(p)
-	defer if p.waiting_mode && p.waiting_hit && !provisional && !p.table_full {
-		p.symbols[sym_id].waited = true
-	}
-	errors_before := p.error_count
+	defer if !provisional do _ = constant_check_wait(p, sym_id, saved)
+	errors_before := saved.errors
 	cycles_before := p.cycle_count
 	// A rejected declaration has no value. A cycle still needs to report its other members.
 	defer if p.error_count > errors_before && p.cycle_count == cycles_before && !p.suppress_errors && !p.waiting_mode && !p.table_full {
@@ -3764,7 +3808,7 @@ const_aggregate_settle :: proc(p: ^Program, sym_id: u32) -> bool {
 		sym = &p.symbols[sym_id]
 		if value != 0 do sym.kind_data.constant.comptime_id = value
 		sym.const_settled = true
-		sym.waited        = false
+		sym.delivery     -= {.Constant_Waited}
 	} else if value != 0 && p.checking_probe {
 		p.symbols[sym_id].kind_data.constant.comptime_id = value
 	}
@@ -3890,7 +3934,7 @@ check_const_initializer :: proc(p: ^Program, owner: u32, fi: File_Id, node: u32)
 	walk_push(&stack, node)
 	f := p.files[fi]
 	// Aggregate evaluation diagnoses reads itself. A scalar can fail to fold without an error.
-	check_reads := !p.waiting_mode && owner != 0 && owner < p.symbol_count && p.symbols[owner].kind == .Const &&
+	check_reads := owner != 0 && owner < p.symbol_count && p.symbols[owner].kind == .Const &&
 	!p.symbols[owner].const_evaluated && f.ast.nodes[node].kind != .Expr_Compound
 
 	for stack.count > 0 {
@@ -3933,15 +3977,22 @@ check_const_initializer :: proc(p: ^Program, owner: u32, fi: File_Id, node: u32)
 			// error when nothing read `X`, and the lowering stopped with an internal error at a use (found by
 			// `formulatool fuzz` in a mutant: `SHORT :: WORD[:]`). The constant takes the invalid type, so a use gives no
 			// second error.
-			name := node_tok_text(p, fi, n.token)
-			if p.waiting_mode do continue
+			name   := node_tok_text(p, fi, n.token)
 			symbol := lexical_symbol(p, fi, n.token, name)
+			if p.waiting_mode && symbol != 0 && (.Constant_Waited in p.symbols[symbol].delivery || .Type_Waited in p.symbols[symbol].delivery) {
+				p.waiting_hit = true
+				break
+			}
 			if check_reads && symbol != 0 && p.symbols[symbol].kind == .Global {
 				program_error_named(p, fi, n.token, "the value of a constant reads the variable ", name, "", "E7062")
 				p.symbols[owner].type_id = TYPE_INVALID
 				break
 			}
 			if symbol == 0 && !const_value_name_declared(p, owner, fi, name) {
+				if p.waiting_mode {
+					p.waiting_hit = true
+					break
+				}
 				program_error_named(p, fi, n.token, "", name, " is not declared", "E6008")
 				suggest_file_name(p, f.module_index, fi, name)
 				if owner != 0 && owner < p.symbol_count do p.symbols[owner].type_id = TYPE_INVALID
@@ -3981,6 +4032,10 @@ check_const_initializer :: proc(p: ^Program, owner: u32, fi: File_Id, node: u32)
 				// A module that this file does not import: the constant evaluator finds no value and the uses would read 0.
 				base_name := node_tok_text(p, fi, base_ast.token)
 				if lookup_module_symbol_in_file(p, f.module_index, fi, base_name) == 0 && primitive_type_lookup(base_name) == TYPE_INVALID && prelude_type_lookup(p, base_name) == TYPE_INVALID {
+					if p.waiting_mode {
+						p.waiting_hit = true
+						break
+					}
 					program_error_named(p, fi, base_ast.token, "", base_name, " is not declared", "E6008")
 					suggest_file_name(p, f.module_index, fi, base_name)
 					continue
@@ -4131,6 +4186,7 @@ eval_const_float :: proc(p: ^Program, file_index: File_Id, node: u32, integer_ca
 			cv := p.comptime_values[nsym - COMPTIME_SYMBOL_BASE]
 			if cv.kind == .Float do return cv.float_val, true
 			if cv.kind == .Int do return comptime_integer_float(p, cv), true
+			if f.ast.nodes[node].kind == .Expr_Run do return f64(0), false
 		}
 	}
 	n := f.ast.nodes[node]
@@ -4149,8 +4205,9 @@ eval_const_float :: proc(p: ^Program, file_index: File_Id, node: u32, integer_ca
 			p.parallel_abort = true
 			return f64(0), false
 		}
-		cid, _, rok := eval_comptime_run(p, file_index, n.a, TYPE_INVALID)
+		cid, result_type, rok := eval_comptime_run(p, file_index, n.a, TYPE_INVALID)
 		if !rok do return f64(0), false
+		keep_declaration_run(p, file_index, node, cid, result_type)
 		cv := p.comptime_values[cid]
 		if cv.kind == .Float do return cv.float_val, true
 		if cv.kind == .Int do return comptime_integer_float(p, cv), true
@@ -5322,6 +5379,14 @@ constant_aggregate_fold :: proc(ev: ^Comptime_Eval, file_index: File_Id, node: u
 	return {}, false
 }
 
+// A nested read makes its caller wait too. A probe cannot change the declaration.
+constant_check_wait :: proc(p: ^Program, symbol: u32, saved: Check_Attempt) -> bool {
+	if p.suppress_errors || p.checking_probe || p.parallel_mode || !check_attempt_waited(p, saved) do return false
+	p.symbols[symbol].delivery += {.Constant_Waited}
+	p.waiting_hit = true
+	return true
+}
+
 // The value of the module constant `sym_id`. An evaluation that reports an error and records no value leaves the
 // constant evaluated, with the invalid type, as an error of its type does (src/md/features/diagnostics.md, "One fault
 // gives one error"): a later read evaluates nothing, and a use gives no second error. Until 2026-12-11 only an error of
@@ -5332,16 +5397,26 @@ eval_const_symbol :: proc(p: ^Program, sym_id: u32) -> (value: i64, ok: bool) {
 	resolved_id := resolve_symbol_alias(p, sym_id)
 	sym         := &p.symbols[resolved_id]
 	if sym.kind != .Const do return 0, false
+	if p.waiting_mode && (.Constant_Waited in sym.delivery || .Type_Waited in sym.delivery) {
+		p.waiting_hit = true
+		return 0, false
+	}
 	if sym.const_evaluated {
 		if sym.const_is_string || sym.const_is_array || sym.const_is_float do return 0, false
 		return sym.kind_data.constant.value, true
 	}
 	if native_constant_fold(p) do return 0, false
 	if p.checking_probe && p.suppress_errors && !probe_constant_save(p, resolved_id) do return 0, false
-	errors_before := p.error_count
-	cycles_before := p.cycle_count
-	value, ok      = const_symbol_evaluate(p, resolved_id)
-	if !ok && p.error_count > errors_before && p.cycle_count == cycles_before && !p.suppress_errors && !p.parallel_mode && !p.waiting_mode {
+	cycles\  _before := p.cycle_count
+	waiting\ _before := p.waiting_hit
+	saved := check_attempt_begin(p)
+	defer p.waiting_hit = p.waiting_hit || waiting_before
+	value, ok = const_symbol_evaluate(p, resolved_id)
+	if constant_check_wait(p, resolved_id, saved) {
+		p.symbols[resolved_id].const_evaluated = false
+		return 0, false
+	}
+	if !ok && p.error_count > saved.errors && p.cycle_count == cycles_before && !p.suppress_errors && !p.parallel_mode && !p.waiting_mode {
 		sym = &p.symbols[resolved_id]
 		if !sym.const_evaluated {
 			sym.const_evaluated = true
@@ -5354,8 +5429,8 @@ eval_const_symbol :: proc(p: ^Program, sym_id: u32) -> (value: i64, ok: bool) {
 // A projection and a result of compile-time execution use the same representation.
 @(private)
 publish_constant_value :: proc(p: ^Program, sym: ^Symbol_Info, cid: u32, type: Type_Id) -> (i64, bool) {
-	sym.waited = false
-	cv        := p.comptime_values[cid]
+	sym.delivery -= {.Constant_Waited}
+	cv := p.comptime_values[cid]
 	sym.const_evaluated = true
 	sym.kind_data.constant.comptime_id = cid
 	sym.type_id = type
@@ -5596,21 +5671,19 @@ const_symbol_evaluate :: proc(p: ^Program, sym_id: u32) -> (value: i64, ok: bool
 	if vn.kind == .Expr_Run || vn.kind == .Expr_Insert {
 		explicit_t := TYPE_INVALID
 		if n.a != parser.NO_NODE do explicit_t = resolve_type_node(p, fi, n.a)
-		run_target   := vn.a if vn.kind == .Expr_Run else val_node
-		p.waiting_hit = false
+		run_target := vn.a if vn.kind == .Expr_Run else val_node
 		if !check_run_operand(p, fi, run_target, explicit_t, nil) {
+			// A call can have a result type before all its arguments resolve.
+			if p.waiting_mode && p.waiting_hit do f.node_types[run_target] = TYPE_INVALID
 			sym.const_busy = false
 			return 0, false
 		}
 		cid, rtid, rok := eval_comptime_run(p, fi, run_target, explicit_t)
 		sym.const_busy  = false
 		if !rok {
-			if p.waiting_mode && p.waiting_hit {
-				sym.waited = true
-				sym.const_evaluated = false
-			} else if p.no_project_execution {
-				sym.waited  = false
-				sym.type_id = explicit_t if explicit_t != TYPE_INVALID else f.node_types[run_target]
+			if p.no_project_execution && !(p.waiting_mode && p.waiting_hit) {
+				sym.delivery -= {.Constant_Waited}
+				sym.type_id   = explicit_t if explicit_t != TYPE_INVALID else f.node_types[run_target]
 			}
 			return 0, false
 		}
@@ -5661,7 +5734,6 @@ const_symbol_evaluate :: proc(p: ^Program, sym_id: u32) -> (value: i64, ok: bool
 			ct = module_bracket_literal_type(p, fi, val_node)
 			if ct == TYPE_INVALID {
 				sym.const_busy = false
-				sym.waited     = p.waiting_mode && p.waiting_hit
 				return 0, false
 			}
 		}

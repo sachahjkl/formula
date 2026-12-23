@@ -1,5 +1,6 @@
 #module checker
 
+#import "std:collections"
 #import "std:lang/lexer"
 #import "std:strings"
 #import "std:lang/parser"
@@ -104,7 +105,48 @@ check_call_expr :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, call: ^
 	if callee_symbol >= BUILTIN_SYMBOL_BASE && callee_symbol < LOCAL_SYMBOL_BASE {
 		return check_builtin_call(bc, node, call, callee, expected, callee_symbol, callee_type)
 	}
+	if scope := bc.argument_calls; scope != nil && scope.file == f {
+		result, finish = check_procedure_call(bc, node, call, callee_symbol, callee_type)
+		if result == TYPE_INVALID || p.table_full || p.parallel_abort || p.waiting_hit do return result, finish
+		if !collections.stack_push(&scope.nodes, node) {
+			storage_error(p, bc.file_index, call.token, "the checker cannot store calls in an argument", "E5004")
+			return TYPE_INVALID, false
+		}
+		if !record_expression_flag(p, bc.file_index, node, .Checked_Argument) do return TYPE_INVALID, false
+		return result, finish
+	}
+	if callee_symbol != 0 && callee_symbol < p.symbol_count {
+		candidate := &p.symbols[callee_symbol]
+		if candidate.kind == .Proc_Group || candidate.is_polymorphic || candidate.is_expand {
+			return check_inferred_call(bc, node, call, callee_symbol, callee_type)
+		}
+	}
 	return check_procedure_call(bc, node, call, callee_symbol, callee_type)
+}
+
+@(private)
+Argument_Calls :: struct {
+	file:  ^Source_File,
+	nodes: collections.Stack(u32),
+}
+
+// Probes and contextual conversions revisit the same arguments. Other files own their own calls.
+@(private = "file")
+check_inferred_call :: proc(bc: ^Body_Checker, node: u32, call: ^parser.Ast_Node, symbol: u32, type: Type_Id) -> (Type_Id, bool) {
+	previous      := bc.argument_calls
+	buffer: [8]u32 = ---
+	scope         := Argument_Calls {file = bc.program.files[bc.file_index], nodes = walk_stack_make(buffer)}
+	bc.argument_calls = &scope
+	defer {
+		bc.argument_calls = previous
+
+		for checked in scope.nodes.items[:scope.nodes.count] {
+			if int(checked) < len(scope.file.expression_flags) do scope.file.expression_flags[checked] -= { .Checked_Argument }
+		}
+
+		collections.stack_release(&scope.nodes)
+	}
+	return check_procedure_call(bc, node, call, symbol, type)
 }
 
 check_call_conversion :: proc(bc: ^Body_Checker, node: u32, call: ^parser.Ast_Node, conversion_type: Type_Id) -> (Type_Id, bool) {
@@ -385,7 +427,7 @@ check_builtin_call :: proc(bc: ^Body_Checker, node: u32, call: ^parser.Ast_Node,
 	} else if operation == BUILTIN_MIN || operation == BUILTIN_MAX {
 		return check_builtin_min_max(bc, call, expected, callee)
 	} else if operation == BUILTIN_CLAMP {
-		return check_builtin_clamp(bc, call, expected)
+		return check_ordered_call(bc, "clamp", call.b, expected)
 	} else if operation == BUILTIN_ABS {
 		t1 := check_expr(bc, call.b, expected)
 		// `abs` takes a number or a `#simd` vector of numbers: `abs("x")` stopped the lowering.
@@ -1045,77 +1087,36 @@ check_builtin_min_max :: proc(bc: ^Body_Checker, call: ^parser.Ast_Node, expecte
 			result = tid
 		}
 	} else {
-		// Infer common concrete type from arguments first; only fall back to `expected` when all arguments are untyped.
-		res_t := TYPE_INVALID
-		cur   := a1
-
-		for cur != parser.NO_NODE {
-			tk_i := check_expr(bc, cur, res_t)
-			if res_t == TYPE_INVALID || res_t == TYPE_UNTYPED_INT || res_t == TYPE_UNTYPED_FLOAT {
-				if tk_i != TYPE_INVALID && tk_i != TYPE_UNTYPED_INT && tk_i != TYPE_UNTYPED_FLOAT {
-					res_t = tk_i
-				} else if res_t == TYPE_INVALID || (res_t == TYPE_UNTYPED_INT && tk_i == TYPE_UNTYPED_FLOAT) {
-					res_t = tk_i
-				}
-			}
-			cur = f.ast.nodes[cur].next
-		}
-
-		if (res_t == TYPE_INVALID || res_t == TYPE_UNTYPED_INT || res_t == TYPE_UNTYPED_FLOAT) && expected != TYPE_INVALID && (type_is_integer(p, expected) || type_is_float(p, expected)) {
-			res_t = expected
-		}
-		if res_t != TYPE_INVALID && res_t != TYPE_UNTYPED_INT {
-			cur = a1
-
-			for cur != parser.NO_NODE {
-				at := f.node_types[cur]
-				if at == TYPE_UNTYPED_INT || at == TYPE_UNTYPED_FLOAT {
-					_ = check_expr(bc, cur, res_t)
-				}
-				cur = f.ast.nodes[cur].next
-			}
-		}
-		if !check_ordered_arguments(bc, node_tok_text(p, bc.file_index, callee.token), a1, res_t) do return TYPE_INVALID, false
-		result = res_t
+		return check_ordered_call(bc, node_tok_text(p, bc.file_index, callee.token), a1, expected)
 	}
 	return result, true
 }
 
-check_builtin_clamp :: proc(bc: ^Body_Checker, call: ^parser.Ast_Node, expected: Type_Id) -> (Type_Id, bool) {
-	p     := bc.program
-	f     := p.files[bc.file_index]
-	a1    := call.b
-	a2    := f.ast.nodes[a1].next if a1 != parser.NO_NODE else parser.NO_NODE
-	a3    := f.ast.nodes[a2].next if a2 != parser.NO_NODE else parser.NO_NODE
-	res_t := TYPE_INVALID
-	args  := [a1, a2, a3]
+// Only an all-literal argument list takes its type from the enclosing expression.
+@(private = "file")
+check_ordered_call :: proc(bc: ^Body_Checker, name: string, first: u32, expected: Type_Id) -> (Type_Id, bool) {
+	p      := bc.program
+	file   := p.files[bc.file_index]
+	result := TYPE_INVALID
 
-	for ai in 0..<3 {
-		if args[ai] == parser.NO_NODE do continue
-		tk_i := check_expr(bc, args[ai], res_t)
-		if res_t == TYPE_INVALID || res_t == TYPE_UNTYPED_INT || res_t == TYPE_UNTYPED_FLOAT {
-			if tk_i != TYPE_INVALID && tk_i != TYPE_UNTYPED_INT && tk_i != TYPE_UNTYPED_FLOAT {
-				res_t = tk_i
-			} else if res_t == TYPE_INVALID || (res_t == TYPE_UNTYPED_INT && tk_i == TYPE_UNTYPED_FLOAT) {
-				res_t = tk_i
+	for node := first; node != parser.NO_NODE; node = file.ast.nodes[node].next {
+		operand := check_expr(bc, node, result)
+		result   = numeric_operand_type(result, operand)
+	}
+
+	if (result == TYPE_INVALID || result == TYPE_UNTYPED_INT || result == TYPE_UNTYPED_FLOAT) && expected != TYPE_INVALID && (type_is_integer(p, expected) || type_is_float(p, expected)) {
+		result = expected
+	}
+	if result != TYPE_INVALID && result != TYPE_UNTYPED_INT {
+		for node := first; node != parser.NO_NODE; node = file.ast.nodes[node].next {
+			operand := file.node_types[node]
+			if operand == TYPE_UNTYPED_INT || operand == TYPE_UNTYPED_FLOAT {
+				_ = check_expr(bc, node, result)
 			}
 		}
 	}
-
-	if (res_t == TYPE_INVALID || res_t == TYPE_UNTYPED_INT || res_t == TYPE_UNTYPED_FLOAT) && expected != TYPE_INVALID && (type_is_integer(p, expected) || type_is_float(p, expected)) {
-		res_t = expected
-	}
-	if res_t != TYPE_INVALID && res_t != TYPE_UNTYPED_INT {
-		for ai in 0..<3 {
-			if args[ai] == parser.NO_NODE do continue
-			at := f.node_types[args[ai]]
-			if at == TYPE_UNTYPED_INT || at == TYPE_UNTYPED_FLOAT {
-				_ = check_expr(bc, args[ai], res_t)
-			}
-		}
-	}
-	if !check_ordered_arguments(bc, "clamp", a1, res_t) do return TYPE_INVALID, false
-	return res_t, true
+	if !check_ordered_arguments(bc, name, first, result) do return TYPE_INVALID, false
+	return result, true
 }
 
 check_builtin_simd_binary :: proc(bc: ^Body_Checker, node: u32, call: ^parser.Ast_Node, operation: u32) -> (Type_Id, bool) {

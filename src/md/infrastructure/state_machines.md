@@ -73,7 +73,14 @@ A unit is a top-level declaration, or a polymorphic instance.
 | `Placing` | `Complete` | Each output was delivered |
 | Each state but `Complete` | `Failed` | The end of a phase with a diagnostic of the error level |
 
-- **Modification mode.** Closing a wave can unblock a waiting `#run`. Retry internally only while each retry delivers a previously undelivered declaration. An empty wave returns control at `Typechecked_All`. Without added text, check outstanding names with waiting disabled.
+- **Before delivery**, finish all declarations that the available inputs can resolve. A new constant can unlock a condition or a type.
+  Repeat a check only after a new declaration or a completed unit. A successful `#run` keeps its value during retries.
+- **Modification mode.** Closing a wave can unblock a waiting `#run`. Close another wave only if it delivers a previously undelivered declaration. An empty wave returns control at `Typechecked_All`. Without added text, check outstanding names with waiting disabled.
+- **Close the program once.** A direct check evaluates file assertions before defaults. A workspace waits until the last retry.
+  An assertion can refer to a later addition. A file `#run` must see the final procedure bodies.
+  Both paths use the same active branches and finish deferred layouts, contracts, context and import guards in that order.
+  Only a program without errors executes file directives. Resolve entry points and check identity before warnings.
+  Keep the direct check's recorder across the call. A failed workspace returns diagnostics at `Complete` without generating output.
 - **A diagnostic does not stop a phase at once.** The phase ends, so the compile gives all the diagnostics of that phase, in the order of the stable key, then stops.
 
 - **Publish complete tables.** A wave needs declaration indices before delivery. A parsed wave visits every index directly.
@@ -116,6 +123,11 @@ For each declaration, in the modification mode ([../features/metaprogramming.md]
 | `Closed` | Nothing, for the rest of the compile |
 
 The transitions follow the waves: `Before` to `Parsed_Open` when its `Parsed` wave is `Delivering`; to `Between` when that wave is `Closed`; to `Typechecked_Open` when its `Typechecked` wave is `Delivering`; to `Closed` when that wave is `Closed`. A change in any other state is refused.
+
+A replacement keeps one edit record and one delivery even if its body waits across several additions.
+A wait can interrupt signature resolution for a later procedure literal in the same body.
+Publish the literal only after its signature resolves. A later attempt still has the enclosing scope.
+Keep complete literals and completed `#run` results across attempts.
 
 ## 5. A run of the interpreter
 

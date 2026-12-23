@@ -1752,6 +1752,10 @@ check_instance_body :: proc(p: ^Program, symbol, first_binding: u32, scope: ^Nes
 	if !instance_bind_value_parameters(&body, first_binding) do return false
 	p.symbols[symbol].kind_data.procedure.first_local = p.local_count
 	if !instance_bind_locals(&body, scope) do return false
+	// A wait in the caller must not make a complete instance appear unfinished.
+	outer_wait := p.waiting_hit
+	before     := check_attempt_begin(p)
+	defer p.waiting_hit = p.waiting_hit || outer_wait
 	if declaration.flags & parser.NODE_FLAG_LAMBDA != 0 {
 		// The parameter tokens name type variables only while resolving the signature.
 		p.poly_binding_count     = first_binding
@@ -1763,6 +1767,19 @@ check_instance_body :: proc(p: ^Program, symbol, first_binding: u32, scope: ^Nes
 		}
 	} else if scope != nil || specialization == nil || !slice.equal(specialization.mask, mask) || !semantic_call_block(&body, declaration.c, specialization) {
 		check_stmt(&body, declaration.c)
+	}
+	body_waited := !p.checking_probe && check_attempt_waited(p, before)
+	if body_waited || .Value_Waited in p.symbols[symbol].delivery {
+		// A default and the body can resume in different waves. Both need the same concrete bindings.
+		captured := capture_nested_scope(p, &body)
+		if p.table_full do return false
+		p.symbols[symbol].kind_data.procedure.nested_scope = captured
+	}
+	if body_waited {
+		p.symbols[symbol].checked   = false
+		p.symbols[symbol].delivery += {.Body_Waited}
+		p.waiting_hit = true
+		return true
 	}
 	p.symbols[symbol].kind_data.procedure.local_count = p.local_count - p.symbols[symbol].kind_data.procedure.first_local
 	return true
@@ -1793,6 +1810,9 @@ bind_instance_arguments :: proc(bc: ^Body_Checker, instance, token: u32, comptim
 				modifiable := len(before_modify) != 0 && before_modify[i] != TYPE_INVALID && types_modify_convertible(p, expected_pt, actual_t)
 				if !bind_argument_type(bc, cargs[i], expected_pt, actual_t, modifiable, borrow_check) do return 0, false
 			}
+		} else if p.waiting_mode && .Default_Waited in p.fields[inst_pt.first_field + rt_idx].flags {
+			p.waiting_hit = true
+			return 0, false
 		} else if .Has_Default in p.fields[inst_pt.first_field + rt_idx].flags && .Default_Uses_Context in p.fields[inst_pt.first_field + rt_idx].flags {
 			p.has_context_use   = true
 			bc.saw_context_read = true
@@ -1942,7 +1962,7 @@ original_variadic_element :: proc(p: ^Program, file: File_Id, parameter: u32, na
 }
 
 // Monomorphizes a polymorphic procedure for a specific call site, caching identical instantiations.
-instantiate_poly_proc :: proc(bc: ^Body_Checker, template_sym: u32, call_node: u32, borrow_check: ^Call_Borrow_Check = nil) -> (inst_sym: u32, ok: bool) {
+instantiate_poly_proc :: proc(bc: ^Body_Checker, template_sym: u32, call_node: u32, borrow_check: ^Call_Borrow_Check = nil, signature_only := false) -> (inst_sym: u32, ok: bool) {
 	p     := bc.program
 	cf    := p.files[bc.file_index]
 	cn    := cf.ast.nodes[call_node]
@@ -2131,7 +2151,7 @@ instantiate_poly_proc :: proc(bc: ^Body_Checker, template_sym: u32, call_node: u
 	if has_modify && variadic_form == .Elements {
 		original_element = original_variadic_element(p, tsym.file_index, tparams[var_idx], ordered_names, key_types, ordered_is_val)
 	}
-	new_sid       := specialize_procedure(p, template_sym, bc.file_index, cn.token, ordered_names, key_types, ordered_is_val, ordered_vals, comptime_mask) or_return
+	new_sid       := specialize_procedure(p, template_sym, bc.file_index, cn.token, ordered_names, key_types, ordered_is_val, ordered_vals, comptime_mask, signature_only = signature_only) or_return
 	before_modify := arg_types if has_modify else nil
 	result, bound := bind_instance_arguments(bc, new_sid, cn.token, comptime_mask, var_idx, cargs[:tparam_count], has_arg[:tparam_count], variadic_form, before_modify, borrow_check, original_element)
 	if bound && repeatable && !has_modify && !borrows_array && p.error_count == 0 do remember_inference(bc, template_sym, result, tparams[:tparam_count], arg_types[:tparam_count])
@@ -2140,7 +2160,7 @@ instantiate_poly_proc :: proc(bc: ^Body_Checker, template_sym: u32, call_node: u
 
 @(private)
 specialize_procedure :: proc(p: ^Program, template_sym: u32, file: File_Id, tok: u32, ordered_names: []string,
-	key_types: []Type_Id, ordered_is_val: []bool, ordered_vals: []i64, comptime_mask: []bool, expected_result := TYPE_INVALID) -> (u32, bool) {
+	key_types: []Type_Id, ordered_is_val: []bool, ordered_vals: []i64, comptime_mask: []bool, expected_result := TYPE_INVALID, signature_only := false) -> (u32, bool) {
 	tsym  := p.symbols[template_sym]
 	tf    := p.files[tsym.file_index]
 	tdecl := tf.ast.nodes[tsym.decl_node]
@@ -2242,6 +2262,7 @@ specialize_procedure :: proc(p: ^Program, template_sym: u32, file: File_Id, tok:
 			is_pure = tsym.is_pure,
 			require_results   = tsym.require_results,
 			comptime_arg_mask = comptime_mask,
+			kind_data         = {procedure = {nested_scope = scope}},
 			checked = true,
 		}
 		procedure_signature_set_declaration(p, inst_proc_type, new_sid)
@@ -2249,6 +2270,8 @@ specialize_procedure :: proc(p: ^Program, template_sym: u32, file: File_Id, tok:
 			token := parser.attribute_tokens(p.files[inst_file_id].ast.nodes, inst_tdecl.attribute_metadata).simd_bytes
 			if token != 0 do check_simd_bytes(p, new_sid, token, true)
 		}
+		// A group matches the signature. Only its winner can publish the instance and execute its defaults and body.
+		if signature_only do return new_sid, !p.table_full
 		cache_procedure(p, &instance, template_sym, key_types, ordered_is_val, ordered_vals, new_sid, operator_scope)
 		if p.table_full do return 0, false
 		check_proc_defaults(p, new_sid)
@@ -2259,7 +2282,7 @@ specialize_procedure :: proc(p: ^Program, template_sym: u32, file: File_Id, tok:
 }
 
 // Instantiates a polymorphic procedure from an expected concrete procedure type (`held: Grow = grow_by`).
-instantiate_poly_proc_from_type :: proc(bc: ^Body_Checker, template_sym: u32, expected_proc_type: Type_Id, tok: u32, inline_lambda := false) -> (inst_sym: u32, ok: bool) {
+instantiate_poly_proc_from_type :: proc(bc: ^Body_Checker, template_sym: u32, expected_proc_type: Type_Id, tok: u32, inline_lambda := false, signature_only := false) -> (inst_sym: u32, ok: bool) {
 	p      := bc.program
 	tsym   := p.symbols[template_sym]
 	tf     := p.files[tsym.file_index]
@@ -2311,7 +2334,7 @@ instantiate_poly_proc_from_type :: proc(bc: ^Body_Checker, template_sym: u32, ex
 		"cannot infer polymorphic type parameter from expected procedure type", first_result) or_return
 
 	expected_result := exp_pt.kind_data.procedure_returns.type_id if inline_lambda && exp_pt.kind_data.procedure_returns.count > 0 else TYPE_INVALID
-	return specialize_procedure(p, template_sym, bc.file_index, tok, ordered_names, key_types, ordered_is_val, ordered_vals, nil, expected_result)
+	return specialize_procedure(p, template_sym, bc.file_index, tok, ordered_names, key_types, ordered_is_val, ordered_vals, nil, expected_result, signature_only)
 }
 
 // The caller assigns the file number only after the current call selects this copy.

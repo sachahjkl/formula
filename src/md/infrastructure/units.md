@@ -44,8 +44,50 @@ The typecheck by units of [compiler_architecture.md](compiler_architecture.md), 
 - **The wake of a round**: a unit is ready when each of its waits is a name that the scope of its file has now, or a unit that is ready, until no unit becomes ready. A ready declaration returns to unresolved, a ready body to not done; then the round resolves the declarations that are unresolved, checks the statements that woke and the new ones, and checks the bodies that are not done, in the order of the first check, on one thread.
 - **What a unit that checks again keeps**: a record keeps its type, because a unit read it while it waited; a procedure literal takes back the procedure that its first check registered (`procedure_register` while `rechecking`), so no copy of a procedure stays. Its entities, constants and the types of its first check stay unused.
 - **The speculation**: a missing name or a read of a waiting declaration fails the speculation of a body, as a diagnostic does; the body then checks on one thread, where it waits. A body whose declaration waits does not speculate.
-- **The test**: `tests/messages_wait.fm` reads `message.checked`: the first round checks 15 units (the module and its prelude), the second 2 (the added `MISSING` and the body that waited on it).
+- **The test**: `tests/messages_wait.fm` reads `message.checked`. The first round includes the implicit modules. The second checks the added `MISSING` and the body that waited on it.
 - **With no addition**, the waiting units check again with no waits, so the diagnostics are the ones of a plain compile of the same sources.
+
+## Declarations in message workspaces
+
+The identity of a named record survives a wait. Its layout stays incomplete until the layout walk can resolve every field.
+A missing name in a signature also stops the publication of the signature, including nested procedure types.
+Keep this wait separate from a body wait. A caller needs the signature before it can check its arguments.
+An unused generic declaration keeps its normal lazy check.
+A concrete instance enters the cache before its body check so recursive calls can see its signature.
+If the body or a parameter default waits, retain the concrete bindings. Resume each check in the scope of the instance.
+Mark completed defaults on the signature. A later pass can visit an instance after its type parameters have left scope.
+An omitted argument inherits the wait of its default. An explicit argument still permits the call to typecheck.
+An incomplete instance cannot supply code to a compile-time call.
+
+The unit owns the initializer, including its type check and aggregate value.
+A failed fold alone cannot identify a missing name. The ordinary initializer and expression checks distinguish a wait from an invalid value.
+A read of a waiting constant propagates the wait to its users. A known array type does not imply that its elements are ready.
+Before a retry, mark the waiting constants ready together. A forward reference can then resolve its dependency on demand.
+The delivery record keeps the pending initializer check until its turn, even if an earlier read supplies its value.
+This avoids a second list of symbols and a separate allocation during recovery.
+
+After registration, retry waiting types before constants, other initializers and bodies.
+A constant can unlock a signature, a branch or an insert in the same round.
+Repeat the checks of waiting declarations while a declaration completes or an expansion registers new symbols.
+An unresolved name must not force another addition just to publish a declaration that is already ready.
+At `Typechecked_All`, report the work since the previous public boundary. Count new declarations, completed retries and checked bodies.
+The program owns this count. A `#run` can finish a body before the ordinary body pass reaches it.
+Count the completion on the coordinator, including publication from a worker. A worker can discard a speculative check.
+Internal waves in modification mode add to the same round. A wave with no progress cannot erase earlier work.
+A declaration has one delivery record. A procedure can finish its body while a default still waits.
+Keep the type, constant, default or global initializer, and body waits independent.
+Use the same flag set as the checker uses for fields. The seed can compile this representation.
+Only the close of its delivery wave permits a modifiable procedure to run at compile time.
+A provisional error can follow an unresolved operand. Restore the error count, diagnostic count and note state together when a check waits.
+Keep earlier diagnostics and terminal storage errors. Nested constant reads propagate their wait to the enclosing check.
+Only a completed check can publish a value. Reuse completed values, including successful runs in a body that still waits.
+The early declaration probe must leave calls in a `#if` to the ordinary wave. A suppressed body error can otherwise outlive the probe.
+When a condition reads an aggregate before its initializer check, attribute missing element names to the aggregate. The condition inherits its wait.
+An unresolved condition inside a procedure holds the body. Check its operands before the interpreter reads them.
+In modification mode, a replacement can refer to an addition from the next round.
+Check the replacement and its procedure literals with the same diagnostic checkpoint as an original body.
+Keep the first delivery and the modification record. Only the body needs to resume.
+On the last pass, disable waiting. A missing name then gets its ordinary diagnostic at the original location.
 
 ## The state of layer 2 in pure Formula
 

@@ -442,7 +442,7 @@ reserve_expression_flags :: proc(p: ^Program, file: ^Source_File) -> bool {
 // Workers own disjoint nodes. Only the coordinator can publish a new table.
 @(cold)
 record_expression_flag :: proc(p: ^Program, file_index: File_Id, node: u32, flag: Expression_Flag, replace: Expression_Flags = {}) -> bool {
-	if p.checking_probe do return true
+	if p.checking_probe && flag != .Checked_Argument do return true
 	file := p.files[file_index]
 	if int(node) >= len(file.expression_flags) {
 		if p.parallel_mode {
@@ -462,7 +462,6 @@ record_expression_flag :: proc(p: ^Program, file_index: File_Id, node: u32, flag
 Call_Borrow_Check :: struct {
 	defer_match: bool,
 	deferred:    bool,
-	arguments:   ^collections.Stack(u32),
 }
 
 bind_argument_type :: proc(bc: ^Body_Checker, node: u32, parameter_type: Type_Id, argument_type: Type_Id, other_conversion := false, borrow_check: ^Call_Borrow_Check = nil) -> bool {
@@ -477,9 +476,7 @@ bind_argument_type :: proc(bc: ^Body_Checker, node: u32, parameter_type: Type_Id
 			borrow_check.deferred = true
 			return false
 		}
-		if borrow_check.arguments == nil || collections.stack_push(borrow_check.arguments, node) do return true
-		storage_error(p, bc.file_index, error_place_node(node), "the checker cannot store borrowed arguments", "E5004")
-		return false
+		return true
 	}
 	if other_conversion do return true
 	program_error_type(p, bc.file_index, error_place_node(node), "argument", argument_type, parameter_type)
@@ -678,6 +675,10 @@ bind_call_args_checked :: proc(bc: ^Body_Checker, call_node: u32, proc_type: Typ
 				program_error(p, bc.file_index, cn.token, "missing required argument in call", "E4009")
 				return false
 			}
+			if p.waiting_mode && .Default_Waited in pf.flags {
+				p.waiting_hit = true
+				return false
+			}
 			if .Has_Default in pf.flags && pf.default_node != parser.NO_NODE && .Caller_Location not_in pf.flags && p.files[pf.file_index].node_types[pf.default_node] == TYPE_INVALID {
 				if p.parallel_mode {
 					p.parallel_abort = true
@@ -858,7 +859,6 @@ resolve_proc_group_call :: proc(bc: ^Body_Checker, group_sym: u32, call_node: u3
 	}
 	argc := 0
 	cur  := cn.b
-	has_callback := false
 
 	for cur != parser.NO_NODE && argc < total {
 		an       := f.ast.nodes[cur]
@@ -869,7 +869,6 @@ resolve_proc_group_call :: proc(bc: ^Body_Checker, group_sym: u32, call_node: u3
 			argument_contexts[argc] = .Literal
 		} else if contextual_callback_argument(bc, val_node) {
 			argument_contexts[argc] = .Callback
-			has_callback = true
 		} else {
 			at := check_expr(bc, val_node, TYPE_INVALID)
 			if bc.hit_polymorphic_call || at == TYPE_INVALID do return 0, false
@@ -879,16 +878,16 @@ resolve_proc_group_call :: proc(bc: ^Body_Checker, group_sym: u32, call_node: u3
 		cur   = an.next
 	}
 
-	return select_group_member(bc, group_sym, call_node, arg_nodes[:argc], arg_types[:argc], argument_contexts[:argc], has_callback = has_callback)
+	return select_group_member(bc, group_sym, call_node, arg_nodes[:argc], arg_types[:argc], argument_contexts[:argc])
 }
 
 @(private)
-probe_group_member :: proc(bc: ^Body_Checker, candidate, call: u32, iterator: ^Iterator_Expansion, has_callback: bool, defer_borrow: ^bool = nil) -> u32 {
+probe_group_member :: proc(bc: ^Body_Checker, candidate, call: u32, iterator: ^Iterator_Expansion, defer_borrow: ^bool = nil) -> u32 {
 	p := bc.program
 	borrow_check := Call_Borrow_Check {defer_match = defer_borrow != nil}
 	defer if defer_borrow != nil do defer_borrow^ = borrow_check.deferred
 	expands := p.symbols[candidate].is_expand
-	if has_callback {
+	if iterator == nil {
 		token         := p.files[bc.file_index].ast.nodes[call].token
 		answer, valid := probe_expression(p, bc.file_index, call, bc, false, token, group_candidate = candidate, borrow_check = &borrow_check)
 		if !valid || answer == 0 do return 0
@@ -897,32 +896,12 @@ probe_group_member :: proc(bc: ^Body_Checker, candidate, call: u32, iterator: ^I
 		return instance if bound else 0
 	}
 
-	borrow_storage: [8]u32 = ---
-	borrowed_arguments: collections.Stack(u32)
-	if !expands && !borrow_check.defer_match {
-		borrowed_arguments     = collections.stack_make(borrow_storage, memory.arena_allocator(p.arena))
-		borrow_check.arguments = &borrowed_arguments
-	}
-
 	saved  := suppress_begin(p)
-	result := u32(0)
-	if expands {
-		if expand_macro_call(bc, candidate, call, iterator, signature_only = true, borrow_check = &borrow_check) != TYPE_INVALID do result = candidate
-	} else if instance, bound := instantiate_poly_proc(bc, candidate, call, &borrow_check); bound {
-		result = instance
-	}
-	if !suppress_end(p, saved) || result == 0 do return 0
-
-	// A rejected candidate must not leave a borrow on an argument of the winner.
-	for index in 0..<borrowed_arguments.count {
-		argument := borrowed_arguments.items[index]
-		if !record_expression_flag(p, bc.file_index, argument, .Borrow_Array) do return 0
-	}
-
-	return result
+	result := expand_macro_call(bc, candidate, call, iterator, signature_only = true, borrow_check = &borrow_check)
+	return candidate if suppress_end(p, saved) && result != TYPE_INVALID else 0
 }
 
-select_group_member :: proc(bc: ^Body_Checker, group_sym, call_node: u32, arg_nodes: []u32, arg_types: []Type_Id, argument_contexts: []Argument_Context, iterator: ^Iterator_Expansion = nil, has_callback := false) -> (winner: u32, ok: bool) {
+select_group_member :: proc(bc: ^Body_Checker, group_sym, call_node: u32, arg_nodes: []u32, arg_types: []Type_Id, argument_contexts: []Argument_Context, iterator: ^Iterator_Expansion = nil) -> (winner: u32, ok: bool) {
 	p  := bc.program
 	cn := p.files[bc.file_index].ast.nodes[call_node]
 	if !p.symbols[group_sym].checked do resolve_proc_group_members(p, group_sym)
@@ -977,7 +956,7 @@ select_group_member :: proc(bc: ^Body_Checker, group_sym, call_node: u32, arg_no
 			if !p.symbols[cand].is_polymorphic do continue
 			if iterator != nil && !p.symbols[cand].is_expand do continue
 			deferred := false
-			member   := probe_group_member(bc, cand, call_node, iterator, has_callback, &deferred if iterator == nil else nil)
+			member   := probe_group_member(bc, cand, call_node, iterator, &deferred if iterator == nil else nil)
 			if p.table_full || p.parallel_abort || p.error_count != errors do return 0, false
 			if member != 0 do return member, true
 			if deferred && !collections.stack_push(&deferred_members, cand) {
@@ -993,7 +972,7 @@ select_group_member :: proc(bc: ^Body_Checker, group_sym, call_node: u32, arg_no
 			return 0, false
 		} else {
 			for cand in deferred_members.items[:deferred_members.count] {
-				member := probe_group_member(bc, cand, call_node, iterator, has_callback)
+				member := probe_group_member(bc, cand, call_node, iterator)
 				if p.table_full || p.parallel_abort || p.error_count != errors do return 0, false
 				if member != 0 do return member, true
 			}
@@ -1165,6 +1144,8 @@ procedure_literal_lift :: proc(p: ^Program, owner: u32, members: []Comptime_For_
 	type_id := TYPE_VOID
 	if !is_polymorphic {
 		type_id = resolve_proc_signature_abi(p, file_index, n.a, n.b, convention, abi_id, false, is_pure)
+		// A later workspace wave must resolve an incomplete signature in its enclosing scope.
+		if type_id == TYPE_INVALID do return TYPE_INVALID
 		validate_proc_scope_rules(p, file_index, n.token, type_id, is_expand)
 	}
 	symbol := module_add_symbol(p, module_index, Symbol_Info {
@@ -1260,7 +1241,7 @@ is_callee :: proc(bc: ^Body_Checker, node: u32) -> bool {
 }
 
 @(private)
-group_procedure_value :: proc(bc: ^Body_Checker, group: u32, expected: Type_Id, token: u32) -> u32 {
+group_procedure_value :: proc(bc: ^Body_Checker, group: u32, expected: Type_Id, node, token: u32) -> u32 {
 	p := bc.program
 	if !p.symbols[group].checked do resolve_proc_group_members(p, group)
 	members := p.symbols[group].kind_data.group
@@ -1283,11 +1264,11 @@ group_procedure_value :: proc(bc: ^Body_Checker, group: u32, expected: Type_Id, 
 	for index in 0..<members.member_count {
 		candidate := p.group_members[members.first_member + index]
 		if p.symbols[candidate].is_expand || !p.symbols[candidate].is_polymorphic do continue
-		saved := suppress_begin(p)
-		instance, matched := instantiate_poly_proc_from_type(bc, candidate, expected, token)
-		clean := suppress_end(p, saved)
+		answer, valid := probe_expression(p, bc.file_index, node, bc, false, token, expected, candidate)
 		if p.table_full || p.parallel_abort do return 0
-		if clean && matched && types_assignable(p, expected, p.symbols[instance].type_id) do return instance
+		if !valid || answer == 0 do continue
+		instance, matched := instantiate_poly_proc_from_type(bc, candidate, expected, token)
+		return instance if matched else 0
 	}
 
 	program_error(p, bc.file_index, token, "no member matches the expected procedure type", "E6127")
@@ -1312,7 +1293,7 @@ maybe_instantiate_poly_proc_value :: proc(bc: ^Body_Checker, node: u32, sym: u32
 			program_error(p, bc.file_index, tok, "a procedure group needs a call or an expected procedure type", "E4013")
 			return TYPE_INVALID, true
 		}
-		winner := group_procedure_value(bc, sym, exp_u, tok)
+		winner := group_procedure_value(bc, sym, exp_u, node, tok)
 		if winner == 0 do return TYPE_INVALID, true
 		p.files[bc.file_index].node_symbols[node] = winner
 		return p.symbols[winner].type_id, true
@@ -3755,13 +3736,7 @@ check_expr_body :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, templat
 			if bc.comptime_for_count > 0 {
 				_ = check_expr(bc, n.a, TYPE_BOOL)
 			}
-			errors_before := p.error_count
-			cv, cok       := const_condition_eval(p, bc.file_index, .If, n.a)
-			if !cok {
-				if p.error_count == errors_before do program_error(p, bc.file_index, error_place_node(node), "#if condition must be a compile-time constant", "E4107")
-				return TYPE_INVALID
-			}
-			taken := record_conditional_branch(p, bc.file_index, node, cv != 0)
+			taken := check_conditional_branch(p, bc.file_index, node)
 			if taken == parser.NO_NODE do return TYPE_INVALID
 			result = check_expr(bc, taken, expected)
 			holds_local_closure = expr_holds_local_closure(bc, taken)
@@ -3995,15 +3970,15 @@ check_expr_body :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, templat
 		}
 		// The call of a `#run` statement is a statement too.
 		if node == bc.statement_call do bc.statement_call = n.a
-		if p.checking_probe do return check_run_input(bc, n.a, expected)
+		if p.checking_probe {
+			if saved_run_value(bc, node) != 0 do return f.node_types[node]
+			return check_run_input(bc, n.a, expected)
+		}
 		if p.parallel_mode {
 			p.parallel_abort = true
 			return TYPE_INVALID
 		}
-		if f.replacement_original != 0 && f.node_symbols[node] > COMPTIME_SYMBOL_BASE &&
-		f.node_symbols[node] - COMPTIME_SYMBOL_BASE < p.comptime_value_count {
-			// A runtime specialization must not repeat compile-time effects.
-			comptime_id := f.node_symbols[node] - COMPTIME_SYMBOL_BASE
+		if comptime_id := saved_run_value(bc, node); comptime_id != 0 {
 			run_value_record(p, bc.proc_symbol, f.node_types[node], comptime_id)
 			return check_expr_finish(bc, node, expected, f.node_types[node])
 		}
@@ -4210,6 +4185,7 @@ check_expr_body :: proc(bc: ^Body_Checker, node: u32, expected: Type_Id, templat
 			result = value_type
 		}
 	case .Expr_Call:
+		if has_expression_flag(f, node, .Checked_Argument) do return check_expr_finish(bc, node, expected, f.node_types[node])
 		finish: bool
 		result, finish = check_call_expr(bc, node, expected, n)
 		if !finish do return result

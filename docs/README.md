@@ -413,6 +413,11 @@ A floating-point variable or parameter gives `1 / 2` a floating-point context.
 An explicit conversion first evaluates its operand. Thus `f32(1 / 2)` converts the integer zero.
 For a fraction, write `f32(1.0 / 2)`.
 
+At file scope and in a procedure, a later operand can supply the type of an untyped number.
+If `scale` has type `f32`, `product := 2.0 * scale` gives `product` type `f32`.
+The same rule applies to `min`, `max`, `clamp` and conditional expressions.
+For `#if`, only the selected branch supplies the type.
+
 Use a type such as `u16be` or `i32be` to store the most significant byte first.
 The same byte order applies to fields and array elements in constants.
 Convert the element to its native-order type, such as `u16` or `i32`, to use its numeric value.
@@ -960,6 +965,8 @@ In an expansion, a parameter with the default `#caller_code` receives the origin
 
 #no_reset prepared := 0
 scratch := 1
+early: int = later
+later := 42
 
 factorial :: proc(n: int) -> int {
 	if n <= 1 do return 1
@@ -968,12 +975,14 @@ factorial :: proc(n: int) -> int {
 
 #run {
 	assert(#compile_time)
+	assert(early == 42)
 	prepared = 7 * factorial(3)
 	scratch = 0
 }
 
 main :: proc() {
 	assert(!#compile_time)
+	assert(early == 0 && later == 42)
 	assert(prepared == 42 && scratch == 1)
 	assert(len(#filepath) > 0)
 }
@@ -983,7 +992,13 @@ A standalone `#run` block executes during checking, even inside a procedure that
 The block can use constants and its own locals. It cannot read a runtime local from the enclosing procedure.
 `#compile_time` distinguishes compile-time execution. `#filepath` gives the directory of `#file` after path remapping.
 
-An ordinary global starts each evaluation and native execution with its declared value.
+Each `#run` initializes an ordinary global or `@(static)` local on the first read, write or address operation.
+A skipped branch cannot trigger its initializer. In the example, reading `early` also initializes `later`.
+
+At program startup, ordinary globals start at zero. Within a module, initializers run in declaration order.
+The initializer of `early` reads `later` before its assignment. The program therefore sees zero in `early`.
+After the global initializers, startup applies context defaults and calls the `@(init)` procedures.
+
 Prefix a mutable module variable with `#no_reset` to retain its last successful compile-time value at startup.
 Later evaluations see the retained value, including explicit zeros. A failed evaluation publishes no change.
 

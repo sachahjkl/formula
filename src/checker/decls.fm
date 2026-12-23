@@ -4,6 +4,7 @@
 // `#assert`, procedure groups, default parameters, `Context` construction, and notes.
 
 #import "base:intrinsics"
+#import "std:collections"
 #import "std:math"
 #import "std:memory"
 #import "std:os"
@@ -689,21 +690,38 @@ eval_insert_source :: proc(p: ^Program, bc: ^Body_Checker, file_index: File_Id, 
 }
 
 // Checks default parameter expressions of procedure `sid` (with no local variables in scope).
-check_proc_defaults :: proc(p: ^Program, sid: u32) {
+check_proc_defaults :: proc(p: ^Program, sid: u32, retry := false) {
 	sym := p.symbols[sid]
 	if sym.alias_target != 0 || sym.type_id == TYPE_INVALID do return
 	pt := p.types[sym.type_id]
 	if pt.kind != .Proc do return
+	// A generic call first checks the defaults inside its instance. A later wave runs outside that scope.
+	scope := sym.kind_data.procedure.nested_scope
+	saved: Saved_Nested_Scope = ---
+	defer if retry && scope != nil do nested_scope_leave(p, &saved)
+	if retry && scope != nil && !nested_scope_enter(p, scope, &saved) do return
+	outer_wait := p.waiting_hit
+	defer p.waiting_hit = p.waiting_hit || outer_wait
 
 	for pi in 0..<pt.field_count {
 		pf := &p.fields[pt.first_field + pi]
-		if .Has_Default not_in pf.flags || .Scope_Caller in pf.flags do continue
+		if .Has_Default not_in pf.flags || .Scope_Caller in pf.flags || .Default_Checked in pf.flags do continue
+		if retry != (.Default_Waited in pf.flags) do continue
 		default_expression := p.files[pf.file_index].ast.nodes[pf.default_node]
 		if sym.is_expand && pf.type_id == TYPE_CODE && default_expression.kind == .Expr_Directive && node_tok_text(p, pf.file_index, default_expression.token) == "#caller_code" do continue
 		bc: Body_Checker = ---
 		body_checker_init(&bc, p, pf.file_index, sym.module_index, 0, sym.type_id)
 		bc.owner_symbol = sid
-		def_t := check_expr(&bc, pf.default_node, pf.type_id)
+		if scope != nil && !nested_scope_bind_constants(&bc, scope) do return
+		before := check_attempt_begin(p)
+		def_t  := check_expr(&bc, pf.default_node, pf.type_id)
+		if !p.checking_probe && check_attempt_waited(p, before) {
+			pf.flags += {.Default_Waited}
+			p.symbols[sid].delivery += {.Value_Waited}
+			continue
+		}
+		if p.table_full do return
+		pf.flags -= {.Default_Waited}
 		if bc.saw_context_read {
 			pf.flags += {.Default_Uses_Context}
 		}
@@ -712,6 +730,7 @@ check_proc_defaults :: proc(p: ^Program, sid: u32) {
 			program_error(p, pf.file_index, df.ast.nodes[pf.default_node].token, "default parameter value type does not match parameter type", "E6052")
 		} else {
 			checker_record_any_coercion(&bc, pf.default_node, pf.type_id, def_t)
+			if def_t != TYPE_INVALID && p.error_count == before.errors && comptime_can_publish(p) do pf.flags += { .Default_Checked }
 		}
 	}
 }
@@ -728,10 +747,18 @@ check_proc_defaults_early :: proc(p: ^Program, symbol: u32) {
 	p.in_codegen = saved_in_codegen
 }
 
+resolve_group_unit :: proc(p: ^Program, sid: u32) {
+	symbol := &p.symbols[sid]
+	if symbol.checked || symbol.alias_target != 0 || .Failed in symbol.delivery || .Type_Waited in symbol.delivery do return
+	if p.waiting_mode do resolve_workspace_type(p, sid)
+	else do resolve_proc_group_members(p, sid)
+}
+
 // Resolves all member expressions of a `Decl_Proc_Group` symbol into `p.group_members`.
 resolve_proc_group_members :: proc(p: ^Program, sid: u32) {
 	sym := &p.symbols[sid]
 	if sym.alias_target != 0 || sym.checked do return
+	if p.waiting_mode && .Failed in sym.delivery do return
 	if sym.const_busy {
 		program_error(p, sym.file_index, p.files[sym.file_index].ast.nodes[sym.decl_node].token, "cyclic procedure group declaration", "E6053")
 		return
@@ -752,6 +779,17 @@ resolve_proc_group_members :: proc(p: ^Program, sid: u32) {
 	for cur != parser.NO_NODE {
 		mn   := f.ast.nodes[cur]
 		msym := namespace_reference(p, fi, cur)
+		// Even a matching overload can lose to a member supplied in a later wave.
+		if p.waiting_mode {
+			if msym != 0 && .Failed in p.symbols[msym].delivery {
+				sym.delivery += {.Failed}
+				return
+			}
+			if msym == 0 || .Type_Waited in p.symbols[msym].delivery || signature_pending(&p.symbols[msym]) {
+				p.waiting_hit = true
+				return
+			}
+		}
 		if msym == 0 {
 			program_error_named(p, fi, mn.token, "", node_tok_text(p, fi, mn.token), " is not declared", "E6008")
 			suggest_file_name(p, sym.module_index, fi, node_tok_text(p, fi, mn.token))
@@ -762,6 +800,7 @@ resolve_proc_group_members :: proc(p: ^Program, sid: u32) {
 		} else if p.symbols[msym].kind == .Proc_Group {
 			resolve_proc_group_members(p, msym)
 			sub := p.symbols[msym]
+			if p.waiting_mode && !sub.checked do return
 			if !proc_group_member_room(p, fi, mn.token, &members, member_count, sub.kind_data.group.member_count) do return
 
 			for si in 0..<sub.kind_data.group.member_count {
@@ -770,6 +809,7 @@ resolve_proc_group_members :: proc(p: ^Program, sid: u32) {
 			}
 		} else {
 			program_error(p, fi, mn.token, "proc group member must be a procedure", "E6054")
+			if p.waiting_mode do return
 		}
 		cur = mn.next
 	}
@@ -1160,6 +1200,9 @@ register_decl_list :: proc(p: ^Program, mi: Module_Id, fi: File_Id, head: u32, p
 			decl = n.next
 			continue
 		} else if nk == .Decl_Add_Context {
+			if p.workspace_context_closed {
+				program_error(p, fi, n.token, "cannot add a context field after the first Typechecked_All phase", "E5112")
+			}
 			f.has_decl_add_context = true
 			decl = n.next
 			continue
@@ -1503,15 +1546,27 @@ expand_decl_when_node :: proc(p: ^Program, mi: Module_Id, fi: File_Id, node: u32
 	cv  := i64(0)
 	cok := false
 	if allow_defer {
+		// A suppressed body check can cache a failure before a workspace accepts additions.
+		saved_probe := p.probing_declaration_condition
+		p.probing_declaration_condition = true
+		defer p.probing_declaration_condition = saved_probe
+		// A probe in generated text cannot make its enclosing insert wait.
+		saved_hit := p.waiting_hit
+		if p.waiting_mode do p.waiting_hit = false
+		defer p.waiting_hit = saved_hit
 		saved_sup := suppress_begin(p)
 		cv, cok    = const_condition_eval(p, fi, .Static_If, n.a)
-		if !suppress_end(p, saved_sup) || !cok do return false
+		if !suppress_end(p, saved_sup) || !cok || (p.waiting_mode && p.waiting_hit) do return false
 	} else {
 		errors_before := p.error_count
 		cv, cok        = const_condition_eval(p, fi, .Static_If, n.a)
+		if p.waiting_mode && p.waiting_hit do return false
 		if !cok && p.error_count > errors_before do return false
 		if !cok {
+			// Scalar folding leaves unknown names unresolved. Check them before the interpreter runs.
+			if p.waiting_mode && !check_run_operand(p, fi, n.a, TYPE_BOOL, nil) do return false
 			cid, _, rok := eval_comptime_run(p, fi, n.a, TYPE_BOOL)
+			if p.waiting_mode && p.waiting_hit do return false
 			if rok {
 				cv  = p.comptime_values[cid].int_val
 				cok = true
@@ -1522,18 +1577,20 @@ expand_decl_when_node :: proc(p: ^Program, mi: Module_Id, fi: File_Id, node: u32
 			return false
 		}
 	}
+	// The workspace wave visits nested directives with a separate wait state for each.
+	visit_nested := allow_defer || !p.waiting_mode
 	if cv != 0 {
 		f.node_symbols[node] = 1
 		register_decl_list(p, mi, fi, n.b)
-		_ = expand_decl_when_list(p, mi, fi, n.b, allow_defer)
+		if visit_nested do _ = expand_decl_when_list(p, mi, fi, n.b, allow_defer)
 	} else {
 		f.node_symbols[node] = 2
 		if n.c != parser.NO_NODE {
 			if f.ast.nodes[n.c].kind == .Decl_When {
-				_ = expand_decl_when_node(p, mi, fi, n.c, allow_defer)
+				if visit_nested do _ = expand_decl_when_node(p, mi, fi, n.c, allow_defer)
 			} else {
 				register_decl_list(p, mi, fi, n.c)
-				_ = expand_decl_when_list(p, mi, fi, n.c, allow_defer)
+				if visit_nested do _ = expand_decl_when_list(p, mi, fi, n.c, allow_defer)
 			}
 		}
 	}
@@ -1543,35 +1600,33 @@ expand_decl_when_node :: proc(p: ^Program, mi: Module_Id, fi: File_Id, node: u32
 expand_decl_wave_list :: proc(p: ^Program, mi: Module_Id, fi: File_Id, head: u32) -> bool {
 	f := p.files[fi]
 	expanded_any := false
-	cur := head
 
-	for cur != parser.NO_NODE {
+	for cur := head; cur != parser.NO_NODE; cur = f.ast.nodes[cur].next {
 		n := f.ast.nodes[cur]
+		if n.kind != .Decl_When && n.kind != .Decl_Insert do continue
+		before := check_attempt_begin(p)
+		defer _ = check_attempt_waited(p, before)
 		if n.kind == .Decl_When {
 			if f.node_symbols[cur] == 0 {
 				if expand_decl_when_node(p, mi, fi, cur, false) {
 					expanded_any = true
+				} else if p.waiting_mode && !p.waiting_hit && p.error_count > before.errors {
+					// A rejected condition selects neither branch and must not run again.
+					f.node_symbols[cur] = 3
 				}
 			}
 			if f.node_symbols[cur] == 1 {
-				if expand_decl_wave_list(p, mi, fi, n.b) {
-					expanded_any = true
-				}
+				if expand_decl_wave_list(p, mi, fi, n.b) do expanded_any = true
 			} else if f.node_symbols[cur] == 2 && n.c != parser.NO_NODE {
-				if f.ast.nodes[n.c].kind == .Decl_When {
-					if expand_decl_wave_list(p, mi, fi, n.c) {
-						expanded_any = true
-					}
-				} else if expand_decl_wave_list(p, mi, fi, n.c) {
-					expanded_any = true
-				}
+				if expand_decl_wave_list(p, mi, fi, n.c) do expanded_any = true
 			}
 		} else if n.kind == .Decl_Insert && f.node_symbols[cur] == 0 {
-			f.node_symbols[cur] = 1
-			expanded_any        = true
 			src_text, orig_file, code_off, iok := eval_insert_source(p, nil, fi, n.a, n.token)
+			if p.waiting_mode && p.waiting_hit do continue
+			f.node_symbols[cur] = 1
 			if iok {
-				toks, lok := lexer.tokenize(src_text, memory.arena_allocator(p.arena))
+				expanded_any = true
+				toks, lok   := lexer.tokenize(src_text, memory.arena_allocator(p.arena))
 				if !lok {
 					program_error(p, fi, n.token, "#insert lexical error", toks.error_id)
 				} else {
@@ -1591,29 +1646,33 @@ expand_decl_wave_list :: proc(p: ^Program, mi: Module_Id, fi: File_Id, head: u32
 				}
 			}
 		}
-		cur = n.next
 	}
 
 	return expanded_any
 }
 
-check_unexpanded_inserts_in_list :: proc(p: ^Program, fi: File_Id, head: u32) {
+pending_directives_in_list :: proc(p: ^Program, fi: File_Id, head: u32, report_depth: bool) -> bool {
 	f    := p.files[fi]
 	decl := head
 
 	for decl != parser.NO_NODE {
 		n := f.ast.nodes[decl]
 		if n.kind == .Decl_Insert && f.node_symbols[decl] == 0 {
+			if !report_depth do return true
+			if p.waiting_mode do f.node_symbols[decl] = 1
 			program_error(p, fi, n.token, "#insert exceeded maximum recursion depth", "E6002")
 		} else if n.kind == .Decl_When {
+			if !report_depth && f.node_symbols[decl] == 0 do return true
 			if f.node_symbols[decl] == 1 {
-				check_unexpanded_inserts_in_list(p, fi, n.b)
+				if pending_directives_in_list(p, fi, n.b, report_depth) do return true
 			} else if f.node_symbols[decl] == 2 && n.c != parser.NO_NODE {
-				check_unexpanded_inserts_in_list(p, fi, n.c)
+				if pending_directives_in_list(p, fi, n.c, report_depth) do return true
 			}
 		}
 		decl = n.next
 	}
+
+	return false
 }
 
 // Returns the error of a failed `#assert`: the fixed words, then its message when that is a constant string. A
@@ -2052,9 +2111,20 @@ signature_pending :: proc(symbol: ^Symbol_Info) -> bool #expand {
 	return symbol.type_id == TYPE_INVALID && !symbol.removed && symbol.alias_target == 0 && !symbol.is_polymorphic && symbol.kind == .Proc
 }
 
+// Only the coordinator can attach a deferred signature to its declaration.
+@(private = "file")
+resolve_signature_unit :: proc(p: ^Program, sid: u32) {
+	if p.waiting_mode do resolve_workspace_type(p, sid)
+	else do resolve_single_proc_decl(p, sid)
+}
+
 resolve_single_proc_decl :: proc(p: ^Program, sid: u32) {
 	sym := &p.symbols[sid]
 	if !signature_pending(sym) do return
+	if p.waiting_mode && .Type_Waited in sym.delivery {
+		p.waiting_hit = true
+		return
+	}
 	f := p.files[sym.file_index]
 	n := f.ast.nodes[sym.decl_node]
 	if n.attribute_metadata != parser.NO_NODE && parser.attribute_modify_block(f.ast.nodes, n.attribute_metadata) != parser.NO_NODE {
@@ -2167,6 +2237,7 @@ pass2_proc_worker_run :: proc(w: ^Pass2_Proc_Worker) {
 				}
 			}
 			scratch.count     = 0
+			wp.waiting_hit    = false
 			wp.parallel_abort = false
 			wp.error_count    = 0
 			wp.in_pointer_type_depth = 0
@@ -2349,7 +2420,7 @@ pass2_proc_worker_run :: proc(w: ^Pass2_Proc_Worker) {
 				}
 			}
 
-			if dup_param || wp.parallel_abort || wp.error_count > 0 {
+			if dup_param || wp.parallel_abort || wp.waiting_hit || wp.error_count > 0 {
 				w.results[idx] = Pass2_Proc_Result {deferred = true}
 				continue
 			}
@@ -2489,7 +2560,7 @@ run_pass2_parallel_procs :: proc(p: ^Program, proc_sids: []u32) -> bool {
 		sid := proc_sids[idx]
 		r   := results[idx]
 		if r.deferred {
-			resolve_single_proc_decl(p, sid)
+			resolve_signature_unit(p, sid)
 			if p.table_full do return true
 			continue
 		}
@@ -2561,11 +2632,193 @@ run_pass2_parallel_procs :: proc(p: ^Program, proc_sids: []u32) -> bool {
 	return true
 }
 
+Global_Type_Step :: enum u8 { Operand, Declaration, Request }
+
+// Each frame resumes the same inference rule after its requested operand or declaration is ready.
+Global_Type_Frame :: struct {
+	symbol:     u32,
+	node:       u32,
+	kind:       Global_Type_Step,
+	left:       Type_Id,
+	right:      Type_Id,
+	operand:    u32,
+	argument:   u32,
+	dependency: u32,
+}
+
+// Only the expression checker knows which references are active. Collect each request from this scope in source order.
+@(private = "file")
+check_global_type_query :: proc(p: ^Program, file: File_Id, node: u32, frames: ^collections.Stack(Global_Type_Frame)) -> (result: Type_Id, suspended: bool) {
+	source := p.files[file]
+	inline_requests: [8]u32 = ---
+	requests := collections.stack_make(inline_requests, memory.arena_allocator(p.arena))
+	defer collections.stack_release(&requests)
+	body: Body_Checker = ---
+	body_checker_init(&body, p, file, source.module_index)
+	body.pending_globals = &requests
+	previous   := p.active_bc
+	p.active_bc = &body
+	defer p.active_bc = previous
+	before := Check_Attempt {p.error_count, p.diagnostic_count, p.note_open}
+	cycles := p.cycle_count
+	if !is_bracket_literal(source, node) {
+		result = resolve_type_node(p, file, node)
+	} else {
+		body_ensure_root_scope(&body)
+		if check_run_operand(p, file, node, TYPE_INVALID, &body) do result = source.node_types[node]
+	}
+	if requests.count == 0 || p.table_full || p.parallel_abort || p.cycle_count != cycles || (p.waiting_mode && p.waiting_hit) do return result, false
+	check_attempt_restore(p, before)
+	source.node_types[node] = TYPE_INVALID
+
+	for index := requests.count; index > 0; index -= 1 {
+		if !collections.stack_push(frames, Global_Type_Frame { symbol = requests.items[index - 1], kind = .Request }) {
+			storage_error(p, file, source.ast.nodes[node].token, "the checker cannot store a global type dependency", "E5004")
+			return TYPE_INVALID, false
+		}
+	}
+
+	return TYPE_INVALID, true
+}
+
+resolve_global_type :: proc(p: ^Program, symbol: u32) -> Type_Id {
+	root := &p.symbols[symbol]
+	if root.type_id != TYPE_INVALID do return root.type_id
+	if .Failed in root.delivery do return TYPE_INVALID
+	// Type queries inside literals can reenter through the expression checker.
+	if p.global_type_depth >= CHECK_RECURSION_DEPTH {
+		program_error(p, root.file_index, p.files[root.file_index].ast.nodes[root.decl_node].token, "global type queries nest deeper than 64 levels", "E6007")
+		return TYPE_INVALID
+	}
+	p.global_type_depth += 1
+	defer p.global_type_depth -= 1
+	inline_frames: [8]Global_Type_Frame = ---
+	inline_completed: [16]u32 = ---
+	frames    := collections.stack_make(inline_frames, memory.arena_allocator(p.arena))
+	completed := collections.stack_make(inline_completed, memory.arena_allocator(p.arena))
+	defer collections.stack_release(&frames)
+	defer collections.stack_release(&completed)
+	errors := p.error_count
+	cycles := p.cycle_count
+	defer {
+		publish := !p.suppress_errors && !p.checking_probe && !p.table_full && !p.parallel_abort && !(p.waiting_mode && p.waiting_hit)
+		failed  := p.error_count != errors || p.cycle_count != cycles
+
+		for index in 0..<frames.count {
+			frame := frames.items[index]
+			if frame.kind != .Declaration do continue
+			entry := &p.symbols[frame.symbol]
+			entry.const_busy = false
+			if publish && failed do entry.delivery += { .Failed }
+		}
+
+		if !publish || frames.count != 0 {
+			for index in 0..<completed.count do p.symbols[completed.items[index]].type_id = TYPE_INVALID
+		}
+	}
+	next := symbol
+
+	for {
+		if next != 0 {
+			entry := &p.symbols[next]
+			if p.waiting_mode && .Type_Waited in entry.delivery {
+				p.waiting_hit = true
+				return TYPE_INVALID
+			}
+			if .Failed in entry.delivery do return TYPE_INVALID
+			if entry.const_busy {
+				declaration_cycle_error(p, next)
+				return TYPE_INVALID
+			}
+			decl := p.files[entry.file_index].ast.nodes[entry.decl_node]
+			if !collections.stack_push(&frames, Global_Type_Frame { symbol = next, node = decl.b, kind = .Declaration }) {
+				storage_error(p, entry.file_index, decl.token, "the checker cannot store a global type dependency", "E5004")
+				return TYPE_INVALID
+			}
+			entry.const_busy = true
+			next = 0
+		}
+		frame := &frames.items[frames.count - 1]
+		entry := &p.symbols[frame.symbol]
+		if frame.kind == .Request {
+			frames.count -= 1
+			if entry.type_id == TYPE_INVALID do next = frame.symbol
+			continue
+		}
+		file      := p.files[entry.file_index]
+		decl      := file.ast.nodes[entry.decl_node]
+		result    := TYPE_INVALID
+		annotated := frame.kind == .Declaration && decl.a != parser.NO_NODE
+		query     := decl.a if annotated else frame.node
+		if annotated || (query != parser.NO_NODE && is_bracket_literal(file, query)) {
+			suspended: bool
+			result, suspended = check_global_type_query(p, entry.file_index, query, &frames)
+			if suspended do continue
+		} else if frame.kind == .Declaration && decl.b != parser.NO_NODE && file.ast.nodes[decl.b].kind == .Expr_Compound {
+			result = resolve_compound_const_type(p, entry.file_index, decl.b)
+		} else {
+			frame.operand = parser.NO_NODE
+			result        = infer_expression_type(p, entry.file_index, frame.node, frame)
+		}
+		if p.table_full || p.parallel_abort || p.error_count != errors || p.cycle_count != cycles || (p.waiting_mode && p.waiting_hit) do return TYPE_INVALID
+		if frame.dependency != 0 {
+			next = frame.dependency
+			frame.dependency = 0
+			continue
+		}
+		if frame.operand != parser.NO_NODE {
+			child := Global_Type_Frame {symbol = frame.symbol, node = frame.operand}
+			if !collections.stack_push(&frames, child) {
+				storage_error(p, entry.file_index, decl.token, "the checker cannot store a global type operand", "E5004")
+				return TYPE_INVALID
+			}
+			continue
+		}
+		if result == TYPE_INVALID do return TYPE_INVALID
+		if frame.kind == .Declaration {
+			if decl.a == parser.NO_NODE do result = type_default_concrete(p, result)
+			if constructor_depth(p, result) > TYPE_NEST_LIMIT {
+				program_error(p, entry.file_index, decl.token, TYPE_NEST_ERROR, "E6007")
+				return TYPE_INVALID
+			}
+			ensure_type_layout(p, result)
+			if type_contains_scope(p, result) {
+				program_error(p, entry.file_index, decl.token, "Scope is a compile-time-only type and can only be used in #expand parameters", "E5008")
+			}
+			if p.table_full || p.parallel_abort || p.error_count != errors || p.cycle_count != cycles || (p.waiting_mode && p.waiting_hit) do return TYPE_INVALID
+			if !collections.stack_push(&completed, frame.symbol) {
+				storage_error(p, entry.file_index, decl.token, "the checker cannot store a completed global type", "E5004")
+				return TYPE_INVALID
+			}
+			entry.type_id    = result
+			entry.const_busy = false
+			frames.count    -= 1
+			if frames.count == 0 do return result
+		} else {
+			frames.count -= 1
+			parent       := &frames.items[frames.count - 1]
+			if parent.left == TYPE_INVALID do parent.left = result
+			else do parent.right = result
+		}
+	}
+}
+
 // Resolves types, globals, signatures, proc groups, and constants for symbols in `[start_sid ..< p.symbol_count)`.
 resolve_symbol_range :: proc(p: ^Program, start_sid: u32, first_type := u32(TYPE_FIRST_USER)) {
 	plain       := &p.plain_procedures
 	first_other := skip_procedures(plain, start_sid)
 	if p.has_const_decls do resolve_declaration_aliases(p, first_other)
+	if p.waiting_mode && p.has_const_decls {
+		for sid := first_other; sid < p.symbol_count; sid = skip_procedures(plain, sid + 1) {
+			symbol := &p.symbols[sid]
+			if symbol.removed || symbol.kind != .Const || symbol.alias_target != 0 || symbol.is_polymorphic || symbol.is_foreign do continue
+			if workspace_alias_wait(p, sid) {
+				symbol.delivery += {.Type_Waited}
+			} else if p.files[symbol.file_index].ast.nodes[symbol.decl_node].a != parser.NO_NODE {
+				resolve_workspace_type(p, sid)
+			}
+		}
+	}
 	if p.has_generic_records {
 		for sid := first_other; sid < p.symbol_count; sid = skip_procedures(plain, sid + 1) {
 			symbol := &p.symbols[sid]
@@ -2615,6 +2868,10 @@ resolve_symbol_range :: proc(p: ^Program, start_sid: u32, first_type := u32(TYPE
 			sym := &p.symbols[sid]
 			if sym.removed || sym.alias_target != 0 || sym.is_polymorphic do continue
 			if sym.kind == .Type {
+				if p.waiting_mode {
+					resolve_workspace_type(p, sid)
+					continue
+				}
 				tid := resolve_type_symbol(p, sid)
 				ensure_type_layout(p, tid)
 			}
@@ -2687,21 +2944,21 @@ resolve_symbol_range :: proc(p: ^Program, start_sid: u32, first_type := u32(TYPE
 			proc_sids[proc_count] = sid
 			proc_count += 1
 		} else {
-			resolve_single_proc_decl(p, sid)
+			resolve_signature_unit(p, sid)
 		}
 	}
 
 	if use_par_procs && proc_count > 0 {
 		if !run_pass2_parallel_procs(p, proc_sids[:proc_count]) {
 			for i in 0..<proc_count {
-				resolve_single_proc_decl(p, proc_sids[i])
+				resolve_signature_unit(p, proc_sids[i])
 			}
 		}
 	}
 
 	// Resolve any procedures appended during Phase 2b (e.g. from deferred `#abi` evaluation).
 	for sid := sym_end_2b; sid < p.symbol_count; sid += 1 {
-		resolve_single_proc_decl(p, sid)
+		if signature_pending(&p.symbols[sid]) do resolve_signature_unit(p, sid)
 	}
 
 	if p.operators != nil do validate_operators(p, start_sid)
@@ -2712,25 +2969,10 @@ resolve_symbol_range :: proc(p: ^Program, start_sid: u32, first_type := u32(TYPE
 			if p.table_full do return
 			sym := &p.symbols[sid]
 			if sym.removed || sym.alias_target != 0 || sym.is_polymorphic || sym.kind != .Global do continue
-			f := p.files[sym.file_index]
-			n := f.ast.nodes[sym.decl_node]
-			if n.a != parser.NO_NODE {
-				sym.type_id = resolve_type_node(p, sym.file_index, n.a)
-			} else if n.b != parser.NO_NODE {
-				vn := f.ast.nodes[n.b]
-				if is_bracket_literal(f, n.b) {
-					sym.type_id = module_bracket_literal_type(p, sym.file_index, n.b)
-				} else if vn.kind == .Expr_Compound {
-					sym.type_id = resolve_compound_const_type(p, sym.file_index, n.b)
-				} else {
-					sym.type_id = infer_default_param_type(p, sym.file_index, n.b)
-				}
+			if p.waiting_mode {
+				resolve_workspace_type(p, sid)
 			} else {
-				sym.type_id = TYPE_INT
-			}
-			ensure_type_layout(p, sym.type_id)
-			if type_contains_scope(p, sym.type_id) {
-				program_error(p, sym.file_index, n.token, "Scope is a compile-time-only type and can only be used in #expand parameters", "E5008")
+				_ = resolve_global_type(p, sid)
 			}
 		}
 	}
@@ -2774,7 +3016,7 @@ resolve_symbol_range :: proc(p: ^Program, start_sid: u32, first_type := u32(TYPE
 	if p.has_proc_group_decls {
 		for sid := first_other; sid < p.symbol_count; sid = skip_procedures(plain, sid + 1) {
 			if p.symbols[sid].kind == .Proc_Group && p.symbols[sid].alias_target == 0 {
-				resolve_proc_group_members(p, sid)
+				resolve_group_unit(p, sid)
 			}
 		}
 	}
