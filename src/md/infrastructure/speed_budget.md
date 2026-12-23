@@ -42,6 +42,13 @@ On 2026-12-16, 231,860 lines took 229 ms at the median. Only 57 of 80 builds met
 The last 24 took 234.8 ms at the median. This is a historical result, not a budget for extra work.
 Keep the Modus code quality goal: at most 1.5 times LLVM's execution time on the comparison workloads.
 
+## Expression checks at 59ba7389
+
+On 2026-12-23, reserved workhorse built 302,562 lines in release mode at sixteen threads without the cache.
+After 120 warmups, the median of 80 trials was 391.750 ms (772,334 lines/s).
+The last 24 trials took 390.400 ms at the median. No trial beat 302.562 ms.
+The release image reproduced itself. The throughput gate failed.
+
 ## Declaration and warning checks at bb7d996a
 
 On 2026-12-23, reserved workhorse built 302,143 lines in release mode at sixteen threads without the cache.

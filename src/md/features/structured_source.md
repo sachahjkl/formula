@@ -554,6 +554,27 @@ Of the remaining constants, the largest median was 5.78 ms for `WIDTH_TABLE`.
 Its initializer reads Unicode data and merges ranges in the interpreter.
 Any reuse must account for the loaded file as well as the code that constructs the table.
 
+### Expression checks at 59ba7389
+
+On 2026-12-23, compare release workers on the same twelve driver renames on reserved workhorse.
+Run the workers in A–B–B–A order. All 48 builds matched clean builds and reproduced the same twelve images.
+The worker retired 2.22% fewer user instructions. Single-threaded driver checks alone retired 4.27% fewer instructions.
+
+| Median of 24 trials (ms) | b8a7baf8 | 59ba7389 |
+| --- | ---: | ---: |
+| Declaration resolution | 20.49 | 19.26 |
+| Body checks | 117.61 | 109.53 |
+| Warnings | 9.56 | 9.56 |
+| Incremental check | 163.00 | 153.78 |
+| Clean check | 197.74 | 186.11 |
+| Incremental build | 369.95 | 358.95 |
+| Clean build | 401.76 | 390.26 |
+
+Pair trials by rename and adjacent worker runs. Body checks improved in 20 of 24 pairs, with a median saving of 7.71 ms.
+Incremental checks improved in 19 pairs, with a median saving of 9.17 ms. They still exceed the 50 ms target.
+Direct token reads account for the instruction savings. Splitting the expression dispatch reduced its stack frame from 1,824 to 176 bytes.
+The combined change used 0.19% more instructions than direct reads alone on the single-threaded check.
+
 ### Generated Unicode ranges at 076ba1db
 
 On 2026-12-23, compare the driver sources at `9398a12c` and `076ba1db` with the same compiler.
