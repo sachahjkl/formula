@@ -356,6 +356,28 @@ The ordinary check confirms the plan before the index records a whole-body answe
 On replay, resolve the whole list before publishing any reads. Publish the current node types, binding uses and result tuple.
 Use the same proof in a worker's owned body range. If a link in the proof fails, check the full body normally.
 
+### Reserved rename comparison at cbfcb2a0
+
+On 2026-12-23, two ABBA runs compared release workers on the same frozen driver from `3f602674`.
+Each worker applied twelve distinct renames on the reserved Linux AMD64 host.
+The first comparison changed reference reuse alone. The second included the parameter return proof.
+Each cell below gives the median of 24 observations per version, in milliseconds.
+
+| Comparison | Edit without projection | Incremental check | Full check | Incremental build | Full build |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| First baseline | 366.05 | 171.06 | 210.50 | 366.67 | 407.36 |
+| References | 358.54 | 170.99 | 210.35 | 370.53 | 410.78 |
+| Second baseline | 364.05 | 170.59 | 211.87 | 370.42 | 412.32 |
+| References and returns | 359.49 | 171.82 | 210.29 | 373.45 | 414.66 |
+
+The combined worker reused 110,885 references per rename. Whole bodies rose from 90 to 95 and prefixes stayed at 678.
+The worker used 0.21% fewer instructions across the scenario. Neither comparison establishes a faster semantic check.
+The combined worker spent 118.58 ms checking bodies alone, above the 50 ms target for the entire check.
+
+All 96 incremental builds matched their full builds on diagnostics, inputs, imports, procedures, call graphs and executable bytes.
+Both scope comparisons passed. Each rename produced the same executable digest across all eight runs.
+The temporary worker printed the digests outside the measured builds. The combined worker also printed the reference count.
+
 ### Reserved host profile at 99c97a41
 
 On 2026-12-23, `formulatool bench-source` ran on the reserved Linux AMD64 workhorse.
