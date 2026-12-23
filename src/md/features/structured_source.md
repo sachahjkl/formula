@@ -501,6 +501,15 @@ Publish the current field and type. Never carry the parent's field number, offse
 An inline compile-time object still needs value projection. A column, missing field or promoted field needs its own lookup.
 Keep ordinary expression completion for conversions and diagnostics. Index construction still records positions in the new arena.
 
+### Direct fields in specialized bodies
+
+The driver checks 59 instances of map_set and 57 of map_get per rename. A cloned body has its own node numbers.
+Keep optional field positions on the specialization plan. Only the original clone can supply or consume a position.
+Generated iterations, expansions and probes cannot populate the plan. A replay never writes the parent's storage.
+Resolve the current receiver first. Accept a position only if the current direct field still has the requested name.
+Read its type from the current layout. A moved or promoted field goes through ordinary lookup.
+Keep local declarations, control flow and compile-time object projection on their existing paths.
+
 ### Selector and call cost (8ed84f17)
 
 Profile the twelve incremental procedure checks on the frozen driver from 87a51238.
