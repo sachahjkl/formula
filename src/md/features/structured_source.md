@@ -335,6 +335,18 @@ On the driver at `b7db0482`, the alias removed 32 procedures and 7,744 bytes fro
 At one thread, the driver build retired 15,841.79 million instructions instead of 15,851.93 million.
 Keep the wrapper. The bootstrap seed cannot evaluate the polymorphic alias, so a cold build fails before it can build the driver.
 
+At `f697bef7`, share the capacity calculations for map reservation and growth.
+Compare the same release compiler on the driver sources before and after the change, at one thread in A–B–B–A order.
+The check retired 3,258.74 instead of 3,261.14 million user instructions.
+The build retired 15,839.71 instead of 15,851.93 million. The release image grew by 128 bytes.
+An insertion, removal and reservation workload with 32-bit and 64-bit keys cost 0.014% more instructions.
+Both key types returned the same checksum of 603,455,488 before and after the change.
+
+All twelve driver renames matched clean builds. Six suites passed in both modes on Linux and under Wine.
+The temporary archive with RC1 `711354e7` passed all 43 steps, including 1,569 files and sixteen determinism steps.
+Its SHA-256 was `d22f6e8ce0e9635bf858d22f0b0a9fec58d76b8069e23ea4031323aeb3d52770`.
+The RC1 matrix ran concurrently. Do not use this run to compare wall times.
+
 The debug capture of `d112bbad` has SHA-256 `12417f624a5c62d6adac0905d56c0f6779756c307d03c908577b77ab711858d5`.
 On core 4, twelve serial checks measured the time in each specialized body, excluding nested body checks.
 The median sum per check was 6.29 ms for 43 instances of `pdq_sort_range` and 3.48 ms for 59 instances of `map_rehash`.
