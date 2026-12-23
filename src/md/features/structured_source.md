@@ -431,6 +431,33 @@ An unresolved lexical name still needs namespace lookup for generic records. Do 
 Keep local constants, polymorphic bindings, primitive names and expression probes in their original order.
 The next call starts a new lookup, including in an unchanged body. No symbol number crosses a revision or a scope change.
 
+### Sort calls and command-line conditions at 0b1089d1
+
+On 2026-12-23, compare `a9f65993` and `0b1089d1` on reserved workhorse.
+Use sixteen threads and the same frozen driver for four release runs in A–B–B–A order.
+Each run compares twelve distinct renames with clean builds. All 48 comparisons passed.
+The diagnostics, inputs, imports, modifications, procedures, incoming and outgoing call edges and executable bytes matched.
+The four runs reproduced the same twelve executable digests.
+
+| Worker | Incremental check (ms) | Clean check (ms) | Incremental bodies (ms) | Incremental build (ms) | Clean build (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| a9f65993 | 171.13 | 204.94 | 117.56 | 369.99 | 403.94 |
+| 0b1089d1 | 169.59 | 205.03 | 116.62 | 363.99 | 401.28 |
+
+These are medians of 24 observations per worker. The scenario retired 0.042% fewer instructions.
+Early repeated calls rose from 3,107 to 3,545. Repeated calls after inference fell from 526 to 88.
+The count of complete specialization bodies stayed at 161. The incremental check remains above 50 ms.
+
+A separate instrumented run excluded nested procedure bodies from each template's counters.
+Across the 43 instances of `pdq_sort_range`, early repeated calls rose from zero to 430 per build.
+Across the 32 instances of `describe`, checked iteration conditions rose from 250 to 1,012.
+Across all templates, the same count rose from 1,211 to 2,807.
+An extra fixture placed arithmetic arguments beyond the first 64 parameters and retained all four early calls.
+
+The isolated archive with RC1 `c833db4e` passed eight targeted suites in debug and release.
+Its concrete parameters carry no inference input. The archive checked their current declared types before accepting local reads and arithmetic.
+The full 43-step qualification predates this change.
+
 ### Body checks and record forwarding at 170e8c87
 
 On 2026-12-23, compare release workers from `4a0ec026` and `170e8c87` on the same frozen driver.
