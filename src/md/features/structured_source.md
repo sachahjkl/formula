@@ -283,6 +283,41 @@ Only six of 24 paired checks improved. Both versions reused 788 answers and 490 
 Selective invalidation improves plan selection in the regression. It gives no measured speedup on this corpus.
 The 50 ms target still requires reducing work inside procedure bodies.
 
+### Rejected local binding positions
+
+An unchanged procedure can resolve a name differently after a conditional declaration changes.
+The regression in `tests/semantic_local_bindings.fm` changes the active definitions without editing the graph.
+It covers a shadowing declaration in a small scope and a collision between `azaaa` and `abaaa` in a larger scope.
+Always compare the current name. A matching older slot alone cannot exclude shadowing.
+
+Two experiments shared the selector position table with identifiers. Both kept current local numbers, types and warning marks.
+The first checked every newer small-scope binding and the current hash bucket head.
+On the twelve driver renames, the helper and ordinary lookup took 2,058 of 33,513 instruction samples.
+Ordinary lookup alone took 1,545 of 32,877 on e1c9e574.
+The second experiment accepted only the newest small-scope slot or the current bucket head and expanded validation at both reference sites.
+It reused 195,889 to 195,901 lookups per rename. Removing the newest-slot check changed warnings and executable bytes.
+Removing the name check changed executable bytes and scope references.
+
+Compare e1c9e574 with experimental tree 00285e970bfb2c26ced4e5ff1951280e2204e373 on reserved workhorse.
+Use the same twelve renames in A–B–B–A order at 16 threads with the machine procedure cache disabled.
+All 48 incremental builds matched full diagnostics, inputs, imports, modifications, procedures, both call graph directions and executable bytes.
+The worker used 0.436% more instructions. Medians in milliseconds cover 24 samples per version.
+
+| Operation | e1c9e574 | Experiment | Faster pairs |
+| --- | ---: | ---: | ---: |
+| Incremental procedure bodies | 105.81 | 106.48 | 6/24 |
+| Incremental check | 149.65 | 150.94 | 9/24 |
+| Full check | 180.66 | 181.79 | 10/24 |
+| Incremental build | 349.02 | 353.75 | 11/24 |
+| Full build | 383.03 | 383.73 | 7/24 |
+
+All 64 alternating builds of the experimental sources matched the one-thread reference.
+The release compilers took 394.75 and 394.80 ms respectively. The experiment won 14 of 32 pairs.
+Separately, `formulatool measure --self-build` verified the experimental fixed point and uncached images after 120 warmups.
+For 302,889 lines, 80 samples gave a median of 394.800 ms (767,196 lines/s). None met the 302.889 ms budget.
+Reject both implementations. Validating each lookup still visits every reference and adds work to ordinary checks.
+Future reuse must amortize validation across multiple references before entering expression dispatch.
+
 ### Direct selector answers
 
 Resolve the receiver and namespace in the current body before consuming the parent's direct field answer.
