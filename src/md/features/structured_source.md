@@ -335,6 +335,15 @@ Separately, `formulatool measure --self-build` verified the candidate fixed poin
 For 302,804 lines, the median of 80 samples was 387.100 ms (782,237 lines/s). The final 24 had a median of 387.000 ms.
 No sample met the 302.804 ms budget. The throughput check exited with status 1.
 
+### Comparisons in terminal blocks
+
+A verified block can return a comparison of direct local or field reads. Resolve both sides in the current scope.
+Require the exact same current operand type or a literal valid in the left operand's context.
+Keep ordered comparisons to native integers. Equality also accepts booleans, strings and ordinary pointers.
+Reject custom operators and promoted fields. Do not copy a previous field offset, constant or local number.
+Record operand boundaries before the boolean result. Only publish after every result in the block has passed.
+This keeps a failed later comparison from marking locals used or leaving partial types in an earlier result.
+
 ### Reuse must account for observations
 
 Separate a source digest, a checked dependency summary and a build cache key.
