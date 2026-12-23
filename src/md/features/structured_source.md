@@ -439,7 +439,36 @@ In a separate instrumented run, 7,826 of 9,183 bodies had ready worker results a
 The ordered loop took 107.23 ms in median. Its 789 calls that grew the generic instance table took 76.40 ms together.
 Across the loop, 1,439 outer calls to `check_instance_body` took 40.41 ms, including nested work.
 These intervals overlap. Their durations cannot be added.
-The next experiment must distinguish the cost of constructing instances from checking their bodies and resuming callers in declaration order.
+
+### Exclusive instance costs at c10e3fd5
+
+On 2026-12-23, instrument the ordered loop in an isolated release worker built from `de874166`.
+Pause the enclosing interval when a nested instance starts and restore it on return.
+Count the work before the first cache miss separately from the work after it, including gaps between later misses.
+Both caller intervals include inference and cache lookups. Measure only calls that grow the instance table.
+
+The same worker measured twelve distinct renames on each driver under load.
+All 789 callers appeared in each trial. The table gives independent medians in milliseconds.
+
+| Work | de874166 | c10e3fd5 |
+| --- | ---: | ---: |
+| Caller before construction | 12.80 | 12.87 |
+| Procedure construction | 10.28 | 10.27 |
+| Instance body checks | 36.17 | 35.67 |
+| Record construction | 0.33 | 0.33 |
+| Resumed caller | 19.06 | 18.85 |
+
+Within body checks, sharing allocator work reduced the median for `array_grow` from 2.45 to 2.25 ms,
+`stack_grow` from 1.01 to 0.82 ms and `free_slice` from 1.72 to 0.84 ms.
+On core 4 in A–B–B–A order, each release compiler built its own sources without cache.
+The mean retired instruction count fell from 16,308,917,233 to 16,240,677,768. The executable shrank by 85,904 bytes.
+Each compiler reproduced its own image. These measurements do not establish an end-to-end latency gain.
+
+All twelve incremental builds matched clean builds on each driver. The candidate also reproduced all twelve images without instrumentation.
+After restoring the public stack growth comment, the isolated archive of `0157b6c1` with RC1 `c833db4e` passed the same twelve comparisons.
+The archive kept the verified conditional flags and service context flag together.
+Concrete integer parameters have no inference input in RC1. The replay guard accepts that marker only after checking the current integer type and literal range.
+The concrete call still checks every argument. All 43 qualification steps passed in 6 minutes 44 seconds, including 1,547 test files.
 
 ### Direct call comparison at 47573468
 
