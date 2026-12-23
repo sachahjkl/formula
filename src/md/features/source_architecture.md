@@ -89,6 +89,13 @@ Check that the first and last token match the spelling edges. Reject a live toke
 When a caller needs standalone occurrences, derive their relative offsets and public IDs from the checked syntax. Do not lex the reconstructed text.
 Selective file inspection still reads file metadata and role 16 alone. It does not read the unit or declarations.
 
+Keep a valid relative unit path. For other paths, compare the file, project, collection and module paths lexically.
+Resolve relative paths against the working directory recorded at capture, including when reading the unit in another directory.
+Use a path within that directory or the project, a collection prefix, or a direct module name.
+If several collections contain the file, use the longest normalized root. If the lengths match, keep the first collection in graph order.
+A unit path never contains an absolute path or a parent component.
+Keep the loader paths and module identities. Export still uses the captured loader paths and refuses inputs outside its allowed roots.
+
 Module and import objects use roles 11 and 12. Each starts with a little-endian u32 count.
 The module record stores path, resolved folder, output path, collection, name and qualifier in that order.
 Three separate bytes mark intrinsics, library and implicit modules. Each byte must be zero or one.
