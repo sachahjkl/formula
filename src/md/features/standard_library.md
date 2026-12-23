@@ -90,6 +90,10 @@ The built-in `base:` packages (`base:builtin`, `base:compiler`, `base:intrinsics
 An array can append a slice of its own live elements. Growth must copy both the original elements and the appended slice before the allocator can reuse the old storage. Variadic append follows the same rule.
 
 Array growth shares capacity checks and allocation across element types.
+Stack growth also shares the capacity calculation and allocation. Keep the stack's own doubling rule and its borrowed first buffer.
+Keep each element copy typed so a compile-time pointer keeps its target.
+For deallocation, resolve the pointer and byte count in the typed wrapper.
+Share the allocator callback across pointers, slices and strings. Preserve the original caller location.
 The typed wrapper copies elements and publishes the new storage.
 Use bounded, typed slices for the copies so `#run` retains bounds and pointer provenance.
 A failed allocation leaves the old storage and capacity intact.
