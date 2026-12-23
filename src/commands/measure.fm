@@ -37,8 +37,9 @@ command_measure :: proc(arena: ^memory.Arena, target_path: string, settings: ^Co
 	return measure_build(arena, target_path, settings, streams, &source, nil, true)
 }
 
-// Measures the build, its phases and checker passes with the caller's monotonic reader.
-// Per-procedure generation spans are available through command_measure.
+// Measures the build, its phases, checker passes and procedure generation with the caller's monotonic reader.
+// When a sink requests procedure details, generation runs serially. The clock stays on the calling thread.
+// If supplied, the artifact writer receives the image under the name "measure".
 command_measure_with_clock :: proc(arena: ^memory.Arena, target_path: string, settings: ^Compile_Settings, streams: Streams, source: ^$Clock, read_clock: proc(^Clock) -> temporal.Monotonic_Instant) -> int {
 	return measure_build(arena, target_path, settings, streams, source, read_clock, false)
 }
@@ -91,20 +92,24 @@ measure_build :: proc(arena: ^memory.Arena, target_path: string, settings: ^Comp
 
 	check_steps: ^checker.Check_Steps
 	if trace.reads(streams.trace, .Check_Pass) {
-		check_steps, _ = memory.arena_allocate(arena, checker.Check_Steps)
+		check_steps, ok = memory.arena_allocate(arena, checker.Check_Steps)
+		if !ok {
+			result.stopped = .Check
+			return arena_failed(streams)
+		}
 		#if native_clock {
-			if check_steps != nil do program.timing_clock = os.monotonic_nanoseconds
+			program.timing_clock = os.monotonic_nanoseconds
 		}
 	}
 	check_start: temporal.Monotonic_Instant
 	if read_phases do check_start = measure_monotonic(source, read_clock, native_clock)
-	closed_executable := settings.target == .Linux || settings.target == .Windows
+	borrowed_clock: checker.Measurement_Clock
 	#if !native_clock {
-		if check_steps != nil {
-			// The erased reader keeps the same ABI: one pointer and a monotonic result.
-			check_steps.clock = {read = transmute(proc(rawptr) -> temporal.Monotonic_Instant) read_clock, state = source}
-		}
+		// The erased reader keeps the same ABI: one pointer and a monotonic result.
+		borrowed_clock = {read = transmute(proc(rawptr) -> temporal.Monotonic_Instant) read_clock, state = source}
+		if check_steps != nil do check_steps.clock = borrowed_clock
 	}
+	closed_executable := settings.target == .Linux || settings.target == .Windows
 	checked := checker.check_program(&program, check_steps, closed_executable)
 	#if !native_clock {
 		if check_steps != nil do check_steps.clock = {}
@@ -126,24 +131,45 @@ measure_build :: proc(arena: ^memory.Arena, target_path: string, settings: ^Comp
 			}
 		}
 	}
-	// The code generator writes the span of each procedure into its slot, one writer each, only when a sink reads them.
-	#if native_clock {
-		if trace.reads(streams.trace, .Procedure) || trace.reads(streams.trace, .Procedure_Part) {
-			raw_spans, spans_ok := memory.arena_allocate_bytes(arena, int(program.symbol_count) * size_of(checker.Procedure_Span), align_of(checker.Procedure_Span))
-			if spans_ok do program.procedure_spans = ([^]checker.Procedure_Span)(raw_data(raw_spans))[:program.symbol_count]
+	read_parts := trace.reads(streams.trace, .Procedure_Part)
+	if trace.reads(streams.trace, .Procedure) || read_parts {
+		program.procedure_spans, ok = memory.arena_allocate_slice(arena, checker.Procedure_Span, int(program.symbol_count))
+		if !ok {
+			result.stopped = .Generate
+			return arena_failed(streams)
 		}
 	}
 	generate_start: temporal.Monotonic_Instant
 	if read_phases do generate_start = measure_monotonic(source, read_clock, native_clock)
 	if program.entry_symbol != 0 {
-		tmp_path := make_temp_bin_path(arena, "measure", 0)
-		gen_ok   := false
-		if settings.target == .Windows {
-			gen_ok = codegen.emit_windows_pe(arena, &program, tmp_path, settings.release, settings.no_simd)
+		output := "measure"
+		writer: ^codegen.Artifact_Writer
+		local_writer: codegen.Artifact_Writer
+		if streams.artifacts != nil {
+			local_writer = streams.artifacts^
+			local_writer.primary_size = -1
+			writer = &local_writer
 		} else {
-			gen_ok = emit_host_executable(arena, &program, tmp_path, settings.release, settings.no_simd)
+			output = make_temp_bin_path(arena, "measure", 0)
 		}
-		_ = os.remove(tmp_path)
+		gen_ok := false
+		{
+			#if !native_clock {
+				if program.procedure_spans != nil {
+					program.generation_clock = &borrowed_clock
+					program.generation_parts = read_parts
+				}
+			}
+			defer {
+				#if !native_clock {
+					program.generation_clock = nil
+					program.generation_parts = false
+				}
+			}
+			gen_ok = emit_executable(arena, &program, settings, output, false, writer = writer)
+		}
+		if writer == nil do _ = os.remove(output)
+		else if gen_ok do result.output_bytes = writer.primary_size
 		if !gen_ok {
 			result.stopped = .Generate
 			if program_failed(&program) do result.errors, result.warnings, result.internal_errors = report_errors(streams, &program, report_command(arena, settings, target_path))
@@ -162,16 +188,16 @@ measure_build :: proc(arena: ^memory.Arena, target_path: string, settings: ^Comp
 
 	// Report each generated procedure and its parts in symbol order.
 	for span, symbol in program.procedure_spans {
-		if span.end_ns == 0 do continue
+		if !span.emitted do continue
 		thread    := span.worker + 2
 		procedure := trace.Procedure {name = program.symbols[symbol].name, assembly = span.path != .IR}
 		trace.complete(streams.trace, .Procedure, trace.Tick(span.start_ns), trace.Tick(span.end_ns - span.start_ns), &procedure, thread)
-		if span.path != .IR do continue
+		if span.path != .IR || !read_parts do continue
 		lowered   := span.start_ns + span.lower_ns
 		optimized := lowered + span.optimize_ns
 		allocated := optimized + span.allocate_ns
 		measure_part(streams, .Lower, span.start_ns, lowered, thread)
-		if span.optimize_ns > 0 do measure_part(streams, .Optimize, lowered, optimized, thread)
+		if !native_clock || span.optimize_ns > 0 do measure_part(streams, .Optimize, lowered, optimized, thread)
 		measure_part(streams, .Allocate, optimized, allocated, thread)
 		measure_part(streams, .Select, allocated, span.end_ns, thread)
 	}

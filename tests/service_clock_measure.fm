@@ -1,10 +1,15 @@
 #module service_clock_measure
 
 #import "formula:checker"
+#import "formula:codegen"
 #import "formula:commands"
 #import "formula:trace"
+#import "std:bytes"
+#import "std:collections"
 #import "std:os"
 #import "std:path"
+#import "std:slice"
+#import "std:strings"
 #import "std:temporal"
 #import "std:testing"
 #import "std:testing/simulation/clock"
@@ -18,6 +23,15 @@ Check_Pass :: struct {
 	phase:    trace.Record_Phase,
 }
 
+Generation :: struct {
+	kind: trace.Kind,
+	name: string,
+	part: trace.Part,
+	assembly: bool,
+	start, duration: trace.Tick,
+	thread: u32,
+}
+
 Measurement :: struct {
 	source:           ^clock.Manual_Clock,
 	advanced:         bool,
@@ -29,7 +43,8 @@ Measurement :: struct {
 	phase_count:      int,
 	check_passes:     [checker.CHECK_STEP_COUNT]Check_Pass,
 	check_pass_count: int,
-	generation_count: int,
+	generation:       collections.Array(Generation),
+	output_bytes:     i64,
 	succeeded:        bool,
 }
 
@@ -45,6 +60,7 @@ capture :: proc(data: rawptr, record: ^trace.Record) {
 			}
 		} else if record.phase == .End {
 			measurement.elapsed = record.duration
+			measurement.output_bytes = (^trace.Build_Result)(record.fields).output_bytes
 			measurement.succeeded = (^trace.Build_Result)(record.fields).succeeded
 		}
 	case .Phase:
@@ -63,7 +79,17 @@ capture :: proc(data: rawptr, record: ^trace.Record) {
 		}
 		measurement.check_pass_count += 1
 	case .Procedure, .Procedure_Part:
-		measurement.generation_count += 1
+		event := Generation {kind = trace.Kind(record.kind), start = record.start, duration = record.duration, thread = record.thread}
+		assert(record.phase == .Complete)
+		if event.kind == .Procedure {
+			procedure := (^trace.Procedure)(record.fields)
+			name, failure := strings.clone(procedure.name, measurement.generation.allocator)
+			assert(failure == .None)
+			event.name, event.assembly = name, procedure.assembly
+		} else {
+			event.part = (^trace.Procedure_Part)(record.fields).part
+		}
+		assert(collections.array_append(&measurement.generation, event) == .None)
 	}
 }
 
@@ -76,7 +102,25 @@ MEASURE_KINDS :: (u64(1) << u8(trace.Kind.Build)) | (u64(1) << u8(trace.Kind.Pha
 	(u64(1) << u8(trace.Kind.Lines)) | (u64(1) << u8(trace.Kind.Procedure)) |
 	(u64(1) << u8(trace.Kind.Procedure_Part)) | (u64(1) << u8(trace.Kind.Check_Pass))
 
-measure :: proc(test: ^testing.T, file: string, source: ^$Clock, read_clock: proc(^Clock) -> temporal.Monotonic_Instant, kinds: u64 = MEASURE_KINDS) -> (measurement: Measurement) {
+Image :: struct {
+	bytes: []u8,
+	short: bool,
+	writes: int,
+}
+
+capture_image :: proc(data: rawptr, name: string, image: []u8, executable: bool) -> (int, string) {
+	output := (^Image)(data)
+	output.writes += 1
+	assert(name == "measure" && len(image) > 0)
+	if output.short do return len(image) - 1, ""
+	copy, failure := bytes.clone(image)
+	assert(failure == .None)
+	output.bytes = copy
+	return len(image), ""
+}
+
+measure :: proc(test: ^testing.T, file: string, source: ^$Clock, read_clock: proc(^Clock) -> temporal.Monotonic_Instant, kinds: u64 = MEASURE_KINDS, threads := 1, release := false, image: ^Image = nil) -> (measurement: Measurement) {
+	measurement.generation.allocator = context.allocator
 	arena, reserved := os.arena_reserve(checker.WS_ARENA_SIZE)
 	if !testing.expect(test, reserved) do return measurement
 	defer os.arena_release(arena)
@@ -86,9 +130,16 @@ measure :: proc(test: ^testing.T, file: string, source: ^$Clock, read_clock: pro
 	log := trace_records.trace_make(unexpected_trace_clock)
 	if !testing.expect(test, trace.add_sink(&log, { .kinds, receive = capture, data = &measurement })) do return measurement
 	streams := commands.Streams {trace = &log}
-	settings, configured := commands.host_settings_make(&arena, {}, {}, {}, {threads = 1}, {})
+	writer := codegen.Artifact_Writer {write = capture_image, data = image}
+	if image != nil do streams.artifacts = &writer
+	settings, configured := commands.host_settings_make(&arena, {}, {.release}, {}, {.threads}, {})
 	if !testing.expect(test, configured) do return measurement
-	testing.expect_value(test, commands.command_measure_with_clock(&arena, file, &settings, streams, source, read_clock), 0)
+	expected := 1 if image != nil && image.short else 0
+	testing.expect_value(test, commands.command_measure_with_clock(&arena, file, &settings, streams, source, read_clock), expected)
+	if image != nil {
+		testing.expect_value(test, image.writes, 1)
+		testing.expect_value(test, writer.primary_size, i64(-1))
+	}
 	return measurement
 }
 
@@ -108,7 +159,11 @@ expect_measurement :: proc(test: ^testing.T, measurement: Measurement, start, st
 	testing.expect_value(test, measurement.elapsed, trace.Tick(step))
 	testing.expect_value(test, measurement.lines_at, trace.Tick(start + step))
 	testing.expect_value(test, measurement.phase_count, 4)
-	testing.expect_value(test, measurement.generation_count, 0)
+	if !testing.expect(test, measurement.generation.count >= 5, "Record generation when the clock stands still") do return
+	for event in measurement.generation.data[:measurement.generation.count] {
+		testing.expect_value(test, event.start, trace.Tick(start + step))
+		testing.expect_value(test, event.duration, trace.Tick(0))
+	}
 	expect_check_passes(test, &measurement, start + step, 0)
 	testing.expect_value(test, measurement.phases[trace.Phase.Init], trace.Tick(step))
 	testing.expect_value(test, measurement.phases[trace.Phase.Load], trace.Tick(0))
@@ -162,9 +217,14 @@ measure_with_isolated_clocks :: proc(test: ^testing.T) {
 	testing.expect_value(test, counting.reads, 0)
 	testing.expect_value(test, none.phase_count, 0)
 
-	procedures := measure(test, file, &counting, read_counting, trace.kind_bit(.Procedure))
-	testing.expect_value(test, counting.reads, 0)
-	testing.expect_value(test, procedures.generation_count, 0)
+	procedure_clock := Counting_Clock {}
+	procedures := measure(test, file, &procedure_clock, read_counting, trace.kind_bit(.Procedure))
+	testing.expect(test, procedures.generation.count > 0)
+	testing.expect_value(test, procedure_clock.reads, 2 * procedures.generation.count)
+	for event in procedures.generation.data[:procedures.generation.count] {
+		testing.expect_value(test, event.kind, trace.Kind.Procedure)
+		testing.expect_value(test, event.duration, trace.Tick(4))
+	}
 
 	lines := measure(test, file, &counting, read_counting, trace.kind_bit(.Lines))
 	testing.expect_value(test, counting.reads, 1)
@@ -197,4 +257,96 @@ measure_with_isolated_clocks :: proc(test: ^testing.T) {
 	testing.expect_value(test, combined.check_start, trace.Tick(720))
 	testing.expect_value(test, combined.phases[trace.Phase.Check], trace.Tick(4 * (checker.CHECK_STEP_COUNT + 2)))
 	expect_check_passes(test, &combined, 724, 4)
+}
+
+@(test)
+generation_boundaries_follow_the_injected_clock :: proc(test: ^testing.T) {
+	folder, failure := os.make_directory_temp("", "formula-generation-clock-*")
+	if !testing.expect_value(test, failure, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	file := path.join(folder, "main.fm")
+	// Keep enough reachable procedures to exercise the parallel threshold.
+	text :: `#module sample
+#import "base:target"
+Clock :: interface { now :: proc() -> int }
+#if target.ARCH == .amd64 {
+	double :: #asm(value: u64) -> (result: u64)[] {
+		lea result, [value + value]
+	}
+}
+Script :: struct { tick: int }
+now :: proc(source: ^Script) -> int { return source.tick }
+first :: proc() -> int #requires(Clock) { return Clock.now() }
+second :: proc() -> int { return first() + 1 }
+third :: proc() -> int { return second() + 1 }
+fourth :: proc() -> int { return third() + 1 }
+fifth :: proc() -> int { return fourth() + 1 }
+sixth :: proc() -> int { return fifth() + 1 }
+seventh :: proc() -> int { return sixth() + 1 }
+eighth :: proc() -> int { return seventh() + 1 }
+main :: proc() -> int #requires() {
+	source := Script {35}
+	#if target.ARCH == .amd64 do source.tick = int(double(17)) + 1
+	#provide {Clock = &source} { return eighth() }
+}
+`
+	if !testing.expect_value(test, os.write_entire_file(file, transmute([]u8) text), os.Error.None) do return
+	parts := trace.kind_bit(.Procedure_Part)
+	for release in bool.[false, true] {
+		previous: []Generation
+		reference: Image
+		unused: Counting_Clock
+		_ = measure(test, file, &unused, read_counting, 0, 16, release, &reference)
+		testing.expect_value(test, unused.reads, 0)
+		for threads in int.[1, 16] {
+			source: Counting_Clock
+			image: Image
+			measured := measure(test, file, &source, read_counting, parts | trace.kind_bit(.Procedure) | trace.kind_bit(.Build), threads, release, &image)
+			testing.expect(test, measured.succeeded)
+			testing.expect_value(test, measured.output_bytes, i64(len(image.bytes)))
+			testing.expect(test, len(reference.bytes) > 0 && bytes.equal(reference.bytes, image.bytes), "Match the image from uninstrumented parallel generation")
+			events := measured.generation.data[:measured.generation.count]
+			if !testing.expect(test, len(events) >= 50, "Measure every reachable service procedure") do return
+			if previous != nil do testing.expect(test, slice.equal(previous, events), "Match ordered events across thread counts")
+			previous = events
+			// The build start precedes all procedure readings. The build end follows them.
+			reads, cursor, assembly := 1, 0, 0
+			for cursor < len(events) {
+				procedure := events[cursor]
+				if !testing.expect_value(test, procedure.kind, trace.Kind.Procedure) do return
+				testing.expect_value(test, procedure.start, trace.Tick(4 * (reads + 1)))
+				testing.expect_value(test, procedure.thread, u32(2))
+				cursor += 1
+				if procedure.assembly {
+					assembly += 1
+					testing.expect_value(test, procedure.duration, trace.Tick(4))
+					reads += 2
+					continue
+				}
+				testing.expect_value(test, procedure.duration, trace.Tick(16))
+				if !testing.expect(test, cursor + 4 <= len(events)) do return
+				for index in 0..<4 {
+					event := events[cursor + index]
+					testing.expect_value(test, event.kind, trace.Kind.Procedure_Part)
+					testing.expect_value(test, event.part, trace.Part(index))
+					testing.expect_value(test, event.start, procedure.start + trace.Tick(4 * index))
+					testing.expect_value(test, event.duration, trace.Tick(4))
+				}
+				cursor += 4
+				reads += 5
+			}
+			testing.expect_value(test, source.reads, reads + 1)
+			testing.expect(test, assembly > 0, "Record the assembly procedure without IR parts")
+		}
+	}
+	clock_only: Counting_Clock
+	only := measure(test, file, &clock_only, read_counting, parts)
+	if !testing.expect(test, only.generation.count >= 40) do return
+	for event in only.generation.data[:only.generation.count] {
+		testing.expect_value(test, event.kind, trace.Kind.Procedure_Part)
+		testing.expect_value(test, event.duration, trace.Tick(4))
+	}
+	short := Image {short = true}
+	failed := measure(test, file, &clock_only, read_counting, MEASURE_KINDS, image = &short)
+	testing.expect(test, !failed.succeeded && failed.generation.count == 0, "Reject a short image without reporting successful spans")
 }

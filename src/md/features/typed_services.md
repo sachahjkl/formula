@@ -448,10 +448,20 @@ Keep the seed able to compile the primary compiler before using new syntax there
 Bind the benchmark clock once at the entry of the headless source worker.
 Keep the signed nanosecond result: zero is a valid sample and negative readings indicate failure.
 Use a scripted provider to verify elapsed time without relying on the host scheduler.
-Use the injected measurement clock for checker pass boundaries as well as build phases.
+Use the injected measurement clock for build phases, checker passes and procedure generation.
 Borrow the state and reader through `Check_Steps` only during the synchronous checker call.
 Take one reading at each transition and share it between the adjacent passes.
-Skip pass readings when no sink subscribes to them. Keep per-procedure generation spans on the native path.
+Skip detail readings when no sink subscribes to them.
+For generation details, lend the same clock to the backend for the synchronous emission call.
+Generate in series during this loan so the mutable clock has one reader. Keep the configured thread count.
+Without a loan, keep native generation and profiling on their existing paths.
+Start and end each measured procedure with one reading each. Assembly has no internal boundaries.
+For IR parts, also read the clock after lowering, optimization and legalization, and register allocation.
+Use the same reading to end one part and start the next. Report legalizing a debug build and keep intervals of zero length.
+Mark emitted spans explicitly because zero is a valid start and end.
+Let a measurement sink compare the actual image with an ordinary build through the existing artifact writer.
+Use the logical name `measure` when a writer is bound. Never create or remove a host file for this output.
+Keep the byte count local to the measurement. A short write fails the generation phase.
 Test a failed source read, a failed output write and a fixed clock through real compiler entry points.
 Route final artifacts through a synchronous writer. The writer borrows each image only for the call.
 Check the byte count before reporting success. Report the first image size even if a debug annex follows.
