@@ -80,6 +80,8 @@ the checker's arena would outlive the evaluation.
 
 - **A call identifies the callee before checking arguments.** A type conversion, a builtin and a procedure call each check their own arguments. Keep direct procedure lookup and builtin dispatch in their existing order.
 - **The expression checker owns the common finish.** Calls and references return a type and a separate flag to continue there. An invalid type alone does not determine whether to record it. A failed check can leave the call type untouched. Expansions and compile-time note calls write their own type. `compiles` uses the expression finish without the check for a call that gives no value.
+- **Keep the expression entry frame small.** Dispatch names, selectors, calls and small literals before entering the switch for other expressions. Both paths use the same finish. Read the current node kind for the void-call diagnostic because checking can rewrite it.
+- **Keep pattern buffers out of the expression switch.** Only an `is` expression needs these buffers. Allocate them in its own frame.
 - **Check procedure effects after binding arguments.** An expansion returns before those checks. Keep the parser's expression depth limit and split call rules so unrelated argument checks do not share one stack frame.
 
 ## Memory

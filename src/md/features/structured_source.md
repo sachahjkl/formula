@@ -431,6 +431,10 @@ An unresolved lexical name still needs namespace lookup for generic records. Do 
 Keep local constants, polymorphic bindings, primitive names and expression probes in their original order.
 The next call starts a new lookup, including in an unchanged body. No symbol number crosses a revision or a scope change.
 
+Read ordinary names from the source file by token index. This avoids passing the token and both buffers through the lexer on each lookup.
+Add the unsigned span fields in a wider integer before checking the source length. A truncated span returns an empty string.
+Use the lexer for aligned names because its parallel name buffer supplies the spelling.
+
 ### Slice forwarding in specializations
 
 Retain only a proof marker for a checked body that forwards a slice pointer, its byte count, and unchanged parameters.
