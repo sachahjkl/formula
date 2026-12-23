@@ -283,6 +283,12 @@ Debug and release builds from text and a portable database at one and sixteen th
 Each build accepted two repository images and returned 6 for a corrupt header. A short read returned 10 before submission.
 The group reported 6 in all 192 runs with one or both checksums damaged.
 
+The [revision fixture](../../../tests/fixtures/service_transfer_revision.fm) keeps the transfer site and worker signature unchanged.
+Changing only the receiver type or only the state type invalidates the proof, even with identical layouts.
+A pointer field also prevents transfer when both types agree. Each rejection matched the text diagnostic and preserved the database bytes.
+Changing both types to the same eligible replacement then selected the new operation and returned 43 instead of 42.
+The reopened database and fresh text build produced identical service reports and executables on Linux and under Wine.
+
 Seven rejected edits preserved every database byte and matched text diagnostics.
 They covered double transfer of exclusive or shareable state, access after success or failure, reading a slot payload,
 and detached submission with or without a service declaration.
@@ -391,6 +397,11 @@ It does this only on request. The window draws the resulting rows and does not c
 Requirements and providers compare by source identity. A missing procedure or missing evidence is separate from a removed requirement or provider.
 Requirements reflect the checked receiver set.
 Effect transitions preserve unknown and unavailable states.
+Let a row with no detail use both text columns for its name.
+Keep qualified service and provider labels when they fit. If a module prefix hides an identifier, mark the omitted prefix.
+Keep the full labels and compare source identities on the worker. Store the identifier offsets with the labels.
+Bound work on each visible label by its pixel width, including labels with long sequences of combining marks.
+Align the detail columns when both cells fit. Give unused space to the longer cell.
 
 `formula inspect <root> --services` exports checked static service dispatch as JSON without executing project code.
 The `procedures` array links each concrete procedure to its original declaration by report-local ID.
