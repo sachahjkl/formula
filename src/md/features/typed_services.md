@@ -86,6 +86,17 @@ Use the selected implementation to check effects, context and the borrow of prov
 Propagate incoming context on this edge only when the operation runs without a local context.
 Check forwarded worker state using the arguments at the default expression.
 An explicit argument adds no edges from the default.
+Qualify nested omissions with a dynamic Reader backed by the standard slice reader.
+Request one byte per omission and keep the count and error from the operation.
+Check two instances of the same state type and a failing callback in nested scopes.
+An explicit argument must leave the reader position unchanged and work under `#requires()` without a provider.
+Run the same fixture from text and portable FMDB. Compare the executable bytes and service reports.
+Initialize inspection with the host target before parsing options, as for a build.
+Otherwise a Windows capture rejects the implicit Linux target, and text inspection can select different declarations.
+An explicit target still selects that target and must match the capture.
+The reader regression failed under Wine with the Windows driver from `226ea74f` at inspection of `reader.fms`.
+With the host default, both modes returned 42 from text and FMDB on Linux and under Wine.
+For `examples/service_dispatch`, native Windows captures under Wine also matched the text reports and executables at one and sixteen threads.
 Keep local provider blocks outside default specialization.
 Operation signatures cannot declare defaults.
 Expansion bodies and result defaults keep their existing specialization rules.
