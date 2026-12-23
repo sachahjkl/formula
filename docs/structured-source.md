@@ -298,6 +298,8 @@ Use the returned pin for the new file. Obtain its index digest again before sele
 
 ## Use the structured source archive
 
+Choose `formula-structured-linux-amd64.tar.gz` or `formula-structured-windows-amd64.zip` from the release assets.
+The ordinary `formula` archives omit the compiler database.
 Verify the archive against the SHA-256 digest from a trusted release channel before extraction.
 The source package pairs the FMDB database `compiler.fms` with `compiler.fms.blake3`.
 From the extracted directory, use the included compiler:

@@ -37,6 +37,14 @@ The release workflow verifies two builds with the same commit input. It passes t
 `formulatool package` so the tool stages the verified binary. The local build cache has no record
 of these builds. Asking it for a fresh compiler would replace the binary with an unmarked build.
 The extracted archive must report the requested commit before publication.
+Package both archives from that binary. Use a fresh release directory for each platform.
+Build the ordinary archive first because that command removes the output directory.
+Keep the ordinary names for `formula upgrade`. Use `formula-structured` for the archive that includes FMDB.
+After download, check each SHA-256 file against the expected name and bytes. Compare each stable archive with its versioned copy.
+Stage only those files for publication. A manual run stops after verification, even when it targets a tag.
+Only a push of the matching version tag can publish the archives.
+When a signing key is available, sign and verify each archive under its own name.
+The trusted comment contains the file name, so one signature cannot describe both names.
 Ship `.project/image.png` beside the `src` and `library` trees. The generated GUI driver needs this
 relative path when it builds the Windows application from an installed compiler.
 
@@ -45,9 +53,12 @@ For an unmarked local build, compile `src/driver` relative to the staging direct
 An absolute `--root` can otherwise embed host paths in the executable that the portable source cannot reproduce.
 Use the same commit definition as the packaged binary. Ship one FMDB file, `compiler.fms`, and its BLAKE3 pin, `compiler.fms.blake3`.
 The file contains the complete revision history. The pin authenticates every byte, including the catalog.
-After extraction, check that `source history` reports one initial generation with that pin.
+After extraction, isolate the compiler, the database and the pin from all source and library folders.
+Clear inherited paths to the compiler sources. Check that `source history` reports one initial generation with that pin.
 Build directly from `compiler.fms` without the cache. Compare the executable with the packaged binary byte for byte.
 Run `source recover` with the same pin and compare the recovered bytes with `compiler.fms`.
+Export the recovered database. Use the rebuilt compiler and the exported library to compile the exported driver without the cache.
+Pass the original commit definition to the text build. Require the same executable from all three builds.
 
 ```text
 hex0.hex -> hex0 -> hex2 -> m0 -> proto -> bridge -> seed -> bootstrap -> debug-1 == debug-2 (build/formula-debug) -> release-1 == release-2 (build/formula)

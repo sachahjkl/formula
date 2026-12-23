@@ -147,10 +147,10 @@ To start in **Build**, add `--gui` to the build command. The first invocation co
 Use `--cache never` to see all phases even when the output is already cached.
 
 ```sh
-formula build src --gui
-formula build src --gui --release
-formula build src --gui --target windows
-formula build src --gui-capture overview.png
+formula build src/driver --gui
+formula build src/driver --gui --release
+formula build src/driver --gui --target windows
+formula build src/driver --gui-capture overview.png
 ```
 
 For `--gui-capture`, specify a new file in an existing folder. Formula saves the PNG without opening a window.

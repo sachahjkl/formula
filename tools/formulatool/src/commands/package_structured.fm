@@ -14,16 +14,18 @@ PACKAGE_GRAPH :: "compiler.fms"
 PACKAGE_GRAPH_PIN :: PACKAGE_GRAPH + ".blake3"
 
 @(private = "file")
-package_graph_command :: proc(arena: ^memory.Growing_Arena, folder, executable: string, arguments: ..string) -> (output: string, ok: bool) {
+package_graph_command :: proc(arena: ^memory.Growing_Arena, folder, executable: string, arguments: ..string, local_library: bool = false) -> (output: string, ok: bool) {
 	allocator := memory.growing_arena_allocator(arena)
 	command   := memory.growing_arena_allocate_slice(arena, string, len(arguments) + 1) or { return "", out_of_memory() }
 	command[0] = os.absolute_path(executable, allocator) or { return "", fail("cannot resolve ", executable) }
 	_ = copy(command[1:], arguments)
 
+	local_root := ["FORMULA_ROOT=."]
 	result, error := os.process_run({
 			.command,
 			working_dir = folder,
-			env         = {"FORMULA_ROOT=."},
+			unset_env   = {"FORMULA_ROOT", "FORMULA_ANALYZER_BUILD_PROJECT"},
+			env         = local_root[:] if local_library else nil,
 		}, allocator)
 	if error != .None || result.exit_code != 0 {
 		format.eprintln("formulatool: {} {} failed ({}, exit {})\n{}{}", executable, arguments[0],
@@ -66,12 +68,12 @@ package_stage_structured :: proc(arena: ^memory.Growing_Arena, repo_root, stage,
 	pin_line: string
 	if commit == "" {
 		// The local fixed point can contain absolute paths from --root. Freeze and build with the same relative paths.
-		_        = package_graph_command(arena, stage, compiler, "build", "src/driver", "--release", "--cache", "never", "-o", compiler_binary_name()) or_return
-		pin_line = package_graph_command(arena, stage, executable, "source", "freeze", "src/driver", "--release", "--portable", "--database", "-o", PACKAGE_GRAPH) or_return
+		_        = package_graph_command(arena, stage, compiler, "build", "src/driver", "--release", "--cache", "never", "-o", compiler_binary_name(), local_library = true) or_return
+		pin_line = package_graph_command(arena, stage, executable, "source", "freeze", "src/driver", "--release", "--portable", "--database", "-o", PACKAGE_GRAPH, local_library = true) or_return
 	} else {
 		if !copy_file_mode(compiler, executable, true) do return false
 		define  := strings.concatenate({ "FORMULA_COMMIT=", commit }, allocator) or { return out_of_memory() }
-		pin_line = package_graph_command(arena, stage, executable, "source", "freeze", "src/driver", "--release", "--portable", "--database", "--define", define, "-o", PACKAGE_GRAPH) or_return
+		pin_line = package_graph_command(arena, stage, executable, "source", "freeze", "src/driver", "--release", "--portable", "--database", "--define", define, "-o", PACKAGE_GRAPH, local_library = true) or_return
 	}
 	_ = package_graph_address(pin_line) or { return fail("expected a BLAKE3 pin from source freeze") }
 
@@ -91,20 +93,31 @@ package_stage_structured :: proc(arena: ^memory.Growing_Arena, repo_root, stage,
 }
 
 @(private)
-package_smoke_structured :: proc(arena: ^memory.Growing_Arena, extracted: string) -> bool {
+package_smoke_structured :: proc(arena: ^memory.Growing_Arena, smoke_root, extracted, commit: string) -> bool {
 	mark := memory.growing_arena_mark(arena)
 	defer memory.growing_arena_reset(arena, mark)
-	pin_line := package_graph_artifact(arena, extracted, PACKAGE_GRAPH_PIN) or_return
+	allocator := memory.growing_arena_allocator(arena)
+
+	// All four installation probes must stay inside the fresh smoke test tree.
+	isolated := join_path(arena, smoke_root, "structured/replay/standalone") or_return
+
+	for name in [compiler_binary_name(), PACKAGE_GRAPH, PACKAGE_GRAPH_PIN] {
+		source      := join_path(arena, extracted, name) or_return
+		destination := join_path(arena, isolated, name) or_return
+		if !copy_file_mode(source, destination, name == compiler_binary_name()) do return false
+	}
+
+	pin_line := package_graph_artifact(arena, isolated, PACKAGE_GRAPH_PIN) or_return
 	pin      := package_graph_address(string(pin_line)) or { return fail("invalid extracted BLAKE3 pin") }
 
-	graph  := package_graph_artifact(arena, extracted, PACKAGE_GRAPH) or_return
+	graph  := package_graph_artifact(arena, isolated, PACKAGE_GRAPH) or_return
 	digest := blake3.digest_hex(blake3.hash_bytes(graph))
 	if pin != string(digest[:]) do return fail("extracted compiler graph does not match its BLAKE3 pin")
 
-	executable := join_path(arena, extracted, compiler_binary_name()) or_return
-	report := package_graph_command(arena, extracted, executable, "source", "history", PACKAGE_GRAPH,
+	executable := join_path(arena, isolated, compiler_binary_name()) or_return
+	report := package_graph_command(arena, isolated, executable, "source", "history", PACKAGE_GRAPH,
 		"--syntax-digest", pin, "--format", "json") or_return
-	history, error := json.parse(transmute([]u8) report, allocator = memory.growing_arena_allocator(arena))
+	history, error := json.parse(transmute([]u8) report, allocator = allocator)
 	if error.kind != .None do return fail("source history returned invalid JSON")
 	generations, _ := json.get(history, "generations")
 	rows, _        := json.as_array(generations)
@@ -115,20 +128,35 @@ package_smoke_structured :: proc(arena: ^memory.Growing_Arena, extracted: string
 		return fail("source history did not report the pinned initial generation")
 	}
 
-	rebuilt_name := strings.concatenate({ "rebuilt-", compiler_binary_name() }, memory.growing_arena_allocator(arena)) or { return out_of_memory() }
-	_ = package_graph_command(arena, extracted, executable, "build", PACKAGE_GRAPH, "--release", "--syntax-digest", pin,
+	rebuilt_name := strings.concatenate({ "rebuilt-", compiler_binary_name() }, allocator) or { return out_of_memory() }
+	_ = package_graph_command(arena, isolated, executable, "build", PACKAGE_GRAPH, "--release", "--syntax-digest", pin,
 		"--cache", "never", "-o", rebuilt_name) or_return
-	rebuilt      := join_path(arena, extracted, rebuilt_name) or_return
-	original     := package_graph_artifact(arena, extracted, compiler_binary_name()) or_return
-	reproduction := package_graph_artifact(arena, extracted, rebuilt_name) or_return
+	rebuilt      := join_path(arena, isolated, rebuilt_name) or_return
+	original     := package_graph_artifact(arena, isolated, compiler_binary_name()) or_return
+	reproduction := package_graph_artifact(arena, isolated, rebuilt_name) or_return
 	if !memory.bytes_equal(original, reproduction) do return fail("compiler graph does not reproduce the packaged compiler: ", rebuilt)
-	version := package_graph_command(arena, extracted, rebuilt, "--version") or_return
-	if !version_line_valid(version) do return fail("rebuilt compiler returned an invalid version: ", version)
+	version := package_graph_command(arena, isolated, rebuilt, "--version") or_return
+	if !version_line_valid(version, commit) do return fail("rebuilt compiler returned an invalid version: ", version)
 
 	recovered_name :: "recovered.fms"
-	recovered_pin := package_graph_command(arena, extracted, executable, "source", "recover", PACKAGE_GRAPH,
+	recovered_pin := package_graph_command(arena, isolated, executable, "source", "recover", PACKAGE_GRAPH,
 		"--syntax-digest", pin, "-o", recovered_name) or_return
 	if recovered_pin != string(pin_line) do return fail("source recover returned a different compiler pin")
-	recovered := package_graph_artifact(arena, extracted, recovered_name) or_return
-	return memory.bytes_equal(graph, recovered) || fail("source recover changed the compiler database")
+	recovered := package_graph_artifact(arena, isolated, recovered_name) or_return
+	if !memory.bytes_equal(graph, recovered) do return fail("source recover changed the compiler database")
+
+	exported    := join_path(arena, smoke_root, "structured/exported") or_return
+	export_path := os.absolute_path(exported, allocator) or { return fail("cannot resolve ", exported) }
+	_ = package_graph_command(arena, isolated, executable, "source", "export", recovered_name,
+		"--syntax-digest", pin, "-o", export_path) or_return
+
+	arguments      := ["build", "src/driver", "--release", "--cache", "never", "-o", rebuilt_name, "--define", ""]
+	argument_count := len(arguments) - 2
+	if commit != "" {
+		arguments[len(arguments) - 1] = strings.concatenate({ "FORMULA_COMMIT=", commit }, allocator) or { return out_of_memory() }
+		argument_count = len(arguments)
+	}
+	_ = package_graph_command(arena, exported, rebuilt, ..arguments[:argument_count], local_library = true) or_return
+	text_build := package_graph_artifact(arena, exported, rebuilt_name) or_return
+	return memory.bytes_equal(reproduction, text_build) || fail("exported compiler sources do not reproduce the packaged compiler: ", exported)
 }
